@@ -1304,8 +1304,15 @@ def _svg_block_end(text: str, start: int) -> int | None:
     return None
 
 
-def _svg_stream_prefix(text: str) -> str:
-    """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。"""
+def _svg_stream_prefix(text: str, state=None) -> str:
+    """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。
+
+    `state` 为 `StreamScan` 时直接取增量扫描的 svg_cut（与全量结果逐项相等，
+    见 tests/widgets/test_stream_scan_consistency.py）；None 保留原全量实现。
+    """
+    if state is not None:
+        cut = int(state.svg_cut)
+        return text if cut >= len(text) else text[:cut]
     if "<" not in text:
         if "```" not in text and "~~~" not in text:
             return text
@@ -4236,8 +4243,11 @@ def _last_unpaired_open_pos(md: str, open_tag: str, close_tag: str) -> int:
     return first_open if depth > 0 else -1
 
 
-def _tail_before_unclosed_block(md: str) -> str:
+def _tail_before_unclosed_block(md: str, state=None) -> str:
     """截取 md 中第一个**未闭合** `<think>` / `<tool>` / 注册 tag / 渲染型 fence 之前的部分。
+
+    `state` 为 `StreamScan` 时直接取增量扫描的 tail_cut（与全量结果逐项相等，
+    见 tests/widgets/test_stream_scan_consistency.py）；None 保留原全量实现。
 
     差量渲染的 tail（未闭合尾部）含未闭合协议块时会被静默丢弃（防思考内容泄漏
     到正文、防半截 `<tool>` 被渲染成假卡片、防半截图表源码行内渲染成代码块）。
@@ -4247,6 +4257,9 @@ def _tail_before_unclosed_block(md: str) -> str:
 
     因此丢弃只应发生在未闭合块起点**之后**：之前的正文照常行内渲染。
     """
+    if state is not None:
+        cut = int(state.tail_cut)
+        return md if cut >= len(md) else md[:cut]
     if not md:
         return md
     _fence_pos = _first_unclosed_chart_fence_pos(md)

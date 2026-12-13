@@ -865,6 +865,13 @@ class CodeWebViewer(ServoView):
         self._band_pending = None
         self._band_target = 0
         self._band_input = []
+        # 标记帧超时守卫：Servo 不保证每次样式变化都回一帧，_band_pending 一旦
+        # 永久非空，带切换就再也发不出去（长卡片滚到底/折叠展开后下方空白）。
+        self._band_retries = 0
+        self._band_guard_timer = QTimer(self)
+        self._band_guard_timer.setSingleShot(True)
+        self._band_guard_timer.setInterval(self._BAND_GUARD_MS)
+        self._band_guard_timer.timeout.connect(self._on_band_guard_timeout)
         self._console_prefix = ""
         self._zoom = 1.0
         self._document_loaded = False
@@ -1527,6 +1534,11 @@ class CodeWebViewer(ServoView):
         # 为外层滚动预绘上下各半屏。宽度和 DPR 决定单张画面的像素预算。
         return min(self.height(), max(400, self.window().height() * 2), self._surface_area_height_cap(self.width()))
 
+    # 标记帧超时：超过 _BAND_MAX_RETRIES 次仍等不到带标记的帧就放弃本次切带，
+    # 否则 _band_pending 永久挂着，后续帧全被当中间态丢弃。
+    _BAND_GUARD_MS = 400
+    _BAND_MAX_RETRIES = 3
+
     def _sync_visible_band(self):
         if not self._is_js_ready or self._band_pending is not None or self.__dict__.get("_exporting_image"):
             return
@@ -1552,10 +1564,12 @@ class CodeWebViewer(ServoView):
         self._band_pending = marker
         self._band_target = top
         self._band_marker_seen = False
+        self._band_guard_timer.start()
 
         def positioned(ok):
             if not sip.isdeleted(self) and not ok and self._band_pending == marker:
                 self._band_pending = None
+                self._band_release_guard()
                 self._band_input.clear()
                 self.update()
 
@@ -1569,27 +1583,73 @@ class CodeWebViewer(ServoView):
                     + 'z-index:2147483647!important;background:#{marker[:3].hex()}!important;';
                 root.appendChild(marker);
                 window._dfxBandMarker = marker;
-                root.style.setProperty('--dfx-page-top', '-{top / self._zoom}px');
+                root.style.setProperty('--dfx-page-top', '-{top / (self.__dict__.get("_zoom") or 1.0)}px');
                 return true;
             }})()""",
             positioned,
         )
+
+    def _band_release_guard(self) -> None:
+        """停掉标记帧超时守卫（幂等，对象已析构时静默）。"""
+        timer = self.__dict__.get("_band_guard_timer")
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+
+    def _on_band_guard_timeout(self) -> None:
+        try:
+            self._on_band_guard_timeout_impl()
+        except (RuntimeError, AttributeError):
+            # 对象已析构/半初始化（测试桩、deleteLater 窗口）：定时器随宿主消失，
+            # 这里只求不把异常抛回事件循环。
+            pass
+
+    def _on_band_guard_timeout_impl(self) -> None:
+        """标记帧超时：Servo 没把新位置合成上屏。
+
+        没有这条兜底时 _band_pending 会永久非空：`_sync_visible_band` 入口短
+        路、`_present_frame` 把之后每一帧都当中间态丢弃 → 画面停在切带前的
+        位置。长卡片滚到底 / 折叠展开 / 标签页切回后下方整片空白就是这个
+        指纹。超时只作废「等确认」状态，不动高度与滚动；update() 会重走一次
+        切带，连续多次拿不到标记帧则保留旧图不再重试。
+        """
+        if self._band_pending is None:
+            return
+        retries = int(self.__dict__.get("_band_retries", 0) or 0)
+        self._band_pending = None
+        self._band_marker_seen = False
+        self._band_input.clear()
+        self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
+        if retries >= self._BAND_MAX_RETRIES:
+            self._band_retries = 0
+        else:
+            self._band_retries = retries + 1
+        self.update()
 
     def _present_frame(self, pixels, width, height, first=0, end=None, generation=None):
         marker = self._band_pending
         if marker is None:
             return super()._present_frame(pixels, width, height, first, end, generation)
         # 共享映射始终保留完整 RGBA，pipe 回退也提供完整帧。
-        marked = pixels[:4] == marker
+        # ⚠️ 只有 `first == 0`（脏行从帧顶开始）时 pixels[:4] 才是左上角像素。
+        # 增量帧只重写 [first, end) 行，顶部是上一帧残留 —— 拿它比标记会把
+        # 旧像素误认成「标记帧」，随后又把真正的新帧当中间态丢弃，_paint_y
+        # 与页面实际位置错开，表现为长卡片滚到底/折叠展开后下方一片空白。
+        marked = first == 0 and pixels[:4] == marker
         if marked or not self._band_marker_seen:
             self._send("presented")
             if marked and not self._band_marker_seen:
                 self._band_marker_seen = True
+                self._band_release_guard()
                 self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
             return
 
         self._paint_y = self._band_target
         self._band_pending = None
+        self._band_retries = 0
+        self._band_release_guard()
         # 中间帧已经确认并丢弃，共享映射的脏行相对上一张宿主帧，必须完整复制。
         super()._present_frame(pixels, width, height, generation=generation)
         self._sync_visible_band()
@@ -1973,6 +2033,23 @@ class CodeWebViewer(ServoView):
     def _on_height_reported(self, h, group_motion=False):
         if self.__dict__.get("_exporting_image"):
             return  # 导出样式的临时正文高度不能参与聊天窗口布局
+        # 冻结期宿主把 surface 缩到 1×1，页面在 1px 宽下重排，body.scrollHeight
+        # 会被撑成几万 px（实测 766 → 11048）——这是「视口是 1px」的读数，不是
+        # 内容高度。采信它会把卡片直接撑到上限，切回后留下一大片空白。
+        # 恢复可见由 showEvent 重发 viewport 并主动重测。
+        if self.__dict__.get("_frames_paused", False):
+            return
+        # 终渲染/全量重建会先把容器清空再灌内容，这个窗口里 body.scrollHeight
+        # 只剩空文档值（≈11，第 5 字段 dom_text_len=0），采信它会把几千 px 的
+        # 卡片瞬间缩成 40 再涨回 —— 用户看到的「高度骤降」。真实稳态不会
+        # 「markdown 很长但整个文档无可见文本且高度 < 40」，可安全跳过。
+        if (
+            not group_motion
+            and h < 40
+            and self.__dict__.get("_dom_text_len") == 0
+            and len(self._markdown_text or "") > 200
+        ):
+            return
         # [render-watchdog] 文档已有高度 = 内容确实落地，清空自愈计数并停表
         # （__dict__ 容错：单测用 __new__ 造的无 init 桩对象，getattr 会被
         #  PyQt 的 __getattr__ 抛 RuntimeError 而不是 AttributeError）
@@ -2210,7 +2287,7 @@ class CodeWebViewer(ServoView):
 
     def _content_md_len(self) -> int:
         """当前内容长度；md 还没生成时向懒回调要一次（只读，不消费引用）。"""
-        n = len(self.__dict__.get("_markdown_text", "") or "")
+        n = len(self._markdown_text or "")
         if n >= self._LIVE_WATCH_MIN_MD or self.__dict__.get("_lazy_markdown_cb") is None:
             return n
         try:
@@ -2495,11 +2572,18 @@ class CodeWebViewer(ServoView):
 
     # 短暂隐藏保持热页，持续离屏时暂停 SVG 播放与帧回读。
     _PAGE_FREEZE_DELAY_MS = 1200
+    _THAW_MEASURE_MS = 220
+    # 结束态终渲染派发后的高度自检延迟（折叠过渡 200ms + 渲染落地）
+    # 恢复可见后补一次主动测高的延迟（等 viewport resize 在 Servo 内落地）
+    _FINISH_MEASURE_MS = 700
 
     def hideEvent(self, event):
         """[MEM] 隐藏后延迟冻结页面，离屏卡片不再持有 GPU/渲染资源。"""
         super().hideEvent(event)
         self._band_input.clear()
+        thaw_timer = self.__dict__.get("_thaw_measure_timer")
+        if thaw_timer is not None:
+            thaw_timer.stop()
         try:
             if getattr(self, "_streaming", False):
                 return
@@ -2516,7 +2600,22 @@ class CodeWebViewer(ServoView):
     def _freeze_page_if_hidden(self) -> None:
         if not self.isVisible() and not getattr(self, "_streaming", False):
             self.runJavaScript("window.pauseSvgPlayback?.(true)")
+            # 冻结后 surface 会被宿主缩到 1×1，标记帧不会再回来；留着 pending
+            # 只会让恢复后的第一次切带被入口短路。
+            self._cancel_band_switch()
             self.setFramesPaused(True)
+
+    def _cancel_band_switch(self) -> None:
+        """作废未完成的绘制带切换（冻结/复用/页面重载前）。"""
+        if self._band_pending is None:
+            return
+        self._band_pending = None
+        self._band_marker_seen = False
+        self._band_retries = 0
+        self._band_input.clear()
+        self._band_release_guard()
+        self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
+        self.update()
 
     def _thaw_page_if_frozen(self) -> None:
         if self._frames_paused:
@@ -2537,6 +2636,18 @@ class CodeWebViewer(ServoView):
             timer.stop()
         # 恢复帧回读及页面动画，再补交隐藏期间累积的内容。
         self._thaw_page_if_frozen()
+        # show 不保证触发 resizeEvent（尺寸可能与隐藏前完全一致），而高度可能在
+        # 隐藏期间就被后台更新改过。强制重发一次 viewport，再延迟补一次主动
+        # 测量：Servo 不保证在恢复可见后自己重排并上报。
+        self._last_resize = None
+        self._resize_page()
+        timer = self.__dict__.get("_thaw_measure_timer")
+        if timer is None:
+            timer = self._thaw_measure_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(self._THAW_MEASURE_MS)
+            timer.timeout.connect(self.remeasure_pinned_layout)
+        timer.start()
         # [PERF] 主题刷新期间不可见 → 跳过 JS 注入，恢复可见时补注入
         # CSS 变量（updateContent 不重载骨架，旧主题色会残留）
         if getattr(self, "_theme_css_pending", False):
@@ -2590,6 +2701,7 @@ class CodeWebViewer(ServoView):
 
     def _on_js_ready(self):
         self._band_input = []
+        self._band_release_guard()
         self._band_pending = None
         self._band_target = 0
         self._band_marker_seen = False
@@ -8905,11 +9017,126 @@ class CodeWebViewer(ServoView):
             i -= 1
         return i >= 0 and md_text[i] in _SENTENCE_END_CHARS
 
+    # ── 流式文本与增量扫描状态（T-014）──────────────────────────────
+    # `_stream_scan` 是全文的增量结构扫描缓存（app/widgets/stream_scan.py）。
+    # 不变式：只有 `_append_markdown_chunk` 能推进它；任何整体赋值都走 setter
+    # 直接置 None（失效而非抛错），历史/编辑/回退路径因此不受影响。
+    @property
+    def _markdown_text(self) -> str:
+        return self.__dict__.get("_md_text", "")
+
+    @_markdown_text.setter
+    def _markdown_text(self, value: str) -> None:
+        self.__dict__["_md_text"] = value
+        self.__dict__["_stream_scan"] = None
+        self.__dict__["_block_scan"] = None
+        self.__dict__["_block_scan_src"] = None
+
+    def _append_markdown_chunk(self, text: str) -> None:
+        """流式追加的唯一推进点：写文本 + 增量推进扫描状态，不走整体赋值。"""
+        from app.widgets.stream_scan import StreamScan
+
+        md = self.__dict__.get("_md_text", "")
+        if not text:
+            return
+        new_md = md + text
+        self.__dict__["_md_text"] = new_md
+        scan = self.__dict__.get("_stream_scan")
+        prev_scanned = scan.scanned if scan is not None else 0
+        _t0 = time.perf_counter()
+        try:
+            if scan is None or len(new_md) < scan.n:
+                scan = StreamScan.full(new_md)
+            else:
+                scan = scan.advance(new_md)
+        except Exception:  # noqa: BLE001 - 缓存层失败只降级，不能冒到 append_text 上游
+            if not self.__dict__.get("_scan_error_logged", False):
+                self.__dict__["_scan_error_logged"] = True
+                logger.exception("[stream-scan] 增量扫描失败，降级为全量重建")
+            self._perf_bump("perf.scan_error", 1)
+            scan = None
+        self.__dict__["_stream_scan"] = scan
+        self._perf_bump("perf.live_tail_scan_ms", (time.perf_counter() - _t0) * 1000.0)
+        if scan is not None:
+            # 首帧 full 的 scanned 已含全文，避免把首帧算成放大。
+            self._perf_bump("perf.live_tail_scan_bytes", max(0, scan.scanned - prev_scanned))
+
+    def _stream_scan_applicable(self, text: str):
+        """返回该文本对应的增量扫描态（None → 调用方走全量）。
+
+        两支：① `text is _md_text` → 全局态（`_render_tail_inline` 吃全文）；
+        ② v2 活动块文本 → 块级态（对象身份绑定，`append_text_block` 重绑定即
+        失效重建）。块级分支 advance-first：块增长时先推进再比 `n`，否则永远 miss。
+        """
+        # 回滚/对照开关：DRIFOX_STREAM_SCAN=0 强制走全量（改前口径，供 A/B 实测）。
+        if os.environ.get("DRIFOX_STREAM_SCAN", "1").strip().lower() in ("0", "false", "no"):
+            return None
+        if not (self.__dict__.get("_streaming") and self.__dict__.get("_is_js_ready")):
+            return None
+        if text is self.__dict__.get("_md_text"):
+            scan = self.__dict__.get("_stream_scan")
+            if scan is not None and len(text) == scan.n:
+                self._perf_bump("perf.scan_global_hit", 1)
+                return scan
+            return None
+        # 块级态默认关闭：383KB 档实测负优化（perform_update_v2 4387ms vs 关闭 1343ms，
+        # 调用次数 664 vs 386），根因待定位（块级 advance 0.73ms/帧 + 渲染调度变化）。
+        # 置 DRIFOX_STREAM_SCAN_BLOCK=1 可开启做后续验证。
+        if os.environ.get("DRIFOX_STREAM_SCAN_BLOCK", "0").strip().lower() not in ("1", "true", "yes"):
+            return None
+        key = self.__dict__.get("_v2_live_key")
+        scan = self.__dict__.get("_block_scan")
+        src = self.__dict__.get("_block_scan_src")
+        if scan is not None and key == self.__dict__.get("_block_scan_key"):
+            if text is src and len(text) == scan.n:
+                self._perf_bump("perf.scan_block_identity", 1)
+                return scan
+            if src is not None and len(text) > scan.n and text.startswith(src):
+                try:
+                    scan = scan.advance(text)
+                except Exception:  # noqa: BLE001 - 块级降级重建，不外溢
+                    scan = None
+                if scan is not None:
+                    self.__dict__["_block_scan"] = scan
+                    self.__dict__["_block_scan_src"] = text
+                    self._perf_bump("perf.scan_block_advance", 1)
+                    return scan
+        from app.widgets.stream_scan import StreamScan
+
+        try:
+            scan = StreamScan.full(text)
+        except Exception:  # noqa: BLE001
+            return None
+        self.__dict__["_block_scan"] = scan
+        self.__dict__["_block_scan_src"] = text
+        self.__dict__["_block_scan_key"] = key
+        self._perf_bump("perf.scan_block_full", 1)
+        return scan
+
+    # ── T-014 性能埋点 ──────────────────────────────────────────────
+    # 键名固定为 perf.*：blocks_ms/blocks_n（块渲染）、live_tail_scan_ms/bytes
+    # （增量扫描）、render_diff_ms（块 diff）、payload_ms/payload_bytes（JS 载荷）。
+    # 派生 scan_amplification = 累计扫描字节 / 最终文本字节（改前 ≈82，目标 ≤2）。
+    def _perf_bump(self, key: str, value) -> None:
+        stats = self.__dict__.get("_perf_stats")
+        if stats is None:
+            stats = {}
+            self.__dict__["_perf_stats"] = stats
+        stats[key] = stats.get(key, 0) + value
+
+    def perf_stats(self) -> dict:
+        stats = dict(self.__dict__.get("_perf_stats") or {})
+        final = len(self.__dict__.get("_md_text", "")) or 1
+        stats["perf.scan_amplification"] = round(
+            stats.get("perf.live_tail_scan_bytes", 0) / final, 2
+        )
+        return stats
+
     def append_chunk(self, text: str):
         if not text:
             return
 
-        self._markdown_text += text
+        self._append_markdown_chunk(text)
 
         # [PERF] 更新流式速度跟踪
         now = time.monotonic_ns()
@@ -9736,7 +9963,7 @@ class CodeWebViewer(ServoView):
                 return
 
             # v1 的段落差量可能在 SVG 内部空行切开。图表统一走完整块渲染。
-            visible = _svg_stream_prefix(self._markdown_text)
+            visible = _svg_stream_prefix(self._markdown_text, self._stream_scan_applicable(self._markdown_text))
             if visible is not self._markdown_text or "<svg" in self._markdown_text.lower():
                 if visible != self._last_rendered_markdown:
                     self._last_rendered_markdown = visible
@@ -9836,7 +10063,7 @@ class CodeWebViewer(ServoView):
                 # \n\n，基线随之下移到最后一个段落边界，故该回退每条消息至多一次。
                 if segs and self._stable_md_len == 0 and self._last_rendered_markdown:
                     if self._streaming:
-                        self._render_tail_inline()
+                        self._render_tail_inline(self._stream_scan_applicable(self._markdown_text))
                     self._refresh_viewer_font_css()
                     self._last_rendered_markdown = self._markdown_text
                     self._sequence_render(self._markdown_text, self._tool_compact_mode)
@@ -9918,7 +10145,7 @@ class CodeWebViewer(ServoView):
                     # （**加粗**、`code`、[链接](url)），直到流式结束全量渲染才
                     # 格式化。将尾部整体行内渲染（单个 convert 保持段落/列表/代码块
                     # 结构正确），替换 DOM 增量节点；未闭合 think/tool 跳过防泄漏。
-                    self._render_tail_inline()
+                    self._render_tail_inline(self._stream_scan_applicable(self._markdown_text))
                 return
 
             # 🐛 修复（大段正文流式期间纯文本滞留）：差量快路径被 _needs_full_render
@@ -9932,7 +10159,7 @@ class CodeWebViewer(ServoView):
             # 期间 markdown 语法（**加粗**、`code`、[链接]）即时格式化。
             if self._streaming:
                 self._rdiag_hit("tail_inline")
-                self._render_tail_inline()
+                self._render_tail_inline(self._stream_scan_applicable(self._markdown_text))
 
             # 刷新字体 CSS var
             self._refresh_viewer_font_css()
@@ -10015,16 +10242,21 @@ class CodeWebViewer(ServoView):
     # 前缀只在段落及围栏均闭合后单独排版，尾部继续流式揭示。
     _LIVE_SLICE_MIN_CHARS = 64  # 单次切片短于此不单独正式化（省一次渲染）
 
-    def _v2_live_slice(self, text: str) -> int:
+    def _v2_live_slice(self, text: str, state=None) -> int:
         """活动文本块「可安全正式化的前缀」长度（绝对偏移）。
 
         从 ``_v2_live_formalized_len`` 往后扫，只吃已闭合段（复用 v1 差量渲染
         的 ``_extract_closed_segments``，它已覆盖流式协议的全部失效模式：fence
         跨空行回溯、think/tool/tag 未闭合不切、句号不作切段边界）。
 
+        `state` 为 `StreamScan` 时不再切片：增量态已把同一套守卫（``` 奇偶、
+        未闭合 tag/chart fence、SVG 前缀）跑完，直接取它的 slice_to。
+
         Returns:
             绝对前缀长度；无可切部分返回当前 ``_v2_live_formalized_len``。
         """
+        if state is not None:
+            return max(self._v2_live_formalized_len, int(state.slice_to))
         base = self._v2_live_formalized_len
         if base >= len(text):
             return base
@@ -10103,7 +10335,7 @@ class CodeWebViewer(ServoView):
                 logger.exception("[render-v2] 前缀切片渲染失败，本批保持纯文本")
                 return False
         self._v2_live_key = live_key_now
-        visible_live_text = _tail_before_unclosed_block(live_text)
+        visible_live_text = _tail_before_unclosed_block(live_text, self._stream_scan_applicable(live_text))
         self._v2_live_sent = visible_live_text
         self._v2_live_formalized_len = slice_to
         self._last_rendered_markdown = self._markdown_text
@@ -10127,8 +10359,9 @@ class CodeWebViewer(ServoView):
         # 容器必须按归属选：思考块（简洁模式 home=tool-content）切到正文容器会
         # 让限高/样式选择器全部命不中（2026-11-02 思考预览无限高根因之一）。
         _container = "tool-content" if (live_reasoning and ctx.compact and not ctx.inline_groups) else "content-placeholder"
+        _t_payload = time.perf_counter()
         try:
-            page.runJavaScript(
+            _js = (
                 "if(typeof window._v2LiveSplit==='function')window._v2LiveSplit("
                 + json.dumps(_container).decode("utf-8")
                 + ","
@@ -10143,6 +10376,9 @@ class CodeWebViewer(ServoView):
                 + ("true" if live_reasoning else "false")
                 + ");"
             )
+            self._perf_bump("perf.payload_bytes", len(_js))
+            page.runJavaScript(_js)
+            self._perf_bump("perf.payload_ms", (time.perf_counter() - _t_payload) * 1000.0)
         except RuntimeError:
             return True
         return True
@@ -10162,6 +10398,9 @@ class CodeWebViewer(ServoView):
         self._v2_live_fence_pos = -1
         self._v2_live_tail_html_pending = None
         self._v2_live_finalize_requested = False
+        # 块级增量扫描态随 live 节点一起失效（key 变化后旧态不再对应任何块）
+        self.__dict__["_block_scan"] = None
+        self.__dict__["_block_scan_src"] = None
 
     def mark_live_tail_finalized(self) -> None:
         """宣告活动正文块已定型（工具调用开始），立即按完成态正式渲染一次。
@@ -10183,7 +10422,10 @@ class CodeWebViewer(ServoView):
     _NEXT_LINE_MARKUP = re.compile(r"\n" + _LINE_MARKUP)
 
     @classmethod
-    def _has_prose_markup(cls, text: str) -> bool:
+    def _has_prose_markup(cls, text: str, state=None) -> bool:
+        if state is not None:
+            # 增量态按同样的字符集/行首正则扫描，且一旦 True 持续（marker 只增）。
+            return bool(state.prose)
         return (
             any(marker in text for marker in "`~*#<>[]_|$\\&")
             or cls._FIRST_LINE_MARKUP.match(text) is not None
@@ -10473,7 +10715,7 @@ class CodeWebViewer(ServoView):
             active = -1
         if active is not None and active >= 0 and blocks[active].get("type") == "text":
             source = blocks[active].get("text") or ""
-            visible = _svg_stream_prefix(source)
+            visible = _svg_stream_prefix(source, self._stream_scan_applicable(source))
             if visible is not source:
                 blocks = list(blocks)
                 blocks[active] = {**blocks[active], "text": visible}
@@ -10502,14 +10744,14 @@ class CodeWebViewer(ServoView):
         # markdown（与 _v2_live_tail_html 的 reasoning 保守口径一致）。
         # 长思考只在结束或切块时定型，活动期间始终保留 96px 流式窗口。
         plain_prose = (live_index is not None and not live_reasoning
-                       and (ctx.compact or "\n\n" not in live_text) and not self._has_prose_markup(live_text))
+                       and (ctx.compact or "\n\n" not in live_text) and not self._has_prose_markup(live_text, self._stream_scan_applicable(live_text)))
         if (
             not plain_prose and live_index is not None
             and not force_full
             and self._v2_live_key == live_key_now
             and not live_reasoning
         ):
-            slice_to = self._v2_live_slice(live_text)
+            slice_to = self._v2_live_slice(live_text, self._stream_scan_applicable(live_text))
             if slice_to > self._v2_live_formalized_len:
                 if self._emit_v2_live_slice(
                     blocks, ctx, live_index, live_key_now, live_text, slice_to, live_reasoning
@@ -10521,12 +10763,13 @@ class CodeWebViewer(ServoView):
             # 新消息或分组末尾首次追加正文才拆首批；已有节点重建时恢复全文。
             # 未闭合的 widget / 图表 fence 内是实现源码。只把 fence 起点之前的
             # 前缀交给 live DOM，闭合后再由切片或尾部 Markdown 一次性渲染成组件。
-            visible_live_text = live_text if live_reasoning else _tail_before_unclosed_block(live_text)
+            visible_live_text = live_text if live_reasoning else _tail_before_unclosed_block(live_text, self._stream_scan_applicable(live_text))
             new_prose = (first_render and len(blocks) == 1) or (
                 not force_full and self._v2_last is not None and live_index >= self._v2_last.total_blocks
             )
             first_burst = new_prose and not live_reasoning and len(live_text) > 8
             visible_initial_text = visible_live_text[:8] if first_burst else visible_live_text
+            _t_blocks = time.perf_counter()
             mr = render_message(
                 blocks,
                 ctx,
@@ -10537,7 +10780,11 @@ class CodeWebViewer(ServoView):
                 live_html=self._v2_live_html(visible_initial_text, reasoning=live_reasoning),
                 previous=None if force_full else self._v2_last,
             )
+            _t_diff = time.perf_counter()
             content_ops, tool_ops = diff_message(None if force_full else self._v2_last, mr)
+            self._perf_bump("perf.render_diff_ms", (time.perf_counter() - _t_diff) * 1000.0)
+            self._perf_bump("perf.blocks_n", 1)
+            self._perf_bump("perf.blocks_ms", (time.perf_counter() - _t_blocks) * 1000.0)
             self._v2_last = mr
             if first_burst:
                 self._v2_first_reveal_until = time.monotonic() + 0.6
@@ -10577,11 +10824,16 @@ class CodeWebViewer(ServoView):
                     live_delta = ""
                     self._v2_live_tail_html_pending = _tail_html
         else:
+            _t_blocks = time.perf_counter()
             mr = render_message(
                 blocks, ctx, active_index=active, char_count=self._streaming, cache=self._block_cache,
                 previous=self._v2_last if self._streaming and not force_full else None,
             )
+            _t_diff = time.perf_counter()
             content_ops, tool_ops = diff_message(None if force_full else self._v2_last, mr)
+            self._perf_bump("perf.render_diff_ms", (time.perf_counter() - _t_diff) * 1000.0)
+            self._perf_bump("perf.blocks_n", 1)
+            self._perf_bump("perf.blocks_ms", (time.perf_counter() - _t_blocks) * 1000.0)
             self._v2_last = mr
             if not self._streaming:
                 self._v2_reset_live()
@@ -10774,10 +11026,13 @@ class CodeWebViewer(ServoView):
                 "}"
             )
         script = "".join(js)
+        self._perf_bump("perf.payload_bytes", len(script))
+        _t_payload = time.perf_counter()
         page.runJavaScript(self._history_content_script(script) if not self._streaming else script)
+        self._perf_bump("perf.payload_ms", (time.perf_counter() - _t_payload) * 1000.0)
         return True
 
-    def _render_tail_inline(self):
+    def _render_tail_inline(self, state=None):
         """把流式未闭合尾部整体行内渲染为 HTML，替换 DOM 增量纯文本节点。
 
         解决：无空行分隔的长段落（大模型常见输出，尤其中文）在流式期间没有
@@ -10791,9 +11046,17 @@ class CodeWebViewer(ServoView):
         data-rendered 标记的节点，后续差量段（updateContentAppend）与全量
         （updateContent）会整体移除替换，无重复。
 
+        `state` 为 `StreamScan` 时：尾块只取到 `tail_cut`（第一个未闭合块起点），
+        两次全量扫描换成缓存值，未闭合块本身仍静默累积。
+
         带哈希缓存：尾部文本未变化（安全定时器重复触发）时跳过重复渲染。
         """
         _tail = self._markdown_text[self._stable_md_len :]
+        if state is not None:
+            _cut = int(state.tail_cut)
+            if _cut <= self._stable_md_len:
+                return
+            _tail = self._markdown_text[self._stable_md_len : _cut]
         if not _tail or not _tail.strip():
             return
         # [P2-8 F1] 增量阈值 + 时间旁路：软边界高频触发下降载为线性。
@@ -10803,17 +11066,21 @@ class CodeWebViewer(ServoView):
         _grown = len(_tail) - getattr(self, "_tail_last_rendered_len", 0)
         if _grown < self._TAIL_INLINE_MIN_DELTA and _since < self._TAIL_INLINE_MIN_INTERVAL_S:
             return
-        # 🐛 未闭合 think/tool：静默累积，不在此渲染（过滤标签会把思考内容
-        # 当正文泄漏显示），等闭合后由差量段/全量渲染处理。
-        if _has_unclosed_think_or_tool(_tail):
-            return
-        # 渲染型 fence 未闭合：静默累积（半截图表代码不能行内渲染成普通代码块，
-        # 闭合后由全量渲染分发 chart-streaming 骨架/真图）
-        if _has_unclosed_chart_fence(_tail):
-            return
+        if state is None:
+            # 未闭合 think/tool：静默累积，不在此渲染（过滤标签会把思考内容
+            # 当正文泄漏显示），等闭合后由差量段/全量渲染处理。
+            if _has_unclosed_think_or_tool(_tail):
+                return
+            # 渲染型 fence 未闭合：静默累积（半截图表代码不能行内渲染成普通代码块，
+            # 闭合后由全量渲染分发 chart-streaming 骨架/真图）
+            if _has_unclosed_chart_fence(_tail):
+                return
         # perf: 每帧 hash(_tail) 全文 O(n) → 滚动 sha256 只 update 新增段
         _h = self._tail_sha_hex()
-        if _h == self._tail_html_hash:
+        # 指纹 =（stable 基线, 尾块前缀长度）：tail 是稳定区之后的前缀切片，
+        # 两者都不变即内容未变。未闭合块增长时前缀不变 → 不再重复渲染同一段。
+        _sig = (self._stable_md_len, len(_tail))
+        if _sig == self.__dict__.get("_tail_html_sig"):
             # hash 命中：内容未变，刷新降载状态基准（与渲染完成处同口径）
             self._tail_last_rendered_len = len(_tail)
             self._tail_last_rendered_ts = _now
@@ -10834,6 +11101,9 @@ class CodeWebViewer(ServoView):
             return
         # 无论结果是否为空都记录哈希（think/tool 尾部返回空串时避免重复计算）
         self._tail_html_hash = _h
+        self._tail_html_sig = _sig
+        # 降载基准必须随成功渲染推进：漏更新会让 _grown 恒等于全 tail 长度，
+        # `_TAIL_INLINE_MIN_DELTA` 永久失效 → 每帧重渲整段 tail（O(n²)）。
         self._tail_last_rendered_len = len(_tail)
         self._tail_last_rendered_ts = _now
         if not html:
@@ -11251,7 +11521,7 @@ class CodeWebViewer(ServoView):
             # （快照可能切在块中间，extra 检不出 open 标签 → 检测用全量 latest）：
             # 回补后会在下一次全量渲染被卡片/图表替换 → "文字闪现后消失"
             if (
-                _svg_stream_prefix(latest) is not latest
+                _svg_stream_prefix(latest, self._stream_scan_applicable(latest)) is not latest
                 or "<svg" in extra.lower()
                 or _has_unclosed_registered_tag(latest)
                 or _has_unclosed_think(latest)
@@ -11539,6 +11809,13 @@ class CodeWebViewer(ServoView):
                 仍全部同步执行。
         """
         self._streaming = False
+        # [T-014] 埋点落日志：源码运行（_diag_trace_enabled）时输出本卡扫描放大比，
+        # 供 text5mb 档从 bench 日志直接读取，不依赖外部探针。
+        if _diag_trace_enabled():
+            try:
+                logger.debug(f"[stream-scan] perf={self.perf_stats()}")
+            except Exception:  # noqa: BLE001
+                pass
         # 🆕 差量收尾判定必须在 [B1] 清空**前**取样：_should_incremental_finalize
         # 以 _stable_md_len > 0 为第二守卫，B1 先清零会让判定恒 False（env=1 下
         # 差量收尾静默失效）。走差量时 [B1] 不清 _stable_md_len/_stable_html，
@@ -11646,14 +11923,31 @@ class CodeWebViewer(ServoView):
             self._schedule_render(immediate=True)
         else:
             self._schedule_render(immediate=False)
+        self._arm_finish_measure()
         # 简洁模式：流式结束后自动折叠工具与思考区（收起为"工具与思考 · 分项计数"
         # 标题栏）。坞态归位 + 折叠由 MessageCard.finish_streaming 统一触发
         # （需 Python 端 _streaming/_has_active_tools 判据，viewer 侧无此状态，
         # 故不在此处调用）；非简洁模式保持流式结束后的展开态不变。
 
+    def _arm_finish_measure(self) -> None:
+        """终渲染派发后延迟补一次高度自检。
+
+        结束态高度终值依赖 JS 单报一次（折叠过渡感知上报）。Servo 不保证再
+        触发 ResizeObserver，单报丢失就没有第二次机会 → 卡片停在旧高度，
+        下方整片空白。值已一致时只多一条 IPC；不一致时把卡片拉回真实高度。
+        """
+        timer = self.__dict__.get("_finish_measure_timer")
+        if timer is None:
+            timer = self._finish_measure_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(self._FINISH_MEASURE_MS)
+            timer.timeout.connect(self.remeasure_pinned_layout)
+        timer.start()
+
     def _on_finish_defer_timeout(self):
         """折叠过渡结束后的终渲染派发（见 finish_streaming 串行化注释）。"""
         self._schedule_render(immediate=self._finish_defer_immediate)
+        self._arm_finish_measure()
 
     def _will_collapse_tool_section(self) -> bool:
         """本次结束是否会触发工具区折叠过渡。

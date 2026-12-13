@@ -14049,7 +14049,9 @@ class OpenAIChatToolWindow(ToolWindow):
 
             # ── 收集下方（未来方向）需要回收的卡片 ──
             below_widgets = []
-            for batch_idx in range(active_end, len(self._batch_cards)):
+            # 由远到近：池容量有限时最后入池的才是「最可能回滚」的最近批次，
+            # 由近到远会让最远的批次占满池、最近的反被 pop(0) 淘汰（命中率≈0）。
+            for batch_idx in range(len(self._batch_cards) - 1, active_end - 1, -1):
                 # 🛡️ 同上：range 上界在创建时求值，防执行中列表被收缩后越界
                 if batch_idx >= len(self._batch_cards):
                     break

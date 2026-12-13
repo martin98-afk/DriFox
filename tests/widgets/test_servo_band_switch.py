@@ -1,0 +1,83 @@
+# -*- coding: utf-8 -*-
+"""绘制带切换的标记帧判定（Servo 长卡片空白回归）。
+
+背景
+----
+长卡片只绘制当前可见带，切带靠「在页面左上角画一个随机色标记，收到带标记
+的帧后撤下，再采纳下一帧」确认合成。Servo 共享内存回传的是**脏行区间**
+（first_row..end_row），增量帧顶部是上一帧残留。原实现拿 pixels[:4] 判标记
+不看 first_row，增量帧会把旧像素误认成标记帧，随后又把真正的新帧丢弃，
+_paint_y 与页面位置错开 —— 真机表现为滚到底/折叠展开后下方一整片空白。
+"""
+
+import pytest
+
+from app.widgets.card_viewers import CodeWebViewer
+
+_MARKER = b"\x11\x22\x33\xff"
+
+
+def _viewer_stub(**extra):
+    view = CodeWebViewer.__new__(CodeWebViewer)
+    view.__dict__.update(
+        {
+            "_band_pending": _MARKER,
+            "_band_target": 400,
+            "_band_marker_seen": False,
+            "_band_input": [],
+            "_paint_y": 0,
+            "_image_y": 0,
+            "_image": None,
+            "_image_generation": 0,
+            "_band_retries": 0,
+        }
+    )
+    view.__dict__["_send"] = lambda *a, **k: None
+    view.__dict__["runJavaScript"] = lambda *a, **k: None
+    view.__dict__["update"] = lambda *a, **k: None
+    view.__dict__.update(extra)
+    return view
+
+
+@pytest.mark.parametrize("first", [1, 5, 100])
+def test_incremental_frame_never_fakes_the_marker(qapp, first):
+    """脏行不从 0 开始时，顶部像素是旧残留，不能当成标记帧。"""
+    view = _viewer_stub()
+    pixels = _MARKER + b"\x00" * 64
+    view._present_frame(pixels, 8, 9, first=first, end=9, generation=0)
+    assert view._band_marker_seen is False
+    assert view._band_pending == _MARKER
+    assert view._paint_y == 0
+
+
+def test_full_frame_with_marker_confirms_switch(qapp):
+    """脏行从 0 开始且首像素命中标记 → 确认合成完成，但先不采纳这一帧。"""
+    view = _viewer_stub()
+    view._present_frame(_MARKER + b"\x00" * 64, 8, 9, first=0, end=9, generation=0)
+    assert view._band_marker_seen is True
+    assert view._band_pending == _MARKER
+    assert view._paint_y == 0
+def test_empty_document_window_does_not_shrink_card(qapp):
+    """容器清空→重建窗口：h=11 且 dom_text_len=0，不能把长卡缩成 40。"""
+    view = _viewer_stub(
+        _markdown_text="正文" * 400,
+        _dom_text_len=0,
+        _document_height=2400,
+        _frames_paused=False,
+        _height_report_pending=True,
+        _finish_t0=0.0,
+    )
+    view._on_height_reported(11)
+    assert view._document_height == 2400
+
+
+
+
+def test_band_guard_timeout_drops_pending_without_touching_height(qapp):
+    """标记帧迟迟不到：作废等确认状态，不重排、不改高度，等下一拍重切。"""
+    view = _viewer_stub()
+    view._on_band_guard_timeout_impl()
+    assert view._band_pending is None
+    assert view._band_marker_seen is False
+    assert view._band_retries == 1
+    assert view._paint_y == 0
