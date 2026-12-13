@@ -15,6 +15,7 @@
 import base64
 import difflib
 import fnmatch
+import threading
 import os
 import re
 from uuid import uuid4
@@ -154,14 +155,14 @@ _GREP_PARALLEL = False
 
 _GREP_EXCLUDE_DIRS = frozenset(
     {
-        ".drifox*", ".mypy_cache", ".git", "node_modules", "__pycache__",
+        ".drifox*", ".worktrees", ".mypy_cache", ".git", "node_modules", "__pycache__",
         "venv", ".venv", "dist", "build", ".idea", ".vscode", "logs",
     }
 )
 
 _SCAN_EXCLUDE_DIRS = frozenset(
     {
-        ".drifox", ".mypy_cache*", ".git*", "node_modules*", "__pycache__",
+        ".drifox", ".worktrees", ".mypy_cache*", ".git*", "node_modules*", "__pycache__",
         "venv*", ".venv*", "dist*", "build*", ".idea*", ".vscode*",
         ".pytest_cache*", ".tox*", "site-packages*", ".eggs*",
         ".ipynb_checkpoints*", "htmlcov*", ".ruff_cache*",
@@ -196,6 +197,7 @@ _file_mtimes: Dict[str, float] = {}
 # 是长时间运行内存缓慢爬升的隐蔽来源之一。
 # Python 3.7+ dict 保持插入顺序，超限时弹出最早插入项即为 FIFO 淘汰。
 _FILE_MTIMES_MAX = 2000
+_MTIME_LOCK = threading.Lock()
 
 
 def _mtimes_state(tool_ctx=None) -> Dict[str, float]:
@@ -228,12 +230,14 @@ def _record_mtime(tool_ctx, full_path: Path) -> None:
     （window_state 场景下外部持有同一引用，替换会导致窗口隔离失效）。
     """
     try:
-        d = _mtimes_state(tool_ctx)
-        d[str(full_path)] = full_path.stat().st_mtime
-        overflow = len(d) - _FILE_MTIMES_MAX
-        if overflow > 0:
-            for _ in range(overflow):
-                d.pop(next(iter(d)), None)
+        mtime = full_path.stat().st_mtime
+        with _MTIME_LOCK:
+            d = _mtimes_state(tool_ctx)
+            d[str(full_path)] = mtime
+            overflow = len(d) - _FILE_MTIMES_MAX
+            if overflow > 0:
+                for _ in range(overflow):
+                    d.pop(next(iter(d)), None)
     except OSError:
         pass
 
@@ -775,7 +779,7 @@ _GREP_SCHEMA = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "正则搜内容，默认跳过 .drifox*/logs 等目录，可显式指定 path。",
+        "description": "正则搜内容，默认跳过 .worktrees、.drifox*、logs；大仓库请限定 path，可直接指定排除目录。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -784,6 +788,7 @@ _GREP_SCHEMA = {
                 "include": {"type": "string", "description": "文件过滤模式 (如 '*.py')"},
                 "context": {"type": "integer", "minimum": 0, "maximum": 50, "description": "每处匹配前后各取几行，默认 0"},
                 "files_only": {"type": "boolean", "description": "仅返回命中文件的路径"},
+                "max_files": {"type": "integer", "minimum": 1, "description": "候选文件扫描上限，超出报错，不返回不完整统计"},
                 "max_matches": {"type": "integer", "minimum": 1, "description": "最多返回的命中行数，files_only 时按文件计"},
             },
             "required": ["pattern"],
@@ -870,6 +875,9 @@ def _grep_impl(tool_ctx, **kwargs):
         context = int(kwargs.get("context", 0))
         if not 0 <= context <= 50:
             return ToolResult(False, error="context 必须在 0 到 50 之间")
+        max_files = kwargs.get("max_files")
+        if max_files is not None and (type(max_files) is not int or max_files < 1):
+            return ToolResult(False, error="max_files 必须是正整数")
         limit = kwargs.get("max_matches")
         if limit is not None:
             limit = int(limit)
@@ -887,10 +895,14 @@ def _grep_impl(tool_ctx, **kwargs):
             if single_file:
                 yield search_root
                 return
+            scanned = 0
             for root, dirs, names in os.walk(search_root):
                 dirs[:] = sorted(d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS))
                 for name in sorted(names):
                     if not include or fnmatch.fnmatch(name, include):
+                        scanned += 1
+                        if max_files is not None and scanned > max_files:
+                            raise ValueError("[scan_limit] 超过 max_files，请缩小 path 或 include")
                         yield Path(root) / name
 
         def search_file(fp, remaining=None):
@@ -1004,6 +1016,8 @@ _GLOB_SCHEMA = {
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "匹配模式，如 *.py、src/**/*.ts"},
+                "include_hidden": {"type":"boolean", "description":"通配符也匹配点文件和点目录；保留默认排除项"},
+                "max_entries": {"type":"integer", "minimum":1, "description":"扫描目录项上限，超出报错，请缩小 path"},
                 "path": {"type": "string", "description": "搜索起始路径 (默认当前目录)", "default": "."},
                 "offset": {"type": "integer", "minimum": 0, "description": "跳过条数，续页用 next_offset"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每页条数，默认 100"},
@@ -1014,7 +1028,7 @@ _GLOB_SCHEMA = {
 }
 
 
-def _glob_paths(root: Path, pattern: str):
+def _glob_paths(root: Path, pattern: str, *, include_hidden=False, max_entries=None):
     """按路径段遍历，排除目录在进入前剪枝；同一路径只返回一次。"""
     pat = Path(pattern.replace("\\", "/"))
     if pat.is_absolute():
@@ -1033,13 +1047,24 @@ def _glob_paths(root: Path, pattern: str):
     # 多个 ** 才可能重复到达同一状态；普通递归只缓存最近读取的目录。
     seen = set() if parts.count("**") > 1 else None
 
+    remaining = max_entries
+    if remaining is not None and (type(remaining) is not int or remaining < 1):
+        raise ValueError("max_entries 必须是正整数")
+
     @lru_cache(maxsize=8)
     def entries_of(folder):
+        nonlocal remaining
         # scandir 一次拿目录项，is_dir/is_symlink 走 DirEntry 的 stat 缓存；
         # 返回 DirEntry 而非 Path，命中判定与递归判断都不再重复 stat。
         try:
             with os.scandir(folder) as it:
-                items = list(it)
+                if remaining is None:
+                    items = list(it)
+                else:
+                    items = list(islice(it, remaining + 1))
+                    remaining -= len(items)
+                    if remaining < 0:
+                        raise ValueError("[scan_limit] 超过 max_entries，请缩小 path")
         except OSError:
             return ()
         return sorted(items, key=lambda e: (e.name.casefold(), e.name))
@@ -1055,7 +1080,10 @@ def _glob_paths(root: Path, pattern: str):
         if part == "**" and not last:
             yield from visit(folder, index + 1)
         for entry in entries_of(folder):
-            if _excluded_dir(entry.name, _GREP_EXCLUDE_DIRS) or (entry.name.startswith(".") and not part.startswith(".")):
+            if entry.name.startswith(".") and not include_hidden and not part.startswith("."):
+                continue
+            # 插件清单目录不是宿主数据目录；仅对这个精确名称豁免 .drifox*。
+            if entry.name != ".drifox-plugin" and _excluded_dir(entry.name, _GREP_EXCLUDE_DIRS):
                 continue
             if not fnmatch.fnmatch(entry.name, part):
                 continue
@@ -1081,7 +1109,9 @@ def _glob_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"Path not found: {path}")
         if not search_path.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
-        paths = (_display_path(workdir, p, str(p)).replace("\\", "/") for p in _glob_paths(search_path, pattern))
+        matches = _glob_paths(search_path, pattern, include_hidden=kwargs.get("include_hidden", False),
+                              max_entries=kwargs.get("max_entries"))
+        paths = (_display_path(workdir, p, str(p)).replace("\\", "/") for p in matches)
         page = _path_page(paths, "匹配路径:", kwargs, structured=tool_ctx.get("structured_result"))
         if page.success and "\n" not in page.content and not kwargs.get("offset"):
             return ToolResult(True, content=f"未找到匹配: {pattern}", data=page.data)
@@ -1341,7 +1371,7 @@ def register(registry):
         summarize=_make_file_summarize("read"),
         # provides_image：读取图片时返回 image_data（协议 B），供 chat_worker 视觉模型注入
         result_view=_read_result_view,
-        metadata={"permission_arg": "filePath", "provides_image": True},
+        metadata={"permission_arg": "filePath", "provides_image": True, "ptc_parallel": True},
     )
     registry.register(
         "write", _WRITE_SCHEMA, impl=_write_impl,
@@ -1386,6 +1416,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("grep"),
         summarize=_make_file_summarize("grep"),
+        metadata={"ptc_parallel": True},
     )
     registry.register(
         "list", _LIST_SCHEMA, impl=_list_impl,
@@ -1395,6 +1426,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("list"),
         summarize=_make_file_summarize("list"),
+        metadata={"ptc_parallel": True},
     )
     registry.register(
         "glob", _GLOB_SCHEMA, impl=_glob_impl,
@@ -1404,6 +1436,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("glob"),
         summarize=_make_file_summarize("glob"),
+        metadata={"ptc_parallel": True},
     )
     registry.register(
         "scan_repo", _SCAN_REPO_SCHEMA, impl=_scan_repo_impl,

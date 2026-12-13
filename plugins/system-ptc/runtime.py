@@ -3,14 +3,39 @@
 _BOOT = """
 'use strict';
 const request = (op, name, args) => JSON.parse(__call(JSON.stringify([op, name, args])));
-const call = (name, args = {}) => request('call', name, args);
+function unwrap(reply) {
+    if (!reply.ok) throw Object.assign(new Error(reply.error), {code:reply.code});
+    return reply.value;
+}
+function outcome(reply) {
+    if (!reply.ok) return reply;
+    const value = reply.value;
+    return {...value, ok:true, error:null, data:value.data ?? value};
+}
+let collecting = false;
+function invoke(name, args = {}, strict = false) {
+    if (collecting) return {name, args};
+    const reply = request('call', name, args);
+    return strict ? unwrap(reply) : outcome(reply);
+}
+function parallel(jobs) {
+    if (collecting || !Array.isArray(jobs)) throw new Error('并行需要非嵌套调用数组');
+    if (!jobs.length) return [];
+    let rows;
+    collecting = true;
+    try { rows = jobs.map(job => typeof job === 'function' ? job() : job); }
+    finally { collecting = false; }
+    return request('parallel', null, {jobs:rows}).map(outcome);
+}
 const tools = new Proxy(Object.create(null), {
     get(_, key) {
-        if (key === 'call') return call;
-        if (key === 'names') return () => request('names', null, {});
-        if (key === 'schema') return name => request('schema', name, {});
+        if (key === 'call') return (name,args) => invoke(name,args);
+        if (key === 'require') return (name,args) => invoke(name,args,true);
+        if (key === 'parallel') return parallel;
+        if (key === 'names') return () => unwrap(request('names', null, {}));
+        if (key === 'schema') return name => unwrap(request('schema', name, {}));
         if (typeof key !== 'string' || key === 'then') return undefined;
-        return (args = {}) => call(key, args);
+        return args => invoke(key, args, true);
     }
 });
 let emitted = false, output;
@@ -26,7 +51,7 @@ def run(pipe, program):
             if not isinstance(frame, str) or len(frame) > 16384:
                 raise ValueError("请求过长")
             pipe.send_bytes(b"?" + frame.encode())
-            return pipe.recv_bytes(2**21).decode()
+            return pipe.recv_bytes(9 * 1024 * 1024).decode()
 
         vm = quickjs.Context()
         vm.set_memory_limit(32 * 1024 * 1024)

@@ -413,3 +413,68 @@ def test_legacy_host(worker):
     ctx = {"is_cancelled": lambda: False, "dispatch_readonly": lambda *_: {"text": "ok"}}
     assert entry.impl(ctx, "emit(tools.read({path:'x'}).text)", "测试").content == '"ok"'
     assert not entry.impl(ctx, "tools.write({});emit(1)", "测试").success
+
+
+
+def test_recoverable_call(worker):
+    output = invoke(worker, """
+        const miss=tools.call('read',{path:'absent'});
+        const bad=tools.call('read',{path:'a.py',endline:502});
+        const unknown=tools.call('not_registered');
+        let caught=false;
+        try { tools.require('read',{path:'absent'}); } catch (e) { caught=!!e.message; }
+        const ok=tools.call('read',{path:'b.py'});
+        emit([miss.ok,!!miss.error,bad.ok,unknown.ok,caught,ok.ok,ok.data.text,ok.text]);
+    """)
+    assert json.loads(output)==[False,True,False,False,True,True,'x = 42','x = 42'],output
+
+
+def test_fail_closed_and_separate_budgets(worker,monkeypatch):
+    g=ToolRegistry.get_instance().get('programmatic').impl.__globals__
+    monkeypatch.setitem(g,'_MAX_CALLS',1)
+    assert invoke(worker,"tools.names();tools.schema('read');emit(tools.read({path:'b.py'}).text)")=='"x = 42"'
+    assert '上限' in invoke(worker,"tools.call('read',{path:'missing'});try{tools.list()}catch{}emit('oops')")
+    monkeypatch.setitem(g,'_MAX_QUERIES',1)
+    assert '上限' in invoke(worker,"tools.names();tools.schema('read');emit(1)")
+    worker.permission_check_callback=lambda n,a:'deny' if n=='read' else 'allow'
+    assert '未获批准' in invoke(worker,"try{tools.call('read',{path:'b.py'})}catch{}emit('oops')")
+
+
+def test_parallel_overlap_order_and_errors(worker,monkeypatch):
+    import threading
+    barrier=threading.Barrier(2,timeout=3)
+    entry=ToolRegistry.get_instance().get('read')
+    original=entry.impl
+    def observed(tool_ctx,**kw):
+        if kw['path'] in ('a.py','b.py'):
+            barrier.wait()
+        return original(tool_ctx,**kw)
+    monkeypatch.setattr(entry,'impl',observed)
+    output=invoke(worker,"""
+        const r=parallel(['b.py','missing','a.py'].map(path=>()=>tools.read({path})));
+        emit([r[0].text,r[1].ok,r[2].text.includes('hello')]);
+    """)
+    assert json.loads(output)==['x = 42',False,True],output
+
+
+def test_parallel_rejects_writes_and_over_budget(worker,tmp_path,monkeypatch):
+    expose(worker,'write')
+    code="parallel([()=>tools.write({path:'bad.txt',content:'x',description:'测试'})]);emit(1)"
+    assert '并行' in invoke(worker,code)
+    assert not (tmp_path/'bad.txt').exists()
+    monkeypatch.setitem(ToolRegistry.get_instance().get('programmatic').impl.__globals__,'_MAX_CALLS',1)
+    assert '上限' in invoke(worker,"tools.parallel([{name:'list'},{name:'list'}]);emit(1)")
+
+
+def test_hidden_manifests_and_worktree_search(worker,tmp_path):
+    for name in ['plugins/a/.drifox-plugin/plugin.json','.worktrees/w/test.py','.other/d.txt','.drifox/private.txt','.git/data.txt']:
+        p=tmp_path/name
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_bytes(b'ptc-marker')
+    output=invoke(worker,"""
+        const manifests=tools.glob({pattern:'plugins/*/.drifox-plugin/plugin.json'}).items;
+        const hidden=tools.glob({pattern:'**/*.txt',include_hidden:true}).items;
+        const query={pattern:'ptc-marker',include:'*.py'};
+        emit([manifests,hidden,tools.grep(query).text.includes('test.py'),tools.grep({...query,path:'.worktrees'}).text.includes('test.py')]);
+    """)
+    assert json.loads(output)==[['plugins/a/.drifox-plugin/plugin.json'],['.other/d.txt'],False,True],output

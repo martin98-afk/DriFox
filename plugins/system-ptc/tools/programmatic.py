@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import runpy
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app.tools.result import ToolResult
@@ -11,18 +12,21 @@ from app.tools.result import ToolResult
 _LEGACY = dict.fromkeys(("read", "list", "glob", "grep"), "plugin:system-core")
 _RUNTIME = str(Path(__file__).resolve().parents[1] / "runtime.py")
 _MAX_CALLS = 128
+_MAX_QUERIES = 256
+_PARALLELISM = 4
 _SCHEMA = {
     "type": "function",
     "function": {
         "name": "programmatic",
         "description": (
-            "本地 PTC：主会话用同步 JavaScript 串行编排工具，最多 128 步，仅返回最后一次 emit(value)。"
-            "tools.names() 列候选，tools.schema(name) 查参数，tools.xxx(args) 或 tools.call(name,args) 调用；"
-            "MCP 用完整名。普通结果 {text,data?,artifacts?,has_image?}。每步独立审批，失败即停，已执行操作不回滚。"
-            "禁止递归；无 Node 或异步接口。简单单步请直接调用。"
-            "tools.glob({pattern,path?,offset?,limit?})、tools.list({path?,offset?,limit?}) 返回 {items,next_offset}；"
+            "本地 PTC：同步 JS 编排，128 次动作、256 次查询，仅返回最后一次 emit(value)。"
+            "tools.names() 列候选，tools.schema(name) 查参数。tools.call(name,args) 返回 {ok,error,data,text?}，"
+            "tools.require(name,args) 或 tools.xxx(args) 失败抛错，可 try/catch。权限拒绝、取消和预算超限强制停止。"
+            "parallel([()=>tools.read({path:'a'}),()=>tools.list()]) 按序返回结果，仅并行安全只读工具，最多4路。"
+            "每步独立审批，副作用不回滚。MCP 用全名。禁止递归、Node 和异步。单步直接调用。"
+            "tools.glob({pattern,path?,offset?,limit?,include_hidden?,max_entries?})、tools.list({path?,offset?,limit?}) 返回 {items,next_offset}；"
             "tools.read({path,startline?,endline?}) 返回 {text,next_startline}，默认 500 行，续页字段为 null 表示结束；"
-            "tools.grep({pattern,path?,include?,files_only?,max_matches?}) 返回 {text}。"
+            "tools.grep({pattern,path?,include?,files_only?,max_matches?,max_files?}) 返回 {text}，大仓库请限定 path。"
             "例：const xs=tools.glob({pattern:'**/*.py',limit:20}).items; emit(xs.filter(x=>x.includes('test')));"
         ),
         "parameters": {
@@ -58,16 +62,91 @@ def _normalize(name, args):
             raise ValueError("grep 每次限 1–500 处命中")
 
 
-def _serve(pipe, dispatch, cancelled, deadline, describe=None):
+def _request(op, name, args, dispatch, describe, deadline, lookup):
+    if not isinstance(args, dict) or (op != "names" and (not isinstance(name, str) or not name)):
+        return {"ok": False, "code": "arguments", "error": "需要工具名和对象参数", "data": None}
+    try:
+        if op == "call":
+            if not describe:
+                if name not in _LEGACY:
+                    raise PermissionError("旧宿主仅支持四个只读工具")
+                _normalize(name, args)
+            value = dispatch(name, args, deadline)
+        elif describe:
+            value = describe(name if op == "schema" else None)
+        elif op == "names":
+            value = sorted(_LEGACY)
+        else:
+            raise PermissionError("当前宿主未提供工具定义查询")
+        return {"ok": True, "value": value}
+    except PermissionError as exc:
+        # 未注册的拼写错误可恢复；真实工具、MCP、转发器的授权失败始终终止。
+        if not lookup or name in _LEGACY or not name or name.startswith("mcp__") or lookup(name):
+            raise
+        if str(exc) != f"子工具不可用：{name}":
+            raise
+        return {"ok": False, "code": "unavailable", "error": str(exc), "data": None}
+    except ValueError as exc:
+        # 旧宿主把执行阶段的目标换代也包装成 ValueError；此类拒绝不可恢复。
+        if "审批期间" in str(exc) and "已变更" in str(exc):
+            raise PermissionError(str(exc)) from exc
+        code = "scan_limit" if "[scan_limit]" in str(exc) else "tool_error"
+        return {"ok": False, "code": code, "error": str(exc)[:500], "data": None}
+
+
+def _parallel(jobs, lookup, run):
+    # 先检查整批，再启动任务；不接受转发、交互工具或未声明并行安全的实现。
+    planned = []
+    for job in jobs:
+        name = job.get("name") if isinstance(job, dict) else None
+        entry = lookup(name) if lookup and isinstance(name, str) else None
+        if (not entry or entry.danger != "safe" or entry.metadata.get("ptc_parallel") is not True
+            or any(entry.metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))):
+            raise PermissionError(f"工具不允许并行：{name}")
+        planned.append((entry, job.get("args", {})))
+
+    def execute(item):
+        entry, args = item
+        if lookup(entry.name) is not entry:
+            raise PermissionError("并行工具已变更")
+        return run("call", entry.name, args)
+
+    with ThreadPoolExecutor(max_workers=_PARALLELISM, thread_name_prefix="ptc") as pool:
+        yield from pool.map(execute, planned, buffersize=_PARALLELISM)
+
+
+def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
     remaining = 8 * 1024 * 1024
-    calls = 0
+    calls = queries = 0
     artifacts = []
     todos = None
-    while True:
+
+    def check():
         if cancelled():
             raise InterruptedError("程序已取消")
         if time.monotonic() >= deadline:
             raise TimeoutError("程序执行超时")
+
+    def run(op, name, args):
+        check()
+        return _request(op, name, args, dispatch, describe, deadline, lookup)
+
+    def encode(reply):
+        nonlocal remaining, todos
+        check()
+        data = json.dumps(reply, ensure_ascii=False, allow_nan=False).encode()
+        remaining -= len(data)
+        if len(data) > 1024 * 1024 or remaining < 0:
+            raise ValueError("工具结果过大（单次 1 MiB，累计 8 MiB），请缩小读取范围")
+        value = reply.get("value")
+        if isinstance(value, dict) and describe:
+            artifacts.extend(value.get("artifacts") or [])
+            if "todos" in value:
+                todos = value["todos"]
+        return data
+
+    while True:
+        check()
         if not pipe.poll(0.05):
             continue
         frame = pipe.recv_bytes(65537)
@@ -78,42 +157,31 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None):
             if len(frame) > 32769:
                 raise ValueError("输出超过 32 KiB")
             json.loads(payload)
-            return ToolResult(True, content=payload, data={"calls": calls}, artifacts=artifacts or None, todos=todos)
+            return ToolResult(True, content=payload, data={"calls": calls, "queries": queries}, artifacts=artifacts or None, todos=todos)
         if not frame.startswith(b"?"):
             raise ValueError("无效的子调用")
         message = json.loads(payload)
         if not isinstance(message, list) or len(message) != 3:
             raise ValueError("仅允许通过 tools 接口发起调用")
         op, name, args = message
-        if op not in ("names", "schema", "call") or not isinstance(args, dict):
-            raise ValueError("无效的接口或参数")
-        if op != "names" and (not isinstance(name, str) or not name):
-            raise ValueError("工具名必须为非空字符串")
-        calls += 1
-        if calls > _MAX_CALLS:
-            raise ValueError(f"超过 {_MAX_CALLS} 次调用上限")
-        if op == "call":
-            if not describe and name not in _LEGACY:
-                raise PermissionError("当前宿主仅支持四个只读工具，加载新版宿主后可用动态编排")
-            if not describe:
-                _normalize(name, args)
-            value = dispatch(name, args, deadline)
-            if describe and isinstance(value, dict):
-                artifacts.extend(value.get("artifacts") or [])
-                if "todos" in value:
-                    todos = value["todos"]
-        elif describe:
-            value = describe(name if op == "schema" else None)
-        elif op == "names":
-            value = sorted(_LEGACY)
+        if op in ("names", "schema"):
+            queries += 1
+            if queries > _MAX_QUERIES:
+                raise ValueError(f"超过 {_MAX_QUERIES} 次查询上限")
+            data = encode(run(op,name,args))
+        elif op in ("call", "parallel"):
+            jobs = args.get("jobs") if op == "parallel" and isinstance(args, dict) else None
+            if op == "parallel" and (not isinstance(jobs, list) or not jobs):
+                raise ValueError("并行需要非空调用数组")
+            calls += len(jobs) if jobs else 1
+            if calls > _MAX_CALLS:
+                raise ValueError(f"超过 {_MAX_CALLS} 次调用上限")
+            if jobs:
+                data = b"[" + b",".join(encode(item) for item in _parallel(jobs, lookup, run)) + b"]"
+            else:
+                data = encode(run(op,name,args))
         else:
-            raise PermissionError("当前宿主未提供工具定义查询")
-        if cancelled() or time.monotonic() >= deadline:
-            raise InterruptedError("子调用已取消或超时")
-        data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
-        remaining -= len(data)
-        if len(data) > 1024 * 1024 or remaining < 0:
-            raise ValueError("工具结果过大（单次 1 MiB，累计 8 MiB），请缩小读取范围")
+            raise ValueError("无效的接口")
         pipe.send_bytes(data)
 
 
@@ -125,6 +193,9 @@ def _impl(tool_ctx, code, description, timeout=20):
     dispatch = tool_ctx.get("dispatch_tool") or tool_ctx.get("dispatch_readonly")
     if not dispatch:
         return ToolResult(False, error="当前执行环境未接入主会话审批，不能执行本地 PTC")
+    pool = tool_ctx.get("capabilities")
+    api = pool["tool.read"]() if pool is not None and "tool.read" in pool else None
+    lookup = api["get"] if api else None
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe()
     # 动态加载的插件模块不可按名称重新导入，用标准库入口加载固定的插件脚本。
@@ -133,7 +204,7 @@ def _impl(tool_ctx, code, description, timeout=20):
         proc.start()
         child.close()
         return _serve(
-            parent, dispatch, tool_ctx["is_cancelled"], time.monotonic() + timeout, tool_ctx.get("describe_tools")
+            parent, dispatch, tool_ctx["is_cancelled"], time.monotonic() + timeout, tool_ctx.get("describe_tools"), lookup
         )
     except EOFError:
         return ToolResult(False, error="本地 PTC 进程异常退出")
