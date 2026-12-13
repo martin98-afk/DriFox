@@ -679,6 +679,10 @@ class ConfigSyncService(QObject):
                                 changes.append((item, records))
                         elif value != old and now.get(item.group, {}).get(item.name) == old:
                             changes.append((item, item.serializer.deserialize(value)))
+                if changes:
+                    # 合并结果落盘前先整份快照：冲突取云端时，本地值不能只
+                    # 存在于内存里（backups/sync 保留最近 5 份）。
+                    self._backup_local_unit("app.config", self._config_path)
                 for item, value in changes:
                     cfg.set(item, value, save=False)
                 if changes:
@@ -2522,6 +2526,9 @@ class ConfigSyncService(QObject):
             if not isinstance(_data, dict):
                 raise ValueError("配置不是 JSON 对象")
             _clean_config(_data, outbound=True)
+            from app.core.sync.repository import drop_local_keys
+
+            drop_local_keys(_data)
             return json.dumps(_data, ensure_ascii=False, indent=2).encode("utf-8")
         except Exception as _e:
             logger.warning(f"[ConfigSync] 配置无法解析，跳过上传: {_e}")

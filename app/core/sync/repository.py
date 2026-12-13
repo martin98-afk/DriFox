@@ -354,7 +354,19 @@ LOCAL_KEYS = {
     ("MCP", "Servers"),
     ("PersonalInfo", "RepoConnected"),
     ("PersonalInfo", "RepoAuto"),
+    # 本机上次选中的模型：每台机器各自的选择，存 cache/app_state.json。
+    # 参与同步会让两端各选一次模型就永久报「两端均有修改」。
+    ("LLM", "SelectedModel"),
 }
+
+
+def drop_local_keys(data):
+    """剔除只属于本机的字段：旧版本可能把它们留在云端，不参与比较也不上传。"""
+    for group, key in LOCAL_KEYS:
+        section = data.get(group)
+        if isinstance(section, dict):
+            section.pop(key, None)
+    return data
 
 
 def _portable_url(url):
@@ -479,10 +491,10 @@ def _archive_conflicts(path, conflicts):
             encoding="utf-8",
         )
         logger.warning(
-            f"[Sync] {len(conflicts)} 个集合元素两端都改过，已采用云端值，本地值留档到 {dest}"
+            f"[Sync] {len(conflicts)} 个配置项两端都改过，已采用云端值，本地值留档到 {dest}"
         )
     except OSError:
-        logger.warning(f"[Sync] {len(conflicts)} 个集合元素两端都改过，本地值留档失败")
+        logger.warning(f"[Sync] {len(conflicts)} 个配置项两端都改过，本地值留档失败")
 
 def transfer(repo, local, path, vault=None):
     from app.core.sync.lww import COLLECTION_KEYS, MISSING, merge_collection_values
@@ -495,6 +507,7 @@ def transfer(repo, local, path, vault=None):
     if not isinstance(remote, dict):
         raise SyncError("云端配置无效。")
     blob = remote.pop(VAULT, None)
+    drop_local_keys(remote)
     merged = preferences(local)
     missing = object()
     conflicts = []
@@ -512,7 +525,9 @@ def transfer(repo, local, path, vault=None):
                         if base is None or current_field is missing or current_field == old_field:
                             dest[field_name] = field_value
                         elif current_field != field_value and field_value != old_field:
-                            raise SyncError(f"供应商的 {field_name} 两端均有修改，已保留两端。")
+                            # 两端都改过同一字段：取云端，本地值留档，不阻塞同步。
+                            conflicts.append((f"LLM.SavedProviders.{uid}.{field_name}", current_field))
+                            dest[field_name] = field_value
                 continue
             old = (base or {}).get(group, {}).get(key, missing)
             current = local.get(group, {}).get(key, missing)
@@ -535,7 +550,11 @@ def transfer(repo, local, path, vault=None):
             if base is None or current is missing or current == old:
                 merged.setdefault(group, {})[key] = value
             elif current != value and value != old:
-                raise SyncError(f"{item_path} 两端均有修改，已保留两端。请统一该项后重试。")
+                # 两端都改过同一项：取云端，本地值留档。抛错会让本机永久同步
+                # 不了（异常路径不推进 base，重试必然撞同一处），且两端各自
+                # 本地优先会来回覆盖、永不收敛；取云端才能让两端独立算出同一结果。
+                conflicts.append((item_path, current))
+                merged.setdefault(group, {})[key] = value
     if conflicts:
         _archive_conflicts(path, conflicts)
     if remote != preferences(remote):
