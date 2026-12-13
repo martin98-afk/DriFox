@@ -725,7 +725,7 @@ class _PersonalMorePopup(QWidget):
         # ── 绑定/解绑按钮 ──
         self._popup_action_btn = QPushButton("", self._container)
         self._popup_action_btn.setCursor(Qt.PointingHandCursor)
-        self._popup_action_btn.setFixedHeight(28)
+        self._popup_action_btn.setFixedHeight(scale_font_size(28))
         self._popup_action_btn.clicked.connect(self._on_action_clicked)
         layout.addWidget(self._popup_action_btn, 0, Qt.AlignCenter)
 
@@ -907,7 +907,8 @@ class _PersonalMorePopup(QWidget):
         self._popup_repo.setText(f"{account.provider} · {account.login}" if account else "云同步未连接")
         self._popup_action_btn.setText("个人信息与云同步")
         self._popup_action_btn.setStyleSheet(
-            f"color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; padding: 4px 16px; border-radius: 6px;"
+            f"color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; padding: 4px 16px; border-radius: 6px; "
+            f"{get_font_family_css()} {font_size_css(12)};"
         )
 
     def _on_info_clicked(self, event):
