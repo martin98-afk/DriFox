@@ -4519,6 +4519,30 @@ class MessageCard(SimpleCardWidget):
             except (RuntimeError, TypeError):
                 pass
 
+    def recyclable_for_pool(self) -> bool:
+        """T-021：当前是否可被回收进池（隐藏/切 tab 触发的批量回收用）。
+
+        守卫与 `detach_viewer` 同源，另加「隔离视图 / 上下文丢失 / 编辑中 / 未读」
+        四类保留态。`_editing` 与 `_unread_count` 在代码中原本不存在，此处按
+        缺省 False/0 处理（新增字段时保持同名即可生效）。
+        """
+        if self.role == "user":
+            return False
+        if getattr(self, "_streaming", False):
+            return False
+        viewer = getattr(self, "viewer", None)
+        if not isinstance(viewer, CodeWebViewer):
+            return False
+        if viewer.__dict__.get("_isolated", False):
+            return False
+        if getattr(viewer, "_context_lost", False):
+            return False
+        if getattr(self, "_editing", False):
+            return False
+        if getattr(self, "_unread_count", 0):
+            return False
+        return True
+
     def detach_viewer(self) -> bool:
         """把 ``CodeWebViewer`` 摘下并归还复用池（卡片随后被卸载/销毁）。
 

@@ -85,6 +85,14 @@ PROMPT = (
 )
 
 
+PROMPT_STRICT = PROMPT + (
+    "\n===== 硬性要求 =====\n"
+    "1. 必须实际修改源码文件（用编辑/写入工具落地），只给分析或方案视为未完成。\n"
+    "2. 不要写交接文档，不要输出 <ask> 或任何追问。\n"
+    "3. 改完用 git diff 确认工作区有非空改动再收尾。\n"
+)
+
+
 def run_drifox(workdir: Path, prompt: str, args, timeout: int) -> dict:
     cmd = [sys.executable, "cli.py", "chat", "-w", str(workdir), "-z", "-", "--json"]
     if args.provider:
@@ -156,6 +164,7 @@ def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:8799/v1")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--strict", action="store_true", help="加硬约束：必须落地修改")
     args = ap.parse_args()
 
     instances = load_instances()
@@ -182,7 +191,8 @@ def main() -> int:
         for idx, inst in enumerate(instances, 1):
             iid = inst["instance_id"]
             workdir = ensure_repo(inst)
-            prompt = PROMPT.format(problem=inst["problem_statement"])
+            tmpl = PROMPT_STRICT if args.strict else PROMPT
+            prompt = tmpl.format(problem=inst["problem_statement"])
             res = runner(workdir, prompt, args, args.timeout)
             patch = make_patch(workdir)
             touched_tests = any("test" in line and line.startswith(("diff --git a/tests", "+++ b/tests"))

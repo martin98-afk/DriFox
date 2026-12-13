@@ -653,7 +653,10 @@ def _edit_impl(tool_ctx, **kwargs):
         check = _check_modified(tool_ctx, workdir, full_path, path)
         if check:
             return check
-        old_content = full_path.read_text(encoding="utf-8", errors="replace", newline="")
+        # 原始字节留作原子写的 expected：提交前再比对一次，兜住「读取后到落盘前」
+        # 的外部改动（旧 write_text 直接覆写，无此窗口保护）。
+        raw_bytes = full_path.read_bytes()
+        old_content = raw_bytes.decode("utf-8", errors="replace")
         # 直配失败时按文件行尾风格归一化 oldString/newString 后重试
         pair = _normalize_eol_pair(old_content, old_string, new_string)
         old_used, new_used = pair if pair is not None else (old_string, new_string)
@@ -671,7 +674,9 @@ def _edit_impl(tool_ctx, **kwargs):
                 f"Please provide a more specific context to ensure uniqueness, or set replaceAll=True.",
             )
         new_content = old_content.replace(old_used, new_used, -1 if replace_all else 1)
-        full_path.write_text(new_content, encoding="utf-8", newline="")
+        # 原子写（mkstemp→write→fsync→比对 expected→os.replace）：其他进程不会读到
+        # 中间态。BOM 由 U+FEFF 字符往返保留，行尾由 bytes 解码/编码原样保持。
+        _edit_engine._write(full_path, expected=raw_bytes, data=new_content.encode("utf-8"))
         _record_mtime(tool_ctx, full_path)
         diff_lines = list(
             difflib.unified_diff(

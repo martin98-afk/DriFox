@@ -2657,6 +2657,17 @@ class OpenAIChatToolWindow(ToolWindow):
             finally:
                 self._is_virtual_recycling = False
         self._release_idle_pool_if_all_hidden()
+        # 未落定批次（高度未 settle）会被 _unload_batch 跳过；隐藏后没有滚动事件，
+        # 补排最多 3 次重试，避免它们永远不卸。
+        if not self.isVisible() and getattr(self, "_hidden_release_attempt", 0) < 3:
+            remaining = any(
+                cards
+                for idx, cards in enumerate(self._batch_cards)
+                if cards and not self._batch_must_stay_loaded(idx)
+            )
+            if remaining:
+                self._hidden_release_attempt = getattr(self, "_hidden_release_attempt", 0) + 1
+                self._schedule_hidden_release_retry()
 
     def _schedule_hidden_release_retry(self) -> None:
         """在隐藏窗口的加载/跳转状态结束后补做一次离屏回收。"""
@@ -2692,6 +2703,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 已构建的窗口此方法为空操作，不影响现有首次初始化流程。
         self._maybe_build_deferred_content()
         if getattr(self, "_session_initialized", False):
+            self._hidden_release_attempt = 0
             super().showEvent(event)
             self._connect_opacity_signal()
             # 切回标签页：先按视口重建隐藏时卸载的批次，再校准滚动位置
