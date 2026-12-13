@@ -13,17 +13,20 @@ _LEGACY = dict.fromkeys(("read", "list", "glob", "grep"), "plugin:system-core")
 _RUNTIME = str(Path(__file__).resolve().parents[1] / "runtime.py")
 _MAX_CALLS = 128
 _MAX_QUERIES = 256
-_PARALLELISM = 4
+_PARALLELISM = 8
 _SCHEMA = {
     "type": "function",
     "function": {
         "name": "programmatic",
         "description": (
             "本地 PTC：同步 JS 编排，128 次动作、256 次查询，仅返回最后一次 emit(value)。"
-            "tools.names() 列候选，tools.schema(name) 查参数。tools.call(name,args) 返回 {ok,error,data,text?}，"
-            "tools.require(name,args) 或 tools.xxx(args) 失败抛错，可 try/catch。权限拒绝、取消和预算超限强制停止；Hook 拦截可跳过。"
-            "parallel([()=>tools.read({path:'a'}),()=>tools.list()]) 按序返回结果，仅并行安全只读工具，最多4路。"
-            "每步独立审批，副作用不回滚。MCP 用全名。禁止递归、Node 和异步。单步直接调用。"
+            "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 按关键词搜工具。"
+            "tools.call(name,args) 返回 {ok,error,data,text?}，tools.require(name,args) 或 tools.xxx(args) 失败抛错，可 try/catch。"
+            "权限拒绝、取消和预算超限强制停止；Hook 拦截可跳过。"
+            "parallel([()=>tools.read({path:'a'}),()=>tools.list()]) 按序返回结果，仅并行安全只读工具，最多8路。"
+            "真并发用 await Promise.all([tools.defer('read',{path:'a'}),tools.defer('read',{path:'b'})])：只读工具并发，写工具串行。"
+            "await 可用；text(v) 输出文本，image(blockOrDataUri) 回图。"
+            "每步独立审批，副作用不回滚。MCP 用全名。禁止递归和 Node。单步直接调用。"
             "tools.glob({pattern,path?,offset?,limit?,include_hidden?,max_entries?})、tools.list({path?,offset?,limit?}) 返回 {items,next_offset}；"
             "tools.read({path,startline?,endline?}) 返回 {text,next_startline}，默认 500 行，续页字段为 null 表示结束；"
             "tools.grep({pattern,path?,include?,files_only?,max_matches?,max_files?}) 返回 {text}，大仓库请限定 path。"
@@ -37,7 +40,7 @@ _SCHEMA = {
                     "description": "同步 JS 函数体；必须用 emit 输出，可使用循环、数组方法和 JSON",
                 },
                 "description": {"type": "string", "description": "说明本次编排目的，明确写入、命令或外部操作"},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 60, "description": "秒，默认 20"},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "description": "秒，默认 20"},
             },
             "required": ["code", "description"],
             "additionalProperties": False,
@@ -72,6 +75,10 @@ def _request(op, name, args, dispatch, describe, deadline, lookup):
                     raise PermissionError("旧宿主仅支持四个只读工具")
                 _normalize(name, args)
             value = dispatch(name, args, deadline)
+        elif op == "search":
+            if not describe:
+                raise PermissionError("当前宿主未提供工具搜索")
+            value = describe(None, name)
         elif describe:
             value = describe(name if op == "schema" else None)
         elif op == "names":
@@ -119,10 +126,37 @@ def _parallel(jobs, lookup, run):
         yield from pool.map(execute, planned, buffersize=_PARALLELISM)
 
 
+def _run_batch(jobs, lookup, run):
+    """defer 批量：并行安全工具并发，其余按序串行，结果顺序与入参一致。"""
+    results = [None] * len(jobs)
+    parallel_index = []
+    for index, job in enumerate(jobs):
+        name = job.get("name") if isinstance(job, dict) else None
+        entry = lookup(name) if lookup and isinstance(name, str) else None
+        if (
+            entry
+            and entry.danger == "safe"
+            and entry.metadata.get("ptc_parallel") is True
+            and not any(entry.metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))
+        ):
+            parallel_index.append(index)
+        else:
+            results[index] = run("call", name, job.get("args", {}) if isinstance(job, dict) else {})
+    if parallel_index:
+        def execute(index):
+            job = jobs[index]
+            return run("call", job["name"], job.get("args", {}))
+
+        with ThreadPoolExecutor(max_workers=min(_PARALLELISM, len(parallel_index)), thread_name_prefix="ptc") as pool:
+            for index, value in zip(parallel_index, pool.map(execute, parallel_index)):
+                results[index] = value
+    return results
+
 def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
     remaining = 8 * 1024 * 1024
     calls = queries = 0
     artifacts = []
+    images = []
     todos = None
 
     def check():
@@ -153,10 +187,13 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
         check()
         if not pipe.poll(0.05):
             continue
-        frame = pipe.recv_bytes(65537)
+        frame = pipe.recv_bytes(2 * 1024 * 1024 + 1)
         payload = frame[1:].decode()
         if frame.startswith(b"!"):
             raise ValueError(payload)
+        if frame.startswith(b"#"):
+            images.append(json.loads(payload))
+            continue
         if frame.startswith(b"="):
             if len(frame) > 32769:
                 raise ValueError("输出超过 32 KiB")
@@ -166,6 +203,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
                 content=payload,
                 data={"calls": calls, "queries": queries},
                 artifacts=artifacts or None,
+                image_data=images or None,
                 todos=todos,
             )
         if not frame.startswith(b"?"):
@@ -174,20 +212,22 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
         if not isinstance(message, list) or len(message) != 3:
             raise ValueError("仅允许通过 tools 接口发起调用")
         op, name, args = message
-        if op in ("names", "schema"):
+        if op in ("names", "schema", "search"):
             queries += 1
             if queries > _MAX_QUERIES:
                 raise ValueError(f"超过 {_MAX_QUERIES} 次查询上限")
             data = encode(run(op, name, args))
-        elif op in ("call", "parallel"):
-            jobs = args.get("jobs") if op == "parallel" and isinstance(args, dict) else None
-            if op == "parallel" and (not isinstance(jobs, list) or not jobs):
+        elif op in ("call", "parallel", "defer"):
+            jobs = args.get("jobs") if op in ("parallel", "defer") and isinstance(args, dict) else None
+            if op in ("parallel", "defer") and (not isinstance(jobs, list) or not jobs):
                 raise ValueError("并行需要非空调用数组")
             calls += len(jobs) if jobs else 1
             if calls > _MAX_CALLS:
                 raise ValueError(f"超过 {_MAX_CALLS} 次调用上限")
-            if jobs:
+            if jobs and op == "parallel":
                 data = b"[" + b",".join(encode(item) for item in _parallel(jobs, lookup, run)) + b"]"
+            elif jobs:
+                data = encode({"ok": True, "value": _run_batch(jobs, lookup, run)})
             else:
                 data = encode(run(op, name, args))
         else:
@@ -196,10 +236,10 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
 
 
 def _impl(tool_ctx, code, description, timeout=20):
-    if not isinstance(code, str) or not code.strip() or len(code.encode()) > 32768:
-        return ToolResult(False, error="请提供不超过 32 KiB 的程序")
-    if type(timeout) is not int or not 1 <= timeout <= 60:
-        return ToolResult(False, error="timeout 必须为 1–60 秒的整数")
+    if not isinstance(code, str) or not code.strip() or len(code.encode()) > 131072:
+        return ToolResult(False, error="请提供不超过 128 KiB 的程序")
+    if type(timeout) is not int or not 1 <= timeout <= 120:
+        return ToolResult(False, error="timeout 必须为 1–120 秒的整数")
     dispatch = tool_ctx.get("dispatch_tool") or tool_ctx.get("dispatch_readonly")
     if not dispatch:
         return ToolResult(False, error="当前执行环境未接入主会话审批，不能执行本地 PTC")

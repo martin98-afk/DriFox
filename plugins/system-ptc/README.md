@@ -9,6 +9,7 @@ v0.3 使用主会话的通用嵌套调用接口。升级自 v0.1 时需要重启
 | `tools.call(name, args)` | 返回 `{ok:false, code, error}` | 可跳过的单步 |
 | `tools.require(name, args)`、`tools.xxx(args)` | 抛出可 `try/catch` 的异常 | 必须成功的单步 |
 | `parallel([()=>..., ...])` | 按序返回每个结果，单个失败不影响其他 | 独立只读批量 |
+| `tools.defer(name, args)` | 返回 Promise，失败时 reject 可 `try/catch` | `await Promise.all` 真并发 |
 
 `code` 取值：`tool_error`（工具自身报错）、`scan_limit`（扫描预算超限）、`unavailable`（拼写错误或工具不存在）、`arguments`（参数不是对象）。
 
@@ -20,7 +21,7 @@ Hook `BLOCK` 属于单次调用被策略拦截，返回 `{ok:false, error:"<hook
 
 ## 动态工具接口
 
-- `tools.names()` 列候选名称，可见不代表获准，执行时按参数重新检查。`tools.schema(name)` 返回 `{name, description, parameters}`。
+- `tools.names()` 列候选名称，可见不代表获准，执行时按参数重新检查。`tools.schema(name)` 返回 `{name, description, parameters}`。`tools.search(q)` 按关键词匹配名称与描述，返回 `[{name, description}]`（最多 20 条）。
 - `tools.xxx(args)`、`tools["插件工具名"](args)` 或 `tools.call(name, args)`：按注册名调用，保留字 `names`、`schema`、`call`、`require`、`parallel`、`then` 用 `tools.call`。MCP 使用 `mcp__服务__工具` 全名。
 - 普通调用返回 `{text, content?, data?, artifacts?, todos?, has_image?}`。原始结构化正文在 `content`，插件提供的数据在 `data`，不传递图片字节。下方四个接口保留原形状。
 - 未直列的工具需会话具备 `tool_execute`，且中转和目标均获准。支持当前会话可用的文件编辑、终端、插件、已连接 MCP、交互等；提问等待用户回答，后台或子智能体工具按原契约返回任务句柄，不自动等待任务完成。普通工具的前后 Hook 仍生效。
@@ -34,7 +35,7 @@ emit(rows);
 
 ## 并行约束
 
-`parallel` 只接受注册时就声明 `ptc_parallel` 的安全只读工具，当前为 `read`、`list`、`glob`、`grep`。转发器、交互工具、MCP、写入与命令一律拒绝，最多 4 路；批次内任一工具在审批期间被替换则整批中止。
+`parallel` 只接受注册时就声明 `ptc_parallel` 的安全只读工具，当前为 `read`、`list`、`glob`、`grep`。转发器、交互工具、MCP、写入与命令一律拒绝，最多 8 路；批次内任一工具在审批期间被替换则整批中止。
 
 ```js
 const files = tools.glob({pattern: 'plugins/*/tools/*.py', limit: 100}).items;
@@ -42,9 +43,19 @@ const rows = parallel(files.map(path => () => tools.call('read', {path})));
 emit(rows.filter(r => !r.ok).map(r => r.error));
 ```
 
+`tools.defer` 把调用登记为 Promise，脚本让出控制权后由宿主批量执行：只读工具并发，写入与命令按序串行，结果顺序与入参一致。
+
+```js
+const [a, b] = await Promise.all([
+  tools.defer('read', {path: 'README.md'}),
+  tools.defer('grep', {pattern: 'timeout', include: '*.py'}),
+]);
+emit({head: a.text.slice(0, 80), hits: b.text.length});
+```
+
 ## 调用示例
 
-`description` 写目的，`code` 是同步 JavaScript 函数体，`timeout` 可选，默认 20 秒、范围 1–60 秒。
+`description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息。
 
 ```js
 const page = tools.glob({pattern: 'plugins/system-ptc/**/*.py', limit: 20});
@@ -62,6 +73,6 @@ emit({rows, next: page.next_offset});
 
 ## 执行边界
 
-每次一个 QuickJS 子进程，JS 堆上限 32 MiB；程序及最终结果各 32 KiB；128 次动作、256 次查询，返回给脚本的单次数据上限 1 MiB，累计 8 MiB。用户停止或超时会结束脚本进程。等待输入、审批和工具耗时均计入预算。宿主同步工具及人工审批不会被强杀，返回后重新检查时限和取消状态。
+每次一个 QuickJS 子进程，JS 堆上限 32 MiB；程序上限 128 KiB、最终结果 32 KiB；128 次动作、256 次查询，返回给脚本的单次数据上限 1 MiB，累计 8 MiB。用户停止或超时会结束脚本进程。等待输入、审批和工具耗时均计入预算。宿主同步工具及人工审批不会被强杀，返回后重新检查时限和取消状态。
 
 仅在接入审批桥的主会话中运行。JS 不直接提供文件、网络、系统环境或 Node API；经批准的工具可以执行对应操作。进程分离和 JS 堆限额不等于操作系统级沙箱，也不限制宿主工具自身的内存用量。

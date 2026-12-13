@@ -76,12 +76,33 @@ class NestedCalls:
     def _mcp(self):
         return getattr(self.worker.tool_executor._builtin_tools, "mcp_manager", None)
 
-    def describe(self, name=None):
+    def describe(self, name=None, query=None):
         visible, denied, wrapper = self._scope()
 
         def allowed(n, entry):
             return (n in visible or wrapper is not None) and self._allowed(n, entry, visible, denied)
 
+        if query is not None:
+            keyword = str(query).strip().lower()
+            if not keyword:
+                raise ValueError("搜索词不能为空")
+            rows = []
+            for entry in self.registry.list():
+                if not allowed(entry.name, entry):
+                    continue
+                text = f"{entry.description or ''} {entry.schema.get('function', {}).get('description') or ''}"
+                if keyword in entry.name.lower() or keyword in text.lower():
+                    rows.append({"name": entry.name, "description": text.strip()[:200]})
+            if "mcp" not in denied and (manager := self._mcp()):
+                for item in manager.get_tool_schemas(include_ephemeral=True):
+                    n = item["function"]["name"]
+                    if not allowed(n, None):
+                        continue
+                    text = item["function"].get("description") or ""
+                    if keyword in n.lower() or keyword in text.lower():
+                        rows.append({"name": n, "description": text.strip()[:200]})
+            rows.sort(key=lambda row: row["name"])
+            return rows[:20]
         if name is None:
             candidates = [e.schema for e in self.registry.list() if allowed(e.name, e)]
             if "mcp" not in denied and (manager := self._mcp()):
