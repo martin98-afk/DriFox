@@ -1495,18 +1495,24 @@ def _make_file_preview(tool_name: str):
         if tool_name == "read":
             raw = tool_args.get("path") or tool_args.get("file_path") or ""
             path = to_rel_path(raw.rstrip("/").rstrip("\\")) if raw else ""
-            if path:
-                desc = f'读取 "{path}"'
+            label = f'读取 "{path}"' if path else "读取文件"
+            mode = tool_args.get("mode") or "range"
+            if mode == "outline":
+                desc = label + " (符号大纲)"
+            elif mode == "symbols":
+                names = tool_args.get("symbols")
+                count = len(names) if isinstance(names, list) else 0
+                desc = label + (f" ({count} 个符号)" if count else " (按符号)")
             else:
-                desc = "读取文件"
-            startline = tool_args.get("startline")
-            endline = tool_args.get("endline")
-            if startline is not None and endline is not None:
-                desc += f" (第 {startline}-{endline} 行)"
-            elif startline is not None and startline > 1:
-                desc += f" (从第 {startline} 行)"
-            elif endline is not None:
-                desc += f" (前 {endline} 行)"
+                desc = label
+                startline = tool_args.get("startline")
+                endline = tool_args.get("endline")
+                if startline is not None and endline is not None:
+                    desc += f" (第 {startline}-{endline} 行)"
+                elif startline is not None and startline > 1:
+                    desc += f" (从第 {startline} 行)"
+                elif endline is not None:
+                    desc += f" (前 {endline} 行)"
         elif tool_name == "grep":
             pattern = tool_args.get("pattern", "")
             path = to_rel_path(tool_args.get("path", ""))
