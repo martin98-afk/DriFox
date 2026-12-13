@@ -1549,7 +1549,10 @@ class FileMentionCard(QWidget):
                     except RuntimeError:
                         pass
                 del self._item_widgets[keep:]
-                self.setFixedHeight(self._card_height(len(self._item_widgets)))
+            # 高度必须无条件同步：TTL 重扫的占位高度（BREADCRUMB+1 行）下
+            # 进入目录后列表 path 未变，若只在前缀变短时设高度，卡片会卡在
+            # 占位矮高度（实测 68px，只露出一行半）。同值 setFixedHeight 无副作用。
+            self.setFixedHeight(self._card_height(len(self._item_widgets)))
             return
 
         # 懒加载：初始只渲染 INITIAL_RENDER_COUNT 项（可见行 + 缓冲），
@@ -2351,8 +2354,11 @@ class FileMentionCard(QWidget):
             self._cache_dirty = True
         if self._cache_dirty and not self._async_pending:
             # 🚀 立即显示卡片（占位高度），异步扫描
-            # 设占位高度确保容器 _do_expand 不会读到 natural_h ≈ 0
-            self.setFixedHeight(BREADCRUMB_HEIGHT + ITEM_HEIGHT)
+            # 设占位高度确保容器 _do_expand 不会读到 natural_h ≈ 0。
+            # 已有可见内容（TTL 重扫的常态）时保持当前高度，否则每次重扫
+            # 都会把卡片瞬间压成一行再弹回。
+            if not self._visible:
+                self.setFixedHeight(BREADCRUMB_HEIGHT + ITEM_HEIGHT)
             self._visible = True
             self.setVisible(True)
             self.updateGeometry()
