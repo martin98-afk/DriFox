@@ -23,7 +23,7 @@ from loguru import logger
 from app.plugins.sdk import tool_registry_api
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
-_CODING_TOOLS = frozenset({"read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash"})
+_CODING_TOOLS = frozenset({"read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash", "programmatic"})
 
 
 def _tool_api(kind: str = "read"):

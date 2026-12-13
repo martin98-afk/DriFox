@@ -5423,7 +5423,50 @@ class OpenAIChatWorker(QThread):
         except Exception as e:  # noqa: BLE001 - 垃圾箱失败不阻断执行
             logger.warning(f"[Sandbox] 删除垃圾箱异常: {e}")
 
-    def _execute_tool(self, tool_name, arguments, tool_call_id):
+    def _nested_dispatch(self, parent_id, targets):
+        """仅给声明了只读子工具的主会话调用；子结果不进入消息列表。"""
+        from itertools import count
+
+        from jsonschema import Draft7Validator
+
+        from app.tools.registry import ToolRegistry
+        from app.tools.tool_name_mapper import ToolNameMapper
+
+        visible = {ToolNameMapper.to_native(t.get("function", {}).get("name", "")) for t in self.tools}
+        sequence = count(1)
+
+        def cancelled():
+            return self._is_cancelled or self._tool_execution_cancelled
+
+        def dispatch(name, args, deadline):
+            entry = ToolRegistry.get_instance().get(name)
+            if (not entry or name not in visible or name not in targets or entry.source != targets[name]
+                    or entry.metadata.get("_plugin_root_kind") != "system" or entry.danger != "safe"
+                    or entry.metadata.get("resolve_call") or entry.metadata.get("nested_tools")
+                    or name in self.tool_executor._denied_tools_for_call()):
+                raise PermissionError(f"子工具不可用：{name}")
+            schema = entry.schema["function"]["parameters"]
+            error = next(Draft7Validator({**schema, "additionalProperties": False}).iter_errors(args), None)
+            if error:
+                raise ValueError(f"{name} 参数错误：{error.message[:240]}")
+            call_id = f"{parent_id}:{next(sequence)}"
+            denied = []
+            if cancelled() or time.monotonic() >= deadline:
+                raise InterruptedError("子调用已取消或超时")
+            if not self._check_permission(name, args, call_id, parent_id, denied) or denied:
+                raise PermissionError(f"子工具未获批准：{name}")
+            if cancelled() or time.monotonic() >= deadline:
+                raise InterruptedError("子调用已取消或超时")
+            result, content, success = self._execute_tool(name, args, call_id, expected=entry)
+            if not success:
+                raise ValueError(f"{name} 调用失败：{(content or '已取消')[:300]}")
+            if getattr(result, "image_data", None):
+                raise ValueError(f"{name} 仅支持文本")
+            return getattr(result, "data", None) or {"text": content}
+
+        return dispatch, cancelled
+
+    def _execute_tool(self, tool_name, arguments, tool_call_id, *, expected=None):
         """执行单个工具调用。"""
         # 删除类命令执行前一律备份（独立于沙箱/删除保护开关，见方法 docstring）
         self._backup_delete_targets(arguments)
@@ -5443,6 +5486,14 @@ class OpenAIChatWorker(QThread):
             is_team_member=is_team,
         )
         trigger_hooks = self._should_run_hook(pre_ev)
+        from app.tools.registry import ToolRegistry
+
+        extra = {}
+        if expected is not None:
+            extra["_expected_entry"] = expected
+        elif (entry := ToolRegistry.get_instance().get(tool_name)) and entry.metadata.get("nested_tools"):
+            extra["_expected_entry"] = entry
+            extra["_nested_dispatch"] = self._nested_dispatch(tool_call_id, dict(entry.metadata["nested_tools"]))
         try:
             result = self.tool_executor.execute(
                 tool_name,
@@ -5451,6 +5502,7 @@ class OpenAIChatWorker(QThread):
                 # Hook 参与级别（hook policy 插件）：判定 PreToolUse/PostToolUse 是否触发
                 trigger_hooks=trigger_hooks,
                 hook_context={
+                    **extra,
                     "_session_events": getattr(self, "_session_events", None),
                     "current_role": "primary",
                     "is_subagent_call": False,

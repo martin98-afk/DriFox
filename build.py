@@ -156,6 +156,7 @@ else:
     to_remove = to_remove_common + to_remove_windows
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
+    "quickjs",  # 本地 PTC 独立进程动态加载
     # gateway adapter 模块（也是 importlib.import_module 动态加载）
     "app.gateway.adapters.wecom",
     "app.gateway.adapters.dingtalk",

@@ -796,7 +796,11 @@ class ToolExecutor:
         # 🛡️ 防御性补全 mcp__ 前缀：LLM 偶尔可能漏掉前缀
         # （如从 mcp_manage 返回的裸名、训练数据记忆的短名等），
         # 走完恢复后仍统一为可识别的完整名。
-        tool_name = self._try_recover_mcp_prefix(tool_name) or tool_name
+        expected = (hook_context or {}).get("_expected_entry")
+        if expected is None:
+            tool_name = self._try_recover_mcp_prefix(tool_name) or tool_name
+        elif expected.name != tool_name or tool_name.startswith("mcp__"):
+            return ToolResult(False, error="已审批的工具与调用目标不一致")
 
         # 🔒 线程安全：捕获当前 session_id/call_id 到局部变量（后续使用局部变量而非实例变量）
         with self._lock:
@@ -964,9 +968,11 @@ class ToolExecutor:
         from app.tools.registry import ToolRegistry
 
         _reg = ToolRegistry.get_instance().get(tool_name)
+        if expected is not None and _reg is not expected:
+            return ToolResult(False, error="审批期间工具已变更，请重新调用")
         executor = None
         if _reg is not None and _reg.impl is not None:
-            executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context)
+            executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context, local_call_id)
 
         if executor:
             try:
@@ -990,11 +996,14 @@ class ToolExecutor:
                     result = self._try_auto_lsp_diagnose(tool_name, args, result)
 
                 # Trigger PostToolUse hook（统一方法，含结果回填）
+                original_content = result.content
                 self._trigger_post_tool_use(
                     tool_name, args, result, enabled=trigger_hooks, current_message_text=current_message_text,
                     hook_messages=hook_messages,
                 )
-
+                # 子调用的结构化副本只对应原文。Hook 替换正文后不得再返回旧数据。
+                if expected is not None and result.content != original_content:
+                    result.data = None
                 return result
             except Exception as e:
                 # 文件编辑操作失败时清理备份
@@ -1045,7 +1054,7 @@ class ToolExecutor:
             return frozenset()
 
     def _execute_registered_tool(
-        self, reg, args: dict, session_id: str, hook_context: Optional[Dict] = None
+        self, reg, args: dict, session_id: str, hook_context: Optional[Dict] = None, call_id: Optional[str] = None
     ) -> Callable:
         """构造注册工具（插件）的执行闭包。
 
@@ -1129,7 +1138,7 @@ class ToolExecutor:
         ctx = {
             "workdir": self._workdir,
             "session_id": session_id,
-            "call_id": self._call_id,
+            "call_id": call_id or self._call_id,
             "sub_agent_manager": sub_agent,
             "window_id": getattr(self._backend, "_window_id", "") or getattr(bt, "_team_window_id", ""),
             "team_window_id": getattr(bt, "_team_window_id", "") if bt else "",
@@ -1145,6 +1154,11 @@ class ToolExecutor:
             # 用同一集合过滤，避免「搜到但调不动」的误导。
             "denied_tools": self._denied_tools_for_call(hook_context),
         }
+
+        if (bridge := (hook_context or {}).get("_nested_dispatch")) and reg.metadata.get("nested_tools"):
+            ctx["dispatch_readonly"], ctx["is_cancelled"] = bridge
+        elif (hook_context or {}).get("_expected_entry") is reg:
+            ctx["structured_result"] = True
 
         events = (hook_context or {}).get("_session_events")
         if events and events.sid == session_id and plugin_name in events.state:
@@ -1175,7 +1189,7 @@ class ToolExecutor:
                     _ms = (time.monotonic() - _t0) * 1000
                     if _ms > _MAIN_THREAD_TOOL_WARN_MS:
                         logger.warning(
-                            f"[ToolOnMainThread] tool={tool_name} 在主线程执行 {_ms:.0f}ms"
+                            f"[ToolOnMainThread] tool={reg.name} 在主线程执行 {_ms:.0f}ms"
                             "（应走 worker/工具线程池，长时间持有会冻结界面）"
                         )
             if isinstance(result, ToolResult):

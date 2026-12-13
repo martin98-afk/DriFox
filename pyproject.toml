@@ -42,6 +42,7 @@ dependencies = [
     "orjson>=3.8.0",
     "msgspec>=0.23.0",
     "pypinyin",
+    "quickjs-ng==0.18.0.2",
     # 全局热键
     "keyboard>=0.13.5",
     # MCP (Model Context Protocol)

@@ -1,0 +1,10 @@
+{
+  "name": "system-ptc",
+  "display_name": {"zh": "本地程序化工具调用"},
+  "description": "用独立 QuickJS 进程编排只读文件工具，仅将程序的最终输出返回模型。",
+  "version": "0.1.0",
+  "author": {"name": "DriFox Team"},
+  "type": "system",
+  "api_version": 2,
+  "components": {"tools": true}
+}

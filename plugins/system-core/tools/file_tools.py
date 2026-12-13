@@ -375,12 +375,16 @@ def _read_impl(tool_ctx, **kwargs):
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
         if full_path.is_dir():
+            if tool_ctx.get("structured_result"):
+                return ToolResult(False, error="目录请用 list 读取")
             return _list_impl(tool_ctx, path=str(full_path))
         display = _display_path(workdir, full_path, path)
 
         # 图片：base64 返回（视觉模型注入）；magic 校验不符的伪图回退按文本读
         ext = full_path.suffix.lower()
         if ext in IMAGE_EXTENSIONS:
+            if tool_ctx.get("structured_result"):
+                return ToolResult(False, error="程序化读取仅支持文本文件")
             img_bytes = full_path.read_bytes()
             if _looks_like_image(img_bytes, ext):
                 mime_map = {
@@ -405,7 +409,8 @@ def _read_impl(tool_ctx, **kwargs):
             content_slice = list(islice(f, startline - 1, read_end))
             has_more = bool(f.read(1))
         if not content_slice:
-            return ToolResult(True, content=f"#File: {display} (EOF, startline={startline}) has_more=false")
+            data = {"text": "", "next_startline": None} if tool_ctx.get("structured_result") else None
+            return ToolResult(True, content=f"#File: {display} (EOF, startline={startline}) has_more=false", data=data)
         end_idx = startline + len(content_slice) - 1
         total_lines = f"{end_idx}+" if has_more else str(end_idx)
         page = f"has_more=true next_startline={end_idx + 1}" if has_more else "has_more=false"
@@ -416,7 +421,10 @@ def _read_impl(tool_ctx, **kwargs):
             )
         else:
             body = "".join(content_slice).rstrip(chr(10))
-        return ToolResult(True, content=f"{header}\n{body}")
+        data = None
+        if tool_ctx.get("structured_result"):
+            data = {"text": body, "next_startline": end_idx + 1 if has_more else None}
+        return ToolResult(True, content=f"{header}\n{body}", data=data)
     except Exception as e:
         return ToolResult(False, error=f"Read error: {str(e)}")
 
@@ -956,7 +964,7 @@ _LIST_SCHEMA = {
 }
 
 
-def _path_page(entries, label, kwargs):
+def _path_page(entries, label, kwargs, *, structured=False):
     offset = int(kwargs.get("offset", 0))
     limit = int(kwargs.get("limit", 100))
     if offset < 0 or not 1 <= limit <= 500:
@@ -964,7 +972,8 @@ def _path_page(entries, label, kwargs):
     page = list(islice(entries, offset, offset + limit + 1))
     more = len(page) > limit
     marker = f"next_offset={offset + limit}" if more else "has_more=false"
-    return ToolResult(True, content="\n".join([f"{label} ({marker})", *page[:limit]]))
+    data = {"items": page[:limit], "next_offset": offset + limit if more else None} if structured else None
+    return ToolResult(True, content="\n".join([f"{label} ({marker})", *page[:limit]]), data=data)
 
 
 def _list_impl(tool_ctx, **kwargs):
@@ -979,7 +988,7 @@ def _list_impl(tool_ctx, **kwargs):
         display = _display_path(workdir, target, path)
         items = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name.casefold(), p.name))
         entries = (("[DIR] " if p.is_dir() else "") + p.name for p in items)
-        return _path_page(entries, f"目录: {display}", kwargs)
+        return _path_page(entries, f"目录: {display}", kwargs, structured=tool_ctx.get("structured_result"))
     except Exception as e:
         return ToolResult(False, error=f"List error: {str(e)}")
 
@@ -1073,9 +1082,9 @@ def _glob_impl(tool_ctx, **kwargs):
         if not search_path.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
         paths = (_display_path(workdir, p, str(p)).replace("\\", "/") for p in _glob_paths(search_path, pattern))
-        page = _path_page(paths, "匹配路径:", kwargs)
+        page = _path_page(paths, "匹配路径:", kwargs, structured=tool_ctx.get("structured_result"))
         if page.success and "\n" not in page.content and not kwargs.get("offset"):
-            return ToolResult(True, content=f"未找到匹配: {pattern}")
+            return ToolResult(True, content=f"未找到匹配: {pattern}", data=page.data)
         return page
     except Exception as e:
         return ToolResult(False, error=f"Glob error: {str(e)}")
