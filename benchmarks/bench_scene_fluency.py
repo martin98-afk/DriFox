@@ -935,11 +935,14 @@ def main() -> int:
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
-    tmp = setup_isolation("scene_fluency")
+    tmp = setup_isolation("scene_fluency", live=args.live)
     # DRIFOX_DATA_DIR 必须显式指向隔离目录：只 chdir 不够，工作区/会话会把
     # Path.home()/.drifox 当默认落点（实测误写用户目录）。
     os.environ["DRIFOX_DATA_DIR"] = str(tmp / ".drifox")
-    if not args.live:
+    if args.live:
+        # 真窗口模式：清掉外部可能残留的离屏设置（setup_isolation 已做，防御性保留）
+        os.environ.pop("QT_QPA_PLATFORM", None)
+    else:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
     from app.utils.render_env import apply_render_env, default_config_path
@@ -954,6 +957,14 @@ def main() -> int:
     if render_settings.get("share_gl_contexts", True):
         QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(["scene-probe"])
+    if args.live:
+        # 硬断言：--live 必须拿到真实 Windows 平台，否则数据仍是离屏假数据
+        platform_name = QApplication.platformName()
+        print(f"[live] platformName={platform_name}", flush=True)
+        if platform_name != "windows":
+            raise RuntimeError(
+                f"--live 需要真实 Windows 平台，当前 platformName={platform_name!r}"
+            )
 
     from qfluentwidgets import Theme, setFontFamilies, setTheme
     from app.utils.config import Settings

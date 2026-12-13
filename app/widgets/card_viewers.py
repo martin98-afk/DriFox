@@ -2467,6 +2467,11 @@ class CodeWebViewer(ServoView):
         几何一旦有效或轮询 20 次上限即停；armed 滚动期的持续校准另见
         _schedule_geometry_sync（事件驱动，零空转成本）。
         """
+        if not self.isVisible():
+            # [T-022] 隐藏期不轮询：hideEvent 已停表，这里兜住 show/hide 竞争
+            # 残留的一拍，避免不可见卡片继续 runJavaScript 空转。
+            self._geom_poll_timer.stop()
+            return
         if self._body_geom_valid:
             self._geom_poll_timer.stop()
             return
@@ -2498,7 +2503,8 @@ class CodeWebViewer(ServoView):
 
     def _request_body_geometry(self):
         cycle = self._geom_cycle
-        if cycle is None:
+        if cycle is None or not self.isVisible():
+            # [T-022] 不可见卡片不派 JS：几何读不回来，还白占主线程 IPC。
             return
 
         def received(result):
@@ -2580,6 +2586,10 @@ class CodeWebViewer(ServoView):
     def hideEvent(self, event):
         """[MEM] 隐藏后延迟冻结页面，离屏卡片不再持有 GPU/渲染资源。"""
         super().hideEvent(event)
+        # [T-022] 几何轮询是独立定时器，渲染路径的 isVisible 早退管不到它：
+        # 隐藏后必须立即停，否则离屏卡片每 300ms 继续 runJavaScript 空转
+        # （T-013 实测 20 view 里 12 个 timer 仍 active，30s 才到上限归零）。
+        self._geom_poll_timer.stop()
         self._band_input.clear()
         thaw_timer = self.__dict__.get("_thaw_measure_timer")
         if thaw_timer is not None:
@@ -2636,6 +2646,10 @@ class CodeWebViewer(ServoView):
             timer.stop()
         # 恢复帧回读及页面动画，再补交隐藏期间累积的内容。
         self._thaw_page_if_frozen()
+        # [T-022] 隐藏期几何轮询已停：恢复可见时若几何仍未有效且未到上限就重新
+        # 武装。不重置 _geom_poll_count —— 否则反复显隐会无限轮询。
+        if not self._body_geom_valid and self._geom_poll_count <= 20:
+            self._geom_poll_timer.start()
         # show 不保证触发 resizeEvent（尺寸可能与隐藏前完全一致），而高度可能在
         # 隐藏期间就被后台更新改过。强制重发一次 viewport，再延迟补一次主动
         # 测量：Servo 不保证在恢复可见后自己重排并上报。

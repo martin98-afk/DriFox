@@ -113,15 +113,19 @@ class TestSetProvidersDataSkipRebuild:
         assert content._active_model_item.model_name == "m-b"
 
     def test_search_filter_still_applies(self, _qapp, _no_caps):
-        """指纹含搜索词：搜索过滤后必须真的只剩匹配项"""
+        """搜索过滤只切显隐：可见项集合与匹配一致，且不重建 item"""
+        from PyQt5.QtTest import QTest
+
         from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 
         content = ModelSelectorCardContent()
         content.set_providers_data(_rows(), "甲", "m-a", {"甲": "甲", "乙": "乙"}, {})
-        content._search_text = "m-c"
-        content.set_providers_data(_rows(), "甲", "m-a", {"甲": "甲", "乙": "乙"}, {})
-        names = [w.model_name for w in content._model_widgets]
+        first_items = list(content._model_widgets)
+        content.set_search_filter("m-c")
+        QTest.qWait(250)
+        names = [w.model_name for w in content._model_widgets if not w.isHidden()]
         assert names == ["m-c"]
+        assert content._model_widgets == first_items, "搜索不应重建 item"
 
 
 class TestReopenScrollsToActiveModel:

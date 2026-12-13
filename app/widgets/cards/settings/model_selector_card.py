@@ -398,6 +398,7 @@ class ModelSelectorCardContent(QWidget):
         self._search_timer.setInterval(150)
         self._search_timer.timeout.connect(self._do_rebuild)
         self._pending_search_text = ""
+        self._no_result_label: Optional[QLabel] = None  # 空态标签（建一次，过滤时只切显隐）
         self._setup_ui()
 
     def _setup_ui(self):
@@ -428,6 +429,14 @@ class ModelSelectorCardContent(QWidget):
         self.content_layout = QVBoxLayout(self.content_widget)
         self.content_layout.setContentsMargins(0, 0, 0, 0)
         self.content_layout.setSpacing(0)
+        # 空态标签：只建一次，搜索过滤时只切显隐（重建列表不重复创建）
+        self._no_result_label = QLabel("", self.content_widget)
+        self._no_result_label.setAlignment(Qt.AlignCenter)
+        self._no_result_label.setStyleSheet(
+            f"color: {Colors.TEXT_MUTED}; {get_font_family_css()} {font_size_css(12)}; padding: 20px;"
+        )
+        self._no_result_label.hide()
+        self.content_layout.addWidget(self._no_result_label)
         # 底部弹性空间，让内容靠上
         self.content_layout.addStretch(1)
 
@@ -472,7 +481,6 @@ class ModelSelectorCardContent(QWidget):
             current_model,
             tuple(sorted((display_to_provider_name or {}).items())),
             tuple(sorted((model_notes or {}).items())),
-            self._search_text,
         )
         if fingerprint == self._data_fingerprint and self._all_model_items:
             # 数据未变不重建，但每次打开仍要回到当前选中模型：卡片是复用实例，
@@ -493,15 +501,17 @@ class ModelSelectorCardContent(QWidget):
         self._provider_headers.clear()
         self._active_model_item = None
 
-        # 清空内容区域（保留最后的 stretch）
+        # 清空内容区域（空态标签与底部 stretch 只建一次，重建时复用）
         while self.content_layout.count() > 0:
             item = self.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            widget = item.widget()
+            if widget is self._no_result_label:
+                continue  # 空态标签复用，重建后重新加入布局
+            if widget:
+                widget.deleteLater()
             elif item.layout():
                 self._clear_layout(item.layout())
 
-        search_text = self._search_text
         name_map = display_to_provider_name or {}
 
         for provider_name, models, is_current_provider in provider_models:
@@ -513,13 +523,6 @@ class ModelSelectorCardContent(QWidget):
                 if key not in seen:
                     seen.add(key)
                     deduped.append(m)
-            # 过滤
-            if search_text:
-                filtered_models = [m for m in deduped if search_text in m.lower()]
-                if not filtered_models:
-                    continue
-            else:
-                filtered_models = deduped
 
             # 服务商标题：显示名是 display_name，图标查找用 icon_provider_name
             icon_name = name_map.get(provider_name, provider_name)
@@ -528,10 +531,10 @@ class ModelSelectorCardContent(QWidget):
             self._provider_headers.append((header, provider_name))
 
             # 该服务商内最长模型名宽度（模型名固定宽 → 金额列从同一 x 开始对齐比价）
-            name_width = _measure_name_width(filtered_models)
+            name_width = _measure_name_width(deduped)
 
-            # 模型列表
-            for model_name in filtered_models:
+            # 模型列表：一次建全量，搜索过滤只切 setVisible（不重建）
+            for model_name in deduped:
                 is_active = provider_name == current_provider and model_name == current_model
                 note = (model_notes or {}).get(model_name, "") if model_notes else ""
                 item = ModelItem(
@@ -550,20 +553,12 @@ class ModelSelectorCardContent(QWidget):
                 self._model_widgets.append(item)
                 self._all_model_items.append((item, provider_name, model_name))
 
-        # 如果没有匹配的模型
-        if not self._all_model_items and search_text:
-            no_result = QLabel(f'未找到匹配 "{search_text}" 的模型', self.content_widget)
-            no_result.setAlignment(Qt.AlignCenter)
-            no_result.setStyleSheet(
-                f"color: {Colors.TEXT_MUTED}; {get_font_family_css()} {font_size_css(12)}; padding: 20px;"
-            )
-            self.content_layout.addWidget(no_result)
-
-        # 底部弹性空间
+        # 空态标签与底部弹性空间（各只建一次，重建时复用）
+        self.content_layout.addWidget(self._no_result_label)
         self.content_layout.addStretch(1)
 
-        # 更新吸顶服务商显示
-        self._update_sticky_header()
+        # 应用当前搜索词（只切显隐，不重建）
+        self._apply_search_filter()
 
         self._schedule_scroll_to_active()
 
@@ -613,6 +608,11 @@ class ModelSelectorCardContent(QWidget):
         # 重刷每个 ModelItem（选中竖条/徽章/名称色跟随主题）
         for item in self._model_widgets:
             item.refresh_style()
+        # 空态标签（建一次复用，主题切换时同步颜色）
+        if self._no_result_label is not None:
+            self._no_result_label.setStyleSheet(
+                f"color: {Colors.TEXT_MUTED}; {get_font_family_css()} {font_size_css(12)}; padding: 20px;"
+            )
         # 重新触发射信号，让标题栏标签更新颜色
         scroll_pos = self.scroll_area.verticalScrollBar().value()
         self._on_scroll(scroll_pos)
@@ -644,9 +644,11 @@ class ModelSelectorCardContent(QWidget):
         self._scroll_to_model(provider_name, model_name)
 
     def _scroll_to_model(self, provider_name: str, model_name: str):
-        """根据服务商名和模型名找到对应 widget 并滚动居中"""
+        """根据服务商名和模型名找到对应 widget 并滚动居中（隐藏项不滚）"""
         for item, prov, model in self._all_model_items:
             if prov == provider_name and model == model_name:
+                if item.isHidden():
+                    return
                 # 确保 item 已经有效布局（pos().y() 可能为 0，此时滚动无意义）
                 if self.scroll_area.verticalScrollBar().maximum() > 0:
                     self._scroll_to_item_center(item)
@@ -664,9 +666,11 @@ class ModelSelectorCardContent(QWidget):
 
         scroll_pos = self.scroll_area.verticalScrollBar().value()
 
-        # 找到最后一个被滚过顶部的服务商
+        # 找到最后一个被滚过顶部的服务商（隐藏标题不参与吸顶）
         sticky_name = None
         for header_widget, provider_name in self._provider_headers:
+            if header_widget.isHidden():
+                continue
             if header_widget.y() - scroll_pos <= 0:
                 sticky_name = provider_name
             else:
@@ -680,20 +684,41 @@ class ModelSelectorCardContent(QWidget):
         self._search_timer.start()
 
     def _do_rebuild(self):
-        """防抖到期后执行真正的列表重建"""
-        self._search_text = self._pending_search_text
-        provider_models_with_flag = []
-        for prov, models in self._provider_models:
-            is_cur = prov == self._current_provider
-            provider_models_with_flag.append((prov, models, is_cur))
+        """防抖到期后应用搜索过滤（不重建列表：widget 一次建好，只切显隐）"""
+        new_text = self._pending_search_text
+        if new_text == self._search_text:
+            return  # 同词重复不重刷
+        self._search_text = new_text
+        self._apply_search_filter()
 
-        self.set_providers_data(
-            provider_models_with_flag,
-            self._current_provider,
-            self._current_model,
-            self._display_to_provider_name,
-            model_notes=self._model_notes,
-        )
+    def _apply_search_filter(self):
+        """按当前 ``_search_text`` 过滤已建好的条目（不重建 widget）
+
+        - 模型项：匹配则 setVisible，不匹配隐藏；
+        - 服务商标题：该组有可见项才显示；
+        - 空态标签：仅搜索词非空且总可见数为 0 时显示；
+        - 过滤后滚动条归零，并重算吸顶服务商。
+        """
+        q = self._search_text
+        visible_by_provider = {}
+        total_visible = 0
+        for item, provider_name, model_name in self._all_model_items:
+            matched = (not q) or (q in model_name.lower())
+            item.setVisible(matched)
+            if matched:
+                visible_by_provider[provider_name] = visible_by_provider.get(provider_name, 0) + 1
+                total_visible += 1
+
+        for header, provider_name in self._provider_headers:
+            header.setVisible(visible_by_provider.get(provider_name, 0) > 0)
+
+        if self._no_result_label is not None:
+            show_empty = bool(q) and total_visible == 0
+            self._no_result_label.setText(f'未找到匹配 "{q}" 的模型')
+            self._no_result_label.setVisible(show_empty)
+
+        self.scroll_area.verticalScrollBar().setValue(0)
+        self._update_sticky_header()
 
     def _on_model_clicked(self, provider_name: str, model_name: str):
         """模型被点击"""

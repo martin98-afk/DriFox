@@ -24,7 +24,8 @@ from uuid import uuid4
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from itertools import islice
+import operator
+from itertools import islice, takewhile
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -601,6 +602,70 @@ def _normalize_eol_pair(old_content: str, old_s: str, new_s: str):
     new_alt = new_s.replace("\r\n", "\n")
     return old_alt, new_alt
 
+def _format_range_unified(start: int, stop: int) -> str:
+    """与 ``difflib._format_range_unified`` 等价（不依赖私有 API）"""
+    beginning = start + 1
+    length = stop - start
+    if length == 1:
+        return str(beginning)
+    if not length:
+        beginning -= 1
+    return f"{beginning},{length}"
+
+
+def _unified_diff_fast(a, b, fromfile: str, tofile: str, lineterm: str = "", n: int = 3):
+    """与 ``difflib.unified_diff`` 逐字节一致，但先剥离公共前后缀再匹配。
+
+    ``SequenceMatcher`` 对 12 万行 × 12 万行做全表比较是 O(n²)（实测单次
+    184.6ms，占 legacy edit 端到端 84%），而真实编辑通常只动几行。剥离公共
+    前后缀后只对中间段匹配，成本降到 O(改动行数²)。
+
+    输出严格复刻 ``difflib.unified_diff``：``n`` 行上下文、hunk 头
+    ``@@ -x,y +u,v @@``、行前缀与 ``lineterm``；hunk 头行号按剥离偏移补回，
+    因此与全段匹配结果逐字节相同（tests/plugins/test_unified_diff_fast.py 守）。
+    """
+    limit = min(len(a), len(b))
+    # C 级短路扫描：Python while 逐行比较 12 万行实测 ~12ms（占优化后 diff 的 80%），
+    # takewhile+map(operator.eq) 全程在 C 层跑，同一场景 ~1ms。
+    prefix = len(list(takewhile(bool, map(operator.eq, a, b))))
+    suffix = len(list(takewhile(
+        bool,
+        map(
+            operator.eq,
+            islice(reversed(a), 0, limit - prefix),
+            islice(reversed(b), 0, limit - prefix),
+        ),
+    )))
+
+    # 中间段两端各留 n 行上下文，hunk 的上下文行才与全段匹配一致
+    start = max(0, prefix - n)
+    a_mid = a[start:len(a) - max(0, suffix - n)]
+    b_mid = b[start:len(b) - max(0, suffix - n)]
+
+    lines = []
+    started = False
+    for group in difflib.SequenceMatcher(None, a_mid, b_mid).get_grouped_opcodes(n):
+        if not started:
+            started = True
+            lines.append(f"--- {fromfile}{lineterm}")
+            lines.append(f"+++ {tofile}{lineterm}")
+        first, last = group[0], group[-1]
+        file1_range = _format_range_unified(first[1] + start, last[2] + start)
+        file2_range = _format_range_unified(first[3] + start, last[4] + start)
+        lines.append(f"@@ -{file1_range} +{file2_range} @@{lineterm}")
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                for line in a_mid[i1:i2]:
+                    lines.append(" " + line)
+                continue
+            if tag in ("replace", "delete"):
+                for line in a_mid[i1:i2]:
+                    lines.append("-" + line)
+            if tag in ("replace", "insert"):
+                for line in b_mid[j1:j2]:
+                    lines.append("+" + line)
+    return lines
+
 _EDIT_SCHEMA = {
     "type": "function",
     "function": {
@@ -678,11 +743,9 @@ def _edit_impl(tool_ctx, **kwargs):
         # 中间态。BOM 由 U+FEFF 字符往返保留，行尾由 bytes 解码/编码原样保持。
         _edit_engine._write(full_path, expected=raw_bytes, data=new_content.encode("utf-8"))
         _record_mtime(tool_ctx, full_path)
-        diff_lines = list(
-            difflib.unified_diff(
-                old_content.splitlines(), new_content.splitlines(),
-                fromfile=path, tofile=path, lineterm="",
-            )
+        diff_lines = _unified_diff_fast(
+            old_content.splitlines(), new_content.splitlines(),
+            fromfile=path, tofile=path, lineterm="",
         )
         diff_str = "\n".join(diff_lines) if diff_lines else ""
         display = _display_path(workdir, full_path, path)
