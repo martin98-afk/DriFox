@@ -2,9 +2,9 @@
 
 import json
 
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtWebChannel import QWebChannel
-from PyQt5.QtWidgets import QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QFrame, QVBoxLayout, QWidget
 
 from app.core.modelmeta.model_capabilities import resolve_capabilities_for_model
 from app.widgets.capability_badges import build_capability_tooltip, effort_values_of
@@ -73,12 +73,19 @@ class _PickerBridge(QObject):
     def dismiss(self):
         self.card.closeRequested.emit()
 
+    @pyqtSlot(int)
+    def height(self, value):
+        """网页量出的 header+list+footer 高度，用来把卡片收回内容高度。"""
+        if self is self.card._bridge:
+            self.card._on_web_height(int(value))
+
 
 class ModelSelectorCardContent(QWidget):
     modelSelected = pyqtSignal(str, str)
     editRequested = pyqtSignal()
     addRequested = pyqtSignal()
     closeRequested = pyqtSignal()
+    heightChanged = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -88,6 +95,7 @@ class ModelSelectorCardContent(QWidget):
         self._ready = False
         self._revision = 0
         self._sent = -1
+        self._web_height = 0
         self._groups = []
         self._choices = []
         self._icons = []
@@ -147,6 +155,11 @@ class ModelSelectorCardContent(QWidget):
         super().hideEvent(event)
         self._idle.start(30000)
 
+    def reflow(self):
+        """让网页按当前视口重算一次布局（浮层显示后补报高度用）。"""
+        if self._ready and self._view is not None:
+            self._view.runJavaScript("layout()")
+
     def _release(self):
         if self._view is not None and not self.isVisible():
             self._ready = False
@@ -167,3 +180,143 @@ class ModelSelectorCardContent(QWidget):
                 group["icon"] = icon
                 self._revision += 1
         self._push(reset=False)
+
+    def _on_web_height(self, value: int):
+        """网页内容高度 → 浮层收缩。
+
+        列表自带 max-height，这里拿到的是最终可视高度；只做安全钳制，
+        避免布局中途量到 0 或整页高度把浮层顶出屏幕。
+        """
+        value = max(120, min(int(value), 720))
+        if value == self._web_height:
+            return
+        self._web_height = value
+        self.heightChanged.emit(value)
+
+
+class ModelSelectorPopup(QWidget):
+    """选模浮层：锚定模型按钮上方，点外部或切走即收。
+
+    与项目菜单同构（Qt.Tool + 自绘圆角面）：不再占对话区槽位，
+    高度跟网页内容走，打开时盖在消息之上。
+    """
+
+    WIDTH = 482
+    MIN_HEIGHT = 140
+    MAX_HEIGHT = 720
+
+    def __init__(self, anchor=None, parent=None):
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self.setObjectName("modelPickerPopup")
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self._anchor = anchor
+        self._content_height = 0
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.surface = QFrame(self)
+        self.surface.setObjectName("modelPickerSurface")
+        self._surface_layout = QVBoxLayout(self.surface)
+        self._surface_layout.setContentsMargins(1, 1, 1, 1)
+        outer.addWidget(self.surface)
+        self.content = None
+        self._pending_height = 0
+        self._height_timer = QTimer(self)
+        self._height_timer.setSingleShot(True)
+        self._height_timer.timeout.connect(self._apply_height)
+        self.refresh_style()
+
+    def attach_content(self, content):
+        self.content = content
+        content.heightChanged.connect(self.set_content_height)
+        self._surface_layout.addWidget(content)
+
+    def refresh_style(self):
+        from app.utils.design_tokens import Colors
+
+        self.setStyleSheet(
+            "QWidget#modelPickerPopup { background: transparent; border: none; }"
+            f"QFrame#modelPickerSurface {{ background: {Colors.CARD_BG.format(alpha=255)};"
+            f" border: 1px solid {Colors.BORDER}; border-radius: 12px; }}"
+        )
+        if self.content is not None:
+            self.content.refresh_style()
+
+    def set_content_height(self, height):
+        """网页上报高度 → 去抖 60ms 后再应用。
+
+        首帧测量会经历 120 → 387 → 369 这类过渡值，逐个应用会让浮层
+        抽动两次；只取稳定后的那次。
+        """
+        height = max(self.MIN_HEIGHT, min(int(height), self.MAX_HEIGHT))
+        self._pending_height = height
+        self._height_timer.start(60)
+
+    def _apply_height(self):
+        height = self._pending_height
+        if height == self._content_height:
+            return
+        self._content_height = height
+        if self.isVisible():
+            self._sync_geometry()
+
+    def show_at(self, anchor=None):
+        if anchor is not None:
+            self._anchor = anchor
+        self._sync_geometry()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _sync_geometry(self):
+        point = QPoint(0, 0)
+        screen = None
+        if self._anchor is not None:
+            point = self._anchor.mapToGlobal(QPoint(0, 0))
+            screen = QApplication.screenAt(point)
+        screen = screen or self.screen() or QApplication.primaryScreen()
+        bounds = screen.availableGeometry()
+        width = min(self.WIDTH, max(320, bounds.width() - 24))
+        height = min(self._content_height or 380, max(self.MIN_HEIGHT, bounds.height() - 80))
+        self.setFixedWidth(width)
+        self.setFixedHeight(height + 2)
+        x = min(max(point.x(), bounds.left() + 8), bounds.right() - self.width() + 1)
+        y = point.y() - self.height() - 8
+        if y < bounds.top() + 8:
+            # 上方放不下（按钮贴顶）→ 改到按钮下方
+            base = point.y() + (self._anchor.height() if self._anchor is not None else 0)
+            y = base + 8
+        self.move(x, min(max(y, bounds.top() + 8), bounds.bottom() - self.height() + 1))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 视口尺寸在显示后才确定：补一次网页重排，高度才能按内容校准
+        if self.content is not None:
+            QTimer.singleShot(0, self.content.reflow)
+        # Tool 窗口没有 popup grab：点外部关闭、切到别的 app 关闭都在 app 级过滤器里补。
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def hideEvent(self, event):
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        super().hideEvent(event)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind == QEvent.MouseButtonPress:
+            if not self.frameGeometry().contains(event.globalPos()):
+                self.close()
+                # 吞掉这次按下：等价 popup 的 WA_NoMouseReplay，禁止下层控件
+                # 在浮层关闭后「接力」响应（否则点模型按钮会关掉又立刻重开）。
+                return True
+        elif kind == QEvent.ApplicationDeactivate:
+            self.close()
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(event)

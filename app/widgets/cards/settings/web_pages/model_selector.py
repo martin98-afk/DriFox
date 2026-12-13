@@ -4,6 +4,20 @@ from app.utils.web_channel_client import web_channel_script
 from app.widgets.cards.settings.web_settings_page import _CSP, _font_css, _is_dark, _theme_css
 
 
+def _card_font_px() -> int:
+    """卡片基准字号：跟随用户字号但封顶 16px、保底 12px。
+
+    完全跟随（13 + delta）在 +7 时单行会膨胀到 52px；一刀切 12px 又偏小。
+    取中间区间：比正文小一档，又不随大字号失控。
+    """
+    from app.utils.design_tokens import scale_font_size
+
+    try:
+        return max(12, min(16, scale_font_size(12)))
+    except Exception:  # noqa: BLE001 - 配置未就绪按 12 兜底
+        return 12
+
+
 def theme() -> str:
     palette = (
         "--paper:var(--surface);--band:var(--sunken);--line:var(--border);--ink:var(--text);"
@@ -13,7 +27,8 @@ def theme() -> str:
         "--paper:#fff;--band:#f1f6fc;--line:#dfe9f5;--ink:#192e48;--muted:#4f647e;"
         "--blue:#154fc5;--picked:#e4efff;--over:#f0f5fc;--field:#fff;--stroke:#becfe4;color-scheme:light"
     )
-    return _theme_css() + _font_css() + ":root{" + palette + "}"
+    # 追加在 _font_css 之后：同选择器后写生效，只影响本卡片
+    return _theme_css() + _font_css() + f"body{{font-size:{_card_font_px()}px}}" + ":root{" + palette + "}"
 
 
 def document() -> str:
@@ -28,9 +43,12 @@ def document() -> str:
 _CSS = """
 * { box-sizing:border-box }
 [hidden] { display:none !important }
-html,body { height:100%; margin:0; overflow:hidden }
-body { display:flex; flex-direction:column; color:var(--ink); background:var(--paper); line-height:1.42;
-  --cost:5.35em; --features:18em; --pad:12px; --indent:2.9em; --tail:30px; border-radius:10px }
+html,body { height:100%; margin:0; overflow:hidden; background:transparent }
+/* body 背景会传播到根 canvas 且不被 border-radius 裁剪，四角就露白直角。
+   这里让 canvas 保持透明，面板交给圆角伪元素画。 */
+body::before { content:''; position:fixed; inset:0; z-index:-1; background:var(--paper); border-radius:10px }
+body { display:flex; flex-direction:column; color:var(--ink); line-height:1.3;
+  --cost:42px; --features:74px; --pad:12px; --indent:18px; --tail:28px }
 button,input { font:inherit; color:inherit; background:transparent; padding:0; border:0; min-width:0 }
 button { cursor:pointer; border-radius:8px }
 button:focus-visible,.pointed { outline:2px solid var(--blue); outline-offset:-2px }
@@ -39,45 +57,53 @@ svg { flex:none; width:1.25em; height:1.25em; pointer-events:none }
 header, footer, label, .group, .model, .name, .caps, .badge, #title, #pinned, .action,
 #keys,.tick,.info,#clear,#close,.arrow { display:flex; align-items:center; min-width:0 }
 header,footer { flex:none }
-header { padding:0 var(--pad); height:3.72em; border-bottom:1px solid var(--line) }
-#title,#pinned,.name { flex:1 1 0; text-align:left }
-#title { padding-left:8px; font-size:1.22em; font-weight:650; white-space:nowrap }
+header { display:grid; align-items:center; height:2.5em; border-bottom:1px solid var(--line);
+  grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail);
+  padding:0 var(--pad) }
+#title,#pinned { grid-column:1; display:flex; align-items:center; gap:6px; font-size:1.05em;
+  font-weight:650; white-space:nowrap; overflow:hidden; padding-left:2px; text-align:left }
 #count,.count { font-weight:500; color:var(--muted); margin-left:8px; font-size:.86em }
 #count { font-size:.73em; padding:1px 7px; background:var(--band); border-radius:8px }
-#unit { font-size:.88em; margin:0 8px; color:var(--muted); white-space:nowrap }
-#list { min-height:0; flex:1; overflow-y:auto; overflow-x:hidden; padding:0 }
-.group,#pinned { gap:.58em; font-weight:600; min-height:2.9em; padding:4px 0 4px 1.35em }
-.group { background:var(--band); width:100%; border-radius:0 }
+#unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
+#list { min-height:0; flex:0 0 auto; max-height:302px; overflow-y:auto; overflow-x:hidden; padding:0 }
+.group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px 0 2px var(--pad) }
+.group { background:var(--band); width:100%; border-radius:0; position:sticky; top:0; z-index:2 }
 .group:hover,#pinned:hover { color:var(--blue); background:var(--picked) }
-.group img,#pinned img { width:1.44em; height:1.44em; object-fit:contain }
+.group img,#pinned img { width:15px; height:15px; object-fit:contain; border-radius:4px; padding:2px; background:rgba(108,77,252,.1) }
 .group b,#pinned b { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600 }
 .arrow { font-size:.83em; color:var(--muted) }
 [aria-expanded=false] .arrow { transform:rotate(-90deg) }
 #pinned { padding-left:6px; color:var(--blue) }
 .count { margin-left:0 }
-.rows { padding:3px 6px }
-.model { width:100%; min-height:2.62em; padding:4px calc(var(--pad) - 6px); text-align:left }
+.rows { padding:2px 0 4px }
+.model { width:100%; min-height:2.1em; padding:0 var(--pad); text-align:left;
+  display:grid; align-items:center;
+  grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail) }
 .model[aria-selected=true] { background:var(--picked); color:var(--blue) }
 .model[aria-selected=true] .name { font-weight:650 }
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
-.name { padding-right:5px; font-size:1.08em; overflow-wrap:anywhere }
-.name .text { min-width:0; overflow-wrap:anywhere; word-break:break-word }
+.name { padding-right:6px; font-size:1em; overflow:hidden; white-space:nowrap }
+.name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .tick,.info,#clear,#close { justify-content:center; flex:none; color:var(--muted) }
 .tick { width:var(--indent); color:var(--blue) }
 .price { flex:none; width:var(--cost); text-align:right; font-variant-numeric:tabular-nums;
-  color:var(--muted); overflow-wrap:anywhere; font-size:.98em }
-.caps { flex:none; width:var(--features); padding-left:2.1em; color:var(--muted) }
-.badge { flex:none; width:5.55em; gap:.34em; font-size:.88em; white-space:nowrap }
-.badge:nth-child(3) { flex:1 }
+  color:var(--muted); overflow-wrap:anywhere; font-size:.875em; padding-left:2px }
+.caps { flex:none; width:var(--features); padding:0 6px; color:var(--muted); gap:6px; justify-content:flex-end }
+.badge { flex:none; gap:0; white-space:nowrap; justify-content:flex-start }
+.badge span { display:none }
+.badge svg { width:1em; height:1em }
+header > .price,header > .caps { font-size:.79em; color:var(--muted); width:auto; text-align:right; white-space:nowrap; overflow-wrap:normal }
+header > .caps { text-align:right; padding-right:6px }
 .info,#close { width:var(--tail) }
 .info .help { display:flex; cursor:help }
 .info .help:hover { color:var(--blue) }
-#close,#clear { height:30px }
-#clear { width:24px }
+#close,#clear { height:22px }
+#close svg { width:11px; height:11px }
+#clear { width:22px }
 #empty { text-align:center; padding:24px 4px; color:var(--muted) }
-footer { border-top:1px solid var(--line); background:var(--band); padding:12px 14px; gap:8px }
-.action,label { height:2.8em; border:1px solid var(--stroke); border-radius:8px; padding:0 .88em;
-  gap:.48em; background:var(--field) }
+footer { border-top:1px solid var(--line); background:var(--band); padding:8px var(--pad); gap:6px }
+.action,label { height:2.1em; border:1px solid var(--stroke); border-radius:7px; padding:0 7px;
+  gap:5px; background:var(--field); font-size:.92em }
 .action { flex:none; white-space:nowrap; font-weight:500 }
 .action:hover { background:var(--picked); color:var(--blue) }
 .action em { font-style:normal }
@@ -85,50 +111,29 @@ label { flex:1; min-width:0; padding-right:6px; color:var(--muted) }
 label:focus-within { border-color:var(--blue); box-shadow:0 0 0 3px rgba(49,104,219,.13); color:var(--blue) }
 input { flex:1; outline:none; width:100%; height:100%; color:var(--ink) }
 input::placeholder { color:var(--muted) }
-#keys { font-size:.86em; color:var(--muted); white-space:nowrap; margin-left:4px; gap:5px }
+#keys { display:none; font-size:.86em; color:var(--muted); white-space:nowrap; margin-left:4px; gap:5px }
+@media(min-width:560px) { #keys { display:flex } }
 kbd { font:inherit; background:var(--field); padding:1px 5px; border:1px solid var(--stroke); border-radius:4px }
 #tip { position:absolute; z-index:2; border-radius:8px; background:var(--paper); border:1px solid var(--stroke);
   pointer-events:none; max-width:90%; white-space:pre-wrap; overflow-wrap:anywhere; padding:8px 12px }
-.tight { --cost:4.62em; --features:15.8em; --indent:2.1em; --pad:9px; --tail:24px }
+.tight { --cost:40px; --features:66px; --pad:10px; --tail:24px }
 .tight #keys,.small #unit { display:none }
-.compact #unit { font-size:0 }
-.compact #unit::after { content:'$/M'; font-size:12px }
-.tight .caps { padding-left:1.1em }
-.tight .badge { width:5.28em; font-size:.85em }
-.tight .name { font-size:1em }
-.tight .price { font-size:.91em }
-.tight footer { padding:9px; gap:7px }
-.tight .action { font-size:.94em; padding:0 .72em }
-.compact { --features:12.85em; --cost:3.92em; --indent:1.6em; --tail:1.35em }
-.compact .badge { width:5em; font-size:.77em }
-.compact .caps { padding-left:.75em }
-.compact .price { font-size:.82em }
-.compact .name { font-size:.88em }
-.compact .model { min-height:2.34em }
-.compact .group { min-height:2.55em; padding-left:.84em }
-.compact .action,.compact label { font-size:.93em }
-.small { --features:6.5em }
-.small .badge span { display:none }
-.small .badge { width:2.2em }
-.small .action { padding:0 .48em }
+.tight .action { padding:0 6px }
+.compact { --cost:38px; --features:62px; --indent:16px; --tail:22px }
+.compact #unit { display:none }
+.small { --features:auto }
 .small .action em { display:none }
-.narrow .model { flex-wrap:wrap; padding:5px 0 }
-.narrow .name { flex:0 0 100% }
-.narrow .model .price { width:auto; margin-left:6px; font-size:.85em }
-.narrow .model .price::before { content:attr(data-label); color:var(--muted); margin-right:3px }
-.narrow .model .caps { margin-left:auto; width:5.4em; padding-left:0 }
-.narrow header .price,.narrow header .caps,.narrow .action svg { display:none }
-.narrow footer { gap:5px; padding:6px }
-.narrow label { padding-left:6px }
-@media(max-height:165px) { header { height:2.3em } footer { padding:3px } .action,label { height:2.25em } }
+.narrow { --cost:30px; --features:0px }
+.narrow .caps,.narrow header > .caps { display:none }
+@media(max-height:150px) { header { height:2.2em } footer { padding:3px } .action,label { height:1.8em } }
 """
 
 _BODY = """<body>
 <header>
-  <div id="title">选择模型<span id="count"></span></div>
-  <button id="pinned" hidden></button><span id="unit">美元 / 百万 Token</span>
+  <div id="title">选择模型<span id="count"></span><span id="unit">$/M</span></div>
+  <button id="pinned" hidden></button>
   <span class="price">输入</span><span class="price">输出</span><span class="price">缓存读</span>
-  <span class="caps">模型能力</span><button id="close" aria-label="关闭"></button>
+  <span class="caps">能力</span><button id="close" aria-label="关闭"></button>
 </header>
 <main id="list" aria-label="模型列表"></main>
 <footer>
@@ -167,36 +172,36 @@ function add(parent, tag, cls, text) {
   parent.appendChild(node);
   return node;
 }
-function layout() {
-  const width = document.body.clientWidth / parseFloat(getComputedStyle(document.body).fontSize);
-  // 字号放大时先缩列间距，再收起图例，最后才允许换行。
-  document.body.classList.toggle('tight', width < 65);
-  document.body.classList.toggle('compact', width < 51);
-  document.body.classList.toggle('small', width < 36);
-  document.body.classList.toggle('narrow', width < 27);
-  syncHeader();
+// 量 header + list + footer 的实际高度上报 Qt，卡片按此收缩（列表自带 max-height）。
+let reportedH = 0;
+// 滚动条出现/消失会让行内容区变窄，表头按同一宽度补偿，列头才与数字对齐。
+function syncColumns() {
+  const pad = parseFloat(getComputedStyle(document.body).getPropertyValue('--pad')) || 12;
+  const scrollbar = list.offsetWidth - list.clientWidth;
+  document.querySelector('header').style.paddingRight = (pad + scrollbar) + 'px';
 }
-// 根据原分组标题的几何位置判断，半高越界才切换。保留原行高度，避免滚动跳动。
+function reportHeight() {
+  syncColumns();
+  const h = Math.ceil(document.querySelector('header').offsetHeight
+    + list.offsetHeight + document.querySelector('footer').offsetHeight + 2);
+  if (h === reportedH) return;
+  reportedH = h;
+  if (api) api.height(h);
+}
+function layout() {
+  const width = document.body.clientWidth;
+  // 按像素判定：em 会随字号漂移，16px 时曾把 482 宽误判成窄档，价格列被压掉。
+  document.body.classList.toggle('tight', width < 420);
+  document.body.classList.toggle('compact', width < 360);
+  document.body.classList.toggle('small', width < 300);
+  document.body.classList.toggle('narrow', width < 240);
+  syncHeader();
+  reportHeight();
+}
+// 分组头用 position:sticky 自己吸顶，标题栏固定显示「选择模型」。
+// 原「克隆分组头去替换标题」隐藏了原分组头，Servo 下折叠箭头会整块消失。
 function syncHeader() {
   tip.hidden = true;
-  const edge = list.getBoundingClientRect().top;
-  let current = null;
-  for (const group of groups) {
-    if (group.section.hidden) continue;
-    const rect = group.head.getBoundingClientRect();
-    if (rect.top + rect.height / 2 > edge) break;
-    current = group;
-  }
-  if (current === stuck) return;
-  if (stuck) stuck.head.style.visibility = '';
-  stuck = current;
-  pinned.hidden = !current;
-  byId('title').hidden = !!current;
-  if (current) {
-    current.head.style.visibility = 'hidden';
-    pinned.replaceChildren(...Array.from(current.head.children, n => n.cloneNode(true)));
-    pinned.setAttribute('aria-expanded', String(!current.body.hidden));
-  }
 }
 function point(row) {
   if (active) active.classList.remove('pointed');
@@ -235,6 +240,7 @@ function filter(reset) {
   if (reset) list.scrollTop = 0;
   point(query && reset ? visible[0] : null);
   syncHeader();
+  reportHeight();
 }
 function fold(group) {
   if (!group) return;
@@ -268,11 +274,12 @@ function build(provider) {
     });
     const caps = add(row, 'span', 'caps');
     ['思考','强度','多模态'].forEach((text,i) => {
-      const badge = add(caps, 'span', 'badge');
       if (!m.flags[i]) return;
+      const badge = add(caps, 'span', 'badge');
       icon(badge, ['think','level','image'][i]);
       add(badge, 'span', '', text);
       badge.setAttribute('aria-label', text);
+      badge.title = text;
     });
     const info = add(row, 'span', 'info');
     if (m.note) {
@@ -342,5 +349,6 @@ document.onkeydown = e => {
 window.connectPicker = transport => new QWebChannel(transport, channel => {
   api = channel.objects.picker;
   api.ready();
+  reportHeight();
 });
 """

@@ -912,7 +912,7 @@ class OpenAIChatToolWindow(ToolWindow):
     # app.core.infra.window_registry.subagent_log_cleanup_timer（类级单例，不随窗口销毁）
 
     _BASE_SYSTEM_CARD_IDS = (
-        "model_selector",
+        # 模型选择已改为悬浮窗（ModelSelectorPopup），不占卡片槽位、不隐藏输入区
         "model_config",
         "memory",
         "history",
@@ -1979,29 +1979,21 @@ class OpenAIChatToolWindow(ToolWindow):
         self._model_config_card.content_layout.addWidget(self._model_config_popup)
 
     def _ensure_model_selector_card(self):
-        """确保模型选择卡片框架已创建（内容由 _build_deferred_card_model_selector 填充）"""
+        """确保模型选择浮层已创建（内容由 _build_deferred_card_model_selector 填充）"""
         if self._model_selector_card is not None:
             return
-        card = self._model_selector_card = BaseSettingsCard("", parent=self)
-        # Web 页自带标题、关闭与滚动区；外框只负责尺寸、圆角和生命周期。
-        for widget in (card.icon_label, card.title_label, card.close_btn):
-            widget.hide()
-        card.layout().setSpacing(0)
-        card.content_layout.setContentsMargins(0, 0, 0, 0)
-        # 最小可见下限（对齐 SystemCardFrame._MIN_CARD_VISIBLE_H）：窗口极矮时
-        # 布局需要能压缩卡片，过大下限会顶破可用空间导致卡片底部被窗口裁掉
-        self._model_selector_card.setMinimumHeight(120)
-        self._model_selector_card.setVisible(False)
-        self._model_selector_card.closed.connect(
-            lambda: (
-                self._card_manager.hide_card("model_selector", self._window_id),
-                self._restore_after_system_close(),
-            )
-        )
-        self._card_manager.register_card(
-            self._window_id, ContainerType.BOTTOM, "model_selector", self._model_selector_card, system_card=True
-        )
-        self._bottom_card_container.add_card("model_selector", self._model_selector_card)
+        from app.widgets.cards.settings.model_selector_card import ModelSelectorPopup
+
+        popup = self._model_selector_card = ModelSelectorPopup(getattr(self, "current_model_btn", None), self)
+        popup.setVisible(False)
+
+    def _model_selector_visible(self) -> bool:
+        """模型选择浮层是否正在显示（替代原卡片管理器的可见性查询）"""
+        popup = getattr(self, "_model_selector_card", None)
+        try:
+            return bool(popup is not None and popup.isVisible())
+        except RuntimeError:  # C++ 对象已销毁
+            return False
 
     def _ensure_model_selector_card_content(self):
         """确保模型选择卡片内容已构建（幂等）
@@ -2019,8 +2011,8 @@ class OpenAIChatToolWindow(ToolWindow):
         content.modelSelected.connect(self._on_model_selected_from_popup)
         content.editRequested.connect(self._on_configure_providers_from_card)
         content.addRequested.connect(self._on_add_provider_from_card)
-        content.closeRequested.connect(self._model_selector_card.closed.emit)
-        self._model_selector_card.content_layout.addWidget(content)
+        content.closeRequested.connect(self._model_selector_card.close)
+        self._model_selector_card.attach_content(content)
 
     def _deferred_build_cards(self):
         """【性能优化】延迟构建重型卡片内容（分批渐进式）
@@ -7672,18 +7664,21 @@ class OpenAIChatToolWindow(ToolWindow):
             return []
 
     def _toggle_model_selector_card(self):
-        """切换模型选择卡片的显示"""
-        self._ensure_model_selector_card()  # P0-1：框架懒创建，确保注册/入容器
-        self._card_manager.toggle_card("model_selector", self._window_id)
-        if self._card_manager.is_card_visible("model_selector", self._window_id):
-            self._load_model_selector_to_card()
-            # 确保顶层窗口从最小化恢复并激活
-            top_window = self.window()
-            if top_window:
-                if top_window.isMinimized():
-                    top_window.showNormal()
-                top_window.activateWindow()
-                top_window.raise_()
+        """切换模型选择浮层的显示"""
+        self._ensure_model_selector_card()
+        popup = self._model_selector_card
+        if popup.isVisible():
+            popup.close()
+            return
+        self._load_model_selector_to_card()
+        # 顶层窗口从最小化恢复后再锚定，否则坐标按最小化前的几何算
+        top_window = self.window()
+        if top_window:
+            if top_window.isMinimized():
+                top_window.showNormal()
+            top_window.activateWindow()
+            top_window.raise_()
+        popup.show_at(getattr(self, "current_model_btn", None))
 
     def _load_model_selector_to_card(self):
         """加载模型数据到模型选择卡片"""
@@ -7771,8 +7766,8 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         # 模型选择按钮 tooltip（价格/多模态/思考开关）依赖动态能力数据
         self._update_model_selector_btn()
-        # 模型选择卡片可见则刷新内容（模型列表可能新增动态模型）
-        if hasattr(self, "_card_manager") and self._card_manager.is_card_visible("model_selector", self._window_id):
+        # 模型选择浮层可见则刷新内容（模型列表可能新增动态模型）
+        if self._model_selector_visible():
             self._load_model_selector_to_card()
         # 设置弹窗可见则刷新服务商卡片（模型下拉可能新增动态模型）
         if (
@@ -7784,8 +7779,9 @@ class OpenAIChatToolWindow(ToolWindow):
             self._settings_popup.llmProviderCard._refresh_items()
 
     def _on_add_provider_from_card(self):
-        """从模型选择卡片点击「添加」按钮 - 显示添加服务商卡片"""
-        self._card_manager.hide_card("model_selector", self._window_id)
+        """从模型选择浮层点击「添加」按钮 - 显示添加服务商卡片"""
+        if self._model_selector_visible():
+            self._model_selector_card.close()
         self._show_provider_add_card()
 
     def _on_configure_providers_from_card(self):
@@ -7794,8 +7790,9 @@ class OpenAIChatToolWindow(ToolWindow):
         优先：若已有当前选中的服务商，直接进入其编辑卡片（一跳到位）。
         回退：未选中服务商时走原路径（打开设置卡片并展开服务商列表）。
         """
-        # 隐藏模型选择卡片
-        self._card_manager.hide_card("model_selector", self._window_id)
+        # 隐藏模型选择浮层
+        if self._model_selector_visible():
+            self._model_selector_card.close()
 
         # 当前选中的服务商
         current_provider = getattr(self, "_current_provider_name", "")
@@ -7882,9 +7879,9 @@ class OpenAIChatToolWindow(ToolWindow):
         self._refresh_context_usage_indicator()
         self._update_balance_display()
 
-        # 隐藏模型选择卡片（如果已打开）
-        if hasattr(self, "_card_manager"):
-            self._card_manager.hide_card("model_selector", self._window_id)
+        # 关闭模型选择浮层（如果已打开）
+        if self._model_selector_visible():
+            self._model_selector_card.close()
 
     def _follow_session_model(self, messages) -> None:
         """加载历史会话后跟随该会话最后使用的模型。
@@ -10686,8 +10683,8 @@ class OpenAIChatToolWindow(ToolWindow):
             and hasattr(self._settings_popup, "llmProviderCard")
         ):
             self._settings_popup.llmProviderCard._refresh_items()
-        # 如果模型选择卡片当前可见，刷新内容
-        if hasattr(self, "_card_manager") and self._card_manager.is_card_visible("model_selector", self._window_id):
+        # 如果模型选择浮层当前可见，刷新内容
+        if self._model_selector_visible():
             self._load_model_selector_to_card()
 
     def _execute_skill_toggle(self, skill_name: str, enable: bool):
@@ -10789,7 +10786,7 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception as e:
             logger.debug(f"[ModelOverrides] 参数卡刷新失败: {e}")
         try:
-            if card_manager.is_card_visible("model_selector", self._window_id):
+            if self._model_selector_visible():
                 self._load_model_selector_to_card()
         except Exception as e:
             logger.debug(f"[ModelOverrides] 模型选择卡刷新失败: {e}")
