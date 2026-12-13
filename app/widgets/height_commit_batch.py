@@ -51,59 +51,17 @@ _IDLE_CLOSE_MS = 150
 
 SELF_WRITE_GUARD_S = 0.08
 
-# [T-070] 流式期 viewer 单拍最大增长：溢出上界 = 本值（下一拍卡片追上）。
-# 200px 约 2~3 行正文，肉眼可接受的瞬时溢出，换来 viewer 不冻结。
-STREAM_STEP_PX = 200
 
 def write_viewer_height(card: "MessageCard", height: int) -> None:
     """在控件真正落高时解除占位并记账，供同步提交和批量提交共用。"""
-    # [T-069] pinned 判据必须在 unpin() 之前取：unpin() 会把标记置 False。
-    # [T-071] 用 __dict__.get：__new__ 构造的测试桩上 getattr 会落 PyQt __getattr__
-    # 抛 RuntimeError（"super-class __init__() was never called"）。
-    pinned = bool(card.__dict__.get("_layout_height_pinned", False))
     unpin = getattr(card, "_unpin_layout_height", None)
     if callable(unpin):
         unpin()
-    old_viewer_h = 0
-    try:
-        old_viewer_h = card.viewer.height()
-    except (RuntimeError, AttributeError):
-        old_viewer_h = 0
-    overhead = 0
-    if not pinned:
-        try:
-            overhead = max(0, card.height() - old_viewer_h)
-        except (RuntimeError, AttributeError):
-            overhead = 0
-    streaming = bool(getattr(card, "_streaming", False))
-    # [T-067/S + T-070] 流式期有界步进：viewer 单拍最多涨 STEP，溢出上界 = STEP。
-    # 不能按 `card.height() - overhead` 钳制：overhead 本身就是用
-    # `card.height() - viewer.height()` 算的，代入后 max_fit 恒等于 viewer 当前
-    # 高度，viewer 会冻结在 40px（T-070 实测）。
-    effective = height
-    if not pinned and streaming:
-        effective = min(height, old_viewer_h + STREAM_STEP_PX)
-    card.viewer.setFixedHeight(effective)
-    # [T-070] delta 按实际增量：`_apply_viewer_height` 用未钳制的 height 算
-    # `_last_height_delta`，而 viewer 实际只涨 effective，非跟随态会多滚。
-    if effective != height:
-        card._last_height_delta = effective - old_viewer_h
-    card._last_applied_viewer_height = effective
+    card.viewer.setFixedHeight(height)
+    card._last_applied_viewer_height = height
     card._viewer_write_guard_until = time.monotonic() + SELF_WRITE_GUARD_S
-    # [T-067/Y + T-071] 流式期同步撑高卡片（实际执行顺序 viewer-first）：
-    #   1) 上面的 setFixedHeight 已让本拍内容可见；
-    #   2) setMinimumHeight 防父布局下一拍按 sizeHint 覆盖（U 峰值 4223px 的根因）；
-    #   3) resize 立即撑高卡片几何，本拍不溢出。
-    # 流式结束后由 finish_streaming 清 minimumHeight 恢复可缩小。
-    if not pinned and streaming:
-        try:
-            target = effective + overhead
-            card.setMinimumHeight(target)
-            if target > card.height():
-                card.resize(card.width(), target)
-        except (RuntimeError, AttributeError):
-            pass
-    card.heightChanged.emit(effective)
+    card.heightChanged.emit(height)
+
 
 class HeightCommitBatch:
     """把一轮 resize 恢复中的 N 次高度提交收敛为一次锚定修正。

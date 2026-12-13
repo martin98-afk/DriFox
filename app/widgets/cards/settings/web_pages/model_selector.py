@@ -70,6 +70,8 @@ header { padding:0 var(--pad); height:3.72em; border-bottom:1px solid var(--line
 .badge { flex:none; width:5.55em; gap:.34em; font-size:.88em; white-space:nowrap }
 .badge:nth-child(3) { flex:1 }
 .info,#close { width:var(--tail) }
+.info .help { display:flex; cursor:help }
+.info .help:hover { color:var(--blue) }
 #close,#clear { height:30px }
 #clear { width:24px }
 #empty { text-align:center; padding:24px 4px; color:var(--muted) }
@@ -255,7 +257,6 @@ function build(provider) {
     row.tabIndex = -1;
     row.key = m.name.toLowerCase();
     row.setAttribute('aria-selected', String(m.selected));
-    row.dataset.tip = m.tip;
     row.onclick = () => api.choose(version, m.id);
     if (m.selected) selected = row;
     const name = add(row, 'span', 'name');
@@ -274,7 +275,11 @@ function build(provider) {
       badge.setAttribute('aria-label', text);
     });
     const info = add(row, 'span', 'info');
-    if (m.note) icon(info,'info');
+    if (m.note) {
+      const help = add(info, 'span', 'help');
+      icon(help, 'info');
+      help.dataset.tip = m.tip;
+    }
     g.rows.push(row);
   }
   return g;
@@ -308,15 +313,15 @@ pinned.onclick = () => fold(stuck);
 list.onscroll = syncHeader;
 window.onresize = layout;
 list.onmouseover = e => {
-  const row = e.target.closest('.model');
-  if (!row || !row.dataset.tip) { tip.hidden = true; return; }
-  const box = row.getBoundingClientRect();
-  tip.textContent = row.dataset.tip;
+  const help = e.target.closest('.help');
+  if (!help) { tip.hidden = true; return; }
+  const box = help.getBoundingClientRect();
+  tip.textContent = help.dataset.tip;
   tip.hidden = false;
-  tip.style.left = '12px';
+  tip.style.left = Math.max(4, box.right - tip.offsetWidth) + 'px';
   tip.style.top = (box.bottom + tip.offsetHeight < list.getBoundingClientRect().bottom ? box.bottom : Math.max(0, box.top - tip.offsetHeight)) + 'px';
 };
-list.onmouseleave = () => { tip.hidden = true };
+list.onmouseout = () => { tip.hidden = true };
 document.onkeydown = e => {
   if (e.isComposing || !api) return;
   if (e.key === 'Escape') {
