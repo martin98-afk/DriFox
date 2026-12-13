@@ -93,6 +93,63 @@ def test_noop_and_conflict(tmp_path):
     repo.write.assert_not_called()
 
 
+def test_collection_edits_on_both_sides_are_both_kept(tmp_path):
+    """两端各改 Tools.Toggles 的不同键：元素级合并，不再整块报冲突。"""
+    repo = Mock()
+    base = tmp_path / "base"
+    base.write_bytes(encode({"Tools": {"Toggles": {"a": True, "b": True}}}))
+    repo.read.return_value = encode({"Tools": {"Toggles": {"a": True, "b": False}}}), "v2"
+    merged = transfer(repo, {"Tools": {"Toggles": {"a": False, "b": True}}}, base)
+    assert merged["Tools"]["Toggles"] == {"a": False, "b": False}
+    repo.write.assert_called_once()
+    assert not (tmp_path / "conflicts").exists()
+
+
+def test_collection_same_key_conflict_takes_remote_and_archives_local(tmp_path):
+    """同一元素两端改成不同值：取云端，本地值留档，同步继续。"""
+    repo = Mock()
+    base = tmp_path / "base"
+    base.write_bytes(encode({"Tools": {"PermissionPolicy": {"shell": "ask"}}}))
+    repo.read.return_value = encode({"Tools": {"PermissionPolicy": {"shell": "deny"}}}), "v2"
+    merged = transfer(repo, {"Tools": {"PermissionPolicy": {"shell": "allow"}}}, base)
+    assert merged["Tools"]["PermissionPolicy"] == {"shell": "deny"}
+    archived = list((tmp_path / "conflicts").glob("*-local.json"))
+    assert len(archived) == 1
+    assert json.loads(archived[0].read_bytes()) == {"Tools.PermissionPolicy.shell": "allow"}
+
+
+def test_list_collection_keeps_both_sides_additions(tmp_path):
+    """list 型集合：两端各自新增的元素都保留。"""
+    repo = Mock()
+    base = tmp_path / "base"
+    base.write_bytes(encode({"Plugin": {"EnabledPlugins": ["a"]}}))
+    repo.read.return_value = encode({"Plugin": {"EnabledPlugins": ["a", "b"]}}), "v2"
+    merged = transfer(repo, {"Plugin": {"EnabledPlugins": ["a", "c"]}}, base)
+    assert set(merged["Plugin"]["EnabledPlugins"]) == {"a", "b", "c"}
+    repo.write.assert_called_once()
+
+
+def test_two_devices_edit_different_toggles_and_converge(tmp_path):
+    """复现线上症状：A 端同步后 B 端再同步，不再报「两端均有修改」。"""
+    base = tmp_path / "base"
+    base.write_bytes(encode({"Tools": {"Toggles": {"a": True, "b": True}}}))
+    cloud = {"payload": encode({"Tools": {"Toggles": {"a": True, "b": True}}}), "version": "v1"}
+
+    def repo():
+        m = Mock()
+        m.read.side_effect = lambda: (cloud["payload"], cloud["version"])
+
+        def write(payload, version):
+            cloud["payload"], cloud["version"] = payload, "v2"
+
+        m.write.side_effect = write
+        return m
+
+    transfer(repo(), {"Tools": {"Toggles": {"a": True, "b": False}}}, base)
+    merged = transfer(repo(), {"Tools": {"Toggles": {"a": False, "b": True}}}, base)
+    assert merged["Tools"]["Toggles"] == {"a": False, "b": False}
+
+
 def test_reject_public_and_oversized():
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"private": False}))) as client:
         repo = Repository(client, Account("Gitee", "user", "fake"))

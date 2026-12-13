@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
+from loguru import logger
 
 API = {"Gitee": "https://gitee.com/api/v5", "GitHub": "https://api.github.com"}
 REPO = "DriFox_settings"
@@ -465,7 +466,26 @@ def encode(data, blob=None):
     return json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
 
 
+def _archive_conflicts(path, conflicts):
+    """冲突元素的本地值留档：合并结果采用云端值，本地值不能悄悄消失。"""
+    if not conflicts:
+        return
+    try:
+        root = path.parent / "conflicts"
+        root.mkdir(parents=True, exist_ok=True)
+        dest = root / f"{time.strftime('%Y%m%d-%H%M%S')}-local.json"
+        dest.write_text(
+            json.dumps(dict(conflicts), ensure_ascii=False, sort_keys=True, default=str),
+            encoding="utf-8",
+        )
+        logger.warning(
+            f"[Sync] {len(conflicts)} 个集合元素两端都改过，已采用云端值，本地值留档到 {dest}"
+        )
+    except OSError:
+        logger.warning(f"[Sync] {len(conflicts)} 个集合元素两端都改过，本地值留档失败")
+
 def transfer(repo, local, path, vault=None):
+    from app.core.sync.lww import COLLECTION_KEYS, MISSING, merge_collection_values
     from app.core.sync.provider_vault import VAULT
 
     snapshot = json.loads(path.read_bytes()) if path.is_file() else None
@@ -477,9 +497,11 @@ def transfer(repo, local, path, vault=None):
     blob = remote.pop(VAULT, None)
     merged = preferences(local)
     missing = object()
+    conflicts = []
     for group, values in preferences(remote).items():
         for key, value in values.items():
-            if group == "LLM" and key == "SavedProviders":
+            item_path = f"{group}.{key}"
+            if item_path == "LLM.SavedProviders":
                 target = merged.setdefault("LLM", {}).setdefault(key, {})
                 for uid, record in value.items():
                     previous = (base or {}).get(group, {}).get(key, {}).get(uid, {})
@@ -495,11 +517,27 @@ def transfer(repo, local, path, vault=None):
             old = (base or {}).get(group, {}).get(key, missing)
             current = local.get(group, {}).get(key, missing)
             if current is not missing and type(current) is not type(value):
-                raise SyncError(f"{group}.{key} 类型不匹配，未覆盖配置。")
+                raise SyncError(f"{item_path} 类型不匹配，未覆盖配置。")
+            kind = COLLECTION_KEYS.get(item_path)
+            if kind in ("dict", "list"):
+                # 集合型配置按元素合并：两端各改不同元素都要保留。整块比较会把
+                # 「各改一个开关」误判成冲突，一次 raise 就让本机永久同步不了
+                # （异常路径不推进 base，重试必然撞同一处）。
+                merged_value, elem_conflicts = merge_collection_values(
+                    kind,
+                    MISSING if base is None or old is missing else old,
+                    MISSING if current is missing else current,
+                    value,
+                )
+                merged.setdefault(group, {})[key] = merged_value
+                conflicts.extend((f"{item_path}.{ek}", lv) for ek, lv in elem_conflicts)
+                continue
             if base is None or current is missing or current == old:
                 merged.setdefault(group, {})[key] = value
             elif current != value and value != old:
-                raise SyncError(f"{group}.{key} 两端均有修改，已保留两端。请统一该项后重试。")
+                raise SyncError(f"{item_path} 两端均有修改，已保留两端。请统一该项后重试。")
+    if conflicts:
+        _archive_conflicts(path, conflicts)
     if remote != preferences(remote):
         raise SyncError("云端包含未知字段，未覆盖配置。")
     if vault is not None:

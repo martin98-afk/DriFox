@@ -21,7 +21,7 @@ _SCHEMA = {
         "description": (
             "本地 PTC：同步 JS 编排，128 次动作、256 次查询，仅返回最后一次 emit(value)。"
             "tools.names() 列候选，tools.schema(name) 查参数。tools.call(name,args) 返回 {ok,error,data,text?}，"
-            "tools.require(name,args) 或 tools.xxx(args) 失败抛错，可 try/catch。权限拒绝、取消和预算超限强制停止。"
+            "tools.require(name,args) 或 tools.xxx(args) 失败抛错，可 try/catch。权限拒绝、取消和预算超限强制停止；Hook 拦截可跳过。"
             "parallel([()=>tools.read({path:'a'}),()=>tools.list()]) 按序返回结果，仅并行安全只读工具，最多4路。"
             "每步独立审批，副作用不回滚。MCP 用全名。禁止递归、Node 和异步。单步直接调用。"
             "tools.glob({pattern,path?,offset?,limit?,include_hidden?,max_entries?})、tools.list({path?,offset?,limit?}) 返回 {items,next_offset}；"
@@ -100,8 +100,12 @@ def _parallel(jobs, lookup, run):
     for job in jobs:
         name = job.get("name") if isinstance(job, dict) else None
         entry = lookup(name) if lookup and isinstance(name, str) else None
-        if (not entry or entry.danger != "safe" or entry.metadata.get("ptc_parallel") is not True
-            or any(entry.metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))):
+        if (
+            not entry
+            or entry.danger != "safe"
+            or entry.metadata.get("ptc_parallel") is not True
+            or any(entry.metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))
+        ):
             raise PermissionError(f"工具不允许并行：{name}")
         planned.append((entry, job.get("args", {})))
 
@@ -157,7 +161,13 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
             if len(frame) > 32769:
                 raise ValueError("输出超过 32 KiB")
             json.loads(payload)
-            return ToolResult(True, content=payload, data={"calls": calls, "queries": queries}, artifacts=artifacts or None, todos=todos)
+            return ToolResult(
+                True,
+                content=payload,
+                data={"calls": calls, "queries": queries},
+                artifacts=artifacts or None,
+                todos=todos,
+            )
         if not frame.startswith(b"?"):
             raise ValueError("无效的子调用")
         message = json.loads(payload)
@@ -168,7 +178,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
             queries += 1
             if queries > _MAX_QUERIES:
                 raise ValueError(f"超过 {_MAX_QUERIES} 次查询上限")
-            data = encode(run(op,name,args))
+            data = encode(run(op, name, args))
         elif op in ("call", "parallel"):
             jobs = args.get("jobs") if op == "parallel" and isinstance(args, dict) else None
             if op == "parallel" and (not isinstance(jobs, list) or not jobs):
@@ -179,7 +189,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
             if jobs:
                 data = b"[" + b",".join(encode(item) for item in _parallel(jobs, lookup, run)) + b"]"
             else:
-                data = encode(run(op,name,args))
+                data = encode(run(op, name, args))
         else:
             raise ValueError("无效的接口")
         pipe.send_bytes(data)
@@ -204,7 +214,12 @@ def _impl(tool_ctx, code, description, timeout=20):
         proc.start()
         child.close()
         return _serve(
-            parent, dispatch, tool_ctx["is_cancelled"], time.monotonic() + timeout, tool_ctx.get("describe_tools"), lookup
+            parent,
+            dispatch,
+            tool_ctx["is_cancelled"],
+            time.monotonic() + timeout,
+            tool_ctx.get("describe_tools"),
+            lookup,
         )
     except EOFError:
         return ToolResult(False, error="本地 PTC 进程异常退出")

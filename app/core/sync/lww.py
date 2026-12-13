@@ -336,6 +336,60 @@ def _merge_collection(
     return [v for v in out_items.values()]
 
 
+# 缺值哨兵对外暴露：没有条目元数据的调用方（repository.transfer 的 base
+# 三方合并）需要复用它表达「这一侧没有该元素」。
+MISSING = _MISSING
+
+def merge_collection_values(
+    kind: str,
+    base_value: object,
+    local_value: object,
+    remote_value: object,
+) -> Tuple[object, List[Tuple[str, object]]]:
+    """集合型配置的元素级值三方合并，返回 (合并结果, [(冲突元素 key, 本地值)])。
+
+    没有条目元数据时用：单侧改动直接采纳，双侧把同一元素改成不同值算冲突。
+    冲突取远端而非本地——本地胜会让两端各自以「我改过、云端没改」为由反复
+    回传，永不收敛；取远端则两端独立算出同一结果，本地值由调用方留档。
+    """
+    l_items = _collection_items(kind, local_value) if local_value is not _MISSING else {}
+    r_items = _collection_items(kind, remote_value) if remote_value is not _MISSING else {}
+    b_items = _collection_items(kind, base_value) if base_value is not _MISSING else {}
+    out: Dict[str, object] = {}
+    conflicts: List[Tuple[str, object]] = []
+    for ek in list(l_items) + [k for k in r_items if k not in l_items]:
+        lv = l_items.get(ek, _MISSING)
+        rv = r_items.get(ek, _MISSING)
+        if lv is _MISSING and rv is _MISSING:
+            continue
+        bv = b_items.get(ek, _MISSING)
+        if base_value is _MISSING or bv is _MISSING:
+            # 没有基准：本地独有保留，远端独有加入，同键取远端（云端为准）
+            if lv is _MISSING:
+                out[ek] = rv
+            elif rv is _MISSING:
+                out[ek] = lv
+            elif lv == rv:
+                out[ek] = lv
+            else:
+                conflicts.append((ek, lv))
+                out[ek] = rv
+            continue
+        tri = _three_way_pick(lv, rv, bv)
+        if tri is None:
+            conflicts.append((ek, None if lv is _MISSING else lv))
+            pick = "remote"
+        else:
+            pick = tri
+        if pick == "remote":
+            if rv is not _MISSING:
+                out[ek] = rv
+        elif lv is not _MISSING:
+            out[ek] = lv
+    if kind == "dict":
+        return dict(out), conflicts
+    return [v for v in out.values()], conflicts
+
 def merge_config_lww(
     local_cfg: Dict[str, object],
     local_entries: Dict[str, Entry],
