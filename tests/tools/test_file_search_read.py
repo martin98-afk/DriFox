@@ -78,7 +78,7 @@ def test_read_default_page_reports_real_eof(tmp_path, count):
     if count == 501:
         assert page[0].endswith("has_more=true next_startline=501")
         last = ft._read_impl(ctx, path="a", startline=501).content.splitlines()
-        assert last == ["#File: a (Lines 501-501 of 501) has_more=false", "x"]
+        assert last[0].startswith("#File: a") and "(Lines 501-501 of 501) has_more=false" in last[0] and last[1] == "x"
     else:
         assert page[0].endswith("has_more=false")
     past = ft._read_impl(ctx, path="a", startline=count + 2).content

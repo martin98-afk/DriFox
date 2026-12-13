@@ -15,6 +15,7 @@
 import base64
 import difflib
 import fnmatch
+import importlib.util
 import threading
 import os
 import re
@@ -27,6 +28,26 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from app.plugins.sdk import ToolResult, check_restricted_write
+
+_V2_CACHE = {}
+
+
+def _load_v2(name):
+    """加载同目录 V2 私有模块（不写 sys.modules，避免 AST 守卫拒载）。"""
+    if name in _V2_CACHE:
+        return _V2_CACHE[name]
+    path = Path(__file__).resolve().parent / f"_{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_system_core_{name}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载文件工具模块：{name}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _V2_CACHE[name] = module
+    return module
+
+
+_edit_engine = _load_v2("file_edit_v2")
+_read_engine = _load_v2("file_read_v2")
 
 # ========== 共享路径工具（同目录 _path_utils.py，下划线前缀 → loader 跳过） ==========
 _path_utils_module = None
@@ -330,6 +351,22 @@ def _compile_grep_pattern(pattern: str) -> re.Pattern:
 
 # ========== read ==========
 
+
+def _issue_ref(tool_ctx, full_path: Path, startline: int, end_idx: int):
+    """为本次读到的行区间签发快照引用；超大或非 UTF-8 文件只读不签。"""
+    try:
+        if full_path.stat().st_size > _edit_engine.MAX_BYTES:
+            return None
+        raw = full_path.read_bytes()
+        if _edit_engine.decode(raw) is None:
+            return None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    engine, owner = _edit_engine.state(tool_ctx)
+    return engine.issue(owner, full_path, raw, [(startline, end_idx)])
+
+
+
 _READ_SCHEMA = {
     "type": "function",
     "function": {
@@ -339,6 +376,8 @@ _READ_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
+                "mode": {"type": "string", "enum": ["range", "outline", "symbols"], "description": "读取模式，默认 range"},
+                "symbols": {"type": "array", "items": {"type": "string"}, "description": "symbols 模式的目标类或函数"},
                 "startline": {"type": "integer", "description": "起始行号 (从1开始)", "default": 1},
                 "endline": {"type": "integer", "description": "末行（含）"},
                 "show_line_numbers": {"type": "boolean", "description": "显示行号", "default": False},
@@ -403,6 +442,27 @@ def _read_impl(tool_ctx, **kwargs):
                 return ToolResult(True, content=preview, image_data={"mime": mime, "data": img_b64})
             # 内容与扩展名不符（伪装图，如 HTML 存成 .png）：按文本读取，避免污染视觉注入链路
 
+        engine, owner = _edit_engine.state(tool_ctx)
+        mode = kwargs.get("mode", "range")
+        if mode in ("outline", "symbols"):
+            raw = full_path.read_bytes()
+            try:
+                text = _edit_engine.decode(raw)
+            except (UnicodeDecodeError, ValueError) as exc:
+                return ToolResult(False, error=f"结构读取需要合法 UTF-8：{exc}")
+            spans = _read_engine.symbols(text, full_path.suffix)
+            if mode == "outline":
+                body = _read_engine.outline(text, full_path.suffix)
+                visible = [(a, b) for a, b, _ in spans]
+            else:
+                names = kwargs.get("symbols") or []
+                body = _read_engine.read_symbols(text, full_path.suffix, names)
+                index = {name: (a, b) for a, b, name in spans}
+                visible = [index[name] for name in names]
+            ref = engine.issue(owner, full_path, raw, visible)
+            tag = f" [ref={ref}]" if ref else ""
+            return ToolResult(True, content=f"#File: {display}{tag}\n{body}",
+                              data={"ref": ref, "path": str(full_path), "text": body})
         startline = max(1, int(kwargs.get("startline") or 1))
         endline = kwargs.get("endline")
         read_end = startline + 499 if endline is None else int(endline)
@@ -418,16 +478,17 @@ def _read_impl(tool_ctx, **kwargs):
         end_idx = startline + len(content_slice) - 1
         total_lines = f"{end_idx}+" if has_more else str(end_idx)
         page = f"has_more=true next_startline={end_idx + 1}" if has_more else "has_more=false"
-        header = f"#File: {display} (Lines {startline}-{end_idx} of {total_lines}) {page}"
+        ref = _issue_ref(tool_ctx, full_path, startline, end_idx)
+        tag = f" [ref={ref}]" if ref else ""
+        header = f"#File: {display}{tag} (Lines {startline}-{end_idx} of {total_lines}) {page}"
         if show_line_numbers:
             body = "\n".join(
                 f"{lineno}:{line.rstrip(chr(10))}" for lineno, line in enumerate(content_slice, startline)
             )
         else:
             body = "".join(content_slice).rstrip(chr(10))
-        data = None
-        if tool_ctx.get("structured_result"):
-            data = {"text": body, "next_startline": end_idx + 1 if has_more else None}
+        data = {"ref": ref, "path": str(full_path), "text": body,
+                "next_startline": end_idx + 1 if has_more else None}
         return ToolResult(True, content=f"{header}\n{body}", data=data)
     except Exception as e:
         return ToolResult(False, error=f"Read error: {str(e)}")
@@ -469,8 +530,12 @@ def _write_impl(tool_ctx, **kwargs):
                 old_content = full_path.read_text(encoding="utf-8", newline="")
         except Exception:
             old_content = ""
-        full_path.parent.mkdir(parents=True, exist_ok=True)
-        full_path.write_text(content, encoding="utf-8", newline="")
+        with _edit_engine.lock(full_path):
+            raw_before = full_path.read_bytes() if full_path.exists() else None
+            if _edit_engine.decode(old_content.encode("utf-8")) is not None:
+                _edit_engine._validate(full_path, old_content, content)
+            _edit_engine._write(full_path, raw_before,
+                                _edit_engine._decode_write(content, raw_before))
         _record_mtime(tool_ctx, full_path)
         # unified diff（新建/覆盖均生成，与主程序行为一致）
         diff_str = ""
@@ -523,12 +588,18 @@ _EDIT_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
+                "ref": {"type": "string", "description": "read 返回的快照引用"},
+                "edits": {"type": "array", "items": {"type": "object"},
+                          "description": "相对快照的区间编辑：action/start_line/end_line/line/text"},
+                "resume": {"type": "string", "description": "失败事务号"},
+                "corrections": {"type": "array", "items": {"type": "object"},
+                                "description": "仅修正失败项，需带原序号 id"},
                 "oldString": {"type": "string", "description": "原文"},
                 "newString": {"type": "string", "description": "新文本"},
                 "replaceAll": {"type": "boolean", "description": "替换全部匹配", "default": False},
                 **_desc_param("修掉空列表导致的崩溃"),
             },
-            "required": _desc_required(["path", "oldString", "newString"]),
+            "required": _desc_required(["path"]),
         },
     },
 }
@@ -544,6 +615,21 @@ def _edit_impl(tool_ctx, **kwargs):
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
+        ref = kwargs.get("ref") or kwargs.get("correction_ref") or ""
+        if ref:
+            ok, result, note, token, details = _edit_engine.execute(
+                tool_ctx, full_path, [(ref, item) for item in kwargs.get("edits") or []],
+                resume=kwargs.get("resume", ""), correction_ref=ref,
+                corrections=kwargs.get("corrections") or [],
+            )
+            if not ok:
+                return ToolResult(False, content=f"未提交，事务号 {token}；只需修正列出的失败项",
+                                  error=note, data={"transaction": token})
+            diff = details[0][1] if details else ""
+            new_ref = details[1][1] if len(details) > 1 else None
+            message = f"已提交引用编辑 → {new_ref}" + (f"（{note}）" if note else "")
+            return ToolResult(True, content=message, diff=diff,
+                              data={"ref": new_ref, "path": str(full_path)})
         check = _check_modified(tool_ctx, workdir, full_path, path)
         if check:
             return check
@@ -591,6 +677,10 @@ _MULTI_EDIT_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
+                "ref": {"type": "string", "description": "read 返回的快照引用"},
+                "resume": {"type": "string", "description": "失败事务号"},
+                "corrections": {"type": "array", "items": {"type": "object"},
+                                "description": "仅修正失败项，需带原序号 id"},
                 "edits": {
                     "type": "array",
                     "description": "按执行顺序排列",
@@ -605,7 +695,7 @@ _MULTI_EDIT_SCHEMA = {
                 },
                 **_desc_param("把 token 估算抽成独立函数并加缓存"),
             },
-            "required": _desc_required(["path", "edits"]),
+            "required": _desc_required(["path"]),
         },
     },
 }
@@ -639,6 +729,37 @@ def _multi_edit_impl(tool_ctx, **kwargs):
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
+        ref = kwargs.get("ref") or kwargs.get("correction_ref") or ""
+        if ref:
+            edits = kwargs.get("edits") or []
+            if any("oldString" in item or "old_string" in item for item in edits):
+                snap = _edit_engine.state(tool_ctx)[0].find(
+                    _edit_engine.state(tool_ctx)[1], full_path, ref)
+                source = _edit_engine.decode(snap.raw)
+                converted = []
+                for number, item in enumerate(edits, 1):
+                    old = item.get("oldString") or item.get("old_string") or ""
+                    if not old or source.count(old) != 1:
+                        return ToolResult(False, error=f"第 {number} 项旧锚点不唯一，请改用区间格式")
+                    start = len(source[: source.index(old)].splitlines()) + 1
+                    converted.append({"action": "replace", "start_line": start,
+                                      "end_line": start + old.count("\n"),
+                                      "text": item.get("newString", "")})
+                edits = converted
+            ok, _result, note, token, details = _edit_engine.execute(
+                tool_ctx, full_path, [(ref, item) for item in edits],
+                resume=kwargs.get("resume", ""), correction_ref=ref,
+                corrections=kwargs.get("corrections") or [],
+            )
+            if not ok:
+                failed = [number for number, _ in details if number]
+                return ToolResult(False, content=f"未写入任何修改；失败项 {failed}，事务号 {token}",
+                                  error=note, data={"transaction": token, "failed_edits": failed})
+            diff = details[0][1] if details else ""
+            new_ref = details[1][1] if len(details) > 1 else None
+            message = f"已原子提交 {len(edits)} 项 → {new_ref}" + (f"（{note}）" if note else "")
+            return ToolResult(True, content=message, diff=diff,
+                              data={"ref": new_ref, "path": str(full_path)})
         check = _check_modified(tool_ctx, workdir, full_path, path)
         if check:
             return check
@@ -731,6 +852,10 @@ def _multi_edit_impl(tool_ctx, **kwargs):
         # tmp 名含 pid + 随机段：多进程同时编辑同一文件不会互相覆盖对方的 tmp。
         # try/finally 保证只读/权限/磁盘满/os.replace 失败时 tmp 必被清理，
         # 不在目标目录残留「看起来像源文件」的完整副本。
+        try:
+            span_note = _edit_engine._validate(full_path, old_content, current)
+        except ValueError as exc:
+            return ToolResult(False, error=f"自校验失败（整体未写盘）：{exc}")
         tmp_path = full_path.with_name(
             f"{full_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp-multiedit"
         )
@@ -758,6 +883,8 @@ def _multi_edit_impl(tool_ctx, **kwargs):
         diff_str = "\n".join(diff_lines) if diff_lines else ""
         display = _display_path(workdir, full_path, path)
         content = f"已批量编辑 {display}（{len(edits)} 处全部成功）"
+        if span_note:
+            content += f"\n⚠️ {span_note}"
         if cleanup_note:
             content += f"\nℹ️ {cleanup_note}"
         return ToolResult(True, content=content, diff=diff_str)
