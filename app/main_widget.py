@@ -21266,12 +21266,21 @@ class OpenAIChatToolWindow(ToolWindow):
                     and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
                 ):
                     self._release_viewport_hold()
+                # 惰性格式化：loguru 只在记录真正落盘时才 format，关闭 DEBUG 时
+                # 连 f-string 的拼接与 5 次 dict.get 都不发生。滚动是高频路径，
+                # 每次 range 收缩都走这里。
                 logger.debug(
-                    f"[scroll-yank] 上界收缩 max {prev_range[1]}→{_mx} "
-                    f"越界 {over}px hold={hold} keep_gap={bool(keep_gap)} gap={gap}px "
-                    f"follow={follow} "
-                    f"away={self.__dict__.get('_user_intentionally_away_from_bottom')} "
-                    f"depth={self.__dict__.get('_programmatic_scroll_depth')}"
+                    "[scroll-yank] 上界收缩 max {}→{} 越界 {}px hold={} keep_gap={} "
+                    "gap={}px follow={} away={} depth={}",
+                    prev_range[1],
+                    _mx,
+                    over,
+                    hold,
+                    bool(keep_gap),
+                    gap,
+                    follow,
+                    self.__dict__.get("_user_intentionally_away_from_bottom"),
+                    self.__dict__.get("_programmatic_scroll_depth"),
                 )
         if self.__dict__.get("_thumb_dragging"):
             previous = self.__dict__.get("_thumb_drag_range")

@@ -99,6 +99,12 @@ def run(model_count: int, baseline: bool):
         controller._provider_picker_card = shell
         controller._provider_edit_card = None
         controller._provider_view = "edit"
+        # __new__ 绕过 __init__，需补齐 _close_edit_card 会读的属性。
+        # 缺 _return_to_settings_after_picker 时 204 行直接 AttributeError
+        # （2026-12-13 实测：探针在 close() 阶段崩，量不到回收后的内存）。
+        controller._return_to_settings_after_picker = True
+        controller._ability_page = None
+        controller._settings_popup = None
         end = time.perf_counter() + 20
         while form.modelListEditor._pending_rows and time.perf_counter() < end:
             settle(20)

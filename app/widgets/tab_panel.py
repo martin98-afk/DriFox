@@ -5309,10 +5309,10 @@ class TabPanel(QWidget):
             # 跳过不可见标签（多标签横向滚动时大部分 item 已滚出视口）：
             # update() 对不可见控件只是排队一次无效重绘。
             if item.isVisible() and (item._streaming or item._stream_error or item._question):
-                # 图标状态环的相位逐帧推进（环在 icon 内绘制，
-                # 仅置 phase 不主动 update：下方 item.update() 会带出重绘）
+                # 状态环在 icon 内绘制，set_status_ring 内部已 self.update()。
+                # 不要再 item.update()：那是整行重绘，会把绘制面积从 26px 方块
+                # 放大到整行宽度（实测空闲重绘面积 ×30，CPU 2.3% vs 0.5%）。
                 item._icon_widget.set_status_ring(*item._ring_spec())
-                item.update()
 
     @staticmethod
     def _region_backdrop_visible() -> bool:
