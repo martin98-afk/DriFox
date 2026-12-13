@@ -201,9 +201,9 @@ class ModelSelectorPopup(QWidget):
     高度跟网页内容走，打开时盖在消息之上。
     """
 
-    WIDTH = 482
-    MIN_HEIGHT = 140
-    MAX_HEIGHT = 720
+    WIDTH = 562
+    MIN_HEIGHT = 160
+    MAX_HEIGHT = 760
 
     def __init__(self, anchor=None, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)

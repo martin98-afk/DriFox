@@ -5,17 +5,17 @@ from app.widgets.cards.settings.web_settings_page import _CSP, _font_css, _is_da
 
 
 def _card_font_px() -> int:
-    """卡片基准字号：跟随用户字号但封顶 16px、保底 12px。
+    """卡片基准字号：跟随用户字号但封顶 18px、保底 13px。
 
-    完全跟随（13 + delta）在 +7 时单行会膨胀到 52px；一刀切 12px 又偏小。
-    取中间区间：比正文小一档，又不随大字号失控。
+    完全跟随（13 + delta）在 +7 时单行会膨胀到 52px；压到 12px 又太小。
+    在两者之间取一档：接近正文可读性，行高仍按 2.05 倍固定，不再跟着膨胀。
     """
     from app.utils.design_tokens import scale_font_size
 
     try:
-        return max(12, min(16, scale_font_size(12)))
-    except Exception:  # noqa: BLE001 - 配置未就绪按 12 兜底
-        return 12
+        return max(13, min(18, scale_font_size(12)))
+    except Exception:  # noqa: BLE001 - 配置未就绪按 13 兜底
+        return 13
 
 
 def theme() -> str:
@@ -48,7 +48,7 @@ html,body { height:100%; margin:0; overflow:hidden; background:transparent }
    这里让 canvas 保持透明，面板交给圆角伪元素画。 */
 body::before { content:''; position:fixed; inset:0; z-index:-1; background:var(--paper); border-radius:10px }
 body { display:flex; flex-direction:column; color:var(--ink); line-height:1.3;
-  --cost:42px; --features:74px; --pad:12px; --indent:18px; --tail:28px }
+  --cost:48px; --features:84px; --pad:14px; --indent:20px; --tail:32px }
 button,input { font:inherit; color:inherit; background:transparent; padding:0; border:0; min-width:0 }
 button { cursor:pointer; border-radius:8px }
 button:focus-visible,.pointed { outline:2px solid var(--blue); outline-offset:-2px }
@@ -57,7 +57,7 @@ svg { flex:none; width:1.25em; height:1.25em; pointer-events:none }
 header, footer, label, .group, .model, .name, .caps, .badge, #title, #pinned, .action,
 #keys,.tick,.info,#clear,#close,.arrow { display:flex; align-items:center; min-width:0 }
 header,footer { flex:none }
-header { display:grid; align-items:center; height:2.5em; border-bottom:1px solid var(--line);
+header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid var(--line);
   grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail);
   padding:0 var(--pad) }
 #title,#pinned { grid-column:1; display:flex; align-items:center; gap:6px; font-size:1.05em;
@@ -65,11 +65,11 @@ header { display:grid; align-items:center; height:2.5em; border-bottom:1px solid
 #count,.count { font-weight:500; color:var(--muted); margin-left:8px; font-size:.86em }
 #count { font-size:.73em; padding:1px 7px; background:var(--band); border-radius:8px }
 #unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
-#list { min-height:0; flex:0 0 auto; max-height:302px; overflow-y:auto; overflow-x:hidden; padding:0 }
+#list { min-height:0; flex:0 0 auto; max-height:368px; overflow-y:auto; overflow-x:hidden; padding:0 }
 .group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px 0 2px var(--pad) }
 .group { background:var(--band); width:100%; border-radius:0; position:sticky; top:0; z-index:2 }
 .group:hover,#pinned:hover { color:var(--blue); background:var(--picked) }
-.group img,#pinned img { width:15px; height:15px; object-fit:contain; border-radius:4px; padding:2px; background:rgba(108,77,252,.1) }
+.group img,#pinned img { width:17px; height:17px; object-fit:contain; border-radius:4px; padding:2px; background:rgba(108,77,252,.1) }
 .group b,#pinned b { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600 }
 .arrow { font-size:.83em; color:var(--muted) }
 [aria-expanded=false] .arrow { transform:rotate(-90deg) }
@@ -112,14 +112,13 @@ label:focus-within { border-color:var(--blue); box-shadow:0 0 0 3px rgba(49,104,
 input { flex:1; outline:none; width:100%; height:100%; color:var(--ink) }
 input::placeholder { color:var(--muted) }
 #keys { display:none; font-size:.86em; color:var(--muted); white-space:nowrap; margin-left:4px; gap:5px }
-@media(min-width:560px) { #keys { display:flex } }
 kbd { font:inherit; background:var(--field); padding:1px 5px; border:1px solid var(--stroke); border-radius:4px }
 #tip { position:absolute; z-index:2; border-radius:8px; background:var(--paper); border:1px solid var(--stroke);
   pointer-events:none; max-width:90%; white-space:pre-wrap; overflow-wrap:anywhere; padding:8px 12px }
-.tight { --cost:40px; --features:66px; --pad:10px; --tail:24px }
+.tight { --cost:44px; --features:76px; --pad:11px; --tail:28px }
 .tight #keys,.small #unit { display:none }
 .tight .action { padding:0 6px }
-.compact { --cost:38px; --features:62px; --indent:16px; --tail:22px }
+.compact { --cost:40px; --features:70px; --indent:18px; --tail:26px }
 .compact #unit { display:none }
 .small { --features:auto }
 .small .action em { display:none }
