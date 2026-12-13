@@ -23,9 +23,12 @@ function createCard() {
     row.className = "row";
     const cmd = document.createElement("span");
     cmd.className = "cmd";
+    const badge = document.createElement("span");
+    badge.className = "badge";
     const time = document.createElement("span");
     time.className = "time";
     row.appendChild(cmd);
+    row.appendChild(badge);
     row.appendChild(time);
 
     const meta = document.createElement("div");
@@ -48,7 +51,7 @@ function createCard() {
     el.appendChild(meta);
     el.appendChild(tail);
     el.appendChild(ops);
-    return { el: el, cmd: cmd, time: time, meta: meta, tail: tail, action: action, data: null };
+    return { el: el, cmd: cmd, badge: badge, time: time, meta: meta, tail: tail, action: action, data: null };
 }
 
 function updateCard(entry, task) {
@@ -58,14 +61,15 @@ function updateCard(entry, task) {
     el.className = "card" + (task.status === "running" ? " running" : task.failed ? " failed" : task.status === "stopped" ? " stopped" : "");
     entry.cmd.textContent = task.command;
     entry.cmd.title = task.command;
-    if (task.status === "running") {
+    entry.badge.textContent = task.status === "running" ? "运行中" : task.failed ? "失败" : task.status === "stopped" ? "已停止" : "已退出";
+    if (task.status === "running" || task.status === "stopped") {
         entry.time.textContent = fmt(task.elapsed);
         entry.time.className = "time";
     } else {
         entry.time.textContent = "退出码 " + (task.returncode == null ? "?" : task.returncode);
         entry.time.className = "time" + (task.failed ? " danger" : "");
     }
-    const parts = [task.dir, "PID " + task.pid];
+        entry.time.textContent = "退出码 " + (task.returncode == null ? "?" : task.returncode);
     if (task.status !== "running") parts.push(fmt(task.elapsed));
     entry.meta.textContent = parts.join(" · ");
     entry.meta.title = task.cwd;

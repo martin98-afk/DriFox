@@ -38,10 +38,17 @@
     .card { background: var(--panel); border: 1px solid var(--edge); border-left: 3px solid #4a525a; border-radius: 8px; padding: 9px 11px; min-width: 0; }
     .card.running { border-left-color: var(--accent); }
     .card.failed { border-left-color: var(--danger); }
-    .card.stopped { border-left-color: var(--warn); }
+    .card.failed { border-left-color: var(--danger); background: rgba(224, 108, 108, .07); }
+    body.light .card.failed { background: rgba(178, 59, 59, .05); }
     .card[hidden] { display: none; }
     .row { display: flex; align-items: center; gap: 8px; }
     .cmd { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .badge { flex: none; font-size: 10px; line-height: 16px; padding: 0 6px; border-radius: 4px; color: var(--muted); background: var(--hover); }
+    .card.running .badge { color: var(--accent); background: rgba(145, 214, 186, .16); }
+    body.light .card.running .badge { color: var(--accent); background: rgba(40, 115, 91, .12); }
+    .card.failed .badge { color: var(--danger); background: rgba(224, 108, 108, .16); }
+    body.light .card.failed .badge { color: var(--danger); background: rgba(178, 59, 59, .12); }
+    .card.stopped .badge { color: var(--warn); background: rgba(224, 178, 82, .16); }
     .time { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .time.danger { color: var(--danger); }
     .meta { color: var(--dim); font-size: 11px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

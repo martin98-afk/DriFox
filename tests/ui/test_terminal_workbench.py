@@ -226,12 +226,7 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
     assert group.selector.isEnabled()
 
     def open_record():
-        group._populate_menu()
-        action = next(action for action in group.menu.actions() if action.data() == task.task_id)
-        assert task.task_id in action.toolTip() and task.task_id not in action.text()
-        assert str(Path(sys.executable).parent) not in action.text()
-        assert "运行中" in action.text()
-        action.trigger()
+        group.open_task(task.task_id)
         return group.tabs.currentWidget()
 
     assert entry.metadata["preview_target"]({"action": "start"}, result.content) == task.task_id
@@ -273,8 +268,6 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
         active["window_id"] = "b"
         page.refresh_data()
         other_group = page._stack.currentWidget()
-        other_group._populate_menu()
-        assert not any(action.data() == task.task_id for action in other_group.menu.actions())
         page.show_task(task.task_id)
         assert not other_group.task_views
         page.hide()
@@ -291,12 +284,9 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
         QTest.keyClicks(target, "ok")
         QTest.keyClick(target, Qt.Key.Key_Return)
         qtbot.waitUntil(lambda: "answer=ok" in (terminal_text(view) or ""))
-        group.menu.popup(group.selector.mapToGlobal(QPoint(0, group.selector.height())))
-        current_action = next(action for action in group.menu.actions() if action.data() == task.task_id)
-        assert "运行中" in current_action.text()
+        assert "运行中" in group.tasks_button.text()
         (subdir / "finish").touch()
-        qtbot.waitUntil(lambda: "已退出" in current_action.text(), timeout=10000)
-        group.menu.hide()
+        qtbot.waitUntil(lambda: "失败" in group.tasks_button.text(), timeout=10000)
         qtbot.waitUntil(lambda: "退出码 7" in (terminal_text(view) or ""), timeout=10000)
         record = terminal_text(view)
         assert "answer=ok" in record, (record, task.tail(50))
@@ -311,8 +301,6 @@ def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
         assert not group.task_views
         assert manager.get(task.task_id, "a") is None
         assert task._record.closed
-        group._populate_menu()
-        assert not any(action.data() == task.task_id for action in group.menu.actions())
     finally:
         if task.status == "running":
             manager.stop(task.task_id, "a")

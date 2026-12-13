@@ -394,16 +394,22 @@ _READ_SCHEMA = {
     "type": "function",
     "function": {
         "name": "read",
-        "description": "读取文件；返回 [ref=] 快照引用供 edit 使用。默认 500 行，mode=outline/symbols 可按结构读取。",
+        "description": (
+            "读取文件；返回 [ref] 供 edit 使用。"
+            "range：连续行，默认 500 行，用 startline/endline 翻页；"
+            "outline：返回「起-止 符号名」索引，不返回正文；"
+            "symbols：按 symbols 数组一次读多个函数/类的不连续区间（仅 .py，嵌套写 A.b）。"
+            "三种模式读过的区间都可用同一 ref 直接编辑。"
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "mode": {"type": "string", "enum": ["range", "outline", "symbols"], "description": "读取模式，默认 range"},
-                "symbols": {"type": "array", "items": {"type": "string"}, "description": "symbols 模式的目标类或函数"},
-                "startline": {"type": "integer", "description": "起始行号 (从1开始)", "default": 1},
-                "endline": {"type": "integer", "description": "末行（含）"},
-                "show_line_numbers": {"type": "boolean", "description": "显示行号", "default": False},
+                "mode": {"type": "string", "enum": ["range", "outline", "symbols"], "description": "range=连续行（默认）；outline=符号索引；symbols=按名读多处"},
+                "symbols": {"type": "array", "items": {"type": "string"}, "description": "symbols 模式的目标名数组，如 [\"A.b\", \"func\"]；仅 .py，嵌套用点号"},
+                "startline": {"type": "integer", "description": "range 起始行号 (从1开始)", "default": 1},
+                "endline": {"type": "integer", "description": "range 末行（含），默认 startline+499"},
+                "show_line_numbers": {"type": "boolean", "description": "正文每行前加行号，便于 edit 指定区间", "default": False},
             },
             "required": ["path"],
         },

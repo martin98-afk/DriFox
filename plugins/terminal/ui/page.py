@@ -1,8 +1,6 @@
 """终端工作台页：按当前聊天窗口和工作目录保存终端标签。"""
 
 import json
-import re
-from html import escape
 from pathlib import Path
 import queue
 import threading
@@ -322,11 +320,6 @@ class TerminalGroup(QWidget):
         self.menu = QMenu(self.selector)
         self.menu.setToolTipsVisible(True)
         self.menu.aboutToShow.connect(self._populate_menu)
-        self.menu_timer = QTimer(self.menu)
-        self.menu_timer.setInterval(400)
-        self.menu_timer.timeout.connect(self._refresh_task_actions)
-        self.menu.aboutToShow.connect(lambda: self.menu_timer.start())
-        self.menu.aboutToHide.connect(self.menu_timer.stop)
         self.selector.setMenu(self.menu)
         bar.addWidget(self.selector)
         directory = ElidedLabel(Path(cwd).name or cwd)
@@ -516,7 +509,8 @@ class TerminalGroup(QWidget):
 
     def _panel_geometry(self):
         top = self.header.geometry().bottom() + 1
-        height = min(440, max(200, self.height() - top - 12))
+        height = max(200, self.height() - top - 12)
+        height = max(200, self.height() - top - 12)
         return QRect(0, top, self.width(), height)
 
     def _layout_task_panel(self):
@@ -530,13 +524,14 @@ class TerminalGroup(QWidget):
     def _animate_panel(self, opening):
         if self._panel_anim is not None:
             self._panel_anim.stop()
-        end = self._panel_geometry()
+        chip = self.tasks_button
+        chip_rect = QRect(chip.mapTo(self, QPoint(0, 0)), chip.size())
+        full = self._panel_geometry()
         if opening:
-            chip = self.tasks_button
-            start = QRect(chip.mapTo(self, QPoint(0, 0)), chip.size())
-            self.task_panel.setGeometry(start)
+            start, end = chip_rect, full
+            self.task_panel.setGeometry(chip_rect)
         else:
-            start = self.task_panel.geometry()
+            start, end = self.task_panel.geometry(), chip_rect
         anim = QPropertyAnimation(self.task_panel, b"geometry", self)
         anim.setDuration(320 if opening else 240)
         anim.setEasingCurve(QEasingCurve.OutExpo if opening else QEasingCurve.InCubic)
@@ -545,6 +540,7 @@ class TerminalGroup(QWidget):
         if not opening:
             anim.finished.connect(self._panel_hidden)
         self._panel_anim = anim
+        anim.start()
         anim.start()
 
     def _panel_hidden(self):
@@ -579,42 +575,6 @@ class TerminalGroup(QWidget):
             action.setChecked(i == self.tabs.currentIndex())
             action.triggered.connect(lambda checked, index=i: self.tabs.setCurrentIndex(index))
             self.menu.addAction(action)
-
-        tasks = manager.tasks_for_window(self.window_id) if self.window_id else []
-        if tasks:
-            self.menu.addSection("后台任务")
-        for task in tasks:
-            action = self.menu.addAction("")
-            action.setData(task.task_id)
-            action.setToolTip(f"<qt>{escape(task.command)}<br>{task.task_id}</qt>")
-            action.setCheckable(True)
-            view = self.task_views.get(task.task_id)
-            action.setChecked(view is not None and view is self.tabs.currentWidget())
-            action.triggered.connect(lambda checked, tid=task.task_id: self.open_task(tid))
-        self._refresh_task_actions()
-
-    def _refresh_task_actions(self):
-        metrics = self.menu.fontMetrics()
-        width = min(320, self.width())
-        for action in self.menu.actions():
-            task_id = action.data()
-            if not task_id:
-                continue
-            task = manager.get(task_id, self.window_id)
-            if task is None:
-                action.setVisible(False)
-                continue
-            state = {"running": "运行中", "completed": "已退出", "stopped": "已停止"}[task.status]
-            # 仅压缩显示文本；完整原文保留在提示与执行记录中。
-            command = " ".join(task.command.split())
-            match = re.match(r"""(?:"([^"]+)"|'([^']+)'|(\S+))(.*)""", command)
-            if match:
-                executable = next(part for part in match.groups()[:3] if part is not None)
-                command = re.split(r"[/\\]", executable)[-1] + match.group(4)
-            suffix = f" · {state}"
-            available = max(12, width - 64 - metrics.horizontalAdvance(suffix))
-            label = metrics.elidedText(command, Qt.ElideMiddle, available)
-            action.setText(label.replace("&", "&&") + suffix)
 
     def open_task(self, task_id):
         task = manager.get(task_id, self.window_id)

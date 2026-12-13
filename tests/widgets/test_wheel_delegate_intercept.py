@@ -81,6 +81,9 @@ def test_inner_scrollable_reset_on_reuse(viewer):
 
 
 def test_geometry_from_returned_page_cannot_set_new_wheel_bounds(viewer, monkeypatch):
+    # [T-022] 几何请求现在要求可见（隐藏期不派 JS）；本用例只验「复用后旧回调
+    # 不得写新卡几何」，与可见性无关，故把 isVisible 打桩为 True。
+    monkeypatch.setattr(viewer, "isVisible", lambda: True)
     callbacks = []
     page = viewer.page()
     monkeypatch.setattr(page, "runJavaScript", lambda script, *cb: callbacks.extend(cb))

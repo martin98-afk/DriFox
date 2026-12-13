@@ -1118,10 +1118,12 @@ class CodeWebViewer(ServoView):
         # 在几何未达期间用 runJavaScript 直读 body 几何（不经 console 链），
         # 拿到一次即停；20 次上限防极端死循环。流式卡 console 链活跃时轮询
         # 首拍即命中，成本可忽略。
+        # [T-041] 首轮 50ms 快速探测（真窗实测 300ms 首轮 + 页面 ready 竞态
+        # 使达成中位 642.9ms）；首拍后回退 300ms 稳态间隔，空结果再缩短重试。
         self._geom_cycle = object()
         self._geom_poll_count = 0
         self._geom_poll_timer = QTimer(self)
-        self._geom_poll_timer.setInterval(300)
+        self._geom_poll_timer.setInterval(50)
         self._geom_poll_timer.timeout.connect(self._poll_body_geometry)
 
         # 1. 渲染定时器
@@ -1775,6 +1777,11 @@ class CodeWebViewer(ServoView):
         self._document_loaded = ok
         if ok and self._zoom != 1:
             self.zoomPage(self._zoom)
+        # [T-041] 文档加载完成即拉一次几何：loadFinished 是 DOM 可读的可靠信号。
+        # 真窗实测 Servo 下 contentReady（_on_js_ready）不触发（ready_ms=None），
+        # 不要拿 _on_js_ready 当就绪信号；轮询需 8~10 拍才能读到 body。
+        if ok and self.isVisible() and not self._body_geom_valid and self._geom_cycle is not None:
+            self._request_body_geometry()
 
     def _renderer_failed(self, reason):
         if self._page is not None:
@@ -2479,6 +2486,11 @@ class CodeWebViewer(ServoView):
         if self._geom_poll_count > 20:
             self._geom_poll_timer.stop()
             return
+        # [T-041] 前 12 拍 40ms 快速探测（真窗实测 DOM 约 400~450ms 可读，
+        # 300ms 间隔会错过窗口）；之后回退 300ms 稳态，20 次上限不变。
+        # 别往更密调：30ms×15 拍实测更差（中位 620.7ms / poll_count=16，
+        # 过密 runJavaScript 在 Servo IPC 排队），40ms 是最优网格。
+        self._geom_poll_timer.setInterval(40 if self._geom_poll_count <= 12 else 300)
         self._request_body_geometry()
 
     def _schedule_geometry_sync(self):
@@ -2499,6 +2511,8 @@ class CodeWebViewer(ServoView):
     def resume_geometry_after_reuse(self):
         self._geom_cycle = object()
         self.page()._last_card_reading = False
+        # [T-041] 复用后首轮仍走 50ms 快速探测
+        self._geom_poll_timer.setInterval(50)
         self._geom_poll_timer.start()
 
     def _request_body_geometry(self):
@@ -2519,13 +2533,22 @@ class CodeWebViewer(ServoView):
 
     def _on_geom_poll_result(self, result):
         if not result:
+            # [T-041] 页面未 ready 时 runJavaScript 返回空：不丢弃，缩短下次
+            # 轮询间隔快速重试（真窗实测：300ms 间隔下空结果直接丢掉 → 下一次
+            # 600ms 才成功，是 poll_count=2 的直接原因）。
+            if self._geom_poll_count <= 20:
+                self._geom_poll_timer.setInterval(50)
             return
         try:
             parts = str(result).split("|")
             if len(parts) < 3:
+                if self._geom_poll_count <= 20:
+                    self._geom_poll_timer.setInterval(50)
                 return
             sh, st, ch = (int(float(x)) for x in parts[:3])
         except Exception:  # noqa: BLE001
+            if self._geom_poll_count <= 20:
+                self._geom_poll_timer.setInterval(50)
             return
         # 无论缓存此前是否有效都落账：校准的本意就是纠正过期值
         self._on_body_geometry_reported(sh, st, ch)
@@ -2650,8 +2673,14 @@ class CodeWebViewer(ServoView):
         self._thaw_page_if_frozen()
         # [T-022] 隐藏期几何轮询已停：恢复可见时若几何仍未有效且未到上限就重新
         # 武装。不重置 _geom_poll_count —— 否则反复显隐会无限轮询。
+        # [T-041] 重新可见首轮走 50ms 快速探测（页面可能已 ready，不必等 300ms）；
+        # 文档已加载完成时立即拉一次精准命中（loadFinished 在 show 前触发时，
+        # 此处补读，不等 50ms 首拍）。
         if not self._body_geom_valid and self._geom_poll_count <= 20:
+            self._geom_poll_timer.setInterval(50)
             self._geom_poll_timer.start()
+            if self._document_loaded:
+                self._request_body_geometry()
         # show 不保证触发 resizeEvent（尺寸可能与隐藏前完全一致），而高度可能在
         # 隐藏期间就被后台更新改过。强制重发一次 viewport，再延迟补一次主动
         # 测量：Servo 不保证在恢复可见后自己重排并上报。
@@ -2778,6 +2807,10 @@ class CodeWebViewer(ServoView):
         if self._render_deferred or self._markdown_text or self._lazy_markdown_cb:
             self._render_deferred = False
             self._schedule_render(immediate=True)
+        # [T-041] 页面就绪即拉一次几何：不等 50ms 轮询首拍（真窗实测页面
+        # ready 时刻已能读到 body 初始几何，提前 50~300ms 达成）。
+        if self.isVisible() and not self._body_geom_valid and self._geom_cycle is not None:
+            self._request_body_geometry()
         # [B4-强回收] 记录 renderer 进程 PID（强回收层 kill 离屏进程用）
         # [O5] 假死探测：赋值前留旧值，新 pid 非 0 且与旧值不同 → 记一次漂移
         _probe_old_pid = int(getattr(self, "_renderer_pid", 0) or 0) if _RENDER_PROBE else 0
