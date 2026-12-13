@@ -46,6 +46,8 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
     try:
         mode = mgr.tool_access_for(sid)
     except Exception as e:
+        if (ctx or {}).get("nested_call"):
+            return []
         logger.debug(f"[assistant_hub.schema_filter] 档位解析失败，不过滤: {e}")
         return schemas
     if mode == "full":
@@ -54,6 +56,9 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
         # bash 万能执行 + 写入/编辑；无元工具，未注入的其余工具不可调用
         return [s for s in schemas if s.get("function", {}).get("name", "") in ("bash", "write", "edit")]
     if mode in ("coding", "search"):
+        # 编排按需查询不占初始工具快照；readonly / minimal / none 仍按原档位过滤。
+        if (ctx or {}).get("nested_call"):
+            return schemas
         # 快照仅列服务名，让模型知道应搜什么；具体工具和参数按需取。
         servers = sorted({
             name.split("__", 2)[1]

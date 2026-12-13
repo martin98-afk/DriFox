@@ -119,7 +119,7 @@ def test_limits(worker, code, message):
 def test_no_host_or_node(worker):
     entry = ToolRegistry.get_instance().get("programmatic")
     assert not entry.impl({}, "emit(1)", "测试").success
-    output = invoke(worker, "emit([typeof require, typeof process,typeof fetch,typeof tools.write])")
+    output = invoke(worker, "emit([typeof require, typeof process,typeof fetch,typeof tools.then])")
     assert json.loads(output) == ["undefined"] * 4
 
 
@@ -189,3 +189,227 @@ def test_read_context_and_empty_result(worker, monkeypatch):
     text = invoke(worker, "tools.read({path:'a.py'});tools.read({path:'b.py'});emit(tools.glob({pattern:'*.none'}))")
     assert ids == ["p:1", "p:2"]
     assert json.loads(text) == {"items": [], "next_offset": None}
+
+
+def expose(worker, *names):
+    reg = ToolRegistry.get_instance()
+    worker.tools.extend(reg.get(name).schema for name in names)
+
+
+def load_tools(plugin, filename):
+    reg = ToolRegistry.get_instance()
+    root = Path(__file__).resolve().parents[2] / "plugins"
+    assert _run_register(reg, plugin, root / plugin / "tools" / f"{filename}.py", root, {})
+
+
+def test_dynamic_write_edit_read(worker, tmp_path):
+    expose(worker, "write", "edit")
+    seen = []
+    worker.permission_check_callback = lambda name, args: seen.append(name) or "allow"
+    out = invoke(
+        worker,
+        """
+        tools.write({path:'new.txt',content:'abc',description:'新建'});
+        const file = tools.read({path:'new.txt'});
+        const change = tools.schema('edit').parameters.required.includes('ref')
+            ? {ref:file.ref, edits:[{action:'replace',start_line:1,end_line:1,text:'xyz'}]}
+            : {oldString:file.text,newString:'xyz'};
+        tools.call('edit',{path:'new.txt',...change,description:'改写'});
+        emit([tools.names().includes('write'),tools.schema('edit').name,tools.read({path:'new.txt'}).text]);
+    """,
+    )
+    assert not out.startswith("[Error]"), out
+    assert json.loads(out) == [True, "edit", "xyz"]
+    assert seen == ["programmatic", "write", "read", "edit", "read"]
+    assert (tmp_path / "new.txt").read_bytes() == b"xyz"
+
+
+def test_forwarded_plugin(worker):
+    from app.tools.result import ToolResult
+
+    load_tools("assistant_hub", "tool_search_tools")
+    expose(worker, "tool_execute")
+    reg = ToolRegistry.get_instance()
+    schema = {"type": "function", "function": {"name": "sample-x", "parameters": {"type": "object", "properties": {}}}}
+    reg.register(
+        "sample-x",
+        schema,
+        impl=lambda **kw: ToolResult(True, content="ok", data={"answer": 42}),
+        danger="safe",
+        source="plugin:sample",
+    )
+    seen = []
+    worker.permission_check_callback = lambda name, args: seen.append(name) or "allow"
+    output = invoke(worker, "emit(tools['sample-x']().data.answer)")
+    assert output == "42", output
+    assert seen == ["programmatic", "tool_execute", "sample-x"]
+
+
+@pytest.mark.parametrize("target", ["tool_execute", "write"])
+def test_denied_forward(worker, tmp_path, target):
+    load_tools("assistant_hub", "tool_search_tools")
+    expose(worker, "tool_execute")
+    worker.permission_check_callback = lambda name, args: "deny" if name == target else "allow"
+    out = invoke(worker, "tools.write({path:'blocked',content:'x',description:'测试'});emit(1)")
+    assert "未获批准" in out and not (tmp_path / "blocked").exists()
+
+
+def test_question_then_tool(worker):
+    load_tools("system-question", "question_tools")
+    expose(worker, "question")
+    seen = []
+
+    def answer(call_id, questions, extra):
+        seen.append(call_id)
+        worker.provide_answer("a.py")
+
+    worker.question_asked.connect(answer)
+    output = invoke(
+        worker,
+        "const q=tools.question({questions:[{question:'哪个文件？'}]});emit(tools.read({path:q.text}).text.includes('hello'))",
+    )
+    assert output == "true" and seen == ["p:1"]
+    assert worker._question_pending is None and worker._pending_answer is None
+
+
+def test_recursion_forward(worker):
+    load_tools("assistant_hub", "tool_search_tools")
+    expose(worker, "tool_execute")
+    for code in ["tools.programmatic({})", "tools.tool_execute({tool_name:'programmatic',arguments:{}})"]:
+        assert "不可用" in invoke(worker, code + ";emit(1)")
+
+
+def test_real_terminal(worker):
+    load_tools("system-core", "terminal_tools")
+    expose(worker, "bash")
+    out = invoke(
+        worker,
+        "emit(tools.bash({command:'echo ptc-smoke',description:'验证终端',timeout:5}).text.includes('ptc-smoke'))",
+    )
+    assert out == "true", out
+
+
+@pytest.mark.parametrize("mode", ["normal", "replace", "deny", "offline"])
+def test_mcp_nested(worker, monkeypatch, mode):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from concurrent.futures import Future
+    from app.tools.mcp_tools import MCPClientManager
+
+    calls = []
+
+    async def call_tool(name, args):
+        calls.append((name, args))
+        return SimpleNamespace(isError=False, content=[{"type": "text", "text": "收到"}])
+
+    def submit(task):
+        f = Future()
+
+        async def run():
+            f.set_result(await task())
+
+        asyncio.create_task(run())
+        return f
+
+    mgr = MCPClientManager.__new__(MCPClientManager)
+    mgr._lock = threading.Lock()
+    mgr._connected = True
+    mgr._ephemeral = {"demo"}
+    mgr._run_async = lambda coro, timeout: asyncio.run(coro)
+    tool = SimpleNamespace(
+        name="read", description="样例", inputSchema={"type": "object", "properties": {"key": {"type": "string"}}}
+    )
+    conn = SimpleNamespace(
+        name="demo", tools=[tool], session=SimpleNamespace(call_tool=call_tool), enabled=False, submit_call=submit
+    )
+    mgr._connections = {"demo": conn}
+    monkeypatch.setattr(worker.tool_executor._builtin_tools, "_mcp_manager", mgr)
+    load_tools("assistant_hub", "tool_search_tools")
+    expose(worker, "tool_execute")
+    if mode == "deny":
+        monkeypatch.setattr(worker.tool_executor, "_denied_tools_for_call", lambda *_: {"mcp"})
+    if mode == "offline":
+        mgr._ephemeral.clear()
+
+    def approve(name, args):
+        if mode == "replace" and name == "mcp__demo__read":
+            conn.session = SimpleNamespace(call_tool=call_tool)
+        return "allow"
+
+    worker.permission_check_callback = approve
+    out = invoke(
+        worker,
+        "const name='mcp__demo__read';emit([tools.names().filter(n=>n.startsWith('mcp__')),tools.schema(name).name,tools.call(name,{key:'x'}).text])",
+    )
+    if mode == "normal":
+        assert not out.startswith("[Error]"), out
+        assert json.loads(out) == [["mcp__demo__read"], "mcp__demo__read", "收到"]
+        assert calls == [("read", {"key": "x"})]
+    else:
+        assert not calls and ("不可用" in out or "已变更" in out), out
+
+
+def test_readonly_mode_cannot_forward_write(worker, tmp_path):
+    load_tools("assistant_hub", "tool_search_tools")
+    expose(worker, "tool_execute")
+    approvals = []
+    worker.permission_check_callback = lambda name, args: approvals.append(name) or "allow"
+    ToolRegistry.get_instance().register_schema_filter(
+        "readonly", lambda schemas, ctx: [s for s in schemas if s["function"]["name"] != "write"]
+    )
+    assert invoke(worker, "emit(tools.names().includes('write'))") == "false"
+    assert "不可用" in invoke(
+        worker,
+        "tools.tool_execute({tool_name:'write',arguments:{path:'blocked',content:'x',description:'测试'}});emit(1)",
+    )
+    assert approvals == ["programmatic", "programmatic"]
+    assert not (tmp_path / "blocked").exists()
+
+
+def test_forwarded_bounds(worker):
+    load_tools("assistant_hub", "tool_search_tools")
+    expose(worker, "tool_execute")
+    out = invoke(worker, "tools.tool_execute({tool_name:'read',arguments:{path:'a.py',endline:7000}});emit(1)")
+    assert "500" in out
+
+
+def test_session_cache_does_not_override_deny(worker, tmp_path):
+    expose(worker, "write")
+    worker.set_session_permission_cache("write", True)
+    worker.permission_check_callback = lambda name, args: "deny" if name == "write" else "allow"
+    assert "未获批准" in invoke(worker, "tools.write({path:'blocked',content:'x',description:'拒绝'});emit(1)")
+    assert not (tmp_path / "blocked").exists()
+
+
+def test_registered_after_snapshot(worker):
+    load_tools("assistant_hub", "tool_search_tools")
+    expose(worker, "tool_execute")
+    load_tools("system-core", "task_tools")
+    assert (
+        invoke(worker, "emit(tools.names().includes('todoread') && tools.schema('todoread').name==='todoread')")
+        == "true"
+    )
+
+
+def test_team_and_child_only(worker):
+    load_tools("assistant_hub", "tool_search_tools")
+    expose(worker, "tool_execute")
+    reg = ToolRegistry.get_instance()
+    for name in ("send_parent", "team_only_test"):
+        reg.register(
+            name,
+            {"type": "function", "function": {"name": name}},
+            impl=lambda **kw: "ok",
+            danger="safe",
+            team_only=name == "team_only_test",
+        )
+    assert invoke(worker, "emit(tools.names().filter(n=>['send_parent','team_only_test'].includes(n)))") == "[]"
+    assert "不可用" in invoke(worker, "tools.send_parent({});emit(1)")
+
+
+def test_legacy_host(worker):
+    entry = ToolRegistry.get_instance().get("programmatic")
+    ctx = {"is_cancelled": lambda: False, "dispatch_readonly": lambda *_: {"text": "ok"}}
+    assert entry.impl(ctx, "emit(tools.read({path:'x'}).text)", "测试").content == '"ok"'
+    assert not entry.impl(ctx, "tools.write({});emit(1)", "测试").success

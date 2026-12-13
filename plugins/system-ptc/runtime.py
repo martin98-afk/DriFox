@@ -2,9 +2,17 @@
 
 _BOOT = """
 'use strict';
-const tools = Object.freeze(Object.fromEntries(['read', 'glob', 'list', 'grep'].map(
-    name => [name, (args = {}) => JSON.parse(__call(JSON.stringify([name, args])))]
-)));
+const request = (op, name, args) => JSON.parse(__call(JSON.stringify([op, name, args])));
+const call = (name, args = {}) => request('call', name, args);
+const tools = new Proxy(Object.create(null), {
+    get(_, key) {
+        if (key === 'call') return call;
+        if (key === 'names') return () => request('names', null, {});
+        if (key === 'schema') return name => request('schema', name, {});
+        if (typeof key !== 'string' || key === 'then') return undefined;
+        return (args = {}) => call(key, args);
+    }
+});
 let emitted = false, output;
 function emit(value) { emitted = true; output = value; }
 """
@@ -33,7 +41,10 @@ def run(pipe, program):
             raise ValueError("输出超过 32 KiB，请先聚合或筛选")
         pipe.send_bytes(b"=" + result.encode())
     except Exception as exc:
-        pipe.send_bytes(b"!" + str(exc)[:500].encode("utf-8", "replace"))
+        try:
+            pipe.send_bytes(b"!" + str(exc)[:500].encode("utf-8", "replace"))
+        except BrokenPipeError, EOFError, ConnectionResetError:
+            pass  # 父进程已拒绝子调用并关闭管道。
     finally:
         pipe.close()
 

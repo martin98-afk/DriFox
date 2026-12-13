@@ -4788,7 +4788,10 @@ class OpenAIChatWorker(QThread):
             # Future 等待和跨线程信号调度。多个独立工具仍走并行路径。
             serial = len(tool_calls) == 1 or any(
                 registry.is_interactive(name)
-                or (count > 1 and (reg := registry.get(name)) is not None and reg.metadata.get("ordered_calls"))
+                or (
+                    (reg := registry.get(name)) is not None
+                    and (reg.metadata.get("nested_tools") or (count > 1 and reg.metadata.get("ordered_calls")))
+                )
                 for name, count in Counter(names).items()
             )
         except Exception:
@@ -5223,7 +5226,7 @@ class OpenAIChatWorker(QThread):
             ctx["round_steps"] = steps
         return ctx
 
-    def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results):
+    def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False):
         """
         权限检查。返回 False 表示取消/已处理（调用方应 return None），
         True 表示继续执行。
@@ -5257,7 +5260,14 @@ class OpenAIChatWorker(QThread):
             )
             return True
 
-        if sandbox_verdict == "confirm":
+        if nested and self.permission_check_callback:
+            # 子调用按实际参数重新检查，缓存不可覆盖显式拒绝。
+            permission_result = self.permission_check_callback(tool_name, arguments)
+            if permission_result not in ("allow", "ask"):
+                permission_result = "deny"
+            elif sandbox_verdict == "confirm":
+                permission_result = "ask"
+        elif sandbox_verdict == "confirm":
             permission_result = "ask"
         elif not self.permission_check_callback:
             return True
@@ -5292,7 +5302,7 @@ class OpenAIChatWorker(QThread):
             # 串行化用户交互：同一时间只有一个工具需要用户确认
             with self._permission_serializer:
                 # 再次检查缓存（可能已被其他线程处理）
-                if sandbox_verdict != "confirm" and self._permission_cache.is_allowed(tool_name):
+                if not nested and sandbox_verdict != "confirm" and self._permission_cache.is_allowed(tool_name):
                     return True
                 # 审核上下文（供 AI 审批 prompt 使用）：构造放在 emit 前、锁内，
                 # 保证宿主读到的上下文与本次请求匹配；失败不阻断（返回 None）
@@ -5423,48 +5433,27 @@ class OpenAIChatWorker(QThread):
         except Exception as e:  # noqa: BLE001 - 垃圾箱失败不阻断执行
             logger.warning(f"[Sandbox] 删除垃圾箱异常: {e}")
 
-    def _nested_dispatch(self, parent_id, targets):
-        """仅给声明了只读子工具的主会话调用；子结果不进入消息列表。"""
-        from itertools import count
-
-        from jsonschema import Draft7Validator
-
-        from app.tools.registry import ToolRegistry
-        from app.tools.tool_name_mapper import ToolNameMapper
-
-        visible = {ToolNameMapper.to_native(t.get("function", {}).get("name", "")) for t in self.tools}
-        sequence = count(1)
-
-        def cancelled():
-            return self._is_cancelled or self._tool_execution_cancelled
-
-        def dispatch(name, args, deadline):
-            entry = ToolRegistry.get_instance().get(name)
-            if (not entry or name not in visible or name not in targets or entry.source != targets[name]
-                    or entry.metadata.get("_plugin_root_kind") != "system" or entry.danger != "safe"
-                    or entry.metadata.get("resolve_call") or entry.metadata.get("nested_tools")
-                    or name in self.tool_executor._denied_tools_for_call()):
-                raise PermissionError(f"子工具不可用：{name}")
-            schema = entry.schema["function"]["parameters"]
-            error = next(Draft7Validator({**schema, "additionalProperties": False}).iter_errors(args), None)
-            if error:
-                raise ValueError(f"{name} 参数错误：{error.message[:240]}")
-            call_id = f"{parent_id}:{next(sequence)}"
-            denied = []
-            if cancelled() or time.monotonic() >= deadline:
-                raise InterruptedError("子调用已取消或超时")
-            if not self._check_permission(name, args, call_id, parent_id, denied) or denied:
-                raise PermissionError(f"子工具未获批准：{name}")
-            if cancelled() or time.monotonic() >= deadline:
-                raise InterruptedError("子调用已取消或超时")
-            result, content, success = self._execute_tool(name, args, call_id, expected=entry)
-            if not success:
-                raise ValueError(f"{name} 调用失败：{(content or '已取消')[:300]}")
-            if getattr(result, "image_data", None):
-                raise ValueError(f"{name} 仅支持文本")
-            return getattr(result, "data", None) or {"text": content}
-
-        return dispatch, cancelled
+    def _nested_question(self, call_id, args, deadline):
+        """主会话按原生提问信号等待，只把答案交回调用方。"""
+        if self._question_pending or not args.get("questions"):
+            raise ValueError("有待答问题或问题列表为空")
+        self._answer_event.clear()
+        self._pending_answer = None
+        previous = getattr(self, "_guard_exempt", False)
+        self._guard_exempt = True
+        try:
+            self._handle_question_tool(call_id, args)
+            while self._pending_answer is None:
+                if self._is_cancelled or self._tool_execution_cancelled:
+                    raise InterruptedError("提问已取消")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("等待用户回答超时")
+                self._answer_event.wait(0.25)
+            return self._pending_answer
+        finally:
+            self._question_pending = self._pending_answer = None
+            self._answer_event.clear()
+            self._guard_exempt = previous
 
     def _execute_tool(self, tool_name, arguments, tool_call_id, *, expected=None):
         """执行单个工具调用。"""
@@ -5493,7 +5482,9 @@ class OpenAIChatWorker(QThread):
             extra["_expected_entry"] = expected
         elif (entry := ToolRegistry.get_instance().get(tool_name)) and entry.metadata.get("nested_tools"):
             extra["_expected_entry"] = entry
-            extra["_nested_dispatch"] = self._nested_dispatch(tool_call_id, dict(entry.metadata["nested_tools"]))
+            from app.core.tools.nested_calls import NestedCalls
+
+            extra["_nested_dispatch"] = NestedCalls(self, tool_call_id, entry)
         try:
             result = self.tool_executor.execute(
                 tool_name,

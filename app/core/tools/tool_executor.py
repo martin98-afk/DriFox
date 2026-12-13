@@ -799,6 +799,9 @@ class ToolExecutor:
         expected = (hook_context or {}).get("_expected_entry")
         if expected is None:
             tool_name = self._try_recover_mcp_prefix(tool_name) or tool_name
+        elif isinstance(expected, tuple):
+            if not tool_name.startswith("mcp__") or expected[0] != tool_name:
+                return ToolResult(False, error="MCP 调用目标不一致")
         elif expected.name != tool_name or tool_name.startswith("mcp__"):
             return ToolResult(False, error="已审批的工具与调用目标不一致")
 
@@ -923,6 +926,8 @@ class ToolExecutor:
                             except _queue.Empty:
                                 break
 
+                    if expected is not None:
+                        return ToolResult(False, error=result.output or "调用被 PreToolUse 阻止")
                     # 返回 hook 输出作为工具结果（单来源：result.content）
                     return ToolResult(
                         True,
@@ -954,7 +959,8 @@ class ToolExecutor:
             # MCP 分支在下方 PreToolUse 计算段之前返回，此处尚无
             # current_message_text，传 None 让 _trigger_post_tool_use 走就地重扫兜底。
             return self._execute_mcp_tool(
-                tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages
+                tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages,
+                expected=expected,
             )
 
         # ========== 工具执行前的有效性检查 ==========
@@ -1156,7 +1162,11 @@ class ToolExecutor:
         }
 
         if (bridge := (hook_context or {}).get("_nested_dispatch")) and reg.metadata.get("nested_tools"):
-            ctx["dispatch_readonly"], ctx["is_cancelled"] = bridge
+            ctx["dispatch_readonly"] = bridge.dispatch
+            ctx["is_cancelled"] = bridge.cancelled
+            if bridge.dynamic:
+                ctx["dispatch_tool"] = bridge.dispatch
+                ctx["describe_tools"] = bridge.describe
         elif (hook_context or {}).get("_expected_entry") is reg:
             ctx["structured_result"] = True
 
@@ -1200,7 +1210,7 @@ class ToolExecutor:
 
     def _execute_mcp_tool(
         self, tool_name: str, args: dict, trigger_hooks: bool = True, current_message_text: Optional[str] = None,
-        hook_messages: Optional[List[Dict]] = None,
+        hook_messages: Optional[List[Dict]] = None, expected=None,
     ) -> ToolResult:
         """执行 MCP 工具调用"""
         # 执行前检查 ToolExecutor 有效性
@@ -1224,7 +1234,8 @@ class ToolExecutor:
             return ToolResult(False, error="MCP 未连接。请用 mcp_manage 的 list 查看配置，再用 enable 请求启动目标服务器。")
 
         try:
-            result = mcp_manager.call_tool_sync(tool_name, args)
+            options = {"expected": expected} if expected is not None else {}
+            result = mcp_manager.call_tool_sync(tool_name, args, **options)
         except TimeoutError as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' timeout: {e}")
             err_result = ToolResult(False, error="MCP 工具调用超时，请稍后重试")

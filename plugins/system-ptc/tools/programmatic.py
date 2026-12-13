@@ -1,4 +1,4 @@
-"""本地程序化工具调用。子进程只有四个同步只读接口，不接收任何 Python 宿主对象。"""
+"""本地程序化工具调用。子进程只持有 JSON 工具接口，不接收任何 Python 宿主对象。"""
 
 import json
 import multiprocessing
@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.tools.result import ToolResult
 
-_TARGETS = dict.fromkeys(("read", "list", "glob", "grep"), "plugin:system-core")
+_LEGACY = dict.fromkeys(("read", "list", "glob", "grep"), "plugin:system-core")
 _RUNTIME = str(Path(__file__).resolve().parents[1] / "runtime.py")
 _MAX_CALLS = 128
 _SCHEMA = {
@@ -16,8 +16,10 @@ _SCHEMA = {
     "function": {
         "name": "programmatic",
         "description": (
-            "本地 PTC：多文件统计、条件筛选、依赖上一步结果时用同步 JavaScript，只返回最后一次 emit(value)。"
-            "简单读取直接用普通工具。无 Node、网络、异步或文件 API。仅主会话可用，每次最多 128 个只读调用。"
+            "本地 PTC：主会话用同步 JavaScript 串行编排工具，最多 128 步，仅返回最后一次 emit(value)。"
+            "tools.names() 列候选，tools.schema(name) 查参数，tools.xxx(args) 或 tools.call(name,args) 调用；"
+            "MCP 用完整名。普通结果 {text,data?,artifacts?,has_image?}。每步独立审批，失败即停，已执行操作不回滚。"
+            "禁止递归；无 Node 或异步接口。简单单步请直接调用。"
             "tools.glob({pattern,path?,offset?,limit?})、tools.list({path?,offset?,limit?}) 返回 {items,next_offset}；"
             "tools.read({path,startline?,endline?}) 返回 {text,next_startline}，默认 500 行，续页字段为 null 表示结束；"
             "tools.grep({pattern,path?,include?,files_only?,max_matches?}) 返回 {text}。"
@@ -30,7 +32,7 @@ _SCHEMA = {
                     "type": "string",
                     "description": "同步 JS 函数体；必须用 emit 输出，可使用循环、数组方法和 JSON",
                 },
-                "description": {"type": "string", "description": "一句话说明本次统计或筛选目的"},
+                "description": {"type": "string", "description": "说明本次编排目的，明确写入、命令或外部操作"},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": 60, "description": "秒，默认 20"},
             },
             "required": ["code", "description"],
@@ -40,9 +42,27 @@ _SCHEMA = {
 }
 
 
-def _serve(pipe, dispatch, cancelled, deadline):
+def _normalize(name, args):
+    if name == "read":
+        start = args.get("startline", 1)
+        end = args.get("endline")
+        if (
+            type(start) is not int
+            or start < 1
+            or (end is not None and (type(end) is not int or not start <= end < start + 500))
+        ):
+            raise ValueError("read 每次限 1–500 行，请使用 next_startline")
+    if name == "grep":
+        limit = args.setdefault("max_matches", 100)
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("grep 每次限 1–500 处命中")
+
+
+def _serve(pipe, dispatch, cancelled, deadline, describe=None):
     remaining = 8 * 1024 * 1024
     calls = 0
+    artifacts = []
+    todos = None
     while True:
         if cancelled():
             raise InterruptedError("程序已取消")
@@ -58,29 +78,36 @@ def _serve(pipe, dispatch, cancelled, deadline):
             if len(frame) > 32769:
                 raise ValueError("输出超过 32 KiB")
             json.loads(payload)
-            return ToolResult(True, content=payload, data={"calls": calls})
+            return ToolResult(True, content=payload, data={"calls": calls}, artifacts=artifacts or None, todos=todos)
         if not frame.startswith(b"?"):
             raise ValueError("无效的子调用")
-        name, args = json.loads(payload)
-        if not isinstance(name, str) or name not in _TARGETS or not isinstance(args, dict):
-            raise PermissionError("仅允许 read/list/glob/grep，参数必须为对象")
+        message = json.loads(payload)
+        if not isinstance(message, list) or len(message) != 3:
+            raise ValueError("仅允许通过 tools 接口发起调用")
+        op, name, args = message
+        if op not in ("names", "schema", "call") or not isinstance(args, dict):
+            raise ValueError("无效的接口或参数")
+        if op != "names" and (not isinstance(name, str) or not name):
+            raise ValueError("工具名必须为非空字符串")
         calls += 1
         if calls > _MAX_CALLS:
             raise ValueError(f"超过 {_MAX_CALLS} 次调用上限")
-        if name == "read":
-            start = args.get("startline", 1)
-            end = args.get("endline")
-            if (
-                type(start) is not int
-                or start < 1
-                or (end is not None and (type(end) is not int or not start <= end < start + 500))
-            ):
-                raise ValueError("read 每次限 1–500 行，请使用 next_startline")
-        if name == "grep":
-            limit = args.setdefault("max_matches", 100)
-            if type(limit) is not int or not 1 <= limit <= 500:
-                raise ValueError("grep 每次限 1–500 处命中")
-        value = dispatch(name, args, deadline)
+        if op == "call":
+            if not describe and name not in _LEGACY:
+                raise PermissionError("当前宿主仅支持四个只读工具，加载新版宿主后可用动态编排")
+            if not describe:
+                _normalize(name, args)
+            value = dispatch(name, args, deadline)
+            if describe and isinstance(value, dict):
+                artifacts.extend(value.get("artifacts") or [])
+                if "todos" in value:
+                    todos = value["todos"]
+        elif describe:
+            value = describe(name if op == "schema" else None)
+        elif op == "names":
+            value = sorted(_LEGACY)
+        else:
+            raise PermissionError("当前宿主未提供工具定义查询")
         if cancelled() or time.monotonic() >= deadline:
             raise InterruptedError("子调用已取消或超时")
         data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
@@ -95,7 +122,8 @@ def _impl(tool_ctx, code, description, timeout=20):
         return ToolResult(False, error="请提供不超过 32 KiB 的程序")
     if type(timeout) is not int or not 1 <= timeout <= 60:
         return ToolResult(False, error="timeout 必须为 1–60 秒的整数")
-    if not tool_ctx.get("dispatch_readonly"):
+    dispatch = tool_ctx.get("dispatch_tool") or tool_ctx.get("dispatch_readonly")
+    if not dispatch:
         return ToolResult(False, error="当前执行环境未接入主会话审批，不能执行本地 PTC")
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe()
@@ -104,7 +132,9 @@ def _impl(tool_ctx, code, description, timeout=20):
     try:
         proc.start()
         child.close()
-        return _serve(parent, tool_ctx["dispatch_readonly"], tool_ctx["is_cancelled"], time.monotonic() + timeout)
+        return _serve(
+            parent, dispatch, tool_ctx["is_cancelled"], time.monotonic() + timeout, tool_ctx.get("describe_tools")
+        )
     except EOFError:
         return ToolResult(False, error="本地 PTC 进程异常退出")
     except Exception as exc:
@@ -126,10 +156,16 @@ def register(registry):
         _SCHEMA,
         impl=_impl,
         danger="safe",
-        icon="工具",
+        icon="programmatic",
         cn_name="本地程序化调用",
-        group="文件读取",
-        description="在独立进程中筛选和汇总只读工具结果",
+        group="工具编排",
+        description="按当前会话权限编排工具，每步分别检查权限",
         preview=lambda args: args.get("description", ""),
-        metadata={"nested_tools": _TARGETS, "ordered_calls": True},
+        metadata={
+            "nested_tools": _LEGACY,
+            "nested_mode": "session",
+            "normalize_nested_args": _normalize,
+            "nested_forwarder": "tool_execute",
+            "ordered_calls": True,
+        },
     )
