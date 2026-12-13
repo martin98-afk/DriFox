@@ -43,15 +43,12 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
         "_get_model_btn_text_style",
         "_cycle_effort_level",
         "_get_settings_effort_style",
-        "_toggle_tool_control_card",
-        "_on_tool_restore",
         "_show_soul_memory",
         "_toggle_history_card",
         "_create_new_session",
         "_build_plugin_input_buttons",
         "_apply_bottom_input_stack_style",
         "_position_bottom_toolbar",
-        "_refresh_tool_toggle_btn",
     ):
         setattr(host, _m, lambda *a, **k: "")
 
@@ -64,7 +61,6 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
         "current_model_btn",
         "settings_btn",
         "effort_btn",
-        "_tool_toggle_btn",
         "_toolbar_capsule",
         "memory_btn",
         "history_btn",
@@ -76,8 +72,6 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
         "_model_sep_usage",
         "_settings_btn_icon",
         "_settings_effort_label",
-        "_tool_count_label",
-        "_tool_restore_btn",
         "_bottom_toolbar_shadow",
         "_input_card_primary_shadow",
         "_input_card_ambient_shadow",
@@ -90,3 +84,6 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
     ]
     for _attr in _CONTRACT_ATTRS:
         assert hasattr(host, _attr), f"missing host attribute: {_attr}"
+
+    for removed in ("_tool_toggle_btn", "_tool_count_label", "_tool_restore_btn"):
+        assert not hasattr(host, removed)

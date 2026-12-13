@@ -192,38 +192,14 @@ def test_capability_badges_has_no_cost_logic():
     assert "cost" not in code.lower(), "能力模块的代码不应出现成本相关逻辑"
 
 
-# ══════════════════════════════════════════════════════════════════
-# 集成：ModelItem 用组件后行为不变
-# ══════════════════════════════════════════════════════════════════
 
+def test_web_model_capability_tooltip(monkeypatch):
+    from app.widgets.cards.settings import model_selector_card as selector
+    from app.widgets.capability_badges import build_capability_tooltip
 
-class TestModelItemIntegration:
-    def test_model_item_exposes_badges_via_component(self, _qapp, monkeypatch):
-        """ModelItem 徽章改由组件承载；旧属性名（think_label 等）仍可访问"""
-        import app.core.modelmeta.model_capabilities as mc
-
-        monkeypatch.setattr(
-            mc,
-            "resolve_capabilities_for_model",
-            lambda model, provider="", sources=None: {"supports_thinking": True, "supports_vision": True},
-        )
-        from app.widgets.cards.settings.model_selector_card import ModelItem
-
-        item = ModelItem("p", "m", is_active=False)
-        assert hasattr(item, "cap_badges"), "应挂组件"
-        assert item.think_label is item.cap_badges.think_label
-        assert item.vision_label is item.cap_badges.vision_label
-
-    def test_model_item_tooltip_uses_shared_function(self, _qapp, monkeypatch):
-        """tooltip 能力段与纯函数同源（拼装结果一致）"""
-        import app.core.modelmeta.model_capabilities as mc
-
-        caps = {"supports_thinking": True, "supports_vision": True, "cost": {"input": 1}}
-        monkeypatch.setattr(mc, "resolve_capabilities_for_model", lambda model, provider="", sources=None: caps)
-        from app.widgets.cards.settings.model_selector_card import ModelItem
-        from app.widgets.capability_badges import build_capability_tooltip
-
-        item = ModelItem("p", "m", is_active=False)
-        tip = item._model_tooltip()
-        assert build_capability_tooltip(caps) in tip
-        assert "in: 1" in tip, "成本段应保留"
+    caps = {"supports_thinking": True, "supports_vision": True, "cost": {"input": 1}}
+    monkeypatch.setattr(selector, "resolve_capabilities_for_model", lambda *args: caps)
+    row = selector._model_row("m", "p", False, 0)
+    assert row["flags"] == [True, False, True]
+    assert build_capability_tooltip(caps) in row["tip"]
+    assert row["prices"] == ["1", "—", "—"]

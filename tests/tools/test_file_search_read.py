@@ -32,7 +32,7 @@ def test_grep_counts_files_after_preview_limit(tmp_path, monkeypatch):
 def test_grep_context_merges_overlaps_and_marks_matches(tmp_path):
     (tmp_path / "a.py").write_bytes(b"one\r\nhit\r\nthree\r\nhit\r\nfive")
     found = ft._grep_impl({"workdir": str(tmp_path)}, path="a.py", pattern="^hit$", context=1)
-    assert found.content.splitlines() == ["匹配文件: a.py", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
+    assert found.content.splitlines() == [f"匹配文件: a.py [ref={found.data['refs']['a.py']}]", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
 
 
 @pytest.mark.parametrize("files_only", [False, True])
@@ -50,7 +50,7 @@ def test_grep_global_limit_probes_one_more_hit(tmp_path, monkeypatch, files_only
     monkeypatch.setattr(ft, "_grep_file", record)
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=1)
     assert visited == ["a", "b"] and "结果未全部展示" in result.content
-    assert result.content.splitlines()[0] == ("a" if files_only else "匹配文件: a")
+    assert result.content.splitlines()[0] == ("a" if files_only else f"匹配文件: a [ref={result.data['refs']['a']}]")
     assert ("1:hit" in result.content) is not files_only
 
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=3)

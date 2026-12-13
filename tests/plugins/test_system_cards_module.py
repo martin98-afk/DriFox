@@ -71,9 +71,6 @@ class _Host(QWidget):
     def _restore_after_system_close(self):
         pass
 
-    def _refresh_tool_toggle_btn(self):
-        pass
-
     def _init_builtin_commands(self, *a, **k):
         pass
 

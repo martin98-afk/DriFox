@@ -6,11 +6,10 @@
 
 属性契约（host.setattr）：
 - _bottom_toolbar_strip _model_btn_container current_model_btn
-- settings_btn effort_btn _tool_toggle_btn _toolbar_capsule
+- settings_btn effort_btn _toolbar_capsule
 - memory_btn history_btn new_session_btn _input_glow_underlay
 - _model_btn_icon _model_btn_text _model_sep_name _model_sep_usage
-- _settings_btn_icon _settings_effort_label _tool_count_label
-- _tool_restore_btn _bottom_toolbar_shadow
+- _settings_btn_icon _settings_effort_label _bottom_toolbar_shadow
 - _input_card_primary_shadow _input_card_ambient_shadow
 - _current_provider_name _current_model_name _user_manually_selected_model
 - _input_card_focused _input_area_collapsed _plugin_input_buttons
@@ -36,19 +35,18 @@ class BottomToolbarModule(UIModule):
         from PyQt5.QtWidgets import (
             QGraphicsDropShadowEffect,
             QLabel,
-            QPushButton,
             QHBoxLayout,
             QWidget,
         )
         from qfluentwidgets import TransparentToolButton
-        from app.utils.design_tokens import Colors, font_size_css
-        from app.utils.utils import get_font_family_css, get_icon
+        from app.utils.design_tokens import Colors
+        from app.utils.utils import get_icon
         from app.widgets.bottom_input_area import InputGlowUnderlay
         from app.widgets.simple_hover_tooltip import (
             batch_install_hover_tooltips,
             install_hover_tooltip,
         )
-        from app.widgets.ui_helpers import MODEL_BTN_STYLE, _ThemedIconLabel
+        from app.widgets.ui_helpers import MODEL_BTN_STYLE
 
         # bottom_layout 由 input_card 段创建并挂到 _bottom_input_container
         bottom_layout = host._bottom_input_container.layout()
@@ -77,15 +75,13 @@ class BottomToolbarModule(UIModule):
         toolbar_widget.setObjectName("toolbarInner")
         # 30px 高度匹配 strip 内部 30px 内容区，配合 VCenter 完美居中
         toolbar_widget.setFixedHeight(30)
-        # [PERF T35] 聚合 QSS：本模块创建的 11 个静态样式控件合并为一条容器级表。
+        # 聚合静态样式为一条容器级表。
         # 宿主选 toolbar_widget 而非 :67 的 bottomToolbarStrip —— 后者样式表由
         # main_widget._apply_bottom_input_stack_style 在 build 尾与每次焦点变化时
         # 整体重设（setStyleSheet 是整体替换），挂 strip 会在首次刷新即被清空。
-        # toolbar_widget 无任何重设点，作用域覆盖全部 11 个目标控件。
+        # toolbar_widget 无任何重设点。
         # 硬纪律：容器级 QSS 一律 objectName 选择器，禁裸类选择器（避免误伤
-        # 后代中同类型控件）。主题敏感项（settings_btn 走主题刷新链、
-        # _tool_count_label 走 _refresh_tool_toggle_btn）保留运行期重设能力，
-        # 重设只为该控件自身生效，不影响聚合表中其他控件。
+        # 后代中同类型控件）。
         toolbar_widget.setStyleSheet(f"""
             QWidget#toolbarInner {{
                 background: transparent;
@@ -109,23 +105,6 @@ class BottomToolbarModule(UIModule):
             QWidget#effortCycleBtn {{
                 background: transparent;
                 border: none;
-            }}
-            QWidget#toolToggleBtn {{
-                background: transparent;
-                border: none;
-            }}
-            QLabel#toolCountLabel {{
-                color: {Colors.TEXT_MUTED};
-                background: transparent; border: none;
-                {font_size_css(12)} {get_font_family_css()}
-            }}
-            QPushButton#toolRestoreBtn {{
-                background: transparent; border: none;
-                color: #ff9500; {font_size_css(13)} {get_font_family_css()}
-                font-weight: bold; padding: 0;
-            }}
-            QPushButton#toolRestoreBtn:hover {{
-                color: #ffb84d;
             }}
         """)
         toolbar_layout = QHBoxLayout(toolbar_widget)
@@ -220,50 +199,7 @@ class BottomToolbarModule(UIModule):
         host._current_model_name = ""
         host._user_manually_selected_model = False
 
-        # ===== 工具开关双色分段按钮 =====
-        host._tool_toggle_btn = QWidget(toolbar_widget)
-        host._tool_toggle_btn.setObjectName("toolToggleBtn")
-        host._tool_toggle_btn.setFixedHeight(28)
-        host._tool_toggle_btn.setCursor(Qt.PointingHandCursor)
-        Colors.refresh()
-        # 一体化视觉：无背景，图标 + 计数徽标直接落在输入卡底色上
-        # （样式由聚合 QSS 的 #toolToggleBtn 提供；agent 覆盖态由
-        #  _refresh_tool_toggle_btn 单控件重设，取更具体作用域）
-        host._tool_toggle_btn.mousePressEvent = lambda e: host._toggle_tool_control_card()
-        tt_layout = QHBoxLayout(host._tool_toggle_btn)
-        tt_layout.setContentsMargins(3, 0, 3, 0)
-        tt_layout.setSpacing(0)
-
-        # 图标（主题感知 SVG — 自动适配浅色/深色模式）
-        tt_icon = _ThemedIconLabel("工具", 18, host._tool_toggle_btn)
-        tt_icon.setStyleSheet("background: transparent; border: none;")
-        tt_layout.addWidget(tt_icon)
-        tt_layout.addSpacing(4)
-
-        # 工具计数：无底色小字「危险/安全」（如 11/25），中性灰不抢视线；
-        # 有危险工具时由 _refresh_tool_toggle_btn 转警示橙。替代 InfoBadge
-        # 角标（数字块叠在图标上遮挡图标）与更早的红绿硬底分段条。
-        host._tool_count_label = QLabel("0/0", host._tool_toggle_btn)
-        host._tool_count_label.setObjectName("toolCountLabel")
-        host._tool_count_label.setAttribute(Qt.WA_TransparentForMouseEvents)
-        tt_layout.addWidget(host._tool_count_label)
-
-        # 恢复按钮（仅 agent 覆盖时显示，不打开卡片即可恢复）
-        host._tool_restore_btn = QPushButton(host._tool_toggle_btn)
-        host._tool_restore_btn.setIcon(get_icon("还原"))
-        host._tool_restore_btn.setIconSize(QSize(14, 14))
-        host._tool_restore_btn.setObjectName("toolRestoreBtn")
-        host._tool_restore_btn.setFixedSize(20, 20)
-        host._tool_restore_btn.setCursor(Qt.PointingHandCursor)
-        host._tool_restore_btn.setToolTip("取消 agent 覆盖，恢复用户工具权限")
-        host._tool_restore_btn.setVisible(False)
-        host._tool_restore_btn.clicked.connect(lambda: host._on_tool_restore())
-        tt_layout.addWidget(host._tool_restore_btn)
-
-        # 工具权限按钮移到右侧（右对齐）
         toolbar_layout.addStretch(1)
-
-        toolbar_layout.addWidget(host._tool_toggle_btn)
 
         # 右侧功能按钮组（无边框，间距加宽）
         host._toolbar_capsule = QWidget(toolbar_widget)
@@ -381,12 +317,6 @@ class BottomToolbarModule(UIModule):
         # 初始定位工具栏（resizeEvent 会持续更新）
         try:
             host._position_bottom_toolbar()
-        except Exception:
-            pass
-
-        # 初始刷新工具开关按钮
-        try:
-            host._refresh_tool_toggle_btn()
         except Exception:
             pass
 

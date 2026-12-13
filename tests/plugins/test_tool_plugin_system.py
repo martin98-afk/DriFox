@@ -895,7 +895,7 @@ class TestRenderLinkage:
 
     def test_tool_classifier(self):
         from app.tools.registry import ToolRegistry
-        from app.tools.tool_classifier import classify_tool_danger, get_tool_counts
+        from app.tools.tool_classifier import classify_tool_danger
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -903,8 +903,6 @@ class TestRenderLinkage:
 
         assert classify_tool_danger("write") == "dangerous"
         assert classify_tool_danger("read") == "safe"
-        counts = get_tool_counts({"write": True, "read": True, "websearch": False})
-        assert counts == (1, 1)
 
     def test_tool_name_mapper(self):
         from app.tools.registry import ToolRegistry

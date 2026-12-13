@@ -117,7 +117,6 @@ from app.core.tools.tool_permission_controller import ToolPermissionController
 from app.core.infra import window_registry
 
 
-# [PERF] get_tool_counts 已移入 _refresh_tool_toggle_btn 方法内，避免模块加载时触发 app.tools 导入
 from app.utils.app_state import get as _state_get
 from app.utils.app_state import set as _state_set
 from app.utils.config import Settings, update_theme_options
@@ -1095,20 +1094,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 必须在 backend.initialize 之前创建并注入,engine 启动时会读取
         self._tool_permission_controller = ToolPermissionController(self)
 
-        # 输入框工具计数刷新直连两个数据源（2026-09-13 修复：此前刷新寄生在
-        # 懒创建的工具控制卡上——未开过卡片的窗口，插件装/卸/热重载后计数停在
-        # 启动值；agent 激活的 emit 也先于卡片转发连接而丢失）：
-        # a) registry 变更（工具数量变化）：on_change 回调可能来自后台 watcher
-        #    线程，经 _tool_registry_changed 信号排队主线程；
-        # b) controller 权限变化（用户开关 / agent 激活 / 恢复 / 配置同步）：
-        #    不再依赖卡片转发。
-        # 两个源统一走 0ms 单发去抖：一次热重载重扫会产生几十次 notify。
-        self._tool_count_dirty_timer = QTimer(self)
-        self._tool_count_dirty_timer.setSingleShot(True)
-        self._tool_count_dirty_timer.timeout.connect(self._refresh_tool_toggle_btn)
-        self._tool_registry_changed.connect(self._on_tool_count_dirty)
-        self._tool_permission_controller.togglesChanged.connect(lambda _t: self._on_tool_count_dirty())
-        self._tool_permission_controller.activeAgentChanged.connect(lambda _n: self._on_tool_count_dirty())
+        # 消息卡通过该信号响应工具渲染器的热更新。
         from app.tools.registry import ToolRegistry
 
         ToolRegistry.get_instance().on_change(self._on_tool_registry_changed)
@@ -1264,8 +1250,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 改在首窗延迟泵内执行：idle 优先级天然排在 critical 链之后，另加约束
         # 排 create_new_session（含 openai 包 import ~1.9s 重活，T2 画像）之后，
         # 不抢主线程。三个会话分支都会触发 openai import，约束对全部分支名声明
-        # （未注册的分支名约束自动失效）。注册完成 → ToolRegistry.on_change →
-        # self._on_tool_registry_changed 自动补刷工具计数 UI（__init__ 现成闭环）。
+        # （未注册的分支名约束自动失效）。
         from app.tools import _ensure_plugin_tools_loaded
 
         q.register(
@@ -1893,7 +1878,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 self._restore_after_system_close(),
             )
         )
-        self._tool_control_card.togglesChanged.connect(lambda _: self._refresh_tool_toggle_btn())
         # controller 若已就绪（__init__ 早期创建，常规路径恒成立）立即绑定
         if getattr(self, "_tool_permission_controller", None) is not None:
             self._tool_control_card.set_controller(self._tool_permission_controller)
@@ -1998,7 +1982,12 @@ class OpenAIChatToolWindow(ToolWindow):
         """确保模型选择卡片框架已创建（内容由 _build_deferred_card_model_selector 填充）"""
         if self._model_selector_card is not None:
             return
-        self._model_selector_card = BaseSettingsCard("", parent=self)
+        card = self._model_selector_card = BaseSettingsCard("", parent=self)
+        # Web 页自带标题、关闭与滚动区；外框只负责尺寸、圆角和生命周期。
+        for widget in (card.icon_label, card.title_label, card.close_btn):
+            widget.hide()
+        card.layout().setSpacing(0)
+        card.content_layout.setContentsMargins(0, 0, 0, 0)
         # 最小可见下限（对齐 SystemCardFrame._MIN_CARD_VISIBLE_H）：窗口极矮时
         # 布局需要能压缩卡片，过大下限会顶破可用空间导致卡片底部被窗口裁掉
         self._model_selector_card.setMinimumHeight(120)
@@ -2026,24 +2015,12 @@ class OpenAIChatToolWindow(ToolWindow):
         from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 
         self._ensure_model_selector_card()
-        self._model_selector_card_content = ModelSelectorCardContent()
-        self._model_selector_card_content.modelSelected.connect(self._on_model_selected_from_popup)
-        self._model_selector_card_content.stickyProviderChanged.connect(self._on_sticky_provider_changed)
-        self._model_selector_card.set_search_handler(
-            "搜索模型...",
-            self._model_selector_card_content.set_search_filter,
-        )
-        self._model_selector_card.add_header_button(
-            AppIcon.ADD,
-            "添加供应商",
-            self._on_add_provider_from_card,
-        )
-        self._model_selector_card.add_header_button(
-            get_icon("配置管理"),
-            "配置供应商",
-            self._on_configure_providers_from_card,
-        )
-        self._model_selector_card.content_layout.addWidget(self._model_selector_card_content)
+        content = self._model_selector_card_content = ModelSelectorCardContent()
+        content.modelSelected.connect(self._on_model_selected_from_popup)
+        content.editRequested.connect(self._on_configure_providers_from_card)
+        content.addRequested.connect(self._on_add_provider_from_card)
+        content.closeRequested.connect(self._model_selector_card.closed.emit)
+        self._model_selector_card.content_layout.addWidget(content)
 
     def _deferred_build_cards(self):
         """【性能优化】延迟构建重型卡片内容（分批渐进式）
@@ -2857,7 +2834,6 @@ class OpenAIChatToolWindow(ToolWindow):
         if _team_agent and not self._tool_permission_controller.is_agent_active():
             try:
                 self._apply_agent_command_permissions(_team_agent)
-                self._refresh_tool_toggle_btn()
             except Exception:  # noqa: BLE001
                 logger.exception(f"[InitComplete] 补应用成员工具权限覆盖失败: {_team_agent}")
 
@@ -7730,25 +7706,9 @@ class OpenAIChatToolWindow(ToolWindow):
                 config.get("display_name") or config.get("provider_name") or self._current_provider_name
             )
 
-        # 收集模型描述（来自 models.dev / 硬编码能力字典）
-        model_notes = {}
-        for _, models, _ in provider_models_data:
-            for model_name in models:
-                if model_name not in model_notes:
-                    caps = get_model_capabilities(model_name)
-                    note = (caps.get("note", "") or "").strip()
-                    model_notes[model_name] = note
-
         self._model_selector_card_content.set_providers_data(
-            provider_models_data,
-            current_display,
-            self._current_model_name or "",
-            self._display_to_provider_name,
-            model_notes=model_notes,
+            provider_models_data, current_display, self._current_model_name or "", self._display_to_provider_name
         )
-
-        # 更新卡片头部：有服务商时显示服务商图标 + 模型名称，否则显示默认"模型选择"
-        self._update_model_selector_header()
 
     # ──────────────────────────────────────────────
     # models.dev 动态数据后台预热
@@ -7822,61 +7782,6 @@ class OpenAIChatToolWindow(ToolWindow):
             and hasattr(self._settings_popup, "llmProviderCard")
         ):
             self._settings_popup.llmProviderCard._refresh_items()
-
-    def _update_model_selector_header(self):
-        """根据当前服务商/模型状态，更新模型选择卡片的头部（图标 + 初始标题）
-
-        标题用 display_name（人类可读），图标按 provider_name 查找。
-        """
-        if self._current_provider_name and self._current_provider_name in self._valid_configs:
-            from app.widgets.cards.settings.provider_setting_card import ProviderIconWidget
-
-            config = self._valid_configs[self._current_provider_name]
-            display = config.get("display_name", self._current_provider_name)
-            pname = config.get("provider_name", display)
-            # 用 provider_name 找 icon（PROVIDER_ICONS 按服务商名索引，不是 display_name）
-            icon_widget = ProviderIconWidget(pname, 20)
-            self._model_selector_card.set_icon_widget(icon_widget)
-            self._model_selector_card.set_title_text(display)
-        else:
-            # 无服务商：显示默认图标 + "模型选择"
-            self._model_selector_card.set_icon_svg("模型选择")
-            self._model_selector_card.set_title_text("模型选择")
-
-    def _on_sticky_provider_changed(self, provider_name: str):
-        """滚动时吸顶服务商变化，更新标题栏显示当前服务商名和图标
-
-        provider_name 是从 model_selector 传来的 display_name（不是 config_id）。
-
-        去重：滚动过程中 valueChanged 每像素都会触发本回调，而吸顶服务商名
-        往往长时间不变；同名时直接返回，避免每个滚轮 tick 都 delete 旧
-        ProviderIconWidget + new 新 widget（replaceWidget 触发重排重绘）导致
-        标题栏图标闪烁。
-        """
-        if getattr(self, "_last_sticky_provider", None) == provider_name:
-            return
-        self._last_sticky_provider = provider_name
-        if provider_name:
-            from app.widgets.cards.settings.provider_setting_card import ProviderIconWidget
-
-            self._model_selector_card.set_title_text(provider_name)
-            # 用 display_name → config_id → provider_name 链反查，找图标
-            config_id = getattr(self, "_display_to_config_id", {}).get(provider_name)
-            pname = provider_name
-            if config_id and config_id in self._valid_configs:
-                pname = self._valid_configs[config_id].get("provider_name", provider_name)
-            icon_widget = ProviderIconWidget(pname, 20)
-            self._model_selector_card.set_icon_widget(icon_widget)
-        elif self._current_provider_name and self._current_provider_name in self._valid_configs:
-            # 滚到顶部时恢复显示当前选中的服务商
-            from app.widgets.cards.settings.provider_setting_card import ProviderIconWidget
-
-            config = self._valid_configs[self._current_provider_name]
-            display = config.get("display_name", self._current_provider_name)
-            pname = config.get("provider_name", display)
-            self._model_selector_card.set_title_text(display)
-            icon_widget = ProviderIconWidget(pname, 20)
-            self._model_selector_card.set_icon_widget(icon_widget)
 
     def _on_add_provider_from_card(self):
         """从模型选择卡片点击「添加」按钮 - 显示添加服务商卡片"""
@@ -9181,61 +9086,6 @@ class OpenAIChatToolWindow(ToolWindow):
     def _on_tool_registry_changed(self, _version: int):
         """registry 变更回调（可能来自后台 watcher 线程）：只 emit 排队，不碰 UI"""
         self._tool_registry_changed.emit(_version)
-
-    def _on_tool_count_dirty(self):
-        """工具计数脏标记：0ms 单发去抖合并同批变更后统一刷新输入框计数"""
-        if getattr(self, "_tool_count_label", None) is None:
-            return
-        self._tool_count_dirty_timer.start(0)
-
-    def _refresh_tool_toggle_btn(self):
-        """刷新工具开关按钮上的数字和 agent 覆盖指示"""
-        # [PERF] 延迟导入，避免模块加载时触发 app.tools 全量导入（~2s）
-        from app.tools.tool_classifier import get_tool_counts
-
-        toggles = self._tool_permission_controller.get_toggles()
-        dangerous, safe = get_tool_counts(toggles)
-        # 工具计数小字「危险/安全」：中性灰常显；有危险工具未确认时转警示橙提醒
-        Colors.refresh()
-        count_color = Colors.WARNING if dangerous > 0 else Colors.TEXT_MUTED
-        self._tool_count_label.setText(f"{dangerous}/{safe}")
-        self._tool_count_label.setStyleSheet(f"""
-            color: {count_color};
-            background: transparent; border: none;
-            {font_size_css(12)} {get_font_family_css()}
-        """)
-
-        # agent 覆盖 → 整个按钮背景变色
-        Colors.refresh()
-        agent_name = self._tool_permission_controller.get_active_agent_name()
-        if agent_name:
-            tooltip = f"🔧 工具权限 | 危险 {dangerous} 安全 {safe}\n🤖 由智能体「{agent_name}」控制，点击查看详情"
-            self._tool_toggle_btn.setStyleSheet("""
-                background: rgba(255,149,0,0.12);
-                border: 1px solid rgba(255,149,0,0.25);
-                border-radius: 8px;
-            """)
-        else:
-            tooltip = f"🔧 工具控制 | 危险 {dangerous} 安全 {safe}\n点击查看详情"
-            # 一体化视觉：无背景，图标 + 计数小字直接落在输入卡底色上
-            self._tool_toggle_btn.setStyleSheet("""
-                background: transparent;
-                border: none;
-            """)
-        # 给按钮挂 tooltip（徽标已设鼠标穿透，不会阻挡 tooltip 传播）
-        self._tool_toggle_btn.setToolTip(tooltip)
-        # 恢复按钮显隐
-        self._tool_restore_btn.setVisible(bool(agent_name))
-
-    def _on_tool_restore(self):
-        """工具按钮上的恢复点击：恢复用户权限设置"""
-        if not hasattr(self, "_tool_permission_controller") or not self._tool_permission_controller:
-            return
-        self._tool_permission_controller.restore_user()
-        # 刷新卡片和按钮（懒创建：ensure 兜底，刷新不静默丢失）
-        self._ensure_tool_control_card()
-        self._tool_control_card.refresh()
-        self._refresh_tool_toggle_btn()
 
     def _load_model_config_to_card(self):
         """加载当前模型配置到卡片（仅参数配置，不显示连接信息）"""
@@ -11862,12 +11712,9 @@ class OpenAIChatToolWindow(ToolWindow):
             # 文件提及卡片（滚动条颜色随主题）
             self._safe_refresh(getattr(self, "_file_mention_card", None))
             # 模型选择卡片
-            self._safe_refresh(getattr(self, "_model_selector_card_content", None))
             # 🛡️ 懒创建框架下 _model_selector_card 可能仍为 None（deferred 链未执行），
             # 必须判 None 而非 hasattr（属性恒存在，值为 None 时 hasattr 返回 True）
             self._safe_refresh(getattr(self, "_model_selector_card", None))
-            if getattr(self, "_model_selector_card", None) is not None:
-                self._update_model_selector_header()
             # 项目选择面板已迁入 history-manager 插件（左侧停靠区历史卡内），
             # 样式由插件页自身 refresh_style 负责（宿主不再持有卡片引用）
             # 工具控制卡片
@@ -11881,12 +11728,7 @@ class OpenAIChatToolWindow(ToolWindow):
         #   - 字体变化：5a 不走 → 这里补一次刷新，否则字号/字族切换时
         #     内嵌硬编码 font-size 的 QSS 不重建，setFont 被 QSS 盖住，视觉不响应
         self._refresh_floating_cards_font_style()
-
-        # 工具计数小字（含 font_size_css/get_font_family_css，颜色+字体双敏感）：
-        # 漏刷则字体切换后右下角计数停留旧 QSS（QSS 压制 setFont，视觉不响应）
-        if getattr(self, "_tool_count_label", None) is not None:
-            self._refresh_tool_toggle_btn()
-
+        self._safe_refresh(getattr(self, "_model_selector_card_content", None))
         # 模型按钮文字（含 font_size_css，颜色+字体双敏感）
         if hasattr(self, "_model_btn_text"):
             self._model_btn_text.setStyleSheet(self._get_model_btn_text_style())
