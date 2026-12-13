@@ -88,8 +88,10 @@ def test_noop_and_conflict(tmp_path):
     base.write_bytes(encode({"UI": {"FontSize": 1}}))
     repo.read.return_value = encode({"UI": {"FontSize": 2}}), "v2"
     assert transfer(repo, {"UI": {"FontSize": 1}}, base) == {"UI": {"FontSize": 2}}
-    with pytest.raises(SyncError):
-        transfer(repo, {"UI": {"FontSize": 3}}, base)
+    # 两端都改过同一项：取云端，本地值留档，同步继续（不再抛错卡死）
+    assert transfer(repo, {"UI": {"FontSize": 3}}, base) == {"UI": {"FontSize": 2}}
+    archived = json.loads(sorted((tmp_path / "conflicts").glob("*-local.json"))[-1].read_bytes())
+    assert archived == {"UI.FontSize": 3}
     repo.write.assert_not_called()
 
 

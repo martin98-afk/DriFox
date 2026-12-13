@@ -4,8 +4,8 @@
 背景：`mcp_lsp_safety.is_builtin_source(source)` 判 source 是否位于系统插件根下。
 LSP 侧调用链**全程不传 source** → `is_builtin_source(None)` → 非内置 → 首启
 `need_confirm`；而 LSP 侧无确认入口（`confirm_by_key` 仅 MCP 侧有调用）→
-**任何 LSP server（含官方 system 插件提供的）永远无法启动**，`lsp` /
-`get_diagnostics` 工具静默返回"启动被安全门禁拦截"。
+**任何 LSP server（含官方 system 插件提供的）永远无法启动**，`lsp`
+工具静默返回"启动被安全门禁拦截"。
 
 修法：source 从 plugin_manager（读 .lsp.json 的位置）一路透传到 gate_server_launch。
 """

@@ -3,7 +3,7 @@
 
 覆盖：
 - manifest 声明 tools 组件与 module_prefixes（AST 安全网放行所必需）
-- 7 个工具注册成功、danger 分级正确、schema name 与注册名一致
+- 2 个工具（marketplace / marketplace_manage）注册成功、danger 分级正确、schema name 与注册名一致
 - 保护分支：插件市场自身不可操作、系统/内置插件不可卸载
 - 已装列表分组输出（用户插件详列 / 内置系统折叠）
 - 详情工具：输出完整信息/本地目录，未知插件报错
@@ -18,19 +18,11 @@ PLUGIN = ROOT / "plugins" / "plugin-marketplace"
 TOOL_FILE = PLUGIN / "tools" / "marketplace_tools.py"
 
 _TOOL_NAMES = {
-    "marketplace_search",
-    "marketplace_installed",
-    "marketplace_detail",
-    "marketplace_install",
-    "marketplace_uninstall",
-    "marketplace_update",
-    "marketplace_set_enabled",
+    "marketplace",
+    "marketplace_manage",
 }
 _DANGEROUS = {
-    "marketplace_install",
-    "marketplace_uninstall",
-    "marketplace_update",
-    "marketplace_set_enabled",
+    "marketplace_manage",
 }
 
 
@@ -71,7 +63,7 @@ def test_manifest_declares_tools_and_module_prefix():
     assert "_plugin_marketplace_ui" in data.get("module_prefixes", [])
 
 
-def test_registers_seven_tools(tool_mod):
+def test_registers_two_tools(tool_mod):
     from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
     from app.tools.registry import ToolRegistry
 
@@ -285,3 +277,33 @@ def test_installed_keyword_matches_display_name(tool_mod, monkeypatch):
     res = tool_mod._installed_impl({}, keyword="演示", check_update=False)
     assert res.success is True
     assert "demo-a（演示插件）" in res.content
+
+# ── action 分派 ────────────────────────────────────────
+
+def test_query_action_dispatch(tool_mod, monkeypatch):
+    seen = []
+
+    def _impl(ctx, **kwargs):
+        seen.append(kwargs)
+        return "ok"
+
+    monkeypatch.setitem(tool_mod._QUERY_ACTIONS, "search", _impl)
+    assert tool_mod._marketplace_query_impl({}, action="search", keyword="x") == "ok"
+    assert seen == [{"keyword": "x"}], "action 不应透传给子实现"
+
+
+def test_unknown_action_rejected(tool_mod):
+    res = tool_mod._marketplace_query_impl({}, action="install")
+    assert res.success is False
+    assert "不支持 action" in res.error
+
+
+def test_preview_dispatches_by_action(tool_mod):
+    assert tool_mod._preview_marketplace({"action": "search", "keyword": "git"}) == '搜索插件 "git"'
+    assert tool_mod._preview_marketplace({"action": "installed"}) == "列出已安装插件"
+    assert tool_mod._preview_marketplace({"action": "detail", "plugin": "browser"}) == "插件详情 browser"
+    assert tool_mod._preview_manage({"action": "install", "plugin": "browser"}) == "安装插件 browser"
+    assert (
+        tool_mod._preview_manage({"action": "set_enabled", "plugin": "browser", "enabled": False})
+        == "禁用插件 browser"
+    )

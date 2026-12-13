@@ -95,7 +95,7 @@ function image(block) {
 """
 
 
-def run(pipe, program):
+def run(pipe, program, output_limit=32768):
     try:
         import json
 
@@ -139,8 +139,13 @@ def run(pipe, program):
         )
         if not isinstance(result, str):
             raise ValueError("请用 emit(可序列化的值) 或 return 输出结果")
-        if len(result.encode()) > 32768:
-            raise ValueError("输出超过 32 KiB，请先聚合或筛选")
+        encoded = result.encode()
+        if len(encoded) > output_limit:
+            head = encoded[:output_limit].decode("utf-8", "ignore")
+            result = json.dumps(
+                f"[输出截断] 原始 {len(encoded)} 字节，只保留前 {output_limit} 字节；请缩小范围或先聚合。\n{head}",
+                ensure_ascii=False,
+            )
         pipe.send_bytes(b"=" + result.encode())
     except Exception as exc:
         try:
@@ -152,4 +157,4 @@ def run(pipe, program):
 
 
 if __name__ == "__ptc__":
-    run(globals()["pipe"], globals()["program"])
+    run(globals()["pipe"], globals()["program"], globals().get("output_limit", 32768))

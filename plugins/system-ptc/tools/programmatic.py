@@ -15,6 +15,9 @@ _RUNTIME = str(Path(__file__).resolve().parents[1] / "runtime.py")
 _MAX_CALLS = 128
 _MAX_QUERIES = 256
 _PARALLELISM = 8
+_DEFAULT_OUTPUT = 32 * 1024
+_MAX_OUTPUT = 80 * 1024
+_BUDGET_LINE = re.compile(r"//\s*(timeout_ms|max_output_tokens)\s*[:=]\s*(\d+)")
 _SCHEMA = {
     "type": "function",
     "function": {
@@ -22,6 +25,7 @@ _SCHEMA = {
         "description": (
             "需要 2 步以上工具操作、读 3 个以上文件、或结果需要聚合时优先用本工具；单步操作用直调工具更快。"
             "本地 PTC：同步 JS 编排，仅返回最后一次 emit(value)；单次上限 128 次工具调用，超限终止。"
+            "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000 覆盖默认预算。"
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 按关键词搜工具。"
             "tools.call(name,args) 返回 {ok,error,data,text?}，tools.require(name,args) 或 tools.xxx(args) 失败抛错，可 try/catch。"
             "权限拒绝、取消和超限强制停止；Hook 拦截可跳过。"
@@ -255,11 +259,27 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
         pipe.send_bytes(data)
 
 
+def _script_budget(code):
+    """脚本开头注释可覆盖预算：// timeout_ms: 90000, max_output_tokens: 12000。"""
+    budget = {}
+    for line in code.splitlines()[:3]:
+        if not line.strip().startswith("//"):
+            continue
+        for key, value in _BUDGET_LINE.findall(line):
+            budget[key] = int(value)
+    return budget
+
 def _impl(tool_ctx, code, description, timeout=20):
     if not isinstance(code, str) or not code.strip() or len(code.encode()) > 131072:
         return ToolResult(False, error="请提供不超过 128 KiB 的程序")
     if type(timeout) is not int or not 1 <= timeout <= 120:
         return ToolResult(False, error="timeout 必须为 1–120 秒的整数")
+    budget = _script_budget(code)
+    if 1000 <= budget.get("timeout_ms", 0) <= 120000:
+        timeout = max(1, min(120, (budget["timeout_ms"] + 999) // 1000))
+    output_limit = _DEFAULT_OUTPUT
+    if 1 <= budget.get("max_output_tokens", 0) <= 20000:
+        output_limit = min(_MAX_OUTPUT, budget["max_output_tokens"] * 4)
     dispatch = tool_ctx.get("dispatch_tool") or tool_ctx.get("dispatch_readonly")
     if not dispatch:
         return ToolResult(False, error="当前执行环境未接入主会话审批，不能执行本地 PTC")
@@ -269,7 +289,11 @@ def _impl(tool_ctx, code, description, timeout=20):
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe()
     # 动态加载的插件模块不可按名称重新导入，用标准库入口加载固定的插件脚本。
-    proc = ctx.Process(target=runpy.run_path, args=(_RUNTIME, {"pipe": child, "program": code}, "__ptc__"), daemon=True)
+    proc = ctx.Process(
+        target=runpy.run_path,
+        args=(_RUNTIME, {"pipe": child, "program": code, "output_limit": output_limit}, "__ptc__"),
+        daemon=True,
+    )
     try:
         proc.start()
         child.close()
