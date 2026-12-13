@@ -19,10 +19,11 @@ _SCHEMA = {
     "function": {
         "name": "programmatic",
         "description": (
-            "本地 PTC：同步 JS 编排，128 次动作、256 次查询，仅返回最后一次 emit(value)。"
+            "需要 2 步以上工具操作、读 3 个以上文件、或结果需要聚合时优先用本工具；单步操作用直调工具更快。"
+            "本地 PTC：同步 JS 编排，仅返回最后一次 emit(value)；单次上限 128 次工具调用，超限终止。"
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 按关键词搜工具。"
             "tools.call(name,args) 返回 {ok,error,data,text?}，tools.require(name,args) 或 tools.xxx(args) 失败抛错，可 try/catch。"
-            "权限拒绝、取消和预算超限强制停止；Hook 拦截可跳过。"
+            "权限拒绝、取消和超限强制停止；Hook 拦截可跳过。"
             "parallel([()=>tools.read({path:'a'}),()=>tools.list()]) 按序返回结果，仅并行安全只读工具，最多8路。"
             "真并发用 await Promise.all([tools.defer('read',{path:'a'}),tools.defer('read',{path:'b'})])：只读工具并发，写工具串行。"
             "await 可用；text(v) 输出文本，image(blockOrDataUri) 回图。"
