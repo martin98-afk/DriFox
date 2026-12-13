@@ -48,7 +48,7 @@ html,body { height:100%; margin:0; overflow:hidden; background:transparent }
    这里让 canvas 保持透明，面板交给圆角伪元素画。 */
 body::before { content:''; position:fixed; inset:0; z-index:-1; background:var(--paper); border-radius:10px }
 body { display:flex; flex-direction:column; color:var(--ink); line-height:1.3;
-  --cost:48px; --features:84px; --pad:14px; --indent:20px; --tail:32px }
+  --cost:48px; --features:96px; --pad:14px; --indent:20px; --tail:32px }
 button,input { font:inherit; color:inherit; background:transparent; padding:0; border:0; min-width:0 }
 button { cursor:pointer; border-radius:8px }
 button:focus-visible,.pointed { outline:2px solid var(--blue); outline-offset:-2px }
@@ -69,7 +69,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px 0 2px var(--pad) }
 .group { background:var(--band); width:100%; border-radius:0; position:sticky; top:0; z-index:2 }
 .group:hover,#pinned:hover { color:var(--blue); background:var(--picked) }
-.group img,#pinned img { width:17px; height:17px; object-fit:contain; border-radius:4px; padding:2px; background:rgba(108,77,252,.1) }
+.group img,#pinned img { width:24px; height:24px; object-fit:contain; border-radius:5px; padding:3px; background:rgba(108,77,252,.1) }
 .group b,#pinned b { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600 }
 .arrow { font-size:.83em; color:var(--muted) }
 [aria-expanded=false] .arrow { transform:rotate(-90deg) }
@@ -91,7 +91,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .caps { flex:none; width:var(--features); padding:0 6px; color:var(--muted); gap:6px; justify-content:flex-end }
 .badge { flex:none; gap:0; white-space:nowrap; justify-content:flex-start }
 .badge span { display:none }
-.badge svg { width:1em; height:1em }
+.badge svg { width:1.15em; height:1.15em }
 header > .price,header > .caps { font-size:.79em; color:var(--muted); width:auto; text-align:right; white-space:nowrap; overflow-wrap:normal }
 header > .caps { text-align:right; padding-right:6px }
 .info,#close { width:var(--tail) }
@@ -153,14 +153,20 @@ const paths = {
   edit:'M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M11 13l-1 4 4-1 8-9-3-3z',
   search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',
   info:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 11v5M12 7.5v.4',
-  think:'M8 5.5h8a6.5 6.5 0 0 1 0 13H8a6.5 6.5 0 0 1 0-13M18.3 12a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0',
+  think:['M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z',
+    'M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z',
+    'M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4',
+    'M12 5v13', 'M9.2 9.4c.7.3 1.2.9 1.3 1.7', 'M14.8 9.4c-.7.3-1.2.9-1.3 1.7'],
   level:'M5 19v-5M11 19V9M17 19V4',
   image:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M3 17l5-5 4 4 4-6 5 6M9 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0'
 };
 function icon(node, key) {
   const color = {level:'#8564d6',image:'#188c86'}[key] || 'currentColor';
+  // 大脑褶皱多，普通线宽在 20px 下会糊成两个圈，单独加粗
+  const weight = key === 'think' ? 2.3 : 1.9;
+  const shape = [].concat(paths[key]).map(d => `<path d="${d}"/>`).join('');
   node.insertAdjacentHTML('afterbegin', `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="${color}"
-    stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[key]}"/></svg>`);
+    stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`);
 }
 icon(byId('edit'),'edit'); icon(byId('add'),'plus'); icon(input.parentNode,'search');
 icon(byId('clear'),'close'); icon(byId('close'),'close');
@@ -274,7 +280,7 @@ function build(provider) {
     const caps = add(row, 'span', 'caps');
     ['思考','强度','多模态'].forEach((text,i) => {
       if (!m.flags[i]) return;
-      const badge = add(caps, 'span', 'badge');
+      const badge = add(caps, 'span', 'badge ' + ['think','level','image'][i]);
       icon(badge, ['think','level','image'][i]);
       add(badge, 'span', '', text);
       badge.setAttribute('aria-label', text);

@@ -40,7 +40,7 @@ def _provider_icon_uri(provider_name: str) -> str:
 
             from PyQt5.QtCore import QBuffer, QIODevice
 
-            pix = icon.pixmap(24, 24)
+            pix = icon.pixmap(32, 32)
             if not pix.isNull():
                 buf = QBuffer()
                 buf.open(QIODevice.WriteOnly)
