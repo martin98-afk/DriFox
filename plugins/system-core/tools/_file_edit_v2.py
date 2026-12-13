@@ -191,6 +191,17 @@ def _apply(base: list[str], live: list[str], snapshot: Snapshot, items: list[dic
             raise ValueError(f"action 不支持：{action}")
         if type(first) is not int or type(last) is not int:
             raise ValueError("行号必须是整数")
+        anchor = item.get("anchor")
+        if isinstance(anchor, str) and anchor:
+            index = first - 1
+            probe = base[index] if 0 <= index < len(base) else ""
+            if anchor not in probe:
+                hits = [i for i, row in enumerate(base) if anchor in row and _visible(snapshot, i + 1, i + 1)]
+                if len(hits) != 1:
+                    raise ValueError(f"anchor 命中 {len(hits)} 处，行号可能已漂移，请重新 read")
+                shift = hits[0] - index
+                first += shift
+                last += shift
         if first < 1 or last < first or last > len(base):
             raise ValueError(f"快照行范围无效：{first}-{last}")
         if not _visible(snapshot, first, last):
