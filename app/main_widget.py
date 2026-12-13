@@ -14040,8 +14040,10 @@ class OpenAIChatToolWindow(ToolWindow):
                                 sum(_rendered_web_pages(c) for c in batch_cards)
                             )
                             # [池化] 高度已记录、占位已装好，此时摘 WebView 不影响几何
+                            # 距离只在进入 detach 候选时算一次（批次单位≈屏）
+                            _dist = float(self._batch_distance(batch_idx))
                             for card in batch_cards:
-                                self._try_detach_card_viewer(card)
+                                self._try_detach_card_viewer(card, distance_h=_dist)
                         recycled_count += 1
                     # 🛡️ B9 修复：只卸载 UI（_batch_cards=None），
                     # 保留 _message_batch 数据（上滚回可重建，数据不丢失）
@@ -14097,8 +14099,10 @@ class OpenAIChatToolWindow(ToolWindow):
                                 sum(_rendered_web_pages(c) for c in batch_cards)
                             )
                             # [池化] 同上：几何已固定后再摘 WebView
+                            # 距离只在进入 detach 候选时算一次（批次单位≈屏）
+                            _dist = float(self._batch_distance(batch_idx))
                             for card in batch_cards:
-                                self._try_detach_card_viewer(card)
+                                self._try_detach_card_viewer(card, distance_h=_dist)
                         recycled_count += 1
                     # 🛡️ B9 修复：只卸载 UI，保留数据
                     self._batch_cards[batch_idx] = None
@@ -14146,17 +14150,42 @@ class OpenAIChatToolWindow(ToolWindow):
 
     # ── B4 温和层：WebEngine 并发页上限（T12 蓝图） ──
 
-    @staticmethod
-    def _try_detach_card_viewer(card) -> bool:
+    def _try_detach_card_viewer(self, card, distance_h=None) -> bool:
         """尝试把卡片的 CodeWebViewer 摘下归还复用池（任何异常静默忽略）。
 
-        池化失败不影响既有流程：返回 False 时调用方照旧走销毁路径。
+        `distance_h`：卡片所在批次到视口的距离（单位≈屏）。分级策略（T-021）：
+        - near (2.0, 3.0]：必进池（池满时 pop(0) 淘汰最旧，保住最近的可回滚）；
+        - middle (3.0, 6.0]：池未满才接收，满则拒绝（调用方销毁）；
+        - far > 6.0：不入池，直接销毁；
+        - None（隐式 detach，无距离上下文）：按 middle 处理。
         """
         fn = getattr(card, "detach_viewer", None)
         if fn is None:
             return False
         try:
+            from app.widgets.webview_pool import MAX_IDLE_PER_BUCKET, WebViewPool
+
+            viewer = getattr(card, "viewer", None)
+            light = bool(getattr(viewer, "_light_skeleton", False))
+            pool = WebViewPool.get_instance()
+            if distance_h is not None:
+                if distance_h > 6.0:
+                    self._bump_detach("far")
+                    return False
+                if distance_h > 3.0:
+                    if pool.size(light) >= MAX_IDLE_PER_BUCKET:
+                        self._bump_detach("middle_reject")
+                        return False
+                    self._bump_detach("middle")
+                else:
+                    self._bump_detach("near")
+            else:
+                if pool.size(light) >= MAX_IDLE_PER_BUCKET:
+                    self._bump_detach("implicit_reject")
+                    return False
+                self._bump_detach("implicit")
             ok = bool(fn())
+            self._bump_detach("pooled" if ok else "detach_false")
             if not ok:
                 # 观测：池化为什么没发生（release=0 时靠这行定位）
                 logger.debug(
@@ -14169,6 +14198,17 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception as _e:
             logger.debug(f"[pool-detach] 异常：{_e!r}")
             return False
+
+    def _bump_detach(self, key: str) -> None:
+        """T-021 回收分档计数（near/middle/far/拒绝/入池）。"""
+        stats = self.__dict__.get("_detach_stats")
+        if stats is None:
+            stats = {}
+            self.__dict__["_detach_stats"] = stats
+        stats[key] = stats.get(key, 0) + 1
+
+    def detach_stats(self) -> dict:
+        return dict(self.__dict__.get("_detach_stats") or {})
 
     def _batch_fully_rendered(self, cards: list) -> bool:
         """批次内所有存活卡片是否都已完成懒渲染**且高度已落定**。

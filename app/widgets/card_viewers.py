@@ -9042,6 +9042,7 @@ class CodeWebViewer(ServoView):
         new_md = md + text
         self.__dict__["_md_text"] = new_md
         scan = self.__dict__.get("_stream_scan")
+        _t_scan = time.perf_counter()
         prev_scanned = scan.scanned if scan is not None else 0
         _t0 = time.perf_counter()
         try:
@@ -9057,6 +9058,7 @@ class CodeWebViewer(ServoView):
             scan = None
         self.__dict__["_stream_scan"] = scan
         self._perf_bump("perf.live_tail_scan_ms", (time.perf_counter() - _t0) * 1000.0)
+        self._perf_bump("perf.block_scan_ms", (time.perf_counter() - _t_scan) * 1000.0)
         if scan is not None:
             # 首帧 full 的 scanned 已含全文，避免把首帧算成放大。
             self._perf_bump("perf.live_tail_scan_bytes", max(0, scan.scanned - prev_scanned))
@@ -10256,7 +10258,21 @@ class CodeWebViewer(ServoView):
             绝对前缀长度；无可切部分返回当前 ``_v2_live_formalized_len``。
         """
         if state is not None:
-            return max(self._v2_live_formalized_len, int(state.slice_to))
+            # 与全量版同构的三道基座门槛：state.slice_to 是「用上一帧 state 切点
+            # 作 base」算的，与 UI 的 _v2_live_formalized_len 解耦。缺了这三道，
+            # 只要某帧 UI 没消费（plain_prose/force_full/reasoning/key 变化/emit
+            # 返回 False），下一帧 cut 已前移 ≥64 → 进 emit → 失败帧双渲染。
+            base = self._v2_live_formalized_len
+            cut = int(state.slice_to)
+            if cut <= base:
+                return base
+            if base > 0 and text[base - 1] != "\n":
+                return base
+            if cut - base < self._LIVE_SLICE_MIN_CHARS:
+                return base
+            self._perf_bump("perf.live_slice_gate", 1)
+            self._perf_bump("perf.slice_lead", cut - base)
+            return cut
         base = self._v2_live_formalized_len
         if base >= len(text):
             return base
@@ -10323,6 +10339,7 @@ class CodeWebViewer(ServoView):
         )
         content_ops, tool_ops = diff_message(self._v2_last, mr)
         if not content_ops.is_empty or not tool_ops.is_empty:
+            self._perf_bump("perf.emit_false", 1)
             return False
         base = self._v2_live_formalized_len
         seg_md = live_text[base:slice_to]
@@ -10380,7 +10397,9 @@ class CodeWebViewer(ServoView):
             page.runJavaScript(_js)
             self._perf_bump("perf.payload_ms", (time.perf_counter() - _t_payload) * 1000.0)
         except RuntimeError:
+            self._perf_bump("perf.emit_ok", 1)
             return True
+        self._perf_bump("perf.emit_ok", 1)
         return True
 
     def _v2_reset_live(self) -> None:
