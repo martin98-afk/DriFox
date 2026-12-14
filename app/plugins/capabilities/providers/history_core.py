@@ -354,6 +354,20 @@ def _project_write(host: Any):
     def pick_folder() -> bool:
         return _call("_on_project_open_folder_btn")
 
+    def rename(old_name: str, new_name: str) -> bool:
+        """更新 SQLite 项目归属和工作目录键，并刷新项目树数据。"""
+        history = _history()
+        rename_fn = getattr(history, "rename_project", None)
+        if not callable(rename_fn) or not rename_fn(old_name, new_name):
+            return False
+        notify = getattr(host, "_on_project_renamed", None)
+        if callable(notify):
+            try:
+                notify(old_name, new_name)
+            except Exception as e:
+                logger.warning(f"[Capability] 刷新重命名项目状态失败: {e}")
+        return True
+
     return {
         "switch": switch,
         "create": create,
@@ -365,6 +379,7 @@ def _project_write(host: Any):
         "drop_file": drop_file,
         "drop_folder": drop_folder,
         "pick_folder": pick_folder,
+        "rename": rename,
     }
 
 

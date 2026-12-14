@@ -26108,6 +26108,66 @@ class OpenAIChatToolWindow(ToolWindow):
             except Exception:
                 pass
 
+    def _on_project_renamed(self, old_name: str, new_name: str):
+        """同步活跃窗口中的项目上下文，避免后续保存沿用旧项目名。"""
+        from app.core.infra import window_registry
+
+        for win in window_registry.alive_window_instances():
+            if getattr(win, "_is_destroyed", False):
+                continue
+            workdirs = getattr(win, "_current_workdir", None)
+            if isinstance(workdirs, dict) and old_name in workdirs:
+                workdirs[new_name] = workdirs.pop(old_name)
+
+            session = None
+            backend = getattr(win, "backend", None)
+            manager = getattr(backend, "session_manager", None) if backend else None
+            if manager is not None:
+                getter = getattr(manager, "get_current_session", None)
+                if callable(getter):
+                    try:
+                        session = getter()
+                    except Exception:
+                        session = None
+            if session is not None and getattr(session, "originating_project", "") == old_name:
+                session.originating_project = new_name
+
+            if getattr(win, "_current_project", None) != old_name:
+                continue
+            win._current_project = new_name
+            if backend:
+                backend._current_project = new_name
+                if backend.tool_executor:
+                    backend.tool_executor.set_current_project(new_name)
+            label = getattr(win, "_project_label", None)
+            if label is not None:
+                label.setText(new_name)
+            win._last_synced_wd_key = None
+            win._sync_working_directory()
+            win._refresh_project_branch_style()
+            win._update_branch()
+            win._notify_history_data_changed()
+
+            run_id = getattr(win, "_team_run_id", "") or ""
+            if run_id:
+                try:
+                    from app.core.team.team_manager import TeamManager
+
+                    team = TeamManager.get_instance()
+                    team.set_project_for_run_id(new_name, run_id, team_name=win._team_name or team.DEFAULT_TEAM)
+                except Exception as e:
+                    logger.warning(f"[ProjectRename] 团队项目同步失败: {e}")
+
+            if getattr(win.cfg, "enable_tab_manager", None) and win.cfg.enable_tab_manager.value:
+                try:
+                    from app.widgets.tab_manager_window import TabManagerWindow, _update_tab_icon
+
+                    tabs = TabManagerWindow.get_instance()
+                    if tabs and win in tabs._windows:
+                        _update_tab_icon(tabs._windows.index(win), new_name)
+                except Exception:
+                    pass
+
     def _on_archive_project(self, project_name: str):
         """归档项目处理"""
         if not self.history_manager:

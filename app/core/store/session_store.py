@@ -16,6 +16,7 @@
 import os
 import sqlite3
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -964,6 +965,54 @@ class SessionStore:
         if self._session_repo:
             return self._session_repo.update_project(session_id, project)
         return False
+
+    def rename_project(self, old_name: str, new_name: str) -> bool:
+        """重命名项目，并同步更新 SQLite 中以项目名为键的关联记录。"""
+        old_name = str(old_name or "").strip()
+        new_name = str(new_name or "").strip()
+        if not self.is_initialized or not old_name or not new_name or old_name == new_name:
+            return False
+
+        db = self._db
+        if db is None or not db.flush():
+            return False
+
+        with db._write_lock:
+            conn = db._conn
+            if conn is None:
+                return False
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                exists = conn.execute("SELECT 1 FROM sessions WHERE project = ? LIMIT 1", (new_name,)).fetchone()
+                workdir_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_workdir'"
+                ).fetchone()
+                if not exists and workdir_table:
+                    exists = conn.execute(
+                        "SELECT 1 FROM project_workdir WHERE project = ? LIMIT 1", (new_name,)
+                    ).fetchone()
+                if exists:
+                    conn.rollback()
+                    return False
+
+                conn.execute(
+                    "UPDATE sessions SET project = ?, updated_at = ? WHERE project = ?",
+                    (new_name, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), old_name),
+                )
+                if workdir_table:
+                    conn.execute("UPDATE project_workdir SET project = ? WHERE project = ?", (new_name, old_name))
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'key_documents'"
+                ).fetchone():
+                    columns = {row[1] for row in conn.execute("PRAGMA table_info(key_documents)")}
+                    if "project" in columns:
+                        conn.execute("UPDATE key_documents SET project = ? WHERE project = ?", (new_name, old_name))
+                conn.commit()
+                return True
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"[SessionStore] 项目重命名失败 {old_name} -> {new_name}: {e}")
+                return False
 
     def update_session_pinned(self, session_id: str, pinned: bool) -> bool:
         """更新会话置顶标记"""

@@ -294,12 +294,20 @@ class HistoryPage(WebUIPage):
 
     def rpc_project(self, action: str = "", project: str = "") -> dict:
         if action == "alias":
-            aliases = dict(self._preferences.get("aliases") or {})
-            current = str(aliases.get(project) or project)
-            value, accepted = QInputDialog.getText(self, "编辑项目显示名", "显示名称", text=current)
+            value, accepted = QInputDialog.getText(self, "重命名项目", "项目名称", text=project)
             if accepted and value.strip():
-                aliases[project] = value.strip()
+                api = _api("project.write")
+                rename = api.get("rename") if api else None
+                if not callable(rename) or not rename(project, value.strip()):
+                    return self._result(False)
+                new_name = value.strip()
+                for key in ("pinned", "folded", "hidden"):
+                    self._preferences[key] = [new_name if item == project else item for item in self._preferences[key]]
+                aliases = dict(self._preferences.get("aliases") or {})
+                aliases.pop(project, None)
                 self._preferences["aliases"] = aliases
+                if self._filter == project:
+                    self._filter = new_name
             return self._result(True)
         if action == "archive_chats":
             return self._archive_project_chats(project)

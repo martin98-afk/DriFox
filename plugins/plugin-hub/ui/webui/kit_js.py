@@ -1,0 +1,787 @@
+# -*- coding: utf-8 -*-
+"""组件库脚本：外壳、控件、虚拟列表、浮层、桥接客户端。
+
+全局命名空间（页面脚本直接用，不需要 import）：
+
+- ``drifox.rpc(method, args)`` → Promise
+- ``drifox.on(event, fn)`` / ``drifox.off`` → 订阅 Python 侧 ``emit`` 的事件
+- ``shell.mount(opts)`` → 统一 App 外壳（标题/搜索/关闭 + 标签导航 + 内容区）
+- ``kit.*`` → 控件工厂（button / switch / search / tabs / chips / badge / list / …）
+
+两条纪律：
+
+- **列表超过阈值自动转虚拟滚动**，DOM 节点数恒定，与数据量无关。
+- **文本省略走 JS**：Servo 不实现 ``text-overflow`` / ``line-clamp``，标了
+  ``data-fit`` 的节点按实测宽度二分截断。
+"""
+
+NAME = "kit"
+
+SCRIPT = r"""
+'use strict';
+
+/* ── 基础 ─────────────────────────────────────────── */
+function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+}
+
+const ICONS = {
+    search: '<circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2L14 14"/>',
+    close: '<path d="M4.5 4.5L15.5 15.5M15.5 4.5L4.5 15.5"/>',
+    plus: '<path d="M8 3v10M3 8h10"/>',
+    check: '<path d="M3.5 8.5l3 3 6-7"/>',
+    chevron: '<path d="M6 3.5L10.5 8 6 12.5"/>',
+    trash: '<path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M5 4.5l.6 8h4.8l.6-8"/>',
+    refresh: '<path d="M13 8a5 5 0 1 1-1.6-3.7M13 3v3h-3"/>',
+    pin: '<path d="M9.5 2.5l4 4-1.5 1.5-.8 3.2-4.9-4.9 3.2-.8zM6.3 9.7L2.5 13.5"/>',
+    folder: '<path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/>',
+    file: '<path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3"/>',
+    more: '<circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/>',
+    external: '<path d="M9.5 3h3.5v3.5M13 3L7.5 8.5M12 9.5v3.5H3.5V4.5H7"/>',
+    filter: '<path d="M2.5 3.5h11l-4.2 5v4l-2.6 1v-5z"/>',
+    archive: '<path d="M2.5 3.5h11v2.5h-11zM3.5 6v6.5h9V6M6.5 8.5h3"/>',
+    warn: '<path d="M8 2.5l6 10.5H2zM8 6.5v3.2M8 11.3v.2"/>',
+    inbox: '<path d="M2.5 9.5l1.8-6h7.4l1.8 6v3.5h-11zM2.5 9.5h3.2l.8 1.5h3l.8-1.5h3.2"/>',
+    clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 4.8V8l2.2 1.4"/>',
+    copy: '<path d="M5.5 5.5h8v8h-8zM2.5 10.5v-8h8"/>',
+    edit: '<path d="M11.5 2.5l2 2L6 12H4v-2zM10 4l2 2"/>',
+    star: '<path d="M8 2.2l1.8 3.7 4 .5-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4L2.2 6.4l4-.5z"/>',
+};
+/* Servo 的 SVG 内 stroke 不跟随 CSS color（会落成近黑，深色主题下完全看不见），
+   所以图标必须显式给具体色值。取主题变量解析后的实际颜色，跟着换肤走。 */
+function themeColor(name, fallback) {
+    try {
+        const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+        return value || fallback;
+    } catch (e) {
+        return fallback;
+    }
+}
+function icon(name, size, color) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', String(size || 16));
+    svg.setAttribute('height', String(size || 16));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', color || themeColor('--text-secondary', '#b9b3c2'));
+    svg.setAttribute('stroke-width', '1.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.innerHTML = ICONS[name] || '';
+    return svg;
+}
+
+/* ── 文本省略与高亮 ───────────────────────────────── */
+/* Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号 */
+function highlightInto(node, text, query) {
+    node.textContent = '';
+    const q = (query || '').trim();
+    if (!q) { node.textContent = text; return; }
+    const lower = text.toLowerCase();
+    const lq = q.toLowerCase();
+    let pos = 0;
+    while (pos <= text.length) {
+        const idx = lower.indexOf(lq, pos);
+        if (idx < 0) {
+            if (pos < text.length) node.appendChild(document.createTextNode(text.slice(pos)));
+            break;
+        }
+        if (idx > pos) node.appendChild(document.createTextNode(text.slice(pos, idx)));
+        node.appendChild(el('mark', 'hl', text.slice(idx, idx + q.length)));
+        pos = idx + q.length;
+    }
+}
+function fitText(node, query) {
+    if (!node.hasAttribute('data-full')) node.setAttribute('data-full', node.textContent || '');
+    const full = node.getAttribute('data-full') || '';
+    const q = query != null ? query : node.getAttribute('data-query') || '';
+    node.setAttribute('data-query', q);
+    let text = full;
+    let lead = '';
+    if (q) {
+        const idx = text.toLowerCase().indexOf(q.toLowerCase());
+        if (idx > 36) { text = text.slice(idx - 12); lead = '…'; }
+    }
+    const shown = lead + text;
+    node.textContent = shown;
+    if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 1) {
+        let lo = 0;
+        let hi = Math.min(shown.length, 240);
+        while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            node.textContent = shown.slice(0, mid).trimEnd() + '…';
+            if (node.scrollWidth <= node.clientWidth + 1) lo = mid;
+            else hi = mid - 1;
+        }
+        node.textContent = shown.slice(0, lo).trimEnd() + '…';
+    }
+    highlightInto(node, node.textContent, q);
+}
+function fitAll(root) {
+    for (const node of (root || document).querySelectorAll('[data-fit]')) fitText(node);
+}
+let fitTimer = null;
+function scheduleFit(root) {
+    if (fitTimer) clearTimeout(fitTimer);
+    fitTimer = setTimeout(() => fitAll(root), 90);
+}
+
+/* ── 桥接客户端 ───────────────────────────────────── */
+let bridge = null;
+const pendingCalls = [];
+const handlers = new Map();
+
+const drifox = {
+    /** 调 Python 侧方法，返回 Promise。通道未就绪时排队，接上后统一发出。 */
+    rpc(method, args) {
+        return new Promise((resolve, reject) => {
+            const run = () => {
+                bridge.call(method, JSON.stringify(args || {}), (raw) => {
+                    let res;
+                    try { res = JSON.parse(raw); } catch (e) { reject(new Error('响应解析失败')); return; }
+                    if (res && res.ok) resolve(res.value);
+                    else reject(new Error((res && res.error) || '调用失败'));
+                });
+            };
+            if (bridge) run(); else pendingCalls.push(run);
+        });
+    },
+    /** 订阅事件；返回取消函数 */
+    on(name, fn) {
+        if (!handlers.has(name)) handlers.set(name, new Set());
+        handlers.get(name).add(fn);
+        return () => drifox.off(name, fn);
+    },
+    off(name, fn) {
+        const set = handlers.get(name);
+        if (set) set.delete(fn);
+    },
+    get connected() { return bridge !== null; },
+};
+window.drifox = drifox;
+
+/* Python 侧批量下发的事件：[[name, payload], ...] */
+window.__drifoxEvents = function (batch) {
+    for (const entry of batch || []) {
+        const set = handlers.get(entry[0]);
+        if (!set) continue;
+        for (const fn of Array.from(set)) {
+            try { fn(entry[1]); } catch (e) { console.error('[webui] 事件处理失败 ' + entry[0] + ': ' + e); }
+        }
+    }
+};
+
+/* 主题/字号变更：只改写变量，不重建文档（不闪、不重启管道） */
+window.__applyTheme = function (css) {
+    const style = document.getElementById('theme');
+    if (style) style.textContent = css;
+    fitAll();
+};
+
+/* 宿主 setHtml 注入的握手函数。名字是硬编码契约：plugin_webview.setHtml 会在
+   页面首段脚本前注入 `window.__drifoxConnectChannel`，并在文档加载完成后调用它。
+   拿到 transport 后再建 QWebChannel —— 握手前 transport.send 还是内存队列，
+   消息发不出去。 */
+window.__drifoxConnectChannel = function (transport) {
+    if (bridge) return;
+    new QWebChannel(transport, function (channel) {
+        bridge = channel.objects.webui;
+        for (const run of pendingCalls.splice(0)) run();
+        bridge.ready();
+    });
+};
+
+/* ── 控件工厂 ─────────────────────────────────────── */
+const kit = {};
+
+kit.button = function (label, opts) {
+    const o = opts || {};
+    const node = el('button', 'btn' + (o.variant ? ' ' + o.variant : '') + (o.size === 'sm' ? ' sm' : ''));
+    node.type = 'button';
+    if (o.icon) node.appendChild(icon(o.icon, o.iconSize || 15));
+    if (label) node.appendChild(el('span', '', label));
+    if (o.title) { node.title = o.title; node.setAttribute('aria-label', o.title); }
+    if (o.disabled) node.disabled = true;
+    if (o.onClick) node.addEventListener('click', o.onClick);
+    return node;
+};
+
+kit.switch = function (opts) {
+    const o = opts || {};
+    const node = el('button', 'switch');
+    node.type = 'button';
+    node.setAttribute('role', 'switch');
+    const set = (value) => node.setAttribute('aria-checked', value ? 'true' : 'false');
+    set(o.checked);
+    if (o.label) node.setAttribute('aria-label', o.label);
+    if (o.disabled) node.disabled = true;
+    node.addEventListener('click', () => {
+        const next = node.getAttribute('aria-checked') !== 'true';
+        set(next);
+        if (o.onChange) o.onChange(next);
+    });
+    node.setValue = set;
+    return node;
+};
+
+kit.search = function (opts) {
+    const o = opts || {};
+    const node = el('div', 'search');
+    const input = el('input');
+    input.type = 'search';
+    input.setAttribute('aria-label', o.label || '搜索');
+    const hint = el('span', 'hint', o.placeholder || '搜索  /');
+    hint.setAttribute('aria-hidden', 'true');
+    const clear = el('button', 'clear', '×');
+    clear.type = 'button';
+    clear.title = '清空';
+    clear.hidden = true;
+    node.append(icon('search', 14), input, hint, clear);
+    const sync = () => {
+        hint.hidden = !!input.value;
+        clear.hidden = !input.value;
+    };
+    input.addEventListener('input', () => { sync(); if (o.onInput) o.onInput(input.value); });
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && input.value) {
+            e.stopPropagation();
+            input.value = '';
+            sync();
+            if (o.onInput) o.onInput('');
+        }
+    });
+    clear.addEventListener('click', () => {
+        input.value = '';
+        sync();
+        input.focus();
+        if (o.onInput) o.onInput('');
+    });
+    if (o.value) { input.value = o.value; sync(); }
+    node.focus = () => input.focus();
+    node.input = input;
+    node.set = (value) => { input.value = value || ''; sync(); };
+    return node;
+};
+
+kit.field = function (opts) {
+    const o = opts || {};
+    const node = el('label', 'field');
+    const input = el(o.multiline ? 'textarea' : 'input');
+    if (!o.multiline) input.type = o.type || 'text';
+    if (o.rows) input.rows = o.rows;
+    if (o.value != null) input.value = o.value;
+    const hint = el('span', 'hint', o.placeholder || '');
+    hint.setAttribute('aria-hidden', 'true');
+    node.append(input, hint);
+    const sync = () => { hint.hidden = !!input.value; };
+    input.addEventListener('input', () => { sync(); if (o.onInput) o.onInput(input.value); });
+    sync();
+    node.input = input;
+    return node;
+};
+
+kit.tabs = function (items, opts) {
+    const o = opts || {};
+    const node = el('nav', 'app-nav');
+    node.setAttribute('role', 'tablist');
+    const buttons = new Map();
+    const set = (value) => {
+        for (const [key, btn] of buttons) btn.setAttribute('aria-pressed', String(key === value));
+    };
+    const build = (list) => {
+        node.textContent = '';
+        buttons.clear();
+        for (const item of list || []) {
+            const btn = el('button', 'tab');
+            btn.type = 'button';
+            btn.setAttribute('role', 'tab');
+            btn.appendChild(el('span', '', item.label));
+            if (item.count != null) btn.appendChild(el('span', 'count', String(item.count)));
+            btn.addEventListener('click', () => { set(item.key); if (o.onChange) o.onChange(item.key); });
+            buttons.set(item.key, btn);
+            node.appendChild(btn);
+        }
+    };
+    build(items);
+    set(o.value);
+    node.set = set;
+    node.rebuild = (list, value) => { build(list); if (value != null) set(value); };
+    node.setCount = (key, count) => {
+        const btn = buttons.get(key);
+        if (!btn) return;
+        let tag = btn.querySelector('.count');
+        if (count == null) {
+            // 传 null/undefined = 不显示计数（切到归档页签时不展示历史条数）
+            if (tag) tag.remove();
+            return;
+        }
+        if (!tag) { tag = el('span', 'count'); btn.appendChild(tag); }
+        tag.textContent = String(count);
+    };
+    return node;
+};
+
+kit.chips = function (items, opts) {
+    const o = opts || {};
+    const node = el('div', 'chips');
+    const set = (value) => {
+        for (const btn of node.querySelectorAll('.chip')) {
+            btn.setAttribute('aria-pressed', String(btn.dataset.key === String(value)));
+        }
+    };
+    for (const item of items || []) {
+        const btn = el('button', 'chip', item.label);
+        btn.type = 'button';
+        btn.dataset.key = String(item.key);
+        btn.addEventListener('click', () => { set(item.key); if (o.onChange) o.onChange(item.key); });
+        node.appendChild(btn);
+    }
+    set(o.value);
+    node.set = set;
+    return node;
+};
+
+kit.badge = function (text, tone) {
+    const node = el('span', 'badge', text);
+    if (tone) node.dataset.tone = tone;
+    return node;
+};
+
+kit.empty = function (opts) {
+    const o = opts || {};
+    const node = el('div', 'empty');
+    node.appendChild(icon(o.icon || 'inbox', 34));
+    node.appendChild(el('div', 'empty-title', o.title || '暂无内容'));
+    if (o.desc) node.appendChild(el('div', 'empty-desc', o.desc));
+    if (o.action) node.appendChild(o.action);
+    return node;
+};
+
+kit.loading = function (text) {
+    return el('div', 'loading', text || '正在读取…');
+};
+
+kit.skeleton = function (rows, height) {
+    const node = el('div');
+    const widths = [100, 84, 92, 70, 96];
+    for (let i = 0; i < (rows || 5); i += 1) {
+        const bar = el('div', 'skeleton');
+        bar.style.height = (height || 16) + 'px';
+        bar.style.width = widths[i % widths.length] + '%';
+        node.appendChild(bar);
+    }
+    return node;
+};
+
+kit.avatar = function (opts) {
+    const o = opts || {};
+    const node = el('div', 'avatar' + (o.round ? ' round' : ''));
+    if (o.src) {
+        const img = el('img');
+        img.src = o.src;
+        img.alt = o.alt || '';
+        node.appendChild(img);
+    } else {
+        node.textContent = (o.text || '?').slice(0, 2);
+    }
+    return node;
+};
+
+kit.progress = function (ratio) {
+    const node = el('div', 'progress');
+    const bar = el('i');
+    node.appendChild(bar);
+    const set = (value) => { bar.style.transform = 'scaleX(' + Math.max(0, Math.min(1, value || 0)) + ')'; };
+    set(ratio);
+    node.set = set;
+    return node;
+};
+
+kit.pager = function (opts) {
+    const o = opts || {};
+    const node = el('div', 'pager');
+    let page = o.page || 1;
+    let pages = o.pages || 1;
+    const info = el('span', 'pager-info');
+    const go = (target) => {
+        const wanted = Math.max(1, Math.min(pages, target));
+        if (wanted === page) return;
+        page = wanted;
+        render();
+        if (o.onChange) o.onChange(page);
+    };
+    const prev = kit.button('上一页', { size: 'sm', variant: 'ghost', onClick: () => go(page - 1) });
+    const next = kit.button('下一页', { size: 'sm', variant: 'ghost', onClick: () => go(page + 1) });
+    const render = () => {
+        info.textContent = pages > 1 ? page + ' / ' + pages : '';
+        prev.disabled = page <= 1;
+        next.disabled = page >= pages;
+    };
+    node.append(prev, info, next);
+    render();
+    node.set = (p, total) => { page = p; pages = Math.max(1, total); render(); };
+    return node;
+};
+
+/* ── 列表：keyed 增量 + 超阈值自动虚拟滚动 ──────────── */
+/* DOM 节点数只与视口行数有关，与数据量无关。数据更新走 keyed 复用，不整页重绘。 */
+kit.list = function (host, opts) {
+    const o = opts || {};
+    const threshold = o.virtualThreshold != null ? o.virtualThreshold : 200;
+    const rowHeight = o.rowHeight || 50;
+    const overscan = o.overscan != null ? o.overscan : 6;
+    const keyOf = o.key || ((item) => (item.id != null ? item.id : item.key));
+    let items = [];
+    const nodes = new Map();
+    let virtual = null;
+    let spacer = null;
+    let viewport = null;
+    let scheduled = false;
+    let emptyNode = null;
+    let adopted = false;
+
+    function teardown() {
+        for (const node of nodes.values()) node.remove();
+        nodes.clear();
+        if (spacer) spacer.remove();
+        if (viewport) viewport.remove();
+        if (emptyNode) emptyNode.remove();
+        spacer = viewport = emptyNode = null;
+        host.classList.remove('list-virtual');
+        host.classList.add('list');
+    }
+    function setup(nextVirtual) {
+        teardown();
+        // 宿主可能被外部塞过首屏骨架屏；列表接管后这些节点不再归任何人管，
+        // 不清就会永久留在列表下方（表现为一屏「光条」）。
+        host.textContent = '';
+        virtual = nextVirtual;
+        if (virtual) {
+            host.classList.remove('list');
+            host.classList.add('list-virtual');
+            spacer = el('div', 'spacer');
+            viewport = el('div', 'viewport');
+            host.append(spacer, viewport);
+        }
+        if (o.empty) {
+            emptyNode = o.empty();
+            emptyNode.hidden = true;
+            host.appendChild(emptyNode);
+        }
+    }
+    function range() {
+        if (!virtual) return [0, items.length];
+        const top = host.scrollTop;
+        const height = host.clientHeight || 600;
+        const start = Math.max(0, Math.floor(top / rowHeight) - overscan);
+        const end = Math.min(items.length, Math.ceil((top + height) / rowHeight) + overscan);
+        return [start, end];
+    }
+    function render() {
+        scheduled = false;
+        // 自愈：外部若清空过宿主（如空态用 textContent='' 抹掉内容），
+        // spacer/viewport 会一起被删。此时 virtual 标志仍是 true，不重建
+        // 就永远回不到虚拟滚动 —— 表现为「上千行全部渲染、页面被拉长」。
+        if (virtual && (!spacer || !viewport || !host.contains(spacer) || !host.contains(viewport))) {
+            const keep = virtual;
+            teardown();
+            virtual = null;
+            if (keep) setup(true);
+        }
+        if (o.empty && (!emptyNode || !host.contains(emptyNode))) {
+            emptyNode = o.empty();
+            host.appendChild(emptyNode);
+        }
+        if (!items.length) {
+            for (const node of nodes.values()) node.remove();
+            nodes.clear();
+            if (spacer) spacer.style.height = '0px';
+            if (emptyNode) emptyNode.hidden = false;
+            return;
+        }
+        const wantVirtual = items.length > threshold;
+        if (virtual !== wantVirtual) setup(wantVirtual);
+        // 插件可能在挂载时往宿主 append 首屏占位（骨架屏）。首次渲染必须清掉，
+        // 否则那些节点不归本组件管，会永久留在列表下方（一屏「光条」）。
+        if (!adopted) {
+            adopted = true;
+            for (const child of Array.from(host.children)) {
+                if (child === spacer || child === viewport || child === emptyNode) continue;
+                child.remove();
+            }
+        }
+        const [start, end] = range();
+        const wanted = new Map();
+        for (let i = start; i < end; i += 1) wanted.set(String(keyOf(items[i])), i);
+        for (const [key, node] of Array.from(nodes)) {
+            if (!wanted.has(key)) { node.remove(); nodes.delete(key); }
+        }
+        const ordered = [];
+        for (const [key, index] of wanted) {
+            let node = nodes.get(key);
+            if (!node) {
+                node = el('div', 'list-item');
+                node.dataset.key = key;
+                nodes.set(key, node);
+            }
+            node.classList.toggle('virtual', !!virtual);
+            if (virtual) {
+                node.style.height = rowHeight + 'px';
+                node.style.transform = 'translateY(' + (index * rowHeight) + 'px)';
+            } else {
+                node.style.height = '';
+                node.style.transform = '';
+            }
+            // 仅在数据或显式展示修订号变化时重绘，保持行内图标与焦点稳定。
+            const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
+            const equal = typeof o.equal === 'function' ? o.equal(node._item, items[index]) : node._item === items[index];
+            if (o.render && (node._item == null || !equal || node._renderRevision !== revision)) {
+                o.render(node, items[index], index);
+            }
+            node._item = items[index];
+            node._renderRevision = revision;
+            ordered.push(node);
+        }
+        const parent = virtual ? viewport : host;
+        for (let i = 0; i < ordered.length; i += 1) {
+            if (parent.children[i] !== ordered[i]) parent.insertBefore(ordered[i], parent.children[i] || null);
+        }
+        if (virtual) spacer.style.height = (items.length * rowHeight) + 'px';
+        if (emptyNode) emptyNode.hidden = items.length > 0;
+        scheduleFit(parent);
+    }
+    function schedule() {
+        if (scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(render);
+    }
+    host.addEventListener('scroll', schedule, { passive: true });
+    if (window.ResizeObserver) new ResizeObserver(schedule).observe(host);
+
+    return {
+        node: host,
+        update(next) { items = next || []; render(); },
+        get items() { return items; },
+        scrollToIndex(index) {
+            if (!virtual) return;
+            host.scrollTop = Math.max(0, index * rowHeight - (host.clientHeight - rowHeight) / 2);
+        },
+        isVirtual() { return !!virtual; },
+    };
+};
+
+/* ── 浮层：右键菜单 ───────────────────────────────── */
+let openMenu = null;
+function closeMenu() {
+    if (!openMenu) return;
+    const { node, restore } = openMenu;
+    openMenu = null;
+    node.remove();
+    if (restore) restore();
+}
+kit.menu = function (x, y, items) {
+    closeMenu();
+    const node = el('ul', 'menu');
+    node.setAttribute('role', 'menu');
+    for (const item of items || []) {
+        if (item === '-') { node.appendChild(el('hr')); continue; }
+        const li = el('li');
+        li.setAttribute('role', 'menuitem');
+        if (item.icon) li.appendChild(icon(item.icon, 15));
+        li.appendChild(el('span', '', item.label));
+        if (item.kbd) li.appendChild(el('span', 'kbd', item.kbd));
+        if (item.danger) li.className = 'danger';
+        if (item.checked) li.setAttribute('aria-selected', 'true');
+        if (item.disabled) { li.setAttribute('aria-disabled', 'true'); continue; }
+        li.addEventListener('click', (e) => {
+            e.stopPropagation();
+            closeMenu();
+            if (item.action) item.action();
+        });
+        node.appendChild(li);
+    }
+    document.body.appendChild(node);
+    const box = node.getBoundingClientRect();
+    const left = Math.max(4, Math.min(x, window.innerWidth - box.width - 4));
+    const top = Math.max(4, Math.min(y, window.innerHeight - box.height - 4));
+    node.style.left = left + 'px';
+    node.style.top = top + 'px';
+    const previous = document.activeElement;
+    openMenu = { node, restore: () => { if (previous && previous.focus) previous.focus(); } };
+    return node;
+};
+document.addEventListener('mousedown', (e) => {
+    if (openMenu && !openMenu.node.contains(e.target)) closeMenu();
+}, true);
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && openMenu) { e.stopPropagation(); closeMenu(); }
+}, true);
+
+/* ── 浮层：抽屉 ───────────────────────────────────── */
+let openDrawer = null;
+function closeDrawer() {
+    if (!openDrawer) return;
+    const { backdrop, node, onClose } = openDrawer;
+    openDrawer = null;
+    backdrop.remove();
+    node.remove();
+    if (onClose) onClose();
+}
+kit.drawer = function (opts) {
+    const o = opts || {};
+    closeDrawer();
+    const backdrop = el('div', 'drawer-backdrop');
+    const node = el('aside', 'drawer');
+    node.setAttribute('role', 'dialog');
+    node.setAttribute('aria-modal', 'true');
+    const head = el('div', 'drawer-head');
+    head.appendChild(el('div', 'drawer-title', o.title || ''));
+    head.appendChild(kit.button('', { variant: 'ghost', icon: 'close', title: '关闭', onClick: closeDrawer }));
+    const body = el('div', 'drawer-body');
+    if (o.render) o.render(body);
+    node.append(head, body);
+    if (o.footer) {
+        const foot = el('div', 'drawer-foot');
+        for (const action of o.footer) foot.appendChild(action);
+        node.appendChild(foot);
+    }
+    backdrop.addEventListener('mousedown', closeDrawer);
+    document.body.append(backdrop, node);
+    openDrawer = { backdrop, node, onClose: o.onClose };
+    return { node, body, close: closeDrawer };
+};
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && openDrawer) { e.stopPropagation(); closeDrawer(); }
+}, true);
+
+/* ── 浮层：Toast ──────────────────────────────────── */
+let toastHost = null;
+kit.toast = function (text, opts) {
+    const o = opts || {};
+    if (!toastHost) {
+        toastHost = el('div', 'toasts');
+        toastHost.setAttribute('aria-live', 'polite');
+        document.body.appendChild(toastHost);
+    }
+    const node = el('div', 'toast', text);
+    if (o.tone) node.dataset.tone = o.tone;
+    toastHost.appendChild(node);
+    setTimeout(() => {
+        node.classList.add('leaving');
+        setTimeout(() => node.remove(), 220);
+    }, o.duration || 2200);
+    return node;
+};
+
+/* ── 分栏拖拽 ─────────────────────────────────────── */
+kit.grip = function (opts) {
+    const o = opts || {};
+    const node = el('div', 'grip');
+    node.tabIndex = 0;
+    node.setAttribute('role', 'separator');
+    node.setAttribute('aria-label', o.label || '调整上下比例');
+    node.setAttribute('aria-orientation', 'horizontal');
+    const min = o.min != null ? o.min : 25;
+    const max = o.max != null ? o.max : 75;
+    let share = o.value != null ? o.value : 45;
+    const apply = (value) => {
+        share = Math.max(min, Math.min(max, Math.round(value)));
+        if (o.target) o.target.style.setProperty('--share', share + '%');
+        node.setAttribute('aria-valuenow', String(share));
+        node.setAttribute('aria-valuemin', String(min));
+        node.setAttribute('aria-valuemax', String(max));
+        if (o.onChange) o.onChange(share);
+    };
+    node.addEventListener('keydown', (e) => {
+        const map = { ArrowUp: share - 5, ArrowDown: share + 5, Home: min, End: max };
+        if (e.key in map) { e.preventDefault(); apply(map[e.key]); }
+    });
+    const kind = window.PointerEvent ? 'pointer' : 'mouse';
+    node.addEventListener(kind + 'down', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        node.focus();
+        const start = e.clientY;
+        const initial = share;
+        const height = node.parentElement ? node.parentElement.clientHeight : 1;
+        const move = (ev) => apply(initial + 100 * (ev.clientY - start) / height);
+        const end = () => {
+            window.removeEventListener(kind + 'move', move);
+            for (const evt of [kind + 'up', 'pointercancel', 'blur']) window.removeEventListener(evt, end);
+            if (o.onCommit) o.onCommit(share);
+        };
+        window.addEventListener(kind + 'move', move);
+        for (const evt of [kind + 'up', 'pointercancel', 'blur']) window.addEventListener(evt, end);
+    });
+    apply(share);
+    return node;
+};
+
+/* ── 外壳 ─────────────────────────────────────────── */
+/* 每个插件页面同一个骨架：头部（菱形标题 + 搜索 + 动作 + 关闭）、标签导航、内容区 */
+const shell = {
+    mount(opts) {
+        const o = opts || {};
+        const root = document.getElementById('root');
+        root.textContent = '';
+        const app = el('div', 'app');
+        const head = el('header', 'app-head');
+        const title = el('h1', 'app-title', o.title || '');
+        const slot = el('div', 'app-slot');
+        const end = el('div', 'app-slot end');
+        head.append(title, slot, end);
+        let search = null;
+        if (o.search) {
+            search = kit.search(o.search);
+            slot.appendChild(search);
+        }
+        for (const action of o.actions || []) end.appendChild(action);
+        if (o.close) {
+            end.appendChild(kit.button('', {
+                variant: 'ghost', icon: 'close', title: o.closeLabel || '关闭', onClick: o.close,
+            }));
+        }
+        app.appendChild(head);
+        let nav = null;
+        if (o.tabs && o.tabs.length) {
+            nav = kit.tabs(o.tabs, { value: o.tab, onChange: o.onTab });
+            app.appendChild(nav);
+        }
+        const body = el('main', 'app-body' + (o.flush ? ' flush' : '') + (o.panes ? ' panes' : ''));
+        app.appendChild(body);
+        root.appendChild(app);
+
+        /* 全局快捷键：/ 聚焦搜索 */
+        document.addEventListener('keydown', (e) => {
+            if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+            const tag = (e.target && e.target.tagName) || '';
+            if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+            if (!search) return;
+            e.preventDefault();
+            search.focus();
+        });
+
+        return {
+            node: app,
+            body,
+            head,
+            title,
+            nav,
+            search,
+            setTitle(text) { title.textContent = text; },
+            setTabs(list, value) { if (nav) nav.rebuild(list, value); },
+            setTab(key) { if (nav) nav.set(key); },
+            clear() { body.textContent = ''; return body; },
+            toast: kit.toast,
+            menu: kit.menu,
+            drawer: kit.drawer,
+        };
+    },
+};
+window.kit = kit;
+window.shell = shell;
+"""

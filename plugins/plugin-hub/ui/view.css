@@ -1,0 +1,35 @@
+html, body { overflow: hidden; }
+#root { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 8px 10px; background: transparent; color: var(--text); }
+.hub-head { display: flex; align-items: center; gap: 5px; flex: none; padding: 0 0 8px; border-bottom: 1px solid var(--divider); }
+.hub-head .search { flex: 1; min-width: 0; max-width: none; margin: 0; }
+.hub-head .search input { height: 34px; min-height: 32px; background: var(--sunken); border-color: transparent; }
+.hub-head .search input:hover, .hub-head .search input:focus { background: var(--hover); }
+.hub-head .btn { min-width: 30px; min-height: 30px; padding: 0 7px; }
+.hub-count { flex: none; padding: 2px 6px; border-radius: var(--r-sm); color: var(--text-muted); background: var(--hover); font-size: .76em; font-variant-numeric: tabular-nums; }
+.hub-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 8px 6px 0 0; --drifox-scrollbar-size: 4px; --drifox-scrollbar-thumb-inset: 0px; --drifox-scrollbar-thumb-border-width: 0px; --drifox-scrollbar-thumb-border-color: transparent; --drifox-scrollbar-radius: 2px; --drifox-scrollbar-track: transparent; --drifox-scrollbar-thumb: var(--scroll-thumb); --drifox-scrollbar-opacity: .72; scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
+.hub-body:hover { --drifox-scrollbar-thumb: var(--scroll-thumb-hover); --drifox-scrollbar-opacity: .9; scrollbar-color: var(--scroll-thumb-hover) transparent; }
+.hub-body::-webkit-scrollbar { width: 4px; }
+.hub-body::-webkit-scrollbar-track { background: transparent; }
+.hub-body::-webkit-scrollbar-thumb { border: 0; border-radius: 2px; background: var(--scroll-thumb); }
+.hub-body:hover::-webkit-scrollbar-thumb { background: var(--scroll-thumb-hover); }
+.hub-grid { display: flex; flex-direction: column; min-width: 0; gap: 5px; }
+.hub-grid.list-virtual { position: relative; overflow: auto; min-height: 120px; }
+.hub-grid .hub-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0; min-height: 58px; }
+.hub-grid .hub-row.virtual { position: absolute; left: 0; right: 0; }
+.hub-card { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; height: 56px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--sunken); color: var(--text); text-align: left; transition: background var(--dur-hover) var(--ease-hover), border-color var(--dur-hover) var(--ease-hover), transform var(--dur-press) var(--ease-press); }
+.hub-card:hover { border-color: var(--border-strong); background: var(--hover); }
+.hub-card:active { transform: scale(.985); }
+.hub-create { border-style: dashed; border-color: var(--border-strong); background: color-mix(in srgb, var(--accent) 6%, var(--sunken)); cursor: pointer; }
+.hub-create:hover { background: color-mix(in srgb, var(--accent) 12%, var(--sunken)); }
+.hub-create-icon { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-size: 1.25em; line-height: 1; }
+.hub-icon { flex: none; display: grid; place-items: center; width: 25px; height: 25px; overflow: hidden; color: var(--text-secondary); font-size: .95em; font-weight: var(--fw-semibold); }
+.hub-icon img { display: block; width: 23px; height: 23px; object-fit: contain; }
+.hub-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .88em; font-weight: var(--fw-medium); }
+.hub-badge, .hub-pin { flex: none; max-width: 48px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 1px 5px; border-radius: var(--r-xs); background: var(--hover); color: var(--text-secondary); font-size: .68em; }
+.hub-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 25px; min-width: 25px !important; height: 26px; min-height: 26px !important; padding: 0 !important; opacity: 0; }
+.hub-more:active:not(:disabled) { transform: translateY(-50%) scale(.97); }
+.hub-card:hover .hub-more, .hub-more:focus-visible { opacity: 1; }
+.hub-card:has(.hub-more:hover) .hub-title { padding-right: 20px; }
+.hub-empty { min-height: 160px; display: grid; place-items: center; text-align: center; color: var(--text-muted); font-size: .92em; padding: 20px; }
+.hub-error { color: var(--danger); padding: 16px; }
+@media (max-width: 360px) { .hub-grid .hub-row { grid-template-columns: minmax(0, 1fr); } }
