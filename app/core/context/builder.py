@@ -148,11 +148,20 @@ class ContextBudgetAllocator:
 
         # 处理历史消息
         normalized_session_messages = consolidate_messages(session.get_context_messages())
-        # 剔除流式中途落盘的残缺回复（_partial）：那是进程崩溃/强杀留下的半截
-        # 内容，正常结束的回复不会有该标记（会被 worker 的完整消息替换）。
-        # 不清掉就会把半截话当正常历史发给模型，续写时接在半句后面。
+        # 声明整次请求投影的插件需要看到最新提问、工具定义和续轮。保留原文交给 worker，
+        # 避免此处先压缩一次，真正发送时又按缩短后的消息索引生成检查点。
+        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+        if self._pipeline is None and ContextPolicyRegistry.get_instance().projects_requests():
+            from app.core.context.request import request_history
+
+            messages.extend(request_history(normalized_session_messages))
+            return messages
+
+        # 剔除流式中途落盘的残缺回复，防止续写时接在半句话后面。
         if any(m.get("_partial") for m in normalized_session_messages):
             normalized_session_messages = [m for m in normalized_session_messages if not m.get("_partial")]
+
         latest_user_message = ""
         latest_user_timestamp = ""
         params = {}

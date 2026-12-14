@@ -19,6 +19,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from unittest.mock import MagicMock
 
 import pytest
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLayout, QVBoxLayout, QWidget
 
 from app.main_widget import OpenAIChatToolWindow
@@ -234,3 +235,24 @@ def test_clear_chat_area_no_attribute_error_without_lazy_field(win):
     assert src.count("self._tool_card_map.clear()") >= 2, "两处清理锚点丢失"
     # _expire 路径在槽为 None 时直接返回，同样不触属性（运行时安全）
     win._expire_kept_session()
+
+
+def test_restore_preserves_alignment_and_spacer_stretch(monkeypatch, win):
+    monkeypatch.setenv("DRIFOX_TAB_KEEP_SECS", "30")
+    user, assistant, spacer = _make_cards(win, 3)
+    user.role, assistant.role = "user", "assistant"
+    user.setFixedWidth(200)
+    assistant.setFixedWidth(300)
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab()
+    assert win._restore_kept_session("s1")
+    layout = win.chat_layout
+    assert layout.itemAt(0).alignment() == Qt.AlignRight
+    assert layout.itemAt(1).alignment() == Qt.AlignLeft
+    assert not layout.itemAt(2).alignment()
+    assert layout.stretch(2) == 0
+    win._probe_host.resize(800, 600)
+    layout.activate()
+    assert user.geometry().right() == layout.contentsRect().right()
+    assert assistant.geometry().left() == layout.contentsRect().left()
+    assert spacer.width() == layout.contentsRect().width()

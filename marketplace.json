@@ -117,6 +117,32 @@
             }
         },
         {
+            "name": "codex-context",
+            "description": "在「上下文瘦身」的流水线选项中启用。按模型窗口管理工具输出和对话历史，达到压缩线后在原会话生成摘要，保留最近的用户请求与工具调用。停用后回退到内置策略。",
+            "version": "1.0.0",
+            "author": "DriFoxx Team",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/codex-context",
+                "ref": "master"
+            },
+            "components": {
+                "context_tiers": true,
+                "budget_resolvers": true
+            },
+            "display_name": {
+                "zh": "Codex 上下文流水线",
+                "en": "Codex Context"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
             "name": "file-tree",
             "description": "当前项目文件树浏览 — 直观展示项目目录结构，支持图片/文本预览（语法高亮、换行开关）、图片全局面板（可自由拖拽平移与缩放）、用指定程序打开、右键菜单与实时文件监听；树页眼睛按钮开启「快捷预览」在树下方直接选中即看（不必双击进入预览页）；可把文件或选中文字（带路径与行号）引用到对话输入框；并接管主程序里可预览文件的打开动作（工具卡文件地址点击直接用本页预览）",
             "version": "0.7.0",

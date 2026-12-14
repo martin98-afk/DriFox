@@ -388,11 +388,9 @@ _READ_SCHEMA = {
     "function": {
         "name": "read",
         "description": (
-            "读取文件；返回 [ref] 供 edit 使用。"
-            "range：连续行，默认 500 行，用 startline/endline 翻页；"
-            "outline：返回「起-止 符号名」索引，不返回正文；"
-            "symbols：按 symbols 数组一次读多个函数/类的不连续区间（仅 .py，嵌套写 A.b）。"
-            "三种模式读过的区间都可用同一 ref 直接编辑。"
+            "读取文件并返回 [ref] 供 edit 使用。"
+            "单文件多处代码先用 outline，再在同一轮用 symbols 数组一次读取多个函数/类（仅 .py，嵌套写 A.b），避免连续分页。"
+            "range 读取连续行，默认 500 行，用 startline/endline 翻页；三种模式读过的区间都可用同一 ref 直接编辑。"
         ),
         "parameters": {
             "type": "object",
@@ -478,8 +476,17 @@ def _read_impl(tool_ctx, **kwargs):
                 visible = [(a, b) for a, b, _ in spans]
             else:
                 names = kwargs.get("symbols") or []
-                body = _read_engine.read_symbols(text, full_path.suffix, names)
                 index = {name: (a, b) for a, b, name in spans}
+                if not names:
+                    return ToolResult(False, error="symbols 模式需要非空 symbols 数组；先用 mode=outline 获取符号名")
+                missing = [name for name in names if name not in index]
+                if missing:
+                    available = ", ".join(index) if len(index) <= 20 else ", ".join(list(index)[:20]) + ", …"
+                    suffix = f"；可用符号：{available}" if available else "；文件中没有可定位的函数或类"
+                    return ToolResult(
+                        False, error=f"symbols 未找到：{', '.join(missing)}。先用 mode=outline 校正名称{suffix}"
+                    )
+                body = _read_engine.read_symbols(text, full_path.suffix, names)
                 visible = [index[name] for name in names]
             ref = engine.issue(owner, full_path, raw, visible)
             tag = f" [ref={ref}]" if ref else ""
@@ -1170,7 +1177,7 @@ def _grep_impl(tool_ctx, **kwargs):
                     if not include or fnmatch.fnmatch(name, include):
                         prescanned += 1
                         if prescanned > max_files:
-                            raise ValueError("[scan_limit] 超过 max_files，请缩小 path 或 include")
+                            raise ValueError(f"[scan_limit] 候选文件超过 max_files={max_files}，请缩小 path 或 include")
 
         def candidates():
             if single_file:
@@ -1183,7 +1190,7 @@ def _grep_impl(tool_ctx, **kwargs):
                     if not include or fnmatch.fnmatch(name, include):
                         scanned += 1
                         if max_files is not None and scanned > max_files:
-                            raise ValueError("[scan_limit] 超过 max_files，请缩小 path 或 include")
+                            raise ValueError(f"[scan_limit] 候选文件超过 max_files={max_files}，请缩小 path 或 include")
                         yield Path(root) / name
 
         def search_file(fp, remaining=None):

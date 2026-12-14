@@ -2239,27 +2239,20 @@ def create_assistant_card_widget(
 # ==================== 滚动位置辅助 ====================
 
 
-def add_message_to_layout(widget, chat_layout, is_alive_func=None) -> None:
-    """
-    添加消息卡片到布局
-
-    Args:
-        widget: 要添加的 widget
-        chat_layout: 聊天布局
-        is_alive_func: 检查 widget 是否存活的函数
-    """
+def add_message_to_layout(widget, chat_layout, is_alive_func=None, *, insert_index: int | None = None) -> None:
+    """新建、重排和会话恢复共用同一套消息对齐规则。"""
     if is_alive_func and not is_alive_func(widget):
         return
-    widget.show()
-    if hasattr(widget, "role"):
-        if widget.role == "welcome":
-            chat_layout.addWidget(widget, 1)
-        elif widget.role == "user":
-            chat_layout.addWidget(widget, 0, Qt.AlignRight)
-        else:
-            chat_layout.addWidget(widget, 0, Qt.AlignLeft)
+    index = -1 if insert_index is None else insert_index
+    role = getattr(widget, "role", None)
+    if role == "welcome":
+        chat_layout.insertWidget(index, widget, 1)
+    elif role is not None:
+        chat_layout.insertWidget(index, widget, 0, Qt.AlignRight if role == "user" else Qt.AlignLeft)
     else:
-        chat_layout.addWidget(widget)
+        chat_layout.insertWidget(index, widget)
+    # 先让布局接管父子关系，防止无父卡片以独立窗口的默认尺寸显示并触发首轮测高。
+    widget.show()
 
 
 # ==================== 标题编辑控件 ====================

@@ -121,6 +121,11 @@ def hook(event: str, context: dict, threshold: float = 0.60) -> str:
                 pass
         return ""
 
+    # 会话内压缩拥有自动触发权，不能同时把用户切到新会话；手动交接不受影响。
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+    if ContextPolicyRegistry.get_instance().projects_requests():
+        return ""
     key = _marker_key(context)
     base = _active_dir()
     if _is_active(base, key):

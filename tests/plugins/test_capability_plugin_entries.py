@@ -217,6 +217,25 @@ class TestPluginEntriesProvider:
             assert api["move"]("card", "some_card", "left") is True
         reg.move_floating_card.assert_called_once_with("some_card", "left")
 
+    def test_move_shows_previously_hidden_card(self, isolated_app_state, monkeypatch):
+        """移动即打开：原本隐藏的卡片 moved 后补 toggle 显示（与内置弹窗一致）"""
+        from app.plugins.capabilities.providers import ui_core
+        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+
+        reg, _pm = _fake_env()
+        reg.move_floating_card.return_value = True
+        cm = MagicMock()
+        cm.is_card_visible.return_value = False
+        host_win = MagicMock(_card_manager=cm, _window_id="global")
+        monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: host_win)
+        with patch(
+            "app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance",
+            return_value=reg,
+        ):
+            api = _plugin_entries(host=MagicMock(_window_id="w1"))()
+            assert api["move"]("card", "some_card", "left") is True
+        reg.toggle_floating_card.assert_called_once_with("some_card")
+
     def test_set_pinned_writes_state_and_refreshes_sidebar(self, isolated_app_state):
         from app.plugins.capabilities.providers.ui_core import _plugin_entries
 

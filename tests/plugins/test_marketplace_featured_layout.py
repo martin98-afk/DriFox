@@ -1,103 +1,108 @@
-"""精选卡片重排及精选页搜索入口的界面回归。"""
+# -*- coding: utf-8 -*-
+"""精选/目录视图的控制器层回归（原 Qt 布局测试迁移）。
 
+Web 版前端按快照渲染卡片网格；控制器保证：
+- 进行中的任务进度在重建后保留（payload 派生）
+- 精选页搜索自动切到「全部」并清空标签/来源筛选
+- 列表过滤后 matched 完整、搜索后无残留
+- 已安装/禁用状态进入 payload（前端据此显示标记）
+"""
+
+import sys
 from pathlib import Path
 
-from PyQt5.QtWidgets import QApplication
+ROOT = Path(__file__).resolve().parent.parent.parent
+MARKETPLACE = ROOT / "plugins" / "plugin-marketplace"
+if str(MARKETPLACE) not in sys.path:
+    sys.path.insert(0, str(MARKETPLACE))
 
-MARKETPLACE = Path(__file__).resolve().parents[2] / "plugins" / "plugin-marketplace"
+
+def _new_ctl(monkeypatch):
+    from ui.controller import MarketplaceController
+    from ui.installer import PluginInstaller
+
+    monkeypatch.setattr(PluginInstaller, "get_installed_map", lambda self, use_cache=True: {})
+    monkeypatch.setattr(PluginInstaller, "get_status_map", lambda self, use_cache=True: {})
+    return MarketplaceController()
 
 
 def test_featured_reflow_preserves_download_in_progress(monkeypatch):
-    monkeypatch.syspath_prepend(str(MARKETPLACE))
-    from ui.cards import _ExploreCard, _ExploreGridSection
+    from ui.cancel import CancelToken
 
-    monkeypatch.setattr(_ExploreCard, "_resolve_local_path", lambda self: None)
-    section = _ExploreGridSection("工具")
-    for i in range(4):
-        meta = {"name": f"demo-{i}", "description": "插件说明", "version": "1.0"}
-        section.add_card(meta["name"], _ExploreCard(meta, installed=False, parent=section))
-    card = section.cards()[2][1]
-    card.set_downloading()
-    card.set_progress(0.4, "下载中")
-    section.show()
-    for width, columns in ((960, 2), (716, 2), (715, 1), (480, 1), (960, 2)):
-        section.resize(width, section.height())
-        QApplication.processEvents()
-        item = section._card_layout.itemAtPosition(*divmod(2, columns))
-        assert item.widget() is card
-        assert card._btn.text() == "取消" and card._progress.value() == 40
-    section.close()
+    ctl = _new_ctl(monkeypatch)
+    plugins = [
+        {"name": f"demo-{i}", "description": "插件说明", "version": "1.0", "categories": ["工具"]}
+        for i in range(4)
+    ]
+    ctl._plugin_data = plugins
+    ctl._render_plugins(plugins)
+
+    ctl._active_tasks["demo-2"] = {
+        "kind": "update",
+        "name": "demo-2",
+        "busy_text": "下载中",
+        "progress": 0.4,
+        "progress_text": "",
+        "token": CancelToken(),
+        "cancellable": True,
+    }
+
+    # 重建列表（切 tab 回来）后 payload 仍保留 busy / progress
+    ctl._render_plugins(plugins)
+    payload = ctl._plugin_payload(plugins[2])
+    assert payload["busy"], "重建后 busy 丢失"
+    assert payload["progress"] == 0.4, "重建后进度丢失"
+    assert payload["busy_text"] == "下载中"
+    assert payload["cancellable"]
+
+    ctl._cleanup_worker()
 
 
 def test_featured_search_opens_unfiltered_catalogue(monkeypatch):
-    monkeypatch.syspath_prepend(str(MARKETPLACE))
-    from ui.cards import MarketplaceCard
+    ctl = _new_ctl(monkeypatch)
+    ctl._plugin_data = [{"name": f"plugin-m-{i:03d}", "categories": ["工具"]} for i in range(3)]
+    ctl._render_plugins(ctl._plugin_data)
+    ctl.set_view({"filter": "featured"})
+    ctl._active_tags = {"旧分类"}
+    ctl._source_filter = "旧来源"
 
-    card = MarketplaceCard()
-    monkeypatch.setattr(card, "_build_local_extra_plugins", lambda: [])
-    card._plugin_data = [{"name": f"plugin-m-{i:03d}", "categories": ["工具"]} for i in range(3)]
-    card._render_plugins(card._plugin_data)
-    card._filter_bar.setCurrentItem("featured")
-    card._active_tags = {"旧分类"}
-    card._source_filter = "旧来源"
-    card._search_edit.setText("plugin-m-002")
-    card._search_edit.searchButton.click()
-    assert card._current_filter == "all"
-    assert [p["name"] for p in card._matched] == ["plugin-m-002"]
-    assert not card._active_tags and not card._source_filter
-    assert card._filter_panel.isHidden()
-    card._filter_toggle.click()
-    assert not card._filter_panel.isHidden()
-    card._filter_toggle.click()
-    assert card._filter_panel.isHidden()
-    card.close()
+    ctl.set_view({"query": "plugin-m-002"})
+
+    assert ctl._current_filter == "all"
+    assert [p["name"] for p in ctl._matched] == ["plugin-m-002"]
+    assert not ctl._active_tags and not ctl._source_filter
 
 
 def test_catalog_reflows_filtered_cards_and_footer(monkeypatch):
-    monkeypatch.syspath_prepend(str(MARKETPLACE))
-    from ui.cards import MarketplaceCard
+    ctl = _new_ctl(monkeypatch)
+    plugins = [{"name": f"grid-test-{i:02d}"} for i in range(19)]
+    ctl._plugin_data = plugins
+    ctl.set_view({"filter": "all"})
+    ctl._render_plugins(plugins)
 
-    card = MarketplaceCard()
-    monkeypatch.setattr(card, "_build_local_extra_plugins", lambda: [])
-    card._plugin_data = [{"name": f"grid-test-{i:02d}"} for i in range(19)]
-    card.resize(900, 600)
-    card.show()
-    card._filter_bar.setCurrentItem("all")
-    card._reveal_rows()
-    first, second = list(card._row_map.values())[:2]
-    assert first.y() == second.y() and first.x() < second.x()
-    assert len(card._row_map) == 16
-    assert card._load_more_btn.text() == "加载更多 (3 个)"
-    assert card._load_more_btn.width() > first.width()
-    card._on_load_more()
-    card._reveal_rows()
-    last = card._row_map["grid-test-18"]
-    assert last.width() == 2 * first.width() + card._content_layout.horizontalSpacing()
-    assert card._load_more_btn is None
-    card.resize(550, 600)
-    QApplication.processEvents()
-    assert first.x() == second.x() and first.y() < second.y()
-    card._search_edit.setText("grid-test-01")
-    card._filter_plugins()
-    card._reveal_rows()
-    assert card._content_layout.itemAtPosition(0, 0).widget() is second
-    assert card._load_more_btn is None
-    card.close()
+    assert len(ctl.snapshot()["matched"]) == 19, "全部列表应包含 19 个插件"
+
+    ctl.set_view({"query": "grid-test-0"})
+    matched = ctl.snapshot()["matched"]
+    assert len(matched) == 10, f"搜索 grid-test-0 应命中 10 个，实际 {len(matched)}"
+
+    ctl.set_view({"query": "grid-test-18"})
+    assert ctl.snapshot()["matched"] == ["grid-test-18"]
 
 
 def test_disabled_mark_tracks_changes_in_both_views(monkeypatch):
-    monkeypatch.syspath_prepend(str(MARKETPLACE))
-    from ui.cards import _ExploreCard, _PluginRow
+    ctl = _new_ctl(monkeypatch)
+    ctl._installed_set = {"mark-test"}
+    ctl._version_map = {"mark-test": "1"}
+    meta = {"name": "mark-test", "version": "1"}
 
-    for card_type in (_PluginRow, _ExploreCard):
-        monkeypatch.setattr(card_type, "_resolve_local_path", lambda self: None)
-        card = card_type({"name": "mark-test", "version": "1"}, installed=True, status="enabled")
-        for status in ("disabled", "enabled", "builtin_disabled", "builtin_enabled"):
-            card.apply_state(True, False, "1", status)
-            assert not card._installed_mark.isHidden()
-            assert card._installed_mark.text() == ("×" if "disabled" in status else "✓")
-            if isinstance(card, _PluginRow):
-                assert "已启用" not in card._meta_label._full_text and "已禁用" not in card._meta_label._full_text
-        card.apply_state(False, False, None)
-        assert card._installed_mark.isHidden()
-        card.close()
+    for status in ("disabled", "enabled", "builtin_disabled", "builtin_enabled"):
+        ctl._status_map = {"mark-test": status}
+        payload = ctl._plugin_payload(meta)
+        assert payload["installed"], "已安装插件 payload.installed 应为 True"
+        assert payload["status"] == status, f"状态未透传: {payload['status']}"
+
+    ctl._installed_set = set()
+    ctl._status_map = {}
+    payload = ctl._plugin_payload(meta)
+    assert not payload["installed"]

@@ -191,7 +191,7 @@ PARAM_SCHEMA = {
 # 而不是 `saved_providers[config_id]`。
 # 连接级参数（API_URL, API_KEY, 认证方式等）仍按服务商实例存。
 MODEL_LEVEL_KEYS = frozenset(
-    "温度 temp 最大Token 上下文长度 max_new_tokens "
+    "温度 temp 最大Token 上下文长度 最大输出 max_new_tokens "
     "top_p frequency_penalty presence_penalty "
     "思考模式 思考预算 思考等级 启用技能 "
     "声明_支持思考 声明_支持图像 声明_上下文长度 声明_最大输出 声明_思考参数 声明_思考强度 "

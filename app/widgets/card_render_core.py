@@ -4074,7 +4074,9 @@ _SKELETON_CACHE_MAX = 48
 # v161：工具图片按钮的预览事件和焦点样式。
 # v162：有序列表序号改绝对定位——松散列表的 <li> 正文被 <p> 包裹时，
 #   inline-block 的 ::before 后跟块级 <p> 会被拆成两行（数字独占一行）。
-_SKELETON_CACHE_VERSION = 162
+# v163：高度上报增加视口宽度与页面复用代次，在样式落定后读取几何。
+# v164：整卡按自然排版高度落位，只由 Qt 控制纵向滚动。
+_SKELETON_CACHE_VERSION = 164
 
 
 def _js_literal(value) -> str:
@@ -4701,7 +4703,9 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     var c = document.getElementById('content-placeholder');
                     if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0;
                         delete c._groupOverrides; }
-                    document.body.classList.remove('dfx-grouped');
+                    document.body.classList.remove('dfx-grouped', 'dock-reading');
+                    window._dfxSetResizing?.(false);
+                    window._dfxCancelGroupMotion?.();
                     var t = document.getElementById('tool-content');
                     if (t) { t.innerHTML = ''; t.scrollTop = 0; }
                     // 计数药丸复位：清空工具区不等于清空头部文本，不复位会让
@@ -5609,7 +5613,7 @@ _CONTENT_AUTOSCROLL_JS = """
                     // （window._userScrolledWithin === false，即用户接近底部）时才拉到底部；
                     // 用户已上滚离开阅读(_userScrolledWithin === true)时绝不触碰，
                     // 保留其阅读位置——这是「不强制控制滚轮、不跳到怪异位置」的关键。
-                    if (!window._userScrolledWithin) {
+                    if (!window._userScrolledWithin && !document.documentElement.classList.contains('dfx-full-card')) {
                         document.body.scrollTop = document.body.scrollHeight;
                     }
                 }
@@ -5696,7 +5700,7 @@ _BODY_HEIGHT_CAP_JS = """
                     //  ② 立刻重报几何，让 Python 的卡内滚动判据
                     //     （scrollHeight - clientHeight）与滚轮内外转发即时跟上。
                     try {
-                        if (window._streamingActive && window._userScrolledWithin !== true) {
+                        if (!fullCard && window._streamingActive && window._userScrolledWithin !== true) {
                             document.body.scrollTop = document.body.scrollHeight;
                         }
                     } catch (e) {}

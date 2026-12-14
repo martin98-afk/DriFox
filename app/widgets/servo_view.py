@@ -408,10 +408,17 @@ class ServoView(QWidget):
             self._view_id = process.attach(self)
         if self._process.state() == QProcess.NotRunning:
             environment = QProcessEnvironment.systemEnvironment()
-            environment.insert("DRIFOX_SERVO_PROFILE", self._process.profile.path())
+            profile_path = self._process.profile.path()
+            environment.insert("DRIFOX_SERVO_PROFILE", profile_path)
             if sys.platform == "win32":
                 directory = QLibraryInfo.location(QLibraryInfo.BinariesPath)
                 environment.insert("DRIFOX_ANGLE_LIBRARY", str(Path(directory, "libEGL.dll").resolve()))
+                # 宿主以低完整性运行，系统 TEMP 写不进（os error 5），servo 的临时存储
+                # 没有 cache 目录可回退会直接 panic，所以指到 profile 内的可写目录。
+                scratch = Path(profile_path) / "tmp"
+                scratch.mkdir(parents=True, exist_ok=True)
+                environment.insert("TEMP", str(scratch))
+                environment.insert("TMP", str(scratch))
             self._process.setProcessEnvironment(environment)
         self._buffer = bytearray()
         self._image = QImage()
@@ -435,6 +442,7 @@ class ServoView(QWidget):
         self._last_resize = None
         self._last_screen = None
         self._frames_paused = False
+        self._preserve_hidden_frame = False
         self._ready = False
         self._dialogs = {}
         self._ime = None
@@ -951,7 +959,9 @@ class ServoView(QWidget):
             self._last_resize = None
         self._resize_page()
         self._send("pause_frames", paused=paused)
-        if paused:
+        # 保留最后一帧，最小化恢复时在 Servo 新帧到达前继续显示已绘制内容，
+        # 避免清空图像后短暂露出 QWidget 的白色默认背景。
+        if paused and not self._preserve_hidden_frame:
             self._image = QImage()
 
     def hideEvent(self, event):
@@ -1043,13 +1053,18 @@ class ServoView(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        if self._image.isNull() and self._preserve_hidden_frame:
+            painter.fillRect(self.rect(), self.palette().window())
         if self._error:
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():
             painter.drawImage(QPoint(0, self._image_y), self._image)
         painter.end()
 
-    def _send_pointer(self, command, point, **fields):
+    def _send_pointer(self, command, point, *, clamp_drag=False, **fields):
+        # 长卡片可能先排队，等新画面到达才发送。此时再用最终绘制带裁剪拖动与松键坐标。
+        if clamp_drag:
+            point = self._left_drag_point(point)
         scale = self.devicePixelRatioF()
         self._send(command, x=point.x() * scale, y=(point.y() - self._paint_y) * scale, **fields)
 
@@ -1104,19 +1119,19 @@ class ServoView(QWidget):
         )
 
     def mouseMoveEvent(self, event):
-        point = event.localPos()
-        if event.buttons() & Qt.LeftButton:
-            point = self._left_drag_point(point)
-        self._send_pointer("move", point)
+        self._send_pointer("move", event.localPos(), clamp_drag=bool(event.buttons() & Qt.LeftButton))
         event.accept()
 
     def _mouse_button(self, event, down):
         buttons = {Qt.LeftButton: 0, Qt.MiddleButton: 1, Qt.RightButton: 2}
         if event.button() in buttons:
-            point = event.localPos()
-            if not down and event.button() == Qt.LeftButton:
-                point = self._left_drag_point(point)
-            self._send_pointer("button", point, button=buttons[event.button()], down=down)
+            self._send_pointer(
+                "button",
+                event.localPos(),
+                clamp_drag=not down and event.button() == Qt.LeftButton,
+                button=buttons[event.button()],
+                down=down,
+            )
         event.accept()
 
     def mousePressEvent(self, event):

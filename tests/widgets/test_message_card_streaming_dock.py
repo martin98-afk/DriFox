@@ -160,6 +160,7 @@ class _ViewerStub:
         self._page = _StubPage()
         self._streaming = True
         self.render_calls = 0
+        self.finish_measures = 0
         # 与 CodeWebViewer._init_render_state 同语义：渲染序号，finish_streaming
         # 递增使在途线程池任务过期（9c76d04f 新增，stub 需同步）
         self._render_seq: int = 0
@@ -184,6 +185,9 @@ class _ViewerStub:
 
     def _schedule_render(self, immediate=False):
         self.render_calls += 1
+
+    def _arm_finish_measure(self):
+        self.finish_measures += 1
 
 
 def test_sync_streaming_dock_injects_js():
@@ -633,6 +637,7 @@ def test_finish_streaming_renders_immediately_when_no_collapse():
     stub = _make_finish_stub(md="纯文本正文", finished_ids=None)
     stub.finish_streaming()
     assert stub.render_calls == 1
+    assert stub.finish_measures == 1
     assert not stub._finish_defer_timer.isActive()
 
 
@@ -658,7 +663,7 @@ def test_tool_section_transition_reports_mid_heights():
     assert "clearInterval(_tsTransitionMidTimer)" in src, "终值单报路径必须清掉节流定时器"
 
 
-def test_dock_collapse_window_speeds_up_height_track():
+def test_dock_collapse_window_speeds_up_height_track(monkeypatch):
     """折叠窗口内高度追踪用流式口径快跟随（慢 factor 会让卡片底边远落后于内容）。
 
     不实例化 MessageCard（无 WebEngine 的测试环境下建卡直接崩，存量基线），
@@ -692,6 +697,8 @@ def test_dock_collapse_window_speeds_up_height_track():
         def _stop_stream_height_track(self):
             raise AssertionError("diff=200 不应落定停拍")
 
+    # 只比较补间速度，不受前一个滚动用例留下的短暂繁忙窗口影响。
+    monkeypatch.setattr(mc, "is_scroll_active", lambda: False)
     step = MessageCard._stream_height_tick_step
 
     slow_stub = _TickStub()

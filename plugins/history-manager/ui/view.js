@@ -16,12 +16,15 @@ const head = el('div', 'tree-head');
 const host = el('div', 'tree-body');
 const foot = el('div', 'tree-foot');
 const state = {tab:'history', rows:[], projects:[], preferences:{}};
-const expanded = new Set();
+const expanded = new Map();
 const teams = new Set();
 const teamKey = row => JSON.stringify([row.project, row.team]);
 let prefs = {};
 let query = '';
 let visualRevision = 0;
+let exitingProject = null;
+let exitingRows = [];
+let exitTimer = null;
 let scrollTimer = null;
 const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onInput: value => {
     query = value.trim().toLowerCase();
@@ -60,6 +63,12 @@ function control(label, glyph, action, cls = 'tool') {
     if (cls !== 'tool') b.append(el('span', 'caption', label));
     b.onclick = action;
     return b;
+}
+
+function projectGlyph(folded) {
+    const glyph = el('span', 'folder-glyph' + (folded ? ' folded' : ' open'));
+    glyph.setAttribute('aria-hidden', 'true');
+    return glyph;
 }
 
 function fit(text, cls) {
@@ -183,13 +192,17 @@ function treeRows() {
         if (query && !rows.length && !matches(project, nameOf(project))) continue;
         const folded = prefs.folded.includes(project) && !query;
         result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project)});
-        if (folded) continue;
+        if (folded) {
+            if (exitingProject === project) result.push(...exitingRows);
+            continue;
+        }
         if (prefs.sort === 'oldest') rows.reverse();
         if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
-        const full = query || expanded.has(project);
-        const visible = full ? rows : rows.slice(0,4);
+        const limit = query ? rows.length : Math.max(4, expanded.get(project) || 4);
+        const full = limit >= rows.length;
+        const visible = rows.slice(0, limit);
         const current = rows.find(r => r.selected);
-        if (current && !visible.includes(current)) visible[3] = current;
+        if (current && !visible.includes(current)) visible[visible.length - 1] = current;
         for (const row of visible) {
             if (!row.team) {
                 result.push(row);
@@ -203,7 +216,7 @@ function treeRows() {
                 }
             }
         }
-        if (!query && rows.length > 4) result.push({id:project, kind:'more', full});
+        if (!query && rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length});
     }
     if (query && result.length === 1) result.push({id:'empty', kind:'empty', title:'没有匹配的会话'});
     return result;
@@ -221,14 +234,16 @@ function draw() {
         archive ? '暂无归档会话' : '通过筛选恢复项目，或点击 ＋ 新建项目'});
     const height = Math.max(32,Math.round(parseFloat(getComputedStyle(root).fontSize) * 2.38));
     host.style.setProperty('--row-height', height + 'px');
-    list.update(rows, height);
+    const previousKeys = new Set(list.items.map(item => item.kind + ':' + item.id));
+    list.update(rows.map(item => previousKeys.has(item.kind + ':' + item.id) ? item : {...item, entering:true}), height);
     for (const node of host.querySelectorAll('[data-fit]')) node.dataset.query = query;
 }
 
 function renderRow(node, item) {
     node.textContent = '';
     node.oncontextmenu = null;
-    node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind;
+    node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') +
+        item.kind + (item.entering ? ' entering' : '') + (item.exiting ? ' exiting' : '');
     if (item.kind === 'label') {
         node.append(el('span','grow',item.title));
         if (item.id === 'projects') {
@@ -241,22 +256,26 @@ function renderRow(node, item) {
     } else if (item.kind === 'empty') {
         node.append(el('span','empty-message',item.title));
     } else if (item.kind === 'more') {
-        node.append(control(item.full ? '收起显示' : '展开显示', null, () => {
-            if (!expanded.delete(item.id)) expanded.add(item.id);
+        node.append(control(item.full ? '收起显示' : '展开更多', null, () => {
+            if (item.full) expanded.delete(item.id);
+            else expanded.set(item.id, item.count + 4);
             draw();
         },'indent'));
     } else if (item.kind === 'project') {
         const p = item.id;
-        const b = control(item.title,item.folded ? 'folded' : 'folder',() => {
+        const b = control(item.title,null,() => {
             if (query) { search.set(''); query = ''; }
-            toggle('folded',p);
+            toggleProjectFold(p);
         },'project-name');
+        b.prepend(projectGlyph(item.folded));
         b.title = p;
-        b.lastChild.dataset.fit = '';
+        // 置顶项目会在标题后追加 pin SVG，不能用 lastChild 作为可截断文本节点。
+        const caption = b.querySelector('.caption');
+        if (caption) caption.dataset.fit = '';
         b.setAttribute('aria-expanded',String(!item.folded));
         if (item.pinned) b.append(icon('pin',13));
         const more = control('更多项目操作','more',e => projectMenu(e.currentTarget,p));
-        node.append(b,more,control('编辑项目显示名','edit',() => projectAction('alias',p)));
+        node.append(b,more,control('新建会话','compose',() => act('new_session',{project:p})));
         node.oncontextmenu = e => {e.preventDefault(); more.click();};
     } else if (item.kind === 'member') {
         const b = control(item.name,null,() => act('select',{session_id:item.id}),'member-row');
@@ -270,6 +289,33 @@ function renderRow(node, item) {
         node.append(b);
     } else {
         renderChat(node,item);
+    }
+}
+
+function toggleProjectFold(project) {
+    if (exitTimer) window.clearTimeout(exitTimer);
+    const isFolded = prefs.folded.includes(project);
+    if (!isFolded) {
+        const projectIndex = list.items.findIndex(row => row.kind === 'project' && row.id === project);
+        exitingRows = [];
+        for (let i = projectIndex + 1; i < list.items.length; i += 1) {
+            const row = list.items[i];
+    if (row.kind === 'project' || row.kind === 'label') break;
+            exitingRows.push({...row, entering:false, exiting:true});
+        }
+        exitingProject = project;
+    } else {
+        exitingProject = null;
+        exitingRows = [];
+    }
+    toggle('folded', project);
+    if (!isFolded) {
+        exitTimer = window.setTimeout(() => {
+            exitingProject = null;
+            exitingRows = [];
+            exitTimer = null;
+            draw();
+        }, 150);
     }
 }
 
@@ -353,7 +399,7 @@ function projectMenu(anchor,p) {
     const pinned = prefs.pinned.includes(p);
     menu(anchor,[
         {label:pinned?'取消置顶':'置顶',icon:'pin',action:() => toggle('pinned',p)},
-        {label:'编辑显示名…',icon:'edit',action:() => projectAction('alias',p)},'-',
+        {label:'重命名项目…',icon:'edit',action:() => projectAction('alias',p)},'-',
         {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},
         {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},'-',
         {label:'归档聊天…',icon:'archive',action:() => projectAction('archive_chats',p)},'-',

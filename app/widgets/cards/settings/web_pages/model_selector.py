@@ -66,7 +66,12 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 #count { font-size:.73em; padding:1px 7px; background:var(--band); border-radius:8px }
 #unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
 #list { min-height:0; flex:0 0 auto; max-height:368px; overflow-y:auto; overflow-x:hidden; padding:0 }
-.group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px 0 2px var(--pad) }
+.group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px var(--pad) }
+/* 分组行右侧的供应商编辑入口：只对当前分组生效，不抢折叠点击 */
+.gedit { display:flex; align-items:center; justify-content:center; flex:none;
+  width:32px; height:32px; margin-left:auto; border-radius:9px; color:var(--muted) }
+.gedit:hover { background:var(--over); color:var(--blue) }
+.gedit svg { width:18px; height:18px }
 .group { width:100%; border-radius:0; position:sticky; top:0; z-index:2;
   /* --band 深色下是半透明的，单铺会透出下面滚动的模型行；先用纸色打底再叠 band */
   background-color:var(--paper); background-image:linear-gradient(var(--band),var(--band)) }
@@ -237,11 +242,11 @@ _BODY = """<body>
   <div id="title">选择模型<span id="count"></span><span id="unit">$/M</span></div>
   <button id="pinned" hidden></button>
   <span class="price">输入</span><span class="price">输出</span><span class="price">缓存读</span>
-  <span class="caps">能力</span><button id="close" aria-label="关闭"></button>
+  <span class="caps">能力</span>
+  <button id="close" aria-label="关闭"></button>
 </header>
 <main id="list" aria-label="模型列表"></main>
 <footer>
-  <button class="action" id="edit" aria-label="编辑当前供应商" title="编辑供应商"><span>编辑<em>供应商</em></span></button>
   <button class="action" id="add" aria-label="新建供应商" title="新建供应商"><span>新建<em>供应商</em></span></button>
   <button class="action" id="params" aria-label="模型参数" title="模型参数"><span>模型<em>参数</em></span></button>
   <label><input id="search" autocomplete="off" placeholder="搜索模型或供应商" aria-label="搜索模型或供应商" aria-controls="list">
@@ -292,7 +297,7 @@ function icon(node, key) {
   node.insertAdjacentHTML('afterbegin', `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="${color}"
     stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`);
 }
-icon(byId('edit'),'edit'); icon(byId('add'),'plus'); icon(byId('params'),'sliders'); icon(input.parentNode,'search');
+icon(byId('add'),'plus'); icon(byId('params'),'sliders'); icon(input.parentNode,'search');
 icon(byId('clear'),'close'); icon(byId('close'),'close');
 icon(byId('pback'),'back'); icon(byId('pclose'),'close');
 function add(parent, tag, cls, text) {
@@ -406,6 +411,15 @@ function build(provider) {
   }
   add(head, 'b', '', provider.name);
   const count = add(head, 'span', 'count'), body = add(section, 'div', 'rows');
+  // 编辑入口跟着供应商走：放在该组折叠标题行右端，点它只打开这家的配置，
+  // 不触发整行的折叠（stopPropagation）。
+  const edit = add(head, 'span', 'gedit');
+  edit.setAttribute('role', 'button');
+  edit.tabIndex = -1;
+  edit.title = '编辑供应商';
+  edit.setAttribute('aria-label', '编辑供应商 ' + provider.name);
+  icon(edit, 'edit');
+  edit.onclick = e => { e.stopPropagation(); api.edit(provider.name); };
   const g = {section,head,count,body,name:provider.name.toLowerCase(),rows:[]};
   head.onclick = () => fold(g);
   for (const m of provider.models) {
@@ -465,7 +479,6 @@ window.renderPicker = function(revision, providers, reset) {
 input.oninput = () => filter(true);
 byId('clear').onclick = () => {input.value = ''; filter(true); input.focus()};
 byId('close').onclick = () => api.dismiss();
-byId('edit').onclick = () => api.edit();
 byId('add').onclick = () => api.create();
 byId('params').onclick = () => api.params();
 pinned.onclick = () => fold(stuck);

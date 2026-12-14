@@ -81,7 +81,7 @@ def _ev_get(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
-def _usage_dict(usage: Any) -> Dict[str, int]:
+def _usage_dict(usage: Any) -> Dict[str, Any]:
     """Responses usage（input/output_tokens）→ chat 口径（prompt/completion_tokens）。
 
     sink 的 usage 分支与缓存命中率追踪器都按 chat 口径读，这里做唯一转换点。
@@ -91,7 +91,13 @@ def _usage_dict(usage: Any) -> Dict[str, int]:
     prompt = int(_ev_get(usage, "input_tokens", 0) or 0)
     completion = int(_ev_get(usage, "output_tokens", 0) or 0)
     total = int(_ev_get(usage, "total_tokens", 0) or 0) or (prompt + completion)
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+    result: Dict[str, Any] = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+    # Responses 的 input_tokens 已包含缓存读取量。映射明细即可，不再加到总量。
+    details = _ev_get(usage, "input_tokens_details")
+    cached = _ev_get(details, "cached_tokens")
+    if cached is not None:
+        result["prompt_tokens_details"] = {"cached_tokens": int(cached)}
+    return result
 
 
 class _EventStream:
@@ -210,7 +216,8 @@ class OpenAIResponsesTransport:
         if reasoning:
             kwargs["reasoning"] = reasoning
         max_output = llm_config.get("最大输出")
-        if max_output is not None:
+        # 空串是未填写的存量值，视为未设置（发出会被网关判为非法 max_output_tokens）
+        if max_output not in (None, ""):
             kwargs["max_output_tokens"] = (
                 cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
             )

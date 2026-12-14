@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.infra.token_estimator import count_messages_tokens, per_message_tokens
+from app.plugins.contracts.context_policy import SummaryRequest
 
 def _msg_fingerprint(msg: Any) -> Tuple:
     """单条消息的轻量内容指纹：仅覆盖 token 计算消费的字段。
@@ -85,6 +86,10 @@ class ContextView:
     compaction_cache: Dict[str, Any] = field(default_factory=dict)
     failure_counts: Dict[str, int] = field(default_factory=dict)
     session_id: str = ""
+    summary_request: SummaryRequest | None = None
+    summary_text: str = ""
+    # 服务端上一次计量值加上尚未计量的消息，扣除系统和工具定义后的历史口径。
+    reported_tokens: int | None = None
 
     # used_tokens 惰性估算 + per-message 增量数组：与 messages 平行的指纹/单条
     # token 数组，replace_messages 按「共同前缀+后缀」对齐，仅重算被改条目，

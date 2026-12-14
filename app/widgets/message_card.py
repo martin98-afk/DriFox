@@ -2027,8 +2027,8 @@ class MessageCard(SimpleCardWidget):
         """插件 tab 数据刷新：只替换 #welcome-plugin-root 的 innerHTML。
 
         整页 set_content 会重建问候语 / tab 栏 / WebEngine 内容，切换助手或
-        开关这类「同 tab 内数据变化」会看到一次明显闪动与高度抖动。这里锁定
-        一帧容器高度后原地替换，只重排插件自己的内容。
+        开关这类「同 tab 内数据变化」会看到一次明显闪动与高度抖动。这里只
+        原地替换插件内容，让视口按新内容的自然高度居中。
 
         Returns:
             True = 已提交增量替换；False = viewer 未就绪 / 不可见 / 非插件 tab，
@@ -2052,15 +2052,10 @@ class MessageCard(SimpleCardWidget):
             if page is None or not getattr(viewer, "_is_js_ready", False):
                 return False
             payload = json.dumps(plugin_html).decode("utf-8")
-            # minHeight 锁一帧：innerHTML 清空瞬间容器塌陷会把滚动位置带偏，
-            # 下一帧解除（内容已按新高度排版）。
+            # 一次替换不需要跨帧锁高，否则短面板会沿用旧面板的高度和滚动范围。
             page.runJavaScript(
                 "var _r=document.getElementById('welcome-plugin-root');"
-                "if(_r){"
-                "var _h=_r.offsetHeight;_r.style.minHeight=_h+'px';"
-                f"_r.innerHTML={payload};"
-                "requestAnimationFrame(function(){_r.style.minHeight='';});"
-                "}"
+                f"if(_r){{_r.innerHTML={payload};}}"
             )
             return True
         except Exception as e:  # noqa: BLE001
@@ -3192,11 +3187,13 @@ class MessageCard(SimpleCardWidget):
             self._stop_stream_height_track()
         self._height_anim.stop()
         self._target_viewer_height = min(h, self.viewer.body_max_height_cap())
-        # Servo 仍可能在后续布局周期通过普通 contentHeightChanged 通道回报
-        # 折叠前缓存的 scrollHeight。完成态卡片的内容不再增长，因此保留显式
-        # 开合终值，直到下一次明确开合或宽度重排重新测量。
+        # 限高查看页可能迟报开合前的 scrollHeight。整卡改按排版高度上报，
+        # 允许图片、图表等在折叠后立即撑开正文。
         self._group_height_authoritative_target = self._target_viewer_height
-        # 开合改变所有宽度下的排版。废弃旧预测，动画中间帧不写入缓存。
+        # 只保护折叠动画结束后的短窗口。图片、字体和插件内容可能在稍后
+        # 完成布局，长期拦截会让卡片永久保持旧高度。
+        self._group_height_authoritative_until = time.monotonic() + 1.5
+        # 开合改变所有宽度下的排版。废弃旧预测，动画中间帧不写入缓存.
         self._height_cache.clear()
         self.setProperty("noContainerAnimation", True)
         self._apply_viewer_height(self._target_viewer_height)
@@ -3225,9 +3222,15 @@ class MessageCard(SimpleCardWidget):
             pass
         current_height = self.viewer.height() or self.viewer.minimumHeight() or 40
         authoritative_target = self.__dict__.get("_group_height_authoritative_target")
+        authority_until = float(self.__dict__.get("_group_height_authoritative_until", 0.0) or 0.0)
         if (
             not self._streaming
             and authoritative_target is not None
+            and not getattr(self.viewer, "_full_card_height", False)
+            and (
+                "_group_height_authoritative_until" not in self.__dict__
+                or time.monotonic() < authority_until
+            )
             and target_height > max(authoritative_target + 32, authoritative_target * 4)
         ):
             return
@@ -3538,7 +3541,11 @@ class MessageCard(SimpleCardWidget):
                 # [R4-A] cap 改用常量 STREAM_HEIGHT_TRACK_MAX_FACTOR（0.90）：原先硬编码
                 # 0.85 与基线 0.84 只差 0.01，自适应提速等于失效。
                 factor = min(STREAM_HEIGHT_TRACK_MAX_FACTOR, factor + STREAM_HEIGHT_TRACK_BOOST)
-            self._apply_viewer_height(int(current_height + diff * factor))
+            # 结束态的小比例补间取整后可能永远停在目标前 3～5px，计时器无法退出。
+            step = int(current_height + diff * factor) - current_height
+            if step == 0:
+                step = 1 if diff > 0 else -1
+            self._apply_viewer_height(current_height + step)
         except (RuntimeError, AttributeError):
             # viewer 已被虚拟滚动池化摘走（detach 置 None）/ 对象析构：
             # 停拍防泄漏。内容重挂后会自行上报高度，走常规路径校正。
@@ -4083,6 +4090,7 @@ class MessageCard(SimpleCardWidget):
         if target_width != self._last_synced_width:
             # 宽度变化会触发新的完整排版，重新允许采用 DOM 的自然高度测量。
             self.__dict__.pop("_group_height_authoritative_target", None)
+            self.__dict__.pop("_group_height_authoritative_until", None)
         self._last_synced_width = target_width
 
         if self.role == "user":
@@ -4230,6 +4238,10 @@ class MessageCard(SimpleCardWidget):
                 # 🐛 从占位高度恢复到真实内容高度**存在真实增量**，不能清零：
                 # 外层据 _last_height_delta 做滚动锚定补偿，写 0 会让整个恢复期
                 # 零补偿 → 视口被 N 张卡逐张推走（「一 resize 画面就很乱」）。
+                try:
+                    pending_h = self.viewer.clamp_surface_height(pending_h)
+                except Exception:
+                    pending_h = max(0, int(pending_h))
                 self._unpin_layout_height()
                 self._last_height_delta = pending_h - prev_viewer_h
                 self.viewer.setFixedHeight(pending_h)
@@ -4251,14 +4263,8 @@ class MessageCard(SimpleCardWidget):
         if hasattr(self.viewer, "update_height"):
             self.viewer.update_height()
 
-        # 强制一次高度上报：让 JS 侧 ResizeObserver 也跟上 viewer 新高度，
-        # 防止 Chromium 内部仍按旧高度布局（_apply_viewer_height 没真正
-        # 改高度时 Chromium 视口尺寸未变）→ 首帧 paint 仍按旧宽排版。
-        if hasattr(self.viewer, "page") and self.viewer.page():
-            try:
-                self.viewer.page().runJavaScript("reportHeight();")
-            except RuntimeError:
-                pass
+        # update_height() 已经通过 resize 锁安排了补报。这里不要绕过锁
+        # 再发一次同步 IPC，否则旧宽度的中间布局会抢先写回卡片高度.
 
     def _sync_identity_header_width(self) -> None:
         """身份行右缘与气泡对齐（宽度取内容需求与气泡宽的较大值）。
@@ -7095,19 +7101,35 @@ class MessageCard(SimpleCardWidget):
         self._footer_provider_cost_ema.clear()
         self._footer_provider_slow_streak.clear()
         self._footer_provider_blocked.clear()
-        # 停止所有定时器
-        timers_to_stop = [
-            self._welcome_idle_timer,
-            self._anim_timer,
-            self._height_anim,
-            self._elapsed_timer,
-            self._stream_height_tick,
-        ]
+        # 停止所有定时器。消息卡会在流式、折叠确认、缩放恢复和复用
+        # 多条异步链上同时存活，漏停一条就可能把旧高度写进新卡片。
+        timer_names = (
+            "_welcome_idle_timer",
+            "_anim_timer",
+            "_height_anim",
+            "_elapsed_timer",
+            "_stream_height_tick",
+            "_stream_height_timer",
+            "_shrink_timer",
+            "_streaming_live_timer",
+            "_collapse_confirm_timer",
+            "_thaw_measure_timer",
+            "_live_watch_timer",
+            "_live_probe_timer",
+            "_geom_poll_timer",
+            "_finish_defer_timer",
+            "_finish_measure_timer",
+            "_v2_tail_settle_timer",
+            "_doc_resize_quiet_timer",
+            "_page_freeze_timer",
+            "_height_debounce_timer",
+        )
+        timers_to_stop = [self.__dict__.get(name) for name in timer_names]
         for timer in timers_to_stop:
+            if timer is None:
+                continue
             try:
-                if isinstance(timer, QTimer):
-                    timer.stop()
-                elif isinstance(timer, QVariantAnimation):
+                if isinstance(timer, (QTimer, QVariantAnimation)):
                     timer.stop()
             except RuntimeError:
                 pass

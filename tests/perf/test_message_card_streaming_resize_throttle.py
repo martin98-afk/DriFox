@@ -111,6 +111,7 @@ def test_perf_preview_exit_applies_pending_height(qtbot):
     qtbot.addWidget(card)
     viewer = QWidget()
     viewer.page = Mock()
+    viewer.update_height = Mock()
     card.viewer = viewer
     card._viewer_layout.addWidget(viewer)
     viewer.setFixedHeight(80)
@@ -129,7 +130,9 @@ def test_perf_preview_exit_applies_pending_height(qtbot):
     assert applied == [(160, 160, True)]
     assert viewer.isVisible() and card.options_widget.isVisible()
     assert card.resize_placeholder.isHidden()
-    viewer.page().runJavaScript.assert_called_once_with("reportHeight();")
+    # 经由 viewer 的 resize 锁合并复测，不可在显示新宽度前强制直报。
+    viewer.update_height.assert_called_once_with()
+    viewer.page().runJavaScript.assert_not_called()
 
 
 def test_perf_pending_viewer_height_initialized(src_text: str):
@@ -148,17 +151,14 @@ def test_perf_pending_viewer_height_initialized(src_text: str):
     )
 
 
-def test_perf_cleanup_resets_pending_height(src_text: str):
-    """MessageCard.cleanup 必须清理 _pending_viewer_height，防止 deleteLater 后 stale 引用。"""
-    # MessageCard.cleanup 含"停止所有定时器"+ _anim_timer/_height_anim/_elapsed_timer 三定时器，
-    # 与 CodeWebViewer.cleanup / PlainTextViewer.cleanup 区别开
-    cleanup_idx = src_text.find(
-        "self._anim_timer,\n            self._height_anim,\n            self._elapsed_timer,"
-    )
-    assert cleanup_idx != -1, "未找到 MessageCard.cleanup（_anim_timer 三件套）"
+def test_perf_cleanup_resets_pending_height(qtbot):
+    """退出或回收时必须作废预览期间的高度与未完成的动画。"""
+    from app.widgets.message_card import MessageCard
 
-    # 检查 _pending_viewer_height 在 cleanup 中被重置
-    cleanup_body = src_text[cleanup_idx : cleanup_idx + 8000]
-    assert "self._pending_viewer_height = None" in cleanup_body, (
-        "MessageCard.cleanup 必须重置 _pending_viewer_height，防止 deleteLater 后 stale 引用"
-    )
+    card = MessageCard("assistant")
+    qtbot.addWidget(card)
+    card._pending_viewer_height = 860
+    card._stream_height_tick.start()
+    card.cleanup()
+    assert card._pending_viewer_height is None
+    assert not card._stream_height_tick.isActive()

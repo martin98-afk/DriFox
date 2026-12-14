@@ -311,6 +311,7 @@ class OpenAIChatWorker(QThread):
     finished_with_messages = pyqtSignal(list)
     queued_user_injected = pyqtSignal(int)  # 本轮消费到 N 条用户插话（繁忙时插话发送）
     compaction_status_changed = pyqtSignal(dict)
+    context_checkpoint = pyqtSignal(dict)
     tool_call_started = pyqtSignal(str, str, dict, str)
     tool_args_updated = pyqtSignal(str, str, dict)  # 工具参数流式更新 (tool_call_id, tool_name, partial_args)
     tool_result_received = pyqtSignal(str, str, dict, object)
@@ -2418,7 +2419,7 @@ class OpenAIChatWorker(QThread):
             headers.update(provider_headers)
         return headers or None
 
-    def _get_chat_transport(self, transport_id: str = None):
+    def _get_chat_transport(self, transport_id: Optional[str] = None):
         """解析 chat/completions 使用的 transport（TransportRegistry 按 id 解析，缺省默认）。
 
         transport_id：协议入口手选值（transport:<id> 去前缀后的 id）。None = 自动
@@ -2653,10 +2654,13 @@ class OpenAIChatWorker(QThread):
             # 开始新对话时，清理所有中间状态
             self._clear_pending_response_state()
             # 🛡️ 防御性清理：移除可能来自上次取消/中断的 orphaned tool_calls
-            # （assistant 有 tool_calls 但无对应 tool result），避免 API 2013 错误和重复自动修复开销
-            current_messages, _ = self._fix_tool_result_order(current_messages)
-            if current_session_messages is not current_messages:
-                current_session_messages, _ = self._fix_tool_result_order(current_session_messages)
+            # （assistant 有 tool_calls 但无对应 tool result）。整次请求投影的插件在副本上自行配对。
+            from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+            if not ContextPolicyRegistry.get_instance().projects_requests():
+                current_messages, _ = self._fix_tool_result_order(current_messages)
+                if current_session_messages is not current_messages:
+                    current_session_messages, _ = self._fix_tool_result_order(current_session_messages)
             self._current_session_messages = list(current_session_messages)
             # 🔗 注入落点绑定：注入必须写进本轮真正送 API 的列表（responses 通道
             # 只用 messages 重新序列化，不读 chat 形态 api cache），而各注入调用点
@@ -2824,6 +2828,10 @@ class OpenAIChatWorker(QThread):
                 if self._last_usage and self._last_usage.get("prompt_tokens", 0) > 0:
                     ctx_count = self._last_usage["prompt_tokens"]
                     from_api = True
+                    if request_context := self.__dict__.get("_request_context"):
+                        request_context.prompt_tokens = ctx_count
+                elif request_context := self.__dict__.get("_request_context"):
+                    ctx_count = request_context.estimated_tokens
                 else:
                     try:
                         model_name = str(self.llm_config.get("model", "") or "gpt-4")
@@ -4308,6 +4316,40 @@ class OpenAIChatWorker(QThread):
         # 协议错误（如 RemoteProtocolError）重试前会清空 _response_chunks 等中间状态，
         # 但如果所有重试都失败，这些内容需要用于异常路径的 _build_response_message_sequence 构建 partial 消息。
         self._partial_content_backup = None
+
+        # 在工具、动态 hook 和本轮输入全部就绪后，投影本次请求的副本。保留会话原文及追加缓存。
+        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+        if ContextPolicyRegistry.get_instance().projects_requests():
+            from app.core.context.request import RequestContext, collect_summary
+
+            ctx = self.__dict__.get("_request_context")
+            if ctx is None:
+                ctx = self._request_context = RequestContext(self.__dict__.get("_compaction_cache"))
+
+            def summarize(request):
+                transport = self._get_chat_transport(self._resolve_transport_id(self.llm_config))
+                return collect_summary(
+                    request,
+                    self.llm_config,
+                    transport,
+                    lambda: self._is_cancelled,
+                    auth_headers=self._build_auth_headers(),
+                )
+
+            def install(checkpoint):
+                if not self._is_cancelled:
+                    self.context_checkpoint.emit(checkpoint)
+                    self._emit_compaction_status(checkpoint.get("state", {}))
+
+            projected = ctx.project(messages, self.llm_config, self.tools, summarize, install)
+            if self._is_cancelled:
+                return False, False
+            if projected is not messages:
+                messages = projected
+                use_cache = False
+        else:
+            self.__dict__.pop("_request_context", None)
 
         # 性能优化：使用缓存的 API 消息。cache 常驻轻量 image_ref 形态（出口已
         # 回收），发送前 _materialize_for_send 物化出 data URI 副本（请求作用域）

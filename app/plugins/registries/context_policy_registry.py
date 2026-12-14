@@ -25,7 +25,8 @@ class ContextPolicyRegistry:
     def __init__(self) -> None:
         self._tiers: Dict[str, Tuple[ContextTier, str]] = {}  # id -> (tier, source)
         self._resolvers: Dict[str, Tuple[ContextBudgetResolver, str]] = {}
-        self._active_resolver: str = "builtin"
+        # 显式 set_active_resolver 优先。未指定时跟随插件设置，避免热重载改变选择。
+        self._active_resolver: str = ""
         self._lock = threading.Lock()
 
     def register(self, item: Any, source: str = "") -> None:
@@ -71,17 +72,46 @@ class ContextPolicyRegistry:
 
     def resolve_chain(self, stage: str) -> List[ContextTier]:
         """按 order 升序返回该 stage 生效的 tier 链。"""
+        return self.resolve_policy(stage)[1]
+
+    def resolve_policy(self, stage: str) -> tuple[Optional[ContextBudgetResolver], list[ContextTier]]:
+        """同一次快照选定预算和各层。只在选中对应策略时替代声明过的内置层。"""
+        resolver, items = self._snapshot()
+        active = resolver.id if resolver else ""
+        chain = [
+            tier
+            for tier, _ in items.values()
+            if stage in tier.stages and getattr(tier, "resolver_id", active) == active
+        ]
+        replaced = {key for tier in chain for key in getattr(tier, "replaces", ())}
+        return resolver, sorted((tier for tier in chain if tier.id not in replaced), key=lambda tier: tier.order)
+
+    def _snapshot(self):
         with self._lock:
-            items = list(self._tiers.values())
-        chain = [t for (t, _s) in items if stage in (getattr(t, "stages", None) or frozenset())]
-        return sorted(chain, key=lambda t: getattr(t, "order", 0))
+            tiers = self._tiers.copy()
+            resolvers = self._resolvers.copy()
+            selected = self._active_resolver
+        # 配置读取可能触发文件 I/O，不能在注册锁内调用。
+        if not selected and any(getattr(r, "request_projection", False) for r, _ in resolvers.values()):
+            from app.core.context.config import cfg
+
+            selected = str(cfg("context_pipeline", "builtin"))
+        item = resolvers.get(selected or "builtin")
+        if item is not None and not all(key in tiers for key in getattr(item[0], "required_tiers", ())):
+            item = None
+        if item is None:
+            # 选择项未加载/停用时，绝不能意外启用另一条有损流水线。
+            item = resolvers.get("builtin") or next(
+                (entry for entry in resolvers.values() if not getattr(entry[0], "request_projection", False)), None
+            )
+        return (item[0] if item else None), tiers
 
     def get_budget_resolver(self) -> Optional[ContextBudgetResolver]:
-        with self._lock:
-            item = self._resolvers.get(self._active_resolver)
-            if item is None and self._resolvers:
-                item = next(iter(self._resolvers.values()))
-        return item[0] if item else None
+        return self._snapshot()[0]
+
+    def projects_requests(self) -> bool:
+        """整次请求（包括工具续轮）由激活的上下文插件投影。"""
+        return bool(getattr(self.get_budget_resolver(), "request_projection", False))
 
     def set_active_resolver(self, resolver_id: str) -> bool:
         with self._lock:

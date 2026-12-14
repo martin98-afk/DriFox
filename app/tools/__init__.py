@@ -360,7 +360,7 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
 
 
 def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False) -> List[Dict]:
-    """投影本次调用的工具，替代工具可见时才收起兼容入口。"""
+    """投影本次调用的工具，并把高频编排路径稳定放在 schema 前部。"""
     visible = {schema["function"]["name"] for schema in schemas}
     hidden = {
         entry.name for entry in ToolRegistry.get_instance().list()
@@ -368,7 +368,23 @@ def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False)
     }
     if not is_subagent_call and "send_parent" in visible:
         hidden.add("send_parent")
-    return [schema for schema in schemas if schema["function"]["name"] not in hidden] if hidden else schemas
+    projected = [schema for schema in schemas if schema["function"]["name"] not in hidden]
+    priority = {
+        "programmatic": 0,
+        "read": 10,
+        "grep": 20,
+        "glob": 30,
+        "list": 40,
+        "edit": 50,
+        "multi_edit": 60,
+    }
+    return [
+        schema
+        for _, schema in sorted(
+            enumerate(projected),
+            key=lambda item: (priority.get(item[1]["function"]["name"], 100), item[0]),
+        )
+    ]
 
 
 def _shallow_clone_schemas(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

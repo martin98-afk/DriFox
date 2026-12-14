@@ -33,7 +33,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtGui import QPalette
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
@@ -148,6 +148,10 @@ class WebUIPage(QWidget):
     def _create_view(self) -> None:
         self._paint_page_background()
         self._view = WebView(self)
+        servo_view = getattr(self._view, "_view", None)
+        if servo_view is not None:
+            # 历史面板在窗口最小化时保留最后一帧，恢复期间避免闪白。
+            servo_view._preserve_hidden_frame = True
         self._layout.addWidget(self._view, 1)
         # WebView 内部还有一层 ServoView：它才是首帧前真正露白的那层，
         # 只给外层 QWidget 铺色挡不住它。两层都要铺。
@@ -172,6 +176,7 @@ class WebUIPage(QWidget):
         try:
             color = tokens.page_qcolor()
             widget.setAutoFillBackground(True)
+            widget.setAttribute(Qt.WA_OpaquePaintEvent, True)
             palette = widget.palette()
             palette.setColor(QPalette.Window, color)
             palette.setColor(widget.backgroundRole(), color)

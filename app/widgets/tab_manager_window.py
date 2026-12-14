@@ -7985,13 +7985,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
 
         if self._resize_blocking:
-            # ── 阶段二：blocking 活跃，跳过布局传播 ──
+            # ── 阶段二：缩放进行中 ──
+            # 旧实现在此跳过 super().resizeEvent() 冻结整棵布局，以规避缩小
+            # 窗口时递归重排的卡顿；但配合阶段一的 setUpdatesEnabled(False)
+            # 会让拖动全程内容不绘制（整窗空白/隐藏），松手才恢复。现按用户
+            # 要求逐帧传播布局，内容实时跟随。_resize_blocking 仍保留为
+            # 「缩放模态进行中」标志，供 WM_EXITSIZEMOVE 分叉与 deferred
+            # 恢复守卫使用，其置位/复位时序不变。
+            super().resizeEvent(event)
             self._resize_timer.start()  # 重置防抖
             self._save_geometry()
-            # 标题栏宽度同步：基类是在 super().resizeEvent() 里做的，
-            # 阶段二跳过了 super，必须手动补，否则系统按钮停在旧位置。
+            # 本类特有的按钮/背景/overlay 几何不随基类 super 同步，仍手动跟随。
             self._sync_window_controls_geometry()
-            # 背景图尺寸跟随（轻量操作，不触发布局）
             self._resize_bg_labels()
             self._sync_wb_overlay_geometry()
             return
@@ -8006,16 +8011,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_window_controls_geometry()
         # 背景图尺寸跟随（轻量操作，不触发布局）
         self._resize_bg_labels()
-        # 通知 TabPanel 进入 resize 节流模式
+        # 通知 TabPanel 进入 resize 节流模式（仅暂停面板动画定时器，不隐藏内容）
         if hasattr(self, "_tab_panel"):
             self._tab_panel.set_resizing(True)
-        # 禁用内容区绘制
-        if hasattr(self, "_content_area"):
-            self._content_area.setUpdatesEnabled(False)
-        # 禁用左侧 TabPanel 绘制
-        if hasattr(self, "_tab_panel"):
-            self._tab_panel.setUpdatesEnabled(False)
-        # 开启 blocking：后续连续 resize 事件将跳过 super().resizeEvent()
+        # 用户要求 resize 全程内容实时可见：不再对内容区 / 左面板
+        # setUpdatesEnabled(False)。禁用整窗更新后，nativeEvent 又拦截
+        # WM_ERASEBKGND 返回 1（不让系统用白刷擦背景），新露出区域便无任何
+        # 绘制，表现为拖动缩放时整窗内容被隐藏、松手才恢复。
+        # blocking 标志仍置位：作为缩放模态标记驱动 WM_EXITSIZEMOVE 分叉与
+        # _on_resize_finished 恢复链；只是阶段二不再跳过布局、这里也不禁绘制。
         self._resize_blocking = True
         self._resize_timer.start()
         self._save_geometry()

@@ -62,8 +62,11 @@ def test_incremental_refresh_swaps_anchor_only(monkeypatch):
     js = viewer._page.scripts[0]
     assert "welcome-plugin-root" in js
     assert "NEW" in js
-    # 替换前锁一帧高度，避免容器塌陷把滚动位置带偏
-    assert "minHeight" in js
+    assert "minHeight" not in js
+    assert "innerHTML" in js
+
+
+
 
 
 def test_fallback_when_not_refreshable(monkeypatch):

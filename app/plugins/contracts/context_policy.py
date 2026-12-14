@@ -16,6 +16,8 @@ stage 语义（同一 cascade 三个入口共用）：
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Protocol, runtime_checkable
 
@@ -41,6 +43,51 @@ def needs_tool_projection(message: Dict[str, Any]) -> bool:
     return message.get("role") == "tool" and not message.get("_context_ingested")
 
 
+def prefix_digest(messages: list[dict], count: int) -> str:
+    """校验摘要覆盖的原文。忽略时间、头像、耗时等 UI 后补字段，编辑正文或工具调用必失效。"""
+    # 与落库和发送使用同一规范化规则，流式工具调用可能带有空签名、缩进 JSON 或字典参数。
+    from app.core.conversation.message_content import normalize_tool_call
+
+    digest = hashlib.sha256()
+    for i in range(count):
+        msg = messages[i]
+        calls = [normalize_tool_call(call) for call in msg.get("tool_calls") or ()]
+        fields = (
+            msg.get("role"),
+            msg.get("content") or "",
+            msg.get("_hook_event"),
+            calls,
+            msg.get("tool_call_id"),
+            (msg.get("name") or "tool") if msg.get("role") == "tool" else msg.get("name"),
+            msg.get("reasoning_content") or "",
+        )
+        # params 会被 chat 序列化器拼接到用户原文，按发送顺序校验。无附加参数的旧指纹仍有效。
+        params = msg.get("params")
+        if msg.get("role") == "user" and isinstance(params, dict) and params:
+            fields += (list(params.items()),)
+        digest.update(json.dumps(fields, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def checkpoint_matches(messages: list[dict], cache: dict) -> bool:
+    """摘要只适用于生成时的前缀，截断、编辑、分支或旧格式缓存均不可盲用。"""
+    count = cache.get("cutoff_index")
+    return (
+        isinstance(count, int)
+        and 0 < count <= len(messages)
+        and bool(cache.get("prefix_digest"))
+        and cache["prefix_digest"] == prefix_digest(messages, count)
+    )
+
+
+@dataclass(frozen=True)
+class SummaryRequest:
+    """纯投影仅提出摘要请求。由 worker 在投影之外使用本轮模型执行，禁止携带工具。"""
+
+    messages: list[dict[str, Any]]
+    max_tokens: int
+
+
 @dataclass(frozen=True)
 class TierOutcome:
     """tier.apply 的返回。
@@ -56,6 +103,9 @@ class TierOutcome:
     saved_tokens: int = 0
     note: str = ""
     applied: bool = True
+    # 可选的持久化检查点和一次性摘要请求，均随结果返回，不修改输入 view。
+    checkpoint: dict[str, Any] | None = None
+    summary_request: SummaryRequest | None = None
 
     @staticmethod
     def skip() -> "TierOutcome":
@@ -69,6 +119,8 @@ class BudgetResult:
 
     budget: int
     target_tokens: int
+    # 整个请求的有效窗口（含系统提示和工具）。未声明时沿用宿主的输出预留。
+    window_tokens: int | None = None
 
 
 @runtime_checkable

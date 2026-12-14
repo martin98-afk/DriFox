@@ -99,6 +99,7 @@ from app.core.modelmeta.model_capabilities import (
     get_model_capabilities,
     normalize_reasoning_effort,
     resolve_capabilities_for_model,
+    resolve_context_limit,
     resolve_model_capabilities,
 )
 from app.core.modelmeta.provider_profile import chat_fallback_candidate, resolve_capability_type
@@ -1332,6 +1333,12 @@ class OpenAIChatToolWindow(ToolWindow):
         self._virtual_scroll_timer.setSingleShot(True)
         self._virtual_scroll_timer.setInterval(500)  # 滚动停止 500ms 后再回收，避免连续滚动反复重建
         self._virtual_scroll_timer.timeout.connect(self._recycle_out_of_view_batches)
+        self._chat_page_hidden = False
+        self._reshow_token = None
+        self._hidden_release_timer = QTimer(self)
+        self._hidden_release_timer.setSingleShot(True)
+        self._hidden_release_timer.setInterval(500)
+        self._hidden_release_timer.timeout.connect(self._release_hidden_batches)
         self._suspend_auto_scroll = False
         # 后台任务池：应用级共享（上下文快照 / AI 审核等）。不再每窗口自建——窗口私有池
         # 在关页时会双重等待（closeEvent waitForDone + 池析构等任务跑完）。
@@ -2604,20 +2611,20 @@ class OpenAIChatToolWindow(ToolWindow):
     def hideEvent(self, event):
         super().hideEvent(event)
         if getattr(self, "_session_initialized", False) and not getattr(self, "_is_destroyed", False):
-            # 标签页不可见：把已渲染页面归还复用池。共享宿主的 RSS 高水位
-            # 不随页面销毁回落（实测 6 页 131.4 MiB，摘掉一半只降 8 MiB），
-            # 只有进程退出才真正归还；页面全部离场后宿主空闲退出。
-            # 数据保留在 _message_batch，切回由 _recycle_out_of_view_batches 重建。
-            QTimer.singleShot(0, lambda: self._safe_timer_call(self._release_hidden_batches))
+            # 快速切换保留原卡片，持续隐藏才释放页面。切回会取消本次回收及其重试。
+            self._chat_page_hidden = True
+            self._reshow_token = None
+            self._virtual_scroll_timer.stop()
+            self._scroll_sync_timer.stop()
+            self._hidden_release_timer.start()
 
     def _release_hidden_batches(self):
         """隐藏窗口时卸载可卸载批次（保数据），让 Servo 宿主空闲退出。"""
-        if self.isVisible():
+        if self.isVisible() or self.__dict__.get("_is_destroyed", False):
             return
         if self._is_virtual_recycling or self._is_loading_history_batches or self._is_jump_in_flight():
-            self._schedule_hidden_release_retry()
+            self._hidden_release_timer.start()
             return
-        self._hidden_release_retry_pending = False
         if self._batch_cards:
             self._is_virtual_recycling = True
             try:
@@ -2638,19 +2645,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
             if remaining:
                 self._hidden_release_attempt = getattr(self, "_hidden_release_attempt", 0) + 1
-                self._schedule_hidden_release_retry()
-
-    def _schedule_hidden_release_retry(self) -> None:
-        """在隐藏窗口的加载/跳转状态结束后补做一次离屏回收。"""
-        if getattr(self, "_hidden_release_retry_pending", False):
-            return
-        self._hidden_release_retry_pending = True
-
-        def retry() -> None:
-            self._hidden_release_retry_pending = False
-            self._safe_timer_call(self._release_hidden_batches)
-
-        QTimer.singleShot(500, retry)
+                self._hidden_release_timer.start()
 
     @staticmethod
     def _release_idle_pool_if_all_hidden():
@@ -2674,13 +2669,22 @@ class OpenAIChatToolWindow(ToolWindow):
         # 已构建的窗口此方法为空操作，不影响现有首次初始化流程。
         self._maybe_build_deferred_content()
         if getattr(self, "_session_initialized", False):
+            self._chat_page_hidden = False
             self._hidden_release_attempt = 0
+            self._hidden_release_timer.stop()
             super().showEvent(event)
             self._connect_opacity_signal()
-            # 切回标签页：先按视口重建隐藏时卸载的批次，再校准滚动位置
-            QTimer.singleShot(0, lambda: self._safe_timer_call(self._recycle_out_of_view_batches))
-            # 切回标签页补置底（延迟一拍：Qt 在切回瞬间尚未重算滚动条上界）
-            QTimer.singleShot(0, lambda: self._safe_timer_call(self._calibrate_scroll_on_reshow))
+            # Qt 切回时尚未重算滚动条。把重建和校准串在同一拍，A→B→A 只执行最新一次。
+            token = self._reshow_token = object()
+
+            def restore_visible_page():
+                if self._reshow_token is not token or not self.isVisible() or not self._is_tab_active():
+                    return
+                self._reshow_token = None
+                self._recycle_out_of_view_batches()
+                self._calibrate_scroll_on_reshow()
+
+            QTimer.singleShot(0, lambda: self._safe_timer_call(restore_visible_page))
             return
         self._session_initialized = True
         # 标记正在初始化，防止窗口在初始化完成前被关闭导致竞态条件
@@ -7786,20 +7790,22 @@ class OpenAIChatToolWindow(ToolWindow):
             self._model_selector_card.close()
         self._show_provider_add_card()
 
-    def _on_configure_providers_from_card(self):
-        """从模型选择卡片点击「配置」按钮 - 直接打开当前服务商配置卡片
+    def _on_configure_providers_from_card(self, display_name: str = ""):
+        """从模型选择卡片点供应商编辑入口 - 打开该服务商配置卡片
 
-        优先：若已有当前选中的服务商，直接进入其编辑卡片（一跳到位）。
-        回退：未选中服务商时走原路径（打开设置卡片并展开服务商列表）。
+        display_name 是网页分组行的供应商显示名；映射不到时回退到当前选中的
+        服务商（一跳到位），再回退到设置卡片并展开服务商列表。
         """
         # 隐藏模型选择浮层
         if self._model_selector_visible():
             self._model_selector_card.close()
 
-        # 当前选中的服务商
-        current_provider = getattr(self, "_current_provider_name", "")
+        config_id = ""
+        if display_name:
+            config_id = getattr(self, "_display_to_config_id", {}).get(display_name, "")
+        current_provider = config_id or getattr(self, "_current_provider_name", "")
         if current_provider and current_provider in self._valid_configs:
-            # 直接打开当前服务商配置卡片（一跳到位）
+            # 直接打开该服务商配置卡片（一跳到位）
             self._show_provider_edit_card(current_provider, self._valid_configs[current_provider])
             return
 
@@ -9126,6 +9132,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 模型覆盖数据可能回补思考字段，以 models.dev 为准重新检查
         self._ensure_thinking_fields(config)
 
+        # 两个参数页都回传整表，先显示预算实际采用的值，避免改温度时把旧默认值写回声明。
+        config["最大Token"] = resolve_context_limit(config)
+
         # 移除连接信息、元数据字段和无关的额外字段
         for pop_key in [
             "备注",
@@ -9734,12 +9743,22 @@ class OpenAIChatToolWindow(ToolWindow):
         if enabled == self._resize_preview_active:
             return
 
-        self._resize_preview_active = enabled
+        # 用户要求 resize 全程内容实时可见，不要把卡片 viewer 隐藏成空白占位。
+        # 因此进入占位（True）直接降级为 no-op：不翻转 _resize_preview_active、
+        # 不向卡片下发 hide。该标志恒为 False 后，新卡入列处
+        # `if self._resize_preview_active and ...` 守卫也自然不会再隐藏新卡。
+        # 宽度同步与高度收敛由 _resize_debounce_timer / _resize_complete_timer
+        # 独立驱动，不依赖占位是否真正进入。False（退出）路径保持原样：正常情况
+        # 下标志恒 False 已在上方短路；仅当标志曾被异常置位时才遍历复位，兜底回收。
+        if enabled:
+            return
+
+        self._resize_preview_active = False
         for i in range(self.chat_layout.count()):
             item = self.chat_layout.itemAt(i)
             if not (item and item.widget() and isinstance(item.widget(), MessageCard)):
                 continue
-            item.widget().set_resize_preview_mode(enabled)
+            item.widget().set_resize_preview_mode(False)
 
     def _do_debounced_resize(self):
         """防抖执行卡片宽度同步 — resize 期间仅同步可见卡片。
@@ -10275,6 +10294,8 @@ class OpenAIChatToolWindow(ToolWindow):
         供同拍内嵌套调用（`_restore_placeholders_in_viewport`）复用，拍结束
         即置 None——拍外消费方（timer 路径、回收链）一律走实时遍历兜底。
         """
+        if self.__dict__.get("_chat_page_hidden"):
+            return
         self._expand_history_at_viewport()
         landing = self.__dict__.pop("_thumb_release_position", None)
         if landing is not None and landing[0] is self._message_batch:
@@ -10354,6 +10375,21 @@ class OpenAIChatToolWindow(ToolWindow):
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _sync_context_declaration(existing: dict, model_fields: dict) -> None:
+        """同步参数页的上下文长度和已有的高优先级声明，未声明的模型保持自动。"""
+        # 网页回传数字字符串，底部卡片回传整数及隐藏的旧「上下文长度」。
+        value = model_fields.get("最大Token", model_fields.get("上下文长度"))
+        try:
+            limit = int(value)
+        except (TypeError, ValueError):
+            return
+        if limit <= 0:
+            return
+        existing["最大Token"] = existing["上下文长度"] = limit
+        if existing.get("声明_上下文长度") not in (None, ""):
+            existing["声明_上下文长度"] = limit
+
     def _on_config_applied(self, new_config: dict):
         if getattr(self, "_is_destroyed", False):
             return
@@ -10397,6 +10433,9 @@ class OpenAIChatToolWindow(ToolWindow):
             override_key = f"{provider_name}||{current_model_name}"
             existing = model_overrides.get(override_key, {}).copy()
             existing.update(model_fields)
+            # 写在 update 之后：底部卡片会把 hide_in_card 的 声明_上下文长度 原样回传，
+            # 放在 update 之前会被旧声明值盖回去。
+            self._sync_context_declaration(existing, model_fields)
             model_overrides[override_key] = existing
             self.cfg.set(self.cfg.llm_model_overrides, model_overrides, save=True)
             logger.debug(
@@ -12636,9 +12675,18 @@ class OpenAIChatToolWindow(ToolWindow):
                 if settled:
                     continue
                 pending_cards += 1
+                viewer = getattr(widget, "viewer", None)
+                # JS 就绪只代表骨架可用。首份正文高度提交前，40px 起步值和
+                # 回收时钉住的占位都可能连续多帧静止，不能据此提前撤罩。
                 if getattr(widget, "role", None) != "user" and (
                     not getattr(widget, "_lazy_rendered", False)
-                    or not getattr(getattr(widget, "viewer", None), "_is_js_ready", True)
+                    or not getattr(viewer, "_is_js_ready", True)
+                    or getattr(widget, "_layout_height_pinned", False)
+                    or (
+                        getattr(widget, "_viewer_async_height", False)
+                        and getattr(widget, "_last_applied_viewer_height", 40) == 40
+                        and getattr(viewer, "_last_reported_target", None) != 40
+                    )
                 ):
                     unrendered_cards += 1
         except (AttributeError, RuntimeError, TypeError):
@@ -13647,15 +13695,14 @@ class OpenAIChatToolWindow(ToolWindow):
                 anchor_layout_index=anchor,
             )
             restored += 1
-            # [MEM] 重建路径对账式补记：本步的卡分两类——经懒队列的已在
-            # _process_next_lazy_batch 计过、同步建卡的完全漏记，无法按卡数
-            # 区分（两者 _lazy_rendered 均为 True）。改用对账：按 _batch_cards
-            # 实况重算并同步，差值只含漏记量，幂等不重复。
+        if restored:
+            # 懒队列和同步建卡混合时按实况对账，每轮只遍历一次全表。
             self._recount_rendered_cards()
         return restored
 
     def _restore_pending_placeholder_batches(self, pending_restore: list[tuple[int, int]]) -> None:
         """恢复待重建批次，批次顺序仍按会话中的正序处理。"""
+        restored = False
         for batch_idx, anchor in pending_restore:
             if batch_idx >= len(self._message_batch) or not self._message_batch[batch_idx]:
                 continue
@@ -13664,7 +13711,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 batch_offset=batch_idx,
                 anchor_layout_index=anchor,
             )
-            # 同步重算可避免懒队列和同步建卡路径的重复或漏记，按当前卡片实况幂等校准。
+            restored = True
+        if restored:
             self._recount_rendered_cards()
 
     def _layout_index_for_batch(self, batch_index: int) -> int:
@@ -13704,7 +13752,7 @@ class OpenAIChatToolWindow(ToolWindow):
         ``[len-12, len]``，会让保留区间覆盖整张表 —— 回收范围恒为空、配额淘汰
         也永远找不到候选（20 批以内的会话尤其明显：全表都被判为「附近」）。
         """
-        if self._is_virtual_recycling or len(self._batch_cards) == 0:
+        if self.__dict__.get("_chat_page_hidden") or self._is_virtual_recycling or not self._batch_cards:
             return
         # 🐛 跳转/历史加载期间禁止回收：`_load_history_to_index` 会把目标批次
         # prepend 到布局顶部，而此刻视口往往仍在消息列表底部 —— 新批次连同
@@ -14436,7 +14484,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if self._current_assistant_card is not None and self._current_assistant_card in cards:
             return True
         for card in cards:
-            if getattr(card, "_is_welcome", False):
+            if getattr(card, "_is_welcome", False) or getattr(card, "_streaming", False) is True:
                 return True
         return False
 
@@ -15130,8 +15178,7 @@ class OpenAIChatToolWindow(ToolWindow):
             # 前置恢复：保留的是切走时的完整历史，它恒早于切走期间新产生的
             # 布局项（如插话消费新开的回复卡）。直接 addWidget 会把历史追加到
             # 这些新卡之后，消息顺序错乱（流式卡跑到对应问题卡之上）。
-            self.chat_layout.insertWidget(i, w)
-            w.show()
+            add_message_to_layout(w, self.chat_layout, insert_index=i)
         _batch_cards, _message_batch, prefix, node_cache = kept["snap"]
         self._batch_cards = _batch_cards
         self._message_batch = _message_batch
@@ -16126,10 +16173,7 @@ class OpenAIChatToolWindow(ToolWindow):
                                 f"={owner} 与本批不符，跳过重插（防串到别的问题下）"
                             )
                             continue
-                        if role == "user":
-                            self.chat_layout.insertWidget(insert_index, card, 0, Qt.AlignRight)
-                        else:
-                            self.chat_layout.insertWidget(insert_index, card)
+                        add_message_to_layout(card, self.chat_layout, insert_index=insert_index)
                         insert_index += 1
                 continue
 
@@ -16160,10 +16204,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 if insert_index is not None:
                     for card in existing_cards:
                         self.chat_layout.removeWidget(card)
-                        if expected_role == "user":
-                            self.chat_layout.insertWidget(insert_index, card, 0, Qt.AlignRight)
-                        else:
-                            self.chat_layout.insertWidget(insert_index, card)
+                        add_message_to_layout(card, self.chat_layout, insert_index=insert_index)
                         insert_index += 1
                 continue
 
@@ -16774,19 +16815,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 self._set_welcome_layout(True)
             elif self._welcome_layout_active:
                 self._hide_welcome_cards()
-        if insert_index is None:
-            add_message_to_layout(widget, self.chat_layout, is_widget_alive)
-        else:
-            if is_widget_alive(widget):
-                if widget.parentWidget() is not self.chat_container:
-                    widget.setParent(self.chat_container)
-                if isinstance(widget, MessageCard) and widget.role == "user":
-                    self.chat_layout.insertWidget(insert_index, widget, 0, Qt.AlignRight)
-                elif isinstance(widget, MessageCard):
-                    self.chat_layout.insertWidget(insert_index, widget, 0, Qt.AlignLeft)
-                else:
-                    self.chat_layout.insertWidget(insert_index, widget)
-                widget.show()
+        add_message_to_layout(widget, self.chat_layout, is_widget_alive, insert_index=insert_index)
         if isinstance(widget, MessageCard):
             try:
                 widget.heightChanged.disconnect(self._on_message_card_height_changed)
@@ -16808,8 +16837,6 @@ class OpenAIChatToolWindow(ToolWindow):
             # 被 chat_container 撑大后返回旧大值（与 _sync_visible_cards_on_scroll 一致）。
             self._sync_single_card_width(widget)
 
-        # 🔧 内存修复：添加新卡片后触发虚拟滚动回收，
-        # 否则离屏的旧 MessageCard（含 QWebEngineView）仅在手动滚动时才被回收，
         # 🔧 内存修复：添加新卡片后触发虚拟滚动回收，
         # 否则离屏的旧 MessageCard（含 QWebEngineView）仅在手动滚动时才被回收，
         # 长时间主动聊天会导致大量卡片堆积在布局中，WebEngine 内存持续增长
@@ -27627,6 +27654,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "_scroll_bottom_timer",
             "_bottom_anchor_timer",
             "_virtual_scroll_timer",
+            "_hidden_release_timer",
             "_quota_recheck_timer",
             "_resize_debounce_timer",
             "_resize_complete_timer",

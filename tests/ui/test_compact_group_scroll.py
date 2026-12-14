@@ -338,3 +338,167 @@ def test_latest_servo_height_wins_before_qt_batch_flush(ui_app, qtbot):
         assert (viewer.height(), card.height()) == initial
     finally:
         batch.end()
+
+
+@pytest.mark.ui
+def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, compact_output_plugin):
+    """长回复折叠执行过程后，追问末行与页脚之间不应残留展开高度。"""
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    settings = compact_output_plugin.get_settings_cards()[0].widget_class()
+    qtbot.addWidget(settings)
+    settings._choices["focus-summary"].click()
+    tm, mw = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    tm.set_workbench_visible(False, animate=False)
+    tm.resize(1120, 800)
+    _reset_to_empty_session(mw)
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    card.append_text("当前结果说明。\n\n" * 80 + "下一步：给一份真实数据和要说的结论。", output_phase="final")
+    card.append_text("这是一条执行步骤。\n\n" * 98, output_phase="process")
+    card.append_text(
+        "\n\n<ask>能改成算 P99 吗？</ask>\n<ask>哪两种载体最划算？</ask>\n<ask>WebGL 能做什么效果？</ask>",
+        output_phase="final",
+    )
+    card.finish_streaming()
+    view = card.viewer
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    js = view._run_js_sync
+    qtbot.waitUntil(
+        lambda: bool(view._is_js_ready and js("document.querySelectorAll('.ask-suggest .context-tag').length === 3")),
+        timeout=12000,
+    )
+
+    def check_tail():
+        assert bar.maximum() > 0
+        bar.setValue(bar.maximum())
+        assert view._band_pending is None and view._image_y == view._paint_y > 0
+        dims = js("""(() => {
+            const tail = document.querySelector('.ask-suggest .context-tag:last-child');
+            const btn = document.querySelector('.dfx-group-button');
+            return [btn.getAttribute('aria-expanded'), document.body.offsetHeight,
+                    document.body.getBoundingClientRect().top, tail.getBoundingClientRect().bottom,
+                    document.querySelector('.dfx-group-body').offsetHeight, document.body.scrollTop];
+        })()""")
+        assert dims and dims[0] == "false" and dims[4:] == [0, 0], dims
+        assert abs(dims[1] + 2 - view.height()) <= 2
+        assert abs(dims[2] + view._image_y) <= 1
+        assert 0 < dims[3] <= view._image.height() / view.devicePixelRatioF() + 1
+        # 页面坐标需加上实际绘制的分段起点，再映射到卡片，才能与 Qt 页脚比较。
+        bottom = view.mapTo(card, QPoint()).y() + view._image_y + dims[3]
+        footer = card._footer_bar.mapTo(card, QPoint()).y()
+        assert 0 <= footer - bottom < 32, (footer, bottom, dims, view._image_y)
+        assert abs(card.height() - card.sizeHint().height()) <= 2
+        assert not card._layout_height_pinned
+
+    qtbot.waitUntil(check_tail)
+    # 模拟绝对定位的隐藏内容。它只增加滚动溢出，不应撑高整卡或让正文滚动。
+    js("""
+        const overflow = document.createElement('div');
+        overflow.style.cssText = 'position:absolute;top:100%;height:710px;width:5px;visibility:hidden';
+        document.body.appendChild(overflow);
+        document.body.scrollTop = 710;
+        reportHeight();
+    """)
+    qtbot.wait(250)
+    check_tail()
+    js("overflow.remove();reportHeight()")
+
+    for width in (825, 1340):
+        closed = view.height()
+        js("document.querySelector('.dfx-group-button').click()")
+        qtbot.waitUntil(lambda: view.height() > closed + 1000 and bool(js("!foldFrames.size && !groupReportFrame")))
+        tm.resize(width, 800)
+        qtbot.waitUntil(lambda: not view._resize_locked and js("innerWidth") == view.width())
+        js("document.querySelector('.dfx-group-button').click()")
+        qtbot.waitUntil(check_tail)
+
+    # 切换绘制带的 JS 已投递，合成帧还未到达时隐藏页面，回来仍停留在原来的开头。
+    mw._mark_user_scroll_input()
+    bar.setValue(bar.minimum())
+    qtbot.waitUntil(lambda: view._image_y == 0 and view._band_pending is None)
+    bar.setValue(bar.maximum())
+    view._sync_visible_band()
+    assert view._band_pending is not None
+    view.hide()
+    view._freeze_page_if_hidden()
+    bar.setValue(bar.minimum())
+    view.show()
+    qtbot.waitUntil(lambda: bool(js("innerWidth > 1 && !window._dfxBandMarker")))
+    assert view._image_y == view._paint_y == 0
+    assert js("document.body.getBoundingClientRect().top === 0")
+    qtbot.waitUntil(check_tail)
+
+    # 直接检查 Qt 实际画出的最后一条追问，防止坐标正确却仍显示旧图或空白。
+    def tail_painted():
+        from PyQt5.QtCore import QRect
+
+        strip = view.grab(QRect(0, view.height() - 36, min(240, view.width()), 34)).toImage()
+        assert not strip.isNull()
+        bg = strip.pixelColor(0, 0).lightness()
+        assert any(
+            abs(strip.pixelColor(x, y).lightness() - bg) > 30
+            for y in range(0, strip.height(), 2)
+            for x in range(0, strip.width(), 2)
+        )
+
+    qtbot.waitUntil(tail_painted)
+
+
+@pytest.mark.ui
+def test_long_reply_keeps_alignment_and_tail_after_tab_release(ui_app, qtbot):
+    """短暂切页保留卡片，持续隐藏回收后仍按角色对齐并落在长回复末尾。"""
+    from PyQt5.QtWidgets import QWidget
+
+    from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_history
+
+    tm, mw = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(mw)
+    messages = [
+        {"role": "user", "content": "查看长回复"},
+        {"role": "assistant", "content": "## 回归测试\n\n" + "切换后保留的正文。\n\n" * 100 + "**最后一行**"},
+    ]
+    mw._switch_to_session_by_id(_seed_history(mw, messages, "tab-tail"))
+    stack = tm._content_area
+    assert stack.currentWidget() is mw
+    other = QWidget()
+    stack.addWidget(other)
+    bar = mw.chat_scroll_area.verticalScrollBar()
+
+    def ready():
+        assert len(mw._batch_cards) == 2 and all(mw._batch_cards)
+        question, reply = [batch[0] for batch in mw._batch_cards]
+        assert question.isVisible() and reply.isVisible() and reply.is_layout_height_settled()
+        assert question.role == "user" and reply.role == "assistant"
+        layout = mw.chat_layout
+        assert 0 <= layout.indexOf(question) < layout.indexOf(reply)
+        assert question.geometry().right() == layout.contentsRect().right()
+        assert reply.geometry().left() == layout.contentsRect().left()
+        assert 0 < bar.maximum() <= bar.value() + 2
+        view = reply.viewer
+        assert view._is_js_ready and view._image_y > 0 and view._band_pending is None
+        tail = view._run_js_sync("document.querySelector('#content-placeholder strong')?.getBoundingClientRect().bottom")
+        assert tail and abs(view.height() - view._image_y - tail) < 32
+        assert not reply._layout_height_pinned
+
+    try:
+        qtbot.waitUntil(ready, timeout=10000)
+        original = mw._batch_cards[1][0]
+        for _ in range(3):
+            stack.setCurrentWidget(other)
+            stack.setCurrentWidget(mw)
+        qtbot.waitUntil(ready)
+        assert mw._batch_cards[1][0] is original
+        stack.setCurrentWidget(other)
+        qtbot.waitUntil(lambda: not any(mw._batch_cards))
+        assert set(mw._batch_placeholders) == {0, 1}
+        stack.setCurrentWidget(mw)
+        qtbot.waitUntil(ready, timeout=10000)
+        assert mw._batch_cards[1][0] is not original
+    finally:
+        stack.setCurrentWidget(mw)
+        stack.removeWidget(other)
+        other.deleteLater()
+        _reset_to_empty_session(mw)

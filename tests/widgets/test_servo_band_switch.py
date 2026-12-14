@@ -10,6 +10,8 @@
 _paint_y 与页面位置错开 —— 真机表现为滚到底/折叠展开后下方一整片空白。
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.widgets.card_viewers import CodeWebViewer
@@ -57,20 +59,20 @@ def test_full_frame_with_marker_confirms_switch(qapp):
     assert view._band_marker_seen is True
     assert view._band_pending == _MARKER
     assert view._paint_y == 0
+
+
 def test_empty_document_window_does_not_shrink_card(qapp):
     """容器清空→重建窗口：h=11 且 dom_text_len=0，不能把长卡缩成 40。"""
     view = _viewer_stub(
-        _markdown_text="正文" * 400,
-        _dom_text_len=0,
+        _page=SimpleNamespace(_dom_text_len=0),
         _document_height=2400,
         _frames_paused=False,
         _height_report_pending=True,
         _finish_t0=0.0,
     )
+    view._markdown_text = "正文" * 400
     view._on_height_reported(11)
     assert view._document_height == 2400
-
-
 
 
 def test_band_guard_timeout_drops_pending_without_touching_height(qapp):
@@ -80,4 +82,38 @@ def test_band_guard_timeout_drops_pending_without_touching_height(qapp):
     assert view._band_pending is None
     assert view._band_marker_seen is False
     assert view._band_retries == 1
+    assert view._paint_y == 0
+
+
+def test_clean_frame_timeout_restores_last_committed_offset(qapp):
+    from PyQt5.QtCore import QTimer
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.setInterval(400)
+    scripts = []
+    view = _viewer_stub(
+        _paint_y=600,
+        _image_y=600,
+        _zoom=1.5,
+        _band_guard_timer=timer,
+        runJavaScript=scripts.append,
+    )
+    view._present_frame(_MARKER + b"\x00" * 64, 8, 9, first=0, end=9, generation=0)
+    assert timer.isActive()
+    view._on_band_guard_timeout_impl()
+    assert not timer.isActive()
+    assert view._band_target == view._paint_y == view._image_y == 600
+    assert view._band_pending is None
+    assert view._image_generation is None
+    assert "--dfx-page-top" in scripts[-1] and "-400.0px" in scripts[-1]
+
+
+@pytest.mark.parametrize(("first", "end"), [(0, 0), (1, 8)])
+def test_partial_frame_cannot_confirm_marker_removal(qapp, first, end):
+    sent = []
+    view = _viewer_stub(_band_marker_seen=True, _send=sent.append)
+    view._present_frame(_MARKER + b"\x00" * 252, 8, 8, first=first, end=end, generation=0)
+    assert sent == ["presented"]
+    assert view._band_pending == _MARKER
     assert view._paint_y == 0

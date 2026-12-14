@@ -166,6 +166,8 @@ cfg = caps.legacy("get_provider_config", "model.config")(
   别处；需要完整配置走 `model.config`。
 - **`supports_vision` 走「声明\_支持图像」优先**。第三方网关的额度与能力跟官方
   API 各自成立，用户在模型参数卡的显式声明不被 models.dev 推断值反向覆盖。
+- **模型参数按服务商名和模型名保存**。上下文长度和最大输出分别控制上下文窗口和单次生成上限。
+  参数页显示当前预算采用的上下文长度。模型已有上下文长度声明时，编辑该值会同步更新声明。
 - **未知服务商返回空列表**，不静默串到别的服务商。
 - **tool surface 也可用**：`provider.list` / `model.enumerate` 在 ui 与 tool
   双 surface 注册，工具里挑模型（如图片转发给视觉模型）不需要改 manifest surface。

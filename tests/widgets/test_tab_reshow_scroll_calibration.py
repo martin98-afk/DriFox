@@ -121,6 +121,7 @@ def test_show_event_schedules_calibration_on_reshow(monkeypatch):
     """已初始化窗口的 showEvent 分支必须排入一次校准回调"""
     win = _make_win()
     win._session_initialized = True
+    win._hidden_release_timer = MagicMock()
     win._connect_opacity_signal = MagicMock()
     win._maybe_build_deferred_content = MagicMock()
     win._safe_timer_call = MagicMock()
@@ -143,3 +144,39 @@ def test_show_event_schedules_calibration_on_reshow(monkeypatch):
     assert len(scheduled) == 1, "切回标签页必须排入恰好一次校准"
     scheduled[0]()  # 执行排入的回调 → 转交 _safe_timer_call
     win._safe_timer_call.assert_called_once()
+
+
+def test_only_latest_visible_reshow_rebuilds_and_calibrates(monkeypatch):
+    """快速切走再切回时，仅最后一次激活能移动滚动条。"""
+    scheduled = []
+    actions = []
+    win = _make_win(
+        _session_initialized=True,
+        _hidden_release_timer=MagicMock(),
+        _virtual_scroll_timer=MagicMock(),
+        _scroll_sync_timer=MagicMock(),
+        _maybe_build_deferred_content=MagicMock(),
+        _connect_opacity_signal=MagicMock(),
+        _safe_timer_call=lambda fn: fn(),
+        _recycle_out_of_view_batches=lambda: actions.append("restore"),
+        _calibrate_scroll_on_reshow=lambda: actions.append("calibrate"),
+        isVisible=lambda: True,
+        _is_tab_active=lambda: True,
+    )
+    for name in ("showEvent", "hideEvent"):
+        monkeypatch.setattr(OpenAIChatToolWindow.__mro__[1], name, lambda self, e: None)
+    monkeypatch.setattr("app.main_widget.QTimer.singleShot", lambda ms, cb: scheduled.append(cb))
+    win.showEvent(None)
+    win.hideEvent(None)
+    win._hidden_release_timer.start.assert_called_once()
+    win._virtual_scroll_timer.stop.assert_called_once()
+    win._scroll_sync_timer.stop.assert_called_once()
+    win.showEvent(None)
+    scheduled[0]()
+    assert not actions
+    scheduled[1]()
+    assert actions == ["restore", "calibrate"]
+    win.showEvent(None)
+    win._is_tab_active = lambda: False
+    scheduled[2]()
+    assert actions == ["restore", "calibrate"]

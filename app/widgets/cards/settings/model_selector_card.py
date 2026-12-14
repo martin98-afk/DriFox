@@ -174,9 +174,10 @@ class _PickerBridge(QObject):
         if self is card._bridge and revision == card._revision and 0 <= index < len(card._choices):
             card.modelSelected.emit(*card._choices[index])
 
-    @pyqtSlot()
-    def edit(self):
-        self.card.editRequested.emit()
+    @pyqtSlot(str)
+    def edit(self, provider):
+        if self is self.card._bridge:
+            self.card.editRequested.emit(str(provider))
 
     @pyqtSlot()
     def create(self):
@@ -209,7 +210,7 @@ class _PickerBridge(QObject):
 
 class ModelSelectorCardContent(QWidget):
     modelSelected = pyqtSignal(str, str)
-    editRequested = pyqtSignal()
+    editRequested = pyqtSignal(str)
     addRequested = pyqtSignal()
     paramsRequested = pyqtSignal()
     paramsApplied = pyqtSignal(dict)
@@ -271,8 +272,15 @@ class ModelSelectorCardContent(QWidget):
         super().showEvent(event)
         self._idle.stop()
         if self._view is None:
+            # 视口必须先定格再排版：Servo 首帧按控件默认 100×30 排版时，
+            # 网页会命中 @media(max-height:150px)，header/footer 被压矮，
+            # 上报高度比真实值少 22px，之后 reflow 又要改一次。
+            host = self.parentWidget()
+            if host is not None and host.width() > 2 and host.height() > 2:
+                self.resize(host.width() - 2, max(host.height() - 2, 160))
             view = self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
             self._layout.addWidget(view)
+            view.resize(self.size())
             channel = QWebChannel(view)
             self._bridge = _PickerBridge(self, channel)
             channel.registerObject("picker", self._bridge)
@@ -284,7 +292,9 @@ class ModelSelectorCardContent(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        self._idle.start(30000)
+        # 保活 5 分钟：Servo 进程冷启动到出首帧约 250ms，30s 就回收会让
+        # 用户每次点开模型选择都重走一遍「点了没内容」。空闲期仍会按时释放。
+        self._idle.start(300000)
 
     def reflow(self):
         """让网页按当前视口重算一次布局（浮层显示后补报高度用）。"""
@@ -396,8 +406,12 @@ class ModelSelectorPopup(QWidget):
         self._height_timer = QTimer(self)
         self._height_timer.setSingleShot(True)
         self._height_timer.timeout.connect(self._apply_height)
+        # 内容高度变化（首次排版才有真值 / 换宽窄档）时用它平滑长高
+        self._full_anim = QVariantAnimation(self)
+        self._full_anim.valueChanged.connect(self._on_full_height)
         self._reveal_progress = 0.0
         self._full_height = 0
+        self._pending_full = False
         self._geo_x = 0
         self._geo_bottom = 0
         self._dismissing = False
@@ -443,8 +457,14 @@ class ModelSelectorPopup(QWidget):
         if height == self._content_height:
             return
         self._content_height = height
+        if self._reveal.state() == QVariantAnimation.Running and self._reveal_progress < 0.999:
+            # 展开动画正在跑：此时改全高会让窗口高度 = 1+(full-1)*进度 中途回缩，
+            # 观感是「弹到一半又缩回去」。先记账，动画收尾再应用。
+            self._pending_full = True
+            return
         if self.isVisible():
             self._sync_geometry()
+        self._pending_full = False
 
     def show_at(self, anchor=None):
         """锚定到按钮并展开。关闭动画中途再来一次会从当前进度续回全开。"""
@@ -482,12 +502,43 @@ class ModelSelectorPopup(QWidget):
         self.setFixedWidth(width)
         self._geo_x = x
         self._geo_bottom = y + height
-        self._full_height = height
+        # 内容高度会随网页排版结果变化（首次打开要等 Servo 进程起完才有真值，
+        # 换宽窄档也会变）。直接赋值会让顶边一帧跳 80~90px；这里给它一条短
+        # 过渡，卡片是「长高」而不是「闪一下」。
+        if (
+            self._full_height <= 0
+            or not self.isVisible()
+            or self._dismissing
+            or self._reveal_progress <= 0.01
+        ):
+            self._full_anim.stop()
+            self._full_height = height
+        elif abs(height - self._full_height) >= 2:
+            if not retarget(
+                self._full_anim,
+                self._full_height,
+                height,
+                duration=Animations.SLOW_MS,
+                curve=Animations.EASE_ENTER,
+                epsilon=1.0,
+            ):
+                self._full_height = height
+        else:
+            self._full_height = height
+        self._apply_reveal()
+
+    def _on_full_height(self, value):
+        self._full_height = float(value)
         self._apply_reveal()
 
     def _on_reveal(self, value):
+        was = self._reveal_progress
         self._reveal_progress = max(0.0, min(1.0, float(value)))
         self._apply_reveal()
+        if was < 1.0 <= self._reveal_progress and self._pending_full:
+            self._pending_full = False
+            if self.isVisible():
+                self._sync_geometry()
 
     def _apply_reveal(self):
         """按进度摆窗口与 surface：底边钉死，窗口高度从 1px 长到全高。
@@ -497,10 +548,12 @@ class ModelSelectorPopup(QWidget):
         """
         if self._full_height <= 0:
             return
-        height = max(1, int(round(1 + (self._full_height - 1) * self._reveal_progress)))
-        self.setFixedHeight(height)
-        self.move(self._geo_x, self._geo_bottom - height)
-        self.surface.setGeometry(0, height - self._full_height, self.width(), self._full_height)
+        full = int(round(self._full_height))
+        height = max(1, int(round(1 + (full - 1) * self._reveal_progress)))
+        # 一次 setGeometry 同时改位置与高度：拆成 setFixedHeight + move 会走两次
+        # SetWindowPos，透明顶层窗每多一次都要重排合成。
+        self.setGeometry(self._geo_x, self._geo_bottom - height, self.width(), height)
+        self.surface.setGeometry(0, height - full, self.width(), full)
 
     def _animate_reveal(self, target):
         rising = target > self._reveal_progress
@@ -535,6 +588,7 @@ class ModelSelectorPopup(QWidget):
         """反向展开再关闭：点外部、Esc、切走 app 都走这里。"""
         if self._dismissing or not self.isVisible():
             return
+        self._full_anim.stop()
         self._dismissing = True
         self._animate_reveal(0.0)
 
