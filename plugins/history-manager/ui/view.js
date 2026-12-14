@@ -104,7 +104,7 @@ async function act(method, args = {}) {
     try {
         const result = await drifox.rpc(method, args);
         if (!result.ok) throw new Error('操作未生效，请刷新后重试');
-        if (method !== 'close') apply(await drifox.rpc('data'));
+        if (method !== 'close' && method !== 'select') apply(await drifox.rpc('data'));
     } catch (e) { report(e); }
 }
 

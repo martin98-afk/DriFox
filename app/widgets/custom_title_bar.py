@@ -1175,6 +1175,8 @@ class CustomTitleBar(TitleBarBase):
         self._is_mac: bool = sys.platform == "darwin"
         self.sidebar_pages = sidebar_pages
         self._minimal = bool(minimal)
+        self._sidebar_toggle_collapsed = False
+        self._sidebar_toggle_occluded = False
         super().__init__(parent)
         if sidebar_pages:
             self.top_row_drag = _TopRowDragFilter(self)
@@ -1406,6 +1408,43 @@ class CustomTitleBar(TitleBarBase):
         full_btn = getattr(self, "_wb_full_btn", None)
         if full_btn is not None:
             full_btn.setVisible(bool(expanded) and not self._minimal)
+
+    def set_sidebar_toggle_collapsed(self, collapsed: bool) -> None:
+        """同步侧栏开关语义，同时保留插件遮挡时的视觉隐藏状态。"""
+        collapsed = bool(collapsed)
+        if self._sidebar_toggle_collapsed == collapsed:
+            return
+        self._sidebar_toggle_collapsed = collapsed
+        self._apply_sidebar_toggle_state()
+
+    def set_sidebar_toggle_occluded(self, occluded: bool) -> None:
+        """卡片遮住 macOS 侧栏开关时隐藏图标并禁用点击。"""
+        occluded = bool(occluded)
+        if self._sidebar_toggle_occluded == occluded:
+            return
+        self._sidebar_toggle_occluded = occluded
+        self._apply_sidebar_toggle_state()
+
+    def _apply_sidebar_toggle_state(self) -> None:
+        """统一应用侧栏开关图标、提示、样式和遮挡状态。"""
+        button = self._sidebar_btn
+        occluded = self._sidebar_toggle_occluded
+        action = "展开侧边栏" if self._sidebar_toggle_collapsed else "收起侧边栏"
+        button.setIcon(QIcon() if occluded else get_icon("侧边栏"))
+        button.setEnabled(not occluded)
+        button.setToolTip("" if occluded else action)
+        button.setAccessibleName("" if occluded else action)
+
+        style = get_icon_button_style()
+        if self._is_mac and self.sidebar_pages:
+            style += f"QPushButton:focus {{ border: 1px solid {Colors.BORDER_ACCENT}; }}"
+        if occluded:
+            # disabled 按钮不会再响应 hover，但显式清掉底色，保证它完全让出卡片区域。
+            style += (
+                "QPushButton, QPushButton:hover, QPushButton:pressed, QPushButton:focus "
+                "{ background: transparent; border: none; }"
+            )
+        button.setStyleSheet(style)
 
     def set_workbench_fullscreen(self, full: bool) -> None:
         """切换撑满按钮形态：图标态（撑满）↔ 图标+文字态（退出全屏）"""
@@ -2277,11 +2316,7 @@ class CustomTitleBar(TitleBarBase):
         self._tab_container.setStyleSheet("")
         self._tab_container.update()
         icon_button_style = get_icon_button_style()
-        self._sidebar_btn.setStyleSheet(
-            icon_button_style + f"QPushButton:focus {{ border: 1px solid {Colors.BORDER_ACCENT}; }}"
-            if self._is_mac and self.sidebar_pages
-            else icon_button_style
-        )
+        self._apply_sidebar_toggle_state()
         self._workbench_btn.setStyleSheet(icon_button_style)
         self._wb_full_btn.setStyleSheet(
             icon_button_style

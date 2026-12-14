@@ -3014,8 +3014,8 @@ class TabPanel(QWidget):
         self._collapsed = collapsed
         self._update_toggle_button()
 
-    def _title_bar_toggle_btn(self):
-        """窗口标题栏上的侧栏折叠按钮（品牌区上移后 TabPanel 不再自持）
+    def _title_bar_toggle_bar(self):
+        """窗口标题栏（品牌区上移后 TabPanel 不再自持折叠按钮）
 
         返回 None 表示无窗口宿主（单测 / TabPanel 独立构造）或标题栏尚未
         创建，调用方静默跳过即可。
@@ -3026,7 +3026,7 @@ class TabPanel(QWidget):
             tm = TabManagerWindow.get_instance()
             if tm is None:
                 return None
-            return getattr(getattr(tm, "titleBar", None), "_sidebar_btn", None)
+            return getattr(tm, "titleBar", None)
         except Exception:
             return None
 
@@ -3038,15 +3038,20 @@ class TabPanel(QWidget):
                 所有路径）；False 时仅更新按钮图标与 tooltip（按钮点击
                 走宽度动画，UI 切换由动画跨阈值时驱动）。
         """
-        # 侧栏折叠按钮已上移到窗口标题栏（CustomTitleBar 左区），此处仅同步其
-        # tooltip 文案（图标由标题栏自身维护）；标题栏按钮缺失时静默跳过，
-        # 保证 TabPanel 在独立测试/无窗口宿主场景下不报错。
-        button = self._title_bar_toggle_btn()
-        if button is not None:
-            button.setIcon(get_icon("侧边栏"))
-            action = "展开侧边栏" if self._collapsed else "收起侧边栏"
-            button.setToolTip(action)
-            button.setAccessibleName(action)
+        # 侧栏折叠按钮已上移到窗口标题栏（CustomTitleBar 左区），统一由标题栏
+        # 同步图标与操作提示，并保留卡片遮挡状态；无窗口宿主时静默跳过。
+        title_bar = self._title_bar_toggle_bar()
+        if title_bar is not None:
+            sync_toggle = getattr(title_bar, "set_sidebar_toggle_collapsed", None)
+            if callable(sync_toggle):
+                sync_toggle(self._collapsed)
+            else:
+                button = getattr(title_bar, "_sidebar_btn", None)
+                if button is not None:
+                    button.setIcon(get_icon("侧边栏"))
+                    action = "展开侧边栏" if self._collapsed else "收起侧边栏"
+                    button.setToolTip(action)
+                    button.setAccessibleName(action)
 
         # switch_ui=False（按钮点击走宽度动画）时只更新按钮图标/tooltip，
         # 紧凑/展开 UI 由动画跨阈值时驱动，避免文字在窄条里被挤压。

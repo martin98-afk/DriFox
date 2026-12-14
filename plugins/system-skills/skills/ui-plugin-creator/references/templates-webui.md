@@ -230,6 +230,47 @@ list.scrollToIndex(50);
 2. **不要**给虚拟行加 `margin`、`border`（改用 `box-shadow: inset`）。
 3. 行内元素不要用百分比高度。
 
+## 4.1 keyed 列表刷新与图标稳定性
+
+`kit.list` 按 `key` 复用 DOM 行。数据刷新不要无条件抹掉每行缓存，否则展开/折叠或状态更新会重建整页图标并产生闪烁。对展示数据提供等价比较，只有行字段变化时才重绘：
+
+```javascript
+const list = kit.list(host, {
+    key: (row) => row.id,
+    equal: (a, b) => Boolean(a && b && a.title === b.title && a.enabled === b.enabled),
+    revision: () => themeRevision, // 仅主题真实变化时递增
+    render: renderRow,
+});
+```
+
+若筛选词变化影响高亮或截断，应更新可见 ``[data-fit]`` 节点的 query，或使用独立展示修订号。不要让 `revision` 在普通数据刷新时变化。头部、工具栏和页脚应复用节点。
+
+## 4.2 浮动卡、主题图标与宿主关闭状态
+
+浮动卡页面的关闭动作需发 `closed` 信号同步 `CardManager`：
+
+```python
+from PyQt5.QtCore import pyqtSignal
+
+class Page(WebUIPage):
+    closed = pyqtSignal()
+
+    def rpc_close(self):
+        self.closed.emit()
+        self.hide()
+        return {"ok": True}
+```
+
+Qt 菜单图标用 SDK 的 `get_icon(name)`，不要直接构造固定 `:/icons/...` 的 `QIcon`。主题切换验证覆盖页面、菜单、图标和滚动条。
+
+## 4.3 迁移既有插件
+
+迁移前记录注册入口、`closed` 信号、Service 门面、命令、侧栏/工作台元数据、宿主方法、事件订阅、线程任务和能力权限。迁移后保持外部名称与签名，数据操作使用 capability API；文件选择器、项目切换等原生动作仍由 Python RPC 承接。服务门面若向宿主暴露旧属性，继续返回新页面或兼容代理。
+
+逐页验证导入、RPC、冷加载、刷新、窗口切换、隐藏后恢复、深浅主题与卸载。高频输出、终端、逐帧内容和复杂原生操作不适合迁移。
+
+---
+
 ## 5. 性能红线
 
 | 规则 | 原因 |

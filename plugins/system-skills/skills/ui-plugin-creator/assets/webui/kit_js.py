@@ -536,7 +536,14 @@ kit.list = function (host, opts) {
                 node.style.height = '';
                 node.style.transform = '';
             }
-            if (o.render) o.render(node, items[index], index);
+            // 仅在数据或显式展示修订号变化时重绘，保持行内图标与焦点稳定。
+            const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
+            const equal = typeof o.equal === 'function' ? o.equal(node._item, items[index]) : node._item === items[index];
+            if (o.render && (node._item == null || !equal || node._renderRevision !== revision)) {
+                o.render(node, items[index], index);
+            }
+            node._item = items[index];
+            node._renderRevision = revision;
             ordered.push(node);
         }
         const parent = virtual ? viewport : host;

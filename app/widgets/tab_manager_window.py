@@ -7260,12 +7260,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         btn_rect = QRect(btn.mapToGlobal(QPoint(0, 0)), btn.size())
         should_hide = any(r.intersects(btn_rect) for r in self._front_card_rects())
+        sync_occlusion = getattr(tb, "set_sidebar_toggle_occluded", None)
+        if callable(sync_occlusion):
+            was_occluded = bool(getattr(tb, "_sidebar_toggle_occluded", False))
+            sync_occlusion(should_hide)
+            if was_occluded and not should_hide:
+                # 恢复时清理可能残留的焦点框。
+                btn.clearFocus()
+            return
+
+        # 兼容旧标题栏实例，主程序的 CustomTitleBar 使用上面的持久遮挡状态。
         if btn.isEnabled() == (not should_hide):
             return
         if should_hide:
             btn.setIcon(QIcon())
             btn.setEnabled(False)
-            # 禁用态仍会画按钮底：局部样式压成全透明，让位后彻底不可见
             btn.setStyleSheet("QPushButton { background: transparent; border: none; }")
             btn.setToolTip("")
         else:
@@ -7273,10 +7282,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
             btn.setIcon(get_icon("侧边栏"))
             btn.setEnabled(True)
-            # 按钮样式由 titleBar.refresh_style 统一注入 icon_button_style，
-            # 不能 setStyleSheet("")（会退回 QPushButton 默认皮肤，出现方框边框）。
             tb.refresh_style()
-            # 恢复时可能残留焦点框（QPushButton:focus 的 accent 描边），清掉
             btn.clearFocus()
             btn.setToolTip("收起侧边栏")
 
