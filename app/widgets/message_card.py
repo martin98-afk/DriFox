@@ -3187,9 +3187,8 @@ class MessageCard(SimpleCardWidget):
             self._stop_stream_height_track()
         self._height_anim.stop()
         self._target_viewer_height = min(h, self.viewer.body_max_height_cap())
-        # Servo 仍可能在后续布局周期通过普通 contentHeightChanged 通道回报
-        # 折叠前缓存的 scrollHeight。完成态卡片的内容不再增长，因此保留显式
-        # 开合终值，直到下一次明确开合或宽度重排重新测量。
+        # 限高查看页可能迟报开合前的 scrollHeight。整卡改按排版高度上报，
+        # 允许图片、图表等在折叠后立即撑开正文。
         self._group_height_authoritative_target = self._target_viewer_height
         # 只保护折叠动画结束后的短窗口。图片、字体和插件内容可能在稍后
         # 完成布局，长期拦截会让卡片永久保持旧高度。
@@ -3227,6 +3226,7 @@ class MessageCard(SimpleCardWidget):
         if (
             not self._streaming
             and authoritative_target is not None
+            and not getattr(self.viewer, "_full_card_height", False)
             and (
                 "_group_height_authoritative_until" not in self.__dict__
                 or time.monotonic() < authority_until
@@ -3541,7 +3541,11 @@ class MessageCard(SimpleCardWidget):
                 # [R4-A] cap 改用常量 STREAM_HEIGHT_TRACK_MAX_FACTOR（0.90）：原先硬编码
                 # 0.85 与基线 0.84 只差 0.01，自适应提速等于失效。
                 factor = min(STREAM_HEIGHT_TRACK_MAX_FACTOR, factor + STREAM_HEIGHT_TRACK_BOOST)
-            self._apply_viewer_height(int(current_height + diff * factor))
+            # 结束态的小比例补间取整后可能永远停在目标前 3～5px，计时器无法退出。
+            step = int(current_height + diff * factor) - current_height
+            if step == 0:
+                step = 1 if diff > 0 else -1
+            self._apply_viewer_height(current_height + step)
         except (RuntimeError, AttributeError):
             # viewer 已被虚拟滚动池化摘走（detach 置 None）/ 对象析构：
             # 停拍防泄漏。内容重挂后会自行上报高度，走常规路径校正。

@@ -7713,7 +7713,8 @@ class CodeWebViewer(ServoView):
                     }} catch (_e4) {{}}
                     var prefix = (explicitToggle === true || _groupHeightSync) ? 'pywebview_group_height:' : 'pywebview_height:';
                     if (_groupHeightSync && !foldFrames.size) _groupHeightSync = false;
-                    if (fullCard && _b.scrollTop) _b.scrollTop = 0;
+                    // 临时导出样式需要在 body 内分段截图，不能改写导出位置。
+                    if (fullCard && _b.scrollTop && !document.getElementById('dfx-export-style')) _b.scrollTop = 0;
                     const h = fullCard ? _b.offsetHeight : _b.scrollHeight;
                     const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
@@ -13337,20 +13338,25 @@ class CodeWebViewer(ServoView):
         self._render_pending = None
         self._render_inflight = False
 
-        # 停止所有定时器
+        # 不再接收绘制带回执或重测已解绑的页面。
         self._geom_cycle = None
-        timers_to_stop = [
-            self._render_timer,
-            self._resize_unlock_timer,
-            self._geom_poll_timer,
-        ]
-        freeze = self.__dict__.get("_page_freeze_timer")
-        if freeze is not None:
-            freeze.stop()
-        _tail_settle = self.__dict__.get("_v2_tail_settle_timer")
-        if _tail_settle is not None:
-            timers_to_stop.append(_tail_settle)
-        for timer in timers_to_stop:
+        self._band_pending = None
+        self._band_input.clear()
+        for name in (
+            "_render_timer",
+            "_resize_unlock_timer",
+            "_geom_poll_timer",
+            "_band_guard_timer",
+            "_finish_measure_timer",
+            "_thaw_measure_timer",
+            "_finish_defer_timer",
+            "_page_freeze_timer",
+            "_v2_tail_settle_timer",
+            "_doc_resize_quiet_timer",
+        ):
+            timer = self.__dict__.get(name)
+            if timer is None:
+                continue
             try:
                 timer.stop()
                 timer.deleteLater()

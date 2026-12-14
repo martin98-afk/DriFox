@@ -62,7 +62,7 @@ def _unified_snapshot_key(
     resolver = ContextPolicyRegistry.get_instance().get_budget_resolver()
     if budget_tokens is None:
         budget_tokens = 0
-        if getattr(resolver, "request_projection", False):
+        if resolver is not None and getattr(resolver, "request_projection", False):
             try:
                 result = resolver.resolve(llm_config or {}, str(getattr(session, "system_prompt", "") or ""))
                 budget_tokens = int(result.window_tokens or result.budget)

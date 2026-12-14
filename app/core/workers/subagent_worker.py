@@ -1462,6 +1462,7 @@ class SubAgentExecutor(QThread):
         from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 
         project_request = ContextPolicyRegistry.get_instance().projects_requests()
+        api_messages: Optional[List[Dict]] = None
         if not project_request and self._api_messages_cache is not None:
             api_messages = self._api_messages_cache
         elif not project_request:
@@ -1536,6 +1537,8 @@ class SubAgentExecutor(QThread):
             api_messages = self._serialize_for_api(projected, config).messages
         else:
             self.__dict__.pop("_request_context", None)
+        if api_messages is None:
+            raise RuntimeError("上下文投影未生成子代理 API 消息")
         materialized = self._materialize_for_send(api_messages)
         check_request_budget(materialized, tools, config)
 

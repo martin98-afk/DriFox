@@ -359,11 +359,22 @@ class ConversationExecutor:
                 #     set threading.Event，断开后 adapter.wait_for_completion
                 #     会永久阻塞，进而在 5 秒兜底清理时触发
                 #     "QThread: Destroyed while thread is still running"。
-                for signal_name in ("retry_status", "error_occurred",
-                                    "content_received", "reasoning_content_received",
-                                     "tool_call_started", "tool_args_updated", "tool_result_received",
-                                     "question_asked", "permission_approval_requested", "thinking_started", "output_phase_finished",
-                                     "retry_resolved", "compaction_status_changed", "context_checkpoint"):
+                for signal_name in (
+                    "retry_status",
+                    "error_occurred",
+                    "content_received",
+                    "reasoning_content_received",
+                    "tool_call_started",
+                    "tool_args_updated",
+                    "tool_result_received",
+                    "question_asked",
+                    "permission_approval_requested",
+                    "thinking_started",
+                    "output_phase_finished",
+                    "retry_resolved",
+                    "compaction_status_changed",
+                    "context_checkpoint",
+                ):
                     try:
                         signal = getattr(worker, signal_name, None)
                         if signal is not None:

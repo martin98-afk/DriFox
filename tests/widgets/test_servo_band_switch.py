@@ -59,6 +59,8 @@ def test_full_frame_with_marker_confirms_switch(qapp):
     assert view._band_marker_seen is True
     assert view._band_pending == _MARKER
     assert view._paint_y == 0
+
+
 def test_empty_document_window_does_not_shrink_card(qapp):
     """容器清空→重建窗口：h=11 且 dom_text_len=0，不能把长卡缩成 40。"""
     view = _viewer_stub(
@@ -73,8 +75,6 @@ def test_empty_document_window_does_not_shrink_card(qapp):
     assert view._document_height == 2400
 
 
-
-
 def test_band_guard_timeout_drops_pending_without_touching_height(qapp):
     """标记帧迟迟不到：作废等确认状态，不重排、不改高度，等下一拍重切。"""
     view = _viewer_stub()
@@ -83,3 +83,27 @@ def test_band_guard_timeout_drops_pending_without_touching_height(qapp):
     assert view._band_marker_seen is False
     assert view._band_retries == 1
     assert view._paint_y == 0
+
+
+def test_clean_frame_timeout_restores_last_committed_offset(qapp):
+    from PyQt5.QtCore import QTimer
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.setInterval(400)
+    scripts = []
+    view = _viewer_stub(
+        _paint_y=600,
+        _image_y=600,
+        _zoom=1.5,
+        _band_guard_timer=timer,
+        runJavaScript=scripts.append,
+    )
+    view._present_frame(_MARKER + b"\x00" * 64, 8, 9, first=0, end=9, generation=0)
+    assert timer.isActive()
+    view._on_band_guard_timeout_impl()
+    assert not timer.isActive()
+    assert view._band_target == view._paint_y == view._image_y == 600
+    assert view._band_pending is None
+    assert view._image_generation is None
+    assert "--dfx-page-top" in scripts[-1] and "-400.0px" in scripts[-1]
