@@ -2011,7 +2011,7 @@ class OpenAIChatToolWindow(ToolWindow):
         content.modelSelected.connect(self._on_model_selected_from_popup)
         content.editRequested.connect(self._on_configure_providers_from_card)
         content.addRequested.connect(self._on_add_provider_from_card)
-        content.closeRequested.connect(self._model_selector_card.close)
+        content.closeRequested.connect(self._model_selector_card.dismiss)
         self._model_selector_card.attach_content(content)
 
     def _deferred_build_cards(self):
@@ -7667,8 +7667,8 @@ class OpenAIChatToolWindow(ToolWindow):
         """切换模型选择浮层的显示"""
         self._ensure_model_selector_card()
         popup = self._model_selector_card
-        if popup.isVisible():
-            popup.close()
+        if popup.isVisible() and not popup.is_closing:
+            popup.dismiss()
             return
         self._load_model_selector_to_card()
         # 顶层窗口从最小化恢复后再锚定，否则坐标按最小化前的几何算
@@ -7881,7 +7881,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 关闭模型选择浮层（如果已打开）
         if self._model_selector_visible():
-            self._model_selector_card.close()
+            self._model_selector_card.dismiss()
 
     def _follow_session_model(self, messages) -> None:
         """加载历史会话后跟随该会话最后使用的模型。

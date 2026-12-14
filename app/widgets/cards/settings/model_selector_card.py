@@ -2,11 +2,12 @@
 
 import json
 
-from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QVariantAnimation, pyqtSignal, pyqtSlot
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QApplication, QFrame, QVBoxLayout, QWidget
 
 from app.core.modelmeta.model_capabilities import resolve_capabilities_for_model
+from app.utils.motion import Animations, retarget
 from app.widgets.capability_badges import build_capability_tooltip, effort_values_of
 from app.widgets.cards.settings.provider_edit_web_card import _provider_icon_uri
 from app.widgets.cards.settings.web_pages import model_selector
@@ -211,18 +212,27 @@ class ModelSelectorPopup(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self._anchor = anchor
         self._content_height = 0
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        # 向上展开：窗口高度 1 → 全高，surface 固定全高并底对齐，多出来的上半
+        # 部分由窗口裁掉。surface 尺寸全程不变 —— Servo 视口不抖动，也就不会
+        # 每帧重排（逐帧改高度做展开，代价正在这里）。
         self.surface = QFrame(self)
         self.surface.setObjectName("modelPickerSurface")
         self._surface_layout = QVBoxLayout(self.surface)
         self._surface_layout.setContentsMargins(1, 1, 1, 1)
-        outer.addWidget(self.surface)
         self.content = None
         self._pending_height = 0
         self._height_timer = QTimer(self)
         self._height_timer.setSingleShot(True)
         self._height_timer.timeout.connect(self._apply_height)
+        self._reveal_progress = 0.0
+        self._full_height = 0
+        self._geo_x = 0
+        self._geo_bottom = 0
+        self._dismissing = False
+        self._reveal = QVariantAnimation(self)
+        self._reveal.setStartValue(0.0)
+        self._reveal.setEndValue(0.0)
+        self._reveal.valueChanged.connect(self._on_reveal)
         self.refresh_style()
 
     def attach_content(self, content):
@@ -260,12 +270,20 @@ class ModelSelectorPopup(QWidget):
             self._sync_geometry()
 
     def show_at(self, anchor=None):
+        """锚定到按钮并展开。关闭动画中途再来一次会从当前进度续回全开。"""
         if anchor is not None:
             self._anchor = anchor
+        self._dismissing = False
+        was_visible = self.isVisible()
         self._sync_geometry()
-        self.show()
+        if not was_visible:
+            self._reveal.stop()
+            self._reveal_progress = 0.0
+            self._apply_reveal()
+            self.show()
         self.raise_()
         self.activateWindow()
+        self._animate_reveal(1.0)
 
     def _sync_geometry(self):
         point = QPoint(0, 0)
@@ -276,16 +294,72 @@ class ModelSelectorPopup(QWidget):
         screen = screen or self.screen() or QApplication.primaryScreen()
         bounds = screen.availableGeometry()
         width = min(self.WIDTH, max(320, bounds.width() - 24))
-        height = min(self._content_height or 380, max(self.MIN_HEIGHT, bounds.height() - 80))
-        self.setFixedWidth(width)
-        self.setFixedHeight(height + 2)
-        x = min(max(point.x(), bounds.left() + 8), bounds.right() - self.width() + 1)
-        y = point.y() - self.height() - 8
+        height = min(self._content_height or 380, max(self.MIN_HEIGHT, bounds.height() - 80)) + 2
+        x = min(max(point.x(), bounds.left() + 8), bounds.right() - width + 1)
+        y = point.y() - height - 8
         if y < bounds.top() + 8:
             # 上方放不下（按钮贴顶）→ 改到按钮下方
             base = point.y() + (self._anchor.height() if self._anchor is not None else 0)
             y = base + 8
-        self.move(x, min(max(y, bounds.top() + 8), bounds.bottom() - self.height() + 1))
+        y = min(max(y, bounds.top() + 8), bounds.bottom() - height + 1)
+        self.setFixedWidth(width)
+        self._geo_x = x
+        self._geo_bottom = y + height
+        self._full_height = height
+        self._apply_reveal()
+
+    def _on_reveal(self, value):
+        self._reveal_progress = max(0.0, min(1.0, float(value)))
+        self._apply_reveal()
+
+    def _apply_reveal(self):
+        """按进度摆窗口与 surface：底边钉死，窗口高度从 1px 长到全高。
+
+        surface 恒为全高、底对齐窗口，于是它只是被窗口「揭盖」，自身尺寸
+        不变 —— 这是展开过程不触发 Servo 重排的关键。
+        """
+        if self._full_height <= 0:
+            return
+        height = max(1, int(round(1 + (self._full_height - 1) * self._reveal_progress)))
+        self.setFixedHeight(height)
+        self.move(self._geo_x, self._geo_bottom - height)
+        self.surface.setGeometry(0, height - self._full_height, self.width(), self._full_height)
+
+    def _animate_reveal(self, target):
+        rising = target > self._reveal_progress
+        started = retarget(
+            self._reveal,
+            self._reveal_progress,
+            target,
+            duration=Animations.ENTER_MS if rising else Animations.EXIT_MS,
+            curve=Animations.EASE_ENTER if rising else Animations.EASE_EXIT,
+            epsilon=0.001,
+            on_finished=self._on_reveal_finished if target <= 0.0 else None,
+        )
+        if started:
+            return
+        # 减少动态效果或已到位：直接定格，保留状态变化、去掉运动过程
+        self._reveal_progress = target
+        self._apply_reveal()
+        if target <= 0.0:
+            self._on_reveal_finished()
+
+    def _on_reveal_finished(self):
+        if self._dismissing:
+            self._dismissing = False
+            self.close()
+
+    @property
+    def is_closing(self) -> bool:
+        """收起动画进行中：窗口仍可见，但已在离场。"""
+        return self._dismissing
+
+    def dismiss(self):
+        """反向展开再关闭：点外部、Esc、切走 app 都走这里。"""
+        if self._dismissing or not self.isVisible():
+            return
+        self._dismissing = True
+        self._animate_reveal(0.0)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -307,16 +381,16 @@ class ModelSelectorPopup(QWidget):
         kind = event.type()
         if kind == QEvent.MouseButtonPress:
             if not self.frameGeometry().contains(event.globalPos()):
-                self.close()
+                self.dismiss()
                 # 吞掉这次按下：等价 popup 的 WA_NoMouseReplay，禁止下层控件
                 # 在浮层关闭后「接力」响应（否则点模型按钮会关掉又立刻重开）。
                 return True
         elif kind == QEvent.ApplicationDeactivate:
-            self.close()
+            self.dismiss()
         return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
-            self.close()
+            self.dismiss()
         else:
             super().keyPressEvent(event)
