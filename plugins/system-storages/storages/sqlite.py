@@ -109,6 +109,9 @@ class SqliteStorageEngine:
     def update_session_project(self, session_id: str, project: str) -> bool:
         return self._store.update_session_project(session_id, project)
 
+    def rename_project(self, old_name: str, new_name: str) -> bool:
+        return self._store.rename_project(old_name, new_name)
+
     def update_session_pinned(self, session_id: str, pinned: bool) -> bool:
         """更新会话置顶标记（历史会话置顶分组）
 

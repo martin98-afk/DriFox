@@ -26135,6 +26135,8 @@ class OpenAIChatToolWindow(ToolWindow):
             if getattr(win, "_current_project", None) != old_name:
                 continue
             win._current_project = new_name
+            if _state_get("current_project", "") == old_name:
+                _state_set("current_project", new_name)
             if backend:
                 backend._current_project = new_name
                 if backend.tool_executor:
