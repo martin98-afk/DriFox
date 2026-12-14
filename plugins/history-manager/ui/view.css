@@ -102,6 +102,74 @@ html, body { overflow: hidden; }
 .tree-body .label:not(:first-child) { padding-top: 2px; }
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
 .tree-body .project-name { font-weight: 500; }
+.folder-glyph {
+    position: relative;
+    box-sizing: border-box;
+    flex: none;
+    width: 16px;
+    height: 11px;
+    margin: 2px 1px 0 0;
+    border: 1.5px solid var(--text-secondary);
+    border-radius: 2px;
+}
+.folder-glyph::before {
+    content: "";
+    position: absolute;
+    left: -1.5px;
+    top: -4.5px;
+    width: 7px;
+    height: 4px;
+    border: 1.5px solid var(--text-secondary);
+    border-bottom: 0;
+    border-radius: 2px 2px 0 0;
+}
+.folder-glyph.open { transform: skewY(-5deg); }
+.folder-glyph.open::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 2px;
+    border-top: 1px solid var(--text-secondary);
+}
+#root .tree-body .project > .tool {
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 120ms ease-out;
+}
+#root .tree-body .project:hover > .tool,
+#root .tree-body .project:focus-within > .tool {
+    opacity: 1;
+    visibility: visible;
+}
+#root .tree-body .list-item.entering {
+    animation: tree-row-reveal 160ms ease-out both;
+}
+#root .tree-body:not(.list-virtual) .list-item.entering {
+    animation: tree-row-expand 160ms ease-out both;
+    overflow: hidden;
+}
+#root .tree-body:not(.list-virtual) .list-item.exiting {
+    animation: tree-row-collapse 140ms ease-in both;
+    overflow: hidden;
+    pointer-events: none;
+}
+@keyframes tree-row-reveal {
+    from { opacity: .35; }
+    to { opacity: 1; }
+}
+@keyframes tree-row-exit {
+    from { opacity: 1; }
+    to { opacity: 0; }
+}
+@keyframes tree-row-expand {
+    from { height: 0; opacity: 0; }
+    to { height: var(--row-height); opacity: 1; }
+}
+@keyframes tree-row-collapse {
+    from { height: var(--row-height); opacity: 1; }
+    to { height: 0; opacity: 0; }
+}
 #root .tree-body .indent { padding-left: 32px; }
 .tree-body .more { color: var(--text-secondary); font-size: .94em; }
 .tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

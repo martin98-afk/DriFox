@@ -1053,6 +1053,8 @@ class ServoView(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        if self._image.isNull() and self._preserve_hidden_frame:
+            painter.fillRect(self.rect(), self.palette().window())
         if self._error:
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():

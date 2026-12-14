@@ -30,6 +30,9 @@ def _api(capability: str):
 class HistoryPage(WebUIPage):
     """项目树历史页，前端由 view.js/view.css 渲染。"""
 
+    # 项目树是高频返回页面，窗口最小化或暂时切页时多保留一会儿，避免重启 Servo 后白屏。
+    _VIEW_RETENTION_MS = 120_000
+
     closed = pyqtSignal()
 
     def __init__(self, parent=None, context: dict | None = None):
@@ -242,7 +245,11 @@ class HistoryPage(WebUIPage):
         self._preferences.update({key: value for key, value in values.items() if key in allowed})
         return self._result(True)
 
-    def rpc_new_session(self) -> dict:
+    def rpc_new_session(self, project: str = "") -> dict:
+        if project:
+            api = _api("project.write")
+            switch = api.get("switch") if api else None
+            return self._result(bool(callable(switch) and switch(project)))
         api = _api("session.manage")
         return self._result(bool(api and api["new"]()))
 

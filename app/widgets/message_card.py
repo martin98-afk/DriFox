@@ -2027,8 +2027,8 @@ class MessageCard(SimpleCardWidget):
         """插件 tab 数据刷新：只替换 #welcome-plugin-root 的 innerHTML。
 
         整页 set_content 会重建问候语 / tab 栏 / WebEngine 内容，切换助手或
-        开关这类「同 tab 内数据变化」会看到一次明显闪动与高度抖动。这里锁定
-        一帧容器高度后原地替换，只重排插件自己的内容。
+        开关这类「同 tab 内数据变化」会看到一次明显闪动与高度抖动。这里只
+        原地替换插件内容，让视口按新内容的自然高度居中。
 
         Returns:
             True = 已提交增量替换；False = viewer 未就绪 / 不可见 / 非插件 tab，
@@ -2052,15 +2052,10 @@ class MessageCard(SimpleCardWidget):
             if page is None or not getattr(viewer, "_is_js_ready", False):
                 return False
             payload = json.dumps(plugin_html).decode("utf-8")
-            # minHeight 锁一帧：innerHTML 清空瞬间容器塌陷会把滚动位置带偏，
-            # 下一帧解除（内容已按新高度排版）。
+            # 一次替换不需要跨帧锁高，否则短面板会沿用旧面板的高度和滚动范围。
             page.runJavaScript(
                 "var _r=document.getElementById('welcome-plugin-root');"
-                "if(_r){"
-                "var _h=_r.offsetHeight;_r.style.minHeight=_h+'px';"
-                f"_r.innerHTML={payload};"
-                "requestAnimationFrame(function(){_r.style.minHeight='';});"
-                "}"
+                f"if(_r){{_r.innerHTML={payload};}}"
             )
             return True
         except Exception as e:  # noqa: BLE001

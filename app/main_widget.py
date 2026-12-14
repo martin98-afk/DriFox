@@ -9734,12 +9734,22 @@ class OpenAIChatToolWindow(ToolWindow):
         if enabled == self._resize_preview_active:
             return
 
-        self._resize_preview_active = enabled
+        # 用户要求 resize 全程内容实时可见，不要把卡片 viewer 隐藏成空白占位。
+        # 因此进入占位（True）直接降级为 no-op：不翻转 _resize_preview_active、
+        # 不向卡片下发 hide。该标志恒为 False 后，新卡入列处
+        # `if self._resize_preview_active and ...` 守卫也自然不会再隐藏新卡。
+        # 宽度同步与高度收敛由 _resize_debounce_timer / _resize_complete_timer
+        # 独立驱动，不依赖占位是否真正进入。False（退出）路径保持原样：正常情况
+        # 下标志恒 False 已在上方短路；仅当标志曾被异常置位时才遍历复位，兜底回收。
+        if enabled:
+            return
+
+        self._resize_preview_active = False
         for i in range(self.chat_layout.count()):
             item = self.chat_layout.itemAt(i)
             if not (item and item.widget() and isinstance(item.widget(), MessageCard)):
                 continue
-            item.widget().set_resize_preview_mode(enabled)
+            item.widget().set_resize_preview_mode(False)
 
     def _do_debounced_resize(self):
         """防抖执行卡片宽度同步 — resize 期间仅同步可见卡片。
