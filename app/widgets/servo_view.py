@@ -408,10 +408,17 @@ class ServoView(QWidget):
             self._view_id = process.attach(self)
         if self._process.state() == QProcess.NotRunning:
             environment = QProcessEnvironment.systemEnvironment()
-            environment.insert("DRIFOX_SERVO_PROFILE", self._process.profile.path())
+            profile_path = self._process.profile.path()
+            environment.insert("DRIFOX_SERVO_PROFILE", profile_path)
             if sys.platform == "win32":
                 directory = QLibraryInfo.location(QLibraryInfo.BinariesPath)
                 environment.insert("DRIFOX_ANGLE_LIBRARY", str(Path(directory, "libEGL.dll").resolve()))
+                # 宿主以低完整性运行，系统 TEMP 写不进（os error 5），servo 的临时存储
+                # 没有 cache 目录可回退会直接 panic，所以指到 profile 内的可写目录。
+                scratch = Path(profile_path) / "tmp"
+                scratch.mkdir(parents=True, exist_ok=True)
+                environment.insert("TEMP", str(scratch))
+                environment.insert("TMP", str(scratch))
             self._process.setProcessEnvironment(environment)
         self._buffer = bytearray()
         self._image = QImage()
