@@ -477,7 +477,7 @@ ruff check . && ruff format --check .    # 代码检查（行宽 120）
 pytest tests/ -x                         # 单元测试
 pytest tests/perf -v                     # 性能基准（默认不收集）
 pytest tests/ui -m ui                    # 全链 UI 测试（默认不收集）
-cargo build --locked --release --manifest-path native/servo-host/Cargo.toml  # 源码运行前构建网页宿主
+python tools/fetch_servo_host.py      # 下载 CI 构建的网页宿主到 native/bin
 python build.py                          # 构建原生组件并打包当前平台
 ```
 

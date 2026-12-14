@@ -278,7 +278,7 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 ### Servo 聊天卡片和图表查看页
 
-聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
+聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。宿主由 DriFox-Servo 仓库的 CI 构建，源码开发时在项目根目录运行 `python tools/fetch_servo_host.py` 下载对应平台产物到 `native/bin`。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
 
 在 macOS arm64 的 Servo 0.8 宿主上，插件可直接使用 `structuredClone`、`Object.hasOwn`、`Array.prototype.at`、`String.prototype.replaceAll` 和 `Element.prototype.replaceChildren`。实测 flex 子项的 `gap: 7px` 产生 7 CSS 像素间距，引擎可解析 `:focus-visible`。本地 `setHtml` 以临时文件导航，已验证包含 3 MiB 文本的文档可以完整读回。图表加载器按引擎实际提供的 API 选择兼容脚本。
 
