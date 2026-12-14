@@ -26559,9 +26559,10 @@ class OpenAIChatToolWindow(ToolWindow):
         """拖拽文件夹到项目选择卡片时的处理
 
         1. 弹出对话框让用户确认/修改项目名（默认使用文件夹名）
-        2. 创建项目
-        3. 将拖入文件夹设为工作目录（根目录）
-        4. 刷新项目列表
+        2. 创建项目并绑定该目录（复用 _create_project_with_folder）
+
+        弹窗入口（项目浮层「新建项目」/ 工作区树「+」）走
+        ``_on_project_open_folder_btn``，不经过这里。
         """
         from app.widgets.common_dialogs import SingleInputDialog
 
@@ -26592,7 +26593,13 @@ class OpenAIChatToolWindow(ToolWindow):
 
         if not project_name:
             return
+        self._create_project_with_folder(project_name, folder_path)
 
+    def _create_project_with_folder(self, project_name: str, folder_path: str):
+        """创建项目并把 folder_path 绑定为根目录。
+
+        拖拽文件夹与新建项目弹窗（选定源文件夹）共用此流程。
+        """
         # ── 检查项目名是否已存在 ──
         projects = self.history_manager.get_projects() if self.history_manager else ["默认项目"]
         if project_name in projects:
@@ -26612,7 +26619,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # AGENTS.md 等文件写入指定路径而非默认路径。
         self._on_new_project_created(project_name, root_dir=folder_path)
 
-        # ── 将拖入文件夹设为工作目录（根目录） ──
+        # ── 将文件夹设为工作目录（根目录） ──
         try:
             if self.backend and self.backend.memory_manager:
                 self.backend.memory_manager.set_working_directory(project_name, folder_path)
@@ -26655,19 +26662,28 @@ class OpenAIChatToolWindow(ToolWindow):
             )
 
     def _on_project_open_folder_btn(self):
-        """选择文件夹按钮：弹出文件夹选择器，选取文件夹后走拖拽建项目流程"""
-        from PyQt5.QtWidgets import QFileDialog
+        """新建项目入口：弹出新建项目卡片（项目名称 + 源文件夹）。
 
-        folder_path = QFileDialog.getExistingDirectory(
-            self,
-            "选择项目根目录",
-            "",
-            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
+        弹窗内「添加」才打开文件夹选择器；名称与目录填妥后由
+        ``_on_project_created_from_dialog`` 落库。
+        """
+        from app.widgets.new_project_dialog import NewProjectDialog
+
+        dialog = NewProjectDialog(
+            # parent 取顶层主窗口（Tab 模式下为 TabManagerWindow），而非 self 这个
+            # 嵌入 QStackedWidget 的子 widget——MaskDialogBase 用 parent 尺寸铺遮罩。
+            parent=self.window(),
+            existing_projects=self.history_manager.get_projects() if self.history_manager else [],
         )
-        if not folder_path:
-            return
-        # 复用手动选择文件夹 → 弹出建项目对话框
-        self._on_project_folder_dropped(folder_path)
+        dialog.created.connect(self._on_project_created_from_dialog)
+        dialog.exec_()
+
+    def _on_project_created_from_dialog(self, project_name: str, source_dir: str):
+        """新建项目卡片确认：有源文件夹则绑定该目录，未选则用默认项目目录。"""
+        if source_dir:
+            self._create_project_with_folder(project_name, source_dir)
+        else:
+            self._on_new_project_created(project_name)
 
     def _on_working_dir_changed(self, file_path: str):
         """工作目录变更 → 更新实例缓存 + 同步到工具执行器 + 刷新分支标签

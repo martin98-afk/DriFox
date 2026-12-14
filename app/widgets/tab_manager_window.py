@@ -6668,10 +6668,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 logger.warning(f"[TabManagerWindow] 切换到工作树失败: {e}")
 
     def _on_new_project_requested(self):
-        """工作区树「工作区」标题行 + ：新建项目（选文件夹流程）
+        """工作区树「工作区」标题行 + ：新建项目（名称 + 源文件夹卡片）
 
-        复用当前窗口的 _on_project_open_folder_btn（文件夹选择器 → 弹建项目
-        对话框 → 绑定根目录），与既有拖拽建项目同一流程、同一数据路径。
+        复用当前窗口的 _on_project_open_folder_btn（新建项目弹窗 → 绑定源文件夹
+        → 刷新项目选择面板），与拖拽建项目同一数据路径。
         """
         source = self.get_current_window()
         if source is None:
