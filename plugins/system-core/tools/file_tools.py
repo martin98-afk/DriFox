@@ -1160,6 +1160,17 @@ def _grep_impl(tool_ctx, **kwargs):
         pattern = _compile_grep_pattern(pattern_str)
         needle = None if context else _grep_literal(pattern)
         single_file = search_root.is_file()
+        if max_files is not None and not single_file:
+            # 命中数达 max_matches 时主循环提前 break，惰性生成器里的 scan_limit
+            # 异常永不抛出；先独立计数，保证上限在任何命中量下都生效。
+            prescanned = 0
+            for root, dirs, names in os.walk(search_root):
+                dirs[:] = sorted(d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS))
+                for name in names:
+                    if not include or fnmatch.fnmatch(name, include):
+                        prescanned += 1
+                        if prescanned > max_files:
+                            raise ValueError("[scan_limit] 超过 max_files，请缩小 path 或 include")
 
         def candidates():
             if single_file:

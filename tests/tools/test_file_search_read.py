@@ -122,3 +122,14 @@ def test_literal_grep_matches_line_scan(tmp_path, monkeypatch, pattern, options)
 @pytest.mark.parametrize("pattern", ["", "(?i)abc", r"\bword", r"x\d", "\n", "a|b", "a.b", "^abc$", "[ab]", "a+"])
 def test_regex_is_not_a_literal(pattern):
     assert ft._grep_literal(ft._compile_grep_pattern(pattern)) is None
+
+
+def test_grep_scan_limit_survives_match_limit(tmp_path):
+    """命中数先达 max_matches 时主循环提前结束，候选扫描上限仍须生效。"""
+    for index in range(6):
+        (tmp_path / f"f{index}.py").write_bytes(b"hit\n")
+    ctx = {"workdir": str(tmp_path)}
+    blocked = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=3, max_matches=1)
+    assert not blocked.success and "[scan_limit]" in blocked.error
+    allowed = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=6, max_matches=1)
+    assert allowed.success
