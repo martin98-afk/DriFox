@@ -13,7 +13,25 @@
     let hovered = null;
     let dragging = null;
     let scheduled = false;
-    const thickness = 10;
+    const defaultThickness = 10;
+
+    function targetStyle(target) {
+        const style = getComputedStyle(target);
+        const number = (name, fallback, minimum = 0) => {
+            const value = Number.parseFloat(style.getPropertyValue(name));
+            return Number.isFinite(value) ? Math.max(minimum, value) : fallback;
+        };
+        return {
+            thickness: number("--drifox-scrollbar-size", defaultThickness, 2),
+            inset: number("--drifox-scrollbar-thumb-inset", 1),
+            borderWidth: number("--drifox-scrollbar-thumb-border-width", 1),
+            radius: number("--drifox-scrollbar-radius", 6),
+            opacity: number("--drifox-scrollbar-opacity", 1),
+            track: style.getPropertyValue("--drifox-scrollbar-track").trim() || "rgba(128,128,128,.18)",
+            thumb: style.getPropertyValue("--drifox-scrollbar-thumb").trim() || "#777f8b",
+            border: style.getPropertyValue("--drifox-scrollbar-thumb-border-color").trim() || "rgba(255,255,255,.7)"
+        };
+    }
 
     function setScroll(target, vertical, value) {
         if (target === document.scrollingElement) {
@@ -56,22 +74,36 @@
 
     function sync(bar, target, box, corner) {
         const {vertical, rail, thumb} = bar;
+        const config = targetStyle(target);
+        const thickness = config.thickness;
         const range = vertical ? target.scrollHeight - target.clientHeight : target.scrollWidth - target.clientWidth;
         const length = (vertical ? box.bottom - box.top : box.right - box.left) - (corner ? thickness : 0);
         if (length <= thickness || range < 1) return hide(bar);
         const page = vertical ? target.clientHeight : target.clientWidth;
         const size = Math.min(length, Math.max(24, length * page / (page + range)));
         const pos = vertical ? target.scrollTop : target.scrollLeft;
-        Object.assign(bar, {target, range, travel: length - size, start: vertical ? box.top : box.left});
+        Object.assign(bar, {
+            target,
+            range,
+            travel: length - size,
+            start: vertical ? box.top : box.left,
+            thickness,
+            inset: Math.min(config.inset, Math.max(0, (thickness - 2) / 2))
+        });
         bar.offset = Math.max(0, Math.min(bar.travel, bar.travel * pos / range));
         Object.assign(rail.style, {
             display: "block", left: (vertical ? box.right - thickness : box.left) + "px",
             top: (vertical ? box.top : box.bottom - thickness) + "px",
-            width: (vertical ? thickness : length) + "px", height: (vertical ? length : thickness) + "px"
+            width: (vertical ? thickness : length) + "px", height: (vertical ? length : thickness) + "px",
+            background: config.track, borderRadius: config.radius + "px", opacity: String(config.opacity)
         });
         Object.assign(thumb.style, {
-            left: (vertical ? 1 : bar.offset) + "px", top: (vertical ? bar.offset : 1) + "px",
-            width: (vertical ? thickness - 2 : size) + "px", height: (vertical ? size : thickness - 2) + "px"
+            left: (vertical ? bar.inset : bar.offset) + "px", top: (vertical ? bar.offset : bar.inset) + "px",
+            width: (vertical ? thickness - bar.inset * 2 : size) + "px",
+            height: (vertical ? size : thickness - bar.inset * 2) + "px",
+            background: config.thumb,
+            border: config.borderWidth + "px solid " + config.border,
+            borderRadius: config.radius + "px"
         });
     }
 
@@ -152,6 +184,7 @@
     document.addEventListener("mouseover", e => selectTarget(e.target), true);
     document.addEventListener("focusin", e => selectTarget(e.target), true);
     document.addEventListener("scroll", schedule, true);
+    document.addEventListener("drifox-scrollbar-refresh", schedule);
     window.addEventListener("scroll", schedule);
     window.addEventListener("resize", schedule);
     window.addEventListener("mousemove", event => {

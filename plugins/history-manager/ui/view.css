@@ -6,23 +6,10 @@ html, body { overflow: hidden; }
     font-size: clamp(13px, .75em, 15px);
     font-family: inherit;
     padding: 6px 6px 5px;
-    background: #202020;
-    color: #ededed;
-    border: 1px solid #424242;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
     border-radius: 17px;
-    --page: #202020;
-    --surface: #2c2c2c;
-    --panel: #242424;
-    --text: #ededed;
-    --text-secondary: #aaaaae;
-    --text-muted: #909096;
-    --hover: #303033;
-    --hover-strong: #37373a;
-    --selected: #393939;
-    --divider: #3c3c3f;
-    --border: #454549;
-    --accent: #b3c9ff;
-    --highlight: #d8c796;
     overflow: hidden;
 }
 #root button {
@@ -41,12 +28,14 @@ html, body { overflow: hidden; }
 }
 #root svg { flex: none; }
 #root button:focus-visible { outline-offset: -2px; }
-.tree-head, .tree-foot { display: flex; align-items: center; height: 2.1em; min-height: 31px; flex: none; }
-.tree-head .compose, .tree-head .back, .archive-link { flex: 1; font-weight: 500; }
-.tree-head .back svg { transform: rotate(180deg); }
+.tree-head, .tree-foot { display: flex; align-items: center; flex: none; }
+.tree-head { gap: 3px; min-height: 32px; margin-bottom: 4px; }
+.tree-foot { height: 2.1em; min-height: 31px; }
+.archive-link { flex: 1; font-weight: 500; }
 #root .tool { justify-content: center; flex: none; width: 28px; height: 28px; padding: 0; border-radius: var(--r-sm); }
 #root button.tool:hover, #root .tree-head button:hover, #root .tree-foot button:hover { background: var(--hover); }
 #root .search { flex: none; margin: 1px 0 4px; max-width: none; }
+#root .tree-head .search { flex: 1; min-width: 0; margin: 0; }
 #root .search input {
     font-size: 1em;
     height: 2.2em;
@@ -67,35 +56,32 @@ html, body { overflow: hidden; }
     overscroll-behavior: contain;
     padding-right: 6px;
     margin-right: -1px;
+    --drifox-scrollbar-size: 6px;
+    --drifox-scrollbar-thumb-inset: 0px;
+    --drifox-scrollbar-thumb-border-width: 0px;
+    --drifox-scrollbar-thumb-border-color: transparent;
+    --drifox-scrollbar-radius: 3px;
+    --drifox-scrollbar-track: transparent;
+    --drifox-scrollbar-thumb: var(--scroll-thumb);
+    --drifox-scrollbar-opacity: 1;
     scrollbar-width: thin;
-    scrollbar-color: transparent transparent;
-    scrollbar-gutter: stable;
-}
-.tree-body:hover {
-    scrollbar-color: rgba(235, 235, 242, .10) transparent;
+    scrollbar-color: var(--scroll-thumb) transparent;
 }
 .tree-body.scrolling {
-    scrollbar-color: rgba(235, 235, 242, .22) transparent;
+    --drifox-scrollbar-thumb: var(--scroll-thumb-hover);
+    scrollbar-color: var(--scroll-thumb-hover) transparent;
 }
-.tree-body::-webkit-scrollbar { width: 4px; }
+.tree-body::-webkit-scrollbar { width: 6px; }
 .tree-body::-webkit-scrollbar-track { background: transparent; }
 .tree-body::-webkit-scrollbar-thumb {
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: transparent;
+    border: 0;
+    border-radius: 3px;
+    background: var(--scroll-thumb);
     background-clip: content-box;
     transition: background-color 180ms ease-out;
 }
-.tree-body:hover::-webkit-scrollbar-thumb {
-    background: rgba(235, 235, 242, .10);
-    background-clip: content-box;
-}
 .tree-body.scrolling::-webkit-scrollbar-thumb {
-    background: rgba(235, 235, 242, .22);
-    background-clip: content-box;
-}
-.tree-body::-webkit-scrollbar-thumb:hover {
-    background: rgba(235, 235, 242, .30);
+    background: var(--scroll-thumb-hover);
     background-clip: content-box;
 }
 .tree-body .list-item {

@@ -21,23 +21,32 @@ const teams = new Set();
 const teamKey = row => JSON.stringify([row.project, row.team]);
 let prefs = {};
 let query = '';
+let visualRevision = 0;
 let scrollTimer = null;
 const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onInput: value => {
     query = value.trim().toLowerCase();
     host.scrollTop = 0;
     draw();
 }});
-root.append(head, search, host, foot);
+const projectOverview = control('项目纵览', 'folder', e => menu(e.currentTarget, projectChoices()));
+const closeButton = control('关闭', 'close', () => act('close'));
+let renderedFootTab = null;
+root.append(head, host, foot);
+head.append(search, projectOverview, closeButton);
 const list = kit.list(host, {
     key: item => item.kind + ':' + item.id,
     render: renderRow,
+    equal: sameTreeItem,
+    revision: () => visualRevision,
     virtualThreshold: 100,
 });
 host.addEventListener('scroll', () => {
     host.classList.add('scrolling');
+    document.dispatchEvent(new Event('drifox-scrollbar-refresh'));
     window.clearTimeout(scrollTimer);
     scrollTimer = window.setTimeout(() => {
         host.classList.remove('scrolling');
+        document.dispatchEvent(new Event('drifox-scrollbar-refresh'));
         scrollTimer = null;
     }, 700);
 }, {passive:true});
@@ -64,6 +73,33 @@ function report(error) {
     kit.toast(error.message || String(error), {tone:'danger'});
 }
 
+function sameTreeItem(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    return aKeys.every(key => {
+        if (!Object.hasOwn(b, key)) return false;
+        if (key !== 'members') return Object.is(a[key], b[key]);
+        const left = a.members || [];
+        const right = b.members || [];
+        return left.length === right.length && left.every((member, i) => sameTreeItem(member, right[i]));
+    });
+}
+
+async function moveChat(item, project) {
+    try {
+        const result = await drifox.rpc('move', {session_id:item.id, project});
+        if (!result.ok) throw new Error('移动会话失败，请刷新后重试');
+        const filteredFrom = state.filter === item.project;
+        const data = filteredFrom
+            ? await drifox.rpc('filter_project', {value:project})
+            : await drifox.rpc('data');
+        apply(data);
+    } catch (e) { report(e); }
+}
+
 async function act(method, args = {}) {
     try {
         const result = await drifox.rpc(method, args);
@@ -86,17 +122,13 @@ function apply(data) {
     Object.assign(state, data);
     prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', ...state.preferences};
     const archive = state.tab === 'archived';
-    head.textContent = '';
-    foot.textContent = '';
-    if (archive) {
-        head.append(control('返回聊天', 'chevron', () => switchTab('history'), 'back'));
-    } else {
-        head.append(control('新聊天', 'compose', () => act('new_session'), 'compose'));
-    }
-    head.append(control('筛选项目', 'folder', e => menu(e.currentTarget, projectChoices())));
     search.querySelector('.hint').textContent = archive ? '搜索归档' : '搜索会话';
-    foot.append(control(archive ? '全部聊天' : '已归档', archive ? 'inbox' : 'archive',
-        () => switchTab(archive ? 'history' : 'archived'), 'archive-link'));
+    if (renderedFootTab !== state.tab) {
+        foot.textContent = '';
+        foot.append(control(archive ? '全部聊天' : '已归档', archive ? 'inbox' : 'archive',
+            () => switchTab(archive ? 'history' : 'archived'), 'archive-link'));
+        renderedFootTab = state.tab;
+    }
     draw();
 }
 
@@ -143,14 +175,14 @@ function treeRows() {
     }
     const result = [];
     if (pins.length) result.push({id:'pins', kind:'label', title:'置顶'}, ...pins);
-    result.push({id:'projects', kind:'label', title:'项目'});
+    result.push({id:'projects', kind:'label', title:'项目', filter:state.filter});
     const order = new Map(prefs.pinned.map((p,i) => [p,i]));
     projects.sort((a,b) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity));
     for (const project of projects) {
         const rows = groups.get(project);
         if (query && !rows.length && !matches(project, nameOf(project))) continue;
         const folded = prefs.folded.includes(project) && !query;
-        result.push({id:project, kind:'project', folded});
+        result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project)});
         if (folded) continue;
         if (prefs.sort === 'oldest') rows.reverse();
         if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
@@ -180,13 +212,17 @@ function treeRows() {
 function draw() {
     if (!prefs.hidden) return;
     const archive = state.tab === 'archived';
-    const rows = archive ? state.rows.filter(r => matches(r.title, r.desc)) : treeRows();
+    const filtered = state.filter !== state.filterAll;
+    const rows = archive
+        ? state.rows.filter(r => (!filtered || r.project === state.filter) && matches(r.title, r.desc))
+        : treeRows();
     if (archive) rows.unshift({id:'archive', kind:'label', title:'已归档'});
     if (rows.length === 1) rows.push({id:'none',kind:'empty',title:query ? '没有匹配的会话' :
         archive ? '暂无归档会话' : '通过筛选恢复项目，或点击 ＋ 新建项目'});
     const height = Math.max(32,Math.round(parseFloat(getComputedStyle(root).fontSize) * 2.38));
     host.style.setProperty('--row-height', height + 'px');
     list.update(rows, height);
+    for (const node of host.querySelectorAll('[data-fit]')) node.dataset.query = query;
 }
 
 function renderRow(node, item) {
@@ -211,14 +247,14 @@ function renderRow(node, item) {
         },'indent'));
     } else if (item.kind === 'project') {
         const p = item.id;
-        const b = control(nameOf(p),item.folded ? 'folded' : 'folder',() => {
+        const b = control(item.title,item.folded ? 'folded' : 'folder',() => {
             if (query) { search.set(''); query = ''; }
             toggle('folded',p);
         },'project-name');
         b.title = p;
         b.lastChild.dataset.fit = '';
         b.setAttribute('aria-expanded',String(!item.folded));
-        if (prefs.pinned.includes(p)) b.append(icon('pin',13));
+        if (item.pinned) b.append(icon('pin',13));
         const more = control('更多项目操作','more',e => projectMenu(e.currentTarget,p));
         node.append(b,more,control('编辑项目显示名','edit',() => projectAction('alias',p)));
         node.oncontextmenu = e => {e.preventDefault(); more.click();};
@@ -346,7 +382,7 @@ function chatMenu(anchor,item) {
         menu(anchor,[
             {label:item.pinned?'取消置顶':'置顶',icon:'pin',action:() => act('pin',{session_id:sid,pinned:!item.pinned})},
             ...(targets.length ? [{label:'移动到项目',icon:'folder',children:targets.map(p =>
-                ({label:nameOf(p),action:() => act('move',{session_id:sid,project:p})}))}] : []),'-',
+                ({label:nameOf(p),action:() => moveChat(item,p)}))}] : []),'-',
             {label:'归档',icon:'archive',action:() => act('archive',{session_id:sid})},
         ]);
     }
@@ -375,8 +411,23 @@ document.addEventListener('keydown',e => {
         search.focus();
     }
 });
+function refreshChromeIcons() {
+    for (const [button, glyph, size] of [
+        [projectOverview, 'folder', 17],
+        [closeButton, 'close', 17],
+        [foot.firstElementChild, state.tab === 'archived' ? 'inbox' : 'archive', 18],
+    ]) {
+        const previous = button?.querySelector('svg');
+        if (previous) button.replaceChild(icon(glyph, size), previous);
+    }
+    const searchIcon = search.querySelector('svg');
+    if (searchIcon) searchIcon.setAttribute('stroke', themeColor('--text-secondary', '#b9b3c2'));
+}
+
 const theme = window.__applyTheme;
 window.__applyTheme = css => {
     theme(css);
+    visualRevision += 1;
     apply(state);
+    refreshChromeIcons();
 };

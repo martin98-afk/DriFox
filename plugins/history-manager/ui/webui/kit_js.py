@@ -536,11 +536,14 @@ kit.list = function (host, opts) {
                 node.style.height = '';
                 node.style.transform = '';
             }
-            // 仅数据更新时重绘已有行，滚动时保留焦点和按钮节点。
-            if (o.render && node._item !== items[index]) {
-                node._item = items[index];
+            // 只重绘内容变化的行，维持图标节点和按钮状态，避免列表轻刷新时整栏闪动。
+            const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
+            const equal = typeof o.equal === 'function' ? o.equal(node._item, items[index]) : node._item === items[index];
+            if (o.render && (node._item == null || !equal || node._renderRevision !== revision)) {
                 o.render(node, items[index], index);
             }
+            node._item = items[index];
+            node._renderRevision = revision;
             ordered.push(node);
         }
         const parent = virtual ? viewport : host;
@@ -564,7 +567,6 @@ kit.list = function (host, opts) {
         update(next, height) {
             items = next || [];
             if (height) rowHeight = height;
-            for (const node of nodes.values()) node._item = null;
             render();
         },
         get items() { return items; },

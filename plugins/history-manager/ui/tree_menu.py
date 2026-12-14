@@ -1,10 +1,9 @@
 """项目树的跨面板弹出菜单。Qt 负责鼠标捕获、键盘导航和多屏定位。"""
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QAction, QMenu, QWidget
 
-from app.plugins.sdk import font_size_css, get_font_family_css
+from app.plugins.sdk import Colors, font_size_css, get_font_family_css, get_icon
 
 _ICONS = {
     "folder": "folder",
@@ -23,28 +22,22 @@ _ICONS = {
 
 
 def build_menu(parent: QWidget, items: list) -> QMenu:
-    # 项目树使用和参考稿一致的固定深色面板。
-    colors = {
-        "text_primary": "#ededed",
-        "text_secondary": "#a8a8ad",
-        "border": "#424246",
-        "divider_color": "#3c3c3f",
-        "hover_bg": "#38383a",
-    }
+    Colors.refresh()
     style = f"""
         QMenu {{
-            background: #202020;
-            color: {colors["text_primary"]};
-            border: 1px solid {colors["border"]};
+            background: {Colors.CARD_BG.format(alpha=255)};
+            color: {Colors.TEXT_PRIMARY};
+            border: 1px solid {Colors.BORDER};
             border-radius: 12px;
             padding: 6px;
             min-width: 198px;
             {get_font_family_css()} {font_size_css(13)}
         }}
         QMenu::icon {{ left: 12px; width: 16px; height: 16px; }}
-        QMenu::item {{ padding: 8px 24px 8px 38px; border-radius: 8px; }}
-        QMenu::item:selected {{ background: {colors["hover_bg"]}; }}
-        QMenu::separator {{ height: 1px; background: {colors["divider_color"]}; margin: 5px 8px; }}
+        QMenu::item {{ padding: 8px 24px 8px 38px; border-radius: 8px; color: {Colors.TEXT_PRIMARY}; }}
+        QMenu::item:selected {{ background: {Colors.TAB_HOVER_BG}; }}
+        QMenu::item:disabled {{ color: {Colors.TEXT_MUTED}; }}
+        QMenu::separator {{ height: 1px; background: {Colors.DIVIDER_COLOR}; margin: 5px 8px; }}
     """
 
     from app.utils import icons_rc as _icons_rc  # noqa: F401
@@ -69,7 +62,7 @@ def build_menu(parent: QWidget, items: list) -> QMenu:
                 action.setData(item["index"])
             menu.addAction(action)
             if item.get("icon") in _ICONS:
-                action.setIcon(QIcon(f":/icons/{_ICONS[item["icon"]]}.svg"))
+                action.setIcon(get_icon(_ICONS[item["icon"]]))
             if "checked" in item:
                 action.setCheckable(True)
                 action.setChecked(item["checked"])

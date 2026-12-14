@@ -76,7 +76,8 @@ def register_ui(registry) -> None:
         """构造即回绑服务的页面（服务→页面引用由插件自身维护）"""
 
         def __init__(self, parent=None, context=None):
-            super().__init__(parent, context)
+            super().__init__(parent)
+            self.context = context or {}
             service.bind_page(self)
 
     try:

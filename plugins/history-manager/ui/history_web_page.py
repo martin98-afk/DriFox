@@ -1,374 +1,352 @@
-/* 项目树：仅列表投影参与排序、折叠和搜索，所有会话操作都用稳定 ID。 */
-Object.assign(ICONS, {
-    compose: '<path d="M8 2.5H4A2 2 0 0 0 2 4.5V12a2 2 0 0 0 2 2h7.5a2 2 0 0 0 2-2V8M11.5 2l2.5 2.5L8 10.5l-3 .5.5-3z"/>',
-    folder: '<path d="M1.6 12.5V4a1 1 0 0 1 1-1H6l1.6 1.8h5.3a1 1 0 0 1 1 1V7M1.6 12.5l1.8-5.2h11.3l-1.8 5.2z"/>',
-    folded: '<path d="M1.6 12V4a1 1 0 0 1 1-1H6l1.6 1.8h5.5a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H2.6a1 1 0 0 1-1-1Z"/>',
-    sliders: '<path d="M2 4.5h6m4 0h2M2 11.5h2m4 0h6"/><circle cx="10" cy="4.5" r="2"/><circle cx="6" cy="11.5" r="2"/>',
-    pin: '<path d="M9 1.5l5.5 5.6-2.2.5-2.5 2.5-.9 3.2-6.2-6.2 3.2-.9 2.5-2.5zM5.7 10.3l-4 4"/>',
-    more: '<path d="M3 8h.1M8 8h.1M13 8h.1" stroke-width="2.4"/>',
-    download: '<path d="M8 2v8L5 7m3 3 3-3M2 10v3h12v-3"/>',
-    close: '<path d="M3 3l10 10M13 3 3 13"/>',
-    team: '<circle cx="6" cy="5" r="2.5"/><path d="M1.5 13a4.5 4 0 0 1 9 0M11 3a2.5 2.5 0 0 1 0 5m1 1q2.5 1 2.5 4"/>',
-});
+# -*- coding: utf-8 -*-
+"""历史会话 Web 页面及其宿主能力适配。"""
 
-const root = document.getElementById('root');
-const head = el('div', 'tree-head');
-const host = el('div', 'tree-body');
-const foot = el('div', 'tree-foot');
-const state = {tab:'history', rows:[], projects:[], preferences:{}};
-const expanded = new Set();
-const teams = new Set();
-const teamKey = row => JSON.stringify([row.project, row.team]);
-let prefs = {};
-let query = '';
-let scrollTimer = null;
-const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onInput: value => {
-    query = value.trim().toLowerCase();
-    host.scrollTop = 0;
-    draw();
-}});
-root.append(head, search, host, foot);
-const list = kit.list(host, {
-    key: item => item.kind + ':' + item.id,
-    render: renderRow,
-    virtualThreshold: 100,
-});
+from __future__ import annotations
 
-function control(label, glyph, action, cls = 'tool') {
-    const b = el('button', cls);
-    b.type = 'button';
-    b.title = label;
-    b.setAttribute('aria-label', label);
-    if (glyph) b.append(icon(glyph, cls === 'tool' ? 17 : 18));
-    if (cls !== 'tool') b.append(el('span', 'caption', label));
-    b.onclick = action;
-    return b;
-}
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
 
-function fit(text, cls) {
-    const span = el('span', cls, text);
-    span.dataset.fit = '';
-    span.dataset.query = query;
-    return span;
-}
+from PyQt5.QtCore import QPoint, pyqtSignal
+from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
-function report(error) {
-    kit.toast(error.message || String(error), {tone:'danger'});
-}
+from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
 
-async function act(method, args = {}) {
-    try {
-        const result = await drifox.rpc(method, args);
-        if (!result.ok) throw new Error('操作未生效，请刷新后重试');
-        if (method !== 'close') apply(await drifox.rpc('data'));
-    } catch (e) { report(e); }
-}
+from .webui import WebUIPage
 
-function projectAction(action, project) {
-    return act('project', {action, project});
-}
 
-function apply(data) {
-    if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
-        search.set('');
-        query = '';
-        host.scrollTop = 0;
-        callbacks = [];
-    }
-    Object.assign(state, data);
-    prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', ...state.preferences};
-    const archive = state.tab === 'archived';
-    head.textContent = '';
-    foot.textContent = '';
-    if (archive) {
-        head.append(control('返回聊天', 'chevron', () => switchTab('history'), 'back'));
-    } else {
-        head.append(control('新聊天', 'compose', () => act('new_session'), 'compose'));
-    }
-    head.append(control('筛选项目', 'folder', e => menu(e.currentTarget, projectChoices())));
-    search.querySelector('.hint').textContent = archive ? '搜索归档' : '搜索会话';
-    foot.append(control(archive ? '全部聊天' : '已归档', archive ? 'inbox' : 'archive',
-        () => switchTab(archive ? 'history' : 'archived'), 'archive-link'));
-    draw();
-}
+_FILTER_ALL = "__all__"
 
-function switchTab(tab) {
-    drifox.rpc('switch_tab', {tab}).then(apply).catch(report);
-}
 
-function filterProject(value) {
-    drifox.rpc('filter_project', {value}).then(apply).catch(report);
-}
+def _api(capability: str):
+    try:
+        return caps_for(capability)
+    except Exception:
+        return None
 
-function change(values) {
-    Object.assign(prefs, values);
-    draw();
-    drifox.rpc('preferences', {values:prefs}).then(result => {
-        if (!result.ok) report('侧栏偏好未能保存');
-    }).catch(report);
-}
 
-function toggle(key, value) {
-    const items = new Set(prefs[key]);
-    if (!items.delete(value)) items.add(value);
-    change({[key]:Array.from(items)});
-}
+class HistoryPage(WebUIPage):
+    """项目树历史页，前端由 view.js/view.css 渲染。"""
 
-function nameOf(project) {
-    return Object.hasOwn(prefs.aliases, project) ? prefs.aliases[project] : project;
-}
+    closed = pyqtSignal()
 
-function matches(...fields) {
-    return fields.some(field => field && field.toLowerCase().includes(query));
-}
-
-function treeRows() {
-    const filtered = state.filter !== state.filterAll;
-    const projects = filtered ? [state.filter] : state.projects.filter(p => !prefs.hidden.includes(p));
-    const groups = new Map(projects.map(name => [name, []]));
-    const pins = [];
-    for (const row of state.rows) {
-        if (!groups.has(row.project)) continue;
-        if (query && !matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
-            ...row.members.flatMap(m => [m.name,m.title]))) continue;
-        (row.pinned ? pins : groups.get(row.project)).push(row);
-    }
-    const result = [];
-    if (pins.length) result.push({id:'pins', kind:'label', title:'置顶'}, ...pins);
-    result.push({id:'projects', kind:'label', title:'项目'});
-    const order = new Map(prefs.pinned.map((p,i) => [p,i]));
-    projects.sort((a,b) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity));
-    for (const project of projects) {
-        const rows = groups.get(project);
-        if (query && !rows.length && !matches(project, nameOf(project))) continue;
-        const folded = prefs.folded.includes(project) && !query;
-        result.push({id:project, kind:'project', folded});
-        if (folded) continue;
-        if (prefs.sort === 'oldest') rows.reverse();
-        if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
-        const full = query || expanded.has(project);
-        const visible = full ? rows : rows.slice(0,4);
-        const current = rows.find(r => r.selected);
-        if (current && !visible.includes(current)) visible[3] = current;
-        for (const row of visible) {
-            if (!row.team) {
-                result.push(row);
-                continue;
-            }
-            const opened = teams.has(teamKey(row)) || Boolean(query);
-            result.push({...row, opened, selected:row.selected && !opened});
-            if (opened) {
-                for (const member of row.members) {
-                    result.push({...member, kind:'member', project, desc:member.title, title:member.name});
-                }
-            }
+    def __init__(self, parent=None, context: dict | None = None):
+        self.context = context or {}
+        self._tab = "history"
+        self._filter = _FILTER_ALL
+        self._preferences: dict[str, Any] = {
+            "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent"
         }
-        if (!query && rows.length > 4) result.push({id:project, kind:'more', full});
-    }
-    if (query && result.length === 1) result.push({id:'empty', kind:'empty', title:'没有匹配的会话'});
-    return result;
-}
+        self._member_lookup: dict[str, dict] = {}
+        super().__init__(parent)
 
-function draw() {
-    if (!prefs.hidden) return;
-    const archive = state.tab === 'archived';
-    const rows = archive ? state.rows.filter(r => matches(r.title, r.desc)) : treeRows();
-    if (archive) rows.unshift({id:'archive', kind:'label', title:'已归档'});
-    if (rows.length === 1) rows.push({id:'none',kind:'empty',title:query ? '没有匹配的会话' :
-        archive ? '暂无归档会话' : '通过筛选恢复项目，或点击 ＋ 新建项目'});
-    const height = Math.max(32,Math.round(parseFloat(getComputedStyle(root).fontSize) * 2.38));
-    host.style.setProperty('--row-height', height + 'px');
-    list.update(rows, height);
-}
+    @property
+    def card(self):
+        return self
 
-function renderRow(node, item) {
-    node.textContent = '';
-    node.oncontextmenu = null;
-    node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind;
-    if (item.kind === 'label') {
-        node.append(el('span','grow',item.title));
-        if (item.id === 'projects') {
-            if (state.filter !== state.filterAll) {
-                node.append(control('全部项目','close',() => filterProject(state.filterAll),'reset-filter'));
-            }
-            node.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
-                control('新建项目','plus',() => projectAction('pick_folder')));
+    def build(self) -> None:
+        self.emit("data", self._data())
+
+    def refresh(self) -> None:
+        self.emit("data", self._data())
+
+    def refresh_data(self) -> None:
+        self.refresh()
+
+    def show_card(self) -> None:
+        self.setVisible(True)
+        self.refresh()
+
+    def set_opacity(self, opacity: float) -> None:
+        try:
+            self.setWindowOpacity(max(0.0, min(1.0, float(opacity))))
+        except (RuntimeError, TypeError, ValueError):
+            pass
+
+    def open_project_selector(self) -> None:
+        self.emit("project-panel", True)
+
+    def collapse_project_selector(self) -> None:
+        self.emit("project-panel", False)
+
+    def refresh_project_selector_data(self) -> None:
+        self.refresh()
+
+    @staticmethod
+    def _snapshot() -> dict:
+        reader = _api("window.current")
+        if not callable(reader):
+            return {}
+        try:
+            value = reader() or {}
+            return value if isinstance(value, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _project_names() -> list[str]:
+        for capability, method in (("project.read", "list"), ("session.history", "projects")):
+            api = _api(capability)
+            if api:
+                try:
+                    names = api[method]()
+                    if names:
+                        return sorted({str(name) for name in names if name})
+                except Exception:
+                    pass
+        return []
+
+    @staticmethod
+    def _relative_time(value: str) -> str:
+        if not value:
+            return ""
+        try:
+            return str(format_relative_time(value) or "")
+        except Exception:
+            return str(value)
+
+    @staticmethod
+    def _branch(path: str) -> str:
+        return os.path.basename(path.rstrip("/\\\\")) if path else ""
+
+    def _history_rows(self) -> list[dict]:
+        api = _api("session.history")
+        if not api:
+            return []
+        try:
+            records = api["list"](None, True) or []
+        except Exception:
+            return []
+
+        current_id = str(self._snapshot().get("session_id") or "")
+        self._member_lookup.clear()
+        rows = []
+        for record in records:
+            project = str(record.get("project") or "默认项目")
+            run_id = str(record.get("team_run_id") or "")
+            members = []
+            selected = str(record.get("session_id") or "") == current_id
+            for member in record.get("members") or []:
+                sid = str(member.get("session_id") or "")
+                name = str(member.get("agent_name") or member.get("title") or "团队成员")
+                key = sid or "team-member:" + ":".join(
+                    (run_id, str(member.get("window_id") or ""), name)
+                )
+                self._member_lookup[key] = dict(member)
+                members.append({"id": key, "name": name, "title": str(member.get("title") or "")})
+                selected = selected or bool(sid and sid == current_id)
+            rows.append({
+                "id": f"{run_id}:{project}" if run_id else str(record.get("session_id") or ""),
+                "title": str(record.get("team_name") or record.get("title") or "未命名会话"),
+                "desc": str(record.get("preview") or ""),
+                "project": project,
+                "branch": self._branch(str(record.get("worktree_path") or "")),
+                "team": run_id,
+                "members": members,
+                "selected": selected,
+                "pinned": bool(record.get("pinned", False)),
+                "meta": self._relative_time(str(record.get("last_time") or "")),
+            })
+        return rows
+
+    def _archived_rows(self) -> list[dict]:
+        api = _api("session.history")
+        if not api:
+            return []
+        try:
+            records = api["archived"]() or []
+        except Exception:
+            return []
+
+        rows = []
+        for record in records:
+            path = str(record.get("path") or "")
+            title = str(record.get("title") or "已归档会话")
+            preview = ""
+            last_time = str(record.get("last_time") or "")
+            if path:
+                try:
+                    data = json.loads(Path(path).read_text(encoding="utf-8"))
+                    messages = data.get("messages") or []
+                    title = str(data.get("title") or title)
+                    last_time = str(data.get("last_time") or data.get("saved_at") or last_time)
+                    preview = str(get_message_preview(messages) or "") if messages else ""
+                except (OSError, ValueError, TypeError):
+                    pass
+            rows.append({
+                "id": path or str(record.get("session_id") or title),
+                "path": path,
+                "title": title,
+                "desc": preview,
+                "project": str(record.get("project") or ""),
+                "branch": "",
+                "team": "",
+                "members": [],
+                "selected": False,
+                "pinned": False,
+                "meta": self._relative_time(last_time),
+            })
+        return rows
+
+    def _data(self) -> dict:
+        rows = self._archived_rows() if self._tab == "archived" else self._history_rows()
+        projects = self._project_names()
+        projects.extend(
+            str(row.get("project") or "") for row in rows
+            if row.get("project") and row.get("project") not in projects
+        )
+        projects = sorted(set(projects))
+        snapshot = self._snapshot()
+        project_api = _api("project.read")
+        if project_api:
+            try:
+                current = str(project_api["current"]() or "")
+                if current and current not in projects:
+                    projects.append(current)
+            except Exception:
+                pass
+        return {
+            "tab": self._tab,
+            "rows": rows,
+            "projects": projects,
+            "preferences": dict(self._preferences),
+            "windowId": str(snapshot.get("window_id") or ""),
+            "filter": self._filter,
+            "filterAll": _FILTER_ALL,
+            "finder": sys.platform == "darwin",
         }
-    } else if (item.kind === 'empty') {
-        node.append(el('span','empty-message',item.title));
-    } else if (item.kind === 'more') {
-        node.append(control(item.full ? '收起显示' : '展开显示', null, () => {
-            if (!expanded.delete(item.id)) expanded.add(item.id);
-            draw();
-        },'indent'));
-    } else if (item.kind === 'project') {
-        const p = item.id;
-        const b = control(nameOf(p),item.folded ? 'folded' : 'folder',() => {
-            if (query) { search.set(''); query = ''; }
-            toggle('folded',p);
-        },'project-name');
-        b.title = p;
-        b.lastChild.dataset.fit = '';
-        b.setAttribute('aria-expanded',String(!item.folded));
-        if (prefs.pinned.includes(p)) b.append(icon('pin',13));
-        const more = control('更多项目操作','more',e => projectMenu(e.currentTarget,p));
-        node.append(b,more,control('编辑项目显示名','edit',() => projectAction('alias',p)));
-        node.oncontextmenu = e => {e.preventDefault(); more.click();};
-    } else if (item.kind === 'member') {
-        const b = control(item.name,null,() => act('select',{session_id:item.id}),'member-row');
-        b.title = [item.name,item.desc].filter(Boolean).join(' · ');
-        b.lastChild.dataset.fit = '';
-        b.lastChild.dataset.query = query;
-        if (item.selected) {
-            node.classList.add('current');
-            b.setAttribute('aria-current','true');
-        }
-        node.append(b);
-    } else {
-        renderChat(node,item);
-    }
-}
 
-function renderChat(node,item) {
-    const b = control(item.title, item.pinned ? 'pin' : item.team ? 'team' : null, () => {
-        if (item.team) {
-            const key = teamKey(item);
-            if (query) { search.set(''); query = ''; }
-            if (item.opened) teams.delete(key);
-            else teams.add(key);
-            draw();
-        } else if (item.path) chatMenu(b,item);
-        else act('select',{session_id:item.id});
-    }, item.pinned || item.path ? 'pick' : 'pick indent');
-    b.title = [item.title,item.project,item.branch,item.desc].filter(Boolean).join(' · ');
-    b.replaceChild(fit(item.title,'caption'),b.lastChild);
-    if (item.selected) {
-        node.classList.add('current');
-        b.setAttribute('aria-current','true');
-    }
-    if (item.team) {
-        b.classList.add('team');
-        b.setAttribute('aria-expanded', String(item.opened));
-        b.append(el('span','member-count',item.members.length+' 人'), icon('chevron',12));
-    }
-    const more = control('更多会话操作','more',e => chatMenu(e.currentTarget,item));
-    more.classList.add('chat-more');
-    more.append(el('span','time',item.meta.replace('分钟前','分').replace('小时前','时').replace('天前','天')));
-    node.append(b,more);
-    node.oncontextmenu = e => {e.preventDefault(); more.click();};
-}
+    @staticmethod
+    def _result(ok: bool) -> dict:
+        return {"ok": bool(ok)}
 
-// 操作回调保留在页面。Qt 负责跨越停靠区边界的弹出层、子菜单和键盘导航。
-let menuId = 0;
-let callbacks = [];
-function menu(anchor, items) {
-    const box = anchor.getBoundingClientRect();
-    const id = ++menuId;
-    callbacks = [];
-    function describe(item) {
-        if (item === '-') return null;
-        const {label, icon, checked, children, action} = item;
-        if (children) return {label, icon, children: children.map(describe)};
-        return {label, icon, checked, index: callbacks.push(action) - 1};
-    }
-    drifox.rpc('menu', {id, x:box.left, y:box.bottom, width:window.innerWidth,
-        items:items.map(describe)}).catch(report);
-}
+    def rpc_data(self) -> dict:
+        return self._data()
 
-drifox.on('menu-choice', ({id,index}) => {
-    if (id !== menuId) return;
-    const action = callbacks[index];
-    callbacks = [];
-    if (action) action();
-});
+    def rpc_switch_tab(self, tab: str = "history") -> dict:
+        if tab not in {"history", "archived"}:
+            raise ValueError("未知的历史会话页签")
+        self._tab = tab
+        return self._data()
 
-function settingsMenu(anchor) {
-    const allClosed = state.projects.every(p => prefs.folded.includes(p));
-    const sorting = [['recent','最近更新'],['oldest','最早更新'],['title','按标题']];
-    menu(anchor,[
-        {label:'筛选项目',icon:'folder',children:projectChoices()},
-        {label:'聊天排序方式',icon:'sort',children:sorting.map(([key,label]) =>
-            ({label,checked:key===prefs.sort,action:() => change({sort:key})}))},
-        {label:allClosed?'展开所有项目':'折叠所有项目',icon:'collapse',
-            action:() => change({folded:allClosed?[]:state.projects.slice()})},
-        ...(prefs.hidden.length ? [{label:'恢复隐藏的项目',icon:'refresh',
-            children:prefs.hidden.map(p => ({label:nameOf(p),action:() => toggle('hidden',p)}))}] : []),
-        '-',
-        {label:'导入项目包…',icon:'download',action:() => projectAction('import_archive')},
-        {label:'导入会话 JSON…',icon:'external',action:() => act('import_sessions')},
-    ]);
-}
+    def rpc_filter_project(self, value: str = _FILTER_ALL) -> dict:
+        self._filter = str(value or _FILTER_ALL)
+        return self._data()
 
-function projectChoices() {
-    return [{label:'全部项目',checked:state.filter===state.filterAll,
-        action:() => filterProject(state.filterAll)},'-', ...state.projects.map(p =>
-        ({label:nameOf(p),checked:p===state.filter,action:() => filterProject(p)}))];
-}
+    def rpc_preferences(self, values: dict | None = None) -> dict:
+        if not isinstance(values, dict):
+            return self._result(False)
+        allowed = {"pinned", "folded", "hidden", "aliases", "sort"}
+        self._preferences.update({key: value for key, value in values.items() if key in allowed})
+        return self._result(True)
 
-function projectMenu(anchor,p) {
-    const pinned = prefs.pinned.includes(p);
-    menu(anchor,[
-        {label:pinned?'取消置顶':'置顶',icon:'pin',action:() => toggle('pinned',p)},
-        {label:'编辑显示名…',icon:'edit',action:() => projectAction('alias',p)},'-',
-        {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},
-        {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},'-',
-        {label:'归档聊天…',icon:'archive',action:() => projectAction('archive_chats',p)},'-',
-        {label:prefs.hidden.includes(p)?'恢复到侧栏':'移出侧栏',icon:'close',action:() => {
-            toggle('hidden',p);
-            if (state.filter === p) filterProject(state.filterAll);
-        }},
-    ]);
-}
+    def rpc_new_session(self) -> dict:
+        api = _api("session.manage")
+        return self._result(bool(api and api["new"]()))
 
-function chatMenu(anchor,item) {
-    const sid = item.id;
-    if (item.path) {
-        menu(anchor,[
-            {label:'恢复会话',icon:'refresh',action:() => act('restore',{path:item.path})},'-',
-            {label:'彻底删除…',icon:'trash',danger:true,action:() => act('delete_archived',{path:item.path})},
-        ]);
-    } else if (item.team) {
-        menu(anchor,[
-            {label:'恢复整个团队',icon:'team',action:() => act('team',{action:'restore',run_id:item.team})},
-            '-',
-            {label:'归档整个团队',icon:'archive',action:() => act('team',{action:'archive',run_id:item.team})},
-        ]);
-    } else {
-        const targets = state.projects.filter(p => p!==item.project);
-        menu(anchor,[
-            {label:item.pinned?'取消置顶':'置顶',icon:'pin',action:() => act('pin',{session_id:sid,pinned:!item.pinned})},
-            ...(targets.length ? [{label:'移动到项目',icon:'folder',children:targets.map(p =>
-                ({label:nameOf(p),action:() => act('move',{session_id:sid,project:p})}))}] : []),'-',
-            {label:'归档',icon:'archive',action:() => act('archive',{session_id:sid})},
-        ]);
-    }
-}
+    def rpc_select(self, session_id: str = "") -> dict:
+        if not session_id:
+            return self._result(False)
+        member = self._member_lookup.get(session_id)
+        if member is not None:
+            api = _api("team.session")
+            return self._result(bool(api and api["enter_member"](member)))
+        api = _api("session.manage")
+        return self._result(bool(api and api["select"](session_id)))
 
-drifox.on('data',apply);
-drifox.on('load-error',message => {
-    host.textContent = '';
-    host.append(control(message+'，点击重试','refresh',() => drifox.rpc('data').then(apply).catch(report),'retry'));
-});
-drifox.on('project-panel',open => {
-    if (open) menu(head, projectChoices());
-});
-drifox.on('reveal-project',p => {
-    if (prefs.folded.includes(p) || prefs.hidden.includes(p)) {
-        change({folded:prefs.folded.filter(v=>v!==p),hidden:prefs.hidden.filter(v=>v!==p)});
-    }
-    const index = list.items.findIndex(r=>r.kind==='project' && r.id===p);
-    if (index<0) return;
-    if (list.isVirtual()) list.scrollToIndex(index);
-    else host.children[index]?.scrollIntoView({block:'nearest'});
-});
-document.addEventListener('keydown',e => {
-    if (e.key === '/' && e.target!==search.input) {
-        e.preventDefault();
-        search.focus();
-    }
-});
-const theme = window.__applyTheme;
-window.__applyTheme = css => {
-    theme(css);
-    apply(state);
-};
+    def rpc_pin(self, session_id: str = "", pinned: bool = False) -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["set_pinned"](session_id, pinned)))
+
+    def rpc_move(self, session_id: str = "", project: str = "") -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["move_to_project"](session_id, project)))
+
+    def rpc_archive(self, session_id: str = "") -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["archive"](session_id)))
+
+    def rpc_team(self, action: str = "", run_id: str = "") -> dict:
+        api = _api("team.session")
+        fn = api.get(action) if api else None
+        return self._result(bool(callable(fn) and fn(run_id)))
+
+    def rpc_restore(self, path: str = "") -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["restore"](path)))
+
+    def rpc_delete_archived(self, path: str = "") -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["delete_archived"](path)))
+
+    def rpc_import_sessions(self) -> dict:
+        api = _api("session.history.write")
+        if not api:
+            return self._result(False)
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "导入会话", "", "会话 JSON (*.json);;所有文件 (*)"
+        )
+        return self._result(all(bool(api["import"](path)) for path in paths) if paths else True)
+
+    def rpc_project(self, action: str = "", project: str = "") -> dict:
+        if action == "alias":
+            aliases = dict(self._preferences.get("aliases") or {})
+            current = str(aliases.get(project) or project)
+            value, accepted = QInputDialog.getText(self, "编辑项目显示名", "显示名称", text=current)
+            if accepted and value.strip():
+                aliases[project] = value.strip()
+                self._preferences["aliases"] = aliases
+            return self._result(True)
+        if action == "archive_chats":
+            return self._archive_project_chats(project)
+        api = _api("project.write")
+        fn = api.get(action) if api else None
+        if not callable(fn):
+            return self._result(False)
+        result = fn() if action in {"pick_folder", "import_archive"} else fn(project)
+        return self._result(bool(result))
+
+    def _archive_project_chats(self, project: str) -> dict:
+        if not project:
+            return self._result(False)
+        history = _api("session.history")
+        write = _api("session.history.write")
+        teams = _api("team.session")
+        if not history or not write:
+            return self._result(False)
+        rows = history["list"](project, True) or []
+        if not rows:
+            return self._result(True)
+        answer = QMessageBox.question(
+            self, "归档项目会话",
+            f"将归档“{project}”中的 {len(rows)} 条会话，是否继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return self._result(True)
+        ok = True
+        for row in rows:
+            run_id = str(row.get("team_run_id") or "")
+            if run_id and teams:
+                ok = bool(teams["archive"](run_id)) and ok
+            else:
+                ok = bool(write["archive"](str(row.get("session_id") or ""))) and ok
+        return self._result(ok)
+
+    def rpc_menu(self, id: int, x: float, y: float, width: int, items: list) -> None:
+        del width
+        from .tree_menu import build_menu
+
+        menu = build_menu(self, items)
+        view = self.view
+        point = view.mapToGlobal(QPoint(round(x), round(y))) if view else self.mapToGlobal(QPoint(0, 0))
+        chosen = menu.exec_(point)
+        if chosen is not None and chosen.data() is not None:
+            self.emit("menu-choice", {"id": id, "index": int(chosen.data())})
+
+    def rpc_close(self) -> dict:
+        self.closed.emit()
+        self.hide()
+        return self._result(True)
