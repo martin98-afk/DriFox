@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from PyQt5.QtCore import QPoint, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, pyqtSignal
 from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
@@ -256,13 +256,7 @@ class HistoryPage(WebUIPage):
         else:
             api = _api("session.manage")
             selected = bool(api and api["select"](session_id))
-        if selected:
-            QTimer.singleShot(0, self._close_after_select)
         return self._result(selected)
-
-    def _close_after_select(self) -> None:
-        self.closed.emit()
-        self.hide()
 
     def rpc_pin(self, session_id: str = "", pinned: bool = False) -> dict:
         api = _api("session.history.write")

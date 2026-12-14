@@ -23,6 +23,9 @@
 重构不会波及你的插件。
 """
 
+from . import kit_css as kit_css
+from . import kit_js as kit_js
+from . import tokens as tokens
 from .page import WebUIPage
 
 __all__ = ["WebUIPage"]
