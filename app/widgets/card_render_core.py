@@ -4072,7 +4072,9 @@ _SKELETON_CACHE_MAX = 48
 # v159：流式补丁在已挂载的 iframe 两侧更新 DOM，保留其父节点和绘制状态。
 # v160：正文切片和完成态共用逐帧揭示，续写沿用段落或列表项的行内位置。
 # v161：工具图片按钮的预览事件和焦点样式。
-_SKELETON_CACHE_VERSION = 161
+# v162：有序列表序号改绝对定位——松散列表的 <li> 正文被 <p> 包裹时，
+#   inline-block 的 ::before 后跟块级 <p> 会被拆成两行（数字独占一行）。
+_SKELETON_CACHE_VERSION = 162
 
 
 def _js_literal(value) -> str:

@@ -59,6 +59,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | "标题栏加常驻 tab""顶部 tab 入口" | **标题栏常驻 tab** | `templates-entries.md` |
 | "右侧加个页""工作台加 tab""常驻内容页" | **右侧工作台页** | `templates-workbench.md` |
 | "界面用 HTML/JS 写""内嵌网页""接 xterm/播放器/图表库" | **混合 UI（Qt 壳 + WebEngine）** | 转 plugin-creator 的 `plugin-creator/references/hybrid-web-ui.md` |
+| "界面要现代软件观感""要动画""列表很长要流畅" | **Web 页面应用（推荐）** | `templates-webui.md`（复制 `assets/webui/` 到插件 `ui/`） |
 | "独立弹窗""弹出窗口""独立出软件窗口""工具窗" | **独立弹窗** | `templates-window.md` |
 | "回复底部增加折叠面板""像更改栏一样显示摘要" | **消息卡内嵌面板** | `templates-card-slots.md` §16.7 |
 | "消息卡片加按钮""用户消息按钮""页脚加信息""页脚统计" | **消息卡片槽位** | `templates-card-slots.md` |
@@ -91,6 +92,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | 3 声明式配置 | plugin-config.md | 设置项/config_schema/API Key 存储（服务商/模型选择统一范式见 pitfalls.md §39） |
 | 3 工作台页 | templates-workbench.md | 右侧工作台页 |
 | 3 独立弹窗 | templates-window.md | 独立顶级窗口（register_window） |
+| 3 Web 页面应用 | templates-webui.md | HTML/CSS/JS 界面，复制 `assets/webui/` 统一视觉与性能 |
 | 3 卡片槽位 | templates-card-slots.md | 消息卡内嵌面板、页脚按钮与统计 |
 | 3 插件级骨架 | templates-plugins.md | register_ui/plugin.json/_vendor |
 | 4 控件选型 | widgets.md | 控件索引与设计原则 |

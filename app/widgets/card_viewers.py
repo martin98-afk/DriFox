@@ -3248,7 +3248,8 @@ class CodeWebViewer(ServoView):
                 /* Servo 0.8 的列表 marker 不递增（<ol> 全显示 0.，counter() 也不支持）：
                    序号由 Python number_ordered_lists 写进 data-n，这里画出来。 */
                 ol {{ list-style: none; }}
-                ol > li::before {{ content: attr(data-n) ". "; display: inline-block; width: 20px; margin-left: -20px; color: var(--text-muted); }}
+                ol > li {{ position: relative; }}
+                ol > li::before {{ content: attr(data-n) ". "; position: absolute; left: -20px; width: 20px; color: var(--text-muted); }}
                 strong {{ color: var(--text) !important; font-weight: 600; }}
                 em {{ color: var(--text-secondary) !important; font-style: italic; }}
                 code:not(.code-content *):not(pre code) {{ 
