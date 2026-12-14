@@ -482,6 +482,17 @@ def test_cap_max_tokens_none_passes_through(transport):
     assert out["extra_body"]["max_tokens"] == 200000
 
 
+def test_empty_max_output_is_not_sent(transport):
+    """空串「最大输出」不得进请求体，否则网关 422（max_tokens 期望整数收到 ""）。
+
+    模型参数页曾以空串落盘；传输器用 `is not None` 放行空串，钳制函数
+    int("") 抛异常后原样透传，最终发出 max_tokens: "" 被上游拒。
+    """
+    out = transport.build_request_kwargs({"模型名称": "gpt-4o", "最大输出": ""})
+    assert "max_tokens" not in out["extra_body"]
+    assert "max_completion_tokens" not in out["extra_body"]
+
+
 # ---------- 14. 模型级流式能力声明（worker 消费，替代模型名硬编码） ----------
 
 

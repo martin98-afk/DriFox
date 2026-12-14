@@ -210,7 +210,8 @@ class OpenAIResponsesTransport:
         if reasoning:
             kwargs["reasoning"] = reasoning
         max_output = llm_config.get("最大输出")
-        if max_output is not None:
+        # 空串是未填写的存量值，视为未设置（发出会被网关判为非法 max_output_tokens）
+        if max_output not in (None, ""):
             kwargs["max_output_tokens"] = (
                 cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
             )

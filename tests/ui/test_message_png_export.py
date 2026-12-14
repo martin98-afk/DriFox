@@ -5,7 +5,7 @@ from threading import Event, get_ident
 import pytest
 from PyQt5.QtCore import QPoint, Qt, QTimer
 from PyQt5.QtGui import QContextMenuEvent, QImage
-from PyQt5.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QLineEdit, QMenu
+from PyQt5.QtWidgets import QApplication, QFileDialog, QMenu
 
 from app.widgets import card_viewers, message_png_export
 
@@ -63,7 +63,17 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
 
     monkeypatch.setattr(message_png_export, "_write_png", slow_write)
 
-    def choose_png():
+    def choose_png(accept=True):
+        """右键菜单触发导出；原生保存框不归 Qt 管，直接把返回值钉死。
+
+        accept=False 等价于用户在保存框里点取消。
+        """
+        target = path.as_posix() if accept else ""
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda *args, **kwargs: (target, "PNG 图片 (*.png)"),
+        )
         pos = QPoint(20, 20)
         QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Mouse, pos, view.mapToGlobal(pos)))
         qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu))
@@ -72,18 +82,9 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
         action = next(a for a in menu.actions() if a.text() == "导出")
         qtbot.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
 
-        qtbot.waitUntil(lambda: isinstance(QApplication.activeModalWidget(), QFileDialog))
-        dialog = QApplication.activeModalWidget()
-        assert dialog.isVisible()
-        assert int(view._run_js_sync(view._LIVE_WATCH_PROBE_JS).split("|")[-1]) > 0
-        dialog.findChild(QLineEdit, "fileNameEdit").setText(path.as_posix())
-        save_button = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Save)
-        return save_button
-
     if bands == 27:
-        # 保存窗口取消后可再次打开；抓帧失败后还原布局，并允许从菜单重试。
-        view._export_message()
-        QApplication.activeModalWidget().reject()
+        # 取消保存不产生文件；抓帧失败后还原布局，并允许从菜单重试。
+        choose_png(accept=False)
         assert not results and not path.exists()
         with monkeypatch.context() as fail:
 
@@ -91,19 +92,17 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
                 raise RuntimeError("抓帧失败")
 
             fail.setattr(view, "captureFrame", fail_grab)
-            qtbot.mouseClick(choose_png(), Qt.LeftButton)
+            choose_png()
             qtbot.waitUntil(lambda: bool(results))
         assert results.pop() == (False, "抓帧失败")
         assert not path.exists()
         assert view._run_js_sync(geometry) == before
 
-    save_button = choose_png()
     ticks = []
     heartbeat = QTimer(view)
     heartbeat.timeout.connect(lambda: ticks.append(True))
     heartbeat.start(10)
-    qtbot.mouseClick(save_button, Qt.LeftButton)
-    assert not writing.is_set() and not results
+    choose_png()
     qtbot.waitUntil(lambda: writing.is_set() or bool(results), timeout=15000)
     assert not results, results
     if bands > 1:

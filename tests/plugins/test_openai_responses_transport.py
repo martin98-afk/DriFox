@@ -195,6 +195,12 @@ def test_request_kwargs_clamps_max_output(transport):
     assert kwargs["max_output_tokens"] == 32000
 
 
+def test_request_kwargs_empty_max_output_not_sent(transport):
+    """空串「最大输出」不得进请求体（网关要求整数，收到 "" 报 422）。"""
+    kwargs = transport.build_request_kwargs(_cfg(最大输出=""), [{"type": "message"}], None, None, None)
+    assert "max_output_tokens" not in kwargs
+
+
 def test_summary_dropped_when_gateway_rejects(transport):
     """网关拒绝 summary → 去掉该参数重发一次（第二次请求不带 summary）"""
     calls = []
