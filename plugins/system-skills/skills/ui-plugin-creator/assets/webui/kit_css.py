@@ -20,12 +20,17 @@ NAME = "kit"
 
 STYLE = """
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
+/* 高度链必须从 html 一路到 #root 都是 100%：
+   #root 写 height:100% 但 html/body 没定高时，百分比高度会退化成 auto，
+   整页就随内容长高 —— 虚拟列表随之失去「一屏」概念，全部行都会被渲染。 */
+html, body { margin: 0; padding: 0; height: 100%; }
 body {
-    /* 共享宿主只接受透明文档：底色由 QWidget 父层提供 */
-    background: transparent;
+    /* WebView 创建的 Servo 视图不透明（未传 transparent），页面不自铺底就是白底。
+       深色主题下白底配浅字完全读不出来，所以这里必须铺主题底。 */
+    background: var(--page);
     color: var(--text);
-    font-size: 1em;
+    /* font-size / font-family 由 <style id="theme"> 的 font_css() 统一给：
+       这里写死会盖过用户字号设置（同选择器、后加载者胜）。 */
     line-height: 1.55;
     -webkit-font-smoothing: antialiased;
     touch-action: manipulation;

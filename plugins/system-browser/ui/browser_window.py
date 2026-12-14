@@ -100,9 +100,11 @@ class BrowserWindowCard(QWidget):
         self._start_tiles: List[dict] = []
         self._start_recent: List[dict] = []
 
+        self._trace_host_titlebar("browser.card.init.before_ui")
         self._setup_ui()
         self._setup_shortcuts()
         self._new_tab()
+        self._trace_host_titlebar("browser.card.init.after_first_tab")
         # 主题实时刷新：主程序 theme_manager reload 时回调 refresh_theme()
         try:
             from app.plugins.sdk import theme_manager
@@ -111,14 +113,22 @@ class BrowserWindowCard(QWidget):
         except Exception:
             pass
 
+    def _trace_host_titlebar(self, stage: str, details: str = "") -> None:
+        host = self.window()
+        trace = getattr(host, "_trace_mac_titlebar_state", None)
+        if callable(trace):
+            trace(stage, details)
+
     def set_context_provider(self, provider):
         self._context_provider = provider
 
     def show_card(self):
         """浮动卡片显示时调用（registry 拉模型）"""
+        self._trace_host_titlebar("browser.show_card.before")
         self.refresh_theme()
         self._refresh_panels()
         self.setVisible(True)
+        self._trace_host_titlebar("browser.show_card.after")
 
     def refresh_theme(self):
         self._apply_theme()
@@ -295,7 +305,14 @@ class BrowserWindowCard(QWidget):
         if entry["view"] is not None:
             return entry["view"]
 
+        self._trace_host_titlebar("browser.view_create.before")
         view = BrowserView(self._stack)
+        view_details = (
+            f"view_is_window={view.isWindow()} "
+            f"view_native={view.testAttribute(Qt.WA_NativeWindow)} "
+            f"view_uses_host_window={view.window() is self.window()}"
+        )
+        self._trace_host_titlebar("browser.view_create.after", view_details)
         view.openLinkRequested.connect(self._new_tab)
         view.saveLinkRequested.connect(self._save_link)
         view.startPageRequested.connect(self._on_start_page_requested)

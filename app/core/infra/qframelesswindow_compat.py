@@ -20,10 +20,9 @@ Objective-C 调用：
 同一天 showNormal 同样 513ms（15:29:54）、showMaximized 527ms（15:34:57）。
 用户点最大化/还原按钮时窗口要重绘多帧，每帧都摊一遍 7 次 AppKit 调用。
 
-修复：接管 ``_hideSystemTitleBar``，用 (NSWindow 身份, styleMask, showButton)
-做缓存键，三者都没变时直接返回。styleMask 仍会读一次（单次 ObjC 调用，
-远低于 7 次写调用），保证外部改动（如 ``_refresh_mac_fullsize_content``
-的「先摘后戴」）能穿透缓存。
+修复：接管 ``_hideSystemTitleBar``，用 (NSWindow 编号, styleMask, 标题栏透明度, 标题可见状态, showButton)
+做缓存键。只要这些外观状态变化，就会重新应用原生标题栏隐藏设置。浏览器卡片创建期间，
+Qt 会在 styleMask 不变时把 titlebarAppearsTransparent 改为 False，旧缓存会漏掉这次变化。
 
 调用时机：任何 MacFramelessWindow 实例创建之前即可（仅类属性赋值），
 由 main.py 在 import 段调用。幂等，重复调用无害。
@@ -56,6 +55,8 @@ def patch_qframelesswindow_mac() -> None:
             return original(self, showButton)
         try:
             mask = int(ns_window.styleMask())
+            transparent = bool(ns_window.titlebarAppearsTransparent())
+            title_visibility = int(ns_window.titleVisibility())
         except Exception:  # noqa: BLE001 - 原生对象失效时退回原实现
             return original(self, showButton)
         # 身份用 NSWindow 的 windowNumber（AppKit 分配的唯一编号），而不是
@@ -66,11 +67,21 @@ def patch_qframelesswindow_mac() -> None:
             ns_id = int(ns_window.windowNumber())
         except Exception:  # noqa: BLE001 - 取不到编号时退回 id
             ns_id = id(ns_window)
-        key = (ns_id, mask, bool(showButton))
+        key = (ns_id, mask, transparent, title_visibility, bool(showButton))
         if getattr(self, "_drifox_titlebar_key", None) == key:
             return None
-        self._drifox_titlebar_key = key
-        return original(self, showButton)
+        result = original(self, showButton)
+        try:
+            self._drifox_titlebar_key = (
+                int(ns_window.windowNumber()),
+                int(ns_window.styleMask()),
+                bool(ns_window.titlebarAppearsTransparent()),
+                int(ns_window.titleVisibility()),
+                bool(showButton),
+            )
+        except Exception:  # noqa: BLE001 - 读取恢复后的原生状态失败时使缓存失效
+            self._drifox_titlebar_key = None
+        return result
 
     _hideSystemTitleBar._drifox_cached = True  # type: ignore[attr-defined]
     MacFramelessWindow._hideSystemTitleBar = _hideSystemTitleBar

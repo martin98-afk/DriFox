@@ -50,13 +50,23 @@ const ICONS = {
     edit: '<path d="M11.5 2.5l2 2L6 12H4v-2zM10 4l2 2"/>',
     star: '<path d="M8 2.2l1.8 3.7 4 .5-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4L2.2 6.4l4-.5z"/>',
 };
-function icon(name, size) {
+/* Servo 的 SVG 内 stroke 不跟随 CSS color（会落成近黑，深色主题下完全看不见），
+   所以图标必须显式给具体色值。取主题变量解析后的实际颜色，跟着换肤走。 */
+function themeColor(name, fallback) {
+    try {
+        const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+        return value || fallback;
+    } catch (e) {
+        return fallback;
+    }
+}
+function icon(name, size, color) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 16 16');
     svg.setAttribute('width', String(size || 16));
     svg.setAttribute('height', String(size || 16));
     svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke', color || themeColor('--text-secondary', '#b9b3c2'));
     svg.setAttribute('stroke-width', '1.5');
     svg.setAttribute('stroke-linecap', 'round');
     svg.setAttribute('stroke-linejoin', 'round');
@@ -304,6 +314,11 @@ kit.tabs = function (items, opts) {
         const btn = buttons.get(key);
         if (!btn) return;
         let tag = btn.querySelector('.count');
+        if (count == null) {
+            // 传 null/undefined = 不显示计数（切到归档页签时不展示历史条数）
+            if (tag) tag.remove();
+            return;
+        }
         if (!tag) { tag = el('span', 'count'); btn.appendChild(tag); }
         tag.textContent = String(count);
     };
@@ -426,18 +441,24 @@ kit.list = function (host, opts) {
     let spacer = null;
     let viewport = null;
     let scheduled = false;
+    let emptyNode = null;
+    let adopted = false;
 
     function teardown() {
         for (const node of nodes.values()) node.remove();
         nodes.clear();
         if (spacer) spacer.remove();
         if (viewport) viewport.remove();
-        spacer = viewport = null;
+        if (emptyNode) emptyNode.remove();
+        spacer = viewport = emptyNode = null;
         host.classList.remove('list-virtual');
         host.classList.add('list');
     }
     function setup(nextVirtual) {
         teardown();
+        // 宿主可能被外部塞过首屏骨架屏；列表接管后这些节点不再归任何人管，
+        // 不清就会永久留在列表下方（表现为一屏「光条」）。
+        host.textContent = '';
         virtual = nextVirtual;
         if (virtual) {
             host.classList.remove('list');
@@ -445,6 +466,11 @@ kit.list = function (host, opts) {
             spacer = el('div', 'spacer');
             viewport = el('div', 'viewport');
             host.append(spacer, viewport);
+        }
+        if (o.empty) {
+            emptyNode = o.empty();
+            emptyNode.hidden = true;
+            host.appendChild(emptyNode);
         }
     }
     function range() {
@@ -457,14 +483,37 @@ kit.list = function (host, opts) {
     }
     function render() {
         scheduled = false;
+        // 自愈：外部若清空过宿主（如空态用 textContent='' 抹掉内容），
+        // spacer/viewport 会一起被删。此时 virtual 标志仍是 true，不重建
+        // 就永远回不到虚拟滚动 —— 表现为「上千行全部渲染、页面被拉长」。
+        if (virtual && (!spacer || !viewport || !host.contains(spacer) || !host.contains(viewport))) {
+            const keep = virtual;
+            teardown();
+            virtual = null;
+            if (keep) setup(true);
+        }
+        if (o.empty && (!emptyNode || !host.contains(emptyNode))) {
+            emptyNode = o.empty();
+            host.appendChild(emptyNode);
+        }
         if (!items.length) {
             for (const node of nodes.values()) node.remove();
             nodes.clear();
             if (spacer) spacer.style.height = '0px';
+            if (emptyNode) emptyNode.hidden = false;
             return;
         }
         const wantVirtual = items.length > threshold;
         if (virtual !== wantVirtual) setup(wantVirtual);
+        // 插件可能在挂载时往宿主 append 首屏占位（骨架屏）。首次渲染必须清掉，
+        // 否则那些节点不归本组件管，会永久留在列表下方（一屏「光条」）。
+        if (!adopted) {
+            adopted = true;
+            for (const child of Array.from(host.children)) {
+                if (child === spacer || child === viewport || child === emptyNode) continue;
+                child.remove();
+            }
+        }
         const [start, end] = range();
         const wanted = new Map();
         for (let i = start; i < end; i += 1) wanted.set(String(keyOf(items[i])), i);
@@ -495,6 +544,7 @@ kit.list = function (host, opts) {
             if (parent.children[i] !== ordered[i]) parent.insertBefore(ordered[i], parent.children[i] || null);
         }
         if (virtual) spacer.style.height = (items.length * rowHeight) + 'px';
+        if (emptyNode) emptyNode.hidden = items.length > 0;
         scheduleFit(parent);
     }
     function schedule() {

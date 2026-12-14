@@ -321,3 +321,56 @@ class TestSkillsPage:
         monkeypatch.setattr(card, "_refresh_skills_summary", lambda: None)
         card._sync_skill_states()
         section.push_values.assert_called_once_with({"skill:a": True, "skill:b": False})
+class TestWidthChangeHeight:
+    """宽度变化后不得用旧宽度量出的高度撑控件（下方留白 + 桥回执被拖慢）。
+
+    回归背景（2026-12-14）：窄模式滚动到底再恢复宽窗口，控件仍按窄模式
+    测得的 12772px 撑开，实际内容只有 7524px，底部成片空白；等 JS 报来
+    新高度要 2.2s（旧高度逼 Servo 合成与内容不符的大表面，实测回执
+    53ms -> 1170ms）。
+    """
+
+    def _page(self):
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__["_content_height"] = 12772
+        page.__dict__["_content_width"] = 470
+        page.__dict__["_committed_height"] = 12772
+        page.__dict__["_applying_height"] = False
+        page.__dict__["_width_sync_pending"] = False
+        requested = []
+        page.__dict__["_request_height"] = lambda: requested.append(True)
+        page.__dict__["width"] = lambda: 1100
+        page.__dict__["_height_cap"] = lambda: 16000
+        page.__dict__["_outer_area"] = lambda: None
+        page.__dict__["_wheel_forwarder"] = None
+        page.__dict__["_scroll_restore"] = None
+        page.__dict__["_inner_scroll"] = False
+        page.__dict__["_sync_render_visibility"] = lambda *a: None
+        page.__dict__["mapTo"] = lambda *a: None
+        page.__dict__["height"] = lambda: 0
+        page.__dict__["setFixedHeight"] = lambda h: requested.append(("height", h))
+        return page, requested
+
+    def test_width_change_requests_height_instead_of_committing_stale(self):
+        page, requested = self._page()
+        page._apply_height()
+        assert requested == [True], "宽度变了必须索取新高度，不能提交旧宽度的高度"
+
+    def test_same_width_commits_normally(self):
+        page, requested = self._page()
+        page.__dict__["width"] = lambda: 470
+        page._apply_height()
+        assert ("height", 12772) in requested
+
+    def test_commit_height_records_measured_width(self):
+        page, _ = self._page()
+        page.__dict__["_deferred_height"] = None
+        page.__dict__["_deferred_normal"] = False
+        page.__dict__["_placeholder_height"] = 0
+        page.__dict__["_resume_until"] = 0.0
+        page.__dict__["_apply_height"] = lambda: None
+        page.commit_height(7524)
+        assert page._content_height == 7524
+        assert page._content_width == 1100, "高度必须绑定测量时的宽度"

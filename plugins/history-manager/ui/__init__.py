@@ -1,18 +1,8 @@
 # -*- coding: utf-8 -*-
 """history-manager 插件 UI 注册入口
 
-职责：
-- 注册对话左侧停靠区浮动卡「历史会话」（``card_id="history-manager"``，
-  ``container="left"``，默认常驻显示），页面自带 ``HistoryCard``（搜索 /
-  项目选择折叠面板 / 会话列表）与自拉数据逻辑（``HistoryManager`` 全局单例）。
-  项目选择面板使用插件自包含组件 ``ProjectSelectorCardContent``（首行「全部项目」），
-  面板数据的拉取/展开由宿主标题栏项目 icon 经服务入口驱动（见下）。
-  左侧栏顶部系统插件区自动派生按钮（浮动卡兼容映射）。
-- 注册 ``HistoryService``（``SERVICE_NAME="history"``）：宿主 ``MainWidget``
-  通过 ``_history_card`` / ``_history_popup_card`` 代理属性读取页面与卡片，
-  会话操作仍由窗口方法实现（页内信号转发）。
-
-注册后自动获得 ``/history`` 命令（``UIPluginRegistry`` 命令账本联动注册）。
+左侧浮动卡通过 HistoryService 向宿主提供刷新、项目筛选和旧卡片代理。
+页面通过插件能力读取历史并执行操作，注册后同时获得 /history 命令。
 """
 
 from loguru import logger
@@ -27,7 +17,7 @@ class HistoryService:
 
         svc = UIPluginRegistry.get_instance().get_service("history")
         svc.page   # HistoryPage（工作台页）
-        svc.card   # HistoryCard（会话列表）
+        svc.card   # HistoryPage（兼容旧卡片接口）
     """
 
     SERVICE_NAME = "history"
@@ -78,7 +68,7 @@ def register_ui(registry) -> None:
     Args:
         registry: UIPluginRegistry 单例
     """
-    from .history_page import HistoryPage
+    from .history_web_page import HistoryPage
 
     service = HistoryService()
 

@@ -8,6 +8,7 @@ Windows 原生保留 Aero Snap / 摇动 / 任务栏预览 / DWM 阴影。
 """
 
 import contextlib
+import os
 import platform
 import time
 from collections import OrderedDict
@@ -2304,7 +2305,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if cur is not None:
             cur._workbench_visible_memory = visible
         self._wb_collapsed_by_squeeze = False
+        self._trace_mac_titlebar_state(f"workbench.set_visible.before:{visible}")
         self._apply_workbench_visible(visible, animate)
+        self._trace_mac_titlebar_state(f"workbench.set_visible.after:{visible}")
 
     def _apply_workbench_visible(self, visible: bool, animate: bool) -> None:
         """将显隐状态应用到共享窗格，布局调整仅调用此方法。"""
@@ -7008,12 +7011,48 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         )
         self._suppress_drag_detection = False
 
+    def _trace_mac_titlebar_state(self, stage: str, details: str = "") -> None:
+        """仅在 DRIFOX_TRACE_MAC_TITLEBAR=1 时记录 AppKit 标题栏状态。"""
+        if not _IS_MAC or os.environ.get("DRIFOX_TRACE_MAC_TITLEBAR") != "1":
+            return
+        try:
+            import Cocoa
+            from qframelesswindow.utils.mac_utils import getNSWindow
+
+            ns_window = getNSWindow(int(self.winId()))
+            style_mask = int(ns_window.styleMask())
+            full_size_flag = int(Cocoa.NSFullSizeContentViewWindowMask)
+            window_number = int(ns_window.windowNumber())
+            transparent = bool(ns_window.titlebarAppearsTransparent())
+            title_visibility = int(ns_window.titleVisibility())
+            frame = ns_window.frame()
+            content_view = ns_window.contentView()
+            content_frame = content_view.frame() if content_view is not None else None
+            logger.info(
+                "[mac-titlebar-probe] stage={} t_ns={} window={} style_mask={} full_size={} "
+                "transparent={} title_visibility={} frame={} content_frame={} qt_geometry={} details={}",
+                stage,
+                time.monotonic_ns(),
+                window_number,
+                style_mask,
+                bool(style_mask & full_size_flag),
+                transparent,
+                title_visibility,
+                frame,
+                content_frame,
+                self.geometry(),
+                details,
+            )
+        except Exception:
+            logger.exception("[mac-titlebar-probe] state read failed at stage={}", stage)
+
     def showEvent(self, event):
         """仅首次显示时固定默认几何（标准系统窗口自带阴影/边框/圆角）
 
         运行中用户可自由拖动/缩放窗口，不再重置；重启后恢复默认居中。
         """
         super().showEvent(event)
+        self._trace_mac_titlebar_state("main.show_event.after_super")
         # 原生窗口能力补全（边缘 resize + Aero Snap）+ Win11 DWM 圆角 / 压掉
         # 边框描边。hwnd 会因 setWindowFlags / 跨屏 DPI 变化重建，DWM 属性随之
         # 丢失，故每次显示都重设一遍（内部幂等）。
@@ -7053,6 +7092,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # macOS：close→show 循环后修复标题栏错位（见 _refresh_mac_fullsize_content）
         if _IS_MAC and QApplication.platformName() == "cocoa":
             self._refresh_mac_fullsize_content()
+        self._trace_mac_titlebar_state("main.show_event.after_refresh")
         # [T30] 窗口重新显示可见性恢复点：补刷隐藏期置脏的顶层容器
         self._refresh_theme_dirty_frames()
 
@@ -7081,10 +7121,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except ImportError:
             return
 
-        def _apply():
+        def _apply(phase: str) -> None:
             try:
                 if not self.isVisible():
                     return
+                self._trace_mac_titlebar_state(f"mac.refresh.{phase}.before")
                 # NSWindow 可能已被 Qt 重建：让库重新绑定当前窗口并重设
                 # titlebar（含交通灯可见性，幂等，失败不阻断摘戴）
                 try:
@@ -7103,13 +7144,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 ns_window.setTitlebarAppearsTransparent_(True)
                 ns_window.setTitleVisibility_(Cocoa.NSWindowTitleHidden)
                 ns_window.setMovable_(False)
+                self._trace_mac_titlebar_state(f"mac.refresh.{phase}.after")
             except Exception:
                 logger.warning("[mac] 刷新 fullSizeContentView 失败", exc_info=True)
 
-        _apply()
+        _apply("immediate")
         # orderFront 后 AppKit 可能还有一次异步布局，事件循环空转后再兜底
-        QTimer.singleShot(0, _apply)
-        QTimer.singleShot(100, _apply)
+        QTimer.singleShot(0, lambda: _apply("timer0"))
+        QTimer.singleShot(100, lambda: _apply("timer100"))
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -7990,6 +8032,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 pass
             event.accept()
             return
+        self._trace_mac_titlebar_state("main.close_event")
         event.accept()
 
     # ── 资源清理 ──
