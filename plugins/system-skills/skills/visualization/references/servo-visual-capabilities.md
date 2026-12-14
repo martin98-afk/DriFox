@@ -1,8 +1,8 @@
-# Servo 0.8 视觉能力实测矩阵
+# Servo 0.9 视觉能力实测矩阵
 
-下表记录 Servo 0.8 的绘制表现。消息卡片还提供 SVG 动画播放器、ECharts 交互及 widget 沙箱；选择写法时要区分浏览器原生支持和宿主补充的能力。
+下表记录 Servo 0.9（宿主 `drifox-servo-host v0.9.0-beta`）的绘制表现。消息卡片还提供 SVG 动画播放器、ECharts 交互及 widget 沙箱；选择写法时要区分浏览器原生支持和宿主补充的能力。
 
-> 本表由 12 批探针（约 200 项）在 `ServoView.setHtml` 通道实测补齐，与旧版描述冲突处以实测为准。探针脚本见仓库 `tmp/servo-probe/`。
+> 本表由多批探针在 `ServoView.setHtml` 通道实测补齐，与旧版描述冲突处以实测为准。0.9.0 复测重点：CSS `@keyframes`、`::backdrop`、SVG 滤镜、Canvas 阴影、彩色 emoji、devicePixelRatio。像素判定按 `devicePixelRatio=2` 换算逻辑坐标，直接拿 grab 图像坐标会偏移。
 
 ## 一、真渲染可用（放心用）
 
@@ -10,46 +10,45 @@
 |------|------|---------|
 | 渐变 | `linear-gradient` / `radial-gradient` / `conic-gradient` / `repeating-conic-gradient` | 四象限采样验证；conic 做环形图/仪表盘/饼图 |
 | 颜色 | `color-mix(in srgb, ...)` | 从 `var(--accent)` 派生深浅/透明变体，主题自适应 |
-| 滤镜 | `filter: blur()` / `drop-shadow()` | 发光、景深、霓虹；drop-shadow 沿 alpha 轮廓，比 box-shadow 贴合异形 |
+| 滤镜 | CSS `filter: blur()` / `drop-shadow()`；SVG `feGaussianBlur` / `feTurbulence` / `feDisplacementMap` | 0.9.0 起 SVG 滤镜全部真渲染（模糊、噪点、位移纹理）；drop-shadow 沿 alpha 轮廓，比 box-shadow 贴合异形 |
 | 阴影 | `box-shadow`（多层、外圈） | 发光卡片、悬浮层 |
 | 混合 | `mix-blend-mode` | 红×蓝=黑实测；做光效叠加、纹理混合 |
 | 裁剪 | `clip-path: circle()` / `ellipse()` / `inset()` | `circle()` 实测按 8 边多边形离散，小图标可接受；做大圆头像优先 `border-radius:50%` |
 | SVG 滤镜 | `feGaussianBlur` | `stdDeviation=5` 实测出模糊，SVG 内画发光/景深可用 |
 | 3D | `perspective` + `rotateX/rotateY/rotate3d` + `transform-style: preserve-3d` | **真透视投影**：40px 块 rotateY 70° 实测渲染宽 13px（cos70°≈0.34 吻合） |
-| 动画 | `transition` 真插值 / JS `requestAnimationFrame` | 实测 transition 在 650ms 时宽度 60→188.4px 平滑推进；`@keyframes` 停在 from 值不推进（150ms 与 750ms 采样均为初始红），SMIL `<animate>` 同样不动 |
+| 动画 | `transition` / CSS `@keyframes` / JS `requestAnimationFrame` | 0.9.0 实测 `@keyframes` 真推进：宽度 60→200px 动画 150ms 采到 81px、750ms 采到 164.6px；`transform`、`infinite`、`animation-delay`、`fill-mode: forwards` 均正常。SMIL `<animate>` 仍不推进 |
 | 布局 | flex `gap` / grid（`grid-template-columns/areas`、`grid-area` 跨列、`auto-flow: dense`） / `position: sticky` / `fixed` / `clamp()` / `dvh` `svh` / `inset` / `object-fit` / `isolation` / **`aspect-ratio`（仅给 height 时生效，只给 width 高度为 0）** | grid 列宽实测 328px 328px 正确；sticky 内滚 60px 仍贴顶 |
-| 规则 | `@layer` / `@supports` / `CSS.registerProperty` | @property 注册可用，可做 CSS 变量过渡 |
+| 规则 | `@layer` / `@supports` / `CSS.registerProperty` / `@property` / `random()` | 注册属性在动画和过渡中连续插值（实测 `--p` 750ms 到 74.7px）；`width: random(50px,150px)` 实测 79.5px |
+| 排版 | `text-underline-offset` / `dominant-baseline` / `align-content`（block 与 table cell） | 下划线偏移实测下移 12px；SVG 文字基线对齐、块容器内容垂直居中都生效 |
 | 选择器 | `:is()` / `:where()` / `:not()` / `:focus-visible` / `:hover` | querySelector 与样式生效实测；`:focus-visible` 聚焦后 outline 正确应用 |
-| 组件 | `<dialog>` + `showModal()` / `<details>` | widget 内模态、折叠 |
+| 组件 | `<dialog>` + `showModal()` + `::backdrop` / `<details>` / `popover` | 0.9.0 起 top layer 与 `::backdrop` 真渲染，模态遮罩可用；`showPopover()` 调用成功 |
 | 观察器 | `ResizeObserver` / `MutationObserver` / `requestAnimationFrame` | 自适应动画、尺寸联动 |
 | 媒体查询 | `(hover: hover)` | 悬停仅作辅助，重要信息放在静止视图或可聚焦控件中 |
-| Canvas | Canvas 2D（渐变/路径/文字/getImageData/save-restore/clip/setLineDash/measureText） | **禁用 `shadowColor`/`shadowBlur`/`shadowOffset`**：只要给 ctx 设了 shadowColor，整块 canvas 就不再绘制（blur=0、offset=0 也一样）。发光用 CSS `filter: drop-shadow` 作用在 canvas 元素上 |
-| WebGL | **WebGL 1 + WebGL 2 真绘制**（着色器/buffer/drawArrays 实测通过） | widget 沙箱内可用，CSP 不拦 WebGL |
+| Canvas | Canvas 2D（渐变/路径/文字/getImageData/save-restore/clip/setLineDash/measureText/shadowColor） | 0.9.0 修复了 `shadowColor` 卡死：设阴影后仍正常绘制；`getImageData()` 颜色读回不再变暗。发光可用 ctx 阴影或 CSS `filter: drop-shadow` |
+| WebGL | **WebGL 1 真绘制**（着色器/buffer/drawArrays 实测通过）；WebGL 2 仅远程网页视图开启 | 消息卡片的 widget 沙箱只有 WebGL1：宿主 `main.rs` 里 `dom_webgl2_enabled` 只对 remote 视图打开，`getContext("webgl2")` 返回 null |
 
 ## 二、不可用（写了也不渲染，必须避开）
 
 | 特性 | 症状 | 替代方案 |
 |------|------|---------|
 | `clip-path: polygon()` / `path()` | 计算值保留但**不裁剪**（实测三角形外仍是实色） | 用 SVG `<clipPath>` 或 circle/ellipse/inset |
-| SVG 滤镜 `feGaussianBlur` / `feTurbulence` / `feDisplacementMap` | ~~完全不渲染~~ **feGaussianBlur 实测可用**；feTurbulence / feDisplacementMap 未验证 | 模糊可直接用；湍流/位移暂避开 |
 | 原生 SMIL DOM API | `SVGAnimateElement` / `beginElement()` 不可依赖；声明式 `<animate>` 实测也不推进 | 用 JS `requestAnimationFrame` 改属性（实测生效） |
-| `getBBox()` | 抛异常 | 用 CJK 字宽公式手算（svg-guide.md） |
+| `getBBox()` | 方法不存在；SVG 元素的 `getBoundingClientRect()` 也返回全 0 | 用 CJK 字宽公式手算（svg-guide.md），尺寸写显式属性 |
 | `:has()` | querySelector 抛 `invalid selector`，样式不生效 | 显式类名或 JS 加类；`:is()`/`:where()`/`:focus-visible` 是支持的，别误伤 |
 | container queries / `subgrid` | 不支持 | 固定断点 + 显式 grid 列 |
 | `mask-image` / `backdrop-filter` | 不支持 | 半透明渐变叠加模拟毛玻璃 |
 | `offset-path` / `scroll-snap` / `scroll-behavior: smooth` | 不支持 | rAF + transform 手动动画 |
-| `text-wrap: balance` / `shape-outside` | 不支持 | 手动换行（`writing-mode: vertical-rl` 实测可用，竖排文字正常） |
+| `text-wrap: balance` / `shape-outside` / `writing-mode` | 不支持（`writing-mode` 在实验 pref `layout_css_writing_mode_enabled` 后面） | 手动换行；竖排用逐字换行或旋转文字 |
 | `scrollbar-width` / `accent-color` / `paint-order` / `vector-effect` | 不支持 | 自绘 |
 | `contain` / `content-visibility` | 不支持 | 无替代，性能靠控制节点数 |
 | `<iframe>` / `srcdoc` | 边框画出但内部一片空白 | 用 div 模拟嵌入区域，或改用独立页面 |
 | `overflow-wrap: anywhere` | 长串不折行、直接溢出 | `word-break: break-all` 可用；或用 `<wbr>` 手动断点 |
-| 彩色 emoji | 回退到单色符号字体，😀🎉 只出黑白轮廓 | 用单色符号（☀☂☁）或 SVG 图标；不要依赖彩色 emoji 传达信息 |
 | SVG `foreignObject` | 整块空白，内嵌 HTML 不渲染 | HTML 与 SVG 并列排布，不要互相嵌套 |
-| 文档级 `<style>` 给 SVG 子元素设 `fill`/`stroke`/`font-family` | 全部无效，fill 退回黑色 | 写在元素属性上；或用 **SVG 内部** `<style>`（见下节） |
+| 文档级 `<style>` 给 SVG 子元素设 `fill`/`stroke`/`font-size` | 无效，fill 退回黑色 | 写在元素属性上；或用 **SVG 内部** `<style>`（见下节）。`font-family` 是例外：计算值生效，但字体不存在时整段不渲染 |
 | `font-variation-settings` | 不支持 | 用字重 400/500 两档 |
-| `prefers-color-scheme` / `prefers-reduced-motion` | 恒为 light / no-preference：Servo 0.8 未暴露 color_scheme 设置入口，reduced-motion 在 Servo 侧 stylo 未实现 | 主题靠宿主 CSS 变量注入，不依赖媒体查询；动效降级需宿主侧控制 |
-| `position-anchor` / `view-transition` / `popover` 属性 | 不支持 | 绝对定位 / dialog |
-| Web Animations API `element.animate()` | `undefined`（实测抛 `TypeError: e.animate is not a function`） | `transition` 或 rAF（`@keyframes` 不推进，不要用） |
+| `prefers-color-scheme` / `prefers-reduced-motion` | 恒为 light / no-preference：Servo 0.9 不暴露 color_scheme 设置入口，reduced-motion 值不跟随系统 | 主题靠宿主 CSS 变量注入，不依赖媒体查询；动效降级需宿主侧控制 |
+| `position-anchor` / `view-transition` | 不支持 | 绝对定位 / dialog |
+| Web Animations API `element.animate()` | API 不存在：`typeof w.animate === "undefined"`，`KeyframeEffect` / `getAnimations` 同样缺失 | CSS `@keyframes`（0.9.0 可用）、`transition` 或 rAF |
 | `IntersectionObserver` | `undefined` | 滚动位置用 rAF 轮询 |
 | `transform-box: fill-box` | 不识别 | SVG 内写显式 `transform-origin` 坐标（svg-guide.md 已有） |
 
@@ -71,16 +70,20 @@
 
 SVG 内部 `<style>` 支持类选择器和 `:hover`，但不支持 `var()`：写了 `fill:var(--c)` 仍是黑块。颜色必须写死或用具体色值。
 
-**规则 2：SVG 里的中文必须带 `font-family="微软雅黑"`，本地化名才认。**
+**规则 2：SVG 中文用跨平台字体栈；单写 `微软雅黑` 会让 macOS 整段文字消失。**
 
-| 写法 | 结果 |
+0.9.0 实测（macOS 宿主）：声明的字体不存在时整段文字完全不渲染（墨迹 0）。字体栈会正常回退，跨平台安全。
+
+| 写法 | 实测结果 |
 |------|------|
-| 不写 font-family | 「中文」两个字有字形，其余简体专有字变 □（默认落到日文字体） |
-| `font-family="Microsoft YaHei"`（英文名） | **整段文字消失** |
-| `font-family="SimSun"` / `"sans-serif"` | 豆腐或消失 |
-| `font-family="微软雅黑"` | 正常渲染，12px 刻度、700 字重、tspan 多行、letter-spacing 全部可用 |
+| `font-family="微软雅黑"` | **整段消失**（macOS 无此字体） |
+| `font-family="Microsoft YaHei"`（英文名） | **整段消失** |
+| `font-family="PingFang SC"` | 正常 |
+| `font-family="PingFang SC, Microsoft YaHei, sans-serif"` | 正常，跨平台首选 |
+| `font-family="微软雅黑, PingFang SC, sans-serif"` | 正常，字体栈会回退 |
+| SVG 内部 `<style>` 里写字体栈 | 正常 |
 
-数字与拉丁文本可以不写 font-family（默认衬线），要无衬线可写 `font-family="Arial"`。
+字体可用时 12px 刻度、700 字重、tspan 多行、letter-spacing 全部可用。数字与拉丁文本可写 `font-family="Arial"` 或不写。
 
 **规则 3：`textPath` 不要和 `font-family` 同时出现，也不要用中文。**
 
@@ -209,8 +212,8 @@ drawGradient(document.getElementById("gl"));
 
 约束：
 - 脚本必须内联；`fetch`/`XHR`/外链 script 全禁，数据写死。
-- `devicePixelRatio` 实测为 1，但按 dpr 缩放仍写，兼容未来宿主。
-- 动画用 `requestAnimationFrame`；页面不可见时宿主会暂停帧，不用自己处理。
+- `devicePixelRatio` 实测为 2（Retina 宿主），必须按 dpr 缩放 canvas 位图，不要假设为 1。
+- Canvas 动画用 `requestAnimationFrame`；页面不可见时宿主会暂停帧，不用自己处理。HTML 元素的 CSS `@keyframes` 在 0.9.0 可用，但 Canvas 内绘制仍需 rAF。
 - 数据图在 GPU 降级时保留相应数值或说明。
 - 粒子/点云建议上限 2000 点，Servo 软件光栅下超过会掉帧。
 - Canvas2D 文字用 `font: '500 13px sans-serif'`，与宿主正文一致；主题色从 `getComputedStyle(document.body)` 读 `--text` 等变量。
@@ -228,6 +231,8 @@ Canvas2D 鼠标交互（粒子牵引）：
 |------|------|
 | 静态结构/流程/示意图 | 节点与边用 Mermaid，空间布局或剖面用 SVG |
 | 数据图表（轴/图例/交互 tooltip） | echarts |
+| HTML 动效（旋转/呼吸/进度/关键帧编排） | CSS `@keyframes`（0.9.0 可用） |
+| SVG 内部动效（改属性/路径） | JS rAF；CSS 动画作用在包裹的 HTML 容器上 |
 | 环形进度/仪表盘/饼图（无交互） | conic-gradient HTML |
 | 3D 立体结构/卡片倾斜/空间层级 | HTML + perspective |
 | 粒子/着色器/点云/真 3D | widget + WebGL |

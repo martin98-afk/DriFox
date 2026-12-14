@@ -19,8 +19,8 @@
 - 单图一 SVG。
 - `<script>` 死代码；`<style>` 标签经 innerHTML 注入有效，可定义图内 class。
 - 不引用外部资源，图形和样式随图提供。
-- **SVG 滤镜（`feGaussianBlur`/`feTurbulence`/`feDisplacementMap`）不渲染**，computed filter 为 `none`。需要模糊/发光时用 CSS `filter` 作用在 HTML 元素上，或在 SVG 里叠半透明图形模拟。
-- **`getBBox()` 抛异常**，SVG 文字宽度一律用下方 CJK 公式手算。
+- **SVG 滤镜（`feGaussianBlur`/`feTurbulence`/`feDisplacementMap`）0.9.0 起真渲染**：模糊、噪点、位移纹理都可用，仍需 `<filter>` 定义并按 `filter="url(#id)"` 引用。
+- **`getBBox()` 方法不存在**，SVG 元素的 `getBoundingClientRect()` 也返回全 0；文字宽度一律用下方 CJK 公式手算，尺寸写显式属性。
 - **`clip-path: polygon()/path()` 不渲染**（CSS 与 SVG 属性均不可靠），SVG 裁剪用 `<clipPath>` 包 circle/ellipse/rect。
 - 消息正文及放大查看器的 SVG 动画由宿主播放器绘制，支持声明式属性变化和 CSS 关键帧，见下方示例。
 
@@ -55,14 +55,14 @@ rect_height = 单行 44 / 双行 56
 **两条实测硬约束**：
 
 1. SVG 里的 `var(--x)` 全部失效（style 属性、图内 `<style>`、文档 `<style>`、父级定义变量均无效，写变量就是黑块）。颜色必须写具体色值。
-2. 中文字族只能写 `微软雅黑`（Windows 本地化名）。`sans-serif` 会让简体字变方块，`Microsoft YaHei` 会让整段文字消失。
+2. 中文字族用跨平台字体栈 `PingFang SC, Microsoft YaHei, sans-serif`。单写 `微软雅黑` 或 `Microsoft YaHei` 在 macOS 上会让整段文字消失（实测墨迹 0）；字体栈会正常回退。
 
 ```html
 <svg class="cache-diagram" width="680" height="220">
 <style>
-.cache-diagram .t{font:400 13px 微软雅黑;fill:#c8d6ea}
-.cache-diagram .ts{font:400 12px 微软雅黑;fill:#8ea6c4}
-.cache-diagram .th{font:500 14px 微软雅黑;fill:#e8f1ff}
+.cache-diagram .t{font:400 13px "PingFang SC","Microsoft YaHei",sans-serif;fill:#c8d6ea}
+.cache-diagram .ts{font:400 12px "PingFang SC","Microsoft YaHei",sans-serif;fill:#8ea6c4}
+.cache-diagram .th{font:500 14px "PingFang SC","Microsoft YaHei",sans-serif;fill:#e8f1ff}
 </style>
 ```
 
@@ -94,7 +94,7 @@ rect_height = 单行 44 / 双行 56
 
 ## 消息图中的 SVG 动画
 
-> 实测：Servo 0.8 不推进 SMIL `<animate>`，也不推进 `@keyframes`（150ms 与 750ms 采样相同）。SVG 内的动画只能靠 `transition`（属性变化时插值）或 JS `requestAnimationFrame` 改属性。关键信息必须写在静止帧里。
+> 实测（0.9.0）：SMIL `<animate>` 仍不推进；SVG 元素上的 CSS `@keyframes` 也不推进（translateX 动画 900ms 只走 0.3px）。SVG 内部动效靠 JS `requestAnimationFrame` 改属性，或把 CSS 动画施加在包裹的 HTML 容器上（整图平移/旋转实测生效）。关键信息必须写在静止帧里。
 
 单属性变化若必须动，用 JS rAF 改属性名；声明式 `<animate>` 在当前宿主不生效：
 
@@ -104,7 +104,7 @@ rect_height = 单行 44 / 双行 56
   <desc>圆点沿水平线从左侧发送端移向右侧接收端。</desc>
   <path d="M30 24H270" fill="none" stroke="#3a4f6d" stroke-width="2"/>
   <circle cx="30" cy="24" r="6" fill="#8fc7ff" id="dot"/>
-  <g fill="#c8d6ea" font-family="微软雅黑" font-size="13">
+  <g fill="#c8d6ea" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="13">
     <text x="12" y="55">发送端</text>
     <text x="288" y="55" text-anchor="end">接收端</text>
   </g>
@@ -119,7 +119,7 @@ rect_height = 单行 44 / 双行 56
 
 **旋转中心**：当前 Servo 宿主未识别 `transform-box: fill-box`。使用 viewBox 内的显式坐标，每个元素按需覆盖自己的 origin。
 
-> **以下骨骼/循环配方当前不可用**：它们依赖 CSS `@keyframes`，而实测消息通道里 keyframes 不推进（停在 from 帧）。保留作 host 升级后的参考；现在要动效，只能用 rAF 逐帧改属性，或改成静态多帧图。
+> **以下骨骼/循环配方仍不可用**：它们把 CSS `@keyframes` 写在 SVG 元素上，0.9.0 实测不推进（停在起始帧）。要动效只能用 rAF 逐帧改属性，或改成静态多帧图；HTML 容器上的 keyframes 可用，但作用不到 SVG 内部几何。
 
 ```html
 <path class="wing" style="transform-origin:264px 79px" d="..."/>
