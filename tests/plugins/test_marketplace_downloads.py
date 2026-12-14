@@ -192,10 +192,11 @@ def test_fetch_missing_ttl_expiry_refetches(monkeypatch):
 # ── Task 3: UI 集成（渲染触发查询 + 回填重渲染）────────────
 
 
-def _mk_card(monkeypatch, plugins):
-    """构造卡片 + 返回插件数据"""
+def _mk_ctl(monkeypatch, plugins):
+    """构造控制器 + 返回插件数据"""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from pm_ui.cards import MarketplaceCard
+    from pm_ui.controller import MarketplaceController
+    from pm_ui.installer import PluginInstaller
     from pm_ui.marketplace_manager import MarketplaceSourceManager
 
     monkeypatch.setattr(
@@ -208,9 +209,11 @@ def _mk_card(monkeypatch, plugins):
         "fetch_marketplace",
         lambda self, src, force=False: {"name": "fake", "plugins": plugins},
     )
-    card = MarketplaceCard()
-    card.show()
-    return card
+    monkeypatch.setattr(PluginInstaller, "get_installed_map", lambda self, use_cache=True: {})
+    monkeypatch.setattr(PluginInstaller, "get_status_map", lambda self, use_cache=True: {})
+    ctl = MarketplaceController()
+    ctl.show()
+    return ctl
 
 
 def _pump(seconds=0.2):
@@ -233,9 +236,9 @@ def test_render_no_fetch_when_live_query_disabled(monkeypatch, tmp_path):
     CountAPI 实时查询（key 不存在大量 404 + 服务无批量接口）。
     恢复实时查询时：置开关 True 并把本测试改回「查询 → 回填」断言。
     """
-    from pm_ui import cards as cards_mod
+    from pm_ui import controller as controller_mod
 
-    assert cards_mod._DOWNLOADS_LIVE_QUERY_ENABLED is False, "实时查询开关应为关闭状态"
+    assert controller_mod._DOWNLOADS_LIVE_QUERY_ENABLED is False, "实时查询开关应为关闭状态"
 
     fetched = []
 
@@ -244,30 +247,30 @@ def test_render_no_fetch_when_live_query_disabled(monkeypatch, tmp_path):
         return {}
 
     monkeypatch.setattr(
-        cards_mod,
+        controller_mod,
         "get_downloads_fetcher",
         lambda: type("F", (), {"fetch_missing": fake_fetch_missing})(),
     )
 
     plugins = [{"name": "community-p1", "version": "1.0", "_marketplace": "community"}]
-    card = _mk_card(monkeypatch, plugins)
-    card.show_card()
-    _pump(0.5)
+    ctl = _mk_ctl(monkeypatch, plugins)
+    _pump(0.3)
 
     # 重新触发渲染（若查询开启，此处会发起查询）
-    card._render_plugins(plugins)
+    ctl._render_plugins(plugins)
     _pump(0.5)
 
     assert fetched == [], "实时查询关闭时不应发起查询"
     assert plugins[0].get("downloads") is None, "不应回填 downloads"
+    ctl._cleanup_fetch_worker()
 
 
 def test_render_no_fetch_when_all_have_downloads(monkeypatch):
     """所有插件都有 downloads → 不触发查询"""
-    from ui import cards as cards_mod
+    from pm_ui import controller as controller_mod
 
     plugins = [{"name": "official-p1", "version": "1.0", "downloads": 99, "_marketplace": "official"}]
-    card = _mk_card(monkeypatch, plugins)
+    ctl = _mk_ctl(monkeypatch, plugins)
 
     fetched = []
 
@@ -275,9 +278,9 @@ def test_render_no_fetch_when_all_have_downloads(monkeypatch):
         fetched.extend(names)
         return {}
 
-    monkeypatch.setattr(cards_mod, "get_downloads_fetcher", lambda: type("F", (), {"fetch_missing": fake_fetch_missing})())
-    card.show_card()
-    card._render_plugins(plugins)
+    monkeypatch.setattr(controller_mod, "get_downloads_fetcher", lambda: type("F", (), {"fetch_missing": fake_fetch_missing})())
+    ctl._render_plugins(plugins)
     _pump(0.3)
 
     assert fetched == [], "全部有 downloads 时不应发起查询"
+    ctl._cleanup_fetch_worker()
