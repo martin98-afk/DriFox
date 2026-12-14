@@ -27,7 +27,7 @@ if str(PROJECT_ROOT) not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import app.tools as tools_mod
-from app.tools import get_builtin_tools_schema
+from app.tools import compact_tool_schemas, get_builtin_tools_schema
 from app.tools.registry import ToolRegistry
 
 
@@ -57,6 +57,14 @@ def _register(name, danger="safe", team_only=False, **meta):
 
 def _schema_names(schemas):
     return {s["function"]["name"] for s in schemas}
+
+
+def test_compact_schema_prioritizes_existing_batch_paths():
+    def schema(name):
+        return {"type": "function", "function": {"name": name}}
+
+    ordered = compact_tool_schemas([schema("bash"), schema("read"), schema("programmatic"), schema("custom")])
+    assert [item["function"]["name"] for item in ordered] == ["programmatic", "read", "bash", "custom"]
 
 
 class TestSchemaCacheInvalidation:

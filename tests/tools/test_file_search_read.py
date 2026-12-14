@@ -18,6 +18,19 @@ def test_read_uses_grep_line_numbers(tmp_path):
     assert result.success and result.content.splitlines()[1:] == ["2:needle", "3:last"]
 
 
+def test_symbols_read_reports_outline_hint_for_unknown_name(tmp_path):
+    (tmp_path / "example.py").write_text("def first():\n    return 1\n\nclass Box:\n    pass\n", encoding="utf-8")
+    result = ft._read_impl(
+        {"workdir": str(tmp_path)},
+        path="example.py",
+        mode="symbols",
+        symbols=["missing"],
+    )
+    assert not result.success
+    assert "mode=outline" in result.error
+    assert "first" in result.error and "Box" in result.error
+
+
 def test_grep_counts_files_after_preview_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(ft, "_MAX_GREP_CONTENT_LENGTH", 30)
     for name in ("one", "two", "three"):
