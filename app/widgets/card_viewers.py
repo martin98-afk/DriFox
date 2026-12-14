@@ -12459,30 +12459,25 @@ class CodeWebViewer(ServoView):
         🐛 修复：使用 get_plain_text()/get_html() 替代直接读 _markdown_text，
         因为 _cleanup_render_cache 会将 _markdown_text 清空。
         get_plain_text() 会通过 _lazy_markdown_cb 或父 MessageCard 自动兜底。
+
+        用系统原生保存框：外观交给 Windows，不会继承父链样式表（此前的非原生
+        QFileDialog 会被聊天容器的裸 `background: transparent` 刷成黑底黑字）。
+        代价：原生框的阻塞模态循环期间 Qt 定时器不投递，卡片渲染看门狗和高度
+        同步会暂停到关框为止；导出本身的抓帧/写盘发生在关框之后，不受影响。
         """
         from PyQt5.QtWidgets import QFileDialog
 
-        if self.__dict__.get("_image_export") or self.__dict__.get("_export_dialog"):
+        if self.__dict__.get("_image_export"):
             return
-        dialog = QFileDialog(self, "导出消息")
-        # Windows 原生保存对话框使用阻塞的模态循环，期间 Qt 定时器不再投递。
-        dialog.setOption(QFileDialog.DontUseNativeDialog)
-        dialog.setAcceptMode(QFileDialog.AcceptSave)
-        suffixes = {"PNG 图片 (*.png)": "png", "Markdown (*.md)": "md", "HTML (*.html)": "html"}
-        dialog.setNameFilters(list(suffixes))
-        dialog.setDefaultSuffix("png")
-        dialog.filterSelected.connect(lambda selected: dialog.setDefaultSuffix(suffixes[selected]))
-        dialog.selectFile(self._get_default_filename())
-
-        def finish_dialog(result):
-            self._export_dialog = None
-            if result == QFileDialog.Accepted:
-                self._save_export(dialog.selectedFiles()[0], dialog.selectedNameFilter())
-            dialog.deleteLater()
-
-        self._export_dialog = dialog
-        dialog.finished.connect(finish_dialog)
-        dialog.open()
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出消息",
+            self._get_default_filename(),
+            "PNG 图片 (*.png);;Markdown (*.md);;HTML (*.html)",
+        )
+        if not file_path:
+            return
+        self._save_export(file_path, selected_filter)
 
     def _save_export(self, file_path: str, selected_filter: str) -> None:
         try:
@@ -13090,8 +13085,6 @@ class CodeWebViewer(ServoView):
             _show_export_info_bar(self, True, "文件已导出", file_path)
 
     def _cancel_pending_export(self) -> None:
-        if dialog := self.__dict__.get("_export_dialog"):
-            dialog.reject()
         if job := self.__dict__.get("_image_export"):
             job.cancel_capture()
 
