@@ -355,8 +355,8 @@ def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, com
     _reset_to_empty_session(mw)
     card = mw._append_assistant_message()
     card.start_streaming_anim()
-    card.append_text("这是一条执行步骤。\n\n" * 98, output_phase="process")
     card.append_text("当前结果说明。\n\n" * 80 + "下一步：给一份真实数据和要说的结论。", output_phase="final")
+    card.append_text("这是一条执行步骤。\n\n" * 98, output_phase="process")
     card.append_text(
         "\n\n<ask>能改成算 P99 吗？</ask>\n<ask>哪两种载体最划算？</ask>\n<ask>WebGL 能做什么效果？</ask>",
         output_phase="final",
@@ -365,40 +365,67 @@ def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, com
     view = card.viewer
     bar = mw.chat_scroll_area.verticalScrollBar()
     js = view._run_js_sync
-    qtbot.waitUntil(lambda: bool(view._is_js_ready and js("document.querySelectorAll('.ask-suggest .context-tag').length === 3")), timeout=12000)
-
-    def dimensions():
-        return js("""(() => {
-            const b = document.body, cp = document.querySelector('#content-placeholder');
-            const tail = document.querySelector('.ask-suggest .context-tag:last-child');
-            const btn = document.querySelector('.dfx-group-button');
-            return [innerWidth, b.scrollHeight, b.offsetHeight, b.clientHeight,
-                    cp.offsetHeight, Math.round(tail.getBoundingClientRect().bottom - b.getBoundingClientRect().top),
-                    btn?.getAttribute('aria-expanded'), Math.round(b.getBoundingClientRect().top),
-                    window._dfxGeometryEpoch];
-        })()""")
+    qtbot.waitUntil(
+        lambda: bool(view._is_js_ready and js("document.querySelectorAll('.ask-suggest .context-tag').length === 3")),
+        timeout=12000,
+    )
 
     def check_tail():
-        dims = dimensions()
-        assert dims and dims[6] == "false", dims
-        assert abs(view.height() - dims[5]) < 32, (view.height(), dims, card.height(), card.sizeHint().height())
+        assert bar.maximum() > 0
+        bar.setValue(bar.maximum())
+        assert view._band_pending is None and view._image_y == view._paint_y > 0
+        dims = js("""(() => {
+            const tail = document.querySelector('.ask-suggest .context-tag:last-child');
+            const btn = document.querySelector('.dfx-group-button');
+            return [btn.getAttribute('aria-expanded'), document.body.offsetHeight,
+                    document.body.getBoundingClientRect().top, tail.getBoundingClientRect().bottom,
+                    document.querySelector('.dfx-group-body').offsetHeight, document.body.scrollTop];
+        })()""")
+        assert dims and dims[0] == "false" and dims[4:] == [0, 0], dims
+        assert abs(dims[1] + 2 - view.height()) <= 2
+        assert abs(dims[2] + view._image_y) <= 1
+        assert 0 < dims[3] <= view._image.height() / view.devicePixelRatioF() + 1
+        # 页面坐标需加上实际绘制的分段起点，再映射到卡片，才能与 Qt 页脚比较。
+        bottom = view.mapTo(card, QPoint()).y() + view._image_y + dims[3]
+        footer = card._footer_bar.mapTo(card, QPoint()).y()
+        assert 0 <= footer - bottom < 32, (footer, bottom, dims, view._image_y)
         assert abs(card.height() - card.sizeHint().height()) <= 2
-        assert 0 < card.height() - view.height() < 180
         assert not card._layout_height_pinned
 
-    def settle():
-        bar.setValue(bar.maximum())
-        qtbot.wait(1000)
-        print("TAIL", dimensions(), "card", card.height(), card.sizeHint().height(), "view", view.width(), view.height(),
-              "band", view._paint_y, view._image_y, "scroll", bar.value(), bar.maximum(), "target", view._last_reported_target)
-        qtbot.waitUntil(check_tail, timeout=4000)
+    qtbot.waitUntil(check_tail)
+    # 模拟绝对定位的隐藏内容。它只增加滚动溢出，不应撑高整卡或让正文滚动。
+    js("""
+        const overflow = document.createElement('div');
+        overflow.style.cssText = 'position:absolute;top:100%;height:710px;width:5px;visibility:hidden';
+        document.body.appendChild(overflow);
+        document.body.scrollTop = 710;
+        reportHeight();
+    """)
+    qtbot.wait(250)
+    check_tail()
+    js("overflow.remove();reportHeight()")
 
-    settle()
     for width in (825, 1340):
+        closed = view.height()
         js("document.querySelector('.dfx-group-button').click()")
-        qtbot.waitUntil(lambda: dimensions()[6] == "true")
-        qtbot.wait(350)
+        qtbot.waitUntil(lambda: view.height() > closed + 1000 and bool(js("!foldFrames.size && !groupReportFrame")))
         tm.resize(width, 800)
-        qtbot.wait(300)
+        qtbot.waitUntil(lambda: not view._resize_locked and js("innerWidth") == view.width())
         js("document.querySelector('.dfx-group-button').click()")
-        settle()
+        qtbot.waitUntil(check_tail)
+
+    # 切换绘制带的 JS 已投递，合成帧还未到达时隐藏页面，回来仍停留在原来的开头。
+    mw._mark_user_scroll_input()
+    bar.setValue(bar.minimum())
+    qtbot.waitUntil(lambda: view._image_y == 0 and view._band_pending is None)
+    bar.setValue(bar.maximum())
+    view._sync_visible_band()
+    assert view._band_pending is not None
+    view.hide()
+    view._freeze_page_if_hidden()
+    bar.setValue(bar.minimum())
+    view.show()
+    qtbot.waitUntil(lambda: bool(js("innerWidth > 1 && !window._dfxBandMarker")))
+    assert view._image_y == view._paint_y == 0
+    assert js("document.body.getBoundingClientRect().top === 0")
+    qtbot.waitUntil(check_tail)

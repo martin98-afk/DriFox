@@ -1061,7 +1061,10 @@ class ServoView(QWidget):
             painter.drawImage(QPoint(0, self._image_y), self._image)
         painter.end()
 
-    def _send_pointer(self, command, point, **fields):
+    def _send_pointer(self, command, point, *, clamp_drag=False, **fields):
+        # 长卡片可能先排队，等新画面到达才发送。此时再用最终绘制带裁剪拖动与松键坐标。
+        if clamp_drag:
+            point = self._left_drag_point(point)
         scale = self.devicePixelRatioF()
         self._send(command, x=point.x() * scale, y=(point.y() - self._paint_y) * scale, **fields)
 
@@ -1116,19 +1119,19 @@ class ServoView(QWidget):
         )
 
     def mouseMoveEvent(self, event):
-        point = event.localPos()
-        if event.buttons() & Qt.LeftButton:
-            point = self._left_drag_point(point)
-        self._send_pointer("move", point)
+        self._send_pointer("move", event.localPos(), clamp_drag=bool(event.buttons() & Qt.LeftButton))
         event.accept()
 
     def _mouse_button(self, event, down):
         buttons = {Qt.LeftButton: 0, Qt.MiddleButton: 1, Qt.RightButton: 2}
         if event.button() in buttons:
-            point = event.localPos()
-            if not down and event.button() == Qt.LeftButton:
-                point = self._left_drag_point(point)
-            self._send_pointer("button", point, button=buttons[event.button()], down=down)
+            self._send_pointer(
+                "button",
+                event.localPos(),
+                clamp_drag=not down and event.button() == Qt.LeftButton,
+                button=buttons[event.button()],
+                down=down,
+            )
         event.accept()
 
     def mousePressEvent(self, event):

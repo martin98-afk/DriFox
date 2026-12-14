@@ -292,7 +292,9 @@ class ModelSelectorCardContent(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        self._idle.start(30000)
+        # 保活 5 分钟：Servo 进程冷启动到出首帧约 250ms，30s 就回收会让
+        # 用户每次点开模型选择都重走一遍「点了没内容」。空闲期仍会按时释放。
+        self._idle.start(300000)
 
     def reflow(self):
         """让网页按当前视口重算一次布局（浮层显示后补报高度用）。"""

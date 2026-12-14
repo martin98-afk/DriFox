@@ -84,10 +84,6 @@ function reportGroupHeightAfterLayout() {
         groupReportFrame = requestAnimationFrame(function() {
             groupReportFrame = 0;
             if (foldFrames.size) return;  // 新点击已启动动画，由最后完成的折叠复测。
-            // Keep the layout-derived value authoritative for a short settling
-            // window. A follow-up ResizeObserver callback can otherwise read
-            // Servo's stale scrollHeight and expand the Qt card again.
-            window._groupFinalHeightUntil = performance.now() + 500;
             reportHeight(true);
         });
     });
@@ -116,7 +112,8 @@ function stepFolds(now) {
         reportGroupHeightAfterLayout();
     } else if (now - lastFoldReportAt >= 50) {
         lastFoldReportAt = now;
-        const height = document.body.scrollHeight;
+        const height = document.documentElement.classList.contains('dfx-full-card')
+            ? document.body.offsetHeight : document.body.scrollHeight;
         if (height !== lastFoldHeight) {
             lastFoldHeight = height;
             reportHeight(true);

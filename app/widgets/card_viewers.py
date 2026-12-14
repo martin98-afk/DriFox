@@ -202,6 +202,8 @@ from app.widgets.card_render_core import (
 # （“点击后优先滚内部”失效）。
 _BODY_GEOM_READ_JS = (
     "(function(){var b=document.body;if(!b)return '';"
+    "if(document.documentElement.classList.contains('dfx-full-card'))"
+    "return b.offsetHeight+'|0|'+b.clientHeight+'|0';"
     "var ins=-1;try{var ts=document.querySelectorAll("
     "'#content-placeholder,#tool-content,.code-container,.code-content,.table-scroll-wrapper,.echarts-container');"
     "ins=0;for(var i=0;i<ts.length;i++){var t=ts[i];"
@@ -1576,10 +1578,7 @@ class CodeWebViewer(ServoView):
 
         def positioned(ok):
             if not sip.isdeleted(self) and not ok and self._band_pending == marker:
-                self._band_pending = None
-                self._band_release_guard()
-                self._band_input.clear()
-                self.update()
+                self._on_band_guard_timeout()
 
         self.runJavaScript(
             f"""(() => {{
@@ -1626,15 +1625,10 @@ class CodeWebViewer(ServoView):
         if self._band_pending is None:
             return
         retries = int(self.__dict__.get("_band_retries", 0) or 0)
-        self._band_pending = None
-        self._band_marker_seen = False
-        self._band_input.clear()
-        self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
-        if retries >= self._BAND_MAX_RETRIES:
-            self._band_retries = 0
-        else:
+        self._cancel_band_switch()
+        if retries < self._BAND_MAX_RETRIES:
             self._band_retries = retries + 1
-        self.update()
+            self.update()
 
     def _present_frame(self, pixels, width, height, first=0, end=None, generation=None):
         marker = self._band_pending
@@ -1650,7 +1644,9 @@ class CodeWebViewer(ServoView):
             self._send("presented")
             if marked and not self._band_marker_seen:
                 self._band_marker_seen = True
-                self._band_release_guard()
+                # 撤下标记后的干净帧也可能丢失，两个阶段都要有超时保护。
+                if (timer := self.__dict__.get("_band_guard_timer")) is not None:
+                    timer.start()
                 self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
             return
 
@@ -1844,7 +1840,9 @@ class CodeWebViewer(ServoView):
         self._band_target = 0
         self._band_marker_seen = False
         self._band_input.clear()
-        self._paint_y = 0
+        self._band_release_guard()
+        self._band_retries = 0
+        self._paint_y = self._image_y = 0
         # 先作废旧卡，避免清空 DOM 和复位控件高度的回报落到下一张卡。
         self._geom_cycle = None
         self._geometry_epoch = self.__dict__.get("_geometry_epoch", 0) + 1
@@ -2683,8 +2681,16 @@ class CodeWebViewer(ServoView):
         self._band_retries = 0
         self._band_input.clear()
         self._band_release_guard()
-        self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
-        self.update()
+        # JS 移动页面先于合成帧到达。撤销时要一起退回已确认的绘制起点，
+        # 否则恢复后可见区仍在旧带内，_sync_visible_band 会直接跳过校正。
+        self._band_target = self._paint_y
+        offset = self._paint_y / (self.__dict__.get("_zoom") or 1.0)
+        self.runJavaScript(
+            "window._dfxBandMarker?.remove(); delete window._dfxBandMarker;"
+            f"document.documentElement.style.setProperty('--dfx-page-top', '-{offset}px');"
+        )
+        # 已丢弃的帧仍参与宿主的脏行比较，下一帧必须重建完整图像。
+        self._image_generation = None
 
     def _thaw_page_if_frozen(self) -> None:
         if self._frames_paused:
@@ -3177,6 +3183,8 @@ class CodeWebViewer(ServoView):
                 html.dfx-full-card body {{
                     max-height: none;
                     overflow: hidden;
+                    /* 整卡由 Qt 滚动。阻止聚焦、自动置底再移动 body，叠加到绘制带偏移。 */
+                    overflow: clip;
                     /* 限定整卡的绘制起点。聚焦折叠标题时，根滚动不能叠加到 Qt 分段偏移上。 */
                     position: fixed;
                     left: 0;
@@ -7611,9 +7619,8 @@ class CodeWebViewer(ServoView):
                     // 门槛，一个图表就足以证明正文不空。
                     var _CP_SOLID_WEIGHT = 400;
                     var _CP_SOLID_MAX = 8;
-                    // 用 body.scrollHeight 获取完整内容高度。
-                    // getBoundingClientRect 在 html{{overflow:hidden}} 下
-                    // 返回视口高度而非内容高度，导致卡片无法完全展开。
+                    // 整卡 body 没有限高，排版高度就是正文占位。scrollHeight 还包括
+                    // 绝对定位的溢出和折叠前的缓存，只用于有独立滚动条的查看页。
                     const _b = document.body;
                     if (!_b || (explicitToggle !== true && (foldFrames.size || groupReportFrame))) return;
                     // 高度在 cp-blank / dock-reading 类名落地后读取。
@@ -7688,8 +7695,10 @@ class CodeWebViewer(ServoView):
                     // 外层，折叠框内部滚不动（2026-10-14 修）。
                     // 逐容器累加可滚量，任一 > 0 即发 '1'。查询异常发 '0' 由
                     // Python 侧按"不可滚"处理：真异常时内层同样滚不动，交外层更合理。
+                    const fullCard = document.documentElement.classList.contains('dfx-full-card');
+                    // 整卡的纵向滚轮始终交给 Qt，跳过每次测高遍历全部代码块、表格和图表。
                     var _ins = 0;
-                    try {{
+                    if (!fullCard) try {{
                         // ⚠️ `#content-placeholder` 留在名单里：坞态已不再给正文
                         // 限高（[T44]），但正文内嵌的代码块/图表仍可能自带内滚；
                         // 漏掉它 → ins 判 0 → Python 侧把「点击正文优先滚内部」
@@ -7704,10 +7713,8 @@ class CodeWebViewer(ServoView):
                     }} catch (_e4) {{}}
                     var prefix = (explicitToggle === true || _groupHeightSync) ? 'pywebview_group_height:' : 'pywebview_height:';
                     if (_groupHeightSync && !foldFrames.size) _groupHeightSync = false;
-                    const h = performance.now() < (window._groupFinalHeightUntil || 0) &&
-                        document.querySelector('.dfx-group-body[data-group-hidden]')
-                        ? Math.max(_b.offsetHeight, _b.clientHeight)
-                        : _b.scrollHeight;
+                    if (fullCard && _b.scrollTop) _b.scrollTop = 0;
+                    const h = fullCard ? _b.offsetHeight : _b.scrollHeight;
                     const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
                         '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw + '|' + window._dfxGeometryEpoch);

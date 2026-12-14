@@ -863,11 +863,16 @@ class UIEngine(BaseEngine):
         history = session.messages
         if project_request:
             history = [
-                m for m in history if not m.get("_partial")
+                m
+                for m in history
+                if not m.get("_partial")
                 and (m.get("role") != "system" or m.get("_hook_event") or m.get("_compaction_summary"))
             ]
         _ui_view = ContextPipeline().project_for_ui(
-            history, llm_config, system_content=system_prompt, cache=checkpoint if project_request else None,
+            history,
+            llm_config,
+            system_content=system_prompt,
+            cache=checkpoint if project_request else None,
             tools_tokens=tools_tokens,
             reported_tokens=reported_tokens,
         )

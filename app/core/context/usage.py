@@ -57,18 +57,28 @@ def _unified_snapshot_key(
             ratio = resolve_token_ratio(llm_config or {}, model)
         except Exception:
             ratio = 1.0
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+    resolver = ContextPolicyRegistry.get_instance().get_budget_resolver()
     if budget_tokens is None:
         budget_tokens = 0
-        try:
-            cb = getattr(
-                getattr(getattr(backend, "chat_engine", None), "_conversation_core", None),
-                "context_builder",
-                None,
-            )
-            if cb is not None:
-                budget_tokens = int(cb.get_context_budget(llm_config))
-        except Exception:
-            budget_tokens = 0
+        if getattr(resolver, "request_projection", False):
+            try:
+                result = resolver.resolve(llm_config or {}, str(getattr(session, "system_prompt", "") or ""))
+                budget_tokens = int(result.window_tokens or result.budget)
+            except Exception:
+                budget_tokens = 0
+        if budget_tokens <= 0:
+            try:
+                cb = getattr(
+                    getattr(getattr(backend, "chat_engine", None), "_conversation_core", None),
+                    "context_builder",
+                    None,
+                )
+                if cb is not None:
+                    budget_tokens = int(cb.get_context_budget(llm_config))
+            except Exception:
+                budget_tokens = 0
     if api_message_count is None:
         api_message_count = int(getattr(session, "last_api_message_count", 0) or 0)
     if tools_key is None and backend is not None:
@@ -79,9 +89,6 @@ def _unified_snapshot_key(
                 tools_key = get_tools_key(str(getattr(session, "session_id", "") or ""))
         except Exception:
             tools_key = None
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
-
-    resolver = ContextPolicyRegistry.get_instance().get_budget_resolver()
     snapshot_key = getattr(resolver, "snapshot_key", None)
     return (
         snapshot_key() if callable(snapshot_key) else None,

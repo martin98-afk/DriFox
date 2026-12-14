@@ -69,9 +69,8 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px var(--pad) }
 /* 分组行右侧的供应商编辑入口：只对当前分组生效，不抢折叠点击 */
 .gedit { display:flex; align-items:center; justify-content:center; flex:none;
-  width:32px; height:32px; margin-left:auto; border-radius:9px;
-  background:var(--field); color:var(--muted) }
-.gedit:hover { background:var(--picked); color:var(--blue) }
+  width:32px; height:32px; margin-left:auto; border-radius:9px; color:var(--muted) }
+.gedit:hover { background:var(--over); color:var(--blue) }
 .gedit svg { width:18px; height:18px }
 .group { width:100%; border-radius:0; position:sticky; top:0; z-index:2;
   /* --band 深色下是半透明的，单铺会透出下面滚动的模型行；先用纸色打底再叠 band */

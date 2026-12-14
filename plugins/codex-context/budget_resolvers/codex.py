@@ -19,6 +19,7 @@ class CodexBudgetResolver:
         """配置变更后，未追加消息也要重新投影 UI 用量。"""
         return (
             self.id,
+            cfg_int("codex_effective_percent", 95),
             cfg_int("codex_auto_compact_limit", 0),
             cfg_int("codex_user_tokens", 20000),
             cfg_int("codex_summary_tokens", 2048),

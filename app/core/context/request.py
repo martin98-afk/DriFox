@@ -23,9 +23,7 @@ def collect_summary(
     if cancelled():
         return ""
     params = {**config, "最大输出": request.max_tokens}
-    stream = transport.create_stream(
-        params, request.messages, tools=None, api_messages=request.messages, **options
-    )
+    stream = transport.create_stream(params, request.messages, tools=None, api_messages=request.messages, **options)
     try:
         parts = []
         for event in stream:
