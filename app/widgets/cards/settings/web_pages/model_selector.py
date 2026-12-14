@@ -72,6 +72,9 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
   background-color:var(--paper); background-image:linear-gradient(var(--band),var(--band)) }
 .group:hover,#pinned:hover { color:var(--blue); background:var(--picked) }
 .group img,#pinned img { width:24px; height:24px; object-fit:contain; border-radius:5px; padding:3px; background:rgba(108,77,252,.1) }
+.group .picon,#pinned .picon { width:24px; height:24px; flex:none; border-radius:5px; display:flex;
+  align-items:center; justify-content:center; font-size:.72em; font-weight:650;
+  background:rgba(108,77,252,.14); color:#7c6cf0 }
 .group b,#pinned b { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600 }
 .arrow { font-size:.83em; color:var(--muted) }
 [aria-expanded=false] .arrow { transform:rotate(-90deg) }
@@ -103,7 +106,10 @@ header > .caps { text-align:right; padding-right:6px }
 #close svg { width:11px; height:11px }
 #clear { width:22px }
 #empty { text-align:center; padding:24px 4px; color:var(--muted) }
-footer { border-top:1px solid var(--line); background:var(--band); padding:8px var(--pad); gap:6px }
+/* margin-top:auto：列表为空或内容比卡片矮时，footer 贴到卡片底部，
+   而不是紧跟 header 悬在中间 */
+footer { border-top:1px solid var(--line); background:var(--band); padding:8px var(--pad);
+  gap:6px; margin-top:auto }
 .action, footer > label { height:2.1em; border:1px solid var(--stroke); border-radius:7px; padding:0 7px;
   gap:5px; background:var(--field); font-size:.92em }
 .action { flex:none; width:2.1em; padding:0; justify-content:center; font-weight:500 }
@@ -272,9 +278,14 @@ const paths = {
   image:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M3 17l5-5 4 4 4-6 5 6M9 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0'
 };
 function icon(node, key) {
-  // SVG 内 stroke 不跟随 CSS color（Servo 下会落成近黑，深色主题看不见），
-  // 所以每个图标都给具体色值
-  const color = {level:'#8564d6',image:'#188c86',think:'#8b93a1'}[key] || 'currentColor';
+  // SVG 内 stroke 不跟随 CSS color（Servo 下会落成近黑，深色主题整个看不见），
+  // 所以这里一个都不能留给 currentColor；浅深色共用一套中性灰，两边都能读
+  const color = {
+    think:'#8b93a1', level:'#8564d6', image:'#188c86',
+    check:'#3b82f6', info:'#8b93a1', close:'#8b93a1',
+    edit:'#8b93a1', plus:'#8b93a1', sliders:'#8b93a1',
+    back:'#8b93a1', down:'#8b93a1', search:'#8b93a1'
+  }[key] || '#8b93a1';
   // 大脑褶皱多，普通线宽在 20px 下会糊成两个圈，单独加粗
   const weight = key === 'think' ? 2.3 : 1.9;
   const shape = [].concat(paths[key]).map(d => `<path d="${d}"/>`).join('');
@@ -377,11 +388,22 @@ function fold(group) {
   group.body.hidden = !group.body.hidden;
   filter(false);
 }
+function providerInitial(name) {
+  const text = String(name || '').trim();
+  if (!text) return '?';
+  // 去掉括号里的补充说明，避免「阿里云 (DashScope)」取成「阿」以外的噪声
+  return text.charAt(0).toUpperCase();
+}
 function build(provider) {
   const section = add(list, 'section', 'provider');
   const head = add(section, 'button', 'group'), arrow = add(head, 'span', 'arrow');
   icon(arrow,'down');
-  if (provider.icon) { const img = add(head, 'img', ''); img.alt = ''; img.src = provider.icon; }
+  if (provider.icon) {
+    const img = add(head, 'img', ''); img.alt = ''; img.src = provider.icon;
+  } else {
+    // 自定义供应商没有注册图标：空着会让分组行左边缺一块，和已知供应商错位
+    add(head, 'span', 'picon', providerInitial(provider.name));
+  }
   add(head, 'b', '', provider.name);
   const count = add(head, 'span', 'count'), body = add(section, 'div', 'rows');
   const g = {section,head,count,body,name:provider.name.toLowerCase(),rows:[]};
