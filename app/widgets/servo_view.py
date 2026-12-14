@@ -442,6 +442,7 @@ class ServoView(QWidget):
         self._last_resize = None
         self._last_screen = None
         self._frames_paused = False
+        self._preserve_hidden_frame = False
         self._ready = False
         self._dialogs = {}
         self._ime = None
@@ -958,7 +959,9 @@ class ServoView(QWidget):
             self._last_resize = None
         self._resize_page()
         self._send("pause_frames", paused=paused)
-        if paused:
+        # 保留最后一帧，最小化恢复时在 Servo 新帧到达前继续显示已绘制内容，
+        # 避免清空图像后短暂露出 QWidget 的白色默认背景。
+        if paused and not self._preserve_hidden_frame:
             self._image = QImage()
 
     def hideEvent(self, event):
