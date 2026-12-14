@@ -65,6 +65,7 @@ class ModelConfigCard(QWidget):
         self.current_provider = ""
         self.current_model_name = ""
         self._widgets = {}
+        self._estimated_height = _MIN_CARD_HEIGHT
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(300)
@@ -213,6 +214,7 @@ class ModelConfigCard(QWidget):
         )
         card_height = _CARD_HEADER_HEIGHT + content_height
         card_height = max(_MIN_CARD_HEIGHT, min(_MAX_CARD_HEIGHT, card_height))
+        self._estimated_height = int(card_height)
 
         # 沿父链向上找 BaseSettingsCard
         parent = self.parentWidget()
@@ -221,6 +223,14 @@ class ModelConfigCard(QWidget):
                 parent.setMinimumHeight(int(card_height))
                 break
             parent = parent.parentWidget()
+
+    def estimated_height(self) -> int:
+        """当前字段布局的内容高度估算（px）。选模浮层二级页据此收放浮层。"""
+        return int(self._estimated_height)
+
+    def content_height(self) -> int:
+        """字段区高度（去掉 BaseSettingsCard 头部那 30px）。"""
+        return max(200, int(self._estimated_height) - _CARD_HEADER_HEIGHT)
 
     def _infer_fallback_type(self, key: str, value) -> str:
         """对 schema 未收录的键做启发式猜测"""

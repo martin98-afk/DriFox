@@ -4,7 +4,12 @@ import json
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QVariantAnimation, pyqtSignal, pyqtSlot
 from PyQt5.QtWebChannel import QWebChannel
-from PyQt5.QtWidgets import QApplication, QFrame, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (
+    QApplication,
+    QFrame,
+    QVBoxLayout,
+    QWidget,
+)
 
 from app.core.modelmeta.model_capabilities import resolve_capabilities_for_model
 from app.utils.motion import Animations, retarget
@@ -44,6 +49,108 @@ def _model_row(model, provider, selected, index):
         "tip": "\n".join(filter(None, [*details, note])),
     }
 
+# 与 ModelConfigCard 同源的分组顺序：二级页由同一份 schema 驱动，
+# 两边字段顺序不一致会让人以为配置丢了。
+_GROUP_ORDER = [
+    ("上下文", ("最大Token", "上下文长度", "最大输出")),
+    ("思考", ("思考模式", "思考预算", "思考等级")),
+    ("采样", ("温度", "temp", "top_p", "max_new_tokens")),
+]
+# 数值字段的可编辑下拉档位（2 的幂，另补 200K 这种整数档）
+_INT_PRESETS = {
+    "最大Token": [8192, 16384, 32768, 65536, 131072, 200000, 262144, 524288, 1048576],
+    "上下文长度": [8192, 16384, 32768, 65536, 131072, 200000, 262144, 524288, 1048576],
+    "最大输出": [1024, 2048, 4096, 8192, 16384, 32768, 65536],
+}
+
+def _infer_ui_type(key, value):
+    """schema 未收录时的兜底类型判断（与 ModelConfigCard 同规则）。"""
+    key_lower = key.lower()
+    if "key" in key_lower or ("token" in key_lower and key not in ("最大Token", "上下文长度")):
+        return "password"
+    # bool 必须排在 int 之前：bool 是 int 子类，True 会落在 slider 的 0~2 区间
+    if isinstance(value, bool):
+        return "checkbox"
+    if isinstance(value, (int, float)):
+        return "slider" if 0 <= value <= 2 else "spinbox"
+    return "line"
+
+def _param_field(key, value, meta, provider, model_name):
+    from app.constants import PARAM_SCHEMA
+
+    ui_type = meta.get("ui_type") or _infer_ui_type(key, value)
+    label = meta.get("display_name", key)
+    if ui_type == "slider":
+        info = meta.get("range") or {"min": 0.0, "max": 1.0, "step": 0.01, "type": "float"}
+        current = float(value) if value not in (None, "") else info["min"]
+        return {
+            "key": key, "label": label, "type": "range", "value": current,
+            "min": info["min"], "max": info["max"], "step": info["step"],
+            "float": info.get("type") == "float",
+        }
+    if ui_type == "checkbox":
+        return {"key": key, "label": label, "type": "switch", "value": bool(value)}
+    if ui_type == "combobox":
+        options = list(meta.get("options") or [])
+        # 思考等级的候选值以 models.dev 该模型的实际能力为准
+        if key == "思考等级" and model_name:
+            caps = resolve_capabilities_for_model(model_name, provider)
+            options = list(caps.get("reasoning_effort_values") or options)
+        current = str(value) if value else (options[0] if options else "")
+        return {"key": key, "label": label, "type": "select", "value": current, "options": options}
+    if ui_type in ("spinbox", "lineedit_int"):
+        try:
+            text = "" if value in (None, "") else str(int(value))
+        except (TypeError, ValueError):
+            text = str(value or "")
+        return {
+            "key": key, "label": label, "type": "int", "value": text,
+            # 空值给「自动」占位：兜底补出来的最大输出本来就没有值，
+            # 光秃秃一个空框看不出是「没配」还是「坏了」
+            "placeholder": "自动" if (ui_type == "lineedit_int" or not text) else "",
+            "presets": _INT_PRESETS.get(key, []),
+        }
+    if ui_type == "password":
+        return {"key": key, "label": label, "type": "password", "value": str(value or "")}
+    return {"key": key, "label": label, "type": "text", "value": str(value or "")}
+
+def _param_groups(config, provider, model_name):
+    """把配置快照转成网页可渲染的分组字段列表。"""
+    from app.constants import PARAM_SCHEMA
+
+    items, seen = [], set()
+    for key, value in config.items():
+        meta = PARAM_SCHEMA.get(key, {})
+        if meta.get("hide_in_card"):
+            continue
+        if key == "思考等级" and model_name:
+            caps = resolve_capabilities_for_model(model_name, provider)
+            if caps.get("thinking_param") != "reasoning_effort" or not caps.get("reasoning_effort_values"):
+                continue
+        display = meta.get("display_name", key)
+        if display in seen:
+            continue
+        seen.add(display)
+        items.append((meta.get("order", 999), key, value, meta))
+    items.sort(key=lambda item: item[0])
+    # 「最大输出」不在 DEFAULT_MODEL_PARAMS 里，配置可能压根没这个键；但对用户
+    # 它是和上下文长度并列的常用参数，缺了像是功能被砍了 → 补一个空值项。
+    if not any(key == "最大输出" for _o, key, _v, _m in items):
+        meta = PARAM_SCHEMA.get("最大输出", {})
+        items.append((meta.get("order", 101), "最大输出", "", meta))
+        items.sort(key=lambda item: item[0])
+
+    groups, used = [], set()
+    for group_name, keys in _GROUP_ORDER:
+        fields = [_param_field(k, v, m, provider, model_name) for _o, k, v, m in items if k in keys]
+        used.update(k for _o, k, _v, _m in items if k in keys)
+        if fields:
+            groups.append({"name": group_name, "fields": fields})
+    rest = [_param_field(k, v, m, provider, model_name) for _o, k, v, m in items if k not in used]
+    if rest:
+        groups.append({"name": "其他", "fields": rest})
+    return groups
+
 
 class _PickerBridge(QObject):
     def __init__(self, card, channel):
@@ -55,6 +162,7 @@ class _PickerBridge(QObject):
         if self is self.card._bridge:
             self.card._ready = True
             self.card._push(reset=True)
+            self.card._flush_params()
 
     @pyqtSlot(int, int)
     def choose(self, revision, index):
@@ -71,6 +179,20 @@ class _PickerBridge(QObject):
         self.card.addRequested.emit()
 
     @pyqtSlot()
+    def params(self):
+        self.card.paramsRequested.emit()
+
+    @pyqtSlot(str)
+    def paramsChanged(self, text):
+        if self is self.card._bridge:
+            self.card._on_params_changed(text)
+
+    @pyqtSlot()
+    def paramsBack(self):
+        if self is self.card._bridge:
+            self.card._on_params_back()
+
+    @pyqtSlot()
     def dismiss(self):
         self.card.closeRequested.emit()
 
@@ -85,6 +207,8 @@ class ModelSelectorCardContent(QWidget):
     modelSelected = pyqtSignal(str, str)
     editRequested = pyqtSignal()
     addRequested = pyqtSignal()
+    paramsRequested = pyqtSignal()
+    paramsApplied = pyqtSignal(dict)
     closeRequested = pyqtSignal()
     heightChanged = pyqtSignal(int)
 
@@ -92,6 +216,8 @@ class ModelSelectorCardContent(QWidget):
         super().__init__(parent)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
+        self._params_open = False
+        self._params_payload = None
         self._view = self._bridge = None
         self._ready = False
         self._revision = 0
@@ -194,6 +320,48 @@ class ModelSelectorCardContent(QWidget):
         self._web_height = value
         self.heightChanged.emit(value)
 
+    # ── 二级页：模型参数（网页渲染，Qt 只构造并下发字段描述） ──────
+
+    def show_params(self, title: str, config: dict, model_name: str):
+        payload = {
+            "subtitle": f"{title} · {model_name}" if model_name else title,
+            "groups": _param_groups(config, title, model_name),
+        }
+        self._params_payload = json.dumps(payload, ensure_ascii=False)
+        self._params_open = True
+        self._flush_params()
+
+    def _flush_params(self):
+        """网页就绪后下发参数页；未就绪则等 ready 回调补发。"""
+        if not self._params_open or self._params_payload is None:
+            return
+        if not self._ready or self._view is None:
+            return
+        self._view.runJavaScript(f"window.renderParams({self._params_payload})")
+
+    def show_list(self):
+        self._params_open = False
+        if self._ready and self._view is not None:
+            self._view.runJavaScript("window.showList()")
+            self._view.setFocus()
+
+    def _on_params_back(self):
+        """网页自己已经切回列表，这里只同步状态，不再回推一次切换。"""
+        self._params_open = False
+
+    def _on_params_changed(self, text: str):
+        """网页把改动整体回传（含空值/删除），交给宿主写回配置。"""
+        try:
+            values = json.loads(text)
+        except (TypeError, ValueError):
+            return
+        if isinstance(values, dict):
+            self.paramsApplied.emit(values)
+
+    @property
+    def showing_params(self) -> bool:
+        return self._params_open
+
 
 class ModelSelectorPopup(QWidget):
     """选模浮层：锚定模型按钮上方，点外部或切走即收。
@@ -259,6 +427,11 @@ class ModelSelectorPopup(QWidget):
         """
         height = max(self.MIN_HEIGHT, min(int(height), self.MAX_HEIGHT))
         self._pending_height = height
+        if not self.isVisible():
+            # 未显示时不存在「首帧多次测量」，直接落值：show_at 一次就位，
+            # 二级页切换也不会先按旧高度展开再跳一下。
+            self._content_height = height
+            return
         self._height_timer.start(60)
 
     def _apply_height(self):

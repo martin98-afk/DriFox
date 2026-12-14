@@ -2011,6 +2011,8 @@ class OpenAIChatToolWindow(ToolWindow):
         content.modelSelected.connect(self._on_model_selected_from_popup)
         content.editRequested.connect(self._on_configure_providers_from_card)
         content.addRequested.connect(self._on_add_provider_from_card)
+        content.paramsRequested.connect(self._show_model_params_in_picker)
+        content.paramsApplied.connect(self._on_config_applied)
         content.closeRequested.connect(self._model_selector_card.dismiss)
         self._model_selector_card.attach_content(content)
 
@@ -8069,8 +8071,7 @@ class OpenAIChatToolWindow(ToolWindow):
         """按当前主题重设输入框模型按钮的服务商 icon 位图。
 
         get_provider_icon 的 LRU 缓存键含主题状态，主题切换后取到的是新主题
-        QIcon；但 QLabel.setPixmap 落的是静态位图，必须重取重设才生效（与
-        _settings_btn_icon 同理，见 _apply_runtime_ui_settings 5b 块）。
+        QIcon；但 QLabel.setPixmap 落的是静态位图，必须重取重设才生效。
         自定义服务商不在 ProviderRegistry → get_provider_icon 返回空 icon，
         回退 qrc 通用「大模型」图标（主题感知），避免空白。
         """
@@ -8184,15 +8185,11 @@ class OpenAIChatToolWindow(ToolWindow):
         等级会经 normalize_reasoning_effort 强制校验：保存值不在该模型
         reasoning_effort_values 中时回退到中间值，胶囊颜色随等级变化。
         """
-        if (
-            not hasattr(self, "_settings_effort_label")
-            or not hasattr(self, "settings_btn")
-            or not hasattr(self, "effort_btn")
-        ):
+        if not hasattr(self, "_settings_effort_label") or not hasattr(self, "effort_btn"):
             return
         text = ""
         effort = ""
-        tooltip = "模型参数配置"
+        tooltip = "点击切换思考强度等级"
         try:
             if self._current_model_name:
                 caps = resolve_capabilities_for_model(self._current_model_name, self._current_provider_def_name())
@@ -8212,7 +8209,6 @@ class OpenAIChatToolWindow(ToolWindow):
             self.effort_btn.setVisible(bool(text))
             self._settings_effort_label.setStyleSheet(self._get_settings_effort_style(effort))
             self.effort_btn.setToolTip(tooltip)
-            self.settings_btn.setToolTip("模型参数配置")
 
     @staticmethod
     def _is_thinking_enabled(value) -> bool:
@@ -9084,10 +9080,11 @@ class OpenAIChatToolWindow(ToolWindow):
         """registry 变更回调（可能来自后台 watcher 线程）：只 emit 排队，不碰 UI"""
         self._tool_registry_changed.emit(_version)
 
-    def _load_model_config_to_card(self):
-        """加载当前模型配置到卡片（仅参数配置，不显示连接信息）"""
-        # 兜底：延迟构建未完成时立即构建内容，避免 _model_config_popup 为 None 崩溃
-        self._ensure_model_config_popup()
+    def _model_config_payload(self):
+        """当前窗口的参数快照：(标题, 参数字典, 模型名)。
+
+        底部参数卡与选模浮层二级页共用同一口径，避免两处加载逻辑漂移。
+        """
         current_name = self._current_provider_name if self._current_provider_name else "无"
 
         # 卡内能力查询（思考等级下拉等）需要 ProviderDef.name 走插件 per-model
@@ -9146,7 +9143,22 @@ class OpenAIChatToolWindow(ToolWindow):
         ]:
             config.pop(pop_key, None)
 
-        self._model_config_popup.set_config(provider_def_name or current_name, config, self._current_model_name)
+        return provider_def_name or current_name, config, self._current_model_name
+
+    def _load_model_config_to_card(self):
+        """加载当前模型配置到底部参数卡（仅参数配置，不显示连接信息）"""
+        # 兜底：延迟构建未完成时立即构建内容，避免 _model_config_popup 为 None 崩溃
+        self._ensure_model_config_popup()
+        title, config, model_name = self._model_config_payload()
+        self._model_config_popup.set_config(title, config, model_name)
+
+    def _show_model_params_in_picker(self):
+        """选模浮层 footer 的「模型参数」与设置按钮共用：切到二级页。"""
+        content = self._model_selector_card_content
+        if content is None:
+            return
+        title, config, model_name = self._model_config_payload()
+        content.show_params(title, config, model_name)
 
     def _close_history_panel(self):
         """历史会话卡让位收出口：隐藏左侧停靠区「历史会话」浮动卡
@@ -11732,25 +11744,8 @@ class OpenAIChatToolWindow(ToolWindow):
         # 参数配置按钮的思考强度胶囊（颜色+字体双敏感，走完整刷新保留等级色）
         if hasattr(self, "effort_btn"):
             self._update_settings_effort_btn()
-        # 模型参数配置按钮（settings_btn）：hover 背景 + 图标随主题刷新。
-        # 其 styleSheet 在构建时把 Colors.HOVER_BG_STRONG 写死进 f-string，
-        # 图标也用 .pixmap() 渲染成静态图，主题切换后不会自动更新 —— 这里用
-        # 当前主题 Colors 重设，恢复"随主题变化"能力。
-        if hasattr(self, "settings_btn"):
-            self.settings_btn.setStyleSheet(f"""
-                QWidget#settingsEffortBtn {{
-                    background: transparent;
-                    border: none;
-                    border-radius: 8px;
-                }}
-                QWidget#settingsEffortBtn:hover {{
-                    background: {Colors.HOVER_BG_STRONG};
-                }}
-            """)
-        if hasattr(self, "_settings_btn_icon"):
-            self._settings_btn_icon.setPixmap(get_icon("模型选择").pixmap(16, 16))
         # 模型按钮服务商 icon：pixmap 是静态位图，主题切换后不会自动更新 ——
-        # 与 _settings_btn_icon 同理用当前主题重设（含自定义服务商回退图标）
+        # 用当前主题重设（含自定义服务商回退图标）
         self._refresh_provider_icon_pixmap()
 
         if is_color:

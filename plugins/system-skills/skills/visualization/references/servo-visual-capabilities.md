@@ -215,7 +215,7 @@ drawGradient(document.getElementById("gl"));
 - `devicePixelRatio` 实测为 2（Retina 宿主），必须按 dpr 缩放 canvas 位图，不要假设为 1。
 - Canvas 动画用 `requestAnimationFrame`；页面不可见时宿主会暂停帧，不用自己处理。HTML 元素的 CSS `@keyframes` 在 0.9.0 可用，但 Canvas 内绘制仍需 rAF。
 - 数据图在 GPU 降级时保留相应数值或说明。
-- 粒子/点云建议上限 2000 点，Servo 软件光栅下超过会掉帧。
+- Canvas 2D 手绘粒子建议上限 2000 点（软件光栅下超过会掉帧）；WebGL1 走 GPU，实测 50 万点仍满帧，见 [WebGL 配方](webgl-recipes.md)。
 - Canvas2D 文字用 `font: '500 13px sans-serif'`，与宿主正文一致；主题色从 `getComputedStyle(document.body)` 读 `--text` 等变量。
 
 Canvas2D 鼠标交互（粒子牵引）：

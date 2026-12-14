@@ -6,10 +6,10 @@
 
 属性契约（host.setattr）：
 - _bottom_toolbar_strip _model_btn_container current_model_btn
-- settings_btn effort_btn _toolbar_capsule
+- effort_btn _toolbar_capsule
 - memory_btn history_btn new_session_btn _input_glow_underlay
 - _model_btn_icon _model_btn_text _model_sep_name _model_sep_usage
-- _settings_btn_icon _settings_effort_label _bottom_toolbar_shadow
+- _settings_effort_label _bottom_toolbar_shadow
 - _input_card_primary_shadow _input_card_ambient_shadow
 - _current_provider_name _current_model_name _user_manually_selected_model
 - _input_card_focused _input_area_collapsed _plugin_input_buttons
@@ -154,19 +154,6 @@ class BottomToolbarModule(UIModule):
         model_layout.addSpacing(6)
         model_layout.addWidget(host._model_sep_name)
         model_layout.addSpacing(6)
-        host.settings_btn = QWidget(host._model_btn_container)
-        host.settings_btn.setObjectName("settingsEffortBtn")
-        host.settings_btn.setCursor(Qt.PointingHandCursor)
-        host.settings_btn.setToolTip("模型参数配置")
-        host.settings_btn.mousePressEvent = lambda e: host._toggle_model_config_card()
-        settings_btn_layout = QHBoxLayout(host.settings_btn)
-        settings_btn_layout.setContentsMargins(4, 2, 6, 2)
-        settings_btn_layout.setSpacing(5)
-        host._settings_btn_icon = QLabel(host.settings_btn)
-        host._settings_btn_icon.setFixedSize(16, 16)
-        host._settings_btn_icon.setScaledContents(True)
-        host._settings_btn_icon.setPixmap(get_icon("模型选择").pixmap(16, 16))
-        settings_btn_layout.addWidget(host._settings_btn_icon)
 
         # 思考强度胶囊（独立控件，与配置卡片按钮分离）：模型支持 reasoning_effort
         # 且思考模式开启时显示当前等级；点击直接循环轮换等级（方便快速调强度）
@@ -183,7 +170,6 @@ class BottomToolbarModule(UIModule):
         host._settings_effort_label.setStyleSheet(host._get_settings_effort_style())
         effort_btn_layout.addWidget(host._settings_effort_label)
         model_layout.addWidget(host.effort_btn)
-        model_layout.addWidget(host.settings_btn)
         model_layout.addWidget(host._model_sep_usage)
 
         # 余额/用量/上下文放入模型选择胶囊内

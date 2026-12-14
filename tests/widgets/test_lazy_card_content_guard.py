@@ -70,6 +70,8 @@ def _make_fake_window():
         "_ensure_model_config_popup",
         "_load_model_selector_to_card",
         "_load_model_config_to_card",
+        "_model_config_payload",
+        "_show_model_params_in_picker",
         "_ensure_thinking_fields",
     ):
         setattr(inst, name, MethodType(getattr(OpenAIChatToolWindow, name), inst))

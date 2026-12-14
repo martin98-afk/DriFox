@@ -96,7 +96,8 @@ def test_desktop_picker_keeps_columns(page, qtbot, width, size):
     qtbot.waitUntil(lambda: js('document.body.clientWidth') == width)
     js(f"document.body.style.fontSize='{size}px'; layout()")
     assert js("document.querySelector('header .price').offsetWidth > 0")
-    assert js("byId('edit').innerText.includes('供应商')")
+    # 图标化后按钮不再有可见文字，标题挂在 title/aria-label 上
+    assert js("byId('edit').getAttribute('title') === '编辑供应商'")
     assert js("document.querySelector('label svg') !== null")
     assert js("document.querySelector('.model').scrollWidth <= list.clientWidth")
     assert js("Math.abs(document.querySelector('.model .price').getBoundingClientRect().right - "
