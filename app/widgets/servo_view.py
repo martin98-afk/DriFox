@@ -220,22 +220,31 @@ def chat_servo_owner(parent):
 
 
 _global_plugin_servo_owner: "_GlobalChatServoOwner | None" = None
+_global_plugin_local_servo_owner: "_GlobalChatServoOwner | None" = None
 
 
-def plugin_servo_owner():
+def plugin_servo_owner(remote: bool = True):
     """插件网页共用的 Servo 宿主属主，与聊天宿主进程相互独立。
 
-    插件视图加载的是 HTTP(S) 页面，聊天宿主只收本地透明页；两者页面类型
-    不同，必须分进程。共享粒度是「全部插件视图」，进程随最后一个视图销毁
-    退出，与聊天宿主同一套回收语义。
+    共享粒度是「全部插件视图」，进程随最后一个视图销毁退出，与聊天宿主
+    同一套回收语义。
+
+    **按页面类型分两个宿主**：同一个 Servo 进程只能承载一种页面（本地文档 vs
+    HTTP(S)），`_ChatServoProcess.remote` 不允许两类混用。原先只服务远程页，
+    现在本地文档也用共享宿主（否则每个插件页一个独立进程，20~100MB × N），
+    因此各给一个单例。
+
+    Args:
+        remote: True = HTTP(S) 页面宿主；False = 本地文档宿主。
     """
-    global _global_plugin_servo_owner
+    global _global_plugin_servo_owner, _global_plugin_local_servo_owner
     if os.environ.get("DRIFOX_SHARED_PLUGIN_SERVO") == "0":
         return None
-    owner = _global_plugin_servo_owner
+    slot = "_global_plugin_servo_owner" if remote else "_global_plugin_local_servo_owner"
+    owner = globals()[slot]
     if owner is None or sip.isdeleted(owner):
         owner = _GlobalChatServoOwner(QCoreApplication.instance())
-        _global_plugin_servo_owner = owner
+        globals()[slot] = owner
     return owner
 
 

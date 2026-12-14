@@ -1646,6 +1646,13 @@ function reportHeight() {
     }
 }
 
+// 宿主改变宽度后主动索取新高度：宽度变了但高度恰好与旧值相同时会被去重，
+// 归零 lastHeight 保证这次上报一定能发出去。
+window.__reportHeightNow = function () {
+    lastHeight = 0;
+    reportHeight();
+};
+
 window.connectSettings = function (transport) {
     if (bridge) return;
     new QWebChannel(transport, function (channel) {

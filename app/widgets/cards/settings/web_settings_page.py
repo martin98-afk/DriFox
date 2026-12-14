@@ -312,6 +312,11 @@ class SettingsWebPage(QWidget):
         self._file_providers = file_providers or {}
         self._committed_height = 0
         self._content_height = 0
+        # 这份内容高度是按哪个宽度量出来的。宽度变了它就成了过期值：
+        # 撑出去只会留一截空白，还逼 Servo 合成与内容不符的大表面
+        # （实测桥回执 53ms -> 1170ms）。等 JS 回报新宽度下的高度再提交。
+        self._content_width = 0
+        self._width_sync_pending = False
         self._deferred_height = None
         self._deferred_normal = False
         self._inner_scroll = False
@@ -656,7 +661,7 @@ class SettingsWebPage(QWidget):
             delay = int(max(0.0, self._resume_until - time.monotonic()) * 1000) + 30
             QTimer.singleShot(delay, self._flush_deferred_height)
             return
-        if content == self._content_height:
+        if content == self._content_height and self.width() == self._content_width:
             return
         if content < 80 and self._content_height >= 80:
             # 空文档/半渲染高度：先不落地，给完整内容一个覆盖它的机会。
@@ -668,6 +673,7 @@ class SettingsWebPage(QWidget):
         # 更新的权威高度到达：作废还在排队的延迟小高度
         self._deferred_height = None
         self._content_height = content
+        self._content_width = self.width()
         self._apply_height()
 
     def _flush_deferred_height(self) -> None:
@@ -678,6 +684,7 @@ class SettingsWebPage(QWidget):
         if self._content_height <= content:
             return
         self._content_height = content
+        self._content_width = self.width()
         self._apply_height()
 
     def _outer_area(self) -> QAbstractScrollArea | None:
@@ -703,6 +710,11 @@ class SettingsWebPage(QWidget):
 
     def _apply_height(self) -> None:
         if self._content_height <= 0 or self._applying_height:
+            return
+        if self._content_width and self._content_width != self.width():
+            # 宽度变了：这份高度是按旧宽度量的。撑出去只会留一截空白，
+            # 还逼 Servo 合成一张与内容不符的大表面（实测桥回执 53ms -> 1170ms）。
+            self._request_height()
             return
         cap = self._height_cap()
         inner = self._content_height > cap
@@ -736,6 +748,22 @@ class SettingsWebPage(QWidget):
             if area is not None:
                 area.verticalScrollBar().setValue(self._scroll_restore)
             self._scroll_restore = None
+
+    def _request_height(self) -> None:
+        """宽度变了：主动向页面索取新高度（JS 侧绕过 lastHeight 去重）
+
+        页面重排到新宽度不止一帧，首次问可能还拿到旧布局；150ms 后补一次。
+        """
+        if self._width_sync_pending:
+            return
+        self._width_sync_pending = True
+        self._run_js("window.__reportHeightNow && window.__reportHeightNow()")
+        QTimer.singleShot(150, self._finish_width_sync)
+
+    def _finish_width_sync(self) -> None:
+        self._width_sync_pending = False
+        if self._content_width and self._content_width != self.width():
+            self._run_js("window.__reportHeightNow && window.__reportHeightNow()")
 
     def _hook_viewport(self) -> None:
         """盯住外层滚动区视口高度：内滚模式下区块要跟着视口变高"""

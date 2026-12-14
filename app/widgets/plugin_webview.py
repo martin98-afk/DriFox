@@ -151,11 +151,25 @@ class WebView(QWidget):
 
     def _create_view(self, remote):
         owner = None
-        if remote and not self._isolated and self._storage_dir is None:
+        if not self._isolated and self._storage_dir is None:
+            # 本地文档与远程页面都共用插件宿主：每个独立 Servo 进程要占
+            # 20~100MB 且冷启动 100~500ms，插件页一多就是几十个进程。
+            # 共享宿主接受「本地透明页」与「远程页」，但两者类型不同必须分进程，
+            # 所以取哪一类由 remote 决定（同一个 owner 下 remote 类型一致）。
             from app.widgets.servo_view import plugin_servo_owner
 
-            owner = plugin_servo_owner()
-        view = ServoView(self, remote=remote, storage_dir=self._storage_dir, chat_owner=owner)
+            owner = plugin_servo_owner(remote=remote)
+        # 本地文档一律透明：底色由宿主 QWidget 提供。
+        # 不透明时 Servo 会按自身默认背景先出一帧白（实测 transparent=False
+        # 有 7 帧浅色、True 为 0），宿主打开插件页时表现为闪白。
+        # 远程网页必须不透明（白底网页需要自己的底），保持原行为。
+        view = ServoView(
+            self,
+            remote=remote,
+            transparent=not remote,
+            storage_dir=self._storage_dir,
+            chat_owner=owner,
+        )
         view.setPageZoom(self._zoom)
         view.setUserContent(*self._user_content[remote])
         view.controlWheel.connect(self._on_zoom_gesture)
