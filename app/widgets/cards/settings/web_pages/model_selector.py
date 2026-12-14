@@ -55,10 +55,10 @@ button:focus-visible,.pointed { outline:2px solid var(--blue); outline-offset:-2
 button:hover { background:var(--over) }
 svg { flex:none; width:1.25em; height:1.25em; pointer-events:none }
 header, footer, label, .group, .model, .name, .caps, .badge, #title, #pinned, .action,
-#keys,.tick,.info,#clear,#close,.arrow { display:flex; align-items:center; min-width:0 }
+#keys,.tick,.info,#clear,#close,#edit,.arrow { display:flex; align-items:center; min-width:0 }
 header,footer { flex:none }
 header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid var(--line);
-  grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail);
+  grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail) var(--tail);
   padding:0 var(--pad) }
 #title,#pinned { grid-column:1; display:flex; align-items:center; gap:6px; font-size:1.05em;
   font-weight:650; white-space:nowrap; overflow:hidden; padding-left:2px; text-align:left }
@@ -89,7 +89,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
 .name { padding-right:6px; font-size:1em; overflow:hidden; white-space:nowrap }
 .name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.tick,.info,#clear,#close { justify-content:center; flex:none; color:var(--muted) }
+.tick,.info,#clear,#close,#edit { justify-content:center; flex:none; color:var(--muted) }
 .tick { width:var(--indent); color:var(--blue) }
 .price { flex:none; width:var(--cost); text-align:right; font-variant-numeric:tabular-nums;
   color:var(--muted); overflow-wrap:anywhere; font-size:.875em; padding-left:2px }
@@ -99,11 +99,13 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .badge svg { width:1.15em; height:1.15em }
 header > .price,header > .caps { font-size:.79em; color:var(--muted); width:auto; text-align:right; white-space:nowrap; overflow-wrap:normal }
 header > .caps { text-align:right; padding-right:6px }
-.info,#close { width:var(--tail) }
+.info,#close,#edit { width:var(--tail) }
 .info .help { display:flex; cursor:help }
 .info .help:hover { color:var(--blue) }
-#close,#clear { height:22px }
+#close,#clear,#edit { height:22px }
 #close svg { width:11px; height:11px }
+#edit { justify-content:center }
+#edit svg { width:13px; height:13px }
 #clear { width:22px }
 #empty { text-align:center; padding:24px 4px; color:var(--muted) }
 /* margin-top:auto：列表为空或内容比卡片矮时，footer 贴到卡片底部，
@@ -237,11 +239,12 @@ _BODY = """<body>
   <div id="title">选择模型<span id="count"></span><span id="unit">$/M</span></div>
   <button id="pinned" hidden></button>
   <span class="price">输入</span><span class="price">输出</span><span class="price">缓存读</span>
-  <span class="caps">能力</span><button id="close" aria-label="关闭"></button>
+  <span class="caps">能力</span>
+  <button id="edit" aria-label="编辑当前供应商" title="编辑供应商"></button>
+  <button id="close" aria-label="关闭"></button>
 </header>
 <main id="list" aria-label="模型列表"></main>
 <footer>
-  <button class="action" id="edit" aria-label="编辑当前供应商" title="编辑供应商"><span>编辑<em>供应商</em></span></button>
   <button class="action" id="add" aria-label="新建供应商" title="新建供应商"><span>新建<em>供应商</em></span></button>
   <button class="action" id="params" aria-label="模型参数" title="模型参数"><span>模型<em>参数</em></span></button>
   <label><input id="search" autocomplete="off" placeholder="搜索模型或供应商" aria-label="搜索模型或供应商" aria-controls="list">

@@ -89,6 +89,20 @@ def test_service_exposes_project_panel_entry():
     for name in ("open_project_selector", "collapse_project_selector", "refresh_project_selector_data"):
         assert f"def {name}(self)" in src, f"HistoryService 缺少 {name}"
 
+def test_web_page_provides_set_current_project():
+    """web 历史页须实现宿主切项目时调用的 ``set_current_project``
+
+    宿主 ``_on_project_selected`` / ``_apply_team_project`` /
+    ``_on_history_project_selected`` 三处直接调
+    ``self._history_popup_card.set_current_project(project)``。插件页从 QWidget
+    版换成 Web 版后缺少该方法 → 整条 ``_on_project_selected`` 在「新建会话」
+    之前抛 AttributeError 中断（前端弹「操作未生效，请刷新后重试」，
+    实测 2026-12-15 复现于项目行内「新建会话」按钮）。
+    """
+    web = _read(_ROOT / "plugins" / "history-manager" / "ui" / "history_web_page.py")
+    assert "def set_current_project(self" in web, "web 历史页缺少 set_current_project（宿主切项目链路会中断）"
+    assert "_history_popup_card.set_current_project(" in _read(_MAIN), "宿主切项目调用点消失，守卫需同步更新"
+
 
 def test_sub_tabs_own_first_row():
     """第一行只有子页签（历史会话 / 归档），项目选择 + 搜索在第二行"""

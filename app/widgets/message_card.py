@@ -3191,7 +3191,10 @@ class MessageCard(SimpleCardWidget):
         # 折叠前缓存的 scrollHeight。完成态卡片的内容不再增长，因此保留显式
         # 开合终值，直到下一次明确开合或宽度重排重新测量。
         self._group_height_authoritative_target = self._target_viewer_height
-        # 开合改变所有宽度下的排版。废弃旧预测，动画中间帧不写入缓存。
+        # 只保护折叠动画结束后的短窗口。图片、字体和插件内容可能在稍后
+        # 完成布局，长期拦截会让卡片永久保持旧高度。
+        self._group_height_authoritative_until = time.monotonic() + 1.5
+        # 开合改变所有宽度下的排版。废弃旧预测，动画中间帧不写入缓存.
         self._height_cache.clear()
         self.setProperty("noContainerAnimation", True)
         self._apply_viewer_height(self._target_viewer_height)
@@ -3220,9 +3223,14 @@ class MessageCard(SimpleCardWidget):
             pass
         current_height = self.viewer.height() or self.viewer.minimumHeight() or 40
         authoritative_target = self.__dict__.get("_group_height_authoritative_target")
+        authority_until = float(self.__dict__.get("_group_height_authoritative_until", 0.0) or 0.0)
         if (
             not self._streaming
             and authoritative_target is not None
+            and (
+                "_group_height_authoritative_until" not in self.__dict__
+                or time.monotonic() < authority_until
+            )
             and target_height > max(authoritative_target + 32, authoritative_target * 4)
         ):
             return
@@ -4078,6 +4086,7 @@ class MessageCard(SimpleCardWidget):
         if target_width != self._last_synced_width:
             # 宽度变化会触发新的完整排版，重新允许采用 DOM 的自然高度测量。
             self.__dict__.pop("_group_height_authoritative_target", None)
+            self.__dict__.pop("_group_height_authoritative_until", None)
         self._last_synced_width = target_width
 
         if self.role == "user":
@@ -4225,6 +4234,10 @@ class MessageCard(SimpleCardWidget):
                 # 🐛 从占位高度恢复到真实内容高度**存在真实增量**，不能清零：
                 # 外层据 _last_height_delta 做滚动锚定补偿，写 0 会让整个恢复期
                 # 零补偿 → 视口被 N 张卡逐张推走（「一 resize 画面就很乱」）。
+                try:
+                    pending_h = self.viewer.clamp_surface_height(pending_h)
+                except Exception:
+                    pending_h = max(0, int(pending_h))
                 self._unpin_layout_height()
                 self._last_height_delta = pending_h - prev_viewer_h
                 self.viewer.setFixedHeight(pending_h)
@@ -4246,14 +4259,8 @@ class MessageCard(SimpleCardWidget):
         if hasattr(self.viewer, "update_height"):
             self.viewer.update_height()
 
-        # 强制一次高度上报：让 JS 侧 ResizeObserver 也跟上 viewer 新高度，
-        # 防止 Chromium 内部仍按旧高度布局（_apply_viewer_height 没真正
-        # 改高度时 Chromium 视口尺寸未变）→ 首帧 paint 仍按旧宽排版。
-        if hasattr(self.viewer, "page") and self.viewer.page():
-            try:
-                self.viewer.page().runJavaScript("reportHeight();")
-            except RuntimeError:
-                pass
+        # update_height() 已经通过 resize 锁安排了补报。这里不要绕过锁
+        # 再发一次同步 IPC，否则旧宽度的中间布局会抢先写回卡片高度.
 
     def _sync_identity_header_width(self) -> None:
         """身份行右缘与气泡对齐（宽度取内容需求与气泡宽的较大值）。
@@ -7090,19 +7097,35 @@ class MessageCard(SimpleCardWidget):
         self._footer_provider_cost_ema.clear()
         self._footer_provider_slow_streak.clear()
         self._footer_provider_blocked.clear()
-        # 停止所有定时器
-        timers_to_stop = [
-            self._welcome_idle_timer,
-            self._anim_timer,
-            self._height_anim,
-            self._elapsed_timer,
-            self._stream_height_tick,
-        ]
+        # 停止所有定时器。消息卡会在流式、折叠确认、缩放恢复和复用
+        # 多条异步链上同时存活，漏停一条就可能把旧高度写进新卡片。
+        timer_names = (
+            "_welcome_idle_timer",
+            "_anim_timer",
+            "_height_anim",
+            "_elapsed_timer",
+            "_stream_height_tick",
+            "_stream_height_timer",
+            "_shrink_timer",
+            "_streaming_live_timer",
+            "_collapse_confirm_timer",
+            "_thaw_measure_timer",
+            "_live_watch_timer",
+            "_live_probe_timer",
+            "_geom_poll_timer",
+            "_finish_defer_timer",
+            "_finish_measure_timer",
+            "_v2_tail_settle_timer",
+            "_doc_resize_quiet_timer",
+            "_page_freeze_timer",
+            "_height_debounce_timer",
+        )
+        timers_to_stop = [self.__dict__.get(name) for name in timer_names]
         for timer in timers_to_stop:
+            if timer is None:
+                continue
             try:
-                if isinstance(timer, QTimer):
-                    timer.stop()
-                elif isinstance(timer, QVariantAnimation):
+                if isinstance(timer, (QTimer, QVariantAnimation)):
                     timer.stop()
             except RuntimeError:
                 pass

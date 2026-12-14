@@ -1201,7 +1201,9 @@ def _input_write(host: Any):
         if area is None:
             raise RuntimeError("输入框不可用")
         if append:
-            area.setPlainText(area.toPlainText() + "\n" + text)
+            current = area.toPlainText()
+            sep = "\n" if current.strip() and not current.endswith("\n") else ""
+            area.setPlainText(current + sep + text)
         else:
             area.setPlainText(text)
         if focus:
@@ -1667,13 +1669,25 @@ def _plugin_entries(host: Any):
             return sorted(get_pinned_plugins())
 
         def move(kind: str, key: str, container: str) -> bool:
-            """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）"""
+            """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）
+
+            移动即打开：move_floating_card 仅在卡片原本可见时自动重建显示，
+            原本隐藏的卡片只更新方位注册；这里补一次显示，与内置弹窗一致。
+            """
             if kind != "card":
                 return False
             try:
                 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-                return UIPluginRegistry.get_instance().move_floating_card(key, container)
+                registry = UIPluginRegistry.get_instance()
+                if not registry.move_floating_card(key, container):
+                    return False
+                host_win = _resolve_tab_window() or host
+                cm = getattr(host_win, "_card_manager", None)
+                wid = getattr(host_win, "_window_id", None)
+                if cm is not None and wid is not None and not cm.is_card_visible(key, wid):
+                    registry.toggle_floating_card(key)
+                return True
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[plugin.entries] 条目 {key} 迁移方位失败：{e}")
                 return False

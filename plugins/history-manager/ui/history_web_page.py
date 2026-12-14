@@ -77,6 +77,22 @@ class HistoryPage(WebUIPage):
     def refresh_project_selector_data(self) -> None:
         self.refresh()
 
+    def set_current_project(self, project: str) -> None:
+        """窗口切项目（宿主 ``_on_project_selected`` 等入口驱动）。
+
+        旧卡片接口兼容：宿主三处切项目路径都会调本方法，缺失会让整条
+        ``_on_project_selected`` 在新建会话前中断（前端弹「操作未生效」）。
+
+        项目树默认视图是「全部项目」（``state.filter === filterAll``）；宿主
+        切项目不改变树范围，只有页面已聚焦某项目时才把过滤跟随到新项目
+        （保持旧卡片「过滤跟随窗口项目」的语义）。
+        """
+        project = str(project or "")
+        if not project or self._filter in (_FILTER_ALL, project):
+            return
+        self._filter = project
+        self.refresh()
+
     @staticmethod
     def _snapshot() -> dict:
         reader = _api("window.current")

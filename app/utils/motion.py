@@ -34,7 +34,16 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PyQt5.QtCore import QEasingCurve, QObject, QPropertyAnimation, QTimer, QVariantAnimation, pyqtProperty, pyqtSignal
+from PyQt5.QtCore import (
+    QEasingCurve,
+    QObject,
+    QPropertyAnimation,
+    QSignalBlocker,
+    QTimer,
+    QVariantAnimation,
+    pyqtProperty,
+    pyqtSignal,
+)
 
 from app.utils.design_tokens import Animations
 
@@ -100,10 +109,19 @@ def retarget(
             return False
         if on_finished is not None:
             anim.finished.connect(on_finished)
-        anim.setDuration(int(d))
-        anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT if curve is None else curve))
-        anim.setStartValue(float(current))
-        anim.setEndValue(float(target))
+        # Qt 在 Stopped 状态改 duration/start/end 时，仍会拿残留的
+        # currentTime 按新区间 evaluate 一次并 emit 中间值（实测 170ms
+        # 跑完再重定向到 220ms：先 0.23、再 0、再 0.77、再 0）。逐帧消费
+        # 这个信号的控件会照单全收，展开首帧就成了「跳到 80% 再弹回 0」。
+        # 参数设置期屏蔽信号，只放行 start() 之后的真实帧。
+        blocker = QSignalBlocker(anim)
+        try:
+            anim.setDuration(int(d))
+            anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT if curve is None else curve))
+            anim.setStartValue(float(current))
+            anim.setEndValue(float(target))
+        finally:
+            del blocker
         anim.start()
     except RuntimeError:
         return False  # 宿主已销毁

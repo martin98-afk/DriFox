@@ -497,6 +497,17 @@ class ConsoleMonitorPage(QObject):
             if parsed is None:
                 return
             h, scroll_top, client_height, reading, dom_text_len, inner_scrollable = parsed
+            # [T44] 高度回报携带页面当时的 viewport 宽度（第 7 字段）。
+            # resize 期间旧宽度的异步回报会晚于新宽度到达，不能把旧换行结果
+            # 写回当前卡片。旧骨架没有该字段，保持兼容并接受回报。
+            raw_parts = payload.split("|")
+            reported_width = None
+            if len(raw_parts) >= 7:
+                try:
+                    reported_width = int(float(raw_parts[6]))
+                except (TypeError, ValueError):
+                    reported_width = None
+            self._last_reported_viewport_width = reported_width
             # [T37] 第 5 字段：正文可见文本长度（内容哨兵，见 _content_sentinel_check）；
             # None = 旧骨架/降级路径未携带 → 存 -1，哨兵视作"未知"不动作。
             self._dom_text_len = dom_text_len if dom_text_len is not None else -1
@@ -2046,15 +2057,36 @@ class CodeWebViewer(ServoView):
         # 恢复可见由 showEvent 重发 viewport 并主动重测。
         if self.__dict__.get("_frames_paused", False):
             return
+        if "_geom_cycle" in self.__dict__ and self.__dict__.get("_geom_cycle") is None:
+            return
         # 终渲染/全量重建会先把容器清空再灌内容，这个窗口里 body.scrollHeight
         # 只剩空文档值（≈11，第 5 字段 dom_text_len=0），采信它会把几千 px 的
         # 卡片瞬间缩成 40 再涨回 —— 用户看到的「高度骤降」。真实稳态不会
         # 「markdown 很长但整个文档无可见文本且高度 < 40」，可安全跳过。
+        page = self.__dict__.get("_page")
+        dom_text_len = (
+            getattr(page, "_dom_text_len", -1)
+            if page is not None
+            else self.__dict__.get("_dom_text_len", -1)
+        )
+        try:
+            current_width = int(self.width() or 0)
+        except RuntimeError:
+            current_width = 0
+        reported_width = self.__dict__.get("_last_reported_viewport_width")
+        markdown_text = self.__dict__.get("_md_text", self.__dict__.get("_markdown_text", ""))
         if (
             not group_motion
             and h < 40
-            and self.__dict__.get("_dom_text_len") == 0
-            and len(self._markdown_text or "") > 200
+            and dom_text_len == 0
+            and len(markdown_text or "") > 200
+        ):
+            return
+        if (
+            not group_motion
+            and current_width > 0
+            and reported_width
+            and abs(current_width - reported_width) > 3
         ):
             return
         # [render-watchdog] 文档已有高度 = 内容确实落地，清空自愈计数并停表
@@ -7585,10 +7617,9 @@ class CodeWebViewer(ServoView):
                     // 返回视口高度而非内容高度，导致卡片无法完全展开。
                     const _b = document.body;
                     if (!_b || (explicitToggle !== true && (foldFrames.size || groupReportFrame))) return;
-                    const h = performance.now() < (window._groupFinalHeightUntil || 0) &&
-                        document.querySelector('.dfx-group-body[data-group-hidden]')
-                        ? Math.max(_b.offsetHeight, _b.clientHeight)
-                        : _b.scrollHeight;
+                    // 高度在 cp-blank / dock-reading 类名落地后读取。
+                    // 这些类会改变正文的显示与间距，提前读取会让 Qt 卡片暂时
+                    // 停在上一版高度，下一次回报才突然跳到正确值。
                     // 🐛 滚动判据修复：body 才是真正的滚动容器
                     // （CSS body{{overflow-y:scroll; max-height}}），而 Qt 侧的
                     // page().scrollPosition() 是文档级、恒为 0，无法用于边界判定。
@@ -7674,7 +7705,12 @@ class CodeWebViewer(ServoView):
                     }} catch (_e4) {{}}
                     var prefix = (explicitToggle === true || _groupHeightSync) ? 'pywebview_group_height:' : 'pywebview_height:';
                     if (_groupHeightSync && !foldFrames.size) _groupHeightSync = false;
-                    console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) + '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins);
+                    const h = performance.now() < (window._groupFinalHeightUntil || 0) &&
+                        document.querySelector('.dfx-group-body[data-group-hidden]')
+                        ? Math.max(_b.offsetHeight, _b.clientHeight)
+                        : _b.scrollHeight;
+                    const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
+                    console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) + '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw);
                 }}
                 // 批量报告高度：合并同一帧内的多次请求，动画期间仍暂停报告。
                 //

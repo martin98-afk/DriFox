@@ -34,6 +34,16 @@ def resolve_context_budget(llm_config: Optional[Dict[str, Any]] = None) -> int:
         llm_config: 模型配置；不传按无配置处理（走模型能力兜底）
     """
     cfg = llm_config or {}
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+    resolver = ContextPolicyRegistry.get_instance().get_budget_resolver()
+    if getattr(resolver, "request_projection", False) and resolver is not None:
+        try:
+            window = resolver.resolve(cfg).window_tokens
+            if window:
+                return window
+        except Exception as exc:
+            logger.warning(f"[Context] 有效窗口解析失败，使用内置预算: {exc}")
     context_limit = resolve_context_limit(cfg)
     max_output_tokens = resolve_max_output_tokens(cfg)
 
