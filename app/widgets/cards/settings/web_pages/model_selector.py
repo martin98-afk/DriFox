@@ -48,7 +48,7 @@ html,body { height:100%; margin:0; overflow:hidden; background:transparent }
    这里让 canvas 保持透明，面板交给圆角伪元素画。 */
 body::before { content:''; position:fixed; inset:0; z-index:-1; background:var(--paper); border-radius:10px }
 body { display:flex; flex-direction:column; color:var(--ink); line-height:1.3;
-  --cost:48px; --features:96px; --pad:14px; --indent:20px; --tail:32px }
+  --cost:54px; --features:96px; --pad:14px; --indent:20px; --tail:32px }
 button,input { font:inherit; color:inherit; background:transparent; padding:0; border:0; min-width:0 }
 button { cursor:pointer; border-radius:8px }
 button:focus-visible,.pointed { outline:2px solid var(--blue); outline-offset:-2px }
@@ -67,7 +67,9 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 #unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
 #list { min-height:0; flex:0 0 auto; max-height:368px; overflow-y:auto; overflow-x:hidden; padding:0 }
 .group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px 0 2px var(--pad) }
-.group { background:var(--band); width:100%; border-radius:0; position:sticky; top:0; z-index:2 }
+.group { width:100%; border-radius:0; position:sticky; top:0; z-index:2;
+  /* --band 深色下是半透明的，单铺会透出下面滚动的模型行；先用纸色打底再叠 band */
+  background-color:var(--paper); background-image:linear-gradient(var(--band),var(--band)) }
 .group:hover,#pinned:hover { color:var(--blue); background:var(--picked) }
 .group img,#pinned img { width:24px; height:24px; object-fit:contain; border-radius:5px; padding:3px; background:rgba(108,77,252,.1) }
 .group b,#pinned b { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:600 }
@@ -115,10 +117,10 @@ input::placeholder { color:var(--muted) }
 kbd { font:inherit; background:var(--field); padding:1px 5px; border:1px solid var(--stroke); border-radius:4px }
 #tip { position:absolute; z-index:2; border-radius:8px; background:var(--paper); border:1px solid var(--stroke);
   pointer-events:none; max-width:90%; white-space:pre-wrap; overflow-wrap:anywhere; padding:8px 12px }
-.tight { --cost:44px; --features:76px; --pad:11px; --tail:28px }
+.tight { --cost:50px; --features:76px; --pad:11px; --tail:28px }
 .tight #keys,.small #unit { display:none }
 .tight .action { padding:0 6px }
-.compact { --cost:40px; --features:70px; --indent:18px; --tail:26px }
+.compact { --cost:46px; --features:70px; --indent:18px; --tail:26px }
 .compact #unit { display:none }
 .small { --features:auto }
 .small .action em { display:none }
@@ -270,7 +272,9 @@ const paths = {
   image:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M3 17l5-5 4 4 4-6 5 6M9 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0'
 };
 function icon(node, key) {
-  const color = {level:'#8564d6',image:'#188c86'}[key] || 'currentColor';
+  // SVG 内 stroke 不跟随 CSS color（Servo 下会落成近黑，深色主题看不见），
+  // 所以每个图标都给具体色值
+  const color = {level:'#8564d6',image:'#188c86',think:'#8b93a1'}[key] || 'currentColor';
   // 大脑褶皱多，普通线宽在 20px 下会糊成两个圈，单独加粗
   const weight = key === 'think' ? 2.3 : 1.9;
   const shape = [].concat(paths[key]).map(d => `<path d="${d}"/>`).join('');
