@@ -10,6 +10,8 @@
 _paint_y 与页面位置错开 —— 真机表现为滚到底/折叠展开后下方一整片空白。
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.widgets.card_viewers import CodeWebViewer
@@ -60,13 +62,13 @@ def test_full_frame_with_marker_confirms_switch(qapp):
 def test_empty_document_window_does_not_shrink_card(qapp):
     """容器清空→重建窗口：h=11 且 dom_text_len=0，不能把长卡缩成 40。"""
     view = _viewer_stub(
-        _markdown_text="正文" * 400,
-        _dom_text_len=0,
+        _page=SimpleNamespace(_dom_text_len=0),
         _document_height=2400,
         _frames_paused=False,
         _height_report_pending=True,
         _finish_t0=0.0,
     )
+    view._markdown_text = "正文" * 400
     view._on_height_reported(11)
     assert view._document_height == 2400
 

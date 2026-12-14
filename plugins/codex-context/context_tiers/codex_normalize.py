@@ -6,6 +6,18 @@ from app.plugins.contracts.context_policy import CACHE_PRESERVE, STAGE_SEND, STA
 from app.plugins.sdk import resolve_model_capabilities
 
 
+def _supports_audio(config: dict) -> bool:
+    """未知能力时保留音频，避免丢弃尚未识别的多模态输入。"""
+    value = config.get("supports_audio")
+    if value is None:
+        value = resolve_model_capabilities(config).get("supports_audio")
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "no", "off"}
+    return bool(value)
+
+
 def _compatible_media(msg: dict, images: bool, audio: bool) -> dict:
     content = msg.get("content")
     if not isinstance(content, list) or (images and audio):
@@ -88,7 +100,7 @@ class CodexNormalizeTier:
             images = cfg.get("supports_vision")
             if images is None or "声明_支持图像" in cfg:
                 images = resolve_model_capabilities(cfg).get("supports_vision", True)
-            audio = bool(cfg.get("supports_audio"))
+            audio = _supports_audio(cfg)
             result = [_compatible_media(m, images, audio) for m in result]
         if result == view.messages:
             return TierOutcome.skip()

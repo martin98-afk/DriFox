@@ -338,3 +338,67 @@ def test_latest_servo_height_wins_before_qt_batch_flush(ui_app, qtbot):
         assert (viewer.height(), card.height()) == initial
     finally:
         batch.end()
+
+
+@pytest.mark.ui
+def test_follow_up_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, compact_output_plugin):
+    """长回复折叠执行过程后，追问末行与页脚之间不应残留展开高度。"""
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    settings = compact_output_plugin.get_settings_cards()[0].widget_class()
+    qtbot.addWidget(settings)
+    settings._choices["focus-summary"].click()
+    tm, mw = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    tm.set_workbench_visible(False, animate=False)
+    tm.resize(1120, 800)
+    _reset_to_empty_session(mw)
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    card.append_text("这是一条执行步骤。\n\n" * 98, output_phase="process")
+    card.append_text("当前结果说明。\n\n" * 80 + "下一步：给一份真实数据和要说的结论。", output_phase="final")
+    card.append_text(
+        "\n\n<ask>能改成算 P99 吗？</ask>\n<ask>哪两种载体最划算？</ask>\n<ask>WebGL 能做什么效果？</ask>",
+        output_phase="final",
+    )
+    card.finish_streaming()
+    view = card.viewer
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    js = view._run_js_sync
+    qtbot.waitUntil(lambda: bool(view._is_js_ready and js("document.querySelectorAll('.ask-suggest .context-tag').length === 3")), timeout=12000)
+
+    def dimensions():
+        return js("""(() => {
+            const b = document.body, cp = document.querySelector('#content-placeholder');
+            const tail = document.querySelector('.ask-suggest .context-tag:last-child');
+            const btn = document.querySelector('.dfx-group-button');
+            return [innerWidth, b.scrollHeight, b.offsetHeight, b.clientHeight,
+                    cp.offsetHeight, Math.round(tail.getBoundingClientRect().bottom - b.getBoundingClientRect().top),
+                    btn?.getAttribute('aria-expanded'), Math.round(b.getBoundingClientRect().top),
+                    window._dfxGeometryEpoch];
+        })()""")
+
+    def check_tail():
+        dims = dimensions()
+        assert dims and dims[6] == "false", dims
+        assert abs(view.height() - dims[5]) < 32, (view.height(), dims, card.height(), card.sizeHint().height())
+        assert abs(card.height() - card.sizeHint().height()) <= 2
+        assert 0 < card.height() - view.height() < 180
+        assert not card._layout_height_pinned
+
+    def settle():
+        bar.setValue(bar.maximum())
+        qtbot.wait(1000)
+        print("TAIL", dimensions(), "card", card.height(), card.sizeHint().height(), "view", view.width(), view.height(),
+              "band", view._paint_y, view._image_y, "scroll", bar.value(), bar.maximum(), "target", view._last_reported_target)
+        qtbot.waitUntil(check_tail, timeout=4000)
+
+    settle()
+    for width in (825, 1340):
+        js("document.querySelector('.dfx-group-button').click()")
+        qtbot.waitUntil(lambda: dimensions()[6] == "true")
+        qtbot.wait(350)
+        tm.resize(width, 800)
+        qtbot.wait(300)
+        js("document.querySelector('.dfx-group-button').click()")
+        settle()

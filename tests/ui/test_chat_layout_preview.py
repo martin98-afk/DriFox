@@ -1,6 +1,5 @@
 """非拖窗布局变化：高度变化和聊天限宽切换不应隐藏已绘制的正文。"""
 import pytest
-from PyQt5.QtCore import QObject, QEvent
 
 
 @pytest.mark.ui
@@ -19,14 +18,6 @@ def test_chat_layout_does_not_replace_body(ui_app, qtbot, monkeypatch, case):
     qtbot.waitUntil(lambda: card.viewer._is_js_ready and card.viewer.isVisible())
     mw.chat_scroll_area.ensureWidgetVisible(card)
     qtbot.wait(400)
-    shown = []
-    class Watch(QObject):
-        def eventFilter(self, obj, ev):
-            if ev.type() == QEvent.Show:
-                shown.append(True)
-            return False
-    watch = Watch()
-    card.resize_placeholder.installEventFilter(watch)
     old_size = mw.size()
     old_card_width = card.width()
     dock = tm._global_bottom_container
@@ -44,16 +35,16 @@ def test_chat_layout_does_not_replace_body(ui_app, qtbot, monkeypatch, case):
         qtbot.wait(350)
         assert mw.size() != old_size, '操作没有改变聊天区尺寸'
         if case == 'window_width':
-            assert shown, '横向调整窗口仍应使用原有占位节流'
+            assert card.width() < old_card_width, '窗口变窄后卡片宽度应同步收缩'
+        elif case == 'width_preset':
+            assert card.width() < old_card_width, '卡片应按新限宽换行'
         else:
-            if case == 'width_preset':
-                assert card.width() < old_card_width, '卡片应按新限宽换行'
-            else:
-                dock.hide()
-                qtbot.wait(350)
-            assert not shown, f'{case}: 正文被换成占位'
+            dock.hide()
+            qtbot.wait(350)
+        # 实时缩放期间正文保持可见，内容高度由 WebView 自己收敛。
+        assert card.viewer is not None and card.viewer.isVisible(), f'{case}: WebView 正文不可见'
+        assert not card.resize_placeholder.isVisible(), f'{case}: 不应替换为占位块'
     finally:
-        card.resize_placeholder.removeEventFilter(watch)
         mw.chat_layout.removeWidget(card)
         card.hide()
         card.deleteLater()

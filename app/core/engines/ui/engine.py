@@ -769,8 +769,31 @@ class UIEngine(BaseEngine):
         model = str(llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
         # 本地估算校正系数（除数）：服务商能力 > app.config 覆盖 > 模型名兜底
         ratio = resolve_token_ratio(llm_config, model)
-        # 预算先行：既是缓存键的一部分（见下），也是 percent 分母
+        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+        policy_registry = ContextPolicyRegistry.get_instance()
+        project_request = policy_registry.projects_requests()
+        # Codex 圆环按有效窗口计算，包含系统提示和工具定义。
         budget_tokens = max(1, self._conversation_core.context_builder.get_context_budget(llm_config))
+        if project_request:
+            resolver = policy_registry.get_budget_resolver()
+            try:
+                resolved = resolver.resolve(llm_config, system_prompt) if resolver else None
+                if resolved is not None:
+                    budget_tokens = max(1, int(resolved.window_tokens or resolved.budget))
+            except Exception as exc:
+                logger.debug(f"[UIEngine] 上下文预算解析失败，使用内置预算: {type(exc).__name__}")
+
+        reported_tokens = None
+        if project_request and api_prompt_tokens > 0 and from_api is not False:
+            # API 用量含系统提示和工具 schema。ContextPipeline 会在 resolver 预算中
+            # 扣除这两项后再用历史消息用量判断压缩线。
+            reported_tokens = api_prompt_tokens
+            if 0 < api_message_count <= len(session.messages):
+                reported_tokens += sum(
+                    per_message_tokens(message, model) for message in session.messages[api_message_count:]
+                )
+        tools_key = self._tools_snapshot_key(str(getattr(session, "session_id", "") or ""))
 
         # [PERF] 快照级缓存：键含消息版本/模型/权威值/系统提示/预算，命中即返回拷贝。
         # 背景：下方 project_for_ui（全量消息过 8 层 tier）+ 逐条 token 估算 +
@@ -789,6 +812,8 @@ class UIEngine(BaseEngine):
             model,
             api_prompt_tokens,
             from_api,
+            api_message_count,
+            tools_key,
             len(session.messages),
             hash(system_prompt),
             budget_tokens,
@@ -806,6 +831,8 @@ class UIEngine(BaseEngine):
             from_api=from_api,
             budget_tokens=budget_tokens,
             ratio=ratio,
+            api_message_count=api_message_count,
+            tools_key=tools_key,
         )
         _cached = _unified_snap_store.get(_unified_key)
         if _cached is not None:
@@ -831,9 +858,7 @@ class UIEngine(BaseEngine):
             _cache.update({"key": _token_key, "tokens": tools_tokens, "timestamp": _time.monotonic()})
         # UI 与真实请求共用工具预算和已落库的摘要。只预览结果，不安装检查点。
         from app.core.context.pipeline import ContextPipeline
-        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 
-        project_request = ContextPolicyRegistry.get_instance().projects_requests()
         checkpoint = getattr(session, "compaction_cache", {}) or {}
         history = session.messages
         if project_request:
@@ -844,6 +869,7 @@ class UIEngine(BaseEngine):
         _ui_view = ContextPipeline().project_for_ui(
             history, llm_config, system_content=system_prompt, cache=checkpoint if project_request else None,
             tools_tokens=tools_tokens,
+            reported_tokens=reported_tokens,
         )
         _projected = _ui_view.messages
         pruned_tokens = sum(s.saved_tokens for s in _ui_view.stats if not s.skipped)

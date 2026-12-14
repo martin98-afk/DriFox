@@ -79,3 +79,42 @@ class TestGeometryDirectDispatch:
         page = viewer._page
         page.javaScriptConsoleMessage(0, "pywebview_height:1200|0|800|0|4567|1", 0, "")
         assert viewer._document_height == 1200
+
+    def test_rejects_stale_width_and_previous_card_before_dispatch(self, viewer):
+        page = viewer.page()
+        width = viewer.width()
+        epoch = viewer._geometry_epoch
+        reports = []
+        viewer.contentHeightChanged.connect(reports.append)
+        viewer.groupHeightChanged.connect(reports.append)
+
+        def report(h, w, generation, *, prefix="height"):
+            page.javaScriptConsoleMessage(0, f"pywebview_{prefix}:{h}|12|400|1|4567|1|{w}|{generation}", 0, "")
+
+        report(900, width - 40, epoch)
+        report(900, 1, epoch, prefix="group_height")
+        assert reports == [] and not viewer._body_geom_valid
+        report(500, width, epoch)
+        assert reports == [502] and viewer._body_geom_valid
+        viewer.reset_for_reuse()
+        report(700, width, epoch)
+        viewer.resume_geometry_after_reuse()
+        report(800, width, epoch, prefix="group_height")
+        assert reports == [502]
+        assert viewer._document_height == 0 and not viewer._body_geom_valid
+        assert not viewer._user_reading_inside and viewer._inner_scrollable is None
+        assert page._dom_text_len == -1
+        report(610, width, viewer._geometry_epoch)
+        assert reports == [502, 612] and viewer._inner_scroll_range() == (12, 210)
+
+    def test_empty_rebuild_does_not_publish_a_temporary_height(self, viewer):
+        viewer._markdown_text = "旧正文" * 120
+        reports = []
+        viewer.contentHeightChanged.connect(reports.append)
+        page = viewer.page()
+        page.javaScriptConsoleMessage(0, "pywebview_height:900|0|900|0|360|0", 0, "")
+        page.javaScriptConsoleMessage(0, "pywebview_height:11|0|11|0|0|0", 0, "")
+        assert reports == [902]
+        assert viewer._document_height == 900
+        page.javaScriptConsoleMessage(0, "pywebview_height:840|0|840|0|360|0", 0, "")
+        assert reports == [902, 842]

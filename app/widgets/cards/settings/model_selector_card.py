@@ -548,8 +548,9 @@ class ModelSelectorPopup(QWidget):
             return
         full = int(round(self._full_height))
         height = max(1, int(round(1 + (full - 1) * self._reveal_progress)))
-        self.setFixedHeight(height)
-        self.move(self._geo_x, self._geo_bottom - height)
+        # 一次 setGeometry 同时改位置与高度：拆成 setFixedHeight + move 会走两次
+        # SetWindowPos，透明顶层窗每多一次都要重排合成。
+        self.setGeometry(self._geo_x, self._geo_bottom - height, self.width(), height)
         self.surface.setGeometry(0, height - full, self.width(), full)
 
     def _animate_reveal(self, target):

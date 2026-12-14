@@ -56,6 +56,11 @@ class TestHeightPayloadParsing:
 
         assert _parse_height_payload("1200|0|800|1") == (1200, 0, 800, True, None, None)
 
+    def test_trailing_viewport_width_keeps_legacy_fields(self):
+        from app.widgets.card_viewers import _parse_height_payload
+
+        assert _parse_height_payload("1200|0|800|1|4567|1|900") == (1200, 0, 800, True, 4567, True)
+
     def test_legacy_height_only(self):
         from app.widgets.card_viewers import _parse_height_payload
 
