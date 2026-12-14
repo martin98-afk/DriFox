@@ -518,8 +518,9 @@ function pmark(menu, inp) {
   });
 }
 function presetLabel(v) {
-  if (v >= 1048576) return (v / 1048576) + 'M';
-  // 2 的幂用 1024 换算；200000 这种整数档按 1000 算，否则会显示成 195.3125K
+  // 整百万先说 M：1000000 按 1024 除会变成 976.5625K
+  if (v >= 1000000 && v % 1000000 === 0) return (v / 1000000) + 'M';
+  if (v >= 1048576 && v % 1048576 === 0) return (v / 1048576) + 'M';
   if (v % 1024 === 0) return (v / 1024) + 'K';
   if (v >= 1000) return (v / 1000) + 'K';
   return String(v);
