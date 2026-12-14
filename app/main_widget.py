@@ -7789,20 +7789,22 @@ class OpenAIChatToolWindow(ToolWindow):
             self._model_selector_card.close()
         self._show_provider_add_card()
 
-    def _on_configure_providers_from_card(self):
-        """从模型选择卡片点击「配置」按钮 - 直接打开当前服务商配置卡片
+    def _on_configure_providers_from_card(self, display_name: str = ""):
+        """从模型选择卡片点供应商编辑入口 - 打开该服务商配置卡片
 
-        优先：若已有当前选中的服务商，直接进入其编辑卡片（一跳到位）。
-        回退：未选中服务商时走原路径（打开设置卡片并展开服务商列表）。
+        display_name 是网页分组行的供应商显示名；映射不到时回退到当前选中的
+        服务商（一跳到位），再回退到设置卡片并展开服务商列表。
         """
         # 隐藏模型选择浮层
         if self._model_selector_visible():
             self._model_selector_card.close()
 
-        # 当前选中的服务商
-        current_provider = getattr(self, "_current_provider_name", "")
+        config_id = ""
+        if display_name:
+            config_id = getattr(self, "_display_to_config_id", {}).get(display_name, "")
+        current_provider = config_id or getattr(self, "_current_provider_name", "")
         if current_provider and current_provider in self._valid_configs:
-            # 直接打开当前服务商配置卡片（一跳到位）
+            # 直接打开该服务商配置卡片（一跳到位）
             self._show_provider_edit_card(current_provider, self._valid_configs[current_provider])
             return
 

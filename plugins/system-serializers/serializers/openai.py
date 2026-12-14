@@ -20,6 +20,12 @@ from app.plugins.contracts.message_serializer import SerializeContext
 from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
 
 
+def _tool_text(message: Dict[str, Any], content: Any) -> str:
+    """入库时已由流水线定稿，仅对未标记的旧记录使用兼容裁剪。"""
+    text = str(content or "")
+    return text if message.get("_context_ingested") else mc._prune_tool_content_for_api(text)
+
+
 class OpenAIChatSerializer:
     """OpenAI chat/completions + Responses 形态序列化器（与旧函数逐点等价）"""
 
@@ -138,7 +144,7 @@ class OpenAIChatSerializer:
                     {
                         "type": "function_call_output",
                         "call_id": call_id,
-                        "output": mc._prune_tool_content_for_api(str(output or "")),
+                        "output": _tool_text(normalized, output),
                     }
                 )
                 continue
@@ -232,7 +238,7 @@ class OpenAIChatSerializer:
             return {
                 "role": "tool",
                 "tool_call_id": str(normalized_message.get("tool_call_id", "")),
-                "content": mc._prune_tool_content_for_api(str(tool_content or "")),
+                "content": _tool_text(normalized_message, tool_content),
             }
         return {
             "role": role,

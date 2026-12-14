@@ -1,0 +1,42 @@
+"""对齐 Codex ModelInfo 的有效窗口和自动压缩线。两者均相对原始窗口计算。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.plugins.contracts.context_policy import BudgetResult
+from app.plugins.sdk import cfg_int, count_messages_tokens, resolve_context_limit, resolve_max_output_tokens
+
+
+class CodexBudgetResolver:
+    id = "codex"
+    label = "Codex 窗口预算"
+    description = "按模型原始窗口分别计算有效容量与自动压缩线，扣除系统提示、工具声明和显式输出预留"
+    request_projection = True
+    required_tiers = ("codex_compact", "codex_normalize")
+
+    def snapshot_key(self) -> tuple:
+        """配置变更后，未追加消息也要重新投影 UI 用量。"""
+        return (
+            self.id,
+            cfg_int("codex_auto_compact_limit", 0),
+            cfg_int("codex_user_tokens", 20000),
+            cfg_int("codex_summary_tokens", 2048),
+        )
+
+    def resolve(self, llm_config: dict[str, Any], system_content: str = "") -> BudgetResult:
+        window = resolve_context_limit(llm_config)
+        percent = min(100, max(1, cfg_int("codex_effective_percent", 95)))
+        effective = max(1, window * percent // 100)
+        # 服务商显式声明了本次输出长度时，不能超订模型总窗口。
+        if any(llm_config.get(k) for k in ("最大输出", "最大新Token", "max_tokens", "max_output_tokens")):
+            effective = min(effective, max(1, window - resolve_max_output_tokens(llm_config)))
+        limit = cfg_int("codex_auto_compact_limit", 0)
+        maximum = max(1, window * 9 // 10)
+        trigger = min(effective, maximum, limit if limit > 0 else maximum)
+        overhead = count_messages_tokens([{"role": "system", "content": system_content}]) if system_content else 0
+        return BudgetResult(max(0, effective - overhead), max(0, trigger - overhead), window_tokens=effective)
+
+
+def register(registry):
+    registry.register(CodexBudgetResolver())

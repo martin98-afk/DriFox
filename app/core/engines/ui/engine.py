@@ -811,21 +811,6 @@ class UIEngine(BaseEngine):
         if _cached is not None:
             return self._snapshot_copy(_cached)
 
-        # S2: 上下文投影（ui stage）— 与 send stage 共用同一 cascade，
-        # 保证「UI 估算 = 实际发送量」是结构性一致，不再手工重复截断。
-        # ui stage 禁止副作用（不落盘、不调 LLM），且 tier 只产出新列表、
-        # 不改 session.messages 原始存储（可追溯）。
-        from app.core.context.pipeline import ContextPipeline
-
-        _ui_view = ContextPipeline().project_for_ui(session.messages, llm_config, system_content=system_prompt)
-        _projected = _ui_view.messages
-        pruned_tokens = sum(s.saved_tokens for s in _ui_view.stats if not s.skipped)
-
-        approx_messages: List[Dict] = []
-        if system_prompt:
-            approx_messages.append({"role": "system", "content": system_prompt})
-        approx_messages.extend(_projected)
-
         # 获取工具 schema（与实际 API 请求同一份会话快照），必须计入上下文占用
         # ⚠️ 旧实现此处漏传 tools，导致工具定义（35+ 工具）的 token 完全未计入，
         # 是本地估算与 API 返回的 prompt_tokens 差异巨大的主因之一。
@@ -844,6 +829,33 @@ class UIEngine(BaseEngine):
         else:
             tools_tokens = int(count_tools_tokens(available_tools, model, ratio)) if available_tools else 0
             _cache.update({"key": _token_key, "tokens": tools_tokens, "timestamp": _time.monotonic()})
+        # UI 与真实请求共用工具预算和已落库的摘要。只预览结果，不安装检查点。
+        from app.core.context.pipeline import ContextPipeline
+        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+        project_request = ContextPolicyRegistry.get_instance().projects_requests()
+        checkpoint = getattr(session, "compaction_cache", {}) or {}
+        history = session.messages
+        if project_request:
+            history = [
+                m for m in history if not m.get("_partial")
+                and (m.get("role") != "system" or m.get("_hook_event") or m.get("_compaction_summary"))
+            ]
+        _ui_view = ContextPipeline().project_for_ui(
+            history, llm_config, system_content=system_prompt, cache=checkpoint if project_request else None,
+            tools_tokens=tools_tokens,
+        )
+        _projected = _ui_view.messages
+        pruned_tokens = sum(s.saved_tokens for s in _ui_view.stats if not s.skipped)
+        # 若本地投影已经换了摘要，上次的 API 输入用量不再对应同一段历史。
+        if project_request and _ui_view.compaction_cache != checkpoint:
+            api_prompt_tokens = 0
+
+        approx_messages: List[Dict] = []
+        if system_prompt:
+            approx_messages.append({"role": "system", "content": system_prompt})
+        approx_messages.extend(_projected)
+
         # 估算总量：系统提示 + 全部消息 + 工具定义（含模型分词校正系数）
         # est_total = sum(per_message_tokens) + tools_tokens，保证与下方 breakdown 之和
         # 内部自洽（scale 等比缩放基线准确）。
@@ -943,15 +955,19 @@ class UIEngine(BaseEngine):
 
         # 计算普通上下文和压缩上下文的 token 分解（供圆环绘制压缩段）
         compaction = dict(getattr(session, "compaction_state", {}) or {})
+        if project_request:
+            compaction = dict(_ui_view.compaction_state)
+            checkpoint = _ui_view.compaction_cache
+        elif checkpoint.get("prefix_digest"):
+            compaction = empty_compaction_state()
         normal_tokens = used_tokens
         compacted_tokens = 0
 
         if compaction.get("active"):
-            compaction_cache = getattr(session, "compaction_cache", {}) or {}
-            summary_msg = compaction_cache.get("summary_message")
+            summary_msg = checkpoint.get("summary_message")
             if summary_msg:
                 # 性能优化（O-01）：per_message_tokens 直接处理单条 summary_msg
-                compacted_tokens = per_message_tokens(summary_msg, model, ratio)
+                compacted_tokens = min(used_tokens, per_message_tokens(summary_msg, model, ratio))
                 normal_tokens = used_tokens - compacted_tokens
             else:
                 summarized_count = compaction.get("summarized_count", 0)

@@ -231,6 +231,11 @@ class ChatSession:
         # 赋值经 property setter，已自带 bump_messages_version（T33）
         # [B1] owner=self 同步挂探针（高频发送路径）
         self.messages = self._normalize_session_history(messages or [])
+        if not preserve_compaction and self.compaction_cache.get("prefix_digest"):
+            # worker 始终回传完整历史。只有摘要覆盖的原文仍完全相同时才能重放。
+            from app.plugins.contracts.context_policy import checkpoint_matches
+
+            preserve_compaction = checkpoint_matches(self.messages, self.compaction_cache)
         if not preserve_compaction:
             self.reset_compaction_cache()
             self.reset_compaction_state()
@@ -304,6 +309,12 @@ class ChatSession:
         # 同步更新 name，使 DB 保存时 title 字段一致
         if summary and not summary.startswith(DEFAULT_TITLE_PREFIX):
             self.name = summary
+
+    def install_context_checkpoint(self, checkpoint: Dict) -> None:
+        """在发起请求的会话上安装检查点，避免切换标签时写入其他会话。"""
+        self.set_compaction_cache(checkpoint)
+        self.set_compaction_state(checkpoint.get("state"))
+        self._send_prep_cache = None
 
     def set_compaction_state(self, state: Optional[Dict] = None):
         merged = self._default_compaction_state()

@@ -293,7 +293,7 @@ def _stream_append_call_js(text_json: str) -> str:
     )
 
 
-def _parse_height_payload(payload: str):
+def _parse_height_payload(payload: str | list[str]):
     """[T37] 解析 pywebview_height 载荷（纯函数，便于无 GUI 单元验证）。
 
     协议：'``<scrollHeight>[|<scrollTop>|<clientHeight>[|<reading>[|<domTextLen>[|<innerScrollable>]]]]``'
@@ -309,14 +309,13 @@ def _parse_height_payload(payload: str):
     见 ``_inner_wheel_state`` 注释）。
     """
     try:
-        parts = payload.split("|", 5)
+        parts = payload.split("|") if isinstance(payload, str) else payload
         if not parts or not parts[0]:
             return None
         h = int(float(parts[0]))
         scroll_top = int(float(parts[1])) if len(parts) >= 3 else 0
         client_height = int(float(parts[2])) if len(parts) >= 3 else 0
         reading = (parts[3] == "1") if len(parts) >= 4 else None
-        # ⚠️ maxsplit 必须是 4：3 会把第 5 字段并进 parts[3]，破坏阅读标志判定
         dom_text_len: Optional[int] = None
         if len(parts) >= 5:
             try:
@@ -382,6 +381,7 @@ class ConsoleMonitorPage(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._geom_target_ref = None
+        self._dom_text_len = -1
         self._selected_text = ""
 
     def runJavaScript(self, source, callback=None):
@@ -492,36 +492,31 @@ class ConsoleMonitorPage(QObject):
         # [PERF] pywebview_height 是最高频信号（流式时每周期多次触发），
         # 放在首位快速短路，避免对每条 height 消息都做 startswith("pywebview_ready") 等冗余判断
         if msg.startswith(("pywebview_height:", "pywebview_group_height:")):
-            payload = msg.split(":", 1)[1]
-            parsed = _parse_height_payload(payload)
+            parts = msg.split(":", 1)[1].split("|")
+            # 高度、阅读状态与滚动边界来自同一帧，必须在派发任何一项前一起校验。
+            ref = self.__dict__.get("_geom_target_ref")
+            target = ref() if ref is not None else None
+            if ref is not None and (target is None or sip.isdeleted(target) or not target._accept_geometry_report(parts)):
+                return
+            parsed = _parse_height_payload(parts)
             if parsed is None:
                 return
             h, scroll_top, client_height, reading, dom_text_len, inner_scrollable = parsed
-            # [T44] 高度回报携带页面当时的 viewport 宽度（第 7 字段）。
-            # resize 期间旧宽度的异步回报会晚于新宽度到达，不能把旧换行结果
-            # 写回当前卡片。旧骨架没有该字段，保持兼容并接受回报。
-            raw_parts = payload.split("|")
-            reported_width = None
-            if len(raw_parts) >= 7:
-                try:
-                    reported_width = int(float(raw_parts[6]))
-                except (TypeError, ValueError):
-                    reported_width = None
-            self._last_reported_viewport_width = reported_width
             # [T37] 第 5 字段：正文可见文本长度（内容哨兵，见 _content_sentinel_check）；
             # None = 旧骨架/降级路径未携带 → 存 -1，哨兵视作"未知"不动作。
             self._dom_text_len = dom_text_len if dom_text_len is not None else -1
+            group_motion = msg.startswith("pywebview_group_height:")
+            if not group_motion and h < 40 and dom_text_len == 0:
+                if self.__dict__.get("_history_cover") is not None:
+                    return
+                if target is not None and len(target._markdown_text or "") > 200:
+                    return
             # 第 4 字段：卡片内用户阅读标志。翻转才发信号：reportHeight 高频
             # （流式 ~30ms/条），布尔去重后信号量与用户滚动行为同阶，宿主侧零轮询成本。
             if reading is not None and reading != getattr(self, "_last_card_reading", False):
                 self._last_card_reading = reading
                 self._dispatch_geometry("card_reading", reading)
-            # 未挂载正文的低骨架不能把仍有遮罩的正文区收成一条空白。
-            if not (self.__dict__.get("_history_cover") is not None and h < 40 and dom_text_len == 0):
-                if msg.startswith("pywebview_group_height:"):
-                    self._dispatch_geometry("group_height", h)
-                else:
-                    self._dispatch_geometry("height", h)
+            self._dispatch_geometry("group_height" if group_motion else "height", h)
             # 旧格式（仅高度，无几何字段）不发几何信号：wheelEvent 回退保守策略
             if dom_text_len is not None or reading is not None:
                 # ⚠️ bodyGeometryReported 必须**无条件**发：_body_geom_valid 是
@@ -984,7 +979,6 @@ class CodeWebViewer(ServoView):
         self._tool_dom_dirty: bool = False
         # [T37] 内容哨兵状态：DOM 正文可见文本长度（reportHeight 第 5 字段，
         # -1 = 未知/旧骨架）+ 哨兵触发冷却时间戳。见 _content_sentinel_check。
-        self._dom_text_len: int = -1
         self._sentinel_last_ts: float = 0.0
         # [P0-2] 二级哨兵（dom 停滞检测）状态：停滞起点时间戳 / 起点 dom 长度 /
         # 起点 md 长度。见 _content_sentinel_check 二级触发。
@@ -1132,6 +1126,7 @@ class CodeWebViewer(ServoView):
         # [T-041] 首轮 50ms 快速探测（真窗实测 300ms 首轮 + 页面 ready 竞态
         # 使达成中位 642.9ms）；首拍后回退 300ms 稳态间隔，空结果再缩短重试。
         self._geom_cycle = object()
+        self._geometry_epoch = 0
         self._geom_poll_count = 0
         self._geom_poll_timer = QTimer(self)
         self._geom_poll_timer.setInterval(50)
@@ -1814,6 +1809,7 @@ class CodeWebViewer(ServoView):
         # 只给顶层骨架打上本次导航的标记。沙箱 iframe 的 console 仍是独立对象。
         bootstrap = (
             "<script>(()=>{const emit=console.log.bind(console), prefix='" + self._console_prefix + "';"
+            f"window._dfxGeometryEpoch={self._geometry_epoch};"
             "console.log=(...args)=>{if(typeof args[0]==='string' && args[0].startsWith('pywebview_'))"
             " emit(prefix+args[0]); else emit(...args);};"
             "document.addEventListener('selectionchange',()=>emit(prefix+'selection:'+String(getSelection())));"
@@ -1849,6 +1845,14 @@ class CodeWebViewer(ServoView):
         self._band_marker_seen = False
         self._band_input.clear()
         self._paint_y = 0
+        # 先作废旧卡，避免清空 DOM 和复位控件高度的回报落到下一张卡。
+        self._geom_cycle = None
+        self._geometry_epoch = self.__dict__.get("_geometry_epoch", 0) + 1
+        self._image = QImage()
+        self._image_generation = None
+        for name in ("_render_timer", "_resize_unlock_timer", "_finish_measure_timer", "_thaw_measure_timer"):
+            if (timer := self.__dict__.get(name)) is not None:
+                timer.stop()
         self._cancel_pending_export()
         self._tool_body_pending = {}
         try:
@@ -1918,7 +1922,6 @@ class CodeWebViewer(ServoView):
         self._body_geom_valid = False
         self._inner_scrollable = None
         # 新卡取用时再启动兜底测量，避免空页的边界数据进入新卡。
-        self._geom_cycle = None
         self._geom_poll_count = 0
         self._geom_poll_timer.stop()
         self._geom_sync_last_ts = 0.0
@@ -2045,6 +2048,22 @@ class CodeWebViewer(ServoView):
         if self._geom_cycle is not None:
             self._user_reading_inside = reading
 
+    def _accept_geometry_report(self, parts: list[str]) -> bool:
+        """丢弃池中、冻结期和上一次排版的报告。旧版页面只发前六个字段。"""
+        if self._geom_cycle is None or self._frames_paused or self.__dict__.get("_exporting_image"):
+            return False
+        try:
+            if len(parts) >= 8 and int(parts[7]) != self._geometry_epoch:
+                return False
+            if len(parts) >= 7:
+                # Servo 以 CSS 像素上报，Qt 给出逻辑像素。容许分数缩放舍入的一像素误差。
+                width = int(parts[6])
+                if width <= 1 or abs(width - self.width() / self._zoom) > 1:
+                    return False
+        except (ValueError, OverflowError):
+            return False
+        return True
+
     def _on_group_height_reported(self, h):
         self._on_height_reported(h, group_motion=True)
 
@@ -2057,37 +2076,15 @@ class CodeWebViewer(ServoView):
         # 恢复可见由 showEvent 重发 viewport 并主动重测。
         if self.__dict__.get("_frames_paused", False):
             return
-        if "_geom_cycle" in self.__dict__ and self.__dict__.get("_geom_cycle") is None:
+        if self.__dict__.get("_geom_cycle", True) is None:
             return
         # 终渲染/全量重建会先把容器清空再灌内容，这个窗口里 body.scrollHeight
         # 只剩空文档值（≈11，第 5 字段 dom_text_len=0），采信它会把几千 px 的
         # 卡片瞬间缩成 40 再涨回 —— 用户看到的「高度骤降」。真实稳态不会
         # 「markdown 很长但整个文档无可见文本且高度 < 40」，可安全跳过。
         page = self.__dict__.get("_page")
-        dom_text_len = (
-            getattr(page, "_dom_text_len", -1)
-            if page is not None
-            else self.__dict__.get("_dom_text_len", -1)
-        )
-        try:
-            current_width = int(self.width() or 0)
-        except RuntimeError:
-            current_width = 0
-        reported_width = self.__dict__.get("_last_reported_viewport_width")
-        markdown_text = self.__dict__.get("_md_text", self.__dict__.get("_markdown_text", ""))
-        if (
-            not group_motion
-            and h < 40
-            and dom_text_len == 0
-            and len(markdown_text or "") > 200
-        ):
-            return
-        if (
-            not group_motion
-            and current_width > 0
-            and reported_width
-            and abs(current_width - reported_width) > 3
-        ):
+        dom_text_len = getattr(page, "_dom_text_len", -1)
+        if not group_motion and h < 40 and dom_text_len == 0 and len(self._markdown_text or "") > 200:
             return
         # [render-watchdog] 文档已有高度 = 内容确实落地，清空自愈计数并停表
         # （__dict__ 容错：单测用 __new__ 造的无 init 桩对象，getattr 会被
@@ -2542,7 +2539,12 @@ class CodeWebViewer(ServoView):
 
     def resume_geometry_after_reuse(self):
         self._geom_cycle = object()
-        self.page()._last_card_reading = False
+        page = self.page()
+        page._last_card_reading = False
+        page._dom_text_len = -1
+        if self.__dict__.get("_is_js_ready"):
+            # 同一页面按序执行清空、切换代次、写入新内容，池中空白帧也不归新卡。
+            page.runJavaScript(f"window._dfxGeometryEpoch={self._geometry_epoch};")
         # [T-041] 复用后首轮仍走 50ms 快速探测
         self._geom_poll_timer.setInterval(50)
         self._geom_poll_timer.start()
@@ -2713,10 +2715,7 @@ class CodeWebViewer(ServoView):
             self._geom_poll_timer.start()
             if self._document_loaded:
                 self._request_body_geometry()
-        # show 不保证触发 resizeEvent（尺寸可能与隐藏前完全一致），而高度可能在
-        # 隐藏期间就被后台更新改过。强制重发一次 viewport，再延迟补一次主动
-        # 测量：Servo 不保证在恢复可见后自己重排并上报。
-        self._last_resize = None
+        # 解冻路径已经重发视口，其他情况仅同步真实尺寸变化。隐藏期间的内容另行补测。
         self._resize_page()
         timer = self.__dict__.get("_thaw_measure_timer")
         if timer is None:
@@ -7674,7 +7673,7 @@ class CodeWebViewer(ServoView):
                     try {{
                         var _cpE = document.getElementById('content-placeholder');
                         if (_cpE) {{
-                            var _hasSolid = /\\S/.test(_cpText) || !!_cpE.querySelector(_CP_SOLID_SEL);
+                            var _hasSolid = /\\S/.test(_cpText) || !!(_solid && _solid.length);
                             var _blank = !_hasSolid;
                             if (_blank !== _cpE._blankState) {{
                                 _cpE._blankState = _blank;
@@ -7710,7 +7709,8 @@ class CodeWebViewer(ServoView):
                         ? Math.max(_b.offsetHeight, _b.clientHeight)
                         : _b.scrollHeight;
                     const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
-                    console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) + '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw);
+                    console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
+                        '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw + '|' + window._dfxGeometryEpoch);
                 }}
                 // 批量报告高度：合并同一帧内的多次请求，动画期间仍暂停报告。
                 //

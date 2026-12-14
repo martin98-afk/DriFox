@@ -4074,7 +4074,8 @@ _SKELETON_CACHE_MAX = 48
 # v161：工具图片按钮的预览事件和焦点样式。
 # v162：有序列表序号改绝对定位——松散列表的 <li> 正文被 <p> 包裹时，
 #   inline-block 的 ::before 后跟块级 <p> 会被拆成两行（数字独占一行）。
-_SKELETON_CACHE_VERSION = 162
+# v163：高度上报增加视口宽度与页面复用代次，在样式落定后读取几何。
+_SKELETON_CACHE_VERSION = 163
 
 
 def _js_literal(value) -> str:
@@ -4701,7 +4702,10 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     var c = document.getElementById('content-placeholder');
                     if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0;
                         delete c._groupOverrides; }
-                    document.body.classList.remove('dfx-grouped');
+                    document.body.classList.remove('dfx-grouped', 'dock-reading');
+                    window._dfxSetResizing?.(false);
+                    window._groupFinalHeightUntil = 0;
+                    window._dfxCancelGroupMotion?.();
                     var t = document.getElementById('tool-content');
                     if (t) { t.innerHTML = ''; t.scrollTop = 0; }
                     // 计数药丸复位：清空工具区不等于清空头部文本，不复位会让

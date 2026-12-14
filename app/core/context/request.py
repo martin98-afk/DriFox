@@ -1,0 +1,111 @@
+"""工作线程的请求投影。只在插件声明 request_projection 时使用，包括工具迭代和子代理。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from loguru import logger
+
+from app.core.context.pipeline import ContextPipeline
+from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
+from app.plugins.contracts.context_policy import SummaryRequest
+
+
+def collect_summary(
+    request: SummaryRequest,
+    config: dict,
+    transport: Any,
+    cancelled: Callable[[], bool],
+    **options: Any,
+) -> str:
+    """复用本轮协议、模型与连接，不启工具，不把摘要流混入聊天正文。"""
+    if cancelled():
+        return ""
+    params = {**config, "最大输出": request.max_tokens}
+    stream = transport.create_stream(
+        params, request.messages, tools=None, api_messages=request.messages, **options
+    )
+    try:
+        parts = []
+        for event in stream:
+            if cancelled() or event.type in ("error", "tool_call_begin", "tool_call_done"):
+                return ""
+            if event.type == "content_delta" and event.text:
+                parts.append(event.text)
+            if event.type == "finish" and event.finish_reason in ("content_filter", "length", "error"):
+                return ""
+        return "".join(parts).strip()
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
+
+
+class RequestContext:
+    """每个 worker 独占摘要及上次 API 用量边界，不把可变状态放入注册表单例。"""
+
+    def __init__(self, cache: dict | None = None):
+        self.cache = cache or {}
+        self.prompt_tokens = 0
+        self.message_count = 0
+        self.estimated_tokens = 0
+        self._model = ""
+        self._tools_tokens = 0
+
+    def project(
+        self,
+        messages: list[dict],
+        config: dict,
+        tools: list[dict] | None,
+        summarize: Callable[[SummaryRequest], str],
+        on_checkpoint: Callable[[dict], None] | None = None,
+    ) -> list[dict]:
+        """按完整请求做只读投影。需要模型摘要时先离开纯投影，再把结果交还同一插件处理。"""
+        model = str(config.get("模型名称") or config.get("model") or "gpt-4")
+        tools_tokens = count_tools_tokens(tools, model) if tools else 0
+        reported = None
+        if (
+            self.prompt_tokens > 0
+            and 0 < self.message_count <= len(messages)
+            and self._model == model
+            and self._tools_tokens == tools_tokens
+        ):
+            reported = self.prompt_tokens + count_messages_tokens(messages[self.message_count :], model=model)
+        self.prompt_tokens = 0
+        self.message_count = len(messages)
+        self._model = model
+        self._tools_tokens = tools_tokens
+        first = messages[0] if messages else {}
+        system = first.get("role") == "system" and not first.get("_hook_event")
+        history = messages[1:] if system else messages
+        pipeline = ContextPipeline()
+
+        def project(summary: str = ""):
+            return pipeline.project_for_send(
+                history,
+                config,
+                system_content=str(first.get("content") or "") if system else "",
+                cache=self.cache,
+                tools_tokens=tools_tokens,
+                reported_tokens=reported,
+                summary_text=summary,
+            )
+
+        view = project()
+        if view.summary_request is not None:
+            try:
+                summary = summarize(view.summary_request)
+            except Exception as exc:
+                logger.warning(f"[Context] 摘要调用失败，使用本地投影 ({type(exc).__name__})")
+            else:
+                if summary:
+                    view = project(summary)
+        if view.compaction_cache != self.cache:
+            self.cache = view.compaction_cache
+            if on_checkpoint is not None:
+                on_checkpoint(self.cache)
+        self.estimated_tokens = view.used_tokens + tools_tokens + (count_messages_tokens([first]) if system else 0)
+        if view.messages == history:
+            return messages
+        return [first, *view.messages] if system else view.messages

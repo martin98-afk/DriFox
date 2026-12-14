@@ -174,9 +174,10 @@ class _PickerBridge(QObject):
         if self is card._bridge and revision == card._revision and 0 <= index < len(card._choices):
             card.modelSelected.emit(*card._choices[index])
 
-    @pyqtSlot()
-    def edit(self):
-        self.card.editRequested.emit()
+    @pyqtSlot(str)
+    def edit(self, provider):
+        if self is self.card._bridge:
+            self.card.editRequested.emit(str(provider))
 
     @pyqtSlot()
     def create(self):
@@ -209,7 +210,7 @@ class _PickerBridge(QObject):
 
 class ModelSelectorCardContent(QWidget):
     modelSelected = pyqtSignal(str, str)
-    editRequested = pyqtSignal()
+    editRequested = pyqtSignal(str)
     addRequested = pyqtSignal()
     paramsRequested = pyqtSignal()
     paramsApplied = pyqtSignal(dict)
@@ -408,6 +409,7 @@ class ModelSelectorPopup(QWidget):
         self._full_anim.valueChanged.connect(self._on_full_height)
         self._reveal_progress = 0.0
         self._full_height = 0
+        self._pending_full = False
         self._geo_x = 0
         self._geo_bottom = 0
         self._dismissing = False
@@ -453,8 +455,14 @@ class ModelSelectorPopup(QWidget):
         if height == self._content_height:
             return
         self._content_height = height
+        if self._reveal.state() == QVariantAnimation.Running and self._reveal_progress < 0.999:
+            # 展开动画正在跑：此时改全高会让窗口高度 = 1+(full-1)*进度 中途回缩，
+            # 观感是「弹到一半又缩回去」。先记账，动画收尾再应用。
+            self._pending_full = True
+            return
         if self.isVisible():
             self._sync_geometry()
+        self._pending_full = False
 
     def show_at(self, anchor=None):
         """锚定到按钮并展开。关闭动画中途再来一次会从当前进度续回全开。"""
@@ -522,8 +530,13 @@ class ModelSelectorPopup(QWidget):
         self._apply_reveal()
 
     def _on_reveal(self, value):
+        was = self._reveal_progress
         self._reveal_progress = max(0.0, min(1.0, float(value)))
         self._apply_reveal()
+        if was < 1.0 <= self._reveal_progress and self._pending_full:
+            self._pending_full = False
+            if self.isVisible():
+                self._sync_geometry()
 
     def _apply_reveal(self):
         """按进度摆窗口与 surface：底边钉死，窗口高度从 1px 长到全高。

@@ -55,10 +55,10 @@ button:focus-visible,.pointed { outline:2px solid var(--blue); outline-offset:-2
 button:hover { background:var(--over) }
 svg { flex:none; width:1.25em; height:1.25em; pointer-events:none }
 header, footer, label, .group, .model, .name, .caps, .badge, #title, #pinned, .action,
-#keys,.tick,.info,#clear,#close,#edit,.arrow { display:flex; align-items:center; min-width:0 }
+#keys,.tick,.info,#clear,#close,.arrow { display:flex; align-items:center; min-width:0 }
 header,footer { flex:none }
 header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid var(--line);
-  grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail) var(--tail);
+  grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail);
   padding:0 var(--pad) }
 #title,#pinned { grid-column:1; display:flex; align-items:center; gap:6px; font-size:1.05em;
   font-weight:650; white-space:nowrap; overflow:hidden; padding-left:2px; text-align:left }
@@ -66,7 +66,13 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 #count { font-size:.73em; padding:1px 7px; background:var(--band); border-radius:8px }
 #unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
 #list { min-height:0; flex:0 0 auto; max-height:368px; overflow-y:auto; overflow-x:hidden; padding:0 }
-.group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px 0 2px var(--pad) }
+.group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px var(--pad) }
+/* 分组行右侧的供应商编辑入口：只对当前分组生效，不抢折叠点击 */
+.gedit { display:flex; align-items:center; justify-content:center; flex:none;
+  width:32px; height:32px; margin-left:auto; border-radius:9px;
+  border:1px solid var(--stroke); background:var(--field); color:var(--muted) }
+.gedit:hover { background:var(--picked); color:var(--blue); border-color:var(--blue) }
+.gedit svg { width:18px; height:18px }
 .group { width:100%; border-radius:0; position:sticky; top:0; z-index:2;
   /* --band 深色下是半透明的，单铺会透出下面滚动的模型行；先用纸色打底再叠 band */
   background-color:var(--paper); background-image:linear-gradient(var(--band),var(--band)) }
@@ -89,7 +95,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
 .name { padding-right:6px; font-size:1em; overflow:hidden; white-space:nowrap }
 .name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.tick,.info,#clear,#close,#edit { justify-content:center; flex:none; color:var(--muted) }
+.tick,.info,#clear,#close { justify-content:center; flex:none; color:var(--muted) }
 .tick { width:var(--indent); color:var(--blue) }
 .price { flex:none; width:var(--cost); text-align:right; font-variant-numeric:tabular-nums;
   color:var(--muted); overflow-wrap:anywhere; font-size:.875em; padding-left:2px }
@@ -99,13 +105,11 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .badge svg { width:1.15em; height:1.15em }
 header > .price,header > .caps { font-size:.79em; color:var(--muted); width:auto; text-align:right; white-space:nowrap; overflow-wrap:normal }
 header > .caps { text-align:right; padding-right:6px }
-.info,#close,#edit { width:var(--tail) }
+.info,#close { width:var(--tail) }
 .info .help { display:flex; cursor:help }
 .info .help:hover { color:var(--blue) }
-#close,#clear,#edit { height:22px }
+#close,#clear { height:22px }
 #close svg { width:11px; height:11px }
-#edit { justify-content:center }
-#edit svg { width:13px; height:13px }
 #clear { width:22px }
 #empty { text-align:center; padding:24px 4px; color:var(--muted) }
 /* margin-top:auto：列表为空或内容比卡片矮时，footer 贴到卡片底部，
@@ -240,7 +244,6 @@ _BODY = """<body>
   <button id="pinned" hidden></button>
   <span class="price">输入</span><span class="price">输出</span><span class="price">缓存读</span>
   <span class="caps">能力</span>
-  <button id="edit" aria-label="编辑当前供应商" title="编辑供应商"></button>
   <button id="close" aria-label="关闭"></button>
 </header>
 <main id="list" aria-label="模型列表"></main>
@@ -295,7 +298,7 @@ function icon(node, key) {
   node.insertAdjacentHTML('afterbegin', `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="${color}"
     stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`);
 }
-icon(byId('edit'),'edit'); icon(byId('add'),'plus'); icon(byId('params'),'sliders'); icon(input.parentNode,'search');
+icon(byId('add'),'plus'); icon(byId('params'),'sliders'); icon(input.parentNode,'search');
 icon(byId('clear'),'close'); icon(byId('close'),'close');
 icon(byId('pback'),'back'); icon(byId('pclose'),'close');
 function add(parent, tag, cls, text) {
@@ -409,6 +412,15 @@ function build(provider) {
   }
   add(head, 'b', '', provider.name);
   const count = add(head, 'span', 'count'), body = add(section, 'div', 'rows');
+  // 编辑入口跟着供应商走：放在该组折叠标题行右端，点它只打开这家的配置，
+  // 不触发整行的折叠（stopPropagation）。
+  const edit = add(head, 'span', 'gedit');
+  edit.setAttribute('role', 'button');
+  edit.tabIndex = -1;
+  edit.title = '编辑供应商';
+  edit.setAttribute('aria-label', '编辑供应商 ' + provider.name);
+  icon(edit, 'edit');
+  edit.onclick = e => { e.stopPropagation(); api.edit(provider.name); };
   const g = {section,head,count,body,name:provider.name.toLowerCase(),rows:[]};
   head.onclick = () => fold(g);
   for (const m of provider.models) {
@@ -468,7 +480,6 @@ window.renderPicker = function(revision, providers, reset) {
 input.oninput = () => filter(true);
 byId('clear').onclick = () => {input.value = ''; filter(true); input.focus()};
 byId('close').onclick = () => api.dismiss();
-byId('edit').onclick = () => api.edit();
 byId('add').onclick = () => api.create();
 byId('params').onclick = () => api.params();
 pinned.onclick = () => fold(stuck);

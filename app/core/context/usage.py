@@ -67,7 +67,13 @@ def _unified_snapshot_key(
                 budget_tokens = int(cb.get_context_budget(llm_config))
         except Exception:
             budget_tokens = 0
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+    resolver = ContextPolicyRegistry.get_instance().get_budget_resolver()
+    snapshot_key = getattr(resolver, "snapshot_key", None)
     return (
+        snapshot_key() if callable(snapshot_key) else None,
+        id(getattr(session, "compaction_cache", None)),
         str(getattr(session, "session_id", "") or ""),
         id(session),
         int(getattr(session, "_messages_version", 0) or 0),

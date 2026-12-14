@@ -67,6 +67,14 @@ document.addEventListener('mousedown', function() { document.body.classList.remo
 const foldFrames = new Map();
 let foldFrame = 0;
 let groupReportFrame = 0;
+// 复用时旧动画的完成回调不能再修改新卡片或上报开合高度。
+window._dfxCancelGroupMotion = function() {
+    if (foldFrame) cancelAnimationFrame(foldFrame);
+    if (groupReportFrame) cancelAnimationFrame(groupReportFrame);
+    foldFrames.clear();
+    foldFrame = groupReportFrame = 0;
+    _groupHeightSync = false;
+};
 function reportGroupHeightAfterLayout() {
     // Servo may deliver the DOM mutation and the scrollHeight cache on adjacent
     // layout ticks. Wait for two frames so a large fold cannot report its old

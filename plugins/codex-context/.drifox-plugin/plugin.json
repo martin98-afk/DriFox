@@ -1,0 +1,13 @@
+{
+  "name": "codex-context",
+  "display_name": {"zh": "Codex 上下文流水线", "en": "Codex Context"},
+  "description": "在「上下文瘦身」的流水线选项中启用。按模型窗口管理工具输出和对话历史，达到压缩线后在原会话生成摘要，保留最近的用户请求与工具调用。停用后回退到内置策略。",
+  "version": "1.0.0",
+  "author": {"name": "DriFoxx Team"},
+  "license": "GPL-3.0-or-later",
+  "type": "user",
+  "api_version": 2,
+  "components": {"context_tiers": true, "budget_resolvers": true},
+  "capabilities": ["tool.read"],
+  "icon": {"light": "icon.svg", "dark": "icon_dark.svg"}
+}
