@@ -99,6 +99,7 @@ from app.core.modelmeta.model_capabilities import (
     get_model_capabilities,
     normalize_reasoning_effort,
     resolve_capabilities_for_model,
+    resolve_context_limit,
     resolve_model_capabilities,
 )
 from app.core.modelmeta.provider_profile import chat_fallback_candidate, resolve_capability_type
@@ -9131,6 +9132,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 模型覆盖数据可能回补思考字段，以 models.dev 为准重新检查
         self._ensure_thinking_fields(config)
 
+        # 两个参数页都回传整表，先显示预算实际采用的值，避免改温度时把旧默认值写回声明。
+        config["最大Token"] = resolve_context_limit(config)
+
         # 移除连接信息、元数据字段和无关的额外字段
         for pop_key in [
             "备注",
@@ -10371,6 +10375,21 @@ class OpenAIChatToolWindow(ToolWindow):
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _sync_context_declaration(existing: dict, model_fields: dict) -> None:
+        """同步参数页的上下文长度和已有的高优先级声明，未声明的模型保持自动。"""
+        # 网页回传数字字符串，底部卡片回传整数及隐藏的旧「上下文长度」。
+        value = model_fields.get("最大Token", model_fields.get("上下文长度"))
+        try:
+            limit = int(value)
+        except (TypeError, ValueError):
+            return
+        if limit <= 0:
+            return
+        existing["最大Token"] = existing["上下文长度"] = limit
+        if existing.get("声明_上下文长度") not in (None, ""):
+            existing["声明_上下文长度"] = limit
+
     def _on_config_applied(self, new_config: dict):
         if getattr(self, "_is_destroyed", False):
             return
@@ -10414,6 +10433,9 @@ class OpenAIChatToolWindow(ToolWindow):
             override_key = f"{provider_name}||{current_model_name}"
             existing = model_overrides.get(override_key, {}).copy()
             existing.update(model_fields)
+            # 写在 update 之后：底部卡片会把 hide_in_card 的 声明_上下文长度 原样回传，
+            # 放在 update 之前会被旧声明值盖回去。
+            self._sync_context_declaration(existing, model_fields)
             model_overrides[override_key] = existing
             self.cfg.set(self.cfg.llm_model_overrides, model_overrides, save=True)
             logger.debug(
@@ -12653,9 +12675,18 @@ class OpenAIChatToolWindow(ToolWindow):
                 if settled:
                     continue
                 pending_cards += 1
+                viewer = getattr(widget, "viewer", None)
+                # JS 就绪只代表骨架可用。首份正文高度提交前，40px 起步值和
+                # 回收时钉住的占位都可能连续多帧静止，不能据此提前撤罩。
                 if getattr(widget, "role", None) != "user" and (
                     not getattr(widget, "_lazy_rendered", False)
-                    or not getattr(getattr(widget, "viewer", None), "_is_js_ready", True)
+                    or not getattr(viewer, "_is_js_ready", True)
+                    or getattr(widget, "_layout_height_pinned", False)
+                    or (
+                        getattr(widget, "_viewer_async_height", False)
+                        and getattr(widget, "_last_applied_viewer_height", 40) == 40
+                        and getattr(viewer, "_last_reported_target", None) != 40
+                    )
                 ):
                     unrendered_cards += 1
         except (AttributeError, RuntimeError, TypeError):

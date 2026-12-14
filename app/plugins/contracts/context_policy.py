@@ -45,18 +45,26 @@ def needs_tool_projection(message: Dict[str, Any]) -> bool:
 
 def prefix_digest(messages: list[dict], count: int) -> str:
     """校验摘要覆盖的原文。忽略时间、头像、耗时等 UI 后补字段，编辑正文或工具调用必失效。"""
+    # 与落库和发送使用同一规范化规则，流式工具调用可能带有空签名、缩进 JSON 或字典参数。
+    from app.core.conversation.message_content import normalize_tool_call
+
     digest = hashlib.sha256()
     for i in range(count):
         msg = messages[i]
+        calls = [normalize_tool_call(call) for call in msg.get("tool_calls") or ()]
         fields = (
             msg.get("role"),
             msg.get("content") or "",
             msg.get("_hook_event"),
-            msg.get("tool_calls") or (),
+            calls,
             msg.get("tool_call_id"),
-            msg.get("name"),
+            (msg.get("name") or "tool") if msg.get("role") == "tool" else msg.get("name"),
             msg.get("reasoning_content") or "",
         )
+        # params 会被 chat 序列化器拼接到用户原文，按发送顺序校验。无附加参数的旧指纹仍有效。
+        params = msg.get("params")
+        if msg.get("role") == "user" and isinstance(params, dict) and params:
+            fields += (list(params.items()),)
         digest.update(json.dumps(fields, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
     return digest.hexdigest()
 

@@ -107,3 +107,13 @@ def test_clean_frame_timeout_restores_last_committed_offset(qapp):
     assert view._band_pending is None
     assert view._image_generation is None
     assert "--dfx-page-top" in scripts[-1] and "-400.0px" in scripts[-1]
+
+
+@pytest.mark.parametrize(("first", "end"), [(0, 0), (1, 8)])
+def test_partial_frame_cannot_confirm_marker_removal(qapp, first, end):
+    sent = []
+    view = _viewer_stub(_band_marker_seen=True, _send=sent.append)
+    view._present_frame(_MARKER + b"\x00" * 252, 8, 8, first=first, end=end, generation=0)
+    assert sent == ["presented"]
+    assert view._band_pending == _MARKER
+    assert view._paint_y == 0

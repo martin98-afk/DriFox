@@ -862,12 +862,9 @@ class UIEngine(BaseEngine):
         checkpoint = getattr(session, "compaction_cache", {}) or {}
         history = session.messages
         if project_request:
-            history = [
-                m
-                for m in history
-                if not m.get("_partial")
-                and (m.get("role") != "system" or m.get("_hook_event") or m.get("_compaction_summary"))
-            ]
+            from app.core.context.request import request_history
+
+            history = request_history(history)
         _ui_view = ContextPipeline().project_for_ui(
             history,
             llm_config,

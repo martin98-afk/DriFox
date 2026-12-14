@@ -50,6 +50,15 @@
         "description": "0 表示原始窗口的 90%。可提前触发，最晚在有效窗口或 90% 上限中较小的一处压缩。"
       },
       {
+        "key": "codex_compact_reserve_percent",
+        "label": "Codex 压缩后为续轮留空（%）",
+        "type": "number",
+        "default": "25",
+        "min": 0,
+        "max": 90,
+        "description": "按扣除系统提示和工具定义后的压缩线留出空间，避免每次追问都重写摘要。当前输入和最近一组工具结果优先保留。"
+      },
+      {
         "key": "codex_tool_tokens",
         "label": "Codex 单条工具结果（估算 Token）",
         "type": "number",

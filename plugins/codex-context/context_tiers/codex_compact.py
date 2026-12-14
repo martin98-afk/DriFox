@@ -170,12 +170,17 @@ class CodexCompactTier:
         active = _replacement(raw, old) if valid else raw
         used = count_messages_tokens(active) if valid else view.used_tokens
         measured = view.reported_tokens if view.reported_tokens is not None else used
-        if measured < view.target_tokens and used < view.budget:
+        # 自定义压缩线低于固定开销时，任何历史都会触发。退回剩余容量，避免每轮重写前缀。
+        target = view.target_tokens or view.budget
+        if measured < target and used < view.budget:
             if valid:
                 return TierOutcome(active, note="复用上次摘要", checkpoint=old)
             return TierOutcome(list(raw), note="原文已变更", checkpoint={}) if old.get("active") else TierOutcome.skip()
 
-        cutoff, pinned = _boundary(raw, view.target_tokens)
+        # 触发线与压缩后的保留量分开，避免历史用户文本把释放的空间立即填满。
+        reserve = min(90, max(0, cfg_int("codex_compact_reserve_percent", 25)))
+        keep = max(0, min(target - 1, target * (100 - reserve) // 100))
+        cutoff, pinned = _boundary(raw, keep)
         previous = old["cutoff_index"] if valid else 0
         if cutoff <= previous and valid and used < view.budget:
             return TierOutcome(active, note="复用上次摘要", checkpoint=old)
@@ -188,9 +193,9 @@ class CodexCompactTier:
         fixed = [raw[i] for i in sorted(pinned)]
         tail = raw[cutoff:]
         cost = count_messages_tokens(fixed + tail)
-        space = max(0, view.target_tokens - 1 - cost)
-        if not space:
-            space = max(0, view.budget - cost)
+        # 若当前输入自身就占用了预留区，优先保留它，再用剩余空间的一部分放摘要。
+        available = max(0, (target if cost < target else view.budget) - cost - 1)
+        space = max(keep - cost, available // 2)
         limit = min(max(1, cfg_int("codex_summary_tokens", 2048)), space // 2)
         prefix = _PREFIX if view.summary_text else _LOCAL_PREFIX
         summary = {"role": "user", "content": prefix, "_compaction_summary": True}

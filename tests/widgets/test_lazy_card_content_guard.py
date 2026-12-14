@@ -71,6 +71,8 @@ def _make_fake_window():
         "_load_model_selector_to_card",
         "_load_model_config_to_card",
         "_model_config_payload",
+        "_current_provider_def_name",
+        "_current_model_declared_capabilities",
         "_show_model_params_in_picker",
         "_ensure_thinking_fields",
     ):
@@ -97,8 +99,8 @@ class TestLazyCardContentGuard:
         # 第二次调用：幂等，不重复构建
         inst._ensure_model_selector_card_content()
         assert inst._model_selector_card_content is first, "重复调用不应重建内容"
-        assert inst._model_selector_card._extra_buttons_container.count() == 0
-        assert inst._model_selector_card.close_btn.isHidden()
+        assert inst._model_selector_card.content is first
+        assert inst._model_selector_card.surface.layout().count() == 1
         assert first._view is None  # 延迟链只建壳，不启动渲染器
 
     def test_ensure_model_config_popup_idempotent(self):
@@ -135,9 +137,8 @@ class TestLazyCardContentGuard:
         同类隐患：_model_config_popup 同样由延迟构建创建。
         """
         inst = _make_fake_window()
-        with patch("app.main_widget.apply_model_defaults", side_effect=lambda c, m: c):
-            inst._model_config_popup = None
-            inst._load_model_config_to_card()
+        inst._model_config_popup = None
+        inst._load_model_config_to_card()
         assert inst._model_config_popup is not None
 
     # ── 延迟构建链复用同一守卫（防止双份内容） ──────────────

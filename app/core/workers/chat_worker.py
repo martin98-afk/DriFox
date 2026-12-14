@@ -2419,7 +2419,7 @@ class OpenAIChatWorker(QThread):
             headers.update(provider_headers)
         return headers or None
 
-    def _get_chat_transport(self, transport_id: str = None):
+    def _get_chat_transport(self, transport_id: Optional[str] = None):
         """解析 chat/completions 使用的 transport（TransportRegistry 按 id 解析，缺省默认）。
 
         transport_id：协议入口手选值（transport:<id> 去前缀后的 id）。None = 自动

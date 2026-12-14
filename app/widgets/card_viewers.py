@@ -1639,8 +1639,10 @@ class CodeWebViewer(ServoView):
         # 增量帧只重写 [first, end) 行，顶部是上一帧残留 —— 拿它比标记会把
         # 旧像素误认成「标记帧」，随后又把真正的新帧当中间态丢弃，_paint_y
         # 与页面实际位置错开，表现为长卡片滚到底/折叠展开后下方一片空白。
-        marked = first == 0 and pixels[:4] == marker
-        if marked or not self._band_marker_seen:
+        # 只有重绘了顶行的帧才能确认标记出现或消失。其余帧可能只更新了正文。
+        top_updated = first == 0 and end != 0
+        marked = top_updated and pixels[:4] == marker
+        if not top_updated or marked or not self._band_marker_seen:
             self._send("presented")
             if marked and not self._band_marker_seen:
                 self._band_marker_seen = True

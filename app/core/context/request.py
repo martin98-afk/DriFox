@@ -12,6 +12,15 @@ from app.core.infra.token_estimator import count_messages_tokens, count_tools_to
 from app.plugins.contracts.context_policy import SummaryRequest
 
 
+def request_history(messages: list[dict]) -> list[dict]:
+    """发送、预览和检查点校验共用相同的消息索引，跳过未完成回复和已替换的旧系统提示。"""
+    return [
+        m
+        for m in messages
+        if not m.get("_partial") and (m.get("role") != "system" or m.get("_hook_event") or m.get("_compaction_summary"))
+    ]
+
+
 def collect_summary(
     request: SummaryRequest,
     config: dict,
