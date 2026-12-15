@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import threading
+import uuid
 from collections import OrderedDict
 from app.tools.result import ToolResult
 
@@ -42,7 +43,11 @@ _ACTIONS = {
 # Keep the driver arguments visible to the model. A generic `arguments: object`
 # hid every required field from tool planning and caused malformed calls.
 _PROPERTIES = {
-    "action": {"type": "string", "enum": list(_ACTIONS), "description": "电脑操作。先读取界面，再操作。"},
+    "action": {
+        "type": "string",
+        "enum": list(_ACTIONS),
+        "description": "通常先 list_windows，再用返回的 pid 和 window_id 调 get_state。",
+    },
     "tool_name": {"type": "string", "description": "action='call' 时的 CUA Driver 工具名。"},
     "arguments": {"type": "object", "description": "可选的原生参数对象，与下方同名参数合并。"},
     "app": {"type": "string", "description": "应用名、bundle id 或窗口标题片段。"},
@@ -78,6 +83,11 @@ _PROPERTIES = {
         "type": "string",
         "enum": ["background", "foreground"],
         "description": "默认后台操作；控件不响应后台操作时再试前台。",
+    },
+    "post_action_wait": {
+        "type": "string",
+        "enum": ["default", "none"],
+        "description": "动作后等待窗口变化；只能传 default 或 none。",
     },
     "scope": {"type": "string", "enum": ["window", "desktop"], "description": "坐标操作目标范围。"},
     "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "click 或 drag 的鼠标键。"},
@@ -140,6 +150,9 @@ _driver = None
 _lock = threading.RLock()
 _sessions: OrderedDict[str, None] = OrderedDict()
 _MAX_SESSIONS = 128
+# CUA Driver binds named sessions to the SDK transport that created them.
+# Plugin hot reload creates a new transport while the daemon may retain old labels.
+_TRANSPORT_GENERATION = uuid.uuid4().hex[:12]
 
 
 def _config(ctx):
@@ -167,7 +180,8 @@ def _run(factory):
 
 def _session_name(tool_ctx, capture_scope):
     raw = str(tool_ctx.get("session_id") or tool_ctx.get("call_id") or "default")
-    digest = hashlib.sha256(f"{raw}:{capture_scope}".encode("utf-8", errors="replace")).hexdigest()[:20]
+    source = f"{_TRANSPORT_GENERATION}:{raw}:{capture_scope}"
+    digest = hashlib.sha256(source.encode("utf-8", errors="replace")).hexdigest()[:20]
     return f"dfx-{digest}"
 
 
@@ -243,12 +257,14 @@ def _result(output):
     )
 
 
-def _discovery_summary():
+def _discovery_summary(config):
     return json.dumps(
         {
+            "access_scope": config.get("capture_scope", "window"),
+            "desktop_capture_available": config.get("capture_scope", "window") == "desktop",
             "workflow": [
-                "list_windows(app=...)",
-                "get_state(pid=..., window_id=...)",
+                "先 list_windows(app='Google Chrome')，从结果选当前空间中可见且尺寸合理的窗口。",
+                "get_state 必须传该窗口的 pid 和 window_id。",
                 "click(element_token=...) or click(x=..., y=...)、type_text、hotkey、scroll、drag",
                 "run_steps(steps=[...], observe={include_screenshot:true})",
                 "run_script(script='const app = await cua.getApp(...); ...')",
@@ -262,6 +278,8 @@ def _discovery_summary():
                 "run_script": "驱动隔离 JS 环境，支持循环、条件判断、cua.getApp、app.getState、app.query、app.click、app.typeText、app.verify 和 cua.call。",
                 "coordinates": "窗口坐标对应 get_state 截图；整桌面坐标对应 get_desktop_state 截图。",
                 "permissions": "若驱动要求授权，请按其返回内容完成当前会话授权，不要循环重试。",
+                "desktop_capture": "get_desktop_state 只在电脑控制设置的访问范围为「整个桌面」时可用。",
+                "post_action_wait": "只接受 default 或 none，不要传秒数。",
             },
         },
         ensure_ascii=False,
@@ -297,7 +315,7 @@ def _impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"本批有 {len(steps)} 个动作，超过设置的 {limit} 步上限。")
     try:
         if action == "discover":
-            return ToolResult(True, content=_discovery_summary())
+            return ToolResult(True, content=_discovery_summary(config))
         return _result(_run_in_session(tool_ctx, name, args, config.get("capture_scope", "window")))
     except ModuleNotFoundError as exc:
         if exc.name == "cua_driver":

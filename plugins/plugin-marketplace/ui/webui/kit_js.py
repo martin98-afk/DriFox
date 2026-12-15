@@ -60,14 +60,22 @@ function themeColor(name, fallback) {
         return fallback;
     }
 }
-function icon(name, size, color) {
+function icon(name, size, color, fallback) {
+    const themeVar = /^--/.test(color || '') ? color : (color ? '' : '--text-secondary');
+    const colorFallback = fallback || '#b9b3c2';
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('data-kit-icon', name || '');
     svg.setAttribute('viewBox', '0 0 16 16');
     svg.setAttribute('width', String(size || 16));
     svg.setAttribute('height', String(size || 16));
     svg.setAttribute('fill', 'none');
-    svg.style.stroke = color || 'var(--text-secondary, #b9b3c2)';
+    if (themeVar) {
+        svg.setAttribute('data-kit-color', themeVar);
+        svg.setAttribute('data-kit-fallback', colorFallback);
+        svg.setAttribute('stroke', themeColor(themeVar, colorFallback));
+    } else {
+        svg.setAttribute('stroke', color);
+    }
     svg.setAttribute('stroke-width', '1.5');
     svg.setAttribute('stroke-linecap', 'round');
     svg.setAttribute('stroke-linejoin', 'round');
@@ -76,11 +84,17 @@ function icon(name, size, color) {
     return svg;
 }
 /* Servo 不会因已渲染 SVG 的 stroke 变化而重绘（改属性/CSS 变量都只更新
-   computed style）；换肤时用克隆节点替换强制重绘，新节点按当前变量色绘制。 */
+   computed style）；换肤时按当前主题色重建克隆节点并替换以强制重绘。 */
 function refreshIcons(root) {
-    for (const svg of (root || document).querySelectorAll('svg[data-kit-icon]')) {
+    for (const svg of (root || document).querySelectorAll('svg[data-kit-color]')) {
         const parent = svg.parentNode;
-        if (parent) parent.replaceChild(svg.cloneNode(true), svg);
+        if (!parent) continue;
+        const fresh = svg.cloneNode(true);
+        fresh.setAttribute('stroke', themeColor(
+            svg.getAttribute('data-kit-color'),
+            svg.getAttribute('data-kit-fallback') || '#b9b3c2'
+        ));
+        parent.replaceChild(fresh, svg);
     }
 }
 

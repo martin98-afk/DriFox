@@ -698,7 +698,7 @@ function filterOptionRow(kind, key, keyLabel, count, checked, onToggle) {
     row.dataset.key = key;
     row.dataset.group = kind;
     const box = el('span', 'mk-fbox');
-    if (checked) box.appendChild(icon('check', 10, themeColor('--switch-knob', '#ffffff')));
+    if (checked) box.appendChild(icon('check', 10, '--switch-knob', '#ffffff'));
     row.appendChild(box);
     row.appendChild(el('span', 'mk-fname', keyLabel));
     row.appendChild(el('span', 'mk-fnum', String(count || 0)));
