@@ -76,10 +76,9 @@ class Store:
         target = path.resolve()
         with _GUARD:
             if ref is None:
-                latest = next(((key, value) for key, value in reversed(self.refs.items())
-                               if value.owner == owner and value.path == target), None)
+                latest = self.latest(owner, target)
                 if latest is None:
-                    raise ValueError("找不到此会话该文件的读取快照，请先 read 或 grep")
+                    raise ValueError("找不到此会话该文件的读取快照，请先 read 或 grep 获取 ref")
                 return latest[1]
             item = self.refs.get(ref)
             if item is None or (item.owner, item.path) != (owner, target):
@@ -100,7 +99,7 @@ class Store:
             return tuple(value for value in self.refs.values()
                          if value.owner == owner and value.path == target and value.raw == raw)
 
-    def save(self, owner: tuple, path: Path, operations: list[tuple[str, dict]]) -> str:
+    def save(self, owner: tuple, path: Path, operations: list[tuple[str | None, dict]]) -> str:
         payload_size = sum(len(str(item)) for _, item in operations)
         if payload_size > 256 * 1024:
             raise ValueError("冲突事务超过 256 KB，拒绝缓存")
@@ -111,7 +110,7 @@ class Store:
                 self.pending.popitem(last=False)
         return token
 
-    def resume(self, owner: tuple, path: Path, token: str, ref: str, corrections: list[dict]) -> list[tuple[str, dict]]:
+    def resume(self, owner: tuple, path: Path, token: str, ref: str | None, corrections: list[dict]) -> list[tuple[str | None, dict]]:
         with _GUARD:
             pending = self.pending.get(token)
         if pending is None or pending[:2] != (owner, path.resolve()):
@@ -147,7 +146,18 @@ def state(ctx: dict) -> tuple[Store, tuple]:
             or not callable(getattr(store, "latest", None))
             or not callable(getattr(store, "matching", None))
         ):
+            # v4 和 v5 的快照、事务格式相同。热重载只迁移数据，方法由当前模块提供。
+            previous = store
             store = Store()
+            if (
+                getattr(previous, "protocol", None) in (4, 5)
+                and isinstance(getattr(previous, "refs", None), OrderedDict)
+                and isinstance(getattr(previous, "pending", None), OrderedDict)
+                and isinstance(getattr(previous, "size", None), int)
+            ):
+                store.refs = previous.refs.copy()
+                store.pending = previous.pending.copy()
+                store.size = previous.size
             ws["set"]("file_edit_v2", store)
     return store, owner
 
@@ -449,7 +459,7 @@ def _decode_write(text: str, baseline: bytes | None):
     return bom + text.encode("utf-8")
 
 
-def execute(ctx: dict, path: Path, operations: list[tuple[str, dict]], *, resume: str = "", correction_ref: str = "", corrections: list[dict] | None = None):
+def execute(ctx: dict, path: Path, operations: list[tuple[str | None, dict]], *, resume: str = "", correction_ref: str | None = None, corrections: list[dict] | None = None):
     store, owner = state(ctx)
     if resume:
         operations = store.resume(owner, path, resume, correction_ref, corrections or [])
@@ -460,26 +470,29 @@ def execute(ctx: dict, path: Path, operations: list[tuple[str, dict]], *, resume
         offsets = list(accumulate(map(len, rows), initial=0))
         ending = next((eol(row) for row in rows if eol(row)), "\n")
         errors, parts = [], []
-        spans = [span for snap in store.matching(owner, path, expected) for span in _ranges(snap, offsets)]
+        matching = store.matching(owner, path, expected)
+        spans = [span for snap in matching for span in _ranges(snap, offsets)]
         snapshots = {}
         for number, (ref, item) in enumerate(operations, 1):
             try:
                 if ref not in snapshots:
                     snap = store.find(owner, path, ref)
-                    if snap.raw != expected:
-                        if ref is None:
-                            raise ValueError("文件自最近一次读取或编辑后已变化，请先 read 或 grep 获取最新 ref 快照")
-                        latest = store.latest(owner, path)
-                        if latest is not None and latest[1].raw == expected:
-                            # 同一会话刚通过文件工具完成过编辑，旧 ref 可接续到最新快照。
-                            # 最新快照仍只覆盖该会话已读范围与编辑范围。
-                            snap = latest[1]
+                    if ref is None and snap.raw != expected:
+                        raise ValueError("文件自最近一次读取或编辑后已被外部修改，请先 read 或 grep 获取最新 ref")
+                    if ref is None and len(matching) > 1:
+                        # 省略 ref 时可跨已读区间操作，显式 ref 仍只匹配指定快照。
+                        visible, windows = _next_scope(spans, [], current)
+                        snap = snap._replace(visible=tuple(visible), windows=tuple(windows))
                     base = rows if snap.raw == expected else lines(decode(snap.raw))
                     snapshots[ref] = snap, base
                 snap, base = snapshots[ref]
                 if any(k in item for k in ('oldString', 'old_string', 'newString', 'new_string', 'replaceAll', 'identifier')):
                     if base is not rows:
-                        raise ValueError('短串快照已变化，请重新 grep 或 read')
+                        # 仅短串可在新版本重新匹配。旧行号始终以原快照为基准定位。
+                        latest = store.latest(owner, path)
+                        if latest is None or latest[1].raw != expected:
+                            raise ValueError("短串快照已变化，请重新 grep 或 read")
+                        snap = latest[1]
                     for a, b, text in _text_parts(item, snap, current, offsets, ending):
                         parts.append((a, b, text, number))
                 else:

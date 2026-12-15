@@ -1183,31 +1183,34 @@ class _FindBar(QFrame):
         self._edit = QLineEdit(self)
         self._edit.setObjectName("file-preview-find-input")
         self._edit.setPlaceholderText("在文件中查找（Enter 下一个，Esc 关闭）")
-        self._edit.setClearButtonEnabled(True)
+        # 不用 QLineEdit 内置清除叉：一个「叉」就够（右侧关闭按钮），窄面板
+        # 下固定宽度控件过多会把关闭按钮挤出可视区，点不到。
+        self._edit.setMinimumWidth(40)
+        self._edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._edit.textChanged.connect(self.query_changed.emit)
         self._edit.installEventFilter(self)
 
         self._count = QLabel("", self)
         self._count.setObjectName("file-preview-find-count")
-        self._count.setMinimumWidth(48)
+        self._count.setMinimumWidth(36)
         self._count.setAlignment(Qt.AlignCenter)
 
         self._prev_btn = TransparentToolButton(self)
         self._prev_btn.setFixedSize(24, 24)
         self._prev_btn.setText("↑")
         self._prev_btn.setToolTip("上一个（Shift+Enter）")
-        self._prev_btn.clicked.connect(lambda: self.step_requested.emit(-1))
+        self._prev_btn.clicked.connect(lambda *_: self.step_requested.emit(-1))
 
         self._next_btn = TransparentToolButton(self)
         self._next_btn.setFixedSize(24, 24)
         self._next_btn.setText("↓")
         self._next_btn.setToolTip("下一个（Enter）")
-        self._next_btn.clicked.connect(lambda: self.step_requested.emit(1))
+        self._next_btn.clicked.connect(lambda *_: self.step_requested.emit(1))
 
         self._close_btn = TransparentToolButton(self)
         self._close_btn.setFixedSize(24, 24)
         self._close_btn.setToolTip("关闭查找（Esc）")
-        self._close_btn.clicked.connect(self.closed.emit)
+        self._close_btn.clicked.connect(self._on_close_clicked)
 
         lay.addWidget(self._edit, 1)
         lay.addWidget(self._count)
@@ -1215,6 +1218,10 @@ class _FindBar(QFrame):
         lay.addWidget(self._next_btn)
         lay.addWidget(self._close_btn)
         self.hide()
+
+    def _on_close_clicked(self, *_args) -> None:
+        """clicked(bool) 带参数，不能直接接零参信号 emit"""
+        self.closed.emit()
 
     def query(self) -> str:
         return self._edit.text()
@@ -1740,6 +1747,13 @@ class FilePreviewPage(QWidget):
 
     # ── 文件内查找 ──
 
+    def _on_find_shortcut(self) -> None:
+        """⌘F：查找栏未开则打开；已开则关闭（toggle）"""
+        if self._find_bar.isHidden():
+            self.open_find()
+        else:
+            self.close_find()
+
     def open_find(self) -> None:
         if self._kind not in ("text", "markdown"):
             return
@@ -1761,6 +1775,14 @@ class FilePreviewPage(QWidget):
         self._code_view.setExtraSelections([])
         if focus:
             self._code_view.setFocus()
+
+    def keyPressEvent(self, event):  # noqa: N802 (Qt 命名)
+        """查找栏打开时，焦点在内容区按 Esc 也能关闭（否则事件继续冒泡）"""
+        if event.key() == Qt.Key_Escape and not self._find_bar.isHidden():
+            self.close_find()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _on_find_query_changed(self, _text: str) -> None:
         self._find_index = -1
@@ -2118,7 +2140,7 @@ class FilePreviewPage(QWidget):
         # 快捷键：⌘/Ctrl+F 查找、⌘/Ctrl+S 保存、⌘/Ctrl+E 编辑切换
         self._find_sc = QShortcut(QKeySequence.Find, self)
         self._find_sc.setContext(Qt.WidgetWithChildrenShortcut)
-        self._find_sc.activated.connect(self.open_find)
+        self._find_sc.activated.connect(self._on_find_shortcut)
         self._save_sc = QShortcut(QKeySequence.Save, self)
         self._save_sc.setContext(Qt.WidgetWithChildrenShortcut)
         self._save_sc.activated.connect(self.save_current)

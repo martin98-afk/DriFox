@@ -1034,19 +1034,10 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
 
         idx = model.index(source_row, 0, source_parent)
         name = model.data(idx, Qt.DisplayRole) or ""
-        is_dir = model.data(idx, model.COL_IS_DIR)
-
-        if pattern.lower() in name.lower():
-            return True
-
-        # 未加载的目录 — 乐观显示（可能子节点会匹配）
-        if is_dir:
-            node = model.find_node(model.data(idx, model.COL_PATH))
-            if node and node.children is None:
-                return True
-
-        # 已加载的依赖 recursiveFilteringEnabled 检查子节点
-        return False
+        # 只看名字本身是否命中；已加载目录若含匹配子项，由
+        # recursiveFilteringEnabled 自动接受。未加载目录不再乐观放行，
+        # 否则筛选时会把根下所有未展开目录都带出来，看起来一堆空文件夹。
+        return pattern.lower() in name.lower()
 
 
 # ══════════════════════════════════════════════════════════

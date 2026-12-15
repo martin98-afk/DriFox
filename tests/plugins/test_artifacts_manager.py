@@ -369,6 +369,8 @@ def test_plugin_history_loader_collects_tool_artifacts():
 
 def test_panel_collapsed_strip_lists_only_images(panel):
     panel.update_artifacts([{"path": "/tmp/a.png"}, {"path": "/tmp/b.png"}, {"path": "/tmp/c.html"}])
+    _set_strip_width(panel, 420)
+    panel._rebuild_thumb_strip()
     thumbs, _ = _strip_parts(panel)
     assert len(thumbs) == 2, "折叠带只放图片条目"
     assert not panel._thumb_strip.isHidden(), "折叠态缩略图带应可见"
@@ -384,22 +386,24 @@ def test_panel_collapsed_strip_hides_when_only_files(panel):
     assert panel._thumb_strip.isHidden()
 
 def test_panel_collapsed_strip_gallery_slots_and_overflow(panel):
-    """单行方格画廊：420 宽 6 槽（含 +N 位），放得下不出 +N，摘要给类型分布"""
+    """折叠态只留大图缩略图：放得下不出 +N，无任何文字"""
     from PyQt5.QtWidgets import QLabel
 
     items = _img_items(5) + [{"path": "/tmp/report.md", "kind": "text", "name": "report.md"}]
     panel.update_artifacts(items)
-    panel.resize(420, 200)
+    _set_strip_width(panel, 600)
     panel._rebuild_thumb_strip()
 
     thumbs, overflow = _strip_parts(panel)
     summary = panel._thumb_strip.findChild(QLabel, "artifactSummary")
+    size = _panel_mod._COLLAPSED_THUMB
 
-    assert panel._collapsed_slot_count(7) == 6, "420 宽应为 6 槽（+N 占一格）"
-    assert len(thumbs) == 5, "5 图 ≤ 6 槽时全部展示"
+    assert panel._collapsed_slot_count(5) == 5, "600 宽放得下 5 张大图"
+    assert len(thumbs) == 5, "5 图 ≤ 5 槽时全部展示"
     assert overflow == [], "放得下时不得出现 +N"
-    assert all(w.width() == 64 and w.height() == 64 for w in thumbs), "方格恒 64×64"
-    assert summary is not None and summary.text() == "a0.png · 5 张图片 · 1 个文件"
+    assert all(w.width() == size and w.height() == size for w in thumbs), "大图恒为方图"
+    assert summary is not None and summary.isHidden() and summary.text() == ""
+    assert panel._thumb_strip.findChildren(_panel_mod._ClampedTextLabel) == [], "折叠态不显示说明文字"
 
 def test_missing_image_thumb_shows_kind_fallback(panel):
     """文件缺失/清理后显示 IMG 徽标与缺失说明，而非无解释的 ✕"""
@@ -508,15 +512,15 @@ def test_panel_row_renders_two_line_description(panel):
     desc = row.findChild(_panel_mod._ClampedTextLabel, "artifactDescription")
     assert desc is not None
     assert desc.text().startswith("完整分析结论")
-    assert row.minimumHeight() == _panel_mod._LIST_ROW_H_WITH_DESC
+    assert row.minimumHeight() >= _panel_mod._LIST_ROW_H_WITH_DESC
 
     desc._relayout(120)
     assert len(desc._display_lines) == 2
     assert desc._display_lines[-1].endswith("…")
 
 
-def test_panel_strip_shows_description_under_thumb(panel):
-    """折叠态缩略图下方显示说明，槽位高度随两行说明增加"""
+def test_collapsed_strip_has_no_text_and_shows_description_in_tooltip(panel):
+    """折叠态不放文字：说明只进缩略图 tooltip，缩略图用大图方格"""
     panel.update_artifacts([
         {
             "path": "/tmp/a.png",
@@ -527,17 +531,11 @@ def test_panel_strip_shows_description_under_thumb(panel):
     ])
     _set_strip_width(panel, 420)
     panel._rebuild_thumb_strip()
-
-    caption = panel._thumb_strip.findChild(_panel_mod._ClampedTextLabel, "artifactStripDescription")
-    assert caption is not None
-    assert caption.text() == "近 12 个月营收与同比增速折线图"
-    assert caption._max_lines == 2
-    slot = caption.parentWidget()
-    assert slot.objectName() == "artifactStripSlot"
-    assert slot.width() == _panel_mod._COLLAPSED_SLOT_W, "有说明时槽位加宽，缩略图仍 64"
-    assert caption.width() == _panel_mod._COLLAPSED_SLOT_W
-    assert slot.height() > _panel_mod._COLLAPSED_THUMB
-    assert "近 12 个月营收" in panel._summary_text(panel._items, 0)
+    thumbs, _ = _strip_parts(panel)
+    assert len(thumbs) == 1
+    assert thumbs[0].width() == thumbs[0].height() == _panel_mod._COLLAPSED_THUMB
+    assert "近 12 个月营收与同比增速折线图" in thumbs[0].toolTip()
+    assert panel._thumb_strip.findChildren(_panel_mod._ClampedTextLabel) == []
 
 
 def test_expanded_rows_reflow_to_grid_when_wide(panel):
@@ -596,57 +594,57 @@ def _add_solid_png(path, w: int, h: int) -> None:
 
 
 def test_strip_slots_boundary_table(panel):
-    """方向 C 边界表：+N 占格；放得下不溢出；窄栏只留计数入口；超宽 12 上限"""
+    """大图边界表：+N 占格；放得下不溢出；窄栏只留计数入口；超宽 12 上限"""
+    thumb = _panel_mod._COLLAPSED_THUMB
+    gap = _panel_mod._COLLAPSED_GAP
+    step = thumb + gap
+
+    def slots_for(width):
+        return (width + gap) // step
+
     panel.update_artifacts(_img_items(20))
     _set_strip_width(panel, 420)
     panel._rebuild_thumb_strip()
     thumbs, overflow = _strip_parts(panel)
-    assert panel._collapsed_slot_count(20) == 6, "420 宽 6 槽"
-    assert len(thumbs) == 5 and overflow and overflow[0].text() == "+15"
-    assert panel._collapsed_slot_count(6) == 6, "6 图恰好塞满 6 槽"
-    assert panel._collapsed_slot_count(7) == 6
+    slots_420 = slots_for(420)
+    assert panel._collapsed_slot_count(20) == slots_420
+    assert len(thumbs) == slots_420 - 1 and overflow and overflow[0].text() == f"+{20 - (slots_420 - 1)}"
+    assert panel._collapsed_slot_count(slots_420) == slots_420, "恰好塞满"
+    assert panel._collapsed_slot_count(slots_420 + 1) == slots_420
 
     panel.update_artifacts(_img_items(7))
     panel._rebuild_thumb_strip()
     thumbs, overflow = _strip_parts(panel)
-    assert len(thumbs) == 5 and overflow and overflow[0].text() == "+2"
+    assert len(thumbs) == slots_420 - 1 and overflow and overflow[0].text() == f"+{7 - (slots_420 - 1)}"
 
-    # +6 哨兵：W=64 → (64+6)//70 == 1；漏掉 +6 会算成 0
+    # 极窄：一格都放不下 → 只留 +N 计数入口
     _set_strip_width(panel, 64)
     panel._rebuild_thumb_strip()
     thumbs, overflow = _strip_parts(panel)
-    assert panel._collapsed_slot_count(7) == 1
-    assert len(thumbs) == 0 and overflow and overflow[0].text() == "+7"
-
-    # W=414 → (414+6)//70 == 6；漏掉 +6 会算成 5
-    _set_strip_width(panel, 414)
-    panel._rebuild_thumb_strip()
-    thumbs, overflow = _strip_parts(panel)
-    assert panel._collapsed_slot_count(7) == 6
-    assert len(thumbs) == 5 and overflow and overflow[0].text() == "+2"
-
-    panel.resize(150, 200)
-    _set_strip_width(panel, 150)
-    panel._rebuild_thumb_strip()
-    thumbs, overflow = _strip_parts(panel)
-    assert panel._collapsed_slot_count(7) == 2
-    assert len(thumbs) == 1 and overflow and overflow[0].text() == "+6"
-
-    panel.resize(60, 200)
-    _set_strip_width(panel, 60)
-    panel._rebuild_thumb_strip()
-    thumbs, overflow = _strip_parts(panel)
+    assert slots_for(64) == 0
     assert panel._collapsed_slot_count(7) == 0
     assert len(thumbs) == 0 and overflow and overflow[0].text() == "+7"
 
+    _set_strip_width(panel, 414)
+    panel._rebuild_thumb_strip()
+    thumbs, overflow = _strip_parts(panel)
+    slots_414 = slots_for(414)
+    assert panel._collapsed_slot_count(7) == slots_414
+    assert len(thumbs) == slots_414 - 1 and overflow and overflow[0].text() == f"+{7 - (slots_414 - 1)}"
+
+    _set_strip_width(panel, 150)
+    panel._rebuild_thumb_strip()
+    thumbs, overflow = _strip_parts(panel)
+    assert slots_for(150) == 1
+    assert panel._collapsed_slot_count(7) == 1
+    assert len(thumbs) == 0 and overflow and overflow[0].text() == "+7"
+
     panel.update_artifacts(_img_items(20))
-    # W=1200 → (1206)//70 == 17 > 12：只有上限截断才能得到 12
-    panel.resize(900, 200)
-    _set_strip_width(panel, 1200)
+    wide = 12 * step
+    _set_strip_width(panel, wide)
     panel._rebuild_thumb_strip()
     thumbs, overflow = _strip_parts(panel)
     assert panel._collapsed_slot_count(20) == 12, "超宽按上限 12 截断"
-    # +N 占格优先于「12 thumb」：12 槽溢出时为 11 thumb + “+9”
     assert len(thumbs) == 11 and overflow and overflow[0].text() == "+9"
 
 
@@ -717,13 +715,15 @@ def test_strip_thumb_dpr_scales_decode(panel, tmp_path, monkeypatch):
     assert pix.width() == pix.height() == round(side * 2)
 
 def test_strip_blocks_are_fixed_squares(panel):
-    """折叠态所有块（缩略图 + 溢出 +N）恒 64×64"""
+    """折叠态所有块（大图缩略图 + 溢出 +N）恒为方图"""
+    size = _panel_mod._COLLAPSED_THUMB
     panel.update_artifacts(_img_items(8))
     _set_strip_width(panel, 420)
     panel._rebuild_thumb_strip()
     thumbs, overflow = _strip_parts(panel)
-    assert len(thumbs) == 5 and overflow and overflow[0].text() == "+3"
-    assert all(w.width() == 64 and w.height() == 64 for w in thumbs + overflow)
+    slots = (420 + _panel_mod._COLLAPSED_GAP) // (size + _panel_mod._COLLAPSED_GAP)
+    assert len(thumbs) == slots - 1 and overflow and overflow[0].text() == f"+{8 - (slots - 1)}"
+    assert all(w.width() == size and w.height() == size for w in thumbs + overflow)
 
 def test_panel_overflow_expand_all(panel):
     MAX_VISIBLE_ITEMS = _panel_mod.MAX_VISIBLE_ITEMS

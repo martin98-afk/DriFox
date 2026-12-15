@@ -5569,6 +5569,7 @@ class OpenAIChatWorker(QThread):
                 hook_context={
                     **extra,
                     "_session_events": getattr(self, "_session_events", None),
+                    "_cancelled": lambda: self._is_cancelled or self._tool_execution_cancelled,
                     "current_role": "primary",
                     "is_subagent_call": False,
                     "is_team_member": is_team,

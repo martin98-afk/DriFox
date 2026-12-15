@@ -694,10 +694,6 @@ def _reference_edit(ctx, path, ref, kwargs):
     corrections = _normalize_edits(kwargs.get("corrections"))
     if sum(map(bool, (short, items, resume))) != 1 or bool(corrections) != bool(resume):
         return ToolResult(False, error="请选用 oldString+newString、edits 或 resume+corrections 之一")
-    if not ref and not resume:
-        store, owner = _edit_engine.state(ctx)
-        if store.latest(owner, path) is None:
-            return ToolResult(False, error="请先 read 或 grep 获取 ref")
     ok, _, note, token, details = _edit_engine.execute(
         ctx, path, [(ref, item) for item in ([short] if short else items)],
         resume=resume, correction_ref=ref, corrections=corrections,
@@ -719,14 +715,14 @@ _EDIT_SCHEMA = {
     "function": {
         "name": "edit",
         "description": (
-            "ref 可省略，自动复用此文件最近的 read/grep/edit 快照。"
+            "连续编辑无需重读。省略 ref 自动合并本会话该文件当前版本的已读范围。"
             "局部改动用 oldString+newString，块修改用 edits；冲突返回事务号。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "ref": {"type": "string", "description": "可省略，默认沿用此会话该文件最近的 read/grep/edit 快照"},
+                "ref": {"type": "string", "description": "可选，指定 read/grep/edit 返回的快照以限定范围"},
                 **_SHORT_FIELDS,
                 "edits": {"type": "array", "items": {"type": "object"},
                           "description": "单行用 start_line+text，多行加 end_line；action 默认 replace，删除用 delete，插入用 insert_before/insert_after+line+text，可选 anchor"},
@@ -751,14 +747,11 @@ def _edit_impl(tool_ctx, **kwargs):
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
-        ref = kwargs.get("ref") or kwargs.get("correction_ref") or ""
-        reference_request = any(key in kwargs for key in ("ref", "resume", "corrections", "identifier", "edits"))
-        if ref or reference_request:
-            return _reference_edit(tool_ctx, full_path, ref or None, kwargs)
+        ref = kwargs.get("ref") or kwargs.get("correction_ref") or None
         store, owner = _edit_engine.state(tool_ctx)
-        if store.latest(owner, full_path) is not None:
-            return _reference_edit(tool_ctx, full_path, None, kwargs)
-        if any(key in kwargs for key in ("ref", "resume", "corrections", "identifier")) or not old_string or "edits" in kwargs or "newString" not in kwargs:
+        if ref or store.latest(owner, full_path) or any(k in kwargs for k in ("ref", "resume", "corrections", "identifier")):
+            return _reference_edit(tool_ctx, full_path, ref, kwargs)
+        if not old_string or "edits" in kwargs or "newString" not in kwargs:
             return ToolResult(False, error="请先 read 或 grep 获取 ref")
         check = _check_modified(tool_ctx, workdir, full_path, path)
         if check:
@@ -809,14 +802,14 @@ _MULTI_EDIT_SCHEMA = {
     "function": {
         "name": "multi_edit",
         "description": (
-            "ref 可省略，自动复用此文件最近的 read/grep/edit 快照。"
+            "连续编辑无需重读。省略 ref 自动合并本会话该文件当前版本的已读范围。"
             "短串和行操作均按原快照定位，不可重叠，全有或全无；单行只填 start_line+text。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "ref": {"type": "string", "description": "可省略，默认沿用此会话该文件最近的 read/grep/edit 快照"},
+                "ref": {"type": "string", "description": "可选，指定 read/grep/edit 返回的快照以限定范围"},
                 "resume": {"type": "string", "description": "失败事务号"},
                 "corrections": {"type": "array", "items": {"type": "object"},
                                 "description": "仅修正失败项，需带原序号 id"},
@@ -872,14 +865,11 @@ def _multi_edit_impl(tool_ctx, **kwargs):
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
             return ToolResult(False, error=f"File not found: {path}")
-        ref = kwargs.get("ref") or kwargs.get("correction_ref") or ""
-        reference_request = any(key in kwargs for key in ("ref", "resume", "corrections", "identifier"))
-        if ref or reference_request:
-            return _reference_edit(tool_ctx, full_path, ref or None, kwargs)
+        ref = kwargs.get("ref") or kwargs.get("correction_ref") or None
         store, owner = _edit_engine.state(tool_ctx)
-        if store.latest(owner, full_path) is not None:
-            return _reference_edit(tool_ctx, full_path, None, kwargs)
-        if any(key in kwargs for key in ("ref", "resume", "corrections", "identifier")) or not edits or any(not isinstance(e, dict) or "start_line" in e or "line" in e for e in edits):
+        if ref or store.latest(owner, full_path) or any(k in kwargs for k in ("ref", "resume", "corrections", "identifier")):
+            return _reference_edit(tool_ctx, full_path, ref, kwargs)
+        if not edits or any(not isinstance(e, dict) or "start_line" in e or "line" in e for e in edits):
             return ToolResult(False, error="请先 read 或 grep 获取 ref")
         check = _check_modified(tool_ctx, workdir, full_path, path)
         if check:

@@ -8,6 +8,7 @@ import hashlib
 import json
 import threading
 import uuid
+import logging
 from collections import OrderedDict
 from app.tools.result import ToolResult
 
@@ -127,10 +128,13 @@ _SCHEMA = {
         "name": "computer_use",
         "description": (
             "控制当前电脑上的应用。每次调用都可直接使用下方对应参数，不必先调用 discover。"
-            "开始时先用 list_windows 选择目标，再用 get_state 读取界面；get_state 需要 pid 和 window_id。"
+            "已知应用时直接 list_windows(app=应用名)，再用 get_state(pid,window_id) 读取目标。"
+            "窗口异常小或尺寸校验失败时，在允许前置时先 bring_to_front 后重读，不要反复缩放或用 shell 排查。"
+            "查找文字优先 query + include_screenshot=false，重读可用 since='latest'，无需重复列窗口。"
             "根据最新元素树中的完整 element_token 操作，或在缺少可访问元素时使用窗口截图坐标。"
             "截图缩放时使用返回的 capture_id 保证坐标映射正确。"
-            "固定的连续操作用 run_steps，并通过 observe 一并读取结果；有条件分支或循环时用 run_script。"
+            "连续确定动作优先一次 run_steps(steps=[{tool,args},...], observe={...})，同批不会被其他会话穿插。"
+            "有条件分支或循环时用 run_script。确认目标后再输入，多个标签共享桌面。"
             "关键操作后读取变化或 verify。对 Electron/Chromium 等不响应后台输入的界面，"
             "可在返回明确拒绝后改用 delivery_mode='foreground'。"
             "discover 仅返回精简用法，get_guide 可按需读取驱动说明。"
@@ -148,7 +152,7 @@ _SCHEMA = {
 
 _driver = None
 _lock = threading.RLock()
-_sessions: OrderedDict[str, None] = OrderedDict()
+_sessions: OrderedDict[str, bool | None] = OrderedDict()
 _MAX_SESSIONS = 128
 # CUA Driver binds named sessions to the SDK transport that created them.
 # Plugin hot reload creates a new transport while the daemon may retain old labels.
@@ -180,12 +184,61 @@ def _run(factory):
 
 def _session_name(tool_ctx, capture_scope):
     raw = str(tool_ctx.get("session_id") or tool_ctx.get("call_id") or "default")
-    source = f"{_TRANSPORT_GENERATION}:{raw}:{capture_scope}"
+    source = json.dumps([_TRANSPORT_GENERATION, tool_ctx.get("window_id"), raw, capture_scope])
     digest = hashlib.sha256(source.encode("utf-8", errors="replace")).hexdigest()[:20]
     return f"dfx-{digest}"
 
 
-def _run_in_session(tool_ctx, tool_name, arguments, capture_scope):
+def _publish(key, phase, **data):
+    """只投递到插件自己的队列。无 UI、卸载及退出时不创建注册表或阻塞执行。"""
+    if not key:
+        return
+    try:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        registry = UIPluginRegistry._instance
+        service = registry and registry.get_service("system-computer-use.progress")
+        if service:
+            service.updated.emit(key, phase, data)
+    except Exception:
+        logging.getLogger(__name__).debug("操作小窗不可用", exc_info=True)
+
+
+def _turn_event(event, ctx):
+    if event == "start":
+        ctx["local"]["turn"] = ctx["turn_id"]
+    elif event in ("finish", "abort"):
+        key = ctx["local"].pop("progress", None)
+        _publish(key, "closed", failed=bool(ctx.get("error")), cancelled=event == "abort")
+
+
+def _progress_key(ctx, config):
+    local = ctx.get("turn_local")
+    if not (local and local.get("turn") and ctx.get("window_id") and ctx.get("session_id")):
+        return None
+    if not config.get("show_progress", True):
+        _publish(local.pop("progress", None), "hide")
+        return None
+    key = (ctx["window_id"], ctx["session_id"], local["turn"])
+    local["progress"] = key
+    return key
+
+
+async def _cursor(driver, session, enabled):
+    """沿用驱动的动效和减弱动态效果偏好。指示层不可用时不重放业务操作。"""
+    try:
+        from cua_driver import SetAgentCursorBadgeInput, SetAgentCursorEnabledInput
+
+        result = await driver.set_agent_cursor_enabled(SetAgentCursorEnabledInput(session=session, enabled=enabled))
+        if not result.is_error and enabled:
+            result = await driver.set_agent_cursor_badge(SetAgentCursorBadgeInput(session=session, show_session_label=True))
+        if result.is_error:
+            logging.getLogger(__name__).debug("驱动未启用光标提示")
+    except Exception:
+        logging.getLogger(__name__).debug("驱动不支持光标提示", exc_info=True)
+
+
+def _run_in_session(tool_ctx, tool_name, arguments, capture_scope, show_cursor):
     from cua_driver import CaptureScope, StartSessionInput
 
     session = _session_name(tool_ctx, capture_scope)
@@ -202,16 +255,20 @@ def _run_in_session(tool_ctx, tool_name, arguments, capture_scope):
                     cursor_badge=None,
                 )
             )
-        _sessions[session] = None
+            _sessions[session] = None
+        if _sessions[session] != show_cursor:
+            await _cursor(driver, session, show_cursor)
+            _sessions[session] = show_cursor
         _sessions.move_to_end(session)
         while len(_sessions) > _MAX_SESSIONS:
             _sessions.popitem(last=False)
+        if _cancelled(tool_ctx):
+            raise InterruptedError("已取消")
         payload = dict(arguments)
         payload["session"] = session
         return await driver.call_tool(tool_name, json.dumps(payload, ensure_ascii=False))
 
-    with _lock:
-        return asyncio.run(invoke(_get_driver()))
+    return asyncio.run(invoke(_get_driver()))
 
 
 def _shutdown():
@@ -241,7 +298,41 @@ def check_runtime():
         return False, f"驱动检查失败：{str(exc)[:240]}"
 
 
-def _result(output):
+def _compact(name, text, payload):
+    # 仅对已知成功结果消除重复表示。保留校验信息、坐标映射和完整元素文本。
+    if name in ("list_apps", "list_windows"):
+        field = "apps" if name == "list_apps" else "windows"
+        rows = payload.get(field)
+        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+            keys = ("name", "bundle_id", "pid", "active", "running", "kind") if field == "apps" else (
+                "app_name", "pid", "window_id", "title", "bounds", "is_on_screen", "on_current_space", "z_index"
+            )
+            payload[field] = [{k: row[k] for k in keys if k in row} for row in rows]
+            return ""
+    state = _state(payload)
+    tree = state.get("tree_markdown")
+    if name in ("get_window_state", "run_steps") and isinstance(tree, str) and tree and tree in text:
+        del state["tree_markdown"]
+    if name == "set_window_frame" and payload.get("effect") == "unverifiable":
+        text += "\n尺寸未确认。若允许切到前台，优先 bring_to_front 后读取目标窗口，不要重复调整。"
+    return text
+
+
+def _state(payload):
+    observation = payload.get("observation")
+    state = observation.get("state") if isinstance(observation, dict) else None
+    return state if isinstance(state, dict) else payload
+
+
+def _payload(output):
+    try:
+        value = json.loads(getattr(output, "structured_json", None) or "{}")
+        return value if isinstance(value, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _result(output, name="", payload=None):
     images = [
         {"mime": item.mime_type, "data": item.data_base64}
         for item in (getattr(output, "images", None) or [])
@@ -249,9 +340,12 @@ def _result(output):
     ]
     text = str(getattr(output, "text", "") or "")
     structured = getattr(output, "structured_json", None)
-    if structured:
-        text = f"{text}\n\n{structured}".strip()
     failed = bool(getattr(output, "is_error", False))
+    if structured:
+        if payload and not failed and payload.get("ok") is not False:
+            text = _compact(name, text, payload)
+            structured = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        text = f"{text}\n\n{structured}".strip()
     return ToolResult(
         not failed, content=text if not failed else None, error=text if failed else None, image_data=images or None
     )
@@ -286,6 +380,61 @@ def _discovery_summary(config):
     )
 
 
+def _cancelled(ctx):
+    check = ctx.get("is_cancelled")
+    return callable(check) and check()
+
+
+def _execute(ctx, config, name, args, raw):
+    key = _progress_key(ctx, config)
+    scope = config.get("capture_scope", "window")
+    steps = args.get("steps") if name == "run_steps" else []
+    # 不向 UI 传递输入内容、脚本、剪贴板或完整参数。
+    info = dict(action=name, target=(args.get("pid"), args.get("window_id")),
+                steps=[s.get("tool") for s in steps if isinstance(s, dict)])
+    if not _lock.acquire(blocking=False):
+        _publish(key, "queued", **info)
+        while not _lock.acquire(timeout=0.1):
+            if _cancelled(ctx):
+                _publish(key, "hide")
+                return ToolResult(False, error="排队操作已取消")
+    try:
+        # 排队期间用户可能关闭控制或缩小范围。
+        config = _config(ctx)
+        if (_cancelled(ctx) or not config.get("enabled") or scope != config.get("capture_scope", "window")
+                or len(steps) > _step_limit(config)):
+            _publish(key, "hide")
+            return ToolResult(False, error="操作已取消或设置已更改，请重新检查目标")
+        if not config.get("show_progress", True):
+            _publish(key, "hide")
+            key = None
+        _publish(key, "running", **info)
+        output = _run_in_session(ctx, name, args, scope, bool(config.get("show_cursor", True)))
+        payload = _payload(output)
+        result = _result(output, "" if raw else name, payload if not raw else None)
+        state = _state(payload)
+        preview = bool(config.get("show_preview")) and scope == "window"
+        frame = None
+        if key and preview and name in ("get_window_state", "run_steps") and result.image_data:
+            frame = result.image_data[-1]["data"]
+        _publish(key, "waiting", failed=not result.success or payload.get("ok") is False,
+                 uncertain=payload.get("effect") == "unverifiable", executed=payload.get("executed"),
+                 app=state.get("app_name"), preview=preview, frame=frame)
+        return result
+    except Exception:
+        _publish(key, "waiting", failed=True)
+        raise
+    finally:
+        _lock.release()
+
+
+def _step_limit(config):
+    try:
+        return max(1, min(30, int(config.get("max_steps", 12))))
+    except (ValueError, TypeError):
+        return 12
+
+
 def _impl(tool_ctx, **kwargs):
     config = _config(tool_ctx)
     if not config.get("enabled", False):
@@ -305,10 +454,7 @@ def _impl(tool_ctx, **kwargs):
         return ToolResult(False, error="当前截图范围仅允许指定应用窗口，请改用 get_state。")
     if name == "run_steps":
         steps = args.get("steps")
-        try:
-            limit = max(1, min(30, int(config.get("max_steps", 12))))
-        except ValueError, TypeError:
-            limit = 12
+        limit = _step_limit(config)
         if not isinstance(steps, list) or not steps:
             return ToolResult(False, error="run_steps 需要非空 steps 数组。")
         if len(steps) > limit:
@@ -316,7 +462,7 @@ def _impl(tool_ctx, **kwargs):
     try:
         if action == "discover":
             return ToolResult(True, content=_discovery_summary(config))
-        return _result(_run_in_session(tool_ctx, name, args, config.get("capture_scope", "window")))
+        return _execute(tool_ctx, config, name, args, action == "call")
     except ModuleNotFoundError as exc:
         if exc.name == "cua_driver":
             return ToolResult(
@@ -341,5 +487,5 @@ def register(registry):
         description="读取应用窗口和屏幕，并执行电脑操作",
         preview=lambda args: f"电脑控制 · {args.get('action', '')}",
         render_mode="expand",
-        metadata={"provides_image": True, "ordered_calls": True},
+        metadata={"provides_image": True, "ordered_calls": True, "session_event": _turn_event, "cancellable": True},
     )

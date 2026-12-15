@@ -3,6 +3,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -142,3 +144,65 @@ def test_reference_is_scoped_to_session(tmp_path):
                            edits=[{"action": "replace", "start_line": 1, "end_line": 1, "text": "x\n"}])
     assert not denied.success and "不匹配" in (denied.error or "")
     assert target.read_text(encoding="utf-8") == _lines(3)
+
+
+@pytest.mark.parametrize("protocol", [4, ft._edit_engine.Store.protocol])
+def test_multi_edit_after_reload_preserves_refs_and_transactions(tmp_path, protocol):
+    """热重载前的窗口缓存缺少 matching，已读范围和未提交事务应能继续使用。"""
+    old_engine = _load()._edit_engine
+    del old_engine.Store.matching
+    old_engine.Store.protocol = protocol
+    old = old_engine.Store()
+    state = {"file_edit_v2": old}
+    ctx = _ctx(tmp_path)
+    ctx["services"]["window_state"] = {"get": state.get, "set": state.__setitem__}
+    path = tmp_path / "reload.txt"
+    raw = b"first\nhidden\nlast\n"
+    path.write_bytes(raw)
+    owner = (ctx["window_id"], ctx["session_id"], ctx["workdir"])
+    first = old.issue(owner, path, raw, [(1, 1)])
+    last = old.issue(owner, path, raw, [(3, 3)])
+    token = old.save(owner, path, [(first, {"oldString": "typo", "newString": "one"})])
+
+    result = ft._multi_edit_impl(ctx, path=path.name, ref=last, edits=[{"oldString": "last", "newString": "end"}])
+    assert result.success, result.error
+    upgraded = state["file_edit_v2"]
+    assert upgraded is not old and callable(upgraded.matching)
+    assert upgraded.find(owner, path, first).raw == raw
+    resumed = ft._edit_impl(
+        ctx, path=path.name, resume=token, corrections=[{"id": 1, "oldString": "first", "newString": "one"}]
+    )
+    assert resumed.success, resumed.error
+    assert token not in upgraded.pending
+    assert not ft._edit_impl(ctx, path=path.name, oldString="hidden", newString="oops").success
+    assert path.read_bytes() == b"one\nhidden\nend\n"
+
+
+def test_continue_after_insert_with_old_line_ref(tmp_path):
+    path = tmp_path / "lines.txt"
+    path.write_bytes(b"first\nsecond\nthird\n")
+    ctx = _ctx(tmp_path)
+    ref = _read(ctx, path=path.name).data["ref"]
+    inserted = ft._edit_impl(ctx, path=path.name, edits=[{"action": "insert_before", "line": 1, "text": "zero"}])
+    assert inserted.success, inserted.error
+    updated = ft._multi_edit_impl(ctx, path=path.name, ref=ref, edits=[{"start_line": 2, "text": "changed"}])
+    assert updated.success, updated.error
+    assert path.read_bytes() == b"zero\nfirst\nchanged\nthird\n"
+
+
+def test_implicit_multi_edit_combines_read_and_grep_ranges(tmp_path):
+    path = tmp_path / "ranges.txt"
+    path.write_bytes(b"first\nhidden\nlast\n")
+    ctx = _ctx(tmp_path)
+    _read(ctx, path=path.name, endline=1)
+    grep = ft._grep_impl(ctx, path=path.name, pattern="last", context=1)
+    ref = grep.data["refs"][path.name]
+    assert not ft._edit_impl(ctx, path=path.name, ref=ref, oldString="first", newString="oops").success
+    result = ft._multi_edit_impl(
+        ctx, path=path.name, edits=[{"start_line": 1, "text": "one"}, {"oldString": "last", "newString": "end"}]
+    )
+    assert result.success, result.error
+    assert not ft._edit_impl(ctx, path=path.name, oldString="hidden", newString="oops").success
+    followup = ft._edit_impl(ctx, path=path.name, ref=ref, oldString="end", newString="done")
+    assert followup.success, followup.error
+    assert path.read_bytes() == b"one\nhidden\ndone\n"

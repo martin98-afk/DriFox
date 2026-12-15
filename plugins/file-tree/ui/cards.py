@@ -59,7 +59,6 @@ from qfluentwidgets import (
     BodyLabel,
     MaskDialogBase,
     ScrollArea,
-    SmoothScrollDelegate,
     TransparentPushButton,
     TransparentToolButton,
     isDarkTheme,
@@ -553,8 +552,9 @@ class FileTreeCard(QWidget):
         self._tree_view = FileTreeView(self._scroll_area)
         self._tree_view.setObjectName("file-tree-widget")
         self._tree_view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        # 滚轮实际落点是内层 QTreeView（外层 ScrollArea 不滚），平滑引擎必须挂在它身上
-        SmoothScrollDelegate(self._tree_view)
+        # 原生滚动条 + 系统滚轮：不装 qfw SmoothScrollDelegate（会换悬浮自绘条并
+        # 接管平滑滚动）。仍保留逐像素滚动，吸顶滚动的几何补偿按像素单位计算。
+        self._tree_view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
 
         # 吸顶滚动：顶部可见行的祖先链显示在树**上方一行区域**（真实占位，
         # 不遮挡任何内容）。条高变化时由 StickyScrollOverlay 内部做双向对称
@@ -1030,12 +1030,8 @@ class FileTreeCard(QWidget):
         hover_bg = "rgba(255,255,255,0.08)" if is_dark else "rgba(0,0,0,0.06)"
 
         tc_hex = self._colors["text"].name()
-        try:
-            from app.plugins.sdk import get_unified_scrollbar_style
-
-            scrollbar_style = get_unified_scrollbar_style()
-        except Exception:
-            scrollbar_style = ""
+        # 滚动条用系统原生样式：不再给树 / 预览文本视图注入统一滚动条 QSS
+        scrollbar_style = ""
         self._scrollbar_qss = scrollbar_style
 
         accent_tint = (
@@ -1053,7 +1049,6 @@ class FileTreeCard(QWidget):
             f"#file-tree-widget::item:hover {{"
             f"  background: {hover_bg};"
             f"}}"
-            f"{scrollbar_style}"
         )
         ph_color = "rgba(255,255,255,0.4)" if is_dark else "rgba(0,0,0,0.4)"
         placeholder_style = (

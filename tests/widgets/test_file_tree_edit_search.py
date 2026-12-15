@@ -313,6 +313,44 @@ class TestFindBar:
         finally:
             page.deleteLater()
 
+    def test_close_button_and_shortcut_toggle(self, tmp_path):
+        p = tmp_path / "b.txt"
+        p.write_text("foo foo\n", encoding="utf-8")
+        page = _make_page()
+        try:
+            page.load(str(p))
+            page.open_find()
+            page._find_bar._edit.setText("foo")
+            page._find_bar._close_btn.click()
+            assert page._find_bar.isHidden() is True
+            assert page._find_ranges == []
+            page._on_find_shortcut()
+            assert page._find_bar.isHidden() is False
+            page._on_find_shortcut()
+            assert page._find_bar.isHidden() is True
+        finally:
+            page.deleteLater()
+
+    def test_escape_from_code_view_closes_find(self, tmp_path):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtTest import QTest
+
+        p = tmp_path / "c.txt"
+        p.write_text("foo foo\n", encoding="utf-8")
+        page = _make_page()
+        try:
+            page.show()
+            page.load(str(p))
+            page.open_find()
+            page._find_bar._edit.setText("foo")
+            page._code_view.setFocus()
+            QApplication.processEvents()
+            QTest.keyClick(page._code_view, Qt.Key_Escape)
+            QApplication.processEvents()
+            assert page._find_bar.isHidden() is True
+        finally:
+            page.deleteLater()
+
     def test_find_in_markdown_render_switches_to_source(self, tmp_path):
         p = tmp_path / "a.md"
         p.write_text("# Head\n\nneedle here\n", encoding="utf-8")
@@ -434,6 +472,45 @@ class TestTreeSearch:
             card._close_search()
             assert card._search_bar.isHidden()
             assert proxy.rowCount(cards_mod.QModelIndex()) == 3
+        finally:
+            card._cleanup_worker()
+            card.deleteLater()
+            QApplication.processEvents()
+
+    def test_unloaded_dir_hidden_when_not_matched(self, tmp_path, monkeypatch):
+        root = tmp_path / "root"
+        (root / "empty_dir").mkdir(parents=True)
+        (root / "app.py").write_text("x", encoding="utf-8")
+        (root / "readme.md").write_text("x", encoding="utf-8")
+        card = self._make_card(root, monkeypatch)
+        try:
+            proxy = card._proxy_model
+            card._search_edit.setText("app")
+            # 未加载目录名字不匹配 → 不显示（不再乐观放行成空文件夹）
+            assert proxy.rowCount(cards_mod.QModelIndex()) == 1
+            assert proxy.index(0, 0, cards_mod.QModelIndex()).data() == "app.py"
+            # 目录名自身命中时仍显示
+            card._search_edit.setText("empty")
+            assert proxy.rowCount(cards_mod.QModelIndex()) == 1
+            assert proxy.index(0, 0, cards_mod.QModelIndex()).data() == "empty_dir"
+            card._close_search()
+            assert proxy.rowCount(cards_mod.QModelIndex()) == 3
+        finally:
+            card._cleanup_worker()
+            card.deleteLater()
+            QApplication.processEvents()
+
+    def test_tree_uses_native_scrollbar(self, tmp_path, monkeypatch):
+        from PyQt5.QtWidgets import QAbstractItemView
+
+        root = tmp_path / "root"
+        root.mkdir()
+        (root / "a.txt").write_text("x", encoding="utf-8")
+        card = self._make_card(root, monkeypatch)
+        try:
+            # 无统一滚动条 QSS、无 qfw 平滑滚动委托；保留逐像素滚动供吸顶用
+            assert card._scrollbar_qss == ""
+            assert card._tree_view.verticalScrollMode() == QAbstractItemView.ScrollPerPixel
         finally:
             card._cleanup_worker()
             card.deleteLater()
