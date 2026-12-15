@@ -30,8 +30,7 @@ _TIMER_SCHEMA = {
     "function": {
         "name": "timer",
         "description": (
-            "定时或事件触发当前会话新一轮对话。仅存内存，重启或切会话失效。定时三选一：delay_seconds、fire_at、inter"
-            "val_minutes。事件用 trigger=event 和 event，可指定 watch。"
+            "定时或事件触发当前会话新一轮对话。仅存内存，重启或切会话失效。定时三选一：delay_seconds/fire_at/interval_minutes；事件用 trigger=event + event，可定 watch。"
         ),
         "parameters": {
             "type": "object",

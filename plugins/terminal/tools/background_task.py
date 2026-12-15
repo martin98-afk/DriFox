@@ -49,9 +49,9 @@ _BACKGROUND_TASK_SCHEMA = {
     "function": {
         "name": "background_task",
         "description": (
-            "后台任务管理(action)。start=后台启动命令，不阻塞对话(持续服务如开发服务器)；"
-            "stop=终止(杀进程树)；logs=取日志(默认最近 100 行，常用于找启动日志里的端口)；list=列任务与状态。"
-            "每项任务使用一个独立终端，可点击调用预览打开。重启后记录失效。命令类优先用它，不要用 bash 加 & 或 start。"
+            "后台任务管理。start=后台启动命令，不阻塞对话(开发服务器等)；stop=终止(杀进程树)；"
+            "logs=取日志(默认最近 100 行，常用于找端口)；list=列任务与状态。"
+            "每项独立终端，可点击预览。重启后记录失效。命令类优先用它，别用 bash 加 & 或 start。"
         ),
         "parameters": {
             "type": "object",

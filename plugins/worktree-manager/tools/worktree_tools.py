@@ -611,8 +611,8 @@ _WORKTREE_MANAGE_SCHEMA = {
     "function": {
         "name": "manage_worktree",
         "description": (
-            "管理 Git 工作树。list 含状态和冲突预判。create 新建或挂载已有分支并切换；switch 异步切换。remove "
-            "禁删主树或当前树。merge 合入主仓库当前分支，两侧先查未提交改动；冲突保留现场，解决后提交。"
+            "管理 Git 工作树。list=状态+冲突预判；create=新建或挂载已有分支并切换；switch=异步切换；"
+            "remove=禁删主树/当前树；merge=合入主仓库当前分支，两侧先查未提交改动，冲突留现场，解决后提交。"
         ),
         "parameters": {
             "type": "object",

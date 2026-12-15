@@ -23,18 +23,13 @@ _SCHEMA = {
     "function": {
         "name": "programmatic",
         "description": (
-            "选择规则：单步直调；2+ 个只读操作、先搜再读、跨文件汇总或连续翻页时，一次用本工具编排。"
-            "脚本可串联 glob/grep → read、outline → symbols，或循环 next_offset/next_startline。"
-            "只返回最后一次 emit(value)，最多 128 个子调用；失败结果含 ok=false，继续前先判空。"
-            "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000 覆盖默认预算。"
-            "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 按关键词搜工具。"
-            "tools.call(name,args) 返回 {ok,error,data,text?}，tools.require(name,args) 或 tools.xxx(args) 失败抛错，可 try/catch。"
-            "权限拒绝、取消和超限强制停止；Hook 拦截可跳过。"
-            "只读并发用 Promise.all + tools.defer；写入和有顺序依赖的调用串行。已知工具直接调用，未知时再查询 names/schema/search。"
-            "权限拒绝、取消和超限会终止脚本，禁止递归和 Node。"
-            "tools.glob({pattern,path?,offset?,limit?,include_hidden?,max_entries?})、tools.list({path?,offset?,limit?}) 返回 {items,next_offset}；"
-            "tools.read({path,mode?,symbols?,startline?,endline?}) 返回 {text,next_startline,ref?}，range 默认 500 行；"
-            "tools.grep({pattern,path?,include?,files_only?,max_matches?,max_files?}) 返回 {text}，大目录请同时限定 path/include/max_files。"
+            "选择规则：单步直调；2+ 只读操作、先搜再读、跨文件汇总或连续翻页时，一次编排。"
+            "只返回最后一次 emit(value)，最多 128 个子调用；失败含 ok=false，继续前先判空。"
+            "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000。"
+            "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
+            "tools.call(name,args) 返回 {ok,error,data,text?}，tools.require/tools.xxx 失败抛错，可 try/catch。"
+            "只读并发用 Promise.all + tools.defer；写入和有序调用串行。子工具参数见各自 schema。"
+            "权限拒绝、取消、超限强制停止；Hook 拦截可跳过；禁止递归和 Node。"
             "例：const xs=tools.glob({pattern:'**/*.py',limit:20}).items; const rs=await Promise.all(xs.map(path=>tools.defer('read',{path}))); emit(rs);"
         ),
         "parameters": {

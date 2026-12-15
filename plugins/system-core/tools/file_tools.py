@@ -388,9 +388,9 @@ _READ_SCHEMA = {
     "function": {
         "name": "read",
         "description": (
-            "读取文件并返回 [ref] 供 edit 使用；edit 可省略 ref，自动沿用此文件最近的读取或编辑快照。"
-            "单文件多处代码先用 outline，再在同一轮用 symbols 数组一次读取多个函数/类（仅 .py，嵌套写 A.b），避免连续分页。"
-            "range 读取连续行，默认 500 行，用 startline/endline 翻页；三种模式读过的区间都可用同一 ref 直接编辑。"
+            "读文件，返回 [ref] 供 edit 使用；edit 省略 ref 自动沿用最近快照。"
+            "多处代码先 outline 再 symbols 一次读多个函数/类（仅 .py，嵌套写 A.b），免分页。"
+            "range 读连续行，默认 500 行，用 startline/endline 翻页；三种模式的区间同一 ref 可编辑。"
         ),
         "parameters": {
             "type": "object",
@@ -715,8 +715,8 @@ _EDIT_SCHEMA = {
     "function": {
         "name": "edit",
         "description": (
-            "连续编辑无需重读。省略 ref 自动合并本会话该文件当前版本的已读范围。"
-            "局部改动用 oldString+newString，块修改用 edits；冲突返回事务号。"
+            "连续编辑无需重读；省略 ref 自动合并本会话该文件已读范围。"
+            "局部改用 oldString+newString，块改用 edits；冲突返回事务号。"
         ),
         "parameters": {
             "type": "object",
@@ -802,8 +802,8 @@ _MULTI_EDIT_SCHEMA = {
     "function": {
         "name": "multi_edit",
         "description": (
-            "连续编辑无需重读。省略 ref 自动合并本会话该文件当前版本的已读范围。"
-            "短串和行操作均按原快照定位，不可重叠，全有或全无；单行只填 start_line+text。"
+            "连续编辑无需重读；省略 ref 自动合并本会话该文件已读范围。"
+            "短串和行操作按原快照定位，不可重叠，全有或全无；单行只填 start_line+text。"
         ),
         "parameters": {
             "type": "object",
@@ -1017,7 +1017,7 @@ _GREP_SCHEMA = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "正则搜索，命中行返回可编辑 ref（长行只授权所示窗口）；files_only 不签发。大仓库请限定 path。",
+        "description": "正则搜索，命中行返回可编辑 ref（长行只授权所示窗口）；files_only 不签发。大仓库限定 path。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1314,7 +1314,7 @@ _GLOB_SCHEMA = {
     "type": "function",
     "function": {
         "name": "glob",
-        "description": "通配符递归查文件名，支持 ** * ?。如 '*.py'、'src/**/*.ts'。只匹配路径；按内容找用 grep。",
+        "description": "通配符递归查文件名，支持 ** * ?。只匹配路径；按内容找用 grep。",
         "parameters": {
             "type": "object",
             "properties": {

@@ -749,8 +749,7 @@ _READ_SCHEMA = {
     "function": {
         "name": "memory_read",
         "description": (
-            "上下文缺少旧决策、项目约定或历史工作时先查。默认概览；global/project 读长期记忆，daily "
-            "查日志。写或整理全局记忆前先读 sections。"
+            "缺旧决策、项目约定或历史工作时查。默认概览；global/project 读长期记忆，daily 查日志。写或整理全局记忆前先读 sections。"
         ),
         "parameters": {
             "type": "object",
@@ -759,11 +758,11 @@ _READ_SCHEMA = {
                 "id": {"type": "string", "description": "global 条目全文"},
                 "date": {
                     "type": "string",
-                    "description": "daily 日期 YYYY-MM-DD，与日期范围互斥；缺省列近期索引",
+                    "description": "daily 日期 YYYY-MM-DD，与日期范围互斥；缺省列近期",
                 },
                 "page": {
                     "type": "integer",
-                    "description": "单日日志页码，默认 1，每页 20 条",
+                    "description": "单日页码，默认 1，每页 20 条",
                 },
                 "level": {
                     "type": "string",
@@ -779,7 +778,7 @@ _READ_SCHEMA = {
                 },
                 "search": {
                     "type": "string",
-                    "description": "忽略大小写正则，无效则按子串",
+                    "description": "忽略大小写正则，无效按子串",
                 },
                 "summary_only": {
                     "type": "boolean",
@@ -799,9 +798,7 @@ _WRITE_SCHEMA = {
     "function": {
         "name": "memory_write",
         "description": (
-            "写长期记忆，每行一条结论，不记过程。daily "
-            "仅追加跨会话有用的定案、坑与修法、基线或明确要求，同任务只记最终结果一次；遇蒸馏提示先整理打标。project 仅记 "
-            "AGENTS.md 未覆盖的项目经验。global 仅存用户明确的跨项目规则或通用经验，禁存密钥；超限先清旧条目。"
+            "写长期记忆，每行一条结论，不记过程。daily=追加跨会话有用的定案、坑与修法、基线或明确要求，同任务只记最终结果一次；遇蒸馏提示先整理打标。project=仅记 AGENTS.md 未覆盖的项目经验。global=仅存用户明确的跨项目规则或通用经验，禁存密钥；超限先清旧条目。"
         ),
         "parameters": {
             "type": "object",
@@ -812,7 +809,7 @@ _WRITE_SCHEMA = {
                 },
                 "content": {
                     "type": "string",
-                    "description": "daily ≤400 字；其余为单条或 replace 全文，global 全文按 ## 分区",
+                    "description": "daily ≤400 字；其余单条或 replace 全文，global 按 ## 分区",
                 },
                 "mode": {
                     "type": "string",
@@ -827,7 +824,7 @@ _WRITE_SCHEMA = {
                 },
                 "section": {
                     "type": "string",
-                    "description": "global 追加或按序号删除必填，照抄分区名",
+                    "description": "global 追加/按序号删必填，照抄分区名",
                 },
                 "dry_run": {
                     "type": "boolean",
@@ -835,7 +832,7 @@ _WRITE_SCHEMA = {
                 },
                 "base": {
                     "type": "string",
-                    "description": "project/global 替换必传上次读取的 base",
+                    "description": "project/global 替换必传上次的 base",
                 },
                 "consolidate": {
                     "type": "boolean",
@@ -851,7 +848,7 @@ _WRITE_SCHEMA = {
                 },
                 "mark_distilled": {
                     "type": "boolean",
-                    "description": "daily 标记指定日期已蒸馏，保留原文，可省 content",
+                    "description": "daily 标记该日已蒸馏，保留原文，可省 content",
                 },
                 "id": {
                     "type": "string",
@@ -868,12 +865,12 @@ _WRITE_SCHEMA = {
                 },
                 "confirm": {
                     "type": "boolean",
-                    "description": "一次删除超 30% 活跃条目须为 true",
+                    "description": "一次删超 30% 活跃条目须 true",
                 },
                 "plan": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "global 批量 update/delete/move/pin；各带 id，分别附 content/无/section/pinned",
+                    "description": "global 批量 update/delete/move/pin；各带 id 及 content/无/section/pinned",
                 },
             },
             "required": ["scope"],

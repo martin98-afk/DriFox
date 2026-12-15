@@ -1040,9 +1040,8 @@ _TEAM_MANAGE_SCHEMA = {
     "function": {
         "name": "team_manage",
         "description": (
-            "管理团队。list 跨窗口只读，返回 agent_name@window_id。create "
-            "为队长和成员新开窗口，不切标签。add 异步开窗，待 list 确认登记再派单。remove 同名全移除，不能移自己。leave"
-            " 时队长自动移交。"
+            "管理团队。list=跨窗口只读，返 agent_name@window_id。create=为队长和成员新开窗口，不切标签。"
+            "add=异步开窗，待 list 确认再派单。remove=同名全移除，不能移自己。leave=队长自动移交。"
         ),
         "parameters": {
             "type": "object",
@@ -1161,7 +1160,7 @@ def register(registry):
             "type": "function",
             "function": {
                 "name": "team_task",
-                "description": "维护全队共享任务清单。创建或改派给他人会自动通知。空闲成员用 claim 认领；用 update 报进度。改派会通知原负责人并记录 assignment_history。完成回执 outcome=completed 表示本次完成；already_completed 表示此前已完成，按 completed_by 和 completed_at 汇报。completed 锁定任务，delete 按编号清理。",
+                "description": "维护全队共享任务清单。创建或改派自动通知。claim=认领，update=报进度；改派通知原负责人并记 assignment_history。outcome=completed 表本次完成；already_completed 表此前已完成，按 completed_by/completed_at 汇报。completed 锁定任务，delete 按编号清理。",
                 "parameters": {
                     "type": "object",
                     "required": ["action"],

@@ -47,20 +47,20 @@ _PROPERTIES = {
     "action": {
         "type": "string",
         "enum": list(_ACTIONS),
-        "description": "通常先 list_windows，再用返回的 pid 和 window_id 调 get_state。",
+        "description": "通常先 list_windows，再用其 pid 和 window_id 调 get_state。",
     },
-    "tool_name": {"type": "string", "description": "action='call' 时的 CUA Driver 工具名，可获取完整原始结果。"},
-    "arguments": {"type": "object", "description": "可选的原生参数对象，与下方同名参数合并。"},
+    "tool_name": {"type": "string", "description": "action='call' 的 CUA Driver 工具名，拿完整原始结果。"},
+    "arguments": {"type": "object", "description": "可选原生参数对象，与下方同名参数合并。"},
     "app": {"type": "string", "description": "应用名、bundle id 或窗口标题片段。"},
     "bundle_id": {"type": "string", "description": "launch_app 的精确应用 bundle id。"},
     "name": {"type": "string", "description": "应用名或绝对 .app 路径。"},
     "pid": {"type": "integer", "description": "目标进程 ID。get_state 需要 pid 和 window_id。"},
     "window_id": {"type": "integer", "description": "list_windows 返回的目标窗口 ID。"},
     "window": {"type": "string", "description": "目标窗口标题片段。"},
-    "on_screen_only": {"type": "boolean", "description": "list_windows 仅返回当前屏幕空间中的窗口。"},
+    "on_screen_only": {"type": "boolean", "description": "list_windows 仅返当前屏幕内窗口。"},
     "element_token": {"type": "string", "description": "get_state 元素树中的完整 element_token。"},
-    "x": {"type": "number", "description": "截图坐标系中的 X。按元素操作优先使用 element_token。"},
-    "y": {"type": "number", "description": "截图坐标系中的 Y。按元素操作优先使用 element_token。"},
+    "x": {"type": "number", "description": "截图坐标 X；优先用 element_token。"},
+    "y": {"type": "number", "description": "截图坐标 Y；优先用 element_token。"},
     "from_x": {"type": "number", "description": "drag 起点 X。"},
     "from_y": {"type": "number", "description": "drag 起点 Y。"},
     "to_x": {"type": "number", "description": "drag 终点 X。"},
@@ -72,23 +72,23 @@ _PROPERTIES = {
     "amount": {"type": "integer", "description": "滚轮刻度或键盘重复次数。"},
     "by": {"type": "string", "enum": ["line", "page"], "description": "scroll 的步进方式。"},
     "query": {"type": "string", "description": "筛选窗口元素树的关键词。"},
-    "since": {"type": "string", "description": "重读时传上次 snapshot_id 或 latest 获取变化。"},
+    "since": {"type": "string", "description": "重读传上次 snapshot_id 或 latest。"},
     "include_screenshot": {"type": "boolean", "description": "窗口读取是否返回截图，默认 true。"},
-    "include_accessibility_tree": {"type": "boolean", "description": "窗口读取是否返回辅助功能元素树，默认 true。"},
+    "include_accessibility_tree": {"type": "boolean", "description": "是否返回元素树，默认 true。"},
     "max_elements": {"type": "integer", "minimum": 1, "description": "元素树最大节点数。"},
     "max_depth": {"type": "integer", "minimum": 1, "description": "元素树最大深度。"},
     "tree_format": {"type": "string", "enum": ["markdown", "elements", "both"], "description": "元素树呈现格式。"},
     "capture_id": {"type": "string", "description": "截图返回的 capture_id，用于精确坐标映射。"},
-    "ui_tree_revision": {"type": "integer", "description": "读取界面后返回的 ui_tree_revision，用于避免过期元素操作。"},
+    "ui_tree_revision": {"type": "integer", "description": "上次读界面的 ui_tree_revision，防过期元素。"},
     "delivery_mode": {
         "type": "string",
         "enum": ["background", "foreground"],
-        "description": "默认后台操作；控件不响应后台操作时再试前台。",
+        "description": "默认后台；不响应再改前台。",
     },
     "post_action_wait": {
         "type": "string",
         "enum": ["default", "none"],
-        "description": "动作后等待窗口变化；只能传 default 或 none。",
+        "description": "动作后等待，只能 default/none。",
     },
     "scope": {"type": "string", "enum": ["window", "desktop"], "description": "坐标操作目标范围。"},
     "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "click 或 drag 的鼠标键。"},
@@ -101,15 +101,15 @@ _PROPERTIES = {
         "items": {"type": "object"},
         "description": "run_steps 顺序执行的动作，每项含 tool 和 args。",
     },
-    "observe": {"type": "object", "description": "run_steps 结束后的读取参数，可用 include_screenshot:true 返回截图。"},
+    "observe": {"type": "object", "description": "run_steps 后的读取参数，如 include_screenshot:true。"},
     "delay_ms": {"type": "integer", "description": "run_steps 动作间隔，毫秒。"},
     "foreground_fallback": {"type": "boolean", "description": "后台动作失败时允许前台重试。"},
     "expect": {"type": "array", "items": {"type": "object"}, "description": "verify_state 的结构化断言。"},
-    "stable_samples": {"type": "integer", "description": "校验需要连续满足的采样次数。"},
+    "stable_samples": {"type": "integer", "description": "校验连续满足采样次数。"},
     "timeout_ms": {"type": "integer", "description": "有界等待的超时毫秒数。"},
     "script": {
         "type": "string",
-        "description": "run_script 的异步 JavaScript 函数体，使用 await cua.* 并 return 结果。",
+        "description": "run_script 异步 JS 函数体，用 await cua.* 并 return。",
     },
     "max_calls": {"type": "integer", "description": "run_script 最大驱动调用数。"},
     "topic": {"type": "string", "description": "get_guide 的主题，如 overview、workflow、actions。"},
@@ -127,19 +127,16 @@ _SCHEMA = {
     "function": {
         "name": "computer_use",
         "description": (
-            "控制当前电脑上的应用。每次调用都可直接使用下方对应参数，不必先调用 discover。"
-            "已知应用时直接 list_windows(app=应用名)，再用 get_state(pid,window_id) 读取目标。"
-            "窗口异常小或尺寸校验失败时，在允许前置时先 bring_to_front 后重读，不要反复缩放或用 shell 排查。"
-            "查找文字优先 query + include_screenshot=false，重读可用 since='latest'，无需重复列窗口。"
-            "根据最新元素树中的完整 element_token 操作，或在缺少可访问元素时使用窗口截图坐标。"
-            "截图缩放时使用返回的 capture_id 保证坐标映射正确。"
-            "连续确定动作优先一次 run_steps(steps=[{tool,args},...], observe={...})，同批不会被其他会话穿插。"
-            "有条件分支或循环时用 run_script。确认目标后再输入，多个标签共享桌面。"
-            "关键操作后读取变化或 verify。对 Electron/Chromium 等不响应后台输入的界面，"
-            "可在返回明确拒绝后改用 delivery_mode='foreground'。"
-            "discover 仅返回精简用法，get_guide 可按需读取驱动说明。"
-            "action='call' 保留用于调用 CUA Driver 清单中的高级工具。"
-            "kill_app 会强制结束进程并丢失未保存内容，请先在应用内选择退出。"
+            "控制当前电脑上的应用。下方参数可直接用，无需先 discover。"
+            "已知应用直接 list_windows(app=名)，再 get_state(pid,window_id) 读目标。"
+            "窗口异常小或尺寸校验失败：先 bring_to_front 后重读，别反复缩放或用 shell 排查。"
+            "找文字用 query + include_screenshot=false；重读传 since='latest'，无需重新列窗口。"
+            "按最新元素树的完整 element_token 操作；无元素时用截图坐标，缩放后用 capture_id 保证映射。"
+            "连续确定动作一次 run_steps(steps=[{tool,args},...], observe={...})；有分支或循环用 run_script。"
+            "确认目标后再输入；多个标签共享桌面；关键操作后读变化或 verify。"
+            "Electron/Chromium 等不响应后台输入时，在返回明确拒绝后改 delivery_mode='foreground'。"
+            "discover 返回精简用法；get_guide 查驱动说明；action='call' 调 CUA Driver 高级工具。"
+            "kill_app 强制结束进程并丢失未保存内容，优先在应用内退出。"
         ),
         "parameters": {
             "type": "object",

@@ -774,9 +774,9 @@ _MARKETPLACE_SCHEMA = {
     "function": {
         "name": "marketplace",
         "description": (
-            "插件市场查询。action=search 按关键词（名/描述/分类/标签）搜市场，返回版本、安装状态、可更新标记；"
-            "action=installed 列已安装插件（名、版本、启停状态、市场新版本）；"
-            "action=detail 看单个插件的完整描述、组件、依赖、兼容性、本地目录。安装/卸载/更新/启停用 marketplace_manage。"
+            "插件市场查询。search=按关键词(名/描述/分类/标签)搜市场，返版本、安装状态、可更新标记；"
+            "installed=列已装插件(名/版本/启停/市场新版本)；detail=插件完整描述、组件、依赖、兼容性、本地目录。"
+            "安装/卸载/更新/启停用 marketplace_manage。"
         ),
         "parameters": {
             "type": "object",
@@ -809,10 +809,9 @@ _MANAGE_SCHEMA = {
     "function": {
         "name": "marketplace_manage",
         "description": (
-            "插件市场操作（会改本地插件）。action=install 从市场装插件到用户目录并自动装 dependencies.pip 依赖（5~60 秒，已装则直接返回状态）；"
-            "action=update 更新到市场最新版，先下载后替换，失败留旧版；"
-            "action=uninstall 卸载用户插件（删目录，plugin_data 保留；系统/内置插件只能禁用）；"
-            "action=set_enabled 启用/禁用（核心插件拒绝禁用）。破坏性操作，需用户确认。"
+            "插件市场操作(会改本地插件)。install=装到用户目录并装 dependencies.pip(5~60 秒，已装直接返状态)；"
+            "update=更新到市场最新版，失败留旧版；uninstall=删用户插件目录，plugin_data 保留，系统/内置插件只能禁用；"
+            "set_enabled=启停(核心插件拒绝禁用)。破坏性操作，需用户确认。"
         ),
         "parameters": {
             "type": "object",

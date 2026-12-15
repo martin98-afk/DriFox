@@ -294,9 +294,9 @@ _LSP_SCHEMA = {
     "function": {
         "name": "lsp",
         "description": (
-            "LSP 代码智能。diagnostics=文件诊断；documentSymbols=符号列表；goToDefinition=跳定义；"
-            "findReferences=找引用；hover=光标处文档/类型；listServers=服务器状态。"
-            "diagnostics 在无 LSP 服务器时自动回退 pyright/mypy/flake8/tsc/eslint/shellcheck 命令行检查。"
+            "LSP 代码智能。diagnostics=诊断；documentSymbols=符号；goToDefinition=跳定义；"
+            "findReferences=引用；hover=文档/类型；listServers=服务器状态。"
+            "无 LSP 时 diagnostics 回退 pyright/mypy/flake8/tsc/eslint/shellcheck。"
             "line/column 从 1 起，diagnostics/listServers 不需要。"
         ),
         "parameters": {
