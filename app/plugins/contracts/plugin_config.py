@@ -156,6 +156,16 @@ class ToolActionSpec:
     dialog_height: int = 0
 
 
+class PluginConfigValues(dict[str, Any]):
+    """一次 plugin.config.read() 的结果。数字控件的值也可能是字符串。"""
+
+    def get_int(self, key: str, default: int) -> int:
+        try:
+            return int(self.get(key, default))
+        except TypeError, ValueError, OverflowError:
+            return default
+
+
 @dataclass(frozen=True)
 class PluginConfigSchema:
     """一个插件的完整配置声明"""

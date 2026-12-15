@@ -14,8 +14,8 @@ from app.plugins.contracts.context_policy import (
     prefix_digest,
     user_text,
 )
-from app.plugins.managers.plugin_config_store import PluginConfigStore
-from app.plugins.sdk import cfg_int, count_messages_tokens, estimate_tokens
+from app.plugins.contracts.plugin_config import PluginConfigValues
+from app.plugins.sdk import caps_for, count_messages_tokens, estimate_tokens, prune_skip_tools, tool_registry_api
 
 _PROMPT = (
     "用用户的语言为接手的助手写精简交接记录。按目标与最新约束、决策及依据、已完成及文件路径、"
@@ -112,20 +112,20 @@ def _segments(text: str, room: int, maximum: int) -> list[str]:
         if estimate_tokens(chunk) <= room or len(chunk) <= 1:
             break
         mid = len(chunk) // 2
-        result[largest:largest + 1] = [chunk[:mid], chunk[mid:]]
+        result[largest : largest + 1] = [chunk[:mid], chunk[mid:]]
     return [_clip(part, room) for part in result]
 
 
-def _summary_request(transcript: str, window: int, limit: int) -> SummaryRequest | None:
-    enabled = PluginConfigStore().get("system-context", "codex_model_summary")
-    if str(enabled).lower() in ("0", "false", "off") or not transcript or limit <= 0:
+def _summary_request(transcript: str, window: int, limit: int, config: PluginConfigValues) -> SummaryRequest | None:
+    enabled = config.get("codex_model_summary", False)
+    if str(enabled).lower() not in ("1", "true", "yes", "on") or not transcript or limit <= 0:
         return None
     system = {"role": "system", "content": _PROMPT}
     # 摘要请求不发送原会话的工具、系统提示或主请求的输出预留。
     room = window - limit - count_messages_tokens([system, {"role": "user", "content": ""}])
     if room <= 0:
         return None
-    maximum = min(8, max(1, cfg_int("codex_summary_parts", 3)))
+    maximum = min(8, max(1, config.get_int("codex_summary_parts", 3)))
     chunks = _segments(transcript, room, maximum)
     requests = []
     for chunk in chunks:
@@ -137,7 +137,7 @@ def _summary_request(transcript: str, window: int, limit: int) -> SummaryRequest
     return SummaryRequest(first.messages, first.max_tokens, tuple(requests[1:]))
 
 
-def _boundary(messages: list[dict], target: int, previous: int) -> tuple[int, list[int], list[int]]:
+def _boundary(messages: list[dict], target: int, previous: int, recent_tokens: int) -> tuple[int, list[int], list[int]]:
     """整轮回溯，不退回已摘要的前缀。超长回合只在 assistant 调用前切开。"""
     last = next((i for i in reversed(range(len(messages))) if _user(messages[i])), -1)
     start = max(0, last)
@@ -151,7 +151,7 @@ def _boundary(messages: list[dict], target: int, previous: int) -> tuple[int, li
                 tail = i
                 break
     else:
-        remaining = min(cfg_int("codex_recent_tokens", 24000), (target - current) // 2)
+        remaining = min(recent_tokens, (target - current) // 2)
         for i in reversed(range(previous, start)):
             if i >= tail or not _user(messages[i]):
                 continue
@@ -170,7 +170,6 @@ def _boundary(messages: list[dict], target: int, previous: int) -> tuple[int, li
 
 def _user_history(messages: list[dict], pinned: set[int], remaining: int) -> list[dict]:
     """从近到远选择用户原文，恢复时间顺序。历史图片只提取文字，摘要不重复进入用户预算。"""
-    remaining = min(remaining, max(0, cfg_int("codex_user_tokens", 20000)))
     kept = []
     for i in reversed(range(len(messages))):
         if remaining <= 0:
@@ -207,11 +206,20 @@ def _fit_tools(messages: list[dict], budget: int, reserve: int, start: int = 0) 
     used = count_messages_tokens(messages)
     if used <= budget:
         return messages, {}
-    sizes = {
-        i: estimate_tokens(m["content"])
-        for i, m in enumerate(messages[start:], start)
-        if m.get("role") == "tool" and isinstance(m.get("content"), str) and m["content"]
-    }
+    api = tool_registry_api("read", module_globals=globals())
+    exempt = api["is_no_prune"] if api else None
+    skip = prune_skip_tools()
+    sizes = {}
+    for i, message in enumerate(messages[start:], start):
+        name = message.get("name", "")
+        if (
+            message.get("role") == "tool"
+            and isinstance(message.get("content"), str)
+            and message["content"]
+            and name not in skip
+            and not (name and exempt and exempt(name))
+        ):
+            sizes[i] = estimate_tokens(message["content"])
     fixed = used - sum(sizes.values())
     if not sizes or fixed >= budget:
         return messages, {}
@@ -257,18 +265,26 @@ class CodexCompactTier:
         return bool(view.messages)
 
     def apply(self, view) -> TierOutcome:
+        read = caps_for("plugin.config.read", plugin="codex-context", surface="tool")
+        config = PluginConfigValues(read() if read else {})
         raw = view.messages
         old = view.compaction_cache
         # 只让会改变已保留内容的设置失效。调整触发线不应冲掉可复用的前缀。
-        policy = [2, cfg_int("codex_user_tokens", 20000), cfg_int("codex_summary_tokens", 2048),
-                  cfg_int("codex_recent_tokens", 24000)]
+        policy = [
+            2,
+            config.get_int("codex_user_tokens", 20000),
+            config.get_int("codex_summary_tokens", 2048),
+            config.get_int("codex_recent_tokens", 24000),
+            config.get_int("codex_compact_reserve_percent", 25),
+            config.get_int("codex_summary_parts", 3),
+        ]
         compatible = old.get("kind") == "codex" and old.get("policy") == policy
         valid = compatible and checkpoint_matches(raw, old)
         replay = _replay_clips(raw, old) if compatible else raw
         active = _replacement(replay, old) if valid else replay
         used = count_messages_tokens(active) if active is not raw else view.used_tokens
         target = view.target_tokens or view.budget
-        reserve = min(90, max(0, cfg_int("codex_compact_reserve_percent", 25)))
+        reserve = min(90, max(0, config.get_int("codex_compact_reserve_percent", 25)))
         keep = max(0, min(target - 1, target * (100 - reserve) // 100))
 
         # 大结果刚追加时，若先前的请求仍很短，只收缩最后的完整工具组。
@@ -282,40 +298,51 @@ class CodexCompactTier:
             messages = active
             result, caps = _fit_tools(active, view.budget, reserve, start)
         else:
-            outcome = self._compact(view, raw, policy, valid, active, used, target, keep)
+            outcome = self._compact(view, raw, policy, valid, active, used, target, keep, config)
             if outcome.checkpoint is old and used <= view.budget and (not old.get("clips") or replay is not raw):
                 return outcome
             messages = outcome.messages if outcome.applied and outcome.messages is not None else active
             result, caps = _fit_tools(messages, view.budget, reserve)
         if caps:
             # 输出中工具只来自未摘要的尾部，以原文索引保存限额，绝不把工具正文写进检查点。
-            offset = len(raw) - len(messages)
+            cutoff = int((outcome.checkpoint or {}).get("cutoff_index", 0))
+            projected_tail = len(messages) - (len(raw) - cutoff)
             checkpoint = dict(outcome.checkpoint or {})
             limits = dict(old["clips"]["limits"]) if replay is not raw else {}
-            limits.update({i + offset: cap for i, cap in caps.items()})
+            limits.update({i - projected_tail + cutoff: cap for i, cap in caps.items()})
             cutoff = max(limits) + 1
-            checkpoint.update(active=True, kind="codex", policy=policy, clips={
-                "limits": [[i, cap] for i, cap in sorted(limits.items()) if i >= checkpoint.get("cutoff_index",0)],
-                "cutoff_index": cutoff, "prefix_digest": prefix_digest(raw, cutoff),
-            })
-            return TierOutcome(result, note="工具组已收缩", checkpoint=checkpoint, summary_request=outcome.summary_request)
+            checkpoint.update(
+                active=True,
+                kind="codex",
+                policy=policy,
+                clips={
+                    "limits": [[i, cap] for i, cap in sorted(limits.items()) if i >= checkpoint.get("cutoff_index", 0)],
+                    "cutoff_index": cutoff,
+                    "prefix_digest": prefix_digest(raw, cutoff),
+                },
+            )
+            return TierOutcome(
+                result, note="工具组已收缩", checkpoint=checkpoint, summary_request=outcome.summary_request
+            )
         if replay is not raw and not valid and not outcome.checkpoint and not old.get("prefix_digest"):
             return TierOutcome(result, note="复用工具预算", checkpoint=old)
         if valid and replay is raw and old.get("clips") and outcome.checkpoint is old:
-            return TierOutcome(result, note=outcome.note, checkpoint={k:v for k,v in old.items() if k!="clips"})
+            return TierOutcome(result, note=outcome.note, checkpoint={k: v for k, v in old.items() if k != "clips"})
         return outcome
 
     @staticmethod
-    def _compact(view, raw, policy, valid, active, used, target, keep) -> TierOutcome:
+    def _compact(view, raw, policy, valid, active, used, target, keep, config) -> TierOutcome:
         old = view.compaction_cache
         measured = view.reported_tokens if view.reported_tokens is not None else used
         if measured < target and used < view.budget:
             if valid:
                 return TierOutcome(active, note="复用上次摘要", checkpoint=old)
-            return TierOutcome(list(active), note="原文已变更", checkpoint={}) if old.get("active") else TierOutcome.skip()
+            return (
+                TierOutcome(list(active), note="原文已变更", checkpoint={}) if old.get("active") else TierOutcome.skip()
+            )
 
         previous = old["cutoff_index"] if valid else 0
-        cutoff, pinned, task = _boundary(raw, keep, previous)
+        cutoff, pinned, task = _boundary(raw, keep, previous, config.get_int("codex_recent_tokens", 24000))
         protected = set(pinned + task)
         if cutoff <= previous and valid and used <= view.budget:
             return TierOutcome(active, note="复用上次摘要", checkpoint=old)
@@ -341,7 +368,7 @@ class CodexCompactTier:
         # 若当前输入自身就占用了预留区，优先保留它，再用剩余空间的一部分放摘要。
         available = max(0, (target if cost < target else view.budget) - cost - 1)
         space = max(keep - cost, available // 2)
-        limit = min(max(1, cfg_int("codex_summary_tokens", 2048)), space // 2)
+        limit = min(max(1, config.get_int("codex_summary_tokens", 2048)), space // 2)
         prefix = _PREFIX if view.summary_text else _LOCAL_PREFIX
         summary = {"role": "user", "content": prefix, "_compaction_summary": True}
         body_limit = limit - count_messages_tokens([summary])
@@ -349,14 +376,16 @@ class CodexCompactTier:
             body = _clip(view.summary_text, body_limit)
         elif body_limit > 0:
             # 分段摘录也覆盖历史中部，避免模型失败时只剩最早和最晚的内容。
-            parts = min(8, max(1, cfg_int("codex_summary_parts", 3)))
+            parts = min(8, max(1, config.get_int("codex_summary_parts", 3)))
             chunks = _segments(transcript, body_limit, parts)
             body = _clip("\n".join(_clip(chunk, body_limit // len(chunks)) for chunk in chunks), body_limit)
         else:
             body = ""
         summary["content"] += body
         summary_cost = count_messages_tokens([summary]) if body else 0
-        users = _user_history(raw[:cutoff], protected, space - summary_cost)
+        users = _user_history(
+            raw[:cutoff], protected, min(space - summary_cost, config.get_int("codex_user_tokens", 20000))
+        )
         kind = "模型摘要" if view.summary_text else "本地摘录"
         if not body:
             kind = "保留当前输入"
@@ -388,8 +417,8 @@ class CodexCompactTier:
         request = None
         if view.stage == STAGE_SEND and not view.summary_text and cutoff > previous and limit > 0:
             output = limit - count_messages_tokens([{"role": "user", "content": _PREFIX}])
-            window = view.hard_limit * min(100, max(1, cfg_int("codex_effective_percent", 95))) // 100
-            request = _summary_request(transcript, window, output)
+            window = view.hard_limit * min(100, max(1, config.get_int("codex_effective_percent", 95))) // 100
+            request = _summary_request(transcript, window, output, config)
         return TierOutcome(result, note=state["note"], checkpoint=checkpoint, summary_request=request)
 
 

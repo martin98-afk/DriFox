@@ -197,3 +197,34 @@ def test_cancelled_task_not_recorded_as_failure(monkeypatch):
     assert recorded == [], "取消不是失败，不得写失败记录"
     assert "demo" not in ctl._active_tasks, "取消完成后任务应退出活跃表"
     assert ctl._task_for("demo") is None, "取消完成后不应再 busy"
+
+
+def test_cancel_task_refused_after_seal():
+    """封盘后（落位/装依赖）取消不得生效，也不能把 UI 切成「取消中…」"""
+    from ui.cancel import CancelToken
+
+    ctl = _new_ctl()
+    toasts = []
+    ctl.toast.connect(lambda payload: toasts.append(payload))
+
+    token = CancelToken()
+    token.seal()
+    task = {
+        "kind": "install",
+        "name": "demo",
+        "meta": _meta("demo"),
+        "token": token,
+        "busy_text": "安装依赖",
+        "cancellable": True,
+    }
+    ctl._active_tasks["demo"] = task
+    ctl._task_active = True
+
+    ok = ctl._cancel_task("demo")
+    _pump(0.02)
+
+    assert ok is False, "封盘后取消应返回 False"
+    assert task["busy_text"] == "安装依赖", f"不得切「取消中…」，实际 {task['busy_text']!r}"
+    assert token.cancelled is False, "封盘后 token 不得被置取消"
+    assert toasts and "无法取消" in toasts[-1]["text"], f"应提示无法取消，实际 {toasts!r}"
+

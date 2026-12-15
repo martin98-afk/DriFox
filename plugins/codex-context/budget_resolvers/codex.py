@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from app.plugins.contracts.context_policy import BudgetResult
-from app.plugins.sdk import cfg_int, count_messages_tokens, resolve_context_limit, resolve_max_output_tokens
+from app.plugins.contracts.plugin_config import PluginConfigValues
+from app.plugins.sdk import caps_for, count_messages_tokens, resolve_context_limit, resolve_max_output_tokens
 
 
 class CodexBudgetResolver:
@@ -17,24 +18,29 @@ class CodexBudgetResolver:
 
     def snapshot_key(self) -> tuple:
         """配置变更后，未追加消息也要重新投影 UI 用量。"""
+        read = caps_for("plugin.config.read", plugin="codex-context", surface="tool")
+        config = PluginConfigValues(read() if read else {})
         return (
             self.id,
-            cfg_int("codex_effective_percent", 95),
-            cfg_int("codex_auto_compact_limit", 0),
-            cfg_int("codex_compact_reserve_percent", 25),
-            cfg_int("codex_recent_tokens", 24000),
-            cfg_int("codex_user_tokens", 20000),
-            cfg_int("codex_summary_tokens", 2048),
+            config.get_int("codex_effective_percent", 95),
+            config.get_int("codex_auto_compact_limit", 0),
+            config.get_int("codex_compact_reserve_percent", 25),
+            config.get_int("codex_recent_tokens", 24000),
+            config.get_int("codex_user_tokens", 20000),
+            config.get_int("codex_summary_tokens", 2048),
+            config.get_int("codex_summary_parts", 3),
         )
 
     def resolve(self, llm_config: dict[str, Any], system_content: str = "") -> BudgetResult:
+        read = caps_for("plugin.config.read", plugin="codex-context", surface="tool")
+        config = PluginConfigValues(read() if read else {})
         window = resolve_context_limit(llm_config)
-        percent = min(100, max(1, cfg_int("codex_effective_percent", 95)))
+        percent = min(100, max(1, config.get_int("codex_effective_percent", 95)))
         effective = max(1, window * percent // 100)
         # 服务商显式声明了本次输出长度时，不能超订模型总窗口。
         if any(llm_config.get(k) for k in ("最大输出", "最大新Token", "max_tokens", "max_output_tokens")):
             effective = min(effective, max(1, window - resolve_max_output_tokens(llm_config)))
-        limit = cfg_int("codex_auto_compact_limit", 0)
+        limit = config.get_int("codex_auto_compact_limit", 0)
         maximum = max(1, window * 9 // 10)
         trigger = min(effective, maximum, limit if limit > 0 else maximum)
         overhead = count_messages_tokens([{"role": "system", "content": system_content}]) if system_content else 0

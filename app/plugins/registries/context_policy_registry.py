@@ -25,7 +25,7 @@ class ContextPolicyRegistry:
     def __init__(self) -> None:
         self._tiers: Dict[str, Tuple[ContextTier, str]] = {}  # id -> (tier, source)
         self._resolvers: Dict[str, Tuple[ContextBudgetResolver, str]] = {}
-        # 显式 set_active_resolver 优先。未指定时跟随插件设置，避免热重载改变选择。
+        # 显式指定优先。默认按当前已注册的预算和处理层自动组合。
         self._active_resolver: str = ""
         self._lock = threading.Lock()
 
@@ -91,20 +91,23 @@ class ContextPolicyRegistry:
             tiers = self._tiers.copy()
             resolvers = self._resolvers.copy()
             selected = self._active_resolver
-        # 配置读取可能触发文件 I/O，不能在注册锁内调用。
-        if not selected and any(getattr(r, "request_projection", False) for r, _ in resolvers.values()):
-            from app.core.context.config import cfg
-
-            selected = str(cfg("context_pipeline", "builtin"))
-        item = resolvers.get(selected or "builtin")
-        if item is not None and not all(key in tiers for key in getattr(item[0], "required_tiers", ())):
-            item = None
-        if item is None:
-            # 选择项未加载/停用时，绝不能意外启用另一条有损流水线。
-            item = resolvers.get("builtin") or next(
-                (entry for entry in resolvers.values() if not getattr(entry[0], "request_projection", False)), None
-            )
-        return (item[0] if item else None), tiers
+        # 预算只计算一次。按同一份注册快照核对必需层，加载顺序不影响选择。
+        available = {
+            key: resolver
+            for key, (resolver, _) in resolvers.items()
+            if all(tier_id in tiers for tier_id in getattr(resolver, "required_tiers", ()))
+        }
+        if selected in available:
+            return available[selected], tiers
+        if not selected:
+            projections = [r for r in available.values() if getattr(r, "request_projection", False)]
+            if len(projections) == 1:
+                return projections[0], tiers
+        # 缺组件或多个投影策略冲突时，避免按加载顺序意外启动有损压缩。
+        fallback = available.get("builtin")
+        if fallback is None:
+            fallback = next((r for r in available.values() if not getattr(r, "request_projection", False)), None)
+        return fallback, tiers
 
     def get_budget_resolver(self) -> Optional[ContextBudgetResolver]:
         return self._snapshot()[0]

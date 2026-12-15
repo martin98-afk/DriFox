@@ -1,13 +1,27 @@
 {
   "name": "codex-context",
   "display_name": {"zh": "Codex 上下文流水线", "en": "Codex Context"},
-  "description": "在「上下文瘦身」的流水线选项中启用。按模型窗口管理工具输出和对话历史，达到压缩线后在原会话生成摘要，保留最近的用户请求与工具调用。停用后回退到内置策略。",
+  "description": "启用后自动接管窗口预算和工具输出裁剪，沿用已启用的工具规范化和落盘处理。达到压缩线时保留近期请求和工具调用，默认调用当前模型生成摘要，可能产生额外费用。停用后回退到内置策略。",
   "version": "1.0.0",
   "author": {"name": "DriFoxx Team"},
   "license": "GPL-3.0-or-later",
   "type": "user",
   "api_version": 2,
   "components": {"context_tiers": true, "budget_resolvers": true},
-  "capabilities": ["tool.read"],
+  "capabilities": ["tool.read", "plugin.config.read"],
+  "config_schema": {
+    "title": "Codex 上下文管理",
+    "fields": [
+      {"key": "codex_effective_percent", "label": "有效窗口（%）", "type": "number", "default": "95", "min": 1, "max": 100, "description": "为输出和协议开销预留空间。"},
+      {"key": "codex_auto_compact_limit", "label": "自动压缩线（Token）", "type": "number", "default": "0", "min": 0, "max": 10000000, "description": "0 表示原始窗口的 90%。"},
+      {"key": "codex_compact_reserve_percent", "label": "压缩后为续轮留空（%）", "type": "number", "default": "25", "min": 0, "max": 90, "description": "给摘要和后续追问预留空间。"},
+      {"key": "codex_tool_tokens", "label": "单条工具结果（估算 Token）", "type": "number", "default": "10000", "min": 1, "max": 1000000, "description": "按 UTF-8 字节估算工具结果预算。"},
+      {"key": "codex_recent_tokens", "label": "保留近期完整回合（Token）", "type": "number", "default": "24000", "min": 0, "max": 1000000, "description": "从近到远保留完整回合。"},
+      {"key": "codex_summary_parts", "label": "单次压缩最多摘要请求数", "type": "number", "default": "3", "min": 1, "max": 8, "description": "历史过长时按顺序分段摘要。"},
+      {"key": "codex_user_tokens", "label": "保留历史用户原文（Token）", "type": "number", "default": "20000", "min": 0, "max": 1000000, "description": "从近到远保留用户输入。"},
+      {"key": "codex_summary_tokens", "label": "摘要上限（Token）", "type": "number", "default": "2048", "min": 64, "max": 64000, "description": "按剩余窗口自动缩小摘要长度。"},
+      {"key": "codex_model_summary", "label": "使用当前模型生成摘要", "type": "bool", "default": true, "description": "关闭后使用本地摘录，不额外调用模型。"}
+    ]
+  },
   "icon": {"light": "icon.svg", "dark": "icon_dark.svg"}
 }

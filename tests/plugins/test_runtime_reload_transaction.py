@@ -92,7 +92,13 @@ def test_selected_copy_install_uninstall_and_restart(isolated_policies, plugin_r
 
 
 def test_context_component_manifest_and_removal(plugin_reload_host, monkeypatch):
+    from app.plugins.managers.plugin_config_store import PluginConfigStore
+    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+
     pm, svc = plugin_reload_host
+    monkeypatch.setattr(PluginConfigStore, "_path", lambda self, key: pm._app_data_dir / key / "config.json")
+    schemas = PluginConfigRegistry()
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: schemas))
     name = "system-context"
     plugin = pm._SYSTEM_PLUGIN_DIR / name
     shutil.copytree(Path(__file__).resolve().parents[2] / "plugins" / name, plugin)
@@ -109,8 +115,27 @@ def test_context_component_manifest_and_removal(plugin_reload_host, monkeypatch)
         result = svc._reload_single_plugin(name, change)
         assert result["context_tiers" if change == "__manifest__" else change] is True
         assert {tier.order for tier in registry.tiers().values()} == {12, 15, 18, 20}
-        assert [tier.order for tier in registry.resolve_chain("send")] == [12, 18, 20]
+        assert [tier.order for tier in registry.resolve_chain("ingest")] == [12, 15, 18, 20]
+        assert registry.resolve_chain("send") == registry.resolve_chain("ui") == []
         assert registry.get_budget_resolver().id == "builtin"
+    # 加载外部策略时保留内置入库前置层，卸载后恢复整条内置链。
+    codex = pm._SYSTEM_PLUGIN_DIR / "codex-context"
+    shutil.copytree(Path(__file__).resolve().parents[2] / "plugins" / codex.name, codex)
+    for component in ("context_tiers", "budget_resolvers"):
+        for path in (codex / component).glob("*.py"):
+            key = f"drifox_rt_{component}_{codex.name}_{path.stem}"
+            monkeypatch.setitem(sys.modules, key, sys.modules.get(key))
+    svc._reload_single_plugin(codex.name, "__manifest__")
+    assert registry.projects_requests()
+    assert [tier.id for tier in registry.resolve_chain("ingest")] == [
+        "tool_normalize", "tool_offload", "codex_tool_output"
+    ]
+    assert [tier.id for tier in registry.resolve_chain("send")] == ["codex_compact", "codex_normalize"]
+    shutil.rmtree(codex)
+    svc._reload_single_plugin(codex.name, "__manifest__")
+    assert registry.get_budget_resolver().id == "builtin"
+    assert [tier.order for tier in registry.resolve_chain("ingest")] == [12, 15, 18, 20]
+    assert not registry.projects_requests()
     shutil.rmtree(plugin / "budget_resolvers")
     svc._reload_single_plugin(name, "__manifest__")
     assert len(registry.tiers()) == 4

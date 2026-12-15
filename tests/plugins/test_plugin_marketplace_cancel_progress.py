@@ -229,3 +229,87 @@ def test_download_tarball_cancel_raises_install_cancelled(tmp_path, monkeypatch)
             pass
         else:
             raise AssertionError("取消后 download_tarball 必须抛 InstallCancelled")
+
+
+def test_open_with_cancel_aborts_during_connect(monkeypatch):
+    """连接/握手阶段无 abort 回调：短超时轮询必须让取消在毫秒级生效"""
+    import time
+
+    from ui import archive_downloader as ad
+    from ui import cancel
+
+    monkeypatch.setattr(ad, "_OPEN_RETRY_TIMEOUT", 0.05)
+
+    class _TimeoutOpener:
+        def open(self, req, timeout=None):
+            time.sleep(min(timeout or 0.05, 0.05))
+            raise TimeoutError("handshake timed out")
+
+    token = cancel.CancelToken()
+    threading.Timer(0.02, token.cancel).start()
+    started = time.monotonic()
+    with cancel.bind(token, None):
+        try:
+            ad._open_with_cancel(_TimeoutOpener(), object(), 30.0)
+        except cancel.InstallCancelled:
+            pass
+        else:
+            raise AssertionError("连接阶段取消必须抛 InstallCancelled")
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"取消应在短超时周期内生效，实际耗时 {elapsed:.2f}s"
+
+
+def test_open_with_cancel_retries_timeout_then_succeeds(monkeypatch):
+    """短超时只用于轮询：超时后重试，拿到响应即返回"""
+    from ui import archive_downloader as ad
+    from ui import cancel
+
+    monkeypatch.setattr(ad, "_OPEN_RETRY_TIMEOUT", 0.05)
+    calls = []
+
+    class _FlakyOpener:
+        def open(self, req, timeout=None):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise TimeoutError("timed out")
+            return "resp"
+
+    token = cancel.CancelToken()
+    with cancel.bind(token, None):
+        resp = ad._open_with_cancel(_FlakyOpener(), object(), 30.0)
+    assert resp == "resp"
+    assert len(calls) == 2, f"首次超时后应重试，实际调用 {calls!r}"
+
+
+def test_kill_process_tree_kills_children():
+    """POSIX：取消必须杀整棵进程树，不能只杀 git 主进程"""
+    import subprocess
+    import time
+
+    from ui.installer import _kill_process_tree
+
+    if sys.platform == "win32":
+        return
+    proc = subprocess.Popen(
+        ["sh", "-c", "sleep 30 & echo $!; wait"],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    child_pid = int(proc.stdout.readline().strip())
+    _kill_process_tree(proc)
+    proc.wait(timeout=5)
+    deadline = time.time() + 3.0
+    alive = True
+    while time.time() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        except OSError:
+            alive = False
+            break
+        time.sleep(0.02)
+    assert not alive, f"子进程 {child_pid} 未被杀掉（只杀了主进程）"
+

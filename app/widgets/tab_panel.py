@@ -532,15 +532,6 @@ class _SidebarRow(QFrame):
         self._hovered = False
         self._tint_alpha = 0.0
         self._tint_anim = None
-        self._accent_style = False
-
-    def set_accent_style(self, on: bool):
-        """主操作行样式（新建对话）：accent 淡底 + 弱描边，与普通导航行区分。"""
-        on = bool(on)
-        if on == self._accent_style:
-            return
-        self._accent_style = on
-        self.update()
 
     def _set_tint_alpha(self, alpha):
         self._tint_alpha = alpha
@@ -575,16 +566,6 @@ class _SidebarRow(QFrame):
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = None
-        if self._accent_style:
-            painter = QPainter(self)
-            painter.setRenderHint(QPainter.Antialiasing)
-            fill = QColor(_ACCENT_TINT)
-            fill.setAlphaF(0.08)
-            stroke = QColor(_ACCENT_TINT)
-            stroke.setAlphaF(0.22)
-            painter.setBrush(fill)
-            painter.setPen(QPen(stroke, 1))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
         if self._tint_alpha > 0:
             if painter is None:
                 painter = QPainter(self)
@@ -2531,7 +2512,6 @@ class TabPanel(QWidget):
         self._new_chat_row = _SidebarRow(self._top_bar)
         self._new_chat_row.setObjectName("uiPluginRow")
         self._new_chat_row.setCursor(Qt.PointingHandCursor)
-        self._new_chat_row.set_accent_style(True)
         new_row_layout = QHBoxLayout(self._new_chat_row)
         new_row_layout.setContentsMargins(8, 0, 6, 0)
         new_row_layout.setSpacing(10)

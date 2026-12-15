@@ -69,7 +69,7 @@ function updateCard(entry, task) {
         entry.time.textContent = "退出码 " + (task.returncode == null ? "?" : task.returncode);
         entry.time.className = "time" + (task.failed ? " danger" : "");
     }
-        entry.time.textContent = "退出码 " + (task.returncode == null ? "?" : task.returncode);
+    const parts = [task.dir, "PID " + task.pid];
     if (task.status !== "running") parts.push(fmt(task.elapsed));
     entry.meta.textContent = parts.join(" · ");
     entry.meta.title = task.cwd;

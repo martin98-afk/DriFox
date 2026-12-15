@@ -7,7 +7,7 @@
   "display_name": {
       "zh": "上下文瘦身"
   },
-  "description": "发送请求前自动给上下文瘦身：超长的工具结果先落盘成文件（上下文留预览块，模型可读回全文），较长的截断头尾、省略中段；同一结果每轮投影一致，不破坏 prompt cache。预算解析按模型上下文容量计算历史消息可用 token，达标即停。各层可单独开关，阈值在下方细项的插件设置里调",
+  "description": "工具结果入库时先规范化，超长内容落盘并保留可回读的预览。默认使用内置预算和裁剪规则，启用扩展策略后自动组合各处理层。",
   "version": "2.4.0",
   "author": {
     "name": "DriFoxx Team"
@@ -22,94 +22,6 @@
   "config_schema": {
     "title": "上下文管理阈值",
     "fields": [
-      {
-        "key": "context_pipeline",
-        "label": "上下文流水线",
-        "type": "select",
-        "options": {"builtin": "内置 · 工具结果瘦身", "codex": "Codex · 会话内压缩"},
-        "default": "builtin",
-        "env": "DRIFOX_CONTEXT_PIPELINE",
-        "description": "Codex 需要启用 codex-context 插件。切换后下次请求生效，缺少插件时使用内置策略。"
-      },
-      {
-        "key": "codex_effective_percent",
-        "label": "Codex 有效窗口（%）",
-        "type": "number",
-        "default": "95",
-        "min": 1,
-        "max": 100,
-        "description": "为输出和协议开销预留空间。圆环按有效窗口显示用量。"
-      },
-      {
-        "key": "codex_auto_compact_limit",
-        "label": "Codex 自动压缩线（Token）",
-        "type": "number",
-        "default": "0",
-        "min": 0,
-        "max": 10000000,
-        "description": "0 表示原始窗口的 90%。可提前触发，最晚在有效窗口或 90% 上限中较小的一处压缩。"
-      },
-      {
-        "key": "codex_compact_reserve_percent",
-        "label": "Codex 压缩后为续轮留空（%）",
-        "type": "number",
-        "default": "25",
-        "min": 0,
-        "max": 90,
-        "description": "按扣除系统提示和工具定义后的压缩线留出空间，避免每次追问都重写摘要。当前输入和最近一组工具结果优先保留。"
-      },
-      {
-        "key": "codex_tool_tokens",
-        "label": "Codex 单条工具结果（估算 Token）",
-        "type": "number",
-        "default": "10000",
-        "min": 1,
-        "max": 1000000,
-        "description": "每 4 个 UTF-8 字节约计 1 Token，历史记录另留 20% 序列化余量。长结果仍优先落盘。"
-      },
-      {
-        "key": "codex_recent_tokens",
-        "label": "Codex 保留近期完整回合（Token）",
-        "type": "number",
-        "default": "24000",
-        "min": 0,
-        "max": 1000000,
-        "description": "在压缩目标内从近到远保留完整回合，给摘要和当前任务留出空间。0 表示只保护当前回合。"
-      },
-      {
-        "key": "codex_summary_parts",
-        "label": "Codex 单次压缩最多摘要请求数",
-        "type": "number",
-        "default": "3",
-        "min": 1,
-        "max": 8,
-        "description": "历史超出单次摘要输入容量时按顺序分段。每段独立计费，超过上限的部分按段摘录。"
-      },
-      {
-        "key": "codex_user_tokens",
-        "label": "Codex 保留的历史用户原文（Token）",
-        "type": "number",
-        "default": "20000",
-        "min": 0,
-        "max": 1000000,
-        "description": "从近到远保留用户输入。当前问题单独保留，不计入此上限。"
-      },
-      {
-        "key": "codex_summary_tokens",
-        "label": "Codex 摘要上限（Token）",
-        "type": "number",
-        "default": "2048",
-        "min": 64,
-        "max": 64000,
-        "description": "根据剩余窗口自动缩小。摘要只用于后续模型请求，原会话历史保持完整。"
-      },
-      {
-        "key": "codex_model_summary",
-        "label": "Codex 使用当前模型生成摘要",
-        "type": "bool",
-        "default": true,
-        "description": "通常增加一次不带工具的模型请求，过长时按分段上限计费。关闭或调用失败时使用本地摘录。"
-      },
       {
         "key": "tool_result_max_len",
         "label": "截断阈值（字符）",

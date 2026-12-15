@@ -931,8 +931,9 @@ function cardNode(p) {
     if (p.busy) {
         const busyNode = el('span', 'mk-sub', busyLabel(p));
         foot.appendChild(busyNode);
+        let cancelBtn = null;
         if (p.cancellable) {
-            const cancelBtn = kit.button('取消', {
+            cancelBtn = kit.button('取消', {
                 size: 'sm',
                 onClick: (e) => { stopProp(e); call('cancel', { name: p.name }); },
             });
@@ -950,6 +951,7 @@ function cardNode(p) {
 
         card._syncProgress = function (np) {
             if (busyNode) busyNode.textContent = busyLabel(np);
+            if (cancelBtn) cancelBtn.style.display = np && np.cancellable ? '' : 'none';
             if (progBar) {
                 if (np && np.progress != null) {
                     progBar.className = '';

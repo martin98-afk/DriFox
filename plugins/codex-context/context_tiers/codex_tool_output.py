@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
-from app.plugins.sdk import cfg_int, prune_skip_tools, tool_registry_api
+from app.plugins.contracts.plugin_config import PluginConfigValues
+from app.plugins.sdk import caps_for, prune_skip_tools, tool_registry_api
 
 
 def truncate_middle(text: str, tokens: int) -> str:
@@ -59,8 +60,10 @@ class CodexToolOutputTier:
         return any(needs_tool_projection(msg) for msg in view.messages)
 
     def apply(self, view) -> TierOutcome:
+        read = caps_for("plugin.config.read", plugin="codex-context", surface="tool")
+        config = PluginConfigValues(read() if read else {})
         # Codex 的 history.rs 为工具结果序列化预留额外 20%。
-        tokens = max(1, cfg_int("codex_tool_tokens", 10000)) * 6 // 5
+        tokens = max(1, config.get_int("codex_tool_tokens", 10000)) * 6 // 5
         skip = prune_skip_tools()
         api = tool_registry_api("read", module_globals=globals())
         exempt = api["is_no_prune"] if api else None

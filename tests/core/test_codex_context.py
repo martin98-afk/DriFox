@@ -1,7 +1,9 @@
 """Codex 请求投影、恢复与 Chat / Responses 前缀契约。"""
 
+import sys
 from copy import deepcopy
 from importlib import import_module
+from pathlib import Path
 
 import orjson
 import pytest
@@ -11,7 +13,6 @@ from app.core.context.request import RequestContext
 from app.core.infra.token_estimator import count_messages_tokens
 from app.plugins.contracts.message_serializer import SerializeContext
 from app.plugins.contracts.model_adapter import ProtocolFlags
-from app.plugins.managers.plugin_config_store import PluginConfigStore
 from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 
 CONFIG = {"context_limit": 8192, "模型名称": "gpt-4"}
@@ -20,15 +21,136 @@ SYSTEM = {"role": "system", "content": "rules"}
 
 @pytest.fixture(autouse=True)
 def settings(monkeypatch):
-    values = {}
-    monkeypatch.setattr(PluginConfigStore, "get", lambda self, plugin, key, *a, **kw: values.get(key))
+    values = {"codex_model_summary": True}
+
+    def caps_for(capability, *, plugin, surface):
+        assert capability == "plugin.config.read"
+        assert plugin == "codex-context"
+        assert surface == "tool"
+        return lambda: values.copy()
+
     registry = ContextPolicyRegistry()
-    for name in ["budget_resolvers.codex", "context_tiers.codex_compact", "context_tiers.codex_normalize",
-                 "context_tiers.codex_tool_output"]:
-        import_module(f"plugins.codex-context.{name}").register(registry)
-    assert registry.set_active_resolver("codex")
+    for name in [
+        "budget_resolvers.codex",
+        "context_tiers.codex_compact",
+        "context_tiers.codex_normalize",
+        "context_tiers.codex_tool_output",
+    ]:
+        module = import_module(f"plugins.codex-context.{name}")
+        if hasattr(module, "caps_for"):
+            monkeypatch.setattr(module, "caps_for", caps_for)
+        if hasattr(module, "tool_registry_api"):
+            monkeypatch.setattr(module, "tool_registry_api", lambda *a, **kw: None)
+        module.register(registry)
+    assert registry.projects_requests()
     monkeypatch.setattr(ContextPolicyRegistry, "get_instance", staticmethod(lambda: registry))
     return values
+
+
+def _isolated_codex_config(root, tmp_path, monkeypatch, sdk):
+    from app.plugins.capabilities.providers import tool_core
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.contracts.plugin_config import parse_config_schema
+    from app.plugins.managers.plugin_config_store import PluginConfigStore
+    from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+
+    manifest = orjson.loads((root / "codex-context/.drifox-plugin/plugin.json").read_bytes())
+    schema = parse_config_schema(manifest["name"], manifest["config_schema"])
+    assert schema and len(schema.fields) == 9
+    system = orjson.loads((root / "system-context/.drifox-plugin/plugin.json").read_bytes())
+    assert not any(
+        f["key"].startswith("codex_") or f["key"] == "context_pipeline" for f in system["config_schema"]["fields"]
+    )
+    schemas = PluginConfigRegistry()
+    schemas.register(schema)
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: schemas))
+    monkeypatch.setattr(PluginConfigStore, "_path", lambda self, name: tmp_path / name / "config.json")
+    store = PluginConfigStore()
+    assert store.set_values("codex-context", {"codex_effective_percent": "80", "codex_model_summary": False})
+    registry = CapabilityRegistry()
+    tool_core.register(registry)
+
+    def caps_for(capability, *, plugin, surface):
+        assert (plugin, surface, capability) == ("codex-context", "tool", "plugin.config.read")
+        pool = registry.build_pool(surface=surface, host=None, plugin=plugin, declared=set(manifest["capabilities"]))
+        return pool[capability]
+
+    monkeypatch.setattr(sdk, "caps_for", caps_for)
+    return store
+
+
+@pytest.mark.parametrize("first", ["context_tiers", "budget_resolvers"])
+def test_runtime_combines_enabled_plugins_and_restores_builtin(monkeypatch, tmp_path, first):
+    from app.plugins import sdk
+    from app.plugins.loaders import runtime_component_loader as runtime
+
+    root = Path(__file__).resolve().parents[2] / "plugins"
+    plugins = ["system-context", "codex-context"]
+    registry = ContextPolicyRegistry()
+    enabled = set(plugins)
+    disabled_items = set()
+    monkeypatch.setenv("DRIFOX_CONTEXT_PIPELINE", "builtin")
+    monkeypatch.setattr(runtime, "_ordered_plugin_dirs", lambda base: [base / name for name in plugins])
+    monkeypatch.setattr(runtime, "_is_selected_plugin_dir", lambda path: True)
+    monkeypatch.setattr(runtime, "_is_plugin_enabled", enabled.__contains__)
+    monkeypatch.setattr(runtime, "_is_component_enabled", lambda *args: True)
+    monkeypatch.setattr(runtime, "_is_plugin_load_blocked", lambda name: False)
+    monkeypatch.setattr(runtime, "_is_item_enabled", lambda name, component, key: key not in disabled_items)
+    monkeypatch.setattr(runtime, "_root_kind", lambda path: "system")
+    for name in plugins:
+        for component in ("context_tiers", "budget_resolvers"):
+            for path in (root / name / component).glob("*.py"):
+                key = f"drifox_rt_{component}_{name}_{path.stem}"
+                monkeypatch.setitem(sys.modules, key, sys.modules.get(key))
+
+    store = _isolated_codex_config(root, tmp_path, monkeypatch, sdk)
+    tiers = runtime.RuntimeComponentLoader("context_tiers", registry)
+    budgets = runtime.RuntimeComponentLoader("budget_resolvers", registry)
+    loaders = (tiers, budgets) if first == "context_tiers" else (budgets, tiers)
+    assert loaders[0].scan_roots([root]) == enabled
+    assert not registry.projects_requests()
+    assert loaders[1].scan_roots([root]) == enabled
+
+    def chain(stage):
+        return [tier.id for tier in registry.resolve_chain(stage)]
+
+    builtin = ["tool_normalize", "tool_offload", "tool_result_shape", "tool_prune"]
+    assert registry.projects_requests()
+    assert chain("ingest") == ["tool_normalize", "tool_offload", "codex_tool_output"]
+    assert chain("send") == chain("ui") == ["codex_compact", "codex_normalize"]
+    raw = [user("old"), reply(" foo" * 8000), user("new")]
+    view = ContextPipeline(registry).project_for_send(raw, CONFIG)
+    assert view.budget == 8192 * 80 // 100
+    assert view.compaction_cache["active"] and not view.summary_request
+    assert store.set_values("codex-context", {"codex_model_summary": True})
+    assert ContextPipeline(registry).project_for_send(raw, CONFIG).summary_request
+    assert not ContextPipeline(registry).project_for_ui(raw, CONFIG).summary_request
+
+    disabled_items.add("codex_tool_output")
+    tiers.scan_roots([root])
+    assert registry.projects_requests() and chain("ingest") == builtin
+    disabled_items.clear()
+    disabled_items.add("codex_normalize")
+    tiers.scan_roots([root])
+    assert not registry.projects_requests() and chain("ingest") == builtin
+    assert chain("send") == chain("ui") == []
+    disabled_items.clear()
+    tiers.scan_roots([root])
+    assert registry.projects_requests()
+    enabled.remove("codex-context")
+    for loader in loaders:
+        loader.scan_roots([root])
+        assert registry.get_budget_resolver().id == "builtin"
+        assert chain("ingest") == builtin and not chain("send")
+
+
+def test_no_config_capability_uses_local_excerpt(monkeypatch):
+    compact = import_module("plugins.codex-context.context_tiers.codex_compact")
+    monkeypatch.setattr(compact, "caps_for", lambda *args, **kwargs: None)
+    raw = [user("old"), reply(" foo" * 8000), user("new")]
+    view = ContextPipeline().project_for_send(raw, CONFIG)
+    assert view.summary_request is None
+    assert "历史摘录" in str(view.messages)
 
 
 def user(text, **extra):
@@ -291,9 +413,11 @@ def test_new_large_group_alone_never_rewrites_short_cached_prefix(responses):
     def no_summary(req):
         pytest.fail("之前的历史很短，只应缩减新组")
     first=ctx.project(raw,CONFIG,[],no_summary)
+    first_wire=orjson.dumps(wire(first,responses))
+    first_count=len(first)
     raw.extend(group(1,6100,2))
     next_request=ctx.project(raw,CONFIG,[],no_summary)
-    assert wire(first,responses)==wire(next_request[:len(first)],responses)
+    assert first_wire==orjson.dumps(wire(next_request[:first_count],responses))
     assert count_messages_tokens(next_request)<=7782
     assert len(next_request)==len(raw)
     assert "clips" in ctx.cache and not ctx.cache.get("summary_message")
@@ -308,3 +432,40 @@ def test_builtin_retry_never_sends_system_only():
     before=deepcopy(raw)
     assert OpenAIChatWorker._trim_messages_for_context(worker,raw,"9029 tokens > 8192") is None
     assert raw==before
+
+
+def test_clipped_group_remains_stable_after_compaction_and_reload():
+    raw=[user("old"),reply(" foo"*10000),user("task"),*group(0,9000)]
+    ctx=RequestContext()
+    first=ctx.project(raw,CONFIG,[],lambda req:"structured handoff")
+    assert count_messages_tokens(first)<=7782
+    first_wire=orjson.dumps(wire(first))
+    cutoff=ctx.cache.get("cutoff_index",0)
+    assert ctx.cache["clips"]["cutoff_index"] >= cutoff
+    raw.extend(group(1,100))
+    projected=ctx.project(raw,CONFIG,[],lambda req:"new handoff")
+    assert count_messages_tokens(projected)<=7782
+    restored=RequestContext(orjson.loads(orjson.dumps(ctx.cache)))
+    replay=restored.project(raw,CONFIG,[],lambda req:pytest.fail("应重用已落盘摘要"))
+    assert orjson.dumps(wire(replay[:len(first)]))==first_wire
+
+
+def test_capability_pool_no_prune_tools_are_exempt(monkeypatch):
+    compact=import_module("plugins.codex-context.context_tiers.codex_compact")
+    monkeypatch.setattr(compact,"tool_registry_api",lambda *a,**k:{"is_no_prune":lambda name:name=="secure"})
+    from app.core.context.config import prune_skip_tools
+    monkeypatch.setattr(compact,"prune_skip_tools",lambda:prune_skip_tools())
+    messages=[user("task"),{"role":"assistant","tool_calls":[
+        {"id":"a","function":{"name":"secure"}},{"id":"b","function":{"name":"bash"}}
+    ]}]
+    messages.extend([
+        {"role":"tool","name":"secure","tool_call_id":"a","content":"secret "+" x"*1000},
+        {"role":"tool","name":"bash","tool_call_id":"b","content":"public "+" y"*20000},
+    ])
+    view=ContextPipeline().project_for_send(messages,{"上下文长度":8192},tools_tokens=100)
+    assert " x"*1000 in str(view.messages)
+    assert len(view.messages[-1]["content"]) < len(messages[-1]["content"])
+    assert view.messages[-1]["content"].startswith("public")
+    assert view.messages[-1]["content"].endswith(" y")
+    assert view.messages[-2]["content"] == messages[-2]["content"]
+    assert view.used_tokens <= view.budget

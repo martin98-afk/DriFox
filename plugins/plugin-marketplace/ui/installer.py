@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -73,6 +74,33 @@ class GitNotFoundError(RuntimeError):
 _GIT_STALL_ARGS = ("-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30")
 # git 单命令总超时兜底（大仓库浅克隆 + 慢网络留足余量）
 _GIT_CMD_TIMEOUT = 300.0
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """杀掉子进程整棵进程树
+
+    git clone https 会 fork git-remote-https 子进程并继承 stderr 管道写端：
+    只杀主进程时孙进程仍活着，readline 阻塞不返回，取消永远不生效。
+    POSIX 靠 start_new_session 让 git 成为进程组组长，killpg 一次杀全组；
+    Windows 用 taskkill /T。
+    """
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 # git 进度行（实测 2026-11，git 2.4x）：
 #   remote: Counting objects:   5% (15/290)
@@ -1428,6 +1456,10 @@ class PluginInstaller:
         kwargs = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            # 独立进程组：取消/超时时 killpg 才能把 git-remote-https 等
+            # 子进程一并杀掉，否则它们持有 stderr 管道写端让 readline 永不返回
+            kwargs["start_new_session"] = True
         extra = list(extra_args or []) + list(_GIT_STALL_ARGS)
         cmd_timeout = _GIT_CMD_TIMEOUT if timeout is None else float(timeout)
 
@@ -1448,20 +1480,8 @@ class PluginInstaller:
             stderr_pipe = proc.stderr
 
             def _kill_tree(reason: str):
-                # Windows 上 proc.kill() 只杀 git 主进程，孙进程（git-remote-http）
-                # 持有管道句柄会让随后的读管道再次挂死；必须杀整棵树。
                 kill_reason["value"] = kill_reason["value"] or reason
-                if sys.platform == "win32":
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        capture_output=True,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                else:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                _kill_process_tree(proc)
 
             token = cancel.current()
             abort_key = None

@@ -1169,7 +1169,15 @@ class MarketplaceController(QObject):
         token = task.get("token")
         if token is None:
             return False
-        token.cancel()
+        if token.is_sealed:
+            self.toast.emit({"text": f"{name} 正在落位或安装依赖，无法取消", "tone": "warn"})
+            return False
+        if not token.cancel():
+            # 与 seal 竞态：取消没置位成功，不能切「取消中…」
+            if token.is_sealed:
+                self.toast.emit({"text": f"{name} 正在落位或安装依赖，无法取消", "tone": "warn"})
+                return False
+            return True
         task["cancellable"] = False
         task["busy_text"] = "取消中…"
         task["progress_text"] = ""
