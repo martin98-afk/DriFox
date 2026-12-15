@@ -85,7 +85,7 @@ class GlobalPreviewDialog(MaskDialogBase):
         self.show()
         self.raise_()
         self.activateWindow()
-        self._page.setFocus()
+        self._page.focus_content()
 
     # ── 尺寸与主题 ──
 
@@ -126,6 +126,12 @@ class GlobalPreviewDialog(MaskDialogBase):
 
     def _close(self) -> None:
         self.reject()
+
+    def reject(self) -> None:
+        """关闭前确认未保存修改（返回按钮 / Esc / 点遮罩都汇到这里）"""
+        if not self._page.confirm_switch():
+            return
+        super().reject()
 
     def resizeEvent(self, event):  # noqa: N802 (Qt 命名)
         super().resizeEvent(event)

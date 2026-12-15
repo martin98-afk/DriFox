@@ -10,7 +10,7 @@ UI 与落库全走宿主通用链路：``ToolResult.artifacts`` → chat_worker 
 """
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from app.plugins.sdk import ToolResult
 
@@ -110,7 +110,7 @@ def _show_impl(tool_ctx, **kwargs):
             size = full.stat().st_size
         except OSError:
             size = None
-        item = {"path": str(full)}
+        item: Dict[str, Any] = {"path": str(full)}
         if desc:
             item["description"] = desc
         if size:

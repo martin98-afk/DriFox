@@ -369,8 +369,7 @@ def test_plugin_history_loader_collects_tool_artifacts():
 
 def test_panel_collapsed_strip_lists_only_images(panel):
     panel.update_artifacts([{"path": "/tmp/a.png"}, {"path": "/tmp/b.png"}, {"path": "/tmp/c.html"}])
-    widgets = [panel._strip_layout.itemAt(i).widget() for i in range(panel._strip_layout.count())]
-    thumbs = [w for w in widgets if w is not None and w.metaObject().className() == "QLabel"]
+    thumbs, _ = _strip_parts(panel)
     assert len(thumbs) == 2, "折叠带只放图片条目"
     assert not panel._thumb_strip.isHidden(), "折叠态缩略图带应可见"
 
@@ -393,9 +392,7 @@ def test_panel_collapsed_strip_gallery_slots_and_overflow(panel):
     panel.resize(420, 200)
     panel._rebuild_thumb_strip()
 
-    widgets = [panel._strip_layout.itemAt(i).widget() for i in range(panel._strip_layout.count())]
-    thumbs = [w for w in widgets if w is not None and w.objectName() == "artifactThumbnail"]
-    overflow = [w for w in widgets if w is not None and w.objectName() == "artifactOverflow"]
+    thumbs, overflow = _strip_parts(panel)
     summary = panel._thumb_strip.findChild(QLabel, "artifactSummary")
 
     assert panel._collapsed_slot_count(7) == 6, "420 宽应为 6 槽（+N 占一格）"
@@ -408,11 +405,8 @@ def test_missing_image_thumb_shows_kind_fallback(panel):
     """文件缺失/清理后显示 IMG 徽标与缺失说明，而非无解释的 ✕"""
     panel.update_artifacts(_img_items(1))
     panel.show()
-    label = next(
-        w
-        for w in (panel._strip_layout.itemAt(i).widget() for i in range(panel._strip_layout.count()))
-        if w is not None and w.objectName() == "artifactThumbnail"
-    )
+    thumbs, _ = _strip_parts(panel)
+    label = thumbs[0]
     panel._apply_thumb(label, "/nonexistent/xx.png", 64, 64)
     assert label.text() == "IMG"
     assert "不存在" in label.toolTip()
@@ -469,10 +463,120 @@ def test_animating_sizehint_reports_clamped_height(qapp):
 
 
 def _strip_parts(panel):
-    widgets = [panel._strip_layout.itemAt(i).widget() for i in range(panel._strip_layout.count())]
-    thumbs = [w for w in widgets if w is not None and w.objectName() == "artifactThumbnail"]
-    overflow = [w for w in widgets if w is not None and w.objectName() == "artifactOverflow"]
+    """取折叠画廊内的缩略图（现在包在 slot 容器里）与溢出入口"""
+    from PyQt5.QtWidgets import QLabel
+
+    thumbs = []
+    overflow = []
+    for i in range(panel._strip_layout.count()):
+        w = panel._strip_layout.itemAt(i).widget()
+        if w is None:
+            continue
+        if w.objectName() == "artifactThumbnail":
+            thumbs.append(w)
+        elif w.objectName() == "artifactOverflow":
+            overflow.append(w)
+        else:
+            thumbs.extend(w.findChildren(QLabel, "artifactThumbnail"))
     return thumbs, overflow
+
+
+def test_panel_description_falls_back_to_caption(panel):
+    """新字段 description 优先；旧数据只有 caption 时按说明显示"""
+    panel.update_artifacts([
+        {"path": "/tmp/a.png", "description": "新说明"},
+        {"path": "/tmp/b.md", "caption": "旧字段说明"},
+    ])
+    assert [it["description"] for it in panel._items] == ["新说明", "旧字段说明"]
+
+
+def test_panel_row_renders_two_line_description(panel):
+    """展开行有独立说明标签，最多两行，末行省略"""
+    panel.update_artifacts([
+        {
+            "path": "/tmp/report.md",
+            "kind": "text",
+            "name": "report.md",
+            "description": "完整分析结论与行动建议，附数据口径说明和可直接复用的后续步骤",
+        }
+    ])
+    row = next(
+        w
+        for w in (panel._list_layout.itemAt(i).widget() for i in range(panel._list_layout.count()))
+        if w is not None and w.objectName() == "artifactItem"
+    )
+    desc = row.findChild(_panel_mod._ClampedTextLabel, "artifactDescription")
+    assert desc is not None
+    assert desc.text().startswith("完整分析结论")
+    assert row.minimumHeight() == _panel_mod._LIST_ROW_H_WITH_DESC
+
+    desc._relayout(120)
+    assert len(desc._display_lines) == 2
+    assert desc._display_lines[-1].endswith("…")
+
+
+def test_panel_strip_shows_description_under_thumb(panel):
+    """折叠态缩略图下方显示说明，槽位高度随两行说明增加"""
+    panel.update_artifacts([
+        {
+            "path": "/tmp/a.png",
+            "kind": "image",
+            "name": "a.png",
+            "description": "近 12 个月营收与同比增速折线图",
+        }
+    ])
+    _set_strip_width(panel, 420)
+    panel._rebuild_thumb_strip()
+
+    caption = panel._thumb_strip.findChild(_panel_mod._ClampedTextLabel, "artifactStripDescription")
+    assert caption is not None
+    assert caption.text() == "近 12 个月营收与同比增速折线图"
+    assert caption._max_lines == 2
+    slot = caption.parentWidget()
+    assert slot.objectName() == "artifactStripSlot"
+    assert slot.width() == _panel_mod._COLLAPSED_SLOT_W, "有说明时槽位加宽，缩略图仍 64"
+    assert caption.width() == _panel_mod._COLLAPSED_SLOT_W
+    assert slot.height() > _panel_mod._COLLAPSED_THUMB
+    assert "近 12 个月营收" in panel._summary_text(panel._items, 0)
+
+
+def test_expanded_rows_reflow_to_grid_when_wide(panel):
+    """展开态按宽度自动换列：宽时多列，窄时回到单列"""
+    panel.update_artifacts([
+        {"path": f"/tmp/r{i}.md", "kind": "text", "name": f"报告{i}.md", "description": f"第 {i} 份报告"}
+        for i in range(4)
+    ])
+    panel.resize(1000, 600)
+    panel._rebuild_rows()
+    assert panel._list_cols == 2
+    positions = [
+        panel._list_layout.getItemPosition(i)
+        for i in range(panel._list_layout.count())
+        if panel._list_layout.itemAt(i).widget() is not None
+    ]
+    assert {p[1] for p in positions} == {0, 1}
+
+    panel.resize(520, 600)
+    panel._rebuild_rows()
+    assert panel._list_cols == 1
+    positions = [
+        panel._list_layout.getItemPosition(i)
+        for i in range(panel._list_layout.count())
+        if panel._list_layout.itemAt(i).widget() is not None
+    ]
+    assert {p[1] for p in positions} == {0}
+
+
+def test_expand_recomputes_columns_after_width_change(panel):
+    """折叠期间宽度变了：展开前必须重新按当前宽度排网格"""
+    panel.update_artifacts([
+        {"path": f"/tmp/r{i}.md", "kind": "text", "name": f"报告{i}.md", "description": f"第 {i} 份报告"}
+        for i in range(4)
+    ])
+    panel.resize(1000, 600)
+    panel._list_cols = 1  # 模拟折叠期行仍是窄宽布局
+    panel._on_collapse_clicked()
+    assert panel._list_cols == 2
 
 
 def _set_strip_width(panel, width: int) -> None:
@@ -662,6 +766,7 @@ def test_normalize_message_keeps_artifacts():
                 {
                     "path": "/tmp/a.png",
                     "kind": "image",
+                    "description": "销售趋势图",
                     "width": 1024,
                     "height": 768,
                     "meta": {"duration": 3, "note": "x" * 500, "bad": ["list"]},
@@ -676,6 +781,7 @@ def test_normalize_message_keeps_artifacts():
     art = out["artifacts"][0]
     assert art["path"] == "/tmp/a.png"
     assert art["kind"] == "image"
+    assert art["description"] == "销售趋势图"
     assert art["width"] == 1024
     assert len(art["meta"]["note"]) == 200, "meta 长字符串截断"
     assert "bad" not in art["meta"], "非标量 meta 丢弃"
@@ -685,6 +791,13 @@ def test_normalize_artifacts_capped():
 
     items = [{"path": f"/tmp/{i}.png"} for i in range(80)]
     assert len(normalize_artifact_items(items)) == 50
+
+
+def test_normalize_artifacts_description_truncated():
+    from app.core.conversation.message_content import normalize_artifact_items
+
+    out = normalize_artifact_items([{"path": "/tmp/a.png", "description": "说" * 500}])
+    assert len(out[0]["description"]) == 300
 
 def test_kind_badge_shows_letter(qapp):
     """徽标必须有字：构造期漏 setText 会渲成空白色块"""

@@ -107,3 +107,23 @@ def test_auto_theme_switches_icon(patched_icons, monkeypatch):
     assert light is not dark, "AUTO 主题切换后仍命中旧缓存"
     assert not light.pixmap(23, 23).isNull()
     assert not dark.pixmap(23, 23).isNull()
+
+def test_no_arg_icon_does_not_poison_qicon_theme(patched_icons, monkeypatch):
+    """深色下先调无参 icon()，不能把 qicon() 也带成浅色 #333。
+
+    补丁形参默认 theme=None，原样传进上游 path() 会落进 getIconColor 的
+    else 分支恒取 :/icons_light 黑图标；且与 AUTO 共用缓存键，把 qicon()
+    的深色白图标污染成黑图标（设置导航插件设置/更新等图标变暗的根因）。
+    """
+    import qfluentwidgets.common.icon as qicon_mod
+
+    monkeypatch.setattr(qicon_mod, "isDarkTheme", lambda: True)
+    patched_icons.TAG.icon()  # 无参调用必须先于 qicon()
+    img = patched_icons.TAG.qicon().pixmap(18, 18).toImage()
+    reds = [
+        img.pixelColor(x, y).red()
+        for y in range(img.height())
+        for x in range(img.width())
+        if img.pixelColor(x, y).alpha() > 200
+    ]
+    assert reds and max(reds) == 255

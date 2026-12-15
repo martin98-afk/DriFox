@@ -48,7 +48,7 @@ class Snapshot(NamedTuple):
 
 
 class Store:
-    protocol = 3
+    protocol = 5
 
     def __init__(self):
         self.refs: OrderedDict[str, Snapshot] = OrderedDict()
@@ -76,15 +76,29 @@ class Store:
         target = path.resolve()
         with _GUARD:
             if ref is None:
-                item = next((value for value in reversed(self.refs.values())
-                             if value.owner == owner and value.path == target and value.full_visible), None)
-                if item is None:
-                    raise ValueError("找不到此会话该文件的完整读取快照，请先 read 全文")
-                return item
+                latest = next(((key, value) for key, value in reversed(self.refs.items())
+                               if value.owner == owner and value.path == target), None)
+                if latest is None:
+                    raise ValueError("找不到此会话该文件的读取快照，请先 read 或 grep")
+                return latest[1]
             item = self.refs.get(ref)
             if item is None or (item.owner, item.path) != (owner, target):
                 raise ValueError("引用已过期或会话、路径不匹配，请重新 read")
             return item
+
+    def latest(self, owner: tuple, path: Path) -> tuple[str, Snapshot] | None:
+        target = path.resolve()
+        with _GUARD:
+            return next(((key, value) for key, value in reversed(self.refs.items())
+                         if value.owner == owner and value.path == target), None)
+
+    def matching(self, owner: tuple, path: Path, raw: bytes | None) -> tuple[Snapshot, ...]:
+        if raw is None:
+            return ()
+        target = path.resolve()
+        with _GUARD:
+            return tuple(value for value in self.refs.values()
+                         if value.owner == owner and value.path == target and value.raw == raw)
 
     def save(self, owner: tuple, path: Path, operations: list[tuple[str, dict]]) -> str:
         payload_size = sum(len(str(item)) for _, item in operations)
@@ -128,7 +142,11 @@ def state(ctx: dict) -> tuple[Store, tuple]:
         return _FALLBACK, owner
     with _GUARD:
         store = ws["get"]("file_edit_v2")
-        if getattr(store, "protocol", None) != Store.protocol:
+        if (
+            getattr(store, "protocol", None) != Store.protocol
+            or not callable(getattr(store, "latest", None))
+            or not callable(getattr(store, "matching", None))
+        ):
             store = Store()
             ws["set"]("file_edit_v2", store)
     return store, owner
@@ -441,15 +459,22 @@ def execute(ctx: dict, path: Path, operations: list[tuple[str, dict]], *, resume
         rows = lines(current)
         offsets = list(accumulate(map(len, rows), initial=0))
         ending = next((eol(row) for row in rows if eol(row)), "\n")
-        errors, parts, spans = [], [], []
+        errors, parts = [], []
+        spans = [span for snap in store.matching(owner, path, expected) for span in _ranges(snap, offsets)]
         snapshots = {}
         for number, (ref, item) in enumerate(operations, 1):
             try:
                 if ref not in snapshots:
                     snap = store.find(owner, path, ref)
+                    if snap.raw != expected:
+                        if ref is None:
+                            raise ValueError("文件自最近一次读取或编辑后已变化，请先 read 或 grep 获取最新 ref 快照")
+                        latest = store.latest(owner, path)
+                        if latest is not None and latest[1].raw == expected:
+                            # 同一会话刚通过文件工具完成过编辑，旧 ref 可接续到最新快照。
+                            # 最新快照仍只覆盖该会话已读范围与编辑范围。
+                            snap = latest[1]
                     base = rows if snap.raw == expected else lines(decode(snap.raw))
-                    if base is rows:
-                        spans.extend(_ranges(snap, offsets))
                     snapshots[ref] = snap, base
                 snap, base = snapshots[ref]
                 if any(k in item for k in ('oldString', 'old_string', 'newString', 'new_string', 'replaceAll', 'identifier')):

@@ -1016,13 +1016,19 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         self.setRecursiveFilteringEnabled(True)
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
         self.setFilterRole(Qt.DisplayRole)
+        self._search_text = ""
+
+    def set_search_text(self, text: str) -> None:
+        """按文件名子串筛选（大小写不敏感）；空串清除过滤"""
+        self._search_text = (text or "").strip()
+        self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         model = self.sourceModel()
         if not isinstance(model, FileTreeModel):
             return super().filterAcceptsRow(source_row, source_parent)
 
-        pattern = self.filterRegularExpression().pattern()
+        pattern = self._search_text
         if not pattern:
             return True
 

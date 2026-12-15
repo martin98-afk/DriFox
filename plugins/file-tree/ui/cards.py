@@ -36,7 +36,7 @@ from PyQt5.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QFont, QIcon
+from PyQt5.QtGui import QColor, QCursor, QFont, QIcon, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -44,9 +44,11 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QProxyStyle,
+    QShortcut,
     QSplitter,
     QStackedWidget,
     QStyle,
@@ -431,6 +433,20 @@ def _styled_message_box(
     return dialog._result
 
 
+class _SearchEdit(QLineEdit):
+    """树筛选输入框：Esc 清空并收起"""
+
+    escape_pressed = pyqtSignal()
+
+    def keyPressEvent(self, event):  # noqa: N802
+        if event.key() == Qt.Key_Escape:
+            self.clear()
+            self.escape_pressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 # ══════════════════════════════════════════════════════════
 # FileTreeCard — 主卡片
 # ══════════════════════════════════════════════════════════
@@ -587,6 +603,12 @@ class FileTreeCard(QWidget):
         self._root_label = _ElidedLabel("", self._tree_header)
         self._root_label.setMinimumWidth(36)
 
+        # 按文件名筛选（⌘F 或点按钮展开输入行）
+        self._search_btn = TransparentToolButton(icons.SEARCH, self._tree_header)
+        self._search_btn.setFixedSize(26, 26)
+        self._search_btn.setToolTip("按文件名筛选（⌘F）")
+        self._search_btn.clicked.connect(self._toggle_search)
+
         # 快捷预览开关（眼睛）：开启后树下方展开面板，随选中项实时预览
         self._quick_btn = TransparentToolButton(icons.VIEW, self._tree_header)
         self._quick_btn.setFixedSize(26, 26)
@@ -606,6 +628,7 @@ class FileTreeCard(QWidget):
         self._folder_btn.menu_clicked.connect(self._show_root_open_with_menu)
 
         head.addWidget(self._root_label, 1)
+        head.addWidget(self._search_btn)
         head.addWidget(self._quick_btn)
         head.addWidget(self._refresh_btn)
         head.addWidget(self._folder_btn)
@@ -635,7 +658,26 @@ class FileTreeCard(QWidget):
         self._split.setStretchFactor(1, 2)
         self._split.setSizes([600, 260])
 
+        self._search_bar = QFrame(self)
+        self._search_bar.setObjectName("file-tree-searchbar")
+        search_row = QHBoxLayout(self._search_bar)
+        search_row.setContentsMargins(10, 4, 10, 4)
+        search_row.setSpacing(6)
+        self._search_edit = _SearchEdit(self._search_bar)
+        self._search_edit.setObjectName("file-tree-search-input")
+        self._search_edit.setPlaceholderText("按文件名筛选（Esc 清除）")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.textChanged.connect(self._on_search_text_changed)
+        self._search_edit.escape_pressed.connect(self._close_search)
+        search_row.addWidget(self._search_edit, 1)
+        self._search_bar.hide()
+
+        self._search_sc = QShortcut(QKeySequence.Find, self._tree_view)
+        self._search_sc.setContext(Qt.WidgetShortcut)
+        self._search_sc.activated.connect(self._open_search)
+
         self._vbox.addWidget(self._tree_header)
+        self._vbox.addWidget(self._search_bar)
         self._vbox.addWidget(self._split, 1)
 
     def _on_page_changed(self, index: int) -> None:
@@ -645,6 +687,11 @@ class FileTreeCard(QWidget):
         并补一次渲染（预览期间选中项可能已经变了）。
         """
         self._tree_header.setVisible(index != _PAGE_PREVIEW)
+        # 筛选输入行只在树页显示：进预览时藏起，回来时若正在筛选则恢复
+        if index == _PAGE_PREVIEW:
+            self._search_bar.hide()
+        elif self._search_edit.text().strip():
+            self._search_bar.show()
         if index != _PAGE_PREVIEW and self._preview_page is not None:
             self._preview_page.release_image()
         panel = getattr(self, "_quick_panel", None)
@@ -660,6 +707,59 @@ class FileTreeCard(QWidget):
             self._quick_timer.stop()
             panel.hide()
             panel.clear()
+
+    # ── 树内按文件名筛选 ──
+
+    def _toggle_search(self) -> None:
+        if self._search_bar.isVisible():
+            self._close_search()
+        else:
+            self._open_search()
+
+    def _open_search(self) -> None:
+        self._search_bar.show()
+        self._search_edit.setFocus()
+        self._search_edit.selectAll()
+
+    def _close_search(self) -> None:
+        self._search_edit.blockSignals(True)
+        self._search_edit.clear()
+        self._search_edit.blockSignals(False)
+        self._search_bar.hide()
+        self._proxy_model.set_search_text("")
+        self._tree_view.setFocus()
+
+    def _on_search_text_changed(self, text: str) -> None:
+        pattern = text.strip()
+        self._proxy_model.set_search_text(pattern)
+        if pattern:
+            self._expand_search_matches()
+
+    def _expand_search_matches(self) -> None:
+        """筛选命中时展开已加载目录里的匹配分支；不触发懒加载扫描"""
+        pending: List[QModelIndex] = []
+        stack = [QModelIndex()]
+        while stack:
+            parent = stack.pop()
+            try:
+                rows = self._source_model.rowCount(parent)
+            except Exception:
+                continue
+            for row in range(rows):
+                idx = self._source_model.index(row, 0, parent)
+                if not idx.isValid() or not idx.data(FileTreeModel.COL_IS_DIR):
+                    continue
+                node = self._source_model.find_node(idx.data(FileTreeModel.COL_PATH))
+                if node is None or not node.loaded:
+                    continue
+                pending.append(idx)
+                stack.append(idx)
+        for src_idx in pending:
+            proxy_idx = self._proxy_model.mapFromSource(src_idx)
+            if not proxy_idx.isValid():
+                continue
+            if self._proxy_model.rowCount(proxy_idx) > 0 and not self._tree_view.isExpanded(proxy_idx):
+                self._tree_view.expand(proxy_idx)
 
     def _setup_model(self):
         """创建 Model → Proxy → View 链路"""
@@ -970,6 +1070,14 @@ class FileTreeCard(QWidget):
             f"color: {tc_hex}; background: transparent;"
             f"  font-family: '{font_family}'; font-size: {font_size}px;"
         )
+        search_style = (
+            f"#file-tree-searchbar {{ background: transparent;"
+            f"  border-bottom: 1px solid rgba({border.red()},{border.green()},{border.blue()},90); }}"
+            f"#file-tree-search-input {{ background: {'#2d2d34' if is_dark else '#ffffff'};"
+            f"  color: {tc_hex}; border: 1px solid rgba({border.red()},{border.green()},{border.blue()},90);"
+            f"  border-radius: 4px; padding: 2px 6px;"
+            f"  font-family: '{font_family}'; font-size: {font_size}px; }}"
+        )
         # 快捷预览分隔条：2px 冷线，悬停延迟点亮为强调色（属性 splitterHot
         # 由主程序全局角点控制器维护；插件侧只写样式，不重复实现延迟逻辑）
         accent = self._colors["accent"]
@@ -991,7 +1099,8 @@ class FileTreeCard(QWidget):
         # （树 2000+ 行时单次 40-130ms，实测），而主题 / 字体 / 颜色未变时
         # 产出必然不变 —— 跳过后切页路径零成本。
         signature = (
-            tree_style, placeholder_style, header_style, root_style, split_style, quick_handle_qss,
+            tree_style, placeholder_style, header_style, root_style, search_style,
+            split_style, quick_handle_qss,
             font_family, font_size, self._colors["text_secondary"].rgba(), self._colors["card_bg"].rgba(),
         )
         if signature == self._theme_signature:
@@ -1001,7 +1110,9 @@ class FileTreeCard(QWidget):
         self._tree_view.setStyleSheet(tree_style)
         self._tree_header.setStyleSheet(header_style)
         self._root_label.setStyleSheet(root_style)
+        self._search_bar.setStyleSheet(search_style)
         secondary = self._colors.get("text_secondary", QColor(150, 150, 150))
+        self._search_btn.setIcon(icons.SEARCH.icon(color=secondary))
         self._refresh_btn.setIcon(icons.SYNC.icon(color=secondary))
         self._quick_btn.setIcon(
             icons.VIEW.icon(
@@ -2168,12 +2279,15 @@ class FileTreeCard(QWidget):
             return False
         if not detect_kind(path):
             return False
+        if self._preview_page is not None and not self._preview_page.confirm_switch():
+            return True  # 用户取消切换（未保存确认）：不算失败，避免宿主降级开系统程序
         self._pending_reveal_path = os.path.normpath(path)
         self._pending_reveal_scanned.clear()
         self._advance_pending_reveal()
         if not self._render_preview(path):
             return False
-        self._apply_preview_meta(meta)
+        if self._preview_page is not None and _same_path(self._preview_page.current_path(), path):
+            self._apply_preview_meta(meta)
         return True
 
     def _apply_preview_meta(self, meta: Optional[dict]) -> None:
@@ -2302,6 +2416,8 @@ class FileTreeCard(QWidget):
 
     def _render_preview(self, path: str) -> bool:
         """把文件渲染进预览页并切到预览态；返回是否成功（不含任何降级动作）"""
+        if self._preview_page is not None and not self._preview_page.confirm_switch():
+            return True  # 未保存确认里取消：保持当前内容，不算失败
         if self._preview_page is None:
             self._preview_page = FilePreviewPage(self)
             self._preview_page.back_requested.connect(self._close_preview)
@@ -2310,6 +2426,8 @@ class FileTreeCard(QWidget):
             self._preview_page.context_menu_requested.connect(
                 lambda pos: self._on_preview_context_menu(self._preview_page, pos)
             )
+            self._preview_page.prompt_unsaved = self._prompt_unsaved
+            self._preview_page.prompt_overwrite = self._prompt_overwrite
             self._stack.addWidget(self._preview_page)  # index 2: 文件预览页
             # 此后主题变更由 refresh_style 投递，连续切文件复用已应用的样式。
             self._preview_page.set_colors(
@@ -2321,10 +2439,13 @@ class FileTreeCard(QWidget):
         if not self._preview_page.load(path):
             return False
         self._stack.setCurrentIndex(_PAGE_PREVIEW)
+        self._preview_page.focus_content()
         return True
 
     def _close_preview(self) -> None:
         """返回文件树（树页未销毁，展开 / 选中 / 滚动原样保留）"""
+        if self._preview_page is not None and not self._preview_page.confirm_switch():
+            return  # 未保存确认里取消：留在预览页
         self._stack.setCurrentIndex(_PAGE_TREE if self._source_model.rowCount(QModelIndex()) else _PAGE_PLACEHOLDER)
         self._tree_view.setFocus()
         # 返回树页时补一次外部投递定位：用户可能在根扫描落地前就点了返回，
@@ -2348,6 +2469,8 @@ class FileTreeCard(QWidget):
             scrollbar_qss=self._scrollbar_qss,
         )
         page = overlay.page()
+        page.prompt_unsaved = self._prompt_unsaved
+        page.prompt_overwrite = self._prompt_overwrite
         page.open_with_requested.connect(self._show_open_with_menu)
         page.open_default_requested.connect(self._open_file)
         page.context_menu_requested.connect(
@@ -2388,6 +2511,33 @@ class FileTreeCard(QWidget):
             overlay.reject()
         except Exception:
             self._release_global_preview()
+
+    # ── 编辑确认弹窗（注入给 FilePreviewPage，保持与插件主题一致） ──
+
+    def _prompt_unsaved(self, text: str) -> int:
+        return _styled_message_box(
+            self._colors,
+            QMessageBox.Warning,
+            "有未保存的修改",
+            text,
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.Yes,
+            parent_widget=self,
+        )
+
+    def _prompt_overwrite(self, text: str) -> bool:
+        return (
+            _styled_message_box(
+                self._colors,
+                QMessageBox.Warning,
+                "文件已被修改",
+                text,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+                parent_widget=self,
+            )
+            == QMessageBox.Yes
+        )
 
     def _quote_file(self, path: str) -> None:
         """树里右键引用整个文件（图片走胶囊，文本走胶囊或 @路径）"""
