@@ -284,6 +284,14 @@
 - [ ] 卡片隐藏后 `closed` 信号被发射
 - [ ] CardManager 状态同步（重新打开能正常显示）
 
+### 7.5 Web 页面（`WebUIPage`）美学基线
+
+- [ ] 页面背景透明：`body` / `#root` 不铺不透明底、不加外框圆角，`WA_TranslucentBackground` 生效
+- [ ] 未覆盖 `#root` 的 `font-size: calc(1em - 1px)`；页面内用 em 相对字号
+- [ ] 按钮/搜索框/标签页/卡片沿用 `kit` 与 `tokens` 变量，不自写另一套圆角与配色
+- [ ] 滚动条用宿主默认 10px 覆盖式，滚动容器右侧留 12px
+- [ ] 逐项对照 `templates-webui.md` §3.0「美学基线」
+
 ---
 
 ## 8. 性能验证

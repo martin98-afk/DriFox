@@ -570,6 +570,46 @@ def test_collapsed_strip_recovers_when_width_settles_after_mount(qapp):
         host.deleteLater()
 
 
+def test_row_height_no_overlap_after_width_shrink(qapp, monkeypatch):
+    """展宽时说明一行、缩窄后折两行：行高固定兜底，meta 不得压到说明上"""
+    from PyQt5.QtWidgets import QVBoxLayout, QWidget
+
+    monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", lambda: False)
+    host = QWidget()
+    host.resize(1000, 500)
+    lay = QVBoxLayout(host)
+    lay.setContentsMargins(0, 0, 0, 0)
+    panel = InlineArtifactPanel()
+    lay.addWidget(panel)
+    try:
+        panel.update_artifacts([{
+            "path": "/tmp/a.png",
+            "kind": "image",
+            "name": "趋势图.png",
+            "description": "近 12 个月营收同比趋势图",
+            "size": 60200,
+        }])
+        host.show()
+        panel._on_collapse_clicked()
+        qapp.processEvents()
+        row = next(
+            w for w in (panel._list_layout.itemAt(i).widget() for i in range(panel._list_layout.count()))
+            if w is not None and w.objectName() == "artifactItem"
+        )
+        desc = row.findChild(_panel_mod._ClampedTextLabel, "artifactDescription")
+        assert len(desc._display_lines) == 1
+
+        host.resize(300, 500)
+        for _ in range(3):
+            qapp.processEvents()
+        meta = row.findChildren(_panel_mod.ElidedLabel)[-1]
+        assert len(desc._display_lines) == 2
+        assert desc.y() + desc.height() <= meta.y(), "说明第二行与 meta 重叠"
+    finally:
+        panel.deleteLater()
+        host.deleteLater()
+
+
 def test_collapsed_single_image_uses_full_size_after_layout(qapp):
     """首次挂载宽度未就绪：单图也要在宽度确定后变成完整 112 方格，不留隐形上下空档"""
     from PyQt5.QtWidgets import QVBoxLayout, QWidget

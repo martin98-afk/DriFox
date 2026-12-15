@@ -33,8 +33,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from PyQt5.QtCore import QTimer
-from PyQt5.QtGui import QPalette
+from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 from loguru import logger
@@ -88,6 +87,8 @@ class WebUIPage(QWidget):
         layout.setSpacing(0)
         self._layout = layout
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        # 与能力管理页一致：页面本体透明，底色由宿主卡片面板提供。
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setMinimumHeight(0)
         self._create_view()
         self.load()
@@ -146,50 +147,13 @@ class WebUIPage(QWidget):
     # ── view 生命周期 ─────────────────────────────────────
 
     def _create_view(self) -> None:
-        self._paint_page_background()
         self._view = WebView(self)
         self._layout.addWidget(self._view, 1)
-        # WebView 内部还有一层 ServoView：它才是首帧前真正露白的那层，
-        # 只给外层 QWidget 铺色挡不住它。两层都要铺。
-        self._paint_widget(self._view)
-        self._paint_widget(getattr(self._view, "_view", None))
         self._channel = QWebChannel(self)
         self._bridge = WebUIBridge(self)
         self._channel.registerObject(CHANNEL_OBJECT, self._bridge)
         self._view.page().setWebChannel(self._channel)
         self._view.loadFinished.connect(self._on_load_finished)
-
-    @staticmethod
-    def _paint_widget(widget) -> None:
-        """给单个 widget 铺页面底色（None / 已销毁时静默跳过）。
-
-        **必须同时设** ``Window`` 与 ``backgroundRole()``：只设后者时
-        QWidget 在 AutoFillBackground 之前仍用 palette 的 Window 画底，
-        打开页面会闪一下浅色（实测 #efefef）。两者都设后首帧即主题色。
-        """
-        if widget is None:
-            return
-        try:
-            color = tokens.page_qcolor()
-            widget.setAutoFillBackground(True)
-            palette = widget.palette()
-            palette.setColor(QPalette.Window, color)
-            palette.setColor(widget.backgroundRole(), color)
-            widget.setPalette(palette)
-        except RuntimeError:
-            pass
-
-    def _paint_page_background(self) -> None:
-        """用页面底色铺满自身与内部两层 WebView，遮住 Servo 首帧前的空窗。
-
-        `ServoView.paintEvent` 在首帧到达前不画任何东西，露出 Qt 默认背景（白）
-        —— 打开页面会闪一下白。而 `WebView` 内部还有一层 `ServoView`，
-        只铺外层挡不住它，必须逐层铺。
-        """
-        self._paint_widget(self)
-        if self._view is not None:
-            self._paint_widget(self._view)
-            self._paint_widget(getattr(self._view, "_view", None))
 
     def _suspend_view(self) -> None:
         """保留期结束：销毁 view 回收内存，只留 Python 状态"""
@@ -269,7 +233,6 @@ class WebUIPage(QWidget):
 
     def refresh_style(self) -> None:
         """主题/字号变更：只改写 CSS 变量，不重建文档（不闪、不重启管道）"""
-        self._paint_page_background()
         self.run_js(f"window.__applyTheme && window.__applyTheme({json.dumps(tokens.theme_block())})")
 
     # ── JS → Python ───────────────────────────────────────

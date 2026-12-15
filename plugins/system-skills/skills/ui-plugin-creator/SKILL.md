@@ -92,7 +92,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | 3 声明式配置 | plugin-config.md | 设置项/config_schema/API Key 存储（服务商/模型选择统一范式见 pitfalls.md §39） |
 | 3 工作台页 | templates-workbench.md | 右侧工作台页 |
 | 3 独立弹窗 | templates-window.md | 独立顶级窗口（register_window） |
-| 3 Web 页面应用 | templates-webui.md | HTML/CSS/JS 界面，复制 `assets/webui/` 统一视觉与性能 |
+| 3 Web 页面应用 | templates-webui.md | HTML/CSS/JS 界面，复制 `assets/webui/` 统一美学基线（透明底/字号/间距/圆角，§3.0）与性能 |
 | 3 卡片槽位 | templates-card-slots.md | 消息卡内嵌面板、页脚按钮与统计 |
 | 3 插件级骨架 | templates-plugins.md | register_ui/plugin.json/_vendor |
 | 4 控件选型 | widgets.md | 控件索引与设计原则 |

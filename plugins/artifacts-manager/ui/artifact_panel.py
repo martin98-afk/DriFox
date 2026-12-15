@@ -1174,7 +1174,7 @@ class InlineArtifactPanel(QWidget):
             desc = _ClampedTextLabel(desc_text, row, max_lines=2, font_px=11)
             desc.setObjectName("artifactDescription")
             desc.set_text_color(Colors.TEXT_SECONDARY)
-            desc.heightChanged.connect(lambda r=row: self._on_row_height_changed(r))
+            desc.heightChanged.connect(lambda r=row, d=desc: self._on_row_height_changed(r, d))
             text_col.addWidget(desc)
 
         meta_bits = [_KIND_LABEL.get(kind, "文件")]
@@ -1232,26 +1232,38 @@ class InlineArtifactPanel(QWidget):
         row.setContextMenuPolicy(Qt.CustomContextMenu)
         self._style_row(row)
         if desc_text:
-            # 三行最小高用实际字号度量（QSS 字体在 polish 前 sizeHint 可能偏小，
-            # 直接用 sizeHint 会让真实渲染时说明第二行与 meta 重叠）
-            name_font = get_unified_font(12)
-            name_font.setPixelSize(scale_font_size(12))
-            meta_font = get_unified_font(10)
-            meta_font.setPixelSize(scale_font_size(10))
-            needed = (
-                12
-                + QFontMetrics(name_font).height()
-                + desc._line_h * desc._max_lines
-                + QFontMetrics(meta_font).height()
-                + 8
-            )
-            row.setMinimumHeight(max(_LIST_ROW_H_WITH_DESC, needed))
+            # 固定为「名称 + 说明两行 + meta」的完整高度，宽度收缩导致说明
+            # 1→2 行时不需要再向父布局要高度，避免瞬间重叠
+            row.setFixedHeight(self._desc_row_height(row, desc))
         return row
 
-    def _on_row_height_changed(self, row: QWidget) -> None:
-        """说明折行数变化：同步行、列表与面板高度（宿主靠 heightChanged 补偿）"""
+    @staticmethod
+    def _scaled_text_height(px: int) -> int:
+        font = get_unified_font(px)
+        font.setPixelSize(scale_font_size(px))
+        return QFontMetrics(font).height()
+
+    def _desc_row_height(self, row: QWidget, desc: _ClampedTextLabel) -> int:
+        """带说明行的固定高度：按当前实际字号的说明行高度 + 名称/meta 度量"""
+        metric_h = (
+            12
+            + self._scaled_text_height(12)
+            + desc._line_h * desc._max_lines
+            + self._scaled_text_height(10)
+            + 8
+        )
+        hint_h = 0
         if row.layout() is not None:
-            row.setMinimumHeight(max(_LIST_ROW_H_WITH_DESC, row.layout().sizeHint().height()))
+            row.layout().invalidate()
+            hint_h = row.layout().sizeHint().height()
+        return max(_LIST_ROW_H_WITH_DESC, metric_h, hint_h)
+
+    def _on_row_height_changed(self, row: QWidget, desc: Optional[_ClampedTextLabel] = None) -> None:
+        """说明折行/字体变化：固定行高随行高变化，并通知宿主高度链"""
+        if desc is not None:
+            row.setFixedHeight(self._desc_row_height(row, desc))
+        elif row.layout() is not None:
+            row.setFixedHeight(max(_LIST_ROW_H_WITH_DESC, row.layout().sizeHint().height()))
         row.updateGeometry()
         list_layout = self._list_wrap.layout()
         if list_layout is not None:

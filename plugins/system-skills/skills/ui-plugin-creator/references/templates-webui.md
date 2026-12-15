@@ -110,6 +110,22 @@ drifox.on('data', (payload) => list.update(payload.items));   // Python 主动�
 | `bridge.py` | Promise RPC + 事件推送 + 帧内合并 |
 | `page.py` | `WebUIPage` 基类（生命周期、内存回收、文档拼装） |
 
+### 3.0 美学基线（与能力管理页统一）
+
+资源包已按能力管理页的视觉基线调好；新页面直接沿用，不要再另起一套：
+
+- **页面透明**：`WebUIPage` 已设 `WA_TranslucentBackground`，`body` 透明，底色由宿主卡片面板提供。不要在 `view.css` 给 `body` / `#root` 铺不透明底、加边框或大圆角。
+- **字号**：`#root` 已设 `font-size: calc(1em - 1px)`（比正文小一号）。页面内用 em 相对字号：标题 `1.286em`、正文 `1em`、次要说明/状态 `.857em`~`.929em`。
+- **外壳**：`.app` 左右 `14px`；`.app-head` `12px 0 9px`、gap `9px`；`.app-title` `1.286em` / 700 / `.03em`，前置 10px 菱形 accent 标记（圆角 3px + 光晕）；`.app-body` `14px 12px 16px 2px`（右侧留给 10px 覆盖式滚动条）。
+- **搜索框**：10px 圆角、1px `--border`、`--sunken` 底；hint 用 `--text-secondary` / `.929em`；聚焦只加 `0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent)` 光晕，不改边框色。
+- **按钮**：`.btn` 7px 圆角、`min-height: 32px`、`padding: 0 10px`、`.929em`；hover 只变 `--hover` 背景；关闭/图标按钮 32×32、8px 圆角、ghost 色。
+- **标签页**：底部 3px 指示条；激活项 `--accent` 文字 + 底部 accent 条 + `linear-gradient(transparent, accent 12%)`。
+- **卡片/tile**：11px 圆角、`--sunken` 底 + 左上 accent 11% 径向渐变；hover 边框 `--accent` + `inset 0 0 22px accent 9%` 光晕。
+- **小标签/计量**：6px 圆角、`--sunken` 底、`.857em`、`--text-secondary`。
+- **滚动条**：用宿主默认 10px 覆盖式，不要写 `--drifox-scrollbar-*` 自定义；滚动容器右侧留 12px。
+- **浮层**：菜单/抽屉/Toast/文件列表用 `var(--surface)` 实底（不透明，保证叠在内容上可读）。
+- **聚焦**：`outline: 2px solid var(--accent)`；按钮类可 `outline-offset: -2px`。
+
 ### 3.1 样式全部走变量
 
 ```css

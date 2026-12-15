@@ -17,7 +17,14 @@
 
 from __future__ import annotations
 
-from app.plugins.sdk import Animations, BorderRadius, Colors, scale_font_size, theme_manager
+from app.plugins.sdk import (
+    Animations,
+    BorderRadius,
+    Colors,
+    opaque_surface_color,
+    scale_font_size,
+    theme_manager,
+)
 
 # 语义层：(变量名, 主题键, 兜底值)
 _SEMANTIC = (
@@ -90,27 +97,11 @@ def _knob_color() -> str:
     return "#1b1c20" if 0.2126 * r + 0.7152 * g + 0.0722 * b > 200 else "#ffffff"
 
 def _surface() -> str:
-    """浮层实底色（菜单 / 抽屉 / Toast）：必须不透光，否则叠在内容上看不清。"""
+    """浮层实底色（菜单 / 抽屉 / Toast）：与能力管理页同源，必须不透光。"""
     try:
-        return Colors.CARD_BG.format(alpha=248)
-    except Exception:  # noqa: BLE001
-        return "#212126"
-
-def page_bg() -> str:
-    """页面本体底色。
-
-    `WebView` 创建的 Servo 视图**不透明**（未传 transparent），默认呈现白底；
-    页面不自己铺底，深色主题下就是白底浅字、完全读不出来。取主题的
-    `card_bg_solid`（本身就是带 alpha 的实色），与 QWidget 卡片同源。
-    """
-    try:
-        value = str(_theme().get("card_bg_solid") or "").strip()
-        if value:
-            return value
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        return Colors.CARD_BG.format(alpha=250)
+        return opaque_surface_color(
+            fg=Colors.CARD_BG.format(alpha=255), alpha=230, backdrop=Colors.CONTENT_BG
+        ).name()
     except Exception:  # noqa: BLE001
         return "#212126"
 
@@ -131,7 +122,6 @@ def theme_css() -> str:
     """当前主题 → `:root` 变量串"""
     theme = _theme()
     pairs: list[tuple[str, str]] = [
-        ("--page", page_bg()),
         ("--surface", _surface()),
         ("--switch-knob", _knob_color()),
     ]
@@ -156,23 +146,6 @@ def font_css() -> str:
     from app.plugins.sdk import get_font_family_css
 
     return f"body {{ {get_font_family_css()} font-size: {scale_font_size(13)}px; }}"
-
-def page_qcolor():
-    """页面底色 → QColor（Qt 侧铺底用，遮挡首帧前的空白）。
-
-    Servo 视图首帧到达前 paintEvent 什么都不画，控件背景会露出来（默认白），
-    表现为打开页面闪一下白。QWidget 侧先铺同色可消除这道闪。
-
-    必须走 SDK 的 parse_color：主题给的是 ``rgba(18, 14, 24, 248)`` 这类 CSS
-    写法，QColor(str) 解析不了会返回非法色（进而静默退到兜底灰）。
-    """
-    from app.plugins.sdk import parse_color
-
-    color = parse_color(page_bg(), "#212126")
-    # 铺底必须完全不透明：主题色带 alpha（如 248/255），下面若压着白色底，
-    # 首帧前仍会透出一点白边，闪一下就是这个来源。
-    color.setAlpha(255)
-    return color
 
 def theme_block() -> str:
     """完整主题样式块（首帧注入与热刷新共用同一份）"""

@@ -29,6 +29,7 @@ _SCHEMA = {
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
             "tools.call(name,args) 返回 {ok,error,data,text?}，tools.require/tools.xxx 失败抛错，可 try/catch。"
             "只读并发用 Promise.all + tools.defer；写入和有序调用串行。子工具参数见各自 schema。"
+            "tools.readAll/globAll/listAll 自动翻页；tools.budget() 查剩余调用、查询与时间。"
             "权限拒绝、取消、超限强制停止；Hook 拦截可跳过；禁止递归和 Node。"
             "例：const xs=tools.glob({pattern:'**/*.py',limit:20}).items; const rs=await Promise.all(xs.map(path=>tools.defer('read',{path}))); emit(rs);"
         ),
@@ -230,7 +231,18 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
         if not isinstance(message, list) or len(message) != 3:
             raise ValueError("仅允许通过 tools 接口发起调用")
         op, name, args = message
-        if op in ("names", "schema", "search"):
+        if op == "budget":
+            data = encode({
+                "ok": True,
+                "value": {
+                    "calls": calls,
+                    "queries": queries,
+                    "remaining_calls": max(0, _MAX_CALLS - calls),
+                    "remaining_queries": max(0, _MAX_QUERIES - queries),
+                    "remaining_ms": max(0, int((deadline - time.monotonic()) * 1000)),
+                },
+            })
+        elif op in ("names", "schema", "search"):
             queries += 1
             if queries > _MAX_QUERIES:
                 raise ValueError(f"超过 {_MAX_QUERIES} 次查询上限")
@@ -302,7 +314,7 @@ def _impl(tool_ctx, code, description, timeout=20):
     except EOFError:
         return ToolResult(False, error="本地 PTC 进程异常退出")
     except Exception as exc:
-        return ToolResult(False, error=f"本地 PTC：{str(exc)[:800]}")
+        return ToolResult(False, error=f"本地 PTC：{str(exc)[:1600]}")
     finally:
         child.close()
         parent.close()

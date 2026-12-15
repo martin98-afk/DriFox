@@ -41,6 +41,60 @@ function parallel(jobs) {
     finally { collecting = false; }
     return request('parallel', null, {jobs:rows}).map(outcome);
 }
+function readAll(options = {}) {
+    const {path, maxLines = 2000, startline = 1} = options;
+    if (typeof path !== 'string' || !path) throw new Error('readAll 需要 path');
+    if (!Number.isInteger(maxLines) || maxLines < 1) throw new Error('readAll 的 maxLines 必须是正整数');
+    if (!Number.isInteger(startline) || startline < 1) throw new Error('readAll 的 startline 必须是正整数');
+    const parts = [];
+    let cursor = startline, saved = 0, next = null;
+    while (saved < maxLines) {
+        const want = Math.min(500, maxLines - saved);
+        const args = {path, startline: cursor, endline: cursor + want - 1};
+        if (options.show_line_numbers) args.show_line_numbers = true;
+        const page = tools.read(args);
+        const body = page.text ?? '';
+        const got = body === '' ? 0 : body.split('\\n').length;
+        if (body) parts.push(body);
+        saved += got;
+        next = page.next_startline ?? null;
+        if (next === null || got === 0 || next <= cursor) break;
+        cursor = next;
+    }
+    return {text: parts.join('\\n'), lines: saved, truncated: next !== null, next_startline: next};
+}
+function globAll(options = {}) {
+    const {total = 500, limit = 500, ...rest} = options;
+    if (!rest.pattern) throw new Error('globAll 需要 pattern');
+    if (!Number.isInteger(total) || total < 1) throw new Error('globAll 的 total 必须是正整数');
+    const perPage = Number.isInteger(limit) && limit > 0 ? Math.min(500, limit) : 500;
+    const items = [];
+    let offset = rest.offset ?? 0, next = null;
+    while (items.length < total) {
+        const page = tools.glob({...rest, offset, limit: Math.min(perPage, total - items.length)});
+        items.push(...(page.items || []));
+        next = page.next_offset ?? null;
+        if (next === null || next <= offset || items.length >= total) break;
+        offset = next;
+    }
+    return {items, truncated: next !== null, next_offset: next};
+}
+function listAll(options = {}) {
+    const {total = 500, limit = 500, ...rest} = options;
+    if (!Number.isInteger(total) || total < 1) throw new Error('listAll 的 total 必须是正整数');
+    const perPage = Number.isInteger(limit) && limit > 0 ? Math.min(500, limit) : 500;
+    const items = [];
+    let offset = rest.offset ?? 0, next = null;
+    while (items.length < total) {
+        const page = tools.list({...rest, offset, limit: Math.min(perPage, total - items.length)});
+        items.push(...(page.items || []));
+        next = page.next_offset ?? null;
+        if (next === null || next <= offset || items.length >= total) break;
+        offset = next;
+    }
+    return {items, truncated: next !== null, next_offset: next};
+}
+function budget() { return unwrap(request('budget', null, {})); }
 // 真并发：defer 只登记不执行，脚本让出控制权后由宿主批量执行再 resolve。
 const __pending = new Map();
 let __seq = 0;
@@ -76,6 +130,10 @@ const tools = new Proxy(Object.create(null), {
         if (key === 'names') return () => unwrap(request('names', null, {}));
         if (key === 'schema') return name => unwrap(request('schema', name, {}));
         if (key === 'search') return query => unwrap(request('search', query, {}));
+        if (key === 'readAll') return readAll;
+        if (key === 'globAll') return globAll;
+        if (key === 'listAll') return listAll;
+        if (key === 'budget') return budget;
         if (typeof key !== 'string' || key === 'then') return undefined;
         return args => invoke(key, args, true);
     }

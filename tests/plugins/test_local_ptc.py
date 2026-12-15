@@ -517,3 +517,31 @@ def test_hidden_manifests_and_worktree_search(worker, tmp_path):
     """,
     )
     assert json.loads(output) == [["plugins/a/.drifox-plugin/plugin.json"], [".other/d.txt"], False, True], output
+
+
+def test_helpers_and_budget(worker, tmp_path):
+    (tmp_path / "long.txt").write_text("".join(f"L{i}\n" for i in range(1, 1201)), encoding="utf-8")
+    for i in range(3):
+        (tmp_path / f"p{i}.txt").write_text(str(i), encoding="utf-8")
+    output = invoke(
+        worker,
+        """
+        const all = tools.readAll({path:'long.txt', maxLines:500});
+        const page = tools.read({path:'long.txt', startline:1, endline:500});
+        const glob = tools.globAll({pattern:'*.txt', limit:2, total:10});
+        const budget = tools.budget();
+        emit({lines:all.lines, truncated:all.truncated, next:all.next_startline, pageNext:page.next_startline,
+              globCount:glob.items.length, globTruncated:glob.truncated, remaining:budget.remaining_calls, ms:budget.remaining_ms > 0});
+    """,
+    )
+    data = json.loads(output)
+    assert data["lines"] == 500 and data["truncated"] is True and data["next"] == 501, output
+    assert data["globCount"] == 4 and data["globTruncated"] is False, output
+    assert isinstance(data["remaining"], int) and data["ms"] is True, output
+
+
+def test_error_location_and_last_emit(worker):
+    out = invoke(worker, "const a = null;\nconst b = a.missing;\nemit({step:1});\n")
+    assert "第 2 行" in out and "a.missing" in out, out
+    out = invoke(worker, "emit({done:1});\nnull.x;")
+    assert "第 2 行" in out and "失败前最后一次 emit" in out and '{"done":1}' in out, out
