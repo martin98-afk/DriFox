@@ -813,8 +813,8 @@
         },
         {
             "name": "system-ptc",
-            "description": "用独立 QuickJS 进程按会话权限编排内置、插件与 MCP 工具，仅将程序的最终输出返回模型。",
-            "version": "0.3.0",
+            "description": "用独立 QuickJS 进程按会话权限编排内置、插件与 MCP 工具，仅将程序的最终输出返回模型；可复用本地 .js 脚本。",
+            "version": "0.4.0",
             "author": "DriFox Team",
             "license": "GPL-3.0-or-later",
             "categories": [
