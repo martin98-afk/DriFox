@@ -39,8 +39,10 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-meter{display:inline-block;margin-left:auto;padding:3px 8px;border-radius:6px;color:var(--text-secondary);font-size:.857em;line-height:20px;font-variant-numeric:tabular-nums;white-space:nowrap;background:var(--sunken)}
 .ca-tile .ca-meter{margin-top:8px;padding:0;background:none}
 .ca-main .plugins-toolbar .plugins-summary{display:none}
-.caps .ca-close{display:grid;place-items:center;flex:none;width:32px;height:32px;border:0;border-radius:8px;padding:0;background:transparent;color:var(--text-secondary);transition:background .14s,color .14s}
-.ca-close svg{display:block;pointer-events:none}
+.caps .ca-close{position:relative;display:grid;place-items:center;flex:none;width:32px;height:32px;border:0;border-radius:8px;padding:0;background:transparent;color:var(--text-secondary);transition:background .14s,color .14s}
+.caps .ca-close::before,.caps .ca-close::after{content:'';position:absolute;left:50%;top:50%;width:14px;height:1.5px;border-radius:1px;background:currentColor}
+.caps .ca-close::before{transform:translate(-50%,-50%) rotate(45deg)}
+.caps .ca-close::after{transform:translate(-50%,-50%) rotate(-45deg)}
 .caps .ca-close:hover,.caps .ca-close:focus-visible{color:var(--text);background:var(--hover)}
 .caps .ca-close:active{background:var(--selected)}
 .ca-main.panes{display:flex;flex-direction:column;overflow:hidden}

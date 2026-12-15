@@ -636,9 +636,9 @@ class TitleBarModule(UIModule):
             QMenu::item:disabled {{ color: {Colors.TEXT_MUTED}; }}
             QMenu::separator {{ height: 1px; background: {Colors.DIVIDER_COLOR}; margin: 6px 10px; }}
         """)
-        rename = menu.addAction(AppIcon.EDIT.icon(), "重命名会话")
+        rename = menu.addAction(AppIcon.EDIT.icon(color=QColor(Colors.TEXT_PRIMARY)), "重命名会话")
         pin = menu.addAction(get_icon("取消置顶" if pinned else "置顶"), "取消置顶" if pinned else "置顶聊天")
-        share = menu.addAction(AppIcon.SHARE.icon(), "分享对话")
+        share = menu.addAction(AppIcon.SHARE.icon(color=QColor(Colors.TEXT_PRIMARY)), "分享对话")
         branch = menu.addAction(get_icon("分支"), "创建聊天分支")
         menu.addSeparator()
         archive = menu.addAction(get_icon("归档"), "归档")

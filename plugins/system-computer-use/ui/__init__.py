@@ -139,7 +139,7 @@ class _SettingsPage(QWidget):
         self.steps.setSuffix(" 步")
         self.steps.valueChanged.connect(lambda value: self._save("max_steps", value))
         self._row(access, "电脑控制", "关闭后工具不会读取屏幕或执行输入。", self.enabled)
-        self._row(access, "截图范围", "整个桌面可能包含其他应用和通知。", self.scope)
+        self._row(access, "访问范围", "整个桌面会允许读取桌面上的其他应用和通知。", self.scope)
         self._row(access, "批量操作上限", "限制一次执行中的连续动作数量。", self.steps)
         root.addWidget(access)
 

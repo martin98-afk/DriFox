@@ -62,17 +62,26 @@ function themeColor(name, fallback) {
 }
 function icon(name, size, color) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('data-kit-icon', name || '');
     svg.setAttribute('viewBox', '0 0 16 16');
     svg.setAttribute('width', String(size || 16));
     svg.setAttribute('height', String(size || 16));
     svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', color || themeColor('--text-secondary', '#b9b3c2'));
+    svg.style.stroke = color || 'var(--text-secondary, #b9b3c2)';
     svg.setAttribute('stroke-width', '1.5');
     svg.setAttribute('stroke-linecap', 'round');
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     svg.innerHTML = ICONS[name] || '';
     return svg;
+}
+/* Servo 不会因已渲染 SVG 的 stroke 变化而重绘（改属性/CSS 变量都只更新
+   computed style）；换肤时用克隆节点替换强制重绘，新节点按当前变量色绘制。 */
+function refreshIcons(root) {
+    for (const svg of (root || document).querySelectorAll('svg[data-kit-icon]')) {
+        const parent = svg.parentNode;
+        if (parent) parent.replaceChild(svg.cloneNode(true), svg);
+    }
 }
 
 /* ── 文本省略与高亮 ───────────────────────────────── */
@@ -179,6 +188,7 @@ window.__drifoxEvents = function (batch) {
 window.__applyTheme = function (css) {
     const style = document.getElementById('theme');
     if (style) style.textContent = css;
+    refreshIcons(document);
     fitAll();
 };
 

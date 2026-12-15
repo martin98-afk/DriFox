@@ -12,23 +12,8 @@ registerPage('capabilities', function (row) {
     const search=el('div','ca-search'), hint=el('span','ca-hint');
     hint.setAttribute('aria-hidden','true');search.append(q,hint);
     const close=button('',()=>bridge.invoke('capability:close'),'ca-close');
-    // Servo 的 SVG 内 stroke 不跟随 CSS color（会落成近黑，深色主题看不见），
-    // 必须给具体色值，并由 JS 负责在 hover / 换肤时重绘。
-    close.innerHTML='<svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 4.5L15.5 15.5M15.5 4.5L4.5 15.5" fill="none" stroke-width="1.6" stroke-linecap="round"/></svg>';
-    const cssVar=n=>(getComputedStyle(document.documentElement).getPropertyValue(n)||'').trim();
-    const paintClose=()=>{const path=close.querySelector('path');if(path)path.setAttribute('stroke',cssVar('--text-secondary')||'#b9b3c2');};
-    close.addEventListener('mouseenter',()=>{const path=close.querySelector('path');if(path)path.setAttribute('stroke',cssVar('--text')||'#e8e2f0');});
-    close.addEventListener('mouseleave',paintClose);
-    close.addEventListener('focus',()=>{const path=close.querySelector('path');if(path)path.setAttribute('stroke',cssVar('--text')||'#e8e2f0');});
-    close.addEventListener('blur',paintClose);
-    // 主题切换只换 CSS 变量、不重跑脚本：把重绘挂到 __applyTheme 上，
-    // 否则换肤后图标仍是上一次主题的色。
-    const prevApply=window.__applyTheme;
-    window.__applyTheme=function(css){if(prevApply)prevApply(css);paintClose();};
     close.title='关闭能力管理';close.setAttribute('aria-label',close.title);
     top.append(title,search,close);
-    // 入 DOM 后才能取到解析后的主题色，首帧着色必须放在 append 之后
-    paintClose();
     let narrow=innerWidth<=610, opened=false, share=45;
     window.addEventListener('resize',()=>{
         if(narrow===(innerWidth<=610))return;
