@@ -4079,7 +4079,9 @@ _SKELETON_CACHE_MAX = 48
 # v164：整卡按自然排版高度落位，只由 Qt 控制纵向滚动。
 # v165：工具标题三色改走 :root CSS 变量；工具图标输出深浅双 <img> 靠
 #   chart-dark 类切显隐（主题切换零重渲）。旧骨架无变量/无显隐规则必须失效。
-_SKELETON_CACHE_VERSION = 165
+# v166：简洁模式分组标题图标标记单色来源（data-group-icon-mono），供浅色主题
+#   反色；旧骨架无该属性，单色白图标在浅色底上不可见。JS 资产变更必须失效。
+_SKELETON_CACHE_VERSION = 166
 
 
 def _js_literal(value) -> str:

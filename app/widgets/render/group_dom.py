@@ -212,6 +212,8 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
         if (!g[2]) {
             var toolIcon = panel.querySelector('.tool-block img');
             var src = toolIcon ? toolIcon.getAttribute('src') : '';
+            var mono = !!toolIcon && toolIcon.classList.contains('dfx-ti-mono');
+            b.toggleAttribute('data-group-icon-mono', mono);
             if (b._groupIconSrc !== src) {
                 b._groupIconSrc = src;
                 b.toggleAttribute('data-qrc-icon', src.startsWith('qrc:'));

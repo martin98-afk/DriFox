@@ -31,7 +31,7 @@ CSS = '''
 .dfx-group-button[data-group-complete][aria-expanded=true]::after { transform:rotate(45deg); }
 .dfx-group-button[data-group-complete]::before {
  content:''; flex:0 0 auto; width:1em; height:1em; margin:0 calc((22px - 1em) / 2);
- background:var(--dfx-group-icon, url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2364758b' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5z'/%3E%3C/svg%3E")) center / contain no-repeat;
+ background:var(--dfx-group-icon, url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23333333' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5z'/%3E%3C/svg%3E")) center / contain no-repeat;
 }
 /* 摘要按内容宽，失败计数紧跟其后；不设 flex:1 —— 撑满会把「N 次失败」推到行尾。 */
 .dfx-group-button .dfx-group-label {
@@ -42,6 +42,10 @@ CSS = '''
 body.dfx-key-focus .dfx-group-button[data-group-complete]:focus .dfx-group-label { color:var(--text); }
 .dfx-group-button[data-group-complete]::before { opacity:.8; }
 html.chart-dark .dfx-group-button[data-group-complete]::before { filter:brightness(0) invert(.82); }
+/* 单色工具图标只嵌深色主题的纯白 SVG（正文 img.dfx-ti-mono 由骨架 CSS invert(.8)
+   转 #333）；组标题背景图不经过那个 img，浅色模式须同样反色，否则白图标贴在浅底上
+   几乎看不见。 */
+html:not(.chart-dark) .dfx-group-button[data-group-complete][data-group-icon-mono]::before { filter:invert(.8); }
 body.dfx-key-focus .dfx-group-button:focus .dfx-group-label { text-decoration:underline; }
 .dfx-group-button .dfx-group-fail { flex:none; color:var(--danger); }
 @media(prefers-reduced-motion:reduce){.dfx-group-button::before,.dfx-group-button::after {transition:none;}}
