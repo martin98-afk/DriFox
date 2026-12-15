@@ -49,7 +49,7 @@ _PROPERTIES = {
         "enum": list(_ACTIONS),
         "description": "通常先 list_windows，再用返回的 pid 和 window_id 调 get_state。",
     },
-    "tool_name": {"type": "string", "description": "action='call' 时的 CUA Driver 工具名。"},
+    "tool_name": {"type": "string", "description": "action='call' 时的 CUA Driver 工具名，可获取完整原始结果。"},
     "arguments": {"type": "object", "description": "可选的原生参数对象，与下方同名参数合并。"},
     "app": {"type": "string", "description": "应用名、bundle id 或窗口标题片段。"},
     "bundle_id": {"type": "string", "description": "launch_app 的精确应用 bundle id。"},
@@ -307,8 +307,10 @@ def _compact(name, text, payload):
             keys = ("name", "bundle_id", "pid", "active", "running", "kind") if field == "apps" else (
                 "app_name", "pid", "window_id", "title", "bounds", "is_on_screen", "on_current_space", "z_index"
             )
+            if not rows:
+                return text
             payload[field] = [{k: row[k] for k in keys if k in row} for row in rows]
-            return ""
+            return text.splitlines()[0] if text.startswith(("✅ Found", "Found ")) else text
     state = _state(payload)
     tree = state.get("tree_markdown")
     if name in ("get_window_state", "run_steps") and isinstance(tree, str) and tree and tree in text:
@@ -328,7 +330,7 @@ def _payload(output):
     try:
         value = json.loads(getattr(output, "structured_json", None) or "{}")
         return value if isinstance(value, dict) else {}
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return {}
 
 
@@ -342,7 +344,7 @@ def _result(output, name="", payload=None):
     structured = getattr(output, "structured_json", None)
     failed = bool(getattr(output, "is_error", False))
     if structured:
-        if payload and not failed and payload.get("ok") is not False:
+        if payload and name in {"list_apps","list_windows","run_steps","get_window_state","set_window_frame"} and not failed and payload.get("ok") is not False:
             text = _compact(name, text, payload)
             structured = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         text = f"{text}\n\n{structured}".strip()
@@ -392,7 +394,8 @@ def _execute(ctx, config, name, args, raw):
     # 不向 UI 传递输入内容、脚本、剪贴板或完整参数。
     info = dict(action=name, target=(args.get("pid"), args.get("window_id")),
                 steps=[s.get("tool") for s in steps if isinstance(s, dict)])
-    if not _lock.acquire(blocking=False):
+    queued = not _lock.acquire(blocking=False)
+    if queued:
         _publish(key, "queued", **info)
         while not _lock.acquire(timeout=0.1):
             if _cancelled(ctx):
@@ -400,7 +403,8 @@ def _execute(ctx, config, name, args, raw):
                 return ToolResult(False, error="排队操作已取消")
     try:
         # 排队期间用户可能关闭控制或缩小范围。
-        config = _config(ctx)
+        if queued:
+            config = _config(ctx)
         if (_cancelled(ctx) or not config.get("enabled") or scope != config.get("capture_scope", "window")
                 or len(steps) > _step_limit(config)):
             _publish(key, "hide")

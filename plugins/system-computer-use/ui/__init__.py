@@ -8,6 +8,7 @@ from pathlib import Path
 from PyQt5.QtCore import QThread, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QFont
 from PyQt5.QtWidgets import (
+    QApplication,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -22,6 +23,7 @@ from qfluentwidgets import SwitchButton, isDarkTheme
 from app.plugins.sdk import caps_for
 
 _NAME = "system-computer-use"
+_progress = None
 
 
 class _Probe(QThread):
@@ -74,6 +76,8 @@ class _SettingsPage(QWidget):
     def _save(self, key, value):
         if self.write:
             self.write(key, value)
+        if _progress and key in {"show_progress", "enabled", "show_preview", "capture_scope"}:
+            _progress.configure(key, value)
 
     def _build(self):
         dark = isDarkTheme()
@@ -129,6 +133,7 @@ class _SettingsPage(QWidget):
 
         access = self._section("访问设置", bg, border, fg)
         self.enabled = SwitchButton("关闭", access)
+        self.enabled.setTextColor("#263852", "#E7EEFC")
         self.enabled.checkedChanged.connect(self._enabled_changed)
         self.scope = QComboBox(access)
         self.scope.addItem("指定应用窗口", "window")
@@ -142,6 +147,24 @@ class _SettingsPage(QWidget):
         self._row(access, "访问范围", "整个桌面会允许读取桌面上的其他应用和通知。", self.scope)
         self._row(access, "批量操作上限", "限制一次执行中的连续动作数量。", self.steps)
         root.addWidget(access)
+
+        feedback = self._section("操作反馈", bg, border, fg)
+        self.feedback = {}
+        for key, title, detail in (
+            ("show_progress", "操作小窗", "每个会话独立显示。多个标签同时请求时，按次排队使用桌面。"),
+            ("show_preview", "显示最近截图", "仅复用指定应用窗口的截图，可能显示敏感信息。"),
+            ("show_cursor", "AI 光标", "驱动支持时，在下次操作时显示光标和会话标记。"),
+        ):
+            switch = SwitchButton(feedback)
+            switch.setOnText("开启")
+            switch.setOffText("关闭")
+            switch.setTextColor("#263852", "#E7EEFC")
+            self.feedback[key] = switch
+            switch.checkedChanged.connect(lambda checked, k=key: self._save(k, bool(checked)))
+            self._row(feedback, title, detail, switch)
+        self.feedback["show_progress"].checkedChanged.connect(self._sync_preview)
+        self.scope.currentIndexChanged.connect(self._sync_preview)
+        root.addWidget(feedback)
 
         system = self._section("系统权限与驱动", bg, border, fg)
         info = QLabel(self._permission_text(), system)
@@ -191,7 +214,8 @@ class _SettingsPage(QWidget):
     def _row(self, frame, title, detail, control):
         row, copy = QHBoxLayout(), QVBoxLayout()
         copy.setSpacing(2)
-        for text, style in ((title, "font-weight:600"), (detail, "color:palette(mid); font-size:11px")):
+        muted = "#AAB4C5" if isDarkTheme() else "#65738A"
+        for text, style in ((title, "font-weight:600; font-size:13px"), (detail, f"color:{muted}; font-size:12px")):
             label = QLabel(text, frame)
             label.setWordWrap(True)
             label.setStyleSheet(f"{style}; border:none; background:transparent;")
@@ -213,7 +237,19 @@ class _SettingsPage(QWidget):
             value = max(1, min(30, int(self._get("max_steps", 12))))
         except ValueError, TypeError:
             value = 12
+        self.steps.blockSignals(True)
         self.steps.setValue(value)
+        self.steps.blockSignals(False)
+        for key, switch in self.feedback.items():
+            switch.blockSignals(True)
+            switch.setChecked(bool(self._get(key, key != "show_preview")))
+            switch.blockSignals(False)
+        self._sync_preview()
+
+    def _sync_preview(self):
+        self.feedback["show_preview"].setEnabled(
+            self.feedback["show_progress"].isChecked() and self.scope.currentData() == "window"
+        )
 
     def _enabled_changed(self, value):
         self.enabled.setText("已启用" if value else "关闭")
@@ -258,6 +294,7 @@ class _SettingsPage(QWidget):
 
 
 def register_ui(registry):
+    global _progress
     registry.register_settings_tab(
         _NAME,
         "computer_use",
@@ -266,3 +303,16 @@ def register_ui(registry):
         priority=40,
         metadata={"description": "桌面访问范围、批量动作上限和驱动状态"},
     )
+    if isinstance(QApplication.instance(), QApplication) and hasattr(registry, "register_service"):
+        from .progress import Progress
+
+        _progress = Progress(caps_for("session.read", plugin=_NAME, surface="ui"))
+        registry.register_service(_NAME + ".progress", _progress, plugin_name=_NAME)
+
+
+def unload_ui(registry):
+    global _progress
+    if _progress:
+        _progress.stop()
+        _progress.deleteLater()
+        _progress = None

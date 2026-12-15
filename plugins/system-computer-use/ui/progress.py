@@ -163,11 +163,20 @@ class Progress(QObject):
         self.read_session = read_session
         self.notices = {}
         self.stopped = False
+        self.config = {}
         self.updated.connect(self.receive, Qt.QueuedConnection)
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.tick)
         QApplication.instance().aboutToQuit.connect(self.stop)
+
+    def configure(self, key, value):
+        self.config[key] = value
+        if key in ("show_progress","enabled") and not value:
+            self.reset()
+        elif key in ("show_preview", "capture_scope"):
+            for notice in self.notices.values():
+                notice.clear_frame()
 
     def _title(self, key):
         window, session, _ = key
@@ -181,7 +190,7 @@ class Progress(QObject):
 
     @pyqtSlot(object, str, object)
     def receive(self, key, phase, data):
-        if self.stopped:
+        if self.stopped or not self.config.get("enabled",True) or not self.config.get("show_progress", True):
             return
         if phase == "hide":
             self.remove(key)
@@ -194,6 +203,8 @@ class Progress(QObject):
             self.timer.start()
         if notice.phase == "closed":
             return
+        if not self.config.get("show_preview", True) or self.config.get("capture_scope", "window") != "window":
+            data = dict(data, preview=False, frame=None)
         notice.update_status(phase, data)
         self.arrange()
         if phase == "closed":

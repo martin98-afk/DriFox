@@ -1009,7 +1009,11 @@ class FileTreeModel(QAbstractItemModel):
 
 
 class FileTreeFilterProxy(QSortFilterProxyModel):
-    """文件树搜索过滤代理 — 仅根据文件名过滤"""
+    """文件树搜索过滤代理 — 按整树文件名命中集合过滤
+
+    命中集合由卡片异步整树扫描后经 ``set_match_results`` 投递（覆盖未展开
+    目录；只保留命中项与其祖先目录链，无命中的空目录不显示）。
+    """
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -1017,10 +1021,24 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
         self.setFilterRole(Qt.DisplayRole)
         self._search_text = ""
+        self._match_paths: set = set()  # 命中项（normcase 路径）
+        self._match_dirs: set = set()  # 命中项的祖先目录（normcase 路径）
+
+    @staticmethod
+    def _path_key(path: str) -> str:
+        return os.path.normcase(os.path.normpath(path))
 
     def set_search_text(self, text: str) -> None:
-        """按文件名子串筛选（大小写不敏感）；空串清除过滤"""
+        """开始/结束筛选（空串清除）；命中集合由 set_match_results 投递"""
         self._search_text = (text or "").strip()
+        self._match_paths = set()
+        self._match_dirs = set()
+        self.invalidateFilter()
+
+    def set_match_results(self, match_paths, match_dirs) -> None:
+        """投递命中项与祖先目录集合（路径格式内部归一）"""
+        self._match_paths = {self._path_key(p) for p in match_paths}
+        self._match_dirs = {self._path_key(p) for p in match_dirs}
         self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
@@ -1028,16 +1046,13 @@ class FileTreeFilterProxy(QSortFilterProxyModel):
         if not isinstance(model, FileTreeModel):
             return super().filterAcceptsRow(source_row, source_parent)
 
-        pattern = self._search_text
-        if not pattern:
+        if not self._search_text:
             return True
 
         idx = model.index(source_row, 0, source_parent)
-        name = model.data(idx, Qt.DisplayRole) or ""
-        # 只看名字本身是否命中；已加载目录若含匹配子项，由
-        # recursiveFilteringEnabled 自动接受。未加载目录不再乐观放行，
-        # 否则筛选时会把根下所有未展开目录都带出来，看起来一堆空文件夹。
-        return pattern.lower() in name.lower()
+        path = model.data(idx, model.COL_PATH) or ""
+        key = self._path_key(path)
+        return key in self._match_paths or key in self._match_dirs
 
 
 # ══════════════════════════════════════════════════════════

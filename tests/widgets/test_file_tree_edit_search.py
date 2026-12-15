@@ -500,6 +500,66 @@ class TestTreeSearch:
             card.deleteLater()
             QApplication.processEvents()
 
+    def test_unloaded_dir_matches_found_by_full_scan(self, tmp_path, monkeypatch):
+        import time
+
+        root = tmp_path / "root"
+        (root / "deep" / "sub").mkdir(parents=True)
+        (root / "deep2").mkdir()
+        (root / "empty_dir").mkdir()
+        (root / "deep" / "sub" / "target.py").write_text("x", encoding="utf-8")
+        (root / "deep2" / "hidden.py").write_text("x", encoding="utf-8")
+        (root / "other.py").write_text("x", encoding="utf-8")
+        card = self._make_card(root, monkeypatch)
+        try:
+            proxy = card._proxy_model
+            target = str(root / "deep" / "sub" / "target.py")
+            # 搜索前目标在未展开目录里，模型尚未加载
+            assert card._source_model.find_node(target) is None
+            card._search_edit.setText("target")
+            # 即时结果只覆盖已加载节点，此时还没有命中
+            assert proxy.rowCount(cards_mod.QModelIndex()) == 0
+            # 等整树扫描落地
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                if card._source_model.find_node(target) is not None:
+                    break
+                time.sleep(0.01)
+            QApplication.processEvents()
+            assert card._source_model.find_node(target) is not None
+            # 只显示命中链 deep → sub → target.py；空目录不显示
+            assert proxy.rowCount(cards_mod.QModelIndex()) == 1
+            deep_idx = proxy.index(0, 0, cards_mod.QModelIndex())
+            assert deep_idx.data() == "deep"
+            assert card._tree_view.isExpanded(deep_idx) is True
+            sub_idx = proxy.index(0, 0, deep_idx)
+            assert sub_idx.isValid() and sub_idx.data() == "sub"
+            assert card._tree_view.isExpanded(sub_idx) is True
+            file_idx = proxy.index(0, 0, sub_idx)
+            assert file_idx.isValid() and file_idx.data() == "target.py"
+            assert card._source_model.find_node(str(root / "empty_dir" / "target.py")) is None
+            # 索引已缓存：换词后防抖到期直接内存匹配，不再起扫描线程
+            assert card._name_index is not None
+            hidden = str(root / "deep2" / "hidden.py")
+            assert card._source_model.find_node(hidden) is None
+            card._search_edit.setText("hidden")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                if card._source_model.find_node(hidden) is not None:
+                    break
+                time.sleep(0.01)
+            QApplication.processEvents()
+            assert card._source_model.find_node(hidden) is not None
+            assert card._name_index_thread is None
+            card._close_search()
+            assert proxy.rowCount(cards_mod.QModelIndex()) > 1
+        finally:
+            card._cleanup_worker()
+            card.deleteLater()
+            QApplication.processEvents()
+
     def test_tree_uses_native_scrollbar(self, tmp_path, monkeypatch):
         from PyQt5.QtWidgets import QAbstractItemView
 

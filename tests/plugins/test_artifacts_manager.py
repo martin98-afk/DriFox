@@ -519,6 +519,28 @@ def test_panel_row_renders_two_line_description(panel):
     assert desc._display_lines[-1].endswith("…")
 
 
+def test_collapsed_strip_recovers_when_width_settles_after_mount(qapp):
+    """首次挂载：update 早于布局时先算出空槽 +N，布局给出真实宽度后必须自己恢复缩略图"""
+    from PyQt5.QtWidgets import QVBoxLayout, QWidget
+
+    host = QWidget()
+    host.resize(924, 300)
+    lay = QVBoxLayout(host)
+    lay.setContentsMargins(0, 0, 0, 0)
+    panel = InlineArtifactPanel()
+    lay.addWidget(panel)
+    try:
+        panel.update_artifacts(_img_items(2))
+        host.show()
+        qapp.processEvents()
+        qapp.processEvents()
+        thumbs, overflow = _strip_parts(panel)
+        assert len(thumbs) == 2 and overflow == [], "布局完成后应直接显示缩略图，而不是 +2"
+    finally:
+        panel.deleteLater()
+        host.deleteLater()
+
+
 def test_collapsed_strip_has_no_text_and_shows_description_in_tooltip(panel):
     """折叠态不放文字：说明只进缩略图 tooltip，缩略图用大图方格"""
     panel.update_artifacts([

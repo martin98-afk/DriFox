@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -83,7 +84,7 @@ from .preview import (
     _wrap_icon,
     detect_kind,
 )
-from .scanner import _DirEntry, _TreeScanner
+from .scanner import _DirEntry, _TreeScanner, build_name_index, match_name_index, scan_directory
 from .sticky_scroll import StickyScrollOverlay
 from .tree_widget import (
     FileTreeFilterProxy,
@@ -99,6 +100,10 @@ icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
 
 # 恢复队列队首目录等待扫描的超时秒数（超时跳过，防单个异常目录堵死整队）
 _EXPAND_WAIT_TIMEOUT_S = 3.0
+# 文件名索引 TTL：过期后先用旧索引即时出结果，后台重建供下次使用
+_NAME_INDEX_TTL_S = 30.0
+# 命中链自动 populate/展开的目录上限（命中过多时限制工作量，继续输入缩窄）
+_SEARCH_AUTO_DIRS = 120
 
 # _stack 页索引
 _PAGE_TREE = 0
@@ -672,6 +677,22 @@ class FileTreeCard(QWidget):
         search_row.addWidget(self._search_edit, 1)
         self._search_bar.hide()
 
+        # 别名索引缓存：整树只扫一次（后台），之后每次输入纯内存匹配；
+        # 过期/磁盘变更后重建（重建期间先用旧索引出结果）
+        self._name_index: Optional[dict] = None
+        self._name_index_root = ""
+        self._name_index_at = 0.0
+        self._name_index_thread: Optional[threading.Thread] = None
+        self._name_index_box: Optional[dict] = None
+        self._name_index_poll = QTimer(self)
+        self._name_index_poll.setInterval(40)
+        self._name_index_poll.timeout.connect(self._poll_name_index)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(self._run_tree_search)
+        self._search_pattern = ""
+
         self._search_sc = QShortcut(QKeySequence.Find, self._tree_view)
         self._search_sc.setContext(Qt.WidgetShortcut)
         self._search_sc.activated.connect(self._open_search)
@@ -708,7 +729,7 @@ class FileTreeCard(QWidget):
             panel.hide()
             panel.clear()
 
-    # ── 树内按文件名筛选 ──
+    # ── 树内按文件名筛选（整树，含未展开目录） ──
 
     def _toggle_search(self) -> None:
         if self._search_bar.isVisible():
@@ -722,6 +743,8 @@ class FileTreeCard(QWidget):
         self._search_edit.selectAll()
 
     def _close_search(self) -> None:
+        self._search_timer.stop()
+        self._search_pattern = ""
         self._search_edit.blockSignals(True)
         self._search_edit.clear()
         self._search_edit.blockSignals(False)
@@ -732,33 +755,136 @@ class FileTreeCard(QWidget):
     def _on_search_text_changed(self, text: str) -> None:
         pattern = text.strip()
         self._proxy_model.set_search_text(pattern)
-        if pattern:
-            self._expand_search_matches()
+        self._search_timer.stop()
+        self._search_pattern = pattern
+        if not pattern:
+            return
+        # 即时反馈：已加载节点先按名字匹配（纯内存）；未展开目录里的匹配
+        # 由防抖后的索引查询补齐（首次会后台建一次整树文件名索引，之后复用）
+        matches, dirs = self._quick_loaded_matches(pattern)
+        self._proxy_model.set_match_results(matches, dirs)
+        self._expand_search_matches(dirs)
+        self._search_timer.start()
 
-    def _expand_search_matches(self) -> None:
-        """筛选命中时展开已加载目录里的匹配分支；不触发懒加载扫描"""
-        pending: List[QModelIndex] = []
-        stack = [QModelIndex()]
-        while stack:
-            parent = stack.pop()
+    def _quick_loaded_matches(self, pattern: str):
+        """已加载模型内即时匹配：直接走 Python 节点树，避免 model.data 往返"""
+        needle = pattern.lower()
+        matches: set = set()
+        dirs: set = set()
+
+        def walk(nodes):
+            for node in nodes or ():
+                if needle in node.name.lower():
+                    matches.add(node.path)
+                    self._add_ancestor_dirs(dirs, node.path)
+                if node.is_dir and node.loaded:
+                    walk(node.children)
+
+        walk(self._source_model._root_entries)
+        return matches, dirs
+
+    def _add_ancestor_dirs(self, dirs: set, path: str) -> None:
+        """把 path 的祖先目录（不含项目根）加入 dirs"""
+        root_key = (
+            os.path.normcase(os.path.normpath(self._project_root)) if self._project_root else ""
+        )
+        cur = os.path.dirname(os.path.normpath(path))
+        while cur:
+            if os.path.normcase(cur) == root_key:
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            dirs.add(cur)
+            cur = parent
+
+    def _invalidate_name_index(self) -> None:
+        """磁盘变更后作废缓存索引（下次搜索重建）"""
+        self._name_index = None
+        self._name_index_root = ""
+        self._name_index_at = 0.0
+
+    def _run_tree_search(self) -> None:
+        """防抖到期：用文件名索引匹配当前词（索引未建/过期则后台建一次）"""
+        pattern = self._search_edit.text().strip()
+        if not pattern or not self._project_root:
+            return
+        root_key = os.path.normcase(os.path.normpath(self._project_root))
+        index = self._name_index
+        same_root = index is not None and self._name_index_root == root_key
+        if same_root:
+            # 有过期的索引也先用（即时出结果），过期/缺失时后台重建供下次用
+            self._apply_tree_search(match_name_index(index, pattern))
+        fresh = same_root and (time.monotonic() - self._name_index_at) <= _NAME_INDEX_TTL_S
+        if not fresh:
+            self._start_name_index_build()
+
+    def _start_name_index_build(self) -> None:
+        """后台建整树文件名索引（同一时刻只跑一个；结果按当前项目校验）"""
+        thread = self._name_index_thread
+        if thread is not None and thread.is_alive():
+            return
+        root = self._project_root
+        box: dict = {}
+
+        def _work():
             try:
-                rows = self._source_model.rowCount(parent)
-            except Exception:
+                box["index"] = build_name_index(root)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[FileTree] 建文件名索引失败（忽略）: {exc}")
+
+        thread = threading.Thread(target=_work, daemon=True)
+        thread.start()
+        self._name_index_thread = thread
+        self._name_index_box = box
+        self._name_index_poll.start()
+
+    def _poll_name_index(self) -> None:
+        thread = self._name_index_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._name_index_poll.stop()
+        box = self._name_index_box
+        self._name_index_thread = None
+        self._name_index_box = None
+        index = (box or {}).get("index")
+        if not index:
+            return
+        root_key = os.path.normcase(os.path.normpath(self._project_root or ""))
+        if os.path.normcase(os.path.normpath(index.get("root") or "")) != root_key:
+            return  # 项目已切走：丢弃旧项目的索引
+        self._name_index = index
+        self._name_index_root = root_key
+        self._name_index_at = time.monotonic()
+        pattern = self._search_edit.text().strip()
+        if pattern and pattern == self._search_pattern:
+            self._apply_tree_search(match_name_index(index, pattern))
+
+    def _apply_tree_search(self, result: dict) -> None:
+        """应用匹配结果：过滤集合 + 限量加载并展开命中目录链"""
+        matches = result.get("matches") or []
+        dirs = result.get("dirs") or []
+        self._proxy_model.set_match_results(matches, dirs)
+        ordered = sorted(dirs, key=lambda p: p.count(os.sep))[:_SEARCH_AUTO_DIRS]
+        # 由浅到深把命中链上的目录加载进模型，未展开目录里的匹配文件才可见
+        for dir_path in ordered:
+            node = self._source_model.find_node(dir_path)
+            if node is None or node.loaded:
                 continue
-            for row in range(rows):
-                idx = self._source_model.index(row, 0, parent)
-                if not idx.isValid() or not idx.data(FileTreeModel.COL_IS_DIR):
-                    continue
-                node = self._source_model.find_node(idx.data(FileTreeModel.COL_PATH))
-                if node is None or not node.loaded:
-                    continue
-                pending.append(idx)
-                stack.append(idx)
-        for src_idx in pending:
+            self._source_model.populate_children(dir_path, scan_directory(dir_path))
+        self._expand_search_matches(ordered)
+
+    def _expand_search_matches(self, dir_paths) -> None:
+        """展开命中链上的祖先目录（由浅到深）"""
+        for dir_path in sorted(dir_paths, key=lambda p: p.count(os.sep)):
+            node = self._source_model.find_node(dir_path)
+            if node is None or not getattr(node, "is_dir", False):
+                continue
+            src_idx = self._source_model._index_for_node(node)
+            if not src_idx.isValid():
+                continue
             proxy_idx = self._proxy_model.mapFromSource(src_idx)
-            if not proxy_idx.isValid():
-                continue
-            if self._proxy_model.rowCount(proxy_idx) > 0 and not self._tree_view.isExpanded(proxy_idx):
+            if proxy_idx.isValid() and not self._tree_view.isExpanded(proxy_idx):
                 self._tree_view.expand(proxy_idx)
 
     def _setup_model(self):
@@ -1439,6 +1565,7 @@ class FileTreeCard(QWidget):
 
     def _on_dir_changed_externally(self, dir_path: str):
         logger.debug(f"[FileTree] 外部变更: {dir_path}")
+        self._invalidate_name_index()
         # 根目录自身在 model 中无节点（_root_entries 只含根下条目），需单独处理
         is_root = os.path.normpath(dir_path) == os.path.normpath(self._project_root)
         if not is_root:
@@ -1999,6 +2126,7 @@ class FileTreeCard(QWidget):
     # ── 刷新与关闭 ──
 
     def _on_refresh(self):
+        self._invalidate_name_index()
         # 预览态：刷新当前预览文件（文件被外部改动可即时看），不动目录树
         if self._preview_page is not None and self._stack.currentIndex() == _PAGE_PREVIEW:
             if not self._preview_page.reload_current():

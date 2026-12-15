@@ -512,6 +512,7 @@ class InlineArtifactPanel(QWidget):
         self._summary_label.setVisible(False)
         strip_box.addWidget(self._summary_label)
         self._thumb_strip.setVisible(False)
+        self._thumb_strip.installEventFilter(self)
         layout.addWidget(self._thumb_strip)
 
         # 列表容器：同款浅底圆角卡片；不用 QScrollArea（sizeHint 缓存失真，见模块注释），全量展示
@@ -696,6 +697,10 @@ class InlineArtifactPanel(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         """可见瞬间对账高度（欠账补 emit，契约同 InlineTodoPanel.showEvent）"""
         super().showEvent(event)
+        if self._collapsed and self._items:
+            images = sum(1 for it in self._items if it["kind"] == "image")
+            if images and self._collapsed_slot_count(images) != self._strip_slot_count:
+                self._rebuild_thumb_strip()
         lay = self.layout()
         if lay is not None:
             lay.invalidate()
@@ -705,6 +710,21 @@ class InlineArtifactPanel(QWidget):
         else:
             self._schedule_thumb_decode()
         self.heightChanged.emit()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt 命名
+        """缩略图带实际拿到宽度后重算槽位。
+
+        构造/初次挂载时 ``_thumb_strip`` 还是默认宽度，update_artifacts 建的
+        是「空槽 +N」布局；宿主布局完成后的 resize 不经过面板 resizeEvent，
+        必须监听子控件自身，否则要等一次折叠/展开才恢复缩略图。
+        """
+        if obj is self._thumb_strip and event.type() == QEvent.Resize:
+            if self._collapsed and self._items:
+                images = sum(1 for it in self._items if it["kind"] == "image")
+                if images and self._collapsed_slot_count(images) != self._strip_slot_count:
+                    self._rebuild_thumb_strip()
+                    self._emit_height_chain()
+        return super().eventFilter(obj, event)
 
     # ── 数据 ──
 
