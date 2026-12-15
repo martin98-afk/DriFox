@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from loguru import logger
 from PyQt5.QtCore import pyqtSignal
 
@@ -142,6 +144,84 @@ class MarketplacePage(WebUIPage):
 
     def rpc_proxy_mode(self, mode: str = "") -> dict:
         return self._ctl.proxy_mode(str(mode or ""))
+
+    # ── RPC：窗口拖动（网页 title 区） ─────────────────────
+
+    def rpc_drag_window(self) -> dict:
+        """网页 title 区按住拖动 → 带动宿主窗口移动
+
+        Windows 复用主窗口标题栏的 _start_system_move（原生 SC_MOVE，带边缘分屏）；
+        其它平台 RPC 已脱离鼠标事件上下文，Qt 的 startSystemMove 会失效，
+        改用光标轮询移动窗口，并复用主窗既有的拖拽节流。
+        """
+        try:
+            win = self.window()
+            if win is None or win.isMaximized() or win.isFullScreen():
+                return {"ok": True}
+            if sys.platform == "win32":
+                from PyQt5.QtGui import QCursor
+
+                bar = getattr(win, "titleBar", None)
+                starter = getattr(bar, "_start_system_move", None)
+                if callable(starter):
+                    starter(QCursor.pos())
+                    return {"ok": True}
+            self._start_pointer_window_drag(win)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[Marketplace] 窗口拖动失败: {e}")
+        return {"ok": True}
+
+    def rpc_drag_window_end(self) -> dict:
+        self._stop_pointer_window_drag()
+        return {"ok": True}
+
+    def _start_pointer_window_drag(self, win) -> None:
+        from PyQt5.QtCore import QTimer, Qt
+        from PyQt5.QtGui import QCursor
+        from PyQt5.QtWidgets import QApplication
+
+        if getattr(self, "_win_drag_timer", None) is not None:
+            return
+        if not (QApplication.mouseButtons() & Qt.LeftButton):
+            return
+        start_cursor = QCursor.pos()
+        start_pos = win.pos()
+        start_hook = getattr(win, "_on_window_drag_start", None)
+        end_hook = getattr(win, "_on_window_drag_end", None)
+        self._win_drag_end_hook = end_hook
+        if callable(start_hook):
+            start_hook()
+
+        timer = QTimer(self)
+        timer.setInterval(16)
+
+        def _tick() -> None:
+            if not (QApplication.mouseButtons() & Qt.LeftButton):
+                self._stop_pointer_window_drag()
+                return
+            win.move(start_pos + (QCursor.pos() - start_cursor))
+
+        timer.timeout.connect(_tick)
+        self._win_drag_timer = timer
+        timer.start()
+
+    def _stop_pointer_window_drag(self) -> None:
+        timer = getattr(self, "_win_drag_timer", None)
+        if timer is None:
+            return
+        self._win_drag_timer = None
+        try:
+            timer.stop()
+            timer.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+        end_hook = getattr(self, "_win_drag_end_hook", None)
+        self._win_drag_end_hook = None
+        if callable(end_hook):
+            try:
+                end_hook()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[Marketplace] 窗口拖动收尾失败: {e}")
 
     # ── RPC：关闭 ───────────────────────────────────────────
 

@@ -145,6 +145,45 @@ if (app.nav && app.search) {
     app.nav.classList.add('mk-nav-search');
 }
 
+/* 按住标题行拖窗口：网页面盖住了窗口标题栏，把按下+移动转给宿主发起系统移动 */
+(function installTitleDrag() {
+    const head = app.head;
+    if (!head) return;
+    let down = false;
+    let sx = 0;
+    let sy = 0;
+    let dragging = false;
+    const interactive = (node) => {
+        while (node && node !== head) {
+            const tag = (node.tagName || '').toUpperCase();
+            if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'A') return true;
+            if (node.classList && node.classList.contains('btn')) return true;
+            node = node.parentNode;
+        }
+        return false;
+    };
+    head.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || interactive(e.target)) return;
+        down = true;
+        sx = e.clientX;
+        sy = e.clientY;
+        if (e.preventDefault) e.preventDefault();
+    });
+    document.addEventListener('mousemove', (e) => {
+        if (!down) return;
+        if (Math.abs(e.clientX - sx) + Math.abs(e.clientY - sy) < 4) return;
+        down = false;
+        dragging = true;
+        call('drag_window', {});
+    });
+    document.addEventListener('mouseup', () => {
+        down = false;
+        if (!dragging) return;
+        dragging = false;
+        call('drag_window_end', {});
+    });
+})();
+
 /* ── 浏览页 ─────────────────────────────────────────────── */
 
 const browseView = el('div', 'mk-view');

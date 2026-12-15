@@ -3129,7 +3129,7 @@ class TabPanel(QWidget):
                 self._new_chat_label.setVisible(True)
                 self._new_more_btn.setVisible(True)
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.Alignment())
-                self._new_chat_row.layout().setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
+                self._new_chat_row.layout().setContentsMargins(8, 0, 6, 0)
             # 展开时恢复 个人 完整显示
             self._personal_account_row.set_show_only_avatar(False)
             if getattr(self, "_update_ready_row", None) is not None:

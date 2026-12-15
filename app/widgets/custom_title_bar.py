@@ -2065,10 +2065,8 @@ class CustomTitleBar(TitleBarBase):
             brand = getattr(self, "_titlebar_brand", None)
             if brand is not None:
                 brand.setVisible((not compact) and self.width() >= self._titlebar_brand_min_width())
-        elif hasattr(self, "_brand_row"):
-            # 非 mac 品牌行保持固定高度，避免拖动侧栏时品牌和导航纵向跳动。
-            self._brand_row.setFixedHeight(self.BRAND_ROW_HEIGHT)
-            self._brand_row.setVisible(width >= 90)
+        # 非 mac：品牌行常驻可见，紧凑态由 _layout_brand_row 收成只留折叠钮；
+        # 不能按宽度隐藏整行，折叠钮就在该行里。
         active._label.setVisible(not compact)
         if active._close_btn is not None:
             active._close_btn.setVisible(not compact)
