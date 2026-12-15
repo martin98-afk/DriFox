@@ -1,4 +1,4 @@
-"""本地程序化工具调用。子进程只持有 JSON 工具接口，不接收任何 Python 宿主对象。"""
+"""脚本调用。子进程只持有 JSON 工具接口，不接收任何 Python 宿主对象。"""
 
 import json
 import multiprocessing
@@ -326,7 +326,7 @@ def register(registry):
         impl=_impl,
         danger="safe",
         icon="programmatic",
-        cn_name="本地程序化调用",
+        cn_name="脚本调用",
         group="工具编排",
         description="按当前会话权限编排工具，每步分别检查权限",
         preview=lambda args: args.get("description", ""),

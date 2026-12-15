@@ -802,7 +802,7 @@
                 "tools": true
             },
             "display_name": {
-                "zh": "本地程序化工具调用"
+                "zh": "脚本调用"
             },
             "icon": {
                 "light": "icon.svg",
