@@ -133,16 +133,10 @@ const app = shell.mount({
     onTab: (key) => onTabClick(key),
 });
 
-const summaryNode = el('span', 'mk-summary');
-const headSlot = app.head.querySelector('.app-slot');
-if (headSlot) headSlot.appendChild(summaryNode);
-
-/* 搜索框挪到标签导航行右端（与 浏览/市场源/代理 同一行） */
-if (app.nav && app.search) {
-    const searchWrap = el('div', 'mk-search-wrap');
-    searchWrap.appendChild(app.search);
-    app.nav.appendChild(searchWrap);
-    app.nav.classList.add('mk-nav-search');
+/* 页签并入标题行（标题 / 页签胶囊 / 搜索 / 动作同一行），去掉独立导航行 */
+if (app.nav) {
+    app.head.classList.add('mk-head-merged');
+    app.head.insertBefore(app.nav, app.head.querySelector('.app-slot'));
 }
 
 /* 按住标题行拖窗口：网页面盖住了窗口标题栏，把按下+移动转给宿主发起系统移动 */
@@ -1478,13 +1472,7 @@ function applyState() {
     pluginMap = new Map();
     for (const p of state.plugins || []) pluginMap.set(p.name, p);
 
-    const counts = state.counts || {};
-    const total = counts.all || 0;
     const updates = state.update_count || 0;
-    summaryNode.textContent = '';
-    summaryNode.appendChild(document.createTextNode(total + ' 个插件 · '));
-    summaryNode.appendChild(el('span', updates > 0 ? 'mk-warn' : '', updates + ' 个待更新'));
-
     updateAllBtn.hidden = updates <= 0;
     updateBadge.hidden = updates <= 0;
     updateBadge.textContent = String(updates);

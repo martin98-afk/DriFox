@@ -2445,7 +2445,9 @@ class MessageCard(SimpleCardWidget):
             self._file_strip = QWidget(self)
             FlowLayout(self._file_strip, spacing=6, alignment=Qt.AlignRight, margins=2)
             main = self.layout()
-            main.insertWidget(main.indexOf(self._footer_wrap), self._file_strip)
+            # 限制 FlowLayout 的纵向扩展，避免短会话的剩余空间被附件栏占满。
+            # 保留按宽度计算高度的能力，窗口变窄时附件仍可换行。
+            main.insertWidget(main.indexOf(self._footer_wrap), self._file_strip, 0, Qt.AlignTop)
         chip = AttachmentChip(path, self._file_strip, readonly_name=self._attachment_names[path])
         self._file_strip.layout().addWidget(chip)
         self._file_chips.append(chip)

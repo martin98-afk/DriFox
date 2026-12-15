@@ -40,7 +40,7 @@ class HistoryPage(WebUIPage):
         self._tab = "history"
         self._filter = _FILTER_ALL
         self._preferences: dict[str, Any] = {
-            "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent"
+            "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent", "layout": "group"
         }
         self._member_lookup: dict[str, dict] = {}
         super().__init__(parent)
@@ -257,7 +257,7 @@ class HistoryPage(WebUIPage):
     def rpc_preferences(self, values: dict | None = None) -> dict:
         if not isinstance(values, dict):
             return self._result(False)
-        allowed = {"pinned", "folded", "hidden", "aliases", "sort"}
+        allowed = {"pinned", "folded", "hidden", "aliases", "sort", "layout"}
         self._preferences.update({key: value for key, value in values.items() if key in allowed})
         return self._result(True)
 
@@ -376,8 +376,11 @@ class HistoryPage(WebUIPage):
         view = self.view
         point = view.mapToGlobal(QPoint(round(x), round(y))) if view else self.mapToGlobal(QPoint(0, 0))
         chosen = menu.exec_(point)
-        if chosen is not None and chosen.data() is not None:
-            self.emit("menu-choice", {"id": id, "index": int(chosen.data())})
+        index = getattr(menu, "picked_index", None)
+        if index is None and chosen is not None:
+            index = chosen.data()
+        if index is not None:
+            self.emit("menu-choice", {"id": id, "index": int(index)})
 
     def rpc_close(self) -> dict:
         self.closed.emit()

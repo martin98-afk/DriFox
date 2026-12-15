@@ -144,9 +144,15 @@ html, body { overflow: hidden; }
 .tree-body .more:hover { color: var(--accent); }
 .tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .tree-body .history .caption, .tree-body .archived .caption { flex: 1; }
-#root .tree-body .chat-more { width: 3.7em; font-size: .82em; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
-#root .chat-more svg, #root .list-item:hover .time, #root .chat-more:focus .time { display: none; }
-#root .list-item:hover .chat-more svg, #root .chat-more:focus svg { display: block; }
+#root .tree-body .chat-side { flex: none; display: flex; align-items: center; justify-content: flex-end; min-width: 3.7em; height: 100%; }
+#root .tree-body .chat-side .time { font-size: .82em; color: var(--text-secondary); font-variant-numeric: tabular-nums; padding-right: 4px; }
+#root .tree-body .chat-actions { display: none; align-items: center; gap: 1px; flex: none; }
+#root .tree-body .list-item:hover .chat-side .time,
+#root .tree-body .list-item:focus-within .chat-side .time { display: none; }
+#root .tree-body .list-item:hover .chat-actions,
+#root .tree-body .list-item:focus-within .chat-actions { display: flex; }
+#root .row-action { width: 26px; height: 26px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
+#root .row-action:hover { color: var(--text); background: var(--hover); }
 #root .reset-filter { gap: 3px; color: var(--accent); font-size: .92em; }
 #root .reset-filter svg { width: 12px; }
 .tree-foot { margin-top: 4px; border-top: 1px solid var(--border); padding-top: 2px; color: var(--text-secondary); font-size: .94em; }

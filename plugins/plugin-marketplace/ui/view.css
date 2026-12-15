@@ -3,25 +3,41 @@
 /* 与能力管理页同一外壳：透明底，底色由宿主面板提供（.app 内边距走 kit 统一值） */
 html, body { overflow: hidden; }
 #root { height: 100%; min-height: 0; }
+/* 与迁移前 Qt 版一致：内容最大宽度 1080px，在宿主面板内水平居中 */
+.app { width: 100%; max-width: 1080px; margin: 0 auto; }
+.app-body { padding: 10px 0 16px; }
 .app-body.mk-locked { overflow: hidden; }
 
-/* ── 搜索框（标签导航行右端） ─────────────────────── */
-.app-nav.mk-nav-search { align-items: center; overflow: visible; }
-.mk-search-wrap {
-    flex: 0 1 320px;
-    min-width: 140px;
-    margin-left: auto;
-    display: flex;
-    align-items: center;
-    padding: 4px 0;
+/* ── 顶栏：标题 / 页签胶囊 / 搜索 / 动作合并为一行 ─── */
+.app-head.mk-head-merged { padding: 5px 0; gap: 10px; border-bottom: 1px solid var(--border); }
+.mk-head-merged .app-nav {
+    gap: 2px;
+    padding-left: 10px;
+    border-left: 1px solid var(--border);
+    border-bottom: 0;
+    overflow: visible;
 }
-.mk-search-wrap .search { max-width: none; width: 100%; }
+.mk-head-merged .tab {
+    padding: 4px 9px;
+    border-bottom: 0;
+    border-radius: var(--r-sm);
+    font-size: .96em;
+}
+.mk-head-merged .tab[aria-pressed="true"] {
+    background: var(--selected);
+    border-bottom-color: transparent;
+    font-weight: var(--fw-semibold);
+}
+.mk-head-merged .app-slot { justify-content: flex-end; min-width: 110px; }
+.mk-head-merged .app-slot.end { margin-left: auto; }
+.mk-head-merged .search { flex: 0 1 210px; min-width: 110px; margin-left: auto; }
+.mk-head-merged .search input { padding: 5px 28px 5px 30px; border-radius: 8px; font-size: .92em; }
+.mk-head-merged .search svg { left: 9px; }
+.mk-head-merged .search .hint { left: 30px; right: 28px; font-size: .9em; }
 /* 顶栏图标按钮与能力管理关闭按钮同规格：32×32、8px 圆角 */
 .app-head .btn.icon.sm { width: 32px; height: 32px; min-height: 32px; border-radius: 8px; }
 
 /* ── 顶栏附加元素 ─────────────────────────────────── */
-.mk-summary { color: var(--text-secondary); font-size: .82em; white-space: nowrap; }
-.mk-warn { color: var(--warn); }
 .mk-bub {
     position: absolute;
     top: -4px;
@@ -45,22 +61,23 @@ html, body { overflow: hidden; }
 
 /* ── 浏览页工具条 ─────────────────────────────────── */
 .mk-toolbar { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
-.mk-segs { display: inline-flex; gap: 5px; }
+.mk-segs { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: var(--sunken); }
 .mk-seg {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    border: 1px solid var(--border);
+    border: 0;
     background: transparent;
     color: var(--text-secondary);
-    font-size: .929em;
-    padding: 6px 10px;
-    border-radius: 7px;
+    font-size: .92em;
+    padding: 4px 10px;
+    border-radius: 6px;
     white-space: nowrap;
 }
 .mk-seg:hover { color: var(--text); background: var(--hover); }
-.mk-seg.on { background: var(--selected); color: var(--accent); }
+.mk-seg.on { background: var(--panel); color: var(--accent); font-weight: var(--fw-semibold); box-shadow: var(--shadow-sm); }
 .mk-seg .n { color: var(--text-muted); font-size: .82em; font-variant-numeric: tabular-nums; }
+.mk-seg.on .n { color: color-mix(in srgb, var(--accent) 70%, var(--text-muted)); }
 .mk-seg .y {
     padding: 0 5px;
     border-radius: var(--r-pill);
@@ -167,16 +184,16 @@ html, body { overflow: hidden; }
 .mk-fdfoot .btn { width: 100%; justify-content: center; }
 
 /* ── 精选分组 ─────────────────────────────────────── */
-.mk-section-head { display: flex; align-items: baseline; gap: 8px; margin: 2px 0 -2px; }
-.mk-section-title { font-size: 1.02em; font-weight: var(--fw-semibold); }
-.mk-section-count { font-size: .8em; color: var(--text-muted); }
-.mk-more { margin-left: auto; border: 0; background: none; color: var(--accent); font-size: .82em; padding: 0; }
+.mk-section-head { display: flex; align-items: baseline; gap: 6px; margin: 4px 0 0; }
+.mk-section-title { font-size: .95em; font-weight: var(--fw-semibold); }
+.mk-section-count { font-size: .82em; color: var(--text-muted); }
+.mk-more { margin-left: auto; border: 0; background: none; color: var(--accent); font-size: .86em; padding: 0; }
 
 /* ── 卡片网格 ─────────────────────────────────────── */
 .mk-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 14px;
+    gap: 12px;
     align-content: start;
 }
 @media (max-width: 900px) {
@@ -387,7 +404,7 @@ html, body { overflow: hidden; }
 .mk-acts { flex: none; display: flex; gap: 3px; }
 
 /* ── 代理页 ───────────────────────────────────────── */
-.mk-proxy-view { max-width: 760px; gap: 14px; }
+.mk-proxy-view { gap: 14px; }
 .mk-pcard {
     padding: 14px 16px;
     border: 1px solid var(--border);
@@ -500,7 +517,6 @@ html, body { overflow: hidden; }
 }
 
 /* ── 补齐 ─────────────────────────────────────────── */
-.mk-summary { flex: none; }
 .mk-upd { position: relative; }
 .mk-ddesc { font-size: .92em; color: var(--text-secondary); line-height: 1.55; }
 .mk-acts .btn { width: 26px; height: 26px; min-height: 26px; padding: 0; }

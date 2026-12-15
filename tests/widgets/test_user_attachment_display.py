@@ -2,13 +2,16 @@
 
 from types import SimpleNamespace
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
 
 from app.core.conversation.chat_session import ChatSession
 from app.core.conversation.message_content import normalize_message
 from app.main_widget import OpenAIChatToolWindow as Window
 from app.widgets.message_card import MessageCard
+from app.widgets.modules.chat_area_module import ChatMessageLayout
+from app.widgets.ui_helpers import add_message_to_layout
 
 
 def _card(qtbot, raw, paths, content, images=None):
@@ -20,6 +23,37 @@ def _card(qtbot, raw, paths, content, images=None):
     card.show()
     QApplication.processEvents()
     return card
+
+
+def test_attachment_keeps_short_conversation_bottom_aligned(qtbot, tmp_path):
+    """助手回复折叠后，空白应留在首条消息上方，附件与操作行之间不能被撑开。"""
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(920, 720)
+    container = QWidget()
+    layout = ChatMessageLayout(container, area)
+    layout.setAlignment(Qt.AlignBottom)
+    area.setWidget(container)
+    area.show()
+
+    card = MessageCard(role="user")
+    card.set_input_attachments("查看目录", [str(tmp_path)], [], f"查看目录\n{tmp_path}")
+    card.finish_streaming()
+    add_message_to_layout(card, layout)
+    card.sync_width()
+    reply = QWidget()
+    reply.setFixedHeight(800)
+    layout.addWidget(reply)
+    qtbot.waitUntil(lambda: area.verticalScrollBar().maximum() > 0)
+
+    reply.setFixedHeight(120)
+    qtbot.waitUntil(lambda: area.verticalScrollBar().maximum() == 0)
+    strip = card._file_strip
+    assert strip.height() == strip.heightForWidth(strip.width())
+    assert card.height() == card.sizeHint().height()
+    assert card.geometry().bottom() + 1 + layout.spacing() == reply.y()
+    assert reply.geometry().bottom() + 1 == container.height() - layout.contentsMargins().bottom()
 
 
 def test_files_survive_reload_with_empty_text(qtbot, tmp_path):
