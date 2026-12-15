@@ -802,8 +802,8 @@ _ARTIFACT_META_LIMIT = 8
 def normalize_artifact_items(raw: Any) -> List[Dict[str, Any]]:
     """工具成果条目白名单归一化（落库与历史恢复共用）
 
-    只保留展示所需字段并封顶条数/长度：成果栏只需要 path/kind/name/caption/
-    尺寸/meta，其他字段（插件私有数据、大文本）不落库。坏条目静默丢弃。
+    只保留展示所需字段并封顶条数/长度：成果栏只需要 path/kind/name/description/
+    caption/尺寸/meta，其他字段（插件私有数据、大文本）不落库。坏条目静默丢弃。
     """
     if not isinstance(raw, (list, tuple)):
         return []
@@ -815,7 +815,7 @@ def normalize_artifact_items(raw: Any) -> List[Dict[str, Any]]:
         if not path:
             continue
         clean: Dict[str, Any] = {"path": path[:1024]}
-        for key in ("kind", "name", "caption"):
+        for key in ("kind", "name", "description", "caption"):
             value = item.get(key)
             if isinstance(value, str) and value.strip():
                 clean[key] = value.strip()[:_ARTIFACT_TEXT_LIMIT]

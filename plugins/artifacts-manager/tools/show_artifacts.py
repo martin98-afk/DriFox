@@ -5,7 +5,8 @@
 UI 与落库全走宿主通用链路：``ToolResult.artifacts`` → chat_worker 落库 tool
 消息 → 宿主投递到本插件的成果栏面板 → 重开会话由 history_loader 重建。
 
-不读文件内容、不复制、不移动、不生成文件。
+每个成果可带一句 ``description``（这个文件是干什么的、用户拿它能做什么），
+显示在成果栏条目上。不读文件内容、不复制、不移动、不生成文件。
 """
 import os
 from pathlib import Path
@@ -23,19 +24,31 @@ _SCHEMA = {
         "description": (
             "把已存在的文件放入当前消息卡片的成果栏，供用户预览/打开/拖拽导出。"
             "用于交付成品：图表、报告、导出文件、截图。"
+            "每项必须写 description：这个文件是干什么的、用户拿它能做什么。"
             "相对路径按会话工作目录解析，工作目录外的文件必须给绝对路径。"
             "不读内容、不生成、不复制、不移动文件。一次最多 8 个。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "paths": {
+                "items": {
                     "type": "array",
-                    "items": {"type": "string"},
-                    "description": "文件路径列表（1~8 个）",
+                    "maxItems": 8,
+                    "description": "成果列表（1~8 项），每项包含 path 与 description",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "文件路径"},
+                            "description": {
+                                "type": "string",
+                                "description": "这个成果是干什么的（一句话，会显示在成果栏条目上）",
+                            },
+                        },
+                        "required": ["path", "description"],
+                    },
                 },
             },
-            "required": ["paths"],
+            "required": ["items"],
         },
     },
 }
@@ -49,22 +62,42 @@ def _resolve(workdir: Optional[Path], path: str) -> Path:
     return (workdir or Path.cwd()) / p
 
 
-def _show_impl(tool_ctx, **kwargs):
-    workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
-    raw = kwargs.get("paths")
-    if isinstance(raw, str):
+def _parse_entries(kwargs):
+    """解析 items（新契约）或旧版 paths；返回 [(path, description)]"""
+    raw = kwargs.get("items")
+    if raw is None:
+        raw = kwargs.get("paths")
+    if isinstance(raw, (str, dict)):
         raw = [raw]
     if not isinstance(raw, list):
-        return ToolResult(False, error="paths 必须是文件路径列表")
-    paths = [str(p).strip() for p in raw if str(p or "").strip()]
-    if not paths:
-        return ToolResult(False, error="paths 为空：至少给一个文件路径")
-    truncated = len(paths) > MAX_PATHS
-    paths = paths[:MAX_PATHS]
+        return None
+    entries = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            path = str(entry.get("path") or "").strip()
+            desc = str(entry.get("description") or entry.get("caption") or "").strip()
+        else:
+            path = str(entry or "").strip()
+            desc = ""
+        if not path:
+            continue
+        entries.append((path, desc))
+    return entries
+
+
+def _show_impl(tool_ctx, **kwargs):
+    workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
+    entries = _parse_entries(kwargs)
+    if entries is None:
+        return ToolResult(False, error="items 必须是成果列表")
+    if not entries:
+        return ToolResult(False, error="items 为空：至少给一个文件路径")
+    truncated = len(entries) > MAX_PATHS
+    entries = entries[:MAX_PATHS]
 
     items = []
     skipped = []
-    for p in paths:
+    for p, desc in entries:
         try:
             full = _resolve(workdir, p)
         except (OSError, ValueError):
@@ -78,6 +111,8 @@ def _show_impl(tool_ctx, **kwargs):
         except OSError:
             size = None
         item = {"path": str(full)}
+        if desc:
+            item["description"] = desc
         if size:
             item["size"] = size
         items.append(item)
@@ -86,7 +121,9 @@ def _show_impl(tool_ctx, **kwargs):
         return ToolResult(False, error=f"没有可展示的文件（不存在或不是普通文件）：{', '.join(skipped)}")
 
     lines = [f"已放入成果栏（{len(items)} 项）："]
-    lines.extend(f"- {it['path']}" for it in items)
+    for it in items:
+        desc = it.get("description")
+        lines.append(f"- {it['path']}" + (f" — {desc}" if desc else ""))
     if skipped:
         lines.append(f"跳过 {len(skipped)} 项（不存在或不是文件）：{', '.join(skipped)}")
     if truncated:
@@ -105,5 +142,5 @@ def register(registry):
         group=GROUP_READ,
         description="把文件放入成果栏",
         aliases=["present_files", "show_files"],
-        metadata={"permission_arg": "paths"},
+        metadata={"permission_arg": "items"},
     )

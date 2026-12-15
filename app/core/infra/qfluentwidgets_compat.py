@@ -142,7 +142,12 @@ def patch_qfluentwidgets_icon_cache() -> None:
         try:
             from qfluentwidgets.common.icon import Theme, isDarkTheme
 
-            if theme is None or theme == Theme.AUTO:
+            # 上游默认 theme=Theme.AUTO；补丁形参默认 None，必须在这里归一化，
+            # 否则原样传 None 给路径解析会落进 getIconColor 的 else 分支恒取黑图标，
+            # 且与 AUTO 共用同一个缓存键，把 qicon() 的深色白图标也污染成 #333。
+            if theme is None:
+                theme = Theme.AUTO
+            if theme == Theme.AUTO:
                 theme_key = ("auto", bool(isDarkTheme()))
             else:
                 theme_key = theme
