@@ -864,10 +864,16 @@ class DetailPanel(QWidget):
             emits = ptc.get("emits", 0)
             if emits:
                 rows.append(("emit 次数", str(emits)))
+            warning = ptc.get("warning")
+            if warning:
+                rows.append(("脚本提示", str(warning)))
+            if ptc.get("result_budget_exhausted"):
+                rows.append(("回传预算", "已耗尽"))
             for key, title in (
                 ("bridge_request_bytes", "桥接请求"),
                 ("bridge_response_bytes", "桥接回传"),
                 ("final_output_bytes", "最终输出"),
+                ("rejected_result_bytes", "拒绝回传"),
                 ("estimated_bytes_reduced", "压缩估算"),
             ):
                 value = ptc.get(key)

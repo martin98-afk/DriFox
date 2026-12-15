@@ -875,6 +875,8 @@ class CodeWebViewer(ServoView):
         self._full_card_height = False
         self._selection_area: QAbstractScrollArea | None = None
         self._selection_pos = QPoint()
+        self._selection_window = None
+        self._remove_wheel_monitor = None
         self._selection_timer: QTimer | None = None
         self._band_pending = None
         self._band_target = 0
@@ -13328,10 +13330,31 @@ class CodeWebViewer(ServoView):
         if area is None:
             return
         self._selection_area = None
+        if self._remove_wheel_monitor is not None:
+            self._remove_wheel_monitor()
+            self._remove_wheel_monitor = None
+        window, self._selection_window = self._selection_window, None
+        if window is not None and not sip.isdeleted(window):
+            window.removeEventFilter(self)
         if self._selection_timer is not None:
             self._selection_timer.stop()
         with contextlib.suppress(RuntimeError, TypeError):
             area.verticalScrollBar().valueChanged.disconnect(self._extend_selection)
+
+    def eventFilter(self, obj, event):
+        # Qt 按指针下的子控件分发滚轮，左键抓取只保证拖动和松键能回到正文。
+        if obj is self._selection_window and event.type() == QEvent.Wheel and self._selection_area is not None:
+            if not event.modifiers() & Qt.ControlModifier and (event.pixelDelta().y() or event.angleDelta().y()):
+                self._manual_selection_wheel(event)
+                event.accept()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _manual_selection_wheel(self, event: QWheelEvent) -> None:
+        # 边缘自动滚动不能抵消手动反向滚动。下次真实移动到边缘时再启动。
+        if self._selection_timer is not None:
+            self._selection_timer.stop()
+        self._route_wheel_to_chat_area(event)
 
     def _extend_selection(self) -> None:
         # 外层滚动不会产生鼠标移动。按视口中的固定位置重算正文坐标，
@@ -13391,6 +13414,13 @@ class CodeWebViewer(ServoView):
                 self._selection_area = area
                 self._selection_pos = self.mapTo(area.viewport(), event.pos())
                 area.verticalScrollBar().valueChanged.connect(self._extend_selection)
+                self._selection_window = area.window().windowHandle()
+                if self._selection_window is not None:
+                    self._selection_window.installEventFilter(self)
+                    if QApplication.platformName() == "cocoa":
+                        from app.widgets.mac_selection_wheel import monitor_selection_wheel
+
+                        self._remove_wheel_monitor = monitor_selection_wheel(self, self._selection_window)
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -13426,7 +13456,10 @@ class CodeWebViewer(ServoView):
             event.accept()
             return
         if self._full_card_height and (event.pixelDelta().y() or event.angleDelta().y()):
-            if not self._route_wheel_to_chat_area(event):
+            if self._selection_area is not None:
+                self._manual_selection_wheel(event)
+                event.accept()
+            elif not self._route_wheel_to_chat_area(event):
                 event.ignore()
             return
         route = self._route_wheel_armed if self._wheel_inner_armed else self._route_wheel_to_chat_area

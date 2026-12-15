@@ -146,3 +146,128 @@ def test_press_then_trackpad_scroll_keeps_original_anchor(reply, qtbot):
     mouse(view, area, QEvent.MouseButtonRelease, point)
     qtbot.waitUntil(lambda: "Row 36 " in view.page().selectedText())
     assert "Row 4 " in view.page().selectedText()
+
+
+def test_window_wheel_during_drag_precedes_child_dispatch(reply, qtbot):
+    view, area = reply
+    point = QPoint(125, 150)
+    mouse(view, area, QEvent.MouseButtonPress, QPoint(90, 95))
+    mouse(view, area, QEvent.MouseMove, point)
+    qtbot.waitUntil(lambda: bool(view.page().selectedText()))
+    initial = view.page().selectedText()
+
+    # 左键仍被正文抓取，但滚轮按窗口命中测试会投给指针下方的浮层。
+    class Overlay(QWidget):
+        received = 0
+
+        def wheelEvent(self, event):
+            self.received += 1
+            event.accept()
+
+    overlay = Overlay(area.viewport())
+    overlay.setGeometry(110, 140, 50, 30)
+    overlay.show()
+    window = area.windowHandle()
+    screen = area.viewport().mapToGlobal(point)
+
+    def send_wheel():
+        event = QWheelEvent(
+            QPointF(window.mapFromGlobal(screen)),
+            QPointF(screen),
+            QPoint(),
+            QPoint(0, -120),
+            Qt.NoButton,
+            Qt.NoModifier,
+            Qt.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(window, event)
+
+    send_wheel()
+    assert area.verticalScrollBar().value() > 0
+    assert overlay.received == 0
+    qtbot.waitUntil(lambda: len(view.page().selectedText()) > len(initial))
+    mouse(view, area, QEvent.MouseButtonRelease, point)
+    stopped = area.verticalScrollBar().value()
+    send_wheel()
+    assert area.verticalScrollBar().value() == stopped
+    assert overlay.received == 1
+
+
+def test_cocoa_selection_wheel_is_local_and_consumed_once(reply, qtbot):
+    from app.widgets.mac_selection_wheel import _forward_wheel
+
+    view, area = reply
+    bar = area.verticalScrollBar()
+    pos = QPoint(125, 150)
+    mouse(view, area, QEvent.MouseButtonPress, QPoint(90, 95))
+    mouse(view, area, QEvent.MouseMove, pos)
+    qtbot.waitUntil(lambda: bool(view.page().selectedText()))
+    initial = view.page().selectedText()
+    event = SimpleNamespace(
+        windowNumber=lambda: 42,
+        modifierFlags=lambda: 0,
+        scrollingDeltaY=lambda: -0.1,
+        hasPreciseScrollingDeltas=lambda: False,
+    )
+    assert _forward_wheel(view, event, 43, 1) is event
+    assert bar.value() == 0
+    assert _forward_wheel(view, event, 42, 1) is None
+    assert bar.value() > 20
+    qtbot.waitUntil(lambda: len(view.page().selectedText()) > len(initial))
+    stopped = bar.value()
+    event.hasPreciseScrollingDeltas = lambda: True
+    event.scrollingDeltaY = lambda: 15
+    assert _forward_wheel(view, event, 42, 1) is None
+    assert bar.value() == stopped - 15
+    mouse(view, area, QEvent.MouseButtonRelease, pos)
+    assert _forward_wheel(view, event, 42, 1) is event
+    assert bar.value() == stopped - 15
+
+
+def test_reverse_wheel_pauses_edge_scroll(reply, qtbot):
+    view, area = reply
+    bar = area.verticalScrollBar()
+    point = QPoint(120, area.viewport().height() - 2)
+    mouse(view, area, QEvent.MouseButtonPress, QPoint(90, 95))
+    mouse(view, area, QEvent.MouseMove, point)
+    qtbot.waitUntil(lambda: bar.value() > 200)
+    before = bar.value()
+    wheel(view, area, point, 120)
+    stopped = bar.value()
+    assert stopped < before
+    qtbot.wait(100)
+    assert bar.value() == stopped
+    mouse(view, area, QEvent.MouseButtonRelease, point)
+
+
+def test_cocoa_monitor_receives_native_wheel_and_detaches(reply, monkeypatch):
+    # 用内存中的原生事件验证 AppKit 回调，不向系统投递事件或创建原生窗口。
+    appkit = pytest.importorskip("AppKit")
+    quartz = pytest.importorskip("Quartz")
+    from qframelesswindow.utils import mac_utils
+
+    from app.widgets.mac_selection_wheel import monitor_selection_wheel
+
+    raw = quartz.CGEventCreateScrollWheelEvent(None, quartz.kCGScrollEventUnitLine, 1, -1)
+    event = appkit.NSEvent.eventWithCGEvent_(raw)
+    owner = SimpleNamespace(windowNumber=event.windowNumber)
+    monkeypatch.setattr(mac_utils, "getNSWindow", lambda _handle: owner)
+    handlers = []
+
+    def install(mask, handler):
+        assert mask == appkit.NSEventMaskScrollWheel
+        handlers.append(handler)
+        return handler
+
+    api = SimpleNamespace(addLocalMonitorForEventsMatchingMask_handler_=install, removeMonitor_=handlers.remove)
+    monkeypatch.setattr(appkit, "NSEvent", api)
+    view, area = reply
+    point = QPoint(125, 150)
+    mouse(view, area, QEvent.MouseButtonPress, point)
+    view._remove_wheel_monitor = monitor_selection_wheel(view, area.windowHandle())
+    assert len(handlers) == 1
+    assert handlers[0](event) is None
+    assert area.verticalScrollBar().value() > 0
+    mouse(view, area, QEvent.MouseButtonRelease, point)
+    assert not handlers

@@ -54,6 +54,13 @@ function parallel(jobs) {
     }
     return reply.map(outcome);
 }
+function pagedResult(kind, value, count, truncated, next, legacy) {
+    const result = {kind, value, count, truncated, next};
+    for (const [key, item] of Object.entries(legacy)) {
+        Object.defineProperty(result, key, {value:item, enumerable:false});
+    }
+    return result;
+}
 function readAll(options = {}) {
     const {path, maxLines = 2000, startline = 1} = options;
     if (typeof path !== 'string' || !path) throw new Error('readAll 需要 path');
@@ -74,7 +81,8 @@ function readAll(options = {}) {
         if (next === null || got === 0 || next <= cursor) break;
         cursor = next;
     }
-    return {text: parts.join('\\n'), lines: saved, truncated: next !== null, next_startline: next};
+    const value = parts.join('\\n');
+    return pagedResult('text', value, saved, next !== null, next, {text:value, lines:saved, next_startline:next});
 }
 function globAll(options = {}) {
     const {total = 500, limit = 500, ...rest} = options;
@@ -90,7 +98,7 @@ function globAll(options = {}) {
         if (next === null || next <= offset || items.length >= total) break;
         offset = next;
     }
-    return {items, truncated: next !== null, next_offset: next};
+    return pagedResult('items', items, items.length, next !== null, next, {items, next_offset:next});
 }
 function listAll(options = {}) {
     const {total = 500, limit = 500, ...rest} = options;
@@ -105,7 +113,7 @@ function listAll(options = {}) {
         if (next === null || next <= offset || items.length >= total) break;
         offset = next;
     }
-    return {items, truncated: next !== null, next_offset: next};
+    return pagedResult('items', items, items.length, next !== null, next, {items, next_offset:next});
 }
 function budget() {
     const info = unwrap(request('budget', null, {}));
@@ -123,9 +131,6 @@ async function batch(name, rows, options = {}) {
         throw new Error('tools.batch concurrency 必须为 1–8');
     }
     if (!rows.length) return [];
-    if (rows.length > budget().remaining_calls) {
-        throw new Error('tools.batch 项目数超过剩余调用预算，请先缩小批次');
-    }
     const reply = request('batch', name, {
         jobs: rows.map(args => ({args})),
         concurrency: requested ?? null,
@@ -194,7 +199,13 @@ function __finish() {
     if (__unhandled.size) {
         throw new Error('未处理的工具失败，请 await 并捕获异常：' + String(__unhandled.values().next().value));
     }
-    return emitted ? JSON.stringify(output) : (__result !== undefined ? JSON.stringify(__result) : undefined);
+    if (emitted) {
+        if (emitCount < 2) return serializedOutput;
+        const warning = 'emit/text 被多次调用，只返回最后一次。请先收集结果，再调用 emit(array)。';
+        return JSON.stringify({result:JSON.parse(serializedOutput), _ptc_warning:warning});
+    }
+    if (__result === undefined) throw new Error('脚本返回 undefined，请返回 JSON 值或调用 emit(value)');
+    return serializeOutput(__result);
 }
 function __settle(id, reply) {
     const item = __pending.get(id);
@@ -249,14 +260,33 @@ function toolJson(result) {
     const text = toolText(result);
     try { return JSON.parse(text); } catch (e) { return null; }
 }
-let emitted = false, output;
+function serializeOutput(value) {
+    try {
+        const result = JSON.stringify(value, (key, item) => {
+            if (typeof item === 'bigint') throw new TypeError('BigInt 输出请先转成字符串或安全整数');
+            if (item instanceof Map) throw new TypeError('Map 输出请先转成 Array.from(map.entries())');
+            if (item instanceof Set) throw new TypeError('Set 输出请先转成 Array.from(set)');
+            return item;
+        });
+        if (typeof result !== 'string') throw new TypeError('输出值为 undefined，不能序列化为 JSON');
+        return result;
+    } catch (error) {
+        const message = String(error);
+        if (/circular reference|circular structure|cyclic object/i.test(message)) {
+            throw new TypeError('输出包含循环引用，请转换为不含循环的普通对象');
+        }
+        throw error;
+    }
+}
+let emitted = false, serializedOutput, emitCount = 0;
 function emit(value) {
+    if (value === undefined) throw new TypeError('emit(undefined) 不支持，请显式传 null');
+    const serialized = serializeOutput(value);
     emitted = true;
-    output = value;
+    serializedOutput = serialized;
+    emitCount++;
     // 硬超时可能直接结束子进程，提前把有限的进度摘要交给父进程。
-    let preview;
-    try { preview = JSON.stringify(value); } catch (_) {}
-    __progress((preview ?? '').slice(0, 501).replace(/[\\uD800-\\uDBFF]$/, ''));
+    __progress(serialized.slice(0, 501).replace(/[\\uD800-\\uDBFF]$/, ''));
 }
 function text(value) { emit(String(value)); }
 function image(block) {
@@ -370,7 +400,7 @@ def _describe_error(message, stack, program):
 
 
 def _bounded_output(result, limit):
-    """预览是 JSON 字符串字段，转义和 UTF-8 字节都计入总预算。"""
+    """Return valid JSON while keeping a short, useful head and tail preview."""
     encoded = result.encode()
     if len(encoded) <= limit:
         return encoded
@@ -378,21 +408,22 @@ def _bounded_output(result, limit):
         "truncated": True,
         "original_bytes": len(encoded),
         "limit_bytes": limit,
-        "message": f"输出截断，超过 {limit / 1024:g} KiB，请缩小范围或先聚合",
+        "message": f"输出截断，预算约 {(limit + 1023) // 1024} KiB，请缩小范围或先聚合",
         "preview": "",
+        "preview_omitted_bytes": len(encoded),
     }
-    available = limit - len(json.dumps(info, ensure_ascii=False).encode())
-    head = encoded[:available].decode("utf-8", "ignore")
-    # 仅计算 JSON 字符串内部的额外转义成本，避免在多字节字符中间切断。
-    lo, hi = 0, len(head)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if len(json.dumps(head[:mid], ensure_ascii=False).encode()) - 2 <= available:
-            lo = mid
-        else:
-            hi = mid - 1
-    info["preview"] = head[:lo]
-    return json.dumps(info, ensure_ascii=False).encode()
+    piece_bytes = 2048
+    while True:
+        head = encoded[:piece_bytes].decode("utf-8", "ignore")
+        tail = encoded[-piece_bytes:].decode("utf-8", "ignore") if piece_bytes else ""
+        info["preview"] = head + ("\n…\n" + tail if tail else "")
+        info["preview_omitted_bytes"] = max(0, len(encoded) - len(head.encode()) - len(tail.encode()))
+        bounded = json.dumps(info, ensure_ascii=False).encode()
+        if len(bounded) <= limit:
+            return bounded
+        if piece_bytes == 0:
+            raise ValueError("输出预算过小，无法生成截断摘要")
+        piece_bytes //= 2
 
 
 def run(pipe, program, output_limit=32768, timeout=None, args=None):
