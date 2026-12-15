@@ -118,7 +118,7 @@
         },
         {
             "name": "codex-context",
-            "description": "在「上下文瘦身」的流水线选项中启用。按模型窗口管理工具输出和对话历史，达到压缩线后在原会话生成摘要，保留最近的用户请求与工具调用。停用后回退到内置策略。",
+            "description": "启用后自动接管窗口预算和工具输出裁剪，沿用已启用的工具规范化和落盘处理。达到压缩线时保留近期请求和工具调用，默认调用当前模型生成摘要，可能产生额外费用。停用后回退到内置策略。",
             "version": "1.0.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
@@ -420,8 +420,36 @@
             }
         },
         {
+            "name": "system-computer-use",
+            "description": "使用 CUA Driver 查看窗口、操作电脑并校验结果。",
+            "version": "0.1.0",
+            "author": "DriFox Team",
+            "license": "MIT",
+            "categories": [
+                "ui",
+                "tool"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/system-computer-use",
+                "ref": "master"
+            },
+            "components": {
+                "tools": true,
+                "ui": true
+            },
+            "display_name": {
+                "zh": "电脑控制"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
             "name": "system-context",
-            "description": "发送请求前自动给上下文瘦身：超长的工具结果先落盘成文件（上下文留预览块，模型可读回全文），较长的截断头尾、省略中段；同一结果每轮投影一致，不破坏 prompt cache。预算解析按模型上下文容量计算历史消息可用 token，达标即停。各层可单独开关，阈值在下方细项的插件设置里调",
+            "description": "工具结果入库时先规范化，超长内容落盘并保留可回读的预览。默认使用内置预算和裁剪规则，启用扩展策略后自动组合各处理层。",
             "version": "2.4.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
