@@ -114,6 +114,9 @@ class FileOperationRepository:
         """
         根据 call_id 获取文件操作记录
 
+        脚本编排（programmatic）的子调用 call_id 形如 "父call_id:序号"，
+        记录挂在子 id 下；按父 id 查询时一并纳入，否则更改栏/撤销统计不到。
+
         Args:
             session_id: 会话 ID
             call_id: 工具调用 ID
@@ -124,11 +127,13 @@ class FileOperationRepository:
         if not self.is_initialized:
             return []
 
+        # 子调用前缀匹配；转义 call_id 里的 LIKE 通配符
+        escaped = call_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         success, ops = self._execute('''
             SELECT * FROM file_operations
-            WHERE session_id = ? AND call_id = ?
+            WHERE session_id = ? AND (call_id = ? OR call_id LIKE ? ESCAPE '\\')
             ORDER BY id ASC
-        ''', (session_id, call_id))
+        ''', (session_id, call_id, escaped + ":%"))
 
         if not success:
             return []
