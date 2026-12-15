@@ -370,15 +370,27 @@ class HistoryPage(WebUIPage):
 
     def rpc_menu(self, id: int, x: float, y: float, width: int, items: list) -> None:
         del width
-        from .tree_menu import build_menu
+        from .tree_menu import PickerPopup, build_menu
 
         menu = build_menu(self, items)
         view = self.view
         point = view.mapToGlobal(QPoint(round(x), round(y))) if view else self.mapToGlobal(QPoint(0, 0))
-        chosen = menu.exec_(point)
-        index = getattr(menu, "picked_index", None)
-        if index is None and chosen is not None:
-            index = chosen.data()
+        index = None
+        if isinstance(menu, PickerPopup):
+            menu.exec_(point)
+            index = menu.picked_index
+        else:
+            chosen = menu.exec_(point)
+            index = getattr(menu, "picked_index", None)
+            if index is None and chosen is not None:
+                index = chosen.data()
+            pending = getattr(menu, "pending_entries", None)
+            if pending:
+                # QMenu 里的超长条目被点击：收掉菜单，改为独立浮层承接（可搜索 + IME）
+                popup = PickerPopup(pending, self)
+                anchor = getattr(menu, "pending_point", None) or point
+                popup.exec_(anchor)
+                index = popup.picked_index
         if index is not None:
             self.emit("menu-choice", {"id": id, "index": int(index)})
 

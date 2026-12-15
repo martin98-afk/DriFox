@@ -13,6 +13,7 @@ registerPage('capabilities', function (row) {
     hint.setAttribute('aria-hidden','true');search.append(q,hint);
     const close=button('',()=>bridge.invoke('capability:close'),'ca-close');
     close.title='关闭能力管理';close.setAttribute('aria-label',close.title);
+    top.setAttribute('data-drifox-titlebar', '');
     top.append(title,search,close);
     let narrow=innerWidth<=610, opened=false, share=45;
     window.addEventListener('resize',()=>{

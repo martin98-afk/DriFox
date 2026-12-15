@@ -13,6 +13,7 @@ Object.assign(ICONS, {
 
 const root = document.getElementById('root');
 const head = el('div', 'tree-head');
+head.setAttribute('data-drifox-titlebar', '');
 const host = el('div', 'tree-body');
 const foot = el('div', 'tree-foot');
 const state = {tab:'history', rows:[], projects:[], preferences:{}};

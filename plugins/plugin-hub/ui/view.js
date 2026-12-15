@@ -1,6 +1,7 @@
 /* Plugin Hub: compact plugin cards, search, a persistent create tile, stable keyed rows. */
 const root = document.getElementById('root');
 const head = el('div', 'hub-head');
+head.setAttribute('data-drifox-titlebar', '');
 const search = kit.search({placeholder:'搜索插件', label:'搜索插件', onInput: value => {
     query = value.trim().toLowerCase();
     render();

@@ -39,6 +39,7 @@ from app.utils.scroll_tuning import scroll_wheel_to
 from app.utils.web_channel_client import web_channel_script
 from app.widgets.servo_channel import LocalDocumentTransport
 from app.widgets.servo_view import ServoView, chat_servo_owner
+from app.widgets.web_title_bar import install_web_title_bar
 
 _CSP = (
     "<meta http-equiv=\"Content-Security-Policy\" content=\""
@@ -359,6 +360,7 @@ class SettingsWebPage(QWidget):
         self._layout.addWidget(self._view, 1)
         self._wheel_forwarder = _WheelForwarder(self._view, self)
         self._view.installEventFilter(self._wheel_forwarder)
+        install_web_title_bar(self._view)
 
         self._channel = QWebChannel(self)
         self._bridge = SettingsPageBridge(self)

@@ -9,6 +9,7 @@ from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from app.widgets.servo_view import ServoView
+from app.widgets.web_title_bar import install_web_title_bar
 
 
 class WebHistory(QObject):
@@ -170,6 +171,8 @@ class WebView(QWidget):
             storage_dir=self._storage_dir,
             chat_owner=owner,
         )
+        if not remote:
+            install_web_title_bar(view)
         view.setPageZoom(self._zoom)
         view.setUserContent(*self._user_content[remote])
         view.controlWheel.connect(self._on_zoom_gesture)

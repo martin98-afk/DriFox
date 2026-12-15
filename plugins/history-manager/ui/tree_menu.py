@@ -1,20 +1,31 @@
 # -*- coding: utf-8 -*-
-"""项目树的跨面板弹出菜单。Qt 负责鼠标捕获、键盘导航和多屏定位。"""
+"""项目树的跨面板弹出菜单。Qt 负责鼠标捕获、键盘导航和多屏定位。
 
-from PyQt5.QtCore import QEvent, QSize, Qt, QTimer
-from PyQt5.QtGui import QFont, QFontMetrics, QIcon, QPixmap
+长列表（项目很多时的「项目纵览 / 筛选项目」等）不塞进 QMenu：QMenu 是
+Qt::Popup 顶层窗口，在 Windows / macOS 上都不会成为 key window，内嵌
+QLineEdit 拿不到输入法上下文，中文拼音无法组词（只剩原始按键直接上屏）。
+改独立 Qt.Tool 浮层（与输入框上沿项目选择器 app/widgets/project_tray.py 的
+_ProjectMenu 同一做法）后窗口能成 key window，IME 正常挂载。
+"""
+
+from PyQt5.QtCore import QEvent, QEventLoop, QPoint, QRect, QSize, Qt, QTimer
+from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
+    QAbstractItemView,
     QAction,
     QApplication,
     QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
-    QPushButton,
-    QScrollArea,
+    QStyledItemDelegate,
+    QStyle,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
-    QWidgetAction,
 )
 
 from app.plugins.sdk import (
@@ -24,7 +35,6 @@ from app.plugins.sdk import (
     get_icon,
     get_unified_scrollbar_style,
     scale_font_size,
-    scale_icon_size,
 )
 
 _ICONS = {
@@ -43,13 +53,11 @@ _ICONS = {
     "trash": "删除",
 }
 
-# 条目超过该数量的菜单改用「搜索 + 限高滚动」面板：项目多时普通 QMenu 会把
-# 整屏铺满，既难扫读又要滚很久才能指到目标
+# 叶子条目超过该数量时改走「可搜索的独立浮层」：普通 QMenu 会把整屏铺满
 _PICKER_THRESHOLD = 8
 _PICKER_MAX_ROWS = 9
-_PICKER_MIN_WIDTH = 220
-_PICKER_MAX_WIDTH = 340
-_ROW_GAP = 2
+_PICKER_WIDTH = 264
+_CHECK_ROLE = Qt.UserRole + 1
 
 
 def _menu_style() -> str:
@@ -71,240 +79,317 @@ def _menu_style() -> str:
     """
 
 
-def _row_qss() -> str:
-    return f"""
-        QPushButton {{
-            background: transparent;
-            border: none;
-            border-radius: 7px;
-            color: {Colors.TEXT_PRIMARY};
-            text-align: left;
-            padding: 0px 10px;
-            {get_font_family_css()} {font_size_css(13)}
-        }}
-        QPushButton:hover {{ background: {Colors.TAB_HOVER_BG}; }}
-        QPushButton[checked="true"] {{ color: {Colors.TEXT_ACCENT}; font-weight: 600; }}
-    """
+def _leaf_count(entries: list) -> int:
+    return sum(1 for item in entries if item and "children" not in item)
+
+def _cursor_point():
+    """当前鼠标全局坐标（用于菜单关闭后定位承接浮层）。"""
+    from PyQt5.QtGui import QCursor
+
+    return QCursor.pos()
 
 
-class _PickerPanel(QWidget):
-    """可搜索、限高滚动的条目选择面板（嵌在 QMenu 内）。
+def _flatten_entries(entries: list) -> list:
+    """把菜单 items 转成浮层条目（子菜单摊平成「分组标题 + 子项」）。"""
+    out = []
+    for item in entries:
+        if item is None:
+            continue
+        label = str(item.get("label") or "")
+        children = item.get("children")
+        if children is not None:
+            out.append({"label": label, "kind": "label"})
+            for child in children:
+                if child is None:
+                    continue
+                out.append({
+                    "label": str(child.get("label") or ""),
+                    "kind": "item",
+                    "index": child.get("index"),
+                    "checked": bool(child.get("checked", False)),
+                    "icon": child.get("icon"),
+                })
+            continue
+        out.append({
+            "label": label,
+            "kind": "item",
+            "index": item.get("index"),
+            "checked": bool(item.get("checked", False)),
+            "icon": item.get("icon"),
+        })
+    return out
 
-    点击条目后把目标 index 写进根菜单的 ``picked_index`` 并关闭整条菜单链，
-    ``rpc_menu`` 在 ``exec_`` 返回后据此分发选择。
-    """
 
-    def __init__(self, entries: list, card: bool, parent: QWidget | None = None):
-        super().__init__(parent)
+class _PickerDelegate(QStyledItemDelegate):
+    """浮层行绘制：分组标题画灰字，普通条目右侧画已选勾。"""
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index):
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.State_HasFocus
+        if not (index.flags() & Qt.ItemIsSelectable):
+            painter.save()
+            painter.setPen(QColor(Colors.TEXT_MUTED))
+            font = painter.font()
+            font.setPixelSize(scale_font_size(12))
+            painter.setFont(font)
+            rect = opt.rect.adjusted(10, 0, -10, 0)
+            painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, str(index.data() or ""))
+            painter.restore()
+            return
+        super().paint(painter, opt, index)
+        if index.data(_CHECK_ROLE):
+            rect = opt.rect
+            get_icon("check").paint(painter, QRect(rect.right() - 26, rect.center().y() - 7, 14, 14))
+
+
+class PickerPopup(QWidget):
+    """可搜索、限高滚动的条目选择浮层（独立 Qt.Tool 窗口，支持 IME 输入）。"""
+
+    def __init__(self, entries: list, parent: QWidget | None = None):
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         Colors.refresh()
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self._card = card
-        self._menu: QMenu | None = None
-        self._root: QMenu | None = None
-        # 面板插在根菜单（还混有普通 QAction）时记录其余条目的固定高度：
-        # QMenu 不会因 QWidgetAction 内容变矮而重算自身尺寸，靠它补全总高
-        self._chrome_height: int | None = None
-        self._row_height = max(28, scale_font_size(13) + 16)
-        self._rows: list[tuple[str, QPushButton]] = []
-        self._visible_btns: list[QPushButton] = []
+        self.setObjectName("treePickerPopup")
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.picked_index = None
+        self.pending_entries = None
+        self._anchor: QPoint | None = None
+        self._loop: QEventLoop | None = None
+        self._row_height = max(30, scale_font_size(13) + 16)
 
-        if card:
-            self.setObjectName("treePickerCard")
-            self.setStyleSheet(
-                f"#treePickerCard {{ background: {Colors.CARD_BG.format(alpha=255)};"
-                f" border: 1px solid {Colors.BORDER}; border-radius: 12px; }}"
-            )
-
-        pad = 6 if card else 0
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(pad, pad, pad, pad)
-        outer.setSpacing(4)
+        outer.setContentsMargins(0, 0, 0, 0)
+        panel = QFrame(self)
+        panel.setObjectName("treePickerSurface")
+        outer.addWidget(panel)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(7, 7, 7, 7)
+        lay.setSpacing(3)
 
-        self._edit = QLineEdit(self)
-        self._edit.setPlaceholderText("搜索项目…")
-        self._edit.setClearButtonEnabled(True)
-        self._edit.setFixedHeight(self._row_height)
-        self._edit.setStyleSheet(
-            f"""
-            QLineEdit {{
-                background: {Colors.HOVER_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 7px;
-                color: {Colors.TEXT_PRIMARY};
-                padding: 2px 8px;
-                {get_font_family_css()} {font_size_css(13)}
-            }}
-            QLineEdit:focus {{ border-color: {Colors.BORDER_ACCENT}; }}
-            """
-        )
-        outer.addWidget(self._edit)
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(8, 0, 0, 0)
+        search_icon = QLabel(panel)
+        search_icon.setPixmap(get_icon("Search").pixmap(14, 14))
+        search_row.addWidget(search_icon)
+        self.search = QLineEdit(panel)
+        self.search.setPlaceholderText("搜索项目…")
+        self.search.setAccessibleName("搜索项目")
+        search_row.addWidget(self.search, 1)
+        lay.addLayout(search_row)
+        lay.addWidget(self._divider(panel))
 
-        self._scroll = QScrollArea(self)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._scroll.setStyleSheet(
-            f"""
-            QScrollArea {{ background: transparent; border: none; }}
-            QScrollArea > QWidget > QWidget {{ background: transparent; }}
-            {get_unified_scrollbar_style(6)}
-            """
-        )
-        content = QWidget(self._scroll)
-        content.setStyleSheet("background: transparent;")
-        box = QVBoxLayout(content)
-        box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(_ROW_GAP)
+        self.list = QListWidget(panel)
+        self.list.setAccessibleName("项目")
+        self.list.setFrameShape(QFrame.NoFrame)
+        self.list.setItemDelegate(_PickerDelegate(self.list))
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.list.setTextElideMode(Qt.ElideMiddle)
+        self.list.setMouseTracking(True)
+        self.list.setFocusPolicy(Qt.NoFocus)
+        lay.addWidget(self.list)
 
-        measure = QFont(self.font())
-        measure.setPixelSize(scale_font_size(13))
-        fm = QFontMetrics(measure)
-        icon_px = scale_icon_size(14)
-        blank = QPixmap(icon_px, icon_px)
-        blank.fill(Qt.transparent)
-        blank_icon = QIcon(blank)
-        check_icon = get_icon("check")
+        self.empty = QLabel("没有匹配项", panel)
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.hide()
+        lay.addWidget(self.empty)
 
-        prepared = [(item, str(item.get("label") or "")) for item in entries if item]
-        text_widths = [fm.horizontalAdvance(label.replace("&", "&&")) for _, label in prepared]
-        width = max(text_widths, default=0) + icon_px + int(16 + 20 + 18)
-        width = max(_PICKER_MIN_WIDTH, min(_PICKER_MAX_WIDTH, width))
-        self.setFixedWidth(width)
-        text_limit = width - pad * 2 - 12 - icon_px - int(16 + 20)
+        for entry in entries or []:
+            item = QListWidgetItem(str(entry.get("label") or ""))
+            item.setSizeHint(QSize(0, self._row_height))
+            if entry.get("kind") == "label":
+                item.setFlags(Qt.NoItemFlags)
+            else:
+                icon_name = entry.get("icon")
+                if icon_name in _ICONS:
+                    item.setIcon(get_icon(_ICONS[icon_name]))
+                item.setData(_CHECK_ROLE, bool(entry.get("checked")))
+                item.setData(Qt.UserRole, entry.get("index"))
+            self.list.addItem(item)
 
-        for item, label in prepared:
-            checked = bool(item.get("checked"))
-            display = label.replace("&", "&&")
-            if fm.horizontalAdvance(display) > text_limit:
-                display = fm.elidedText(display, Qt.ElideRight, text_limit)
-            btn = QPushButton(display, content)
-            btn.setFixedHeight(self._row_height)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setFlat(True)
-            btn.setAttribute(Qt.WA_Hover, True)
-            btn.setIcon(check_icon if checked else blank_icon)
-            btn.setIconSize(QSize(icon_px, icon_px))
-            btn.setProperty("checked", checked)
-            btn.setStyleSheet(_row_qss())
-            btn.clicked.connect(lambda _=False, idx=item.get("index"): self._pick(idx))
-            btn.installEventFilter(self)
-            box.addWidget(btn)
-            self._rows.append((label.lower(), btn))
+        self.setStyleSheet(f"""
+            QWidget#treePickerPopup {{ background: transparent; border: none; }}
+            QFrame#treePickerSurface {{ background: {Colors.CARD_BG.format(alpha=255)};
+                border: 1px solid {Colors.BORDER}; border-radius: 12px; }}
+            QLabel, QLineEdit, QListWidget {{ {get_font_family_css()} {font_size_css(13)}
+                color: {Colors.TEXT_PRIMARY}; background: transparent; border: none; }}
+            QLineEdit {{ padding: 5px 4px; }}
+            QLabel {{ color: {Colors.TEXT_SECONDARY}; }}
+            QListWidget {{ outline: none; }}
+            QListWidget::item {{ padding: 5px 30px 5px 8px; border-radius: 7px; }}
+            QListWidget::item:selected, QListWidget::item:hover {{
+                background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
+        """)
+        self.list.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(4))
+        self.ensurePolished()
 
-        self._empty = QLabel("没有匹配项", content)
-        self._empty.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; padding: 8px; {get_font_family_css()} {font_size_css(12)}"
-        )
-        self._empty.hide()
-        box.addWidget(self._empty)
-        box.addStretch(1)
-
-        self._scroll.setWidget(content)
-        outer.addWidget(self._scroll)
-
-        screen = QApplication.primaryScreen()
-        avail = screen.availableGeometry().height() if screen is not None else 900
-        self._max_rows = max(4, min(_PICKER_MAX_ROWS, int(avail * 0.5) // self._row_height))
-        self._edit.textChanged.connect(self._apply_filter)
-        self._edit.installEventFilter(self)
+        self.search.textChanged.connect(self._apply_filter)
+        self.search.returnPressed.connect(self._choose_current)
+        self.search.installEventFilter(self)
+        self.list.itemClicked.connect(self._pick_item)
+        self.list.itemActivated.connect(self._pick_item)
         self._apply_filter("")
 
-    # ── 行为 ──
+    # ── 生命周期 ──
 
-    def _pick(self, index) -> None:
-        if index is None:
-            return
-        root = self._root
-        if root is not None:
-            root.picked_index = int(index)
-        menu = self._menu
-        if menu is not None and menu is not root:
-            menu.close()
-        if root is not None:
-            root.close()
+    def exec_(self, point=None) -> None:
+        self._anchor = QPoint(point) if point is not None else QPoint(0, 0)
+        self._reposition()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.search.setFocus()
+        self._loop = QEventLoop(self)
+        self._loop.exec_()
+        self._loop = None
+        return None
 
-    def _dismiss(self) -> None:
-        root = self._root
-        if root is not None:
-            root.close()
+    def closeEvent(self, event):  # noqa: N802 - Qt 回调
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        super().closeEvent(event)
+        loop, self._loop = self._loop, None
+        if loop is not None:
+            loop.quit()
 
-    def _pick_first(self) -> None:
-        if self._visible_btns:
-            self._visible_btns[0].click()
+    def showEvent(self, event):  # noqa: N802 - Qt 回调
+        super().showEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        QTimer.singleShot(0, self.search.setFocus)
+
+    def hideEvent(self, event):  # noqa: N802 - Qt 回调
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        super().hideEvent(event)
+
+    # ── 定位 ──
+
+    @staticmethod
+    def _divider(parent: QWidget) -> QFrame:
+        line = QFrame(parent)
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background-color: {Colors.BORDER}; border: none;")
+        return line
+
+    def _reposition(self) -> None:
+        anchor = self._anchor or QPoint(0, 0)
+        screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        bounds = screen.availableGeometry() if screen is not None else None
+        width = min(_PICKER_WIDTH, bounds.width()) if bounds is not None else _PICKER_WIDTH
+        self.setFixedWidth(width)
+        self.layout().activate()
+        self.adjustSize()
+        w, h = self.width(), self.height()
+        x, y = anchor.x(), anchor.y()
+        if bounds is not None:
+            x = min(max(x, bounds.left()), bounds.right() - w + 1)
+            y = min(max(y, bounds.top()), bounds.bottom() - h + 1)
+        self.move(x, y)
+
+    # ── 过滤与选择 ──
 
     def _apply_filter(self, text: str) -> None:
-        q = (text or "").strip().lower()
-        visible = []
-        for name, btn in self._rows:
-            ok = not q or q in name
-            btn.setVisible(ok)
+        q = (text or "").strip().casefold()
+        current = self.list.currentItem()
+        first = None
+        current_ok = False
+        match_count = 0
+        shown = 0
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            if not (item.flags() & Qt.ItemIsSelectable):
+                hidden = bool(q)
+                item.setHidden(hidden)
+                if not hidden:
+                    shown += 1
+                continue
+            ok = not q or q in item.text().casefold()
+            item.setHidden(not ok)
             if ok:
-                visible.append(btn)
-        self._visible_btns = visible
-        self._empty.setVisible(not visible)
-        rows = max(1, min(len(visible), self._max_rows))
-        self._scroll.setFixedHeight(rows * self._row_height + max(0, rows - 1) * _ROW_GAP)
-        self._sync_menu()
+                shown += 1
+                match_count += 1
+                if first is None:
+                    first = item
+                if item is current:
+                    current_ok = True
+        if not current_ok:
+            self.list.setCurrentItem(first)
+        self.list.setVisible(match_count > 0)
+        self.empty.setVisible(match_count == 0)
+        rows = max(1, min(shown, _PICKER_MAX_ROWS))
+        self.list.setFixedHeight(self._row_height * rows + 2)
+        if self._anchor is not None:
+            self._reposition()
 
-    def sizeHint(self):
-        size = super().sizeHint()
-        width = self.maximumWidth()
-        if 0 < width < 16777215:
-            size.setWidth(width)
-        return size
-
-    def _sync_menu(self) -> None:
-        """面板高度变化后同步宿主菜单尺寸（QMenu 不会跟随 QWidgetAction 自适应）"""
-        self.adjustSize()
-        menu = self._menu
-        if menu is None:
+    def _pick_item(self, item) -> None:
+        if item is None or not (item.flags() & Qt.ItemIsSelectable):
             return
-        if menu is self._root and self._chrome_height is not None:
-            # 根菜单还混有普通 QAction：固定部分高度 + 面板当前高度
-            menu.resize(menu.width(), self._chrome_height + self.size().height())
-        else:
-            menu.resize(self.size())
+        self.picked_index = item.data(Qt.UserRole)
+        self.close()
 
-    # ── 键盘 ──
+    def _first_visible(self):
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            if not item.isHidden() and (item.flags() & Qt.ItemIsSelectable):
+                return item
+        return None
 
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.KeyPress:
+    def _choose_current(self) -> None:
+        item = self.list.currentItem()
+        if item is None or item.isHidden() or not (item.flags() & Qt.ItemIsSelectable):
+            item = self._first_visible()
+        if item is not None:
+            self._pick_item(item)
+
+    def _move_current(self, delta: int) -> None:
+        count = self.list.count()
+        if count <= 0:
+            return
+        row = self.list.currentRow()
+        row = (row + delta) if row >= 0 else (0 if delta > 0 else count - 1)
+        while 0 <= row < count:
+            item = self.list.item(row)
+            if not item.isHidden() and (item.flags() & Qt.ItemIsSelectable):
+                self.list.setCurrentRow(row)
+                self.list.scrollToItem(item, QAbstractItemView.EnsureVisible)
+                return
+            row += delta
+
+    # ── 键盘 / 外部点击 ──
+
+    def eventFilter(self, watched, event):
+        if watched is self.search and event.type() == QEvent.KeyPress:
             key = event.key()
             if key == Qt.Key_Escape:
-                self._dismiss()
+                self.close()
                 return True
-            if obj is self._edit:
-                if key in (Qt.Key_Return, Qt.Key_Enter):
-                    self._pick_first()
-                    return True
-                if key in (Qt.Key_Down, Qt.Key_Up) and self._visible_btns:
-                    target = self._visible_btns[0] if key == Qt.Key_Down else self._visible_btns[-1]
-                    target.setFocus()
-                    return True
-            elif obj in self._visible_btns:
-                if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
-                    obj.click()
-                    return True
-                if key in (Qt.Key_Down, Qt.Key_Up):
-                    idx = self._visible_btns.index(obj)
-                    nxt = idx + (1 if key == Qt.Key_Down else -1)
-                    if 0 <= nxt < len(self._visible_btns):
-                        self._visible_btns[nxt].setFocus()
-                    return True
-        return super().eventFilter(obj, event)
+            if key == Qt.Key_Down:
+                self._move_current(1)
+                return True
+            if key == Qt.Key_Up:
+                self._move_current(-1)
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._choose_current()
+                return True
+        kind = event.type()
+        if kind == QEvent.MouseButtonPress:
+            if not self.frameGeometry().contains(event.globalPos()):
+                self.close()
+                # 吞掉这次按下：避免点击下层控件在浮层关闭后「接力」响应
+                return True
+        elif kind == QEvent.ApplicationDeactivate:
+            self.close()
+        return super().eventFilter(watched, event)
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        QTimer.singleShot(0, self._edit.setFocus)
-
-
-class _TreeMenu(QMenu):
-    """带 picked_index 的根菜单：自绘面板选中后回传 index。"""
-
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.picked_index: int | None = None
+    def keyPressEvent(self, event):  # noqa: N802 - Qt 回调
+        if event.key() == Qt.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(event)
 
 
 def _apply_icon(action: QAction, item: dict) -> None:
@@ -312,21 +397,19 @@ def _apply_icon(action: QAction, item: dict) -> None:
         action.setIcon(get_icon(_ICONS[item["icon"]]))
 
 
-def _add_submenu(menu: QMenu, item: dict, root: QMenu, style: str) -> None:
+def _add_pending_action(menu: QMenu, item: dict, root: QMenu) -> None:
+    """超长子菜单：QMenu 里只留一行，点击后由独立浮层承接（可搜索）。"""
     label = item["label"].replace("&", "&&")
     action = QAction(label, menu)
     children = item.get("children") or []
-    if len([c for c in children if c]) > _PICKER_THRESHOLD:
-        child = _build_picker_menu(menu, children, root)
-    else:
-        child = _build_menu(menu, children, root, style)
-    child.setTitle(label)
-    action.setMenu(child)
+
+    def remember(_checked=False, entries=children, r=root):
+        r.pending_entries = entries
+        r.pending_point = _cursor_point()
+
+    action.triggered.connect(remember)
     menu.addAction(action)
     _apply_icon(action, item)
-    if "checked" in item:
-        action.setCheckable(True)
-        action.setChecked(bool(item["checked"]))
 
 
 def _fill_menu(menu: QMenu, entries: list, root: QMenu, style: str) -> None:
@@ -335,7 +418,20 @@ def _fill_menu(menu: QMenu, entries: list, root: QMenu, style: str) -> None:
             menu.addSeparator()
             continue
         if "children" in item:
-            _add_submenu(menu, item, root, style)
+            children = item.get("children") or []
+            if _leaf_count(children) > _PICKER_THRESHOLD:
+                _add_pending_action(menu, item, root)
+                continue
+            label = item["label"].replace("&", "&&")
+            action = QAction(label, menu)
+            child = _build_menu(menu, children, root, style)
+            child.setTitle(label)
+            action.setMenu(child)
+            menu.addAction(action)
+            _apply_icon(action, item)
+            if "checked" in item:
+                action.setCheckable(True)
+                action.setChecked(bool(item["checked"]))
             continue
         action = QAction(item["label"].replace("&", "&&"), menu)
         action.setData(item.get("index"))
@@ -355,50 +451,23 @@ def _build_menu(owner: QWidget, entries: list, root: QMenu, style: str) -> QMenu
     return menu
 
 
-def _build_picker_menu(owner: QWidget, entries: list, root: QMenu) -> QMenu:
-    """独立的可搜索选择子菜单：QMenu 只做壳，外观由面板自绘。"""
-    menu = QMenu(owner)
-    menu.setWindowFlag(Qt.WindowType.FramelessWindowHint)
-    menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-    menu.setStyleSheet("QMenu { background: transparent; border: none; padding: 0; }")
-    panel = _PickerPanel(entries, card=True, parent=menu)
-    panel._root = root
-    panel._menu = menu
-    action = QWidgetAction(menu)
-    action.setDefaultWidget(panel)
-    menu.addAction(action)
-    panel._sync_menu()
-    return menu
-
-
-def build_menu(parent: QWidget, items: list) -> QMenu:
+def build_menu(parent: QWidget, items: list):
+    """构建菜单：条目少用 QMenu；叶子超阈值改用 PickerPopup（独立 Qt.Tool 浮层）。"""
     Colors.refresh()
-    style = _menu_style()
+    if _leaf_count(items) > _PICKER_THRESHOLD:
+        popup = PickerPopup(_flatten_entries(items), parent)
+        popup.pending_entries = None
+        return popup
 
     from app.utils import icons_rc as _icons_rc  # noqa: F401
     from app.utils import icons_light_rc as _icons_light_rc  # noqa: F401
 
-    root = _TreeMenu(parent)
+    root = QMenu(parent)
+    root.setProperty("tree_menu_root", True)
+    root.pending_entries = None
+    root.pending_point = None
     root.setWindowFlag(Qt.WindowType.FramelessWindowHint)
     root.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-    root.setStyleSheet(style)
-    leaves = [item for item in items if item and "children" not in item]
-    if len(leaves) <= _PICKER_THRESHOLD:
-        _fill_menu(root, items, root, style)
-        return root
-    # 根菜单条目也过多（如「项目纵览」直接铺全部项目）：子菜单照常，项目列表收进
-    # 一个带搜索的滚动面板
-    submenus = [item for item in items if item and "children" in item]
-    for item in submenus:
-        _add_submenu(root, item, root, style)
-    if submenus:
-        root.addSeparator()
-    panel = _PickerPanel(leaves, card=False, parent=root)
-    panel._root = root
-    panel._menu = root
-    action = QWidgetAction(root)
-    action.setDefaultWidget(panel)
-    root.addAction(action)
-    panel._chrome_height = max(0, root.sizeHint().height() - panel.size().height())
-    panel._sync_menu()
+    root.setStyleSheet(_menu_style())
+    _fill_menu(root, items, root, _menu_style())
     return root

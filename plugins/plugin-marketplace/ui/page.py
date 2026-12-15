@@ -148,24 +148,13 @@ class MarketplacePage(WebUIPage):
     # ── RPC：窗口拖动（网页 title 区） ─────────────────────
 
     def rpc_drag_window(self) -> dict:
-        """网页 title 区按住拖动 → 带动宿主窗口移动
-
-        Windows 复用主窗口标题栏的 _start_system_move（原生 SC_MOVE，带边缘分屏）；
-        其它平台 RPC 已脱离鼠标事件上下文，Qt 的 startSystemMove 会失效，
-        改用光标轮询移动窗口，并复用主窗既有的拖拽节流。
-        """
+        """Windows 由宿主的网页标题栏统一处理，其余平台保留光标轮询。"""
+        if sys.platform == "win32":
+            return {"ok": True}
         try:
             win = self.window()
             if win is None or win.isMaximized() or win.isFullScreen():
                 return {"ok": True}
-            if sys.platform == "win32":
-                from PyQt5.QtGui import QCursor
-
-                bar = getattr(win, "titleBar", None)
-                starter = getattr(bar, "_start_system_move", None)
-                if callable(starter):
-                    starter(QCursor.pos())
-                    return {"ok": True}
             self._start_pointer_window_drag(win)
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Marketplace] 窗口拖动失败: {e}")
