@@ -24,7 +24,7 @@ def reply(qtbot):
     container = QWidget()
     layout = QVBoxLayout(container)
     area.setWidget(container)
-    card = MessageCard(role="assistant", model_name="test")
+    card = MessageCard(role="assistant", model_name="test", animate_entry=False)
     layout.addWidget(card)
     area.show()
     card.ensure_rendered()
@@ -38,6 +38,7 @@ def reply(qtbot):
         reportHeight();
     })()""")
     qtbot.waitUntil(lambda: card.height() >= 4800 and view.height() >= 4800)
+
     # 上报布局高度时，Servo 可能还没提交包含文字的画面。
     def rendered():
         frame = view._image
@@ -52,6 +53,7 @@ def reply(qtbot):
         yield view, area
     finally:
         card._parent = original
+        card.cleanup()
 
 
 def mouse(view, area, kind, point):
@@ -125,3 +127,22 @@ def test_drag_outside_viewport_stops_on_deactivation(reply, qtbot):
     stopped = bar.value()
     qtbot.wait(100)
     assert bar.value() == stopped
+
+
+def test_press_then_trackpad_scroll_keeps_original_anchor(reply, qtbot):
+    view, area = reply
+    point = QPoint(125, 125)
+    mouse(view, area, QEvent.MouseButtonPress, point)
+    # 首次滚动直接起选，随后一次滚过多个绘制带，全程不移动鼠标。
+    for delta in (-100, -900):
+        local = QPointF(view.mapFrom(area.viewport(), point))
+        screen = QPointF(area.viewport().mapToGlobal(point))
+        event = QWheelEvent(
+            local, screen, QPoint(0, delta), QPoint(), Qt.LeftButton, Qt.NoModifier, Qt.ScrollUpdate, False
+        )
+        QApplication.sendEvent(view, event)
+        if delta == -100:
+            qtbot.waitUntil(lambda: "Row 4 " in view.page().selectedText())
+    mouse(view, area, QEvent.MouseButtonRelease, point)
+    qtbot.waitUntil(lambda: "Row 36 " in view.page().selectedText())
+    assert "Row 4 " in view.page().selectedText()

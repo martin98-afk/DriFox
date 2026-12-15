@@ -1207,6 +1207,8 @@ class ToolExecutor:
                 ctx["describe_tools"] = bridge.describe
         elif (hook_context or {}).get("_expected_entry") is reg:
             ctx["structured_result"] = True
+            ctx["deadline"] = (hook_context or {}).get("_nested_deadline")
+            ctx["is_cancelled"] = (hook_context or {}).get("_cancelled")
 
         events = (hook_context or {}).get("_session_events")
         if events and events.sid == session_id and plugin_name in events.state:

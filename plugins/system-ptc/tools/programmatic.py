@@ -7,6 +7,7 @@ import re
 import runpy
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from pathlib import Path
 
 from loguru import logger
@@ -31,13 +32,14 @@ _SCHEMA = {
             "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000。"
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
             "tools.call(name,args) 返回 {ok,error,data,text,code?}；tools.require/tools.xxx 失败抛错可 try/catch，成功直接返回数据本体。"
-            "仅 read/list/glob/grep 用 Promise.all + tools.defer 并发；快捷方式、bash 和写入串行。每批请求上限 2 MiB。"
+            "Promise.all 参数中的快捷方式会立即同步执行；tools.defer 将连续的安全只读调用并发调度，其余按序执行。"
+            "tools.batch(name,argsList,{concurrency,settle}) 一次提交整批；默认自动并行安全只读工具，显式 concurrency>1 可并发同一工具但须保证互不冲突，每项仍单独授权。每批请求上限 2 MiB。"
             "tools.readAll/globAll/listAll 自动翻页；tools.budget() 查剩余调用、查询与时间。"
             "await sleep(ms) 等待；artifact(path,desc) 或 tools.artifact(path,desc) 加入成果栏；TextEncoder/TextDecoder/structuredClone 可用。"
             "最多 128 次调用；权限拒绝、取消、超时、预算超限强制停止；Hook 拦截可跳过；禁止递归和 Node。"
             "可复用脚本：用 write 存成 .js 本地文件，之后传 script 路径复用（code 与 script 二选一）；入参用 args 读取，"
             "如 programmatic({description:'...', script:'scripts/foo.js', args:{...}})。"
-            "例：const xs=tools.glob({pattern:'**/*.py',limit:20}).items; const rs=await Promise.all(xs.map(path=>tools.defer('read',{path}))); emit(rs);"
+            "例：const xs=tools.glob({pattern:'**/*.py',limit:20}).items; const rs=await tools.batch('read',xs.map(path=>({path}))); emit(rs.map(x=>x.data.text.length));"
         ),
         "parameters": {
             "type": "object",
@@ -131,7 +133,7 @@ def _parallel_safe(entry):
     )
 
 
-def _parallel(jobs, lookup, run):
+def _parallel(jobs, lookup, run, max_workers=_PARALLELISM):
     # 先检查整批，再启动任务；不接受转发、交互工具或未声明并行安全的实现。
     planned = []
     for job in jobs:
@@ -150,8 +152,17 @@ def _parallel(jobs, lookup, run):
     if len(planned) == 1:
         yield execute(planned[0])
         return
-    with ThreadPoolExecutor(max_workers=_PARALLELISM, thread_name_prefix="ptc") as pool:
-        yield from pool.map(execute, planned, buffersize=_PARALLELISM)
+    workers = min(max_workers, len(planned))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ptc") as pool:
+        yield from pool.map(execute, planned, buffersize=workers)
+
+
+def _parallel_explicit(name, rows, run, max_workers):
+    """并发执行脚本明确要求的同工具批次，仍经逐项授权和工具校验。"""
+    workers = min(max_workers, len(rows))
+    jobs = [row.get("args", {}) if isinstance(row, dict) else row for row in rows]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ptc") as pool:
+        yield from pool.map(lambda args: run("call", name, args), jobs, buffersize=workers)
 
 
 _UNKNOWN_NAME = re.compile(r"([A-Za-z_$][\w$]*) is not defined")
@@ -195,7 +206,10 @@ def _run_batch(jobs, lookup, run):
 
 def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, workdir, progress):
     remaining = 8 * 1024 * 1024
-    calls = queries = 0
+    calls = queries = executed_calls = 0
+    call_count_lock = Lock()
+    bridge_request_bytes = 0
+    bridge_response_bytes = 0
     artifacts = []
     images = []
     todos = None
@@ -231,13 +245,19 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             raise TimeoutError("程序执行超时")
 
     def run(op, name, args):
+        nonlocal executed_calls
         check()
+        if op == "call":
+            with call_count_lock:
+                executed_calls += 1
         return _request(op, name, args, dispatch, describe, deadline, lookup)
 
     def encode(reply):
-        nonlocal remaining, todos
+        nonlocal remaining, todos, bridge_response_bytes
         check()
         data = json.dumps(reply, ensure_ascii=False, allow_nan=False).encode()
+        bridge_response_bytes += len(data)
+        progress["bridge_response_bytes"] = bridge_response_bytes
         remaining -= len(data)
         if len(data) > 1024 * 1024 or remaining < 0:
             raise ValueError("工具结果过大（单次 1 MiB，累计 8 MiB），请缩小读取范围")
@@ -248,12 +268,27 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 todos = value["todos"]
         return data
 
+    def encode_batch(values):
+        nonlocal remaining, bridge_response_bytes
+        parts = [encode(item) for item in values]
+        data = b'{"ok":true,"value":[' + b",".join(parts) + b"]}"
+        overhead = len(data) - sum(map(len, parts))
+        bridge_response_bytes += overhead
+        progress["bridge_response_bytes"] = bridge_response_bytes
+        remaining -= overhead
+        if remaining < 0:
+            raise ValueError("工具结果过大（累计 8 MiB），请缩小读取范围")
+        return data
+
     while True:
         check()
         if not pipe.poll(0.05):
             continue
         frame = pipe.recv_bytes(2 * 1024 * 1024 + 1)
         payload = frame[1:].decode()
+        if frame.startswith(b"?"):
+            bridge_request_bytes += len(payload.encode())
+            progress["bridge_request_bytes"] = bridge_request_bytes
         if frame.startswith(b"~"):
             progress["emits"] += 1
             progress["preview"] = payload[:500] + ("…" if len(payload) > 500 else "")
@@ -274,7 +309,16 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             if len(frame) > output_limit + 256:
                 raise ValueError(f"输出超过 {output_limit // 1024} KiB")
             json.loads(payload)
-            stats = {"calls": calls, "queries": queries, "emits": progress["emits"]}
+            stats = {
+                "calls": executed_calls,
+                "call_budget_used": calls,
+                "queries": queries,
+                "emits": progress["emits"],
+                "bridge_request_bytes": bridge_request_bytes,
+                "bridge_response_bytes": bridge_response_bytes,
+                "final_output_bytes": len(payload),
+                "estimated_bytes_reduced": max(0, bridge_response_bytes - len(payload)),
+            }
             if progress["emits"] > 1:
                 stats["warning"] = f"emit/text 调用了 {progress['emits']} 次，只返回最后一次；如需全部结果请汇总为数组"
                 logger.warning("[PTC] {}", stats["warning"])
@@ -310,6 +354,42 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             if queries > _MAX_QUERIES:
                 raise ValueError(f"超过 {_MAX_QUERIES} 次查询上限")
             data = encode(run(op, name, args))
+        elif op == "batch":
+            rows = args.get("jobs") if isinstance(args, dict) else None
+            requested = args.get("concurrency") if isinstance(args, dict) else None
+            settle = args.get("settle", True) if isinstance(args, dict) else True
+            if not isinstance(name, str) or not name or not isinstance(rows, list) or not rows:
+                raise ValueError("tools.batch 需要工具名和非空参数数组")
+            if requested is not None and (type(requested) is not int or not 1 <= requested <= _PARALLELISM):
+                raise ValueError(f"并行度须为 1–{_PARALLELISM}")
+            if type(settle) is not bool:
+                raise ValueError("settle 须为布尔值")
+            calls += len(rows)
+            if calls > _MAX_CALLS:
+                raise ValueError(f"超过 {_MAX_CALLS} 次调用上限")
+            entry = lookup(name) if lookup else None
+            safe_parallel = _parallel_safe(entry)
+            concurrency = requested or (_PARALLELISM if safe_parallel else 1)
+            concurrency = min(concurrency, len(rows))
+            values = []
+            for offset in range(0, len(rows), concurrency):
+                chunk = rows[offset : offset + concurrency]
+                if requested and requested > 1:
+                    current = list(_parallel_explicit(name, chunk, run, concurrency))
+                elif concurrency > 1:
+                    jobs = [
+                        {"name": name, "args": row.get("args", {}) if isinstance(row, dict) else row} for row in chunk
+                    ]
+                    current = list(_parallel(jobs, lookup, run, max_workers=concurrency))
+                else:
+                    row = chunk[0]
+                    call_args = row.get("args", {}) if isinstance(row, dict) else row
+                    current = [run("call", name, call_args)]
+                values.extend(current)
+                if not settle and any(not item.get("ok") for item in current):
+                    break
+            reply = {"ok": True, "value": values}
+            data = encode_batch(reply["value"]) if reply.get("ok") else encode(reply)
         elif op in ("call", "parallel", "defer"):
             jobs = args.get("jobs") if op in ("parallel", "defer") and isinstance(args, dict) else None
             if op in ("parallel", "defer") and (not isinstance(jobs, list) or not jobs):
@@ -340,6 +420,40 @@ def _script_budget(code):
         for key, value in _BUDGET_LINE.findall(stripped[2:]):
             budget[key] = int(value)
     return budget
+
+
+def _trace_summary(dispatch, started, progress=None):
+    bridge = getattr(dispatch, "__self__", None)
+    lock = getattr(bridge, "_trace_lock", None)
+    if lock:
+        with lock:
+            children = list(getattr(bridge, "trace", []))
+            max_parallel = getattr(bridge, "max_parallel", 0)
+    else:
+        children = list(getattr(bridge, "trace", []))
+        max_parallel = getattr(bridge, "max_parallel", 0)
+    totals = {}
+    for item in children:
+        row = totals.setdefault(item["name"], {"calls": 0, "failures": 0, "elapsed_ms": 0.0})
+        row["calls"] += 1
+        row["failures"] += not item["success"]
+        row["elapsed_ms"] = round(row["elapsed_ms"] + item["elapsed_ms"], 1)
+    summary = {
+        "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+        "child_calls": len(children),
+        "child_failures": sum(not item["success"] for item in children),
+        "child_tools": totals,
+        "max_parallel": max_parallel,
+    }
+    if progress:
+        summary.update(
+            {
+                key: progress[key]
+                for key in ("bridge_request_bytes", "bridge_response_bytes", "emits")
+                if key in progress
+            }
+        )
+    return summary
 
 
 def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=None):
@@ -391,10 +505,11 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
         daemon=True,
     )
     progress = {"emits": 0, "preview": ""}
+    started = time.monotonic()
     try:
         proc.start()
         child.close()
-        return _serve(
+        result = _serve(
             parent,
             dispatch,
             tool_ctx["is_cancelled"],
@@ -405,13 +520,15 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
             tool_ctx.get("workdir"),
             progress,
         )
+        result.data.update(_trace_summary(dispatch, started, progress))
+        return result
     except EOFError:
-        return ToolResult(False, error="本地 PTC 进程异常退出")
+        return ToolResult(False, error="本地 PTC 进程异常退出", data=_trace_summary(dispatch, started, progress))
     except Exception as exc:
         message = str(exc)[:1600]
         if progress["preview"]:
             message += f"\n失败前最后一次 emit：{progress['preview']}"
-        return ToolResult(False, error=f"本地 PTC：{message}")
+        return ToolResult(False, error=f"本地 PTC：{message}", data=_trace_summary(dispatch, started, progress))
     finally:
         child.close()
         parent.close()

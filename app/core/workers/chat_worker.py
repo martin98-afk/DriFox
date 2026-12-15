@@ -3445,6 +3445,9 @@ class OpenAIChatWorker(QThread):
                 _phases = item.get("trace_phases")
                 if isinstance(_phases, dict) and _phases:
                     tool_result_map[tc_id]["trace_phases"] = dict(_phases)
+                _ptc = item.get("ptc_trace")
+                if isinstance(_ptc, dict):
+                    tool_result_map[tc_id]["ptc_trace"] = dict(_ptc)
 
         # ---- Phase 3: 过滤无结果的 tool_call（原地 del，避免重建 dict） ----
         if tool_result_map:
@@ -5300,7 +5303,7 @@ class OpenAIChatWorker(QThread):
             ctx["round_steps"] = steps
         return ctx
 
-    def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False):
+    def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False, deadline=None):
         """
         权限检查。返回 False 表示取消/已处理（调用方应 return None），
         True 表示继续执行。
@@ -5375,6 +5378,8 @@ class OpenAIChatWorker(QThread):
         if permission_result == "ask":
             # 串行化用户交互：同一时间只有一个工具需要用户确认
             with self._permission_serializer:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("等待子工具审批超时")
                 # 再次检查缓存（可能已被其他线程处理）
                 if not nested and sandbox_verdict != "confirm" and self._permission_cache.is_allowed(tool_name):
                     return True
@@ -5404,7 +5409,11 @@ class OpenAIChatWorker(QThread):
                     while (
                         self._permission_pending is not None and not self._is_cancelled and not self._tool_execution_cancelled
                     ):
-                        if self._permission_event.wait(timeout=1.0):
+                        wait_s = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
+                        if wait_s <= 0:
+                            self._permission_pending = None
+                            raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
+                        if self._permission_event.wait(timeout=wait_s):
                             break
                         self._permission_event.clear()
                 finally:
@@ -5529,7 +5538,7 @@ class OpenAIChatWorker(QThread):
             self._answer_event.clear()
             self._guard_exempt = previous
 
-    def _execute_tool(self, tool_name, arguments, tool_call_id, *, expected=None):
+    def _execute_tool(self, tool_name, arguments, tool_call_id, *, expected=None, deadline=None):
         """执行单个工具调用。"""
         # 删除类命令执行前一律备份（独立于沙箱/删除保护开关，见方法 docstring）
         self._backup_delete_targets(arguments)
@@ -5554,6 +5563,7 @@ class OpenAIChatWorker(QThread):
         extra = {}
         if expected is not None:
             extra["_expected_entry"] = expected
+            extra["_nested_deadline"] = deadline
         elif (entry := ToolRegistry.get_instance().get(tool_name)) and entry.metadata.get("nested_tools"):
             extra["_expected_entry"] = entry
             from app.core.tools.nested_calls import NestedCalls
@@ -5677,6 +5687,11 @@ class OpenAIChatWorker(QThread):
             # 分阶段耗时 {perm, exec, other, total}（毫秒）。perm 含权限弹窗里
             # 用户点确认的等待 —— 这段原本完全不可见。消费方：agent_trace 插件。
             "trace_phases": self._take_tool_phases(tool_call_id),
+            "ptc_trace": (
+                dict(result_obj.data)
+                if tool_name == "programmatic" and result_obj and isinstance(getattr(result_obj, "data", None), dict)
+                else None
+            ),
             "diff": getattr(result_obj, "diff", None) if result_obj else None,
             "anchors": getattr(result_obj, "anchors", None) if result_obj else None,
             "echarts": getattr(result_obj, "echarts", None) if result_obj else None,

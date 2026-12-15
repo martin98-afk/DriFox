@@ -7,8 +7,8 @@ _PREFIX_LINES = 2
 _BOOT_FILE = "ptc-boot.js"
 _USER_FILE = "ptc-user.js"
 _FRAME_LINE = re.compile(r"^\s*at\s+(?:(?P<fn>.*?)\s+\()?(?P<file>[^\s:()]+):(?P<line>\d+):(?P<col>\d+)")
-_PREFIX = "'use strict'; var __result, __error, __stack; (async () => {\ntry { __result = await (async () => {\n"
-_SUFFIX = "\n})(); }\ncatch (e) { __error = String(e); __stack = e && e.stack ? String(e.stack) : ''; }\n})();"
+_PREFIX = "'use strict'; var __result, __error, __stack, __state = 'pending'; (async () => {\ntry { __result = await (async () => {\n"
+_SUFFIX = "\n})(); __state = 'fulfilled'; }\ncatch (e) { __state = 'rejected'; __error = String(e); __stack = e && e.stack ? String(e.stack) : ''; }\n})();"
 
 _BOOT = """
 'use strict';
@@ -20,7 +20,20 @@ function unwrap(reply) {
 function outcome(reply) {
     if (!reply.ok) return {text:'', data:null, ...reply};
     const value = reply.value;
-    return {text:'', ...value, ok:true, error:null, data:value.data ?? value};
+    const row = {text:'', ...value, ok:true, error:null, data:value.data ?? value};
+    // JS 运行时仍保留原数据。最终 JSON 去掉和 text 重复的 data.text，减少 Token。
+    Object.defineProperty(row, 'toJSON', {value() {
+        if (this.data === value) {
+            const {data, ...fields} = this;
+            return fields;
+        }
+        if (this.data && typeof this.data === 'object' && typeof this.data.text === 'string'
+            && this.data.text && typeof this.text === 'string' && this.text.includes(this.data.text)) {
+            return {...this, data:{...this.data, text:undefined}, data_text_included:'text'};
+        }
+        return {...this};
+    }});
+    return row;
 }
 let collecting = false;
 function invoke(name, args = {}, strict = false) {
@@ -54,8 +67,8 @@ function readAll(options = {}) {
         if (options.show_line_numbers) args.show_line_numbers = true;
         const page = tools.read(args);
         const body = page.text ?? '';
-        const got = body === '' ? 0 : body.split('\\n').length;
-        if (body) parts.push(body);
+        const got = page.line_count ?? (body === '' ? 0 : body.split('\\n').length);
+        if (got) parts.push(body);
         saved += got;
         next = page.next_startline ?? null;
         if (next === null || got === 0 || next <= cursor) break;
@@ -100,6 +113,32 @@ function budget() {
     info.remaining_calls = Math.max(0, info.remaining_calls - info.pending_calls);
     return info;
 }
+// 单次桥接完成一整批调用。默认由宿主按工具声明自动选择并行或串行。
+async function batch(name, rows, options = {}) {
+    if (typeof name !== 'string' || !name || !Array.isArray(rows)) {
+        throw new Error('tools.batch 需要工具名和参数数组');
+    }
+    const requested = options.concurrency;
+    if (requested !== undefined && (!Number.isInteger(requested) || requested < 1 || requested > 8)) {
+        throw new Error('tools.batch concurrency 必须为 1–8');
+    }
+    if (!rows.length) return [];
+    if (rows.length > budget().remaining_calls) {
+        throw new Error('tools.batch 项目数超过剩余调用预算，请先缩小批次');
+    }
+    const reply = request('batch', name, {
+        jobs: rows.map(args => ({args})),
+        concurrency: requested ?? null,
+        settle: options.settle !== false,
+    });
+    if (!reply.ok) throw Object.assign(new Error(reply.error), reply);
+    const results = (reply.value || []).map(outcome);
+    if (options.settle === false) {
+        const failed = results.find(row => !row.ok);
+        if (failed) throw Object.assign(new Error(failed.error || '批次工具调用失败'), failed);
+    }
+    return results;
+}
 // sleep：登记唤醒时间，脚本让出控制权后由宿主按时等待再 resolve（计入超时/取消）。
 const __sleepers = new Set();
 function sleep(ms) {
@@ -120,15 +159,42 @@ function __wake_sleepers() {
         if (item.at <= now) { __sleepers.delete(item); item.resolve(); }
     }
 }
-// 真并发：defer 只登记不执行，脚本让出控制权后由宿主批量执行再 resolve。
-const __pending = new Map();
+// QuickJS 的 Python 绑定不提供 rejection 回调。只跟踪工具 Promise 及其派生链，
+// await / allSettled / catch 负责接管错误，保留链尾无人处理的拒绝。
+const __pending = new Map(), __unhandled = new Map();
 let __seq = 0;
+class ToolPromise extends Promise {
+    static get [Symbol.species]() { return Promise; }
+    constructor(executor) {
+        super(executor);
+        this.observed = false;
+        super.then(undefined, e => { if (!this.observed) __unhandled.set(this, e); });
+    }
+    then(ok, fail) {
+        this.observed = true;
+        __unhandled.delete(this);
+        const next = super.then(ok, fail);
+        return new ToolPromise((resolve, reject) => next.then(resolve, reject));
+    }
+}
 function defer(name, args = {}) {
     if (typeof name !== 'string' || !name) throw new Error('defer 需要工具名');
+    // 登记时固定 JSON 快照，循环复用参数不会改变已排队的写入目标。
+    const snapshot = JSON.parse(JSON.stringify(args));
     const id = ++__seq;
-    return new Promise((resolve, reject) => {
-        __pending.set(id, {name, args, resolve, reject});
+    return new ToolPromise((resolve, reject) => {
+        __pending.set(id, {name, args:snapshot, resolve, reject});
     });
+}
+function __finish() {
+    if (__pending.size) {
+        const names = [...__pending.values()].map(job=>job.name).slice(0,4);
+        throw new Error('存在未等待的子调用 ' + names.join(', ') + '，请使用 await 或 Promise.all');
+    }
+    if (__unhandled.size) {
+        throw new Error('未处理的工具失败，请 await 并捕获异常：' + String(__unhandled.values().next().value));
+    }
+    return emitted ? JSON.stringify(output) : (__result !== undefined ? JSON.stringify(__result) : undefined);
 }
 function __settle(id, reply) {
     const item = __pending.get(id);
@@ -151,6 +217,7 @@ const tools = new Proxy(Object.create(null), {
         if (key === 'require') return (name,args) => invoke(name,args,true);
         if (key === 'parallel') return parallel;
         if (key === 'defer') return defer;
+        if (key === 'batch') return batch;
         if (key === 'names') return () => unwrap(request('names', null, {}));
         if (key === 'schema') return name => unwrap(request('schema', name, {}));
         if (key === 'search') return query => unwrap(request('search', query, {}));
@@ -367,6 +434,7 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
                 pipe.send_bytes(b"~" + frame[:501].encode("utf-8", "replace"))
 
         vm = quickjs.Context()
+        # QuickJS time limits disable Python callbacks; the parent enforces the deadline and kills this process.
         vm.set_memory_limit(64 * 1024 * 1024)
         vm.set_max_stack_size(256 * 1024)
         vm.add_callable("__call", call)
@@ -375,7 +443,7 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
         vm.add_callable("__progress", progress)
         vm.eval_bytecode(vm.compile(_BOOT, _BOOT_FILE))
         if args is not None:
-            vm.eval("globalThis.args = " + json.dumps(args, ensure_ascii=False))
+            vm.set("args", vm.parse_json(json.dumps(args, ensure_ascii=False)))
 
         def evaluate(source):
             try:
@@ -390,15 +458,16 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
         while True:
             while vm.execute_pending_job():
                 pass
-            error = vm.eval("__error")
-            if error:
-                stack = vm.eval("__stack") or ""
-                raise ValueError(_describe_error(error, stack, program))
+            state = vm.eval("__state")
+            if state == "rejected":
+                raise ValueError(_describe_error(vm.eval("__error"), vm.eval("__stack"), program))
+            if state == "fulfilled":
+                break
             if evaluate("__flush()"):
                 continue
             sleep_ms = evaluate("__next_sleep()")
             if not isinstance(sleep_ms, (int, float)) or sleep_ms < 0:
-                break
+                raise ValueError("主 Promise 未完成，已无可运行的工具或定时器，请检查 await 和 resolve")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("程序执行超时")
@@ -407,9 +476,7 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("程序执行超时")
             evaluate("__wake_sleepers()")
-        result = evaluate(
-            "emitted ? JSON.stringify(output) : (__result !== undefined ? JSON.stringify(__result) : undefined)"
-        )
+        result = evaluate("__finish()")
         if not isinstance(result, str):
             raise ValueError("请用 emit(可序列化的值) 或 return 输出结果")
         pipe.send_bytes(b"=" + _bounded_output(result, output_limit))

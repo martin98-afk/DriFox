@@ -893,6 +893,10 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         normalized["ts_ms"] = int(ts_ms)
 
     # 工具执行分阶段耗时 {perm, exec, other, total}（毫秒，chat_worker 写入）
+    ptc_trace = message.get("ptc_trace")
+    if isinstance(ptc_trace, dict):
+        normalized["ptc_trace"] = ptc_trace
+
     phases = message.get("trace_phases")
     if isinstance(phases, dict) and phases:
         normalized["trace_phases"] = {str(k): float(v) for k, v in phases.items() if isinstance(v, (int, float))}

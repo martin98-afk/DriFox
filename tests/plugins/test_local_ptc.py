@@ -756,3 +756,93 @@ def test_pending_budget_and_defer_rejection(worker, monkeypatch):
         """,
     )
     assert json.loads(output) == [1, 1, True, "tool_error", 0], output
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("emit('started');await new Promise(()=>{})", "Promise"),
+        ("emit('started');throw ''", "脚本错误"),
+        ("tools.defer('read',{path:'missing'});emit('done')", "await"),
+        ("tools.defer('read',{path:'missing'}).then(r=>r.text);await sleep(5);emit('done')", "missing"),
+        ("tools.defer('write',{path:'bad',content:'x',description:'测试'});emit('done')", "await"),
+    ],
+)
+def test_runtime_incomplete_is_failure(worker, tmp_path, code, message):
+    expose(worker, "write")
+    out = invoke(worker, code)
+    assert out.startswith("[Error]") and message in out, out
+    assert not (tmp_path / "bad").exists()
+
+
+def test_runtime_timer_race_and_caught_rejection(worker):
+    out = invoke(worker, """
+        const fast = await Promise.race([sleep(5000).then(()=>1),sleep(5).then(()=>2)]);
+        const missing = await tools.defer('read',{path:'missing'}).catch(e=>e.code);
+        let caught;
+        try { await tools.defer('read',{path:'missing'}); } catch(e) { caught=e.code; }
+        return [fast,missing,caught];
+    """, timeout=2)
+    assert json.loads(out) == [2, "tool_error", "tool_error"], out
+
+
+def test_runtime_snapshot_arguments(worker, tmp_path):
+    expose(worker, "write")
+    out = invoke(worker, """
+        const args={description:'测试快照',path:'one.txt',content:'one'};
+        const first=tools.defer('write',args);
+        args.path='two.txt'; args.content='two';
+        await first; return tools.read({path:'one.txt'}).text;
+    """)
+    assert out == '"one"', out
+    assert not (tmp_path / "two.txt").exists()
+
+
+@pytest.mark.parametrize("prefix", ["\n"*500, "a\n"*499 + "\n", "a\n"*498 + "\n\n"])
+def test_runtime_blank_pages(worker, tmp_path, prefix):
+    (tmp_path / "lines").write_bytes((prefix+"end\n").encode())
+    out = invoke(worker, """
+        const a=tools.readAll({path:'lines',maxLines:500}), b=tools.readAll({path:'lines'});
+        return [a.lines,a.truncated,a.next_startline,a.text,b.lines,b.text,b.truncated];
+    """)
+    assert json.loads(out) == [500, True, 501, prefix[:-1], 501, prefix+"end", False], out
+
+
+def test_runtime_output_once(worker, tmp_path):
+    (tmp_path / "long").write_bytes(b'x'*20000)
+    out = invoke(worker, """
+        const r=tools.call('read',{path:'long'});
+        return {same:r.data.text===r.text, result:r};
+    """)
+    assert len(out.encode()) < 21000
+    data = json.loads(out)
+    assert data["same"] and data["result"]["text"] == "x"*20000 and data["result"]["ok"]
+
+
+def test_runtime_discovery_filter(worker):
+    expose(worker, "write")
+    ToolRegistry.get_instance().register_schema_filter(
+        "readonly", lambda schemas, ctx: [s for s in schemas if s["function"]["name"] != "write"]
+    )
+    out = invoke(worker, "return [tools.names().includes('write'), tools.search('write').some(x=>x.name==='write')]")
+    assert json.loads(out) == [False,False], out
+
+
+def test_nested_approval_respects_deadline(worker, monkeypatch):
+    monkeypatch.setattr(worker, "_sandbox_verdict", lambda name, args: "confirm" if name == "read" else "allow")
+    waiting = []
+    worker.permission_approval_requested.connect(lambda cid, *_: waiting.append(cid))
+    start = time.monotonic()
+    output = invoke(worker, "return tools.read({path:'a.py'})", timeout=1)
+    assert "超时" in output and time.monotonic() - start < 2.5
+    assert waiting == ["p:1"] and worker._permission_pending is None and not worker._guard_exempt
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX shell')
+def test_nested_shell_respects_deadline(worker, tmp_path):
+    load_tools("system-core", "terminal_tools")
+    expose(worker, "bash")
+    start = time.monotonic()
+    output = invoke(worker, "return tools.bash({command:'sleep 4; echo late > late',description:'等待'})", timeout=1)
+    assert "超时" in output and time.monotonic() - start < 2.5, output
+    assert not (tmp_path / "late").exists()

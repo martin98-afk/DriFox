@@ -635,6 +635,9 @@ class TraceCollector(QObject):
                 phases = msg.get("trace_phases")
                 if isinstance(phases, dict) and phases:
                     meta["phases"] = dict(phases)
+                ptc_trace = msg.get("ptc_trace")
+                if isinstance(ptc_trace, dict):
+                    meta["ptc_trace"] = ptc_trace
                 t = self._timing.get(tool_call_id)
                 args_text = ""
                 if t:

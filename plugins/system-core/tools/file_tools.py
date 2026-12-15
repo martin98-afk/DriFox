@@ -502,7 +502,7 @@ def _read_impl(tool_ctx, **kwargs):
             content_slice = list(islice(f, startline - 1, read_end))
             has_more = bool(f.read(1))
         if not content_slice:
-            data = {"text": "", "next_startline": None} if tool_ctx.get("structured_result") else None
+            data = {"text": "", "line_count": 0, "next_startline": None} if tool_ctx.get("structured_result") else None
             return ToolResult(True, content=f"#File: {display} (EOF, startline={startline}) has_more=false", data=data)
         end_idx = startline + len(content_slice) - 1
         total_lines = f"{end_idx}+" if has_more else str(end_idx)
@@ -514,10 +514,14 @@ def _read_impl(tool_ctx, **kwargs):
             body = "\n".join(
                 f"{lineno}:{line.rstrip(chr(10))}" for lineno, line in enumerate(content_slice, startline)
             )
+        elif tool_ctx.get("structured_result"):
+            # 分页文本只去掉末行自身的换行符，保留页尾所有空行。
+            body = "".join(content_slice).removesuffix("\n")
         else:
             body = "".join(content_slice).rstrip(chr(10))
-        data = {"ref": ref, "path": str(full_path), "text": body,
-                "next_startline": end_idx + 1 if has_more else None}
+        data = {"ref": ref, "path": str(full_path), "text": body, "next_startline": end_idx + 1 if has_more else None}
+        if tool_ctx.get("structured_result"):
+            data["line_count"] = len(content_slice)
         return ToolResult(True, content=f"{header}\n{body}", data=data)
     except Exception as e:
         return ToolResult(False, error=f"Read error: {str(e)}")

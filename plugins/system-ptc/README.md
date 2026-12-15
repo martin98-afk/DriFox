@@ -9,7 +9,8 @@ v0.4 起支持 `script` 复用本地脚本文件与 `args` 传参。v0.3 使用�
 | `tools.call(name, args)` | 返回 `{ok:false, code, error, text, data}` | 可跳过的单步 |
 | `tools.require(name, args)`、`tools.xxx(args)` | 抛出可 `try/catch` 的异常 | 必须成功的单步 |
 | `parallel([()=>..., ...])` | 按序返回每个结果，单个失败不影响其他 | 独立只读批量 |
-| `tools.defer(name, args)` | 返回 Promise，失败时 reject 可 `try/catch` | 连续的安全只读调用可并发，其余按序执行 |
+| `tools.defer(name, args)` | 返回 Promise，失败时 reject 可 `try/catch` | 安全只读调用可并发，其余按序执行 |
+| `await tools.batch(name, argsList, options)` | 默认逐项返回状态；`settle:false` 在失败时抛错 | 一次提交同一工具的整批参数 |
 
 `code` 取值：`tool_error`（工具自身报错）、`scan_limit`（扫描预算超限）、`unavailable`（拼写错误或工具不存在）、`arguments`（参数不是对象）、`request_too_large`（整条请求超过 2 MiB）。
 
@@ -17,7 +18,7 @@ v0.4 起支持 `script` 复用本地脚本文件与 `args` 传参。v0.3 使用�
 
 Hook `BLOCK` 属于单次调用被策略拦截，返回 `{ok:false, error:"<hook 输出>"}`，脚本可继续其余步骤（与直调时把 hook 输出回填为工具结果一致）。
 
-`tools.names()` / `tools.schema(name)` 和 `tools.search(q)` 共用 256 次查询预算；每次执行最多 128 个子调用，批次按实际任务数计数。`tools.budget()` 的 `remaining_calls` 已扣除登记但未执行的 `pending_calls`。在循环或分批前检查 `remaining_calls`、`remaining_queries` 和 `remaining_ms`，可提前返回已完成的结果。
+`tools.names()` / `tools.schema(name)` 和 `tools.search(q)` 共用 256 次查询预算；每次执行最多 128 个子调用，批次按任务数计数。`tools.budget()` 的 `remaining_calls` 已扣除登记但未执行的 `pending_calls`。在循环或分批前检查 `remaining_calls`、`remaining_queries` 和 `remaining_ms`，可提前返回已完成的结果。
 
 ## 动态工具接口
 
@@ -37,9 +38,25 @@ const rows = tools.names().filter(n => n.startsWith('mcp__'))
 emit(rows);
 ```
 
-## 并行约束
+## 并行与批处理
 
 `parallel` 只接受注册时就声明 `ptc_parallel` 的安全只读工具，当前为 `read`、`list`、`glob`、`grep`。转发器、交互工具、MCP、写入与命令一律拒绝，最多 8 路；批次内任一工具在审批期间被替换则整批中止。
+
+`tools.batch(name, argsList, options)` 对同一工具一次提交多组参数，减少脚本与宿主之间的往返。默认 `concurrency` 为自动模式，安全只读工具最多并行 8 路，其他工具按序执行。显式设为 `1` 可强制串行。显式设为大于 `1` 时，会并发执行同一工具的调用，每项仍单独经过会话可见性、参数校验、Hook 和权限审批。写入或 Bash 任务可能互相影响，只对彼此独立的任务使用。每批按输入顺序返回 `{ok,error,data,text}` 结果，`settle:false` 会在失败批次后停止提交后续任务并抛出首个错误。并行波次中其他任务可能已经完成。
+
+```js
+const rows = await tools.batch('read', paths.map(path => ({path})));
+const summary = rows.map(row => row.ok ? row.data.text.length : row.error);
+emit(summary);
+```
+
+```js
+const rows = await tools.batch(
+    'bash', [1, 2, 3].map(i => ({command: 'sleep 1; echo ' + i})),
+    {concurrency: 3}
+);
+emit(rows.map(row => row.text));
+```
 
 ```js
 const files = tools.glob({pattern: 'plugins/*/tools/*.py', limit: 100}).items;
@@ -49,7 +66,7 @@ emit(rows.filter(r => !r.ok).map(r => r.error));
 
 `tools.defer(name, args)` 登记调用并返回 Promise。脚本让出控制权后，宿主并发执行连续的安全只读任务，遇到写入、命令或其他有序工具会先等待前面的读操作完成。比如同批的读、写、读依次看到写前和写后状态。结果保持输入顺序。
 
-`Promise.all([tools.read(a), tools.read(b)])` 在构造数组时已同步完成两次读取。要并发请使用下面的写法。`bash` 可以产生副作用，即使命令只是 `sleep 1`，三次 `tools.defer('bash', ...)` 也会串行执行。
+`Promise.all([tools.read(a), tools.read(b)])` 在构造数组时已同步完成两次读取，因为 `tools.read` 是同步快捷方式。要并发请使用 `tools.defer` 或下面的批处理接口。`bash` 可以产生副作用，因此 `tools.defer('bash', ...)` 会串行执行，包括只等待的命令。
 
 ```js
 const [a, b] = await Promise.all([
@@ -63,7 +80,7 @@ emit({head: a.text.slice(0, 80), hits: b.text.length});
 
 `description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息；`artifact(path, description?)` 把已存在文件加入本次调用的成果栏（相对路径按工作目录解析，非普通文件忽略，可多次调用）。`tools.artifact(path, description)` 和 `tools.artifact({path, description})` 等价。批量登记可用已启用的 `tools.show_artifacts({items})`。
 
-`emit` 和 `text` 共用一个输出位置，优先于 `return`。多次调用只返回最后一个值，宿主日志和 `ToolResult.data.warning` 会提示覆盖，正文保持可解析。需要全部结果时先收集到数组再 `emit(rows)`。
+`emit` 和 `text` 共用一个输出位置，优先于 `return`。多次调用只返回最后一个值，宿主日志和 `ToolResult.data.warning` 会提示覆盖，正文保持可解析。需要全部结果时先收集到数组再 `emit(rows)`。Agent Trace 的 PTC 明细显示子调用数、失败数、最大并行度、工具耗时、桥接请求与回传字节数、最终输出字节数及压缩估算。
 
 ```js
 const page = tools.glob({pattern: 'plugins/system-ptc/**/*.py', limit: 20});
@@ -83,7 +100,7 @@ emit({rows, next: page.next_offset});
 
 每次执行使用独立 QuickJS 子进程，JS 堆上限 64 MiB，程序上限 128 KiB。每条子调用请求按序列化后的 UTF-8 字节数计，包含工具名、参数和 JSON 包装，整批上限 2 MiB。请求超限会在执行前返回可处理的错误。工具返回给脚本的单次数据上限 1 MiB，累计 8 MiB。中间结果超限会终止执行，建议先缩小读取范围。
 
-最终结果默认 32 KiB。超过预算时返回 JSON 对象，`truncated` 为 `true`，`original_bytes` 和 `limit_bytes` 分别记录原大小和预算，`preview` 是原 JSON 的文本片段，可能不完整。直接解析外层对象即可，无需匹配提示前缀。预览、转义和元数据合计不超过预算。
+最终结果默认 32 KiB。超过预算时返回 JSON 对象，`truncated` 为 `true`，`original_bytes` 和 `limit_bytes` 分别记录原大小和预算，`preview` 是原 JSON 的文本片段，可能不完整。直接解析外层对象即可，无需匹配提示前缀。预览、转义和元数据合计不超过预算。单个工具回传上限 1 MiB，单次脚本累计回传上限 8 MiB。
 
 脚本开头注释可写 `// timeout_ms: 90000, max_output_tokens: 12000` 覆盖本次超时与输出预算（同一行可写多项，用逗号/分号分隔；只解析前 3 行）。用户停止或超时会结束脚本进程。等待输入、审批和工具耗时均计入预算。宿主同步工具及人工审批不会被强杀，返回后重新检查时限和取消状态。
 

@@ -1,6 +1,7 @@
 """主会话内嵌套调用：沿用会话可见性、中转授权与逐个工具审批。"""
 
 import json
+import threading
 import time
 from itertools import count
 
@@ -29,6 +30,10 @@ class NestedCalls:
         self.parent = parent
         self.registry = ToolRegistry.get_instance()
         self.ids = count(1)
+        self.trace = []
+        self._trace_lock = threading.Lock()
+        self._active_dispatches = 0
+        self.max_parallel = 0
         self.dynamic = parent.metadata.get("nested_mode") == "session"
         self.legacy = parent.metadata["nested_tools"]
         self.forward = parent.metadata.get("nested_forwarder")
@@ -37,8 +42,10 @@ class NestedCalls:
         return self.worker._is_cancelled or self.worker._tool_execution_cancelled
 
     def _check(self, deadline):
-        if self.cancelled() or time.monotonic() >= deadline:
-            raise InterruptedError("子调用已取消或超时")
+        if self.cancelled():
+            raise InterruptedError("子调用已取消")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("子调用超时")
         if self.registry.get(self.parent.name) is not self.parent:
             raise PermissionError("编排工具已变更")
         if getattr(self.worker, "_end_turn_requested", False):
@@ -92,35 +99,27 @@ class NestedCalls:
         def allowed(n, entry):
             return (n in visible or wrapper is not None) and self._allowed(n, entry, visible, denied)
 
-        if query is not None:
+        if name is None or query is not None:
+            candidates = [e.schema for e in self.registry.list() if allowed(e.name, e)]
+            if "mcp" not in denied and (manager := self._mcp()):
+                for item in manager.get_tool_schemas(include_ephemeral=True):
+                    if allowed(item["function"]["name"], None):
+                        candidates.append(item)
+            visible_tools = [item["function"] for item in self._filtered(candidates)]
+            if query is None:
+                return sorted(fn["name"] for fn in visible_tools)
             keyword = str(query).strip().lower()
             if not keyword:
                 raise ValueError("搜索词不能为空")
             rows = []
-            for entry in self.registry.list():
-                if not allowed(entry.name, entry):
-                    continue
-                text = f"{entry.description or ''} {entry.schema.get('function', {}).get('description') or ''}"
-                if keyword in entry.name.lower() or keyword in text.lower():
-                    rows.append({"name": entry.name, "description": text.strip()[:200]})
-            if "mcp" not in denied and (manager := self._mcp()):
-                for item in manager.get_tool_schemas(include_ephemeral=True):
-                    n = item["function"]["name"]
-                    if not allowed(n, None):
-                        continue
-                    text = item["function"].get("description") or ""
-                    if keyword in n.lower() or keyword in text.lower():
-                        rows.append({"name": n, "description": text.strip()[:200]})
-            rows.sort(key=lambda row: row["name"])
+            for fn in visible_tools:
+                n = fn["name"]
+                entry = self.registry.get(n)
+                text = f"{entry.description if entry else ''} {fn.get('description') or ''}".strip()
+                if keyword in n.lower() or keyword in text.lower():
+                    rows.append({"name": n, "description": text[:200]})
+            rows.sort(key=lambda row: (keyword != row["name"].lower(), keyword not in row["name"].lower(), row["name"]))
             return rows[:20]
-        if name is None:
-            candidates = [e.schema for e in self.registry.list() if allowed(e.name, e)]
-            if "mcp" not in denied and (manager := self._mcp()):
-                for item in manager.get_tool_schemas(include_ephemeral=True):
-                    n = item["function"]["name"]
-                    if allowed(n, None):
-                        candidates.append(item)
-            return sorted(item["function"]["name"] for item in self._filtered(candidates))
         if not isinstance(name, str) or not name:
             raise ValueError("工具名必须为非空字符串")
         entry = self.registry.get(name)
@@ -139,11 +138,37 @@ class NestedCalls:
     def _approve(self, name, args, call_id, deadline):
         self._check(deadline)
         denied = []
-        if not self.worker._check_permission(name, args, call_id, self.parent_id, denied, nested=True) or denied:
+        if (
+            not self.worker._check_permission(
+                name, args, call_id, self.parent_id, denied, nested=True, deadline=deadline
+            )
+            or denied
+        ):
             raise PermissionError(f"子工具未获批准：{name}")
         self._check(deadline)
 
     def dispatch(self, name, args, deadline):
+        started = time.monotonic()
+        succeeded = False
+        requested_name = str(name)
+        with self._trace_lock:
+            self._active_dispatches += 1
+            self.max_parallel = max(self.max_parallel, self._active_dispatches)
+        try:
+            result = self._dispatch(name, args, deadline)
+            succeeded = True
+            return result
+        finally:
+            row = {
+                "name": requested_name[:100],
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+                "success": succeeded,
+            }
+            with self._trace_lock:
+                self.trace.append(row)
+                self._active_dispatches -= 1
+
+    def _dispatch(self, name, args, deadline):
         self._check(deadline)
         visible, denied, wrapper = self._scope()
         call_id = f"{self.parent_id}:{next(self.ids)}"
@@ -203,7 +228,7 @@ class NestedCalls:
             raise PermissionError(f"审批期间工具已变更：{name}")
         if name == "question":
             return {"text": self.worker._nested_question(call_id, args, deadline)}
-        result, content, ok = self.worker._execute_tool(name, args, call_id, expected=expected)
+        result, content, ok = self.worker._execute_tool(name, args, call_id, expected=expected, deadline=deadline)
         if not ok:
             raise NestedToolError(f"{name} 调用失败：{(content or '已取消')[:300]}", result)
         if entry and self.legacy.get(name) == entry.source:
