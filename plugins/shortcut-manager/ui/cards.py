@@ -763,6 +763,9 @@ class ShortcutManagerCard(QWidget):
         close_btn.clicked.connect(self._on_close)
         hly.addWidget(close_btn)
 
+        from app.widgets.title_drag import install_title_drag
+
+        install_title_drag(header, excluded=(self._search, close_btn))
         root.addWidget(header)
 
         # 分隔线

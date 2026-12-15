@@ -200,15 +200,7 @@ class SessionBar(QWidget):
         top_drag = getattr(bar, "top_row_drag", None)
         if top_drag is not None and self._top_drag is not top_drag:
             self._top_drag = top_drag
-            self.title_row.installEventFilter(top_drag)
-            host_window = getattr(owner, "get_current_window", lambda: None)()
-            title_edit = getattr(host_window, "title_edit", None)
-            if title_edit is not None:
-                title_edit._label.installEventFilter(top_drag)
-                title_edit._edit.installEventFilter(top_drag)
-                # 标题标签改成 Maximum 后短标题的行尾会空出一段：整控件也接拖动，
-                # 否则那段空白既不能拖窗也不响应双击最大化。
-                title_edit.installEventFilter(top_drag)
+            top_drag.install_tree(self.title_row)
         if hasattr(owner, "set_session_backdrop"):
             # 仅作标记：会话页的 chatFrame 顶边收紧到 6px，不再给窗口按钮预留
             # 整条标题栏高度（判定见 TabManagerWindow._sync_chat_top_margin）。

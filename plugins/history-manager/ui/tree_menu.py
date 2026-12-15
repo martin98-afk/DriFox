@@ -160,6 +160,7 @@ class PickerPopup(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         panel = QFrame(self)
         panel.setObjectName("treePickerSurface")
+        self._panel = panel
         outer.addWidget(panel)
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(7, 7, 7, 7)
@@ -280,8 +281,18 @@ class PickerPopup(QWidget):
         bounds = screen.availableGeometry() if screen is not None else None
         width = min(_PICKER_WIDTH, bounds.width()) if bounds is not None else _PICKER_WIDTH
         self.setFixedWidth(width)
-        self.layout().activate()
-        self.adjustSize()
+        # 过滤后列表变矮时，面板/浮层必须跟着收缩。实测坑：
+        # 1) 只 adjustSize() 不重排已有几何（搜索框被居中顶到中间、列表浮在半空）；
+        # 2) 只 self.layout().activate() 后 resize 浮层，文档窗口自身仍不会
+        #    收缩（QWidget.resize 对顶层窗口有最小尺寸缓存），必须让内容
+        #    布局把尺寸变化扩散出去：直接 setFixedSize 浮层到目标尺寸。
+        panel = self._panel
+        panel.setFixedWidth(width)
+        if panel.layout() is not None:
+            panel.layout().invalidate()
+        self.layout().invalidate()
+        height = panel.sizeHint().height()
+        self.setFixedSize(width, height)
         w, h = self.width(), self.height()
         x, y = anchor.x(), anchor.y()
         if bounds is not None:

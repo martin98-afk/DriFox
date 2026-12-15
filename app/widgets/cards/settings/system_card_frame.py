@@ -166,10 +166,7 @@ class SystemCardFrame(QFrame):
         main_layout.addLayout(self._header_layout)
         from app.widgets.title_drag import install_title_drag
 
-        install_title_drag(
-            self,
-            excluded=(self.close_btn, self.scroll_area) if hasattr(self, 'scroll_area') else (self.close_btn,),
-        )
+        install_title_drag(self, excluded=(self.close_btn,), region=self._header_layout)
 
         # ── 内容区 ──
         self.scroll_area = ScrollArea(self)

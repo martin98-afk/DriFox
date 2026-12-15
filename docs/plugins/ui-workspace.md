@@ -46,6 +46,8 @@
 
 插件沿用 `register_titlebar_tab` 或 `primary_entry.kind="titlebar"` 注册入口。页签优先采用入口的 `icon_path`，缺省时使用插件清单中的当前主题图标。
 
+Windows 上，内置左侧卡片的标题行可按住拖动主窗口，双击切换最大化和还原。标题栏按钮仍支持单击，拖动超过系统阈值时会取消按钮点击。
+
 左侧会话列表的折叠状态和宽度由整个窗口共享。右侧工作台按会话记住展开状态、选中的页签以及手动拖出的宽度。新会话使用标准宽度，窗口暂时变窄不会改写记忆。新会话沿用最近一次手动开关工作台的偏好，首次使用默认收起。
 
 悬停右上角工作台按钮会在按钮下方显示圆角预览卡，高度随窗口收缩，最高 520 像素，点击即可在当前会话展开，再次点击即可收起。切换会话会结束预览。窗口过窄时工作台暂时让出空间，放宽后按当前会话的选择恢复。
@@ -318,6 +320,8 @@ Servo 0.8 的插件视图支持中文输入法、触控笔与多点触摸、网�
 - `page().siteData(callback)` 返回站点名称及 Cookie、本地存储和会话存储标志。用列表返回的名称调用 `clearSiteData(site, callback)` 可清除该站点的数据。`cacheEntries(callback)` 和 `clearHttpCache()` 操作宿主的 HTTP 缓存。`setNetworkOnline(bool)` 更新网页的在线状态及相应 DOM 事件。
 - `attachInspector()` 和 `detachInspector()` 成对订阅调试信息，`diagnosticMessage(level, text)` 提供控制台和网络请求。网页的 `mediaSessionChanged`、`fullScreenChanged` 和 `statusTextChanged` 可供插件处理。
 - `setAccessibilityActive(True)` 后，`accessibilityTreeUpdated` 交付 AccessKit 增量树更新。`accessibilityAction(action)` 转发符合当前 Servo 版本的 AccessKit 动作。停用时传入 `False`。插件负责把树接到其辅助技术界面。
+
+Windows 上，插件 WebView 页面里 .app-head 自动作为可拖动标题区；自定义标题行可添加 data-drifox-titlebar。按钮、输入框、链接、页签和可编辑区域仍按页面原有方式交互。标题区按住拖动可移动主窗口，双击可在最大化与还原间切换。
 
 新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
 

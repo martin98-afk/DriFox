@@ -1130,9 +1130,21 @@ class _TopRowDragFilter(QObject):
         self.bar = bar
         self.press_pos = None
         self._ignore_drag = False
+        self._dragging = False
+
+    def install_tree(self, root: QObject) -> None:
+        root.installEventFilter(self)
+        for child in root.children():
+            if isinstance(child, QObject):
+                self.install_tree(child)
 
     def eventFilter(self, obj, event):
         kind = event.type()
+        if kind == QEvent.ChildAdded:
+            child = event.child()
+            if isinstance(child, QObject):
+                self.install_tree(child)
+            return False
         if isinstance(obj, QLineEdit) and kind == QEvent.MouseButtonPress:
             self._ignore_drag = True
             QTimer.singleShot(0, lambda: setattr(self, "_ignore_drag", False))
@@ -1141,6 +1153,7 @@ class _TopRowDragFilter(QObject):
             return False
         if kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
             self.press_pos = None
+            self._dragging = False
             pos = event.globalPos()
             if event.button() == Qt.LeftButton and 0 <= self.bar.window().mapFromGlobal(pos).y() < self.bar.height():
                 if kind == QEvent.MouseButtonDblClick:
@@ -1156,10 +1169,17 @@ class _TopRowDragFilter(QObject):
             pos = event.globalPos()
             if (pos - self.press_pos).manhattanLength() >= QApplication.startDragDistance():
                 self.press_pos = None
+                self._dragging = True
                 self.bar._start_system_move(pos)
             event.accept()
             return True
-        elif kind in (QEvent.MouseButtonRelease, QEvent.Hide, QEvent.UngrabMouse):
+        elif kind == QEvent.MouseButtonRelease:
+            self.press_pos = None
+            if self._dragging:
+                self._dragging = False
+                event.accept()
+                return True
+        elif kind in (QEvent.Hide, QEvent.UngrabMouse):
             self.press_pos = None
         return False
 
@@ -1427,6 +1447,8 @@ class CustomTitleBar(TitleBarBase):
 
         self.refresh_style()
         self._sync_tab_centering()
+        if sidebar_pages:
+            self.top_row_drag.install_tree(self)
 
     def minimumSizeHint(self):  # noqa: N802
         # 宽度 0：允许主窗口缩到任意窄（窄时 tab/按钮被布局裁剪）
