@@ -1,5 +1,19 @@
 """每次执行启动一个独立进程；只通过有长度上限的 JSON 字节帧与父进程通信。"""
 
+import re
+
+_PREFIX_LINES = 2
+_FRAME_LINE = re.compile(r"^\s*at\s+(?:(?P<fn>.*?)\s+\()?<input>:(?P<line>\d+):(?P<col>\d+)")
+_PREFIX = (
+    "'use strict'; var __result, __error, __stack; (async () => {\n"
+    "try { __result = await (async () => {\n"
+)
+_SUFFIX = (
+    "\n})(); }\n"
+    "catch (e) { __error = String(e); __stack = e && e.stack ? String(e.stack) : ''; }\n"
+    "})();"
+)
+
 _BOOT = """
 'use strict';
 const request = (op, name, args) => JSON.parse(__call(JSON.stringify([op, name, args])));
@@ -95,7 +109,49 @@ function image(block) {
 """
 
 
+def _describe_error(message, stack, program):
+    """把 QuickJS 的 <input> 行号换算回用户脚本，并附上出错行源码与调用帧。"""
+    lines = (program or "").split("\n")
+    frames = []
+    for row in (stack or "").splitlines():
+        match = _FRAME_LINE.match(row)
+        if not match:
+            continue
+        line_no = int(match.group("line")) - _PREFIX_LINES
+        if not 1 <= line_no <= len(lines) or not lines[line_no - 1].strip():
+            continue
+        frames.append((match.group("fn") or "", line_no))
+    first = next((row.strip() for row in (message or "").splitlines() if row.strip()), "脚本错误")
+    if not frames:
+        return first
+    line_no = frames[0][1]
+    source = lines[line_no - 1].strip()
+    if not source:
+        return f"{first}（第 {line_no} 行）"
+    detail = [first, f"  第 {line_no} 行: {source[:240]}"]
+    chain = [
+        f"{fn} 第 {n} 行" if fn and fn not in ("<eval>", "<anonymous>") else f"第 {n} 行"
+        for fn, n in frames[:6]
+    ]
+    if len(chain) > 1:
+        detail.append("  调用帧: " + " ← ".join(chain))
+    return "\n".join(detail)
+
+
+def _last_emit(vm):
+    try:
+        raw = vm.eval(
+            "typeof emitted !== 'undefined' && emitted ? "
+            "(function(){try{return JSON.stringify(output)}catch(e){return ''}})() : ''"
+        )
+    except Exception:
+        return ""
+    return raw if isinstance(raw, str) else ""
+
+
 def run(pipe, program, output_limit=32768):
+    vm = None
+    booted = False
     try:
         import json
 
@@ -118,22 +174,28 @@ def run(pipe, program, output_limit=32768):
         vm.add_callable("__call", call)
         vm.add_callable("__image", image)
         vm.eval(_BOOT)
-        vm.eval(
-            "'use strict'; var __result, __error; (async () => {\n"
-            "try { __result = await (async () => {\n" + program + "\n})(); }\n"
-            "catch (e) { __error = String(e); }\n"
-            "})();"
-        )
+        booted = True
+
+        def evaluate(source):
+            try:
+                return vm.eval(source)
+            except Exception as exc:
+                if exc.__class__.__name__ == "JSException":
+                    raise ValueError(_describe_error(str(exc), str(exc), program)) from exc
+                raise
+
+        evaluate(_PREFIX + program + _SUFFIX)
         # 驱动 Promise 队列：脚本每次让出控制权后，把登记的 defer 调用批量交给宿主。
         while True:
             while vm.execute_pending_job():
                 pass
             error = vm.eval("__error")
             if error:
-                raise ValueError(error)
-            if not vm.eval("__flush()"):
+                stack = vm.eval("__stack") or ""
+                raise ValueError(_describe_error(error, stack, program))
+            if not evaluate("__flush()"):
                 break
-        result = vm.eval(
+        result = evaluate(
             "emitted ? JSON.stringify(output) : "
             "(__result !== undefined ? JSON.stringify(__result) : undefined)"
         )
@@ -148,8 +210,13 @@ def run(pipe, program, output_limit=32768):
             )
         pipe.send_bytes(b"=" + result.encode())
     except Exception as exc:
+        message = str(exc)
+        if booted:
+            tail = _last_emit(vm)
+            if tail:
+                message += f"\n失败前最后一次 emit：{tail[:500]}" + ("…" if len(tail) > 500 else "")
         try:
-            pipe.send_bytes(b"!" + str(exc)[:500].encode("utf-8", "replace"))
+            pipe.send_bytes(b"!" + message[:2000].encode("utf-8", "replace"))
         except BrokenPipeError, EOFError, ConnectionResetError:
             pass  # 父进程已拒绝子调用并关闭管道。
     finally:

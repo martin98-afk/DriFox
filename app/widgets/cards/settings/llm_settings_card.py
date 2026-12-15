@@ -4902,6 +4902,38 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return icon_src.qicon()
         return icon_src.icon() if hasattr(icon_src, "icon") else icon_src
 
+    @classmethod
+    def _resolve_plugin_tab_icon(cls, info) -> QIcon:
+        """插件 tab 图标：显式 icon → 所属插件 manifest 图标（按主题）→ 默认应用图标"""
+        if info.icon is not None:
+            return cls._resolve_nav_icon(info.icon)
+        try:
+            from qfluentwidgets import isDarkTheme
+
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            plugin = pm.get_plugin(info.plugin_name) if pm.is_initialized() else None
+            icon_config = getattr(plugin, "icon_config", None) if plugin else None
+            if icon_config:
+                icon_path = icon_config.get("dark" if isDarkTheme() else "light")
+                if icon_path:
+                    icon = QIcon(str(icon_path))
+                    if not icon.isNull():
+                        return icon
+        except Exception:
+            pass
+        return cls._resolve_nav_icon(AppIcon.APPLICATION)
+
+    def _refresh_plugin_tab_icons(self) -> None:
+        """主题切换后重解码插件文件图标（显式资源图标自带主题感知，跳过）"""
+        for key, info in self.__dict__.get("_plugin_tab_infos", {}).items():
+            if info.icon is not None:
+                continue
+            btn = self.__dict__.get("_nav_buttons", {}).get(key)
+            if btn is not None:
+                btn.setIcon(self._resolve_plugin_tab_icon(info))
+
     @staticmethod
     def _apply_page_surface(scroll):
         make_scroll_content_opaque(scroll.widget(), Colors.CARD_BG.format(alpha=255), 230, Colors.CONTENT_BG)
@@ -5154,7 +5186,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             infos[key] = info
             btn = QToolButton(self._nav_frame)
             btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            btn.setIcon(self._resolve_nav_icon(info.icon if info.icon is not None else AppIcon.APPLICATION))
+            btn.setIcon(self._resolve_plugin_tab_icon(info))
             btn.setIconSize(QSize(18, 18))
             btn.setText(info.title)
             btn.setFixedHeight(36)
@@ -5439,6 +5471,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         )
         if hasattr(self, "_nav_buttons"):
             self._update_nav_styles()
+            self._refresh_plugin_tab_icons()
         _back_btn = getattr(self, "_back_btn", None)
         if "_page_title" in self.__dict__:
             set_style_sheet_if_changed(self._page_title, self._page_title_style())

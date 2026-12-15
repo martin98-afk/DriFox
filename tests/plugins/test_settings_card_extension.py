@@ -319,6 +319,66 @@ class TestSettingsTabSync:
         assert card._pages_stack.count() == 2
         assert len(card._nav_buttons) == 2
 
+    def test_tab_icon_falls_back_to_plugin_manifest_icon(self, qtbot, monkeypatch, tmp_path, fresh_registry):
+        """未显式传 icon 时用所属插件 manifest 图标，而非默认应用图标"""
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtGui import QIcon, QPixmap
+
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        png = tmp_path / "plugin_icon.png"
+        pix = QPixmap(18, 18)
+        pix.fill(Qt.red)
+        assert pix.save(str(png))
+
+        class _Plugin:
+            icon_config = {"light": png, "dark": png}
+
+        class _PM:
+            def is_initialized(self):
+                return True
+
+            def get_plugin(self, name):
+                return _Plugin() if name == "demo" else None
+
+        monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: _PM()))
+        card = _make_sync_stub_card(qtbot)
+        fresh_registry.register_settings_tab("demo", "adv", "高级", _FakePage)
+        card._sync_plugin_tabs()
+        btn = card._nav_buttons["tab:demo:adv"]
+        expected = QIcon(str(png)).pixmap(18, 18).toImage()
+        assert btn.icon().pixmap(18, 18).toImage() == expected
+
+    def test_tab_icon_explicit_icon_takes_precedence(self, qtbot, monkeypatch, tmp_path, fresh_registry):
+        """显式传 icon 时不被插件 manifest 图标覆盖"""
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtGui import QIcon, QPixmap
+
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        png = tmp_path / "plugin_icon.png"
+        pix = QPixmap(18, 18)
+        pix.fill(Qt.red)
+        assert pix.save(str(png))
+
+        class _Plugin:
+            icon_config = {"light": png, "dark": png}
+
+        class _PM:
+            def is_initialized(self):
+                return True
+
+            def get_plugin(self, name):
+                return _Plugin()
+
+        monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: _PM()))
+        card = _make_sync_stub_card(qtbot)
+        fresh_registry.register_settings_tab("demo", "adv", "高级", _FakePage, icon="copy")
+        card._sync_plugin_tabs()
+        btn = card._nav_buttons["tab:demo:adv"]
+        expected = QIcon(str(png)).pixmap(18, 18).toImage()
+        assert btn.icon().pixmap(18, 18).toImage() != expected
+
 class TestFullwidthMode:
     """插件类页面独占全宽（2026-11-08 设计）：进插件页收起左导航，返回按钮退出
 

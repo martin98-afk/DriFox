@@ -43,7 +43,7 @@ import os
 from typing import Any, Dict, List, Optional
 
 from PyQt5.QtCore import QAbstractAnimation, QEvent, QEasingCurve, QMargins, QPropertyAnimation, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QDesktopServices, QImageReader, QMouseEvent, QPainter, QPainterPath, QPixmap, QTextLayout
+from PyQt5.QtGui import QColor, QDesktopServices, QFontMetrics, QImageReader, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QTextLayout
 from PyQt5.QtCore import QUrl
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
@@ -59,7 +59,10 @@ MAX_VISIBLE_ITEMS = 20
 # 折叠态画廊（方向 C，用户拍板 2026-11-20）：无文字，只排大图方格（cover 裁切），
 # 块数按宽度计算，溢出收进「+N」。
 _COLLAPSED_THUMB = 112
-_COLLAPSED_GAP = 6
+_COLLAPSED_GAP = 8
+_COLLAPSED_PAD_X = 8
+_COLLAPSED_PAD_Y = 8
+_COLLAPSED_BORDER = 1
 # 折叠态可见块上限（病态超宽兜底；slots 先算再用它截断）
 _COLLAPSED_MAX_THUMBS = 12
 # 摘要行（「另有 N 个文件」）高度
@@ -142,9 +145,9 @@ def _kind_from_ext(path: str) -> str:
     return "file"
 
 
-def _thumb_key(path: str, w: int, h: int, dpr: float = 1.0) -> str:
-    """缩略图缓存 key：路径 + 逻辑尺寸 + DPR（跨屏拖动不会拿错密度图）"""
-    return f"{path}|{w}x{h}@{dpr:.2f}"
+def _thumb_key(path: str, w: int, h: int, dpr: float = 1.0, radius: int = 6) -> str:
+    """缩略图缓存 key：路径 + 逻辑尺寸 + DPR + 圆角半径"""
+    return f"{path}|{w}x{h}@{dpr:.2f}|r{radius}"
 
 
 def _human_size(size: Any) -> str:
@@ -311,6 +314,51 @@ class _KindBadge(QLabel):
         )
 
 
+class _BorderedThumbLabel(QLabel):
+    """画廊大图：圆角图片 + 同半径自绘边框。
+
+    不用 QSS border：QLabel 的 QSS 边框与 pixmap 自裁圆角容易错位，且
+    QSS 会按边框收缩内容矩形，导致边框与图片边缘不贴合。这里让 pixmap
+    和边框共用 BorderRadius.MD 同一半径，边框画在图片最上层。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._radius = int(BorderRadius.MD.rstrip("px"))
+        self._normal_color = parse_color(_with_alpha(Colors.TEXT_PRIMARY, 120))
+        self._hover_color = parse_color(Colors.BORDER_ACCENT)
+        self._border_color = QColor(self._normal_color)
+        self._hovered = False
+
+    def set_border_colors(self, normal_color, hover_color) -> None:
+        self._normal_color = parse_color(normal_color)
+        self._hover_color = parse_color(hover_color)
+        self._border_color = QColor(self._hover_color if self._hovered else self._normal_color)
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._hovered = True
+        self._border_color = QColor(self._hover_color)
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._hovered = False
+        self._border_color = QColor(self._normal_color)
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(self._border_color, 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(
+            self.rect().adjusted(0, 0, -1, -1), self._radius, self._radius
+        )
+
+
 class _ClampedTextLabel(QWidget):
     """最多显示 max_lines 行的自动换行文本，末行超出时右侧省略。
 
@@ -390,6 +438,7 @@ class _ClampedTextLabel(QWidget):
 
     def _relayout(self, width: int) -> None:
         self._last_w = width
+        self._line_h = max(1, self.fontMetrics().lineSpacing())
         self._display_lines = self._compute_lines(width)
         lines_n = max(1, len(self._display_lines))
         target_h = lines_n * self._line_h
@@ -399,6 +448,16 @@ class _ClampedTextLabel(QWidget):
             self.updateGeometry()
             self.heightChanged.emit()
         self.update()
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().changeEvent(event)
+        # 全局 QSS polish 可能在构造后才改字体：同步行高并重算固定高，
+        # 否则布局按旧行高留位，说明第二行会和 meta 叠在一起。
+        if event.type() == QEvent.FontChange and hasattr(self, "_line_h"):
+            new_line_h = max(1, self.fontMetrics().lineSpacing())
+            if new_line_h != self._line_h:
+                width = self.width() if self.width() > 0 else max(1, self._last_w)
+                self._relayout(width)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
@@ -475,6 +534,7 @@ class InlineArtifactPanel(QWidget):
         self._drag_started = False
         # 折叠画廊当前可见槽位数：宽度变化只在槽位数变化时重建（防逐像素重排/重解码）
         self._strip_slot_count = -1
+        self._strip_side = 0
         self._list_cols = 1
         # 展开动画状态：动画中宿主按钳后的 sizeHint 补偿（见 sizeHint 重写）
         self._list_anim: Optional[QPropertyAnimation] = None
@@ -495,10 +555,10 @@ class InlineArtifactPanel(QWidget):
         self._thumb_strip = QFrame(self)
         self._thumb_strip.setObjectName("artifactStripCard")
         strip_box = QVBoxLayout(self._thumb_strip)
-        # 左右内边距归零（口径裁定 2026-11-20）：槽位公式以 _thumb_strip 外宽为 W，
-        # isotropic padding 不再参与计算；上下保留 6，摘要行 gap4 不变。
-        strip_box.setContentsMargins(0, 6, 0, 6)
-        strip_box.setSpacing(4)
+        strip_box.setContentsMargins(
+            _COLLAPSED_PAD_X, _COLLAPSED_PAD_Y, _COLLAPSED_PAD_X, _COLLAPSED_PAD_Y
+        )
+        strip_box.setSpacing(0)
         strip_row = QWidget(self._thumb_strip)
         strip_row.setStyleSheet("background: transparent;")
         self._strip_layout = QHBoxLayout(strip_row)
@@ -531,16 +591,16 @@ class InlineArtifactPanel(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
         if self._collapsed:
-            # 宽度变化只影响折叠画廊的可见槽位数；槽位数不变不重建（防逐像素重排/重解码）
-            if not self._items or self._strip_slot_count <= 0:
+            # 宽度变化只影响折叠画廊的可见槽位数；槽位数/格宽变化才重建
+            if not self._items:
                 return
-            images = sum(1 for it in self._items if it["kind"] == "image")
-            if images and self._collapsed_slot_count(images) != self._strip_slot_count:
+            if self._strip_needs_rebuild():
                 self._rebuild_thumb_strip()
+                self._schedule_strip_decode()
                 self._emit_height_chain()
             return
         # 展开态：列数跨阈值才重排（不逐像素重建）
-        if self._items and self._list_column_count() != self._list_cols:
+        if self._items and self._effective_list_cols() != self._list_cols:
             self._rebuild_rows()
             self._schedule_thumb_decode()
             self._emit_height_chain()
@@ -556,11 +616,8 @@ class InlineArtifactPanel(QWidget):
             return 0
         if image_count == 1:
             return 1
-        strip_w = self._thumb_strip.width()
-        if strip_w <= 32:
-            # 尚未完成布局（构造期 / 未 show）：按常见会话宽度兜底，show 后 resizeEvent 重算
-            strip_w = 420
-        slots = (strip_w + _COLLAPSED_GAP) // (_COLLAPSED_THUMB + _COLLAPSED_GAP)
+        content_w = self._strip_content_width()
+        slots = (content_w + _COLLAPSED_GAP) // (_COLLAPSED_THUMB + _COLLAPSED_GAP)
         return max(0, min(slots, image_count, _COLLAPSED_MAX_THUMBS))
 
     # ── 折叠 ──
@@ -576,7 +633,7 @@ class InlineArtifactPanel(QWidget):
             self._animate_list(False)
         else:
             # 展开前按当前宽度对账列数：折叠期间宽度可能已变，行还没重排过
-            if self._items and self._list_column_count() != self._list_cols:
+            if self._items and self._effective_list_cols() != self._list_cols:
                 self._rebuild_rows()
             # 展开：先取画廊占高作等高起点，再隐藏画廊、钳列表同高显示（标题不动）
             start = self._list_wrap.maximumHeight() if self._list_anim is not None else self._strip_visual_height()
@@ -697,10 +754,8 @@ class InlineArtifactPanel(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         """可见瞬间对账高度（欠账补 emit，契约同 InlineTodoPanel.showEvent）"""
         super().showEvent(event)
-        if self._collapsed and self._items:
-            images = sum(1 for it in self._items if it["kind"] == "image")
-            if images and self._collapsed_slot_count(images) != self._strip_slot_count:
-                self._rebuild_thumb_strip()
+        if self._collapsed and self._items and self._strip_needs_rebuild():
+            self._rebuild_thumb_strip()
         lay = self.layout()
         if lay is not None:
             lay.invalidate()
@@ -719,12 +774,20 @@ class InlineArtifactPanel(QWidget):
         必须监听子控件自身，否则要等一次折叠/展开才恢复缩略图。
         """
         if obj is self._thumb_strip and event.type() == QEvent.Resize:
-            if self._collapsed and self._items:
-                images = sum(1 for it in self._items if it["kind"] == "image")
-                if images and self._collapsed_slot_count(images) != self._strip_slot_count:
-                    self._rebuild_thumb_strip()
-                    self._emit_height_chain()
+            if self._collapsed and self._items and self._strip_needs_rebuild():
+                self._rebuild_thumb_strip()
+                self._schedule_strip_decode()
+                self._emit_height_chain()
         return super().eventFilter(obj, event)
+
+    def _strip_needs_rebuild(self) -> bool:
+        images = sum(1 for it in self._items if it["kind"] == "image")
+        if not images:
+            return False
+        return (
+            self._collapsed_slot_count(images) != self._strip_slot_count
+            or self._strip_block_side() != self._strip_side
+        )
 
     # ── 数据 ──
 
@@ -845,19 +908,31 @@ class InlineArtifactPanel(QWidget):
         cols = (width + _LIST_COL_GAP) // (_LIST_MIN_COL_W + _LIST_COL_GAP)
         return max(1, min(_LIST_MAX_COLS, int(cols)))
 
+    def _visible_item_count(self) -> int:
+        n = len(self._display_items())
+        return n if self._show_all else min(n, MAX_VISIBLE_ITEMS)
+
+    def _effective_list_cols(self, item_count: Optional[int] = None) -> int:
+        """实际使用列数不超过可见条目数：单个成果铺满整行"""
+        if item_count is None:
+            item_count = self._visible_item_count()
+        if item_count <= 0:
+            return 1
+        return max(1, min(self._list_column_count(), item_count))
+
     def _rebuild(self) -> None:
         self._rebuild_thumb_strip()
         self._rebuild_rows()
 
     def _rebuild_rows(self) -> None:
-        """按当前宽度重排展开行：窄时单列，宽时多列网格"""
+        """按当前宽度重排展开行：窄时单列，宽时多列网格；单条铺满整行"""
         self._clear_items()
-        cols = self._list_column_count()
+        display_items = self._display_items()
+        visible = display_items if self._show_all else display_items[:MAX_VISIBLE_ITEMS]
+        cols = self._effective_list_cols(len(visible))
         self._list_cols = cols
         for c in range(_LIST_MAX_COLS):
             self._list_layout.setColumnStretch(c, 1 if c < cols else 0)
-        display_items = self._display_items()
-        visible = display_items if self._show_all else display_items[:MAX_VISIBLE_ITEMS]
         for idx, item in enumerate(visible):
             self._list_layout.addWidget(self._build_row(item, compact=cols > 1), idx // cols, idx % cols)
         overflow = len(display_items) - len(visible)
@@ -935,12 +1010,17 @@ class InlineArtifactPanel(QWidget):
             w.setParent(None)
             w.deleteLater()
 
-    def _strip_block_side(self) -> int:
-        """单格边长：常规 64；W<70 的极窄栏缩到可用宽（单图不消失）"""
+    def _strip_content_width(self) -> int:
+        """画廊容器去掉左右内边距后的可用内容宽"""
         strip_w = self._thumb_strip.width()
         if strip_w <= 32:
+            # 尚未完成布局（构造期 / 未 show）：按常见会话宽度兜底
             strip_w = 420
-        return max(24, min(_COLLAPSED_THUMB, strip_w))
+        return max(0, strip_w - 2 * _COLLAPSED_PAD_X - 2 * _COLLAPSED_BORDER)
+
+    def _strip_block_side(self) -> int:
+        """单格边长：常规 112；极窄栏缩到内容可用宽（单图不消失）"""
+        return max(24, min(_COLLAPSED_THUMB, self._strip_content_width()))
 
     def _dpr(self) -> float:
         """当前 DPR（qtbot/无窗口环境回退 1.0）"""
@@ -954,7 +1034,7 @@ class InlineArtifactPanel(QWidget):
         path = item["path"]
         side = self._strip_block_side()
         desc = str(item.get("description") or "").strip()
-        thumb = QLabel(self._thumb_strip)
+        thumb = _BorderedThumbLabel(self._thumb_strip)
         thumb.setObjectName("artifactThumbnail")
         thumb.setFixedSize(side, side)
         thumb.setAlignment(Qt.AlignCenter)
@@ -964,7 +1044,8 @@ class InlineArtifactPanel(QWidget):
             tip += f"\n{desc}"
         tip += f"\n{_KIND_LABEL.get('image', '图像')} · 单击预览，左键拖拽可引用到其他应用"
         thumb.setToolTip(tip)
-        pix = self._thumb_pixmaps.get(_thumb_key(path, side, side, self._dpr()))
+        strip_radius = int(BorderRadius.MD.rstrip("px"))
+        pix = self._thumb_pixmaps.get(_thumb_key(path, side, side, self._dpr(), strip_radius))
         if pix is not None and not pix.isNull():
             thumb.setPixmap(pix)
         else:
@@ -994,14 +1075,15 @@ class InlineArtifactPanel(QWidget):
         # +N 占一格：溢出时缩略图数 = slots-1（slots=1 时 0 图 + 仅计数入口）
         visible = (slots - 1) if overflowing else len(images)
         visible = max(0, min(visible, len(images)))
-        block_h = _COLLAPSED_THUMB
+        block_h = 0
         for item in images[:visible]:
             thumb = self._build_strip_thumb(item)
             block_h = max(block_h, thumb.height())
-            self._strip_layout.addWidget(thumb, 0, Qt.AlignTop)
+            self._strip_layout.addWidget(thumb, 0, Qt.AlignVCenter)
         rest = len(images) - visible
         if rest > 0:
             side = self._strip_block_side()
+            block_h = max(block_h, side)
             more = QLabel(f"+{rest}", self._thumb_strip)
             more.setObjectName("artifactOverflow")
             more.setFixedSize(side, side)
@@ -1010,14 +1092,16 @@ class InlineArtifactPanel(QWidget):
             more.setToolTip(f"还有 {rest} 张图片，点击展开全部")
             # 点 +N 直接进完整列表（折叠看图，展开找文件）
             more.mousePressEvent = lambda _ev: self._on_collapse_clicked()
-            self._strip_layout.addWidget(more, 0, Qt.AlignTop)
+            self._strip_layout.addWidget(more, 0, Qt.AlignVCenter)
         self._strip_layout.addStretch(1)
         self._summary_label.setText("")
         self._summary_label.setVisible(False)
+        block_h = block_h or _COLLAPSED_THUMB
         strip_layout = self._thumb_strip.layout()
         sm = strip_layout.contentsMargins() if strip_layout is not None else QMargins(0, 0, 0, 0)
-        strip_h = sm.top() + sm.bottom() + block_h
+        strip_h = sm.top() + sm.bottom() + block_h + 2 * _COLLAPSED_BORDER
         total_h = strip_h
+        self._strip_side = self._strip_block_side()
         self._thumb_strip.setFixedHeight(total_h)
         self._style_strip()
         self._thumb_strip.setVisible(self._collapsed)
@@ -1148,8 +1232,19 @@ class InlineArtifactPanel(QWidget):
         row.setContextMenuPolicy(Qt.CustomContextMenu)
         self._style_row(row)
         if desc_text:
-            # 三行内容全量放进最小高：网格/动画钳高时不允许压扁导致 meta 被裁
-            needed = 12 + name.sizeHint().height() + desc.sizeHint().height() + meta.sizeHint().height() + 4
+            # 三行最小高用实际字号度量（QSS 字体在 polish 前 sizeHint 可能偏小，
+            # 直接用 sizeHint 会让真实渲染时说明第二行与 meta 重叠）
+            name_font = get_unified_font(12)
+            name_font.setPixelSize(scale_font_size(12))
+            meta_font = get_unified_font(10)
+            meta_font.setPixelSize(scale_font_size(10))
+            needed = (
+                12
+                + QFontMetrics(name_font).height()
+                + desc._line_h * desc._max_lines
+                + QFontMetrics(meta_font).height()
+                + 8
+            )
             row.setMinimumHeight(max(_LIST_ROW_H_WITH_DESC, needed))
         return row
 
@@ -1344,7 +1439,7 @@ class InlineArtifactPanel(QWidget):
         if thumb is not None:
             thumb.setStyleSheet(
                 f"QLabel#artifactRowThumb {{ background: {_with_alpha(accent, 14)};"
-                f" border: 1px solid {_with_alpha(accent, 48)};"
+                f" border: 1px solid {_with_alpha(accent, 110)};"
                 f" border-radius: {BorderRadius.SM}; }}"
             )
 
@@ -1389,12 +1484,15 @@ class InlineArtifactPanel(QWidget):
     def _apply_thumb(self, label: QLabel, path: str, w: int = _THUMB_W, h: int = _THUMB_H) -> None:
         """解码并回填（缓存命中直接复用；失败显示类型徽标不报错）"""
         dpr = self._dpr()
+        radius = int(
+            (BorderRadius.MD if isinstance(label, _BorderedThumbLabel) else BorderRadius.SM).rstrip("px")
+        )
         try:
-            pix = self._thumb_pixmaps.get(_thumb_key(path, w, h, dpr))
+            pix = self._thumb_pixmaps.get(_thumb_key(path, w, h, dpr, radius))
             if pix is None:
-                pix = self._load_thumb(path, w, h)
+                pix = self._load_thumb(path, w, h, radius)
                 if pix is not None and not pix.isNull():
-                    self._thumb_pixmaps[_thumb_key(path, w, h, dpr)] = pix
+                    self._thumb_pixmaps[_thumb_key(path, w, h, dpr, radius)] = pix
             if not label.isVisible():
                 return
             if pix is not None and not pix.isNull():
@@ -1410,7 +1508,9 @@ class InlineArtifactPanel(QWidget):
         except (OSError, RuntimeError):
             pass
 
-    def _load_thumb(self, path: str, w: int = _THUMB_W, h: int = _THUMB_H) -> Optional[QPixmap]:
+    def _load_thumb(
+        self, path: str, w: int = _THUMB_W, h: int = _THUMB_H, radius: Optional[int] = None
+    ) -> Optional[QPixmap]:
         """按缩略尺寸解码并做 cover + 圆角（方向 C 固定方格）
 
         不再调用 QImageReader.size() 读元数据：方向 C 块尺寸恒为方格，
@@ -1422,7 +1522,8 @@ class InlineArtifactPanel(QWidget):
         source = QPixmap(path)
         if source.isNull():
             return None
-        radius = int(BorderRadius.SM.rstrip("px"))
+        if radius is None:
+            radius = int(BorderRadius.SM.rstrip("px"))
         return _rounded_cover(source, w, h, radius, dpr)
 
     # ── 主题 ──
@@ -1467,9 +1568,10 @@ class InlineArtifactPanel(QWidget):
             if name == "artifactThumbnail":
                 lab.setStyleSheet(
                     f"QLabel#artifactThumbnail {{ background: {Colors.HOVER_BG};"
-                    f" border: 1px solid transparent; border-radius: {BorderRadius.MD}; }}"
-                    f" QLabel#artifactThumbnail:hover {{ border-color: {Colors.BORDER_ACCENT}; }}"
+                    f" border: none; border-radius: {BorderRadius.MD}; }}"
                 )
+                if isinstance(lab, _BorderedThumbLabel):
+                    lab.set_border_colors(_with_alpha(Colors.TEXT_PRIMARY, 120), Colors.BORDER_ACCENT)
             elif name == "artifactOverflow":
                 lab.setStyleSheet(
                     f"QLabel#artifactOverflow {{ color: {Colors.TEXT_SECONDARY};"

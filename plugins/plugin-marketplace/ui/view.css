@@ -1,8 +1,8 @@
 /* 插件市场 Web 页面样式（颜色/圆角/时长全部走 tokens 变量） */
 
+/* 与能力管理页同一外壳：透明底，底色由宿主面板提供（.app 内边距走 kit 统一值） */
 html, body { overflow: hidden; }
 #root { height: 100%; min-height: 0; }
-.app-body { padding: var(--sp-2) var(--sp-3) var(--sp-3); }
 .app-body.mk-locked { overflow: hidden; }
 
 /* ── 搜索框（标签导航行右端） ─────────────────────── */
@@ -16,7 +16,8 @@ html, body { overflow: hidden; }
     padding: 4px 0;
 }
 .mk-search-wrap .search { max-width: none; width: 100%; }
-.mk-search-wrap .search input { height: 28px; font-size: .88em; }
+/* 顶栏图标按钮与能力管理关闭按钮同规格：32×32、8px 圆角 */
+.app-head .btn.icon.sm { width: 32px; height: 32px; min-height: 32px; border-radius: 8px; }
 
 /* ── 顶栏附加元素 ─────────────────────────────────── */
 .mk-summary { color: var(--text-secondary); font-size: .82em; white-space: nowrap; }
@@ -44,21 +45,21 @@ html, body { overflow: hidden; }
 
 /* ── 浏览页工具条 ─────────────────────────────────── */
 .mk-toolbar { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
-.mk-segs { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--r-md); background: var(--sunken); }
+.mk-segs { display: inline-flex; gap: 5px; }
 .mk-seg {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    border: 0;
+    border: 1px solid var(--border);
     background: transparent;
     color: var(--text-secondary);
-    font-size: .88em;
-    padding: 4px 9px;
-    border-radius: var(--r-sm);
+    font-size: .929em;
+    padding: 6px 10px;
+    border-radius: 7px;
     white-space: nowrap;
 }
 .mk-seg:hover { color: var(--text); background: var(--hover); }
-.mk-seg.on { background: var(--selected); color: var(--text); font-weight: var(--fw-semibold); }
+.mk-seg.on { background: var(--selected); color: var(--accent); }
 .mk-seg .n { color: var(--text-muted); font-size: .82em; font-variant-numeric: tabular-nums; }
 .mk-seg .y {
     padding: 0 5px;
@@ -192,15 +193,14 @@ html, body { overflow: hidden; }
     min-height: 132px;
     padding: 14px 14px 12px;
     border: 1px solid var(--border);
-    border-radius: var(--r-lg);
-    background: var(--sunken);
+    border-radius: 11px;
+    background: radial-gradient(ellipse at top left, color-mix(in srgb, var(--accent) 11%, transparent), transparent 75%), var(--sunken);
     color: var(--text);
     overflow: hidden;
     cursor: pointer;
-    transition: border-color var(--dur-hover) var(--ease-hover), background var(--dur-hover) var(--ease-hover),
-                transform var(--dur-press) var(--ease-press);
+    transition: border-color .16s, box-shadow .16s, transform var(--dur-press) var(--ease-press);
 }
-.mk-card:hover { border-color: color-mix(in srgb, var(--text-secondary) 45%, var(--border)); background: var(--hover); }
+.mk-card:hover { border-color: var(--accent); box-shadow: inset 0 0 22px color-mix(in srgb, var(--accent) 9%, transparent); }
 .mk-card:active { transform: scale(.985); }
 .mk-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .mk-ctop { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -228,8 +228,8 @@ html, body { overflow: hidden; }
 .mk-tag {
     display: inline-block;
     padding: 1px 6px;
-    border-radius: var(--r-sm);
-    background: var(--hover);
+    border-radius: 6px;
+    background: var(--sunken);
     color: var(--text-secondary);
     font-size: .74em;
     font-weight: var(--fw-regular);
@@ -376,7 +376,7 @@ html, body { overflow: hidden; }
     gap: 10px;
     padding: 10px 12px;
     border: 1px solid var(--border);
-    border-radius: var(--r-lg);
+    border-radius: 11px;
     background: var(--sunken);
 }
 .mk-src-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -391,7 +391,7 @@ html, body { overflow: hidden; }
 .mk-pcard {
     padding: 14px 16px;
     border: 1px solid var(--border);
-    border-radius: var(--r-lg);
+    border-radius: 11px;
     background: var(--sunken);
 }
 .mk-prow { display: flex; align-items: center; gap: 10px; }

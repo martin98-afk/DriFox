@@ -1,15 +1,13 @@
 /* 共享宿主配色和字号；行高由列表统一计算，虚拟与普通列表同宽同高。 */
 html, body { overflow: hidden; }
+/* 与能力管理页同一外壳：透明底、无自绘边框圆角，底色由宿主面板提供 */
 #root {
     display: flex;
     flex-direction: column;
-    font-size: clamp(13px, .75em, 15px);
     font-family: inherit;
-    padding: 6px 6px 5px;
-    background: var(--panel);
+    padding: 0 14px 5px;
+    background: transparent;
     color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 17px;
     overflow: hidden;
 }
 #root button {
@@ -29,60 +27,31 @@ html, body { overflow: hidden; }
 #root svg { flex: none; }
 #root button:focus-visible { outline-offset: -2px; }
 .tree-head, .tree-foot { display: flex; align-items: center; flex: none; }
-.tree-head { gap: 3px; min-height: 32px; margin-bottom: 4px; }
+.tree-head { gap: 9px; padding: 12px 0 9px; }
 .tree-foot { height: 2.1em; min-height: 31px; }
 .archive-link { flex: 1; font-weight: 500; }
-#root .tool { justify-content: center; flex: none; width: 28px; height: 28px; padding: 0; border-radius: var(--r-sm); }
-#root button.tool:hover, #root .tree-head button:hover, #root .tree-foot button:hover { background: var(--hover); }
+#root .tool {
+    justify-content: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    transition: background .14s, color .14s;
+}
+#root button.tool:hover, #root .tree-head button:hover, #root .tree-foot button:hover { color: var(--text); background: var(--hover); }
+#root button.tool:active { background: var(--selected); }
 #root .search { flex: none; margin: 1px 0 4px; max-width: none; }
 #root .tree-head .search { flex: 1; min-width: 0; margin: 0; }
-#root .search input {
-    font-size: 1em;
-    height: 2.2em;
-    min-height: 32px;
-    padding-left: 31px;
-    background: transparent;
-    border-color: transparent;
-}
-#root .search .hint { left: 32px; font-size: 1em; color: var(--text); }
-#root .search svg { width: 15px; height: 15px; margin-top: -7.5px; }
-#root .search input:hover, #root .search input:focus { background: var(--hover); }
-#root .search input:focus { outline: none; border-color: var(--border); }
-#root .search .clear { height: 20px; padding: 0; justify-content: center; }
+#root .search .clear { height: 20px; padding: 0; }
+/* 滚动条走宿主默认（与能力管理同款 10px 覆盖式），右侧留出 12px 让位 */
 .tree-body {
     min-height: 0;
     flex: 1;
     overflow: auto;
     overscroll-behavior: contain;
-    padding-right: 6px;
-    margin-right: -1px;
-    --drifox-scrollbar-size: 6px;
-    --drifox-scrollbar-thumb-inset: 0px;
-    --drifox-scrollbar-thumb-border-width: 0px;
-    --drifox-scrollbar-thumb-border-color: transparent;
-    --drifox-scrollbar-radius: 3px;
-    --drifox-scrollbar-track: transparent;
-    --drifox-scrollbar-thumb: var(--scroll-thumb);
-    --drifox-scrollbar-opacity: 1;
-    scrollbar-width: thin;
-    scrollbar-color: var(--scroll-thumb) transparent;
-}
-.tree-body.scrolling {
-    --drifox-scrollbar-thumb: var(--scroll-thumb-hover);
-    scrollbar-color: var(--scroll-thumb-hover) transparent;
-}
-.tree-body::-webkit-scrollbar { width: 6px; }
-.tree-body::-webkit-scrollbar-track { background: transparent; }
-.tree-body::-webkit-scrollbar-thumb {
-    border: 0;
-    border-radius: 3px;
-    background: var(--scroll-thumb);
-    background-clip: content-box;
-    transition: background-color 180ms ease-out;
-}
-.tree-body.scrolling::-webkit-scrollbar-thumb {
-    background: var(--scroll-thumb-hover);
-    background-clip: content-box;
+    padding: 14px 12px 16px 2px;
 }
 .tree-body .list-item {
     flex: none;
@@ -171,7 +140,8 @@ html, body { overflow: hidden; }
     to { height: 0; opacity: 0; }
 }
 #root .tree-body .indent { padding-left: 32px; }
-.tree-body .more { color: var(--text-secondary); font-size: .94em; }
+.tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
+.tree-body .more:hover { color: var(--accent); }
 .tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .tree-body .history .caption, .tree-body .archived .caption { flex: 1; }
 #root .tree-body .chat-more { width: 3.7em; font-size: .82em; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
@@ -179,10 +149,10 @@ html, body { overflow: hidden; }
 #root .list-item:hover .chat-more svg, #root .chat-more:focus svg { display: block; }
 #root .reset-filter { gap: 3px; color: var(--accent); font-size: .92em; }
 #root .reset-filter svg { width: 12px; }
-.tree-foot { margin-top: 4px; border-top: 1px solid var(--divider); padding-top: 2px; color: var(--text-secondary); font-size: .94em; }
+.tree-foot { margin-top: 4px; border-top: 1px solid var(--border); padding-top: 2px; color: var(--text-secondary); font-size: .94em; }
 #root mark.hl { color: var(--accent); background: var(--hover); padding: 0; }
 @media (max-width: 280px) {
-    #root { padding-left: 5px; padding-right: 5px; }
+    #root { padding-left: 8px; padding-right: 8px; }
 
 }
 
