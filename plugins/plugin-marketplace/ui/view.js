@@ -251,7 +251,7 @@ marketsView.append(addBar, sourcesHost);
 
 const proxyForm = { enabled: false, mode: 'system', address: '', readonly: false, helpOpen: false };
 
-const proxyView = el('div', 'mk-view');
+const proxyView = el('div', 'mk-view mk-proxy-view');
 const proxyCard = el('div', 'mk-pcard');
 
 const prow = el('div', 'mk-prow');
@@ -293,15 +293,17 @@ statusLine.hidden = true;
 form.appendChild(statusLine);
 
 const fbtns = el('div', 'mk-fbtns');
-const testBtn = kit.button('测试连接', { size: 'sm', variant: 'ghost', onClick: () => onProxyTest() });
-const saveBtn = kit.button('保存', { size: 'sm', variant: 'primary', onClick: () => onProxySave() });
+const testBtn = kit.button('测试连接', { onClick: () => onProxyTest() });
+const saveBtn = kit.button('保存', { variant: 'primary', onClick: () => onProxySave() });
 fbtns.append(testBtn, saveBtn);
 form.appendChild(fbtns);
 proxyCard.appendChild(form);
 proxyCard.appendChild(el('div', 'mk-div'));
 
-const helpBtn = el('button', 'mk-collapse-btn', '▸ 连接说明');
+const helpBtn = el('button', 'mk-collapse-btn');
 helpBtn.type = 'button';
+helpBtn.appendChild(kit.icon('chevron', 12));
+helpBtn.appendChild(el('span', '', '连接说明'));
 helpBtn.addEventListener('click', () => { proxyForm.helpOpen = !proxyForm.helpOpen; applyHelp(); });
 const helpText = el('div', 'mk-help');
 helpText.hidden = true;
@@ -317,7 +319,7 @@ const clearRecordsBtn = kit.button('清空', {
 });
 rhead.appendChild(clearRecordsBtn);
 recordsCard.appendChild(rhead);
-const recordsHost = el('div', '');
+const recordsHost = el('div', 'mk-recbody');
 recordsCard.appendChild(recordsHost);
 proxyView.append(proxyCard, recordsCard);
 
@@ -1272,7 +1274,7 @@ function applyHelp() {
     const px = state && state.proxy;
     helpText.textContent = (px && px.texts && px.texts[proxyForm.mode]) || '';
     helpText.hidden = !proxyForm.helpOpen;
-    helpBtn.textContent = (proxyForm.helpOpen ? '▾ ' : '▸ ') + '连接说明';
+    helpBtn.classList.toggle('open', !!proxyForm.helpOpen);
 }
 
 function syncProxyFromState() {
@@ -1301,11 +1303,17 @@ function openModeMenu() {
     if (!state || !state.proxy) return;
     const r = modeBtn.getBoundingClientRect();
     const modes = state.proxy.modes || [];
-    kit.menu(r.left, r.bottom + 2, modes.map((m) => ({
+    const node = kit.menu(r.left, r.bottom + 2, modes.map((m) => ({
         label: m.label,
         checked: proxyForm.mode === m.value,
         action: () => onProxyMode(m.value),
     })));
+    if (node && node.style) {
+        node.classList.add('mk-menu');
+        const w = Math.round(r.width);
+        node.style.minWidth = w + 'px';
+        node.style.width = w + 'px';
+    }
 }
 
 function onProxyMode(mode) {
