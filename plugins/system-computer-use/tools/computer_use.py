@@ -231,7 +231,9 @@ async def _cursor(driver, session, enabled):
 
         result = await driver.set_agent_cursor_enabled(SetAgentCursorEnabledInput(session=session, enabled=enabled))
         if not result.is_error and enabled:
-            result = await driver.set_agent_cursor_badge(SetAgentCursorBadgeInput(session=session, show_session_label=True))
+            result = await driver.set_agent_cursor_badge(
+                SetAgentCursorBadgeInput(session=session, show_session_label=True)
+            )
         if result.is_error:
             logging.getLogger(__name__).debug("驱动未启用光标提示")
     except Exception:
@@ -304,8 +306,10 @@ def _compact(name, text, payload):
         field = "apps" if name == "list_apps" else "windows"
         rows = payload.get(field)
         if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
-            keys = ("name", "bundle_id", "pid", "active", "running", "kind") if field == "apps" else (
-                "app_name", "pid", "window_id", "title", "bounds", "is_on_screen", "on_current_space", "z_index"
+            keys = (
+                ("name", "bundle_id", "pid", "active", "running", "kind")
+                if field == "apps"
+                else ("app_name", "pid", "window_id", "title", "bounds", "is_on_screen", "on_current_space", "z_index")
             )
             if not rows:
                 return text
@@ -330,7 +334,7 @@ def _payload(output):
     try:
         value = json.loads(getattr(output, "structured_json", None) or "{}")
         return value if isinstance(value, dict) else {}
-    except (ValueError, TypeError, RecursionError):
+    except ValueError, TypeError, RecursionError:
         return {}
 
 
@@ -344,7 +348,12 @@ def _result(output, name="", payload=None):
     structured = getattr(output, "structured_json", None)
     failed = bool(getattr(output, "is_error", False))
     if structured:
-        if payload and name in {"list_apps","list_windows","run_steps","get_window_state","set_window_frame"} and not failed and payload.get("ok") is not False:
+        if (
+            payload
+            and name in {"list_apps", "list_windows", "run_steps", "get_window_state", "set_window_frame"}
+            and not failed
+            and payload.get("ok") is not False
+        ):
             text = _compact(name, text, payload)
             structured = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         text = f"{text}\n\n{structured}".strip()
@@ -392,8 +401,11 @@ def _execute(ctx, config, name, args, raw):
     scope = config.get("capture_scope", "window")
     steps = args.get("steps") if name == "run_steps" else []
     # 不向 UI 传递输入内容、脚本、剪贴板或完整参数。
-    info = dict(action=name, target=(args.get("pid"), args.get("window_id")),
-                steps=[s.get("tool") for s in steps if isinstance(s, dict)])
+    info = dict(
+        action=name,
+        target=(args.get("pid"), args.get("window_id")),
+        steps=[s.get("tool") for s in steps if isinstance(s, dict)],
+    )
     queued = not _lock.acquire(blocking=False)
     if queued:
         _publish(key, "queued", **info)
@@ -405,8 +417,12 @@ def _execute(ctx, config, name, args, raw):
         # 排队期间用户可能关闭控制或缩小范围。
         if queued:
             config = _config(ctx)
-        if (_cancelled(ctx) or not config.get("enabled") or scope != config.get("capture_scope", "window")
-                or len(steps) > _step_limit(config)):
+        if (
+            _cancelled(ctx)
+            or not config.get("enabled")
+            or scope != config.get("capture_scope", "window")
+            or len(steps) > _step_limit(config)
+        ):
             _publish(key, "hide")
             return ToolResult(False, error="操作已取消或设置已更改，请重新检查目标")
         if not config.get("show_progress", True):
@@ -421,9 +437,16 @@ def _execute(ctx, config, name, args, raw):
         frame = None
         if key and preview and name in ("get_window_state", "run_steps") and result.image_data:
             frame = result.image_data[-1]["data"]
-        _publish(key, "waiting", failed=not result.success or payload.get("ok") is False,
-                 uncertain=payload.get("effect") == "unverifiable", executed=payload.get("executed"),
-                 app=state.get("app_name"), preview=preview, frame=frame)
+        _publish(
+            key,
+            "waiting",
+            failed=not result.success or payload.get("ok") is False,
+            uncertain=payload.get("effect") == "unverifiable",
+            executed=payload.get("executed"),
+            app=state.get("app_name"),
+            preview=preview,
+            frame=frame,
+        )
         return result
     except Exception:
         _publish(key, "waiting", failed=True)
@@ -435,7 +458,7 @@ def _execute(ctx, config, name, args, raw):
 def _step_limit(config):
     try:
         return max(1, min(30, int(config.get("max_steps", 12))))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return 12
 
 

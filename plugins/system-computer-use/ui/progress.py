@@ -8,13 +8,30 @@ from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QVBoxLayo
 from qfluentwidgets import isDarkTheme
 
 _ACTION = {
-    "list_windows":"查找窗口", "list_apps":"查看应用", "launch_app":"打开应用", "kill_app":"结束应用",
-    "get_window_state":"读取窗口", "get_desktop_state":"查看桌面", "verify_state":"验证结果",
-    "click":"点击", "double_click":"双击", "right_click":"右键点击", "type_text":"输入文字",
-    "set_value":"填写内容", "press_key":"按键", "hotkey":"组合键", "scroll":"滚动", "drag":"拖动",
-    "bring_to_front":"切到前台", "set_window_frame":"调整窗口", "invoke_menu":"操作菜单",
-    "clipboard_read":"读取剪贴板", "clipboard_write":"写入剪贴板", "run_script":"运行脚本",
-    "run_steps":"批量操作", "get_guide":"查看说明",
+    "list_windows": "查找窗口",
+    "list_apps": "查看应用",
+    "launch_app": "打开应用",
+    "kill_app": "结束应用",
+    "get_window_state": "读取窗口",
+    "get_desktop_state": "查看桌面",
+    "verify_state": "验证结果",
+    "click": "点击",
+    "double_click": "双击",
+    "right_click": "右键点击",
+    "type_text": "输入文字",
+    "set_value": "填写内容",
+    "press_key": "按键",
+    "hotkey": "组合键",
+    "scroll": "滚动",
+    "drag": "拖动",
+    "bring_to_front": "切到前台",
+    "set_window_frame": "调整窗口",
+    "invoke_menu": "操作菜单",
+    "clipboard_read": "读取剪贴板",
+    "clipboard_write": "写入剪贴板",
+    "run_script": "运行脚本",
+    "run_steps": "批量操作",
+    "get_guide": "查看说明",
 }
 
 
@@ -34,8 +51,13 @@ def _thumbnail(frame):
 
 class _Notice(QWidget):
     def __init__(self, title):
-        flags = (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
-                 Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput)
+        flags = (
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+        )
         super().__init__(None, flags)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -50,6 +72,7 @@ class _Notice(QWidget):
         self.phase = ""
         self.steps = []
         self.action = ""
+        self.executed = None
         self.title = title
         self.panel = QFrame(self)
         self.panel.setObjectName("panel")
@@ -89,14 +112,18 @@ class _Notice(QWidget):
 
     def tick(self):
         seconds = int(monotonic() - self.started)
-        self.clock.setText(f"{seconds//60:02}:{seconds%60:02}")
+        self.clock.setText(f"{seconds // 60:02}:{seconds % 60:02}")
         if self.dark != isDarkTheme():
             self.dark = isDarkTheme()
-            bg, border, fg, muted = (("#1c2230","#414c61","#f5f7fc","#b0bdd4") if self.dark else
-                                     ("#ffffff","#cfd9eb","#182740","#536582"))
+            bg, border, fg, muted = (
+                ("#1c2230", "#414c61", "#f5f7fc", "#b0bdd4")
+                if self.dark
+                else ("#ffffff", "#cfd9eb", "#182740", "#536582")
+            )
             self.panel.setStyleSheet(
                 f"#panel {{ background:{bg}; border:1px solid {border}; border-radius:16px; }}"
-                f"QLabel {{ border:none; background:transparent; font-size:12px; color:{muted}; }}")
+                f"QLabel {{ border:none; background:transparent; font-size:12px; color:{muted}; }}"
+            )
             self.main.setStyleSheet(f"font-size:15px; font-weight:600; color:{fg}")
             self.image.setStyleSheet(f"background:{border}; border-radius:6px")
 
@@ -107,6 +134,7 @@ class _Notice(QWidget):
                 self.app = ""
                 self.clear_frame()
             self.target = data["target"]
+            self.executed = None
             self.action = _ACTION.get(data["action"], "电脑操作")
             self.steps = [_ACTION.get(s, "操作") for s in data["steps"] if isinstance(s, str)]
         elif phase == "waiting":
@@ -118,12 +146,17 @@ class _Notice(QWidget):
                 pixmap = _thumbnail(data["frame"])
                 self.image.setPixmap(pixmap)
                 self.image.setVisible(not pixmap.isNull())
+            self.executed = data.get("executed")
             self.history = (self.history + [self.action])[-3:]
         elif phase == "closed":
             self.clear_frame()
 
-        status, color = {"queued":("等待桌面","#995412"), "running":("正在执行","#315fe4"),
-                         "waiting":("等待下一步","#485875"), "closed":("本轮结束","#117965")}[phase]
+        status, color = {
+            "queued": ("等待桌面", "#995412"),
+            "running": ("正在执行", "#315fe4"),
+            "waiting": ("等待下一步", "#485875"),
+            "closed": ("本轮结束", "#117965"),
+        }[phase]
         if data.get("failed"):
             status, color = "执行出错", "#bd3945"
         elif data.get("uncertain"):
@@ -132,17 +165,18 @@ class _Notice(QWidget):
             status, color = "已中止", "#485875"
         self.badge.setText(status)
         self.badge.setStyleSheet(f"background:{color}; color:white; font-weight:600; border-radius:11px")
-        self.render_copy(data.get("executed"))
+        self.render_copy()
 
     def clear_frame(self):
         self.image.clear()
         self.image.hide()
 
-    def render_copy(self, executed=None):
+    def render_copy(self):
+        executed = self.executed
         space = self.width() - 34 - (0 if self.image.isHidden() else 108)
         title = self.action
         if self.steps:
-            count = f"{executed}/{len(self.steps)}" if isinstance(executed,int) else str(len(self.steps))
+            count = f"{executed}/{len(self.steps)}" if isinstance(executed, int) else str(len(self.steps))
             title += f" · {count} 步"
         if self.app:
             title += "   " + self.app
@@ -150,7 +184,7 @@ class _Notice(QWidget):
         for label, value, width in (
             (self.caption, self.title, space - 146),
             (self.main, title, space),
-            (self.detail, trail if self.steps or len(self.history)>1 else "DriFox  ·  电脑控制", space),
+            (self.detail, trail if self.steps or len(self.history) > 1 else "DriFox  ·  电脑控制", space),
         ):
             label.setText(label.fontMetrics().elidedText(value, Qt.ElideRight, width))
 
@@ -172,11 +206,12 @@ class Progress(QObject):
 
     def configure(self, key, value):
         self.config[key] = value
-        if key in ("show_progress","enabled") and not value:
+        if key in ("show_progress", "enabled") and not value:
             self.reset()
         elif key in ("show_preview", "capture_scope"):
             for notice in self.notices.values():
                 notice.clear_frame()
+                notice.render_copy()
 
     def _title(self, key):
         window, session, _ = key
@@ -190,7 +225,7 @@ class Progress(QObject):
 
     @pyqtSlot(object, str, object)
     def receive(self, key, phase, data):
-        if self.stopped or not self.config.get("enabled",True) or not self.config.get("show_progress", True):
+        if self.stopped or not self.config.get("enabled", True) or not self.config.get("show_progress", True):
             return
         if phase == "hide":
             self.remove(key)
@@ -211,10 +246,13 @@ class Progress(QObject):
             QTimer.singleShot(1600, lambda: self.remove(key))
 
     def arrange(self):
-        area = QApplication.primaryScreen().availableGeometry()
-        ordered = sorted(self.notices.values(), key=lambda n: ("running","queued","waiting","closed").index(n.phase))
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        ordered = sorted(self.notices.values(), key=lambda n: ("running", "queued", "waiting", "closed").index(n.phase))
         for i, notice in enumerate(ordered):
-            y = area.bottom() - 20 - notice.height() - i * (notice.height()+8)
+            y = area.bottom() - 20 - notice.height() - i * (notice.height() + 8)
             if y < area.top():
                 notice.hide()
                 continue

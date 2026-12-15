@@ -1204,7 +1204,7 @@ class ToolExecutor:
             ctx["turn_local"] = events.state[plugin_name][1]
         # 排队中的工具在获得共享资源后仍须检查本轮是否已取消。
         if getattr(reg, "metadata", {}).get("cancellable") and (cancelled := (hook_context or {}).get("_cancelled")):
-            ctx["is_cancelled"] = cancelled
+            ctx["is_cancelled"] = lambda: cancelled() or self._session_id != session_id or not self.is_valid()
             if events and events.sid and events.sid != session_id:
                 return lambda: ToolResult(False, error="会话已切换，操作已取消")
 
