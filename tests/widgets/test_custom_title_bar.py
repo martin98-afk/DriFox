@@ -449,6 +449,110 @@ def test_mouse_move_starts_system_move_when_idle(qtbot, container, monkeypatch):
         assert len(calls) == 1
 
 
+def test_top_row_drag_filter_covers_sidebar_project_and_branch_buttons(qapp):
+    from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication, QHBoxLayout, QPushButton
+
+    from app.widgets.custom_title_bar import _TopRowDragFilter
+
+    host = QWidget()
+    bar = QWidget(host)
+    bar.setFixedSize(300, 38)
+    layout = QHBoxLayout(bar)
+    buttons = {
+        name: QPushButton(name, bar)
+        for name in ("sidebar", "project", "branch")
+    }
+    for button in buttons.values():
+        layout.addWidget(button)
+    host.resize(320, 80)
+    host.show()
+    qapp.processEvents()
+
+    filter_obj = _TopRowDragFilter(bar)
+    filter_obj.install_tree(bar)
+    buttons["sidebar"].setParent(host)
+    buttons["sidebar"].setGeometry(0, 0, 52, 38)
+    moves = []
+    toggles = []
+    bar._start_system_move = moves.append
+    bar._toggle_max_state = lambda: toggles.append(True)
+    clicks = []
+    for name, button in buttons.items():
+        button.clicked.connect(lambda _checked=False, key=name: clicks.append(key))
+
+    try:
+        button = buttons["sidebar"]
+        center = button.rect().center()
+        for kind, buttons_down in (
+            (QEvent.MouseButtonPress, Qt.LeftButton),
+            (QEvent.MouseButtonRelease, Qt.NoButton),
+        ):
+            click = QMouseEvent(
+                kind,
+                QPointF(center),
+                QPointF(button.mapToGlobal(center)),
+                Qt.LeftButton,
+                buttons_down,
+                Qt.NoModifier,
+            )
+            QApplication.sendEvent(button, click)
+        assert clicks == ["sidebar"]
+        clicks.clear()
+
+        for name, button in buttons.items():
+            center = button.rect().center()
+            press = QMouseEvent(
+                QEvent.MouseButtonPress,
+                QPointF(center),
+                QPointF(button.mapToGlobal(center)),
+                Qt.LeftButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            QApplication.sendEvent(button, press)
+            end = center + QPoint(QApplication.startDragDistance() + 2, 0)
+            move = QMouseEvent(
+                QEvent.MouseMove,
+                QPointF(end),
+                QPointF(button.mapToGlobal(end)),
+                Qt.NoButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            QApplication.sendEvent(button, move)
+            release = QMouseEvent(
+                QEvent.MouseButtonRelease,
+                QPointF(end),
+                QPointF(button.mapToGlobal(end)),
+                Qt.LeftButton,
+                Qt.NoButton,
+                Qt.NoModifier,
+            )
+            QApplication.sendEvent(button, release)
+            assert len(moves) == len(clicks) + 1
+        assert clicks == []
+        assert len(moves) == len(buttons)
+
+        button = buttons["branch"]
+        point = button.rect().center()
+        double = QMouseEvent(
+            QEvent.MouseButtonDblClick,
+            QPointF(point),
+            QPointF(button.mapToGlobal(point)),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(button, double)
+        assert toggles == [True]
+    finally:
+        host.close()
+        host.deleteLater()
+        qapp.processEvents()
+
+
 def test_titlebar_scrim_default_follows_theme_mode(qtbot, container, monkeypatch):
     """顶栏雾化遮罩：无主题 token 时按明暗取白 / 黑雾，alpha 过 AA 底线
 

@@ -1132,17 +1132,17 @@ class _TopRowDragFilter(QObject):
         self._ignore_drag = False
         self._dragging = False
 
-    def install_tree(self, root: QObject) -> None:
+    def install_tree(self, root: QWidget) -> None:
         root.installEventFilter(self)
         for child in root.children():
-            if isinstance(child, QObject):
+            if isinstance(child, QWidget):
                 self.install_tree(child)
 
     def eventFilter(self, obj, event):
         kind = event.type()
         if kind == QEvent.ChildAdded:
             child = event.child()
-            if isinstance(child, QObject):
+            if isinstance(child, QWidget):
                 self.install_tree(child)
             return False
         if isinstance(obj, QLineEdit) and kind == QEvent.MouseButtonPress:
@@ -1155,7 +1155,12 @@ class _TopRowDragFilter(QObject):
             self.press_pos = None
             self._dragging = False
             pos = event.globalPos()
-            if event.button() == Qt.LeftButton and 0 <= self.bar.window().mapFromGlobal(pos).y() < self.bar.height():
+            if (
+                isinstance(obj, QWidget)
+                and obj.window() is self.bar.window()
+                and event.button() == Qt.LeftButton
+                and 0 <= self.bar.window().mapFromGlobal(pos).y() < self.bar.height()
+            ):
                 if kind == QEvent.MouseButtonDblClick:
                     self.bar._toggle_max_state()
                     event.accept()
