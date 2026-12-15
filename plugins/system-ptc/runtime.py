@@ -3,7 +3,11 @@
 import re
 
 _PREFIX_LINES = 2
-_FRAME_LINE = re.compile(r"^\s*at\s+(?:(?P<fn>.*?)\s+\()?<input>:(?P<line>\d+):(?P<col>\d+)")
+_BOOT_FILE = "ptc-boot.js"
+_USER_FILE = "ptc-user.js"
+_FRAME_LINE = re.compile(
+    r"^\s*at\s+(?:(?P<fn>.*?)\s+\()?(?P<file>[^\s:()]+):(?P<line>\d+):(?P<col>\d+)"
+)
 _PREFIX = (
     "'use strict'; var __result, __error, __stack; (async () => {\n"
     "try { __result = await (async () => {\n"
@@ -39,7 +43,11 @@ function parallel(jobs) {
     collecting = true;
     try { rows = jobs.map(job => typeof job === 'function' ? job() : job); }
     finally { collecting = false; }
-    return request('parallel', null, {jobs:rows}).map(outcome);
+    const reply = request('parallel', null, {jobs:rows});
+    if (!Array.isArray(reply)) {
+        throw Object.assign(new Error((reply && reply.error) || '并行调用失败'), {code: reply && reply.code});
+    }
+    return reply.map(outcome);
 }
 function readAll(options = {}) {
     const {path, maxLines = 2000, startline = 1} = options;
@@ -95,6 +103,26 @@ function listAll(options = {}) {
     return {items, truncated: next !== null, next_offset: next};
 }
 function budget() { return unwrap(request('budget', null, {})); }
+// sleep：登记唤醒时间，脚本让出控制权后由宿主按时等待再 resolve（计入超时/取消）。
+const __sleepers = new Set();
+function sleep(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) throw new Error('sleep 需要非负毫秒数');
+    return new Promise(resolve => { __sleepers.add({at: Date.now() + ms, resolve}); });
+}
+function __next_sleep() {
+    let best = -1;
+    for (const item of __sleepers) {
+        const left = Math.max(0, item.at - Date.now());
+        if (best < 0 || left < best) best = left;
+    }
+    return best;
+}
+function __wake_sleepers() {
+    const now = Date.now();
+    for (const item of [...__sleepers]) {
+        if (item.at <= now) { __sleepers.delete(item); item.resolve(); }
+    }
+}
 // 真并发：defer 只登记不执行，脚本让出控制权后由宿主批量执行再 resolve。
 const __pending = new Map();
 let __seq = 0;
@@ -164,16 +192,87 @@ function image(block) {
     if (!block) throw new Error('image 需要图片块或 data URI');
     __image(JSON.stringify(block));
 }
+// 成果：把已存在的文件加入本次调用的成果栏；可在脚本中多次调用。
+// 直接发 @ 帧，由宿主解析相对路径、校验文件并汇入成果栏。
+function artifact(path, description = '') {
+    if (typeof path !== 'string' || !path) throw new Error('artifact 需要文件路径');
+    const item = typeof description === 'string' ? {path, description} : {...(description || {}), path};
+    __artifact(JSON.stringify(item));
+}
+// 标准库补齐：QuickJS 默认不带文本编解码与结构化深拷贝。
+class TextEncoder {
+    encode(input = '') {
+        const text = String(input);
+        const bytes = [];
+        for (let i = 0; i < text.length; i++) {
+            let code = text.charCodeAt(i);
+            if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+                const low = text.charCodeAt(i + 1);
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                    i++;
+                }
+            }
+            if (code < 0x80) bytes.push(code);
+            else if (code < 0x800) bytes.push(0xC0 | (code >> 6), 0x80 | (code & 0x3F));
+            else if (code < 0x10000) bytes.push(0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+            else bytes.push(0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+        }
+        return new Uint8Array(bytes);
+    }
+}
+class TextDecoder {
+    decode(input = new Uint8Array(0)) {
+        const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+        let out = '';
+        let i = 0;
+        while (i < bytes.length) {
+            const a = bytes[i++];
+            let code;
+            if (a < 0x80) code = a;
+            else if (a < 0xE0) {
+                code = ((a & 0x1F) << 6) | (bytes[i++] & 0x3F);
+            } else if (a < 0xF0) {
+                code = ((a & 0x0F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
+            } else {
+                code = ((a & 0x07) << 18) | ((bytes[i++] & 0x3F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
+            }
+            if (code < 0x10000) out += String.fromCharCode(code);
+            else {
+                code -= 0x10000;
+                out += String.fromCharCode(0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF));
+            }
+        }
+        return out;
+    }
+}
+function structuredClone(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (value instanceof Date) return new Date(value.getTime());
+    if (value instanceof RegExp) return new RegExp(value.source, value.flags);
+    if (value instanceof Uint8Array) return new Uint8Array(value);
+    if (value instanceof ArrayBuffer) return value.slice(0);
+    if (Array.isArray(value)) return value.map(structuredClone);
+    if (value instanceof Map) return new Map([...value].map(([k, v]) => [structuredClone(k), structuredClone(v)]));
+    if (value instanceof Set) return new Set([...value].map(structuredClone));
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = structuredClone(value[key]);
+    return out;
+}
 """
 
 
 def _describe_error(message, stack, program):
-    """把 QuickJS 的 <input> 行号换算回用户脚本，并附上出错行源码与调用帧。"""
+    """把 QuickJS 的行号换算回用户脚本，并附上出错行源码与调用帧。
+
+    只有 ptc-user.js 的帧属于用户脚本：ptc-boot.js 是运行时内部代码，
+    不算调用链；内部帧存在时，用户栈顶文件仍给出真实行号。
+    """
     lines = (program or "").split("\n")
     frames = []
     for row in (stack or "").splitlines():
         match = _FRAME_LINE.match(row)
-        if not match:
+        if not match or match.group("file") != _USER_FILE:
             continue
         line_no = int(match.group("line")) - _PREFIX_LINES
         if not 1 <= line_no <= len(lines) or not lines[line_no - 1].strip():
@@ -207,13 +306,16 @@ def _last_emit(vm):
     return raw if isinstance(raw, str) else ""
 
 
-def run(pipe, program, output_limit=32768):
+def run(pipe, program, output_limit=32768, timeout=None, args=None):
     vm = None
     booted = False
     try:
         import json
+        import time
 
         import quickjs
+
+        deadline = time.monotonic() + (float(timeout) if timeout is not None else 110.0)
 
         def call(frame):
             if not isinstance(frame, str) or len(frame) > 16384:
@@ -226,24 +328,32 @@ def run(pipe, program, output_limit=32768):
                 raise ValueError("图片超过 2 MiB")
             pipe.send_bytes(b"#" + frame.encode())
 
+        def artifact_frame(frame):
+            if not isinstance(frame, str) or len(frame) > 16384:
+                raise ValueError("artifact 参数过长")
+            pipe.send_bytes(b"@" + frame.encode())
+
         vm = quickjs.Context()
-        vm.set_memory_limit(32 * 1024 * 1024)
+        vm.set_memory_limit(64 * 1024 * 1024)
         vm.set_max_stack_size(256 * 1024)
         vm.add_callable("__call", call)
         vm.add_callable("__image", image)
-        vm.eval(_BOOT)
+        vm.add_callable("__artifact", artifact_frame)
+        vm.eval_bytecode(vm.compile(_BOOT, _BOOT_FILE))
+        if args is not None:
+            vm.eval("globalThis.args = " + json.dumps(args, ensure_ascii=False))
         booted = True
 
         def evaluate(source):
             try:
-                return vm.eval(source)
+                return vm.eval_bytecode(vm.compile(source, _USER_FILE))
             except Exception as exc:
                 if exc.__class__.__name__ == "JSException":
                     raise ValueError(_describe_error(str(exc), str(exc), program)) from exc
                 raise
 
         evaluate(_PREFIX + program + _SUFFIX)
-        # 驱动 Promise 队列：脚本每次让出控制权后，把登记的 defer 调用批量交给宿主。
+        # 驱动 Promise 队列：每次让出控制权后执行已登记的 defer 与 sleep，直到无事可做。
         while True:
             while vm.execute_pending_job():
                 pass
@@ -251,8 +361,19 @@ def run(pipe, program, output_limit=32768):
             if error:
                 stack = vm.eval("__stack") or ""
                 raise ValueError(_describe_error(error, stack, program))
-            if not evaluate("__flush()"):
+            if evaluate("__flush()"):
+                continue
+            sleep_ms = evaluate("__next_sleep()")
+            if not isinstance(sleep_ms, (int, float)) or sleep_ms < 0:
                 break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("程序执行超时")
+            if sleep_ms > 0:
+                time.sleep(min(sleep_ms / 1000, remaining, 0.25))
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("程序执行超时")
+            evaluate("__wake_sleepers()")
         result = evaluate(
             "emitted ? JSON.stringify(output) : "
             "(__result !== undefined ? JSON.stringify(__result) : undefined)"
@@ -261,11 +382,15 @@ def run(pipe, program, output_limit=32768):
             raise ValueError("请用 emit(可序列化的值) 或 return 输出结果")
         encoded = result.encode()
         if len(encoded) > output_limit:
+            limit_text = f"{output_limit // 1024} KiB" if output_limit % 1024 == 0 else f"{output_limit / 1024:.1f} KiB"
+            prefix = f"[输出截断] 原始 {len(encoded)} 字节，超过 {limit_text}（{output_limit} 字节）上限，仅保留前部；请缩小范围或先聚合。\n"
             head = encoded[:output_limit].decode("utf-8", "ignore")
-            result = json.dumps(
-                f"[输出截断] 原始 {len(encoded)} 字节，只保留前 {output_limit} 字节；请缩小范围或先聚合。\n{head}",
-                ensure_ascii=False,
-            )
+            result = json.dumps(prefix + head, ensure_ascii=False)
+            # 前缀与 JSON 转义都计入上限：逐步收缩 head，保证发出帧不超 output_limit。
+            while len(result.encode()) > output_limit and head:
+                over = len(result.encode()) - output_limit
+                head = head[: max(0, len(head) - over - 16)]
+                result = json.dumps(prefix + head, ensure_ascii=False)
         pipe.send_bytes(b"=" + result.encode())
     except Exception as exc:
         message = str(exc)
@@ -282,4 +407,10 @@ def run(pipe, program, output_limit=32768):
 
 
 if __name__ == "__ptc__":
-    run(globals()["pipe"], globals()["program"], globals().get("output_limit", 32768))
+    run(
+        globals()["pipe"],
+        globals()["program"],
+        globals().get("output_limit", 32768),
+        globals().get("timeout"),
+        globals().get("args"),
+    )

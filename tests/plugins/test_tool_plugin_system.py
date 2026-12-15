@@ -1799,7 +1799,7 @@ class TestSelfContained:
         assert html.startswith('<img src="data:image/svg+xml;base64,')
 
     def test_icon_theme_aware(self):
-        """深浅主题加载不同图标（浅色 → icons_light/，深色 → icons/）"""
+        """单色工具图标主题无关（白图 + CSS filter 换色），深浅返回同一 HTML"""
         import base64
         from unittest.mock import patch
 
@@ -1818,10 +1818,14 @@ class TestSelfContained:
             return base64.b64decode(b64).decode("utf-8")
 
         with patch.object(theme_manager, "is_light_theme", return_value=False):
-            dark_svg = svg_of(_get_tool_icon_html(icon_name, tool_name="read"))
+            dark_html = _get_tool_icon_html(icon_name, tool_name="read")
         with patch.object(theme_manager, "is_light_theme", return_value=True):
-            light_svg = svg_of(_get_tool_icon_html(icon_name, tool_name="read"))
-        assert dark_svg != light_svg  # 深浅图标内容不同
+            light_html = _get_tool_icon_html(icon_name, tool_name="read")
+        # 单色工具图标（白 ↔ #333）主题无关：只嵌深色版白图 + CSS filter 换色，
+        # 切换主题零重渲（颜色由骨架 :root:not(.chart-dark) img.dfx-ti-mono 规则给）
+        assert dark_html == light_html
+        assert 'class="dfx-ti-mono"' in dark_html
+        assert "#ffffff" in svg_of(dark_html)
 
     def test_render_closure(self):
         """工具完成框渲染闭包：插件注册 render → 渲染层优先调用；无注册回退默认"""

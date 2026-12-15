@@ -3099,6 +3099,11 @@ class CodeWebViewer(ServoView):
                     --text-muted: {theme["text_muted"]};
                     --accent: {theme["accent"]};
                     --accent-warm: {theme["accent_warm"]};
+                    /* 工具标题三色：已渲染 HTML 用 var() 引用，主题切换只改这三个
+                       变量（refresh_theme 注入），无需重渲卡片 */
+                    --dfx-tool-title: {Colors.TOOL_TITLE};
+                    --dfx-tool-title-mcp: {Colors.TOOL_TITLE_MCP};
+                    --dfx-tool-title-subagent: {Colors.TOOL_TITLE_SUBAGENT};
                     --code-bg: {"var(--panel-soft)" if _is_light_diff else "transparent"};
                     --code-toolbar: {"rgba(0,0,0,0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
                     --code-border: {"var(--border)" if _is_light_diff else "#2a3447"};
@@ -4273,6 +4278,15 @@ class CodeWebViewer(ServoView):
                     flex: none;
                     align-self: flex-start;
                 }}
+                /* 工具图标与主题解耦（主题切换零重渲）：
+                   单色图标只嵌深色版（纯白）一张 img.dfx-ti-mono，浅色主题用
+                   invert(0.8) 把 white 变 #333333（0.2*255）——与 icons_light 同色；
+                   多色图标 HTML 带深浅两张 <img>（当前主题在前），随 html.chart-dark
+                   （_applyChartTheme 维护）切显隐。display 规则必须 !important：
+                   上方 .tool-block img 系列规则带 display:inline 会压过普通规则。 */
+                :root:not(.chart-dark) img.dfx-ti-mono {{ filter: invert(0.8); }}
+                :root:not(.chart-dark) img.dfx-ti-dark {{ display: none !important; }}
+                :root.chart-dark img.dfx-ti-light {{ display: none !important; }}
                 .tool-result-labels {{
                     display: flex;
                     flex: 1 1 0%;

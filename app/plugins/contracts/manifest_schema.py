@@ -27,6 +27,7 @@ SPEC: Dict[str, tuple] = {
     "config_schema": ((dict,), None),
     "module_prefixes": ((list,), None),
     "capabilities": ((list,), None),  # 能力清单：类型不符按未声明处理（兼容期语义）
+    "ptc_parallel": ((bool,), None),  # 本插件 danger=safe 工具在脚本调用里默认允许并行（可工具级 ptc_parallel=False 关闭）
 }
 
 
@@ -88,6 +89,29 @@ def _apply_default(out: dict, key: str, default) -> None:
 # 清单目录查找顺序：与 PluginManager._scan_one_plugin_dir 保持一致
 _MANIFEST_DIRS = (".drifox-plugin", ".claude-plugin")
 
+def _read_manifest_data(plugin_dir) -> dict:
+    """读取插件 manifest JSON 对象；缺失/读失败/非对象 → 空 dict。"""
+    import json
+
+    base = Path(plugin_dir)
+    for sub in _MANIFEST_DIRS:
+        path = base / sub / "plugin.json"
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+def read_manifest_ptc_parallel(plugin_dir) -> bool:
+    """插件是否声明脚本调用默认并发（plugin.json → ``ptc_parallel``）。
+
+    仅显式 ``true`` 生效；该插件的 ``danger="safe"`` 工具注册时自动继承
+    ``metadata["ptc_parallel"]=True``（工具级显式声明优先，可 ``False`` 关闭）。
+    """
+    return _read_manifest_data(plugin_dir).get("ptc_parallel") is True
 
 def read_manifest_module_prefixes(plugin_dir) -> List[str]:
     """读取插件声明的模块命名空间前缀（plugin.json → ``module_prefixes``）。
@@ -99,19 +123,7 @@ def read_manifest_module_prefixes(plugin_dir) -> List[str]:
 
     读取失败 / 缺字段 / 类型不符 → 返回空表（未声明即不可写，最严口径）。
     """
-    import json
-
-    base = Path(plugin_dir)
-    for sub in _MANIFEST_DIRS:
-        path = base / sub / "plugin.json"
-        if not path.exists():
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-        raw = (data or {}).get("module_prefixes")
-        if not isinstance(raw, list):
-            return []
-        return [str(x) for x in raw if isinstance(x, str) and x.strip()]
-    return []
+    raw = _read_manifest_data(plugin_dir).get("module_prefixes")
+    if not isinstance(raw, list):
+        return []
+    return [str(x) for x in raw if isinstance(x, str) and x.strip()]

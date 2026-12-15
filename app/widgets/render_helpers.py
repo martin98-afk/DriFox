@@ -120,13 +120,15 @@ def _ensure_qrc_registered() -> None:
         logger.debug("[icon] qrc 资源注册失败", exc_info=True)
 
 
-def qrc_icon_data_uri(icon_name: str) -> str:
+def qrc_icon_data_uri(icon_name: str, is_light: bool | None = None) -> str:
     """qrc svg 图标 → ``data:image/svg+xml;base64,...``；读不到返回空串。
 
     主题感知：前缀走 ``get_tool_qrc_prefix()``（qrc:/icons 或 qrc:/icons_light），
     缓存键含前缀，主题切换后自动命中另一份字节。
+    ``is_light`` 显式传入时按该主题态取前缀（工具图标预取深浅双版本用），
+    缺省保持原语义（按当前主题）。
     """
-    prefix = get_tool_qrc_prefix()
+    prefix = get_tool_qrc_prefix() if is_light is None else ("qrc:/icons_light" if is_light else "qrc:/icons")
     key = f"{prefix}/{icon_name}.svg"
     cached = _QRC_ICON_DATA_URI_CACHE.get(key)
     if cached is not None:
@@ -841,10 +843,30 @@ def _get_tool_icon_html(icon_name: str, size: int = 18, tool_name: str = None) -
     return html
 
 
-def _build_tool_icon_html(
-    icon_name: str, size: int, tool_name: str, is_light: bool, reg_mgr
-) -> str:
-    """真正生成图标 HTML（无缓存逻辑，供 `_get_tool_icon_html` 调用）。"""
+_SVG_PAINT_ATTR_RE = re.compile(r'(?:fill|stroke)\s*=\s*"([^"]+)"')
+
+
+def _svg_paint_colors(svg_bytes: bytes) -> set[str]:
+    """提取 SVG 的 fill/stroke 颜色字面量（小写；忽略 none/url(#...)）。"""
+    if not svg_bytes:
+        return set()
+    try:
+        text = svg_bytes.decode("utf-8", "ignore")
+    except Exception:
+        return set()
+    out = set()
+    for val in _SVG_PAINT_ATTR_RE.findall(text):
+        v = val.strip().lower()
+        if not v or v == "none" or v.startswith("url("):
+            continue
+        out.add(v)
+    return out
+
+
+def _tool_icon_payload(
+    icon_name: str, tool_name: str, is_light: bool, reg_mgr
+) -> tuple[str, bytes]:
+    """按指定主题态解析工具图标 (data URI, svg 字节)；找不到返回 ("", b"")。"""
     if tool_name and reg_mgr is not None:
         try:
             from pathlib import Path
@@ -862,12 +884,9 @@ def _build_tool_icon_html(
                     if svg_path.exists():
                         import base64
 
-                        svg_bytes = svg_path.read_bytes()
-                        b64 = base64.b64encode(svg_bytes).decode("ascii")
-                        return (
-                            f'<img src="data:image/svg+xml;base64,{b64}" '
-                            f'style="width:{size}px;height:{size}px;pointer-events:none;" />'
-                        )
+                        raw = svg_path.read_bytes()
+                        b64 = base64.b64encode(raw).decode("ascii")
+                        return f"data:image/svg+xml;base64,{b64}", raw
                     logger.debug(
                         f"[icon] 插件目录 {d} 找不到 {icon_name}.svg（tool={tool_name}），跳过"
                     )
@@ -875,8 +894,8 @@ def _build_tool_icon_html(
             logger.debug(
                 f"[icon] tool={tool_name} icon={icon_name} 插件目录查询异常：{e}"
             )
-    # 2) 主程序 qrc 资源（主题感知；单一来源 get_tool_qrc_prefix）
-    prefix = get_tool_qrc_prefix()
+    # 2) 主程序 qrc 资源（主题感知）
+    prefix = "qrc:/icons_light" if is_light else "qrc:/icons"
     # 插件目录与主程序 qrc 都查不到时（插件声明了一个 qrc 未收录的文件名），
     # 强制回退到 DEFAULT_FALLBACK_ICON，避免 WebEngineView 显示破图。
     if not _qrc_icon_exists(prefix, icon_name):
@@ -885,11 +904,54 @@ def _build_tool_icon_html(
         )
         icon_name = DEFAULT_FALLBACK_ICON
     # HTML 内不能引用 qrc:（Servo 取图失败、QtWebEngine 按 CORS 拦截），内联为 data URI
-    uri = qrc_icon_data_uri(icon_name)
+    uri = qrc_icon_data_uri(icon_name, is_light=is_light)
     if not uri:
         logger.debug(f"[icon] qrc {prefix}/{icon_name}.svg 读取失败，跳过图标")
-        return ""
-    return f'<img src="{uri}" style="width:{size}px;height:{size}px;pointer-events:none;" />'
+        return "", b""
+    try:
+        import base64
+
+        raw = base64.b64decode(uri.split(",", 1)[1])
+    except Exception:
+        raw = b""
+    return uri, raw
+
+
+def _build_tool_icon_html(
+    icon_name: str, size: int, tool_name: str, is_light: bool, reg_mgr
+) -> str:
+    """真正生成图标 HTML（无缓存逻辑，供 `_get_tool_icon_html` 调用）。
+
+    主题切换零重渲：
+    - 单色图标（深色版纯白 / 浅色版 #333333，占 145/146）：只嵌深色版一张
+      <img>，浅色主题由骨架 CSS `img.dfx-ti-mono{filter:invert(0.8)}` 变 #333
+      （white 经 invert(0.8) = 0.2*255 = #333333），HTML 体积不翻倍；
+    - 多色/形状不同图标：嵌深浅两张 <img>（当前主题在前）+ .dfx-ti-* 类，
+      由 html.chart-dark 类切显隐。
+    """
+    dark_uri, dark_svg = _tool_icon_payload(icon_name, tool_name, False, reg_mgr)
+    light_uri, light_svg = _tool_icon_payload(icon_name, tool_name, True, reg_mgr)
+    style = f"width:{size}px;height:{size}px;pointer-events:none;"
+    active_uri, alt_uri = (light_uri, dark_uri) if is_light else (dark_uri, light_uri)
+    if not active_uri:
+        if not alt_uri:
+            return ""
+        # 当前主题态找不到时保留旧行为（能用另一主题的字节就兜底，总比空白强）
+        return f'<img src="{alt_uri}" style="{style}" />'
+    if not alt_uri or alt_uri == active_uri:
+        return f'<img src="{active_uri}" style="{style}" />'
+    if (
+        dark_uri
+        and _svg_paint_colors(dark_svg) == {"#ffffff"}
+        and _svg_paint_colors(light_svg) == {"#333333"}
+    ):
+        return f'<img src="{dark_uri}" class="dfx-ti-mono" style="{style}" />'
+    active_cls = "dfx-ti-light" if is_light else "dfx-ti-dark"
+    alt_cls = "dfx-ti-dark" if is_light else "dfx-ti-light"
+    return (
+        f'<img src="{active_uri}" class="{active_cls}" style="{style}" />'
+        f'<img src="{alt_uri}" class="{alt_cls}" style="{style}" />'
+    )
 
 
 def _get_tool_icon(tool_name: str, tool_args: dict = None) -> str:
@@ -975,6 +1037,18 @@ def _result_items_html(view):
             f'{"".join(nodes)}</div>')
 
 
+def _tool_title_css_var(kind: str = "plain") -> str:
+    """工具标题色的 CSS 表达式：优先走骨架 :root 的 --dfx-tool-title* 变量
+    （主题切换仅更新变量，已渲染卡片零重渲即可跟随）；变量缺失环境回退到
+    当前 token 值（兼容单测直出 HTML / 非骨架上下文）。
+    """
+    if kind == "mcp":
+        return f"var(--dfx-tool-title-mcp, {Colors.TOOL_TITLE_MCP})"
+    if kind == "subagent":
+        return f"var(--dfx-tool-title-subagent, {Colors.TOOL_TITLE_SUBAGENT})"
+    return f"var(--dfx-tool-title, {Colors.TOOL_TITLE})"
+
+
 def _render_inline_tool(
     tool_name: str,
     tool_args: dict,
@@ -1020,7 +1094,7 @@ def _render_inline_tool(
                 {icon_html}
                 {badge_html}
             </span>
-            <span class="tool-result-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; color: {Colors.TOOL_TITLE_MCP if tool_name.startswith('mcp__') else Colors.TOOL_TITLE}; font-size: {scale_font_size(13)}px; font-weight: 500;">{escape(cn_name)}</span>
+            <span class="tool-result-title" style="white-space: nowrap; flex: 0 0 auto; margin-left: 6px; line-height: 22px; color: {_tool_title_css_var('mcp' if tool_name.startswith('mcp__') else 'plain')}; font-size: {scale_font_size(13)}px; font-weight: 500;">{escape(cn_name)}</span>
         </span>
         <span class="tool-result-preview" style="flex: 1 1 auto; min-width: 0; text-align: left; color: var(--text-secondary); font-size: {scale_font_size(11)}px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 12px;">
             {preview_html}
@@ -1170,16 +1244,16 @@ def render_tool_block(
         _sub_reg = None
         is_sub_agent_task = False
 
-    # 图标与颜色按类型区分（颜色走主题 token，禁止再写死）
+    # 图标与颜色按类型区分（标题色走 CSS 变量引用，主题切换零重渲即时跟随）
     if is_mcp_tool:
         icon_name = "websearch"
-        title_color = Colors.TOOL_TITLE_MCP
+        title_color = _tool_title_css_var("mcp")
     elif is_sub_agent_task:
         icon_name = "设置-subagent"
-        title_color = Colors.TOOL_TITLE_SUBAGENT
+        title_color = _tool_title_css_var("subagent")
     else:
         icon_name = _get_tool_icon_name(tool_name, tool_args)
-        title_color = Colors.TOOL_TITLE
+        title_color = _tool_title_css_var("plain")
 
     # 状态徽章（图标右上角）
     badge_html = _render_tool_status_badge(success)

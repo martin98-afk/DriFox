@@ -545,3 +545,62 @@ def test_error_location_and_last_emit(worker):
     assert "第 2 行" in out and "a.missing" in out, out
     out = invoke(worker, "emit({done:1});\nnull.x;")
     assert "第 2 行" in out and "失败前最后一次 emit" in out and '{"done":1}' in out, out
+def _invoke_programmatic(worker, payload):
+    worker._current_tool_calls = {
+        "p": {"id": "p", "type": "function", "function": {"name": "programmatic", "arguments": json.dumps(payload)}}
+    }
+    rows = worker._execute_all_tools()
+    assert len(rows) == 1 and rows[0]["tool_call_id"] == "p", rows
+    return rows[0]["content"]
+
+def test_script_file_reuse_and_args(worker, tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "count.js").write_text(
+        "const files = tools.glob({pattern: '*.py'}).items;\n"
+        "emit({files: files.length, tag: args.tag ?? null, doubled: (args.n || 0) * 2});\n",
+        encoding="utf-8",
+    )
+    out = _invoke_programmatic(worker, {
+        "description": "复用保存的脚本",
+        "script": "scripts/count.js",
+        "args": {"tag": "x", "n": 4},
+    })
+    assert json.loads(out) == {"files": 2, "tag": "x", "doubled": 8}, out
+    absolute = _invoke_programmatic(worker, {
+        "description": "绝对路径脚本",
+        "script": str(scripts / "count.js"),
+    })
+    assert json.loads(absolute) == {"files": 2, "tag": None, "doubled": 0}, absolute
+    inline = _invoke_programmatic(worker, {"description": "内联脚本读 args", "code": "emit(args.v + 1)", "args": {"v": 41}})
+    assert json.loads(inline) == 42, inline
+    missing = _invoke_programmatic(worker, {"description": "找不到脚本", "script": "scripts/none.js"})
+    assert "读取脚本失败" in missing, missing
+    both = _invoke_programmatic(worker, {"description": "二选一", "script": "scripts/count.js", "code": "emit(1)"})
+    assert "二选一" in both, both
+    neither = _invoke_programmatic(worker, {"description": "二选一"})
+    assert "二选一" in neither, neither
+    bad_args = _invoke_programmatic(worker, {"description": "参数类型", "code": "emit(1)", "args": [1]})
+    assert "args" in bad_args, bad_args
+
+def test_artifact_and_output_budget(worker, tmp_path):
+    (tmp_path / "deliver.txt").write_text("hello", encoding="utf-8")
+    worker._current_tool_calls = {
+        "p": {"id": "p", "type": "function", "function": {"name": "programmatic", "arguments": json.dumps({
+            "description": "交付成果",
+            "code": "artifact('deliver.txt', '说明'); artifact('missing.txt', '不存在'); emit(1)",
+        })}}
+    }
+    rows = worker._execute_all_tools()
+    assert len(rows) == 1 and json.loads(rows[0]["content"]) == 1, rows
+    artifacts = rows[0]["artifacts"]
+    assert len(artifacts) == 1 and artifacts[0]["path"].endswith("deliver.txt"), artifacts
+    assert artifacts[0]["description"] == "说明" and artifacts[0]["size"] == 5, artifacts
+
+    truncated = invoke(worker, "emit('x'.repeat(33000))")
+    assert "输出截断" in truncated and "32 KiB" in truncated, truncated[:200]
+    assert len(truncated.encode()) <= 32 * 1024, len(truncated.encode())
+    bigger = invoke(worker, "// timeout_ms: 20000, max_output_tokens: 12000\nemit('x'.repeat(40000))")
+    assert json.loads(bigger) == "x" * 40000, len(bigger)
+    expect = json.loads(invoke(worker, "emit({ok: tools.call('read',{path:'b.py'}).data.text, plain: tools.read({path:'b.py'}).text})"))
+    assert expect == {"ok": "x = 42", "plain": "x = 42"}, expect

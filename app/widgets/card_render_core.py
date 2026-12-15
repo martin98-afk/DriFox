@@ -148,6 +148,7 @@ from app.widgets.render_helpers import (
     _reg_metadata_flag,
     _render_inline_tool,
     _tool_font_css,
+    _tool_title_css_var,
     get_tool_qrc_prefix,
     render_tool_block,
 )
@@ -1619,16 +1620,16 @@ def _render_tool_streaming_block(
     if not display_name:
         display_name = "工具调用中"
 
-    # 图标与颜色：与 render_tool_block 保持一致（颜色走主题 token）
+    # 图标与颜色：与 render_tool_block 保持一致（标题色走 CSS 变量引用）
     if is_mcp:
         icon_name = "websearch"
-        title_color = Colors.TOOL_TITLE_MCP
+        title_color = _tool_title_css_var("mcp")
     elif is_sub_agent_task:
         icon_name = "设置-subagent"
-        title_color = Colors.TOOL_TITLE_SUBAGENT
+        title_color = _tool_title_css_var("subagent")
     else:
         icon_name = _get_tool_icon(tool_name)
-        title_color = Colors.TOOL_TITLE
+        title_color = _tool_title_css_var("plain")
 
     icon_html = _get_tool_icon_html(icon_name, tool_name=tool_name if not is_mcp else None)
     cn_name = _get_tool_cn_name(tool_name) if not is_mcp else display_name
@@ -4076,7 +4077,9 @@ _SKELETON_CACHE_MAX = 48
 #   inline-block 的 ::before 后跟块级 <p> 会被拆成两行（数字独占一行）。
 # v163：高度上报增加视口宽度与页面复用代次，在样式落定后读取几何。
 # v164：整卡按自然排版高度落位，只由 Qt 控制纵向滚动。
-_SKELETON_CACHE_VERSION = 164
+# v165：工具标题三色改走 :root CSS 变量；工具图标输出深浅双 <img> 靠
+#   chart-dark 类切显隐（主题切换零重渲）。旧骨架无变量/无显隐规则必须失效。
+_SKELETON_CACHE_VERSION = 165
 
 
 def _js_literal(value) -> str:

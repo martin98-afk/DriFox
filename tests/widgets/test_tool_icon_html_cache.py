@@ -252,3 +252,41 @@ class TestGenerationInvalidation:
         assert len(rh._ICON_HTML_CACHE) <= limit, (
             f"缓存无界：{len(rh._ICON_HTML_CACHE)} > 上限 {limit}"
         )
+class TestThemeDualImage:
+    """主题切换零重渲：单色图标走 CSS filter，多色图标靠 chart-dark 类切显隐。"""
+    def test_both_theme_variants_embedded_with_switch_classes(self, registered_tool, fake_theme):
+        import base64
+        def _decode_at(html: str, idx: int) -> str:
+            return base64.b64decode(html.split("base64,")[idx + 1].split('"')[0]).decode("utf-8")
+
+        fake_theme(False)
+        dark_html = rh._get_tool_icon_html("probe", 18, _FAKE_TOOL)
+        assert dark_html.count("base64,") == 2, "多色图标深浅两版都要内联在 HTML 里"
+        assert 'class="dfx-ti-dark"' in dark_html and 'class="dfx-ti-light"' in dark_html
+        assert "#FFFFFF" in _decode_at(dark_html, 0), "当前主题(深色)版本必须排第一"
+        assert "#000000" in _decode_at(dark_html, 1)
+
+        fake_theme(True)
+        light_html = rh._get_tool_icon_html("probe", 18, _FAKE_TOOL)
+        assert light_html.count("base64,") == 2
+        assert "#000000" in _decode_at(light_html, 0), "当前主题(浅色)版本必须排第一"
+        assert "#FFFFFF" in _decode_at(light_html, 1)
+
+    def test_monochrome_icon_single_img_with_filter_class(self, registered_tool, icon_dirs, fake_theme):
+        """白→#333 的单色图标只嵌一张深色图，浅色主题靠 CSS filter 变 #333。"""
+        dark, light = icon_dirs
+        (dark / "probe.svg").write_text(_svg("#ffffff"), encoding="utf-8")
+        (light / "probe.svg").write_text(_svg("#333333"), encoding="utf-8")
+
+        fake_theme(False)
+        dark_html = rh._get_tool_icon_html("probe", 18, _FAKE_TOOL)
+        assert dark_html.count("base64,") == 1, "单色图标不得嵌两份 SVG（体积翻倍）"
+        assert 'class="dfx-ti-mono"' in dark_html
+        import base64
+
+        svg_text = base64.b64decode(dark_html.split("base64,", 1)[1].split('"')[0]).decode("utf-8")
+        assert "#ffffff" in svg_text
+
+        fake_theme(True)
+        light_html = rh._get_tool_icon_html("probe", 18, _FAKE_TOOL)
+        assert light_html == dark_html, "单色图标 HTML 与主题无关（颜色交给 CSS filter）"

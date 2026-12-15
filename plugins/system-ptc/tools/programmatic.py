@@ -2,6 +2,7 @@
 
 import json
 import multiprocessing
+import os
 import re
 import runpy
 import time
@@ -17,7 +18,7 @@ _MAX_QUERIES = 256
 _PARALLELISM = 8
 _DEFAULT_OUTPUT = 32 * 1024
 _MAX_OUTPUT = 80 * 1024
-_BUDGET_LINE = re.compile(r"//\s*(timeout_ms|max_output_tokens)\s*[:=]\s*(\d+)")
+_BUDGET_LINE = re.compile(r"(timeout_ms|max_output_tokens)\s*[:=]\s*(\d+)")
 _SCHEMA = {
     "type": "function",
     "function": {
@@ -27,10 +28,13 @@ _SCHEMA = {
             "只返回最后一次 emit(value)，最多 128 个子调用；失败含 ok=false，继续前先判空。"
             "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000。"
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
-            "tools.call(name,args) 返回 {ok,error,data,text?}，tools.require/tools.xxx 失败抛错，可 try/catch。"
+            "tools.call(name,args) 返回 {ok,error,data,text?}；tools.require/tools.xxx 失败抛错可 try/catch，成功直接返回数据本体。"
             "只读并发用 Promise.all + tools.defer；写入和有序调用串行。子工具参数见各自 schema。"
             "tools.readAll/globAll/listAll 自动翻页；tools.budget() 查剩余调用、查询与时间。"
+            "await sleep(ms) 等待；artifact(path,desc) 加入成果栏；TextEncoder/TextDecoder/structuredClone 可用。"
             "权限拒绝、取消、超限强制停止；Hook 拦截可跳过；禁止递归和 Node。"
+            "可复用脚本：用 write 存成 .js 本地文件，之后传 script 路径复用（code 与 script 二选一）；入参用 args 读取，"
+            "如 programmatic({description:'...', script:'scripts/foo.js', args:{...}})。"
             "例：const xs=tools.glob({pattern:'**/*.py',limit:20}).items; const rs=await Promise.all(xs.map(path=>tools.defer('read',{path}))); emit(rs);"
         ),
         "parameters": {
@@ -38,17 +42,24 @@ _SCHEMA = {
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "同步 JS 函数体；必须用 emit 输出，可使用循环、数组方法和 JSON",
+                    "description": "JS 函数体；与 script 二选一；必须用 emit 输出，可使用循环、数组方法和 JSON",
+                },
+                "script": {
+                    "type": "string",
+                    "description": "已保存脚本的文件路径（相对工作目录或绝对路径）；与 code 二选一",
+                },
+                "args": {
+                    "type": "object",
+                    "description": "传给脚本的参数对象，脚本内用 args 读取",
                 },
                 "description": {"type": "string", "description": "说明本次编排目的，明确写入、命令或外部操作"},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": 120, "description": "秒，默认 20"},
             },
-            "required": ["code", "description"],
+            "required": ["description"],
             "additionalProperties": False,
         },
     },
 }
-
 
 def _normalize(name, args):
     if name == "read":
@@ -171,12 +182,36 @@ def _run_batch(jobs, lookup, run):
                 results[index] = value
     return results
 
-def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
+def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None, output_limit=_DEFAULT_OUTPUT, workdir=None):
     remaining = 8 * 1024 * 1024
     calls = queries = 0
     artifacts = []
     images = []
     todos = None
+    base_dir = Path(workdir) if workdir else Path.cwd()
+
+    def collect_artifact(item):
+        """解析 artifact 路径（相对工作目录），校验为普通文件后收入成果栏。"""
+        if not isinstance(item, dict):
+            return
+        raw = item.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        try:
+            path = Path(os.path.expandvars(raw.strip())).expanduser()
+            if not path.is_absolute():
+                path = base_dir / path
+            if not path.is_file():
+                return
+            entry = dict(item)
+            entry["path"] = str(path)
+            if not entry.get("size"):
+                size = path.stat().st_size
+                if size:
+                    entry["size"] = size
+            artifacts.append(entry)
+        except OSError:
+            return
 
     def check():
         if cancelled():
@@ -213,9 +248,16 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
         if frame.startswith(b"#"):
             images.append(json.loads(payload))
             continue
+        if frame.startswith(b"@"):
+            try:
+                collect_artifact(json.loads(payload))
+            except ValueError:
+                pass
+            continue
         if frame.startswith(b"="):
-            if len(frame) > 32769:
-                raise ValueError("输出超过 32 KiB")
+            # 子进程已按 output_limit 截断；这里留少量余量防协议异常帧。
+            if len(frame) > output_limit + 256:
+                raise ValueError(f"输出超过 {output_limit // 1024} KiB")
             json.loads(payload)
             return ToolResult(
                 True,
@@ -266,26 +308,49 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None):
 
 
 def _script_budget(code):
-    """脚本开头注释可覆盖预算：// timeout_ms: 90000, max_output_tokens: 12000。"""
+    """脚本开头注释可覆盖预算：// timeout_ms: 90000, max_output_tokens: 12000。
+
+    同一行用逗号/分号/空格分隔多个键值也生效。
+    """
     budget = {}
     for line in code.splitlines()[:3]:
-        if not line.strip().startswith("//"):
+        stripped = line.strip()
+        if not stripped.startswith("//"):
             continue
-        for key, value in _BUDGET_LINE.findall(line):
+        for key, value in _BUDGET_LINE.findall(stripped[2:]):
             budget[key] = int(value)
     return budget
 
-def _impl(tool_ctx, code, description, timeout=20):
-    if not isinstance(code, str) or not code.strip() or len(code.encode()) > 131072:
-        return ToolResult(False, error="请提供不超过 128 KiB 的程序")
+def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=None):
+    has_code = isinstance(code, str) and bool(code.strip())
+    has_script = isinstance(script, str) and bool(script.strip())
+    if has_code == has_script:
+        return ToolResult(False, error="请用 code 提供 JS 程序，或用 script 指定已保存脚本文件（二选一）")
+    if args is None:
+        args = {}
+    elif not isinstance(args, dict):
+        return ToolResult(False, error="args 须为对象")
     if type(timeout) is not int or not 1 <= timeout <= 120:
         return ToolResult(False, error="timeout 必须为 1–120 秒的整数")
+    if has_script:
+        path = Path(script).expanduser()
+        if not path.is_absolute():
+            workdir = tool_ctx.get("workdir")
+            path = Path(workdir) / path if workdir else path
+        try:
+            code = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return ToolResult(False, error=f"读取脚本失败：{exc}")
+        except UnicodeDecodeError:
+            return ToolResult(False, error=f"脚本不是 UTF-8 文本：{path}")
+    if not isinstance(code, str) or not code.strip() or len(code.encode()) > 131072:
+        return ToolResult(False, error="请提供不超过 128 KiB 的程序")
     budget = _script_budget(code)
     if 1000 <= budget.get("timeout_ms", 0) <= 120000:
         timeout = max(1, min(120, (budget["timeout_ms"] + 999) // 1000))
     output_limit = _DEFAULT_OUTPUT
     if 1 <= budget.get("max_output_tokens", 0) <= 20000:
-        output_limit = min(_MAX_OUTPUT, budget["max_output_tokens"] * 4)
+        output_limit = min(_MAX_OUTPUT, max(1024, budget["max_output_tokens"] * 4))
     dispatch = tool_ctx.get("dispatch_tool") or tool_ctx.get("dispatch_readonly")
     if not dispatch:
         return ToolResult(False, error="当前执行环境未接入主会话审批，不能执行本地 PTC")
@@ -297,7 +362,7 @@ def _impl(tool_ctx, code, description, timeout=20):
     # 动态加载的插件模块不可按名称重新导入，用标准库入口加载固定的插件脚本。
     proc = ctx.Process(
         target=runpy.run_path,
-        args=(_RUNTIME, {"pipe": child, "program": code, "output_limit": output_limit}, "__ptc__"),
+        args=(_RUNTIME, {"pipe": child, "program": code, "output_limit": output_limit, "timeout": timeout, "args": args}, "__ptc__"),
         daemon=True,
     )
     try:
@@ -310,6 +375,8 @@ def _impl(tool_ctx, code, description, timeout=20):
             time.monotonic() + timeout,
             tool_ctx.get("describe_tools"),
             lookup,
+            output_limit,
+            tool_ctx.get("workdir"),
         )
     except EOFError:
         return ToolResult(False, error="本地 PTC 进程异常退出")
@@ -324,7 +391,6 @@ def _impl(tool_ctx, code, description, timeout=20):
                 proc.kill()
                 proc.join()
         proc.close()
-
 
 def register(registry):
     registry.register(
