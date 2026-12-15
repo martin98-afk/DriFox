@@ -155,14 +155,16 @@ body.in-params > #list { opacity:0; transform:translateX(-16px); pointer-events:
 #ppage[hidden] { display:none }
 #ppage.enter { opacity:0; transform:translateX(20px); pointer-events:none }
 #phead { flex:none; display:flex; align-items:center; gap:6px; height:2.6em;
-  padding:0 10px 0 8px; border-bottom:1px solid var(--line) }
+  padding:0 10px 0 var(--pad); border-bottom:1px solid var(--line) }
 #ptitle { flex:1; min-width:0; display:flex; align-items:baseline; gap:8px; overflow:hidden }
 #ptitle b { font-size:1.02em; font-weight:650; white-space:nowrap }
 #psub { min-width:0; font-size:.84em; color:var(--muted);
   overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
-#pback, #pclose { width:1.7em; height:1.7em; justify-content:center; flex:none; color:var(--muted) }
-#pback svg, #pclose svg { width:1em; height:1em }
-#pback:hover, #pclose:hover { color:var(--blue); background:var(--over) }
+#pclose { width:1.7em; height:1.7em; justify-content:center; flex:none; color:var(--muted) }
+#pclose svg { width:1em; height:1em }
+#pclose:hover { color:var(--blue); background:var(--over) }
+#pback { gap:4px }
+#pback svg { width:1em; height:1em }
 #pbody { flex:1; min-height:0; overflow-y:auto; padding:10px var(--pad) 6px }
 .pgroup { font-size:.78em; font-weight:650; color:var(--muted); letter-spacing:.04em;
   margin:10px 0 3px; padding-left:1px }
@@ -229,9 +231,10 @@ body.in-params > #list { opacity:0; transform:translateX(-16px); pointer-events:
 .prange b { flex:none; width:2.7em; text-align:right; font-size:.9em; font-weight:500; color:var(--muted) }
 #pfoot { flex:none; display:flex; align-items:center; gap:8px; padding:8px var(--pad);
   border-top:1px solid var(--line); background:var(--band) }
-#phint { flex:1; min-width:0; font-size:.82em; color:var(--muted);
+#phint { flex:1; min-width:0; font-size:.82em; color:var(--muted); text-align:right;
   overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
-.textbtn { flex:none; height:2.1em; padding:0 9px; border:1px solid var(--stroke);
+.textbtn { flex:none; display:inline-flex; align-items:center; justify-content:center;
+  height:2.1em; padding:0 9px; border:1px solid var(--stroke);
   border-radius:7px; background:var(--field); color:var(--ink); font:inherit;
   font-size:.9em; font-weight:500 }
 .textbtn:hover { background:var(--picked); color:var(--blue) }
@@ -255,12 +258,11 @@ _BODY = """<body>
 </footer><div id="tip" role="tooltip" hidden></div>
 <section id="ppage" hidden aria-label="模型参数">
   <header id="phead">
-    <button id="pback" aria-label="返回模型列表" title="返回模型列表"></button>
     <div id="ptitle"><b>模型参数</b><span id="psub"></span></div>
     <button id="pclose" aria-label="关闭" title="关闭"></button>
   </header>
   <main id="pbody"></main>
-  <footer id="pfoot"><span id="phint">改动自动保存</span></footer>
+  <footer id="pfoot"><button id="pback" class="textbtn" aria-label="返回模型列表" title="返回模型列表">返回</button><span id="phint">改动自动保存</span></footer>
 </section>"""
 
 _SCRIPT = r"""
@@ -316,6 +318,8 @@ function syncColumns() {
   document.querySelector('header').style.paddingRight = (pad + scrollbar) + 'px';
 }
 function reportHeight() {
+  // 暂停帧时 Servo 将视口缩到 1×1，此时紧凑样式量出的高度不能留给下次展开。
+  if (version == null || window.innerWidth <= 1 || window.innerHeight <= 1) return;
   syncColumns();
   const listH = document.querySelector('body > header').offsetHeight
     + list.offsetHeight + document.querySelector('body > footer').offsetHeight + 2;
@@ -333,7 +337,7 @@ function reportHeight() {
   reportedH = h;
   if (api) api.height(h);
 }
-function layout() {
+function layout(measure = true) {
   const width = document.body.clientWidth;
   // 按像素判定：em 会随字号漂移，16px 时曾把 482 宽误判成窄档，价格列被压掉。
   document.body.classList.toggle('tight', width < 420);
@@ -341,7 +345,7 @@ function layout() {
   document.body.classList.toggle('small', width < 300);
   document.body.classList.toggle('narrow', width < 240);
   syncHeader();
-  reportHeight();
+  if (measure) reportHeight();
 }
 // 分组头用 position:sticky 自己吸顶，标题栏固定显示「选择模型」。
 // 原「克隆分组头去替换标题」隐藏了原分组头，Servo 下折叠箭头会整块消失。
@@ -465,7 +469,9 @@ window.renderPicker = function(revision, providers, reset) {
     add(list,'div','', '未找到匹配的模型').id = 'empty';
     version = revision;
   }
-  layout();
+  // 先恢复搜索和折叠状态，再让 filter 一次性上报本次展开的最终高度。
+  if (reset) reportedH = 0;
+  layout(false);
   filter(reset || !!providers);
   if (reset) {
     input.focus();
@@ -763,6 +769,5 @@ document.addEventListener('click', e => {
 window.connectPicker = transport => new QWebChannel(transport, channel => {
   api = channel.objects.picker;
   api.ready();
-  reportHeight();
 });
 """

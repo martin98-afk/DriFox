@@ -1976,6 +1976,10 @@ class CustomTitleBar(TitleBarBase):
         if not self._is_mac:
             self._sidebar_btn.setParent(row)
             layout.addWidget(self._sidebar_btn, 0, Qt.AlignVCenter)
+            # 折叠态居中的右伸缩位：只给按钮 item 加 stretch 争不过左侧
+            # Expanding spacer（实测剩余空白仍全被它吃掉，按钮贴右缘），
+            # 必须在行尾再放一个对称位，收起时两侧等分空白。
+            layout.addStretch(0)
         self._brand_row = row
         self._apply_brand_style()
         return row
@@ -2016,17 +2020,20 @@ class CustomTitleBar(TitleBarBase):
         self._brand_logo.setVisible(not compact)
         self._brand_title.setVisible(not compact)
         layout = row.layout()
-        # 折叠态把拉伸权交给折叠钮 item，配合 AlignHCenter 才能在 46px 里居中
-        # （只隐藏 logo/字标时剩余空白仍被 spacer 吃掉，按钮会贴右缘）。
+        # 折叠态靠左右两个对称伸缩位把按钮夹在行中线上。按钮自身的
+        # stretch + AlignCenter 无效：左侧 Expanding spacer 仍吃满剩余空白，
+        # 按钮被顶到行尾（实测折叠宽 42 时中心比页签轴偏右 6px）。
+        # 展开态左侧伸缩位吃空白、右伸缩位归零，按钮保持行尾。
         layout.setStretch(0, 0)
         layout.setStretch(1, 0)
-        layout.setStretch(2, 0 if compact else 1)
-        layout.setStretch(3, 1 if compact else 0)
+        layout.setStretch(2, 1)
+        layout.setStretch(3, 0)
+        layout.setStretch(4, 1 if compact else 0)
         margins = (0, 0, 0, 0) if compact else (10, 0, 6, 0)
         layout.setContentsMargins(*margins)
         layout.setSpacing(0 if compact else 8)
         self._sidebar_btn.setFixedWidth(30)
-        layout.setAlignment(self._sidebar_btn, Qt.AlignCenter if compact else Qt.AlignVCenter)
+        layout.setAlignment(self._sidebar_btn, Qt.AlignVCenter)
         layout.activate()
 
     def _set_tab_tail_spacer(self, on: bool) -> None:

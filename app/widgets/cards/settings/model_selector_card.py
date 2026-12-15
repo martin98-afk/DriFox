@@ -165,6 +165,9 @@ class _PickerBridge(QObject):
     def ready(self):
         if self is self.card._bridge:
             self.card._ready = True
+            if not self.card.isVisible():
+                # 仅悬停预热或加载途中已收起，显示时由 ServoView 自动恢复。
+                self.card._view.setFramesPaused(True)
             self.card._push(reset=True)
             self.card._flush_params()
 
@@ -268,25 +271,27 @@ class ModelSelectorCardContent(QWidget):
         self._view.runJavaScript(f"window.renderPicker({self._revision},{payload},{json.dumps(reset)})")
         self._sent = self._revision
 
+    def prepare_view(self):
+        """悬停时可提前启动本地页面，模型数据仍在显示时下发。"""
+        if self._view is not None:
+            return
+        view = self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
+        self._layout.addWidget(view)
+        view.resize(self.size())
+        channel = QWebChannel(view)
+        self._bridge = _PickerBridge(self, channel)
+        channel.registerObject("picker", self._bridge)
+        self._transport = LocalDocumentTransport(view, channel, "connectPicker")
+        view.setHtml(model_selector.document())
+        self._transport.bind_document(view.url())
+        if not self.isVisible():
+            self._idle.start(300000)
+
     def showEvent(self, event):
         super().showEvent(event)
         self._idle.stop()
-        if self._view is None:
-            # 视口必须先定格再排版：Servo 首帧按控件默认 100×30 排版时，
-            # 网页会命中 @media(max-height:150px)，header/footer 被压矮，
-            # 上报高度比真实值少 22px，之后 reflow 又要改一次。
-            host = self.parentWidget()
-            if host is not None and host.width() > 2 and host.height() > 2:
-                self.resize(host.width() - 2, max(host.height() - 2, 160))
-            view = self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
-            self._layout.addWidget(view)
-            view.resize(self.size())
-            channel = QWebChannel(view)
-            self._bridge = _PickerBridge(self, channel)
-            channel.registerObject("picker", self._bridge)
-            self._transport = LocalDocumentTransport(view, channel, "connectPicker")
-            view.setHtml(model_selector.document())
-            self._transport.bind_document(view.url())
+        self._web_height = 0
+        self.prepare_view()
         self._view.setFocus()
         self._push(reset=True)
 
@@ -295,11 +300,6 @@ class ModelSelectorCardContent(QWidget):
         # 保活 5 分钟：Servo 进程冷启动到出首帧约 250ms，30s 就回收会让
         # 用户每次点开模型选择都重走一遍「点了没内容」。空闲期仍会按时释放。
         self._idle.start(300000)
-
-    def reflow(self):
-        """让网页按当前视口重算一次布局（浮层显示后补报高度用）。"""
-        if self._ready and self._view is not None:
-            self._view.runJavaScript("layout()")
 
     def _release(self):
         if self._view is not None and not self.isVisible():
@@ -329,7 +329,7 @@ class ModelSelectorCardContent(QWidget):
         避免布局中途量到 0 或整页高度把浮层顶出屏幕。
         """
         value = max(120, min(int(value), 720))
-        if value == self._web_height:
+        if not self.isVisible() or value == self._web_height:
             return
         self._web_height = value
         self.heightChanged.emit(value)
@@ -403,6 +403,10 @@ class ModelSelectorPopup(QWidget):
         self._surface_layout.setContentsMargins(1, 1, 1, 1)
         self.content = None
         self._pending_height = 0
+        # 页面失联时也要能展开，露出 Servo 的错误提示。
+        self._open_timer = QTimer(self)
+        self._open_timer.setSingleShot(True)
+        self._open_timer.timeout.connect(self._start_reveal)
         self._height_timer = QTimer(self)
         self._height_timer.setSingleShot(True)
         self._height_timer.timeout.connect(self._apply_height)
@@ -425,6 +429,8 @@ class ModelSelectorPopup(QWidget):
         self.content = content
         content.heightChanged.connect(self.set_content_height)
         self._surface_layout.addWidget(content)
+        if self._anchor is not None:
+            self._anchor.installEventFilter(self)
 
     def refresh_style(self):
         from app.utils.design_tokens import Colors
@@ -438,16 +444,16 @@ class ModelSelectorPopup(QWidget):
             self.content.refresh_style()
 
     def set_content_height(self, height):
-        """网页上报高度 → 去抖 60ms 后再应用。
-
-        首帧测量会经历 120 → 387 → 369 这类过渡值，逐个应用会让浮层
-        抽动两次；只取稳定后的那次。
-        """
+        """展开前直接采用列表实测高度，展开后的搜索、折叠和翻页仍去抖 60ms。"""
         height = max(self.MIN_HEIGHT, min(int(height), self.MAX_HEIGHT))
         self._pending_height = height
+        if self._open_timer.isActive():
+            # 此时浮层仍是 1px，直接定好最终视口，避免展开后再跑一次高度动画。
+            self._content_height = height
+            self._sync_geometry()
+            self._start_reveal()
+            return
         if not self.isVisible():
-            # 未显示时不存在「首帧多次测量」，直接落值：show_at 一次就位，
-            # 二级页切换也不会先按旧高度展开再跳一下。
             self._content_height = height
             return
         self._height_timer.start(60)
@@ -477,10 +483,18 @@ class ModelSelectorPopup(QWidget):
             self._reveal.stop()
             self._reveal_progress = 0.0
             self._apply_reveal()
+            if self.content is not None:
+                self._open_timer.start(500)
             self.show()
         self.raise_()
         self.activateWindow()
-        self._animate_reveal(1.0)
+        if not self._open_timer.isActive():
+            self._start_reveal()
+
+    def _start_reveal(self):
+        self._open_timer.stop()
+        if self.isVisible() and not self._dismissing:
+            self._animate_reveal(1.0)
 
     def _sync_geometry(self):
         point = QPoint(0, 0)
@@ -502,15 +516,8 @@ class ModelSelectorPopup(QWidget):
         self.setFixedWidth(width)
         self._geo_x = x
         self._geo_bottom = y + height
-        # 内容高度会随网页排版结果变化（首次打开要等 Servo 进程起完才有真值，
-        # 换宽窄档也会变）。直接赋值会让顶边一帧跳 80~90px；这里给它一条短
-        # 过渡，卡片是「长高」而不是「闪一下」。
-        if (
-            self._full_height <= 0
-            or not self.isVisible()
-            or self._dismissing
-            or self._reveal_progress <= 0.01
-        ):
+        # 仅对已展开后的内容变化做过渡，首次测量时直接定高。
+        if self._full_height <= 0 or not self.isVisible() or self._dismissing or self._reveal_progress <= 0.01:
             self._full_anim.stop()
             self._full_height = height
         elif abs(height - self._full_height) >= 2:
@@ -588,21 +595,24 @@ class ModelSelectorPopup(QWidget):
         """反向展开再关闭：点外部、Esc、切走 app 都走这里。"""
         if self._dismissing or not self.isVisible():
             return
+        self._open_timer.stop()
         self._full_anim.stop()
         self._dismissing = True
         self._animate_reveal(0.0)
 
     def showEvent(self, event):
         super().showEvent(event)
-        # 视口尺寸在显示后才确定：补一次网页重排，高度才能按内容校准
-        if self.content is not None:
-            QTimer.singleShot(0, self.content.reflow)
         # Tool 窗口没有 popup grab：点外部关闭、切到别的 app 关闭都在 app 级过滤器里补。
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
 
     def hideEvent(self, event):
+        self._open_timer.stop()
+        self._height_timer.stop()
+        self._reveal.stop()
+        self._full_anim.stop()
+        self._pending_full = False
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -610,6 +620,12 @@ class ModelSelectorPopup(QWidget):
 
     def eventFilter(self, watched, event):
         kind = event.type()
+        if not self.isVisible():
+            if kind == QEvent.Enter and watched is self._anchor and self.content._view is None:
+                self._sync_geometry()
+                self._surface_layout.activate()
+                self.content.prepare_view()
+            return super().eventFilter(watched, event)
         if kind == QEvent.MouseButtonPress:
             if not self.frameGeometry().contains(event.globalPos()):
                 self.dismiss()
