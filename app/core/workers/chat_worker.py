@@ -136,7 +136,7 @@ def _make_stream_idle_timeout(idle_limit: float) -> BaseException:
 
     return httpx.ReadTimeout(f"流式响应空闲超过 {idle_limit:.0f}s，连接视为失效")
 
-from app.core.context.budget import check_request_budget, resolve_context_budget
+from app.core.context.budget import ContextBudgetError, check_request_budget, resolve_context_budget
 from app.core.conversation.config import HookPolicy, PermissionCache
 from app.core.conversation.message_content import append_text_block, consolidate_messages
 
@@ -174,6 +174,18 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     r"(?P<actual>[\d,]+)\s*tokens?\s*(?:>|exceed(?:s|ed)?|over)\s*(?P<limit>[\d,]+)",
     re.IGNORECASE,
 )
+
+
+_CONTEXT_LIMIT_RE = re.compile(
+    r"(?:maximum context (?:length|window|size)|max_model_len|context window)"
+    r"(?:\s+is|\s+of)?[\s:=]*(?P<limit>\d[\d,]*)\b",
+    re.IGNORECASE,
+)
+
+
+def _provider_limit(error: str) -> int:
+    match = _CONTEXT_OVERFLOW_RE.search(error) or _CONTEXT_LIMIT_RE.search(error)
+    return int(match["limit"].replace(",", "")) if match else 0
 
 
 def _is_context_overflow_error(error_text: str) -> bool:
@@ -1718,8 +1730,8 @@ class OpenAIChatWorker(QThread):
         """异常 → 健康状态；None = 跳过回写（瞬态/与服务商无关/本地故障）。"""
         try:
             _OE = _get_openai_errors()
-            if isinstance(error, StreamInterruptedError):
-                return None  # 流已建立：鉴权/路由都过了，不改状态
+            if isinstance(error, (StreamInterruptedError, ContextBudgetError)):
+                return None  # 流中断或本地预算不足，不影响鉴权状态
             if isinstance(error, _PLUGIN_CODE_ERRORS):
                 return None  # 插件代码故障，与服务商无关
             code = getattr(error, "status_code", None)
@@ -3967,49 +3979,26 @@ class OpenAIChatWorker(QThread):
 
         return final_messages, modified
 
-    def _trim_messages_for_context(self, messages: List[Dict], error_text: str) -> bool:
-        """在 provider 明确拒绝上下文过长时，保留系统提示和最新消息重试一次。"""
-        match = _CONTEXT_OVERFLOW_RE.search(str(error_text or ""))
-        try:
-            provider_limit = int(match.group("limit").replace(",", "")) if match else 0
-        except (AttributeError, TypeError, ValueError):
-            provider_limit = 0
-        if provider_limit <= 0:
-            return False
-        model = str(self.llm_config.get("模型名称") or self.llm_config.get("model") or "gpt-4")
-        target = max(500, int(provider_limit * 0.92))
-        if count_messages_tokens(messages, model=model, tools=self.tools) <= target:
-            return False
-
-        prefix = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
-        used = count_messages_tokens(prefix, model=model) if prefix else 0
-        kept = []
-        for message in reversed(messages):
-            if not isinstance(message, dict) or message.get("role") == "system":
-                continue
-            cost = count_messages_tokens([message], model=model)
-            if kept and used + cost > target:
-                break
-            kept.append(message)
-            used += cost
-        trimmed, _ = self._fix_tool_result_order(prefix + list(reversed(kept)))
-        if len(trimmed) >= len(messages):
-            removable = next(
-                (index for index, message in enumerate(messages) if message.get("role") != "system"),
-                None,
-            )
-            if removable is None or removable == len(messages) - 1:
-                return False
-            trimmed, _ = self._fix_tool_result_order(messages[:removable] + messages[removable + 1 :])
-        messages[:] = trimmed
-        fresh = self._serialize_for_api(trimmed).messages
-        self._set_api_messages_cache(fresh)
-        self._api_messages_built = True
-        logger.warning(
-            f"[Context] provider 拒绝 {provider_limit} tokens 上限，发送上下文已收缩为 "
-            f"{len(trimmed)} 条消息后重试"
-        )
-        return True
+    def _trim_messages_for_context(self, messages: List[Dict], error_text: str) -> list[dict] | None:
+        """内置策略只按完整用户轮次退让，绝不删除当前任务或切进工具组。"""
+        limit = _provider_limit(error_text)
+        if not limit:
+            return None
+        config = {**self.llm_config, "声明_上下文长度": limit}
+        target = min(resolve_context_budget(config), int(limit * 0.92))
+        model = str(config.get("模型名称") or config.get("model") or "gpt-4")
+        starts = [
+            i for i, m in enumerate(messages)
+            if m.get("role") == "user" and not m.get("_hook_event") and not m.get("_compaction_summary")
+        ]
+        for start in starts:
+            while start and messages[start - 1].get("_hook_event"):
+                start -= 1
+            fixed = [m for m in messages[:start] if m.get("role") in ("system", "developer")]
+            candidate = fixed + messages[start:]
+            if len(candidate) < len(messages) and count_messages_tokens(candidate, model=model, tools=self.tools) <= target:
+                return candidate
+        return None
 
     def _try_recover_tool_arguments(self, messages: List[Dict]) -> Optional[List[Dict]]:
         """
@@ -4320,7 +4309,16 @@ class OpenAIChatWorker(QThread):
         # 在工具、动态 hook 和本轮输入全部就绪后，投影本次请求的副本。保留会话原文及追加缓存。
         from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 
-        if ContextPolicyRegistry.get_instance().projects_requests():
+        ctx = None
+
+        def install(checkpoint):
+            if not self._is_cancelled:
+                self.context_checkpoint.emit(checkpoint)
+                self._emit_compaction_status(checkpoint.get("state", {}))
+
+        source_messages = messages
+        project_request = ContextPolicyRegistry.get_instance().projects_requests()
+        if project_request:
             from app.core.context.request import RequestContext, collect_summary
 
             ctx = self.__dict__.get("_request_context")
@@ -4336,11 +4334,6 @@ class OpenAIChatWorker(QThread):
                     lambda: self._is_cancelled,
                     auth_headers=self._build_auth_headers(),
                 )
-
-            def install(checkpoint):
-                if not self._is_cancelled:
-                    self.context_checkpoint.emit(checkpoint)
-                    self._emit_compaction_status(checkpoint.get("state", {}))
 
             projected = ctx.project(messages, self.llm_config, self.tools, summarize, install)
             if self._is_cancelled:
@@ -4377,7 +4370,9 @@ class OpenAIChatWorker(QThread):
                 self._api_messages_built = True
             api_messages = self._materialize_for_send(fresh)
         model = str(self.llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
-        check_request_budget(api_messages if api_messages is not None else messages, self.tools, self.llm_config)
+        check_request_budget(
+            api_messages if api_messages is not None else messages, self.tools, self.llm_config, strict=project_request
+        )
         # 认证头（bce / 服务商伪装头）：由 worker 统一算出后交给 transport/原生通道
         auth_headers = self._build_auth_headers()
 
@@ -4476,10 +4471,32 @@ class OpenAIChatWorker(QThread):
                     error_str = str(e)
                     if not context_overflow_retried and _is_context_overflow_error(error_str):
                         try:
-                            if self._trim_messages_for_context(messages, error_str):
+                            limit = _provider_limit(error_str)
+                            retry_config = self.llm_config
+                            if ctx is not None and limit:
+                                # 使用完整历史与较小的窗口重新投影，不把短副本写入追加缓存。
+                                from app.core.modelmeta.model_capabilities import resolve_context_limit
+
+                                ctx.provider_limit = min(limit, resolve_context_limit(self.llm_config))
+                                retry_config = {**self.llm_config, "声明_上下文长度": ctx.provider_limit}
+                                retry = ctx.project(source_messages, retry_config, self.tools, lambda _: "", install)
+                            elif not project_request:
+                                retry = self._trim_messages_for_context(messages, error_str)
+                                retry_config = {**self.llm_config, "声明_上下文长度": limit}
+                            else:
+                                retry = None
+                            if retry and retry != messages:
+                                fresh = None if _is_responses_transport else self._serialize_for_api(retry).messages
+                                payload = self._materialize_for_send(fresh) if fresh is not None else None
+                                check_request_budget(
+                                    payload if payload is not None else retry, self.tools, retry_config, strict=True
+                                )
+                                messages, api_messages = retry, payload
+                                use_cache = False
                                 context_overflow_retried = True
-                                api_messages = self._materialize_for_send(self._api_messages_cache)
                                 continue
+                        except ContextBudgetError:
+                            raise
                         except Exception as trim_error:
                             logger.warning(f"[Context] provider 超限后的自动收缩失败: {trim_error}")
                     # 检测 tool call result 错误码 2013
@@ -5765,7 +5782,7 @@ class OpenAIChatWorker(QThread):
             return
 
         # 🛡️ 流式截断/过滤/空响应：已带完整中文提示，直接透传
-        if isinstance(error, StreamInterruptedError):
+        if isinstance(error, (StreamInterruptedError, ContextBudgetError)):
             self._emit_with_callback("error_occurred", self.error_occurred, str(error))
             return
 
@@ -5814,7 +5831,7 @@ class OpenAIChatWorker(QThread):
                 self._emit_with_callback(
                     "error_occurred",
                     self.error_occurred,
-                    f"[上下文超限] 当前对话累计内容超过 provider 的上下文上限，已尝试自动收缩后重试。"
+                    f"[上下文超限] 服务商拒绝了超长请求，请减少附件、工具或输出预留。"
                     f"详情: {error_msg[:300]}",
                 )
             # 服务端不认请求里的字段（Google protobuf：Unknown name "x": Cannot find field）。

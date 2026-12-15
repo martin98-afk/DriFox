@@ -32,7 +32,7 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt5.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter, QPen
+from PyQt5.QtGui import QColor, QCursor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QGridLayout,
@@ -104,6 +104,17 @@ def _qcolor(css: str, fallback: str) -> QColor:
             return QColor(255, 255, 255, 200)  # 浅灰半透明，保证不黑叠黑
         return fb
     return c
+
+def _tint_pixmap(pm: QPixmap, color) -> QPixmap:
+    """把图标像素整体染成 color（保留 alpha）；用于侧栏激活页签/主操作图标。"""
+    img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+    painter = QPainter(img)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(img.rect(), QColor(color))
+    painter.end()
+    out = QPixmap.fromImage(img)
+    out.setDevicePixelRatio(pm.devicePixelRatio())
+    return out
 
 
 class _WindowControls(QWidget):
@@ -598,7 +609,9 @@ class SidebarPageButton(CustomTabButton):
         self._plugin_name = plugin_name
         self._fallback_icon = fallback_icon
         super().__init__(*args, **kwargs)
+        self.setFixedHeight(30)
         self.layout().setContentsMargins(6, 0, 6, 0)
+        self.layout().setSpacing(6)
         self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(16, 16)
         # 图标在自身 16px 槽内居中：rail 态按钮固定宽时布局若多出余量，
@@ -609,6 +622,18 @@ class SidebarPageButton(CustomTabButton):
         self.set_text(self._label.text())
         self.set_active(False)
         self.refresh_style()
+
+    def _apply_page_icon(self):
+        """激活页签图标染成 accent；非激活保持主题图标本色。"""
+        if self._icon_label is None:
+            return
+        page_icon = getattr(self, "page_icon", None)
+        if page_icon is None:
+            return
+        pm = page_icon.pixmap(16, 16)
+        if self._active:
+            pm = _tint_pixmap(pm, Colors.TEXT_ACCENT)
+        self._icon_label.setPixmap(pm)
 
     def refresh_style(self):
         super().refresh_style()
@@ -625,7 +650,7 @@ class SidebarPageButton(CustomTabButton):
                 theme = "light" if theme_manager.is_light_theme() else "dark"
                 icon = QIcon(str(paths.get(theme) or ""))
         self.page_icon = get_icon(self._fallback_icon) if icon.isNull() else icon
-        self._icon_label.setPixmap(self.page_icon.pixmap(16, 16))
+        self._apply_page_icon()
 
     def set_text(self, text):
         super().set_text(text)
@@ -640,6 +665,7 @@ class SidebarPageButton(CustomTabButton):
         # 侧栏页签非激活态只留图标：胶囊同文字一起隐藏，否则数字孤零零挂在图标旁
         if self._badge_label is not None and (self._badge_text or getattr(self, "_badge_dot", False)):
             self._badge_label.setVisible(active)
+        self._apply_page_icon()
 
 
 class _TabSegment(QWidget):
@@ -948,15 +974,32 @@ class _TabIndicator(QWidget):
         super().__init__(parent)
         # 鼠标穿透：胶囊是纯视觉层，点击必须落到下面的 tab 按钮
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._accent_tint = False
+        self._radius = self.RADIUS
+
+    def set_accent_tint(self, on: bool) -> None:
+        """侧栏页签模式：选中底改用主题 accent 色（与侧栏会话选中态同一语言）。"""
+        on = bool(on)
+        if on == self._accent_tint:
+            return
+        self._accent_tint = on
+        self.update()
+
+    def set_radius(self, radius: int) -> None:
+        radius = int(radius)
+        if radius == self._radius:
+            return
+        self._radius = radius
+        self.update()
 
     def paintEvent(self, e):  # pragma: no cover - 纯绘制
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setPen(Qt.NoPen)
-        c = _qcolor(Colors.TEXT_PRIMARY, "#ffffff")
+        c = _qcolor(Colors.TEXT_ACCENT, "#66c6ff") if self._accent_tint else _qcolor(Colors.TEXT_PRIMARY, "#ffffff")
         c.setAlphaF(self.ALPHA_ACTIVE)
         painter.setBrush(c)
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), self.RADIUS, self.RADIUS)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), self._radius, self._radius)
 
 
 class TabIndicatorController(QObject):
@@ -1294,13 +1337,14 @@ class CustomTitleBar(TitleBarBase):
         layout.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         if self.sidebar_pages:
             # 系统控件固定在右上角，左侧空白保留原生拖动与双击热区。
-            # macOS 的侧栏开关位于交通灯右侧，和 Codex 的垂直 rail 保持同一套
-            # 窗口层级。侧栏本身只承载导航图标，避免按钮在收起/展开时跳位。
+            # macOS：品牌并入顶行（交通灯右侧），折叠钮贴侧栏右缘；
+            # 侧栏折叠时标题栏宽度收缩，按钮自然落到交通灯右侧。
             layout.setContentsMargins(left_pad if self._is_mac else 0, 0, right_pad, 0)
             if self._is_mac:
-                layout.addWidget(self._sidebar_btn, 0, Qt.AlignVCenter)
+                layout.addWidget(self._ensure_titlebar_brand(), 0, Qt.AlignVCenter)
                 self.session_slot = None
                 layout.addStretch(1)
+                layout.addWidget(self._sidebar_btn, 0, Qt.AlignVCenter)
             else:
                 layout.addStretch(1)
             self._left_balance.hide()
@@ -1849,16 +1893,12 @@ class CustomTitleBar(TitleBarBase):
             self._indicator_ctl.move_to(target, animate=animate)
 
     def mount_sidebar_pages(self, panel):
-        brand_row = self._ensure_brand_row(panel)
         if self._is_mac:
-            controls_row = QWidget(panel)
-            controls_row.setObjectName("sidebarWindowControlsSpacer")
-            # 标题栏本身覆盖侧栏上沿，只为原生交通灯和折叠按钮保留一行。
-            controls_row.setFixedHeight(24)
-            panel.layout().insertWidget(0, controls_row)
-            panel.layout().insertWidget(1, brand_row)
-            panel.layout().insertWidget(2, self._tab_container)
+            # 品牌已并入标题栏首行：侧栏顶部只留出标题栏高度（TabPanel 布局
+            # top margin 预留），页签托盘直接落在首位。
+            panel.layout().insertWidget(0, self._tab_container)
         else:
+            brand_row = self._ensure_brand_row(panel)
             panel.layout().insertWidget(0, brand_row)
             panel.layout().insertWidget(1, self._tab_container)
         self._sidebar_btn.show()
@@ -1867,8 +1907,49 @@ class CustomTitleBar(TitleBarBase):
             # 宿主 #tabFrame 在 mount 之后才创建，延迟一拍再绑雾层左缘
             QTimer.singleShot(0, self._refresh_scrim_bounds)
 
+    def _ensure_titlebar_brand(self) -> QWidget:
+        """macOS：品牌（logo + DriFox 字标）并入标题栏首行，位于交通灯右侧。"""
+        box = getattr(self, "_titlebar_brand", None)
+        if box is not None:
+            return box
+        box = QWidget(self)
+        box.setObjectName("titlebarBrand")
+        box.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay = QHBoxLayout(box)
+        # 左边 10px：交通灯组（系统绘制）实际延伸到约 66px，直接贴边会挤在一起。
+        lay.setContentsMargins(10, 0, 0, 0)
+        lay.setSpacing(7)
+        logo_size = 20
+        self._brand_logo = QLabel(box)
+        self._brand_logo.setFixedSize(logo_size, logo_size)
+        self._brand_logo.setScaledContents(True)
+        src = logo_size * 3
+        self._brand_logo.setPixmap(QIcon(":/icons/drifox.ico").pixmap(src, src))
+        self._brand_logo.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._brand_logo, 0, Qt.AlignVCenter)
+        self._brand_title = QLabel("DriFox", box)
+        self._brand_title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._brand_title, 0, Qt.AlignVCenter)
+        self._titlebar_brand = box
+        self._brand_text_size = 16
+        self._apply_brand_style()
+        return box
+
+    def _titlebar_brand_min_width(self) -> int:
+        """顶行放得下品牌 + 折叠钮所需的最小标题栏宽度（含左右留白与间隙）。"""
+        brand = getattr(self, "_titlebar_brand", None)
+        if brand is None:
+            return 0
+        title = getattr(self, "_brand_title", None)
+        if title is not None:
+            title.ensurePolished()
+        brand_w = brand.sizeHint().width()
+        if brand_w <= 0 and title is not None:
+            brand_w = 10 + 20 + 7 + title.sizeHint().width()
+        return self.MAC_TRAFFIC_LIGHT_PAD + brand_w + 10 + self._sidebar_btn.width() + 8
+
     def _ensure_brand_row(self, panel) -> QWidget:
-        """侧栏首行显示品牌；macOS 的开关独立固定在原生交通灯旁。"""
+        """非 macOS 侧栏首行：品牌 + 折叠钮（macOS 品牌在标题栏）。"""
         row = getattr(self, "_brand_row", None)
         if row is not None:
             return row
@@ -1908,10 +1989,11 @@ class CustomTitleBar(TitleBarBase):
         title = getattr(self, "_brand_title", None)
         if title is None:
             return
+        size = getattr(self, "_brand_text_size", self.BRAND_TEXT_SIZE)
         title.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; background: transparent;"
             f" font-family: '{self._brand_font_family()}';"
-            f" font-size: {self.BRAND_TEXT_SIZE}px; font-weight: bold;"
+            f" font-size: {size}px; font-weight: bold;"
         )
 
     def _brand_font_family(self) -> str:
@@ -1971,17 +2053,22 @@ class CustomTitleBar(TitleBarBase):
     def _fit_sidebar_pages(self):
         """先给当前页留空间，其余按注册顺序排列。窄条仍可从菜单进入所有页。"""
         width = self._tab_container.width() - 6
-        if self._is_mac and hasattr(self, "_brand_row"):
-            # 品牌行保持固定高度，避免拖动侧栏时品牌和导航纵向跳动。
-            # 收起到 rail 时隐藏整行，顶部折叠按钮仍留在原生交通灯旁。
-            self._brand_row.setFixedHeight(self.BRAND_ROW_HEIGHT)
-            self._brand_row.setVisible(width >= 90)
         active = self._tabs.get(self._active_id)
         if active is None:
             return
         # 用固定最小宽而不是按钮当前宽：「更多」在展开态会撑满行尾，
         # 拿它当前宽度做阈值会让侧栏一折叠就判成紧凑态、反复自激。
         compact = width < (90 if self._is_mac else 74)
+        if self._is_mac:
+            # 标题栏首行品牌：侧栏宽度放不下「品牌 + 折叠钮」时整块隐藏，
+            # 只保留交通灯与折叠钮（阈值按实际 sizeHint 算，字号缩放后也成立）。
+            brand = getattr(self, "_titlebar_brand", None)
+            if brand is not None:
+                brand.setVisible((not compact) and self.width() >= self._titlebar_brand_min_width())
+        elif hasattr(self, "_brand_row"):
+            # 非 mac 品牌行保持固定高度，避免拖动侧栏时品牌和导航纵向跳动。
+            self._brand_row.setFixedHeight(self.BRAND_ROW_HEIGHT)
+            self._brand_row.setVisible(width >= 90)
         active._label.setVisible(not compact)
         if active._close_btn is not None:
             active._close_btn.setVisible(not compact)
@@ -2000,7 +2087,9 @@ class CustomTitleBar(TitleBarBase):
             # 的间隙略大于组内间隙（左右留白由 _TabSegment 自绘内缩 4px）。
             layout.setContentsMargins(0, 5, 0, 7)
             self._tab_container.set_plate("rail", animate=True)
-            indicator.ALPHA_ACTIVE = 0.20
+            indicator.set_accent_tint(True)
+            indicator.set_radius(8)
+            indicator.ALPHA_ACTIVE = 0.14
             # 容器 minimumSizeHint 由一排固定宽按钮撑出（> rail 宽），必须先
             # 放开最小宽，layout 才能把容器压到 rail 内容宽，否则整排页签
             # 绘制溢出到右侧内容区上。
@@ -2029,8 +2118,10 @@ class CustomTitleBar(TitleBarBase):
             layout.setDirection(QHBoxLayout.LeftToRight)
             layout.setContentsMargins(3, 3, 3, 3)
             layout.setAlignment(Qt.Alignment())
-        self._tab_container.set_plate("bar", animate=True)
-        indicator.ALPHA_ACTIVE = _TabIndicator.ALPHA_ACTIVE
+        self._tab_container.set_plate("off", animate=True)
+        indicator.set_accent_tint(True)
+        indicator.set_radius(8)
+        indicator.ALPHA_ACTIVE = 0.12
         self._tab_container.setFixedHeight(self.HEIGHT)
         # 页签靠左、更多靠右：spacer 插在「更多」之前吃满中间空白
         self._set_tab_tail_spacer(True)

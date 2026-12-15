@@ -55,8 +55,14 @@ def resolve_context_budget(llm_config: Optional[Dict[str, Any]] = None) -> int:
     return max(MIN_CONTEXT_BUDGET, context_limit - reserved)
 
 
-def check_request_budget(messages: List[Dict], tools: Optional[List[Dict]], config: Dict) -> None:
-    """每次请求按完整输入估算。只写本地诊断，估算误差不应中断发送或改写前缀。"""
+class ContextBudgetError(RuntimeError):
+    """无法同时容纳必要指令和请求时停止发送。"""
+
+
+def check_request_budget(
+    messages: List[Dict], tools: Optional[List[Dict]], config: Dict, *, strict: bool = False
+) -> None:
+    """投影策略在序列化后复核实际发送内容，内置策略仍只记录诊断。"""
     try:
         model = str(config.get("模型名称") or config.get("model") or "gpt-4")
         used = count_messages_tokens(messages, model=model, tools=tools)
@@ -64,8 +70,16 @@ def check_request_budget(messages: List[Dict], tools: Optional[List[Dict]], conf
         if any(config.get(k) for k in ("最大输出", "最大新Token", "max_tokens", "max_output_tokens")):
             budget = min(budget, max(0, resolve_context_limit(config) - resolve_max_output_tokens(config)))
         if used > budget:
+            if strict:
+                raise ContextBudgetError(
+                    f"[上下文超限] 最终输入约 {used} Token，可用 {budget}。请减少附件、工具或输出预留。"
+                )
             logger.warning(f"[Context] 本次请求估算输入 {used} tokens，超过预留输出后的预算 {budget}（{model}）")
+    except ContextBudgetError:
+        raise
     except Exception as exc:
+        if strict:
+            raise ContextBudgetError("[上下文] 无法核对请求用量，已停止发送。") from exc
         logger.debug(f"[Context] 发送前预算估算失败: {exc}")
 
 

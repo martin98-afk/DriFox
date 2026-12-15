@@ -38,6 +38,15 @@ CACHE_INVALIDATE = "invalidate"  # 破坏前缀，cache 失效
 TIER_FAILURE_LIMIT = 2
 
 
+def user_text(message: dict, content: str) -> str:
+    """与 Chat 序列化共享的附加上下文拼接规则，保持参数插入顺序。"""
+    params = message.get("params")
+    if message.get("role") != "user" or not isinstance(params, dict) or not params:
+        return content
+    parts = [str(v[1]) for v in params.values() if isinstance(v, (tuple, list)) and len(v) > 1]
+    return "\n\n".join(p for p in (*parts, content) if p)
+
+
 def needs_tool_projection(message: Dict[str, Any]) -> bool:
     """新结果在 ingest 定稿，旧会话的未标记结果仍可投影。"""
     return message.get("role") == "tool" and not message.get("_context_ingested")
@@ -86,6 +95,8 @@ class SummaryRequest:
 
     messages: list[dict[str, Any]]
     max_tokens: int
+    # 分段按时间排序，由 worker 依次执行，所有段成功后才安装摘要。
+    remaining: tuple[SummaryRequest, ...] = ()
 
 
 @dataclass(frozen=True)

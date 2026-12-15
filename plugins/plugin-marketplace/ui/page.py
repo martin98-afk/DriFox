@@ -65,6 +65,9 @@ class MarketplacePage(WebUIPage):
         self._ctl.set_view(kwargs)
         return {"ok": True}
 
+    def rpc_more(self) -> dict:
+        return self._ctl.load_more()
+
     def rpc_refresh(self, force: bool = True) -> dict:
         self._ctl.refresh(force=bool(force))
         return {"ok": True}

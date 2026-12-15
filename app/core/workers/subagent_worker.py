@@ -1540,7 +1540,7 @@ class SubAgentExecutor(QThread):
         if api_messages is None:
             raise RuntimeError("上下文投影未生成子代理 API 消息")
         materialized = self._materialize_for_send(api_messages)
-        check_request_budget(materialized, tools, config)
+        check_request_budget(materialized, tools, config, strict=project_request)
 
         def create_and_consume():
             """建流 + 消费流一体：SSE 读超时/断流发生在迭代期，只包住建流等于没重试。"""

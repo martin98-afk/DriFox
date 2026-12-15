@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.infra.token_estimator import count_messages_tokens, per_message_tokens
-from app.plugins.contracts.context_policy import SummaryRequest
+from app.plugins.contracts.context_policy import SummaryRequest, user_text
 
 def _msg_fingerprint(msg: Any) -> Tuple:
     """单条消息的轻量内容指纹：仅覆盖 token 计算消费的字段。
@@ -53,6 +53,7 @@ def _msg_fingerprint(msg: Any) -> Tuple:
     return (
         msg.get("role", ""),
         c_sig,
+        user_text(msg, "") if msg.get("params") else None,
         msg.get("reasoning_content"),
         tc_sig,
         msg.get("tool_call_id"),

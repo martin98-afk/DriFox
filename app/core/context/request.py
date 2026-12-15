@@ -7,6 +7,7 @@ from typing import Any
 
 from loguru import logger
 
+from app.core.context.budget import ContextBudgetError, resolve_context_budget
 from app.core.context.pipeline import ContextPipeline
 from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
 from app.plugins.contracts.context_policy import SummaryRequest
@@ -59,6 +60,7 @@ class RequestContext:
         self.estimated_tokens = 0
         self._model = ""
         self._tools_tokens = 0
+        self.provider_limit = 0
 
     def project(
         self,
@@ -69,6 +71,8 @@ class RequestContext:
         on_checkpoint: Callable[[dict], None] | None = None,
     ) -> list[dict]:
         """按完整请求做只读投影。需要模型摘要时先离开纯投影，再把结果交还同一插件处理。"""
+        if self.provider_limit:
+            config = {**config, "声明_上下文长度": self.provider_limit}
         model = str(config.get("模型名称") or config.get("model") or "gpt-4")
         tools_tokens = count_tools_tokens(tools, model) if tools else 0
         reported = None
@@ -99,20 +103,36 @@ class RequestContext:
                 summary_text=summary,
             )
 
+        overhead = tools_tokens + (count_messages_tokens([first], model=model) if system else 0)
+        if overhead >= resolve_context_budget(config):
+            raise ContextBudgetError("[上下文超限] 系统指令与工具定义已占满输入预算，请减少工具或输出预留。")
         view = project()
-        if view.summary_request is not None:
+        if view.used_tokens <= view.budget and view.summary_request is not None:
             try:
-                summary = summarize(view.summary_request)
+                first_request = view.summary_request
+                parts = []
+                for request in (first_request, *first_request.remaining):
+                    part = summarize(request).strip()
+                    if not part:
+                        parts.clear()
+                        break
+                    parts.append(part)
+                summary = "\n".join(parts)
             except Exception as exc:
                 logger.warning(f"[Context] 摘要调用失败，使用本地投影 ({type(exc).__name__})")
             else:
                 if summary:
                     view = project(summary)
+        if view.used_tokens > view.budget:
+            raise ContextBudgetError(
+                f"[上下文超限] 保留当前请求和必要工具后仍需 {view.used_tokens} Token，"
+                f"可用 {view.budget}。请缩短输入、减少附件或调整模型窗口和输出预留。"
+            )
         if view.compaction_cache != self.cache:
             self.cache = view.compaction_cache
             if on_checkpoint is not None:
                 on_checkpoint(self.cache)
-        self.estimated_tokens = view.used_tokens + tools_tokens + (count_messages_tokens([first]) if system else 0)
+        self.estimated_tokens = view.used_tokens + overhead
         if view.messages == history:
             return messages
         return [first, *view.messages] if system else view.messages

@@ -68,6 +68,24 @@
         "description": "每 4 个 UTF-8 字节约计 1 Token，历史记录另留 20% 序列化余量。长结果仍优先落盘。"
       },
       {
+        "key": "codex_recent_tokens",
+        "label": "Codex 保留近期完整回合（Token）",
+        "type": "number",
+        "default": "24000",
+        "min": 0,
+        "max": 1000000,
+        "description": "在压缩目标内从近到远保留完整回合，给摘要和当前任务留出空间。0 表示只保护当前回合。"
+      },
+      {
+        "key": "codex_summary_parts",
+        "label": "Codex 单次压缩最多摘要请求数",
+        "type": "number",
+        "default": "3",
+        "min": 1,
+        "max": 8,
+        "description": "历史超出单次摘要输入容量时按顺序分段。每段独立计费，超过上限的部分按段摘录。"
+      },
+      {
         "key": "codex_user_tokens",
         "label": "Codex 保留的历史用户原文（Token）",
         "type": "number",
@@ -90,7 +108,7 @@
         "label": "Codex 使用当前模型生成摘要",
         "type": "bool",
         "default": true,
-        "description": "达到压缩线时会增加一次不带工具的模型请求，按服务商计费。关闭或调用失败时使用本地摘录。"
+        "description": "通常增加一次不带工具的模型请求，过长时按分段上限计费。关闭或调用失败时使用本地摘录。"
       },
       {
         "key": "tool_result_max_len",

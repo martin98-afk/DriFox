@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
-from PyQt5.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen
+from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap, QPen
 from PyQt5.QtGui import (
     QColor as _QColor,
 )
@@ -132,6 +132,22 @@ def _parse_rgba(rgba_str: str) -> _QColor:
 
 # 主题前景色同时用于页签和侧栏行的低透明度底色。
 _ROW_TINT = _parse_rgba(Colors.TEXT_PRIMARY)
+# 选中态统一用主题 accent：行底淡色 + 左侧 2px 指示条。
+_ACCENT_TINT = _parse_rgba(Colors.TEXT_ACCENT)
+
+
+def _tint_pixmap(pm: QPixmap, color) -> QPixmap:
+    """把图标像素整体染成 color（保留 alpha）；用于「新建对话」强调图标。"""
+    from PyQt5.QtGui import QImage
+
+    img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+    painter = QPainter(img)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(img.rect(), QColor(color))
+    painter.end()
+    out = QPixmap.fromImage(img)
+    out.setDevicePixelRatio(pm.devicePixelRatio())
+    return out
 
 # ── 对话页面板显示模式 ──
 PANEL_MODE_LIST = "list"  # 列表模式（默认）：已打开对话页 + 团队框平铺
@@ -184,8 +200,9 @@ def _invalidate_cached_colors():
 
     含项目头像缓存：其颜色现为主题感知，切主题必须整体作废重算。
     """
-    global _ROW_TINT
+    global _ROW_TINT, _ACCENT_TINT
     _ROW_TINT = _parse_rgba(Colors.TEXT_PRIMARY)
+    _ACCENT_TINT = _parse_rgba(Colors.TEXT_ACCENT)
     _PROJECT_ICON_CACHE.clear()
     try:
         from app.utils.project_meta import invalidate_color_cache
@@ -515,13 +532,22 @@ class _SidebarRow(QFrame):
         self._hovered = False
         self._tint_alpha = 0.0
         self._tint_anim = None
+        self._accent_style = False
+
+    def set_accent_style(self, on: bool):
+        """主操作行样式（新建对话）：accent 淡底 + 弱描边，与普通导航行区分。"""
+        on = bool(on)
+        if on == self._accent_style:
+            return
+        self._accent_style = on
+        self.update()
 
     def _set_tint_alpha(self, alpha):
         self._tint_alpha = alpha
         self.update()
 
     def _refresh_tint(self):
-        target = 0.14 if self._selected else 0.06 if self._hovered else 0.0
+        target = 0.12 if self._selected else 0.06 if self._hovered else 0.0
         if not self.isVisible():
             if self._tint_anim is not None:
                 self._tint_anim.stop()
@@ -548,14 +574,51 @@ class _SidebarRow(QFrame):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self._tint_alpha > 0:
+        painter = None
+        if self._accent_style:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing)
-            tint = QColor(_ROW_TINT)
+            fill = QColor(_ACCENT_TINT)
+            fill.setAlphaF(0.08)
+            stroke = QColor(_ACCENT_TINT)
+            stroke.setAlphaF(0.22)
+            painter.setBrush(fill)
+            painter.setPen(QPen(stroke, 1))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
+        if self._tint_alpha > 0:
+            if painter is None:
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.Antialiasing)
+            tint = QColor(_ACCENT_TINT if self._selected else _ROW_TINT)
             tint.setAlphaF(self._tint_alpha)
             painter.setBrush(tint)
             painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 7, 7)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
+            if self._selected and not getattr(self, "_compact", False):
+                bar = QColor(_ACCENT_TINT)
+                painter.setBrush(bar)
+                painter.drawRoundedRect(QRectF(2.0, (self.height() - 16) / 2.0, 2.0, 16.0), 1.0, 1.0)
+        if painter is not None:
+            painter.end()
+
+
+class _InsetHLine(QWidget):
+    """左右内缩的 1px 分隔线（随主题取 DIVIDER_COLOR）；paintEvent 实时读 token。"""
+
+    def __init__(self, parent=None, top: int = 0, bottom: int = 0, inset: int = 14):
+        super().__init__(parent)
+        self._top = int(top)
+        self._bottom = int(bottom)
+        self._inset = int(inset)
+        self.setFixedHeight(1 + self._top + self._bottom)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        c = _parse_rgba(Colors.DIVIDER_COLOR)
+        w = max(0, self.width() - self._inset * 2)
+        painter.fillRect(QRect(self._inset, self._top, w, 1), c)
+        painter.end()
 
 class _UpdateReadyRow(_SidebarRow):
     """侧栏底部「更新已就绪」行：icon + 版本号文案，点击立即安装已下载的更新。
@@ -994,6 +1057,7 @@ class TabItem(_SidebarRow):
         # 布局失效重算（全量标签项 × 3 个 QLabel）；比较值后再设，
         # 与 apply_font_size_to_widget 的短路写法一致。
         _tf = get_unified_font(size)
+        _tf.setWeight(QFont.DemiBold if self._selected else QFont.Normal)
         if self._title_label.font() != _tf:
             self._title_label.setFont(_tf)
         # 颜色随主题刷新（字体同一行写也能 setFont，但颜色走 stylesheet 更稳）
@@ -1001,7 +1065,8 @@ class TabItem(_SidebarRow):
         # 的 repolish 是多标签拖慢主题刷新的直接来源之一。
         set_style_sheet_if_changed(
             self._title_label,
-            f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(size)}",
+            f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(size)};"
+            f" font-weight: {600 if self._selected else 400};",
         )
         _sf = get_unified_font(10)
         if self._sub_label.font() != _sf:
@@ -1054,8 +1119,11 @@ class TabItem(_SidebarRow):
         self.update()
 
     def set_selected(self, selected: bool):
+        if self._selected == selected:
+            return
         self._selected = selected
         self._refresh_tint()
+        self._apply_title_style()
 
     def set_streaming(self, streaming: bool, error: bool = False):
         self._streaming = streaming
@@ -1521,8 +1589,13 @@ class TabItem(_SidebarRow):
         # 与插件行 30 的节奏接近；仍保持 40 会让 rail 底部会话列表
         # 两个头像之间空出接近一行的高度。
         if _IS_MAC and in_list:
-            # 给字号和头像状态环留够实际高度。
-            self.setFixedHeight(max(30, box + 4, self._title_label.fontMetrics().height() + 4))
+            if self._compact:
+                self.setFixedHeight(max(30, box + 4, self._title_label.fontMetrics().height() + 4))
+            elif self._team_mode:
+                self.setFixedHeight(max(32, box + 8, self._title_label.fontMetrics().height() + 8))
+            else:
+                # 展开列表：38px 行高，给图标状态环与双行文字留呼吸空间。
+                self.setFixedHeight(max(38, box + 8, self._title_label.fontMetrics().height() + 8))
             return
         if self._compact:
             self.setFixedHeight(max(32, box + 6))
@@ -2051,7 +2124,7 @@ class UIPluginRow(_SidebarRow):
         self._pin_action = None  # 菜单固定项 QAction（构建于 _build_context_menu，exec_ 返回值分发用）
         self._context_handlers = {}  # QAction → (动作, 参数)，菜单关闭后分发
         self._icon_label = QLabel(self)
-        self._icon_label.setFixedSize(scale_icon_size(16), scale_icon_size(16))
+        self._icon_label.setFixedSize(scale_icon_size(18), scale_icon_size(18))
         # tooltip 统一挂整行（见 _setup_ui / refresh_ui_plugins），图标不再单独挂：
         # 全局 setToolTip monkey-patch 会给图标装独立 filter，父行再挂就成双 tooltip。
         # 收起态行几何仍覆盖图标，行级 filter 照样出提示。
@@ -2070,9 +2143,9 @@ class UIPluginRow(_SidebarRow):
         self._compact_saved: Optional[dict] = None  # 紧凑态恢复现场
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
-        layout.setSpacing(8)
-        self.setMinimumHeight(26 if _IS_MAC else 30)
+        layout.setContentsMargins(6, 2 if _IS_MAC else 3, 6, 2 if _IS_MAC else 3)
+        layout.setSpacing(10)
+        self.setMinimumHeight(30)
         layout.addWidget(self._icon_label)
         layout.addWidget(self._title_label, 1)
         self.setCursor(Qt.PointingHandCursor)
@@ -2085,12 +2158,12 @@ class UIPluginRow(_SidebarRow):
         # 初始应用字体和颜色，避免在 refresh_style() 被调用前显示默认 Qt 字体
         from app.utils.utils import get_unified_font
 
-        self._title_label.setFont(get_unified_font(12))
-        self._title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}")
+        self._title_label.setFont(get_unified_font(13))
+        self._title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(13)}")
         self._icon_label.setStyleSheet("background: transparent;")
 
     def set_icon(self, icon: Optional[QIcon]):
-        size = scale_icon_size(16)
+        size = scale_icon_size(18)
         self._icon_label.setFixedSize(size, size)
         if icon is not None:
             self._icon_label.setPixmap(icon.pixmap(size, size))
@@ -2131,7 +2204,7 @@ class UIPluginRow(_SidebarRow):
             self._badge_label.setFixedSize(size, size)
             self._badge_label.setText("")
         else:
-            self._badge_label.setMinimumSize(0, 0)
+            self._badge_label.setMinimumSize(22, 18)
             self._badge_label.setMaximumSize(16777215, 16777215)
             self._badge_label.setText(badge.text)
         self._badge_label.setToolTip(badge.tooltip or "")
@@ -2152,7 +2225,7 @@ class UIPluginRow(_SidebarRow):
                 dot=spec.dot,
                 color=spec.color,
                 bg=spec.bg,
-                radius=4 if spec.dot else 8,
+                radius=4 if spec.dot else 9,
                 font_px=scale_font_size(10),
             ),
         )
@@ -2203,11 +2276,11 @@ class UIPluginRow(_SidebarRow):
         from app.utils.utils import get_unified_font
 
         # 应用系统字体（避免 stylesheet 继承问题）
-        _tf = get_unified_font(12)
+        _tf = get_unified_font(13)
         if self._title_label.font() != _tf:
             self._title_label.setFont(_tf)
         set_style_sheet_if_changed(
-            self._title_label, f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}"
+            self._title_label, f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(13)}"
         )
         set_style_sheet_if_changed(self._icon_label, "background: transparent;")
         self._apply_badge_style()
@@ -2379,30 +2452,15 @@ class TabPanel(QWidget):
         self._plugin_divider: Optional[QFrame] = None  # 常驻区 pin ↔ 非 pin 的分隔线（重建时重建）
         self._setup_ui()
 
-    # ══════════════════════════════════════════════════════════
-    # 分隔线 QSS（三条共用一个生成入口）
-    # ⚠️ 必须在运行时生成，不能写成类级 f-string：DIVIDER_COLOR 深色主题
-    #    是白色微透明、浅色主题是黑色微透明，任何静态化都会把线色锁死在
-    #    首帧主题，切到对比色主题后线与底色同向 → 视觉上"分隔线消失"。
-    # ══════════════════════════════════════════════════════════
-    def _divider_qss(self, margin_top: int = 0, margin_bottom: int = 0) -> str:
-        return f"""
-            QFrame {{
-                background: {Colors.DIVIDER_COLOR};
-                border: none;
-                min-height: 1px;
-                max-height: 1px;
-                margin-top: {margin_top}px;
-                margin-bottom: {margin_bottom}px;
-            }}
-        """
-
     def _refresh_divider_styles(self):
-        """主题/字体刷新入口：重刷面板内三条分隔线颜色（绝不在多线程调用）"""
-        self._separator.setStyleSheet(self._divider_qss())
-        self._plugin_separator_2.setStyleSheet(self._divider_qss(0, 2))
-        if getattr(self, "_plugin_divider", None) is not None:
-            self._plugin_divider.setStyleSheet(self._divider_qss(2, 2))
+        """主题/字体刷新入口：分隔线自绘实时读 DIVIDER_COLOR，只需重绘。"""
+        for sep in (
+            getattr(self, "_separator", None),
+            getattr(self, "_plugin_separator_2", None),
+            getattr(self, "_plugin_divider", None),
+        ):
+            if sep is not None:
+                sep.update()
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -2447,19 +2505,16 @@ class TabPanel(QWidget):
         self._custom_plugin_row.clicked.connect(self._on_custom_entry_clicked)
         self._custom_plugin_badge = QLabel("0", self._custom_plugin_row)
         self._custom_plugin_badge.setObjectName("customPluginBadge")
+        self._custom_plugin_badge.setAlignment(Qt.AlignCenter)
+        self._custom_plugin_badge.setMinimumSize(22, 18)
         self._custom_plugin_row.layout().addWidget(self._custom_plugin_badge)
         card_layout.addWidget(self._custom_plugin_row)
         install_hover_tooltip(self._custom_plugin_row, "插件扩展")
 
         self._apply_custom_card_style()
 
-        # ── 分隔线：UI 插件区域 ↔ 新建标签页 ──
-        self._plugin_separator_2 = QFrame(self)
-        self._plugin_separator_2.setFrameShape(QFrame.HLine)
-        # 线色随主题（见 _divider_qss 说明）：此处走运行时生成，refresh_style 重刷。
-        # 上 0 下 2：折叠头自身底部 margin 5 + 卡片 QSS margin-bottom 4 已贡献 9px，
-        # 线再给 4 会叠加到 13px，与线下 8px 失衡（用户反馈间隔不均）
-        self._plugin_separator_2.setStyleSheet(self._divider_qss(0, 2))
+        # ── 分隔线：UI 插件区域 ↔ 新建标签页（左右内缩 14px）──
+        self._plugin_separator_2 = _InsetHLine(self, top=0, bottom=2, inset=14)
         self._plugin_separator_2.setVisible(False)
         layout.addWidget(self._plugin_separator_2)
 
@@ -2476,10 +2531,11 @@ class TabPanel(QWidget):
         self._new_chat_row = _SidebarRow(self._top_bar)
         self._new_chat_row.setObjectName("uiPluginRow")
         self._new_chat_row.setCursor(Qt.PointingHandCursor)
+        self._new_chat_row.set_accent_style(True)
         new_row_layout = QHBoxLayout(self._new_chat_row)
-        new_row_layout.setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
-        new_row_layout.setSpacing(8)
-        self._new_chat_row.setMinimumHeight(26 if _IS_MAC else 30)
+        new_row_layout.setContentsMargins(8, 0, 6, 0)
+        new_row_layout.setSpacing(10)
+        self._new_chat_row.setMinimumHeight(34)
         self._new_chat_icon = QLabel(self._new_chat_row)
         self._new_chat_icon.setFixedSize(scale_icon_size(16), scale_icon_size(16))
         self._new_chat_icon.setStyleSheet("background: transparent;")
@@ -2613,10 +2669,8 @@ class TabPanel(QWidget):
         self._titlebar_list_host.setVisible(False)
         layout.addWidget(self._titlebar_list_host, 1)
 
-        # ── 分隔线 ──
-        self._separator = QFrame(self)
-        self._separator.setFrameShape(QFrame.HLine)
-        self._separator.setStyleSheet(self._divider_qss())
+        # ── 分隔线（左右内缩 14px）──
+        self._separator = _InsetHLine(self, inset=14)
         layout.addWidget(self._separator)
 
         # ── 底部：更新就绪行（自动检查静默下载完成后出现，位于账户栏上方） ──
@@ -2852,10 +2906,7 @@ class TabPanel(QWidget):
             # 常驻区（固定项）↔ 未固定插件之间的分隔线；无固定项不显示。
             # 样式对齐 _plugin_separator_2（1px DIVIDER_COLOR）。
             if not divider_added and seen_pinned_row and plugin_name not in pinned:
-                divider = QFrame(self._system_plugin_section)
-                divider.setFrameShape(QFrame.HLine)
-                # 线色随主题，refresh_style → _refresh_divider_styles 负责重刷
-                divider.setStyleSheet(self._divider_qss(4, 2))
+                divider = _InsetHLine(self._system_plugin_section, top=4, bottom=2, inset=11)
                 self._system_plugin_layout.addWidget(divider)
                 self._plugin_divider = divider
                 divider_added = True
@@ -3127,7 +3178,9 @@ class TabPanel(QWidget):
         # 收起态主布局右缩 4px，抵消 #tabFrame 左侧 4px QSS margin（见上 1）。
         if _IS_MAC:
             inset = 6 if compact else 8
-            self.layout().setContentsMargins(inset, 5, inset + 4, 5)
+            # 顶部 38px：标题栏浮层高度（品牌与折叠钮都在标题栏首行，侧栏内容
+            # 从它下面起排，页签托盘紧跟标题栏，不再额外占品牌行）。
+            self.layout().setContentsMargins(inset, 38, inset + 4, 5)
         else:
             self.layout().setContentsMargins(0, 0, 4 if compact else 0, 0)
         self._list_layout.setContentsMargins(
@@ -3445,7 +3498,8 @@ class TabPanel(QWidget):
         self._new_chat_icon.setFixedSize(size, size)
         icon = get_icon("新建会话")
         if icon is not None and not icon.isNull():
-            self._new_chat_icon.setPixmap(icon.pixmap(size, size))
+            pm = icon.pixmap(size, size)
+            self._new_chat_icon.setPixmap(_tint_pixmap(pm, Colors.TEXT_ACCENT))
 
     def _on_new_chat_row_clicked(self, event):
         """「新建对话」行点击 = 普通新建对话页（三点按钮自身消费事件不冒泡）"""
@@ -3494,12 +3548,13 @@ class TabPanel(QWidget):
         纯色切换下图标本身不变。
         """
         if getattr(self, "_new_chat_label", None) is not None:
-            _tf = get_unified_font(12)
+            _tf = get_unified_font(13)
+            _tf.setWeight(QFont.DemiBold)
             if self._new_chat_label.font() != _tf:
                 self._new_chat_label.setFont(_tf)
             set_style_sheet_if_changed(
                 self._new_chat_label,
-                f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(12)}",
+                f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(13)}; font-weight: 600;",
             )
         _icon_px = scale_icon_size(16)
         _icon_sig = (isDarkTheme(), _icon_px)
@@ -5504,9 +5559,10 @@ class TabPanel(QWidget):
             #customPluginBadge {{
                 color: {Colors.TEXT_MUTED};
                 background: {Colors.HOVER_BG};
-                border-radius: 8px;
+                border-radius: 9px;
                 padding: 1px 7px;
                 {get_font_family_css()} {font_size_css(10)}
+                font-weight: 600;
                 min-width: 14px;
             }}
         """)

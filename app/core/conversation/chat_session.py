@@ -231,12 +231,15 @@ class ChatSession:
         # 赋值经 property setter，已自带 bump_messages_version（T33）
         # [B1] owner=self 同步挂探针（高频发送路径）
         self.messages = self._normalize_session_history(messages or [])
-        if not preserve_compaction and self.compaction_cache.get("prefix_digest"):
+        checkpoint = self.compaction_cache
+        if not checkpoint.get("prefix_digest"):
+            checkpoint = checkpoint.get("clips") or {}
+        if not preserve_compaction and checkpoint.get("prefix_digest"):
             # worker 始终回传完整历史。只有摘要覆盖的原文仍完全相同时才能重放。
             from app.core.context.request import request_history
             from app.plugins.contracts.context_policy import checkpoint_matches
 
-            preserve_compaction = checkpoint_matches(request_history(self.messages), self.compaction_cache)
+            preserve_compaction = checkpoint_matches(request_history(self.messages), checkpoint)
         if not preserve_compaction:
             self.reset_compaction_cache()
             self.reset_compaction_state()

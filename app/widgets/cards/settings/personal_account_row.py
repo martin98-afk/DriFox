@@ -312,7 +312,7 @@ class PersonalAccountRow(QFrame):
         # 此前 bottom=6 会与 frame padding 叠成 12px，头像行沉底、上下间隔不均。
         # 左右对称 6：与 #tabFrame padding 同拍，此前左 8 右 4 显得左 pad 偏大
         layout.setContentsMargins(6, 6, 6, 0)
-        layout.setSpacing(7)
+        layout.setSpacing(8)
 
         avatar_size = self._desired_avatar_size()
         self._avatar = _AvatarCircleWidget("?", self)
@@ -332,8 +332,8 @@ class PersonalAccountRow(QFrame):
         def _make_icon_btn(icon, tooltip: str) -> "_TransparentToolButton":
             btn = _TransparentToolButton(self)
             btn.setIcon(icon)
-            btn.setFixedSize(scale_font_size(20), scale_font_size(20))
-            btn.setIconSize(QSize(scale_font_size(13), scale_font_size(13)))
+            btn.setFixedSize(scale_font_size(24), scale_font_size(24))
+            btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
             btn.setToolTip(tooltip)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setFocusPolicy(Qt.NoFocus)
@@ -379,7 +379,7 @@ class PersonalAccountRow(QFrame):
         name_color = "#f85149" if self._invalid else Colors.TEXT_PRIMARY
         self._name_label.setStyleSheet(
             f"color: {name_color}; background: transparent; "
-            f"{get_font_family_css()} {font_size_css(12)}; font-weight: 500;"
+            f"{get_font_family_css()} {font_size_css(13)}; font-weight: 500;"
         )
         # 图标染灰（弱于前景色）；主题/字号变化经 refresh_style → _refresh_ui → 本方法重染
         from app.utils.app_icon import AppIcon as _FIF
@@ -457,9 +457,9 @@ class PersonalAccountRow(QFrame):
             self._fit_avatar_only()
         else:
             self._avatar.set_size(self._desired_avatar_size())
-        btn_size = scale_font_size(20)
+        btn_size = scale_font_size(24)
         self._settings_btn.setFixedSize(btn_size, btn_size)
-        self._settings_btn.setIconSize(QSize(scale_font_size(13), scale_font_size(13)))
+        self._settings_btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
         self._refresh_ui()
 
     def _toggle_popup(self):

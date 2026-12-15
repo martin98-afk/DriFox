@@ -15,6 +15,8 @@ import threading
 from functools import lru_cache
 from typing import Dict, List, Optional
 
+from app.plugins.contracts.context_policy import user_text
+
 # tiktoken 优先，否则降级
 try:
     import tiktoken
@@ -566,17 +568,19 @@ def _compute_message_tokens(msg: Dict, model: str) -> int:
     if content is None:
         pass  # 无 content，跳过
     elif isinstance(content, str):
+        if role == "user" and msg.get("params"):
+            content = user_text(msg, content)
         if content:  # 确保非空字符串
             total += estimate_tokens(content, model)
     elif isinstance(content, list):
         for item in content:
             if not isinstance(item, dict):
                 continue
-            if item.get("type") == "text":
+            if item.get("type") in ("text", "input_text", "output_text"):
                 text = item.get("text", "")
                 if text:
                     total += estimate_tokens(text, model)
-            elif item.get("type") == "image_url":
+            elif item.get("type") in ("image_url", "image_ref", "image", "input_image"):
                 # 图片 token 估算 (简化版)
                 total += 85  # 图片基准开销
 

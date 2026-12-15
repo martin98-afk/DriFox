@@ -13,6 +13,8 @@ let detailData = null;
 let confirmName = null;
 let drawerBusyNode = null;
 let filterOpen = false;
+let loadingMore = false;
+let browseSig = '';
 let searchTimer = null;
 let proxySig = '';
 let cardMap = new Map();
@@ -75,8 +77,23 @@ function setBtnLabel(btn, text) {
     else btn.textContent = text;
 }
 
+/* 顶栏图标用标准 24 网格路径（kit 的 16 网格旧图标在小尺寸下辨识度差） */
+const MK_STD_ICONS = {
+    file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+    refresh: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+    close: '<path d="M18 6L6 18"/><path d="M6 6l12 12"/>',
+};
+
+function applyStdIcon(btn, name) {
+    const svg = btn && btn.querySelector ? btn.querySelector('svg') : null;
+    if (!svg || !MK_STD_ICONS[name]) return;
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('stroke-width', '2');
+    svg.innerHTML = MK_STD_ICONS[name];
+}
+
 function iconBtn(iconName, title, onClick) {
-    const b = kit.button('', { variant: 'ghost', icon: iconName, title: title, size: 'sm', onClick: onClick });
+    const b = kit.button('', { variant: 'ghost', icon: iconName, iconSize: 16, title: title, size: 'sm', onClick: onClick });
     b.classList.add('icon');
     return b;
 }
@@ -93,7 +110,11 @@ updateBadge.hidden = true;
 updateAllBtn.appendChild(updateBadge);
 
 const diagBtn = iconBtn('file', '导出插件诊断（复制给 AI 排查）', () => call('diagnostics'));
+applyStdIcon(diagBtn, 'file');
 const refreshBtn = iconBtn('refresh', '刷新', () => call('refresh', { force: true }));
+applyStdIcon(refreshBtn, 'refresh');
+const closeBtn = iconBtn('close', '关闭', () => { drifox.rpc('close').catch(() => {}); });
+applyStdIcon(closeBtn, 'close');
 
 const app = shell.mount({
     title: '插件市场',
@@ -102,8 +123,7 @@ const app = shell.mount({
         label: '搜索插件',
         onInput: (value) => onSearchInput(value),
     },
-    actions: [updateAllBtn, diagBtn, refreshBtn],
-    close: () => { drifox.rpc('close').catch(() => {}); },
+    actions: [updateAllBtn, diagBtn, refreshBtn, closeBtn],
     tabs: [
         { key: 'browse', label: '浏览' },
         { key: 'markets', label: '市场源' },
@@ -116,6 +136,14 @@ const app = shell.mount({
 const summaryNode = el('span', 'mk-summary');
 const headSlot = app.head.querySelector('.app-slot');
 if (headSlot) headSlot.appendChild(summaryNode);
+
+/* 搜索框挪到标签导航行右端（与 浏览/市场源/代理 同一行） */
+if (app.nav && app.search) {
+    const searchWrap = el('div', 'mk-search-wrap');
+    searchWrap.appendChild(app.search);
+    app.nav.appendChild(searchWrap);
+    app.nav.classList.add('mk-nav-search');
+}
 
 /* ── 浏览页 ─────────────────────────────────────────────── */
 
@@ -153,7 +181,7 @@ const reshuffleBtn = kit.button('换一组', {
 });
 const filterBtn = kit.button('筛选', {
     size: 'sm', variant: 'ghost', icon: 'filter',
-    onClick: () => { filterOpen = !filterOpen; applyBrowse(); },
+    onClick: () => toggleFilterDrawer(),
 });
 const sortBtn = kit.button('排序：默认排序', {
     size: 'sm', variant: 'ghost', icon: 'chevron',
@@ -162,13 +190,10 @@ const sortBtn = kit.button('排序：默认排序', {
 tools.append(reshuffleBtn, filterBtn, sortBtn);
 toolbar.appendChild(tools);
 
-const filterPanel = el('div', 'mk-filter-panel');
-filterPanel.hidden = true;
-
 const browseContent = el('div', 'mk-view');
 browseContent.appendChild(kit.loading('正在加载…'));
 
-browseView.append(toolbar, filterPanel, browseContent);
+browseView.append(toolbar, browseContent);
 
 /* ── 市场源页 ───────────────────────────────────────────── */
 
@@ -258,6 +283,14 @@ recordsCard.appendChild(recordsHost);
 proxyView.append(proxyCard, recordsCard);
 
 app.body.append(browseView, marketsView, proxyView);
+
+app.body.addEventListener('scroll', () => {
+    if (!state || activeTab !== 'browse') return;
+    if (filterOpen || detailName) return;
+    if ((state.filter || 'featured') === 'featured') return;
+    if (!state.has_more || loadingMore) return;
+    if (app.body.scrollTop + app.body.clientHeight >= app.body.scrollHeight - 420) loadMore();
+});
 marketsView.hidden = true;
 proxyView.hidden = true;
 
@@ -270,9 +303,13 @@ drawer.setAttribute('aria-modal', 'true');
 document.body.append(backdrop, drawer);
 backdrop.addEventListener('click', () => closeDetail());
 document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || !detailName) return;
-    if (confirmName) { confirmName = null; renderDrawer(); return; }
-    closeDetail();
+    if (e.key !== 'Escape') return;
+    if (detailName) {
+        if (confirmName) { confirmName = null; renderDrawer(); return; }
+        closeDetail();
+        return;
+    }
+    if (filterOpen) closeFilterDrawer();
 });
 
 function openDetail(name) {
@@ -288,6 +325,7 @@ function openDetail(name) {
         void drawer.offsetWidth;
         backdrop.classList.add('open');
         drawer.classList.add('open');
+        app.body.classList.add('mk-locked');
     }
     fetchDetail(name);
 }
@@ -299,6 +337,7 @@ function closeDetail() {
     drawerBusyNode = null;
     backdrop.classList.remove('open');
     drawer.classList.remove('open');
+    if (!filterOpen) app.body.classList.remove('mk-locked');
 }
 
 function fetchDetail(name) {
@@ -540,53 +579,254 @@ function openSortMenu() {
     kit.menu(r.left, r.bottom + 2, items);
 }
 
-function chip(label, count, on, onClick) {
-    const b = el('button', 'mk-chip' + (on ? ' on' : ''), count != null ? (label + ' ' + count) : label);
-    b.type = 'button';
-    b.addEventListener('click', onClick);
-    return b;
+/* ── 筛选抽屉（左侧） ───────────────────────────────────── */
+
+const filterBackdrop = el('div', 'mk-backdrop mk-fbackdrop');
+const filterDrawer = el('aside', 'mk-fdrawer');
+filterDrawer.setAttribute('role', 'dialog');
+filterDrawer.setAttribute('aria-modal', 'true');
+filterDrawer.setAttribute('aria-label', '筛选');
+document.body.append(filterBackdrop, filterDrawer);
+filterBackdrop.addEventListener('click', () => closeFilterDrawer());
+
+/* 出现次数太少的标签不进筛选列表（真实数据 631 种里 562 种只出现 1~2 次） */
+const MIN_TAG_COUNT = 3;
+
+function allTagKeys() {
+    return Object.keys((state && state.tag_counts) || {});
 }
 
-function renderFilterPanel() {
-    filterPanel.textContent = '';
-    const sc = state.source_counts || {};
-    const srcRow = el('div', 'mk-frow');
-    srcRow.appendChild(el('span', 'mk-flabel', '来源'));
-    srcRow.appendChild(chip('全部', state.source_total != null ? state.source_total : 0, !state.source_filter, () => {
-        setView({ source_filter: '' });
-    }));
-    Object.keys(sc).sort((a, b) => (sc[b] || 0) - (sc[a] || 0)).forEach((name) => {
-        srcRow.appendChild(chip(name, sc[name], state.source_filter === name, () => {
-            setView({ source_filter: state.source_filter === name ? '' : name });
-        }));
-    });
-    filterPanel.appendChild(srcRow);
+function visibleTagKeys() {
+    const counts = (state && state.tag_counts) || {};
+    return Object.keys(counts)
+        .filter((t) => (counts[t] || 0) >= MIN_TAG_COUNT)
+        .sort((a, b) => (counts[b] || 0) - (counts[a] || 0));
+}
 
-    const tc = state.tag_counts || {};
-    const tagNames = Object.keys(tc);
-    if (tagNames.length) {
-        const tagRow = el('div', 'mk-frow');
-        tagRow.appendChild(el('span', 'mk-flabel', '类型'));
-        const active = state.active_tags || [];
-        tagNames.sort((a, b) => (tc[b] || 0) - (tc[a] || 0)).forEach((tag) => {
-            const on = active.indexOf(tag) >= 0;
-            tagRow.appendChild(chip(tag, tc[tag], on, () => {
-                const next = active.slice();
-                const i = next.indexOf(tag);
-                if (i >= 0) next.splice(i, 1);
-                else next.push(tag);
-                setView({ active_tags: next });
-            }));
-        });
-        const dirty = !!(state.query || active.length || state.source_filter || (state.sort && state.sort !== 'default'));
-        if (dirty) {
-            const clear = el('button', 'mk-clear', '清除筛选');
-            clear.type = 'button';
-            clear.addEventListener('click', clearFilters);
-            tagRow.appendChild(clear);
-        }
-        filterPanel.appendChild(tagRow);
+/* 勾选状态（默认全选）：未开启过滤时视为全选；开启后勾选集即 active_*（全集含被隐藏的长尾标签） */
+function filterSelectedTags() {
+    if (!state) return new Set();
+    const allTags = allTagKeys();
+    if (!state.tags_filtered && !(state.active_tags || []).length) return new Set(allTags);
+    const active = new Set(state.active_tags || []);
+    return new Set(allTags.filter((t) => active.has(t)));
+}
+
+function filterSelectedSources() {
+    if (!state) return new Set();
+    const allSources = Object.keys(state.source_counts || {});
+    if (state.source_filter) return new Set([state.source_filter]);
+    if (!state.sources_filtered && !(state.active_sources || []).length) return new Set(allSources);
+    const active = new Set(state.active_sources || []);
+    return new Set(allSources.filter((s) => active.has(s)));
+}
+
+function applyTagSelection(allKeys, selected, filterKind) {
+    if (filterKind === 'tag') {
+        if (selected.size === allKeys.length) setView({ active_tags: [], tags_filtered: false });
+        else setView({ active_tags: allKeys.filter((t) => selected.has(t)), tags_filtered: true });
+    } else {
+        if (selected.size === allKeys.length) setView({ active_sources: [], sources_filtered: false });
+        else setView({ active_sources: allKeys.filter((s) => selected.has(s)), sources_filtered: true });
     }
+}
+
+function toggleTagFilter(tag) {
+    if (!state) return;
+    const allTags = allTagKeys();
+    const sel = filterSelectedTags();
+    if (sel.has(tag)) sel.delete(tag);
+    else sel.add(tag);
+    applyTagSelection(allTags, sel, 'tag');
+}
+
+function toggleSourceFilter(name) {
+    if (!state) return;
+    const allSources = Object.keys(state.source_counts || {});
+    const sel = filterSelectedSources();
+    if (sel.has(name)) sel.delete(name);
+    else sel.add(name);
+    applyTagSelection(allSources, sel, 'src');
+}
+
+function filterOptionRow(kind, key, keyLabel, count, checked, onToggle) {
+    const row = el('button', 'mk-fopt' + (checked ? ' on' : ''));
+    row.type = 'button';
+    row.setAttribute('role', 'checkbox');
+    row.setAttribute('aria-checked', String(!!checked));
+    row.dataset.key = key;
+    row.dataset.group = kind;
+    const box = el('span', 'mk-fbox');
+    if (checked) box.appendChild(icon('check', 10, themeColor('--switch-knob', '#ffffff')));
+    row.appendChild(box);
+    row.appendChild(el('span', 'mk-fname', keyLabel));
+    row.appendChild(el('span', 'mk-fnum', String(count || 0)));
+    row.addEventListener('click', onToggle);
+    return row;
+}
+
+function filterGroupNode(title, kind, keys, counts, selected) {
+    const sec = el('section', 'mk-fsec');
+    const head = el('div', 'mk-fhead');
+    head.appendChild(el('span', 'mk-ftitle', title));
+    const onCount = keys.filter((k) => selected.has(k)).length;
+    head.appendChild(el('span', 'mk-fcount', onCount + '/' + keys.length));
+    const allOn = onCount === keys.length;
+    const allBtn = el('button', 'mk-flink', allOn ? '取消全选' : '全选');
+    allBtn.type = 'button';
+    allBtn.dataset.key = '__all__';
+    allBtn.dataset.group = kind;
+    allBtn.addEventListener('click', () => {
+        if (kind === 'tag') setView({ active_tags: [], tags_filtered: allOn });
+        else setView({ active_sources: [], sources_filtered: allOn });
+    });
+    head.appendChild(allBtn);
+    sec.appendChild(head);
+
+    for (const key of keys) {
+        sec.appendChild(filterOptionRow(kind, key, key, counts[key], selected.has(key), () => {
+            if (kind === 'tag') toggleTagFilter(key);
+            else toggleSourceFilter(key);
+        }));
+    }
+    return sec;
+}
+
+let filterDrawerSig = '';
+
+function filterDrawerViewSig() {
+    if (!state) return '';
+    return JSON.stringify([
+        state.tab || '',
+        state.filter || 'featured',
+        state.query || '',
+        state.active_tags || [],
+        state.tags_filtered ? 1 : 0,
+        state.source_filter || '',
+        state.active_sources || [],
+        state.sources_filtered ? 1 : 0,
+        state.matched_total != null ? state.matched_total : -1,
+        state.tag_counts || {},
+        state.source_counts || {},
+    ]);
+}
+
+function renderFilterDrawer(force) {
+    if (!state) return;
+    const sig = filterDrawerViewSig();
+    if (!force && sig === filterDrawerSig && filterDrawer.childNodes.length) return;
+    filterDrawerSig = sig;
+
+    const ae = document.activeElement;
+    const focusKey = (ae && ae.dataset && ae.dataset.key) || '';
+    const focusGroup = (ae && ae.dataset && ae.dataset.group) || '';
+    const prevBody = filterDrawer.querySelector('.mk-fdbody');
+    const prevScroll = prevBody ? prevBody.scrollTop : 0;
+
+    filterDrawer.textContent = '';
+
+    const head = el('div', 'mk-fdhead');
+    head.appendChild(el('span', 'mk-fdtitle', '筛选'));
+    head.appendChild(kit.button('重置', { size: 'sm', variant: 'ghost', onClick: () => clearFilters() }));
+    head.appendChild(iconBtn('close', '关闭筛选', () => closeFilterDrawer()));
+    filterDrawer.appendChild(head);
+
+    const body = el('div', 'mk-fdbody');
+    const sourceCounts = state.source_counts || {};
+    const tagCounts = state.tag_counts || {};
+    const srcKeys = Object.keys(sourceCounts).sort((a, b) => (sourceCounts[b] || 0) - (sourceCounts[a] || 0));
+    const tagKeys = visibleTagKeys();
+    if (srcKeys.length) body.appendChild(filterGroupNode('来源', 'src', srcKeys, sourceCounts, filterSelectedSources()));
+    if (tagKeys.length) body.appendChild(filterGroupNode('类型', 'tag', tagKeys, tagCounts, filterSelectedTags()));
+    if (!srcKeys.length && !tagKeys.length) body.appendChild(el('div', 'mk-sub', '当前没有可筛选的来源或类型'));
+    filterDrawer.appendChild(body);
+
+    const foot = el('div', 'mk-fdfoot');
+    const total = state.matched_total != null ? state.matched_total : 0;
+    foot.appendChild(kit.button('查看 ' + total + ' 个结果', {
+        size: 'sm', variant: 'primary',
+        onClick: () => closeFilterDrawer(),
+    }));
+    filterDrawer.appendChild(foot);
+    if (prevScroll > 0) body.scrollTop = prevScroll;
+
+    kit.fitAll(filterDrawer);
+
+    if (focusKey) {
+        const nodes = Array.from(filterDrawer.querySelectorAll('.mk-fopt, .mk-flink'));
+        for (const node of nodes) {
+            if (node.dataset.key === focusKey && node.dataset.group === focusGroup) {
+                node.focus();
+                break;
+            }
+        }
+    }
+}
+
+let filterAnimTimer = null;
+
+function finishFilterAnim() {
+    if (filterAnimTimer) { clearTimeout(filterAnimTimer); filterAnimTimer = null; }
+    if (!filterDrawer.classList.contains('mk-animating')) return;
+    const body = filterDrawer.querySelector('.mk-fdbody');
+    const saved = body ? body.scrollTop : 0;
+    filterDrawer.classList.remove('mk-animating');
+    if (body && saved > 0) body.scrollTop = saved;
+}
+
+function openFilterDrawer(focusFirst) {
+    if (!state) return;
+    filterOpen = true;
+    renderFilterDrawer(true);
+    void filterDrawer.offsetWidth;
+    filterBackdrop.classList.add('open');
+    filterDrawer.classList.add('open');
+    /* 展开动画（300ms）期间冻结滚动：期间滚轮/滚动条不会干扰动画 */
+    filterDrawer.classList.add('mk-animating');
+    if (filterAnimTimer) clearTimeout(filterAnimTimer);
+    filterAnimTimer = setTimeout(finishFilterAnim, 320);
+    app.body.classList.add('mk-locked');
+    updateFilterButton();
+    if (focusFirst !== false) {
+        const first = filterDrawer.querySelector('.mk-fopt');
+        if (first) first.focus();
+    }
+}
+
+function closeFilterDrawer() {
+    if (!filterOpen) return;
+    filterOpen = false;
+    finishFilterAnim();
+    filterBackdrop.classList.remove('open');
+    filterDrawer.classList.remove('open');
+    if (!detailName) app.body.classList.remove('mk-locked');
+    updateFilterButton();
+    filterBtn.focus();
+}
+
+function toggleFilterDrawer() {
+    if (filterOpen) closeFilterDrawer();
+    else openFilterDrawer(true);
+}
+
+function updateFilterButton() {
+    if (!state) return;
+    let activeCount = 0;
+    if (state.tags_filtered) {
+        const visible = visibleTagKeys();
+        const active = new Set(state.active_tags || []);
+        activeCount += Math.max(0, visible.filter((t) => !active.has(t)).length);
+    } else if ((state.active_tags || []).length) {
+        activeCount += 1;
+    }
+    if (state.sources_filtered) {
+        const allSources = Object.keys(state.source_counts || {});
+        activeCount += Math.max(0, allSources.length - (state.active_sources || []).length);
+    } else if ((state.active_sources || []).length || state.source_filter) {
+        activeCount += 1;
+    }
+    setBtnLabel(filterBtn, activeCount ? '筛选 (' + activeCount + ')' : '筛选');
+    filterBtn.classList.toggle('on', filterOpen || activeCount > 0);
 }
 
 function clearFilters() {
@@ -595,7 +835,10 @@ function clearFilters() {
     setView({
         query: '',
         active_tags: [],
+        tags_filtered: false,
         source_filter: '',
+        active_sources: [],
+        sources_filtered: false,
         sort: 'default',
     });
 }
@@ -765,13 +1008,20 @@ function renderBrowseContent() {
         return;
     }
 
-    const matched = state.matched || [];
-    if (!matched.length) {
-        if (state.loading && !(state.plugins || []).length) {
+    const pagePlugins = state.plugins || [];
+    const total = state.matched_total != null ? state.matched_total : pagePlugins.length;
+    if (!total || !pagePlugins.length) {
+        if (state.loading && !(state.matched || []).length) {
             browseContent.appendChild(kit.loading('正在加载…'));
             return;
         }
-        const dirty = !!(q || (state.active_tags || []).length || state.source_filter || (state.sort && state.sort !== 'default'));
+        const dirty = !!(q
+            || state.tags_filtered
+            || (state.active_tags || []).length
+            || state.sources_filtered
+            || (state.active_sources || []).length
+            || state.source_filter
+            || (state.sort && state.sort !== 'default'));
         if (dirty) {
             browseContent.appendChild(emptyNode(
                 'inbox', '没有匹配的插件', '试试调整搜索词或筛选条件。',
@@ -786,20 +1036,56 @@ function renderBrowseContent() {
         return;
     }
     const grid = el('div', 'mk-grid');
-    for (const name of matched) {
-        const p = pluginMap.get(name);
-        if (!p) continue;
+    for (const p of pagePlugins) {
         const card = cardNode(p);
         cardMap.set(p.name, card);
         grid.appendChild(card);
     }
     browseContent.appendChild(grid);
+
+    const more = el('div', 'mk-pager');
+    more.appendChild(el('span', 'mk-pager-text', '已显示 ' + pagePlugins.length + ' / ' + total + ' 个'));
+    if (state.has_more) {
+        const moreBtn = kit.button('加载更多', { size: 'sm', onClick: () => loadMore() });
+        if (loadingMore) moreBtn.disabled = true;
+        more.appendChild(moreBtn);
+    }
+    browseContent.appendChild(more);
     kit.fitAll(browseContent);
 }
 
 function onMore(tag) {
     if (app.search) app.search.set('');
-    setView({ query: '', filter: 'all', active_tags: [tag], source_filter: '' });
+    setView({
+        query: '',
+        filter: 'all',
+        active_tags: [tag],
+        tags_filtered: true,
+        source_filter: '',
+        active_sources: [],
+        sources_filtered: false,
+    });
+}
+
+function browseViewSig() {
+    if (!state) return '';
+    return JSON.stringify([
+        state.tab || '',
+        state.filter || 'featured',
+        state.query || '',
+        state.sort || 'default',
+        state.active_tags || [],
+        state.tags_filtered ? 1 : 0,
+        state.source_filter || '',
+        state.active_sources || [],
+        state.sources_filtered ? 1 : 0,
+    ]);
+}
+
+function loadMore() {
+    if (loadingMore || !state || !state.has_more) return;
+    loadingMore = true;
+    call('more').then(() => { loadingMore = false; });
 }
 
 function applyBrowse() {
@@ -822,18 +1108,20 @@ function applyBrowse() {
         if (key === 'updates') span.className = n > 0 ? 'y' : 'n';
     }
     const featured = f === 'featured';
-    const expanded = !featured && filterOpen;
-    filterPanel.hidden = !expanded;
-    if (expanded) renderFilterPanel();
+    if (featured && filterOpen) closeFilterDrawer();
     filterBtn.hidden = featured;
     sortBtn.hidden = featured;
     reshuffleBtn.hidden = !featured;
-    const activeCount = (state.active_tags || []).length
-        + (state.source_filter ? 1 : 0)
-        + ((state.sort && state.sort !== 'default') ? 1 : 0);
-    setBtnLabel(filterBtn, activeCount ? '筛选 (' + activeCount + ')' : '筛选');
-    filterBtn.classList.toggle('on', expanded);
+    updateFilterButton();
     setBtnLabel(sortBtn, '排序：' + (SORT_LABELS[state.sort] || '默认排序'));
+
+    /* 筛选/搜索/排序变化时回到顶部；加载更多不重置滚动 */
+    const sig = browseViewSig();
+    if (browseSig && sig !== browseSig) app.body.scrollTop = 0;
+    if (sig !== browseSig) loadingMore = false;
+    browseSig = sig;
+
+    if (filterOpen) renderFilterDrawer();
     renderBrowseContent();
 }
 
@@ -1087,6 +1375,7 @@ function applyTab(tab) {
     browseView.hidden = tab !== 'browse';
     marketsView.hidden = tab !== 'markets';
     proxyView.hidden = tab !== 'proxy';
+    if (tab !== 'browse' && filterOpen) closeFilterDrawer();
 }
 
 function switchTab(tab) {

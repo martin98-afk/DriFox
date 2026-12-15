@@ -16,6 +16,7 @@ from typing import Any, Dict, List
 from loguru import logger
 
 from app.core.conversation import message_content as mc
+from app.plugins.contracts.context_policy import user_text
 from app.plugins.contracts.message_serializer import SerializeContext
 from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
 
@@ -74,6 +75,8 @@ class OpenAIChatSerializer:
                     instructions_parts.append(text)
                 continue
             if role == "user":
+                if isinstance(content, str):
+                    content = user_text(normalized, content)
                 parts = mc._extract_responses_content(content, supports_vision=ctx.supports_vision)
                 if not parts:
                     continue
@@ -177,21 +180,8 @@ class OpenAIChatSerializer:
                 "role": "user",
                 "content": api_content,
             }
-            # 如果 content 是 str 且有 params → 拼合上下文
-            params = normalized_message.get("params", {})
-            if params and isinstance(api_content, str):
-                context_parts = [
-                    str(value[1])
-                    for value in params.values()
-                    if isinstance(value, (list, tuple)) and len(value) > 1
-                ]
-                combined = "\n\n".join(part for part in context_parts if part)
-                if combined:
-                    api_msg["content"] = (
-                        combined + "\n\n" + api_content
-                        if api_content
-                        else combined
-                    )
+            if isinstance(api_content, str):
+                api_msg["content"] = user_text(normalized_message, api_content)
             return api_msg
         if role == "assistant":
             api_msg: Dict[str, Any] = {

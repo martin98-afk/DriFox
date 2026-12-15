@@ -70,6 +70,9 @@ _EXPLORE_CATEGORY_LABELS = {
 _EXPLORE_CATEGORY_ORDER = ["agent", "lsp", "language", "mcp", "stats", "theme", "tool", "ui", "workflow"]
 _EXPLORE_GROUP_SIZE = 6
 
+# 浏览页每次下发给前端的卡片数（3 列 × 8 行）：341 个插件全量下发 + 全量建 DOM 太慢
+_PAGE_SIZE = 24
+
 _UI_KIND_LABELS = {
     "register_floating_card": "浮动卡片",
     "register_settings_card": "设置卡片",
@@ -414,9 +417,13 @@ class MarketplaceController(QObject):
         self._tab: str = "browse"
         self._current_filter: str = "featured"
         self._active_tags: set = set()
+        self._tags_filtered: bool = False
         self._source_filter: str = ""
+        self._active_sources: set = set()
+        self._sources_filtered: bool = False
         self._sort_mode: str = "default"
         self._query: str = ""
+        self._page_limit: int = _PAGE_SIZE
 
         # 加载 / 渲染合并
         self._loading: bool = False
@@ -477,7 +484,7 @@ class MarketplaceController(QObject):
     _VALID_SORTS = ("default", "downloads", "name_asc", "name_desc")
 
     def set_view(self, fields: dict) -> None:
-        """更新前端视图状态（tab/filter/query/sort/active_tags/source_filter）"""
+        """更新前端视图状态（tab/filter/query/sort/active_tags/active_sources/…）"""
         f = fields or {}
         if "tab" in f and f["tab"] in self._VALID_TABS:
             self._tab = str(f["tab"])
@@ -491,16 +498,36 @@ class MarketplaceController(QObject):
             if new_query and not explicit_filter and self._current_filter == "featured":
                 self._current_filter = "all"
                 self._active_tags = set()
+                self._tags_filtered = False
                 self._source_filter = ""
+                self._active_sources = set()
+                self._sources_filtered = False
         if "active_tags" in f:
             tags = f.get("active_tags") or []
             self._active_tags = {str(t) for t in tags if t}
+        if "tags_filtered" in f:
+            # 「默认全选」与「全部取消」的 active_tags 都是空集，用开关区分
+            self._tags_filtered = bool(f.get("tags_filtered"))
         if "source_filter" in f:
             self._source_filter = str(f.get("source_filter") or "")
+        if "active_sources" in f:
+            srcs = f.get("active_sources") or []
+            self._active_sources = {str(s) for s in srcs if s}
+        if "sources_filtered" in f:
+            self._sources_filtered = bool(f.get("sources_filtered"))
         if "sort" in f and f["sort"] in self._VALID_SORTS:
             self._sort_mode = str(f["sort"])
+        self._page_limit = _PAGE_SIZE
         self._recompute_view()
         self.changed.emit()
+
+    def load_more(self) -> dict:
+        """浏览页加载下一页：只扩大窗口，已匹配结果不变"""
+        if self._page_limit >= len(self._matched):
+            return {"ok": True, "has_more": False}
+        self._page_limit += _PAGE_SIZE
+        self.changed.emit()
+        return {"ok": True, "has_more": self._page_limit < len(self._matched)}
 
     # ── 市场数据拉取 ────────────────────────────────────────
 
@@ -820,13 +847,16 @@ class MarketplaceController(QObject):
                 tags = p.get("_cached_tags", [])
                 if not any(query in str(t).lower() for t in tags):
                     return False
-        if self._active_tags:
-            tags = set(p.get("_cached_tags", []) or [])
-            if not (tags & self._active_tags):
-                return False
+        tags = set(p.get("_cached_tags", []) or [])
+        if (self._tags_filtered or self._active_tags) and not (tags & self._active_tags):
+            return False
         source_filter = getattr(self, "_source_filter", "")
         if source_filter and p.get("_marketplace", "") != source_filter:
             return False
+        if self._sources_filtered or self._active_sources:
+            marketplace = p.get("_marketplace", "") or "未知"
+            if marketplace not in self._active_sources:
+                return False
         installed = name in self._installed_set
         has_update = self._has_update(p, installed)
         if filter_mode == "installed" and not installed:
@@ -2039,29 +2069,59 @@ class MarketplaceController(QObject):
         }
 
     def snapshot(self) -> dict:
-        """构建给前端的完整状态快照"""
+        """构建给前端的完整状态快照
+
+        列表 payload 按页下发（`_PAGE_SIZE`），避免几百个插件一次性做图标
+        解析 + JSON 传输 + 前端全量建 DOM；`matched` 仍保留全量名字。
+        """
         self._recompute_view()
         view_plugins = self._view_plugins()
-        payloads = [self._plugin_payload(p) for p in view_plugins]
-        installed_count = sum(1 for p in payloads if p["installed"])
-        updates = [p["name"] for p in payloads if p["installed"] and p["has_update"]]
-        matched_names = [p.get("name", "") for p in self._matched]
+        matched = self._matched
+        featured = self._current_filter == "featured"
+        matched_names = [p.get("name", "") for p in matched]
+        if featured:
+            # 精选页只渲染 explore 分组点名的卡片，不能被分页窗口截断
+            by_name = {p.get("name", ""): p for p in view_plugins}
+            wanted = []
+            seen = set()
+            for sec in self._explore_sections:
+                for n in sec.get("plugins", []) or []:
+                    if n in by_name and n not in seen:
+                        seen.add(n)
+                        wanted.append(n)
+            payloads = [self._plugin_payload(by_name[n]) for n in wanted]
+            has_more = False
+        else:
+            page = matched[:max(_PAGE_SIZE, self._page_limit)]
+            payloads = [self._plugin_payload(p) for p in page]
+            has_more = len(matched) > len(payloads)
+        installed_count = sum(1 for p in view_plugins if p.get("name", "") in self._installed_set)
+        updates = [
+            p.get("name", "")
+            for p in view_plugins
+            if p.get("name", "") in self._installed_set and self._has_update(p, True)
+        ]
         return {
             "tab": self._tab,
             "filter": self._current_filter,
             "query": self._query,
             "sort": self._sort_mode,
             "active_tags": sorted(self._active_tags),
+            "tags_filtered": self._tags_filtered,
             "source_filter": self._source_filter,
+            "active_sources": sorted(self._active_sources),
+            "sources_filtered": self._sources_filtered,
             "loading": self._loading,
             "has_market_data": bool(self._all_plugins),
             "plugins": payloads,
             "matched": matched_names,
+            "matched_total": len(matched_names),
+            "has_more": has_more,
             "explore": list(self._explore_sections),
             "counts": {
-                "all": len(payloads),
+                "all": len(view_plugins),
                 "installed": installed_count,
-                "uninstalled": len(payloads) - installed_count,
+                "uninstalled": len(view_plugins) - installed_count,
                 "updates": len(updates),
             },
             "updates": updates,

@@ -22,6 +22,7 @@ class CodexBudgetResolver:
             cfg_int("codex_effective_percent", 95),
             cfg_int("codex_auto_compact_limit", 0),
             cfg_int("codex_compact_reserve_percent", 25),
+            cfg_int("codex_recent_tokens", 24000),
             cfg_int("codex_user_tokens", 20000),
             cfg_int("codex_summary_tokens", 2048),
         )
