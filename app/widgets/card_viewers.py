@@ -28,6 +28,8 @@ from PyQt5.QtCore import (
     QElapsedTimer,
     QEvent,
     QObject,
+    QPoint,
+    QPointF,
     QRect,
     QSize,
     QThread,
@@ -54,6 +56,7 @@ from PyQt5.QtGui import (
     QWheelEvent,
 )
 from PyQt5.QtWidgets import (
+    QAbstractScrollArea,
     QApplication,
     QFrame,
     QHBoxLayout,
@@ -870,6 +873,9 @@ class CodeWebViewer(ServoView):
         super().__init__(parent, transparent=True, chat_owner=owner)
         self._ignore_multi_touch = False
         self._full_card_height = False
+        self._selection_area: QAbstractScrollArea | None = None
+        self._selection_pos = QPoint()
+        self._selection_timer: QTimer | None = None
         self._band_pending = None
         self._band_target = 0
         self._band_input = []
@@ -1483,6 +1489,8 @@ class CodeWebViewer(ServoView):
 
     def event(self, event):
         kind = event.type()
+        if kind in (QEvent.UngrabMouse, QEvent.WindowDeactivate, QEvent.Hide):
+            self._stop_selection_scroll()
         if kind in (QEvent.ShortcutOverride, QEvent.KeyPress) and event.matches(QKeySequence.Copy):
             page = self.page()
             selected = page.selectedText() if page else ""
@@ -1853,6 +1861,7 @@ class CodeWebViewer(ServoView):
         for name in ("_render_timer", "_resize_unlock_timer", "_finish_measure_timer", "_thaw_measure_timer"):
             if (timer := self.__dict__.get(name)) is not None:
                 timer.stop()
+        self._stop_selection_scroll()
         self._cancel_pending_export()
         self._tool_body_pending = {}
         try:
@@ -13292,14 +13301,7 @@ class CodeWebViewer(ServoView):
         AttributeError 被吞后滚轮静默失效。沿父链找持 _parent 的 MessageCard。
         """
         try:
-            node = self.parent()
-            card = None
-            while node is not None:
-                if hasattr(node, "_parent"):
-                    card = node
-                    break
-                node = node.parent()
-            scroll_area = card._parent.chat_scroll_area if card is not None else None
+            scroll_area = self._chat_scroll_area()
             if scroll_area is None:
                 return False
             dy = event.pixelDelta().y() or event.angleDelta().y()
@@ -13313,9 +13315,107 @@ class CodeWebViewer(ServoView):
             pass
         return False
 
+    def _chat_scroll_area(self) -> QAbstractScrollArea | None:
+        node = self.parent()
+        while node is not None:
+            if hasattr(node, "_parent"):
+                return getattr(node._parent, "chat_scroll_area", None)
+            node = node.parent()
+        return None
+
+    def _stop_selection_scroll(self) -> None:
+        area = self.__dict__.get("_selection_area")
+        if area is None:
+            return
+        self._selection_area = None
+        if self._selection_timer is not None:
+            self._selection_timer.stop()
+        with contextlib.suppress(RuntimeError, TypeError):
+            area.verticalScrollBar().valueChanged.disconnect(self._extend_selection)
+
+    def _extend_selection(self) -> None:
+        # 外层滚动不会产生鼠标移动。按视口中的固定位置重算正文坐标，
+        # 复用切换绘制带时的事件合并和延迟投递，避免命中上一屏。
+        area = self._selection_area
+        if area is not None:
+            viewport = area.viewport()
+            y = max(0, min(self._selection_pos.y(), viewport.height() - 1))
+            point = self.mapFrom(viewport, QPoint(self._selection_pos.x(), y))
+            self._send_pointer("move", QPointF(point), clamp_drag=True)
+
+    def _selection_scroll_step(self, area: QAbstractScrollArea) -> int:
+        viewport = area.viewport()
+        height = viewport.height()
+        edge = min(36, height // 4)
+        y = self._selection_pos.y()
+        distance = min(y, height - 1 - y)
+        if distance >= edge:
+            return 0
+        # 越靠边越快。正文首尾露出即停，选区不跨卡。
+        speed = min(40, edge - distance)
+        top = self.mapTo(viewport, QPoint()).y()
+        if y < height // 2:
+            return max(-speed, min(0, top))
+        return min(speed, max(0, top + self.height() - height))
+
+    def _scroll_selection_edge(self) -> None:
+        area = self._selection_area
+        if area is None:
+            return
+        step = self._selection_scroll_step(area)
+        if step:
+            # 走聊天区的像素滚轮路径，让流式跟随识别这次主动滚动。
+            viewport = area.viewport()
+            pos = self._selection_pos
+            wheel = QWheelEvent(
+                QPointF(pos),
+                QPointF(viewport.mapToGlobal(pos)),
+                QPoint(0, -step),
+                QPoint(),
+                Qt.LeftButton,
+                Qt.NoModifier,
+                Qt.ScrollUpdate,
+                False,
+            )
+            if self._route_wheel_to_chat_area(wheel):
+                return
+        if self._selection_timer is not None:
+            self._selection_timer.stop()
+
     def mousePressEvent(self, event):
         self._wheel_inner_armed = True
+        if self._full_card_height and event.button() == Qt.LeftButton:
+            self._stop_selection_scroll()
+            area = self._chat_scroll_area()
+            if area is not None and area.viewport().isAncestorOf(self):
+                self._selection_area = area
+                self._selection_pos = self.mapTo(area.viewport(), event.pos())
+                area.verticalScrollBar().valueChanged.connect(self._extend_selection)
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        area = self._selection_area
+        if area is None or not event.buttons() & Qt.LeftButton:
+            self._stop_selection_scroll()
+            super().mouseMoveEvent(event)
+            return
+        self._selection_pos = self.mapTo(area.viewport(), event.pos())
+        if self._selection_scroll_step(area):
+            if self._selection_timer is None:
+                self._selection_timer = QTimer(self)
+                self._selection_timer.setInterval(20)
+                self._selection_timer.timeout.connect(self._scroll_selection_edge)
+            if not self._selection_timer.isActive():
+                self._selection_timer.start()
+        elif self._selection_timer is not None:
+            self._selection_timer.stop()
+        self._extend_selection()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._stop_selection_scroll()
+        super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event):
         self._wheel_inner_armed = False
@@ -13342,6 +13442,7 @@ class CodeWebViewer(ServoView):
         清理 CodeWebViewer 持有的资源，防止内存泄漏。
         应该在删除 viewer 前调用，或者在 deleteLater 中自动调用。
         """
+        self._stop_selection_scroll()
         self._cancel_pending_export()
         self._page_skeleton = None
 
