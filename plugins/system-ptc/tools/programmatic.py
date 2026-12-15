@@ -32,8 +32,8 @@ _SCHEMA = {
             "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000。"
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
             "tools.call(name,args) 返回 {ok,error,data,text,code?}；tools.require/tools.xxx 失败抛错可 try/catch，成功直接返回数据本体。"
-            "Promise.all 参数中的快捷方式会立即同步执行；tools.defer 将连续的安全只读调用并发调度，其余按序执行。"
-            "tools.batch(name,argsList,{concurrency,settle}) 一次提交整批；默认自动并行安全只读工具，显式 concurrency>1 可并发同一工具但须保证互不冲突，每项仍单独授权。每批请求上限 2 MiB。"
+            "Promise.all 参数中的快捷方式会立即同步执行；tools.defer 将连续的安全只读调用并发调度，其余按序执行。parallel 混入非白名单工具会逐项返回 parallel_not_allowed；预算不足时批量结果用一条带跳过数的错误行收尾。"
+            "tools.batch(name,argsList,{concurrency,settle}) 一次提交整批；默认自动并行安全只读工具，显式 concurrency>1 可并发同一工具但须保证互不冲突，每项仍单独授权。每批请求上限 2 MiB。预算不足时尾部以一条含 start_index/skipped_count 的错误汇总未执行项。"
             "tools.readAll/globAll/listAll 自动翻页；tools.budget() 查剩余调用、查询与时间。"
             "await sleep(ms) 等待；artifact(path,desc) 或 tools.artifact(path,desc) 加入成果栏；TextEncoder/TextDecoder/structuredClone 可用。"
             "最多 128 次调用、256 次目录查询、8 MiB 累计回传；调用、查询和结果超限返回可捕获错误码。权限拒绝、取消、超时、目标替换和递归仍会中止；Hook 拦截可跳过；禁止 Node。"
@@ -165,6 +165,9 @@ def _parallel(jobs, lookup, run, max_workers=_PARALLELISM):
             continue
         planned.append((entry, job.get("args", {}), None))
 
+    if not planned:
+        return
+
     def execute(item):
         entry, args, error = item
         if error:
@@ -277,6 +280,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
         nonlocal calls
         allowed = min(max(0, count), max(0, _MAX_CALLS - calls))
         calls += allowed
+        progress["call_budget_used"] = calls
         return allowed
 
     def run(op, name, args):
@@ -304,7 +308,8 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             data = json.dumps(reply, ensure_ascii=False).encode()
 
         replacement = None
-        if len(data) > 1024 * 1024:
+        control_reply = reply.get("code") in {"call_limit", "result_budget_exceeded"}
+        if not control_reply and len(data) > 1024 * 1024:
             rejected_result_bytes += len(data)
             replacement = failure(
                 "result_too_large",
@@ -312,7 +317,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 original_bytes=len(data),
                 limit_bytes=1024 * 1024,
             )
-        elif len(data) > max(0, remaining - reserve_bytes):
+        elif not control_reply and len(data) > max(0, remaining - reserve_bytes):
             rejected_result_bytes += len(data)
             result_budget_exhausted = True
             replacement = failure(
@@ -323,7 +328,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             )
         if replacement is not None:
             data = json.dumps(replacement, ensure_ascii=False).encode()
-        else:
+        elif not control_reply:
             remaining -= len(data)
 
         bridge_response_bytes += len(data)
@@ -341,11 +346,25 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
         progress["bridge_response_bytes"] = bridge_response_bytes
         return data
 
-    def call_limit_reply():
-        return failure("call_limit", f"本次脚本最多调用 {_MAX_CALLS} 次工具，已返回已完成结果")
+    def call_limit_reply(skipped_count=None, start_index=None):
+        details = {}
+        if skipped_count is not None:
+            details["skipped_count"] = skipped_count
+        if start_index is not None:
+            details["start_index"] = start_index
+        return failure(
+            "call_limit",
+            f"本次脚本最多调用 {_MAX_CALLS} 次工具，已返回已完成结果",
+            **details,
+        )
 
-    def result_limit_reply():
-        return failure("result_budget_exceeded", "累计工具回传预算已用完，请输出已收集结果")
+    def result_limit_reply(skipped_count=None, start_index=None):
+        details = {}
+        if skipped_count is not None:
+            details["skipped_count"] = skipped_count
+        if start_index is not None:
+            details["start_index"] = start_index
+        return failure("result_budget_exceeded", "累计工具回传预算已用完，请输出已收集结果", **details)
 
     while True:
         check()
@@ -357,8 +376,11 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             bridge_request_bytes += len(payload.encode())
             progress["bridge_request_bytes"] = bridge_request_bytes
         if frame.startswith(b"~"):
+            snapshot = json.loads(payload)
             progress["emits"] += 1
-            progress["preview"] = payload[:500] + ("…" if len(payload) > 500 else "")
+            progress["last_emit"] = snapshot
+            progress["last_emit_original_bytes"] = snapshot.get("original_bytes", 0)
+            progress["last_emit_truncated"] = snapshot.get("truncated", False)
             if progress["emits"] > 1:
                 progress["warning"] = f"emit/text 调用了 {progress['emits']} 次，只返回最后一次"
             continue
@@ -427,6 +449,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 data = encode(result_limit_reply())
             else:
                 queries += 1
+                progress["queries"] = queries
                 data = encode(run(op, name, args))
         elif op == "batch":
             rows = args.get("jobs") if isinstance(args, dict) else None
@@ -443,17 +466,19 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             concurrency = requested or (_PARALLELISM if safe_parallel else 1)
             concurrency = min(concurrency, len(rows))
             parts = []
-            envelope_bytes = len(b'{"ok":true,"value":[]}')
+            remaining_calls = max(0, _MAX_CALLS - calls)
+            max_return_rows = min(len(rows), remaining_calls) + int(len(rows) > remaining_calls)
+            envelope_bytes = len(b'{"ok":true,"value":[]}') + max_return_rows - 1
             offset = 0
             failed_chunk = False
             while offset < len(rows):
                 if result_budget_exhausted:
-                    parts.extend(encode(result_limit_reply(), envelope_bytes) for _ in rows[offset:])
+                    parts.append(encode(result_limit_reply(len(rows) - offset, offset), envelope_bytes))
                     break
                 wanted = min(concurrency, len(rows) - offset)
                 allowed = reserve_calls(wanted)
                 if allowed == 0:
-                    parts.extend(encode(call_limit_reply(), envelope_bytes) for _ in rows[offset:])
+                    parts.append(encode(call_limit_reply(len(rows) - offset, offset), envelope_bytes))
                     break
                 chunk = rows[offset : offset + allowed]
                 if requested and requested > 1:
@@ -474,8 +499,11 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 offset += allowed
                 if settle is False and failed_chunk:
                     break
+                if result_budget_exhausted and offset < len(rows):
+                    parts.append(encode(result_limit_reply(len(rows) - offset, offset), envelope_bytes))
+                    break
                 if allowed < wanted:
-                    parts.extend(encode(call_limit_reply(), envelope_bytes) for _ in rows[offset:])
+                    parts.append(encode(call_limit_reply(len(rows) - offset, offset), envelope_bytes))
                     break
             data = encode_batch(parts)
         elif op in ("call", "parallel", "defer"):
@@ -483,24 +511,30 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             if op in ("parallel", "defer") and (not isinstance(jobs, list) or not jobs):
                 raise ValueError("并行需要非空调用数组")
             if jobs:
+                remaining_calls = max(0, _MAX_CALLS - calls)
+                max_return_rows = (
+                    1
+                    if result_budget_exhausted
+                    else (min(len(jobs), remaining_calls) + int(len(jobs) > remaining_calls))
+                )
+                envelope_bytes = 2 + max_return_rows - 1
                 if result_budget_exhausted:
-                    envelope_bytes = 2
-                    parts = [encode(result_limit_reply(), envelope_bytes) for _ in jobs]
+                    parts = [encode(result_limit_reply(len(jobs), 0), envelope_bytes)]
                 else:
                     allowed = reserve_calls(len(jobs))
                     active = jobs[:allowed]
                     runner = _parallel(active, lookup, run) if op == "parallel" else _run_batch(active, lookup, run)
-                    envelope_bytes = 2
                     parts = []
                     for index, item in enumerate(runner):
                         parts.append(encode(item, envelope_bytes))
                         if result_budget_exhausted:
                             runner.close()
-                            parts.extend(
-                                encode(result_limit_reply(), envelope_bytes) for _ in range(allowed - index - 1)
-                            )
+                            skipped = len(jobs) - index - 1
+                            if skipped:
+                                parts.append(encode(result_limit_reply(skipped, index + 1), envelope_bytes))
                             break
-                    parts.extend(encode(call_limit_reply(), envelope_bytes) for _ in jobs[allowed:])
+                    if not result_budget_exhausted and allowed < len(jobs):
+                        parts.append(encode(call_limit_reply(len(jobs) - allowed, allowed), envelope_bytes))
                 data = b"[" + b",".join(parts) + b"]"
                 overhead = len(data) - sum(map(len, parts))
                 remaining = max(0, remaining - overhead)
@@ -565,15 +599,28 @@ def _trace_summary(dispatch, started, progress=None):
                 for key in (
                     "bridge_request_bytes",
                     "bridge_response_bytes",
+                    "call_budget_used",
+                    "queries",
                     "rejected_result_bytes",
                     "result_budget_exhausted",
                     "emits",
+                    "last_emit_original_bytes",
+                    "last_emit_truncated",
                     "warning",
                 )
                 if key in progress
             }
         )
     return summary
+
+
+def _partial_emit_note(progress):
+    snapshot = progress.get("last_emit")
+    if not isinstance(snapshot, dict):
+        return ""
+    serialized = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+    limit_kib = snapshot.get("limit_bytes", 8 * 1024) / 1024
+    return f"\n失败前最后一次 emit 快照（预算 {limit_kib:g} KiB）：{serialized}"
 
 
 def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=None):
@@ -624,7 +671,7 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
         ),
         daemon=True,
     )
-    progress = {"emits": 0, "preview": ""}
+    progress = {"emits": 0, "last_emit": None, "call_budget_used": 0, "queries": 0}
     started = time.monotonic()
     try:
         proc.start()
@@ -643,12 +690,16 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
         result.data.update(_trace_summary(dispatch, started, progress))
         return result
     except EOFError:
-        return ToolResult(False, error="本地 PTC 进程异常退出", data=_trace_summary(dispatch, started, progress))
+        note = _partial_emit_note(progress)
+        return ToolResult(
+            False,
+            error=f"本地 PTC 进程异常退出{note}",
+            data=_trace_summary(dispatch, started, progress),
+        )
     except Exception as exc:
         message = str(exc)[:1600]
-        if progress["preview"]:
-            message += f"\n失败前最后一次 emit：{progress['preview']}"
-        return ToolResult(False, error=f"本地 PTC：{message}", data=_trace_summary(dispatch, started, progress))
+        note = _partial_emit_note(progress)
+        return ToolResult(False, error=f"本地 PTC：{message}{note}", data=_trace_summary(dispatch, started, progress))
     finally:
         child.close()
         parent.close()

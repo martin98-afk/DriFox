@@ -35,27 +35,65 @@ function outcome(reply) {
     }});
     return row;
 }
+let __ptc_call_limit_hit = false;
+let __ptc_query_limit_hit = false;
+let __ptc_result_limit_hit = false;
+function __ptc_limit_reply(code, skipped_count = 1, start_index = 0) {
+    const messages = {
+        call_limit: '本次脚本最多调用 128 次工具，已返回已完成结果',
+        query_limit: '本次脚本最多查询 256 次工具目录',
+        result_budget_exceeded: '累计工具回传预算已用完，请输出已收集结果',
+    };
+    return {
+        ok:false,
+        code,
+        error:messages[code],
+        text:'',
+        data:null,
+        skipped_count,
+        start_index,
+    };
+}
+function __ptc_short_circuit(count = 1) {
+    if (__ptc_result_limit_hit) return __ptc_limit_reply('result_budget_exceeded', count);
+    if (__ptc_call_limit_hit) return __ptc_limit_reply('call_limit', count);
+    return null;
+}
+function __ptc_remember_limits(reply) {
+    const rows = Array.isArray(reply) ? reply : reply && Array.isArray(reply.value) ? reply.value : [reply];
+    for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        if (row.code === 'call_limit') __ptc_call_limit_hit = true;
+        if (row.code === 'query_limit') __ptc_query_limit_hit = true;
+        if (row.code === 'result_budget_exceeded') __ptc_result_limit_hit = true;
+    }
+    return reply;
+}
 let collecting = false;
 function invoke(name, args = {}, strict = false) {
     if (collecting) return {name, args};
-    const reply = request('call', name, args);
+    const limited = __ptc_short_circuit();
+    if (limited) return strict ? unwrap(limited) : outcome(limited);
+    const reply = __ptc_remember_limits(request('call', name, args));
     return strict ? unwrap(reply) : outcome(reply);
 }
 function parallel(jobs) {
     if (collecting || !Array.isArray(jobs)) throw new Error('并行需要非嵌套调用数组');
     if (!jobs.length) return [];
+    const limited = __ptc_short_circuit(jobs.length);
+    if (limited) return [outcome(limited)];
     let rows;
     collecting = true;
     try { rows = jobs.map(job => typeof job === 'function' ? job() : job); }
     finally { collecting = false; }
-    const reply = request('parallel', null, {jobs:rows});
+    const reply = __ptc_remember_limits(request('parallel', null, {jobs:rows}));
     if (!Array.isArray(reply)) {
         throw Object.assign(new Error((reply && reply.error) || '并行调用失败'), {code: reply && reply.code});
     }
     return reply.map(outcome);
 }
-function pagedResult(kind, value, count, truncated, next, legacy) {
-    const result = {kind, value, count, truncated, next};
+function pagedResult(kind, value, count, truncated, next, legacy, error = null) {
+    const result = {kind, value, count, truncated, next, error};
     for (const [key, item] of Object.entries(legacy)) {
         Object.defineProperty(result, key, {value:item, enumerable:false});
     }
@@ -67,12 +105,19 @@ function readAll(options = {}) {
     if (!Number.isInteger(maxLines) || maxLines < 1) throw new Error('readAll 的 maxLines 必须是正整数');
     if (!Number.isInteger(startline) || startline < 1) throw new Error('readAll 的 startline 必须是正整数');
     const parts = [];
-    let cursor = startline, saved = 0, next = null;
+    let cursor = startline, saved = 0, next = null, error = null;
     while (saved < maxLines) {
         const want = Math.min(500, maxLines - saved);
         const args = {path, startline: cursor, endline: cursor + want - 1};
         if (options.show_line_numbers) args.show_line_numbers = true;
-        const page = tools.read(args);
+        let page;
+        try {
+            page = tools.read(args);
+        } catch (cause) {
+            error = {code:cause.code || 'tool_error', message:String(cause.message || cause)};
+            next = cursor;
+            break;
+        }
         const body = page.text ?? '';
         const got = page.line_count ?? (body === '' ? 0 : body.split('\\n').length);
         if (got) parts.push(body);
@@ -82,7 +127,7 @@ function readAll(options = {}) {
         cursor = next;
     }
     const value = parts.join('\\n');
-    return pagedResult('text', value, saved, next !== null, next, {text:value, lines:saved, next_startline:next});
+    return pagedResult('text', value, saved, next !== null, next, {text:value, lines:saved, next_startline:next}, error);
 }
 function globAll(options = {}) {
     const {total = 500, limit = 500, ...rest} = options;
@@ -90,35 +135,52 @@ function globAll(options = {}) {
     if (!Number.isInteger(total) || total < 1) throw new Error('globAll 的 total 必须是正整数');
     const perPage = Number.isInteger(limit) && limit > 0 ? Math.min(500, limit) : 500;
     const items = [];
-    let offset = rest.offset ?? 0, next = null;
+    let offset = rest.offset ?? 0, next = null, error = null;
     while (items.length < total) {
-        const page = tools.glob({...rest, offset, limit: Math.min(perPage, total - items.length)});
+        let page;
+        try {
+            page = tools.glob({...rest, offset, limit: Math.min(perPage, total - items.length)});
+        } catch (cause) {
+            error = {code:cause.code || 'tool_error', message:String(cause.message || cause)};
+            next = offset;
+            break;
+        }
         items.push(...(page.items || []));
         next = page.next_offset ?? null;
         if (next === null || next <= offset || items.length >= total) break;
         offset = next;
     }
-    return pagedResult('items', items, items.length, next !== null, next, {items, next_offset:next});
+    return pagedResult('items', items, items.length, next !== null, next, {items, next_offset:next}, error);
 }
 function listAll(options = {}) {
     const {total = 500, limit = 500, ...rest} = options;
     if (!Number.isInteger(total) || total < 1) throw new Error('listAll 的 total 必须是正整数');
     const perPage = Number.isInteger(limit) && limit > 0 ? Math.min(500, limit) : 500;
     const items = [];
-    let offset = rest.offset ?? 0, next = null;
+    let offset = rest.offset ?? 0, next = null, error = null;
     while (items.length < total) {
-        const page = tools.list({...rest, offset, limit: Math.min(perPage, total - items.length)});
+        let page;
+        try {
+            page = tools.list({...rest, offset, limit: Math.min(perPage, total - items.length)});
+        } catch (cause) {
+            error = {code:cause.code || 'tool_error', message:String(cause.message || cause)};
+            next = offset;
+            break;
+        }
         items.push(...(page.items || []));
         next = page.next_offset ?? null;
         if (next === null || next <= offset || items.length >= total) break;
         offset = next;
     }
-    return pagedResult('items', items, items.length, next !== null, next, {items, next_offset:next});
+    return pagedResult('items', items, items.length, next !== null, next, {items, next_offset:next}, error);
 }
 function budget() {
-    const info = unwrap(request('budget', null, {}));
+    const info = unwrap(__ptc_remember_limits(request('budget', null, {})));
     info.pending_calls = __pending.size;
     info.remaining_calls = Math.max(0, info.remaining_calls - info.pending_calls);
+    if (info.remaining_calls === 0) __ptc_call_limit_hit = true;
+    if (info.remaining_queries === 0) __ptc_query_limit_hit = true;
+    if (info.remaining_result_bytes === 0) __ptc_result_limit_hit = true;
     return info;
 }
 // 单次桥接完成一整批调用。默认由宿主按工具声明自动选择并行或串行。
@@ -131,16 +193,28 @@ async function batch(name, rows, options = {}) {
         throw new Error('tools.batch concurrency 必须为 1–8');
     }
     if (!rows.length) return [];
-    const reply = request('batch', name, {
+    const limited = __ptc_short_circuit(rows.length);
+    if (limited) {
+        const results = [outcome(limited)];
+        if (options.settle === false) throw Object.assign(new Error(limited.error), results[0]);
+        return results;
+    }
+    const reply = __ptc_remember_limits(request('batch', name, {
         jobs: rows.map(args => ({args})),
         concurrency: requested ?? null,
         settle: options.settle !== false,
-    });
+    }));
     if (!reply.ok) throw Object.assign(new Error(reply.error), reply);
     const results = (reply.value || []).map(outcome);
     if (options.settle === false) {
         const failed = results.find(row => !row.ok);
-        if (failed) throw Object.assign(new Error(failed.error || '批次工具调用失败'), failed);
+        if (failed) {
+            throw Object.assign(new Error(failed.error || '批次工具调用失败'), {
+                ...failed,
+                results,
+                completed:results.filter(row => row.ok),
+            });
+        }
     }
     return results;
 }
@@ -184,8 +258,12 @@ class ToolPromise extends Promise {
 }
 function defer(name, args = {}) {
     if (typeof name !== 'string' || !name) throw new Error('defer 需要工具名');
+    const limited = __ptc_short_circuit();
+    if (limited) {
+        return new ToolPromise((resolve, reject) => reject(Object.assign(new Error(limited.error), outcome(limited))));
+    }
     // 登记时固定 JSON 快照，循环复用参数不会改变已排队的写入目标。
-    const snapshot = JSON.parse(JSON.stringify(args));
+    const snapshot = JSON.parse(serializeOutput(args));
     const id = ++__seq;
     return new ToolPromise((resolve, reject) => {
         __pending.set(id, {name, args:snapshot, resolve, reject});
@@ -218,8 +296,15 @@ function __flush() {
     const jobs = [];
     for (const [id, item] of __pending) jobs.push({id, name: item.name, args: item.args});
     if (!jobs.length) return false;
-    const replies = request('defer', null, {jobs});
-    jobs.forEach(({id}, i) => __settle(id, Array.isArray(replies) ? replies[i] : replies));
+    const replies = __ptc_remember_limits(request('defer', null, {jobs}));
+    const fallback = Array.isArray(replies) && replies.length ? replies[replies.length - 1] : replies;
+    jobs.forEach(({id}, i) => {
+        let reply = Array.isArray(replies) ? (replies[i] || fallback) : replies;
+        if (Array.isArray(replies) && i >= replies.length && fallback && fallback.skipped_count) {
+            reply = {...fallback, start_index:i, skipped_count:1};
+        }
+        __settle(id, reply);
+    });
     return true;
 }
 const tools = new Proxy(Object.create(null), {
@@ -229,9 +314,15 @@ const tools = new Proxy(Object.create(null), {
         if (key === 'parallel') return parallel;
         if (key === 'defer') return defer;
         if (key === 'batch') return batch;
-        if (key === 'names') return () => unwrap(request('names', null, {}));
-        if (key === 'schema') return name => unwrap(request('schema', name, {}));
-        if (key === 'search') return query => unwrap(request('search', query, {}));
+        if (key === 'names') return () => __ptc_query_limit_hit
+            ? unwrap(__ptc_limit_reply('query_limit'))
+            : unwrap(__ptc_remember_limits(request('names', null, {})));
+        if (key === 'schema') return name => __ptc_query_limit_hit
+            ? unwrap(__ptc_limit_reply('query_limit'))
+            : unwrap(__ptc_remember_limits(request('schema', name, {})));
+        if (key === 'search') return query => __ptc_query_limit_hit
+            ? unwrap(__ptc_limit_reply('query_limit'))
+            : unwrap(__ptc_remember_limits(request('search', query, {})));
         if (key === 'readAll') return readAll;
         if (key === 'globAll') return globAll;
         if (key === 'listAll') return listAll;
@@ -241,8 +332,16 @@ const tools = new Proxy(Object.create(null), {
         return args => invoke(key, args, true);
     }
 });
-function searchTools(query) { return unwrap(request('search', query, {})); }
-function describeTool(name) { return unwrap(request('schema', name, {})); }
+function searchTools(query) {
+    return __ptc_query_limit_hit
+        ? unwrap(__ptc_limit_reply('query_limit'))
+        : unwrap(__ptc_remember_limits(request('search', query, {})));
+}
+function describeTool(name) {
+    return __ptc_query_limit_hit
+        ? unwrap(__ptc_limit_reply('query_limit'))
+        : unwrap(__ptc_remember_limits(request('schema', name, {})));
+}
 function toolText(result) {
     if (!result) return '';
     if (typeof result.text === 'string') return result.text;
@@ -278,6 +377,39 @@ function serializeOutput(value) {
         throw error;
     }
 }
+function __utf8Length(value) {
+    let bytes = 0;
+    for (const character of value) {
+        const code = character.codePointAt(0);
+        bytes += code <= 0x7F ? 1 : code <= 0x7FF ? 2 : code <= 0xFFFF ? 3 : 4;
+    }
+    return bytes;
+}
+function __progressSnapshot(serialized) {
+    const limit = __ptc_progress_limit;
+    const originalBytes = __utf8Length(serialized);
+    if (originalBytes + 256 <= limit) {
+        return JSON.stringify({truncated:false, original_bytes:originalBytes, limit_bytes:limit, value:JSON.parse(serialized)});
+    }
+    let chars = Math.max(1, Math.floor((limit - 256) / 4));
+    while (chars > 0) {
+        let head = serialized.slice(0, chars);
+        let tail = serialized.slice(-chars);
+        if (/[\\uD800-\\uDBFF]$/.test(head)) head = head.slice(0, -1);
+        if (/^[\\uDC00-\\uDFFF]/.test(tail)) tail = tail.slice(1);
+        const event = {
+            truncated:true,
+            original_bytes:originalBytes,
+            limit_bytes:limit,
+            preview:head + '\\n…\\n' + tail,
+            preview_omitted_bytes:Math.max(0, originalBytes - __utf8Length(head) - __utf8Length(tail)),
+        };
+        const payload = JSON.stringify(event);
+        if (__utf8Length(payload) <= limit) return payload;
+        chars = Math.floor(chars / 2);
+    }
+    return JSON.stringify({truncated:true, original_bytes:originalBytes, limit_bytes:limit});
+}
 let emitted = false, serializedOutput, emitCount = 0;
 function emit(value) {
     if (value === undefined) throw new TypeError('emit(undefined) 不支持，请显式传 null');
@@ -286,7 +418,7 @@ function emit(value) {
     serializedOutput = serialized;
     emitCount++;
     // 硬超时可能直接结束子进程，提前把有限的进度摘要交给父进程。
-    __progress(serialized.slice(0, 501).replace(/[\\uD800-\\uDBFF]$/, ''));
+    __progress(__progressSnapshot(serialized));
 }
 function text(value) { emit(String(value)); }
 function image(block) {
@@ -387,6 +519,18 @@ def _describe_error(message, stack, program):
         frames.append((match.group("fn") or "", line_no))
     first = next((row.strip() for row in (message or "").splitlines() if row.strip()), "脚本错误")
     if not frames:
+        serialization_error = any(
+            marker in first
+            for marker in ("BigInt 输出", "Map 输出", "Set 输出", "输出包含循环引用", "输出值为 undefined")
+        )
+        if serialization_error:
+            last_line = next(
+                ((index, line.strip()) for index, line in reversed(list(enumerate(lines, 1))) if line.strip()),
+                None,
+            )
+            if last_line:
+                line_no, source = last_line
+                return f"{first}\n  第 {line_no} 行: {source[:240]}（检查返回值序列化）"
         return first
     line_no = frames[0][1]
     source = lines[line_no - 1].strip()
@@ -461,13 +605,19 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
             return None
 
         def progress(frame):
-            if isinstance(frame, str):
-                pipe.send_bytes(b"~" + frame[:501].encode("utf-8", "replace"))
+            if not isinstance(frame, str):
+                return
+            payload = frame.encode("utf-8", "replace")
+            snapshot_limit = min(output_limit, 8 * 1024)
+            if len(payload) > snapshot_limit:
+                payload = _bounded_output(frame, snapshot_limit)
+            pipe.send_bytes(b"~" + payload)
 
         vm = quickjs.Context()
         # QuickJS time limits disable Python callbacks; the parent enforces the deadline and kills this process.
         vm.set_memory_limit(64 * 1024 * 1024)
         vm.set_max_stack_size(256 * 1024)
+        vm.set("__ptc_progress_limit", min(output_limit, 8 * 1024))
         vm.add_callable("__call", call)
         vm.add_callable("__image", image)
         vm.add_callable("__artifact", artifact_frame)

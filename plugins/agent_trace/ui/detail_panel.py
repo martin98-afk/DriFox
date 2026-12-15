@@ -869,6 +869,14 @@ class DetailPanel(QWidget):
                 rows.append(("脚本提示", str(warning)))
             if ptc.get("result_budget_exhausted"):
                 rows.append(("回传预算", "已耗尽"))
+            emit_bytes = ptc.get("last_emit_original_bytes")
+            if isinstance(emit_bytes, (int, float)) and emit_bytes > 0:
+                suffix = "，摘要已截断" if ptc.get("last_emit_truncated") else ""
+                rows.append(("最近 emit 快照", f"{emit_bytes:,.0f} B{suffix}"))
+            for key, title in (("call_budget_used", "工具调用预算"), ("queries", "目录查询")):
+                value = ptc.get(key)
+                if isinstance(value, (int, float)):
+                    rows.append((title, f"{value:,.0f}"))
             for key, title in (
                 ("bridge_request_bytes", "桥接请求"),
                 ("bridge_response_bytes", "桥接回传"),
