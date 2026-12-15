@@ -2,6 +2,7 @@
 
 import json
 import multiprocessing
+import sys
 import time
 from pathlib import Path
 
@@ -545,6 +546,8 @@ def test_error_location_and_last_emit(worker):
     assert "第 2 行" in out and "a.missing" in out, out
     out = invoke(worker, "emit({done:1});\nnull.x;")
     assert "第 2 行" in out and "失败前最后一次 emit" in out and '{"done":1}' in out, out
+
+
 def _invoke_programmatic(worker, payload):
     worker._current_tool_calls = {
         "p": {"id": "p", "type": "function", "function": {"name": "programmatic", "arguments": json.dumps(payload)}}
@@ -552,6 +555,7 @@ def _invoke_programmatic(worker, payload):
     rows = worker._execute_all_tools()
     assert len(rows) == 1 and rows[0]["tool_call_id"] == "p", rows
     return rows[0]["content"]
+
 
 def test_script_file_reuse_and_args(worker, tmp_path):
     scripts = tmp_path / "scripts"
@@ -561,18 +565,26 @@ def test_script_file_reuse_and_args(worker, tmp_path):
         "emit({files: files.length, tag: args.tag ?? null, doubled: (args.n || 0) * 2});\n",
         encoding="utf-8",
     )
-    out = _invoke_programmatic(worker, {
-        "description": "复用保存的脚本",
-        "script": "scripts/count.js",
-        "args": {"tag": "x", "n": 4},
-    })
+    out = _invoke_programmatic(
+        worker,
+        {
+            "description": "复用保存的脚本",
+            "script": "scripts/count.js",
+            "args": {"tag": "x", "n": 4},
+        },
+    )
     assert json.loads(out) == {"files": 2, "tag": "x", "doubled": 8}, out
-    absolute = _invoke_programmatic(worker, {
-        "description": "绝对路径脚本",
-        "script": str(scripts / "count.js"),
-    })
+    absolute = _invoke_programmatic(
+        worker,
+        {
+            "description": "绝对路径脚本",
+            "script": str(scripts / "count.js"),
+        },
+    )
     assert json.loads(absolute) == {"files": 2, "tag": None, "doubled": 0}, absolute
-    inline = _invoke_programmatic(worker, {"description": "内联脚本读 args", "code": "emit(args.v + 1)", "args": {"v": 41}})
+    inline = _invoke_programmatic(
+        worker, {"description": "内联脚本读 args", "code": "emit(args.v + 1)", "args": {"v": 41}}
+    )
     assert json.loads(inline) == 42, inline
     missing = _invoke_programmatic(worker, {"description": "找不到脚本", "script": "scripts/none.js"})
     assert "读取脚本失败" in missing, missing
@@ -583,13 +595,23 @@ def test_script_file_reuse_and_args(worker, tmp_path):
     bad_args = _invoke_programmatic(worker, {"description": "参数类型", "code": "emit(1)", "args": [1]})
     assert "args" in bad_args, bad_args
 
+
 def test_artifact_and_output_budget(worker, tmp_path):
     (tmp_path / "deliver.txt").write_text("hello", encoding="utf-8")
     worker._current_tool_calls = {
-        "p": {"id": "p", "type": "function", "function": {"name": "programmatic", "arguments": json.dumps({
-            "description": "交付成果",
-            "code": "artifact('deliver.txt', '说明'); artifact('missing.txt', '不存在'); emit(1)",
-        })}}
+        "p": {
+            "id": "p",
+            "type": "function",
+            "function": {
+                "name": "programmatic",
+                "arguments": json.dumps(
+                    {
+                        "description": "交付成果",
+                        "code": "artifact('deliver.txt', '说明'); artifact('missing.txt', '不存在'); emit(1)",
+                    }
+                ),
+            },
+        }
     }
     rows = worker._execute_all_tools()
     assert len(rows) == 1 and json.loads(rows[0]["content"]) == 1, rows
@@ -602,5 +624,135 @@ def test_artifact_and_output_budget(worker, tmp_path):
     assert len(truncated.encode()) <= 32 * 1024, len(truncated.encode())
     bigger = invoke(worker, "// timeout_ms: 20000, max_output_tokens: 12000\nemit('x'.repeat(40000))")
     assert json.loads(bigger) == "x" * 40000, len(bigger)
-    expect = json.loads(invoke(worker, "emit({ok: tools.call('read',{path:'b.py'}).data.text, plain: tools.read({path:'b.py'}).text})"))
+    expect = json.loads(
+        invoke(worker, "emit({ok: tools.call('read',{path:'b.py'}).data.text, plain: tools.read({path:'b.py'}).text})")
+    )
     assert expect == {"ok": "x = 42", "plain": "x = 42"}, expect
+
+
+def test_defer_overlap_and_write_order(worker, monkeypatch):
+    import threading
+
+    expose(worker, "write")
+    barrier = threading.Barrier(3, timeout=3)
+    entry = ToolRegistry.get_instance().get("read")
+    original = entry.impl
+
+    def observed(tool_ctx, **kw):
+        if kw.get("endline") == 1:
+            barrier.wait()
+        return original(tool_ctx, **kw)
+
+    monkeypatch.setattr(entry, "impl", observed)
+    output = invoke(
+        worker,
+        """
+        const rows = await Promise.all([
+            ...['b.py','a.py','b.py'].map(path => tools.defer('read',{path,endline:1})),
+            tools.defer('write',{path:'b.py',content:'changed',description:'修改'}),
+            tools.defer('read',{path:'b.py'})
+        ]);
+        emit([rows[0].text, rows[1].text, rows[2].text, rows[4].text]);
+        """,
+    )
+    assert json.loads(output) == ["x = 42", "# private-body", "x = 42", "changed"], output
+
+
+def test_large_write_edit_and_oversize_batch(worker, tmp_path):
+    expose(worker, "write", "edit")
+    output = invoke(
+        worker,
+        """
+        const path = 'large.txt', description = '写入长文本';
+        const content = 'x'.repeat(20000);
+        tools.write({path, description, content});
+        const file = tools.read({path});
+        const replacement = '中'.repeat(20000);
+        const change = tools.schema('edit').parameters.required.includes('ref')
+            ? {ref:file.ref, edits:[{action:'replace',start_line:1,end_line:1,text:replacement}]}
+            : {oldString:content, newString:replacement};
+        tools.edit({path, description, ...change});
+        const big = {path, description, content:'中'.repeat(700000)};
+        const err = tools.call('write', big);
+        let caught, rejected;
+        try { tools.write(big); } catch(e) { caught = e.code; }
+        try { await tools.defer('write',big); } catch(e) { rejected = e.code; }
+        emit([err.code, err.error.includes('2 MiB'), caught, rejected, tools.budget().calls]);
+        """,
+    )
+    code = "request_too_large"
+    assert json.loads(output) == [code, True, code, code, 3], output
+    assert (tmp_path / "large.txt").read_text() == "中" * 20000
+
+
+def test_defer_todos_and_artifact_alias(worker):
+    load_tools("system-core", "task_tools")
+    expose(worker, "todowrite", "todoread")
+    results = []
+    worker.tool_result_received.connect(lambda *args: results.append(args[-1]))
+    output = invoke(
+        worker,
+        """
+        tools.artifact('a.py','源码');
+        tools.artifact({path:'b.py',description:'示例'});
+        tools.todowrite({todos:[{content:'done',status:'completed'}]});
+        const cleared = await tools.defer('todowrite',{todos:[]});
+        emit([cleared.todos,tools.todoread().todos,tools.call('todowrite',{}).ok]);
+        """,
+    )
+    assert json.loads(output) == [[], [], False], output
+    assert worker.tool_executor.get_todos() == []
+    assert results[-1].to_dict()["todos"] == []
+    assert [item["description"] for item in results[-1].artifacts] == ["源码", "示例"]
+
+
+def test_truncated_object_and_emit_warning(worker):
+    results = []
+    worker.tool_result_received.connect(lambda *args: results.append(args[-1]))
+    output = invoke(worker, r"""text('first'); emit({s:'中🙂"\n'.repeat(9000)})""")
+    info = json.loads(output)
+    assert info["truncated"] and info["preview"].startswith('{"s":"中🙂')
+    assert len(output.encode()) <= info["limit_bytes"] == 32768 < info["original_bytes"]
+    assert results[-1].data["emits"] == 2 and "最后一次" in results[-1].data["warning"]
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [("while(true){}", "超时"), ("tools.list();tools.list()", "上限"), ("tools.call('programmatic')", "不可用")],
+)
+def test_parent_stop_preserves_progress(worker, monkeypatch, body, reason):
+    monkeypatch.setitem(ToolRegistry.get_instance().get("programmatic").impl.__globals__, "_MAX_CALLS", 1)
+    output = invoke(worker, "emit({done:1}); try {" + body + "} catch {} emit('continued')", timeout=1)
+    assert reason in output and '{"done":1}' in output and "continued" not in output, output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+def test_shell_capture_and_exit(worker):
+    load_tools("system-core", "terminal_tools")
+    expose(worker, "bash")
+    output = invoke(
+        worker,
+        """
+        const description = '测试输出';
+        const lines = tools.bash({command:'for i in {1..120}; do echo $i; done', description});
+        const failed = tools.call('bash', {command:'echo hello; exit 7', description});
+        const exit = tools.call('bash', {command:'exit 3', description});
+        emit([lines.text.endsWith('119\\n120'),failed.ok,failed.text,failed.data.exit_code,exit.data.exit_code]);
+        """,
+    )
+    assert json.loads(output) == [True, False, "hello", 7, 3], output
+
+
+def test_pending_budget_and_defer_rejection(worker, monkeypatch):
+    monkeypatch.setitem(ToolRegistry.get_instance().get("programmatic").impl.__globals__, "_MAX_CALLS", 2)
+    output = invoke(
+        worker,
+        """
+        const first = tools.defer('list');
+        const {remaining_calls, pending_calls} = tools.budget();
+        const second = remaining_calls ? tools.defer('read',{path:'missing'}) : null;
+        const rows = await Promise.allSettled([first, second]);
+        emit([remaining_calls,pending_calls,rows[0].value.ok,rows[1].reason.code,tools.budget().remaining_calls]);
+        """,
+    )
+    assert json.loads(output) == [1, 1, True, "tool_error", 0], output

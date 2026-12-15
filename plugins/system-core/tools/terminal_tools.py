@@ -387,7 +387,7 @@ class TerminalTools:
     def workdir(self) -> Path:
         return self._owner.workdir
 
-    def execute_bash(self, command: str, timeout: int = 120) -> ToolResult:
+    def execute_bash(self, command: str, timeout: int = 120, *, structured: bool = False) -> ToolResult:
         """执行 shell 命令，支持可靠的 timeout
 
         使用 communicate(timeout) 避免管道死锁，同时在超时时杀死进程。
@@ -490,6 +490,7 @@ class TerminalTools:
                     detail += f"\n{_WINDOWS_TOOL_GUIDANCE}"
                 return ToolResult(
                     False,
+                    content=combined if structured else None,
                     error=f"Command exited with code {process.returncode}:\n{detail}",
                     data={"exit_code": process.returncode},
                 )
@@ -501,7 +502,7 @@ class TerminalTools:
             short_status = re.match(r"^\s*git(?:\.exe)?\s+status\b", command, re.I) and re.search(
                 r"(?:--short|--porcelain|-s)\b", command
             )
-            if short_status:
+            if structured or short_status:
                 compressed = combined
             else:
                 compressed = compress(command, combined) if combined else ""
@@ -532,7 +533,9 @@ def _get_terminal(workdir):
 
 def _bash_impl(tool_ctx, **kwargs):
     terminal = _get_terminal(tool_ctx.get("workdir") or Path.cwd())
-    return terminal.execute_bash(kwargs.get("command", ""), kwargs.get("timeout", 120))
+    return terminal.execute_bash(
+        kwargs.get("command", ""), kwargs.get("timeout", 120), structured=bool(tool_ctx.get("structured_result"))
+    )
 
 
 GROUP_TERMINAL = "终端与后台"

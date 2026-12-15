@@ -12,6 +12,16 @@ from app.tools.registry import ToolRegistry
 from app.tools.tool_name_mapper import ToolNameMapper
 
 
+class NestedToolError(ValueError):
+    """保留失败工具明确提供的输出和结构化数据，供脚本检查退出码等信息。"""
+
+    def __init__(self, message, result):
+        super().__init__(message)
+        content = getattr(result, "content", None)
+        self.text = content if isinstance(content, str) else ""
+        self.data = getattr(result, "data", None)
+
+
 class NestedCalls:
     def __init__(self, worker, parent_id, parent):
         self.worker = worker
@@ -139,6 +149,7 @@ class NestedCalls:
         call_id = f"{self.parent_id}:{next(self.ids)}"
         entry = self.registry.get(name)
         forwarded = name not in visible or bool(entry and entry.metadata.get("resolve_call"))
+        outer = None
         if forwarded:
             if not wrapper or (name in visible and entry is not wrapper):
                 raise PermissionError(f"子工具不可用：{name}")
@@ -175,6 +186,7 @@ class NestedCalls:
         if not self.worker.permission_check_callback and (not entry or entry.danger != "safe"):
             raise PermissionError(f"缺少权限检查：{name}")
         if forwarded:
+            assert wrapper is not None and outer is not None
             # MCP 没有本地注册项，必须先取连接的真实 schema，过滤和校验后再审批。
             self._approve(wrapper.name, outer, call_id + ":forward", deadline)
             if self.registry.get(wrapper.name) is not wrapper or self.registry.get(name) is not entry:
@@ -193,7 +205,7 @@ class NestedCalls:
             return {"text": self.worker._nested_question(call_id, args, deadline)}
         result, content, ok = self.worker._execute_tool(name, args, call_id, expected=expected)
         if not ok:
-            raise ValueError(f"{name} 调用失败：{(content or '已取消')[:300]}")
+            raise NestedToolError(f"{name} 调用失败：{(content or '已取消')[:300]}", result)
         if entry and self.legacy.get(name) == entry.source:
             return result.data or {"text": content}
         value = {"text": content}
@@ -205,6 +217,6 @@ class NestedCalls:
             value["has_image"] = True
         if result.artifacts:
             value["artifacts"] = result.artifacts
-        if result.todos:
+        if result.todos is not None:
             value["todos"] = result.todos
         return value

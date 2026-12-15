@@ -63,6 +63,7 @@ WINDOWS_BUILTIN_COMMANDS = frozenset(
         "echo.",
         # 系统命令
         "cls",
+        "exit",
         "ver",
         "date",
         "time",
@@ -354,7 +355,8 @@ def needs_shell(command: str) -> bool:
         return False
     if SHELL_META.search(cleaned) or SHELL_GLOB_META.search(cleaned):
         return True
-    return False
+    # 这些内建命令没有独立的可执行文件，交给现有 shell 执行路径。
+    return command.split(maxsplit=1)[0] in {"exit", "cd", "export", "unset", "type", "umask", "ulimit"}
 
 
 def _extract_cmd_name(command: str) -> Optional[str]:

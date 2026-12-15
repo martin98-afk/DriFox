@@ -9,6 +9,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from loguru import logger
+
 from app.tools.result import ToolResult
 
 _LEGACY = dict.fromkeys(("read", "list", "glob", "grep"), "plugin:system-core")
@@ -25,14 +27,14 @@ _SCHEMA = {
         "name": "programmatic",
         "description": (
             "选择规则：单步直调；2+ 只读操作、先搜再读、跨文件汇总或连续翻页时，一次编排。"
-            "只返回最后一次 emit(value)，最多 128 个子调用；失败含 ok=false，继续前先判空。"
+            "emit(value) 只保留最后一次；超出默认 32 KiB 返回 {truncated:true,preview,original_bytes,limit_bytes}。"
             "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000。"
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
-            "tools.call(name,args) 返回 {ok,error,data,text?}；tools.require/tools.xxx 失败抛错可 try/catch，成功直接返回数据本体。"
-            "只读并发用 Promise.all + tools.defer；写入和有序调用串行。子工具参数见各自 schema。"
+            "tools.call(name,args) 返回 {ok,error,data,text,code?}；tools.require/tools.xxx 失败抛错可 try/catch，成功直接返回数据本体。"
+            "仅 read/list/glob/grep 用 Promise.all + tools.defer 并发；快捷方式、bash 和写入串行。每批请求上限 2 MiB。"
             "tools.readAll/globAll/listAll 自动翻页；tools.budget() 查剩余调用、查询与时间。"
-            "await sleep(ms) 等待；artifact(path,desc) 加入成果栏；TextEncoder/TextDecoder/structuredClone 可用。"
-            "权限拒绝、取消、超限强制停止；Hook 拦截可跳过；禁止递归和 Node。"
+            "await sleep(ms) 等待；artifact(path,desc) 或 tools.artifact(path,desc) 加入成果栏；TextEncoder/TextDecoder/structuredClone 可用。"
+            "最多 128 次调用；权限拒绝、取消、超时、预算超限强制停止；Hook 拦截可跳过；禁止递归和 Node。"
             "可复用脚本：用 write 存成 .js 本地文件，之后传 script 路径复用（code 与 script 二选一）；入参用 args 读取，"
             "如 programmatic({description:'...', script:'scripts/foo.js', args:{...}})。"
             "例：const xs=tools.glob({pattern:'**/*.py',limit:20}).items; const rs=await Promise.all(xs.map(path=>tools.defer('read',{path}))); emit(rs);"
@@ -42,7 +44,7 @@ _SCHEMA = {
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "JS 函数体；与 script 二选一；必须用 emit 输出，可使用循环、数组方法和 JSON",
+                    "description": "JS 函数体；与 script 二选一；用 emit 或 return 输出，可使用循环、数组方法和 JSON",
                 },
                 "script": {
                     "type": "string",
@@ -60,6 +62,7 @@ _SCHEMA = {
         },
     },
 }
+
 
 def _normalize(name, args):
     if name == "read":
@@ -110,7 +113,22 @@ def _request(op, name, args, dispatch, describe, deadline, lookup):
         if "审批期间" in str(exc) and "已变更" in str(exc):
             raise PermissionError(str(exc)) from exc
         code = "scan_limit" if "[scan_limit]" in str(exc) else "tool_error"
-        return {"ok": False, "code": code, "error": str(exc)[:500], "data": None}
+        return {
+            "ok": False,
+            "code": code,
+            "error": str(exc)[:500],
+            "text": getattr(exc, "text", ""),
+            "data": getattr(exc, "data", None),
+        }
+
+
+def _parallel_safe(entry):
+    return (
+        entry
+        and entry.danger == "safe"
+        and entry.metadata.get("ptc_parallel") is True
+        and not any(entry.metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))
+    )
 
 
 def _parallel(jobs, lookup, run):
@@ -119,12 +137,7 @@ def _parallel(jobs, lookup, run):
     for job in jobs:
         name = job.get("name") if isinstance(job, dict) else None
         entry = lookup(name) if lookup and isinstance(name, str) else None
-        if (
-            not entry
-            or entry.danger != "safe"
-            or entry.metadata.get("ptc_parallel") is not True
-            or any(entry.metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))
-        ):
+        if not _parallel_safe(entry):
             raise PermissionError(f"工具不允许并行：{name}")
         planned.append((entry, job.get("args", {})))
 
@@ -134,13 +147,19 @@ def _parallel(jobs, lookup, run):
             raise PermissionError("并行工具已变更")
         return run("call", entry.name, args)
 
+    if len(planned) == 1:
+        yield execute(planned[0])
+        return
     with ThreadPoolExecutor(max_workers=_PARALLELISM, thread_name_prefix="ptc") as pool:
         yield from pool.map(execute, planned, buffersize=_PARALLELISM)
 
 
 _UNKNOWN_NAME = re.compile(r"([A-Za-z_$][\w$]*) is not defined")
 _NOT_FUNCTION = re.compile(r"not a function")
-_UNDEFINED_ACCESS = re.compile(r"[Cc]annot read propert|undefined is not an object|null is not an object|of undefined|of null")
+_UNDEFINED_ACCESS = re.compile(
+    r"[Cc]annot read propert|undefined is not an object|null is not an object|of undefined|of null"
+)
+
 
 def _with_hint(message, lookup):
     """把常见脚本错误翻译成下一步动作，原错误保留在后。"""
@@ -156,33 +175,25 @@ def _with_hint(message, lookup):
         return f"提示：对象为 undefined，先判空再取属性；tools.call 的结果先看 ok 字段。\n{message}"
     return message
 
+
 def _run_batch(jobs, lookup, run):
-    """defer 批量：并行安全工具并发，其余按序串行，结果顺序与入参一致。"""
-    results = [None] * len(jobs)
-    parallel_index = []
-    for index, job in enumerate(jobs):
+    """仅连续的安全只读调用可重叠，遇到写入或命令先等前面的读完成。"""
+    pending = []
+    for job in jobs:
         name = job.get("name") if isinstance(job, dict) else None
         entry = lookup(name) if lookup and isinstance(name, str) else None
-        if (
-            entry
-            and entry.danger == "safe"
-            and entry.metadata.get("ptc_parallel") is True
-            and not any(entry.metadata.get(k) for k in ("resolve_call", "nested_tools", "interactive", "ordered_calls"))
-        ):
-            parallel_index.append(index)
-        else:
-            results[index] = run("call", name, job.get("args", {}) if isinstance(job, dict) else {})
-    if parallel_index:
-        def execute(index):
-            job = jobs[index]
-            return run("call", job["name"], job.get("args", {}))
+        if _parallel_safe(entry):
+            pending.append(job)
+            continue
+        if pending:
+            yield from _parallel(pending, lookup, run)
+            pending.clear()
+        yield run("call", name, job.get("args", {}) if isinstance(job, dict) else {})
+    if pending:
+        yield from _parallel(pending, lookup, run)
 
-        with ThreadPoolExecutor(max_workers=min(_PARALLELISM, len(parallel_index)), thread_name_prefix="ptc") as pool:
-            for index, value in zip(parallel_index, pool.map(execute, parallel_index)):
-                results[index] = value
-    return results
 
-def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None, output_limit=_DEFAULT_OUTPUT, workdir=None):
+def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, workdir, progress):
     remaining = 8 * 1024 * 1024
     calls = queries = 0
     artifacts = []
@@ -243,6 +254,10 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None, outp
             continue
         frame = pipe.recv_bytes(2 * 1024 * 1024 + 1)
         payload = frame[1:].decode()
+        if frame.startswith(b"~"):
+            progress["emits"] += 1
+            progress["preview"] = payload[:500] + ("…" if len(payload) > 500 else "")
+            continue
         if frame.startswith(b"!"):
             raise ValueError(_with_hint(payload, lookup))
         if frame.startswith(b"#"):
@@ -259,10 +274,14 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None, outp
             if len(frame) > output_limit + 256:
                 raise ValueError(f"输出超过 {output_limit // 1024} KiB")
             json.loads(payload)
+            stats = {"calls": calls, "queries": queries, "emits": progress["emits"]}
+            if progress["emits"] > 1:
+                stats["warning"] = f"emit/text 调用了 {progress['emits']} 次，只返回最后一次；如需全部结果请汇总为数组"
+                logger.warning("[PTC] {}", stats["warning"])
             return ToolResult(
                 True,
                 content=payload,
-                data={"calls": calls, "queries": queries},
+                data=stats,
                 artifacts=artifacts or None,
                 image_data=images or None,
                 todos=todos,
@@ -274,16 +293,18 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None, outp
             raise ValueError("仅允许通过 tools 接口发起调用")
         op, name, args = message
         if op == "budget":
-            data = encode({
-                "ok": True,
-                "value": {
-                    "calls": calls,
-                    "queries": queries,
-                    "remaining_calls": max(0, _MAX_CALLS - calls),
-                    "remaining_queries": max(0, _MAX_QUERIES - queries),
-                    "remaining_ms": max(0, int((deadline - time.monotonic()) * 1000)),
-                },
-            })
+            data = encode(
+                {
+                    "ok": True,
+                    "value": {
+                        "calls": calls,
+                        "queries": queries,
+                        "remaining_calls": max(0, _MAX_CALLS - calls),
+                        "remaining_queries": max(0, _MAX_QUERIES - queries),
+                        "remaining_ms": max(0, int((deadline - time.monotonic()) * 1000)),
+                    },
+                }
+            )
         elif op in ("names", "schema", "search"):
             queries += 1
             if queries > _MAX_QUERIES:
@@ -296,10 +317,9 @@ def _serve(pipe, dispatch, cancelled, deadline, describe=None, lookup=None, outp
             calls += len(jobs) if jobs else 1
             if calls > _MAX_CALLS:
                 raise ValueError(f"超过 {_MAX_CALLS} 次调用上限")
-            if jobs and op == "parallel":
-                data = b"[" + b",".join(encode(item) for item in _parallel(jobs, lookup, run)) + b"]"
-            elif jobs:
-                data = encode({"ok": True, "value": _run_batch(jobs, lookup, run)})
+            if jobs:
+                batch = _parallel if op == "parallel" else _run_batch
+                data = b"[" + b",".join(encode(item) for item in batch(jobs, lookup, run)) + b"]"
             else:
                 data = encode(run(op, name, args))
         else:
@@ -321,6 +341,7 @@ def _script_budget(code):
             budget[key] = int(value)
     return budget
 
+
 def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=None):
     has_code = isinstance(code, str) and bool(code.strip())
     has_script = isinstance(script, str) and bool(script.strip())
@@ -332,7 +353,7 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
         return ToolResult(False, error="args 须为对象")
     if type(timeout) is not int or not 1 <= timeout <= 120:
         return ToolResult(False, error="timeout 必须为 1–120 秒的整数")
-    if has_script:
+    if has_script and isinstance(script, str):
         path = Path(script).expanduser()
         if not path.is_absolute():
             workdir = tool_ctx.get("workdir")
@@ -362,9 +383,14 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
     # 动态加载的插件模块不可按名称重新导入，用标准库入口加载固定的插件脚本。
     proc = ctx.Process(
         target=runpy.run_path,
-        args=(_RUNTIME, {"pipe": child, "program": code, "output_limit": output_limit, "timeout": timeout, "args": args}, "__ptc__"),
+        args=(
+            _RUNTIME,
+            {"pipe": child, "program": code, "output_limit": output_limit, "timeout": timeout, "args": args},
+            "__ptc__",
+        ),
         daemon=True,
     )
+    progress = {"emits": 0, "preview": ""}
     try:
         proc.start()
         child.close()
@@ -377,11 +403,15 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
             lookup,
             output_limit,
             tool_ctx.get("workdir"),
+            progress,
         )
     except EOFError:
         return ToolResult(False, error="本地 PTC 进程异常退出")
     except Exception as exc:
-        return ToolResult(False, error=f"本地 PTC：{str(exc)[:1600]}")
+        message = str(exc)[:1600]
+        if progress["preview"]:
+            message += f"\n失败前最后一次 emit：{progress['preview']}"
+        return ToolResult(False, error=f"本地 PTC：{message}")
     finally:
         child.close()
         parent.close()
@@ -391,6 +421,7 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
                 proc.kill()
                 proc.join()
         proc.close()
+
 
 def register(registry):
     registry.register(

@@ -6,31 +6,34 @@ v0.4 起支持 `script` 复用本地脚本文件与 `args` 传参。v0.3 使用�
 
 | 接口 | 失败时 | 用途 |
 |---|---|---|
-| `tools.call(name, args)` | 返回 `{ok:false, code, error}` | 可跳过的单步 |
+| `tools.call(name, args)` | 返回 `{ok:false, code, error, text, data}` | 可跳过的单步 |
 | `tools.require(name, args)`、`tools.xxx(args)` | 抛出可 `try/catch` 的异常 | 必须成功的单步 |
 | `parallel([()=>..., ...])` | 按序返回每个结果，单个失败不影响其他 | 独立只读批量 |
-| `tools.defer(name, args)` | 返回 Promise，失败时 reject 可 `try/catch` | `await Promise.all` 真并发 |
+| `tools.defer(name, args)` | 返回 Promise，失败时 reject 可 `try/catch` | 连续的安全只读调用可并发，其余按序执行 |
 
-`code` 取值：`tool_error`（工具自身报错）、`scan_limit`（扫描预算超限）、`unavailable`（拼写错误或工具不存在）、`arguments`（参数不是对象）。
+`code` 取值：`tool_error`（工具自身报错）、`scan_limit`（扫描预算超限）、`unavailable`（拼写错误或工具不存在）、`arguments`（参数不是对象）、`request_too_large`（整条请求超过 2 MiB）。
 
-**强制中止，`try/catch` 无法恢复**：权限拒绝、用户取消、超时、动作/查询预算超限、审批期间工具或 MCP 连接被替换。这类信号代表安全边界，不当普通错误吞掉。
+**强制中止，`try/catch` 无法恢复**：权限拒绝、递归调用、用户取消、超时、动作或查询预算超限、审批期间工具或 MCP 连接被替换。若脚本已调用 `emit` 或 `text`，宿主在超时、递归、超限错误中附上最近一次输出的前 500 个字符，便于定位进度。已完成的副作用不回滚。
 
 Hook `BLOCK` 属于单次调用被策略拦截，返回 `{ok:false, error:"<hook 输出>"}`，脚本可继续其余步骤（与直调时把 hook 输出回填为工具结果一致）。
 
-`tools.names()` / `tools.schema(name)` 是查询，单独 256 次预算；`call` / `parallel` 是动作，128 次预算。并行计入实际任务数。
+`tools.names()` / `tools.schema(name)` 和 `tools.search(q)` 共用 256 次查询预算；每次执行最多 128 个子调用，批次按实际任务数计数。`tools.budget()` 的 `remaining_calls` 已扣除登记但未执行的 `pending_calls`。在循环或分批前检查 `remaining_calls`、`remaining_queries` 和 `remaining_ms`，可提前返回已完成的结果。
 
 ## 动态工具接口
 
 - `tools.names()` 列候选名称，可见不代表获准，执行时按参数重新检查。`tools.schema(name)` 返回 `{name, description, parameters}`。`tools.search(q)` 按关键词匹配名称与描述，返回 `[{name, description}]`（最多 20 条）。
-- `tools.xxx(args)`、`tools["插件工具名"](args)` 或 `tools.call(name, args)`：按注册名调用，保留字 `names`、`schema`、`call`、`require`、`parallel`、`then` 用 `tools.call`。MCP 使用 `mcp__服务__工具` 全名。
+- `tools.xxx(args)`、`tools["插件工具名"](args)` 或 `tools.call(name, args)`：按注册名调用，保留字 `names`、`schema`、`call`、`require`、`parallel`、`defer`、`budget`、`artifact`、`then` 等用 `tools.call`。MCP 使用 `mcp__服务__工具` 全名。
 - 普通调用返回 `{text, content?, data?, artifacts?, todos?, has_image?}`。原始结构化正文在 `content`，插件提供的数据在 `data`，不传递图片字节。下方四个接口保留原形状。
-- 返回形状两种：`tools.call(name, args)` 才包一层 `{ok, error, ...}`，需先看 `ok`；`tools.require(name, args)` 与 `tools.xxx(args)` 成功直接返回数据本体，失败抛异常（`try/catch`）。
+- 通用代码优先使用 `tools.call(name, args)`，始终可读 `ok`、`error`、`text`、`data`。无文本时 `text` 为空串。成功时 `data` 优先取插件数据，否则为原结果。兼容旧脚本，保留 `items`、`todos` 等原结果顶层字段。`parallel` 的每一项和 `defer` 成功值使用同一结构。
+- `tools.require(name, args)` 与 `tools.xxx(args)` 成功直接返回原结果。失败时和 `defer` 一样抛出或拒绝，异常上可读 `code`、`text`、`data`。
+- `tools.todowrite({todos:[]})` 清空当前窗口的待办和看板，回读 `tools.todoread().todos` 得到 `[]`。
+- 脚本中的 `bash` 跳过通用行数压缩，仍受单次和累计数据预算约束。成功时 `text` 含退出码前缀。非零退出时 `tools.call` 返回 `ok:false`，`text` 保留标准输出和标准错误，`data.exit_code` 给出退出码。进程未启动时可能没有 `data`。
 - 未直列的工具需会话具备 `tool_execute`，且中转和目标均获准。支持当前会话可用的文件编辑、终端、插件、已连接 MCP、交互等；提问等待用户回答，后台或子智能体工具按原契约返回任务句柄，不自动等待任务完成。普通工具的前后 Hook 仍生效。
 - 副作用不回滚。`description` 应写清影响。禁止递归和越权调用，团队及子会话专用工具仍受原身份限制。
 
 ```js
 const rows = tools.names().filter(n => n.startsWith('mcp__'))
-    .map(n => tools.call('schema', n).name);
+    .map(n => tools.schema(n).name);
 emit(rows);
 ```
 
@@ -44,7 +47,9 @@ const rows = parallel(files.map(path => () => tools.call('read', {path})));
 emit(rows.filter(r => !r.ok).map(r => r.error));
 ```
 
-`tools.defer` 把调用登记为 Promise，脚本让出控制权后由宿主批量执行：只读工具并发，写入与命令按序串行，结果顺序与入参一致。
+`tools.defer(name, args)` 登记调用并返回 Promise。脚本让出控制权后，宿主并发执行连续的安全只读任务，遇到写入、命令或其他有序工具会先等待前面的读操作完成。比如同批的读、写、读依次看到写前和写后状态。结果保持输入顺序。
+
+`Promise.all([tools.read(a), tools.read(b)])` 在构造数组时已同步完成两次读取。要并发请使用下面的写法。`bash` 可以产生副作用，即使命令只是 `sleep 1`，三次 `tools.defer('bash', ...)` 也会串行执行。
 
 ```js
 const [a, b] = await Promise.all([
@@ -56,7 +61,9 @@ emit({head: a.text.slice(0, 80), hits: b.text.length});
 
 ## 调用示例
 
-`description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息；`artifact(path, description?)` 把已存在文件加入本次调用的成果栏（相对路径按工作目录解析，非普通文件忽略，可多次调用）。
+`description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息；`artifact(path, description?)` 把已存在文件加入本次调用的成果栏（相对路径按工作目录解析，非普通文件忽略，可多次调用）。`tools.artifact(path, description)` 和 `tools.artifact({path, description})` 等价。批量登记可用已启用的 `tools.show_artifacts({items})`。
+
+`emit` 和 `text` 共用一个输出位置，优先于 `return`。多次调用只返回最后一个值，宿主日志和 `ToolResult.data.warning` 会提示覆盖，正文保持可解析。需要全部结果时先收集到数组再 `emit(rows)`。
 
 ```js
 const page = tools.glob({pattern: 'plugins/system-ptc/**/*.py', limit: 20});
@@ -74,7 +81,11 @@ emit({rows, next: page.next_offset});
 
 ## 执行边界
 
-每次一个 QuickJS 子进程，JS 堆上限 64 MiB；程序上限 128 KiB、最终结果默认 32 KiB；128 次动作、256 次查询，返回给脚本的单次数据上限 1 MiB，累计 8 MiB。最终结果超限时截断（提示前缀与保留内容合计不超过本次输出上限，默认 32 KiB，最大 80 KiB）并标注原始大小，中间结果超限仍然报错（截断会破坏脚本解析）。脚本开头注释可写 `// timeout_ms: 90000, max_output_tokens: 12000` 覆盖本次超时与输出预算（同一行可写多项，用逗号/分号分隔；只解析前 3 行）。用户停止或超时会结束脚本进程。等待输入、审批和工具耗时均计入预算。宿主同步工具及人工审批不会被强杀，返回后重新检查时限和取消状态。
+每次执行使用独立 QuickJS 子进程，JS 堆上限 64 MiB，程序上限 128 KiB。每条子调用请求按序列化后的 UTF-8 字节数计，包含工具名、参数和 JSON 包装，整批上限 2 MiB。请求超限会在执行前返回可处理的错误。工具返回给脚本的单次数据上限 1 MiB，累计 8 MiB。中间结果超限会终止执行，建议先缩小读取范围。
+
+最终结果默认 32 KiB。超过预算时返回 JSON 对象，`truncated` 为 `true`，`original_bytes` 和 `limit_bytes` 分别记录原大小和预算，`preview` 是原 JSON 的文本片段，可能不完整。直接解析外层对象即可，无需匹配提示前缀。预览、转义和元数据合计不超过预算。
+
+脚本开头注释可写 `// timeout_ms: 90000, max_output_tokens: 12000` 覆盖本次超时与输出预算（同一行可写多项，用逗号/分号分隔；只解析前 3 行）。用户停止或超时会结束脚本进程。等待输入、审批和工具耗时均计入预算。宿主同步工具及人工审批不会被强杀，返回后重新检查时限和取消状态。
 
 仅在接入审批桥的主会话中运行。JS 不直接提供文件、网络、系统环境或 Node API；经批准的工具可以执行对应操作。进程分离和 JS 堆限额不等于操作系统级沙箱，也不限制宿主工具自身的内存用量。
 

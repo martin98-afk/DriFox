@@ -970,9 +970,18 @@ class ToolExecutor:
                             "content": _format_hook_output("PreToolUse", r.output, r.status_message),
                         })
 
-        # 校验必需参数（单一数据源：注册工具从 registry schema 的 function.required 读取；
+        # 空数组可表示清空列表。仅对 schema 明确允许的数组放行，保留其他必填值校验。
         required = self._get_required_args(tool_name)
         missing = [p for p in required if not args.get(p)]
+        if any(args.get(p) == [] for p in missing):
+            from app.tools.registry import ToolRegistry
+
+            entry = ToolRegistry.get_instance().get(tool_name)
+            props = entry.schema["function"]["parameters"].get("properties", {}) if entry else {}
+            missing = [
+                p for p in missing
+                if args.get(p) != [] or props.get(p, {}).get("type") != "array" or props[p].get("minItems", 0)
+            ]
         if missing:
             from app.tools.usage_hint import build_usage_hint
 

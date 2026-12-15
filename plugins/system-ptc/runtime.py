@@ -1,34 +1,26 @@
 """每次执行启动一个独立进程；只通过有长度上限的 JSON 字节帧与父进程通信。"""
 
+import json
 import re
 
 _PREFIX_LINES = 2
 _BOOT_FILE = "ptc-boot.js"
 _USER_FILE = "ptc-user.js"
-_FRAME_LINE = re.compile(
-    r"^\s*at\s+(?:(?P<fn>.*?)\s+\()?(?P<file>[^\s:()]+):(?P<line>\d+):(?P<col>\d+)"
-)
-_PREFIX = (
-    "'use strict'; var __result, __error, __stack; (async () => {\n"
-    "try { __result = await (async () => {\n"
-)
-_SUFFIX = (
-    "\n})(); }\n"
-    "catch (e) { __error = String(e); __stack = e && e.stack ? String(e.stack) : ''; }\n"
-    "})();"
-)
+_FRAME_LINE = re.compile(r"^\s*at\s+(?:(?P<fn>.*?)\s+\()?(?P<file>[^\s:()]+):(?P<line>\d+):(?P<col>\d+)")
+_PREFIX = "'use strict'; var __result, __error, __stack; (async () => {\ntry { __result = await (async () => {\n"
+_SUFFIX = "\n})(); }\ncatch (e) { __error = String(e); __stack = e && e.stack ? String(e.stack) : ''; }\n})();"
 
 _BOOT = """
 'use strict';
 const request = (op, name, args) => JSON.parse(__call(JSON.stringify([op, name, args])));
 function unwrap(reply) {
-    if (!reply.ok) throw Object.assign(new Error(reply.error), {code:reply.code});
+    if (!reply.ok) throw Object.assign(new Error(reply.error), outcome(reply));
     return reply.value;
 }
 function outcome(reply) {
-    if (!reply.ok) return reply;
+    if (!reply.ok) return {text:'', data:null, ...reply};
     const value = reply.value;
-    return {...value, ok:true, error:null, data:value.data ?? value};
+    return {text:'', ...value, ok:true, error:null, data:value.data ?? value};
 }
 let collecting = false;
 function invoke(name, args = {}, strict = false) {
@@ -102,7 +94,12 @@ function listAll(options = {}) {
     }
     return {items, truncated: next !== null, next_offset: next};
 }
-function budget() { return unwrap(request('budget', null, {})); }
+function budget() {
+    const info = unwrap(request('budget', null, {}));
+    info.pending_calls = __pending.size;
+    info.remaining_calls = Math.max(0, info.remaining_calls - info.pending_calls);
+    return info;
+}
 // sleep：登记唤醒时间，脚本让出控制权后由宿主按时等待再 resolve（计入超时/取消）。
 const __sleepers = new Set();
 function sleep(ms) {
@@ -133,20 +130,19 @@ function defer(name, args = {}) {
         __pending.set(id, {name, args, resolve, reject});
     });
 }
-function __settle(id, payload) {
+function __settle(id, reply) {
     const item = __pending.get(id);
     if (!item) return;
     __pending.delete(id);
-    const reply = JSON.parse(payload);
     if (reply.ok) item.resolve(outcome(reply));
-    else item.reject(Object.assign(new Error(reply.error), {code:reply.code}));
+    else item.reject(Object.assign(new Error(reply.error), outcome(reply)));
 }
 function __flush() {
     const jobs = [];
     for (const [id, item] of __pending) jobs.push({id, name: item.name, args: item.args});
     if (!jobs.length) return false;
-    const replies = unwrap(request('defer', null, {jobs}));
-    for (let i = 0; i < jobs.length; i++) __settle(jobs[i].id, JSON.stringify(replies[i]));
+    const replies = request('defer', null, {jobs});
+    jobs.forEach(({id}, i) => __settle(id, Array.isArray(replies) ? replies[i] : replies));
     return true;
 }
 const tools = new Proxy(Object.create(null), {
@@ -162,6 +158,7 @@ const tools = new Proxy(Object.create(null), {
         if (key === 'globAll') return globAll;
         if (key === 'listAll') return listAll;
         if (key === 'budget') return budget;
+        if (key === 'artifact') return artifact;
         if (typeof key !== 'string' || key === 'then') return undefined;
         return args => invoke(key, args, true);
     }
@@ -186,18 +183,31 @@ function toolJson(result) {
     try { return JSON.parse(text); } catch (e) { return null; }
 }
 let emitted = false, output;
-function emit(value) { emitted = true; output = value; }
-function text(value) { emitted = true; output = String(value); }
+function emit(value) {
+    emitted = true;
+    output = value;
+    // 硬超时可能直接结束子进程，提前把有限的进度摘要交给父进程。
+    let preview;
+    try { preview = JSON.stringify(value); } catch (_) {}
+    __progress((preview ?? '').slice(0, 501).replace(/[\\uD800-\\uDBFF]$/, ''));
+}
+function text(value) { emit(String(value)); }
 function image(block) {
     if (!block) throw new Error('image 需要图片块或 data URI');
-    __image(JSON.stringify(block));
+    const error = __image(JSON.stringify(block));
+    if (error) throw new Error(error);
 }
 // 成果：把已存在的文件加入本次调用的成果栏；可在脚本中多次调用。
 // 直接发 @ 帧，由宿主解析相对路径、校验文件并汇入成果栏。
 function artifact(path, description = '') {
+    if (path && typeof path === 'object') {
+        description = path;
+        path = path.path;
+    }
     if (typeof path !== 'string' || !path) throw new Error('artifact 需要文件路径');
     const item = typeof description === 'string' ? {path, description} : {...(description || {}), path};
-    __artifact(JSON.stringify(item));
+    const error = __artifact(JSON.stringify(item));
+    if (error) throw new Error(error);
 }
 // 标准库补齐：QuickJS 默认不带文本编解码与结构化深拷贝。
 class TextEncoder {
@@ -286,31 +296,40 @@ def _describe_error(message, stack, program):
     if not source:
         return f"{first}（第 {line_no} 行）"
     detail = [first, f"  第 {line_no} 行: {source[:240]}"]
-    chain = [
-        f"{fn} 第 {n} 行" if fn and fn not in ("<eval>", "<anonymous>") else f"第 {n} 行"
-        for fn, n in frames[:6]
-    ]
+    chain = [f"{fn} 第 {n} 行" if fn and fn not in ("<eval>", "<anonymous>") else f"第 {n} 行" for fn, n in frames[:6]]
     if len(chain) > 1:
         detail.append("  调用帧: " + " ← ".join(chain))
     return "\n".join(detail)
 
 
-def _last_emit(vm):
-    try:
-        raw = vm.eval(
-            "typeof emitted !== 'undefined' && emitted ? "
-            "(function(){try{return JSON.stringify(output)}catch(e){return ''}})() : ''"
-        )
-    except Exception:
-        return ""
-    return raw if isinstance(raw, str) else ""
+def _bounded_output(result, limit):
+    """预览是 JSON 字符串字段，转义和 UTF-8 字节都计入总预算。"""
+    encoded = result.encode()
+    if len(encoded) <= limit:
+        return encoded
+    info = {
+        "truncated": True,
+        "original_bytes": len(encoded),
+        "limit_bytes": limit,
+        "message": f"输出截断，超过 {limit / 1024:g} KiB，请缩小范围或先聚合",
+        "preview": "",
+    }
+    available = limit - len(json.dumps(info, ensure_ascii=False).encode())
+    head = encoded[:available].decode("utf-8", "ignore")
+    # 仅计算 JSON 字符串内部的额外转义成本，避免在多字节字符中间切断。
+    lo, hi = 0, len(head)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(head[:mid], ensure_ascii=False).encode()) - 2 <= available:
+            lo = mid
+        else:
+            hi = mid - 1
+    info["preview"] = head[:lo]
+    return json.dumps(info, ensure_ascii=False).encode()
 
 
 def run(pipe, program, output_limit=32768, timeout=None, args=None):
-    vm = None
-    booted = False
     try:
-        import json
         import time
 
         import quickjs
@@ -318,20 +337,34 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
         deadline = time.monotonic() + (float(timeout) if timeout is not None else 110.0)
 
         def call(frame):
-            if not isinstance(frame, str) or len(frame) > 16384:
-                raise ValueError("请求过长")
-            pipe.send_bytes(b"?" + frame.encode())
+            payload = frame.encode() if isinstance(frame, str) else b""
+            if not payload or len(payload) > 2 * 1024 * 1024:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "code": "request_too_large",
+                        "error": f"子调用请求为 {len(payload)} 字节，须为非空 JSON 且不超过 2 MiB，请拆分参数或批次",
+                    },
+                    ensure_ascii=False,
+                )
+            pipe.send_bytes(b"?" + payload)
             return pipe.recv_bytes(9 * 1024 * 1024).decode()
 
         def image(frame):
-            if not isinstance(frame, str) or len(frame) > 2 * 1024 * 1024:
-                raise ValueError("图片超过 2 MiB")
+            if not isinstance(frame, str) or len(frame.encode()) > 2 * 1024 * 1024:
+                return "图片超过 2 MiB"
             pipe.send_bytes(b"#" + frame.encode())
+            return None
 
         def artifact_frame(frame):
-            if not isinstance(frame, str) or len(frame) > 16384:
-                raise ValueError("artifact 参数过长")
+            if not isinstance(frame, str) or len(frame.encode()) > 16384:
+                return "artifact 参数超过 16 KiB"
             pipe.send_bytes(b"@" + frame.encode())
+            return None
+
+        def progress(frame):
+            if isinstance(frame, str):
+                pipe.send_bytes(b"~" + frame[:501].encode("utf-8", "replace"))
 
         vm = quickjs.Context()
         vm.set_memory_limit(64 * 1024 * 1024)
@@ -339,10 +372,10 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
         vm.add_callable("__call", call)
         vm.add_callable("__image", image)
         vm.add_callable("__artifact", artifact_frame)
+        vm.add_callable("__progress", progress)
         vm.eval_bytecode(vm.compile(_BOOT, _BOOT_FILE))
         if args is not None:
             vm.eval("globalThis.args = " + json.dumps(args, ensure_ascii=False))
-        booted = True
 
         def evaluate(source):
             try:
@@ -375,29 +408,13 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
                     raise TimeoutError("程序执行超时")
             evaluate("__wake_sleepers()")
         result = evaluate(
-            "emitted ? JSON.stringify(output) : "
-            "(__result !== undefined ? JSON.stringify(__result) : undefined)"
+            "emitted ? JSON.stringify(output) : (__result !== undefined ? JSON.stringify(__result) : undefined)"
         )
         if not isinstance(result, str):
             raise ValueError("请用 emit(可序列化的值) 或 return 输出结果")
-        encoded = result.encode()
-        if len(encoded) > output_limit:
-            limit_text = f"{output_limit // 1024} KiB" if output_limit % 1024 == 0 else f"{output_limit / 1024:.1f} KiB"
-            prefix = f"[输出截断] 原始 {len(encoded)} 字节，超过 {limit_text}（{output_limit} 字节）上限，仅保留前部；请缩小范围或先聚合。\n"
-            head = encoded[:output_limit].decode("utf-8", "ignore")
-            result = json.dumps(prefix + head, ensure_ascii=False)
-            # 前缀与 JSON 转义都计入上限：逐步收缩 head，保证发出帧不超 output_limit。
-            while len(result.encode()) > output_limit and head:
-                over = len(result.encode()) - output_limit
-                head = head[: max(0, len(head) - over - 16)]
-                result = json.dumps(prefix + head, ensure_ascii=False)
-        pipe.send_bytes(b"=" + result.encode())
+        pipe.send_bytes(b"=" + _bounded_output(result, output_limit))
     except Exception as exc:
         message = str(exc)
-        if booted:
-            tail = _last_emit(vm)
-            if tail:
-                message += f"\n失败前最后一次 emit：{tail[:500]}" + ("…" if len(tail) > 500 else "")
         try:
             pipe.send_bytes(b"!" + message[:2000].encode("utf-8", "replace"))
         except BrokenPipeError, EOFError, ConnectionResetError:

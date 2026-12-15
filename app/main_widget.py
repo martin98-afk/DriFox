@@ -23492,7 +23492,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 字段驱动：任何工具结果携带 todos 字段 → 更新任务看板
         # （插件声明，主程序不写死工具名）。看板内嵌在最新 assistant 卡片。
         todos = result.get("todos") if isinstance(result, dict) else getattr(result, "todos", None)
-        if todos:
+        if isinstance(todos, list):
             self._latest_todos = todos
             self._sync_todo_panel(todos)
         # 字段驱动：工具结果携带 artifacts 字段 → 挂成果栏（与 todos 同构入口）
@@ -26817,6 +26817,11 @@ class OpenAIChatToolWindow(ToolWindow):
         if todos is None:
             todos = getattr(self, "_latest_todos", None)
         if not todos:
+            prev = getattr(self, "_todo_panel_card", None)
+            if todos == [] and prev is not None:
+                self._todo_panel_card = None
+                if self._is_widget_alive(prev):
+                    prev.clear_todo_list()
             return
         card = self._current_assistant_card or self._find_latest_assistant_card()
         if card is None or not self._is_widget_alive(card):

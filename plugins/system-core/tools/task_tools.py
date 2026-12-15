@@ -69,7 +69,7 @@ _TODOWRITE_SCHEMA = {
             "properties": {
                 "todos": {
                     "type": "array",
-                    "description": "待办列表",
+                    "description": "完整待办列表，传 [] 清空当前窗口的待办",
                     "items": {
                         "type": "object",
                         "properties": {
