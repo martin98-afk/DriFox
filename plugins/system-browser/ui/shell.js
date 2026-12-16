@@ -1,0 +1,425 @@
+(() => {
+"use strict";
+const $ = id => document.getElementById(id);
+const paths = {
+  back:"M20 12H4m7-7-7 7 7 7", forward:"M4 12h16m-7-7 7 7-7 7",
+  reload:"M20 10a8 8 0 1 0 0 5M20 4v6h-6", x:"m6 6 12 12M6 18 18 6", plus:"M5 12h14M12 5v14",
+  menu:"M4 6h16M4 12h16M4 18h16", search:"M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6",
+  globe:"M22 12A10 10 0 1 1 2 12a10 10 0 0 1 20 0ZM2 12h20M12 2q-9 10 0 20 9-10 0-20",
+  star:"m12 2 3 6.5 7 1-5 5 1.2 7-6.2-3.4-6.2 3.4L7 14.5l-5-5 7-1Z",
+  history:"M3 10a9 9 0 1 1 1 7M3 4v6h6m3-3v6l4 2",
+  download:"M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
+  pick:"M8 3H3v5m13-5h5v5M3 16v5h5m2-11 11 4-5 2-2 5Z",
+  spark:"M10 4q0 9 9 9-9 0-9 9 0-9-9-9 9 0 9-9ZM19 2v6m-3-3h6",
+  hand:"M7 13V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-6a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-13 4l-4-6q0-3 3-1l2 2",
+  external:"M12 4H4v16h16v-8M14 3h7v7M10 14 21 3",
+  code:"m7 7-5 5 5 5M17 7l5 5-5 5M14 3l-4 18",
+  lock:"M5 10h14v11H5ZM8 10V7a4 4 0 0 1 8 0v3",
+  copy:"M8 8h12v13H8ZM15 5V3H3v13h2", settings:"M3 7h5m4 0h9M3 17h9m4 0h5M8 4h4v6H8ZM12 14h4v6h-4Z",
+  camera:"M3 7h5l2-3h4l2 3h5v13H3ZM16 13a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
+  folder:"M3 5h7l2 3h9v12H3Z", minus:"M4 12h16", up:"m5 15 7-7 7 7", down:"m5 9 7 7 7-7",
+  private:"M2 12h20M5 12 8 4l4 2 4-2 3 8M10 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm10 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm-10 0h4",
+};
+function icon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns,"svg"), path = document.createElementNS(ns,"path");
+  svg.setAttribute("viewBox","0 0 24 24");
+  svg.setAttribute("fill","none");
+  svg.setAttribute("stroke","currentColor");
+  svg.setAttribute("stroke-width","1.7");
+  svg.setAttribute("stroke-linecap","round");
+  svg.setAttribute("stroke-linejoin","round");
+  path.setAttribute("d",paths[name]);
+  svg.dataset.glyph=name;
+  svg.append(path);
+  return svg;
+}
+function el(tag, cls="", text="") {
+  const node = document.createElement(tag);
+  node.className = cls;
+  node.textContent = text;
+  return node;
+}
+function button(label, glyph, click, cls="", compact=false) {
+  const b = el("button",cls);
+  b.title = label;
+  b.setAttribute("aria-label",label);
+  if (glyph) b.append(icon(glyph));
+  if (!compact) b.append(el("span","ellipsis",label));
+  b.onclick = click;
+  return b;
+}
+const tiny = (label,glyph,click) => button(label,glyph,click,"",true);
+function line(...children) {
+  const row=el("div","line");
+  row.append(...children);
+  return row;
+}
+function host(url) {
+  try { return new URL(url).hostname.replace(/^www\./,"") || "本地文件"; }
+  catch { return url; }
+}
+const address=$("address"), panel=$("panel"), shade=$("shade");
+let bridge, state={}, current={}, active="", noticeTimer, geometry="", contextIndex=0;
+let records={bookmarks:[],history:[],downloads:[]}, errors={}, tools="source";
+const send=(action,value=null)=>bridge.dispatch(action, JSON.stringify(value));
+const open=name=>send("panel",name);
+const navigate=value=>{ if(value.trim()) { address.blur(); send("navigate",value); } };
+function layout() {
+  const top=document.querySelector("header").offsetHeight, dock=$("tools").offsetHeight;
+  document.documentElement.style.setProperty("--top",top+"px");
+  $("home").style.bottom=dock+"px";
+  if(geometry!==top+":"+dock) {
+    geometry=top+":"+dock;
+    send("layout",[top,dock]);
+  }
+}
+function renderTabs() {
+  const tabs=$("tabs");
+  tabs.replaceChildren();
+  state.tabs.forEach((tab,i)=>{
+    const row=line();
+    row.className+=" tab"+(i===state.index?" active":"");
+    const title=tab.title || host(tab.url);
+    const select=button(title,tab.loading?"reload":"globe",()=>send("switch",i));
+    select.title=title+"\n"+tab.url;
+    select.setAttribute("role","tab");
+    select.setAttribute("aria-selected",String(i===state.index));
+    const close=tiny("关闭标签页","x",()=>send("close",i));
+    close.className="close";
+    row.append(select,close);
+    row.oncontextmenu=e=>{e.preventDefault();contextIndex=i;open("tab");};
+    row.onauxclick=e=>{if(e.button===1)send("close",i);};
+    row.onmousedown=e=>{
+      if(e.button!==0 || e.target.closest(".close")) return;
+      const x=e.clientX;
+      document.onmouseup=up=>{
+        document.onmouseup=null;
+        if(Math.abs(up.clientX-x)<10)return;
+        const to=[...tabs.children].indexOf(up.target.closest(".tab"));
+        if(to>=0 && to!==i)send("move",[i,to]);
+      };
+    };
+    tabs.append(row);
+  });
+  const selected=tabs.children[state.index];
+  if(selected && selected.offsetLeft+selected.offsetWidth>tabs.scrollLeft+tabs.clientWidth)
+    tabs.scrollLeft=selected.offsetLeft+selected.offsetWidth-tabs.clientWidth;
+  if(selected && selected.offsetLeft<tabs.scrollLeft)tabs.scrollLeft=selected.offsetLeft;
+}
+function updateControl() {
+  const b=$("control");
+  b.classList.toggle("manual",state.manual);
+  b.classList.toggle("on",!state.manual && state.busy);
+  const text=state.private?"隐身":state.manual?"手动接管中":state.busy?"接管 AI 操作":"AI 控制";
+  b.replaceChildren(icon(state.private?"private":state.manual?"hand":"spark"),text);
+  b.disabled=state.private;
+  b.title=state.busy?"点击暂停浏览器工具并接管":"自动化与手动接管";
+  b.onclick=()=>state.busy && !state.manual?send("takeover"):open(active==="agent"?"":"agent");
+  if(active==="agent")renderPanel("agent");
+}
+function render(next) {
+  const changed=state.index!==next.index || current.url!==next.tabs[next.index].url;
+  state=next;
+  current=state.tabs[state.index];
+  $("home").hidden=!state.home;
+  $("tools").hidden=!state.tools;
+  $("privacy").hidden=!state.private;
+  $("quick").hidden=state.private;
+  $("back").disabled=!state.back;
+  $("forward").disabled=!state.forward;
+  $("reload").dataset.act=current.loading?"stop":"reload";
+  $("reload").title=current.loading?"停止":"刷新";
+  $("reload").replaceChildren(icon(current.loading?"x":"reload"));
+  $("protocol").replaceChildren(icon(state.home?"search":current.url.startsWith("https:")?"lock":"globe"));
+  for(const id of ["pick","share","star"]){
+    $(id).hidden=state.private;
+    $(id).disabled=state.home;
+  }
+  $("pick").classList.toggle("on",state.picking);
+  $("pick").title=state.picking?"退出选择 · Esc":"选择页面元素";
+  $("pick").setAttribute("aria-pressed",String(state.picking));
+  if(changed || document.activeElement!==address)address.value=state.home?"":current.url;
+  if(changed)$("search").value="";
+  renderTabs();
+  updateControl();
+  renderStar();
+  layout();
+}
+function renderStar(){
+  const saved=records.bookmarks.some(row=>row.url===current.url);
+  $("star").classList.toggle("saved",saved);
+  $("star").title=saved?"取消收藏":"收藏当前页";
+}
+function renderHome(){
+  const bar=$("favorites"), recent=$("recent");
+  bar.replaceChildren();
+  bar.hidden=!records.bookmarks.length;
+  for(const item of records.bookmarks.slice(0,30)){
+    bar.append(button(item.title||host(item.url),"globe",()=>navigate(item.url)));
+  }
+  renderStar();
+  recent.replaceChildren();
+  if(records.history.length)recent.append(el("h3","","最近访问"));
+  const seen=new Set();
+  for(const item of records.history){
+    const domain=host(item.url);
+    if(seen.has(domain))continue;
+    seen.add(domain);
+    const title=item.title && item.title.length<80 && !item.title.includes("://")?item.title:domain;
+    const b=button(title,"globe",()=>navigate(item.url));
+    b.append(el("small","",domain));
+    b.title=item.url;
+    recent.append(b);
+    if(seen.size===5)break;
+  }
+  layout();
+}
+function heading(text) {
+  const h=line(el("span","",text), tiny("关闭","x",()=>open("")));
+  h.className+=" heading";
+  panel.append(h);
+}
+function action(text,glyph,fn,disabled=false){
+  const b=button(text,glyph,fn,"row");
+  b.disabled=disabled;
+  panel.append(b);
+  return b;
+}
+function confirmButton(label,fn){
+  const b=button(label,null,()=>{
+    if(b.dataset.confirmed)fn();
+    else { b.dataset.confirmed="yes";b.textContent="确认"+label; b.classList.add("danger"); }
+  });
+  return b;
+}
+function renderMenu(){
+  const item=(label,glyph,cmd,disabled=false)=>action(label,glyph,()=>send(cmd),disabled);
+  const group=(label,glyph,name)=>action(label,glyph,()=>open(name));
+  const zoom=line(el("span","","页面缩放"),tiny("缩小","minus",()=>send("zoom",-1)),
+    button(state.zoom+"%",null,()=>send("zoom",0)),tiny("放大","plus",()=>send("zoom",1)));
+  zoom.style.justifyContent="space-between";
+  zoom.style.paddingLeft="8px";
+  zoom.children[2].id="zoom";
+  panel.append(zoom,el("hr"));
+  item("在系统浏览器打开","external","external",state.home);
+  item("复制链接","copy","copy",state.home);
+  action("页内查找","search",()=>open("find"),state.home);
+  if(!state.private) {
+    item("保存视口截图","camera","screenshot",state.home);
+    item("链接另存为","download","save",state.home);
+    panel.append(el("hr"));
+    group("收藏夹","star","bookmarks");
+    group("历史记录","history","history");
+    group("下载管理","folder","downloads");
+    group("拦截设置","settings","settings");
+  }
+  panel.append(el("hr"));
+  item("恢复关闭的标签","history","restore");
+  item("新建隐身窗口","private","private");
+  item("网页开发者工具","code","inspect");
+  item("关闭浏览器","x","quit");
+}
+function recordButton(row,kind) {
+  const download=kind==="downloads";
+  const name=download?row.path.split(/[\\/]/).pop():row.title||host(row.url);
+  const b=button(name,download?"folder":"globe",()=>download?send("folder",row.id):navigate(row.url),"item",true);
+  const info=el("div");
+  const status={finished:"完成",downloading:"下载中",interrupted:"中断",cancelled:"取消"};
+  const detail=download?(status[row.state]||row.state)+" · "+Math.ceil(row.bytes_received/1024)+" KB · "+row.path:row.url;
+  info.append(el("div","ellipsis",name),el("div","note",detail));
+  b.append(info);
+  b.title=detail;
+  return b;
+}
+function renderRecords(kind){
+  const names={history:"历史记录",bookmarks:"收藏夹",downloads:"下载管理"};
+  const prev=$("filter") && $("filter").value || "";
+  panel.replaceChildren();
+  heading(names[kind]);
+  const filter=el("input"), list=el("div");
+  filter.id="filter";
+  filter.value=prev;
+  filter.placeholder="筛选"+names[kind];
+  const draw=()=>{
+    list.replaceChildren();
+    for(const row of records[kind]){
+      if(![row.title,row.url,row.path].join(" ").toLowerCase().includes(filter.value.toLowerCase()))continue;
+      const entry=line(recordButton(row,kind));
+      if(kind==="bookmarks")entry.append(tiny("取消收藏","x",()=>send("remove",row.url)));
+      if(kind!=="downloads")entry.append(tiny("在新标签页中打开","plus",()=>send("new",row.url)));
+      list.append(entry);
+    }
+    if(!list.children.length)list.append(el("p","",errors[kind]|| (filter.value?"没有匹配项":"暂无"+names[kind])));
+  };
+  filter.oninput=draw;
+  const controls=line(filter,tiny("刷新","reload",()=>open(kind)));
+  if(kind==="downloads")controls.append(tiny("打开下载目录","folder",()=>send("folder")));
+  if(kind!=="bookmarks")controls.append(confirmButton("清空记录",()=>send("clear",kind)));
+  panel.append(controls,list);
+  draw();
+}
+function check(label,checked=false) {
+  const box=el("input"), wrap=el("label");
+  box.type="checkbox"; box.checked=checked;
+  wrap.append(box,el("span","check"),label);
+  panel.append(wrap);
+  return box;
+}
+function actions(...buttons){
+  const row=el("div","actions");
+  row.append(...buttons);
+  panel.append(row);
+}
+function renderSettings(config){
+  heading("拦截设置");
+  const fields={enabled:"在 DriFox 内接管链接",intercept_web:"打开 HTTP / HTTPS 网页",intercept_html:"打开本地 HTML 文件"};
+  const boxes=Object.entries(fields).map(([key,label])=>[key,check(label,config[key])]);
+  actions(button("取消",null,()=>open("")),button("保存",null,
+    ()=>send("settings",Object.fromEntries(boxes.map(([key,b])=>[key,b.checked]))),"primary"));
+}
+function renderAgent(){
+  heading(state.manual?"已手动接管":"浏览器自动化");
+  if(state.reason)panel.append(el("div","",state.reason));
+  panel.append(el("p","",state.manual?"AI 已暂停。完成操作后，恢复访问并在对话中让 AI 继续。":"AI 可通过浏览器工具读取和操作标签页。登录或填写敏感信息前，请先手动接管。"));
+  actions(button(state.manual?"恢复 AI 访问":"手动接管",state.manual?"spark":"hand",
+    ()=>send(state.manual?"resume":"takeover"),"primary"));
+  if(state.activity.length)panel.append(el("hr"),el("h3","","最近操作"));
+  for(const text of state.activity)panel.append(el("p","",text));
+}
+function renderShare(){
+  heading("交给 AI");
+  panel.append(el("div","ellipsis",current.title),el("div","note",current.url));
+  const note=el("textarea");
+  note.placeholder="让 AI 做什么？";
+  panel.append(note);
+  const shot=check("附上当前视口截图的本地路径");
+  panel.append(el("p","","网页内容会显示为一条引用。发送前可在输入框上方点 × 单独移除。"));
+  actions(button("选择元素","pick",()=>send("pick",note.value.trim())),button("添加到对话","spark",
+    ()=>send("share",{note:note.value,shot:shot.checked}),"primary"));
+  note.focus();
+}
+function renderFind(){
+  const input=el("input"), matches=el("small");
+  input.placeholder="在页面中查找";
+  matches.id="matches";
+  const find=previous=>send("find",{query:input.value,previous});
+  input.onkeydown=e=>{ if(e.key==="Enter"&&!e.isComposing)find(e.shiftKey); };
+  panel.append(line(input,matches,tiny("上一处","up",()=>find(true)),tiny("下一处","down",()=>find(false)),tiny("关闭","x",()=>open(""))));
+  input.focus();
+}
+function suggestions(){
+  panel.replaceChildren();
+  const q=address.value.trim().toLowerCase();
+  const seen=new Set();
+  for(const row of [...records.bookmarks,...records.history]){
+    if(!q || !(row.title+" "+row.url).toLowerCase().includes(q) || seen.has(row.url)) continue;
+    seen.add(row.url);
+    panel.append(line(recordButton(row,"suggest")));
+    if(seen.size===6)break;
+  }
+  if(!seen.size)open("");
+}
+function renderPanel(name){
+  active=name;
+  shade.hidden=!name;
+  shade.className=["find","suggest"].includes(name)?"light":"";
+  panel.className=["menu","link","tab"].includes(name)?"compact":"";
+  panel.style.top=panel.style.left="";
+  panel.replaceChildren();
+  if(name==="menu")renderMenu();
+  if(name==="suggest")suggestions();
+  if(name==="find")renderFind();
+  if(name==="agent")renderAgent();
+  if(name==="share")renderShare();
+  if(name==="tab"){
+    action("关闭其他标签","x",()=>send("others",contextIndex));
+    action("恢复关闭的标签","history",()=>send("restore"));
+  }
+  if(["history","bookmarks","downloads"].includes(name))renderRecords(name);
+}
+function renderLink([url,x,y]){
+  action("在新标签页打开","plus",()=>send("new",url));
+  action("复制链接","copy",()=>send("copy",url));
+  if(!state.private)action("链接另存为","download",()=>send("save",url));
+  panel.style.left=Math.max(4,Math.min(x,innerWidth-panel.offsetWidth-8))+"px";
+  panel.style.top=Math.max(4,Math.min(y,innerHeight-panel.offsetHeight-8)-shade.offsetTop)+"px";
+}
+function toolTab(name){
+  tools=name;
+  for(const b of document.querySelectorAll("[data-tool]")){
+    $(b.dataset.tool).hidden=b.dataset.tool!==tools;
+    b.classList.toggle("on",b.dataset.tool===tools);
+  }
+}
+function renderSites(items){
+  $("sites").replaceChildren();
+  for(const item of items){
+    const types=["cookies","local","session"].filter(k=>item[k]).join(", ");
+    $("sites").append(line(el("span","",item.name+" · "+types),confirmButton("清除",()=>send("clearSite",item.name))));
+  }
+  if(!items.length)$("sites").textContent="暂无站点数据";
+}
+window.receive=(event,value)=>{
+  if(event==="theme"){
+    const root=document.documentElement;
+    root.classList.toggle("dark",value.dark);
+    // Servo 缓存 SVG 的首次着色。切换主题后重新创建静态图标。
+    for(const glyph of document.querySelectorAll("svg[data-glyph]"))glyph.replaceWith(icon(glyph.dataset.glyph));
+    const orbit=$("orbit").cloneNode(true);
+    orbit.setAttribute("viewBox","0 0 180 116");
+    $("orbit").replaceWith(orbit);
+    root.style.setProperty("--size",Math.max(12,Math.min(18,Number(value.size)||14))+"px");
+    if(value.font)root.style.setProperty("--family",JSON.stringify(value.font));
+  } else if(event==="state"){
+    render(value);
+    if($("zoom"))$("zoom").textContent=state.zoom+"%";
+  } else if(event==="records"){
+    const [kind,rows,error]=value;
+    records[kind]=rows;errors[kind]=error;
+    if(kind!=="downloads")renderHome();
+    if(active===kind)renderRecords(kind);
+  } else if(event==="panel")renderPanel(value);
+  else if(event==="settings")renderSettings(value);
+  else if(event==="link")renderLink(value);
+  else if(event==="matches" && $("matches"))$("matches").textContent=value;
+  else if(event==="focus"){address.focus();address.select();}
+  else if(event==="escape"){address.value=state.home?"":current.url;address.blur();}
+  else if(event==="toast"){
+    $("notice").textContent=value;
+    clearTimeout(noticeTimer);
+    noticeTimer=setTimeout(()=>$("notice").textContent="",3000);
+  } else if(event==="resetTools"){
+    for(const id of ["source","console","network","sites"])$(id).textContent="";
+  } else if(event==="source")$("source").textContent=value;
+  else if(event==="sites")renderSites(value);
+  else if(event==="log"){
+    const log=$(value[0]==="network"?"network":"console");
+    log.append(el("div","","["+value[0]+"] "+value[1]));
+    if(log.children.length>1000)log.firstChild.remove();
+    log.scrollTop=log.scrollHeight;
+  }
+};
+for(const b of document.querySelectorAll("[data-icon]"))b.prepend(icon(b.dataset.icon));
+for(const b of document.querySelectorAll("[data-act]"))b.onclick=()=>send(b.dataset.act);
+for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>open(active===b.dataset.panel?"":b.dataset.panel);
+for(const b of document.querySelectorAll("[data-tool]"))b.onclick=()=>toolTab(b.dataset.tool);
+toolTab("source");
+shade.onmousedown=e=>{ if(e.target===shade)open(""); };
+$("tabs").onwheel=e=>{ $("tabs").scrollLeft+=e.deltaY; };
+$("go").onclick=()=>navigate($("search").value);
+for(const input of [address,$("search")])input.onkeydown=e=>{
+  if(e.key==="Enter"&&!e.isComposing)navigate(input.value);
+};
+address.onfocus=()=>{ if(active && active!=="suggest")open(""); address.select(); };
+address.oninput=()=>{
+  if(state.private)return;
+  if(active==="suggest")suggestions();
+  else if(address.value.trim())open("suggest");
+};
+window.addEventListener("resize",()=>{ if(bridge)layout(); });
+new QWebChannel(qt.webChannelTransport,channel=>{
+  bridge=channel.objects.browser;
+  send("ready");
+});
+})();

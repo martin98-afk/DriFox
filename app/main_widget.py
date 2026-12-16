@@ -21882,39 +21882,32 @@ class OpenAIChatToolWindow(ToolWindow):
                 overflow_chip = widget
         return paths, overflow_chip
 
+    def _next_attachment_page(self):
+        size = self._MAX_VISIBLE_CHIPS
+        pages = max(1, (len(self._attachments) + size - 1) // size)
+        self._attachment_page = (self._attachment_page + 1) % pages
+        self._rebuild_attachment_chips()
+
     def _rebuild_attachment_chips(self):
-        """按 self._attachments 重建附件栏
-
-        渲染上限 :attr:`_MAX_VISIBLE_CHIPS`：附件栏没有滚动条，靠限制渲染数量
-        控制高度，避免几十个附件时把输入框挤到看不见。超限的附件 **仍然会随消息
-        一起发送**，只是不再单独渲染 chip，末尾用一枚「+N」提示还有多少。
-
-        连续添加附件走增量快路径：已有 chip 是目标序列的前缀时只追加尾部
-        （溢出 chip 就地改文案）。全删全建会让整行 chip 先消失再出现，
-        附件多时逐个新建的开销也更大 —— 表现为每加一个附件附件栏闪一下。
-        """
-        visible = self._attachments[: self._MAX_VISIBLE_CHIPS]
-        overflow = len(self._attachments) - len(visible)
+        """每页最多显示 12 项。分页只改变展示，发送顺序仍由 _attachments 决定。"""
+        size, total = self._MAX_VISIBLE_CHIPS, len(self._attachments)
+        pages = max(1, (total + size - 1) // size)
+        page = self._attachment_page = min(getattr(self, "_attachment_page", 0), pages - 1)
+        visible = self._attachments[page * size : (page + 1) * size]
         rendered, overflow_chip = self._rendered_chips()
-        if rendered == visible[: len(rendered)]:
-            for path in visible[len(rendered):]:
-                self._render_attachment_chip(path)
-            if overflow > 0:
-                if overflow_chip is not None:
-                    overflow_chip.set_counts(overflow, len(self._attachments))
-                else:
-                    self._attach_layout.addWidget(
-                        AttachmentOverflowChip(overflow, len(self._attachments), self._attach_container)
-                    )
-        else:
+        # 连续追加只补末尾。切页、删除或失去翻页按钮时再重建。
+        if rendered != visible[: len(rendered)] or (overflow_chip and (pages == 1 or rendered != visible)):
             self._clear_attachment_chips()
-            for path in visible:
-                self._render_attachment_chip(path)
-            if overflow > 0:
-                self._attach_layout.addWidget(
-                    AttachmentOverflowChip(overflow, len(self._attachments), self._attach_container)
-                )
-        self._attach_container.setVisible(bool(self._attachments))
+            rendered, overflow_chip = [], None
+        for path in visible[len(rendered):]:
+            self._render_attachment_chip(path)
+        if pages > 1:
+            if overflow_chip is None:
+                overflow_chip = AttachmentOverflowChip(total - size, total, self._attach_container)
+                overflow_chip.activated.connect(self._next_attachment_page)
+                self._attach_layout.addWidget(overflow_chip)
+            overflow_chip.set_counts(total - size, total, page, pages)
+        self._attach_container.setVisible(bool(total))
 
     def _preview_input_image(self, path: str):
         from PyQt5.QtGui import QImageReader, QPixmap
@@ -21999,6 +21992,7 @@ class OpenAIChatToolWindow(ToolWindow):
     def _clear_attachments(self):
         """清空所有附件"""
         self._attachments.clear()
+        self._attachment_page = 0
         self._clear_attachment_chips()
         self._attach_container.hide()
 
@@ -22034,6 +22028,20 @@ class OpenAIChatToolWindow(ToolWindow):
             # 无附件时，清除文本中残留的 [[...]] 占位符
             return re.sub(r"\[\[[^\]]*\]\]", "", user_text).replace("  ", " ").strip()
 
+        # 引用正文最后拼入，避免网页里的 [[...]]、代码缩进被占位符清理误改。
+        import ntpath
+
+        from app.utils.input_context import read_context
+
+        contexts, files = [], []
+        for path in attachments:
+            context = read_context(path)
+            if context is None:
+                files.append(path)
+            else:
+                contexts.append(context)
+        attachments = files
+
         # 第一轮：替换文本中出现的 [[basename]] 占位符
         # 同名文件使用 count=1 左到右逐次替换，每个附件占一个 [[basename]]
         # 路径前后各补一个空格：占位符可能与 @提及胶囊（展开为 "@名字"）或中文
@@ -22041,7 +22049,8 @@ class OpenAIChatToolWindow(ToolWindow):
         # 文本（提及语义与路径边界双双失效，2026-09-16 回溯发送乱码根因）。
         referenced = set()
         for p in attachments:
-            basename = os.path.basename(p)
+            # 历史记录可能来自 Windows，ntpath 同时支持两种路径分隔符。
+            basename = ntpath.basename(p)
             placeholder = f"[[{basename}]]"
             if placeholder in user_text:
                 user_text = user_text.replace(placeholder, f" {p} ", 1)
@@ -22060,6 +22069,8 @@ class OpenAIChatToolWindow(ToolWindow):
         # 压缩占位符替换/清除产生的连续水平空白（保留换行，路径多行结构不动）
         user_text = re.sub(r"[^\S\n]{2,}", " ", user_text).strip()
 
+        if contexts:
+            return "\n\n".join(part for part in (user_text, *contexts) if part)
         return user_text
 
     # ==================== 发送消息 ====================

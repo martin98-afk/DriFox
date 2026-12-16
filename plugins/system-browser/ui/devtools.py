@@ -1,115 +1,51 @@
-"""当前网页的 DOM、控制台、网络请求与站点数据。"""
+"""将当前标签的检查器数据交给本地 Web 工具面板。"""
 
 from PyQt5 import sip
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import (
-    QDialog,
-    QHBoxLayout,
-    QListWidget,
-    QListWidgetItem,
-    QMessageBox,
-    QPlainTextEdit,
-    QPushButton,
-    QTabWidget,
-    QVBoxLayout,
-    QWidget,
-)
-
-_open_devtools = []
 
 
-def open_devtools_for(owner):
-    view = owner._current_view()
-    if view is None:
-        return
-    window = QDialog(owner)
-    window.setWindowFlag(Qt.Window)
-    window.setAttribute(Qt.WA_DeleteOnClose)
-    window.setWindowTitle("网页开发者工具 — " + view.title())
-    window.resize(900, 650)
-    layout = QVBoxLayout(window)
-    tabs = QTabWidget(window)
-    layout.addWidget(tabs)
-    source = QPlainTextEdit()
-    source.setReadOnly(True)
-    tabs.addTab(source, "DOM")
+class Inspector:
+    def __init__(self, shell):
+        self.shell = shell
+        self.view = None
+        self.sites = set()
 
-    def refresh_dom(*_):
-        view.page().toHtml(lambda html: source.setPlainText(html or "") if not sip.isdeleted(source) else None)
-
-    view.loadFinished.connect(refresh_dom)
-    view.destroyed.connect(window.close)
-    if hasattr(view, "attachInspector"):
-        console = QPlainTextEdit()
-        console.setReadOnly(True)
-        console.setMaximumBlockCount(2000)
-        network = QPlainTextEdit()
-        network.setReadOnly(True)
-        network.setMaximumBlockCount(2000)
-        tabs.addTab(console, "控制台")
-        tabs.addTab(network, "网络请求")
-
-        def diagnostic(level, text):
-            if level == "network":
-                network.appendPlainText(text)
-            else:
-                console.appendPlainText(f"[{level}] {text}")
-
-        view.diagnosticMessage.connect(diagnostic)
+    def attach(self, view):
+        if self.view is view:
+            return
+        self.detach()
+        self.view = view
+        view.diagnosticMessage.connect(self.diagnostic)
         view.attachInspector()
-        storage = QWidget()
-        box = QVBoxLayout(storage)
-        sites = QListWidget()
-        box.addWidget(sites)
-        buttons = QHBoxLayout()
-        box.addLayout(buttons)
-        refresh = QPushButton("刷新")
-        remove = QPushButton("清除此站点数据")
-        buttons.addWidget(refresh)
-        buttons.addWidget(remove)
-        tabs.addTab(storage, "站点数据")
+        self.shell.send("resetTools")
+        self.refresh()
 
-        def update_sites(entries):
-            if sip.isdeleted(sites):
-                return
-            sites.clear()
-            for entry in entries or []:
-                types = [name for name in ("cookies", "local", "session") if entry[name]]
-                item = QListWidgetItem(entry["name"] + "  (" + ", ".join(types) + ")", sites)
-                item.setData(Qt.UserRole, entry["name"])
+    def detach(self):
+        if self.view is not None and not sip.isdeleted(self.view):
+            self.view.diagnosticMessage.disconnect(self.diagnostic)
+            self.view.detachInspector()
+        self.view = None
+        self.sites.clear()
 
-        def refresh_sites(*_):
-            view.page().siteData(update_sites)
+    def diagnostic(self, level, text):
+        self.shell.send("log", [level, text[:8000]])
 
-        def remove_selected():
-            if item := sites.currentItem():
-                site = item.data(Qt.UserRole)
-                if (
-                    QMessageBox.question(
-                        window,
-                        "清除站点数据",
-                        f"清除 {site} 的 Cookie 和网页存储？",
-                        QMessageBox.Yes | QMessageBox.No,
-                        QMessageBox.No,
-                    )
-                    == QMessageBox.Yes
-                ):
-                    view.page().clearSiteData(site, refresh_sites)
+    def refresh(self, *_):
+        view = self.view
+        if view is None:
+            return
 
-        refresh.clicked.connect(refresh_sites)
-        remove.clicked.connect(remove_selected)
-        tabs.currentChanged.connect(lambda _: refresh_sites() if tabs.currentWidget() is storage else None)
+        def source(html):
+            if view is self.view and not sip.isdeleted(view):
+                self.shell.send("source", (html or "")[:500000])
 
-    def cleanup(*_):
-        if window in _open_devtools:
-            _open_devtools.remove(window)
-        if not sip.isdeleted(view):
-            view.loadFinished.disconnect(refresh_dom)
-            if hasattr(view, "attachInspector"):
-                view.diagnosticMessage.disconnect(diagnostic)
-                view.detachInspector()
+        def sites(items):
+            if view is self.view and not sip.isdeleted(view):
+                self.sites = {item["name"] for item in items or []}
+                self.shell.send("sites", items or [])
 
-    window.destroyed.connect(cleanup)
-    _open_devtools.append(window)
-    window.show()
-    refresh_dom()
+        view.page().toHtml(source)
+        view.page().siteData(sites)
+
+    def clear(self, site):
+        if self.view is not None and site in self.sites:
+            self.view.page().clearSiteData(site, self.refresh)

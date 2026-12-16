@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>DriFox 浏览器</title>
+<style>/*shell.css*/</style>
+</head>
+<body>
+<header>
+  <div class="line strip">
+    <div id="tabs" class="line" role="tablist"></div>
+    <button data-act="new" data-icon="plus" title="新建标签页"></button>
+    <span id="notice" role="status"></span>
+    <button id="control" title="自动化与手动接管"></button>
+  </div>
+  <div class="line nav">
+    <button id="back" data-act="back" data-icon="back" title="后退"></button>
+    <button id="forward" data-act="forward" data-icon="forward" title="前进"></button>
+    <button id="reload" data-act="reload" data-icon="reload" title="刷新"></button>
+    <div id="omnibox" class="line">
+      <span id="protocol"></span>
+      <input id="address" aria-label="地址栏" placeholder="搜索或输入网址" autocomplete="off" spellcheck="false">
+      <button id="star" data-act="star" data-icon="star" title="收藏当前页"></button>
+    </div>
+    <button id="pick" data-act="pick" data-icon="pick" title="选择页面元素"></button>
+    <button id="share" data-panel="share" data-icon="spark" title="交给 AI"><span>交给 AI</span></button>
+    <button id="menu" data-panel="menu" data-icon="menu" title="更多操作"></button>
+  </div>
+  <div class="line" id="favorites" hidden></div>
+</header>
+<main id="home">
+  <div class="start">
+    <svg id="orbit" viewBox="0 0 180 116" fill="none" stroke="currentColor" stroke-width="1.5">
+      <g transform="rotate(-23 90 59)">
+        <circle cx="90" cy="59" r="41" fill="none"/>
+        <ellipse cx="90" cy="59" rx="21" ry="41"/>
+        <path d="M49 59h82M90 18v82M55 38q35 14 70 0M55 80q35-14 70 0"/>
+      </g>
+      <path d="M51 51C-42 124 163 69 161 34Q160 21 124 31" style="stroke:var(--surface)" stroke-width="8"/>
+      <path d="M51 51C-42 124 163 69 161 34Q160 21 124 31" style="stroke:var(--accent)" stroke-width="2.5"/>
+      <circle cx="137" cy="56" r="4.5" style="fill:var(--accent)" stroke="none"/>
+      <path d="M39 8q0 12 12 12-12 0-12 12 0-12-12-12 12 0 12-12M145 75q0 9 9 9-9 0-9 9 0-9-9-9 9 0 9-9" fill="currentColor" stroke="none"/>
+    </svg>
+    <h1>DriFox</h1>
+    <div class="line search">
+      <span data-icon="search"></span>
+      <input id="search" placeholder="搜索或输入网址" aria-label="搜索或输入网址" autocomplete="off">
+      <button id="go" data-icon="forward" title="前往"></button>
+    </div>
+    <div id="quick" class="line">
+      <button data-panel="bookmarks" data-icon="star">收藏夹</button>
+      <button data-panel="history" data-icon="history">历史记录</button>
+      <button data-panel="downloads" data-icon="download">下载</button>
+    </div>
+    <p id="privacy" hidden>隐身浏览 · 不记录历史，不连接 AI</p>
+    <section id="recent"></section>
+  </div>
+</main>
+<section id="tools" hidden>
+  <div class="line" id="toolTabs">
+    <button data-tool="source">DOM</button><button data-tool="console">控制台</button>
+    <button data-tool="network">网络</button><button data-tool="sites">站点数据</button>
+    <button data-act="refreshTools" data-icon="reload" title="重新读取"></button>
+    <button data-act="inspect" data-icon="x" title="关闭开发者工具"></button>
+  </div>
+  <pre id="source"></pre><pre id="console" hidden></pre><pre id="network" hidden></pre><div id="sites" hidden></div>
+</section>
+<div id="shade" hidden><section id="panel" role="dialog"></section></div>
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<script>/*shell.js*/</script>
+</body>
+</html>

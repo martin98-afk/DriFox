@@ -40,8 +40,12 @@ def register_ui(registry):
     ):
         registry.register_ui_command(name, description, handler, owner="system-browser")
     registry.register_floating_card(
-        plugin_name="system-browser", card_id="browser", widget_class=BrowserWindowCard,
-        container="right", title="浏览器", default_visible=False,
+        plugin_name="system-browser",
+        card_id="browser",
+        widget_class=BrowserWindowCard,
+        container="right",
+        title="浏览器",
+        default_visible=False,
         metadata={"primary_entry": {"kind": "sidebar", "icon_path": str(Path(__file__).parents[1] / "icon.svg")}},
     )
     install_redirect()
@@ -51,10 +55,7 @@ def register_ui(registry):
 
 
 def unload_ui(registry):
-    from .devtools import _open_devtools
     from .incognito import close_all_incognito_windows
 
     uninstall_redirect()
     close_all_incognito_windows()
-    for window in list(_open_devtools):
-        window.close()

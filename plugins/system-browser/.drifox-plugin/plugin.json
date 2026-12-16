@@ -3,12 +3,12 @@
     "display_name": {
         "zh": "内置浏览器"
     },
-    "description": "内置浏览器 — Servo 多标签浏览 + 外部链接接管 + AI 智能体浏览控制（MCP）。",
+    "description": "全页 Web 浏览器，支持多标签、元素选择、对话草稿、AI 自动化和手动接管。",
     "icon": {
         "light": "icon.svg",
         "dark": "icon_dark.svg"
     },
-    "version": "1.10.0",
+    "version": "1.11.0",
     "author": {
         "name": "DriFox Contributors"
     },

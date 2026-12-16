@@ -3314,6 +3314,12 @@ class AttachmentChip(QFrame):
         return ""
 
     def _setup_ui(self):
+        from html import escape
+
+        from app.utils.input_context import context_file, read_context
+
+        context = context_file(self.filepath)
+        self._is_context = context is not None
         Colors.refresh()
         layout = QHBoxLayout(self)
         layout.setContentsMargins(5, 0, 3, 0)
@@ -3331,7 +3337,7 @@ class AttachmentChip(QFrame):
             self.setCursor(Qt.PointingHandCursor)
         else:
             self._icon_widget = IconWidget(self)
-            self._icon_widget.setIcon(self._get_file_icon(self.filepath))
+            self._icon_widget.setIcon(AppIcon.LINK if context else self._get_file_icon(self.filepath))
             self._icon_widget.setFixedSize(14, 14)
         layout.addWidget(self._icon_widget, 0, Qt.AlignVCenter)
 
@@ -3341,6 +3347,8 @@ class AttachmentChip(QFrame):
         self._label.setTextFormat(Qt.PlainText)
         if self._readonly_name is not None:
             name = self._readonly_name
+        if context:
+            name = context.stem
         self._apply_name_color()
         fm = QFontMetrics(self._label.font())
         self._label.setText(fm.elidedText(name, Qt.ElideMiddle, self._MAX_NAME_WIDTH))
@@ -3351,7 +3359,9 @@ class AttachmentChip(QFrame):
             # （原实现是 10x10 按钮，图标几乎看不见且难点中）
             self._close_btn = TransparentToolButton(AppIcon.CLOSE, self)
             self._close_btn.setFixedSize(16, 16)
-            self._close_btn.setIconSize(QSize(9, 9))
+            self._close_btn.setIconSize(QSize(11, 11))
+            self._close_btn.setToolTip("移除")
+            self._close_btn.setCursor(Qt.PointingHandCursor)
             self._close_btn.clicked.connect(lambda: self.removed.emit(self.filepath))
             layout.addWidget(self._close_btn)
 
@@ -3362,6 +3372,14 @@ class AttachmentChip(QFrame):
         self._apply_style()
 
         # tooltip 与 hover 预览：图像附件悬停时在气泡内出大图，读取失败自动回退纯文本
+        if context and not self._missing:
+            # 页面文字按纯文本展示，避免 Qt 将其中的 HTML 当作富文本渲染。
+            preview = (read_context(self.filepath) or "")[:420]
+            self.setToolTip("<b>" + escape(name) + "</b><br>" + escape(preview).replace("\n", "<br>"))
+            self.setAccessibleName(name)
+            if self._readonly_name is None:
+                self._close_btn.setAccessibleName("移除 " + name)
+            return
         if self._readonly_name is not None:
             self.setToolTip(self.filepath)
             self.setAccessibleName(self.filepath)
@@ -3438,6 +3456,10 @@ class AttachmentChip(QFrame):
         else:
             border = Colors.BORDER
             border_hover = Colors.INPUT_FOCUS_BORDER
+        if self._is_context:
+            self._icon_widget.setIcon(AppIcon.LINK.icon(color=qcolor_from_token(Colors.INPUT_TEXT)))
+        if self._readonly_name is None:
+            self._close_btn.setIcon(AppIcon.CLOSE.icon(color=qcolor_from_token(Colors.INPUT_TEXT)))
         radius = self._CHIP_HEIGHT // 2
         self.setStyleSheet(
             f"""
@@ -3696,11 +3718,9 @@ class CommandMentionObject(QObject, QTextObjectInterface):
 
 
 class AttachmentOverflowChip(QLabel):
-    """附件数量溢出提示：附件过多时显示「+N」，不可删除
+    """分页显示附件，用户可以逐页移除任意一项。"""
 
-    附件栏没有滚动条，靠限制渲染数量控制高度。超出上限的附件仍然参与发送，
-    只是不再单独渲染 chip。
-    """
+    activated = pyqtSignal()
 
     _CHIP_HEIGHT = AttachmentChip._CHIP_HEIGHT
 
@@ -3714,9 +3734,26 @@ class AttachmentOverflowChip(QLabel):
             f" background: transparent; border: 1px dashed {Colors.BORDER};"
             f" border-radius: {self._CHIP_HEIGHT // 2}px; padding: 0 8px;"
         )
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.set_counts(count, total)
 
-    def set_counts(self, count: int, total: int):
-        """就地更新溢出数量（增量重建路径复用同一个 chip，避免整行闪烁）"""
-        self.setText(f"+{count}")
-        self.setToolTip(f"还有 {count} 个附件未显示（共 {total} 个）\n全部附件都会随消息一起发送")
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            event.accept()
+            self.activated.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            event.accept()
+            self.activated.emit()
+            return
+        super().keyPressEvent(event)
+
+    def set_counts(self, count: int, total: int, page: int = 0, pages: int = 1):
+        self.setText(f"+{count}  ›" if page == 0 else f"{page + 1}/{pages}  ›")
+        label = f"共 {total} 个附件，当前第 {page + 1} 页，点击查看下一页"
+        self.setToolTip(label)
+        self.setAccessibleName(label)

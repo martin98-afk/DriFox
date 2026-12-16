@@ -4,12 +4,8 @@ import re
 import sys
 
 from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
-from PyQt5.QtWidgets import QMenu
-from PyQt5.QtWebChannel import QWebChannel
 
 from app.plugins.sdk import WebView
-
-from .start_page import BRIDGE_NAME, StartPageBridge
 
 
 _PLAYER = {"win32": "webview2", "linux": "webkitgtk", "darwin": "wkwebview"}.get(sys.platform, "system-video")
@@ -27,15 +23,11 @@ def is_video_page(url):
 
 class BrowserView(WebView):
     openLinkRequested = pyqtSignal(str)
-    saveLinkRequested = pyqtSignal(str)
-    # 起始页工作台里的点击（常用站点/最近访问/搜索框回车）
-    startPageRequested = pyqtSignal(str)
+    linkMenuRequested = pyqtSignal(str, int, int)
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, *, private=False):
+        super().__init__(parent, isolated=private)
         self._start_url = QUrl()
-        self._start_channel = None
-        self._start_bridge = None
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._link_menu)
         self.urlChanged.connect(self._route_navigation)
@@ -117,26 +109,10 @@ class BrowserView(WebView):
         self.setFocusProxy(view)
         return view
 
-    def show_start_page(self, html):
-        # 页内导航一律被 Servo 宿主拒绝（只放行文档自身 URL），
-        # 起始页的所有跳转靠 WebChannel 回调 Python 再走 setUrl。
-        if self._start_channel is None:
-            self._start_channel = QWebChannel(self)
-            self._start_bridge = StartPageBridge(self)
-            self._start_bridge.navigate_requested.connect(self.startPageRequested)
-            self._start_channel.registerObject(BRIDGE_NAME, self._start_bridge)
-            self.page().setWebChannel(self._start_channel)
-        self.setHtml(html)
+    def show_start_page(self):
+        # 起始页由外层 Web 文档绘制。标签仅持有空文档，永远不绑定控制通道。
+        self.setHtml("<!doctype html><title>新标签页</title>")
         self._start_url = super().url()
-
-    def is_start_page(self) -> bool:
-        """当前文档是否为起始页（用于决定是否推送站点数据）。"""
-        return bool(self._start_url.toString()) and super().url() == self._start_url
-
-    def send_start_data(self, script: str):
-        """向起始页推送站点数据；非起始页或页面未就绪时忽略。"""
-        if self.is_start_page():
-            self.page().runJavaScript(script)
 
     def display_url(self, url):
         return QUrl("about:blank") if url == self._start_url else url
@@ -155,17 +131,13 @@ class BrowserView(WebView):
     def _link_menu(self, pos):
         origin = self.url()
         scale = self.zoomFactor()
-        js = f"document.elementFromPoint({pos.x()/scale}, {pos.y()/scale})?.closest('a[href]')?.href"
+        js = f"document.elementFromPoint({pos.x() / scale}, {pos.y() / scale})?.closest('a[href]')?.href"
         screen_pos = self.mapToGlobal(pos)
 
         def show_menu(href):
             if self.url() != origin or not isinstance(href, str) or QUrl(href).scheme() not in {"http", "https"}:
                 return
-            menu = QMenu(self)
-            menu.setAttribute(Qt.WA_DeleteOnClose)
-            menu.addAction("在新标签页中打开", lambda: self.openLinkRequested.emit(href))
-            if self.receivers(self.saveLinkRequested):
-                menu.addAction("链接另存为", lambda: self.saveLinkRequested.emit(href))
-            menu.popup(screen_pos)
+            point = self.mapFromGlobal(screen_pos)
+            self.linkMenuRequested.emit(href, point.x(), point.y())
 
         self.page().runJavaScript(js, show_menu)

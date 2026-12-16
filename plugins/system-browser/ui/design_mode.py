@@ -86,23 +86,22 @@ class DesignMode(QObject):
         else:
             self.start()
 
-    def start(self):
+    def start(self, note=""):
         view = self._card._current_view()
         if view is None:
-            self._card._set_status("Design Mode：当前标签不可用")
+            self._card._set_status("当前标签不可用")
             return
         proxy = view.focusProxy() or view
         self._view = view
         self._proxy = proxy
         self._highlight = _Highlight(view)
-        self._highlight.resize(view.size())
-        self._highlight.show()
-        self._highlight.raise_()
+        self._highlight.hide()
         proxy.installEventFilter(self)
         self._active = True
+        self._note = note
         self._count = 0
         view.setFocus()
-        self._card._set_status("Design Mode：点击页面元素，Esc 退出")
+        self._card._set_status("点击页面元素，Esc 退出")
         self._sync_button()
 
     def stop(self):
@@ -122,14 +121,12 @@ class DesignMode(QObject):
         self._proxy = None
         self._sync_button()
         if self._count:
-            self._card._set_status(f"Design Mode 已退出，共追加 {self._count} 个元素")
+            self._card._set_status(f"已退出选择模式，共追加 {self._count} 个元素")
         else:
-            self._card._set_status("Design Mode 已退出")
+            self._card._set_status("已退出选择模式")
 
     def _sync_button(self):
-        btn = getattr(self._card, "_btn_pick", None)
-        if btn is not None:
-            btn.setDown(self._active)
+        self._card._changed()
 
     # ── 事件 ──
 
@@ -149,7 +146,7 @@ class DesignMode(QObject):
                 self._pick(event.pos())
             return True
         if kind == QEvent.Resize and self._highlight is not None and self._view is not None:
-            self._highlight.resize(self._view.size())
+            self._highlight.hide()
         return False
 
     def _to_page(self, pos):
@@ -171,8 +168,12 @@ class DesignMode(QObject):
         x, y = self._to_page(self._last_pos)
         self._pending = True
 
+        view = self._view
+
         def done(result):
             self._pending = False
+            if self._view is not view:
+                return
             if not self._active or not isinstance(result, dict):
                 return
             rect = result.get("rect") or {}
@@ -182,7 +183,8 @@ class DesignMode(QObject):
                 if self._highlight is not None:
                     self._highlight.hide()
                 return
-            self._highlight.setGeometry(int(rect["x"]), int(rect["y"]), w, h)
+            scale = view.zoomFactor()
+            self._highlight.setGeometry(*(round(value * scale) for value in (rect["x"], rect["y"], w, h)))
             self._highlight.show()
             self._highlight.raise_()
 
@@ -195,13 +197,13 @@ class DesignMode(QObject):
         view = self._view
 
         def done(result):
-            if not self._active or not isinstance(result, dict):
-                self._card._set_status("Design Mode：该位置取不到元素")
+            if not self._active or view is not self._view:
+                return
+            if not isinstance(result, dict):
+                self._card._set_status("该位置取不到元素")
                 return
             self._count += 1
-            styles = filter_pick_styles(
-                result.get("styles") or {}, bool(result.get("is_svg"))
-            )
+            styles = filter_pick_styles(result.get("styles") or {}, bool(result.get("is_svg")))
             shot = self._capture(result.get("rect") or {}, self._count)
             text = build_prompt(
                 index=self._count,
@@ -212,12 +214,12 @@ class DesignMode(QObject):
                 styles=styles,
                 shot_path=str(shot) if shot else None,
             )
-            if self._write(text):
-                self._card._set_status(
-                    f"Design Mode：已追加第 {self._count} 个元素（Esc 退出）"
-                )
+            label = (result.get("text") or "").strip() or (result.get("selector") or "").split(" > ")[-1]
+            if self._card.attach_context(f"元素 {self._count} · {label}", text, self._note):
+                self._note = ""
+                self._card._set_status(f"已添加第 {self._count} 个元素（Esc 退出）")
             else:
-                self._card._set_status("Design Mode：已拾取，但输入框写入失败")
+                self._card._set_status("已拾取，但输入框写入失败")
 
         view.page().runJavaScript(js_pick(x, y), done)
 
@@ -228,6 +230,9 @@ class DesignMode(QObject):
         view = self._view
         if view is None:
             return None
+        rect = {key: value * view.zoomFactor() for key, value in rect.items()}
+        if self._highlight:
+            self._highlight.hide()
         pixmap = view.grab()
         if pixmap.isNull():
             return None
@@ -235,9 +240,13 @@ class DesignMode(QObject):
         vw = pixmap.width() / dpr
         vh = pixmap.height() / dpr
         box = clamp_rect(
-            rect.get("x", 0), rect.get("y", 0),
-            rect.get("w", 0), rect.get("h", 0),
-            vw, vh, pad=40,
+            rect.get("x", 0),
+            rect.get("y", 0),
+            rect.get("w", 0),
+            rect.get("h", 0),
+            vw,
+            vh,
+            pad=40,
         )
         if box is None:
             return None
@@ -249,21 +258,3 @@ class DesignMode(QObject):
         if not cropped.save(str(path), "PNG"):
             return None
         return path
-
-    # ── 回填 ──
-
-    def _write(self, text):
-        """经能力池写入输入框。首次覆盖，后续追加，全程不抢焦点。"""
-        try:
-            from app.plugins.sdk import caps_for
-
-            write = caps_for("input.write", plugin="system-browser", surface="ui")
-        except Exception:
-            write = None
-        if write is None:
-            return False
-        try:
-            write(text, append=self._count > 1, focus=False)
-            return True
-        except Exception:
-            return False

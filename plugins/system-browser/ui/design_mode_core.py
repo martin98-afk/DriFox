@@ -197,9 +197,9 @@ __HELPERS__
   var cur = el;
   while (cur && cur.nodeType === 1 && cur !== document.body) {
     var seg = cur.tagName.toLowerCase();
-    if (cur.id) { seg += '#' + cur.id; path.unshift(seg); break; }
+    if (cur.id) { seg += '#' + (window.CSS && CSS.escape ? CSS.escape(cur.id) : cur.id); path.unshift(seg); break; }
     if (typeof cur.className === 'string' && cur.className.trim()) {
-      seg += '.' + cur.className.trim().split(/\s+/).slice(0, 2).join('.');
+      seg += '.' + cur.className.trim().split(/\s+/).slice(0, 2).map(c => window.CSS && CSS.escape ? CSS.escape(c) : c).join('.');
     }
     var p = cur.parentElement;
     if (p) {

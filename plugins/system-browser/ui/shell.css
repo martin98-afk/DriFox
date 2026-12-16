@@ -1,0 +1,104 @@
+* { box-sizing:border-box }
+[hidden] { display:none !important }
+:root {
+  --surface:#fff; --ink:#242726; --muted:#686e6c; --wash:#f4f5f4; --hover:#e9ecea;
+  --border:#dedfdf; --accent:#087f67; --tint:#e1f4ee; --danger:#bb3d2d;
+  --shadow:0 10px 34px rgba(12,25,23,.12),0 2px 5px rgba(12,25,23,.05);
+  --top:84px; --family:"PingFang SC"; --size:14px;
+}
+:root.dark {
+  --surface:#222423; --ink:#f3f4f3; --muted:#aaafac; --wash:#191b1a; --hover:#353936;
+  --border:#3d423f; --accent:#76dfbd; --tint:#203f35; --danger:#ff988e;
+  --shadow:0 12px 34px #0005;
+}
+html,body { margin:0; height:100%; overflow:hidden; color:var(--ink); background:transparent }
+body { font:var(--size)/1.45 "Avenir Next",var(--family),"PingFang SC","Microsoft Yahei",sans-serif }
+button,input,textarea { font:inherit; color:inherit; border:0; background:transparent; margin:0 }
+button, [data-icon], #protocol { display:flex; align-items:center; justify-content:center; flex-shrink:0 }
+button { cursor:pointer; padding:0 8px; height:30px; min-width:30px; border-radius:7px; gap:6px; white-space:nowrap }
+button:hover:not(:disabled) { background:var(--hover) }
+button:active:not(:disabled) { opacity:.7 }
+button:disabled { cursor:default; opacity:.32 }
+button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+svg { width:16px; height:16px; flex-shrink:0; pointer-events:none }
+input { flex:1; min-width:0; padding:0 4px; outline:none }
+.line { display:flex; align-items:center; min-width:0 }
+.strip { height:39px; padding:5px 8px 2px; gap:3px; background:var(--wash); font-size:.9em }
+#tabs { gap:3px; overflow:auto; scrollbar-width:none; flex-shrink:1 }
+.tab { flex:0 1 186px; min-width:92px; max-width:186px; border-radius:8px; color:var(--muted); border:1px solid transparent }
+.tab.active { color:var(--ink); background:var(--surface); border-color:var(--border); box-shadow:0 1px 2px #00000009 }
+.tab>button:first-child { justify-content:flex-start; flex:1; min-width:0; height:28px; padding-right:2px }
+.tab .close { min-width:22px; height:22px; margin-right:3px; padding:0 }
+.tab svg,.close svg,#control svg,#favorites svg { width:14px; height:14px }
+.tab .close svg { width:12px }
+.tab span,.ellipsis,.note { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; min-width:0 }
+#control { margin-left:auto; font-size:12px; font-weight:500; padding:0 9px; color:var(--muted) }
+#control.on,#pick.on,#share,.on { color:var(--accent); background:var(--tint) }
+#control.manual { color:var(--danger); box-shadow:inset 0 0 0 1px var(--border) }
+#notice { background:var(--ink); color:var(--surface); position:absolute; z-index:5; top:4px; left:8px; max-width:calc(100% - 16px); padding:6px 12px; border-radius:8px; pointer-events:none; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+#notice:empty { display:none }
+.nav { padding:4px 8px 7px; height:45px; gap:2px; background:var(--surface); border-bottom:1px solid var(--border) }
+.nav>button { padding:0 6px }
+#omnibox { height:33px; margin:0 5px; padding:0 1px 0 10px; flex:1; background:var(--wash); border-radius:10px; border:1px solid transparent; font-size:.95em }
+#omnibox:focus-within,.search:focus-within,textarea:focus { border-color:var(--accent); background:var(--surface); box-shadow:0 0 0 3px var(--tint) }
+#protocol { color:var(--muted); margin-right:4px }
+#protocol svg { width:14px }
+#star { color:var(--muted); height:28px }
+#star.saved svg { fill:var(--accent); color:var(--accent) }
+#share { font-size:.9em; padding:0 10px; font-weight:600 }
+#share:hover,#go:hover { opacity:.8 }
+#favorites { height:30px; overflow:auto; scrollbar-width:none; border-bottom:1px solid var(--border); padding:0 8px; background:var(--surface); font-size:.86em }
+#favorites button { max-width:155px; height:24px; justify-content:flex-start }
+main { position:absolute; left:0; right:0; top:var(--top); bottom:0; overflow:auto; background:var(--surface) }
+.start { margin:0 auto; max-width:600px; padding:clamp(16px,12vh,136px) 26px 28px; text-align:center }
+#orbit { width:141px; height:91px; vertical-align:bottom }
+h1 { font-size:32px; line-height:1.2; font-weight:600; letter-spacing:-1.5px; margin:6px 0 27px }
+.search { padding:7px 9px 7px 18px; gap:7px; background:var(--surface); border:1px solid var(--border); border-radius:18px; box-shadow:0 5px 22px #182a220b,0 1px 4px #182a220a }
+.search span { color:var(--muted) }
+.search svg { width:19px; height:19px }
+.search input { font-size:1.08em; height:36px }
+#go,button.primary { background:var(--ink); color:var(--surface); border-radius:10px; height:34px; min-width:34px }
+#go:hover,button.primary:hover { background:var(--ink); opacity:.85 }
+#quick { justify-content:center; margin:18px auto 32px; gap:10px; font-size:.9em; color:var(--muted) }
+#recent { text-align:left }
+h3 { font-size:.87em; color:var(--muted); font-weight:500; padding:0 9px; margin:0 0 9px }
+#recent button,.row { width:100%; justify-content:flex-start; gap:12px; height:40px; min-width:0 }
+#recent button span { flex:1; text-align:left }
+small,.note,p { color:var(--muted); font-size:.88em }
+small { max-width:40%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#shade { position:absolute; top:var(--top); bottom:0; left:0; right:0; z-index:3; background:rgba(10,18,15,.12) }
+#shade.light { background:transparent }
+#panel { position:absolute; top:5px; right:8px; width:420px; max-width:calc(100% - 16px); max-height:calc(100% - 13px); background:var(--surface); padding:13px; border:1px solid var(--border); border-radius:15px; box-shadow:var(--shadow); overflow:auto; overflow-wrap:anywhere }
+#panel.compact { width:252px; padding:6px }
+#panel .line { gap:6px }
+#panel .heading { justify-content:space-between; margin-bottom:10px; font-weight:600; font-size:1.08em }
+#panel .line input,textarea { padding:8px 10px; border-radius:9px; background:var(--wash); border:1px solid var(--border); outline:none }
+textarea { width:100%; resize:vertical; min-height:85px; display:block; margin:12px 0 }
+label { display:flex; align-items:center; gap:8px; padding:8px 2px }
+label { cursor:pointer; position:relative }
+label input { position:absolute; opacity:0; width:18px; height:18px }
+.check { border:1px solid var(--muted); border-radius:5px; width:17px; height:17px; display:flex; align-items:center; justify-content:center }
+label input:checked + .check { color:var(--surface); background:var(--accent); border-color:var(--accent) }
+label input:checked + .check::after { content:"✓"; font-weight:700 }
+label input:focus-visible + .check { outline:2px solid var(--accent); outline-offset:2px }
+#panel .row { height:34px; font-size:.96em }
+.row>span { flex:1; min-width:0; text-align:left }
+#panel .item { min-width:0; flex:auto; text-align:left; justify-content:flex-start; height:auto; padding:7px; overflow:hidden }
+.item div { min-width:0 }
+.note { display:block; padding-top:2px }
+.danger { color:var(--danger) }
+hr { border:0; border-top:1px solid var(--border); margin:6px }
+.actions { display:flex; align-items:center; gap:6px; justify-content:flex-end; margin-top:10px; flex-wrap:wrap }
+#tools { position:absolute; bottom:0; width:100%; height:min(300px,40vh); background:var(--surface); border-top:1px solid var(--border); font-size:12px }
+#toolTabs { padding:3px; border-bottom:1px solid var(--border) }
+#toolTabs button:nth-child(5) { margin-left:auto }
+#tools pre,#sites { margin:0; padding:10px; height:calc(100% - 38px); overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.55 Menlo,Consolas,monospace }
+#sites .line { justify-content:space-between }
+@media(max-width:520px) {
+  #share span { display:none } #share { padding:0 6px }
+  .nav { gap:0; padding-left:4px; padding-right:4px } #omnibox { margin:0 2px }
+  #quick { gap:1px } .start { padding-left:18px; padding-right:18px }
+}
+@media(max-height:500px) {
+  .start { padding-top:12px } #orbit { width:84px; height:54px } h1 { font-size:24px; margin:0 0 12px }
+}

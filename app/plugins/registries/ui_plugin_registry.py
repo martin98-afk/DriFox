@@ -4291,11 +4291,11 @@ class UIPluginRegistry:
         # 集合在异常路径下可能与真实加载状态失配（实测「连续两次 Load 零 Unload」），
         # 漏卸载会让旧模块的 unload_ui 永不执行，插件 QTimer/线程/子进程永久泄漏。
         old_module = _sys_backup.modules.get(module_name)
-        if old_module is not None or self.is_loaded(plugin_name):
-            self.unload_plugin(plugin_name)
         # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
         # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
         self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
+        if old_module is not None or self.is_loaded(plugin_name):
+            self.unload_plugin(plugin_name)
 
         try:
             import importlib.util
