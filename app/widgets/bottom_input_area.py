@@ -3317,6 +3317,7 @@ class AttachmentChip(QFrame):
         from html import escape
 
         from app.utils.input_context import context_file, read_context
+        from app.widgets.elided_label import _ElidedLabel
 
         context = context_file(self.filepath)
         self._is_context = context is not None
@@ -3343,8 +3344,6 @@ class AttachmentChip(QFrame):
 
         # 按最终字体和可用宽度省略。引用保留元素序号，普通附件保留扩展名。
         name = os.path.basename(self.filepath.rstrip(os.sep)) or self.filepath
-        from app.widgets.elided_label import _ElidedLabel
-
         self._label = _ElidedLabel(parent=self, elide_mode=Qt.ElideRight if context else Qt.ElideMiddle)
         self._label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self._label.setMaximumWidth(self._MAX_NAME_WIDTH)
@@ -3394,6 +3393,11 @@ class AttachmentChip(QFrame):
             self._label.setAttribute(Qt.WA_TransparentForMouseEvents)
             self._icon_widget.setAttribute(Qt.WA_TransparentForMouseEvents)
             self._install_hover_preview()
+
+    def set_width_limit(self, width: int):
+        limit = min(self._MAX_CHIP_WIDTH, width)
+        if self.maximumWidth() != limit:
+            self.setMaximumWidth(limit)
 
     def _apply_name_color(self):
         color = Colors.REALTIME_ERROR if self._missing else Colors.INPUT_TEXT

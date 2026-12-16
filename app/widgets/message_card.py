@@ -447,6 +447,7 @@ class _SentAttachmentStrip(QWidget):
 
     _GAP = 6
     _MARGIN = 2
+    _MIN_COLUMN_WIDTH = 120
 
     def __init__(self, parent):
         from app.widgets.flow_layout import FlowLayout
@@ -457,26 +458,30 @@ class _SentAttachmentStrip(QWidget):
     def sizeHint(self):
         # 默认 FlowLayout 首次只报一个附件宽，短正文会让整张卡片一直缩在这个宽度。
         count = self._flow.count()
-        width = sum(self._flow.itemAt(i).sizeHint().width() for i in range(count))
-        return QSize(width + self._GAP * max(0, count - 1) + 2 * self._MARGIN, self.heightForWidth(self.width()))
+        # 取控件自然宽度，避免把上次窄栏的宽度限制带到下次放大。
+        width = sum(self._flow.itemAt(i).widget().sizeHint().width() for i in range(count))
+        width += self._GAP * max(0, count - 1) + 2 * self._MARGIN
+        return QSize(width, self.heightForWidth(self.width()))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        available = self.width() - 2 * self._MARGIN
-        # 窄栏在仍能读清序号和标题时保留两列。
-        limit = (available - self._GAP) // 2 if available >= 246 and self._flow.count() > 1 else available
-        for i in range(self._flow.count()):
-            chip = self._flow.itemAt(i).widget()
-            chip.setMaximumWidth(max(1, min(chip._MAX_CHIP_WIDTH, limit)))
-        self._sync_height()
+        if event.size().width() != event.oldSize().width():
+            self._reflow()
 
     def event(self, event):
         result = super().event(event)
         if event.type() == QEvent.LayoutRequest:
-            self._sync_height()
+            # 切换字号或异步补入解码失败的图片文件名时，宽度可能没变。
+            self._reflow()
         return result
 
-    def _sync_height(self):
+    def _reflow(self):
+        available = max(1, self.width() - 2 * self._MARGIN)
+        half = (available - self._GAP) // 2
+        # 窄栏在仍能读清序号和标题时保留两列。
+        limit = half if half >= self._MIN_COLUMN_WIDTH and self._flow.count() > 1 else available
+        for i in range(self._flow.count()):
+            self._flow.itemAt(i).widget().set_width_limit(limit)
         # 外层按整个聊天区估高，可能比实际消息卡片多排一列，导致尾行被裁。
         height = self.heightForWidth(self.width())
         if height != self.minimumHeight():

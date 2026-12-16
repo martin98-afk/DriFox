@@ -3,7 +3,7 @@
     "browser": {
       "type": "http",
       "url": "${LOCAL_MCP}/browser",
-      "enabled": true,
+      "enabled": false,
       "command": "",
       "args": [],
       "env": {},

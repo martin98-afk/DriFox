@@ -226,6 +226,7 @@ def test_context_overflow_remove_and_restore(ui_app, qtbot, tmp_path):
 def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
     """使用聊天端同一个客户端，覆盖配置发现、HTTP、工作线程派发和真实网页。"""
     from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
 
     from app.plugins.managers.plugin_manager import PluginManager
     from app.tools import get_builtin_tools_schema
@@ -238,20 +239,22 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
     assert plugin is not None and plugin.has_component("mcp")
     manager._plugins[plugin.name] = plugin
     monkeypatch.setattr(manager, "_get_enabled_set", lambda: {plugin.name})
-    config, = manager.get_mcp_servers()
-    assert config["enabled"] and config["url"] == "${LOCAL_MCP}/browser"
+    (config,) = manager.get_mcp_servers()
+    assert config["name"] == "browser" and config["url"] == "${LOCAL_MCP}/browser"
+    # 设置面板会将本机开关写回插件目录。仅在离屏测试客户端启用，不改磁盘配置。
+    config = {**config, "enabled": True}
     client = MCPClientManager.get_instance()
     ready = []
     if "browser" not in client.get_tool_schemas_by_server():
         client.connect_server_background("browser", config, lambda *args: ready.append(args))
         qtbot.waitUntil(lambda: bool(ready), timeout=15000)
         assert ready[0][1], ready
-    from types import SimpleNamespace
 
     schemas = get_builtin_tools_schema(agent_manager=object(), builtin_tools=SimpleNamespace(mcp_manager=client))
     names = {s["function"]["name"] for s in schemas if s["function"]["name"].startswith("mcp__browser__")}
     assert len(names) == 22
     with ThreadPoolExecutor(max_workers=1) as pool:
+
         def call(action, **args):
             name = "mcp__browser__browser_" + action
             assert name in names

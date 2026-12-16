@@ -154,12 +154,25 @@ def test_sent_reflow(qtbot, tmp_path, monkeypatch):
     add_message_to_layout(card, layout)
     strip = card._file_strip
     chips = card._file_chips
-    for w in (805, 383, 805, 300, 1160):
+    assert len(chips) == 16
+    for w, rows in ((805, 6), (383, 8), (300, 16), (383, 8), (805, 6)):
         area.resize(w, 450)
         card.sync_width(force=True)
-        qtbot.wait(50)
-        print("measure",w, container.size(), card.geometry(), card.sizeHint(),card.maximumWidth(),strip.geometry(),strip.heightForWidth(strip.width()),chips[-1].geometry(),card._footer_wrap.y())
-        for chip in chips[:2]:
+        if w == 300:
+            for chip in chips:
+                chip._label.setStyleSheet("font-size: 18px; border: none; padding: 0")
+        qtbot.waitUntil(
+            lambda: len({c.y() for c in chips}) == rows
+            and strip.height() == strip.heightForWidth(strip.width())
+            and strip.rect().contains(chips[-1].geometry())
+            and card.height() == card.sizeHint().height()
+        )
+        assert card.rect().contains(strip.geometry())
+        assert strip.geometry().bottom() < card._footer_wrap.y()
+        assert card._user_bubble.width() < strip.width()
+        assert chips[-1].geometry().right() == strip.width() - strip.layout().contentsMargins().right() - 1
+        for i, chip in enumerate(chips, 1):
+            assert chip.isVisible() and strip.rect().contains(chip.geometry())
             label = chip._label
-            print("measure",chip.geometry(), label.text(),label.width(),label.fontMetrics().horizontalAdvance(label.text()),label.font().pixelSize())
-        container.grab().save(f"/Users/dingma/.codex/visualizations/2026/12/16/01a27d69-f940-75b1-8f35-f38e1826e5b6/sent-{w}.png")
+            assert label.text().startswith(f"元素 {i}")
+            assert label.fontMetrics().horizontalAdvance(label.text()) <= label.contentsRect().width()
