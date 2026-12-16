@@ -7,7 +7,9 @@ ContextView 是「给模型看的那一份上下文」的临时视图。tier 只
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.infra.token_estimator import count_messages_tokens, per_message_tokens
@@ -87,6 +89,10 @@ class ContextView:
     compaction_cache: Dict[str, Any] = field(default_factory=dict)
     failure_counts: Dict[str, int] = field(default_factory=dict)
     session_id: str = ""
+    # 入库模拟可将持久化产物写入隔离目录，不触碰应用数据。
+    artifact_root: Path | None = field(default=None, kw_only=True)
+    # 仅设置页试跑记录输出。各层只读输入，保留已替换的列表即可。
+    step_outputs: dict[str, list[dict[str, Any]]] | None = field(default=None, kw_only=True, repr=False)
     summary_request: SummaryRequest | None = None
     summary_text: str = ""
     # 服务端上一次计量值加上尚未计量的消息，扣除系统和工具定义后的历史口径。
@@ -179,6 +185,8 @@ class ContextView:
 
     def record(self, stat: TierStat) -> None:
         self.stats.append(stat)
+        if self.step_outputs is not None:
+            self.step_outputs[stat.tier_id] = copy.deepcopy(self.messages)
 
     def note_failure(self, tier_id: str) -> int:
         """连续无收益计数 +1，返回当前值"""

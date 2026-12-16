@@ -39,7 +39,7 @@ class _FakeServoView(QWidget):
 def test_remote_view_uses_plugin_owner(monkeypatch):
     _ensure_qapp()
     monkeypatch.setattr(pw, "ServoView", _FakeServoView)
-    monkeypatch.setattr(sv, "plugin_servo_owner", lambda: "PLUGIN_OWNER")
+    monkeypatch.setattr(sv, "plugin_servo_owner", lambda **_: "PLUGIN_OWNER")
 
     view = pw.WebView()._create_view(True)
 
@@ -49,7 +49,7 @@ def test_remote_view_uses_plugin_owner(monkeypatch):
 def test_isolated_view_skips_shared_host(monkeypatch):
     _ensure_qapp()
     monkeypatch.setattr(pw, "ServoView", _FakeServoView)
-    monkeypatch.setattr(sv, "plugin_servo_owner", lambda: "PLUGIN_OWNER")
+    monkeypatch.setattr(sv, "plugin_servo_owner", lambda **_: "PLUGIN_OWNER")
 
     view = pw.WebView(isolated=True)._create_view(True)
 
@@ -59,7 +59,7 @@ def test_isolated_view_skips_shared_host(monkeypatch):
 def test_persistent_storage_view_skips_shared_host(monkeypatch, tmp_path):
     _ensure_qapp()
     monkeypatch.setattr(pw, "ServoView", _FakeServoView)
-    monkeypatch.setattr(sv, "plugin_servo_owner", lambda: "PLUGIN_OWNER")
+    monkeypatch.setattr(sv, "plugin_servo_owner", lambda **_: "PLUGIN_OWNER")
 
     view = pw.WebView(storage_dir=tmp_path)._create_view(True)
 

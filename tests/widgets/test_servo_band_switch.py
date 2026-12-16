@@ -61,6 +61,23 @@ def test_full_frame_with_marker_confirms_switch(qapp):
     assert view._paint_y == 0
 
 
+def test_horizontal_partial_frame_cannot_fake_the_marker(qapp):
+    view = _viewer_stub()
+    pixels = _MARKER + b"\x00" * 64
+    view._present_frame(
+        pixels,
+        8,
+        9,
+        first=0,
+        end=9,
+        generation=0,
+        first_col=2,
+        end_col=8,
+    )
+    assert view._band_marker_seen is False
+    assert view._band_pending == _MARKER
+
+
 def test_empty_document_window_does_not_shrink_card(qapp):
     """容器清空→重建窗口：h=11 且 dom_text_len=0，不能把长卡缩成 40。"""
     view = _viewer_stub(

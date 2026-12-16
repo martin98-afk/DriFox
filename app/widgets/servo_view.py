@@ -12,6 +12,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 from weakref import ref
 
 from PyQt5 import sip
@@ -354,6 +355,7 @@ class ServoView(QWidget):
     urlChanged = pyqtSignal(QUrl)
     titleChanged = pyqtSignal(str)
     consoleMessage = pyqtSignal(str)
+    consoleEvents = pyqtSignal(object)
     controlWheel = pyqtSignal(float, float, float)
     renderFailed = pyqtSignal(str)
     renderProcessTerminated = pyqtSignal(int, int)
@@ -437,6 +439,9 @@ class ServoView(QWidget):
         self._image_generation = None
         self._early_ready = False
         self._frame_generation = 0
+        self._frame_metrics_enabled = os.environ.get("DRIFOX_SERVO_FRAME_METRICS", "").lower() in {"1", "true", "yes"}
+        self._frame_metrics_samples = {}
+        self._frame_sent_at_unix_ns = None
         self._paint_y = 0
         self._image_y = 0
         self._last_resize = None
@@ -715,9 +720,25 @@ class ServoView(QWidget):
                             self._send("presented")
                             return
                     first, end = event.get("first_row", 0), event.get("end_row", height)
+                    first_col = event.get("first_col", 0)
+                    end_col = event.get("end_col", width)
+                    self._frame_sent_at_unix_ns = event.get("sent_at_unix_ns")
                     if not 0 <= first <= end <= height:
                         raise ValueError("共享帧行区间无效")
-                    self._present_frame(self._frame_mapping, width, height, first, end, self._frame_generation)
+                    if not 0 <= first_col <= end_col <= width:
+                        raise ValueError("共享帧列区间无效")
+                    self._present_frame(
+                        self._frame_mapping,
+                        width,
+                        height,
+                        first,
+                        end,
+                        self._frame_generation,
+                        first_col=first_col,
+                        end_col=end_col,
+                    )
+            case "frame_metrics":
+                self.diagnosticMessage.emit("frame_metrics", json.dumps(event, ensure_ascii=False))
             case "devtools_started":
                 self.diagnosticMessage.emit("DevTools", f"127.0.0.1:{event['port']}")
             case "devtools_connection":
@@ -746,6 +767,8 @@ class ServoView(QWidget):
                 self._hide_control(event["id"])
             case "console":
                 self.consoleMessage.emit(event["text"])
+            case "console_events":
+                self.consoleEvents.emit(event)
             case "popup":
                 self.popupRequested.emit(event["url"])
             case "screenshot":
@@ -897,20 +920,79 @@ class ServoView(QWidget):
         if event.type() == QEvent.PaletteChange and getattr(self, "_ready", False):
             self._send_theme()
 
-    def _present_frame(self, pixels, width, height, first=0, end=None, generation=None):
+    def _record_frame_metric(self, stage, elapsed_ns):
+        if not self._frame_metrics_enabled:
+            return
+        samples = self._frame_metrics_samples.setdefault(stage, [])
+        samples.append(elapsed_ns)
+        if len(samples) > 512:
+            del samples[:256]
+        frame_samples = self._frame_metrics_samples.get("qimage_update", [])
+        if stage != "qimage_update" or len(frame_samples) < 120:
+            return
+
+        def summarize(values):
+            if not values:
+                return {"count": 0, "avg_us": 0, "p95_us": 0, "max_us": 0}
+            ordered = sorted(values)
+            return {
+                "count": len(values),
+                "avg_us": round(sum(values) / len(values) / 1000, 2),
+                "p95_us": round(ordered[(len(ordered) - 1) * 95 // 100] / 1000, 2),
+                "max_us": round(ordered[-1] / 1000, 2),
+            }
+
+        summary = {
+            "pipeline": "qt",
+            "frames": len(frame_samples),
+            "ipc_notice_to_qt": summarize(self._frame_metrics_samples.get("ipc_notice_to_qt", [])),
+            "qimage_update": summarize(frame_samples),
+            "qt_paint": summarize(self._frame_metrics_samples.get("qt_paint", [])),
+        }
+        self._frame_metrics_samples.clear()
+        self.diagnosticMessage.emit("frame_metrics", json.dumps(summary, ensure_ascii=False))
+
+    def _finish_frame_metrics(self, started):
+        if not self._frame_metrics_enabled:
+            return
+        if started is not None:
+            self._record_frame_metric("qimage_update", time.perf_counter_ns() - started)
+        sent_at = self._frame_sent_at_unix_ns
+        self._frame_sent_at_unix_ns = None
+        if sent_at is not None:
+            try:
+                self._record_frame_metric("ipc_notice_to_qt", max(0, time.time_ns() - int(sent_at)))
+            except (TypeError, ValueError):
+                pass
+
+    def _present_frame(
+        self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None
+    ):
+        metrics_started = time.perf_counter_ns() if self._frame_metrics_enabled else None
         ratio = self.devicePixelRatioF()
         stride = width * 4
-        if (end is None or generation != self._image_generation or self._image_y != self._paint_y
-                or self._image.width() != width or self._image.height() != height
-                or self._image.devicePixelRatioF() != ratio):
-            first, end = 0, height
-        if first == end:
+        end_col = width if end_col is None else end_col
+        if (
+            end is None
+            or generation != self._image_generation
+            or self._image_y != self._paint_y
+            or self._image.width() != width
+            or self._image.height() != height
+            or self._image.devicePixelRatioF() != ratio
+        ):
+            first, end, first_col, end_col = 0, height, 0, width
+        if first == end or first_col == end_col:
             self._send("presented")
+            self._finish_frame_metrics(None)
             return
-        if first == 0 and end == height:
+        if first == 0 and end == height and first_col == 0 and end_col == width:
             image_format = QImage.Format_RGBA8888_Premultiplied
-            if (self._image.isNull() or self._image.width() != width or self._image.height() != height
-                    or self._image.format() != image_format):
+            if (
+                self._image.isNull()
+                or self._image.width() != width
+                or self._image.height() != height
+                or self._image.format() != image_format
+            ):
                 self._image = QImage(width, height, image_format)
             # Servo 的共享映射会在 presented 回执后立即复用。复制进 Qt 自有图像，
             # 但复用目标缓冲区，避免逐帧分配整幅图像和像素格式转换。
@@ -920,20 +1002,33 @@ class ServoView(QWidget):
             self._image.setDevicePixelRatio(ratio)
             self.update()
         else:
-            image = QImage(memoryview(pixels)[first * stride:end * stride], width, end - first, stride,
-                           QImage.Format_RGBA8888_Premultiplied)
+            column_width = end_col - first_col
+            offset = first * stride + first_col * 4
+            image = QImage(
+                memoryview(pixels)[offset:],
+                column_width,
+                end - first,
+                stride,
+                QImage.Format_RGBA8888_Premultiplied,
+            )
             painter = QPainter(self._image)
             painter.scale(1 / ratio, 1 / ratio)
             painter.setCompositionMode(QPainter.CompositionMode_Source)
-            painter.drawImage(QPoint(0, first), image)
+            painter.drawImage(QPoint(first_col, first), image)
             painter.end()
             top = math.floor(first / ratio)
-            self.update(0, self._paint_y + top, math.ceil(width / ratio), math.ceil(end / ratio) - top)
+            left = math.floor(first_col / ratio)
+            self.update(
+                left,
+                self._paint_y + top,
+                math.ceil(end_col / ratio) - left,
+                math.ceil(end / ratio) - top,
+            )
         self._image_generation = generation
         self._image_y = self._paint_y
-        # Servo 的共享缓冲区只有在像素复制完成后才可复用。等待 Qt paintEvent
-        # 会被父控件裁剪区域挡住，长卡片不可见区的更新因此卡住整个 Servo 页面。
+        # Servo 的共享缓冲区只有在像素复制完成后才可复用。
         self._send("presented")
+        self._finish_frame_metrics(metrics_started)
 
     def shutdownRenderer(self):
         process = self._process
@@ -1058,6 +1153,7 @@ class ServoView(QWidget):
         self._resize_page()
 
     def paintEvent(self, event):
+        metrics_started = time.perf_counter_ns() if self._frame_metrics_enabled else None
         painter = QPainter(self)
         if self._image.isNull() and self._preserve_hidden_frame:
             painter.fillRect(self.rect(), self.palette().window())
@@ -1066,6 +1162,8 @@ class ServoView(QWidget):
         elif not self._image.isNull():
             painter.drawImage(QPoint(0, self._image_y), self._image)
         painter.end()
+        if metrics_started is not None:
+            self._record_frame_metric("qt_paint", time.perf_counter_ns() - metrics_started)
 
     def _send_pointer(self, command, point, *, clamp_drag=False, **fields):
         # 长卡片可能先排队，等新画面到达才发送。此时再用最终绘制带裁剪拖动与松键坐标。

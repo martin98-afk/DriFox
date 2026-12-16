@@ -41,6 +41,49 @@ def test_host_frame_metrics_are_forwarded_to_devtools_signal(qtbot):
     assert events == [("frame_metrics", payload)]
 
 
+def test_structured_console_batches_are_forwarded(qtbot):
+    view = ServoView()
+    qtbot.addWidget(view)
+    batches = []
+    view.consoleEvents.connect(batches.append)
+
+    payload = {
+        "event": "console_events",
+        "view_id": 3,
+        "events": [{"timestamp_ms": 42, "level": "Warn", "text": "hidden [REDACTED]"}],
+        "dropped": 2,
+    }
+    view._dispatch(payload)
+
+    assert batches == [payload]
+
+
+def test_inspector_console_stream_redacts_sensitive_values(qtbot):
+    import pytest
+
+    from app.widgets.servo_view import servo_host_path
+
+    host = servo_host_path()
+    if host is None:
+        pytest.skip("需要构建 Servo 宿主")
+    view = ServoView(executable=host)
+    qtbot.addWidget(view)
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        view.setHtml("<body>console stream</body>")
+
+    batches = []
+    view.consoleEvents.connect(batches.append)
+    view._send("inspector", enabled=True)
+    with qtbot.waitSignal(view.consoleEvents, timeout=10000):
+        view.runJavaScript("console.warn('email=person@example.com token=abc123 safe=visible')")
+
+    event = batches[0]["events"][0]
+    assert event["level"] == "Warn"
+    assert event["text"] == "email=[REDACTED] token=[REDACTED] safe=visible"
+    assert batches[0]["dropped"] == 0
+    view.shutdownRenderer()
+
+
 def test_live_frame_metrics_cover_servo_and_transport(qtbot, monkeypatch):
     import pytest
 
