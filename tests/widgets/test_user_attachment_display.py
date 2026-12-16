@@ -130,3 +130,36 @@ def test_interject_snapshot_reaches_worker_and_card():
     assert messages[0]["content"] == "file.pdf"
     assert messages[0]["_input_attachments"] == ["file.pdf"]
     assert shown[0]["input_meta"] == meta
+
+
+def test_sent_reflow(qtbot, tmp_path, monkeypatch):
+    from app.utils import input_context
+
+    monkeypatch.setattr(input_context, "get_app_data_dir", lambda: tmp_path)
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(805, 450)
+    container = QWidget()
+    layout = ChatMessageLayout(container, area)
+    layout.setContentsMargins(6, 8, 6, 2)
+    layout.setAlignment(Qt.AlignBottom)
+    area.setWidget(container)
+    area.show()
+    names = ["三个认识误区与解读相关的新闻报道内容", "div:nth-of-type(2)"]
+    paths = [input_context.create_context(f"元素 {i} · {names[i % 2]}", "内容") for i in range(1, 17)]
+    card = MessageCard(role="user")
+    card.set_input_attachments("1231", paths, [], "1231\n内容")
+    card.finish_streaming()
+    add_message_to_layout(card, layout)
+    strip = card._file_strip
+    chips = card._file_chips
+    for w in (805, 383, 805, 300, 1160):
+        area.resize(w, 450)
+        card.sync_width(force=True)
+        qtbot.wait(50)
+        print("measure",w, container.size(), card.geometry(), card.sizeHint(),card.maximumWidth(),strip.geometry(),strip.heightForWidth(strip.width()),chips[-1].geometry(),card._footer_wrap.y())
+        for chip in chips[:2]:
+            label = chip._label
+            print("measure",chip.geometry(), label.text(),label.width(),label.fontMetrics().horizontalAdvance(label.text()),label.font().pixelSize())
+        container.grab().save(f"/Users/dingma/.codex/visualizations/2026/12/16/01a27d69-f940-75b1-8f35-f38e1826e5b6/sent-{w}.png")

@@ -3341,17 +3341,21 @@ class AttachmentChip(QFrame):
             self._icon_widget.setFixedSize(14, 14)
         layout.addWidget(self._icon_widget, 0, Qt.AlignVCenter)
 
-        # 文件名：中间省略（原实现是硬编码截断 22 字符，长名一律 "xxx..."）
+        # 按最终字体和可用宽度省略。引用保留元素序号，普通附件保留扩展名。
         name = os.path.basename(self.filepath.rstrip(os.sep)) or self.filepath
-        self._label = QLabel(self)
+        from app.widgets.elided_label import _ElidedLabel
+
+        self._label = _ElidedLabel(parent=self, elide_mode=Qt.ElideRight if context else Qt.ElideMiddle)
+        self._label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self._label.setMaximumWidth(self._MAX_NAME_WIDTH)
         self._label.setTextFormat(Qt.PlainText)
         if self._readonly_name is not None:
             name = self._readonly_name
         if context:
             name = context.stem
         self._apply_name_color()
-        fm = QFontMetrics(self._label.font())
-        self._label.setText(fm.elidedText(name, Qt.ElideMiddle, self._MAX_NAME_WIDTH))
+        self._label.setText(name)
+        self._label.setToolTip("")  # 使用胶囊自身的完整路径或引用预览
         layout.addWidget(self._label)
 
         if self._readonly_name is None:

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "browser": {
+      "type": "http",
+      "url": "${LOCAL_MCP}/browser",
+      "enabled": true,
+      "command": "",
+      "args": [],
+      "env": {},
+      "headers": {},
+      "auth": {},
+      "credential": {}
+    }
+  }
+}

@@ -45,6 +45,7 @@ from PyQt5.QtCore import (
     QByteArray,
     QEasingCurve,
     QElapsedTimer,
+    QEvent,
     QObject,
     QSize,
     QThread,
@@ -439,6 +440,47 @@ class _EmptyWelcomeViewer(QWidget):
             )
         self._desc.setText(f'{project_html}<span style="color:{muted}">{_EMPTY_WELCOME_TEXT}</span>')
         self._plain_desc = f"{project} · {_EMPTY_WELCOME_TEXT}" if project else _EMPTY_WELCOME_TEXT
+
+
+class _SentAttachmentStrip(QWidget):
+    """聊天布局右对齐时，按整行申请宽度，再按实际分配的宽度预留高度。"""
+
+    _GAP = 6
+    _MARGIN = 2
+
+    def __init__(self, parent):
+        from app.widgets.flow_layout import FlowLayout
+
+        super().__init__(parent)
+        self._flow = FlowLayout(self, spacing=self._GAP, alignment=Qt.AlignRight, margins=self._MARGIN)
+
+    def sizeHint(self):
+        # 默认 FlowLayout 首次只报一个附件宽，短正文会让整张卡片一直缩在这个宽度。
+        count = self._flow.count()
+        width = sum(self._flow.itemAt(i).sizeHint().width() for i in range(count))
+        return QSize(width + self._GAP * max(0, count - 1) + 2 * self._MARGIN, self.heightForWidth(self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        available = self.width() - 2 * self._MARGIN
+        # 窄栏在仍能读清序号和标题时保留两列。
+        limit = (available - self._GAP) // 2 if available >= 246 and self._flow.count() > 1 else available
+        for i in range(self._flow.count()):
+            chip = self._flow.itemAt(i).widget()
+            chip.setMaximumWidth(max(1, min(chip._MAX_CHIP_WIDTH, limit)))
+        self._sync_height()
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.LayoutRequest:
+            self._sync_height()
+        return result
+
+    def _sync_height(self):
+        # 外层按整个聊天区估高，可能比实际消息卡片多排一列，导致尾行被裁。
+        height = self.heightForWidth(self.width())
+        if height != self.minimumHeight():
+            self.setFixedHeight(height)
 
 
 class MessageCard(SimpleCardWidget):
@@ -2440,11 +2482,9 @@ class MessageCard(SimpleCardWidget):
 
     def _add_file_chip(self, path):
         from app.widgets.bottom_input_area import AttachmentChip
-        from app.widgets.flow_layout import FlowLayout
 
         if not self._file_chips:
-            self._file_strip = QWidget(self)
-            FlowLayout(self._file_strip, spacing=6, alignment=Qt.AlignRight, margins=2)
+            self._file_strip = _SentAttachmentStrip(self)
             main = self.layout()
             # 限制 FlowLayout 的纵向扩展，避免短会话的剩余空间被附件栏占满。
             # 保留按宽度计算高度的能力，窗口变窄时附件仍可换行。

@@ -221,3 +221,47 @@ def test_context_overflow_remove_and_restore(ui_app, qtbot, tmp_path):
     finally:
         chat._clear_attachments()
         area.clear()
+
+
+def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
+    """使用聊天端同一个客户端，覆盖配置发现、HTTP、工作线程派发和真实网页。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.tools import get_builtin_tools_schema
+    from app.tools.mcp_tools import MCPClientManager
+
+    card, _ = browser
+    root = Path(__file__).resolve().parents[2] / "plugins/system-browser"
+    manager = PluginManager()
+    plugin = manager._scan_one_plugin_dir(root, "system", activate=False)
+    assert plugin is not None and plugin.has_component("mcp")
+    manager._plugins[plugin.name] = plugin
+    monkeypatch.setattr(manager, "_get_enabled_set", lambda: {plugin.name})
+    config, = manager.get_mcp_servers()
+    assert config["enabled"] and config["url"] == "${LOCAL_MCP}/browser"
+    client = MCPClientManager.get_instance()
+    ready = []
+    if "browser" not in client.get_tool_schemas_by_server():
+        client.connect_server_background("browser", config, lambda *args: ready.append(args))
+        qtbot.waitUntil(lambda: bool(ready), timeout=15000)
+        assert ready[0][1], ready
+    from types import SimpleNamespace
+
+    schemas = get_builtin_tools_schema(agent_manager=object(), builtin_tools=SimpleNamespace(mcp_manager=client))
+    names = {s["function"]["name"] for s in schemas if s["function"]["name"].startswith("mcp__browser__")}
+    assert len(names) == 22
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def call(action, **args):
+            name = "mcp__browser__browser_" + action
+            assert name in names
+            result = pool.submit(client.call_tool_sync, name, args, timeout=10)
+            qtbot.waitUntil(result.done, timeout=15000)
+            return result.result()
+
+        assert call("click", selector="#run").success
+        assert "done" in call("read").content
+        assert call("takeover", reason="请手动接管").success
+        assert card.manual and not call("snapshot").success
+        card.resume()
+        assert call("snapshot").success
