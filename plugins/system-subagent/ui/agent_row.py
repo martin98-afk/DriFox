@@ -25,7 +25,7 @@ from PyQt5.QtWidgets import (
 
 from qfluentwidgets import IconWidget, isDarkTheme
 
-from app.plugins.sdk import Colors, get_font_family_css, get_unified_font, readable_text_on
+from app.plugins.sdk import Colors, get_font_family_css, get_icon, get_unified_font, readable_text_on
 from qfluentwidgets import FluentIcon
 from app.plugins.sdk import caps_for
 
@@ -107,13 +107,9 @@ class AgentTaskRow(QFrame):
         self._rotating_icon = RotatingIcon(":/icons/执行中.svg", size=16, parent=self)
         if not isDarkTheme():
             self._rotating_icon.set_tint("#88000000")
-        # 成功后显示的静态图标
-        self._success_pixmap = QPixmap(16, 16)
-        self._success_pixmap.fill(Qt.transparent)
-        _svg_success = QSvgRenderer(":/icons/成功.svg")
-        _p = QPainter(self._success_pixmap)
-        _svg_success.render(_p, QRectF(0, 0, 16, 16))
-        _p.end()
+        # 成功后显示的静态图标（走 get_icon：浅色主题自动取 :/icons_light；
+        # 硬编码 :/icons/成功.svg 是 #ffffff 描边，浅底上整片看不见）
+        self._success_label = None
 
         # 详情面板
         self._detail_panel = None
@@ -450,7 +446,7 @@ class AgentTaskRow(QFrame):
             self._success_label = QLabel(self._header_widget)
             self._success_label.setObjectName("agentTaskSuccessLabel")
             self._success_label.setFixedSize(16, 16)
-            self._success_label.setPixmap(self._success_pixmap)
+            self._success_label.setPixmap(get_icon("成功").pixmap(16, 16))
             idx = self._header_widget.layout().indexOf(self._rotating_icon)
             self._header_widget.layout().removeWidget(self._rotating_icon)
             self._header_widget.layout().insertWidget(idx, self._success_label)
@@ -500,6 +496,9 @@ class AgentTaskRow(QFrame):
         # 更新旋转图标叠加色（浅色主题下加深图标）
         if self.is_running and hasattr(self, "_rotating_icon"):
             self._rotating_icon.set_tint("#88000000" if not isDarkTheme() else None)
+        elif getattr(self, "_success_label", None) is not None:
+            # 已成功：先前写入的 pixmap 不随主题变，重取一次
+            self._success_label.setPixmap(get_icon("成功").pixmap(16, 16))
         # [PERF T35] 保留：动态项单控件重设（作用域限自身，不影响聚合表）；
         # Row 级聚合规则必须随主题重建 → 复用 _build_row_qss()。
         self.setStyleSheet(self._build_row_qss())
