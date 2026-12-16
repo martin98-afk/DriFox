@@ -220,6 +220,7 @@ async function batch(name, rows, options = {}) {
 }
 // sleep：登记唤醒时间，脚本让出控制权后由宿主按时等待再 resolve（计入超时/取消）。
 const __sleepers = new Set();
+const __batches = new Map();
 function sleep(ms) {
     if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) throw new Error('sleep 需要非负毫秒数');
     return new Promise(resolve => { __sleepers.add({at: Date.now() + ms, resolve}); });
@@ -230,6 +231,8 @@ function __next_sleep() {
         const left = Math.max(0, item.at - Date.now());
         if (best < 0 || left < best) best = left;
     }
+    // 有在飞批次时按轮询间隔取结果，避免工具耗时拖住 sleep。
+    if (__batches.size) best = best < 0 ? 10 : Math.min(best, 10);
     return best;
 }
 function __wake_sleepers() {
@@ -266,7 +269,7 @@ function defer(name, args = {}) {
     const snapshot = JSON.parse(serializeOutput(args));
     const id = ++__seq;
     return new ToolPromise((resolve, reject) => {
-        __pending.set(id, {name, args:snapshot, resolve, reject});
+        __pending.set(id, {name, args:snapshot, resolve, reject, submitted:false});
     });
 }
 function __finish() {
@@ -292,20 +295,48 @@ function __settle(id, reply) {
     if (reply.ok) item.resolve(outcome(reply));
     else item.reject(Object.assign(new Error(reply.error), outcome(reply)));
 }
-function __flush() {
-    const jobs = [];
-    for (const [id, item] of __pending) jobs.push({id, name: item.name, args: item.args});
-    if (!jobs.length) return false;
-    const replies = __ptc_remember_limits(request('defer', null, {jobs}));
+function __settle_batch(ids, replies) {
     const fallback = Array.isArray(replies) && replies.length ? replies[replies.length - 1] : replies;
-    jobs.forEach(({id}, i) => {
+    ids.forEach((id, i) => {
         let reply = Array.isArray(replies) ? (replies[i] || fallback) : replies;
         if (Array.isArray(replies) && i >= replies.length && fallback && fallback.skipped_count) {
             reply = {...fallback, start_index:i, skipped_count:1};
         }
         __settle(id, reply);
     });
+}
+function __flush() {
+    const jobs = [];
+    for (const [id, item] of __pending) {
+        if (item.submitted) continue;
+        item.submitted = true;
+        jobs.push({id, name: item.name, args: item.args});
+    }
+    if (!jobs.length) return false;
+    const reply = request('defer', null, {jobs});
+    if (!reply.ok) {
+        jobs.forEach(({id}) => __settle(id, reply));
+        return true;
+    }
+    __batches.set(reply.value.batch, jobs.map(job => job.id));
     return true;
+}
+function __has_batches() {
+    return __batches.size > 0;
+}
+function __poll() {
+    if (!__batches.size) return false;
+    let settled = false;
+    for (const [batch, ids] of [...__batches]) {
+        const reply = request('poll', null, {batch});
+        if (!reply.ok) throw Object.assign(new Error(reply.error || '批次结果获取失败'), outcome(reply));
+        if (!Array.isArray(reply.value)) continue;
+        __batches.delete(batch);
+        __ptc_remember_limits(reply.value);
+        __settle_batch(ids, reply.value);
+        settled = true;
+    }
+    return settled;
 }
 const tools = new Proxy(Object.create(null), {
     get(_, key) {
@@ -643,8 +674,19 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
             if state == "rejected":
                 raise ValueError(_describe_error(vm.eval("__error"), vm.eval("__stack"), program))
             if state == "fulfilled":
-                break
+                # 脚本已结束：继续收取已提交批次的回帧，未提交的 pending 留给 __finish 报错。
+                if evaluate("__poll()"):
+                    continue
+                if not evaluate("__has_batches()"):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("程序执行超时")
+                time.sleep(min(0.01, remaining))
+                continue
             if evaluate("__flush()"):
+                continue
+            if evaluate("__poll()"):
                 continue
             sleep_ms = evaluate("__next_sleep()")
             if not isinstance(sleep_ms, (int, float)) or sleep_ms < 0:

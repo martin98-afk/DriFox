@@ -776,47 +776,88 @@ def test_runtime_incomplete_is_failure(worker, tmp_path, code, message):
 
 
 def test_runtime_timer_race_and_caught_rejection(worker):
-    out = invoke(worker, """
+    out = invoke(
+        worker,
+        """
         const fast = await Promise.race([sleep(5000).then(()=>1),sleep(5).then(()=>2)]);
         const missing = await tools.defer('read',{path:'missing'}).catch(e=>e.code);
         let caught;
         try { await tools.defer('read',{path:'missing'}); } catch(e) { caught=e.code; }
         return [fast,missing,caught];
-    """, timeout=2)
+    """,
+        timeout=2,
+    )
     assert json.loads(out) == [2, "tool_error", "tool_error"], out
+
+
+def test_sleep_not_blocked_by_deferred_tool(worker, monkeypatch):
+    import threading
+
+    entry = ToolRegistry.get_instance().get("read")
+    original = entry.impl
+
+    def slow(tool_ctx, **kw):
+        if kw["path"] == "a.py":
+            threading.Event().wait(0.3)
+        return original(tool_ctx, **kw)
+
+    monkeypatch.setattr(entry, "impl", slow)
+    out = invoke(
+        worker,
+        """
+        const started = Date.now();
+        let sleptAt = null;
+        const timer = sleep(60).then(() => { sleptAt = Date.now() - started; });
+        const read = await tools.defer('read', {path: 'a.py'});
+        await timer;
+        emit({sleptAt, text: read.text.slice(0, 14)});
+        """,
+        timeout=5,
+    )
+    data = json.loads(out)
+    assert data["sleptAt"] < 250 and data["text"].startswith("# private-body"), out
 
 
 def test_runtime_snapshot_arguments(worker, tmp_path):
     expose(worker, "write")
-    out = invoke(worker, """
+    out = invoke(
+        worker,
+        """
         const args={description:'测试快照',path:'one.txt',content:'one'};
         const first=tools.defer('write',args);
         args.path='two.txt'; args.content='two';
         await first; return tools.read({path:'one.txt'}).text;
-    """)
+    """,
+    )
     assert out == '"one"', out
     assert not (tmp_path / "two.txt").exists()
 
 
-@pytest.mark.parametrize("prefix", ["\n"*500, "a\n"*499 + "\n", "a\n"*498 + "\n\n"])
+@pytest.mark.parametrize("prefix", ["\n" * 500, "a\n" * 499 + "\n", "a\n" * 498 + "\n\n"])
 def test_runtime_blank_pages(worker, tmp_path, prefix):
-    (tmp_path / "lines").write_bytes((prefix+"end\n").encode())
-    out = invoke(worker, """
+    (tmp_path / "lines").write_bytes((prefix + "end\n").encode())
+    out = invoke(
+        worker,
+        """
         const a=tools.readAll({path:'lines',maxLines:500}), b=tools.readAll({path:'lines'});
         return [a.lines,a.truncated,a.next_startline,a.text,b.lines,b.text,b.truncated];
-    """)
-    assert json.loads(out) == [500, True, 501, prefix[:-1], 501, prefix+"end", False], out
+    """,
+    )
+    assert json.loads(out) == [500, True, 501, prefix[:-1], 501, prefix + "end", False], out
 
 
 def test_runtime_output_once(worker, tmp_path):
-    (tmp_path / "long").write_bytes(b'x'*20000)
-    out = invoke(worker, """
+    (tmp_path / "long").write_bytes(b"x" * 20000)
+    out = invoke(
+        worker,
+        """
         const r=tools.call('read',{path:'long'});
         return {same:r.data.text===r.text, result:r};
-    """)
+    """,
+    )
     assert len(out.encode()) < 21000
     data = json.loads(out)
-    assert data["same"] and data["result"]["text"] == "x"*20000 and data["result"]["ok"]
+    assert data["same"] and data["result"]["text"] == "x" * 20000 and data["result"]["ok"]
 
 
 def test_runtime_discovery_filter(worker):
@@ -825,7 +866,7 @@ def test_runtime_discovery_filter(worker):
         "readonly", lambda schemas, ctx: [s for s in schemas if s["function"]["name"] != "write"]
     )
     out = invoke(worker, "return [tools.names().includes('write'), tools.search('write').some(x=>x.name==='write')]")
-    assert json.loads(out) == [False,False], out
+    assert json.loads(out) == [False, False], out
 
 
 def test_nested_approval_respects_deadline(worker, monkeypatch):
@@ -838,7 +879,7 @@ def test_nested_approval_respects_deadline(worker, monkeypatch):
     assert waiting == ["p:1"] and worker._permission_pending is None and not worker._guard_exempt
 
 
-@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX shell')
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
 def test_nested_shell_respects_deadline(worker, tmp_path):
     load_tools("system-core", "terminal_tools")
     expose(worker, "bash")

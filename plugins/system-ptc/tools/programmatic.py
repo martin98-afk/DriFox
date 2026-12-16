@@ -6,7 +6,8 @@ import os
 import re
 import runpy
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from itertools import count
 from threading import Lock
 from pathlib import Path
 
@@ -231,7 +232,7 @@ def _run_batch(jobs, lookup, run):
         yield from _parallel(pending, lookup, run)
 
 
-def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, workdir, progress):
+def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, workdir, progress, executor):
     remaining = 8 * 1024 * 1024
     calls = queries = executed_calls = 0
     call_count_lock = Lock()
@@ -366,6 +367,37 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             details["start_index"] = start_index
         return failure("result_budget_exceeded", "累计工具回传预算已用完，请输出已收集结果", **details)
 
+    deferred = {}
+    batch_ids = count()
+
+    def drain_deferred():
+        """同步请求前等在飞的 defer 批次完成，保持批次完成后脚本才继续的顺序。"""
+        futures = [info["future"] for info in deferred.values() if info.get("future") is not None]
+        for future in futures:
+            while not future.done():
+                check()
+                wait([future], timeout=0.02)
+            future.result()
+
+    def run_deferred(batch_id, jobs, allowed, envelope_bytes):
+        parts = []
+        runner = _run_batch(jobs[:allowed], lookup, run)
+        try:
+            for index, item in enumerate(runner):
+                parts.append(encode(item, envelope_bytes))
+                if result_budget_exhausted:
+                    runner.close()
+                    skipped = len(jobs) - index - 1
+                    if skipped:
+                        parts.append(encode(result_limit_reply(skipped, index + 1), envelope_bytes))
+                    break
+            else:
+                if not result_budget_exhausted and allowed < len(jobs):
+                    parts.append(encode(call_limit_reply(len(jobs) - allowed, allowed), envelope_bytes))
+        finally:
+            runner.close()
+        deferred[batch_id]["data"] = encode_batch(parts)
+
     while True:
         check()
         if not pipe.poll(0.05):
@@ -428,6 +460,8 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
         if not isinstance(message, list) or len(message) != 3:
             raise ValueError("仅允许通过 tools 接口发起调用")
         op, name, args = message
+        if op not in ("defer", "poll"):
+            drain_deferred()
         if op == "budget":
             data = encode(
                 {
@@ -506,9 +540,42 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                     parts.append(encode(call_limit_reply(len(rows) - offset, offset), envelope_bytes))
                     break
             data = encode_batch(parts)
-        elif op in ("call", "parallel", "defer"):
-            jobs = args.get("jobs") if op in ("parallel", "defer") and isinstance(args, dict) else None
-            if op in ("parallel", "defer") and (not isinstance(jobs, list) or not jobs):
+        elif op == "defer":
+            jobs = args.get("jobs") if isinstance(args, dict) else None
+            if not isinstance(jobs, list) or not jobs:
+                raise ValueError("并行需要非空调用数组")
+            batch_id = next(batch_ids)
+            info = {"future": None, "data": None}
+            deferred[batch_id] = info
+            remaining_calls = max(0, _MAX_CALLS - calls)
+            max_return_rows = (
+                1 if result_budget_exhausted else (min(len(jobs), remaining_calls) + int(len(jobs) > remaining_calls))
+            )
+            envelope_bytes = len(b'{"ok":true,"value":[]}') + max_return_rows - 1
+            if result_budget_exhausted:
+                info["data"] = encode_batch([encode(result_limit_reply(len(jobs), 0), envelope_bytes)])
+            else:
+                allowed = reserve_calls(len(jobs))
+                if allowed == 0:
+                    info["data"] = encode_batch([encode(call_limit_reply(len(jobs), 0), envelope_bytes)])
+                else:
+                    info["future"] = executor.submit(run_deferred, batch_id, jobs, allowed, envelope_bytes)
+            data = json.dumps({"ok": True, "value": {"batch": batch_id}}, ensure_ascii=False).encode()
+        elif op == "poll":
+            batch_id = args.get("batch") if isinstance(args, dict) else None
+            info = deferred.get(batch_id)
+            if info is None:
+                data = encode(failure("tool_error", f"未知的批次：{batch_id}"))
+            elif info["future"] is not None and not info["future"].done():
+                data = b'{"ok":true,"value":false}'
+            else:
+                if info["future"] is not None:
+                    info["future"].result()
+                data = info["data"]
+                del deferred[batch_id]
+        elif op in ("call", "parallel"):
+            jobs = args.get("jobs") if op == "parallel" and isinstance(args, dict) else None
+            if op == "parallel" and (not isinstance(jobs, list) or not jobs):
                 raise ValueError("并行需要非空调用数组")
             if jobs:
                 remaining_calls = max(0, _MAX_CALLS - calls)
@@ -523,7 +590,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 else:
                     allowed = reserve_calls(len(jobs))
                     active = jobs[:allowed]
-                    runner = _parallel(active, lookup, run) if op == "parallel" else _run_batch(active, lookup, run)
+                    runner = _parallel(active, lookup, run)
                     parts = []
                     for index, item in enumerate(runner):
                         parts.append(encode(item, envelope_bytes))
@@ -673,6 +740,7 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
     )
     progress = {"emits": 0, "last_emit": None, "call_budget_used": 0, "queries": 0}
     started = time.monotonic()
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ptc-defer")
     try:
         proc.start()
         child.close()
@@ -686,6 +754,7 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
             output_limit,
             tool_ctx.get("workdir"),
             progress,
+            executor,
         )
         result.data.update(_trace_summary(dispatch, started, progress))
         return result
@@ -701,6 +770,7 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
         note = _partial_emit_note(progress)
         return ToolResult(False, error=f"本地 PTC：{message}{note}", data=_trace_summary(dispatch, started, progress))
     finally:
+        executor.shutdown(wait=False, cancel_futures=True)
         child.close()
         parent.close()
         if proc.pid is not None:
