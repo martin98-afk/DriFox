@@ -39,18 +39,17 @@ _SRC_CARD = PROJECT_ROOT / "app" / "widgets" / "message_card.py"
 
 
 def test_target_width_is_75_percent_of_container():
-    """口径定义：容器宽 - max(24, 容器宽 × 0.25)，下限 320。"""
+    """口径定义：容器宽 - max(24, 容器宽 × 0.25)，保留至少 24px 留白。"""
     assert user_bubble_target_width(1000) == 1000 - 250
     assert user_bubble_target_width(800) == 800 - 200
 
 
 def test_target_width_floor_applies_to_narrow_container():
-    """窄容器：margin 有 24px 下限，且目标宽不低于 320。"""
-    # 80 * 0.25 = 20 < 24 → margin 取 24
-    assert user_bubble_target_width(80) == 320  # 80 - 24 = 56 → 抬到 320
-    assert user_bubble_target_width(200) == 320  # 200 - 50 = 150 → 抬到 320
-    # 恰好越过下限的宽度：margin 仍取 24
-    assert user_bubble_target_width(300) == 300 - 24
+    """窄容器仍随视口收缩，不能强制撑到 320px。"""
+    assert user_bubble_target_width(8) == 4
+    assert user_bubble_target_width(80) == 56
+    assert user_bubble_target_width(200) == 150
+    assert user_bubble_target_width(300) == 225
 
 
 def test_target_width_monotonic_non_decreasing():
@@ -93,11 +92,9 @@ def test_no_stale_margin_literals_in_main_widget():
 def test_main_widget_uses_shared_helper_at_all_width_sync_sites():
     """三个宽度同步点都必须调用共享口径函数。"""
     src = _read(_SRC_MAIN)
-    # 拖拽防抖 / 全量分批同步 / 单卡同步 各一处
-    assert src.count("user_bubble_target_width(") >= 4, (
-        "main_widget 中 user_bubble_target_width 调用点不足：拖拽防抖、全量分批、"
-        "单卡同步三处 + 导入一处，至少要 4 次出现"
-    )
+    for method in ("_do_debounced_resize", "_process_sync_width_batch", "_sync_single_card_width"):
+        body = src.split(f"    def {method}(", 1)[1].split("\n    def ", 1)[0]
+        assert "user_bubble_target_width(viewport_width)" in body, method
 
 
 def test_helper_is_defined_once_in_message_card():
@@ -162,7 +159,7 @@ def test_debounced_and_full_sync_produce_same_width(qapp):
 
     scroll_area = MagicMock()
     scroll_area.viewport.return_value.width.return_value = viewport_w
-    scroll_area.viewport.return_value.rect.return_value = MagicMock()
+    scroll_area.viewport.return_value.rect.return_value.height.return_value = 720
     scroll_area.verticalScrollBar.return_value.value.return_value = 0
     win.chat_scroll_area = scroll_area
 
@@ -202,6 +199,10 @@ def test_debounced_and_full_sync_produce_same_width(qapp):
     win._batch_placeholders = []
     win._log_render_quota = MagicMock()
     win._viewport_batch_range = MagicMock(return_value=None)
+    win._expand_history_at_viewport = MagicMock()
+    win._scan_chat_layout_once = MagicMock(
+        return_value=dict(preview_cards=[], near_cards=[card], visible_ids={id(card)}, ph_in_view=False, ph_near=False)
+    )
     win._sync_visible_cards_on_scroll()
     assert card.sync_width.call_count >= 1
     scroll_target = card.sync_width.call_args.kwargs.get("target_width")
@@ -213,9 +214,6 @@ def test_debounced_and_full_sync_produce_same_width(qapp):
 
 
 def test_all_sync_sites_yield_same_target_for_various_widths():
-    """多宽度枚举：口径函数自洽（覆盖窄容器下限抬升段）。"""
-    for w in (320, 480, 640, 800, 1024, 1440, 1920, 2560):
-        target = user_bubble_target_width(w)
-        assert target >= 320, f"宽度 {w} 目标 {target} 低于 320 下限"
-        if w > 400:
-            assert target == w - int(w * 0.25), f"宽度 {w} 未按 75% 口径计算"
+    """多宽度枚举，包括用户消息附件的窄窗口场景。"""
+    for w in (300, 320, 383, 480, 640, 800, 1024, 1440, 1920, 2560):
+        assert user_bubble_target_width(w) == w - int(w * 0.25)
