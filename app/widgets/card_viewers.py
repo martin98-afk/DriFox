@@ -6965,7 +6965,7 @@ class CodeWebViewer(ServoView):
                     st.raf = 0;
                     if (!st.buf) return;
                     var now = (typeof ts === 'number' && ts > 0) ? ts : performance.now();
-                    st.credit += Math.min(32, Math.max(0, now - st.last)) * st.charsPerMs;
+                    st.credit += Math.min(64, Math.max(0, now - st.last)) * st.charsPerMs;
                     st.last = now;
                     var n = Math.min(st.buf.length, Math.floor(st.credit));
                     if (!n) {{
@@ -7036,8 +7036,8 @@ class CodeWebViewer(ServoView):
                         reportHeightDebounced();
                         return true;
                     }}
-                    // 短批及时显示；较大的积压分摊到更多帧，慢帧也限制单次补写量。
-                    st.charsPerMs = Math.max(0.10, st.buf.length / 650);
+                    // 零星 token 迅速跟上，大包约 300ms 消化；密集小帧共享小数字符预算。
+                    st.charsPerMs = Math.max(0.10, st.buf.length / 300);
                     if (!st.raf) {{
                         st.credit = 0;
                         st.last = performance.now();
