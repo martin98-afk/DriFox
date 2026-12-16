@@ -59,21 +59,12 @@ class PipelinePlan:
 
 
 def ordered_tiers(chain, order):
-    """仅在参与排序的槽位间换位，保留新插件的默认位置。依赖约束高于用户顺序。"""
+    """用户保存的顺序优先；未在 order 里的槽位按默认 order 补在后面。"""
     chain = sorted(chain, key=lambda t: t.order)
     by_id = {t.id: t for t in chain}
-    preferred = [by_id[key] for key in dict.fromkeys(order) if key in by_id]
-    cursor = iter(preferred)
-    pending = [next(cursor) if t.id in order else t for t in chain]
-    result = []
-    while pending:
-        blocked = {key for t in pending for key in getattr(t, "before", ())}
-        first = next((t for t in pending if t.id not in blocked), None)
-        if first is None:
-            return chain
-        pending.remove(first)
-        result.append(first)
-    return result
+    explicit = [by_id[key] for key in dict.fromkeys(order) if key in by_id]
+    explicit_ids = {t.id for t in explicit}
+    return explicit + [t for t in chain if t.id not in explicit_ids]
 
 
 class ContextPolicyRegistry:
@@ -187,18 +178,19 @@ class ContextPolicyRegistry:
         active = resolver.id if resolver else ""
         inactive = {}
         candidates = []
+        explicit = set(layout.order)
         for key, (tier, _) in tiers.items():
             if stage not in tier.stages:
                 continue
             if key in layout.excluded:
                 inactive[key] = "已移出"
-            elif getattr(tier, "resolver_id", active) != active:
+            elif key not in explicit and getattr(tier, "resolver_id", active) != active:
                 inactive[key] = f"需要 {tier.resolver_id} 策略"
             else:
                 candidates.append(tier)
         for tier in candidates:
             for key in getattr(tier, "replaces", ()):
-                if key in tiers and stage in tiers[key][0].stages and key not in inactive:
+                if key in tiers and stage in tiers[key][0].stages and key not in inactive and key not in explicit:
                     inactive[key] = f"由 {tier.id} 替代"
         chain = ordered_tiers([t for t in candidates if t.id not in inactive], layout.order)
         return PipelinePlan(resolver, chain, reason, inactive, tiers, resolvers)

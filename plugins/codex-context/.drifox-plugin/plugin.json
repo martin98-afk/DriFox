@@ -12,9 +12,9 @@
   "config_schema": {
     "title": "Codex 上下文管理",
     "fields": [
-      {"key": "codex_effective_percent", "label": "有效窗口（%）", "type": "number", "default": "95", "min": 1, "max": 100, "description": "为输出和协议开销预留空间。"},
-      {"key": "codex_compact_unit", "label": "压缩线单位", "type": "select", "default": "auto", "options": {"auto": "自动（1–100 为百分比）", "percent": "原始窗口 %", "tokens": "Token"}, "description": "自动模式下大于 100 按 Token 计。小额绝对值请明确选择 Token。"},
-      {"key": "codex_auto_compact_limit", "label": "自动压缩线", "type": "number", "default": "0", "min": 0, "max": 10000000, "description": "0 表示原始窗口的 90%。受有效窗口与 90% 上限约束。"},
+      {"key": "codex_effective_percent", "label": "有效窗口（%）", "type": "number", "default": "95", "min": 1, "max": 100, "description": "为输出和协议开销预留空间。", "pipeline": {"group": "codex-window", "role": "capacity", "scale": "percent", "of": "window"}},
+      {"key": "codex_compact_unit", "label": "压缩线单位", "type": "select", "default": "auto", "options": {"auto": "自动（1–100 为百分比）", "percent": "原始窗口 %", "tokens": "Token"}, "description": "自动模式下大于 100 按 Token 计。小额绝对值请明确选择 Token。", "pipeline": {"group": "codex-window", "role": "plain"}},
+      {"key": "codex_auto_compact_limit", "label": "自动压缩线", "type": "number", "default": "0", "min": 0, "max": 10000000, "description": "0 表示原始窗口的 90%。受有效窗口与 90% 上限约束。", "pipeline": {"group": "codex-window", "role": "line", "style": "compact", "scale": "auto", "of": "window", "unit_field": "codex_compact_unit"}},
       {"key": "codex_compact_reserve_percent", "label": "压缩后为续轮留空（%）", "type": "number", "default": "25", "min": 0, "max": 90, "description": "给摘要和后续追问预留空间。"},
       {"key": "codex_tool_tokens", "label": "单条工具结果（估算 Token）", "type": "number", "default": "10000", "min": 1, "max": 1000000, "description": "按 UTF-8 字节估算工具结果预算。"},
       {"key": "codex_recent_tokens", "label": "保留近期完整回合（Token）", "type": "number", "default": "24000", "min": 0, "max": 1000000, "description": "从近到远保留完整回合。"},

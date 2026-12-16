@@ -46,8 +46,8 @@ def test_prose_frames_during_tool_rounds_and_charts(qtbot, monkeypatch, tmp_path
     started = time.perf_counter()
     present = view._present_frame
 
-    def record(*args):
-        present(*args)
+    def record(*args, **kwargs):
+        present(*args, **kwargs)
         if view._image.isNull():
             return
         name = f"{len(frames):04}.png"

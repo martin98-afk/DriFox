@@ -4075,7 +4075,9 @@ _SKELETON_CACHE_MAX = 48
 #   chart-dark 类切显隐（主题切换零重渲）。旧骨架无变量/无显隐规则必须失效。
 # v166：简洁模式分组标题图标标记单色来源（data-group-icon-mono），供浅色主题
 #   反色；旧骨架无该属性，单色白图标在浅色底上不可见。JS 资产变更必须失效。
-_SKELETON_CACHE_VERSION = 166
+# v167：恢复 Servo 流式正文追赶速度（300ms 目标 / 64ms 慢帧计入）；
+#   旧 650ms / 32ms 设置让积压文字显得一段一段出现。
+_SKELETON_CACHE_VERSION = 167
 
 
 def _js_literal(value) -> str:
