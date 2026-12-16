@@ -213,6 +213,7 @@ function renderMenu(){
     group("历史记录","history","history");
     group("下载管理","folder","downloads");
     group("拦截设置","settings","settings");
+    group("已保存的密码","lock","passwords");
   }
   panel.append(el("hr"));
   item("恢复关闭的标签","history","restore");
@@ -277,6 +278,67 @@ function renderSettings(config){
   const boxes=Object.entries(fields).map(([key,label])=>[key,check(label,config[key])]);
   actions(button("取消",null,()=>open("")),button("保存",null,
     ()=>send("settings",Object.fromEntries(boxes.map(([key,b])=>[key,b.checked]))),"primary"));
+}
+function renderPasswords([rows,available]) {
+  active="passwords";
+  shade.hidden=false;
+  shade.className="";
+  panel.className="";
+  panel.replaceChildren();
+  heading("已保存的密码");
+  panel.append(el("p","","密码保存在本机系统钥匙串中。"));
+  if(!available) {
+    panel.append(el("p","","系统钥匙串不可用，无法安全读取或保存密码。"));
+    return;
+  }
+  const filter=el("input"), list=el("div");
+  filter.placeholder="筛选网站或用户名";
+  const draw=()=>{
+    list.replaceChildren();
+    const query=filter.value.toLowerCase();
+    for(const row of rows) {
+      if(!(row.origin+" "+row.username).toLowerCase().includes(query))continue;
+      const label=button(row.origin,null,()=>{},"item");
+      label.onclick=()=>{};
+      label.append(el("small","",row.username||"无用户名"));
+      const remove=tiny("删除","x",()=>{});
+      remove.onclick=()=>send("passwordRemove",row.id);
+      const copy=tiny("复制密码","copy",()=>send("passwordCopy",row.id));
+      list.append(line(label,copy,remove));
+    }
+    if(!list.children.length)list.append(el("p","",query?"没有匹配项":"尚未保存密码"));
+  };
+  filter.oninput=draw;
+  panel.append(filter,list);
+  draw();
+}
+function renderPasswordMatches([origin,rows]) {
+  active="passwordFill";
+  shade.hidden=false;
+  shade.className="";
+  panel.className="";
+  panel.style.top=panel.style.left="";
+  panel.replaceChildren();
+  heading("已保存的登录信息");
+  panel.append(el("p","note",origin+" · 选择后填入当前页面"));
+  for(const row of rows) {
+    const use=button(row.username||"无用户名","lock",()=>send("fillPassword",row.id),"row");
+    panel.append(use);
+  }
+  actions(button("关闭",null,()=>open("")));
+}
+function renderPasswordPrompt([id,origin,username]) {
+  active="passwordSave";
+  shade.hidden=false;
+  shade.className="";
+  panel.className="";
+  panel.style.top=panel.style.left="";
+  panel.replaceChildren();
+  heading("保存网页密码？");
+  panel.append(el("div","",host(origin)),el("p","note","用户名 · "+username));
+  panel.append(el("p","","密码只保存在本机系统钥匙串中，不会加入聊天消息或浏览历史。"));
+  actions(button("暂不保存","x",()=>send("dismissPassword",id)),
+    button("保存密码","lock",()=>send("savePassword",id),"primary"));
 }
 function renderAgent(){
   heading(state.manual?"已手动接管":"浏览器自动化");
@@ -389,10 +451,19 @@ window.receive=(event,value)=>{
     $("notice").textContent=value;
     clearTimeout(noticeTimer);
     noticeTimer=setTimeout(()=>$("notice").textContent="",3000);
-  } else if(event==="resetTools"){
-    for(const id of ["source","console","network","sites"])$(id).textContent="";
-  } else if(event==="source")$("source").textContent=value;
-  else if(event==="sites")renderSites(value);
+  } else if(event==="resetTools" || event==="toolLoading"){
+    $("source").textContent="正在读取当前页面 DOM…";
+    $("console").textContent="等待网页控制台输出…";
+    $("network").textContent="正在读取页面请求…";
+    $("sites").textContent="正在读取站点数据…";
+  } else if(event==="clearNetwork"){
+    $("network").textContent="等待页面请求…";
+  } else if(event==="source"){
+    $("source").textContent=value||"当前页面没有可显示的 DOM。";
+  } else if(event==="sites")renderSites(value);
+  else if(event==="passwords")renderPasswords(value);
+  else if(event==="passwordMatches")renderPasswordMatches(value);
+  else if(event==="passwordPrompt")renderPasswordPrompt(value);
   else if(event==="log"){
     const log=$(value[0]==="network"?"network":"console");
     log.append(el("div","","["+value[0]+"] "+value[1]));

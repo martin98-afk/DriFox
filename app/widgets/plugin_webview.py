@@ -132,6 +132,7 @@ class WebView(QWidget):
     mediaSessionChanged = pyqtSignal(object)
     fullScreenChanged = pyqtSignal(bool)
     statusTextChanged = pyqtSignal(str)
+    consoleMessage = pyqtSignal(str)
 
     def __init__(self, parent=None, *, storage_dir=None, isolated=False):
         super().__init__(parent)
@@ -178,6 +179,7 @@ class WebView(QWidget):
         view.controlWheel.connect(self._on_zoom_gesture)
         view.popupRequested.connect(self.popupRequested)
         view.diagnosticMessage.connect(self.diagnosticMessage)
+        view.consoleMessage.connect(self.consoleMessage)
         view.accessibilityTreeUpdated.connect(self.accessibilityTreeUpdated)
         view.mediaSessionChanged.connect(self.mediaSessionChanged)
         view.fullScreenChanged.connect(self.fullScreenChanged)
@@ -237,6 +239,7 @@ class WebView(QWidget):
             if isinstance(old, ServoView):
                 old.loadStarted.disconnect(self._apply_inspector)
                 old.diagnosticMessage.disconnect(self.diagnosticMessage)
+                old.consoleMessage.disconnect(self.consoleMessage)
                 old.accessibilityTreeUpdated.disconnect(self.accessibilityTreeUpdated)
                 old.mediaSessionChanged.disconnect(self.mediaSessionChanged)
                 old.fullScreenChanged.disconnect(self.fullScreenChanged)

@@ -36,6 +36,7 @@ def register_ui(registry):
         ("browser", "打开浏览器，可指定网址", BrowserWindowCard.handle_browser_command),
         ("browser-new", "新建浏览器标签页", BrowserWindowCard.handle_browser_new),
         ("browser-devtools", "打开网页开发者工具", BrowserWindowCard.handle_browser_devtools),
+        ("browser-passwords", "管理已保存密码", BrowserWindowCard.handle_browser_passwords),
         ("browser-incognito", "打开隐身窗口", BrowserWindowCard.handle_browser_incognito),
     ):
         registry.register_ui_command(name, description, handler, owner="system-browser")

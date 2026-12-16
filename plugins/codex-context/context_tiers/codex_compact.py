@@ -260,6 +260,7 @@ class CodexCompactTier:
     before = ("codex_normalize",)
     stages = frozenset({STAGE_SEND, STAGE_UI})
     cache_impact = CACHE_INVALIDATE
+    preview_safe = True
     manages_history = True
 
     def should_apply(self, view) -> bool:

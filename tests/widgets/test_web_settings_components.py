@@ -129,6 +129,28 @@ def test_context_page_connects_after_its_initializer_is_defined():
     assert 'role="listbox"' in html
     assert "data-picker-option" in html
     assert "menu.getBoundingClientRect()" in html
+    assert "上下文轴" in html
+    assert "可加入的模块" in html
+    assert "data-compare=\"pipeline\"" in html
+    assert "data-module=\"${esc(item.id)}\"" in html
+    assert "cp-boundary" in html
+
+
+def test_context_message_map_colors_message_kinds():
+    from app.widgets.cards.settings.context_pipeline_page import _message_cards
+
+    items = _message_cards(
+        "system prompt",
+        [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "name": "lookup", "content": "result"},
+            {"role": "assistant", "content": "answer"},
+        ],
+    )
+
+    assert [item["kind"] for item in items] == ["system", "user", "tool-call", "tool-result", "assistant"]
+    assert all(item["tokens"] > 0 for item in items)
 
 
 def test_schema_groups_plugins_and_component_meta(fake_pm, monkeypatch):

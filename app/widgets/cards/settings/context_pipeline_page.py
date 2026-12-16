@@ -123,6 +123,107 @@ _STYLE = r"""
 .cp-code .del { color:#ee7780; background:color-mix(in srgb,#ee7780 10%,transparent); }
 .cp-toast { min-height:0; color:var(--text-muted); font-size:.75em; transition:opacity .2s; }
 .cp-toast:empty { display:none; }
+.cp { gap:11px; }
+.cp-top { align-items:center; }
+.cp h1 { font-size:1.42em; }
+.cp-sub { max-width:680px; }
+.cp-intro { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; color:var(--text-secondary); font-size:.82em; }
+.cp-intro b { color:var(--text); font-size:1.08em; margin-right:6px; }
+.cp-scope { color:var(--text-muted); font-size:.9em; }
+.cp-axis-board { padding:15px; }
+.cp-board-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.cp-board-title h2 { margin:0; font-size:1.05em; }
+.cp-board-title p { margin:4px 0 0; color:var(--text-muted); font-size:.76em; }
+.cp-total { display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
+.cp-total-box { padding:7px 10px; border:1px solid var(--border); border-radius:9px; background:var(--sunken); }
+.cp-total-box small { display:block; color:var(--text-muted); font-size:.68em; }
+.cp-total-box b { color:var(--text); font:650 .9em ui-monospace,monospace; }
+.cp-total-arrow { color:var(--text-muted); font-size:1.1em; }
+.cp-saving { color:#4ab783; font:650 .82em ui-monospace,monospace; }
+.cp-saving.growth { color:#e58a51; }
+.cp-meter-pair { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:14px; }
+.cp-meter { min-width:0; }
+.cp-meter-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:5px; color:var(--text-secondary); font-size:.73em; }
+.cp-meter-head b { color:var(--text); font:600 .75em ui-monospace,monospace; }
+.cp-track { position:relative; height:17px; overflow:visible; border-radius:6px; background:var(--hover); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--border) 70%,transparent); }
+.cp-track-fill { display:flex; height:100%; overflow:hidden; border-radius:inherit; transition:width .42s cubic-bezier(.2,.75,.2,1); }
+.cp-segment { min-width:2px; height:100%; transition:width .42s cubic-bezier(.2,.75,.2,1); }
+.cp-segment.system { background:#94a3b8; }
+.cp-segment.user { background:#4d8ff0; }
+.cp-segment.assistant { background:#9975db; }
+.cp-segment.tool-call { background:#e6a23c; }
+.cp-segment.tool-result { background:#42ae9a; }
+.cp-track-tick { position:absolute; top:-4px; bottom:-4px; width:2px; z-index:2; transition:left .35s ease,transform .2s,opacity .2s; }
+.cp-track-tick.compact { background:var(--red); }
+.cp-track-tick.handoff { background:var(--amber); }
+.cp-track-tick.checkpoint { width:9px; height:9px; top:50%; bottom:auto; border:2px solid var(--panel); border-radius:50%; background:var(--accent); cursor:pointer; transform:translate(-50%,-50%); }
+.cp-track-tick.checkpoint:hover,.cp-track-tick.checkpoint.selected { z-index:5; width:13px; height:13px; box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent); }
+.cp-meter-labels { display:flex; justify-content:space-between; gap:8px; margin-top:5px; color:var(--text-muted); font:.66em ui-monospace,monospace; }
+.cp-legend { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:13px 0 10px; }
+.cp-legend-item { display:inline-flex; align-items:center; gap:5px; color:var(--text-secondary); font-size:.7em; }
+.cp-legend-dot { width:8px; height:8px; border-radius:3px; background:#94a3b8; }
+.cp-legend-dot.user { background:#4d8ff0; }
+.cp-legend-dot.assistant { background:#9975db; }
+.cp-legend-dot.tool-call { background:#e6a23c; }
+.cp-legend-dot.tool-result { background:#42ae9a; }
+.cp-legend-line { width:2px; height:12px; background:var(--red); }
+.cp-legend-line.handoff { background:var(--amber); }
+.cp-compare-tools { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:10px 0 7px; }
+.cp-compare-tools strong { font-size:.8em; }
+.cp-view-switch { display:flex; gap:3px; padding:3px; border:1px solid var(--border); border-radius:8px; background:var(--sunken); }
+.cp-view-btn { border:0; border-radius:6px; padding:5px 8px; background:transparent; color:var(--text-muted); font-family:inherit; font-size:.69em; font-weight:600; cursor:pointer; }
+.cp-view-btn.active { background:var(--selected); color:var(--text); }
+.cp-message-compare { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; }
+.cp-message-column { min-width:0; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:color-mix(in srgb,var(--panel) 62%,transparent); }
+.cp-message-column.after { border-color:color-mix(in srgb,var(--accent) 35%,var(--border)); }
+.cp-message-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border-bottom:1px solid var(--border); font-size:.76em; font-weight:650; }
+.cp-message-head span { color:var(--text-muted); font:500 .72em ui-monospace,monospace; }
+.cp-message-list { display:flex; flex-direction:column; gap:6px; max-height:320px; overflow:auto; padding:8px; }
+.cp-message { min-width:0; padding:7px 9px; border:1px solid color-mix(in srgb,var(--border) 75%,transparent); border-left:3px solid #94a3b8; border-radius:7px; background:color-mix(in srgb,var(--panel) 78%,transparent); }
+.cp-message.user { border-left-color:#4d8ff0; }
+.cp-message.assistant { border-left-color:#9975db; }
+.cp-message.tool-call { border-left-color:#e6a23c; }
+.cp-message.tool-result { border-left-color:#42ae9a; }
+.cp-message.system { border-left-color:#94a3b8; }
+.cp-message-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px; }
+.cp-message-heading b { color:var(--text); font-size:.73em; }
+.cp-message-heading span { color:var(--text-muted); font:500 .65em ui-monospace,monospace; white-space:nowrap; }
+.cp-message-body { display:-webkit-box; overflow:hidden; color:var(--text-secondary); font-size:.72em; line-height:1.4; overflow-wrap:anywhere; -webkit-box-orient:vertical; -webkit-line-clamp:3; }
+.cp-workbench { display:grid; grid-template-columns:minmax(0,1fr) minmax(210px,.65fr); gap:11px; align-items:start; }
+.cp-pipeline-card,.cp-available-card { min-width:0; padding:12px; }
+.cp-section-title { display:flex; align-items:baseline; justify-content:space-between; gap:8px; margin:0 0 9px; }
+.cp-section-title h3 { margin:0; font-size:.88em; }
+.cp-section-title span { color:var(--text-muted); font-size:.69em; }
+.cp-module-list,.cp-available-list { display:flex; flex-direction:column; gap:5px; }
+.cp-module { display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:8px; min-width:0; padding:8px 9px; border:1px solid var(--border); border-radius:9px; background:color-mix(in srgb,var(--panel) 65%,transparent); transition:border-color .18s,background .18s,transform .18s,opacity .18s; }
+.cp-module:hover,.cp-module.selected { border-color:color-mix(in srgb,var(--accent) 65%,var(--border)); background:color-mix(in srgb,var(--accent) 8%,var(--panel)); }
+.cp-module.dragging { opacity:.4; transform:scale(.985); }
+.cp-module.drop-target { border-top:3px solid var(--accent); }
+.cp-grip { color:var(--text-muted); text-align:center; font-size:1.05em; cursor:grab; user-select:none; }
+.cp-module-copy { min-width:0; cursor:pointer; }
+.cp-module-name { color:var(--text); font-size:.78em; font-weight:650; }
+.cp-module-desc { overflow:hidden; margin-top:2px; color:var(--text-muted); font-size:.66em; text-overflow:ellipsis; white-space:nowrap; }
+.cp-module-actions { display:flex; align-items:center; gap:3px; }
+.cp-module-actions .cp-icon-btn { width:25px; height:25px; }
+.cp-module-actions .cp-icon-btn.toggle { color:#58b987; }
+.cp-boundary { display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:8px; width:100%; min-height:26px; padding:0; border:0; background:transparent; color:var(--text-muted); text-align:left; cursor:pointer; }
+.cp-boundary-line { height:1px; background:color-mix(in srgb,var(--accent) 45%,var(--border)); transition:height .18s,background .18s,box-shadow .18s; }
+.cp-boundary.selected .cp-boundary-line { height:2px; background:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent); }
+.cp-boundary-label { font-size:.64em; }
+.cp-boundary-tokens { font:500 .64em ui-monospace,monospace; white-space:nowrap; }
+.cp-module-empty { padding:14px 10px; border:1px dashed var(--border); border-radius:9px; color:var(--text-muted); font-size:.75em; text-align:center; }
+.cp-available-item { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 8px; border:1px solid var(--border); border-radius:8px; }
+.cp-available-item b { font-size:.73em; }
+.cp-available-item small { display:block; margin-top:2px; color:var(--text-muted); font-size:.64em; }
+.cp-add-btn { flex:none; border:1px solid var(--border); border-radius:6px; padding:4px 7px; background:var(--sunken); color:var(--text); font-family:inherit; font-size:.68em; font-weight:600; cursor:pointer; }
+.cp-add-btn:disabled { opacity:.4; cursor:default; }
+.cp-selected-change { margin-top:9px; padding:8px 9px; border-radius:8px; background:var(--sunken); color:var(--text-secondary); font-size:.72em; line-height:1.45; }
+.cp-selected-change b { color:var(--text); }
+.cp-settings { border:1px solid var(--border); border-radius:11px; background:color-mix(in srgb,var(--panel) 55%,transparent); }
+.cp-settings summary { padding:9px 12px; color:var(--text-secondary); font-size:.76em; font-weight:600; cursor:pointer; }
+.cp-settings[open] .cp-budget { border:0; border-top:1px solid var(--border); border-radius:0 0 11px 11px; }
+.cp-settings .cp-strategy { border:0; border-top:1px solid var(--border); border-radius:0; }
+.cp-settings .cp-fields { margin-top:8px; }
 @media (max-width:760px) {
   #root { padding:9px 8px 14px; }
   .cp { gap:10px; }
@@ -136,6 +237,16 @@ _STYLE = r"""
   .cp-actions { width:100%; }
   .cp-actions .cp-btn { flex:1; }
   .cp-live { margin-left:0; }
+  .cp-workbench { grid-template-columns:1fr; }
+  .cp-message-compare { grid-template-columns:1fr; }
+  .cp-message-list { max-height:240px; }
+  .cp-meter-pair { grid-template-columns:1fr; gap:9px; }
+  .cp-axis-board { padding:11px; }
+}
+@media (max-width:440px) {
+  .cp-total { gap:5px; }
+  .cp-total-box { padding:6px 7px; }
+  .cp-compare-tools { align-items:flex-start; flex-direction:column; }
 }
 @media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.01ms!important; transition-duration:.01ms!important; scroll-behavior:auto!important; } }
 """
@@ -143,7 +254,7 @@ _STYLE = r"""
 _SCRIPT = r"""
 (function(){
 'use strict';
-let bridge=null, state=null, selected='', viewMode='diff', draft=null;
+let bridge=null, state=null, selected='', viewMode='diff', compareMode='pipeline', draft=null, draggedTier='';
 const root=document.getElementById('root');
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const n=v=>Number(v||0).toLocaleString('en-US');
@@ -151,11 +262,23 @@ const pct=v=>Math.max(0,Math.min(100,Number(v||0)));
 function el(q){return root.querySelector(q)}
 function sendValue(key,value){if(!bridge)return;bridge.setValue(key,JSON.stringify(value));}
 function action(name){if(bridge)bridge.invoke(name)}
+function signed(value){const number=Number(value||0);return `${number>0?'+':''}${n(number)}`}
+function messageList(items){
+ if(!items||!items.length)return '<div class="cp-module-empty">没有可展示的模拟消息</div>';
+ return items.map(item=>`<article class="cp-message ${esc(item.kind)}"><div class="cp-message-heading"><b>${esc(item.label)}</b><span>${n(item.tokens)} tokens</span></div><div class="cp-message-body">${esc(item.text)}</div></article>`).join('');
+}
+function tokenTrack(items,total,checkpoints=[]){
+ const safeTotal=Math.max(1,Number(total||0)), capacity=Math.max(1,Number(state.effective_window||1));
+ const filled=pct(safeTotal*100/capacity);
+ const segments=(items||[]).map(item=>`<i class="cp-segment ${esc(item.kind)}" style="width:${pct(Number(item.tokens||0)*100/safeTotal)}%" title="${esc(item.label)} · ${n(item.tokens)} tokens"></i>`).join('');
+ const marks=(checkpoints||[]).map(point=>`<button type="button" class="cp-track-tick checkpoint ${point.id===state.selected_tier?'selected':''}" style="left:${pct(Number(point.tokens||0)*100/capacity)}%" title="${esc(point.label)} · ${n(point.tokens)} tokens" aria-label="选择 ${esc(point.label)} 的上下文分割线" data-select="${esc(point.id)}"></button>`).join('');
+ return `<div class="cp-track"><div class="cp-track-fill" style="width:${filled}%">${segments}</div><i class="cp-track-tick compact" style="left:${pct(Number(state.compact_line||0)*100/capacity)}%" title="压缩线"></i><i class="cp-track-tick handoff" style="left:${pct(Number(state.handoff_line||0)*100/capacity)}%" title="交接线"></i>${marks}</div>`;
+}
 function picker(key,value,options,label,extra=''){
  const current=options.find(option=>String(option.value)===String(value))||options[0]||{value:'',label:'无可用选项'};
  return `<div class="cp-picker ${extra}" data-picker="${esc(key)}"><button type="button" class="cp-picker-trigger" role="combobox" aria-label="${esc(label)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="picker-menu-${esc(key)}" data-picker-toggle><span>${esc(current.label)}</span></button><div class="cp-picker-menu" id="picker-menu-${esc(key)}" role="listbox" aria-label="${esc(label)}" hidden>${options.map(option=>`<button type="button" class="cp-picker-option" role="option" aria-selected="${String(option.value)===String(value)}" data-picker-option="${esc(key)}" data-value="${esc(option.value)}">${esc(option.label)}</button>`).join('')}</div></div>`;
 }
-function render(s){
+function renderLegacy(s){
  state=s||{}; draft=state.draft||{};
  const dirty=!!state.dirty;
  const ratio=Math.max(1,Number(state.effective_window||1));
@@ -181,6 +304,41 @@ function render(s){
  <div class="cp-lower"><section class="cp-card cp-summary"><h3>${esc(state.preview?.title||'样例试跑')}</h3><p>${esc(state.preview?.summary||'选取一个步骤查看输入和输出。')}</p><div class="cp-metrics">${(state.preview?.metrics||[]).map(m=>`<span class="cp-metric">${esc(m.label)} ${n(m.before)} → ${n(m.after)} ${m.skipped?'· 跳过':''}</span>`).join('')}</div></section>
  <section class="cp-card cp-diff"><div class="cp-diff-head"><h3>样例上下文变化</h3><div class="cp-diff-tabs"><button class="cp-diff-tab" data-view="diff" aria-selected="${viewMode==='diff'}">差异</button><button class="cp-diff-tab" data-view="before" aria-selected="${viewMode==='before'}">之前</button><button class="cp-diff-tab" data-view="after" aria-selected="${viewMode==='after'}">之后</button></div><span>${esc(state.preview?.selected_label||'选中流水线步骤')}</span></div><pre class="cp-code">${renderCode()}</pre></section></div>
  <div class="cp-toast" role="status">${esc(state.message||'')}</div></main>`;
+ bind();
+ if(bridge&&bridge.reportHeight)requestAnimationFrame(()=>bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height)));
+}
+function render(s){
+ state=s||{}; draft=state.draft||{};
+ const dirty=!!state.dirty, thresholdOrderOk=!!state.threshold_order_ok;
+ const ratio=Math.max(1,Number(state.effective_window||1));
+ const stages=state.stages||[], current=stages.find(x=>x.id===state.stage)||stages[0]||{};
+ const preview=state.preview||{}, resolvers=(state.resolvers||[]).map(item=>({value:item.id,label:item.label+(item.missing?` · 缺少 ${item.missing}`:'')}));
+ const beforeItems=compareMode==='selected'?(preview.selected_before_items||preview.before_items||[]):(preview.before_items||[]);
+ const afterItems=compareMode==='selected'?(preview.selected_after_items||preview.after_items||[]):(preview.after_items||[]);
+ const beforeTokens=compareMode==='selected'?Number(preview.selected_before_tokens||0):Number(preview.input_tokens||0);
+ const afterTokens=compareMode==='selected'?Number(preview.selected_after_tokens||0):Number(preview.output_tokens||0);
+ const delta=afterTokens-beforeTokens, active=(current.items||[]).filter(item=>item.active), inactive=(current.items||[]).filter(item=>!item.active);
+ const checkpoints=preview.checkpoints||[], metrics=preview.metrics||[];
+ const getMetric=id=>metrics.find(metric=>metric.id===id);
+ const saving=delta<0?`减少 ${n(-delta)} tokens`:delta>0?`增加 ${n(delta)} tokens`:'没有变化';
+ const moduleRows=active.length?active.map((item,index)=>{
+  const metric=getMetric(item.id), point=checkpoints.find(value=>value.id===item.id);
+  return `<article class="cp-module ${item.selected?'selected':''}" draggable="true" data-module="${esc(item.id)}"><span class="cp-grip" title="拖动调整顺序">⠿</span><div class="cp-module-copy" data-select="${esc(item.id)}"><div class="cp-module-name">${String(index+1).padStart(2,'0')} · ${esc(item.label)}</div><div class="cp-module-desc">${esc(item.description||item.status)}</div></div><div class="cp-module-actions"><button class="cp-icon-btn" title="上移" aria-label="上移 ${esc(item.label)}" data-move="${esc(item.id)}:-1" ${index===0?'disabled':''}>↑</button><button class="cp-icon-btn" title="下移" aria-label="下移 ${esc(item.label)}" data-move="${esc(item.id)}:1" ${index===active.length-1?'disabled':''}>↓</button><button class="cp-icon-btn toggle" title="从流水线移除" aria-label="停用 ${esc(item.label)}" data-toggle="${esc(item.id)}">−</button></div></article><button type="button" class="cp-boundary ${item.selected?'selected':''}" aria-label="${esc(item.label)}处理后的上下文分割线" data-select="${esc(item.id)}"><span></span><i class="cp-boundary-line"></i><span class="cp-boundary-label">处理后</span><span class="cp-boundary-tokens">${n(point?.tokens||metric?.after||0)} tokens ${metric?signed(metric.delta):''}</span></button>`;
+ }).join(''):'<div class="cp-module-empty">流水线还是空的。把右侧一个可用模块加入试试。</div>';
+ const availableRows=inactive.map(item=>{
+  const canAdd=!item.enabled;
+  return `<div class="cp-available-item"><div><b>${esc(item.label)}</b><small>${esc(item.status)}</small></div><button class="cp-add-btn" data-toggle="${esc(item.id)}" ${canAdd?'':'disabled'}>${canAdd?'＋ 加入':'不可用'}</button></div>`;
+ }).join('')||'<div class="cp-module-empty">所有可用模块都已加入。</div>';
+ const selectedMetric=getMetric(state.selected_tier);
+ root.innerHTML=`<main class="cp">
+ <header class="cp-top"><div class="cp-heading"><div class="cp-eyebrow">CONTEXT / PLAYGROUND</div><h1>上下文地图</h1><div class="cp-sub">拖动模块调整顺序，彩色消息轴会即时展示变化。这里只运行模拟样例。</div></div><div class="cp-actions"><button class="cp-btn" data-action="reset" ${dirty?'':'disabled'}>撤销</button><button class="cp-btn primary" data-action="apply" ${dirty&&thresholdOrderOk?'':'disabled'}>应用</button></div></header>
+ <div class="cp-intro"><span><b>模拟阶段</b>${esc(current.label||'发送')}</span><span class="cp-scope">只改样例预览，点「应用」才影响后续真实请求</span><div class="cp-tabs" role="tablist">${stages.map(stage=>`<button class="cp-tab" role="tab" aria-selected="${stage.id===state.stage}" data-stage="${esc(stage.id)}">${esc(stage.label)}</button>`).join('')}</div></div>
+ <section class="cp-card cp-axis-board"><div class="cp-board-head"><div class="cp-board-title"><h2>上下文轴</h2><p>彩色块代表消息，红线是压缩线，橙线是交接线。点模块刻线可以查看该步结果。</p></div><div class="cp-total"><div class="cp-total-box"><small>${compareMode==='selected'?'模块前':'流水线前'}</small><b>${n(beforeTokens)} tokens</b></div><span class="cp-total-arrow">→</span><div class="cp-total-box"><small>${compareMode==='selected'?'模块后':'流水线后'}</small><b>${n(afterTokens)} tokens</b></div><strong class="cp-saving ${delta>0?'growth':''}">${saving}</strong></div></div>
+ <div class="cp-meter-pair"><div class="cp-meter"><div class="cp-meter-head"><span>输入上下文</span><b>${n(preview.input_tokens||0)} / ${n(state.effective_window)} tokens</b></div>${tokenTrack(preview.before_items,preview.input_tokens)}<div class="cp-meter-labels"><span>0</span><span>有效容量 ${n(state.effective_window)}</span></div></div><div class="cp-meter"><div class="cp-meter-head"><span>${compareMode==='selected'?'当前模块之后':'处理后上下文'}</span><b>${n(afterTokens)} / ${n(state.effective_window)} tokens</b></div>${tokenTrack(afterItems,afterTokens,checkpoints)}<div class="cp-meter-labels"><span>0</span><span>有效容量 ${n(state.effective_window)}</span></div></div></div>
+ <div class="cp-legend"><span class="cp-legend-item"><i class="cp-legend-dot"></i>系统提示</span><span class="cp-legend-item"><i class="cp-legend-dot user"></i>用户消息</span><span class="cp-legend-item"><i class="cp-legend-dot assistant"></i>助手回复</span><span class="cp-legend-item"><i class="cp-legend-dot tool-call"></i>工具调用</span><span class="cp-legend-item"><i class="cp-legend-dot tool-result"></i>工具结果</span><span class="cp-legend-item"><i class="cp-legend-line"></i>压缩</span><span class="cp-legend-item"><i class="cp-legend-line handoff"></i>交接</span></div>
+ <div class="cp-compare-tools"><strong>模拟消息列表</strong><div class="cp-view-switch"><button class="cp-view-btn ${compareMode==='pipeline'?'active':''}" data-compare="pipeline">整条流水线</button><button class="cp-view-btn ${compareMode==='selected'?'active':''}" data-compare="selected">当前模块</button></div></div><div class="cp-message-compare"><section class="cp-message-column"><header class="cp-message-head">${compareMode==='selected'?'当前模块之前':'应用前'}<span>${n(beforeTokens)} tokens</span></header><div class="cp-message-list">${messageList(beforeItems)}</div></section><section class="cp-message-column after"><header class="cp-message-head">${compareMode==='selected'?'当前模块之后':'应用后'}<span>${n(afterTokens)} tokens</span></header><div class="cp-message-list">${messageList(afterItems)}</div></section></div></section>
+ <div class="cp-workbench"><section class="cp-card cp-pipeline-card"><header class="cp-section-title"><h3>我的处理流水线</h3><span>拖住 ⠿ 排序 · 分割线显示每步 token</span></header><div class="cp-module-list">${moduleRows}</div><div class="cp-selected-change">${selectedMetric?`当前选中 <b>${esc(selectedMetric.label)}</b> · ${selectedMetric.skipped?'样例未触发':`${signed(selectedMetric.delta)} tokens`}`:'点一个模块或上方刻线，看它处理前后的消息。'}　${esc(preview.summary||'')}</div></section><section class="cp-card cp-available-card"><header class="cp-section-title"><h3>可加入的模块</h3><span>${inactive.length} 个</span></header><div class="cp-available-list">${availableRows}</div></section></div>
+ <details class="cp-settings"><summary>高级设置 · 阈值与预算策略</summary><section class="cp-card cp-budget"><div class="cp-budget-head"><span class="cp-kicker">容量与自动决策线</span><span class="cp-window">模型窗口 ${n(state.window)} tokens</span></div><div class="cp-fields"><div class="cp-field"><label for="effective">有效窗口</label><input id="effective" type="number" min="1" max="100" value="${esc(draft.effective)}" data-setting="effective" aria-label="有效窗口百分比"></div><div class="cp-field"><label for="compact">压缩阈值</label><input id="compact" type="number" min="0" max="10000000" value="${esc(draft.compact)}" data-setting="compact" aria-label="Codex 自动压缩值">${picker('unit',draft.unit,[{value:'auto',label:'自动 / %'},{value:'percent',label:'窗口 %'},{value:'tokens',label:'tokens'}],'压缩阈值单位')}</div><div class="cp-field"><label for="handoff">交接阈值</label><input id="handoff" type="number" min="50" max="99" value="${esc(draft.handoff)}" data-setting="handoff" aria-label="交接阈值百分比"></div></div><div class="cp-scale-wrap"><div class="cp-scale"><div class="cp-fill" style="width:${pct(Number(preview.output_tokens||0)*100/ratio)}%"></div><i class="cp-mark compact" style="left:${pct(Number(state.compact_line||0)*100/ratio)}%"></i><i class="cp-mark handoff" style="left:${pct(Number(state.handoff_line||0)*100/ratio)}%"></i></div><div class="cp-scale-labels"><span>0 · 空闲</span><span>有效容量 100%</span></div></div><div class="cp-caption ${thresholdOrderOk?'':'warning'}"><span class="cp-key"><i class="cp-dot"></i>压缩 ${n(state.compact_line)} tokens</span><span class="cp-key"><i class="cp-dot amber"></i>交接 ${n(state.handoff_line)} tokens</span><b>有效容量 ${n(state.effective_window)} tokens</b><br>${esc(state.threshold_note||'')}${thresholdOrderOk?'':' · 请将交接线设在压缩线之后才能应用。'}</div></section><section class="cp-card cp-strategy"><label>预算策略</label>${picker('resolver',draft.resolver,resolvers,'预算策略','strategy-picker')}<span class="cp-reason">${esc(state.reason||'')}</span><span class="cp-live"><i></i>${dirty?'草稿待应用':'运行时已同步'}</span></section></details><div class="cp-toast" role="status">${esc(state.message||'')}</div></main>`;
  bind();
  if(bridge&&bridge.reportHeight)requestAnimationFrame(()=>bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height)));
 }
@@ -252,12 +410,32 @@ root.addEventListener('keydown',event=>{
 });
 function bind(){
  root.querySelectorAll('[data-stage]').forEach(b=>b.addEventListener('click',()=>action('stage:'+b.dataset.stage)));
- root.querySelectorAll('[data-select]').forEach(b=>b.addEventListener('click',()=>action('select:'+b.dataset.select)));
+ root.querySelectorAll('[data-select]').forEach(b=>b.addEventListener('click',()=>{compareMode='selected';action('select:'+b.dataset.select)}));
  root.querySelectorAll('[data-toggle]').forEach(b=>b.addEventListener('click',()=>action('toggle:'+b.dataset.toggle)));
  root.querySelectorAll('[data-move]').forEach(b=>b.addEventListener('click',()=>action('move:'+b.dataset.move)));
  root.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>action(b.dataset.action)));
+ root.querySelectorAll('[data-compare]').forEach(b=>b.addEventListener('click',()=>{compareMode=b.dataset.compare;render(state)}));
  root.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>{viewMode=b.dataset.view; const node=el('.cp-code'); if(node)node.innerHTML=renderCode();root.querySelectorAll('[data-view]').forEach(x=>x.setAttribute('aria-selected',String(x===b)));}));
  root.querySelectorAll('[data-setting]').forEach(node=>node.addEventListener('change',()=>sendValue(node.dataset.setting,node.value)));
+ root.querySelectorAll('[data-module]').forEach(row=>{
+  row.addEventListener('dragstart',event=>{
+   draggedTier=row.dataset.module;
+   row.classList.add('dragging');
+   event.dataTransfer?.setData('text/plain',draggedTier);
+   if(event.dataTransfer)event.dataTransfer.effectAllowed='move';
+  });
+  row.addEventListener('dragover',event=>{if(!draggedTier||draggedTier===row.dataset.module)return;event.preventDefault();row.classList.add('drop-target')});
+  row.addEventListener('dragleave',()=>row.classList.remove('drop-target'));
+  row.addEventListener('drop',event=>{
+   event.preventDefault();
+   const source=event.dataTransfer?.getData('text/plain')||draggedTier, target=row.dataset.module;
+   const order=Array.from(root.querySelectorAll('[data-module]')).map(item=>item.dataset.module);
+   const from=order.indexOf(source), to=order.indexOf(target);
+   if(from>=0&&to>=0&&from!==to){order.splice(from,1);order.splice(to,0,source);action('reorder:'+order.join('|'))}
+   row.classList.remove('drop-target');
+  });
+  row.addEventListener('dragend',()=>{draggedTier='';row.classList.remove('dragging');root.querySelectorAll('.cp-module').forEach(item=>item.classList.remove('drop-target'))});
+ });
 }
 window.connectSettings=function(transport){ if(bridge)return; new QWebChannel(transport,function(channel){ bridge=channel.objects.settings; bridge.state(function(raw){try{const parsed=JSON.parse(raw);render(parsed.values||{});}catch(e){root.textContent='上下文设置加载失败';}}); }); };
 window.contextUpdate=function(next){const old=el('.cp');if(old){old.classList.add('leaving');old.style.opacity='.35';old.style.transform='translateY(-4px)';}setTimeout(()=>render(next),120);};
@@ -274,7 +452,7 @@ class ContextPipelinePage(SettingsWebPage):
     def __init__(self, settings_card, parent=None):
         self.settings_card = settings_card
         self.registry = ContextPolicyRegistry.get_instance()
-        self.stage = "send"
+        self.stage = "ingest"
         self.draft = self.registry.layout
         self.selected_tier = ""
         self._settings_dirty = False
@@ -392,7 +570,7 @@ class ContextPipelinePage(SettingsWebPage):
                 "note": f"{len(current.chain)} 个运行步骤 · 按依赖与顺序执行",
                 "safety_title": "纯内存预览" if key != "ingest" else "已拦截副作用",
                 "safety": (
-                    "入库可能把工具结果写入磁盘。样例跳过落盘层，不创建文件，也不修改历史。"
+                    "样例只运行明确标记为可预览的纯处理层。会写文件的模块会显示在流水线里，但预览时跳过。"
                     if key == "ingest" else
                     "样例经选定层逐步投影，不调用模型、不保存检查点、不触碰真实会话。"
                 ),
@@ -406,6 +584,7 @@ class ContextPipelinePage(SettingsWebPage):
             "draft": {**self._draft_values, "resolver": self.draft.resolver},
             "dirty": self._dirty(),
             "stage": self.stage,
+            "selected_tier": self.selected_tier,
             "stages": stages,
             "resolvers": [{"id": "", "label": "自动选择", "missing": ""}, *resolvers],
             "reason": plan.reason,
@@ -447,11 +626,6 @@ class ContextPipelinePage(SettingsWebPage):
         return system, messages
 
     def _project_sample(self, plan):
-        if self.stage == "ingest":
-            from app.core.infra.token_estimator import count_messages_tokens
-
-            _system, sample = self._sample_context()
-            return {"title": "入库副作用防护", "summary": "此阶段包含潜在磁盘写入，样例预览故意不调用它。", "metrics": [], "before": "", "after": "", "diff": "", "sample_tokens": count_messages_tokens(sample)}
         from app.core.context.pipeline import ContextPipeline
 
         system, messages = self._sample_context()
@@ -460,52 +634,95 @@ class ContextPipelinePage(SettingsWebPage):
         if not any(config.get(k) for k in ("声明_上下文长度", "context_limit", "上下文长度")):
             config["声明_上下文长度"] = 8192
         pipeline = ContextPipeline(self.registry)
+        preview_chain = [
+            tier for tier in plan.chain
+            if self.stage != "ingest" or bool(getattr(tier, "preview_safe", False))
+        ]
+        preview_skipped = {tier.id for tier in plan.chain if tier not in preview_chain}
         view = pipeline._build_view(copy.deepcopy(messages), config, self.stage, system_content=system, resolver=plan.resolver)
-        initial_used = view.used_tokens
-        pipeline.run(view, plan.chain)
+        input_tokens = view.used_tokens + _system_tokens(system)
+        pipeline.run(view, preview_chain)
+        output_tokens = view.used_tokens + _system_tokens(system)
         by_id = {stat.tier_id: stat for stat in view.stats}
         metrics = []
-        previous_after = initial_used
-        for tier in plan.chain:
-            stat = by_id.get(tier.id)
-            before_tokens = stat.before_tokens if stat else previous_after
-            after_tokens = stat.after_tokens if stat else previous_after
-            metrics.append({"label": getattr(tier, "label", tier.id), "before": before_tokens, "after": after_tokens, "skipped": stat is None})
-            previous_after = after_tokens
+        previous_after = input_tokens
+        checkpoints = []
         selected = None
-        if self.selected_tier in {tier.id for tier in plan.chain}:
-            index = next(i for i, tier in enumerate(plan.chain) if tier.id == self.selected_tier)
-            tier = plan.chain[index]
-            before_view = pipeline._build_view(copy.deepcopy(messages), config, self.stage, system_content=system, resolver=plan.resolver)
-            pipeline.run(before_view, plan.chain[:index])
-            before_messages = list(before_view.messages)
-            before_tokens = before_view.used_tokens
-            after_view = pipeline._build_view(copy.deepcopy(messages), config, self.stage, system_content=system, resolver=plan.resolver)
-            pipeline.run(after_view, plan.chain[:index + 1])
-            stat = next((item for item in after_view.stats if item.tier_id == tier.id), None)
-            selected = (tier, before_messages, list(after_view.messages), before_tokens, after_view.used_tokens, stat)
+        last_messages = list(messages)
+        safe_index = 0
+        for tier in plan.chain:
+            before_tokens = previous_after
+            before_messages = last_messages
+            is_preview_skipped = tier.id in preview_skipped
+            if is_preview_skipped:
+                checkpoint_stat = None
+                checkpoint_tokens = previous_after
+                after_messages = before_messages
+            else:
+                safe_index += 1
+                checkpoint_view = pipeline._build_view(copy.deepcopy(messages), config, self.stage, system_content=system, resolver=plan.resolver)
+                pipeline.run(checkpoint_view, preview_chain[:safe_index])
+                checkpoint_tokens = checkpoint_view.used_tokens + _system_tokens(system)
+                checkpoint_stat = next((item for item in checkpoint_view.stats if item.tier_id == tier.id), None)
+                after_messages = list(checkpoint_view.messages)
+                last_messages = after_messages
+            after_tokens = checkpoint_tokens
+            label = getattr(tier, "label", tier.id)
+            metrics.append({"id": tier.id, "label": label, "before": before_tokens, "after": after_tokens,
+                            "delta": after_tokens - before_tokens, "skipped": checkpoint_stat is None,
+                            "preview_skipped": is_preview_skipped})
+            checkpoints.append({"id": tier.id, "label": label, "tokens": after_tokens,
+                                "applied": checkpoint_stat is not None, "preview_skipped": is_preview_skipped})
+            if tier.id == self.selected_tier:
+                selected = (tier, before_messages, after_messages, before_tokens, checkpoint_tokens,
+                            checkpoint_stat, is_preview_skipped)
+            previous_after = after_tokens
         if not plan.chain:
-            before, after, title, summary, label = messages, messages, "当前没有启用步骤", "先选择一个可用的处理层，或切换到另一个阶段。", ""
+            before, after, title, summary, label = messages, messages, "当前没有启用步骤", "从下方把一个可用模块加入流水线。", ""
         elif selected is None:
             tier = plan.chain[0]
-            selected = (tier, list(messages), list(view.messages), view.used_tokens, view.used_tokens, None)
+            selected = (tier, list(messages), list(view.messages), input_tokens, output_tokens, None, False)
             before, after, title, summary, label = selected[1], selected[2], getattr(tier, "label", tier.id), "选择步骤卡片可查看该层实际改变的内容。", getattr(tier, "label", tier.id)
         else:
-            tier, before, after, before_tokens, after_tokens, stat = selected
+            tier, before, after, before_tokens, after_tokens, stat, is_preview_skipped = selected
             title = getattr(tier, "label", tier.id)
             label = title
-            summary = (f"本样例节省约 {max(0, before_tokens-after_tokens):,} tokens。" if stat else "此样例未触发此层，或当前门控条件要求保留上下文前缀。")
+            if is_preview_skipped:
+                summary = "该模块可能写入文件，模拟预览不会执行它。"
+            elif stat:
+                change = before_tokens - after_tokens
+                summary = f"本样例减少 {change:,} tokens。" if change >= 0 else f"本样例增加 {-change:,} tokens。"
+            else:
+                summary = "此样例未触发该模块，消息保持不变。"
         before_text = _messages_text(before)
         after_text = _messages_text(after)
         lines = list(difflib.unified_diff(before_text.splitlines(), after_text.splitlines(), fromfile="before", tofile="after", n=2))
         diff = "\n".join(lines)[:24000] or "本层的输入与输出相同。"
         try:
             from app.core.infra.token_estimator import count_messages_tokens
-            before_tokens = count_messages_tokens(before)
-            after_tokens = count_messages_tokens(after)
+            selected_before_tokens = count_messages_tokens(before) + _system_tokens(system)
+            selected_after_tokens = count_messages_tokens(after) + _system_tokens(system)
         except Exception:
-            before_tokens = after_tokens = 0
-        return {"title": title, "selected_label": label, "summary": summary, "metrics": metrics, "before": before_text[:12000], "after": after_text[:12000], "diff": diff, "sample_tokens": after_tokens or before_tokens}
+            selected_before_tokens = selected_after_tokens = 0
+        return {
+            "title": title,
+            "selected_label": label,
+            "summary": summary,
+            "metrics": metrics,
+            "before": before_text[:12000],
+            "after": after_text[:12000],
+            "diff": diff,
+            "before_items": _message_cards(system, messages),
+            "after_items": _message_cards(system, view.messages),
+            "selected_before_items": _message_cards(system, before),
+            "selected_after_items": _message_cards(system, after),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "selected_before_tokens": selected_before_tokens,
+            "selected_after_tokens": selected_after_tokens,
+            "checkpoints": checkpoints,
+            "sample_tokens": output_tokens,
+        }
 
     def _sample_tokens(self, plan):
         try:
@@ -575,6 +792,12 @@ class ContextPipelinePage(SettingsWebPage):
             value = action.split(":", 1)[1]
             key, delta_raw = value.rsplit(":", 1)
             self._move(key, int(delta_raw))
+        elif action.startswith("reorder:"):
+            requested = [item for item in action.split(":", 1)[1].split("|") if item]
+            active = [tier.id for tier in self.registry.describe(self.stage, self.draft).chain]
+            if len(requested) == len(active) and set(requested) == set(active):
+                remainder = [item for item in self.draft.order if item not in active]
+                self.draft = replace(self.draft, order=tuple(remainder + requested))
         elif action == "reset":
             self.draft = self.registry.layout
             self._draft_values = dict(self._saved_values)
@@ -640,3 +863,58 @@ def _messages_text(messages):
             body += "\n[工具调用] " + json.dumps(calls, ensure_ascii=False, default=str)
         chunks.append(f"## {role}\n{body}")
     return "\n\n".join(chunks)
+
+
+def _system_tokens(system: str) -> int:
+    from app.core.infra.token_estimator import per_message_tokens
+
+    return per_message_tokens({"role": "system", "content": system})
+
+
+def _message_cards(system: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from app.core.infra.token_estimator import per_message_tokens
+
+    items = [{
+        "id": "system",
+        "kind": "system",
+        "label": "系统提示",
+        "tokens": _system_tokens(system),
+        "text": system,
+    }]
+    for index, message in enumerate(messages):
+        role = str(message.get("role") or "assistant")
+        calls = message.get("tool_calls") or []
+        if role == "user":
+            kind, label = "user", "用户消息"
+        elif role == "tool":
+            kind, label = "tool-result", f"工具结果 · {message.get('name') or 'tool'}"
+        elif calls:
+            kind, label = "tool-call", "工具调用"
+        else:
+            kind, label = "assistant", "助手回复"
+
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        else:
+            text = ""
+        if calls:
+            call_labels = []
+            for call in calls:
+                function = call.get("function") or {}
+                name = function.get("name") or "tool"
+                arguments = function.get("arguments") or "{}"
+                call_labels.append(f"{name}({arguments})")
+            text = "\n".join(part for part in (text, *call_labels) if part)
+        if not text:
+            text = "（空消息）"
+        items.append({
+            "id": f"message-{index}",
+            "kind": kind,
+            "label": label,
+            "tokens": per_message_tokens(message),
+            "text": text,
+        })
+    return items

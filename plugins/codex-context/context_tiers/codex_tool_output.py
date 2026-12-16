@@ -54,6 +54,7 @@ class CodexToolOutputTier:
     replaces = ("tool_result_shape", "tool_prune")
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
+    preview_safe = True
     per_message = True
 
     def should_apply(self, view) -> bool:

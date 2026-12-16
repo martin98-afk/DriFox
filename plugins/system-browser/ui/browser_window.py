@@ -1,6 +1,8 @@
 """工作台浏览器。Web 外框只控制当前卡片，网页与控制通道隔离。"""
 
 import json
+import secrets
+from pathlib import Path
 from urllib.parse import quote
 
 from PyQt5 import sip
@@ -21,6 +23,7 @@ from .theme import theme_colors
 from .url_bar import is_blank_page, normalize_url
 
 _CURRENT_CARD = None
+_PASSWORD_SCRIPT = (Path(__file__).parent / "password_manager.js").read_text(encoding="utf-8")
 
 
 def _get_current_card():
@@ -48,6 +51,15 @@ class BrowserWindowCard(QWidget):
         self.manual = False
         self.reason = ""
         self.activity = []
+        self._pending_passwords = {}
+        self._active_password_prompt = None
+        self._password_poll_pending = False
+        self._password_poll_generation = 0
+        self._password_poll_timer = QTimer(self)
+        self._password_poll_timer.setInterval(100)
+        self._password_poll_timer.timeout.connect(self._poll_password_candidate)
+        if not private:
+            self._password_poll_timer.start()
         self._h264_checked = False
         self.control_epoch = 0
         self.running = 0
@@ -189,6 +201,8 @@ class BrowserWindowCard(QWidget):
             return
         url = view.url().toString()
         self._update(view, loading=False, url=url)
+        if ok and not self.private and self._origin(url):
+            view.page().runJavaScript(_PASSWORD_SCRIPT)
         if view is self._current_view():
             if not ok:
                 self._set_status("加载失败，请检查网址或刷新")
@@ -205,6 +219,169 @@ class BrowserWindowCard(QWidget):
         if ok and not self.private and not is_blank_page(url):
             data.record_history(url, view.title())
             self._query("history")
+
+    @staticmethod
+    def _origin(url):
+        from .credentials import normalize_origin
+
+        return normalize_origin(url)
+
+    def _poll_password_candidate(self):
+        if self.private or self._password_poll_pending or sip.isdeleted(self):
+            return
+        view = self._current_view()
+        if view is None or sip.isdeleted(view):
+            return
+        origin = self._origin(view.url().toString())
+        if not origin:
+            return
+        self._password_poll_pending = True
+        self._password_poll_generation += 1
+        generation = self._password_poll_generation
+
+        def reset_pending():
+            if generation == self._password_poll_generation:
+                self._password_poll_pending = False
+
+        QTimer.singleShot(1500, reset_pending)
+
+        def receive(events):
+            if generation != self._password_poll_generation:
+                return
+            self._password_poll_pending = False
+            if sip.isdeleted(self) or view is not self._current_view():
+                return
+            if self._origin(view.url().toString()) != origin or not isinstance(events, dict):
+                return
+            candidate = events.get("candidate")
+            if isinstance(candidate, dict) and candidate.get("type") == "save":
+                if self._origin(candidate.get("origin", "")) == origin:
+                    username = str(candidate.get("username") or "").strip()
+                    password = candidate.get("password")
+                    if isinstance(password, str) and password and len(password) <= 4096:
+                        self._show_password_prompt(view, origin, username, password)
+                        return
+            lookup = events.get("lookup")
+            if isinstance(lookup, dict) and lookup.get("type") == "lookup":
+                if self._origin(lookup.get("origin", "")) == origin:
+                    from .credentials import matching_passwords
+
+                    username = str(lookup.get("username") or "")[:512]
+                    rows = matching_passwords(origin, username)
+                    if rows:
+                        self._panel = "passwordFill"
+                        self._layout_views()
+                        self._shell.send("passwordMatches", [origin, rows])
+
+        view.page().runJavaScript(
+            """(() => {
+                const candidate = window.__drifoxPasswordCandidate || null;
+                const lookup = window.__drifoxPasswordLookup || null;
+                window.__drifoxPasswordCandidate = null;
+                window.__drifoxPasswordLookup = null;
+                return {candidate, lookup};
+            })()""",
+            receive,
+        )
+
+    def _show_password_prompt(self, view, origin, username, password):
+        if self._active_password_prompt is not None:
+            self._discard_password_prompt(self._active_password_prompt)
+        prompt_id = secrets.token_urlsafe(18)
+        expiry = QTimer(self)
+        expiry.setSingleShot(True)
+        expiry.timeout.connect(lambda key=prompt_id: self._expire_password_prompt(key))
+        self._pending_passwords[prompt_id] = {
+            "origin": origin,
+            "username": username[:512],
+            "password": password,
+            "view": view,
+            "expiry": expiry,
+        }
+        expiry.start(60000)
+        self._active_password_prompt = prompt_id
+        self._panel = "passwordSave"
+        self._layout_views()
+        self._shell.send("passwordPrompt", [prompt_id, origin, username[:512]])
+
+    def _discard_password_prompt(self, prompt_id):
+        candidate = self._pending_passwords.pop(prompt_id, None)
+        if candidate is not None:
+            candidate["expiry"].stop()
+            candidate["expiry"].deleteLater()
+
+    def _expire_password_prompt(self, prompt_id):
+        candidate = self._pending_passwords.pop(prompt_id, None)
+        if candidate is not None:
+            candidate["expiry"].deleteLater()
+        if self._active_password_prompt == prompt_id:
+            self._active_password_prompt = None
+            if self._panel == "passwordSave":
+                self.dismiss()
+
+    def _save_password(self, prompt_id):
+        candidate = self._pending_passwords.get(str(prompt_id))
+        if candidate is not None:
+            self._discard_password_prompt(str(prompt_id))
+        if candidate is None or candidate["view"] is not self._current_view():
+            self._set_status("保存提示已过期")
+            return
+        from .credentials import available, save_password
+
+        if not available():
+            self._set_status("系统钥匙串不可用，网页密码未保存")
+            self.dismiss()
+            return
+        if not save_password(candidate["origin"], candidate["username"], candidate["password"]):
+            self._set_status("无法将密码安全保存到系统钥匙串")
+            self.dismiss()
+            return
+        self._active_password_prompt = None
+        self.dismiss()
+        self._set_status("密码已安全保存")
+
+    def _fill_password(self, identifier):
+        from .credentials import get_password
+
+        row, password = get_password(str(identifier))
+        if row is None or not password:
+            self._set_status("无法从系统钥匙串读取该密码")
+            self.dismiss()
+            return
+        if self._origin(self.current_url()) != row["origin"]:
+            self._set_status("网站地址已变化，请重新选择已保存的密码")
+            self.dismiss()
+            return
+        username = json.dumps(row["username"])
+        secret = json.dumps(password)
+        self._current_view().page().runJavaScript(f"window.__drifoxFillCredentials?.({username},{secret})")
+        self.dismiss()
+        self._set_status("已填入登录信息")
+
+    def _refresh_passwords(self):
+        from .credentials import available, list_passwords
+
+        rows = list_passwords()
+        self._shell.send("passwords", [rows, available()])
+
+    def _copy_password(self, identifier):
+        from .credentials import get_password
+
+        _row, password = get_password(str(identifier))
+        if not password:
+            self._set_status("无法从系统钥匙串读取该密码")
+            return
+        QApplication.clipboard().setText(password)
+        self._set_status("密码已复制到剪贴板")
+
+    def _remove_password(self, identifier):
+        from .credentials import remove_password
+
+        if remove_password(str(identifier)):
+            self._set_status("已删除保存的密码")
+        else:
+            self._set_status("无法删除该密码")
+        self._refresh_passwords()
 
     def _video_support(self, supported):
         if supported is None or sip.isdeleted(self):
@@ -304,13 +481,24 @@ class BrowserWindowCard(QWidget):
         self._shell.send("toast", text)
 
     def dismiss(self):
+        for prompt_id in tuple(self._pending_passwords):
+            self._discard_password_prompt(prompt_id)
+        self._active_password_prompt = None
         if self._panel:
             self._panel = ""
             self._shell.send("panel", "")
             self._layout_views()
 
     def open_panel(self, name):
-        if self.private and name in {"history", "downloads", "bookmarks", "settings", "agent"}:
+        if self.private and name in {
+            "history",
+            "downloads",
+            "bookmarks",
+            "settings",
+            "agent",
+            "passwords",
+            "passwordFill",
+        }:
             return
         self._panel = name
         self._layout_views()
@@ -320,6 +508,8 @@ class BrowserWindowCard(QWidget):
             self._query(name)
         elif name == "settings":
             self._shell.send("settings", get_config().get_all())
+        elif name == "passwords":
+            self._refresh_passwords()
 
     def _link_menu(self, view, href, x, y):
         if view is self._current_view():
@@ -485,6 +675,21 @@ class BrowserWindowCard(QWidget):
             self._find(value)
         elif action == "share":
             self._share(value)
+        elif action == "savePassword":
+            self._save_password(value)
+        elif action == "dismissPassword":
+            prompt_id = str(value)
+            self._discard_password_prompt(prompt_id)
+            if self._active_password_prompt == prompt_id:
+                self._active_password_prompt = None
+                self.dismiss()
+                self._set_status("未保存网页密码")
+        elif action == "fillPassword":
+            self._fill_password(value)
+        elif action == "passwordRemove":
+            self._remove_password(value)
+        elif action == "passwordCopy":
+            self._copy_password(value)
         elif action == "zoom":
             self.zoom(value)
         elif action == "clearSite":
@@ -574,6 +779,7 @@ class BrowserWindowCard(QWidget):
                 handler()
 
     def _close_card(self):
+        self.dismiss()
         if self.private:
             self.close()
         else:
@@ -589,6 +795,10 @@ class BrowserWindowCard(QWidget):
             close_all_incognito_windows()
         self._loader.cleanup()
         self._timer.stop()
+        self._password_poll_timer.stop()
+        self._password_poll_generation += 1
+        self._password_poll_pending = False
+        self._pending_passwords.clear()
         self.busy.stop()
         self._inspector.detach()
         theme_manager.unregister_refresh_target(self)
@@ -608,6 +818,11 @@ class BrowserWindowCard(QWidget):
     def handle_browser_devtools(args):
         if card := reveal_browser():
             card.open_devtools()
+
+    @staticmethod
+    def handle_browser_passwords(args):
+        if card := reveal_browser():
+            card.open_panel("passwords")
 
     @staticmethod
     def handle_browser_incognito(args):

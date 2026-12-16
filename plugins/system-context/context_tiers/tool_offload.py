@@ -45,6 +45,7 @@ class ToolOffloadTier:
     description = "超长工具结果全文写入磁盘，上下文内留预览块+路径，模型可按需读回；对 prompt cache 友好"
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
+    preview_safe = False
 
     def should_apply(self, view) -> bool:
         single = cfg_int("single_result_threshold", 50_000)

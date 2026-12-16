@@ -15,6 +15,7 @@
   走 QThread worker，避免阻塞 UI
 """
 
+from contextlib import closing
 from functools import partial
 
 import sqlite3
@@ -62,6 +63,13 @@ CREATE TABLE IF NOT EXISTS downloads (
 );
 CREATE INDEX IF NOT EXISTS idx_history_visited ON history(visited_at DESC);
 CREATE INDEX IF NOT EXISTS idx_downloads_created ON downloads(created_at DESC);
+CREATE TABLE IF NOT EXISTS saved_passwords (
+    id          TEXT PRIMARY KEY,
+    origin      TEXT NOT NULL,
+    username    TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_saved_passwords_origin ON saved_passwords(origin);
 """
 
 
@@ -89,6 +97,75 @@ def _get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(str(_db_path()), timeout=5)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+
+def save_password_index(identifier: str, origin: str, username: str) -> bool:
+    """只保存密码管理器的公开索引；密码本身单独进入系统钥匙串。"""
+    _ensure_db()
+    try:
+        with closing(_get_conn()) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO saved_passwords(id, origin, username) VALUES(?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, username=excluded.username, "
+                    "updated_at=datetime('now', 'localtime')",
+                    (identifier, origin, username),
+                )
+        return True
+    except Exception as e:
+        logger.error(f"[browser] 保存密码索引失败: {e}")
+        return False
+
+
+def query_saved_passwords(origin: str | None = None, limit: int = 500) -> List[dict]:
+    """列出已保存的站点与用户名，不读取或返回密码。"""
+    _ensure_db()
+    try:
+        with closing(_get_conn()) as conn:
+            if origin:
+                rows = conn.execute(
+                    "SELECT id, origin, username, updated_at FROM saved_passwords "
+                    "WHERE origin=? ORDER BY updated_at DESC LIMIT ?",
+                    (origin, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, origin, username, updated_at FROM saved_passwords "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(row) for row in rows]
+    except Exception as e:
+        logger.error(f"[browser] 读取密码索引失败: {e}")
+        return []
+
+
+def get_saved_password_index(identifier: str) -> dict | None:
+    """按不透明 ID 读取一条不含密码的索引记录。"""
+    _ensure_db()
+    try:
+        with closing(_get_conn()) as conn:
+            row = conn.execute(
+                "SELECT id, origin, username, updated_at FROM saved_passwords WHERE id=?",
+                (identifier,),
+            ).fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        logger.error(f"[browser] 读取密码索引失败: {e}")
+        return None
+
+
+def remove_saved_password_index(identifier: str) -> bool:
+    _ensure_db()
+    try:
+        with closing(_get_conn()) as conn:
+            with conn:
+                conn.execute("DELETE FROM saved_passwords WHERE id=?", (identifier,))
+        return True
+    except Exception as e:
+        logger.error(f"[browser] 删除密码索引失败: {e}")
+        return False
 
 
 # ══════════════════════════════════════════════════════════

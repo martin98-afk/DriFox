@@ -268,3 +268,155 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
         assert card.manual and not call("snapshot").success
         card.resume()
         assert call("snapshot").success
+
+
+def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
+    """登录表单提交后应出现保存提示，密码不得进入开发工具输出。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    html = b"""<!doctype html><meta charset=utf-8>
+    <form id=login><input id=username autocomplete=username>
+    <input id=password type=password><button id=submit>Sign in</button></form>
+    <script>document.querySelector('form').addEventListener('submit', event => event.preventDefault())</script>"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    card, _shell = browser
+    try:
+        card._navigate_to_url(f"http://127.0.0.1:{server.server_port}/login")
+        qtbot.waitUntil(lambda: not card._views[card.current_index()]["loading"])
+        view = card._current_view()
+        qtbot.waitUntil(lambda: "login" in view.url().toString())
+        assert _run_js_sync(view, "typeof window.__drifoxFillCredentials") == "function"
+        visible_fields = _run_js_sync(
+            view,
+            """(() => {
+          const p = document.getElementById('password');
+          return [p.type, p.disabled, p.getClientRects().length, p.form?.id,
+                  document.getElementById('submit').type];
+        })()""",
+        )
+        assert visible_fields == ["password", False, 1, "login", "submit"]
+        _run_js_sync(
+            view,
+            "document.getElementById('username').value='alice';"
+            "document.getElementById('password').value='secret';"
+            "document.getElementById('submit').click()",
+        )
+        qtbot.waitUntil(lambda: card._panel == "passwordSave", timeout=5000)
+        qtbot.waitUntil(
+            lambda: "保存网页密码" in _run_js_sync(card._shell, "document.getElementById('panel').innerText")
+        )
+        assert len(card._pending_passwords) == 1
+        prompt_id = next(iter(card._pending_passwords))
+        pending = card._pending_passwords[prompt_id]
+        assert pending["username"] == "alice" and pending["password"] == "secret"
+
+        from ui_plugin_system_browser import credentials, data
+
+        class FakeKeyring:
+            def __init__(self):
+                self.values = {}
+
+            def get_password(self, service, account):
+                return self.values.get((service, account))
+
+            def set_password(self, service, account, secret):
+                self.values[(service, account)] = secret
+
+            def delete_password(self, service, account):
+                self.values.pop((service, account), None)
+
+        keyring = FakeKeyring()
+        monkeypatch.setattr(credentials, "_keyring", lambda: keyring)
+        card._save_password(prompt_id)
+        rows = data.query_saved_passwords(card._origin(view.url().toString()))
+        assert len(rows) == 1 and rows[0]["username"] == "alice"
+        assert b"secret" not in (data.data_dir() / "browser.db").read_bytes()
+        card._fill_password(rows[0]["id"])
+        filled = _run_js_sync(
+            view, "[document.getElementById('username').value,document.getElementById('password').value]"
+        )
+        assert filled == ["alice", "secret"]
+        card.open_panel("passwords")
+        qtbot.waitUntil(lambda: "alice" in _run_js_sync(card._shell, "document.getElementById('panel').innerText"))
+        card._remove_password(rows[0]["id"])
+        assert data.query_saved_passwords() == []
+        assert keyring.values == {}
+        monkeypatch.setattr(credentials, "_keyring", lambda: None)
+        card.open_panel("passwords")
+        qtbot.waitUntil(
+            lambda: "系统钥匙串不可用" in _run_js_sync(card._shell, "document.getElementById('panel').innerText")
+        )
+        card.dismiss()
+        assert not card._pending_passwords
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_devtools_shows_remote_dom_console_and_network(browser, qtbot):
+    """开发工具在远程页显示 DOM、控制台和请求数据。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    html = b"""<!doctype html><meta charset=utf-8><title>Inspector demo</title>
+    <main id=inspect-me>DOM probe content</main>"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"asset" if self.path == "/asset" else html
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain" if self.path == "/asset" else "text/html")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    card, shell = browser
+    try:
+        card._navigate_to_url(f"http://127.0.0.1:{server.server_port}/")
+        qtbot.waitUntil(lambda: not card._views[card.current_index()]["loading"])
+        view = card._current_view()
+        card.open_devtools()
+        qtbot.waitUntil(
+            lambda: "DOM probe content" in _run_js_sync(card._shell, "document.getElementById('source').textContent"),
+            timeout=5000,
+        )
+        _run_js_sync(view, "console.warn('devtools-probe')")
+        qtbot.waitUntil(
+            lambda: "devtools-probe" in _run_js_sync(card._shell, "document.getElementById('console').textContent"),
+            timeout=5000,
+        )
+        _run_js_sync(view, "fetch('/asset').then(() => true)")
+        qtbot.waitUntil(
+            lambda: "/asset" in _run_js_sync(card._shell, "document.getElementById('network').textContent"),
+            timeout=5000,
+        )
+        card.open_devtools()
+        qtbot.waitUntil(lambda: not card._tools)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

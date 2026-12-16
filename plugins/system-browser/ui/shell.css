@@ -94,6 +94,10 @@ hr { border:0; border-top:1px solid var(--border); margin:6px }
 #toolTabs button:nth-child(5) { margin-left:auto }
 #tools pre,#sites { margin:0; padding:10px; height:calc(100% - 38px); overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.55 Menlo,Consolas,monospace }
 #sites .line { justify-content:space-between }
+#tools pre:empty::before { content:"暂无数据"; color:var(--muted) }
+#panel>p { margin:8px 2px; line-height:1.55 }
+#panel .item { flex-direction:column; align-items:flex-start; gap:2px; }
+#panel .item small { max-width:100%; }
 @media(max-width:520px) {
   #share span { display:none } #share { padding:0 6px }
   .nav { gap:0; padding-left:4px; padding-right:4px } #omnibox { margin:0 2px }

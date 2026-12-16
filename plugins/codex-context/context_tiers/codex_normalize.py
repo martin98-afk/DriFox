@@ -88,6 +88,7 @@ class CodexNormalizeTier:
     order = 32
     stages = frozenset({STAGE_SEND, STAGE_UI})
     cache_impact = CACHE_PRESERVE
+    preview_safe = True
     per_message = True
 
     def should_apply(self, view) -> bool:
