@@ -876,7 +876,7 @@ class MessageCard(SimpleCardWidget):
         # 刷新身份行名称颜色（跟随新主题）
         if getattr(self, "_identity_header", None) is not None:
             try:
-                self._identity_header.apply_text_color(self._theme["muted"])
+                self._identity_header.apply_text_color(Colors.TEXT_PRIMARY, self._theme["muted"])
             except RuntimeError:
                 self._identity_header = None
         if isinstance(self.viewer, _EmptyWelcomeViewer):
@@ -2157,8 +2157,8 @@ class MessageCard(SimpleCardWidget):
                 align_right=align_right,
                 parent=parent,
                 timestamp=self.timestamp or "",
+                time_color=self._theme["muted"],
             )
-            header.apply_text_color(self._theme["muted"])
             self._identity_header = header
             return header
         except Exception:
@@ -2302,7 +2302,7 @@ class MessageCard(SimpleCardWidget):
         # 不一致时，多出的空间全落在气泡上 → 气泡与下方按钮栏脱节、
         # 图片条看起来"漏出"气泡（2026-09-16 用户反馈的三连问题）。
         # Maximum = 取 sizeHint 上限，不额外膨胀。
-        # 自绘气泡（圆角 + 右上引脚指向头像）：背景由 paintEvent 画，不走样式表，
+        # 自绘气泡（右上角靠近头像，圆角较小）：背景由 paintEvent 画，不走样式表，
         # 避免样式表 QWidget 选择器污染后代控件（viewer/正文视图）
         self._user_bubble = MessageBubble("right", self)
         self._user_bubble.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Maximum)
@@ -2546,10 +2546,10 @@ class MessageCard(SimpleCardWidget):
         main = QVBoxLayout(self)
         # 上下 2（2026-09-23 收敛消息间距：原 4 配合卡片间 spacing 8 视觉空隙过大）
         main.setContentsMargins(4, 2, 4, 2)
-        main.setSpacing(4 if self.role != "user" else 0)  # user：正文与时间行零间隙
+        main.setSpacing(4)  # 两侧身份行与气泡保持相同间距
 
         if self.role == "user":
-            # 用户消息：ChatGPT 式简洁气泡（无头像/标题/分隔线），
+            # 用户消息：身份行与气泡均靠右，
             # 右对齐由 chat_layout 的 AlignRight 控制，宽度自适应见 PlainTextViewer
             self._setup_user_bubble(main)
         else:
@@ -2733,7 +2733,7 @@ class MessageCard(SimpleCardWidget):
         if getattr(self, "_applied_card_style_key", None) == _style_key:
             return
         self._applied_card_style_key = _style_key
-        # user 简洁气泡：底色/圆角/引脚由 MessageBubble 自绘（错误态仍显示红色边框）
+        # user 简洁气泡：底色/圆角由 MessageBubble 自绘（错误态仍显示红色边框）
         # 背景只画在气泡容器上：身份行与底部操作行在容器外，不受气泡底色影响
         if self.role == "user" and not self.error:
             self.setStyleSheet(
@@ -2762,7 +2762,7 @@ class MessageCard(SimpleCardWidget):
             bubble = getattr(self, "_assistant_bubble", None)
             if bubble is not None:
                 bubble.set_bubble_color(bg or self._base_bg)
-                bubble.set_border_color(border or Colors.BORDER)
+                bubble.set_border_color(Colors.BORDER if border in (None, "none") else border)
             return
         self.setStyleSheet(
             f"""

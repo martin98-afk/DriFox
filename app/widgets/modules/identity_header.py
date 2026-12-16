@@ -8,7 +8,7 @@
     1. 本地图片路径 → 圆裁绘制
     2. 内置图标引用 ``builtin:drifox`` → DriFox 品牌图标
     3. 空 → 用显示名派生稳定色 + 首字母
-- ``IdentityHeader`` 头像 + 名称的单行布局，支持左右对齐（助手在左 / 用户在右）
+- ``IdentityHeader`` 头像 + 名称与时间的双行布局，支持左右对齐（助手在左 / 用户在右）
 - ``resolve_avatar_pixmap(identity, size)`` 头像 pixmap 缓存（按 avatar 引用去重，
   同一头像 N 条消息只加载一次）
 
@@ -44,16 +44,11 @@ try:
 except Exception:  # noqa: BLE001
     pass
 
-# 头像尺寸（与两行文本块等高，兼顾紧凑与辨识度）
-# 2026-09-17：32 → 40。源图为 250px 上下，40px 仍在高质量降采样的安全区
-# （6:1 以内），既提升辨识度又不引入新的插值损失。
-AVATAR_SIZE = 40
-
-# 名称字号（基础值，实际经 scale_font_size 叠加用户字号档位）
-NAME_FONT_SIZE = 15
-
-# 时间字号（小于名称、字色更浅，弱化处理）
-TIME_FONT_SIZE = 9
+# 默认字号下，头像与名称、时间两行齐高。字号放大时按实际字高扩展身份行。
+AVATAR_SIZE = 36
+NAME_FONT_SIZE = 13
+TIME_FONT_SIZE = 10
+TEXT_SPACING = 1
 
 # 无头像时的候选主色（按显示名 hash 稳定选取）
 _PALETTE = (
@@ -94,7 +89,7 @@ def _qcolor(spec: str, fallback: QColor) -> QColor:
                 red, green, blue = (int(float(parts[i])) for i in range(3))
                 alpha = int(float(parts[3])) if len(parts) > 3 else 255
                 return QColor(red, green, blue, alpha)
-            except (ValueError, IndexError):
+            except ValueError, IndexError:
                 pass
     return fallback
 
@@ -317,7 +312,7 @@ class IdentityAvatar(QWidget):
 
 
 class IdentityHeader(QWidget):
-    """身份行：头像 + 显示名（单行）
+    """身份行：头像 + 显示名与时间
 
     助手消息左对齐（头像在左、名称在右）；用户消息右对齐（名称在左、头像在右）。
     """
@@ -328,6 +323,7 @@ class IdentityHeader(QWidget):
         align_right: bool = False,
         parent: Optional[QWidget] = None,
         timestamp: str = "",
+        time_color: str = "",
     ):
         super().__init__(parent)
         self._align_right = align_right
@@ -335,8 +331,8 @@ class IdentityHeader(QWidget):
 
         # 名称在上、时间在下（同列两行）；头像在侧，垂直居中于两行整体。
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 0, 2, 0)
-        layout.setSpacing(7)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(9)
 
         self._avatar = IdentityAvatar(identity, AVATAR_SIZE, self)
 
@@ -344,20 +340,13 @@ class IdentityHeader(QWidget):
         text_col.setStyleSheet("background: transparent;")
         col = QVBoxLayout(text_col)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(1)
+        col.setSpacing(TEXT_SPACING)
 
         self._name_label = QLabel(identity.name or "", text_col)
-        self._apply_name_style()
-
         self._time_label = QLabel(text_col)
-        self.set_timestamp(timestamp)
-        self._apply_time_style()
-        # ⚠️ QLabel 默认 sizeHint 高度含内边距（实测 30px），两行就是 60px，
-        # 远超身份行的固定高 → 第二行（时间）被推到可视区外，表现为「时间不显示」。
-        # 显式压缩为字高，让两行真能装进固定高度（2026-09-16 用户反馈根因）。
-        self._name_label.setFixedHeight(self._name_label.fontMetrics().height())
-        self._time_label.setFixedHeight(self._time_label.fontMetrics().height())
-
+        alignment = (Qt.AlignRight if align_right else Qt.AlignLeft) | Qt.AlignVCenter
+        self._name_label.setAlignment(alignment)
+        self._time_label.setAlignment(alignment)
         col.addWidget(self._name_label)
         col.addWidget(self._time_label)
 
@@ -369,15 +358,8 @@ class IdentityHeader(QWidget):
             layout.addWidget(self._avatar)
             layout.addWidget(text_col)
             layout.addStretch(1)
-        # 高度 = max(头像, 两行文本) + 余量。此前写死 AVATAR_SIZE+2，两行文本装不下
-        # （名称 30 + 时间 30 > 42）→ 时间标签被裁掉看不见（2026-09-16 用户反馈
-        # 「时间只显示一瞬间就消失」的真因：布局压缩后文本落到可视区外）。
-        # ⚠️ 余量不可省：字号档位放大后两行需求可能恰好等于算出的高度，任何
-        # 亚像素误差都会让第二行（时间）被裁，留 2px 兜底。
-        text_h = self._name_label.sizeHint().height() + (
-            self._time_label.sizeHint().height() + col.spacing() if timestamp else 0
-        )
-        self.setFixedHeight(max(AVATAR_SIZE + 2, text_h) + 2)
+        self.apply_text_color(Colors.TEXT_PRIMARY, time_color)
+        self.set_timestamp(timestamp)
 
     def set_identity(self, identity: MessageIdentity) -> None:
         """更新身份（助手切换 / 主题刷新时调用）"""
@@ -390,77 +372,36 @@ class IdentityHeader(QWidget):
         today = date.today()
         for prefix in (today.strftime("%Y-%m-%d "), today.strftime("%m-%d ")):
             if display.startswith(prefix):
-                display = display[len(prefix):][:5]
+                display = display[len(prefix) :][:5]
                 break
         self._time_label.setText(display)
         self._time_label.setToolTip(timestamp or "")
         self._time_label.setVisible(bool(timestamp))
+        self._sync_height()
 
-    def apply_text_color(self, color: str) -> None:
-        """按卡片主题色刷新名称与时间颜色（refresh_theme 调用）"""
-        self._apply_name_style(color)
-        self._apply_time_style(color)
+    def _sync_height(self) -> None:
+        # 字号切换后外层布局的 sizeHint 可能仍是旧值，直接用两行实际字高。
+        height = self._name_label.height()
+        if not self._time_label.isHidden():
+            height += self._time_label.height() + TEXT_SPACING
+        self.setFixedHeight(max(AVATAR_SIZE, height) + 2)
 
-    def _apply_name_style(self, color: str = "") -> None:
-        """名称样式统一出口：字族/字号走 setFont，QSS 只管颜色。
+    def apply_text_color(self, color: str, time_color: str = "") -> None:
+        """刷新主题与字号，名称用前景色，时间使用角色的次级色。"""
+        # 中文字族通过 setFont 指定，QSS 只负责颜色，避免覆盖字体或叠加透明效果。
+        for label, size, bold, text_color in (
+            (self._name_label, max(11, scale_font_size(NAME_FONT_SIZE)), True, color),
+            (self._time_label, max(10, scale_font_size(TIME_FONT_SIZE)), False, time_color or Colors.TEXT_SECONDARY),
+        ):
+            font = get_unified_font()
+            font.setPixelSize(size)
+            font.setBold(bold)
+            label.setFont(font)
+            label.setStyleSheet(f"color: {text_color}; background: transparent;")
+            # QLabel 的默认高度含额外内边距。按字高固定，避免时间被挤出身份行。
+            label.setFixedHeight(label.fontMetrics().height())
 
-        ⚠ 两个踩过的坑：
-        1. 字号曾经走 QSS 拼接：`font_size_css()` 返回的已是完整声明
-           （`font-size: 20px;`），再生拼一层 `font-size:` → `font-size: font-size: 20px;;`，
-           非法 CSS 被 Qt 静默丢弃、字号停在默认值。
-        2. QSS 的 `font-family` 在 Qt 里解析不到中文字体名（实测 `'楷体'`、
-           `楷体`、`KaiTi` 全部落到宋体，而 `QFont("楷体")` 能正确匹配）。
-           故字族必须走 `setFont()`，QSS 只负责颜色。
-        """
-        font = get_unified_font()
-        font.setPixelSize(scale_font_size(NAME_FONT_SIZE))
-        font.setBold(True)
-        self._name_label.setFont(font)
-        color_part = f"color: {color};" if color else ""
-        self._name_label.setStyleSheet(f"{color_part} background: transparent;")
-
-    def _apply_time_style(self, color: str = "") -> None:
-        """时间样式：小字号 + 更浅的字色（弱化，突出名称）。
-
-        ⚠️ 弱化只用水色（QSS 的 rgba/浅色），**不用 QGraphicsOpacityEffect**：
-        卡片自身有 fade_in 的 QGraphicsOpacityEffect（见 fade_in_widget），
-        Qt 在父级已有 effect 时对子级 effect 的合成不可靠 —— 表现为时间标签
-        「先显示一瞬间、随后消失」（2026-09-16 用户反馈的真因）。
-        同样走 setFont 设字族（QSS 解析不到中文字体名）。
-        """
-        font = get_unified_font()
-        font.setPixelSize(max(10, scale_font_size(TIME_FONT_SIZE)))
-        font.setBold(False)
-        self._time_label.setFont(font)
-        if color:
-            # 在同色系里调低不透明度：解析 #rrggbb / rgb() 后附加 alpha
-            light = self._with_alpha(color, 0.88)
-            self._time_label.setStyleSheet(f"color: {light}; background: transparent;")
-        else:
-            self._time_label.setStyleSheet("background: transparent;")
-
-    @staticmethod
-    def _with_alpha(color: str, alpha: float) -> str:
-        """把 #rrggbb / rgb() / rgba() 转成带目标 alpha 的 rgba() 串。
-
-        QColor 不认 CSS 的 rgba 写法（会退化成黑），故手工拼接供 QSS 使用。
-        """
-        s = str(color or "").strip()
-        try:
-            if s.startswith("#"):
-                hex_part = s[1:]
-                if len(hex_part) == 3:
-                    hex_part = "".join(c * 2 for c in hex_part)
-                r, g, b = (int(hex_part[i : i + 2], 16) for i in (0, 2, 4))
-            elif s.lower().startswith(("rgba(", "rgb(")):
-                inner = s[s.index("(") + 1 : s.rindex(")")]
-                parts = [p.strip() for p in inner.split(",")]
-                r, g, b = (int(float(parts[i])) for i in range(3))
-            else:
-                return s  # 具名颜色（如 red）原样返回
-            return f"rgba({r}, {g}, {b}, {alpha:.2f})"
-        except Exception:
-            return s
+        self._sync_height()
 
 
 __all__ = [

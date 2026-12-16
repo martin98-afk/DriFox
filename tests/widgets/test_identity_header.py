@@ -246,7 +246,7 @@ def test_name_label_font_and_size(qapp):
     label = header._name_label
 
     # 字号：跟随全局字号档位缩放
-    assert label.font().pixelSize() == ih.scale_font_size(ih.NAME_FONT_SIZE)
+    assert label.font().pixelSize() == max(11, ih.scale_font_size(ih.NAME_FONT_SIZE))
     assert label.font().bold()
 
     # 身份行属于界面，对话正文的字体配置不影响名称。
@@ -268,4 +268,30 @@ def test_name_label_font_and_size(qapp):
     css2 = label.styleSheet()
     assert "color: #8FA4C2" in css2
     assert "font-size" not in css2
-    assert label.font().pixelSize() == ih.scale_font_size(ih.NAME_FONT_SIZE)
+    assert label.font().pixelSize() == max(11, ih.scale_font_size(ih.NAME_FONT_SIZE))
+
+
+@pytest.mark.parametrize(("right", "side"), [(True, Qt.AlignRight), (False, Qt.AlignLeft)])
+def test_name_and_time_align_towards_avatar(qapp, right, side):
+    header = ih.IdentityHeader(MessageIdentity(name="我"), align_right=right, timestamp="09-16 23:05")
+    assert header._name_label.alignment() & side
+    assert header._time_label.alignment() & side
+
+
+def test_timestamp_fits_after_font_change(qapp, monkeypatch):
+    """已显示的身份行切换字号后，两行文字仍完整可见。"""
+    monkeypatch.setattr(ih, "scale_font_size", lambda size: size)
+    header = ih.IdentityHeader(MessageIdentity(name="测试"), timestamp="09-16 23:05")
+    header.resize(300, header.height())
+    header.show()
+    qapp.processEvents()
+    initial_height = header.height()
+    monkeypatch.setattr(ih, "scale_font_size", lambda size: size + 10)
+    header.apply_text_color("#ffffff", "#aabbcc")
+    qapp.processEvents()
+    time = header._time_label
+    assert "#aabbcc" in time.styleSheet()
+    assert time.mapTo(header, time.rect().bottomRight()).y() < header.height()
+    header.set_timestamp("")
+    assert header.height() <= initial_height
+    header.close()
