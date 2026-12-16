@@ -74,6 +74,28 @@ def test_local_and_remote_navigation_are_separate(qapp, tmp_path):
         local.setUrl(QUrl("https://example.org/"))
 
 
+def test_full_frames_reuse_rgba_storage_without_channel_conversion(qtbot):
+    view = ServoView()
+    qtbot.addWidget(view)
+    view._present_frame(bytearray([255, 0, 0, 255, 0, 255, 0, 255]), 2, 1, generation=7)
+
+    image = view._image
+    bits = image.bits()
+    bits.setsize(8)
+    address = int(bits)
+    assert image.format() == QImage.Format_RGBA8888_Premultiplied
+    assert image.pixelColor(0, 0).name() == "#ff0000"
+    assert image.pixelColor(1, 0).name() == "#00ff00"
+
+    view._present_frame(bytearray([0, 0, 255, 255, 255, 255, 255, 255]), 2, 1, generation=7)
+
+    bits = view._image.bits()
+    bits.setsize(8)
+    assert int(bits) == address
+    assert view._image.pixelColor(0, 0).name() == "#0000ff"
+    assert view._image.pixelColor(1, 0).name() == "#ffffff"
+
+
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_hover_uses_the_page_cursor(qtbot, qapp):
     view = ServoView()

@@ -907,15 +907,21 @@ class ServoView(QWidget):
         if first == end:
             self._send("presented")
             return
-        image = QImage(memoryview(pixels)[first * stride:end * stride], width, end - first, stride,
-                       QImage.Format_RGBA8888_Premultiplied)
         if first == 0 and end == height:
-            # 共享映射会在 presented 回执后立即被宿主覆写。复制进 Qt 自有图像时
-            # 保持 Servo 的 RGBA 格式，避免再做一次整帧通道重排。
-            self._image = image.copy()
+            image_format = QImage.Format_RGBA8888_Premultiplied
+            if (self._image.isNull() or self._image.width() != width or self._image.height() != height
+                    or self._image.format() != image_format):
+                self._image = QImage(width, height, image_format)
+            # Servo 的共享映射会在 presented 回执后立即复用。复制进 Qt 自有图像，
+            # 但复用目标缓冲区，避免逐帧分配整幅图像和像素格式转换。
+            image_bits = self._image.bits()
+            image_bits.setsize(stride * height)
+            image_bits[:] = memoryview(pixels)[: stride * height]
             self._image.setDevicePixelRatio(ratio)
             self.update()
         else:
+            image = QImage(memoryview(pixels)[first * stride:end * stride], width, end - first, stride,
+                           QImage.Format_RGBA8888_Premultiplied)
             painter = QPainter(self._image)
             painter.scale(1 / ratio, 1 / ratio)
             painter.setCompositionMode(QPainter.CompositionMode_Source)
