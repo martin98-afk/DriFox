@@ -138,6 +138,7 @@ def _load_tier():
     spec.loader.exec_module(mod)
     return mod
 
+
 def test_tier_should_apply_on_total_budget():
     """多条小结果合计 > 200K：靠 acc > total 触发（process 第二轮补落盘入口）"""
     mod = _load_tier()

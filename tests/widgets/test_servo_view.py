@@ -28,8 +28,10 @@ def test_touchpad_contacts_do_not_reach_servo_or_cancel_a_touchscreen(qtbot, mon
 
     class Contacts(QTouchEvent):
         def touchPoints(self):
-            return [SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
-                    for i in (1, 2)]
+            return [
+                SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
+                for i in (1, 2)
+            ]
 
     view.event(Contacts(QEvent.TouchBegin, screen))
     view.event(Contacts(QEvent.TouchBegin, pad))
@@ -105,8 +107,13 @@ def test_hover_uses_the_page_cursor(qtbot, qapp):
         view.setHtml("""<style>body{margin:0;display:flex}a,div{display:block;width:60px;height:50px}</style>
             <a href="#test">link</a><div style="cursor:text"></div><div style="cursor:grab"></div>
             <div style="cursor:default"></div>""")
-    for x, shape in [(15, Qt.PointingHandCursor), (85, Qt.IBeamCursor), (145, Qt.OpenHandCursor),
-                     (205, Qt.ArrowCursor), (15, Qt.PointingHandCursor)]:
+    for x, shape in [
+        (15, Qt.PointingHandCursor),
+        (85, Qt.IBeamCursor),
+        (145, Qt.OpenHandCursor),
+        (205, Qt.ArrowCursor),
+        (15, Qt.PointingHandCursor),
+    ]:
         qapp.sendEvent(view, QMouseEvent(QEvent.MouseMove, QPointF(x, 20), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
         qtbot.waitUntil(lambda: view.cursor().shape() == shape, timeout=3000)
 
@@ -124,8 +131,10 @@ def test_local_page_loads_relative_assets(qtbot, tmp_path, from_file):
     assert image.save(str(directory / "色块.png"))
     write_text_keep_eol(directory / "主题.css", "#target{color:rgb(1,2,3)}")
     write_text_keep_eol(directory / "组件.js", "window.scriptLoaded = true")
-    html = ('<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="主题.css">'
-            '<script src="组件.js"></script><img id="target" src="色块.png">')
+    html = (
+        '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="主题.css">'
+        '<script src="组件.js"></script><img id="target" src="色块.png">'
+    )
     page = directory / "预览.html"
     write_text_keep_eol(page, html)
     view = WebView()
@@ -137,7 +146,9 @@ def test_local_page_loads_relative_assets(qtbot, tmp_path, from_file):
             view.setHtml(html, QUrl.fromLocalFile(str(directory) + os.sep))
     assert loaded.args == [True]
     result = []
-    view.page().runJavaScript("[window.scriptLoaded, target.naturalWidth, getComputedStyle(target).color]", result.append)
+    view.page().runJavaScript(
+        "[window.scriptLoaded, target.naturalWidth, getComputedStyle(target).color]", result.append
+    )
     qtbot.waitUntil(lambda: bool(result))
     assert result == [[True, 17, "rgb(1, 2, 3)"]]
 
@@ -210,7 +221,9 @@ def test_application_teardown_reaps_live_host(tmp_path):
     result = subprocess.run(
         [sys.executable, "-c", script],
         env={**os.environ, "DRIFOX_DATA_DIR": str(tmp_path)},
-        capture_output=True, text=True, timeout=15,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 0, result.stderr
     assert "Destroyed while process" not in result.stderr
@@ -251,8 +264,10 @@ def test_remote_redirect_does_not_forward_console_to_host(qtbot):
             self.send_response(200)
             self.send_header("Content-Type", "text/html;charset=utf-8")
             self.end_headers()
-            self.wfile.write(b"<!doctype html><title>remote page</title><body style='height:1800px'>"
-                             b"<script>console.log('host-action')</script></body>")
+            self.wfile.write(
+                b"<!doctype html><title>remote page</title><body style='height:1800px'>"
+                b"<script>console.log('host-action')</script></body>"
+            )
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever)
@@ -271,9 +286,13 @@ def test_remote_redirect_does_not_forward_console_to_host(qtbot):
         view.runJavaScript("[location.pathname, document.title]", result.append)
         qtbot.waitUntil(lambda: bool(result), timeout=5000)
         assert result == [["/document", "remote page"]]
+
         def has_thumb():
             ratio = view.devicePixelRatioF()
-            return not view._image.isNull() and view._image.pixelColor(round(314*ratio), round(10*ratio)).name() == "#777f8b"
+            return (
+                not view._image.isNull()
+                and view._image.pixelColor(round(314 * ratio), round(10 * ratio)).name() == "#777f8b"
+            )
 
         qtbot.waitUntil(has_thumb)
         view.runJavaScript("window.scrollTo(0, 1200)")
@@ -340,6 +359,7 @@ def test_chinese_fallback_renders_distinct_glyphs(qtbot, monkeypatch, graphics):
 
     qtbot.waitUntil(all_glyphs_are_distinct, timeout=5000)
 
+
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 @pytest.mark.parametrize("nested", [False, True])
 def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
@@ -349,8 +369,10 @@ def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
     view.show()
     style = "width:200px;height:120px;overflow:auto" if nested else ""
     with qtbot.waitSignal(view.loadFinished, timeout=15000):
-        view.setHtml(f'<!doctype html><body style="margin:0;background:white"><section style="{style}">'
-                     '<div style="height:1200px;width:700px;background:#fff"></div></section></body>')
+        view.setHtml(
+            f'<!doctype html><body style="margin:0;background:white"><section style="{style}">'
+            '<div style="height:1200px;width:700px;background:#fff"></div></section></body>'
+        )
     x, y = (194, 12) if nested else (314, 12)
 
     def move(x, y, buttons):
@@ -358,7 +380,9 @@ def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
 
     def color_at(x, y):
         ratio = view.devicePixelRatioF()
-        return not view._image.isNull() and view._image.pixelColor(round(x*ratio), round(y*ratio)).name() == "#777f8b"
+        return (
+            not view._image.isNull() and view._image.pixelColor(round(x * ratio), round(y * ratio)).name() == "#777f8b"
+        )
 
     move(x - 20, y, Qt.NoButton)
     qtbot.waitUntil(lambda: color_at(x, y), timeout=7000)
@@ -409,13 +433,16 @@ def test_scrollbar_draws_and_drags(qtbot, qapp, nested):
     point = QPointF(80, 58)
     move(point.x(), point.y(), Qt.NoButton)
     for _ in range(4):
-        qapp.sendEvent(view, QWheelEvent(point, point, QPoint(), QPoint(0, -120),
-                                         Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+        qapp.sendEvent(
+            view,
+            QWheelEvent(point, point, QPoint(), QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False),
+        )
     qtbot.waitUntil(lambda: not color_at(x, y))
     result.clear()
     view.runJavaScript(f"{target}.scrollTop", result.append)
     qtbot.waitUntil(lambda: bool(result))
     assert result[0] > 0
+
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_welcome_glyph_repaints_in_theme_color(qtbot):
@@ -427,14 +454,18 @@ def test_welcome_glyph_repaints_in_theme_color(qtbot):
     view.resize(80, 60)
     view.show()
     with qtbot.waitSignal(view.loadFinished, timeout=15000):
-        view.setHtml("<style>body{margin:0;background:white}span{display:block;width:40px;height:40px}</style>"
-                     "<style id='icons'></style><span class='welcome-session-glyph'></span>")
+        view.setHtml(
+            "<style>body{margin:0;background:white}span{display:block;width:40px;height:40px}</style>"
+            "<style id='icons'></style><span class='welcome-session-glyph'></span>"
+        )
     import json
+
     for color in ("#112233", "#ddbb99"):
         done = []
         css = welcome_icon_css(color, color)
         view.runJavaScript("document.getElementById('icons').textContent=" + json.dumps(css), done.append)
         qtbot.waitUntil(lambda: bool(done))
+
         def has_stroke():
             frames = []
             view.captureFrame(frames.append)
@@ -442,7 +473,9 @@ def test_welcome_glyph_repaints_in_theme_color(qtbot):
             image = frames[0]
             colors = Counter(image.pixelColor(x, y).name() for x in range(40) for y in range(40))
             return colors[color] > 5
+
         qtbot.waitUntil(has_stroke, timeout=8000)
+
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_shared_chat_host_routes_frames_and_isolates_navigation(qtbot, qapp, tmp_path):
@@ -455,10 +488,7 @@ def test_shared_chat_host_routes_frames_and_isolates_navigation(qtbot, qapp, tmp
     owner = ChatOwner()
     qtbot.addWidget(owner)
     owner.resize(560, 120)
-    viewers = [
-        ServoView(owner, transparent=True, chat_owner=chat_servo_owner(owner))
-        for _ in range(4)
-    ]
+    viewers = [ServoView(owner, transparent=True, chat_owner=chat_servo_owner(owner)) for _ in range(4)]
     for index, viewer in enumerate(viewers):
         viewer.setGeometry(index * 135, 0, 128, 100)
         viewer.show()
@@ -468,15 +498,14 @@ def test_shared_chat_host_routes_frames_and_isolates_navigation(qtbot, qapp, tmp
         with qtbot.waitSignal(viewer.loadFinished, timeout=15000) as loaded:
             viewer.setHtml(
                 f'<html><body style="margin:0;background:rgb({40 * index},23,41)">'
-                f'<span>shared view {index}</span></body></html>'
+                f"<span>shared view {index}</span></body></html>"
             )
         assert loaded.args == [True]
 
     expected_pixels = [(40 * index, 23, 41) for index in range(4)]
     qtbot.waitUntil(
         lambda: all(
-            not viewer._image.isNull()
-            and viewer._image.pixelColor(10, 90).getRgb()[:3] == expected
+            not viewer._image.isNull() and viewer._image.pixelColor(10, 90).getRgb()[:3] == expected
             for viewer, expected in zip(viewers, expected_pixels)
         ),
         timeout=8000,
@@ -542,25 +571,29 @@ def test_shared_frame_updates_only_changed_rows_and_preserves_pixels(qtbot, monk
     rows = []
     present = view._present_frame
 
-    def record(pixels, width, height, first=0, end=None, generation=None):
-        present(pixels, width, height, first, end, generation)
+    def record(pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None):
+        present(pixels, width, height, first, end, generation, first_col, end_col)
         if generation is not None:
-            rows.append((first, end))
+            rows.append((first, end, first_col, end_col))
 
     monkeypatch.setattr(view, "_present_frame", record)
-    view.setHtml('<style>*{margin:0}#stripe{height:12px;background:red}header{height:90px;background:blue}</style>'
-                 '<header></header><div id="stripe"></div>')
+    view.setHtml(
+        "<style>*{margin:0}#stripe{width:12px;height:12px;background:red}"
+        "header{height:90px;background:blue}</style>"
+        '<header></header><div id="stripe"></div>'
+    )
     dpr = view.devicePixelRatioF()
-    x, y = round(50*dpr), round(96*dpr)
+    x, y = round(5 * dpr), round(96 * dpr)
     qtbot.waitUntil(lambda: view._image.height() > y and view._image.pixelColor(x, y).name() == "#ff0000")
     rows.clear()
     view.runJavaScript("document.getElementById('stripe').style.background='transparent'")
     qtbot.waitUntil(lambda: view._image.pixelColor(x, y).alpha() == 0)
-    assert view._image.pixelColor(x, round(40*dpr)).name() == "#0000ff"
-    assert any(round(90*dpr)-1 <= first < end <= round(102*dpr)+1 for first, end in rows)
+    assert view._image.pixelColor(x, round(40 * dpr)).name() == "#0000ff"
+    assert any(round(90 * dpr) - 1 <= first < end <= round(102 * dpr) + 1 for first, end, _, _ in rows)
+    assert any(first_col > 0 or end_col < view._image.width() for _, _, first_col, end_col in rows)
     view.setFramesPaused(True)
     view.setFramesPaused(False)
-    qtbot.waitUntil(lambda: view._image.height() > y and view._image.pixelColor(x, round(40*dpr)).name() == "#0000ff")
+    qtbot.waitUntil(lambda: view._image.height() > y and view._image.pixelColor(x, round(40 * dpr)).name() == "#0000ff")
     assert view._image.pixelColor(x, y).alpha() == 0
 
 
@@ -602,6 +635,27 @@ def test_resume_resends_unchanged_viewport_before_unpausing(qtbot, monkeypatch):
     assert resize_index < unpause_index
 
 
+def test_dirty_rectangle_updates_only_the_changed_pixel_region(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    acknowledgements = []
+    updates = []
+    monkeypatch.setattr(view, "_send", lambda command, **kwargs: acknowledgements.append(command))
+    monkeypatch.setattr(view, "update", lambda *args: updates.append(args))
+    full_frame = bytes((0, 0, 0, 255)) * (4 * 3)
+    view._present_frame(full_frame, 4, 3, generation=9)
+    updates.clear()
+    changed = bytearray(full_frame)
+    changed[(1 * 4 + 2) * 4 : (1 * 4 + 3) * 4] = bytes((255, 0, 0, 255))
+
+    view._present_frame(changed, 4, 3, first=0, end=3, generation=9, first_col=2, end_col=3)
+
+    assert view._image.pixelColor(2, 1).name() == "#ff0000"
+    assert view._image.pixelColor(1, 1).name() == "#000000"
+    assert updates == [(2, 0, 1, 3)]
+    assert acknowledgements == ["presented", "presented"]
+
+
 def test_full_frame_copy_keeps_rgba_format_and_owns_pixels(qtbot, monkeypatch):
     view = ServoView()
     qtbot.addWidget(view)
@@ -615,6 +669,7 @@ def test_full_frame_copy_keeps_rgba_format_and_owns_pixels(qtbot, monkeypatch):
     assert view._image.format() == QImage.Format_RGBA8888_Premultiplied
     assert view._image.pixelColor(0, 0).getRgb() == (12, 34, 56, 255)
     assert acknowledgements == ["presented"]
+
 
 def test_chat_servo_owner_is_shared_across_windows(qapp, monkeypatch):
     """全局消息共用同一个 Servo 宿主属主：跨窗口返回同一实例。"""

@@ -173,13 +173,14 @@ class PersistStats:
 class ToolResultPersister:
     """工具结果持久化器 (单例, 按 session_id 隔离)"""
 
-    def __init__(self, session_id: str):
+    def __init__(self, session_id: str, *, app_data_root: Path | None = None):
         self._session_id = session_id
         # 路径: {app_data_dir}/projects/{session_id}/tool-results/
         folder = session_id
         if folder and (Path(folder).name != folder or folder in (".", "..") or ":" in folder):
             folder = hashlib.sha256(folder.encode()).hexdigest()
-        self._root_dir = get_app_data_dir() / "projects" / folder / "tool-results"
+        data_root = app_data_root if app_data_root is not None else get_app_data_dir()
+        self._root_dir = data_root / "projects" / folder / "tool-results"
         self._root_dir.mkdir(parents=True, exist_ok=True)
         # 替换决策冻结表: {tool_call_id: persisted_file_path}
         # 后续每轮 LLM 调用都用同一份预览重新注入, 保证前缀字节级稳定

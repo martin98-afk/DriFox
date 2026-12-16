@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import copy
-import difflib
 import json
+import shutil
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+
+from loguru import logger
 
 from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 from app.widgets.cards.settings.web_settings_page import SettingsWebPage, _document
@@ -180,6 +184,10 @@ _STYLE = r"""
 .cp-message-head span { color:var(--text-muted); font:500 .72em ui-monospace,monospace; }
 .cp-message-list { display:flex; flex-direction:column; gap:6px; max-height:320px; overflow:auto; padding:8px; }
 .cp-message { min-width:0; padding:7px 9px; border:1px solid color-mix(in srgb,var(--border) 75%,transparent); border-left:3px solid #94a3b8; border-radius:7px; background:color-mix(in srgb,var(--panel) 78%,transparent); }
+.cp-message { cursor:pointer; transition:border-color .18s,background .18s; }
+.cp-message:hover,.cp-message.expanded { border-color:color-mix(in srgb,var(--accent) 46%,var(--border)); }
+.cp-message.expanded .cp-message-body { display:block; overflow:visible; white-space:pre-wrap; -webkit-line-clamp:unset; }
+.cp-message-hint { display:block; margin-top:4px; color:var(--accent); font-size:.63em; }
 .cp-message.user { border-left-color:#4d8ff0; }
 .cp-message.assistant { border-left-color:#9975db; }
 .cp-message.tool-call { border-left-color:#e6a23c; }
@@ -212,11 +220,18 @@ _STYLE = r"""
 .cp-boundary-label { font-size:.64em; }
 .cp-boundary-tokens { font:500 .64em ui-monospace,monospace; white-space:nowrap; }
 .cp-module-empty { padding:14px 10px; border:1px dashed var(--border); border-radius:9px; color:var(--text-muted); font-size:.75em; text-align:center; }
+.cp-available-list { max-height:470px; overflow:auto; padding-right:2px; }
+.cp-available-group { display:flex; flex-direction:column; gap:5px; }
+.cp-available-group + .cp-available-group { margin-top:11px; padding-top:10px; border-top:1px solid var(--border); }
+.cp-available-group-title { display:flex; justify-content:space-between; gap:8px; margin:0 2px 2px; color:var(--text-secondary); font-size:.68em; font-weight:650; }
+.cp-available-group-title span { color:var(--text-muted); font:500 .95em ui-monospace,monospace; }
 .cp-available-item { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 8px; border:1px solid var(--border); border-radius:8px; }
+.cp-available-item.blocked { background:color-mix(in srgb,var(--sunken) 55%,transparent); }
 .cp-available-item b { font-size:.73em; }
-.cp-available-item small { display:block; margin-top:2px; color:var(--text-muted); font-size:.64em; }
+.cp-available-item small { display:block; margin-top:2px; color:var(--text-muted); font-size:.64em; line-height:1.35; }
+.cp-available-item .cp-available-status { color:var(--text-secondary); }
 .cp-add-btn { flex:none; border:1px solid var(--border); border-radius:6px; padding:4px 7px; background:var(--sunken); color:var(--text); font-family:inherit; font-size:.68em; font-weight:600; cursor:pointer; }
-.cp-add-btn:disabled { opacity:.4; cursor:default; }
+.cp-unavailable { flex:none; color:var(--text-muted); font-size:.65em; white-space:nowrap; }
 .cp-selected-change { margin-top:9px; padding:8px 9px; border-radius:8px; background:var(--sunken); color:var(--text-secondary); font-size:.72em; line-height:1.45; }
 .cp-selected-change b { color:var(--text); }
 .cp-settings { border:1px solid var(--border); border-radius:11px; background:color-mix(in srgb,var(--panel) 55%,transparent); }
@@ -265,7 +280,10 @@ function action(name){if(bridge)bridge.invoke(name)}
 function signed(value){const number=Number(value||0);return `${number>0?'+':''}${n(number)}`}
 function messageList(items){
  if(!items||!items.length)return '<div class="cp-module-empty">没有可展示的模拟消息</div>';
- return items.map(item=>`<article class="cp-message ${esc(item.kind)}"><div class="cp-message-heading"><b>${esc(item.label)}</b><span>${n(item.tokens)} tokens</span></div><div class="cp-message-body">${esc(item.text)}</div></article>`).join('');
+ return items.map((item,index)=>{
+  const body=String(item.text||''), expandable=body.length>180;
+  return '<article class="cp-message ' + esc(item.kind) + '" data-expand="' + index + '" tabindex="0" role="button" aria-expanded="false"><div class="cp-message-heading"><b>' + esc(item.label) + '</b><span>' + n(item.tokens) + ' tokens</span></div><div class="cp-message-body">' + esc(body) + '</div>' + (expandable?'<small class="cp-message-hint">点击展开完整内容</small>':'') + '</article>';
+ }).join('');
 }
 function tokenTrack(items,total,checkpoints=[]){
  const safeTotal=Math.max(1,Number(total||0)), capacity=Math.max(1,Number(state.effective_window||1));
@@ -323,12 +341,15 @@ function render(s){
  const saving=delta<0?`减少 ${n(-delta)} tokens`:delta>0?`增加 ${n(delta)} tokens`:'没有变化';
  const moduleRows=active.length?active.map((item,index)=>{
   const metric=getMetric(item.id), point=checkpoints.find(value=>value.id===item.id);
-  return `<article class="cp-module ${item.selected?'selected':''}" draggable="true" data-module="${esc(item.id)}"><span class="cp-grip" title="拖动调整顺序">⠿</span><div class="cp-module-copy" data-select="${esc(item.id)}"><div class="cp-module-name">${String(index+1).padStart(2,'0')} · ${esc(item.label)}</div><div class="cp-module-desc">${esc(item.description||item.status)}</div></div><div class="cp-module-actions"><button class="cp-icon-btn" title="上移" aria-label="上移 ${esc(item.label)}" data-move="${esc(item.id)}:-1" ${index===0?'disabled':''}>↑</button><button class="cp-icon-btn" title="下移" aria-label="下移 ${esc(item.label)}" data-move="${esc(item.id)}:1" ${index===active.length-1?'disabled':''}>↓</button><button class="cp-icon-btn toggle" title="从流水线移除" aria-label="停用 ${esc(item.label)}" data-toggle="${esc(item.id)}">−</button></div></article><button type="button" class="cp-boundary ${item.selected?'selected':''}" aria-label="${esc(item.label)}处理后的上下文分割线" data-select="${esc(item.id)}"><span></span><i class="cp-boundary-line"></i><span class="cp-boundary-label">处理后</span><span class="cp-boundary-tokens">${n(point?.tokens||metric?.after||0)} tokens ${metric?signed(metric.delta):''}</span></button>`;
+  return `<article class="cp-module ${item.selected?'selected':''}" draggable="true" data-module="${esc(item.id)}"><span class="cp-grip" title="拖动调整顺序">⠿</span><div class="cp-module-copy" data-select="${esc(item.id)}"><div class="cp-module-name">${String(index+1).padStart(2,'0')} · ${esc(item.label)}</div><div class="cp-module-desc">${esc(item.description||item.status)} · ${esc(item.source_label||'')}</div></div><div class="cp-module-actions"><button class="cp-icon-btn" title="上移" aria-label="上移 ${esc(item.label)}" data-move="${esc(item.id)}:-1" ${index===0?'disabled':''}>↑</button><button class="cp-icon-btn" title="下移" aria-label="下移 ${esc(item.label)}" data-move="${esc(item.id)}:1" ${index===active.length-1?'disabled':''}>↓</button><button class="cp-icon-btn toggle" title="从流水线移除" aria-label="停用 ${esc(item.label)}" data-toggle="${esc(item.id)}">−</button></div></article><button type="button" class="cp-boundary ${item.selected?'selected':''}" aria-label="${esc(item.label)}处理后的上下文分割线" data-select="${esc(item.id)}"><span></span><i class="cp-boundary-line"></i><span class="cp-boundary-label">处理后</span><span class="cp-boundary-tokens">${n(point?.tokens||metric?.after||0)} tokens ${metric?signed(metric.delta):''}</span></button>`;
  }).join(''):'<div class="cp-module-empty">流水线还是空的。把右侧一个可用模块加入试试。</div>';
- const availableRows=inactive.map(item=>{
-  const canAdd=!item.enabled;
-  return `<div class="cp-available-item"><div><b>${esc(item.label)}</b><small>${esc(item.status)}</small></div><button class="cp-add-btn" data-toggle="${esc(item.id)}" ${canAdd?'':'disabled'}>${canAdd?'＋ 加入':'不可用'}</button></div>`;
- }).join('')||'<div class="cp-module-empty">所有可用模块都已加入。</div>';
+ const addableModules=inactive.filter(item=>item.can_add);
+ const unavailableModules=inactive.filter(item=>!item.can_add);
+ const candidateRows=items=>items.map(item=>{
+  const action=item.can_add?'<button class="cp-add-btn" data-toggle="' + esc(item.id) + '">＋ 加入</button>':'<span class="cp-unavailable">暂不可用</span>';
+  return '<div class="cp-available-item ' + (item.can_add?'':'blocked') + '"><div><b>' + esc(item.label) + '</b><small>' + esc(item.description||'') + '</small><small class="cp-available-status">' + esc(item.status) + ' · ' + esc(item.source_label||'') + '</small></div>' + action + '</div>';
+ }).join('');
+ const availableRows='<section class="cp-available-group"><h4 class="cp-available-group-title">可加入当前阶段 <span>' + addableModules.length + '</span></h4>' + (addableModules.length?candidateRows(addableModules):'<div class="cp-module-empty">当前阶段没有可加入的模块。</div>') + '</section><section class="cp-available-group"><h4 class="cp-available-group-title">已安装，当前不可用 <span>' + unavailableModules.length + '</span></h4>' + (unavailableModules.length?candidateRows(unavailableModules):'<div class="cp-module-empty">没有其他已安装模块。</div>') + '</section>';
  const selectedMetric=getMetric(state.selected_tier);
  root.innerHTML=`<main class="cp">
  <header class="cp-top"><div class="cp-heading"><div class="cp-eyebrow">CONTEXT / PLAYGROUND</div><h1>上下文地图</h1><div class="cp-sub">拖动模块调整顺序，彩色消息轴会即时展示变化。这里只运行模拟样例。</div></div><div class="cp-actions"><button class="cp-btn" data-action="reset" ${dirty?'':'disabled'}>撤销</button><button class="cp-btn primary" data-action="apply" ${dirty&&thresholdOrderOk?'':'disabled'}>应用</button></div></header>
@@ -337,7 +358,7 @@ function render(s){
  <div class="cp-meter-pair"><div class="cp-meter"><div class="cp-meter-head"><span>输入上下文</span><b>${n(preview.input_tokens||0)} / ${n(state.effective_window)} tokens</b></div>${tokenTrack(preview.before_items,preview.input_tokens)}<div class="cp-meter-labels"><span>0</span><span>有效容量 ${n(state.effective_window)}</span></div></div><div class="cp-meter"><div class="cp-meter-head"><span>${compareMode==='selected'?'当前模块之后':'处理后上下文'}</span><b>${n(afterTokens)} / ${n(state.effective_window)} tokens</b></div>${tokenTrack(afterItems,afterTokens,checkpoints)}<div class="cp-meter-labels"><span>0</span><span>有效容量 ${n(state.effective_window)}</span></div></div></div>
  <div class="cp-legend"><span class="cp-legend-item"><i class="cp-legend-dot"></i>系统提示</span><span class="cp-legend-item"><i class="cp-legend-dot user"></i>用户消息</span><span class="cp-legend-item"><i class="cp-legend-dot assistant"></i>助手回复</span><span class="cp-legend-item"><i class="cp-legend-dot tool-call"></i>工具调用</span><span class="cp-legend-item"><i class="cp-legend-dot tool-result"></i>工具结果</span><span class="cp-legend-item"><i class="cp-legend-line"></i>压缩</span><span class="cp-legend-item"><i class="cp-legend-line handoff"></i>交接</span></div>
  <div class="cp-compare-tools"><strong>模拟消息列表</strong><div class="cp-view-switch"><button class="cp-view-btn ${compareMode==='pipeline'?'active':''}" data-compare="pipeline">整条流水线</button><button class="cp-view-btn ${compareMode==='selected'?'active':''}" data-compare="selected">当前模块</button></div></div><div class="cp-message-compare"><section class="cp-message-column"><header class="cp-message-head">${compareMode==='selected'?'当前模块之前':'应用前'}<span>${n(beforeTokens)} tokens</span></header><div class="cp-message-list">${messageList(beforeItems)}</div></section><section class="cp-message-column after"><header class="cp-message-head">${compareMode==='selected'?'当前模块之后':'应用后'}<span>${n(afterTokens)} tokens</span></header><div class="cp-message-list">${messageList(afterItems)}</div></section></div></section>
- <div class="cp-workbench"><section class="cp-card cp-pipeline-card"><header class="cp-section-title"><h3>我的处理流水线</h3><span>拖住 ⠿ 排序 · 分割线显示每步 token</span></header><div class="cp-module-list">${moduleRows}</div><div class="cp-selected-change">${selectedMetric?`当前选中 <b>${esc(selectedMetric.label)}</b> · ${selectedMetric.skipped?'样例未触发':`${signed(selectedMetric.delta)} tokens`}`:'点一个模块或上方刻线，看它处理前后的消息。'}　${esc(preview.summary||'')}</div></section><section class="cp-card cp-available-card"><header class="cp-section-title"><h3>可加入的模块</h3><span>${inactive.length} 个</span></header><div class="cp-available-list">${availableRows}</div></section></div>
+ <div class="cp-workbench"><section class="cp-card cp-pipeline-card"><header class="cp-section-title"><h3>我的处理流水线</h3><span>拖住 ⠿ 排序 · 分割线显示每步 token</span></header><div class="cp-module-list">${moduleRows}</div><div class="cp-selected-change">${selectedMetric?`当前选中 <b>${esc(selectedMetric.label)}</b> · ${selectedMetric.skipped?'样例跳过':`${signed(selectedMetric.delta)} tokens`}${selectedMetric.note?` · ${esc(selectedMetric.note)}` : ''}`:'点一个模块或上方刻线，看它处理前后的消息。'}　${esc(preview.summary||'')}</div></section><section class="cp-card cp-available-card" aria-label="可加入的模块与暂不可用项"><header class="cp-section-title"><h3>候选模块</h3><span>${addableModules.length} 个可加入</span></header><div class="cp-available-list">${availableRows}</div></section></div>
  <details class="cp-settings"><summary>高级设置 · 阈值与预算策略</summary><section class="cp-card cp-budget"><div class="cp-budget-head"><span class="cp-kicker">容量与自动决策线</span><span class="cp-window">模型窗口 ${n(state.window)} tokens</span></div><div class="cp-fields"><div class="cp-field"><label for="effective">有效窗口</label><input id="effective" type="number" min="1" max="100" value="${esc(draft.effective)}" data-setting="effective" aria-label="有效窗口百分比"></div><div class="cp-field"><label for="compact">压缩阈值</label><input id="compact" type="number" min="0" max="10000000" value="${esc(draft.compact)}" data-setting="compact" aria-label="Codex 自动压缩值">${picker('unit',draft.unit,[{value:'auto',label:'自动 / %'},{value:'percent',label:'窗口 %'},{value:'tokens',label:'tokens'}],'压缩阈值单位')}</div><div class="cp-field"><label for="handoff">交接阈值</label><input id="handoff" type="number" min="50" max="99" value="${esc(draft.handoff)}" data-setting="handoff" aria-label="交接阈值百分比"></div></div><div class="cp-scale-wrap"><div class="cp-scale"><div class="cp-fill" style="width:${pct(Number(preview.output_tokens||0)*100/ratio)}%"></div><i class="cp-mark compact" style="left:${pct(Number(state.compact_line||0)*100/ratio)}%"></i><i class="cp-mark handoff" style="left:${pct(Number(state.handoff_line||0)*100/ratio)}%"></i></div><div class="cp-scale-labels"><span>0 · 空闲</span><span>有效容量 100%</span></div></div><div class="cp-caption ${thresholdOrderOk?'':'warning'}"><span class="cp-key"><i class="cp-dot"></i>压缩 ${n(state.compact_line)} tokens</span><span class="cp-key"><i class="cp-dot amber"></i>交接 ${n(state.handoff_line)} tokens</span><b>有效容量 ${n(state.effective_window)} tokens</b><br>${esc(state.threshold_note||'')}${thresholdOrderOk?'':' · 请将交接线设在压缩线之后才能应用。'}</div></section><section class="cp-card cp-strategy"><label>预算策略</label>${picker('resolver',draft.resolver,resolvers,'预算策略','strategy-picker')}<span class="cp-reason">${esc(state.reason||'')}</span><span class="cp-live"><i></i>${dirty?'草稿待应用':'运行时已同步'}</span></section></details><div class="cp-toast" role="status">${esc(state.message||'')}</div></main>`;
  bind();
  if(bridge&&bridge.reportHeight)requestAnimationFrame(()=>bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height)));
@@ -381,7 +402,7 @@ root.addEventListener('click',event=>{
  }
  const option=target.closest('[data-picker-option]');
  if(option){
-  sendValue(option.dataset.pickerOption,JSON.stringify(option.dataset.value));
+  sendValue(option.dataset.pickerOption,option.dataset.value);
   closePickers();
   event.preventDefault();
   return;
@@ -409,6 +430,11 @@ root.addEventListener('keydown',event=>{
  }
 });
 function bind(){
+ root.querySelectorAll('[data-expand]').forEach(card=>{
+  const toggle=()=>{const expanded=card.getAttribute('aria-expanded')!=='true';card.setAttribute('aria-expanded',String(expanded));card.classList.toggle('expanded',expanded);};
+  card.addEventListener('click',toggle);
+  card.addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();toggle();}});
+ });
  root.querySelectorAll('[data-stage]').forEach(b=>b.addEventListener('click',()=>action('stage:'+b.dataset.stage)));
  root.querySelectorAll('[data-select]').forEach(b=>b.addEventListener('click',()=>{compareMode='selected';action('select:'+b.dataset.select)}));
  root.querySelectorAll('[data-toggle]').forEach(b=>b.addEventListener('click',()=>action('toggle:'+b.dataset.toggle)));
@@ -455,8 +481,8 @@ class ContextPipelinePage(SettingsWebPage):
         self.stage = "ingest"
         self.draft = self.registry.layout
         self.selected_tier = ""
-        self._settings_dirty = False
         self._message = ""
+        self._preview_temp_dir: TemporaryDirectory | None = None
         self._saved_values = self._load_settings()
         self._draft_values = dict(self._saved_values)
         super().__init__(
@@ -499,10 +525,84 @@ class ContextPipelinePage(SettingsWebPage):
 
     def refresh_runtime(self):
         self.registry = ContextPolicyRegistry.get_instance()
-        if not self._settings_dirty and self.draft == self.registry.layout:
+        if not self._dirty():
             self._draft_values = self._load_settings()
             self._saved_values = dict(self._draft_values)
         self._update_js()
+
+    def _unregistered_context_modules(self, registered_sources: dict[str, str]) -> list[dict[str, Any]]:
+        """列出未由所属插件提供的已安装层，并说明加载状态或 ID 冲突。"""
+        try:
+            from app.plugins.component_items import list_component_items
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            manager = PluginManager.get_instance()
+            modules = []
+            for plugin in manager.list_plugins():
+                if not plugin.has_component("context_tiers"):
+                    continue
+                disabled_items = set(manager.disabled_items(plugin.name, "context_tiers"))
+                for item in list_component_items(plugin.name, "context_tiers", plugin.path):
+                    plugin_source = f"plugin:{plugin.name}"
+                    registered_source = registered_sources.get(item.id, "")
+                    if registered_source == plugin_source:
+                        continue
+                    if not manager.is_enabled(plugin.name):
+                        status = "所属插件未启用"
+                    elif plugin.load_blocked:
+                        reason = (plugin.deps_conflict_reason or plugin.plugin_deps_reason or
+                                  plugin.version_reason or plugin.api_reason or "当前环境无法加载")
+                        status = f"插件加载受阻 · {reason}"
+                    elif not manager.is_component_enabled(plugin.name, "context_tiers"):
+                        status = "上下文处理层组件已停用"
+                    elif item.id in disabled_items:
+                        status = "此处理模块已停用"
+                    elif registered_source:
+                        owner = registered_source.removeprefix("plugin:") or "内置"
+                        status = f"模块 ID 冲突 · 当前由「{owner}」提供"
+                    else:
+                        status = "插件已启用，但处理层未注册"
+                    if registered_source and registered_source != plugin_source and "ID 冲突" not in status:
+                        owner = registered_source.removeprefix("plugin:") or "内置"
+                        status += f" · ID 冲突，当前由「{owner}」提供"
+                    modules.append({
+                        "id": item.id,
+                        "label": item.display_label,
+                        "description": item.description or "启用并加载后可查看处理阶段",
+                        "active": False,
+                        "enabled": False,
+                        "can_add": False,
+                        "selected": False,
+                        "status": status,
+                        "source_label": plugin.name,
+                        "registered": False,
+                    })
+            return modules
+        except Exception as exc:
+            logger.warning(f"[ContextPipelinePage] 枚举已安装上下文层失败: {exc}")
+            return []
+
+    def _new_preview_artifact_root(self) -> Path | None:
+        if self.stage != "ingest":
+            self._clear_preview_artifacts()
+            return None
+        if self._preview_temp_dir is None:
+            self._preview_temp_dir = TemporaryDirectory(prefix="drifox-context-preview-")
+        root = Path(self._preview_temp_dir.name)
+        projects = root / "projects"
+        if projects.exists():
+            shutil.rmtree(projects)
+        return root
+
+    def _clear_preview_artifacts(self) -> None:
+        temp_dir = self._preview_temp_dir
+        self._preview_temp_dir = None
+        if temp_dir is not None:
+            temp_dir.cleanup()
+
+    def closeEvent(self, event):
+        self._clear_preview_artifacts()
+        super().closeEvent(event)
 
     def _llm_config(self):
         widget = self.settings_card
@@ -516,20 +616,23 @@ class ContextPipelinePage(SettingsWebPage):
             widget = widget.parentWidget()
         return {"模型名称": "gpt-4", "context_limit": 8192}
 
+    def _codex_values(self):
+        values = self._draft_values
+        return {
+            "codex_effective_percent": values["effective"],
+            "codex_auto_compact_limit": values["compact"],
+            "codex_compact_unit": values["unit"],
+        }
+
     def _thresholds(self):
         config = self._llm_config()
         values = self._draft_values
         try:
             from app.core.modelmeta.model_capabilities import resolve_context_limit
-            from app.plugins.contracts.plugin_config import PluginConfigValues
             import importlib
 
             resolver_type = importlib.import_module("plugins.codex-context.budget_resolvers.codex").CodexBudgetResolver
-            resolved = resolver_type.resolve_config(config, "", PluginConfigValues({
-                "codex_effective_percent": values["effective"],
-                "codex_auto_compact_limit": values["compact"],
-                "codex_compact_unit": values["unit"],
-            }))
+            resolved = resolver_type.resolve_config(config, "", self._codex_values())
             window = resolve_context_limit(config)
             effective = int(resolved.window_tokens or resolved.budget)
             compact = int(resolved.compact_tokens or resolved.target_tokens)
@@ -540,37 +643,69 @@ class ContextPipelinePage(SettingsWebPage):
 
     def _state(self):
         plan = self.registry.describe(self.stage, self.draft)
-        if not self.selected_tier and plan.chain:
-            self.selected_tier = plan.chain[0].id
+        if self.selected_tier not in {tier.id for tier in plan.chain}:
+            self.selected_tier = plan.chain[0].id if plan.chain else ""
         window, effective, compact, handoff = self._thresholds()
         stages = []
+        registered_sources = {key: source for key, (_tier, source) in plan.tiers.items()}
+        installed_unregistered = self._unregistered_context_modules(registered_sources)
+        stage_labels = {"ingest": "入库", "send": "发送", "ui": "界面预览"}
         for key, label in (("ingest", "入库"), ("send", "发送"), ("ui", "界面预览")):
             current = self.registry.describe(key, self.draft)
             active = {tier.id: tier for tier in current.chain}
-            all_items = [(tier, source) for tier, source in current.tiers.values() if key in tier.stages]
+            # 候选区展示全部已注册层，跨阶段项保留可见并标明支持阶段。
+            all_items = list(current.tiers.values())
+            source_by_id = {tier.id: source for tier, source in all_items}
             rows = []
             ordered = list(current.chain)
             ordered.extend(sorted((tier for tier, _source in all_items if tier.id not in active), key=lambda t: t.order))
             for tier in ordered:
                 tier_active = tier.id in active
+                tier_stages = tuple(getattr(tier, "stages", ()))
+                supported_stages = [stage for stage in stage_labels if stage in tier_stages]
+                stage_supported = key in tier_stages
+                supported_labels = "、".join(stage_labels.get(stage, stage) for stage in supported_stages)
+                reason = current.inactive.get(tier.id, "")
+                can_add = False
+                if stage_supported and tier.id in self.draft.excluded:
+                    proposed = self._with_module(tier.id, current)
+                    proposed_plan = self.registry.describe(key, proposed)
+                    can_add = any(candidate.id == tier.id for candidate in proposed_plan.chain)
+                    reason = proposed_plan.inactive.get(tier.id, reason)
+                if reason.startswith("由 "):
+                    for other in current.chain:
+                        if tier.id in getattr(other, "replaces", ()):
+                            reason = f"由「{other.label}」替代"
+                if tier_active:
+                    status = "已在流水线"
+                elif not stage_supported:
+                    status = f"仅支持 {supported_labels} 阶段" if supported_labels else "未声明支持阶段"
+                elif can_add:
+                    status = "已停用，可加入当前阶段"
+                else:
+                    status = reason or "当前阶段未运行"
+                source = source_by_id.get(tier.id, "")
                 rows.append({
                     "id": tier.id,
                     "label": getattr(tier, "label", tier.id),
                     "description": getattr(tier, "description", ""),
                     "active": tier_active,
                     "enabled": tier.id not in self.draft.excluded,
+                    "can_add": can_add,
                     "selected": tier.id == self.selected_tier,
-                    "status": ("运行中 · " + next((src for t, src in all_items if t.id == tier.id), "插件"))
-                              if tier_active else current.inactive.get(tier.id, "已停用"),
+                    "status": status,
+                    "source_label": source.removeprefix("plugin:") or "内置",
+                    "registered": True,
                 })
+            rows.extend(installed_unregistered)
             stages.append({
                 "id": key,
                 "label": label,
                 "items": rows,
                 "note": f"{len(current.chain)} 个运行步骤 · 按依赖与顺序执行",
-                "safety_title": "纯内存预览" if key != "ingest" else "已拦截副作用",
+                "safety_title": "纯内存预览" if key != "ingest" else "临时目录试跑",
                 "safety": (
-                    "样例只运行明确标记为可预览的纯处理层。会写文件的模块会显示在流水线里，但预览时跳过。"
+                    "入库步骤按运行时规则处理样例。长结果写入系统临时目录，不接触会话数据；下一次试跑或页面销毁时清理。未明确标记可预览的插件层会跳过。"
                     if key == "ingest" else
                     "样例经选定层逐步投影，不调用模型、不保存检查点、不触碰真实会话。"
                 ),
@@ -634,112 +769,68 @@ class ContextPipelinePage(SettingsWebPage):
         if not any(config.get(k) for k in ("声明_上下文长度", "context_limit", "上下文长度")):
             config["声明_上下文长度"] = 8192
         pipeline = ContextPipeline(self.registry)
-        preview_chain = [
-            tier for tier in plan.chain
-            if self.stage != "ingest" or bool(getattr(tier, "preview_safe", False))
-        ]
-        preview_skipped = {tier.id for tier in plan.chain if tier not in preview_chain}
-        view = pipeline._build_view(copy.deepcopy(messages), config, self.stage, system_content=system, resolver=plan.resolver)
-        input_tokens = view.used_tokens + _system_tokens(system)
-        pipeline.run(view, preview_chain)
-        output_tokens = view.used_tokens + _system_tokens(system)
-        by_id = {stat.tier_id: stat for stat in view.stats}
-        metrics = []
-        previous_after = input_tokens
-        checkpoints = []
-        selected = None
-        last_messages = list(messages)
-        safe_index = 0
+        ingest = self.stage == "ingest"
+        # 入库只收本批工具结果，不能把用户文本也交给落盘层。轴上仍展示完整对话。
+        sample = [m for m in messages if m["role"] == "tool"] if ingest else messages
+        chain = [t for t in plan.chain if not ingest or getattr(t, "preview_safe", False) is True]
+        safe_ids = {t.id for t in chain}
+        view = pipeline._build_view(
+            copy.deepcopy(sample), config, self.stage, system_content="" if ingest else system, resolver=plan.resolver
+        )
+        if not ingest and getattr(plan.resolver, "id", "") == "codex":
+            budget = plan.resolver.resolve_config(config, system, self._codex_values())
+            view.budget, view.target_tokens = budget.budget, budget.target_tokens
+        view.step_outputs = {}
+        if ingest:
+            view.session_id = "context-preview"
+            view.artifact_root = self._new_preview_artifact_root()
+        pipeline.run(view, chain)
+
+        def conversation(output):
+            if not ingest:
+                return output
+            replacements = iter(output)
+            return [
+                next(replacements, message) if message.get("role") == "tool" else message
+                for message in messages
+            ]
+
+        stats = {stat.tier_id: stat for stat in view.stats}
+        initial = previous = _message_cards(system, messages)
+        before = after = initial
+        metrics, checkpoints = [], []
+        summary, title = "当前阶段没有启用模块。", ""
         for tier in plan.chain:
-            before_tokens = previous_after
-            before_messages = last_messages
-            is_preview_skipped = tier.id in preview_skipped
-            if is_preview_skipped:
-                checkpoint_stat = None
-                checkpoint_tokens = previous_after
-                after_messages = before_messages
-            else:
-                safe_index += 1
-                checkpoint_view = pipeline._build_view(copy.deepcopy(messages), config, self.stage, system_content=system, resolver=plan.resolver)
-                pipeline.run(checkpoint_view, preview_chain[:safe_index])
-                checkpoint_tokens = checkpoint_view.used_tokens + _system_tokens(system)
-                checkpoint_stat = next((item for item in checkpoint_view.stats if item.tier_id == tier.id), None)
-                after_messages = list(checkpoint_view.messages)
-                last_messages = after_messages
-            after_tokens = checkpoint_tokens
             label = getattr(tier, "label", tier.id)
-            metrics.append({"id": tier.id, "label": label, "before": before_tokens, "after": after_tokens,
-                            "delta": after_tokens - before_tokens, "skipped": checkpoint_stat is None,
-                            "preview_skipped": is_preview_skipped})
-            checkpoints.append({"id": tier.id, "label": label, "tokens": after_tokens,
-                                "applied": checkpoint_stat is not None, "preview_skipped": is_preview_skipped})
-            if tier.id == self.selected_tier:
-                selected = (tier, before_messages, after_messages, before_tokens, checkpoint_tokens,
-                            checkpoint_stat, is_preview_skipped)
-            previous_after = after_tokens
-        if not plan.chain:
-            before, after, title, summary, label = messages, messages, "当前没有启用步骤", "从下方把一个可用模块加入流水线。", ""
-        elif selected is None:
-            tier = plan.chain[0]
-            selected = (tier, list(messages), list(view.messages), input_tokens, output_tokens, None, False)
-            before, after, title, summary, label = selected[1], selected[2], getattr(tier, "label", tier.id), "选择步骤卡片可查看该层实际改变的内容。", getattr(tier, "label", tier.id)
-        else:
-            tier, before, after, before_tokens, after_tokens, stat, is_preview_skipped = selected
-            title = getattr(tier, "label", tier.id)
-            label = title
-            if is_preview_skipped:
-                summary = "该模块可能写入文件，模拟预览不会执行它。"
-            elif stat:
-                change = before_tokens - after_tokens
-                summary = f"本样例减少 {change:,} tokens。" if change >= 0 else f"本样例增加 {-change:,} tokens。"
+            stat = stats.get(tier.id)
+            current = previous
+            if tier.id in view.step_outputs:
+                current = _message_cards(system, conversation(view.step_outputs[tier.id]))
+            skipped = tier.id not in safe_ids
+            applied = stat is not None and not stat.skipped
+            if skipped:
+                note = "未声明可安全预览，已跳过"
+            elif stat is None:
+                note = "样例未触发"
             else:
-                summary = "此样例未触发该模块，消息保持不变。"
-        before_text = _messages_text(before)
-        after_text = _messages_text(after)
-        lines = list(difflib.unified_diff(before_text.splitlines(), after_text.splitlines(), fromfile="before", tofile="after", n=2))
-        diff = "\n".join(lines)[:24000] or "本层的输入与输出相同。"
-        try:
-            from app.core.infra.token_estimator import count_messages_tokens
-            selected_before_tokens = count_messages_tokens(before) + _system_tokens(system)
-            selected_after_tokens = count_messages_tokens(after) + _system_tokens(system)
-        except Exception:
-            selected_before_tokens = selected_after_tokens = 0
+                note = stat.note or "已执行"
+            left, right = _total(previous), _total(current)
+            metrics.append({
+                "id": tier.id, "label": label, "before": left, "after": right, "delta": right - left,
+                "skipped": not applied, "preview_skipped": skipped, "note": note,
+                "failed": bool(stat and stat.skipped),
+            })
+            checkpoints.append({"id": tier.id, "label": label, "tokens": right, "applied": applied})
+            if tier.id == self.selected_tier:
+                before, after, summary, title = previous, current, note, label
+            previous = current
         return {
-            "title": title,
-            "selected_label": label,
-            "summary": summary,
-            "metrics": metrics,
-            "before": before_text[:12000],
-            "after": after_text[:12000],
-            "diff": diff,
-            "before_items": _message_cards(system, messages),
-            "after_items": _message_cards(system, view.messages),
-            "selected_before_items": _message_cards(system, before),
-            "selected_after_items": _message_cards(system, after),
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "selected_before_tokens": selected_before_tokens,
-            "selected_after_tokens": selected_after_tokens,
-            "checkpoints": checkpoints,
-            "sample_tokens": output_tokens,
+            "title": title, "summary": summary, "metrics": metrics, "checkpoints": checkpoints,
+            "before_items": initial, "after_items": previous, "input_tokens": _total(initial),
+            "output_tokens": _total(previous), "selected_before_items": before, "selected_after_items": after,
+            "selected_before_tokens": _total(before), "selected_after_tokens": _total(after),
+            "sample_tokens": _total(previous),
         }
-
-    def _sample_tokens(self, plan):
-        try:
-            from app.core.context.pipeline import ContextPipeline
-            from app.core.infra.token_estimator import count_messages_tokens
-
-            system, messages = self._sample_context()
-            config = self._llm_config() or {"模型名称": "gpt-4", "context_limit": 8192}
-            if self.stage == "ingest":
-                return count_messages_tokens(messages)
-            pipeline = ContextPipeline(self.registry)
-            view = pipeline._build_view(copy.deepcopy(messages), config, self.stage, system_content=system, resolver=plan.resolver)
-            for tier in plan.chain:
-                pipeline.run(view, [tier])
-            return view.used_tokens
-        except Exception:
-            return 0
 
     def _preview(self, plan):
         try:
@@ -774,20 +865,32 @@ class ContextPipelinePage(SettingsWebPage):
         self._message = "草稿已更新 · 点击「应用更改」后影响后续请求。"
         self._update_js()
 
+    def _with_module(self, key, plan):
+        active = [t.id for t in plan.chain]
+        rest = [k for k in self.draft.order if k not in active and k != key]
+        return replace(self.draft, excluded=tuple(k for k in self.draft.excluded if k != key),
+                       order=tuple(rest + active + [key]))
+
     def _action(self, action):
+        self._message = ""
         if action.startswith("stage:"):
-            self.stage = action.split(":", 1)[1]
+            next_stage = action.split(":", 1)[1]
+            if next_stage != "ingest":
+                self._clear_preview_artifacts()
+            self.stage = next_stage
             self.selected_tier = ""
         elif action.startswith("select:"):
             self.selected_tier = action.split(":", 1)[1]
         elif action.startswith("toggle:"):
             key = action.split(":", 1)[1]
-            excluded = set(self.draft.excluded)
-            if key in excluded:
-                excluded.remove(key)
-            else:
-                excluded.add(key)
-            self.draft = replace(self.draft, excluded=tuple(sorted(excluded)))
+            plan = self.registry.describe(self.stage, self.draft)
+            if key in self.draft.excluded:
+                proposed = self._with_module(key, plan)
+                if any(t.id == key for t in self.registry.describe(self.stage, proposed).chain):
+                    self.draft = proposed
+                    self.selected_tier = key
+            elif any(t.id == key for t in plan.chain):
+                self.draft = replace(self.draft, excluded=tuple(sorted((*self.draft.excluded, key))))
         elif action.startswith("move:"):
             value = action.split(":", 1)[1]
             key, delta_raw = value.rsplit(":", 1)
@@ -796,8 +899,7 @@ class ContextPipelinePage(SettingsWebPage):
             requested = [item for item in action.split(":", 1)[1].split("|") if item]
             active = [tier.id for tier in self.registry.describe(self.stage, self.draft).chain]
             if len(requested) == len(active) and set(requested) == set(active):
-                remainder = [item for item in self.draft.order if item not in active]
-                self.draft = replace(self.draft, order=tuple(remainder + requested))
+                self._reorder(requested)
         elif action == "reset":
             self.draft = self.registry.layout
             self._draft_values = dict(self._saved_values)
@@ -816,8 +918,16 @@ class ContextPipelinePage(SettingsWebPage):
         if not 0 <= target < len(ids):
             return
         ids[index], ids[target] = ids[target], ids[index]
+        self._reorder(ids)
+
+    def _reorder(self, ids):
         rest = [value for value in self.draft.order if value not in ids]
-        self.draft = replace(self.draft, order=tuple(rest + ids))
+        proposed = replace(self.draft, order=tuple(rest + ids))
+        chain = self.registry.describe(self.stage, proposed).chain
+        if [tier.id for tier in chain] != ids:
+            self._message = "模块有先后依赖，保留原顺序。"
+            return
+        self.draft = proposed
 
     def _apply(self):
         _window, _effective, compact, handoff = self._thresholds()
@@ -852,17 +962,8 @@ def _int(value: Any, default: int) -> int:
         return default
 
 
-def _messages_text(messages):
-    chunks = []
-    for message in messages:
-        role = str(message.get("role", ""))
-        content = message.get("content")
-        body = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
-        calls = message.get("tool_calls") or []
-        if calls:
-            body += "\n[工具调用] " + json.dumps(calls, ensure_ascii=False, default=str)
-        chunks.append(f"## {role}\n{body}")
-    return "\n\n".join(chunks)
+def _total(items):
+    return sum(item["tokens"] for item in items)
 
 
 def _system_tokens(system: str) -> int:
@@ -910,6 +1011,9 @@ def _message_cards(system: str, messages: list[dict[str, Any]]) -> list[dict[str
             text = "\n".join(part for part in (text, *call_labels) if part)
         if not text:
             text = "（空消息）"
+        # 列表传递有限摘录，token 数仍按完整消息计量。
+        if len(text) > 5000:
+            text = text[:5000] + "\n…（列表仅展示前 5,000 字符）"
         items.append({
             "id": f"message-{index}",
             "kind": kind,

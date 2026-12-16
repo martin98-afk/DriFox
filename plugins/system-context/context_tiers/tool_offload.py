@@ -45,7 +45,8 @@ class ToolOffloadTier:
     description = "超长工具结果全文写入磁盘，上下文内留预览块+路径，模型可按需读回；对 prompt cache 友好"
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
-    preview_safe = False
+    # 预览时 ContextPipelinePage 注入临时 artifact_root，落盘产物随预览更新清理。
+    preview_safe = True
 
     def should_apply(self, view) -> bool:
         single = cfg_int("single_result_threshold", 50_000)
@@ -98,7 +99,12 @@ class ToolOffloadTier:
             if not msg.get("_context_ingested") and not self._skip(msg.get("name", ""), skip, api)
         ]
         batch = [dict(results[i]) for i in indices]
-        processed, stats = ToolResultPersister(view.session_id).process(
+        artifact_root = getattr(view, "artifact_root", None)
+        persister = (
+            ToolResultPersister(view.session_id, app_data_root=artifact_root)
+            if artifact_root is not None else ToolResultPersister(view.session_id)
+        )
+        processed, stats = persister.process(
             batch, single_threshold=single, total_threshold=total,
             command_error_threshold=cfg_int("command_error_threshold", 4000),
         )
