@@ -333,8 +333,8 @@
         },
         {
             "name": "system-browser",
-            "description": "内置浏览器 — Servo 多标签浏览 + 外部链接接管 + AI 智能体浏览控制（MCP）。",
-            "version": "1.10.0",
+            "description": "全页 Web 浏览器，支持多标签、元素选择、对话草稿、AI 自动化和手动接管。",
+            "version": "1.11.0",
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
             "categories": [
