@@ -784,14 +784,14 @@ body {
 .swatch-dot { position: relative; width: 9px; height: 9px; border-radius: 50%; }
 .swatch-dot + .swatch-dot { margin-left: -3px; }
 .swatch-label { font-size: .9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 主题底色始终可见，角标和色点保留原色。 */
+/* 背景图是主题预览的主信息，主题色由底部色条与色点补充。 */
 .swatch-image {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
     object-fit: cover;
-    opacity: .80;
+    opacity: 1;
 }
 .swatch[aria-checked="true"] .swatch-label { font-weight: 600; }
 .swatch[aria-checked="true"] .swatch-label::before { content: "✓  "; color: var(--accent); }

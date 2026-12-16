@@ -26628,21 +26628,30 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_open_project_folder(self, project_name: str, root_dir: str):
         """打开项目根目录（在文件管理器中打开）"""
+        # 历史会话 Web 菜单只传项目名，所选项目可能与当前标签页不同。
         if not root_dir:
+            root_dir = self._build_project_root_dir_map([project_name]).get(project_name, "")
+        if not root_dir:
+            title = "未设置项目目录"
+            content = f"项目「{project_name}」尚未设置工作目录"
+        elif not Path(root_dir).is_dir():
+            logger.warning(f"[MainWidget] 项目根目录不可用: {root_dir}")
+            title = "路径不存在"
+            content = f"项目「{project_name}」的根目录已被移动或删除"
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(root_dir))):
+            title = "无法打开项目目录"
+            content = f"请检查目录是否可访问：{root_dir}"
+        else:
             return
-        path = Path(root_dir)
-        if not path.exists():
-            logger.warning(f"[MainWidget] 项目根目录不存在: {root_dir}")
-            InfoBar.warning(
-                title="路径不存在",
-                content=f"项目「{project_name}」的根目录已被移动或删除",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-            return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+        InfoBar.warning(
+            title=title,
+            content=content,
+            orient=Qt.Horizontal,
+            isClosable=True,
+            duration=3000,
+            parent=TabManagerWindow.get_instance() or self.window(),
+        )
 
     def _on_project_folder_dropped(self, folder_path: str):
         """拖拽文件夹到项目选择卡片时的处理
