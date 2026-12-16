@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import json
 import shutil
 from dataclasses import replace
@@ -130,6 +131,8 @@ _STYLE = r"""
 .cpw-note { margin-top:8px; font-size:.85em; color:var(--text-muted); line-height:1.5; }
 .cpw-note.warn { color:#e35b68; }
 .cpw-msg { padding:6px 10px; border-radius:8px; background:color-mix(in srgb, var(--accent) 12%, transparent); color:var(--text); font-size:.9em; }
+.cpw-prev-click { cursor:pointer; }
+.cpw-prev-click:hover { border-color:var(--border-strong); }
 @media (max-width:760px) {
   #root { padding:9px 8px 14px; }
   .cpw-main { grid-template-columns:1fr; }
@@ -148,7 +151,8 @@ const n=v=>Number(v||0).toLocaleString('en-US');
 const pct=v=>Math.max(0,Math.min(100,Number(v||0)));
 const KINDS=['system','user','assistant','tool-call','tool-result'];
 const COLORS={'system':'#94a3b8','user':'#4d8ff0','assistant':'#9975db','tool-call':'#e6a23c','tool-result':'#42ae9a'};
-const LINE_COLORS={compact:'#e35b68',handoff:'#e7a23c',line:'#4d8ff0'};
+const LINE_PALETTE=['#e35b68','#e7a23c','#4d8ff0','#42ae9a','#9975db'];
+function lineColor(key){const i=(state.lines||[]).findIndex(l=>l.key===key);return LINE_PALETTE[(i<0?0:i)%LINE_PALETTE.length];}
 function sendValue(key,value){if(!bridge)return;bridge.setValue(key,JSON.stringify(value));}
 function action(name){if(bridge)bridge.invoke(name)}
 function reportHeight(){if(bridge&&bridge.reportHeight)requestAnimationFrame(()=>bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height)));}
@@ -229,8 +233,8 @@ function renderSteps(){
     return `<div class="cpw-cand${c.can_add?'':' blocked'}"><div class="cpw-cand-copy"><div class="cpw-cand-name">${esc(c.label)}</div><div class="cpw-cand-desc">${esc(c.description||'')} · ${esc(c.source_label||'')}</div></div>${btn}</div>`;
   }).join('');
   return `<div class="cpw-stage-note">${cur.note?esc(cur.note):''}</div>`+
-    `<section class="cpw-card" style="margin-top:8px">`+
-      `<div class="cpw-row-between"><div class="cpw-card-title">样例预览 · 整条流水线</div><div class="cpw-muted">仅内存模拟，不触碰真实会话</div></div>`+
+    `<section class="cpw-card cpw-prev-click" style="margin-top:8px" data-open-diff title="点击查看上下文差异预览">`+
+      `<div class="cpw-row-between"><div class="cpw-card-title">样例预览 · 整条流水线</div><div class="cpw-muted">点击查看差异预览</div></div>`+
       `<div class="cpw-prev">`+
         `<div class="cpw-prev-row"><div class="cpw-prev-head"><span>处理前</span><b>${n(beforeTokens)} tokens</b></div><div class="cpw-stack">${stackHtml(kindTotals(beforeItems),base)}</div></div>`+
         `<div class="cpw-prev-row"><div class="cpw-prev-head"><span>处理后</span><b>${n(afterTokens)} tokens</b><span class="cpw-delta-badge ${delta<0?'good':delta>0?'warm':''}">${delta===0?'±0':(delta>0?'+':'')+n(delta)}</span></div><div class="cpw-stack saved">${stackHtml(kindTotals(afterItems),base)}</div></div>`+
@@ -254,14 +258,14 @@ function renderBudget(){
   const preview=state.preview||{};
   const checkpoints=preview.checkpoints||[];
   const group=groups.find(g=>g.id===selectedGroup)||groups[0]||null;
-  const marks=lines.map(l=>`<div class="cpw-axis-mark${l.group===selectedGroup?' selected':''}" data-mark="${esc(l.key)}" data-group="${esc(l.group)}" style="left:${pct(l.percent)}%;background:${LINE_COLORS[l.style]||LINE_COLORS.line};color:${LINE_COLORS[l.style]||LINE_COLORS.line}" title="${esc(l.label)} ${l.percent}%"></div>`).join('');
+  const marks=lines.map(l=>`<div class="cpw-axis-mark${l.group===selectedGroup?' selected':''}" data-mark="${esc(l.key)}" data-group="${esc(l.group)}" style="left:${pct(l.percent)}%;background:${lineColor(l.key)};color:${lineColor(l.key)}" title="${esc(l.label)} ${l.percent}%"></div>`).join('');
   const ticks=checkpoints.map(c=>`<button class="cpw-axis-tick${c.id===selectedTier?' selected':''}" data-select="${esc(c.id)}" style="left:${pct(Number(c.tokens||0)*100/effective)}%" title="${esc(c.label)} · ${pct(Number(c.tokens||0)*100/effective).toFixed(1)}%"></button>`).join('');
-  const legend=lines.length?`<div class="cpw-axis-legend">${lines.map(l=>`<button class="${l.group===selectedGroup?'selected':''}" data-selectgroup="${esc(l.group)}"><i style="background:${LINE_COLORS[l.style]||LINE_COLORS.line}"></i>${esc(l.label)} <b>${l.percent}%</b></button>`).join('')}</div>`:'';
+  const legend=lines.length?`<div class="cpw-axis-legend">${lines.map(l=>`<button class="${l.group===selectedGroup?'selected':''}" data-selectgroup="${esc(l.group)}"><i style="background:${lineColor(l.key)}"></i>${esc(l.label)} <b>${l.percent}%</b></button>`).join('')}</div>`:'';
   const groupRows=groups.length?groups.map((g,i)=>{
     const line=g.line;
     return `<div class="cpw-step no-grip${g.id===selectedGroup?' selected':''}" data-group="${esc(g.id)}">`+
       `<span class="cpw-num">${String(i+1).padStart(2,'0')}</span>`+
-      `<div class="cpw-step-copy"><div class="cpw-step-name"><i class="cpw-bdot" style="background:${line?(LINE_COLORS[line.style]||LINE_COLORS.line):'#94a3b8'}"></i>${esc(g.label)}</div><div class="cpw-step-desc">${line?esc(line.label)+' '+line.percent+'% · ':''}${esc(g.source)}</div></div>`+
+      `<div class="cpw-step-copy"><div class="cpw-step-name"><i class="cpw-bdot" style="background:${line?lineColor(line.key):'#94a3b8'}"></i>${esc(g.label)}</div><div class="cpw-step-desc">${line?esc(line.label)+' '+line.percent+'% · ':''}${esc(g.source)}</div></div>`+
       `<span class="cpw-unavail">已启用</span>`+
     `</div>`;
   }).join(''):'<div class="cpw-empty">没有插件声明阈值字段。</div>';
@@ -272,7 +276,9 @@ function renderBudget(){
     return `<label class="cpw-field"><span>${esc(f.label)}</span><input type="number" data-field="${esc(f.key)}" value="${esc(f.percent_value)}" min="1" max="100"><span class="cpw-unit">%</span></label>`;
   }).join(''):'<div class="cpw-empty">选择一个阈值模块查看字段。</div>';
   const resolverPicker=picker('resolver',state.resolver||'',resolvers.map(r=>({value:r.id,label:r.label+(r.missing?' · 缺少 '+r.missing:'')})),'预算策略');
-  const note=state.threshold_order_ok===false?'交接线必须高于压缩线，请先调整阈值顺序。':'标尺按可用容量计满格；拖动刻度线或输入百分比调整阈值，压缩线（红）与交接线（橙）顺序必须正确。';
+  const ordered=lines.slice().sort((a,b)=>a.tokens-b.tokens);
+  const orderText=ordered.length>1?('触发顺序：'+ordered.map(l=>esc(l.label)+' '+l.percent+'%').join(' → ')+'。'):'';
+  const note='标尺按可用容量计满格；拖动刻度线或输入百分比调整阈值。'+orderText;
   return `<section class="cpw-card" style="margin-top:8px">`+
       `<div class="cpw-row-between"><div class="cpw-card-title">压缩效果预览</div><div class="cpw-muted">样例占用 <b>${pct(sample/effective*100).toFixed(1)}%</b> · 可用容量 <b>100%</b></div></div>`+
       `<div class="cpw-axis" id="budgetAxis"><div class="cpw-axis-fill" style="width:${pct(sample/effective*100)}%"></div>${marks}${ticks}</div>`+
@@ -285,7 +291,7 @@ function renderBudget(){
         `<div class="cpw-note">${esc(state.reason||'')}</div>`+
       `</section>`+
       `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">${group?esc(group.label):'阈值字段'}</div><div class="cpw-muted">${group?esc(group.source):''}</div></div><div class="cpw-fields">${fieldsHtml}</div>`+
-        `<div class="cpw-note ${state.threshold_order_ok===false?'warn':''}">${esc(note)}</div>`+
+        `<div class="cpw-note">${esc(note)}</div>`+
       `</section>`+
     `</div>`;
 }
@@ -296,7 +302,6 @@ function render(s){
   selectedTier=state.selected_tier||'';
   selectedGroup=state.selected_group||'';
   const dirty=!!state.dirty;
-  const ok=state.threshold_order_ok!==false;
   const pages=[{id:'ingest',label:'工具结果入库'},{id:'send',label:'发送前'},{id:'budget',label:'预算触发'}];
   const tabs=pages.map(p=>{
     const active=p.id==='budget'?page==='budget':(page!=='budget'&&stage===p.id);
@@ -307,7 +312,7 @@ function render(s){
     `<header class="cpw-head"><div><div class="cpw-title">上下文流水线</div><div class="cpw-sub">工具结果入库与发送前决定怎么处理，预算触发决定何时触发</div></div>`+
     `<div class="cpw-head-actions"><span class="cpw-state${dirty?' dirty':''}">${dirty?'草稿待应用':'已同步'}</span>`+
     `<button class="cpw-btn" data-action="reset" ${dirty?'':'disabled'}>撤销</button>`+
-    `<button class="cpw-btn primary" data-action="apply" ${dirty&&ok?'':'disabled'}>应用更改</button></div></header>`+
+    `<button class="cpw-btn primary" data-action="apply" ${dirty?'':'disabled'}>应用更改</button></div></header>`+
     `<div class="cpw-ptabs">${tabs}</div>`+
     (state.message?`<div class="cpw-msg" role="status">${esc(state.message)}</div>`:'')+
     (page==='budget'?renderBudget():renderSteps())+
@@ -323,6 +328,7 @@ function bind(){
   root.querySelectorAll('[data-move]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('move:'+b.dataset.move)}));
   root.querySelectorAll('[data-toggle]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('toggle:'+b.dataset.toggle)}));
   root.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>action(b.dataset.action)));
+  root.querySelectorAll('[data-open-diff]').forEach(el=>el.addEventListener('click',()=>action('showdiff')));
   root.querySelectorAll('[data-field]').forEach(el=>el.addEventListener('change',()=>sendValue(el.dataset.field,el.value)));
   root.querySelectorAll('.cpw-step[data-id]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button'))return;action('select:'+row.dataset.id)}));
   root.querySelectorAll('.cpw-step[data-group]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button'))return;action('selectgroup:'+row.dataset.group)}));
@@ -766,7 +772,11 @@ class ContextPipelinePage(SettingsWebPage):
             source_by_id = {tier.id: source for tier, source in all_items}
             rows = []
             ordered = list(current.chain)
-            ordered.extend(sorted((tier for tier, _source in all_items if tier.id not in active), key=lambda t: t.order))
+            ordered.extend(sorted(
+                (tier for tier, _source in all_items
+                 if tier.id not in active and key in tuple(getattr(tier, "stages", ()))),
+                key=lambda t: t.order,
+            ))
             stage_labels = {"ingest": "工具结果入库", "send": "发送前", "ui": "界面估算"}
             for tier in ordered:
                 tier_active = tier.id in active
@@ -776,7 +786,7 @@ class ContextPipelinePage(SettingsWebPage):
                 supported_labels = "、".join(stage_labels.get(stage, stage) for stage in supported_stages)
                 reason = current.inactive.get(tier.id, "")
                 can_add = False
-                if stage_supported and tier.id in self.draft.excluded:
+                if stage_supported and not tier_active:
                     proposed = self._with_module(tier.id, current)
                     proposed_plan = self.registry.describe(key, proposed)
                     can_add = any(candidate.id == tier.id for candidate in proposed_plan.chain)
@@ -820,9 +830,6 @@ class ContextPipelinePage(SettingsWebPage):
             missing = [name for name in getattr(resolver, "required_tiers", ()) if name not in plan.tiers or name in self.draft.excluded]
             resolvers.append({"id": key, "label": getattr(resolver, "label", key), "missing": ", ".join(missing)})
         preview = self._preview(plan)
-        compact = next((line for line in lines if line["style"] == "compact"), None)
-        handoff = next((line for line in lines if line["style"] == "handoff"), None)
-        order_ok = not (compact and handoff and handoff["tokens"] <= compact["tokens"])
         unit_fields = {
             (group["plugin"], str(field.pipeline.get("unit_field")))
             for group in groups
@@ -870,7 +877,6 @@ class ContextPipelinePage(SettingsWebPage):
             "reason": plan.reason,
             "window": window,
             "effective_window": effective,
-            "threshold_order_ok": order_ok,
             "preview": preview,
             "sample_tokens": preview.get("sample_tokens", 0),
             "message": self._message,
@@ -956,19 +962,26 @@ class ContextPipelinePage(SettingsWebPage):
             if tier.id == self.selected_tier:
                 before, after, summary, title = previous, current, note, label
             previous = current
+        before_text = _messages_text(initial)
+        after_text = _messages_text(previous)
+        diff_text = "\n".join(difflib.unified_diff(
+            before_text.splitlines(), after_text.splitlines(),
+            fromfile="处理前", tofile="处理后", lineterm="",
+        ))
         return {
             "title": title, "summary": summary, "metrics": metrics, "checkpoints": checkpoints,
             "before_items": initial, "after_items": previous, "input_tokens": _total(initial),
             "output_tokens": _total(previous), "selected_before_items": before, "selected_after_items": after,
             "selected_before_tokens": _total(before), "selected_after_tokens": _total(after),
             "sample_tokens": _total(previous),
+            "before_text": before_text, "after_text": after_text, "diff_text": diff_text,
         }
 
     def _preview(self, plan):
         try:
             return self._project_sample(plan)
         except Exception as exc:
-            return {"title": "样例试跑失败", "summary": f"{type(exc).__name__}: {exc}", "metrics": [], "checkpoints": [], "before_items": [], "after_items": [], "input_tokens": 0, "output_tokens": 0, "selected_before_items": [], "selected_after_items": [], "selected_before_tokens": 0, "selected_after_tokens": 0, "sample_tokens": 0}
+            return {"title": "样例试跑失败", "summary": f"{type(exc).__name__}: {exc}", "metrics": [], "checkpoints": [], "before_items": [], "after_items": [], "input_tokens": 0, "output_tokens": 0, "selected_before_items": [], "selected_after_items": [], "selected_before_tokens": 0, "selected_after_tokens": 0, "sample_tokens": 0, "before_text": "", "after_text": "", "diff_text": ""}
 
     def _dirty(self):
         return self.draft != self.registry.layout or self._draft_values != self._saved_values
@@ -1052,13 +1065,13 @@ class ContextPipelinePage(SettingsWebPage):
         elif action.startswith("toggle:"):
             key = action.split(":", 1)[1]
             plan = self.registry.describe(self.stage, self.draft)
-            if key in self.draft.excluded:
+            if any(t.id == key for t in plan.chain):
+                self.draft = replace(self.draft, excluded=tuple(sorted((*self.draft.excluded, key))))
+            else:
                 proposed = self._with_module(key, plan)
                 if any(t.id == key for t in self.registry.describe(self.stage, proposed).chain):
                     self.draft = proposed
                     self.selected_tier = key
-            elif any(t.id == key for t in plan.chain):
-                self.draft = replace(self.draft, excluded=tuple(sorted((*self.draft.excluded, key))))
         elif action.startswith("move:"):
             value = action.split(":", 1)[1]
             key, delta_raw = value.rsplit(":", 1)
@@ -1075,6 +1088,8 @@ class ContextPipelinePage(SettingsWebPage):
             self._message = "已撤销未应用的改动。"
         elif action == "apply":
             self._apply()
+        elif action == "showdiff":
+            self._show_diff()
         self._update_js()
 
     def _can_move(self, stage, ids, index, delta):
@@ -1108,14 +1123,32 @@ class ContextPipelinePage(SettingsWebPage):
             return
         self.draft = proposed
 
-    def _apply(self):
-        groups = self._threshold_groups()
-        _window, _effective, lines = self._thresholds(groups, self._draft_values)
-        compact = next((line for line in lines if line["style"] == "compact"), None)
-        handoff = next((line for line in lines if line["style"] == "handoff"), None)
-        if compact and handoff and handoff["tokens"] <= compact["tokens"]:
-            self._message = "交接线必须高于压缩线，请先调整阈值顺序。"
+    def _show_diff(self):
+        plan = self.registry.describe(self.stage, self.draft)
+        preview = self._preview(plan)
+        diff_text = str(preview.get("diff_text") or "")
+        if not diff_text.strip():
+            self._message = "当前样例没有差异。"
             return
+        try:
+            from app.utils.diff_html import DiffHtmlGenerator
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            host = TabManagerWindow.get_instance()
+            owner = host.get_current_window() if host is not None else None
+            if host is None or owner is None or getattr(host, "workbench_panel", None) is None:
+                self._message = "右侧边栏不可用，无法打开差异预览。"
+                return
+            from app.widgets.diff_review_tab import DiffReviewTab
+
+            html = DiffHtmlGenerator.generate_html_report(diff_text, "")
+            project_root = owner._get_current_workdir() if hasattr(owner, "_get_current_workdir") else None
+            DiffReviewTab.open_report(host, owner, html, "上下文差异预览", project_root)
+        except Exception as exc:
+            logger.warning(f"[ContextPipelinePage] 打开差异预览失败: {exc}")
+            self._message = f"打开差异预览失败: {exc}"
+
+    def _apply(self):
         from app.plugins.managers.plugin_config_store import PluginConfigStore
 
         store = PluginConfigStore()
@@ -1145,6 +1178,15 @@ def _int(value: Any, default: int) -> int:
 
 def _total(items):
     return sum(item["tokens"] for item in items)
+
+
+def _messages_text(items):
+    lines = []
+    for item in items:
+        lines.append(f"[{item.get('label', '')}] {item.get('tokens', 0)} tokens")
+        lines.append(str(item.get("text", "")))
+        lines.append("")
+    return "\n".join(lines)
 
 
 def _system_tokens(system: str) -> int:
