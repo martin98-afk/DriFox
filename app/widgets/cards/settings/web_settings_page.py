@@ -138,12 +138,25 @@ def _is_dark() -> bool:
         return True
 
 
-def _document(schema: dict, *, extra_style: str = "", extra_script: str = "") -> str:
+def _document(
+    schema: dict,
+    *,
+    extra_style: str = "",
+    extra_script: str = "",
+    auto_connect: bool = True,
+) -> str:
     """按 schema 里出现的行类型拼装样式与脚本（各页模块自注册渲染器）"""
     from app.widgets.cards.settings.web_pages import build_document_parts
 
     scheme = "dark" if _is_dark() else "light"
     style, script = build_document_parts(schema)
+    if not auto_connect:
+        # 专用脚本需要先覆盖 connectSettings，再由它发起唯一的通道连接。
+        # 否则通用脚本会在 extra_script 加载前渲染空状态并覆盖页面占位。
+        script = script.replace(
+            "if (window.qt && qt.webChannelTransport) window.connectSettings(qt.webChannelTransport);",
+            "",
+        )
     return (
         "<!DOCTYPE html><html style=\"color-scheme:" + scheme + "\"><head>"
         + _CSP

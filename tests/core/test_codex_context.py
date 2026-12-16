@@ -56,7 +56,7 @@ def _isolated_codex_config(root, tmp_path, monkeypatch, sdk):
 
     manifest = orjson.loads((root / "codex-context/.drifox-plugin/plugin.json").read_bytes())
     schema = parse_config_schema(manifest["name"], manifest["config_schema"])
-    assert schema and len(schema.fields) == 9
+    assert schema and len(schema.fields) == 10
     system = orjson.loads((root / "system-context/.drifox-plugin/plugin.json").read_bytes())
     assert not any(
         f["key"].startswith("codex_") or f["key"] == "context_pipeline" for f in system["config_schema"]["fields"]

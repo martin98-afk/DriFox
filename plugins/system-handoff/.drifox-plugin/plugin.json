@@ -27,5 +27,19 @@
   "components": {
     "tools": true,
     "hooks": true
+  },
+  "config_schema": {
+    "title": "会话交接阈值",
+    "fields": [
+      {
+        "key": "handoff_threshold_percent",
+        "label": "交接线（有效容量 %）",
+        "type": "number",
+        "default": "95",
+        "min": 50,
+        "max": 99,
+        "description": "按有效上下文容量计。请设置在 Codex 压缩线之上，仅当压缩后的请求仍超线时交接。"
+      }
+    ]
   }
 }

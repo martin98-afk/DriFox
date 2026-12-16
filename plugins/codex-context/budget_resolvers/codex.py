@@ -24,6 +24,7 @@ class CodexBudgetResolver:
             self.id,
             config.get_int("codex_effective_percent", 95),
             config.get_int("codex_auto_compact_limit", 0),
+            config.get("codex_compact_unit", "auto"),
             config.get_int("codex_compact_reserve_percent", 25),
             config.get_int("codex_recent_tokens", 24000),
             config.get_int("codex_user_tokens", 20000),
@@ -34,6 +35,11 @@ class CodexBudgetResolver:
     def resolve(self, llm_config: dict[str, Any], system_content: str = "") -> BudgetResult:
         read = caps_for("plugin.config.read", plugin="codex-context", surface="tool")
         config = PluginConfigValues(read() if read else {})
+        return self.resolve_config(llm_config, system_content, config)
+
+    @staticmethod
+    def resolve_config(llm_config, system_content, values):
+        config = PluginConfigValues(values)
         window = resolve_context_limit(llm_config)
         percent = min(100, max(1, config.get_int("codex_effective_percent", 95)))
         effective = max(1, window * percent // 100)
@@ -41,10 +47,13 @@ class CodexBudgetResolver:
         if any(llm_config.get(k) for k in ("最大输出", "最大新Token", "max_tokens", "max_output_tokens")):
             effective = min(effective, max(1, window - resolve_max_output_tokens(llm_config)))
         limit = config.get_int("codex_auto_compact_limit", 0)
+        unit = config.get("codex_compact_unit", "auto")
+        if limit > 0 and (unit == "percent" or (unit == "auto" and limit <= 100)):
+            limit = max(1, window * min(limit, 100) // 100)
         maximum = max(1, window * 9 // 10)
         trigger = min(effective, maximum, limit if limit > 0 else maximum)
         overhead = count_messages_tokens([{"role": "system", "content": system_content}]) if system_content else 0
-        return BudgetResult(max(0, effective - overhead), max(0, trigger - overhead), window_tokens=effective)
+        return BudgetResult(max(0, effective - overhead), max(0, trigger - overhead), window_tokens=effective, compact_tokens=trigger)
 
 
 def register(registry):

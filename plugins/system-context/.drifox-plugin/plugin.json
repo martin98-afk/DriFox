@@ -23,6 +23,13 @@
     "title": "上下文管理阈值",
     "fields": [
       {
+        "key": "context_pipeline_layout",
+        "label": "上下文流水线布局",
+        "type": "text",
+        "default": "",
+        "description": "由上下文工作台保存的预算策略、处理层顺序和停用项。请勿手动编辑。"
+      },
+      {
         "key": "tool_result_max_len",
         "label": "截断阈值（字符）",
         "type": "number",

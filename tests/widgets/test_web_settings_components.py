@@ -113,6 +113,24 @@ def test_plugin_manager_points_to_singleton(monkeypatch):
     assert LLMSettingsCard._plugin_manager() is sentinel
 
 
+def test_context_page_connects_after_its_initializer_is_defined():
+    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+
+    html = ContextPipelinePage.document(None)
+    initializer = html.index("window.connectSettings=function")
+    connection = html.rindex("window.connectSettings(qt.webChannelTransport)")
+
+    assert initializer < connection
+    assert html.count("window.connectSettings(qt.webChannelTransport)") == 1
+    assert "正在读取上下文流水线" in html
+    assert "bridge.reportHeight" in html
+    assert '<select data-setting="unit"' not in html
+    assert '<select id="resolver"' not in html
+    assert 'role="listbox"' in html
+    assert "data-picker-option" in html
+    assert "menu.getBoundingClientRect()" in html
+
+
 def test_schema_groups_plugins_and_component_meta(fake_pm, monkeypatch):
     plugins = [
         _Plugin("sys-tools", True, "系统工具插件", {"tools": True}),

@@ -89,8 +89,10 @@ def _unified_snapshot_key(
                 tools_key = get_tools_key(str(getattr(session, "session_id", "") or ""))
         except Exception:
             tools_key = None
+    policy = ContextPolicyRegistry.get_instance().describe("ui")
     snapshot_key = getattr(resolver, "snapshot_key", None)
     return (
+        (id(resolver), tuple((t.id, id(t)) for t in policy.chain)),
         snapshot_key() if callable(snapshot_key) else None,
         id(getattr(session, "compaction_cache", None)),
         str(getattr(session, "session_id", "") or ""),

@@ -79,13 +79,12 @@ def test_full_frames_reuse_rgba_storage_without_channel_conversion(qtbot):
     qtbot.addWidget(view)
     view._present_frame(bytearray([255, 0, 0, 255, 0, 255, 0, 255]), 2, 1, generation=7)
 
-    image = view._image
-    bits = image.bits()
+    bits = view._image.bits()
     bits.setsize(8)
     address = int(bits)
-    assert image.format() == QImage.Format_RGBA8888_Premultiplied
-    assert image.pixelColor(0, 0).name() == "#ff0000"
-    assert image.pixelColor(1, 0).name() == "#00ff00"
+    assert view._image.format() == QImage.Format_RGBA8888_Premultiplied
+    assert view._image.pixelColor(0, 0).name() == "#ff0000"
+    assert view._image.pixelColor(1, 0).name() == "#00ff00"
 
     view._present_frame(bytearray([0, 0, 255, 255, 255, 255, 255, 255]), 2, 1, generation=7)
 

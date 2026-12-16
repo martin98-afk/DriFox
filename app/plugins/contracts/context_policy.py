@@ -132,6 +132,7 @@ class BudgetResult:
     target_tokens: int
     # 整个请求的有效窗口（含系统提示和工具）。未声明时沿用宿主的输出预留。
     window_tokens: int | None = None
+    compact_tokens: int | None = None  # 含固定开销的整请求触发线
 
 
 @runtime_checkable

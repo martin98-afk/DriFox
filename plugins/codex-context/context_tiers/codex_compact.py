@@ -257,6 +257,7 @@ class CodexCompactTier:
     label = "Codex 会话内压缩"
     description = "达到压缩线时保留用户原文、最近工具组和摘要，复用已验证的会话前缀"
     order = 30
+    before = ("codex_normalize",)
     stages = frozenset({STAGE_SEND, STAGE_UI})
     cache_impact = CACHE_INVALIDATE
     manages_history = True
@@ -283,7 +284,7 @@ class CodexCompactTier:
         replay = _replay_clips(raw, old) if compatible else raw
         active = _replacement(replay, old) if valid else replay
         used = count_messages_tokens(active) if active is not raw else view.used_tokens
-        target = view.target_tokens or view.budget
+        target = view.target_tokens
         reserve = min(90, max(0, config.get_int("codex_compact_reserve_percent", 25)))
         keep = max(0, min(target - 1, target * (100 - reserve) // 100))
 

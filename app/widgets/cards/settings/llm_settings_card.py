@@ -84,6 +84,7 @@ from app.widgets.cards.settings.render_backend_card import RenderBackendCard
 from app.widgets.cards.settings.render_status_card import RenderStatusCard
 from app.widgets.cards.settings.system_card_frame import SystemCardFrame
 from app.widgets.cards.settings.theme_music_card import ThemeMusicCard
+from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
 
 class _ContentHeightLock(QObject):
@@ -4470,7 +4471,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
 
     def _build_context_page(self):
-        self._build_plugin_components_page("context")
+        """构建透明的上下文流水线工作台，配置与运行时注册表共用一份状态。"""
+        if self.__dict__.get("_context_pipeline_page") is not None:
+            return
+        page = ContextPipelinePage(self, self)
+        self._context_pipeline_page = page
+        layout = self._page_layouts["context"]
+        layout.setContentsMargins(0, 0, 6, 8)
+        layout.setSpacing(0)
+        layout.addWidget(page)
+        layout.addStretch(1)
 
     def _component_plugins(self, components: tuple) -> list:
         """本页负责的插件清单：[(name, is_system, description, [component...])]"""
@@ -4650,6 +4660,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _refresh_components_page(self, tab_id: str, force: bool = False) -> None:
         """插件清单变化时重建网页；未变化直接跳过（避免打开设置就闪一帧）"""
+        if tab_id == "context":
+            page = self.__dict__.get("_context_pipeline_page")
+            if page is not None:
+                page.refresh_runtime()
+            return
         _attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
         section = self.__dict__.get(f"{tab_id}WebSection")
         if section is None:
