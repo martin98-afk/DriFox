@@ -5915,9 +5915,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not (0 <= idx < len(self._windows)):
             return
         window = self._windows[idx]
+        _win_id = getattr(window, "_window_id", None)
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
-            pages.forget_team_view(getattr(window, "_window_id", None))
+            pages.forget_team_view(_win_id)
+        # 清理按 window_id 索引的 replace 映射（其他窗口保留），防随开关窗累积
+        if _win_id is not None:
+            try:
+                self._replace_open.pop(_win_id, None)
+                self._replace_active.pop(_win_id, None)
+            except Exception:
+                pass
         # 先从列表中移除，避免后续操作访问到已销毁的窗口
         self._windows.pop(idx)
         self._window_to_index.pop(id(window), None)

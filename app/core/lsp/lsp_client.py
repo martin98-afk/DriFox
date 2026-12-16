@@ -137,6 +137,10 @@ class LspClient:
             return False
 
         try:
+            # 覆盖前先回收旧 client（部分启动态：_client 存在但 _started=False），
+            # 否则旧 transport / 子进程泄漏。
+            if self._client is not None:
+                await self.stop()
             self._client = JsonRPCClient()
 
             # 注册诊断回调
@@ -214,20 +218,38 @@ class LspClient:
             return False
 
     async def stop(self) -> None:
-        """停止 LSP 服务器进程"""
-        if not self._client or not self._started:
+        """停止 LSP 服务器进程（含部分启动态：_client 存在但 _started=False 也要回收）"""
+        client = self._client
+        if not client:
+            self._started = False
             return
 
+        was_started = self._started
         try:
-            if (lsp := _protocol()[0]):
-                await self._client.protocol.send_request_async(lsp.SHUTDOWN, None)
-                self._client.protocol.notify(lsp.EXIT, None)
+            if was_started and (lsp := _protocol()[0]):
+                await client.protocol.send_request_async(lsp.SHUTDOWN, None)
+                client.protocol.notify(lsp.EXIT, None)
         except Exception:
             pass
         finally:
-            self._client._stop_event.set()
             self._started = False
             self._client = None
+            try:
+                client._stop_event.set()
+            except Exception:
+                pass
+            # 部分启动态（握手未完成）server 可能已拉起：直接终止并回收进程
+            if not was_started:
+                server = getattr(client, "_server", None)
+                if server is not None and getattr(server, "returncode", None) is None:
+                    try:
+                        server.terminate()
+                        await asyncio.wait_for(server.wait(), timeout=2.0)
+                    except Exception:
+                        try:
+                            server.kill()
+                        except Exception:
+                            pass
             await asyncio.sleep(0.2)
             # [E9] server 已停：打开文件集合与保活计数/延时任务全量清空（重启后重 open）
             for t in self._keepalive_closer_tasks.values():

@@ -135,7 +135,9 @@ class WindowActionQueue:
         return list(self._queues.get(str(window_id or ""), ()))
 
     def clear(self, window_id: str) -> None:
-        self._queues.pop(str(window_id or ""), None)
+        wid = str(window_id or "")
+        self._queues.pop(wid, None)
+        self._draining.pop(wid, None)
 
     def drain(self, window_id: str, handlers: Dict[str, Callable[[dict], None]]) -> int:
         """按登记顺序执行并清空，返回成功执行的动作数
@@ -166,7 +168,12 @@ class WindowActionQueue:
                     queue.clear()
                     break
         finally:
-            self._draining[wid] = False
+            # 队列空 → 清掉窗口字典项（否则 _queues/_draining 随窗口数无界增长）
+            if not queue:
+                self._queues.pop(wid, None)
+                self._draining.pop(wid, None)
+            else:
+                self._draining[wid] = False
         return done
 
 

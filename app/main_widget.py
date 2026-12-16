@@ -27613,6 +27613,13 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def closeEvent(self, event):
         self._release_drop_targets()
+        # 清理本窗口的动作队列（防 _queues/_draining 随窗口数无界增长）
+        try:
+            from app.core.conversation.action_queue import get_action_queue
+
+            get_action_queue().clear(self._window_id)
+        except Exception:
+            pass
 
         # 🛡️ 初始化未完成即关窗：会话保存与后台 finalize 依赖尚未就绪的
         # backend / session 状态（6b1858eac 曾把 5 处读点整批删掉，替代的

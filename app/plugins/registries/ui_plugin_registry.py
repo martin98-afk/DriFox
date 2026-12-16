@@ -5211,6 +5211,8 @@ class UIPluginRegistry:
                 forget_host(_plugin, _host)
         # per-tab 可见集合随窗口销毁清理；若被关闭的是当前投影标签，重置作用域
         self._tab_card_visibility.pop(window_id, None)
+        # 工作台卡片 per-tab 打开集合：按 window_id 索引，关窗清理（其他窗口保留）
+        self._workbench_card_scopes.pop(window_id, None)
         if self._active_tab_scope == window_id:
             self._active_tab_scope = None
         if self._main_widget is not None:

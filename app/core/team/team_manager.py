@@ -586,9 +586,16 @@ class TeamManager:
             data = self._get_team_data(team_name)
             data.setdefault("members", {})
             if window_id in data["members"]:
+                _leaving_run = (data["members"].get(window_id) or {}).get("run_id", "")
                 data["members"].pop(window_id, None)
                 self._mailbox_versions.pop((team_name, window_id), None)
                 self._mail_changes.pop((team_name, window_id), None)
+                # 该 run 已无成员 → 淘汰任务清单缓存，防 _task_lists 无界增长
+                if _leaving_run and not any(
+                    isinstance(m, dict) and m.get("run_id", "") == _leaving_run
+                    for m in data["members"].values()
+                ):
+                    self._task_lists.pop((team_name, _leaving_run), None)
                 # 🛡️ T18：同步清理该窗口的顶层 team_members 快照记录。
                 # T3 将快照 key 改为 window_id 后只增不删（leave/_cleanup 只清
                 # members）→ 恢复路径每次 join 新窗口 wid 累积旧记录 → 快照

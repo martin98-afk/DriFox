@@ -224,14 +224,31 @@ class ProcessRegistry:
                 r.job.close()
 
     def _prune(self) -> None:
-        """惰性清理已退出进程的记录（读路径顺带执行，避免台账虚涨）。"""
+        """惰性清理已退出进程的记录（读路径顺带执行，避免台账虚涨）。
+
+        丢弃记录时收集其 Job 句柄，在锁外逐个 close（close 可能阻塞，
+        不能持 _guard 做清理）；存活记录不动。
+        """
+        dropped = []
         with self._guard:
             for plugin in list(self._records):
-                alive = [r for r in self._records[plugin] if r.proc.poll() is None]
+                alive = []
+                for r in self._records[plugin]:
+                    if r.proc.poll() is None:
+                        alive.append(r)
+                    else:
+                        dropped.append(r)
                 if alive:
                     self._records[plugin] = alive
                 else:
                     self._records.pop(plugin, None)
+        for r in dropped:
+            job = getattr(r, "job", None)
+            if job is not None:
+                try:
+                    job.close()
+                except Exception as e:  # noqa: BLE001 - 清理失败不影响读路径
+                    logger.debug(f"[process.start] 关闭已退出进程 Job 失败 pid={r.pid}: {e}")
 
 
 def build_process_env(extra: Optional[dict]) -> dict[str, str]:
