@@ -21,247 +21,119 @@ _STYLE = r"""
 .cp-fallback-title { color:var(--text); font-size:1.05em; font-weight:650; }
 .cp-fallback-copy { margin-top:8px; font-size:.84em; line-height:1.55; }
 * { box-sizing:border-box; }
-.cp { --red:#e35b68; --amber:#e7a23c; display:flex; flex-direction:column; gap:14px; max-width:1120px; margin:0 auto; animation:rise .42s cubic-bezier(.2,.75,.2,1) both; }
-@keyframes rise { from { opacity:0; transform:translateY(9px) } to { opacity:1; transform:none } }
-.cp-top { display:flex; align-items:flex-start; gap:14px; flex-wrap:wrap; }
-.cp-heading { flex:1 1 270px; min-width:0; }
-.cp-eyebrow { color:var(--accent); font:600 .72em ui-monospace,monospace; letter-spacing:.16em; text-transform:uppercase; }
-.cp h1 { margin:3px 0 3px; font-size:1.55em; line-height:1.2; font-weight:700; letter-spacing:-.035em; }
-.cp-sub { color:var(--text-secondary); font-size:.88em; line-height:1.45; }
-.cp-actions { display:flex; gap:8px; align-items:center; }
-.cp-btn { border:1px solid var(--border); border-radius:9px; background:transparent; color:var(--text); min-height:34px; padding:0 13px; font-size:.84em; font-weight:600; font-family:inherit; cursor:pointer; transition:transform .18s, background .18s, border-color .18s, opacity .18s; }
-.cp-btn:hover { background:var(--hover); border-color:var(--border-strong); transform:translateY(-1px); }
-.cp-btn:active { transform:scale(.98); }
-.cp-btn.primary { border-color:var(--accent); background:var(--accent); color:var(--switch-knob); }
-.cp-btn.primary:hover { filter:brightness(1.08); }
-.cp-btn:disabled { opacity:.42; cursor:default; transform:none; }
-.cp-card { border:1px solid var(--border); border-radius:14px; background:color-mix(in srgb, var(--panel) 52%, transparent); overflow:hidden; }
-.cp-budget { padding:15px 17px 13px; position:relative; z-index:5; overflow:visible; }
-.cp-budget::before { content:""; position:absolute; inset:0 auto 0 0; width:3px; background:var(--accent); opacity:.8; }
-.cp-budget-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
-.cp-kicker { color:var(--text-muted); font-size:.74em; letter-spacing:.08em; text-transform:uppercase; }
-.cp-window { font:600 .88em ui-monospace,monospace; font-variant-numeric:tabular-nums; }
-.cp-fields { display:grid; grid-template-columns:repeat(3,minmax(145px,1fr)); gap:9px; margin-top:13px; }
-.cp-field { min-width:0; display:flex; align-items:center; justify-content:space-between; gap:7px; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--sunken); }
-.cp-field label { color:var(--text-secondary); font-size:.77em; white-space:nowrap; }
-.cp-field input { width:105px; min-width:0; max-width:58%; height:29px; padding:0 7px; border-radius:6px; border:1px solid var(--border); background:var(--panel); color:var(--text); font-size:.84em; font-weight:500; font-family:inherit; outline:none; }
-.cp-field input:focus { border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 20%,transparent); }
-.cp-picker { position:relative; min-width:0; }
-.cp-field .cp-picker { width:105px; max-width:58%; flex:0 1 105px; }
-.cp-picker-trigger { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; min-width:0; height:29px; padding:0 8px; border:1px solid var(--border); border-radius:7px; background:var(--panel); color:var(--text); font-family:inherit; font-size:.82em; font-weight:500; line-height:1.2; text-align:left; cursor:pointer; }
-.cp-picker-trigger:hover,.cp-picker-trigger[aria-expanded=true] { border-color:var(--accent); }
-.cp-picker-trigger:focus-visible,.cp-picker-option:focus-visible { outline:2px solid color-mix(in srgb,var(--accent) 60%,transparent); outline-offset:1px; }
-.cp-picker-trigger span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.cp-picker-trigger::after { content:""; flex:none; width:7px; height:7px; border-right:1.5px solid currentColor; border-bottom:1.5px solid currentColor; transform:translateY(-2px) rotate(45deg); transition:transform .16s; }
-.cp-picker-trigger[aria-expanded=true]::after { transform:translateY(2px) rotate(225deg); }
-.cp-picker-menu { position:absolute; top:calc(100% + 5px); left:0; z-index:50; display:flex; flex-direction:column; gap:2px; min-width:100%; max-width:min(320px,80vw); max-height:240px; overflow:auto; padding:5px; border:1px solid var(--border); border-radius:10px; background:var(--panel); box-shadow:0 12px 32px rgba(0,0,0,.22); }
-.cp-picker-menu.edge-right { box-shadow:-10px 12px 24px -12px rgba(0,0,0,.28); }
-.cp-picker-menu[hidden] { display:none; }
-.cp-picker-option { display:flex; align-items:center; gap:8px; min-height:32px; padding:6px 9px; border:0; border-radius:6px; background:transparent; color:var(--text-secondary); font-family:inherit; font-size:.82em; font-weight:500; line-height:1.35; text-align:left; white-space:normal; cursor:pointer; }
-.cp-picker-option:hover,.cp-picker-option[aria-selected=true] { background:var(--selected); color:var(--text); }
-.cp-picker-option[aria-selected=true]::after { content:"✓"; margin-left:auto; color:var(--accent); }
-.cp-scale-wrap { margin:14px 2px 1px; }
-.cp-scale { height:13px; border-radius:9px; position:relative; background:var(--hover); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--border) 70%,transparent); }
-.cp-fill { height:100%; width:0; border-radius:inherit; background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 55%,transparent),var(--accent)); transition:width .55s cubic-bezier(.2,.75,.2,1); }
-.cp-mark { position:absolute; top:-7px; width:2px; height:27px; transition:left .45s cubic-bezier(.2,.75,.2,1); }
-.cp-mark::before { content:""; position:absolute; left:-4px; top:-2px; width:10px; height:10px; border-radius:50%; background:currentColor; box-shadow:0 0 0 3px color-mix(in srgb,currentColor 17%,transparent); }
-.cp-mark.compact { color:var(--red); background:var(--red); }
-.cp-mark.handoff { color:var(--amber); background:repeating-linear-gradient(to bottom,var(--amber) 0 4px,transparent 4px 7px); }
-.cp-scale-labels { display:flex; justify-content:space-between; margin-top:7px; color:var(--text-muted); font:.7em ui-monospace,monospace; }
-.cp-caption { margin-top:9px; color:var(--text-secondary); font-size:.79em; line-height:1.5; }
-.cp-caption.warning { color:#e35b68; }
-.cp-caption b { color:var(--text); font-variant-numeric:tabular-nums; }
-.cp-key { display:inline-flex; align-items:center; gap:5px; margin-right:12px; }
-.cp-dot { width:7px; height:7px; display:inline-block; border-radius:50%; background:var(--red); }
-.cp-dot.amber { background:var(--amber); }
-.cp-strategy { display:flex; align-items:center; gap:9px; flex-wrap:wrap; padding:11px 14px; position:relative; z-index:4; overflow:visible; }
-.cp-strategy label { color:var(--text-secondary); font-size:.8em; }
-.cp-strategy .cp-picker { flex:0 1 260px; min-width:180px; }
-.cp-strategy .cp-picker-trigger { height:33px; padding:0 10px; font-size:.84em; }
-.cp-reason { flex:1 1 180px; color:var(--text-muted); font-size:.78em; line-height:1.4; }
-.cp-live { margin-left:auto; color:var(--text-muted); font:.72em ui-monospace,monospace; white-space:nowrap; }
-.cp-live i { display:inline-block; width:7px; height:7px; margin-right:6px; border-radius:50%; background:#55bd88; box-shadow:0 0 0 3px color-mix(in srgb,#55bd88 15%,transparent); }
-.cp-stage-head { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
-.cp-tabs { display:flex; padding:3px; gap:3px; border:1px solid var(--border); border-radius:10px; background:var(--sunken); }
-.cp-tab { border:0; border-radius:7px; background:transparent; color:var(--text-muted); padding:7px 12px; font-size:.8em; font-weight:600; font-family:inherit; cursor:pointer; transition:color .18s,background .18s,transform .18s; }
-.cp-tab:hover { color:var(--text); }
-.cp-tab[aria-selected=true] { background:var(--selected); color:var(--text); box-shadow:0 1px 4px rgba(0,0,0,.12); }
-.cp-stage-label { color:var(--text-muted); font-size:.78em; }
-.cp-chain { display:flex; flex-direction:column; gap:8px; }
-.cp-step { position:relative; display:grid; grid-template-columns:36px minmax(0,1fr) minmax(92px,auto) auto; align-items:center; gap:10px; padding:10px 11px; border:1px solid var(--border); border-radius:11px; background:color-mix(in srgb,var(--panel) 42%,transparent); opacity:0; transform:translateY(6px); animation:stepIn .35s cubic-bezier(.2,.75,.2,1) forwards; animation-delay:var(--delay,0ms); transition:border-color .2s,background .2s,transform .2s; }
-@keyframes stepIn { to { opacity:1; transform:translateY(0) } }
-.cp-step:hover { border-color:color-mix(in srgb,var(--accent) 48%,var(--border)); transform:translateY(-1px); }
-.cp-step.selected { border-color:color-mix(in srgb,var(--accent) 65%,var(--border)); background:color-mix(in srgb,var(--accent) 8%,var(--panel)); }
-.cp-step.inactive { opacity:.65; }
-.cp-number { width:30px; height:30px; display:grid; place-items:center; border-radius:9px; color:var(--text-secondary); background:var(--hover); font:600 .75em ui-monospace,monospace; }
-.cp-step.active .cp-number { color:var(--switch-knob); background:var(--accent); }
-.cp-step-copy { min-width:0; cursor:pointer; }
-.cp-step-name { font-size:.88em; font-weight:650; line-height:1.25; }
-.cp-step-desc { margin-top:3px; color:var(--text-muted); font-size:.75em; line-height:1.4; }
-.cp-status { max-width:175px; text-align:right; color:var(--text-muted); font:.68em ui-monospace,monospace; overflow-wrap:anywhere; }
-.cp-status.on { color:#58b987; }
-.cp-status.off { color:var(--text-muted); }
-.cp-step-actions { display:flex; gap:4px; align-items:center; }
-.cp-icon-btn { width:28px;height:28px;padding:0;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--text-secondary);cursor:pointer;transition:background .16s,color .16s,border .16s; }
-.cp-icon-btn:hover { border-color:var(--border);background:var(--hover);color:var(--text); }
-.cp-icon-btn:disabled { opacity:.3; cursor:default; }
-.cp-icon-btn.toggle { color:var(--text); background:var(--hover); }
-.cp-connector { width:1px;height:8px;margin:-8px auto;background:var(--border); }
-.cp-empty { padding:23px 16px; border:1px dashed var(--border); border-radius:11px; color:var(--text-muted); text-align:center; font-size:.84em; }
-.cp-stage-note { display:flex; align-items:flex-start; gap:9px; padding:9px 11px; border-radius:9px; color:var(--text-secondary); background:var(--sunken); font-size:.76em; line-height:1.45; }
-.cp-stage-note b { color:var(--text); }
-.cp-lower { display:grid; grid-template-columns:minmax(210px,.75fr) minmax(0,1.65fr); gap:10px; align-items:stretch; }
-.cp-summary { padding:13px 14px; }
-.cp-summary h3,.cp-diff-head h3 { margin:0; font-size:.88em; font-weight:650; }
-.cp-summary p { margin:7px 0 0; color:var(--text-secondary); font-size:.77em; line-height:1.5; }
-.cp-metrics { display:flex; gap:7px; flex-wrap:wrap; margin-top:10px; }
-.cp-metric { padding:5px 7px; border-radius:6px; background:var(--sunken); color:var(--text-secondary); font:.69em ui-monospace,monospace; }
-.cp-diff { min-width:0; overflow:hidden; }
-.cp-diff-head { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:11px 13px; border-bottom:1px solid var(--border); }
-.cp-diff-head span { color:var(--text-muted); font:.7em ui-monospace,monospace; }
-.cp-diff-tabs { display:flex; gap:5px; }
-.cp-diff-tab { border:0;border-radius:6px;padding:5px 8px;background:transparent;color:var(--text-muted);font-size:.72em; font-family:inherit;cursor:pointer; }
-.cp-diff-tab[aria-selected=true] { background:var(--selected); color:var(--text); }
-.cp-code { height:190px; overflow:auto; margin:0; padding:10px 12px; color:var(--text-secondary); background:var(--sunken); font:.71em/1.55 ui-monospace,SFMono-Regular,monospace; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:2; }
-.cp-code .add { color:#65bc87; background:color-mix(in srgb,#65bc87 10%,transparent); }
-.cp-code .del { color:#ee7780; background:color-mix(in srgb,#ee7780 10%,transparent); }
-.cp-toast { min-height:0; color:var(--text-muted); font-size:.75em; transition:opacity .2s; }
-.cp-toast:empty { display:none; }
-.cp { gap:11px; }
-.cp-top { align-items:center; }
-.cp h1 { font-size:1.42em; }
-.cp-sub { max-width:680px; }
-.cp-intro { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; color:var(--text-secondary); font-size:.82em; }
-.cp-intro b { color:var(--text); font-size:1.08em; margin-right:6px; }
-.cp-scope { color:var(--text-muted); font-size:.9em; }
-.cp-axis-board { padding:15px; }
-.cp-board-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-.cp-board-title h2 { margin:0; font-size:1.05em; }
-.cp-board-title p { margin:4px 0 0; color:var(--text-muted); font-size:.76em; }
-.cp-total { display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
-.cp-total-box { padding:7px 10px; border:1px solid var(--border); border-radius:9px; background:var(--sunken); }
-.cp-total-box small { display:block; color:var(--text-muted); font-size:.68em; }
-.cp-total-box b { color:var(--text); font:650 .9em ui-monospace,monospace; }
-.cp-total-arrow { color:var(--text-muted); font-size:1.1em; }
-.cp-saving { color:#4ab783; font:650 .82em ui-monospace,monospace; }
-.cp-saving.growth { color:#e58a51; }
-.cp-meter-pair { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:14px; }
-.cp-meter { min-width:0; }
-.cp-meter-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:5px; color:var(--text-secondary); font-size:.73em; }
-.cp-meter-head b { color:var(--text); font:600 .75em ui-monospace,monospace; }
-.cp-track { position:relative; height:17px; overflow:visible; border-radius:6px; background:var(--hover); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--border) 70%,transparent); }
-.cp-track-fill { display:flex; height:100%; overflow:hidden; border-radius:inherit; transition:width .42s cubic-bezier(.2,.75,.2,1); }
-.cp-segment { min-width:2px; height:100%; transition:width .42s cubic-bezier(.2,.75,.2,1); }
-.cp-segment.system { background:#94a3b8; }
-.cp-segment.user { background:#4d8ff0; }
-.cp-segment.assistant { background:#9975db; }
-.cp-segment.tool-call { background:#e6a23c; }
-.cp-segment.tool-result { background:#42ae9a; }
-.cp-track-tick { position:absolute; top:-4px; bottom:-4px; width:2px; z-index:2; transition:left .35s ease,transform .2s,opacity .2s; }
-.cp-track-tick.compact { background:var(--red); }
-.cp-track-tick.handoff { background:var(--amber); }
-.cp-track-tick.checkpoint { width:9px; height:9px; top:50%; bottom:auto; border:2px solid var(--panel); border-radius:50%; background:var(--accent); cursor:pointer; transform:translate(-50%,-50%); }
-.cp-track-tick.checkpoint:hover,.cp-track-tick.checkpoint.selected { z-index:5; width:13px; height:13px; box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent); }
-.cp-meter-labels { display:flex; justify-content:space-between; gap:8px; margin-top:5px; color:var(--text-muted); font:.66em ui-monospace,monospace; }
-.cp-legend { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:13px 0 10px; }
-.cp-legend-item { display:inline-flex; align-items:center; gap:5px; color:var(--text-secondary); font-size:.7em; }
-.cp-legend-dot { width:8px; height:8px; border-radius:3px; background:#94a3b8; }
-.cp-legend-dot.user { background:#4d8ff0; }
-.cp-legend-dot.assistant { background:#9975db; }
-.cp-legend-dot.tool-call { background:#e6a23c; }
-.cp-legend-dot.tool-result { background:#42ae9a; }
-.cp-legend-line { width:2px; height:12px; background:var(--red); }
-.cp-legend-line.handoff { background:var(--amber); }
-.cp-compare-tools { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:10px 0 7px; }
-.cp-compare-tools strong { font-size:.8em; }
-.cp-view-switch { display:flex; gap:3px; padding:3px; border:1px solid var(--border); border-radius:8px; background:var(--sunken); }
-.cp-view-btn { border:0; border-radius:6px; padding:5px 8px; background:transparent; color:var(--text-muted); font-family:inherit; font-size:.69em; font-weight:600; cursor:pointer; }
-.cp-view-btn.active { background:var(--selected); color:var(--text); }
-.cp-message-compare { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; }
-.cp-message-column { min-width:0; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:color-mix(in srgb,var(--panel) 62%,transparent); }
-.cp-message-column.after { border-color:color-mix(in srgb,var(--accent) 35%,var(--border)); }
-.cp-message-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border-bottom:1px solid var(--border); font-size:.76em; font-weight:650; }
-.cp-message-head span { color:var(--text-muted); font:500 .72em ui-monospace,monospace; }
-.cp-message-list { display:flex; flex-direction:column; gap:6px; max-height:320px; overflow:auto; padding:8px; }
-.cp-message { min-width:0; padding:7px 9px; border:1px solid color-mix(in srgb,var(--border) 75%,transparent); border-left:3px solid #94a3b8; border-radius:7px; background:color-mix(in srgb,var(--panel) 78%,transparent); }
-.cp-message { cursor:pointer; transition:border-color .18s,background .18s; }
-.cp-message:hover,.cp-message.expanded { border-color:color-mix(in srgb,var(--accent) 46%,var(--border)); }
-.cp-message.expanded .cp-message-body { display:block; overflow:visible; white-space:pre-wrap; -webkit-line-clamp:unset; }
-.cp-message-hint { display:block; margin-top:4px; color:var(--accent); font-size:.63em; }
-.cp-message.user { border-left-color:#4d8ff0; }
-.cp-message.assistant { border-left-color:#9975db; }
-.cp-message.tool-call { border-left-color:#e6a23c; }
-.cp-message.tool-result { border-left-color:#42ae9a; }
-.cp-message.system { border-left-color:#94a3b8; }
-.cp-message-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px; }
-.cp-message-heading b { color:var(--text); font-size:.73em; }
-.cp-message-heading span { color:var(--text-muted); font:500 .65em ui-monospace,monospace; white-space:nowrap; }
-.cp-message-body { display:-webkit-box; overflow:hidden; color:var(--text-secondary); font-size:.72em; line-height:1.4; overflow-wrap:anywhere; -webkit-box-orient:vertical; -webkit-line-clamp:3; }
-.cp-workbench { display:grid; grid-template-columns:minmax(0,1fr) minmax(210px,.65fr); gap:11px; align-items:start; }
-.cp-pipeline-card,.cp-available-card { min-width:0; padding:12px; }
-.cp-section-title { display:flex; align-items:baseline; justify-content:space-between; gap:8px; margin:0 0 9px; }
-.cp-section-title h3 { margin:0; font-size:.88em; }
-.cp-section-title span { color:var(--text-muted); font-size:.69em; }
-.cp-module-list,.cp-available-list { display:flex; flex-direction:column; gap:5px; }
-.cp-module { display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:8px; min-width:0; padding:8px 9px; border:1px solid var(--border); border-radius:9px; background:color-mix(in srgb,var(--panel) 65%,transparent); transition:border-color .18s,background .18s,transform .18s,opacity .18s; }
-.cp-module:hover,.cp-module.selected { border-color:color-mix(in srgb,var(--accent) 65%,var(--border)); background:color-mix(in srgb,var(--accent) 8%,var(--panel)); }
-.cp-module.dragging { opacity:.4; transform:scale(.985); }
-.cp-module.drop-target { border-top:3px solid var(--accent); }
-.cp-grip { color:var(--text-muted); text-align:center; font-size:1.05em; cursor:grab; user-select:none; }
-.cp-module-copy { min-width:0; cursor:pointer; }
-.cp-module-name { color:var(--text); font-size:.78em; font-weight:650; }
-.cp-module-desc { overflow:hidden; margin-top:2px; color:var(--text-muted); font-size:.66em; text-overflow:ellipsis; white-space:nowrap; }
-.cp-module-actions { display:flex; align-items:center; gap:3px; }
-.cp-module-actions .cp-icon-btn { width:25px; height:25px; }
-.cp-module-actions .cp-icon-btn.toggle { color:#58b987; }
-.cp-boundary { display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:8px; width:100%; min-height:26px; padding:0; border:0; background:transparent; color:var(--text-muted); text-align:left; cursor:pointer; }
-.cp-boundary-line { height:1px; background:color-mix(in srgb,var(--accent) 45%,var(--border)); transition:height .18s,background .18s,box-shadow .18s; }
-.cp-boundary.selected .cp-boundary-line { height:2px; background:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent); }
-.cp-boundary-label { font-size:.64em; }
-.cp-boundary-tokens { font:500 .64em ui-monospace,monospace; white-space:nowrap; }
-.cp-module-empty { padding:14px 10px; border:1px dashed var(--border); border-radius:9px; color:var(--text-muted); font-size:.75em; text-align:center; }
-.cp-available-list { max-height:470px; overflow:auto; padding-right:2px; }
-.cp-available-group { display:flex; flex-direction:column; gap:5px; }
-.cp-available-group + .cp-available-group { margin-top:11px; padding-top:10px; border-top:1px solid var(--border); }
-.cp-available-group-title { display:flex; justify-content:space-between; gap:8px; margin:0 2px 2px; color:var(--text-secondary); font-size:.68em; font-weight:650; }
-.cp-available-group-title span { color:var(--text-muted); font:500 .95em ui-monospace,monospace; }
-.cp-available-item { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 8px; border:1px solid var(--border); border-radius:8px; }
-.cp-available-item.blocked { background:color-mix(in srgb,var(--sunken) 55%,transparent); }
-.cp-available-item b { font-size:.73em; }
-.cp-available-item small { display:block; margin-top:2px; color:var(--text-muted); font-size:.64em; line-height:1.35; }
-.cp-available-item .cp-available-status { color:var(--text-secondary); }
-.cp-add-btn { flex:none; border:1px solid var(--border); border-radius:6px; padding:4px 7px; background:var(--sunken); color:var(--text); font-family:inherit; font-size:.68em; font-weight:600; cursor:pointer; }
-.cp-unavailable { flex:none; color:var(--text-muted); font-size:.65em; white-space:nowrap; }
-.cp-selected-change { margin-top:9px; padding:8px 9px; border-radius:8px; background:var(--sunken); color:var(--text-secondary); font-size:.72em; line-height:1.45; }
-.cp-selected-change b { color:var(--text); }
-.cp-settings { border:1px solid var(--border); border-radius:11px; background:color-mix(in srgb,var(--panel) 55%,transparent); }
-.cp-settings summary { padding:9px 12px; color:var(--text-secondary); font-size:.76em; font-weight:600; cursor:pointer; }
-.cp-settings[open] .cp-budget { border:0; border-top:1px solid var(--border); border-radius:0 0 11px 11px; }
-.cp-settings .cp-strategy { border:0; border-top:1px solid var(--border); border-radius:0; }
-.cp-settings .cp-fields { margin-top:8px; }
+.cpw { display:flex; flex-direction:column; gap:10px; max-width:1120px; margin:0 auto; color:var(--text); font-size:13px; line-height:1.45; }
+.cpw-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.cpw-title { font-size:1.38em; font-weight:700; letter-spacing:-.02em; }
+.cpw-sub { margin-top:2px; font-size:.92em; color:var(--text-muted); }
+.cpw-head-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.cpw-state { font-size:.85em; color:var(--text-muted); padding:3px 8px; border-radius:999px; border:1px solid var(--border); background:var(--sunken); }
+.cpw-state.dirty { color:#e7a23c; border-color:#e7a23c; }
+.cpw-btn { border:1px solid var(--border); border-radius:8px; background:transparent; color:var(--text); padding:6px 12px; font-size:.92em; font-weight:600; font-family:inherit; cursor:pointer; transition:background .15s, border-color .15s, opacity .15s; }
+.cpw-btn:hover:not(:disabled) { background:var(--hover); border-color:var(--border-strong); }
+.cpw-btn:disabled { opacity:.4; cursor:default; }
+.cpw-btn.primary { background:var(--accent); border-color:var(--accent); color:var(--switch-knob); }
+.cpw-btn.primary:hover:not(:disabled) { filter:brightness(1.08); }
+.cpw-ptabs { display:flex; gap:2px; border-bottom:1px solid var(--border); }
+.cpw-ptab { border:0; background:transparent; color:var(--text-muted); padding:8px 14px; font-size:1em; font-weight:600; font-family:inherit; cursor:pointer; border-bottom:2px solid transparent; margin-bottom:-1px; }
+.cpw-ptab.active { color:var(--text); border-bottom-color:var(--accent); }
+.cpw-stage-note { font-size:.85em; color:var(--text-muted); }
+.cpw-card { border:1px solid var(--border); border-radius:12px; background:color-mix(in srgb, var(--panel) 60%, transparent); padding:12px 14px; }
+.cpw-row-between { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.cpw-card-title { font-size:1.04em; font-weight:650; }
+.cpw-count { display:inline-grid; place-items:center; min-width:18px; height:18px; padding:0 5px; border-radius:9px; background:var(--sunken); color:var(--text-secondary); font-size:.8em; font-weight:600; margin-left:4px; }
+.cpw-muted { font-size:.85em; color:var(--text-muted); }
+.cpw-muted b { color:var(--text-secondary); font-weight:600; }
+.cpw-main { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(210px,1fr); gap:10px; align-items:start; }
+.cpw-list { display:flex; flex-direction:column; margin-top:8px; }
+.cpw-list.dragging-list .cpw-connector { visibility:hidden; }
+.cpw-step { position:relative; display:grid; grid-template-columns:16px 24px minmax(0,1fr) auto auto; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--border); border-radius:10px; background:var(--sunken); cursor:pointer; transition:border-color .15s, background .15s, transform .16s ease, box-shadow .16s ease; }
+.cpw-step.no-grip { grid-template-columns:24px minmax(0,1fr) auto; }
+.cpw-step:hover { border-color:var(--border-strong); }
+.cpw-step.selected { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 12%, transparent); }
+.cpw-step.dragging { z-index:20; border-color:var(--accent); background:var(--panel); box-shadow:0 12px 28px rgba(0,0,0,.28); opacity:.97; transition:none; cursor:grabbing; }
+.cpw-grip { color:var(--text-muted); font-size:.92em; cursor:grab; user-select:none; text-align:center; }
+.cpw-step.dragging .cpw-grip { cursor:grabbing; }
+.cpw-num { width:24px; height:24px; display:grid; place-items:center; border-radius:6px; background:var(--sunken); color:var(--text-secondary); font-size:.8em; font-weight:600; font-variant-numeric:tabular-nums; }
+.cpw-step.selected .cpw-num { background:var(--accent); color:var(--switch-knob); }
+.cpw-step-copy { min-width:0; }
+.cpw-step-name { font-size:.96em; font-weight:650; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cpw-step-desc { margin-top:1px; font-size:.8em; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cpw-delta { font-size:.88em; font-weight:600; font-variant-numeric:tabular-nums; color:var(--text-muted); white-space:nowrap; }
+.cpw-delta.good { color:#55bd88; }
+.cpw-delta.warm { color:#e7a23c; }
+.cpw-step-actions { display:flex; align-items:center; gap:2px; }
+.cpw-ibtn { width:22px; height:22px; padding:0; border:0; border-radius:5px; background:transparent; color:var(--text-secondary); font-size:.85em; cursor:pointer; }
+.cpw-ibtn:hover:not(:disabled) { background:var(--hover); color:var(--text); }
+.cpw-ibtn:disabled { opacity:.3; cursor:default; }
+.cpw-switch { position:relative; width:26px; height:15px; padding:0; border:0; border-radius:8px; background:var(--accent); cursor:pointer; flex:none; }
+.cpw-switch i { position:absolute; top:2px; left:13px; width:11px; height:11px; border-radius:50%; background:#fff; transition:left .15s; }
+.cpw-connector { display:flex; align-items:center; gap:6px; padding:2px 0 2px 26px; }
+.cpw-connector::before { content:""; width:1px; height:12px; background:var(--border-strong); }
+.cpw-connector span { font-size:.76em; color:var(--text-muted); font-variant-numeric:tabular-nums; }
+.cpw-group-title { display:flex; justify-content:space-between; margin:8px 2px 5px; font-size:.8em; font-weight:600; color:var(--text-secondary); }
+.cpw-group-title.blocked { margin-top:12px; padding-top:8px; border-top:1px solid var(--border); color:var(--text-muted); }
+.cpw-cand { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 9px; border:1px solid var(--border); border-radius:9px; background:var(--sunken); margin-bottom:5px; }
+.cpw-cand.blocked { opacity:.72; }
+.cpw-cand-copy { min-width:0; }
+.cpw-cand-name { font-size:.92em; font-weight:600; }
+.cpw-cand-desc { margin-top:1px; font-size:.8em; color:var(--text-muted); line-height:1.35; }
+.cpw-add { flex:none; border:1px solid var(--border); border-radius:6px; padding:3px 8px; background:var(--sunken); color:var(--text); font-size:.85em; font-weight:600; font-family:inherit; cursor:pointer; }
+.cpw-add:hover { border-color:var(--accent); color:var(--accent); }
+.cpw-unavail { flex:none; font-size:.8em; color:var(--text-muted); }
+.cpw-empty { padding:12px 8px; border:1px dashed var(--border); border-radius:9px; color:var(--text-muted); font-size:.88em; text-align:center; }
+.cpw-prev { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
+.cpw-prev-row { min-width:0; }
+.cpw-prev-head { display:flex; align-items:center; gap:8px; margin-bottom:4px; font-size:.85em; color:var(--text-secondary); }
+.cpw-prev-head b { color:var(--text); font-size:1.02em; font-variant-numeric:tabular-nums; }
+.cpw-prev-head .cpw-delta-badge { margin-left:auto; min-width:auto; padding:2px 8px; font-size:.88em; }
+.cpw-stack { display:flex; height:16px; border-radius:5px; overflow:hidden; background:var(--sunken); box-shadow:inset 0 0 0 1px var(--border); }
+.cpw-stack.saved { background:repeating-linear-gradient(135deg, transparent 0 5px, color-mix(in srgb, var(--border) 55%, transparent) 5px 6px); }
+.cpw-stack span { height:100%; }
+.cpw-delta-badge { flex:none; min-width:54px; text-align:center; padding:4px 8px; border-radius:8px; font-size:.92em; font-weight:700; font-variant-numeric:tabular-nums; background:var(--sunken); color:var(--text-secondary); }
+.cpw-delta-badge.good { color:#55bd88; background:color-mix(in srgb, #55bd88 12%, transparent); }
+.cpw-delta-badge.warm { color:#e7a23c; background:color-mix(in srgb, #e7a23c 12%, transparent); }
+.cpw-legend { display:flex; gap:12px; flex-wrap:wrap; margin-top:10px; font-size:.8em; color:var(--text-muted); }
+.cpw-sw { display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:4px; vertical-align:middle; }
+.cpw-bdot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; vertical-align:middle; }
+.cpw-axis { position:relative; height:20px; margin:16px 0 0; border-radius:8px; background:var(--sunken); box-shadow:inset 0 0 0 1px var(--border); }
+.cpw-axis-fill { height:100%; border-radius:inherit; background:linear-gradient(90deg, color-mix(in srgb, var(--accent) 45%, transparent), var(--accent)); }
+.cpw-axis-mark { position:absolute; top:-5px; bottom:-5px; width:3px; border-radius:2px; cursor:ew-resize; transform:translateX(-50%); }
+.cpw-axis-mark::after { content:""; position:absolute; left:-4px; top:-6px; width:11px; height:11px; border-radius:50%; background:currentColor; box-shadow:0 0 0 3px color-mix(in srgb,currentColor 18%,transparent); }
+.cpw-axis-mark.selected { width:4px; box-shadow:0 0 0 4px color-mix(in srgb,currentColor 22%,transparent); }
+.cpw-axis-tick { position:absolute; top:50%; width:9px; height:9px; border:2px solid var(--panel); border-radius:50%; background:var(--accent); transform:translate(-50%,-50%); cursor:pointer; padding:0; }
+.cpw-axis-tick.selected { width:13px; height:13px; box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+.cpw-axis-labels { display:flex; justify-content:space-between; margin-top:10px; font-size:.8em; color:var(--text-muted); }
+.cpw-axis-legend { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+.cpw-axis-legend button { border:1px solid var(--border); border-radius:999px; background:var(--sunken); color:var(--text-secondary); padding:3px 9px; font-size:.85em; font-family:inherit; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
+.cpw-axis-legend button.selected { border-color:var(--accent); color:var(--text); background:color-mix(in srgb, var(--accent) 12%, transparent); }
+.cpw-axis-legend i { width:8px; height:8px; border-radius:50%; display:inline-block; }
+.cpw-axis-legend b { font-weight:600; font-variant-numeric:tabular-nums; }
+.cpw-field { display:flex; align-items:center; gap:6px; min-width:0; padding:5px 8px; border:1px solid var(--border); border-radius:8px; background:var(--sunken); }
+.cpw-field:focus-within { border-color:var(--accent); }
+.cpw-field > span { font-size:.85em; color:var(--text-secondary); white-space:nowrap; }
+.cpw-field input { width:100%; min-width:0; border:0; background:transparent; color:var(--text); font-size:.96em; font-weight:600; font-family:inherit; font-variant-numeric:tabular-nums; text-align:right; outline:none; padding:0; }
+.cpw-field .cpw-unit { font-size:.85em; color:var(--text-muted); }
+.cpw-picker { position:relative; min-width:0; flex:1; }
+.cpw-picker-trigger { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; min-width:0; height:26px; padding:0 8px; border:1px solid var(--border); border-radius:7px; background:var(--sunken); color:var(--text); font-family:inherit; font-size:.9em; font-weight:500; line-height:1.2; text-align:left; cursor:pointer; }
+.cpw-picker-trigger:hover,.cpw-picker-trigger[aria-expanded=true] { border-color:var(--accent); }
+.cpw-picker-trigger:focus-visible,.cpw-picker-option:focus-visible { outline:2px solid color-mix(in srgb,var(--accent) 60%,transparent); outline-offset:1px; }
+.cpw-picker-trigger span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cpw-picker-trigger::after { content:""; flex:none; width:7px; height:7px; border-right:1.5px solid currentColor; border-bottom:1.5px solid currentColor; transform:translateY(-2px) rotate(45deg); transition:transform .16s; }
+.cpw-picker-trigger[aria-expanded=true]::after { transform:translateY(2px) rotate(225deg); }
+.cpw-picker-menu { position:absolute; top:calc(100% + 5px); left:0; z-index:50; display:flex; flex-direction:column; gap:2px; min-width:100%; max-width:min(320px,80vw); max-height:240px; overflow:auto; padding:5px; border:1px solid var(--border); border-radius:10px; background:var(--panel); box-shadow:0 12px 32px rgba(0,0,0,.22); }
+.cpw-picker-menu.edge-right { box-shadow:-10px 12px 24px -12px rgba(0,0,0,.28); }
+.cpw-picker-menu[hidden] { display:none; }
+.cpw-picker-option { display:flex; align-items:center; gap:8px; min-height:30px; padding:6px 9px; border:0; border-radius:6px; background:transparent; color:var(--text-secondary); font-family:inherit; font-size:.9em; font-weight:500; line-height:1.35; text-align:left; white-space:normal; cursor:pointer; }
+.cpw-picker-option:hover,.cpw-picker-option[aria-selected=true] { background:var(--selected); color:var(--text); }
+.cpw-picker-option[aria-selected=true]::after { content:"✓"; margin-left:auto; color:var(--accent); }
+.cpw-fields { display:flex; flex-direction:column; gap:8px; margin-top:8px; }
+.cpw-note { margin-top:8px; font-size:.85em; color:var(--text-muted); line-height:1.5; }
+.cpw-note.warn { color:#e35b68; }
+.cpw-msg { padding:6px 10px; border-radius:8px; background:color-mix(in srgb, var(--accent) 12%, transparent); color:var(--text); font-size:.9em; }
 @media (max-width:760px) {
   #root { padding:9px 8px 14px; }
-  .cp { gap:10px; }
-  .cp-fields { grid-template-columns:1fr 1fr; }
-  .cp-field:last-child { grid-column:span 2; }
-  .cp-lower { grid-template-columns:1fr; }
-  .cp-step { grid-template-columns:32px minmax(0,1fr) auto; gap:7px; padding:9px; }
-  .cp-status { grid-column:2; grid-row:2; max-width:none; text-align:left; }
-  .cp-step-actions { grid-column:3; grid-row:1 / span 2; }
-  .cp-step-desc { font-size:.72em; }
-  .cp-actions { width:100%; }
-  .cp-actions .cp-btn { flex:1; }
-  .cp-live { margin-left:0; }
-  .cp-workbench { grid-template-columns:1fr; }
-  .cp-message-compare { grid-template-columns:1fr; }
-  .cp-message-list { max-height:240px; }
-  .cp-meter-pair { grid-template-columns:1fr; gap:9px; }
-  .cp-axis-board { padding:11px; }
-}
-@media (max-width:440px) {
-  .cp-total { gap:5px; }
-  .cp-total-box { padding:6px 7px; }
-  .cp-compare-tools { align-items:flex-start; flex-direction:column; }
+  .cpw-main { grid-template-columns:1fr; }
+  .cpw-fields { grid-template-columns:1fr 1fr; }
 }
 @media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.01ms!important; transition-duration:.01ms!important; scroll-behavior:auto!important; } }
 """
@@ -269,218 +141,342 @@ _STYLE = r"""
 _SCRIPT = r"""
 (function(){
 'use strict';
-let bridge=null, state=null, selected='', viewMode='diff', compareMode='pipeline', draft=null, draggedTier='';
+let bridge=null, state=null, page='steps', stage='send', selectedTier='', selectedGroup='';
 const root=document.getElementById('root');
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const n=v=>Number(v||0).toLocaleString('en-US');
 const pct=v=>Math.max(0,Math.min(100,Number(v||0)));
-function el(q){return root.querySelector(q)}
+const KINDS=['system','user','assistant','tool-call','tool-result'];
+const COLORS={'system':'#94a3b8','user':'#4d8ff0','assistant':'#9975db','tool-call':'#e6a23c','tool-result':'#42ae9a'};
+const LINE_COLORS={compact:'#e35b68',handoff:'#e7a23c',line:'#4d8ff0'};
 function sendValue(key,value){if(!bridge)return;bridge.setValue(key,JSON.stringify(value));}
 function action(name){if(bridge)bridge.invoke(name)}
-function signed(value){const number=Number(value||0);return `${number>0?'+':''}${n(number)}`}
-function messageList(items){
- if(!items||!items.length)return '<div class="cp-module-empty">没有可展示的模拟消息</div>';
- return items.map((item,index)=>{
-  const body=String(item.text||''), expandable=body.length>180;
-  return '<article class="cp-message ' + esc(item.kind) + '" data-expand="' + index + '" tabindex="0" role="button" aria-expanded="false"><div class="cp-message-heading"><b>' + esc(item.label) + '</b><span>' + n(item.tokens) + ' tokens</span></div><div class="cp-message-body">' + esc(body) + '</div>' + (expandable?'<small class="cp-message-hint">点击展开完整内容</small>':'') + '</article>';
- }).join('');
+function reportHeight(){if(bridge&&bridge.reportHeight)requestAnimationFrame(()=>bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height)));}
+function kindTotals(items){
+  const totals={system:0,user:0,assistant:0,'tool-call':0,'tool-result':0};
+  (items||[]).forEach(it=>{const k=it.kind&&(it.kind in totals)?it.kind:'assistant';totals[k]+=Number(it.tokens||0)});
+  return totals;
 }
-function tokenTrack(items,total,checkpoints=[]){
- const safeTotal=Math.max(1,Number(total||0)), capacity=Math.max(1,Number(state.effective_window||1));
- const filled=pct(safeTotal*100/capacity);
- const segments=(items||[]).map(item=>`<i class="cp-segment ${esc(item.kind)}" style="width:${pct(Number(item.tokens||0)*100/safeTotal)}%" title="${esc(item.label)} · ${n(item.tokens)} tokens"></i>`).join('');
- const marks=(checkpoints||[]).map(point=>`<button type="button" class="cp-track-tick checkpoint ${point.id===state.selected_tier?'selected':''}" style="left:${pct(Number(point.tokens||0)*100/capacity)}%" title="${esc(point.label)} · ${n(point.tokens)} tokens" aria-label="选择 ${esc(point.label)} 的上下文分割线" data-select="${esc(point.id)}"></button>`).join('');
- return `<div class="cp-track"><div class="cp-track-fill" style="width:${filled}%">${segments}</div><i class="cp-track-tick compact" style="left:${pct(Number(state.compact_line||0)*100/capacity)}%" title="压缩线"></i><i class="cp-track-tick handoff" style="left:${pct(Number(state.handoff_line||0)*100/capacity)}%" title="交接线"></i>${marks}</div>`;
+function stackHtml(parts,base){
+  const total=base||KINDS.reduce((a,k)=>a+parts[k],0)||1;
+  return KINDS.map(k=>parts[k]?`<span style="width:${(parts[k]/total*100).toFixed(2)}%;background:${COLORS[k]}" title="${k} ${n(parts[k])}"></span>`:'').join('');
 }
-function picker(key,value,options,label,extra=''){
- const current=options.find(option=>String(option.value)===String(value))||options[0]||{value:'',label:'无可用选项'};
- return `<div class="cp-picker ${extra}" data-picker="${esc(key)}"><button type="button" class="cp-picker-trigger" role="combobox" aria-label="${esc(label)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="picker-menu-${esc(key)}" data-picker-toggle><span>${esc(current.label)}</span></button><div class="cp-picker-menu" id="picker-menu-${esc(key)}" role="listbox" aria-label="${esc(label)}" hidden>${options.map(option=>`<button type="button" class="cp-picker-option" role="option" aria-selected="${String(option.value)===String(value)}" data-picker-option="${esc(key)}" data-value="${esc(option.value)}">${esc(option.label)}</button>`).join('')}</div></div>`;
+function fieldForLine(line){
+  if(!line) return null;
+  for(const g of (state.groups||[])){
+    for(const f of (g.fields||[])){
+      if(f.key===line.key) return f;
+    }
+  }
+  return null;
 }
-function renderLegacy(s){
- state=s||{}; draft=state.draft||{};
- const dirty=!!state.dirty;
- const ratio=Math.max(1,Number(state.effective_window||1));
- const compact=pct(Number(state.compact_line||0)*100/ratio), handoff=pct(Number(state.handoff_line||0)*100/ratio);
- const used=pct(Number(state.sample_tokens||0)*100/ratio);
- const thresholdOrderOk=!!state.threshold_order_ok;
- const stages=state.stages||[], current=stages.find(x=>x.id===state.stage)||stages[0]||{};
- const resolverOptions=(state.resolvers||[]).map(r=>({value:r.id,label:r.label+(r.missing?` · 缺少 ${r.missing}`:'')}));
- root.innerHTML=`<main class="cp">
- <header class="cp-top"><div class="cp-heading"><div class="cp-eyebrow">CONTEXT / LIVE PIPELINE</div><h1>上下文流水线</h1><div class="cp-sub">看清预算从哪里来、哪些扩展正在执行，以及每一步如何改变上下文。</div></div>
- <div class="cp-actions"><button class="cp-btn" data-action="reset" ${dirty?'':'disabled'}>撤销草稿</button><button class="cp-btn primary" data-action="apply" ${dirty&&thresholdOrderOk?'':'disabled'}>应用更改</button></div></header>
- <section class="cp-card cp-budget"><div class="cp-budget-head"><span class="cp-kicker">容量与自动决策线</span><span class="cp-window">模型窗口 ${n(state.window)} tokens</span></div>
- <div class="cp-fields">
- <div class="cp-field"><label for="effective">有效窗口</label><input id="effective" type="number" min="1" max="100" value="${esc(draft.effective)}" data-setting="effective" aria-label="有效窗口百分比"></div>
- <div class="cp-field"><label for="compact">压缩阈值</label><input id="compact" type="number" min="0" max="10000000" value="${esc(draft.compact)}" data-setting="compact" aria-label="Codex 自动压缩值">${picker('unit',draft.unit,[{value:'auto',label:'自动 / %'},{value:'percent',label:'窗口 %'},{value:'tokens',label:'tokens'}],'压缩阈值单位')}</div>
- <div class="cp-field"><label for="handoff">交接阈值</label><input id="handoff" type="number" min="50" max="99" value="${esc(draft.handoff)}" data-setting="handoff" aria-label="交接阈值百分比"></div></div>
- <div class="cp-scale-wrap"><div class="cp-scale"><div class="cp-fill" style="width:${used}%"></div><i class="cp-mark compact" style="left:${compact}%"></i><i class="cp-mark handoff" style="left:${handoff}%"></i></div><div class="cp-scale-labels"><span>0 · 空闲</span><span>有效容量 100%</span></div></div>
- <div class="cp-caption ${thresholdOrderOk?'':'warning'}"><span class="cp-key"><i class="cp-dot"></i>压缩 ${n(state.compact_line)} tokens</span><span class="cp-key"><i class="cp-dot amber"></i>交接 ${n(state.handoff_line)} tokens</span><b>有效容量 ${n(state.effective_window)} tokens</b><br>${esc(state.threshold_note||'')}${thresholdOrderOk?'':' · 请将交接线设在压缩线之后才能应用。'}</div></section>
- <section class="cp-card cp-strategy"><label>预算策略</label>${picker('resolver',draft.resolver,resolverOptions,'预算策略','strategy-picker')}<span class="cp-reason">${esc(state.reason||'')}</span><span class="cp-live"><i></i>${dirty?'草稿待应用':'运行时已同步'}</span></section>
- <div class="cp-stage-head"><div class="cp-tabs" role="tablist">${stages.map((s,i)=>`<button class="cp-tab" role="tab" aria-selected="${s.id===state.stage}" data-stage="${esc(s.id)}">${esc(s.label)} <span>${String(i+1).padStart(2,'0')}</span></button>`).join('')}</div><span class="cp-stage-label">${esc(current.note||'')}</span></div>
- <div class="cp-stage-note"><b>${esc(current.safety_title||'只读样例')}</b><span>${esc(current.safety||'样例仅在内存中投影，不触发外部操作。')}</span></div>
- <section class="cp-chain" aria-label="上下文处理层">${(current.items||[]).length?(current.items||[]).map((t,i)=>`<article class="cp-step ${t.active?'active':''} ${t.selected?'selected':''} ${t.active?'':'inactive'}" style="--delay:${Math.min(i*42,250)}ms" data-tier="${esc(t.id)}"><span class="cp-number">${String(i+1).padStart(2,'0')}</span><div class="cp-step-copy" data-select="${esc(t.id)}"><div class="cp-step-name">${esc(t.label)}</div><div class="cp-step-desc">${esc(t.description||'没有附加说明')}</div></div><div class="cp-status ${t.active?'on':'off'}">${esc(t.status)}</div><div class="cp-step-actions"><button class="cp-icon-btn toggle" title="${t.enabled?'从流水线移除':'加入流水线'}" aria-label="${t.enabled?'停用':'启用'} ${esc(t.label)}" data-toggle="${esc(t.id)}">${t.enabled?'●':'○'}</button><button class="cp-icon-btn" title="上移" aria-label="上移 ${esc(t.label)}" data-move="${esc(t.id)}:-1" ${!t.active||i===0?'disabled':''}>↑</button><button class="cp-icon-btn" title="下移" aria-label="下移 ${esc(t.label)}" data-move="${esc(t.id)}:1" ${!t.active||i===current.items.length-1?'disabled':''}>↓</button></div></article>${i<current.items.length-1?'<div class="cp-connector"></div>':''}`).join(''):'<div class="cp-empty">当前阶段没有已加载的上下文层。符合契约的已安装扩展会在启用后显示在这里。</div>'}</section>
- <div class="cp-lower"><section class="cp-card cp-summary"><h3>${esc(state.preview?.title||'样例试跑')}</h3><p>${esc(state.preview?.summary||'选取一个步骤查看输入和输出。')}</p><div class="cp-metrics">${(state.preview?.metrics||[]).map(m=>`<span class="cp-metric">${esc(m.label)} ${n(m.before)} → ${n(m.after)} ${m.skipped?'· 跳过':''}</span>`).join('')}</div></section>
- <section class="cp-card cp-diff"><div class="cp-diff-head"><h3>样例上下文变化</h3><div class="cp-diff-tabs"><button class="cp-diff-tab" data-view="diff" aria-selected="${viewMode==='diff'}">差异</button><button class="cp-diff-tab" data-view="before" aria-selected="${viewMode==='before'}">之前</button><button class="cp-diff-tab" data-view="after" aria-selected="${viewMode==='after'}">之后</button></div><span>${esc(state.preview?.selected_label||'选中流水线步骤')}</span></div><pre class="cp-code">${renderCode()}</pre></section></div>
- <div class="cp-toast" role="status">${esc(state.message||'')}</div></main>`;
- bind();
- if(bridge&&bridge.reportHeight)requestAnimationFrame(()=>bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height)));
-}
-function render(s){
- state=s||{}; draft=state.draft||{};
- const dirty=!!state.dirty, thresholdOrderOk=!!state.threshold_order_ok;
- const ratio=Math.max(1,Number(state.effective_window||1));
- const stages=state.stages||[], current=stages.find(x=>x.id===state.stage)||stages[0]||{};
- const preview=state.preview||{}, resolvers=(state.resolvers||[]).map(item=>({value:item.id,label:item.label+(item.missing?` · 缺少 ${item.missing}`:'')}));
- const beforeItems=compareMode==='selected'?(preview.selected_before_items||preview.before_items||[]):(preview.before_items||[]);
- const afterItems=compareMode==='selected'?(preview.selected_after_items||preview.after_items||[]):(preview.after_items||[]);
- const beforeTokens=compareMode==='selected'?Number(preview.selected_before_tokens||0):Number(preview.input_tokens||0);
- const afterTokens=compareMode==='selected'?Number(preview.selected_after_tokens||0):Number(preview.output_tokens||0);
- const delta=afterTokens-beforeTokens, active=(current.items||[]).filter(item=>item.active), inactive=(current.items||[]).filter(item=>!item.active);
- const checkpoints=preview.checkpoints||[], metrics=preview.metrics||[];
- const getMetric=id=>metrics.find(metric=>metric.id===id);
- const saving=delta<0?`减少 ${n(-delta)} tokens`:delta>0?`增加 ${n(delta)} tokens`:'没有变化';
- const moduleRows=active.length?active.map((item,index)=>{
-  const metric=getMetric(item.id), point=checkpoints.find(value=>value.id===item.id);
-  return `<article class="cp-module ${item.selected?'selected':''}" draggable="true" data-module="${esc(item.id)}"><span class="cp-grip" title="拖动调整顺序">⠿</span><div class="cp-module-copy" data-select="${esc(item.id)}"><div class="cp-module-name">${String(index+1).padStart(2,'0')} · ${esc(item.label)}</div><div class="cp-module-desc">${esc(item.description||item.status)} · ${esc(item.source_label||'')}</div></div><div class="cp-module-actions"><button class="cp-icon-btn" title="上移" aria-label="上移 ${esc(item.label)}" data-move="${esc(item.id)}:-1" ${index===0?'disabled':''}>↑</button><button class="cp-icon-btn" title="下移" aria-label="下移 ${esc(item.label)}" data-move="${esc(item.id)}:1" ${index===active.length-1?'disabled':''}>↓</button><button class="cp-icon-btn toggle" title="从流水线移除" aria-label="停用 ${esc(item.label)}" data-toggle="${esc(item.id)}">−</button></div></article><button type="button" class="cp-boundary ${item.selected?'selected':''}" aria-label="${esc(item.label)}处理后的上下文分割线" data-select="${esc(item.id)}"><span></span><i class="cp-boundary-line"></i><span class="cp-boundary-label">处理后</span><span class="cp-boundary-tokens">${n(point?.tokens||metric?.after||0)} tokens ${metric?signed(metric.delta):''}</span></button>`;
- }).join(''):'<div class="cp-module-empty">流水线还是空的。把右侧一个可用模块加入试试。</div>';
- const addableModules=inactive.filter(item=>item.can_add);
- const unavailableModules=inactive.filter(item=>!item.can_add);
- const candidateRows=items=>items.map(item=>{
-  const action=item.can_add?'<button class="cp-add-btn" data-toggle="' + esc(item.id) + '">＋ 加入</button>':'<span class="cp-unavailable">暂不可用</span>';
-  return '<div class="cp-available-item ' + (item.can_add?'':'blocked') + '"><div><b>' + esc(item.label) + '</b><small>' + esc(item.description||'') + '</small><small class="cp-available-status">' + esc(item.status) + ' · ' + esc(item.source_label||'') + '</small></div>' + action + '</div>';
- }).join('');
- const availableRows='<section class="cp-available-group"><h4 class="cp-available-group-title">可加入当前阶段 <span>' + addableModules.length + '</span></h4>' + (addableModules.length?candidateRows(addableModules):'<div class="cp-module-empty">当前阶段没有可加入的模块。</div>') + '</section><section class="cp-available-group"><h4 class="cp-available-group-title">已安装，当前不可用 <span>' + unavailableModules.length + '</span></h4>' + (unavailableModules.length?candidateRows(unavailableModules):'<div class="cp-module-empty">没有其他已安装模块。</div>') + '</section>';
- const selectedMetric=getMetric(state.selected_tier);
- root.innerHTML=`<main class="cp">
- <header class="cp-top"><div class="cp-heading"><div class="cp-eyebrow">CONTEXT / PLAYGROUND</div><h1>上下文地图</h1><div class="cp-sub">拖动模块调整顺序，彩色消息轴会即时展示变化。这里只运行模拟样例。</div></div><div class="cp-actions"><button class="cp-btn" data-action="reset" ${dirty?'':'disabled'}>撤销</button><button class="cp-btn primary" data-action="apply" ${dirty&&thresholdOrderOk?'':'disabled'}>应用</button></div></header>
- <div class="cp-intro"><span><b>模拟阶段</b>${esc(current.label||'发送')}</span><span class="cp-scope">只改样例预览，点「应用」才影响后续真实请求</span><div class="cp-tabs" role="tablist">${stages.map(stage=>`<button class="cp-tab" role="tab" aria-selected="${stage.id===state.stage}" data-stage="${esc(stage.id)}">${esc(stage.label)}</button>`).join('')}</div></div>
- <section class="cp-card cp-axis-board"><div class="cp-board-head"><div class="cp-board-title"><h2>上下文轴</h2><p>彩色块代表消息，红线是压缩线，橙线是交接线。点模块刻线可以查看该步结果。</p></div><div class="cp-total"><div class="cp-total-box"><small>${compareMode==='selected'?'模块前':'流水线前'}</small><b>${n(beforeTokens)} tokens</b></div><span class="cp-total-arrow">→</span><div class="cp-total-box"><small>${compareMode==='selected'?'模块后':'流水线后'}</small><b>${n(afterTokens)} tokens</b></div><strong class="cp-saving ${delta>0?'growth':''}">${saving}</strong></div></div>
- <div class="cp-meter-pair"><div class="cp-meter"><div class="cp-meter-head"><span>输入上下文</span><b>${n(preview.input_tokens||0)} / ${n(state.effective_window)} tokens</b></div>${tokenTrack(preview.before_items,preview.input_tokens)}<div class="cp-meter-labels"><span>0</span><span>有效容量 ${n(state.effective_window)}</span></div></div><div class="cp-meter"><div class="cp-meter-head"><span>${compareMode==='selected'?'当前模块之后':'处理后上下文'}</span><b>${n(afterTokens)} / ${n(state.effective_window)} tokens</b></div>${tokenTrack(afterItems,afterTokens,checkpoints)}<div class="cp-meter-labels"><span>0</span><span>有效容量 ${n(state.effective_window)}</span></div></div></div>
- <div class="cp-legend"><span class="cp-legend-item"><i class="cp-legend-dot"></i>系统提示</span><span class="cp-legend-item"><i class="cp-legend-dot user"></i>用户消息</span><span class="cp-legend-item"><i class="cp-legend-dot assistant"></i>助手回复</span><span class="cp-legend-item"><i class="cp-legend-dot tool-call"></i>工具调用</span><span class="cp-legend-item"><i class="cp-legend-dot tool-result"></i>工具结果</span><span class="cp-legend-item"><i class="cp-legend-line"></i>压缩</span><span class="cp-legend-item"><i class="cp-legend-line handoff"></i>交接</span></div>
- <div class="cp-compare-tools"><strong>模拟消息列表</strong><div class="cp-view-switch"><button class="cp-view-btn ${compareMode==='pipeline'?'active':''}" data-compare="pipeline">整条流水线</button><button class="cp-view-btn ${compareMode==='selected'?'active':''}" data-compare="selected">当前模块</button></div></div><div class="cp-message-compare"><section class="cp-message-column"><header class="cp-message-head">${compareMode==='selected'?'当前模块之前':'应用前'}<span>${n(beforeTokens)} tokens</span></header><div class="cp-message-list">${messageList(beforeItems)}</div></section><section class="cp-message-column after"><header class="cp-message-head">${compareMode==='selected'?'当前模块之后':'应用后'}<span>${n(afterTokens)} tokens</span></header><div class="cp-message-list">${messageList(afterItems)}</div></section></div></section>
- <div class="cp-workbench"><section class="cp-card cp-pipeline-card"><header class="cp-section-title"><h3>我的处理流水线</h3><span>拖住 ⠿ 排序 · 分割线显示每步 token</span></header><div class="cp-module-list">${moduleRows}</div><div class="cp-selected-change">${selectedMetric?`当前选中 <b>${esc(selectedMetric.label)}</b> · ${selectedMetric.skipped?'样例跳过':`${signed(selectedMetric.delta)} tokens`}${selectedMetric.note?` · ${esc(selectedMetric.note)}` : ''}`:'点一个模块或上方刻线，看它处理前后的消息。'}　${esc(preview.summary||'')}</div></section><section class="cp-card cp-available-card" aria-label="可加入的模块与暂不可用项"><header class="cp-section-title"><h3>候选模块</h3><span>${addableModules.length} 个可加入</span></header><div class="cp-available-list">${availableRows}</div></section></div>
- <details class="cp-settings"><summary>高级设置 · 阈值与预算策略</summary><section class="cp-card cp-budget"><div class="cp-budget-head"><span class="cp-kicker">容量与自动决策线</span><span class="cp-window">模型窗口 ${n(state.window)} tokens</span></div><div class="cp-fields"><div class="cp-field"><label for="effective">有效窗口</label><input id="effective" type="number" min="1" max="100" value="${esc(draft.effective)}" data-setting="effective" aria-label="有效窗口百分比"></div><div class="cp-field"><label for="compact">压缩阈值</label><input id="compact" type="number" min="0" max="10000000" value="${esc(draft.compact)}" data-setting="compact" aria-label="Codex 自动压缩值">${picker('unit',draft.unit,[{value:'auto',label:'自动 / %'},{value:'percent',label:'窗口 %'},{value:'tokens',label:'tokens'}],'压缩阈值单位')}</div><div class="cp-field"><label for="handoff">交接阈值</label><input id="handoff" type="number" min="50" max="99" value="${esc(draft.handoff)}" data-setting="handoff" aria-label="交接阈值百分比"></div></div><div class="cp-scale-wrap"><div class="cp-scale"><div class="cp-fill" style="width:${pct(Number(preview.output_tokens||0)*100/ratio)}%"></div><i class="cp-mark compact" style="left:${pct(Number(state.compact_line||0)*100/ratio)}%"></i><i class="cp-mark handoff" style="left:${pct(Number(state.handoff_line||0)*100/ratio)}%"></i></div><div class="cp-scale-labels"><span>0 · 空闲</span><span>有效容量 100%</span></div></div><div class="cp-caption ${thresholdOrderOk?'':'warning'}"><span class="cp-key"><i class="cp-dot"></i>压缩 ${n(state.compact_line)} tokens</span><span class="cp-key"><i class="cp-dot amber"></i>交接 ${n(state.handoff_line)} tokens</span><b>有效容量 ${n(state.effective_window)} tokens</b><br>${esc(state.threshold_note||'')}${thresholdOrderOk?'':' · 请将交接线设在压缩线之后才能应用。'}</div></section><section class="cp-card cp-strategy"><label>预算策略</label>${picker('resolver',draft.resolver,resolvers,'预算策略','strategy-picker')}<span class="cp-reason">${esc(state.reason||'')}</span><span class="cp-live"><i></i>${dirty?'草稿待应用':'运行时已同步'}</span></section></details><div class="cp-toast" role="status">${esc(state.message||'')}</div></main>`;
- bind();
- if(bridge&&bridge.reportHeight)requestAnimationFrame(()=>bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height)));
-}
-function renderCode(){
- const p=state&&state.preview||{};
- if(viewMode==='before')return esc(p.before||'');
- if(viewMode==='after')return esc(p.after||'');
- const diff=String(p.diff||'');
- return diff.split('\n').map(line=>`<span class="${line.startsWith('+')&&!line.startsWith('+++')?'add':line.startsWith('-')&&!line.startsWith('---')?'del':''}">${esc(line)}</span>`).join('\n');
+function picker(key,value,options,label,extra){
+  const opts=options||[];
+  const current=opts.find(o=>String(o.value)===String(value))||opts[0]||{value:'',label:'无可用选项'};
+  return `<div class="cpw-picker ${extra||''}" data-picker="${esc(key)}"><button type="button" class="cpw-picker-trigger" role="combobox" aria-label="${esc(label)}" aria-haspopup="listbox" aria-expanded="false" data-picker-toggle><span>${esc(current.label)}</span></button><div class="cpw-picker-menu" role="listbox" aria-label="${esc(label)}" hidden>${opts.map(o=>`<button type="button" class="cpw-picker-option" role="option" aria-selected="${String(o.value)===String(value)}" data-picker-option="${esc(key)}" data-value="${esc(o.value)}">${esc(o.label)}</button>`).join('')}</div></div>`;
 }
 function closePickers(){
- root.querySelectorAll('[data-picker-toggle]').forEach(button=>button.setAttribute('aria-expanded','false'));
- root.querySelectorAll('.cp-picker-menu').forEach(menu=>menu.hidden=true);
+  root.querySelectorAll('[data-picker-toggle]').forEach(b=>b.setAttribute('aria-expanded','false'));
+  root.querySelectorAll('.cpw-picker-menu').forEach(m=>m.hidden=true);
 }
-function openPicker(button,focusOption=false){
- const pickerRoot=button.closest('.cp-picker');
- const menu=pickerRoot&&pickerRoot.querySelector('.cp-picker-menu');
- if(!menu)return;
- closePickers();
- button.setAttribute('aria-expanded','true');
- menu.hidden=false;
- menu.style.left='0';
- menu.style.right='auto';
- const width=document.documentElement.clientWidth||window.innerWidth;
- if(menu.getBoundingClientRect().right>width-8){menu.style.left='auto';menu.style.right='0';menu.classList.add('edge-right');}
- if(menu.getBoundingClientRect().left<8){menu.style.left='0';menu.style.right='auto';menu.classList.remove('edge-right');}
- if(focusOption){
-  const selectedOption=menu.querySelector('[aria-selected=true]')||menu.querySelector('[role=option]');
-  if(selectedOption)selectedOption.focus();
- }
+function openPicker(button){
+  const pickerRoot=button.closest('.cpw-picker');
+  const menu=pickerRoot&&pickerRoot.querySelector('.cpw-picker-menu');
+  if(!menu) return;
+  closePickers();
+  button.setAttribute('aria-expanded','true');
+  menu.hidden=false;
+  menu.style.left='0'; menu.style.right='auto';
+  const width=document.documentElement.clientWidth||window.innerWidth;
+  if(menu.getBoundingClientRect().right>width-8){ menu.style.left='auto'; menu.style.right='0'; menu.classList.add('edge-right'); }
+  if(menu.getBoundingClientRect().left<8){ menu.style.left='0'; menu.style.right='auto'; menu.classList.remove('edge-right'); }
 }
-root.addEventListener('click',event=>{
- const target=event.target;
- const toggle=target.closest('[data-picker-toggle]');
- if(toggle){
-  if(toggle.getAttribute('aria-expanded')==='true')closePickers();
-  else openPicker(toggle);
-  event.preventDefault();
-  return;
- }
- const option=target.closest('[data-picker-option]');
- if(option){
-  sendValue(option.dataset.pickerOption,option.dataset.value);
-  closePickers();
-  event.preventDefault();
-  return;
- }
- if(!target.closest('.cp-picker'))closePickers();
-});
-root.addEventListener('keydown',event=>{
- const target=event.target;
- const pickerRoot=target.closest('.cp-picker');
- if(!pickerRoot)return;
- const toggle=pickerRoot.querySelector('[data-picker-toggle]');
- const options=Array.from(pickerRoot.querySelectorAll('[data-picker-option]'));
- const current=options.indexOf(target.closest('[data-picker-option]'));
- if(event.key==='Escape'){
-  closePickers();
-  toggle.focus();
-  event.preventDefault();
- }else if((event.key==='ArrowDown'||event.key==='ArrowUp')&&target===toggle){
-  openPicker(toggle,true);
-  event.preventDefault();
- }else if(current>=0&&(event.key==='ArrowDown'||event.key==='ArrowUp'||event.key==='Home'||event.key==='End')){
-  const next=event.key==='Home'?0:event.key==='End'?options.length-1:(current+(event.key==='ArrowDown'?1:options.length-1))%options.length;
-  options[next]?.focus();
-  event.preventDefault();
- }
-});
+function renderSteps(){
+  const stages=state.stages||[];
+  const cur=stages.find(x=>x.id===stage)||stages[0]||{items:[]};
+  const items=cur.items||[];
+  const active=items.filter(x=>x.active);
+  const addable=items.filter(x=>!x.active&&x.can_add);
+  const blocked=items.filter(x=>!x.active&&!x.can_add);
+  const preview=state.preview||{};
+  const metrics=preview.metrics||[];
+  const metricFor=id=>metrics.find(m=>m.id===id);
+  const beforeItems=preview.before_items||[];
+  const afterItems=preview.after_items||[];
+  const beforeTokens=Number(preview.input_tokens||0);
+  const afterTokens=Number(preview.output_tokens||0);
+  const base=Math.max(beforeTokens,afterTokens)||1;
+  const delta=afterTokens-beforeTokens;
+  const rows=active.length?active.map((m,i)=>{
+    const metric=metricFor(m.id);
+    const d=metric?Number(metric.delta||0):0;
+    const dcls=d<0?'good':d>0?'warm':'';
+    const dtxt=metric?(metric.skipped?'跳过':(d===0?'±0':(d>0?'+':'')+n(d))):'';
+    return `<article class="cpw-step${m.id===selectedTier?' selected':''}" data-id="${esc(m.id)}">`+
+      `<span class="cpw-grip" data-grip="1" title="拖动排序">⠿</span>`+
+      `<span class="cpw-num">${String(i+1).padStart(2,'0')}</span>`+
+      `<div class="cpw-step-copy"><div class="cpw-step-name">${esc(m.label)}</div><div class="cpw-step-desc">${esc(m.description||'')} · ${esc(m.source_label||'')}</div></div>`+
+      `<span class="cpw-delta ${dcls}">${dtxt}</span>`+
+      `<div class="cpw-step-actions">`+
+        `<button class="cpw-ibtn" data-move="${esc(m.id)}:-1" ${m.can_up?'':'disabled'} title="${m.can_up?'上移':'受依赖约束，不能上移'}">↑</button>`+
+        `<button class="cpw-ibtn" data-move="${esc(m.id)}:1" ${m.can_down?'':'disabled'} title="${m.can_down?'下移':'受依赖约束，不能下移'}">↓</button>`+
+        `<button class="cpw-switch" data-toggle="${esc(m.id)}" role="switch" aria-checked="true" title="从流水线移除"><i></i></button>`+
+      `</div></article>`+
+      (i<active.length-1?`<div class="cpw-connector"><span>处理后 ${n((metricFor(m.id)||{}).after||0)} tokens</span></div>`:'');
+  }).join(''):'<div class="cpw-empty">流水线还是空的，从右侧候选加入模块。</div>';
+  const candRows=list=>list.map(c=>{
+    const btn=c.can_add?`<button class="cpw-add" data-toggle="${esc(c.id)}">＋ 加入</button>`:`<span class="cpw-unavail">${esc(c.status||'不可用')}</span>`;
+    return `<div class="cpw-cand${c.can_add?'':' blocked'}"><div class="cpw-cand-copy"><div class="cpw-cand-name">${esc(c.label)}</div><div class="cpw-cand-desc">${esc(c.description||'')} · ${esc(c.source_label||'')}</div></div>${btn}</div>`;
+  }).join('');
+  return `<div class="cpw-stage-note">${cur.note?esc(cur.note):''}</div>`+
+    `<section class="cpw-card" style="margin-top:8px">`+
+      `<div class="cpw-row-between"><div class="cpw-card-title">样例预览 · 整条流水线</div><div class="cpw-muted">仅内存模拟，不触碰真实会话</div></div>`+
+      `<div class="cpw-prev">`+
+        `<div class="cpw-prev-row"><div class="cpw-prev-head"><span>处理前</span><b>${n(beforeTokens)} tokens</b></div><div class="cpw-stack">${stackHtml(kindTotals(beforeItems),base)}</div></div>`+
+        `<div class="cpw-prev-row"><div class="cpw-prev-head"><span>处理后</span><b>${n(afterTokens)} tokens</b><span class="cpw-delta-badge ${delta<0?'good':delta>0?'warm':''}">${delta===0?'±0':(delta>0?'+':'')+n(delta)}</span></div><div class="cpw-stack saved">${stackHtml(kindTotals(afterItems),base)}</div></div>`+
+      `</div>`+
+      `<div class="cpw-legend"><span><i class="cpw-sw" style="background:${COLORS.system}"></i>系统提示</span><span><i class="cpw-sw" style="background:${COLORS.user}"></i>用户消息</span><span><i class="cpw-sw" style="background:${COLORS.assistant}"></i>助手回复</span><span><i class="cpw-sw" style="background:${COLORS['tool-call']}"></i>工具调用</span><span><i class="cpw-sw" style="background:${COLORS['tool-result']}"></i>工具结果</span></div>`+
+    `</section>`+
+    `<div class="cpw-main" style="margin-top:10px">`+
+      `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">处理步骤 <span class="cpw-count">${active.length}</span></div><div class="cpw-muted">拖动 ⠿ 或 ↑↓ 调整顺序 · 点步骤看效果</div></div><div class="cpw-list" id="pipelineList">${rows}</div></section>`+
+      `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">候选模块</div><div class="cpw-muted">${addable.length} 个可加入</div></div>`+
+        (addable.length?`<div class="cpw-group-title">可加入当前阶段 <span>${addable.length}</span></div>${candRows(addable)}`:'<div class="cpw-empty" style="margin-top:8px">当前阶段没有可加入的模块。</div>')+
+        (blocked.length?`<div class="cpw-group-title blocked">暂不可用 <span>${blocked.length}</span></div>${candRows(blocked)}`:'')+
+      `</section>`+
+    `</div>`;
+}
+function renderBudget(){
+  const groups=state.groups||[];
+  const lines=state.lines||[];
+  const resolvers=state.resolvers||[];
+  const effective=Math.max(1,Number(state.effective_window||1));
+  const sample=Number(state.sample_tokens||0);
+  const preview=state.preview||{};
+  const checkpoints=preview.checkpoints||[];
+  const group=groups.find(g=>g.id===selectedGroup)||groups[0]||null;
+  const marks=lines.map(l=>`<div class="cpw-axis-mark${l.group===selectedGroup?' selected':''}" data-mark="${esc(l.key)}" data-group="${esc(l.group)}" style="left:${pct(l.percent)}%;background:${LINE_COLORS[l.style]||LINE_COLORS.line};color:${LINE_COLORS[l.style]||LINE_COLORS.line}" title="${esc(l.label)} ${l.percent}%"></div>`).join('');
+  const ticks=checkpoints.map(c=>`<button class="cpw-axis-tick${c.id===selectedTier?' selected':''}" data-select="${esc(c.id)}" style="left:${pct(Number(c.tokens||0)*100/effective)}%" title="${esc(c.label)} · ${pct(Number(c.tokens||0)*100/effective).toFixed(1)}%"></button>`).join('');
+  const legend=lines.length?`<div class="cpw-axis-legend">${lines.map(l=>`<button class="${l.group===selectedGroup?'selected':''}" data-selectgroup="${esc(l.group)}"><i style="background:${LINE_COLORS[l.style]||LINE_COLORS.line}"></i>${esc(l.label)} <b>${l.percent}%</b></button>`).join('')}</div>`:'';
+  const groupRows=groups.length?groups.map((g,i)=>{
+    const line=g.line;
+    return `<div class="cpw-step no-grip${g.id===selectedGroup?' selected':''}" data-group="${esc(g.id)}">`+
+      `<span class="cpw-num">${String(i+1).padStart(2,'0')}</span>`+
+      `<div class="cpw-step-copy"><div class="cpw-step-name"><i class="cpw-bdot" style="background:${line?(LINE_COLORS[line.style]||LINE_COLORS.line):'#94a3b8'}"></i>${esc(g.label)}</div><div class="cpw-step-desc">${line?esc(line.label)+' '+line.percent+'% · ':''}${esc(g.source)}</div></div>`+
+      `<span class="cpw-unavail">已启用</span>`+
+    `</div>`;
+  }).join(''):'<div class="cpw-empty">没有插件声明阈值字段。</div>';
+  const fieldsHtml=group?group.fields.map(f=>{
+    if(f.type==='select'){
+      return `<div class="cpw-field"><span>${esc(f.label)}</span>${picker(f.key,f.value,f.options||[],f.label)}</div>`;
+    }
+    return `<label class="cpw-field"><span>${esc(f.label)}</span><input type="number" data-field="${esc(f.key)}" value="${esc(f.percent_value)}" min="1" max="100"><span class="cpw-unit">%</span></label>`;
+  }).join(''):'<div class="cpw-empty">选择一个阈值模块查看字段。</div>';
+  const resolverPicker=picker('resolver',state.resolver||'',resolvers.map(r=>({value:r.id,label:r.label+(r.missing?' · 缺少 '+r.missing:'')})),'预算策略');
+  const note=state.threshold_order_ok===false?'交接线必须高于压缩线，请先调整阈值顺序。':'标尺按可用容量计满格；拖动刻度线或输入百分比调整阈值，压缩线（红）与交接线（橙）顺序必须正确。';
+  return `<section class="cpw-card" style="margin-top:8px">`+
+      `<div class="cpw-row-between"><div class="cpw-card-title">压缩效果预览</div><div class="cpw-muted">样例占用 <b>${pct(sample/effective*100).toFixed(1)}%</b> · 可用容量 <b>100%</b></div></div>`+
+      `<div class="cpw-axis" id="budgetAxis"><div class="cpw-axis-fill" style="width:${pct(sample/effective*100)}%"></div>${marks}${ticks}</div>`+
+      `<div class="cpw-axis-labels"><span>0</span><span>样例占用 ${pct(sample/effective*100).toFixed(1)}%</span><span>可用容量 100%</span></div>`+
+      legend+
+    `</section>`+
+    `<div class="cpw-main" style="margin-top:10px">`+
+      `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">阈值模块 <span class="cpw-count">${groups.length}</span></div><div class="cpw-muted">选中高亮 · 轴上拖拽刻度线改阈值</div></div><div class="cpw-list" id="budgetList">${groupRows}</div>`+
+        `<div class="cpw-muted" style="margin-top:10px">预算策略</div><div class="cpw-field" style="margin-top:6px"><span>策略</span>${resolverPicker}</div>`+
+        `<div class="cpw-note">${esc(state.reason||'')}</div>`+
+      `</section>`+
+      `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">${group?esc(group.label):'阈值字段'}</div><div class="cpw-muted">${group?esc(group.source):''}</div></div><div class="cpw-fields">${fieldsHtml}</div>`+
+        `<div class="cpw-note ${state.threshold_order_ok===false?'warn':''}">${esc(note)}</div>`+
+      `</section>`+
+    `</div>`;
+}
+function render(s){
+  state=s||{};
+  page=state.page||'steps';
+  stage=state.stage||'send';
+  selectedTier=state.selected_tier||'';
+  selectedGroup=state.selected_group||'';
+  const dirty=!!state.dirty;
+  const ok=state.threshold_order_ok!==false;
+  const pages=[{id:'ingest',label:'工具结果入库'},{id:'send',label:'发送前'},{id:'budget',label:'预算触发'}];
+  const tabs=pages.map(p=>{
+    const active=p.id==='budget'?page==='budget':(page!=='budget'&&stage===p.id);
+    const attr=p.id==='budget'?'data-page="budget"':`data-stage="${p.id}"`;
+    return `<button class="cpw-ptab${active?' active':''}" ${attr}>${p.label}</button>`;
+  }).join('');
+  root.innerHTML=`<main class="cpw">`+
+    `<header class="cpw-head"><div><div class="cpw-title">上下文流水线</div><div class="cpw-sub">工具结果入库与发送前决定怎么处理，预算触发决定何时触发</div></div>`+
+    `<div class="cpw-head-actions"><span class="cpw-state${dirty?' dirty':''}">${dirty?'草稿待应用':'已同步'}</span>`+
+    `<button class="cpw-btn" data-action="reset" ${dirty?'':'disabled'}>撤销</button>`+
+    `<button class="cpw-btn primary" data-action="apply" ${dirty&&ok?'':'disabled'}>应用更改</button></div></header>`+
+    `<div class="cpw-ptabs">${tabs}</div>`+
+    (state.message?`<div class="cpw-msg" role="status">${esc(state.message)}</div>`:'')+
+    (page==='budget'?renderBudget():renderSteps())+
+  `</main>`;
+  bind();
+  reportHeight();
+}
 function bind(){
- root.querySelectorAll('[data-expand]').forEach(card=>{
-  const toggle=()=>{const expanded=card.getAttribute('aria-expanded')!=='true';card.setAttribute('aria-expanded',String(expanded));card.classList.toggle('expanded',expanded);};
-  card.addEventListener('click',toggle);
-  card.addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();toggle();}});
- });
- root.querySelectorAll('[data-stage]').forEach(b=>b.addEventListener('click',()=>action('stage:'+b.dataset.stage)));
- root.querySelectorAll('[data-select]').forEach(b=>b.addEventListener('click',()=>{compareMode='selected';action('select:'+b.dataset.select)}));
- root.querySelectorAll('[data-toggle]').forEach(b=>b.addEventListener('click',()=>action('toggle:'+b.dataset.toggle)));
- root.querySelectorAll('[data-move]').forEach(b=>b.addEventListener('click',()=>action('move:'+b.dataset.move)));
- root.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>action(b.dataset.action)));
- root.querySelectorAll('[data-compare]').forEach(b=>b.addEventListener('click',()=>{compareMode=b.dataset.compare;render(state)}));
- root.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>{viewMode=b.dataset.view; const node=el('.cp-code'); if(node)node.innerHTML=renderCode();root.querySelectorAll('[data-view]').forEach(x=>x.setAttribute('aria-selected',String(x===b)));}));
- root.querySelectorAll('[data-setting]').forEach(node=>node.addEventListener('change',()=>sendValue(node.dataset.setting,node.value)));
- root.querySelectorAll('[data-module]').forEach(row=>{
-  row.addEventListener('dragstart',event=>{
-   draggedTier=row.dataset.module;
-   row.classList.add('dragging');
-   event.dataTransfer?.setData('text/plain',draggedTier);
-   if(event.dataTransfer)event.dataTransfer.effectAllowed='move';
-  });
-  row.addEventListener('dragover',event=>{if(!draggedTier||draggedTier===row.dataset.module)return;event.preventDefault();row.classList.add('drop-target')});
-  row.addEventListener('dragleave',()=>row.classList.remove('drop-target'));
-  row.addEventListener('drop',event=>{
-   event.preventDefault();
-   const source=event.dataTransfer?.getData('text/plain')||draggedTier, target=row.dataset.module;
-   const order=Array.from(root.querySelectorAll('[data-module]')).map(item=>item.dataset.module);
-   const from=order.indexOf(source), to=order.indexOf(target);
-   if(from>=0&&to>=0&&from!==to){order.splice(from,1);order.splice(to,0,source);action('reorder:'+order.join('|'))}
-   row.classList.remove('drop-target');
-  });
-  row.addEventListener('dragend',()=>{draggedTier='';row.classList.remove('dragging');root.querySelectorAll('.cp-module').forEach(item=>item.classList.remove('drop-target'))});
- });
+  root.querySelectorAll('[data-page]').forEach(b=>b.addEventListener('click',()=>action('page:'+b.dataset.page)));
+  root.querySelectorAll('[data-stage]').forEach(b=>b.addEventListener('click',()=>action('stage:'+b.dataset.stage)));
+  root.querySelectorAll('[data-select]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('select:'+b.dataset.select)}));
+  root.querySelectorAll('[data-selectgroup]').forEach(b=>b.addEventListener('click',()=>action('selectgroup:'+b.dataset.selectgroup)));
+  root.querySelectorAll('[data-move]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('move:'+b.dataset.move)}));
+  root.querySelectorAll('[data-toggle]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('toggle:'+b.dataset.toggle)}));
+  root.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>action(b.dataset.action)));
+  root.querySelectorAll('[data-field]').forEach(el=>el.addEventListener('change',()=>sendValue(el.dataset.field,el.value)));
+  root.querySelectorAll('.cpw-step[data-id]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button'))return;action('select:'+row.dataset.id)}));
+  root.querySelectorAll('.cpw-step[data-group]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button'))return;action('selectgroup:'+row.dataset.group)}));
 }
-window.connectSettings=function(transport){ if(bridge)return; new QWebChannel(transport,function(channel){ bridge=channel.objects.settings; bridge.state(function(raw){try{const parsed=JSON.parse(raw);render(parsed.values||{});}catch(e){root.textContent='上下文设置加载失败';}}); }); };
-window.contextUpdate=function(next){const old=el('.cp');if(old){old.classList.add('leaving');old.style.opacity='.35';old.style.transform='translateY(-4px)';}setTimeout(()=>render(next),120);};
+let drag=null, dragMark=null;
+root.addEventListener('mousedown',e=>{
+  const grip=e.target.closest('[data-grip]');
+  if(grip){
+    const row=grip.closest('.cpw-step[data-id]');
+    if(!row) return;
+    const rows=Array.from(root.querySelectorAll('#pipelineList .cpw-step[data-id]'));
+    const rects=rows.map(r=>{const b=r.getBoundingClientRect();return {top:b.top,bottom:b.bottom,mid:(b.top+b.bottom)/2}});
+    const from=rows.indexOf(row);
+    let step=0;
+    if(rects.length>1){ step=from<rects.length-1?rects[from+1].top-rects[from].top:rects[from].top-rects[from-1].top; }
+    drag={row,rows,rects,from,step,startY:e.clientY,newIndex:from};
+    row.classList.add('dragging');
+    const listEl=row.closest('.cpw-list');
+    if(listEl) listEl.classList.add('dragging-list');
+    e.preventDefault();
+    return;
+  }
+  const mark=e.target.closest('[data-mark]');
+  if(mark){
+    dragMark={key:mark.dataset.mark,group:mark.dataset.group,ratio:null};
+    e.preventDefault();
+  }
+});
+document.addEventListener('mousemove',e=>{
+  if(drag){
+    const dy=e.clientY-drag.startY;
+    drag.row.style.transform=`translateY(${dy}px) scale(1.015)`;
+    const center=drag.rects[drag.from].mid+dy;
+    let newIndex=0;
+    for(let i=0;i<drag.rows.length;i++){ if(i===drag.from) continue; if(center>drag.rects[i].mid) newIndex++; }
+    drag.newIndex=newIndex;
+    drag.rows.forEach((r,idx)=>{
+      if(idx===drag.from) return;
+      let shift=0;
+      if(drag.from<newIndex && idx>drag.from && idx<=newIndex) shift=-drag.step;
+      else if(drag.from>newIndex && idx>=newIndex && idx<drag.from) shift=drag.step;
+      r.style.transform=shift?`translateY(${shift}px)`:'';
+    });
+  }
+  if(dragMark){
+    const axis=root.querySelector('#budgetAxis');
+    if(!axis) return;
+    const rect=axis.getBoundingClientRect();
+    if(!rect.width) return;
+    const ratio=Math.max(0,Math.min(1,(e.clientX-rect.left)/rect.width));
+    dragMark.ratio=ratio;
+    root.querySelectorAll('[data-mark]').forEach(m=>{if(m.dataset.mark===dragMark.key)m.style.left=(ratio*100).toFixed(2)+'%'});
+  }
+});
+document.addEventListener('mouseup',()=>{
+  if(drag){
+    const ids=drag.rows.map(r=>r.dataset.id);
+    const from=drag.from, to=drag.newIndex;
+    drag.rows.forEach(r=>{r.style.transform='';r.classList.remove('dragging')});
+    const listEl=drag.row.closest('.cpw-list');
+    if(listEl) listEl.classList.remove('dragging-list');
+    if(to!==from && to>=0 && to<ids.length){
+      const moved=ids.splice(from,1)[0];
+      ids.splice(to,0,moved);
+      action('reorder:'+ids.join('|'));
+    }else{
+      render(state);
+    }
+    drag=null;
+  }
+  if(dragMark){
+    const ratio=dragMark.ratio;
+    const group=dragMark.group;
+    if(ratio!=null){
+      const line=(state.lines||[]).find(l=>l.key===dragMark.key);
+      const field=fieldForLine(line);
+      if(field){
+        const effective=Number(state.effective_window||1);
+        const window=Number(state.window||1);
+        const tokens=ratio*effective;
+        let value;
+        if(field.scale==='percent') value=Math.round(tokens/(field.of==='effective'?effective:window)*100);
+        else value=Math.round(tokens/window*100);
+        value=Math.max(1,Math.min(100,value));
+        if(field.min!=null) value=Math.max(field.min,value);
+        if(field.max!=null) value=Math.min(field.max,value);
+        sendValue(field.key,value);
+      }
+    }
+    if(group) action('selectgroup:'+group);
+    dragMark=null;
+  }
+});
+root.addEventListener('click',e=>{
+  const toggle=e.target.closest('[data-picker-toggle]');
+  if(toggle){
+    if(toggle.getAttribute('aria-expanded')==='true') closePickers(); else openPicker(toggle);
+    e.preventDefault(); e.stopPropagation();
+    return;
+  }
+  const option=e.target.closest('[data-picker-option]');
+  if(option){
+    sendValue(option.dataset.pickerOption, option.dataset.value);
+    closePickers();
+    e.preventDefault(); e.stopPropagation();
+    return;
+  }
+  if(!e.target.closest('.cpw-picker')) closePickers();
+});
+root.addEventListener('keydown',e=>{
+  const pickerRoot=e.target.closest('.cpw-picker');
+  if(!pickerRoot) return;
+  const toggle=pickerRoot.querySelector('[data-picker-toggle]');
+  const options=Array.from(pickerRoot.querySelectorAll('[data-picker-option]'));
+  const current=options.indexOf(e.target.closest('[data-picker-option]'));
+  if(e.key==='Escape'){
+    closePickers();
+    if(toggle) toggle.focus();
+    e.preventDefault();
+  }else if((e.key==='ArrowDown'||e.key==='ArrowUp')&&e.target===toggle){
+    openPicker(toggle);
+    e.preventDefault();
+  }else if(current>=0&&(e.key==='ArrowDown'||e.key==='ArrowUp'||e.key==='Home'||e.key==='End')){
+    const next=e.key==='Home'?0:e.key==='End'?options.length-1:(current+(e.key==='ArrowDown'?1:options.length-1))%options.length;
+    if(options[next]) options[next].focus();
+    e.preventDefault();
+  }
+});
+window.connectSettings=function(transport){
+  if(bridge)return;
+  new QWebChannel(transport,function(channel){
+    bridge=channel.objects.settings;
+    bridge.state(function(raw){try{const parsed=JSON.parse(raw);render(parsed.values||{});}catch(e){root.textContent='上下文设置加载失败';}});
+  });
+};
+window.contextUpdate=function(next){render(next);};
 window.contextTheme=function(css){const theme=document.getElementById('theme');if(theme)theme.textContent=css;};
-window.addEventListener('resize',()=>requestAnimationFrame(()=>bridge&&bridge.reportHeight&&bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height))));
+window.addEventListener('resize',reportHeight);
 if(window.qt&&qt.webChannelTransport)window.connectSettings(qt.webChannelTransport);
 })();
 """
 
 
 class ContextPipelinePage(SettingsWebPage):
-    """Servo 驱动的上下文控制台。配置由同一注册表解释并应用于真实请求。"""
+    """Servo 驱动的上下文流水线工作台。配置由插件声明驱动，并应用于真实请求。"""
 
     def __init__(self, settings_card, parent=None):
         self.settings_card = settings_card
         self.registry = ContextPolicyRegistry.get_instance()
-        self.stage = "ingest"
+        self.page = "steps"
+        self.stage = "send"
         self.draft = self.registry.layout
         self.selected_tier = ""
+        self.selected_group = ""
         self._message = ""
         self._preview_temp_dir: TemporaryDirectory | None = None
         self._saved_values = self._load_settings()
@@ -496,18 +492,141 @@ class ContextPipelinePage(SettingsWebPage):
         self.setMinimumHeight(320)
 
     @staticmethod
-    def _load_settings():
+    def _threshold_groups() -> list[dict[str, Any]]:
+        """从已启用插件的 config_schema 收集带 pipeline 声明的字段，按 group 分组。"""
+        try:
+            from app.plugins.managers.plugin_manager import PluginManager
+            from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+
+            manager = PluginManager.get_instance()
+            schemas = PluginConfigRegistry.get_instance()
+        except Exception as exc:
+            logger.warning(f"[ContextPipelinePage] 读取插件配置声明失败: {exc}")
+            return []
+        groups: list[dict[str, Any]] = []
+        for plugin in manager.list_plugins():
+            try:
+                if not manager.is_enabled(plugin.name) or getattr(plugin, "load_blocked", False):
+                    continue
+            except Exception:
+                continue
+            schema = schemas.get(plugin.name)
+            if schema is None:
+                continue
+            fields = [f for f in schema.fields if isinstance(getattr(f, "pipeline", None), dict)]
+            if not fields:
+                continue
+            grouped: dict[str, list[Any]] = {}
+            for field in fields:
+                gid = str(field.pipeline.get("group") or plugin.name)
+                grouped.setdefault(gid, []).append(field)
+            display = plugin.manifest.get("display_name")
+            if isinstance(display, dict):
+                label = str(display.get("zh") or next(iter(display.values()), plugin.name))
+            else:
+                label = str(display or schema.title or plugin.name)
+            for gid, gfields in grouped.items():
+                groups.append({
+                    "id": f"{plugin.name}:{gid}",
+                    "plugin": plugin.name,
+                    "label": label if len(grouped) == 1 else f"{label} · {gid}",
+                    "source": plugin.name,
+                    "fields": gfields,
+                })
+        return groups
+
+    def _load_settings(self) -> dict[str, Any]:
         from app.plugins.managers.plugin_config_store import PluginConfigStore
 
         store = PluginConfigStore()
-        codex = store.effective_values("codex-context")
-        handoff = store.effective_values("system-handoff")
-        return {
-            "effective": _int(codex.get("codex_effective_percent"), 95),
-            "compact": _int(codex.get("codex_auto_compact_limit"), 0),
-            "unit": str(codex.get("codex_compact_unit", "auto") or "auto"),
-            "handoff": _int(handoff.get("handoff_threshold_percent"), 95),
-        }
+        values: dict[str, Any] = {}
+        for group in self._threshold_groups():
+            try:
+                raw = store.effective_values(group["plugin"])
+            except Exception:
+                raw = {}
+            for field in group["fields"]:
+                values[f"{group['plugin']}::{field.key}"] = raw.get(field.key, field.default)
+        return values
+
+    @staticmethod
+    def _percent_value(group: dict, field: Any, values: dict, window: int) -> int:
+        """字段当前值换算成百分比（预算触发页统一按百分比显示）。"""
+        pipeline = field.pipeline
+        value = _int(values.get(f"{group['plugin']}::{field.key}"), _int(field.default, 0))
+        scale = str(pipeline.get("scale") or "tokens")
+        if scale == "percent":
+            return value
+        if scale == "auto":
+            unit = "auto"
+            unit_field = pipeline.get("unit_field")
+            if unit_field:
+                unit = str(values.get(f"{group['plugin']}::{unit_field}", "auto") or "auto")
+            if unit == "percent" or (unit == "auto" and 0 < value <= 100):
+                return value
+            if value <= 0:
+                return 90
+            return round(value * 100 / max(1, window))
+        return round(value * 100 / max(1, window))
+
+    @staticmethod
+    def _line_tokens(window: int, effective: int, value: int, pipeline: dict, group: dict, values: dict) -> int | None:
+        scale = str(pipeline.get("scale") or "tokens")
+        of = str(pipeline.get("of") or "window")
+        if scale == "auto":
+            unit = "auto"
+            unit_field = pipeline.get("unit_field")
+            if unit_field:
+                unit = str(values.get(f"{group['plugin']}::{unit_field}", "auto") or "auto")
+            if unit == "percent" or (unit == "auto" and 0 < value <= 100):
+                return window * min(max(value, 0), 100) // 100
+            if value <= 0:
+                return window * 9 // 10
+            return value
+        if scale == "percent":
+            base = effective if of == "effective" else window
+            return base * min(max(value, 0), 100) // 100
+        return value
+
+    def _thresholds(self, groups: list[dict[str, Any]], values: dict[str, Any]):
+        config = self._llm_config()
+        try:
+            from app.core.modelmeta.model_capabilities import resolve_context_limit
+
+            window = int(resolve_context_limit(config) or 128000)
+        except Exception:
+            window = 128000
+        effective = window
+        for group in groups:
+            for field in group["fields"]:
+                pipeline = field.pipeline
+                if pipeline.get("role") != "capacity":
+                    continue
+                value = _int(values.get(f"{group['plugin']}::{field.key}"), _int(field.default, 100))
+                if pipeline.get("scale") == "percent":
+                    effective = max(1, window * max(1, min(100, value)) // 100)
+                else:
+                    effective = max(1, value)
+        lines: list[dict[str, Any]] = []
+        for group in groups:
+            for field in group["fields"]:
+                pipeline = field.pipeline
+                if pipeline.get("role") != "line":
+                    continue
+                value = _int(values.get(f"{group['plugin']}::{field.key}"), _int(field.default, 0))
+                tokens = self._line_tokens(window, effective, value, pipeline, group, values)
+                if tokens is None:
+                    continue
+                lines.append({
+                    "group": group["id"],
+                    "key": f"{group['plugin']}::{field.key}",
+                    "label": field.label,
+                    "style": str(pipeline.get("style") or "line"),
+                    "tokens": int(tokens),
+                    "value": int(value),
+                    "percent": round(min(100.0, tokens * 100.0 / max(1, effective)), 2),
+                })
+        return window, effective, lines
 
     def document(self):
         html = _document({}, extra_style=_STYLE, extra_script=_SCRIPT, auto_connect=False)
@@ -537,6 +656,7 @@ class ContextPipelinePage(SettingsWebPage):
             from app.plugins.managers.plugin_manager import PluginManager
 
             manager = PluginManager.get_instance()
+            registered_tiers = self.registry.tiers()
             modules = []
             for plugin in manager.list_plugins():
                 if not plugin.has_component("context_tiers"):
@@ -546,6 +666,15 @@ class ContextPipelinePage(SettingsWebPage):
                     plugin_source = f"plugin:{plugin.name}"
                     registered_source = registered_sources.get(item.id, "")
                     if registered_source == plugin_source:
+                        continue
+                    # 组件项 id 是文件名 stem，注册 id 是 tier 类属性（如 tool_shape.py → tool_result_shape）。
+                    # 按同插件已注册 tier 的 label 兜底识别，避免把已注册层误报为未注册。
+                    item_label = (item.label or "").split("·")[-1].strip()
+                    if item_label and any(
+                        registered_sources.get(tier_id) == plugin_source
+                        and getattr(tier, "label", "") == item_label
+                        for tier_id, tier in registered_tiers.items()
+                    ):
                         continue
                     if not manager.is_enabled(plugin.name):
                         status = "所属插件未启用"
@@ -616,49 +745,29 @@ class ContextPipelinePage(SettingsWebPage):
             widget = widget.parentWidget()
         return {"模型名称": "gpt-4", "context_limit": 8192}
 
-    def _codex_values(self):
-        values = self._draft_values
-        return {
-            "codex_effective_percent": values["effective"],
-            "codex_auto_compact_limit": values["compact"],
-            "codex_compact_unit": values["unit"],
-        }
-
-    def _thresholds(self):
-        config = self._llm_config()
-        values = self._draft_values
-        try:
-            from app.core.modelmeta.model_capabilities import resolve_context_limit
-            import importlib
-
-            resolver_type = importlib.import_module("plugins.codex-context.budget_resolvers.codex").CodexBudgetResolver
-            resolved = resolver_type.resolve_config(config, "", self._codex_values())
-            window = resolve_context_limit(config)
-            effective = int(resolved.window_tokens or resolved.budget)
-            compact = int(resolved.compact_tokens or resolved.target_tokens)
-        except Exception:
-            window, effective, compact = 128000, 121600, 115200
-        handoff = effective * min(99, max(50, _int(values["handoff"], 95))) // 100
-        return window, effective, compact, handoff
-
     def _state(self):
+        groups = self._threshold_groups()
+        values = self._draft_values
+        window, effective, lines = self._thresholds(groups, values)
         plan = self.registry.describe(self.stage, self.draft)
         if self.selected_tier not in {tier.id for tier in plan.chain}:
             self.selected_tier = plan.chain[0].id if plan.chain else ""
-        window, effective, compact, handoff = self._thresholds()
-        stages = []
+        group_ids = [group["id"] for group in groups]
+        if self.selected_group not in group_ids:
+            self.selected_group = group_ids[0] if group_ids else ""
         registered_sources = {key: source for key, (_tier, source) in plan.tiers.items()}
         installed_unregistered = self._unregistered_context_modules(registered_sources)
-        stage_labels = {"ingest": "入库", "send": "发送", "ui": "界面预览"}
-        for key, label in (("ingest", "入库"), ("send", "发送"), ("ui", "界面预览")):
+        stages = []
+        for key, label in (("ingest", "工具结果入库"), ("send", "发送前")):
             current = self.registry.describe(key, self.draft)
             active = {tier.id: tier for tier in current.chain}
-            # 候选区展示全部已注册层，跨阶段项保留可见并标明支持阶段。
+            active_ids = [tier.id for tier in current.chain]
             all_items = list(current.tiers.values())
             source_by_id = {tier.id: source for tier, source in all_items}
             rows = []
             ordered = list(current.chain)
             ordered.extend(sorted((tier for tier, _source in all_items if tier.id not in active), key=lambda t: t.order))
+            stage_labels = {"ingest": "工具结果入库", "send": "发送前", "ui": "界面估算"}
             for tier in ordered:
                 tier_active = tier.id in active
                 tier_stages = tuple(getattr(tier, "stages", ()))
@@ -692,6 +801,8 @@ class ContextPipelinePage(SettingsWebPage):
                     "active": tier_active,
                     "enabled": tier.id not in self.draft.excluded,
                     "can_add": can_add,
+                    "can_up": tier_active and self._can_move(key, active_ids, active_ids.index(tier.id), -1),
+                    "can_down": tier_active and self._can_move(key, active_ids, active_ids.index(tier.id), 1),
                     "selected": tier.id == self.selected_tier,
                     "status": status,
                     "source_label": source.removeprefix("plugin:") or "内置",
@@ -703,43 +814,67 @@ class ContextPipelinePage(SettingsWebPage):
                 "label": label,
                 "items": rows,
                 "note": f"{len(current.chain)} 个运行步骤 · 按依赖与顺序执行",
-                "safety_title": "纯内存预览" if key != "ingest" else "临时目录试跑",
-                "safety": (
-                    "入库步骤按运行时规则处理样例。长结果写入系统临时目录，不接触会话数据；下一次试跑或页面销毁时清理。未明确标记可预览的插件层会跳过。"
-                    if key == "ingest" else
-                    "样例经选定层逐步投影，不调用模型、不保存检查点、不触碰真实会话。"
-                ),
             })
         resolvers = []
         for key, (resolver, _source) in sorted(plan.resolvers.items()):
             missing = [name for name in getattr(resolver, "required_tiers", ()) if name not in plan.tiers or name in self.draft.excluded]
             resolvers.append({"id": key, "label": getattr(resolver, "label", key), "missing": ", ".join(missing)})
         preview = self._preview(plan)
+        compact = next((line for line in lines if line["style"] == "compact"), None)
+        handoff = next((line for line in lines if line["style"] == "handoff"), None)
+        order_ok = not (compact and handoff and handoff["tokens"] <= compact["tokens"])
+        unit_fields = {
+            (group["plugin"], str(field.pipeline.get("unit_field")))
+            for group in groups
+            for field in group["fields"]
+            if field.pipeline.get("unit_field")
+        }
         return {
-            "draft": {**self._draft_values, "resolver": self.draft.resolver},
-            "dirty": self._dirty(),
+            "page": self.page,
             "stage": self.stage,
+            "dirty": self._dirty(),
             "selected_tier": self.selected_tier,
+            "selected_group": self.selected_group,
             "stages": stages,
+            "groups": [
+                {
+                    "id": group["id"],
+                    "label": group["label"],
+                    "plugin": group["plugin"],
+                    "source": group["source"],
+                    "fields": [
+                        {
+                            "key": f"{group['plugin']}::{field.key}",
+                            "label": field.label,
+                            "type": field.type,
+                            "value": values.get(f"{group['plugin']}::{field.key}", field.default),
+                            "percent_value": self._percent_value(group, field, values, window),
+                            "min": field.min,
+                            "max": field.max,
+                            "options": [{"value": v, "label": l} for v, l in field.options],
+                            "role": field.pipeline.get("role"),
+                            "scale": field.pipeline.get("scale", ""),
+                            "of": field.pipeline.get("of", ""),
+                            "description": field.description,
+                        }
+                        for field in group["fields"]
+                        if not (field.pipeline.get("role") == "plain" and (group["plugin"], field.key) in unit_fields)
+                    ],
+                    "line": next((line for line in lines if line["group"] == group["id"]), None),
+                }
+                for group in groups
+            ],
+            "lines": lines,
             "resolvers": [{"id": "", "label": "自动选择", "missing": ""}, *resolvers],
+            "resolver": self.draft.resolver,
             "reason": plan.reason,
             "window": window,
             "effective_window": effective,
-            "compact_line": compact,
-            "handoff_line": handoff,
-            "threshold_order_ok": handoff > compact,
-            "threshold_note": self._threshold_note(window, effective, compact, handoff),
+            "threshold_order_ok": order_ok,
             "preview": preview,
             "sample_tokens": preview.get("sample_tokens", 0),
             "message": self._message,
         }
-
-    def _threshold_note(self, window, effective, compact, handoff):
-        unit = self._draft_values["unit"]
-        meaning = "原始窗口的百分比" if unit == "percent" or (unit == "auto" and 0 < self._draft_values["compact"] <= 100) else "绝对 Token 值"
-        if not self._draft_values["compact"]:
-            meaning = "自动按原始窗口 90% 计算"
-        return f"标尺按有效容量计满格。模型原始窗口 {window:,} tokens，压缩线 {compact:,} tokens；交接线按有效容量百分比换算为 {handoff:,} tokens。Codex 先压缩，仍越过橙线才交接。"
 
     def _sample_context(self):
         system = "你是软件工程助手。遵循当前项目的 API 兼容和测试约束，保留用户目标、关键决策、未解决问题及最近工具结果。"
@@ -777,9 +912,6 @@ class ContextPipelinePage(SettingsWebPage):
         view = pipeline._build_view(
             copy.deepcopy(sample), config, self.stage, system_content="" if ingest else system, resolver=plan.resolver
         )
-        if not ingest and getattr(plan.resolver, "id", "") == "codex":
-            budget = plan.resolver.resolve_config(config, system, self._codex_values())
-            view.budget, view.target_tokens = budget.budget, budget.target_tokens
         view.step_outputs = {}
         if ingest:
             view.session_id = "context-preview"
@@ -836,7 +968,7 @@ class ContextPipelinePage(SettingsWebPage):
         try:
             return self._project_sample(plan)
         except Exception as exc:
-            return {"title": "样例试跑失败", "summary": f"{type(exc).__name__}: {exc}", "metrics": [], "before": "", "after": "", "diff": "检查插件日志获取详细信息。"}
+            return {"title": "样例试跑失败", "summary": f"{type(exc).__name__}: {exc}", "metrics": [], "checkpoints": [], "before_items": [], "after_items": [], "input_tokens": 0, "output_tokens": 0, "selected_before_items": [], "selected_after_items": [], "selected_before_tokens": 0, "selected_after_tokens": 0, "sample_tokens": 0}
 
     def _dirty(self):
         return self.draft != self.registry.layout or self._draft_values != self._saved_values
@@ -845,23 +977,51 @@ class ContextPipelinePage(SettingsWebPage):
         if self._view is not None:
             self.call_js("contextUpdate", self._state())
 
+    def _field_by_key(self, key: str):
+        plugin, _, field_key = key.partition("::")
+        for group in self._threshold_groups():
+            if group["plugin"] != plugin:
+                continue
+            for field in group["fields"]:
+                if field.key == field_key:
+                    return field
+        return None
+
     def _write_value(self, key, raw):
         try:
             value = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
             value = raw
-        if key in self._draft_values and key != "unit":
-            self._draft_values[key] = _int(value, self._draft_values[key])
-        elif key == "unit" and value in ("auto", "percent", "tokens"):
-            self._draft_values[key] = value
-        elif key == "resolver":
+        if key == "resolver":
             self.draft = replace(self.draft, resolver=str(value or ""))
-        if key == "effective":
-            self._draft_values[key] = max(1, min(100, self._draft_values[key]))
-        elif key == "handoff":
-            self._draft_values[key] = max(50, min(99, self._draft_values[key]))
-        elif key == "compact":
-            self._draft_values[key] = max(0, min(10_000_000, self._draft_values[key]))
+        elif key in self._draft_values:
+            field = self._field_by_key(key)
+            if field is not None and field.type == "number":
+                value = _int(value, _int(self._draft_values.get(key), 0))
+                pipeline = field.pipeline or {}
+                if pipeline.get("role") in ("line", "capacity"):
+                    # 预算触发页统一按百分比编辑：夹到 1~100，auto 单位字段同步改为 percent
+                    lo = max(1, field.min) if field.min is not None else 1
+                    hi = min(100, field.max) if field.max is not None else 100
+                    value = max(lo, min(hi, value))
+                    if pipeline.get("scale") == "auto":
+                        unit_field = pipeline.get("unit_field")
+                        if unit_field:
+                            plugin, _, _ = key.partition("::")
+                            self._draft_values[f"{plugin}::{unit_field}"] = "percent"
+                else:
+                    if field.min is not None:
+                        value = max(field.min, value)
+                    if field.max is not None:
+                        value = min(field.max, value)
+            elif field is not None and field.type == "select":
+                allowed = {v for v, _label in field.options}
+                if str(value) not in allowed:
+                    return
+                value = str(value)
+            self._draft_values[key] = value
+        else:
+            return
         self._message = "草稿已更新 · 点击「应用更改」后影响后续请求。"
         self._update_js()
 
@@ -873,14 +1033,22 @@ class ContextPipelinePage(SettingsWebPage):
 
     def _action(self, action):
         self._message = ""
-        if action.startswith("stage:"):
+        if action.startswith("page:"):
+            next_page = action.split(":", 1)[1]
+            if next_page in ("steps", "budget"):
+                self.page = next_page
+        elif action.startswith("stage:"):
             next_stage = action.split(":", 1)[1]
-            if next_stage != "ingest":
-                self._clear_preview_artifacts()
-            self.stage = next_stage
-            self.selected_tier = ""
+            if next_stage in ("ingest", "send"):
+                if next_stage != "ingest":
+                    self._clear_preview_artifacts()
+                self.stage = next_stage
+                self.page = "steps"
+                self.selected_tier = ""
         elif action.startswith("select:"):
             self.selected_tier = action.split(":", 1)[1]
+        elif action.startswith("selectgroup:"):
+            self.selected_group = action.split(":", 1)[1]
         elif action.startswith("toggle:"):
             key = action.split(":", 1)[1]
             plan = self.registry.describe(self.stage, self.draft)
@@ -909,6 +1077,17 @@ class ContextPipelinePage(SettingsWebPage):
             self._apply()
         self._update_js()
 
+    def _can_move(self, stage, ids, index, delta):
+        target = index + delta
+        if not 0 <= target < len(ids):
+            return False
+        swapped = list(ids)
+        swapped[index], swapped[target] = swapped[target], swapped[index]
+        rest = [value for value in self.draft.order if value not in swapped]
+        proposed = replace(self.draft, order=tuple(rest + swapped))
+        chain = self.registry.describe(stage, proposed).chain
+        return [tier.id for tier in chain] == swapped
+
     def _move(self, key, delta):
         ids = [tier.id for tier in self.registry.describe(self.stage, self.draft).chain]
         if key not in ids:
@@ -930,24 +1109,26 @@ class ContextPipelinePage(SettingsWebPage):
         self.draft = proposed
 
     def _apply(self):
-        _window, _effective, compact, handoff = self._thresholds()
-        if self.registry.describe("send", self.draft).resolver and handoff <= compact:
+        groups = self._threshold_groups()
+        _window, _effective, lines = self._thresholds(groups, self._draft_values)
+        compact = next((line for line in lines if line["style"] == "compact"), None)
+        handoff = next((line for line in lines if line["style"] == "handoff"), None)
+        if compact and handoff and handoff["tokens"] <= compact["tokens"]:
             self._message = "交接线必须高于压缩线，请先调整阈值顺序。"
             return
         from app.plugins.managers.plugin_config_store import PluginConfigStore
 
         store = PluginConfigStore()
-        codex_values = {
-            "codex_effective_percent": str(self._draft_values["effective"]),
-            "codex_auto_compact_limit": str(self._draft_values["compact"]),
-            "codex_compact_unit": self._draft_values["unit"],
-        }
-        if not store.set_values("codex-context", codex_values):
-            self._message = "保存 Codex 配置失败，请检查日志。"
-            return
-        if not store.set_values("system-handoff", {"handoff_threshold_percent": str(self._draft_values["handoff"])}):
-            self._message = "保存交接配置失败。Codex 配置已保存，其他改动仍保留在草稿。"
-            return
+        by_plugin: dict[str, dict[str, str]] = {}
+        for key, value in self._draft_values.items():
+            plugin, _, field_key = key.partition("::")
+            if not plugin or not field_key:
+                continue
+            by_plugin.setdefault(plugin, {})[field_key] = str(value)
+        for plugin, payload in by_plugin.items():
+            if not store.set_values(plugin, payload):
+                self._message = f"保存 {plugin} 配置失败，请检查日志。"
+                return
         if not self.registry.apply_layout(self.draft):
             self._message = "保存流水线布局失败，流水线尚未应用。"
             return

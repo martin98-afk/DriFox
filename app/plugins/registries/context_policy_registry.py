@@ -59,21 +59,12 @@ class PipelinePlan:
 
 
 def ordered_tiers(chain, order):
-    """仅在参与排序的槽位间换位，保留新插件的默认位置。依赖约束高于用户顺序。"""
+    """用户保存的顺序优先；未在 order 里的槽位按默认 order 补在后面。"""
     chain = sorted(chain, key=lambda t: t.order)
     by_id = {t.id: t for t in chain}
-    preferred = [by_id[key] for key in dict.fromkeys(order) if key in by_id]
-    cursor = iter(preferred)
-    pending = [next(cursor) if t.id in order else t for t in chain]
-    result = []
-    while pending:
-        blocked = {key for t in pending for key in getattr(t, "before", ())}
-        first = next((t for t in pending if t.id not in blocked), None)
-        if first is None:
-            return chain
-        pending.remove(first)
-        result.append(first)
-    return result
+    explicit = [by_id[key] for key in dict.fromkeys(order) if key in by_id]
+    explicit_ids = {t.id for t in explicit}
+    return explicit + [t for t in chain if t.id not in explicit_ids]
 
 
 class ContextPolicyRegistry:
