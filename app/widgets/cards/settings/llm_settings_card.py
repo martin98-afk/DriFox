@@ -166,9 +166,11 @@ def _theme_preview_uri(entry: dict) -> str:
     )
     buffer = QBuffer()
     buffer.open(QIODevice.WriteOnly)
-    if not image.save(buffer, "JPEG", 82):
+    # 透明插图保留透明度，避免 JPEG 黑底盖住各自的主题色。
+    fmt = "PNG" if image.hasAlphaChannel() else "JPEG"
+    if not image.save(buffer, fmt, -1 if fmt == "PNG" else 82):
         return ""
-    uri = "data:image/jpeg;base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
+    uri = f"data:image/{fmt.lower()};base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
     _THEME_PREVIEW_CACHE[source] = (stamp, uri)
     return uri
 
@@ -2222,7 +2224,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     NAV_GROUPS = (
         (
             "账户",
-            (("personal", "个人信息", AppIcon.SETTING),),
+            (("personal", "个人信息", AppIcon.PEOPLE),),
         ),
         (
             "模型与对话",
@@ -2612,15 +2614,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 {
                     # 页面标题已是「供应商」，区块不再重复一层标题
                     "title": "",
-                    "desc": "点击列表项设为默认服务商；添加与编辑沿用原卡片",
+                    "desc": "选择供应商即可将其设为默认供应商。",
                     "rows": [
                         {
                             "type": "providers",
                             "key": "provider_list",
                             "groups": groups,
                             "search_placeholder": "搜索供应商 / 模型",
-                            "empty": "暂无供应商，点「添加」创建",
-                            "add_label": "添加",
+                            "empty": "还没有供应商，添加后即可选择模型。",
+                            "add_label": "添加供应商",
                             "add_action": "provider:add",
                             "total_text": f"共 {len(providers)} 个",
                         }
@@ -3976,7 +3978,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         section.set_list_playing("music_tracks", -1)
 
     def _theme_swatch_options(self) -> list:
-        """当前深浅模式下的主题色块：真实预览图优先，缺图才退回渐变底"""
+        """当前深浅模式下的主题色块：在主题渐变底上叠加预览图"""
         from app.widgets.cards.settings.theme_style_card import collect_theme_entries
 
         is_light = bool(self.cfg.ui_light_mode.value)
@@ -4797,12 +4799,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         nav.setStyleSheet(self._nav_frame_style())
 
         outer = QVBoxLayout(nav)
-        outer.setContentsMargins(5, 7, 6, 4)
+        outer.setContentsMargins(9, 9, 9, 4)
         outer.setSpacing(5)
         self._nav_search = SearchLineEdit(nav)
-        self._nav_search.setPlaceholderText("查找")
+        self._nav_search.setPlaceholderText("搜索设置")
         self._nav_search.setAccessibleName("查找设置页面")
         self._nav_search.setClearButtonEnabled(True)
+        self._nav_search.setStyleSheet(self._nav_search_style())
         self._nav_search.returnPressed.connect(self._open_first_nav_match)
         self._nav_search.searchSignal.connect(self._open_first_nav_match)
         outer.addWidget(self._nav_search)
@@ -4815,7 +4818,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         scroll.setStyleSheet(SystemCardFrame._scroll_style())
 
         body = QWidget()
-        body.setStyleSheet("background: transparent;")
+        body.setObjectName("settingsNavBody")
+        body.setAttribute(Qt.WA_StyledBackground, True)
+        body.setStyleSheet("QWidget#settingsNavBody { background: transparent; }")
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 2, 3, 6)
         body_layout.setSpacing(2)
@@ -4894,6 +4899,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     @staticmethod
     def _resolve_nav_icon(icon_src) -> QIcon:
         """导航图标源 → QIcon：字符串走主题感知资源图标，AppIcon 枚举走动态主题图标"""
+        if isinstance(icon_src, AppIcon):
+            return get_icon(icon_src.value)
         if isinstance(icon_src, str):
             return get_icon(icon_src)
         # FluentIconBase.icon() 在调用瞬间把当前主题烧进静态 QIcon（文件名含颜色），
@@ -5338,6 +5345,20 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             btn.style().polish(btn)
             btn.update()
 
+    @staticmethod
+    def _nav_search_style() -> str:
+        return f"""
+            SearchLineEdit {{
+                {get_font_family_css()} {font_size_css(12)}
+                color: {Colors.TEXT_PRIMARY};
+                background: {Colors.HOVER_BG};
+                border: 1px solid {Colors.BORDER};
+                border-radius: 9px;
+                padding: 4px 8px;
+            }}
+            SearchLineEdit:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
+        """
+
     def _nav_frame_style(self) -> str:
         """导航面板 QSS：面板底 + 导航按钮全部样式（选中态走 active 动态属性）
 
@@ -5390,7 +5411,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 color: {Colors.TEXT_SECONDARY};
                 {font_size_css(11)}
                 font-weight: bold;
-                padding: 12px 8px 4px;
+                padding: 14px 10px 4px;
                 background: transparent;
                 {get_font_family_css()}
             }}
@@ -5406,14 +5427,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     font-weight: bold;
                     padding: 0 10px;
                     border: none;
-                    border-radius: 6px;
+                    border-radius: 9px;
                     text-align: left;
-                    background-color: {Colors.HOVER_BG_STRONG};
+                    background-color: {Colors.SELECTED_BG};
                     {get_font_family_css()}
                 }}
                 QToolButton:hover, QToolButton:pressed {{
                     color: {Colors.TEXT_PRIMARY};
-                    background-color: {Colors.HOVER_BG_STRONG};
+                    background-color: {Colors.SELECTED_BG};
                 }}
                 QToolButton:focus {{
                     outline: none;
@@ -5426,7 +5447,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 font-weight: normal;
                 padding: 0 10px;
                 border: none;
-                border-radius: 6px;
+                border-radius: 9px;
                 text-align: left;
                 background-color: transparent;
                 {get_font_family_css()}
@@ -5472,6 +5493,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if hasattr(self, "_nav_buttons"):
             self._update_nav_styles()
             self._refresh_plugin_tab_icons()
+            set_style_sheet_if_changed(self._nav_search, self._nav_search_style())
         _back_btn = getattr(self, "_back_btn", None)
         if "_page_title" in self.__dict__:
             set_style_sheet_if_changed(self._page_title, self._page_title_style())

@@ -110,11 +110,14 @@ def _knob_color() -> str:
 
 def _font_css() -> str:
     """用户字号/字体 -> body 对齐 QWidget 的文字基准"""
-    from app.utils.design_tokens import scale_font_size
-    from app.utils.utils import get_font_family_css
+    from app.utils.design_tokens import _get_global_font, scale_font_size
 
-    return f"body {{ {get_font_family_css()} font-size: {scale_font_size(13)}px; }}"
-
+    # Qt 的系统字体名在网页中可能不可用，显式提供中英文无衬线后备字体。
+    family = json.dumps(_get_global_font(), ensure_ascii=False)
+    return (
+        f"body {{ font-family: {family}, 'PingFang SC', 'Microsoft YaHei', sans-serif;"
+        f" font-size: {scale_font_size(13)}px; }}"
+    )
 
 
 _CHEVRON = (

@@ -50,11 +50,10 @@ body {
 .section-toggle[aria-expanded="false"] .section-chevron { transform: rotate(-45deg); }
 .section-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
 .section-title {
-    font-size: .78em;
-    font-weight: 700;
-    letter-spacing: .1em;
-    text-transform: uppercase;
-    color: var(--text-muted);
+    font-size: .9em;
+    font-weight: 600;
+    letter-spacing: .03em;
+    color: var(--text);
     margin: 0 0 10px;
     padding: 0 2px;
     text-wrap: balance;
@@ -81,14 +80,14 @@ body {
     display: flex;
     align-items: center;
     gap: 16px;
-    min-height: 56px;
-    padding: 10px 14px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
+    min-height: 60px;
+    padding: 12px 16px;
+    background: var(--sunken);
+    border: 1px solid transparent;
+    border-radius: 12px;
     transition:
         background .18s cubic-bezier(.33, 1, .68, 1),
-        border-color .18s cubic-bezier(.33, 1, .68, 1),
-        transform .18s cubic-bezier(.33, 1, .68, 1);
+        border-color .18s cubic-bezier(.33, 1, .68, 1);
 }
 .row + .row { margin-top: 8px; }
 .row.row-compact {
@@ -99,14 +98,13 @@ body {
 }
 .row:hover {
     background: var(--hover);
-    border-color: var(--border-strong);
-    transform: translateY(-1px);
+    border-color: var(--border);
 }
 .row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .row-title { font-size: 1em; font-weight: 500; color: var(--text); }
 .row-desc {
     font-size: .9em;
-    line-height: 1.35;
+    line-height: 1.5;
     color: var(--text-secondary);
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -119,7 +117,7 @@ body {
 .row.stacked { flex-direction: column; align-items: stretch; gap: 8px; }
 .row.stacked .row-head { display: flex; align-items: center; gap: 12px; }
 .row.stacked .row-head .row-text { flex-direction: row; align-items: center; }
-.row.stacked .row-desc { max-width: 62ch; }
+.row.stacked .row-desc { max-width: 100%; }
 /* 内含单选组的行不再套一层边框，避免双层卡片 */
 .row.plain { border: 0; padding: 0; background: transparent; }
 .row.plain:hover { background: transparent; transform: none; }
@@ -240,7 +238,7 @@ body {
 
 /* 插件组件列表：工具 / 智能体 / 上下文。分组卡片 + 行内开关，层级靠留白与细线 */
 .plugins { display: flex; flex-direction: column; gap: 12px; }
-.plugins-toolbar { display: flex; align-items: center; gap: 12px; }
+.plugins-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .plugins-search {
     position: relative;
     flex: 1;
@@ -420,7 +418,15 @@ body {
 .plugin-more:hover { background: var(--hover); color: var(--text); }
 .plugin-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .plugin-more[hidden] { display: none; }
-.plugins-empty { padding: 30px 0; text-align: center; font-size: .9em; color: var(--text-muted); }
+.plugins-empty {
+    padding: 28px 16px;
+    border-radius: 12px;
+    text-align: center;
+    font-size: .92em;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    background: var(--sunken);
+}
 .plugins-empty[hidden] { display: none; }
 
 /* 条目列表：白名单/黑名单这类「可增删的字符串集合」 */
@@ -735,10 +741,10 @@ body {
 }
 .segmented button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-/* 主题色块墙：有预览图就用图，没有才退回渐变底 */
+/* 主题色块墙：在主题渐变上显示预览图 */
 .swatch-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
     gap: 10px;
 }
 .swatch {
@@ -760,24 +766,35 @@ body {
         background .18s cubic-bezier(.33, 1, .68, 1);
 }
 .swatch:hover { border-color: var(--border-strong); background: var(--hover); }
-.swatch[aria-checked="true"] { border-color: var(--accent); background: transparent; }
+.swatch[aria-checked="true"] { border-color: var(--accent); background: var(--selected); }
 .swatch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .swatch-preview {
     position: relative;
     display: flex;
     align-items: flex-end;
     gap: 4px;
-    height: 72px;
-    padding: 6px;
+    height: 82px;
+    padding: 8px;
+    overflow: hidden;
     border-radius: 6px;
     border: 1px solid rgba(128, 128, 128, .22);
     background-size: cover;
     background-position: center;
 }
-.swatch-dot { width: 9px; height: 9px; border-radius: 50%; }
+.swatch-dot { position: relative; width: 9px; height: 9px; border-radius: 50%; }
 .swatch-dot + .swatch-dot { margin-left: -3px; }
 .swatch-label { font-size: .9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 卡片底部主题色条：与原主题卡一致，扫一眼就能区分风格 */
+/* 主题底色始终可见，角标和色点保留原色。 */
+.swatch-image {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: .80;
+}
+.swatch[aria-checked="true"] .swatch-label { font-weight: 600; }
+.swatch[aria-checked="true"] .swatch-label::before { content: "✓  "; color: var(--accent); }
 /* 动态 / 音乐角标：黑底白图标，形状之外还能一眼读出含义 */
 .swatch-mark {
     position: absolute;
@@ -1225,10 +1242,13 @@ function makeSwatchGroup(row, labelId) {
         btn.setAttribute('role', 'radio');
         btn.setAttribute('aria-checked', opt.value === current ? 'true' : 'false');
         const preview = el('span', 'swatch-preview');
+        if (opt.bg) preview.style.background = opt.bg;
         if (opt.image) {
-            preview.style.backgroundImage = 'url(' + JSON.stringify(opt.image) + ')';
-        } else if (opt.bg) {
-            preview.style.background = opt.bg;
+            const image = el('img', 'swatch-image');
+            image.src = opt.image;
+            image.alt = '';
+            image.setAttribute('aria-hidden', 'true');
+            preview.appendChild(image);
         }
         for (const color of opt.dots || []) {
             const dot = el('span', 'swatch-dot');

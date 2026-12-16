@@ -276,13 +276,18 @@ class ProjectTray(QFrame):
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
         self._row = row
-        row.setContentsMargins(8, 3, 8, 3)
+        row.setContentsMargins(8, 4, 8, 4)
         row.setSpacing(4)
         self.handle = QPushButton(self)
         self.handle.setObjectName("projectTrayHandle")
         self.handle.setCursor(Qt.PointingHandCursor)
         self.handle.setIconSize(QSize(15, 15))
         self.handle.clicked.connect(self._open_menu)
+        self._chevron = QLabel(self.handle)
+        self._chevron.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        arrow_layout = QHBoxLayout(self.handle)
+        arrow_layout.setContentsMargins(0, 0, 8, 0)
+        arrow_layout.addWidget(self._chevron, 0, Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(self.handle)
         row.addStretch()
         # stretch 引用：分支标签会往 index 1 插（main_widget._place_branch_widget），
@@ -357,11 +362,12 @@ class ProjectTray(QFrame):
         self.setStyleSheet(f"""
             QFrame#projectTray {{ background: transparent; border: none; }}
             QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
-                background: transparent; border: 1px solid transparent; border-radius: 9px; padding: 3px 8px; }}
+                background: {Colors.CARD_BG_SOLID}; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 10px; }}
             QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{ background: {Colors.HOVER_BG}; }}
             QPushButton#projectTrayHandle:focus {{ border-color: {Colors.INPUT_BORDER}; }}
         """)
         self.handle.setIcon(get_icon("新建会话_temp" if temporary else "folder"))
+        self._chevron.setPixmap(get_icon("展开").pixmap(12, 12))
         self.handle.ensurePolished()
         text = self.handle.fontMetrics().elidedText(label, Qt.ElideMiddle, 170)
         self.handle.setText(text.replace("&", "&&"))

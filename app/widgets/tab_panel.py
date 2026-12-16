@@ -2506,7 +2506,7 @@ class TabPanel(QWidget):
         self._top_bar = QWidget(self)
         top_layout = QHBoxLayout(self._top_bar)
         # 新建对话与上方插件行共用左右留白。
-        top_layout.setContentsMargins(3, 4, 5, 2)
+        top_layout.setContentsMargins(3, 6, 5, 8)
         top_layout.setSpacing(4)
 
         self._new_chat_row = _SidebarRow(self._top_bar)
@@ -2515,7 +2515,7 @@ class TabPanel(QWidget):
         new_row_layout = QHBoxLayout(self._new_chat_row)
         new_row_layout.setContentsMargins(8, 0, 6, 0)
         new_row_layout.setSpacing(10)
-        self._new_chat_row.setMinimumHeight(34)
+        self._new_chat_row.setMinimumHeight(38)
         self._new_chat_icon = QLabel(self._new_chat_row)
         self._new_chat_icon.setFixedSize(scale_icon_size(16), scale_icon_size(16))
         self._new_chat_icon.setStyleSheet("background: transparent;")
@@ -3498,8 +3498,13 @@ class TabPanel(QWidget):
         from PyQt5.QtCore import QPoint
 
         menu = RoundedMenu(self._new_more_btn)
-        menu.setStyleSheet(self._tab_menu_stylesheet())
-        temp_action = menu.addAction("新建临时对话页")
+        # 本菜单带图标项：收窄左 padding、图标定位到左侧列，避免图标与文字间距过大
+        menu.setStyleSheet(
+            self._tab_menu_stylesheet()
+            + "QMenu::item { padding: 7px 14px 7px 4px; }"
+            + "QMenu::icon { left: 8px; width: 16px; height: 16px; }"
+        )
+        temp_action = menu.addAction(get_icon("临时会话"), "新建临时对话页")
         menu.addSeparator()
         list_action = menu.addAction("列表模式")
         tree_action = menu.addAction("工作区树模式")
@@ -3528,6 +3533,11 @@ class TabPanel(QWidget):
         纯色切换下图标本身不变。
         """
         if getattr(self, "_new_chat_label", None) is not None:
+            self._new_chat_row.setAttribute(Qt.WA_StyledBackground, True)
+            set_style_sheet_if_changed(
+                self._new_chat_row,
+                f"QWidget#uiPluginRow {{ background: {Colors.HOVER_BG}; border-radius: 10px; }}",
+            )
             _tf = get_unified_font(13)
             _tf.setWeight(QFont.DemiBold)
             if self._new_chat_label.font() != _tf:

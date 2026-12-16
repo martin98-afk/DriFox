@@ -68,6 +68,7 @@ ICON_NAME_TO_FILE = {
     "zoom-in": "zoom-in.svg",
     "zoom-out": "zoom-out.svg",
     "上下文": "上下文.svg",
+    "临时会话": "临时会话.svg",
     "主题风格": "主题风格.svg",
     "云通信": "云通信.svg",
     "企业微信": "企业微信.svg",

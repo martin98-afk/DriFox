@@ -349,7 +349,7 @@ class LiteIconButton(QToolButton):
                 pass
 
 
-_EMPTY_WELCOME_TEXT = "还没有会话，开始第一次对话吧 ✨"
+_EMPTY_WELCOME_TEXT = "输入消息开始对话，按 @ 引用项目文件"
 _EMPTY_WELCOME_HTML = f'<div id="welcome-sessions-root"><div class="welcome-empty">{_EMPTY_WELCOME_TEXT}</div></div>'
 
 
@@ -369,14 +369,15 @@ class _EmptyWelcomeViewer(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 12, 24, 12)
+        outer.setSpacing(0)
         outer.addStretch(5)
 
         self._icon = QLabel(self)
         self._icon.setObjectName("welcomeEmptyIcon")
         self._icon.setAlignment(Qt.AlignCenter)
-        self._icon.setFixedSize(64, 64)
+        self._icon.setFixedSize(72, 72)
         outer.addWidget(self._icon, 0, Qt.AlignHCenter)
-        outer.addSpacing(22)
+        outer.addSpacing(16)
 
         self._title = QLabel(self)
         self._title.setObjectName("welcomeEmptyTitle")
@@ -398,19 +399,17 @@ class _EmptyWelcomeViewer(QWidget):
 
     def text(self) -> str:
         """空态纯文本（与旧 QLabel.text() 兼容，供测试/无障碍读取）。"""
-        return f"👋 {self._card._welcome_greeting}\n{self._plain_desc}"
+        return f"{self._card._welcome_greeting}\n{self._plain_desc}"
 
     def apply_style(self, card):
         Colors.refresh()
-        theme = card._theme
-        text = theme.get("text") or Colors.TEXT_PRIMARY
-        muted = theme.get("muted") or Colors.TEXT_SECONDARY
+        text = Colors.TEXT_PRIMARY
+        muted = Colors.TEXT_MUTED
         self.setStyleSheet(f"""
             QWidget#welcomeEmptyRoot {{ background: transparent; {get_font_family_css()} }}
             QLabel#welcomeEmptyIcon {{
-                background: {Colors.HOVER_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 32px;
+                background: transparent;
+                border: none;
             }}
             QLabel#welcomeEmptyTitle {{
                 color: {text};
@@ -423,7 +422,7 @@ class _EmptyWelcomeViewer(QWidget):
             }}
         """)
         try:
-            self._icon.setPixmap(get_icon("drifox").pixmap(44, 44))
+            self._icon.setPixmap(get_icon("drifox").pixmap(68, 68))
         except Exception:
             self._icon.setText("🦊")
         project = ""
@@ -431,11 +430,11 @@ class _EmptyWelcomeViewer(QWidget):
             project = str(card._get_welcome_window_context().get("project_name") or "").strip()
         except Exception:
             project = ""
-        self._title.setText(f"👋 {card._welcome_greeting}")
+        self._title.setText(card._welcome_greeting)
         project_html = ""
         if project:
             project_html = (
-                f'<span style="color:{text};font-weight:600">📁 {escape(project)}</span>'
+                f'<span style="color:{text};font-weight:500">{escape(project)}</span>'
                 f'<span style="color:{muted}"> · </span>'
             )
         self._desc.setText(f'{project_html}<span style="color:{muted}">{_EMPTY_WELCOME_TEXT}</span>')
@@ -1719,6 +1718,8 @@ class MessageCard(SimpleCardWidget):
             target = self._welcome_mode if self._welcome_mode in self._welcome_tab_ids else None
         for i, btn in enumerate(self._welcome_tab_buttons):
             btn.set_active(self._welcome_tab_ids[i] == target)
+        # 只有内置会话页时没有切换目标，插件增加页签后恢复整行。
+        self._welcome_tab_host.setVisible(len(self._welcome_tab_ids) > 1)
         self._apply_welcome_tabs_font()
         self._sync_welcome_tab_host_height()
         self._schedule_welcome_indicator_snap()
