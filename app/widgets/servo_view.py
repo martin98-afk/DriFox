@@ -20,7 +20,7 @@ from PyQt5.QtCore import (
     QCoreApplication, QDir, QEvent, QLibraryInfo, QObject, QPoint, QPointF, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
     pyqtSignal, pyqtSlot,
 )
-from PyQt5.QtGui import QGuiApplication, QImage, QPainter, QPalette, QTouchDevice, QTouchEvent
+from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QTouchDevice, QTouchEvent
 from PyQt5.QtWidgets import QWidget
 
 from app.utils.app_paths import get_app_data_dir
@@ -455,6 +455,11 @@ class ServoView(QWidget):
         self._user_content = ([], [])
         self._location_sources = {}
         self._touch_points = {}
+        self._lock_anchor = None
+        self._pointer_restore_position = None
+        self._last_pointer = QPoint()
+        self._pointer_warp_pending = False
+        self._page_cursor = Qt.ArrowCursor
         self.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -614,6 +619,7 @@ class ServoView(QWidget):
             self._fail(self._stderr.strip() or f"Servo 渲染进程退出（{code}）")
 
     def _fail(self, error):
+        self._release_pointer()
         self._reset_controls()
         self.can_go_back = self.can_go_forward = False
         self._error = error
@@ -679,9 +685,17 @@ class ServoView(QWidget):
                     self._send("pause_frames", paused=True)
                 self._send("load", url=self._url, zoom=self._page_zoom)
             case "load_started":
+                self._release_pointer()
                 self.loadStarted.emit()
+            case "pointer_lock":
+                if event["value"] and self._remote and self.hasFocus() and self.isVisible():
+                    self._lock_pointer()
+                else:
+                    self._release_pointer()
             case "cursor":
-                self.setCursor(_CURSOR_SHAPES.get(event["shape"], Qt.ArrowCursor))
+                self._page_cursor = _CURSOR_SHAPES.get(event["shape"], Qt.ArrowCursor)
+                if self._lock_anchor is None:
+                    self.setCursor(self._page_cursor)
             case "title":
                 if self._title != event["title"]:
                     self._title = event["title"]
@@ -769,6 +783,9 @@ class ServoView(QWidget):
                 self.consoleMessage.emit(event["text"])
             case "console_events":
                 self.consoleEvents.emit(event)
+                # 已订阅的旧版开发者工具仍通过 diagnosticMessage 接收脱敏文本。
+                for entry in event["events"]:
+                    self.diagnosticMessage.emit(entry["level"], entry["text"])
             case "popup":
                 self.popupRequested.emit(event["url"])
             case "screenshot":
@@ -1034,6 +1051,7 @@ class ServoView(QWidget):
         process = self._process
         if self._closed:
             return
+        self._release_pointer()
         self._closed = True
         self._reset_controls()
         self._callbacks.clear()
@@ -1067,6 +1085,9 @@ class ServoView(QWidget):
 
     def hideEvent(self, event):
         """隐藏即暂停帧。子类自带延迟冻结策略时用 ``_manage_hidden_frame_pause=False`` 接管。"""
+        if self._lock_anchor is not None:
+            self._send("focus", focused=False)
+        self._release_pointer()
         super().hideEvent(event)
         if self._manage_hidden_frame_pause:
             self.setFramesPaused(True)
@@ -1075,6 +1096,8 @@ class ServoView(QWidget):
         super().showEvent(event)
         if self._manage_hidden_frame_pause:
             self.setFramesPaused(False)
+        if self._remote and self.hasFocus():
+            self._send("focus", focused=True)
 
     def _release_frame_mapping(self):
         if self._frame_mapping is not None:
@@ -1173,6 +1196,17 @@ class ServoView(QWidget):
         self._send(command, x=point.x() * scale, y=(point.y() - self._paint_y) * scale, **fields)
 
     def event(self, event):
+        if event.type() == QEvent.WindowActivate and getattr(self, "_remote", False) and self.hasFocus():
+            self._send("focus", focused=True)
+        if event.type() == QEvent.WindowDeactivate and getattr(self, "_lock_anchor", None) is not None:
+            self._release_pointer()
+            self._send("focus", focused=False)
+        if event.type() == QEvent.ShortcutOverride and (
+            (self._lock_anchor is not None and event.key() == Qt.Key_Escape)
+            or any(event.matches(action) for action in (QKeySequence.Paste, QKeySequence.Copy, QKeySequence.Cut, QKeySequence.SelectAll))
+        ):
+            event.accept()
+            return True
         # Cocoa 单独派发像素滚动和原生捏合。原始触控板坐标再送 Servo 会叠加独立的视口缩放。
         if sys.platform == "darwin" and isinstance(event, QTouchEvent):
             device = event.device()
@@ -1222,16 +1256,63 @@ class ServoView(QWidget):
             self._paint_y + min(max(0.0, point.y() - self._paint_y), max(0, self._surface_height() - 1)),
         )
 
+    def _lock_pointer(self):
+        if self._lock_anchor is not None:
+            return
+        self._lock_anchor = QPoint(self._last_pointer)
+        self._last_pointer = self.rect().center()
+        self._pointer_warp_pending = True
+        self._pointer_restore_position = QCursor.pos()
+        self.setCursor(Qt.BlankCursor)
+        if QGuiApplication.platformName() not in ("offscreen", "minimal"):
+            self.grabMouse(QCursor(Qt.BlankCursor))
+            QCursor.setPos(self.mapToGlobal(self._last_pointer))
+
+    def _release_pointer(self):
+        if self._lock_anchor is None:
+            return
+        self._lock_anchor = None
+        self._pointer_warp_pending = False
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
+        self.setCursor(self._page_cursor)
+        if self._pointer_restore_position is not None:
+            QCursor.setPos(self._pointer_restore_position)
+            self._pointer_restore_position = None
+
     def mouseMoveEvent(self, event):
-        self._send_pointer("move", event.localPos(), clamp_drag=bool(event.buttons() & Qt.LeftButton))
+        previous = self._last_pointer
+        if self._lock_anchor is None:
+            self._last_pointer = event.pos()
+            self._send_pointer("move", event.localPos(), clamp_drag=bool(event.buttons() & Qt.LeftButton))
+        elif self._pointer_warp_pending and event.pos() == previous:
+            self._pointer_warp_pending = False
+        else:
+            self._pointer_warp_pending = False
+            self._last_pointer = event.pos()
+            delta = self._last_pointer - previous
+            if not delta.isNull():
+                self._send_pointer("move", self._lock_anchor, movement=[delta.x(), delta.y()])
+                # Limit absolute cursor drift before it reaches the edge. A single
+                # recenter preserves total motion and avoids per-event view jumps.
+                margin_x = min(48, self.width() // 4)
+                margin_y = min(48, self.height() // 4)
+                inner = self.rect().adjusted(margin_x, margin_y, -margin_x, -margin_y)
+                if not inner.contains(self._last_pointer):
+                    self._last_pointer = self.rect().center()
+                    self._pointer_warp_pending = True
+                    if QGuiApplication.platformName() not in ("offscreen", "minimal"):
+                        QCursor.setPos(self.mapToGlobal(self._last_pointer))
         event.accept()
 
     def _mouse_button(self, event, down):
         buttons = {Qt.LeftButton: 0, Qt.MiddleButton: 1, Qt.RightButton: 2}
         if event.button() in buttons:
+            if self._lock_anchor is None:
+                self._last_pointer = event.pos()
             self._send_pointer(
                 "button",
-                event.localPos(),
+                self._lock_anchor if self._lock_anchor is not None else event.localPos(),
                 clamp_drag=not down and event.button() == Qt.LeftButton,
                 button=buttons[event.button()],
                 down=down,
@@ -1277,6 +1358,7 @@ class ServoView(QWidget):
         self._send("focus", focused=True)
 
     def focusOutEvent(self, event):
+        self._release_pointer()
         super().focusOutEvent(event)
         # Qt 表单对话框接管键盘期间，保留网页焦点直到 Servo 收到选择结果。
         if not self._dialogs:
@@ -1299,25 +1381,50 @@ class ServoView(QWidget):
             Qt.Key_Alt: "Alt",
             Qt.Key_Meta: "Meta",
         }
+        # Qt/macOS 默认将 Command 映射为 Control。DOM 和 Servo 编辑快捷键使用物理修饰键。
+        swap = sys.platform == "darwin" and not QCoreApplication.testAttribute(Qt.AA_MacDontSwapCtrlAndMeta)
+        if swap:
+            named[Qt.Key_Control], named[Qt.Key_Meta] = "Meta", "Control"
         key = named.get(event.key(), event.text())
         modifiers = event.modifiers()
+        ctrl = bool(modifiers & (Qt.MetaModifier if swap else Qt.ControlModifier))
+        meta = bool(modifiers & (Qt.ControlModifier if swap else Qt.MetaModifier))
+        code = named.get(event.key(), "Unidentified")
+        if Qt.Key_A <= event.key() <= Qt.Key_Z:
+            code = "Key" + chr(event.key())
+        elif Qt.Key_0 <= event.key() <= Qt.Key_9:
+            code = "Digit" + chr(event.key())
+        elif event.key() == Qt.Key_Space:
+            code = "Space"
+        elif code in ("Control", "Meta", "Shift", "Alt"):
+            code += "Left"
         # Ctrl+C 的 text() 可能是控制码或空串；可打印文本仍采用当前键盘布局。
-        if (modifiers & (Qt.ControlModifier | Qt.MetaModifier) and Qt.Key_A <= event.key() <= Qt.Key_Z
-                and not key.isprintable()):
+        if Qt.Key_A <= event.key() <= Qt.Key_Z and (not key or not key.isprintable()):
             key = chr(event.key()) if modifiers & Qt.ShiftModifier else chr(event.key()).lower()
         if key:
+            # 仅在当前焦点页实际按下粘贴快捷键时读取。让 Servo 负责可取消的
+            # keydown、paste、beforeinput 和选区替换，避免给各标签缓存剪贴板。
+            extra = {}
+            if (down and self._remote and self.hasFocus() and event.key() == Qt.Key_V
+                    and (meta if sys.platform == "darwin" else ctrl)
+                    and not modifiers & (Qt.AltModifier | Qt.ShiftModifier) and not (ctrl and meta)):
+                extra["paste_text"] = QGuiApplication.clipboard().text()
             self._send(
                 "key",
                 key=key,
+                code=code,
                 down=down,
                 repeat=event.isAutoRepeat(),
-                ctrl=bool(modifiers & Qt.ControlModifier),
+                ctrl=ctrl,
                 shift=bool(modifiers & Qt.ShiftModifier),
                 alt=bool(modifiers & Qt.AltModifier),
-                meta=bool(modifiers & Qt.MetaModifier),
+                meta=meta,
+                **extra,
             )
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self._release_pointer()
         actions = {Qt.Key_MediaPlay: "Play", Qt.Key_MediaPause: "Pause", Qt.Key_MediaStop: "Stop",
                    Qt.Key_MediaNext: "NextTrack", Qt.Key_MediaPrevious: "PreviousTrack"}
         if action := actions.get(event.key()):
