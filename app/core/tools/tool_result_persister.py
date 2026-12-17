@@ -376,7 +376,11 @@ class ToolResultPersister:
 
         return content
 
-    def _persist(self, r: Dict[str, Any], content: str) -> str:
+    def persist_original(self, result: Dict[str, Any], content: str) -> str:
+        """提取重点时按原始文本存档，复用会话目录、原子写入与元信息。"""
+        return self._persist(result, content, original=True)
+
+    def _persist(self, r: Dict[str, Any], content: str, *, original: bool = False) -> str:
         """
         把工具结果完整内容写入磁盘
         Returns: 持久化文件绝对路径
@@ -385,7 +389,7 @@ class ToolResultPersister:
         name = r.get("name", "unknown")
 
         # 写入前格式化: 如果内容是 JSON, prettify 为多行格式
-        formatted = self._try_format_content(content)
+        formatted = content if original else self._try_format_content(content)
 
         # 用格式化后的内容计算 hash
         content_hash = hashlib.sha256(formatted.encode("utf-8", errors="replace")).hexdigest()[:16]

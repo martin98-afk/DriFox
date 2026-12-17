@@ -8403,11 +8403,12 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _check_secret_unlock(self):
         """密码加密模式下密钥未解锁 → 弹窗要求输入密码（启动后一次性）"""
-        if not getattr(self.cfg, "secrets_locked", False):
+        if not self.cfg.secrets_locked or self.cfg._unlock_prompt_claimed:
             return
-        self._prompt_secret_unlock("")
+        self.cfg._unlock_prompt_claimed = True
+        self._prompt_secret_unlock()
 
-    def _prompt_secret_unlock(self, error_message: str):
+    def _prompt_secret_unlock(self):
         from app.utils.secret_store import SecretStore
         from app.widgets.secret_unlock_dialog import SecretUnlockDialog
 
@@ -8415,15 +8416,13 @@ class OpenAIChatToolWindow(ToolWindow):
         # 嵌入 QStackedWidget 的子 widget——MaskDialogBase 用 parent 尺寸铺遮罩，
         # 传子 widget 会导致遮罩只覆盖聊天区、弹窗层级/定位异常。
         dialog = SecretUnlockDialog(can_remember=SecretStore().available, parent=self.window())
-        dialog.unlocked.connect(self._on_secret_unlocked)
+        dialog.unlocked.connect(lambda password, remember: self._on_secret_unlocked(dialog, password, remember))
         dialog.forgotPassword.connect(self._on_secret_password_forgotten)
-        if error_message:
-            dialog.set_error(error_message)
         dialog.exec_()
 
-    def _on_secret_unlocked(self, password: str, remember: bool):
+    def _on_secret_unlocked(self, dialog, password: str, remember: bool):
         if not self.cfg.unlock_secrets(password):
-            self._prompt_secret_unlock("密码不正确，请重试")
+            dialog.set_error("密码不正确，请重试")
             return
         if remember:
             self.cfg.remember_secret_password(password)
@@ -22110,6 +22109,14 @@ class OpenAIChatToolWindow(ToolWindow):
         # 纯附件无文字时给一个占位文本
         if not user_text:
             user_text = ""
+
+        if user_text and not preserve_input and not hook_event and not ephemeral:
+            from app.widgets.context_review import confirm_input
+
+            if not confirm_input(self, user_text):
+                if not self._is_streaming:
+                    self.input_area.toggle_send_button(True)
+                return
 
         # ---- 记录输入到历史（含当前附件路径）----
         # 🛡️ 系统自动发送（preserve_input）不记录：邮件文本不是用户输入，

@@ -83,7 +83,7 @@ def _pair_tools(messages: list[dict]) -> list[dict]:
 class CodexNormalizeTier:
     id = "codex_normalize"
     resolver_id = "codex"
-    label = "Codex 历史规范化"
+    label = "会话消息规范化"
     description = "配对工具调用和结果，补齐中断的调用，过滤孤立结果，替换不支持的媒体"
     order = 32
     stages = frozenset({STAGE_SEND, STAGE_UI})

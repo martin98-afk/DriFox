@@ -280,7 +280,15 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             # 与 _on_set_password 同款：新密码写入本机钥匙串。漏掉这步会让本次
             # 运行用内存密码正常工作，但下次启动钥匙串读不到 → 必弹解锁窗。
             self.cfg.remember_secret_password(new_password)
+        if ok:
+            self._sync_mode_change()
         self._refresh()
+
+    def _sync_mode_change(self):
+        if self.cfg.personal_cloud_connected.value and self.cfg.personal_cloud_auto.value:
+            from app.core.sync.config_sync import ConfigSyncService
+
+            ConfigSyncService.get_instance().request_sync(after_change=True)
 
     def _ensure_unlocked(self) -> bool:
         """存在未解密密文时弹解锁窗；返回密钥是否已就绪"""
@@ -296,7 +304,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                 if self.cfg.personal_cloud_connected.value:
                     from app.core.sync.config_sync import ConfigSyncService
 
-                    ConfigSyncService.get_instance().request_sync()
+                    ConfigSyncService.get_instance().request_sync(after_change=True)
             else:
                 dialog.set_error("密码不正确，请重试")
 
@@ -338,6 +346,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             return
         if SecretStore().available:
             self.cfg.remember_secret_password(new_password)
+        self._sync_mode_change()
         self._notify(True, "密码已更新", "密钥已用新密码重新加密；请牢记，密码无法找回")
         self._refresh()
 

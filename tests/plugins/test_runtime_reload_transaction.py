@@ -114,7 +114,7 @@ def test_context_component_manifest_and_removal(plugin_reload_host, monkeypatch)
     for change in ("__manifest__", "context_tiers", "budget_resolvers", "__manifest__"):
         result = svc._reload_single_plugin(name, change)
         assert result["context_tiers" if change == "__manifest__" else change] is True
-        assert {tier.order for tier in registry.tiers().values()} == {12, 15, 18, 20}
+        assert {tier.order for tier in registry.tiers().values()} == {11, 12, 15, 18, 20, 25, 35, 40}
         assert [tier.order for tier in registry.resolve_chain("ingest")] == [12, 15, 18, 20]
         assert registry.resolve_chain("send") == registry.resolve_chain("ui") == []
         assert registry.get_budget_resolver().id == "builtin"
@@ -138,7 +138,7 @@ def test_context_component_manifest_and_removal(plugin_reload_host, monkeypatch)
     assert not registry.projects_requests()
     shutil.rmtree(plugin / "budget_resolvers")
     svc._reload_single_plugin(name, "__manifest__")
-    assert len(registry.tiers()) == 4
+    assert len(registry.tiers()) == 8
     assert registry.get_budget_resolver() is None
 
 

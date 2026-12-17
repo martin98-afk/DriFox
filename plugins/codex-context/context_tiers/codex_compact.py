@@ -254,7 +254,7 @@ def _replay_clips(raw: list[dict], cache: dict) -> list[dict]:
 class CodexCompactTier:
     id = "codex_compact"
     resolver_id = "codex"
-    label = "Codex 会话内压缩"
+    label = "会话历史压缩"
     description = "达到压缩线时保留用户原文、最近工具组和摘要，复用已验证的会话前缀"
     order = 30
     before = ("codex_normalize",)
@@ -262,6 +262,14 @@ class CodexCompactTier:
     cache_impact = CACHE_INVALIDATE
     preview_safe = True
     manages_history = True
+    preview_sample = {
+        "context_limit": 8192,
+        "messages": [
+            {"role": "user", "content": "目标：修复搜索回归\n决策：保留现有接口\n待办：补测试"},
+            {"role": "assistant", "content": "历史排查记录与测试结果。" * 1200},
+            {"role": "user", "content": "继续验证。"},
+        ],
+    }
 
     def should_apply(self, view) -> bool:
         return bool(view.messages)
@@ -399,7 +407,7 @@ class CodexCompactTier:
             "summarized_count": cutoff - len(protected),
             "kept_count": len(tail) + len(fixed) + len(users),
             "summary_count": int(bool(body)),
-            "note": f"Codex · {kind}",
+            "note": f"会话压缩 · {kind}",
         }
         checkpoint = {
             "active": True,

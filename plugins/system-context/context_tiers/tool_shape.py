@@ -112,6 +112,8 @@ class ToolResultShapeTier:
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
     preview_safe = True
+    preview_sample = '{"values":[' + ",".join(['"long diagnostic value"'] * 500) + ']}'
+
 
     def _limit(self) -> int:
         return max(1000, cfg_int("json_shape_max_chars", _DEFAULT_MAX_CHARS))

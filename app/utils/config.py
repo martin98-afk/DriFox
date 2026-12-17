@@ -196,6 +196,7 @@ class Settings(QConfig):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             # 密钥模式运行时状态（见 secret_mode / _apply_secret_mode）
+            cls._instance._unlock_prompt_claimed = False
             cls._instance._secrets_locked = False  # 密码模式下密钥未解锁
             cls._instance._cipher_backup = {}  # config_id → 密文（locked 期间落盘回写用）
             cls._instance._secret_password = ""  # 本次会话已解锁的密码（仅内存）
@@ -556,6 +557,9 @@ class Settings(QConfig):
                     from app.utils.secret_store import SecretStore, seal_secrets, strip_secrets
 
                     if mode == MODE_PASSWORD:
+                        # 首次下载后即使取消解锁或离线重启，也能从本机密文恢复。
+                        if bound and self._provider_vault_ciphertext:
+                            data.setdefault("System", {})["PendingProviderKeys"] = self._provider_vault_ciphertext
                         # 密码模式：明文加密落盘；locked 期间用备份密文原样回写。
                         # 备份 = 磁盘现有密文 ∪ 内存备份：内存备份可能不完整
                         # （切模式 / 跨设备同步后的中间态），只靠它会在缺密码时
@@ -569,6 +573,9 @@ class Settings(QConfig):
                     else:
                         strip_secrets(data, SecretStore(), mode=mode)
                 except Exception:
+                    if mode == MODE_PASSWORD:
+                        logger.exception("[SecretStore] 密钥加密失败，保留原文件")
+                        raise
                     logger.exception("[SecretStore] 密钥剥出失败，本次按明文落盘")
             # 写入文件
             with open(self.file, "wb") as f:
@@ -580,6 +587,7 @@ class Settings(QConfig):
         必须在 _migrate_saved_providers（get_instance 中紧随 load 调用）之前
         完成：config_id 是 (API_URL, API_KEY) 的 hash，回填晚了会算错 hash。
         """
+        self.clear_pending_cloud_keys()
         super().load()
         bound = self.local_cloud_binding()
         if bound is not None:
@@ -587,6 +595,15 @@ class Settings(QConfig):
         try:
             self._migrate_secret_mode()
             self._apply_secret_mode()
+            if bound and self.secret_mode.value == MODE_PASSWORD:
+                from app.utils.secret_store import is_ciphertext
+
+                raw = json.loads(self.file.read_bytes())
+                blob = (raw.get("System") or {}).get("PendingProviderKeys")
+                if blob and is_ciphertext(blob):
+                    self._provider_vault_ciphertext = blob
+                    self._pending_cloud_provider_records = self.llm_saved_providers.value
+                    self._secrets_locked = True
         except Exception:
             logger.exception("[SecretStore] 密钥回填失败，按文件值继续")
         self._load_local_state_items()
@@ -717,7 +734,7 @@ class Settings(QConfig):
         """
         try:
             with open(self.file, encoding="utf-8") as f:
-                raw = json.load(f)
+                raw = json.loads(f.read())
         except Exception:
             return {}
         from app.utils.secret_store import collect_ciphertexts
@@ -738,6 +755,13 @@ class Settings(QConfig):
     def secrets_locked(self) -> bool:
         """密码模式下密钥是否未解锁（True 时应提示用户输入密码）"""
         return bool(self._secrets_locked)
+
+    def clear_pending_cloud_keys(self):
+        self._provider_vault_ciphertext = ""
+        self._pending_cloud_secret_mode = ""
+        self._pending_cloud_provider_records = None
+        self._secrets_locked = bool(self._cipher_backup)
+        self._unlock_prompt_claimed = False
 
     def verify_secret_password(self, password: str) -> bool:
         """校验密码能否解开本机密文或最近下载的云端服务商密钥包。"""
@@ -771,40 +795,36 @@ class Settings(QConfig):
 
         # locked 期间内存里是空值（密文只留在 _cipher_backup），先把密文填回
         # 内存再解密，否则 unwrap 对空值无动作、解锁后仍拿不到明文
-        saved = self.llm_saved_providers.value
-        if isinstance(saved, dict):
-            for cfg_id, token in self._cipher_backup.items():
-                info = saved.get(cfg_id)
-                if isinstance(info, dict) and not str(info.get("API_KEY") or ""):
-                    info["API_KEY"] = token
-        self._secret_password = password
-        unwrap_secrets(self.toDict(serialize=False), SecretStore(), mode=MODE_PASSWORD, password=password)
-        self._cipher_backup = {}
-        self._secrets_locked = False
-        pending_mode = str(getattr(self, "_pending_cloud_secret_mode", "") or "")
-        pending_providers = getattr(self, "_pending_cloud_provider_records", None)
+        saved = deepcopy(self.llm_saved_providers.value or {})
+        for cfg_id, token in self._cipher_backup.items():
+            info = saved.get(cfg_id)
+            if isinstance(info, dict) and not info.get("API_KEY"):
+                info["API_KEY"] = token
+        unwrap_secrets({"LLM": {"SavedProviders": saved}}, SecretStore(), mode=MODE_PASSWORD, password=password)
+        pending_mode = self._pending_cloud_secret_mode
+        pending_providers = self._pending_cloud_provider_records
         if isinstance(pending_providers, dict):
             try:
                 from app.core.sync.provider_vault import VAULT
                 from app.core.sync.repository import restore_providers
                 from app.utils.secret_store import decrypt_secret
 
-                records = {str(key): dict(value) for key, value in pending_providers.items() if isinstance(value, dict)}
-                cloud_vault = str(getattr(self, "_provider_vault_ciphertext", "") or "")
-                if cloud_vault:
-                    vault_data = json.loads(decrypt_secret(cloud_vault, password))
-                    cloud_keys = vault_data.get(VAULT, {})
+                records = deepcopy(pending_providers)
+                if self._provider_vault_ciphertext:
+                    cloud_keys = json.loads(decrypt_secret(self._provider_vault_ciphertext, password))[VAULT]
                     for key, info in records.items():
                         uid = str(info.get("config_id") or key).strip()
-                        if uid in cloud_keys and not str(info.get("API_KEY") or ""):
+                        if uid in cloud_keys and not info.get("API_KEY"):
                             info["API_KEY"] = cloud_keys[uid]
-                self.llm_saved_providers.value = restore_providers(
-                    self.llm_saved_providers.value or {}, records, remove_missing=True
-                )
+                saved = restore_providers(saved, records, remove_missing=True)
             except Exception:
                 logger.exception("[SecretStore] 解锁后应用云端供应商配置失败")
-                self._secrets_locked = True
                 return False
+        # 全部解开再替换，触发 valueChanged，让已有的聊天窗口也能拿到密钥。
+        self._secret_password = password
+        self._cipher_backup = {}
+        self.clear_pending_cloud_keys()
+        self.llm_saved_providers.value = saved
         if pending_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE):
             # 云端模式切换若遇到本机锁定密文，等用户验证密码后通过统一迁移入口
             # 落盘，避免无密码保存时清空现有 API Key。
@@ -817,8 +837,6 @@ class Settings(QConfig):
                 logger.error(f"[SecretStore] 采用云端密钥模式失败: {message}")
                 self._secrets_locked = True
                 return False
-            self._pending_cloud_secret_mode = ""
-        self._pending_cloud_provider_records = None
         # 解锁后明文就绪，补跑被跳过的 config_id 迁移（此时 hash 才稳定）
         self._migrate_saved_providers(self)
         # 新设备的云端模式可能要求用户首次输入密码。统一保存一次，让旧配置中
@@ -835,7 +853,7 @@ class Settings(QConfig):
         """
         if not new_password:
             return False
-        if self._cipher_backup and not self.unlock_secrets(old_password):
+        if self.secrets_locked and not self.unlock_secrets(old_password):
             return False
         self._secret_password = new_password
         self._cipher_backup = {}
@@ -873,7 +891,7 @@ class Settings(QConfig):
                 self.secret_mode.value = MODE_PASSWORD
                 self._secret_password = ""
                 self._cipher_backup = {}
-                self._secrets_locked = False
+                self._secrets_locked = bool(self._provider_vault_ciphertext)
                 self.save()
                 return True, ""
             if self._cipher_backup and not self.unlock_secrets(old_password):
@@ -919,6 +937,7 @@ class Settings(QConfig):
         self._cipher_backup = {}
         self._secret_password = ""
         self._secrets_locked = False
+        self.clear_pending_cloud_keys()
         self.secret_mode.value = MODE_NONE
         self.forget_secret_password()
         self.save()
@@ -1132,6 +1151,8 @@ class Settings(QConfig):
     # 放在 System 分组是为了随 app.config 一次 PUT 原子上云（云端文件 API
     # 一次只能写一个文件，独立元数据文件会引入两文件不一致的窗口）。
     sync_meta = ConfigItem("System", "SyncMeta", "{}")
+    # 仅本机：缓存中的合并基准必须属于当前 app.config 的这一次落盘。
+    preferences_base_hash = ConfigItem("System", "PreferencesBaseHash", "")
 
     # ========== MCP 服务器配置 ==========
     mcp_servers = ConfigItem("MCP", "Servers", [], ListDictValidator())

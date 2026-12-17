@@ -142,6 +142,42 @@ def test_context_page_connects_after_its_initializer_is_defined():
     assert "查看原文" in html
 
 
+def test_context_pipeline_hides_internal_plugin_and_policy_ids():
+    import json
+    from importlib import import_module
+    from pathlib import Path
+
+    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+
+    manifest_path = Path(__file__).resolve().parents[2] / "plugins/codex-context/.drifox-plugin/plugin.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    visible_text = " ".join([
+        manifest["display_name"]["zh"],
+        manifest["config_schema"]["title"],
+        manifest["description"],
+        *(field["label"] + " " + field["description"] for field in manifest["config_schema"]["fields"]),
+    ])
+    assert "codex" not in visible_text.casefold()
+    assert all(field.get("pipeline", {}).get("group") != "codex-window" for field in manifest["config_schema"]["fields"])
+    assert "Codex" not in import_module("plugins.codex-context.context_tiers.codex_compact").CodexCompactTier.label
+    assert "Codex" not in import_module("plugins.codex-context.context_tiers.codex_normalize").CodexNormalizeTier.label
+    assert "Codex" not in import_module("plugins.codex-context.context_tiers.codex_tool_output").CodexToolOutputTier.label
+    assert "Codex" not in import_module("plugins.codex-context.budget_resolvers.codex").CodexBudgetResolver.label
+
+    labels = {
+        "codex-context": "会话上下文管理",
+        "codex_compact": "会话历史压缩",
+        "codex": "上下文窗口预算",
+    }
+    text = ContextPipelinePage._friendly_runtime_text("需要 codex 策略 · codex_compact", labels)
+    assert text == "需要 上下文窗口预算 策略 · 会话历史压缩"
+    assert "codex" not in text.casefold()
+    plugin_name = ContextPipelinePage._plugin_label("community-context", {"display_name": {"zh": "社区上下文"}})
+    assert plugin_name == "社区上下文"
+    assert ContextPipelinePage._source_label("plugin:community-context", {"community-context": plugin_name}) == "社区上下文"
+    assert ContextPipelinePage._plugin_label(manifest["name"], manifest) == "会话上下文管理"
+
+
 def test_context_message_map_colors_message_kinds():
     from app.widgets.cards.settings.context_pipeline_page import _message_cards
 

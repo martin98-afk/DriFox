@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,8 +34,6 @@ class PipelineLayout:
         raw = PluginConfigStore().get("system-context", "context_pipeline_layout", "")
         if isinstance(raw, str):
             try:
-                import json
-
                 raw = json.loads(raw)
             except (json.JSONDecodeError, TypeError):
                 raw = {}
@@ -58,13 +57,32 @@ class PipelinePlan:
     resolvers: dict
 
 
+def tier_snapshot_key(chain: list) -> tuple:
+    """插件热重载、顺序或处理参数改变时让历史和用量缓存同时失效。"""
+    keys = []
+    for tier in chain:
+        try:
+            getter = getattr(tier, "snapshot_key", None)
+            value = getter() if callable(getter) else None
+            hash(value)
+        except Exception:
+            # 未提供稳定可哈希值时，本次不复用缓存。
+            value = object()
+        keys.append((tier.id, id(tier), value))
+    return tuple(keys)
+
+
 def ordered_tiers(chain, order):
-    """用户保存的顺序优先；未在 order 里的槽位按默认 order 补在后面。"""
-    chain = sorted(chain, key=lambda t: t.order)
-    by_id = {t.id: t for t in chain}
-    explicit = [by_id[key] for key in dict.fromkeys(order) if key in by_id]
-    explicit_ids = {t.id for t in explicit}
-    return explicit + [t for t in chain if t.id not in explicit_ids]
+    """只为尚无位置的步骤选择默认插入点，保留用户排好的相对顺序。"""
+    remaining = {tier.id: tier for tier in chain}
+    ordered = [remaining.pop(key) for key in order if key in remaining]
+    for tier in sorted(remaining.values(), key=lambda item: item.order):
+        phase = getattr(tier, "pipeline_phase", 0)
+        index = next(
+            (i for i, other in enumerate(ordered) if getattr(other, "pipeline_phase", 0) > phase), len(ordered)
+        )
+        ordered.insert(index, tier)
+    return ordered
 
 
 class ContextPolicyRegistry:
@@ -135,9 +153,6 @@ class ContextPolicyRegistry:
     def apply_layout(self, layout: PipelineLayout) -> bool:
         from app.plugins.managers.plugin_config_store import PluginConfigStore
 
-        import json
-        from dataclasses import asdict
-
         serialized = json.dumps(asdict(layout), ensure_ascii=False)
         if not PluginConfigStore().set_values("system-context", {"context_pipeline_layout": serialized}):
             return False
@@ -184,11 +199,19 @@ class ContextPolicyRegistry:
                 continue
             if key in layout.excluded:
                 inactive[key] = "已移出"
+            elif key not in explicit and not getattr(tier, "default_enabled", True):
+                inactive[key] = "可选步骤"
             elif key not in explicit and getattr(tier, "resolver_id", active) != active:
-                inactive[key] = f"需要 {tier.resolver_id} 策略"
+                inactive[key] = f"需要 {getattr(tier, 'resolver_id', '')} 策略"
             else:
                 candidates.append(tier)
+        if not any(getattr(tier, "manages_history", False) for tier in candidates):
+            for tier in candidates:
+                if getattr(tier, "requires_history", False):
+                    inactive[tier.id] = "请先启用会话历史压缩"
         for tier in candidates:
+            if tier.id in inactive:
+                continue
             for key in getattr(tier, "replaces", ()):
                 if key in tiers and stage in tiers[key][0].stages and key not in inactive and key not in explicit:
                     inactive[key] = f"由 {tier.id} 替代"

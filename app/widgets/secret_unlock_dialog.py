@@ -228,8 +228,10 @@ class SecretUnlockDialog(_SecretDialogBase):
         if not pwd:
             self.set_error("请输入密码")
             return
+        self.set_error("")
         self.unlocked.emit(pwd, self._remember.isChecked())
-        self.accept()
+        if not self._error.text():
+            self.accept()
 
     def showEvent(self, e):
         super().showEvent(e)

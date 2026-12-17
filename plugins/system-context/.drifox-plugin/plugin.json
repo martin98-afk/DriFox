@@ -7,7 +7,7 @@
   "display_name": {
       "zh": "上下文瘦身"
   },
-  "description": "工具结果入库时先规范化，超长内容落盘并保留可回读的预览。默认使用内置预算和裁剪规则，启用扩展策略后自动组合各处理层。",
+  "description": "工具结果入库时先规范化，超长内容落盘并保留可回读的预览。可在上下文流水线加入日志与搜索提取、重复折叠、历史任务整理和发送前敏感信息检查。",
   "version": "2.4.0",
   "author": {
     "name": "DriFoxx Team"
@@ -22,6 +22,33 @@
   "config_schema": {
     "title": "上下文管理阈值",
     "fields": [
+      {
+        "key": "repeat_min_chars",
+        "label": "重复结果折叠起点（字符）",
+        "type": "number",
+        "default": "256",
+        "min": 1,
+        "max": 1000000,
+        "description": "加入重复工具结果折叠后，保留第一份全文，后续相同结果引用首次调用。"
+      },
+      {
+        "key": "excerpt_min_chars",
+        "label": "日志与搜索结果提取起点（字符）",
+        "type": "number",
+        "default": "3000",
+        "min": 100,
+        "max": 1000000,
+        "description": "加入日志与搜索提取后，达到此长度时保存原文并选取重点。"
+      },
+      {
+        "key": "excerpt_lines",
+        "label": "重点摘录行数",
+        "type": "number",
+        "default": "16",
+        "min": 3,
+        "max": 100,
+        "description": "优先保留报错、警告和匹配位置，再补相邻行。"
+      },
       {
         "key": "context_pipeline_layout",
         "label": "上下文流水线布局",

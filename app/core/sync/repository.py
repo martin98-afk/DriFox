@@ -393,7 +393,7 @@ def sync_providers(records, *, include_api_keys=True):
 
 
 def restore_providers(existing, incoming, *, remove_missing=False):
-    """恢复供应商配置；新设备使用待授权标识，可按完整快照应用删除。"""
+    """恢复供应商配置，沿用云端 config_id，确保模型选择和钥匙串索引一致。"""
     incoming_records = sync_providers(incoming)
     result = dict(existing)
     if remove_missing:
@@ -411,7 +411,7 @@ def restore_providers(existing, incoming, *, remove_missing=False):
         ids = index.get(uid, [])
         if len(ids) > 1:
             continue
-        key = ids[0] if ids else "pending-" + uid
+        key = ids[0] if ids else uid
         if not ids and key in existing:
             raise SyncError("本机供应商标识冲突。")
         result[key] = {**result.get(key, {"config_id": key, "API_KEY": ""}), **row}
@@ -543,12 +543,17 @@ def _archive_conflicts(path, conflicts):
     except OSError:
         logger.warning(f"[Sync] {len(conflicts)} 个配置项两端都改过，本地值留档失败")
 
-def transfer(repo, local, path, vault=None):
+def transfer(repo, local, path, vault=None, *, expected_base=None):
     from app.core.sync.lww import COLLECTION_KEYS, MISSING, merge_collection_values
     from app.core.sync.provider_vault import VAULT
     from app.utils.secret_store import MODE_PASSWORD
 
-    snapshot = json.loads(path.read_bytes()) if path.is_file() else None
+    # 重装、重绑、从备份还原 app.config 后，旧缓存不能证明用户删过配置。
+    # 没有匹配的本机记录时按首次绑定合并，云端已有值优先。
+    raw_base = path.read_bytes() if path.is_file() else None
+    if raw_base and expected_base is not None and hashlib.sha256(raw_base).hexdigest() != expected_base:
+        raw_base = None
+    snapshot = json.loads(raw_base) if raw_base else None
     base = preferences(snapshot) if snapshot is not None else None
     payload, version = repo.read()
     remote = json.loads(payload) if payload is not None else {}
@@ -654,8 +659,12 @@ def transfer(repo, local, path, vault=None):
     if remote != preferences(remote):
         raise SyncError("云端包含未知字段，未覆盖配置。")
     if vault is not None:
-        vault.merge(blob, (snapshot or {}).get(VAULT))
         mode = str((merged.get("General") or {}).get("SecretMode") or "")
+        if mode == MODE_PASSWORD and blob and not vault.password:
+            # 解锁前只拉取。此时本机可能只有部分配置或空密钥，不能反写仓库。
+            vault.merge(blob, None)
+            return merged
+        vault.merge(blob, (snapshot or {}).get(VAULT))
         if mode != MODE_PASSWORD and vault.keys:
             providers = merged.setdefault("LLM", {}).setdefault("SavedProviders", {})
             for uid, api_key in vault.keys.items():

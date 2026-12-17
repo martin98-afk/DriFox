@@ -642,7 +642,7 @@ def test_new_device_unlocks_password_vault_and_restores_provider_keys(qtbot, mon
         first_result = transfer(repo, first_local, svc._sync_base_dir / "base.json", first_vault)
         svc._finish_preferences(1, (first_local, first_vault), first_result, "")
         assert cfg.secrets_locked is True
-        assert cfg.secret_mode.value == "keyring"
+        assert cfg.secret_mode.value == "password"
         assert cfg.unlock_secrets("wrong-test-password") is False
         assert cfg.secrets_locked is True
         assert cfg.unlock_secrets("shared-test-password") is True
@@ -919,7 +919,8 @@ def test_provider_move_and_relaunch(tmp_path):
     assert all(item["extra_headers"] == {"Authorization": "not-for-cloud"} for item in restored.values())
     cfg = SimpleNamespace(llm_saved_providers=SimpleNamespace(value=restored),
                           llm_selected_model=SimpleNamespace(value=""), save=Mock())
-    assert Settings._migrate_saved_providers(cfg) is True
+    assert set(restored) == {"local-id", "remote-id"}
+    assert Settings._migrate_saved_providers(cfg) is False
     assert len(cfg.llm_saved_providers.value) == 2
     assert preferences(source) == result
     updated = restore_providers({"local-id": {**info, "API_KEY": "other-local"}}, incoming)
@@ -1146,3 +1147,52 @@ def test_github_existing_repo_no_creation(private, owner, ok):
             repo.ensure_private(create=True)
     client.request.assert_called_once()
     assert client.request.call_args.args[0] == "GET"
+
+
+def test_restored_old_config_does_not_erase_cloud(qtbot, monkeypatch, tmp_path):
+    """Gitee 回归：旧 app.config 与较新的 base.json 不能配对做删除或模式降级。"""
+    from app.core.sync import config_sync as cs
+    from app.core.sync.provider_vault import VAULT
+    from app.utils.config import Settings
+    from app.utils.secret_store import encrypt_secret
+
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    cfg = Settings.get_instance()
+    monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
+    monkeypatch.setattr(cfg.secret_mode, "value", "keyring")
+    monkeypatch.setattr(cfg.ui_font_size, "value", "2")
+    monkeypatch.setattr(cfg.preferences_base_hash, "value", "stale")
+    monkeypatch.setattr(cfg, "_secret_password", "")
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_provider_records", None)
+    monkeypatch.setattr(cfg, "_pending_cloud_secret_mode", "")
+    rows = {str(i): {"config_id": str(i), "provider_name": f"demo-{i}"} for i in range(13)}
+    models = {str(i): {"思考等级": "high"} for i in range(8)}
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", dict(list(rows.items())[:10]))
+    monkeypatch.setattr(cfg.llm_model_overrides, "value", dict(list(models.items())[:3]))
+    data = cfg.toDict()
+    data["General"]["SecretMode"] = "password"
+    data["UI"]["FontSize"] = "7"
+    data["LLM"].update(SavedProviders=rows, ModelOverrides=models)
+    blob = encrypt_secret(json.dumps({VAULT: {k: f"demo-{k}" for k in rows}}), "demo-password")
+    payload = encode(data, blob)
+    svc = cs.ConfigSyncService()
+    svc._drive = Mock()
+    svc._drive.read.return_value = payload, "before"
+    svc._sync_base_dir.mkdir(parents=True)
+    (svc._sync_base_dir / "base.json").write_bytes(payload)
+    svc._set_state("idle")
+    try:
+        with qtbot.waitSignal(svc.syncDone, timeout=5000) as done:
+            svc.request_sync()
+        assert done.args[0], done.args
+        svc._drive.write.assert_not_called()
+        assert cfg.secret_mode.value == "password" and cfg.secrets_locked
+        assert cfg.ui_font_size.value == "7"
+        assert len(cfg.llm_saved_providers.value) == 13
+        assert cfg.llm_model_overrides.value == models
+    finally:
+        svc.disable()

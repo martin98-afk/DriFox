@@ -1463,11 +1463,17 @@ class SubAgentExecutor(QThread):
 
         project_request = ContextPolicyRegistry.get_instance().projects_requests()
         api_messages: Optional[List[Dict]] = None
-        if not project_request and self._api_messages_cache is not None:
-            api_messages = self._api_messages_cache
-        elif not project_request:
-            api_messages = self._serialize_for_api(messages, config).messages
-            self._set_api_messages_cache(api_messages)
+        if not project_request:
+            from app.core.context.pipeline import ContextPipeline
+
+            filtered = ContextPipeline().filter_request(messages, config)
+            if filtered is not messages:
+                api_messages = self._serialize_for_api(filtered, config).messages
+            elif self._api_messages_cache is not None:
+                api_messages = self._api_messages_cache
+            else:
+                api_messages = self._serialize_for_api(messages, config).messages
+                self._set_api_messages_cache(api_messages)
         # [方案 A] 发送前物化（对称 chat_worker）：出口回收后 api_messages 的图片块
         # 是 image_ref 形态，chat transport 原样外发必触发 400；responses transport
         # 忽略 api_messages、从内部格式 messages 重新序列化，同样只认 image_url ——

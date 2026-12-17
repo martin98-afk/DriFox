@@ -438,6 +438,7 @@ class ConfigSyncService(QObject):
         self._avatarReady.connect(self._set_avatar)
         self.avatar = None
         self._manual_pending = False
+        self._sync_again = False
         self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(3600000)
         self._auto_timer.timeout.connect(self.request_sync)
@@ -467,6 +468,7 @@ class ConfigSyncService(QObject):
         _replace_bytes(self._config_path.with_name(".repo-connected"), b"1" if connected else b"0")
         cfg = Settings.get_instance()
         cfg.set(cfg.personal_cloud_connected, connected, save=False)
+        cfg.preferences_base_hash.value = ""
         try:
             cfg.save()
         except OSError:
@@ -491,8 +493,8 @@ class ConfigSyncService(QObject):
                 SecretStore().delete(self._credential_name())
                 raise
             self.enable(account)
-            if cfg.personal_cloud_auto.value:
-                self.request_sync()
+            # 绑定要先读取账号已有的配置，自动开关只控制后续定时同步。
+            self.request_sync()
             return True
         except Exception:
             self._owner_lock.release()
@@ -515,6 +517,7 @@ class ConfigSyncService(QObject):
             self.syncDone.emit(False, "无法保存断开状态，请检查本机数据目录的写入权限。")
             return
         SecretStore().delete(self._credential_name())
+        Settings.get_instance().clear_pending_cloud_keys()
         self.disable()
 
     def resume_if_bound(self):
@@ -618,7 +621,7 @@ class ConfigSyncService(QObject):
         else:
             self._auto_timer.stop()
 
-    def request_sync(self):
+    def request_sync(self, *, after_change=False):
         from app.core.sync.repository import SyncError, preferences, transfer
         from app.core.sync.provider_vault import ProviderVault
 
@@ -627,13 +630,19 @@ class ConfigSyncService(QObject):
             if not self.resume_if_bound() and not self._resume_pending:
                 self.syncDone.emit(False, "请在已登录的同步窗口中操作。")
             return
-        if self._state == "syncing" or not self._drive:
+        if self._state == "syncing":
+            self._sync_again |= after_change
+            return
+        if not self._drive:
             return
         generation = self._generation
         drive = self._drive
         try:
-            local = preferences(Settings.get_instance().toDict())
-            vault = ProviderVault(Settings.get_instance())
+            cfg = Settings.get_instance()
+            cfg._unlock_prompt_claimed = False
+            local = preferences(cfg.toDict())
+            vault = ProviderVault(cfg)
+            expected_base = cfg.preferences_base_hash.value
         except SyncError as exc:
             self.syncDone.emit(False, str(exc))
             return
@@ -645,7 +654,7 @@ class ConfigSyncService(QObject):
         def work():
             result, error = None, ""
             try:
-                result = transfer(drive, local, path, vault)
+                result = transfer(drive, local, path, vault, expected_base=expected_base)
             except SyncError as exc:
                 error = str(exc)
             except Exception:
@@ -677,27 +686,20 @@ class ConfigSyncService(QObject):
                     for info in current_providers.values()
                 )
                 mode_snapshot = local.get("General", {}).get("SecretMode")
-                mode_unchanged = now.get("General", {}).get("SecretMode") == mode_snapshot
-                defer_secret_mode = (
-                    cloud_secret_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE)
-                    and mode_unchanged
-                    and (
-                        (current_secret_mode != cloud_secret_mode and cfg.secrets_locked)
-                        or (
-                            cloud_secret_mode == MODE_PASSWORD
-                            and not cfg._secret_password
-                            and (
-                                has_local_plain_keys
-                                or (
-                                    current_secret_mode != cloud_secret_mode
-                                    and bool(cfg._cipher_backup or vault.blob)
-                                )
-                            )
-                        )
-                    )
-                )
+                if current_secret_mode != mode_snapshot or (vault.password and cfg._secret_password != vault.password):
+                    # 只记下已完成的上传，不能用旧快照覆盖刚选择的加密方式。
+                    if self._sync_again and cloud_secret_mode == mode_snapshot:
+                        payload = encode(result, vault.blob)
+                        _replace_bytes(self._sync_base_dir / "base.json", payload)
+                        cfg.preferences_base_hash.value = fp.sha256_bytes(payload)
+                    raise SyncError("同步期间加密设置已改变，请重新同步。")
                 preserve_plain_password_keys = (
                     cloud_secret_mode == MODE_PASSWORD and not cfg._secret_password and has_local_plain_keys
+                )
+                defer_secret_mode = preserve_plain_password_keys or (
+                    cloud_secret_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE)
+                    and current_secret_mode != cloud_secret_mode
+                    and bool(cfg._cipher_backup)
                 )
                 secret_mode_change = ""
                 changes = []
@@ -710,7 +712,7 @@ class ConfigSyncService(QObject):
                         value = result[item.group][item.name]
                         if item is cfg.llm_saved_providers:
                             providers_applied = True
-                            if cfg.secrets_locked:
+                            if cfg._cipher_backup:
                                 continue
                             if now.get(item.group, {}).get(item.name) != old:
                                 raise SyncError("同步期间供应商配置已更改，请重新同步。")
@@ -736,18 +738,23 @@ class ConfigSyncService(QObject):
                     self._backup_local_unit("app.config", self._config_path)
                 for item, value in changes:
                     cfg.set(item, value, save=False)
-                cfg._provider_vault_ciphertext = str(vault.blob or "")
-                if defer_secret_mode:
-                    cfg._pending_cloud_secret_mode = cloud_secret_mode
-                    cfg._pending_cloud_provider_records = result.get("LLM", {}).get("SavedProviders", {})
-                    cfg._secrets_locked = True
-                elif cloud_secret_mode == MODE_PASSWORD and not cfg._secret_password:
-                    cfg._pending_cloud_secret_mode = ""
-                    cfg._secrets_locked = bool(cfg._cipher_backup or vault.blob)
-                else:
-                    cfg._pending_cloud_secret_mode = ""
-                    if not cfg._cipher_backup:
-                        cfg._secrets_locked = False
+                # 云端有密钥包时，新机先切到密码模式，锁住的只是密钥本身。
+                # 同模式重试也必须保留记录，不能依赖解锁后的下一轮网络请求。
+                waiting = cloud_secret_mode == MODE_PASSWORD and bool(vault.blob) and not vault.password
+                pending = waiting or defer_secret_mode
+                pending_blob = str(vault.blob or "") if waiting else ""
+                pending_changed = cfg._provider_vault_ciphertext != pending_blob
+                cfg._provider_vault_ciphertext = pending_blob
+                cfg._pending_cloud_secret_mode = cloud_secret_mode if defer_secret_mode else ""
+                cfg._pending_cloud_provider_records = (
+                    result.get("LLM", {}).get("SavedProviders", {}) if pending else None
+                )
+                cfg._secrets_locked = bool(pending or cfg._cipher_backup)
+                # 首次锁定、尚未应用或落盘失败的配置都不能作为下一次推断删除的依据。
+                payload = encode(result, vault.blob)
+                confirmed_hash = "" if cfg.secrets_locked else fp.sha256_bytes(payload)
+                base_changed = cfg.preferences_base_hash.value != confirmed_hash
+                cfg.preferences_base_hash.value = confirmed_hash
                 mode_saved = False
                 if secret_mode_change:
                     ok, message = cfg.switch_secret_mode(
@@ -757,27 +764,31 @@ class ConfigSyncService(QObject):
                     if not ok:
                         raise SyncError(message or "无法采用云端 API Key 加密方式。")
                     mode_saved = True
-                if changes or secret_mode_change:
+                if changes or secret_mode_change or pending_changed or base_changed:
                     # password 模式缺少密码时，seal_secrets 会清空无备份的明文 key。
                     # 先保留整份本机配置，等用户输入密码后再加密并保存。
-                    if not (preserve_plain_password_keys and defer_secret_mode) and not mode_saved:
+                    if not preserve_plain_password_keys and not mode_saved:
                         cfg.save()
-                    self.settingsRestored.emit()
-                self._sync_base_dir.mkdir(parents=True, exist_ok=True)
-                base_result = result
-                if defer_secret_mode:
-                    base_result = dict(result)
-                    base_general = dict(result.get("General") or {})
-                    base_general["SecretMode"] = current_secret_mode
-                    base_result["General"] = base_general
-                _replace_bytes(self._sync_base_dir / "base.json", encode(base_result, vault.blob))
+                    if changes or secret_mode_change or pending_changed:
+                        self.settingsRestored.emit()
+                if confirmed_hash:
+                    _replace_bytes(self._sync_base_dir / "base.json", payload)
             except SyncError as exc:
                 error = str(exc)
             except Exception:
                 error = "配置应用失败，未确认同步，请重试。"
         self._initial_sync_completed = not error
         self._set_state("error" if error else "idle")
-        self.syncDone.emit(not error, error or time.strftime("用户配置已同步 · %H:%M") + vault.status())
+        if self._sync_again:
+            self._sync_again = False
+            self.request_sync()
+            return
+        if not error and Settings.get_instance().secrets_locked:
+            self.syncDone.emit(True, "已下载配置，请输入密码解锁 API Key。")
+        elif error:
+            self.syncDone.emit(False, error)
+        else:
+            self.syncDone.emit(True, time.strftime("用户配置已同步 · %H:%M") + vault.status(Settings.get_instance()))
 
     def backup_local(self) -> bool:
         """绑定前：备份本地 app.config → app.config.pre_bind，备份 user-custom → user-custom.pre_bind"""
@@ -896,6 +907,7 @@ class ConfigSyncService(QObject):
         """
         self._auto_timer.stop()
         self._manual_pending = False
+        self._sync_again = False
         self.avatar = None
         self._stop_watching()
         self._stop_polling()

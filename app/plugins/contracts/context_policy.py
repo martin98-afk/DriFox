@@ -139,6 +139,12 @@ class BudgetResult:
 class ContextTier(Protocol):
     """上下文降级层。
 
+    可选声明（为兼容旧插件，不增加 Protocol 必需属性）：
+    default_enabled=False 仅显式加入后运行。pipeline_phase 仅建议初始位置（-1 前置、0 常规、1 后置），手动排序优先。
+    preview_safe=True 可提供 preview_sample 文本、字典或函数(stage)。
+    字典含 messages 列表及可选 system、context_limit，仅用于工作台试跑。
+    cache_note 可说明特定缓存条件。on_request=True 允许在内置预算的续轮重复执行幂等步骤。
+
     四条硬约束（违反会导致 cascade 行为不可预测）：
       1. 只读输入：不得修改 view.llm_config / budget / target_tokens / stage
       2. 异常隔离：抛错由 pipeline 捕获并跳过（本层不吞异常，交给 pipeline）

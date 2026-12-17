@@ -82,6 +82,7 @@ class ToolPruneTier:
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
     preview_safe = True
+    preview_sample = "任务开始\n" + "中间输出 " * 5500 + "\n任务完成"
     per_message = True
 
     def should_apply(self, view) -> bool:

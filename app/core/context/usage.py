@@ -57,7 +57,7 @@ def _unified_snapshot_key(
             ratio = resolve_token_ratio(llm_config or {}, model)
         except Exception:
             ratio = 1.0
-    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry, tier_snapshot_key
 
     resolver = ContextPolicyRegistry.get_instance().get_budget_resolver()
     if budget_tokens is None:
@@ -92,7 +92,7 @@ def _unified_snapshot_key(
     policy = ContextPolicyRegistry.get_instance().describe("ui")
     snapshot_key = getattr(resolver, "snapshot_key", None)
     return (
-        (id(resolver), tuple((t.id, id(t)) for t in policy.chain)),
+        (id(resolver), tier_snapshot_key(policy.chain)),
         snapshot_key() if callable(snapshot_key) else None,
         id(getattr(session, "compaction_cache", None)),
         str(getattr(session, "session_id", "") or ""),

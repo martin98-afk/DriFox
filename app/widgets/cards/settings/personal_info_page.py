@@ -4,7 +4,7 @@ import threading
 import time
 
 from PyQt5 import sip
-from PyQt5.QtCore import QBuffer, QIODevice, Qt, pyqtSignal
+from PyQt5.QtCore import QBuffer, QIODevice, Qt, QTimer, pyqtSignal
 
 from app.core.sync.config_sync import ConfigSyncService
 from app.core.sync.repository import login_available
@@ -152,6 +152,15 @@ class PersonalInfoPage(SettingsWebPage):
             if ok:
                 self._last_sync = time.strftime("%H:%M")
             self._notify(message)
+            if (ok and self.cfg.secrets_locked and self.isVisible() and self.secret_mode_card is not None
+                    and not self.cfg._unlock_prompt_claimed):
+                # 个人页可能是首次启动时唯一的界面，不能依赖创建聊天标签后才弹窗。
+                self.cfg._unlock_prompt_claimed = True
+                QTimer.singleShot(0, self._prompt_unlock)
+
+    def _prompt_unlock(self):
+        if self.cfg.secrets_locked and self.cfg.personal_cloud_connected.value:
+            self._on_secret_password()
 
     def _save_nickname(self, text):
         self.cfg.set(self.cfg.personal_nickname, text.strip()[:40], save=True)

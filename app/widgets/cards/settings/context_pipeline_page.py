@@ -12,7 +12,7 @@ from typing import Any
 from PyQt5.QtCore import QTimer
 from loguru import logger
 
-from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+from app.plugins.registries.context_policy_registry import ContextPolicyRegistry, ordered_tiers
 from app.widgets.cards.settings.web_settings_page import SettingsWebPage, _document
 
 
@@ -241,8 +241,9 @@ function changeHtml(c){
   }
   const links=(c.steps||[]).map(id=>{
     const index=state.preview.metrics.findIndex(m=>m.id===id);
+    if(index<0)return "";
     const label=state.preview.metrics[index].label;
-    return '<button class="cpw-add" data-select="'+esc(id)+'">第 '+(index+1)+' 步 · '+esc(label)+' ↗</button>';
+    return '<button class="cpw-add" data-jump="'+esc(id)+'">第 '+(index+1)+' 步 · '+esc(label)+' ↗</button>';
   }).join('');
   return '<article class="cpw-change"><div class="cpw-change-head">'+
     '<span class="cpw-change-tag '+esc(c.status)+'">'+tag+'</span>'+
@@ -271,7 +272,8 @@ function renderComparison(preview,active){
   const note=metric?metric.note:preview.preview_notice;
   const back=step?'<button class="cpw-add" data-select="">查看整个阶段</button>':'';
   const header='<div class="cpw-row-between"><div class="cpw-card-title">'+title+'</div>'+back+'</div>'+
-    '<div class="cpw-note">'+desc+'</div>';
+    '<div class="cpw-note">'+desc+'</div>'+
+    (metric&&metric.cache_note?'<div class="cpw-note">前缀缓存 · '+esc(metric.cache_note)+'</div>':'');
   if(metric&&metric.skipped) return '<section class="cpw-card">'+header+'<div class="cpw-no-change">'+esc(note)+'</div></section>';
   return '<section class="cpw-card" aria-live="polite">'+header+
     '<div class="cpw-flow"><div class="cpw-muted">输入 · tokens<strong>'+n(before)+'</strong></div>→'+
@@ -348,9 +350,12 @@ function renderSteps(){
   }).join('');
   const candidates=addable.length?'<div class="cpw-group-title blocked">可加入的模块</div>'+candRows(addable):'';
   const unavailable=blocked.length?'<details><summary>暂不可用 · '+blocked.length+'</summary>'+candRows(blocked)+'</details>':'';
+  const samples=preview.samples||[];
+  const samplePicker=samples.length?'<div class="cpw-row-between"><b>试跑样例</b>'+
+    picker('preview_sample',preview.sample_choice,samples,'试跑样例')+'</div>':'';
   const hint=stage==='ingest'?'用一份 JSON 报告和一段带颜色的测试日志模拟工具入库。':
     '用包含工具报告、测试日志和一次中断调用的完整对话独立试跑。';
-  return '<div class="cpw-stage-note">内置样例 · '+hint+' 数值为估算 tokens。</div>'+
+  return samplePicker+'<div class="cpw-stage-note">'+esc(preview.sample_note||('系统样例 · '+hint))+' 数值为估算 tokens。</div>'+
     '<div class="cpw-work"><section class="cpw-card">'+
     '<button class="cpw-compare" data-select="" aria-pressed="'+(!selectedTier)+'"><b>整个阶段</b>'+
     '<span class="cpw-delta">'+(preview.failed?'试跑失败':n(preview.input_tokens)+' → '+n(preview.output_tokens))+'</span></button>'+
@@ -448,13 +453,14 @@ function bind(){
   root.querySelectorAll('[data-page]').forEach(b=>b.addEventListener('click',()=>action('page:'+b.dataset.page)));
   root.querySelectorAll('[data-stage]').forEach(b=>b.addEventListener('click',()=>action('stage:'+b.dataset.stage)));
   root.querySelectorAll('[data-select]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('select:'+b.dataset.select)}));
+  root.querySelectorAll('[data-jump]').forEach(b=>b.addEventListener('click',()=>action('jump:'+b.dataset.jump)));
   root.querySelectorAll('[data-selectgroup]').forEach(b=>b.addEventListener('click',()=>action('selectgroup:'+b.dataset.selectgroup)));
   root.querySelectorAll('[data-move]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('move:'+b.dataset.move)}));
   root.querySelectorAll('[data-toggle]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('toggle:'+b.dataset.toggle)}));
   root.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>action(b.dataset.action)));
   root.querySelectorAll('[data-field]').forEach(el=>el.addEventListener('change',()=>sendValue(el.dataset.field,el.value)));
   root.querySelectorAll('[data-step-select]').forEach(button=>button.addEventListener('click',()=>action('select:'+button.dataset.stepSelect)));
-  root.querySelectorAll('.cpw-step[data-id]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button'))return;action('select:'+row.dataset.id)}));
+  root.querySelectorAll('.cpw-step[data-id]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button,[data-grip]'))return;action('select:'+row.dataset.id)}));
   root.querySelectorAll('.cpw-step[data-group]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button'))return;action('selectgroup:'+row.dataset.group)}));
 }
 let drag=null, dragMark=null;
@@ -466,8 +472,8 @@ root.addEventListener('mousedown',e=>{
     const rows=Array.from(root.querySelectorAll('#pipelineList .cpw-step[data-id]'));
     const rects=rows.map(r=>{const b=r.getBoundingClientRect();return {top:b.top,bottom:b.bottom,mid:(b.top+b.bottom)/2}});
     const from=rows.indexOf(row);
-    let step=0;
-    if(rects.length>1){ step=from<rects.length-1?rects[from+1].top-rects[from].top:rects[from].top-rects[from-1].top; }
+    const gap=rects.length>1?rects[1].top-rects[0].bottom:0;
+    const step=rects[from].bottom-rects[from].top+gap;
     drag={row,rows,rects,from,step,startY:e.clientY,newIndex:from};
     row.classList.add('dragging');
     const listEl=row.closest('.cpw-list');
@@ -518,13 +524,16 @@ document.addEventListener('mouseup',()=>{
       const moved=ids.splice(from,1)[0];
       ids.splice(to,0,moved);
       const rowsById=new Map(drag.rows.map(row=>[row.dataset.id,row]));
-      const connectorsById=new Map(drag.rows.map(row=>[row.dataset.id,
-        row.nextElementSibling&&row.nextElementSibling.classList.contains('cpw-connector')?row.nextElementSibling:null]));
+      const connectors=Array.from(listEl.querySelectorAll('.cpw-connector'));
       ids.forEach((id,index)=>{
         const row=rowsById.get(id);
         listEl.appendChild(row);
-        const connector=connectorsById.get(id);
-        if(connector&&index<ids.length-1) listEl.appendChild(connector);
+        row.querySelector('.cpw-num').textContent=String(index+1).padStart(2,'0');
+        const connector=connectors[index];
+        if(connector){
+          connector.querySelector('span').textContent='';
+          listEl.appendChild(connector);
+        }
       });
       drag.rows.forEach(row=>{
         row.classList.remove('dragging');
@@ -635,6 +644,8 @@ class ContextPipelinePage(SettingsWebPage):
         self.stage = "ingest"
         self.draft = self.registry.layout
         self.selected_tier = ""
+        self._sample_choice = "auto"
+        self._comparison_sample = ""
         self.selected_group = ""
         self._message = ""
         self._preview_temp_dir: TemporaryDirectory | None = None
@@ -658,10 +669,10 @@ class ContextPipelinePage(SettingsWebPage):
         """从已启用插件的 config_schema 收集带 pipeline 声明的字段，按 group 分组。"""
         try:
             from app.plugins.managers.plugin_manager import PluginManager
-            from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
+            from app.plugins.registries.plugin_config_registry import get_instance as get_schemas
 
             manager = PluginManager.get_instance()
-            schemas = PluginConfigRegistry.get_instance()
+            schemas = get_schemas()
         except Exception as exc:
             logger.warning(f"[ContextPipelinePage] 读取插件配置声明失败: {exc}")
             return []
@@ -680,7 +691,7 @@ class ContextPipelinePage(SettingsWebPage):
                 continue
             grouped: dict[str, list[Any]] = {}
             for field in fields:
-                gid = str(field.pipeline.get("group") or plugin.name)
+                gid = str((field.pipeline or {}).get("group") or plugin.name)
                 grouped.setdefault(gid, []).append(field)
             display = plugin.manifest.get("display_name")
             if isinstance(display, dict):
@@ -692,7 +703,7 @@ class ContextPipelinePage(SettingsWebPage):
                     "id": f"{plugin.name}:{gid}",
                     "plugin": plugin.name,
                     "label": label if len(grouped) == 1 else f"{label} · {gid}",
-                    "source": plugin.name,
+                    "source": label,
                     "fields": gfields,
                 })
         return groups
@@ -811,7 +822,66 @@ class ContextPipelinePage(SettingsWebPage):
             self._saved_values = dict(self._draft_values)
         self._update_js()
 
-    def _unregistered_context_modules(self, registered_sources: dict[str, str]) -> list[dict[str, Any]]:
+    @staticmethod
+    def _plugin_label(plugin_name: str, manifest: dict[str, Any] | None = None) -> str:
+        """优先使用插件声明的本地化名称，避免把内部标识放进界面。"""
+        from app.plugins.contracts.plugin_display import plugin_display_name
+
+        if isinstance(manifest, dict):
+            label = plugin_display_name(manifest)
+            if label and label != plugin_name:
+                return label
+        try:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            plugin = PluginManager.get_instance().get_plugin(plugin_name)
+            if plugin is not None:
+                label = plugin_display_name(plugin.manifest)
+                if label and label != plugin_name:
+                    return label
+        except Exception:
+            pass
+        return "扩展插件"
+
+    @staticmethod
+    def _friendly_runtime_text(text: str, labels: dict[str, str]) -> str:
+        """把策略和组件内部 ID 换成用户能识别的名称。"""
+        if not text:
+            return text
+        import re
+
+        return re.sub(r"[a-zA-Z0-9_.-]+", lambda m: labels.get(m[0], m[0]), text)
+
+    def _display_labels(self, plan) -> dict[str, str]:
+        labels = {}
+        for tier, _source in plan.tiers.values():
+            labels[tier.id] = getattr(tier, "label", "") or "上下文处理步骤"
+        for resolver, _source in plan.resolvers.values():
+            labels[resolver.id] = getattr(resolver, "label", "") or "上下文预算策略"
+        try:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            for plugin in PluginManager.get_instance().list_plugins():
+                labels[plugin.name] = self._plugin_label(plugin.name, plugin.manifest)
+        except Exception:
+            pass
+        for resolver, _source in plan.resolvers.values():
+            for key in getattr(resolver, "required_tiers", ()):
+                labels.setdefault(key, "未加载的处理步骤")
+        if self.draft.resolver:
+            labels.setdefault(self.draft.resolver, "所选策略")
+        return labels
+
+    @staticmethod
+    def _source_label(source: str, labels: dict[str, str]) -> str:
+        if not source:
+            return "内置"
+        plugin_name = source.removeprefix("plugin:")
+        return labels.get(plugin_name) or ContextPipelinePage._plugin_label(plugin_name)
+
+    def _unregistered_context_modules(
+        self, registered_sources: dict[str, str], labels: dict[str, str] | None = None
+    ) -> list[dict[str, Any]]:
         """列出未由所属插件提供的已安装层，并说明加载状态或 ID 冲突。"""
         try:
             from app.plugins.component_items import list_component_items
@@ -849,13 +919,14 @@ class ContextPipelinePage(SettingsWebPage):
                     elif item.id in disabled_items:
                         status = "此处理模块已停用"
                     elif registered_source:
-                        owner = registered_source.removeprefix("plugin:") or "内置"
+                        owner = self._source_label(registered_source, labels or {})
                         status = f"模块 ID 冲突 · 当前由「{owner}」提供"
                     else:
                         status = "插件已启用，但处理层未注册"
                     if registered_source and registered_source != plugin_source and "ID 冲突" not in status:
-                        owner = registered_source.removeprefix("plugin:") or "内置"
+                        owner = self._source_label(registered_source, labels or {})
                         status += f" · ID 冲突，当前由「{owner}」提供"
+                    status = self._friendly_runtime_text(status, labels or {})
                     modules.append({
                         "id": item.id,
                         "label": item.display_label,
@@ -865,7 +936,7 @@ class ContextPipelinePage(SettingsWebPage):
                         "can_add": False,
                         "selected": False,
                         "status": status,
-                        "source_label": plugin.name,
+                        "source_label": self._plugin_label(plugin.name, plugin.manifest),
                         "registered": False,
                     })
             return modules
@@ -891,17 +962,18 @@ class ContextPipelinePage(SettingsWebPage):
         if temp_dir is not None:
             temp_dir.cleanup()
 
-    def closeEvent(self, event):
+    def closeEvent(self, a0):
         self._clear_preview_artifacts()
-        super().closeEvent(event)
+        super().closeEvent(a0)
 
-    def _llm_config(self):
+    def _llm_config(self) -> dict[str, Any]:
         widget = self.settings_card
         while widget is not None:
             getter = getattr(widget, "_get_current_model_config", None)
             if callable(getter):
                 try:
-                    return getter() or {}
+                    config = getter()
+                    return config if isinstance(config, dict) else {}
                 except Exception:
                     break
             widget = widget.parentWidget()
@@ -918,7 +990,8 @@ class ContextPipelinePage(SettingsWebPage):
         if self.selected_group not in group_ids:
             self.selected_group = group_ids[0] if group_ids else ""
         registered_sources = {key: source for key, (_tier, source) in plan.tiers.items()}
-        installed_unregistered = self._unregistered_context_modules(registered_sources)
+        display_labels = self._display_labels(plan)
+        installed_unregistered = self._unregistered_context_modules(registered_sources, display_labels)
         stages = []
         for key, label in (("ingest", "工具结果入库"), ("send", "发送前")):
             current = self.registry.describe(key, self.draft)
@@ -939,7 +1012,7 @@ class ContextPipelinePage(SettingsWebPage):
                 tier_stages = tuple(getattr(tier, "stages", ()))
                 supported_stages = [stage for stage in stage_labels if stage in tier_stages]
                 stage_supported = key in tier_stages
-                supported_labels = "、".join(stage_labels.get(stage, stage) for stage in supported_stages)
+                supported_labels = "、".join(stage_labels[stage] for stage in supported_stages)
                 reason = current.inactive.get(tier.id, "")
                 can_add = False
                 if stage_supported and not tier_active:
@@ -951,6 +1024,7 @@ class ContextPipelinePage(SettingsWebPage):
                     for other in current.chain:
                         if tier.id in getattr(other, "replaces", ()):
                             reason = f"由「{other.label}」替代"
+                reason = self._friendly_runtime_text(reason, display_labels)
                 if tier_active:
                     status = "已在流水线"
                 elif not stage_supported:
@@ -971,7 +1045,7 @@ class ContextPipelinePage(SettingsWebPage):
                     "can_down": tier_active and self._can_move(key, active_ids, active_ids.index(tier.id), 1),
                     "selected": tier.id == self.selected_tier,
                     "status": status,
-                    "source_label": source.removeprefix("plugin:") or "内置",
+                    "source_label": self._source_label(source, display_labels),
                     "registered": True,
                 })
             rows.extend(installed_unregistered)
@@ -984,7 +1058,11 @@ class ContextPipelinePage(SettingsWebPage):
         resolvers = []
         for key, (resolver, _source) in sorted(plan.resolvers.items()):
             missing = [name for name in getattr(resolver, "required_tiers", ()) if name not in plan.tiers or name in self.draft.excluded]
-            resolvers.append({"id": key, "label": getattr(resolver, "label", key), "missing": ", ".join(missing)})
+            resolvers.append({
+                "id": key,
+                "label": getattr(resolver, "label", key),
+                "missing": ", ".join(display_labels.get(name) or "上下文处理步骤" for name in missing),
+            })
         preview = self._preview(plan)
         unit_fields = {
             (group["plugin"], str(field.pipeline.get("unit_field")))
@@ -1030,7 +1108,7 @@ class ContextPipelinePage(SettingsWebPage):
             "lines": lines,
             "resolvers": [{"id": "", "label": "自动选择", "missing": ""}, *resolvers],
             "resolver": self.draft.resolver,
-            "reason": plan.reason,
+            "reason": self._friendly_runtime_text(plan.reason, display_labels),
             "window": window,
             "effective_window": effective,
             "preview": preview,
@@ -1090,17 +1168,66 @@ class ContextPipelinePage(SettingsWebPage):
         ]
         return system, messages
 
+    def _trial_input(self, plan, config):
+        providers = {
+            tier.id: tier for tier in plan.chain
+            if getattr(tier, "preview_safe", False) is True and getattr(tier, "preview_sample", None) is not None
+        }
+        options = [{"value": "auto", "label": "跟随所选步骤"}, {"value": "system", "label": "系统样例"}]
+        options.extend({"value": "tier:" + key, "label": tier.label} for key, tier in providers.items())
+        choice = self.__dict__.get("_sample_choice", "auto")
+        if choice not in {option["value"] for option in options}:
+            choice = self._sample_choice = "auto"
+        if choice == "auto":
+            key = self.__dict__.get("_comparison_sample", "") or self.selected_tier
+        else:
+            key = choice.removeprefix("tier:")
+        tier = providers.get(key) if choice != "system" else None
+        note = ""
+        if tier is not None:
+            try:
+                data: Any = tier.preview_sample
+                if callable(data):
+                    data = data(self.stage)
+                if isinstance(data, str):
+                    role = "tool" if self.stage == "ingest" else "user"
+                    data = {"messages": [{"role": role, "content": data}]}
+                if not isinstance(data, dict):
+                    raise ValueError
+                messages = data["messages"]
+                system = data.get("system", "")
+                if not isinstance(system, str) or not isinstance(messages, list) or not messages:
+                    raise ValueError
+                if not all(isinstance(m, dict) and isinstance(m.get("role"), str) for m in messages):
+                    raise ValueError
+                if any(not isinstance(call, dict) or not isinstance(call.get("function", {}), dict)
+                       for message in messages for call in message.get("tool_calls") or ()):
+                    raise ValueError
+                if self.stage == "ingest" and not any(m["role"] == "tool" for m in messages):
+                    raise ValueError
+                note = f"插件样例 · {tier.label} · 按当前阶段完整顺序试跑。"
+                if "context_limit" in data:
+                    size = int(data["context_limit"])
+                    if size <= 0:
+                        raise ValueError
+                    note += f" 模拟窗口 {size:,} tokens。"
+                    config.update({"声明_上下文长度": size, "context_limit": size, "最大Token": size})
+                return system, messages, options, choice, note
+            except Exception:
+                note = f"「{tier.label}」样例不可用，已使用系统样例。"
+        system, messages = self._sample_context()
+        return system, messages, options, choice, note
+
     def _project_sample(self, plan):
         from app.core.context.pipeline import ContextPipeline
 
-        system, messages = self._sample_context()
-        config = self._llm_config() or {"模型名称": "gpt-4", "context_limit": 8192}
-        config = dict(config)
+        config = dict(self._llm_config() or {"模型名称": "gpt-4", "context_limit": 8192})
+        system, messages, options, choice, sample_note = self._trial_input(plan, config)
         pipeline = ContextPipeline(self.registry)
         ingest = self.stage == "ingest"
         # 入库只处理本批工具结果，预览统计也保持相同范围。
         sample = [m for m in messages if m["role"] == "tool"] if ingest else messages
-        chain = [t for t in plan.chain if not ingest or getattr(t, "preview_safe", False) is True]
+        chain = [t for t in plan.chain if getattr(t, "preview_safe", not ingest) is True]
         safe_ids = {t.id for t in chain}
         view = pipeline._build_view(
             copy.deepcopy(sample), config, self.stage, system_content="" if ingest else system, resolver=plan.resolver
@@ -1116,7 +1243,7 @@ class ContextPipelinePage(SettingsWebPage):
         before = after = initial
         metrics, checkpoints = [], []
         affected: dict[str, list[str]] = {}
-        for tier in plan.chain:
+        for index, tier in enumerate(plan.chain):
             label = getattr(tier, "label", tier.id)
             stat = stats.get(tier.id)
             current = previous
@@ -1126,6 +1253,14 @@ class ContextPipelinePage(SettingsWebPage):
             applied = stat is not None and not stat.skipped
             if skipped:
                 note = "未声明可安全预览，已跳过"
+            elif stat is None and getattr(tier, "requires_history", False) and not any(
+                getattr(previous_tier, "manages_history", False) for previous_tier in plan.chain[:index]
+            ):
+                note = "此步骤需要压缩生成的摘要。请将它拖到历史压缩之后。"
+            elif stat is None and getattr(tier, "required_filter", False) and any(
+                getattr(t, "manages_history", False) and t.id in stats for t in plan.chain[:index]
+            ):
+                note = "生成摘要前已执行保护检查，本步没有发现新的匹配内容。"
             elif stat is None:
                 note = "本次试跑未触发处理条件，或步骤未返回修改。"
             else:
@@ -1138,6 +1273,11 @@ class ContextPipelinePage(SettingsWebPage):
                     affected.setdefault(identity, []).append(tier.id)
             metrics.append(
                 {
+                    "cache_note": getattr(tier, "cache_note", "") or {
+                        "invalidate": "重写历史后，变化位置起需要重新建立缓存",
+                        "preserve": "规则不变时，追加消息可复用已处理前缀",
+                        "none": "仅处理新结果" if ingest else "步骤声明不影响前缀",
+                    }.get(getattr(tier, "cache_impact", ""), ""),
                     "changed": len(changes),
                     "id": tier.id,
                     "label": label,
@@ -1164,6 +1304,9 @@ class ContextPipelinePage(SettingsWebPage):
                 identity = (change["after"] or change["before"])["identity"]
                 change["steps"] = affected.get(identity, [])
         return {
+            "samples": options if len(options) > 2 else [],
+            "sample_choice": choice,
+            "sample_note": sample_note,
             "metrics": metrics,
             "checkpoints": checkpoints,
             "input_tokens": _total(initial),
@@ -1216,6 +1359,11 @@ class ContextPipelinePage(SettingsWebPage):
             value = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
             value = raw
+        if key == "preview_sample":
+            self._comparison_sample = ""
+            self._sample_choice = str(value)
+            self._update_js()
+            return
         if key == "resolver":
             self.draft = replace(self.draft, resolver=str(value or ""))
         elif key in self._draft_values:
@@ -1252,17 +1400,25 @@ class ContextPipelinePage(SettingsWebPage):
     def _with_module(self, key, plan):
         active = [t.id for t in plan.chain]
         rest = [k for k in self.draft.order if k not in active and k != key]
-        return replace(self.draft, excluded=tuple(k for k in self.draft.excluded if k != key),
-                       order=tuple(rest + active + [key]))
+        tier = plan.tiers[key][0]
+        ordered = ordered_tiers([*plan.chain, tier], active)
+        return replace(
+            self.draft,
+            excluded=tuple(k for k in self.draft.excluded if k != key),
+            order=tuple(rest + [t.id for t in ordered]),
+        )
 
     def _action(self, action):
         self._message = ""
+        if action.startswith(("stage:", "page:", "toggle:", "reset", "move:")):
+            self._comparison_sample = ""
         if action.startswith("page:"):
             next_page = action.split(":", 1)[1]
             if next_page in ("steps", "budget"):
                 self.page = next_page
                 if next_page == "budget":
                     self._clear_preview_artifacts()
+                    self._sample_choice = "auto"
                     self.stage = "send"
                     self.selected_tier = ""
         elif action.startswith("stage:"):
@@ -1270,11 +1426,20 @@ class ContextPipelinePage(SettingsWebPage):
             if next_stage in ("ingest", "send"):
                 if next_stage != "ingest":
                     self._clear_preview_artifacts()
+                self._sample_choice = "auto"
                 self.stage = next_stage
                 self.page = "steps"
                 self.selected_tier = ""
+        elif action.startswith("jump:"):
+            if not self.__dict__.get("_comparison_sample"):
+                self._comparison_sample = "system:"
+            self.selected_tier = action.split(":", 1)[1]
         elif action.startswith("select:"):
             self.page = "steps"
+            if action == "select:":
+                self._comparison_sample = self.__dict__.get("_comparison_sample") or self.selected_tier
+            else:
+                self._comparison_sample = ""
             self.selected_tier = action.split(":", 1)[1]
         elif action.startswith("selectgroup:"):
             self.selected_group = action.split(":", 1)[1]
@@ -1289,6 +1454,7 @@ class ContextPipelinePage(SettingsWebPage):
                 if any(t.id == key for t in self.registry.describe(self.stage, proposed).chain):
                     self.draft = proposed
                     self.selected_tier = key
+                    self._sample_choice = "auto"
         elif action.startswith("move:"):
             value = action.split(":", 1)[1]
             key, delta_raw = value.rsplit(":", 1)
@@ -1358,7 +1524,7 @@ class ContextPipelinePage(SettingsWebPage):
             by_plugin.setdefault(plugin, {})[field_key] = str(value)
         for plugin, payload in by_plugin.items():
             if not store.set_values(plugin, payload):
-                self._message = f"保存 {plugin} 配置失败，请检查日志。"
+                self._message = f"保存「{self._plugin_label(plugin)}」配置失败，请检查日志。"
                 return
         if not self.registry.apply_layout(self.draft):
             self._message = "保存流水线布局失败，流水线尚未应用。"

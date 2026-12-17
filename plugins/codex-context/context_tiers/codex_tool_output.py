@@ -48,13 +48,14 @@ def _truncate_content(content, tokens: int):
 class CodexToolOutputTier:
     id = "codex_tool_output"
     resolver_id = "codex"
-    label = "Codex 工具输出"
+    label = "单条工具结果限额"
     description = "长结果优先落盘，剩余文本按 UTF-8 字节预算保留首尾，保留免裁剪工具"
     order = 20
     replaces = ("tool_result_shape", "tool_prune")
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
     preview_safe = True
+    preview_sample = "开始\n" + "工具返回的中间数据" * 2400 + "\n结束"
     per_message = True
 
     def should_apply(self, view) -> bool:

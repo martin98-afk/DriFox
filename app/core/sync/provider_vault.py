@@ -45,18 +45,11 @@ class ProviderVault:
         self.restored = {}
         self.keys = {}
         self.blob = None
-        self.plain_count = 0
         if self.mode != MODE_PASSWORD:
-            providers = getattr(getattr(cfg, "llm_saved_providers", None), "value", {})
-            self.plain_count = sum(
-                1
-                for _, _, info in _records(providers)
-                if str(info.get("API_KEY") or "") and not is_ciphertext(str(info.get("API_KEY") or ""))
-            )
             return
         if cfg.secrets_locked or not cfg._secret_password:
             # 新设备可能尚未解锁云端密钥包。仍允许先同步偏好并取得密文，
-            # ConfigSyncService 随后会要求输入密码，再次同步时恢复全部 API Key。
+            # 用户输入密码后直接恢复 API Key，不依赖第二次网络请求。
             return
         self.password = cfg._secret_password
         for uid, _, info in _records(cfg.llm_saved_providers.value):
@@ -100,13 +93,14 @@ class ProviderVault:
             result[key] = {**info, "API_KEY": self.restored[uid]}
         return result
 
-    def status(self):
-        if self.mode != MODE_PASSWORD:
-            return f" · {self.plain_count} 个 API Key 随配置同步"
+    def status(self, cfg):
+        if cfg.secret_mode.value != MODE_PASSWORD:
+            count = sum(bool(info.get("API_KEY")) for _, _, info in _records(cfg.llm_saved_providers.value))
+            return f" · {count} 个 API Key 随配置同步"
         if not self.password:
             if self.blob is not None:
                 return " · 已下载加密 API Key，请输入云端密码恢复"
-            return " · 密钥未同步，请选择密码加密"
+            return " · 云端尚无加密 API Key"
         if self.restored:
             return f" · 已恢复 {len(self.restored)} 个 API Key"
         return f" · {len(self.local)} 个 API Key 已加密同步"

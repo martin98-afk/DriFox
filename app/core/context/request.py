@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from loguru import logger
@@ -10,7 +11,7 @@ from loguru import logger
 from app.core.context.budget import ContextBudgetError, resolve_context_budget
 from app.core.context.pipeline import ContextPipeline
 from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
-from app.plugins.contracts.context_policy import SummaryRequest
+from app.plugins.contracts.context_policy import SummaryRequest, prefix_digest
 
 
 def request_history(messages: list[dict]) -> list[dict]:
@@ -112,7 +113,8 @@ class RequestContext:
                 first_request = view.summary_request
                 parts = []
                 for request in (first_request, *first_request.remaining):
-                    part = summarize(request).strip()
+                    safe = pipeline.filter_request(request.messages, config, projected=True)
+                    part = summarize(replace(request, messages=safe, remaining=())).strip()
                     if not part:
                         parts.clear()
                         break
@@ -128,11 +130,21 @@ class RequestContext:
                 f"[上下文超限] 保留当前请求和必要工具后仍需 {view.used_tokens} Token，"
                 f"可用 {view.budget}。请缩短输入、减少附件或调整模型窗口和输出预留。"
             )
+        if view.compaction_cache != self.cache and view.history_before_compaction is not None:
+            # 会话层校验原文，压缩插件校验前置步骤处理后的副本。
+            checkpoint = view.compaction_cache
+            source = checkpoint if checkpoint.get("prefix_digest") else checkpoint.get("clips", {})
+            cutoff = source.get("cutoff_index", 0)
+            if (
+                0 < cutoff <= len(history)
+                and len(view.history_before_compaction) == len(history)
+                and view.history_before_compaction[:cutoff] != history[:cutoff]
+            ):
+                view.compaction_cache = {**checkpoint, "session_digest": prefix_digest(history, cutoff)}
         if view.compaction_cache != self.cache:
             self.cache = view.compaction_cache
             if on_checkpoint is not None:
                 on_checkpoint(self.cache)
         self.estimated_tokens = view.used_tokens + overhead
-        if view.messages == history:
-            return messages
-        return [first, *view.messages] if system else view.messages
+        result = messages if view.messages == history else ([first, *view.messages] if system else view.messages)
+        return pipeline.filter_request(result, config, projected=True)

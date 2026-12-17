@@ -268,10 +268,10 @@ registerPage('personal', function(row) {
         for (const button of box.querySelectorAll('.pi-choice')) {
             button.setAttribute('aria-pressed', String(button.dataset.mode === enc.mode));
         }
-        find('.pi-secret-footer').hidden = enc.mode !== 'password';
+        find('.pi-secret-footer').hidden = !enc.locked && enc.mode !== 'password';
         action('secretPassword').textContent = enc.locked ? '输入密码解锁' : enc.hasPassword ? '修改密码' : '设置密码';
         action('secretForget').hidden = enc.locked || !enc.hasPassword;
-        find('.pi-auto-desc').textContent = p.auto ? '每小时检查一次，有变化才提交。' : '仅在点击「立即同步」时同步。';
+        find('.pi-auto-desc').textContent = p.auto ? '每小时检查一次，有变化才提交。' : '首次绑定后，仅在点击「立即同步」时同步。';
         reportHeight();
     };
     window.updatePersonal(state.values[row.key]);

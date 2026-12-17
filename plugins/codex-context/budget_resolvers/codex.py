@@ -11,7 +11,7 @@ from app.plugins.sdk import caps_for, count_messages_tokens, resolve_context_lim
 
 class CodexBudgetResolver:
     id = "codex"
-    label = "Codex 窗口预算"
+    label = "上下文窗口预算"
     description = "按模型原始窗口分别计算有效容量与自动压缩线，扣除系统提示、工具声明和显式输出预留"
     request_projection = True
     required_tiers = ("codex_compact", "codex_normalize")

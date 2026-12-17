@@ -239,6 +239,8 @@ class ChatSession:
             from app.core.context.request import request_history
             from app.plugins.contracts.context_policy import checkpoint_matches
 
+            if original := self.compaction_cache.get("session_digest"):
+                checkpoint = {**checkpoint, "prefix_digest": original}
             preserve_compaction = checkpoint_matches(request_history(self.messages), checkpoint)
         if not preserve_compaction:
             self.reset_compaction_cache()

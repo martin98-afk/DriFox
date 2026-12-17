@@ -71,6 +71,18 @@ class ContextPipeline:
         # 将首次入库时的工具文本定稿；旧会话没有此标记，沿用已有投影。
         return [{**m, "_context_ingested": True} if m.get("role") == "tool" else m for m in view.messages]
 
+    def filter_request(self, messages, config, *, projected=False):
+        """覆盖完整请求（包括系统提示及工具续轮），复用实际启用的步骤。"""
+        chain = [
+            tier for tier in self._chain(STAGE_SEND)
+            if getattr(tier, "required_filter", False) or (not projected and getattr(tier, "on_request", False))
+        ]
+        if not chain:
+            return messages
+        view = ContextView(messages=list(messages), llm_config=config, stage=STAGE_SEND)
+        result = self.run(view, chain).messages
+        return messages if result == messages else result
+
     def project_for_send(
         self,
         messages: List[Dict[str, Any]],
@@ -113,7 +125,11 @@ class ContextPipeline:
 
     def run(self, view: ContextView, chain: list[ContextTier] | None = None) -> ContextView:
         target_reached = False
-        for tier in self._chain(view.stage) if chain is None else chain:
+        if chain is None:
+            chain = self._chain(view.stage)
+        last_history = max((i for i, t in enumerate(chain) if getattr(t, "manages_history", False)), default=-1)
+        for index, tier in enumerate(chain):
+            view.history_pending = index < last_history
             if target_reached and not getattr(tier, "per_message", False) and not getattr(tier, "manages_history", False):
                 continue
             if not self._allow(tier, view):
@@ -122,13 +138,29 @@ class ContextPipeline:
                 if not tier.should_apply(view):
                     continue
             except Exception as e:
+                if getattr(tier, "required_filter", False):
+                    raise RuntimeError("发送前检查失败，已中止请求") from None
                 logger.warning(f"[Context] tier '{tier.id}' trigger 抛错，跳过: {e}")
                 continue
 
             before = view.used_tokens
+            # 允许用户把检查步骤移到压缩之后，但分段摘要与检查点只能读取已检查的副本。
+            if getattr(tier, "manages_history", False):
+                guards = [
+                    t
+                    for t in chain[index + 1 :]
+                    if getattr(t, "required_filter", False) and not getattr(t, "manages_history", False)
+                ]
+                if guards:
+                    guard_view = ContextView(messages=list(view.messages), llm_config=view.llm_config, stage=view.stage)
+                    checked = self.run(guard_view, guards)
+                    if checked.messages != view.messages:
+                        view.replace_messages(checked.messages)
             try:
                 outcome = tier.apply(view)
             except Exception as e:
+                if getattr(tier, "required_filter", False):
+                    raise RuntimeError("发送前检查失败，已中止请求") from None
                 logger.exception(f"[Context] tier '{tier.id}' 执行抛错，跳过: {e}")
                 view.record(
                     TierStat(
@@ -146,6 +178,8 @@ class ContextPipeline:
             if not outcome.applied or outcome.messages is None:
                 continue
 
+            if getattr(tier, "manages_history", False) and outcome.checkpoint:
+                view.history_before_compaction = view.messages
             view.replace_messages(outcome.messages)
             if outcome.checkpoint is not None:
                 view.compaction_cache = outcome.checkpoint
@@ -187,6 +221,7 @@ class ContextPipeline:
                     break
             else:
                 view.clear_failure(tier.id)
+        view.history_pending = False
         return view
 
     # ---------- 内部 ----------

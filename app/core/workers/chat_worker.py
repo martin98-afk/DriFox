@@ -4346,6 +4346,11 @@ class OpenAIChatWorker(QThread):
                 use_cache = False
         else:
             self.__dict__.pop("_request_context", None)
+            from app.core.context.pipeline import ContextPipeline
+
+            messages = ContextPipeline().filter_request(messages, self.llm_config)
+            if messages is not source_messages:
+                use_cache = False
 
         # 性能优化：使用缓存的 API 消息。cache 常驻轻量 image_ref 形态（出口已
         # 回收），发送前 _materialize_for_send 物化出 data URI 副本（请求作用域）
@@ -4546,6 +4551,9 @@ class OpenAIChatWorker(QThread):
                         fixed_messages = self._try_recover_tool_arguments(api_messages)
 
                         if fixed_messages is not None:
+                            from app.core.context.pipeline import ContextPipeline
+
+                            fixed_messages = ContextPipeline().filter_request(fixed_messages, self.llm_config, projected=True)
                             fixed_sanitized = self._serialize_for_api(fixed_messages).messages
                             if use_cache:
                                 self._set_api_messages_cache(fixed_sanitized)

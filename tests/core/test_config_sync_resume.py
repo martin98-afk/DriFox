@@ -49,7 +49,9 @@ def test_binding_survives_stale_save(qtbot, monkeypatch, tmp_path, provider):
     monkeypatch.setattr(secret_store, "SecretStore", lambda: store)
     first = cs.ConfigSyncService()
     try:
-        assert first.connect_account(Account(provider, "demo", "fake-local-only"))
+        with patch.object(first, "request_sync") as initial_sync:
+            assert first.connect_account(Account(provider, "demo", "fake-local-only"))
+            initial_sync.assert_called_once_with()
         cfg.personal_cloud_connected.value = False
         cfg.save()
         disk = json.loads(cfg.file.read_bytes())
