@@ -334,7 +334,10 @@ class SettingsWebPage(QWidget):
         # （实测桥回执 53ms -> 1170ms）。等 JS 回报新宽度下的高度再提交。
         self._content_width = 0
         self._width_sync_pending = False
-        self._deferred_height = None
+        self._deferred_height: tuple[int, int] | None = None
+        self._height_timer = QTimer(self)
+        self._height_timer.setSingleShot(True)
+        self._height_timer.timeout.connect(self._flush_deferred_height)
         self._inner_scroll = False
         self._applying_height = False
         self._hooked_viewport = None
@@ -681,14 +684,13 @@ class SettingsWebPage(QWidget):
         self._commit_measurement(content)
 
     def _defer_height(self, content: int, delay: int) -> None:
-        pending = (content, self.width())
-        self._deferred_height = pending
-        QTimer.singleShot(delay, lambda: self._flush_deferred_height(pending))
+        self._deferred_height = (content, self.width())
+        self._height_timer.start(delay)
 
-    def _flush_deferred_height(self, pending: tuple[int, int]) -> None:
-        if pending is not self._deferred_height:
+    def _flush_deferred_height(self) -> None:
+        pending, self._deferred_height = self._deferred_height, None
+        if pending is None:
             return
-        self._deferred_height = None
         content, width = pending
         if width != self.width():
             self._request_height()

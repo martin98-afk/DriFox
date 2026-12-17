@@ -250,10 +250,19 @@ def test_context_stage_and_step_use_actual_pipeline_outputs(tmp_path):
     unsafe.preview_safe = False
     registry.register(unsafe)
     page.__dict__.update(
-        stage="ingest", page="steps", selected_tier="", registry=registry, draft=registry.layout, _view=None,
-        _preview_temp_dir=None, _new_preview_artifact_root=lambda: tmp_path,
+        stage="ingest",
+        page="steps",
+        selected_tier="",
+        registry=registry,
+        draft=registry.layout,
+        _view=None,
+        _preview_temp_dir=None,
+        _new_preview_artifact_root=lambda: tmp_path,
         _llm_config=lambda: {"context_limit": 8192},
-        _sample_context=lambda: ("rules", [{"role": "user", "content": "ask"}, {"role": "tool", "content": "raw"}]),
+        _sample_context=lambda: (
+            "rules",
+            [{"role": "user", "content": "ask"}, {"role": "tool", "tool_call_id": "test", "content": "raw"}],
+        ),
     )
     plan = registry.describe("ingest")
     whole = page._project_sample(plan)
@@ -261,6 +270,7 @@ def test_context_stage_and_step_use_actual_pipeline_outputs(tmp_path):
     assert whole["selected_changes"][0]["after"]["text"] == "second"
     assert whole["change_counts"]["unchanged"] == 0
     assert whole["metrics"][-1]["preview_skipped"]
+    assert whole["selected_changes"][0]["steps"] == ["first", "second"]
     page._action("select:second")
     step = page._project_sample(plan)
     assert step["selected_changes"][0]["before"]["text"] == "first"
@@ -494,7 +504,7 @@ class TestWidthChangeHeight:
         from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
-        page.__dict__.update(_resume_until=0.0, _placeholder_height=0, _deferred_height=None)
+        page.__dict__.update(_resume_until=0.0, _placeholder_height=0, _deferred_height=None, _height_timer=MagicMock())
         page.__dict__["_content_height"] = 12772
         page.__dict__["_content_width"] = 470
         page.__dict__["_committed_height"] = 12772
@@ -535,42 +545,32 @@ class TestWidthChangeHeight:
         assert page._content_height == 7524
         assert page._content_width == 1100, "高度必须绑定测量时的宽度"
 
-    def test_resume_applies_shorter_content_after_placeholder(self,monkeypatch):
-        from app.widgets.cards.settings import web_settings_page as web
+    def test_resume_applies_shorter_content_after_placeholder(self):
+        import time
 
-        callbacks=[]
-        monkeypatch.setattr(web.QTimer, "singleShot", lambda ms, cb: callbacks.append(cb))
-        page,requested=self._page()
-        page.__dict__.update(_content_height=0, _placeholder_height=12772, _resume_until=web.time.monotonic()+1)
+        page, requested = self._page()
+        page.__dict__.update(_content_height=0, _placeholder_height=12772, _resume_until=time.monotonic() + 1)
         page.commit_height(12)
         page.commit_height(7524)
-        callbacks[0]()
         assert requested == []
-        callbacks[1]()
-        assert ("height",7524) in requested
+        assert page._height_timer.start.call_count == 2
+        page._flush_deferred_height()
+        assert ("height", 7524) in requested
         assert page._placeholder_height == 0
 
-    def test_deferred_height_discarded_after_width_change(self,monkeypatch):
-        from app.widgets.cards.settings import web_settings_page as web
-
-        callbacks=[]
-        monkeypatch.setattr(web.QTimer, "singleShot", lambda ms, cb: callbacks.append(cb))
-        page,requested=self._page()
+    def test_deferred_height_discarded_after_width_change(self):
+        page, requested = self._page()
         page.commit_height(20)
         page.__dict__["width"] = lambda: 700
-        callbacks[0]()
+        page._flush_deferred_height()
         assert requested == [True]
 
-    def test_same_height_cancels_transient_empty_frame(self,monkeypatch):
-        from app.widgets.cards.settings import web_settings_page as web
-
-        callbacks=[]
-        monkeypatch.setattr(web.QTimer, "singleShot", lambda ms, cb: callbacks.append(cb))
-        page,requested=self._page()
+    def test_same_height_cancels_transient_empty_frame(self):
+        page, requested = self._page()
         page.__dict__["width"] = lambda: 470
         page.commit_height(12)
         page.commit_height(12772)
-        callbacks[0]()
+        page._flush_deferred_height()
         assert requested == []
 
     def test_second_measurement_after_initial_width_ack(self):

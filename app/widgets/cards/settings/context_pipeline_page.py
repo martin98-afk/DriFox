@@ -988,16 +988,42 @@ class ContextPipelinePage(SettingsWebPage):
         }
 
     def _sample_context(self):
-        system = "你是软件工程助手。遵循当前项目的 API 兼容和测试约束，保留用户目标、关键决策、未解决问题及最近工具结果。"
-        payload = json.dumps({
-            "status": "ok",
-            "files": [{"path": f"src/module_{i:02}.py", "summary": ("implementation detail with caller contract and regression notes " * 16)} for i in range(100)],
-            "tests": [{"name": f"test_case_{i}", "result": "passed", "details": ("assertion trace and expected state transition " * 12)} for i in range(75)],
-            "logs": [("worker completed; cache refreshed; no pending error; session checkpoint validated") * 12 for _ in range(40)],
-        }, ensure_ascii=False, indent=2)
+        system = (
+            "你是软件工程助手。遵循当前项目的 API 兼容和测试约束，保留用户目标、关键决策、未解决问题及最近工具结果。"
+        )
+        payload = json.dumps(
+            {
+                "status": "ok",
+                "files": [
+                    {
+                        "path": f"src/module_{i:02}.py",
+                        "summary": ("implementation detail with caller contract and regression notes " * 16),
+                    }
+                    for i in range(100)
+                ],
+                "tests": [
+                    {
+                        "name": f"test_case_{i}",
+                        "result": "passed",
+                        "details": ("assertion trace and expected state transition " * 12),
+                    }
+                    for i in range(75)
+                ],
+                "logs": [
+                    ("worker completed; cache refreshed; no pending error; session checkpoint validated") * 12
+                    for _ in range(40)
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
         log = "\n".join(f"test_{i:03}  \x1b[32mPASS\x1b[0m    " for i in range(70))
         calls = [
-            {"id": "report", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"report.json"}'}},
+            {
+                "id": "report",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path":"report.json"}'},
+            },
             {"id": "tests", "type": "function", "function": {"name": "run_tests", "arguments": "{}"}},
             {"id": "check", "type": "function", "function": {"name": "lint", "arguments": "{}"}},
         ]
@@ -1059,12 +1085,21 @@ class ContextPipelinePage(SettingsWebPage):
                 identity = (change["after"] or change["before"])["identity"]
                 if identity:
                     affected.setdefault(identity, []).append(tier.id)
-            metrics.append({
-                "changed": len(changes),
-                "id": tier.id, "label": label, "before": left, "after": right, "delta": right - left,
-                "skipped": not applied, "preview_skipped": skipped, "not_triggered": stat is None, "note": note,
-                "failed": bool(stat and stat.skipped),
-            })
+            metrics.append(
+                {
+                    "changed": len(changes),
+                    "id": tier.id,
+                    "label": label,
+                    "before": left,
+                    "after": right,
+                    "delta": right - left,
+                    "skipped": not applied,
+                    "preview_skipped": skipped,
+                    "not_triggered": stat is None,
+                    "note": note,
+                    "failed": bool(stat and stat.skipped),
+                }
+            )
             checkpoints.append({"id": tier.id, "label": label, "tokens": right, "applied": applied})
             if tier.id == self.selected_tier:
                 before, after = previous, current
@@ -1366,9 +1401,9 @@ def _excerpt(item, start, end):
         "label": item["label"],
         "identity": item.get("identity", ""),
         "length": len(text),
-        "prefix": ("…" if start > 70 else "") + text[max(0, start-70):start],
+        "prefix": ("…" if start > 70 else "") + text[max(0, start - 70) : start],
         "text": changed,
-        "suffix": text[stop:stop+70] + ("…" if end > 70 else ""),
+        "suffix": text[stop : stop + 70] + ("…" if end > 70 else ""),
     }
 
 
@@ -1396,11 +1431,13 @@ def _message_changes(before: list[dict[str, Any]], after: list[dict[str, Any]]):
                 start += 1
             while end < limit - start and old[-1 - end] == new[-1 - end]:
                 end += 1
-        changes.append({
-            "status": status,
-            "before": _excerpt(left, start, end),
-            "after": _excerpt(right, start, end),
-        })
+        changes.append(
+            {
+                "status": status,
+                "before": _excerpt(left, start, end),
+                "after": _excerpt(right, start, end),
+            }
+        )
 
     matcher = SequenceMatcher(a=[key(item) for item in before], b=[key(item) for item in after], autojunk=False)
     for tag, left_start, left_end, right_start, right_end in matcher.get_opcodes():
