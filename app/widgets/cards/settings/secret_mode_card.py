@@ -285,7 +285,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self._refresh()
 
     def _sync_mode_change(self):
-        if self.cfg.personal_cloud_connected.value and self.cfg.personal_cloud_auto.value:
+        if self.cfg.personal_cloud_connected.value:
             from app.core.sync.config_sync import ConfigSyncService
 
             ConfigSyncService.get_instance().request_sync(after_change=True)

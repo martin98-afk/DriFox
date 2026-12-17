@@ -1149,6 +1149,41 @@ def test_github_existing_repo_no_creation(private, owner, ok):
     assert client.request.call_args.args[0] == "GET"
 
 
+def test_empty_base_hash_ignores_stale_snapshot_on_new_bind(tmp_path):
+    """没有本机成功同步标记时，旧缓存不能被当成删除意图。"""
+    from app.core.sync.repository import preferences
+
+    base = {
+        "General": {"SecretMode": "keyring"},
+        "UI": {"FontSize": "2"},
+        "LLM": {
+            "SavedProviders": {
+                str(i): {"config_id": str(i), "provider_name": f"p{i}", "API_KEY": f"k{i}"}
+                for i in range(10)
+            },
+            "ModelOverrides": {str(i): {"思考等级": "high"} for i in range(3)},
+        },
+    }
+    remote = {
+        "General": {"SecretMode": "keyring"},
+        "UI": {"FontSize": "7"},
+        "LLM": {
+            "SavedProviders": {
+                str(i): {"config_id": str(i), "provider_name": f"p{i}", "API_KEY": f"k{i}"}
+                for i in range(13)
+            },
+            "ModelOverrides": {str(i): {"思考等级": "high"} for i in range(8)},
+        },
+    }
+    repo = Mock()
+    repo.read.return_value = encode(remote), "v1"
+    path = tmp_path / "stale-base.json"
+    path.write_bytes(encode(remote))
+    merged = transfer(repo, preferences(base), path, expected_base="")
+    assert len(merged["LLM"]["SavedProviders"]) == 13
+    assert len(merged["LLM"]["ModelOverrides"]) == 8
+    assert merged["UI"]["FontSize"] == "7"
+
 def test_restored_old_config_does_not_erase_cloud(qtbot, monkeypatch, tmp_path):
     """Gitee 回归：旧 app.config 与较新的 base.json 不能配对做删除或模式降级。"""
     from app.core.sync import config_sync as cs
@@ -1162,7 +1197,7 @@ def test_restored_old_config_does_not_erase_cloud(qtbot, monkeypatch, tmp_path):
     monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
     monkeypatch.setattr(cfg.secret_mode, "value", "keyring")
     monkeypatch.setattr(cfg.ui_font_size, "value", "2")
-    monkeypatch.setattr(cfg.preferences_base_hash, "value", "stale")
+    monkeypatch.setattr(cfg.preferences_base_hash, "value", "")
     monkeypatch.setattr(cfg, "_secret_password", "")
     monkeypatch.setattr(cfg, "_cipher_backup", {})
     monkeypatch.setattr(cfg, "_secrets_locked", False)
