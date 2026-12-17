@@ -977,6 +977,7 @@
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
             "categories": [
+                "ui",
                 "tool"
             ],
             "source": {
@@ -986,7 +987,8 @@
                 "ref": "master"
             },
             "components": {
-                "tools": true
+                "tools": true,
+                "ui": true
             },
             "display_name": {
                 "zh": "内置团队工具"
