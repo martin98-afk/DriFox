@@ -22,6 +22,7 @@
 | 排版 | `text-underline-offset` / `dominant-baseline` / `align-content`（block 与 table cell） | 下划线偏移实测下移 12px；SVG 文字基线对齐、块容器内容垂直居中都生效 |
 | 选择器 | `:is()` / `:where()` / `:not()` / `:focus-visible` / `:hover` | querySelector 与样式生效实测；`:focus-visible` 聚焦后 outline 正确应用 |
 | 组件 | `<dialog>` + `showModal()` + `::backdrop` / `<details>` / `popover` | 0.9.0 起 top layer 与 `::backdrop` 真渲染，模态遮罩可用；`showPopover()` 调用成功 |
+| 嵌入帧 | `<iframe src>` / `srcdoc` / `sandbox="allow-scripts"`（含动态创建、CSP、内联脚本、`postMessage`） | v0.9.5 复测：内容正常绘制、脚本执行、父子 `postMessage` 可达；沙箱/跨源 iframe 的 `contentDocument` 为 null 属正常同源策略 |
 | 观察器 | `ResizeObserver` / `MutationObserver` / `requestAnimationFrame` | 自适应动画、尺寸联动 |
 | 媒体查询 | `(hover: hover)` | 悬停仅作辅助，重要信息放在静止视图或可聚焦控件中 |
 | Canvas | Canvas 2D（渐变/路径/文字/getImageData/save-restore/clip/setLineDash/measureText/shadowColor） | 0.9.0 修复了 `shadowColor` 卡死：设阴影后仍正常绘制；`getImageData()` 颜色读回不再变暗。发光可用 ctx 阴影或 CSS `filter: drop-shadow` |
@@ -41,7 +42,6 @@
 | `text-wrap: balance` / `shape-outside` / `writing-mode` | 不支持（`writing-mode` 在实验 pref `layout_css_writing_mode_enabled` 后面） | 手动换行；竖排用逐字换行或旋转文字 |
 | `scrollbar-width` / `accent-color` / `paint-order` / `vector-effect` | 不支持 | 自绘 |
 | `contain` / `content-visibility` | 不支持 | 无替代，性能靠控制节点数 |
-| `<iframe>` / `srcdoc` | 边框画出但内部一片空白 | 用 div 模拟嵌入区域，或改用独立页面 |
 | `overflow-wrap: anywhere` | 长串不折行、直接溢出 | `word-break: break-all` 可用；或用 `<wbr>` 手动断点 |
 | SVG `foreignObject` | 整块空白，内嵌 HTML 不渲染 | HTML 与 SVG 并列排布，不要互相嵌套 |
 | 文档级 `<style>` 给 SVG 子元素设 `fill`/`stroke`/`font-size` | 无效，fill 退回黑色 | 写在元素属性上；或用 **SVG 内部** `<style>`（见下节）。`font-family` 是例外：计算值生效，但字体不存在时整段不渲染 |
