@@ -341,7 +341,7 @@ def test_shared_task_lifecycle_through_tool(tmp_path, monkeypatch):
         "outcome": "already_completed",
     }
     assert json.loads(call("leader", "delete", task_id=tid).content)["deleted"]
-    assert json.loads(call(owner, "list").content)["x"] == []
+    assert call(owner, "list").content.splitlines() == ["v=5 n=0 f=0 m=false"]
     assert TeamManager().save_team_task(owner, title="下一项")["id"] == "T-002"
 
 
@@ -360,28 +360,45 @@ def test_team_task_list_is_compact_and_paginated(tmp_path, monkeypatch):
     _, _, board = tm._task_list("lead", "default")
     board["items"][tasks[0]["id"]]["updated_at"] = history_task["updated_at"] + 1
 
-    first = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list").content)
-    assert set(first) == {"v", "n", "f", "m", "x"}
-    assert first["n"] == 26 and first["m"] and first["f"] == 0
-    assert first["x"][0]["i"] == tasks[0]["id"]
-    assert first["x"][1]["i"] == history_task["id"]
-    history_summary = next(item for item in first["x"] if item["i"] == history_task["id"])
-    assert set(history_summary) == {"i", "t", "s", "p", "o", "w"}
-    assert len(history_summary["t"]) <= 161
+    first = api._team_task_impl({"team_window_id": "lead"}, action="list").content.splitlines()
+    assert first[0] == "v=26 n=26 f=0 m=true"
+    assert first[1].startswith(f"- {tasks[0]['id']} Task 000")
+    assert first[2].startswith(f"- {history_task['id']} {long_title[:160]}")
+    assert len(first[2].split(" ", 2)[2].split(" · ", 1)[0]) <= 161
+    assert "改派" not in first[2]
 
-    second = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", offset=20, limit=20).content)
-    assert not second["m"] and len(second["x"]) == 6
-    assert second["f"] == 20
+    second = api._team_task_impl({"team_window_id": "lead"}, action="list", offset=20, limit=20).content.splitlines()
+    assert second[0] == "v=26 n=26 f=20 m=false" and len(second) == 7
 
-    detail = json.loads(
-        api._team_task_impl({"team_window_id": "lead"}, action="list", task_id=history_task["id"]).content
-    )
-    assert detail["n"] == 1
-    assert detail["x"][0]["t"] == long_title
-    assert detail["x"][0]["h"]
+    detail = api._team_task_impl(
+        {"team_window_id": "lead"}, action="list", task_id=history_task["id"]
+    ).content.splitlines()
+    assert detail[0] == "v=26 n=1 f=0 m=false"
+    assert detail[1].startswith(f"- {history_task['id']} {long_title} ·") and "· 改派 " in detail[1]
 
-    filtered = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", assignee="build").content)
-    assert filtered["n"] == 1 and filtered["x"][0]["i"] == history_task["id"]
+    filtered = api._team_task_impl({"team_window_id": "lead"}, action="list", assignee="build").content.splitlines()
+    assert filtered[0] == "v=26 n=1 f=0 m=false" and filtered[1].startswith(f"- {history_task['id']} ")
+
+
+def test_team_task_markdown_escapes_table_cells_and_shows_optional_columns(tmp_path, monkeypatch):
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    tm.join_team("lead", "lead", run_id="one")
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+
+    first = tm.save_team_task("lead", title="协议 | 验收")
+    task = tm.save_team_task("lead", title="实现\n接口", depends_on=[first["id"]], blocked_reason="等待 | 输入")
+    table = api._team_task_impl({"team_window_id": "lead"}, action="list").content
+    assert r"协议 \| 验收" in table
+    assert r"实现<br>接口" in table
+    assert r"等待 \| 输入" in table
+    lines = table.splitlines()
+    dependent = next(line for line in lines if line.startswith(f"- {task['id']} "))
+    assert f"· 前置 {first['id']} 未就绪" in dependent
+    independent = next(line for line in lines if line.startswith(f"- {first['id']} "))
+    assert "· 前置" not in independent
 
 
 def test_team_task_changes_since_version(tmp_path, monkeypatch):
@@ -392,27 +409,28 @@ def test_team_task_changes_since_version(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
     monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
 
-    initial = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list").content)
+    initial_content = api._team_task_impl({"team_window_id": "lead"}, action="list").content
+    initial_version = int(initial_content.splitlines()[0].split()[0].split("=")[1])
     created = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="create", title="Delta").content)
     updated = api._team_task_impl({"team_window_id": "lead"}, action="update", task_id=created["id"], progress=25)
     assert not updated.error
-    changes = json.loads(
-        api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=initial["v"], limit=1).content
-    )
-    assert changes["v"] == 2 and not changes["r"] and changes["m"]
-    assert [change["v"] for change in changes["c"]] == [1]
-    page_two = json.loads(
-        api._team_task_impl(
-            {"team_window_id": "lead"}, action="list", since_version=initial["v"], limit=1, offset=1
-        ).content
-    )
-    assert page_two["f"] == 1 and not page_two["m"]
-    assert [change["v"] for change in page_two["c"]] == [2]
-    assert all(change["x"]["i"] == created["id"] for change in changes["c"] + page_two["c"])
+    changes = api._team_task_impl(
+        {"team_window_id": "lead"}, action="list", since_version=initial_version, limit=1
+    ).content
+    change_lines = changes.splitlines()
+    assert change_lines[0] == "v=2 since=0 f=0 m=true r=false"
+    assert change_lines[1].startswith(f"- v1 {created['id']} 更新 · Delta")
+    page_two = api._team_task_impl(
+        {"team_window_id": "lead"}, action="list", since_version=initial_version, limit=1, offset=1
+    ).content
+    page_two_lines = page_two.splitlines()
+    assert page_two_lines[0] == "v=2 since=0 f=1 m=false r=false"
+    assert page_two_lines[1].startswith(f"- v2 {created['id']} 更新 · Delta")
 
     assert not api._team_task_impl({"team_window_id": "lead"}, action="delete", task_id=created["id"]).error
-    deleted = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=2).content)
-    assert deleted["c"] == [{"v": 3, "i": created["id"], "d": True}]
+    deleted = api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=2).content
+    deleted_lines = deleted.splitlines()
+    assert deleted_lines == ["v=3 since=2 f=0 m=false r=false", f"- v3 {created['id']} 删除"]
 
 
 def test_team_task_changes_require_refresh_after_history_rollover(tmp_path, monkeypatch):
@@ -429,14 +447,13 @@ def test_team_task_changes_require_refresh_after_history_rollover(tmp_path, monk
         result = api._team_task_impl({"team_window_id": "lead"}, action="update", task_id=task["id"], progress=progress)
         assert not result.error
 
-    refresh = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=0).content)
-    assert refresh["r"] is True
-    assert refresh["v"] == 258
-    still_old = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=1).content)
-    assert still_old["r"] is True
-    caught_up = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=2).content)
-    assert caught_up["r"] is False
-    assert caught_up["c"][0]["v"] == 3
+    refresh = api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=0).content
+    assert refresh.splitlines()[0] == "v=258 since=0 f=0 m=true r=true"
+    still_old = api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=1).content
+    assert "r=true" in still_old.splitlines()[0]
+    caught_up = api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=2).content
+    caught_up_lines = caught_up.splitlines()
+    assert "r=false" in caught_up_lines[0] and caught_up_lines[1].startswith("- v3 ")
 
 
 def test_task_dependencies_delay_start_and_release_assignment(tmp_path, monkeypatch):
@@ -464,8 +481,8 @@ def test_task_dependencies_delay_start_and_release_assignment(tmp_path, monkeypa
         {"team_window_id": "lead"}, action="update", task_id=task["id"], status="in_progress"
     ).error
 
-    listed = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", task_id=task["id"]).content)
-    assert listed["x"][0]["rdy"] is False and listed["x"][0]["d"] == [first["id"]]
+    listed = api._team_task_impl({"team_window_id": "lead"}, action="list", task_id=task["id"]).content
+    assert f"· 前置 {first['id']} 未就绪" in listed
     cycle = api._team_task_impl(
         {"team_window_id": "lead"}, action="update", task_id=first["id"], depends_on=[task["id"]]
     )
@@ -476,13 +493,11 @@ def test_task_dependencies_delay_start_and_release_assignment(tmp_path, monkeypa
     assert not done.error
     (mail,) = tm.get_pending_tasks("build")
     assert mail["team_task_id"] == task["id"]
-    listed = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", task_id=task["id"]).content)
-    assert listed["x"][0]["rdy"] is True
-    unlocked = json.loads(
-        api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=listed["v"] - 1).content
-    )
-    ready_change = next(change for change in unlocked["c"] if change["i"] == task["id"])
-    assert ready_change["x"]["rdy"] is True
+    listed = api._team_task_impl({"team_window_id": "lead"}, action="list", task_id=task["id"]).content
+    assert f"· 前置 {first['id']} 已就绪" in listed
+    unlocked = api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=2).content
+    ready_change = next(line for line in unlocked.splitlines() if line.startswith(f"- v3 {task['id']} "))
+    assert f"· 前置 {first['id']} 已就绪" in ready_change
 
 
 def test_team_mail_read_returns_scoped_pages(tmp_path, monkeypatch):

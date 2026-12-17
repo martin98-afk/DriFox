@@ -1145,43 +1145,92 @@ _TASK_LIST_LIMIT = 20
 _TASK_TITLE_LIMIT = 160
 
 
-def _compact_task(task: dict, include_history: bool = False, truncate_title: bool = True) -> dict:
-    """投影为适合模型上下文的短键任务 JSON。"""
-    title = str(task.get("title", ""))
-    if truncate_title and len(title) > _TASK_TITLE_LIMIT:
-        title = title[:_TASK_TITLE_LIMIT].rstrip() + "…"
-    item = {
-        "i": task.get("id", ""),
-        "t": title,
-        "s": task.get("status", ""),
-        "p": task.get("progress"),
-        "o": task.get("owner", ""),
-        "w": task.get("window", ""),
-    }
-    if task.get("completed_by"):
-        item["b"] = task["completed_by"]
-    if task.get("completed_by_window"):
-        item["bw"] = task["completed_by_window"]
-    if task.get("depends_on"):
-        item["d"] = task["depends_on"]
-    if task.get("ready") is not None:
-        item["rdy"] = task["ready"]
-    if task.get("blocked_reason"):
-        item["br"] = task["blocked_reason"]
-    if include_history and task.get("assignment_history"):
-        history = task["assignment_history"]
-        item["h"] = [
-            {
-                "a": event.get("at"),
-                "b": event.get("by", ""),
-                "f": event.get("from_window", ""),
-                "t": event.get("to_window", ""),
-            }
-            for event in history[-20:]
-        ]
-        if len(history) > 20:
-            item["hc"] = len(history)
-    return item
+def _markdown_cell(value) -> str:
+    """转义 Markdown 清单中的特殊字符并保留单元格内容。"""
+    text = str(value if value is not None else "—").replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>")
+
+
+def _task_status_label(status: str) -> str:
+    return {
+        "pending": "待处理",
+        "in_progress": "进行中",
+        "blocked": "阻塞",
+        "completed": "已完成",
+    }.get(status, status or "—")
+
+
+def _format_task_list(tasks: list[dict], *, version: int, total: int, offset: int, has_more: bool, truncate_title: bool) -> str:
+    """用简洁 Markdown 列表展示任务，省去表格重复列名。"""
+    lines = [f"v={version} n={total} f={offset} m={str(has_more).lower()}"]
+    for task in tasks:
+        title = str(task.get("title", ""))
+        if truncate_title and len(title) > _TASK_TITLE_LIMIT:
+            title = title[:_TASK_TITLE_LIMIT].rstrip() + "…"
+        owner = task.get("owner", "")
+        window = task.get("window", "")
+        assignee = f"{owner}@{window}" if owner and window else owner or "未指派"
+        progress = task.get("progress")
+        progress_text = f"{progress}%" if progress is not None else "进度未知"
+        line = (
+            f"- {task.get('id', '')} {_markdown_cell(title)} · "
+            f"{_task_status_label(task.get('status', ''))} {progress_text} · {_markdown_cell(assignee)}"
+        )
+        completed_by = task.get("completed_by", "")
+        completed_window = task.get("completed_by_window", "")
+        if completed_by and (completed_by, completed_window) != (owner, window):
+            completed_by_label = f"{completed_by}@{completed_window}" if completed_window else completed_by
+            line += f" · 完成人 {_markdown_cell(completed_by_label)}"
+        if task.get("depends_on"):
+            dependencies = ",".join(task["depends_on"])
+            readiness = "已就绪" if task.get("ready") else "未就绪"
+            line += f" · 前置 {dependencies} {readiness}"
+        if task.get("blocked_reason"):
+            line += f" · 阻塞 {_markdown_cell(task['blocked_reason'])}"
+        if task.get("assignment_history"):
+            history = task["assignment_history"][-20:]
+            details = "; ".join(
+                f"{event.get('at', '')} {event.get('by', '')} "
+                f"{event.get('from_window', '')}→{event.get('to_window', '')}"
+                for event in history
+            )
+            if len(task["assignment_history"]) > 20:
+                details += f"; 更早记录 {len(task['assignment_history']) - 20}"
+            line += f" · 改派 {details}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _format_task_changes(snapshot: dict, *, since_version: int, offset: int, limit: int) -> str:
+    changes = snapshot.get("changes") or []
+    page = changes[offset : offset + limit]
+    lines = [
+        f"v={snapshot['version']} since={since_version} f={offset} "
+        f"m={str(offset + len(page) < len(changes)).lower()} "
+        f"r={str(not snapshot['changes_complete']).lower()}"
+    ]
+    for change in page:
+        action = "删除" if change.get("deleted") else "更新"
+        line = f"- v{change.get('version', '')} {change.get('id', '')} {action}"
+        task = change.get("task")
+        if task:
+            progress = task.get("progress")
+            progress_text = f"{progress}%" if progress is not None else "进度未知"
+            owner = task.get("owner", "")
+            window = task.get("window", "")
+            assignee = f"{owner}@{window}" if owner and window else owner or "未指派"
+            line += (
+                f" · {_markdown_cell(task.get('title', ''))} · "
+                f"{_task_status_label(task.get('status', ''))} {progress_text} · {_markdown_cell(assignee)}"
+            )
+            if task.get("depends_on"):
+                dependencies = ",".join(task["depends_on"])
+                readiness = "已就绪" if task.get("ready") else "未就绪"
+                line += f" · 前置 {dependencies} {readiness}"
+            if task.get("blocked_reason"):
+                line += f" · 阻塞 {_markdown_cell(task['blocked_reason'])}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _team_task_impl(
@@ -1219,37 +1268,17 @@ def _team_task_impl(
             )
             items = snapshot["items"] or []
             if since_version is not None:
-                changes = snapshot["changes"] or []
-                page = changes[offset : offset + page_size]
-                data = {
-                    "v": snapshot["version"],
-                    "f": offset,
-                    "m": offset + len(page) < len(changes),
-                    "r": not snapshot["changes_complete"],
-                    "c": [
-                        {
-                            "v": change["version"],
-                            "i": change["id"],
-                            "d": True,
-                            **({"x": _compact_task(change["task"])} if change.get("task") else {}),
-                        }
-                        if change.get("deleted")
-                        else {
-                            "v": change["version"],
-                            "i": change["id"],
-                            "x": _compact_task(change["task"]),
-                        }
-                        for change in page
-                    ],
-                }
+                content = _format_task_changes(snapshot, since_version=since_version, offset=offset, limit=page_size)
             else:
-                data = {
-                    "v": snapshot["version"],
-                    "n": snapshot["total"],
-                    "f": offset,
-                    "m": offset + len(items) < snapshot["total"],
-                    "x": [_compact_task(task, task_id is not None, truncate_title=task_id is None) for task in items],
-                }
+                content = _format_task_list(
+                    items,
+                    version=snapshot["version"],
+                    total=snapshot["total"],
+                    offset=offset,
+                    has_more=offset + len(items) < snapshot["total"],
+                    truncate_title=task_id is None,
+                )
+            return ToolResult(True, content=content)
         elif action == "read_mail":
             data = _get_team_manager().read_team_mail(
                 wid,
@@ -1284,9 +1313,8 @@ def register(registry):
             "function": {
                 "name": "team_task",
                 "description": (
-                    "团队任务。list 最近 20 项，since_version 读变更；r=true 表示版本过旧需全量刷新。"
-                    "depends_on 设置前置项，未完成时任务不会开工。read_mail 用 task_id 传邮件编号分页读取。"
-                    "回包项 i/t/s/p/o/w/b/bw/d/rdy/br/h。"
+                    "团队任务。list 返回紧凑 Markdown 清单，按最近更新读取 20 项；since_version 读取变更清单，m=true 时用 offset 翻页，r=true 时全量刷新。"
+                    "depends_on 设置前置项，未完成时任务不会开工。read_mail 用 task_id 传邮件编号分页读取完整正文。"
                 ),
                 "parameters": {
                     "type": "object",
