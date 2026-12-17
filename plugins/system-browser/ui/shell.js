@@ -74,6 +74,16 @@ function layout() {
     send("layout",[top,dock]);
   }
 }
+function tabIcon(tab) {
+  if (tab.favicon) {
+    const img=document.createElement("img");
+    img.className="favicon";
+    img.src=tab.favicon;
+    img.alt="";
+    return img;
+  }
+  return icon(tab.loading?"reload":"globe");
+}
 function renderTabs() {
   const tabs=$("tabs");
   tabs.replaceChildren();
@@ -81,7 +91,8 @@ function renderTabs() {
     const row=line();
     row.className+=" tab"+(i===state.index?" active":"");
     const title=tab.title || host(tab.url);
-    const select=button(title,tab.loading?"reload":"globe",()=>send("switch",i));
+    const select=button(title,null,()=>send("switch",i));
+    select.prepend(tabIcon(tab));
     select.title=title+"\n"+tab.url;
     select.setAttribute("role","tab");
     select.setAttribute("aria-selected",String(i===state.index));
@@ -136,6 +147,7 @@ function render(next) {
     $(id).hidden=state.private;
     $(id).disabled=state.home;
   }
+  $("external").disabled=state.home;
   $("pick").classList.toggle("on",state.picking);
   $("pick").title=state.picking?"退出选择 · Esc":"选择页面元素";
   $("pick").setAttribute("aria-pressed",String(state.picking));
@@ -148,8 +160,17 @@ function render(next) {
 }
 function renderStar(){
   const saved=records.bookmarks.some(row=>row.url===current.url);
-  $("star").classList.toggle("saved",saved);
-  $("star").title=saved?"取消收藏":"收藏当前页";
+  const star=$("star");
+  star.classList.toggle("saved",saved);
+  star.title=saved?"取消收藏":"收藏当前页";
+  // Servo 缓存 SVG 首次着色，改 class 不会重绘；重建根节点让实心/空心真正生效。
+  const glyph=star.querySelector("svg");
+  if(glyph && glyph.dataset.solid!==String(saved)){
+    const next=icon("star");
+    next.dataset.solid=String(saved);
+    if(saved)next.querySelector("path").setAttribute("fill","currentColor");
+    glyph.replaceWith(next);
+  }
 }
 function renderHome(){
   const bar=$("favorites"), recent=$("recent");
@@ -202,7 +223,6 @@ function renderMenu(){
   zoom.style.paddingLeft="8px";
   zoom.children[2].id="zoom";
   panel.append(zoom,el("hr"));
-  item("在系统浏览器打开","external","external",state.home);
   item("复制链接","copy","copy",state.home);
   action("页内查找","search",()=>open("find"),state.home);
   if(!state.private) {

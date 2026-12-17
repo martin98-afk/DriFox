@@ -7,9 +7,19 @@ from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
 
 from app.plugins.sdk import WebView
 
+from .paths import profile_dir
+
 
 _PLAYER = {"win32": "webview2", "linux": "webkitgtk", "darwin": "wkwebview"}.get(sys.platform, "system-video")
 _VIDEO_PATH = re.compile(r"^/(?:[a-z]{2}(?:-[A-Za-z]+)?/)?(?:video/|bangumi/play/)")
+
+def _browser_owner(remote):
+    """远程页挂系统浏览器专用持久宿主（登录态跨会话保留），本地页沿用插件宿主。"""
+    from app.widgets.servo_view import browser_servo_owner, plugin_servo_owner
+
+    if not remote:
+        return plugin_servo_owner(remote=False)
+    return browser_servo_owner(profile_dir())
 
 
 def is_video_page(url):
@@ -26,7 +36,7 @@ class BrowserView(WebView):
     linkMenuRequested = pyqtSignal(str, int, int)
 
     def __init__(self, parent=None, *, private=False):
-        super().__init__(parent, isolated=private)
+        super().__init__(parent, isolated=private, owner_factory=None if private else _browser_owner)
         self._start_url = QUrl()
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._link_menu)

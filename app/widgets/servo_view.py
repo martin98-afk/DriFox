@@ -108,6 +108,158 @@ def _profile_root() -> Path:
         ctypes.windll.ole32.CoTaskMemFree(pointer)
 
 
+def _ensure_low_integrity_dir(path: Path) -> bool:
+    """Windows：给持久目录设低完整性标签（带 OI|CI 继承），让低完整性 Servo host 可写。
+
+    低完整性进程受强制完整性控制，不能写入中完整性目录（os error 5）；目录标签设为
+    Low 后子对象动态继承，宿主与主进程（Medium）都能读写。个别环境下目录 ACL 没给当前
+    用户 WRITE_OWNER（被外部工具改写），先用 owner 隐含的 WRITE_DAC 补 FullControl 再设标签。
+    失败不阻断：正常用户环境宿主以中完整性运行，不需要该标签。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        advapi32 = ctypes.windll.advapi32
+        kernel32 = ctypes.windll.kernel32
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        advapi32.GetSecurityDescriptorSacl.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi32.GetSecurityDescriptorSacl.restype = wintypes.BOOL
+        advapi32.GetSecurityDescriptorDacl.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+        advapi32.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        advapi32.GetNamedSecurityInfoW.argtypes = [
+            wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+        advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+        advapi32.GetAce.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        file_object = 1
+        label_info = 0x10
+        dacl_info = 0x4
+
+        def low_label_ok() -> bool:
+            sd = ctypes.c_void_p()
+            if advapi32.GetNamedSecurityInfoW(str(path), file_object, label_info, None, None, None, None, ctypes.byref(sd)) != 0:
+                return False
+            try:
+                present = wintypes.BOOL()
+                defaulted = wintypes.BOOL()
+                sacl = ctypes.c_void_p()
+                if not advapi32.GetSecurityDescriptorSacl(sd, ctypes.byref(present), ctypes.byref(sacl), ctypes.byref(defaulted)):
+                    return False
+                if not present.value or not sacl.value:
+                    return False
+                index = 0
+                while True:
+                    ace = ctypes.c_void_p()
+                    if not advapi32.GetAce(sacl, index, ctypes.byref(ace)):
+                        return False
+                    raw = ctypes.string_at(ace.value, 8)
+                    size = int.from_bytes(raw[2:4], "little")
+                    if raw[0] == 0x11 and size >= 16:  # SYSTEM_MANDATORY_LABEL_ACE
+                        sid = ctypes.string_at(ace.value + 8, size - 8)
+                        count = sid[1]
+                        rid = int.from_bytes(sid[8 + 4 * (count - 1): 8 + 4 * count], "little") if count else 0
+                        if rid == 0x1000 and (raw[1] & 0x3) == 0x3:
+                            return True
+                    index += 1
+            finally:
+                kernel32.LocalFree(sd)
+
+        def apply_label() -> int:
+            sd = ctypes.c_void_p()
+            if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW("S:(ML;OICI;NW;;;LW)", 1, ctypes.byref(sd), None):
+                return -1
+            try:
+                present = wintypes.BOOL()
+                defaulted = wintypes.BOOL()
+                sacl = ctypes.c_void_p()
+                if not advapi32.GetSecurityDescriptorSacl(sd, ctypes.byref(present), ctypes.byref(sacl), ctypes.byref(defaulted)):
+                    return -1
+                return int(advapi32.SetNamedSecurityInfoW(str(path), file_object, label_info, None, None, None, sacl))
+            finally:
+                kernel32.LocalFree(sd)
+
+        def current_user_sid() -> str | None:
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+            advapi32.OpenProcessToken.restype = wintypes.BOOL
+            advapi32.GetTokenInformation.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ]
+            advapi32.GetTokenInformation.restype = wintypes.BOOL
+            advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+            advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            token = wintypes.HANDLE()
+            if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x8, ctypes.byref(token)):
+                return None
+            try:
+                size = wintypes.DWORD()
+                advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+                if not size.value:
+                    return None
+                buf = ctypes.create_string_buffer(size.value)
+                if not advapi32.GetTokenInformation(token, 1, buf, size.value, ctypes.byref(size)):
+                    return None
+                sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+                text = wintypes.LPWSTR()
+                if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(text)):
+                    return None
+                try:
+                    return text.value
+                finally:
+                    kernel32.LocalFree(text)
+            finally:
+                kernel32.CloseHandle(token)
+
+        def grant_full_control() -> int:
+            sid = current_user_sid()
+            if not sid:
+                return -1
+            sd = ctypes.c_void_p()
+            if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(f"D:AI(A;OICI;FA;;;{sid})", 1, ctypes.byref(sd), None):
+                return -1
+            try:
+                present = wintypes.BOOL()
+                defaulted = wintypes.BOOL()
+                dacl = ctypes.c_void_p()
+                if not advapi32.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+                    return -1
+                return int(advapi32.SetNamedSecurityInfoW(str(path), file_object, dacl_info, None, None, dacl, None))
+            finally:
+                kernel32.LocalFree(sd)
+
+        if low_label_ok():
+            return True
+        if apply_label() == 0:
+            return True
+        if grant_full_control() == 0 and apply_label() == 0:
+            return True
+        return False
+    except Exception:
+        return False
+
+
 class _PersistentProfile:
     """不随视图销毁的存储目录。
 
@@ -119,6 +271,7 @@ class _PersistentProfile:
     def __init__(self, path):
         self._path = Path(path)
         self._path.mkdir(parents=True, exist_ok=True)
+        _ensure_low_integrity_dir(self._path)
 
     def path(self):
         return str(self._path)
@@ -199,6 +352,10 @@ def _finish_servo_processes():
 class _GlobalChatServoOwner(QObject):
     """进程级 Servo 宿主属主：全应用的会话标签共用同一个渲染进程。"""
 
+    # 设置后共享进程用该目录作为持久 profile（Cookie / localStorage 跨会话保留），
+    # 否则每次新建进程都用一次性临时目录。
+    profile_dir = None
+
 
 _global_chat_servo_owner: "_GlobalChatServoOwner | None" = None
 
@@ -251,6 +408,25 @@ def plugin_servo_owner(remote: bool = True):
     if owner is None or sip.isdeleted(owner):
         owner = _GlobalChatServoOwner(QCoreApplication.instance())
         globals()[slot] = owner
+    return owner
+
+_global_browser_servo_owner: "_GlobalChatServoOwner | None" = None
+
+def browser_servo_owner(storage_dir=None, *, remote: bool = True):
+    """系统浏览器专用的共享 Servo 宿主属主。
+
+    与插件共享宿主相互独立，remote 页面用 ``storage_dir`` 作为持久 profile
+    （Cookie / localStorage / IndexedDB 跨会话保留）；本地文档页面沿用插件
+    本地宿主。进程仍随最后一个视图销毁（空闲 5s）退出，只保留磁盘 profile。
+    """
+    global _global_browser_servo_owner
+    if not remote:
+        return plugin_servo_owner(remote=False)
+    owner = _global_browser_servo_owner
+    if owner is None or sip.isdeleted(owner):
+        owner = _GlobalChatServoOwner(QCoreApplication.instance())
+        owner.profile_dir = str(storage_dir) if storage_dir else None
+        _global_browser_servo_owner = owner
     return owner
 
 
@@ -370,6 +546,7 @@ class ServoView(QWidget):
     mediaSessionChanged = pyqtSignal(object)
     fullScreenChanged = pyqtSignal(bool)
     statusTextChanged = pyqtSignal(str)
+    faviconChanged = pyqtSignal(object)
     _header = struct.Struct("<III")
     _max_bytes = 128 * 1024 * 1024
 
@@ -404,9 +581,13 @@ class ServoView(QWidget):
                 raise ValueError("共享宿主仅接受本地透明页面或远程页面")
             process = getattr(chat_owner, "_chat_servo_process", None)
             if process is None or sip.isdeleted(process) or process.retiring:
-                root = _profile_root()
-                root.mkdir(parents=True, exist_ok=True)
-                profile = QTemporaryDir(str(root / "chat-XXXXXX"))
+                persistent = getattr(chat_owner, "profile_dir", None)
+                if persistent:
+                    profile = _PersistentProfile(persistent)
+                else:
+                    root = _profile_root()
+                    root.mkdir(parents=True, exist_ok=True)
+                    profile = QTemporaryDir(str(root / "chat-XXXXXX"))
                 process = chat_owner._chat_servo_process = _ChatServoProcess(profile, remote=remote)
                 chat_owner.destroyed.connect(process.close_view)
             elif process.remote != remote:
@@ -776,6 +957,8 @@ class ServoView(QWidget):
                 TrayManager.get_instance().notify("网页通知 · " + event["title"], event["body"])
             case "media_session":
                 self.mediaSessionChanged.emit(event["value"])
+            case "favicon":
+                self.faviconChanged.emit(event)
             case "fullscreen":
                 self.fullScreenChanged.emit(event["value"])
             case "status":

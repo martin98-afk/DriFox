@@ -30,6 +30,7 @@ input { flex:1; min-width:0; padding:0 4px; outline:none }
 .tab>button:first-child { justify-content:flex-start; flex:1; min-width:0; height:28px; padding-right:2px }
 .tab .close { min-width:22px; height:22px; margin-right:3px; padding:0 }
 .tab svg,.close svg,#control svg,#favorites svg { width:14px; height:14px }
+.tab img.favicon { width:14px; height:14px; flex-shrink:0; object-fit:contain; border-radius:2px }
 .tab .close svg { width:12px }
 .tab span,.ellipsis,.note { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; min-width:0 }
 #control { margin-left:auto; font-size:12px; font-weight:500; padding:0 9px; color:var(--muted) }

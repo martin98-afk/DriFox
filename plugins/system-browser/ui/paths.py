@@ -63,12 +63,25 @@ def data_dir() -> Path:
     return out
 
 
+def cache_root() -> Path:
+    """<app_data>/cache/system-browser/：浏览器持久缓存根（随软件缓存目录）"""
+    out = _app_data_root() / "cache" / PLUGIN_NAME
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
 def profile_dir() -> Path:
-    return data_dir() / "profile"
+    """持久化浏览器 profile（Cookie / localStorage / IndexedDB），跨会话保留登录态。"""
+    out = cache_root() / "profile"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
 def cache_dir() -> Path:
-    return data_dir() / "cache"
+    """Servo HTTP 磁盘缓存目录。"""
+    out = cache_root() / "http"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
 def picks_dir() -> Path:

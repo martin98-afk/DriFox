@@ -49,10 +49,21 @@
 
   const sent = new WeakMap();
   const filled = new Set();
+  const looksLikeOtp = (form, password) => {
+    const hint = [password.name, password.id, password.placeholder, password.autocomplete]
+      .map(value => String(value || "")).join(" ");
+    if (/one-time-code|\botp\b|\b2fa\b|captcha|sms.?code|auth.?code|验证码/i.test(hint)) return true;
+    const inputs = fields(form).filter(input => input.type !== "hidden"
+      && !input.disabled && input.getClientRects().length);
+    if (inputs.some(input => /one-time-code/i.test(String(input.autocomplete || "")))) return true;
+    if (inputs.filter(input => Number(input.maxLength) === 1).length >= 4) return true;
+    return /^\d{4,8}$/.test(password.value) && inputs.length >= 4;
+  };
   const capture = form => {
     const passwords = passwordFields(form);
     const password = passwords.find(input => input.value) || passwords[0];
     if (!password?.value || !location.origin || location.origin === "null") return;
+    if (looksLikeOtp(form, password)) return;
     if (passwords.length > 1) {
       const values = passwords.map(input => input.value).filter(Boolean);
       if (values.length > 1 && values.some(value => value !== values[0])) return;
@@ -128,7 +139,8 @@
     };
     if (user && username) set(user, String(username));
     if (target) set(target, String(password));
-    filled.add(String(username || "") + "\u0000" + String(password || ""));
+    const key = String(username || "") + "\u0000" + String(password || "");
+    filled.add(key);
     return true;
   };
 })();
