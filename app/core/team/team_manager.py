@@ -1597,7 +1597,12 @@ class TeamManager:
             }
 
     def read_team_mail(
-        self, window_id: str, mail_id: str, offset: int = 0, limit: int = 4000, team_name: str = DEFAULT_TEAM
+        self,
+        window_id: str,
+        mail_id: str,
+        offset: int = 0,
+        limit: int = 4000,
+        team_name: str = DEFAULT_TEAM,
     ) -> dict:
         """分页读取当前成员邮箱中的一封邮件正文。"""
         if not isinstance(mail_id, str) or not mail_id.startswith("mail_") or Path(mail_id).name != mail_id:

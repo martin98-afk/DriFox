@@ -322,7 +322,7 @@ _TITLE_FALLBACK_MAX_CHARS = 30
 
 # ── 团队邮件正文注入上限 ──
 # 单封邮件正文（含团队任务前缀）超过上限即截断：保留头尾，模型可通过
-# team_mail_read 按页读取完整正文，避免依赖成员不一定拥有的文件 read 工具。
+# team_task(read_mail) 按页读取完整正文，避免依赖成员不一定拥有的文件 read 工具。
 # 0 = 不截断（回退开关）。实测 709 条邮件：限 4000 省 19.9%，限 3000 省 28.6%。
 _TEAM_MAIL_INJECT_MAX = 4000
 _TEAM_MAIL_HEAD_KEEP = 3200
@@ -336,8 +336,9 @@ def _clip_team_mail_desc(task_desc: str, mail: dict) -> str:
         return task_desc
     head = task_desc[: _TEAM_MAIL_HEAD_KEEP]
     tail = task_desc[-_TEAM_MAIL_TAIL_KEEP :]
+    read_hint = f'team_task(action="read_mail", task_id="{mail.get("id", "")}")'
     return (
-        f'{head}\n\n...[邮件正文已截断，完整内容可调用 team_mail_read(mail_id="{mail.get("id", "")}") 分页读取]...\n\n{tail}'
+        f"{head}\n\n...[邮件正文已截断，完整内容可调用 {read_hint} 分页读取]...\n\n{tail}"
     )
 
 

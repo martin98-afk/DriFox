@@ -16,7 +16,7 @@ def test_body_at_limit_untouched():
     assert mw._clip_team_mail_desc(body, MAIL) == body
 
 
-def test_long_body_clipped_with_head_tail_and_path():
+def test_long_body_clipped_with_head_tail_and_read_hint():
     head = "H" * 3200
     tail = "T" * 800
     body = head + "M" * 5000 + tail
@@ -24,7 +24,7 @@ def test_long_body_clipped_with_head_tail_and_path():
     assert out.startswith(head)
     assert out.endswith(tail)
     assert "邮件正文已截断" in out
-    assert 'team_mail_read(mail_id="mail_42")' in out
+    assert 'team_task(action="read_mail", task_id="mail_42")' in out
     assert "read 工具读取" not in out
     assert len(out) < len(body)
 

@@ -1159,10 +1159,18 @@ def _compact_task(task: dict, include_history: bool = False, truncate_title: boo
     if task.get("completed_by_window"):
         item["bw"] = task["completed_by_window"]
     if include_history and task.get("assignment_history"):
+        history = task["assignment_history"]
         item["h"] = [
-            {"a": event.get("at"), "b": event.get("by", ""), "f": event.get("from_window", ""), "t": event.get("to_window", "")}
-            for event in task["assignment_history"]
+            {
+                "a": event.get("at"),
+                "b": event.get("by", ""),
+                "f": event.get("from_window", ""),
+                "t": event.get("to_window", ""),
+            }
+            for event in history[-20:]
         ]
+        if len(history) > 20:
+            item["hc"] = len(history)
     return item
 
 
@@ -1201,23 +1209,19 @@ def _team_task_impl(
                 "m": offset + len(items) < snapshot["total"],
                 "x": [_compact_task(task, task_id is not None, truncate_title=task_id is None) for task in items],
             }
+        elif action == "read_mail":
+            data = _get_team_manager().read_team_mail(
+                wid,
+                mail_id=task_id,
+                offset=offset,
+                limit=4000 if limit is None else limit,
+            )
         elif action in ("create", "update", "claim", "delete"):
             data = _get_team_manage().save_team_task(
                 wid, action=action, task_id=task_id, title=title, assignee=assignee, status=status, progress=progress
             )
         else:
-            raise ValueError("action 应为 list / create / update / claim / delete")
-    except (ValueError, OSError) as exc:
-        return ToolResult(False, error=str(exc))
-    return ToolResult(True, content=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-
-
-def _team_mail_read_impl(tool_ctx, mail_id="", offset=0, limit=4000):
-    """读取成员当前邮箱中的邮件正文片段。"""
-    try:
-        data = _get_team_manager().read_team_mail(
-            _resolve_window_id(tool_ctx), mail_id=mail_id, offset=offset, limit=limit
-        )
+            raise ValueError("action 应为 list / create / update / claim / delete / read_mail")
     except (ValueError, OSError) as exc:
         return ToolResult(False, error=str(exc))
     return ToolResult(True, content=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
@@ -1230,13 +1234,19 @@ def register(registry):
             "type": "function",
             "function": {
                 "name": "team_task",
-                "description": "团队任务。list 默认最新 20 项，可按 task_id/status/assignee 筛选并用 offset 翻页。结果键 v/n/f/m/x，任务键 i/t/s/p/o/w/b/bw，精确查询可含 h 交接记录。",
+                "description": (
+                    "团队任务。list 最新 20 项，可按编号/状态/负责人筛选分页；read_mail 用 task_id 传邮件编号并按页读取。"
+                    "回包 v=版本,n=总数,f=偏移,m=有后页,x=任务；项 i=编号,t=标题,s=状态,p=进度,o=负责人,w=窗口,b/bw=完成人,h=改派记录。"
+                ),
                 "parameters": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": ["list", "create", "update", "claim", "delete"]},
-                        "task_id": {"type": "string", "description": "任务编号，如 T-001"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "create", "update", "claim", "delete", "read_mail"],
+                        },
+                        "task_id": {"type": "string", "description": "任务编号，如 T-001；read_mail 时为邮件编号"},
                         "title": {"type": "string"},
                         "assignee": {"type": "string", "description": "角色或 角色@窗口ID"},
                         "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
@@ -1245,8 +1255,8 @@ def register(registry):
                             "minimum": 0,
                             "maximum": 100,
                         },
-                        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                        "offset": {"type": "integer", "minimum": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "每页条数"},
+                        "offset": {"type": "integer", "minimum": 0, "description": "跳过条数"},
                     },
                 },
             },
@@ -1258,33 +1268,6 @@ def register(registry):
         group=GROUP_TEAM,
         description="查看、创建或更新全队共享的任务",
         metadata={"ordered_calls": True},
-        team_only=True,
-    )
-
-    registry.register(
-        "team_mail_read",
-        {
-            "type": "function",
-            "function": {
-                "name": "team_mail_read",
-                "description": "分页读取当前成员邮箱中的邮件正文。响应 next 非空时用其值作为 offset 继续读取。",
-                "parameters": {
-                    "type": "object",
-                    "required": ["mail_id"],
-                    "properties": {
-                        "mail_id": {"type": "string", "description": "邮件编号"},
-                        "offset": {"type": "integer", "minimum": 0, "description": "字符偏移，默认 0"},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": 8000, "description": "字符数，默认 4000"},
-                    },
-                },
-            },
-        },
-        impl=_team_mail_read_impl,
-        danger="safe",
-        icon="团队",
-        cn_name="读取团队邮件",
-        group=GROUP_TEAM,
-        description="分页读取当前成员收到的邮件",
         team_only=True,
     )
 

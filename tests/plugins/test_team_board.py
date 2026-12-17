@@ -405,14 +405,26 @@ def test_team_mail_read_returns_scoped_pages(tmp_path, monkeypatch):
         },
     )
 
-    first = json.loads(api._team_mail_read_impl({"team_window_id": "worker"}, mail_id, limit=4000).content)
+    first = json.loads(
+        api._team_task_impl(
+            {"team_window_id": "worker"}, action="read_mail", task_id=mail_id, limit=4000
+        ).content
+    )
     assert first["text"] == body[:4000] and first["next"] == 4000
     last = json.loads(
-        api._team_mail_read_impl({"team_window_id": "worker"}, mail_id, offset=first["next"], limit=8000).content
+        api._team_task_impl(
+            {"team_window_id": "worker"},
+            action="read_mail",
+            task_id=mail_id,
+            offset=first["next"],
+            limit=8000,
+        ).content
     )
     assert last["text"] == body[4000:] and last["next"] is None
-    assert api._team_mail_read_impl({"team_window_id": "other"}, mail_id).error
-    assert api._team_mail_read_impl({"team_window_id": "worker"}, "../mail_long_body").error
+    assert api._team_task_impl({"team_window_id": "other"}, action="read_mail", task_id=mail_id).error
+    assert api._team_task_impl(
+        {"team_window_id": "worker"}, action="read_mail", task_id="../mail_long_body"
+    ).error
 
 
 def test_assignment_mail_recovers_and_stale_assignments_stop(tmp_path, monkeypatch):
@@ -523,6 +535,7 @@ def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
     from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     api.register(_PluginRegistryProxy(reg, "system-team"))
+    assert reg.has("team_task")
     monkeypatch.setattr(ToolRegistry, "get_instance", classmethod(lambda cls: reg))
     monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
 

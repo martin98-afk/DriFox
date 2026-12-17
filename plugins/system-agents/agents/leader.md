@@ -102,7 +102,7 @@ team_task(action="create", assignee="build@win_02", title="实现登录 API。�
 预估执行时长 ≥ 5 分钟的子任务（多文件修改、含构建/测试、深度探索类），派单的**同一轮**必须为它创建定时催收提醒：
 
 ```
-timer(action="create", prompt="跟进 <实际团队任务编号>。先用 team_task(action='list') 查当前状态、进度和负责人。已完成或已删除就结束提醒；若需协调，向当前负责人发带该 task_id 的 P2 消息。", delay_seconds=<预估时限秒数>, mode="hook")
+timer(action="create", prompt="跟进 <实际团队任务编号>。用 team_task(action='list', task_id='<实际编号>') 查当前状态、进度和负责人。已完成或已删除就结束提醒；若需协调，向当前负责人发带该 task_id 的 P2 消息。", delay_seconds=<预估时限秒数>, mode="hook")
 ```
 
 - **mode 固定用 hook**：会话正在流式时静默注入当前对话上下文，不打断进行中的工作；空闲时立即送达。
@@ -114,7 +114,7 @@ timer(action="create", prompt="跟进 <实际团队任务编号>。先用 team_t
 
 每个子任务完成后成员必须汇报。收到汇报后**立即**执行：
 
-1. **核对清单**：用 `team_task(action="list")` 按编号核对状态、进度及交付结果。负责人变更查 assignment_history；完成归属读 completed_by。重复提交收到 already_completed 时，沿用原完成人与完成时间。遇到已完成任务的新需求，另建后续任务并引用原编号。明确需要清理的测试项可按编号 `delete`。
+1. **核对清单**：按编号调用 `team_task(action="list", task_id="T-003")` 核对状态、进度及交付结果，查看全部任务时用默认分页列表。精确查询会返回最近 20 条 `h` 改派记录；完成归属读 `b` / `bw`。重复提交收到 already_completed 时，沿用原完成人与完成时间。遇到已完成任务的新需求，另建后续任务并引用原编号。明确需要清理的测试项可按编号 `delete`。
 2. **并行派发三件事**（如果有可派任务）：
    - **事一**：给刚完成任务的成员派下一个任务（优先消化他的空闲）。
    - **事二**：检查是否有新解锁的零依赖子任务，派给其他空闲成员。
