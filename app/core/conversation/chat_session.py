@@ -246,6 +246,10 @@ class ChatSession:
                     "cutoff_index": self.compaction_cache.get("session_cutoff", checkpoint["cutoff_index"]),
                 }
             preserve_compaction = checkpoint_matches(request_history(self.messages), checkpoint)
+        if self.last_api_message_count > len(self.messages) or (
+            not preserve_compaction and self.compaction_cache.get("active")
+        ):
+            self._reset_prompt_usage()
         if not preserve_compaction:
             self.reset_compaction_cache()
             self.reset_compaction_state()
@@ -320,12 +324,15 @@ class ChatSession:
         if summary and not summary.startswith(DEFAULT_TITLE_PREFIX):
             self.name = summary
 
+    def _reset_prompt_usage(self) -> None:
+        self.last_api_prompt_tokens = self.last_api_message_count = 0
+        self.last_api_prompt_from_usage = None
+
     def install_context_checkpoint(self, checkpoint: Dict) -> None:
         """在发起请求的会话上安装检查点，避免切换标签时写入其他会话。"""
         # 新摘要生效至本轮 API 返回之间，旧输入用量已不适用于当前前缀。
         if not checkpoint.get("prompt_usage") and checkpoint != self.compaction_cache:
-            self.last_api_prompt_tokens = self.last_api_message_count = 0
-            self.last_api_prompt_from_usage = None
+            self._reset_prompt_usage()
         self.set_compaction_cache(checkpoint)
         self.set_compaction_state(checkpoint.get("state"))
         self._send_prep_cache = None
@@ -361,6 +368,7 @@ class ChatSession:
         self.bump_messages_version()
         self.topic_summary = ""
         self.invalidate_compaction()
+        self._reset_prompt_usage()
         self._update_timestamp()
 
     def to_dict(self, consolidated: bool = True) -> Dict:

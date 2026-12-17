@@ -2847,6 +2847,10 @@ class OpenAIChatWorker(QThread):
                             self.context_checkpoint.emit(request_context.measured_checkpoint(current_messages))
                 elif request_context := self.__dict__.get("_request_context"):
                     ctx_count = request_context.estimated_tokens
+                    if not tool_calls_found and "prompt_usage" in request_context.cache:
+                        # 本轮服务商未返回计量，下一轮不能误用更早请求的计量边界。
+                        checkpoint = {k: v for k, v in request_context.cache.items() if k != "prompt_usage"}
+                        self.context_checkpoint.emit(checkpoint)
                 else:
                     try:
                         model_name = str(self.llm_config.get("model", "") or "gpt-4")

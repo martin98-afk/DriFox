@@ -292,7 +292,7 @@ class CodexCompactTier:
         valid = compatible and checkpoint_matches(raw, old)
         replay = _replay_clips(raw, old) if compatible else raw
         active = _replacement(replay, old) if valid else replay
-        if view.replay_only:
+        if getattr(view, "replay_only", False):
             # 圆环展示当前已经使用的摘要和工具限额，不能在回复刚结束时提前切到下轮摘录。
             if valid or (replay is not raw and not old.get("prefix_digest")):
                 return TierOutcome(active, checkpoint=old)
