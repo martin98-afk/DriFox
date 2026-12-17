@@ -63,7 +63,7 @@ def matching_passwords(origin: str, username: str = "") -> list[dict]:
         return []
     needle = username.casefold().strip()
     rows = data.query_saved_passwords(normalized, limit=50)
-    return [row for row in rows if not needle or row["username"].casefold() == needle][:20]
+    return [row for row in rows if not needle or needle in row["username"].casefold()][:20]
 
 
 def save_password(origin: str, username: str, password: str) -> bool:
