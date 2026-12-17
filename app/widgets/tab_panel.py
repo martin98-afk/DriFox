@@ -5586,7 +5586,8 @@ class TabPanel(QWidget):
         # 再对 panel 统一触发一次重绘，避免逐个 repaint() 同步卡顿
         _TRC.timer_start("tab_items")
         for item in self._items:
-            item.refresh_style()
+            if isinstance(item, TabItem):
+                item.refresh_style()
         _TRC.timer_end("tab_items")
         # 同步刷新团队分组框样式（边框/背景色随主题）
         _TRC.timer_start("tab_groups")
