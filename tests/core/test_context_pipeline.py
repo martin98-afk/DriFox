@@ -189,6 +189,18 @@ def test_register_dispatch_by_shape(registry):
     assert registry.get_budget_resolver().id == "r1"
 
 
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_conflicting_request_projections_fall_back_until_explicitly_selected(registry, order):
+    from types import SimpleNamespace
+
+    registry.register_budget_resolver(SimpleNamespace(id="builtin"))
+    for key in order:
+        registry.register_budget_resolver(SimpleNamespace(id=key, request_projection=True))
+    assert registry.get_budget_resolver().id == "builtin"
+    assert registry.set_active_resolver("a")
+    assert registry.get_budget_resolver().id == "a"
+
+
 def test_offload_precedes_prune_in_ingest():
     """ingest stage 里 tool_offload 必须先于 tool_prune。
 
@@ -219,11 +231,8 @@ def test_system_plugin_tiers_are_prefix_safe():
 
     _make_context_tier_loader().scan_roots()
     reg = ContextPolicyRegistry.get_instance()
-    system_ids = {t.id for t in reg.resolve_chain(STAGE_SEND) if t.order in (15, 20)} | {
-        t.id for t in reg.resolve_chain(STAGE_INGEST)
-    }
-    # system-context 提供的层 id 固定为这两个
-    assert system_ids >= {"tool_prune", "tool_offload"}
+    # 扩展策略可在生效链中替换内置裁剪层，内置实现仍须在注册表中可用。
+    assert {"tool_prune", "tool_offload"} <= reg.tiers().keys()
     for tier in reg.tiers().values():
         if tier.id in ("tool_prune", "tool_offload"):
             assert tier.cache_impact != "invalidate", f"系统插件的 tier '{tier.id}' 会破坏前缀"

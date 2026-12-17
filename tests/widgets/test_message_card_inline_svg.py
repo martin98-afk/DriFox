@@ -133,3 +133,29 @@ def test_stream_prefix_waits_for_balanced_svg_and_respects_code_examples():
         assert _svg_stream_prefix(example) == example
         closed = prefix + marker + "svg\n" + figure + "\n" + marker
         assert _svg_stream_prefix(closed) == closed
+
+
+
+def test_svg_stream_prefix_skips_scanner_for_ordinary_code(monkeypatch):
+    from app.widgets import card_render_core as core
+
+    class NoScan:
+        def search(self, *_args):
+            raise AssertionError("普通代码不应触发 SVG 围栏配对扫描")
+
+    monkeypatch.setattr(core, "_SVG_STREAM_MARK", NoScan())
+    text = "说明\n\n```python\nprint('hello')\n```\n\n" * 100 + "正常尾段"
+    assert core._svg_stream_prefix(text) is text
+
+
+def test_svg_stream_prefix_keeps_partial_fence_checks():
+    from app.widgets.card_render_core import _svg_stream_prefix
+
+    prefix = "正文\n\n" + "```python\npass\n```\n\n"
+    for marker in ("```", "~~~~"):
+        for lang in ("", "s", "sV", "sVg"):
+            assert _svg_stream_prefix(prefix + "  " + marker + "\t" + lang + "\u3000") == prefix
+        assert _svg_stream_prefix(prefix + marker + "SVG\r\n源代码") == prefix
+        assert _svg_stream_prefix(prefix + marker + "SVG\n源代码\n" + marker) == (
+            prefix + marker + "SVG\n源代码\n" + marker
+        )

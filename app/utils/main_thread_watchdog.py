@@ -16,6 +16,7 @@
 纯观测不改行为；daemon 线程随进程退出，无需显式停。
 """
 
+import re
 import sys
 import threading
 import time
@@ -34,9 +35,34 @@ _MAX_STACK_FRAMES = 30  # 单次报告栈帧上限（防日志爆炸）
 # 原生代码（Qt/Chromium）或等 GIL，Python 栈自证不了元凶
 _BARE_STACK_DEPTH = 3
 # 裸栈全线程 dump 最小间隔（秒）：连续阻塞时防日志爆炸
-_BARE_DUMP_MIN_INTERVAL_S = 2.0
-# 全线程 dump 时过滤的纯等待顶帧名（threading/queue/socket 的常规泊位）
-_IDLE_TOP_FRAMES = {"wait", "sleep", "get", "poll", "select", "accept", "recv", "acquire"}
+_BARE_DUMP_MIN_INTERVAL_S = 10.0
+# 同一栈指纹的完整报告间隔（秒）：同一处阻塞反复触发时只留首条完整栈，
+# 其余压成一行计数。实测 41 分钟 144 次报告里 21k 行堆栈（占日志 83%），
+# 其中绝大多数是同几处代码反复阻塞——重复栈对定位没有增量信息。
+_REPEAT_STACK_WINDOW_S = 60.0
+# 全线程 dump 时过滤的纯等待顶帧名（threading/queue/socket 的常规泊位）。
+# _worker / _queued_writer 是 concurrent.futures 与 loguru 的包装帧：它们
+# 阻塞在 C 实现的 queue.get 上，顶帧停在包装函数而非 get，只按函数名过滤会
+# 漏掉整片空闲线程池（实测 dump 里 loguru-writer 460 次、tool_parallel 258 次）。
+# _recv_bytes 是 multiprocessing 管道（loguru enqueue 的底层）的等待帧。
+_IDLE_TOP_FRAMES = {
+    "wait", "sleep", "get", "poll", "select", "accept", "recv", "acquire",
+    "_worker", "_queued_writer", "_bootstrap", "_bootstrap_inner", "run",
+    "_recv_bytes", "_send_bytes", "_readerthread", "communicate_in_thread",
+}
+# 顶帧源码行命中这些模式即视为阻塞在等待原语（补充函数名判定）。
+# 不用裸 ``\.get\(``：dict.get 这类非阻塞调用会误伤，只认队列/事件/超时形态。
+_IDLE_TOP_LINE_RE = re.compile(
+    r"(queue\.get\(|\.get\(block=|\.get\(timeout=|\.wait\(|\.acquire\(|"
+    r"\.recv\(|\.poll\(|\.select\(|\.join\(|time\.sleep\(|"
+    r"WaitForMultipleObjects|\.recv_bytes\(|\.send_bytes\()"
+)
+# 顶帧源码行命中这些模式即视为阻塞在等待原语（补充函数名判定）。
+# 不用裸 ``\.get\(``：dict.get 这类非阻塞调用会误伤，只认队列/事件/超时形态。
+_IDLE_TOP_LINE_RE = re.compile(
+    r"(queue\.get\(|\.get\(block=|\.get\(timeout=|\.wait\(|\.acquire\(|"
+    r"\.recv\(|\.poll\(|\.select\(|\.join\(|time\.sleep\()"
+)
 # 全线程 dump 每线程帧数上限
 _BARE_DUMP_FRAMES_PER_THREAD = 8
 
@@ -73,6 +99,10 @@ class MainThreadWatchdog:
         self._suspended = False  # 已知合法阻塞期间（SC_MOVE 模态循环）暂停判定
         self._main_ident = threading.main_thread().ident
         self._last_bare_dump = 0.0  # 上次裸栈全线程 dump 时间（monotonic）
+        # 同一栈指纹去重：重复阻塞只留首条完整栈，其余压成一行计数
+        self._last_stack_fp = 0
+        self._last_stack_at = 0.0
+        self._repeat_count = 0
 
         # [O2b] 事件循环延迟样本（gap_ms - 心跳本底）与裸栈率计数
         self._el_samples: deque = deque(maxlen=_EL_SAMPLE_MAXLEN)
@@ -146,19 +176,39 @@ class MainThreadWatchdog:
         except Exception:  # noqa: BLE001 — 抓栈失败不掩盖阻塞事实本身
             pass
         body = "".join(stack_lines).rstrip() or "<无法抓取主线程栈>"
-        if is_bare:
-            # 裸栈：主线程卡在原生代码或等 GIL，主线程栈看不到元凶。
-            # 补全线程 dump 找持 GIL 干活的后台线程（2026-10-31 长会话
-            # watchdog 20 条裸栈无法归因，GIL 争抢 vs Chromium 布局存疑）。
-            body += "\n" + self._dump_other_threads(all_frames)
-        logger.warning(
-            f"[MainThreadWatchdog] 主线程阻塞 ≥{self._threshold_s * 1000:.0f}ms"
-            f"（当前间隙 {gap_s * 1000:.0f}ms），阻塞期调用栈：\n{body}"
-        )
+
         # [O2a] 结构化旁路：上面的 WARNING 逐字保持，JSONL 只做增量（默认关）。
         self._total_reports += 1
         if is_bare:
             self._bare_count += 1
+
+        # 同一栈指纹去重：同一处代码反复阻塞时，重复栈对定位没有增量信息，
+        # 只留首条完整栈，其余压成一行计数。重复路径同时跳过全线程 dump——
+        # extract_stack/format_list 要读源码并持 GIL，本身会加重主线程阻塞。
+        fp = hash(body)
+        now = time.monotonic()
+        repeated = fp == self._last_stack_fp and now - self._last_stack_at < _REPEAT_STACK_WINDOW_S
+        if repeated:
+            self._repeat_count += 1
+            logger.warning(
+                f"[MainThreadWatchdog] 主线程阻塞 ≥{self._threshold_s * 1000:.0f}ms"
+                f"（当前间隙 {gap_s * 1000:.0f}ms），与上次同一栈，"
+                f"本窗口内第 {self._repeat_count + 1} 次（栈见首次报告）"
+            )
+        else:
+            self._last_stack_fp = fp
+            self._last_stack_at = now
+            self._repeat_count = 0
+            if is_bare:
+                # 裸栈：主线程卡在原生代码或等 GIL，主线程栈看不到元凶。
+                # 补全线程 dump 找持 GIL 干活的后台线程（2026-10-31 长会话
+                # watchdog 20 条裸栈无法归因，GIL 争抢 vs Chromium 布局存疑）。
+                body += "\n" + self._dump_other_threads(all_frames)
+            logger.warning(
+                f"[MainThreadWatchdog] 主线程阻塞 ≥{self._threshold_s * 1000:.0f}ms"
+                f"（当前间隙 {gap_s * 1000:.0f}ms），阻塞期调用栈：\n{body}"
+            )
+
         if _WATCHDOG_JSONL_ENABLED:
             try:
                 append_event(
@@ -199,8 +249,8 @@ class MainThreadWatchdog:
     def _dump_other_threads(self, all_frames: dict) -> str:
         """裸栈辅助现场：格式化除主线程与监控线程外的活动线程栈。
 
-        过滤纯等待线程（wait/sleep/get 等顶帧），聚焦真正持 GIL 跑代码的
-        线程；2s 限频防连续阻塞时日志爆炸。抓取失败返回占位说明。
+        过滤纯等待线程（wait/sleep/queue.get 等顶帧），聚焦真正持 GIL 跑代码的
+        线程；10s 限频防连续阻塞时日志爆炸。抓取失败返回占位说明。
         """
         now = time.monotonic()
         if now - self._last_bare_dump < _BARE_DUMP_MIN_INTERVAL_S:
@@ -213,9 +263,17 @@ class MainThreadWatchdog:
             for tid, frm in all_frames.items():
                 if tid in (self._main_ident, my_ident):
                     continue
+                # 零成本预判：顶帧函数名直接取自 code 对象，不读源码。
+                # extract_stack 会对每帧调 linecache 读文件，是 dump 的主要成本；
+                # 空闲线程池 / loguru writer 全部在这一步就能刷掉。
+                if frm.f_code.co_name in _IDLE_TOP_FRAMES:
+                    continue
                 stack = traceback.extract_stack(frm, limit=_BARE_DUMP_FRAMES_PER_THREAD)
                 top = stack[-1] if stack else None
-                if top is not None and top.name in _IDLE_TOP_FRAMES:
+                if top is not None and (
+                    top.name in _IDLE_TOP_FRAMES
+                    or (top.line and _IDLE_TOP_LINE_RE.search(top.line))
+                ):
                     continue  # 纯等待线程，非 GIL 持有者嫌疑
                 text = "".join(traceback.format_list(stack))
                 parts.append(f"── 线程 [{names.get(tid, tid)}] ──\n{text}")

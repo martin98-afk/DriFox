@@ -52,7 +52,7 @@ class ToolResult:
             d["echarts"] = self.echarts
         if self.image_data:
             d["image_data"] = self.image_data
-        if self.todos:
+        if self.todos is not None:
             d["todos"] = self.todos
         if self.data:
             d["data"] = self.data

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gitee 同步后已有选择的窗口保留模型，尚无选择的窗口使用同步后的默认值。"""
+"""云同步后已有选择的窗口保留模型，尚无选择的窗口使用同步后的默认值。"""
 
 from types import MethodType
 
@@ -58,7 +58,7 @@ def test_apply_skips_destroyed_window():
 
 
 def test_apply_does_not_re_call_update_model_selector_btn():
-    """回归：gitee 同步后 _update_model_selector_btn 只通过 _load_model_configs
+    """回归：云同步后 _update_model_selector_btn 只通过 _load_model_configs
     末尾调用一次（之前同步末尾又会冗余调一次 → 重复触发 _refresh_coding_plan
     → request_coding_plan 缓存命中 emit → [CodingPlan] 收到数据 日志刷屏）。
 

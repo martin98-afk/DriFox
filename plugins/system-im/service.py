@@ -579,8 +579,7 @@ class GatewayService(QObject):
     ) -> None:
         """把模型产出的本地附件发回平台。
 
-        优先原生发送（send_image / send_file）；平台未实现或发送失败时回退
-        Gitee 公网链接文本（与历史行为一致，保证文件总能送到）。
+        使用平台原生附件接口；失败时告知用户，不上传到外部服务。
         在平台事件循环上调度执行，不阻塞主线程收尾。
         """
         import os as _os
@@ -589,26 +588,11 @@ class GatewayService(QObject):
         if adapter is None:
             return
 
-        async def _fallback_link(path: str, label: str) -> None:
-            url = path
+        async def _report_failure(path: str, label: str) -> None:
             try:
-                from app.core.net.gitee_uploader import GiteeUploader
-
-                uploader = GiteeUploader.get_instance()
-                if uploader.is_configured():
-                    uploaded, err = await uploader.upload_file_async(path)
-                    if uploaded:
-                        url = uploaded
-                    else:
-                        logger.debug(f"[Gateway] {label} 回退上传失败: {err}")
-            except Exception as e:
-                logger.debug(f"[Gateway] {label} 回退上传异常: {e}")
-            try:
-                await adapter.send(
-                    chat_id, f"📎 文件下载链接: [{_os.path.basename(path)}]({url})"
-                )
-            except Exception as e:
-                logger.warning(f"[Gateway] {label} 链接回退发送失败: {e}")
+                await adapter.send(chat_id, f"📎 {label}未发送成功：{_os.path.basename(path)}")
+            except Exception as exc:
+                logger.warning(f"[Gateway] 附件失败提示发送异常: {exc}")
 
         for path in image_paths:
             try:
@@ -617,7 +601,7 @@ class GatewayService(QObject):
                 logger.error(f"[Gateway] Image send error: {e}")
                 result = None
             if not (result and getattr(result, "success", False)):
-                await _fallback_link(path, "图片")
+                await _report_failure(path, "图片")
         for path in file_paths:
             try:
                 result = await adapter.send_file(chat_id, path)
@@ -625,7 +609,7 @@ class GatewayService(QObject):
                 logger.error(f"[Gateway] File send error: {e}")
                 result = None
             if not (result and getattr(result, "success", False)):
-                await _fallback_link(path, "文件")
+                await _report_failure(path, "文件")
 
     # ==================== 交互提问（IM 内作答） ====================
 
@@ -985,7 +969,6 @@ class GatewayService(QObject):
                 logger.info(f"[Gateway] AI completed, response_len={len(response)}, final_len={len(final)}")
 
                 # 本地附件提取：图片走 send_image，其余文件走 send_file。
-                # 原生发送失败时 _deliver_attachments 内部回退 Gitee 链接，
                 # 所以正文里不再保留本地路径（否则用户看到裸路径）。
                 clean_content, image_paths = _extract_markdown_images(final)
                 clean_content, file_paths = _extract_markdown_files(clean_content)

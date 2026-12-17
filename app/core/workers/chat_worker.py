@@ -136,7 +136,7 @@ def _make_stream_idle_timeout(idle_limit: float) -> BaseException:
 
     return httpx.ReadTimeout(f"流式响应空闲超过 {idle_limit:.0f}s，连接视为失效")
 
-from app.core.context.budget import check_request_budget, resolve_context_budget
+from app.core.context.budget import ContextBudgetError, check_request_budget, resolve_context_budget
 from app.core.conversation.config import HookPolicy, PermissionCache
 from app.core.conversation.message_content import append_text_block, consolidate_messages
 
@@ -153,6 +153,7 @@ from app.core.modelmeta.model_refresh_service import (
 )
 from app.core.modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
 from app.core.tools.tool_call_parser import smart_parse_arguments
+from app.core.infra.telemetry.perf_jsonl import env_flag
 from app.core.infra.token_estimator import count_messages_tokens
 from app.core.workers.cache_tracker import CacheHitRateTracker
 from app.core.workers.chat_worker_state import ChatWorkerState
@@ -173,6 +174,18 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     r"(?P<actual>[\d,]+)\s*tokens?\s*(?:>|exceed(?:s|ed)?|over)\s*(?P<limit>[\d,]+)",
     re.IGNORECASE,
 )
+
+
+_CONTEXT_LIMIT_RE = re.compile(
+    r"(?:maximum context (?:length|window|size)|max_model_len|context window)"
+    r"(?:\s+is|\s+of)?[\s:=]*(?P<limit>\d[\d,]*)\b",
+    re.IGNORECASE,
+)
+
+
+def _provider_limit(error: str) -> int:
+    match = _CONTEXT_OVERFLOW_RE.search(error) or _CONTEXT_LIMIT_RE.search(error)
+    return int(match["limit"].replace(",", "")) if match else 0
 
 
 def _is_context_overflow_error(error_text: str) -> bool:
@@ -310,6 +323,7 @@ class OpenAIChatWorker(QThread):
     finished_with_messages = pyqtSignal(list)
     queued_user_injected = pyqtSignal(int)  # 本轮消费到 N 条用户插话（繁忙时插话发送）
     compaction_status_changed = pyqtSignal(dict)
+    context_checkpoint = pyqtSignal(dict)
     tool_call_started = pyqtSignal(str, str, dict, str)
     tool_args_updated = pyqtSignal(str, str, dict)  # 工具参数流式更新 (tool_call_id, tool_name, partial_args)
     tool_result_received = pyqtSignal(str, str, dict, object)
@@ -509,10 +523,11 @@ class OpenAIChatWorker(QThread):
         self._mem_diag_iter_count = 0  # 诊断计数器（工具迭代轮次）
         self._mem_last_rss = 0.0  # 上一步 RSS 基线（MB）
         self._mem_total_chunks_logged = 0  # 累计记录的流式 chunk 数
-        # 环境变量控制：MEM_DIAG=1 启用内存诊断（默认关闭）
-        self._mem_diag_enabled = os.environ.get("MEM_DIAG") == "1"
-        # tracemalloc 深度追踪（MEM_TRACE=1 时启用，用于定位单步大分配）
-        self._mem_trace_enabled = os.environ.get("MEM_TRACE") == "1"
+        # 环境变量控制：DRIFOX_MEM_DIAG=1 启用内存诊断（默认关闭）
+        # env_flag 自带打包版门卫：sys.frozen/_MEIPASS 为真时恒 False，不随发布版流出。
+        self._mem_diag_enabled = env_flag("DRIFOX_MEM_DIAG")
+        # tracemalloc 深度追踪（DRIFOX_MEM_TRACE=1 时启用，用于定位单步大分配）
+        self._mem_trace_enabled = env_flag("DRIFOX_MEM_TRACE")
         self._mem_trace_snapshot = None
 
         # ========== Stop hook 强制续命（Claude Code 兼容）==========
@@ -1715,8 +1730,8 @@ class OpenAIChatWorker(QThread):
         """异常 → 健康状态；None = 跳过回写（瞬态/与服务商无关/本地故障）。"""
         try:
             _OE = _get_openai_errors()
-            if isinstance(error, StreamInterruptedError):
-                return None  # 流已建立：鉴权/路由都过了，不改状态
+            if isinstance(error, (StreamInterruptedError, ContextBudgetError)):
+                return None  # 流中断或本地预算不足，不影响鉴权状态
             if isinstance(error, _PLUGIN_CODE_ERRORS):
                 return None  # 插件代码故障，与服务商无关
             code = getattr(error, "status_code", None)
@@ -1745,6 +1760,12 @@ class OpenAIChatWorker(QThread):
         try:
             if signal_name in ("finished_with_content", "error_occurred"):
                 self._finish_turn_snapshot()
+                events = getattr(self, "_session_events", None)
+                if events and not getattr(self, "_is_cancelled", False):
+                    events.emit(
+                        "finish", error=str(args[0]) if args and signal_name == "error_occurred" else None,
+                        empty=not (args and str(args[0] or "").strip()) and not events.had_tools,
+                    )
             # 映射 signal_name 到 WorkerEvent
             event = self._signal_name_to_event(signal_name)
             if event:
@@ -2017,8 +2038,9 @@ class OpenAIChatWorker(QThread):
     def _guarded_stream_iter(self, response: Any):
         """包裹流式迭代：暴露「是否处在底层 read」状态，并吸收取消引发的读异常。"""
         # 取证用：崩溃 dump 里的线程名常与代码直觉不符（见 crash_handler），
-        # 记录真实执行线程便于核对「哪个线程在做流式读取」。
-        logger.debug(f"[Stream] 开始流式读取 thread={threading.current_thread().name} cancelled={self._is_cancelled}")
+        # 记录真实执行线程便于核对「哪个线程在做流式读取」。每次请求都会打，
+        # 正常路径无诊断价值，降到 TRACE（崩溃 dump 自带线程名）。
+        logger.trace(f"[Stream] 开始流式读取 thread={threading.current_thread().name} cancelled={self._is_cancelled}")
         # 看门狗需要能从 response 里挖出底层 socket；这里重置每轮计时基准。
         self._stream_last_chunk_ts = time.monotonic()
         self._stream_idle_aborted = False
@@ -2409,7 +2431,7 @@ class OpenAIChatWorker(QThread):
             headers.update(provider_headers)
         return headers or None
 
-    def _get_chat_transport(self, transport_id: str = None):
+    def _get_chat_transport(self, transport_id: Optional[str] = None):
         """解析 chat/completions 使用的 transport（TransportRegistry 按 id 解析，缺省默认）。
 
         transport_id：协议入口手选值（transport:<id> 去前缀后的 id）。None = 自动
@@ -2622,10 +2644,16 @@ class OpenAIChatWorker(QThread):
 
     def run(self):
         from app.core.tools.turn_snapshot import TurnSnapshots
+        from app.plugins.session_events import TurnEvents
 
+        ticket = getattr(self, "_session_ticket", None)
+        self._session_events = TurnEvents(getattr(self, "session_id", None), ticket=ticket)
         get_workdir = getattr(getattr(self, "tool_executor", None), "get_workdir", None)
         self._turn_snapshot = TurnSnapshots.start(get_workdir()) if callable(get_workdir) else None
         try:
+            if self._session_events.rejected:
+                self._emit_with_callback("finished_with_content", self.finished_with_content, "")
+                return
             current_messages = self.messages.copy()
             current_session_messages = list(self.session_messages)
             self._current_session_messages = list(current_session_messages)
@@ -2638,10 +2666,13 @@ class OpenAIChatWorker(QThread):
             # 开始新对话时，清理所有中间状态
             self._clear_pending_response_state()
             # 🛡️ 防御性清理：移除可能来自上次取消/中断的 orphaned tool_calls
-            # （assistant 有 tool_calls 但无对应 tool result），避免 API 2013 错误和重复自动修复开销
-            current_messages, _ = self._fix_tool_result_order(current_messages)
-            if current_session_messages is not current_messages:
-                current_session_messages, _ = self._fix_tool_result_order(current_session_messages)
+            # （assistant 有 tool_calls 但无对应 tool result）。整次请求投影的插件在副本上自行配对。
+            from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+            if not ContextPolicyRegistry.get_instance().projects_requests():
+                current_messages, _ = self._fix_tool_result_order(current_messages)
+                if current_session_messages is not current_messages:
+                    current_session_messages, _ = self._fix_tool_result_order(current_session_messages)
             self._current_session_messages = list(current_session_messages)
             # 🔗 注入落点绑定：注入必须写进本轮真正送 API 的列表（responses 通道
             # 只用 messages 重新序列化，不读 chat 形态 api cache），而各注入调用点
@@ -2762,6 +2793,9 @@ class OpenAIChatWorker(QThread):
 
                 # 使用 API 消息缓存（首次会重建，后续复用）
                 # usage 必须按 API 调用隔离，避免当前轮缺失 usage 时误用上一轮结果。
+                if self._session_events.before_request(self, current_messages):
+                    self._emit_with_callback("finished_with_content", self.finished_with_content, self.full_response)
+                    return
                 self._last_usage = None
                 self._state.session.last_usage = None
                 self._last_context_token_count = 0
@@ -2778,7 +2812,25 @@ class OpenAIChatWorker(QThread):
                 # 请求进行期间用户可能插话。当前响应即便返回了工具调用，也不再
                 # 启动新一轮工具执行，而是补齐取消结果后由下一轮请求响应插话。
                 interject_tool_results = None
-                if tool_calls_found and self._has_pending_interject():
+                events = self._session_events
+                events.had_tools |= bool(tool_calls_found)
+                reason = ""
+                if events.state:
+                    reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats(),
+                                         has_tools=bool(tool_calls_found))
+                if tool_calls_found and events.allowed_tools is not None and not events.steering:
+                    if all(tc["function"]["name"] in events.allowed_tools for tc in self._current_tool_calls.values()):
+                        reason = ""
+                    else:
+                        reason = "会话扩展已限制可用工具"
+                if tool_calls_found and events.steering:
+                    interject_tool_results = self._skip_tool_calls_for_interject("会话上下文已更新")
+                    tool_args_pending = False
+                elif tool_calls_found and reason:
+                    interject_tool_results = self._skip_tool_calls_for_interject(reason)
+                    self._end_turn_requested = True
+                    tool_args_pending = False
+                elif tool_calls_found and self._has_pending_interject():
                     logger.info("[Interject] 收到用户插话，跳过当前响应请求的工具执行")
                     interject_tool_results = self._skip_tool_calls_for_interject()
                     tool_args_pending = False
@@ -2788,6 +2840,10 @@ class OpenAIChatWorker(QThread):
                 if self._last_usage and self._last_usage.get("prompt_tokens", 0) > 0:
                     ctx_count = self._last_usage["prompt_tokens"]
                     from_api = True
+                    if request_context := self.__dict__.get("_request_context"):
+                        request_context.prompt_tokens = ctx_count
+                elif request_context := self.__dict__.get("_request_context"):
+                    ctx_count = request_context.estimated_tokens
                 else:
                     try:
                         model_name = str(self.llm_config.get("model", "") or "gpt-4")
@@ -3238,6 +3294,7 @@ class OpenAIChatWorker(QThread):
         finally:
             # HTTP 客户端在本线程关闭（放最前：后面步骤若抛异常，finally 中断
             # 就再没有机会把连接池交给本线程释放，只能等主线程 gc 析构）
+            self._session_events.emit("abort", reason="interrupted" if self._is_cancelled else "replaced")
             self._close_http_client()
             self._finish_turn_snapshot()
             # 工具执行完成后，清理 round 缓存（为下一轮 API 调用做准备）
@@ -3388,6 +3445,9 @@ class OpenAIChatWorker(QThread):
                 _phases = item.get("trace_phases")
                 if isinstance(_phases, dict) and _phases:
                     tool_result_map[tc_id]["trace_phases"] = dict(_phases)
+                _ptc = item.get("ptc_trace")
+                if isinstance(_ptc, dict):
+                    tool_result_map[tc_id]["ptc_trace"] = dict(_ptc)
 
         # ---- Phase 3: 过滤无结果的 tool_call（原地 del，避免重建 dict） ----
         if tool_result_map:
@@ -3922,49 +3982,26 @@ class OpenAIChatWorker(QThread):
 
         return final_messages, modified
 
-    def _trim_messages_for_context(self, messages: List[Dict], error_text: str) -> bool:
-        """在 provider 明确拒绝上下文过长时，保留系统提示和最新消息重试一次。"""
-        match = _CONTEXT_OVERFLOW_RE.search(str(error_text or ""))
-        try:
-            provider_limit = int(match.group("limit").replace(",", "")) if match else 0
-        except (AttributeError, TypeError, ValueError):
-            provider_limit = 0
-        if provider_limit <= 0:
-            return False
-        model = str(self.llm_config.get("模型名称") or self.llm_config.get("model") or "gpt-4")
-        target = max(500, int(provider_limit * 0.92))
-        if count_messages_tokens(messages, model=model, tools=self.tools) <= target:
-            return False
-
-        prefix = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
-        used = count_messages_tokens(prefix, model=model) if prefix else 0
-        kept = []
-        for message in reversed(messages):
-            if not isinstance(message, dict) or message.get("role") == "system":
-                continue
-            cost = count_messages_tokens([message], model=model)
-            if kept and used + cost > target:
-                break
-            kept.append(message)
-            used += cost
-        trimmed, _ = self._fix_tool_result_order(prefix + list(reversed(kept)))
-        if len(trimmed) >= len(messages):
-            removable = next(
-                (index for index, message in enumerate(messages) if message.get("role") != "system"),
-                None,
-            )
-            if removable is None or removable == len(messages) - 1:
-                return False
-            trimmed, _ = self._fix_tool_result_order(messages[:removable] + messages[removable + 1 :])
-        messages[:] = trimmed
-        fresh = self._serialize_for_api(trimmed).messages
-        self._set_api_messages_cache(fresh)
-        self._api_messages_built = True
-        logger.warning(
-            f"[Context] provider 拒绝 {provider_limit} tokens 上限，发送上下文已收缩为 "
-            f"{len(trimmed)} 条消息后重试"
-        )
-        return True
+    def _trim_messages_for_context(self, messages: List[Dict], error_text: str) -> list[dict] | None:
+        """内置策略只按完整用户轮次退让，绝不删除当前任务或切进工具组。"""
+        limit = _provider_limit(error_text)
+        if not limit:
+            return None
+        config = {**self.llm_config, "声明_上下文长度": limit}
+        target = min(resolve_context_budget(config), int(limit * 0.92))
+        model = str(config.get("模型名称") or config.get("model") or "gpt-4")
+        starts = [
+            i for i, m in enumerate(messages)
+            if m.get("role") == "user" and not m.get("_hook_event") and not m.get("_compaction_summary")
+        ]
+        for start in starts:
+            while start and messages[start - 1].get("_hook_event"):
+                start -= 1
+            fixed = [m for m in messages[:start] if m.get("role") in ("system", "developer")]
+            candidate = fixed + messages[start:]
+            if len(candidate) < len(messages) and count_messages_tokens(candidate, model=model, tools=self.tools) <= target:
+                return candidate
+        return None
 
     def _try_recover_tool_arguments(self, messages: List[Dict]) -> Optional[List[Dict]]:
         """
@@ -4272,6 +4309,49 @@ class OpenAIChatWorker(QThread):
         # 但如果所有重试都失败，这些内容需要用于异常路径的 _build_response_message_sequence 构建 partial 消息。
         self._partial_content_backup = None
 
+        # 在工具、动态 hook 和本轮输入全部就绪后，投影本次请求的副本。保留会话原文及追加缓存。
+        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+        ctx = None
+
+        def install(checkpoint):
+            if not self._is_cancelled:
+                self.context_checkpoint.emit(checkpoint)
+                self._emit_compaction_status(checkpoint.get("state", {}))
+
+        source_messages = messages
+        project_request = ContextPolicyRegistry.get_instance().projects_requests()
+        if project_request:
+            from app.core.context.request import RequestContext, collect_summary
+
+            ctx = self.__dict__.get("_request_context")
+            if ctx is None:
+                ctx = self._request_context = RequestContext(self.__dict__.get("_compaction_cache"))
+
+            def summarize(request):
+                transport = self._get_chat_transport(self._resolve_transport_id(self.llm_config))
+                return collect_summary(
+                    request,
+                    self.llm_config,
+                    transport,
+                    lambda: self._is_cancelled,
+                    auth_headers=self._build_auth_headers(),
+                )
+
+            projected = ctx.project(messages, self.llm_config, self.tools, summarize, install)
+            if self._is_cancelled:
+                return False, False
+            if projected is not messages:
+                messages = projected
+                use_cache = False
+        else:
+            self.__dict__.pop("_request_context", None)
+            from app.core.context.pipeline import ContextPipeline
+
+            messages = ContextPipeline().filter_request(messages, self.llm_config)
+            if messages is not source_messages:
+                use_cache = False
+
         # 性能优化：使用缓存的 API 消息。cache 常驻轻量 image_ref 形态（出口已
         # 回收），发送前 _materialize_for_send 物化出 data URI 副本（请求作用域）
         # [T-C] responses 模式跳过 chat 形态序列化：transport 只消费内部 messages
@@ -4298,7 +4378,9 @@ class OpenAIChatWorker(QThread):
                 self._api_messages_built = True
             api_messages = self._materialize_for_send(fresh)
         model = str(self.llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
-        check_request_budget(api_messages if api_messages is not None else messages, self.tools, self.llm_config)
+        check_request_budget(
+            api_messages if api_messages is not None else messages, self.tools, self.llm_config, strict=project_request
+        )
         # 认证头（bce / 服务商伪装头）：由 worker 统一算出后交给 transport/原生通道
         auth_headers = self._build_auth_headers()
 
@@ -4316,7 +4398,7 @@ class OpenAIChatWorker(QThread):
             self.stream = False
         # sink 配对校验：transport 声明的 sink_id 缺失时提前报错（否则静默用错 sink 解析响应）
         self._verify_sink_pairing(active_transport)
-        logger.debug(
+        logger.trace(
             f"[Transport] model={model} transport={getattr(active_transport, 'id', None) or 'default'}"
         )
 
@@ -4397,10 +4479,32 @@ class OpenAIChatWorker(QThread):
                     error_str = str(e)
                     if not context_overflow_retried and _is_context_overflow_error(error_str):
                         try:
-                            if self._trim_messages_for_context(messages, error_str):
+                            limit = _provider_limit(error_str)
+                            retry_config = self.llm_config
+                            if ctx is not None and limit:
+                                # 使用完整历史与较小的窗口重新投影，不把短副本写入追加缓存。
+                                from app.core.modelmeta.model_capabilities import resolve_context_limit
+
+                                ctx.provider_limit = min(limit, resolve_context_limit(self.llm_config))
+                                retry_config = {**self.llm_config, "声明_上下文长度": ctx.provider_limit}
+                                retry = ctx.project(source_messages, retry_config, self.tools, lambda _: "", install)
+                            elif not project_request:
+                                retry = self._trim_messages_for_context(messages, error_str)
+                                retry_config = {**self.llm_config, "声明_上下文长度": limit}
+                            else:
+                                retry = None
+                            if retry and retry != messages:
+                                fresh = None if _is_responses_transport else self._serialize_for_api(retry).messages
+                                payload = self._materialize_for_send(fresh) if fresh is not None else None
+                                check_request_budget(
+                                    payload if payload is not None else retry, self.tools, retry_config, strict=True
+                                )
+                                messages, api_messages = retry, payload
+                                use_cache = False
                                 context_overflow_retried = True
-                                api_messages = self._materialize_for_send(self._api_messages_cache)
                                 continue
+                        except ContextBudgetError:
+                            raise
                         except Exception as trim_error:
                             logger.warning(f"[Context] provider 超限后的自动收缩失败: {trim_error}")
                     # 检测 tool call result 错误码 2013
@@ -4447,6 +4551,9 @@ class OpenAIChatWorker(QThread):
                         fixed_messages = self._try_recover_tool_arguments(api_messages)
 
                         if fixed_messages is not None:
+                            from app.core.context.pipeline import ContextPipeline
+
+                            fixed_messages = ContextPipeline().filter_request(fixed_messages, self.llm_config, projected=True)
                             fixed_sanitized = self._serialize_for_api(fixed_messages).messages
                             if use_cache:
                                 self._set_api_messages_cache(fixed_sanitized)
@@ -4752,7 +4859,10 @@ class OpenAIChatWorker(QThread):
             # Future 等待和跨线程信号调度。多个独立工具仍走并行路径。
             serial = len(tool_calls) == 1 or any(
                 registry.is_interactive(name)
-                or (count > 1 and (reg := registry.get(name)) is not None and reg.metadata.get("ordered_calls"))
+                or (
+                    (reg := registry.get(name)) is not None
+                    and (reg.metadata.get("nested_tools") or (count > 1 and reg.metadata.get("ordered_calls")))
+                )
                 for name, count in Counter(names).items()
             )
         except Exception:
@@ -4760,10 +4870,9 @@ class OpenAIChatWorker(QThread):
         results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
         return denied + results if denied and results is not None else results
 
-    def _skip_tool_calls_for_interject(self) -> List[Dict]:
+    def _skip_tool_calls_for_interject(self, reason="用户插话，已跳过本次工具调用") -> List[Dict]:
         """为插话到达后尚未执行的工具调用生成配对结果，保证 API 轨迹合法。"""
         results = []
-        reason = "用户插话，已跳过本次工具调用"
         for tool_call in (self._current_tool_calls or {}).values():
             tool_call_id = tool_call.get("id")
             function = tool_call.get("function") or {}
@@ -5019,11 +5128,19 @@ class OpenAIChatWorker(QThread):
         )
         preview_args = {"_raw_args": raw_args[:500], "_status": "parse_failed"}
         self._emit_tool_started(tool_call_id, tool_name, preview_args, round_id)
+        from app.tools.usage_hint import build_usage_hint
+
+        message = (
+            f"[参数错误] JSON 格式无效: {error_msg}\n"
+            f"工具: {tool_name}\n原始内容(前500字): {raw_args[:500]}..."
+        )
+        hint = build_usage_hint(tool_name)
+        if hint:
+            message = f"{message}\n\n{hint}"
         error_result = {
             "success": False,
             "content": None,
-            "error": f"[参数错误] JSON 格式无效: {error_msg}\n"
-            f"工具: {tool_name}\n原始内容(前500字): {raw_args[:500]}...",
+            "error": message,
         }
         self._emit_with_callback(
             "tool_result_received", self.tool_result_received, tool_call_id, tool_name, preview_args, error_result
@@ -5044,10 +5161,16 @@ class OpenAIChatWorker(QThread):
         missing_args = [p for p in required_args if p not in arguments]
         if missing_args:
             logger.warning(f"[ToolCall] ⚠️ 缺少必需参数: tool={tool_name}, missing={missing_args}")
+            from app.tools.usage_hint import build_usage_hint
+
+            hint = build_usage_hint(tool_name, missing_args)
+            content = f"Error: Missing required arguments: {missing_args}"
+            if hint:
+                content = f"{content}\n\n{hint}"
             error_result = {
                 "success": False,
                 "content": None,
-                "error": f"[参数缺失] 缺少必需参数: {missing_args}\n工具: {tool_name}",
+                "error": content,
             }
             self._emit_with_callback(
                 "tool_result_received", self.tool_result_received, tool_call_id, tool_name, arguments, error_result
@@ -5055,7 +5178,7 @@ class OpenAIChatWorker(QThread):
             return {
                 "role": "tool",
                 "tool_call_id": tool_call_id,
-                "content": f"Error: Missing required arguments: {missing_args}",
+                "content": content,
                 "round_id": round_id,
             }
         return None
@@ -5188,7 +5311,7 @@ class OpenAIChatWorker(QThread):
             ctx["round_steps"] = steps
         return ctx
 
-    def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results):
+    def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False, deadline=None):
         """
         权限检查。返回 False 表示取消/已处理（调用方应 return None），
         True 表示继续执行。
@@ -5222,7 +5345,14 @@ class OpenAIChatWorker(QThread):
             )
             return True
 
-        if sandbox_verdict == "confirm":
+        if nested and self.permission_check_callback:
+            # 子调用按实际参数重新检查，缓存不可覆盖显式拒绝。
+            permission_result = self.permission_check_callback(tool_name, arguments)
+            if permission_result not in ("allow", "ask"):
+                permission_result = "deny"
+            elif sandbox_verdict == "confirm":
+                permission_result = "ask"
+        elif sandbox_verdict == "confirm":
             permission_result = "ask"
         elif not self.permission_check_callback:
             return True
@@ -5256,8 +5386,10 @@ class OpenAIChatWorker(QThread):
         if permission_result == "ask":
             # 串行化用户交互：同一时间只有一个工具需要用户确认
             with self._permission_serializer:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("等待子工具审批超时")
                 # 再次检查缓存（可能已被其他线程处理）
-                if sandbox_verdict != "confirm" and self._permission_cache.is_allowed(tool_name):
+                if not nested and sandbox_verdict != "confirm" and self._permission_cache.is_allowed(tool_name):
                     return True
                 # 审核上下文（供 AI 审批 prompt 使用）：构造放在 emit 前、锁内，
                 # 保证宿主读到的上下文与本次请求匹配；失败不阻断（返回 None）
@@ -5285,7 +5417,11 @@ class OpenAIChatWorker(QThread):
                     while (
                         self._permission_pending is not None and not self._is_cancelled and not self._tool_execution_cancelled
                     ):
-                        if self._permission_event.wait(timeout=1.0):
+                        wait_s = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
+                        if wait_s <= 0:
+                            self._permission_pending = None
+                            raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
+                        if self._permission_event.wait(timeout=wait_s):
                             break
                         self._permission_event.clear()
                 finally:
@@ -5388,7 +5524,29 @@ class OpenAIChatWorker(QThread):
         except Exception as e:  # noqa: BLE001 - 垃圾箱失败不阻断执行
             logger.warning(f"[Sandbox] 删除垃圾箱异常: {e}")
 
-    def _execute_tool(self, tool_name, arguments, tool_call_id):
+    def _nested_question(self, call_id, args, deadline):
+        """主会话按原生提问信号等待，只把答案交回调用方。"""
+        if self._question_pending or not args.get("questions"):
+            raise ValueError("有待答问题或问题列表为空")
+        self._answer_event.clear()
+        self._pending_answer = None
+        previous = getattr(self, "_guard_exempt", False)
+        self._guard_exempt = True
+        try:
+            self._handle_question_tool(call_id, args)
+            while self._pending_answer is None:
+                if self._is_cancelled or self._tool_execution_cancelled:
+                    raise InterruptedError("提问已取消")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("等待用户回答超时")
+                self._answer_event.wait(0.25)
+            return self._pending_answer
+        finally:
+            self._question_pending = self._pending_answer = None
+            self._answer_event.clear()
+            self._guard_exempt = previous
+
+    def _execute_tool(self, tool_name, arguments, tool_call_id, *, expected=None, deadline=None):
         """执行单个工具调用。"""
         # 删除类命令执行前一律备份（独立于沙箱/删除保护开关，见方法 docstring）
         self._backup_delete_targets(arguments)
@@ -5408,6 +5566,17 @@ class OpenAIChatWorker(QThread):
             is_team_member=is_team,
         )
         trigger_hooks = self._should_run_hook(pre_ev)
+        from app.tools.registry import ToolRegistry
+
+        extra = {}
+        if expected is not None:
+            extra["_expected_entry"] = expected
+            extra["_nested_deadline"] = deadline
+        elif (entry := ToolRegistry.get_instance().get(tool_name)) and entry.metadata.get("nested_tools"):
+            extra["_expected_entry"] = entry
+            from app.core.tools.nested_calls import NestedCalls
+
+            extra["_nested_dispatch"] = NestedCalls(self, tool_call_id, entry)
         try:
             result = self.tool_executor.execute(
                 tool_name,
@@ -5416,6 +5585,9 @@ class OpenAIChatWorker(QThread):
                 # Hook 参与级别（hook policy 插件）：判定 PreToolUse/PostToolUse 是否触发
                 trigger_hooks=trigger_hooks,
                 hook_context={
+                    **extra,
+                    "_session_events": getattr(self, "_session_events", None),
+                    "_cancelled": lambda: self._is_cancelled or self._tool_execution_cancelled,
                     "current_role": "primary",
                     "is_subagent_call": False,
                     "is_team_member": is_team,
@@ -5438,6 +5610,10 @@ class OpenAIChatWorker(QThread):
 
         result_content = str(result) if result else ""
         success = bool(getattr(result, "success", True)) if result else False
+        events = getattr(self, "_session_events", None)
+        if events:
+            events.emit("tool", name=tool_name, success=success,
+                        handler_failed=result is None)
         # 工具显式要求本轮收尾（插件通用契约 ToolResult.end_turn）：模型常会在此类
         # 工具返回后继续调工具/继续输出，本轮不结束 → 需要本轮结束才生效的后续动作
         # （交接的动作队列：停流→新建→发继续指令）永远等不到 drain。
@@ -5519,6 +5695,11 @@ class OpenAIChatWorker(QThread):
             # 分阶段耗时 {perm, exec, other, total}（毫秒）。perm 含权限弹窗里
             # 用户点确认的等待 —— 这段原本完全不可见。消费方：agent_trace 插件。
             "trace_phases": self._take_tool_phases(tool_call_id),
+            "ptc_trace": (
+                dict(result_obj.data)
+                if tool_name == "programmatic" and result_obj and isinstance(getattr(result_obj, "data", None), dict)
+                else None
+            ),
             "diff": getattr(result_obj, "diff", None) if result_obj else None,
             "anchors": getattr(result_obj, "anchors", None) if result_obj else None,
             "echarts": getattr(result_obj, "echarts", None) if result_obj else None,
@@ -5625,7 +5806,7 @@ class OpenAIChatWorker(QThread):
             return
 
         # 🛡️ 流式截断/过滤/空响应：已带完整中文提示，直接透传
-        if isinstance(error, StreamInterruptedError):
+        if isinstance(error, (StreamInterruptedError, ContextBudgetError)):
             self._emit_with_callback("error_occurred", self.error_occurred, str(error))
             return
 
@@ -5674,7 +5855,7 @@ class OpenAIChatWorker(QThread):
                 self._emit_with_callback(
                     "error_occurred",
                     self.error_occurred,
-                    f"[上下文超限] 当前对话累计内容超过 provider 的上下文上限，已尝试自动收缩后重试。"
+                    f"[上下文超限] 服务商拒绝了超长请求，请减少附件、工具或输出预留。"
                     f"详情: {error_msg[:300]}",
                 )
             # 服务端不认请求里的字段（Google protobuf：Unknown name "x": Cannot find field）。

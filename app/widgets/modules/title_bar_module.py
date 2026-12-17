@@ -4,19 +4,23 @@
 源 main_widget.py L2878-L3013（setup_ui 段，搬运时基线）。
 属性契约（host.setattr，全量搬运原 self.* 赋值）：
 - _project_branch_container  QFrame（项目+分支组合容器）
-- _project_avatar           _SquareAvatar（项目缩写方形 icon）
-- _project_label            QLabel（隐藏，仅 avatar 展示缩写）
+- _project_avatar           _ProjectChip（文件夹 icon + 项目名，点击切项目）
+- _project_label            _ProjectChip（与 _project_avatar 同一枚，兼容旧属性名）
 - _branch_widget            插件 BranchChip（slot="branch" 装配；worktree-manager 缺失时为 None）
-- title_edit                TitleEditWidget（行内标题编辑）
+- title_edit                TitleEditWidget（行内标题编辑；显示态即会话下拉按钮）
 - balance_display           BalanceDisplay（余额/用量，稍后入底部工具栏）
 - coding_plan_ring          CodingPlanRing（编码计划圆环）
 - _coding_plan_hidden       bool（圆环初始隐藏标记）
 - context_usage_ring        ContextUsageRing（上下文用量圆环）
-- _share_btn                TransparentToolButton（会话操作，保留原属性名）
 - diff_btn                  TransparentToolButton（差异对比）
 
 极简化：移除 _pb_separator（▸ 三角连接符），avatar 与分支之间靠 8px 留白 + 视觉重量差分组。
 容器不再 hover，avatar 与 branch 各自独立 hover（语义不同：切项目 vs 打开工作树页）。
+
+2026-12-12（Codex 式标题栏）：右上角三点「更多」按钮退场（``_share_btn`` 随之
+删除），会话操作菜单改由标题本身弹出——标题文字右侧有下拉箭头，点文字或箭头
+即弹菜单。项目标识从「彩色缩写方块」改为「文件夹 icon + 项目名」，与空会话
+输入框上沿的 ProjectTray 同一语法。
 
 host 方法/属性引用均经 getattr 兜底（模块对宿主弱耦合：主程序路径下解析为真实方法，
 行为零变化；测试 stub 缺失时静默跳过）。
@@ -26,13 +30,78 @@ import sys
 
 from PyQt5.QtCore import QEvent, QPoint, QSize, QTimer, Qt
 from PyQt5.QtGui import QColor, QPainter
-from PyQt5.QtWidgets import QApplication, QMenu, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.app_icon import AppIcon
 from app.utils.design_tokens import Colors, font_size_css, opaque_surface_color
 from app.utils.scroll_tuning import scroll_wheel_to
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
+
+
+class _ProjectChip(QPushButton):
+    """标题栏项目胶囊：与空会话托盘 ProjectTray.handle 完全同款渲染。
+
+    复用同一套 ``QPushButton#projectTrayHandle`` 外观：folder 15px 图标 +
+    12px 主色文字 + padding 3px 8px + hover HOVER_BG 圆角 9px。分支胶囊
+    （BranchChip）本就由托盘与标题栏共用，所以托盘、标题栏两处的项目/分支
+    观感一致。
+
+    点击 = 展开/收起项目选择面板。
+    """
+
+    _MAX_TEXT_W = 220
+
+    def __init__(self, project: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("projectTrayHandle")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setIconSize(QSize(15, 15))
+        self.setIcon(get_icon("folder"))
+        self._project = ""
+        self._apply_style()
+        self.setText(project)
+
+    def setText(self, project: str) -> None:
+        self._project = project or ""
+        self._sync_text()
+
+    def setStyleSheet(self, sheet: str) -> None:
+        """宿主旧刷新链会给 _project_label 塞一份项目名 QSS（13px 主色）。
+
+        那套样式会毁掉与托盘一致的按钮外观，这里只把它当主题刷新信号。
+        """
+        if "QLabel {" in sheet:
+            self._apply_style()
+            return
+        super().setStyleSheet(sheet)
+
+    def _sync_text(self) -> None:
+        self.ensurePolished()
+        fm = self.fontMetrics()
+        elided = fm.elidedText(self._project, Qt.ElideRight, self._MAX_TEXT_W)
+        super().setText(elided.replace("&", "&&"))
+        self.adjustSize()
+
+    def _apply_style(self) -> None:
+        Colors.refresh()
+        sheet = f"""
+            QPushButton#projectTrayHandle {{
+                {get_font_family_css()} {font_size_css(12)}
+                color: {Colors.TEXT_PRIMARY};
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 9px;
+                padding: 3px 8px;
+            }}
+            QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{
+                background: {Colors.HOVER_BG};
+            }}
+        """
+        if getattr(self, "_last_sheet", None) != sheet:
+            self._last_sheet = sheet
+            QPushButton.setStyleSheet(self, sheet)
+        self._sync_text()
 
 
 class SessionBar(QWidget):
@@ -48,7 +117,7 @@ class SessionBar(QWidget):
     WM_SIZING 同步全部删除。
 
     保留两处让位：
-    - 右上窗口按钮压住标题行时，title_row 右留白止于按钮组左界（更多按钮不被盖住）；
+    - 右上窗口按钮压住标题行时，title_row 右留白止于按钮组左界（标题下拉不被盖住）；
     - macOS 主窗沿用原生标题栏中间槽（title_row 借出，本控件高度归零）。
     """
 
@@ -99,12 +168,15 @@ class SessionBar(QWidget):
         self._message_top_margin = message_layout.contentsMargins().top()
         host = area.parentWidget()
         layout = host.layout() if host is not None else None
-        if layout is not None and layout.indexOf(area) >= 0:
-            if layout.indexOf(self) != layout.indexOf(area) - 1:
-                layout.removeWidget(self)
-                # removeWidget 之后 area 的索引会前移，必须重新取一次。
-                layout.insertWidget(max(0, layout.indexOf(area)), self)
         top_cards = getattr(host, "_top_card_container", None)
+        if layout is not None and layout.indexOf(area) >= 0:
+            # 标题行钉在对话页最顶：TOP 卡片容器（分享对话等系统卡）排在它下方，
+            # 卡片展开时出现在标题行下面，而不是把标题行顶上去。
+            anchor = top_cards if isinstance(top_cards, QWidget) and layout.indexOf(top_cards) >= 0 else area
+            if layout.indexOf(self) != layout.indexOf(anchor) - 1:
+                layout.removeWidget(self)
+                # removeWidget 之后锚点索引可能前移，必须重新取一次。
+                layout.insertWidget(max(0, layout.indexOf(anchor)), self)
         if isinstance(top_cards, QWidget) and top_cards is not self._top_cards:
             if self._top_cards is not None:
                 self._top_cards.removeEventFilter(self)
@@ -128,12 +200,7 @@ class SessionBar(QWidget):
         top_drag = getattr(bar, "top_row_drag", None)
         if top_drag is not None and self._top_drag is not top_drag:
             self._top_drag = top_drag
-            self.title_row.installEventFilter(top_drag)
-            host_window = getattr(owner, "get_current_window", lambda: None)()
-            title_edit = getattr(host_window, "title_edit", None)
-            if title_edit is not None:
-                title_edit._label.installEventFilter(top_drag)
-                title_edit._edit.installEventFilter(top_drag)
+            top_drag.install_tree(self.title_row)
         if hasattr(owner, "set_session_backdrop"):
             # 仅作标记：会话页的 chatFrame 顶边收紧到 6px，不再给窗口按钮预留
             # 整条标题栏高度（判定见 TabManagerWindow._sync_chat_top_margin）。
@@ -147,7 +214,6 @@ class SessionBar(QWidget):
         layout = self.title_row.layout()
         if layout is None:
             return
-        top_cards = self._top_cards
         pad_right = 0
         owner = self.window()
         title_bar = getattr(owner, "titleBar", None)
@@ -155,7 +221,8 @@ class SessionBar(QWidget):
         if mac_main_header:
             workbench_visible = bool(getattr(owner, "is_workbench_visible", lambda: False)())
             pad_right = 0 if workbench_visible else 42
-        elif top_cards is None or not top_cards.isVisible() or top_cards.height() == 0:
+        else:
+            # 标题行恒在 TOP 卡片容器之上，始终与右上窗口按钮同带，恒需右侧让位。
             pad_right = self._window_controls_pad()
         pad_left = 0
         safe_right = self._mac_sidebar_button_right()
@@ -167,7 +234,7 @@ class SessionBar(QWidget):
             margins.setRight(pad_right)
             layout.setContentsMargins(margins)
             # 工作台动画每帧改对话区宽 → resizeEvent → 这重算 pad
-            # 只 updateGeometry 标脏会让「更多」按钮慢一帧重排
+            # 只 updateGeometry 标脏会让标题行慢一帧重排
             layout.activate()
             self.title_row.updateGeometry()
 
@@ -378,21 +445,16 @@ class TitleBarModule(UIModule):
 
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel
-        from qfluentwidgets import (
-            TransparentToolButton,
-        )
+        from PyQt5.QtWidgets import QFrame, QHBoxLayout
         from app.utils.utils import get_font_family_css
         from app.widgets.ui_helpers import TitleEditWidget, font_size_css
         from app.widgets.balance_display import BalanceDisplay
         from app.widgets.coding_plan_ring import CodingPlanRing
         from app.widgets.context_usage_ring import ContextUsageRing
-        from app.utils.project_meta import extract_project_initials, get_project_color
-        from app.widgets.square_avatar import _SquareAvatar
 
         # host 弱耦合回调/属性（主程序路径解析为真实方法，测试 stub 缺失则兜底）
         _current_project = getattr(host, "_current_project", "")
-        on_project_label_clicked = getattr(host, "_on_project_label_clicked", None)
+        on_project_toggle = getattr(host, "_toggle_project_selector_panel", None)
         refresh_branch_widget_style = getattr(host, "_refresh_branch_widget_style", lambda: None)
         refresh_project_branch_style = getattr(host, "_refresh_project_branch_style", lambda: None)
         is_duplicate_window = getattr(host, "_is_duplicate_window", False)
@@ -419,33 +481,30 @@ class TitleBarModule(UIModule):
         host._session_bar = SessionBar(host)
         session_bar_layout = QHBoxLayout(host._session_bar.title_row)
         session_bar_layout.setContentsMargins(0, 0, 0, 0)
+        # 显式收紧三块（项目 / 分支 / 标题）之间的间距：默认 style spacing（6~9px）
+        # 叠上 chip 自身 padding 后视觉留白过大（2026-12-12 截图反馈）。
+        session_bar_layout.setSpacing(2)
 
         # ===== 项目+分支组合控件（一体感布局） =====
-        # 极简风格：项目 avatar 与分支文字之间靠 8px 留白分组，不再画三角连接符。
+        # 项目 chip 与分支 chip 直接相邻（2px），分组感由各自的图标 + hover 底提供，
+        # 不再画三角连接符。
         host._project_branch_container = QFrame(host)
         host._project_branch_container.setObjectName("projectBranchContainer")
         pb_layout = QHBoxLayout(host._project_branch_container)
-        pb_layout.setContentsMargins(4, 0, 8, 0)  # 左侧贴近标题编辑区，间距由 spacing 提供
-        pb_layout.setSpacing(8)  # avatar ↔ 分支的连接：纯留白
+        pb_layout.setContentsMargins(0, 0, 2, 0)  # 外缘留白交给 session_bar_layout.spacing
+        pb_layout.setSpacing(2)  # avatar ↔ 分支的连接：纯留白（chip 内 padding 已自带视觉分组）
 
-        # 项目方形 icon（缩写字母，flat design squircle 风格）
-        # 26px：用户反馈 22px 偏小，调大一点（字号随 size 自适应）
-        host._project_avatar = _SquareAvatar(
-            extract_project_initials(_current_project), get_project_color(_current_project), host, size=26
-        )
-        host._project_avatar.setCursor(Qt.PointingHandCursor)
-        if on_project_label_clicked is not None:
-            host._project_avatar.mousePressEvent = on_project_label_clicked
+        # 项目胶囊（文件夹 icon + 项目名）：与空会话托盘 ProjectTray.handle
+        # 完全同款（QPushButton#projectTrayHandle：15px folder + 12px 文字 +
+        # hover HOVER_BG 圆角 9px），点击切项目。
+        host._project_avatar = _ProjectChip(_current_project, host)
         host._project_avatar.setToolTip("点击切换项目")  # tooltip 在 _update_branch() 中动态更新（含项目名/路径/分支）
+        if on_project_toggle is not None:
+            host._project_avatar.clicked.connect(on_project_toggle)
+        # 兼容旧属性契约：_project_label 与 _project_avatar 是同一枚按钮
+        # （外部只用到 setText / setStyleSheet / mapTo）
+        host._project_label = host._project_avatar
         pb_layout.addWidget(host._project_avatar)
-
-        # 项目选择标签（隐藏，仅通过 avatar icon 展示项目缩写）
-        host._project_label = QLabel(_current_project, host)
-        host._project_label.setCursor(Qt.PointingHandCursor)
-        if on_project_label_clicked is not None:
-            host._project_label.mousePressEvent = on_project_label_clicked
-        host._project_label.setToolTip("点击切换项目")
-        host._project_label.setVisible(False)
 
         # Git 分支 chip：插件 slot 装配（worktree-manager 缺失时 slot 空置，无分支标签）
         # 分支点击 = 打开工作树页，avatar 点击 = 切项目，语义各自独立。
@@ -473,6 +532,8 @@ class TitleBarModule(UIModule):
         # 将组合控件加入布局
         # 标题编辑（行内编辑模式）
         host.title_edit = TitleEditWidget("新对话", host)
+        # 显示态即会话下拉按钮：点标题文字/箭头弹会话操作菜单（原右上三点按钮退场）
+        host.title_edit.menuRequested.connect(lambda: self._show_session_menu(host))
         font_css = get_font_family_css()
         Colors.refresh()
         title_style = f"""QLabel {{
@@ -519,49 +580,57 @@ class TitleBarModule(UIModule):
         host._coding_plan_hidden = True
         host.context_usage_ring = ContextUsageRing(host)
 
-        # 标题栏右侧：当前对话操作
+        # 标题栏右侧：与窗口按钮留白（会话操作已内聚到标题下拉，不再占位）
         right_layout = QHBoxLayout()
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(2)
         right_layout.setAlignment(Qt.AlignVCenter)
-
-        host._share_btn = TransparentToolButton(get_icon("更多"), host)
-        host._share_btn.setFixedSize(28, 28)
-        host._share_btn.setToolTip("更多对话操作")
-        host._share_btn.setAccessibleName("更多对话操作")
-        host._share_btn.clicked.connect(lambda: self._show_session_menu(host))
-        right_layout.addWidget(host._share_btn)
-
-        # 差异对比按钮不再常驻标题栏：逐工具/逐卡差异在对应卡片上触发，
-        # 全量产物差异入口随工作台产物页退场（2026-11-17）。
-        right_layout.addSpacing(4)  # 与左侧项目头像留白一致
+        right_layout.addSpacing(4)
 
         session_bar_layout.addLayout(right_layout)
         layout.addWidget(host._session_bar)
 
     @staticmethod
     def _show_session_menu(host):
+        """弹会话操作菜单（锚在标题下拉按钮下方，Codex 式）。
+
+        2026-12-12 起入口是标题本身（``title_edit.menuRequested``），不再是右上
+        三点按钮；菜单项集合与旧「更多」菜单一致。外观走 RoundedMenu 圆角卡片
+        （透明底 + 10px 遮罩），项高/字号按 Codex 菜单放宽，并给出单键快捷键提示。
+        """
         manager = getattr(host, "session_manager", None)
         session = manager.get_current_session() if manager else None
         if session is None:
             return
         history = host.history_manager
         pinned = history.get_pin_state(session.session_id) if history else None
-        button = host._share_btn
-        menu = QMenu(button)
+        anchor = getattr(host, "title_edit", None) or getattr(host, "_session_bar", None)
+        menu = QMenu(anchor)
+        # 不用 RoundedMenu：它的圆角遮罩会把投影一起裁掉。这里用透明顶层窗 +
+        # QSS 圆角（四角透明）叠 QGraphicsDropShadowEffect，菜单才有浮起的阴影。
+        menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        menu.setAttribute(Qt.WA_TranslucentBackground)
+        menu.setMinimumWidth(236)
         menu.setFont(get_unified_font(10))
         Colors.refresh()
         menu.setStyleSheet(f"""
-            QMenu {{ {get_font_family_css()} {font_size_css(13)} background: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY};
-                    border: 1px solid {Colors.BORDER}; border-radius: 8px; padding: 5px; }}
-            QMenu::item {{ padding: 7px 24px 7px 30px; border-radius: 4px; }}
-            QMenu::item:selected {{ background: {Colors.HOVER_BG}; }}
+            QMenu {{
+                {get_font_family_css()} {font_size_css(14)}
+                background: {Colors.CARD_BG_SOLID};
+                color: {Colors.TEXT_PRIMARY};
+                border: 1px solid {Colors.DIVIDER_COLOR};
+                border-radius: 10px;
+                padding: 6px;
+            }}
+            QMenu::item {{ padding: 9px 20px 9px 36px; border-radius: 7px; }}
+            QMenu::icon {{ left: 12px; width: 16px; height: 16px; }}
+            QMenu::item:selected {{ background: {Colors.HOVER_BG_STRONG}; }}
             QMenu::item:disabled {{ color: {Colors.TEXT_MUTED}; }}
-            QMenu::separator {{ height: 1px; background: {Colors.BORDER}; margin: 4px 6px; }}
+            QMenu::separator {{ height: 1px; background: {Colors.DIVIDER_COLOR}; margin: 6px 10px; }}
         """)
-        rename = menu.addAction(AppIcon.EDIT.icon(), "重命名会话")
+        rename = menu.addAction(AppIcon.EDIT.icon(color=QColor(Colors.TEXT_PRIMARY)), "重命名会话")
         pin = menu.addAction(get_icon("取消置顶" if pinned else "置顶"), "取消置顶" if pinned else "置顶聊天")
-        share = menu.addAction(AppIcon.SHARE.icon(), "分享对话")
+        share = menu.addAction(AppIcon.SHARE.icon(color=QColor(Colors.TEXT_PRIMARY)), "分享对话")
         branch = menu.addAction(get_icon("分支"), "创建聊天分支")
         menu.addSeparator()
         archive = menu.addAction(get_icon("归档"), "归档")
@@ -572,8 +641,9 @@ class TitleBarModule(UIModule):
         can_remove = pinned is not None and not host._is_streaming
         archive.setEnabled(can_remove)
         delete.setEnabled(can_remove)
-        pos = QPoint(button.width() - menu.sizeHint().width(), button.height() + 4)
-        selected = menu.exec_(button.mapToGlobal(pos))
+        # 左缘对齐标题、下缘贴标题行：菜单像从标题“拉开”出来的，而不是飘在行尾
+        pos = anchor.mapToGlobal(QPoint(0, anchor.height() + 2))
+        selected = menu.exec_(pos)
         menu.deleteLater()
         if selected is None or manager.get_current_session() is not session or host.session_manager is not manager:
             return

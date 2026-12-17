@@ -75,6 +75,38 @@ from app.widgets.simple_hover_tooltip import (
 
 logger = logging.getLogger(__name__)
 
+# ── IME 事件追踪探针（排查「拼音组字被打断、字母直落成英文」）──────────
+# 默认关闭，仅 DRIFOX_IME_TRACE=1 时写 <app_data>/logs/ime_trace.log。
+# 记录：inputMethodEvent 的 preedit/commit、焦点在谁身上、组字期间是否改高度、
+# 哪些同步逻辑没被 _ime_composing 挡住。用来证明打断点到底在 IME 层还是业务层。
+_IME_TRACE_ENABLED = os.environ.get("DRIFOX_IME_TRACE", "0") not in ("", "0", "false", "False")
+_ime_trace_path: Optional[str] = None
+
+
+def _ime_trace(tag: str, detail: str = "") -> None:
+    """追加一行输入法追踪日志（开关关闭时立即返回，无副作用）"""
+    global _ime_trace_path
+    if not _IME_TRACE_ENABLED:
+        return
+    try:
+        if _ime_trace_path is None:
+            log_dir = get_app_data_dir() / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            _ime_trace_path = str(log_dir / "ime_trace.log")
+        stamp = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+        with open(_ime_trace_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {tag} {detail}\n")
+    except Exception:
+        pass
+
+
+def _widget_desc(widget) -> str:
+    """焦点追踪用：类名 + objectName，区分同名类"""
+    if widget is None:
+        return "None"
+    return f"{type(widget).__name__}({widget.objectName() or '-'})"
+
+
 # 正文中的附件引用占位符：[[basename]]
 # 这是附件的 **文本表示**，服务于所有纯文本通道（toPlainText、输入历史、
 # 发送文本构建、反向同步扫描）。屏幕上的呈现由下面的 inline object 胶囊负责，
@@ -229,6 +261,13 @@ class SendableTextEdit(TextEdit):
         # 卡片引用前置：_on_slash_trigger_check → _get_card() 会读 _command_card_ref
         self._command_card_ref = None
         self._file_mention_card_ref = None
+        self.mention_workdir = None
+
+        if _IME_TRACE_ENABLED:
+            # 焦点抖动是「输入法被反复重置成英文」的头号来源：全应用监听一次
+            app = QApplication.instance()
+            if app is not None:
+                app.focusChanged.connect(self._trace_focus_changed)
 
         self._setup_glow_effect()
         self._apply_input_style()
@@ -257,14 +296,14 @@ class SendableTextEdit(TextEdit):
         except (AttributeError, RuntimeError):
             pass
         install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)
-        # placeholder 仅用 tips 轮播，不用通用提示语
+        self._team_recipient = ""
         self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
         self.setAcceptRichText(False)
         self.setLineWrapMode(TextEdit.WidgetWidth)
         self.setAcceptDrops(True)
-        self.setMinimumHeight(42)
+        self.setMinimumHeight(44)
         self.setMaximumHeight(300)
-        self.setFixedHeight(42)
+        self.setFixedHeight(44)
 
         self._agent_combo = ComboBox(self)
         self._agent_combo.setFixedSize(75, 28)
@@ -390,9 +429,22 @@ class SendableTextEdit(TextEdit):
         # 用范围加一页还原内容高度，可排除短文本的虚假溢出，也不用触发文档全量排版。
         return overflow > 0 and overflow + bar.pageStep() > self.viewport().height()
 
+    def set_team_recipient(self, name: str) -> None:
+        """成员输入框固定显示收件人，离队时恢复随机提示。"""
+        if name == self._team_recipient:
+            return
+        self._team_recipient = name
+        if name:
+            self._placeholder_tip_timer.stop()
+            self.setPlaceholderText(f"发给 {name} 的消息…")
+        else:
+            self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
+            if self.isVisible():
+                self._placeholder_tip_timer.start()
+
     def _rotate_placeholder_tip(self):
         """定时随机切换 placeholder tips (QTimer 15s 触发 random.choice)"""
-        if not self.toPlainText():
+        if not self._team_recipient and not self.toPlainText():
             self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
 
     def set_command_card(self, card):
@@ -837,6 +889,13 @@ class SendableTextEdit(TextEdit):
         self._at_trigger_pos = -1
         self.setFocus(Qt.OtherFocusReason)
 
+    def _mention_root_dir(self) -> str:
+        """未打开过补全卡时，粘贴 @路径和展开已有胶囊也能使用当前工作目录。"""
+        root = getattr(self._get_file_mention_card(), "root_dir", "")
+        if not root and self.mention_workdir:
+            root = self.mention_workdir()
+        return root or ""
+
     def _collapse_file_mention_token(self, at_pos: int, cursor_pos: int, raw: str) -> bool:
         """「@相对路径 + 空白」空格确认 → 折叠为一枚文件胶囊
 
@@ -852,8 +911,7 @@ class SendableTextEdit(TextEdit):
         """
         if self._collapsing_mention or at_pos < 0:
             return False
-        file_card = self._get_file_mention_card()
-        root_dir = getattr(file_card, "root_dir", "") if file_card is not None else ""
+        root_dir = self._mention_root_dir()
         if not root_dir:
             return False
         token = raw.rstrip(" \t\u3000")
@@ -1136,8 +1194,7 @@ class SendableTextEdit(TextEdit):
         path = self._file_mention_at(check_pos)
         if not path:
             return False
-        file_card = self._get_file_mention_card()
-        root_dir = getattr(file_card, "root_dir", "") if file_card is not None else ""
+        root_dir = self._mention_root_dir()
         rel = ""
         if root_dir:
             try:
@@ -2011,6 +2068,7 @@ class SendableTextEdit(TextEdit):
 
     def _on_detail_sync_timeout(self):
         """detail 参数同步防抖超时：执行真正的同步"""
+        _ime_trace("DETAIL_SYNC", f"composing={self._ime_composing}")
         # 防抖窗口内若进入 IME 组合（如拼音刚敲下），跳过本次同步，
         # 等提交后的 textChanged 再触发一轮防抖。
         if self._ime_composing:
@@ -2034,6 +2092,12 @@ class SendableTextEdit(TextEdit):
             return
         if getattr(self, "_adjusting_height", False):
             return  # 防重入：级联 resize 不要再进入
+        # IME 组字期间不动几何：拼音 preedit 变长/换行会改高，每敲一键就
+        # setFixedHeight+resize 会让部分 Windows 输入法重置组字上下文
+        # （候选框消失，字母直接落成英文）。提交后的 textChanged 会再跑一次
+        # 本方法，高度自然补齐。
+        if self._ime_composing:
+            return
 
         # 窗口拖拽过程中跳过高度调整，防止布局重算干扰窗口管理
         try:
@@ -2061,10 +2125,17 @@ class SendableTextEdit(TextEdit):
         ):
             content_height = 300
         else:
-            content_height = int(doc.size().height()) + 14
+            # 空文档 / 布局尚未按最终字体刷新时 doc.size() 偏小（构造函数里的
+            # 0ms 初始化时就是如此），只按它算会把高度钉在一行都放不下的值，
+            # placeholder 下半截被视口裁掉，点击后光标滚动才"恢复"。
+            # 用字体度量给一行完整文字兜底：行高 + 文档上下边距 + padding/余量 14。
+            doc_margin = int(doc.documentMargin())
+            one_line = self.fontMetrics().lineSpacing() + 2 * doc_margin + 14
+            content_height = max(int(doc.size().height()) + 14, one_line)
         new_height = max(44, min(300, content_height))
 
         if self.height() != new_height:
+            _ime_trace("HEIGHT", f"{self.height()}->{new_height} composing={self._ime_composing}")
             self._adjusting_height = True
             try:
                 self.setFixedHeight(new_height)
@@ -2149,7 +2220,8 @@ class SendableTextEdit(TextEdit):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._placeholder_tip_timer.start()
+        if not self._team_recipient:
+            self._placeholder_tip_timer.start()
         # 首次显示时同步定位发送按钮——showEvent 在 paintEvent 之前
         # 同步执行，且此时 width()/height() 已由父布局确定。
         # 否则：__init__ 阶段 width/height 都是 0，send_btn 落在 (0, 0)
@@ -2344,7 +2416,14 @@ class SendableTextEdit(TextEdit):
         同时追踪 IME 组合状态（preedit），组合进行中时跳过 @ 检测，
         避免每次按键触发卡片刷新打断输入法。
         """
-        # 追踪 IME 组合状态
+        _ime_trace(
+            "IME",
+            f"preedit={event.preeditString()!r} commit={event.commitString()!r} "
+            f"pos={self.textCursor().position()} focus={_widget_desc(QApplication.focusWidget())}",
+        )
+        # 追踪 IME 组合状态。判据保持「preedit 非空即组字中」：不用「空事件
+        # 保持旧状态」的写法，因为输入法取消组字（Esc）发的同样是一枚全空
+        # 事件，那样会让 _ime_composing 永久卡在 True，高度从此不再更新。
         if event.preeditString():
             self._ime_composing = True
         else:
@@ -2701,6 +2780,7 @@ class SendableTextEdit(TextEdit):
     def focusInEvent(self, event):
         try:
             super().focusInEvent(event)
+            _ime_trace("FOCUS_IN", _widget_desc(self))
             self._animate_glow(25, 180, 250)
             self._ime_composing = False  # 重新获得焦点时重置 IME 组合状态
             QTimer.singleShot(0, self._ensure_cursor_visible)
@@ -2710,6 +2790,7 @@ class SendableTextEdit(TextEdit):
     def focusOutEvent(self, event):
         try:
             super().focusOutEvent(event)
+            _ime_trace("FOCUS_OUT", f"next={_widget_desc(QApplication.focusWidget())}")
             self._animate_glow(0, 0, 200)
             # 延迟检查失焦后的焦点去向：点击 CommandCard 项时焦点可能短暂转移，
             # 这里用 0ms 延迟等焦点稳定后再判断焦点是否在命令卡片子树中。
@@ -2747,6 +2828,10 @@ class SendableTextEdit(TextEdit):
                     p = p.parent()
             file_card.dismiss()
             self.atDismissed.emit()
+
+    def _trace_focus_changed(self, old, new):
+        """全应用焦点变化：谁在打字时把焦点从输入框抢走"""
+        _ime_trace("FOCUS", f"{_widget_desc(old)} -> {_widget_desc(new)}")
 
     def _ensure_cursor_visible(self):
         cursor = self.textCursor()
@@ -3184,8 +3269,9 @@ class AttachmentChip(QFrame):
         (".csv", ".tsv"): AppIcon.DOCUMENT,
     }
 
-    def __init__(self, filepath: str, parent=None):
+    def __init__(self, filepath: str, parent=None, *, readonly_name: str | None = None):
         super().__init__(parent)
+        self._readonly_name = readonly_name
         self.filepath = filepath
         self._missing = not os.path.exists(filepath)
         self._press_pos = None
@@ -3196,7 +3282,7 @@ class AttachmentChip(QFrame):
         return os.path.splitext(path)[1].lower() in cls._IMAGE_PREVIEW_EXTS
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self.supports_image_preview(self.filepath):
+        if event.button() == Qt.LeftButton and self._readonly_name is None and self.supports_image_preview(self.filepath):
             self._press_pos = event.pos()
             event.accept()
             return
@@ -3216,7 +3302,7 @@ class AttachmentChip(QFrame):
 
     def mouseDoubleClickEvent(self, event):
         # 单击已在 mouseReleaseEvent 里打开预览；双击的第二次按下不再重复触发。
-        if event.button() == Qt.LeftButton and self.supports_image_preview(self.filepath):
+        if event.button() == Qt.LeftButton and self._readonly_name is None and self.supports_image_preview(self.filepath):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -3248,6 +3334,13 @@ class AttachmentChip(QFrame):
         return ""
 
     def _setup_ui(self):
+        from html import escape
+
+        from app.utils.input_context import context_file, read_context
+        from app.widgets.elided_label import _ElidedLabel
+
+        context = context_file(self.filepath)
+        self._is_context = context is not None
         Colors.refresh()
         layout = QHBoxLayout(self)
         layout.setContentsMargins(5, 0, 3, 0)
@@ -3255,7 +3348,7 @@ class AttachmentChip(QFrame):
 
         # 图片附件用内容缩略图，其余（含读取失败）回退文件类型图标
         thumb = None
-        if not self._missing and self.supports_image_preview(self.filepath):
+        if not self._missing and self._readonly_name is None and self.supports_image_preview(self.filepath):
             thumb = _chip_image_thumbnail(self.filepath, self._THUMB_SIZE, self._THUMB_RADIUS)
         if thumb is not None:
             self._icon_widget = QLabel(self)
@@ -3265,38 +3358,66 @@ class AttachmentChip(QFrame):
             self.setCursor(Qt.PointingHandCursor)
         else:
             self._icon_widget = IconWidget(self)
-            self._icon_widget.setIcon(self._get_file_icon(self.filepath))
+            self._icon_widget.setIcon(AppIcon.LINK if context else self._get_file_icon(self.filepath))
             self._icon_widget.setFixedSize(14, 14)
         layout.addWidget(self._icon_widget, 0, Qt.AlignVCenter)
 
-        # 文件名：中间省略（原实现是硬编码截断 22 字符，长名一律 "xxx..."）
+        # 按最终字体和可用宽度省略。引用保留元素序号，普通附件保留扩展名。
         name = os.path.basename(self.filepath.rstrip(os.sep)) or self.filepath
-        self._label = QLabel(self)
+        self._label = _ElidedLabel(parent=self, elide_mode=Qt.ElideRight if context else Qt.ElideMiddle)
+        self._label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self._label.setMaximumWidth(self._MAX_NAME_WIDTH)
+        self._label.setTextFormat(Qt.PlainText)
+        if self._readonly_name is not None:
+            name = self._readonly_name
+        if context:
+            name = context.stem
         self._apply_name_color()
-        fm = QFontMetrics(self._label.font())
-        self._label.setText(fm.elidedText(name, Qt.ElideMiddle, self._MAX_NAME_WIDTH))
+        self._label.setText(name)
+        self._label.setToolTip("")  # 使用胶囊自身的完整路径或引用预览
         layout.addWidget(self._label)
 
-        # 删除按钮：16x16 命中区，图标 9x9 保持视觉轻盈
-        # （原实现是 10x10 按钮，图标几乎看不见且难点中）
-        self._close_btn = TransparentToolButton(AppIcon.CLOSE, self)
-        self._close_btn.setFixedSize(16, 16)
-        self._close_btn.setIconSize(QSize(9, 9))
-        self._close_btn.clicked.connect(lambda: self.removed.emit(self.filepath))
-        layout.addWidget(self._close_btn)
+        if self._readonly_name is None:
+            # 删除按钮：16x16 命中区，图标 9x9 保持视觉轻盈
+            # （原实现是 10x10 按钮，图标几乎看不见且难点中）
+            self._close_btn = TransparentToolButton(AppIcon.CLOSE, self)
+            self._close_btn.setFixedSize(16, 16)
+            self._close_btn.setIconSize(QSize(11, 11))
+            self._close_btn.setToolTip("移除")
+            self._close_btn.setCursor(Qt.PointingHandCursor)
+            self._close_btn.clicked.connect(lambda: self.removed.emit(self.filepath))
+            layout.addWidget(self._close_btn)
 
-        # 整体样式：QFrame 的 border-radius 渲染更可靠，:hover 伪态支持更好
+            # 整体样式：QFrame 的 border-radius 渲染更可靠，:hover 伪态支持更好
         self.setFixedHeight(self._CHIP_HEIGHT)
         self.setMaximumWidth(self._MAX_CHIP_WIDTH)
         self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self._apply_style()
 
         # tooltip 与 hover 预览：图像附件悬停时在气泡内出大图，读取失败自动回退纯文本
+        if context and not self._missing:
+            # 页面文字按纯文本展示，避免 Qt 将其中的 HTML 当作富文本渲染。
+            preview = (read_context(self.filepath) or "")[:420]
+            self.setToolTip("<b>" + escape(name) + "</b><br>" + escape(preview).replace("\n", "<br>"))
+            self.setAccessibleName(name)
+            if self._readonly_name is None:
+                self._close_btn.setAccessibleName("移除 " + name)
+            return
+        if self._readonly_name is not None:
+            self.setToolTip(self.filepath)
+            self.setAccessibleName(self.filepath)
+            self.setFocusPolicy(Qt.TabFocus)
+            return
         self._update_tooltip()
         if self.supports_image_preview(self.filepath):
             self._label.setAttribute(Qt.WA_TransparentForMouseEvents)
             self._icon_widget.setAttribute(Qt.WA_TransparentForMouseEvents)
             self._install_hover_preview()
+
+    def set_width_limit(self, width: int):
+        limit = min(self._MAX_CHIP_WIDTH, width)
+        if self.maximumWidth() != limit:
+            self.setMaximumWidth(limit)
 
     def _apply_name_color(self):
         color = Colors.REALTIME_ERROR if self._missing else Colors.INPUT_TEXT
@@ -3363,6 +3484,10 @@ class AttachmentChip(QFrame):
         else:
             border = Colors.BORDER
             border_hover = Colors.INPUT_FOCUS_BORDER
+        if self._is_context:
+            self._icon_widget.setIcon(AppIcon.LINK.icon(color=qcolor_from_token(Colors.INPUT_TEXT)))
+        if self._readonly_name is None:
+            self._close_btn.setIcon(AppIcon.CLOSE.icon(color=qcolor_from_token(Colors.INPUT_TEXT)))
         radius = self._CHIP_HEIGHT // 2
         self.setStyleSheet(
             f"""
@@ -3380,6 +3505,8 @@ class AttachmentChip(QFrame):
 
     def refresh_theme(self):
         """主题切换后刷新配色（由 main_widget 统一调用）"""
+        if self._readonly_name is not None:
+            self._apply_name_color()
         self._apply_style()
 
 
@@ -3619,11 +3746,9 @@ class CommandMentionObject(QObject, QTextObjectInterface):
 
 
 class AttachmentOverflowChip(QLabel):
-    """附件数量溢出提示：附件过多时显示「+N」，不可删除
+    """分页显示附件，用户可以逐页移除任意一项。"""
 
-    附件栏没有滚动条，靠限制渲染数量控制高度。超出上限的附件仍然参与发送，
-    只是不再单独渲染 chip。
-    """
+    activated = pyqtSignal()
 
     _CHIP_HEIGHT = AttachmentChip._CHIP_HEIGHT
 
@@ -3637,9 +3762,26 @@ class AttachmentOverflowChip(QLabel):
             f" background: transparent; border: 1px dashed {Colors.BORDER};"
             f" border-radius: {self._CHIP_HEIGHT // 2}px; padding: 0 8px;"
         )
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.set_counts(count, total)
 
-    def set_counts(self, count: int, total: int):
-        """就地更新溢出数量（增量重建路径复用同一个 chip，避免整行闪烁）"""
-        self.setText(f"+{count}")
-        self.setToolTip(f"还有 {count} 个附件未显示（共 {total} 个）\n全部附件都会随消息一起发送")
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            event.accept()
+            self.activated.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            event.accept()
+            self.activated.emit()
+            return
+        super().keyPressEvent(event)
+
+    def set_counts(self, count: int, total: int, page: int = 0, pages: int = 1):
+        self.setText(f"+{count}  ›" if page == 0 else f"{page + 1}/{pages}  ›")
+        label = f"共 {total} 个附件，当前第 {page + 1} 页，点击查看下一页"
+        self.setToolTip(label)
+        self.setAccessibleName(label)

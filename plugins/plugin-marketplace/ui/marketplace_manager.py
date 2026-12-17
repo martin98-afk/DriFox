@@ -113,7 +113,6 @@ _MARKETPLACE_ALLOWED_GIT_HOSTS = {
     "github.com",
     "raw.githubusercontent.com",
     "gitlab.com",
-    "gitee.com",
     "bitbucket.org",
     "gitcode.com",
 }

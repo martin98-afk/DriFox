@@ -7,10 +7,13 @@ ContextView 是「给模型看的那一份上下文」的临时视图。tier 只
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.infra.token_estimator import count_messages_tokens, per_message_tokens
+from app.plugins.contracts.context_policy import SummaryRequest, user_text
 
 def _msg_fingerprint(msg: Any) -> Tuple:
     """单条消息的轻量内容指纹：仅覆盖 token 计算消费的字段。
@@ -52,6 +55,7 @@ def _msg_fingerprint(msg: Any) -> Tuple:
     return (
         msg.get("role", ""),
         c_sig,
+        user_text(msg, "") if msg.get("params") else None,
         msg.get("reasoning_content"),
         tc_sig,
         msg.get("tool_call_id"),
@@ -85,6 +89,16 @@ class ContextView:
     compaction_cache: Dict[str, Any] = field(default_factory=dict)
     failure_counts: Dict[str, int] = field(default_factory=dict)
     session_id: str = ""
+    # 入库模拟可将持久化产物写入隔离目录，不触碰应用数据。
+    artifact_root: Path | None = field(default=None, kw_only=True)
+    # 仅设置页试跑记录输出。各层只读输入，保留已替换的列表即可。
+    step_outputs: dict[str, list[dict[str, Any]]] | None = field(default=None, kw_only=True, repr=False)
+    history_pending: bool = field(default=False, kw_only=True)
+    history_before_compaction: list[dict[str, Any]] | None = field(default=None, kw_only=True, repr=False)
+    summary_request: SummaryRequest | None = None
+    summary_text: str = ""
+    # 服务端上一次计量值加上尚未计量的消息，扣除系统和工具定义后的历史口径。
+    reported_tokens: int | None = None
 
     # used_tokens 惰性估算 + per-message 增量数组：与 messages 平行的指纹/单条
     # token 数组，replace_messages 按「共同前缀+后缀」对齐，仅重算被改条目，
@@ -173,6 +187,8 @@ class ContextView:
 
     def record(self, stat: TierStat) -> None:
         self.stats.append(stat)
+        if self.step_outputs is not None:
+            self.step_outputs[stat.tier_id] = copy.deepcopy(self.messages)
 
     def note_failure(self, tier_id: str) -> int:
         """连续无收益计数 +1，返回当前值"""

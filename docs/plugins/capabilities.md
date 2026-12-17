@@ -61,7 +61,7 @@
 
 ### 扁平名兼容
 
-历史 manifest 可能写 `["lsp", "mcp", "gitee", "subagent", "window_state"]`，这些会被映射到命名空间 ID（`lsp.query` / `mcp.call` / `net.upload` / `subagent.run` / `state.kv`）。
+历史 manifest 可能写 `["lsp", "mcp", "subagent", "window_state"]`，这些会被映射到命名空间 ID（`lsp.query` / `mcp.call` / `net.upload` / `subagent.run` / `state.kv`）。
 
 ---
 
@@ -166,6 +166,8 @@ cfg = caps.legacy("get_provider_config", "model.config")(
   别处；需要完整配置走 `model.config`。
 - **`supports_vision` 走「声明\_支持图像」优先**。第三方网关的额度与能力跟官方
   API 各自成立，用户在模型参数卡的显式声明不被 models.dev 推断值反向覆盖。
+- **模型参数按服务商名和模型名保存**。上下文长度和最大输出分别控制上下文窗口和单次生成上限。
+  参数页显示当前预算采用的上下文长度。模型已有上下文长度声明时，编辑该值会同步更新声明。
 - **未知服务商返回空列表**，不静默串到别的服务商。
 - **tool surface 也可用**：`provider.list` / `model.enumerate` 在 ui 与 tool
   双 surface 注册，工具里挑模型（如图片转发给视觉模型）不需要改 manifest surface。
@@ -245,6 +247,8 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `project.write` | **high** | 切换 / 新建 / 提交 / 归档 / 导入导出 / 打开文件夹 / 拖拽建项目（含团队广播与 Tab 图标联动） |
 | `project.workdir` | medium | **写库式**切换项目工作目录（关键文档登记 + 工作目录持久化 + 根目录标记恢复） |
 
+历史会话菜单调用 `project.write["open_folder"](project)` 时，宿主按所选项目名查找已保存的根目录，缺失时再查窗口缓存。显式传入第二个参数 `root_dir` 时优先使用该路径。目录未设置、已失效或系统无法打开时，界面会显示提示。
+
 > `project.write.switch` 内含「切项目 + 同步工作目录 + 新建会话 + 团队广播 + 收起面板」，插件不需要知道其中任何一步。要单独新建会话（不切项目）用 `session.manage.new()`。
 
 > `workdir.write` 与 `project.workdir` 不是一回事：前者只改会话内状态（实例缓存 +
@@ -289,7 +293,6 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `mcp.call` | **high** | MCP 工具调用 |
 | `mcp.register` | medium | 注册进程内 MCP server 工具处理器（见下） |
 | `lsp.query` | medium | LSP 查询 |
-| `net.upload` | **high** | Gitee 上传（数据外发） |
 | `net.http` | **high** | 通用 HTTP(S) 请求（数据外发）。宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体上限 10MB |
 | `task.background` | medium | 在宿主线程池跑插件后台任务，返回 handle（`cancelled()` / `progress()`），`on_done`/`on_error` 词回主线程 |
 
@@ -313,6 +316,7 @@ register_mcp("browser", mcp_handle, tools=MCP_TOOLS)
 | `ui.artifacts.show` | medium | 向消息卡片成果栏推送成果条目（image/video/html/text/file 五类分控件；`show(items, target="latest", call_id="")`，返回投递条目数；多次调用按 `path` 累积不覆盖；`ToolResult.artifacts` 字段是工具插件的免声明通道，随消息落库可在重开会话后恢复） |
 | `ui.exclusive` | medium | 独占 UI 模式 |
 | `ui.widgets.edge_navigator` | low | 在插件自己的 QWidget 视口左侧创建带预览、滚轮导航和书签的历史刻度 |
+| `ui.diff.review` | medium | UI 线程 `prepare = pool["ui.diff.review"]()` 绑定窗口、会话和主题；后台 `present = prepare(diff_text, title=标题, project_root=仓库根, details=可选纯文本)`；UI 线程 `present()` 显示，原会话失效返回 False。每插件、会话、项目复用一个工作台页，无独立弹窗。 |
 | `ui.dialog` | low | 文件 / 目录选择、确认框、单行输入（跟随主题） |
 | `ui.events` | low | 订阅 / 发布 UI 事件总线（主题切换 / 欢迎页刷新 / 全局对话报错 `conversation_error` 等） |
 

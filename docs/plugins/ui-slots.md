@@ -327,6 +327,7 @@ registry.get_region_entry(region_id, entry_id) -> Optional[SlotEntry]
 ```
 sidebar              LIST_ITEM      左侧边栏插件项
 toolbar:input        TOOLBAR_BUTTON 输入区工具栏按钮
+toolbar:composer_tray TOOLBAR_BUTTON 输入框上沿的插件入口
 menu:message_card    MENU           消息卡片右键菜单
 menu:tab             MENU           Tab 标签右键菜单
 menu:input_area      MENU           输入框右键菜单
@@ -345,6 +346,49 @@ settings:update      PANEL          设置面板更新分区插件卡
 | `TOOLBAR_BUTTON` | `InputButtonInfo` | 输入区工具栏按钮 |
 | `MENU` | `ContextMenuActionInfo` | 右键菜单项 |
 | `PANEL` | `SettingsCardInfo` | 设置面板卡片 |
+
+### 输入框共享抽屉
+
+多个会话复用一套控件时，注册到 `drawer:composer`。系统团队插件在 `plugins/system-team/ui/__init__.py` 注册控制器工厂。宿主按优先级从高到低调用工厂返回的控制器，每个主窗口为每条注册保留一个实例。
+
+- `resolve(current)` 根据当前窗口返回抽屉，返回 `None` 表示让下一个插件处理。抽屉提供顶栏控件、`alert`、`strip`、`set_context(width, available, queue_open)` 和 `refresh_style()`。队列展开时隐藏详情区域。
+- `tracks(window)` 判断成员状态变化是否需要刷新，`release()` 清理闲置资源，`dispose()` 在注册被替换或卸载时销毁控件。跨会话复用的子控件应自行维护主题样式。
+- 团队工作区页面通过 `metadata={"team_only": True, "team_drawer": "看板"}` 提供入口。抽屉打开首个匹配的页面，宿主按当前成员校验团队归属。可选的 `set_return_action(callback)` 接收返回发起会话的动作，收到 `None` 时隐藏入口并清除引用。
+
+### 输入托盘插件
+
+在 `ui/__init__.py` 中把控件工厂注册到 `toolbar:composer_tray`。宿主为每个符合条件的会话调用工厂，传入当前聊天窗口。下面的按钮把一段提示插入该成员的草稿。
+
+```python
+from PyQt5.QtWidgets import QPushButton
+
+
+def make_review_button(host):
+    button = QPushButton("请求审查")
+    button.clicked.connect(lambda: host.input_area.insertPlainText("请审查当前改动。"))
+    return button
+
+
+def register_ui(registry):
+    registry.register_slot_entry(
+        region_id="toolbar:composer_tray",
+        entry_id="review-prompt",
+        plugin_name="my-review",
+        priority=20,
+        payload=make_review_button,
+        metadata={"scope": "all"},
+    )
+```
+
+| `metadata.scope` | 显示位置 |
+|---|---|
+| `welcome`（默认） | 空会话的项目选择栏 |
+| `chat` | 已进入对话的输入区 |
+| `all` | 欢迎页和对话页 |
+
+项目、成员、排队、提醒和撤销优先占用空间。插件按 `priority` 从高到低排列，同优先级按注册顺序排列。缩窄窗口时「更多」沿用原控件，因此复选框和按钮的状态会保留。工厂每次返回新的 `QWidget`，避免跨成员移动同一个实例。切换显示范围时控件可能被释放，需跨会话保存的值应写入插件配置或会话数据。
+
+项目或主题重新加载时，宿主会调用控件可选的 `on_tray_refresh()` 方法。注册、热替换或卸载插件会自动更新入口。原有插件省略 `metadata` 时仍只显示在欢迎页。
 
 ### 同 entry_id 高 priority 覆盖
 

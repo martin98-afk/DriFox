@@ -1,0 +1,38 @@
+{
+    "name": "system-browser",
+    "display_name": {
+        "zh": "内置浏览器"
+    },
+    "description": "全页 Web 浏览器，支持多标签、元素选择、对话草稿、AI 自动化和手动接管。",
+    "icon": {
+        "light": "icon.svg",
+        "dark": "icon_dark.svg"
+    },
+    "version": "1.12.0",
+    "author": {
+        "name": "DriFox Contributors"
+    },
+    "license": "GPL-3.0-or-later",
+    "type": "user",
+    "api_version": 2,
+    "min_host_version": "0.7.9",
+    "capabilities": [
+        "tool.read",
+        "ui.notify",
+        "ui.card.show",
+        "input.read",
+        "input.write",
+        "storage.data_dir",
+        "mcp.register"
+    ],
+    "keywords": [
+        "browser",
+        "web",
+        "automation"
+    ],
+    "components": {
+        "commands": false,
+        "ui": true,
+        "mcp": true
+    }
+}

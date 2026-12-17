@@ -1350,14 +1350,59 @@ class HistoryManager:
 
     def move_to_project(self, index: int, project: str) -> bool:
         """将会话移动到指定项目"""
+        self._ensure_history_loaded()
         with self._history_lock:
             if not (0 <= index < len(self._history_sessions)):
                 return False
             session = self._history_sessions[index]
-            session["project"] = project
+            session_id = session.get("session_id")
+            if not session_id:
+                return False
+
         if self._use_sqlite and self._session_store:
-            self._session_store.update_session_project(session.get("session_id"), project)
-        self._persist_session(session)
+            # A queued or in-flight full snapshot can contain the previous project
+            # value. Drain it before the narrow project-column update so it cannot
+            # overwrite the move after the UI reports success.
+            self.flush()
+            if not self._wait_inflight_saves():
+                return False
+            if not self._session_store.update_session_project(session_id, project):
+                return False
+
+        with self._history_lock:
+            # Re-resolve by stable ID because flush or another history update can
+            # reorder the in-memory list while the database write is in progress.
+            target = next(
+                (item for item in self._history_sessions if item.get("session_id") == session_id),
+                None,
+            )
+            if target is not None:
+                target["project"] = project
+        self._mark_cache_dirty()
+        return True
+
+    def rename_project(self, old_name: str, new_name: str) -> bool:
+        """重命名项目并同步更新所有会话记录。"""
+        old_name = str(old_name or "").strip()
+        new_name = str(new_name or "").strip()
+        if not old_name or not new_name or old_name == new_name:
+            return False
+        self._ensure_history_loaded()
+
+        if self._use_sqlite and self._session_store:
+            self.flush()
+            if not self._wait_inflight_saves():
+                return False
+            rename = getattr(self._session_store, "rename_project", None)
+            if not callable(rename) or not rename(old_name, new_name):
+                return False
+
+        with self._history_lock:
+            for session in self._history_sessions:
+                if session.get("project", "默认项目") == old_name:
+                    session["project"] = new_name
+        if self._use_sqlite:
+            self._refresh_db_signature()
         self._mark_cache_dirty()
         return True
 

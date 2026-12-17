@@ -119,14 +119,25 @@ def _active_file(tmp_path: Path, key: str) -> Path:
     return tmp_path / "plugin_data" / "system-handoff" / "active" / f"{key}.json"
 
 
+def _ignore_saved_threshold(monkeypatch):
+    from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+    monkeypatch.setattr(
+        PluginConfigStore,
+        "get",
+        lambda self, plugin_name, key, default=None: None,
+    )
+
+
 def test_trigger_skips_when_active(monkeypatch, tmp_path):
     """同一会话已有新鲜标记 → 不重复触发（标记按会话键落文件，不再用窗口级 kv）"""
     mod = _load_hook("auto_compact_trigger.py")
+    _ignore_saved_threshold(monkeypatch)
     sent = []
     sdk, caps = _caps_with_data_dir(tmp_path, sent)
     monkeypatch.setattr(sdk, "caps_for", caps)
 
-    ctx = {"token_count": 90, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
+    ctx = {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
     assert mod.hook("PostToolUse", ctx) != ""      # 第一次触发并写标记
     assert mod.hook("PostToolUse", ctx) == ""      # 第二次被标记拦住
     assert len(sent) == 1
@@ -136,24 +147,26 @@ def test_trigger_skips_when_active(monkeypatch, tmp_path):
 def test_trigger_marker_is_per_session(monkeypatch, tmp_path):
     """标记按会话隔离：A 会话触发不抑制 B 会话"""
     mod = _load_hook("auto_compact_trigger.py")
+    _ignore_saved_threshold(monkeypatch)
     sent = []
     sdk, caps = _caps_with_data_dir(tmp_path, sent)
     monkeypatch.setattr(sdk, "caps_for", caps)
 
-    assert mod.hook("PostToolUse", {"token_count": 90, "token_limit": 100, "session_id": "s1", "window_id": "w1"}) != ""
-    assert mod.hook("PostToolUse", {"token_count": 90, "token_limit": 100, "session_id": "s2", "window_id": "w2"}) != ""
+    assert mod.hook("PostToolUse", {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}) != ""
+    assert mod.hook("PostToolUse", {"token_count": 95, "token_limit": 100, "session_id": "s2", "window_id": "w2"}) != ""
     assert len(sent) == 2
 
 
 def test_trigger_enqueues_when_over_threshold(monkeypatch, tmp_path):
     mod = _load_hook("auto_compact_trigger.py")
+    _ignore_saved_threshold(monkeypatch)
     sent = []
     sdk, caps = _caps_with_data_dir(tmp_path, sent)
     monkeypatch.setattr(sdk, "caps_for", caps)
 
     out = mod.hook(
         "PostToolUse",
-        {"token_count": 90, "token_limit": 100, "session_id": "s1", "window_id": "w1"},
+        {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"},
     )
     assert "上下文交接" in out          # 提示直接进上下文，模型下一轮就能看到
     assert len(sent) == 1               # 队列里仍留一条兜底

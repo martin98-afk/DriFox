@@ -30,11 +30,22 @@ function _followGroupTail(panel) {
     panel.scrollTop = bottom;
     panel._followWriteTop = panel.scrollTop;
 }
+function _groupHasInternalScroll(panel) {
+    // 全链卡片由 Qt 外层列表滚动，CSS 会把流式分组改为自然高度并隐藏
+    // 自身滚动条。此时 Servo 的 scrollHeight 可能比 clientHeight 晚一拍，
+    // 按旧高度写 scrollTop 会把组内内容整体推上去，折叠框下方留下空白。
+    return !!panel && !document.documentElement.classList.contains('dfx-full-card');
+}
 // 观察内容的自然高度。外层限高后，继续追加工具或异步展开结果仍能收到通知。
 var _groupResize = new ResizeObserver(function(entries) {
     entries.forEach(function(entry) {
         var panel = entry.target.parentNode;
-        if (!panel || !panel.hasAttribute('data-live') || !panel.clientHeight || !panel._followTail) return;
+        if (
+            !_groupHasInternalScroll(panel) ||
+            !panel.hasAttribute('data-live') ||
+            !panel.clientHeight ||
+            !panel._followTail
+        ) return;
         _followGroupTail(panel);
     });
 });
@@ -46,7 +57,7 @@ function _createGroupPanel() {
     panel.appendChild(items);
     panel._followTail = true;
     panel.onscroll = function() {
-        if (!panel.hasAttribute('data-live') || !panel.clientHeight) return;
+        if (!_groupHasInternalScroll(panel) || !panel.hasAttribute('data-live') || !panel.clientHeight) return;
         var ownWrite = panel._followWriteTop === panel.scrollTop;
         panel._followWriteTop = null;
         if (ownWrite) return;
@@ -67,6 +78,14 @@ document.addEventListener('mousedown', function() { document.body.classList.remo
 const foldFrames = new Map();
 let foldFrame = 0;
 let groupReportFrame = 0;
+// 复用时旧动画的完成回调不能再修改新卡片或上报开合高度。
+window._dfxCancelGroupMotion = function() {
+    if (foldFrame) cancelAnimationFrame(foldFrame);
+    if (groupReportFrame) cancelAnimationFrame(groupReportFrame);
+    foldFrames.clear();
+    foldFrame = groupReportFrame = 0;
+    _groupHeightSync = false;
+};
 function reportGroupHeightAfterLayout() {
     // Servo may deliver the DOM mutation and the scrollHeight cache on adjacent
     // layout ticks. Wait for two frames so a large fold cannot report its old
@@ -75,15 +94,7 @@ function reportGroupHeightAfterLayout() {
     groupReportFrame = requestAnimationFrame(function() {
         groupReportFrame = requestAnimationFrame(function() {
             groupReportFrame = 0;
-            var body = document.body;
-            if (body) {
-                void body.offsetHeight;
-                void document.documentElement.offsetHeight;
-            }
-            // Keep the layout-derived value authoritative for a short settling
-            // window. A follow-up ResizeObserver callback can otherwise read
-            // Servo's stale scrollHeight and expand the Qt card again.
-            window._groupFinalHeightUntil = performance.now() + 500;
+            if (foldFrames.size) return;  // 新点击已启动动画，由最后完成的折叠复测。
             reportHeight(true);
         });
     });
@@ -97,7 +108,7 @@ function stepFolds(now) {
     foldFrame = 0;
     let finished = false;
     for (const [node, motion] of foldFrames) {
-        const t = Math.min(1, Math.max(0, (now - motion.start) / 180));
+        const t = Math.min(1, Math.max(0, (now - motion.start) / 120));
         if (!node.isConnected || t === 1) {
             cancelFold(node);
             motion.finish();
@@ -107,19 +118,18 @@ function stepFolds(now) {
             node.style.setProperty('--dfx-fold-height', height + 'px');
         }
     }
-    const height = document.body.scrollHeight;
-    // Qt applies each group_height report to the viewer's fixed height and relayouts
-    // the chat list. Reporting every animation frame makes all visible message text
-    // shift with the 60 Hz height changes. Match the tool-section transition cadence,
-    // while always sending the exact final height when the fold completes.
-    if (finished) {
+    // 只在向 Qt 提交的节拍读取几何，避免每次写动画样式后强制整页排版。
+    if (finished && !foldFrames.size) {
         reportGroupHeightAfterLayout();
+    } else if (now - lastFoldReportAt >= 50) {
         lastFoldReportAt = now;
-    } else if (height !== lastFoldHeight && now - lastFoldReportAt >= 50) {
-        reportHeight(true);
-        lastFoldReportAt = now;
+        const height = document.documentElement.classList.contains('dfx-full-card')
+            ? document.body.offsetHeight : document.body.scrollHeight;
+        if (height !== lastFoldHeight) {
+            lastFoldHeight = height;
+            reportHeight(true);
+        }
     }
-    lastFoldHeight = height;
     if (foldFrames.size) foldFrame = requestAnimationFrame(stepFolds);
 }
 let lastFoldHeight = -1;
@@ -131,6 +141,10 @@ function startFold(node, from, to, opened, finish) {
         finish();
         reportGroupHeightAfterLayout();
         return;
+    }
+    if (!foldFrames.size) {
+        lastFoldHeight = -1;
+        lastFoldReportAt = -Infinity;
     }
     node.style.setProperty('--dfx-fold-height', from + 'px');
     node.setAttribute('data-fold-motion', '');
@@ -179,10 +193,12 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
                 b.setAttribute('aria-expanded', String(opened));
                 var panel = b._panel;
                 _setGroupVisibility(panel, !opened, true);
-                if (opened && panel.hasAttribute('data-live') && panel._followTail && panel.clientHeight) {
+                if (
+                    opened && _groupHasInternalScroll(panel) && panel.hasAttribute('data-live') &&
+                    panel._followTail && panel.clientHeight
+                ) {
                     _followGroupTail(panel);
                 }
-                reportHeight();
             };
         }
         buttons.delete(key);
@@ -210,6 +226,8 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
         if (!g[2]) {
             var toolIcon = panel.querySelector('.tool-block img');
             var src = toolIcon ? toolIcon.getAttribute('src') : '';
+            var mono = !!toolIcon && toolIcon.classList.contains('dfx-ti-mono');
+            b.toggleAttribute('data-group-icon-mono', mono);
             if (b._groupIconSrc !== src) {
                 b._groupIconSrc = src;
                 b.toggleAttribute('data-qrc-icon', src.startsWith('qrc:'));
@@ -238,10 +256,13 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
         }
         var last = b.getAttribute('aria-expanded');
         if (last !== String(opened)) b.setAttribute('aria-expanded', String(opened));
-        _setGroupVisibility(panel, !opened, last !== null && last !== String(opened));
+        // 流式正文接在已完成的工具组之后，先落实收起高度，避免首行随工具组上移。
+        const proseFollows = streaming && !opened && nodes[g[1]]?.dataset.blockKind === 'text';
+        _setGroupVisibility(panel, !opened, !proseFollows && last !== null && last !== String(opened));
     });
     // 从尾向前仅校正变动项。已稳定的正文/图表保持挂载。
-    var next = null;
+    // 流式提示挂在正文末尾；将它作为锚点，避免把含 iframe 的正文移到提示后面。
+    var next = root.querySelector(':scope > #dfx-stream-note');
     for (var i=nodes.length-1; i>=0; i--) {
         var row = slots[i] || (assigned.has(i) ? [] : [nodes[i]]);
         for (var j=row.length-1; j>=0; j--) {
@@ -256,7 +277,13 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
     });
     // 搬移或重排后，把仍在跟随的可见分组置底。
     root.querySelectorAll('.dfx-group-body[data-live]').forEach(function(panel) {
-        if (panel._followTail && panel.clientHeight) _followGroupTail(panel);
+        if (_groupHasInternalScroll(panel) && panel._followTail && panel.clientHeight) _followGroupTail(panel);
     });
+    // 完成态的插件分组会在这里直接隐藏过程块，不一定经过折叠动画。
+    // 普通 ResizeObserver 可能先读到 Servo 缓存的旧 scrollHeight，因而在
+    // DOM 已收缩后仍让 Qt 卡片保留原高度。等两帧布局后提交最终分组高度。
+    if (streaming === false && groups.length && typeof reportGroupHeightAfterLayout === 'function') {
+        reportGroupHeightAfterLayout();
+    }
 };
 """

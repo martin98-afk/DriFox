@@ -37,9 +37,11 @@ def _ensure_qapp():
 
 
 def _make_card() -> MessageCard:
-    """构造 assistant MessageCard（__init__ 自动创建 footer labels）。"""
+    """先写入耗时，确保被销毁的是实际使用过的标签。"""
     _ensure_qapp()
-    return MessageCard(role="assistant")
+    card = MessageCard(role="assistant")
+    card.set_meta_info(elapsed=1.0)
+    return card
 
 
 def _install_stat_label(card: MessageCard, stat_id: str = "test:stat") -> QLabel:

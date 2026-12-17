@@ -1052,5 +1052,95 @@ class MyPage(QWidget):
 **验证**：页显示后横向取一条像素行 —— 页签条区域最外侧那列是描边色，进入页面内容区后同一列**必须仍是同一描边色**；若变成页面底色即被覆盖。用宿主截图逐列比对颜色，比肉眼可靠。
 
 ---
+## 41. 欢迎 tab 异步回填：worker 直接 publish / QObject 归属错 / 极速回填被覆盖
+
+**症状**：后台采集完成后 tab 不刷新；偶发崩溃或 `QObject: wrapped C/C++ object has been deleted`；首次进入显示「加载中」后永远不更新；或数据到了却闪一下又回到占位。
+
+**原因**（四个独立缺陷，常叠加）：
+1. **worker 线程直接 `UIEventBus.publish`**：publish 是**同步直调**，订阅回调就在 worker 线程执行。`MessageCard._on_refresh` 会碰 QWidget / QWebEngineView，轻则刷新丢失，重则崩溃。
+2. **`_Bridge(QObject)` 归属错**：在 worker 线程构造，或连接用默认 `AutoConnection` 但接收者线程无事件循环 → slot 不在 GUI 线程。必须显式 `Qt.QueuedConnection`，且 bridge 在主线程（render_func 内）首次构造。
+3. **极速回填被旧 body 覆盖**：采集在 `render_func` 返回前完成，当场 publish → 新 body 写进 `_pending_welcome_md`，随后 `set_welcome_content` 外层又用旧 body 覆盖。占位 DOM 还没挂载，事件也可能被 `mode_key != _welcome_mode` 丢弃。
+4. **自激循环双刷**：`render_func` 每次都 `start_fetch`，缓存命中又投递 → `render_func → start_fetch → deliver → render_func`，同一 tab 反复重渲。
+
+**修法**：
+- worker 只做 IO；结果经 `done/failed` 信号交给 **GUI 线程** `_Bridge`（显式 `Qt.QueuedConnection`）。
+- 缓存写与投递都在 GUI 线程；投递用 `QTimer.singleShot(0, ...)` 排到下一轮事件循环，出当前渲染栈。
+- **单次通知**：`_pending` 按 window_id 去重；缓存签名不变不刷新；`start_fetch` 命中缓存只渲染不投递。
+- **优先直投卡片**：判断 `card._welcome_mode == mode_key` 后调 `card.set_welcome_mode(mode_key)`，走卡片自身 `_pending_welcome_md` 队列；`getattr` 守卫，拿不到再回退 `EV_WELCOME_TAB_REFRESHED`（旧宿主兼容）。
+- 验收四条：快采集（0ms）回填、慢采集回填、新建标签页、隐藏后切回。
+
+完整线程模型与可运行代码见 `templates-welcome-tab.md` §8.6、`examples/welcome-tab/ui/_fetcher.py`。
+
+---
+
+## 42. Web UI 页面导入成功但无法加载
+
+**症状**：插件启用日志正常，打开卡片后白屏、加载错误，或 Python 控制台报 SyntaxError。
+
+**原因**：页面适配模块被误写入前端 JavaScript，或插件注册类的构造参数和 ``WebUIPage(parent=None)`` 不匹配。Web UI 必须分为 Python 页面壳与 ``view.js``，注册类继承 ``WebUIPage``；不要把 JS 直接放在 `.py` 文件。
+
+**修法**：页面壳放 ``ui/page.py``，`view.js`、`view.css` 作为独立资源；注册包装类用 `super().__init__(parent)`，仅在子类明确支持时才传 `context`。导入冒烟之外还要验证 `document()`、页面资源读取与 RPC 名称；冷启动单独验证一次。RPC 只暴露显式 `rpc_<method>` 白名单，异常应让 Promise reject。
+
+## 43. Web UI 浮动卡关闭后仍被宿主视为打开
+
+**症状**：点击页面内关闭只隐藏 QWidget，之后从侧栏再次打开无效或可见状态错乱。
+
+**原因**：单独调用 `hide()` 没有同步浮动卡注册表里的 `CardManager` 状态。
+
+**修法**：浮动卡页面声明 `closed = pyqtSignal()`，关闭 RPC 先 `closed.emit()` 再隐藏页面。宿主在创建卡片时会接管该信号并更新可见状态。
+
+```python
+class MyPage(WebUIPage):
+    closed = pyqtSignal()
+
+    def rpc_close(self):
+        self.closed.emit()
+        self.hide()
+        return {"ok": True}
+```
+
+## 44. Web UI 图标颜色不随主程序主题
+
+**症状**：浅色页面上的菜单图标发白，深色页面图标发黑，或主题切换后颜色不更新。
+
+**原因**：直接用 `QIcon(":/icons/name.svg")` 固定读取深色资源；SVG 颜色不是 QSS 的 `color`，不能指望菜单文字色自动染图标。
+
+**修法**：Qt 菜单使用 SDK 的 `get_icon(name)`，它按当前主题挑选资源。Web SVG 的 stroke 使用解析后的 CSS 主题色；页面和弹窗配色从 `tokens.py` 导出的变量读取。本地图片先安全读取并编码为 `data:` URI，同时确认 CSP 允许 `img-src data:`。
+
+## 45. Web UI 列表刷新导致整页图标闪烁
+
+**症状**：展开/折叠分组、载入状态或轻量数据刷新时，所有行上的图标一起闪动。
+
+**原因**：更新列表时把每个 keyed 节点的缓存标记全部清空，或每次刷新都重建头部、底栏。
+
+**修法**：保留 keyed 节点缓存。提供 `equal(old, next)` 比较稳定行，`revision` 只在主题变化时递增；筛选词等展示状态变化要同步刷新对应可见节点。头部和底栏只在状态变化时改 DOM。
+
+## 46. 移动项目后会话从当前列表消失
+
+**症状**：移动会话成功后目标项目列表里没有该会话，或者点击会话看起来没有效果。
+
+**原因**：列表只用项目注册清单建分组，新的项目归属可能尚未进入该清单；若当前仍筛选旧项目，会话也会因筛选逻辑立即消失。
+
+**修法**：分组项目集合应合并项目 API 返回值和会话实际项目名。移动后重新拉取数据；若当前筛选正是原项目，将筛选切到目标项目或全部项目，并保持会话 ID 稳定。
+
+## 47. 迁移旧插件到 Web UI 时保留宿主契约
+
+**症状**：页面完成，但插件命令、侧栏入口、服务门面、关闭/互斥行为或事件刷新失效。
+
+**原因**：只迁移视觉和列表，遗漏 `register_ui` 外部契约和旧 QWidget 与主程序之间的服务接口。
+
+**修法**：迁移前列出注册项、服务属性与方法、信号、事件订阅、数据源、关闭行为和能力权限。操作经 `app.plugins.sdk.caps_for` 能力；保留原注册元数据、命令、sidebar entry 和 service 方法签名。卸载时释放事件订阅。高频终端流、逐帧绘制和复杂原生 Git 操作不因统一视觉而强行迁移。
+
+---
+
+## 48. Web UI 卡片网格出现四列、标题被挤断
+
+**症状**：明明只想显示两列插件卡，页面却套出四列，标题在每张卡里只剩几个字；相同 CSS 在窄浮动面板上特别明显。
+
+**原因**：`kit.list` 的宿主本身是纵向 flex 列表。若把每个数据项先分组为两列，又在每个列表行里再次使用两列 grid，就会形成 2×2 共四列。与此同时，桌面全局字号和设备缩放会放大真实字体，卡片尺寸按桌面逻辑像素估计时可能过窄。
+
+**修法**：网格虚拟列表按「视觉行」分组一次，每行由两个卡片组成；`.list-virtual` 的 spacer/viewport 保持列表资源约定，仅 `.hub-row` 设两列。非虚拟列表也只在一层做网格。按最窄实际浮动宽度验证，标题 `min-width:0` 并省略，图标缩小，操作按钮放在卡片 hover 菜单里。
+
+---
 
 > 新坑写回格式：`## N. 标题` + **症状/原因/修法** 三段 + 可运行代码片段。

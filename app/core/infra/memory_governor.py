@@ -156,18 +156,48 @@ _GC_FULL_MIN_INTERVAL_S = 120.0
 _gc_partial_count = 0
 _last_gc_full_at = 0.0
 
+
+def freeze_startup_objects() -> int:
+    """把启动期常驻对象移入永久代，缩短后续全代 GC 的扫描量。
+
+    动机（benchmarks/bench_gc_cost.py 实测）：全代 ``gc.collect()`` 的成本
+    与**扫描对象数**成正比。本仓启动完成后对象图 13 万级，全代 10.8ms；
+    用户长时间使用后对象图到百万级，实测主线程阻塞 524ms
+    （2026-12-13 03:00:15 watchdog，栈顶 ``gc.collect()``）。
+
+    ``gc.freeze()`` 把**当前所有对象**移入永久代，之后的全代回收不再遍历
+    它们。启动期对象（模块、类、单例、常量表）本就活到进程结束，把它们
+    排除出扫描范围是纯收益：探针实测 13 万常驻对象移出后，同样规模运行期
+    对象的全代成本 10.8ms → 0.8ms（13.5×）。
+
+    时机约束：必须**晚于**主窗首帧 + 一次全代回收。太早会把启动期临时对象
+    （配置解析中间结果、一次性 dict）也冻进永久代，变成真泄漏。调用方用
+    延迟定时器（见 main.py）保证这一点。
+
+    返回移出的对象数（0 表示 gc.freeze 不可用）。
+    """
+    if not hasattr(gc, "freeze"):
+        return 0
+    gc.collect()  # 先回收启动期临时对象，剩下的才是真正常驻的
+    before = len(gc.get_objects())
+    gc.freeze()
+    after = len(gc.get_objects())
+    return max(0, before - after)
+
 # 主进程或网页宿主承压时按页释放，受保护的批次由聊天窗口判断。
-_MAIN_RSS_GATE_SOFT_MB = 1200
-RENDERER_RSS_GATE_SOFT_MB = 800
+# macOS 按 phys_footprint 判断以覆盖 Servo 的 Metal / IOSurface 图形内存。
+# 其它平台的采样器会退回 RSS。阈值均为软回收起点，不会终止进程。
+_MAIN_MEMORY_GATE_SOFT_MB = 1200
+RENDERER_MEMORY_GATE_SOFT_MB = 800
 _MAX_PRESSURE_BATCHES = 12
 
 
 def _gate_soft_unload(host, active: bool) -> int:
     """软阈动作：温和卸载离屏远批（卸 UI 保数据，不 kill、不误伤）。
 
-    距可视区 < min_offscreen（8/12 批，覆盖活跃视口 ±2 豁免）的批次绝不卸。
+    距可视区 < min_offscreen（活跃窗 4 批、非活跃窗 2 批）的批次绝不卸。
     """
-    min_off = 12 if active else 8
+    min_off = 4 if active else 2
     batch_cards = getattr(host, "_batch_cards", None) or []
     if not batch_cards:
         return 0
@@ -192,11 +222,19 @@ def _gate_soft_unload(host, active: bool) -> int:
 
 
 def enforce_renderer_rss_gate(host, active: bool) -> None:
+    """单个宿主的检查入口。"""
+    enforce_renderer_pressure_for_windows(((host, active),))
+
+
+def enforce_renderer_pressure_for_windows(targets) -> None:
+    """每轮只采样一次，超限时才遍历各窗口，并统一清空闲渲染器池。"""
     from app.core.infra.rss_sampler import rss_sampler
     from app.widgets.webview_pool import WebViewPool
 
-    main_mb, web_mb = rss_sampler.cached_totals()
-    if main_mb < _MAIN_RSS_GATE_SOFT_MB and web_mb < RENDERER_RSS_GATE_SOFT_MB:
+    main_mb, web_mb = rss_sampler.cached_pressure_totals()
+    if main_mb < _MAIN_MEMORY_GATE_SOFT_MB and web_mb < RENDERER_MEMORY_GATE_SOFT_MB:
         return
-    _gate_soft_unload(host, active)
+    for host, active in targets:
+        if not _is_sip_deleted(host):
+            _gate_soft_unload(host, active)
     WebViewPool.get_instance().clear()

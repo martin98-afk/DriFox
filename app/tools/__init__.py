@@ -145,27 +145,6 @@ class BuiltinTools(QObject):
         if self._mcp_manager is not None:
             self._mcp_manager.release()
 
-    def gitee_upload(self, local_path: str) -> ToolResult:
-        """将本地文件上传至 Gitee 仓库，返回公开下载链接（平台能力，供 upload_file 工具服务调用）"""
-        from app.core.net.gitee_uploader import GiteeUploader
-        from app.utils.utils import resolve_path
-
-        full_path = resolve_path(self.workdir, local_path)
-        uploader = GiteeUploader.get_instance()
-        if not uploader.is_configured():
-            return ToolResult(False, error="Gitee 未配置。请在设置中填写 Gitee Token、Owner、Repo。")
-        url, err = uploader.upload_file(str(full_path))
-        if err:
-            return ToolResult(False, error=f"Gitee 上传失败: {err}")
-        return ToolResult(
-            True,
-            content={
-                "url": url,
-                "filename": full_path.name,
-                "local_path": str(full_path),
-            },
-        )
-
     def set_memory_manager(self, memory_manager):
         self._memory_manager = memory_manager
 
@@ -381,7 +360,7 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
 
 
 def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False) -> List[Dict]:
-    """投影本次调用的工具，替代工具可见时才收起兼容入口。"""
+    """投影本次调用的工具，并把高频编排路径稳定放在 schema 前部。"""
     visible = {schema["function"]["name"] for schema in schemas}
     hidden = {
         entry.name for entry in ToolRegistry.get_instance().list()
@@ -389,7 +368,23 @@ def compact_tool_schemas(schemas: List[Dict], *, is_subagent_call: bool = False)
     }
     if not is_subagent_call and "send_parent" in visible:
         hidden.add("send_parent")
-    return [schema for schema in schemas if schema["function"]["name"] not in hidden] if hidden else schemas
+    projected = [schema for schema in schemas if schema["function"]["name"] not in hidden]
+    priority = {
+        "programmatic": 0,
+        "read": 10,
+        "grep": 20,
+        "glob": 30,
+        "list": 40,
+        "edit": 50,
+        "multi_edit": 60,
+    }
+    return [
+        schema
+        for _, schema in sorted(
+            enumerate(projected),
+            key=lambda item: (priority.get(item[1]["function"]["name"], 100), item[0]),
+        )
+    ]
 
 
 def _shallow_clone_schemas(schemas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

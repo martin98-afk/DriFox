@@ -1680,11 +1680,11 @@ class SessionRepository:
             return False
 
         try:
-            success, _ = self._execute(
+            success, rowcount = self._execute(
                 f"UPDATE {self.TABLE_NAME} SET project = ?, updated_at = ? WHERE session_id = ?",
                 (project, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), session_id),
             )
-            return success
+            return bool(success) and int(rowcount or 0) > 0
         except Exception as e:
             logger.error(f"[SessionRepository] update_project 异常: {e}")
             return False

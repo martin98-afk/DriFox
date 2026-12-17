@@ -15,6 +15,7 @@
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -387,7 +388,9 @@ class TerminalTools:
     def workdir(self) -> Path:
         return self._owner.workdir
 
-    def execute_bash(self, command: str, timeout: int = 120) -> ToolResult:
+    def execute_bash(
+        self, command: str, timeout: int = 120, *, structured: bool = False, deadline=None, cancelled=None
+    ) -> ToolResult:
         """执行 shell 命令，支持可靠的 timeout
 
         使用 communicate(timeout) 避免管道死锁，同时在超时时杀死进程。
@@ -402,6 +405,7 @@ class TerminalTools:
           - 使用智能解码自动选择正确编码
         """
         tmp_script = None
+        job = None
         try:
 
             # 安全分类
@@ -418,13 +422,20 @@ class TerminalTools:
             use_shell = needs_shell(command)
 
             # S4 + L1: 进程树挂 Job Object（kill-on-close），资源配额取安全中心配置
+            if deadline is not None and time.monotonic() >= deadline:
+                return ToolResult(False, error="脚本执行超时")
+            if cancelled and cancelled():
+                return ToolResult(False, error="脚本已取消")
             job = create_quota_job()
+            # 隔离脚本命令进程组，超时后同时回收占用管道的子命令。
+            own_group = structured and sys.platform != "win32"
 
             if use_shell:
                 # Path B: 需要 shell 特性（管道、重定向等）
                 cmd = _prepare_windows_encoding(command, self.workdir)
                 process = run_with_shell(
                     cmd,
+                    start_new_session=own_group,
                     job=job,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -434,13 +445,14 @@ class TerminalTools:
                 # Path A: 安全路径 — 无 shell 注入风险
                 process = run_safe(
                     command,
+                    start_new_session=own_group,
                     job=job,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=str(self.workdir),
                 )
 
-            start_time = time.time()
+            start_time = time.monotonic()
 
             # 使用子线程执行 communicate，避免阻塞主线程
             stdout_bytes = b""
@@ -458,19 +470,27 @@ class TerminalTools:
             comm_thread = threading.Thread(target=communicate_in_thread, daemon=True)
             comm_thread.start()
 
-            # 等待线程完成或超时
-            comm_thread.join(timeout=timeout)
-
-            if comm_thread.is_alive():
-                # 超时：杀死进程
+            stop_at = start_time + timeout
+            if deadline is not None:
+                stop_at = min(stop_at, deadline)
+            while comm_thread.is_alive():
+                left = stop_at - time.monotonic()
+                aborted = cancelled and cancelled()
+                if left > 0 and not aborted:
+                    comm_thread.join(timeout=min(left, 0.1) if cancelled else left)
+                    continue
                 try:
-                    process.kill()
-                    # 等待线程结束（进程被杀后 communicate 会立即返回）
-                    comm_thread.join(timeout=5)
-                except Exception:
-                    pass
-
-                elapsed = time.time() - start_time
+                    if own_group:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    elif not (job and job.kill()):
+                        process.kill()
+                except OSError:
+                    if process.poll() is None:
+                        process.kill()
+                comm_thread.join(timeout=0.5)
+                elapsed = time.monotonic() - start_time
+                if aborted:
+                    return ToolResult(False, error="脚本已取消")
                 return ToolResult(False, error=f"Command timeout after {elapsed:.1f}s (killed)")
 
             # 检查是否有错误
@@ -490,6 +510,7 @@ class TerminalTools:
                     detail += f"\n{_WINDOWS_TOOL_GUIDANCE}"
                 return ToolResult(
                     False,
+                    content=combined if structured else None,
                     error=f"Command exited with code {process.returncode}:\n{detail}",
                     data={"exit_code": process.returncode},
                 )
@@ -501,7 +522,7 @@ class TerminalTools:
             short_status = re.match(r"^\s*git(?:\.exe)?\s+status\b", command, re.I) and re.search(
                 r"(?:--short|--porcelain|-s)\b", command
             )
-            if short_status:
+            if structured or short_status:
                 compressed = combined
             else:
                 compressed = compress(command, combined) if combined else ""
@@ -511,6 +532,8 @@ class TerminalTools:
         except Exception as e:
             return ToolResult(False, error=f"Execution error: {str(e)}")
         finally:
+            if job is not None:
+                job.close()
             _cleanup_script_temp(tmp_script)
 
 # ============================================================
@@ -532,7 +555,13 @@ def _get_terminal(workdir):
 
 def _bash_impl(tool_ctx, **kwargs):
     terminal = _get_terminal(tool_ctx.get("workdir") or Path.cwd())
-    return terminal.execute_bash(kwargs.get("command", ""), kwargs.get("timeout", 120))
+    return terminal.execute_bash(
+        kwargs.get("command", ""),
+        kwargs.get("timeout", 120),
+        structured=bool(tool_ctx.get("structured_result")),
+        deadline=tool_ctx.get("deadline"),
+        cancelled=tool_ctx.get("is_cancelled"),
+    )
 
 
 GROUP_TERMINAL = "终端与后台"
@@ -544,9 +573,9 @@ _BASH_SCHEMA = {
         "description": (
             "执行构建、测试、git 和环境探测命令。"
             + (_WINDOWS_TOOL_GUIDANCE if sys.platform == "win32" else "")
-            + "文件读写与检索优先用 read/write/edit/multi_edit/list/glob/grep，"
-            "诊断用 get_diagnostics/lsp，持续服务用 background_task，联网用 websearch/webfetch。"
-            "失败先看错误输出，勿换写法反复重试，三次仍败说明并求助。"
+            + "文件读写检索用 read/write/edit/multi_edit/list/glob/grep，诊断用 lsp，"
+            "持续服务用 background_task，联网用 websearch/webfetch。"
+            "失败先看错误输出，勿换写法重试，三次仍败则说明并求助。"
         ),
         "parameters": {
             "type": "object",

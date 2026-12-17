@@ -81,6 +81,8 @@ class ToolPruneTier:
     description = "超阈值工具结果保留头尾、省略中段并附重查指引；报错结果阈值×4 优先保留错误栈；阈值为 0 时按模型上下文容量自动定"
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
+    preview_safe = True
+    preview_sample = "任务开始\n" + "中间输出 " * 5500 + "\n任务完成"
     per_message = True
 
     def should_apply(self, view) -> bool:

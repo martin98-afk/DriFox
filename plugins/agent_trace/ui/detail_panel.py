@@ -849,6 +849,53 @@ class DetailPanel(QWidget):
                 val = phases.get(key)
                 if isinstance(val, (int, float)):
                     rows.append((title, format_duration(int(val))))
+        ptc = rec.meta.get("ptc_trace")
+        if isinstance(ptc, dict):
+            rows.append(("脚本子调用", str(ptc.get("child_calls", 0))))
+            elapsed = ptc.get("elapsed_ms")
+            if isinstance(elapsed, (int, float)):
+                rows.append(("脚本耗时", format_duration(int(elapsed))))
+            parallel = ptc.get("max_parallel")
+            if isinstance(parallel, int):
+                rows.append(("最大并行数", str(parallel)))
+            failures = ptc.get("child_failures", 0)
+            if failures:
+                rows.append(("子调用失败", str(failures)))
+            emits = ptc.get("emits", 0)
+            if emits:
+                rows.append(("emit 次数", str(emits)))
+            warning = ptc.get("warning")
+            if warning:
+                rows.append(("脚本提示", str(warning)))
+            if ptc.get("result_budget_exhausted"):
+                rows.append(("回传预算", "已耗尽"))
+            emit_bytes = ptc.get("last_emit_original_bytes")
+            if isinstance(emit_bytes, (int, float)) and emit_bytes > 0:
+                suffix = "，摘要已截断" if ptc.get("last_emit_truncated") else ""
+                rows.append(("最近 emit 快照", f"{emit_bytes:,.0f} B{suffix}"))
+            for key, title in (("call_budget_used", "工具调用预算"), ("queries", "目录查询")):
+                value = ptc.get(key)
+                if isinstance(value, (int, float)):
+                    rows.append((title, f"{value:,.0f}"))
+            for key, title in (
+                ("bridge_request_bytes", "桥接请求"),
+                ("bridge_response_bytes", "桥接回传"),
+                ("final_output_bytes", "最终输出"),
+                ("rejected_result_bytes", "拒绝回传"),
+                ("estimated_bytes_reduced", "压缩估算"),
+            ):
+                value = ptc.get(key)
+                if isinstance(value, (int, float)):
+                    rows.append((title, f"{value:,.0f} B"))
+            tools = ptc.get("child_tools")
+            if isinstance(tools, dict):
+                for name, item in sorted(tools.items()):
+                    if not isinstance(item, dict):
+                        continue
+                    calls = item.get("calls", 0)
+                    failures = item.get("failures", 0)
+                    duration = item.get("elapsed_ms", 0)
+                    rows.append((f"子调用 {name}", f"{calls} 次，{duration:g} ms，失败 {failures}"))
         if rec.meta.get("tool_call_id"):
             rows.append(("调用 ID", str(rec.meta["tool_call_id"])))
         return rows

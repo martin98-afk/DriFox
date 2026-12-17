@@ -239,6 +239,24 @@ class TestTeamToolsDisplay:
         assert "🟡 执行任务中" in build_line, f"runtime busy 应显示执行任务中:\n{result.content}"
         assert "🟢 空闲" not in build_line, "busy 成员自身不应显示空闲"
 
+    def test_member_list_shows_running_and_queued_task_counts(self, tm):
+        """成员负载同时显示运行数和排队数，便于 Leader 控制派单。"""
+        subagent = _load_subagent_tools()
+        tm.set_active_window_ids({"win_01", "win_02"})
+        _joined_tm(tm)
+        running = tm.send_task("win_01", "leader", "build", "运行任务")
+        tm.send_task("win_01", "leader", "build", "排队任务 A")
+        tm.send_task("win_01", "leader", "build", "排队任务 B")
+        tm.mark_mail_running(running, "win_02")
+
+        summary = tm.get_member_task_summary("win_02")
+        assert summary["running_count"] == 1
+        assert summary["queued_count"] == 2
+        result = subagent._team_list_members(self._make_tools("win_01", "leader"))
+        assert result.success, result.error
+        build_line = self._line(result, "build@win_02")
+        assert "运行 1，排队 2" in build_line
+
     def test_runtime_idle_shows_idle(self, tm):
         """成员空闲时显示「🟢 空闲」。"""
         subagent = _load_subagent_tools()
@@ -254,9 +272,7 @@ class TestTeamToolsDisplay:
         subagent = _load_subagent_tools()
         tm.set_active_window_ids({"win_01", "win_02"})
         _joined_tm(tm)
-        tm.send_task(
-            from_window="win_01", from_agent="leader", to_identifier="build", task_description="等待处理的活"
-        )
+        tm.send_task(from_window="win_01", from_agent="leader", to_identifier="build", task_description="等待处理的活")
         result = subagent._team_list_members(self._make_tools("win_01", "leader"))
         assert result.success, result.error
         build_line = self._line(result, "build@win_02")

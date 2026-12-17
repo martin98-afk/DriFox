@@ -132,7 +132,6 @@ def test_recover_flat_secrets_migrates_back_and_deletes(monkeypatch):
     """v0.5.11 误剥的扁平 token 从凭证库回迁文件并删除凭证库条目。
 
     背景：扁平 ConfigItem 的 str 值不可变，toDict 外壳回填写不回 item.value，
-    曾导致 Gitee 绑定 token 丢失；且 Gitee token 已按决策退出 keyring 范围。
     """
 
     class _FakeItem:
@@ -141,8 +140,6 @@ def test_recover_flat_secrets_migrates_back_and_deletes(monkeypatch):
 
     class _FakeCfg:
         def __init__(self):
-            self.gitee_user_token = _FakeItem("")
-            self.gitee_user_refresh_token = _FakeItem("")
             self.github_token = _FakeItem("")
             self.saved = False
 
@@ -150,13 +147,11 @@ def test_recover_flat_secrets_migrates_back_and_deletes(monkeypatch):
             self.saved = True
 
     store = _FakeStore()
-    store.data = {"gitee/user_token": "tok-x", "github/patch_token": "gh-x"}
+    store.data = {"github/patch_token": "gh-x"}
     monkeypatch.setattr(ss, "SecretStore", lambda: store)  # 隔离真实凭证库
     cfg = _FakeCfg()
     Settings._recover_flat_secrets_from_keyring(cfg)
-    assert cfg.gitee_user_token.value == "tok-x"
     assert cfg.github_token.value == "gh-x"
-    assert cfg.gitee_user_refresh_token.value == ""
     assert store.data == {}
     assert cfg.saved is True
 

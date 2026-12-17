@@ -1,0 +1,73 @@
+"""模型参数保存后，当前会话、输入框和参数页应读到相同的值。"""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from PyQt5.QtWidgets import QLabel, QWidget
+
+
+@pytest.fixture
+def window(qapp, monkeypatch):
+    from app import main_widget
+    from app.core.infra.usage_service import UsageService
+
+    def save(item, value, *, save):
+        assert save
+        item.value = value
+
+    caps = {"supports_thinking": True, "thinking_param": "reasoning_effort", "reasoning_effort_values": ["low", "high"]}
+    monkeypatch.setattr(main_widget, "resolve_capabilities_for_model", lambda *args: caps)
+    monkeypatch.setattr(UsageService, "get_instance", Mock())
+    win = main_widget.OpenAIChatToolWindow.__new__(main_widget.OpenAIChatToolWindow)
+    QWidget.__init__(win)
+    win._is_destroyed = False
+    win._current_provider_name = "id"
+    win._current_model_name = "model"
+    win._valid_configs = {"id": {"provider_name": "Test"}}
+    win.cfg = SimpleNamespace(
+        llm_saved_providers=SimpleNamespace(value={}),
+        llm_model_overrides=SimpleNamespace(value={"Test||model": {"声明_支持思考": True}}),
+        set=save,
+    )
+    win._load_model_configs = Mock()
+    win._update_balance_display = Mock()
+    win._settings_effort_label = QLabel()
+    win.effort_btn = QWidget()
+    return win
+
+
+def test_apply_updates_current_config_and_input_effort(window):
+    window._model_selector_card = None
+    window._model_selector_card_content = None
+    window._ensure_model_selector_card_content()
+    picker = window._model_selector_card_content
+    picker._on_params_changed('{"思考模式": true, "思考等级": "high", "温度": 0.4}')
+    config = window._get_current_model_config()
+    assert config["温度"] == 0.4
+    assert config["思考等级"] == "high"
+    assert window._settings_effort_label.text() == "high"
+
+    picker._on_params_changed('{"思考模式": false}')
+    assert window.effort_btn.isHidden()
+    assert window._settings_effort_label.text() == ""
+
+
+@pytest.mark.parametrize("fields", [{"最大Token": "500000"}, {"最大Token": 500000, "声明_上下文长度": 200000}])
+def test_apply_context_from_picker_or_card(window, fields):
+    from app.core.modelmeta.model_capabilities import resolve_context_limit
+
+    window.cfg.llm_model_overrides.value["Test||model"]["声明_上下文长度"] = 200000
+    assert window._model_config_payload()[1]["最大Token"] == 200000
+    window._on_config_applied(fields)
+    config = window._get_current_model_config()
+    assert resolve_context_limit(config) == 500000
+    assert window._model_config_payload()[1]["最大Token"] == 500000
+
+
+def test_apply_picker_fields_remains_model_scoped(window):
+    window._on_config_applied({"最大Token": "200000", "最大输出": "8192", "温度": 0.7})
+    assert window.cfg.llm_saved_providers.value == {}
+    config = window._get_current_model_config()
+    assert "声明_上下文长度" not in config
+    assert config["最大输出"] == "8192"

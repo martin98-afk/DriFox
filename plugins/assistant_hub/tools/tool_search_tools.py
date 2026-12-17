@@ -385,18 +385,15 @@ _EXECUTE_SCHEMA = {
     "function": {
         "name": "tool_execute",
         "description": (
-            "中转执行工具：调用 tool_search 搜到但不在当前工具列表里的工具"
-            "(API 只允许调本次请求 tools 列表里的工具，未注入 schema 的必须经此中转)。"
-            "tool_name 给精确名(含别名、MCP 全名 mcp__服务__工具)，arguments 按 schema 的 Parameters 传，无参传 {}。"
-            "已在列表里的工具直接调用。"
+            "中转调用 tool_search 找到的未列出工具；已列出的直接调用。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "tool_name": {"type": "string", "description": "要执行的工具名（精确名，含别名；MCP 用全名）"},
+                "tool_name": {"type": "string", "description": "精确名或别名，MCP 用 mcp__服务__工具"},
                 "arguments": {
                     "type": "object",
-                    "description": "工具参数对象(按其 schema 的 Parameters 传，无参传 {})",
+                    "description": "按目标参数定义传对象，无参可省略",
                 },
             },
             "required": ["tool_name"],
@@ -410,10 +407,8 @@ _SCHEMA = {
     "function": {
         "name": _SELF_NAME,
         "description": (
-            "按精确名取完整参数；关键词搜索展开最佳匹配并简列其他候选。搜到后用 tool_execute(tool_name, arguments) 调用。"
-            "需要的能力不在当前工具列表(被权限档位裁剪或 MCP 未列出)时先用它：queries 给中英文关键词，tool_names 给精确名。"
-            "任务涉及外部服务时，先按服务名和动作搜索；未命中可查 mcp_manage 查看连接状态。"
-            "回答 DriFox 用法或设置问题时，搜索 skill 并加载 drifox-help。mode=list 可列工具名录。"
+            "查未列出的工具参数，随后用 tool_execute。关键词返回最佳匹配详情及候选。外部服务先搜服务名和动作，未命中查 "
+            "mcp_manage。DriFox 用法或设置先加载 drifox-help。"
         ),
         "parameters": {
             "type": "object",
@@ -421,19 +416,19 @@ _SCHEMA = {
                 "mode": {
                     "type": "string",
                     "enum": ["search", "list"],
-                    "description": "search=按名称或关键词查找(默认)；list=列全部工具名录(分组+名称+一句话描述)",
+                    "description": "search（默认）或 list 列分组目录",
                 },
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": '关键词数组(中英文各写一份，如 ["文件搜索", "file search"])；多词任一命中即返回',
+                    "description": "中英文关键词，任一匹配",
                 },
                 "tool_names": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "精确工具名数组(含别名；MCP 用全名 mcp__服务__工具)",
+                    "description": "精确名，含别名或 MCP 全名",
                 },
-                "top_k": {"type": "integer", "description": "关键词候选数量上限(默认 5，最大 20)"},
+                "top_k": {"type": "integer", "description": "候选数，默认 5"},
             },
         },
     },

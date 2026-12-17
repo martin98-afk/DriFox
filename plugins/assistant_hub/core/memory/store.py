@@ -32,7 +32,7 @@ PROJECT_MEMORY_FILE = "MEMORY.md"
 # 已蒸馏日志后缀：YYYY-MM-DD.md → YYYY-MM-DD.distilled.md（内容保留可查，蒸馏/门禁时忽略）
 DISTILLED_SUFFIX = ".distilled"
 
-# ── 快照（覆盖写前的历史版本，集中存助手目录，随 Gitee 同步走）──────
+# ── 快照（覆盖写前的历史版本，集中存助手目录，随 云同步走）──────
 SNAPSHOT_DIR_NAME = "memory_snapshots"
 SNAPSHOT_KEEP = 10
 WORKDIR_STATE_FILE = "workdir_state.json"

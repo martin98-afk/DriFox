@@ -351,6 +351,9 @@ class SystemWorktreePage(QWidget):
         self._close_btn.setAccessibleName("关闭工作树")
         self._close_btn.clicked.connect(self.closed.emit)
         header.addWidget(self._close_btn)
+        from app.widgets.title_drag import install_title_drag
+
+        install_title_drag(self, excluded=(self._back, self._close_btn), region=header)
         root.addLayout(header)
 
         # 侧栏可用高度有限，工作树较多时允许滚动。

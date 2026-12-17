@@ -83,7 +83,7 @@ class StreamEvent:
     name: str = ""
     arguments: str = ""
     finish_reason: str = ""
-    usage: Dict[str, int] = field(default_factory=dict)
+    usage: Dict[str, Any] = field(default_factory=dict)  # 包括 prompt_tokens_details 等嵌套计量明细
     thought_signature: str = ""
     # 工具调用在本次响应中的序号（部分服务商 chunk 2+ 会清空 id，靠 index 回查真实 id；
     # Qwen/DashScope 等兼容协议必需）。非工具事件保持 -1。

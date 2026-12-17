@@ -2,12 +2,14 @@
 
 from html import escape
 import re
+import time
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from app.widgets.servo_view import ServoView
+from app.widgets.web_title_bar import install_web_title_bar
 
 
 class WebHistory(QObject):
@@ -130,8 +132,10 @@ class WebView(QWidget):
     mediaSessionChanged = pyqtSignal(object)
     fullScreenChanged = pyqtSignal(bool)
     statusTextChanged = pyqtSignal(str)
+    consoleMessage = pyqtSignal(str)
+    consoleEvents = pyqtSignal(object)
 
-    def __init__(self, parent=None, *, storage_dir=None):
+    def __init__(self, parent=None, *, storage_dir=None, isolated=False):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
         self._layout = QVBoxLayout(self)
@@ -142,17 +146,42 @@ class WebView(QWidget):
         self._inspectors = 0
         self._accessibility_active = False
         self._storage_dir = storage_dir
+        self._isolated = bool(isolated)
+        self._pool_idle_since = 0.0
         self._history = WebHistory(self)
         self._view = self._create_view(False)
         self._page = WebPage(self)
 
     def _create_view(self, remote):
-        view = ServoView(self, remote=remote, storage_dir=self._storage_dir)
+        owner = None
+        if not self._isolated and self._storage_dir is None:
+            # 本地文档与远程页面都共用插件宿主：每个独立 Servo 进程要占
+            # 20~100MB 且冷启动 100~500ms，插件页一多就是几十个进程。
+            # 共享宿主接受「本地透明页」与「远程页」，但两者类型不同必须分进程，
+            # 所以取哪一类由 remote 决定（同一个 owner 下 remote 类型一致）。
+            from app.widgets.servo_view import plugin_servo_owner
+
+            owner = plugin_servo_owner(remote=remote)
+        # 本地文档一律透明：底色由宿主 QWidget 提供。
+        # 不透明时 Servo 会按自身默认背景先出一帧白（实测 transparent=False
+        # 有 7 帧浅色、True 为 0），宿主打开插件页时表现为闪白。
+        # 远程网页必须不透明（白底网页需要自己的底），保持原行为。
+        view = ServoView(
+            self,
+            remote=remote,
+            transparent=not remote,
+            storage_dir=self._storage_dir,
+            chat_owner=owner,
+        )
+        if not remote:
+            install_web_title_bar(view)
         view.setPageZoom(self._zoom)
         view.setUserContent(*self._user_content[remote])
         view.controlWheel.connect(self._on_zoom_gesture)
         view.popupRequested.connect(self.popupRequested)
         view.diagnosticMessage.connect(self.diagnosticMessage)
+        view.consoleMessage.connect(self.consoleMessage)
+        view.consoleEvents.connect(self.consoleEvents)
         view.accessibilityTreeUpdated.connect(self.accessibilityTreeUpdated)
         view.mediaSessionChanged.connect(self.mediaSessionChanged)
         view.fullScreenChanged.connect(self.fullScreenChanged)
@@ -212,6 +241,8 @@ class WebView(QWidget):
             if isinstance(old, ServoView):
                 old.loadStarted.disconnect(self._apply_inspector)
                 old.diagnosticMessage.disconnect(self.diagnosticMessage)
+                old.consoleMessage.disconnect(self.consoleMessage)
+                old.consoleEvents.disconnect(self.consoleEvents)
                 old.accessibilityTreeUpdated.disconnect(self.accessibilityTreeUpdated)
                 old.mediaSessionChanged.disconnect(self.mediaSessionChanged)
                 old.fullScreenChanged.disconnect(self.fullScreenChanged)
@@ -231,6 +262,26 @@ class WebView(QWidget):
 
     def page(self):
         return self._page
+
+    def reset_for_reuse(self):
+        """归还插件池前清空页面状态。
+
+        与聊天卡片的 ``reset_for_reuse`` 不同：插件页面是远程网页，没有可
+        保留的骨架，只能导航到 about:blank；同时清掉上一插件注入的用户脚本，
+        避免串到下一个页面。视图类型（local/remote）保持不变，同类型复用
+        无需重建进程。
+        """
+        self._page.disconnect_document()
+        self._inspectors = 0
+        self._accessibility_active = False
+        self._user_content = {False: ([], []), True: ([], [])}
+        self._zoom = 1.0
+        try:
+            self._view.setUserContent([], [])
+            self._view.setUrl(QUrl("about:blank"))
+        except (RuntimeError, ValueError):
+            pass
+        self._pool_idle_since = time.time()
 
     def setHtml(self, html, baseUrl=QUrl()):
         self._page.disconnect_document()

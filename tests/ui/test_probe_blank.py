@@ -33,11 +33,11 @@ def test_target_blank(ui_app, qtbot):
     try:
         registry = UIPluginRegistry.get_instance()
         if "browser" not in registry._floating_cards:
-            plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "browser"
-            assert registry.load_plugin("browser", plugin_path)
+            plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+            assert registry.load_plugin("system-browser", plugin_path)
         sidebar = ui_app["tm"].findChild(TabPanel)
         sidebar._on_ui_plugin_clicked("browser")
-        from ui_plugin_browser.browser_window import _get_current_card
+        from ui_plugin_system_browser.browser_window import _get_current_card
         card = _get_current_card()
         assert card is not None
         view = card._current_view()

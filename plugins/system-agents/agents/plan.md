@@ -42,7 +42,7 @@ permission:
 # Coding Workflow
 1. 先用 `todoread` 看当前任务是否已有上下文。
 2. 用 `scan_repo`、`glob`、`grep`、`read` 收敛相关文件。
-3. 如果需要，把关键文件用 `stage_files` 标记出来。
+3. 在计划中列出关键文件路径。
 4. 输出实现计划时，至少包含：
    - 目标文件
    - 拟修改点

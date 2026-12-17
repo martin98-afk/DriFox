@@ -15,7 +15,7 @@ from app.widgets.tab_panel import TabItem, TabPanel
 def panel(qtbot):
     from unittest.mock import patch
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 固定为列表模式：本文件断言的是列表布局 + 折叠态（_list_layout /
     # 紧凑图标）。TabPanel 会恢复上次持久化的模式（Settings.tab_panel_mode），
@@ -60,8 +60,6 @@ def test_tc_b4_team_mode_collapsed_shows_role_initial(panel):
     """团队模式 × 折叠态：显示角色首字符 icon（非空白），两成员可区分（矩阵 B4）"""
     panel.add_tab("成员A")
     panel.add_tab("成员B")
-    panel.set_tab_team(0, "teamX")
-    panel.set_tab_team(1, "teamX")
     panel.set_tab_team_mode(0, True)
     panel.set_tab_team_mode(1, True)
     panel.update_tab_capsule(0, "主持人")
@@ -87,7 +85,6 @@ def test_tc_d5_roundtrip_three_times_symmetric(panel):
     """往返 3 次（set_collapsed True/False 交替）：第 3 轮展开态与第 1 轮完全一致（矩阵 D1）"""
     panel.add_tab("会话A")
     panel.add_tab("会话B")
-    panel.set_tab_team(1, "teamY")
     panel.set_tab_team_mode(1, True)
     panel.update_tab_capsule(1, "成员")
 
@@ -373,7 +370,6 @@ def test_tc_d3_collapsed_set_team_mode_switch(panel):
     assert item._compact is True
     assert _shown(item._icon_widget) is True
     # 进入团队模式：切角色首字符
-    panel.set_tab_team(0, "teamM")
     panel.set_tab_team_mode(0, True)
     panel.update_tab_capsule(0, "审查员")
     assert item._icon_widget._initials == "审"
@@ -818,7 +814,6 @@ def test_team_row_expanded_shows_role_avatar_and_member_time(panel):
     不重复会话标题；角色名不再用彩色胶囊，改为普通文字。
     """
     panel.add_tab("会话A", project_initials="DF", project_color="#2E7D32")
-    panel.set_tab_team(0, "teamT")
     panel.set_tab_team_mode(0, True)
     panel.update_tab_capsule(0, "leader")
     panel.update_tab_member_time(0, "3分钟前")
@@ -841,8 +836,6 @@ def test_team_row_collapsed_uses_role_avatar_not_project_icon(panel):
     """折叠态团队成员：用角色单字母头像（与展开态一致），不用项目 icon"""
     panel.add_tab("会话A", project_initials="DF", project_color="#2E7D32")
     panel.add_tab("会话B", project_initials="DF", project_color="#2E7D32")
-    panel.set_tab_team(0, "teamT")
-    panel.set_tab_team(1, "teamT")
     panel.set_tab_team_mode(0, True)
     panel.set_tab_team_mode(1, True)
     panel.update_tab_capsule(0, "leader")
@@ -858,10 +851,9 @@ def test_team_row_collapsed_uses_role_avatar_not_project_icon(panel):
 def test_team_unified_title_feeds_collapsed_tooltip(panel):
     """统一任务标题下发到成员 tooltip：角色 · 标题，折叠窄条 hover 可辨认"""
     panel.add_tab("会话A")
-    panel.set_tab_team(0, "teamT")
     panel.set_tab_team_mode(0, True)
     panel.update_tab_capsule(0, "leader")
-    panel.set_team_unified_title("teamT", "优化智能表格渲染")
+    panel._items[0].set_unified_title("优化智能表格渲染")
     panel.set_collapsed(True)
     tip = panel._items[0]._icon_widget.toolTip()
     assert "leader" in tip and "优化智能表格渲染" in tip
@@ -870,7 +862,6 @@ def test_team_unified_title_feeds_collapsed_tooltip(panel):
 def test_team_row_tail_shows_state_when_busy(panel):
     """行尾语义：空闲显时间，生成中/待回答显状态文案（状态色取自头像环同一套）"""
     panel.add_tab("会话A")
-    panel.set_tab_team(0, "teamT")
     panel.set_tab_team_mode(0, True)
     panel.update_tab_capsule(0, "leader")
     panel.update_tab_member_time(0, "3分钟前")

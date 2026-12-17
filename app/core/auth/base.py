@@ -8,7 +8,7 @@ OAuth 平台抽象层 — 基类与通用授权码流程
   - 平台差异（端点、scope、授权后的初始化动作、凭证存储）由子类实现；
   - 新增平台时只需继承 OAuthBackend 并在 app/core/auth/__init__.py 注册。
 
-新增平台步骤（示例见 gitee.py 与 docs/adr 说明文档）：
+新增平台步骤（示例见 相关后端和设计 说明文档）：
   1. 定义 OAuthAppConfig（authorize_url / token_url / scope / 回调端口等）
   2. 继承 OAuthBackend，实现 bind / unbind / is_bound / get_bound_info
   3. bind 内部可直接调用 run_authorization_code_flow() 获得 token_data
@@ -251,7 +251,7 @@ class OAuthBackend(ABC):
     """
     OAuth 平台后端抽象基类。
 
-    每个云平台（Gitee / GitHub / Gitea / ...）实现一个子类，
+    每个云平台实现一个子类，
     统一对外提供 绑定 / 解绑 / 查询绑定状态 的能力。
     UI 与业务层只依赖本接口和 get_oauth_backend() 工厂，不感知具体平台。
     """
@@ -269,7 +269,7 @@ class OAuthBackend(ABC):
         执行完整绑定流程（阻塞，建议在工作线程中调用）。
 
         Args:
-            **options: 平台特有选项（如 gitee 的 repo_private）
+            **options: 平台特有选项
 
         Returns:
             (success, message)

@@ -147,7 +147,7 @@ class TestSystemPluginTools:
         reg = ToolRegistry.get_instance()
         load_plugin_tools(registry=reg)
         names = set(reg.names())
-        # 系统插件固定 28 个工具（bg_start/bg_stop/bg_logs/bg_list 已合并为
+        # 系统插件固定 27 个工具（bg_start/bg_stop/bg_logs/bg_list 已合并为
         # background_task，旧四名不再注册）；codegraph_explore 来自社区插件
         # codegraph-tools（引擎插件化后迁出系统插件，未安装时不注册），单独按可用性断言。
         expected = {
@@ -159,14 +159,12 @@ class TestSystemPluginTools:
             "list",
             "glob",
             "scan_repo",
-            "stage_files",
             "websearch",
             "webfetch",
             "bash",
             "background_task",
             "todowrite",
             "todoread",
-            "get_diagnostics",
             "lsp",
             "subagent",
             "subagent_status",
@@ -176,7 +174,6 @@ class TestSystemPluginTools:
             "skill",
             "manage_skill",
             "mcp_manage",
-            "upload_file",
         }
         assert expected <= names, f"缺失: {expected - names}"
         # codegraph_explore：依赖 .drifox/plugins/codegraph-tools/ 社区插件（可能未安装）
@@ -898,7 +895,7 @@ class TestRenderLinkage:
 
     def test_tool_classifier(self):
         from app.tools.registry import ToolRegistry
-        from app.tools.tool_classifier import classify_tool_danger, get_tool_counts
+        from app.tools.tool_classifier import classify_tool_danger
 
         ToolRegistry.reset_instance()
         reg = ToolRegistry.get_instance()
@@ -906,8 +903,6 @@ class TestRenderLinkage:
 
         assert classify_tool_danger("write") == "dangerous"
         assert classify_tool_danger("read") == "safe"
-        counts = get_tool_counts({"write": True, "read": True, "websearch": False})
-        assert counts == (1, 1)
 
     def test_tool_name_mapper(self):
         from app.tools.registry import ToolRegistry
@@ -1804,7 +1799,7 @@ class TestSelfContained:
         assert html.startswith('<img src="data:image/svg+xml;base64,')
 
     def test_icon_theme_aware(self):
-        """深浅主题加载不同图标（浅色 → icons_light/，深色 → icons/）"""
+        """单色工具图标主题无关（白图 + CSS filter 换色），深浅返回同一 HTML"""
         import base64
         from unittest.mock import patch
 
@@ -1823,10 +1818,14 @@ class TestSelfContained:
             return base64.b64decode(b64).decode("utf-8")
 
         with patch.object(theme_manager, "is_light_theme", return_value=False):
-            dark_svg = svg_of(_get_tool_icon_html(icon_name, tool_name="read"))
+            dark_html = _get_tool_icon_html(icon_name, tool_name="read")
         with patch.object(theme_manager, "is_light_theme", return_value=True):
-            light_svg = svg_of(_get_tool_icon_html(icon_name, tool_name="read"))
-        assert dark_svg != light_svg  # 深浅图标内容不同
+            light_html = _get_tool_icon_html(icon_name, tool_name="read")
+        # 单色工具图标（白 ↔ #333）主题无关：只嵌深色版白图 + CSS filter 换色，
+        # 切换主题零重渲（颜色由骨架 :root:not(.chart-dark) img.dfx-ti-mono 规则给）
+        assert dark_html == light_html
+        assert 'class="dfx-ti-mono"' in dark_html
+        assert "#ffffff" in svg_of(dark_html)
 
     def test_render_closure(self):
         """工具完成框渲染闭包：插件注册 render → 渲染层优先调用；无注册回退默认"""
@@ -1916,7 +1915,7 @@ class TestSelfContained:
         load_plugin_tools()
         reg = ToolRegistry.get_instance()
         assert reg.get_danger("team_send_message") == "safe"
-        assert reg.get_danger("stage_files") == "safe"
+        assert not reg.has("stage_files")
         # team_manage / team_send_message 设计上允许非团队窗口使用（发起组队/向成员派单），
         # 故 team_only=False；team_task 才是仅团队成员可见的 team_only 工具。
         assert reg.is_team_only("team_task")

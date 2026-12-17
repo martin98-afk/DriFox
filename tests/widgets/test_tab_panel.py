@@ -12,7 +12,7 @@ from app.widgets.tab_panel import TabItem, TabPanel, UIPluginRow
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 固定为列表模式：本文件断言的是列表布局（_list_layout / 团队框顺序）。
     # TabPanel 会恢复上次持久化的显示模式（Settings.tab_panel_mode），本地存了
@@ -33,14 +33,14 @@ def isolated_app_state(tmp_path, monkeypatch):
 
 
 class TestTabPanel:
-    def test_gitee_account_row_exists(self, panel):
-        """验证底部存在 GiteeAccountRow 且其右侧为设置按钮"""
-        from app.widgets.cards.settings.gitee_card import GiteeAccountRow
+    def test_personal_account_row_exists(self, panel):
+        """验证底部存在 PersonalAccountRow 且其右侧为设置按钮"""
+        from app.widgets.cards.settings.personal_account_row import PersonalAccountRow
 
-        assert isinstance(panel._gitee_account_row, GiteeAccountRow)
-        # 验证 GiteeAccountRow 内有设置按钮
-        assert hasattr(panel._gitee_account_row, "_settings_btn")
-        assert panel._gitee_account_row._settings_btn is not None
+        assert isinstance(panel._personal_account_row, PersonalAccountRow)
+        # 验证 PersonalAccountRow 内有设置按钮
+        assert hasattr(panel._personal_account_row, "_settings_btn")
+        assert panel._personal_account_row._settings_btn is not None
 
     def test_initial_state(self, panel):
         assert panel.count == 0
@@ -198,27 +198,32 @@ class TestTeamGroupLayout:
         last = panel._list_layout.itemAt(panel._list_layout.count() - 1)
         assert last is not None and last.widget() is None
 
-        # 团队容器内恰含 2 个成员 tab，且都在 _items 中
-        inner = panel._team_groups["teamA"]._team_inner_layout
-        inner_widgets = [inner.itemAt(i).widget() for i in range(inner.count())]
-        assert len(inner_widgets) == 2
-        assert all(w in panel._items for w in inner_widgets)
+        assert outer[0]._team_total == 2
+        assert not outer[0].findChildren(TabItem)
+        assert all(not isinstance(panel._items[i], TabItem) for i in (1, 2))
 
-    def test_tab_join_team_stays_in_container_not_duplicated(self, panel):
-        """新 tab 加入团队后：仍在容器内布局中、不在外层重复出现"""
+    def test_tab_join_team_releases_row_and_restores_state_on_exit(self, panel, qtbot):
+        from PyQt5 import sip
+
         panel.add_tab("独立")
-        panel.add_tab("新成员")
-        panel.set_tab_team(1, "teamB")
-
+        idx = panel.add_tab("新成员", project_initials="DF", project_color="#008800")
+        old = panel._items[idx]
+        panel.set_active_index(idx)
+        panel.update_tab_streaming(idx, True)
+        panel.set_tab_team(idx, "teamB")
+        qtbot.waitUntil(lambda: sip.isdeleted(old))
         grp = panel._team_groups["teamB"]
-        inner = grp._team_inner_layout
-        inner_widgets = [inner.itemAt(i).widget() for i in range(inner.count())]
-        assert panel._items[1] in inner_widgets, "加入团队后 tab 应在团队容器内"
-
-        outer = _outer_widgets(panel._list_layout)
-        assert panel._items[1] not in outer, "团队 tab 不应在外层布局重复出现"
-
+        assert grp._team_streaming_count == 1 and grp._selected
+        assert _outer_widgets(panel._list_layout) == [grp, panel._items[0]]
         assert _stretch_count(panel._list_layout) == 1
+        panel.update_tab_title(idx, "新标题")
+        panel.update_tab_capsule(idx, "leader")
+        panel.set_tab_team(idx, "")
+        row = panel._items[idx]
+        assert isinstance(row, TabItem) and row._streaming and row._selected
+        assert row._title == "新标题" and row._project_initials == "DF"
+        assert not row._team_mode and not row._role_text
+        assert "teamB" not in panel._team_groups
 
     def test_rebuild_heals_missing_stretch(self, panel):
         """历史损坏（stretch 丢失）时 rebuild 自愈：addStretch 重新创建"""
@@ -249,28 +254,27 @@ class TestTeamGroupLayout:
         assert _stretch_count(panel._list_layout) == 1
         outer = _outer_widgets(panel._list_layout)
         assert len(outer) == len({id(w) for w in outer}), f"移除后存在重复 widget: {outer}"
-        # 剩余团队 tab 仍在容器内
-        grp = panel._team_groups["teamD"]
-        inner = grp._team_inner_layout
-        inner_widgets = [inner.itemAt(i).widget() for i in range(inner.count())]
-        assert panel._items[1] in inner_widgets
-        assert len(inner_widgets) == 1
+        assert panel._team_groups["teamD"]._team_total == 1
+        assert panel._items[1]._title == "团队-2"
+        assert panel._item_team[1] == "teamD"
 
 
-def _team_inner_agents(panel, team_id: str) -> list:
-    """团队框内成员胶囊角色名列表（按视觉顺序）"""
-    grp = panel._team_groups[team_id]
-    inner = grp._team_inner_layout
-    agents = []
-    for i in range(inner.count()):
-        w = inner.itemAt(i).widget()
-        if w is not None:
-            agents.append((w._capsule_label.text() or "").strip())
-    return agents
+def _drawer_agents(panel, team_id: str) -> list:
+    """从侧栏记录构造实际抽屉使用的窗口摘要，检查顺序。"""
+    from types import SimpleNamespace
+
+    from app.widgets.team_member_tray import team_members
+
+    windows = [
+        SimpleNamespace(_team_agent_name=item._role_text, _window_id=f"win_{i}")
+        for i, item in enumerate(panel._items)
+        if panel._item_team[i] == team_id
+    ]
+    return [m.role for m in team_members(windows)]
 
 
 class TestTeamLeaderFirst:
-    """团队框内 leader 默认排第一个（其余成员保持添加顺序）"""
+    """团队抽屉中 leader 默认排第一个（其余成员保持添加顺序）"""
 
     def test_leader_is_first_when_added_last(self, panel):
         """leader 后加入也要置顶，其余成员顺序不变"""
@@ -279,7 +283,7 @@ class TestTeamLeaderFirst:
             panel.update_tab_capsule(idx, agent)
             panel.set_tab_team(idx, "teamL")
 
-        assert _team_inner_agents(panel, "teamL") == ["leader", "build", "plan"]
+        assert _drawer_agents(panel, "teamL") == ["leader", "build", "plan"]
 
     def test_leader_is_first_when_added_first(self, panel):
         """leader 先加入也置顶（结果一致）"""
@@ -288,7 +292,7 @@ class TestTeamLeaderFirst:
             panel.update_tab_capsule(idx, agent)
             panel.set_tab_team(idx, "teamL")
 
-        assert _team_inner_agents(panel, "teamL") == ["leader", "build", "review"]
+        assert _drawer_agents(panel, "teamL") == ["leader", "build", "review"]
 
     def test_no_leader_keeps_add_order(self, panel):
         """团队无 leader → 顺序保持添加顺序"""
@@ -297,7 +301,7 @@ class TestTeamLeaderFirst:
             panel.update_tab_capsule(idx, agent)
             panel.set_tab_team(idx, "teamL")
 
-        assert _team_inner_agents(panel, "teamL") == ["build", "plan", "review"]
+        assert _drawer_agents(panel, "teamL") == ["build", "plan", "review"]
 
     def test_multiple_leaders_all_top_keep_relative_order(self, panel):
         """多个 leader：全部置顶，leader 之间保持添加顺序，非 leader 顺序不变"""
@@ -306,7 +310,7 @@ class TestTeamLeaderFirst:
             panel.update_tab_capsule(idx, agent)
             panel.set_tab_team(idx, "teamL")
 
-        assert _team_inner_agents(panel, "teamL") == ["leader", "leader", "build", "plan", "review"]
+        assert _drawer_agents(panel, "teamL") == ["leader", "leader", "build", "plan", "review"]
 
     def test_leader_capsule_set_after_team_join_still_top(self, panel):
         """胶囊是在加入团队后才补设的常见时序：加入时无胶囊 → 设置胶囊即置顶"""
@@ -320,7 +324,7 @@ class TestTeamLeaderFirst:
         panel.update_tab_capsule(idx, "leader")
         panel.set_tab_team(idx, "teamL")
 
-        assert _team_inner_agents(panel, "teamL") == ["leader", "build", "plan"]
+        assert _drawer_agents(panel, "teamL") == ["leader", "build", "plan"]
 
 
 class TestUIPluginRowPositionMenu:
@@ -367,7 +371,7 @@ class TestUIPluginRowPositionMenu:
         assert received == [("card_x", "full"), ("card_x", "left")]
 
     def test_refresh_ui_plugins_position_requested_connected(self, panel, qtbot):
-        """refresh_ui_plugins 后系统/自定义插件行的 positionRequested 均已连接处理函数"""
+        """系统插件行与自定义插件弹窗均可调整浮动卡位置"""
         cards = {
             "sys_card": MagicMock(title="系统卡", plugin_name="sys_plugin", metadata={}),
             "custom_card": MagicMock(title="自定义卡", plugin_name="custom_plugin", metadata={}),
@@ -404,10 +408,14 @@ class TestUIPluginRowPositionMenu:
             panel.refresh_ui_plugins()
             # 真实 emit 信号 → 已连接的 handler → move_floating_card 被调用
             panel._system_plugin_buttons[0].positionRequested.emit("sys_card", "top")
-            panel._custom_plugin_buttons[0].positionRequested.emit("custom_card", "right")
+            with patch("app.widgets.tab_panel._PluginGridMenu") as menu:
+                menu.return_value.width.return_value = menu.return_value.height.return_value = 100
+                panel._show_custom_plugin_menu()
+                _, entries, _, _, on_context = menu.call_args.args
+                on_context(entries[0][2], ("position", "right"))
 
         assert len(panel._system_plugin_buttons) == 1
-        assert len(panel._custom_plugin_buttons) == 1
+        assert len(panel._custom_plugin_entries) == 1
 
         assert fake_registry.move_floating_card.call_args_list == [
             (("sys_card", "top"), {"main_widget": fake_win}),
@@ -557,7 +565,7 @@ class TestPluginEntryGroupResolve:
             panel.refresh_ui_plugins()
 
         assert [row._card_id for row in panel._system_plugin_buttons] == ["shadow_card"]
-        assert [row._card_id for row in panel._custom_plugin_buttons] == ["user_card"]
+        assert [entry[1] for entry in panel._custom_plugin_entries] == ["user_card"]
 
     def test_pinned_plugin_moves_to_system_top(self, panel, isolated_app_state):
         """被固定的用户插件：进常驻区且置顶（即使标题字母序靠后）"""
@@ -585,7 +593,7 @@ class TestPluginEntryGroupResolve:
 
         # 固定项置顶：排在系统条目之前（标题字母序靠后也不影响）
         assert [row._card_id for row in panel._system_plugin_buttons] == ["pinned_card", "sys_card"]
-        assert panel._custom_plugin_buttons == []
+        assert panel._custom_plugin_entries == []
 
 
 class TestUIPluginRowPinMenu:
@@ -690,18 +698,22 @@ class TestPluginPinFlow:
             patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
         ):
             panel.refresh_ui_plugins()
-            assert [r._card_id for r in panel._custom_plugin_buttons] == ["custom_card"]
+            assert [entry[1] for entry in panel._custom_plugin_entries] == ["custom_card"]
 
-            # 固定：行信号（已连接）→ 写 app_state → 刷新后条目进常驻区
-            panel._custom_plugin_buttons[0].pinToggled.emit("custom_plugin")
+            # 固定：弹窗右键 → 写 app_state → 刷新后条目进常驻区
+            with patch("app.widgets.tab_panel._PluginGridMenu") as menu:
+                menu.return_value.width.return_value = menu.return_value.height.return_value = 100
+                panel._show_custom_plugin_menu()
+                _, entries, _, _, on_context = menu.call_args.args
+                on_context(entries[0][2], ("pin", "custom_plugin"))
             assert isolated_app_state.get("pinned_plugins") == ["custom_plugin"]
             assert [r._card_id for r in panel._system_plugin_buttons] == ["custom_card"]
-            assert panel._custom_plugin_buttons == []
+            assert panel._custom_plugin_entries == []
 
             # 取消固定：行已重建，从新行再发
             panel._system_plugin_buttons[0].pinToggled.emit("custom_plugin")
             assert isolated_app_state.get("pinned_plugins") == []
-            assert [r._card_id for r in panel._custom_plugin_buttons] == ["custom_card"]
+            assert [entry[1] for entry in panel._custom_plugin_entries] == ["custom_card"]
 
     def test_custom_plugin_row_has_single_tooltip_filter(self, panel):
         """插件扩展行只挂行级一份 tooltip filter，图标不得再单独挂（双 tooltip 回归）

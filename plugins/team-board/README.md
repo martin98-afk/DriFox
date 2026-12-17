@@ -14,11 +14,15 @@ team_task(action="update", task_id="T-001", status="in_progress", progress=60)
 team_task(action="update", task_id="T-001", status="completed")
 ```
 
-示例假定创建操作返回了 `T-001`。通过 `team_task(action="list")` 可读取全队当前清单。指派会通知新负责人。改派时，仍在本团队的原负责人也会收到解除指派邮件。每次负责人变更会在任务详情中记录变更时间、操作人和交接双方，列表分别显示负责人和提交完成的成员。后续讨论可继续用 `team_send_message(task_id="T-001", ...)`。返回 `notification="queued"` 表示任务已保存，成员的邮箱监听器会自动重试。
+示例假定创建操作返回了 `T-001`。通过 `team_task(action="list")` 可读取最近更新的 20 条任务。列表和 `since_version` 变更结果使用紧凑 Markdown 清单，首行元数据为 `v` 版本、`n` 匹配总数、`f` 当前偏移、`m` 是否还有下一页；变更结果还显示 `since` 游标和 `r` 是否需要刷新。每项列出编号、任务、状态、进度和负责人，有数据时再附完成人、前置项、就绪状态、阻塞原因或改派记录。可用 `task_id` 精确查询、`status` / `assignee` 筛选，并用 `offset` 和 `limit` 分页。`m=true` 时保持 `since_version` 不变并递增 `offset` 读完本批变更，再将 `v` 用作下一游标。创建、更新和邮件分页回执仍返回 JSON。指派会通知新负责人。改派时，仍在本团队的原负责人也会收到解除指派邮件。每次负责人变更会在任务详情中记录变更时间、操作人和交接双方。后续讨论可继续用 `team_send_message(task_id="T-001", ...)`。返回 `notification="queued"` 表示任务已保存，成员的邮箱监听器会自动重试。
 
 留空负责人可创建待认领任务。成员调用 `team_task(action="claim", task_id="T-001")` 即可认领，待处理项进入进行中。多人同时认领时只有第一位成功。成员通过 `progress` 上报整数百分比，新任务从 0% 开始，旧任务未知进度显示为 “—”。显式标为 `completed` 后自动记为 100%，记录完成人和时间，锁定标题、负责人、状态和进度。
 
-完成回执中，`changed=true, outcome="completed"` 表示本次提交完成；`changed=false, outcome="already_completed"` 表示此前已完成，完成人和时间取自首次完成记录。同批重复调用团队任务工具按调用顺序执行，清单和看板按编号的数值升序展示。旧任务从升级后的第一次变更开始积累交接记录。
+任务可通过 `depends_on=["T-001"]` 声明前置项。依赖编号须指向已存在任务，不能形成循环；前置项完成前，系统不会投递开工邮件，也不允许认领、开始或完成任务。完成前置项会自动投递已就绪的指派。删除仍被其他任务依赖的任务前，先删除或调整依赖方。阻塞原因可通过 `blocked_reason` 保存。
+
+完成回执中，`changed=true, outcome="completed"` 表示本次提交完成；`changed=false, outcome="already_completed"` 表示此前已完成，完成人和时间取自首次完成记录。同批重复调用团队任务工具按调用顺序执行，看板按编号升序展示。工具列表按最近更新时间排序。传 `since_version` 可读取版本之后的任务变更。变更清单每行显示版本、编号、变更类型和任务摘要；删除任务标为“删除”。首行 `m=true` 时保持原 `since_version` 并递增 `offset`，读完后再将响应 `v` 用作新游标。`r=true` 表示变更历史不完整，需要重新读取当前列表。日志最多保留 256 项，升级前的任务变更不可补查。
+
+团队邮件超过注入上限时会保留开头和结尾。可用 `team_task(action="read_mail", task_id="mail_…", offset=0)` 分页读取完整正文；响应中的 `next` 非空时将该值传回 `offset` 读取下一段。邮件读取只允许访问当前成员自己的邮箱。
 
 本团队成员可用 `team_task(action="delete", task_id="T-001")` 删除指定任务，包括已完成的测试任务。编号永久保留给原任务，关联邮件仍能按原编号查看。
 

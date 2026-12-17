@@ -148,11 +148,20 @@ class ContextBudgetAllocator:
 
         # 处理历史消息
         normalized_session_messages = consolidate_messages(session.get_context_messages())
-        # 剔除流式中途落盘的残缺回复（_partial）：那是进程崩溃/强杀留下的半截
-        # 内容，正常结束的回复不会有该标记（会被 worker 的完整消息替换）。
-        # 不清掉就会把半截话当正常历史发给模型，续写时接在半句后面。
+        # 声明整次请求投影的插件需要看到最新提问、工具定义和续轮。保留原文交给 worker，
+        # 避免此处先压缩一次，真正发送时又按缩短后的消息索引生成检查点。
+        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry, tier_snapshot_key
+
+        if self._pipeline is None and ContextPolicyRegistry.get_instance().projects_requests():
+            from app.core.context.request import request_history
+
+            messages.extend(request_history(normalized_session_messages))
+            return messages
+
+        # 剔除流式中途落盘的残缺回复，防止续写时接在半句话后面。
         if any(m.get("_partial") for m in normalized_session_messages):
             normalized_session_messages = [m for m in normalized_session_messages if not m.get("_partial")]
+
         latest_user_message = ""
         latest_user_timestamp = ""
         params = {}
@@ -169,10 +178,14 @@ class ContextBudgetAllocator:
         budget = self._allocate_history_budget(full_system_content, llm_config)
         # [PERF T33] 发送前处理缓存：cascade 输出在同一消息版本 + 同一预算/模型/
         # 截断参数下结果确定，而一次发送会经多次调用（主发送 + 工具迭代回环）。
-        # 长会话下是 100-300ms 级开销。命中条件 7 元组全等，任一变化即 miss。
+        # 长会话下是 100-300ms 级开销。命中条件包含当前处理步骤及其配置，任一变化即 miss。
         # filtered_history 过滤留在缓存外（对 cascade 输出原地筛选，不回写缓存）。
         tool_result_max_len = resolve_tool_result_max_len(llm_config)
+        policy_key = ()
+        if self._pipeline is None:
+            policy_key = tier_snapshot_key(ContextPolicyRegistry.get_instance().resolve_chain("send"))
         prep_key = (
+            policy_key,
             getattr(session, "_messages_version", -1),
             len(history_messages),
             history_messages[0].get("timestamp", "") if history_messages else "",

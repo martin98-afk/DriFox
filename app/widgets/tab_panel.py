@@ -11,14 +11,15 @@ import math as _math
 import os
 import re
 import sys
+from dataclasses import dataclass
 from functools import lru_cache
 
 # ── 模块级缓存：避免 paintEvent 中反复解析 rgba 字符串 ──
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal, pyqtProperty, QPropertyAnimation, QVariantAnimation
-from PyQt5.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap, QPen
+from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal, QVariantAnimation
+from PyQt5.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap, QPen
 from PyQt5.QtGui import (
     QColor as _QColor,
 )
@@ -33,16 +34,13 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
-    QPushButton,
     QScrollArea,
+    QPushButton,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
-)
-from qfluentwidgets import (
-    ScrollArea,
 )
 from app.plugins.registries.sidebar_entries import (
     BUILTIN_ENTRY_CUSTOM_PLUGINS as _BUILTIN_ENTRY_CUSTOM_PLUGINS,
@@ -77,7 +75,7 @@ from app.utils.design_tokens import (
 from app.utils.motion import retarget
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
-from app.widgets.cards.settings.gitee_card import GiteeAccountRow
+from app.widgets.cards.settings.personal_account_row import PersonalAccountRow
 from app.widgets.elided_label import _ElidedLabel
 from app.widgets.rounded_menu import RoundedMenu
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
@@ -132,6 +130,22 @@ def _parse_rgba(rgba_str: str) -> _QColor:
 
 # 主题前景色同时用于页签和侧栏行的低透明度底色。
 _ROW_TINT = _parse_rgba(Colors.TEXT_PRIMARY)
+# 选中态统一用主题 accent：行底淡色 + 左侧 2px 指示条。
+_ACCENT_TINT = _parse_rgba(Colors.TEXT_ACCENT)
+
+
+def _tint_pixmap(pm: QPixmap, color) -> QPixmap:
+    """把图标像素整体染成 color（保留 alpha）；用于「新建对话」强调图标。"""
+    from PyQt5.QtGui import QImage
+
+    img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+    painter = QPainter(img)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(img.rect(), QColor(color))
+    painter.end()
+    out = QPixmap.fromImage(img)
+    out.setDevicePixelRatio(pm.devicePixelRatio())
+    return out
 
 # ── 对话页面板显示模式 ──
 PANEL_MODE_LIST = "list"  # 列表模式（默认）：已打开对话页 + 团队框平铺
@@ -184,8 +198,9 @@ def _invalidate_cached_colors():
 
     含项目头像缓存：其颜色现为主题感知，切主题必须整体作废重算。
     """
-    global _ROW_TINT
+    global _ROW_TINT, _ACCENT_TINT
     _ROW_TINT = _parse_rgba(Colors.TEXT_PRIMARY)
+    _ACCENT_TINT = _parse_rgba(Colors.TEXT_ACCENT)
     _PROJECT_ICON_CACHE.clear()
     try:
         from app.utils.project_meta import invalidate_color_cache
@@ -197,6 +212,103 @@ def _invalidate_cached_colors():
 
 # 团队 leader 角色名：团队框内默认置顶
 _LEADER_AGENT = "leader"
+
+
+@dataclass(slots=True, eq=False)
+class _TeamTabState:
+    """团队成员侧栏状态。成员加入团队后不再持有隐藏 TabItem 和其 Qt 子控件。"""
+
+    _title: str
+    _project_initials: str = ""
+    _project_color: str = ""
+    _project_text_color: str = ""
+    _streaming: bool = False
+    _stream_error: bool = False
+    _question: bool = False
+    _team_mode: bool = True
+    _compact: bool = False
+    _tree_row: bool = False
+    _capsule_color: str = ""
+    _member_time_text: str = ""
+    _role_text: str = ""
+    _unified_title: str = ""
+    _sub_text: str = ""
+    _sub_time: str = ""
+    _pinned: bool = False
+    _selected: bool = False
+
+    @classmethod
+    def from_item(cls, item: "TabItem") -> "_TeamTabState":
+        return cls(
+            _title=item._title,
+            _project_initials=item._project_initials,
+            _project_color=item._project_color,
+            _project_text_color=item._project_text_color,
+            _streaming=item._streaming,
+            _stream_error=item._stream_error,
+            _question=item._question,
+            _team_mode=item._team_mode,
+            _compact=item._compact,
+            _tree_row=item._tree_row,
+            _capsule_color=item._capsule_color,
+            _member_time_text=item._member_time_text,
+            _role_text=item._role_text,
+            _unified_title=item._unified_title,
+            _sub_text=item._sub_text,
+            _sub_time=item._sub_time_text,
+            _pinned=item._pinned,
+            _selected=item._selected,
+        )
+
+    def set_compact(self, compact: bool) -> None:
+        self._compact = bool(compact)
+
+    def set_tree_row(self, on: bool) -> None:
+        self._tree_row = bool(on)
+
+    def set_selected(self, selected: bool) -> None:
+        self._selected = bool(selected)
+
+    def set_title(self, title: str) -> None:
+        self._title = str(title or "")
+
+    def set_project(self, initials: str, color_rgba: str, text_color: str = "") -> None:
+        self._project_initials = initials
+        self._project_color = color_rgba
+        self._project_text_color = text_color
+
+    def set_team_mode(self, team_mode: bool) -> None:
+        self._team_mode = bool(team_mode)
+
+    def set_capsule(self, text: str, color: str = "") -> None:
+        self._role_text = str(text or "")
+        self._capsule_color = color or (
+            f"hsl({_stable_text_hue(self._role_text)}, 65%, 50%)" if self._role_text else ""
+        )
+
+    def clear_capsule(self) -> None:
+        self._role_text = ""
+        self._capsule_color = ""
+
+    def set_unified_title(self, title: str) -> None:
+        self._unified_title = str(title or "").strip()
+
+    def set_member_time(self, text: str) -> None:
+        self._member_time_text = str(text or "")
+
+    def set_tree_subtitle(self, text: str, time_text: str = "") -> None:
+        self._sub_text = str(text or "")
+        self._sub_time = str(time_text or "")
+
+    def set_pinned(self, pinned: bool) -> None:
+        self._pinned = bool(pinned)
+
+    def set_streaming(self, streaming: bool, error: bool = False) -> None:
+        self._streaming = bool(streaming)
+        self._stream_error = bool(error)
+
+    def set_question(self, question: bool) -> None:
+        self._question = bool(question)
 
 # 错误态红条颜色
 _CACHED_ERROR_RED = _QColor(220, 50, 50)
@@ -521,7 +633,7 @@ class _SidebarRow(QFrame):
         self.update()
 
     def _refresh_tint(self):
-        target = 0.14 if self._selected else 0.06 if self._hovered else 0.0
+        target = 0.12 if self._selected else 0.06 if self._hovered else 0.0
         if not self.isVisible():
             if self._tint_anim is not None:
                 self._tint_anim.stop()
@@ -548,15 +660,124 @@ class _SidebarRow(QFrame):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        painter = None
         if self._tint_alpha > 0:
-            painter = QPainter(self)
-            painter.setRenderHint(QPainter.Antialiasing)
-            tint = QColor(_ROW_TINT)
+            if painter is None:
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.Antialiasing)
+            tint = QColor(_ACCENT_TINT if self._selected else _ROW_TINT)
             tint.setAlphaF(self._tint_alpha)
             painter.setBrush(tint)
             painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 7, 7)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
+            if self._selected and not getattr(self, "_compact", False):
+                bar = QColor(_ACCENT_TINT)
+                painter.setBrush(bar)
+                painter.drawRoundedRect(QRectF(2.0, (self.height() - 16) / 2.0, 2.0, 16.0), 1.0, 1.0)
+        if painter is not None:
+            painter.end()
 
+
+class _InsetHLine(QWidget):
+    """左右内缩的 1px 分隔线（随主题取 DIVIDER_COLOR）；paintEvent 实时读 token。"""
+
+    def __init__(self, parent=None, top: int = 0, bottom: int = 0, inset: int = 14):
+        super().__init__(parent)
+        self._top = int(top)
+        self._bottom = int(bottom)
+        self._inset = int(inset)
+        self.setFixedHeight(1 + self._top + self._bottom)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        c = _parse_rgba(Colors.DIVIDER_COLOR)
+        w = max(0, self.width() - self._inset * 2)
+        painter.fillRect(QRect(self._inset, self._top, w, 1), c)
+        painter.end()
+
+class _UpdateReadyRow(_SidebarRow):
+    """侧栏底部「更新已就绪」行：icon + 版本号文案，点击立即安装已下载的更新。
+
+    只在自动检查（静默后台下载）完成后出现，位于分隔线与账户栏之间；
+    发现新版本时不弹任何 InfoBar，就绪才提示。
+    """
+
+    clicked = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("updateReadyRow")
+        self._version = ""
+        self._compact = False
+        layout = QHBoxLayout(self)
+        # 边距/间距比其它侧栏行紧 2px：字号档位较大时「v0.8.0 已就绪」才放得下
+        layout.setContentsMargins(4, 1 if _IS_MAC else 3, 4, 1 if _IS_MAC else 3)
+        layout.setSpacing(6)
+        self.setMinimumHeight(26 if _IS_MAC else 30)
+        self._icon_label = QLabel(self)
+        self._icon_label.setStyleSheet("background: transparent;")
+        layout.addWidget(self._icon_label)
+        self._version_label = QLabel("", self)
+        self._version_label.setStyleSheet("background: transparent;")
+        layout.addWidget(self._version_label)
+        # 状态文案独立一段：字号档位较大时只允许尾部省略，版本号始终完整
+        self._state_label = _ElidedLabel("已就绪", self, elide_mode=Qt.ElideRight)
+        # 行级 tooltip 已覆盖整行几何；标签再挂一份会双弹（同 UIPluginRow 约定）
+        self._state_label.setToolTip("")
+        layout.addWidget(self._state_label, 1)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setVisible(False)
+        self.refresh_style()
+
+    def set_update(self, version: str) -> None:
+        """设置待安装版本号（空串 = 隐藏整行）"""
+        self._version = str(version or "")
+        if not self._version:
+            self.setVisible(False)
+            return
+        text = self._version if self._version.lower().startswith("v") else f"v{self._version}"
+        self._version_label.setText(text)
+        self.setToolTip(f"点击立即安装 {text}")
+        self.setAccessibleName(f"安装新版本 {text}")
+        self.setVisible(True)
+
+    def set_compact(self, compact: bool) -> None:
+        """侧栏收起态：只留 icon 并居中（46px 窄条放不下文案）"""
+        self._compact = compact
+        self._version_label.setVisible(not compact)
+        self._state_label.setVisible(not compact)
+        layout = self.layout()
+        if compact:
+            layout.setContentsMargins(0, 4, 0, 4)
+            layout.setAlignment(self._icon_label, Qt.AlignHCenter)
+        else:
+            layout.setContentsMargins(4, 1 if _IS_MAC else 3, 4, 1 if _IS_MAC else 3)
+            layout.setAlignment(self._icon_label, Qt.Alignment())
+
+    def refresh_style(self) -> None:
+        """主题/字号变化后重刷图标与文案色"""
+        Colors.refresh()
+        size = scale_icon_size(16)
+        self._icon_label.setFixedSize(size, size)
+        self._icon_label.setPixmap(get_icon(FIF.UPDATE.value).pixmap(size, size))
+        self._version_label.setFont(get_unified_font(11))
+        set_style_sheet_if_changed(
+            self._version_label,
+            f"color: {Colors.TEXT_ACCENT}; background: transparent; "
+            f"{get_font_family_css()} {font_size_css(11)}",
+        )
+        self._state_label.setFont(get_unified_font(11))
+        set_style_sheet_if_changed(
+            self._state_label,
+            f"color: {Colors.TEXT_SECONDARY_HOVER}; background: transparent; "
+            f"{get_font_family_css()} {font_size_css(11)}",
+        )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
 
 class _PluginGridMenu(RoundedMenu):
     """自定义插件弹窗：网格（图标 + 名称）+ 底部「创建自己的插件」。
@@ -763,15 +984,13 @@ class TabItem(_SidebarRow):
         self._capsule_color = ""  # 胶囊颜色（无项目数据时兜底首字图标用同色）
         self._member_time_text = ""  # 团队模式成员行右侧「最后活动时间」（替代标题）
         self._role_text = ""  # 团队角色名原文（标签省略后 text() 不回原文，取首字/提示用这个）
+        self._sub_text = ""
+        self._sub_time_text = ""
         self._unified_title = ""  # 团队统一任务标题（折叠态 tooltip / 成员行标题统一用）
         self._compact_saved = None  # 紧凑态恢复现场（展开时逐控件配对还原）
         self._panel = panel  # TabPanel 引用，用于读取 _anim_phase
         # ── 关闭按钮二次确认（内联确认，参照 worktree_section）──
         self._confirming_close = False  # 关闭确认态（首次点击进入，二次点击真正关闭）
-        self._close_timer = QTimer(self)  # 确认超时自动取消
-        self._close_timer.setSingleShot(True)
-        self._close_timer.setInterval(3000)
-        self._close_timer.timeout.connect(self._cancel_close_confirm)
         # 树行化副行（预览 · 时间）与置顶态（由 TabPanel 逐帧同步）
         self._sub_text = ""
         self._pinned = False
@@ -794,7 +1013,7 @@ class TabItem(_SidebarRow):
         self._hide_timer.timeout.connect(self._maybe_hide_hover_card)
         self._setup_ui()
         # 团队模式下标题隐藏、角色名（_capsule_label）接管文本区，两者都要监听
-        for _w in (self._icon_widget, self._title_label, self._capsule_label):
+        for _w in (self._icon_widget, self._title_label):
             _w.installEventFilter(self)
 
     def _setup_ui(self):
@@ -821,18 +1040,6 @@ class TabItem(_SidebarRow):
         # 外框恒留状态环位（折叠/展开都画环），方块尺寸由 block_inset 恒定
         self._apply_compact_icon_box(False)
 
-        # ── 团队成员身份文字（默认隐藏）──
-        # 用 _ElidedLabel 而非 QLabel：角色名可长达 root-cause-analyst /
-        # regression-guard，QLabel(Minimum) 的 minimumSizeHint=完整文本宽，
-        # 会把行撑出面板可视区（时间/header hover 按钮被裁、按不到）。
-        # ElidedLabel(Ignored) 超宽自动省略，tooltip 保留全名。
-        # 角色名超宽省略保留**后缀**（…-analyst / …-guard）：团队角色的区分点
-        # 在尾段，中间/末尾省略会把差异最大的部分吃掉。
-        self._capsule_label = _ElidedLabel("", self, elide_mode=Qt.ElideLeft)
-        self._capsule_label.setVisible(False)
-        self._capsule_label.setFixedHeight(20)
-        layout.addWidget(self._capsule_label)
-
         # 文本区（两行式主体）：标题 / 副行（树行化时显示预览·时间）
         self._body = QWidget(self)
         self._body.setStyleSheet("background: transparent;")
@@ -847,53 +1054,33 @@ class TabItem(_SidebarRow):
         self._title_label = _ElidedLabel(self._title, self._body, elide_mode=Qt.ElideRight, hover_scroll=True)
         body_layout.addWidget(self._title_label)
 
-        # 副行（树行化才显示）：预览·工作树名 | 相对时间（右对齐）
-        self._sub_row = QWidget(self._body)
-        self._sub_row.setStyleSheet("background: transparent;")
-        _sub_layout = QHBoxLayout(self._sub_row)
-        _sub_layout.setContentsMargins(0, 0, 0, 0)
-        _sub_layout.setSpacing(6)
-        self._sub_label = _ElidedLabel("", self._sub_row)
-        self._sub_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        _sub_layout.addWidget(self._sub_label, 1)
-        self._sub_time = QLabel("", self._sub_row)
-        self._sub_time.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
-        self._sub_time.setStyleSheet("background: transparent;")
-        _sub_layout.addWidget(self._sub_time, 0)
-        self._sub_row.setVisible(False)
-        body_layout.addWidget(self._sub_row)
         layout.addWidget(self._body, 1)
 
-        # 团队模式成员行右侧时间（替代标题：整个团队只保留一个任务标题，
-        # 成员行用最后活动时间表达「谁刚干过活」，标题文本交给团队框 header）
-        self._member_time = QLabel("", self)
-        self._member_time.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
-        self._member_time.setStyleSheet("background: transparent;")
-        self._member_time.setVisible(False)
-        layout.addWidget(self._member_time)
         self._apply_title_style()
 
-        # 图钉（树行化才显示）：置顶后常显，否则 hover 才显；点击切置顶
-        self._pin_btn = TransparentToolButton(self)
-        self._pin_btn.setFixedSize(20, 20)
-        self._pin_btn.setIconSize(QSize(scale_icon_size(14), scale_icon_size(14)))
-        self._pin_btn.setCursor(Qt.PointingHandCursor)
-        self._pin_btn.setVisible(False)
-        self._pin_btn.setAttribute(Qt.WA_NoMousePropagation, True)
-        self._pin_btn.clicked.connect(lambda *_a: self.pinToggleRequested.emit())
-        layout.addWidget(self._pin_btn)
-
-        # 关闭按钮（与主标题栏一致的 AppIcon.CLOSE，支持内联二次确认）
-        self._close_btn = TransparentToolButton(self)
-        self._close_btn.setIcon(FIF.CLOSE)
-        self._close_btn.setFixedSize(20, 20)
-        self._close_btn.setVisible(False)
-        self._close_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        self._close_btn_orig_ss = self._close_btn.styleSheet()  # 保存 qfluentwidgets 全局样式，确认态恢复时还原
-        self._close_btn.clicked.connect(self._on_close_btn_clicked)
-        layout.addWidget(self._close_btn)
         if _IS_MAC:
             self._refresh_row_height()
+
+    def __getattr__(self, name):
+        # 保留旧的内部控件访问接口，按需创建可选的行控件。
+        if name == "_capsule_label":
+            self._ensure_capsule_label()
+            return object.__getattribute__(self, name)
+        if name in ("_sub_row", "_sub_label", "_sub_time"):
+            self._ensure_sub_row()
+            return object.__getattribute__(self, name)
+        if name == "_member_time":
+            self._ensure_member_time()
+            return object.__getattribute__(self, name)
+        if name == "_pin_btn":
+            self._ensure_pin_button()
+            return object.__getattribute__(self, name)
+        if name in ("_close_btn", "_close_btn_orig_ss"):
+            self._ensure_close_button()
+            return object.__getattribute__(self, name)
+        if name == "_close_timer":
+            return self._ensure_close_timer()
+        raise AttributeError(name)
 
     def _apply_title_style(self):
         """应用标题样式：使用系统字体 + 缩放字号 + 当前主题色
@@ -909,46 +1096,55 @@ class TabItem(_SidebarRow):
         size = 12 if self._tree_row else 13
         # 直接通过 setFont 强制应用字体（避开 stylesheet 继承坑）
         # [PERF] 同字体短路：setFont 即使字体完全不变也会走 fontChange →
-        # 布局失效重算（全量标签项 × 3 个 QLabel）；比较值后再设，
+        # 布局失效重算；比较值后再设，
         # 与 apply_font_size_to_widget 的短路写法一致。
         _tf = get_unified_font(size)
+        _tf.setWeight(QFont.DemiBold if self._selected else QFont.Normal)
         if self._title_label.font() != _tf:
             self._title_label.setFont(_tf)
         # 颜色随主题刷新（字体同一行写也能 setFont，但颜色走 stylesheet 更稳）
-        # 同串短路：主题刷新会遍历**全部**标签项，N 个标签 × 3 次 setStyleSheet
-        # 的 repolish 是多标签拖慢主题刷新的直接来源之一。
+        # 同串短路：主题刷新遍历全部标签项时，避免重复 repolish。
         set_style_sheet_if_changed(
             self._title_label,
-            f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(size)}",
+            f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(size)};"
+            f" font-weight: {600 if self._selected else 400};",
         )
         _sf = get_unified_font(10)
-        if self._sub_label.font() != _sf:
-            self._sub_label.setFont(_sf)
-        set_style_sheet_if_changed(
-            self._sub_label,
-            f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
-        )
-        if self._sub_time.font() != _sf:
-            self._sub_time.setFont(_sf)
-        set_style_sheet_if_changed(
-            self._sub_time,
-            f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
-        )
-        if self._member_time.font() != _sf:
-            self._member_time.setFont(_sf)
-        set_style_sheet_if_changed(
-            self._member_time,
-            f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
-        )
+        sub_label = self.__dict__.get("_sub_label")
+        if sub_label is not None:
+            if sub_label.font() != _sf:
+                sub_label.setFont(_sf)
+            set_style_sheet_if_changed(
+                sub_label,
+                f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
+            )
+        sub_time = self.__dict__.get("_sub_time")
+        if sub_time is not None:
+            if sub_time.font() != _sf:
+                sub_time.setFont(_sf)
+            set_style_sheet_if_changed(
+                sub_time,
+                f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
+            )
+        member_time = self.__dict__.get("_member_time")
+        if member_time is not None:
+            if member_time.font() != _sf:
+                member_time.setFont(_sf)
+            set_style_sheet_if_changed(
+                member_time,
+                f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(10)};",
+            )
         # 团队身份文字（原彩色胶囊改为普通文字：角色名半透明，不抢标题/时间）
-        _role_font = get_unified_font(12)
-        if self._capsule_label.font() != _role_font:
-            self._capsule_label.setFont(_role_font)
-        set_style_sheet_if_changed(
-            self._capsule_label,
-            f"color: {Colors.TEXT_SECONDARY}; background: transparent; "
-            f"{get_font_family_css()} {font_size_css(12)};",
-        )
+        capsule_label = self.__dict__.get("_capsule_label")
+        if capsule_label is not None:
+            _role_font = get_unified_font(12)
+            if capsule_label.font() != _role_font:
+                capsule_label.setFont(_role_font)
+            set_style_sheet_if_changed(
+                capsule_label,
+                f"color: {Colors.TEXT_SECONDARY}; background: transparent; "
+                f"{get_font_family_css()} {font_size_css(12)};",
+            )
         # 行尾文案按当前状态重新上色（主题刷新会抹掉状态色）
         self._sync_member_tail()
 
@@ -971,9 +1167,96 @@ class TabItem(_SidebarRow):
             self._apply_compact_icon()
         self.update()
 
+    def _ensure_capsule_label(self):
+        if self.__dict__.get("_capsule_label") is not None:
+            return
+        label = _ElidedLabel("", self, elide_mode=Qt.ElideLeft)
+        label.setVisible(False)
+        label.setFixedHeight(20)
+        self._capsule_label = label
+        self.layout().insertWidget(self.layout().indexOf(self._body), label)
+        label.installEventFilter(self)
+        self._apply_title_style()
+
+    def _ensure_sub_row(self):
+        if self.__dict__.get("_sub_row") is not None:
+            return
+        self._sub_row = QWidget(self._body)
+        self._sub_row.setStyleSheet("background: transparent;")
+        sub_layout = QHBoxLayout(self._sub_row)
+        sub_layout.setContentsMargins(0, 0, 0, 0)
+        sub_layout.setSpacing(6)
+        self._sub_label = _ElidedLabel(self._sub_text, self._sub_row)
+        self._sub_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        sub_layout.addWidget(self._sub_label, 1)
+        self._sub_time = QLabel(self._sub_time_text, self._sub_row)
+        self._sub_time.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        self._sub_time.setStyleSheet("background: transparent;")
+        sub_layout.addWidget(self._sub_time, 0)
+        self._sub_time.setVisible(bool(self._sub_time_text))
+        self._sub_row.setVisible(False)
+        self._body_layout.addWidget(self._sub_row)
+        self._apply_title_style()
+
+    def _ensure_member_time(self):
+        if self.__dict__.get("_member_time") is not None:
+            return
+        self._member_time = QLabel("", self)
+        self._member_time.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        self._member_time.setStyleSheet("background: transparent;")
+        self._member_time.setVisible(False)
+        self.layout().addWidget(self._member_time)
+        self._apply_title_style()
+
+    def _ensure_pin_button(self):
+        if self.__dict__.get("_pin_btn") is not None:
+            return
+        self._pin_btn = TransparentToolButton(self)
+        self._pin_btn.setFixedSize(20, 20)
+        self._pin_btn.setIconSize(QSize(scale_icon_size(14), scale_icon_size(14)))
+        self._pin_btn.setCursor(Qt.PointingHandCursor)
+        self._pin_btn.setVisible(False)
+        self._pin_btn.setAttribute(Qt.WA_NoMousePropagation, True)
+        self._pin_btn.clicked.connect(lambda *_a: self.pinToggleRequested.emit())
+        close = self.__dict__.get("_close_btn")
+        if close is not None:
+            self.layout().insertWidget(self.layout().indexOf(close), self._pin_btn)
+        else:
+            self.layout().addWidget(self._pin_btn)
+
+    def _ensure_close_button(self):
+        if self.__dict__.get("_close_btn") is not None:
+            return
+        self._close_btn = TransparentToolButton(self)
+        self._close_btn.setIcon(FIF.CLOSE)
+        self._close_btn.setFixedSize(20, 20)
+        self._close_btn.setVisible(False)
+        self._close_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self._close_btn_orig_ss = self._close_btn.styleSheet()
+        self._close_btn.clicked.connect(self._on_close_btn_clicked)
+        pin_btn = self.__dict__.get("_pin_btn")
+        if pin_btn is None:
+            self.layout().addWidget(self._close_btn)
+        else:
+            self.layout().insertWidget(self.layout().indexOf(pin_btn), self._close_btn)
+
+    def _ensure_close_timer(self):
+        timer = self.__dict__.get("_close_timer")
+        if timer is not None:
+            return timer
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(3000)
+        timer.timeout.connect(self._cancel_close_confirm)
+        self._close_timer = timer
+        return timer
+
     def set_selected(self, selected: bool):
+        if self._selected == selected:
+            return
         self._selected = selected
         self._refresh_tint()
+        self._apply_title_style()
 
     def set_streaming(self, streaming: bool, error: bool = False):
         self._streaming = streaming
@@ -1031,7 +1314,11 @@ class TabItem(_SidebarRow):
         标题 label 自带 hover 横向滚动（_ElidedLabel hover_scroll），这里只
         旁听 Enter/Leave，绝不 consume 事件，滚动照常工作。
         """
-        if obj is self._icon_widget or obj is self._title_label or obj is self._capsule_label:
+        if (
+            obj is self._icon_widget
+            or obj is self._title_label
+            or obj is self.__dict__.get("_capsule_label")
+        ):
             t = event.type()
             if t in (QEvent.Enter, QEvent.HoverEnter):
                 self._hide_timer.stop()
@@ -1225,14 +1512,19 @@ class TabItem(_SidebarRow):
         if on:
             self.layout().setContentsMargins(tree_content_left(), 5, _SCROLLBAR_RESERVE, 5)
             self._icon_widget.setVisible(False)
+            self._ensure_sub_row()
             self._sub_row.setVisible(True)
-            self._close_btn.setVisible(False)  # hover 才显（enterEvent）
+            close_btn = self.__dict__.get("_close_btn")
+            if close_btn is not None:
+                close_btn.setVisible(False)  # hover 才显（enterEvent）
             self._sync_pin()
         else:
             row_pad = 2 if _IS_MAC else 4
             self.layout().setContentsMargins(8, row_pad, 4, row_pad)
             self._sub_row.setVisible(False)
-            self._pin_btn.setVisible(False)
+            pin_btn = self.__dict__.get("_pin_btn")
+            if pin_btn is not None:
+                pin_btn.setVisible(False)
             if self._team_mode:
                 # 团队行：角色单字母头像（与折叠态同一套）
                 self._apply_member_icon()
@@ -1247,12 +1539,15 @@ class TabItem(_SidebarRow):
     def set_tree_subtitle(self, text: str, time_text: str = ""):
         """树行化副行文本：左段（预览·工作树名，可省略）+ 右段（相对时间，右对齐）"""
         text = str(text or "")
-        if self._sub_label.text() != text:
-            self._sub_label.setText(text)
+        self._sub_text = text
         time_text = str(time_text or "")
-        if self._sub_time.text() != time_text:
-            self._sub_time.setText(time_text)
-        self._sub_time.setVisible(bool(time_text))
+        self._sub_time_text = time_text
+        if self.__dict__.get("_sub_row") is not None:
+            if self._sub_label.text() != text:
+                self._sub_label.setText(text)
+            if self._sub_time.text() != time_text:
+                self._sub_time.setText(time_text)
+            self._sub_time.setVisible(bool(time_text))
 
     def set_pinned(self, pinned: bool):
         """置顶态同步：置顶常显图钉（金色），未置顶 hover 才显"""
@@ -1264,11 +1559,17 @@ class TabItem(_SidebarRow):
 
     def _sync_pin(self):
         """图钉显隐与图标态同步（仅树行化下参与显示）"""
+        if not self._tree_row or self._compact:
+            pin_btn = self.__dict__.get("_pin_btn")
+            if pin_btn is not None:
+                pin_btn.setVisible(False)
+            return
+        if self.__dict__.get("_pin_btn") is None:
+            if not self._pinned and not self._hovered:
+                return
+            self._ensure_pin_button()
         self._pin_btn.setIcon(get_icon("取消置顶" if self._pinned else "置顶"))
         self._pin_btn.setToolTip("取消置顶" if self._pinned else "置顶")
-        if not self._tree_row or self._compact:
-            self._pin_btn.setVisible(False)
-            return
         self._pin_btn.setVisible(self._pinned or self._hovered)
 
     def set_capsule(self, text: str, color: str = ""):
@@ -1283,21 +1584,27 @@ class TabItem(_SidebarRow):
             color = f"hsl({h}, 65%, 50%)"
         self._capsule_color = color
         self._role_text = text
-        self._capsule_label.setText(text)
+        if text:
+            self._ensure_capsule_label()
+        capsule_label = self.__dict__.get("_capsule_label")
+        if capsule_label is not None:
+            capsule_label.setText(text)
         self._apply_title_style()  # 角色文字样式随主题/字号刷新
         self._sync_icon_tooltip()
         # 团队模式：角色变了 → 单字母头像首字/颜色同步重绘
         if self._team_mode:
             if self._compact:
                 self._apply_member_icon()
-                self._capsule_label.setVisible(False)
+                if capsule_label is not None:
+                    capsule_label.setVisible(False)
             else:
                 self._apply_member_icon()
                 self._sync_team_row_visible()
         else:
             # 非团队态保持旧 API 语义（update_tab_capsule 显示角色名），
             # 紧凑态仍隐藏（窄条只留头像）
-            self._capsule_label.setVisible(not self._compact)
+            if capsule_label is not None:
+                capsule_label.setVisible(not self._compact)
 
     def set_unified_title(self, title: str):
         """团队统一任务标题（整个团队共用一个标题：header 展示，成员行只进 tooltip）
@@ -1340,8 +1647,11 @@ class TabItem(_SidebarRow):
         else:
             text, state = self._member_time_text, ""
         if not text:
-            self._member_time.setVisible(False)
+            member_time = self.__dict__.get("_member_time")
+            if member_time is not None:
+                member_time.setVisible(False)
             return
+        self._ensure_member_time()
         if self._member_time.text() != text:
             self._member_time.setText(text)
         self._member_time.setVisible(True)
@@ -1366,14 +1676,20 @@ class TabItem(_SidebarRow):
         lay = self.layout()
         self._title_label.setVisible(not self._team_mode)
         has_role = bool(self._role_text.strip())
-        self._capsule_label.setVisible(bool(self._team_mode and has_role))
+        if has_role:
+            self._ensure_capsule_label()
+        capsule_label = self.__dict__.get("_capsule_label")
+        if capsule_label is not None:
+            capsule_label.setVisible(bool(self._team_mode and has_role))
         self._sync_member_tail()
         # 团队行：角色名吃剩余宽度（超长省略），标题体让位；非团队相反
         if self._team_mode:
-            lay.setStretchFactor(self._capsule_label, 1)
+            if capsule_label is not None:
+                lay.setStretchFactor(capsule_label, 1)
             lay.setStretchFactor(self._body, 0)
         else:
-            lay.setStretchFactor(self._capsule_label, 0)
+            if capsule_label is not None:
+                lay.setStretchFactor(capsule_label, 0)
             lay.setStretchFactor(self._body, 1)
 
     def set_team_mode(self, team_mode: bool):
@@ -1389,14 +1705,17 @@ class TabItem(_SidebarRow):
         self._team_mode = team_mode
         if team_mode:
             # 团队成员行不显示单个关闭按钮（右键菜单「关闭标签页」仍可关）
-            self._close_btn.setVisible(False)
+            close_btn = self.__dict__.get("_close_btn")
+            if close_btn is not None:
+                close_btn.setVisible(False)
         else:
             # 退出团队：清团队专属状态（统一标题 / 成员时间），避免非团队行残留
             self._unified_title = ""
             self._member_time_text = ""
-            if self._member_time.text():
-                self._member_time.setText("")
-                self._member_time.setVisible(False)
+            member_time = self.__dict__.get("_member_time")
+            if member_time is not None and member_time.text():
+                member_time.setText("")
+                member_time.setVisible(False)
         if self._compact:
             self._apply_compact_icon()
             # 团队/非团队行高不同（32 / 40），紧凑态外框随之换档
@@ -1439,8 +1758,13 @@ class TabItem(_SidebarRow):
         # 与插件行 30 的节奏接近；仍保持 40 会让 rail 底部会话列表
         # 两个头像之间空出接近一行的高度。
         if _IS_MAC and in_list:
-            # 给字号和头像状态环留够实际高度。
-            self.setFixedHeight(max(30, box + 4, self._title_label.fontMetrics().height() + 4))
+            if self._compact:
+                self.setFixedHeight(max(30, box + 4, self._title_label.fontMetrics().height() + 4))
+            elif self._team_mode:
+                self.setFixedHeight(max(32, box + 8, self._title_label.fontMetrics().height() + 8))
+            else:
+                # 展开列表：38px 行高，给图标状态环与双行文字留呼吸空间。
+                self.setFixedHeight(max(38, box + 8, self._title_label.fontMetrics().height() + 8))
             return
         if self._compact:
             self.setFixedHeight(max(32, box + 6))
@@ -1552,22 +1876,34 @@ class TabItem(_SidebarRow):
             self._compact_saved = {
                 "icon_visible": not self._icon_widget.isHidden(),
                 "title_visible": not self._title_label.isHidden(),
-                "capsule_visible": not self._capsule_label.isHidden(),
-                "close_visible": not self._close_btn.isHidden(),
+                "capsule_visible": self.__dict__.get("_capsule_label") is not None
+                and not self.__dict__["_capsule_label"].isHidden(),
+                "close_visible": self.__dict__.get("_close_btn") is not None
+                and not self.__dict__["_close_btn"].isHidden(),
                 "margins": self.layout().getContentsMargins(),
             }
             # 隐藏文字类控件，仅留图标
             self._title_label.setVisible(False)
-            self._sub_row.setVisible(False)
-            self._member_time.setVisible(False)
+            sub_row = self.__dict__.get("_sub_row")
+            if sub_row is not None:
+                sub_row.setVisible(False)
+            member_time = self.__dict__.get("_member_time")
+            if member_time is not None:
+                member_time.setVisible(False)
             # _body 以 stretch=1 占位（_setup_ui），只藏子控件会把 icon 推到
             # 最左侧：新建对话行/插件行无 stretch，QHBoxLayout 富余空间整体
             # 居中；TabItem 富余全被 _body 吃掉 → icon 中心 18 vs 面板中线 23
             # （46px 窄条下偏左 5px，与顶栏图标列错位）。连 _body 一起藏。
             self._body.setVisible(False)
-            self._capsule_label.setVisible(False)
-            self._close_btn.setVisible(False)
-            self._pin_btn.setVisible(False)
+            capsule_label = self.__dict__.get("_capsule_label")
+            if capsule_label is not None:
+                capsule_label.setVisible(False)
+            close_btn = self.__dict__.get("_close_btn")
+            if close_btn is not None:
+                close_btn.setVisible(False)
+            pin_btn = self.__dict__.get("_pin_btn")
+            if pin_btn is not None:
+                pin_btn.setVisible(False)
             # 折叠态左右 margin 归零 + icon 水平居中（替代对称 margin 4+4）：
             # 大字档下 icon 外框随 scale_icon_size 放大（+10 档 34px），若左右各留
             # 4px，TabItem 最小宽 42 叠加团队框 margins+边框后超出 46 窄条 → 团队
@@ -1600,11 +1936,17 @@ class TabItem(_SidebarRow):
             # 旧现场会漏显示——标题/时间/图标可见性按团队模式重新裁决，
             # 胶囊按团队模式+文本，close 恒隐（hover 再显）
             self._body.setVisible(True)
-            self._sub_row.setVisible(bool(self._tree_row))
-            has_capsule_text = bool((self._capsule_label.text() or "").strip())
-            self._capsule_label.setVisible(self._team_mode and has_capsule_text)
+            sub_row = self.__dict__.get("_sub_row")
+            if sub_row is not None:
+                sub_row.setVisible(bool(self._tree_row))
+            has_capsule_text = bool(self._role_text.strip())
+            capsule_label = self.__dict__.get("_capsule_label")
+            if capsule_label is not None:
+                capsule_label.setVisible(self._team_mode and has_capsule_text)
             # 关闭钮恒隐待 hover（树行同样 hover 才显）
-            self._close_btn.setVisible(False)
+            close_btn = self.__dict__.get("_close_btn")
+            if close_btn is not None:
+                close_btn.setVisible(False)
             self._sync_pin()
             if "margins" in saved:
                 self.layout().setContentsMargins(*saved["margins"])
@@ -1619,8 +1961,10 @@ class TabItem(_SidebarRow):
 
     def clear_capsule(self):
         """清空团队角色身份（文字 + 角色色），头像回退标题首字"""
-        self._capsule_label.setVisible(False)
-        self._capsule_label.setText("")
+        capsule_label = self.__dict__.get("_capsule_label")
+        if capsule_label is not None:
+            capsule_label.setVisible(False)
+            capsule_label.setText("")
         self._capsule_color = ""
         self._role_text = ""
         if self._team_mode and not self._tree_row:
@@ -1661,35 +2005,41 @@ class TabItem(_SidebarRow):
             text_w = self._close_btn.fontMetrics().horizontalAdvance("确认关闭")
             self._close_btn.setFixedSize(max(64, text_w + 12), 20)
             self._close_btn.setToolTip("正在对话，再次点击确认关闭，3秒后自动取消")
-            self._close_timer.start()
+            self._ensure_close_timer().start()
         else:
             # 二次点击：确认关闭
-            if self._close_timer.isActive():
-                self._close_timer.stop()
+            timer = self.__dict__.get("_close_timer")
+            if timer is not None and timer.isActive():
+                timer.stop()
             self._close_btn.setEnabled(False)  # 防重入：确认后禁用，避免连点
             self._confirming_close = False
             self.closeRequested.emit()
 
     def _cancel_close_confirm(self):
         """取消关闭确认态，恢复普通关闭按钮样式（移出按钮 / 超时触发）"""
-        if not self._confirming_close and not self._close_btn.isEnabled():
+        close_btn = self.__dict__.get("_close_btn")
+        if close_btn is None:
+            return
+        if not self._confirming_close and not close_btn.isEnabled():
             return
         self._confirming_close = False
-        if self._close_timer.isActive():
-            self._close_timer.stop()
-        self._close_btn.setEnabled(True)
-        self._close_btn.setIcon(FIF.CLOSE)
-        self._close_btn.setText("")
-        self._close_btn.setFixedSize(20, 20)
+        timer = self.__dict__.get("_close_timer")
+        if timer is not None and timer.isActive():
+            timer.stop()
+        close_btn.setEnabled(True)
+        close_btn.setIcon(FIF.CLOSE)
+        close_btn.setText("")
+        close_btn.setFixedSize(20, 20)
         # 还原 qfluentwidgets 全局样式（不能 setStyleSheet("")，否则连全局样式一起清掉）
-        self._close_btn.setStyleSheet(getattr(self, "_close_btn_orig_ss", ""))
-        self._close_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        self._close_btn.setToolTip("")
+        close_btn.setStyleSheet(self.__dict__.get("_close_btn_orig_ss", ""))
+        close_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        close_btn.setToolTip("")
 
     def enterEvent(self, event):
         # 紧凑态 / 团队模式守卫：折叠态不弹关闭按钮（矩阵 C3），团队成员行
         # 也不弹单个关闭按钮（右键菜单可关，悬停按钮破坏列表齐整）
         if not self._compact and not self._team_mode:
+            self._ensure_close_button()
             self._close_btn.setVisible(True)
         super().enterEvent(event)
         self._sync_pin()
@@ -1706,10 +2056,14 @@ class TabItem(_SidebarRow):
         if self._tree_row:
             # 树行：hover 才显、移出即隐（选中不保持；选中态由底色表达）
             if not self._compact:
-                self._close_btn.setVisible(False)
+                close_btn = self.__dict__.get("_close_btn")
+                if close_btn is not None:
+                    close_btn.setVisible(False)
         elif not self._selected and not self._compact:
             # 列表模式：未选中或紧凑态恢复隐藏
-            self._close_btn.setVisible(False)
+            close_btn = self.__dict__.get("_close_btn")
+            if close_btn is not None:
+                close_btn.setVisible(False)
         self._sync_pin()
 
     def paintEvent(self, event):
@@ -1876,67 +2230,6 @@ def _build_plugin_context_menu(parent, kind: str, card_id: str, plugin_name: str
     return menu, handlers
 
 
-class _RotatableArrow(QWidget):
-    """可旋转 chevron 折叠指示箭头：0° 指向右(折叠)，90° 指向下(展开)。
-
-    用 QPainter 实时绘制（颜色取自当前主题 Colors.TEXT_MUTED），配合
-    QPropertyAnimation 做 160ms 缓动旋转，替换原字符箭头 ▶/▼ 的生硬切换。
-    """
-
-    def __init__(self, parent=None, size: int = 14):
-        super().__init__(parent)
-        self._size = size
-        self._angle = 0.0
-        self.setFixedSize(size, size)
-        self._anim: Optional[QPropertyAnimation] = None
-
-    def _get_angle(self) -> float:
-        return self._angle
-
-    def _set_angle(self, a: float):
-        self._angle = a
-        self.update()
-
-    angle = pyqtProperty(float, _get_angle, _set_angle)
-
-    def set_expanded(self, expanded: bool, animate: bool = True):
-        target = 90.0 if expanded else 0.0
-        if not animate:
-            if self._anim is not None:
-                self._anim.stop()
-            self._set_angle(target)
-            return
-        if self._anim is None:
-            # parent=self：旧实现没传 parent，箭头销毁后动画对象可能被 GC 提前回收
-            self._anim = QPropertyAnimation(self, b"angle", self)
-        # 从当前角度续接（retarget 内已 stop 旧动画）→ 连点不再抖动；
-        # 减少动态效果时直接落终值，仍保留箭头指向的状态反馈。
-        if not retarget(
-            self._anim,
-            self._angle,
-            target,
-            duration=Animations.HOVER_MS,
-            curve=Animations.EASE_HOVER,
-        ):
-            self._set_angle(target)
-
-    def paintEvent(self, ev):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.translate(self.width() / 2, self.height() / 2)
-        p.rotate(self._angle)
-        pen = QPen(QColor(Colors.TEXT_MUTED))
-        pen.setWidthF(1.5)
-        pen.setCapStyle(Qt.RoundCap)
-        pen.setJoinStyle(Qt.RoundJoin)
-        p.setPen(pen)
-        half = self._size / 2
-        dx, dy = half * 0.34, half * 0.46
-        p.drawLine(int(-dx), int(-dy), 0, 0)
-        p.drawLine(0, 0, int(-dx), int(dy))
-        p.end()
-
-
 class UIPluginRow(_SidebarRow):
     """TabPanel 中的 UI 插件行，固定图标和文本的相对位置。"""
 
@@ -1969,7 +2262,7 @@ class UIPluginRow(_SidebarRow):
         self._pin_action = None  # 菜单固定项 QAction（构建于 _build_context_menu，exec_ 返回值分发用）
         self._context_handlers = {}  # QAction → (动作, 参数)，菜单关闭后分发
         self._icon_label = QLabel(self)
-        self._icon_label.setFixedSize(scale_icon_size(16), scale_icon_size(16))
+        self._icon_label.setFixedSize(scale_icon_size(18), scale_icon_size(18))
         # tooltip 统一挂整行（见 _setup_ui / refresh_ui_plugins），图标不再单独挂：
         # 全局 setToolTip monkey-patch 会给图标装独立 filter，父行再挂就成双 tooltip。
         # 收起态行几何仍覆盖图标，行级 filter 照样出提示。
@@ -1988,9 +2281,9 @@ class UIPluginRow(_SidebarRow):
         self._compact_saved: Optional[dict] = None  # 紧凑态恢复现场
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
-        layout.setSpacing(8)
-        self.setMinimumHeight(26 if _IS_MAC else 30)
+        layout.setContentsMargins(6, 2 if _IS_MAC else 3, 6, 2 if _IS_MAC else 3)
+        layout.setSpacing(10)
+        self.setMinimumHeight(30)
         layout.addWidget(self._icon_label)
         layout.addWidget(self._title_label, 1)
         self.setCursor(Qt.PointingHandCursor)
@@ -2003,12 +2296,12 @@ class UIPluginRow(_SidebarRow):
         # 初始应用字体和颜色，避免在 refresh_style() 被调用前显示默认 Qt 字体
         from app.utils.utils import get_unified_font
 
-        self._title_label.setFont(get_unified_font(12))
-        self._title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}")
+        self._title_label.setFont(get_unified_font(13))
+        self._title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(13)}")
         self._icon_label.setStyleSheet("background: transparent;")
 
     def set_icon(self, icon: Optional[QIcon]):
-        size = scale_icon_size(16)
+        size = scale_icon_size(18)
         self._icon_label.setFixedSize(size, size)
         if icon is not None:
             self._icon_label.setPixmap(icon.pixmap(size, size))
@@ -2049,7 +2342,7 @@ class UIPluginRow(_SidebarRow):
             self._badge_label.setFixedSize(size, size)
             self._badge_label.setText("")
         else:
-            self._badge_label.setMinimumSize(0, 0)
+            self._badge_label.setMinimumSize(22, 18)
             self._badge_label.setMaximumSize(16777215, 16777215)
             self._badge_label.setText(badge.text)
         self._badge_label.setToolTip(badge.tooltip or "")
@@ -2070,7 +2363,7 @@ class UIPluginRow(_SidebarRow):
                 dot=spec.dot,
                 color=spec.color,
                 bg=spec.bg,
-                radius=4 if spec.dot else 8,
+                radius=4 if spec.dot else 9,
                 font_px=scale_font_size(10),
             ),
         )
@@ -2121,11 +2414,11 @@ class UIPluginRow(_SidebarRow):
         from app.utils.utils import get_unified_font
 
         # 应用系统字体（避免 stylesheet 继承问题）
-        _tf = get_unified_font(12)
+        _tf = get_unified_font(13)
         if self._title_label.font() != _tf:
             self._title_label.setFont(_tf)
         set_style_sheet_if_changed(
-            self._title_label, f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}"
+            self._title_label, f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(13)}"
         )
         set_style_sheet_if_changed(self._icon_label, "background: transparent;")
         self._apply_badge_style()
@@ -2199,6 +2492,7 @@ class TabPanel(QWidget):
     newTempTabRequested = pyqtSignal()  # 新建临时对话页（页内会话不落盘、不进历史）
     tabsReordered = pyqtSignal(list)  # 拖拽排序后新顺序（索引列表）
     sidebarToggled = pyqtSignal(bool)  # 侧边栏收起(true)/展开(false)
+    teamMembersChanged = pyqtSignal()  # 成员变化或抽屉显隐切换
     teamCloseRequested = pyqtSignal(str)  # 关闭整个团队（传 team_id）
     teamAddMemberRequested = pyqtSignal(str)  # 团队框"快速新建成员"按钮（传 team_id，可重复角色）
     teamNewTaskRequested = pyqtSignal(str)  # 团队框"新建任务"按钮（传 team_id：全员新会话 + 新 run_id）
@@ -2208,14 +2502,13 @@ class TabPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._items: List[TabItem] = []
+        self._items: list[TabItem | _TeamTabState] = []
         self._active_index: int = -1
         # ── 团队分组：_items 保持扁平索引；_item_team 映射 _items[i] → team_id（"" 表示独立）
         #    _team_groups 缓存 team_id → QFrame 容器（避免反复创建）
         self._item_team: Dict[int, str] = {}
         self._team_groups: Dict[str, "QFrame"] = {}
-        # 团队框折叠态：启动恢复用快照（运行期单一真源 = inner.isVisible()），
-        # 切换经 400ms 去抖落 app_state，与 workspace_tree_expansion 同范式
+        # 折叠偏好随团队沿用到输入框抽屉；侧栏始终只显示团队入口。
         self._team_collapsed_states: Dict[str, bool] = {}
         self._team_collapse_save_timer: Optional[QTimer] = None
         try:
@@ -2231,7 +2524,7 @@ class TabPanel(QWidget):
         # 接管内置「插件扩展」入口的 sidebar 项（None/无 on_click = 走内置弹窗）
         self._custom_entry_takeover = None
         self._sidebar_items_snapshot: list = []
-        self._gitee_account_row: Optional[GiteeAccountRow] = None
+        self._personal_account_row: Optional[PersonalAccountRow] = None
         self._anim_phase: float = 0.0  # 彩虹动画相位
         self._question_phase: float = 0.0  # question 脉动相位（独立，避免与彩虹冲突）
         self._anim_timer: Optional[QTimer] = None  # 有 tab 流式/question 时启动
@@ -2286,7 +2579,7 @@ class TabPanel(QWidget):
         self._auto_collapse_suppressed: bool = False
         # ── 对话页显示模式（列表 / 工作区树）──
         self._mode: str = PANEL_MODE_LIST
-        self._tree_scroll: Optional[ScrollArea] = None
+        self._tree_scroll: Optional[QScrollArea] = None
         self._tree_widget: Optional[WorkspaceTree] = None
         # 标题栏常驻 tab 配套的插件列表，惰性挂载到会话列表区域。
         self._titlebar_list_host: Optional[QWidget] = None
@@ -2297,30 +2590,15 @@ class TabPanel(QWidget):
         self._plugin_divider: Optional[QFrame] = None  # 常驻区 pin ↔ 非 pin 的分隔线（重建时重建）
         self._setup_ui()
 
-    # ══════════════════════════════════════════════════════════
-    # 分隔线 QSS（三条共用一个生成入口）
-    # ⚠️ 必须在运行时生成，不能写成类级 f-string：DIVIDER_COLOR 深色主题
-    #    是白色微透明、浅色主题是黑色微透明，任何静态化都会把线色锁死在
-    #    首帧主题，切到对比色主题后线与底色同向 → 视觉上"分隔线消失"。
-    # ══════════════════════════════════════════════════════════
-    def _divider_qss(self, margin_top: int = 0, margin_bottom: int = 0) -> str:
-        return f"""
-            QFrame {{
-                background: {Colors.DIVIDER_COLOR};
-                border: none;
-                min-height: 1px;
-                max-height: 1px;
-                margin-top: {margin_top}px;
-                margin-bottom: {margin_bottom}px;
-            }}
-        """
-
     def _refresh_divider_styles(self):
-        """主题/字体刷新入口：重刷面板内三条分隔线颜色（绝不在多线程调用）"""
-        self._separator.setStyleSheet(self._divider_qss())
-        self._plugin_separator_2.setStyleSheet(self._divider_qss(0, 2))
-        if getattr(self, "_plugin_divider", None) is not None:
-            self._plugin_divider.setStyleSheet(self._divider_qss(2, 2))
+        """主题/字体刷新入口：分隔线自绘实时读 DIVIDER_COLOR，只需重绘。"""
+        for sep in (
+            getattr(self, "_separator", None),
+            getattr(self, "_plugin_separator_2", None),
+            getattr(self, "_plugin_divider", None),
+        ):
+            if sep is not None:
+                sep.update()
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -2365,19 +2643,16 @@ class TabPanel(QWidget):
         self._custom_plugin_row.clicked.connect(self._on_custom_entry_clicked)
         self._custom_plugin_badge = QLabel("0", self._custom_plugin_row)
         self._custom_plugin_badge.setObjectName("customPluginBadge")
+        self._custom_plugin_badge.setAlignment(Qt.AlignCenter)
+        self._custom_plugin_badge.setMinimumSize(22, 18)
         self._custom_plugin_row.layout().addWidget(self._custom_plugin_badge)
         card_layout.addWidget(self._custom_plugin_row)
         install_hover_tooltip(self._custom_plugin_row, "插件扩展")
 
         self._apply_custom_card_style()
 
-        # ── 分隔线：UI 插件区域 ↔ 新建标签页 ──
-        self._plugin_separator_2 = QFrame(self)
-        self._plugin_separator_2.setFrameShape(QFrame.HLine)
-        # 线色随主题（见 _divider_qss 说明）：此处走运行时生成，refresh_style 重刷。
-        # 上 0 下 2：折叠头自身底部 margin 5 + 卡片 QSS margin-bottom 4 已贡献 9px，
-        # 线再给 4 会叠加到 13px，与线下 8px 失衡（用户反馈间隔不均）
-        self._plugin_separator_2.setStyleSheet(self._divider_qss(0, 2))
+        # ── 分隔线：UI 插件区域 ↔ 新建标签页（左右内缩 14px）──
+        self._plugin_separator_2 = _InsetHLine(self, top=0, bottom=2, inset=14)
         self._plugin_separator_2.setVisible(False)
         layout.addWidget(self._plugin_separator_2)
 
@@ -2388,16 +2663,16 @@ class TabPanel(QWidget):
         self._top_bar = QWidget(self)
         top_layout = QHBoxLayout(self._top_bar)
         # 新建对话与上方插件行共用左右留白。
-        top_layout.setContentsMargins(3, 4, 5, 2)
+        top_layout.setContentsMargins(3, 6, 5, 8)
         top_layout.setSpacing(4)
 
         self._new_chat_row = _SidebarRow(self._top_bar)
         self._new_chat_row.setObjectName("uiPluginRow")
         self._new_chat_row.setCursor(Qt.PointingHandCursor)
         new_row_layout = QHBoxLayout(self._new_chat_row)
-        new_row_layout.setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
-        new_row_layout.setSpacing(8)
-        self._new_chat_row.setMinimumHeight(26 if _IS_MAC else 30)
+        new_row_layout.setContentsMargins(8, 0, 6, 0)
+        new_row_layout.setSpacing(10)
+        self._new_chat_row.setMinimumHeight(38)
         self._new_chat_icon = QLabel(self._new_chat_row)
         self._new_chat_icon.setFixedSize(scale_icon_size(16), scale_icon_size(16))
         self._new_chat_icon.setStyleSheet("background: transparent;")
@@ -2424,7 +2699,7 @@ class TabPanel(QWidget):
 
         layout.addWidget(self._top_bar)
         # ── 中间：Tab 列表 ──
-        self._scroll_area = ScrollArea(self)
+        self._scroll_area = QScrollArea(self)
         self._scroll_area.setWidgetResizable(True)
         install_fast_wheel(self._scroll_area)
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -2462,7 +2737,7 @@ class TabPanel(QWidget):
         # ── 中间（树模式）：工作区树 项目 → 工作树 → 会话 ──
         # 与列表区并列，靠 setVisible 切换。TabItem / 团队框不需要手动搬运：
         # QLayout.addWidget 会自动 reparent，两个重建函数各摆各的容器。
-        self._tree_scroll = ScrollArea(self)
+        self._tree_scroll = QScrollArea(self)
         self._tree_scroll.setWidgetResizable(True)
         install_fast_wheel(self._tree_scroll)
         self._tree_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -2531,15 +2806,22 @@ class TabPanel(QWidget):
         self._titlebar_list_host.setVisible(False)
         layout.addWidget(self._titlebar_list_host, 1)
 
-        # ── 分隔线 ──
-        self._separator = QFrame(self)
-        self._separator.setFrameShape(QFrame.HLine)
-        self._separator.setStyleSheet(self._divider_qss())
+        # ── 分隔线（左右内缩 14px）──
+        self._separator = _InsetHLine(self, inset=14)
         layout.addWidget(self._separator)
 
-        # ── 底部：Gitee 账户（头像/名称右侧为 ⚙ 设置按钮） ──
-        self._gitee_account_row = GiteeAccountRow(self)
-        layout.addWidget(self._gitee_account_row)
+        # ── 底部：更新就绪行（自动检查静默下载完成后出现，位于账户栏上方） ──
+        self._update_ready_row = _UpdateReadyRow(self)
+        self._update_ready_row.clicked.connect(self._on_update_ready_clicked)
+        layout.addWidget(self._update_ready_row)
+
+        # ── 底部：个人 账户（头像/名称右侧为 ⚙ 设置按钮） ──
+        self._personal_account_row = PersonalAccountRow(self)
+        layout.addWidget(self._personal_account_row)
+
+        # 订阅更新检查器的「已下载就绪」广播（自动检查路径不弹 InfoBar）
+        self._update_checker = None
+        self._connect_update_ready()
 
         if _IS_MAC:
             self._apply_platform_compact_style(False)
@@ -2563,6 +2845,48 @@ class TabPanel(QWidget):
         # self._tab_panel.active_index）→ 直接 AttributeError 崩在启动路径上。
         self._apply_mode_visibility(rebuild=False)
         QTimer.singleShot(0, self._rebuild_layout)
+
+    # ── 更新就绪入口（自动检查静默下载 → 侧栏底部一行） ──
+    def _connect_update_ready(self):
+        """订阅 UpdateChecker 的「已下载就绪」状态
+
+        自动检查发现新版本时后台静默下载，完成后才广播；本行随之出现。
+        手动「检查更新」仍走原 InfoBar 交互，不经过这里。
+        """
+        try:
+            from app.update_checker import UpdateChecker
+
+            checker = UpdateChecker.get_instance()
+            checker.ready_state_changed.connect(self._on_update_ready_changed)
+            self._update_checker = checker
+            self._on_update_ready_changed(checker.get_ready_state())
+            self.destroyed.connect(self._disconnect_update_ready)
+        except Exception:
+            logger.exception("[TabPanel] 订阅更新就绪状态失败")
+
+    def _disconnect_update_ready(self, *_args):
+        """面板销毁时断开单例信号，避免槽指向已释放控件"""
+        checker = self._update_checker
+        self._update_checker = None
+        if checker is None:
+            return
+        try:
+            checker.ready_state_changed.disconnect(self._on_update_ready_changed)
+        except (TypeError, RuntimeError):
+            pass
+
+    def _on_update_ready_changed(self, state):
+        row = getattr(self, "_update_ready_row", None)
+        if row is None:
+            return
+        row.set_update(str((state or {}).get("version") or ""))
+        row.set_compact(self._collapsed)
+
+    def _on_update_ready_clicked(self):
+        checker = self._update_checker
+        if checker is None:
+            return
+        checker.install_ready_update()
 
     def resizeEvent(self, event):
         """手动拖拽 splitter 把手时自动折叠/展开
@@ -2719,10 +3043,7 @@ class TabPanel(QWidget):
             # 常驻区（固定项）↔ 未固定插件之间的分隔线；无固定项不显示。
             # 样式对齐 _plugin_separator_2（1px DIVIDER_COLOR）。
             if not divider_added and seen_pinned_row and plugin_name not in pinned:
-                divider = QFrame(self._system_plugin_section)
-                divider.setFrameShape(QFrame.HLine)
-                # 线色随主题，refresh_style → _refresh_divider_styles 负责重刷
-                divider.setStyleSheet(self._divider_qss(4, 2))
+                divider = _InsetHLine(self._system_plugin_section, top=4, bottom=2, inset=11)
                 self._system_plugin_layout.addWidget(divider)
                 self._plugin_divider = divider
                 divider_added = True
@@ -2881,8 +3202,8 @@ class TabPanel(QWidget):
         self._collapsed = collapsed
         self._update_toggle_button()
 
-    def _title_bar_toggle_btn(self):
-        """窗口标题栏上的侧栏折叠按钮（品牌区上移后 TabPanel 不再自持）
+    def _title_bar_toggle_bar(self):
+        """窗口标题栏（品牌区上移后 TabPanel 不再自持折叠按钮）
 
         返回 None 表示无窗口宿主（单测 / TabPanel 独立构造）或标题栏尚未
         创建，调用方静默跳过即可。
@@ -2893,7 +3214,7 @@ class TabPanel(QWidget):
             tm = TabManagerWindow.get_instance()
             if tm is None:
                 return None
-            return getattr(getattr(tm, "titleBar", None), "_sidebar_btn", None)
+            return getattr(tm, "titleBar", None)
         except Exception:
             return None
 
@@ -2905,15 +3226,20 @@ class TabPanel(QWidget):
                 所有路径）；False 时仅更新按钮图标与 tooltip（按钮点击
                 走宽度动画，UI 切换由动画跨阈值时驱动）。
         """
-        # 侧栏折叠按钮已上移到窗口标题栏（CustomTitleBar 左区），此处仅同步其
-        # tooltip 文案（图标由标题栏自身维护）；标题栏按钮缺失时静默跳过，
-        # 保证 TabPanel 在独立测试/无窗口宿主场景下不报错。
-        button = self._title_bar_toggle_btn()
-        if button is not None:
-            button.setIcon(get_icon("侧边栏"))
-            action = "展开侧边栏" if self._collapsed else "收起侧边栏"
-            button.setToolTip(action)
-            button.setAccessibleName(action)
+        # 侧栏折叠按钮已上移到窗口标题栏（CustomTitleBar 左区），统一由标题栏
+        # 同步图标与操作提示，并保留卡片遮挡状态；无窗口宿主时静默跳过。
+        title_bar = self._title_bar_toggle_bar()
+        if title_bar is not None:
+            sync_toggle = getattr(title_bar, "set_sidebar_toggle_collapsed", None)
+            if callable(sync_toggle):
+                sync_toggle(self._collapsed)
+            else:
+                button = getattr(title_bar, "_sidebar_btn", None)
+                if button is not None:
+                    button.setIcon(get_icon("侧边栏"))
+                    action = "展开侧边栏" if self._collapsed else "收起侧边栏"
+                    button.setToolTip(action)
+                    button.setAccessibleName(action)
 
         # switch_ui=False（按钮点击走宽度动画）时只更新按钮图标/tooltip，
         # 紧凑/展开 UI 由动画跨阈值时驱动，避免文字在窄条里被挤压。
@@ -2930,17 +3256,21 @@ class TabPanel(QWidget):
                 # 图标居中（与插件行同一图标轴），内边距归零让行宽 = rail 宽
                 self._new_chat_row.layout().setContentsMargins(0, 4, 0, 4)
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.AlignHCenter)
-            # 收起时 Gitee 仅显示头像
-            self._gitee_account_row.set_show_only_avatar(True)
+            # 收起时 个人 仅显示头像
+            self._personal_account_row.set_show_only_avatar(True)
+            if getattr(self, "_update_ready_row", None) is not None:
+                self._update_ready_row.set_compact(True)
         else:
             # 展开时恢复新建行完整形态
             if getattr(self, "_new_chat_row", None) is not None:
                 self._new_chat_label.setVisible(True)
                 self._new_more_btn.setVisible(True)
                 self._new_chat_row.layout().setAlignment(self._new_chat_icon, Qt.Alignment())
-                self._new_chat_row.layout().setContentsMargins(6, 1 if _IS_MAC else 3, 6, 1 if _IS_MAC else 3)
-            # 展开时恢复 Gitee 完整显示
-            self._gitee_account_row.set_show_only_avatar(False)
+                self._new_chat_row.layout().setContentsMargins(8, 0, 6, 0)
+            # 展开时恢复 个人 完整显示
+            self._personal_account_row.set_show_only_avatar(False)
+            if getattr(self, "_update_ready_row", None) is not None:
+                self._update_ready_row.set_compact(False)
 
         # ── 紧凑模式统一收口（矩阵 A2/A3）：折叠/展开影响所有 TabItem 与团队框 ──
         # 三入口（_toggle_sidebar / set_collapsed / resizeEvent 拖拽展开）最终都
@@ -2974,7 +3304,7 @@ class TabPanel(QWidget):
            （用户反馈「左边 pad 比右边多，是不是软件边框」——就是这 4px）。
            主布局补同宽右内边距后，图标中心在可视区域内左右等距。
         2. 列表内容边距清零：展开态右侧留 6px 让位滚动条，窄条里这 6px 会把
-           会话图标整体推左 3px，与新建行/页签胶囊/Gitee 头像不同轴。
+           会话图标整体推左 3px，与新建行/页签胶囊/个人 头像不同轴。
         3. 垂直滚动条改为隐藏：AsNeeded 出现时 viewport 少 8px，会话图标
            偏移 4px（实测 56 宽：图标中心 23，面板中线 27.5）。收起态只剩
            图标，滚轮/触控板照常滚动，8px 滚动条在窄条里也没有拖拽价值。
@@ -2985,7 +3315,9 @@ class TabPanel(QWidget):
         # 收起态主布局右缩 4px，抵消 #tabFrame 左侧 4px QSS margin（见上 1）。
         if _IS_MAC:
             inset = 6 if compact else 8
-            self.layout().setContentsMargins(inset, 5, inset + 4, 5)
+            # 顶部 38px：标题栏浮层高度（品牌与折叠钮都在标题栏首行，侧栏内容
+            # 从它下面起排，页签托盘紧跟标题栏，不再额外占品牌行）。
+            self.layout().setContentsMargins(inset, 38, inset + 4, 5)
         else:
             self.layout().setContentsMargins(0, 0, 4 if compact else 0, 0)
         self._list_layout.setContentsMargins(
@@ -3303,7 +3635,8 @@ class TabPanel(QWidget):
         self._new_chat_icon.setFixedSize(size, size)
         icon = get_icon("新建会话")
         if icon is not None and not icon.isNull():
-            self._new_chat_icon.setPixmap(icon.pixmap(size, size))
+            pm = icon.pixmap(size, size)
+            self._new_chat_icon.setPixmap(_tint_pixmap(pm, Colors.TEXT_ACCENT))
 
     def _on_new_chat_row_clicked(self, event):
         """「新建对话」行点击 = 普通新建对话页（三点按钮自身消费事件不冒泡）"""
@@ -3322,8 +3655,13 @@ class TabPanel(QWidget):
         from PyQt5.QtCore import QPoint
 
         menu = RoundedMenu(self._new_more_btn)
-        menu.setStyleSheet(self._tab_menu_stylesheet())
-        temp_action = menu.addAction("新建临时对话页")
+        # 本菜单带图标项：收窄左 padding、图标定位到左侧列，避免图标与文字间距过大
+        menu.setStyleSheet(
+            self._tab_menu_stylesheet()
+            + "QMenu::item { padding: 7px 14px 7px 4px; }"
+            + "QMenu::icon { left: 8px; width: 16px; height: 16px; }"
+        )
+        temp_action = menu.addAction(get_icon("临时会话"), "新建临时对话页")
         menu.addSeparator()
         list_action = menu.addAction("列表模式")
         tree_action = menu.addAction("工作区树模式")
@@ -3352,12 +3690,13 @@ class TabPanel(QWidget):
         纯色切换下图标本身不变。
         """
         if getattr(self, "_new_chat_label", None) is not None:
-            _tf = get_unified_font(12)
+            _tf = get_unified_font(13)
+            _tf.setWeight(QFont.DemiBold)
             if self._new_chat_label.font() != _tf:
                 self._new_chat_label.setFont(_tf)
             set_style_sheet_if_changed(
                 self._new_chat_label,
-                f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(12)}",
+                f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(13)}; font-weight: 600;",
             )
         _icon_px = scale_icon_size(16)
         _icon_sig = (isDarkTheme(), _icon_px)
@@ -3370,6 +3709,9 @@ class TabPanel(QWidget):
         for _btn in (getattr(self, "_new_more_btn", None),):
             if _btn is not None:
                 _btn.setIconSize(QSize(_icon_px, _icon_px))
+
+    def _batch_adding(self) -> bool:
+        return getattr(self, "_batch_add_depth", 0) > 0
 
     def begin_batch_add(self):
         """开始批量添加 tab：期间 add_tab 跳过 _rebuild_team_layout，end_batch_add 统一重建。
@@ -3387,6 +3729,7 @@ class TabPanel(QWidget):
         self._batch_add_depth = max(0, depth - 1)
         if self._batch_add_depth == 0:
             self._rebuild_layout()
+            self.teamMembersChanged.emit()
 
     def begin_batch_remove(self):
         """开始批量删除 tab：期间 remove_tab 跳过 _rebuild_team_layout 与空组清理，
@@ -3409,38 +3752,18 @@ class TabPanel(QWidget):
                 self._maybe_remove_empty_group(team_id)
             self._pending_empty_teams = set()
             self._rebuild_layout()
+            self.teamMembersChanged.emit()
 
-    def add_tab(
-        self, title: str, icon=None, project_initials: str = "", project_color: str = "", project_text_color: str = ""
-    ) -> int:
-        """添加 Tab 项，返回其索引（project_text_color：头像字色固定值，空=自适应）"""
-        idx = len(self._items)
-        item = TabItem(
-            title,
-            icon,
-            self._list_widget,
-            panel=self,
-            project_initials=project_initials,
-            project_color=project_color,
-        )
-        if project_text_color:
-            item._project_text_color = project_text_color
-            item._apply_project_to_icon()  # 构造时已按自适应字色绘过一次，补刷
-
-        # 连接信号 — ★ 使用动态索引查找，防止删除前序 tab 后索引漂移
-        # 不能用 lambda 捕获 idx，否则删除 tab 0 后 tab 1 的 lambda 中 idx 仍为 1
+    def _wire_tab_item(self, item: TabItem) -> None:
+        """连接普通会话行的关闭、置顶和点击事件。"""
         item.closeRequested.connect(
             lambda _item=item: self.tabCloseRequested.emit(self._items.index(_item) if _item in self._items else -1)
         )
-        # 图钉点击 → 置顶（同样动态查找索引）
         item.pinToggleRequested.connect(
             lambda _item=item: self._on_tab_pin_toggle(self._items.index(_item) if _item in self._items else -1)
         )
 
-        # 连接点击事件 — ★ 同样动态查找当前索引
         def _on_tab_click(ev, _item=item):
-            # 点击后不再弹 hover 信息卡（TabItem 的 mousePressEvent 被本函数
-            # 覆盖，抑制只能在这里触发）
             _item._suppress_hover_card()
             if ev.button() == Qt.LeftButton:
                 if _item in self._items:
@@ -3451,12 +3774,82 @@ class TabPanel(QWidget):
 
         item.mousePressEvent = _on_tab_click
 
+    def _create_tab_item(self, state: _TeamTabState) -> TabItem:
+        """把团队的轻量状态物化为独立会话行，例如成员离开团队时。"""
+        item = TabItem(
+            state._title,
+            None,
+            self._list_widget,
+            panel=self,
+            project_initials=state._project_initials,
+            project_color=state._project_color,
+        )
+        item._project_text_color = state._project_text_color
+        item._apply_project_to_icon()
+        item.set_pinned(state._pinned)
+        item.set_streaming(state._streaming, state._stream_error)
+        item.set_question(state._question)
+        item.set_compact(self._collapsed)
+        item.set_selected(state._selected)
+        self._wire_tab_item(item)
+        return item
+
+    def _replace_team_state(self, index: int, replacement: Any) -> Any:
+        """以团队状态记录或普通行替换成员，保持窗口索引与当前成员引用稳定。"""
+        previous = self._items[index]
+        if isinstance(previous, TabItem):
+            self._list_layout.removeWidget(previous)
+            if self._tree_widget is not None:
+                self._tree_widget.detach_widget(previous)
+            previous.hide()
+            previous.deleteLater()
+        self._items[index] = replacement
+        for group in self._team_groups.values():
+            if group._last_member is previous:
+                group._last_member = replacement
+        return replacement
+
+    def add_tab(
+        self,
+        title: str,
+        icon=None,
+        project_initials: str = "",
+        project_color: str = "",
+        project_text_color: str = "",
+        *,
+        team_id: str = "",
+    ) -> int:
+        """添加 Tab 项。团队成员从创建时起只保留轻量状态记录。"""
+        idx = len(self._items)
+        if team_id:
+            item = _TeamTabState(
+                _title=title,
+                _project_initials=project_initials,
+                _project_color=project_color,
+                _project_text_color=project_text_color,
+                _compact=self._collapsed,
+            )
+        else:
+            item = TabItem(
+                title,
+                icon,
+                self._list_widget,
+                panel=self,
+                project_initials=project_initials,
+                project_color=project_color,
+            )
+            if project_text_color:
+                item._project_text_color = project_text_color
+                item._apply_project_to_icon()
+            self._wire_tab_item(item)
+
         # 新 tab 不直接插入布局：扁平索引 insertWidget 在存在团队容器时会
-        # 越界插到 stretch 之后（布局项数 = 独立 tab + 容器数 + 1(stretch)，
-        # 而扁平 idx = 独立 + 团队 tab 数，团队容器含多 tab 时 idx ≥ 布局项数），
-        # 破坏"stretch 恒在最末"假设。统一交给 _rebuild_team_layout 摆放。
+        # 越界插到 stretch 之后。所有行统一由 _rebuild_team_layout 摆放。
         self._items.append(item)
-        self._item_team[idx] = ""
+        self._item_team[idx] = team_id
+        if team_id:
+            # 批量建窗期间也要能同步团队标题、项目和上次选中成员。
+            self._get_or_create_team_group(team_id)
 
         # 重建视觉布局：新 tab 作为独立项加入（置于团队框下方）。
         # _rebuild_team_layout 有快照保护，开销小。
@@ -3487,8 +3880,13 @@ class TabPanel(QWidget):
         old_team = self._item_team.get(index, "")
         if old_team == team_id:
             return  # 无变化
-        # 活跃增量计数随成员迁移：从旧团队框减、向新团队框加（仅活跃中的成员有量可迁）
         item = self._items[index]
+        if team_id and isinstance(item, TabItem):
+            item = self._replace_team_state(index, _TeamTabState.from_item(item))
+        elif not team_id and isinstance(item, _TeamTabState):
+            item = self._replace_team_state(index, self._create_tab_item(item))
+
+        # 活跃增量计数随成员迁移：从旧团队框减、向新团队框加（仅活跃中的成员有量可迁）
         for _src, _cnt in (
             ("_streaming", "_team_streaming_count"),
             ("_stream_error", "_team_error_count"),
@@ -3502,11 +3900,28 @@ class TabPanel(QWidget):
                     setattr(_grp, _cnt, max(0, getattr(_grp, _cnt, 0) + _sign))
                     self._update_team_badge(_grp)
         self._item_team[index] = team_id
+        if team_id:
+            item.set_selected(False)
+        elif self._active_index == index:
+            item.set_selected(True)
+        if old_team in self._team_groups:
+            previous = self._team_groups[old_team]
+            if previous._last_member is item:
+                previous._last_member = None
+            if self._active_index == index:
+                self._set_team_selected(previous, False)
+        if team_id:
+            grp = self._get_or_create_team_group(team_id)
+            if self._active_index == index:
+                grp._last_member = item
+                self._set_team_selected(grp, True)
         # 若旧 team 已空，清理容器
         if old_team and not any(t == old_team for t in self._item_team.values()):
             self._maybe_remove_empty_group(old_team)
-        # 重建视觉布局（team 容器置顶在上，独立区在下）
-        self._rebuild_layout()
+
+        if not self._batch_adding() and not getattr(self, "_batch_remove_depth", 0):
+            self._rebuild_layout()
+            self.teamMembersChanged.emit()
 
     def set_team_label(self, team_id: str, name: str):
         """设置指定 team 框 header 的团队统一任务标题
@@ -3590,33 +4005,13 @@ class TabPanel(QWidget):
             self._items[index].set_team_mode(team_mode)
 
     def _get_or_create_team_group(self, team_id: str) -> "QFrame":
-        """获取或创建 team 容器
-
-        结构（自上而下嵌套）：
-        - grp (QFrame) 的主布局 = outer (QVBoxLayout)
-          - header (QWidget)：左侧团队名 QLabel + "新建任务"按钮 TransparentToolButton(get_icon("新会话"))
-            + "快速新建成员"按钮 TransparentToolButton(get_icon("设置-subagent")) + 右侧关闭按钮 TransparentToolButton(FIF.CLOSE)
-          - inner_widget (QWidget) 的布局 = inner_layout (QVBoxLayout)：成员 TabItem 列表
-
-        header 默认隐藏 new_task/add/close 按钮，鼠标进入 header 区域时显示（参考 TabItem 实现）。
-        new_task 按钮 click → teamNewTaskRequested(team_id)（全员新建会话 + 新 run_id）；
-        add 按钮 click → teamAddMemberRequested(team_id)（快速新建成员，可重复角色）；
-        close 按钮 click → teamCloseRequested(team_id)（含防御属性 WA_NoMousePropagation，
-        避免鼠标事件冒泡到下层 TabItem 触发意外点击）。
-
-        访问器：
-        - grp.layout() = outer（grp 主布局）
-        - grp._team_inner_layout = inner_layout（成员层，供 _rebuild_team_layout / 旧测试用）
-        - grp._team_inner_widget = inner_widget
-        - grp._team_header = header
-        - grp._team_name_label / _team_new_task_btn / _team_add_btn / _team_close_btn = header 子控件
-        """
+        """每次运行共用一行。保留成员的逻辑索引，供通知和插件精确寻址。"""
         grp = self._team_groups.get(team_id)
         if grp is not None:
             return grp
         from PyQt5.QtWidgets import QVBoxLayout as _QVBL
 
-        grp = QFrame(self._list_widget)
+        grp = _SidebarRow(self._list_widget)
         grp.setObjectName("teamGroup")
         grp.setProperty("teamId", team_id)
 
@@ -3633,19 +4028,11 @@ class TabPanel(QWidget):
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(0, 2, 0, 4)
         header_layout.setSpacing(4)
-        # 点击 header 切换团队框折叠/展开（T4 右键菜单复用 _toggle_team_collapsed）
         header.setCursor(Qt.PointingHandCursor)
-        header.mousePressEvent = lambda _ev, _tid=team_id: self._toggle_team_collapsed(_tid)
+        header.mousePressEvent = lambda ev: self._activate_team(team_id) if ev.button() == Qt.LeftButton else ev.ignore()
 
-        # 团队标题项目 icon（团队级统一项目，复用 _TabProjectIcon；默认隐藏，
-        # 由 set_team_project 在团队级项目存在时显示）。多个成员窗口共享
-        # 同一 header，数据源必须为团队级 project（TeamManager.get_team_project）。
-        # 折叠指示箭头（0° 右=折叠 / 90° 下=展开），点击 160ms 缓动旋转
-        arrow = _RotatableArrow(header, size=14)
-        arrow.setToolTip("折叠/展开团队")
-        header_layout.addWidget(arrow)
-
-        team_icon = _TabProjectIcon(header, size=scale_icon_size(20))
+        team_icon = _TabProjectIcon(header, size=scale_icon_size(26))
+        team_icon.set_block_inset(3)
         team_icon.setVisible(False)
         # 高度恒定：隐藏时仍保留布局占位，项目 icon 异步加载完成显示后
         # header 不 reflow（否则 icon 计入/移出布局导致标题栏高度跳变）
@@ -3660,11 +4047,8 @@ class TabPanel(QWidget):
         name_label.setObjectName("teamGroupName")
         name_label.setText("团队")
 
-        # 聚合状态 badge：仅在待答 / 运行态出现（人数不展示——用户定案：
-        # 团队人数不需要，idle 态不占位）。语义态走动态属性。
-        # 位于团队名**左侧**：左侧元素（arrow/icon/badge）不参与 hover
-        # 挤压→恒定不动；右侧全留给按钮区。宽度自适应（不加 setFixedSize）：
-        # 「待答 N」「运行 N」文案完整不裁断，与 QSS padding 共同决定尺寸。
+        header_layout.addWidget(name_label, 1)
+        # 右侧常驻人数。悬停后把位置让给新建任务和关闭按钮。
         badge = QLabel("0", header)
         badge.setObjectName("teamGroupBadge")
         badge.setProperty("state", "idle")
@@ -3672,15 +4056,6 @@ class TabPanel(QWidget):
         badge.setVisible(False)
         header_layout.addWidget(badge)
 
-        header_layout.addWidget(name_label, 1)
-
-        # ── hover 三按钮展开区（宽度不固定）──
-        # 空闲态零占位：容器内按钮全隐藏时 sizeHint 宽为 0，布局不分配宽度（#11：
-        # 此前固定 68px 恒占位致 badge 右侧常驻空白 + 窄栏被撑宽）；hover 时按钮
-        # 显示撑开容器，从 stretch 弹性团队名借空间；badge 在团队名左侧、定宽自适应，
-        # 不参与挤压→恒不动。高度固定 20：容器 sizeHint 随按钮全隐藏塌缩为 0，
-        # 否则 hover 会微调 header 高度（23↔26）；固定后展开态 header 恒 26、折叠态恒 22。
-        # 折叠态由 _apply_team_compact 整体隐藏（C3：折叠态不弹按钮，也避免窄条空白）
         btn_area = QWidget(header)
         btn_area_layout = QHBoxLayout(btn_area)
         btn_area_layout.setContentsMargins(0, 0, 0, 0)
@@ -3719,16 +4094,6 @@ class TabPanel(QWidget):
         btn_area_layout.addWidget(close_btn)
         outer.addWidget(header)
 
-        # ── inner：成员列表（独立 widget + 独立布局，便于访问） ──
-        inner_widget = QWidget(grp)
-        inner_widget.setObjectName("teamGroupInner")
-        inner_widget.setProperty("teamId", team_id)
-        inner_layout = _QVBL(inner_widget)
-        inner_layout.setContentsMargins(0, 0, 0, 0)
-        inner_layout.setSpacing(2)
-        inner_widget.setLayout(inner_layout)
-        outer.addWidget(inner_widget)
-
         grp.setLayout(outer)
         grp.layout().setProperty("teamId", team_id)
 
@@ -3740,9 +4105,7 @@ class TabPanel(QWidget):
         grp._team_icon = team_icon
         grp._team_btn_area = btn_area  # 占位容器访问器（_apply_team_compact 折叠态隐藏用）
         grp._team_icon_key = None  # 值相等跳过缓存（initials, color）
-        grp._team_inner_widget = inner_widget
-        grp._team_inner_layout = inner_layout
-        grp._team_arrow = arrow
+        grp._last_member = None
         grp._team_badge = badge
         # badge 增量计数（状态迁移级维护，禁遍历 _items 全量统计）
         grp._team_streaming_count = 0
@@ -3755,6 +4118,7 @@ class TabPanel(QWidget):
         # hover 控制 new_task/close 按钮可见性（紧凑态守卫：折叠态不弹按钮，矩阵 C3）
         def _enter(_e, _h=header, _btn=close_btn, _task=new_task_btn):
             if not getattr(grp, "_team_compact", False):
+                badge.hide()
                 _task.setVisible(True)
                 _btn.setVisible(True)
                 # 🛡️ 问题A 修复：按钮由隐藏→显示时，若鼠标已停在某按钮上方，
@@ -3777,6 +4141,7 @@ class TabPanel(QWidget):
             _task.setVisible(False)
             # 移出 header：取消解散确认态（防悬停残留误解散，同 TabItem.leaveEvent）
             _panel._cancel_team_close_confirm(_tid)
+            _panel._update_team_badge(grp)
 
         header.enterEvent = _enter
         header.leaveEvent = _leave
@@ -3791,9 +4156,8 @@ class TabPanel(QWidget):
         # 折叠态新建团队框：header 立即紧凑（规格书 2.2）
         if self._collapsed:
             self._apply_team_compact(grp, True)
-        # 恢复上次会话的团队框折叠现场（箭头不播动画）
-        if self._team_collapsed_states.get(team_id):
-            self._set_team_collapsed(grp, True, animate=False)
+        # 恢复选中状态。抽屉展开状态由输入区读取。
+        self._set_team_selected(grp, self._item_team.get(self._active_index) == team_id)
         # 初始补偿：团队框创建可能晚于成员进入 streaming/question（恢复/迁移场景），
         # 此处一次性统计作为增量计数起点（创建时一次，非热路径）
         for _i, _t in self._item_team.items():
@@ -3810,33 +4174,33 @@ class TabPanel(QWidget):
         self._update_team_badge(grp)
         return grp
 
-    def _toggle_team_collapsed(self, team_id: str):
-        """切换团队框折叠/展开（header 点击入口，T4 右键菜单「折叠/展开团队」复用）
-
-        折叠态单一真源 = grp._team_inner_widget.isVisible()（外部菜单现场读它判定），
-        此处不另存折叠 bool；切换结果经 400ms 去抖落 app_state（重启保持现场）。
-        仅隐藏成员层，header 恒显；_rebuild_team_layout 重建只搬运 inner 不改显隐，
-        折叠态天然跨重建保留。
-        """
+    def _activate_team(self, team_id: str):
+        """重返上次成员。同名角色按对象定位，移除后优先回到 leader。"""
         grp = self._team_groups.get(team_id)
         if grp is None:
             return
-        inner = getattr(grp, "_team_inner_widget", None)
-        if inner is None:
+        candidates = [i for i, tid in self._item_team.items() if tid == team_id]
+        if not candidates:
             return
-        collapsed = inner.isVisible()
-        self._set_team_collapsed(grp, collapsed)
-        self._schedule_team_collapse_save(team_id, collapsed)
+        index = min(candidates, key=lambda i: (
+            self._items[i] is not grp._last_member,
+            self._items[i]._role_text != _LEADER_AGENT,
+        ))
+        self.set_active_index(index)
 
-    def _set_team_collapsed(self, grp: "QFrame", collapsed: bool, animate: bool = True):
-        """应用团队框折叠态：显隐成员层 + 箭头指向 + 重绘（不写持久化）"""
-        inner = getattr(grp, "_team_inner_widget", None)
-        if inner is not None:
-            inner.setVisible(not collapsed)
-        arrow = getattr(grp, "_team_arrow", None)
-        if arrow is not None:
-            arrow.set_expanded(not collapsed, animate=animate)
-        grp.update()
+    @staticmethod
+    def _set_team_selected(grp, selected: bool):
+        if grp._selected != selected:
+            grp._selected = selected
+            grp._refresh_tint()
+
+    def team_collapsed(self, team_id: str) -> bool:
+        return self._team_collapsed_states.get(team_id, False)
+
+    def toggle_team_drawer(self, team_id: str):
+        if team_id in self._team_groups:
+            self._schedule_team_collapse_save(team_id, not self.team_collapsed(team_id))
+            self.teamMembersChanged.emit()
 
     def _schedule_team_collapse_save(self, team_id: str, collapsed: bool):
         """折叠态落盘调度：400ms 去抖合并连点（与 workspace_tree_expansion 同范式）"""
@@ -3858,16 +4222,26 @@ class TabPanel(QWidget):
             pass
 
     def _update_team_badge(self, grp: "QFrame"):
-        """团队 header 聚合 badge 已停用（状态改由成员行行尾表达）
-
-        人数不需要（用户定案）；待答/运行也已由成员行行尾「生成中…/待回答/
-        出错」直接表达，header 再放聚合 badge 只会挤压任务标题（窄栏下标题
-        只剩一个字）。保留方法名与计数属性（_team_streaming_count 等）供既有
-        调用点继续复用，badge 控件始终隐藏。
-        """
-        badge = getattr(grp, "_team_badge", None)
-        if badge is not None and not badge.isHidden():
-            badge.setVisible(False)
+        """角标保留人数；异常、待答和执行状态同时通过图标外环显示。"""
+        badge = grp._team_badge
+        if grp._team_question_count:
+            state, ring, tip = "warn", "question", f"{grp._team_question_count} 人待确认"
+        elif grp._team_error_count:
+            state, ring, tip = "warn", "error", f"{grp._team_error_count} 人出错"
+        elif grp._team_streaming_count:
+            state, ring, tip = "run", "streaming", f"{grp._team_streaming_count} 人执行中"
+        else:
+            state, ring, tip = "idle", "", ""
+        if badge.property("state") != state:
+            badge.setProperty("state", state)
+            badge.style().unpolish(badge)
+            badge.style().polish(badge)
+        badge.setText(str(grp._team_total))
+        badge.setToolTip(f"{grp._team_total} 位成员" + (f" · {tip}" if tip else ""))
+        badge.setVisible(not grp._team_compact and grp._team_close_btn.isHidden())
+        grp._team_icon.set_status_ring(ring)
+        if not grp._team_compact:
+            grp._team_header.setToolTip(badge.toolTip())
 
     def _on_team_close_clicked(self, team_id: str):
         """解散团队按钮：内联二次确认（TabItem._on_close_btn_clicked 同范式）
@@ -3951,9 +4325,9 @@ class TabPanel(QWidget):
         grp.setStyleSheet(f"""
             #teamGroup {{
                 background: {Colors.CARD_BG.format(alpha=bg_alpha)};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                margin: 2px 0;
+                border: none;
+                border-radius: 8px;
+                margin: 1px 0;
             }}
             #teamGroupHeader {{
                 background: transparent;
@@ -4047,7 +4421,7 @@ class TabPanel(QWidget):
         add_btn = getattr(grp, "_team_add_btn", None)
         new_task_btn = getattr(grp, "_team_new_task_btn", None)
         team_icon = getattr(grp, "_team_icon", None)
-        arrow = getattr(grp, "_team_arrow", None)
+        grp._compact = compact
         badge = getattr(grp, "_team_badge", None)
         team_title = (name_label.text() if name_label else "").strip() or "团队"
 
@@ -4073,8 +4447,6 @@ class TabPanel(QWidget):
             if name_label is not None:
                 name_label.setVisible(False)
             # 窄条放不下箭头与 badge：一并隐藏（展开态恢复显示）
-            if arrow is not None:
-                arrow.setVisible(False)
             if badge is not None:
                 badge.setVisible(False)
             if close_btn is not None:
@@ -4108,11 +4480,6 @@ class TabPanel(QWidget):
                 grp._team_margins_orig = None
             if name_label is not None:
                 name_label.setVisible(True)
-            if arrow is not None:
-                arrow.setVisible(True)
-            if badge is not None:
-                # 聚合 badge 停用：展开/折叠都保持隐藏（状态由成员行行尾表达）
-                badge.setVisible(False)
             btn_area = getattr(grp, "_team_btn_area", None)
             if btn_area is not None:
                 btn_area.setVisible(True)
@@ -4149,34 +4516,20 @@ class TabPanel(QWidget):
             header.setToolTip("")
             # 展开态恢复原背景透明度（零回归）
             self._apply_team_group_style(grp, bg_alpha=40)
+        self._update_team_badge(grp)
         header.update()
 
     def _maybe_remove_empty_group(self, team_id: str):
-        """若指定 team 容器已无成员，从布局移除并 deleteLater
-
-        新结构：grp 主布局 = 成员层（grp.layout() = inner_layout）。
-        header 是 grp 的独立子控件（不在主布局中），容器 deleteLater 时随父子对象树回收。
-        清空成员层残留 widget 时不动 header（header 在 _team_groups 中通过 grp 引用）。
-        """
+        """若指定 team 容器已无成员，从布局移除并 deleteLater。"""
         grp = self._team_groups.get(team_id)
         if grp is None:
             return
         # 若还有成员，不删
         if any(t == team_id for t in self._item_team.values()):
             return
-        # 防御：删除容器前把内部成员 widget 脱绑（parent 改回 _list_widget），
-        # 避免容器 deleteLater 时连带销毁仍在 _items 中管理的 tab
-        # （历史布局损坏可能在成员层内残留重复 widget）。
-        inner_layout = getattr(grp, "_team_inner_layout", None)
-        if inner_layout is None:
-            # 兜底：兼容旧结构（grp.layout() 直接是成员层）
-            inner_layout = grp.layout()
-        while inner_layout is not None and inner_layout.count() > 0:
-            child = inner_layout.takeAt(0)
-            w = child.widget() if child is not None else None
-            if w is not None:
-                w.setParent(self._list_widget)
         self._list_layout.removeWidget(grp)
+        if self._tree_widget is not None:
+            self._tree_widget.detach_widget(grp)
         # 🛡️ tooltip 兜底：先隐藏再 deleteLater。deleteLater 是延迟销毁（DeferredDelete
         # 事件循环空闲才执行），期间 close_btn 等子控件仍显示在屏幕上——若鼠标恰好
         # 停在其上方，tooltip 气泡不消失形成"残留"。主动 hide() 触发子控件
@@ -4188,9 +4541,9 @@ class TabPanel(QWidget):
     def _rebuild_team_layout(self):
         """按当前 _item_team 重建视觉布局：
 
-        顺序：所有 team 容器（置顶，按 _items 中首次出现顺序排列；同 team 的
-        TabItem 在容器内按 _items 顺序排列）→ 所有独立 TabItem（无 team 归属）→
-        末尾 stretch 始终在最末。
+        顺序：所有 team 容器（置顶，按 _items 中首次出现顺序排列）→ 所有
+        独立 TabItem（无 team 归属）→ 末尾 stretch 始终在最末。团队成员在
+        _items 中保留轻量状态记录，不创建隐藏成员行。
 
         实现：将所有现有 widget 从 _list_layout 移除，按规则重新 insert。
         末尾的 stretch 始终在最末。
@@ -4203,7 +4556,7 @@ class TabPanel(QWidget):
         snapshot = (
             tuple(sorted(self._item_team.items())),
             len(self._items),
-            tuple(i for i, item in enumerate(self._items) if item._capsule_label.text() == _LEADER_AGENT),
+            tuple(i for i, item in enumerate(self._items) if item._role_text == _LEADER_AGENT),
         )
         if getattr(self, "_layout_snapshot", None) == snapshot:
             return
@@ -4245,21 +4598,6 @@ class TabPanel(QWidget):
         # 1) 先放 team 容器（置顶，按首次出现顺序）
         for t in team_order:
             grp = self._get_or_create_team_group(t)
-            # grp.layout() 是嵌套外层（header + inner_widget），成员层通过
-            # _team_inner_layout 访问（向后兼容旧测试）。
-            inner = getattr(grp, "_team_inner_layout", None)
-            if inner is None:
-                inner = grp.layout()
-            # 清空成员层旧 widgets（header 在外层布局中，不在此层）
-            while inner.count() > 0:
-                inner.takeAt(0)
-            # 成员 tab 加入成员层（header 已在 _get_or_create_team_group 中加入 outer）。
-            # ⭐ leader 置顶：稳定排序——leader 排最前，其余成员保持 _items 原始顺序
-            # （快速新建成员可追加任意角色，leader 加在中间也要自动置顶）。
-            for i in sorted(
-                team_members[t], key=lambda _i: 0 if self._items[_i]._capsule_label.text() == _LEADER_AGENT else 1
-            ):
-                inner.addWidget(self._items[i])
             self._list_layout.addWidget(grp)
             # 成员总数以重建结果为准（快照变化的重建才会走到这里），活跃计数靠增量
             grp._team_total = len(team_members[t])
@@ -4267,7 +4605,9 @@ class TabPanel(QWidget):
 
         # 2) 再放独立 TabItem（无 team 归属，置于团队框下方）
         for i in independent_indices:
-            self._list_layout.addWidget(self._items[i])
+            row = self._items[i]
+            assert isinstance(row, TabItem)
+            self._list_layout.addWidget(row)
 
         # 3) 末尾 stretch：找到的真 stretch（QSpacerItem）放回末尾；
         #    找不到（历史损坏 stretch 已丢失）则 addStretch() 自愈重建。
@@ -4281,10 +4621,11 @@ class TabPanel(QWidget):
         # 同时强制可见：树里被折叠节点跳过的成员会被 WorkspaceTree.rebuild
         # 隐藏（否则会以旧几何继续绘制形成残影），切回列表必须显式显示，
         # 否则表现为「列表空白」。
-        for item in self._items:
+        for i, item in enumerate(self._items):
             # 树行化复位（含行高/图标/字号/margins）；列表模式幂等无副作用
             item.set_tree_row(False)
-            item.setVisible(True)
+            if isinstance(item, TabItem):
+                item.setVisible(not self._item_team.get(i))
         for grp in self._team_groups.values():
             grp.setVisible(True)
 
@@ -4395,6 +4736,8 @@ class TabPanel(QWidget):
         所有原 _rebuild_team_layout 调用点都改走这里，列表模式下行为与
         改动前完全一致（既有的批量快照保护也照旧生效）。
         """
+        if self._batch_adding() or getattr(self, "_batch_remove_depth", 0):
+            return
         if self._mode == PANEL_MODE_TREE and not self._collapsed:
             self._rebuild_tree_layout()
         else:
@@ -4645,6 +4988,15 @@ class TabPanel(QWidget):
 
         open_sids = self._open_session_ids(windows)
         owners = self._tab_owners(windows)
+        # 先收齐所有已打开的会话 ID，再按 run 去重，避免成员历史重新落到项目下。
+        team_rows: dict[str, list[int]] = {}
+        for idx, (_, _, tid) in enumerate(owners):
+            if tid:
+                team_rows.setdefault(tid, []).append(idx)
+        for tid, indices in team_rows.items():
+            group = self._get_or_create_team_group(tid)
+            group._team_total = len(indices)
+            self._update_team_badge(group)
 
         # 已打开 Tab 的 session_id → 轻量历史记录（供副行预览/时间/置顶态复用）
         try:
@@ -4677,8 +5029,7 @@ class TabPanel(QWidget):
             projects.sort()
 
         # ── 历史会话：只取非团队会话、非已打开 ──
-        # ⚠️ 团队只在列表模式渲染（用户明确要求）：merge_team 聚合出来的团队条目
-        # 树模式整条跳过；已打开的团队成员对话页则平铺到所属项目下，不会消失。
+        # 历史团队由历史会话页管理。已打开的团队在所属项目下只展示一个入口。
         plain_by_project: dict = {}
         for rec in all_sessions:
             proj = (rec.get("project") or "").strip() or "默认项目"
@@ -4703,7 +5054,7 @@ class TabPanel(QWidget):
             opened_pairs = [
                 (i, self._resolve_worktree(wt, registered_norm), tid)
                 for i, (p, wt, tid) in enumerate(owners)
-                if p == project
+                if p == project and (not tid or i == team_rows[tid][0])
             ]
             has_open = bool(opened_pairs)
             p_initials, p_color = _project_icon_data(project)
@@ -4789,13 +5140,24 @@ class TabPanel(QWidget):
 
     def _opened_tab_spec(self, index: int, project: str, wt: str, rec: dict) -> TreeNodeSpec:
         """已打开对话页的 TreeNodeSpec（两行式副行；副行数据由 TabItem 逐帧同步）"""
+        team_id = self._item_team.get(index)
+        if team_id:
+            return TreeNodeSpec(
+                key=f"team:{team_id}",
+                kind=KIND_WIDGET,
+                title="",
+                indent=_TREE_INDENT_TAB,
+                widget=self._team_groups[team_id],
+            )
+        row = self._items[index]
+        assert isinstance(row, TabItem)
         sub, when = self._session_subtitle_parts(rec, wt)
         return TreeNodeSpec(
             key=f"tab:{index}",
             kind=KIND_WIDGET,
             title="",
             indent=_TREE_INDENT_TAB,
-            widget=self._items[index],
+            widget=row,
             record=rec,
             subtitle=sub,
             subtitle_time=when,
@@ -4868,7 +5230,9 @@ class TabPanel(QWidget):
             return
         specs = self._collect_tree_specs()
         # 签名快照：节点关键展示字段（含副行左右段/置顶），未变则跳过重建
-        snapshot = tuple((s.key, s.title, s.subtitle, s.subtitle_time, s.active_count) for s in specs)
+        snapshot = tuple(
+            (s.key, s.title, s.subtitle, s.subtitle_time, s.active_count, id(s.widget)) for s in specs
+        )
         if getattr(self, "_tree_snapshot", None) == snapshot:
             return
         self._tree_snapshot = snapshot
@@ -4882,15 +5246,16 @@ class TabPanel(QWidget):
         }
         for i, item in enumerate(self._items):
             # 已打开对话页树行化：44px 两行式 / 无项目图标 / 淡靛蓝选中 / hover 才显关闭钮
+            if self._item_team.get(i):
+                if isinstance(item, TabItem):
+                    item.hide()
+                continue
             sub, when, pinned = meta_by_key.get(f"tab:{i}", ("", "", False))
-            item.set_tree_row(True)
-            item.set_tree_subtitle(sub, when)
-            item.set_pinned(pinned)
-            item.set_compact(compact)
-        # ⚠️ 团队只在列表模式渲染：树模式不生成团队框节点，但框体 widget 仍在
-        # _team_groups 里且上次可能入过布局 —— 不显式隐藏就会以旧几何继续绘制成残影。
-        for grp in self._team_groups.values():
-            grp.setVisible(False)
+            if isinstance(item, TabItem):
+                item.set_tree_row(True)
+                item.set_tree_subtitle(sub, when)
+                item.set_pinned(pinned)
+                item.set_compact(compact)
 
     def _on_tree_pin_session(self, record, pinned: bool):
         """历史会话行图钉：写置顶标记后刷新树（置顶会跨分组重排）
@@ -4947,10 +5312,11 @@ class TabPanel(QWidget):
                 self._question_count = max(0, self._question_count - 1)
             if self._streaming_count + self._question_count + self._error_count == 0:
                 self._stop_anim_timer()
-            self._list_layout.removeWidget(item)
-            if self._tree_widget is not None:
-                self._tree_widget.detach_widget(item)
-            item.deleteLater()
+            if isinstance(item, TabItem):
+                self._list_layout.removeWidget(item)
+                if self._tree_widget is not None:
+                    self._tree_widget.detach_widget(item)
+                item.deleteLater()
 
             # 清理 team 映射：弹出 index，重建后续索引（仅删除非末尾项时需要，
             # 末尾项 pop 后键 0..n-2 已连续，无需 O(n) 全量重建）
@@ -4964,6 +5330,10 @@ class TabPanel(QWidget):
             if old_team:
                 grp = self._team_groups.get(old_team)
                 if grp is not None:
+                    if grp._last_member is item:
+                        grp._last_member = None
+                    if self._active_index == index:
+                        self._set_team_selected(grp, False)
                     if item._streaming:
                         grp._team_streaming_count = max(0, grp._team_streaming_count - 1)
                     if item._stream_error:
@@ -4976,15 +5346,8 @@ class TabPanel(QWidget):
             # 与视觉布局重建延迟到 end_batch_remove 统一执行，避免连续删除 N 个
             # tab 触发 O(N²) 全量重建（与 begin_batch_add 对称）。
             if getattr(self, "_batch_remove_depth", 0) > 0:
-                # 团队成员 tab 不在 _list_layout（在 team 容器内层），此处显式
-                # 脱绑，否则 deleteLater 后内层布局仍持有 widget 引用（悬空）。
+                # 轻量团队状态没有布局项，批量结束时统一清理可能变空的组。
                 if old_team:
-                    grp = self._team_groups.get(old_team)
-                    if grp is not None:
-                        inner = getattr(grp, "_team_inner_layout", None)
-                        if inner is None:
-                            inner = grp.layout()
-                        inner.removeWidget(item)
                     # 记录可能变空的 team，end 时统一判定清理
                     if not hasattr(self, "_pending_empty_teams"):
                         self._pending_empty_teams = set()
@@ -4999,26 +5362,45 @@ class TabPanel(QWidget):
 
             # 更新选中态
             if self._active_index == index:
+                self._active_index = -1
                 # 切换到相邻 Tab
                 new_idx = min(index, len(self._items) - 1) if self._items else -1
-                self.set_active_index(new_idx)
+                if old_team and old_team in self._item_team.values() and not getattr(self, "_batch_remove_depth", 0):
+                    self._activate_team(old_team)
+                else:
+                    self.set_active_index(new_idx)
             elif self._active_index > index:
                 self._active_index -= 1
+            if old_team and not getattr(self, "_batch_remove_depth", 0):
+                self.teamMembersChanged.emit()
 
     def set_active_index(self, index: int):
         """设置选中 Tab"""
         # 取消旧的选中态
         if 0 <= self._active_index < len(self._items):
             old_item = self._items[self._active_index]
-            old_item.set_selected(False)
-            old_item._cancel_close_confirm()  # 切换选中时取消旧 tab 的关闭确认态
-            old_item._close_btn.setVisible(False)
+            if not self._item_team.get(self._active_index):
+                old_item.set_selected(False)
+            if isinstance(old_item, TabItem):
+                old_item._cancel_close_confirm()  # 切换选中时取消旧 tab 的关闭确认态
+                close_btn = old_item.__dict__.get("_close_btn")
+                if close_btn is not None:
+                    close_btn.setVisible(False)
 
+        old_team = self._item_team.get(self._active_index, "")
+        new_team = self._item_team.get(index, "")
+        if old_team and old_team != new_team and old_team in self._team_groups:
+            self._set_team_selected(self._team_groups[old_team], False)
+        if new_team and new_team in self._team_groups:
+            grp = self._team_groups[new_team]
+            grp._last_member = self._items[index]
+            self._set_team_selected(grp, True)
         self._active_index = index
 
         # 设置新的选中态
         if 0 <= index < len(self._items):
-            self._items[index].set_selected(True)
+            if not new_team:
+                self._items[index].set_selected(True)
             self.tabSelected.emit(index)
 
     def update_tab_title(self, index: int, title: str):
@@ -5035,12 +5417,14 @@ class TabPanel(QWidget):
         """显示团队角色胶囊"""
         if 0 <= index < len(self._items):
             item = self._items[index]
-            old = item._capsule_label.text()
+            old = item._role_text
             item.set_capsule(text)
             # ⭐ leader 状态变化（补设/移除胶囊）→ 触发团队内重排置顶。
             # 非 leader 变化的更新被 _layout_snapshot 快照拦截，开销可忽略。
-            if (old == _LEADER_AGENT) != (text == _LEADER_AGENT):
-                self._rebuild_layout()
+            if not self._batch_adding() and old != text and self._item_team.get(index):
+                if (old == _LEADER_AGENT) != (text == _LEADER_AGENT):
+                    self._rebuild_layout()
+                self.teamMembersChanged.emit()
 
     def update_tab_member_time(self, index: int, text: str):
         """更新团队模式成员行右侧「最后活动时间」（非团队行无效果）"""
@@ -5167,15 +5551,19 @@ class TabPanel(QWidget):
         """
         # 相位增量按 66ms 帧长换算（保持角速度与 50ms/12° 完全一致）
         self._anim_phase = (self._anim_phase + 16) % 360
-        self._question_phase = (self._question_phase + 8) % 360  # ≈3s 一周期（慢呼吸）
+        self._question_phase = (self._question_phase + 8) % 360
+        for grp in self._team_groups.values():
+            icon = grp._team_icon
+            if icon._ring_state and icon.isVisible():
+                icon.set_status_ring(icon._ring_state, self._anim_phase)  # ≈3s 一周期（慢呼吸）
         for item in self._items:
             # 跳过不可见标签（多标签横向滚动时大部分 item 已滚出视口）：
             # update() 对不可见控件只是排队一次无效重绘。
-            if item.isVisible() and (item._streaming or item._stream_error or item._question):
-                # 图标状态环的相位逐帧推进（环在 icon 内绘制，
-                # 仅置 phase 不主动 update：下方 item.update() 会带出重绘）
+            if isinstance(item, TabItem) and item.isVisible() and (item._streaming or item._stream_error or item._question):
+                # 状态环在 icon 内绘制，set_status_ring 内部已 self.update()。
+                # 不要再 item.update()：那是整行重绘，会把绘制面积从 26px 方块
+                # 放大到整行宽度（实测空闲重绘面积 ×30，CPU 2.3% vs 0.5%）。
                 item._icon_widget.set_status_ring(*item._ring_spec())
-                item.update()
 
     @staticmethod
     def _region_backdrop_visible() -> bool:
@@ -5317,7 +5705,8 @@ class TabPanel(QWidget):
         # 再对 panel 统一触发一次重绘，避免逐个 repaint() 同步卡顿
         _TRC.timer_start("tab_items")
         for item in self._items:
-            item.refresh_style()
+            if isinstance(item, TabItem):
+                item.refresh_style()
         _TRC.timer_end("tab_items")
         # 同步刷新团队分组框样式（边框/背景色随主题）
         _TRC.timer_start("tab_groups")
@@ -5333,8 +5722,10 @@ class TabPanel(QWidget):
         _TRC.timer_end("tab_tree")
         _TRC.timer_start("tab_plugin")
         self._refresh_plugin_style()
-        if self._gitee_account_row is not None:
-            self._gitee_account_row.refresh_style()
+        if self._personal_account_row is not None:
+            self._personal_account_row.refresh_style()
+        if getattr(self, "_update_ready_row", None) is not None:
+            self._update_ready_row.refresh_style()
         _TRC.timer_end("tab_plugin")
 
     def _apply_custom_card_style(self, compact: bool = False):
@@ -5360,9 +5751,10 @@ class TabPanel(QWidget):
             #customPluginBadge {{
                 color: {Colors.TEXT_MUTED};
                 background: {Colors.HOVER_BG};
-                border-radius: 8px;
+                border-radius: 9px;
                 padding: 1px 7px;
                 {get_font_family_css()} {font_size_css(10)}
+                font-weight: 600;
                 min-width: 14px;
             }}
         """)
@@ -5445,8 +5837,7 @@ class TabPanel(QWidget):
             return
         menu = QMenu(self)
         menu.setStyleSheet(self._tab_menu_stylesheet())
-        collapsed = grp._team_inner_widget.isHidden()
-        toggle_action = menu.addAction("展开团队" if collapsed else "折叠团队")
+        toggle_action = menu.addAction("展开成员抽屉" if self.team_collapsed(team_id) else "收起成员抽屉")
         menu.addSeparator()
         new_task_action = menu.addAction("新建任务")
         add_member_action = menu.addAction("快速新建成员")
@@ -5457,7 +5848,8 @@ class TabPanel(QWidget):
         if action is None:
             return
         if action == toggle_action:
-            self._toggle_team_collapsed(team_id)
+            self.toggle_team_drawer(team_id)
+            self._activate_team(team_id)
         elif action == new_task_action:
             self.teamNewTaskRequested.emit(team_id)
         elif action == add_member_action:
@@ -5492,7 +5884,7 @@ class TabPanel(QWidget):
                 if child in self._items:
                     clicked_index = self._items.index(child)
                 break
-            if child.objectName() == "teamGroupHeader":
+            if child.objectName() in ("teamGroup", "teamGroupHeader"):
                 # 团队框 header：弹团队菜单（此前会错位回退到 _active_index 的 tab 菜单）
                 team_id = child.property("teamId")
                 if team_id:
@@ -5500,6 +5892,13 @@ class TabPanel(QWidget):
                     return
             child = child.parentWidget()
 
+        self.show_member_menu(clicked_index, event.globalPos())
+
+    def show_member_menu(self, clicked_index: int, global_pos: QPoint):
+        """普通标签和抽屉成员复用单会话菜单。"""
+        if clicked_index >= len(self._items):
+            return
+        target = self._items[clicked_index] if clicked_index >= 0 else None
         menu = QMenu(self)
         menu.setStyleSheet(self._tab_menu_stylesheet())
         switch_session_action = None
@@ -5533,9 +5932,15 @@ class TabPanel(QWidget):
         self._inject_plugin_tab_actions(menu, context)
 
         try:
-            action = menu.exec_(event.globalPos())
+            action = menu.exec_(global_pos)
         finally:
             self._current_context_menu = None
+            menu.deleteLater()
+        # exec_ 的嵌套事件循环期间，成员可能离队、被删除或因前序标签关闭而换位。
+        if target is not None:
+            if target not in self._items:
+                return
+            clicked_index = self._items.index(target)
         if switch_session_action is not None and action == switch_session_action:
             self.tabSwitchSessionRequested.emit(clicked_index)
         elif action == new_action:

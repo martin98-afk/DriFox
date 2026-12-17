@@ -1,0 +1,150 @@
+"""工作线程的请求投影。只在插件声明 request_projection 时使用，包括工具迭代和子代理。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
+
+from loguru import logger
+
+from app.core.context.budget import ContextBudgetError, resolve_context_budget
+from app.core.context.pipeline import ContextPipeline
+from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
+from app.plugins.contracts.context_policy import SummaryRequest, prefix_digest
+
+
+def request_history(messages: list[dict]) -> list[dict]:
+    """发送、预览和检查点校验共用相同的消息索引，跳过未完成回复和已替换的旧系统提示。"""
+    return [
+        m
+        for m in messages
+        if not m.get("_partial") and (m.get("role") != "system" or m.get("_hook_event") or m.get("_compaction_summary"))
+    ]
+
+
+def collect_summary(
+    request: SummaryRequest,
+    config: dict,
+    transport: Any,
+    cancelled: Callable[[], bool],
+    **options: Any,
+) -> str:
+    """复用本轮协议、模型与连接，不启工具，不把摘要流混入聊天正文。"""
+    if cancelled():
+        return ""
+    params = {**config, "最大输出": request.max_tokens}
+    stream = transport.create_stream(params, request.messages, tools=None, api_messages=request.messages, **options)
+    try:
+        parts = []
+        for event in stream:
+            if cancelled() or event.type in ("error", "tool_call_begin", "tool_call_done"):
+                return ""
+            if event.type == "content_delta" and event.text:
+                parts.append(event.text)
+            if event.type == "finish" and event.finish_reason in ("content_filter", "length", "error"):
+                return ""
+        return "".join(parts).strip()
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
+
+
+class RequestContext:
+    """每个 worker 独占摘要及上次 API 用量边界，不把可变状态放入注册表单例。"""
+
+    def __init__(self, cache: dict | None = None):
+        self.cache = cache or {}
+        self.prompt_tokens = 0
+        self.message_count = 0
+        self.estimated_tokens = 0
+        self._model = ""
+        self._tools_tokens = 0
+        self.provider_limit = 0
+
+    def project(
+        self,
+        messages: list[dict],
+        config: dict,
+        tools: list[dict] | None,
+        summarize: Callable[[SummaryRequest], str],
+        on_checkpoint: Callable[[dict], None] | None = None,
+    ) -> list[dict]:
+        """按完整请求做只读投影。需要模型摘要时先离开纯投影，再把结果交还同一插件处理。"""
+        if self.provider_limit:
+            config = {**config, "声明_上下文长度": self.provider_limit}
+        model = str(config.get("模型名称") or config.get("model") or "gpt-4")
+        tools_tokens = count_tools_tokens(tools, model) if tools else 0
+        reported = None
+        if (
+            self.prompt_tokens > 0
+            and 0 < self.message_count <= len(messages)
+            and self._model == model
+            and self._tools_tokens == tools_tokens
+        ):
+            reported = self.prompt_tokens + count_messages_tokens(messages[self.message_count :], model=model)
+        self.prompt_tokens = 0
+        self.message_count = len(messages)
+        self._model = model
+        self._tools_tokens = tools_tokens
+        first = messages[0] if messages else {}
+        system = first.get("role") == "system" and not first.get("_hook_event")
+        history = messages[1:] if system else messages
+        pipeline = ContextPipeline()
+
+        def project(summary: str = ""):
+            return pipeline.project_for_send(
+                history,
+                config,
+                system_content=str(first.get("content") or "") if system else "",
+                cache=self.cache,
+                tools_tokens=tools_tokens,
+                reported_tokens=reported,
+                summary_text=summary,
+            )
+
+        overhead = tools_tokens + (count_messages_tokens([first], model=model) if system else 0)
+        if overhead >= resolve_context_budget(config):
+            raise ContextBudgetError("[上下文超限] 系统指令与工具定义已占满输入预算，请减少工具或输出预留。")
+        view = project()
+        if view.used_tokens <= view.budget and view.summary_request is not None:
+            try:
+                first_request = view.summary_request
+                parts = []
+                for request in (first_request, *first_request.remaining):
+                    safe = pipeline.filter_request(request.messages, config, projected=True)
+                    part = summarize(replace(request, messages=safe, remaining=())).strip()
+                    if not part:
+                        parts.clear()
+                        break
+                    parts.append(part)
+                summary = "\n".join(parts)
+            except Exception as exc:
+                logger.warning(f"[Context] 摘要调用失败，使用本地投影 ({type(exc).__name__})")
+            else:
+                if summary:
+                    view = project(summary)
+        if view.used_tokens > view.budget:
+            raise ContextBudgetError(
+                f"[上下文超限] 保留当前请求和必要工具后仍需 {view.used_tokens} Token，"
+                f"可用 {view.budget}。请缩短输入、减少附件或调整模型窗口和输出预留。"
+            )
+        if view.compaction_cache != self.cache and view.history_before_compaction is not None:
+            # 会话层校验原文，压缩插件校验前置步骤处理后的副本。
+            checkpoint = view.compaction_cache
+            source = checkpoint if checkpoint.get("prefix_digest") else checkpoint.get("clips", {})
+            cutoff = source.get("cutoff_index", 0)
+            if (
+                0 < cutoff <= len(history)
+                and len(view.history_before_compaction) == len(history)
+                and view.history_before_compaction[:cutoff] != history[:cutoff]
+            ):
+                view.compaction_cache = {**checkpoint, "session_digest": prefix_digest(history, cutoff)}
+        if view.compaction_cache != self.cache:
+            self.cache = view.compaction_cache
+            if on_checkpoint is not None:
+                on_checkpoint(self.cache)
+        self.estimated_tokens = view.used_tokens + overhead
+        result = messages if view.messages == history else ([first, *view.messages] if system else view.messages)
+        return pipeline.filter_request(result, config, projected=True)

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """API Key 加密方式设置卡片（加密开关 + 列表行二选一）
 
-挂载位置：设置 → 服务商页，Gitee 账号绑定卡片下方。
+挂载位置：设置 → 服务商页。
 - header 右侧开关：关闭 = 明文落盘（none 模式）；
 - 展开区：列表行二选一（系统钥匙串 / 密码加密），点整行选中，选中高亮。
 卡片只做交互与提示，加解密、落盘、模式迁移全部走 Settings.switch_secret_mode。
@@ -125,7 +125,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         super().__init__(
             get_icon("锁定"),
             "API Key 加密方式",
-            "决定供应商密钥以什么形式保存在 app.config 中",
+            "所有服务商 API Key 都参与云同步；密码加密模式上传密文，其余模式上传明文",
             parent,
         )
         self.cfg = Settings.get_instance()
@@ -149,8 +149,8 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
         self._rows: dict[str, _ModeRow] = {}
         for mode, title, desc in (
-            (MODE_KEYRING, "系统钥匙串", "存系统凭证库，换机需重填"),
-            (MODE_PASSWORD, "密码加密", "随配置同步，换机输密码解出"),
+            (MODE_KEYRING, "系统钥匙串", "本机存系统凭证库，私有云仓库保存明文"),
+            (MODE_PASSWORD, "密码加密", "私有云仓库保存密文，换机用同一密码解锁"),
         ):
             row = _ModeRow(title, desc, self.view)
             row.selected.connect(lambda m=mode: self._on_row_selected(m))
@@ -263,6 +263,10 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         if not self._ensure_unlocked():
             self._refresh()
             return
+        current = self._current_mode()
+        if target == current:
+            self._refresh()
+            return
         new_password = ""
         if target == MODE_PASSWORD:
             _old, new_password = self._prompt_setup_password(require_old=False)
@@ -276,7 +280,15 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             # 与 _on_set_password 同款：新密码写入本机钥匙串。漏掉这步会让本次
             # 运行用内存密码正常工作，但下次启动钥匙串读不到 → 必弹解锁窗。
             self.cfg.remember_secret_password(new_password)
+        if ok:
+            self._sync_mode_change()
         self._refresh()
+
+    def _sync_mode_change(self):
+        if self.cfg.personal_cloud_connected.value:
+            from app.core.sync.config_sync import ConfigSyncService
+
+            ConfigSyncService.get_instance().request_sync(after_change=True)
 
     def _ensure_unlocked(self) -> bool:
         """存在未解密密文时弹解锁窗；返回密钥是否已就绪"""
@@ -286,8 +298,13 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
         def _on_unlocked(password: str, remember: bool):
             result["ok"] = self.cfg.unlock_secrets(password)
-            if result["ok"] and remember:
-                self.cfg.remember_secret_password(password)
+            if result["ok"]:
+                if remember:
+                    self.cfg.remember_secret_password(password)
+                if self.cfg.personal_cloud_connected.value:
+                    from app.core.sync.config_sync import ConfigSyncService
+
+                    ConfigSyncService.get_instance().request_sync(after_change=True)
             else:
                 dialog.set_error("密码不正确，请重试")
 
@@ -329,6 +346,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             return
         if SecretStore().available:
             self.cfg.remember_secret_password(new_password)
+        self._sync_mode_change()
         self._notify(True, "密码已更新", "密钥已用新密码重新加密；请牢记，密码无法找回")
         self._refresh()
 

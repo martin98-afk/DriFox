@@ -156,3 +156,50 @@ def test_app_guard_installed_and_held(qapp):
     assert first is not None
     scrollbar_guard.install_guard()
     assert qapp._drifox_resize_guard is first
+
+# ───────── CustomStyleSheetWatcher 动态属性事件错位（2026-12-13） ─────────
+
+def _custom_qss_widget(qapp):
+    """注册进 styleSheetManager（装 watcher）并写入自定义 QSS 的 widget"""
+    from qfluentwidgets.common.style_sheet import CustomStyleSheet, setStyleSheet
+
+    w = QWidget()
+    setStyleSheet(w, CustomStyleSheet(w))
+    CustomStyleSheet(w).setCustomStyleSheet("QWidget{color: red}", "QWidget{color: blue}")
+    return w
+
+def test_confused_dynamic_property_event_does_not_crash(qapp):
+    """type=DynamicPropertyChange 但包装是纯 QEvent → 不再调 propertyName()
+
+    真机形态是悬垂 wrapper 被复用（见模块 docstring 2026-12-13 条）。原实现
+    直接 e.propertyName() 会 AttributeError；补丁应跳过且保守重刷自定义 QSS。
+    """
+    scrollbar_guard.install_guard()
+    w = _custom_qss_widget(qapp)
+    w.setStyleSheet("")  # 清空，验证补丁确实走了保守重刷
+
+    qapp.sendEvent(w, QEvent(QEvent.DynamicPropertyChange))
+
+    qss = w.styleSheet()
+    assert "color: red" in qss or "color: blue" in qss
+
+def test_real_dynamic_property_event_still_applies_custom_qss(qapp):
+    """正常包装的属性变更照旧经原 watcher 逻辑刷新"""
+    from qfluentwidgets.common.style_sheet import CustomStyleSheet
+
+    scrollbar_guard.install_guard()
+    w = _custom_qss_widget(qapp)
+    w.setStyleSheet("")
+    w.setProperty(CustomStyleSheet.LIGHT_QSS_KEY, "QWidget{color: green}")
+    w.setProperty(CustomStyleSheet.DARK_QSS_KEY, "QWidget{color: gray}")
+
+    qss = w.styleSheet()
+    assert "color: green" in qss or "color: gray" in qss
+
+def test_custom_qss_watcher_patch_idempotent(qapp):
+    from qfluentwidgets.common.style_sheet import CustomStyleSheetWatcher
+
+    scrollbar_guard.install_guard()
+    first = CustomStyleSheetWatcher.eventFilter
+    scrollbar_guard.install_guard()
+    assert CustomStyleSheetWatcher.eventFilter is first

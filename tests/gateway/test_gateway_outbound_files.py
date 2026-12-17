@@ -3,7 +3,7 @@
 
 覆盖：
 - ``_extract_markdown_files``：本地文件链接识别、图片/远程/不存在文件不误吞
-- ``GatewayService._deliver_attachments``：原生发送成功不回落、失败回退 Gitee 链接
+- ``GatewayService._deliver_attachments``：原生发送成功不回落、失败通知且不外发文件
 """
 import asyncio
 
@@ -131,52 +131,13 @@ def test_deliver_uses_native_send(tmp_path, monkeypatch):
     assert adapter.text_calls == []  # 原生成功就不发链接
 
 
-def test_deliver_falls_back_to_link_when_unsupported(tmp_path, monkeypatch):
+def test_failed_native_send_does_not_publish_files(tmp_path, monkeypatch):
     doc = tmp_path / "b.pdf"
     doc.write_bytes(b"PDF")
     adapter = _FakeAdapter(file_ok=False)
     svc = _service_with(adapter)
 
-    # 回退上传走 Gitee；测试中替换为固定 URL，避免真实网络
-    class _FakeUploader:
-        @staticmethod
-        def get_instance():
-            return _FakeUploader()
-
-        @staticmethod
-        def is_configured():
-            return True
-
-        @staticmethod
-        async def upload_file_async(path):
-            return "https://example.com/x.pdf", None
-
-    import app.core.net.gitee_uploader as gitee_mod
-
-    monkeypatch.setattr(gitee_mod, "GiteeUploader", _FakeUploader)
     asyncio.run(svc._deliver_attachments("qq", "chat1", [], [str(doc)]))
     assert adapter.file_calls == [str(doc)]
-    assert adapter.text_calls and "https://example.com/x.pdf" in adapter.text_calls[0]
-
-
-def test_deliver_falls_back_to_local_path_when_upload_unconfigured(tmp_path, monkeypatch):
-    doc = tmp_path / "b.pdf"
-    doc.write_bytes(b"PDF")
-    adapter = _FakeAdapter(file_ok=False)
-    svc = _service_with(adapter)
-
-    class _FakeUploader:
-        @staticmethod
-        def get_instance():
-            return _FakeUploader()
-
-        @staticmethod
-        def is_configured():
-            return False
-
-    import app.core.net.gitee_uploader as gitee_mod
-
-    monkeypatch.setattr(gitee_mod, "GiteeUploader", _FakeUploader)
-    asyncio.run(svc._deliver_attachments("qq", "chat1", [], [str(doc)]))
-    # 未配置 Gitee：仍发一条通知，至少让用户知道文件在哪
-    assert adapter.text_calls and str(doc) in adapter.text_calls[0]
+    assert adapter.text_calls and doc.name in adapter.text_calls[0]
+    assert str(doc) not in adapter.text_calls[0] and "https://" not in adapter.text_calls[0]

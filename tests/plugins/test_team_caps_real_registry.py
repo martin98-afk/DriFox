@@ -74,14 +74,16 @@ def test_team_spawn_uses_immediate_handler_when_registered(caps_env):
     def _handler(wid, payload):
         if wid != "win_now":
             return False
-        got.append((wid, payload.get("leader_agent"), payload.get("agents")))
+        got.append((wid, payload.get("leader_agent"), payload.get("agents"), payload.get("origin_session")))
         return True
 
     register_immediate_handler("team_spawn", _handler)
     try:
-        pool = caps_env["build"](host=SimpleNamespace(_window_id="win_now"))
+        backend = SimpleNamespace(_window_id="win_now", get_current_session=lambda: SimpleNamespace(session_id="origin"))
+        pool = caps_env["build"](host=SimpleNamespace(_backend=backend))
         v = pool["team.spawn"]
-        receipt = v["spawn_members"](["leader", "build"], "run-x", leader_agent="leader")
+        receipt = v["spawn_members"](["leader", "build"], "run-x", leader_agent="leader", keep_current_active=True)
+        assert got[0][3] == "origin"
         assert receipt.get("submitted") is True
         assert got and got[0][1] == "leader" and got[0][2] == ["leader", "build"]
         # 实时路径不回退入队，队列保持为空

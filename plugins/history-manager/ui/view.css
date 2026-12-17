@@ -1,0 +1,172 @@
+/* 共享宿主配色和字号；行高由列表统一计算，虚拟与普通列表同宽同高。 */
+html, body { overflow: hidden; }
+/* 与能力管理页同一外壳：透明底、无自绘边框圆角，底色由宿主面板提供 */
+#root {
+    display: flex;
+    flex-direction: column;
+    font-family: inherit;
+    padding: 0 14px 5px;
+    background: transparent;
+    color: var(--text);
+    overflow: hidden;
+}
+#root button {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    justify-content: flex-start;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    padding: 0 10px;
+    height: 100%;
+    border-radius: var(--r-md);
+    white-space: nowrap;
+    min-width: 0;
+}
+#root svg { flex: none; }
+#root button:focus-visible { outline-offset: -2px; }
+.tree-head, .tree-foot { display: flex; align-items: center; flex: none; }
+.tree-head { gap: 9px; padding: 12px 0 9px; }
+.tree-foot { height: 2.1em; min-height: 31px; }
+.archive-link { flex: 1; font-weight: 500; }
+#root .tool {
+    justify-content: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    transition: background .14s, color .14s;
+}
+#root button.tool:hover, #root .tree-head button:hover, #root .tree-foot button:hover { color: var(--text); background: var(--hover); }
+#root button.tool:active { background: var(--selected); }
+#root .search { flex: none; margin: 1px 0 4px; max-width: none; }
+#root .tree-head .search { flex: 1; min-width: 0; margin: 0; }
+#root .search .clear { height: 20px; padding: 0; }
+/* 滚动条走宿主默认（与能力管理同款 10px 覆盖式），右侧留出 12px 让位 */
+.tree-body {
+    min-height: 0;
+    flex: 1;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 14px 12px 16px 2px;
+}
+.tree-body .list-item {
+    flex: none;
+    padding: 0 3px 0 0;
+    min-height: 0;
+    height: var(--row-height);
+    gap: 0;
+    border: none;
+    box-shadow: none;
+    border-radius: var(--r-md);
+    overflow: hidden;
+}
+.tree-body .list-item + .list-item { border-top: none; }
+.tree-body .current { background: var(--selected); font-weight: 500; }
+.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 11px; font-weight: 500; }
+.tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
+.tree-body .label:not(:first-child) { padding-top: 2px; }
+.tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
+.tree-body .project-name { font-weight: 500; }
+.folder-glyph {
+    position: relative;
+    box-sizing: border-box;
+    flex: none;
+    width: 16px;
+    height: 11px;
+    margin: 2px 1px 0 0;
+    border: 1.5px solid var(--text-secondary);
+    border-radius: 2px;
+}
+.folder-glyph::before {
+    content: "";
+    position: absolute;
+    left: -1.5px;
+    top: -4.5px;
+    width: 7px;
+    height: 4px;
+    border: 1.5px solid var(--text-secondary);
+    border-bottom: 0;
+    border-radius: 2px 2px 0 0;
+}
+.folder-glyph.open { transform: skewY(-5deg); }
+.folder-glyph.open::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 2px;
+    border-top: 1px solid var(--text-secondary);
+}
+#root .tree-body .project > .tool {
+    /* 不用 visibility:hidden：Servo 切回 visible 后不重绘图标，hover 露不出来；
+       opacity 仍可被鼠标命中，pointer-events 兜底与隐藏时不可点语义一致。 */
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease-out;
+}
+#root .tree-body .project:hover > .tool,
+#root .tree-body .project:focus-within > .tool {
+    opacity: 1;
+    pointer-events: auto;
+}
+#root .tree-body .list-item.entering {
+    animation: tree-row-reveal 160ms ease-out both;
+}
+#root .tree-body:not(.list-virtual) .list-item.entering {
+    animation: tree-row-expand 160ms ease-out both;
+    overflow: hidden;
+}
+#root .tree-body:not(.list-virtual) .list-item.exiting {
+    animation: tree-row-collapse 140ms ease-in both;
+    overflow: hidden;
+    pointer-events: none;
+}
+@keyframes tree-row-reveal {
+    from { opacity: .35; }
+    to { opacity: 1; }
+}
+@keyframes tree-row-exit {
+    from { opacity: 1; }
+    to { opacity: 0; }
+}
+@keyframes tree-row-expand {
+    from { height: 0; opacity: 0; }
+    to { height: var(--row-height); opacity: 1; }
+}
+@keyframes tree-row-collapse {
+    from { height: var(--row-height); opacity: 1; }
+    to { height: 0; opacity: 0; }
+}
+#root .tree-body .indent { padding-left: 32px; }
+.tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
+.tree-body .more:hover { color: var(--accent); }
+.tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tree-body .history .caption, .tree-body .archived .caption { flex: 1; }
+#root .tree-body .chat-side { flex: none; display: flex; align-items: center; justify-content: flex-end; min-width: 3.7em; height: 100%; }
+#root .tree-body .chat-side .time { font-size: .82em; color: var(--text-secondary); font-variant-numeric: tabular-nums; padding-right: 4px; }
+#root .tree-body .chat-actions { display: none; align-items: center; gap: 1px; flex: none; }
+#root .tree-body .list-item:hover .chat-side .time,
+#root .tree-body .list-item:focus-within .chat-side .time { display: none; }
+#root .tree-body .list-item:hover .chat-actions,
+#root .tree-body .list-item:focus-within .chat-actions { display: flex; }
+#root .row-action { width: 26px; height: 26px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
+#root .row-action:hover { color: var(--text); background: var(--hover); }
+#root .reset-filter { gap: 3px; color: var(--accent); font-size: .92em; }
+#root .reset-filter svg { width: 12px; }
+.tree-foot { margin-top: 4px; border-top: 1px solid var(--border); padding-top: 2px; color: var(--text-secondary); font-size: .94em; }
+#root mark.hl { color: var(--accent); background: var(--hover); padding: 0; }
+@media (max-width: 280px) {
+    #root { padding-left: 8px; padding-right: 8px; }
+
+}
+
+#root .team { gap: 6px; }
+#root .team[aria-expanded="true"] svg:last-child { transform: rotate(90deg); }
+.tree-body .member-count { color: var(--text-secondary); font-size: .82em; flex: none; }
+#root .member-row { flex: 1; padding-left: 62px; font-size: .94em; }
+#root .member-row::before { content: ""; height: 100%; width: 1px; background: var(--border); flex: none; }
+#root .member-row .caption { flex: 1; }

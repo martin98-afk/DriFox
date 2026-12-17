@@ -13,9 +13,25 @@ def _ignore_native_call(*args, **kwargs):
     return False
 
 
-def isolate_desktop() -> None:
-    # 覆盖外部设置。Linux Qt offscreen 的 GLX 路径也不能连接桌面 X server。
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+def isolate_desktop(*, gui: bool = False) -> None:
+    """测试进程的离屏 Qt 引导。
+
+    Args:
+        gui: True 时保留真实窗口平台（benchmarks --live 用），只做其余隔离
+             （链接/文件预览替身、qframelesswindow 原生特效禁用）；默认 False
+             行为不变（强制 offscreen）。
+    """
+    if not gui:
+        # 覆盖外部设置。Linux Qt offscreen 的 GLX 路径也不能连接桌面 X server。
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        os.environ["QT_QPA_OFFSCREEN_NO_GLX"] = "1"
+
+    from PyQt5.QtGui import QDesktopServices
+    from PyQt5.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is not None and not gui and QApplication.platformName() != "offscreen":
+        raise RuntimeError("测试进程必须在创建 QApplication 之前启用离屏隔离")
     os.environ["QT_QPA_OFFSCREEN_NO_GLX"] = "1"
 
     from PyQt5.QtGui import QDesktopServices

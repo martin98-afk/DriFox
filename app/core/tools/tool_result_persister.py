@@ -173,13 +173,14 @@ class PersistStats:
 class ToolResultPersister:
     """工具结果持久化器 (单例, 按 session_id 隔离)"""
 
-    def __init__(self, session_id: str):
+    def __init__(self, session_id: str, *, app_data_root: Path | None = None):
         self._session_id = session_id
         # 路径: {app_data_dir}/projects/{session_id}/tool-results/
         folder = session_id
         if folder and (Path(folder).name != folder or folder in (".", "..") or ":" in folder):
             folder = hashlib.sha256(folder.encode()).hexdigest()
-        self._root_dir = get_app_data_dir() / "projects" / folder / "tool-results"
+        data_root = app_data_root if app_data_root is not None else get_app_data_dir()
+        self._root_dir = data_root / "projects" / folder / "tool-results"
         self._root_dir.mkdir(parents=True, exist_ok=True)
         # 替换决策冻结表: {tool_call_id: persisted_file_path}
         # 后续每轮 LLM 调用都用同一份预览重新注入, 保证前缀字节级稳定
@@ -375,7 +376,11 @@ class ToolResultPersister:
 
         return content
 
-    def _persist(self, r: Dict[str, Any], content: str) -> str:
+    def persist_original(self, result: Dict[str, Any], content: str) -> str:
+        """提取重点时按原始文本存档，复用会话目录、原子写入与元信息。"""
+        return self._persist(result, content, original=True)
+
+    def _persist(self, r: Dict[str, Any], content: str, *, original: bool = False) -> str:
         """
         把工具结果完整内容写入磁盘
         Returns: 持久化文件绝对路径
@@ -384,7 +389,7 @@ class ToolResultPersister:
         name = r.get("name", "unknown")
 
         # 写入前格式化: 如果内容是 JSON, prettify 为多行格式
-        formatted = self._try_format_content(content)
+        formatted = content if original else self._try_format_content(content)
 
         # 用格式化后的内容计算 hash
         content_hash = hashlib.sha256(formatted.encode("utf-8", errors="replace")).hexdigest()[:16]

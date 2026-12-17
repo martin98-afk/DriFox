@@ -302,20 +302,19 @@ def test_formalize_on_boundary_then_append_again(monkeypatch):
     # 落库基线保持恒定 key，避免下一批又判定替换
     assert v._v2_last.content[0].key == "live:0"
 
-    # 切片后继续追加：仍不得走「纯文本整块替换」以外的路径。此处的文本已全部
-    # 闭合（末尾有 \n\n 且无未闭合 fence），整块 formalize 是合法的终态收敛；
-    # 关键约束是活动块 key 始终保持 live key，不会被判定成新块。
+    # 新尾段首次追加时直接排版，闭合前缀仍留在原节点。
     v._page.js_calls.clear()
     v._needs_full_render = False
     blocks[0]["text"] = grown + "继续流式。"
     assert v._perform_update_v2() is True
     js = "".join(v._page.js_calls)
     assert v._v2_last.content[0].key == "live:0", "活动块 key 必须保持恒定"
-    assert "_v2LiveAppend(" in js or "_v2LiveSplit(" in js or "patchBlocks" in js
+    assert "_v2LiveTailHtml(" in js and "<p>继续流式。</p>" in js
+    assert "window.patchBlocks(" not in js
 
 
 @pytest.mark.parametrize('reasoning', [False, True])
-def test_formalize_patch_matches_live_key(monkeypatch, reasoning):
+def test_markup_refresh_preserves_active_block(monkeypatch, reasoning):
     field = 'content' if reasoning else 'text'
     blocks = [{'type': 'reasoning' if reasoning else 'text', field: '首段' * 300}]
     v = _make_viewer(monkeypatch, blocks)
@@ -330,7 +329,9 @@ def test_formalize_patch_matches_live_key(monkeypatch, reasoning):
         assert not ops
         assert """_v2LiveAppend('tool-content',"live:0","**重点**""" in js
         return
-    assert [item['key'] for op in ops for item in op['items']] == ['live:0']
+    assert not ops
+    assert """_v2LiveTailHtml('content-placeholder',"live:0",""" in js
+    assert "<strong>重点</strong>" in js
 
 
 # ── 5. 文本回退 → 整卡重落地 ──────────────────────────────────────

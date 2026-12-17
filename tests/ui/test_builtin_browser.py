@@ -16,11 +16,11 @@ from app.widgets.tab_panel import TabPanel
 def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "browser"
-        assert registry.load_plugin("browser", plugin_path)
+        plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+        assert registry.load_plugin("system-browser", plugin_path)
     sidebar = ui_app["tm"].findChild(TabPanel)
     sidebar._on_ui_plugin_clicked("browser")
-    from ui_plugin_browser.browser_window import _get_current_card
+    from ui_plugin_system_browser.browser_window import _get_current_card
 
     card = _get_current_card()
     assert card is not None
@@ -34,7 +34,7 @@ def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
     qtbot.waitUntil(lambda: first.title() == "Browser integration", timeout=30000)
     card.handle_browser_new("")
     assert card._current_view() is not first
-    card._close_tab(card._tab_bar.currentIndex())
+    card._close_tab(card.current_index())
     assert card._current_view() is first
     assert card._stack.currentWidget() is first
 
@@ -74,12 +74,17 @@ def test_reload_removes_legacy_unregistered_browser(ui_app, qtbot):
     registry = UIPluginRegistry.get_instance()
     panel = registry._workbench_panel()
     assert panel is not None
-    legacy_class = type("BrowserWindowCard", (QWidget,), {
-        "__module__": "ui_plugin_browser.browser_window", "_apply_tab_limits": lambda self: None,
-    })
+    legacy_class = type(
+        "BrowserWindowCard",
+        (QWidget,),
+        {
+            "__module__": "ui_plugin_system_browser.browser_window",
+            "_apply_tab_limits": lambda self: None,
+        },
+    )
     orphan = legacy_class(panel)
     other = QWidget(panel)
-    registry.reload_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    registry.reload_plugin("system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser")
     qtbot.waitUntil(lambda: sip.isdeleted(orphan))
     assert other.parent() is panel
     other.deleteLater()
@@ -91,41 +96,54 @@ def test_video_routing_accepts_only_bilibili_playback_pages(ui_app):
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
-    from ui_plugin_browser.browser_view import is_video_page
+        assert registry.load_plugin(
+            "system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+        )
+    from ui_plugin_system_browser.browser_view import is_video_page
 
     for url in ("https://www.bilibili.com/video/BV1Ntxr6xE7Y/", "https://m.bilibili.com/bangumi/play/ep1"):
         assert is_video_page(QUrl(url))
-    for url in ("https://www.bilibili.com/", "https://www.youtube.com/watch?v=example",
-                "https://www.bilibili.com.example.org/video/id", "file:///video/index.html"):
+    for url in (
+        "https://www.bilibili.com/",
+        "https://www.youtube.com/watch?v=example",
+        "https://www.bilibili.com.example.org/video/id",
+        "file:///video/index.html",
+    ):
         assert not is_video_page(QUrl(url))
 
 
 @pytest.mark.ui
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp_path):
     from PyQt5 import sip
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
-    from ui_plugin_browser import data
-    from ui_plugin_browser.browser_window import BrowserWindowCard
+        assert registry.load_plugin(
+            "system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+        )
+    from ui_plugin_system_browser import browser_window, data
+    from ui_plugin_system_browser.browser_window import BrowserWindowCard
+
+    monkeypatch.setattr(browser_window, "_CURRENT_CARD", None)
 
     monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
     card = BrowserWindowCard()
     data.record_history("https://example.org/test-history", "历史面板回归")
-    card._toggle_history()
-    panel = card._history_panel
-    qtbot.waitUntil(lambda: panel._list.count() == 1)
-    assert panel._items_cache[0]["title"] == "历史面板回归"
+    card.show()
+    qtbot.waitUntil(lambda: card._shell.ready, timeout=15000)
+    card.open_panel("history")
+    qtbot.waitUntil(lambda: len(card._records.get("history", [])) == 1)
+    assert card._records["history"][0]["title"] == "历史面板回归"
+    qtbot.waitUntil(lambda: "历史面板回归" in _panel_text(card))
 
     def broken_query(**kwargs):
         raise OSError("测试读取失败")
 
     monkeypatch.setattr(data, "query_history", broken_query)
-    panel._reload()
-    qtbot.waitUntil(lambda: "失败" in panel._message.text())
-    assert panel._results.currentWidget() is panel._message
+    card.open_panel("history")
+    qtbot.waitUntil(lambda: "读取失败" in _panel_text(card))
+    assert card._records["history"] == []
     card.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(card))
 
@@ -133,14 +151,16 @@ def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp
 @pytest.mark.ui
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS WKWebView 嵌入")
 def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
-    from PyQt5.QtCore import Qt
+    from PyQt5.QtCore import QPoint, Qt
     from PyQt5.QtTest import QTest
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        assert registry.load_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
-    from ui_plugin_browser.browser_window import _get_current_card
-    from ui_plugin_browser.native_player import NativePlayerView, _Controller
+        assert registry.load_plugin(
+            "system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+        )
+    from ui_plugin_system_browser.browser_window import _get_current_card
+    from ui_plugin_system_browser.native_player import NativePlayerView, _Controller
 
     # offscreen 的 winId 不能传给 AppKit，保留 Qt 创建、挂载原生子控件的实际路径。
     handles = []
@@ -148,7 +168,8 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     monkeypatch.setattr(_Controller, "command", lambda self, op, **fields: True)
     panel = registry._workbench_panel()
     assert panel is not None
-    registry.reveal_floating_card("browser")
+    if not _get_current_card() or not _get_current_card().isVisible():
+        registry.reveal_floating_card("browser")
     card = _get_current_card()
     start = card._current_view()
     start.openLinkRequested.emit("https://www.bilibili.com/video/BV1NskvzwE7n/")
@@ -159,20 +180,31 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     assert not start.testAttribute(Qt.WA_NativeWindow)
     # 经过主窗坐标命中测试，确认视频区域外的工具栏仍能接收点击。
     window = ui_app["tm"]
-    qtbot.waitUntil(lambda: card._btn_menu.isVisible() and card._btn_menu.width() > 0)
-    qtbot.waitUntil(
-        lambda: window.childAt(card._btn_menu.mapTo(window, card._btn_menu.rect().center())) is card._btn_menu,
-        timeout=3000,
-    )
-    menu_pos = card._btn_menu.mapTo(window, card._btn_menu.rect().center())
-    with qtbot.waitSignal(card._btn_menu.clicked, timeout=1000):
-        QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_pos)
-    assert card._menu_panel.isVisible()
-    # 工作台开合期间面板可能先落在视频区外，明确覆盖视频以验证点击区域交接。
-    card._menu_panel.move(player.mapTo(card, player.rect().center()))
+    assert window.isAncestorOf(card)
+    qtbot.waitUntil(lambda: card._shell.ready, timeout=15000)
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    def menu_position():
+        x, y = _run_js_sync(
+            card._shell,
+            """(() => {
+            const r=document.getElementById('menu').getBoundingClientRect();
+            return [r.left+r.width/2,r.top+r.height/2];
+        })()""",
+        )
+        return card._shell.mapTo(window, QPoint(round(x), round(y)))
+
+    qtbot.waitUntil(lambda: window.childAt(menu_position()) is card._shell.focusProxy(), timeout=5000)
+    QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_position())
+    qtbot.waitUntil(lambda: card._panel == "menu")
     qtbot.waitUntil(player._container.isHidden)
-    menu_pos = card._btn_menu.mapTo(window, card._btn_menu.rect().center())
-    QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_pos)
+    QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_position())
     qtbot.waitUntil(player._container.isVisible)
-    card._close_tab(card._tab_bar.currentIndex())
+    card._close_tab(card.current_index())
     qtbot.waitUntil(lambda: card._current_view() is start)
+
+
+def _panel_text(card):
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    return _run_js_sync(card._shell, "document.getElementById('panel').innerText") or ""

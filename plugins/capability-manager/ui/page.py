@@ -1,0 +1,335 @@
+"""能力管理：单个 Servo 文档，复用设置桥和原生编辑器。"""
+
+from collections import defaultdict
+from pathlib import Path
+
+from loguru import logger
+from PyQt5.QtCore import QTimer, pyqtSignal
+from PyQt5.QtWidgets import QSizePolicy
+
+from app.utils.config import Settings
+from app.utils.utils import get_app_data_dir
+from app.widgets.cards.global_card_controller import get_global_card_controller
+from app.widgets.cards.settings.llm_settings_card import CapabilityActions, _HookListBridge, _McpListBridge
+from app.widgets.cards.settings.web_settings_page import SettingsWebPage, _document
+from .catalog import ToolCatalog
+
+ROOT = Path(__file__).parent
+TABS = ("tools", "skills", "mcp", "hooks", "lsp", "agents")
+
+
+class CapabilityPage(SettingsWebPage, CapabilityActions):
+    closed = pyqtSignal()
+    showAddHookCard = pyqtSignal()
+    showEditHookCard = pyqtSignal(str, dict)
+    hooksChanged = pyqtSignal()
+    hookToggled = pyqtSignal(str, bool)
+    showAddCard = pyqtSignal()
+    showEditCard = pyqtSignal(str, dict)
+
+    def __init__(self, parent=None):
+        self.cfg = Settings.get_instance()
+        self._current_tab = "overview"
+        self._skills_cache = self._skills_sig = self._skills_save_timer_obj = None
+        self._suppress_plugin_changed = False
+        self.catalog = ToolCatalog(Path(get_app_data_dir()) / "cache" / "capability-manager")
+        self.mcpListCard = self.hookListCard = None
+        super().__init__(
+            {},
+            parent=parent,
+            values_provider=lambda: {},
+            writers={"*": self.write_value},
+            actions={"*": self.dispatch},
+            detail_providers={"page": self.payload, "skills": self._skill_detail},
+            file_providers={"skills": self._skill_file},
+        )
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        for tab in TABS:
+            setattr(self, tab + "WebSection", self)
+        self._reload = QTimer(self)
+        self._reload.setSingleShot(True)
+        self._reload.setInterval(250)
+        self._reload.timeout.connect(self.refresh)
+        from app.core.services.plugin_host_service import PluginHostService
+
+        PluginHostService.get_instance().plugin_changed.connect(self.changed)
+        for signal, name in (
+            (self.showAddCard, "_show_mcp_add_card"),
+            (self.showEditCard, "_show_mcp_edit_card"),
+            (self.showAddHookCard, "_show_hook_add_card"),
+            (self.showEditHookCard, "_show_hook_edit_card"),
+            (self.hooksChanged, "_on_hook_toggled"),
+            (self.hookToggled, "_on_hook_toggled_light"),
+        ):
+            signal.connect(lambda *args, action=name: self.controller_action(action, *args))
+
+    def controller_action(self, action, *args):
+        controller = get_global_card_controller()
+        if controller:
+            controller.bind_ability_owner(self)
+            getattr(controller, action)(*args)
+
+    def reveal(self):
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        UIPluginRegistry.get_instance().reveal_floating_card("capability-manager")
+
+    def document(self):
+        modules = {"sections": [{"rows": [{"type": t} for t in ("plugins", "mcp", "hooks")]}]}
+        return _document(
+            modules,
+            extra_style=(ROOT / "view.css").read_text(encoding="utf8"),
+            extra_script=(ROOT / "view.js").read_text(encoding="utf8"),
+        )
+
+    def snapshot(self):
+        return {"sections": [{"rows": [{"type": "capabilities", "tab": self._current_tab}]}], "values": {}}
+
+    def _create_view(self):
+        super()._create_view()
+        self._wheel_forwarder.enabled = False
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(16777215)
+
+    def _apply_height(self):
+        # 整张卡由 Web 内滚，不随文档长度改变宿主高度。
+        pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.mcpListCard:
+            self.mcpListCard._sync_status_timer()
+        if not self._loading:
+            self.refresh_style()
+            self.refresh()
+
+    def hideEvent(self, event):
+        if self.mcpListCard:
+            self.mcpListCard._status_timer.stop()
+        super().hideEvent(event)
+
+    def changed(self, *_):
+        if not self._suppress_plugin_changed:
+            self._skills_cache = None
+            if self.isVisible():
+                self._reload.start()
+
+    def refresh(self):
+        self._skills_cache = None
+        self.call_js("refreshCapabilities")
+
+    def set_schema(self, schema):
+        # 旧桥在编辑或重连后回推单页；只刷新数据，不重载整个文档。
+        self._reload.start()
+
+    def set_children(self, key, children):
+        self._reload.start()
+
+    def write_value(self, key, raw):
+        if key.startswith(("comp:", "item:")):
+            parts = key.split(":", 3)
+            if len(parts) < 3 or parts[2] not in ("tools", "agents"):
+                return
+            pm = self._plugin_manager()
+            if not pm.is_enabled(parts[1]) or (parts[0] == "item" and not pm.is_component_enabled(*parts[1:3])):
+                self._reload.start()
+                return
+            self._write_component_value(parts[2], (parts[2],), key, raw)
+            self._reload.start()
+        elif key.startswith("skill:"):
+            self._write_skill_value(key, raw)
+        elif key.startswith("hook:"):
+            self._write_hook_value(key, raw)
+        elif key.startswith("mcp_"):
+            self._write_mcp_value(key, raw)
+        elif key == "lsp_auto_diag":
+            self._write_lsp_auto_diag(raw)
+
+    def dispatch(self, action):
+        if action == "capability:close":
+            self.closed.emit()
+        elif action.startswith("mcp:"):
+            self._mcp_action_dispatch(action)
+        elif action.startswith("hook:"):
+            self._hook_action_dispatch(action)
+        elif action.startswith("skill:"):
+            self._skill_action(action)
+        elif action.startswith("lsp_"):
+            self._lsp_action_dispatch(action)
+
+    def _components(self, tab, overview=False):
+        pm = self._plugin_manager()
+        live = defaultdict(list)
+        token_cost = {}
+        if tab == "tools":
+            import json
+
+            from app.tools import _ensure_plugin_tools_loaded, compact_tool_schemas
+            from app.core.infra.token_estimator import estimate_tokens
+            from app.tools.registry import ToolRegistry
+
+            _ensure_plugin_tools_loaded()
+            entries = ToolRegistry.get_instance().list()
+            for reg in entries:
+                live[reg.source].append(reg)
+            # 按默认主对话实际可见的精简定义计量，每次只遍历一次注册表。
+            try:
+                token_cost = {
+                    schema["function"]["name"]: estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
+                    for schema in compact_tool_schemas([reg.schema for reg in entries])
+                }
+            except Exception as exc:
+                logger.debug(f"工具定义估算不可用：{exc}")
+                token_cost = None
+        groups = []
+        for plugin in sorted(pm.list_plugins(), key=lambda p: (not p.is_system, p.name)):
+            if not plugin.components.get(tab):
+                continue
+            name = plugin.name
+            available = pm.is_enabled(name) and not getattr(plugin, "load_blocked", False)
+            enabled = pm.is_component_enabled(name, tab)
+            disabled = set(pm.disabled_items(name, tab))
+            if tab == "tools":
+                registered = live["plugin:" + name]
+                items = self.catalog.items(plugin, registered, available and enabled, disabled)
+                if token_cost is not None:
+                    names = {reg.name for reg in registered}
+                    for tool in items:
+                        key = tool["id"]
+                        tool["tokens"] = token_cost.get(key, 0) if key in names else 0
+            else:
+                items = []
+                from app.plugins.component_items import list_component_items
+
+                for item in list_component_items(name, tab, plugin_path=Path(plugin.path)):
+                    path = Path(plugin.path) / "agents" / (item.id + ".md")
+                    text = ""
+                    if not overview and path.is_file() and not path.is_symlink():
+                        try:
+                            text = path.read_text(encoding="utf8")[:65536]
+                        except OSError, UnicodeError:
+                            pass
+                    items.append({"id": item.id, "label": item.display_label, "detail": item.description, "help": text})
+            for item in items:
+                item.update(key=f"item:{name}:{tab}:{item['id']}", checked=item["id"] not in disabled)
+            groups.append(
+                {
+                    "label": name,
+                    "detail": plugin.description,
+                    "key": f"comp:{name}:{tab}",
+                    "available": available,
+                    "checked": enabled,
+                    "items": items,
+                }
+            )
+        result = {"groups": groups}
+        if tab == "tools" and token_cost is not None:
+            result["tokens"] = sum(
+                item["tokens"] for group in groups if group["available"] and group["checked"]
+                for item in group["items"] if item["checked"]
+            )
+        return result
+
+    def _data(self, tab, overview=False):
+        if tab in ("tools", "agents"):
+            return self._components(tab, overview)
+        if tab == "skills":
+            rows = self._skills_schema()["sections"][0]["rows"]
+            return {"groups": rows[-1].get("groups", []), "summary": rows[0]["text"] if rows[0]["type"] == "badge" else "0/0 · ~0 tokens"}
+        if tab == "mcp":
+            if overview:
+                pm = self._plugin_manager()
+                servers = pm.get_mcp_servers() if pm.is_initialized() else []
+                return {
+                    "groups": [
+                        {"items": [{"label": s.get("name"), "checked": s.get("enabled", True)} for s in servers]}
+                    ],
+                    "global": bool(self.cfg.mcp_enabled.value),
+                }
+            if not self.mcpListCard:
+                self.mcpListCard = _McpListBridge(self)
+                self.mcpListCard.showAddCard.connect(self.showAddCard)
+                self.mcpListCard.showEditCard.connect(self.showEditCard)
+            return {"rows": self._mcp_schema()["sections"][0]["rows"], "values": self._mcp_values()}
+        if tab == "hooks":
+            if not self.hookListCard:
+                from app.core.hooks.hook_manager import HookManager
+
+                controller = get_global_card_controller()
+                backend = getattr(getattr(controller, "_tab_manager", None), "backend", None)
+                self.hookListCard = _HookListBridge(self, getattr(backend, "hook_manager", None) or HookManager())
+                self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
+                self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
+                self.hookListCard.hooksChanged.connect(self.hooksChanged)
+                self.hookListCard.hookToggled.connect(self.hookToggled)
+            row = self._hooks_schema()["sections"][0]["rows"][0]
+            for group in row["groups"]:
+                for item in group["items"]:
+                    hook_id = item["key"].split(":", 1)[1]
+                    hook = self._hook_data_by_id.get(hook_id, {})
+                    command = item["label"] or hook.get("prompt") or hook.get("command") or ""
+                    title = hook.get("statusMessage") or hook.get("name") or hook.get("description") or ""
+                    title = str(title).strip().rstrip(":：")
+                    if not title:
+                        title = next((line.strip() for line in command.splitlines() if line.strip()), hook_id)
+                    item["label"] = title.splitlines()[0] or hook_id
+                    item["detail"] = command
+                    item["search"] += f" {title} {hook_id}"
+
+            if overview:
+                return {"groups": row["groups"]}
+            return {"rows": [row], "values": self._hooks_values()}
+        if tab == "lsp":
+            rows = self._lsp_schema()["sections"][0]["rows"]
+            if overview:
+                return {
+                    "groups": [{"items": [dict(it, checked=it["tone"] == "ok") for it in rows[-1].get("items", [])]}]
+                }
+            return {"rows": rows, "values": self._lsp_values()}
+        raise ValueError(tab)
+
+    def payload(self, tab):
+        if tab not in (*TABS, "overview"):
+            return {"error": "分类不存在"}
+        self._current_tab = tab
+        if self.mcpListCard and tab != "mcp":
+            self.mcpListCard._sync_status_timer()
+        if tab != "overview":
+            result = self._data(tab)
+            if tab == "mcp":
+                self.mcpListCard._sync_status_timer()
+                self.mcpListCard._update_mcp_token_count()
+            return result
+        overview = {}
+        for name in TABS:
+            try:
+                data = self._data(name, overview=True)
+                records = []
+                unknown = 0
+                for group in data["groups"]:
+                    if not group["items"] and name in ("tools", "agents"):
+                        unknown += 1
+                    for item in group["items"]:
+                        active = all(
+                            (
+                                data.get("global", True),
+                                group.get("available", True),
+                                group.get("checked", True),
+                                item["checked"],
+                            )
+                        )
+                        records.append(
+                            {
+                                "label": item["label"],
+                                "detail": item.get("detail", ""),
+                                "id": item.get("id", ""),
+                                "source": group.get("label", ""),
+                                "active": active,
+                            }
+                        )
+                overview[name] = {"items": records, "unknown": unknown, "tokens": data.get("tokens"),
+                                  "summary": data.get("summary", "")}
+            except Exception:
+                logger.exception(f"读取能力目录失败：{name}")
+                overview[name] = {"error": "读取失败"}
+        return overview

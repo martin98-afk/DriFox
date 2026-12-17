@@ -5,7 +5,7 @@
 - 右键 header → 弹团队专属菜单（折叠/新建任务/快速新建成员/解散团队），
   不再错位回退到"当前选中 tab"菜单
 - 菜单动作真实生效：折叠项切换显隐并经去抖落盘 app_state
-- 文案随折叠态切换（折叠态显示"展开团队"）
+- 文案随折叠态切换（折叠态显示"展开成员抽屉"）
 - 解散走二级确认菜单，确认后 emit teamCloseRequested
 - 右键 TabItem 菜单不受影响（含"切换会话"、无团队项）
 
@@ -39,7 +39,7 @@ def isolated_app_state(tmp_path, monkeypatch):
 
 @pytest.fixture
 def panel(qtbot):
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     # 团队框只在列表模式创建，显式 pin（避免本机树模式残留导致 KeyError）
     p.set_mode("list", persist=False)
@@ -87,35 +87,35 @@ class TestTeamHeaderContextMenu:
         return idx, grp
 
     def test_header_menu_items_and_toggle_action(self, panel, qtbot, isolated_app_state, monkeypatch):
-        """右键 header 弹 4 项团队菜单；触发"折叠团队"真实生效并经去抖落盘"""
+        """右键 header 弹 4 项团队菜单；触发"收起成员抽屉"真实生效并经去抖落盘"""
         from app.utils import app_state as state
 
         _, grp = self._setup_team(panel)
         panel.show()
         qtbot.waitExposed(panel)
 
-        layers = _stub_menu_exec(monkeypatch, picks=[0])  # 激活首项"折叠团队"
+        layers = _stub_menu_exec(monkeypatch, picks=[0])  # 激活首项"收起成员抽屉"
         _right_click(grp._team_header)
 
         assert len(layers) == 1 and len(layers[0]) == 4, f"团队菜单应含 4 项，实际 {layers}"
-        assert layers[0] == ["折叠团队", "新建任务", "快速新建成员", "解散团队"]
-        assert not grp._team_inner_widget.isVisible(), "触发折叠后成员层应隐藏"
+        assert layers[0] == ["收起成员抽屉", "新建任务", "快速新建成员", "解散团队"]
+        assert panel.team_collapsed("run_1")
         qtbot.wait(550)  # 越过 400ms 去抖
         assert state.get("team_groups_collapsed", {}).get("run_1") is True, "折叠态应落盘"
 
     def test_header_menu_text_follows_collapse_state(self, panel, qtbot, isolated_app_state, monkeypatch):
-        """折叠态右键 → 首项文案为"展开团队"（文案随态切换）"""
+        """折叠态右键 → 首项文案为"展开成员抽屉"（文案随态切换）"""
         _, grp = self._setup_team(panel)
         panel.show()
         qtbot.waitExposed(panel)
 
-        grp._team_inner_widget.setVisible(False)  # 预置折叠态
+        panel.toggle_team_drawer("run_1")
 
-        layers = _stub_menu_exec(monkeypatch, picks=[0])  # 激活首项"展开团队"
+        layers = _stub_menu_exec(monkeypatch, picks=[0])  # 激活首项"展开成员抽屉"
         _right_click(grp._team_header)
 
-        assert layers and layers[0][0] == "展开团队", f"折叠态首项应为展开团队，实际 {layers}"
-        assert grp._team_inner_widget.isVisible(), "触发后应展开"
+        assert layers and layers[0][0] == "展开成员抽屉", f"折叠态首项应为展开成员抽屉，实际 {layers}"
+        assert not panel.team_collapsed("run_1")
 
     def test_header_menu_disband_requires_confirm(self, panel, qtbot, isolated_app_state, monkeypatch):
         """解散走二级确认菜单：确认后 emit teamCloseRequested(team_id)"""
@@ -166,8 +166,25 @@ class TestTeamHeaderContextMenu:
         qtbot.waitExposed(panel)
 
         layers = _stub_menu_exec(monkeypatch, picks=[None])  # 只看菜单内容，不激活
-        _right_click(panel._items[idx])
+        panel.show_member_menu(idx, panel.mapToGlobal(panel.rect().center()))
 
         assert layers, "TabItem 右键应有菜单"
         assert "切换会话" in layers[0], "TabItem 菜单应保留切换会话"
-        assert "解散团队" not in layers[0] and "折叠团队" not in layers[0], "TabItem 菜单不应混入团队项"
+        assert "解散团队" not in layers[0] and "收起成员抽屉" not in layers[0], "TabItem 菜单不应混入团队项"
+
+    def test_member_menu_target_survives_index_change(self, panel, monkeypatch):
+        panel.add_tab("普通会话")
+        member, _ = self._setup_team(panel)
+        self._setup_team(panel)
+        closed = []
+        panel.tabCloseRequested.connect(closed.append)
+
+        def close_after_reorder(menu, pos):
+            panel.remove_tab(0)
+            return next(a for a in menu.actions() if a.text() == "关闭标签页")
+
+        monkeypatch.setattr(QMenu, "exec_", close_after_reorder)
+        panel.show_member_menu(member, panel.rect().center())
+        assert closed == [0]
+        panel.show_member_menu(0, panel.rect().center())
+        assert closed == [0]  # 同一成员已移除，不会误关下一个成员

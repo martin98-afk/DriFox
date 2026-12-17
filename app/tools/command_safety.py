@@ -24,6 +24,9 @@ from app.tools.sandbox import restricted_level, sandbox_argv
 # ============================================================
 # 这些字符需要 shell 解释器来处理
 SHELL_META = re.compile(r"[|;&`$()<>]")
+# 未加引号的通配符（*、?、[]）需要 shell 展开；引号内的字面量由 _remove_quoted 清掉。
+# 否则 shell=False 会把字面量 `*.yaml` 直接交给程序，grep/ls 找不到文件。
+SHELL_GLOB_META = re.compile(r"[*?\[]")
 
 # Windows 上的额外 cmd.exe 元字符
 # 注意：\\ 匹配字面反斜杠（Windows 路径分隔符），\^ 匹配字面 ^
@@ -60,6 +63,7 @@ WINDOWS_BUILTIN_COMMANDS = frozenset(
         "echo.",
         # 系统命令
         "cls",
+        "exit",
         "ver",
         "date",
         "time",
@@ -349,7 +353,10 @@ def needs_shell(command: str) -> bool:
         if cmd_name and cmd_name in WINDOWS_BUILTIN_COMMANDS:
             return True
         return False
-    return bool(SHELL_META.search(cleaned))
+    if SHELL_META.search(cleaned) or SHELL_GLOB_META.search(cleaned):
+        return True
+    # 这些内建命令没有独立的可执行文件，交给现有 shell 执行路径。
+    return command.split(maxsplit=1)[0] in {"exit", "cd", "export", "unset", "type", "umask", "ulimit"}
 
 
 def _extract_cmd_name(command: str) -> Optional[str]:

@@ -84,7 +84,7 @@ class FirstRunGuide(ScrollArea):
         self._icons = []
         self.key_status, key_button = self._row(rows, "锁定", "API Key 保存方式", "选择方式")
         key_button.clicked.connect(self.openSecrets)
-        self.account_status, self.account_button = self._row(rows, "gitee", "Gitee 账户", "绑定账户")
+        self.account_status, self.account_button = self._row(rows, "network", "账户云同步", "配置同步")
         self.account_button.clicked.connect(self.openAccount)
         security_hint, security_button = self._row(rows, "shield-check", "工具安全", "安全中心")
         security_hint.setText("设置文件与命令的沙箱检查，选择人工或 AI 审批。")
@@ -97,7 +97,7 @@ class FirstRunGuide(ScrollArea):
         layout.addWidget(panel)
         layout.addStretch()
 
-        for item in (self.cfg.secret_mode, self.cfg.gitee_bound, self.cfg.gitee_user_owner):
+        for item in (self.cfg.secret_mode, self.cfg.personal_cloud_connected):
             item.valueChanged.connect(self._refresh_preferences)
         self._refresh_preferences()
         self.refresh_style()
@@ -154,22 +154,23 @@ class FirstRunGuide(ScrollArea):
 
     def _refresh_preferences(self):
         modes = {
-            MODE_KEYRING: "系统钥匙串 · 换设备后需要重新填写密钥。",
+            MODE_KEYRING: "系统钥匙串 · 本机凭据库存储，云端私有仓库同步明文。",
             MODE_PASSWORD: "密码加密 · 换设备后可用同一密码解锁密钥。",
-            MODE_NONE: "不加密 · API Key 以明文保存在配置文件中。",
+            MODE_NONE: "不加密 · API Key 明文保存在配置文件并同步到私有云仓库。",
         }
         mode = self.cfg.secret_mode.value
         hint = modes.get(mode, "选择供应商密钥的保存方式。")
         if mode == MODE_KEYRING and not SecretStore().available:
-            hint = "本机钥匙串不可用，密钥将以明文保存。可改用密码加密。"
+            hint = "本机钥匙串不可用，密钥将以明文保存并同步到私有云仓库。可改用密码加密。"
         self.key_status.setText(hint)
-        bound = self.cfg.gitee_bound.value
-        owner = self.cfg.gitee_user_owner.value
-        prefix = f"已绑定 {owner}。" if bound and owner else ""
-        self.account_status.setText(f"{prefix}绑定后可跨设备同步配置，用自己的仓库存放分享的图片。")
-        action = "管理账户" if bound else "绑定账户"
+        connected = self.cfg.personal_cloud_connected.value
+        if connected:
+            hint, action = "已连接云账户，可在个人信息中管理同步。", "管理同步"
+        else:
+            hint, action = "可选 · 使用 Gitee 或 GitHub 同步用户偏好。", "配置同步"
+        self.account_status.setText(hint)
         self.account_button.setText(action)
-        self.account_button.setAccessibleName(f"Gitee {action}")
+        self.account_button.setAccessibleName(f"账户云同步，{action}")
 
     def update_progress(self, has_provider: bool, model: str):
         self.has_provider = has_provider

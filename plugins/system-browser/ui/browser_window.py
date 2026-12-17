@@ -1,0 +1,830 @@
+"""工作台浏览器。Web 外框只控制当前卡片，网页与控制通道隔离。"""
+
+import json
+import secrets
+from pathlib import Path
+from urllib.parse import quote
+
+from PyQt5 import sip
+from PyQt5.QtCore import QStandardPaths, QTimer, QUrl, pyqtSignal
+from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
+
+from app.plugins.sdk import caps_for, theme_manager
+
+from . import data
+from .browser_view import BrowserView
+from .design_mode import DesignMode
+from .devtools import Inspector
+from .downloads import open_folder, save_link
+from .redirect_config import DEFAULT_CONFIG, get_config
+from .shell import BrowserShell
+from .shortcuts import install_shortcuts
+from .theme import theme_colors
+from .url_bar import is_blank_page, normalize_url
+
+_CURRENT_CARD = None
+_PASSWORD_SCRIPT = (Path(__file__).parent / "password_manager.js").read_text(encoding="utf-8")
+
+
+def _get_current_card():
+    if _CURRENT_CARD is not None and not sip.isdeleted(_CURRENT_CARD):
+        return _CURRENT_CARD
+    return None
+
+
+def reveal_browser():
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    card = _get_current_card()
+    if card is None or not card.isVisible():
+        UIPluginRegistry.get_instance().reveal_floating_card("browser")
+    return _get_current_card()
+
+
+class BrowserWindowCard(QWidget):
+    closed = pyqtSignal()
+
+    def __init__(self, parent=None, *, private=False):
+        super().__init__(parent)
+        global _CURRENT_CARD
+        self.private = private
+        self.manual = False
+        self.reason = ""
+        self.activity = []
+        self._pending_passwords = {}
+        self._active_password_prompt = None
+        self._password_poll_pending = False
+        self._password_poll_generation = 0
+        self._password_poll_timer = QTimer(self)
+        self._password_poll_timer.setInterval(100)
+        self._password_poll_timer.timeout.connect(self._poll_password_candidate)
+        if not private:
+            self._password_poll_timer.start()
+        self._h264_checked = False
+        self.control_epoch = 0
+        self.running = 0
+        self.busy = QTimer(self)
+        self.busy.setSingleShot(True)
+        self.busy.timeout.connect(self._changed)
+        self._context_provider = None
+        self._views = []
+        self._closed_stack = []
+        self._loader = data.AsyncDataLoader(self)
+        self._requests = {}
+        self._records = {}
+        self._panel = ""
+        self._tools = False
+        self._header = 84
+        self._dock = 0
+        self._design_mode = DesignMode(self)
+        self.setMinimumSize(360, 320)
+        self._stack = QStackedWidget(self)
+        self._shell = BrowserShell(self)
+        self._inspector = Inspector(self._shell)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._sync)
+        self._new_tab()
+        install_shortcuts(self)
+        theme_manager.register_refresh_target(self)
+        if not private:
+            _CURRENT_CARD = self
+
+    def set_context_provider(self, provider):
+        self._context_provider = provider
+        self.refresh_theme()
+
+    def show_card(self):
+        self.show()
+        self.refresh_theme()
+        self.refresh_records()
+
+    def refresh_theme(self):
+        self._shell.send("theme", theme_colors(self))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_views()
+
+    def _layout_views(self):
+        # 外框为整页透明 WebView。正常浏览时网页在上层，菜单弹出时交换层级。
+        self._shell.setGeometry(self.rect())
+        self._stack.setGeometry(0, self._header, self.width(), max(1, self.height() - self._header - self._dock))
+        if self._panel or self.home:
+            self._shell.raise_()
+        else:
+            self._stack.raise_()
+        player = getattr(self._current_view(), "_view", None)
+        if hasattr(player, "clip_popups"):
+            player.clip_popups([self._shell] if self._panel else [])
+
+    @property
+    def home(self):
+        return not self._views or is_blank_page(self.current_url())
+
+    def _changed(self):
+        self._timer.start(0)
+
+    def _sync(self):
+        view = self._current_view()
+        if not view:
+            return
+        self._layout_views()
+        self._shell.send(
+            "state",
+            {
+                "tabs": [{k: v for k, v in tab.items() if k != "view"} for tab in self._views],
+                "index": self.current_index(),
+                "home": self.home,
+                "private": self.private,
+                "back": view.history().canGoBack(),
+                "forward": view.history().canGoForward(),
+                "zoom": round(view.zoomFactor() * 100),
+                "tools": self._tools,
+                "picking": self._design_mode.is_active(),
+                "manual": self.manual,
+                "reason": self.reason,
+                "activity": self.activity,
+                "busy": not self.manual and bool(self.running or self.busy.isActive()),
+            },
+        )
+
+    def _current_view(self):
+        return self._stack.currentWidget()
+
+    def current_index(self):
+        return self._index_for_view(self._current_view())
+
+    def _index_for_view(self, view):
+        return next((i for i, tab in enumerate(self._views) if tab["view"] is view), -1)
+
+    def current_url(self):
+        return self._views[self.current_index()]["url"]
+
+    def _new_tab(self, url=""):
+        view = BrowserView(self._stack, private=self.private)
+        idx = len(self._views)
+        entry = {"view": view, "url": url or "about:blank", "title": "新标签页", "loading": False}
+        self._views.append(entry)
+        self._stack.addWidget(view)
+        view.openLinkRequested.connect(self._new_tab)
+        view.linkMenuRequested.connect(lambda href, x, y: self._link_menu(view, href, x, y))
+        view.urlChanged.connect(lambda u: self._url_changed(view, u))
+        view.titleChanged.connect(lambda title: self._update(view, title=title or view.url().host() or "新标签页"))
+        view.loadStarted.connect(lambda: self._started(view))
+        view.loadFinished.connect(lambda ok: self._loaded(view, ok))
+        view.renderProcessTerminated.connect(lambda *_: self._loaded(view, False))
+        view.controlWheel.connect(lambda *_: self._changed())
+        self.switch_tab(idx)
+        if is_blank_page(url):
+            view.show_start_page()
+        else:
+            self._navigate_to_url(url)
+        return idx
+
+    def _update(self, view, **values):
+        idx = self._index_for_view(view)
+        if idx >= 0:
+            self._views[idx].update(values)
+            self._changed()
+
+    def _url_changed(self, view, url):
+        self._update(view, url=view.display_url(url).toString())
+
+    def _started(self, view):
+        if view is self._current_view():
+            self._design_mode.stop()
+        self._update(view, loading=True)
+
+    def _loaded(self, view, ok):
+        if self._index_for_view(view) < 0:
+            return
+        url = view.url().toString()
+        self._update(view, loading=False, url=url)
+        if ok and not self.private and self._origin(url):
+            view.page().runJavaScript(_PASSWORD_SCRIPT)
+        if view is self._current_view():
+            if not ok:
+                self._set_status("加载失败，请检查网址或刷新")
+            if self._tools:
+                self._inspector.refresh()
+            if ok and view._remote is True and not self._h264_checked:
+                view.page().runJavaScript(
+                    """(() => {
+                        const video = document.querySelector("video");
+                        return video ? !!video.canPlayType('video/mp4; codecs="avc1.42E01E"') : null;
+                    })()""",
+                    self._video_support,
+                )
+        if ok and not self.private and not is_blank_page(url):
+            data.record_history(url, view.title())
+            self._query("history")
+
+    @staticmethod
+    def _origin(url):
+        from .credentials import normalize_origin
+
+        return normalize_origin(url)
+
+    def _poll_password_candidate(self):
+        if self.private or self._password_poll_pending or sip.isdeleted(self):
+            return
+        view = self._current_view()
+        if view is None or sip.isdeleted(view):
+            return
+        origin = self._origin(view.url().toString())
+        if not origin:
+            return
+        self._password_poll_pending = True
+        self._password_poll_generation += 1
+        generation = self._password_poll_generation
+
+        def reset_pending():
+            if generation == self._password_poll_generation:
+                self._password_poll_pending = False
+
+        QTimer.singleShot(1500, reset_pending)
+
+        def receive(events):
+            if generation != self._password_poll_generation:
+                return
+            self._password_poll_pending = False
+            if sip.isdeleted(self) or view is not self._current_view():
+                return
+            if self._origin(view.url().toString()) != origin or not isinstance(events, dict):
+                return
+            candidate = events.get("candidate")
+            if isinstance(candidate, dict) and candidate.get("type") == "save":
+                if self._origin(candidate.get("origin", "")) == origin:
+                    username = str(candidate.get("username") or "").strip()
+                    password = candidate.get("password")
+                    if isinstance(password, str) and password and len(password) <= 4096:
+                        self._show_password_prompt(view, origin, username, password)
+                        return
+            lookup = events.get("lookup")
+            if isinstance(lookup, dict) and lookup.get("type") == "lookup":
+                if self._origin(lookup.get("origin", "")) == origin:
+                    from .credentials import matching_passwords
+
+                    username = str(lookup.get("username") or "")[:512]
+                    rows = matching_passwords(origin, username)
+                    if rows:
+                        self._panel = "passwordFill"
+                        self._layout_views()
+                        self._shell.send("passwordMatches", [origin, rows])
+
+        view.page().runJavaScript(
+            """(() => {
+                const candidate = window.__drifoxPasswordCandidate || null;
+                const lookup = window.__drifoxPasswordLookup || null;
+                window.__drifoxPasswordCandidate = null;
+                window.__drifoxPasswordLookup = null;
+                return {candidate, lookup};
+            })()""",
+            receive,
+        )
+
+    def _show_password_prompt(self, view, origin, username, password):
+        if self._active_password_prompt is not None:
+            self._discard_password_prompt(self._active_password_prompt)
+        prompt_id = secrets.token_urlsafe(18)
+        expiry = QTimer(self)
+        expiry.setSingleShot(True)
+        expiry.timeout.connect(lambda key=prompt_id: self._expire_password_prompt(key))
+        self._pending_passwords[prompt_id] = {
+            "origin": origin,
+            "username": username[:512],
+            "password": password,
+            "view": view,
+            "expiry": expiry,
+        }
+        expiry.start(60000)
+        self._active_password_prompt = prompt_id
+        self._panel = "passwordSave"
+        self._layout_views()
+        self._shell.send("passwordPrompt", [prompt_id, origin, username[:512]])
+
+    def _discard_password_prompt(self, prompt_id):
+        candidate = self._pending_passwords.pop(prompt_id, None)
+        if candidate is not None:
+            candidate["expiry"].stop()
+            candidate["expiry"].deleteLater()
+
+    def _expire_password_prompt(self, prompt_id):
+        candidate = self._pending_passwords.pop(prompt_id, None)
+        if candidate is not None:
+            candidate["expiry"].deleteLater()
+        if self._active_password_prompt == prompt_id:
+            self._active_password_prompt = None
+            if self._panel == "passwordSave":
+                self.dismiss()
+
+    def _save_password(self, prompt_id):
+        candidate = self._pending_passwords.get(str(prompt_id))
+        if candidate is not None:
+            self._discard_password_prompt(str(prompt_id))
+        if candidate is None or candidate["view"] is not self._current_view():
+            self._set_status("保存提示已过期")
+            return
+        from .credentials import available, save_password
+
+        if not available():
+            self._set_status("系统钥匙串不可用，网页密码未保存")
+            self.dismiss()
+            return
+        if not save_password(candidate["origin"], candidate["username"], candidate["password"]):
+            self._set_status("无法将密码安全保存到系统钥匙串")
+            self.dismiss()
+            return
+        self._active_password_prompt = None
+        self.dismiss()
+        self._set_status("密码已安全保存")
+
+    def _fill_password(self, identifier):
+        from .credentials import get_password
+
+        row, password = get_password(str(identifier))
+        if row is None or not password:
+            self._set_status("无法从系统钥匙串读取该密码")
+            self.dismiss()
+            return
+        if self._origin(self.current_url()) != row["origin"]:
+            self._set_status("网站地址已变化，请重新选择已保存的密码")
+            self.dismiss()
+            return
+        username = json.dumps(row["username"])
+        secret = json.dumps(password)
+        self._current_view().page().runJavaScript(f"window.__drifoxFillCredentials?.({username},{secret})")
+        self.dismiss()
+        self._set_status("已填入登录信息")
+
+    def _refresh_passwords(self):
+        from .credentials import available, list_passwords
+
+        rows = list_passwords()
+        self._shell.send("passwords", [rows, available()])
+
+    def _copy_password(self, identifier):
+        from .credentials import get_password
+
+        _row, password = get_password(str(identifier))
+        if not password:
+            self._set_status("无法从系统钥匙串读取该密码")
+            return
+        QApplication.clipboard().setText(password)
+        self._set_status("密码已复制到剪贴板")
+
+    def _remove_password(self, identifier):
+        from .credentials import remove_password
+
+        if remove_password(str(identifier)):
+            self._set_status("已删除保存的密码")
+        else:
+            self._set_status("无法删除该密码")
+        self._refresh_passwords()
+
+    def _video_support(self, supported):
+        if supported is None or sip.isdeleted(self):
+            return
+        self._h264_checked = True
+        if not supported:
+            self._set_status("当前内核不支持 H.264，可在菜单中用系统浏览器打开")
+
+    def switch_tab(self, index):
+        if not 0 <= index < len(self._views):
+            return
+        self.dismiss()
+        self._design_mode.stop()
+        view = self._views[index]["view"]
+        self._stack.setCurrentWidget(view)
+        if self._tools:
+            self._inspector.attach(view)
+        self._changed()
+
+    def _close_tab(self, index):
+        if not 0 <= index < len(self._views):
+            return
+        if index == self.current_index():
+            self._design_mode.stop()
+            self._inspector.detach()
+        entry = self._views.pop(index)
+        if not is_blank_page(entry["url"]):
+            self._closed_stack = (self._closed_stack + [entry["url"]])[-10:]
+        self._stack.removeWidget(entry["view"])
+        entry["view"].deleteLater()
+        if not self._views:
+            self._new_tab()
+        else:
+            self.switch_tab(self.current_index())
+
+    def restore_tab(self):
+        if self._closed_stack:
+            self._new_tab(self._closed_stack.pop())
+        else:
+            self._set_status("没有可恢复的标签")
+
+    def _navigate_to_url(self, text):
+        text = text.strip()
+        if not text:
+            return
+        target = normalize_url(text) or f"https://www.bing.com/search?q={quote(text)}"
+        url = QUrl(target)
+        if not url.isValid() or url.scheme() not in {"http", "https", "file"}:
+            self._set_status("不支持此地址")
+            return
+        self.dismiss()
+        view = self._current_view()
+        self._design_mode.stop()
+        self._update(view, url=url.toString(), loading=True)
+        view.setUrl(url)
+        view.setFocus()
+
+    def _reload(self):
+        if not self.home:
+            self._current_view().reload()
+        else:
+            self.refresh_records()
+
+    def stop(self):
+        view = self._current_view()
+        view.page().runJavaScript("window.stop()")
+        self._update(view, loading=False)
+
+    def escape(self):
+        view = self._current_view()
+        if self._panel:
+            self.dismiss()
+        elif view._page_fullscreen:
+            view._leave_page_fullscreen()
+        elif self._design_mode.is_active():
+            self._design_mode.stop()
+        elif self._views[self.current_index()]["loading"]:
+            self.stop()
+        elif self._tools:
+            self.open_devtools()
+        else:
+            self._shell.send("escape")
+
+    def zoom(self, step):
+        view = self._current_view()
+        factor = max(0.25, min(5, view.zoomFactor() + step / 10)) if step else 1
+        view.setZoomFactor(factor)
+        self._set_status(f"缩放 {round(factor * 100)}%")
+        self._changed()
+
+    def focus_address(self):
+        self.dismiss()
+        self._shell.setFocus()
+        self._shell.send("focus")
+
+    def _set_status(self, text):
+        self._shell.send("toast", text)
+
+    def dismiss(self):
+        for prompt_id in tuple(self._pending_passwords):
+            self._discard_password_prompt(prompt_id)
+        self._active_password_prompt = None
+        if self._panel:
+            self._panel = ""
+            self._shell.send("panel", "")
+            self._layout_views()
+
+    def open_panel(self, name):
+        if self.private and name in {
+            "history",
+            "downloads",
+            "bookmarks",
+            "settings",
+            "agent",
+            "passwords",
+            "passwordFill",
+        }:
+            return
+        self._panel = name
+        self._layout_views()
+        self._shell.setFocus()
+        self._shell.send("panel", name)
+        if name in {"history", "downloads", "bookmarks"}:
+            self._query(name)
+        elif name == "settings":
+            self._shell.send("settings", get_config().get_all())
+        elif name == "passwords":
+            self._refresh_passwords()
+
+    def _link_menu(self, view, href, x, y):
+        if view is self._current_view():
+            self.open_panel("link")
+            self._shell.send("link", [href, x, y + self._header])
+
+    def open_devtools(self):
+        self.dismiss()
+        self._tools = not self._tools
+        if self._tools:
+            self._inspector.attach(self._current_view())
+        else:
+            self._inspector.detach()
+        self._changed()
+
+    def open_incognito(self):
+        from .incognito import open_incognito_window
+
+        open_incognito_window(self)
+
+    def refresh_records(self):
+        if not self.private:
+            self._query("bookmarks")
+            self._query("history")
+
+    def _query(self, kind):
+        if self.private:
+            return
+        token = self._requests[kind] = object()
+
+        def receive(rows, error=""):
+            if self._requests.get(kind) is not token:
+                return
+            items = [{k: v for k, v in row.items() if k != "icon"} for row in rows]
+            self._records[kind] = items
+            self._shell.send("records", [kind, items, error])
+
+        self._loader.load(kind, receive, on_error=lambda e: receive([], f"读取失败 · {e}"))
+
+    def _refresh_download_panel(self):
+        if self._panel == "downloads":
+            self._query("downloads")
+
+    def _toggle_current_bookmark(self):
+        if self.home or self.private:
+            return
+        url = self.current_url()
+        if any(row["url"] == url for row in self._records.get("bookmarks", [])):
+            ok = data.remove_bookmark(url)
+        else:
+            ok = data.add_bookmark(url, self._current_view().title())
+        if not ok:
+            self._set_status("无法更新收藏")
+        self._query("bookmarks")
+
+    def _toggle_design_mode(self, note=""):
+        if not self.home and not self.private:
+            self.dismiss()
+            if note:
+                self._design_mode.stop()
+                self._design_mode.start(note)
+            else:
+                self._design_mode.toggle()
+
+    def takeover(self, reason=""):
+        self.control_epoch += 1
+        self.busy.stop()
+        self.manual = True
+        self.reason = reason[:500]
+        self._changed()
+        if reason:
+            self.open_panel("agent")
+
+    def resume(self):
+        self.manual = False
+        self.reason = ""
+        self.dismiss()
+        self._changed()
+
+    def _share(self, options):
+        if self.private or self.home:
+            return
+        view = self._current_view()
+        url = self.current_url()
+        title = view.title()
+        note = options.get("note", "").strip()
+
+        def finish(selection):
+            if sip.isdeleted(self) or view is not self._current_view() or self.current_url() != url:
+                return
+            text = f"网页 · {title}\n{url}"
+            if selection:
+                text += f"\n选中文本\n{str(selection)[:12000]}"
+            if options.get("shot"):
+                from .control_server import capture
+
+                result = capture(view)
+                if not result["ok"]:
+                    self._set_status(result["error"])
+                    return
+                text += "\n视口截图 " + result["path"]
+            label = "选文" if selection else "网页"
+            self.attach_context(f"{label} · {title or view.url().host()}", text, note)
+
+        view.page().runJavaScript("String(window.getSelection() || '').slice(0,12000)", finish)
+
+    def attach_context(self, title, text, note=""):
+        try:
+            write = caps_for("input.write", plugin="system-browser", surface="ui")
+            write(
+                note,
+                append=True,
+                focus=not self._design_mode.is_active(),
+                context_title=title,
+                context_text=text,
+            )
+        except Exception:
+            self._set_status("添加引用失败，请检查聊天窗口和应用版本")
+            return False
+        self.dismiss()
+        self._set_status("已添加引用，可在输入框上方移除")
+        return True
+
+    def _find(self, options):
+        query = json.dumps(options["query"][:500])
+        direction = -1 if options.get("previous") else 1
+        self._current_view().page().runJavaScript(
+            f"""(() => {{
+                const q={query}.toLowerCase(), hits=[];
+                const walker=document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                for(let n; q && (n=walker.nextNode()) && hits.length<2000;) {{
+                    if (!n.parentElement.getClientRects().length) continue;
+                    const text=n.data.toLowerCase();
+                    for(let i=text.indexOf(q);i>=0 && hits.length<2000;i=text.indexOf(q,i+q.length))
+                        hits.push([n,i]);
+                }}
+                const sel=getSelection();
+                const i=hits.findIndex(([n,p])=>sel.anchorNode===n && sel.anchorOffset===p);
+                if(!hits.length) return '0 / 0';
+                const next=i<0 ? 0 : (i+{direction}+hits.length)%hits.length;
+                const [n,p]=hits[next], range=document.createRange();
+                range.setStart(n,p);range.setEnd(n,p+q.length);
+                sel.removeAllRanges();sel.addRange(range);
+                n.parentElement.scrollIntoView({{block:'center'}});
+                return (next+1)+' / '+hits.length;
+            }})()""",
+            lambda result: self._shell.send("matches", result or "0 / 0") if not sip.isdeleted(self) else None,
+        )
+
+    def handle_action(self, action, value):
+        if action == "ready":
+            self._ready()
+        elif action == "layout":
+            self._header = max(0, min(160, int(value[0])))
+            self._dock = min(self.height() // 2, max(0, int(value[1])))
+            self._layout_views()
+        elif action == "panel":
+            if value:
+                self.open_panel(value)
+            else:
+                self.dismiss()
+        elif action == "find":
+            self._find(value)
+        elif action == "share":
+            self._share(value)
+        elif action == "savePassword":
+            self._save_password(value)
+        elif action == "dismissPassword":
+            prompt_id = str(value)
+            self._discard_password_prompt(prompt_id)
+            if self._active_password_prompt == prompt_id:
+                self._active_password_prompt = None
+                self.dismiss()
+                self._set_status("未保存网页密码")
+        elif action == "fillPassword":
+            self._fill_password(value)
+        elif action == "passwordRemove":
+            self._remove_password(value)
+        elif action == "passwordCopy":
+            self._copy_password(value)
+        elif action == "zoom":
+            self.zoom(value)
+        elif action == "clearSite":
+            self._inspector.clear(value)
+        elif action in {"settings", "remove", "clear", "folder"}:
+            if not self.private:
+                self._manage_data(action, value)
+        else:
+            self.dismiss()
+            self._browser_action(action, value)
+
+    def _ready(self):
+        self._shell.ready = True
+        self.refresh_theme()
+        self._sync()
+        self.refresh_records()
+        if self._panel:
+            self.open_panel(self._panel)
+
+    def _manage_data(self, action, value):
+        if action == "settings":
+            self.dismiss()
+            get_config().update({key: bool(value[key]) for key in DEFAULT_CONFIG})
+            self._set_status("拦截设置已保存")
+        elif action == "remove":
+            data.remove_bookmark(value)
+            self._query("bookmarks")
+        elif action == "clear" and value in {"history", "downloads"}:
+            (data.clear_history if value == "history" else data.clear_downloads)()
+            self._query(value)
+        elif action == "folder":
+            folder = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
+            if value:
+                folder = next((r["path"] for r in self._records.get("downloads", []) if r["id"] == value), "")
+            if not open_folder(folder):
+                self._set_status("无法打开文件夹")
+
+    def _browser_action(self, action, value):
+        view = self._current_view()
+        if action == "move":
+            source, dest = value
+            if 0 <= source < len(self._views) and 0 <= dest < len(self._views):
+                self._views.insert(dest, self._views.pop(source))
+                self._changed()
+        elif action == "others" and 0 <= value < len(self._views):
+            for i in reversed(range(len(self._views))):
+                if i != value:
+                    self._close_tab(i)
+        elif action == "external" and not self.home:
+            from .external_open import open_url_external
+
+            if not open_url_external(self.current_url()):
+                self._set_status("系统浏览器打开失败")
+        elif action == "copy":
+            QApplication.clipboard().setText(value or self.current_url())
+            self._set_status("链接已复制")
+        elif action == "save" and not self.private:
+            save_link(self, value or self.current_url())
+        elif action == "screenshot" and not self.private and not self.home:
+            from .control_server import capture
+
+            result = capture(view)
+            self._set_status(result.get("error", "截图已保存"))
+            if result["ok"]:
+                open_folder(result["path"])
+        else:
+            handlers = {
+                "navigate": lambda: self._navigate_to_url(value),
+                "new": lambda: self._new_tab(value or ""),
+                "switch": lambda: self.switch_tab(value),
+                "close": lambda: self._close_tab(value),
+                "restore": self.restore_tab,
+                "back": view.back,
+                "forward": view.forward,
+                "reload": self._reload,
+                "stop": self.stop,
+                "star": self._toggle_current_bookmark,
+                "pick": lambda: self._toggle_design_mode(value or ""),
+                "inspect": self.open_devtools,
+                "refreshTools": self._inspector.refresh,
+                "private": self.open_incognito,
+                "quit": self._close_card,
+                "takeover": self.takeover,
+                "resume": self.resume,
+            }
+            if handler := handlers.get(action):
+                handler()
+
+    def _close_card(self):
+        self.dismiss()
+        if self.private:
+            self.close()
+        else:
+            self.hide()
+            self.closed.emit()
+
+    def deleteLater(self):
+        global _CURRENT_CARD
+        if _CURRENT_CARD is self:
+            _CURRENT_CARD = None
+            from .incognito import close_all_incognito_windows
+
+            close_all_incognito_windows()
+        self._loader.cleanup()
+        self._timer.stop()
+        self._password_poll_timer.stop()
+        self._password_poll_generation += 1
+        self._password_poll_pending = False
+        self._pending_passwords.clear()
+        self.busy.stop()
+        self._inspector.detach()
+        theme_manager.unregister_refresh_target(self)
+        super().deleteLater()
+
+    @staticmethod
+    def handle_browser_command(args):
+        if card := reveal_browser():
+            card._navigate_to_url(args or "")
+
+    @staticmethod
+    def handle_browser_new(args):
+        if card := reveal_browser():
+            card._new_tab()
+
+    @staticmethod
+    def handle_browser_devtools(args):
+        if card := reveal_browser():
+            card.open_devtools()
+
+    @staticmethod
+    def handle_browser_passwords(args):
+        if card := reveal_browser():
+            card.open_panel("passwords")
+
+    @staticmethod
+    def handle_browser_incognito(args):
+        if card := reveal_browser():
+            card.open_incognito()

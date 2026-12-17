@@ -1,0 +1,2173 @@
+# -*- coding: utf-8 -*-
+"""插件市场控制器：数据 / 状态 / 任务逻辑（不依赖 QWidget）。
+
+Web 页面（page.py）只负责把 ``snapshot()`` 推给前端，并把前端 RPC 转发进来。
+所有跨线程回调统一经 ``_Emitter``（Qt 信号）回到主线程，不在工作线程碰状态。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import os
+import ast
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from loguru import logger
+from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+
+from app.plugins.contracts.plugin_display import plugin_display_name
+from app.plugins.deps_loader import check_host_compat, check_platform, host_version_string
+
+from . import cancel as _cancel
+from ._squircle_avatar import extract_initials, name_color, resolve_remote_icon_urls
+from .data import compare_versions
+from .diagnostics import collect_diagnostics
+from .downloads import get_downloads_fetcher
+from .installer import _drifox_dir, get_installer
+from .marketplace_manager import get_marketplace_manager
+from .proxy import detect_system_proxy, get_proxy_config
+from .records import get_records
+
+# 取消标记：worker 把 InstallCancelled 走 error 通道时加此前缀，上层据此
+# 区分「用户取消」与「真失败」（不回滚提示、不写失败记录）
+_CANCELLED_MARK = "\x00cancelled\x00"
+
+# 下载量实时查询开关（False = 暂时关闭，2026-08 决策）
+_DOWNLOADS_LIVE_QUERY_ENABLED = False
+
+_MAX_CONCURRENT_TASKS = 3
+
+_DEV_PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "plugins"
+
+# 注册表引用：由 ui/__init__.py 的 register_ui 注入（无 Qt 界面依赖）
+ui_registry = None
+
+# ── 精选分组配置 ────────────────────────────────────────────
+
+_EXPLORE_CATEGORY_LABELS = {
+    "agent": "智能体",
+    "lsp": "语言服务",
+    "language": "语言",
+    "mcp": "MCP 服务",
+    "stats": "统计",
+    "theme": "主题",
+    "tool": "工具",
+    "ui": "界面",
+    "workflow": "工作流",
+}
+_EXPLORE_CATEGORY_ORDER = ["agent", "lsp", "language", "mcp", "stats", "theme", "tool", "ui", "workflow"]
+_EXPLORE_GROUP_SIZE = 6
+
+# 浏览页每次下发给前端的卡片数（3 列 × 8 行）：341 个插件全量下发 + 全量建 DOM 太慢
+_PAGE_SIZE = 24
+
+_UI_KIND_LABELS = {
+    "register_floating_card": "浮动卡片",
+    "register_settings_card": "设置卡片",
+    "register_sidebar_item": "侧边栏项",
+    "register_input_button": "输入框按钮",
+    "register_context_menu_action": "右键菜单",
+    "register_content_renderer": "内容渲染器",
+    "register_message_factory": "消息工厂",
+    "register_welcome_tab": "欢迎页签",
+    "register_workspace_page": "工作区页面",
+    "register_slot_entry": "插槽入口",
+}
+
+_PROXY_MODES = (
+    ("system", "系统代理"),
+    ("prefix", "前缀加速站"),
+    ("selfhost", "自建代理服务"),
+    ("http", "HTTP 正向代理"),
+)
+_PROXY_TEXTS = {
+    "system": "系统代理：自动读取系统全局代理（Windows 注册表 / 环境变量 / macOS），无需手填。\n未检测到时自动直连；代理工具开关「系统代理」后重新保存即可生效。",
+    "prefix": "前缀加速站：填公共加速站地址，如 https://ghfast.top/。\n请求会自动拼接为 加速站地址 + 原 GitHub 链接。",
+    "selfhost": "自建代理服务：填你自己部署的代理地址，如 https://my-proxy.deno.dev/。\n适合官方/公共加速站不可用的网络环境。",
+    "http": "HTTP 正向代理：填代理工具地址（含端口），如 http://127.0.0.1:7890。\n需先启动 Clash 等代理工具。",
+}
+_PROXY_PLACEHOLDERS = {
+    "system": "自动读取系统代理，无需填写",
+    "prefix": "https://ghfast.top/",
+    "selfhost": "https://my-proxy.deno.dev/",
+    "http": "http://127.0.0.1:7890",
+}
+
+_ASSETS_ICON_CANDIDATES = (
+    "assets/icon.svg",
+    "assets/icon.png",
+    "assets/logo.svg",
+    "assets/logo.png",
+    "assets/icon_dark.svg",
+    "assets/icon_dark.png",
+)
+
+# ── 工具函数 ────────────────────────────────────────────────
+
+
+def compute_tags(meta: dict) -> list:
+    """合并 categories / category / keywords 为展示标签（去重）"""
+    seen: set = set()
+    tags: list = []
+    for c in meta.get("categories", []) or []:
+        if c and c not in seen:
+            tags.append(c)
+            seen.add(c)
+    cat = meta.get("category")
+    if isinstance(cat, str) and cat and cat not in seen:
+        tags.append(cat)
+        seen.add(cat)
+    for k in meta.get("keywords", []) or []:
+        if k and k not in seen:
+            tags.append(k)
+            seen.add(k)
+    return tags
+
+
+def compute_homepage(meta: dict) -> str:
+    """解析插件官网 URL（homepage/website/url → source.repo → source.url）"""
+    for key in ("homepage", "website", "url"):
+        v = meta.get(key)
+        if isinstance(v, str) and v.startswith(("http://", "https://")):
+            return v
+    source = meta.get("source", {}) or {}
+    if not isinstance(source, dict):
+        return ""
+    repo = source.get("repo")
+    if isinstance(repo, str) and repo:
+        return f"https://github.com/{repo}"
+    u = source.get("url", "")
+    if isinstance(u, str) and u:
+        if "raw.githubusercontent.com" in u:
+            parts = u.replace("https://raw.githubusercontent.com/", "").split("/")
+            if len(parts) >= 3:
+                return f"https://github.com/{parts[0]}/{parts[1]}"
+        return u.replace(".git", "")
+    return ""
+
+
+def find_local_plugin_path(name: str) -> Optional[Path]:
+    """在本地插件目录查找指定名称的插件（仓库开发目录优先）"""
+    if not name:
+        return None
+    dev = _DEV_PLUGINS_DIR / name
+    if dev.is_dir():
+        return dev
+    drifox = _drifox_dir()
+    for base in (drifox / "plugins", drifox / "plugins-disabled"):
+        p = base / name
+        if p.is_dir():
+            return p
+    return None
+
+
+def _authored_by(meta: dict) -> tuple[str, str]:
+    """返回 (作者名, 作者链接)"""
+    author = meta.get("author", "")
+    if isinstance(author, dict):
+        return str(author.get("name") or author.get("title") or ""), str(author.get("url") or "")
+    return (str(author) if author else ""), ""
+
+
+def _ast_calls(py_file: Path) -> list:
+    import ast
+
+    try:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+    except (SyntaxError, ValueError, OSError):
+        return []
+    return [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+
+
+def _kw_str(call, *names: str) -> Optional[str]:
+    import ast
+
+    for name in names:
+        for kw in call.keywords:
+            if kw.arg == name and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                return kw.value.value
+    return None
+
+
+def collect_plugin_contents(plugin_dir: Optional[Path]) -> dict:
+    """收集已安装插件的组件内容清单（AST 静态提取，不导入模块）"""
+    contents: dict = {"skills": [], "mcp": [], "commands": [], "agents": [], "hooks": [], "themes": []}
+    if not plugin_dir or not isinstance(plugin_dir, Path):
+        return {}
+
+    skills_dir = plugin_dir / "skills"
+    if skills_dir.is_dir():
+        for child in sorted(skills_dir.iterdir()):
+            if child.is_dir() and (child / "SKILL.md").exists():
+                contents["skills"].append(child.name)
+
+    mcp_file = plugin_dir / ".mcp.json"
+    if mcp_file.exists():
+        try:
+            data = json.loads(mcp_file.read_text(encoding="utf-8"))
+            contents["mcp"] = sorted((data.get("mcpServers", {}) or {}).keys())
+        except Exception:
+            pass
+
+    commands_dir = plugin_dir / "commands"
+    if commands_dir.is_dir():
+        contents["commands"] = sorted(p.stem for p in commands_dir.glob("*.md"))
+
+    agents_dir = plugin_dir / "agents"
+    if agents_dir.is_dir():
+        contents["agents"] = sorted(p.stem for p in agents_dir.glob("*.md"))
+
+    hooks_file = plugin_dir / "hooks" / "hooks.json"
+    if hooks_file.exists():
+        try:
+            data = json.loads(hooks_file.read_text(encoding="utf-8"))
+            contents["hooks"] = sorted((data.get("hooks", {}) or {}).keys())
+        except Exception:
+            pass
+
+    themes_dir = plugin_dir / "themes"
+    if themes_dir.is_dir():
+        contents["themes"] = sorted(p.name for p in themes_dir.iterdir() if p.is_dir())
+
+    tools_dir = plugin_dir / "tools"
+    if tools_dir.is_dir():
+        tools_list: list = []
+        for py in sorted(tools_dir.glob("*.py")):
+            if py.name.startswith("_"):
+                continue
+            for call in _ast_calls(py):
+                func = call.func
+                if not (isinstance(func, ast.Attribute) and func.attr == "register" and call.args):
+                    continue
+                first = call.args[0]
+                if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                    continue
+                name = first.value
+                cn = _kw_str(call, "cn_name")
+                tools_list.append(f"{cn}（{name}）" if cn else name)
+        if tools_list:
+            contents["tools"] = tools_list
+
+    ui_init = plugin_dir / "ui" / "__init__.py"
+    if ui_init.exists():
+        ui_list: list = []
+        for call in _ast_calls(ui_init):
+            func = call.func
+            if not getattr(func, "attr", "").startswith("register_"):
+                continue
+            kind = _UI_KIND_LABELS.get(func.attr, func.attr)
+            label = _kw_str(call, "title", "card_id", "type_name")
+            ui_list.append(f"{label}（{kind}）" if label else kind)
+        if ui_list:
+            contents["ui"] = ui_list
+
+    return {k: v for k, v in contents.items() if v}
+
+
+def _display_name(meta: dict) -> str:
+    try:
+        return plugin_display_name(meta) or meta.get("name", "") or ""
+    except Exception:
+        return meta.get("name", "") or ""
+
+
+def _is_dark() -> bool:
+    try:
+        from app.plugins.sdk import theme_manager
+
+        return not theme_manager.is_light_theme()
+    except Exception:
+        return True
+
+
+def _icon_data_uri(path: Optional[Path]) -> str:
+    if path is None:
+        return ""
+    try:
+        if not path.is_file():
+            return ""
+        raw = path.read_bytes()
+        if not raw or len(raw) > 64 * 1024:
+            return ""
+        mime = mimetypes.guess_type(path.name)[0] or ""
+        if path.suffix.lower() == ".svg" or not mime:
+            mime = "image/svg+xml" if path.suffix.lower() == ".svg" else "image/png"
+        return "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
+    except OSError:
+        return ""
+
+
+def _resolve_local_icon(plugin_dir: Optional[Path], manifest: Optional[dict], dark: bool) -> Optional[Path]:
+    if plugin_dir is None:
+        return None
+    raw = (manifest or {}).get("icon")
+    theme = "dark" if dark else "light"
+    if not raw:
+        themed = ("icon_dark.svg", "icon_dark.png") if dark else ("icon.svg", "icon.png")
+        for rel in themed + _ASSETS_ICON_CANDIDATES + ("icon.svg",):
+            p = plugin_dir / rel
+            if p.is_file():
+                return p
+        return None
+    if isinstance(raw, str):
+        p = plugin_dir / raw
+        return p if p.is_file() else None
+    if isinstance(raw, dict):
+        rel = raw.get(theme) or raw.get("light", "")
+        if rel:
+            p = plugin_dir / rel
+            return p if p.is_file() else None
+    return None
+
+
+def _resolve_cached_remote_icon(name: str, meta: dict, dark: bool) -> Optional[Path]:
+    theme = "dark" if dark else "light"
+    try:
+        urls = resolve_remote_icon_urls(meta)
+        if not urls:
+            return None
+        from ._squircle_avatar import _cache_hit
+
+        return _cache_hit(name, theme)
+    except Exception:
+        return None
+
+
+def _text_color(secondary: bool = False) -> str:
+    """仅保留给旧测试 / 状态文案的兼容色（Web 页面不用它着色）"""
+    return "rgba(255,255,255,0.55)" if secondary else "rgba(255,255,255,0.9)"
+
+
+# ── 工作线程信号桥 ──────────────────────────────────────────
+
+
+class _Emitter(QObject):
+    taskDone = pyqtSignal(object, bool)
+    taskFailed = pyqtSignal(object, str)
+    taskProgress = pyqtSignal(object, object, str)
+    marketFetched = pyqtSignal(object, int)
+    marketFailed = pyqtSignal(object, int)
+    marketDone = pyqtSignal(int)
+    marketError = pyqtSignal(str, int)
+    statesScanned = pyqtSignal(object)
+    sourceChecked = pyqtSignal(str, object, str)
+    proxyTested = pyqtSignal(object)
+    diagReady = pyqtSignal(str, str)
+    depsDone = pyqtSignal(str, object)
+    downloadsFetched = pyqtSignal(object)
+
+
+# ── 控制器 ──────────────────────────────────────────────────
+
+
+class MarketplaceController(QObject):
+    """插件市场状态与任务控制器（主线程调用；后台任务经 _Emitter 回主线程）。"""
+
+    changed = pyqtSignal()  # 状态快照变化 → page 推 state 事件
+    progress = pyqtSignal(object)  # 进度小包（高频，不触发全量快照）
+    toast = pyqtSignal(object)  # {"text","tone"}
+    proxy_status = pyqtSignal(object)  # {"ok","message"}
+    detail_changed = pyqtSignal(object)  # {"name"} 详情内容变化（依赖装完等）
+
+    def __init__(self, parent: Optional[QObject] = None):
+        super().__init__(parent)
+        self._emitter = _Emitter(self)
+        self._emitter.taskDone.connect(self._on_task_done)
+        self._emitter.taskFailed.connect(self._on_task_error)
+        self._emitter.taskProgress.connect(self._on_task_progress)
+        self._emitter.marketFetched.connect(self._on_market_fetched)
+        self._emitter.marketFailed.connect(self._on_market_failed)
+        self._emitter.marketDone.connect(self._on_market_all_done)
+        self._emitter.marketError.connect(self._on_refresh_error)
+        self._emitter.statesScanned.connect(self._on_row_states_scanned)
+        self._emitter.sourceChecked.connect(self._on_source_checked)
+        self._emitter.proxyTested.connect(self._on_proxy_test_done)
+        self._emitter.diagReady.connect(self._on_diagnostics_ready)
+        self._emitter.depsDone.connect(self._on_deps_done)
+        self._emitter.downloadsFetched.connect(self._on_downloads_fetched)
+
+        # 数据
+        self._plugin_data: list = []
+        self._all_plugins: list = []
+        self._matched: list = []
+        self._installed_set: set = set()
+        self._version_map: dict = {}
+        self._status_map: dict = {}
+        self._local_extras_key = None
+        self._local_extras_cache: list = []
+        self._explore_sections: list = []
+        self._tag_counts: dict = {}
+        self._source_counts: dict = {}
+        self._source_total: int = 0
+        self._update_count: int = 0
+
+        # 视图状态（由前端 set_view 驱动，随 snapshot 回传，view 销毁重建不丢）
+        self._tab: str = "browse"
+        self._current_filter: str = "featured"
+        self._active_tags: set = set()
+        self._tags_filtered: bool = False
+        self._source_filter: str = ""
+        self._active_sources: set = set()
+        self._sources_filtered: bool = False
+        self._sort_mode: str = "default"
+        self._query: str = ""
+        self._page_limit: int = _PAGE_SIZE
+
+        # 加载 / 渲染合并
+        self._loading: bool = False
+        self._failed_sources: set = set()
+        self._worker_gen: int = 0
+        self._render_pending: bool = False
+        self._flush_timer: Optional[QTimer] = None
+        self._initial_view_done: bool = False
+        self._ever_shown: bool = False
+
+        # 任务队列
+        self._task_queue: list = []
+        self._active_tasks: dict = {}
+        self._task_active: bool = False
+        self._active_task = None
+        # 兼容旧字段（测试/外部探测）
+        self._worker = None
+        self._worker_thread = None
+
+        # 行状态后台扫描
+        self._rs_running: bool = False
+        self._rs_pending: bool = False
+        self._rs_fetch_thread = None
+        self._rs_worker = None
+
+        # 其它
+        self._checking_sources: set = set()
+        self._check_thread = None
+        self._diagnostics_busy: bool = False
+        self._icon_cache: dict = {}
+        self._local_path_cache: dict = {}
+        self._dl_fetch_thread = None
+        self._dl_fetch_pending: list = []
+        self._dl_worker = None
+        self._fetch_worker = None
+
+    # ── 对外：生命周期 ──────────────────────────────────────
+
+    def show(self) -> None:
+        """页面显示：首次进精选并扫本地状态，随后后台拉取市场"""
+        if not self._ever_shown:
+            self._ever_shown = True
+            self._current_filter = "featured"
+            self._refresh_local_state()
+        self._async_refresh(force=False)
+
+    def refresh(self, force: bool = False) -> None:
+        self._async_refresh(force=bool(force))
+
+    def reshuffle_explore(self) -> None:
+        self._rebuild_explore()
+        self.changed.emit()
+
+    # ── 视图状态 ────────────────────────────────────────────
+
+    _VALID_TABS = ("browse", "markets", "proxy")
+    _VALID_FILTERS = ("featured", "all", "installed", "uninstalled", "updates")
+    _VALID_SORTS = ("default", "downloads", "name_asc", "name_desc")
+
+    def set_view(self, fields: dict) -> None:
+        """更新前端视图状态（tab/filter/query/sort/active_tags/active_sources/…）"""
+        f = fields or {}
+        if "tab" in f and f["tab"] in self._VALID_TABS:
+            self._tab = str(f["tab"])
+        explicit_filter = "filter" in f and f["filter"] in self._VALID_FILTERS
+        if explicit_filter:
+            self._current_filter = str(f["filter"])
+        if "query" in f:
+            new_query = str(f["query"] or "").strip()
+            self._query = new_query
+            # 精选页输入搜索：跳到「全部」并清掉标签/来源筛选（旧行为）
+            if new_query and not explicit_filter and self._current_filter == "featured":
+                self._current_filter = "all"
+                self._active_tags = set()
+                self._tags_filtered = False
+                self._source_filter = ""
+                self._active_sources = set()
+                self._sources_filtered = False
+        if "active_tags" in f:
+            tags = f.get("active_tags") or []
+            self._active_tags = {str(t) for t in tags if t}
+        if "tags_filtered" in f:
+            # 「默认全选」与「全部取消」的 active_tags 都是空集，用开关区分
+            self._tags_filtered = bool(f.get("tags_filtered"))
+        if "source_filter" in f:
+            self._source_filter = str(f.get("source_filter") or "")
+        if "active_sources" in f:
+            srcs = f.get("active_sources") or []
+            self._active_sources = {str(s) for s in srcs if s}
+        if "sources_filtered" in f:
+            self._sources_filtered = bool(f.get("sources_filtered"))
+        if "sort" in f and f["sort"] in self._VALID_SORTS:
+            self._sort_mode = str(f["sort"])
+        self._page_limit = _PAGE_SIZE
+        self._recompute_view()
+        self.changed.emit()
+
+    def load_more(self) -> dict:
+        """浏览页加载下一页：只扩大窗口，已匹配结果不变"""
+        if self._page_limit >= len(self._matched):
+            return {"ok": True, "has_more": False}
+        self._page_limit += _PAGE_SIZE
+        self.changed.emit()
+        return {"ok": True, "has_more": self._page_limit < len(self._matched)}
+
+    # ── 市场数据拉取 ────────────────────────────────────────
+
+    def _async_refresh(self, force: bool = False) -> None:
+        self._set_loading(True)
+        self._failed_sources = set()
+        self._worker_gen += 1
+        gen = self._worker_gen
+
+        def _work():
+            mgr = get_marketplace_manager()
+            try:
+                sources = mgr.get_sources()
+            except Exception as e:  # noqa: BLE001
+                self._emitter.marketError.emit(f"{e}\n{traceback.format_exc()}", gen)
+                self._emitter.marketDone.emit(gen)
+                return
+            failed: list = []
+            if not sources:
+                self._emitter.marketDone.emit(gen)
+                return
+            try:
+                max_workers = min(4, len(sources))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = {pool.submit(mgr.fetch_marketplace, src, force): src for src in sources}
+                    for fut in as_completed(futures):
+                        src = futures[fut]
+                        try:
+                            data = fut.result()
+                        except Exception as e:  # noqa: BLE001
+                            failed.append(src.get("name", ""))
+                            logger.warning(f"[Marketplace] 拉取 {src.get('name')} 失败: {e}")
+                            continue
+                        if not isinstance(data, dict) or data.get("_error"):
+                            failed.append(src.get("name", ""))
+                            continue
+                        self._emitter.marketFetched.emit(data, gen)
+            except Exception as e:  # noqa: BLE001
+                self._emitter.marketError.emit(f"{e}\n{traceback.format_exc()}", gen)
+            if failed:
+                self._emitter.marketFailed.emit(failed, gen)
+            self._emitter.marketDone.emit(gen)
+
+        threading.Thread(target=_work, daemon=True, name="marketplace-fetch").start()
+
+    def _on_market_fetched(self, market_data: dict, gen: int) -> None:
+        if gen != self._worker_gen:
+            return
+        self._merge_market_data(market_data)
+
+    def _on_market_failed(self, failed: list, gen: int) -> None:
+        if gen != self._worker_gen:
+            return
+        self._failed_sources = set(failed or [])
+        self.changed.emit()
+
+    def _on_market_all_done(self, gen: int) -> None:
+        if gen != self._worker_gen:
+            return
+        if self._render_pending:
+            self._flush_render()
+        self._set_loading(False)
+        if not self._all_plugins and not self._loading:
+            self.changed.emit()
+
+    def _on_refresh_error(self, err: str, gen: int) -> None:
+        logger.warning(f"[Marketplace] 市场拉取错误: {err[:160]}")
+
+    def _set_loading(self, loading: bool) -> None:
+        self._loading = bool(loading)
+        self.changed.emit()
+
+    def _merge_market_data(self, market_data: dict) -> None:
+        """合并单个市场数据到 _plugin_data 并触发渲染调度"""
+        market_name = market_data.get("_marketplace") or market_data.get("name", "")
+        plugins = market_data.get("plugins", []) or []
+        try:
+            local_manifests = get_installer().get_manifest_map()
+        except Exception:
+            local_manifests = {}
+        if local_manifests:
+            for p in plugins:
+                if p.get("display_name"):
+                    continue
+                lm = local_manifests.get(p.get("name"))
+                if lm and lm.get("display_name"):
+                    p["display_name"] = lm["display_name"]
+        for p in plugins:
+            p["_marketplace"] = market_name
+        old = self._plugin_data
+        merged = [p for p in old if p.get("_marketplace") != market_name]
+        merged.extend(plugins)
+        self._plugin_data = merged
+        self._schedule_render()
+
+    def _schedule_render(self) -> None:
+        if self._render_pending:
+            return
+        self._render_pending = True
+        if self._flush_timer is None:
+            self._flush_timer = QTimer(self)
+            self._flush_timer.setSingleShot(True)
+            self._flush_timer.setInterval(80)
+            self._flush_timer.timeout.connect(self._flush_render)
+        self._flush_timer.start()
+
+    def _flush_render(self) -> None:
+        if not self._render_pending:
+            return
+        self._render_pending = False
+        self._initial_view_done = True
+        self._render_plugins(self._plugin_data)
+
+    # ── 本地状态 ────────────────────────────────────────────
+
+    def _refresh_local_state(self) -> None:
+        """扫描本地已装插件状态并刷新视图（不依赖远程数据）"""
+        inst = get_installer()
+        inst_map = inst.get_installed_map()
+        self._installed_set = set(inst_map)
+        self._version_map = inst_map
+        self._status_map = inst.get_status_map()
+        self._recompute_view()
+        self.changed.emit()
+
+    def _render_plugins(self, plugins: list, auto_fill: bool = True) -> None:
+        """按最新市场数据刷新全量列表（data_changed 时重建精选/计数）"""
+        del auto_fill
+        self._local_path_cache.clear()
+        self._local_extras_key = None
+        for p in plugins:
+            if "_cached_tags" not in p:
+                p["_cached_tags"] = compute_tags(p)
+        inst = get_installer()
+        inst_map = inst.get_installed_map()
+        self._installed_set = set(inst_map)
+        self._version_map = inst_map
+        self._status_map = inst.get_status_map()
+
+        data_changed = not self._all_plugins or not self._plugins_same(self._all_plugins, plugins)
+        if data_changed:
+            self._all_plugins = plugins
+            self._rebuild_explore()
+        self._schedule_downloads_fetch(self._all_plugins)
+        self._recompute_view()
+        self.changed.emit()
+
+    def _view_plugins(self) -> list:
+        return list(self._all_plugins or []) + self._build_local_extra_plugins()
+
+    def _recompute_view(self) -> None:
+        query = self._query.strip().lower()
+        filter_mode = self._current_filter
+        view_plugins = self._view_plugins()
+        matched = [p for p in view_plugins if self._plugin_matches(p, query, filter_mode)]
+        self._apply_sort(matched)
+        self._matched = matched
+        self._refresh_filter_counts(view_plugins)
+        self._update_update_badge()
+
+    @staticmethod
+    def _plugins_same(old: list, new: list) -> bool:
+        if old is new:
+            return True
+        if len(old) != len(new):
+            return False
+        for a, b in zip(old, new):
+            if (
+                a.get("name") != b.get("name")
+                or a.get("version") != b.get("version")
+                or a.get("description") != b.get("description")
+            ):
+                return False
+        return True
+
+    def _has_update(self, p: dict, installed: bool) -> bool:
+        if not installed:
+            return False
+        local_ver = self._version_map.get(p.get("name", ""))
+        remote_ver = p.get("version", "")
+        if not local_ver or not remote_ver:
+            return False
+        return compare_versions(local_ver, remote_ver) < 0
+
+    def _row_state(self, p: dict) -> tuple:
+        name = p.get("name", "")
+        installed = name in self._installed_set
+        status = self._status_map.get(name, "")
+        return installed, self._has_update(p, installed), self._version_map.get(name), status
+
+    # ── 本地插件补全 ────────────────────────────────────────
+
+    def _build_local_extra_plugins(self) -> list:
+        sm = get_installer().get_status_map()
+        market_names = frozenset(p.get("name", "") for p in self._all_plugins)
+        cache_key = (sm, market_names)
+        if self._local_extras_key == cache_key:
+            return self._local_extras_cache
+        extras = []
+        for name, status in sm.items():
+            if name in market_names:
+                continue
+            meta = self._build_local_meta(name, status)
+            if meta is not None:
+                extras.append(meta)
+        self._local_extras_key = cache_key
+        self._local_extras_cache = extras
+        return extras
+
+    def _build_local_meta(self, name: str, status: str) -> Optional[dict]:
+        path = find_local_plugin_path(name)
+        if path is None:
+            return None
+        meta: dict = {
+            "name": name,
+            "description": "",
+            "version": self._version_map.get(name) or "",
+            "author": "",
+            "license": "",
+            "categories": [],
+            "keywords": [],
+            "homepage": "",
+            "_local_only": True,
+            "_status": status,
+            "_marketplace": "本地",
+            "display_name": {},
+        }
+        try:
+            for _meta_dir in (".drifox-plugin", ".claude-plugin"):
+                mp = path / _meta_dir / "plugin.json"
+                if mp.exists():
+                    m = json.loads(mp.read_text(encoding="utf-8"))
+                    meta["description"] = m.get("description", "")
+                    meta["display_name"] = m.get("display_name") or {}
+                    meta["author"] = (
+                        m.get("author", {}).get("name", "")
+                        if isinstance(m.get("author"), dict)
+                        else m.get("author", "")
+                    )
+                    meta["license"] = m.get("license", "")
+                    meta["categories"] = m.get("categories", []) or []
+                    meta["keywords"] = m.get("keywords", []) or []
+                    meta["homepage"] = m.get("homepage", "")
+                    if m.get("icon") is not None:
+                        meta["icon"] = m.get("icon")
+                    if m.get("platforms") is not None:
+                        meta["platforms"] = m.get("platforms")
+                    if m.get("min_host_version") is not None:
+                        meta["min_host_version"] = m.get("min_host_version")
+                    break
+        except Exception:
+            pass
+        meta["_cached_tags"] = compute_tags(meta)
+        return meta
+
+    def _build_local_meta_bg(self, name: str, status: str, version_map: dict) -> Optional[dict]:
+        path = find_local_plugin_path(name)
+        if path is None:
+            return None
+        meta: dict = {
+            "name": name,
+            "description": "",
+            "version": version_map.get(name) or "",
+            "author": "",
+            "license": "",
+            "categories": [],
+            "keywords": [],
+            "homepage": "",
+            "_local_only": True,
+            "_status": status,
+            "_marketplace": "本地",
+            "display_name": {},
+        }
+        try:
+            for _meta_dir in (".drifox-plugin", ".claude-plugin"):
+                mp = path / _meta_dir / "plugin.json"
+                if mp.exists():
+                    m = json.loads(mp.read_text(encoding="utf-8"))
+                    meta["description"] = m.get("description", "")
+                    meta["display_name"] = m.get("display_name") or {}
+                    meta["author"] = (
+                        m.get("author", {}).get("name", "")
+                        if isinstance(m.get("author"), dict)
+                        else m.get("author", "")
+                    )
+                    meta["license"] = m.get("license", "")
+                    meta["categories"] = m.get("categories", []) or []
+                    meta["keywords"] = m.get("keywords", []) or []
+                    meta["homepage"] = m.get("homepage", "")
+                    break
+        except Exception:
+            pass
+        meta["_cached_tags"] = compute_tags(meta)
+        return meta
+
+    def _build_local_extra_plugins_bg(self, status_map: dict, market_names: frozenset, version_map: dict) -> list:
+        extras = []
+        for name, status in status_map.items():
+            if name in market_names:
+                continue
+            meta = self._build_local_meta_bg(name, status, version_map)
+            if meta is not None:
+                extras.append(meta)
+        return extras
+
+    # ── 过滤 / 排序 / 精选分组 ──────────────────────────────
+
+    def _plugin_matches(self, p: dict, query: str, filter_mode: str) -> bool:
+        name = p.get("name", "")
+        display = _display_name(p)
+        if query:
+            if (
+                query not in name.lower()
+                and query not in display.lower()
+                and query not in (p.get("description", "")).lower()
+            ):
+                tags = p.get("_cached_tags", [])
+                if not any(query in str(t).lower() for t in tags):
+                    return False
+        tags = set(p.get("_cached_tags", []) or [])
+        if (self._tags_filtered or self._active_tags) and not (tags & self._active_tags):
+            return False
+        source_filter = getattr(self, "_source_filter", "")
+        if source_filter and p.get("_marketplace", "") != source_filter:
+            return False
+        if self._sources_filtered or self._active_sources:
+            marketplace = p.get("_marketplace", "") or "未知"
+            if marketplace not in self._active_sources:
+                return False
+        installed = name in self._installed_set
+        has_update = self._has_update(p, installed)
+        if filter_mode == "installed" and not installed:
+            return False
+        if filter_mode == "uninstalled" and installed:
+            return False
+        if filter_mode == "updates" and not has_update:
+            return False
+        return True
+
+    def _apply_sort(self, matched: list) -> None:
+        mode = getattr(self, "_sort_mode", "default")
+        if mode == "name_asc":
+            matched.sort(key=lambda p: (p.get("name", "") or "").lower())
+        elif mode == "name_desc":
+            matched.sort(key=lambda p: (p.get("name", "") or "").lower(), reverse=True)
+        elif mode == "downloads":
+            matched.sort(key=lambda p: p.get("downloads", 0) or 0, reverse=True)
+
+    def _rebuild_explore(self) -> None:
+        """精选分组：随机 3 个分类，每组按下载量 Top N；无分类兜底「全部插件」"""
+        self._explore_sections = []
+        view_plugins = list(self._all_plugins or [])
+        if not view_plugins:
+            return
+        by_cat: dict = {}
+        for p in view_plugins:
+            for cat in (p.get("categories") or []) or []:
+                by_cat.setdefault(cat, []).append(p)
+        cats = [c for c in _EXPLORE_CATEGORY_ORDER if c in by_cat]
+        cats += sorted(c for c in by_cat if c not in _EXPLORE_CATEGORY_ORDER)
+        random.shuffle(cats)
+        cats = cats[:3]
+        for cat in cats:
+            group = sorted(by_cat[cat], key=lambda p: p.get("downloads", 0) or 0, reverse=True)
+            total = len(group)
+            group = group[:_EXPLORE_GROUP_SIZE]
+            label = _EXPLORE_CATEGORY_LABELS.get(cat, cat)
+            self._explore_sections.append(
+                {
+                    "title": label,
+                    "count": total,
+                    "tag": cat,
+                    "plugins": [p.get("name", "") for p in group],
+                }
+            )
+        if not self._explore_sections:
+            self._explore_sections.append(
+                {
+                    "title": "全部插件",
+                    "count": len(view_plugins),
+                    "tag": None,
+                    "plugins": [p.get("name", "") for p in view_plugins],
+                }
+            )
+
+    def _refresh_filter_counts(self, view_plugins: list) -> None:
+        fm = self._current_filter
+
+        def _in_tab(p: dict) -> bool:
+            name = p.get("name", "")
+            installed = name in self._installed_set
+            if fm == "installed":
+                return installed
+            if fm == "uninstalled":
+                return not installed
+            if fm == "updates":
+                return installed and self._has_update(p, installed)
+            return True
+
+        tab_plugins = [p for p in view_plugins if _in_tab(p)]
+        sources: dict = {}
+        tags: dict = {}
+        for p in tab_plugins:
+            src = p.get("_marketplace", "") or "未知"
+            sources[src] = sources.get(src, 0) + 1
+            for t in p.get("_cached_tags", []) or []:
+                if t:
+                    tags[t] = tags.get(t, 0) + 1
+        self._source_counts = sources
+        self._source_total = len(tab_plugins)
+        self._tag_counts = tags
+
+    def _update_update_badge(self) -> None:
+        pending = 0
+        for p in self._all_plugins or []:
+            if p.get("name") in self._installed_set and self._has_update(p, True):
+                pending += 1
+        self._update_count = pending
+        try:
+            from . import sync_sidebar_badge_count
+
+            sync_sidebar_badge_count(pending)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[Marketplace] 侧栏计数刷新失败: {e}")
+
+    # ── 社区插件下载量查询（开关默认关闭） ──────────────────
+
+    def _schedule_downloads_fetch(self, plugins: list) -> None:
+        if not _DOWNLOADS_LIVE_QUERY_ENABLED:
+            return
+        missing = [p for p in plugins if not p.get("downloads")]
+        if not missing:
+            return
+        names = [p["name"] for p in missing if p.get("name")]
+        if self._dl_fetch_thread is not None:
+            pending = list(getattr(self, "_dl_fetch_pending", []) or [])
+            self._dl_fetch_pending = list(dict.fromkeys(pending + names))
+            return
+        fetcher = get_downloads_fetcher()
+        self._dl_fetch_pending = list(names)
+
+        def _work():
+            try:
+                result = fetcher.fetch_missing(list(self._dl_fetch_pending))
+            except Exception:
+                result = None
+            self._emitter.downloadsFetched.emit(result)
+
+        self._dl_fetch_thread = threading.Thread(target=_work, daemon=True, name="marketplace-downloads")
+        self._dl_fetch_thread.start()
+        self._dl_worker = self._dl_fetch_thread
+
+    def _sync_download_counts(self, counts: dict) -> None:
+        for plugin in self._all_plugins or []:
+            name = plugin.get("name")
+            if name in counts:
+                if counts[name] is None:
+                    plugin.pop("downloads", None)
+                else:
+                    plugin["downloads"] = counts[name]
+
+    def _on_downloads_fetched(self, result) -> None:
+        self._dl_fetch_thread = None
+        self._dl_worker = None
+        names = list(getattr(self, "_dl_fetch_pending", []) or [])
+        self._dl_fetch_pending = []
+        if not result:
+            if names:
+                self._schedule_downloads_fetch(list(self._all_plugins or []))
+            return
+
+        changed = False
+        plugin_by_name = {}
+        for p in self._all_plugins or []:
+            plugin_by_name[p.get("name", "")] = p
+        for name, count in result.items():
+            p = plugin_by_name.get(name)
+            if p is not None and not p.get("downloads") and count:
+                p["downloads"] = count
+                changed = True
+        if changed:
+            self._sync_download_counts(
+                {name: plugin_by_name[name].get("downloads") for name in result if name in plugin_by_name}
+            )
+            self._render_plugins(self._all_plugins or [])
+
+    # ── 任务队列 ────────────────────────────────────────────
+
+    @staticmethod
+    def _wrapped_task_fn(fn: Callable[[], bool]) -> Callable[[], bool]:
+        """包装任务函数：执行后在后台线程预热插件状态缓存"""
+
+        def _run():
+            ok = fn()
+            try:
+                get_installer().get_installed_map()
+                get_installer().get_status_map()
+            except Exception:
+                pass
+            return ok
+
+        return _run
+
+    def _task_for(self, name: str) -> Optional[dict]:
+        task = self._active_tasks.get(name)
+        if task is not None:
+            return task
+        for t in self._task_queue:
+            if t.get("name") == name:
+                return t
+        return None
+
+    def _is_plugin_task_active(self, name: str) -> bool:
+        if name in self._active_tasks:
+            return True
+        return any(t.get("name") == name for t in self._task_queue)
+
+    def _is_cancellable(self, task: Optional[dict]) -> bool:
+        if not task:
+            return False
+        token = task.get("token")
+        if token is None or not task.get("cancellable"):
+            return False
+        return not token.is_sealed and not token.cancelled
+
+    def _submit_task(
+        self,
+        *,
+        kind: str,
+        name: str,
+        fn: Callable[[], bool],
+        busy_text: str,
+        status_text: str = "",
+        status_color: str = "",
+        meta: Optional[dict] = None,
+        keep_disabled: bool = False,
+        reload_ui: bool = False,
+    ) -> None:
+        task = {
+            "kind": kind,
+            "name": name,
+            "fn": self._wrapped_task_fn(fn),
+            "busy_text": busy_text,
+            "status_text": status_text,
+            "status_color": status_color,
+            "meta": meta,
+            "keep_disabled": keep_disabled,
+            "reload_ui": reload_ui,
+            "token": _cancel.CancelToken() if kind in ("install", "update") else None,
+            "cancellable": False,
+            "progress": None,
+            "progress_text": "",
+        }
+        self._task_queue.append(task)
+        self._try_start_next()
+        self.changed.emit()
+
+    def _try_start_next(self) -> None:
+        while self._task_queue:
+            started = False
+            for i, task in enumerate(self._task_queue):
+                tname = task.get("name", "")
+                if tname in self._active_tasks:
+                    continue
+                if len(self._active_tasks) >= _MAX_CONCURRENT_TASKS:
+                    break
+                self._task_queue.pop(i)
+                self._start_task(task)
+                started = True
+                break
+            if not started:
+                break
+        self._task_active = bool(self._active_tasks)
+        self._active_task = next(iter(self._active_tasks.values()), None)
+
+    def _start_task(self, task: dict) -> None:
+        name = task["name"]
+        self._task_active = True
+        self._active_task = task
+        self._active_tasks[name] = task
+
+        def _work():
+            token = task.get("token")
+            try:
+                if token is not None:
+                    with _cancel.bind(token, lambda frac, txt, t=task: self._emitter.taskProgress.emit(t, frac, txt)):
+                        result = task["fn"]()
+                else:
+                    result = task["fn"]()
+                self._emitter.taskDone.emit(task, bool(result))
+            except _cancel.InstallCancelled:
+                self._emitter.taskFailed.emit(task, f"{_CANCELLED_MARK}已取消")
+            except Exception as e:  # noqa: BLE001
+                self._emitter.taskFailed.emit(task, f"{e}\n{traceback.format_exc()}")
+
+        th = threading.Thread(target=_work, daemon=True, name=f"marketplace-{task['kind']}-{name}")
+        task["thread"] = th
+        self._worker_thread = th
+        th.start()
+
+    def _task_progress_payload(self, task: dict) -> dict:
+        name = task.get("name", "")
+        return {
+            "name": name,
+            "progress": task.get("progress"),
+            "progress_text": task.get("progress_text", ""),
+            "busy_text": task.get("busy_text", ""),
+            "cancellable": self._is_cancellable(task),
+        }
+
+    def _on_task_progress(self, task: dict, fraction, text: str) -> None:
+        if task.get("kind") not in ("install", "update"):
+            return
+        task["progress"] = fraction
+        if text:
+            task["progress_text"] = text
+        self.progress.emit(self._task_progress_payload(task))
+
+    def _mark_cancellable(self, name: str) -> None:
+        task = self._task_for(name)
+        if task is not None and task.get("token") is not None:
+            task["cancellable"] = True
+            self.progress.emit(self._task_progress_payload(task))
+            self.changed.emit()
+
+    def _cancel_task(self, name: str) -> bool:
+        for i, task in enumerate(list(self._task_queue)):
+            if task.get("name") == name:
+                self._task_queue.pop(i)
+                token = task.get("token")
+                if token is not None:
+                    token.cancel()
+                self.changed.emit()
+                self.toast.emit({"text": f"{name} 已取消", "tone": "warn"})
+                return True
+        task = self._active_tasks.get(name)
+        if task is None:
+            return False
+        token = task.get("token")
+        if token is None:
+            return False
+        if token.is_sealed:
+            self.toast.emit({"text": f"{name} 正在落位或安装依赖，无法取消", "tone": "warn"})
+            return False
+        if not token.cancel():
+            # 与 seal 竞态：取消没置位成功，不能切「取消中…」
+            if token.is_sealed:
+                self.toast.emit({"text": f"{name} 正在落位或安装依赖，无法取消", "tone": "warn"})
+                return False
+            return True
+        task["cancellable"] = False
+        task["busy_text"] = "取消中…"
+        task["progress_text"] = ""
+        self.progress.emit(self._task_progress_payload(task))
+        self.changed.emit()
+        return True
+
+    def _on_task_done(self, task: dict, success: bool) -> None:
+        kind, name = task["kind"], task["name"]
+        if self._active_tasks.get(name) is task:
+            self._active_tasks.pop(name, None)
+            self._active_task = next(iter(self._active_tasks.values()), None)
+            self._task_active = bool(self._active_tasks)
+        self._record_task_result(task, success)
+        if kind == "install":
+            self._on_install_done(name, success)
+        elif kind == "update":
+            self._on_update_done(task, success)
+        else:
+            self._on_manage_done(task, success)
+        self._try_start_next()
+        self.changed.emit()
+
+    def _on_task_error(self, task: dict, err: str) -> None:
+        kind, name = task["kind"], task["name"]
+        if err.startswith(_CANCELLED_MARK):
+            if self._active_tasks.get(name) is task:
+                self._active_tasks.pop(name, None)
+                self._active_task = next(iter(self._active_tasks.values()), None)
+                self._task_active = bool(self._active_tasks)
+            if kind == "update":
+                was_disabled = task.get("keep_disabled", False)
+                if not was_disabled:
+                    self._reload_plugin_ui_on_gui(name)
+            self.toast.emit({"text": f"{name} 已取消", "tone": "warn"})
+            self._try_start_next()
+            self.changed.emit()
+            return
+        if self._active_tasks.get(name) is task:
+            self._active_tasks.pop(name, None)
+            self._active_task = next(iter(self._active_tasks.values()), None)
+            self._task_active = bool(self._active_tasks)
+        self._record_task_result(task, False, err)
+        if kind == "install":
+            self._on_install_error(name, err)
+        elif kind == "update":
+            self._on_update_error(name, err)
+        else:
+            action = {"enable": "启用", "disable": "禁用", "uninstall": "卸载"}[kind]
+            self._on_manage_error(name, action, err)
+        self._try_start_next()
+        self.changed.emit()
+
+    def _record_task_result(self, task: dict, success: bool, err: str = "") -> None:
+        kind = task.get("kind")
+        if kind not in ("install", "update"):
+            return
+        name = task.get("name", "")
+        if not name:
+            return
+        error = ""
+        if not success:
+            error = (err or get_installer().last_error or "操作失败")[:500]
+        try:
+            get_records().add(kind, name, success, error=error, meta=task.get("meta"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Marketplace] 记录下载/更新结果失败: {e}")
+        self.changed.emit()
+
+    # ── 安装 / 更新 / 启停 / 卸载 ──────────────────────────
+
+    def _find_plugin(self, name: str) -> Optional[dict]:
+        for src in (self._all_plugins, self._plugin_data):
+            for p in src or []:
+                if p.get("name") == name:
+                    return p
+        for p in self._build_local_extra_plugins():
+            if p.get("name") == name:
+                return p
+        return None
+
+    def install(self, name: str) -> dict:
+        meta = self._find_plugin(name)
+        if meta is None:
+            return {"ok": False, "message": "插件不存在"}
+        self._async_install(meta)
+        return {"ok": True}
+
+    def _async_install(self, plugin_meta: dict) -> None:
+        name = plugin_meta.get("name", "")
+        self._submit_task(
+            kind="install",
+            name=name,
+            fn=lambda m=plugin_meta: get_installer().install_with_dependencies(m),
+            busy_text="安装中…",
+            status_text="安装中…",
+            status_color=_text_color(secondary=True),
+            meta=plugin_meta,
+        )
+        self._mark_cancellable(name)
+
+    def _on_install_done(self, name: str, success: bool) -> None:
+        if success:
+            self._refresh_row_states()
+            self.toast.emit({"text": f"{name} 安装成功", "tone": "ok"})
+        else:
+            self._refresh_row_states()
+            if self._is_git_missing(get_installer().last_error):
+                self.toast.emit({"text": f"{name} 安装失败：未检测到 git，已为你引导安装", "tone": "danger"})
+                self._guide_install_git(name)
+            else:
+                self.toast.emit({"text": f"{name} 安装失败：请检查网络或插件源", "tone": "danger"})
+
+    def _is_git_missing(self, err: str) -> bool:
+        return "未检测到 git" in (err or "")
+
+    _GIT_INSTALL_HINTS = {
+        "win32": (
+            "winget install --id Git.Git -e --source winget（Windows 11/10 现代版自带 winget；"
+            "若无 winget，去 https://git-scm.com/download/win 下载安装包）"
+        ),
+        "darwin": (
+            "brew install git（已装 Homebrew 时首选）；未装 Homebrew 则执行 "
+            "xcode-select --install 装 Xcode 命令行工具（自带 git）"
+        ),
+        "linux": (
+            "按发行版选一条：Debian/Ubuntu → sudo apt install -y git；"
+            "Fedora/RHEL → sudo dnf install -y git；Arch → sudo pacman -S git"
+        ),
+    }
+
+    def _build_git_install_prompt(self, plugin_name: str) -> str:
+        system = sys.platform
+        if system.startswith("linux"):
+            system = "linux"
+        hint = self._GIT_INSTALL_HINTS.get(system, "请到 https://git-scm.com/downloads 下载对应系统的安装包")
+        os_label = {"win32": "Windows", "darwin": "macOS", "linux": "Linux"}.get(system, system)
+        return (
+            f"我装插件「{plugin_name}」失败，原因是本机没有 git（不在 PATH）。\n"
+            f"当前系统：{os_label}。\n"
+            f"请帮我用这条命令安装 git：{hint}\n"
+            f"装完后执行 `git --version` 确认可用，再告诉我，我会重新尝试安装插件。\n"
+            f"注意：装完 git 可能需要重启 DriFox 才能被 PATH 识别。"
+        )
+
+    def _guide_install_git(self, plugin_name: str = "") -> None:
+        try:
+            if ui_registry is not None:
+                ui_registry.hide_floating_card_globally("plugin-marketplace")
+            from app.plugins.sdk import caps_for
+
+            writer = caps_for("input.write")
+            if writer is None:
+                logger.warning("[Marketplace] 无 input.write 能力，git 缺失引导跳过")
+                return
+            writer(self._build_git_install_prompt(plugin_name))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Marketplace] git 缺失引导失败（忽略）: {e}")
+
+    def _on_install_error(self, name: str, err: str) -> None:
+        self._refresh_row_states()
+        msg = err
+        m = re.search(r"Command\s*'\[.*?\]'\s*returned.*", err)
+        if m:
+            msg = m.group(0)[:120]
+        elif len(err) > 120:
+            msg = err[:120] + "..."
+        self.toast.emit({"text": f"{name} 安装失败：{msg}", "tone": "danger"})
+
+    def update(self, name: str) -> dict:
+        meta = self._find_plugin(name)
+        if meta is None:
+            return {"ok": False, "message": "插件不存在"}
+        self._async_update(meta)
+        return {"ok": True}
+
+    def _async_update(self, plugin_meta: dict) -> None:
+        name = plugin_meta.get("name", "")
+        was_disabled = (self._status_map or {}).get(name) in ("disabled", "builtin_disabled")
+        if not was_disabled:
+            self._unload_plugin_ui_on_gui(name)
+        self._submit_task(
+            kind="update",
+            name=name,
+            fn=lambda m=plugin_meta: get_installer().update(m),
+            busy_text="下载中…",
+            status_text="更新中…",
+            status_color="#FFA726",
+            meta=plugin_meta,
+            keep_disabled=was_disabled,
+        )
+        self._mark_cancellable(name)
+
+    def _on_update_done(self, task: dict, success: bool) -> None:
+        name = task["name"]
+        keep_disabled = task.get("keep_disabled", False)
+        if success:
+            if not keep_disabled:
+                self._reload_plugin_ui_on_gui(name)
+            self._refresh_row_states()
+            self.toast.emit({"text": f"{name} 更新成功", "tone": "ok"})
+        else:
+            if not keep_disabled:
+                self._reload_plugin_ui_on_gui(name)
+            self._refresh_row_states()
+            self.toast.emit({"text": f"{name} 更新失败：已保留旧版，可稍后重试", "tone": "danger"})
+
+    def _on_update_error(self, name: str, err: str) -> None:
+        self._refresh_row_states()
+        msg = err
+        m = re.search(r"Command\s*'\[.*?\]'\s*returned.*", err)
+        if m:
+            msg = m.group(0)[:120]
+        elif len(err) > 120:
+            msg = err[:120] + "..."
+        self.toast.emit({"text": f"{name} 更新失败：{msg}", "tone": "danger"})
+
+    def enable(self, name: str) -> dict:
+        meta = self._find_plugin(name)
+        if meta is None:
+            return {"ok": False, "message": "插件不存在"}
+        self._async_enable(meta)
+        return {"ok": True}
+
+    def disable(self, name: str) -> dict:
+        meta = self._find_plugin(name)
+        if meta is None:
+            return {"ok": False, "message": "插件不存在"}
+        self._async_disable(meta)
+        return {"ok": True}
+
+    def uninstall(self, name: str) -> dict:
+        meta = self._find_plugin(name)
+        if meta is None:
+            return {"ok": False, "message": "插件不存在"}
+        self._async_uninstall(meta)
+        return {"ok": True}
+
+    def _reload_plugin_ui_on_gui(self, name: str) -> None:
+        try:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            pm.rescan_plugin(name)
+            plugin = pm.get_plugin(name)
+            if plugin is not None and plugin.has_component("ui") and ui_registry is not None:
+                ui_registry.load_plugin(name, plugin.path)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[Marketplace] 更新后重载插件 UI({name}) 失败（忽略）: {e}")
+
+    def _reload_plugin_components_on_gui(self, name: str, enabled: bool) -> None:
+        try:
+            from app.plugins.sdk import caps_for
+
+            reload_components = caps_for("plugin.reload_components")
+            if reload_components is None:
+                logger.warning(
+                    f"[Marketplace] plugin.reload_components 能力不可用，跳过全组件补载 ({name}, enabled={enabled})"
+                )
+                return
+            reload_components(name, enabled)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Marketplace] 全组件补载失败 ({name}, enabled={enabled}): {e}")
+
+    def _unload_plugin_ui_on_gui(self, name: str) -> None:
+        try:
+            if ui_registry is not None:
+                ui_registry.unload_plugin(name)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[Marketplace] unload_plugin UI({name}) 失败（忽略）: {e}")
+
+    def _async_enable(self, plugin_meta: dict) -> None:
+        name = plugin_meta.get("name", "")
+        was_builtin = (self._status_map or {}).get(name) == "builtin_disabled"
+        self._submit_task(
+            kind="enable",
+            name=name,
+            fn=lambda n=name: get_installer().enable(n),
+            busy_text="启用中…",
+            status_text="启用中…",
+            status_color="#4CAF50",
+            reload_ui=was_builtin,
+        )
+
+    def _async_disable(self, plugin_meta: dict) -> None:
+        name = plugin_meta.get("name", "")
+        self._unload_plugin_ui_on_gui(name)
+        was_builtin = (self._status_map or {}).get(name) == "builtin_enabled"
+        self._submit_task(
+            kind="disable",
+            name=name,
+            fn=lambda n=name: get_installer().disable(n),
+            busy_text="禁用中…",
+            status_text="禁用中…",
+            status_color="#FF9800",
+            reload_ui=was_builtin,
+        )
+
+    def _async_uninstall(self, plugin_meta: dict) -> None:
+        name = plugin_meta.get("name", "")
+        self._unload_plugin_ui_on_gui(name)
+        self._submit_task(
+            kind="uninstall",
+            name=name,
+            fn=lambda n=name: get_installer().uninstall(n),
+            busy_text="卸载中…",
+            status_text="卸载中…",
+            status_color="#F44336",
+        )
+
+    def _on_manage_done(self, task: dict, success: bool) -> None:
+        name = task["name"]
+        kind = task["kind"]
+        action = {"enable": "启用", "disable": "禁用", "uninstall": "卸载"}[kind]
+        if success:
+            if kind in ("enable", "disable") and task.get("reload_ui"):
+                self._reload_plugin_components_on_gui(name, enabled=(kind == "enable"))
+            if kind in ("enable", "disable") and ui_registry is not None:
+                try:
+                    ui_registry.refresh_sidebar_launcher()
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(f"[Marketplace] 刷新侧栏启动器失败（忽略）: {e}")
+            self._refresh_row_states()
+            self.toast.emit({"text": f"{name} {action}成功", "tone": "ok"})
+        else:
+            self._refresh_row_states()
+            self.toast.emit({"text": f"{name} {action}失败", "tone": "danger"})
+
+    def _on_manage_error(self, name: str, action: str, err: str) -> None:
+        self._refresh_row_states()
+        self.toast.emit({"text": f"{name} {action}失败：{str(err)[:120]}", "tone": "danger"})
+
+    def update_all(self) -> dict:
+        queued = 0
+        for p in list(self._all_plugins or []):
+            name = p.get("name", "")
+            if name in self._installed_set and self._has_update(p, True):
+                self._async_update(p)
+                queued += 1
+        if queued:
+            return {"ok": True, "message": f"已加入更新队列：{queued} 个插件"}
+        return {"ok": False, "message": "没有待更新的插件"}
+
+    def cancel(self, name: str) -> dict:
+        ok = self._cancel_task(name)
+        return {"ok": ok}
+
+    # ── 行状态刷新 ──────────────────────────────────────────
+
+    def _refresh_row_states(self) -> None:
+        if self._rs_running:
+            self._rs_pending = True
+            return
+        self._rs_running = True
+        all_plugins = list(self._all_plugins)
+        market_names = frozenset(p.get("name", "") for p in all_plugins)
+
+        def _work():
+            try:
+                inst = get_installer()
+                inst_map = inst.get_installed_map()
+                status_map = inst.get_status_map()
+                extras = self._build_local_extra_plugins_bg(status_map, market_names, inst_map)
+                self._emitter.statesScanned.emit((inst_map, status_map, extras))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[Marketplace] 行状态扫描失败: {e}")
+                self._emitter.statesScanned.emit(None)
+
+        self._rs_fetch_thread = threading.Thread(target=_work, daemon=True, name="marketplace-states")
+        self._rs_worker = None
+        self._rs_fetch_thread.start()
+
+    def _on_row_states_scanned(self, result) -> None:
+        self._rs_running = False
+        if self._rs_pending:
+            self._rs_pending = False
+            self._refresh_row_states()
+            return
+        if result is None:
+            return
+        inst_map, status_map, extras = result
+        self._installed_set = set(inst_map)
+        self._version_map = inst_map
+        self._status_map = status_map
+        self._local_path_cache.clear()
+        market_names = frozenset(p.get("name", "") for p in self._all_plugins)
+        self._local_extras_key = (status_map, market_names)
+        self._local_extras_cache = extras
+        self._recompute_view()
+        self.changed.emit()
+
+    # ── 代理 ────────────────────────────────────────────────
+
+    def proxy_payload(self) -> dict:
+        proxy = get_proxy_config()
+        return {
+            "enabled": bool(proxy.enabled),
+            "mode": proxy.mode,
+            "address": proxy.address,
+            "system_proxy": detect_system_proxy() or "",
+            "modes": [{"value": v, "label": label} for v, label in _PROXY_MODES],
+            "texts": dict(_PROXY_TEXTS),
+            "placeholders": dict(_PROXY_PLACEHOLDERS),
+        }
+
+    def proxy_toggle(self, checked: bool, mode: str, address: str) -> dict:
+        if mode == "system" and checked and not detect_system_proxy():
+            return {"ok": False, "message": "未检测到系统代理，请先在代理工具中开启「系统代理」"}
+        ok, msg = get_proxy_config().validate(mode, address)
+        if not ok:
+            return {"ok": False, "message": f"请先填写有效地址: {msg}"}
+        if get_proxy_config().save(checked, mode, address):
+            stamp = time.strftime("%H:%M:%S")
+            self.changed.emit()
+            return {"ok": True, "message": f"已启用 {stamp}" if checked else f"已停用 {stamp}"}
+        return {"ok": False, "message": "保存失败"}
+
+    def proxy_mode(self, mode: str) -> dict:
+        """切换模式：system 返回实时探测地址；其它保留用户已填文本"""
+        if mode == "system":
+            detected = detect_system_proxy() or ""
+            msg = "" if detected else "未检测到系统代理，请在代理工具中开启「系统代理」"
+            return {"ok": True, "address": detected, "readonly": True, "message": msg}
+        return {"ok": True, "address": None, "readonly": False, "message": ""}
+
+    def proxy_test(self, mode: str, address: str) -> dict:
+        proxy = get_proxy_config()
+
+        def _work():
+            try:
+                result = proxy.test_connection(mode, address)
+            except Exception as e:  # noqa: BLE001
+                result = (False, str(e))
+            self._emitter.proxyTested.emit(result)
+
+        threading.Thread(target=_work, daemon=True, name="marketplace-proxy-test").start()
+        return {"ok": True}
+
+    def _on_proxy_test_done(self, result) -> None:
+        if isinstance(result, tuple) and len(result) == 2:
+            ok, msg = result
+        else:
+            ok, msg = False, str(result)
+        self.proxy_status.emit({"ok": bool(ok), "message": str(msg)})
+
+    def proxy_save(self, enabled: bool, mode: str, address: str) -> dict:
+        if mode == "system":
+            address = detect_system_proxy() or ""
+            if not address:
+                return {"ok": False, "message": "未检测到系统代理，请先在代理工具中开启「系统代理」"}
+        ok, msg = get_proxy_config().validate(mode, address)
+        if not ok:
+            return {"ok": False, "message": msg}
+        if get_proxy_config().save(enabled, mode, address):
+            self.changed.emit()
+            return {"ok": True, "message": f"已保存 {time.strftime('%H:%M:%S')}"}
+        return {"ok": False, "message": "保存失败"}
+
+    # ── 下载 / 更新记录 ────────────────────────────────────
+
+    def _records_payload(self) -> list:
+        out = []
+        now = time.time()
+        for rec in get_records().get(limit=50):
+            meta = rec.get("meta") or {}
+            ts = rec.get("time", 0) or 0
+            out.append(
+                {
+                    "action": rec.get("action", ""),
+                    "name": rec.get("name", ""),
+                    "display": _display_name(meta) or rec.get("name", ""),
+                    "success": bool(rec.get("success")),
+                    "error": rec.get("error", ""),
+                    "time": ts,
+                    "time_text": time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "—",
+                    "retryable": bool(rec.get("meta")),
+                    "active": self._is_plugin_task_active(rec.get("name", "")),
+                }
+            )
+        return out
+
+    def retry_record(self, index: int) -> dict:
+        records = get_records().get(limit=50)
+        try:
+            rec = records[int(index)]
+        except (IndexError, ValueError, TypeError):
+            return {"ok": False, "message": "记录不存在"}
+        meta = rec.get("meta")
+        if not meta:
+            return {"ok": False, "message": "缺少插件元数据，无法重试"}
+        action_text = "安装" if rec.get("action") == "install" else "更新"
+        name = _display_name(meta) or rec.get("name", "")
+        if rec.get("action") == "install":
+            self._async_install(meta)
+        else:
+            self._async_update(meta)
+        return {"ok": True, "message": f"已重新提交{action_text}：{name}"}
+
+    def clear_records(self) -> dict:
+        try:
+            get_records().clear()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Marketplace] 清空记录失败: {e}")
+        self.changed.emit()
+        return {"ok": True, "message": "已清空记录"}
+
+    # ── 市场源 ──────────────────────────────────────────────
+
+    @staticmethod
+    def source_text(src_def: dict) -> str:
+        src = src_def.get("source", {}) or {}
+        return str(src.get("repo") or src.get("url") or "unknown")
+
+    @staticmethod
+    def source_link(src_def: dict) -> str:
+        src = src_def.get("source", {}) or {}
+        src_type = src.get("source") or src.get("type") or "url"
+        if src_type == "github":
+            return f"https://github.com/{src.get('repo', '')}"
+        if src_type == "url":
+            u = str(src.get("url", ""))
+            if "raw.githubusercontent.com" in u:
+                parts = u.replace("https://raw.githubusercontent.com/", "").split("/")
+                if len(parts) >= 3:
+                    return f"https://github.com/{parts[0]}/{parts[1]}"
+            return u.replace(".git", "")
+        return ""
+
+    def _source_status(self, name: str) -> Optional[dict]:
+        status = get_marketplace_manager().get_source_status(name)
+        if status is None:
+            return None
+        ts = status.get("time", 0) or 0
+        return {
+            "ok": bool(status.get("ok")),
+            "from_cache": bool(status.get("from_cache")),
+            "plugins": int(status.get("plugins", 0) or 0),
+            "time": ts,
+            "time_text": time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "—",
+            "error": str(status.get("error") or ""),
+        }
+
+    def _sources_payload(self) -> list:
+        mgr = get_marketplace_manager()
+        out = []
+        for src in mgr.get_sources():
+            name = src.get("name", "")
+            out.append(
+                {
+                    "name": name,
+                    "builtin": bool(src.get("builtin")),
+                    "source_text": self.source_text(src),
+                    "link": self.source_link(src),
+                    "status": self._source_status(name),
+                    "checking": name in self._checking_sources,
+                }
+            )
+        return out
+
+    def check_source(self, name: str) -> dict:
+        mgr = get_marketplace_manager()
+        src_def = next((s for s in mgr.get_sources() if s.get("name") == name), None)
+        if src_def is None:
+            return {"ok": False, "message": "市场源不存在"}
+        self._checking_sources.add(name)
+        self.changed.emit()
+
+        def _work():
+            try:
+                res = mgr.fetch_marketplace(src_def, force=True)
+                self._emitter.sourceChecked.emit(name, res, "")
+            except Exception as e:  # noqa: BLE001
+                self._emitter.sourceChecked.emit(name, None, str(e))
+
+        self._check_thread = threading.Thread(target=_work, daemon=True, name=f"marketplace-check-{name}")
+        self._check_thread.start()
+        return {"ok": True}
+
+    def _on_source_checked(self, name: str, result, err: str) -> None:
+        self._checking_sources.discard(name)
+        if not err and isinstance(result, dict) and not result.get("_error"):
+            self._merge_market_data(result)
+        self.changed.emit()
+
+    def add_source(self, text: str) -> dict:
+        text = (text or "").strip()
+        if not text:
+            return {"ok": False, "message": "请输入市场源地址"}
+        if text.startswith(("http://", "https://")):
+            m = re.match(r"https?://github\.com/([^/]+/[^/]+?)(?:\.git)?/?$", text)
+            if m:
+                source = {"source": "github", "repo": m.group(1)}
+            elif "raw.githubusercontent.com" in text:
+                source = {"source": "url", "url": text}
+            elif text.endswith(".json"):
+                source = {"source": "url", "url": text}
+            else:
+                source = {"source": "url", "url": text.rstrip("/") + "/.claude-plugin/marketplace.json"}
+        elif "/" in text and " " not in text:
+            parts = text.split("/")
+            if len(parts) == 2:
+                source = {"source": "github", "repo": text}
+            else:
+                source = {"source": "url", "url": text}
+        else:
+            source = {"source": "url", "url": text}
+
+        market_name = text.rstrip("/").split("/")[-1].replace(".git", "").replace(".json", "")
+        if not market_name:
+            market_name = text
+
+        mgr = get_marketplace_manager()
+        existing = {s["name"] for s in mgr.get_sources()}
+        if market_name in existing:
+            return {"ok": False, "message": f"{market_name} 已存在"}
+        mgr.add_source(market_name, source, auto_update=False)
+        self.changed.emit()
+        self._async_refresh(force=False)
+        return {"ok": True, "message": f"已添加 {market_name}"}
+
+    def remove_source(self, name: str) -> dict:
+        mgr = get_marketplace_manager()
+        if not mgr.remove_source(name):
+            return {"ok": False, "message": "移除失败"}
+        self._plugin_data = [p for p in self._plugin_data if p.get("_marketplace") != name]
+        if self._all_plugins:
+            self._all_plugins = [p for p in self._all_plugins if p.get("_marketplace") != name]
+        self._render_plugins(self._plugin_data)
+        self._async_refresh(force=False)
+        return {"ok": True, "message": f"已移除 {name}"}
+
+    # ── 诊断导出 ────────────────────────────────────────────
+
+    def export_diagnostics(self) -> dict:
+        if self._diagnostics_busy:
+            return {"ok": False, "message": "诊断采集中…"}
+        self._diagnostics_busy = True
+        self.changed.emit()
+
+        def _work():
+            try:
+                text, err = collect_diagnostics(), ""
+            except Exception as e:  # noqa: BLE001
+                text, err = "", str(e)
+            self._emitter.diagReady.emit(text, err)
+
+        threading.Thread(target=_work, daemon=True, name="marketplace-diagnostics").start()
+        return {"ok": True}
+
+    def _on_diagnostics_ready(self, text: str, error: str) -> None:
+        self._diagnostics_busy = False
+        self.changed.emit()
+        if error or not text:
+            self.toast.emit({"text": f"诊断生成失败：{error or '未采集到内容'}", "tone": "danger"})
+            return
+        try:
+            from PyQt5.QtWidgets import QApplication
+
+            QApplication.clipboard().setText(text)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Marketplace] 复制诊断失败: {e}")
+            self.toast.emit({"text": f"诊断已生成但复制失败：{str(e)[:120]}", "tone": "danger"})
+            return
+        self.toast.emit({"text": "诊断已复制，粘贴给 AI 即可排查", "tone": "ok"})
+
+    # ── 详情 / 依赖 ────────────────────────────────────────
+
+    def _local_path(self, name: str) -> Optional[Path]:
+        if name in self._local_path_cache:
+            return self._local_path_cache[name]
+        try:
+            path = find_local_plugin_path(name)
+        except Exception:
+            path = None
+        self._local_path_cache[name] = path
+        return path
+
+    def detail(self, name: str) -> dict:
+        meta = self._find_plugin(name)
+        if meta is None:
+            return {"ok": False, "contents": [], "deps_missing": 0, "local_path": ""}
+        path = self._local_path(name)
+        installed = name in self._installed_set
+        contents: list = []
+        if installed and path is not None:
+            raw = collect_plugin_contents(path)
+            order = (
+                ("skills", "技能"),
+                ("mcp", "MCP"),
+                ("commands", "命令"),
+                ("agents", "Agents"),
+                ("hooks", "Hooks"),
+                ("themes", "主题"),
+                ("tools", "工具"),
+                ("ui", "UI"),
+            )
+            for key, label in order:
+                vals = raw.get(key) or []
+                if vals:
+                    contents.append({"label": label, "value": "，".join(str(v) for v in vals)})
+
+        deps_missing = 0
+        plat_ok, _reason = self._compat_gate(meta)
+        if installed and path is not None and plat_ok:
+            try:
+                inst = get_installer()
+                manifest = inst._read_manifest_at(path)
+                if manifest:
+                    from app.plugins.deps_loader import missing_pip_deps
+
+                    deps_missing = len(missing_pip_deps(path, manifest) or [])
+            except Exception:
+                deps_missing = 0
+        return {
+            "ok": True,
+            "contents": contents,
+            "deps_missing": deps_missing,
+            "local_path": str(path) if path else "",
+        }
+
+    def install_deps(self, name: str) -> dict:
+        path = self._local_path(name)
+        if path is None:
+            return {"ok": False, "message": "找不到插件目录"}
+        try:
+            manifest = get_installer()._read_manifest_at(path)
+        except Exception:
+            manifest = None
+        if not manifest:
+            return {"ok": False, "message": "未找到插件清单"}
+
+        def _work():
+            try:
+                from .deps_installer import DepsInstaller
+
+                res = DepsInstaller().install(path, manifest)
+                payload = {
+                    "success": bool(getattr(res, "success", False)),
+                    "missing": list(getattr(res, "missing", []) or []),
+                    "log": list(getattr(res, "log", []) or []),
+                }
+            except Exception as e:  # noqa: BLE001
+                payload = {"success": False, "missing": [], "log": [str(e)]}
+            self._emitter.depsDone.emit(name, payload)
+
+        threading.Thread(target=_work, daemon=True, name=f"marketplace-deps-{name}").start()
+        return {"ok": True}
+
+    def _on_deps_done(self, name: str, res: dict) -> None:
+        if res.get("success"):
+            self.toast.emit({"text": f"{name} 依赖已就绪", "tone": "ok"})
+        else:
+            n = len(res.get("missing") or [])
+            tail = "；".join((res.get("log") or [])[-3:]) or "安装失败"
+            text = f"{name} 依赖安装失败" + (f"（缺 {n} 项）" if n else "")
+            self.toast.emit({"text": f"{text}：{tail}", "tone": "danger"})
+        self.detail_changed.emit({"name": name})
+
+    # ── 打开外部 ────────────────────────────────────────────
+
+    def open_url(self, url: str) -> dict:
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            return {"ok": False}
+        try:
+            webbrowser.open(url)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Marketplace] 打开链接失败: {e}")
+            return {"ok": False}
+        return {"ok": True}
+
+    def open_plugin_dir(self, name: str) -> dict:
+        path = self._local_path(name)
+        if path is None:
+            return {"ok": False, "message": "找不到插件目录"}
+        try:
+            target = Path(path)
+            if not target.is_absolute():
+                target = (Path.cwd() / target).resolve()
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(str(target))])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Marketplace] 打开插件目录失败: {e}")
+            return {"ok": False}
+        return {"ok": True}
+
+    # ── 快照 ────────────────────────────────────────────────
+
+    def _compat_gate(self, meta: dict) -> tuple[bool, str]:
+        plat_ok_platform, platform_reason = check_platform(meta)
+        ver_ok, ver_reason = check_host_compat(meta)
+        plat_ok = plat_ok_platform
+        reason = platform_reason
+        if not ver_ok:
+            plat_ok = False
+            reason = ver_reason
+        return plat_ok, reason
+
+    def _icon_for(self, p: dict, name: str) -> str:
+        dark = _is_dark()
+        local_path = self._local_path(name)
+        key = (name, str(local_path) if local_path else "", dark)
+        if key in self._icon_cache:
+            return self._icon_cache[key]
+        data = ""
+        try:
+            if local_path is not None:
+                inst = get_installer()
+                manifest = getattr(inst, "_manifest_cache", {}).get(name)
+                if manifest is None:
+                    manifest = self._read_manifest_quick(local_path)
+                icon_path = _resolve_local_icon(local_path, manifest, dark)
+                data = _icon_data_uri(icon_path)
+            if not data:
+                cached = _resolve_cached_remote_icon(name, p, dark)
+                data = _icon_data_uri(cached)
+        except Exception:
+            data = ""
+        self._icon_cache[key] = data
+        return data
+
+    @staticmethod
+    def _read_manifest_quick(plugin_dir: Path) -> Optional[dict]:
+        try:
+            for meta_dir in (".drifox-plugin", ".claude-plugin"):
+                mp = plugin_dir / meta_dir / "plugin.json"
+                if mp.exists():
+                    return json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return None
+
+    def _plugin_payload(self, p: dict) -> dict:
+        name = p.get("name", "") or ""
+        installed, has_update, local_ver, status = self._row_state(p)
+        plat_ok_platform, platform_reason = check_platform(p)
+        ver_ok, ver_reason = check_host_compat(p)
+        plat_ok = plat_ok_platform
+        plat_reason = platform_reason
+        if not ver_ok:
+            plat_ok = False
+            plat_reason = ver_reason
+
+        author_name, author_url = _authored_by(p)
+        tags = p.get("_cached_tags")
+        if tags is None:
+            tags = compute_tags(p)
+        downloads = p.get("downloads")
+        downloads = downloads if isinstance(downloads, int) and downloads >= 0 else None
+        task = self._task_for(name)
+        busy = task is not None
+        busy_text = (task.get("progress_text") or task.get("busy_text") or "") if task else ""
+        cancellable = self._is_cancellable(task) if task else False
+        progress = task.get("progress") if task else None
+        try:
+            initial = extract_initials(_display_name(p) or name)
+            color = name_color(name) if name else "rgba(128,128,128,0.5)"
+        except Exception:
+            initial, color = (name[:1] or "?"), "rgba(128,128,128,0.5)"
+        return {
+            "name": name,
+            "display": _display_name(p),
+            "description": p.get("description", "") or "",
+            "version": str(p.get("version", "") or ""),
+            "author": author_name,
+            "author_url": author_url,
+            "license": str(p.get("license", "") or ""),
+            "categories": list(p.get("categories", []) or []),
+            "tags": [str(t) for t in (tags or [])],
+            "downloads": downloads,
+            "marketplace": p.get("_marketplace", "") or "",
+            "homepage": compute_homepage(p),
+            "platforms": list(p.get("platforms", []) or []) if isinstance(p.get("platforms"), list) else [],
+            "min_host_version": str(p.get("min_host_version", "") or ""),
+            "host_version": host_version_string(),
+            "platform_ok": bool(plat_ok_platform),
+            "platform_reason": str(platform_reason or ""),
+            "version_ok": bool(ver_ok),
+            "version_reason": str(ver_reason or ""),
+            "plat_ok": bool(plat_ok),
+            "plat_reason": str(plat_reason or ""),
+            "installed": bool(installed),
+            "has_update": bool(has_update),
+            "local_version": str(local_ver or ""),
+            "status": str(status or ""),
+            "busy": bool(busy),
+            "busy_text": busy_text,
+            "cancellable": bool(cancellable),
+            "progress": progress,
+            "local_only": bool(p.get("_local_only")),
+            "icon": self._icon_for(p, name),
+            "initial": initial,
+            "color": color,
+        }
+
+    def snapshot(self) -> dict:
+        """构建给前端的完整状态快照
+
+        列表 payload 按页下发（`_PAGE_SIZE`），避免几百个插件一次性做图标
+        解析 + JSON 传输 + 前端全量建 DOM；`matched` 仍保留全量名字。
+        """
+        self._recompute_view()
+        view_plugins = self._view_plugins()
+        matched = self._matched
+        featured = self._current_filter == "featured"
+        matched_names = [p.get("name", "") for p in matched]
+        if featured:
+            # 精选页只渲染 explore 分组点名的卡片，不能被分页窗口截断
+            by_name = {p.get("name", ""): p for p in view_plugins}
+            wanted = []
+            seen = set()
+            for sec in self._explore_sections:
+                for n in sec.get("plugins", []) or []:
+                    if n in by_name and n not in seen:
+                        seen.add(n)
+                        wanted.append(n)
+            payloads = [self._plugin_payload(by_name[n]) for n in wanted]
+            has_more = False
+        else:
+            page = matched[:max(_PAGE_SIZE, self._page_limit)]
+            payloads = [self._plugin_payload(p) for p in page]
+            has_more = len(matched) > len(payloads)
+        installed_count = sum(1 for p in view_plugins if p.get("name", "") in self._installed_set)
+        updates = [
+            p.get("name", "")
+            for p in view_plugins
+            if p.get("name", "") in self._installed_set and self._has_update(p, True)
+        ]
+        return {
+            "tab": self._tab,
+            "filter": self._current_filter,
+            "query": self._query,
+            "sort": self._sort_mode,
+            "active_tags": sorted(self._active_tags),
+            "tags_filtered": self._tags_filtered,
+            "source_filter": self._source_filter,
+            "active_sources": sorted(self._active_sources),
+            "sources_filtered": self._sources_filtered,
+            "loading": self._loading,
+            "has_market_data": bool(self._all_plugins),
+            "plugins": payloads,
+            "matched": matched_names,
+            "matched_total": len(matched_names),
+            "has_more": has_more,
+            "explore": list(self._explore_sections),
+            "counts": {
+                "all": len(view_plugins),
+                "installed": installed_count,
+                "uninstalled": len(view_plugins) - installed_count,
+                "updates": len(updates),
+            },
+            "updates": updates,
+            "update_count": len(updates),
+            "tag_counts": dict(self._tag_counts),
+            "source_counts": dict(self._source_counts),
+            "source_total": self._source_total,
+            "sources": self._sources_payload(),
+            "records": self._records_payload(),
+            "proxy": self.proxy_payload(),
+            "diagnostics_busy": self._diagnostics_busy,
+        }
+
+    # ── 清理兼容（无 QThread，线程均为 daemon） ────────────
+
+    def _cleanup_worker(self) -> None:
+        for task in list(self._active_tasks.values()):
+            token = task.get("token")
+            if token is not None:
+                try:
+                    token.cancel()
+                except Exception:
+                    pass
+        self._active_tasks.clear()
+        self._task_active = False
+        self._active_task = None
+
+    def _cleanup_fetch_worker(self) -> None:
+        self._worker_gen += 1
+        self._fetch_worker = None
+
+    def _cleanup_check_worker(self) -> None:
+        self._check_thread = None
+
+    def _cleanup_dl_fetch_worker(self) -> None:
+        self._dl_fetch_thread = None
+        self._dl_worker = None
+
+    def _cleanup_rs_worker(self) -> None:
+        self._rs_fetch_thread = None
+        self._rs_worker = None

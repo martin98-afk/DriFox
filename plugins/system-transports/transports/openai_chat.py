@@ -265,7 +265,9 @@ class OpenAIChatTransport:
         # 时不发上限参数，由服务端按模型默认处理（配合 worker 侧 caps 链兜底）。
         # gpt-5+ / o 系只认 max_completion_tokens，发 max_tokens 直接 400。
         max_output = llm_config.get("最大输出")
-        if max_output is not None:
+        # 空串是未填写的存量值（参数页曾以 "" 落盘），视为未设置：发出会被网关 422
+        # （max_tokens 期望 u32 收到 ""）。口径与 resolve_max_output_tokens 一致。
+        if max_output not in (None, ""):
             capped = cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
             extra_body[_max_tokens_param_key(model)] = capped
 

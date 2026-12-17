@@ -615,6 +615,17 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 
 每次模型调用前按消息、工具定义及输出预留估算预算。超过预算会记录本地日志，估算过程只读。正常续轮追加消息；跨窗口的上下文交接仍由 `system-handoff` 管理。
 
+
+### Codex 风格窗口与会话内压缩
+
+`plugins/codex-context` 提供可切换的预算解析和上下文层。确认该插件已加载后，在「上下文瘦身」设置中选择「Codex · 会话内压缩」。有效窗口比例、自动压缩线、工具结果限额、历史用户原文上限、摘要长度和模型摘要开关都由 `system-context` 的配置模式管理。插件缺失或组件未注册时，注册表回退到内置策略。
+
+预算层按模型窗口、有效窗口比例和显式输出上限计算本轮容量。自动压缩线使用用户配置值或原始窗口的 90%，并受有效窗口约束。系统提示和工具定义从历史预算中扣除。圆环按有效窗口显示用量，并把 API 输入用量加上上次请求后的消息增量交给同一压缩层判断。
+
+工具结果先复用现有落盘层，再按 UTF-8 字节预算保留首尾。发送前的只读投影会配对并行工具调用和结果，为中断调用补 `aborted`，并移除游离结果。达到压缩线后，流水线保留当前请求、固定系统和会话启动消息、最近工具调用组与受限的历史用户原文，其余历史由无工具的模型摘要或本地摘录替代。摘要只进入请求副本，检查点用历史前缀指纹校验，原会话记录保持完整。自动压缩生效时停用自动交接 hook，手动交接保持可用。
+
+行为参考为 OpenAI Codex 仓库提交 [`71f031f487eb23aad3c5858e6cdb37a8bd705d3e`](https://github.com/openai/codex/tree/71f031f487eb23aad3c5858e6cdb37a8bd705d3e) 的 [`compact.rs`](https://github.com/openai/codex/blob/71f031f487eb23aad3c5858e6cdb37a8bd705d3e/codex-rs/core/src/compact.rs)、[`history.rs`](https://github.com/openai/codex/blob/71f031f487eb23aad3c5858e6cdb37a8bd705d3e/codex-rs/core/src/context_manager/history.rs)、[`context_window.rs`](https://github.com/openai/codex/blob/71f031f487eb23aad3c5858e6cdb37a8bd705d3e/codex-rs/core/src/session/context_window.rs) 和 [`output-truncation`](https://github.com/openai/codex/blob/71f031f487eb23aad3c5858e6cdb37a8bd705d3e/codex-rs/utils/output-truncation/src/lib.rs)。上游文件采用 [Apache License 2.0](https://github.com/openai/codex/blob/71f031f487eb23aad3c5858e6cdb37a8bd705d3e/LICENSE)。DriFox 插件按当前消息和上下文契约独立实现，未复制上游 Rust 文件，许可沿用仓库的 GPL-3.0-or-later。
+
 ## 现状复核：插件热重载与生命周期（2026-12）
 
 当前热重载入口已迁至 `app/core/services/plugin_host_service.py`，组件分派由 `app/plugins/kernel.py` 的 reloader registry 承接。此前 watcher 将同批次的跨插件变更折叠成空插件名，进而进入全量重载并广播无归属的 UI 变更。现按插件和组件派发，去抖后的广播也保留插件名。安装/同步抑制期保存原始路径，释放后按相同路径精准消费。插件路径匹配统一规范化分隔符。

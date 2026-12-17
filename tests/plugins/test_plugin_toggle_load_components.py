@@ -151,8 +151,8 @@ def _source(method: ast.FunctionDef) -> str:
 
 def test_manage_done_uses_full_component_reload():
     """_on_manage_done 补载必须走全组件口径方法（严禁单 UI 组件补载回归）"""
-    path = _REPO_ROOT / "plugins" / "plugin-marketplace" / "ui" / "cards.py"
-    method = _load_method(path, "MarketplaceCard", "_on_manage_done")
+    path = _REPO_ROOT / "plugins" / "plugin-marketplace" / "ui" / "controller.py"
+    method = _load_method(path, "MarketplaceController", "_on_manage_done")
     src = _source(method)
     assert "_reload_plugin_components_on_gui" in src, (
         "启停补载必须走 _reload_plugin_components_on_gui（全组件口径）"
@@ -167,8 +167,8 @@ def test_manage_done_uses_full_component_reload():
 
 def test_reload_plugin_components_on_gui_full_scope():
     """补载方法必须走能力池通道（caps_for）+ None 回退，零直接导入。"""
-    path = _REPO_ROOT / "plugins" / "plugin-marketplace" / "ui" / "cards.py"
-    method = _load_method(path, "MarketplaceCard", "_reload_plugin_components_on_gui")
+    path = _REPO_ROOT / "plugins" / "plugin-marketplace" / "ui" / "controller.py"
+    method = _load_method(path, "MarketplaceController", "_reload_plugin_components_on_gui")
     src = _source(method)
     assert "caps_for('plugin.reload_components')" in src or 'caps_for("plugin.reload_components")' in src, (
         "补载必须走能力池 plugin.reload_components 通道（架构红线：插件禁直接 import 主程序包）"

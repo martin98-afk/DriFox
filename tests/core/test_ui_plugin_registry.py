@@ -311,6 +311,9 @@ def test_load_plugin_raises_for_missing_init():
 class _FakeContainer:
     """模拟 BottomCardContainer / TopCardContainer 的最小接口"""
 
+    def children(self):
+        return []
+
     def __init__(self):
         self.added: list = []  # 记录 add_card(card_id, widget)
 
@@ -1245,6 +1248,9 @@ class _FakeSignal:
 
 class _FakeWorkbenchPanel:
     """WorkbenchPanel 投影语义 stub（记录 open/close 的 activate 参数）"""
+
+    def children(self):
+        return []
 
     def __init__(self):
         self.card_tab_close_requested = _FakeSignal()

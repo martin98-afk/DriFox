@@ -94,9 +94,9 @@ def test_download_and_move_sets_last_error_on_git_missing(tmp_path, monkeypatch)
 
 def test_is_git_missing_detects_marker():
     """UI 层判定：含「未检测到 git」→ True；普通网络错误 → False"""
-    from ui.cards import MarketplaceCard
+    from ui.controller import MarketplaceController
 
-    card = MarketplaceCard.__new__(MarketplaceCard)
+    card = MarketplaceController.__new__(MarketplaceController)
     assert card._is_git_missing(f"exit=1 stderr={_GIT_MISSING_MSG}") is True
     assert card._is_git_missing("exit=128 stderr=fatal: unable to access") is False
     assert card._is_git_missing("") is False
@@ -110,7 +110,7 @@ def test_guide_install_git_hides_card_and_fills_input(monkeypatch):
     Tab 模式下 MainWidget 已被 reparent 成 TabManagerWindow 子 widget，永远取
     不到池 → 引导静默失效（本测试不再提供该回退，直接断言 caps_for 路径）。
     """
-    from ui.cards import MarketplaceCard
+    from ui.controller import MarketplaceController
 
     written = {}
 
@@ -128,17 +128,17 @@ def test_guide_install_git_hides_card_and_fills_input(monkeypatch):
         def hide_floating_card_globally(self, cid):
             FakeUI.hidden.append(cid)
 
-    from app.plugins.registries import ui_plugin_registry
+    import ui.controller as controller_mod
     import app.plugins.sdk as sdk
 
-    monkeypatch.setattr(ui_plugin_registry, "UIPluginRegistry", FakeUI)
+    monkeypatch.setattr(controller_mod, "ui_registry", FakeUI())
     monkeypatch.setattr(
         sdk,
         "caps_for",
         lambda cap, plugin="", surface="": _fake_writer if cap == "input.write" else None,
     )
 
-    card = MarketplaceCard.__new__(MarketplaceCard)
+    card = MarketplaceController.__new__(MarketplaceController)
     card._guide_install_git("demo-plugin")
 
     assert FakeUI.hidden == ["plugin-marketplace"], "必须全局隐藏市场浮动卡"
@@ -155,7 +155,7 @@ def test_guide_install_git_hides_card_and_fills_input(monkeypatch):
 
 def test_guide_install_git_without_capability_does_not_raise(monkeypatch):
     """拿不到 input.write（能力未声明/池未就绪）时只记日志，不抛、不误写"""
-    from ui.cards import MarketplaceCard
+    from ui.controller import MarketplaceController
     import app.plugins.sdk as sdk
 
     class FakeUI:
@@ -166,10 +166,10 @@ def test_guide_install_git_without_capability_does_not_raise(monkeypatch):
         def hide_floating_card_globally(self, cid):
             pass
 
-    from app.plugins.registries import ui_plugin_registry
+    import ui.controller as controller_mod
 
-    monkeypatch.setattr(ui_plugin_registry, "UIPluginRegistry", FakeUI)
+    monkeypatch.setattr(controller_mod, "ui_registry", FakeUI())
     monkeypatch.setattr(sdk, "caps_for", lambda *a, **k: None)
 
-    card = MarketplaceCard.__new__(MarketplaceCard)
+    card = MarketplaceController.__new__(MarketplaceController)
     card._guide_install_git("demo-plugin")  # 不抛即通过

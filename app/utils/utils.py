@@ -881,14 +881,17 @@ class AsyncUpdateChecker(QThread):
             resp = await client.get(url, headers=headers)
             if resp.status_code == 200:
                 release = self._pick_release(resp.json())
-                logger.debug(f"GitHub API 响应: {release}")
+                # 惰性格式化：release 是完整 release 对象（含 body 全文，实测单条
+                # repr 16KB+），f-string 会在调用前就把它整个展开成字符串，
+                # 即使 DEBUG 未开启也照付这份成本。
+                logger.debug("GitHub API 响应: {}", release)
                 return release
             if resp.status_code in (403, 429) and "rate limit" in resp.text.lower():
                 # 限流与一般失败区分提示：匿名配额 60 次/小时/IP，易被共享出口耗尽
-                logger.debug(f"GitHub API 响应: {resp.text}")
+                logger.debug("GitHub API 响应: {}", resp.text)
                 self.error.emit("GitHub API 限流（未配置 token 时 60 次/小时），请稍后重试或配置 GitHub token")
                 return None
-            logger.debug(f"GitHub API 响应: {resp.text}")
+            logger.debug("GitHub API 响应: {}", resp.text)
             self.error.emit(f"GitHub API 请求失败：{resp.status_code}")
             return None
 
@@ -903,23 +906,6 @@ class AsyncUpdateChecker(QThread):
                 if isinstance(item, dict) and not item.get("draft"):
                     return item
         return None
-
-    async def fetch_gitee(self):
-        headers = {"Authorization": self.token} if self.token else {}
-        # Beta 模式拉列表取最新（含 prerelease）；latest 接口恒不返回预发布版
-        if self.allow_beta:
-            url = f"https://gitee.com/api/v5/repos/{self.repo}/releases?per_page=10"
-        else:
-            url = f"https://gitee.com/api/v5/repos/{self.repo}/releases/latest"
-        import httpx  # [PERF] 延迟导入
-
-        async with httpx.AsyncClient(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
-            resp = await client.get(url, headers=headers)
-            if resp.status_code == 200:
-                return self._pick_release(resp.json())
-            else:
-                self.error.emit(f"Gitee API 请求失败：{resp.status_code}")
-                return None
 
     async def fetch_gitcode(self):
         headers = {"Authorization": self.token} if self.token else {}
@@ -947,8 +933,6 @@ class AsyncUpdateChecker(QThread):
         try:
             if self.platform == "github":
                 result = loop.run_until_complete(self.fetch_github())
-            elif self.platform == "gitee":
-                result = loop.run_until_complete(self.fetch_gitee())
             elif self.platform == "gitcode":
                 result = loop.run_until_complete(self.fetch_gitcode())
             else:

@@ -3,7 +3,7 @@
 EdgeOne 匿名部署工具
 
 把单页 HTML 部署到腾讯 EdgeOne Makers（Pages 后继产品）并返回公开链接，
-用于解决 Gitee raw 直链对 HTML 返回 text/plain 导致浏览器显示源码的问题。
+用于解决 文件直链 直链对 HTML 返回 text/plain 导致浏览器显示源码的问题。
 
 匿名部署无需账号或 API Token，站点链接 30 分钟内有效（EdgeOne 产品设计）。
 流程：内存打包 zip → 申请临时凭证 → COS 上传 → 创建部署 → 轮询结果。

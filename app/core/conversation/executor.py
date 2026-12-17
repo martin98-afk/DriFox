@@ -59,6 +59,7 @@ class ConversationExecutor:
         tools: List[Dict],
         callbacks: Optional[Dict[str, Callable]] = None,
         direct_signals: bool = False,
+        session_ticket=None,
     ) -> bool:
         """创建 Worker 并启动
 
@@ -118,8 +119,13 @@ class ConversationExecutor:
             "loop_policy_id": getattr(self._config, "loop_policy_id", None),
         }
         self._current_worker = self._worker_factory(**worker_kwargs)
+        if session_ticket:
+            self._current_worker._session_ticket = session_ticket
 
-        # 连接回调
+        # 始终绑定启动时捕获的会话。后台标签页结束时不能改写当前选中的会话。
+        install = getattr(session, "install_context_checkpoint", None)
+        if callable(install):
+            callbacks = {**callbacks, "context_checkpoint": install}
         self._connect_callbacks(callbacks, direct_signals=direct_signals)
 
         # Worker 完成后重置流式状态（start 前连接，避免竞态）
@@ -353,11 +359,22 @@ class ConversationExecutor:
                 #     set threading.Event，断开后 adapter.wait_for_completion
                 #     会永久阻塞，进而在 5 秒兜底清理时触发
                 #     "QThread: Destroyed while thread is still running"。
-                for signal_name in ("retry_status", "error_occurred",
-                                    "content_received", "reasoning_content_received",
-                                     "tool_call_started", "tool_args_updated", "tool_result_received",
-                                     "question_asked", "permission_approval_requested", "thinking_started", "output_phase_finished",
-                                     "retry_resolved", "compaction_status_changed"):
+                for signal_name in (
+                    "retry_status",
+                    "error_occurred",
+                    "content_received",
+                    "reasoning_content_received",
+                    "tool_call_started",
+                    "tool_args_updated",
+                    "tool_result_received",
+                    "question_asked",
+                    "permission_approval_requested",
+                    "thinking_started",
+                    "output_phase_finished",
+                    "retry_resolved",
+                    "compaction_status_changed",
+                    "context_checkpoint",
+                ):
                     try:
                         signal = getattr(worker, signal_name, None)
                         if signal is not None:
@@ -484,6 +501,7 @@ class ConversationExecutor:
         safe_connect("retry_status", "retry_status")
         safe_connect("retry_resolved", "retry_resolved")
         safe_connect("context_updated", "context_updated")
+        safe_connect("context_checkpoint", "context_checkpoint")
 
     def stop(self, timeout_ms: Optional[int] = None) -> List[Dict]:
         """停止当前 Worker，返回中断的消息（同步方式，可能阻塞 UI 线程）

@@ -1,0 +1,178 @@
+"""用户附件只影响展示，不改变发送文本、复制及回看结果。"""
+
+from types import SimpleNamespace
+
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QImage
+from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
+
+from app.core.conversation.chat_session import ChatSession
+from app.core.conversation.message_content import normalize_message
+from app.main_widget import OpenAIChatToolWindow as Window
+from app.widgets.message_card import MessageCard
+from app.widgets.modules.chat_area_module import ChatMessageLayout
+from app.widgets.ui_helpers import add_message_to_layout
+
+
+def _card(qtbot, raw, paths, content, images=None):
+    card = MessageCard(role="user")
+    qtbot.addWidget(card)
+    card.set_input_attachments(raw, paths, images, content)
+    card.finish_streaming()
+    card.resize(340, 260)
+    card.show()
+    QApplication.processEvents()
+    return card
+
+
+def test_attachment_keeps_short_conversation_bottom_aligned(qtbot, tmp_path):
+    """助手回复折叠后，空白应留在首条消息上方，附件与操作行之间不能被撑开。"""
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(920, 720)
+    container = QWidget()
+    layout = ChatMessageLayout(container, area)
+    layout.setAlignment(Qt.AlignBottom)
+    area.setWidget(container)
+    area.show()
+
+    card = MessageCard(role="user")
+    card.set_input_attachments("查看目录", [str(tmp_path)], [], f"查看目录\n{tmp_path}")
+    card.finish_streaming()
+    add_message_to_layout(card, layout)
+    card.sync_width()
+    reply = QWidget()
+    reply.setFixedHeight(800)
+    layout.addWidget(reply)
+    qtbot.waitUntil(lambda: area.verticalScrollBar().maximum() > 0)
+
+    reply.setFixedHeight(120)
+    qtbot.waitUntil(lambda: area.verticalScrollBar().maximum() == 0)
+    strip = card._file_strip
+    assert strip.height() == strip.heightForWidth(strip.width())
+    assert card.height() == card.sizeHint().height()
+    assert card.geometry().bottom() + 1 + layout.spacing() == reply.y()
+    assert reply.geometry().bottom() + 1 == container.height() - layout.contentsMargins().bottom()
+
+
+def test_files_survive_reload_with_empty_text(qtbot, tmp_path):
+    paths = [str(tmp_path / name) for name in ("说明文件.pdf", "设计项目", "源代码.py")]
+    text = "\n".join(paths)
+    session = ChatSession()
+    session.add_user_message(text, _input_attachments=paths, _raw_input_text="")
+    msg = normalize_message(session.messages[-1])
+    for raw, files in [("", paths), (msg["_raw_input_text"], msg["_input_attachments"])]:
+        card = _card(qtbot, raw, files, text)
+        assert card._user_bubble.isHidden()
+        assert [c.toolTip() for c in card._file_chips] == paths
+        assert all(not hasattr(c, "_close_btn") for c in card._file_chips)
+        assert not card.grab().isNull()
+        assert all(c.isVisible() and c.width() > 0 for c in card._file_chips)
+        card._copy_user_message()
+        assert QApplication.clipboard().text() == text
+        card.hide()
+
+
+def test_manual_path_inline_reference_and_same_names(qtbot, tmp_path):
+    paths = [str(tmp_path / folder / "a.txt") for folder in ("src", "dst")]
+    raw = f"{paths[0]} 对比 [[a.txt]]"
+    content = Window._build_user_text_with_attachments(None, raw, paths)
+    card = _card(qtbot, raw, paths, content)
+    assert card.viewer.get_plain_text() == f"{paths[0]} 对比 a.txt"
+    assert card.get_plain_text() == content
+    assert [c._readonly_name for c in card._file_chips] == ["src/a.txt", "dst/a.txt"]
+    assert len({c._label.text() for c in card._file_chips}) == 2
+    card.refresh_theme()
+    assert card.viewer.get_plain_text() == f"{paths[0]} 对比 a.txt"
+
+
+def test_mixed_images_decode_failure_and_wrap(qtbot, tmp_path):
+    pic = QImage(60, 60, QImage.Format_RGB32)
+    pic.fill(0x3377AA)
+    paths = [str(tmp_path / name) for name in ("image.png", "broken.png", "一个非常非常长的文件名测试专用文档.pdf", "notes.md")]
+    assert pic.save(paths[0])
+    (tmp_path / "broken.png").touch()
+    card = _card(qtbot, "看下", paths, "看下\n" + "\n".join(paths), paths[:2])
+    qtbot.waitUntil(lambda: not card._thumbnail_jobs, timeout=5000)
+    assert card.viewer.get_plain_text() == "看下"
+    assert card._image_strip_lay.count() == 2
+    assert {c.toolTip() for c in card._file_chips} == set(paths[1:])
+    card.resize(285, 360)
+    qtbot.wait(30)
+    assert not card.grab().isNull()
+    area = card._file_strip.rect()
+    assert all(area.contains(c.geometry()) for c in card._file_chips), (area, [c.geometry() for c in card._file_chips])
+    assert len({c.y() for c in card._file_chips}) > 1
+
+
+def test_queue_edit_replaces_stale_snapshot():
+    host = SimpleNamespace(_pending_message_queue=[], _pending_message_seq=0, _refresh_queue_card=lambda: None)
+    meta = {"_input_attachments": ["file.pdf"], "_raw_input_text": "旧"}
+    Window._enqueue_pending_message(host, "旧\nfile.pdf", [], input_meta=meta)
+    entry = host._pending_message_queue[0]
+    Window._on_queue_edit_requested(host, entry["id"], "新\nfile.pdf")
+    assert entry["input_meta"]["_raw_input_text"] == "新"
+    Window._on_queue_edit_requested(host, entry["id"], "修改为纯文本")
+    assert not entry.get("input_meta")
+
+
+def test_interject_snapshot_reaches_worker_and_card():
+    messages = []
+    shown = []
+    host = SimpleNamespace(
+        _get_current_model_config=lambda: {}, session_manager=None,
+        backend=SimpleNamespace(_hook_message_queue=SimpleNamespace(put=messages.append)),
+        _append_user_message=lambda text, **kwargs: shown.append(kwargs), _should_follow_bottom=lambda: False,
+    )
+    meta = {"_input_attachments": ["file.pdf"], "_raw_input_text": ""}
+    Window._interject_entry(host, {"text": "file.pdf", "input_meta": meta}, show_user_card=True)
+    assert messages[0]["content"] == "file.pdf"
+    assert messages[0]["_input_attachments"] == ["file.pdf"]
+    assert shown[0]["input_meta"] == meta
+
+
+def test_sent_reflow(qtbot, tmp_path, monkeypatch):
+    from app.utils import input_context
+
+    monkeypatch.setattr(input_context, "get_app_data_dir", lambda: tmp_path)
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(805, 450)
+    container = QWidget()
+    layout = ChatMessageLayout(container, area)
+    layout.setContentsMargins(6, 8, 6, 2)
+    layout.setAlignment(Qt.AlignBottom)
+    area.setWidget(container)
+    area.show()
+    names = ["三个认识误区与解读相关的新闻报道内容", "div:nth-of-type(2)"]
+    paths = [input_context.create_context(f"元素 {i} · {names[i % 2]}", "内容") for i in range(1, 17)]
+    card = MessageCard(role="user")
+    card.set_input_attachments("1231", paths, [], "1231\n内容")
+    card.finish_streaming()
+    add_message_to_layout(card, layout)
+    strip = card._file_strip
+    chips = card._file_chips
+    assert len(chips) == 16
+    for w, rows in ((805, 6), (383, 8), (300, 16), (383, 8), (805, 6)):
+        area.resize(w, 450)
+        card.sync_width(force=True)
+        if w == 300:
+            for chip in chips:
+                chip._label.setStyleSheet("font-size: 18px; border: none; padding: 0")
+        qtbot.waitUntil(
+            lambda: len({c.y() for c in chips}) == rows
+            and strip.height() == strip.heightForWidth(strip.width())
+            and strip.rect().contains(chips[-1].geometry())
+            and card.height() == card.sizeHint().height()
+        )
+        assert card.rect().contains(strip.geometry())
+        assert strip.geometry().bottom() < card._footer_wrap.y()
+        assert card._user_bubble.width() < strip.width()
+        assert chips[-1].geometry().right() == strip.width() - strip.layout().contentsMargins().right() - 1
+        for i, chip in enumerate(chips, 1):
+            assert chip.isVisible() and strip.rect().contains(chip.geometry())
+            label = chip._label
+            assert label.text().startswith(f"元素 {i}")
+            assert label.fontMetrics().horizontalAdvance(label.text()) <= label.contentsRect().width()

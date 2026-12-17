@@ -1,20 +1,12 @@
 # -*- coding: utf-8 -*-
-"""团队框折叠/展开回归测试
-
-覆盖：
-- 点击 header → inner 显隐翻转（修复前 ``collapsed = not inner.isVisible()``
-  布尔写反，toggle 恒 no-op：展开点击仍展开、折叠点击仍折叠）
-- 400ms 去抖到期后 app_state ``team_groups_collapsed`` 正确落盘（含反向展开）
-
-风格对齐 tests/widgets/test_tab_team_project_ui.py；
-app_state 隔离范式对齐 tests/core/test_welcome_plugin_tab.py::_isolated_app_state。
-"""
+"""团队共享一个侧栏入口。输入框上的抽屉按团队记住收起状态。"""
 
 from unittest.mock import patch
 
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QWidget
 
 from app.widgets.tab_panel import TabPanel
 
@@ -29,65 +21,70 @@ def isolated_app_state(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def panel(qtbot):
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+def panel(qtbot, isolated_app_state):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
-    # 团队框只在列表模式创建，显式 pin（避免本机树模式残留导致 KeyError）
     p.set_mode("list", persist=False)
     qtbot.addWidget(p)
     return p
 
 
-class TestTeamCollapseToggle:
-    """点击 header 切换团队框折叠/展开"""
+def _add_member(panel, role, team_id="run_1"):
+    index = panel.add_tab("会话")
+    panel.update_tab_capsule(index, role)
+    panel.set_tab_team(index, team_id)
+    return index
 
-    def _setup_team(self, panel, team_id="run_1"):
-        idx = panel.add_tab("会话A")
-        panel.set_tab_team(idx, team_id)
-        grp = panel._team_groups[team_id]
-        return idx, grp
 
-    def test_click_header_toggles_collapse(self, panel, qtbot, isolated_app_state):
-        """展开态点击 → 折叠；再点击 → 展开（修复前恒 no-op）"""
-        _, grp = self._setup_team(panel)
-        panel.show()
-        qtbot.waitExposed(panel)
+def test_single_entry_reactivates_member_after_index_changes(panel, qtbot):
+    ordinary = panel.add_tab("个人会话")
+    first = _add_member(panel, "build")
+    leader = _add_member(panel, "leader")
+    second = _add_member(panel, "build")
+    panel.show()
+    qtbot.waitExposed(panel)
+    group = panel._team_groups["run_1"]
+    header = group._team_header
+    assert group.isVisible() and group._team_badge.text() == "3"
+    assert all(not isinstance(panel._items[i], QWidget) for i in (first, leader, second))
+    QTest.mouseClick(header, Qt.LeftButton)
+    assert panel.active_index == leader
+    panel.set_active_index(second)
+    target = panel._items[second]
+    panel.set_active_index(ordinary)
+    panel.remove_tab(first)
+    QTest.mouseClick(header, Qt.LeftButton)
+    assert panel._items[panel.active_index] is target
+    assert group._selected and not panel.team_collapsed("run_1")
+    panel.remove_tab(panel.active_index)
+    assert panel._items[panel.active_index]._role_text == "leader"
+    assert group._team_badge.text() == "1"
+    panel.remove_tab(panel.active_index)
+    assert "run_1" not in panel._team_groups
+    assert panel.active_index == ordinary
 
-        header = grp._team_header
-        inner = grp._team_inner_widget
-        assert inner.isVisible(), "前置：初始应为展开态"
 
-        QTest.mouseClick(header, Qt.LeftButton)
-        assert not inner.isVisible(), "展开态点击后应折叠"
+def test_drawer_state_per_run_persisted(panel, qtbot):
+    from app.utils import app_state as state
 
-        QTest.mouseClick(header, Qt.LeftButton)
-        assert inner.isVisible(), "折叠态再次点击应展开"
+    _add_member(panel, "leader")
+    _add_member(panel, "leader", "run_2")
+    panel.toggle_team_drawer("run_1")
+    assert panel.team_collapsed("run_1") and not panel.team_collapsed("run_2")
+    qtbot.waitUntil(lambda: state.get("team_groups_collapsed", {}).get("run_1") is True)
+    panel.toggle_team_drawer("run_1")
+    qtbot.waitUntil(lambda: state.get("team_groups_collapsed", {}).get("run_1") is False)
 
-    def test_collapse_state_synced_to_app_state(self, panel, qtbot, isolated_app_state):
-        """点击折叠/展开后 400ms 去抖到期，team_groups_collapsed 正确同步"""
-        from app.utils import app_state as state
 
-        _, grp = self._setup_team(panel)
-        panel.show()
-        qtbot.waitExposed(panel)
-
-        QTest.mouseClick(grp._team_header, Qt.LeftButton)
-        assert not grp._team_inner_widget.isVisible(), "前置：已折叠"
-        qtbot.wait(550)  # 越过 400ms 去抖
-        assert state.get("team_groups_collapsed", {}).get("run_1") is True, "折叠态应落盘 True"
-
-        QTest.mouseClick(grp._team_header, Qt.LeftButton)
-        assert grp._team_inner_widget.isVisible(), "前置：已展开"
-        qtbot.wait(550)
-        assert state.get("team_groups_collapsed", {}).get("run_1") is False, "展开态应落盘 False"
-
-    def test_direct_set_collapsed_roundtrip(self, panel, isolated_app_state):
-        """_set_team_collapsed 直调路径（右键菜单复用）显隐翻转正常"""
-        _, grp = self._setup_team(panel)
-        panel.show()
-
-        assert grp._team_inner_widget.isVisible(), "前置：初始展开"
-        panel._set_team_collapsed(grp, True)
-        assert not grp._team_inner_widget.isVisible(), "应用折叠后成员层应隐藏"
-        panel._set_team_collapsed(grp, False)
-        assert grp._team_inner_widget.isVisible(), "应用展开后成员层应显示"
+def test_active_member_leaving_restores_ordinary_tab(panel, qtbot):
+    member = _add_member(panel, "build")
+    other = _add_member(panel, "review")
+    panel.show()
+    qtbot.waitExposed(panel)
+    panel.set_tab_team(member, "")
+    group = panel._team_groups["run_1"]
+    assert group.isVisible() and not group._selected
+    assert panel._items[member].isVisible() and panel._items[member]._selected
+    QTest.mouseClick(group._team_header, Qt.LeftButton)
+    assert panel.active_index == other
+    assert group._team_badge.text() == "1"

@@ -65,3 +65,16 @@ class TestClearTodoList:
         card.clear_todo_list()
         card.clear_todo_list()
         assert card._todo_panel is None
+
+
+def test_empty_tool_todos_detach_previous_panel(qapp):
+    from types import SimpleNamespace
+
+    from app.main_widget import OpenAIChatToolWindow
+
+    card, panel = _card_with_todo_panel()
+    host = SimpleNamespace(_todo_panel_card=card, _is_widget_alive=lambda widget: not sip.isdeleted(widget))
+    OpenAIChatToolWindow._sync_todo_panel(host, [])
+    assert host._todo_panel_card is None and card._todo_panel is None
+    _flush_delete_later(qapp)
+    assert sip.isdeleted(panel)

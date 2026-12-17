@@ -50,13 +50,13 @@ def test_env_override_and_oldest_eviction(monkeypatch):
     assert pool.size() == 4
     # 全部仍在池（未超额）
     for v in viewers[:4]:
-        assert v in pool._idle[False]
+        assert v in pool._bucket("chat", False)
     # 第 5 个入池 → 最老（第一个）被淘汰出池
     assert pool.release(viewers[4]) is True
     assert pool.size() == 4
-    assert viewers[0] not in pool._idle[False]
+    assert viewers[0] not in pool._bucket("chat", False)
     for v in viewers[1:]:
-        assert v in pool._idle[False]
+        assert v in pool._bucket("chat", False)
 
 
 def test_default_two_bucket_behaviour(monkeypatch):
@@ -70,5 +70,5 @@ def test_default_two_bucket_behaviour(monkeypatch):
     assert pool.size() == 2
     assert pool.release(viewers[2]) is True
     assert pool.size() == 2
-    assert viewers[0] not in pool._idle[False]
-    assert viewers[1] in pool._idle[False]
+    assert viewers[0] not in pool._bucket("chat", False)
+    assert viewers[1] in pool._bucket("chat", False)

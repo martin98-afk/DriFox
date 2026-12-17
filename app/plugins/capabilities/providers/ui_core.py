@@ -569,10 +569,14 @@ def _workdir_read(host: Any):
 
 
 def _workdir_write(host: Any):
-    def set_workdir(path: str) -> None:
+    def set_workdir(path: str, broadcast: bool = True) -> None:
         """一次语义动作：实例缓存 + tool_executor 同步 + 团队广播 + UI 同步。
 
         插件不需要知道这三个内部字段存在（worktree-manager 曾自己拼这三步）。
+
+        Args:
+            broadcast: False = 不向团队窗口广播。会话级临时工作目录（独立工作树
+                模式）用 False：单个会话的 worktree 不应把同团队其他窗口带走。
         """
         project = getattr(host, "_current_project", "")
         path = str(path or "")
@@ -582,7 +586,7 @@ def _workdir_write(host: Any):
         executor = getattr(backend, "tool_executor", None) if backend else None
         if executor is not None and path:
             executor.set_workdir(path)
-        if path:
+        if path and broadcast:
             try:
                 host._broadcast_team_workdir(path)
             except Exception:
@@ -1192,12 +1196,32 @@ def _input_write(host: Any):
                 except Exception:
                     pass
 
-    def write(text: str, append: bool = False, focus: bool = True) -> None:
+    def write(
+        text: str, append: bool = False, focus: bool = True, *, context_title: str = "", context_text: str = ""
+    ) -> None:
+        """可选的文本引用独立显示在附件栏；只有用户的补充文字进入编辑器。"""
         area = _resolve_area()
         if area is None:
             raise RuntimeError("输入框不可用")
-        if append:
-            area.setPlainText(area.toPlainText() + "\n" + text)
+        if context_text:
+            from PyQt5.QtGui import QTextCharFormat
+
+            from app.utils.input_context import create_context
+
+            if not hasattr(area, "files_dropped") or not area.receivers(area.files_dropped):
+                raise RuntimeError("输入框不支持引用附件")
+            path = create_context(context_title, context_text)
+            area.files_dropped.emit([path])
+            if text:
+                # 插入纯文本，保留原有的 @ 提及、命令胶囊和撤销栈。
+                cursor = area.textCursor()
+                cursor.movePosition(cursor.End)
+                sep = "\n" if cursor.positionInBlock() else ""
+                cursor.insertText(sep + text, QTextCharFormat())
+        elif append:
+            current = area.toPlainText()
+            sep = "\n" if current.strip() and not current.endswith("\n") else ""
+            area.setPlainText(current + sep + text)
         else:
             area.setPlainText(text)
         if focus:
@@ -1663,13 +1687,25 @@ def _plugin_entries(host: Any):
             return sorted(get_pinned_plugins())
 
         def move(kind: str, key: str, container: str) -> bool:
-            """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）"""
+            """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）
+
+            移动即打开：move_floating_card 仅在卡片原本可见时自动重建显示，
+            原本隐藏的卡片只更新方位注册；这里补一次显示，与内置弹窗一致。
+            """
             if kind != "card":
                 return False
             try:
                 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-                return UIPluginRegistry.get_instance().move_floating_card(key, container)
+                registry = UIPluginRegistry.get_instance()
+                if not registry.move_floating_card(key, container):
+                    return False
+                host_win = _resolve_tab_window() or host
+                cm = getattr(host_win, "_card_manager", None)
+                wid = getattr(host_win, "_window_id", None)
+                if cm is not None and wid is not None and not cm.is_card_visible(key, wid):
+                    registry.toggle_floating_card(key)
+                return True
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[plugin.entries] 条目 {key} 迁移方位失败：{e}")
                 return False
@@ -2491,6 +2527,56 @@ def _task_background(host: Any, ctx: Any):
     return run
 
 
+def _ui_diff_review(host: Any, ctx: Any):
+    """在请求发起时绑定当前窗口、会话与主题。后台只处理统一补丁，不接收插件 HTML。"""
+    def begin():
+        import weakref
+        from html import escape
+
+        from PyQt5 import sip
+        from app.utils.diff_html import DiffHtmlGenerator, _detect_light_theme
+
+        manager = _resolve_tab_window()
+        if host is None or manager is None or getattr(manager, "workbench_panel", None) is None:
+            raise RuntimeError("当前窗口没有可用的工作台")
+        if manager.get_current_window() is not host:
+            raise RuntimeError("请切回原窗口查看差异")
+        owner_ref, manager_ref = weakref.ref(host), weakref.ref(manager)
+        session = host._current_session_id
+        slot = ctx.plugin
+        light = _detect_light_theme()
+
+        def prepare(diff_text: str, *, title: str, project_root: str, details: str = ""):
+            report = DiffHtmlGenerator.generate_html_report(diff_text, light=light)
+            if details:
+                # Git 提交信息等均为不可信文本。折叠详情，长提交消息不挤占代码区。
+                summary, _, body = details.partition("\n")
+                header = (
+                    '<details style="padding:5px 12px;max-height:28vh;overflow:auto;flex:none">'
+                    f'<summary style="cursor:pointer">{escape(summary)}</summary>'
+                    f'<pre style="white-space:pre-wrap;user-select:text">{escape(body)}</pre></details>'
+                )
+                container = '<div class="content">'
+                report = report.replace(container, container + header, 1)
+
+            def present() -> bool:
+                owner, tm = owner_ref(), manager_ref()
+                if owner is None or tm is None or sip.isdeleted(owner) or sip.isdeleted(tm):
+                    return False
+                if tm.get_current_window() is not owner or owner._current_session_id != session:
+                    return False
+                from app.widgets.diff_review_tab import DiffReviewTab
+
+                DiffReviewTab.open_report(tm, owner, report, title, project_root, preview_slot=slot)
+                return True
+
+            return present
+
+        return prepare
+
+    return begin
+
+
 def register(registry) -> None:
     reg = registry
     # 对话流 / 窗口
@@ -2558,6 +2644,7 @@ def register(registry) -> None:
     reg.register("input.write", _input_write, surface="ui", owner="core:ui")
     reg.register("ui.notify", _ui_notify, surface="ui", owner="core:ui")
     reg.register("ui.widgets.edge_navigator", _ui_edge_navigator, surface="ui", owner="core:ui")
+    reg.register("ui.diff.review", _ui_diff_review, surface="ui", owner="core:ui")
     reg.register("ui.dialog", _ui_dialog, surface="ui", owner="core:ui")
     reg.register("ui.card.show", _ui_card_show, surface="ui", owner="core:ui")
     reg.register("ui.card.hide", _ui_card_hide, surface="ui", owner="core:ui")
@@ -2607,8 +2694,6 @@ def register(registry) -> None:
     reg.register("config.read", _config_read, surface="ui", owner="core:ui")
     reg.register("config.write", _config_write, surface="ui", owner="core:ui")
     # 网络 / 云同步（host 无关实现，与 tool_core 共用 net_sync）
-    reg.register("net.avatar", net_sync.net_avatar, surface="ui", owner="core:net")
-    reg.register("net.download", net_sync.net_download, surface="ui", owner="core:net")
     reg.register("sync.register", net_sync.sync_register, surface="ui", owner="core:net")
     # 逃生舱
     reg.register("host.raw", _host_raw, surface="ui", owner="core:ui")

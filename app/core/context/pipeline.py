@@ -57,18 +57,31 @@ class ContextPipeline:
     ) -> List[Dict[str, Any]]:
         """ingest stage：工具结果入库前（允许落盘副作用）。"""
         # 兼容旧第三方 tier 的 setter；内置 tier 从本次 view 读取归属。
-        for tier in self._chain(STAGE_INGEST):
+        resolver, chain = self._policy(STAGE_INGEST)
+        for tier in chain:
             set_sid = getattr(tier, "set_session_id", None)
             if callable(set_sid):
                 try:
                     set_sid(session_id)
                 except Exception as e:
                     logger.warning(f"[Context] tier '{tier.id}' set_session_id 失败: {e}")
-        view = self._build_view(tool_results, llm_config, STAGE_INGEST)
+        view = self._build_view(tool_results, llm_config, STAGE_INGEST, resolver=resolver)
         view.session_id = session_id
-        view = self.run(view)
+        view = self.run(view, chain)
         # 将首次入库时的工具文本定稿；旧会话没有此标记，沿用已有投影。
         return [{**m, "_context_ingested": True} if m.get("role") == "tool" else m for m in view.messages]
+
+    def filter_request(self, messages, config, *, projected=False):
+        """覆盖完整请求（包括系统提示及工具续轮），复用实际启用的步骤。"""
+        chain = [
+            tier for tier in self._chain(STAGE_SEND)
+            if getattr(tier, "required_filter", False) or (not projected and getattr(tier, "on_request", False))
+        ]
+        if not chain:
+            return messages
+        view = ContextView(messages=list(messages), llm_config=config, stage=STAGE_SEND)
+        result = self.run(view, chain).messages
+        return messages if result == messages else result
 
     def project_for_send(
         self,
@@ -77,31 +90,47 @@ class ContextPipeline:
         system_content: str = "",
         state: Optional[Dict[str, Any]] = None,
         cache: Optional[Dict[str, Any]] = None,
+        *,
+        tools_tokens: int = 0,
+        reported_tokens: int | None = None,
+        summary_text: str = "",
     ) -> ContextView:
         """send stage：组装发给 LLM 的上下文（禁止副作用）。"""
-        view = self._build_view(messages, llm_config, STAGE_SEND, system_content=system_content)
+        resolver, chain = self._policy(STAGE_SEND)
+        view = self._build_view(messages, llm_config, STAGE_SEND, system_content, resolver, tools_tokens, reported_tokens)
+        view.summary_text = summary_text
         if state:
             view.compaction_state = state
         if cache:
             view.compaction_cache = cache
-        return self.run(view)
+        return self.run(view, chain)
 
     def project_for_ui(
         self,
         messages: List[Dict[str, Any]],
         llm_config: Dict[str, Any],
         system_content: str = "",
+        *,
+        cache: Optional[Dict[str, Any]] = None,
+        tools_tokens: int = 0,
+        reported_tokens: int | None = None,
     ) -> ContextView:
         """ui stage：UI 用量估算（禁止副作用，只读）。"""
-        view = self._build_view(messages, llm_config, STAGE_UI, system_content=system_content)
-        return self.run(view)
+        resolver, chain = self._policy(STAGE_UI)
+        view = self._build_view(messages, llm_config, STAGE_UI, system_content, resolver, tools_tokens, reported_tokens)
+        view.compaction_cache = cache or {}
+        return self.run(view, chain)
 
     # ---------- 核心 cascade ----------
 
-    def run(self, view: ContextView) -> ContextView:
+    def run(self, view: ContextView, chain: list[ContextTier] | None = None) -> ContextView:
         target_reached = False
-        for tier in self._chain(view.stage):
-            if target_reached and not getattr(tier, "per_message", False):
+        if chain is None:
+            chain = self._chain(view.stage)
+        last_history = max((i for i, t in enumerate(chain) if getattr(t, "manages_history", False)), default=-1)
+        for index, tier in enumerate(chain):
+            view.history_pending = index < last_history
+            if target_reached and not getattr(tier, "per_message", False) and not getattr(tier, "manages_history", False):
                 continue
             if not self._allow(tier, view):
                 continue
@@ -109,13 +138,29 @@ class ContextPipeline:
                 if not tier.should_apply(view):
                     continue
             except Exception as e:
+                if getattr(tier, "required_filter", False):
+                    raise RuntimeError("发送前检查失败，已中止请求") from None
                 logger.warning(f"[Context] tier '{tier.id}' trigger 抛错，跳过: {e}")
                 continue
 
             before = view.used_tokens
+            # 允许用户把检查步骤移到压缩之后，但分段摘要与检查点只能读取已检查的副本。
+            if getattr(tier, "manages_history", False):
+                guards = [
+                    t
+                    for t in chain[index + 1 :]
+                    if getattr(t, "required_filter", False) and not getattr(t, "manages_history", False)
+                ]
+                if guards:
+                    guard_view = ContextView(messages=list(view.messages), llm_config=view.llm_config, stage=view.stage)
+                    checked = self.run(guard_view, guards)
+                    if checked.messages != view.messages:
+                        view.replace_messages(checked.messages)
             try:
                 outcome = tier.apply(view)
             except Exception as e:
+                if getattr(tier, "required_filter", False):
+                    raise RuntimeError("发送前检查失败，已中止请求") from None
                 logger.exception(f"[Context] tier '{tier.id}' 执行抛错，跳过: {e}")
                 view.record(
                     TierStat(
@@ -133,7 +178,14 @@ class ContextPipeline:
             if not outcome.applied or outcome.messages is None:
                 continue
 
+            if getattr(tier, "manages_history", False) and outcome.checkpoint:
+                view.history_before_compaction = view.messages
             view.replace_messages(outcome.messages)
+            if outcome.checkpoint is not None:
+                view.compaction_cache = outcome.checkpoint
+                view.compaction_state = dict(outcome.checkpoint.get("state") or {})
+            if outcome.summary_request is not None:
+                view.summary_request = outcome.summary_request
             after = view.used_tokens
             # [#R6] saved 统一增量口径：before/after 均为 view 的 #I3 增量刷新值
             # （O(changed)），差值即本层真实节省。原 outcome.saved_tokens 需 tier
@@ -169,6 +221,7 @@ class ContextPipeline:
                     break
             else:
                 view.clear_failure(tier.id)
+        view.history_pending = False
         return view
 
     # ---------- 内部 ----------
@@ -183,6 +236,10 @@ class ContextPipeline:
         """
         if getattr(tier, "cache_impact", "") != CACHE_INVALIDATE:
             return True
+        # 声明自动压缩的策略有独立触发线。已有检查点必须在每次请求中重放，避免旧前缀复活。
+        if getattr(tier, "manages_history", False):
+            used = view.reported_tokens if view.reported_tokens is not None else view.used_tokens
+            return bool(view.compaction_cache.get("active")) or used >= view.target_tokens or view.used_tokens >= view.budget
         return view.used_tokens > view.budget
 
     def _fallback_budget(self, llm_config: Dict[str, Any]) -> Tuple[int, int]:
@@ -199,12 +256,15 @@ class ContextPipeline:
         return budget, max(1, int(budget * 0.6))
 
     def _chain(self, stage: str) -> List[ContextTier]:
+        return self._policy(stage)[1]
+
+    def _policy(self, stage: str):
         global _EMPTY_CHAIN_WARNED
         try:
-            chain = self._reg.resolve_chain(stage)
+            resolver, chain = self._reg.resolve_policy(stage)
         except Exception as e:
             logger.warning(f"[Context] 注册解析失败，按空链处理: {e}")
-            return []
+            return None, []
         # 空链分两种：某 stage 无适用 tier（P0-1 后 send/ui 的常态）vs 真·插件未加载。
         # 只有后者告警，且模块级 once 防刷屏（每次投影都会走这里）。
         if (
@@ -215,7 +275,7 @@ class ContextPipeline:
         ):
             _EMPTY_CHAIN_WARNED = True
             logger.warning("[Context] 未加载 system-context 插件，上下文降级链为空（全量发送）")
-        return chain
+        return resolver, chain
 
     def _build_view(
         self,
@@ -223,16 +283,20 @@ class ContextPipeline:
         llm_config: Dict[str, Any],
         stage: str,
         system_content: str = "",
+        resolver=None,
+        tools_tokens: int = 0,
+        reported_tokens: int | None = None,
     ) -> ContextView:
-        resolver = None
-        try:
-            resolver = self._reg.get_budget_resolver()
-        except Exception:
-            resolver = None
         if resolver is not None:
             try:
                 result = resolver.resolve(llm_config or {}, system_content)
                 budget, target = result.budget, result.target_tokens
+                window = getattr(result, "window_tokens", None)
+                if window is not None:
+                    budget = max(0, budget - tools_tokens)
+                    target = max(0, target - tools_tokens)
+                    if reported_tokens is not None:
+                        reported_tokens = max(0, reported_tokens - (window - budget))
             except Exception as e:
                 logger.warning(f"[Context] 预算解析失败，回退常数兜底: {e}")
                 budget, target = self._fallback_budget(llm_config)
@@ -245,6 +309,7 @@ class ContextPipeline:
             llm_config=llm_config or {},
             stage=stage,
             hard_limit=self._hard_limit(llm_config),
+            reported_tokens=reported_tokens,
         )
 
     @staticmethod

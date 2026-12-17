@@ -19,6 +19,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from unittest.mock import MagicMock
 
 import pytest
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLayout, QVBoxLayout, QWidget
 
 from app.main_widget import OpenAIChatToolWindow
@@ -117,6 +118,21 @@ def test_keep_then_restore_same_widgets(monkeypatch, win):
     assert win._batch_cards[0][0] is cards[0]
     for c in cards:
         assert not _is_deleted(c)
+
+
+def test_restore_prepends_before_cards_created_while_away(monkeypatch, win):
+    """切回时保留历史必须前置：切走期间新产生的实时卡（如插话消费新开的
+    回复卡）是更新的内容，不能被历史反超。"""
+    monkeypatch.setenv("DRIFOX_TAB_KEEP_SECS", "30")
+    kept_cards = _make_cards(win, 2)
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab() is True
+    # 切走期间：新回复卡追加进已清空的布局
+    live = QWidget()
+    win.chat_layout.addWidget(live)
+    assert win._restore_kept_session("s1") is True
+    order = [win.chat_layout.itemAt(i).widget() for i in range(win.chat_layout.count())]
+    assert order == [kept_cards[0], kept_cards[1], live], "保留历史未前置，实时卡被反超"
 
 
 def test_expire_runs_destroy_chain(monkeypatch, win):
@@ -219,3 +235,24 @@ def test_clear_chat_area_no_attribute_error_without_lazy_field(win):
     assert src.count("self._tool_card_map.clear()") >= 2, "两处清理锚点丢失"
     # _expire 路径在槽为 None 时直接返回，同样不触属性（运行时安全）
     win._expire_kept_session()
+
+
+def test_restore_preserves_alignment_and_spacer_stretch(monkeypatch, win):
+    monkeypatch.setenv("DRIFOX_TAB_KEEP_SECS", "30")
+    user, assistant, spacer = _make_cards(win, 3)
+    user.role, assistant.role = "user", "assistant"
+    user.setFixedWidth(200)
+    assistant.setFixedWidth(300)
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab()
+    assert win._restore_kept_session("s1")
+    layout = win.chat_layout
+    assert layout.itemAt(0).alignment() == Qt.AlignRight
+    assert layout.itemAt(1).alignment() == Qt.AlignLeft
+    assert not layout.itemAt(2).alignment()
+    assert layout.stretch(2) == 0
+    win._probe_host.resize(800, 600)
+    layout.activate()
+    assert user.geometry().right() == layout.contentsRect().right()
+    assert assistant.geometry().left() == layout.contentsRect().left()
+    assert spacer.width() == layout.contentsRect().width()

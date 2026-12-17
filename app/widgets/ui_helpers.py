@@ -22,10 +22,11 @@ from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
-from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QWidget
+from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
+from app.utils.color_parse import parse_color as _parse_color_shared
 from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_icon
 from app.widgets import MessageCard
@@ -1574,6 +1575,47 @@ def _hydrate_inline_panels(assistant_card, batch: list) -> None:
     registry.hydrate_inline_panels(assistant_card, batch, main_widget=host)
 
 
+def _infer_history_phases(batch: list) -> dict:
+    """为缺 ``_output_phase`` 的旧会话消息按轮内位置还原阶段。
+
+    只用于展示，不写回消息。v0.8.0 之前落库的会话没有阶段字段，若一律按
+    ``unknown`` 处理，聚焦总结会把过程说明与最终答复一起展开（历史会话
+    「过滤不出最终消息」）。仅当整批 assistant 都缺阶段时推断；同批已有
+    阶段说明是新会话，缺阶段的个别消息保持 ``unknown``（不猜测）。规则
+    （正常一轮只有一条最终答复）：
+    - 带 ``tool_calls`` 的 assistant 是过程说明；
+    - 尾部连续、彼此之间没有工具结果的无 ``tool_calls`` assistant 段：
+      第一条是最终答复，其余是 Stop hook 续轮正文；
+    - 其余无 ``tool_calls`` 的 assistant（后面还有工具调用）是过程说明。
+    """
+    assistant_idx = [i for i, m in enumerate(batch) if m.get("role") == "assistant"]
+    # 同批已有阶段 = 新会话，缺阶段的是新旧版本夹缝里的消息，保持 unknown
+    # （不猜测）；只有整批都缺阶段才按位置还原，避免改写已定型的数据。
+    if not assistant_idx or any(batch[i].get("_output_phase") for i in assistant_idx):
+        return {}
+    tail = []
+    for i in reversed(assistant_idx):
+        if batch[i].get("tool_calls"):
+            break
+        if tail and any(m.get("role") == "tool" for m in batch[i + 1:tail[-1]]):
+            break
+        tail.append(i)
+    tail.reverse()
+    tail_set = set(tail)
+    phases = {}
+    for i in assistant_idx:
+        msg = batch[i]
+        if msg.get("_output_phase"):
+            phases[i] = msg["_output_phase"]
+        elif msg.get("tool_calls"):
+            phases[i] = "process"
+        elif i in tail_set:
+            phases[i] = "final" if i == tail[0] else "stop_continuation"
+        else:
+            phases[i] = "process"
+    return phases
+
+
 def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render: bool = True) -> None:
     """
     将消息批次渲染到 assistant 卡片
@@ -1585,7 +1627,8 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
             全量重渲；交互路径保持默认 True。
     """
     phase_aware = getattr(getattr(assistant_card, "_output_mode", None), "uses_phases", False)
-    for msg in batch:
+    phases = _infer_history_phases(batch) if phase_aware else {}
+    for index, msg in enumerate(batch):
         if msg.get("role") == "assistant":
             # 跳过 hook 消息（内部通知不显示到 UI，仅用于 LLM 上下文）
             if _is_hook_message_ui(msg):
@@ -1603,15 +1646,15 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                 assistant_card.append_reasoning(
                     reasoning_content, defer_render=True, force_new_block=True
                 )
+            phase = phases.get(index) or msg.get("_output_phase")
             if isinstance(content, list):
                 # 历史消息可直接存储结构化块，保留自定义类型供插件渲染。
-                phase = msg.get("_output_phase")
-                if phase_aware and phase:
+                if phase:
                     content = [dict(b, _output_phase=phase) if isinstance(b, dict) and b.get("type") == "text" else b
                                for b in content]
                 assistant_card.append_history_blocks(content)
-            elif phase_aware and content and msg.get("_output_phase"):
-                assistant_card.append_text(content, immediate_render=immediate_render, output_phase=msg["_output_phase"])
+            elif content and phase:
+                assistant_card.append_text(content, immediate_render=immediate_render, output_phase=phase)
             elif content:
                 assistant_card.append_text(content, immediate_render=immediate_render)
         elif msg.get("role") == "tool":
@@ -2196,30 +2239,92 @@ def create_assistant_card_widget(
 # ==================== 滚动位置辅助 ====================
 
 
-def add_message_to_layout(widget, chat_layout, is_alive_func=None) -> None:
-    """
-    添加消息卡片到布局
-
-    Args:
-        widget: 要添加的 widget
-        chat_layout: 聊天布局
-        is_alive_func: 检查 widget 是否存活的函数
-    """
+def add_message_to_layout(widget, chat_layout, is_alive_func=None, *, insert_index: int | None = None) -> None:
+    """新建、重排和会话恢复共用同一套消息对齐规则。"""
     if is_alive_func and not is_alive_func(widget):
         return
-    widget.show()
-    if hasattr(widget, "role"):
-        if widget.role == "welcome":
-            chat_layout.addWidget(widget, 1)
-        elif widget.role == "user":
-            chat_layout.addWidget(widget, 0, Qt.AlignRight)
-        else:
-            chat_layout.addWidget(widget, 0, Qt.AlignLeft)
+    index = -1 if insert_index is None else insert_index
+    role = getattr(widget, "role", None)
+    if role == "welcome":
+        chat_layout.insertWidget(index, widget, 1)
+    elif role is not None:
+        chat_layout.insertWidget(index, widget, 0, Qt.AlignRight if role == "user" else Qt.AlignLeft)
     else:
-        chat_layout.addWidget(widget)
+        chat_layout.insertWidget(index, widget)
+    # 先让布局接管父子关系，防止无父卡片以独立窗口的默认尺寸显示并触发首轮测高。
+    widget.show()
 
 
 # ==================== 标题编辑控件 ====================
+
+
+class _TitleMenuChevron(QWidget):
+    """标题右侧的下拉箭头（会话标题作下拉按钮的把手）。
+
+    自绘而非放 QToolButton：18px 的小命中区用 QSS 做 hover 底容易在
+    Windows 上出锯齿，图标也只需要跟着主题换色。图标走 get_icon（
+    _ThemeIconEngine 主题感知），故换主题后下一次 paint 即换色，无需刷新。
+    """
+
+    clicked = pyqtSignal()
+
+    #: 命中区边长。标题行 28px 时 18px 够用，又不把标题文字挤走
+    SIZE = 18
+    #: 图标绘制尺寸（比命中区小一圈，视觉上不顶到上下边）
+    ICON_SIZE = 12
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._icon = get_icon("展开")
+        self._hover = False
+        self._pressed = False
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def click(self) -> None:
+        """程序化触发（与 QAbstractButton.click 同义，供菜单入口/测试复用）。"""
+        self.clicked.emit()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._pressed:
+            self._pressed = False
+            if self.rect().contains(event.pos()):
+                self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        if self._hover:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(_parse_color_shared(Colors.HOVER_BG))
+            painter.drawRoundedRect(self.rect(), 4, 4)
+        painter.setOpacity(0.85 if self._hover else 0.55)
+        side = self.ICON_SIZE
+        target = QRect(0, 0, side, side)
+        target.moveCenter(self.rect().center())
+        self._icon.paint(painter, target)
+        painter.end()
 
 
 class TitleEditWidget(QWidget):
@@ -2227,10 +2332,16 @@ class TitleEditWidget(QWidget):
 
     对外暴露 text() / setText() / setStyleSheet() 等兼容 QLineEdit 的 API，
     使得 main_widget.py 中 self.title_edit 的引用几乎无需修改。
+
+    2026-12-12：显示态整体是「会话下拉按钮」——点标题文字或右侧箭头都发
+    :attr:`menuRequested`，由 title_bar 模块弹出会话操作菜单（原右上角
+    三点「更多」按钮退场）。行尾空白区不发菜单，留给窗口拖动。
     """
 
     returnPressed = pyqtSignal()
     editingFinished = pyqtSignal()
+    #: 显示态下点击标题（文字或箭头）时发出，宿主据此弹出会话菜单
+    menuRequested = pyqtSignal()
 
     #: 高度下限。28px = 窗口按钮图标中线所在带（标题栏 38 高时按钮图标
     #: 中线在 18~19），Windows 上标题行中线要与按钮组同带（2026-12-03）。
@@ -2239,6 +2350,11 @@ class TitleEditWidget(QWidget):
     #: 有超出可视区的小边缘」——高 28 减 QSS 垂直 padding 12 后只剩 16px
     #: 可用，21px 字的行高 24 必然溢出）。实际高度按行高 + 上下呼吸算。
     MIN_HEIGHT = 28
+    #: 单击标题文字到弹菜单的延迟（ms）。不能为 0：第二击的 MouseButtonDblClick
+    #: 在第二击 release 之后才送达，立即弹菜单会把这一击吃掉，双击最大化失效。
+    #: 取小于系统双击间隔的值：常见快速双击（<200ms）可被识别并取消菜单；
+    #: 更慢的双击仍会先出菜单，只能靠行尾空白双击最大化。
+    MENU_CLICK_DELAY_MS = 220
     #: 文字上下呼吸（QSS 垂直 padding 已归 0，由控件高度承担）
     TITLE_VPAD = 4
 
@@ -2247,6 +2363,13 @@ class TitleEditWidget(QWidget):
         self._full_text = text
         self._label_style_cache = ""  # 存 QSS 中 QLabel 部分
         self._edit_style_cache = ""  # 存 QSS 中 QLineEdit 部分
+        self._press_pos = None  # 标题文字按下点（判点击 vs 拖窗口）
+        self._suppress_release_click = False  # 双击已处理：跳过其 release 的弹菜单
+        self._menu_click_timer = QTimer(self)
+        self._menu_click_timer.setSingleShot(True)
+        self._menu_click_timer.setInterval(self.MENU_CLICK_DELAY_MS)
+        self._menu_click_timer.timeout.connect(self.menuRequested.emit)
+        self._hover = False  # 显示态鼠标悬停在标题文字/箭头上（绘胶囊底）
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -2255,7 +2378,18 @@ class TitleEditWidget(QWidget):
         # 显示标签 — 使用 _ElidedLabel 实现中间省略，与 TabItem 风格一致
         self._label = _ElidedLabel(text, self)
         self._label.setMinimumWidth(0)  # 允许缩窄以触发省略
+        # Maximum：宽度止步于全文宽，下拉箭头才紧跟标题文字。Ignored 会让
+        # 标签吃满整行，短标题的箭头被推到行尾（Codex 的箭头贴字）。行尾
+        # 空出的区域仍归本控件，靠 _attach_owner 装的拖动过滤器接管。
+        self._label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self._label.setCursor(Qt.PointingHandCursor)
         self._layout.addWidget(self._label)
+
+        # 会话下拉箭头（显示态可见，行内编辑时收起）
+        self._menu_btn = _TitleMenuChevron(self)
+        self._menu_btn.setToolTip("对话操作")
+        self._menu_btn.clicked.connect(self.menuRequested.emit)
+        self._layout.addWidget(self._menu_btn)
 
         # 编辑输入框 — 编辑模式使用
         self._edit = QLineEdit(text, self)
@@ -2265,8 +2399,16 @@ class TitleEditWidget(QWidget):
         self._edit.setVisible(False)
         self._layout.addWidget(self._edit)
 
+        # 行尾弹性占位：显示态把剩余宽度全收进来，标题与箭头才贴在一起。
+        # 没有它时 Qt 会把多余宽度均分到每个 item 之前（箭头被推到约 2/3 处）。
+        # 编辑态则把弹性让给输入框（见 setReadOnly），否则输入框只剩 sizeHint 宽。
+        self._edit_index = self._layout.count() - 1
+        self._tail_index = self._layout.count()
+        self._layout.addStretch(1)
+
         self.setReadOnly(True)  # 默认显示模式
         self._label.installEventFilter(self)
+        self._menu_btn.installEventFilter(self)
         self._edit.installEventFilter(self)
         self._sync_height()
 
@@ -2283,9 +2425,40 @@ class TitleEditWidget(QWidget):
             self.setFixedHeight(height)
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.FontChange and obj in (self._label, self._edit):
+        etype = event.type()
+        if etype == QEvent.FontChange and obj in (self._label, self._edit):
             self._sync_height()
+        elif etype in (QEvent.Enter, QEvent.Leave) and obj in (self._label, self._menu_btn):
+            # 文字与箭头都是下拉按钮的命中区：任一悬停就给整枚胶囊上 hover 底。
+            # 两者之间移动会先发 Leave 再发 Enter，同轮合并后不会闪烁。
+            hover = etype == QEvent.Enter
+            if hover != self._hover:
+                self._hover = hover
+                self.update()
+        elif etype == QEvent.MouseButtonDblClick and obj is self._label:
+            # 双击标题文字 = 窗口最大化（拖动过滤器接管），取消待发的单击菜单。
+            self._menu_click_timer.stop()
+            self._suppress_release_click = True
         return super().eventFilter(obj, event)
+
+    def paintEvent(self, event):
+        """显示态：只在悬停时给「标题文字 + 下拉箭头」画圆角底。
+
+        常态不再铺 capsule 底（2026-12-12 截图反馈：标题行上一块浅色椭圆不好看，
+        且与左侧透明底的项目/分支不齐）。悬停底保留，点击区的可发现性不丢。
+        只画到箭头右缘，行尾空白（拖动窗口区）不跟着变色。
+        """
+        if self._hover and self._label.isVisible():
+            rect = self._label.geometry().united(self._menu_btn.geometry())
+            rect.adjust(-2, 2, 2, -2)
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            radius = rect.height() / 2
+            painter.setBrush(_parse_color_shared(Colors.HOVER_BG, fallback="#00000010"))
+            painter.drawRoundedRect(rect, radius, radius)
+            painter.end()
+        super().paintEvent(event)
 
     # ── 对外兼容 API ──
 
@@ -2298,10 +2471,16 @@ class TitleEditWidget(QWidget):
         self._edit.setText(text)
 
     def setReadOnly(self, readonly: bool):
-        """True = 显示模式（QLabel），False = 编辑模式（QLineEdit）"""
+        """True = 显示模式（QLabel + 下拉箭头），False = 编辑模式（QLineEdit）"""
         self._label.setVisible(readonly)
+        self._menu_btn.setVisible(readonly)
         self._edit.setVisible(not readonly)
+        # 弹性归谁：显示态归行尾占位（标题贴箭头），编辑态归输入框（铺满整行）
+        self._layout.setStretch(self._tail_index, 1 if readonly else 0)
+        self._layout.setStretch(self._edit_index, 0 if readonly else 1)
         if not readonly:
+            self._press_pos = None
+            self._menu_click_timer.stop()
             self._edit.setFocus()
             self._edit.selectAll()
 
@@ -2350,6 +2529,32 @@ class TitleEditWidget(QWidget):
         self._sync_height()
 
     # ── 事件处理 ──
+
+    def _hit_title_text(self, pos) -> bool:
+        """点是否落在标题文字上（行尾空白不算：那里留给拖动窗口）。"""
+        return self._label.isVisible() and self._label.geometry().contains(pos)
+
+    def mousePressEvent(self, event):
+        # 不 accept：窗口拖动过滤器（_TopRowDragFilter）要靠事件继续流动接住
+        # 拖动；本控件只在 release 时判定「原地松开 = 点开菜单」。
+        if event.button() == Qt.LeftButton and self._hit_title_text(event.pos()):
+            self._press_pos = event.globalPos()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        press = self._press_pos
+        self._press_pos = None
+        if event.button() == Qt.LeftButton:
+            if self._suppress_release_click:
+                self._suppress_release_click = False
+                super().mouseReleaseEvent(event)
+                return
+            if press is not None and (event.globalPos() - press).manhattanLength() < QApplication.startDragDistance():
+                # 延后弹菜单：给双击（窗口最大化）留判定窗口
+                self._menu_click_timer.start()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
 
     def _on_edit_return(self):
         changed = self._apply_edit()

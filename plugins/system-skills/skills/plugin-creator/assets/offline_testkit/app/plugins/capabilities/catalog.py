@@ -228,19 +228,11 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("mcp.call", _H, "MCP 工具调用", _TOOL, ["mcp"]),
         _spec("mcp.register", _M, "注册进程内 MCP server 工具处理器（工具调用在本机执行）", _UI),
         _spec("lsp.query", _M, "LSP 查询", _TOOL, ["lsp"]),
-        _spec("net.upload", _H, "Gitee 上传（数据外发）", _TOOL, ["gitee"]),
-        _spec("net.download", _M, "从 Gitee 绑定仓库下载文件到本地路径", _BOTH),
         _spec(
             "net.http",
             _H,
             "通用 HTTP(S) 请求（数据外发）：宿主统一超时/代理/证书/UA，仅 http(s) 协议，响应体限 10MB",
             _BOTH,
-        ),
-        _spec(
-            "net.avatar",
-            _L,
-            "Gitee 账户头像（fetch 确保已缓存并返回路径，须后台线程；cached_path 纯本地查，主线程安全）",
-            _UI,
         ),
 
         # ── 界面 ──

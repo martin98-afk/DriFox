@@ -84,6 +84,7 @@ class _Viewer:
     _render_v2 = False
     _push_unrendered_tail_text = CodeWebViewer._push_unrendered_tail_text
     _append_text_incremental = CodeWebViewer._append_text_incremental
+    _stream_scan_applicable = CodeWebViewer._stream_scan_applicable
 
     def __init__(self, snapshot: str, latest: str):
         self._page = _Page()

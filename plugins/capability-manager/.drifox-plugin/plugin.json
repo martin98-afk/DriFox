@@ -1,0 +1,12 @@
+{
+    "name": "capability-manager",
+    "display_name": {"zh": "能力管理"},
+    "description": "浏览和管理工具、技能、MCP、钩子、LSP 与智能体",
+    "version": "0.1.0",
+    "type": "system",
+    "author": {"name": "DriFox Contributors"},
+    "icon": {"light": "icon.svg", "dark": "icon_dark.svg"},
+    "components": {"ui": true},
+    "api_version": 2,
+    "capabilities": []
+}

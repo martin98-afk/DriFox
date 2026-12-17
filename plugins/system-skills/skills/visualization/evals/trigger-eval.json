@@ -1,6 +1,6 @@
 {
   "skill": "visualization",
-  "version": "3.2",
+  "version": "3.3",
   "note": "expect_visualization 指是否在消息中生成图、组件或渲染公式。channel_hint 表示交付形式；markdown-table、project 和 file 表示用户要求的其他交付。",
   "trigger_cases": [
     {
@@ -228,6 +228,30 @@
       "expect_visualization": false,
       "channel_hint": "text",
       "reason": "遵守用户要求的文字格式"
+    },
+    {
+      "id": "new-shareable-card",
+      "type": "positive",
+      "input": "把上面这组数据做成一张我能发到群里的卡片",
+      "expect_visualization": true,
+      "channel_hint": "html-widget",
+      "reason": "明确要求可分享卡片：需要一句话主张、三个证据和出处，而不是再画一张坐标轴"
+    },
+    {
+      "id": "new-poster",
+      "type": "positive",
+      "input": "做个黎曼猜想的海报，要高糊那种",
+      "expect_visualization": true,
+      "channel_hint": "html-widget",
+      "reason": "海报属于海报形态：主标题 36–72px、正文 ≥16px、按方言库选色，必要时叠 WebGL 底"
+    },
+    {
+      "id": "newnear-numeric-only",
+      "type": "negative",
+      "input": "只要这三个数的最新值，别画图",
+      "expect_visualization": false,
+      "channel_hint": "markdown-table",
+      "reason": "用户显式拒绝可视化，且信息量只够一行数字"
     }
   ]
 }

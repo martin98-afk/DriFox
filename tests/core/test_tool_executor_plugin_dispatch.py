@@ -51,7 +51,6 @@ class _FakeBuiltinTools:
         self.workdir = workdir
         self._mcp_manager = _FakeMcpManager(connected=False)
         self._lsp_tools = None
-        self.gitee_upload = None
         self._team_window_id = ""
         self._team_agent_name = ""
 
@@ -204,6 +203,18 @@ class TestErrorPaths:
         assert not r.success
         assert "Missing required arguments" in r.error
         assert "command" in r.error
+
+    @pytest.mark.parametrize(
+        ("spec", "allowed"),
+        [({"type": "array"}, True), ({"type": "array", "minItems": 1}, False), ({"type": "string"}, False)],
+    )
+    def test_empty_required_array(self, spec, allowed):
+        schema = _schema("t_array", required=["items"])
+        schema["function"]["parameters"]["properties"]["items"] = spec
+        _register("t_array", schema, lambda **kwargs: "ok")
+        executor = _new_executor()
+        assert executor.execute("t_array", {"items": []}).success is allowed
+        assert not executor.execute("t_array", {}).success
 
     def test_required_satisfied_passes(self):
         """required 参数齐全 → 正常执行（不误报缺失）"""

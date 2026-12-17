@@ -18,8 +18,27 @@ def _ctx(tmp_path):
 def test_schema_contract():
     fn = _mod._SCHEMA["function"]
     assert fn["name"] == "show_artifacts"
-    assert fn["parameters"]["required"] == ["paths"]
-    assert fn["parameters"]["properties"]["paths"]["type"] == "array"
+    assert fn["parameters"]["required"] == ["items"]
+    item_schema = fn["parameters"]["properties"]["items"]["items"]
+    assert item_schema["type"] == "object"
+    assert item_schema["required"] == ["path", "description"]
+
+
+def test_items_carry_description(tmp_path):
+    a = tmp_path / "a.png"
+    a.write_bytes(b"x" * 3)
+    b = tmp_path / "b.md"
+    b.write_text("hi", encoding="utf-8")
+    r = _mod._show_impl(
+        _ctx(tmp_path),
+        items=[
+            {"path": "a.png", "description": "近 12 个月销售趋势图"},
+            {"path": str(b), "description": "完整分析报告"},
+        ],
+    )
+    assert r.success
+    assert [i["description"] for i in r.artifacts] == ["近 12 个月销售趋势图", "完整分析报告"]
+    assert "近 12 个月销售趋势图" in r.content
 
 
 def test_multiple_paths_mounted(tmp_path):

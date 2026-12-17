@@ -1,0 +1,72 @@
+# -*- coding: utf-8 -*-
+"""回归测试：MCP 网页列表的开关 key 必须被写入分发识别
+
+背景（根因）：
+- 用户反馈「设置里的 MCP 开关没反应」。
+- 行开关由 _mcp_item 生成，key 为 ``mcp:{name}``；而 values_provider
+  与 writers 使用的是 ``mcp_on:{name}``。点击后 bridge.setValue 带着
+  ``mcp:{name}`` 进来，_write_mcp_value 不匹配任何分支直接 return，
+  配置与连接都不变；界面开关却在 JS 侧已翻转，看起来像「点了没反应」。
+- 同时 values 的 key 与开关 key 不一致，重建后初始态只能依赖 item.checked。
+
+修复：行开关 key 统一为 ``mcp_on:{name}``，与 values/writer 对齐。
+"""
+
+import sys
+from unittest.mock import MagicMock
+
+import pytest
+from PyQt5.QtWidgets import QApplication
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _qapp():
+    return QApplication.instance() or QApplication(sys.argv)
+
+
+def _make_card():
+    """绕过重量级 __init__，只保留被测方法用到的状态"""
+    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    card.cfg = MagicMock()
+    card.cfg.mcp_enabled.value = True
+    bridge = MagicMock()
+    card._mcp_bridge = lambda: bridge
+    card._mcp_icon_uri = lambda data: ""
+    return card, bridge
+
+
+def _make_item(card, name="srv1", enabled=True):
+    from app.widgets.cards.settings.mcp_setting_card import MCPServerRow
+
+    data = {"name": name, "type": "stdio", "command": "echo", "enabled": enabled}
+    return card._mcp_item(data, True, {}, MCPServerRow)
+
+
+def test_server_switch_key_routes_to_enabled_changed():
+    card, bridge = _make_card()
+    item = _make_item(card)
+
+    card._write_mcp_value(item["key"], "false")
+
+    bridge._on_enabled_changed.assert_called_once_with("srv1", False)
+
+
+def test_server_switch_key_matches_values_key():
+    card, _bridge = _make_card()
+    item = _make_item(card)
+
+    values = {"mcp_global": True, "mcp_on:srv1": True}
+
+    assert item["key"] in values, (
+        f"开关 key {item['key']!r} 不在 values 里，重建后初始态读不到权威值"
+    )
+
+
+def test_global_switch_key_routes_to_global_switch():
+    card, bridge = _make_card()
+
+    card._write_mcp_value("mcp_global", "false")
+
+    bridge._on_global_switch.assert_called_once_with(False)

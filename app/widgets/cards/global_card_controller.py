@@ -53,7 +53,7 @@ class GlobalCardController:
 
         # ── 懒构建的全局卡片实例 ──
         self._settings_popup = None
-        # 构建中标志：LLMSettingsCard 构造链（GiteeCard/Hook/MCP 子卡刷新）含
+        # 构建中标志：LLMSettingsCard 构造链（Hook/MCP 子卡刷新）含
         # QCoreApplication.processEvents()，事件重入可能再次进入 ensure_settings_popup。
         # 若不加保护，会在 _settings_popup 赋值前递归构建多张设置卡（P024：重叠显示）。
         self._settings_popup_building = False
@@ -86,11 +86,6 @@ class GlobalCardController:
         self._mcp_edit_popup = None
         self._diff_viewer_card = None
         self._chart_viewer_card = None
-        # Gitee 绑定提醒去重标记：仅 tab 管理器初始化后提示一次，不随每个对话窗口重复弹出
-        self._gitee_reminder_shown = False
-        # Gitee token 失效提醒去重标记：与 _gitee_reminder_shown 独立并存，
-        # 失效事件（syncDone 含"已失效"）进程级只弹一次
-        self._gitee_token_invalid_reminder_shown = False
 
     # ───────────────────────────────────────────────────────────
     # 窗口辅助
@@ -172,6 +167,19 @@ class GlobalCardController:
                 result.append(w)
         return result
 
+    def bind_ability_owner(self, page):
+        """每个窗口的能力页各自持有桥，编辑结果应回到发起页。"""
+        import weakref
+
+        self._ability_page = weakref.ref(page)
+
+    def _ability_owner(self):
+        from PyQt5 import sip
+
+        ref = getattr(self, "_ability_page", None)
+        page = ref() if ref else None
+        return page if page is not None and not sip.isdeleted(page) else self._settings_popup
+
     def _close_edit_card(self, card_id: str) -> None:
         """关闭编辑卡：移除对话窗口顶部 replace tab + 隐藏卡片 + 显示设置面板
 
@@ -188,6 +196,11 @@ class GlobalCardController:
         self._card_manager.hide_card(card_id, GLOBAL_WINDOW_ID)
         if card_id in ("provider_picker", "provider_edit"):
             self._release_provider_edit_form()
+        if card_id in ("mcp_edit", "hook_edit") and getattr(self, "_ability_page", None):
+            owner = self._ability_owner()
+            if owner is not None and owner is not self._settings_popup:
+                owner.reveal()
+                return
         if card_id != "provider_picker" or self._return_to_settings_after_picker:
             self._card_manager.show_card("settings", GLOBAL_WINDOW_ID)
 
@@ -313,20 +326,14 @@ class GlobalCardController:
             self._settings_popup.raise_()
             self._settings_popup.activateWindow()
 
-    def open_gitee_settings(self):
-        """从引导页进入同一个账户卡，复用仓库选择、授权中止与结果提示。"""
-        self.open_settings("provider")
-        popup = self._settings_popup
-        popup._page_widgets["provider"].ensureWidgetVisible(popup.giteeCard)
-        if not self.cfg.gitee_bound.value:
-            popup.giteeCard._on_bind()
+    def open_personal_settings(self):
+        self.open_settings("personal")
+        self._settings_popup.personalInfoPage.setFocus()
 
     def open_secret_settings(self):
-        self.open_settings("provider")
-        popup = self._settings_popup
-        card = popup.secretModeCard
-        card.setExpand(True)
-        popup._page_widgets["provider"].ensureWidgetVisible(card.card)
+        self.open_settings("personal")
+        page = self._settings_popup.personalInfoPage
+        page.call_js("openEncryption")
 
     def on_settings_config_changed(self):
         """外观设置变更 → 刷新所有窗口的模型列表 + 批量主题刷新"""
@@ -346,12 +353,12 @@ class GlobalCardController:
         if self._provider_edit_card is not None:
             return
         from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from app.widgets.cards.settings.provider_edit_web_card import ProviderEditWebCard
 
         self._provider_edit_card = BaseSettingsCard("供应商配置", icon_svg="大模型", parent=self._tab_manager)
         self._provider_edit_card.setMinimumHeight(300)
         self._provider_edit_card.set_height_mode("content")
-        self._provider_edit_popup = ProviderEditCard(parent=self._provider_edit_card)
+        self._provider_edit_popup = ProviderEditWebCard(parent=self._provider_edit_card)
         # P0 回退：760 限宽系美化批自拟参数，用户否决——表单恢复铺满容器
         self._provider_edit_popup.saved.connect(
             lambda name, info: self._on_provider_edit_saved(name, info, is_new=True)
@@ -420,7 +427,9 @@ class GlobalCardController:
             # 每次进入卡片墙视图都按当前注册表重建：provider 插件热装/卸载
             # 后注册表已变，懒构建的旧快照必须丢弃（装完插件再打开必是新内容）
             wall.rebuild()
-            layout.addWidget(wall)
+            # 顶对齐：内容区 QVBoxLayout 在唯一子项不可扩展时会把它垂直居中，
+            # 短页面（筛选后的列表/精简表单）就出现上下大留白
+            layout.addWidget(wall, 0, Qt.AlignTop)
             wall.show()
             card.clear_save_button()
             # 卡片墙是唯一层级：标题即可，无需面包屑
@@ -428,7 +437,7 @@ class GlobalCardController:
         else:
             form = self._provider_edit_popup
             if form is not None:
-                layout.addWidget(form)
+                layout.addWidget(form, 0, Qt.AlignTop)
                 form.show()
                 card.set_save_button_handler(form._on_save)
                 card.set_breadcrumb(
@@ -502,12 +511,12 @@ class GlobalCardController:
             origin: 回退来源，"picker"=卡片墙 / "settings"=设置卡服务商页
             title: 面包屑当前项文本（「添加: xxx」/「编辑: xxx」）
         """
-        from app.widgets.cards.settings.provider_edit_card import ProviderEditCard
+        from app.widgets.cards.settings.provider_edit_web_card import ProviderEditWebCard
 
         self._ensure_provider_picker_card()
         # 旧表单销毁（每次进入都重建——现状语义，表单状态不跨次保留）
         self._release_provider_edit_form()
-        self._provider_edit_popup = ProviderEditCard(
+        self._provider_edit_popup = ProviderEditWebCard(
             provider_name=provider_name,
             provider_info=provider_info,
             is_new=is_new,
@@ -659,10 +668,10 @@ class GlobalCardController:
         self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
         self._hook_edit_card.set_title("添加 Hook", icon_svg="hooks")
         hm = None
-        if self._settings_popup is not None:
+        if self._ability_owner() is not None:
             # [懒态守卫 #39b] hooks 页未进入时 hookListCard=None，此时编辑卡无
             # hook_manager 可用（HookEditCard 自带空管理器降级）
-            hook_card = self._settings_popup.hookListCard
+            hook_card = self._ability_owner().hookListCard
             if hook_card is not None:
                 hm = hook_card._hook_manager
         self._hook_edit_popup = HookEditCard(parent=self._hook_edit_card, hook_manager=hm)
@@ -685,9 +694,9 @@ class GlobalCardController:
         self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
         self._hook_edit_card.set_title("编辑 Hook", icon_svg="hooks")
         hm = None
-        if self._settings_popup is not None:
+        if self._ability_owner() is not None:
             # [懒态守卫 #39b] 同添加编辑路径
-            hook_card = self._settings_popup.hookListCard
+            hook_card = self._ability_owner().hookListCard
             if hook_card is not None:
                 hm = hook_card._hook_manager
         self._hook_edit_popup = HookEditCard(hook_data=hook_data, parent=self._hook_edit_card, hook_manager=hm)
@@ -706,9 +715,9 @@ class GlobalCardController:
         """Hook 保存回调（全局生效 + 广播所有窗口后端重载）"""
         self._close_edit_card("hook_edit")
 
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        hook_card = self._settings_popup.hookListCard
+        hook_card = self._ability_owner().hookListCard
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 编辑卡无从打开 → 残留回调安全早退
             self._close_edit_card("hook_edit")
@@ -864,9 +873,9 @@ class GlobalCardController:
     def _on_mcp_edit_saved(self, server_data: dict):
         """MCP 编辑保存回调（全局 PluginManager 落盘 + 刷新全局列表）"""
         self._close_edit_card("mcp_edit")
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        mcp_card = self._settings_popup.mcpListCard
+        mcp_card = self._ability_owner().mcpListCard
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：编辑卡只能从 MCP 页打开，懒态下本回调
             # 无从触发；防御时序（进页前收到残留回调）不炸
@@ -891,9 +900,9 @@ class GlobalCardController:
     def _on_mcp_edit_closed(self):
         """MCP 编辑关闭回调"""
         self._close_edit_card("mcp_edit")
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        mcp_card = self._settings_popup.mcpListCard
+        mcp_card = self._ability_owner().mcpListCard
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：同 _on_mcp_edit_saved
             return
@@ -1002,9 +1011,9 @@ class GlobalCardController:
 
     def _on_hook_toggled(self):
         """Hook 开关/增删 → 刷新全局列表 + 各窗口后端重载"""
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        hook_card = self._settings_popup.hookListCard
+        hook_card = self._ability_owner().hookListCard
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 无列表可刷新，安全早退
             return
@@ -1022,9 +1031,9 @@ class GlobalCardController:
 
     def _on_hook_toggled_light(self, hook_id: str, enabled: bool):
         """Hook 单项开关同步 → 仅更新全局列表 Switch 状态"""
-        if self._settings_popup is None:
+        if self._ability_owner() is None:
             return
-        hook_card = self._settings_popup.hookListCard
+        hook_card = self._ability_owner().hookListCard
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 无 Switch 可同步，安全早退
             return
@@ -1040,141 +1049,13 @@ class GlobalCardController:
         return
 
     # ───────────────────────────────────────────────────────────
-    # Gitee 绑定提醒（原 main_widget 逻辑，迁移到全局作用域）
-    # ───────────────────────────────────────────────────────────
-
-    def check_gitee_sync_reminder(self):
-        """启动后检查：未绑定 Gitee 且提醒开启时，弹 InfoBar 引导绑定
-
-        全局去重：多个对话窗口都会在初始化后延迟调用本方法，
-        仅首次真正弹出一次，后续窗口调用直接跳过。
-        """
-        if self._gitee_reminder_shown:
-            return
-        # 先做零成本短路判断再考虑构建设置弹窗：已绑定/已关提醒的用户
-        # 启动期不该为弹不出的提醒垫付 LLMSettingsCard 的 ~500ms 构建开销
-        # （MainThreadWatchdog 实证 2026-10-30，已绑定用户启动 idle 期被
-        # 白构一次完整设置大卡）。提醒本体是 InfoBar，不依赖设置弹窗；
-        # 点「立即绑定」走 open_settings() 内部懒构建，语义不变。
-        if self.cfg.gitee_bound.value:
-            return
-        if not self.cfg.gitee_sync_remind.value:
-            return
-
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QWidget, QHBoxLayout
-        from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PrimaryPushButton, PushButton
-
-        from app.widgets.cards.reminder_icon import ReminderIcon
-
-        infobar = InfoBar(
-            icon=InfoBarIcon.INFORMATION,
-            title="绑定 Gitee 账号",
-            content=("• 配置与自定义插件自动备份，仅自己可见\n• 会话记录与项目文件分享可选择公开或私有仓库\n"),
-            orient=Qt.Vertical,
-            isClosable=True,
-            duration=-1,
-            position=InfoBarPosition.BOTTOM,
-            parent=self._tab_manager,
-        )
-        infobar.iconWidget.icon = ReminderIcon()
-
-        btn_container = QWidget()
-        btn_layout = QHBoxLayout(btn_container)
-        btn_layout.setContentsMargins(0, 0, 0, 0)
-        btn_layout.setSpacing(8)
-
-        btn_bind = PrimaryPushButton("立即绑定")
-        btn_bind.setFixedWidth(90)
-        btn_bind.clicked.connect(lambda: self.open_gitee_bind_from_reminder(infobar))
-        btn_layout.addWidget(btn_bind)
-
-        btn_dismiss = PushButton("不再提醒")
-        btn_dismiss.setFixedWidth(90)
-        btn_dismiss.clicked.connect(lambda: self._dismiss_gitee_reminder(infobar))
-        btn_layout.addWidget(btn_dismiss)
-
-        infobar.widgetLayout.addWidget(btn_container, 0, Qt.AlignRight)
-        infobar.show()
-        self._gitee_reminder_shown = True
-
-    def _dismiss_gitee_reminder(self, infobar):
-        """提醒中点击「不再提醒」：持久化设置并关闭"""
-        self.cfg.set(self.cfg.gitee_sync_remind, False, save=True)
-        infobar.close()
-
-    def check_gitee_token_invalid_reminder(self):
-        """Gitee token 真失效（invalid_grant）时弹出「重新绑定」提醒
-
-        触发源：ConfigSyncService.syncDone(False, "Gitee token 已失效，请重新绑定")。
-        该事件仅在曾绑定过（进入过 token 刷新流程）时才会发出——未绑定时
-        ConfigSync 只会发"未绑定 Gitee，跳过同步"，因此"曾绑定过"由事件本身
-        保证，此处无需再检查 gitee_bound（失效时已被 ConfigSync 清为 False）。
-
-        全局去重：多窗口都会收到 syncDone 并调用本方法，仅首次真正弹出。
-        """
-        if self._gitee_token_invalid_reminder_shown:
-            return
-        # 不做设置弹窗存在性门槛：提醒本体是 InfoBar（不依赖弹窗），
-        # 点「重新绑定」走 open_settings() 内部懒构建。原 None 即静默
-        # return 会让「启动后从未打开过设置卡」的用户收不到失效提醒
-        # （check_gitee_sync_reminder 不再启动期预构建后此场景成为常态）。
-        if not self.cfg.gitee_sync_remind.value:
-            return
-
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QWidget, QHBoxLayout
-        from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PrimaryPushButton, PushButton
-
-        infobar = InfoBar(
-            icon=InfoBarIcon.ERROR,
-            title="Gitee 绑定已失效",
-            content="Gitee token 已失效，请重新绑定以恢复配置同步",
-            orient=Qt.Vertical,
-            isClosable=True,
-            duration=-1,
-            position=InfoBarPosition.BOTTOM,
-            parent=self._tab_manager,
-        )
-
-        btn_container = QWidget()
-        btn_layout = QHBoxLayout(btn_container)
-        btn_layout.setContentsMargins(0, 0, 0, 0)
-        btn_layout.setSpacing(8)
-
-        btn_bind = PrimaryPushButton("重新绑定")
-        btn_bind.setFixedWidth(90)
-        btn_bind.clicked.connect(lambda: self.open_gitee_bind_from_reminder(infobar))
-        btn_layout.addWidget(btn_bind)
-
-        btn_dismiss = PushButton("不再提醒")
-        btn_dismiss.setFixedWidth(90)
-        btn_dismiss.clicked.connect(lambda: self._dismiss_gitee_reminder(infobar))
-        btn_layout.addWidget(btn_dismiss)
-
-        infobar.widgetLayout.addWidget(btn_container, 0, Qt.AlignRight)
-        infobar.show()
-        self._gitee_token_invalid_reminder_shown = True
-
-    def open_gitee_bind_from_reminder(self, infobar):
-        """提醒中点击「立即绑定」：关闭提醒，打开设置定位到 Gitee 卡片"""
-        infobar.close()
-        self.open_settings()
-        if self._settings_popup is not None:
-            scroll_bar = self._settings_popup.scroll_area.verticalScrollBar()
-            scroll_bar.setValue(0)
-
-    # ───────────────────────────────────────────────────────────
-    # 其他窗口打开系统卡片时，隐藏全局卡片（避免层级叠加）
-    # ───────────────────────────────────────────────────────────
-
     def hide_all_global_cards(self):
         """隐藏所有全局卡片（供 per-window 系统卡片互斥时调用）"""
         for cid in ("settings", "provider_edit", "hook_edit", "mcp_edit", "diff_viewer", "sub_agent_session"):
             self._card_manager.hide_card(cid, GLOBAL_WINDOW_ID)
 
     def invalidate_settings_popup(self):
-        """销毁设置弹窗，下次打开时重建（配置从 Gitee 恢复后调用）
+        """销毁设置弹窗，下次打开时重建（配置从 云端恢复后调用）
 
         所有子卡片（provider/MCP/gateway/font 等）会在重建时从 Settings
         读取最新值，无需逐卡片手动刷新。

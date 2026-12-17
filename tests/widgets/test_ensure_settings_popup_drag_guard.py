@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """回归测试：拖动窗口期间 ensure_settings_popup 不得同步构建设置卡
 
-背景（2026-09-01 [DRAG-POS] 日志定位）：启动后 5s 的 gitee 绑定提醒定时器
+背景（2026-09-01 [DRAG-POS] 日志定位）：启动后 5s 的 旧版账户提醒定时器
 若恰逢用户正在拖动标题栏 → ensure_settings_popup 同步构造 LLMSettingsCard
 → 构造链（MCPListSettingCard._refresh 的 processEvents）干扰焦点/捕获
 → Windows 取消 SC_MOVE 模态循环 → 窗口被系统弹回拖动起点，

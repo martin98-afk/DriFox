@@ -1,0 +1,825 @@
+# -*- coding: utf-8 -*-
+"""设置页的 Servo 渲染区块（设置页 Web 化试点）。
+
+页面用 schema 声明，`_document()` 生成 HTML；配置读写与动作经 QWebChannel
+（复用 `LocalDocumentTransport`）回 Python。迁一张设置页只需要写 schema，
+不碰 HTML 拼装。
+
+schema 形状::
+
+    {
+        "sections": [
+            {"title": "分区标题", "rows": [
+                {"type": "switch", "key": "auto_check_update",
+                 "title": "自动检查更新", "desc": "启动时自动检测新版本"},
+                {"type": "button", "action": "check_update",
+                 "title": "手动检查更新", "desc": "点击按钮检查新版本", "label": "检查"},
+            ]},
+        ]
+    }
+
+宿主约定：区块自身高度跟随内容（JS 回报 -> setFixedHeight），外层滚动交给
+SystemCardFrame 的 ScrollArea。内容高度超过 Servo 单帧纹理/面积上限时
+（外观页主题墙实测 17019px），区块压回一屏并改为区块内滚动，避免
+WebRender 创建超大表面直接 panic。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Callable
+
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSlot
+from PyQt5.QtWebChannel import QWebChannel
+from PyQt5.QtWidgets import QAbstractScrollArea, QVBoxLayout, QWidget
+from loguru import logger
+
+from app.utils.scroll_tuning import scroll_wheel_to
+from app.utils.web_channel_client import web_channel_script
+from app.widgets.servo_channel import LocalDocumentTransport
+from app.widgets.servo_view import ServoView, chat_servo_owner
+from app.widgets.web_title_bar import install_web_title_bar
+
+_CSP = (
+    "<meta http-equiv=\"Content-Security-Policy\" content=\""
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data:; form-action 'none'; base-uri 'none';\">"
+)
+
+
+def _css_surface() -> str:
+    """卡片内容区实底色（与 SystemCardFrame._apply_content_surface 同源）
+
+    页面本体透明（共享宿主只接受透明文档），这个色只用于需要与背景形成
+    对比的控件（如开启态开关的滑块）。
+    """
+    from app.utils.design_tokens import Colors, opaque_surface_color
+
+    try:
+        color = opaque_surface_color(
+            fg=Colors.CARD_BG.format(alpha=255), alpha=230, backdrop=Colors.CONTENT_BG
+        )
+        return color.name()
+    except Exception as e:  # noqa: BLE001 - 取色失败退主题面板色，不至于黑屏
+        logger.warning(f"[WebSettings] 内容区取色失败: {e}")
+        return "#212126"
+
+
+def _theme_css() -> str:
+    """当前主题 -> :root 变量（键名与主题 colors 段一致）"""
+    from app.utils.design_tokens import BorderRadius, current_theme
+
+    theme = current_theme()
+    pairs = (
+        ("--surface", _css_surface()),
+        ("--panel", theme.get("card_bg_solid", "rgba(33,33,38,250)")),
+        ("--border", theme.get("border", "#3d3d3d")),
+        ("--border-strong", theme.get("border_accent", "#f59e0b")),
+        ("--text", theme.get("text_primary", "#ffffff")),
+        ("--text-secondary", theme.get("text_secondary", "rgba(255,255,255,.5)")),
+        ("--text-muted", theme.get("text_muted", "rgba(255,255,255,.35)")),
+        ("--accent", theme.get("accent", "#f59e0b")),
+        ("--switch-knob", _knob_color()),
+        ("--chevron", _CHEVRON),
+        ("--hover", theme.get("hover_bg", "rgba(255,255,255,.08)")),
+        ("--selected", theme.get("selected_bg", "rgba(255,255,255,.14)")),
+        # 细项区底色：深色主题用微亮、浅色主题用微暗，都是「下沉一层」的语义
+        ("--sunken", "rgba(255, 255, 255, .035)" if _is_dark() else "rgba(0, 0, 0, .03)"),
+    )
+    body = "; ".join(f"{k}: {v}" for k, v in pairs)
+    return f":root {{ {body}; {BorderRadius.CSS_VARS} }}"
+
+
+def _knob_color() -> str:
+    """开关滑块色：accent 很亮（如纯白主题）时用深色滑块，否则白色
+
+    轨道跟 accent 走，滑块必须和轨道拉开明度差，否则整个开关糊成一块。
+    """
+    from app.utils.design_tokens import current_theme
+
+    accent = str(current_theme().get("accent", "#f59e0b")).strip().lstrip("#")
+    if len(accent) == 3:
+        accent = "".join(c * 2 for c in accent)
+    try:
+        r, g, b = int(accent[0:2], 16), int(accent[2:4], 16), int(accent[4:6], 16)
+    except (ValueError, IndexError):
+        return "#ffffff"
+    return "#1b1c20" if 0.2126 * r + 0.7152 * g + 0.0722 * b > 200 else "#ffffff"
+
+
+def _font_css() -> str:
+    """用户字号/字体 -> body 对齐 QWidget 的文字基准"""
+    from app.utils.design_tokens import _get_global_font, scale_font_size
+
+    # Qt 的系统字体名在网页中可能不可用，显式提供中英文无衬线后备字体。
+    family = json.dumps(_get_global_font(), ensure_ascii=False)
+    return (
+        f"body {{ font-family: {family}, 'PingFang SC', 'Microsoft YaHei', sans-serif;"
+        f" font-size: {scale_font_size(13)}px; }}"
+    )
+
+
+_CHEVRON = (
+    "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' "
+    "viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.4' "
+    "stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\")"
+)
+
+
+
+def _is_dark() -> bool:
+    """当前生效深浅（决定 color-scheme，原生 select/滚动条跟着走）"""
+    from app.utils.config import Settings
+
+    try:
+        return not bool(Settings.get_instance().ui_light_mode.value)
+    except Exception:  # noqa: BLE001 - 配置未就绪时按深色兜底
+        return True
+
+
+def _document(
+    schema: dict,
+    *,
+    extra_style: str = "",
+    extra_script: str = "",
+    auto_connect: bool = True,
+) -> str:
+    """按 schema 里出现的行类型拼装样式与脚本（各页模块自注册渲染器）"""
+    from app.widgets.cards.settings.web_pages import build_document_parts
+
+    scheme = "dark" if _is_dark() else "light"
+    style, script = build_document_parts(schema)
+    if not auto_connect:
+        # 专用脚本需要先覆盖 connectSettings，再由它发起唯一的通道连接。
+        # 否则通用脚本会在 extra_script 加载前渲染空状态并覆盖页面占位。
+        script = script.replace(
+            "if (window.qt && qt.webChannelTransport) window.connectSettings(qt.webChannelTransport);",
+            "",
+        )
+    return (
+        "<!DOCTYPE html><html style=\"color-scheme:" + scheme + "\"><head>"
+        + _CSP
+        + '<meta charset="utf-8">'
+        + '<style id="theme">'
+        + _theme_css()
+        + "\n"
+        + _font_css()
+        + "</style>"
+        + "<style>"
+        + style + "\n" + extra_style
+        + "</style></head><body>"
+        + '<main id="root"></main>'
+        + "<script>" + web_channel_script() + "</script>"
+        + "<script>"
+        + script + "\n" + extra_script
+        + "</script>"
+        + "</body></html>"
+    )
+
+
+def _committed_height_for(content: int, cap: int, viewport: int) -> tuple[int, bool]:
+    """内容高度 → (提交高度, 是否改为区块内滚动)
+
+    超过 Servo 单帧纹理上限时必须把视图压回一屏，让网页自己滚；
+    否则 WebRender 创建超大表面会直接 panic。
+    """
+    if content > cap:
+        return max(320, int(viewport) - 4), True
+    return int(content), False
+
+
+class _WheelForwarder(QObject):
+    """把 ServoView 上的滚轮/触摸板事件转给外层滚动区。
+
+    Web 区块高度贴合内容，页面自身永远不可滚；不转发的话 wheel 被
+    ServoView accept，外层 ScrollArea 的接管器收不到，整页只剩滚轮能用、
+    触摸板滑不动（实测：更新页因为下方还有 QWidget 卡片所以正常）。
+
+    例外：下拉菜单展开时滚轮一律留给页面。转给外层会触发 QScrollArea
+    滚动 + ServoView 重绘，Servo 侧弹出层被重置，菜单直接消失。
+    """
+
+    def __init__(self, view: QWidget, page: "SettingsWebPage"):
+        super().__init__(view)
+        self._view = view
+        self._page = page
+        # 超长页面改为区块内滚动时置 False：wheel 留给 Servo 自己滚文档
+        self.enabled = True
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
+        if not self.enabled or event.type() != QEvent.Wheel:
+            return False
+        if self._page.menu_open:
+            return False
+        area = self._outer_area()
+        if area is None:
+            return False
+        return scroll_wheel_to(area, event)
+
+    def _outer_area(self) -> QAbstractScrollArea | None:
+        widget = self._view.parentWidget()
+        while widget is not None:
+            if isinstance(widget, QAbstractScrollArea):
+                return widget
+            widget = widget.parentWidget()
+        return None
+
+
+class SettingsPageBridge(QObject):
+    """JS -> Python 通道：读状态、写配置、触发动作、回报高度"""
+
+    def __init__(self, page: "SettingsWebPage"):
+        super().__init__(page)
+        self._page = page
+
+    @pyqtSlot(result=str)
+    def state(self) -> str:
+        try:
+            return json.dumps(self._page.snapshot(), ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001 - JS 侧按空状态兜底
+            logger.warning(f"[WebSettings] 状态序列化失败: {e}")
+            return "{}"
+
+    @pyqtSlot(str, str)
+    def setValue(self, key: str, value: str) -> None:
+        self._page.apply_value(key, value)
+
+    @pyqtSlot(str)
+    def invoke(self, action: str) -> None:
+        self._page.run_action(action)
+
+    @pyqtSlot(str, result=str)
+    def pluginIndex(self, key: str) -> str:
+        """细项搜索索引：首次搜索时按需构建（全量枚举约 400ms，不能进首屏）"""
+        try:
+            return json.dumps(self._page.index_payload(key), ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001 - 索引失败退化为只搜插件/组件名
+            logger.warning(f"[WebSettings] 搜索索引构建失败: {e}")
+            return "{}"
+
+    @pyqtSlot(str, str, result=str)
+    def detail(self, key: str, name: str) -> str:
+        """技能等条目的详情（HTML + 文件清单）"""
+        try:
+            return json.dumps(self._page.detail_payload(key, name), ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[WebSettings] 读取详情失败 {key}:{name}: {e}")
+            return json.dumps({"error": "读取失败"}, ensure_ascii=False)
+
+    @pyqtSlot(str, str, str, result=str)
+    def detailFile(self, key: str, name: str, rel: str) -> str:
+        """详情内单个文件内容"""
+        try:
+            return json.dumps(self._page.file_payload(key, name, rel), ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[WebSettings] 读取文件失败 {key}:{name}:{rel}: {e}")
+            return json.dumps({"error": "读取失败"}, ensure_ascii=False)
+
+
+    @pyqtSlot(int)
+    def reportHeight(self, height: int) -> None:
+        self._page.commit_height(height)
+
+    @pyqtSlot(int)
+    def setScrollTop(self, y: int) -> None:
+        """内滚页面持续上报 scrollTop（切走重建后据此恢复）"""
+        self._page._inner_scroll_top = max(0, int(y))
+
+    @pyqtSlot(bool)
+    def setMenuOpen(self, opened: bool) -> None:
+        """下拉展开时 wheel 一律留给页面，不转给外层
+
+        转给外层会让 QScrollArea 滚动、ServoView 重绘，Servo 的弹出层随之
+        被重置，表现为「滚一下下拉就没了」。菜单开着时页面不滚是可接受的。
+        """
+        self._page.menu_open = bool(opened)
+
+
+class SettingsWebPage(QWidget):
+    """一张设置页的 Servo 渲染区块。
+
+    schema 提供静态结构，``values_provider`` 返回当前配置快照，
+    ``writers`` 把 key 映射到写配置回调，``actions`` 映射动作名到回调。
+    """
+
+    _CHANNEL_OBJECT = "settings"
+    _CONNECT_FUNCTION = "connectSettings"
+    _VIEW_RETENTION_MS = 8000
+
+    def __init__(
+        self,
+        schema: dict,
+        *,
+        values_provider: Callable[[], dict[str, Any]],
+        writers: dict[str, Callable[..., None]],
+        actions: dict[str, Callable[..., None]] | None = None,
+        index_providers: dict[str, Callable[[], Any]] | None = None,
+        detail_providers: dict[str, Callable[[str], Any]] | None = None,
+        file_providers: dict[str, Callable[[str, str], Any]] | None = None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._schema = schema
+        self._values_provider = values_provider
+        self._writers = writers
+        self._actions = actions or {}
+        self._index_providers = index_providers or {}
+        self._detail_providers = detail_providers or {}
+        self._file_providers = file_providers or {}
+        self._committed_height = 0
+        self._content_height = 0
+        # 这份内容高度是按哪个宽度量出来的。宽度变了它就成了过期值：
+        # 撑出去只会留一截空白，还逼 Servo 合成与内容不符的大表面
+        # （实测桥回执 53ms -> 1170ms）。等 JS 回报新宽度下的高度再提交。
+        self._content_width = 0
+        self._width_sync_pending = False
+        self._deferred_height: tuple[int, int] | None = None
+        self._height_timer = QTimer(self)
+        self._height_timer.setSingleShot(True)
+        self._height_timer.timeout.connect(self._flush_deferred_height)
+        self._inner_scroll = False
+        self._applying_height = False
+        self._hooked_viewport = None
+        self.menu_open = False
+        self._loading = False
+        self._pending_load = False
+        # 切走后短暂保留 view：快速返回可复用，超时后销毁以回收资源
+        self._suspended = False
+        # resume 占位：切回时先保持上次高度，避免首帧（空文档）把布局抽扁
+        self._placeholder_height = 0
+        self._resume_until = 0.0
+        self._watched_scroll_area: QAbstractScrollArea | None = None
+        self._suspend_timer = QTimer(self)
+        self._suspend_timer.setSingleShot(True)
+        self._suspend_timer.setInterval(self._VIEW_RETENTION_MS)
+        self._suspend_timer.timeout.connect(self._suspend_view)
+        # 滚动位置：切走时记住，切回重建后恢复（外层滚动条 + 内滚 scrollTop）
+        self._saved_scroll = 0
+        self._saved_inner_scroll = 0
+        self._inner_scroll_top = 0
+        self._scroll_restore = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self._layout = layout
+
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._create_view()
+        self.load()
+
+    def _create_view(self) -> None:
+        """建 Servo view + 通道（首次构造与 resume 共用）"""
+        # 复用全应用共享的 Servo 宿主（与聊天正文同一个进程），不再为设置页
+        # 单开进程。chat_servo_owner 在 DRIFOX_SHARED_SERVO=0 时返回 None，
+        # 此时 ServoView 自动退回独立进程。
+        self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
+        self._layout.addWidget(self._view, 1)
+        self._wheel_forwarder = _WheelForwarder(self._view, self)
+        self._view.installEventFilter(self._wheel_forwarder)
+        install_web_title_bar(self._view)
+
+        self._channel = QWebChannel(self)
+        self._bridge = SettingsPageBridge(self)
+        self._channel.registerObject(self._CHANNEL_OBJECT, self._bridge)
+        self._transport = LocalDocumentTransport(self._view, self._channel, self._CONNECT_FUNCTION)
+        self._view.loadFinished.connect(self._on_load_finished)
+
+    def _suspend_view(self) -> None:
+        """保留期结束后销毁 Servo view，只留 schema 与回调
+
+        实测每个网页子页常驻 20~100MB（servo 宿主专用工作集），切走不回收；
+        设置页有 12 个子页，全逛一遍可吃掉 500MB+。切页时卸掉 view，
+        回来 resume 重建（约 300ms）。
+        """
+        if self._suspended or self._view is None:
+            return
+        self._suspend_timer.stop()
+        self._suspended = True
+        self._loading = False
+        self._pending_load = False
+        self._placeholder_height = self._committed_height
+        self._committed_height = 0
+        self._content_height = 0
+        self._deferred_height = None
+        # 记住滚动位置：外层滚动条现取；内滚 scrollTop 由 JS scroll 事件持续上报
+        area = self._outer_area()
+        if area is not None:
+            self._saved_scroll = area.verticalScrollBar().value()
+        self._saved_inner_scroll = self._inner_scroll_top
+        view = self._view
+        self._view = None
+        self._transport = None
+        self._bridge = None
+        self._channel = None
+        self._wheel_forwarder = None
+        try:
+            view.setParent(None)
+            view.deleteLater()
+        except RuntimeError:
+            pass
+        self.setFixedHeight(0)
+
+    def _resume_view(self) -> None:
+        """切回：重建 view 并重载当前 schema"""
+        self._suspend_timer.stop()
+        if not self._suspended:
+            self._sync_render_visibility()
+            return
+        self._suspended = False
+        self._resume_until = time.monotonic() + 1.0
+        self._inner_scroll_top = 0
+        self._scroll_restore = self._saved_scroll
+        if self._placeholder_height:
+            self.setFixedHeight(self._placeholder_height)
+        self._create_view()
+        self.load()
+        self._sync_render_visibility()
+
+    def _watch_scroll_area(self) -> None:
+        area = self._outer_area()
+        if area is self._watched_scroll_area:
+            return
+        previous = self._watched_scroll_area
+        if previous is not None:
+            previous.verticalScrollBar().valueChanged.disconnect(self._sync_render_visibility)
+        self._watched_scroll_area = area
+        if area is not None:
+            area.verticalScrollBar().valueChanged.connect(self._sync_render_visibility)
+
+    def _sync_render_visibility(self, *_args) -> None:
+        """暂停视口外设置页的帧更新，进入视口后恢复。"""
+        view = self._view
+        if view is None or self._suspended:
+            return
+        area = self._watched_scroll_area
+        visible = self.isVisible()
+        if visible and area is not None:
+            viewport = area.viewport()
+            page_rect = QRect(self.mapTo(viewport, QPoint(0, 0)), self.size())
+            visible = page_rect.intersects(viewport.rect())
+        view.setFramesPaused(not visible)
+
+    def _run_js(self, script: str) -> None:
+        """执行页面脚本（view 已销毁时静默跳过）"""
+        view = self._view
+        if view is None:
+            return
+        try:
+            view.runJavaScript(script)
+        except RuntimeError:
+            pass
+
+    # ── 数据 ──────────────────────────────────────────────
+
+    def snapshot(self) -> dict:
+        return {"sections": self._schema.get("sections", []), "values": self._values_provider()}
+
+    def apply_value(self, key: str, value: str) -> None:
+        """写入配置；``"*"`` 是通配入口，用于 ``前缀:参数`` 这类动态键"""
+        writer = self._writers.get(key)
+        if writer is None:
+            writer = self._writers.get("*")
+            if writer is None:
+                logger.warning(f"[WebSettings] 未注册的配置键: {key}")
+                return
+            try:
+                writer(key, value)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[WebSettings] 写入 {key} 失败: {e}")
+            return
+        try:
+            writer(value)
+        except Exception as e:  # noqa: BLE001 - 写配置失败不回滚 UI 里的开关会误导
+            logger.warning(f"[WebSettings] 写入 {key} 失败: {e}")
+
+    def run_action(self, action: str) -> None:
+        """执行动作；``"*"`` 是通配入口，用于 ``prefix:参数`` 这类动态动作名"""
+        handler = self._actions.get(action)
+        if handler is None:
+            handler = self._actions.get("*")
+            if handler is None:
+                logger.warning(f"[WebSettings] 未注册的动作: {action}")
+                return
+            try:
+                handler(action)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[WebSettings] 动作 {action} 失败: {e}")
+            return
+        try:
+            handler()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[WebSettings] 动作 {action} 失败: {e}")
+
+    # ── 渲染 ──────────────────────────────────────────────
+
+    def load(self) -> None:
+        """加载文档；加载中再调用则排队，等当前文档落地后再发
+
+        ServoView.setHtml 会先删上一份临时文档再挂新的。同一帧连发两次
+        （切主题时配置信号与显式重建各来一次），第一份文档在 Servo 读完
+        之前就被删掉，页面直接报 "Opening file failed"。
+        """
+        if self._loading:
+            self._pending_load = True
+            return
+        if self._view is None:
+            return
+        self._loading = True
+        self._view.setHtml(self.document())
+        self._transport.bind_document(self._view.url())
+
+    def document(self) -> str:
+        return _document(self._schema)
+
+    def _on_load_finished(self, ok: bool) -> None:
+        self._loading = False
+        if self._saved_inner_scroll and self._view is not None:
+            # 内滚页面：重建后恢复到切走时的 scrollTop
+            self._run_js(f"window.__restoreScroll && window.__restoreScroll({int(self._saved_inner_scroll)})")
+            self._saved_inner_scroll = 0
+        if self._pending_load:
+            self._pending_load = False
+            self.load()
+
+    def reload(self) -> None:
+        """重载页面（结构变化后由宿主调用；主题刷新走 refresh_style）"""
+        self.load()
+
+    def set_writers(self, writers: dict) -> None:
+        """替换写入表（曲目/选项数量随 schema 变化时同步）"""
+        self._writers = writers
+
+    def set_schema(self, schema: dict) -> None:
+        """整体替换 schema 并重载（结构本身变了：分区增减、行数变化）"""
+        self._schema = schema
+        # 重载会丢内滚位置：把当前 scrollTop 交给加载完成后的恢复逻辑，
+        # 用户在色块墙中点主题时不会被弹回页首
+        if self._inner_scroll_top:
+            self._saved_inner_scroll = self._inner_scroll_top
+        self.load()
+
+    def set_options(self, key: str, options: list) -> None:
+        """替换某个下拉/色块组的选项并重载（主题集随深浅变化时用）
+
+        schema 是构建期快照，选项变了只能重建文档；这条路径低频（切深浅
+        模式、装插件主题），80ms 级的重载成本可以接受。
+        """
+        changed = False
+        for section in self._schema.get("sections", []):
+            for row in section.get("rows", []):
+                if row.get("key") == key:
+                    row["options"] = options
+                    changed = True
+        if changed:
+            self.load()
+
+    def refresh_style(self) -> None:
+        """主题/字号变更：只推送新的 CSS 变量，不重建文档
+
+        setHtml 会换临时文件、重启解析并闪一帧；变量改写的成本只有一次
+        runJavaScript，视觉上与 QWidget 卡片的刷新同时完成。
+        """
+        css = json.dumps(_theme_css() + "\n" + _font_css())
+        self._run_js(f"window.__applyTheme && window.__applyTheme({css})")
+
+    def push_value(self, key: str, value: Any) -> None:
+        """把某个键的权威值推回页面（写配置失败或开关被回滚时用）
+
+        界面上的开关在点击瞬间就翻过去了，配置侧若拒绝（平台不支持、UAC
+        取消），必须把它拉回来，否则用户以为改成功了。
+        """
+        self._run_js(
+            f"window.__setValue && window.__setValue({json.dumps(key)}, {json.dumps(value)})"
+        )
+
+    def push_values(self, values: dict) -> None:
+        """批量回推权威值（云同步/多窗口状态对齐）"""
+        self._run_js(
+            f"window.__setValues && window.__setValues({json.dumps(values, ensure_ascii=False)})"
+        )
+
+    def index_payload(self, key: str) -> Any:
+        """按行键构建搜索索引（懒调用，结果由 JS 侧缓存）"""
+        provider = self._index_providers.get(key)
+        return provider() if provider is not None else {}
+
+    def detail_payload(self, key: str, name: str) -> Any:
+        """按行键取条目详情（技能内容 + 文件清单）"""
+        provider = self._detail_providers.get(key)
+        return provider(name) if provider is not None else {}
+
+    def file_payload(self, key: str, name: str, rel: str) -> Any:
+        """按行键取详情内单个文件内容"""
+        provider = self._file_providers.get(key)
+        return provider(name, rel) if provider is not None else {}
+
+    def set_children(self, key: str, children: list) -> None:
+        """回填插件组件列表的懒加载细项"""
+        self._run_js(
+            "window.__setPluginChildren && window.__setPluginChildren("
+            f"{json.dumps(key)}, {json.dumps(children, ensure_ascii=False)})"
+        )
+
+    def set_status(self, key: str, text: str) -> None:
+        """更新只读状态文本"""
+        self._run_js(
+            f"window.__setStatus && window.__setStatus({json.dumps(key)}, {json.dumps(text)})"
+        )
+
+    def set_badge(self, key: str, text: str, tone: str = "off") -> None:
+        """更新状态徽章（开关联动时用）"""
+        self._run_js(
+            "window.__setBadge && window.__setBadge("
+            f"{json.dumps(key)}, {json.dumps(text)}, {json.dumps(tone)})"
+        )
+
+    def call_js(self, function: str, *args: Any) -> None:
+        """调用页面上的全局函数（增量更新专用，参数按 JSON 序列化）"""
+        payload = json.dumps(list(args), ensure_ascii=False)
+        self._run_js(f"window.{function} && window.{function}.apply(null, {payload})")
+
+    def set_list_playing(self, list_key: str, index: int) -> None:
+        """把紧凑列表里第 index 项标成「正在播放」"""
+        self._run_js(
+            f"window.__setListPlaying && window.__setListPlaying({json.dumps(list_key)}, {int(index)})"
+        )
+
+    def set_row_desc(self, key: str, desc: str) -> None:
+        """更新某一行的说明文字（播放中等瞬时状态，不写配置）"""
+        self._run_js(
+            f"window.__setRowDesc && window.__setRowDesc({json.dumps(key)}, {json.dumps(desc)})"
+        )
+
+    def set_action_state(self, action: str, busy: bool, label: str = "") -> None:
+        """切换某个动作按钮的忙碌态（长任务期间禁用并改文案）"""
+        self._run_js(
+            "window.__setActionState && window.__setActionState("
+            f"{json.dumps(action)}, {'true' if busy else 'false'}, {json.dumps(label)})"
+        )
+
+    def commit_height(self, height: int) -> None:
+        """内容高度回报：不超 Servo 单帧纹理上限，超出则改为区块内滚动
+
+        外观页这类超长页面（主题墙）实测可达 17019px，超过 WebRender
+        16384px 的物理纹理上限会直接把宿主 panic 成错误页。
+        """
+        content = max(0, int(height))
+        if content <= 0:
+            return
+        # 同高度的回报也会使之前排队的小高度失效。
+        self._deferred_height = None
+        if content == self._content_height and self.width() == self._content_width:
+            return
+        remaining = self._resume_until - time.monotonic()
+        if self._placeholder_height and content < self._placeholder_height and remaining > 0:
+            # 恢复时旧高度只是占位。真实内容变短后，JS 去重可能不会再上报。
+            self._defer_height(content, int(remaining * 1000) + 30)
+            return
+        if content < 80 and self._content_height >= 80:
+            # 空文档/半渲染高度：先给完整内容一个覆盖它的机会。
+            self._defer_height(content, 300)
+            return
+        self._commit_measurement(content)
+
+    def _defer_height(self, content: int, delay: int) -> None:
+        self._deferred_height = (content, self.width())
+        self._height_timer.start(delay)
+
+    def _flush_deferred_height(self) -> None:
+        pending, self._deferred_height = self._deferred_height, None
+        if pending is None:
+            return
+        content, width = pending
+        if width != self.width():
+            self._request_height()
+            return
+        self._commit_measurement(content)
+
+    def _commit_measurement(self, content: int) -> None:
+        self._placeholder_height = 0
+        self._content_height = content
+        self._content_width = self.width()
+        self._apply_height()
+
+    def _outer_area(self) -> QAbstractScrollArea | None:
+        widget = self.parentWidget()
+        while widget is not None:
+            if isinstance(widget, QAbstractScrollArea):
+                return widget
+            widget = widget.parentWidget()
+        return None
+
+    def _height_cap(self) -> int:
+        """当前宽度/缩放下的逻辑高度上限（物理纹理 + 单帧面积）"""
+        try:
+            from app.widgets.card_viewers import CodeWebViewer
+
+            try:
+                dpr = float(self.devicePixelRatioF()) or 1.0
+            except Exception:  # noqa: BLE001
+                dpr = 1.0
+            return CodeWebViewer.surface_height_limit(max(1, self.width()), dpr)
+        except Exception:  # noqa: BLE001 - 取不到上限时给个保守值
+            return 12000
+
+    def _apply_height(self) -> None:
+        if self._content_height <= 0 or self._applying_height:
+            return
+        if self._content_width and self._content_width != self.width():
+            # 宽度变了：这份高度是按旧宽度量的。撑出去只会留一截空白，
+            # 还逼 Servo 合成一张与内容不符的大表面（实测桥回执 53ms -> 1170ms）。
+            self._request_height()
+            return
+        cap = self._height_cap()
+        inner = self._content_height > cap
+        viewport = 0
+        if inner:
+            area = self._outer_area()
+            if area is not None:
+                # 扣掉网页区块在页内的顶部偏移（页标题/边距）：让区块正好填满
+                # 剩余视口，外层不必再为它多出一段滚动条
+                container = area.widget()
+                top = self.mapTo(container, QPoint(0, 0)).y() if container is not None else 0
+                viewport = max(320, area.viewport().height() - max(0, top))
+            else:
+                viewport = 640
+        target, inner = _committed_height_for(self._content_height, cap, viewport)
+        self._inner_scroll = inner
+        if self._wheel_forwarder is not None:
+            self._wheel_forwarder.enabled = not inner
+        if target == self._committed_height and self.height() == target:
+            return
+        self._applying_height = True
+        try:
+            self._committed_height = target
+            self.setFixedHeight(target)
+        finally:
+            self._applying_height = False
+        QTimer.singleShot(0, self._sync_render_visibility)
+        if self._scroll_restore is not None:
+            # 高度已恢复：把外层滚动条拉回切走时的位置
+            area = self._outer_area()
+            if area is not None:
+                area.verticalScrollBar().setValue(self._scroll_restore)
+            self._scroll_restore = None
+
+    def _request_height(self) -> None:
+        """宽度变了：主动向页面索取新高度（JS 侧绕过 lastHeight 去重）
+
+        页面重排到新宽度不止一帧，首次问可能还拿到旧布局；150ms 后补一次。
+        """
+        if self._width_sync_pending:
+            return
+        self._width_sync_pending = True
+        self._run_js("window.__reportHeightNow && window.__reportHeightNow()")
+        QTimer.singleShot(150, self._finish_width_sync)
+
+    def _finish_width_sync(self) -> None:
+        self._width_sync_pending = False
+        # 首次回执可能仍是重排前的高度，但 Python 已用新宽度记账，稳定后再量一次。
+        if self._view is not None:
+            self._run_js("window.__reportHeightNow && window.__reportHeightNow()")
+
+    def _hook_viewport(self) -> None:
+        """盯住外层滚动区视口高度：内滚模式下区块要跟着视口变高"""
+        area = self._outer_area()
+        if area is None:
+            return
+        viewport = area.viewport()
+        if viewport is self._hooked_viewport:
+            self._apply_height()
+            return
+        if self._hooked_viewport is not None:
+            try:
+                self._hooked_viewport.removeEventFilter(self)
+            except Exception:  # noqa: BLE001
+                pass
+        self._hooked_viewport = viewport
+        viewport.installEventFilter(self)
+        self._apply_height()
+
+    def showEvent(self, event):  # noqa: N802 - Qt 回调
+        super().showEvent(event)
+        self._watch_scroll_area()
+        self._resume_view()
+        self._hook_viewport()
+
+    def hideEvent(self, event):  # noqa: N802 - Qt 回调
+        super().hideEvent(event)
+        self._sync_render_visibility()
+        if not self._suspended:
+            self._suspend_timer.start()
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt 回调
+        super().resizeEvent(event)
+        self._apply_height()
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
+        if obj is self._hooked_viewport and event.type() == QEvent.Resize:
+            self._apply_height()
+            self._sync_render_visibility()
+        elif obj is self._hooked_viewport and event.type() in (QEvent.Show, QEvent.Hide):
+            self._sync_render_visibility()
+        return super().eventFilter(obj, event)

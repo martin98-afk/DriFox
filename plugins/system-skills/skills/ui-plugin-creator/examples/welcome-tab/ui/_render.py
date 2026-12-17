@@ -11,25 +11,46 @@ render_func 契约：
 数据获取惯例（welcome_changelog 分层）：
 - 纯静态/本地数据：直接在本文件拼 HTML
 - 需要网络/耗时数据：放 _fetcher.py 后台拉取 + 进程内缓存，
-  完成后经 app.core.infra.ui_event_bus 事件通知刷新（勿在 render_func 里阻塞请求）
+  **render_func 只读缓存**；未命中时返回「加载中」占位并触发 start_fetch，
+  采集完成后由 _fetcher.py 的 GUI 线程桥接器通知刷新
+  （线程模型与单次通知见 templates-welcome-tab.md §8.6）
 """
+from html import escape
+
+from ._fetcher import get_cached_state, start_fetch
 
 
 def render_example(ctx: dict) -> str:
     colors = (ctx or {}).get("colors", {})
     text = colors.get("text_primary", "#888")
 
+    state = get_cached_state()
+    data = state.get("data")
+    if isinstance(data, dict):
+        body = (
+            "<ul>"
+            f"<li>采集时间：{escape(str(data.get('generated_at', '')))}</li>"
+            f"<li>Python：{escape(str(data.get('python', '')))}</li>"
+            f"<li>进程运行：{escape(str(data.get('uptime_s', '')))} 秒</li>"
+            "</ul>"
+        )
+    elif state.get("last_error"):
+        body = f'<p class="wte-error">采集失败：{escape(str(state["last_error"]))}</p>'
+    else:
+        # 首次渲染：占位 + 触发后台采集（render_func 自身绝不阻塞）
+        start_fetch(str((ctx or {}).get("window_id") or ""))
+        body = '<p class="wte-loading">正在采集…（后台线程，不阻塞界面）</p>'
+
     return f"""
 <style>
 .wte-wrap {{ font-family: inherit; color: {text}; padding: 8px 4px; }}
 .wte-wrap h3 {{ margin: 0 0 8px; }}
 .wte-wrap li {{ margin: 4px 0; }}
+.wte-loading {{ opacity: 0.7; }}
+.wte-error {{ color: #e5484d; }}
 </style>
 <div class="wte-wrap">
   <h3>👋 欢迎页示例 tab</h3>
-  <ul>
-    <li>这是 render_example(ctx) 返回的 HTML</li>
-    <li>改 _render.py 后禁用再启用插件即可刷新</li>
-  </ul>
+  {body}
 </div>
 """

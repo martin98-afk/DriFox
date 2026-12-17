@@ -163,7 +163,9 @@ def report(force: bool = False) -> None:
     by_count = sorted(_stats.items(), key=lambda kv: -kv[1])
 
     if not force and cps < _ALERT_CPS:
-        _log(f"[PAINT-PROF] {elapsed:.0f}s {cps:.1f} 次/秒（正常）", level="DEBUG")
+        # 正常态每 30s 一行，长跑下来纯噪音；需要基线时 DRIFOX_LOG_LEVEL=TRACE。
+        _log(f"[PAINT-PROF] {elapsed:.0f}s {cps:.1f} 次/秒（正常）", level="TRACE")
+        return
         return
 
     # 异常：一行 WARNING 摘要（便于 grep），完整榜走 DEBUG（不刷用户日志）

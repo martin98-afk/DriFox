@@ -145,7 +145,12 @@ def test_input_write_direct_host_unchanged(qtbot):
     write("hello", append=True)
     write("world", append=True)
 
-    assert host.input_area.toPlainText().endswith("hello\nworld")  # append 原语义：前导换行固有
+    assert host.input_area.toPlainText() == "hello\nworld"  # 仅已有内容与新增内容之间补分隔换行
+
+    # 回归：空输入框追加不得多出前导换行（插件扩展「创建自己的插件」实测）
+    host.input_area.setPlainText("")
+    write("first", append=True)
+    assert host.input_area.toPlainText() == "first"
 
 
 def test_input_write_no_area_raises(qtbot):

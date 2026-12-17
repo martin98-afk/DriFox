@@ -21,8 +21,7 @@ _SUBAGENT_STATUS_SCHEMA = {
     "function": {
         "name": "subagent_status",
         "description": (
-            "查子代理任务状态。task_ids 不传只查一次刚完成的；指定 task_id 始终可查。\n"
-            "运行中任务勿重复查，完成后自动发[后台任务状态]通知，届时再查。轮询卡死。"
+            "查子任务状态。完成会自动通知，勿轮询。"
         ),
         "parameters": {
             "type": "object",
@@ -32,8 +31,8 @@ _SUBAGENT_STATUS_SCHEMA = {
                     "description": "任务ID列表(不传则查刚完成的，仅一次)",
                     "items": {"type": "string"},
                 },
-                "with_log": {"type": "boolean", "description": "含执行日志(默认False)"},
-                "with_result": {"type": "boolean", "description": "含执行结果(默认True)"},
+                "with_log": {"type": "boolean", "description": "含日志，默认否"},
+                "with_result": {"type": "boolean", "description": "含结果，默认是"},
             },
         },
     },
@@ -193,32 +192,29 @@ _LAUNCH_SCHEMA = {
     "function": {
         "name": "subagent",
         "description": (
-            "派发任务给子代理，立即返回 task_id 与 thread_id，任务在后台跑，结果稍后自动回到当前对话。\n"
-            "子代理看不到当前对话：task 里必须写全背景、目标、约束、期望产出；大段资料放 context。\n"
-            "可用 subagent_status 查进度，subagent_thread 的 send 追加或纠偏、close 关闭。\n"
-            "用 subagent_list(query=名称或职责) 搜索完整预设目录。多个独立任务要并行时，分多次调用本工具。"
+            "后台派发子任务，返回 task_id 和 thread_id，完成自动回报。默认不共享历史。并行任务分别调用；追问或纠偏用 "
+            "subagent_thread。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "task": {"type": "string", "description": "完整任务说明，子代理只看得到这里写的内容。"},
+                "task": {"type": "string", "description": "完整背景、目标、约束与产出"},
                 "agent": {
                     "type": "string",
-                    "description": "目标预设 ID。传 \"?\" 浏览预设首页。留空用 build。",
+                    "description": "预设 ID，默认 build；? 浏览，按职责查 subagent_list",
                 },
-                "context": {"type": "string", "description": "补充上下文（可选）：路径、结论、约束等。"},
+                "context": {"type": "string", "description": "补充材料或路径"},
                 "model_tier": model_tier_parameter(),
                 "model_profile": {
                     "type": "string",
                     "description": (
-                        "模型档案 ID，取值见 subagent_list 返回的 model_profiles；"
-                        "分级未开启时该参数无效。优先于 model_tier 与预设档案。"
+                        "取 subagent_list 的 model_profiles，优先于档位和预设；未分级无效"
                     ),
                 },
-                "model": {"type": "string", "description": "分级模式下可指定 供应商:模型，外部代理可指定插件模型 ID。"},
+                "model": {"type": "string", "description": "模型或供应商:模型；外部代理可用插件模型 ID"},
                 "share_context": {
                     "type": "boolean",
-                    "description": "是否把主对话历史摘要共享给子代理（默认 false）。",
+                    "description": "共享父对话历史摘要",
                     "default": False,
                 },
             },
@@ -233,15 +229,12 @@ _LIST_SCHEMA = {
     "type": "function",
     "function": {
         "name": "subagent_list",
-        "description": "从完整预设目录搜索 ID、显示名和职责，返回可派发的 ID。已知名称时直接传 query。"
-                       "浏览时沿 next_offset 翻页，total 表示全库匹配数。"
-                       "同时返回 model_profiles：可用的模型分级档案（id/名称/适用场景），"
-                       "派发任务的 model_profile 只从这里取值；分级未开启时为空。",
+        "description": "按名称、ID 或职责查可派发预设和模型档案。未分级时 model_profiles 为空；翻页沿用 query。",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "名称、ID 或职责关键词；省略可浏览目录。"},
-                "offset": {"type": "integer", "minimum": 0, "description": "上一页的 next_offset，沿用同一 query。"},
+                "query": {"type": "string", "description": "关键词，省略则浏览"},
+                "offset": {"type": "integer", "minimum": 0, "description": "上一页 next_offset"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": _PAGE_LIMIT},
             },
         },
@@ -353,7 +346,7 @@ def register(registry):
             "type": "function",
             "function": {
                 "name": "subagent_thread",
-                "description": "查看、控制、追问或分叉当前会话的子线程。使用 subagent 返回的 thread_id。",
+                "description": "用 subagent 返回的 thread_id 管理本会话子线程。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -361,18 +354,18 @@ def register(registry):
                             "type": "string",
                             "enum": ["status", "history", "wait", "send", "pause", "resume", "stop", "retry", "fork", "close"],
                         },
-                        "thread_id": {"type": "string", "description": "除多线程 wait 外必填"},
+                        "thread_id": {"type": "string", "description": "多线程 wait 外必填"},
                         "thread_ids": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "wait 同时等待这些线程，返回最先到达的父会话事件；after 为上次 cursor",
+                            "description": "wait 等待多个线程，返回首个事件",
                         },
-                        "question_id": {"type": "string", "description": "send 回答指定问题时传入该问题的 event_id"},
-                        "turn_id": {"type": "string", "description": "普通 send 跟随线程最新轮次。答复指定问题或从历史轮次 fork 时可指定原 turn_id。"},
-                        "message": {"type": "string", "description": "send 用于追问或运行中插话，fork 填分支任务，close 可填关闭原因"},
+                        "question_id": {"type": "string", "description": "回答问题时传 event_id"},
+                        "turn_id": {"type": "string", "description": "回复指定问题或从历史轮次分叉时指定"},
+                        "message": {"type": "string", "description": "send 追问或插话；fork 新任务；close 可写原因"},
                         "after": {"type": "integer", "description": "history 上一页末尾的 seq"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 200},
-                        "timeout": {"type": "integer", "description": "wait 最多等待的秒数", "maximum": 10},
+                        "timeout": {"type": "integer", "description": "wait 秒数", "maximum": 10},
                     },
                     "required": ["action"],
                 },

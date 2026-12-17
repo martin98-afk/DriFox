@@ -231,6 +231,17 @@ class ChatSession:
         # 赋值经 property setter，已自带 bump_messages_version（T33）
         # [B1] owner=self 同步挂探针（高频发送路径）
         self.messages = self._normalize_session_history(messages or [])
+        checkpoint = self.compaction_cache
+        if not checkpoint.get("prefix_digest"):
+            checkpoint = checkpoint.get("clips") or {}
+        if not preserve_compaction and checkpoint.get("prefix_digest"):
+            # worker 始终回传完整历史。只有摘要覆盖的原文仍完全相同时才能重放。
+            from app.core.context.request import request_history
+            from app.plugins.contracts.context_policy import checkpoint_matches
+
+            if original := self.compaction_cache.get("session_digest"):
+                checkpoint = {**checkpoint, "prefix_digest": original}
+            preserve_compaction = checkpoint_matches(request_history(self.messages), checkpoint)
         if not preserve_compaction:
             self.reset_compaction_cache()
             self.reset_compaction_state()
@@ -284,7 +295,7 @@ class ChatSession:
         if isinstance(input_atts, list) and input_atts:
             msg["_input_attachments"] = [str(p) for p in input_atts if p]
         raw_text = kwargs.get("_raw_input_text")
-        if isinstance(raw_text, str) and raw_text:
+        if isinstance(raw_text, str) and (raw_text or msg.get("_input_attachments")):
             msg["_raw_input_text"] = raw_text
         self.messages.append(msg)
         # 追加操作不走全量 consolidate，由持久化层在 save 时统一做
@@ -304,6 +315,12 @@ class ChatSession:
         # 同步更新 name，使 DB 保存时 title 字段一致
         if summary and not summary.startswith(DEFAULT_TITLE_PREFIX):
             self.name = summary
+
+    def install_context_checkpoint(self, checkpoint: Dict) -> None:
+        """在发起请求的会话上安装检查点，避免切换标签时写入其他会话。"""
+        self.set_compaction_cache(checkpoint)
+        self.set_compaction_state(checkpoint.get("state"))
+        self._send_prep_cache = None
 
     def set_compaction_state(self, state: Optional[Dict] = None):
         merged = self._default_compaction_state()

@@ -124,8 +124,7 @@ def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_re
         fresh_registry.unload_plugin("share-history")
 
 
-@pytest.mark.parametrize("upload_error", ["", "offline"])
-def test_project_export_reports_path_and_link(tmp_path, monkeypatch, share_file_provider, upload_error):
+def test_project_export_reports_local_path(tmp_path, monkeypatch, share_file_provider):
     from unittest.mock import Mock
 
     from app import main_widget
@@ -142,15 +141,15 @@ def test_project_export_reports_path_and_link(tmp_path, monkeypatch, share_file_
     monkeypatch.setattr(main_widget.InfoBar, "warning", Mock())
     monkeypatch.setattr(main_widget.InfoBar, "success", Mock())
     monkeypatch.setattr(main_widget.TabManagerWindow, "get_instance", Mock(return_value=window))
-    link = "" if upload_error else link
-    OpenAIChatToolWindow._on_upload_finished(window, link, upload_error, str(archive), "Example")
+    link = ""
+    OpenAIChatToolWindow._on_project_export_done(window, str(archive), "", "Example")
     window.history_manager.get_history_list.assert_not_called()
     (row,) = share_file_provider.file_adapter.db.get_records()
     assert (row["type"], row["file_path"], row["upload_url"]) == ("project", str(archive), link)
     assert row["extra_info"]["session_count"] == 1
 
 
-@pytest.mark.parametrize("fmt,stored_format", [("markdown", "md"), ("html", "html")])
+@pytest.mark.parametrize("fmt,stored_format", [("html", "html")])
 @pytest.mark.parametrize("outcome", ["success", "remote_error", "start_error"])
 def test_async_export_keeps_original_session(
     tmp_path, monkeypatch, share_file_provider, qapp, fmt, stored_format, outcome
@@ -158,13 +157,10 @@ def test_async_export_keeps_original_session(
     from unittest.mock import Mock
 
     from app.widgets.cards.floating import share_card
-    from app.core.net.gitee_uploader import GiteeUploader
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
-    uploader = Mock()
-    monkeypatch.setattr(GiteeUploader, "get_instance", lambda: uploader)
     worker = Mock()
-    worker_class = "_EdgeOneDeployThread" if fmt == "html" else "_ShareUploadThread"
+    worker_class = "_EdgeOneDeployThread"
     monkeypatch.setattr(share_card, worker_class, lambda *_: worker)
     if outcome == "start_error":
         worker.start.side_effect = RuntimeError("start failed")
@@ -187,19 +183,15 @@ def test_async_export_keeps_original_session(
     assert Path(row["file_path"]).read_text() == "First"
 
 
-def test_background_upload_delivers_event_on_gui_thread(tmp_path, monkeypatch, share_file_provider, qtbot):
+def test_local_export_delivers_event_on_gui_thread(tmp_path, monkeypatch, share_file_provider, qtbot):
     from unittest.mock import Mock
 
     from PyQt5.QtCore import QThread
 
     from app.core.infra.ui_event_bus import UIEventBus
-    from app.core.net.gitee_uploader import GiteeUploader
     from app.widgets.cards.floating.share_card import ShareCardContent
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
-    uploader = Mock()
-    uploader.upload_file.return_value = ("https://example.org/a", "")
-    monkeypatch.setattr(GiteeUploader, "get_instance", lambda: uploader)
     card = ShareCardContent()
     qtbot.addWidget(card)
     monkeypatch.setattr(card, "_show_info", Mock())
@@ -217,6 +209,6 @@ def test_background_upload_delivers_event_on_gui_thread(tmp_path, monkeypatch, s
         qtbot.waitUntil(lambda: bool(threads))
         assert threads == [card.thread()]
         (row,) = share_file_provider.file_adapter.db.get_records()
-        assert (row["format"], row["upload_url"]) == ("json", "https://example.org/a")
+        assert (row["format"], row["upload_url"]) == ("json", "")
     finally:
         bus.unsubscribe("session.exported", received)

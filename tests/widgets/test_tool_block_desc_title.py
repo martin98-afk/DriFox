@@ -87,16 +87,24 @@ class TestNoTitleTooltip:
 
 
 class TestTitleColorToken:
-    """标题色必须来自主题 token（写死会让换主题失效）。"""
+    """标题色必须来自主题 token（写死会让换主题失效）。
+
+    2026-12-15 CSS 化：HTML 内联写 ``var(--dfx-tool-title*, <token 回退值>)``，
+    主题切换只更新 :root 变量，不再重渲 DOM。
+    """
 
     def test_plain_tool_follows_token(self, monkeypatch):
         monkeypatch.setattr(Colors, "TOOL_TITLE", "#123456")
-        assert "#123456" in _header(_render(path="a.py"))
+        head = _header(_render(path="a.py"))
+        assert "#123456" in head
+        assert "var(--dfx-tool-title, #123456)" in head
 
     def test_mcp_tool_follows_token(self, monkeypatch):
         monkeypatch.setattr(Colors, "TOOL_TITLE_MCP", "#654321")
         html = render_tool_block("mcp__srv__tool", {}, "ok", True, tool_call_id="tc2")
-        assert "#654321" in _header(html)
+        head = _header(html)
+        assert "#654321" in head
+        assert "var(--dfx-tool-title-mcp, #654321)" in head
 
 
 class TestLongPathLayout:

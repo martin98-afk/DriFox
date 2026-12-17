@@ -1,0 +1,497 @@
+"""团队会话与发起会话共用输入区的一个抽屉位置。"""
+
+from collections import Counter, defaultdict
+
+from PyQt5 import sip
+from PyQt5.QtCore import QEvent, QRect, QSize, Qt
+from PyQt5.QtGui import QColor, QFontMetrics, QPainter
+from PyQt5.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QStyle,
+    QStyledItemDelegate,
+)
+
+from app.core.team.team_manager import TeamManager
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
+from app.utils.color_parse import parse_color
+from app.utils.utils import get_unified_font
+from app.utils.design_tokens import scale_font_size
+from app.widgets.tab_panel import _stable_text_hue
+from app.widgets.team_member_tray import TeamMemberTray, team_members
+
+
+def session_id(window):
+    manager = getattr(window, "session_manager", None)
+    session = manager.get_current_session() if manager else None
+    return getattr(session, "session_id", "") or ""
+
+
+def board_page():
+    return next(
+        (
+            page.page_id
+            for page in UIPluginRegistry.get_instance().get_workspace_pages()
+            if page.metadata.get("team_only") and page.metadata.get("team_drawer")
+        ),
+        "",
+    )
+
+
+def button(parent, text, action):
+    widget = QPushButton(text, parent)
+    widget.setCursor(Qt.CursorShape.PointingHandCursor)
+    widget.clicked.connect(action)
+    return widget
+
+
+class MemberDrawer(TeamMemberTray):
+    def __init__(self, controller):
+        super().__init__(controller.host)
+        host = controller.host
+        self.selected.connect(host._select_team_member)
+        self.menuRequested.connect(host._show_team_member_menu)
+        self.toggleRequested.connect(host._toggle_team_drawer)
+        self.back = button(self, "‹ 发起会话", lambda: controller.back(self.team_id))
+        self.board = button(self, "看板", lambda: controller.open_board(self.team_id))
+        self.layout().insertWidget(0, self.back)
+        self.layout().addWidget(self.board)
+        self.can_return = self.has_board = False
+
+    def set_context(self, width, available, queue_open):
+        self.back.setVisible(self.can_return)
+        self.back.setText("‹ 发起会话" if available > 460 else "‹")
+        self.back.setToolTip("返回发起会话")
+        self.board.setVisible(self.has_board and available > 325)
+        reserved = sum(b.sizeHint().width() + 3 for b in (self.back, self.board) if not b.isHidden())
+        super().set_context(width, available - reserved, queue_open)
+
+
+class _RunDelegate(QStyledItemDelegate):
+    """只绘制可见行。操作控件由当前行共用。"""
+
+    def __init__(self, drawer):
+        super().__init__(drawer.list)
+        self.drawer = drawer
+        self.refresh()
+
+    def refresh(self):
+        self.title = get_unified_font(bold=True)
+        self.title.setPixelSize(scale_font_size(13))
+        self.body = get_unified_font()
+        self.body.setPixelSize(scale_font_size(11))
+        self.tm = QFontMetrics(self.title)
+        self.fm = QFontMetrics(self.body)
+        self.height = max(53, self.tm.height() + self.fm.height() + 16)
+
+    def sizeHint(self, option, index):
+        return QSize(1, self.height)
+
+    def paint(self, painter, option, index):
+        rid = index.data(Qt.UserRole)
+        info = self.drawer.runs.get(rid)
+        if not info:
+            return
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            r = option.rect.adjusted(1, 2, -1, -2)
+            selected = bool(option.state & QStyle.State_Selected)
+            painter.setPen(Qt.NoPen)
+            if selected or option.state & QStyle.State_MouseOver:
+                painter.setBrush(parse_color(Colors.CARD_BG_SOLID if selected else Colors.HOVER_BG_STRONG))
+                painter.drawRoundedRect(r, 10, 10)
+            dark = parse_color(Colors.TEXT_PRIMARY).lightness() > 128
+            accent = QColor.fromHsl(_stable_text_hue(rid), 148, 172 if dark else 108)
+            badge = QColor(accent)
+            badge.setAlpha(40 if dark else 26)
+            size = min(r.height() - 10, max(31, self.tm.height() + 10))
+            avatar = QRect(r.left() + 10, r.center().y() - size // 2, size, size)
+            painter.setBrush(badge)
+            painter.drawRoundedRect(avatar, 9, 9)
+            painter.setPen(accent)
+            painter.setFont(self.title)
+            painter.drawText(avatar, Qt.AlignCenter, info["label"][:1].upper() or "团")
+            left = avatar.right() + 11
+            width = max(0, r.right() - left - 10 - (self.drawer.actions.width() if selected else 0))
+            align = Qt.AlignVCenter | Qt.AlignLeft
+            top = r.center().y() - (self.tm.height() + self.fm.height() + 2) // 2
+            painter.setPen(parse_color(Colors.TEXT_PRIMARY))
+            title = info["title"]
+            painter.drawText(
+                QRect(left, top, width, self.tm.height()), align, self.tm.elidedText(title, Qt.ElideMiddle, width)
+            )
+            painter.setFont(self.body)
+            y = top + self.tm.height() + 2
+            status = info["state"]
+            dot = parse_color(
+                {"待确认": Colors.WARNING, "出错": Colors.ERROR, "执行中": Colors.INFO, "思考中": Colors.INFO}.get(
+                    status, Colors.TEXT_SECONDARY
+                )
+            )
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(dot)
+            painter.drawEllipse(left, y + self.fm.height() // 2 - 3, 6, 6)
+            caption = status
+            if info["count"]:
+                caption += f"  ·  {info['count']} 人"
+            if info.get("reply"):
+                caption += "  ·  " + " ".join(info["reply"][:120].split())
+            painter.setPen(parse_color(Colors.TEXT_SECONDARY))
+            painter.drawText(
+                QRect(left + 11, y, width - 11, self.fm.height()),
+                align,
+                self.fm.elidedText(caption, Qt.ElideRight, max(0, width - 11)),
+            )
+        finally:
+            painter.restore()
+
+
+class OriginDrawer(QFrame):
+    """按运行 ID 选择团队，当前行复用一组操作按钮。"""
+
+    def __init__(self, controller):
+        super().__init__(controller.host)
+        self.controller = controller
+        self.sid = ""
+        self.runs = {}
+        self.expanded = False
+        self.queue_open = False
+        self.hide()
+        head = QHBoxLayout(self)
+        head.setContentsMargins(0, 4, 0, 4)
+        self.toggle = button(self, "", self._toggle)
+        self.toggle.setCheckable(True)
+        head.addWidget(self.toggle)
+        self.alert = button(self, "", self._attention)
+        self.alert.setObjectName("teamAlert")
+        self.strip = QFrame(self)
+        self.strip.setObjectName("originRuns")
+        self.strip.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        body = QVBoxLayout(self.strip)
+        body.setContentsMargins(7, 0, 7, 5)
+        body.setSpacing(3)
+        self.list = QListWidget(self.strip)
+        self.delegate = _RunDelegate(self)
+        self.list.setItemDelegate(self.delegate)
+        self.list.setMouseTracking(True)
+        self.list.setUniformItemSizes(True)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setAccessibleName("本会话发起的团队")
+        self.list.currentRowChanged.connect(self._actions)
+        self.list.itemActivated.connect(lambda _: self._open())
+        body.addWidget(self.list)
+        self.actions = QFrame(self.list.viewport())
+        self.actions.setObjectName("runActions")
+        actions = QHBoxLayout(self.actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(4)
+        self.result = button(self.actions, "回执", self._result)
+        self.send = button(self.actions, "派单", self._send)
+        self.board = button(self.actions, "看板", lambda: controller.open_board(self.selected_run()))
+        self.enter = button(self.actions, "进入  ›", self._open)
+        self.enter.setObjectName("enterRun")
+        for btn in (self.result, self.send, self.board, self.enter):
+            actions.addWidget(btn)
+        self.list.viewport().installEventFilter(self)
+        self.list.verticalScrollBar().valueChanged.connect(self._place_actions)
+        self.refresh_style()
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Resize, QEvent.Show) and watched is self.list.viewport():
+            self._place_actions()
+        return super().eventFilter(watched, event)
+
+    def _place_actions(self):
+        index = self.list.currentIndex()
+        if not index.isValid():
+            self.actions.hide()
+            return
+        rect = self.list.visualRect(index)
+        narrow = rect.width() < 440
+        self.send.setText("派单" if narrow else "发给 Leader")
+        self.enter.setText("›" if narrow else "进入  ›")
+        self.enter.setAccessibleName("进入团队")
+        self.actions.adjustSize()
+        self.actions.move(rect.right() - self.actions.width() - 9, rect.center().y() - self.actions.height() // 2)
+        self.actions.setVisible(rect.intersects(self.list.viewport().rect()))
+        self.list.viewport().update()
+
+    def refresh_style(self):
+        self.delegate.refresh()
+        style = f"""
+            QPushButton {{ color:{Colors.TEXT_PRIMARY}; background:transparent;
+                border:0; border-radius:7px; padding:4px 7px; {font_size_css(12)} }}
+            QPushButton:hover, QPushButton:checked {{ background:{Colors.CARD_BG_SOLID}; }}
+            QPushButton:disabled {{color:{Colors.TEXT_SECONDARY};}}
+        """
+        self.setStyleSheet(style)
+        self.strip.setStyleSheet(
+            style
+            + f"""
+            QFrame#originRuns, QFrame#runActions, QListWidget {{ border:0; background:transparent; outline:0;
+                color:{Colors.TEXT_PRIMARY}; {font_size_css(12)} }}
+            QFrame#runActions QPushButton {{ color:{Colors.TEXT_SECONDARY};padding:5px 8px; }}
+            QFrame#runActions QPushButton:hover {{ color:{Colors.TEXT_PRIMARY};background:{Colors.HOVER_BG_STRONG}; }}
+            QFrame#runActions QPushButton#enterRun {{ color:{Colors.TEXT_PRIMARY};background:{Colors.HOVER_BG};font-weight:600; }}
+            QFrame#runActions QPushButton#enterRun:hover {{ background:{Colors.HOVER_BG_STRONG}; }}
+        """
+        )
+        self.list.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(4))
+        self.list.viewport().setAutoFillBackground(False)
+        if self.runs:
+            self.list.setFixedHeight(self.delegate.height * min(len(self.runs), 4))
+            self._place_actions()
+
+    def selected_run(self):
+        item = self.list.currentItem()
+        return item.data(Qt.UserRole) if item else ""
+
+    def bind(self, sid, runs):
+        selected = self.selected_run() if sid == self.sid else ""
+        if self.sid != sid:
+            self.expanded = False
+        self.sid, self.runs = sid, runs
+        counts = Counter(info["label"] for info in runs.values())
+        self.list.blockSignals(True)
+        index = 0
+        for i, (rid, info) in enumerate(runs.items()):
+            row = self.list.item(i)
+            if row is None:
+                row = QListWidgetItem(self.list)
+            label = info["label"] or "团队"
+            if counts[info["label"]] > 1:
+                label += "  ·  " + info.get("number", rid[:6])
+            info["title"] = label
+            text = f"{label}　 {info['count']} 人　 {info['state']}"
+            if info.get("reply"):
+                text += "　上次回复 · " + " ".join(info["reply"][:120].split())
+            row.setText(text)
+            row.setData(Qt.UserRole, rid)
+            row.setToolTip(f"{label} · {rid}")
+            if rid == selected:
+                index = i
+        while self.list.count() > len(runs):
+            self.list.takeItem(self.list.count() - 1)
+        self.list.setCurrentRow(index)
+        self.list.blockSignals(False)
+        self.list.setFixedHeight(self.delegate.height * min(len(runs), 4))
+        needs = [rid for rid, info in runs.items() if info["urgent"]]
+        self.alert.setVisible(bool(needs))
+        self.alert.setText(f"{len(needs)} 待处理")
+        self._actions()
+        if self.parentWidget() is self.controller.host:
+            self.set_context(0, 300, self.queue_open)
+        else:
+            self.parentWidget()._sync_visibility()
+
+    def set_context(self, width, available, queue_open):
+        self.queue_open = queue_open
+        full = self.expanded and not queue_open
+        self.toggle.setChecked(full)
+        info = next(iter(self.runs.values()))
+        title = f"我的团队 {len(self.runs)}"
+        if len(self.runs) == 1 and available > 300:
+            title = info["title"] + " · " + info["state"]
+        if available < 165:
+            title = f"团队 {len(self.runs)}"
+        title = self.toggle.fontMetrics().elidedText(title, Qt.ElideRight, max(55, min(230, available - 50)))
+        self.toggle.setText(title.replace("&", "&&") + ("  ⌃" if full else "  ⌄"))
+        self.strip.setVisible(full)
+        self._place_actions()
+
+    def _toggle(self):
+        self.expanded = self.queue_open or not self.expanded
+        self.parentWidget().show_members()
+
+    def _attention(self):
+        self.list.setCurrentRow(0)
+        self.expanded = True
+        self.parentWidget().show_members()
+
+    def _actions(self):
+        info = self.runs.get(self.selected_run(), {})
+        self.send.setEnabled(bool(info.get("leader")))
+        self.send.setToolTip("向当前团队的 Leader 派单" if info.get("leader") else "当前没有可用的 Leader")
+        self.result.setVisible(bool(info.get("reply")))
+        self.enter.setEnabled(bool(info.get("count")))
+        self.board.setVisible(bool(board_page()) and bool(info.get("count")))
+        self._place_actions()
+
+    def _open(self):
+        self.controller.enter(self.selected_run())
+
+    def _result(self):
+        info = self.runs.get(self.selected_run(), {})
+        if info.get("reply"):
+            box = QMessageBox(self)
+            box.setWindowTitle(info["title"] + " · Leader 回执")
+            box.setTextFormat(Qt.PlainText)
+            box.setText(info["reply"])
+            box.setAttribute(Qt.WA_DeleteOnClose)
+            box.open()
+
+    def _send(self):
+        rid = self.selected_run()
+        info = self.runs.get(rid)
+        if not info or not info["leader"]:
+            return
+        sid, leader = self.sid, info["leader"]
+        text, ok = QInputDialog.getMultiLineText(self, "发给 Leader", info["title"] + " · " + leader)
+        if not ok or not text.strip() or sip.isdeleted(self):
+            return
+        if not self.controller.dispatch(sid, rid, leader, text.strip()):
+            QMessageBox.warning(self, "未发送", "发起会话或 Leader 已变化，请核对后重试。")
+        else:
+            self.controller.host._sync_team_tray()
+            self.send.setToolTip("已投递到 " + leader)
+
+
+class TeamDrawers:
+    def __init__(self, host):
+        self.host = host
+        self.members = self.origin = None
+
+    def _source_index(self, rid):
+        sid = TeamManager.get_instance().origin_session(rid)
+        if sid:
+            for i, win in enumerate(self.host._windows):
+                if not self.host._resolve_tab_team_id(win) and session_id(win) == sid:
+                    return i
+        return -1
+
+    def return_action(self, rid):
+        if self._source_index(rid) >= 0:
+            return lambda: self.back(rid)
+        return None
+
+    def back(self, rid):
+        index = self._source_index(rid)
+        if index >= 0 and self.host._resolve_tab_team_id(self.host.get_current_window()) == rid:
+            self.host._tab_panel.set_active_index(index)
+
+    def enter(self, rid):
+        if not rid:
+            return False
+        current = self.host.get_current_window()
+        if self.host._resolve_tab_team_id(current) != rid:
+            sid = session_id(current)
+            if (
+                not sid
+                or self.host._resolve_tab_team_id(current)
+                or TeamManager.get_instance().origin_session(rid) != sid
+            ):
+                return False
+            self.host._tab_panel._activate_team(rid)
+        if self.host._resolve_tab_team_id(self.host.get_current_window()) != rid:
+            return False
+        self.host._show_conversation_view()
+        return True
+
+    def open_board(self, rid):
+        page = board_page()
+        if page and self.enter(rid) and self.host._workspace_page_host.team_scope() == rid:
+            self.host._workspace_page_host.show_page(page)
+
+    def dispatch(self, sid, rid, leader, text):
+        manager = TeamManager.get_instance()
+        win = self.host.get_current_window()
+        if not sid or not text or session_id(win) != sid or manager.origin_session(rid) != sid:
+            return False
+        if self.host._resolve_tab_team_id(win) or manager.is_team_member(win._window_id):
+            return False
+        if manager.get_leader_window_id(run_id=rid) != leader:
+            return False
+        role = manager.get_member_agent_name(leader)
+        if not role:
+            return False
+        return bool(
+            manager.send_task(win._window_id, "user", role + "@" + leader, text, to_run_id=rid, origin_session=sid)
+        )
+
+    def tracks(self, window):
+        rid = self.host._resolve_tab_team_id(window)
+        tray = self.host._team_tray
+        return (tray is self.members and self.members is not None and self.members.team_id == rid) or (
+            tray is self.origin and self.origin is not None and rid in self.origin.runs
+        )
+
+    def resolve(self, current):
+        host = self.host
+        rid = host._resolve_tab_team_id(current)
+        if rid:
+            if self.members is None or sip.isdeleted(self.members):
+                self.members = MemberDrawer(self)
+            tray = self.members
+            rows = team_members([w for w in host._windows if host._resolve_tab_team_id(w) == rid])
+            tray.pinned_window_id = TeamManager.get_instance().get_leader_window_id(run_id=rid)
+            tray.can_return = self._source_index(rid) >= 0
+            tray.has_board = bool(board_page())
+            tray.recipient = next(m.name for m in rows if m.window_id == current._window_id)
+            tray.bind(rid, rows, current._window_id, host._tab_panel.team_collapsed(rid))
+            if tray.parentWidget() is current._composer_tray:
+                current._composer_tray._sync_visibility()
+            return tray
+        sid = session_id(current)
+        links = TeamManager.get_instance().origin_runs(sid)
+        if not links:
+            return None
+        groups = defaultdict(list)
+        for w in host._windows:
+            run = host._resolve_tab_team_id(w)
+            if run in links:
+                groups[run].append(w)
+        runs = {}
+        for run, info in links.items():
+            group = groups[run]
+            if not group and not info.get("reply"):
+                continue
+            states = {getattr(w, "_ai_state", "idle") for w in group}
+            state = next(
+                (
+                    v
+                    for k, v in (
+                        ("question", "待确认"),
+                        ("error", "出错"),
+                        ("streaming", "执行中"),
+                        ("thinking", "思考中"),
+                    )
+                    if k in states
+                ),
+                None,
+            )
+            leader = TeamManager.get_instance().get_leader_window_id(run_id=run)
+            if not any(w._window_id == leader for w in group):
+                leader = ""
+            info.update(
+                number="#" + leader.removeprefix("win_") if leader else rid[:6],
+                count=len(group),
+                leader=leader,
+                urgent=state in ("待确认", "出错"),
+                state=state or ("已关闭" if not group else "已回复" if info.get("reply") else "空闲"),
+            )
+            runs[run] = info
+        if not runs:
+            return None
+        if self.origin is None or sip.isdeleted(self.origin):
+            self.origin = OriginDrawer(self)
+        self.origin.bind(sid, dict(sorted(runs.items(), key=lambda row: (not row[1]["urgent"], not row[1]["count"]))))
+        return self.origin
+
+    def release(self):
+        if not self.host._tab_panel._team_groups:
+            self.dispose()
+
+    def dispose(self):
+        for tray in (self.origin, self.members):
+            if tray is not None and not sip.isdeleted(tray):
+                tray.deleteLater()
+        self.origin = self.members = None

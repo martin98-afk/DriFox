@@ -667,8 +667,14 @@ class Colors:
         if "search_highlight" not in theme:
             from app.utils.theme_manager import theme_manager
 
-            cls.SEARCH_HIGHLIGHT = "#B45309" if theme_manager.is_light_theme() else "#C9A85C"
+        # 3.6 工具标题三色：主题缺键时按深浅模式回退（浅色深橙/深青、深色亮紫）。
+        # 解析逻辑与 theme_refresh 注入 CSS 变量共用 resolve_tool_title_colors。
+        from app.utils.theme_manager import theme_manager
 
+        _tt = resolve_tool_title_colors(theme, theme_manager.is_light_theme())
+        cls.TOOL_TITLE = _tt["tool_title"]
+        cls.TOOL_TITLE_MCP = _tt["tool_title_mcp"]
+        cls.TOOL_TITLE_SUBAGENT = _tt["tool_title_subagent"]
         # 4. 发光预设（最后执行，会覆盖已设置的单个发光 token）
         preset_name = theme.get("input_glow_preset")
         if preset_name:
@@ -715,6 +721,28 @@ class Colors:
 
 
 _THEME_TOKEN_DEFAULTS = {attr: getattr(Colors, attr) for attr in Colors._get_theme_sourced_attrs()}
+
+# 工具标题三色缺省（light, dark）：浅底亮橙/亮青对比度仅 1.5~2.0:1，
+# 深底深紫仅 2.2~3.3:1；浅色换深橙/深青、深色换亮紫后全部 ≥ 4.5:1。
+_TOOL_TITLE_DEFAULTS = {
+    "tool_title": ("#9A3412", "#FFA500"),
+    "tool_title_mcp": ("#155E75", "#00BCD4"),
+    "tool_title_subagent": ("#9C27B0", "#C084FC"),
+}
+
+
+def resolve_tool_title_colors(theme: dict | None, is_light: bool) -> dict[str, str]:
+    """工具标题三色（tool_title / tool_title_mcp / tool_title_subagent）的生效值。
+
+    与 ``Colors.TOOL_TITLE*``、``theme_refresh._build_css_var_js`` 同源：
+    主题 YAML 显式声明同名小写键时用主题值，缺键按深/浅模式取默认。
+    """
+    theme = theme or {}
+    out = {}
+    for key, (light_val, dark_val) in _TOOL_TITLE_DEFAULTS.items():
+        val = theme.get(key)
+        out[key] = val if isinstance(val, str) and val else (light_val if is_light else dark_val)
+    return out
 
 
 # Colors.refresh() 已延迟到首次调用时执行（ThemeManager 懒加载），

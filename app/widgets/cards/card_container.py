@@ -1105,6 +1105,9 @@ class CardContainer(QWidget):
             self._stack_sibling.attach_card(card_id, card_widget)
             return
         self._cards[card_id] = card_widget
+        # 快速关页时，CardManager 可能先释放补全卡，再销毁容器。
+        # 已排队的高度刷新不能继续遍历已失效的 C++ 对象。
+        card_widget.destroyed.connect(self._forget_deleted_cards)
         self._layout.addWidget(card_widget)
         # 纵向停靠区（TOP/BOTTOM）：让卡片纵向填满槽位，使"可见卡片高度 = 槽位高度"。
         # 否则 Fixed/Preferred 的卡片在放大后的槽位里只占天然高度，视觉上仍是"细条"。
@@ -1123,6 +1126,13 @@ class CardContainer(QWidget):
         # 连接卡片内部高度变化信号 → 容器重新展开（支持拖拽、自适应等动态高度）
         if hasattr(card_widget, "heightChanged"):
             card_widget.heightChanged.connect(self._schedule_expand)
+
+    def _forget_deleted_cards(self):
+        from PyQt5 import sip
+
+        for key, card in list(self._cards.items()):
+            if sip.isdeleted(card):
+                del self._cards[key]
 
     def remove_card(self, card_id: str):
         """从容器移除卡片"""

@@ -99,15 +99,23 @@ class WorktreeService:
         worktree_path = (session_record or {}).get("worktree_path", "") or ""
         current_wt = self.get_current_worktree_path(mw)
         if worktree_path and os.path.isdir(worktree_path) and worktree_path != current_wt:
-            self.switch_to_worktree(mw, worktree_path)
+            # 会话级：只把该窗口 cwd 切回它关联的工作树，不写 project_workdir 表。
+            # 否则重开一个独立工作树会话会把整项目目录钉在工作树上（新窗口/
+            # 其他会话跟着进树），与「会话级隔离」语义冲突。
+            self.switch_to_worktree(mw, worktree_path, scope="session")
         elif not worktree_path and current_wt:
             self.restore_main_repo(mw)
 
-    def switch_to_worktree(self, mw: Any, worktree_path: str) -> bool:
+    def switch_to_worktree(self, mw: Any, worktree_path: str, scope: str = "project") -> bool:
         """切换到指定 worktree 或主仓库，幂等——已在目标目录则跳过。
 
         加载会话时自动调用：会话关联了哪个 worktree，就切到哪个 worktree。
         迁移自 main_widget._switch_to_worktree。
+
+        Args:
+            scope: "project"（默认）= 写 project_workdir 表 + 会话内同步（新窗口/
+                重启后仍在该目录）；"session" = 只切本窗口 cwd，不写表不广播，
+                供独立工作树模式实现会话级隔离。
 
         Returns:
             是否已切到目标（已在目标也算 True）。工具侧请求是异步投递，
@@ -144,12 +152,20 @@ class WorktreeService:
         #      + 实例缓存 + tool_executor 同步 + 团队广播 + UI 同步。
         # 这几步原先在本插件里手拼，并直接摸 backend.memory_manager /
         # backend.tool_executor / _broadcast_team_workdir，属于宿主内部实现。
-        pwd = _cap("project.workdir", mw)
-        if pwd is not None:
-            pwd["switch"](project, worktree_path)
+        session_scope = str(scope or "project").lower() == "session"
+        if not session_scope:
+            # session 作用域不得动项目库：否则新窗口/重启会跟着进工作树，
+            # 「会话级隔离」失效。
+            pwd = _cap("project.workdir", mw)
+            if pwd is not None:
+                pwd["switch"](project, worktree_path)
         wd = _cap("workdir.write", mw)
         if wd is not None:
-            wd(worktree_path)
+            if session_scope:
+                # 不广播：团队窗口的 workdir 不应被单个会话的临时工作树带走
+                wd(worktree_path, broadcast=False)
+            else:
+                wd(worktree_path)
         self.update_branch(mw)
 
         # 3. 刷新右侧工作台工作树 UI
@@ -160,7 +176,10 @@ class WorktreeService:
         except Exception:
             pass
 
-        logger.info(f"[WorktreeService] 已自动切换到 worktree: {worktree_path}（项目: {project}）")
+        logger.info(
+            f"[WorktreeService] 已自动切换到 worktree: {worktree_path}"
+            f"（项目: {project}，作用域: {scope}）"
+        )
         # 团队广播已由 workdir.write 能力内部承担，此处不再重复调用
         return True
 
@@ -386,15 +405,47 @@ def _resolve_tab_manager():
     except Exception:
         return None
 
+def _find_window_by_id(window_id: str):
+    """按 window_id 定位窗口（首选）：窗口生命周期内稳定，跨重启也一致。
+
+    ★ 实测缺陷：按 session_id 查 ``_current_session_id`` 会在「建树后用户又切了
+    会话」时查不到窗口——建树工具异步投递到主线程时，窗口当前会话已换成新建的
+    空白会话，而发起工具调用的旧会话已不在任何窗口上。
+    """
+    if not window_id:
+        return None
+    tm = _resolve_tab_manager()
+    if tm is not None:
+        for win in getattr(tm, "_windows", []) or []:
+            if getattr(win, "_window_id", "") == window_id and not getattr(win, "_is_destroyed", False):
+                return win
+    # Tab 模式未开启 / 窗口不在 Tab 管理器里：扫全局窗口注册表
+    try:
+        from app.core.infra import window_registry
+
+        for win in window_registry.alive_window_instances():
+            if getattr(win, "_window_id", "") == window_id and not getattr(win, "_is_destroyed", False):
+                return win
+    except Exception as e:  # noqa: BLE001 - 注册表不可用则按未找到处理
+        logger.debug(f"[WorktreeService] 窗口注册表查询失败: {e}")
+    return None
+
+
 def _find_window_by_session(session_id: str):
-    """按会话 id 在打开的窗口中定位宿主窗口；找不到返回 None（调用方放弃切换）。"""
+    """按会话 id 在打开的窗口中定位宿主窗口（window_id 缺失时的回退通道）。"""
     if not session_id:
         return None
     tm = _resolve_tab_manager()
-    if tm is None:
-        return None
-    for win in getattr(tm, "_windows", []) or []:
-        if getattr(win, "_current_session_id", "") == session_id:
+    candidates = list(getattr(tm, "_windows", []) or []) if tm is not None else []
+    if not candidates:
+        try:
+            from app.core.infra import window_registry
+
+            candidates = list(window_registry.alive_window_instances())
+        except Exception:
+            candidates = []
+    for win in candidates:
+        if getattr(win, "_current_session_id", "") == session_id and not getattr(win, "_is_destroyed", False):
             return win
     return None
 
@@ -432,18 +483,20 @@ class _SwitchReceiver(QObject):
         super().__init__()
         self._service = service
 
-    @pyqtSlot(str, str)
-    def on_switch_requested(self, path: str, session_id: str) -> None:
+    @pyqtSlot(str, str, str, str)
+    def on_switch_requested(self, path: str, session_id: str, scope: str = "project", window_id: str = "") -> None:
         try:
-            win = _find_window_by_session(session_id)
+            # 定位优先级：window_id（稳定）→ session_id（回退）→ 放弃
+            win = _find_window_by_id(window_id) or _find_window_by_session(session_id)
             if win is None:
                 logger.warning(
-                    f"[WorktreeService] 工具请求切换 {path} 失败: 无法定位会话 "
-                    f"{session_id or '(空)'} 所在窗口，已放弃切换（避免污染当前活跃窗口）"
+                    f"[WorktreeService] 工具请求切换 {path} 失败: 无法定位发起窗口 "
+                    f"（window_id={window_id or '(空)'} session_id={session_id or '(空)'}），"
+                    "已放弃切换（避免污染当前活跃窗口）"
                 )
-                _notify_switch_failed(path, "无法定位发起会话所在窗口")
+                _notify_switch_failed(path, "无法定位发起窗口")
                 return
-            if not self._service.switch_to_worktree(win, path):
+            if not self._service.switch_to_worktree(win, path, scope=scope or "project"):
                 _notify_switch_failed(path, "目标路径不可用或已被 git 移除")
         except Exception as e:  # noqa: BLE001 - 切换失败不能炸主线程
             logger.warning(f"[WorktreeService] 工具请求切换失败: {e}")

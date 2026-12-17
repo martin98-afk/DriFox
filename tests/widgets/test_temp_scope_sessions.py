@@ -373,7 +373,7 @@ def _trigger_context_menu(panel, pick: str):
 def panel(qtbot):
     from app.widgets.tab_panel import TabPanel
 
-    with patch("app.widgets.cards.settings.gitee_card.GiteeAccountRow._auto_enable_sync"):
+    with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
         p = TabPanel()
     p.set_mode("list", persist=False)
     qtbot.addWidget(p)
@@ -530,8 +530,10 @@ class TestNewChatRow:
             menu_inst.addSeparator.return_value = fake_sep
             menu_inst.exec_.return_value = fake_temp
             panel._show_new_chat_menu()
-        labels = [c.args[0] for c in menu_inst.addAction.call_args_list]
+        calls = menu_inst.addAction.call_args_list
+        labels = [c.args[-1] for c in calls]
         assert labels == ["新建临时对话页", "列表模式", "工作区树模式"]
+        assert calls[0].args[0] is not None and not calls[0].args[0].isNull()
         assert emitted == ["temp"]
         # 选「列表模式」→ set_mode(list)
         with patch("app.widgets.tab_panel.RoundedMenu") as _menu_cls, patch.object(panel, "set_mode") as _set_mode:

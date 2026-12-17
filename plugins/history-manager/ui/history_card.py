@@ -1004,6 +1004,8 @@ class HistoryCard(QWidget):
         self._pending_scroll_restore: Optional[int] = None
         # 全量重建期间钉住的内容控件（``_capture_scroll_anchor`` 写入，收尾释放）
         self._scroll_anchor_widget: Optional[QWidget] = None
+        # 切页签后待补刷主题（目标页签卡片在主题切换期间不可见、被 refresh_style 跳过）
+        self._pending_theme_refresh = False
 
         # === 增量更新缓存 ===
         # session_id → _HistoryItemCard 缓存（避免重复创建 widget）
@@ -1065,12 +1067,23 @@ class HistoryCard(QWidget):
         apply_font_size_to_widget(self, actual_size)
 
     def refresh_style(self):
-        """刷新主题样式：分组标题 + 缓存的会话行/归档行/团队行（颜色构造时固化，必须重建）"""
+        """刷新主题样式：分组标题 + 当前页签可见的缓存卡（颜色构造时固化，必须重建）
+
+        隐藏卡（其他页签的缓存）跳过：它们在切回所在页签时由
+        ``_pending_theme_refresh`` 在渲染完成后补刷，避免主题切换时对全部缓存卡
+        做 O(N) 次 setStyleSheet（每次都重建 QStyleSheetStyle 并 repolish 子树）。
+        """
         Colors.refresh()
         for header in self.findChildren(_HistorySectionHeader):
             header._apply_style()
+        self._refresh_visible_cards()
+
+    def _refresh_visible_cards(self):
+        """刷新当前可见的缓存卡（隐藏卡留到切回页签时补刷）"""
         for cache in (self._cached_cards, self._cached_archived, self._cached_team_cards):
             for card in cache.values():
+                if not card.isVisible():
+                    continue
                 if hasattr(card, "refresh_style"):
                     card.refresh_style()
 
@@ -1509,6 +1522,9 @@ class HistoryCard(QWidget):
         if self._current_tab != tab:
             self._current_tab = tab
             self._show_limit = self._page_size
+            # 目标页签的卡片在主题切换期间不可见、被 refresh_style 跳过；
+            # 渲染完成（卡片已 show）后补刷一次，避免显示旧主题。
+            self._pending_theme_refresh = True
             self._update_display()
 
     def _update_display(self):
@@ -1669,6 +1685,11 @@ class HistoryCard(QWidget):
             else:
                 self._rendered_signature = None
             # 通知页面（列表数据已就绪，页面据此刷新项目下拉等联动）
+            # 切页签触发的渲染：目标页签卡片已 show，补刷主题（主题切换期间
+            # 它们不可见、被 refresh_style 跳过）。
+            if self._pending_theme_refresh:
+                self._pending_theme_refresh = False
+                self._refresh_visible_cards()
             self.dataChanged.emit()
 
     def _get_or_create_history_card(
@@ -2365,7 +2386,7 @@ class HistoryCard(QWidget):
         dialog = SingleInputDialog(
             title="🔗 从URL导入会话",
             hint="请输入会话 JSON 文件的分享链接",
-            placeholder="https://gitee.com/.../xxx.json",
+            placeholder="https://example.com/xxx.json",
             default_text="https://",
             confirm_text="导入",
             cancel_text="取消",

@@ -23,7 +23,7 @@ from loguru import logger
 from app.plugins.sdk import tool_registry_api
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
-_CODING_TOOLS = frozenset({"read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash"})
+_CODING_TOOLS = frozenset({"read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash", "programmatic"})
 
 
 def _tool_api(kind: str = "read"):
@@ -46,6 +46,8 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
     try:
         mode = mgr.tool_access_for(sid)
     except Exception as e:
+        if (ctx or {}).get("nested_call"):
+            return []
         logger.debug(f"[assistant_hub.schema_filter] 档位解析失败，不过滤: {e}")
         return schemas
     if mode == "full":
@@ -54,6 +56,9 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
         # bash 万能执行 + 写入/编辑；无元工具，未注入的其余工具不可调用
         return [s for s in schemas if s.get("function", {}).get("name", "") in ("bash", "write", "edit")]
     if mode in ("coding", "search"):
+        # 编排按需查询不占初始工具快照；readonly / minimal / none 仍按原档位过滤。
+        if (ctx or {}).get("nested_call"):
+            return schemas
         # 快照仅列服务名，让模型知道应搜什么；具体工具和参数按需取。
         servers = sorted({
             name.split("__", 2)[1]
@@ -61,19 +66,37 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
             if (name := schema.get("function", {}).get("name", "")).startswith("mcp__")
         })
         kept = []
+        catalog = []
         for schema in schemas:
             fn = schema.get("function", {})
             name = fn.get("name")
             if name == "tool_execute" or (mode == "coding" and name in _CODING_TOOLS):
                 kept.append(schema)
             elif name == "tool_search":
-                if servers:
-                    summary = "、".join(servers[:16])
-                    if len(servers) > 16:
-                        summary += f" 等 {len(servers)} 个"
-                    desc = fn.get("description", "") + f"\n当前工具快照的 MCP 服务：{summary}。"
-                    schema = {**schema, "function": {**fn, "description": desc}}
                 kept.append(schema)
+            elif not name or name.startswith("mcp__"):
+                continue
+            else:
+                brief = (fn.get("description") or "").strip().split("\n")[0][:32]
+                catalog.append(f"{name}: {brief}" if brief else name)
+        search = next((s for s in kept if s.get("function", {}).get("name") == "tool_search"), None)
+        if search is not None:
+            fn = search["function"]
+            extra = []
+            if servers:
+                summary = "、".join(servers[:16])
+                if len(servers) > 16:
+                    summary += f" 等 {len(servers)} 个"
+                extra.append(f"当前工具快照的 MCP 服务：{summary}。")
+            if catalog:
+                shown = catalog[:20]
+                line = "；".join(shown)
+                if len(catalog) > len(shown):
+                    line += f"；另 {len(catalog) - len(shown)} 个"
+                extra.append(f"可搜索的工具：{line}。")
+            if extra:
+                desc = fn.get("description", "") + "\n" + "\n".join(extra)
+                kept[kept.index(search)] = {**search, "function": {**fn, "description": desc}}
         return kept
     if mode == "none":
         return []

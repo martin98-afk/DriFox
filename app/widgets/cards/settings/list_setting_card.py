@@ -34,6 +34,143 @@ _BUILTIN_GROUP = "内置技能"
 _USER_GROUP = "用户技能"
 
 
+def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None, is_system: bool = True) -> dict | None:
+    """解析技能目录，返回技能信息字典（与 utils._parse_skill_dir 逻辑一致）"""
+    import yaml
+
+    skill_file = skill_dir / "SKILL.md"
+    if not skill_file.exists():
+        skill_file = skill_dir / "skill.md"
+    if not skill_file.exists():
+        return None
+
+    try:
+        content = skill_file.read_text(encoding="utf-8")
+        name = skill_dir.name
+        description = ""
+
+        if content.startswith("---"):
+            try:
+                frontmatter = content.split("---", 2)[1]
+                meta = yaml.safe_load(frontmatter)
+                if meta:
+                    name = meta.get("name", skill_dir.name)
+                    description = meta.get("description", "")
+            except Exception:
+                pass
+
+        return {
+            "name": name,
+            "description": description,
+            "plugin_name": plugin_name,
+            "is_system": is_system,
+            "path": str(skill_dir),
+        }
+    except Exception:
+        return None
+
+
+def estimate_enabled_skills_tokens(enabled: List[str]) -> int:
+    """已启用技能注入系统提示词的大致 token 数（与技能卡 subtitle 同口径）"""
+    from app.core.infra.token_estimator import estimate_tokens
+    from app.utils.utils import get_local_skills
+
+    enabled = enabled or []
+    if not enabled:
+        return 0
+    all_skills = get_local_skills()
+    parts = [
+        "\n\n## 偏好技能\n"
+        "下面的描述供选择技能。已有技能正文（含 /技能名 自动注入）时直接执行。"
+        "用户点名或项目要求的技能，仅在上下文缺少正文时调用 skill 加载；"
+        "其余按当前任务需要选用，常规问答和预期明确的修复可直接完成。\n"
+    ]
+    for skill in all_skills:
+        if skill["name"] in enabled:
+            display_name = skill.get("qualified_name", skill["name"])
+            parts.append(f"\n### {display_name}\n{skill.get('description', '')}\n")
+    content = "\n".join(parts) if len(parts) > 1 else ""
+    return estimate_tokens(content)
+
+
+def discover_skills() -> List[dict]:
+    """扫描技能目录并解析 SKILL.md（约 90ms，可被外部提前预热）
+
+    插件路径优先（带插件上下文），旧路径兜底；同名技能按路径优先级去重。
+    """
+    from app.utils.utils import get_app_data_dir
+
+    skills: List[dict] = []
+    seen_names = set()
+
+    # ---- Phase 1: PluginManager 路径（带插件上下文，最高优先级） ----
+    try:
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        pm = PluginManager.get_instance()
+        if pm.is_initialized():
+            for item in pm.get_skills_with_plugin():
+                skills_base = item["path"]
+                plugin_name = item["plugin_name"]
+                is_system = item["is_system"]
+                if not skills_base.exists():
+                    continue
+                for skill_dir in skills_base.iterdir():
+                    if not skill_dir.is_dir():
+                        continue
+                    if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
+                        continue
+                    entry = _parse_skill_dir(skill_dir, plugin_name, is_system)
+                    if entry and entry["name"] not in seen_names:
+                        seen_names.add(entry["name"])
+                        skills.append(entry)
+    except Exception:
+        pass
+
+    # ---- Phase 2: 旧路径回退（无插件上下文，按路径判定系统/用户） ----
+    skills_dirs = [
+        (Path(__file__).parent.parent / "skills", True),  # 内置
+        (Path.home() / ".agents" / "skills", False),  # 用户
+        (get_app_data_dir() / "skills", False),  # 用户
+    ]
+    for skills_dir, is_system in skills_dirs:
+        if not skills_dir.exists():
+            continue
+        for skill_dir in skills_dir.iterdir():
+            if not skill_dir.is_dir():
+                continue
+            if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
+                continue
+            entry = _parse_skill_dir(skill_dir, plugin_name=None, is_system=is_system)
+            if entry and entry["name"] not in seen_names:
+                seen_names.add(entry["name"])
+                skills.append(entry)
+    return skills
+
+
+def build_skill_groups(skills: List[dict], keyword: str = "") -> List[tuple]:
+    """按来源分组：[(group_name, is_system, [skill...]), ...]
+
+    有 plugin_name 的按插件分组；否则归入「内置技能」/「用户技能」。
+    排序：系统优先、同名按字母序；keyword 命中技能名/描述/来源才保留。
+    """
+    groups: Dict[tuple, list] = {}
+    kw = (keyword or "").strip().lower()
+    for skill in skills:
+        plugin_name = skill.get("plugin_name")
+        is_system = bool(skill.get("is_system", True))
+        if plugin_name:
+            key = (plugin_name, is_system)
+        else:
+            key = (_BUILTIN_GROUP if is_system else _USER_GROUP, is_system)
+        if kw and kw not in f"{skill.get('name', '')} {skill.get('description', '')} {key[0]}".lower():
+            continue
+        groups.setdefault(key, []).append(skill)
+
+    ordered = sorted(groups.items(), key=lambda kv: (not kv[0][1], kv[0][0].lower()))
+    return [(name, is_system, sorted(items, key=lambda s: s["name"])) for (name, is_system), items in ordered]
+
+
 class SkillItem(CardWidget):
     """Skill item with enable switch — 紧凑卡片风格，参考 MCPServerRow"""
 
@@ -217,114 +354,12 @@ class SkillListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         用户点开卡片时就不必再等扫盘——`_ensure_items_built` 会看到
         `self._discovered` 已为真而跳过重复扫描。
         """
-        from pathlib import Path
-
-        from app.utils.utils import get_app_data_dir
-
-        self.all_skills = []
-        seen_names = set()  # 按路径优先级去重，保留首次出现的同名技能
-
-        # ---- Phase 1: PluginManager 路径（带插件上下文，最高优先级） ----
-        try:
-            from app.plugins.managers.plugin_manager import PluginManager
-
-            pm = PluginManager.get_instance()
-            if pm.is_initialized():
-                for item in pm.get_skills_with_plugin():
-                    skills_base = item["path"]
-                    plugin_name = item["plugin_name"]
-                    is_system = item["is_system"]
-                    if not skills_base.exists():
-                        continue
-                    for skill_dir in skills_base.iterdir():
-                        if not skill_dir.is_dir():
-                            continue
-                        if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
-                            continue
-                        entry = self._parse_skill_dir(skill_dir, plugin_name, is_system)
-                        if entry and entry["name"] not in seen_names:
-                            seen_names.add(entry["name"])
-                            self.all_skills.append(entry)
-        except Exception:
-            pass
-
-        # ---- Phase 2: 旧路径回退（无插件上下文，按路径判定系统/用户） ----
-        skills_dirs = [
-            (Path(__file__).parent.parent / "skills", True),  # 内置
-            (Path.home() / ".agents" / "skills", False),  # 用户
-            (get_app_data_dir() / "skills", False),  # 用户
-        ]
-        for skills_dir, is_system in skills_dirs:
-            if not skills_dir.exists():
-                continue
-            for skill_dir in skills_dir.iterdir():
-                if not skill_dir.is_dir():
-                    continue
-                if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
-                    continue
-                entry = self._parse_skill_dir(skill_dir, plugin_name=None, is_system=is_system)
-                if entry and entry["name"] not in seen_names:
-                    seen_names.add(entry["name"])
-                    self.all_skills.append(entry)
+        self.all_skills = discover_skills()
         self._discovered = True
 
     def _build_groups(self, keyword: str = "") -> List[tuple]:
-        """按来源分组：[(group_name, is_system, [skill...]), ...]
-
-        有 plugin_name 的按插件分组；否则归入「内置技能」/「用户技能」。
-        排序：系统优先、同名按字母序（与工具/智能体卡的小节顺序一致）。
-        keyword 非空时只保留技能名 / 描述 / 来源命中的技能，空分组整体剔除。
-        """
-        groups: Dict[tuple, list] = {}
-        kw = (keyword or "").strip().lower()
-        for skill in self.all_skills:
-            plugin_name = skill.get("plugin_name")
-            is_system = bool(skill.get("is_system", True))
-            if plugin_name:
-                key = (plugin_name, is_system)
-            else:
-                key = (_BUILTIN_GROUP if is_system else _USER_GROUP, is_system)
-            if kw and kw not in f"{skill.get('name', '')} {skill.get('description', '')} {key[0]}".lower():
-                continue
-            groups.setdefault(key, []).append(skill)
-
-        ordered = sorted(groups.items(), key=lambda kv: (not kv[0][1], kv[0][0].lower()))
-        return [(name, is_system, sorted(skills, key=lambda s: s["name"])) for (name, is_system), skills in ordered]
-
-    @staticmethod
-    def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None, is_system: bool = True) -> dict | None:
-        """解析技能目录，返回技能信息字典（与 utils._parse_skill_dir 逻辑一致）"""
-        import yaml
-
-        skill_file = skill_dir / "SKILL.md"
-        if not skill_file.exists():
-            skill_file = skill_dir / "skill.md"
-        if not skill_file.exists():
-            return None
-
-        try:
-            content = skill_file.read_text(encoding="utf-8")
-            name = skill_dir.name
-            description = ""
-
-            if content.startswith("---"):
-                try:
-                    frontmatter = content.split("---", 2)[1]
-                    meta = yaml.safe_load(frontmatter)
-                    if meta:
-                        name = meta.get("name", skill_dir.name)
-                        description = meta.get("description", "")
-                except Exception:
-                    pass
-
-            return {
-                "name": name,
-                "description": description,
-                "plugin_name": plugin_name,
-                "is_system": is_system,
-            }
-        except Exception:
-            return None
+        """按来源分组（逻辑见模块级 build_skill_groups）"""
+        return build_skill_groups(self.all_skills, keyword)
 
     def __initWidget(self):
         self.viewLayout.setSpacing(0)
@@ -540,9 +575,6 @@ class SkillListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     def _update_skill_token_count(self):
         """更新头部 subtitle：已启用计数 + token 占用估算"""
-        from app.core.infra.token_estimator import estimate_tokens
-        from app.utils.utils import get_local_skills
-
         enabled = self.enabled_skills or []
         # 计数依赖 all_skills。外部（多窗口同步）可能在折叠态直接调本方法，
         # 此时若已有启用项却没扫过盘，会把 subtitle 写成「N/0」——补一次发现。
@@ -555,20 +587,7 @@ class SkillListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             self.setContent(f"0/{total} · ~0 tokens")
             return
 
-        all_skills = get_local_skills()
-        parts = [
-            "\n\n## 偏好技能\n"
-            "下面的描述供选择技能。已有技能正文（含 /技能名 自动注入）时直接执行。"
-            "用户点名或项目要求的技能，仅在上下文缺少正文时调用 skill 加载；"
-            "其余按当前任务需要选用，常规问答和预期明确的修复可直接完成。\n"
-        ]
-        for skill in all_skills:
-            if skill["name"] in enabled:
-                display_name = skill.get("qualified_name", skill["name"])
-                parts.append(f"\n### {display_name}\n{skill.get('description', '')}\n")
-
-        content = "\n".join(parts) if len(parts) > 1 else ""
-        count = estimate_tokens(content)
+        count = estimate_enabled_skills_tokens(enabled)
         self.setContent(f"{len(enabled)}/{total} · ~{count:,} tokens")
 
     def _save_config(self):

@@ -54,11 +54,15 @@ class CancelToken:
             self._sealed = True
             self._aborts.clear()
 
-    def cancel(self) -> None:
-        """置取消位并执行全部中止回调（幂等；已封盘则忽略）"""
+    def cancel(self) -> bool:
+        """置取消位并执行全部中止回调（幂等；已封盘则忽略）
+
+        Returns:
+            True = 本次置位成功；False = 已取消或已封盘（取消未生效）
+        """
         with self._lock:
             if self._event.is_set() or self._sealed:
-                return
+                return False
             self._event.set()
             aborts = [fn for _, fn in self._aborts]
             self._aborts.clear()
@@ -67,6 +71,7 @@ class CancelToken:
                 fn()
             except Exception:
                 pass
+        return True
 
     def add_abort(self, key: object, fn: Callable[[], None]) -> object:
         """注册中止回调，返回 key 供 remove_abort

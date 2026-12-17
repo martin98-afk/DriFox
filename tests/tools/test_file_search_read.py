@@ -18,6 +18,19 @@ def test_read_uses_grep_line_numbers(tmp_path):
     assert result.success and result.content.splitlines()[1:] == ["2:needle", "3:last"]
 
 
+def test_symbols_read_reports_outline_hint_for_unknown_name(tmp_path):
+    (tmp_path / "example.py").write_text("def first():\n    return 1\n\nclass Box:\n    pass\n", encoding="utf-8")
+    result = ft._read_impl(
+        {"workdir": str(tmp_path)},
+        path="example.py",
+        mode="symbols",
+        symbols=["missing"],
+    )
+    assert not result.success
+    assert "mode=outline" in result.error
+    assert "first" in result.error and "Box" in result.error
+
+
 def test_grep_counts_files_after_preview_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(ft, "_MAX_GREP_CONTENT_LENGTH", 30)
     for name in ("one", "two", "three"):
@@ -32,7 +45,7 @@ def test_grep_counts_files_after_preview_limit(tmp_path, monkeypatch):
 def test_grep_context_merges_overlaps_and_marks_matches(tmp_path):
     (tmp_path / "a.py").write_bytes(b"one\r\nhit\r\nthree\r\nhit\r\nfive")
     found = ft._grep_impl({"workdir": str(tmp_path)}, path="a.py", pattern="^hit$", context=1)
-    assert found.content.splitlines() == ["匹配文件: a.py", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
+    assert found.content.splitlines() == [f"匹配文件: a.py [ref={found.data['refs']['a.py']}]", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
 
 
 @pytest.mark.parametrize("files_only", [False, True])
@@ -50,7 +63,7 @@ def test_grep_global_limit_probes_one_more_hit(tmp_path, monkeypatch, files_only
     monkeypatch.setattr(ft, "_grep_file", record)
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=1)
     assert visited == ["a", "b"] and "结果未全部展示" in result.content
-    assert result.content.splitlines()[0] == ("a" if files_only else "匹配文件: a")
+    assert result.content.splitlines()[0] == ("a" if files_only else f"匹配文件: a [ref={result.data['refs']['a']}]")
     assert ("1:hit" in result.content) is not files_only
 
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=3)
@@ -78,7 +91,7 @@ def test_read_default_page_reports_real_eof(tmp_path, count):
     if count == 501:
         assert page[0].endswith("has_more=true next_startline=501")
         last = ft._read_impl(ctx, path="a", startline=501).content.splitlines()
-        assert last == ["#File: a (Lines 501-501 of 501) has_more=false", "x"]
+        assert last[0].startswith("#File: a") and "(Lines 501-501 of 501) has_more=false" in last[0] and last[1] == "x"
     else:
         assert page[0].endswith("has_more=false")
     past = ft._read_impl(ctx, path="a", startline=count + 2).content
@@ -103,3 +116,33 @@ def test_grep_file_list_drops_partial_path_at_character_limit(tmp_path, monkeypa
     result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hit", files_only=True)
     header, *paths, marker = result.content.splitlines()
     assert header == "搜索到 3 个文件:" and paths == ["a.py"] and "结果未全部展示" in marker
+
+
+@pytest.mark.parametrize("pattern", [r"def register\(", "中文", "\ufffd", r"a\\b", "missing"])
+@pytest.mark.parametrize("options", [{}, {"files_only": True}, {"max_matches": 1}, {"context": 1}])
+def test_literal_grep_matches_line_scan(tmp_path, monkeypatch, pattern, options):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", 8)
+    ctx = {"workdir": str(tmp_path)}
+    data = "1234567def register(\r\n中文\u2028a\\b\r中文\n".encode() + b"\xff\n\ndef register("
+    (tmp_path / "a.py").write_bytes(data)
+    assert ft._grep_literal(ft._compile_grep_pattern(pattern))
+    fast = ft._grep_impl(ctx, pattern=pattern, **options)
+    monkeypatch.setattr(ft, "_grep_literal", lambda _: None)
+    baseline = ft._grep_impl(ctx, pattern=pattern, **options)
+    assert fast.success and baseline.success and fast.content == baseline.content
+
+
+@pytest.mark.parametrize("pattern", ["", "(?i)abc", r"\bword", r"x\d", "\n", "a|b", "a.b", "^abc$", "[ab]", "a+"])
+def test_regex_is_not_a_literal(pattern):
+    assert ft._grep_literal(ft._compile_grep_pattern(pattern)) is None
+
+
+def test_grep_scan_limit_survives_match_limit(tmp_path):
+    """命中数先达 max_matches 时主循环提前结束，候选扫描上限仍须生效。"""
+    for index in range(6):
+        (tmp_path / f"f{index}.py").write_bytes(b"hit\n")
+    ctx = {"workdir": str(tmp_path)}
+    blocked = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=3, max_matches=1)
+    assert not blocked.success and "[scan_limit]" in blocked.error
+    allowed = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=6, max_matches=1)
+    assert allowed.success

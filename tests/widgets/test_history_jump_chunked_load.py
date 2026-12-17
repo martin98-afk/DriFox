@@ -187,7 +187,11 @@ def test_remove_placeholder_hides_before_reparent(qapp):
     assert layout.indexOf(ph) < 0
 
 
-def test_detach_viewer_is_hidden_before_pool_takes_ownership(qapp, monkeypatch):
+@pytest.mark.parametrize("shared", [False, True])
+def test_detach_viewer_is_hidden_before_pool_takes_ownership(qapp, monkeypatch, shared):
+    from app.widgets.servo_view import chat_servo_owner
+
+    monkeypatch.setenv("DRIFOX_SHARED_SERVO", "1" if shared else "0")
     from app.widgets import message_card
     from app.widgets.webview_pool import WebViewPool
 
@@ -200,7 +204,10 @@ def test_detach_viewer_is_hidden_before_pool_takes_ownership(qapp, monkeypatch):
     monkeypatch.setattr(message_card, "CodeWebViewer", QWidget)
 
     def accept_return(widget, light, *, chat_owner):
-        assert chat_owner is None
+        if shared:
+            assert chat_owner is not None and chat_owner is chat_servo_owner(container)
+        else:
+            assert chat_owner is None
         assert widget is viewer and widget.isHidden()
         assert widget.parentWidget() is container
         return True
@@ -375,6 +382,34 @@ def test_estimated_height_ignores_embedded_image_bytes(qapp):
     assert estimate(4_000_000, "说明") == short
     assert short < estimate(40, "说明" * 3000) <= PlainTextViewer.MAX_HEIGHT + 150
     assert estimate(40, "说明", ["a.png", "b.png"]) == estimate(40, "说明", ["a.png"]) > short
+
+
+def test_estimate_skips_split_for_saturated_tool_result(qapp):
+    from app.main_widget import _MAX_ESTIMATED_CARD_H
+
+    class LargeText(str):
+        def split(self, *args, **kwargs):
+            pytest.fail("已超过占位高度上限，不应拆分全文")
+
+    win = _make_win()
+    viewport = QWidget()
+    viewport.resize(960, 700)
+    win.chat_scroll_area.viewport = lambda: viewport
+    batch = [{"role": "assistant", "content": "摘要"}, {"role": "tool", "content": LargeText("日志\n" * 100_000)}]
+    assert win._estimate_batch_height(batch) == _MAX_ESTIMATED_CARD_H + 150
+
+
+def test_estimate_preserves_empty_and_wrapped_lines(qapp, monkeypatch):
+    from app.utils import design_tokens
+
+    monkeypatch.setattr(design_tokens, "get_ui_font_size", lambda: 10)
+    monkeypatch.setattr(design_tokens, "scale_font_size", lambda size: size)
+    win = _make_win()
+    viewport = QWidget()
+    viewport.resize(360, 700)  # 扣除边距后每行 32 字
+    win.chat_scroll_area.viewport = lambda: viewport
+    for text, lines in [("", 1), ("\n\n", 3), ("字" * 32, 1), ("字" * 33, 2), ("字" * 64 + "\n\n", 4)]:
+        assert win._estimate_batch_height([{"role": "assistant", "content": text}]) == int((150 + lines * 16) * 1.15)
 
 
 def test_grouped_tool_results_share_one_placeholder_estimate(qapp):

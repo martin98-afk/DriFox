@@ -822,6 +822,7 @@ def _parse_tool_block(content: str) -> Dict[str, Any]:
         nxt = re.search(r"^(?:success|tool_call_id|echarts):", diff_after, re.M)
         diff_content = (diff_after[: nxt.start()] if nxt else diff_after).strip()
 
+    call_id = re.search(r"^tool_call_id: (.+)$", content, re.M)
     cn_name = name
     try:
         cn_name = _tool_cn_name_safe(name) if name else name
@@ -830,6 +831,7 @@ def _parse_tool_block(content: str) -> Dict[str, Any]:
     return {
         "name": name,
         "cn_name": cn_name or name,
+        "tool_call_id": call_id.group(1).strip() if call_id else "",
         "args_raw": args_raw,
         "result": result,
         "diff": diff_content,
@@ -1277,6 +1279,9 @@ class RichTextLabel(QLabel):
 
     def __init__(self, html: str, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        # 布局引擎一次重排会对同一块重复查 heightForWidth，而 QLabel 的每次
+        # 查询都重排整篇 QTextDocument（同宽重复也一样，见 heightForWidth）。
+        self._hfw_cache: Dict[int, int] = {}
         self.setWordWrap(True)
         self.setTextFormat(Qt.RichText)
         self.setOpenExternalLinks(True)
@@ -1293,7 +1298,32 @@ class RichTextLabel(QLabel):
             f"QLabel {{ font-size:{scale_font_size(14)}px;"
             f" color:{t['text_secondary']}; background:transparent; }}",
         )
+        self._hfw_cache.clear()
         self.setText(html)
+
+    def heightForWidth(self, w: int) -> int:  # noqa: N802
+        """[PERF] 按宽度缓存高度。
+
+        QLabel 的 C++ 实现不按宽度缓存：heightForWidth 每次都
+        doc->setTextWidth + documentSize 全量排版（实测 84µs/次，同宽重复
+        同样重排），而布局链在一次重排里会对同一块查询 2~3 次。否定实验见
+        docs/perf/perf-ledger.md。失效点：内容（set_html）/字体/样式变更。
+        """
+        key = int(w)
+        cache = self._hfw_cache
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        height = super().heightForWidth(w)
+        if len(cache) > 16:  # 窗口拖宽会产生很多宽度；超限整体清空即可
+            cache.clear()
+        cache[key] = height
+        return height
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._hfw_cache.clear()
 
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原地更新（reconcile slot 复用约定）。"""
@@ -2137,6 +2167,80 @@ class ToolProgressRow(QFrame):
 
 
 
+def _view_block(block, view):
+    if not view or block["type"] != "tool":
+        return block
+    return dict(block, view=view, _fp=(_block_key(block), view))
+
+
+class ToolResultWidget(QFrame):
+    def __init__(self, block):
+        super().__init__()
+        from app.plugins.contracts.tool_result_view import Image
+
+        view = block["view"]
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 4, 8, 4)
+        layout.setSpacing(5)
+        if view.header:
+            row = QHBoxLayout()
+            icon = QLabel()
+            pm = _tool_icon_pixmap(block["name"], block["args_raw"])
+            if pm is not None:
+                icon.setPixmap(pm)
+            row.addWidget(icon)
+            title = QLabel()
+            title.setTextFormat(Qt.PlainText)
+            title.setText(block["cn_name"] + ("  ✓  " if block["success"] else "  ✗  ") + _tool_path_from_block(block))
+            title.setWordWrap(True)
+            row.addWidget(title, 1)
+            layout.addLayout(row)
+        for item in view.items:
+            if isinstance(item, Image):
+                self._add_image(layout, item)
+            else:
+                label = QLabel()
+                label.setTextFormat(Qt.PlainText)
+                label.setText(item.text)
+                label.setWordWrap(True)
+                if item.muted:
+                    label.setStyleSheet(f"font-size:{scale_font_size(11)}px;color:{Colors.ASSISTANT_CARD_MUTED};")
+                layout.addWidget(label)
+
+    def _add_image(self, layout, item):
+        from PyQt5.QtGui import QIcon, QImageReader
+        from PyQt5.QtWidgets import QShortcut
+
+        path = item.path
+        reader = QImageReader(path)
+        size = reader.size()
+        if size.isEmpty():
+            return
+        reader.setScaledSize(size.scaled(size.boundedTo(QSize(item.width, item.height)), Qt.KeepAspectRatio))
+        pixmap = QPixmap.fromImage(reader.read())
+        if pixmap.isNull():
+            return
+        button = QPushButton(self)
+        button.setToolTip("预览原图")
+        button.setAccessibleName("预览原图")
+        button.setCursor(Qt.PointingHandCursor)
+        button.setIcon(QIcon(pixmap))
+        button.setIconSize(pixmap.size())
+        button.setFixedSize(pixmap.size() + QSize(4, 4))
+        button.setStyleSheet("QPushButton {border:1px solid transparent; padding:0; border-radius:6px;}"
+                             "QPushButton:hover,QPushButton:focus {border-color:palette(highlight);}")
+        button.clicked.connect(lambda: self._preview(path))
+        QShortcut(Qt.Key_Return, button, button.click, context=Qt.WidgetShortcut)
+        layout.addWidget(button, 0, Qt.AlignLeft)
+
+    def _preview(self, path):
+        from app.widgets.card_viewers import _show_image_preview
+
+        pixmap = QPixmap(path)
+        if not pixmap.isNull():
+            _show_image_preview(pixmap, parent=self.window())
+
+
 class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
     """工具调用卡：头部(名称+状态徽章+chevron)，展开显示 args/result。"""
 
@@ -2544,7 +2648,7 @@ def reconcile_widgets(
         if old_fp != new_fp:
             w = widgets[common] if common < len(widgets) else None
             upd = getattr(w, "update_content", None)
-            if upd is None:
+            if upd is None or (b_new.get("view") and isinstance(w, ToolCardWidget)):
                 break  # 无原位更新能力：退回重建路径
             try:
                 upd(b_new)
@@ -2716,7 +2820,7 @@ class ToolSectionWidget(QWidget):
             return ThinkCard(b["content"], b["completed"])
         if b["type"] == "tool_streaming":
             return ToolProgressRow(b)
-        return ToolCardWidget(b)
+        return ToolResultWidget(b) if b.get("view") else ToolCardWidget(b)
 
     # ── 坞态接口（对齐 WebEngine 版 body.streaming-dock） ──
     def set_dock_active(self, active: bool) -> None:
@@ -2924,6 +3028,32 @@ def _chart_fence_notice(lang: str):
     )
 
 
+_WARMUP_DONE = False
+
+
+def warmup_qt_renderer() -> None:
+    """预建一块代码块与正文标签，把 pygments/QTextEdit/图标/字体的首次冷启动
+    从首帧挪到启动空闲期。
+
+    实测：首个 CodeBlockWidget 构造 53ms（含 pygments 高亮编译、QTextEdit
+    首次创建、SVG 图标渲染），不预热时会在首帧计入一次 >50ms 长任务；预热
+    （238ms，idle 执行不阻塞可见首屏）后同一流式场景长任务 0。失败静默：
+    预热只是性能优化，不能影响功能。
+    """
+    global _WARMUP_DONE
+    if _WARMUP_DONE:
+        return
+    _WARMUP_DONE = True
+    try:
+        code = CodeBlockWidget("def warm(x):\n    return x + 1\n", "python")
+        text = RichTextLabel("<p>预热正文标签</p>")
+        QApplication.processEvents()
+        code.deleteLater()
+        text.deleteLater()
+    except Exception:  # noqa: BLE001 — 预热失败不影响渲染
+        pass
+
+
 class MarkdownBlockViewer(QWidget):
     """纯 Qt 块级消息正文渲染器（CodeWebViewer 替换原型）。
 
@@ -2933,6 +3063,13 @@ class MarkdownBlockViewer(QWidget):
 
     contentHeightChanged = pyqtSignal(int)
     saveFileRequested = pyqtSignal(str, str)  # (code, lang) — 兼容 MessageCard 工厂连接
+
+    # 首帧大块量分片渲染：单卡一次建 377 块实测 405ms 同步阻塞（打开含超长
+    # 单卡的历史会话）。按每拍 24 块（~26ms/拍）建块并让出事件循环，长任务归零。
+    # 仅用于非流式首帧（_widgets 为空）；流式与增量更新仍走整段 reconcile。
+    _PAGED_MIN_BLOCKS = 40
+    _PAGED_MIN_CHARS = 4000
+    _PAGED_BUDGET_MS = 16.0
 
     def __init__(self, parent: Optional[QWidget] = None, light: bool = False):
         super().__init__(parent)
@@ -2954,6 +3091,14 @@ class MarkdownBlockViewer(QWidget):
         self._last_chunk_ns = 0
         self._keys: List[Tuple[str, str]] = []
         self._widgets: List[QWidget] = []
+        # ── 首帧分片渲染状态（见 _start_paged_body）──
+        self._page_items: Optional[list] = None
+        self._page_cursor = 0
+        self._page_md = ""
+        self._page_timer = QTimer(self)
+        self._page_timer.setSingleShot(True)
+        self._page_timer.setInterval(0)
+        self._page_timer.timeout.connect(self._page_body_step)
         # ── 坞态（Streaming Dock）状态 ──
         # None 表示尚未进入过活动坞，迟到的首个工具块需区分初始状态与已收起状态。
         self._dock_active: Optional[bool] = None
@@ -3078,6 +3223,8 @@ class MarkdownBlockViewer(QWidget):
     def set_tool_progress_blocks(self, blocks) -> None:
         source = blocks if isinstance(blocks, list) else ()
         self._progress_runs = ()
+        self._tool_views = {b["tool_call_id"]: b["_result_view"] for b in source
+                             if isinstance(b, dict) and b.get("_result_view") and b.get("tool_call_id")}
         self._tool_progress = tuple(b for b in source if isinstance(b, dict) and b.get("type") == "tool_streaming")
 
     def set_tool_progress_positions(self, parts, positions):
@@ -3254,6 +3401,7 @@ class MarkdownBlockViewer(QWidget):
     # ── 内部 ──
 
     def _reconcile(self, force: bool = False) -> None:
+        self._cancel_paged_body()
 
         mode = self._output_mode.layout_for(self._streaming) if self._output_mode is not None else None
         if mode is not None and mode.plan is not None:
@@ -3293,6 +3441,9 @@ class MarkdownBlockViewer(QWidget):
                     blocks.append(preview)
         elif self._tool_progress:
             blocks.extend(self._tool_progress)
+        views = getattr(self, "_tool_views", {})
+        if views:
+            blocks = [_view_block(b, views.get(b.get("tool_call_id"))) for b in blocks]
         # 指纹驻留：复用块引用稳定，首帧算过 "_fp" 后直读（见 _block_key）
         for b in blocks:
             if "_fp" not in b and b["type"] != "tool_streaming":
@@ -3317,6 +3468,14 @@ class MarkdownBlockViewer(QWidget):
         side_items = _slot_items(side)
         body_items = _slot_items(body)
 
+        if self._should_page_body(body_items):
+            # 工具区块数少，一次性落定；正文按拍分片，避免一次 400ms 级阻塞。
+            self._ensure_tool_section()
+            if self._tool_section is not None:
+                self._tool_section.reconcile(side_items, self._streaming, self._waiting_for_tools)
+            self._start_paged_body(body_items)
+            return
+
         self._widgets, self._keys = reconcile_widgets(
 
             self._body_lay, self._widgets, self._keys, body_items, self._build_block_widget,
@@ -3331,6 +3490,66 @@ class MarkdownBlockViewer(QWidget):
                 self._tool_section.set_dock_active(self._dock_active)
         if self._tool_section is not None:
             self._tool_section.reconcile(side_items, self._streaming, self._waiting_for_tools)
+
+    def _ensure_tool_section(self) -> None:
+        if self._tool_section is None:
+            self._tool_section = ToolSectionWidget(self)
+            self._vbox.insertWidget(0, self._tool_section)
+            if self._dock_active is not None:
+                self._tool_section.set_dock_active(self._dock_active)
+
+    def _should_page_body(self, body_items) -> bool:
+        """首帧大块量才分片：非流式、尚无块控件、正文够长够多。"""
+        return (
+            not self._streaming
+            and not self._widgets
+            and len(self._md) >= self._PAGED_MIN_CHARS
+            and len(body_items) >= self._PAGED_MIN_BLOCKS
+        )
+
+    def paged_render_pending(self) -> bool:
+        """首帧分片是否未完成。回收器用它推迟取高（中间高度偏小会抖滚动）。"""
+        return self._page_items is not None
+
+    def _cancel_paged_body(self) -> None:
+        self._page_items = None
+        if self._page_timer.isActive():
+            self._page_timer.stop()
+
+    def _start_paged_body(self, items) -> None:
+        self._page_items = items
+        self._page_md = self._md
+        self._page_cursor = 0
+        self._page_timer.start(0)
+
+    def _page_body_step(self) -> None:
+        """按时间预算建块（非固定块数）：块大时少建、块小时多建，每拍 ≤16ms。
+
+        首帧分片前提是 _widgets 为空，追加语义与 reconcile_widgets 的空表
+        分支完全一致（slot/fp 直接 append）；不走 reconcile 避免每拍 O(n)
+        重扫前缀。
+        """
+        items = self._page_items
+        if items is None or self._page_md != self._md:
+            self._page_items = None
+            return
+        t0 = time.perf_counter()
+        widgets, keys, lay = self._widgets, self._keys, self._body_lay
+        cursor = self._page_cursor
+        while cursor < len(items):
+            slot, block = items[cursor]
+            w = self._build_block_widget(block)
+            lay.insertWidget(len(widgets), w)
+            widgets.append(w)
+            keys.append((slot, _block_key(block)))
+            cursor += 1
+            if (time.perf_counter() - t0) * 1000.0 >= self._PAGED_BUDGET_MS:
+                break
+        self._page_cursor = cursor
+        if cursor < len(items):
+            self._page_timer.start(0)
+        else:
+            self._page_items = None
 
 
     def _planned_items(self, source):
@@ -3354,6 +3573,8 @@ class MarkdownBlockViewer(QWidget):
                 if kind == "reasoning" and block is source[-1] and self._streaming and not self._thinking_finalized:
                     md = md.removesuffix("</think>")
                 parsed = parse_blocks(md)
+                if block.get("_result_view"):
+                    parsed = [_view_block(b, block["_result_view"]) for b in parsed]
             kinds.append("reasoning" if kind == "reasoning" else "body" if parsed else "blank")
             rendered.append(parsed)
 
@@ -3458,6 +3679,8 @@ class MarkdownBlockViewer(QWidget):
 
             return CodeBlockWidget(b["code"], b["lang"])
 
+        if b["type"] == "tool" and b.get("view"):
+            return ToolResultWidget(b)
         if b["type"] == "tool":
 
             return ToolCardWidget(b)  # 编辑类工具：结果展示在正文之中

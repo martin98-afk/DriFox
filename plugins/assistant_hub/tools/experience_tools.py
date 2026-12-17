@@ -117,12 +117,11 @@ _RECALL_SCHEMA = {
     "function": {
         "name": "recall_experience",
         "description": (
-            "回忆工作经验。无参返回分类索引；带 category 返回该分类全部条目。"
-            "交办具体任务(写代码/调研/写文档/分析)前先查有无相关经验；闲聊问答无需调用。"
+            "具体任务前先查经验，闲聊问答除外。无参列分类，指定分类取全部条目。"
         ),
         "parameters": {
             "type": "object",
-            "properties": {"category": {"type": "string", "description": "经验分类名（不传返回索引）"}},
+            "properties": {"category": {"type": "string", "description": "分类名"}},
         },
     },
 }
@@ -132,15 +131,13 @@ _RECORD_SCHEMA = {
     "function": {
         "name": "record_experience",
         "description": (
-            "记录一条工作经验，供未来回忆。时机：用户指出错误并讲正确做法、明显不耐烦或反复强调、"
-            "多次尝试后找到有效方法、用户说「以后要/不要」、自主工作踩坑。每条一句话。"
-            "分类少而稳定：先用无参 recall_experience 查已有分类，优先沿用；装不下才新建。"
+            "记录纠错、用户强调的偏好、踩坑或反复尝试后的有效做法。先用 recall_experience 查分类，优先沿用。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "category": {"type": "string", "description": "经验分类(≤8 字。优先沿用已有分类，不确定先无参 recall_experience 查索引)"},
-                "content": {"type": "string", "description": "经验内容（一句话，具体可执行）"},
+                "category": {"type": "string", "description": "分类名，≤8 字"},
+                "content": {"type": "string", "description": "一句可执行的经验"},
             },
             "required": ["category", "content"],
         },

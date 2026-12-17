@@ -39,7 +39,6 @@ from qfluentwidgets import (
 
 class PatchPlatform(Enum):
     GITHUB = "github"
-    GITEE = "gitee"
     GITCODE = "gitcode"
 
 
@@ -189,7 +188,6 @@ class Settings(QConfig):
     _closing_down = False
     # 进程内写盘互斥：token 刷新（同步后台线程）与主线程 UI 可能并发 save，
     # 整文件覆盖非原子，交错写会丢一方变更甚至写坏 JSON；
-    # gitee.py _persist_tokens 的直写兜底也共用此锁
     _save_lock = threading.Lock()
     # 配置是否成功从文件加载（用于外部判断默认值与实际值的区别）
     _config_loaded = False
@@ -198,9 +196,13 @@ class Settings(QConfig):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             # 密钥模式运行时状态（见 secret_mode / _apply_secret_mode）
+            cls._instance._unlock_prompt_claimed = False
             cls._instance._secrets_locked = False  # 密码模式下密钥未解锁
             cls._instance._cipher_backup = {}  # config_id → 密文（locked 期间落盘回写用）
             cls._instance._secret_password = ""  # 本次会话已解锁的密码（仅内存）
+            cls._instance._provider_vault_ciphertext = ""  # 最近同步到的云端服务商密钥包
+            cls._instance._pending_cloud_secret_mode = ""  # 等用户验证密码后采用的云端密钥模式
+            cls._instance._pending_cloud_provider_records = None  # 解锁后应用首轮云端供应商配置
             # 云同步合并写盘期间的落盘保护：合并结果由后台线程直接写文件，
             # 此刻内存还是合并前的旧值。这段窗口里任何 save() 都会用旧内存态
             # 整文件覆盖磁盘上的合并结果（真实事故：合并后 21 秒被插件迁移的
@@ -339,8 +341,20 @@ class Settings(QConfig):
                 info = {}
             # 构造临时表项走 apply_provider_save：
             #   1) 计算新 hash；2) 合并同 apikey 重复条目；3) 写入 config_id 字段
+            # 来自云端、尚未填写本机密钥的同 URL 供应商不能按空密钥合并。
+            if (str(old_key).startswith("pending-") and info.get("config_id") == old_key
+                    and not info.get("API_KEY")):
+                new_saved_providers[old_key] = dict(info)
+                old_to_new[old_key] = old_key
+                continue
+            existing_id = str(info.get("config_id") or old_key).strip()
+            if existing_id and info.get("config_id"):
+                new_saved_providers[existing_id] = {**info, "config_id": existing_id}
+                old_to_new[old_key] = existing_id
+                continue
+            # 旧数据没有 config_id 时，才按兼容规则生成稳定 ID。
             tmp_info = dict(info)
-            tmp_info.pop("config_id", None)  # 强制按 hash 重算
+            tmp_info.pop("config_id", None)
             new_key = apply_provider_save(new_saved_providers, tmp_info, info.get("provider_name", old_key))
             old_to_new[old_key] = new_key
 
@@ -468,6 +482,17 @@ class Settings(QConfig):
         if item is self._cfg.themeColor:
             self._cfg.themeColorChanged.emit(value)
 
+    def local_cloud_binding(self) -> bool | None:
+        """只由绑定/断开流程写入。旧版无独立标志，沿用 app.config。"""
+        try:
+            raw = self.file.with_name(".repo-connected").read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            logger.warning("[Settings] 无法读取本机云同步绑定标志，暂停自动恢复")
+            return False
+        return raw == b"1"
+
     def save(self):
         """save config - 关闭时不写入磁盘，防止覆盖用户粘贴的配置"""
         # 三层防护：类级别关闭标志 | 实例级别关闭标志 | app 正在退出
@@ -495,6 +520,10 @@ class Settings(QConfig):
             # toDict() 内层值与 item.value 共享引用，必须深拷贝后剥钥，
             # 否则会污染内存态导致 UI 回显 / API 请求丢 key
             data = deepcopy(self.toDict())
+            # 旧进程可覆盖整份配置，但不能决定另一进程的绑定状态。
+            bound = self.local_cloud_binding()
+            if bound is not None:
+                data.setdefault("PersonalInfo", {})["RepoConnected"] = bound
             # 本机模型选择不进 app.config：真源在 cache/app_state.json
             # （LLM.SelectedModel 只表示本机上次选的服务商，不该随云同步跨设备）
             try:
@@ -528,6 +557,9 @@ class Settings(QConfig):
                     from app.utils.secret_store import SecretStore, seal_secrets, strip_secrets
 
                     if mode == MODE_PASSWORD:
+                        # 首次下载后即使取消解锁或离线重启，也能从本机密文恢复。
+                        if bound and self._provider_vault_ciphertext:
+                            data.setdefault("System", {})["PendingProviderKeys"] = self._provider_vault_ciphertext
                         # 密码模式：明文加密落盘；locked 期间用备份密文原样回写。
                         # 备份 = 磁盘现有密文 ∪ 内存备份：内存备份可能不完整
                         # （切模式 / 跨设备同步后的中间态），只靠它会在缺密码时
@@ -541,6 +573,9 @@ class Settings(QConfig):
                     else:
                         strip_secrets(data, SecretStore(), mode=mode)
                 except Exception:
+                    if mode == MODE_PASSWORD:
+                        logger.exception("[SecretStore] 密钥加密失败，保留原文件")
+                        raise
                     logger.exception("[SecretStore] 密钥剥出失败，本次按明文落盘")
             # 写入文件
             with open(self.file, "wb") as f:
@@ -552,10 +587,23 @@ class Settings(QConfig):
         必须在 _migrate_saved_providers（get_instance 中紧随 load 调用）之前
         完成：config_id 是 (API_URL, API_KEY) 的 hash，回填晚了会算错 hash。
         """
+        self.clear_pending_cloud_keys()
         super().load()
+        bound = self.local_cloud_binding()
+        if bound is not None:
+            self.personal_cloud_connected.value = bound
         try:
             self._migrate_secret_mode()
             self._apply_secret_mode()
+            if bound and self.secret_mode.value == MODE_PASSWORD:
+                from app.utils.secret_store import is_ciphertext
+
+                raw = json.loads(self.file.read_bytes())
+                blob = (raw.get("System") or {}).get("PendingProviderKeys")
+                if blob and is_ciphertext(blob):
+                    self._provider_vault_ciphertext = blob
+                    self._pending_cloud_provider_records = self.llm_saved_providers.value
+                    self._secrets_locked = True
         except Exception:
             logger.exception("[SecretStore] 密钥回填失败，按文件值继续")
         self._load_local_state_items()
@@ -584,11 +632,7 @@ class Settings(QConfig):
     def _recover_flat_secrets_from_keyring(self):
         """一次性回迁：v0.5.11 keyring 化误剥的扁平 token 从凭证库迁回 app.config。
 
-        背景：扁平 ConfigItem（Gitee OAuth token / GitHub token）的 value 是
-        不可变 str，toDict 外壳上的回填写不回 item.value，导致 Gitee 绑定
-        token 丢失、被迫重新绑定；且用户决策 Gitee token 不参与 keyring 加密
-        （其云同步面由 config_sync 上传剔除/下载合并覆盖）。本方法把凭证库
-        残留条目取回内存并落盘，然后删除凭证库条目，彻底退出 keyring 范围。
+        恢复旧版曾迁入系统凭据库的 GitHub Token。
         """
         from app.utils.secret_store import LEGACY_FLAT_ACCOUNTS, SecretStore
 
@@ -599,8 +643,6 @@ class Settings(QConfig):
             if not back:
                 continue
             item = {
-                "gitee/user_token": self.gitee_user_token,
-                "gitee/user_refresh_token": self.gitee_user_refresh_token,
                 "github/patch_token": self.github_token,
             }.get(account)
             if item is not None and not str(item.value or ""):
@@ -611,7 +653,7 @@ class Settings(QConfig):
             self.save()
             logger.info("[SecretStore] 已从凭证库回迁扁平 token 至 app.config")
 
-    # ── 密钥加密模式：keyring（本机凭证库）/ password（密码加密，随配置同步）/ none（明文） ──
+    # ── 密钥加密模式：keyring（本机凭证库）/ password（密码加密）/ none（明文） ──
 
     def _migrate_secret_mode(self):
         """旧布尔项 UseSystemKeyring → 新模式项 SecretMode（一次性迁移）。
@@ -692,7 +734,7 @@ class Settings(QConfig):
         """
         try:
             with open(self.file, encoding="utf-8") as f:
-                raw = json.load(f)
+                raw = json.loads(f.read())
         except Exception:
             return {}
         from app.utils.secret_store import collect_ciphertexts
@@ -714,14 +756,33 @@ class Settings(QConfig):
         """密码模式下密钥是否未解锁（True 时应提示用户输入密码）"""
         return bool(self._secrets_locked)
 
+    def clear_pending_cloud_keys(self):
+        self._provider_vault_ciphertext = ""
+        self._pending_cloud_secret_mode = ""
+        self._pending_cloud_provider_records = None
+        self._secrets_locked = bool(self._cipher_backup)
+        self._unlock_prompt_claimed = False
+
     def verify_secret_password(self, password: str) -> bool:
-        """校验密码能否解开本机密文（无密文时恒真）"""
+        """校验密码能否解开本机密文或最近下载的云端服务商密钥包。"""
+        import json as _json
+
         from app.utils.secret_store import decrypt_secret
 
         for token in self._cipher_backup.values():
             try:
                 decrypt_secret(token, password)
-                return True
+            except Exception:
+                return False
+        cloud_vault = str(getattr(self, "_provider_vault_ciphertext", "") or "")
+        if cloud_vault:
+            try:
+                from app.core.sync.provider_vault import VAULT
+
+                data = _json.loads(decrypt_secret(cloud_vault, password))
+                keys = data[VAULT]
+                if not isinstance(keys, dict) or not all(isinstance(v, str) and v for v in keys.values()):
+                    return False
             except Exception:
                 return False
         return True
@@ -734,18 +795,53 @@ class Settings(QConfig):
 
         # locked 期间内存里是空值（密文只留在 _cipher_backup），先把密文填回
         # 内存再解密，否则 unwrap 对空值无动作、解锁后仍拿不到明文
-        saved = self.llm_saved_providers.value
-        if isinstance(saved, dict):
-            for cfg_id, token in self._cipher_backup.items():
-                info = saved.get(cfg_id)
-                if isinstance(info, dict) and not str(info.get("API_KEY") or ""):
-                    info["API_KEY"] = token
+        saved = deepcopy(self.llm_saved_providers.value or {})
+        for cfg_id, token in self._cipher_backup.items():
+            info = saved.get(cfg_id)
+            if isinstance(info, dict) and not info.get("API_KEY"):
+                info["API_KEY"] = token
+        unwrap_secrets({"LLM": {"SavedProviders": saved}}, SecretStore(), mode=MODE_PASSWORD, password=password)
+        pending_mode = self._pending_cloud_secret_mode
+        pending_providers = self._pending_cloud_provider_records
+        if isinstance(pending_providers, dict):
+            try:
+                from app.core.sync.provider_vault import VAULT
+                from app.core.sync.repository import restore_providers
+                from app.utils.secret_store import decrypt_secret
+
+                records = deepcopy(pending_providers)
+                if self._provider_vault_ciphertext:
+                    cloud_keys = json.loads(decrypt_secret(self._provider_vault_ciphertext, password))[VAULT]
+                    for key, info in records.items():
+                        uid = str(info.get("config_id") or key).strip()
+                        if uid in cloud_keys and not info.get("API_KEY"):
+                            info["API_KEY"] = cloud_keys[uid]
+                saved = restore_providers(saved, records, remove_missing=True)
+            except Exception:
+                logger.exception("[SecretStore] 解锁后应用云端供应商配置失败")
+                return False
+        # 全部解开再替换，触发 valueChanged，让已有的聊天窗口也能拿到密钥。
         self._secret_password = password
-        unwrap_secrets(self.toDict(serialize=False), SecretStore(), mode=MODE_PASSWORD, password=password)
         self._cipher_backup = {}
-        self._secrets_locked = False
+        self.clear_pending_cloud_keys()
+        self.llm_saved_providers.value = saved
+        if pending_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE):
+            # 云端模式切换若遇到本机锁定密文，等用户验证密码后通过统一迁移入口
+            # 落盘，避免无密码保存时清空现有 API Key。
+            ok, message = self.switch_secret_mode(
+                pending_mode,
+                new_password=password,
+                old_password=password,
+            )
+            if not ok:
+                logger.error(f"[SecretStore] 采用云端密钥模式失败: {message}")
+                self._secrets_locked = True
+                return False
         # 解锁后明文就绪，补跑被跳过的 config_id 迁移（此时 hash 才稳定）
         self._migrate_saved_providers(self)
+        # 新设备的云端模式可能要求用户首次输入密码。统一保存一次，让旧配置中
+        # 暂存的明文 key 立即落成密文，也确保密码模式不会在重启时丢失。
+        self.save()
         logger.info("[SecretStore] 密码模式：密钥已解锁")
         return True
 
@@ -757,7 +853,7 @@ class Settings(QConfig):
         """
         if not new_password:
             return False
-        if self._cipher_backup and not self.unlock_secrets(old_password):
+        if self.secrets_locked and not self.unlock_secrets(old_password):
             return False
         self._secret_password = new_password
         self._cipher_backup = {}
@@ -767,7 +863,9 @@ class Settings(QConfig):
         return True
 
     def switch_secret_mode(self, new_mode: str, new_password: str = "", old_password: str = "") -> tuple[bool, str]:
-        """切换加密方式（UI 唯一入口），返回 (是否成功, 提示)。
+        """切换加密方式的统一迁移入口，供设置界面和云端同步共用。
+
+        返回 (是否成功, 提示)。
 
         - 切到 password：需新密码；当前有未解开密文时还需正确旧密码。
         - 从 password 切出（keyring / none）：若有未解开密文，需旧密码解开后
@@ -782,7 +880,20 @@ class Settings(QConfig):
 
         if new_mode == MODE_PASSWORD:
             if not new_password:
-                return False, "切换到密码加密需要先设置密码"
+                saved = self.llm_saved_providers.value
+                has_keys = isinstance(saved, dict) and any(
+                    isinstance(info, dict) and bool(str(info.get("API_KEY") or ""))
+                    for info in saved.values()
+                )
+                if has_keys or self._cipher_backup:
+                    return False, "切换到密码加密需要先设置密码"
+                # 云端密码模式尚无任何 API Key 时可先采用模式，再由用户之后设置密码。
+                self.secret_mode.value = MODE_PASSWORD
+                self._secret_password = ""
+                self._cipher_backup = {}
+                self._secrets_locked = bool(self._provider_vault_ciphertext)
+                self.save()
+                return True, ""
             if self._cipher_backup and not self.unlock_secrets(old_password):
                 return False, "旧密码不正确，无法完成切换"
             # 先切模式再落盘：否则中间那次 save 会按旧模式把明文写进文件
@@ -826,6 +937,7 @@ class Settings(QConfig):
         self._cipher_backup = {}
         self._secret_password = ""
         self._secrets_locked = False
+        self.clear_pending_cloud_keys()
         self.secret_mode.value = MODE_NONE
         self.forget_secret_password()
         self.save()
@@ -877,8 +989,8 @@ class Settings(QConfig):
     # 注意：v0.5.12 起真正判定源是 secret_mode，本项仅用于老配置的一次性迁移。
     use_system_keyring = ConfigItem("General", "UseSystemKeyring", True, BoolValidator())
 
-    # API Key 加密方式：keyring=系统钥匙串（本机绑定，换机需重填）/
-    # password=密码加密（密文随配置同步，换机输同一密码即可解出）/ none=明文落盘
+    # API Key 加密方式：keyring=本机钥匙串（云同步文件明文）/
+    # password=密码加密（密文随配置同步）/ none=明文落盘和云同步
     secret_mode = ConfigItem(
         "General",
         "SecretMode",
@@ -1036,9 +1148,11 @@ class Settings(QConfig):
     # ========== 云同步元数据 ==========
     # 存 JSON 字符串：{"version": 1, "clock": <lamport>, "entries": {路径: {h,t,d}}}
     # 由 app/core/sync/meta_recorder.py 维护，UI 不展示、不提供编辑入口。
-    # 放在 System 分组是为了随 app.config 一次 PUT 原子上云（Gitee 文件 API
+    # 放在 System 分组是为了随 app.config 一次 PUT 原子上云（云端文件 API
     # 一次只能写一个文件，独立元数据文件会引入两文件不一致的窗口）。
     sync_meta = ConfigItem("System", "SyncMeta", "{}")
+    # 仅本机：缓存中的合并基准必须属于当前 app.config 的这一次落盘。
+    preferences_base_hash = ConfigItem("System", "PreferencesBaseHash", "")
 
     # ========== MCP 服务器配置 ==========
     mcp_servers = ConfigItem("MCP", "Servers", [], ListDictValidator())
@@ -1058,7 +1172,7 @@ class Settings(QConfig):
     hook_allow_private_network = ConfigItem("Hooks", "AllowPrivateNetwork", False, BoolValidator())
 
     # ========== 插件市场安全配置（C1） ==========
-    # 市场源 url 类型允许的 git host 扩展（叠加在内置 github/gitlab/gitee/bitbucket/gitcode 之上，
+    # 市场源 url 类型允许的 git host 扩展（叠加在内置 github/gitlab/bitbucket/gitcode 之上，
     # 内网 git 源显式加白用）
     marketplace_allowed_git_hosts = ConfigItem("Marketplace", "AllowedGitHosts", [])
 
@@ -1071,30 +1185,10 @@ class Settings(QConfig):
     # 用户对非内置源 server 首次启动点「允许」后写入；拒绝仅本会话生效不落盘
     confirmed_plugin_servers = ConfigItem("Plugin", "ConfirmedPluginServers", [])
 
-    # ========== Gitee 图床配置 ==========
-    gitee_enabled = ConfigItem("Gitee", "Enabled", True, BoolValidator())
-    gitee_token = ConfigItem("Gitee", "Token", "a5dcb6e2e7776143b7a7e7685a1f33a3")
-    gitee_owner = ConfigItem("Gitee", "Owner", "dingmama123141")
-    gitee_repo = ConfigItem("Gitee", "Repo", "DriFox_share")
-    gitee_path = ConfigItem("Gitee", "Path", uuid.uuid4().hex)
-    gitee_branch = ConfigItem("Gitee", "Branch", "master")
-
-    # --- 用户 OAuth 绑定 ---
-    gitee_bound = ConfigItem("Gitee", "Bound", False, BoolValidator())
-    gitee_user_token = ConfigItem("Gitee", "UserToken", "")
-    gitee_user_refresh_token = ConfigItem("Gitee", "UserRefreshToken", "")
-    gitee_token_expires_at = ConfigItem("Gitee", "TokenExpiresAt", 0.0)
-    gitee_user_owner = ConfigItem("Gitee", "UserOwner", "")
-    gitee_user_repo = ConfigItem("Gitee", "UserRepo", "DriFox_uploads")
-    gitee_sync_remind = ConfigItem("Gitee", "SyncRemind", True, BoolValidator())
-
-    # OAuth 应用凭证（内置）
-    gitee_oauth_client_id = ConfigItem(
-        "Gitee", "OAuthClientID", "3efedde73e3c9e698b84a5f9ef781ad771059a01dd8fc839752cf0aed70037c2"
-    )
-    gitee_oauth_client_secret = ConfigItem(
-        "Gitee", "OAuthClientSecret", "73236836a816f2d2de6826b86e36bf9cddf8ff551290be2c4977b620a98c74c6"
-    )
+    # ========== 个人信息（设备本地） ==========
+    personal_nickname = ConfigItem("PersonalInfo", "Nickname", "")
+    personal_cloud_connected = ConfigItem("PersonalInfo", "RepoConnected", False, BoolValidator())
+    personal_cloud_auto = ConfigItem("PersonalInfo", "RepoAuto", True, BoolValidator())
 
     # ========== LSP 配置 ==========
     lsp_auto_diagnose = ConfigItem("LSP", "AutoDiagnose", False, BoolValidator())

@@ -32,7 +32,8 @@ def test_sidebar_page_layout_settles_after_opening_tab(qtbot, width):
     bar._tab_container.installEventFilter(requests)
     for _ in range(20):
         QApplication.processEvents()
-    assert bar._tab_container._plate_mode == ("rail" if width == 64 else "bar")
+    # 展开态页签去托盘底（视觉精修）；收起 rail 仍保留托盘底做分组
+    assert bar._tab_container._plate_mode == ("rail" if width == 64 else "off")
     requests.count = 0
     for _ in range(40):
         QApplication.processEvents()

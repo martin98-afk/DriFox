@@ -28,6 +28,7 @@
 import hashlib
 import io
 import re
+import socket
 import tarfile
 import time
 import urllib.error
@@ -56,6 +57,9 @@ _CACHE_MAX_BYTES = 300 * 1024 * 1024
 # 进程内 sha 缓存 TTL（秒）：同一轮装多个同仓插件时复用，避免重复请求。
 # 压到 60s —— 仓库推送新提交后，同一会话内装插件最多延迟 60s 拿到新版。
 _SHA_MEM_TTL = 60.0
+# open 阶段（DNS/TCP/TLS 握手）无法注册 abort 回调，用短超时轮询让取消
+# 最迟一个周期内生效；拿到响应后再恢复长超时供后续 read 使用。
+_OPEN_RETRY_TIMEOUT = 2.0
 
 # 进程内 sha 缓存：{(owner, repo, ref): (ts, sha)}。仅缓存成功结果，失败不写
 _mem_sha: Dict[Tuple[str, str, str], Tuple[float, str]] = {}
@@ -111,6 +115,46 @@ def _build_opener(proxy):
     return urllib.request.build_opener()
 
 
+def _is_timeout_error(e: Exception) -> bool:
+    if isinstance(e, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(e, urllib.error.URLError):
+        return isinstance(e.reason, (TimeoutError, socket.timeout))
+    return False
+
+
+def _open_with_cancel(opener, req, timeout: float):
+    """opener.open 的可取消版本：短超时轮询，取消最迟 _OPEN_RETRY_TIMEOUT 生效
+
+    opener.open 阻塞在 DNS/TCP/TLS 握手时还没有 resp 可注册 abort 回调，
+    直接调用会让取消一直等到 socket 超时（最长 180s）。改为短超时重试，
+    每轮开头 check 取消；总预算仍为 timeout。
+    """
+    deadline = time.monotonic() + max(float(timeout), 0.1)
+    while True:
+        cancel.check()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"连接超时（{timeout:.0f}s）")
+        try:
+            return opener.open(req, timeout=min(_OPEN_RETRY_TIMEOUT, left))
+        except Exception as e:
+            if cancel.current() is not None and cancel.current().cancelled:
+                raise cancel.InstallCancelled("已取消")
+            if not _is_timeout_error(e) or deadline - time.monotonic() <= 0:
+                raise
+
+
+def _restore_response_timeout(resp, timeout: float) -> None:
+    """open 用短超时轮询后，把底层 socket 超时恢复为长值供 read 使用"""
+    try:
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            sock.settimeout(timeout)
+    except Exception:
+        pass
+
+
 def _http_get_bytes(url: str, opener, timeout: float, *, accept: str = "*/*") -> bytes:
     """GET 取字节；HTTP 非 2xx 由 urllib 抛 HTTPError，交由调用方处理
 
@@ -118,7 +162,8 @@ def _http_get_bytes(url: str, opener, timeout: float, *, accept: str = "*/*") ->
     """
     cancel.check()
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": accept})
-    resp = opener.open(req, timeout=timeout)
+    resp = _open_with_cancel(opener, req, timeout)
+    _restore_response_timeout(resp, timeout)
     token = cancel.current()
     abort_key = None
     if token is not None:
@@ -403,7 +448,8 @@ def download_tarball(
         try:
             cancel.check()
             req = urllib.request.Request(u, headers={"User-Agent": _UA, "Accept": "*/*"})
-            resp = opener.open(req, timeout=timeout)
+            resp = _open_with_cancel(opener, req, timeout)
+            _restore_response_timeout(resp, timeout)
             token = cancel.current()
             if token is not None:
                 abort_key = token.add_abort(resp, lambda r=resp: _abort_response(r))

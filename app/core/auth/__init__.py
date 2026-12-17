@@ -1,31 +1,12 @@
-# -*- coding: utf-8 -*-
-"""
-OAuth 平台抽象层 — 注册表与工厂
-
-原 ``app.gateway.auth``，与 IM 无关（Gitee 账户绑定、云同步授权共用），
-故从 gateway 契约包里移出；新增平台仍在下方 ``_BACKENDS`` 登记。
-
-
-对外入口：
-    from app.core.auth import get_oauth_backend
-
-    backend = get_oauth_backend("gitee")   # 显式指定平台
-    backend = get_oauth_backend()          # 自动探测已绑定的平台
-
-新增平台：
-    1. 在本包下新建 <platform>.py，继承 OAuthBackend（见 base.py 文档字符串）
-    2. 在下方 _BACKENDS 注册表中登记，或运行时调用 register_backend()
-"""
+"""OAuth 后端注册与授权流程。"""
 
 from typing import Dict, Type
 
 from app.core.auth.base import OAuthAppConfig, OAuthBackend, run_authorization_code_flow
-from app.core.auth.gitee import GiteeOAuthBackend
 
 __all__ = [
     "OAuthAppConfig",
     "OAuthBackend",
-    "GiteeOAuthBackend",
     "get_oauth_backend",
     "register_backend",
     "available_platforms",
@@ -35,7 +16,6 @@ __all__ = [
 # ── 平台注册表 ────────────────────────────────────────────
 
 _BACKENDS: Dict[str, Type[OAuthBackend]] = {
-    GiteeOAuthBackend.name: GiteeOAuthBackend,
 }
 
 
@@ -59,7 +39,7 @@ def get_oauth_backend(name: str = "") -> OAuthBackend:
     获取 OAuth 平台后端实例。
 
     Args:
-        name: 平台标识（如 "gitee"）。为空时自动探测：
+        name: 平台标识。为空时自动探测：
               遍历已注册平台，返回第一个已绑定的；
               若无可绑定的平台则抛 ValueError。
 

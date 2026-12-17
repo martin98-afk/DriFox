@@ -822,6 +822,10 @@ class FileMentionCard(QWidget):
         # 不能随 5s TTL 每次过期都打主线程；会话标题低频变，30s 陈旧可接受，
         # 切换项目/根目录立即失效（show_card 置零）。
         self._SESSION_CACHE_TTL = 30.0
+        # 文件缓存 TTL：只监听根目录（全目录 addPath 在 macOS 上 30ms/个），
+        # 深层新增/删除靠这个 TTL 触发后台重扫发现。重扫在后台线程，
+        # 本仓 1009 目录实测 32ms，2s 足够新且不浪费。
+        self._CACHE_TTL_S = 2.0
         # 会话量级口径：搜索池要覆盖历史全量（曾用 limit=30 导致只能搜到最近 30 条），
         # 浏览模式展示量保持卡片有限高度内的合理值
         self._SESSION_SEARCH_LIMIT = 2000
@@ -842,6 +846,8 @@ class FileMentionCard(QWidget):
         self._fs_watcher = QFileSystemWatcher(self)
         self._fs_watcher.directoryChanged.connect(self._on_directory_changed)
         self._watched_dirs: Set[str] = set()
+        # 缓存时间戳：卡片每次打开时按 TTL 判定是否后台重扫（替代全目录 watcher）
+        self._cache_at: float = 0.0
 
         # ---- 目录快照：记录每个目录下的文件名集合，用于增量 diff ----
         self._dir_snapshots: Dict[str, Set[str]] = {}
@@ -1471,11 +1477,13 @@ class FileMentionCard(QWidget):
         self._file_cache = items
         self._dir_snapshots = snapshots
 
-        # 注册目录监视器（Qt 对象仅能在主线程触碰）
-        for d in watched:
-            if d not in self._watched_dirs:
-                self._watched_dirs.add(d)
-                self._fs_watcher.addPath(d)
+        # ⚠️ 不再为每个子目录注册 QFileSystemWatcher。
+        # macOS 上 addPath 实测 30ms/个（Qt 为每条路径建独立 FSEvents 流），
+        # 本仓 1009 个非忽略目录 = 主线程冻结约 30 秒；MainThreadWatchdog
+        # 抓到的 1022ms 只是其中一段（同一次阻塞只报一次，日志看不出全貌）。
+        # 现在只监听根目录（_update_fs_watcher 已注册），深层新增/删除由
+        # 缓存 TTL 重扫兜底（_CACHE_TTL_S，后台线程扫描本仓仅 32ms）。
+        self._cache_at = time.monotonic()
 
         self._sort_file_cache()
         self._cache_dirty = False
@@ -1541,7 +1549,10 @@ class FileMentionCard(QWidget):
                     except RuntimeError:
                         pass
                 del self._item_widgets[keep:]
-                self.setFixedHeight(self._card_height(len(self._item_widgets)))
+            # 高度必须无条件同步：TTL 重扫的占位高度（BREADCRUMB+1 行）下
+            # 进入目录后列表 path 未变，若只在前缀变短时设高度，卡片会卡在
+            # 占位矮高度（实测 68px，只露出一行半）。同值 setFixedHeight 无副作用。
+            self.setFixedHeight(self._card_height(len(self._item_widgets)))
             return
 
         # 懒加载：初始只渲染 INITIAL_RENDER_COUNT 项（可见行 + 缓冲），
@@ -2333,10 +2344,21 @@ class FileMentionCard(QWidget):
 
         self._current_query = query  # root_dir 有值时始终更新 query
 
+        # 缓存过期 → 后台重扫（不阻塞 UI）。替代已移除的全目录 watcher：
+        # 深层目录的新增/删除不再有即时事件，靠 TTL 兜底。
+        if (
+            not self._cache_dirty
+            and self._cache_at
+            and (time.monotonic() - self._cache_at) > self._CACHE_TTL_S
+        ):
+            self._cache_dirty = True
         if self._cache_dirty and not self._async_pending:
             # 🚀 立即显示卡片（占位高度），异步扫描
-            # 设占位高度确保容器 _do_expand 不会读到 natural_h ≈ 0
-            self.setFixedHeight(BREADCRUMB_HEIGHT + ITEM_HEIGHT)
+            # 设占位高度确保容器 _do_expand 不会读到 natural_h ≈ 0。
+            # 已有可见内容（TTL 重扫的常态）时保持当前高度，否则每次重扫
+            # 都会把卡片瞬间压成一行再弹回。
+            if not self._visible:
+                self.setFixedHeight(BREADCRUMB_HEIGHT + ITEM_HEIGHT)
             self._visible = True
             self.setVisible(True)
             self.updateGeometry()

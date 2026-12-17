@@ -186,8 +186,11 @@ def _on_failed(context, err, rest):
 
 ## 十、标题栏常驻 tab 模板（tab + full 卡组合）
 
-> 参考实现：`plugins/agent_trace/ui/__init__.py`（轨迹）、`plugins/assistant_hub/ui/__init__.py`（助手）。
+> 参考实现：`plugins/team-board/ui/__init__.py`（团队视图内常驻）。
 > 适配场景：插件有一个全屏级主界面，入口是窗口顶部常驻 tab（无 ×，点击切换）。
+> 反例形态（入口不常驻）：`plugins/agent_trace`、`plugins/assistant_hub` 把入口收进
+> 左侧栏「插件扩展」区（`sidebar_group="custom"`，不要 `primary_entry` 和
+> `hide_sidebar`），点开时由 full 卡显隐事件挂可关闭的临时 tab。
 
 ### 10.1 推荐写法：primary_entry 声明式（一处注册、多处分发）
 

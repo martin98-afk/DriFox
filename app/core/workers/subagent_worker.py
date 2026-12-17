@@ -505,6 +505,9 @@ class SubAgentExecutor(QThread):
     def run(self):
         import time
 
+        from app.plugins.session_events import TurnEvents
+
+        self._session_events = TurnEvents(getattr(self, "_task_session_id", ""), child=True)
         self._start_time = time.time()
 
         # [T15/M6] 退出期中断检查：atexit 收敛时尽快返回，不拖 wait(500)
@@ -1456,19 +1459,26 @@ class SubAgentExecutor(QThread):
         # revive+serialize+revoke；未建才全量 serialize 并落 cache。落点在
         # 调用点而非 _serialize_for_api 内部——与 chat_worker 对齐（后者
         # serialize 无条件真实执行，append 新段也依赖它）。
-        if self._api_messages_cache is not None:
-            api_messages = self._api_messages_cache
-        else:
-            api_messages = self._serialize_for_api(messages, config).messages
-            self._set_api_messages_cache(api_messages)
+        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+        project_request = ContextPolicyRegistry.get_instance().projects_requests()
+        api_messages: Optional[List[Dict]] = None
+        if not project_request:
+            from app.core.context.pipeline import ContextPipeline
+
+            filtered = ContextPipeline().filter_request(messages, config)
+            if filtered is not messages:
+                api_messages = self._serialize_for_api(filtered, config).messages
+            elif self._api_messages_cache is not None:
+                api_messages = self._api_messages_cache
+            else:
+                api_messages = self._serialize_for_api(messages, config).messages
+                self._set_api_messages_cache(api_messages)
         # [方案 A] 发送前物化（对称 chat_worker）：出口回收后 api_messages 的图片块
         # 是 image_ref 形态，chat transport 原样外发必触发 400；responses transport
         # 忽略 api_messages、从内部格式 messages 重新序列化，同样只认 image_url ——
         # 因此两路统一改传物化副本（data URI 只在本请求作用域存在，已回收的原
         # current_messages 不被二次污染，副本随请求结束 GC）。
-        materialized = self._materialize_for_send(api_messages)
-        check_request_budget(materialized, tools, config)
-
         from app.core.workers.error_handler import create_api_call_with_retry
         from app.core.workers.protocol_dispatch import resolve_transport_target
         from app.plugins.registries.transport_registry import TransportRegistry
@@ -1508,6 +1518,35 @@ class SubAgentExecutor(QThread):
         # subagent.run 能力）不保证传 session_id；任务 id 在同一任务内稳定，满足
         # 网关的路由要求。
         auth_headers = resolve_extra_headers(config, _request_session_id(self, self.task_id))
+
+        if project_request:
+            from app.core.context.request import RequestContext, collect_summary
+
+            ctx = self.__dict__.get("_request_context")
+            if ctx is None:
+                ctx = self._request_context = RequestContext()
+
+            def summarize(request):
+                return collect_summary(
+                    request,
+                    config,
+                    transport,
+                    lambda: self._is_cancelled,
+                    auth_headers=auth_headers or None,
+                    client=client,
+                    cap_max_tokens=lambda m, v: self._cap_max_output_tokens(m, v, config),
+                )
+
+            projected = ctx.project(messages, config, tools, summarize)
+            if self._is_cancelled:
+                return "", [], ""
+            api_messages = self._serialize_for_api(projected, config).messages
+        else:
+            self.__dict__.pop("_request_context", None)
+        if api_messages is None:
+            raise RuntimeError("上下文投影未生成子代理 API 消息")
+        materialized = self._materialize_for_send(api_messages)
+        check_request_budget(materialized, tools, config, strict=project_request)
 
         def create_and_consume():
             """建流 + 消费流一体：SSE 读超时/断流发生在迭代期，只包住建流等于没重试。"""
@@ -1561,6 +1600,7 @@ class SubAgentExecutor(QThread):
         tool_calls: List[Dict] = []
         by_id: Dict[str, Dict] = {}
         index_to_id: Dict[Any, str] = {}
+        last_usage = None
 
         def _ensure(tc_id: str, name: str = "") -> Dict:
             tc = by_id.get(tc_id)
@@ -1609,6 +1649,11 @@ class SubAgentExecutor(QThread):
             elif etype == "usage":
                 if ev.usage:
                     self._record_usage(ev.usage)
+                    last_usage = ev.usage
+
+        events = getattr(self, "_session_events", None)
+        if events and (reason := events.emit("usage", usage=last_usage, stats=None)):
+            return reason, [], ""
 
         for tc in tool_calls:
             if not tc["function"]["arguments"]:
@@ -1634,6 +1679,8 @@ class SubAgentExecutor(QThread):
                 pt = getattr(usage, "prompt_tokens", 0) or 0
                 ct = getattr(usage, "completion_tokens", 0) or 0
                 tt = getattr(usage, "total_tokens", 0) or 0
+            if ctx := self.__dict__.get("_request_context"):
+                ctx.prompt_tokens = pt
             self._total_prompt_tokens += pt
             self._total_completion_tokens += ct
             self._total_tokens += tt

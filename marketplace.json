@@ -91,34 +91,52 @@
             }
         },
         {
-            "name": "browser",
-            "description": "内置浏览器 — Servo 多标签浏览 + 外部链接接管 + AI 智能体浏览控制（MCP）。",
-            "version": "1.10.0",
+            "name": "capability-manager",
+            "description": "浏览和管理工具、技能、MCP、钩子、LSP 与智能体",
+            "version": "0.1.0",
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
             "categories": [
-                "mcp",
                 "ui"
             ],
             "source": {
                 "type": "git-subdir",
                 "url": "https://github.com/martin98-afk/DriFox",
-                "path": "plugins/browser",
+                "path": "plugins/capability-manager",
                 "ref": "master"
             },
             "components": {
-                "commands": false,
-                "ui": true,
-                "mcp": true
+                "ui": true
             },
             "display_name": {
-                "zh": "内置浏览器"
+                "zh": "能力管理"
             },
-            "keywords": [
-                "browser",
-                "web",
-                "automation"
-            ],
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "codex-context",
+            "description": "管理上下文窗口预算、工具结果裁剪和长会话压缩。达到压缩线时保留近期对话和工具调用，可调用当前模型生成摘要，可能产生额外费用。停用后回退到内置策略。",
+            "version": "1.0.0",
+            "author": "DriFoxx Team",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/codex-context",
+                "ref": "master"
+            },
+            "components": {
+                "context_tiers": true,
+                "budget_resolvers": true
+            },
+            "display_name": {
+                "zh": "会话上下文管理",
+                "en": "Conversation Context"
+            },
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -126,8 +144,8 @@
         },
         {
             "name": "file-tree",
-            "description": "当前项目文件树浏览 — 直观展示项目目录结构，支持图片/文本预览（语法高亮、换行开关）、图片全局面板（可自由拖拽平移与缩放）、用指定程序打开、右键菜单与实时文件监听；树页眼睛按钮开启「快捷预览」在树下方直接选中即看（不必双击进入预览页）；可把文件或选中文字（带路径与行号）引用到对话输入框；并接管主程序里可预览文件的打开动作（工具卡文件地址点击直接用本页预览）",
-            "version": "0.7.0",
+            "description": "当前项目文件树浏览 — 直观展示项目目录结构，支持图片/文本预览（语法高亮、换行开关）、文本就地编辑保存（保留原编码与行尾）、文件内查找（⌘F）、树内按文件名筛选、图片全局面板（可自由拖拽平移与缩放）、用指定程序打开、右键菜单与实时文件监听；树页眼睛按钮开启「快捷预览」在树下方直接选中即看（不必双击进入预览页）；可把文件或选中文字（带路径与行号）引用到对话输入框；并接管主程序里可预览文件的打开动作（工具卡文件地址点击直接用本页预览）",
+            "version": "0.8.0",
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
             "categories": [
@@ -314,6 +332,40 @@
             }
         },
         {
+            "name": "system-browser",
+            "description": "全页 Web 浏览器，支持多标签、元素选择、对话草稿、AI 自动化和手动接管。",
+            "version": "1.12.0",
+            "author": "DriFox Contributors",
+            "license": "GPL-3.0-or-later",
+            "categories": [
+                "mcp",
+                "ui"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/system-browser",
+                "ref": "master"
+            },
+            "components": {
+                "commands": false,
+                "ui": true,
+                "mcp": true
+            },
+            "display_name": {
+                "zh": "内置浏览器"
+            },
+            "keywords": [
+                "browser",
+                "web",
+                "automation"
+            ],
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
             "name": "system-cleaner",
             "description": "系统清理工具 — 一键清理 DriFox 缓存垃圾（备份/日志/应用缓存/截图/归档会话），释放磁盘空间与内存",
             "version": "0.1.1",
@@ -369,7 +421,7 @@
         },
         {
             "name": "system-context",
-            "description": "发送请求前自动给上下文瘦身：超长的工具结果先落盘成文件（上下文留预览块，模型可读回全文），较长的截断头尾、省略中段；同一结果每轮投影一致，不破坏 prompt cache。预算解析按模型上下文容量计算历史消息可用 token，达标即停。各层可单独开关，阈值在下方细项的插件设置里调",
+            "description": "工具结果入库时先规范化，超长内容落盘并保留可回读的预览。可在上下文流水线加入日志与搜索提取、重复折叠、历史任务整理和发送前敏感信息检查。",
             "version": "2.4.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
@@ -578,7 +630,7 @@
         },
         {
             "name": "system-interact",
-            "description": "DriFox 内置交互工具：技能加载/管理、MCP 服务器管理、Gitee 文件上传（文件/终端/搜索/诊断/团队/提问已拆分为独立插件）",
+            "description": "DriFox 内置交互工具：技能加载/管理、MCP 服务器管理（文件/终端/搜索/诊断/团队/提问已拆分为独立插件）",
             "version": "2.1.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
@@ -726,6 +778,32 @@
                 "zh": "内置供应商"
             },
             "homepage": "https://github.com/martin98-afk/DriFox",
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "system-ptc",
+            "description": "用独立 QuickJS 进程按会话权限编排内置、插件与 MCP 工具，仅将程序的最终输出返回模型；可复用本地 .js 脚本。",
+            "version": "0.4.0",
+            "author": "DriFox Team",
+            "license": "GPL-3.0-or-later",
+            "categories": [
+                "tool"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/system-ptc",
+                "ref": "master"
+            },
+            "components": {
+                "tools": true
+            },
+            "display_name": {
+                "zh": "脚本调用"
+            },
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -899,6 +977,7 @@
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
             "categories": [
+                "ui",
                 "tool"
             ],
             "source": {
@@ -908,7 +987,8 @@
                 "ref": "master"
             },
             "components": {
-                "tools": true
+                "tools": true,
+                "ui": true
             },
             "display_name": {
                 "zh": "内置团队工具"

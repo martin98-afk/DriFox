@@ -28,6 +28,8 @@ from PyQt5.QtCore import (
     QElapsedTimer,
     QEvent,
     QObject,
+    QPoint,
+    QPointF,
     QRect,
     QSize,
     QThread,
@@ -43,6 +45,7 @@ from PyQt5.QtGui import (
     QFontMetrics,
     QImage,
     QLinearGradient,
+    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
@@ -53,6 +56,7 @@ from PyQt5.QtGui import (
     QWheelEvent,
 )
 from PyQt5.QtWidgets import (
+    QAbstractScrollArea,
     QApplication,
     QFrame,
     QHBoxLayout,
@@ -89,12 +93,9 @@ from app.utils.utils import get_font_family_css, get_icon
 from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
 from app.widgets.chart_svg import CHART_SVG_SCRIPT, svg_motion_script
 from app.widgets.render import (
-    CHAR_COUNT_KEY,
     HOME_CONTENT,
     KIND_TEXT,
     BlockCache,
-    BlockRender,
-    MessageRender,
     RenderCtx,
     active_block_index,
     diff_message,
@@ -153,6 +154,7 @@ from app.widgets.card_render_core import (
     _extract_closed_segments,
     _extract_fenced_code,
     _extract_formulas,
+    _first_unclosed_chart_fence_pos,
     _get_echarts_vendor_urls,
     _get_katex_urls,
     _get_mermaid_vendor_urls,
@@ -203,6 +205,8 @@ from app.widgets.card_render_core import (
 # （“点击后优先滚内部”失效）。
 _BODY_GEOM_READ_JS = (
     "(function(){var b=document.body;if(!b)return '';"
+    "if(document.documentElement.classList.contains('dfx-full-card'))"
+    "return b.offsetHeight+'|0|'+b.clientHeight+'|0';"
     "var ins=-1;try{var ts=document.querySelectorAll("
     "'#content-placeholder,#tool-content,.code-container,.code-content,.table-scroll-wrapper,.echarts-container');"
     "ins=0;for(var i=0;i<ts.length;i++){var t=ts[i];"
@@ -294,7 +298,7 @@ def _stream_append_call_js(text_json: str) -> str:
     )
 
 
-def _parse_height_payload(payload: str):
+def _parse_height_payload(payload: str | list[str]):
     """[T37] 解析 pywebview_height 载荷（纯函数，便于无 GUI 单元验证）。
 
     协议：'``<scrollHeight>[|<scrollTop>|<clientHeight>[|<reading>[|<domTextLen>[|<innerScrollable>]]]]``'
@@ -310,14 +314,13 @@ def _parse_height_payload(payload: str):
     见 ``_inner_wheel_state`` 注释）。
     """
     try:
-        parts = payload.split("|", 5)
+        parts = payload.split("|") if isinstance(payload, str) else payload
         if not parts or not parts[0]:
             return None
         h = int(float(parts[0]))
         scroll_top = int(float(parts[1])) if len(parts) >= 3 else 0
         client_height = int(float(parts[2])) if len(parts) >= 3 else 0
         reading = (parts[3] == "1") if len(parts) >= 4 else None
-        # ⚠️ maxsplit 必须是 4：3 会把第 5 字段并进 parts[3]，破坏阅读标志判定
         dom_text_len: Optional[int] = None
         if len(parts) >= 5:
             try:
@@ -383,6 +386,7 @@ class ConsoleMonitorPage(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._geom_target_ref = None
+        self._dom_text_len = -1
         self._selected_text = ""
 
     def runJavaScript(self, source, callback=None):
@@ -493,25 +497,31 @@ class ConsoleMonitorPage(QObject):
         # [PERF] pywebview_height 是最高频信号（流式时每周期多次触发），
         # 放在首位快速短路，避免对每条 height 消息都做 startswith("pywebview_ready") 等冗余判断
         if msg.startswith(("pywebview_height:", "pywebview_group_height:")):
-            payload = msg.split(":", 1)[1]
-            parsed = _parse_height_payload(payload)
+            parts = msg.split(":", 1)[1].split("|")
+            # 高度、阅读状态与滚动边界来自同一帧，必须在派发任何一项前一起校验。
+            ref = self.__dict__.get("_geom_target_ref")
+            target = ref() if ref is not None else None
+            if ref is not None and (target is None or sip.isdeleted(target) or not target._accept_geometry_report(parts)):
+                return
+            parsed = _parse_height_payload(parts)
             if parsed is None:
                 return
             h, scroll_top, client_height, reading, dom_text_len, inner_scrollable = parsed
             # [T37] 第 5 字段：正文可见文本长度（内容哨兵，见 _content_sentinel_check）；
             # None = 旧骨架/降级路径未携带 → 存 -1，哨兵视作"未知"不动作。
             self._dom_text_len = dom_text_len if dom_text_len is not None else -1
+            group_motion = msg.startswith("pywebview_group_height:")
+            if not group_motion and h < 40 and dom_text_len == 0:
+                if self.__dict__.get("_history_cover") is not None:
+                    return
+                if target is not None and len(target._markdown_text or "") > 200:
+                    return
             # 第 4 字段：卡片内用户阅读标志。翻转才发信号：reportHeight 高频
             # （流式 ~30ms/条），布尔去重后信号量与用户滚动行为同阶，宿主侧零轮询成本。
             if reading is not None and reading != getattr(self, "_last_card_reading", False):
                 self._last_card_reading = reading
                 self._dispatch_geometry("card_reading", reading)
-            # 未挂载正文的低骨架不能把仍有遮罩的正文区收成一条空白。
-            if not (self.__dict__.get("_history_cover") is not None and h < 40 and dom_text_len == 0):
-                if msg.startswith("pywebview_group_height:"):
-                    self._dispatch_geometry("group_height", h)
-                else:
-                    self._dispatch_geometry("height", h)
+            self._dispatch_geometry("group_height" if group_motion else "height", h)
             # 旧格式（仅高度，无几何字段）不发几何信号：wheelEvent 回退保守策略
             if dom_text_len is not None or reading is not None:
                 # ⚠️ bodyGeometryReported 必须**无条件**发：_body_geom_valid 是
@@ -863,9 +873,21 @@ class CodeWebViewer(ServoView):
         super().__init__(parent, transparent=True, chat_owner=owner)
         self._ignore_multi_touch = False
         self._full_card_height = False
+        self._selection_area: QAbstractScrollArea | None = None
+        self._selection_pos = QPoint()
+        self._selection_window = None
+        self._remove_wheel_monitor = None
+        self._selection_timer: QTimer | None = None
         self._band_pending = None
         self._band_target = 0
         self._band_input = []
+        # 标记帧超时守卫：Servo 不保证每次样式变化都回一帧，_band_pending 一旦
+        # 永久非空，带切换就再也发不出去（长卡片滚到底/折叠展开后下方空白）。
+        self._band_retries = 0
+        self._band_guard_timer = QTimer(self)
+        self._band_guard_timer.setSingleShot(True)
+        self._band_guard_timer.setInterval(self._BAND_GUARD_MS)
+        self._band_guard_timer.timeout.connect(self._on_band_guard_timeout)
         self._console_prefix = ""
         self._zoom = 1.0
         self._document_loaded = False
@@ -931,14 +953,12 @@ class CodeWebViewer(ServoView):
         # ── [B5.2] 流式活动块纯文本尾态 ──
         # 活动 text 块流式期间不走 markdown 全量重渲（那是 O(n²)：每批渲染
         # + 传输全量 HTML，实测 30KB 回答累计 7.9~14.6MB / 4.5~5.1s），改为
-        # 「live 纯文本节点 + 增量 append」，安全边界处整块正式化一次。
+        # 「live 纯文本节点 + 增量 append」，只在空行边界结算已闭合前缀。
         # _v2_live_sent: 已下发到 JS 的文本（增量 = text[len(sent):]）
-        # _v2_live_formalize_ts: 上次正式化时刻（monotonic，节流用）
         self._v2_first_reveal_until = 0.0
         self._v2_live_key = ""
         self._v2_live_sent = ""
         self._v2_live_formalized_len = 0
-        self._v2_live_formalize_ts = 0.0
         # 活动块已定型标记：工具调用开始时由 MessageCard 置位，下一帧把
         # 纯文本尾态整块正式化（见 mark_live_tail_finalized）
         self._v2_live_finalize_requested = False
@@ -952,8 +972,6 @@ class CodeWebViewer(ServoView):
         self._v2_tail_settle_timer = QTimer(self)
         self._v2_tail_settle_timer.setSingleShot(True)
         self._v2_tail_settle_timer.timeout.connect(self._on_v2_tail_settle)
-        # 上次「整块 formalize」时的文本长度（与 formalized_len 语义不同）
-        self._v2_live_whole_done_len = 0
         # [PERF] 工具结果 markdown 缓存：tool_call_id → <tool>...</tool> markdown 字符串
         # 已完成的工具块的 markdown 只計算一次，後續增量渲染跳過昂貴的
         # _sanitize_result + sorted() + JSON 序列化，直接拼接緩存結果。
@@ -971,7 +989,6 @@ class CodeWebViewer(ServoView):
         self._tool_dom_dirty: bool = False
         # [T37] 内容哨兵状态：DOM 正文可见文本长度（reportHeight 第 5 字段，
         # -1 = 未知/旧骨架）+ 哨兵触发冷却时间戳。见 _content_sentinel_check。
-        self._dom_text_len: int = -1
         self._sentinel_last_ts: float = 0.0
         # [P0-2] 二级哨兵（dom 停滞检测）状态：停滞起点时间戳 / 起点 dom 长度 /
         # 起点 md 长度。见 _content_sentinel_check 二级触发。
@@ -1116,10 +1133,13 @@ class CodeWebViewer(ServoView):
         # 在几何未达期间用 runJavaScript 直读 body 几何（不经 console 链），
         # 拿到一次即停；20 次上限防极端死循环。流式卡 console 链活跃时轮询
         # 首拍即命中，成本可忽略。
+        # [T-041] 首轮 50ms 快速探测（真窗实测 300ms 首轮 + 页面 ready 竞态
+        # 使达成中位 642.9ms）；首拍后回退 300ms 稳态间隔，空结果再缩短重试。
         self._geom_cycle = object()
+        self._geometry_epoch = 0
         self._geom_poll_count = 0
         self._geom_poll_timer = QTimer(self)
-        self._geom_poll_timer.setInterval(300)
+        self._geom_poll_timer.setInterval(50)
         self._geom_poll_timer.timeout.connect(self._poll_body_geometry)
 
         # 1. 渲染定时器
@@ -1471,6 +1491,16 @@ class CodeWebViewer(ServoView):
 
     def event(self, event):
         kind = event.type()
+        if kind in (QEvent.UngrabMouse, QEvent.WindowDeactivate, QEvent.Hide):
+            self._stop_selection_scroll()
+        if kind in (QEvent.ShortcutOverride, QEvent.KeyPress) and event.matches(QKeySequence.Copy):
+            page = self.page()
+            selected = page.selectedText() if page else ""
+            if selected:
+                if kind == QEvent.KeyPress:
+                    self._copy_to_clipboard(selection_snapshot=selected)
+                event.accept()
+                return True
         if kind == QEvent.NativeGesture and event.gestureType() in (Qt.ZoomNativeGesture, Qt.SmartZoomNativeGesture):
             event.accept()
             return True
@@ -1524,6 +1554,11 @@ class CodeWebViewer(ServoView):
         # 为外层滚动预绘上下各半屏。宽度和 DPR 决定单张画面的像素预算。
         return min(self.height(), max(400, self.window().height() * 2), self._surface_area_height_cap(self.width()))
 
+    # 标记帧超时：超过 _BAND_MAX_RETRIES 次仍等不到带标记的帧就放弃本次切带，
+    # 否则 _band_pending 永久挂着，后续帧全被当中间态丢弃。
+    _BAND_GUARD_MS = 400
+    _BAND_MAX_RETRIES = 3
+
     def _sync_visible_band(self):
         if not self._is_js_ready or self._band_pending is not None or self.__dict__.get("_exporting_image"):
             return
@@ -1549,12 +1584,11 @@ class CodeWebViewer(ServoView):
         self._band_pending = marker
         self._band_target = top
         self._band_marker_seen = False
+        self._band_guard_timer.start()
 
         def positioned(ok):
             if not sip.isdeleted(self) and not ok and self._band_pending == marker:
-                self._band_pending = None
-                self._band_input.clear()
-                self.update()
+                self._on_band_guard_timeout()
 
         self.runJavaScript(
             f"""(() => {{
@@ -1566,27 +1600,76 @@ class CodeWebViewer(ServoView):
                     + 'z-index:2147483647!important;background:#{marker[:3].hex()}!important;';
                 root.appendChild(marker);
                 window._dfxBandMarker = marker;
-                root.style.setProperty('--dfx-page-top', '-{top / self._zoom}px');
+                root.style.setProperty('--dfx-page-top', '-{top / (self.__dict__.get("_zoom") or 1.0)}px');
                 return true;
             }})()""",
             positioned,
         )
 
-    def _present_frame(self, pixels, width, height, first=0, end=None, generation=None):
+    def _band_release_guard(self) -> None:
+        """停掉标记帧超时守卫（幂等，对象已析构时静默）。"""
+        timer = self.__dict__.get("_band_guard_timer")
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+
+    def _on_band_guard_timeout(self) -> None:
+        try:
+            self._on_band_guard_timeout_impl()
+        except (RuntimeError, AttributeError):
+            # 对象已析构/半初始化（测试桩、deleteLater 窗口）：定时器随宿主消失，
+            # 这里只求不把异常抛回事件循环。
+            pass
+
+    def _on_band_guard_timeout_impl(self) -> None:
+        """标记帧超时：Servo 没把新位置合成上屏。
+
+        没有这条兜底时 _band_pending 会永久非空：`_sync_visible_band` 入口短
+        路、`_present_frame` 把之后每一帧都当中间态丢弃 → 画面停在切带前的
+        位置。长卡片滚到底 / 折叠展开 / 标签页切回后下方整片空白就是这个
+        指纹。超时只作废「等确认」状态，不动高度与滚动；update() 会重走一次
+        切带，连续多次拿不到标记帧则保留旧图不再重试。
+        """
+        if self._band_pending is None:
+            return
+        retries = int(self.__dict__.get("_band_retries", 0) or 0)
+        self._cancel_band_switch()
+        if retries < self._BAND_MAX_RETRIES:
+            self._band_retries = retries + 1
+            self.update()
+
+    def _present_frame(
+        self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None
+    ):
         marker = self._band_pending
         if marker is None:
-            return super()._present_frame(pixels, width, height, first, end, generation)
+            return super()._present_frame(
+                pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col
+            )
         # 共享映射始终保留完整 RGBA，pipe 回退也提供完整帧。
-        marked = pixels[:4] == marker
-        if marked or not self._band_marker_seen:
+        # ⚠️ 只有 `first == 0`（脏行从帧顶开始）时 pixels[:4] 才是左上角像素。
+        # 增量帧只重写 [first, end) 行，顶部是上一帧残留 —— 拿它比标记会把
+        # 旧像素误认成「标记帧」，随后又把真正的新帧当中间态丢弃，_paint_y
+        # 与页面实际位置错开，表现为长卡片滚到底/折叠展开后下方一片空白。
+        # 只有重绘了顶行的帧才能确认标记出现或消失。其余帧可能只更新了正文。
+        top_updated = first == 0 and end != 0 and first_col == 0 and end_col != 0
+        marked = top_updated and pixels[:4] == marker
+        if not top_updated or marked or not self._band_marker_seen:
             self._send("presented")
             if marked and not self._band_marker_seen:
                 self._band_marker_seen = True
+                # 撤下标记后的干净帧也可能丢失，两个阶段都要有超时保护。
+                if (timer := self.__dict__.get("_band_guard_timer")) is not None:
+                    timer.start()
                 self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
             return
 
         self._paint_y = self._band_target
         self._band_pending = None
+        self._band_retries = 0
+        self._band_release_guard()
         # 中间帧已经确认并丢弃，共享映射的脏行相对上一张宿主帧，必须完整复制。
         super()._present_frame(pixels, width, height, generation=generation)
         self._sync_visible_band()
@@ -1712,6 +1795,11 @@ class CodeWebViewer(ServoView):
         self._document_loaded = ok
         if ok and self._zoom != 1:
             self.zoomPage(self._zoom)
+        # [T-041] 文档加载完成即拉一次几何：loadFinished 是 DOM 可读的可靠信号。
+        # 真窗实测 Servo 下 contentReady（_on_js_ready）不触发（ready_ms=None），
+        # 不要拿 _on_js_ready 当就绪信号；轮询需 8~10 拍才能读到 body。
+        if ok and self.isVisible() and not self._body_geom_valid and self._geom_cycle is not None:
+            self._request_body_geometry()
 
     def _renderer_failed(self, reason):
         if self._page is not None:
@@ -1733,6 +1821,7 @@ class CodeWebViewer(ServoView):
         # 只给顶层骨架打上本次导航的标记。沙箱 iframe 的 console 仍是独立对象。
         bootstrap = (
             "<script>(()=>{const emit=console.log.bind(console), prefix='" + self._console_prefix + "';"
+            f"window._dfxGeometryEpoch={self._geometry_epoch};"
             "console.log=(...args)=>{if(typeof args[0]==='string' && args[0].startsWith('pywebview_'))"
             " emit(prefix+args[0]); else emit(...args);};"
             "document.addEventListener('selectionchange',()=>emit(prefix+'selection:'+String(getSelection())));"
@@ -1767,7 +1856,18 @@ class CodeWebViewer(ServoView):
         self._band_target = 0
         self._band_marker_seen = False
         self._band_input.clear()
-        self._paint_y = 0
+        self._band_release_guard()
+        self._band_retries = 0
+        self._paint_y = self._image_y = 0
+        # 先作废旧卡，避免清空 DOM 和复位控件高度的回报落到下一张卡。
+        self._geom_cycle = None
+        self._geometry_epoch = self.__dict__.get("_geometry_epoch", 0) + 1
+        self._image = QImage()
+        self._image_generation = None
+        for name in ("_render_timer", "_resize_unlock_timer", "_finish_measure_timer", "_thaw_measure_timer"):
+            if (timer := self.__dict__.get(name)) is not None:
+                timer.stop()
+        self._stop_selection_scroll()
         self._cancel_pending_export()
         self._tool_body_pending = {}
         try:
@@ -1837,7 +1937,6 @@ class CodeWebViewer(ServoView):
         self._body_geom_valid = False
         self._inner_scrollable = None
         # 新卡取用时再启动兜底测量，避免空页的边界数据进入新卡。
-        self._geom_cycle = None
         self._geom_poll_count = 0
         self._geom_poll_timer.stop()
         self._geom_sync_last_ts = 0.0
@@ -1964,12 +2063,44 @@ class CodeWebViewer(ServoView):
         if self._geom_cycle is not None:
             self._user_reading_inside = reading
 
+    def _accept_geometry_report(self, parts: list[str]) -> bool:
+        """丢弃池中、冻结期和上一次排版的报告。旧版页面只发前六个字段。"""
+        if self._geom_cycle is None or self._frames_paused or self.__dict__.get("_exporting_image"):
+            return False
+        try:
+            if len(parts) >= 8 and int(parts[7]) != self._geometry_epoch:
+                return False
+            if len(parts) >= 7:
+                # Servo 以 CSS 像素上报，Qt 给出逻辑像素。容许分数缩放舍入的一像素误差。
+                width = int(parts[6])
+                if width <= 1 or abs(width - self.width() / self._zoom) > 1:
+                    return False
+        except (ValueError, OverflowError):
+            return False
+        return True
+
     def _on_group_height_reported(self, h):
         self._on_height_reported(h, group_motion=True)
 
     def _on_height_reported(self, h, group_motion=False):
         if self.__dict__.get("_exporting_image"):
             return  # 导出样式的临时正文高度不能参与聊天窗口布局
+        # 冻结期宿主把 surface 缩到 1×1，页面在 1px 宽下重排，body.scrollHeight
+        # 会被撑成几万 px（实测 766 → 11048）——这是「视口是 1px」的读数，不是
+        # 内容高度。采信它会把卡片直接撑到上限，切回后留下一大片空白。
+        # 恢复可见由 showEvent 重发 viewport 并主动重测。
+        if self.__dict__.get("_frames_paused", False):
+            return
+        if self.__dict__.get("_geom_cycle", True) is None:
+            return
+        # 终渲染/全量重建会先把容器清空再灌内容，这个窗口里 body.scrollHeight
+        # 只剩空文档值（≈11，第 5 字段 dom_text_len=0），采信它会把几千 px 的
+        # 卡片瞬间缩成 40 再涨回 —— 用户看到的「高度骤降」。真实稳态不会
+        # 「markdown 很长但整个文档无可见文本且高度 < 40」，可安全跳过。
+        page = self.__dict__.get("_page")
+        dom_text_len = getattr(page, "_dom_text_len", -1)
+        if not group_motion and h < 40 and dom_text_len == 0 and len(self._markdown_text or "") > 200:
+            return
         # [render-watchdog] 文档已有高度 = 内容确实落地，清空自愈计数并停表
         # （__dict__ 容错：单测用 __new__ 造的无 init 桩对象，getattr 会被
         #  PyQt 的 __getattr__ 抛 RuntimeError 而不是 AttributeError）
@@ -2207,7 +2338,7 @@ class CodeWebViewer(ServoView):
 
     def _content_md_len(self) -> int:
         """当前内容长度；md 还没生成时向懒回调要一次（只读，不消费引用）。"""
-        n = len(self.__dict__.get("_markdown_text", "") or "")
+        n = len(self._markdown_text or "")
         if n >= self._LIVE_WATCH_MIN_MD or self.__dict__.get("_lazy_markdown_cb") is None:
             return n
         try:
@@ -2387,6 +2518,11 @@ class CodeWebViewer(ServoView):
         几何一旦有效或轮询 20 次上限即停；armed 滚动期的持续校准另见
         _schedule_geometry_sync（事件驱动，零空转成本）。
         """
+        if not self.isVisible():
+            # [T-022] 隐藏期不轮询：hideEvent 已停表，这里兜住 show/hide 竞争
+            # 残留的一拍，避免不可见卡片继续 runJavaScript 空转。
+            self._geom_poll_timer.stop()
+            return
         if self._body_geom_valid:
             self._geom_poll_timer.stop()
             return
@@ -2394,6 +2530,11 @@ class CodeWebViewer(ServoView):
         if self._geom_poll_count > 20:
             self._geom_poll_timer.stop()
             return
+        # [T-041] 前 12 拍 40ms 快速探测（真窗实测 DOM 约 400~450ms 可读，
+        # 300ms 间隔会错过窗口）；之后回退 300ms 稳态，20 次上限不变。
+        # 别往更密调：30ms×15 拍实测更差（中位 620.7ms / poll_count=16，
+        # 过密 runJavaScript 在 Servo IPC 排队），40ms 是最优网格。
+        self._geom_poll_timer.setInterval(40 if self._geom_poll_count <= 12 else 300)
         self._request_body_geometry()
 
     def _schedule_geometry_sync(self):
@@ -2413,12 +2554,20 @@ class CodeWebViewer(ServoView):
 
     def resume_geometry_after_reuse(self):
         self._geom_cycle = object()
-        self.page()._last_card_reading = False
+        page = self.page()
+        page._last_card_reading = False
+        page._dom_text_len = -1
+        if self.__dict__.get("_is_js_ready"):
+            # 同一页面按序执行清空、切换代次、写入新内容，池中空白帧也不归新卡。
+            page.runJavaScript(f"window._dfxGeometryEpoch={self._geometry_epoch};")
+        # [T-041] 复用后首轮仍走 50ms 快速探测
+        self._geom_poll_timer.setInterval(50)
         self._geom_poll_timer.start()
 
     def _request_body_geometry(self):
         cycle = self._geom_cycle
-        if cycle is None:
+        if cycle is None or not self.isVisible():
+            # [T-022] 不可见卡片不派 JS：几何读不回来，还白占主线程 IPC。
             return
 
         def received(result):
@@ -2433,13 +2582,22 @@ class CodeWebViewer(ServoView):
 
     def _on_geom_poll_result(self, result):
         if not result:
+            # [T-041] 页面未 ready 时 runJavaScript 返回空：不丢弃，缩短下次
+            # 轮询间隔快速重试（真窗实测：300ms 间隔下空结果直接丢掉 → 下一次
+            # 600ms 才成功，是 poll_count=2 的直接原因）。
+            if self._geom_poll_count <= 20:
+                self._geom_poll_timer.setInterval(50)
             return
         try:
             parts = str(result).split("|")
             if len(parts) < 3:
+                if self._geom_poll_count <= 20:
+                    self._geom_poll_timer.setInterval(50)
                 return
             sh, st, ch = (int(float(x)) for x in parts[:3])
         except Exception:  # noqa: BLE001
+            if self._geom_poll_count <= 20:
+                self._geom_poll_timer.setInterval(50)
             return
         # 无论缓存此前是否有效都落账：校准的本意就是纠正过期值
         self._on_body_geometry_reported(sh, st, ch)
@@ -2492,11 +2650,24 @@ class CodeWebViewer(ServoView):
 
     # 短暂隐藏保持热页，持续离屏时暂停 SVG 播放与帧回读。
     _PAGE_FREEZE_DELAY_MS = 1200
+    _THAW_MEASURE_MS = 220
+    # 结束态终渲染派发后的高度自检延迟（折叠过渡 200ms + 渲染落地）
+    # 恢复可见后补一次主动测高的延迟（等 viewport resize 在 Servo 内落地）
+    _FINISH_MEASURE_MS = 700
 
     def hideEvent(self, event):
         """[MEM] 隐藏后延迟冻结页面，离屏卡片不再持有 GPU/渲染资源。"""
         super().hideEvent(event)
+        # [T-022] 几何轮询是独立定时器，渲染路径的 isVisible 早退管不到它：
+        # 隐藏后必须立即停，否则离屏卡片每 300ms 继续 runJavaScript 空转
+        # （T-013 实测 20 view 里 12 个 timer 仍 active，约 6.3s 才到上限归零：
+        #   20 次 × 300ms；30s 是观测窗口，不是停止时延。review 实测改前 7s 时
+        #   active=0、count_sum=420，即每 view 派 20 次 JS）。
+        self._geom_poll_timer.stop()
         self._band_input.clear()
+        thaw_timer = self.__dict__.get("_thaw_measure_timer")
+        if thaw_timer is not None:
+            thaw_timer.stop()
         try:
             if getattr(self, "_streaming", False):
                 return
@@ -2513,7 +2684,30 @@ class CodeWebViewer(ServoView):
     def _freeze_page_if_hidden(self) -> None:
         if not self.isVisible() and not getattr(self, "_streaming", False):
             self.runJavaScript("window.pauseSvgPlayback?.(true)")
+            # 冻结后 surface 会被宿主缩到 1×1，标记帧不会再回来；留着 pending
+            # 只会让恢复后的第一次切带被入口短路。
+            self._cancel_band_switch()
             self.setFramesPaused(True)
+
+    def _cancel_band_switch(self) -> None:
+        """作废未完成的绘制带切换（冻结/复用/页面重载前）。"""
+        if self._band_pending is None:
+            return
+        self._band_pending = None
+        self._band_marker_seen = False
+        self._band_retries = 0
+        self._band_input.clear()
+        self._band_release_guard()
+        # JS 移动页面先于合成帧到达。撤销时要一起退回已确认的绘制起点，
+        # 否则恢复后可见区仍在旧带内，_sync_visible_band 会直接跳过校正。
+        self._band_target = self._paint_y
+        offset = self._paint_y / (self.__dict__.get("_zoom") or 1.0)
+        self.runJavaScript(
+            "window._dfxBandMarker?.remove(); delete window._dfxBandMarker;"
+            f"document.documentElement.style.setProperty('--dfx-page-top', '-{offset}px');"
+        )
+        # 已丢弃的帧仍参与宿主的脏行比较，下一帧必须重建完整图像。
+        self._image_generation = None
 
     def _thaw_page_if_frozen(self) -> None:
         if self._frames_paused:
@@ -2534,6 +2728,25 @@ class CodeWebViewer(ServoView):
             timer.stop()
         # 恢复帧回读及页面动画，再补交隐藏期间累积的内容。
         self._thaw_page_if_frozen()
+        # [T-022] 隐藏期几何轮询已停：恢复可见时若几何仍未有效且未到上限就重新
+        # 武装。不重置 _geom_poll_count —— 否则反复显隐会无限轮询。
+        # [T-041] 重新可见首轮走 50ms 快速探测（页面可能已 ready，不必等 300ms）；
+        # 文档已加载完成时立即拉一次精准命中（loadFinished 在 show 前触发时，
+        # 此处补读，不等 50ms 首拍）。
+        if not self._body_geom_valid and self._geom_poll_count <= 20:
+            self._geom_poll_timer.setInterval(50)
+            self._geom_poll_timer.start()
+            if self._document_loaded:
+                self._request_body_geometry()
+        # 解冻路径已经重发视口，其他情况仅同步真实尺寸变化。隐藏期间的内容另行补测。
+        self._resize_page()
+        timer = self.__dict__.get("_thaw_measure_timer")
+        if timer is None:
+            timer = self._thaw_measure_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(self._THAW_MEASURE_MS)
+            timer.timeout.connect(self.remeasure_pinned_layout)
+        timer.start()
         # [PERF] 主题刷新期间不可见 → 跳过 JS 注入，恢复可见时补注入
         # CSS 变量（updateContent 不重载骨架，旧主题色会残留）
         if getattr(self, "_theme_css_pending", False):
@@ -2587,6 +2800,7 @@ class CodeWebViewer(ServoView):
 
     def _on_js_ready(self):
         self._band_input = []
+        self._band_release_guard()
         self._band_pending = None
         self._band_target = 0
         self._band_marker_seen = False
@@ -2647,6 +2861,10 @@ class CodeWebViewer(ServoView):
         if self._render_deferred or self._markdown_text or self._lazy_markdown_cb:
             self._render_deferred = False
             self._schedule_render(immediate=True)
+        # [T-041] 页面就绪即拉一次几何：不等 50ms 轮询首拍（真窗实测页面
+        # ready 时刻已能读到 body 初始几何，提前 50~300ms 达成）。
+        if self.isVisible() and not self._body_geom_valid and self._geom_cycle is not None:
+            self._request_body_geometry()
         # [B4-强回收] 记录 renderer 进程 PID（强回收层 kill 离屏进程用）
         # [O5] 假死探测：赋值前留旧值，新 pid 非 0 且与旧值不同 → 记一次漂移
         _probe_old_pid = int(getattr(self, "_renderer_pid", 0) or 0) if _RENDER_PROBE else 0
@@ -2896,6 +3114,11 @@ class CodeWebViewer(ServoView):
                     --text-muted: {theme["text_muted"]};
                     --accent: {theme["accent"]};
                     --accent-warm: {theme["accent_warm"]};
+                    /* 工具标题三色：已渲染 HTML 用 var() 引用，主题切换只改这三个
+                       变量（refresh_theme 注入），无需重渲卡片 */
+                    --dfx-tool-title: {Colors.TOOL_TITLE};
+                    --dfx-tool-title-mcp: {Colors.TOOL_TITLE_MCP};
+                    --dfx-tool-title-subagent: {Colors.TOOL_TITLE_SUBAGENT};
                     --code-bg: {"var(--panel-soft)" if _is_light_diff else "transparent"};
                     --code-toolbar: {"rgba(0,0,0,0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
                     --code-border: {"var(--border)" if _is_light_diff else "#2a3447"};
@@ -2982,7 +3205,12 @@ class CodeWebViewer(ServoView):
                 html.dfx-full-card body {{
                     max-height: none;
                     overflow: hidden;
-                    position: relative;
+                    /* 整卡由 Qt 滚动。阻止聚焦、自动置底再移动 body，叠加到绘制带偏移。 */
+                    overflow: clip;
+                    /* 限定整卡的绘制起点。聚焦折叠标题时，根滚动不能叠加到 Qt 分段偏移上。 */
+                    position: fixed;
+                    left: 0;
+                    right: 0;
                     top: var(--dfx-page-top, 0px);
                     padding-right: 14px;
                 }}
@@ -3081,7 +3309,8 @@ class CodeWebViewer(ServoView):
                 /* Servo 0.8 的列表 marker 不递增（<ol> 全显示 0.，counter() 也不支持）：
                    序号由 Python number_ordered_lists 写进 data-n，这里画出来。 */
                 ol {{ list-style: none; }}
-                ol > li::before {{ content: attr(data-n) ". "; display: inline-block; width: 20px; margin-left: -20px; color: var(--text-muted); }}
+                ol > li {{ position: relative; }}
+                ol > li::before {{ content: attr(data-n) ". "; position: absolute; left: -20px; width: 20px; color: var(--text-muted); }}
                 strong {{ color: var(--text) !important; font-weight: 600; }}
                 em {{ color: var(--text-secondary) !important; font-style: italic; }}
                 code:not(.code-content *):not(pre code) {{ 
@@ -3907,6 +4136,13 @@ class CodeWebViewer(ServoView):
                 [data-freeze-collapse] :is(.cm-collapsible,.think-block,.tool-block,.think-streaming,.tool-streaming-block,.think-compact) * {{
                     transition: none !important;
                 }}
+                .tool-image-preview {{
+                    display: block; max-width: min(178px, 100%); padding: 0; background: transparent;
+                    border: 1px solid var(--border); border-radius: 8px; cursor: zoom-in;
+                }}
+                .tool-image-preview:hover, .tool-image-preview:focus-visible {{
+                    outline: 2px solid var(--accent); outline-offset: 1px;
+                }}
                 .tool-result-preview {{ position: relative; }}
                 .tool-preview-incoming {{ display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: top; }}
                 .tool-preview-outgoing {{
@@ -4057,6 +4293,15 @@ class CodeWebViewer(ServoView):
                     flex: none;
                     align-self: flex-start;
                 }}
+                /* 工具图标与主题解耦（主题切换零重渲）：
+                   单色图标只嵌深色版（纯白）一张 img.dfx-ti-mono，浅色主题用
+                   invert(0.8) 把 white 变 #333333（0.2*255）——与 icons_light 同色；
+                   多色图标 HTML 带深浅两张 <img>（当前主题在前），随 html.chart-dark
+                   （_applyChartTheme 维护）切显隐。display 规则必须 !important：
+                   上方 .tool-block img 系列规则带 display:inline 会压过普通规则。 */
+                :root:not(.chart-dark) img.dfx-ti-mono {{ filter: invert(0.8); }}
+                :root:not(.chart-dark) img.dfx-ti-dark {{ display: none !important; }}
+                :root.chart-dark img.dfx-ti-light {{ display: none !important; }}
                 .tool-result-labels {{
                     display: flex;
                     flex: 1 1 0%;
@@ -4986,6 +5231,15 @@ class CodeWebViewer(ServoView):
                     body.style.overflow = expand ? '' : 'hidden';
                     cancelFold(body);
                     const to = body.getBoundingClientRect().height;
+                    // 流式期间外层 Qt 卡片也在跟随网页高度增长。逐帧播放工具
+                    // body 的开合动画会把中间高度交给 Qt，下一帧新内容又会改写
+                    // 这个高度，导致页面内容跑到视口上方，卡片底部留下空白。
+                    // 直接提交终态，再等两帧布局稳定后统一上报，避免两套布局
+                    // 同时追踪动画中间值。非流式卡片继续使用原有过渡。
+                    if (window._streamingActive === true || document.body.classList.contains('streaming-dock')) {{
+                        reportGroupHeightAfterLayout();
+                        return;
+                    }}
                     // 收起过程仍需可见，完成后交还折叠态的透明度。
                     body.style.opacity = '1';
                     startFold(body, from, to, expand, function() {{
@@ -4999,12 +5253,16 @@ class CodeWebViewer(ServoView):
                 // 纯占内存（pygments 高亮实测膨胀 12~13 倍：12KB diff → 154KB HTML）。
                 // 展开时经 console 通道请求该块内容（Python 侧 _serve_tool_body 反查
                 // markdown 重渲染），回调用 window._fillToolBody 注入。
+                var _toolBodyRequestNodes = new Map();
                 window._requestToolBodyFor = function (block, expand) {{
                     if (!block) return;
                     var cid = block.dataset.toolCallId || '';
                     if (!cid) return;
+                    var pending = _toolBodyRequestNodes.get(cid);
                     if (expand) syncExpandedAttrs(block, true);
+                    if (pending === block && block.dataset.lazyLoading === '1') return;
                     if (block.dataset.lazyLoading === '1') return;
+                    _toolBodyRequestNodes.set(cid, block);
                     block.dataset.lazyLoading = '1';
                     block.setAttribute('aria-busy', 'true');
                     console.log('pywebview_action:tool_body:' + cid);
@@ -5035,10 +5293,26 @@ class CodeWebViewer(ServoView):
                 window._fillToolBody = function (callId, b64) {{
                     var block = null;
                     var nodes = document.querySelectorAll('.tool-block[data-tool-call-id]');
-                    for (var i = 0; i < nodes.length; i++) {{
+                    var requested = _toolBodyRequestNodes.get(callId);
+                    if (requested && requested.isConnected && requested.dataset.lazyLoading === '1') {{
+                        block = requested;
+                    }}
+                    // 简洁模式搬移期间，同一完成工具可能暂时同时存在于正文和
+                    // 「工具与思考」区。展开请求只会给实际点击的节点打
+                    // data-lazy-loading，优先按该标记回填，避免把 body 注入隐藏副本。
+                    for (var i = 0; !block && i < nodes.length; i++) {{
+                        if (nodes[i].dataset.toolCallId === callId &&
+                            nodes[i].dataset.lazyLoading === '1') {{
+                            block = nodes[i];
+                            break;
+                        }}
+                    }}
+                    // 兼容旧骨架或宿主主动回填的路径，仍保留按 id 的兜底。
+                    if (!block) for (var i = 0; i < nodes.length; i++) {{
                         if (nodes[i].dataset.toolCallId === callId) {{ block = nodes[i]; break; }}
                     }}
                     if (!block) return;
+                    _toolBodyRequestNodes.delete(callId);
                     if (!block.dataset.lazyLoading) return;
                     delete block.dataset.lazyLoading;
                     block.removeAttribute('aria-busy');
@@ -6319,6 +6593,84 @@ class CodeWebViewer(ServoView):
                     }}
                     return out;
                 }};
+                const widgetSelector = '.html-widget[data-html-key],.drifox-widget[data-widget-src]';
+                const widgetKey = el => el.dataset.htmlKey || el.dataset.widgetSrc;
+                // Servo 移动已连接的 iframe 祖先也会重载子页面。流式追加时把已完成的
+                // 围栏留在原父节点，只在它们之间更新文字、占位和新图表。
+                function updateAroundWidgets(parent, next, includeCharts = false) {{
+                    const selector = includeCharts ? widgetSelector + ',.echarts-container,.mermaid-block' : widgetSelector;
+                    const keyOf = el => widgetKey(el) || window._chartKeyOf(el);
+                    const mounted = Array.from(parent.querySelectorAll(selector));
+                    if (!mounted.length || mounted.some(el => el.parentNode !== parent)) return false;
+                    const slots = Array.from(next.querySelectorAll(selector));
+                    if (!mounted.every((el, i) => slots[i]?.parentNode === next && keyOf(el) === keyOf(slots[i]))) {{
+                        return false;
+                    }}
+                    const anchors = new Set(mounted);
+                    const matches = new Map(mounted.map((el, i) => [slots[i], el]));
+                    let cursor = parent.firstChild;
+                    for (const child of Array.from(next.childNodes)) {{
+                        const anchor = matches.get(child);
+                        if (anchor) {{
+                            while (cursor !== anchor) {{
+                                const stale = cursor;
+                                cursor = cursor.nextSibling;
+                                stale.remove();
+                            }}
+                            cursor = anchor.nextSibling;
+                        }} else if (cursor && !anchors.has(cursor)) {{
+                            const old = cursor;
+                            cursor = cursor.nextSibling;
+                            if (!old.isEqualNode(child)) old.replaceWith(child);
+                        }} else {{
+                            parent.insertBefore(child, cursor);
+                        }}
+                    }}
+                    while (cursor) {{
+                        const stale = cursor;
+                        cursor = cursor.nextSibling;
+                        stale.remove();
+                    }}
+                    return true;
+                }}
+                window._v2WidgetCarry = null;
+                window._v2PrepareWidgetCarry = function () {{
+                    const roots = [document.getElementById('content-placeholder'), document.getElementById('tool-content')];
+                    const nodes = [];
+                    for (const root of roots) {{
+                        if (!root) continue;
+                        for (const widget of root.querySelectorAll('.drifox-widget[data-widget-src],.html-widget[data-html-key]')) {{
+                            nodes.push(widget);
+                        }}
+                    }}
+                    if (!nodes.length || typeof document.body.moveBefore !== 'function') return;
+                    const content = document.getElementById('content-placeholder');
+                    const holder = document.createElement('div');
+                    holder.setAttribute('aria-hidden', 'true');
+                    holder.style.cssText = 'position:fixed;left:-100000px;top:0;width:'
+                        + Math.max(1, content ? content.clientWidth : 1) + 'px;visibility:hidden;pointer-events:none;';
+                    document.body.appendChild(holder);
+                    const widgets = new Map();
+                    for (const widget of nodes) {{
+                        const key = widget.dataset.htmlKey || widget.dataset.widgetSrc;
+                        if (!key) continue;
+                        if (!widgets.has(key)) widgets.set(key, []);
+                        widgets.get(key).push(widget);
+                        holder.moveBefore(widget, null);
+                    }}
+                    window._v2WidgetCarry = {{ holder, widgets }};
+                }};
+                window._v2FinishWidgetCarry = function () {{
+                    const carry = window._v2WidgetCarry;
+                    if (!carry) return;
+                    for (const widgets of carry.widgets.values()) {{
+                        for (const widget of widgets) {{
+                            if (widget.parentNode === carry.holder) widget.remove();
+                        }}
+                    }}
+                    carry.holder.remove();
+                    window._v2WidgetCarry = null;
+                }};
                 window.patchBlocks = function (containerId, ops) {{
                     var container = document.getElementById(containerId);
                     if (!container || !ops) return;
@@ -6374,9 +6726,7 @@ class CodeWebViewer(ServoView):
                     const runningRows = new Map();
                     // iframe 即使回插同一节点也会在 detach 时重载。保留旧树到新壳
                     // 接入文档，按围栏内容逐个 moveBefore，以延续子页面和 CSS 动画。
-                    const widgetSelector = '.html-widget[data-html-key],.drifox-widget[data-widget-src]';
-                    const widgetKey = el => el.dataset.htmlKey || el.dataset.widgetSrc;
-                    const widgets = new Map();
+                    const widgets = window._v2WidgetCarry?.widgets || new Map();
                     var reuse = new Map();
                     for (var i = 0; i < del; i++) {{
                         var victim = nodes[base + i];
@@ -6495,12 +6845,20 @@ class CodeWebViewer(ServoView):
                     }}
                     reuse.forEach(function(rest) {{ rest.forEach(window._disposeChartNode); }});
                     if (made.length) freezeCollapseTransitions(made);
-                    dest.insertBefore(frag, anchor);
+                    const prior = _victims[0];
+                    if (_victims.length === 1 && made.length === 1 && items[0].kind === 'text' &&
+                        prior.dataset.blockKind === 'text' && updateAroundWidgets(prior, made[0])) {{
+                        _applyBlockMeta(prior, items[0], base);
+                        made[0] = prior;
+                        _victims.length = 0;
+                    }} else {{
+                        dest.insertBefore(frag, anchor);
+                    }}
                     if (widgets.size && typeof dest.moveBefore === 'function') {{
                         for (const wrap of made) {{
                             for (const slot of wrap.querySelectorAll(widgetSelector)) {{
                                 const saved = widgets.get(widgetKey(slot))?.shift();
-                                if (saved) {{
+                                if (saved && saved !== slot) {{
                                     slot.parentNode.moveBefore(saved, slot);
                                     slot.remove();
                                 }}
@@ -6589,16 +6947,6 @@ class CodeWebViewer(ServoView):
                     if (!text) return false;
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
-                    var live = node.querySelector(':scope > .v2-live-text');
-                    if (!live) {{
-                        // 正式化后的节点只有 markdown 产物：新建 live 尾接在其后，
-                        // 后续增量继续追加（视觉上等同段落续写）。字符统计占位
-                        // 必须留在末尾（#char-count），live 插在它前面。
-                        live = document.createElement('div');
-                        live.className = 'v2-live-text' + (reasoning ? ' think-compact' : '');
-                        var cnt = node.querySelector(':scope > #char-count');
-                        if (cnt) node.insertBefore(live, cnt); else node.appendChild(live);
-                    }}
                     const targets = window._v2tw.richTargets;
                     while (targets.length && text.length) {{
                         const target = targets[targets.length - 1];
@@ -6609,12 +6957,31 @@ class CodeWebViewer(ServoView):
                         if (!target.remaining) targets.pop();
                     }}
                     if (!text) return true;
-                    // 增量挂到同一个文本节点上（复用其尾部文本节点）
-                    var tailNode = live.lastChild;
+                    var live = node.querySelector(':scope > .v2-live-text');
+                    if (!live) {{
+                        // 正式化后的节点只有 markdown 产物：新建 live 尾接在其后，
+                        // 后续增量继续追加（视觉上等同段落续写）。字符统计占位
+                        // 必须留在末尾（#char-count），live 插在它前面。
+                        live = document.createElement('div');
+                        live.className = 'v2-live-text' + (reasoning ? ' think-compact' : '');
+                        var cnt = node.querySelector(':scope > #char-count');
+                        if (cnt) node.insertBefore(live, cnt); else node.appendChild(live);
+                    }}
+                    // 续写落在最后一个正文段内。strong / a 等行内格式在原边界结束。
+                    let dest = live;
+                    if (live.classList.contains('v2-live-html')) {{
+                        let block = live.lastElementChild;
+                        while (block && block.matches('blockquote,ul,ol,li') && block.lastElementChild
+                               && block.lastElementChild.matches('blockquote,ul,ol,li,p')) {{
+                            block = block.lastElementChild;
+                        }}
+                        if (block && block.matches('p,li,h1,h2,h3,h4,h5,h6')) dest = block;
+                    }}
+                    var tailNode = dest.lastChild;
                     if (tailNode && tailNode.nodeType === 3) {{
                         tailNode.appendData(text);
                     }} else {{
-                        live.appendChild(document.createTextNode(text));
+                        dest.appendChild(document.createTextNode(text));
                     }}
                     // 思考尾态是限高窗口（CSS: .v2-live-text.think-compact）：
                     // 追加后必须滚到底，窗口内始终是最新文字（与 .think-streaming-live 同语义）
@@ -6643,11 +7010,13 @@ class CodeWebViewer(ServoView):
                     // 逐帧追加必须跟上滚底与高度上报：v2 的 body 滚底原本只在
                     // _v2AfterPatch 里做（每批一次），帧级揭示下漏掉就会看到文字
                     // 被 body 上限裁掉、卡片高度憋到下一批才追。
-                    window._suppressScrollEvent = true;
-                    try {{ if (typeof _autoScrollStreamingBody === 'function') _autoScrollStreamingBody(); }} catch (e) {{}}
-                    window._prevScrollTop = document.body.scrollTop;
-                    window._autoScrollTime = performance.now();
-                    window._suppressScrollEvent = false;
+                    if (!document.documentElement.classList.contains('dfx-full-card')) {{
+                        window._suppressScrollEvent = true;
+                        try {{ if (typeof _autoScrollStreamingBody === 'function') _autoScrollStreamingBody(); }} catch (e) {{}}
+                        window._prevScrollTop = document.body.scrollTop;
+                        window._autoScrollTime = performance.now();
+                        window._suppressScrollEvent = false;
+                    }}
                     if (!st.buf || now - (st.reportedAt || 0) >= st.REPORT_MS) {{
                         st.reportedAt = now;
                         if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
@@ -6708,6 +7077,95 @@ class CodeWebViewer(ServoView):
                 // 尾部整体替换为行内渲染 HTML：让 `**加粗**`、`# 标题`、`[链接](url)`
                 // 在段落闭合之前就变成格式（v1 的 _render_tail_inline 承担这件事，
                 // v2 此前完全没有）。只替换 .v2-live-text 的内容，前缀 part 不动。
+                window._replaceLiveTailHtml = function (live, html) {{
+                    // 尾部每次降载重渲都会生成一棵新树。先把已经装配好的 widget
+                    // 节点迁入新树，再清理旧文本，避免 live.innerHTML 直接销毁 iframe
+                    // 后由 _initWidgets 重建，造成前一个图表闪烁、消失再出现。
+                    var saved = window._v2WidgetCarry?.widgets || new Map();
+                    try {{
+                        var oldWidgets = live.querySelectorAll('.drifox-widget[data-widget-src],.html-widget[data-html-key]');
+                        for (var i = 0; i < oldWidgets.length; i++) {{
+                            var old = oldWidgets[i];
+                            var key = old.getAttribute('data-widget-src') || old.getAttribute('data-html-key');
+                            if (!key) continue;
+                            if (!saved.has(key)) saved.set(key, []);
+                            saved.get(key).push(old);
+                        }}
+                    }} catch (e) {{ saved.clear(); }}
+                    var next = document.createElement('div');
+                    next.innerHTML = html;
+                    if (updateAroundWidgets(live, next, true)) return;
+                    live.appendChild(next);
+                    if (saved.size && typeof next.moveBefore === 'function') {{
+                        try {{
+                            var slots = next.querySelectorAll('.drifox-widget[data-widget-src],.html-widget[data-html-key]');
+                            for (var j = 0; j < slots.length; j++) {{
+                                var slot = slots[j];
+                                var key = slot.getAttribute('data-widget-src') || slot.getAttribute('data-html-key');
+                                var old = saved.get(key) && saved.get(key).shift();
+                                if (old) {{
+                                    slot.parentNode.moveBefore(old, slot);
+                                    slot.remove();
+                                }}
+                            }}
+                        }} catch (e) {{}}
+                    }}
+                    for (var child = live.firstChild; child;) {{
+                        var following = child.nextSibling;
+                        if (child !== next) live.removeChild(child);
+                        child = following;
+                    }}
+                    if (typeof live.moveBefore === 'function') {{
+                        while (next.firstChild) live.moveBefore(next.firstChild, next);
+                    }} else {{
+                        while (next.firstChild) live.appendChild(next.firstChild);
+                    }}
+                    next.remove();
+                }};
+                // 替换当前尾段时只撤回它尚未显示的字，已切片段仍按原顺序逐帧写入。
+                function beginTailReveal(containerId, key, live) {{
+                    const st = window._v2tw;
+                    if (st.key !== key || st.cid !== containerId) {{
+                        window._v2LiveFlush();
+                        st.key = key;
+                        st.cid = containerId;
+                        st.node = null;
+                    }}
+                    st.richTargets = st.richTargets.filter(t => t.node.isConnected && !live?.contains(t.node));
+                    const retained = st.richTargets.reduce((n, t) => n + t.remaining, 0);
+                    st.buf = st.buf.slice(0, retained);
+                    return live?.textContent.length || 0;
+                }}
+                // 消费旧尾段已显示的字数；格式节点保存原位，组件子树完整交给各自的初始化器。
+                function revealProse(root, shown, containerId, key) {{
+                    const allowed = 'p,strong,b,em,i,a,code,br,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote';
+                    const targets = [];
+                    const pending = [];
+                    function visit(node) {{
+                        if (node.nodeType === 3) {{
+                            const keep = Math.min(shown, node.length);
+                            shown -= keep;
+                            if (keep < node.length) {{
+                                const rest = node.substringData(keep, node.length - keep);
+                                node.deleteData(keep, rest.length);
+                                targets.push({{node, remaining: rest.length}});
+                                pending.push(rest);
+                            }}
+                        }} else if (node.nodeType === 1 && node.matches(allowed)
+                                   && !node.hasAttribute('class')) {{
+                            for (const child of node.childNodes) visit(child);
+                        }} else {{
+                            shown = Math.max(0, shown - (node.textContent || '').length);
+                        }}
+                    }}
+                    for (const child of root.childNodes) visit(child);
+                    if (pending.length) {{
+                        const st = window._v2tw;
+                        st.richTargets = targets.reverse().concat(st.richTargets);
+                        window._v2LiveAppend(containerId, key, pending.join(''), false);
+                    }}
+                    return shown;
+                }}
                 window._v2LiveTailHtml = function (containerId, key, html, reveal) {{
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
@@ -6718,54 +7176,89 @@ class CodeWebViewer(ServoView):
                         var cnt = node.querySelector(':scope > #char-count');
                         if (cnt) node.insertBefore(live, cnt); else node.appendChild(live);
                     }}
-                    const shown = live.textContent.length;
-                    const st = window._v2tw;
-                    if (st.key === key && st.cid === containerId) window._v2LiveDrop();
-                    else window._v2LiveFlush();
-                    live.innerHTML = html;
+                    const shown = beginTailReveal(containerId, key, live);
+                    window._replaceLiveTailHtml(live, html);
                     live.classList.add('v2-live-html');
-                    st.node = node;
-                    // 只揭示普通 Markdown 的字形；图表、公式及插件组件整体挂载。
-                    if (reveal && !live.querySelector(':not(p,strong,b,em,i,a,code,br,del,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote)')) {{
-                        const walker = document.createTreeWalker(live, NodeFilter.SHOW_TEXT);
-                        const pending = [];
-                        let keep = shown;
-                        while (walker.nextNode()) {{
-                            const t = walker.currentNode;
-                            const visible = Math.min(keep, t.length);
-                            keep -= visible;
-                            if (visible === t.length) continue;
-                            const rest = t.substringData(visible, t.length - visible);
-                            t.deleteData(visible, rest.length);
-                            pending.push(rest);
-                            st.richTargets.push({{node: t, remaining: rest.length}});
-                        }}
-                        st.richTargets.reverse();
-                        window._v2LiveAppend(containerId, key, pending.join(''), false);
-                    }}
+                    window._v2tw.node = node;
+                    // 🐛 2026-12-11 流式期间首个 widget 永不初始化：_render_inline_tail
+                    // 会把已闭合的 ```widget 围栏升级成 .drifox-widget 容器（
+                    // _promote_render_fences_html），但本函数此前只做 innerHTML 注入，
+                    // 不跑任何初始化器 → 容器插进 DOM 却没人装配 iframe，直到流式结束
+                    // 走全量渲染才出现。用户可见「第一个图表一直空白，回答结束才冒出来」。
+                    // 与 _v2LiveSplit / patchBlocks 保持同一套后处理：任一初始化器缺失
+                    // 或抛错都不得中断后续（异常域隔离）。
+                    try {{
+                        if (typeof window._initEchartsIn === 'function') window._initEchartsIn([live]);
+                        if (typeof renderMermaidBlocks === 'function') renderMermaidBlocks([live]);
+                        if (typeof renderKatexBlocks === 'function') renderKatexBlocks([live]);
+                        if (typeof window._runFenceAssets === 'function') window._runFenceAssets([live]);
+                        if (typeof window._initWidgets === 'function') window._initWidgets([live]);
+                    }} catch (err) {{}}
+                    if (reveal) revealProse(live, shown, containerId, key);
                     return true;
                 }};
                 // 前缀切片结算：把「刚闭合的段」按 markdown 落成节点内的一个
                 // .v2-live-part，并把纯文本尾重置为「尚未正式化的部分」。
-                // 为什么由 Python 下发 tail 全文而不是「剥掉前 N 个字符」：切片后
-                // tail 只剩下几百字（前缀已被吃掉），全量下发是 O(tail) 而非
-                // O(n)；而按字符数记账会与揭示缓冲里未上屏的文本错位（buf 里的
-                // 字符在 Python 侧已计入 live_text，但 DOM 上还没有），记账一旦
-                // 算错就是可见的丢字/重复。语义直给：先 flush 让 DOM 与 Python
-                // 对齐，再按 Python 认定的内容重置。
+                // Python 给出闭合段与剩余尾部，Servo 把当前可见进度映射到新节点。
                 // tailIsHtml：尾部已由 Python 侧行内渲染（_render_inline_tail），
                 // 此时用 innerHTML 注入让 `**加粗**` / `# 标题` 立刻变成格式，
                 // 而不是等段落闭合。false 时按纯文本处理（保留换行）。
                 window._v2LiveSplit = function (containerId, key, html, tailText, tailIsHtml, reasoning) {{
-                    window._v2LiveFlush();
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
                     var live = node.querySelector(':scope > .v2-live-text');
+                    let shown = beginTailReveal(containerId, key, live);
+                    // 🐛 2026-12-11 切片偶尔把已渲染的 widget 闪一下：上次
+                    // _v2LiveTailHtml 把 ```widget 容器装进了 live（并已初始化出
+                    // iframe），本次切片覆盖 live.innerHTML 会销毁那个 iframe，
+                    // 再由 _initWidgets([part]) 在 part 里重建 → 同一帧内先拆后建，
+                    // 新 iframe 从 120px 起始高度等 srcdoc 加载，肉眼就是闪一下。
+                    // 与 patchBlocks 同策略：先把 live 里已装好的 widget 节点收集起来，
+                    // part 建好后再按内容键 moveBefore 迁入，子页面与 CSS 动画一并延续。
+                    var _liveWidgets = null;
+                    if (html && live) {{
+                        try {{
+                            var _sel = '.drifox-widget[data-widget-src],.html-widget[data-html-key]';
+                            var _found = live.querySelectorAll(_sel);
+                            if (_found.length) {{
+                                _liveWidgets = new Map();
+                                for (var _wi = 0; _wi < _found.length; _wi++) {{
+                                    var _w = _found[_wi];
+                                    var _k = _w.getAttribute('data-widget-src') || _w.getAttribute('data-html-key');
+                                    if (!_k) continue;
+                                    if (!_liveWidgets.has(_k)) _liveWidgets.set(_k, []);
+                                    _liveWidgets.get(_k).push(_w);
+                                }}
+                            }}
+                        }} catch (_we) {{ _liveWidgets = null; }}
+                    }}
                     if (html) {{
                         var part = document.createElement('div');
                         part.className = 'v2-live-part';
                         part.innerHTML = html;
-                        if (live) node.insertBefore(part, live); else node.appendChild(part);
+                        if (live && updateAroundWidgets(live, part, true)) {{
+                            part = live;
+                            part.className = 'v2-live-part';
+                            live = null;
+                            _liveWidgets = null;
+                        }} else if (live) node.insertBefore(part, live); else node.appendChild(part);
+                        // 迁移必须先做：_initWidgets 见 data-widget-ready 会跳过，
+                        // 先迁入才能让旧 iframe 直接沿用，避免重建。
+                        if (_liveWidgets && _liveWidgets.size && typeof part.moveBefore === 'function') {{
+                            try {{
+                                var _slots = part.querySelectorAll('.drifox-widget[data-widget-src],.html-widget[data-html-key]');
+                                for (var _si = 0; _si < _slots.length; _si++) {{
+                                    var _slot = _slots[_si];
+                                    var _sk = _slot.getAttribute('data-widget-src') || _slot.getAttribute('data-html-key');
+                                    var _saved = _liveWidgets.get(_sk) && _liveWidgets.get(_sk).shift();
+                                    if (_saved) {{
+                                        _slot.parentNode.moveBefore(_saved, _slot);
+                                        _slot.remove();
+                                    }}
+                                }}
+                            }} catch (_me) {{}}
+                        }}
+                        shown = revealProse(part, shown, containerId, key);
                         // 切片段内的图表/公式/插件 fence 就地初始化：
                         // patchBlocks 与 updateTailHtml 都有这四连，切片路径此前
                         // 缺失 → 容器插进 DOM 却没人 init，一直空白到下一次整块
@@ -6792,8 +7285,10 @@ class CodeWebViewer(ServoView):
                     if (tailIsHtml === true) {{
                         // 行内渲染产物：关掉 pre-wrap 的空白保留（HTML 结构自带
                         // 段落语义），避免模板缩进把文本撑出多余空白。
-                        live.innerHTML = tailText;
+                        window._replaceLiveTailHtml(live, tailText);
                         live.classList.add('v2-live-html');
+                        revealProse(live, shown, containerId, key);
+                        window._initWidgets([live]);
                     }} else {{
                         live.textContent = tailText;
                         live.classList.remove('v2-live-html');
@@ -6803,12 +7298,6 @@ class CodeWebViewer(ServoView):
                     if (st) st.node = node;
                     return true;
                 }};
-                // 正式化换 key：patchBlocks 按正式化指纹 key 建节点，而 Python 侧
-                // 落库基线要保有恒定 live key（否则下一批判定块被替换，O(n²) 又回来）。
-                // 两个 key 对不上会让 _v2LiveNode 查不到节点 → _v2LiveAppend 静默
-                // 返回 false → 文本卡在「已下发未上屏」，直到下次整块重灌才冒出来
-                // （用户可见「大批未渲染文本」）。解法不在 JS 侧改名，而是 Python
-                // 侧下发前就把 ops 的 key 换成 live key（见 _v2_live_rewrite_ops）。
                 // ===== B5.1.5 v2 整页清空时的滚动位置保全 =====
                 // force_full（首次接管 / ctx 维度变化 / 工具完成指纹变化）会执行
                 // `_c1.innerHTML=''` 整页清空：清空瞬间 scrollHeight 归零，浏览器把
@@ -7099,7 +7588,9 @@ class CodeWebViewer(ServoView):
                         }}
                         if (streaming === true && typeof _scrollToolContentToBottom === 'function') _scrollToolContentToBottom();
                         // 图表替换占位块也会撑高正文，即使本批没有逐帧追加的文字。
-                        if (!window._userScrolledWithin) document.body.scrollTop = document.body.scrollHeight;
+                        if (!document.documentElement.classList.contains('dfx-full-card') && !window._userScrolledWithin) {{
+                            document.body.scrollTop = document.body.scrollHeight;
+                        }}
                         if (typeof reportHeightDebounced === 'function') setTimeout(function () {{ reportHeightDebounced(); }}, 0);
                     }} catch (e) {{
                         if (window.console) console.log('v2-after-patch-failed:' + e);
@@ -7177,15 +7668,24 @@ class CodeWebViewer(ServoView):
                 }}
                 {_CONTENT_AUTOSCROLL_JS}
                 function reportHeight(explicitToggle) {{
-                    // 用 body.scrollHeight 获取完整内容高度。
-                    // getBoundingClientRect 在 html{{overflow:hidden}} 下
-                    // 返回视口高度而非内容高度，导致卡片无法完全展开。
+                    // 正文「实体内容」选择器：本身承载信息但没有可见文本的节点。
+                    // 纯图表正文（```widget / echarts / mermaid / 图片 / 公式）的
+                    // textContent 近乎 0，只按字符数判定会把它当成白屏（见第 5 字段
+                    // 的注释）。cp-blank 折叠与内容哨兵共用这一份口径，避免两处
+                    // 白名单漂移（历史上 cp-blank 已加过 iframe，哨兵却没加）。
+                    var _CP_SOLID_SEL = 'img,video,canvas,table,pre,svg,.katex,.code-block,'
+                        + '[data-fence],iframe,.drifox-widget,.echarts-container,.mermaid-block';
+                    // 单个实体节点的等效字符权重：只需越过哨兵 200 字符的「正文健康」
+                    // 门槛，一个图表就足以证明正文不空。
+                    var _CP_SOLID_WEIGHT = 400;
+                    var _CP_SOLID_MAX = 8;
+                    // 整卡 body 没有限高，排版高度就是正文占位。scrollHeight 还包括
+                    // 绝对定位的溢出和折叠前的缓存，只用于有独立滚动条的查看页。
                     const _b = document.body;
-                    if (!_b) return;
-                    const h = performance.now() < (window._groupFinalHeightUntil || 0) &&
-                        document.querySelector('.dfx-group-body[data-group-hidden]')
-                        ? Math.max(_b.offsetHeight, _b.clientHeight)
-                        : _b.scrollHeight;
+                    if (!_b || (explicitToggle !== true && (foldFrames.size || groupReportFrame))) return;
+                    // 高度在 cp-blank / dock-reading 类名落地后读取。
+                    // 这些类会改变正文的显示与间距，提前读取会让 Qt 卡片暂时
+                    // 停在上一版高度，下一次回报才突然跳到正确值。
                     // 🐛 滚动判据修复：body 才是真正的滚动容器
                     // （CSS body{{overflow-y:scroll; max-height}}），而 Qt 侧的
                     // page().scrollPosition() 是文档级、恒为 0，无法用于边界判定。
@@ -7209,10 +7709,29 @@ class CodeWebViewer(ServoView):
                     // Python 侧用它对照 _markdown_text 积压量，检测"DOM 内容丢失"
                     // （池化误清 / 渲染链路停摆 / JS 注入失败等各类根因）并自动补渲。
                     // 查询失败发 -1：Python 侧视作"未知"，哨兵不动作（旧骨架无此字段同效）。
+                    // 🐛 2026-12-11 纯图表正文被误判空白：原口径只数 textContent 字符，
+                    // 而 ```widget / echarts 围栏的正文全在 iframe/canvas 里，textContent
+                    // 近乎 0 → 哨兵每次巡检都判"正文近乎空"→ 强制全量补渲 → force_full
+                    // 清空容器销毁 iframe → 重建。一条消息里画第二个图表时，上面已渲染好的
+                    // 图表就「出现→消失→再出现」疯狂闪烁（实测日志
+                    // "[content-sentinel] 正文近乎空(dom=15)但 markdown 积压 1279 字符"，
+                    // 探针 _probe_widget_killer.py 抓到凶手栈为 innerHTML 清空）。
+                    // 口径修正：每个实体内容节点按等效字符折算计重，纯图表正文不再判空。
+                    // 该字段只用于「是否近乎空」的判据，折算值不影响真实文本语义。
                     var _cl = -1;
+                    var _cpText = '';
                     try {{
                         var _cpL = document.getElementById('content-placeholder');
-                        if (_cpL) _cl = (_cpL.textContent || '').length;
+                        if (_cpL) {{
+                            _cpText = _cpL.textContent || '';
+                            _cl = _cpText.length;
+                            // 实体内容（图/表/码/公式/插件组件）本身承载信息但没有文本，
+                            // 按 SOLID_WEIGHT 折算；上限避免巨型表格把哨兵永久压制。
+                            var _solid = _cpL.querySelectorAll(_CP_SOLID_SEL);
+                            if (_solid.length) {{
+                                _cl += Math.min(_solid.length, _CP_SOLID_MAX) * _CP_SOLID_WEIGHT;
+                            }}
+                        }}
                     }} catch (_e2) {{}}
                     // [T38] 空正文折叠：长工具循环期间正文无内容却仍占一块空白，
                     // 被误读为"白屏"。无可见文本且无实体内容（图片/公式/表格/图表/
@@ -7221,10 +7740,7 @@ class CodeWebViewer(ServoView):
                     try {{
                         var _cpE = document.getElementById('content-placeholder');
                         if (_cpE) {{
-                            var _hasText = ((_cpE.textContent || '').trim().length > 0);
-                            var _hasSolid = _hasText || _cpE.querySelectorAll(
-                                'img,video,canvas,table,pre,svg,.katex,.code-block,[data-fence],iframe'
-                            ).length > 0;
+                            var _hasSolid = /\\S/.test(_cpText) || !!(_solid && _solid.length);
                             var _blank = !_hasSolid;
                             if (_blank !== _cpE._blankState) {{
                                 _cpE._blankState = _blank;
@@ -7239,8 +7755,10 @@ class CodeWebViewer(ServoView):
                     // 外层，折叠框内部滚不动（2026-10-14 修）。
                     // 逐容器累加可滚量，任一 > 0 即发 '1'。查询异常发 '0' 由
                     // Python 侧按"不可滚"处理：真异常时内层同样滚不动，交外层更合理。
+                    const fullCard = document.documentElement.classList.contains('dfx-full-card');
+                    // 整卡的纵向滚轮始终交给 Qt，跳过每次测高遍历全部代码块、表格和图表。
                     var _ins = 0;
-                    try {{
+                    if (!fullCard) try {{
                         // ⚠️ `#content-placeholder` 留在名单里：坞态已不再给正文
                         // 限高（[T44]），但正文内嵌的代码块/图表仍可能自带内滚；
                         // 漏掉它 → ins 判 0 → Python 侧把「点击正文优先滚内部」
@@ -7255,7 +7773,12 @@ class CodeWebViewer(ServoView):
                     }} catch (_e4) {{}}
                     var prefix = (explicitToggle === true || _groupHeightSync) ? 'pywebview_group_height:' : 'pywebview_height:';
                     if (_groupHeightSync && !foldFrames.size) _groupHeightSync = false;
-                    console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) + '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins);
+                    // 临时导出样式需要在 body 内分段截图，不能改写导出位置。
+                    if (fullCard && _b.scrollTop && !document.getElementById('dfx-export-style')) _b.scrollTop = 0;
+                    const h = fullCard ? _b.offsetHeight : _b.scrollHeight;
+                    const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
+                    console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
+                        '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw + '|' + window._dfxGeometryEpoch);
                 }}
                 // 批量报告高度：合并同一帧内的多次请求，动画期间仍暂停报告。
                 //
@@ -7633,7 +8156,11 @@ class CodeWebViewer(ServoView):
                 function _toggleToolSection(sep, evt) {{
                     var toolSection = document.getElementById('tool-section');
                     if (!sep || !toolSection) return;
-                    if (evt) {{ evt.stopPropagation(); evt.preventDefault(); }}
+                    if (evt) {{
+                        evt.stopPropagation();
+                        evt.preventDefault();
+                        console.log('pywebview_action:group_toggle');
+                    }}
                     var collapsed = toolSection.getAttribute('data-collapsed') === 'true';
                     var toolContent = document.getElementById('tool-content');
                     const from = toolContent.getBoundingClientRect().height;
@@ -7689,6 +8216,10 @@ class CodeWebViewer(ServoView):
                     // 保留 summary 内链接和按钮的原生行为。带 name 的互斥组由浏览器处理。
                     const detailSummary = e.target.closest?.('summary');
                     const detail = detailSummary?.parentElement;
+                    if (detail?.localName === 'details' && !e.defaultPrevented &&
+                        !e.target.closest('a,button,input,select,textarea,[contenteditable]')) {{
+                        console.log('pywebview_action:group_toggle');
+                    }}
                     if (!e.defaultPrevented && detail?.localName === 'details' && !detail.hasAttribute('name') &&
                         detail.querySelector(':scope > summary') === detailSummary &&
                         !e.target.closest('a,button,input,select,textarea,[contenteditable]') &&
@@ -7747,6 +8278,7 @@ class CodeWebViewer(ServoView):
                     if (summary) {{
                         const block = summary.closest('.cm-collapsible');
                         if (block) {{
+                            console.log('pywebview_action:group_toggle');
                             const _expand = block.dataset.expanded !== 'true';
                             // 懒注入块：body 内容还没构造，先向 Python 请求，注入后再展开
                             // （展开动画读 body.scrollHeight，DOM 必须先有内容）。
@@ -7778,7 +8310,8 @@ class CodeWebViewer(ServoView):
                     // 原为 'pywebview_action:open_url:' 直接交给系统默认程序打开：
                     // 跳出应用、体验割裂；且 data:/qrc: 的 src 交给 openUrl 后
                     // 实际无响应。改为内置预览，无法预览时由宿主回退 openUrl。
-                    const img = e.target.closest('#content-placeholder img');
+                    const thumb = e.target.closest('.tool-image-preview');
+                    const img = thumb ? thumb.querySelector('img') : e.target.closest('#content-placeholder img');
                     if (img) {{
                         e.stopPropagation();
                         e.preventDefault();
@@ -8638,11 +9171,128 @@ class CodeWebViewer(ServoView):
             i -= 1
         return i >= 0 and md_text[i] in _SENTENCE_END_CHARS
 
+    # ── 流式文本与增量扫描状态（T-014）──────────────────────────────
+    # `_stream_scan` 是全文的增量结构扫描缓存（app/widgets/stream_scan.py）。
+    # 不变式：只有 `_append_markdown_chunk` 能推进它；任何整体赋值都走 setter
+    # 直接置 None（失效而非抛错），历史/编辑/回退路径因此不受影响。
+    @property
+    def _markdown_text(self) -> str:
+        return self.__dict__.get("_md_text", "")
+
+    @_markdown_text.setter
+    def _markdown_text(self, value: str) -> None:
+        self.__dict__["_md_text"] = value
+        self.__dict__["_stream_scan"] = None
+        self.__dict__["_block_scan"] = None
+        self.__dict__["_block_scan_src"] = None
+
+    def _append_markdown_chunk(self, text: str) -> None:
+        """流式追加的唯一推进点：写文本 + 增量推进扫描状态，不走整体赋值。"""
+        from app.widgets.stream_scan import StreamScan
+
+        md = self.__dict__.get("_md_text", "")
+        if not text:
+            return
+        new_md = md + text
+        self.__dict__["_md_text"] = new_md
+        scan = self.__dict__.get("_stream_scan")
+        _t_scan = time.perf_counter()
+        prev_scanned = scan.scanned if scan is not None else 0
+        _t0 = time.perf_counter()
+        try:
+            if scan is None or len(new_md) < scan.n:
+                scan = StreamScan.full(new_md)
+            else:
+                scan = scan.advance(new_md)
+        except Exception:  # noqa: BLE001 - 缓存层失败只降级，不能冒到 append_text 上游
+            if not self.__dict__.get("_scan_error_logged", False):
+                self.__dict__["_scan_error_logged"] = True
+                logger.exception("[stream-scan] 增量扫描失败，降级为全量重建")
+            self._perf_bump("perf.scan_error", 1)
+            scan = None
+        self.__dict__["_stream_scan"] = scan
+        self._perf_bump("perf.live_tail_scan_ms", (time.perf_counter() - _t0) * 1000.0)
+        self._perf_bump("perf.block_scan_ms", (time.perf_counter() - _t_scan) * 1000.0)
+        if scan is not None:
+            # 首帧 full 的 scanned 已含全文，避免把首帧算成放大。
+            self._perf_bump("perf.live_tail_scan_bytes", max(0, scan.scanned - prev_scanned))
+
+    def _stream_scan_applicable(self, text: str):
+        """返回该文本对应的增量扫描态（None → 调用方走全量）。
+
+        两支：① `text is _md_text` → 全局态（`_render_tail_inline` 吃全文）；
+        ② v2 活动块文本 → 块级态（对象身份绑定，`append_text_block` 重绑定即
+        失效重建）。块级分支 advance-first：块增长时先推进再比 `n`，否则永远 miss。
+        """
+        # 回滚/对照开关：DRIFOX_STREAM_SCAN=0 强制走全量（改前口径，供 A/B 实测）。
+        if os.environ.get("DRIFOX_STREAM_SCAN", "1").strip().lower() in ("0", "false", "no"):
+            return None
+        if not (self.__dict__.get("_streaming") and self.__dict__.get("_is_js_ready")):
+            return None
+        if text is self.__dict__.get("_md_text"):
+            scan = self.__dict__.get("_stream_scan")
+            if scan is not None and len(text) == scan.n:
+                self._perf_bump("perf.scan_global_hit", 1)
+                return scan
+            return None
+        # 块级态默认关闭：383KB 档实测负优化（perform_update_v2 4387ms vs 关闭 1343ms，
+        # 调用次数 664 vs 386），根因待定位（块级 advance 0.73ms/帧 + 渲染调度变化）。
+        # 置 DRIFOX_STREAM_SCAN_BLOCK=1 可开启做后续验证。
+        if os.environ.get("DRIFOX_STREAM_SCAN_BLOCK", "0").strip().lower() not in ("1", "true", "yes"):
+            return None
+        key = self.__dict__.get("_v2_live_key")
+        scan = self.__dict__.get("_block_scan")
+        src = self.__dict__.get("_block_scan_src")
+        if scan is not None and key == self.__dict__.get("_block_scan_key"):
+            if text is src and len(text) == scan.n:
+                self._perf_bump("perf.scan_block_identity", 1)
+                return scan
+            if src is not None and len(text) > scan.n and text.startswith(src):
+                try:
+                    scan = scan.advance(text)
+                except Exception:  # noqa: BLE001 - 块级降级重建，不外溢
+                    scan = None
+                if scan is not None:
+                    self.__dict__["_block_scan"] = scan
+                    self.__dict__["_block_scan_src"] = text
+                    self._perf_bump("perf.scan_block_advance", 1)
+                    return scan
+        from app.widgets.stream_scan import StreamScan
+
+        try:
+            scan = StreamScan.full(text)
+        except Exception:  # noqa: BLE001
+            return None
+        self.__dict__["_block_scan"] = scan
+        self.__dict__["_block_scan_src"] = text
+        self.__dict__["_block_scan_key"] = key
+        self._perf_bump("perf.scan_block_full", 1)
+        return scan
+
+    # ── T-014 性能埋点 ──────────────────────────────────────────────
+    # 键名固定为 perf.*：blocks_ms/blocks_n（块渲染）、live_tail_scan_ms/bytes
+    # （增量扫描）、render_diff_ms（块 diff）、payload_ms/payload_bytes（JS 载荷）。
+    # 派生 scan_amplification = 累计扫描字节 / 最终文本字节（改前 ≈82，目标 ≤2）。
+    def _perf_bump(self, key: str, value) -> None:
+        stats = self.__dict__.get("_perf_stats")
+        if stats is None:
+            stats = {}
+            self.__dict__["_perf_stats"] = stats
+        stats[key] = stats.get(key, 0) + value
+
+    def perf_stats(self) -> dict:
+        stats = dict(self.__dict__.get("_perf_stats") or {})
+        final = len(self.__dict__.get("_md_text", "")) or 1
+        stats["perf.scan_amplification"] = round(
+            stats.get("perf.live_tail_scan_bytes", 0) / final, 2
+        )
+        return stats
+
     def append_chunk(self, text: str):
         if not text:
             return
 
-        self._markdown_text += text
+        self._append_markdown_chunk(text)
 
         # [PERF] 更新流式速度跟踪
         now = time.monotonic_ns()
@@ -9469,7 +10119,7 @@ class CodeWebViewer(ServoView):
                 return
 
             # v1 的段落差量可能在 SVG 内部空行切开。图表统一走完整块渲染。
-            visible = _svg_stream_prefix(self._markdown_text)
+            visible = _svg_stream_prefix(self._markdown_text, self._stream_scan_applicable(self._markdown_text))
             if visible is not self._markdown_text or "<svg" in self._markdown_text.lower():
                 if visible != self._last_rendered_markdown:
                     self._last_rendered_markdown = visible
@@ -9569,7 +10219,7 @@ class CodeWebViewer(ServoView):
                 # \n\n，基线随之下移到最后一个段落边界，故该回退每条消息至多一次。
                 if segs and self._stable_md_len == 0 and self._last_rendered_markdown:
                     if self._streaming:
-                        self._render_tail_inline()
+                        self._render_tail_inline(self._stream_scan_applicable(self._markdown_text))
                     self._refresh_viewer_font_css()
                     self._last_rendered_markdown = self._markdown_text
                     self._sequence_render(self._markdown_text, self._tool_compact_mode)
@@ -9651,7 +10301,7 @@ class CodeWebViewer(ServoView):
                     # （**加粗**、`code`、[链接](url)），直到流式结束全量渲染才
                     # 格式化。将尾部整体行内渲染（单个 convert 保持段落/列表/代码块
                     # 结构正确），替换 DOM 增量节点；未闭合 think/tool 跳过防泄漏。
-                    self._render_tail_inline()
+                    self._render_tail_inline(self._stream_scan_applicable(self._markdown_text))
                 return
 
             # 🐛 修复（大段正文流式期间纯文本滞留）：差量快路径被 _needs_full_render
@@ -9665,7 +10315,7 @@ class CodeWebViewer(ServoView):
             # 期间 markdown 语法（**加粗**、`code`、[链接]）即时格式化。
             if self._streaming:
                 self._rdiag_hit("tail_inline")
-                self._render_tail_inline()
+                self._render_tail_inline(self._stream_scan_applicable(self._markdown_text))
 
             # 刷新字体 CSS var
             self._refresh_viewer_font_css()
@@ -9742,32 +10392,41 @@ class CodeWebViewer(ServoView):
     # ── [B5.2] 流式活动块纯文本尾态 ─────────────────────────────────────
     # 活动 text 块流式期间不跑 markdown（每批全量重渲 + 整块重传 = O(n²)）：
     # 节点内维护「已正式化段 + live 纯文本尾」，每批只 append 新增文本，
-    # 安全边界处整块正式化一次（节流 1s）。live 块 key 与内容无关（恒定），
+    # 空行边界处只结算已闭合前缀。live 块 key 与内容无关（恒定），
     # diff 永远不产生它的替换 op，DOM 由本通道显式驱动。
     _LIVE_MIN_CHARS = 512  # 结构化内容沿用整块渲染的门槛，普通正文直接进入逐帧队列。
-    # [B6] 整块正式化：整块重渲是 O(n)，只在「前缀切片推不动」时才需要它
-    # （无空行的中文长段落由尾部行内渲染负责，也不走这里）。因此保持保守值，
-    # 避免每批重渲退化成 O(n²)。
-    _LIVE_FORMALIZE_MIN_INTERVAL_S = 1.0  # 两次正式化的最小间隔
-    _LIVE_FORMALIZE_MIN_DELTA = 256  # 两次正式化的最小新增字符
-    # [B6] 前缀切片正式化：把活动块按「已闭合前缀 + 未闭合尾部」切开，前缀
-    # 立刻走 markdown，尾部保持纯文本。旧实现整块等 1s 节流，期间用户看到的
-    # 是 markdown 源码（`**加粗**`、`# 标题`）；代码块未闭合时 _v2_live_should_
-    # formalize 直接 return False，整段正文一直是源码形态直到 fence 闭合。
-    # 切片只吃「已闭合」边界（空行 + fence 配对 + think/tool/tag 配对），
-    # 未闭合部分一个字都不切。
+    # 前缀只在段落及围栏均闭合后单独排版，尾部继续流式揭示。
     _LIVE_SLICE_MIN_CHARS = 64  # 单次切片短于此不单独正式化（省一次渲染）
 
-    def _v2_live_slice(self, text: str) -> int:
+    def _v2_live_slice(self, text: str, state=None) -> int:
         """活动文本块「可安全正式化的前缀」长度（绝对偏移）。
 
         从 ``_v2_live_formalized_len`` 往后扫，只吃已闭合段（复用 v1 差量渲染
         的 ``_extract_closed_segments``，它已覆盖流式协议的全部失效模式：fence
         跨空行回溯、think/tool/tag 未闭合不切、句号不作切段边界）。
 
+        `state` 为 `StreamScan` 时不再切片：增量态已把同一套守卫（``` 奇偶、
+        未闭合 tag/chart fence、SVG 前缀）跑完，直接取它的 slice_to。
+
         Returns:
             绝对前缀长度；无可切部分返回当前 ``_v2_live_formalized_len``。
         """
+        if state is not None:
+            # 与全量版同构的三道基座门槛：state.slice_to 是「用上一帧 state 切点
+            # 作 base」算的，与 UI 的 _v2_live_formalized_len 解耦。缺了这三道，
+            # 只要某帧 UI 没消费（plain_prose/force_full/reasoning/key 变化/emit
+            # 返回 False），下一帧 cut 已前移 ≥64 → 进 emit → 失败帧双渲染。
+            base = self._v2_live_formalized_len
+            cut = int(state.slice_to)
+            if cut <= base:
+                return base
+            if base > 0 and text[base - 1] != "\n":
+                return base
+            if cut - base < self._LIVE_SLICE_MIN_CHARS:
+                return base
+            self._perf_bump("perf.live_slice_gate", 1)
+            self._perf_bump("perf.slice_lead", cut - base)
+            return cut
         base = self._v2_live_formalized_len
         if base >= len(text):
             return base
@@ -9834,6 +10493,7 @@ class CodeWebViewer(ServoView):
         )
         content_ops, tool_ops = diff_message(self._v2_last, mr)
         if not content_ops.is_empty or not tool_ops.is_empty:
+            self._perf_bump("perf.emit_false", 1)
             return False
         base = self._v2_live_formalized_len
         seg_md = live_text[base:slice_to]
@@ -9846,7 +10506,8 @@ class CodeWebViewer(ServoView):
                 logger.exception("[render-v2] 前缀切片渲染失败，本批保持纯文本")
                 return False
         self._v2_live_key = live_key_now
-        self._v2_live_sent = live_text
+        visible_live_text = _tail_before_unclosed_block(live_text, self._stream_scan_applicable(live_text))
+        self._v2_live_sent = visible_live_text
         self._v2_live_formalized_len = slice_to
         self._last_rendered_markdown = self._markdown_text
         self._height_report_pending = True
@@ -9855,6 +10516,7 @@ class CodeWebViewer(ServoView):
             return True
         tail = live_text[slice_to:]
         tail_html = self._v2_live_tail_html(tail, reasoning=live_reasoning)
+        tail_payload = tail if live_reasoning else tail_html
         if not self.__dict__.get("_has_charts", False):
             self._mark_has_charts(seg_html)
             if tail_html:
@@ -9864,11 +10526,13 @@ class CodeWebViewer(ServoView):
         # 尾部格式化会白白多等一个时间窗口。
         self._v2_live_tail_done_len = len(tail)
         self._v2_live_tail_done_ts = time.monotonic()
+        self._v2_live_fence_pos = -1 if live_reasoning else _first_unclosed_chart_fence_pos(tail)
         # 容器必须按归属选：思考块（简洁模式 home=tool-content）切到正文容器会
         # 让限高/样式选择器全部命不中（2026-11-02 思考预览无限高根因之一）。
         _container = "tool-content" if (live_reasoning and ctx.compact and not ctx.inline_groups) else "content-placeholder"
+        _t_payload = time.perf_counter()
         try:
-            page.runJavaScript(
+            _js = (
                 "if(typeof window._v2LiveSplit==='function')window._v2LiveSplit("
                 + json.dumps(_container).decode("utf-8")
                 + ","
@@ -9876,15 +10540,20 @@ class CodeWebViewer(ServoView):
                 + ","
                 + json.dumps(seg_html).decode("utf-8")
                 + ","
-                + json.dumps(tail_html or tail).decode("utf-8")
+                + json.dumps(tail_payload).decode("utf-8")
                 + ","
                 + ("true" if tail_html else "false")
                 + ","
                 + ("true" if live_reasoning else "false")
                 + ");"
             )
+            self._perf_bump("perf.payload_bytes", len(_js))
+            page.runJavaScript(_js)
+            self._perf_bump("perf.payload_ms", (time.perf_counter() - _t_payload) * 1000.0)
         except RuntimeError:
+            self._perf_bump("perf.emit_ok", 1)
             return True
+        self._perf_bump("perf.emit_ok", 1)
         return True
 
     def _v2_reset_live(self) -> None:
@@ -9897,14 +10566,14 @@ class CodeWebViewer(ServoView):
         self._v2_live_key = ""
         self._v2_live_sent = ""
         self._v2_live_formalized_len = 0
-        self._v2_live_formalize_ts = 0.0
-        # 上次「整块 formalize」时的文本长度（与 formalized_len 语义不同：
-        # 后者是前缀切片的推进基准）
-        self._v2_live_whole_done_len = 0
         self._v2_live_tail_done_len = 0
         self._v2_live_tail_done_ts = 0.0
+        self._v2_live_fence_pos = -1
         self._v2_live_tail_html_pending = None
         self._v2_live_finalize_requested = False
+        # 块级增量扫描态随 live 节点一起失效（key 变化后旧态不再对应任何块）
+        self.__dict__["_block_scan"] = None
+        self.__dict__["_block_scan_src"] = None
 
     def mark_live_tail_finalized(self) -> None:
         """宣告活动正文块已定型（工具调用开始），立即按完成态正式渲染一次。
@@ -9926,7 +10595,10 @@ class CodeWebViewer(ServoView):
     _NEXT_LINE_MARKUP = re.compile(r"\n" + _LINE_MARKUP)
 
     @classmethod
-    def _has_prose_markup(cls, text: str) -> bool:
+    def _has_prose_markup(cls, text: str, state=None) -> bool:
+        if state is not None:
+            # 增量态按同样的字符集/行首正则扫描，且一旦 True 持续（marker 只增）。
+            return bool(state.prose)
         return (
             any(marker in text for marker in "`~*#<>[]_|$\\&")
             or cls._FIRST_LINE_MARKUP.match(text) is not None
@@ -9956,7 +10628,9 @@ class CodeWebViewer(ServoView):
         if btype == "reasoning":
             return active if str(blk.get("content") or "").strip() else None
         _text = str(blk.get("text") or "")
-        structured = self._has_structured_content(_text)
+        # 图表由尾部渲染器装配，图后的短正文也沿用同一条逐帧队列。
+        chart_fence = any(mark in _text for mark in ("```echarts", "```mermaid", "~~~echarts", "~~~mermaid"))
+        structured = self._has_structured_content(_text) and not chart_fence
         if structured and blk.get("_output_phase") and self.__dict__.get("_output_mode", ORIGINAL).layout_for(True).plan:
             return None
         # 人格卡与思考等协议块须经过渲染器，长文本也不能降级成普通正文。
@@ -9984,7 +10658,8 @@ class CodeWebViewer(ServoView):
         内嵌时它随活动块整体替换/正式化一起消失重建，独立块 key 恒定、位置稳定。
         """
         cls = "v2-live-text think-compact" if reasoning else "v2-live-text"
-        return f'<div class="{cls}">{escape(text)}</div>'
+        visible_text = text if reasoning else _tail_before_unclosed_block(text)
+        return f'<div class="{cls}">{escape(visible_text)}</div>'
 
     def _v2_live_tail_html(self, text: str, reasoning: bool) -> str:
         """未闭合尾部的行内渲染 HTML（``.v2-live-text`` 的内容部分）。
@@ -10007,7 +10682,7 @@ class CodeWebViewer(ServoView):
             logger.exception("[render-v2] 尾部行内渲染失败，退回纯文本")
             return ""
 
-    def _v2_live_tail_refresh(self, text: str) -> Optional[str]:
+    def _v2_live_tail_refresh(self, text: str, *, layout_changed: bool = False) -> Optional[str]:
         """按降载门限决定本批是否重渲尾部行内 HTML。
 
         门限与 v1 ``_render_tail_inline`` 同口径（``_TAIL_INLINE_MIN_DELTA`` /
@@ -10019,11 +10694,31 @@ class CodeWebViewer(ServoView):
             需要重渲时返回新的行内 HTML；否则 None（本批保持既有 DOM）。
         """
         now = time.monotonic()
+        fence_pos = _first_unclosed_chart_fence_pos(text)
+        prior_pos = self.__dict__.get("_v2_live_fence_pos", -1)
+        if fence_pos >= 0:
+            timer = self.__dict__.get("_v2_tail_settle_timer")
+            if timer is not None:
+                timer.stop()
+            self._v2_tail_settle_key = None
+            if fence_pos == prior_pos:
+                return None
+            html = self._v2_live_tail_html(text, reasoning=False)
+            if html:
+                self._v2_live_fence_pos = fence_pos
+                self._v2_live_tail_done_len = len(text)
+                self._v2_live_tail_done_ts = now
+                return html
+            return None
+        self._v2_live_fence_pos = -1
         # 用 __dict__.get 而非 getattr(..., 默认)：PyQt5 未初始化 wrapper（测试
         # 桩用 __new__ 构造）上 getattr 缺属性会抛 RuntimeError 而不是走默认值。
         grown = len(text) - self.__dict__.get("_v2_live_tail_done_len", 0)
         since = now - self.__dict__.get("_v2_live_tail_done_ts", 0.0)
-        if grown < self._TAIL_INLINE_MIN_DELTA and since < self._TAIL_INLINE_MIN_INTERVAL_S:
+        if (
+            not layout_changed and prior_pos < 0
+            and grown < self._TAIL_INLINE_MIN_DELTA and since < self._TAIL_INLINE_MIN_INTERVAL_S
+        ):
             # 段尾暂停（无后续 chunk）时降载门限会让含 markdown 标记的尾部源码
             # 永久滞留，直到 finish 才格式化（用户可见「部分正文没渲染」）。
             # 安排一次性兜底：降载窗口到期后补渲一次，等价于 v1 的安全定时器。
@@ -10062,6 +10757,8 @@ class CodeWebViewer(ServoView):
     def _on_v2_tail_settle(self):
         """段尾兜底回调：绕过降载门限，把当前尾部 markdown 强制渲染一次。"""
         key = self.__dict__.pop('_v2_tail_settle_key', None)
+        if self.__dict__.get("_v2_live_fence_pos", -1) >= 0:
+            return
         if not key or key != self._v2_live_key or not self._streaming or not self._render_v2:
             return
         tail = self._v2_live_sent[self._v2_live_formalized_len:]
@@ -10096,48 +10793,6 @@ class CodeWebViewer(ServoView):
             isinstance(b, dict) and b.get("type") not in ("text", "reasoning") for b in blocks[active + 1 :]
         )
 
-    def _v2_live_should_formalize(self, text: str) -> bool:
-        """是否值得整块正式化（重渲全文 + 替换节点）。
-
-        ⚠️ 基准是「上次整块正式化时的文本长度」（``_v2_live_whole_done_len``），
-        不是 ``_v2_live_formalized_len`` —— 后者是**前缀切片**的推进基准，两者
-        语义不同。混用会让 formalize 要么永不触发、要么每批都触发。
-
-        ⚠️ 未闭合 fence / 协议块必须否决：整块重渲会把半截代码块渲染成
-        ``<pre>``、把未闭合 think 内容泄漏成正文。这类情形交给前缀切片推进。
-        """
-        if time.monotonic() - self._v2_live_formalize_ts < self._LIVE_FORMALIZE_MIN_INTERVAL_S:
-            return False
-        if len(text) - self.__dict__.get("_v2_live_whole_done_len", 0) < self._LIVE_FORMALIZE_MIN_DELTA:
-            return False
-        if text.count("```") % 2:
-            return False
-        if _has_unclosed_think_or_tool(text):
-            return False
-        return True
-
-    def _v2_live_stabilize(self, mr: MessageRender, lk: str, formal_key: str) -> MessageRender:
-        """正式化落库版本：活动块换回恒定 live key（html 保留正式产物）。
-
-        否则下一批 live 渲染 key 又变化 → diff 判定块被替换 → 每批重新整块
-        重传纯文本，O(n²) 又回来了。
-        """
-        # 活动块是该容器的最后一个内容块；字符统计是独立末块（CHAR_COUNT_KEY），
-        # 先剥离再改名，最后原样拼回。历史上可能有文本完全相同的块，不能从头改名。
-        def stable(items):
-            if not items:
-                return items
-            tail = ()
-            if items[-1].key == CHAR_COUNT_KEY:
-                tail = (items[-1],)
-                items = items[:-1]
-            if not items or items[-1].key.partition("@")[0] != formal_key:
-                return (*items, *tail)
-            it = items[-1]
-            return (*items[:-1], BlockRender(kind=it.kind, key=lk, html=it.html, home=it.home), *tail)
-
-        return MessageRender(content=stable(mr.content), tool=stable(mr.tool))
-
     def _perform_update_v2(self) -> bool:
         """block 级渲染：``render_message`` → ``diff_message`` → ``patchBlocks``。
 
@@ -10145,7 +10800,7 @@ class CodeWebViewer(ServoView):
         p99 9.5ms，线程池往返（seq 校验 + 信号投递）反而是主要开销。
 
         活动 text 块流式期间走纯文本尾态（见 ``_v2_live_active``）：每批只
-        append 新增文本，安全边界处整块正式化一次。原先每批对活动块跑全量
+        append 新增文本，只在空行边界结算已闭合前缀。原先每批对活动块跑全量
         markdown 并整块重传，30KB 回答实测累计 7.9~14.6MB / 4.5~5.1s（O(n²)）。
 
         Returns:
@@ -10214,7 +10869,10 @@ class CodeWebViewer(ServoView):
         # v2 终渲染增量（finish_streaming 置位）：结束态变化均由块级 diff 表达，
         # 不清容器 → 免掉 Chromium 整卡重排（实测 450~490ms）。
         # 单次消费；_v2_last 为空（首帧 / ctx 清缓存）时仍走全量。
+        finishing_key = ""
         if self.__dict__.get("_v2_finalize_incremental", False):
+            if blocks[-1].get("type") == "text" and self._v2_live_key == live_key(len(blocks) - 1):
+                finishing_key = self._v2_live_key
             self._v2_finalize_incremental = False
             if self._v2_last is not None:
                 force_full = False
@@ -10230,7 +10888,7 @@ class CodeWebViewer(ServoView):
             active = -1
         if active is not None and active >= 0 and blocks[active].get("type") == "text":
             source = blocks[active].get("text") or ""
-            visible = _svg_stream_prefix(source)
+            visible = _svg_stream_prefix(source, self._stream_scan_applicable(source))
             if visible is not source:
                 blocks = list(blocks)
                 blocks[active] = {**blocks[active], "text": visible}
@@ -10254,73 +10912,37 @@ class CodeWebViewer(ServoView):
                 self._v2_reset_live()
 
         # [B6] 前缀切片：已闭合的部分立刻按 markdown 落地，未闭合尾部保持纯文本。
-        # **优先于整块 formalize**：切片只插入新的 .v2-live-part（增量），而整块
-        # formalize 是 O(n) 重渲 + 整块替换。能切片就没必要整块重渲。
-        # 本批切片成功后直接返回 —— 两种路径互斥，同批都跑会把刚插进去的
-        # part 又整块替换掉（用户可见闪烁 + O(n) 白跑）。
         # ⚠️ reasoning 不得切片：切片产物 .v2-live-part 是不限高的正式块，
         # 思考内容会被逐段永久铺开（预览限高窗口形同虚设）；思考也不该跑
         # markdown（与 _v2_live_tail_html 的 reasoning 保守口径一致）。
         # 长思考只在结束或切块时定型，活动期间始终保留 96px 流式窗口。
         plain_prose = (live_index is not None and not live_reasoning
-                       and (ctx.compact or "\n\n" not in live_text) and not self._has_prose_markup(live_text))
+                       and (ctx.compact or "\n\n" not in live_text) and not self._has_prose_markup(live_text, self._stream_scan_applicable(live_text)))
         if (
             not plain_prose and live_index is not None
-            and not (ctx.inline_groups and blocks[live_index].get("_output_phase"))
             and not force_full
             and self._v2_live_key == live_key_now
             and not live_reasoning
         ):
-            slice_to = self._v2_live_slice(live_text)
+            slice_to = self._v2_live_slice(live_text, self._stream_scan_applicable(live_text))
             if slice_to > self._v2_live_formalized_len:
                 if self._emit_v2_live_slice(
                     blocks, ctx, live_index, live_key_now, live_text, slice_to, live_reasoning
                 ):
                     return True
 
-        formalize = (
-            not plain_prose and not live_reasoning and live_index is not None
-            and not force_full
-            and self._v2_live_key == live_key_now
-            and ("\n\n" in live_text or self._has_structured_content(live_text))
-            and self._v2_live_should_formalize(live_text)
-        )
-
-        if formalize:
-            # 正式化：整块走正常 markdown（活动块 key 变化 → diff 自然生成替换 op）。
-            # active_index=-1：活动块按「已完成」渲染（与 _v2_live_stabilize 的
-            # formal_key 口径一致；未定型语义只影响流式守卫，正式化就是要定型产物）。
-            mr = render_message(
-                blocks, ctx, active_index=-1, char_count=True, cache=self._block_cache, previous=self._v2_last
-            )
-            content_ops, tool_ops = diff_message(self._v2_last, mr)
-            from app.widgets.render.block_render import block_key
-
-            _, formal_key = block_key(blocks[live_index], ctx, True)
-            self._v2_last = self._v2_live_stabilize(mr, live_key_now, formal_key)
-            # 必须先用正式 key 算 diff（强制替换旧 HTML），再用与落库基线
-            # 一致的 key 发补丁；否则后续 rAF 追加找不到 DOM 节点。
-            from app.widgets.render.blocks import PatchOps
-
-            if content_ops.items:
-                base = content_ops.base
-                content_ops = PatchOps(base, content_ops.delete, self._v2_last.content[base:base + len(content_ops.items)])
-            if tool_ops.items:
-                base = tool_ops.base
-                tool_ops = PatchOps(base, tool_ops.delete, self._v2_last.tool[base:base + len(tool_ops.items)])
-            self._v2_live_key = live_key_now
-            self._v2_live_sent = live_text
-            self._v2_live_formalized_len = len(live_text)
-            self._v2_live_whole_done_len = len(live_text)
-            self._v2_live_formalize_ts = time.monotonic()
-        elif live_index is not None:
+        if live_index is not None:
             # 纯文本尾态：活动块不跑 markdown，其余块照常（缓存命中）
             # 新消息或分组末尾首次追加正文才拆首批；已有节点重建时恢复全文。
+            # 未闭合的 widget / 图表 fence 内是实现源码。只把 fence 起点之前的
+            # 前缀交给 live DOM，闭合后再由切片或尾部 Markdown 一次性渲染成组件。
+            visible_live_text = live_text if live_reasoning else _tail_before_unclosed_block(live_text, self._stream_scan_applicable(live_text))
             new_prose = (first_render and len(blocks) == 1) or (
                 not force_full and self._v2_last is not None and live_index >= self._v2_last.total_blocks
             )
             first_burst = new_prose and not live_reasoning and len(live_text) > 8
-            initial_text = live_text[:8] if first_burst else live_text
+            visible_initial_text = visible_live_text[:8] if first_burst else visible_live_text
+            _t_blocks = time.perf_counter()
             mr = render_message(
                 blocks,
                 ctx,
@@ -10328,28 +10950,25 @@ class CodeWebViewer(ServoView):
                 char_count=True,
                 cache=self._block_cache,
                 live_index=live_index,
-                live_html=self._v2_live_html(initial_text, reasoning=live_reasoning),
+                live_html=self._v2_live_html(visible_initial_text, reasoning=live_reasoning),
                 previous=None if force_full else self._v2_last,
             )
+            _t_diff = time.perf_counter()
             content_ops, tool_ops = diff_message(None if force_full else self._v2_last, mr)
+            self._perf_bump("perf.render_diff_ms", (time.perf_counter() - _t_diff) * 1000.0)
+            self._perf_bump("perf.blocks_n", 1)
+            self._perf_bump("perf.blocks_ms", (time.perf_counter() - _t_blocks) * 1000.0)
             self._v2_last = mr
             if first_burst:
                 self._v2_first_reveal_until = time.monotonic() + 0.6
-                live_delta = live_text[len(initial_text):]
-                self._v2_live_whole_done_len = len(live_text)
+                live_delta = visible_live_text[len(visible_initial_text):]
             elif self._v2_live_key == live_key_now:
                 # 同块续写：只下发新增文本（首帧 / force_full 时 html 已含全量）
-                if live_text.startswith(self._v2_live_sent):
-                    live_delta = live_text[len(self._v2_live_sent) :]
-            else:
-                # 首帧 / 重置：节点里已灌入全量纯文本，整块 formalize 的增量基准
-                # 从当前长度起算（否则下一批立刻被判「新增 ≥256」→ 白跑一次 O(n)
-                # 整块重渲）。注意 _v2_live_formalized_len（切片基准）**不设**：
-                # 首帧内容是纯文本，还没有任何前缀走过 markdown。
-                self._v2_live_whole_done_len = len(live_text)
+                if visible_live_text.startswith(self._v2_live_sent):
+                    live_delta = visible_live_text[len(self._v2_live_sent) :]
             reveal_tail = new_prose or (not force_full and self._v2_live_key == live_key_now)
             self._v2_live_key = live_key_now
-            self._v2_live_sent = live_text
+            self._v2_live_sent = visible_live_text
             # [B6] 尾部行内格式化：_extract_closed_segments 对无空行的中文长段落
             # 切不出任何闭合段（stable=0），光靠前缀切片救不了 —— 这类文本占大
             # 模型输出的大头，必须在尾态通道里直接升级成行内 HTML。
@@ -10364,18 +10983,30 @@ class CodeWebViewer(ServoView):
             if not live_reasoning and not plain_prose:
                 _tail_from = self._v2_live_formalized_len
                 _tail_text = live_text[_tail_from:] if _tail_from > 0 else live_text
-                _tail_html = self._v2_live_tail_refresh(_tail_text)
+                # 切片后首次出现的段落立即建好排版。换行或短尾部的行内标记闭合时同步格式。
+                before_delta = len(_tail_text) - len(live_delta)
+                layout_changed = bool(live_delta) and (
+                    before_delta <= 0
+                    or "\n" in _tail_text[max(0, before_delta - 1):]
+                    or (len(_tail_text) < self._TAIL_INLINE_MIN_DELTA and self._has_prose_markup(live_delta))
+                )
+                _tail_html = self._v2_live_tail_refresh(_tail_text, layout_changed=layout_changed)
                 if _tail_html is not None:
                     # 尾部整体替换成行内 HTML，因此本批的纯文本增量不再追加
                     # （否则会先追加纯文本再被 innerHTML 覆盖，白跑一次 IPC）。
                     live_delta = ""
                     self._v2_live_tail_html_pending = _tail_html
         else:
+            _t_blocks = time.perf_counter()
             mr = render_message(
                 blocks, ctx, active_index=active, char_count=self._streaming, cache=self._block_cache,
                 previous=self._v2_last if self._streaming and not force_full else None,
             )
+            _t_diff = time.perf_counter()
             content_ops, tool_ops = diff_message(None if force_full else self._v2_last, mr)
+            self._perf_bump("perf.render_diff_ms", (time.perf_counter() - _t_diff) * 1000.0)
+            self._perf_bump("perf.blocks_n", 1)
+            self._perf_bump("perf.blocks_ms", (time.perf_counter() - _t_blocks) * 1000.0)
             self._v2_last = mr
             if not self._streaming:
                 self._v2_reset_live()
@@ -10435,13 +11066,23 @@ class CodeWebViewer(ServoView):
                 len(it.html or "") for it in (*content_ops.items, *tool_ops.items)
             )
         # 帧级揭示缓冲结算：必须早于本批任何 DOM 操作。
-        # - force_full / 正式化：本批 html 已含全量文本，且会替换/清空 live 节点
+        # - force_full：本批 html 已含全量文本，且会替换/清空 live 节点
         #   → 丢弃缓冲（补回去就是重复文本）。
-        # - 局部 patch：live 节点 key 恒定不换，未上屏的增量必须先落地 ——
-        #   Python 侧已把它计入 _v2_live_sent，不会再下发，丢掉就真丢了。
-        if force_full or formalize:
+        # - 工具等旁支 patch 保留正文队列；切换活动块时才结算上一块。
+        if finishing_key and mr.content and mr.content[-1].kind == KIND_TEXT:
+            # 最后一批可能和完成信号同时抵达。用当前可见字数接续到完成态的节点。
+            js.append(
+                "var _finishedLive=window._v2LiveNode('content-placeholder',"
+                + json.dumps(finishing_key).decode("utf-8")
+                + ");var _shownAtFinish=_finishedLive?.textContent.length;"
+            )
+        else:
+            finishing_key = ""
+        if force_full or finishing_key:
             js.append("if(typeof window._v2LiveDrop==='function')window._v2LiveDrop();")
-        elif _has_patch_ops:
+        elif _has_patch_ops and (
+            not live_key_now or any(item.key == live_key_now for item in (*content_ops.items, *tool_ops.items))
+        ):
             js.append("if(typeof window._v2LiveFlush==='function')window._v2LiveFlush();")
         if force_full:
             # 整页清空前快照滚动位置（body / 正文容器 / 工具区）：清空瞬间
@@ -10471,6 +11112,7 @@ class CodeWebViewer(ServoView):
                 "document.querySelectorAll('.echarts-container').forEach(function(el){"
                 "window._disposeChartNode(el);el._chartStashed=false;});}"
                 "}catch(e){}"
+                "if(typeof window._v2PrepareWidgetCarry==='function')window._v2PrepareWidgetCarry();"
                 # force_full 会整页清空两个容器：清空后 patchBlocks 重建的新节点
                 # 带默认折叠态与空 lazy body → 展开的思考/工具卡又抹平，且 body
                 # 要走一次 Python 往返重灌（可见的塌陷-回弹）。清空前按稳定身份
@@ -10515,8 +11157,7 @@ class CodeWebViewer(ServoView):
         _pending_tail = self.__dict__.get("_v2_live_tail_html_pending")
         if _pending_tail is not None:
             self._v2_live_tail_html_pending = None
-            # 尾部整体替换为行内渲染 HTML。必须先 flush 揭示缓冲：缓冲内容是
-            # 「已计入 live_text 但尚未上屏」的纯文本，innerHTML 覆盖会把它抹掉。
+            # Servo 把已经显示的进度映射到新尾段，其余文字继续按帧追加。
             js.append(
                 "if(typeof window._v2LiveTailHtml==='function')window._v2LiveTailHtml('content-placeholder',"
                 + json.dumps(live_key_now).decode("utf-8")
@@ -10525,6 +11166,7 @@ class CodeWebViewer(ServoView):
                 + (",true);" if reveal_tail else ",false);")
             )
         if force_full:
+            js.append("if(typeof window._v2FinishWidgetCarry==='function')window._v2FinishWidgetCarry();")
             # 清空后：先回填折叠态/body（插入时即终态），再还原滚动位置。
             # 两者都必须在 _v2AfterPatch 之前（它里面的搬移还会再动一次高度）。
             js.append(
@@ -10547,11 +11189,23 @@ class CodeWebViewer(ServoView):
         # 纯文字追加由逐帧揭示负责滚动和高度上报，结构补丁及富文本替换才需要整卡收尾。
         if _has_patch_ops or force_full or groups_js is not None or _pending_tail is not None:
             js.append(f"if(typeof window._v2AfterPatch==='function')window._v2AfterPatch({str(self._streaming).lower()},{str(ctx.inline_groups).lower()});")
+        if finishing_key:
+            final_key = json.dumps(mr.content[-1].key).decode("utf-8")
+            js.append(
+                f"var _finished=window._v2LiveNode('content-placeholder',{final_key});"
+                "if (_finished && _shownAtFinish !== undefined && _finished.textContent.length > _shownAtFinish) {"
+                f"beginTailReveal('content-placeholder',{final_key},_finished);"
+                f"revealProse(_finished,_shownAtFinish,'content-placeholder',{final_key});"
+                "}"
+            )
         script = "".join(js)
+        self._perf_bump("perf.payload_bytes", len(script))
+        _t_payload = time.perf_counter()
         page.runJavaScript(self._history_content_script(script) if not self._streaming else script)
+        self._perf_bump("perf.payload_ms", (time.perf_counter() - _t_payload) * 1000.0)
         return True
 
-    def _render_tail_inline(self):
+    def _render_tail_inline(self, state=None):
         """把流式未闭合尾部整体行内渲染为 HTML，替换 DOM 增量纯文本节点。
 
         解决：无空行分隔的长段落（大模型常见输出，尤其中文）在流式期间没有
@@ -10565,9 +11219,17 @@ class CodeWebViewer(ServoView):
         data-rendered 标记的节点，后续差量段（updateContentAppend）与全量
         （updateContent）会整体移除替换，无重复。
 
+        `state` 为 `StreamScan` 时：尾块只取到 `tail_cut`（第一个未闭合块起点），
+        两次全量扫描换成缓存值，未闭合块本身仍静默累积。
+
         带哈希缓存：尾部文本未变化（安全定时器重复触发）时跳过重复渲染。
         """
         _tail = self._markdown_text[self._stable_md_len :]
+        if state is not None:
+            _cut = int(state.tail_cut)
+            if _cut <= self._stable_md_len:
+                return
+            _tail = self._markdown_text[self._stable_md_len : _cut]
         if not _tail or not _tail.strip():
             return
         # [P2-8 F1] 增量阈值 + 时间旁路：软边界高频触发下降载为线性。
@@ -10577,17 +11239,21 @@ class CodeWebViewer(ServoView):
         _grown = len(_tail) - getattr(self, "_tail_last_rendered_len", 0)
         if _grown < self._TAIL_INLINE_MIN_DELTA and _since < self._TAIL_INLINE_MIN_INTERVAL_S:
             return
-        # 🐛 未闭合 think/tool：静默累积，不在此渲染（过滤标签会把思考内容
-        # 当正文泄漏显示），等闭合后由差量段/全量渲染处理。
-        if _has_unclosed_think_or_tool(_tail):
-            return
-        # 渲染型 fence 未闭合：静默累积（半截图表代码不能行内渲染成普通代码块，
-        # 闭合后由全量渲染分发 chart-streaming 骨架/真图）
-        if _has_unclosed_chart_fence(_tail):
-            return
+        if state is None:
+            # 未闭合 think/tool：静默累积，不在此渲染（过滤标签会把思考内容
+            # 当正文泄漏显示），等闭合后由差量段/全量渲染处理。
+            if _has_unclosed_think_or_tool(_tail):
+                return
+            # 渲染型 fence 未闭合：静默累积（半截图表代码不能行内渲染成普通代码块，
+            # 闭合后由全量渲染分发 chart-streaming 骨架/真图）
+            if _has_unclosed_chart_fence(_tail):
+                return
         # perf: 每帧 hash(_tail) 全文 O(n) → 滚动 sha256 只 update 新增段
         _h = self._tail_sha_hex()
-        if _h == self._tail_html_hash:
+        # 指纹 =（stable 基线, 尾块前缀长度）：tail 是稳定区之后的前缀切片，
+        # 两者都不变即内容未变。未闭合块增长时前缀不变 → 不再重复渲染同一段。
+        _sig = (self._stable_md_len, len(_tail))
+        if _sig == self.__dict__.get("_tail_html_sig"):
             # hash 命中：内容未变，刷新降载状态基准（与渲染完成处同口径）
             self._tail_last_rendered_len = len(_tail)
             self._tail_last_rendered_ts = _now
@@ -10608,6 +11274,9 @@ class CodeWebViewer(ServoView):
             return
         # 无论结果是否为空都记录哈希（think/tool 尾部返回空串时避免重复计算）
         self._tail_html_hash = _h
+        self._tail_html_sig = _sig
+        # 降载基准必须随成功渲染推进：漏更新会让 _grown 恒等于全 tail 长度，
+        # `_TAIL_INLINE_MIN_DELTA` 永久失效 → 每帧重渲整段 tail（O(n²)）。
         self._tail_last_rendered_len = len(_tail)
         self._tail_last_rendered_ts = _now
         if not html:
@@ -11025,7 +11694,7 @@ class CodeWebViewer(ServoView):
             # （快照可能切在块中间，extra 检不出 open 标签 → 检测用全量 latest）：
             # 回补后会在下一次全量渲染被卡片/图表替换 → "文字闪现后消失"
             if (
-                _svg_stream_prefix(latest) is not latest
+                _svg_stream_prefix(latest, self._stream_scan_applicable(latest)) is not latest
                 or "<svg" in extra.lower()
                 or _has_unclosed_registered_tag(latest)
                 or _has_unclosed_think(latest)
@@ -11313,6 +11982,13 @@ class CodeWebViewer(ServoView):
                 仍全部同步执行。
         """
         self._streaming = False
+        # [T-014] 埋点落日志：源码运行（_diag_trace_enabled）时输出本卡扫描放大比，
+        # 供 text5mb 档从 bench 日志直接读取，不依赖外部探针。
+        if _diag_trace_enabled():
+            try:
+                logger.debug(f"[stream-scan] perf={self.perf_stats()}")
+            except Exception:  # noqa: BLE001
+                pass
         # 🆕 差量收尾判定必须在 [B1] 清空**前**取样：_should_incremental_finalize
         # 以 _stable_md_len > 0 为第二守卫，B1 先清零会让判定恒 False（env=1 下
         # 差量收尾静默失效）。走差量时 [B1] 不清 _stable_md_len/_stable_html，
@@ -11420,14 +12096,31 @@ class CodeWebViewer(ServoView):
             self._schedule_render(immediate=True)
         else:
             self._schedule_render(immediate=False)
+        self._arm_finish_measure()
         # 简洁模式：流式结束后自动折叠工具与思考区（收起为"工具与思考 · 分项计数"
         # 标题栏）。坞态归位 + 折叠由 MessageCard.finish_streaming 统一触发
         # （需 Python 端 _streaming/_has_active_tools 判据，viewer 侧无此状态，
         # 故不在此处调用）；非简洁模式保持流式结束后的展开态不变。
 
+    def _arm_finish_measure(self) -> None:
+        """终渲染派发后延迟补一次高度自检。
+
+        结束态高度终值依赖 JS 单报一次（折叠过渡感知上报）。Servo 不保证再
+        触发 ResizeObserver，单报丢失就没有第二次机会 → 卡片停在旧高度，
+        下方整片空白。值已一致时只多一条 IPC；不一致时把卡片拉回真实高度。
+        """
+        timer = self.__dict__.get("_finish_measure_timer")
+        if timer is None:
+            timer = self._finish_measure_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(self._FINISH_MEASURE_MS)
+            timer.timeout.connect(self.remeasure_pinned_layout)
+        timer.start()
+
     def _on_finish_defer_timeout(self):
         """折叠过渡结束后的终渲染派发（见 finish_streaming 串行化注释）。"""
         self._schedule_render(immediate=self._finish_defer_immediate)
+        self._arm_finish_measure()
 
     def _will_collapse_tool_section(self) -> bool:
         """本次结束是否会触发工具区折叠过渡。
@@ -11870,30 +12563,25 @@ class CodeWebViewer(ServoView):
         🐛 修复：使用 get_plain_text()/get_html() 替代直接读 _markdown_text，
         因为 _cleanup_render_cache 会将 _markdown_text 清空。
         get_plain_text() 会通过 _lazy_markdown_cb 或父 MessageCard 自动兜底。
+
+        用系统原生保存框：外观交给 Windows，不会继承父链样式表（此前的非原生
+        QFileDialog 会被聊天容器的裸 `background: transparent` 刷成黑底黑字）。
+        代价：原生框的阻塞模态循环期间 Qt 定时器不投递，卡片渲染看门狗和高度
+        同步会暂停到关框为止；导出本身的抓帧/写盘发生在关框之后，不受影响。
         """
         from PyQt5.QtWidgets import QFileDialog
 
-        if self.__dict__.get("_image_export") or self.__dict__.get("_export_dialog"):
+        if self.__dict__.get("_image_export"):
             return
-        dialog = QFileDialog(self, "导出消息")
-        # Windows 原生保存对话框使用阻塞的模态循环，期间 Qt 定时器不再投递。
-        dialog.setOption(QFileDialog.DontUseNativeDialog)
-        dialog.setAcceptMode(QFileDialog.AcceptSave)
-        suffixes = {"PNG 图片 (*.png)": "png", "Markdown (*.md)": "md", "HTML (*.html)": "html"}
-        dialog.setNameFilters(list(suffixes))
-        dialog.setDefaultSuffix("png")
-        dialog.filterSelected.connect(lambda selected: dialog.setDefaultSuffix(suffixes[selected]))
-        dialog.selectFile(self._get_default_filename())
-
-        def finish_dialog(result):
-            self._export_dialog = None
-            if result == QFileDialog.Accepted:
-                self._save_export(dialog.selectedFiles()[0], dialog.selectedNameFilter())
-            dialog.deleteLater()
-
-        self._export_dialog = dialog
-        dialog.finished.connect(finish_dialog)
-        dialog.open()
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "导出消息",
+            self._get_default_filename(),
+            "PNG 图片 (*.png);;Markdown (*.md);;HTML (*.html)",
+        )
+        if not file_path:
+            return
+        self._save_export(file_path, selected_filter)
 
     def _save_export(self, file_path: str, selected_filter: str) -> None:
         try:
@@ -12501,8 +13189,6 @@ class CodeWebViewer(ServoView):
             _show_export_info_bar(self, True, "文件已导出", file_path)
 
     def _cancel_pending_export(self) -> None:
-        if dialog := self.__dict__.get("_export_dialog"):
-            dialog.reject()
         if job := self.__dict__.get("_image_export"):
             job.cancel_capture()
 
@@ -12650,14 +13336,7 @@ class CodeWebViewer(ServoView):
         AttributeError 被吞后滚轮静默失效。沿父链找持 _parent 的 MessageCard。
         """
         try:
-            node = self.parent()
-            card = None
-            while node is not None:
-                if hasattr(node, "_parent"):
-                    card = node
-                    break
-                node = node.parent()
-            scroll_area = card._parent.chat_scroll_area if card is not None else None
+            scroll_area = self._chat_scroll_area()
             if scroll_area is None:
                 return False
             dy = event.pixelDelta().y() or event.angleDelta().y()
@@ -12671,9 +13350,135 @@ class CodeWebViewer(ServoView):
             pass
         return False
 
+    def _chat_scroll_area(self) -> QAbstractScrollArea | None:
+        node = self.parent()
+        while node is not None:
+            if hasattr(node, "_parent"):
+                return getattr(node._parent, "chat_scroll_area", None)
+            node = node.parent()
+        return None
+
+    def _stop_selection_scroll(self) -> None:
+        area = self.__dict__.get("_selection_area")
+        if area is None:
+            return
+        self._selection_area = None
+        if self._remove_wheel_monitor is not None:
+            self._remove_wheel_monitor()
+            self._remove_wheel_monitor = None
+        window, self._selection_window = self._selection_window, None
+        if window is not None and not sip.isdeleted(window):
+            window.removeEventFilter(self)
+        if self._selection_timer is not None:
+            self._selection_timer.stop()
+        with contextlib.suppress(RuntimeError, TypeError):
+            area.verticalScrollBar().valueChanged.disconnect(self._extend_selection)
+
+    def eventFilter(self, obj, event):
+        # Qt 按指针下的子控件分发滚轮，左键抓取只保证拖动和松键能回到正文。
+        if obj is self._selection_window and event.type() == QEvent.Wheel and self._selection_area is not None:
+            if not event.modifiers() & Qt.ControlModifier and (event.pixelDelta().y() or event.angleDelta().y()):
+                self._manual_selection_wheel(event)
+                event.accept()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _manual_selection_wheel(self, event: QWheelEvent) -> None:
+        # 边缘自动滚动不能抵消手动反向滚动。下次真实移动到边缘时再启动。
+        if self._selection_timer is not None:
+            self._selection_timer.stop()
+        self._route_wheel_to_chat_area(event)
+
+    def _extend_selection(self) -> None:
+        # 外层滚动不会产生鼠标移动。按视口中的固定位置重算正文坐标，
+        # 复用切换绘制带时的事件合并和延迟投递，避免命中上一屏。
+        area = self._selection_area
+        if area is not None:
+            viewport = area.viewport()
+            y = max(0, min(self._selection_pos.y(), viewport.height() - 1))
+            point = self.mapFrom(viewport, QPoint(self._selection_pos.x(), y))
+            self._send_pointer("move", QPointF(point), clamp_drag=True)
+
+    def _selection_scroll_step(self, area: QAbstractScrollArea) -> int:
+        viewport = area.viewport()
+        height = viewport.height()
+        edge = min(36, height // 4)
+        y = self._selection_pos.y()
+        distance = min(y, height - 1 - y)
+        if distance >= edge:
+            return 0
+        # 越靠边越快。正文首尾露出即停，选区不跨卡。
+        speed = min(40, edge - distance)
+        top = self.mapTo(viewport, QPoint()).y()
+        if y < height // 2:
+            return max(-speed, min(0, top))
+        return min(speed, max(0, top + self.height() - height))
+
+    def _scroll_selection_edge(self) -> None:
+        area = self._selection_area
+        if area is None:
+            return
+        step = self._selection_scroll_step(area)
+        if step:
+            # 走聊天区的像素滚轮路径，让流式跟随识别这次主动滚动。
+            viewport = area.viewport()
+            pos = self._selection_pos
+            wheel = QWheelEvent(
+                QPointF(pos),
+                QPointF(viewport.mapToGlobal(pos)),
+                QPoint(0, -step),
+                QPoint(),
+                Qt.LeftButton,
+                Qt.NoModifier,
+                Qt.ScrollUpdate,
+                False,
+            )
+            if self._route_wheel_to_chat_area(wheel):
+                return
+        if self._selection_timer is not None:
+            self._selection_timer.stop()
+
     def mousePressEvent(self, event):
         self._wheel_inner_armed = True
+        if self._full_card_height and event.button() == Qt.LeftButton:
+            self._stop_selection_scroll()
+            area = self._chat_scroll_area()
+            if area is not None and area.viewport().isAncestorOf(self):
+                self._selection_area = area
+                self._selection_pos = self.mapTo(area.viewport(), event.pos())
+                area.verticalScrollBar().valueChanged.connect(self._extend_selection)
+                self._selection_window = area.window().windowHandle()
+                if self._selection_window is not None:
+                    self._selection_window.installEventFilter(self)
+                    if QApplication.platformName() == "cocoa":
+                        from app.widgets.mac_selection_wheel import monitor_selection_wheel
+
+                        self._remove_wheel_monitor = monitor_selection_wheel(self, self._selection_window)
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        area = self._selection_area
+        if area is None or not event.buttons() & Qt.LeftButton:
+            self._stop_selection_scroll()
+            super().mouseMoveEvent(event)
+            return
+        self._selection_pos = self.mapTo(area.viewport(), event.pos())
+        if self._selection_scroll_step(area):
+            if self._selection_timer is None:
+                self._selection_timer = QTimer(self)
+                self._selection_timer.setInterval(20)
+                self._selection_timer.timeout.connect(self._scroll_selection_edge)
+            if not self._selection_timer.isActive():
+                self._selection_timer.start()
+        elif self._selection_timer is not None:
+            self._selection_timer.stop()
+        self._extend_selection()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._stop_selection_scroll()
+        super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event):
         self._wheel_inner_armed = False
@@ -12684,7 +13489,10 @@ class CodeWebViewer(ServoView):
             event.accept()
             return
         if self._full_card_height and (event.pixelDelta().y() or event.angleDelta().y()):
-            if not self._route_wheel_to_chat_area(event):
+            if self._selection_area is not None:
+                self._manual_selection_wheel(event)
+                event.accept()
+            elif not self._route_wheel_to_chat_area(event):
                 event.ignore()
             return
         route = self._route_wheel_armed if self._wheel_inner_armed else self._route_wheel_to_chat_area
@@ -12700,6 +13508,7 @@ class CodeWebViewer(ServoView):
         清理 CodeWebViewer 持有的资源，防止内存泄漏。
         应该在删除 viewer 前调用，或者在 deleteLater 中自动调用。
         """
+        self._stop_selection_scroll()
         self._cancel_pending_export()
         self._page_skeleton = None
 
@@ -12712,20 +13521,25 @@ class CodeWebViewer(ServoView):
         self._render_pending = None
         self._render_inflight = False
 
-        # 停止所有定时器
+        # 不再接收绘制带回执或重测已解绑的页面。
         self._geom_cycle = None
-        timers_to_stop = [
-            self._render_timer,
-            self._resize_unlock_timer,
-            self._geom_poll_timer,
-        ]
-        freeze = self.__dict__.get("_page_freeze_timer")
-        if freeze is not None:
-            freeze.stop()
-        _tail_settle = self.__dict__.get("_v2_tail_settle_timer")
-        if _tail_settle is not None:
-            timers_to_stop.append(_tail_settle)
-        for timer in timers_to_stop:
+        self._band_pending = None
+        self._band_input.clear()
+        for name in (
+            "_render_timer",
+            "_resize_unlock_timer",
+            "_geom_poll_timer",
+            "_band_guard_timer",
+            "_finish_measure_timer",
+            "_thaw_measure_timer",
+            "_finish_defer_timer",
+            "_page_freeze_timer",
+            "_v2_tail_settle_timer",
+            "_doc_resize_quiet_timer",
+        ):
+            timer = self.__dict__.get(name)
+            if timer is None:
+                continue
             try:
                 timer.stop()
                 timer.deleteLater()
@@ -13410,7 +14224,7 @@ class PlainTextViewer(QWidget):
             if selected:
                 clipboard.setText(selected)
                 return
-        clipboard.setText(self._text)
+        clipboard.setText(getattr(self, "attachment_copy_text", self._text))
 
     def _convert_text_to_html(self, text: str) -> str:
         """将纯文本转换为独立 HTML 页面"""

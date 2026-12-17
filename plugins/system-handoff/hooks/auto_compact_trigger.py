@@ -96,7 +96,7 @@ def _mark_active(base: Path | None, key: str) -> None:
     except Exception:
         pass
 
-def hook(event: str, context: dict, threshold: float = 0.60) -> str:
+def hook(event: str, context: dict, threshold: float = 0.95) -> str:
     """超过阈值时登记补写提示；始终返回空串或提示文本（不向工具结果追加内容）"""
     context = context or {}
     # 子智能体不参与：交接是会话级动作，触发只会污染父会话的交接文档
@@ -109,6 +109,15 @@ def hook(event: str, context: dict, threshold: float = 0.60) -> str:
         return ""
     if total <= 0 or limit <= 0:
         return ""
+    # 设置页是阈值的单一配置入口。保留 hook query 值作为旧配置的最后兜底。
+    try:
+        from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+        configured = PluginConfigStore().get("system-handoff", "handoff_threshold_percent", None)
+        if configured not in (None, ""):
+            threshold = max(0.50, min(0.99, float(configured) / 100.0))
+    except Exception:
+        threshold = max(0.50, min(0.99, float(threshold)))
     ratio = total / limit
     if ratio < threshold:
         # 接近阈值时留一条痕迹，否则 hook 静默返回、无法判断它是否在工作
@@ -121,6 +130,8 @@ def hook(event: str, context: dict, threshold: float = 0.60) -> str:
                 pass
         return ""
 
+    # token_count 来自与圆环同源的只读投影。Codex 会先压缩，只有投影后仍越过
+    # 交接线才会到达此处，因此不会抢在会话内压缩前切换会话。
     key = _marker_key(context)
     base = _active_dir()
     if _is_active(base, key):

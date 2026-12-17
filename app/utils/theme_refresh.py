@@ -19,7 +19,7 @@ import time
 
 from PyQt5.QtGui import QPixmap
 
-from app.utils.design_tokens import readable_text_on
+from app.utils.design_tokens import readable_text_on, resolve_tool_title_colors
 
 logger = logging.getLogger(__name__)
 
@@ -290,6 +290,8 @@ def _build_css_var_js(theme: dict, is_light: bool) -> str:
                 pass
         return f"rgba(100, 198, 255, {alpha})"  # 解析失败兜底：原 midnight 色
 
+    _tt = resolve_tool_title_colors(theme, is_light)
+
     return (
         "(function(){"
         "var r=document.documentElement;"
@@ -321,5 +323,9 @@ def _build_css_var_js(theme: dict, is_light: bool) -> str:
         f"r.style.setProperty('--row-alt','{'rgba(15, 23, 42, 0.03)' if is_light else 'rgba(255, 255, 255, 0.02)'}');"
         f"r.style.setProperty('--row-hover','{'rgba(15, 23, 42, 0.05)' if is_light else 'rgba(255, 255, 255, 0.05)'}');"
         f"r.style.setProperty('--row-header','{'rgba(15, 23, 42, 0.06)' if is_light else 'rgba(255, 255, 255, 0.04)'}');"
+        # 工具标题三色：已渲染卡片的标题色用 var() 引用，主题切换只更新这三个变量。
+        f"r.style.setProperty('--dfx-tool-title','{_js_str(_tt['tool_title'])}');"
+        f"r.style.setProperty('--dfx-tool-title-mcp','{_js_str(_tt['tool_title_mcp'])}');"
+        f"r.style.setProperty('--dfx-tool-title-subagent','{_js_str(_tt['tool_title_subagent'])}');"
         "})();"
     )

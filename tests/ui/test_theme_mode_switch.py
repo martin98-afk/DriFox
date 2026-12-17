@@ -23,6 +23,9 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
     host = ui_app["chat_window"]
     tm = ui_app["tm"]
     qtbot.waitUntil(lambda: not host._initialization_in_progress, timeout=10000)
+    # 主题测试需要验证已装配的提及卡，先实际触发一次文件补全。
+    host.input_area.atTriggered.emit("")
+    host.input_area.atDismissed.emit()
     host._open_settings_popup()
     settings = host._settings_popup
     settings._set_active_page("common")
@@ -50,9 +53,7 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
             assert plugin._content._search.text() == "保留筛选"
             assert Colors.CONTENT_BG in plugin.styleSheet()
             assert plugin._content.palette().window().color() == card_container_surface_color(246)
-            assert Colors.DIVIDER_COLOR in settings.singleInstanceCard.styleSheet()
-            assert Colors.BORDER_ACCENT in settings.giteeCard._bind_btn.styleSheet()
-            assert Colors.TEXT_MUTED in settings.llmProviderCard._empty_label.styleSheet()
+            assert Colors.TEXT_PRIMARY in settings.personalInfoPage.styleSheet()
             assert Colors.TEXT_MUTED in tm.workbench_panel._empty_page._hint.styleSheet()
             assert Colors.TEXT_PRIMARY in host._file_mention_card._crumb_labels[-1].styleSheet()
 

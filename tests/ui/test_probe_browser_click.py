@@ -13,11 +13,11 @@ HTML = """<!doctype html><style>body{margin:0}#b{position:absolute;left:0;top:0;
 def _open_card(ui_app, qtbot):
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
-        plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "browser"
-        assert registry.load_plugin("browser", plugin_path)
+        plugin_path = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+        assert registry.load_plugin("system-browser", plugin_path)
     sidebar = ui_app["tm"].findChild(TabPanel)
     sidebar._on_ui_plugin_clicked("browser")
-    from ui_plugin_browser.browser_window import _get_current_card
+    from ui_plugin_system_browser.browser_window import _get_current_card
     card = _get_current_card()
     assert card is not None
     return card
@@ -67,9 +67,9 @@ def test_click_after_reload(ui_app, qtbot, tmp_path):
     card.handle_browser_command(page.as_uri())
     qtbot.wait(1500)
     registry = UIPluginRegistry.get_instance()
-    registry.reload_plugin("browser", Path(__file__).resolve().parents[2] / "plugins" / "browser")
+    registry.reload_plugin("system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser")
     qtbot.wait(2000)
-    from ui_plugin_browser.browser_window import _get_current_card
+    from ui_plugin_system_browser.browser_window import _get_current_card
     card2 = _get_current_card()
     print("card2 is card:", card2 is card)
     view2 = card2._current_view()

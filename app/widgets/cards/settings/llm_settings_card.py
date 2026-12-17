@@ -7,29 +7,37 @@
 import sys
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QObject, QPointF, QPropertyAnimation, QRectF, QPoint, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt5.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen
 from PyQt5.QtWidgets import (
-    QFontComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
+    QScrollArea,
     QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
-    ComboBoxSettingCard,
     ExpandSettingCard,
     SearchLineEdit,
     OptionsSettingCard,
-    PrimaryPushButton,
-    ScrollArea,
     SettingCard,
     SwitchSettingCard,
-    setCustomStyleSheet,
 )
 from app.utils.app_icon import AppIcon
 
@@ -38,12 +46,9 @@ from app.utils.design_tokens import (
     FONT_SIZE_OPTIONS,
     _DEFAULT_FONT_SIZE_KEY,
     _get_global_font,
-    system_font_family,
     _LEGACY_FONT_SIZE_KEYS,
     Animations,
-    ButtonStyles,
     Colors,
-    ComboBoxStyles,
     apply_font_size_to_widget,
     font_size_css,
     get_ui_font_size,
@@ -60,329 +65,26 @@ from app.utils.startup_manager import (
 from app.utils.theme_mode import apply_light
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, invalidate_font_family_css_cache
-from app.widgets.cards.settings.list_setting_card import SkillListSettingCard
-from app.widgets.cards.settings.plugin_components_card import PluginComponentsCard
+from app.widgets.cards.settings.list_setting_card import (
+    build_skill_groups,
+    discover_skills,
+    estimate_enabled_skills_tokens,
+)
+from app.widgets.cards.settings.plugin_components_card import (
+    _SIDE_EFFECT_ONLY_TEXT,
+    _SIDE_EFFECT_ONLY_TIP,
+    _order_key,
+    estimate_component_tokens,
+)
+from app.plugins.component_items import supports_items
 from app.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
-from app.widgets.cards.settings.provider_setting_card import ProviderListSettingCard
 from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 from app.widgets.cards.settings.render_restart_card import RenderRestartCard
-from app.widgets.cards.settings.theme_mode_card import ThemeModeSettingCard
-from app.widgets.cards.settings.update_proxy_card import UpdateProxyCard
-from app.widgets.cards.settings.workspaces_dir_card import WorkspacesDirCard
 from app.widgets.cards.settings.render_backend_card import RenderBackendCard
 from app.widgets.cards.settings.render_status_card import RenderStatusCard
 from app.widgets.cards.settings.system_card_frame import SystemCardFrame
-from app.widgets.cards.settings.theme_style_card import ThemeStyleCard, prepare_theme_entries
 from app.widgets.cards.settings.theme_music_card import ThemeMusicCard
-
-
-class NoWheelFontComboBox(QFontComboBox):
-    """禁用滚轮切换的字体下拉框"""
-
-    def wheelEvent(self, event):
-        event.ignore()
-
-
-class _PreferenceRow:
-    """通用偏好用分隔线组织，控件继续使用 Fluent 的配置绑定。"""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.hBoxLayout.setContentsMargins(0, 0, 0, 0)
-        # 布局整体垂直居中会按单行 sizeHint 截短文字列，换行时改由弹性留白居中。
-        self.hBoxLayout.setAlignment(Qt.Alignment())
-        self.vBoxLayout.setAlignment(Qt.Alignment())
-        self.vBoxLayout.insertStretch(0)
-        self.vBoxLayout.addStretch()
-        self.vBoxLayout.setSpacing(4)
-        self.hBoxLayout.setStretchFactor(self.vBoxLayout, 8)
-        self.vBoxLayout.setAlignment(self.contentLabel, Qt.Alignment())
-        self.contentLabel.setWordWrap(True)
-        self.setMinimumHeight(72)
-        self.setMaximumHeight(16777215)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self.setObjectName("settingsPreferenceRow")
-        self.refresh_style()
-
-    def refresh_style(self):
-        qss = f"QFrame#settingsPreferenceRow {{ border-bottom: 1px solid {Colors.DIVIDER_COLOR}; }}"
-        setCustomStyleSheet(self, qss, qss)
-
-    def paintEvent(self, event):
-        QFrame.paintEvent(self, event)
-
-
-class _PreferenceSwitch(_PreferenceRow, SwitchSettingCard):
-    def setValue(self, value):
-        super().setValue(value)
-        self.switchButton.setText("")
-        self.switchButton.setAccessibleName(self.titleLabel.text())
-
-
-class _PreferenceChoice(_PreferenceRow, ComboBoxSettingCard):
-    pass
-
-
-def _font_step_text(key: str) -> str:
-    """字号档位显示文本："-5".."0".."+10"（正数带 + 前缀）"""
-    d = int(key)
-    return f"+{d}" if d > 0 else str(d)
-
-
-class _FontStepTrack(QWidget):
-    """节点+轨道式字号刻度条
-
-    一条轨道线贯穿 16 个节点（-5..+10），节点下方刻度标签；点击节点直达
-    对应档位。当前档位节点 accent 实心 + 外环，0 为基准刻度（标签加粗 +
-    节点空心大圆）。颜色/字号在 paintEvent 动态读取主题令牌，主题或字号
-    刷新时调用 update() 即可重绘。
-    """
-
-    stepClicked = pyqtSignal(str)
-
-    _NODE_Y = 14  # 节点中心线 y
-    _PAD = 18  # 首末节点距两侧边距
-    _HOVER_R = 4.5  # hover 节点半径
-    _NORMAL_R = 3.0  # 普通节点半径
-    _ZERO_R = 4.0  # 基准(0)节点半径
-    _CUR_INNER_R = 4.0  # 当前节点实心半径
-    _CUR_OUTER_R = 7.0  # 当前节点外环半径
-
-    def __init__(self, steps, parent=None):
-        super().__init__(parent)
-        self._steps = list(steps)
-        self._current: str | None = None
-        self._hover_idx = -1
-        self._label_h = 14  # 刻度标签高度（随字号自适应）
-        self.setMouseTracking(True)
-        self.setCursor(Qt.PointingHandCursor)
-        self._recompute_metrics()
-
-    def _recompute_metrics(self) -> None:
-        """按最大档位实际字号(14+10=24px)预留标签行高与最小高度（防大字号标签被裁切）"""
-        from PyQt5.QtGui import QFontMetrics
-
-        fm = QFontMetrics(QFont(_get_global_font(), 24))
-        self._label_h = max(14, fm.height() + 2)
-        self.setMinimumHeight(self._NODE_Y + self._label_h + 6)
-        self.updateGeometry()
-        self.update()
-
-    def set_current(self, key: str | None) -> None:
-        self._current = key
-        self.update()
-
-    # ── 几何映射 ──
-
-    def _node_x(self, idx: int) -> float:
-        n = len(self._steps)
-        if n <= 1:
-            return self.width() / 2
-        return self._PAD + (self.width() - 2 * self._PAD) * idx / (n - 1)
-
-    def _index_at(self, x: int) -> int:
-        n = len(self._steps)
-        span = self.width() - 2 * self._PAD
-        if n <= 1 or span <= 0:
-            return 0
-        frac = (x - self._PAD) / span
-        return max(0, min(n - 1, int(round(frac * (n - 1)))))
-
-    # ── 交互 ──
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self._steps:
-            self.stepClicked.emit(self._steps[self._index_at(event.x())])
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        idx = self._index_at(event.x())
-        if idx != self._hover_idx:
-            self._hover_idx = idx
-            self.update()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        if self._hover_idx != -1:
-            self._hover_idx = -1
-            self.update()
-        super().leaveEvent(event)
-
-    # ── 绘制 ──
-
-    def paintEvent(self, event) -> None:
-        if not self._steps:
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        n = len(self._steps)
-        node_y = float(self._NODE_Y)
-        x0, x1 = self._node_x(0), self._node_x(n - 1)
-        cur_idx = self._steps.index(self._current) if self._current in self._steps else -1
-
-        # 轨道底线
-        p.setPen(QPen(QColor(Colors.BORDER), 2))
-        p.drawLine(int(x0), int(node_y), int(x1), int(node_y))
-        # 已选段（起点 → 当前节点）accent
-        if cur_idx > 0:
-            p.setPen(QPen(QColor(Colors.TEXT_ACCENT), 2))
-            p.drawLine(int(x0), int(node_y), int(self._node_x(cur_idx)), int(node_y))
-
-        # 节点 + 刻度标签（标签用对应档位实际字号渲染，直观体现大小差异）
-        family = _get_global_font()
-        for i, key in enumerate(self._steps):
-            x = self._node_x(i)
-            is_cur = i == cur_idx
-            is_hover = i == self._hover_idx
-            is_zero = key == "0"
-
-            # 节点
-            if is_cur:
-                p.setPen(QPen(QColor(Colors.TEXT_ACCENT), 1.5))
-                p.setBrush(Qt.NoBrush)
-                p.drawEllipse(QPointF(x, node_y), self._CUR_OUTER_R, self._CUR_OUTER_R)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(QColor(Colors.TEXT_ACCENT)))
-                p.drawEllipse(QPointF(x, node_y), self._CUR_INNER_R, self._CUR_INNER_R)
-            elif is_zero:
-                p.setPen(QPen(QColor(Colors.TEXT_ACCENT), 1.5))
-                p.setBrush(QBrush(QColor(Colors.BUTTON_TEXT_ON_ACCENT)))
-                p.drawEllipse(QPointF(x, node_y), self._ZERO_R, self._ZERO_R)
-            else:
-                color = Colors.TEXT_ACCENT if is_hover else Colors.BORDER
-                r = self._HOVER_R if is_hover else self._NORMAL_R
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(QColor(color)))
-                p.drawEllipse(QPointF(x, node_y), r, r)
-
-            # 刻度标签：用对应档位实际字号(14+delta)渲染，数字自身大小随档位变化
-            actual = 14 + int(key)
-            if is_cur or is_zero:
-                fnt = QFont(family, actual)
-                fnt.setBold(True)
-                p.setFont(fnt)
-                p.setPen(QColor(Colors.TEXT_ACCENT if is_cur else Colors.TEXT_PRIMARY))
-            else:
-                fnt = QFont(family, actual)
-                p.setFont(fnt)
-                p.setPen(QColor(Colors.TEXT_PRIMARY if is_hover else Colors.TEXT_SECONDARY))
-            p.drawText(
-                QRectF(x - 32, node_y + 8, 64, self._label_h),
-                Qt.AlignHCenter | Qt.AlignTop,
-                _font_step_text(key),
-            )
-
-
-class FontSizeStepperCard(ExpandSettingCard):
-    """界面字号刻度条卡 — 折叠展开式，展开区为节点+轨道刻度条（-5px..+10px）
-
-    点击节点直达对应档位；当前档位 accent 高亮、0 为基准刻度。
-    header 右侧实时显示当前档位（如 "+2 px"）。
-    """
-
-    def __init__(self, icon, title, content, cfg, parent=None):
-        super().__init__(icon, title, content, parent)
-        self.cfg = cfg
-
-        # header 右侧当前档位值
-        self._value_label = QLabel(self)
-        self._value_label.setObjectName("titleLabel")
-        self.addWidget(self._value_label)
-
-        # 展开区：节点轨道刻度条 + 说明
-        self.viewLayout.setContentsMargins(48, 12, 24, 8)
-        self.viewLayout.setSpacing(4)
-        self._track = _FontStepTrack(list(FONT_SIZE_OPTIONS.keys()), self.view)
-        self._track.stepClicked.connect(self._on_step_clicked)
-        self.viewLayout.addWidget(self._track)
-
-        self._hint_label = QLabel("点击节点直达档位 · 0 为基准（14px）", self.view)
-        self.viewLayout.addWidget(self._hint_label)
-
-        self.cfg.ui_font_size.valueChanged.connect(self._sync_current)
-        self._sync_current()
-
-    def _on_step_clicked(self, key: str) -> None:
-        if key != self.cfg.ui_font_size.value:
-            self.cfg.set(self.cfg.ui_font_size, key, save=True)
-
-    def _sync_current(self, *_args) -> None:
-        """同步节点高亮与 header 当前值（配置变更信号驱动；旧档位键兜底映射）"""
-        key = self.cfg.ui_font_size.value
-        key = _LEGACY_FONT_SIZE_KEYS.get(key, key)
-        if key not in FONT_SIZE_OPTIONS:
-            key = _DEFAULT_FONT_SIZE_KEY
-        self._track.set_current(key)
-        self._set_value_label_size(key)
-
-    def _set_value_label_size(self, key: str) -> None:
-        """header 当前值用对应档位实际字号渲染（数字自身大小随档位变化，直观体现差异）"""
-        actual = 14 + int(key)
-        self._value_label.setText(f"{_font_step_text(key)} px")
-        self._value_label.setStyleSheet(
-            f"color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} font-size: {actual}px;"
-        )
-
-    def refresh_style(self) -> None:
-        """主题/字号变更后重绘刻度条与文字样式（颜色/字号在 paint 动态读取）"""
-        key = self.cfg.ui_font_size.value
-        key = _LEGACY_FONT_SIZE_KEYS.get(key, key)
-        if key not in FONT_SIZE_OPTIONS:
-            key = _DEFAULT_FONT_SIZE_KEY
-        self._set_value_label_size(key)
-        self._hint_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(11)}"
-        )
-        # 字号变化 → 标签行高/最小高度重算（防大字号标签被裁切）+ 重绘
-        self._track._recompute_metrics()
-
-
-class ManualUpdateCard(SettingCard):
-    def __init__(self, title, content, parent_widget, parent=None):
-        super().__init__(AppIcon.SYNC, title, content, parent)
-        self.parent_widget = parent_widget
-
-        self.updateBtn = PrimaryPushButton("检查更新", self)
-        self.updateBtn.setFixedWidth(100)
-        self.updateBtn.setStyleSheet(ButtonStyles.primary_action())
-        self.updateBtn.setFocusPolicy(Qt.NoFocus)  # 不参与焦点链，防止禁用时焦点转移导致滚动跳转
-        self.updateBtn.clicked.connect(self._on_check_update)
-        self.hBoxLayout.addWidget(self.updateBtn, 0, Qt.AlignRight)
-
-    def _on_check_update(self):
-        from app.update_checker import UpdateChecker
-
-        self.updateBtn.setText("检查中...")
-        self.updateBtn.setEnabled(False)
-
-        checker = UpdateChecker(self.parent_widget)
-        checker.finished.connect(self._on_check_finished)
-        checker.finished.connect(self._on_check_finished_final)
-        checker.error.connect(self._on_error)
-        checker.check_update()
-
-    def _on_check_finished(self, latest_release):
-        pass
-
-    def _on_check_finished_final(self, latest_release):
-        self.updateBtn.setText("检查更新")
-        self.updateBtn.setEnabled(True)
-
-    def _on_error(self, msg):
-        try:
-            self.updateBtn.setText("检查更新")
-            self.updateBtn.setEnabled(True)
-            from qfluentwidgets import InfoBar, InfoBarPosition
-
-            InfoBar.error(
-                title="检查更新失败",
-                content=msg,
-                position=InfoBarPosition.BOTTOM,
-                duration=3000,
-                parent=self.parent_widget,
-            ).show()
-        except Exception as e:
-            logger.error(f"_on_error error: {e}")
+from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
 
 class _ContentHeightLock(QObject):
@@ -428,7 +130,2092 @@ class _ContentHeightLock(QObject):
         return False
 
 
-class LLMSettingsCard(SystemCardFrame):
+# 主题预览图缓存：{路径: (mtime, data URI)}。主题图解码 + 缩放 ~10ms/张，
+# 十来个主题每次重载都重算是白费；按 mtime 失效即可。
+_THEME_PREVIEW_CACHE: dict = {}
+
+
+def _theme_preview_uri(entry: dict) -> str:
+    """主题背景图 -> 内联 data URI（Servo 无 qrc scheme，只能用 data URI）
+
+    路径解析复用主题卡的 ``_resolve_theme_image_source``：qrc 路径直接用、
+    相对路径按主题目录拼接，否则 ``./img.png`` 这类引用整片取不到图。
+    """
+    import base64
+    import os
+
+    from PyQt5.QtCore import QBuffer, QIODevice, Qt
+    from PyQt5.QtGui import QImage
+
+    from app.widgets.cards.settings.theme_style_card import _resolve_theme_image_source
+
+    source = _resolve_theme_image_source(entry)
+    if not source:
+        return ""
+    try:
+        stamp = os.path.getmtime(source)
+    except OSError:
+        stamp = 0  # qrc 资源没有 mtime，固定键即可
+    cached = _THEME_PREVIEW_CACHE.get(source)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    image = QImage(source)
+    if image.isNull():
+        return ""
+    image = image.scaled(
+        320, 150, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+    )
+    buffer = QBuffer()
+    buffer.open(QIODevice.WriteOnly)
+    # 透明插图保留透明度，避免 JPEG 黑底盖住各自的主题色。
+    fmt = "PNG" if image.hasAlphaChannel() else "JPEG"
+    if not image.save(buffer, fmt, -1 if fmt == "PNG" else 82):
+        return ""
+    uri = f"data:image/{fmt.lower()};base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
+    _THEME_PREVIEW_CACHE[source] = (stamp, uri)
+    return uri
+
+
+class _SkillsCardShim:
+    """兼容 main_widget 对旧 Qt 技能卡的调用（同步/刷新委托给网页区块）
+
+    技能页迁 Servo 后不再有 SkillListSettingCard 实例，但主窗口的云同步与
+    技能热重载仍按旧接口调用；垫片保证这些链路继续生效。
+    """
+
+    def __init__(self, card) -> None:
+        self._card = card
+
+    def _sync_skill_states(self) -> None:
+        self._card._sync_skill_states()
+
+    def _update_skill_token_count(self) -> None:
+        self._card._refresh_skills_summary()
+
+    def _refresh_skills(self) -> None:
+        self._card._ensure_skills(force=True)
+        self._card._refresh_skills_page(force=True)
+
+
+class _HookListBridge(QObject):
+    """兼容 controller / 热重载对旧 HookListSettingCard 的调用
+
+    Hooks 页迁 Servo 后不再有 Qt 列表卡，但全局卡控制器与热重载路径仍按旧
+    接口调用（_hook_manager / _hooks_config_file / _refresh / _add_hook /
+    update_toggle_state）并连接四条信号；本垫片把这些调用转给网页区块。
+    """
+
+    showAddHookCard = pyqtSignal()
+    showEditHookCard = pyqtSignal(str, dict)
+    hooksChanged = pyqtSignal()
+    hookToggled = pyqtSignal(str, bool)
+
+    def __init__(self, card, hook_manager) -> None:
+        super().__init__(card)
+        self._card = card
+        self._hook_manager = hook_manager
+        self._hooks_config_file = self._resolve_global_hooks_file()
+
+    @staticmethod
+    def _resolve_global_hooks_file():
+        from pathlib import Path
+
+        try:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            if pm.is_initialized():
+                return pm.get_global_hooks_file()
+        except Exception:  # noqa: BLE001 - 插件系统未就绪时退回默认路径
+            pass
+        from app.utils.utils import get_app_data_dir
+
+        return Path(get_app_data_dir()) / "plugins" / "user-custom" / "hooks" / "hooks.json"
+
+    def _refresh(self, reload: bool = True) -> None:
+        """重建网页列表（reload 参数保留旧签名，schema 始终现读 HookManager）"""
+        section = self._card.__dict__.get("hooksWebSection")
+        if section is not None:
+            section.set_schema(self._card._hooks_schema())
+
+    def update_toggle_state(self, hook_id: str, enabled: bool) -> None:
+        """跨窗口同步单项开关：只回推值，不重建整页"""
+        section = self._card.__dict__.get("hooksWebSection")
+        if section is not None:
+            section.push_values({f"hook:{hook_id}": bool(enabled)})
+
+    def _add_hook(self, **kwargs) -> None:
+        self._card._hook_add(**kwargs)
+
+
+class _McpListBridge(QObject):
+    """MCP 列表迁 Servo 后的逻辑层
+
+    保留原 MCPListSettingCard 对外接口（_get_servers/_refresh/
+    refresh_connections/consume_hot_reload/_get_pm/_refresh_if_visible），
+    全局卡控制器与热重载路径照旧调用；视图操作改为网页增量更新（call_js），
+    编辑仍走 MCPEditCard（showAddCard/showEditCard 信号）。
+    """
+
+    showAddCard = pyqtSignal()
+    showEditCard = pyqtSignal(str, dict)
+    serversChanged = pyqtSignal()
+
+    # 后台线程 → 主线程桥接
+    _hotConnectResult = pyqtSignal(str, bool, str)
+    _tokenCountReady = pyqtSignal(str, dict)
+    _authorizeDone = pyqtSignal(str, bool, str, bool)
+    _unbindDone = pyqtSignal(str, bool, str)
+
+    # token 估算常驻 worker（跨实例复用，卡片重建不重建线程）
+    _token_worker_thread = None
+    _token_calc_queue = None
+
+    def __init__(self, card) -> None:
+        super().__init__(card)
+        self._card = card
+        self.cfg = Settings.get_instance()
+        self._token_calc_running = False
+        # 防抖：同一 server 只保留最后一次目标状态
+        self._switch_debounce_timer = QTimer(self)
+        self._switch_debounce_timer.setSingleShot(True)
+        self._switch_debounce_timer.setInterval(300)
+        self._switch_debounce_timer.timeout.connect(self._do_debounced_switch)
+        self._switch_debounce_timer.timeout.connect(self._do_debounced_global_switch)
+        self._pending_server_switches = {}
+        self._pending_global_switch = True
+        self._global_switch_pending = False
+        # 自触发抑制：本页开关操作不触发 watchfiles 热重载回刷（过期时间戳，自动失效）
+        self._suppress_hot_reload_until = 0.0
+        self._hot_reload_dirty = False
+        # 状态轮询：只在 MCP 页可见时跑
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(3000)
+        self._status_timer.timeout.connect(self._refresh_status_dots)
+        self._status_timer.timeout.connect(self._update_mcp_token_count)
+
+        self._hotConnectResult.connect(self._on_hot_connect_result)
+        self._tokenCountReady.connect(self.setCount)
+        self._authorizeDone.connect(self._on_authorize_done)
+        self._unbindDone.connect(self._on_unbind_done)
+        QTimer.singleShot(500, self._refresh_status_dots)
+
+    # ── 数据源 ──────────────────────────────────────
+
+    def _section(self):
+        return self._card.__dict__.get("mcpWebSection")
+
+    def _get_pm(self):
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        return PluginManager.get_instance()
+
+    def _get_servers(self) -> list:
+        pm = self._get_pm()
+        if pm.is_initialized():
+            return pm.get_mcp_servers()
+        return []
+
+    def _get_mcp_manager(self):
+        from app.tools.mcp_tools import MCPClientManager
+
+        return MCPClientManager.get_instance()
+
+    def _credential_plugin(self, name: str) -> str:
+        from pathlib import Path
+
+        server = next((s for s in self._get_servers() if s.get("name") == name), None)
+        source = str((server or {}).get("_source", ""))
+        if source and source.endswith(".json"):
+            return Path(source).parent.name
+        return ""
+
+    # ── 刷新 ────────────────────────────────────────
+
+    def _refresh(self) -> None:
+        """列表内容变化（增删改/热重载）：重建 schema"""
+        section = self._section()
+        if section is not None:
+            section.set_schema(self._card._mcp_schema())
+        self._refresh_status_dots()
+        self._update_mcp_token_count()
+
+    @staticmethod
+    def _state_badge(state: str) -> tuple:
+        from app.tools.mcp_tools import MCPState
+
+        if state == MCPState.CONNECTED:
+            return "已连接", "ok"
+        if state == MCPState.CONNECTING:
+            return "连接中", "warn"
+        if state == MCPState.FAILED:
+            return "连接失败", "danger"
+        if state == MCPState.AUTH_EXPIRED:
+            return "授权失效", "danger"
+        return "已关闭", "off"
+
+    def _refresh_status_dots(self) -> None:
+        """3s 轮询：批量回推每台服务器的连接状态（不重建列表）"""
+        from app.utils.window_drag_state import any_window_dragging
+
+        if any_window_dragging:
+            return
+        section = self._section()
+        if section is None:
+            return
+        try:
+            mgr = self._get_mcp_manager()
+            if not mgr:
+                return
+            status_map = {s["name"]: s for s in mgr.get_status()}
+            cfg_enabled = {s.get("name", ""): s.get("enabled", True) for s in self._get_servers()}
+            global_on = self.cfg.mcp_enabled.value
+            items = []
+            for name, enabled in cfg_enabled.items():
+                st = status_map.get(name)
+                if not global_on or st is None:
+                    text, tone = "已关闭", "off"
+                elif st.get("state") == "auth_expired":
+                    text, tone = "授权失效", "danger"
+                elif not enabled:
+                    text, tone = "已关闭", "off"
+                else:
+                    text, tone = self._state_badge(st.get("state", "disabled"))
+                items.append([name, text, tone])
+            if items:
+                section.call_js("__setMcpStates", items)
+        except Exception:
+            logger.debug("[MCP] 刷新状态徽章异常（卡片初始化时暂无可读状态）")
+
+    def setCount(self, text: str, per_server: dict = None) -> None:
+        """摘要（服务器计数 + token）+ 行内 token 占用"""
+        section = self._section()
+        if section is None:
+            return
+        section.call_js("__setMcpSummary", text)
+        counts = {}
+        for name, count in (per_server or {}).items():
+            counts[name] = f"~{count:,} tokens" if count else ""
+        if counts:
+            section.call_js("__setMcpTokensMap", counts)
+
+    def _set_auth_state(self, name: str, kind: str) -> None:
+        """授权按钮四态：authorize / authorizing / authorized / busy"""
+        section = self._section()
+        if section is None:
+            return
+        if kind == "authorizing":
+            section.call_js("__setMcpAuth", name, "中止", f"mcp:cancel:{name}", True)
+        elif kind == "authorized":
+            section.call_js("__setMcpAuth", name, "解绑", f"mcp:unbind:{name}", True)
+        elif kind == "busy":
+            section.call_js("__setMcpAuth", name, "处理中", "", False)
+        else:
+            section.call_js("__setMcpAuth", name, "授权", f"mcp:authorize:{name}", False)
+
+    # ── 热连接 ──────────────────────────────────────
+
+    def _hot_connect(self, name: str, config: dict, force: bool = False) -> None:
+        mgr = self._get_mcp_manager()
+        if not self.cfg.mcp_enabled.value:
+            return
+        if not force:
+            already = any(st["name"] == name and st["connected"] for st in mgr.get_status())
+            if already:
+                return
+
+        def on_done(n, success, error_msg=""):
+            self._hotConnectResult.emit(n, success, error_msg)
+
+        mgr.connect_server_background(name, config, on_done=on_done)
+
+    def _hot_disconnect(self, name: str) -> None:
+        self._get_mcp_manager().disconnect_server_background(name)
+
+    def _hot_disconnect_all(self) -> None:
+        self._get_mcp_manager().disconnect_all_background()
+
+    def _on_hot_connect_result(self, name: str, success: bool, error_msg: str = "") -> None:
+        self._refresh_status_dots()
+        if success:
+            logger.info(f"[MCP] '{name}' 热连接成功")
+            return
+        from app.widgets.tab_manager_window import TabManagerWindow
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        parent = TabManagerWindow.get_instance() or self._card.window()
+        hint = error_msg or "未知错误"
+        if hint == "服务器正在操作中，请稍后重试":
+            return
+        logger.warning(f"[MCP] '{name}' 热连接失败: {hint}")
+        InfoBar.error(
+            title=f"MCP 连接失败: {name}",
+            content=hint,
+            parent=parent,
+            duration=6000,
+            position=InfoBarPosition.BOTTOM,
+        )
+
+    # ── 授权 / 解绑 ─────────────────────────────────
+
+    def _on_authorize_server(self, name: str) -> None:
+        from pathlib import Path
+
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+        if not server_cfg:
+            return
+        auth = server_cfg.get("auth") or {}
+        if auth.get("type") != "oauth":
+            return
+        src = str(server_cfg.get("_source", ""))
+        plugin = Path(src).parent.name if src.endswith(".json") else ""
+        if not plugin:
+            InfoBar.warning(
+                "无法授权",
+                "该服务器不在插件目录内，无法确定 token 存储位置。",
+                parent=self._card.window(),
+                duration=4000,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        self._set_auth_state(name, "authorizing")
+
+        def _work():
+            from app.core.mcp_oauth import McpOAuthManager
+
+            _cancelled = False
+            try:
+                session = McpOAuthManager.get_instance().authorize(
+                    plugin, name, server_cfg.get("url", ""), auth
+                )
+                ok = session.status == "done"
+                msg = session.error or ""
+                _cancelled = session.status == "cancelled"
+            except Exception as e:  # noqa: BLE001 - 授权链路兜底
+                ok, msg = False, str(e)
+            self._authorizeDone.emit(name, ok, msg, _cancelled)
+
+        import threading
+
+        threading.Thread(target=_work, name=f"mcp-oauth-{name}", daemon=True).start()
+
+    def _on_cancel_authorize(self, name: str) -> None:
+        from pathlib import Path
+
+        server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+        src = str((server_cfg or {}).get("_source", ""))
+        plugin = Path(src).parent.name if src.endswith(".json") else ""
+        if not plugin:
+            return
+        from app.core.mcp_oauth import McpOAuthManager
+
+        try:
+            McpOAuthManager.get_instance().cancel(plugin, name)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[MCP] 中止授权失败 {name}: {e}")
+
+    def _on_authorize_done(self, name: str, ok: bool, error: str, cancelled: bool = False) -> None:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        if ok:
+            self._clear_probe(name)
+        self._set_auth_state(name, "authorized" if ok else "authorize")
+        parent = self._card.window()
+        if ok:
+            InfoBar.success(
+                "授权成功",
+                f"「{name}」已授权，正在连接...",
+                parent=parent,
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+            )
+            cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+            if cfg:
+                self._hot_connect(name, cfg, force=True)
+        elif cancelled:
+            InfoBar.info(
+                "已中止授权",
+                f"「{name}」的授权已中止，可随时重新发起。",
+                parent=parent,
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+            )
+        else:
+            InfoBar.error(
+                "授权失败",
+                error or "授权未完成，请重试。",
+                parent=parent,
+                duration=5000,
+                position=InfoBarPosition.BOTTOM,
+            )
+
+    def _on_unbind_server(self, name: str) -> None:
+        from pathlib import Path
+
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.widgets.common_dialogs import ConfirmDialog
+
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="解绑授权",
+            content=f"确定要解除「{name}」的 OAuth 授权吗？\n将断开连接并清除本地保存的凭证，下次连接需重新授权。",
+            confirm_text="解绑",
+            cancel_text="取消",
+            parent=self._card.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if not confirmed[0]:
+            return
+
+        server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+        if not server_cfg:
+            return
+        src = str(server_cfg.get("_source", ""))
+        plugin = Path(src).parent.name if src.endswith(".json") else ""
+        if not plugin:
+            InfoBar.warning(
+                "无法解绑",
+                "该服务器不在插件目录内，无法定位已保存的凭证。",
+                parent=self._card.window(),
+                duration=4000,
+                position=InfoBarPosition.BOTTOM,
+            )
+            return
+
+        self._hot_disconnect(name)
+        self._set_auth_state(name, "busy")
+
+        def _work():
+            from app.core.mcp_oauth import McpOAuthManager
+
+            try:
+                ok = McpOAuthManager.get_instance().revoke(plugin, name)
+                msg = "" if ok else "凭证清除失败，请查看日志"
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, str(e)
+            self._unbindDone.emit(name, ok, msg)
+
+        import threading
+
+        threading.Thread(target=_work, name=f"mcp-oauth-unbind-{name}", daemon=True).start()
+
+    def _on_unbind_done(self, name: str, ok: bool, error: str) -> None:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        if ok:
+            self._clear_probe(name)
+        self._set_auth_state(name, "authorize")
+        parent = self._card.window()
+        if ok:
+            InfoBar.success(
+                "已解绑",
+                f"「{name}」的授权凭证已清除，下次连接需重新授权。",
+                parent=parent,
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+            )
+        else:
+            InfoBar.error(
+                "解绑失败",
+                error or "凭证清除失败，请查看日志。",
+                parent=parent,
+                duration=5000,
+                position=InfoBarPosition.BOTTOM,
+            )
+
+    # ── 凭证 ────────────────────────────────────────
+
+    def _write_credential(self, name: str, value: str) -> None:
+        from app.tools.mcp_tools import set_credential
+
+        plugin = self._credential_plugin(name)
+        if not plugin:
+            return
+        if set_credential(plugin, name, value.strip()):
+            self._on_credential_saved(name)
+        else:
+            from qfluentwidgets import InfoBar
+
+            InfoBar.error(
+                title="保存失败",
+                content="写入插件配置时出错，详见日志",
+                parent=self._card.window(),
+            )
+
+    def _on_credential_saved(self, name: str) -> None:
+        """Key 保存后重连该服务器（先断开，下一轮事件循环再连）"""
+        servers = {s.get("name"): s for s in self._get_servers()}
+        config = servers.get(name)
+        if config is None or not config.get("enabled", True):
+            return
+        self._hot_disconnect(name)
+        QTimer.singleShot(0, lambda: self._hot_connect(name, config, force=True))
+
+    def _open_get_url(self, name: str) -> None:
+        import webbrowser
+
+        server = next((s for s in self._get_servers() if s.get("name") == name), None)
+        url = str(((server or {}).get("credential") or {}).get("getUrl") or "")
+        if not url:
+            return
+        try:
+            webbrowser.open(url)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[MCP] 打开申请页失败 {url}: {e}")
+
+    # ── 开关（防抖）─────────────────────────────────
+
+    def _on_global_switch(self, enabled: bool) -> None:
+        self._pending_global_switch = enabled
+        self._global_switch_pending = True
+        self._switch_debounce_timer.start()
+
+    def _do_debounced_global_switch(self) -> None:
+        if not self._global_switch_pending:
+            return
+        self._global_switch_pending = False
+        enabled = self._pending_global_switch
+        import time
+
+        self._suppress_hot_reload_until = time.time() + 3.0
+        self.cfg.set(self.cfg.mcp_enabled, enabled, save=True)
+        if enabled:
+            for s in self._get_servers():
+                if s.get("enabled", True):
+                    self._hot_connect(s.get("name", ""), s)
+        else:
+            self._hot_disconnect_all()
+        self._refresh_status_dots()
+        self._update_mcp_token_count()
+
+    def _on_enabled_changed(self, name: str, enabled: bool) -> None:
+        self._pending_server_switches[name] = enabled
+        self._switch_debounce_timer.start()
+
+    def _do_debounced_switch(self) -> None:
+        if not self._pending_server_switches:
+            return
+        tasks = dict(self._pending_server_switches)
+        self._pending_server_switches.clear()
+        import time
+
+        self._suppress_hot_reload_until = time.time() + 3.0
+        servers = self._get_servers()
+        pm = self._get_pm()
+        for name, enabled in tasks.items():
+            server_data = next((s for s in servers if s.get("name") == name), None)
+            if server_data:
+                server_data["enabled"] = enabled
+                pm.update_mcp_server(name, server_data)
+        for name, enabled in tasks.items():
+            if enabled and self.cfg.mcp_enabled.value:
+                server_data = next((s for s in servers if s.get("name") == name), {})
+                self._hot_connect(name, server_data, force=True)
+            else:
+                self._hot_disconnect(name)
+        self._refresh_status_dots()
+        self._update_mcp_token_count()
+
+    # ── 增删改 ──────────────────────────────────────
+
+    def _on_remove_server(self, name: str) -> None:
+        from qfluentwidgets import InfoBar
+
+        from app.widgets.common_dialogs import ConfirmDialog
+
+        server_data = next((s for s in self._get_servers() if s.get("name") == name), None)
+        if server_data and not self._is_user_added(server_data):
+            InfoBar.warning(
+                title="不可删除",
+                content=f"「{name}」由插件提供，无法删除。停用请直接关闭开关，或禁用该插件。",
+                parent=self._card.window(),
+            )
+            return
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="删除 MCP 服务器",
+            content=f"确定要删除 MCP 服务器「{name}」吗？\n删除后将不再出现在列表中。",
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self._card.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if confirmed[0]:
+            self._hot_disconnect(name)
+            self._get_pm().remove_mcp_server(name)
+            self._refresh()
+
+    @staticmethod
+    def _is_user_added(data: dict) -> bool:
+        from pathlib import Path
+
+        source = data.get("_source", "")
+        if not source or not str(source).endswith(".json"):
+            return True
+        return Path(str(source)).parent.name == "user-custom"
+
+    def _show_edit_dialog(self, name: str) -> None:
+        from qfluentwidgets import InfoBar
+
+        server_data = next((s for s in self._get_servers() if s.get("name") == name), None)
+        if not server_data:
+            return
+        if not self._is_user_added(server_data):
+            InfoBar.warning(
+                title="不可编辑",
+                content=f"「{name}」由插件提供，配置随插件更新。如需修改请编辑插件目录下的 .mcp.json。",
+                parent=self._card.window(),
+            )
+            return
+        self.showEditCard.emit(name, server_data)
+
+    # ── 门禁 / 探活 / 补连 ──────────────────────────
+
+    def _mcp_gate_key(self, name: str) -> str:
+        from app.core.tools.mcp_lsp_safety import derive_gate_key
+
+        config = next((s for s in self._get_servers() if s.get("name") == name), {})
+        return derive_gate_key("mcp", name, config)
+
+    def _kick_probe(self) -> None:
+        try:
+            if not self.cfg.mcp_enabled.value:
+                return
+            self._get_mcp_manager().probe_servers_background()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[MCP] 触发探活失败: {e}")
+
+    def _clear_probe(self, name: str) -> None:
+        try:
+            self._get_mcp_manager().clear_probe(name)
+            self._refresh_status_dots()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[MCP] 清除探活结果失败 {name}: {e}")
+
+    def refresh_connections(self) -> None:
+        """重新连接所有已启用但未连接的服务器"""
+        from app.core.tools.mcp_lsp_safety import is_pending_confirm_by_key, is_session_denied
+
+        mgr = self._get_mcp_manager()
+        servers = self._get_servers()
+        if not self.cfg.mcp_enabled.value:
+            return
+        status_list = mgr.get_status()
+        for s in servers:
+            if not s.get("enabled", True):
+                continue
+            name = s.get("name", "")
+            key = self._mcp_gate_key(name) if s.get("command") else ""
+            if is_pending_confirm_by_key(key) or is_session_denied(key):
+                continue
+            already = any(st["name"] == name and st["connected"] for st in status_list)
+            if not already:
+                self._hot_connect(name, s, force=True)
+
+    def _refresh_if_visible(self) -> None:
+        if self._card.isVisible() and self._card.__dict__.get("_current_tab") == "mcp":
+            self._refresh()
+        else:
+            self._hot_reload_dirty = True
+
+    def consume_hot_reload(self) -> bool:
+        import time
+
+        now = time.time()
+        if now < self._suppress_hot_reload_until:
+            self._suppress_hot_reload_until = 0.0
+            return True
+        self._suppress_hot_reload_until = 0.0
+        return False
+
+    def _sync_status_timer(self) -> None:
+        """状态轮询只在 MCP 页可见时跑"""
+        visible = self._card.isVisible() and self._card.__dict__.get("_current_tab") == "mcp"
+        if visible:
+            self._status_timer.start()
+            self._kick_probe()
+            if self._hot_reload_dirty:
+                self._hot_reload_dirty = False
+                QTimer.singleShot(0, self._refresh)
+        else:
+            self._status_timer.stop()
+
+    # ── token 估算（常驻 worker）────────────────────
+
+    def _update_mcp_token_count(self) -> None:
+        if getattr(self, "_token_calc_running", False):
+            return
+        self._token_calc_running = True
+        import queue
+        import threading
+
+        cls = _McpListBridge
+        if cls._token_worker_thread is None or not cls._token_worker_thread.is_alive():
+            if cls._token_calc_queue is None:
+                cls._token_calc_queue = queue.Queue(maxsize=1)
+            t = threading.Thread(target=cls._token_worker_loop, name="mcp-token-calc", daemon=True)
+            cls._token_worker_thread = t
+            t.start()
+        import weakref
+
+        try:
+            cls._token_calc_queue.put_nowait(weakref.ref(self))
+        except Exception:  # noqa: BLE001 - 单飞队列满即丢弃本次
+            pass
+
+    @staticmethod
+    def _token_worker_loop() -> None:
+        import queue
+
+        from PyQt5 import sip
+
+        q = _McpListBridge._token_calc_queue
+        while True:
+            ref = q.get()
+            bridge = ref() if ref is not None else None
+            if bridge is None:
+                continue
+            try:
+                if sip.isdeleted(bridge):
+                    continue
+                import json as _json
+
+                from app.core.infra.token_estimator import estimate_tokens
+
+                servers = bridge._get_servers()
+                count = len(servers)
+                enabled_count = sum(1 for s in servers if s.get("enabled", True))
+                base = f"{enabled_count}/{count}"
+                mgr = bridge._get_mcp_manager()
+                token_count = 0
+                per_server = {}
+                if mgr and bridge.cfg.mcp_enabled.value:
+                    for name, schemas in mgr.get_tool_schemas_by_server().items():
+                        if not schemas:
+                            continue
+                        n = estimate_tokens(_json.dumps(schemas, ensure_ascii=False))
+                        per_server[name] = n
+                        token_count += n
+                bridge._tokenCountReady.emit(f"{base} · ~{token_count:,} tokens", per_server)
+            except RuntimeError:
+                pass
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[MCP] token 估算后台计算失败: {e}")
+            finally:
+                try:
+                    if not sip.isdeleted(bridge):
+                        bridge._token_calc_running = False
+                except (RuntimeError, TypeError):
+                    pass
+
+
+class _ProviderListBridge(QObject):
+    """供应商列表迁 Servo 后的逻辑层
+
+    保留原 ProviderListSettingCard 对外接口（_refresh_items 与四条信号），
+    main_widget 的云同步刷新与全局卡控制器的添加/编辑接线照旧可用；
+    视图操作改为网页增量更新，编辑仍走服务商编辑卡。
+    """
+
+    providerChanged = pyqtSignal(dict)
+    defaultProviderChanged = pyqtSignal(str)
+    showAddProviderCard = pyqtSignal()
+    showEditProviderCard = pyqtSignal(str, dict)
+
+    def __init__(self, card) -> None:
+        super().__init__(card)
+        self._card = card
+        self.cfg = Settings.get_instance()
+        self._is_deleting = False
+
+    def _section(self):
+        return self._card.__dict__.get("providerWebSection")
+
+    def _providers(self) -> dict:
+        value = self.cfg.llm_saved_providers.value
+        return dict(value) if isinstance(value, dict) else {}
+
+    def _default_provider(self) -> str:
+        return str(self.cfg.llm_selected_model.value or "")
+
+    def _refresh_items(self) -> None:
+        """列表内容变化：重建 schema（main_widget 云同步/热重载路径调用）"""
+        if self._is_deleting:
+            return
+        section = self._section()
+        if section is not None:
+            section.set_schema(self._card._provider_schema())
+
+    def _select_provider(self, config_id: str) -> None:
+        """点击行：设为默认服务商（写 llm_selected_model）"""
+        providers = self._providers()
+        info = providers.get(config_id)
+        if info is None:
+            return
+        if self._default_provider() == config_id:
+            return
+        from qfluentwidgets import qconfig
+
+        qconfig.set(self.cfg.llm_selected_model, config_id, save=True)
+        section = self._section()
+        if section is not None:
+            section.call_js("__setProviderDefault", config_id)
+        self.defaultProviderChanged.emit(config_id)
+
+    def _show_add_dialog(self) -> None:
+        self.showAddProviderCard.emit()
+
+    def _show_edit_dialog(self, config_id: str) -> None:
+        info = self._providers().get(config_id)
+        if info is None:
+            return
+        self.showEditProviderCard.emit(config_id, info)
+
+    def _remove_provider(self, config_id: str) -> None:
+        from app.widgets.common_dialogs import ConfirmDialog
+
+        providers = self._providers()
+        info = providers.get(config_id)
+        if info is None:
+            return
+        name = info.get("name", "") or info.get("provider_name", config_id)
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="删除供应商",
+            content=f"确定要删除供应商「{name}」吗？\n删除后将不再出现在列表中。",
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self._card.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if not confirmed[0]:
+            return
+
+        self._is_deleting = True
+        try:
+            from qfluentwidgets import qconfig
+
+            del providers[config_id]
+            qconfig.set(self.cfg.llm_saved_providers, providers, save=True)
+            # 清理凭证库残留
+            try:
+                from app.utils.secret_store import SecretStore, provider_account
+
+                SecretStore().delete(provider_account(config_id))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[ProviderList] 清理凭证库失败 config_id={config_id}: {e}")
+            # 已删配置退出用量轮询
+            try:
+                from app.core.infra.usage_service import UsageService
+
+                UsageService.get_instance().invalidate(config_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[ProviderList] UsageService 失效失败 config_id={config_id}: {e}")
+            self.providerChanged.emit(providers)
+            if self._default_provider() in (config_id, info.get("provider_name")):
+                keys = list(providers.keys())
+                qconfig.set(self.cfg.llm_selected_model, keys[0] if keys else "", save=True)
+                self.defaultProviderChanged.emit(self.cfg.llm_selected_model.value)
+        finally:
+            self._is_deleting = False
+            QTimer.singleShot(0, self._refresh_items)
+
+
+class CapabilityActions:
+    """能力管理 Web 面板与上下文设置共用的配置读写和详情接口。"""
+
+    # ── MCP 页数据/动作（Servo 列表）─────────────────────────
+
+    def _mcp_bridge(self):
+        bridge = self.__dict__.get("mcpListCard")
+        return bridge if isinstance(bridge, _McpListBridge) else None
+
+    def _mcp_schema(self) -> dict:
+        from app.widgets.cards.settings.mcp_setting_card import (
+            _MCP_TYPE_GROUPS,
+            MCPServerRow,
+        )
+
+        bridge = self._mcp_bridge()
+        servers = bridge._get_servers() if bridge is not None else []
+        global_on = bool(self.cfg.mcp_enabled.value)
+        status_map = {}
+        if bridge is not None:
+            try:
+                status_map = {s["name"]: s for s in bridge._get_mcp_manager().get_status()}
+            except Exception:  # noqa: BLE001 - 管理器未就绪时按未连接渲染
+                status_map = {}
+
+        buckets = {}
+        for data in servers:
+            buckets.setdefault(data.get("type") or "stdio", []).append(data)
+
+        groups = []
+        ordered = list(_MCP_TYPE_GROUPS)
+        known = {key for key, _title in ordered}
+        for type_key in buckets:
+            if type_key not in known:
+                ordered.append((type_key, f"其他 · {type_key}"))
+        for type_key, title in ordered:
+            group_servers = buckets.get(type_key)
+            if not group_servers:
+                continue
+            items = [
+                self._mcp_item(data, global_on, status_map, MCPServerRow)
+                for data in group_servers
+            ]
+            groups.append({"key": type_key, "label": title, "items": items})
+
+        summary = ""
+        if bridge is not None:
+            enabled_count = sum(1 for s in servers if s.get("enabled", True))
+            summary = f"{enabled_count}/{len(servers)}"
+        return {
+            "sections": [
+                {
+                    # 页面标题已是「MCP」，区块不再重复一层标题
+                    "title": "",
+                    "desc": "管理 MCP Server 连接；开关即时生效，添加与编辑沿用原卡片",
+                    "rows": [
+                        {
+                            "type": "mcp",
+                            "key": "mcp_list",
+                            "groups": groups,
+                            "summary": summary,
+                            "global_key": "mcp_global",
+                            "global_label": "总开关",
+                            "search_placeholder": "搜索服务器 / 命令 / URL",
+                            "empty": "暂无 MCP 服务器，点「添加」创建",
+                            "add_label": "添加",
+                            "add_action": "mcp:add",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _mcp_item(self, data: dict, global_on: bool, status_map: dict, row_cls) -> dict:
+        name = data.get("name", "")
+        server_type = data.get("type", "stdio")
+        if server_type == "stdio":
+            desc = f"{data.get('command', '')} {' '.join(data.get('args', []))}".strip()
+        else:
+            desc = data.get("url", "")
+        enabled = bool(data.get("enabled", True))
+        st = status_map.get(name)
+        if not global_on or st is None:
+            badge, tone = "已关闭", "off"
+        elif st.get("state") == "auth_expired":
+            badge, tone = "授权失效", "danger"
+        elif not enabled:
+            badge, tone = "已关闭", "off"
+        else:
+            badge, tone = _McpListBridge._state_badge(st.get("state", "disabled"))
+
+        auth_item = None
+        if (data.get("auth") or {}).get("type") == "oauth":
+            authorized = row_cls._has_oauth_token(data)
+            auth_item = {
+                "label": "解绑" if authorized else "授权",
+                "action": f"mcp:unbind:{name}" if authorized else f"mcp:authorize:{name}",
+                "danger": authorized,
+            }
+
+        cred_item = None
+        cred = data.get("credential")
+        if isinstance(cred, dict) and cred:
+            bridge = self._mcp_bridge()
+            plugin = bridge._credential_plugin(name) if bridge is not None else ""
+            value = ""
+            if plugin:
+                try:
+                    from app.tools.mcp_tools import get_credential
+
+                    value = get_credential(plugin, name) or ""
+                except Exception:  # noqa: BLE001
+                    value = ""
+            cred_item = {
+                "label": cred.get("label") or "Key",
+                "placeholder": cred.get("placeholder") or "粘贴 Key 后自动保存",
+                "value": value,
+                "get_url": cred.get("getUrl") or "",
+            }
+
+        return {
+            # 前缀须与 _mcp_values / _write_mcp_value 的 ``mcp_on:`` 对齐，
+            # 否则开关点击的写入会被分发器忽略（点了没反应）
+            "key": f"mcp_on:{name}",
+            "name": name,
+            "icon": self._mcp_icon_uri(data),
+            "desc": desc,
+            "badge": badge,
+            "tone": tone,
+            "tokens": "",
+            "checked": enabled,
+            "editable": row_cls._is_user_added(data),
+            "auth": auth_item,
+            "cred": cred_item,
+            "search": f"{name} {desc} {server_type}",
+        }
+
+    _MCP_ICON_CACHE: dict = {}
+
+    @classmethod
+    def _mcp_icon_uri(cls, data: dict) -> str:
+        """插件图标 → PNG data URI（网页 <img> 用），按名称+主题缓存"""
+        from app.widgets.cards.settings.mcp_setting_card import _resolve_mcp_server_icon
+
+        name = data.get("name", "")
+        try:
+            from qfluentwidgets import isDarkTheme
+
+            key = (name, bool(isDarkTheme()))
+        except Exception:  # noqa: BLE001
+            key = (name, False)
+        if key in cls._MCP_ICON_CACHE:
+            return cls._MCP_ICON_CACHE[key]
+        uri = ""
+        try:
+            icon = _resolve_mcp_server_icon(data)
+            if icon is not None:
+                import base64
+
+                from PyQt5.QtCore import QBuffer, QIODevice
+
+                pix = icon.pixmap(26, 26)
+                if not pix.isNull():
+                    buf = QBuffer()
+                    buf.open(QIODevice.WriteOnly)
+                    if pix.save(buf, "PNG"):
+                        uri = "data:image/png;base64," + base64.b64encode(
+                            bytes(buf.data())
+                        ).decode("ascii")
+                    buf.close()
+        except Exception:  # noqa: BLE001 - 图标失败不影响列表
+            uri = ""
+        cls._MCP_ICON_CACHE[key] = uri
+        return uri
+
+    def _mcp_values(self) -> dict:
+        bridge = self._mcp_bridge()
+        values = {"mcp_global": bool(self.cfg.mcp_enabled.value)}
+        if bridge is not None:
+            for s in bridge._get_servers():
+                name = s.get("name", "")
+                if name:
+                    values[f"mcp_on:{name}"] = bool(s.get("enabled", True))
+        return values
+
+    def _write_mcp_value(self, key: str, value: str) -> None:
+        bridge = self._mcp_bridge()
+        if bridge is None:
+            return
+        if key == "mcp_global":
+            bridge._on_global_switch(str(value).lower() == "true")
+            return
+        if key.startswith("mcp_on:"):
+            bridge._on_enabled_changed(key.split(":", 1)[1], str(value).lower() == "true")
+            return
+        if key.startswith("mcp_cred:"):
+            bridge._write_credential(key.split(":", 1)[1], value)
+
+    def _mcp_action_dispatch(self, action: str) -> None:
+        bridge = self._mcp_bridge()
+        if bridge is None:
+            return
+        if action == "mcp:add":
+            self.showAddCard.emit()
+            return
+        if action.startswith("mcp:edit:"):
+            bridge._show_edit_dialog(action.split(":", 2)[2])
+        elif action.startswith("mcp:delete:"):
+            bridge._on_remove_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:authorize:"):
+            bridge._on_authorize_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:cancel:"):
+            bridge._on_cancel_authorize(action.split(":", 2)[2])
+        elif action.startswith("mcp:unbind:"):
+            bridge._on_unbind_server(action.split(":", 2)[2])
+        elif action.startswith("mcp:getkey:"):
+            bridge._open_get_url(action.split(":", 2)[2])
+
+    # ── Hooks 页数据/动作（Servo 列表）───────────────────────
+
+    def _hook_manager_of(self):
+        bridge = self.__dict__.get("hookListCard")
+        return getattr(bridge, "_hook_manager", None)
+
+    def _hooks_schema(self) -> dict:
+        from app.widgets.cards.settings.hook_setting_card import (
+            HOOK_EVENT_DISPLAY_NAMES,
+            HOOK_EVENT_ORDER,
+            hook_effective_command,
+        )
+
+        hm = self._hook_manager_of()
+        grouped = hm.get_all_hooks_grouped() if hm is not None else {"plugin": {}, "skill": {}, "user": {}}
+
+        source_tone = {"plugin": "plugin", "skill": "skill", "user": "user"}
+        type_label = {"command": "CMD", "http": "HTTP", "python": "PY", "prompt": "PROMPT"}
+        groups = []
+        data_by_id = {}
+        for event in HOOK_EVENT_ORDER:
+            items = []
+            for source in ("plugin", "skill", "user"):
+                for hook in grouped.get(source, {}).get(event, []) or []:
+                    hook = dict(hook)
+                    hook_id = hook.get("id", "")
+                    if not hook_id:
+                        continue
+                    hook["_event"] = event
+                    hook["_source_type"] = source
+                    data_by_id[hook_id] = hook
+                    command = hook_effective_command(hook)
+                    source_name = hook.get("_display_name") or ("自定义" if source == "user" else source)
+                    if source == "user":
+                        source_name = "自定义"
+                    tags = [
+                        {
+                            "text": source_name[:14] + ("…" if len(source_name) > 14 else ""),
+                            "tone": source_tone.get(source, "off"),
+                            "title": source_name,
+                            "wide": True,
+                        },
+                        {
+                            "text": type_label.get(hook.get("type", "command"), str(hook.get("type", "")).upper()),
+                            "tone": hook.get("type", "command"),
+                        },
+                    ]
+                    matcher = hook.get("matcher", "") or ""
+                    if matcher:
+                        tags.append(
+                            {
+                                "text": matcher[:18] + ("…" if len(matcher) > 18 else ""),
+                                "tone": "matcher",
+                                "title": matcher,
+                            }
+                        )
+                    if hook.get("commandWindows"):
+                        tags.append({"text": "Win", "tone": "win"})
+                    is_system = bool(hook.get("_is_system_plugin"))
+                    actions = [
+                        {"label": "编辑", "action": f"hook:edit:{hook_id}"},
+                        {
+                            "label": "删除",
+                            "action": f"hook:delete:{hook_id}",
+                            "danger": True,
+                            "disabled": is_system,
+                            "hint": "系统级 Hook 不可删除" if is_system else "",
+                        },
+                    ]
+                    items.append(
+                        {
+                            "key": f"hook:{hook_id}",
+                            "label": command,
+                            "checked": bool(hook.get("enabled", True)),
+                            "tags": tags,
+                            "actions": actions,
+                            "search": " ".join(
+                                [
+                                    event,
+                                    HOOK_EVENT_DISPLAY_NAMES.get(event, ""),
+                                    command,
+                                    matcher,
+                                    source_name,
+                                    str(hook.get("type", "")),
+                                ]
+                            ),
+                        }
+                    )
+            if items:
+                groups.append(
+                    {
+                        "key": event,
+                        "label": f"Event: {event}",
+                        "badge": HOOK_EVENT_DISPLAY_NAMES.get(event, ""),
+                        "items": items,
+                    }
+                )
+        self._hook_data_by_id = data_by_id
+
+        total = sum(len(g["items"]) for g in groups)
+        off = sum(1 for g in groups for it in g["items"] if not it["checked"])
+        return {
+            "sections": [
+                {
+                    # 页面标题已是「Hooks」，区块不再重复一层标题
+                    "title": "",
+                    "desc": "按触发事件分组；开关即时生效，添加与编辑沿用原卡片",
+                    "rows": [
+                        {
+                            "type": "hooks",
+                            "key": "hooks_list",
+                            "groups": groups,
+                            "search_placeholder": "搜索事件 / 命令 / matcher / 来源",
+                            "empty": "暂无 Hooks，点「添加」创建",
+                            "add_label": "添加",
+                            "add_action": "hook:add",
+                            "total_text": f"共 {total} 个 · 停用 {off} 个",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _hooks_values(self) -> dict:
+        hm = self._hook_manager_of()
+        if hm is None:
+            return {}
+        values = {}
+        grouped = hm.get_all_hooks_grouped()
+        for source in ("plugin", "skill", "user"):
+            for hooks in (grouped.get(source) or {}).values():
+                for hook in hooks or []:
+                    hook_id = hook.get("id", "")
+                    if hook_id:
+                        values[f"hook:{hook_id}"] = bool(hook.get("enabled", True))
+        return values
+
+    def _write_hook_value(self, key: str, value: str) -> None:
+        if not key.startswith("hook:"):
+            return
+        hook_id = key.split(":", 1)[1]
+        enabled = str(value).lower() == "true"
+        hm = self._hook_manager_of()
+        if hm is None:
+            return
+        hm.toggle_hook_by_id(hook_id, enabled)
+        self.hookToggled.emit(hook_id, enabled)
+
+    def _hook_action_dispatch(self, action: str) -> None:
+        if action == "hook:add":
+            self.showAddHookCard.emit()
+            return
+        if action.startswith("hook:edit:"):
+            self._hook_edit(action.split(":", 2)[2])
+            return
+        if action.startswith("hook:delete:"):
+            self._hook_delete(action.split(":", 2)[2])
+
+    def _hook_edit(self, hook_id: str) -> None:
+        hook = (self.__dict__.get("_hook_data_by_id") or {}).get(hook_id)
+        if hook is None:
+            return
+        self.showEditHookCard.emit(hook_id, dict(hook))
+
+    def _hook_delete(self, hook_id: str) -> None:
+        from PyQt5.QtGui import QCursor
+
+        from app.widgets.common_dialogs import ConfirmDialog
+        from app.widgets.simple_hover_tooltip import show_immediate_tooltip
+
+        hm = self._hook_manager_of()
+        if hm is None:
+            return
+        hook = (self.__dict__.get("_hook_data_by_id") or {}).get(hook_id) or {}
+        if hook.get("_is_system_plugin"):
+            show_immediate_tooltip(self, "系统级 Hook 不可删除", QCursor.pos(), duration_ms=1800)
+            return
+
+        from app.widgets.cards.settings.hook_setting_card import (
+            HOOK_EVENT_DISPLAY_NAMES,
+            hook_effective_command,
+        )
+
+        event = hook.get("_event", "")
+        command = hook_effective_command(hook)
+        content = "确定要删除此 Hook 吗？"
+        if event:
+            content += f"\n触发事件: {HOOK_EVENT_DISPLAY_NAMES.get(event, event)}"
+        if command:
+            content += f"\n命令: {command[:60] + ('…' if len(command) > 60 else '')}"
+
+        confirmed = [False]
+        dialog = ConfirmDialog(
+            title="删除 Hook",
+            content=content,
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.__setitem__(0, True))
+        dialog.exec_()
+        if not confirmed[0]:
+            return
+
+        if not hm.delete_hook_by_id(hook_id):
+            show_immediate_tooltip(self, "删除失败", QCursor.pos(), duration_ms=1800)
+            return
+        self._refresh_hooks_page()
+        self.hooksChanged.emit()
+
+    def _refresh_hooks_page(self) -> None:
+        bridge = self.__dict__.get("hookListCard")
+        if bridge is not None:
+            bridge._refresh(reload=True)
+
+    def _hook_add(
+        self,
+        event: str,
+        command: str,
+        matcher: str = "",
+        hook_type: str = "command",
+        enabled: bool = True,
+        commandWindows: str = "",
+        statusMessage: str = "",
+    ) -> None:
+        """添加新 hook（写入 user-custom hooks 文件；编辑卡保存路径复用）"""
+        import json
+        from uuid import uuid4
+
+        hook_id = uuid4().hex
+        hook_entry = {
+            "id": hook_id,
+            "type": hook_type,
+            "command": command,
+            "matcher": matcher or "",
+            "enabled": enabled,
+        }
+        if commandWindows:
+            hook_entry["commandWindows"] = commandWindows
+        if statusMessage:
+            hook_entry["statusMessage"] = statusMessage
+        if hook_type == "python":
+            hook_entry["function"] = command
+        elif hook_type == "http":
+            hook_entry["url"] = command
+        elif hook_type == "prompt":
+            hook_entry["prompt"] = command
+
+        bridge = self.__dict__.get("hookListCard")
+        config_file = getattr(bridge, "_hooks_config_file", None)
+        if config_file is None:
+            return
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        if config_file.exists():
+            try:
+                with open(config_file, "r", encoding="utf-8") as f:
+                    config = json.load(f)
+            except Exception:  # noqa: BLE001 - 损坏配置按空重建
+                config = {}
+        else:
+            config = {"hooks": {}}
+        raw_hooks = config.get("hooks", config)
+        raw_hooks.setdefault(event, []).append({"matcher": matcher or "", "hooks": [hook_entry]})
+        with open(config_file, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2, ensure_ascii=False)
+
+        hm = self._hook_manager_of()
+        if hm is not None:
+            hm.reload_global_hooks(str(config_file))
+        self._refresh_hooks_page()
+        self.hooksChanged.emit()
+
+    @staticmethod
+    def _lsp_manager():
+        try:
+            from app.core.lsp.lsp_manager import get_lsp_manager
+
+            return get_lsp_manager()
+        except Exception as e:  # noqa: BLE001 - LSP 子系统不可用不影响设置页
+            logger.debug(f"[LLMSettingsCard] LSP 管理器不可用: {e}")
+            return None
+
+    def _lsp_gate_key(self, client) -> str:
+        """门禁待确认态的 gate key（口径与 mcp_lsp_safety.server_key 一致）"""
+        try:
+            from app.core.tools.mcp_lsp_safety import (
+                config_hash,
+                is_pending_confirm_by_key,
+                is_session_denied,
+                server_key,
+            )
+
+            cfg = getattr(client, "config", None)
+            if cfg is None:
+                return ""
+            cmd = getattr(cfg, "command", None)
+            args = getattr(cfg, "args", None)
+            chash = config_hash(cmd, ([cmd] if cmd else []) + list(args or []))
+            key = server_key(
+                "lsp",
+                getattr(cfg, "plugin_name", "") or "",
+                getattr(cfg, "name", "") or "",
+                chash,
+            )
+            if is_session_denied(key):
+                return ""
+            return key if is_pending_confirm_by_key(key) else ""
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[LLMSettingsCard] LSP 门禁查询失败: {e}")
+            return ""
+
+    def _lsp_items(self) -> list:
+        mgr = self._lsp_manager()
+        clients = getattr(mgr, "_clients", None) if mgr is not None else None
+        if not clients:
+            return []
+        items = []
+        for name, client in clients.items():
+            cfg = getattr(client, "config", None)
+            exts = list(getattr(cfg, "extension_to_language", {}) or {})
+            installed = False
+            try:
+                installed = bool(client.is_command_available())
+            except Exception:  # noqa: BLE001
+                installed = False
+            running = bool(getattr(client, "is_running", False))
+            if running:
+                badge, tone = "运行中", "ok"
+            elif not installed:
+                badge, tone = "未安装", "warn"
+            else:
+                badge, tone = "未启动", "off"
+            actions = []
+            hint = "" if installed else str(getattr(cfg, "install_hint", "") or "")
+            if hint:
+                actions.append({"label": "安装", "action": f"lsp_install:{name}"})
+            gate = self._lsp_gate_key(client)
+            if gate and not running:
+                actions.append({"label": "放行", "action": f"lsp_allow:{gate}"})
+            items.append(
+                {
+                    "key": f"lsp:{name}",
+                    "label": name,
+                    "detail": ", ".join(exts),
+                    "badge": badge,
+                    "tone": tone,
+                    "actions": actions,
+                    "switch": False,
+                }
+            )
+        return items
+
+    def _lsp_schema(self) -> dict:
+        items = self._lsp_items()
+        rows = [
+            {
+                "type": "switch",
+                "key": "lsp_auto_diag",
+                "title": "自动诊断",
+                "desc": "打开文件后自动请求语言服务器做诊断",
+            }
+        ]
+        if items:
+            rows.append(
+                {
+                    "type": "list",
+                    "key": "lsp_servers",
+                    "title": "语言服务器",
+                    "items": items,
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "type": "status",
+                    "key": "lsp_empty",
+                    "text": "暂无 LSP 服务器。安装带 LSP 能力的插件后会自动出现在这里。",
+                }
+            )
+        # 页面标题已显示「LSP」，区块标题不再重复
+        return {"sections": [{"title": "", "desc": "语言服务器状态、安装与门禁放行", "rows": rows}]}
+
+    def _lsp_values(self) -> dict:
+        return {"lsp_auto_diag": bool(self.cfg.lsp_auto_diagnose.value)}
+
+    def _write_lsp_auto_diag(self, raw: str) -> None:
+        value = str(raw).lower() == "true"
+        if bool(self.cfg.lsp_auto_diagnose.value) != value:
+            self.cfg.set(self.cfg.lsp_auto_diagnose, value, save=True)
+
+    def _lsp_actions(self) -> dict:
+        return {
+            "lsp_refresh": self._lsp_refresh,
+            "*": self._lsp_action_dispatch,
+        }
+
+    def _lsp_refresh(self) -> None:
+        section = getattr(self, "lspWebSection", None)
+        if section is not None:
+            section.set_schema(self._lsp_schema())
+
+    def _lsp_action_dispatch(self, action: str) -> None:
+        """``lsp_install:名称`` / ``lsp_allow:gate_key`` 这类带参动作"""
+        if action.startswith("lsp_install:"):
+            self._lsp_install(action.split(":", 1)[1])
+        elif action.startswith("lsp_allow:"):
+            self._lsp_allow(action.split(":", 1)[1])
+
+    def _lsp_install(self, name: str) -> None:
+        """安装 LSP 服务器：复用原卡的 pip→uv 替换与确认框"""
+        from qfluentwidgets import Dialog, InfoBar, InfoBarPosition
+
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        mgr = self._lsp_manager()
+        client = (getattr(mgr, "_clients", {}) or {}).get(name)
+        hint = str(getattr(getattr(client, "config", None), "install_hint", "") or "")
+        bar_parent = TabManagerWindow.get_instance() or self.window()
+        if not hint:
+            InfoBar.warning(
+                title="安装命令不可用",
+                content=f"LSP 服务器「{name}」未提供安装命令。",
+                orient=Qt.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP,
+                duration=5000,
+                parent=bar_parent,
+            )
+            return
+        import shutil
+
+        cmd = hint
+        if cmd.startswith("pip "):
+            pkg = cmd[4:]
+            if shutil.which("uv"):
+                cmd = f"uv pip {pkg}"
+            elif not shutil.which("pip"):
+                cmd = f'"{sys.executable}" -m pip {pkg}'
+        dialog = Dialog(
+            f"安装 LSP 服务器 — {name}",
+            f"即将在终端中执行以下安装命令：\n\n    {cmd}\n\n安装完成后请回到本页刷新。\n\n是否继续？",
+            self.window(),
+        )
+        dialog.yesButton.setText("确定")
+        dialog.cancelButton.setText("取消")
+        dialog.setContentCopyable(True)
+        if not dialog.exec_():
+            return
+        try:
+            from app.utils.terminal_launcher import launch_in_terminal
+
+            launch_in_terminal(cmd)
+        except Exception as e:  # noqa: BLE001 - 启动终端失败只提示
+            logger.warning(f"[LLMSettingsCard] 启动安装终端失败: {e}")
+            InfoBar.error(
+                title="无法启动终端",
+                content=str(e),
+                position=InfoBarPosition.BOTTOM,
+                duration=4000,
+                parent=bar_parent,
+            )
+
+    def _lsp_allow(self, gate_key: str) -> None:
+        """门禁放行：写白名单并尝试启动该服务器"""
+        try:
+            from app.core.tools.mcp_lsp_safety import confirm_by_key
+
+            confirm_by_key(gate_key, allow=True)
+            logger.info(f"[LLMSettingsCard] LSP 门禁放行: {gate_key}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] LSP 门禁写入失败: {e}")
+            return
+        try:
+            import asyncio
+
+            mgr = self._lsp_manager()
+            loop = getattr(mgr, "_loop", None) if mgr is not None else None
+            if mgr is not None and loop is not None:
+                for client in (getattr(mgr, "_clients", {}) or {}).values():
+                    name = getattr(getattr(client, "config", None), "name", "") or ""
+                    if name and gate_key.endswith(f":{name}"):
+                        asyncio.run_coroutine_threadsafe(client.start(), loop)
+                        break
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[LLMSettingsCard] 放行后启动失败: {e}")
+        self._lsp_refresh()
+
+    @staticmethod
+    def _plugin_manager():
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        return PluginManager.get_instance()
+
+    def _component_items(self, plugin: str, component: str) -> list:
+        """某组件下的细项（含被停用的，从禁用集补回）"""
+        from app.plugins.component_items import ComponentItem, list_component_items
+
+        try:
+            items = list(list_component_items(plugin, component))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 枚举细项失败 {plugin}:{component}: {e}")
+            return []
+        try:
+            disabled = self._plugin_manager().disabled_items(plugin, component)
+        except Exception:  # noqa: BLE001
+            disabled = []
+        if disabled:
+            have = {it.id for it in items}
+            for name in disabled:
+                if name not in have:
+                    items.append(ComponentItem(id=name))
+            items.sort(key=lambda it: it.id)
+        return items
+
+    def _component_item_children(self, plugin: str, component: str) -> list:
+        try:
+            pm = self._plugin_manager()
+        except Exception:  # noqa: BLE001
+            return []
+        children = []
+        for item in self._component_items(plugin, component):
+            key = f"item:{plugin}:{component}:{item.id}"
+            try:
+                enabled = bool(pm.is_item_enabled(plugin, component, item.id))
+            except Exception:  # noqa: BLE001
+                enabled = True
+            children.append(
+                {
+                    "key": key,
+                    "id": item.id,
+                    "label": item.display_label,
+                    "detail": item.description,
+                    "switch": True,
+                    "checked": enabled,
+                }
+            )
+        return children
+
+    def _write_component_value(
+        self, tab_id: str, components: tuple, key: str, raw: str
+    ) -> None:
+        """开关回写：comp:插件:组件 / item:插件:组件:细项"""
+        value = str(raw).lower() == "true"
+        section = self.__dict__.get(f"{tab_id}WebSection")
+        try:
+            pm = self._plugin_manager()
+            if key.startswith("comp:"):
+                _, plugin, component = key.split(":", 2)
+                if bool(pm.is_component_enabled(plugin, component)) == value:
+                    return
+                pm.set_component_enabled(plugin, component, value)
+            elif key.startswith("item:"):
+                _, plugin, component, item_id = key.split(":", 3)
+                if bool(pm.is_item_enabled(plugin, component, item_id)) == value:
+                    return
+                if value and not pm.is_component_enabled(plugin, component):
+                    # 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
+                    pm.set_component_enabled(plugin, component, True)
+                    self._push_component_value(f"comp:{plugin}:{component}", True)
+                pm.set_item_enabled(plugin, component, item_id, value)
+            else:
+                return
+        except Exception as e:  # noqa: BLE001 - 写失败必须把开关拉回去
+            logger.warning(f"[LLMSettingsCard] 写入组件开关失败 {key}: {e}")
+            if section is not None:
+                section.push_value(key, not value)
+            return
+        self._defer_plugin_hot_reload(key, value)
+
+    def _push_component_value(self, key: str, value: bool) -> None:
+        section = self._components_section_for(key)
+        if section is not None:
+            section.push_value(key, value)
+
+    def _components_section_for(self, key: str):
+        """按 comp:/item: 键里的组件名找到归属分页的网页区块"""
+        parts = key.split(":")
+        component = parts[2] if len(parts) > 2 else ""
+        tab = "context" if component in ("context_tiers", "budget_resolvers") else component
+        return self.__dict__.get(f"{tab}WebSection")
+
+    def _defer_plugin_hot_reload(self, key: str, value: bool) -> None:
+        """热重载挪到下一轮事件循环：同步做会卡住开关动画"""
+        from PyQt5.QtCore import QTimer
+
+        QTimer.singleShot(0, lambda: self._run_plugin_hot_reload(key, value))
+
+    def _run_plugin_hot_reload(self, key: str, value: bool) -> None:
+        self._suppress_plugin_changed = True
+        try:
+            from app.core.services.plugin_host_service import PluginHostService
+
+            service = PluginHostService.get_instance()
+            if key.startswith("comp:"):
+                _, plugin, component = key.split(":", 2)
+                service.on_plugin_component_toggled(plugin, component, value)
+                # 开启方向热重载后工具注册才回来：重新枚举该组件细项
+                if value:
+                    self._push_component_items(plugin, component)
+            elif key.startswith("item:"):
+                _, plugin, component, item_id = key.split(":", 3)
+                service.on_plugin_item_toggled(plugin, component, item_id, value)
+                self._push_component_items(plugin, component)
+        except Exception as e:  # noqa: BLE001 - 热重载失败只记日志
+            logger.warning(f"[LLMSettingsCard] 插件热重载失败 {key}: {e}")
+        finally:
+            self._suppress_plugin_changed = False
+
+    def _push_component_items(self, plugin: str, component: str) -> None:
+        """热重载后就地刷新该组件的细项（不整页重建，避免开关后页面闪一帧）"""
+        section = self._components_section_for(f"comp:{plugin}:{component}")
+        if section is None:
+            return
+        try:
+            pm = self._plugin_manager()
+            if not pm.is_component_enabled(plugin, component):
+                return  # 关闭后工具已注销，枚举必为空，保留原列表
+        except Exception:  # noqa: BLE001
+            return
+        section.set_children(
+            f"comp:{plugin}:{component}", self._component_item_children(plugin, component)
+        )
+
+    # ── 技能页（Servo 渲染）─────────────────────────────────
+
+    def _ensure_skills(self, force: bool = False) -> list:
+        """技能发现缓存：扫盘约 90ms，只在首次/强制刷新时付"""
+        if force or self._skills_cache is None:
+            try:
+                self._skills_cache = discover_skills()
+            except Exception as e:  # noqa: BLE001 - 扫盘失败按空列表兜底
+                logger.warning(f"[LLMSettingsCard] 技能发现失败: {e}")
+                self._skills_cache = []
+        return self._skills_cache
+
+    def _skills_schema(self) -> dict:
+        groups = build_skill_groups(self._ensure_skills())
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        items = []
+        total = 0
+        on = 0
+        for name, is_system, skills in groups:
+            rows = []
+            for skill in skills:
+                checked = skill["name"] in enabled
+                total += 1
+                on += int(checked)
+                rows.append(
+                    {
+                        "key": f"skill:{skill['name']}",
+                        "label": skill["name"],
+                        "detail": skill.get("description", ""),
+                        "checked": checked,
+                    }
+                )
+            items.append(
+                {
+                    "key": f"group:{name}",
+                    "label": name,
+                    "badge": "系统" if is_system else "用户",
+                    "tone": "off" if is_system else "ok",
+                    "items": rows,
+                }
+            )
+
+        if not items:
+            rows = [
+                {
+                    "type": "status",
+                    "key": "empty",
+                    "text": "暂无技能。安装带技能的插件后会自动出现在这里。",
+                }
+            ]
+        else:
+            rows = [
+                {
+                    "type": "badge",
+                    "key": "skills_summary",
+                    "label": "已启用",
+                    "text": self._skills_summary_text(on, total),
+                    "tone": "ok",
+                },
+                {
+                    "type": "groups",
+                    "key": "skills",
+                    "search_placeholder": "搜索技能名 / 描述 / 来源",
+                    "total_text": f"{total} 个技能 · {len(items)} 个来源",
+                    "empty": "没有匹配的技能",
+                    "groups": items,
+                },
+            ]
+        # 页面标题已显示「技能」，区块标题不再重复
+        return {"sections": [{"title": "", "desc": "选择要注入的技能", "rows": rows}]}
+
+    def _skills_summary_text(self, on: int, total: int) -> str:
+        enabled = list(self.cfg.llm_enabled_skills.value or [])
+        tokens = estimate_enabled_skills_tokens(enabled) if enabled else 0
+        return f"{on}/{total} · ~{tokens:,} tokens"
+
+    def _skills_values(self) -> dict:
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        return {f"skill:{s['name']}": s["name"] in enabled for s in self._ensure_skills()}
+
+    def _skill_detail(self, name: str) -> dict:
+        """技能详情：SKILL.md 渲染后的 HTML + 目录内配套文件清单"""
+        from pathlib import Path
+
+        entry = next((s for s in self._ensure_skills() if s["name"] == name), None)
+        if entry is None:
+            return {"error": "技能不存在"}
+        if not entry.get("path"):
+            return {"error": "技能目录不存在"}
+        root = Path(entry["path"])
+        if not root.is_dir():
+            return {"error": "技能目录不存在", "path": str(root)}
+        md_file = root / "SKILL.md"
+        if not md_file.is_file():
+            md_file = root / "skill.md"
+        content = ""
+        if md_file.is_file():
+            try:
+                content = md_file.read_text(encoding="utf-8")
+            except Exception as e:  # noqa: BLE001
+                content = f"读取技能内容失败：{e}"
+        return {
+            "name": name,
+            "description": entry.get("description", ""),
+            "path": str(root),
+            "skill_md": md_file.name if md_file.is_file() else "SKILL.md",
+            "text": content,
+            "html": self._render_skill_markdown(content, root),
+            "files": self._skill_files(root),
+        }
+
+    def _skill_action(self, action: str) -> None:
+        """技能详情里的外链：交给系统浏览器，不在设置页内导航"""
+        if not action.startswith("skill:open:"):
+            return
+        url = action[len("skill:open:") :]
+        if not url.lower().startswith(("http://", "https://", "mailto:")):
+            return
+        try:
+            import webbrowser
+
+            webbrowser.open(url)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 打开链接失败 {url}: {e}")
+
+    def _skill_file(self, name: str, rel: str) -> dict:
+        """读取技能目录内单个文件（文本预览，256KB 上限，二进制不返回内容）"""
+        from pathlib import Path
+
+        entry = next((s for s in self._ensure_skills() if s["name"] == name), None)
+        if entry is None:
+            return {"error": "技能不存在"}
+        if not entry.get("path"):
+            return {"error": "技能目录不存在"}
+        root = Path(entry["path"]).resolve()
+        target = (root / rel).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return {"error": "非法路径"}
+        if not target.is_file():
+            return {"error": "文件不存在"}
+        try:
+            size = target.stat().st_size
+        except OSError:
+            size = 0
+        if size > 256 * 1024:
+            return {"size": size, "truncated": True, "text": ""}
+        suffix = target.suffix.lower()
+        if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"}:
+            import base64
+
+            mimes = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".gif": "image/gif",
+                ".webp": "image/webp",
+                ".svg": "image/svg+xml",
+                ".bmp": "image/bmp",
+            }
+            data = target.read_bytes()
+            mime = mimes.get(suffix, "application/octet-stream")
+            return {
+                "size": size,
+                "image": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
+            }
+        data = target.read_bytes()
+        if b"\x00" in data[:4096]:
+            return {"size": size, "binary": True}
+        text = data.decode("utf-8", errors="replace")
+        result = {"size": size, "text": text}
+        if suffix in {".md", ".markdown"}:
+            result["html"] = CapabilityActions._render_skill_markdown(text, root)
+        return result
+
+    @staticmethod
+    def _render_skill_markdown(text: str, root=None) -> str:
+        """SKILL.md → 净化后的 HTML（去掉 frontmatter 与 style/script，内联本地图片）"""
+        import re
+        from html import escape
+
+        body = text or ""
+        if body.startswith("---"):
+            parts = body.split("---", 2)
+            if len(parts) >= 3:
+                body = parts[2].lstrip("\n")
+        try:
+            import markdown
+
+            html = markdown.Markdown(
+                extensions=["fenced_code", "nl2br", "tables"], output_format="html5"
+            ).convert(body)
+        except Exception:  # noqa: BLE001 - 渲染失败退回纯文本
+            return f"<pre>{escape(body)}</pre>"
+        html = re.sub(r"<\s*style\b[^>]*>.*?<\s*/\s*style\s*>", "", html, flags=re.I | re.S)
+        try:
+            from app.widgets.card_render_core import _sanitize_widget_html
+
+            html = _sanitize_widget_html(html) or f"<pre>{escape(body)}</pre>"
+        except Exception:  # noqa: BLE001 - 净化器不可用时只给纯文本
+            return f"<pre>{escape(body)}</pre>"
+        if root is not None:
+            html = CapabilityActions._inline_skill_images(html, root)
+        return html
+
+    @staticmethod
+    def _inline_skill_images(html: str, root) -> str:
+        """把技能目录内的相对图片改成 data URI（Servo 文档在临时目录，相对路径取不到）"""
+        import base64
+        import re
+        from pathlib import Path
+        from urllib.parse import unquote
+
+        try:
+            base = Path(root).resolve()
+        except Exception:  # noqa: BLE001
+            return html
+        mimes = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+            ".svg": "image/svg+xml",
+            ".bmp": "image/bmp",
+        }
+        pattern = re.compile(r'(<img\b[^>]*\bsrc=["\'])([^"\']+)(["\'])', re.I)
+
+        def repl(match):
+            src = unquote(match.group(2))
+            if src.startswith(("data:", "http://", "https://", "file:", "//")):
+                return match.group(0)
+            try:
+                path = (base / src).resolve()
+                path.relative_to(base)
+                if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+                    return match.group(0)
+                mime = mimes.get(path.suffix.lower())
+                if not mime:
+                    return match.group(0)
+                data = base64.b64encode(path.read_bytes()).decode("ascii")
+                return f"{match.group(1)}data:{mime};base64,{data}{match.group(3)}"
+            except Exception:  # noqa: BLE001 - 单张图失败不影响正文
+                return match.group(0)
+
+        return pattern.sub(repl, html)
+
+    @staticmethod
+    def _skill_files(root) -> list:
+        """技能目录内文件清单（相对路径 + 字节数，最多 200 个）"""
+        files = []
+        try:
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root)
+                if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                files.append({"path": rel.as_posix(), "size": size})
+                if len(files) >= 1000:
+                    break
+        except Exception:  # noqa: BLE001 - 目录不可读时返回空清单
+            pass
+        return files
+
+    def _skills_signature(self) -> tuple:
+        enabled = tuple(sorted(self.cfg.llm_enabled_skills.value or []))
+        names = tuple(sorted(s["name"] for s in self._ensure_skills()))
+        return (enabled, names)
+
+    def _refresh_skills_page(self, force: bool = False) -> None:
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        sig = self._skills_signature()
+        if not force and sig == self._skills_sig:
+            return
+        self._skills_sig = sig
+        section.set_schema(self._skills_schema())
+
+    def _sync_skill_states(self) -> None:
+        """轻量同步：只推开关状态与摘要，不重建列表（多窗口/云同步用）"""
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        section.push_values(self._skills_values())
+        self._refresh_skills_summary()
+
+    def _refresh_skills_summary(self) -> None:
+        section = self.__dict__.get("skillsWebSection")
+        if section is None:
+            return
+        enabled = set(self.cfg.llm_enabled_skills.value or [])
+        skills = self._ensure_skills()
+        on = sum(1 for s in skills if s["name"] in enabled)
+        section.set_badge("skills_summary", self._skills_summary_text(on, len(skills)), "ok")
+
+    def _write_skill_value(self, key: str, raw: str) -> None:
+        """技能开关回写：skill:<name> → LLM.EnabledSkills 列表"""
+        if not key.startswith("skill:"):
+            return
+        name = key.split(":", 1)[1]
+        enabled = str(raw).lower() == "true"
+        values = list(self.cfg.llm_enabled_skills.value or [])
+        if enabled and name not in values:
+            values.append(name)
+        elif not enabled and name in values:
+            values.remove(name)
+        else:
+            return
+        try:
+            self.cfg.set(self.cfg.llm_enabled_skills, values, save=False)
+        except Exception as e:  # noqa: BLE001 - 写失败把开关拉回去
+            logger.warning(f"[LLMSettingsCard] 写入技能开关失败 {name}: {e}")
+            section = self.__dict__.get("skillsWebSection")
+            if section is not None:
+                section.push_value(key, not enabled)
+            return
+        self._skills_save_timer().start()
+        self._refresh_skills_summary()
+
+    def _skills_save_timer(self):
+        """技能开关落盘防抖：连续切换只全量写一次配置"""
+        timer = self._skills_save_timer_obj
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(500)
+            timer.timeout.connect(self._save_skills_config)
+            self._skills_save_timer_obj = timer
+        return timer
+
+    @staticmethod
+    def _save_skills_config() -> None:
+        try:
+            Settings.get_instance().save()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 保存技能配置失败: {e}")
+
+
+
+class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     """大模型设置卡片 - 固定边框 + 垂直列表布局"""
 
     # 左侧导航分组：(分组标题, ((tab_id, 显示名, 图标源), ...))
@@ -437,22 +2224,20 @@ class LLMSettingsCard(SystemCardFrame):
     # 插件注册的独立配置大 tab（register_settings_tab）动态插到「插件」项之后
     NAV_GROUPS = (
         (
+            "账户",
+            (("personal", "个人信息", AppIcon.PEOPLE),),
+        ),
+        (
             "模型与对话",
             (
                 ("provider", "供应商", "大模型"),
-                ("agents", "智能体", "智能体"),
                 ("context", "上下文", "上下文"),
-                ("skills", "技能", "技能"),
             ),
         ),
         (
             "插件与集成",
             (
                 ("plugins", "插件设置", AppIcon.APPLICATION),
-                ("tools", "工具", "工具"),
-                ("hooks", "Hooks", "hooks"),
-                ("mcp", "MCP", "MCP"),
-                ("lsp", "LSP", "lsp"),
             ),
         ),
         (
@@ -474,15 +2259,10 @@ class LLMSettingsCard(SystemCardFrame):
 
     # 搜索常用设置词无需提前构造各页的卡片。
     _NAV_KEYWORDS = {
-        "provider": "模型 API Key 密钥 加密 Gitee 账号 OAuth",
-        "agents": "agent 启用",
+        "personal": "个人 昵称 账户 云同步 账号 Gitee GitHub 登录 OAuth 头像 手动同步 API Key 密钥 加密",
+        "provider": "模型 API Key 供应商",
         "context": "预算 截断 压缩 落盘",
-        "skills": "skill 启用",
         "plugins": "plugin 配置 权限",
-        "tools": "tool 启用",
-        "hooks": "钩子",
-        "mcp": "服务器",
-        "lsp": "语言服务器 代码诊断",
         "appearance": "主题 深色 浅色 字体 字号 音乐 动效",
         "render": "Servo 网页内核 桌面图形 OpenGL",
         "common": "开机自启 单实例 通知 提示音 锁屏远程 消息身份 Enter 纯 Qt 默认项目目录 工作区",
@@ -505,6 +2285,12 @@ class LLMSettingsCard(SystemCardFrame):
     # config_schema，清单签名不变，下次打开设置的非 force reload 会判定
     # 「无变化」跳过重建。置脏后由 rebuild_plugin_cards 消费为强制重建。
     _plugin_refresh_pending: bool = False
+    # 隐藏期插件热重载同样会让工具/智能体/上下文页过期（见 showEvent 强制刷新）
+    _components_dirty: bool = False
+    # 技能清单/启用集在隐藏期变化：下次显示强制重建技能页
+    _skills_dirty: bool = False
+    # 组件开关自身会广播 plugin_changed；已就地更新细项，不能再排一轮整页重建
+    _suppress_plugin_changed: bool = False
     # 懒构造分页 → 构造方法：首开不同步构建（~340ms 主体），见 _setup_content 注释
     _LAZY_PAGE_BUILDERS = {
         "common": "_build_common_page",
@@ -512,12 +2298,6 @@ class LLMSettingsCard(SystemCardFrame):
         "security": "_build_security_page",
         "appearance": "_build_appearance_page",
         "update": "_build_update_page",
-        "mcp": "_build_mcp_page",
-        "hooks": "_build_hooks_page",
-        # 非首屏轻卡下沉（各 2~6ms + 数十控件）：用户可能整场不进这些页
-        "lsp": "_build_lsp_page",
-        "tools": "_build_tools_page",
-        "agents": "_build_agents_page",
         "context": "_build_context_page",
     }
     closed = pyqtSignal()
@@ -544,7 +2324,7 @@ class LLMSettingsCard(SystemCardFrame):
         self.cfg = Settings.get_instance()
 
         # 左侧导航 + 右侧分页：分区归属见 _setup_content
-        self._current_tab = "provider"
+        self._current_tab = "personal"
         self._nav_frame = None  # _build_side_nav 中创建
         # 插件设置分区指纹：清单未变时跳过「销毁 + 重建」整片插件卡
         # （历史上每次打开设置面板都无条件重建，见 rebuild_plugin_cards）
@@ -559,20 +2339,29 @@ class LLMSettingsCard(SystemCardFrame):
         self._plugin_tab_pages: dict = {}
         # 已"就绪"的分页（首次进入时付一次性准备成本，见 _ensure_page_ready）
         self._page_ready: set[str] = set()
+        # 工具/智能体/上下文页的插件清单指纹：未变化时跳过网页整页重建
+        self._components_sig: dict = {}
+        # 技能页：发现缓存 + 指纹（启用集 + 技能清单），未变化不重建网页
+        self._skills_cache: list | None = None
+        self._skills_sig: tuple | None = None
+        self._skills_dirty: bool = False
+        self._skills_save_timer_obj = None
+        # 旧接口兼容：main_widget 的云同步/技能热重载仍调用 llmSkillsCard
+        self.llmSkillsCard = _SkillsCardShim(self)
 
         self._setup_content()
 
         # 初始化时应用配置中的字体大小和主题样式
         QTimer.singleShot(0, self._refresh_appearance_from_config)
-        # 首屏（服务商页）默认展开已配置的服务商列表
+        # 首屏默认展开个人信息
         # ★ 守卫：测试/快速销毁场景下回调泵出时 popup C++ 对象可能已删
         # （构造越快回调越晚于销毁，2026-10-30 实测 QVBoxLayout deleted）
-        QTimer.singleShot(0, self._expand_provider_page_on_ready)
+        QTimer.singleShot(0, self._expand_personal_page_on_ready)
 
-    def _expand_provider_page_on_ready(self):
-        """singleShot 兜底：展开服务商页（对象已销毁时静默跳过）"""
+    def _expand_personal_page_on_ready(self):
+        """singleShot 兜底：展开个人信息页（对象已销毁时静默跳过）"""
         try:
-            self._expand_page_cards("provider")
+            self._expand_page_cards("personal")
         except RuntimeError:
             return  # C++ 对象已销毁（deleteLater 后事件泵送触发）
 
@@ -582,7 +2371,6 @@ class LLMSettingsCard(SystemCardFrame):
         content_layout.setSpacing(0)
 
         # ── 主体：左侧导航 + 右侧分页 ──
-        tabs = [(tab_id, name) for _group, items in self.NAV_GROUPS for tab_id, name, _icon in items]
         body = QWidget(self)
         body_layout = QHBoxLayout(body)
         body_layout.setContentsMargins(8, 4, 12, 8)
@@ -592,18 +2380,9 @@ class LLMSettingsCard(SystemCardFrame):
         self._pages_stack = QStackedWidget(self)
         self._page_widgets = {}
         self._page_layouts = {}
-        for tab_id, _name in tabs:
-            if tab_id == "plugins":
-                # 两栏各自滚动，直接把插件页布局挂到分页容器。
-                page = QWidget(self)
-                page.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-                page_layout = QVBoxLayout(page)
-                page_layout.setContentsMargins(0, 0, 0, 0)
-            else:
-                page, page_layout = self._make_page()
-            self._page_widgets[tab_id] = page
-            self._page_layouts[tab_id] = page_layout
-            self._pages_stack.addWidget(page)
+        # 首屏、供应商控制器及插件回退页需要常驻，其余滚动区与内容一起按需创建。
+        for tab_id in ("personal", "provider", "plugins"):
+            self._ensure_page_container(tab_id)
         # 页标题固定在滚动区上方，插件工作区共用此处的导航返回入口。
         self._back_btn = QToolButton(self)
         self._back_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -639,38 +2418,40 @@ class LLMSettingsCard(SystemCardFrame):
         self._content_height_lock = _ContentHeightLock(self.scroll_area, self)
         self._update_nav_styles()
 
+        # ════ 个人信息页 ════
+        from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+
+        self.personalInfoPage = PersonalInfoPage(self)
+        self._page_layouts["personal"].addWidget(self.personalInfoPage)
+        # 与供应商页相同的原生加密控制器仅驻留本页，表面由同一云同步面板绘制。
+        self.secretModeCard = SecretModeSettingCard(self)
+        self.secretModeCard.setObjectName("personalCloudEncryptionController")
+        self.secretModeCard.hide()
+        self.personalInfoPage.bind_secret_mode_card(self.secretModeCard)
+        self._page_layouts["personal"].addStretch(1)
+
         # ════ 服务商页 ════
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
         provider_layout = self._page_layouts["provider"]
 
-        # Gitee 账号绑定（保持原默认页顶部位置）
-        # [PERF L3] GiteeCard 链（gateway.auth + requests ~155ms）下沉到构造期局部
-        # import：顶层 import 曾在「点设置同步 import 主卡」时拉链（plan #29 实测
-        # import 909ms 大头之一）。构造时才拉，点开设置的 import 段变快。
-        from app.widgets.cards.settings.gitee_card import GiteeCard
-
-        self.giteeCard = GiteeCard(self)
-        provider_layout.addWidget(self.giteeCard)
-
-        # API Key 加密方式（系统钥匙串 / 密码加密 / 不加密）
-        self.secretModeCard = SecretModeSettingCard(self)
-        provider_layout.addWidget(self.secretModeCard)
-
-        self.llmProviderCard = ProviderListSettingCard(
-            icon=get_icon("大模型"),
-            configItem=self.cfg.llm_saved_providers,
-            defaultProviderItem=self.cfg.llm_selected_model,
-            title="已保存的供应商",
-            content="管理已配置的大模型供应商",
+        # 供应商列表：Servo 渲染
+        self.llmProviderCard = _ProviderListBridge(self)
+        self.providerWebSection = SettingsWebPage(
+            self._provider_schema(),
+            values_provider=lambda: {},
+            writers={},
+            actions={"*": self._provider_action_dispatch},
             parent=self,
-            home=self,
         )
-        provider_layout.addWidget(self.llmProviderCard)
+        provider_layout.addWidget(self.providerWebSection)
         provider_layout.addStretch(1)
 
         # ════ Hooks 页 ════
         # [PERF L3/#34] Hooks 页整体下沉懒构造（同 MCP 页模式）：hook_setting_card
-        # 模块首次加载 + HookListSettingCard 构造实测 ~400ms，随主卡构造启动纯属
-        # 浪费（用户可能整场会话不进 Hooks 页）。首次进页时才构建。
+        # 模块首次加载 + 列表构造实测 ~400ms，随主卡构造启动纯属浪费（用户可能
+        # 整场会话不进 Hooks 页）。首次进页时才构建；列表本体已迁 Servo，
+        # hookListCard 仅为旧接口兼容层（_HookListBridge）。
         self.hookListCard = None
 
         # ════ MCP 页 ════
@@ -687,19 +2468,6 @@ class LLMSettingsCard(SystemCardFrame):
         self.pluginToolCard = None
         self.pluginAgentCard = None
         self.pluginContextCard = None
-
-        # 技能启用（按插件/内置/用户分组，行在展开后分批构建）
-        skills_layout = self._page_layouts["skills"]
-        self.llmSkillsCard = SkillListSettingCard(
-            icon=get_icon("智能体"),
-            configItem=self.cfg.llm_enabled_skills,
-            title="技能启用",
-            content="选择要注入的技能",
-            parent=self,
-            home=self,
-        )
-        skills_layout.addWidget(self.llmSkillsCard)
-        skills_layout.addStretch(1)
 
         # ════ 通用/渲染/安全中心/外观/更新 五页懒构造 ════
         # 首开设置卡只同步构建 provider + 插件类轻页（首屏必需或骨架轻量）；
@@ -729,249 +2497,1851 @@ class LLMSettingsCard(SystemCardFrame):
 
         # 列表形式配置卡片手风琴：展开一个时自动收起其他
         # 懒构造页的卡片在各自 builder 里经 _register_list_card 增量补入
-        self._list_cards = [c for c in (self.llmProviderCard, self.llmSkillsCard) if c is not None]
+        # 供应商/MCP/Hooks 列表均已迁 Servo，当前没有 Qt 手风琴卡
+        self._list_cards = []
         self._apply_list_accordion()
+
+    # ── 供应商页数据/动作（Servo 列表）───────────────────────
+
+    _PROVIDER_ICON_CACHE: dict = {}
+
+    def _provider_bridge(self):
+        bridge = self.__dict__.get("llmProviderCard")
+        return bridge if isinstance(bridge, _ProviderListBridge) else None
+
+    def _provider_schema(self) -> dict:
+        from app.core.modelmeta.provider_profile import resolve_capability_type
+        from app.core.modelmeta.provider_save_plan import filter_disabled_models
+        from app.widgets.cards.settings.provider_setting_card import (
+            _GROUP_COLORS,
+            _GROUP_ORDER,
+            _group_of,
+            capability_sections_for_wall,
+        )
+
+        bridge = self._provider_bridge()
+        providers = bridge._providers() if bridge is not None else {}
+        default_provider = bridge._default_provider() if bridge is not None else ""
+
+        # 同名配置后缀（#2/#3），与 Qt 版同一口径
+        name_groups: dict = {}
+        for cid, info in providers.items():
+            name_groups.setdefault(info.get("provider_name", cid), []).append(cid)
+        suffix_map: dict = {}
+        for cids in name_groups.values():
+            if len(cids) == 1:
+                suffix_map[cids[0]] = 0
+            else:
+                for idx, cid in enumerate(cids):
+                    suffix_map[cid] = idx
+
+        grouped: dict = {}
+        capability_rows: dict = {}
+        for config_id, info in providers.items():
+            cap = resolve_capability_type(info)
+            if cap != "chat":
+                capability_rows.setdefault(cap, []).append((config_id, info))
+                continue
+            group = _group_of(info.get("provider_name", config_id), info)
+            grouped.setdefault(group, []).append((config_id, info))
+
+        def _item(config_id: str, info: dict) -> dict:
+            provider_name = info.get("provider_name", config_id)
+            display_name = info.get("name", "") or provider_name
+            suffix = suffix_map.get(config_id, 0)
+            if suffix >= 1:
+                display_name = f"{display_name} #{suffix + 1}"
+            is_default = (config_id == default_provider) or (
+                provider_name == default_provider
+            )
+            desc = ""
+            models = info.get("模型列表")
+            if isinstance(models, list):
+                enabled = len(filter_disabled_models(models, info))
+                desc = f"{len(models)} 个模型 · {enabled} 启用"
+            dot, dot_title = self._provider_dot(info)
+            return {
+                "key": f"provider:{config_id}",
+                "id": config_id,
+                "name": display_name,
+                "icon": self._provider_icon_uri(provider_name),
+                "letter": self._provider_letter(provider_name),
+                "color": self._provider_color(provider_name),
+                "desc": desc,
+                "dot": dot,
+                "dot_title": dot_title,
+                "default": is_default,
+                "search": f"{display_name} {provider_name} {info.get('模型名称', '')}",
+            }
+
+        groups = []
+        for group in _GROUP_ORDER:
+            rows = grouped.get(group)
+            if not rows:
+                continue
+            groups.append(
+                {
+                    "key": group,
+                    "label": f"{group}（{len(rows)}）",
+                    "color": _GROUP_COLORS.get(group, ""),
+                    "items": [_item(cid, info) for cid, info in rows],
+                }
+            )
+        for cap_type, label in capability_sections_for_wall():
+            rows = capability_rows.get(cap_type)
+            if not rows:
+                continue
+            groups.append(
+                {
+                    "key": cap_type,
+                    "label": f"{label}（{len(rows)}）",
+                    "color": "",
+                    "items": [_item(cid, info) for cid, info in rows],
+                }
+            )
+
+        return {
+            "sections": [
+                {
+                    # 页面标题已是「供应商」，区块不再重复一层标题
+                    "title": "",
+                    "desc": "选择供应商即可将其设为默认供应商。",
+                    "rows": [
+                        {
+                            "type": "providers",
+                            "key": "provider_list",
+                            "groups": groups,
+                            "search_placeholder": "搜索供应商 / 模型",
+                            "empty": "还没有供应商，添加后即可选择模型。",
+                            "add_label": "添加供应商",
+                            "add_action": "provider:add",
+                            "total_text": f"共 {len(providers)} 个",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def _provider_dot(self, info: dict) -> tuple:
+        """状态点颜色 + 提示（无刷新状态/无刷新能力时不画）"""
+        status = str(info.get("模型刷新状态", "") or "")
+        if not status:
+            return "", ""
+        has_cap = bool(str(info.get("API_URL", "") or "").strip())
+        if not has_cap:
+            try:
+                from app.plugins.registries.provider_registry import ProviderRegistry
+
+                p = ProviderRegistry.get_instance().get(info.get("provider_name", ""))
+                if p is not None and callable((p.capabilities or {}).get("models_hook")):
+                    has_cap = True
+            except Exception:  # noqa: BLE001 - 注册表不可用时按无能力处理
+                pass
+        if not has_cap:
+            return "", ""
+        colors = {"ok": "#2ecc71", "auth_failed": "#e74c3c", "unreachable": "#e74c3c"}
+        texts = {"ok": "可用", "auth_failed": "鉴权失败", "unreachable": "网络不通", "empty": "无模型"}
+        return colors.get(status, "#95a5a6"), texts.get(status, status)
+
+    @classmethod
+    def _provider_icon_uri(cls, provider_name: str) -> str:
+        """服务商图标 → PNG data URI（插件图标体系，取不到返回空走字母回退）"""
+        try:
+            from qfluentwidgets import isDarkTheme
+
+            key = (provider_name, bool(isDarkTheme()))
+        except Exception:  # noqa: BLE001
+            key = (provider_name, False)
+        if key in cls._PROVIDER_ICON_CACHE:
+            return cls._PROVIDER_ICON_CACHE[key]
+        uri = ""
+        try:
+            from app.utils.provider_icons import get_provider_icon
+
+            icon = get_provider_icon(provider_name)
+            if icon is not None and not icon.isNull():
+                import base64
+
+                from PyQt5.QtCore import QBuffer, QIODevice
+
+                pix = icon.pixmap(30, 30)
+                if not pix.isNull():
+                    buf = QBuffer()
+                    buf.open(QIODevice.WriteOnly)
+                    if pix.save(buf, "PNG"):
+                        uri = "data:image/png;base64," + base64.b64encode(
+                            bytes(buf.data())
+                        ).decode("ascii")
+                    buf.close()
+        except Exception:  # noqa: BLE001 - 图标失败不影响列表
+            uri = ""
+        cls._PROVIDER_ICON_CACHE[key] = uri
+        return uri
+
+    @staticmethod
+    def _provider_letter(provider_name: str) -> str:
+        letters = ""
+        for part in provider_name.split():
+            if not part or part in ("(", ")", "（", "）"):
+                continue
+            for ch in part:
+                if ch.isalpha():
+                    letters += ch
+                    break
+            if len(letters) >= 2:
+                break
+        return letters
+
+    @staticmethod
+    def _provider_color(provider_name: str) -> str:
+        colors = ["#0078d4", "#e74c3c", "#2ecc71", "#9b59b6", "#f39c12", "#1abc9c", "#34495e"]
+        hash_val = sum(ord(c) for c in provider_name)
+        return colors[hash_val % len(colors)]
+
+    def _provider_action_dispatch(self, action: str) -> None:
+        bridge = self._provider_bridge()
+        if bridge is None:
+            return
+        if action == "provider:add":
+            bridge._show_add_dialog()
+        elif action.startswith("provider:edit:"):
+            bridge._show_edit_dialog(action.split(":", 2)[2])
+        elif action.startswith("provider:delete:"):
+            bridge._remove_provider(action.split(":", 2)[2])
+        elif action.startswith("provider:select:"):
+            bridge._select_provider(action.split(":", 2)[2])
 
     # ── 懒构造分页（首次进页/空闲帧预热时才构建，见 _ensure_page_ready）───
 
     def _build_common_page(self):
-        """通用设置页：开关与通知卡"""
+        """通用设置页：项目目录 / 启动 / 消息输入 / 通知（Servo 渲染）"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
         common_layout = self._page_layouts["common"]
-        common_layout.setContentsMargins(16, 4, 16, 12)
+        common_layout.setContentsMargins(0, 4, 0, 4)
         common_layout.setSpacing(0)
+        # 分区标题改由 HTML 渲染，这里保留空列表兼容 refresh_style 的遍历
         self._common_sections = []
 
-        def add_section(text):
-            label = QLabel(text, self)
-            label.setStyleSheet(self._nav_group_style())
-            common_layout.addWidget(label)
-            self._common_sections.append(label)
-
-        add_section("项目与工作区")
-        # 默认项目目录：未绑定根目录的项目在此自动建目录（可更改/恢复默认）
-        self.workspacesDirCard = WorkspacesDirCard(self.cfg, parent=self)
-        common_layout.addWidget(self.workspacesDirCard)
-
-        add_section("启动与运行")
-        # 锁屏远程
-        self.lockRemoteCard = _PreferenceSwitch(
-            AppIcon.SYNC,
-            "锁屏远程",
-            "保持系统唤醒、屏幕常亮。",
-            configItem=self.cfg.lock_screen_remote_enabled,
+        self.commonWebSection = SettingsWebPage(
+            {
+                "sections": [
+                    {
+                        "title": "项目与工作区",
+                        "rows": [
+                            {
+                                "type": "path",
+                                "key": "workspaces_dir",
+                                "title": "默认项目目录",
+                                "desc": "未绑定根目录的项目会在此目录下自动建文件夹；只影响之后新建的项目",
+                                "buttons": [
+                                    {"label": "更改", "action": "pick_workspaces_dir"},
+                                    {"label": "恢复默认", "action": "reset_workspaces_dir"},
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "title": "启动与运行",
+                        "rows": [
+                            {
+                                "type": "switch",
+                                "key": "lock_screen_remote",
+                                "title": "锁屏远程",
+                                "desc": "保持系统唤醒、屏幕常亮",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "auto_start",
+                                "title": "开机自启",
+                                "desc": "系统启动时自动运行 DriFox",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "single_instance",
+                                "title": "单实例限制",
+                                "desc": "开启后只允许一个 DriFox 实例，重启生效",
+                            },
+                        ],
+                    },
+                    {
+                        "title": "消息与输入",
+                        "rows": [
+                            {
+                                "type": "switch",
+                                "key": "message_identity",
+                                "title": "消息身份行",
+                                "desc": "每条消息显示发送者头像与名称",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "qt_renderer",
+                                "title": "纯 Qt 消息渲染（实验）",
+                                "desc": "消息正文改用原生控件渲染，显著降低内存占用",
+                            },
+                            {
+                                "type": "select",
+                                "key": "busy_enter",
+                                "title": "繁忙时 Enter 键行为",
+                                "desc": "仅在智能体运行时生效；Ctrl+Enter 使用另一行为",
+                                "options": [
+                                    {"value": "interject", "label": "插话发送"},
+                                    {"value": "queue", "label": "排队发送"},
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "title": "通知",
+                        "rows": [
+                            {
+                                "type": "switch",
+                                "key": "notify_enabled",
+                                "title": "智能体完成通知",
+                                "desc": "窗口不在前台时发送通知",
+                            },
+                            {
+                                "type": "select",
+                                "key": "notify_sound",
+                                "title": "通知提示音",
+                                "desc": "选择提示音",
+                                "options": [
+                                    {"value": "beep", "label": "默认"},
+                                    {"value": "short", "label": "短提示音"},
+                                    {"value": "none", "label": "无"},
+                                ],
+                            },
+                            {
+                                "type": "switch",
+                                "key": "crash_notify",
+                                "title": "崩溃通知",
+                                "desc": "检测到上次异常退出时弹出提示横幅",
+                            },
+                        ],
+                    },
+                ]
+            },
+            values_provider=self._common_values,
+            writers={
+                "lock_screen_remote": lambda v: self._write_common_switch(
+                    self.cfg.lock_screen_remote_enabled, v, self._on_lock_remote_toggled
+                ),
+                "auto_start": lambda v: self._write_common_switch(
+                    self.cfg.auto_start, v, self._on_toggled
+                ),
+                "single_instance": lambda v: self._write_common_switch(
+                    self.cfg.enable_single_instance, v
+                ),
+                "message_identity": lambda v: self._write_common_switch(
+                    self.cfg.ui_message_identity, v
+                ),
+                "qt_renderer": lambda v: self._write_common_switch(
+                    self.cfg.qt_message_renderer, v
+                ),
+                "notify_enabled": lambda v: self._write_common_switch(
+                    self.cfg.llm_notify_enabled, v
+                ),
+                "crash_notify": lambda v: self._write_common_switch(
+                    self.cfg.crash_notify_on_startup, v
+                ),
+                "busy_enter": lambda v: self._write_common_option(
+                    self.cfg.busy_enter_behavior, v
+                ),
+                "notify_sound": lambda v: self._write_common_option(
+                    self.cfg.llm_notify_sound, v
+                ),
+            },
+            actions={
+                "pick_workspaces_dir": self._pick_workspaces_dir,
+                "reset_workspaces_dir": self._reset_workspaces_dir,
+            },
             parent=self,
         )
-        self.lockRemoteCard.checkedChanged.connect(self._on_lock_remote_toggled)
-        common_layout.addWidget(self.lockRemoteCard)
-
-        # 开机自启
-        self.autoStartCard = _PreferenceSwitch(
-            get_icon("开机自动启动"),
-            "开机自启",
-            "系统启动时自动运行 Drifox",
-            self.cfg.auto_start,
-            self,
-        )
-        self.autoStartCard.checkedChanged.connect(self._on_toggled)
-        common_layout.addWidget(self.autoStartCard)
-
-        # 单实例限制：同时只允许运行一个实例
-        self.singleInstanceCard = _PreferenceSwitch(
-            AppIcon.LAYOUT,
-            "单实例限制",
-            "开启后限制一个 Drifox 实例，重启生效",
-            configItem=self.cfg.enable_single_instance,
-            parent=self,
-        )
-        common_layout.addWidget(self.singleInstanceCard)
-
-        add_section("消息与输入")
-
-        # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）
-        self.messageIdentityCard = _PreferenceSwitch(
-            AppIcon.PEOPLE,
-            "消息身份行",
-            "每条消息显示发送者头像与名称",
-            configItem=self.cfg.ui_message_identity,
-            parent=self,
-        )
-        common_layout.addWidget(self.messageIdentityCard)
-
-        # 灰度开关：纯 Qt 消息渲染器（MarkdownBlockViewer 替代 QWebEngineView）
-        self.qtRendererCard = _PreferenceSwitch(
-            AppIcon.CODE,
-            "纯 Qt 消息渲染（实验）",
-            "消息正文改用原生控件渲染，显著降低内存占用",
-            configItem=self.cfg.qt_message_renderer,
-            parent=self,
-        )
-        common_layout.addWidget(self.qtRendererCard)
-
-        # 繁忙时 Enter 键行为：智能体运行时按 Enter 的动作（Ctrl+Enter 恒为另一行为）
-        self.busyEnterCard = _PreferenceChoice(
-            self.cfg.busy_enter_behavior,
-            AppIcon.SEND,
-            "繁忙时 Enter 键行为",
-            "仅在智能体运行时生效；Ctrl+Enter 使用另一行为",
-            texts=["插话发送", "排队发送"],
-            parent=self,
-        )
-        common_layout.addWidget(self.busyEnterCard)
-
-        # ── 通知设置（并入通用页）──
-        add_section("通知")
-        # 智能体完成通知
-        self.llmNotifyCard = _PreferenceSwitch(
-            get_icon("提示"),
-            "智能体完成通知",
-            "窗口不在前台时发送通知",
-            configItem=self.cfg.llm_notify_enabled,
-            parent=self,
-        )
-        common_layout.addWidget(self.llmNotifyCard)
-
-        # 通知提示音
-        self.llmSoundCard = _PreferenceChoice(
-            self.cfg.llm_notify_sound,
-            get_icon("提示"),
-            "通知提示音",
-            "选择提示音",
-            texts=["默认", "短提示音", "无"],
-            parent=self,
-        )
-        common_layout.addWidget(self.llmSoundCard)
-
-        # 进入时崩溃通知
-        self.crashNotifyCard = _PreferenceSwitch(
-            get_icon("提示"),
-            "崩溃通知",
-            "检测到上次异常退出时弹出提示横幅",
-            configItem=self.cfg.crash_notify_on_startup,
-            parent=self,
-        )
-        common_layout.addWidget(self.crashNotifyCard)
+        common_layout.addWidget(self.commonWebSection)
         common_layout.addStretch(1)
 
-    def _build_render_page(self):
-        """显示网页内核及 Qt 桌面图形配置。"""
-        render_layout = self._page_layouts["render"]
-        render_items = [self.cfg.render_share_gl_contexts]
-        if sys.platform == "win32":
-            render_items.append(self.cfg.render_backend)
+    def _common_values(self) -> dict:
+        """通用页的配置快照"""
+        from app.utils.app_paths import get_default_workspaces_dir
 
-        self.renderRestartCard = RenderRestartCard(
-            render_items=render_items,
-            parent=self,
+        override = str(self.cfg.default_workspaces_dir.value or "").strip()
+        return {
+            "workspaces_dir": str(get_default_workspaces_dir(override)),
+            "lock_screen_remote": bool(self.cfg.lock_screen_remote_enabled.value),
+            "auto_start": bool(self.cfg.auto_start.value),
+            "single_instance": bool(self.cfg.enable_single_instance.value),
+            "message_identity": bool(self.cfg.ui_message_identity.value),
+            "qt_renderer": bool(self.cfg.qt_message_renderer.value),
+            "busy_enter": str(self.cfg.busy_enter_behavior.value),
+            "notify_enabled": bool(self.cfg.llm_notify_enabled.value),
+            "notify_sound": str(self.cfg.llm_notify_sound.value),
+            "crash_notify": bool(self.cfg.crash_notify_on_startup.value),
+        }
+
+    def _write_common_switch(self, item, raw: str, on_change=None) -> None:
+        """开关回写：先落配置，再跑副作用（副作用可能回滚配置）"""
+        value = str(raw).lower() == "true"
+        if bool(item.value) != value:
+            self.cfg.set(item, value, save=True)
+        if on_change is not None:
+            on_change(value)
+
+    def _write_common_option(self, item, raw: str) -> None:
+        """下拉回写（OptionsConfigItem 的值是选项字符串本身）"""
+        if str(item.value) == str(raw):
+            return
+        self.cfg.set(item, str(raw), save=True)
+
+    def _sync_common_value(self, key: str, value) -> None:
+        """把权威值推回 Web 页（副作用回滚配置时用）"""
+        section = getattr(self, "commonWebSection", None)
+        if section is not None:
+            section.push_value(key, value)
+
+    def _pick_workspaces_dir(self) -> None:
+        """选择默认项目目录"""
+        import os
+        from pathlib import Path
+
+        from PyQt5.QtWidgets import QFileDialog
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.utils.app_paths import get_default_workspaces_dir
+
+        override = str(self.cfg.default_workspaces_dir.value or "").strip()
+        start = str(get_default_workspaces_dir(override))
+        if not os.path.isdir(start):
+            start = str(Path.home())
+        folder = QFileDialog.getExistingDirectory(
+            self.window(),
+            "选择默认项目目录",
+            start,
+            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
         )
-        render_layout.addWidget(self.renderRestartCard)
-
-        self.renderStatusCard = RenderStatusCard(
-            render_items=render_items,
-            parent=self,
-        )
-        render_layout.addWidget(self.renderStatusCard)
-
-        if sys.platform == "win32":
-            self.renderBackendCard = RenderBackendCard(
-                self.cfg.render_backend,
-                texts=["自动", "软件 (WARP)", "硬件 (D3D11)", "软件 OpenGL", "Vulkan", "D3D9"],
-                parent=self,
+        if not folder:
+            return
+        try:
+            self.cfg.default_workspaces_dir.value = folder
+            self.cfg.save()
+        except Exception as e:  # noqa: BLE001 - 配置写失败不崩设置页
+            logger.warning(f"[LLMSettingsCard] 保存默认项目目录失败: {e}")
+            InfoBar.error(
+                title="保存失败",
+                content=f"无法保存默认项目目录: {e}",
+                orient=Qt.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.BOTTOM,
+                duration=4000,
+                parent=self.window() or self,
             )
-            render_layout.addWidget(self.renderBackendCard)
+            return
+        self._sync_common_value("workspaces_dir", str(get_default_workspaces_dir(folder)))
+        InfoBar.success(
+            title="已更新默认项目目录",
+            content="之后自动创建的项目文件夹将放在此目录下",
+            orient=Qt.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.BOTTOM,
+            duration=3000,
+            parent=self.window() or self,
+        )
 
-        self.renderShareGLCard = SwitchSettingCard(
-            AppIcon.LAYOUT,
-            "共享 Qt 图形上下文",
-            "允许桌面界面的 OpenGL 控件共享资源",
-            configItem=self.cfg.render_share_gl_contexts,
+    def _reset_workspaces_dir(self) -> None:
+        """恢复内置默认目录"""
+        from app.utils.app_paths import get_default_workspaces_dir
+
+        try:
+            self.cfg.default_workspaces_dir.value = ""
+            self.cfg.save()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 恢复默认目录失败: {e}")
+            return
+        self._sync_common_value("workspaces_dir", str(get_default_workspaces_dir("")))
+
+    def _build_render_page(self):
+        """渲染与性能页：待生效提示 / 当前生效参数 / 后端与共享上下文"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        if getattr(self, "renderWebSection", None) is not None:
+            return
+        render_layout = self._page_layouts["render"]
+        render_layout.setContentsMargins(0, 4, 0, 4)
+        render_layout.setSpacing(0)
+
+        self._render_items = [self.cfg.render_share_gl_contexts]
+        if sys.platform == "win32":
+            self._render_items.append(self.cfg.render_backend)
+        self._render_baseline = [item.value for item in self._render_items]
+
+        self.renderWebSection = SettingsWebPage(
+            self._render_schema(),
+            values_provider=self._render_values,
+            writers=self._render_writers(),
+            actions=self._render_actions(),
             parent=self,
         )
-        render_layout.addWidget(self.renderShareGLCard)
-
+        render_layout.addWidget(self.renderWebSection)
         render_layout.addStretch(1)
 
-    def _build_security_page(self):
-        """安全中心页：沙箱开关 / 文件与命令名单 / 网络黑名单 / 删除保护 / 备份"""
-        security_layout = self._page_layouts["security"]
-        from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+        for item in self._render_items:
+            item.valueChanged.connect(self._refresh_render_pending)
 
-        self.securityCenterCard = SecurityCenterCard()
-        security_layout.addWidget(self.securityCenterCard)
+    def _render_pending_count(self) -> int:
+        return sum(
+            1
+            for item, base in zip(self._render_items, self._render_baseline)
+            if item.value != base
+        )
+
+    def _render_schema(self) -> dict:
+        win = sys.platform == "win32"
+        pending = self._render_pending_count()
+        rows = [
+            {
+                "type": "badge",
+                "key": "render_state",
+                "label": "待生效变更",
+                "text": f"{pending} 项待生效" if pending else "已是最新",
+                "tone": "warn" if pending else "ok",
+            },
+            {
+                "type": "button",
+                "action": "restart_app",
+                "title": "手动重启",
+                "desc": "本页所有变更需重启应用后生效",
+                "label": "立即重启",
+            },
+            {
+                "type": "status",
+                "key": "render_summary",
+                "text": "",
+            },
+            {
+                "type": "status",
+                "key": "render_detail",
+                "text": "",
+                "mono": True,
+            },
+            {
+                "type": "button",
+                "action": "copy_render",
+                "title": "完整参数",
+                "desc": "复制当前生效的渲染参数到剪贴板",
+                "label": "复制",
+            },
+            {
+                "type": "button",
+                "action": "reset_render",
+                "title": "恢复默认",
+                "desc": "把本页配置恢复为默认值，重启后生效",
+                "label": "恢复默认",
+            },
+        ]
+        if win:
+            rows.append(
+                {
+                    "type": "select",
+                    "key": "render_backend",
+                    "title": "Windows 图形后端",
+                    "desc": "桌面界面与网页内核使用的图形驱动，重启后生效",
+                    "options": [
+                        {"value": "auto", "label": "自动"},
+                        {"value": "hardware", "label": "硬件 (D3D11)"},
+                        {"value": "software", "label": "软件 (WARP)"},
+                        {"value": "software_gl", "label": "软件 OpenGL"},
+                        {"value": "vulkan", "label": "Vulkan"},
+                        {"value": "d3d9", "label": "D3D9"},
+                    ],
+                }
+            )
+        rows.append(
+            {
+                "type": "switch",
+                "key": "share_gl",
+                "title": "共享 Qt 图形上下文",
+                "desc": "允许桌面界面的 OpenGL 控件共享资源，重启后生效",
+            }
+        )
+        return {"sections": [{"title": "", "desc": "网页内核与桌面图形后端；改动需重启生效", "rows": rows}]}
+
+    def _render_values(self) -> dict:
+        from app.utils.render_env import describe_applied
+
+        try:
+            applied = describe_applied()
+        except Exception as e:  # noqa: BLE001 - 取不到就留空，不影响其它设置
+            logger.warning(f"[LLMSettingsCard] 读取渲染环境失败: {e}")
+            applied = {}
+        backend_text = {
+            "hardware": "硬件 D3D11",
+            "software": "软件 WARP",
+            "software_gl": "软件 GL",
+            "vulkan": "Vulkan",
+            "d3d9": "D3D9",
+            "custom": "外部覆盖",
+            "": "系统默认",
+        }.get(applied.get("backend", ""), applied.get("backend") or "系统默认")
+        detail_lines = ["默认网页内核：Servo"]
+        if applied.get("servo_graphics"):
+            detail_lines.append(f"DRIFOX_SERVO_GRAPHICS={applied['servo_graphics']}")
+        if applied.get("opengl"):
+            detail_lines.append(f"QT_OPENGL={applied['opengl']}")
+        if applied.get("angle"):
+            detail_lines.append(f"QT_ANGLE_PLATFORM={applied['angle']}")
+        return {
+            "render_summary": f"默认网页内核 Servo · Qt 桌面图形 {backend_text}",
+            "render_detail": "\n".join(detail_lines),
+            "render_backend": str(self.cfg.render_backend.value or "auto"),
+            "share_gl": bool(self.cfg.render_share_gl_contexts.value),
+        }
+
+    def _render_writers(self) -> dict:
+        return {
+            "render_backend": lambda v: self._write_appearance_option(self.cfg.render_backend, v),
+            "share_gl": lambda v: self._write_render_bool(
+                self.cfg.render_share_gl_contexts, v
+            ),
+        }
+
+    def _render_actions(self) -> dict:
+        return {
+            "restart_app": self._restart_app,
+            "copy_render": self._copy_render_detail,
+            "reset_render": self._reset_render_defaults,
+        }
+
+    def _write_render_bool(self, item, raw: str) -> None:
+        """布尔配置写入：OptionsSettingCard 那套字符串比较对 bool 不成立"""
+        value = str(raw).lower() == "true"
+        if bool(item.value) != value:
+            self.cfg.set(item, value, save=True)
+
+    def _refresh_render_pending(self, *_args) -> None:
+        """任一渲染配置变更 → 刷新待生效徽章"""
+        section = getattr(self, "renderWebSection", None)
+        if section is None:
+            return
+        pending = self._render_pending_count()
+        if pending:
+            section.set_badge("render_state", f"{pending} 项待生效", "warn")
+        else:
+            section.set_badge("render_state", "已是最新", "ok")
+
+    def _restart_app(self) -> None:
+        from app.utils.app_restart import restart_application
+
+        restart_application()
+
+    def _copy_render_detail(self) -> None:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+        from PyQt5.QtWidgets import QApplication
+
+        QApplication.clipboard().setText(str(self._render_values().get("render_detail") or ""))
+        InfoBar.success(
+            title="已复制",
+            content="渲染参数已复制到剪贴板",
+            position=InfoBarPosition.BOTTOM,
+            duration=2500,
+            parent=self.window() or self,
+        )
+
+    def _reset_render_defaults(self) -> None:
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        for item in self._render_items:
+            self.cfg.set(item, item.defaultValue, save=True)
+        self._refresh_render_pending()
+        InfoBar.success(
+            title="已恢复默认",
+            content="重启后生效",
+            position=InfoBarPosition.BOTTOM,
+            duration=2500,
+            parent=self.window() or self,
+        )
+
+    def _build_security_page(self):
+        """安全中心页：状态概览 + 执行限制 + 审批规则 + 备份恢复（Servo 渲染）"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        if getattr(self, "securityWebSection", None) is not None:
+            return
+        security_layout = self._page_layouts["security"]
+        security_layout.setContentsMargins(0, 4, 0, 4)
+        security_layout.setSpacing(0)
+
+        self.securityWebSection = SettingsWebPage(
+            self._security_schema(),
+            values_provider=self._security_values,
+            writers=self._security_writers(),
+            actions=self._security_actions(),
+            parent=self,
+        )
+        security_layout.addWidget(self.securityWebSection)
         security_layout.addStretch(1)
 
+    # ── 安全中心 ──────────────────────────────────────────
+
+    @staticmethod
+    def _sandbox_cfg():
+        from app.tools.sandbox import SandboxConfig
+
+        return SandboxConfig.get_instance()
+
+    def _security_schema(self) -> dict:
+        cfg = self._sandbox_cfg()
+        win = sys.platform == "win32"
+
+        # 执行限制：权限模式 + 资源配额
+        exec_rows: list = []
+        if win:
+            exec_rows.append(
+                {
+                    "type": "select",
+                    "key": "windows_file_access",
+                    "title": "内置文件工具",
+                    "desc": "控制新建和编辑文件的范围；终端命令在「审批规则」里单独设置",
+                    "options": [
+                        {"value": "read-only", "label": "只读"},
+                        {"value": "write", "label": "仅工作区可写"},
+                        {"value": "off", "label": "当前用户权限"},
+                    ],
+                }
+            )
+        else:
+            modes = [
+                {"value": "read-only", "label": "只读"},
+                {"value": "write", "label": "可写"},
+            ]
+            if sys.platform == "darwin" or cfg.get("os_sandbox.level") == "write+net":
+                modes.append({"value": "write+net", "label": "可写禁网"})
+            modes.append({"value": "off", "label": "完全权限"})
+            exec_rows.append(
+                {
+                    "type": "segmented",
+                    "key": "os_level",
+                    "title": "文件访问权限",
+                    "desc": "作用于内置终端、后台命令和文件编辑；插件与外部 MCP 工具各有执行环境",
+                    "options": modes,
+                }
+            )
+        if win:
+            exec_rows.extend(
+                [
+                    {
+                        "type": "number",
+                        "key": "job_memory_mb",
+                        "title": "单进程内存上限",
+                        "desc": "0 = 不限；按单个进程计，不是进程树总和",
+                        "min": 0,
+                        "max": 65536,
+                        "step": 256,
+                        "unit": "MB",
+                    },
+                    {
+                        "type": "number",
+                        "key": "job_active_process",
+                        "title": "进程数上限",
+                        "desc": "0 = 不限",
+                        "min": 0,
+                        "max": 1024,
+                        "step": 8,
+                        "unit": "个",
+                    },
+                    {
+                        "type": "number",
+                        "key": "job_cpu_time_ms",
+                        "title": "进程树 CPU 时间上限",
+                        "desc": "0 = 不限",
+                        "min": 0,
+                        "max": 3600000,
+                        "step": 1000,
+                        "unit": "毫秒",
+                    },
+                ]
+            )
+
+        # 审批策略置顶：这几项是用户最常改的，不该埋在名单下面
+        approval_rows = [
+            {
+                "type": "select",
+                "key": "approval_mode",
+                "title": "处理方法",
+                "desc": "触发审批时由谁裁决",
+                "options": [
+                    {"value": "manual", "label": "人工审批"},
+                    {"value": "ai", "label": "AI 审批"},
+                ],
+            },
+            {
+                "type": "select",
+                "key": "approval_model",
+                "title": "审核模型",
+                "desc": "AI 审批与超时 AI 审核使用的模型",
+                "options": self._approval_model_options(),
+            },
+            {
+                "type": "select",
+                "key": "approval_action",
+                "title": "超时处理",
+                "desc": "超过等待时间后的默认动作",
+                "options": [
+                    {"value": "deny", "label": "拒绝"},
+                    {"value": "allow", "label": "放行"},
+                    {"value": "ai", "label": "交给 AI 审核"},
+                ],
+            },
+            {
+                "type": "number",
+                "key": "approval_timeout",
+                "title": "超时时间",
+                "desc": "等待审批的最长秒数",
+                "min": 5,
+                "max": 3600,
+                "step": 5,
+                "unit": "秒",
+            },
+        ]
+
+        check_rows = [
+            {
+                "type": "switch",
+                "key": "sandbox_enabled",
+                "title": "工具执行前检查",
+                "desc": "检查文件路径、命令、删除和网络请求；开启后下方规则才生效",
+            },
+            {
+                "type": "switch",
+                "key": "delete_protection",
+                "title": "删除保护",
+                "desc": "删除前检查目标路径与豁免名单",
+            },
+            {
+                "type": "switch",
+                "key": "network_enabled",
+                "title": "网络外传检测",
+                "desc": "联网命令带 URL 或上传参数时审批",
+            },
+            {
+                "type": "switch",
+                "key": "sys_tools_bypass",
+                "title": "系统级工具豁免",
+                "desc": "wsl / wmic / sc / reg 等命令绕过审批，含其删除类操作",
+            },
+        ]
+
+        list_rows = [
+            {
+                "type": "entries",
+                "key": "path_whitelist",
+                "title": "写入白名单",
+                "desc": "放行工作区之外的写入",
+                "placeholder": "如 D:\\other_proj 或 %USERPROFILE%\\docs",
+                "empty": "暂无白名单路径",
+            },
+            {
+                "type": "entries",
+                "key": "path_blacklist",
+                "title": "文件黑名单",
+                "desc": "这些路径的读写一律拦截",
+                "placeholder": "输入路径后回车添加",
+                "empty": "暂无黑名单路径",
+            },
+            {
+                "type": "entries",
+                "key": "allow_prefixes",
+                "title": "命令允许前缀",
+                "desc": "以这些前缀开头的命令直接放行",
+                "placeholder": "如 git status",
+                "empty": "暂无允许前缀",
+            },
+            {
+                "type": "entries",
+                "key": "confirm_prefixes",
+                "title": "命令确认前缀",
+                "desc": "以这些前缀开头的命令需要确认",
+                "placeholder": "如 rm -rf",
+                "empty": "暂无确认前缀",
+            },
+            {
+                "type": "entries",
+                "key": "blacklist_domains",
+                "title": "网络域名黑名单",
+                "desc": "命中这些域名的联网请求一律拦截",
+                "placeholder": "如 example.com",
+                "empty": "暂无黑名单域名",
+            },
+        ]
+
+        recovery_rows = [
+            {
+                "type": "switch",
+                "key": "trash_enabled",
+                "title": "删除前移入垃圾桶",
+                "desc": "运行删除命令前，将可识别的目标移入垃圾桶",
+            },
+            {
+                "type": "entries",
+                "key": "delete_exempt",
+                "title": "删除豁免路径",
+                "desc": "这些目录内的删除不再弹审批，也不进垃圾桶",
+                "placeholder": "如 tests/ 或 D:/other_proj/logs",
+                "empty": "暂无豁免路径",
+            },
+            {
+                "type": "button",
+                "action": "open_backup_dir",
+                "title": "原文件备份",
+                "desc": "每次改文件前自动留一份原文件",
+                "label": "打开目录",
+            },
+            {
+                "type": "number",
+                "key": "backup_limit_mb",
+                "title": "备份容量上限",
+                "desc": "0 = 不限，不自动清理",
+                "min": 0,
+                "max": 102400,
+                "step": 500,
+                "unit": "MB",
+            },
+            {
+                "type": "button",
+                "action": "clean_backups",
+                "title": "清理备份文件",
+                "desc": "按容量上限清理编辑类备份",
+                "label": "立即清理",
+            },
+            {
+                "type": "button",
+                "action": "open_snapshot_dir",
+                "title": "删除类备份（垃圾箱）",
+                "desc": "AI 删除文件前自动移入或快照到此目录",
+                "label": "打开目录",
+            },
+            {
+                "type": "button",
+                "action": "clear_snapshots",
+                "title": "清空快照",
+                "desc": "清空后不可找回，会二次确认",
+                "label": "清空快照",
+                "danger": True,
+            },
+        ]
+
+        enabled = bool(cfg.get("sandbox_enabled"))
+        return {
+            "sections": [
+                {
+                    "title": "",
+                    "rows": [
+                        {
+                            "type": "badge",
+                            "key": "sandbox_state",
+                            "label": "执行前检查",
+                            "text": "已开启" if enabled else "已关闭",
+                            "tone": "ok" if enabled else "off",
+                        }
+                    ],
+                },
+                {"title": "审批策略", "rows": approval_rows},
+                {"title": "检查项", "rows": check_rows},
+                {"title": "执行限制", "rows": exec_rows},
+                {
+                    "title": "名单规则",
+                    "rows": list_rows,
+                    "collapsed": True,
+                    "count": self._security_list_count(),
+                },
+                {"title": "备份与恢复", "rows": recovery_rows},
+            ]
+        }
+
+    def _security_list_count(self) -> int:
+        """名单类规则的总条目数（折叠标题右侧显示）"""
+        cfg = self._sandbox_cfg()
+        total = 0
+        for dotted in (
+            "path.whitelist",
+            "path.blacklist",
+            "command.allow_prefixes",
+            "command.confirm_prefixes",
+            "network.blacklist_domains",
+        ):
+            total += len(cfg.get(dotted) or [])
+        return total
+
+    def _approval_model_options(self) -> list:
+        """审核模型下拉：服务商 × 模型扁平化"""
+        try:
+            from app.widgets.cards.settings.security_center_card import SecurityCenterCard
+
+            tree = SecurityCenterCard._load_approval_model_tree()
+        except Exception as e:  # noqa: BLE001 - 拿不到就只留「跟随主模型」
+            logger.warning(f"[LLMSettingsCard] 审核模型列表读取失败: {e}")
+            tree = []
+        options = [{"value": "", "label": "跟随主模型"}]
+        for provider, models in tree:
+            for model, _is_default in models:
+                options.append(
+                    {"value": f"{provider}|{model}", "label": f"{provider} · {model}"}
+                )
+        return options
+
+    def _security_values(self) -> dict:
+        cfg = self._sandbox_cfg()
+
+        def entries(dotted: str) -> list:
+            return list(cfg.get(dotted) or [])
+
+        approval = cfg.get("approval") or {}
+        return {
+            "windows_file_access": str(cfg.get("windows_file_access") or "off"),
+            "os_level": str(cfg.get("os_sandbox.level") or "off")
+            if cfg.get("os_sandbox.enabled")
+            else "off",
+            "job_memory_mb": int(cfg.get("job_limits.memory_mb") or 0),
+            "job_active_process": int(cfg.get("job_limits.active_process") or 0),
+            "job_cpu_time_ms": int(cfg.get("job_limits.cpu_time_ms") or 0),
+            "sandbox_enabled": bool(cfg.get("sandbox_enabled")),
+            "path_whitelist": entries("path.whitelist"),
+            "path_blacklist": entries("path.blacklist"),
+            "allow_prefixes": entries("command.allow_prefixes"),
+            "confirm_prefixes": entries("command.confirm_prefixes"),
+            "delete_protection": bool(cfg.get("delete_protection")),
+            "network_enabled": bool(cfg.get("network.enabled")),
+            "blacklist_domains": entries("network.blacklist_domains"),
+            "sys_tools_bypass": bool(cfg.get("sys_tools_bypass")),
+            "approval_mode": str(approval.get("mode") or "manual"),
+            "approval_model": str(approval.get("ai_model") or ""),
+            "approval_timeout": int(approval.get("timeout_sec") or 60),
+            "approval_action": str(approval.get("timeout_action") or "deny"),
+            "trash_enabled": bool(cfg.get("delete.trash_enabled")),
+            "delete_exempt": entries("delete.exempt_paths"),
+            "backup_limit_mb": int(cfg.get("backup_limit_mb") or 0),
+        }
+
+    def _security_writers(self) -> dict:
+        cfg = self._sandbox_cfg()
+
+        def entry_writer(dotted: str):
+            def _write(raw: str) -> None:
+                try:
+                    values = json.loads(raw)
+                except ValueError:
+                    return
+                if not isinstance(values, list):
+                    return
+                cfg.set(dotted, [str(v) for v in values])
+                cfg.save()
+
+            return _write
+
+        def bool_writer(dotted: str, on_change=None):
+            def _write(raw: str) -> None:
+                value = str(raw).lower() == "true"
+                if bool(cfg.get(dotted)) != value:
+                    cfg.set(dotted, value)
+                    cfg.save()
+                if on_change is not None:
+                    on_change(value)
+
+            return _write
+
+        def int_writer(dotted: str):
+            def _write(raw: str) -> None:
+                try:
+                    value = int(float(raw))
+                except (TypeError, ValueError):
+                    return
+                if int(cfg.get(dotted) or 0) != value:
+                    cfg.set(dotted, value)
+                    cfg.save()
+
+            return _write
+
+        def approval_writer(field: str, cast=str):
+            def _write(raw: str) -> None:
+                payload = dict(cfg.get("approval") or {})
+                payload[field] = cast(raw)
+                cfg.set("approval", payload)
+                cfg.save()
+
+            return _write
+
+        def str_writer(dotted: str):
+            def _write(raw: str) -> None:
+                if str(cfg.get(dotted) or "") == str(raw):
+                    return
+                cfg.set(dotted, str(raw))
+                cfg.save()
+
+            return _write
+
+        return {
+            "windows_file_access": str_writer("windows_file_access"),
+            "os_level": self._write_os_level,
+            "job_memory_mb": int_writer("job_limits.memory_mb"),
+            "job_active_process": int_writer("job_limits.active_process"),
+            "job_cpu_time_ms": int_writer("job_limits.cpu_time_ms"),
+            "sandbox_enabled": bool_writer("sandbox_enabled", self._on_sandbox_switch),
+            "path_whitelist": entry_writer("path.whitelist"),
+            "path_blacklist": entry_writer("path.blacklist"),
+            "allow_prefixes": entry_writer("command.allow_prefixes"),
+            "confirm_prefixes": entry_writer("command.confirm_prefixes"),
+            "delete_protection": bool_writer("delete_protection"),
+            "network_enabled": bool_writer("network.enabled"),
+            "blacklist_domains": entry_writer("network.blacklist_domains"),
+            "sys_tools_bypass": bool_writer("sys_tools_bypass"),
+            "approval_mode": approval_writer("mode"),
+            "approval_model": approval_writer("ai_model"),
+            "approval_timeout": approval_writer("timeout_sec", int),
+            "approval_action": approval_writer("timeout_action"),
+            "trash_enabled": bool_writer("delete.trash_enabled"),
+            "delete_exempt": entry_writer("delete.exempt_paths"),
+            "backup_limit_mb": int_writer("backup_limit_mb"),
+        }
+
+    def _security_actions(self) -> dict:
+        return {
+            "open_backup_dir": self._open_backup_dir,
+            "clean_backups": self._clean_backups,
+            "open_snapshot_dir": self._open_snapshot_dir,
+            "clear_snapshots": self._clear_snapshots,
+        }
+
+    def _write_os_level(self, raw: str) -> None:
+        cfg = self._sandbox_cfg()
+        mode = str(raw)
+        if mode != "off":
+            cfg.set("os_sandbox.level", mode)
+        cfg.set("os_sandbox.enabled", mode != "off")
+        cfg.save()
+
+    def _on_sandbox_switch(self, enabled: bool) -> None:
+        """沙箱总开关：联动徽章，关闭时同步关掉依赖它的子项"""
+        section = getattr(self, "securityWebSection", None)
+        if section is not None:
+            section.set_badge(
+                "sandbox_state", "已开启" if enabled else "已关闭", "ok" if enabled else "off"
+            )
+        if enabled:
+            return
+        cfg = self._sandbox_cfg()
+        for dotted in ("network.enabled", "delete_protection"):
+            if cfg.get(dotted):
+                cfg.set(dotted, False)
+        cfg.save()
+
+    @staticmethod
+    def _open_in_explorer(path) -> None:
+        """在系统文件管理器中打开目录（三平台都要覆盖，缺分支会静默无反应）"""
+        import subprocess
+
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", str(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception as e:  # noqa: BLE001 - 打开失败不该崩设置页
+            logger.warning(f"[LLMSettingsCard] 打开目录失败: {path} ({e})")
+
+    def _open_backup_dir(self) -> None:
+        from app.utils.utils import get_app_data_dir
+
+        self._open_in_explorer(get_app_data_dir() / "backups" / "edits")
+
+    def _clean_backups(self) -> None:
+        """立即清理编辑类备份（不含删除快照）"""
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.utils.utils import get_app_data_dir
+
+        limit = int(self._sandbox_cfg().get("backup_limit_mb") or 0)
+        if limit <= 0:
+            return
+        try:
+            from app.utils.file_operation_recorder import cleanup_backups_partitioned
+
+            result = cleanup_backups_partitioned(get_app_data_dir() / "backups", limit)
+            removed = len(result.get("file_backups_removed") or [])
+            InfoBar.success(
+                title="清理完成",
+                content=f"已清理 {removed} 个备份文件（删除快照不受影响）。",
+                duration=3000,
+                parent=self.window(),
+                position=InfoBarPosition.BOTTOM,
+            )
+        except Exception as e:  # noqa: BLE001 - 清理失败不该崩设置页
+            logger.warning(f"[LLMSettingsCard] 备份清理失败: {e}")
+
+    def _open_snapshot_dir(self) -> None:
+        from app.utils.utils import get_app_data_dir
+
+        self._open_in_explorer(get_app_data_dir() / "backups" / "deletes")
+
+    def _clear_snapshots(self) -> None:
+        """清空删除类备份：破坏性操作，二次确认后才删
+
+        不在这里 rglob 统计数量：2026-10-25 有过主线程遍历大目录把设置面板
+        冻死的先例，确认文案就不带具体条数了。
+        """
+        import shutil
+
+        from app.utils.utils import get_app_data_dir
+        from app.widgets.common_dialogs import ConfirmDialog
+
+        target = get_app_data_dir() / "backups" / "deletes"
+        if not target.exists():
+            return
+        try:
+            dialog = ConfirmDialog(
+                title="清空删除类备份",
+                content="将永久删除全部删除类备份，清空后无法找回。确认继续？",
+                parent=self.window(),
+            )
+            if not dialog.exec_():
+                return
+        except Exception as e:  # noqa: BLE001 - 对话框不可用时保守放弃
+            logger.warning(f"[LLMSettingsCard] 快照清空确认框不可用，已放弃: {e}")
+            return
+        try:
+            shutil.rmtree(target, ignore_errors=True)
+            logger.info("[LLMSettingsCard] 已清空删除类备份")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 清空快照失败: {e}")
+
     def _build_appearance_page(self):
-        """外观样式页：浅色/主题风格/字号/字体/对话区宽度"""
+        """外观样式页：模式 / 主题 / 排版 / 动效 / 主题音乐，全部 Servo 渲染"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        if getattr(self, "appearanceWebSection", None) is not None:
+            return
         appearance_layout = self._page_layouts["appearance"]
+        appearance_layout.setContentsMargins(0, 4, 0, 4)
+        appearance_layout.setSpacing(0)
 
-        # 浅色模式、主题风格
-        self._setup_appearance_cards()
-        appearance_layout.addWidget(self.uiThemeModeCard)
-        appearance_layout.addWidget(self.uiThemeStyleCard)
-
-        # 主题音乐（无音乐的主题整卡隐藏；展开看歌单/单曲开关/当前播放）
-        self.uiMusicCard = ThemeMusicCard(self.cfg.ui_music_volume, parent=self)
-        # 配置项级监听：卡内滑块与其他入口（配置文件/云同步）都能同步到播放器
-        self.cfg.ui_music_volume.valueChanged.connect(self._on_music_volume_changed)
-        appearance_layout.addWidget(self.uiMusicCard)
-
-        # 系统关闭「动画效果」时的逃生口：全仓动效统一查 Animations.motion_enabled()
-        self.uiMotionCard = SwitchSettingCard(
-            AppIcon.SPEED_HIGH,
-            "始终播放动效",
-            "系统关闭动画效果时仍播放过渡动画",
-            configItem=self.cfg.ui_motion_always_on,
+        self.appearanceWebSection = SettingsWebPage(
+            self._appearance_schema(),
+            values_provider=self._appearance_values,
+            writers=self._appearance_writers(),
             parent=self,
         )
-        self.uiMotionCard.checkedChanged.connect(self._on_motion_override_changed)
-        appearance_layout.addWidget(self.uiMotionCard)
-
-        # 界面字号 + 全局字体
-        appearance_layout.addWidget(self.uiFontSizeCard)
-        self._setup_font_card()
-        appearance_layout.addWidget(self.uiFontCard)
-        appearance_layout.addWidget(self.llmFontCard)
-
-        # 对话区宽度
-        appearance_layout.addWidget(self.uiChatWidthCard)
+        appearance_layout.addWidget(self.appearanceWebSection)
         appearance_layout.addStretch(1)
 
+        # 播放态：曲目切换时更新「播放中」文案（不写配置，不进 schema）
+        player = self._music_player()
+        if player is not None:
+            try:
+                player.trackChanged.connect(self._on_music_track_changed)
+            except Exception as e:  # noqa: BLE001 - 播放器不可用不影响设置页
+                logger.warning(f"[LLMSettingsCard] 主题音乐信号连接失败: {e}")
+
+    def _appearance_schema(self) -> dict:
+        """外观页完整 schema（主题与曲目随当前主题变化，构建期生成）"""
+        sections = [
+            {
+                "title": "界面",
+                "rows": [
+                    {
+                        "type": "segmented",
+                        "key": "theme_mode",
+                        "title": "外观模式",
+                        "desc": "跟随系统，或固定深 / 浅",
+                        "options": [
+                            {"value": "auto", "label": "自动"},
+                            {"value": "dark", "label": "深色"},
+                            {"value": "light", "label": "浅色"},
+                        ],
+                    }
+                ],
+            },
+            {
+                "title": "",
+                "rows": [
+                    {
+                        "type": "swatch",
+                        "key": "theme_style",
+                        "title": "主题风格",
+                        "desc": "决定整体配色与底纹",
+                        "options": self._theme_swatch_options(),
+                    }
+                ],
+            },
+            {
+                "title": "排版",
+                "rows": [
+                    {
+                        "type": "ticks",
+                        "key": "font_size",
+                        "title": "界面字号",
+                        "desc": "统一调整界面与对话内容字号",
+                        "min": -5,
+                        "max": 10,
+                        "step": 1,
+                        "base": 14,
+                        "unit": "px",
+                        "hint": "点击档位直达 · 0 为基准（14px）",
+                    },
+                    {
+                        "type": "select",
+                        "key": "ui_font",
+                        "title": "界面字体",
+                        "desc": "用于导航、菜单和设置控件",
+                        "font": True,
+                        "options": self._font_options(),
+                    },
+                    {
+                        "type": "select",
+                        "key": "llm_font",
+                        "title": "对话字体",
+                        "desc": "用于提问和回答的正文",
+                        "font": True,
+                        "options": self._font_options(),
+                    },
+                    {
+                        "type": "select",
+                        "key": "chat_width",
+                        "title": "对话区宽度",
+                        "desc": "窗口过宽时限制内容宽度并居中",
+                        "options": [
+                            {"value": "narrow", "label": "窄"},
+                            {"value": "standard", "label": "标准"},
+                            {"value": "wide", "label": "宽"},
+                            {"value": "full", "label": "不限宽"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "title": "动效",
+                "rows": [
+                    {
+                        "type": "switch",
+                        "key": "motion",
+                        "title": "始终播放动效",
+                        "desc": "系统关闭动画效果时仍播放过渡动画",
+                    }
+                ],
+            },
+        ]
+        # 音乐紧跟主题：它是主题自带的属性，离得远会让人找不到
+        music = self._music_section()
+        if music is not None:
+            sections.insert(2, music)
+        return {"sections": sections}
+
+    def _music_section(self) -> dict | None:
+        """主题音乐：当前主题没有可用曲目时整块不出现"""
+        tracks = self._music_tracks()
+        if not tracks:
+            return None
+        playing = self._current_music_track()
+        items = [
+            {
+                "key": f"track:{index}",
+                "label": name,
+                "playing": path == playing,
+            }
+            for index, (path, name) in enumerate(tracks)
+        ]
+        return {
+            "title": "主题音乐",
+            "desc": "关闭的曲目不会被播放，选择按插件记在 plugin_data",
+            "rows": [
+                {
+                    "type": "range",
+                    "key": "music_volume",
+                    "title": "音量",
+                    "desc": "背景音乐音量，0 为静音",
+                    "min": 0,
+                    "max": 100,
+                    "step": 1,
+                    "unit": "%",
+                },
+                {
+                    "type": "list",
+                    "key": "music_tracks",
+                    "title": "",
+                    "items": items,
+                },
+            ],
+        }
+
+    def _music_tracks(self) -> tuple:
+        """当前主题的曲目清单 [(path, name), ...]"""
+        from app.utils import theme_music_store
+        from app.utils.theme_manager import theme_manager
+
+        try:
+            theme_id = theme_manager.get_current_theme_id()
+            return tuple(theme_music_store.theme_tracks(theme_id))
+        except Exception as e:  # noqa: BLE001 - 取不到就当作没有音乐
+            logger.warning(f"[LLMSettingsCard] 读取主题曲目失败: {e}")
+            return ()
+
+    def _current_music_track(self) -> str:
+        player = self._music_player()
+        try:
+            return str(player.current_track() or "") if player is not None else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @staticmethod
+    def _music_player():
+        try:
+            from app.widgets.theme_music_player import ThemeMusicPlayer
+
+            return ThemeMusicPlayer.instance()
+        except Exception:  # noqa: BLE001 - 播放器未初始化
+            return None
+
+    def _appearance_writers(self) -> dict:
+        """外观页配置写入表（曲目开关按序号动态展开）"""
+        writers = {
+            "theme_mode": self._write_theme_mode,
+            "theme_style": self._write_theme_style,
+            "font_size": self._write_font_size,
+            "ui_font": lambda v: self._write_font(self.cfg.ui_font_family, v),
+            "llm_font": lambda v: self._write_font(self.cfg.llm_font_family, v),
+            "chat_width": lambda v: self._write_appearance_option(self.cfg.ui_chat_width, v),
+            "motion": self._write_motion,
+            "music_volume": self._write_music_volume,
+        }
+        for index, (path, _name) in enumerate(self._music_tracks()):
+            writers[f"track:{index}"] = lambda v, p=path: self._write_track_enabled(p, v)
+        return writers
+
+    def _write_music_volume(self, raw: str) -> None:
+        try:
+            value = int(float(raw))
+        except (TypeError, ValueError):
+            return
+        if int(self.cfg.ui_music_volume.value) != value:
+            self.cfg.set(self.cfg.ui_music_volume, value, save=True)
+        self._on_music_volume_changed(value)
+
+    def _write_track_enabled(self, path: str, raw: str) -> None:
+        """单曲开关：禁用清单按主题存在 plugin_data"""
+        from app.utils import theme_music_store
+        from app.utils.theme_manager import theme_manager
+
+        enabled = str(raw).lower() == "true"
+        theme_id = theme_manager.get_current_theme_id()
+        disabled = set(theme_music_store.load_disabled(theme_id))
+        if enabled:
+            disabled.discard(path)
+        else:
+            disabled.add(path)
+        theme_music_store.save_disabled(theme_id, disabled)
+        player = self._music_player()
+        if player is not None:
+            try:
+                player.set_disabled_tracks(disabled)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[LLMSettingsCard] 更新禁用曲目失败: {e}")
+
+    def _sync_music_playing(self) -> None:
+        """按播放器当前曲目刷新列表高亮（进页时兜底，不依赖 trackChanged）"""
+        section = getattr(self, "appearanceWebSection", None)
+        if section is None:
+            return
+        playing = self._current_music_track()
+        index = -1
+        for i, (path, _name) in enumerate(self._music_tracks()):
+            if path == playing:
+                index = i
+                break
+        section.set_list_playing("music_tracks", index)
+
+    def _on_music_track_changed(self, path: str) -> None:
+        """播放切曲：只挪「正在播放」高亮，不重建页面"""
+        section = getattr(self, "appearanceWebSection", None)
+        if section is None or not path:
+            return
+        for index, (track_path, _name) in enumerate(self._music_tracks()):
+            if track_path == path:
+                section.set_list_playing("music_tracks", index)
+                return
+        section.set_list_playing("music_tracks", -1)
+
+    def _theme_swatch_options(self) -> list:
+        """当前深浅模式下的主题色块：在主题渐变底上叠加预览图"""
+        from app.widgets.cards.settings.theme_style_card import collect_theme_entries
+
+        is_light = bool(self.cfg.ui_light_mode.value)
+        options = []
+        for entry in collect_theme_entries(is_light):
+            start = entry.get("grad_start") or entry.get("accent")
+            end = entry.get("grad_end") or entry.get("accent")
+            bg = f"linear-gradient(135deg, {start}, {end})" if start and end else "transparent"
+            dots = [entry.get("accent")] if entry.get("accent") else []
+            label = entry.get("name") or entry.get("id")
+            badges = []
+            if entry.get("has_video"):
+                badges.append("video")
+            if entry.get("has_music"):
+                badges.append("music")
+            options.append(
+                {
+                    "value": entry["id"],
+                    "label": label,
+                    "bg": bg,
+                    "dots": dots,
+                    "badges": badges,
+                    "image": _theme_preview_uri(entry),
+                }
+            )
+        return options
+
+    def _font_options(self) -> list:
+        """系统字体列表；空值 = 跟随系统"""
+        from PyQt5.QtGui import QFontDatabase
+
+        options = [{"value": "", "label": "跟随系统"}]
+        try:
+            families = QFontDatabase().families()
+        except Exception:  # noqa: BLE001 - 取不到字体库时只留「跟随系统」
+            return options
+        options.extend({"value": name, "label": name} for name in families)
+        return options
+
+    def _appearance_values(self) -> dict:
+        """外观页的配置快照"""
+        from app.utils import theme_mode
+        from app.utils.design_tokens import _LEGACY_FONT_SIZE_KEYS
+        from app.utils.design_tokens import _DEFAULT_FONT_SIZE_KEY, FONT_SIZE_OPTIONS
+
+        mode = str(self.cfg.ui_theme_mode.value or theme_mode.MODE_AUTO)
+        if mode not in theme_mode.MODES:
+            mode = theme_mode.MODE_AUTO
+        key = self.cfg.ui_font_size.value
+        key = _LEGACY_FONT_SIZE_KEYS.get(key, key)
+        if key not in FONT_SIZE_OPTIONS:
+            key = _DEFAULT_FONT_SIZE_KEY
+        return {
+            "theme_mode": mode,
+            "theme_style": str(self.cfg.ui_theme_style.value or ""),
+            "font_size": int(key),
+            "ui_font": str(self.cfg.ui_font_family.value or ""),
+            "llm_font": str(self.cfg.llm_font_family.value or ""),
+            "chat_width": str(self.cfg.ui_chat_width.value or "standard"),
+            "motion": bool(self.cfg.ui_motion_always_on.value),
+            "music_volume": int(self.cfg.ui_music_volume.value or 0),
+            **self._track_values(),
+        }
+
+    def _track_values(self) -> dict:
+        """曲目开关的当前状态（True = 启用）"""
+        from app.utils import theme_music_store
+        from app.utils.theme_manager import theme_manager
+
+        try:
+            theme_id = theme_manager.get_current_theme_id()
+            disabled = set(theme_music_store.load_disabled(theme_id))
+        except Exception:  # noqa: BLE001
+            return {}
+        return {
+            f"track:{index}": path not in disabled
+            for index, (path, _name) in enumerate(self._music_tracks())
+        }
+
+    def _write_theme_mode(self, raw: str) -> None:
+        """外观模式：写两个配置项 + 对齐主题 + 广播窗口刷新
+
+        色块墙的重建交给 ui_light_mode 的 valueChanged → _on_light_mode_changed
+        → _rebuild_theme_swatches；这里再 reload 一次会变成同一帧两次 setHtml。
+        """
+        from app.utils import theme_mode
+
+        if str(self.cfg.ui_theme_mode.value) == str(raw):
+            return
+        theme_mode.set_mode(str(raw))
+
+    def _write_theme_style(self, raw: str) -> None:
+        if str(self.cfg.ui_theme_style.value) == str(raw):
+            return
+        self.cfg.set(self.cfg.ui_theme_style, str(raw), save=True)
+        # 音乐区块挂在主题上（有无曲目、曲目清单都随主题变），必须重建外观页
+        # 才能同步；深浅模式切换已由 _on_light_mode_changed 重建，这里补同模式内切换
+        self._rebuild_theme_swatches()
+
+    def _write_font_size(self, raw: str) -> None:
+        try:
+            value = str(int(float(raw)))
+        except (TypeError, ValueError):
+            return
+        if str(self.cfg.ui_font_size.value) == value:
+            return
+        self.cfg.set(self.cfg.ui_font_size, value, save=True)
+
+    def _write_font(self, item, raw: str) -> None:
+        value = str(raw or "")
+        if str(item.value or "") == value:
+            return
+        self.cfg.set(item, value, save=True)
+
+    def _write_appearance_option(self, item, raw: str) -> None:
+        if str(item.value) == str(raw):
+            return
+        self.cfg.set(item, str(raw), save=True)
+
+    def _write_motion(self, raw: str) -> None:
+        value = str(raw).lower() == "true"
+        if bool(self.cfg.ui_motion_always_on.value) != value:
+            self.cfg.set(self.cfg.ui_motion_always_on, value, save=True)
+        self._on_motion_override_changed(value)
+
     def _build_update_page(self):
-        """版本更新页：自动检查 / Beta / 手动检查 / 下载代理"""
+        """版本更新页：开关与手动检查走 Servo 渲染，代理配置仍为 QWidget"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
         update_layout = self._page_layouts["update"]
+        update_layout.setSpacing(8)
 
-        # 自动检查更新
-        self.autoUpdateCard = SwitchSettingCard(
-            get_icon("提示"),
-            "自动检查更新",
-            "启动时自动检测新版本",
-            configItem=self.cfg.auto_check_update,
+        # ── Servo 区块：自动检查 / Beta / 手动检查 ──
+        self.updateWebSection = SettingsWebPage(
+            {
+                "sections": [
+                    {
+                        # 页面标题已是「更新」，区块不再重复一层标题
+                        "title": "",
+                        "desc": "检查与安装新版本",
+                        "rows": [
+                            {
+                                "type": "switch",
+                                "key": "auto_check_update",
+                                "title": "自动检查更新",
+                                "desc": "启动时自动检测新版本",
+                            },
+                            {
+                                "type": "switch",
+                                "key": "allow_beta_update",
+                                "title": "接收 Beta 版更新",
+                                "desc": "检查更新时包含 Beta 预览版",
+                            },
+                            {
+                                "type": "button",
+                                "action": "check_update",
+                                "title": "手动检查更新",
+                                "desc": "点击按钮检查是否有新版本",
+                                "label": "检查更新",
+                            },
+                        ],
+                    },
+                    {
+                        "title": "下载代理",
+                        "rows": [
+                            {
+                                "type": "radio",
+                                "key": "update_proxy_mode",
+                                "title": "代理方式",
+                                "desc": "决定安装包下载走哪条网络路径",
+                                "options": [
+                                    {
+                                        "value": "direct",
+                                        "title": "直连",
+                                        "desc": "不使用代理，直接访问 GitHub",
+                                    },
+                                    {
+                                        "value": "system",
+                                        "title": "跟随系统",
+                                        "desc": "读取系统代理设置",
+                                    },
+                                    {
+                                        "value": "prefix",
+                                        "title": "加速前缀",
+                                        "desc": "经第三方镜像加速下载，适用于国内网络",
+                                        "input": {
+                                            "key": "update_proxy_prefix",
+                                            "placeholder": "https://ghfast.top/",
+                                            "button": {"label": "测试", "action": "test_proxy_prefix"},
+                                        },
+                                    },
+                                    {
+                                        "value": "http",
+                                        "title": "手动代理",
+                                        "desc": "指定 HTTP 代理地址（不支持 SOCKS5）",
+                                        "input": {
+                                            "key": "update_proxy_url",
+                                            "placeholder": "http://127.0.0.1:7890",
+                                            "button": {"label": "测试", "action": "test_proxy_http"},
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                ]
+            },
+            values_provider=self._update_values,
+            writers={
+                "auto_check_update": lambda v: self._write_update_flag(
+                    self.cfg.auto_check_update, v
+                ),
+                "allow_beta_update": lambda v: self._write_update_flag(
+                    self.cfg.allow_beta_update, v
+                ),
+                "update_proxy_mode": self._write_proxy_mode,
+                "update_proxy_prefix": lambda v: self._write_proxy_addr(
+                    self.cfg.update_proxy_prefix, "prefix", v
+                ),
+                "update_proxy_url": lambda v: self._write_proxy_addr(
+                    self.cfg.update_proxy_url, "http", v
+                ),
+            },
+            actions={
+                "check_update": self._on_check_update_clicked,
+                "test_proxy_prefix": lambda: self._test_proxy("test_proxy_prefix", "prefix"),
+                "test_proxy_http": lambda: self._test_proxy("test_proxy_http", "http"),
+            },
             parent=self,
         )
-        update_layout.addWidget(self.autoUpdateCard)
-
-        # 接收 Beta 版更新（含 prerelease）
-        self.betaUpdateCard = SwitchSettingCard(
-            AppIcon.UPDATE,
-            "接收 Beta 版更新",
-            "检查更新时包含 Beta 预览版",
-            configItem=self.cfg.allow_beta_update,
-            parent=self,
-        )
-        update_layout.addWidget(self.betaUpdateCard)
-
-        self.manualUpdateCard = ManualUpdateCard(
-            "手动检查更新",
-            "点击按钮检查是否有新版本",
-            self.parent(),
-            self.parent(),
-        )
-        update_layout.addWidget(self.manualUpdateCard)
-
-        # 下载代理配置（四选一：直连 / 跟随系统 / 加速前缀 / 手动代理）
-        self.updateProxyCard = UpdateProxyCard(self)
-        update_layout.addWidget(self.updateProxyCard)
-
+        update_layout.addWidget(self.updateWebSection)
         update_layout.addStretch(1)
+
+    def _update_values(self) -> dict:
+        """Web 区块的配置快照"""
+        from app.utils import update_proxy
+
+        mode = str(self.cfg.update_proxy_mode.value or update_proxy.MODE_DIRECT)
+        if mode not in ("direct", "system", "prefix", "http"):
+            mode = update_proxy.MODE_DIRECT
+        return {
+            "auto_check_update": bool(self.cfg.auto_check_update.value),
+            "allow_beta_update": bool(self.cfg.allow_beta_update.value),
+            "update_proxy_mode": mode,
+            "update_proxy_prefix": str(self.cfg.update_proxy_prefix.value or ""),
+            "update_proxy_url": str(self.cfg.update_proxy_url.value or ""),
+        }
+
+    def _write_proxy_mode(self, raw: str) -> None:
+        """代理方式单选：必须 save=True，赋值只改内存不落盘"""
+        if str(self.cfg.update_proxy_mode.value) == str(raw):
+            return
+        self.cfg.set(self.cfg.update_proxy_mode, str(raw), save=True)
+
+    def _write_proxy_addr(self, item, mode: str, raw: str) -> None:
+        """代理地址提交：空值允许（运行时退化为直连），非空必须过校验"""
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.utils import update_proxy
+
+        addr = str(raw or "").strip()
+        if not addr:
+            self.cfg.set(item, "", save=True)
+            return
+        ok, msg = update_proxy.validate(mode, addr)
+        if not ok:
+            InfoBar.error(
+                title="地址无效",
+                content=msg,
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+            return
+        self.cfg.set(item, addr, save=True)
+
+    def _test_proxy(self, action: str, mode: str) -> None:
+        """连通性测试：后台线程发起真实请求，结果回主线程弹提示"""
+        import threading
+
+        from PyQt5.QtCore import QMetaObject, Qt
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        from app.utils import update_proxy
+
+        item = (
+            self.cfg.update_proxy_prefix
+            if mode == update_proxy.MODE_PREFIX
+            else self.cfg.update_proxy_url
+        )
+        addr = str(item.value or "").strip()
+        ok, msg = update_proxy.validate(mode, addr)
+        if not ok:
+            InfoBar.error(
+                title="无法测试",
+                content=msg,
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+            return
+
+        section = getattr(self, "updateWebSection", None)
+        if section is not None:
+            section.set_action_state(action, True, "测试中")
+
+        label = "加速前缀" if mode == update_proxy.MODE_PREFIX else "手动代理"
+
+        def _worker():
+            try:
+                passed, message = update_proxy.test_connection(mode, addr)
+            except Exception as e:  # noqa: BLE001 - 探测失败不该打死线程
+                logger.warning(f"[UpdateProxy] 连通性测试异常: {e}")
+                passed, message = False, f"失败: {e}"
+            # 跨线程回主线程（工作线程不能直接碰 widget）
+            self._proxy_test_result = (action, label, passed, message)
+            QMetaObject.invokeMethod(self, "_on_proxy_test_done", Qt.QueuedConnection)
+
+        threading.Thread(target=_worker, daemon=True, name="update-proxy-test").start()
+
+    @pyqtSlot()
+    def _on_proxy_test_done(self) -> None:
+        """测试线程回到主线程：恢复按钮并提示结果"""
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        action, label, passed, message = getattr(self, "_proxy_test_result", ("", "", False, ""))
+        section = getattr(self, "updateWebSection", None)
+        if section is not None:
+            section.set_action_state(action, False, "测试")
+        if passed:
+            InfoBar.success(
+                title="连通性正常",
+                content=f"{label}：{message}",
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+        else:
+            InfoBar.error(
+                title="连通性测试失败",
+                content=f"{label}：{message}",
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+
+    def _write_update_flag(self, item, raw: str) -> None:
+        """JS 开关回写配置（'true'/'false'）"""
+        value = str(raw).lower() == "true"
+        if bool(item.value) == value:
+            return
+        self.cfg.set(item, value, save=True)
+
+    def _on_check_update_clicked(self) -> None:
+        """手动检查更新；结果提示由 UpdateChecker 自己弹 InfoBar"""
+        from app.update_checker import UpdateChecker
+
+        checker = UpdateChecker(self.parent())
+        checker.error.connect(self._on_update_error)
+        checker.check_update()
+
+    def _on_update_error(self, msg: str) -> None:
+        """检查失败的用户提示（UpdateChecker 只发信号，不自弹）"""
+        from qfluentwidgets import InfoBar, InfoBarPosition
+
+        InfoBar.error(
+            title="检查更新失败",
+            content=msg,
+            position=InfoBarPosition.BOTTOM,
+            duration=3000,
+            parent=self.parent() or self,
+        ).show()
 
     def _apply_appearance_to_page(self, tab_id: str):
         """懒构造页建好后立即对齐当前全局外观（字号/主题刷新只覆盖已存在的控件）"""
@@ -1018,70 +4388,7 @@ class LLMSettingsCard(SystemCardFrame):
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 插件设置页刷新失败: {e}")
 
-    def _build_mcp_page(self):
-        """MCP 页懒构造（首次进入时才拉 mcp_setting_card 模块 = mcp SDK 全家桶）。
 
-        下沉收益：主卡 import/构造不再拉 mcp SDK（cum 598.9ms）与 mcp-eventloop
-        常驻线程——用户可能整场会话不进 MCP 页。构造后补入手风琴列表（单卡增量
-        包装，防 _apply_list_accordion 整表重跑造成 setExpand 套娃）。
-        """
-        from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
-
-        mcp_layout = self._page_layouts["mcp"]
-        self.mcpListCard = MCPListSettingCard(
-            icon=get_icon("MCP"),
-            title="MCP 服务器",
-            content="管理 MCP Server 连接",
-            parent=self,
-        )
-        mcp_layout.addWidget(self.mcpListCard)
-        mcp_layout.addStretch(1)
-        self._list_cards.append(self.mcpListCard)
-        self._wrap_list_card_accordion(self.mcpListCard)
-        # 信号链补接（#35）：卡片构建时把自身信号转发到主卡信号——controller 在
-        # ensure_settings_popup 接线期连的是主卡信号（懒态安全），进页后链路接通
-        self.mcpListCard.showAddCard.connect(self.showAddCard)
-        self.mcpListCard.showEditCard.connect(self.showEditCard)
-
-    def _build_hooks_page(self):
-        """Hooks 页懒构造（首次进入时才拉 hook_setting_card 模块 + HookListSettingCard）。
-
-        [PERF L3/#34] 原构造期建卡（模块加载 + 实例化实测 ~400ms）。
-        含原 hooks 分支的 HookManager 注入与首刷（原 _ensure_page_ready elif
-        hooks 逻辑并入）：构造期 parent 无 backend 时注入空 HookManager。
-        """
-        from app.widgets.cards.settings.hook_setting_card import HookListSettingCard
-
-        hooks_layout = self._page_layouts["hooks"]
-
-        hook_manager = getattr(self.parent(), "backend", None)
-        if hook_manager:
-            hook_manager = hook_manager.hook_manager
-
-        self.hookListCard = HookListSettingCard(
-            icon=get_icon("hooks"),
-            title="Hooks 管理",
-            content="管理全局 Hooks",
-            parent=self,
-            home=self,
-            hook_manager=hook_manager,
-        )
-        hooks_layout.addWidget(self.hookListCard)
-        hooks_layout.addStretch(1)
-        self._list_cards.append(self.hookListCard)
-        self._wrap_list_card_accordion(self.hookListCard)
-        # 信号链补接（#39b）：构建时把卡片四条信号转发到主卡信号（controller
-        # 接线期连主卡信号永存在，进 Hooks 页后链路接通——同 #35 MCP 模式）
-        self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
-        self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
-        self.hookListCard.hooksChanged.connect(self.hooksChanged)
-        self.hookListCard.hookToggled.connect(self.hookToggled)
-        # 原 hooks 懒分支：构造期 hook_manager 为 None 时注入空 HookManager + 首刷
-        if getattr(self.hookListCard, "_hook_manager", None) is None:
-            from app.core.hooks.hook_manager import HookManager
-
-            self.hookListCard._hook_manager = HookManager()
-        self.hookListCard._refresh(reload=True)
 
     def _ensure_plugins_page(self):
         """插件设置页容器懒建（幂等）：首次进插件页时才建列表及筛选控件
@@ -1106,20 +4413,6 @@ class LLMSettingsCard(SystemCardFrame):
         self._list_cards.append(card)
         self._wrap_list_card_accordion(card)
 
-    def _build_lsp_page(self):
-        """LSP 页懒构造：LspListSettingCard 构造 + 首刷（首次进页才付）"""
-        from app.widgets.cards.settings.lsp_setting_card import LspListSettingCard
-
-        lsp_layout = self._page_layouts["lsp"]
-        self.lspListCard = LspListSettingCard(
-            icon=get_icon("lsp"),
-            title="LSP 语言服务器",
-            content="代码智能与诊断",
-            parent=self,
-        )
-        lsp_layout.addWidget(self.lspListCard)
-        lsp_layout.addStretch(1)
-        self._register_list_card(self.lspListCard)
 
     # 工具/智能体/上下文 三页同构：只差 components 维度与文案/图标
     _PLUGIN_COMPONENT_SPECS = {
@@ -1141,31 +4434,236 @@ class LLMSettingsCard(SystemCardFrame):
     }
 
     def _build_plugin_components_page(self, tab_id: str):
-        """工具/智能体/上下文页懒构造：PluginComponentsCard 构造（首刷由调用方补）"""
-        attr, components, title, content, icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
-        if icon is None:
-            icon = get_icon("智能体" if tab_id == "agents" else "上下文")
+        """工具/智能体/上下文页：插件 → 组件 → 细项（Servo 渲染）"""
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        _attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
+        section_attr = f"{tab_id}WebSection"
+        if self.__dict__.get(section_attr) is not None:
+            return
         layout = self._page_layouts[tab_id]
-        card = PluginComponentsCard(
-            components=components,
-            title=title,
-            content=content,
-            icon=icon,
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(0)
+
+        section = SettingsWebPage(
+            self._components_schema(tab_id, components, title, content),
+            values_provider=lambda: self._components_values(tab_id, components),
+            writers={"*": lambda key, value: self._write_component_value(tab_id, components, key, value)},
+            actions={"*": lambda action: self._components_action(tab_id, components, action)},
+            index_providers={"plugins": lambda: self._component_search_index(components)},
             parent=self,
         )
-        setattr(self, attr, card)
-        layout.addWidget(card)
+        setattr(self, section_attr, section)
+        layout.addWidget(section)
         layout.addStretch(1)
-        self._register_list_card(card)
+        self._components_sig[tab_id] = self._components_signature(tab_id)
 
-    def _build_tools_page(self):
-        self._build_plugin_components_page("tools")
 
-    def _build_agents_page(self):
-        self._build_plugin_components_page("agents")
 
     def _build_context_page(self):
-        self._build_plugin_components_page("context")
+        """构建透明的上下文流水线工作台，配置与运行时注册表共用一份状态。"""
+        if self.__dict__.get("_context_pipeline_page") is not None:
+            return
+        page = ContextPipelinePage(self, self)
+        self._context_pipeline_page = page
+        layout = self._page_layouts["context"]
+        layout.setContentsMargins(0, 0, 6, 8)
+        layout.setSpacing(0)
+        layout.addWidget(page)
+        layout.addStretch(1)
+
+    def _component_plugins(self, components: tuple) -> list:
+        """本页负责的插件清单：[(name, is_system, description, [component...])]"""
+        try:
+            pm = self._plugin_manager()
+            plugins = sorted(
+                pm.get_enabled_plugins(), key=lambda p: (not p.is_system, p.name.lower())
+            )
+        except Exception as e:  # noqa: BLE001 - 插件系统不可用不影响设置页
+            logger.warning(f"[LLMSettingsCard] 读取插件清单失败: {e}")
+            return []
+        entries = []
+        for plugin in plugins:
+            comps = [c for c, on in (plugin.components or {}).items() if on and c in components]
+            if not comps:
+                continue
+            entries.append(
+                (plugin.name, bool(plugin.is_system), plugin.description or "", sorted(comps, key=_order_key))
+            )
+        return entries
+
+    def _components_schema(self, tab_id: str, components: tuple, title: str, content: str) -> dict:
+        """插件组件页结构：插件分组 + 组件行（细项懒加载）"""
+        pm = None
+        try:
+            pm = self._plugin_manager()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 插件管理器不可用: {e}")
+
+        items = []
+        for name, is_system, desc, comps in self._component_plugins(components):
+            rows = []
+            for comp in comps:
+                try:
+                    enabled = bool(pm.is_component_enabled(name, comp)) if pm is not None else True
+                except Exception:  # noqa: BLE001
+                    enabled = True
+                token_count, count, visible_count = self._component_estimate(name, comp)
+                note = ""
+                if comp == "tools" and enabled and count == 0:
+                    note = _SIDE_EFFECT_ONLY_TEXT
+                rows.append(
+                    {
+                        "key": f"comp:{name}:{comp}",
+                        "component": comp,
+                        "label": self._component_label(comp),
+                        "meta": self._component_meta(count, visible_count, token_count),
+                        "tokens": token_count,
+                        "count": count,
+                        "items_supported": supports_items(comp),
+                        "search": f"{comp} {self._component_label(comp)}",
+                        "note": note,
+                        "note_tip": _SIDE_EFFECT_ONLY_TIP if note else "",
+                    }
+                )
+            items.append(
+                {
+                    "key": f"plugin:{name}",
+                    "label": name,
+                    "detail": desc,
+                    "badge": "系统" if is_system else "用户",
+                    "tone": "off" if is_system else "ok",
+                    "components": rows,
+                }
+            )
+
+        if not items:
+            rows = [
+                {
+                    "type": "status",
+                    "key": "empty",
+                    "text": f"暂无{title}。安装带该能力的插件后会自动出现在这里。",
+                }
+            ]
+        else:
+            kinds = "/".join(self._component_label(c) for c in components)
+            rows = [
+                {
+                    "type": "plugins",
+                    "key": "plugins",
+                    "search_placeholder": f"搜索插件名 / {kinds}名",
+                    "page_size": 40,
+                    "search_page_size": 120,
+                    "empty": "没有匹配的插件或组件",
+                    "items": items,
+                }
+            ]
+        # 页面标题已显示「工具/智能体/上下文」，区块标题不再重复
+        return {"sections": [{"title": "", "desc": content, "rows": rows}]}
+
+    def _components_signature(self, tab_id: str) -> tuple:
+        """插件清单 + 组件集合 + 禁用集：未变化时跳过网页整页重建"""
+        _attr, components, _title, _content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
+        try:
+            pm = self._plugin_manager()
+            entries = tuple(
+                (name, tuple(comps))
+                for name, _is, _desc, comps in self._component_plugins(components)
+            )
+            return (entries, tuple(sorted(pm.disabled_keys())))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 组件页指纹计算失败: {e}")
+            return ()
+
+    @staticmethod
+    def _component_estimate(plugin: str, component: str) -> tuple:
+        try:
+            return estimate_component_tokens(plugin, component)
+        except Exception:  # noqa: BLE001
+            return (0, 0, 0)
+
+    @staticmethod
+    def _component_meta(count: int, visible_count: int, tokens: int) -> str:
+        """与 Qt 组件行同口径：注册数 / 默认主对话数 / token 占用"""
+        if visible_count != count:
+            return f"已注册 {count} 项 · 默认主对话 {visible_count} 项 · ≈{tokens:,} tokens"
+        if tokens <= 0:
+            return ""
+        return f"{count} 项 · ≈{tokens:,} tokens"
+
+    def _component_search_index(self, components: tuple) -> dict:
+        """细项搜索索引：{插件: {组件: [{id,label,desc}]}}（首次搜索时构建）"""
+        from app.plugins.component_items import build_item_index
+
+        try:
+            index = build_item_index()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[LLMSettingsCard] 构建细项索引失败: {e}")
+            return {}
+        out: dict = {}
+        for name, _is_system, _desc, comps in self._component_plugins(components):
+            for comp in comps:
+                items = index.get(name, {}).get(comp) or []
+                if not items:
+                    continue
+                out.setdefault(name, {})[comp] = [
+                    {"id": it.id, "label": it.display_label, "desc": it.description}
+                    for it in items
+                ]
+        return out
+
+    @staticmethod
+    def _component_label(component: str) -> str:
+        try:
+            from app.widgets.cards.settings.plugin_components_card import _component_display_name
+
+            return _component_display_name(component)
+        except Exception:  # noqa: BLE001
+            return component
+
+    def _components_values(self, tab_id: str, components: tuple) -> dict:
+        values: dict = {}
+        try:
+            pm = self._plugin_manager()
+        except Exception:  # noqa: BLE001
+            return values
+        for name, _is_system, _desc, comps in self._component_plugins(components):
+            for comp in comps:
+                try:
+                    values[f"comp:{name}:{comp}"] = bool(pm.is_component_enabled(name, comp))
+                except Exception:  # noqa: BLE001
+                    values[f"comp:{name}:{comp}"] = True
+        return values
+
+    def _components_action(self, tab_id: str, components: tuple, action: str) -> None:
+        """``tree:comp:插件:组件`` → 懒加载该组件的细项"""
+        if not action.startswith("tree:"):
+            return
+        key = action[5:]
+        if not key.startswith("comp:"):
+            return
+        _, plugin, component = key.split(":", 2)
+        children = self._component_item_children(plugin, component)
+        section = self.__dict__.get(f"{tab_id}WebSection")
+        if section is not None:
+            section.set_children(key, children)
+
+    def _refresh_components_page(self, tab_id: str, force: bool = False) -> None:
+        """插件清单变化时重建网页；未变化直接跳过（避免打开设置就闪一帧）"""
+        if tab_id == "context":
+            page = self.__dict__.get("_context_pipeline_page")
+            if page is not None:
+                page.refresh_runtime()
+            return
+        _attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
+        section = self.__dict__.get(f"{tab_id}WebSection")
+        if section is None:
+            return
+        sig = self._components_signature(tab_id)
+        if not force and sig == self._components_sig.get(tab_id):
+            return
+        self._components_sig[tab_id] = sig
+        section.set_schema(self._components_schema(tab_id, components, title, content))
 
     def _apply_list_accordion(self):
         """为列表形式配置卡片应用手风琴效果
@@ -1236,26 +4734,23 @@ class LLMSettingsCard(SystemCardFrame):
         清单签名不变，下次打开设置的非 force reload 会判定「无变化」跳过重建。
         置脏标记，由 rebuild_plugin_cards 消费为强制重建。
         """
+        if getattr(self, "_suppress_plugin_changed", False):
+            return
         if not self.isVisible():
             self._plugin_refresh_pending = True
+            self._components_dirty = True
+            self._skills_dirty = True
             return
         self._hot_reload_timer.start()
 
-    def _prefetch_skills(self):
-        """技能发现预热：只在进技能页时跑（原 showEvent 的 300ms 定时预热已下线）"""
-        try:
-            card = getattr(self, "llmSkillsCard", None)
-            if card is None or getattr(card, "_discovered", True):
-                return
-            card._discover_skills()
-            card._update_skill_token_count()
-        except Exception as e:
-            logger.debug(f"[LLMSettingsCard] 技能发现预热失败: {e}")
+
 
     def _refresh_after_hot_reload(self):
         if not self.isVisible():
             # 去抖窗口内面板被关掉：事件同样不能丢，转成下次打开时的强制重建
             self._plugin_refresh_pending = True
+            self._components_dirty = True
+            self._skills_dirty = True
             return
         try:
             # force=True：热重载后插件设置卡必须重建，避免卡片实例仍持有旧类；
@@ -1263,11 +4758,9 @@ class LLMSettingsCard(SystemCardFrame):
             self.rebuild_plugin_cards(force=True)
             # force=True：热重载可能只改了组件内部的细项（工具/智能体增删），
             # 插件清单未变 → 签名相同 → 非 force 的脏检查会跳过，必须强制重建
-            # 懒构造：卡片未建的页跳过（首次进页时 refresh_components 自己会付）
-            for card_name in ("pluginToolCard", "pluginAgentCard"):
-                card = getattr(self, card_name, None)
-                if card is not None:
-                    card.refresh_components(force=True)
+            # 只重建已访问过的页（未建页首次进页时自己会付）
+            if "context" in self._page_ready:
+                self._refresh_components_page("context", force=True)
             logger.info("[LLMSettingsCard] 插件热重载后已刷新设置面板")
             self._plugin_refresh_pending = False
         except Exception as e:
@@ -1311,25 +4804,28 @@ class LLMSettingsCard(SystemCardFrame):
         nav.setStyleSheet(self._nav_frame_style())
 
         outer = QVBoxLayout(nav)
-        outer.setContentsMargins(5, 7, 6, 4)
+        outer.setContentsMargins(9, 9, 9, 4)
         outer.setSpacing(5)
         self._nav_search = SearchLineEdit(nav)
-        self._nav_search.setPlaceholderText("查找")
+        self._nav_search.setPlaceholderText("搜索设置")
         self._nav_search.setAccessibleName("查找设置页面")
         self._nav_search.setClearButtonEnabled(True)
+        self._nav_search.setStyleSheet(self._nav_search_style())
         self._nav_search.returnPressed.connect(self._open_first_nav_match)
         self._nav_search.searchSignal.connect(self._open_first_nav_match)
         outer.addWidget(self._nav_search)
 
         # 分组数变多后高度可能超过卡片可视区，导航自身可滚动（内容与分页共用滚动条样式）
-        scroll = ScrollArea(nav)
+        scroll = QScrollArea(nav)
         scroll.setWidgetResizable(True)
         install_fast_wheel(scroll)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setStyleSheet(SystemCardFrame._scroll_style())
 
         body = QWidget()
-        body.setStyleSheet("background: transparent;")
+        body.setObjectName("settingsNavBody")
+        body.setAttribute(Qt.WA_StyledBackground, True)
+        body.setStyleSheet("QWidget#settingsNavBody { background: transparent; }")
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 2, 3, 6)
         body_layout.setSpacing(2)
@@ -1408,6 +4904,8 @@ class LLMSettingsCard(SystemCardFrame):
     @staticmethod
     def _resolve_nav_icon(icon_src) -> QIcon:
         """导航图标源 → QIcon：字符串走主题感知资源图标，AppIcon 枚举走动态主题图标"""
+        if isinstance(icon_src, AppIcon):
+            return get_icon(icon_src.value)
         if isinstance(icon_src, str):
             return get_icon(icon_src)
         # FluentIconBase.icon() 在调用瞬间把当前主题烧进静态 QIcon（文件名含颜色），
@@ -1416,13 +4914,62 @@ class LLMSettingsCard(SystemCardFrame):
             return icon_src.qicon()
         return icon_src.icon() if hasattr(icon_src, "icon") else icon_src
 
+    @classmethod
+    def _resolve_plugin_tab_icon(cls, info) -> QIcon:
+        """插件 tab 图标：显式 icon → 所属插件 manifest 图标（按主题）→ 默认应用图标"""
+        if info.icon is not None:
+            return cls._resolve_nav_icon(info.icon)
+        try:
+            from qfluentwidgets import isDarkTheme
+
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            plugin = pm.get_plugin(info.plugin_name) if pm.is_initialized() else None
+            icon_config = getattr(plugin, "icon_config", None) if plugin else None
+            if icon_config:
+                icon_path = icon_config.get("dark" if isDarkTheme() else "light")
+                if icon_path:
+                    icon = QIcon(str(icon_path))
+                    if not icon.isNull():
+                        return icon
+        except Exception:
+            pass
+        return cls._resolve_nav_icon(AppIcon.APPLICATION)
+
+    def _refresh_plugin_tab_icons(self) -> None:
+        """主题切换后重解码插件文件图标（显式资源图标自带主题感知，跳过）"""
+        for key, info in self.__dict__.get("_plugin_tab_infos", {}).items():
+            if info.icon is not None:
+                continue
+            btn = self.__dict__.get("_nav_buttons", {}).get(key)
+            if btn is not None:
+                btn.setIcon(self._resolve_plugin_tab_icon(info))
+
     @staticmethod
     def _apply_page_surface(scroll):
         make_scroll_content_opaque(scroll.widget(), Colors.CARD_BG.format(alpha=255), 230, Colors.CONTENT_BG)
 
+    def _ensure_page_container(self, tab_id: str) -> QWidget:
+        page = self._page_widgets.get(tab_id)
+        if page is not None:
+            return page
+        if tab_id == "plugins":
+            # 两栏各自滚动，直接把插件页布局挂到分页容器。
+            page = QWidget(self)
+            page.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(0, 0, 0, 0)
+        else:
+            page, layout = self._make_page()
+        self._page_widgets[tab_id] = page
+        self._page_layouts[tab_id] = layout
+        self._pages_stack.addWidget(page)
+        return page
+
     def _make_page(self) -> tuple:
         """创建单个分页：独立 QScrollArea + 垂直内容布局"""
-        page = ScrollArea(self)
+        page = QScrollArea(self)
         page.setWidgetResizable(True)
         install_fast_wheel(page)
         page.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1446,7 +4993,10 @@ class LLMSettingsCard(SystemCardFrame):
         if tab_id not in self._nav_buttons or self._current_tab == tab_id:
             return
         self._current_tab = tab_id
-        self._pages_stack.setCurrentWidget(self._page_widgets[tab_id])
+        self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
+        if tab_id == "appearance":
+            # 播放器可能在本页构建之后才加载曲目，进页时补一次「正在播放」
+            self._sync_music_playing()
         self._update_nav_styles()
         self._apply_fullwidth_mode(tab_id)
         self._expand_page_cards(tab_id)
@@ -1665,7 +5215,7 @@ class LLMSettingsCard(SystemCardFrame):
             infos[key] = info
             btn = QToolButton(self._nav_frame)
             btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            btn.setIcon(self._resolve_nav_icon(info.icon if info.icon is not None else AppIcon.APPLICATION))
+            btn.setIcon(self._resolve_plugin_tab_icon(info))
             btn.setIconSize(QSize(18, 18))
             btn.setText(info.title)
             btn.setFixedHeight(36)
@@ -1682,10 +5232,6 @@ class LLMSettingsCard(SystemCardFrame):
                 order.append(key)
             if insert_at is not None and nav_layout is not None:
                 nav_layout.insertWidget(insert_at + idx, btn)
-            page, page_layout = self._make_page()
-            self._page_widgets[key] = page
-            self._page_layouts[key] = page_layout
-            self._pages_stack.addWidget(page)
         # 导航宽度按最长项自适应（上限与 _build_side_nav 一致）
         nav_frame = getattr(self, "_nav_frame", None)
         if nav_frame is not None and self._nav_buttons:
@@ -1716,26 +5262,17 @@ class LLMSettingsCard(SystemCardFrame):
 
         改为按页延迟 + 只做一次：进入该页时才付，付完即止。
         """
-        if tab_id in self._page_ready:
+        # 等待预热期间插件可能已卸载，不能为失效导航重建滚动区。
+        if tab_id in self._page_ready or tab_id not in self._nav_buttons:
             return
         try:
+            self._ensure_page_container(tab_id)
             builder = self._LAZY_PAGE_BUILDERS.get(tab_id)
             if builder is not None:
                 getattr(self, builder)()
-            # 内容刷新：懒建卡在该卡存在后才能同步（tools/agents/context 首刷较重，
-            # 不能放在 builder 里连同构造一超付——与既有页保持同一节奏）
-            if tab_id in ("tools", "agents", "context"):
-                card = getattr(
-                    self,
-                    {"tools": "pluginToolCard", "agents": "pluginAgentCard", "context": "pluginContextCard"}[tab_id],
-                    None,
-                )
-                if card is not None:
-                    card.refresh_components()
-            elif tab_id == "plugins":
+            # 内容刷新：懒建卡在该卡存在后才能同步
+            if tab_id == "plugins":
                 self.rebuild_plugin_cards(force=True)
-            elif tab_id == "skills":
-                self._prefetch_skills()
             elif tab_id.startswith("tab:"):
                 self._build_plugin_tab_page(tab_id)
             # 建完后统一对齐当前全局外观（字号/主题刷新只覆盖已存在控件）
@@ -1748,6 +5285,7 @@ class LLMSettingsCard(SystemCardFrame):
 
     def _expand_page_cards(self, tab_id: str):
         """进入分页时展开页内可展开卡片：进页即见列表，无需再点一次标题栏"""
+        first_visit = tab_id not in self._page_ready
         self._ensure_page_ready(tab_id)
         page_widget = self.__dict__.get("_plugin_tab_pages", {}).get(tab_id)
         if page_widget is not None:
@@ -1783,7 +5321,8 @@ class LLMSettingsCard(SystemCardFrame):
             except Exception as e:
                 logger.warning(f"[LLMSettingsCard] {tab_id} 页卡片展开失败: {e}")
         page = self._page_widgets.get(tab_id)
-        if isinstance(page, ScrollArea):
+        if isinstance(page, QScrollArea) and first_visit:
+            # 仅首次进页归零；切回保留原滚动位置（网页区块 resume 时自己恢复）
             page.verticalScrollBar().setValue(0)
 
     def _update_nav_styles(self):
@@ -1825,6 +5364,20 @@ class LLMSettingsCard(SystemCardFrame):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
             btn.update()
+
+    @staticmethod
+    def _nav_search_style() -> str:
+        return f"""
+            SearchLineEdit {{
+                {get_font_family_css()} {font_size_css(12)}
+                color: {Colors.TEXT_PRIMARY};
+                background: {Colors.HOVER_BG};
+                border: 1px solid {Colors.BORDER};
+                border-radius: 9px;
+                padding: 4px 8px;
+            }}
+            SearchLineEdit:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
+        """
 
     def _nav_frame_style(self) -> str:
         """导航面板 QSS：面板底 + 导航按钮全部样式（选中态走 active 动态属性）
@@ -1878,7 +5431,7 @@ class LLMSettingsCard(SystemCardFrame):
                 color: {Colors.TEXT_SECONDARY};
                 {font_size_css(11)}
                 font-weight: bold;
-                padding: 12px 8px 4px;
+                padding: 14px 10px 4px;
                 background: transparent;
                 {get_font_family_css()}
             }}
@@ -1894,14 +5447,14 @@ class LLMSettingsCard(SystemCardFrame):
                     font-weight: bold;
                     padding: 0 10px;
                     border: none;
-                    border-radius: 6px;
+                    border-radius: 9px;
                     text-align: left;
-                    background-color: {Colors.HOVER_BG_STRONG};
+                    background-color: {Colors.SELECTED_BG};
                     {get_font_family_css()}
                 }}
                 QToolButton:hover, QToolButton:pressed {{
                     color: {Colors.TEXT_PRIMARY};
-                    background-color: {Colors.HOVER_BG_STRONG};
+                    background-color: {Colors.SELECTED_BG};
                 }}
                 QToolButton:focus {{
                     outline: none;
@@ -1914,7 +5467,7 @@ class LLMSettingsCard(SystemCardFrame):
                 font-weight: normal;
                 padding: 0 10px;
                 border: none;
-                border-radius: 6px;
+                border-radius: 9px;
                 text-align: left;
                 background-color: transparent;
                 {get_font_family_css()}
@@ -1937,7 +5490,7 @@ class LLMSettingsCard(SystemCardFrame):
         """向上查找最近的祖先 QScrollArea（分页改造后卡片在页内滚动区中）"""
         p = widget.parentWidget()
         while p is not None:
-            if isinstance(p, ScrollArea):
+            if isinstance(p, QScrollArea):
                 return p
             p = p.parentWidget()
         return None
@@ -1959,6 +5512,8 @@ class LLMSettingsCard(SystemCardFrame):
         )
         if hasattr(self, "_nav_buttons"):
             self._update_nav_styles()
+            self._refresh_plugin_tab_icons()
+            set_style_sheet_if_changed(self._nav_search, self._nav_search_style())
         _back_btn = getattr(self, "_back_btn", None)
         if "_page_title" in self.__dict__:
             set_style_sheet_if_changed(self._page_title, self._page_title_style())
@@ -1978,7 +5533,7 @@ class LLMSettingsCard(SystemCardFrame):
 
             sb_style = get_unified_scrollbar_style(8)
             for page in (self.__dict__.get("_nav_scroll"), *getattr(self, "_page_widgets", {}).values()):
-                if not isinstance(page, ScrollArea):
+                if not isinstance(page, QScrollArea):
                     continue
                 self._apply_page_surface(page)
                 for sb in (page.verticalScrollBar(), page.horizontalScrollBar()):
@@ -1989,6 +5544,8 @@ class LLMSettingsCard(SystemCardFrame):
         _TRC.timer_end("llm_sb")
         from app.utils.theme_style import refresh_page_theme
 
+        self.personalInfoPage.refresh_style()
+        self.secretModeCard.refresh_style()
         for widget in self.__dict__.get("_plugin_tab_pages", {}).values():
             refresh_page_theme(widget)
         # 插件页是自定义行控件（非 SettingCard/SystemCardFrame），不在上面两条
@@ -1999,137 +5556,13 @@ class LLMSettingsCard(SystemCardFrame):
                 page.refresh_style()
         except Exception:
             pass
-
-    def _setup_appearance_cards(self):
-        self.uiFontSizeCard = FontSizeStepperCard(
-            get_icon("字体大小"),
-            "界面字号",
-            "统一调整界面与对话内容字号",
-            self.cfg,
-            self,
-        )
-        self.uiChatWidthCard = OptionsSettingCard(
-            self.cfg.ui_chat_width,
-            AppIcon.LAYOUT,
-            "对话区宽度",
-            "窗口过宽时限制内容宽度并居中",
-            texts=["窄", "标准", "宽", "不限宽"],
-            parent=self,
-        )
-        # 深浅是三态（自动 / 深 / 浅），布尔开关表达不了「跟随系统」，
-        # 换自绘分段控件（见 theme_mode_card 模块）
-        self.uiThemeModeCard = ThemeModeSettingCard(self.cfg.ui_theme_mode, self)
-        self.uiThemeStyleCard = self._make_theme_style_card()
-
-    def _make_theme_style_card(self):
-        """构建主题风格卡（网格预览选择器，见 theme_style_card 模块）
-
-        条目采集与 validator 对齐统一走 prepare_theme_entries；主题源变化时
-        卡片自己监听 theme_manager.on_reload 重建网格。
-        """
-        is_light = bool(self.cfg.ui_light_mode.value)
-        entries = prepare_theme_entries(self.cfg.ui_theme_style, self.cfg, is_light)
-        if not entries:
-            return getattr(self, "uiThemeStyleCard", None)
-        return ThemeStyleCard(
-            self.cfg.ui_theme_style,
-            entries,
-            self.cfg,
-            is_light=is_light,
-            icon=get_icon("主题风格"),
-            parent=self,
-        )
-
-    def _on_motion_override_changed(self, checked: bool) -> None:
-        """动效覆盖切换 → 丢弃系统偏好探测缓存
-
-        配置值本身实时生效，清缓存是为了让「关闭覆盖」时重新读一次系统
-        开关（用户可能在运行期动过系统设置），而不是沿用启动时的旧值。
-        """
-        Animations.refresh_reduce_motion()
-
-    def _on_music_volume_changed(self, value: int) -> None:
-        """主题音乐音量滑块 → 播放器（value 为 0~100）"""
-        try:
-            from app.widgets.theme_music_player import ThemeMusicPlayer
-
-            ThemeMusicPlayer.instance().set_volume(value / 100.0)
-        except Exception:
-            pass
-
-    def _rebuild_theme_style_card(self) -> None:
-        """按当前深浅模式重建主题风格卡（选项动态过滤），保持原布局位置"""
-        if "appearance" not in self._page_ready:
-            # 外观页未构造时无需重建：builder 构建时按当前配置取主题集（响应式）
-            return
-        old = getattr(self, "uiThemeStyleCard", None)
-        new_card = self._make_theme_style_card()
-        if new_card is None or new_card is old:
-            return
-        layout = self._page_layouts["appearance"]
-        idx = layout.indexOf(old) if old is not None else -1
-        if old is not None:
-            layout.removeWidget(old)
-            old.deleteLater()
-        if idx >= 0:
-            layout.insertWidget(idx, new_card)
-        else:
-            layout.addWidget(new_card)
-        self.uiThemeStyleCard = new_card
-
-    def _setup_font_card(self):
-        """创建字体设置卡片"""
-        from qfluentwidgets import SettingCard
-
-        class FontSettingCard(SettingCard):
-            def __init__(self, title, content, item, parent):
-                super().__init__(AppIcon.FONT, title, content, parent)
-                self.cfg = parent.cfg
-                self.item = item
-
-                self.fontCombo = NoWheelFontComboBox()
-                self.fontCombo.setFixedWidth(180)
-                self.fontCombo.setSizeAdjustPolicy(QFontComboBox.SizeAdjustPolicy.AdjustToContents)
-                self._apply_font_combo_style()
-                self.fontCombo.currentFontChanged.connect(self._on_font_changed)
-
-                self.hBoxLayout.addWidget(self.fontCombo)
-                self.hBoxLayout.addSpacing(16)
-                item.valueChanged.connect(self._sync_font)
-                self._sync_font()
-
-            def _sync_font(self):
-                self.fontCombo.blockSignals(True)
-                try:
-                    self.fontCombo.setCurrentFont(QFont(self.item.value or system_font_family()))
-                finally:
-                    self.fontCombo.blockSignals(False)
-
-            def _apply_font_combo_style(self):
-                self.fontCombo.setStyleSheet(ComboBoxStyles.dark_combo().replace("QComboBox", "QFontComboBox"))
-                self.fontCombo.view().setStyleSheet(ComboBoxStyles.dark_combo_dropdown())
-
-                view = self.fontCombo.view()
-                palette = view.palette()
-                palette.setColor(view.backgroundRole(), QColor(42, 42, 46))
-                view.setPalette(palette)
-                view.setAutoFillBackground(True)
-                view.setTextElideMode(Qt.ElideRight)
-
-            def refresh_style(self):
-                """主题变更时刷新字体下拉框样式"""
-                self._apply_font_combo_style()
-
-            def _on_font_changed(self, font):
-                self.cfg.set(self.item, font.family(), save=True)
-
-        self.uiFontCard = FontSettingCard("界面字体", "用于导航、菜单和设置控件。", self.cfg.ui_font_family, self)
-        self.llmFontCard = FontSettingCard(
-            "对话字体",
-            "用于提问和回答的正文。",
-            self.cfg.llm_font_family,
-            self,
-        )
+        # Servo 渲染的设置区块不吃 Qt 样式级联，显式推一次主题变量
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+        for web_page in self.findChildren(SettingsWebPage):
+            try:
+                web_page.refresh_style()
+            except Exception as e:  # noqa: BLE001 - 视图已销毁/进程重启中
+                logger.warning(f"[LLMSettingsCard] Web 区块刷新失败: {e}")
 
     def _on_close(self):
         self.setVisible(False)
@@ -2150,8 +5583,8 @@ class LLMSettingsCard(SystemCardFrame):
             # 深浅对齐由 _reload_settings_on_main_thread 末尾的统一 apply_light 兜底。
             return
         apply_light(is_light)
-        # 重建主题风格卡（选项按新模式过滤）
-        self._rebuild_theme_style_card()
+        # 主题集按新模式过滤：换一批色块
+        self._rebuild_theme_swatches()
         # 触发全量刷新
         self._on_config_changed()
 
@@ -2248,9 +5681,36 @@ class LLMSettingsCard(SystemCardFrame):
     def refresh_theme_options(self):
         """热更新后刷新主题选项（外部由 _on_plugin_hot_reload 调用）"""
         try:
-            self._rebuild_theme_style_card()
+            self._rebuild_theme_swatches()
         except Exception as e:
             logger.warning(f"[ThemeStyleCard] 主题选项刷新失败: {e}")
+
+    def _on_motion_override_changed(self, checked: bool) -> None:
+        """动效覆盖切换 → 丢弃系统偏好探测缓存
+
+        配置值本身实时生效，清缓存是为了让「关闭覆盖」时重新读一次系统
+        开关（用户可能在运行期动过系统设置），而不是沿用启动时的旧值。
+        """
+        Animations.refresh_reduce_motion()
+
+    def _on_music_volume_changed(self, value: int) -> None:
+        """主题音乐音量滑块 → 播放器（value 为 0~100）"""
+        try:
+            from app.widgets.theme_music_player import ThemeMusicPlayer
+
+            ThemeMusicPlayer.instance().set_volume(value / 100.0)
+        except Exception:
+            pass
+
+    def _rebuild_theme_swatches(self):
+        """深浅模式或主题源变化：整页 schema 重建（色块与曲目都跟着换）"""
+        if "appearance" not in self._page_ready:
+            return
+        section = getattr(self, "appearanceWebSection", None)
+        if section is None:
+            return
+        section.set_schema(self._appearance_schema())
+        section.set_writers(self._appearance_writers())
 
     def _on_toggled(self, enabled: bool):
         """开机自启开关切换时：检查平台支持 + 更新注册表"""
@@ -2264,7 +5724,7 @@ class LLMSettingsCard(SystemCardFrame):
                 import os
 
                 if os.name != "nt":
-                    self.autoStartCard.switchButton.setChecked(False)
+                    self._sync_common_value("auto_start", False)
                     from qfluentwidgets import InfoBar, InfoBarPosition
                     from app.widgets.tab_manager_window import TabManagerWindow
 
@@ -2294,12 +5754,12 @@ class LLMSettingsCard(SystemCardFrame):
                 request_auto_start_update(enabled)
             except AutoStartCancelled:
                 # 用户在 UAC 弹窗点"否"：静默回退开关，不打扰
-                self.autoStartCard.switchButton.setChecked(not enabled)
+                self._sync_common_value("auto_start", not enabled)
                 self.cfg.set(self.cfg.auto_start, not enabled, save=True)
                 return
             except Exception as exc:
                 # 注册表写入失败 → 回退 UI 和配置
-                self.autoStartCard.switchButton.setChecked(not enabled)
+                self._sync_common_value("auto_start", not enabled)
                 self.cfg.set(self.cfg.auto_start, not enabled, save=True)
                 from qfluentwidgets import InfoBar, InfoBarPosition
                 from app.widgets.tab_manager_window import TabManagerWindow
@@ -2397,75 +5857,19 @@ class LLMSettingsCard(SystemCardFrame):
         # 构建），且无取消机制——用户关掉设置后 singleShot 照建不误。改为
         # 「停留够久才预热当前页 + 相邻页」，其余页首次进页才付（_ensure_page_ready）。
         self._schedule_idle_prefetch()
-        # 打开设置时刷新工具/智能体列表（插件热重载/启停后保持最新）。
-        # ★ 仅限「已访问过的页」：未访问页的第一次 refresh_components 会走全量
-        # 构建（数百毫秒），那笔由 _ensure_page_ready 在该页首次进入时付，
-        # 不在这里替用户垫付。
-        for tab_id, card_name in (("tools", "pluginToolCard"), ("agents", "pluginAgentCard")):
-            if tab_id not in self._page_ready:
-                continue
-            card = getattr(self, card_name, None)
-            if card is not None:
-                card.refresh_components()
+        # 打开设置时刷新上下文列表（插件热重载/启停后保持最新）。
+        # ★ 仅限「已访问过的页」：未访问页的首次构建由 _ensure_page_ready 付。
+        force = getattr(self, "_components_dirty", False)
+        self._components_dirty = False
+        if "context" in self._page_ready:
+            self._refresh_components_page("context", force=force)
         super().showEvent(event)
+
 
     # 停留多久才预热相邻页：低于此值说明用户只是扫一眼首屏就关，预热是纯浪费
     _IDLE_PREFETCH_MS = 1500
     # 相邻页之间的错峰间隔：单帧只付一页的钱（冷缓存单页可达 60ms）
     _PREFETCH_STEP_MS = 150
-
-    # 重模块预 import 清单（#41）：两页首进成本的 95%+ 是 Python 首次 import，
-    # 实测冷热差 mcp 137ms / lsp 141ms（mcp_setting_card 单独 146.8ms，其中 mcp
-    # SDK 本体 64.9ms；lsp_manager 单独 141.8ms）。import 阶段实测新增线程 0，
-    # 无 event loop / 子进程副作用，故可安全地挪到空闲线程。
-    _HEAVY_PREWARM_MODULES = (
-        "app.widgets.cards.settings.mcp_setting_card",
-        "app.core.lsp.lsp_manager",
-    )
-    _heavy_prewarm_started: bool = False  # __new__ 桩兜底
-
-    def _prewarm_heavy_modules(self):
-        """空闲时在后台线程预 import mcp / lsp 两页的重模块（幂等，失败静默）
-
-        为什么放线程：单模块 import 141~147ms 且持 GIL，放主线程等于把懒建的
-        收益吐回去（设置卡构造 41ms 会涨到 ~180ms）。线程里做只影响 GIL 争用，
-        且此时用户已停留 1.5s、正在看首屏，交互密度低。
-
-        只 import 不初始化：不建 Qt 对象、不调 get_lsp_manager()、不探测服务器，
-        所以不涉及 Qt 线程亲和性。失败静默（DEBUG）：用户点进该页时按正常路径
-        再 import 一次，行为与未预热的现状完全一致——退化安全。
-        """
-        if self.__dict__.get("_heavy_prewarm_started", False):
-            return
-        try:
-            self._heavy_prewarm_started = True
-        except RuntimeError:
-            return  # __new__ 桩：无 QObject，也就不需要预热
-
-        def _run():
-            import importlib
-
-            # 本线程会 import mcp_setting_card（连带 mcp SDK）：先等串行预热完成，
-            # 否则与插件加载/MCP 连接线程并发首导会死锁（services/mcp_sdk_bootstrap）。
-            try:
-                from app.core.services.mcp_sdk_bootstrap import ensure_warmup
-
-                ensure_warmup()
-            except Exception:
-                pass
-
-            for mod in self._HEAVY_PREWARM_MODULES:
-                try:
-                    importlib.import_module(mod)
-                except Exception as e:  # noqa: BLE001 - 预热失败绝不能影响使用
-                    logger.debug(f"[LLMSettingsCard] 预 import {mod} 失败（退化为按需加载）: {e}")
-
-        try:
-            import threading
-
-            threading.Thread(target=_run, name="settings-prewarm", daemon=True).start()
-        except Exception as e:  # noqa: BLE001 - 起线程失败同样只降级
-            logger.debug(f"[LLMSettingsCard] 预 import 线程启动失败（退化为按需加载）: {e}")
 
     def _schedule_idle_prefetch(self):
         """启动空闲预热定时器（停留 1.5s 且窗口仍可见才触发，见 _prefetch_pages）"""
@@ -2493,11 +5897,6 @@ class LLMSettingsCard(SystemCardFrame):
         """
         if not self.isVisible():
             return
-        # [PERF #41] 重模块空闲预 import：mcp/lsp 两页首进成本 95%+ 是 Python 首次
-        # import（冷热差 137/141ms）。用户在设置页停留超 1.5s 后才走到这里，正是
-        # 把这两笔挪去后台线程的窗口；放本方法而非 _schedule_idle_prefetch，是因为
-        # 已有 isVisible 守卫（不可见时不起线程）。
-        self._prewarm_heavy_modules()
         order = self.__dict__.get("_nav_order") or ()
         cur = self.__dict__.get("_current_tab")
         if cur not in order:

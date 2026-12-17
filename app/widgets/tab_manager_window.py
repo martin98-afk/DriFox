@@ -8,6 +8,7 @@ Windows 原生保留 Aero Snap / 摇动 / 任务栏预览 / DWM 阴影。
 """
 
 import contextlib
+import os
 import platform
 import time
 from collections import OrderedDict
@@ -158,6 +159,10 @@ _AUTO_EXPAND_GROWTH = 80  # 自动展开的窗口增长门槛（原 200 过苛�
 # 判定"侧边栏是否真的被挤压"的下限：窗口总宽放得下
 # 「常规展开宽度 + 该值」就不算挤压，侧边栏必须保持展开。
 _MIN_CHAT_WIDTH = 400
+
+# ── 工作台撑满态宽度上限（px）──
+# 撑满 = 吃掉除左栏外的全部宽度，820px 的拖拽上限（PANEL_WIDTH_MAX）不适用。
+_WB_FULL_MAX_WIDTH = 16777215  # QWIDGETSIZE_MAX
 
 # ── 侧边栏收起态宽度（px，content 宽；frame = 该值 + _FRAME_PADDING_X）──
 # 仅容纳图标条的宽度（TabPanel._collapsed_min_width 同源引用）。
@@ -1314,12 +1319,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 实例在 _reapply_splitter_handle_styles 首次调用时创建（全局事件过滤器）
         self._splitter_corners: Optional[SplitterCornerController] = None
 
-        # ── 团队成员行「最后活动时间」周期刷新：刷新点（标题变更/一轮结束/
-        # 加入 Tab）只在活动时刻触发，算出的「刚刚」随闲置僵死；30s 重算一次 ──
-        self._member_time_timer = QTimer(self)
-        self._member_time_timer.setInterval(30 * 1000)
-        self._member_time_timer.timeout.connect(self._refresh_member_times)
-        self._member_time_timer.start()
+        # 只在首次进入团队时创建抽屉。成员状态由信号驱动，无周期轮询。
+        self._team_tray = self._active_drawer = None
+        self._drawer_controllers = {}
 
         # ── 侧边栏内 left 卡片区（嵌入 sidebarSplitter）──
         # 卡片打开前的 TabPanel frame 宽（卡片关闭时恢复）与「卡片占位期间」标记
@@ -1531,6 +1533,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 页面请求切换工作目录 → 转发给当前活跃窗口（实例缓存/分支标签/团队广播）
         self.workbench_panel.workingDirChanged.connect(self._on_workbench_working_dir_changed)
         self.titleBar.workbench_toggle_requested.connect(self.toggle_workbench)
+        self.titleBar.workbench_fullscreen_toggle_requested.connect(self.toggle_workbench_fullscreen)
 
         # 圆角矩形容器（与 #tabFrame / #chatFrame 同款），作为 splitter 第三窗格。
         # 直接给 #workbenchPanel 设 border 会被 splitter handle 绘制顺序吞掉，
@@ -1596,6 +1599,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         )
         self.titleBar.workbench_hover_changed.connect(self._wb_preview_ctrl.on_button_hover)
         self._wb_collapsed_by_squeeze = False
+        # 工作台撑满态（标题栏扩展按钮）：True 时对话区让位、工作台占满右侧
+        self._wb_fullscreen = False
+        self._wb_width_before_full = 0
         self._tab_switch_seq = 0
         self._wb_in_preview = False
         _probe("p5.complete_setup.end")
@@ -1776,6 +1782,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             _tab_panel = getattr(self, "_tab_panel", None)
             if _tab_panel is not None:
                 _tab_panel.refresh_style()
+                if getattr(self, "_team_tray", None) is not None and not _sip.isdeleted(self._team_tray):
+                    self._team_tray.refresh_style()
         except Exception:
             # 不能静默：此前 except pass 吞掉异常 → tm_tabs 计时缺失且侧栏停留旧主题
             logger.exception("[TabManagerWindow] tab panel theme refresh failed")
@@ -1892,6 +1900,143 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return bool(self._wb_visible_target)
         frame = getattr(self, "_workbench_frame", None)
         return bool(frame is not None and frame.isVisible())
+
+    # ── 工作台撑满（标题栏扩展按钮）──
+
+    def is_workbench_fullscreen(self) -> bool:
+        return bool(getattr(self, "_wb_fullscreen", False))
+
+    def toggle_workbench_fullscreen(self) -> None:
+        """扩展按钮：工作台撑满对话区 ↔ 退出撑满（左栏宽度不动）"""
+        if not self.is_workbench_visible():
+            # 未展开时点扩展：先展开再直接撑满，不跑宽度动画
+            self.set_workbench_visible(True, animate=False)
+            self.set_workbench_fullscreen(True)
+            return
+        self.set_workbench_fullscreen(not self.is_workbench_fullscreen())
+
+    def set_workbench_fullscreen(self, full: bool) -> None:
+        """撑满 = 对话区让位，工作台吃掉除左栏外的全部宽度
+
+        撑满期临时放开 frame / panel 的 820px 上限（PANEL_WIDTH_MAX 是拖拽
+        上限，不是撑满上限），退出时恢复并回到进入前的宽度。
+        """
+        frame = getattr(self, "_workbench_frame", None)
+        panel = getattr(self, "workbench_panel", None)
+        if frame is None or panel is None:
+            return
+        from app.widgets.workbench_panel import PANEL_WIDTH_MAX, PANEL_WIDTH_MIN
+
+        full = bool(full)
+        if full == self.is_workbench_fullscreen():
+            return
+        self._wb_fullscreen = full
+        title_bar = getattr(self, "titleBar", None)
+        if title_bar is not None:
+            title_bar.set_workbench_fullscreen(full)
+        if full:
+            # 展开/收起动画在途时直接撑满：先收敛动画。stop 不跑 finished，
+            # 冻结的 panel 重绘与 resize 预览抑制必须在此手动恢复。
+            self._stop_wb_anim()
+            panel.setUpdatesEnabled(True)
+            frame.setMinimumWidth(PANEL_WIDTH_MIN + 14)
+            panel.setMinimumWidth(PANEL_WIDTH_MIN)
+            self._set_windows_resize_preview_suppressed(False)
+            try:
+                sizes = self._splitter.sizes()
+                if len(sizes) >= 3 and sizes[2] > 0:
+                    self._wb_width_before_full = sizes[2]
+            except Exception:
+                pass
+            frame.setMaximumWidth(_WB_FULL_MAX_WIDTH)
+            panel.setMaximumWidth(_WB_FULL_MAX_WIDTH)
+            self._apply_wb_fullscreen_geometry()
+        else:
+            # 对话区即将从 0 拉回常规宽度：先抑制卡片 resize 预览。否则
+            # setMaximumWidth / setSizes 引发的 resizeEvent 会把正文换成
+            # 占位框，观感就是「退出后对话区还是空的」，要等下一次窗口
+            # resize 才恢复。恢复动作与动画路径保持一致（见 finally）。
+            self._set_windows_resize_preview_suppressed(True)
+            try:
+                frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
+                panel.setMaximumWidth(PANEL_WIDTH_MAX)
+                target = self._workbench_target_width()
+                prev = int(getattr(self, "_wb_width_before_full", 0) or 0)
+                if prev > 0:
+                    target = max(target, min(prev, frame.maximumWidth()))
+                self._restore_splitter_after_fullscreen(target)
+            finally:
+                self._finish_wb_fullscreen_restore()
+
+    def _finish_wb_fullscreen_restore(self) -> None:
+        """退出撑满的收尾：挡住异步布局，恢复卡片预览（幂等）"""
+        cur = self.get_current_window()
+        if cur is not None and hasattr(cur, "_guard_workbench_relayout"):
+            cur._guard_workbench_relayout()
+        self._set_windows_resize_preview_suppressed(False)
+        if cur is not None and hasattr(cur, "_set_cards_resize_preview_mode"):
+            cur._set_cards_resize_preview_mode(False)
+
+    def _restore_splitter_after_fullscreen(self, wb_width: int) -> None:
+        """退出撑满：无条件重建三窗格尺寸，保证对话区宽度回来
+
+        不能复用 _set_wb_width_now：撑满期间窗格可能已被切页签等路径改成
+        目标宽度，它的「当前宽度等于目标」早退会保留对话区为 0 的旧布局，
+        要等下一次窗口 resize 才恢复。
+        """
+        frame = getattr(self, "_workbench_frame", None)
+        try:
+            sizes = self._splitter.sizes()
+        except Exception:
+            return
+        if len(sizes) < 3 or sum(sizes) <= 0:
+            return
+        avail = sum(sizes) - sizes[0]
+        wb = max(0, int(wb_width))
+        if frame is not None:
+            wb = min(wb, frame.maximumWidth())
+        if avail > _MIN_CHAT_WIDTH:
+            wb = min(wb, avail - _MIN_CHAT_WIDTH)
+        else:
+            wb = min(wb, avail)
+        self._set_animated_splitter_sizes([sizes[0], max(0, avail - wb), wb])
+
+    def _apply_wb_fullscreen_geometry(self) -> None:
+        """把工作台窗格推到「总宽 - 左栏宽」，对话区收为 0（左栏尺寸原样保留）"""
+        frame = getattr(self, "_workbench_frame", None)
+        if frame is None or not self.is_workbench_fullscreen():
+            return
+        try:
+            sizes = self._splitter.sizes()
+        except Exception:
+            return
+        if len(sizes) < 3:
+            return
+        total = sum(sizes)
+        left = sizes[0]
+        if total <= left:
+            return
+        wb = total - left
+        if sizes[1] == 0 and sizes[2] == wb:
+            return
+        self._splitter.setSizes([left, 0, wb])
+
+    def _reset_workbench_fullscreen(self) -> None:
+        """退出撑满态但不改窗格宽度（收起工作台 / 用户拖把手时用）"""
+        if not self.is_workbench_fullscreen():
+            return
+        from app.widgets.workbench_panel import PANEL_WIDTH_MAX
+
+        self._wb_fullscreen = False
+        frame = getattr(self, "_workbench_frame", None)
+        panel = getattr(self, "workbench_panel", None)
+        if frame is not None:
+            frame.setMaximumWidth(PANEL_WIDTH_MAX + 14)
+        if panel is not None:
+            panel.setMaximumWidth(PANEL_WIDTH_MAX)
+        title_bar = getattr(self, "titleBar", None)
+        if title_bar is not None:
+            title_bar.set_workbench_fullscreen(False)
 
     # ── 工作台显隐动画 ──
 
@@ -2139,7 +2284,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_window_controls_geometry()
         # 只给右上窗口按钮下方的窗格留空，悬停预览沿用自己的定位。
         self._sync_chat_top_margin()
-        self._workbench_frame.layout().setContentsMargins(0, 0 if _IS_MAC or hidden else self.titleBar.height(), 0, 0)
+        # 左右/底部保留 NORMAL_INSET：不透明页（浏览器等）直角铺满会盖住外框
+        # 圆角与描边，这里若归零，前面 _wb_frame_layout 设的间隙会被抹掉。
+        inset = _WorkbenchFrame.NORMAL_INSET
+        self._workbench_frame.layout().setContentsMargins(
+            inset, 0 if _IS_MAC or hidden else self.titleBar.height(), inset, inset
+        )
         st = cf.style()
         st.unpolish(cf)
         st.polish(cf)
@@ -2154,7 +2304,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if cur is not None:
             cur._workbench_visible_memory = visible
         self._wb_collapsed_by_squeeze = False
+        self._trace_mac_titlebar_state(f"workbench.set_visible.before:{visible}")
         self._apply_workbench_visible(visible, animate)
+        self._trace_mac_titlebar_state(f"workbench.set_visible.after:{visible}")
 
     def _apply_workbench_visible(self, visible: bool, animate: bool) -> None:
         """将显隐状态应用到共享窗格，布局调整仅调用此方法。"""
@@ -2185,6 +2337,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             sizes = []
             start_w = 0
         if visible:
+            # 展开流程会重新分配宽度：旧撑满态先复位，避免按钮与几何不一致
+            self._reset_workbench_fullscreen()
             frame.show()
             # ★ 必须显式 show panel：panel 构造后调过 hide()，
             #   Qt 中被显式 hide 的子 widget 不会因 parent.show() 自动恢复。
@@ -2233,6 +2387,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self._set_wb_width_now(target_w)
                 self.refresh_workbench()
         else:
+            # 收起即退出撑满态：下次展开回到常规宽度，不残留放开的宽度上限。
+            # 撑满态直接瞬切：宽度上限刚收回 820，动画首帧会把大宽度钳到上限
+            # 再收，观感是「先跳一下再收」。
+            if self.is_workbench_fullscreen():
+                self._reset_workbench_fullscreen()
+                animate = False
             frame.setMinimumWidth(0)
             if animate:
                 # ★ 收起同样冻结内容渲染：面板显示最后一帧静态内容被逐渐裁剪，
@@ -3504,6 +3664,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.newTabRequested.connect(self._on_new_tab_requested)
         self._tab_panel.newTempTabRequested.connect(lambda: self._on_new_tab_requested(temp_scope=True))
         self._tab_panel.sidebarToggled.connect(self._on_sidebar_toggled)
+        self._tab_panel.teamMembersChanged.connect(self._sync_team_tray)
+        from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, UIEventBus
+
+        UIEventBus.get_instance().subscribe(EV_COMPOSER_ENTRIES_CHANGED, self._drawer_entries_changed)
         self._tab_panel.teamCloseRequested.connect(self._on_team_close_requested)
         self._tab_panel.teamAddMemberRequested.connect(self._on_team_add_member_requested)
         self._tab_panel.teamNewTaskRequested.connect(self._on_team_new_task_requested)
@@ -4694,7 +4858,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if owners:
                 # 常驻插件 tab（register_titlebar_tab，tab_id 与 full 卡共用）只清
                 # open/active，不删 tab：它是插件固定入口，删了无人恢复（回归：
-                # assistant_hub 点「新建人格」后标题栏「助手」tab 消失）
+                # 插件在卡内按钮里隐藏卡片后，常驻 tab 被误删且无人恢复）
                 if card_id not in self._plugin_titlebar_tab_ids:
                     # 关的是激活卡时不自动激活第一个：高亮由补位激活接管
                     self.titleBar.remove_tab(card_id, reactivate=not was_active_current)
@@ -4706,7 +4870,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """当前对话 open 集合非空时，自动激活（互斥显示）最近一个 full 卡片，避免关掉
         当前后剩余卡片停在隐藏态（无论关闭来自 tab × 还是卡片自身按钮）。
 
-        🛡️ 常驻 titlebar tab（插件 register_titlebar_tab 注册，如轨迹卡：常驻 tab
+        🛡️ 常驻 titlebar tab（插件 register_titlebar_tab 注册，如团队看板：常驻 tab
         与 full 浮动卡共用同一 card_id）不属于「临时可关闭 tab」：从剩余集合中
         排除，不自动激活——关闭最后一个临时 tab 后回到聊天，而不是自动弹出
         常驻插件的页面（用户需要时手动点击其常驻 tab）。
@@ -4886,9 +5050,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             pages.forget_team_view(window_id)
         if window_id == self._current_window_id():
             self._sync_plugin_titlebar_tabs()
+        self._sync_team_tray()
 
     def _on_active_tab_changed(self, index: int) -> None:
         """切换对话标签页 → 同步覆盖层卡片显隐 + 重建标题栏 full 卡片 tab"""
+        self._sync_team_tray()
         self._sync_overlay_cards_to_active_window()
         self._refresh_titlebar_cards()
         self._sync_plugin_titlebar_tabs()
@@ -5255,6 +5421,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         if _IS_MAC:
             self._sync_window_controls_geometry()
+        # 手动拖任何把手 = 用户接管宽度，撑满态退出（只复位上限与按钮）
+        self._reset_workbench_fullscreen()
         if index > 0 and self._splitter.widget(index) is getattr(self, "_workbench_frame", None):
             # Qt 仅在移动把手时发 splitterMoved，动画及布局 setSizes 不写记忆。
             cur = self.get_current_window()
@@ -5365,12 +5533,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 except Exception:
                     pass
 
+            team_id = self._resolve_tab_team_id(window)
             tab_idx = panel.add_tab(
                 title,
                 icon=None,
                 project_initials=tab_project_initials,
                 project_color=tab_project_color,
                 project_text_color=tab_project_text_color,
+                team_id=team_id,
             )
 
             # 统一回调：标题变更时同步更新 Tab 标题 + 项目图标 + 宿主窗口标题 + 团队胶囊
@@ -5395,7 +5565,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     self._tab_panel.update_tab_capsule(cur_idx, team_agent)
                     # 成员会话标题可能就是团队首个真实标题 → 同步 header 统一标题
                     self._sync_team_header_title(_win)
-                    self._tab_panel.update_tab_member_time(cur_idx, self._member_time_text(_win))
                 else:
                     # 非团队窗口：Tab 标题取窗口标题
                     t = _win.windowTitle() or getattr(_win, "_current_project", None) or "对话"
@@ -5434,9 +5603,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 else:  # idle
                     self._tab_panel.update_tab_streaming(cur_idx, False, False)
                     self._tab_panel.update_tab_question(cur_idx, False)
-                    # 一轮结束：成员行「最后活动时间」可能已变（会话保存后）
-                    if getattr(_win, "_team_agent_name", ""):
-                        self._tab_panel.update_tab_member_time(cur_idx, self._member_time_text(_win))
+                # 思考和输出共享同一侧栏状态环，但成员抽屉需区分两个阶段。
+                if getattr(_win, "_team_agent_name", "") and self._team_tray is not None:
+                    if self._active_drawer is not None and self._active_drawer.tracks(_win):
+                        self._sync_team_tray()
 
             window._tab_ai_state_slot = _on_ai_state_changed
             window.ai_state_changed.connect(_on_ai_state_changed)
@@ -5459,7 +5629,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 多次加载产生不同 run_id，不再混组。老窗口无 _team_run_id 时回落
             # 团队名（_team_name，模板名）；非团队窗口传 "" 留在独立区。
             # 胶囊仍显示角色名（team_agent）。
-            team_id = self._resolve_tab_team_id(window)
             panel.set_tab_team(tab_idx, team_id)
             # 同步团队框 header 名称（初次加入 Tab 时即同步）
             if team_id:
@@ -5467,7 +5636,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 # 改用项目 icon + 胶囊 + 最后活动时间
                 self._sync_team_header_title(window)
                 panel.set_tab_team_mode(tab_idx, True)
-                panel.update_tab_member_time(tab_idx, self._member_time_text(window))
                 # 团队标题 icon（团队级 project；团队框此时已创建，重新走
                 # _update_tab_icon 团队分支刷新 header）
                 _update_tab_icon(tab_idx, project)
@@ -5522,13 +5690,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 非团队窗口传 "" 留在独立区。胶囊仍显示角色名（team_agent）。
         team_id = self._resolve_tab_team_id(window)
         self._tab_panel.set_tab_team(idx, team_id)
-        # 团队模式切换：团队成员行改用项目 icon + 胶囊 + 最后活动时间；
+        # 团队模式与单会话模式沿用相同的逻辑索引，便于离队时恢复。
         # 退出团队时恢复标题显示（检查点 2：清胶囊与恢复行内容同时处理，勿漏）
         self._tab_panel.set_tab_team_mode(idx, bool(team_id))
         # 同步团队框 header 标题 + 项目 icon（数据源=团队级 project）
         if team_id:
             self._sync_team_header_title(window)
-            self._tab_panel.update_tab_member_time(idx, self._member_time_text(window))
             project = getattr(window, "_current_project", "") or ""
             self._tab_panel.set_team_project(team_id, *self._team_project_icon_data(window, fallback=project))
         else:
@@ -5551,30 +5718,96 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.set_team_label(team_id, title)
         self._tab_panel.set_team_unified_title(team_id, title)
 
-    def _refresh_member_times(self):
-        """周期刷新团队成员行「最后活动时间」（闲置时「刚刚」僵死修复）"""
-        for w in self._windows:
-            if not getattr(w, "_team_agent_name", ""):
-                continue
-            if _sip.isdeleted(w):
-                continue
-            idx = self._window_to_index.get(id(w), -1)
-            if idx < 0:
-                continue
-            self._tab_panel.update_tab_member_time(idx, self._member_time_text(w))
+    def _detach_team_tray(self):
+        """从旧输入区移出。关闭成员窗口前先交还给管理器，避免跟随父窗口销毁。"""
+        tray = getattr(self, "_team_tray", None)
+        if tray is None:
+            return
+        if _sip.isdeleted(tray):
+            self._team_tray = None
+            return
+        previous = tray.parentWidget()
+        if previous is not self:
+            previous.unmount_members(tray)
+            tray.setParent(self)
 
-    @staticmethod
-    def _member_time_text(win) -> str:
-        """团队成员行「最后活动时间」文本（会话最后更新时间 → 相对时间）"""
-        try:
-            from app.utils.session_preview import format_relative_time
+    def _drawer_entries_changed(self, _payload):
+        if not _sip.isdeleted(self) and hasattr(self, "_tab_panel"):
+            self._sync_team_tray()
 
-            sm = getattr(win, "session_manager", None)
-            session = sm.get_current_session() if sm is not None else None
-            ts = str(getattr(session, "last_updated", "") or "")
-            return format_relative_time(ts) if ts else ""
-        except Exception:
-            return ""
+    def _sync_team_tray(self):
+        """共享抽屉由注册的控制器按优先级提供，跨会话移动同一套控件。"""
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        panel = self._tab_panel
+        if panel._batch_adding() or getattr(panel, "_batch_remove_depth", 0):
+            return
+        current = self.get_current_window()
+        surface = getattr(current, "_composer_tray", None)
+        entries = UIPluginRegistry.get_instance().get_region_entries("drawer:composer")
+        for key, (factory, controller) in list(self._drawer_controllers.items()):
+            if not any(e.entry_id == key and e.payload is factory for e in entries):
+                if controller is self._active_drawer:
+                    self._detach_team_tray()
+                    self._team_tray = self._active_drawer = None
+                controller.dispose()
+                del self._drawer_controllers[key]
+        tray = owner = None
+        if surface is not None:
+            for entry in entries:
+                try:
+                    if entry.entry_id not in self._drawer_controllers:
+                        self._drawer_controllers[entry.entry_id] = (entry.payload, entry.payload(self))
+                    controller = self._drawer_controllers[entry.entry_id][1]
+                    tray = controller.resolve(current)
+                    if tray is not None:
+                        owner = controller
+                        break
+                except Exception as exc:
+                    logger.warning(f"抽屉 {entry.entry_id} 加载失败: {exc}")
+        if self._team_tray is not tray or (tray is not None and tray.parentWidget() is not surface):
+            self._detach_team_tray()
+        self._team_tray, self._active_drawer = tray, owner
+        for _, controller in self._drawer_controllers.values():
+            if controller is not owner:
+                controller.release()
+        if tray is not None and tray.parentWidget() is not surface:
+            surface.mount_members(tray)
+        set_recipient = getattr(getattr(current, "input_area", None), "set_team_recipient", None)
+        if set_recipient:
+            set_recipient(getattr(tray, "recipient", ""))
+        if pages := getattr(self, "_workspace_page_host", None):
+            pages.sync_return_action()
+
+    def _toggle_team_drawer(self, team_id: str):
+        tray = self._team_tray
+        if tray is not None and tray.queue_open:
+            tray.parentWidget().show_members()
+            if not self._tab_panel.team_collapsed(team_id):
+                return
+        self._tab_panel.toggle_team_drawer(team_id)
+
+    def _team_member_index(self, window_id: str) -> int:
+        """角色可能重复，菜单展开期间也可能增删成员。只解析当前 run 内仍存活的窗口。"""
+        team_id = self._resolve_tab_team_id(self.get_current_window())
+        if team_id:
+            for index, window in enumerate(self._windows):
+                if window._window_id == window_id and self._resolve_tab_team_id(window) == team_id:
+                    return index
+        return -1
+
+    def _select_team_member(self, window_id: str):
+        index = self._team_member_index(window_id)
+        if index < 0 or index == self._tab_panel.active_index:
+            return
+        # 抽屉连续切人时无需对整个旧页抓图。仍然走统一激活链同步浮动卡、工作台和插件。
+        with self._suppress_fade_activation():
+            self._tab_panel.set_active_index(index)
+
+    def _show_team_member_menu(self, window_id: str, pos: QPoint):
+        index = self._team_member_index(window_id)
+        if index >= 0:
+            self._tab_panel.show_member_menu(index, pos)
 
     def _resolve_team_title(self, window) -> str:
         """团队统一任务标题：run 内最早生成的真实标题，未生成时回退团队名
@@ -5752,9 +5985,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not (0 <= idx < len(self._windows)):
             return
         window = self._windows[idx]
+        tray = getattr(self, "_team_tray", None)
+        if tray is not None and (_sip.isdeleted(tray) or tray.parentWidget() is getattr(window, "_composer_tray", None)):
+            self._detach_team_tray()
+        _win_id = getattr(window, "_window_id", None)
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
-            pages.forget_team_view(getattr(window, "_window_id", None))
+            pages.release_team_window(_win_id)
+        # 清理按 window_id 索引的 replace 映射（其他窗口保留），防随开关窗累积
+        if _win_id is not None:
+            try:
+                self._replace_open.pop(_win_id, None)
+                self._replace_active.pop(_win_id, None)
+            except Exception:
+                pass
         # 先从列表中移除，避免后续操作访问到已销毁的窗口
         self._windows.pop(idx)
         self._window_to_index.pop(id(window), None)
@@ -6018,7 +6262,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 ):
                     self._apply_workbench_visible(visible, animate=False)
                 elif visible:
-                    self._set_wb_width_now(self._workbench_target_width())
+                    if self.is_workbench_fullscreen():
+                        # 撑满态下切页签：保持撑满，否则会按常规宽度把工作台
+                        # 落位（对话区回来），按钮仍显示「退出全屏」但状态已错位
+                        self._apply_wb_fullscreen_geometry()
+                    else:
+                        self._set_wb_width_now(self._workbench_target_width())
                     QTimer.singleShot(0, lambda: self.refresh_workbench() if seq == self._tab_switch_seq else None)
             # 切页完成：下一事件循环恢复切前左栏宽度并解除折叠抑制（等
             # QSplitter 重分配与工作台瞬切落位稳定后统一还原）
@@ -6503,10 +6752,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 logger.warning(f"[TabManagerWindow] 切换到工作树失败: {e}")
 
     def _on_new_project_requested(self):
-        """工作区树「工作区」标题行 + ：新建项目（选文件夹流程）
+        """工作区树「工作区」标题行 + ：新建项目（名称 + 源文件夹卡片）
 
-        复用当前窗口的 _on_project_open_folder_btn（文件夹选择器 → 弹建项目
-        对话框 → 绑定根目录），与既有拖拽建项目同一流程、同一数据路径。
+        复用当前窗口的 _on_project_open_folder_btn（新建项目弹窗 → 绑定源文件夹
+        → 刷新项目选择面板），与拖拽建项目同一数据路径。
         """
         source = self.get_current_window()
         if source is None:
@@ -6727,6 +6976,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 工作区页面刷新（Phase G）：注册集变化后重建 sidebar 入口 + 销毁被卸载页面
         if hasattr(self, "_workspace_page_host"):
             self._workspace_page_host.refresh_pages()
+        self._sync_team_tray()
         self._sync_plugin_titlebar_tabs()
 
     def _sync_replace_tab_titles(self) -> None:
@@ -6843,12 +7093,48 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         )
         self._suppress_drag_detection = False
 
+    def _trace_mac_titlebar_state(self, stage: str, details: str = "") -> None:
+        """仅在 DRIFOX_TRACE_MAC_TITLEBAR=1 时记录 AppKit 标题栏状态。"""
+        if not _IS_MAC or os.environ.get("DRIFOX_TRACE_MAC_TITLEBAR") != "1":
+            return
+        try:
+            import Cocoa
+            from qframelesswindow.utils.mac_utils import getNSWindow
+
+            ns_window = getNSWindow(int(self.winId()))
+            style_mask = int(ns_window.styleMask())
+            full_size_flag = int(Cocoa.NSFullSizeContentViewWindowMask)
+            window_number = int(ns_window.windowNumber())
+            transparent = bool(ns_window.titlebarAppearsTransparent())
+            title_visibility = int(ns_window.titleVisibility())
+            frame = ns_window.frame()
+            content_view = ns_window.contentView()
+            content_frame = content_view.frame() if content_view is not None else None
+            logger.info(
+                "[mac-titlebar-probe] stage={} t_ns={} window={} style_mask={} full_size={} "
+                "transparent={} title_visibility={} frame={} content_frame={} qt_geometry={} details={}",
+                stage,
+                time.monotonic_ns(),
+                window_number,
+                style_mask,
+                bool(style_mask & full_size_flag),
+                transparent,
+                title_visibility,
+                frame,
+                content_frame,
+                self.geometry(),
+                details,
+            )
+        except Exception:
+            logger.exception("[mac-titlebar-probe] state read failed at stage={}", stage)
+
     def showEvent(self, event):
         """仅首次显示时固定默认几何（标准系统窗口自带阴影/边框/圆角）
 
         运行中用户可自由拖动/缩放窗口，不再重置；重启后恢复默认居中。
         """
         super().showEvent(event)
+        self._trace_mac_titlebar_state("main.show_event.after_super")
         # 原生窗口能力补全（边缘 resize + Aero Snap）+ Win11 DWM 圆角 / 压掉
         # 边框描边。hwnd 会因 setWindowFlags / 跨屏 DPI 变化重建，DWM 属性随之
         # 丢失，故每次显示都重设一遍（内部幂等）。
@@ -6888,6 +7174,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # macOS：close→show 循环后修复标题栏错位（见 _refresh_mac_fullsize_content）
         if _IS_MAC and QApplication.platformName() == "cocoa":
             self._refresh_mac_fullsize_content()
+        self._trace_mac_titlebar_state("main.show_event.after_refresh")
         # [T30] 窗口重新显示可见性恢复点：补刷隐藏期置脏的顶层容器
         self._refresh_theme_dirty_frames()
 
@@ -6916,10 +7203,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except ImportError:
             return
 
-        def _apply():
+        def _apply(phase: str) -> None:
             try:
                 if not self.isVisible():
                     return
+                self._trace_mac_titlebar_state(f"mac.refresh.{phase}.before")
                 # NSWindow 可能已被 Qt 重建：让库重新绑定当前窗口并重设
                 # titlebar（含交通灯可见性，幂等，失败不阻断摘戴）
                 try:
@@ -6938,13 +7226,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 ns_window.setTitlebarAppearsTransparent_(True)
                 ns_window.setTitleVisibility_(Cocoa.NSWindowTitleHidden)
                 ns_window.setMovable_(False)
+                self._trace_mac_titlebar_state(f"mac.refresh.{phase}.after")
             except Exception:
                 logger.warning("[mac] 刷新 fullSizeContentView 失败", exc_info=True)
 
-        _apply()
+        _apply("immediate")
         # orderFront 后 AppKit 可能还有一次异步布局，事件循环空转后再兜底
-        QTimer.singleShot(0, _apply)
-        QTimer.singleShot(100, _apply)
+        QTimer.singleShot(0, lambda: _apply("timer0"))
+        QTimer.singleShot(100, lambda: _apply("timer100"))
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -7053,12 +7342,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         btn_rect = QRect(btn.mapToGlobal(QPoint(0, 0)), btn.size())
         should_hide = any(r.intersects(btn_rect) for r in self._front_card_rects())
+        sync_occlusion = getattr(tb, "set_sidebar_toggle_occluded", None)
+        if callable(sync_occlusion):
+            was_occluded = bool(getattr(tb, "_sidebar_toggle_occluded", False))
+            sync_occlusion(should_hide)
+            if was_occluded and not should_hide:
+                # 恢复时清理可能残留的焦点框。
+                btn.clearFocus()
+            return
+
+        # 兼容旧标题栏实例，主程序的 CustomTitleBar 使用上面的持久遮挡状态。
         if btn.isEnabled() == (not should_hide):
             return
         if should_hide:
             btn.setIcon(QIcon())
             btn.setEnabled(False)
-            # 禁用态仍会画按钮底：局部样式压成全透明，让位后彻底不可见
             btn.setStyleSheet("QPushButton { background: transparent; border: none; }")
             btn.setToolTip("")
         else:
@@ -7066,10 +7364,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
             btn.setIcon(get_icon("侧边栏"))
             btn.setEnabled(True)
-            # 按钮样式由 titleBar.refresh_style 统一注入 icon_button_style，
-            # 不能 setStyleSheet("")（会退回 QPushButton 默认皮肤，出现方框边框）。
             tb.refresh_style()
-            # 恢复时可能残留焦点框（QPushButton:focus 的 accent 描边），清掉
             btn.clearFocus()
             btn.setToolTip("收起侧边栏")
 
@@ -7087,6 +7382,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             button.setParent(self)
             button.move(self.width() - button.width() - 10, 5)
             button.raise_()
+            full_btn = getattr(tb, "_wb_full_btn", None)
+            if full_btn is not None:
+                full_btn.setParent(self)
+                full_btn.move(button.x() - full_btn.width() - 4, 5)
+                full_btn.raise_()
             tb.raise_()
             # 窗口/侧栏尺寸变化会改卡片与按钮的相对位置，重新判定让位
             self._sync_mac_sidebar_toggle_visibility()
@@ -7697,10 +7997,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if hasattr(self, "_tab_panel"):
             self._tab_panel.set_auto_collapse_suppressed(False)
         if self.is_workbench_visible():
-            if not self._workbench_fits():
+            if self.is_workbench_fullscreen():
+                # 撑满态：窗口尺寸变化后重新吃掉对话区（左栏宽度保持）
+                self._apply_wb_fullscreen_geometry()
+            elif not self._workbench_fits():
                 self._collapse_workbench_by_squeeze()
             elif self._wb_anim is None or self._wb_anim.state() != QVariantAnimation.Running:
                 self._set_wb_width_now(self._workbench_target_width())
+        # 撑满态下对话区为 0 是用户意图，不是挤压：跳过左栏折叠判定
+        if self.is_workbench_fullscreen():
+            return
         if not self._evaluate_squeeze_collapse():
             # 窗口 resize 结束：若左面板因挤压已自动折叠且空间已恢复，自动展开
             self._maybe_auto_expand_after_squeeze()
@@ -7761,13 +8067,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
 
         if self._resize_blocking:
-            # ── 阶段二：blocking 活跃，跳过布局传播 ──
+            # ── 阶段二：缩放进行中 ──
+            # 旧实现在此跳过 super().resizeEvent() 冻结整棵布局，以规避缩小
+            # 窗口时递归重排的卡顿；但配合阶段一的 setUpdatesEnabled(False)
+            # 会让拖动全程内容不绘制（整窗空白/隐藏），松手才恢复。现按用户
+            # 要求逐帧传播布局，内容实时跟随。_resize_blocking 仍保留为
+            # 「缩放模态进行中」标志，供 WM_EXITSIZEMOVE 分叉与 deferred
+            # 恢复守卫使用，其置位/复位时序不变。
+            super().resizeEvent(event)
             self._resize_timer.start()  # 重置防抖
             self._save_geometry()
-            # 标题栏宽度同步：基类是在 super().resizeEvent() 里做的，
-            # 阶段二跳过了 super，必须手动补，否则系统按钮停在旧位置。
+            # 本类特有的按钮/背景/overlay 几何不随基类 super 同步，仍手动跟随。
             self._sync_window_controls_geometry()
-            # 背景图尺寸跟随（轻量操作，不触发布局）
             self._resize_bg_labels()
             self._sync_wb_overlay_geometry()
             return
@@ -7782,16 +8093,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_window_controls_geometry()
         # 背景图尺寸跟随（轻量操作，不触发布局）
         self._resize_bg_labels()
-        # 通知 TabPanel 进入 resize 节流模式
+        # 通知 TabPanel 进入 resize 节流模式（仅暂停面板动画定时器，不隐藏内容）
         if hasattr(self, "_tab_panel"):
             self._tab_panel.set_resizing(True)
-        # 禁用内容区绘制
-        if hasattr(self, "_content_area"):
-            self._content_area.setUpdatesEnabled(False)
-        # 禁用左侧 TabPanel 绘制
-        if hasattr(self, "_tab_panel"):
-            self._tab_panel.setUpdatesEnabled(False)
-        # 开启 blocking：后续连续 resize 事件将跳过 super().resizeEvent()
+        # 用户要求 resize 全程内容实时可见：不再对内容区 / 左面板
+        # setUpdatesEnabled(False)。禁用整窗更新后，nativeEvent 又拦截
+        # WM_ERASEBKGND 返回 1（不让系统用白刷擦背景），新露出区域便无任何
+        # 绘制，表现为拖动缩放时整窗内容被隐藏、松手才恢复。
+        # blocking 标志仍置位：作为缩放模态标记驱动 WM_EXITSIZEMOVE 分叉与
+        # _on_resize_finished 恢复链；只是阶段二不再跳过布局、这里也不禁绘制。
         self._resize_blocking = True
         self._resize_timer.start()
         self._save_geometry()
@@ -7814,6 +8124,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 pass
             event.accept()
             return
+        self._trace_mac_titlebar_state("main.close_event")
         event.accept()
 
     # ── 资源清理 ──
@@ -7839,7 +8150,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         # ★ 关闭清理缺口（审计 #3 P1-1）：LSP 子进程 / gateway 事件循环 /
-        #   LLM API 服务 / Gitee 同步线程原先全凭 daemon 兜底，退出瞬间端口与
+        #   LLM API 服务 / 云同步线程原先全凭 daemon 兜底，退出瞬间端口与
         #   线程未有序关闭。四者均幂等，未启动时为 no-op。
         try:
             from app.core.lsp.lsp_manager import get_lsp_manager

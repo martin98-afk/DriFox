@@ -107,7 +107,7 @@ def _find_market_plugin(name: str, force: bool = False) -> Optional[Dict[str, An
 
     标识名（meta.name，安装主键）精确匹配优先；未命中回退展示名
     （display_name 解析结果）精确匹配，多个同名时取下载量最高，
-    与 marketplace_search 排序口径一致。
+    与 marketplace（action=search）排序口径一致。
     """
     target = name.strip().lower()
     if not target:
@@ -345,7 +345,7 @@ def _search_impl(tool_ctx, **kwargs):
     if source_errors:
         lines.append("⚠ 部分市场源拉取失败（结果可能不全）：" + "；".join(source_errors[:3]))
     lines.append(
-        "安装/详情请用 marketplace_install / marketplace_detail，"
+        "安装用 marketplace_manage（action=install），详情用 marketplace（action=detail），"
         "参数 plugin 传上面括号内的标识名（展示名也支持）。"
     )
     return ToolResult(True, content="\n".join(lines))
@@ -413,7 +413,7 @@ def _installed_impl(tool_ctx, **kwargs):
         lines.append(f"另有 {len(folded)} 个内置/系统插件（不可卸载，可用 keyword 查询）：{sample}")
     if market_error:
         lines.append(f"（更新状态不可用：{market_error}）")
-    lines.append("更新用 marketplace_update；卸载用 marketplace_uninstall；启停用 marketplace_set_enabled。")
+    lines.append("更新/卸载/启停用 marketplace_manage（action=update/uninstall/set_enabled）。")
     return ToolResult(True, content="\n".join(lines))
 
 
@@ -436,13 +436,13 @@ def _install_impl(tool_ctx, **kwargs):
                 True,
                 content=(
                     f"{name} 已安装（v{local or '?'}，状态：{_STATE_LABEL.get(status, status)}），"
-                    "未重复安装。升级用 marketplace_update；启用/禁用用 marketplace_set_enabled。"
+                    "未重复安装。升级用 marketplace_manage（action=update）；启用/禁用用 action=set_enabled。"
                 ),
             )
         if meta is None:
             return ToolResult(
                 False,
-                error=f"市场中没有名为 {name} 的插件。先 marketplace_search 确认精确插件名",
+                error=f"市场中没有名为 {name} 的插件。先 marketplace（action=search）确认精确插件名",
             )
         started = time.time()
         plan, missing = inst.resolve_plugin_deps(meta, find_meta=lambda n: _find_market_plugin(n))
@@ -496,7 +496,7 @@ def _uninstall_impl(tool_ctx, **kwargs):
                 False,
                 error=(
                     f"{name} 是{what}（随主程序分发，不能卸载）。"
-                    "需要停用请用 marketplace_set_enabled（enabled=false）"
+                    "需要停用请用 marketplace_manage（action=set_enabled, enabled=false）"
                 ),
             )
         if not _unload_ui_on_main(name):
@@ -541,7 +541,7 @@ def _update_impl(tool_ctx, **kwargs):
         name = _resolve_local_name(name, inst)
         status = inst.get_status_map().get(name)
         if status is None:
-            return ToolResult(False, error=f"{name} 未安装；安装请用 marketplace_install")
+            return ToolResult(False, error=f"{name} 未安装；安装请用 marketplace_manage（action=install）")
         meta = _find_market_plugin(name, force=False) or _find_market_plugin(name, force=True)
         if meta is None:
             return ToolResult(False, error=f"市场中没有名为 {name} 的插件，无法更新（可能是本地/已下架插件）")
@@ -594,7 +594,7 @@ def _set_enabled_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"{name} 是核心插件（禁用会断主链路），不能禁用")
         status = inst.get_status_map().get(name)
         if status is None:
-            return ToolResult(False, error=f"{name} 未安装；先 marketplace_install")
+            return ToolResult(False, error=f"{name} 未安装；先 marketplace_manage（action=install）")
         if enabled:
             if status in ("enabled", "builtin_enabled", "system"):
                 return ToolResult(True, content=f"{name} 已是启用状态（{_STATE_LABEL.get(status, status)}），未做改动")
@@ -655,7 +655,7 @@ def _detail_impl(tool_ctx, **kwargs):
     if meta is None and not status:
         return ToolResult(
             False,
-            error=f"市场与本地都没有名为 {name} 的插件。先 marketplace_search 确认精确插件名",
+            error=f"市场与本地都没有名为 {name} 的插件。先 marketplace（action=search）确认精确插件名",
         )
 
     # 市场元数据优先（含 min_host_version / platforms / 下载量），本地 manifest 补缺
@@ -759,255 +759,173 @@ def _detail_impl(tool_ctx, **kwargs):
         lines.append(f"本地目录：{local_dir}")
         lines.append("需要 README/源码细节可直接读该目录下的文件。")
     else:
-        lines.append("未安装。安装用 marketplace_install（参数传上面的插件名）。")
+        lines.append("未安装。安装用 marketplace_manage（action=install，plugin 传上面的插件名）。")
     return ToolResult(True, content="\n".join(lines))
 
-# ── schema ────────────────────────────────────────────
+# ── schema ────────────────────────────────
 
 _COMMON_PLUGIN_PARAM = {
     "type": "string",
     "description": "插件名，与搜索/列出的名字完全一致",
 }
 
-_SEARCH_SCHEMA = {
+_MARKETPLACE_SCHEMA = {
     "type": "function",
     "function": {
-        "name": "marketplace_search",
+        "name": "marketplace",
         "description": (
-            "按关键词（匹配名/描述/分类/标签）搜索插件市场，返回版本、安装状态、可更新标记。安装前先搜索拿精确插件名。"
+            "插件市场查询。search=按关键词(名/描述/分类/标签)搜市场，返版本、安装状态、可更新标记；"
+            "installed=列已装插件(名/版本/启停/市场新版本)；detail=插件完整描述、组件、依赖、兼容性、本地目录。"
+            "安装/卸载/更新/启停用 marketplace_manage。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "关键词（名/功能/作者/标签），省略按下载量列全部"},
-                "category": {"type": "string", "description": "分类过滤"},
-                "limit": {"type": "integer", "description": "条数上限，默认 20，最大 50"},
-                "force": {"type": "boolean", "description": "true=跳过 1 小时缓存，重新拉取市场"},
-            },
-        },
-    },
-}
-
-_INSTALLED_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "marketplace_installed",
-        "description": (
-            "列出已安装插件的名、版本、启停状态、市场新版本。卸载/更新/启停前先查精确名。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "keyword": {"type": "string", "description": "按插件名过滤"},
-                "check_update": {"type": "boolean", "description": "检查市场新版本，默认 true；false 省一次请求"},
-            },
-        },
-    },
-}
-
-_DETAIL_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "marketplace_detail",
-        "description": (
-            "查看单个插件详情：完整描述、作者/许可、分类关键词、组件清单、依赖、"
-            "平台与宿主版本兼容性、安装状态、本地目录。安装前判断插件是否符合需求时先看详情。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {"plugin": _COMMON_PLUGIN_PARAM},
-            "required": ["plugin"],
-        },
-    },
-}
-
-_INSTALL_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "marketplace_install",
-        "description": (
-            "从市场装插件到用户插件目录，自动装 dependencies.pip 依赖。耗时 5~60 秒。已装则直接返回状态。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {"plugin": _COMMON_PLUGIN_PARAM},
-            "required": ["plugin"],
-        },
-    },
-}
-
-_UNINSTALL_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "marketplace_uninstall",
-        "description": (
-            "卸载用户插件（删目录，plugin_data 保留）。系统/内置插件只能禁用。"
-            "被其他启用中插件依赖时默认拒绝，需 force=true 才放行。破坏性操作，需用户确认。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["search", "installed", "detail"],
+                    "description": "search=搜市场；installed=列已安装；detail=插件详情",
+                },
+                "keyword": {
+                    "type": "string",
+                    "description": "search：关键词（名/功能/作者/标签），省略按下载量列全部；installed：按插件名过滤",
+                },
+                "category": {"type": "string", "description": "search：分类过滤"},
+                "limit": {"type": "integer", "description": "search：条数上限，默认 20，最大 50"},
+                "force": {"type": "boolean", "description": "search：true=跳过 1 小时缓存，重新拉取市场"},
+                "check_update": {
+                    "type": "boolean",
+                    "description": "installed：检查市场新版本，默认 true；false 省一次请求",
+                },
                 "plugin": _COMMON_PLUGIN_PARAM,
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+_MANAGE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "marketplace_manage",
+        "description": (
+            "插件市场操作(会改本地插件)。install=装到用户目录并装 dependencies.pip(5~60 秒，已装直接返状态)；"
+            "update=更新到市场最新版，失败留旧版；uninstall=删用户插件目录，plugin_data 保留，系统/内置插件只能禁用；"
+            "set_enabled=启停(核心插件拒绝禁用)。破坏性操作，需用户确认。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["install", "update", "uninstall", "set_enabled"],
+                    "description": "install=安装；update=更新；uninstall=卸载；set_enabled=启停",
+                },
+                "plugin": _COMMON_PLUGIN_PARAM,
+                "enabled": {"type": "boolean", "description": "set_enabled 必填：true=启用，false=禁用"},
                 "force": {
                     "type": "boolean",
-                    "description": "true=忽略依赖方检查强制卸载（仅在用户明确确认后使用）",
+                    "description": "uninstall/set_enabled：忽略依赖方检查强制操作（仅在用户明确确认后使用）",
                 },
             },
-            "required": ["plugin"],
+            "required": ["action", "plugin"],
         },
     },
 }
 
-_UPDATE_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "marketplace_update",
-        "description": (
-            "更新到市场最新版，先下载后替换，失败留旧版。内置/系统插件更新装用户目录影子副本，删副本回退内置版。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {"plugin": _COMMON_PLUGIN_PARAM},
-            "required": ["plugin"],
-        },
-    },
+# ── action 分派 ────────────────────────────────
+
+_QUERY_ACTIONS = {
+    "search": _search_impl,
+    "installed": _installed_impl,
+    "detail": _detail_impl,
 }
 
-_SET_ENABLED_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "marketplace_set_enabled",
-        "description": (
-            "启用/禁用已安装插件（用户插件移目录，内置插件写配置）。核心插件拒绝禁用。"
-            "被其他启用中插件依赖时默认拒绝禁用，需 force=true 才放行。破坏性操作，需用户确认。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "plugin": _COMMON_PLUGIN_PARAM,
-                "enabled": {"type": "boolean", "description": "true=启用，false=禁用"},
-                "force": {
-                    "type": "boolean",
-                    "description": "enabled=false 时忽略依赖方检查强制禁用（仅在用户明确确认后使用）",
-                },
-            },
-            "required": ["plugin", "enabled"],
-        },
-    },
+_MANAGE_ACTIONS = {
+    "install": _install_impl,
+    "update": _update_impl,
+    "uninstall": _uninstall_impl,
+    "set_enabled": _set_enabled_impl,
 }
 
+def _dispatch(actions, tool_name, tool_ctx, kwargs):
+    action = str(kwargs.get("action") or "").strip()
+    impl = actions.get(action)
+    if impl is None:
+        supported = " / ".join(actions)
+        return ToolResult(False, error=f"{tool_name} 不支持 action「{action}」，可选：{supported}")
+    return impl(tool_ctx, **{k: v for k, v in kwargs.items() if k != "action"})
 
-# ── 预览/摘要 ──────────────────────────────────────────
+def _marketplace_query_impl(tool_ctx, **kwargs):
+    return _dispatch(_QUERY_ACTIONS, "marketplace", tool_ctx, kwargs)
+
+def _marketplace_manage_impl(tool_ctx, **kwargs):
+    return _dispatch(_MANAGE_ACTIONS, "marketplace_manage", tool_ctx, kwargs)
+
+# ── 预览/摘要 ────────────────────────────────
 
 def _preview_search(tool_args: dict) -> str:
     kw = str(tool_args.get("keyword") or "").strip()
     return f'搜索插件 "{kw}"' if kw else "列出插件市场"
 
-
 def _preview_installed(tool_args: dict) -> str:
     kw = str(tool_args.get("keyword") or "").strip()
     return f'已安装插件（筛 "{kw}"）' if kw else "列出已安装插件"
 
-
 def _preview_plugin(tool_args: dict, verb: str) -> str:
     return f"{verb}插件 {tool_args.get('plugin', '')}"
-
 
 def _preview_set_enabled(tool_args: dict) -> str:
     verb = "启用" if tool_args.get("enabled") else "禁用"
     suffix = "（强制，忽略依赖方）" if tool_args.get("force") and not tool_args.get("enabled") else ""
     return f"{verb}插件 {tool_args.get('plugin', '')}{suffix}"
 
-
 def _preview_detail(tool_args: dict) -> str:
     return f"插件详情 {tool_args.get('plugin', '')}"
 
+def _preview_marketplace(tool_args: dict) -> str:
+    action = tool_args.get("action")
+    if action == "search":
+        return _preview_search(tool_args)
+    if action == "installed":
+        return _preview_installed(tool_args)
+    if action == "detail":
+        return _preview_detail(tool_args)
+    return "插件市场"
+
+def _preview_manage(tool_args: dict) -> str:
+    action = tool_args.get("action")
+    if action == "set_enabled":
+        return _preview_set_enabled(tool_args)
+    verb = {"install": "安装", "update": "更新", "uninstall": "卸载"}.get(action, "操作")
+    text = _preview_plugin(tool_args, verb)
+    if action == "uninstall" and tool_args.get("force"):
+        text += "（强制，忽略依赖方）"
+    return text
 
 def register(registry):
     registry.register(
-        "marketplace_search",
-        _SEARCH_SCHEMA,
-        impl=_search_impl,
+        "marketplace",
+        _MARKETPLACE_SCHEMA,
+        impl=_marketplace_query_impl,
         danger="safe",
         icon=_ICON,
-        cn_name="市场搜索",
+        cn_name="市场查询",
         group=_GROUP,
-        description="搜索插件市场",
+        description="搜市场/列已装/看详情",
         render_mode="inline",
-        preview=_preview_search,
-        summarize=make_summarize_from_preview(_preview_search),
+        preview=_preview_marketplace,
+        summarize=make_summarize_from_preview(_preview_marketplace),
     )
     registry.register(
-        "marketplace_installed",
-        _INSTALLED_SCHEMA,
-        impl=_installed_impl,
-        danger="safe",
-        icon=_ICON,
-        cn_name="已装插件",
-        group=_GROUP,
-        description="列出已安装插件",
-        render_mode="inline",
-        preview=_preview_installed,
-        summarize=make_summarize_from_preview(_preview_installed),
-    )
-    registry.register(
-        "marketplace_detail",
-        _DETAIL_SCHEMA,
-        impl=_detail_impl,
-        danger="safe",
-        icon=_ICON,
-        cn_name="插件详情",
-        group=_GROUP,
-        description="查看单个插件完整信息",
-        render_mode="inline",
-        preview=_preview_detail,
-        summarize=make_summarize_from_preview(_preview_detail),
-    )
-    registry.register(
-        "marketplace_install",
-        _INSTALL_SCHEMA,
-        impl=_install_impl,
+        "marketplace_manage",
+        _MANAGE_SCHEMA,
+        impl=_marketplace_manage_impl,
         danger="dangerous",
         icon=_ICON,
-        cn_name="安装插件",
+        cn_name="市场操作",
         group=_GROUP,
-        description="从市场安装插件",
-        preview=lambda a: _preview_plugin(a, "安装"),
-        summarize=make_summarize_from_preview(lambda a: _preview_plugin(a, "安装")),
-    )
-    registry.register(
-        "marketplace_uninstall",
-        _UNINSTALL_SCHEMA,
-        impl=_uninstall_impl,
-        danger="dangerous",
-        icon=_ICON,
-        cn_name="卸载插件",
-        group=_GROUP,
-        description="卸载已安装插件",
-        preview=lambda a: _preview_plugin(a, "卸载") + ("（强制，忽略依赖方）" if a.get("force") else ""),
-        summarize=make_summarize_from_preview(lambda a: _preview_plugin(a, "卸载")),
-    )
-    registry.register(
-        "marketplace_update",
-        _UPDATE_SCHEMA,
-        impl=_update_impl,
-        danger="dangerous",
-        icon=_ICON,
-        cn_name="更新插件",
-        group=_GROUP,
-        description="更新插件到最新版",
-        preview=lambda a: _preview_plugin(a, "更新"),
-        summarize=make_summarize_from_preview(lambda a: _preview_plugin(a, "更新")),
-    )
-    registry.register(
-        "marketplace_set_enabled",
-        _SET_ENABLED_SCHEMA,
-        impl=_set_enabled_impl,
-        danger="dangerous",
-        icon=_ICON,
-        cn_name="启停插件",
-        group=_GROUP,
-        description="启用/禁用插件",
-        preview=_preview_set_enabled,
-        summarize=make_summarize_from_preview(_preview_set_enabled),
+        description="安装/更新/卸载/启停插件",
+        preview=_preview_manage,
+        summarize=make_summarize_from_preview(_preview_manage),
     )

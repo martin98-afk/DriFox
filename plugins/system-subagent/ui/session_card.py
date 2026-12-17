@@ -1038,31 +1038,55 @@ class SubAgentSessionCard(BaseSettingsCard):
 (function() {{
     'use strict';
     var navItems = document.querySelectorAll('.nav-item');
-    var sections = document.querySelectorAll('.content-section, .result-section');
     var mainContent = document.getElementById('mainContent');
 
-    // 滚动观察器（存全局供 _appendLogs 复用）
-    window._logObserver = new IntersectionObserver(function(entries) {{
-        entries.forEach(function(entry) {{
-            if (entry.isIntersecting) {{
-                var id = entry.target.id;
-                document.querySelectorAll('.nav-item').forEach(function(item) {{
-                    if (item.getAttribute('data-target') === id) {{
-                        item.classList.add('active');
-                    }} else {{
-                        item.classList.remove('active');
+    function allSections() {{
+        return document.querySelectorAll('.content-section, .result-section');
+    }}
+
+    // 高亮导航项，并把不在可视区的条目滚进侧栏
+    function setActive(targetId) {{
+        document.querySelectorAll('.nav-item').forEach(function(item) {{
+            if (item.getAttribute('data-target') === targetId) {{
+                item.classList.add('active');
+                var sidebar = item.closest('.sidebar-nav');
+                if (sidebar) {{
+                    var itemRect = item.getBoundingClientRect();
+                    var sidebarRect = sidebar.getBoundingClientRect();
+                    if (itemRect.top < sidebarRect.top || itemRect.bottom > sidebarRect.bottom) {{
+                        item.scrollIntoView({{ block: 'nearest' }});
                     }}
-                }});
+                }}
+            }} else {{
+                item.classList.remove('active');
             }}
         }});
-    }}, {{
-        root: mainContent,
-        threshold: 0,
-        rootMargin: '-20% 0px -60% 0px'
-    }});
+    }}
 
-    // 对所有内容区启动观察
-    sections.forEach(function(sec) {{ window._logObserver.observe(sec); }});
+    // 滚动高亮：不能用 IntersectionObserver —— Servo 0.8 未实现，
+    // 引用即抛 ReferenceError，整段脚本会在绑定点击前就中断（点击无反应）。
+    function refreshHighlight() {{
+        var list = allSections();
+        if (!list.length) return;
+        var mainRect = mainContent.getBoundingClientRect();
+        var threshold = mainRect.top + mainRect.height * 0.25;
+        var current = list[0].id;
+        for (var i = 0; i < list.length; i++) {{
+            if (list[i].getBoundingClientRect().top <= threshold) current = list[i].id;
+        }}
+        setActive(current);
+    }}
+    window._refreshHighlight = refreshHighlight;
+
+    var highlightPending = false;
+    mainContent.addEventListener('scroll', function() {{
+        if (highlightPending) return;
+        highlightPending = true;
+        requestAnimationFrame(function() {{
+            highlightPending = false;
+            refreshHighlight();
+        }});
+    }});
 
     // ── 增量追加日志（供 Python 端 _apply_update 调用）──
     window._appendLogs = function(navHtml, contentHtml, totalCount) {{
@@ -1073,13 +1097,6 @@ class SubAgentSessionCard(BaseSettingsCard):
         // 更新计数
         var countEl = document.querySelector('.sidebar-title .count');
         if (countEl) countEl.textContent = totalCount;
-        // 观察新内容区
-        document.querySelectorAll('.content-section, .result-section').forEach(function(el) {{
-            if (!el.dataset.observed) {{
-                el.dataset.observed = '1';
-                window._logObserver.observe(el);
-            }}
-        }});
         // 新导航项绑定点击事件
         document.querySelectorAll('.nav-item:not([data-bound])').forEach(function(item) {{
             item.dataset.bound = '1';
@@ -1099,21 +1116,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             void target.offsetWidth;
             target.classList.add('pulse');
         }}
-        document.querySelectorAll('.nav-item').forEach(function(item) {{
-            if (item.getAttribute('data-target') === targetId) {{
-                item.classList.add('active');
-                var sidebar = item.closest('.sidebar-nav');
-                if (sidebar) {{
-                    var itemRect = item.getBoundingClientRect();
-                    var sidebarRect = sidebar.getBoundingClientRect();
-                    if (itemRect.top < sidebarRect.top || itemRect.bottom > sidebarRect.bottom) {{
-                        item.scrollIntoView({{ block: 'nearest', behavior: 'smooth' }});
-                    }}
-                }}
-            }} else {{
-                item.classList.remove('active');
-            }}
-        }});
+        setActive(targetId);
     }}
     window._scrollTo = scrollTo;  // 暴露给 _appendLogs 新追加的导航项
 
@@ -1127,27 +1130,7 @@ class SubAgentSessionCard(BaseSettingsCard):
     }});
 
     // 初始激活
-    function initActive() {{
-        var firstVisible = null;
-        var mainRect = mainContent.getBoundingClientRect();
-        document.querySelectorAll('.content-section, .result-section').forEach(function(sec) {{
-            var rect = sec.getBoundingClientRect();
-            if (rect.top >= mainRect.top && rect.top < mainRect.top + 100) {{
-                firstVisible = sec.id;
-            }}
-        }});
-        if (!firstVisible && document.querySelectorAll('.content-section, .result-section').length > 0) {{
-            firstVisible = document.querySelectorAll('.content-section, .result-section')[0].id;
-        }}
-        if (firstVisible) {{
-            document.querySelectorAll('.nav-item').forEach(function(item) {{
-                if (item.getAttribute('data-target') === firstVisible) {{
-                    item.classList.add('active');
-                }}
-            }});
-        }}
-    }}
-    setTimeout(initActive, 100);
+    setTimeout(refreshHighlight, 100);
 
     // 键盘上下键导航
     document.addEventListener('keydown', function(e) {{

@@ -307,7 +307,11 @@ class UIEngine(BaseEngine):
 
             perm_resolver = PermissionResolver(agent.permission, {}, agent.tools)
             result = perm_resolver.resolve(tool_name)
-            logger.info(f"[_check_tool_permission] agent={self._current_agent}, tool={tool_name}, result={result}")
+            # 每次工具调用都会走这里：allow 是常态，降 DEBUG；deny/ask 才留 INFO。
+            _perm_log = logger.debug if result == "allow" else logger.info
+            _perm_log(
+                f"[_check_tool_permission] agent={self._current_agent}, tool={tool_name}, result={result}"
+            )
 
             # 权限参数提取由工具插件声明（metadata）驱动，主程序不写死工具名；
             # 统一走 registry.permission_resolve_args（与子智能体/CLI 同口径）
@@ -535,6 +539,7 @@ class UIEngine(BaseEngine):
 
         # ---- 提取 ephemeral 标记（交接自动继续等系统触发：不写 session、不渲染气泡）----
         _ephemeral = bool(kwargs.pop("_ephemeral", False))
+        internal = kwargs.pop("_session_input", None) if _ephemeral else None
 
         # ---- 主线程准备 context（无 I/O，纯数据组装） ----
         _window_workdir = (
@@ -547,6 +552,8 @@ class UIEngine(BaseEngine):
         hook_mgr = getattr(self._backend, "hook_manager", None) if self._backend else None
 
         # 预构建 hook context dicts（主线程，快速；实际 hook 执行在 worker 线程）
+        if internal:
+            hook_mgr = None
         user_prompt_ctx = {"message": user_text, "session_id": _session_id} if hook_mgr else None
 
         pre_user_ctx = None
@@ -586,7 +593,7 @@ class UIEngine(BaseEngine):
         worker = _PreSendWorker(
             hook_mgr=hook_mgr,
             session=session,
-            user_text=user_text,
+            user_text="" if internal else user_text,
             content_to_store=content_to_store,
             user_prompt_ctx=user_prompt_ctx,
             pre_user_ctx=pre_user_ctx,
@@ -654,6 +661,14 @@ class UIEngine(BaseEngine):
             if self._presend is not pending or self.get_current_session() is not session:
                 return False
             self._presend = None
+            if internal:
+                from app.plugins.session_events import valid
+
+                ticket, fragments = internal
+                if not valid(ticket, _session_id):
+                    return False
+                worker._messages.extend(fragments)
+                return self._start_worker(worker._messages, llm_config, worker._available_tools, ticket=ticket)
             return self._start_worker(worker._messages, llm_config, worker._available_tools)
         finally:
             _presend_timer.stop()
@@ -754,8 +769,31 @@ class UIEngine(BaseEngine):
         model = str(llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
         # 本地估算校正系数（除数）：服务商能力 > app.config 覆盖 > 模型名兜底
         ratio = resolve_token_ratio(llm_config, model)
-        # 预算先行：既是缓存键的一部分（见下），也是 percent 分母
+        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+        policy_registry = ContextPolicyRegistry.get_instance()
+        project_request = policy_registry.projects_requests()
+        # Codex 圆环按有效窗口计算，包含系统提示和工具定义。
         budget_tokens = max(1, self._conversation_core.context_builder.get_context_budget(llm_config))
+        if project_request:
+            resolver = policy_registry.get_budget_resolver()
+            try:
+                resolved = resolver.resolve(llm_config, system_prompt) if resolver else None
+                if resolved is not None:
+                    budget_tokens = max(1, int(resolved.window_tokens or resolved.budget))
+            except Exception as exc:
+                logger.debug(f"[UIEngine] 上下文预算解析失败，使用内置预算: {type(exc).__name__}")
+
+        reported_tokens = None
+        if project_request and api_prompt_tokens > 0 and from_api is not False:
+            # API 用量含系统提示和工具 schema。ContextPipeline 会在 resolver 预算中
+            # 扣除这两项后再用历史消息用量判断压缩线。
+            reported_tokens = api_prompt_tokens
+            if 0 < api_message_count <= len(session.messages):
+                reported_tokens += sum(
+                    per_message_tokens(message, model) for message in session.messages[api_message_count:]
+                )
+        tools_key = self._tools_snapshot_key(str(getattr(session, "session_id", "") or ""))
 
         # [PERF] 快照级缓存：键含消息版本/模型/权威值/系统提示/预算，命中即返回拷贝。
         # 背景：下方 project_for_ui（全量消息过 8 层 tier）+ 逐条 token 估算 +
@@ -774,6 +812,8 @@ class UIEngine(BaseEngine):
             model,
             api_prompt_tokens,
             from_api,
+            api_message_count,
+            tools_key,
             len(session.messages),
             hash(system_prompt),
             budget_tokens,
@@ -791,25 +831,12 @@ class UIEngine(BaseEngine):
             from_api=from_api,
             budget_tokens=budget_tokens,
             ratio=ratio,
+            api_message_count=api_message_count,
+            tools_key=tools_key,
         )
         _cached = _unified_snap_store.get(_unified_key)
         if _cached is not None:
             return self._snapshot_copy(_cached)
-
-        # S2: 上下文投影（ui stage）— 与 send stage 共用同一 cascade，
-        # 保证「UI 估算 = 实际发送量」是结构性一致，不再手工重复截断。
-        # ui stage 禁止副作用（不落盘、不调 LLM），且 tier 只产出新列表、
-        # 不改 session.messages 原始存储（可追溯）。
-        from app.core.context.pipeline import ContextPipeline
-
-        _ui_view = ContextPipeline().project_for_ui(session.messages, llm_config, system_content=system_prompt)
-        _projected = _ui_view.messages
-        pruned_tokens = sum(s.saved_tokens for s in _ui_view.stats if not s.skipped)
-
-        approx_messages: List[Dict] = []
-        if system_prompt:
-            approx_messages.append({"role": "system", "content": system_prompt})
-        approx_messages.extend(_projected)
 
         # 获取工具 schema（与实际 API 请求同一份会话快照），必须计入上下文占用
         # ⚠️ 旧实现此处漏传 tools，导致工具定义（35+ 工具）的 token 完全未计入，
@@ -829,6 +856,34 @@ class UIEngine(BaseEngine):
         else:
             tools_tokens = int(count_tools_tokens(available_tools, model, ratio)) if available_tools else 0
             _cache.update({"key": _token_key, "tokens": tools_tokens, "timestamp": _time.monotonic()})
+        # UI 与真实请求共用工具预算和已落库的摘要。只预览结果，不安装检查点。
+        from app.core.context.pipeline import ContextPipeline
+
+        checkpoint = getattr(session, "compaction_cache", {}) or {}
+        history = session.messages
+        if project_request:
+            from app.core.context.request import request_history
+
+            history = request_history(history)
+        _ui_view = ContextPipeline().project_for_ui(
+            history,
+            llm_config,
+            system_content=system_prompt,
+            cache=checkpoint if project_request else None,
+            tools_tokens=tools_tokens,
+            reported_tokens=reported_tokens,
+        )
+        _projected = _ui_view.messages
+        pruned_tokens = sum(s.saved_tokens for s in _ui_view.stats if not s.skipped)
+        # 若本地投影已经换了摘要，上次的 API 输入用量不再对应同一段历史。
+        if project_request and _ui_view.compaction_cache != checkpoint:
+            api_prompt_tokens = 0
+
+        approx_messages: List[Dict] = []
+        if system_prompt:
+            approx_messages.append({"role": "system", "content": system_prompt})
+        approx_messages.extend(_projected)
+
         # 估算总量：系统提示 + 全部消息 + 工具定义（含模型分词校正系数）
         # est_total = sum(per_message_tokens) + tools_tokens，保证与下方 breakdown 之和
         # 内部自洽（scale 等比缩放基线准确）。
@@ -928,15 +983,19 @@ class UIEngine(BaseEngine):
 
         # 计算普通上下文和压缩上下文的 token 分解（供圆环绘制压缩段）
         compaction = dict(getattr(session, "compaction_state", {}) or {})
+        if project_request:
+            compaction = dict(_ui_view.compaction_state)
+            checkpoint = _ui_view.compaction_cache
+        elif checkpoint.get("prefix_digest"):
+            compaction = empty_compaction_state()
         normal_tokens = used_tokens
         compacted_tokens = 0
 
         if compaction.get("active"):
-            compaction_cache = getattr(session, "compaction_cache", {}) or {}
-            summary_msg = compaction_cache.get("summary_message")
+            summary_msg = checkpoint.get("summary_message")
             if summary_msg:
                 # 性能优化（O-01）：per_message_tokens 直接处理单条 summary_msg
-                compacted_tokens = per_message_tokens(summary_msg, model, ratio)
+                compacted_tokens = min(used_tokens, per_message_tokens(summary_msg, model, ratio))
                 normal_tokens = used_tokens - compacted_tokens
             else:
                 summarized_count = compaction.get("summarized_count", 0)
@@ -1000,6 +1059,7 @@ class UIEngine(BaseEngine):
         messages: List[Dict],
         llm_config: Dict,
         tools: List[Dict],
+        ticket=None,
     ):
         """启动 Worker（委托 ConversationExecutor + UIConversationAdapter）"""
         token = self._callback_token = object()
@@ -1022,6 +1082,7 @@ class UIEngine(BaseEngine):
             llm_config=llm_config,
             tools=tools,
             callbacks=callbacks,
+            **({"session_ticket": ticket} if ticket else {}),
         )
 
     def _on_worker_finished(self, response: str):
@@ -1284,7 +1345,7 @@ class _PreSendWorker(QThread):
                 _add_kwargs["_image_attachments"] = self._image_attachments
             if self._input_attachments:
                 _add_kwargs["_input_attachments"] = self._input_attachments
-            if self._raw_input_text:
+            if self._raw_input_text is not None:
                 _add_kwargs["_raw_input_text"] = self._raw_input_text
             if not self._ephemeral:
                 # 交接自动继续等系统触发：消息只进本轮请求，不写 session（不渲染、不进历史）

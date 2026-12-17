@@ -1,0 +1,185 @@
+"""使用本地 Servo 验证选模页面的滚动、搜索和真实桥接。"""
+
+import pytest
+
+from app.widgets.cards.settings import model_selector_card as picker
+from app.widgets.servo_view import servo_host_path
+
+
+def test_snapshot(qtbot, monkeypatch):
+    monkeypatch.setattr(picker, "_provider_icon_uri", lambda name: "")
+    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda model, provider: {"note": provider})
+    card = picker.ModelSelectorCardContent()
+    qtbot.addWidget(card)
+    rows = [("A", ["m", " M ", "n"], False), ("B", ["m"], True)]
+    for _ in range(2):
+        card.set_providers_data(rows, "B", "m", {"B": "actual"})
+    assert card._revision == 1
+    assert card._choices == [("A", "m"), ("A", "n"), ("B", "m")]
+    assert card._groups[1]["models"][0]["selected"]
+    assert "actual" in card._groups[1]["models"][0]["tip"]
+    card.set_providers_data(rows, "A", "n")
+    assert card._revision == 2
+    assert card._groups[0]["models"][1]["selected"]
+
+
+@pytest.fixture
+def popup(qtbot, monkeypatch):
+    anchor = picker.QWidget()
+    qtbot.addWidget(anchor)
+    popup = picker.ModelSelectorPopup(anchor)
+    qtbot.addWidget(popup)
+    monkeypatch.setattr(popup, "activateWindow", lambda: None)
+    monkeypatch.setattr(popup, "raise_", lambda: None)
+    monkeypatch.setattr(picker.Animations, "motion_enabled", lambda: True)
+    monkeypatch.setattr(picker, "_provider_icon_uri", lambda name: "")
+    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda *args: {})
+    popup.attach_content(picker.ModelSelectorCardContent())
+    return popup
+
+
+@pytest.mark.parametrize("count", [3, 40])
+def test_reveal_uses_final_height_once(popup, qtbot, count):
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    card = popup.content
+    card.set_providers_data([("A", [f"model-{i}" for i in range(count)], True)], "A", "model-0")
+    picker.QApplication.sendEvent(popup._anchor, picker.QEvent(picker.QEvent.Enter))
+    qtbot.waitUntil(lambda: card._ready, timeout=15000)
+    assert not popup.isVisible() and card._sent == -1
+    adjustments = []
+    popup._full_anim.valueChanged.connect(adjustments.append)
+    heights = []
+    popup._reveal.valueChanged.connect(lambda _: heights.append(card._view.height()))
+    reports = []
+    card.heightChanged.connect(reports.append)
+
+    def open_once():
+        heights.clear()
+        reports.clear()
+        popup.show_at()
+        qtbot.waitUntil(lambda: popup._reveal_progress == 1)
+        assert reports == [popup._content_height]
+        assert set(heights) == {card._view.height()}
+        assert not adjustments
+        assert not popup._height_timer.isActive()
+
+    open_once()
+    full = popup.height()
+    popup.dismiss()
+    qtbot.waitUntil(lambda: not popup.isVisible())
+    assert card._view._frames_paused
+    card._on_web_height(card._web_height - 22)
+    assert reports == [popup._content_height]
+    open_once()
+    assert popup.height() == full
+
+    # 搜索中收起后，重开必须先清空搜索再量高。
+    card._view.runJavaScript("input.value='no-match';input.oninput()")
+    qtbot.waitUntil(lambda: popup.height() < full)
+    popup.dismiss()
+    qtbot.waitUntil(lambda: not popup.isVisible())
+    adjustments.clear()
+    open_once()
+    assert popup.height() == full
+
+
+def test_dismiss_while_waiting_and_timeout(popup, monkeypatch, qtbot):
+    # 用不回报高度的内容模拟页面启动失败。
+    monkeypatch.setattr(picker.ModelSelectorCardContent, "showEvent", lambda self, event: None)
+    popup.show_at()
+    assert popup._open_timer.isActive() and popup.height() == 1
+    popup.dismiss()
+    assert not popup.isVisible() and not popup._open_timer.isActive()
+    popup.show_at()
+    popup._open_timer.start(1)
+    qtbot.waitUntil(lambda: popup._reveal_progress == 1)
+    assert popup.height() == popup.surface.height()
+
+
+@pytest.fixture
+def page(qtbot, monkeypatch):
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    monkeypatch.setattr(picker, "_provider_icon_uri", lambda name: "")
+    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda *args: {})
+    card = picker.ModelSelectorCardContent()
+    qtbot.addWidget(card)
+    card.resize(940, 460)
+    rows = [(p, [f"model-{i}" for i in range(40)], p == "B") for p in ["A", "B"]]
+    card.set_providers_data(rows, "B", "model-13")
+    card.show()
+    qtbot.waitUntil(lambda: card._ready, timeout=15000)
+
+    def js(script):
+        result = []
+        card._view.runJavaScript(script, result.append)
+        qtbot.waitUntil(lambda: bool(result), timeout=4000)
+        return result[0]
+
+    return card, js
+
+
+def test_search_and_choose(page, qtbot):
+    card, js = page
+    assert js("document.activeElement.id") == "search"
+    assert js("visible.length") == 80
+    js("window.firstRow = visible[0]; input.value='MODEL-13';input.oninput()")
+    assert js("visible.length") == 2
+    js("input.value='xyz';input.oninput()")
+    assert js("!byId('empty').hidden && groups.every(g=>g.section.hidden)")
+    js("input.value='b';input.oninput()")
+    assert js("visible.length") == 40
+    js("byId('clear').click()")
+    assert js("visible[0] === window.firstRow")
+    with qtbot.waitSignal(card.modelSelected, timeout=3000) as chosen:
+        js(
+            "input.value='model-13';input.oninput();"
+            "for (const key of ['ArrowDown','Enter']) input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}))"
+        )
+    assert chosen.args == ["B", "model-13"]
+    with qtbot.waitSignal(card.editRequested, timeout=3000) as edited:
+        js("groups[1].head.querySelector('.gedit').click()")
+    assert edited.args == ["B"]
+    assert js("!groups[1].body.hidden")
+    for key, signal in [("add", card.addRequested), ("close", card.closeRequested)]:
+        with qtbot.waitSignal(signal, timeout=3000):
+            js(f"byId('{key}').click()")
+
+
+def test_sticky_header_and_reopen(page, qtbot):
+    card, js = page
+    first = js("list.scrollTop")
+    assert first > 0
+    assert js("getComputedStyle(groups[1].head).position === 'sticky'")
+    bottom = js("input.getBoundingClientRect().top")
+    js("list.scrollTop=groups[0].head.offsetHeight*.7;syncHeader()")
+    assert js("pinned.hidden && getComputedStyle(groups[0].head).visibility === 'visible'")
+    assert js("input.getBoundingClientRect().top") == bottom
+    js("groups[0].head.click()")
+    assert js("visible.length") == 40
+    card.hide()
+    card.show()
+    qtbot.waitUntil(lambda: js("list.scrollTop") == first, timeout=3000)
+    assert js("visible.length") == 80
+
+
+@pytest.mark.parametrize(("width", "size"), [(940, 23), (640, 16)])
+def test_desktop_picker_keeps_columns(page, qtbot, width, size):
+    card, js = page
+    card.resize(width, 460)
+    qtbot.waitUntil(lambda: js("document.body.clientWidth") == width)
+    js(f"document.body.style.fontSize='{size}px'; layout()")
+    assert js("document.querySelector('header .price').offsetWidth > 0")
+    # 图标化后按钮不再有可见文字，标题挂在 title/aria-label 上
+    assert js("groups[0].head.querySelector('.gedit').getAttribute('title') === '编辑供应商'")
+    assert js("document.querySelector('label svg') !== null")
+    assert js("document.querySelector('.model').scrollWidth <= list.clientWidth")
+    assert js(
+        "Math.abs(document.querySelector('.model .price').getBoundingClientRect().right - "
+        "document.querySelector('header .price').getBoundingClientRect().right) < 2"
+    )
+    assert js(
+        "Math.abs(document.querySelector('.name').getBoundingClientRect().top - "
+        "document.querySelector('.model .price').getBoundingClientRect().top) < 5"
+    )

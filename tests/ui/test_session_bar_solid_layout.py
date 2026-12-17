@@ -24,20 +24,22 @@ def test_session_bar_is_layout_row_above_viewport(ui_session, qtbot):
 
     layout = window.layout()
     scroll = window.chat_scroll_area
+    top_cards = window._top_card_container
     assert header.parentWidget() is window
-    assert layout.indexOf(header) == layout.indexOf(scroll) - 1
+    # 标题行钉在对话页最顶，TOP 卡片容器与滚动区都排在它下方
+    assert layout.indexOf(header) == layout.indexOf(top_cards) - 1
+    assert layout.indexOf(scroll) == layout.indexOf(top_cards) + 1
     assert header.geometry().bottom() < scroll.geometry().top()
     viewport_rect = scroll.viewport().geometry().translated(scroll.pos())
     assert not header.geometry().intersects(viewport_rect)
 
     # 会话页 chatFrame 顶边距归零：标题行要贴住面板顶部，图标中线才与右上
-    # 窗口按钮同带（18~19）。标题条一行高与 sizeHint 一致，右端让开按钮组。
+    # 窗口按钮同带（18~19）。标题条一行高与 sizeHint 一致，右端恒让开按钮组。
     bar = tm.titleBar
     frame = tm._chat_frame
     assert frame.layout().contentsMargins().top() == 0
     assert header.height() == header.sizeHint().height()
-    top_cards = window._top_card_container
-    if not bar._is_mac and (not top_cards.isVisible() or top_cards.height() == 0):
+    if not bar._is_mac:
         assert header.title_row.layout().contentsMargins().right() > 0
 
 

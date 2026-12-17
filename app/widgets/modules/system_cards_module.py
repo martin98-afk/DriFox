@@ -38,7 +38,7 @@ class SystemCardsModule(UIModule):
         from PyQt5.QtCore import QTimer
         # ── 六张系统卡片框架懒创建（P0-1 性能优化）──
         # 原 setup_ui 同步段直接创建 6 张 BaseSettingsCard 框架（~160ms），
-        # 改为 _ensure_xxx_card() 惰性创建：deferred 链预构建 + 打开入口兜底。
+        # 首次打开时通过 _ensure_xxx_card() 构建，浏览会话不会预建卡片。
         # 属性名保持稳定（None 占位），引用点已有 hasattr/getattr/if 保护。
         # ★ _history_card / _history_popup_card 不在此占位：历史会话页已插件化
         #   （history-manager），两者是 MainWidget 上的**只读代理属性**

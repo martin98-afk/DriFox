@@ -72,6 +72,34 @@ def test_live_phase_boundaries_match_reopened_history(focus, qtbot):
             (0, 2, False), (4, 5, False))
 
 
+def test_legacy_history_without_phase_folds_process(focus, qtbot):
+    """v0.8.0 前落库的会话没有 _output_phase：过程说明仍要折叠，最终答复保留。"""
+    from app.core.conversation.message_content import group_messages_for_display
+    from app.widgets.message_card import MessageCard
+    from app.widgets.ui_helpers import render_batch_to_assistant_card
+
+    history = [
+        {"role": "user", "content": "检查项目"},
+        {"role": "assistant", "content": "先看目录", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "list", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "list", "content": "a.py"},
+        {"role": "assistant", "content": "最终答复"},
+        {"role": "user", "content": "继续", "_hook_event": "Stop"},
+        {"role": "assistant", "content": "续轮正文"},
+    ]
+    batch = group_messages_for_display(history)[1]
+    card = MessageCard(role="assistant")
+    qtbot.addWidget(card)
+    card._output_mode = focus
+    render_batch_to_assistant_card(card, batch, immediate_render=False)
+    blocks = card._content_data
+    assert [(b["type"], b.get("_output_phase")) for b in blocks if b["type"] == "text"] == [
+        ("text", "process"), ("text", "final"), ("text", "stop_continuation")]
+    kinds = tuple("reasoning" if b.get("type") == "reasoning" else "body" for b in blocks)
+    items = layout_items(kinds, blocks)
+    assert focus.layout(tuple(i.kind for i in items), items=items, streaming=False) == ((0, 2, False),)
+
+
 def test_qt_process_with_multiple_markdown_elements(focus, qtbot):
     from app.widgets.markdown_block_viewer import MarkdownBlockViewer
 

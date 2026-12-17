@@ -93,7 +93,7 @@
 
 ### 1.6 异步操作（如果用了 worker）
 
-- [ ] `_Worker` 类有 `finished` / `error` 两个 pyqtSignal
+- [ ] `_Worker` 类（QObject）有 `finished` / `error` 两个 pyqtSignal；若直接继承 `QThread`，勿覆盖内置 `finished`，改用 `done` / `failed`
 - [ ] 每次新任务前调用 `_cleanup_worker()`
 - [ ] `worker.deleteLater` / `thread.deleteLater` 都连接到 finish/error
 - [ ] 重写了 `deleteLater()` 调用 `_cleanup_worker()`
@@ -284,6 +284,14 @@
 - [ ] 卡片隐藏后 `closed` 信号被发射
 - [ ] CardManager 状态同步（重新打开能正常显示）
 
+### 7.5 Web 页面（`WebUIPage`）美学基线
+
+- [ ] 页面背景透明：`body` / `#root` 不铺不透明底、不加外框圆角，`WA_TranslucentBackground` 生效
+- [ ] 未覆盖 `#root` 的 `font-size: calc(1em - 1px)`；页面内用 em 相对字号
+- [ ] 按钮/搜索框/标签页/卡片沿用 `kit` 与 `tokens` 变量，不自写另一套圆角与配色
+- [ ] 滚动条用宿主默认 10px 覆盖式，滚动容器右侧留 12px
+- [ ] 逐项对照 `templates-webui.md` §3.0「美学基线」
+
 ---
 
 ## 8. 性能验证
@@ -365,7 +373,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 
 - [ ] `mode_key` 避开系统内置 mode（`sessions` / `projects` / `changelog`）
 - [ ] `render_func` 返回 **markdown 片段**（含内联 `<style>`，或 ` ```echarts ` 代码块），不依赖外部 CSS/JS 文件
-- [ ] `render_func` 是同步函数，无网络/大文件读取（主线程调用）；数据查询做了模块级缓存（db mtime + 日期作 key）
+- [ ] `render_func` 是同步函数，无网络/大文件读取（主线程调用）；数据查询做了模块级缓存（db mtime + 日期作 key）；耗时采集走 §12.6 异步回填
 - [ ] 热重载兼容：清理了 `sys.modules` 中 `ui_plugin_<safe_name>.` 前缀子模块
 
 ### 12.2 HTML 注入约束（核心 ⚠️）
@@ -408,8 +416,25 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 6. 重启后 tab 记忆恢复？            → welcome_plugin_tab 字段
 7. 插件热重载无异常？               → sys.modules 前缀清理
 ```
+### 12.6 异步回填与线程归属（如果用了后台采集）
 
-> 完整模板与踩坑见 `templates-welcome-tab.md`。
+- [ ] `UIEventBus.publish` 只在 GUI 线程调用；worker 线程没有直接 publish（publish 是**同步直调**，订阅者会在 worker 线程碰 QWidget/QWebEngine）
+- [ ] worker 线程没有直接操作 QWidget / 共享 Servo QProcess；只做 DB/HTTP/文件扫描
+- [ ] 接收者 `QObject`（`_Bridge`）在 GUI 线程构造；跨线程信号显式 `Qt.QueuedConnection`
+- [ ] 一次采集只通知一次：`done`/`failed` 互斥（勿用 `finished` 覆盖 QThread 内置信号），`_pending` 按 window_id 去重，缓存签名不变不刷新
+- [ ] 投递排到下一轮事件循环（`QTimer.singleShot(0, ...)`），不在 render_func 栈内同步重入
+- [ ] 极速回填优先判断 `card._welcome_mode == mode_key` 后调 `card.set_welcome_mode(mode_key)`，走卡片自身 `_pending_welcome_md` 队列
+- [ ] 旧宿主兼容：`_welcome_card_cache` / `set_welcome_mode` 用 `getattr` 守卫，拿不到回退 `EV_WELCOME_TAB_REFRESHED`，旧回调不失效
+- [ ] 单次通知没有造成 `render_func → start_fetch → deliver → render_func` 自激循环（缓存命中只渲染不投递）
+
+#### 12.6.1 四条必测路径
+
+- [ ] **快采集回填**：采集在首次渲染栈内完成（延迟设 0ms），仍显示真实数据，不是永久占位
+- [ ] **慢采集回填**：先占位后替换，无闪动/重影，只刷新一次
+- [ ] **新建标签页**：新窗口 tab 直接读到缓存，或自行采集后回填
+- [ ] **隐藏后切回**：内容为最新，无旧占位残留
+
+> 线程模型与可复用代码见 `templates-welcome-tab.md` §8.6；完整模板与踩坑见该文件。
 
 ---
 
@@ -446,7 +471,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 
 ## 14. 标题栏常驻 tab / 右侧工作台页验证（如果用了 `register_titlebar_tab` / `register_workbench_tab`）
 
-### 14.1 标题栏常驻 tab（参考：agent_trace / assistant_hub）
+### 14.1 标题栏常驻 tab（参考：team-board）
 
 - [ ] tab 出现在标题栏，label 正确，点击唤出对应卡片
 - [ ] **推荐 `primary_entry` 声明式**：`register_floating_card(metadata={"primary_entry":
@@ -457,6 +482,11 @@ git commit -m "feat(<plugin-name>): <功能描述>"
       不可见，**纯文字更安全**
 - [ ] full 卡：`container="full"` + `hide_sidebar=True`（入口只有标题栏 tab，
       侧边栏不重复列出）。⚠️ `full_card=True` 是全仓零消费方的遗留键，写了不生效
+- [ ] 如果不想要常驻 tab：删 `primary_entry` 和 `hide_sidebar`，改
+      `metadata={"sidebar_group": "custom"}`——入口进左侧栏「插件扩展」区，点开时由
+      full 卡显隐事件挂可关闭的临时 tab（`agent_trace` / `assistant_hub` 即此形态）。
+      内置插件默认归 system 常驻区，`sidebar_group="custom"` 必须显式写，漏写就跑到
+      侧栏常驻区
 - [ ] 已可见时点 tab 不闪（框架回调已内置「已可见忽略」；手写时先查 `is_card_visible`，
       语义"切到该 tab"）
 - [ ] Tab 模式宿主是 TabManagerWindow：框架回调已做宿主解析；手写时直接用

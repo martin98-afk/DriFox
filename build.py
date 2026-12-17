@@ -156,6 +156,7 @@ else:
     to_remove = to_remove_common + to_remove_windows
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
+    "quickjs",  # 本地 PTC 独立进程动态加载
     # gateway adapter 模块（也是 importlib.import_module 动态加载）
     "app.gateway.adapters.wecom",
     "app.gateway.adapters.dingtalk",
@@ -228,10 +229,15 @@ if platform.system() == "Windows":
     _exclude_modules.append("win32ui")
 
 def hidden_imports():
-    # 收集由插件和核心懒加载的子模块。
+    # 收集由插件和核心懒加载的子模块，电脑控制的 SDK 也由插件动态导入。
     from PyInstaller.utils.hooks import collect_submodules
 
-    return collect_submodules("app.core") + collect_submodules("app.plugins") + _hidden_imports
+    return (
+        collect_submodules("app.core")
+        + collect_submodules("app.plugins")
+        + collect_submodules("cua_driver")
+        + _hidden_imports
+    )
 
 
 vendor_dir = "app/resources/web/vendor"
@@ -245,54 +251,60 @@ bundle_data = [
     (f"{vendor_dir}/katex", f"{vendor_dir}/katex"),
 ]
 
+# 安装包中只能包含 OAuth 公开标识和发布方 HTTPS 地址。
+_oauth_public = {key: os.environ.get("DRIFOX_" + key, "").strip()
+                 for key in ("GITEE_CLIENT_ID", "GITEE_EXCHANGE_URL", "GITHUB_CLIENT_ID")}
+if any(_oauth_public.values()):
+    import json
+    import tempfile
+
+    _oauth_dir = tempfile.TemporaryDirectory(prefix="drifox-oauth-")
+    _oauth_file = Path(_oauth_dir.name) / "sync_oauth.json"
+    _oauth_file.write_bytes(json.dumps(_oauth_public).encode())
+    bundle_data.append((str(_oauth_file), "app/core/sync"))
+
+
+def computer_use_binaries():
+    """收集当前构建平台的 CUA Driver 原生 SDK。"""
+    try:
+        import cua_driver
+    except ImportError as exc:
+        raise RuntimeError("电脑控制打包依赖缺失，请先同步 cua-driver") from exc
+
+    package_dir = Path(cua_driver.__file__).resolve().parent
+    libraries = list(package_dir.glob("libcua_driver_sdk.*"))
+    libraries.extend(package_dir.glob("cua_driver_sdk.dll"))
+    if not libraries:
+        raise RuntimeError(f"当前平台 cua-driver wheel 未提供原生库：{package_dir}")
+    return [(str(path), "cua_driver") for path in libraries]
+
 
 def build_native_webviews(root: Path):
     """构建当前平台的 Servo 宿主、媒体依赖及系统视频桥。"""
     binaries = []
-    # Cargo 的产物消息包含实际可执行文件路径，兼容 CARGO_TARGET_DIR。
-    manifest = root / "native" / "servo-host" / "Cargo.toml"
     build_env = os.environ.copy()
     build_env.setdefault("PYTHON3", sys.executable)
     build_env.setdefault("PYTHON", sys.executable)
-    cargo_args = ["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest),
-                  "--message-format=json-render-diagnostics"]
-    windows_gst = os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64") if sys.platform == "win32" else None
+    # Servo 宿主一律取 DriFox-Servo 的 CI 产物，主仓不再自行编译。
+    # 自建单平台需要 30 分钟以上，且要本地维护 servo 源码克隆与版本对齐。
+    prebuilt = os.environ.get("DRIFOX_SERVO_HOST_PREBUILT")
+    if not prebuilt:
+        raise RuntimeError(
+            "缺少 DRIFOX_SERVO_HOST_PREBUILT：Servo 宿主改由 DriFox-Servo 的 CI 构建。\n"
+            "请从 https://github.com/martin98-afk/DriFox-Servo/releases 下载对应平台的\n"
+            "drifox-servo-host-<platform> 并设置 DRIFOX_SERVO_HOST_PREBUILT 指向它。"
+        )
+    prebuilt_path = Path(prebuilt).resolve()
+    if not prebuilt_path.is_file():
+        raise RuntimeError(f"DRIFOX_SERVO_HOST_PREBUILT 指向的文件不存在：{prebuilt_path}")
+    # 媒体运行时的 DLL 收集依赖 cargo 输出的 servo 源码路径，预编译模式不可用。
+    if os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64"):
+        raise RuntimeError(
+            "DRIFOX_SERVO_HOST_PREBUILT 不能与 GStreamer 媒体运行时收集同时使用；"
+            "发行产物已由 CI 内置媒体后端"
+        )
+    binaries.append((str(prebuilt_path), "native/bin"))
     media_runtime = []
-    if windows_gst:
-        sdk = Path(windows_gst).resolve()
-        build_env["PATH"] = str(sdk / "bin") + os.pathsep + build_env["PATH"]
-        build_env["PKG_CONFIG"] = str(sdk / "bin" / "pkg-config.exe")
-        build_env["PKG_CONFIG_PATH"] = str(sdk / "lib" / "pkgconfig")
-        cargo_args.extend(["--features", "media-gstreamer"])
-    if sys.platform == "linux":
-        # 带开发库的构建机使用同一个 Servo 宿主渲染聊天和视频。
-        pkg_config = shutil.which("pkg-config")
-        media_modules = ["gstreamer-play-1.0", "gstreamer-webrtc-1.0", "gstreamer-gl-egl-1.0",
-                         "gstreamer-app-1.0", "gstreamer-audio-1.0", "gstreamer-video-1.0"]
-        if pkg_config and subprocess.run([pkg_config, "--exists", *media_modules]).returncode == 0:
-            cargo_args.extend(["--features", "media-gstreamer"])
-            print("Servo 宿主启用系统 GStreamer 媒体后端", flush=True)
-        else:
-            print("未检测到 GStreamer 开发库，Servo 宿主使用无视频解码的构建", flush=True)
-    if sys.platform == "linux":
-        # 只剥离发行宿主的符号表，保留开发构建的符号和 Cargo 依赖缓存。
-        cargo_args[1] = "rustc"
-        cargo_args.extend(["--bin", "drifox-servo-host", "--", "-C", "strip=symbols"])
-    artifacts = subprocess.run(
-        cargo_args,
-        check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,
-    )
-    packages = [json.loads(line) for line in artifacts.stdout.splitlines()]
-    host = next((p["executable"] for p in packages if p.get("executable") and p["target"]["name"] == "drifox-servo-host"), None)
-    if not host:
-        raise RuntimeError("Cargo 未生成 drifox-servo-host")
-    if windows_gst:
-        from tools.windows_servo_media import collect_media_runtime
-
-        servo_source = next(Path(p["manifest_path"]).parent for p in packages if p.get("target", {}).get("name") == "servo")
-        media_runtime = collect_media_runtime(Path(host), sdk, servo_source)
-    else:
-        binaries.append((host, "native/bin"))
     if sys.platform in ("win32", "darwin"):
         player_manifest = root / "native" / "browser-webview2" / "Cargo.toml"
         player_build = subprocess.run(

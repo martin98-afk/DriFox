@@ -61,16 +61,15 @@ _TODOWRITE_SCHEMA = {
     "function": {
         "name": "todowrite",
         "description": (
-            "创建/更新待办列表。规则：多步骤任务开始时建列表；"
-            "完成一项立即标 completed，勿批量补标；开始下一项前把其置 in_progress(同时只允许一项)；"
-            "范围变化同步增删，别让列表过期。"
+            "创建/更新待办列表。多步骤任务开始即建列表；完成一项立即标 completed，勿批量补标；"
+            "开始下一项前置 in_progress(同时只一项)；范围变化同步增删。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "todos": {
                     "type": "array",
-                    "description": "待办列表",
+                    "description": "完整待办列表，传 [] 清空当前窗口的待办",
                     "items": {
                         "type": "object",
                         "properties": {

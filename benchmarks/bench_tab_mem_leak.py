@@ -34,8 +34,8 @@ import warnings
 
 warnings.filterwarnings("ignore")
 os.environ["PYTHONIOENCODING"] = "utf-8"
-os.environ.pop("MEM_DIAG", None)
-os.environ.pop("MEM_TRACE", None)
+os.environ.pop("DRIFOX_MEM_DIAG", None)
+os.environ.pop("DRIFOX_MEM_TRACE", None)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_common as bc  # noqa: E402

@@ -2,7 +2,7 @@
 """
 ConfigSyncService 虚拟测试
 
-覆盖所有绑定/解绑/同步/抑制窗口场景，无需真实 Gitee API。
+覆盖所有绑定/解绑/同步/抑制窗口场景，无需真实网盘账户。
 所有 HTTP 调用、文件 I/O、定时器均被 mock。
 
 Run: pytest tests/core/test_config_sync.py -v
@@ -42,38 +42,13 @@ def make_httpx_response(status_code=200, json_data=None, text=""):
     return mock
 
 
-def make_gitee_file_response(content_str: str, sha: str = "abc123"):
-    """构造 Gitee API 返回的文件内容响应（base64 编码）"""
-    import base64
-
-    return make_httpx_response(
-        status_code=200,
-        json_data={
-            "content": base64.b64encode(content_str.encode("utf-8")).decode("utf-8"),
-            "sha": sha,
-        },
-    )
-
-
 @pytest.fixture(autouse=True)
 def reset_sync_service(tmp_path):
-    """每个测试前重置 ConfigSyncService 状态
-
-    注意：_prepare_read_token / _sync_token 会从 Settings 单例读取 token，
-    而 self._token 会被其无条件覆盖。因此这里必须把 Settings 内存值也设成
-    测试凭证，否则所有依赖读权限的用例都会退化成「本地无 token」。
-    """
     from app.core.sync.config_sync import ConfigSyncService
-    from app.utils.config import Settings
-
-    cfg = Settings.get_instance()
-    cfg.gitee_bound.value = True
-    cfg.gitee_user_token.value = "valid_token"
-    cfg.gitee_user_owner.value = "test_user"
-    # token 未过期：否则 _initial_sync 走「本地刷新并上传」分支，下载路径用例全部失效
-    cfg.gitee_token_expires_at.value = time.time() + 3600
 
     svc = ConfigSyncService.get_instance()
+    svc._drive = MagicMock()
+    svc._drive.put.return_value = (True, "v2")
     # 重置所有实例状态
     svc._state = "disabled"
     svc._token = ""
@@ -115,195 +90,11 @@ def reset_sync_service(tmp_path):
 # =============================================================================
 
 
-class TestCheckRemoteFile:
-    """_check_remote_file 远端文件存在性检查（核心安全守卫）"""
-
-    @pytest.fixture
-    def svc(self, reset_sync_service):
-        reset_sync_service._token = "valid_token"
-        reset_sync_service._owner = "test_user"
-        return reset_sync_service
-
-    def test_returns_true_when_200_with_content(self, svc):
-        """HTTP 200 + 有 content → True（文件存在）"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(200, {"content": "abc", "sha": "s1"})
-            assert svc._check_remote_file("drifox/app.config") is True
-
-    def test_returns_false_when_404(self, svc):
-        """HTTP 404 → False（文件确定不存在）"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(404)
-            assert svc._check_remote_file("drifox/app.config") is False
-
-    def test_401_raises_token_error(self, svc):
-        """HTTP 401 → 抛 TokenAuthError（token 失效，区别于网络异常 None）。
-
-        T8A 修复前：401 被当作网络异常返回 None → _initial_sync 发
-        "网络异常，无法同步"（不含"已失效"）→ T2a/T2b 关键词过滤拦截 →
-        UI 静默无提示。修复后 401 标记为 token 失效，走刷新重试/失效分支。
-        """
-        from app.core.sync.config_sync import TokenAuthError
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(401, text="Unauthorized")
-            with pytest.raises(TokenAuthError):
-                svc._check_remote_file("drifox/app.config")
-
-    def test_401_with_invalid_token_message_raises(self, svc):
-        """非 401 状态码但响应体含 invalid_token 语义 → 同样抛 TokenAuthError"""
-        from app.core.sync.config_sync import TokenAuthError
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(403, json_data={"message": "invalid_token"})
-            with pytest.raises(TokenAuthError):
-                svc._check_remote_file("drifox/app.config")
-
-    def test_401_with_expired_message_raises(self, svc):
-        """响应体含 'Access token is expired' → 抛 TokenAuthError"""
-        from app.core.sync.config_sync import TokenAuthError
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(200, json_data={"message": "Access token is expired"})
-            # 注意：200 带过期语义 → 走非 200 分支前的 200 处理？不——200 分支先返回
-            # content 判断。这里 200 且无 content → False。真正带失效语义的响应
-            # 是 401/403 等非 200。此用例验证 message 检测在非 200 分支生效：
-            mock_client.get.return_value = make_httpx_response(401, json_data={"message": "Access token is expired"})
-            with pytest.raises(TokenAuthError):
-                svc._check_remote_file("drifox/app.config")
-
-    def test_returns_none_when_403(self, svc):
-        """HTTP 403 → None（权限不足，不确定远端状态；非 token 失效语义）"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(403, text="Forbidden")
-            assert svc._check_remote_file("drifox/app.config") is None
-
-    def test_returns_none_when_500(self, svc):
-        """HTTP 500 → None（服务端错误，不确定远端状态）"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(500)
-            assert svc._check_remote_file("drifox/app.config") is None
-
-    def test_returns_none_when_token_empty(self, svc):
-        """token 为空 → None"""
-        svc._token = ""
-        # 实现演进：_check_remote_file 改用 _prepare_read_token 载入 token（不刷新）
-        with patch.object(svc, "_prepare_read_token", return_value=False):
-            assert svc._check_remote_file("drifox/app.config") is None
-
-    def test_returns_none_when_network_error(self, svc):
-        """网络异常 → None"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.side_effect = httpx.ConnectError("connection refused")
-            assert svc._check_remote_file("drifox/app.config") is None
-
-    def test_shared_client_reused_across_requests(self, svc):
-        """下载链各请求复用同一 client（一次下载 5~10 次请求只建一个连接池）"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(200, {"content": "abc", "sha": "s1"})
-            svc._check_remote_file("drifox/app.config")
-            svc._get_remote_file_sha("drifox/app.config")
-            svc._read_remote_bytes("drifox/app.config")
-            assert mock_client_cls.call_count == 1, "三次请求不得各建一个 client"
-            assert mock_client.get.call_count == 3
-
-    def test_close_http_client_resets_shared_instance(self, svc):
-        """关闭共享 client 后下次请求重建（不拿已关闭的连接池）"""
-        with patch("httpx.Client") as mock_client_cls:
-            first, second = MagicMock(), MagicMock()
-            mock_client_cls.side_effect = [first, second]
-            first.get.return_value = make_httpx_response(200, {"content": "abc", "sha": "s1"})
-            second.get.return_value = make_httpx_response(200, {"content": "abc", "sha": "s1"})
-            svc._check_remote_file("drifox/app.config")
-            svc._close_http_client()
-            first.close.assert_called_once()
-            svc._check_remote_file("drifox/app.config")
-            assert mock_client_cls.call_count == 2
-            assert second.get.call_count == 1
-
-
-# =============================================================================
-# 2. _sync_token — token 同步安全
-# =============================================================================
-
-
-class TestSyncToken:
-    """_sync_token token 同步"""
-
-    @pytest.fixture
-    def svc(self, reset_sync_service):
-        return reset_sync_service
-
-    def test_returns_true_on_valid_token(self, svc):
-        """有效 token → 更新 self._token 并返回 True"""
-        with patch("app.core.auth.gitee.GiteeOAuthBackend") as mock_backend_cls:
-            mock_backend = MagicMock()
-            mock_backend_cls.return_value = mock_backend
-            mock_backend.is_bound.return_value = True
-            mock_backend._ensure_valid_token.return_value = ("new_token", "")
-
-            result = svc._sync_token()
-            assert result is True
-            assert svc._token == "new_token"
-
-    def test_clears_token_on_refresh_failure(self, svc):
-        """刷新失败 → 清空 self._token 并返回 False"""
-        svc._token = "old_expired_token"
-        with patch("app.core.auth.gitee.GiteeOAuthBackend") as mock_backend_cls:
-            mock_backend = MagicMock()
-            mock_backend_cls.return_value = mock_backend
-            mock_backend.is_bound.return_value = True
-            mock_backend._ensure_valid_token.return_value = (None, "refresh failed")
-
-            result = svc._sync_token()
-            assert result is False
-            assert svc._token == ""  # 不再回退到过期 token
-
-    def test_returns_false_when_not_bound(self, svc):
-        """未绑定 → 返回 False"""
-        with patch("app.core.auth.gitee.GiteeOAuthBackend") as mock_backend_cls:
-            mock_backend = MagicMock()
-            mock_backend_cls.return_value = mock_backend
-            mock_backend.is_bound.return_value = False
-
-            result = svc._sync_token()
-            assert result is False
-            assert svc._token == ""
-
-    def test_clears_token_on_exception(self, svc):
-        """异常时清空 token（不保留过期 token）"""
-        svc._token = "old_token"
-        with patch("app.core.auth.gitee.GiteeOAuthBackend") as mock_backend_cls:
-            mock_backend = MagicMock()
-            mock_backend_cls.return_value = mock_backend
-            mock_backend.is_bound.side_effect = RuntimeError("unexpected error")
-
-            result = svc._sync_token()
-            assert result is False
-            assert svc._token == ""  # 异常时 token 被清空
-
-
-# =============================================================================
-# 3. _do_upload — 上传安全守卫
-# =============================================================================
+@pytest.mark.parametrize("version, expected", [("v1", True), (None, False)])
+def test_check_remote_file(reset_sync_service, version, expected):
+    svc = reset_sync_service
+    svc._drive.stat.return_value = version
+    assert svc._check_remote_file("a") is expected
 
 
 class TestDoUpload:
@@ -333,12 +124,12 @@ class TestDoUpload:
         """initial_sync=True 时绕过初始同步检查"""
         svc._initial_sync_completed = False
         with patch.object(svc, "_upload_unit", return_value=True):
-            with patch.object(svc, "_sync_token", return_value=True):
+            with patch.object(svc, "_drive", MagicMock()):
                 assert svc._do_upload(initial_sync=True) is True
 
     def test_allows_upload_after_initial_sync(self, svc):
         """初始同步完成后可正常上传"""
-        with patch.object(svc, "_sync_token", return_value=True):
+        with patch.object(svc, "_drive", MagicMock()):
             with patch.object(svc, "_upload_unit", return_value=True):
                 assert svc._do_upload() is True
 
@@ -347,17 +138,17 @@ class TestDoUpload:
         svc._config_dirty = False
         svc._custom_dirty = False
         svc._ext_dirty = {}
-        with patch.object(svc, "_sync_token", return_value=True):
+        with patch.object(svc, "_drive", MagicMock()):
             assert svc._do_upload() is True  # 跳过但返回 True
 
     def test_returns_false_on_token_invalid(self, svc):
         """token 无效 → 返回 False"""
-        with patch.object(svc, "_sync_token", return_value=False):
+        with patch.object(svc, "_drive", None):
             assert svc._do_upload() is False
 
     def test_clears_dirty_flags_before_upload(self, svc):
         """上传前清空脏标记，避免重复触发"""
-        with patch.object(svc, "_sync_token", return_value=True):
+        with patch.object(svc, "_drive", MagicMock()):
             with patch.object(svc, "_upload_unit", return_value=True):
                 svc._do_upload()
                 assert svc._config_dirty is False
@@ -367,7 +158,7 @@ class TestDoUpload:
     def test_acquires_lock(self, svc):
         """同时只有一个上传线程能获取锁"""
         svc._upload_lock.acquire()  # 锁已被占用
-        with patch.object(svc, "_sync_token", return_value=True):
+        with patch.object(svc, "_drive", MagicMock()):
             assert svc._do_upload() is False  # 获取锁失败 → 跳过
         svc._upload_lock.release()
 
@@ -375,7 +166,7 @@ class TestDoUpload:
         """只上传有脏标记的项"""
         svc._custom_dirty = False
         svc._ext_dirty = {}
-        with patch.object(svc, "_sync_token", return_value=True):
+        with patch.object(svc, "_drive", MagicMock()):
             with patch.object(svc, "_upload_unit", return_value=True) as mock_upload:
                 svc._do_upload()
                 # 只上传了 app.config
@@ -388,368 +179,28 @@ class TestDoUpload:
 # =============================================================================
 
 
-class TestDoDownload:
-    """_do_download 下载逻辑"""
-
-    @pytest.fixture
-    def svc(self, reset_sync_service):
-        svc = reset_sync_service
-        svc._token = "valid_token"
-        svc._owner = "test_user"
-        svc._config_path = MagicMock()
-        svc._user_custom_path = MagicMock()
-        svc._user_custom_path.exists.return_value = False
-        svc._sha_cache_path = MagicMock()
-        # 默认 httpx mock
-        svc._debounce_timer = MagicMock(spec=QTimer)
-        return svc
-
-    def test_downloads_app_config_successfully(self, svc):
-        """正常下载 app.config"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-
-            # 第一步：检查 SHA（返回 SHA）
-            # 第二步：下载文件（返回 base64 编码的内容）
-            mock_client.get.side_effect = [
-                make_httpx_response(200, {"sha": "remote_sha_123"}),  # SHA 检查
-                make_gitee_file_response("new_config_data", sha="remote_sha_123"),  # 下载
-                make_httpx_response(404),  # 自定义插件
-            ]
-
-            with patch.object(svc, "_sync_token", return_value=True):
-                # app.config 走 key 级三方合并写盘（不再是整文件覆盖）
-                with patch.object(svc, "_apply_config_merge") as mock_merge:
-                    result = svc._do_download()
-                    assert result is True
-                    mock_merge.assert_called_once()
-                    assert b"new_config_data" in mock_merge.call_args[0][0]
-
-    def test_aborts_when_app_config_fails(self, svc):
-        """app.config 下载失败 → 整体失败（不继续下载其他项）"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-
-            # SHA 检查成功，但下载失败
-            mock_client.get.side_effect = [
-                make_httpx_response(200, {"sha": "remote_sha"}),  # SHA 检查
-                make_httpx_response(500),  # 下载失败
-            ]
-
-            with patch.object(svc, "_sync_token", return_value=True):
-                # 调用后不应该执行到 user-custom/share_records 的 HTTP 调用
-                result = svc._do_download()
-                assert result is False
-                # 只调用了 2 次 get（SHA 检查 + 下载），没有后续的 user-custom 检查
-                assert mock_client.get.call_count == 2
-
-    def test_aborts_on_sha_check_exception(self, svc):
-        """SHA 检查异常 → 整体失败"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.side_effect = httpx.TimeoutException("timeout")
-
-            with patch.object(svc, "_sync_token", return_value=True):
-                result = svc._do_download()
-                assert result is False
-
-    def test_skips_when_sha_matches(self, svc):
-        """远端 SHA 与缓存一致 → 跳过下载"""
-        svc._config_remote_sha = "cached_sha"
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            # SHA 检查返回与缓存相同的 SHA
-            mock_client.get.return_value = make_httpx_response(200, {"sha": "cached_sha"})
-
-            with patch.object(svc, "_sync_token", return_value=True):
-                with patch("pathlib.Path.write_bytes") as mock_write:
-                    result = svc._do_download()
-                    assert result is True  # 跳过下载但仍算成功
-                    mock_write.assert_not_called()  # 没有写入文件
-
-    def test_returns_false_on_token_invalid(self, svc):
-        """token 无效（本地无 token）→ 返回 False"""
-        # 实现演进：_do_download 改用 _prepare_read_token 载入 token（不刷新）
-        with patch.object(svc, "_prepare_read_token", return_value=False):
-            assert svc._do_download() is False
-
-    def test_sets_suppress_window_on_download(self, svc):
-        """下载成功后设置 30s 抑制窗口"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.side_effect = [
-                make_httpx_response(200, {"sha": "s1"}),
-                make_gitee_file_response("data", sha="s1"),
-            ]
-
-            before = time.time()
-            with patch.object(svc, "_sync_token", return_value=True):
-                with patch("pathlib.Path.write_bytes"):
-                    svc._do_download()
-                    assert svc._suppress_until >= before + 29.0  # 大约 30s
+@pytest.mark.parametrize("exists", [True, False, None])
+@pytest.mark.parametrize("ok", [True, False])
+def test_initial_sync_direction(reset_sync_service, exists, ok):
+    svc = reset_sync_service
+    with (patch.object(svc, "_check_remote_file", return_value=exists),
+          patch.object(svc, "_do_download", return_value=ok) as down,
+          patch.object(svc, "_do_upload", return_value=ok) as up,
+          patch.object(svc, "_mark_dir_meta_migration", return_value=False),
+          patch.object(svc, "_mark_pending_uploads", return_value=False),
+          patch.object(svc, "_schedule_initial_sync_retry") as retry):
+        svc._initial_sync()
+    assert down.called == (exists is True)
+    assert up.called == (exists is False)
+    assert svc._initial_sync_completed == (exists is not None and ok)
+    assert retry.called != svc._initial_sync_completed
 
 
-# =============================================================================
-# 5. _initial_sync — 初始同步策略
-# =============================================================================
-
-
-class TestInitialSync:
-    """_initial_sync 初始同步逻辑"""
-
-    @pytest.fixture
-    def svc(self, reset_sync_service, tmp_path):
-        svc = reset_sync_service
-        svc._token = "valid_token"
-        svc._owner = "test_user"
-        svc._config_path = tmp_path / "app.config"
-        svc._config_path.write_text("{}")
-        svc._user_custom_path = MagicMock()
-        svc._user_custom_path.exists.return_value = False
-        svc._sha_cache_path = MagicMock()
-        svc._debounce_timer = MagicMock(spec=QTimer)
-        svc._upload_lock = threading.Lock()
-        return svc
-
-    def test_downloads_when_remote_exists(self, svc):
-        """远端有配置 → 下载覆盖本地 → 标记初始同步完成"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            # _check_remote → 文件存在 → True
-            # _do_download 内部 SHA 检查 + 下载
-            mock_client.get.side_effect = [
-                make_httpx_response(200, {"content": "abc", "sha": "s1"}),  # check_remote
-                make_httpx_response(200, {"sha": "s1"}),  # SHA check
-                make_gitee_file_response("{}", sha="s1"),  # download
-                make_httpx_response(404),
-                make_httpx_response(404),
-            ]
-
-            with patch("pathlib.Path.write_bytes"):
-                svc._initial_sync()
-                assert svc._initial_sync_completed is True
-
-    def test_uploads_when_remote_empty(self, svc):
-        """远端无配置(404) → 上传本地 → 标记初始同步完成"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            # _check_remote → 404
-            mock_client.get.return_value = make_httpx_response(404)
-
-            with patch.object(svc, "_sync_token", return_value=True):
-                with patch.object(svc, "_upload_unit", return_value=True) as mock_upload:
-                    svc._initial_sync()
-                    assert svc._initial_sync_completed is True
-                    assert mock_upload.called
-
-    def test_skips_when_remote_unknown(self, svc):
-        """远端状态不确定(服务端 500) → 跳过 → 初始同步未完成、不清绑"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            # _check_remote → 500（服务端错误，非 token 失效）→ None
-            mock_client.get.return_value = make_httpx_response(500)
-
-            svc._initial_sync()
-            assert svc._initial_sync_completed is False
-
-    def test_skips_when_token_invalid(self, svc):
-        """token 无效（本地无 token）→ skip → 初始同步未完成"""
-        svc._token = ""  # token 为空
-        # 实现演进：_initial_sync 改用 _prepare_read_token 载入 token（不刷新）
-        with patch.object(svc, "_prepare_read_token", return_value=False):
-            svc._initial_sync()
-        assert svc._initial_sync_completed is False
-
-    def test_does_not_set_completed_on_download_failure(self, svc):
-        """远端有配置但下载失败 → 降级本地刷新上传；刷新也失败 → 不标记完成"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.side_effect = [
-                make_httpx_response(200, {"content": "abc", "sha": "s1"}),  # check_remote
-                make_httpx_response(200, {"sha": "s1"}),  # SHA check
-                make_httpx_response(500),  # download fails
-            ]
-
-            # 下载失败 → 降级 _refresh_for_initial_sync（路径 B），本地刷新也失败 → 不标记完成
-            with patch(
-                "app.core.auth.gitee.GiteeOAuthBackend._ensure_valid_token",
-                return_value=(None, "network timeout"),
-            ):
-                svc._initial_sync()
-            assert svc._initial_sync_completed is False
-
-    def test_does_not_set_completed_on_upload_failure(self, svc):
-        """远端无配置但上传失败 → 不标记完成"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(404)
-
-            with patch.object(svc, "_sync_token", return_value=True):
-                with patch.object(svc, "_upload_unit", return_value=False):
-                    svc._initial_sync()
-                    assert svc._initial_sync_completed is False
-
-    def test_suppress_window_upload_path(self, svc):
-        """上传路径 ⇒ 抑制窗口 5s（短抑制）"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(404)
-
-            before = time.time()
-            with patch.object(svc, "_sync_token", return_value=True):
-                with patch.object(svc, "_upload_unit", return_value=True):
-                    svc._initial_sync()
-                    remaining = svc._suppress_until - time.time()
-                    assert 0 <= remaining <= 6.0  # 大约 5s 抑制
-
-    def test_suppress_window_download_path(self, svc):
-        """下载路径 ⇒ 抑制窗口 30s（长抑制，来自 _do_download）"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.side_effect = [
-                make_httpx_response(200, {"content": "abc", "sha": "s1"}),  # check_remote
-                make_httpx_response(200, {"sha": "s1"}),  # SHA check
-                make_gitee_file_response("data", sha="s1"),  # download
-            ]
-
-            before = time.time()
-            with patch("pathlib.Path.write_bytes"):
-                # 下载成功后闭环刷新（_refresh_and_upload_after_download）会把抑制窗口
-                # 覆盖为上传路径的 5s 短抑制；此处 mock 掉闭环，隔离验证 _do_download
-                # 本身设置的 30s 长抑制，且 finally 不缩短下载路径的抑制窗口
-                with patch.object(svc, "_refresh_and_upload_after_download"):
-                    svc._initial_sync()
-                remaining = svc._suppress_until - time.time()
-                assert remaining >= 20.0  # 保留 ~30s 抑制
-
-    # ── T8A：401（token 失效）分类修复 ──────────────────────
-
-    def test_401_refresh_fail_goes_invalid_branch(self, svc):
-        """401 + 刷新失败（TOKEN_REVOKED）→ 清绑 + syncDone(False,"已失效")。
-
-        修复前：401 被当网络异常 → syncDone(False,"网络异常，无法同步")
-        不含"已失效" → T2a/T2b 关键词过滤拦截 → UI 静默无提示。
-        修复后：走 _refresh_for_initial_sync 既有失效分支，
-        TOKEN_REVOKED → 清绑 + "Gitee token 已失效，请重新绑定"。
-        """
-        from app.core.sync.config_sync import Settings
-
-        msgs = []
-        svc.syncDone.connect(lambda ok, msg: msgs.append((ok, msg)))
-        # 完整配置 fake Settings：_initial_sync 各读取点（bound/token/expires_at）都需要，
-        # 否则 MagicMock 的 expires_at 参与比较会抛 TypeError
-        fake_cfg = MagicMock()
-        fake_cfg.gitee_bound.value = True
-        fake_cfg.gitee_user_token.value = "stale_token"
-        fake_cfg.gitee_user_owner.value = "test_user"
-        fake_cfg.gitee_user_refresh_token.value = "stale_rt"
-        fake_cfg.gitee_token_expires_at.value = 0.0
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            # 首页 _check_remote → 401（token 失效）
-            mock_client.get.return_value = make_httpx_response(401, text="Unauthorized")
-
-            # 刷新失败：_sync_token 返回 False，_refresh_for_initial_sync 内部
-            # _ensure_valid_token 返回 TOKEN_REVOKED → 先尝试云端恢复，恢复失败 → 清绑分支
-            with (
-                patch.object(svc, "_sync_token", return_value=False),
-                patch(
-                    "app.core.auth.gitee.GiteeOAuthBackend._ensure_valid_token",
-                    return_value=(None, "TOKEN_REVOKED::invalid_grant"),
-                ),
-                patch.object(svc, "recover_token_from_cloud", return_value=False),
-                patch("app.core.sync.config_sync.Settings.get_instance", return_value=fake_cfg),
-            ):
-                svc._initial_sync()
-
-        # 必须发出"已失效"提示（T2a 红标 + T2b 弹窗链路的关键词）
-        assert any(ok is False and "已失效" in msg for ok, msg in msgs), f"未发出失效提示: {msgs}"
-        # 不得误发"网络异常"（T2 过滤会拦截导致 UI 静默）
-        assert not any("网络异常" in msg for ok, msg in msgs)
-        # 清绑：gitee_bound 置 False
-        assert fake_cfg.gitee_bound.value is False
-        assert svc._initial_sync_completed is False
-
-    def test_401_refresh_success_retries_and_syncs(self, svc):
-        """401 + 刷新成功 → 用新 token 重试检查远端 → 正常同步（不误报失效）。
-
-        access_token 过期场景：刷新成功（_ensure_valid_token 更新 Settings 内存
-        + 落盘）→ 重试 _check_remote 成功 → 继续路径 A 下载，不误清绑、不误报。
-        """
-        msgs = []
-        svc.syncDone.connect(lambda ok, msg: msgs.append((ok, msg)))
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            # 第一次 _check_remote → 401；刷新后重试 → 200 远端有配置
-            mock_client.get.side_effect = [
-                make_httpx_response(401),  # 首页检查：token 失效
-                make_httpx_response(200, {"content": "abc", "sha": "s1"}),  # 重试检查成功
-                make_httpx_response(200, {"sha": "s1"}),  # SHA check
-                make_gitee_file_response("{}", sha="s1"),  # download
-                make_httpx_response(404),
-                make_httpx_response(404),
-            ]
-
-            with (
-                patch.object(svc, "_sync_token", return_value=True),
-                patch.object(svc, "_is_access_token_valid", return_value=True),
-                patch.object(svc, "_refresh_and_upload_after_download"),
-                patch("pathlib.Path.write_bytes"),
-            ):
-                svc._initial_sync()
-
-        # 刷新成功 → 正常同步完成，不得误报失效/清绑
-        assert svc._initial_sync_completed is True
-        assert not any("已失效" in msg for ok, msg in msgs), f"刷新成功不应误报失效: {msgs}"
-        assert not any("网络异常" in msg for ok, msg in msgs)
-
-    def test_network_error_still_network_branch_no_unbind(self, svc):
-        """网络异常（ConnectError）→ 仍走"网络异常，无法同步"，不清绑、不误报失效。"""
-        from app.core.sync.config_sync import Settings
-
-        msgs = []
-        svc.syncDone.connect(lambda ok, msg: msgs.append((ok, msg)))
-        fake_cfg = MagicMock()
-        fake_cfg.gitee_bound.value = True
-        fake_cfg.gitee_user_token.value = "stale_token"
-        fake_cfg.gitee_user_owner.value = "test_user"
-        fake_cfg.gitee_user_refresh_token.value = "stale_rt"
-        fake_cfg.gitee_token_expires_at.value = 0.0
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.side_effect = httpx.ConnectError("connection refused")
-
-            with patch("app.core.sync.config_sync.Settings.get_instance", return_value=fake_cfg):
-                svc._initial_sync()
-
-        assert svc._initial_sync_completed is False
-        # 网络异常语义不变：发出"网络异常"，不得误报"已失效"、不得清绑
-        assert any(ok is False and "网络异常" in msg for ok, msg in msgs), f"未发出网络异常提示: {msgs}"
-        assert not any("已失效" in msg for ok, msg in msgs)
-        assert fake_cfg.gitee_bound.value, "网络异常不得清绑"
-
-
-# =============================================================================
-# 6. 抑制窗口 — 不丢失变更
-# =============================================================================
+def test_download_guard(reset_sync_service):
+    svc = reset_sync_service
+    with patch.object(svc, "_get_remote_file_sha", side_effect=OSError), patch.object(svc, "_download_config_merge") as merge:
+        assert not svc._do_download()
+        merge.assert_not_called()
 
 
 class TestPluginReloadWindow:
@@ -872,7 +323,7 @@ class TestReBinding:
     def test_enable_clears_initial_sync_flag(self, svc):
         """enable() 重置 _initial_sync_completed"""
         svc._initial_sync_completed = True  # 假设之前已完成
-        svc.enable("new_token", "new_owner")
+        svc.enable(MagicMock())
         assert svc._initial_sync_completed is False
 
     def test_disable_clears_sha_cache(self, svc):
@@ -892,46 +343,6 @@ class TestReBinding:
         svc._initial_sync_completed = True
         svc.disable()
         assert svc._initial_sync_completed is False
-
-    def test_rebind_downloads_remote(self, svc):
-        """重新绑定后远端有配置 → 下载（不盲目上传）"""
-        svc._state = "disabled"
-        svc._token = "new_token"
-        svc._owner = "new_owner"
-        svc._initial_sync_completed = False
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.side_effect = [
-                make_httpx_response(200, {"content": "abc", "sha": "s1"}),  # check_remote
-                make_httpx_response(200, {"sha": "s1"}),  # SHA check
-                make_gitee_file_response("{}", sha="s1"),  # download
-                make_httpx_response(404),
-                make_httpx_response(404),
-            ]
-
-            with patch.object(svc, "_sync_token", return_value=True):
-                with patch("pathlib.Path.write_bytes"):
-                    svc._initial_sync()
-                    assert svc._initial_sync_completed is True
-
-    def test_rebind_uploads_when_remote_gone(self, svc):
-        """重新绑定后远端无配置(404) → 上传本地"""
-        svc._state = "disabled"
-        svc._token = "new_token"
-        svc._owner = "new_owner"
-        svc._initial_sync_completed = False
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(404)  # check_remote
-
-            with patch.object(svc, "_sync_token", return_value=True):
-                with patch.object(svc, "_upload_unit", return_value=True):
-                    svc._initial_sync()
-                    assert svc._initial_sync_completed is True
 
     def test_upload_method_redirects_when_not_synced(self, svc):
         """upload() 在初始同步未完成时触发 _initial_sync（非盲目上传）"""
@@ -962,14 +373,14 @@ class TestLifecycle:
         """enable() 设置状态为 idle（在 _initial_sync 线程启动前）"""
         with patch.object(svc, "_start_watching"):
             with patch.object(svc, "_initial_sync"):  # 阻止后台线程修改状态
-                svc.enable("token", "owner")
+                svc.enable(MagicMock())
                 assert svc._state == "idle"
 
     def test_enable_ignores_duplicate(self, svc):
         """重复 enable() 被忽略"""
         svc._state = "idle"
         with patch.object(svc, "_start_watching") as mock_watch:
-            svc.enable("token", "owner")
+            svc.enable(MagicMock())
             # 已在运行中，不会再次启动 watch
             assert mock_watch.called is False
 
@@ -999,85 +410,16 @@ class TestLifecycle:
 # =============================================================================
 
 
-class TestFileTransfer:
-    """文件传输基础操作"""
-
-    @pytest.fixture
-    def svc(self, reset_sync_service):
-        svc = reset_sync_service
-        svc._token = "valid_token"
-        svc._owner = "test_user"
-        return svc
-
-    def test_upload_file_post_new(self, svc, tmp_path):
-        """新文件（无 SHA）→ POST"""
-        local_path = tmp_path / "app.config"
-        local_path.write_text('{"UI": {}}')
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            # GET SHA → None (文件不存在)
-            # POST → 201
-            mock_client.get.return_value = make_httpx_response(404)
-            mock_client.post.return_value = make_httpx_response(201, {"content": {"sha": "new_sha"}})
-
-            result = svc._upload_file(local_path, "drifox/app.config", "app.config")
-            assert result is True
-            assert svc._config_remote_sha == "new_sha"
-
-    def test_upload_file_put_existing(self, svc, tmp_path):
-        """已有文件（有 SHA）→ PUT"""
-        local_path = tmp_path / "app.config"
-        local_path.write_text('{"UI": {}}')
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            # GET SHA → "existing_sha"
-            # PUT → 200
-            mock_client.get.return_value = make_httpx_response(200, {"sha": "existing_sha", "content": "abc"})
-            mock_client.put.return_value = make_httpx_response(200, {"content": {"sha": "updated_sha"}})
-
-            result = svc._upload_file(local_path, "drifox/app.config", "app.config")
-            assert result is True
-            assert svc._config_remote_sha == "updated_sha"
-
-    def test_download_file_success(self, svc):
-        """下载文件成功"""
-        import base64
-
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(
-                200,
-                {
-                    "content": base64.b64encode(b"hello").decode("utf-8"),
-                    "sha": "file_sha",
-                },
-            )
-
-            local_path = MagicMock()
-            result = svc._download_file("drifox/app.config", local_path, "app.config")
-            assert result is True
-            local_path.write_bytes.assert_called_once_with(b"hello")
-            assert svc._config_remote_sha == "file_sha"
-
-    def test_download_file_404(self, svc):
-        """下载不存在的文件 → False"""
-        with patch("httpx.Client") as mock_client_cls:
-            mock_client = MagicMock()
-            mock_client_cls.return_value = mock_client
-            mock_client.get.return_value = make_httpx_response(404)
-
-            result = svc._download_file("drifox/app.config", MagicMock(), "app.config")
-            assert result is False
-
-
-# =============================================================================
-# 10. SHA 缓存持久化
-# =============================================================================
+def test_file_transfer(reset_sync_service, tmp_path):
+    svc = reset_sync_service
+    src = tmp_path / "sample"
+    src.write_bytes(b"hello")
+    svc._drive.stat.return_value = "old"
+    assert svc._upload_file(src, "remote", label="sample")
+    svc._drive.put.assert_called_once_with("remote", b"hello", "old")
+    svc._drive.read.return_value = b"new", "new-version"
+    assert svc._download_file("remote", src)
+    assert src.read_bytes() == b"new"
 
 
 class TestShaCache:
@@ -1208,7 +550,7 @@ class TestShaCache:
 
 
 class TestThemeSyncTiming:
-    """修复回归：gitee 同步后自定义主题因未注册被 OptionsValidator.correct() 静默回退默认。
+    """修复回归：云同步后自定义主题因未注册被 OptionsValidator.correct() 静默回退默认。
 
     背景：app.config 中 ui_theme_style 若引用由 user-custom 插件提供的自定义主题，
     而该插件是本次下载才解压落地（theme_manager 尚未重新扫描），那么直接执行
@@ -1487,7 +829,7 @@ class TestThemeModeSync:
 
 
 class TestFontSyncFallback:
-    """回归：Gitee 同步写回字体/字号后 UI 不刷新（2026-10-31）。
+    """回归：云同步写回字体/字号后 UI 不刷新（2026-10-31）。
 
     根因：LLMSettingsCard 懒构建（窗口可见 3500ms 后），同步写回发生在其构建前
     时 llm_font_family/ui_font_size 的 valueChanged 无监听者，只更新配置值不刷 UI；
@@ -1664,7 +1006,7 @@ class TestAutoStartExcludedFromSync:
 
 
 class TestSecretReloadOnSync:
-    """修复回归：Gitee 同步回填把内存可用密钥覆盖成空值。
+    """修复回归：云同步回填把内存可用密钥覆盖成空值。
 
     历史 bug：_reload_settings_on_main_thread 密码模式回填中，
     _has_locked_cipher() 在写回循环【之前】基于同步前的内存旧值判定，
@@ -1875,7 +1217,7 @@ class TestDirtyRetryScheduling:
         svc._state = "idle"
         svc._initial_sync_completed = True
         svc._config_dirty = True
-        with patch.object(svc, "_sync_token", return_value=True), patch(
+        with patch(
             "app.core.sync.config_sync.httpx.Client"
         ) as mock_client_cls, patch.object(svc, "_upload_unit", return_value=False):
             mock_client = MagicMock()
@@ -1891,7 +1233,7 @@ class TestDirtyRetryScheduling:
         svc._initial_sync_completed = True
         svc._config_dirty = True
         svc._custom_dirty = True
-        with patch.object(svc, "_sync_token", return_value=True), patch(
+        with patch(
             "app.core.sync.config_sync.httpx.Client"
         ) as mock_client_cls, patch.object(svc, "_upload_unit", side_effect=httpx.TimeoutException("t")):
             mock_client = MagicMock()
@@ -1908,7 +1250,7 @@ class TestDirtyRetryScheduling:
         svc._initial_sync_completed = True
         svc._config_dirty = True
         svc._upload_retry_failures = 2
-        with patch.object(svc, "_sync_token", return_value=True), patch(
+        with patch(
             "app.core.sync.config_sync.httpx.Client"
         ) as mock_client_cls, patch.object(svc, "_upload_unit", return_value=True):
             mock_client = MagicMock()
@@ -2065,7 +1407,7 @@ class TestEnableOwnerGuard:
             with patch.object(svc, "_start_watching") as mock_watch, patch.object(
                 svc, "_start_polling"
             ) as mock_poll, patch.object(svc, "_schedule_enable_retry") as mock_retry:
-                svc.enable("token", "owner")
+                svc.enable(MagicMock())
             assert svc._state == "disabled"
             assert mock_watch.called is False
             assert mock_poll.called is False
@@ -2077,7 +1419,7 @@ class TestEnableOwnerGuard:
         with patch.object(svc, "_start_watching"), patch.object(
             svc, "_start_polling"
         ), patch.object(svc, "_initial_sync"):
-            svc.enable("token", "owner")
+            svc.enable(MagicMock())
             assert svc._owner_lock._fd is not None, "enable 成功后必须持有同步锁"
             svc.disable()
             assert svc._owner_lock._fd is None, "disable 必须释放同步锁"

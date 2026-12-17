@@ -22,9 +22,11 @@ from typing import Dict
 
 from app.widgets.render.blocks import BlockRender
 
-# 每卡缓存上限。消息 block 数实测最多 11（全库统计），128 足够覆盖任何真实会话；
-# 超限按 LRU 淘汰，避免异常输入（如把整段历史拼成一条消息）撑爆内存。
-_MAX_ENTRIES = 128
+# 每卡缓存上限。普通消息 block 数实测最多 11（全库统计），但活动长文本会按
+# 闭合段拆成稳定块（96k 纯段落约 400 段），上限必须覆盖一整条长消息，否则
+# 早期段被 LRU 淘汰 → 每批重渲已定型前缀，O(n²) 原样回来（实测容量 128 时
+# 拆段仍是 128ms/批，容量够才降到 1ms 级）。
+_MAX_ENTRIES = 1024
 
 
 class BlockCache:

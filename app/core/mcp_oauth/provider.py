@@ -17,17 +17,26 @@ import asyncio
 import json
 import webbrowser
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from loguru import logger
-from mcp.client.auth import OAuthClientProvider
-from mcp.shared.auth import OAuthClientMetadata
 
 from app.core.mcp_oauth.callback_server import CallbackServer
-from app.core.mcp_oauth.token_store import PluginMcpTokenStore
+
+if TYPE_CHECKING:
+    from mcp.client.auth import OAuthClientProvider
+    from mcp.shared.auth import OAuthClientMetadata
 
 # 授权等待上限（秒）。超时后关闭回调 server 并报错。
 DEFAULT_AUTH_TIMEOUT = 300.0
+
+
+def _token_store(plugin_name: str, server_name: str):
+    """延迟导入 token 存储：避免仅导入本模块就拉起 mcp SDK。"""
+    from app.core.mcp_oauth.token_store import PluginMcpTokenStore
+
+    return PluginMcpTokenStore(plugin_name, server_name)
+
 
 # 驱动 OAuth 流程的首请求：一个真实的最小 MCP initialize 请求。
 # SDK 只在 401/403 响应上才进入授权流程，因此这个请求必须让服务端有机会
@@ -203,7 +212,12 @@ class McpOAuthProviderFactory:
             logger.info(f"[MCP-OAuth] {key} token_endpoint_auth_method 变更（{current or '未声明'} -> {token_auth_method or '未声明'}），重建 provider")
             self._providers.pop(key, None)
 
-        storage = PluginMcpTokenStore(plugin_name, server_name)
+        # mcp 延迟导入：provider 模块本身在启动期可能被 settings 卡导入，
+        # 只有真正发起 OAuth 授权时才需要这两个类。
+        from mcp.client.auth import OAuthClientProvider
+        from mcp.shared.auth import OAuthClientMetadata
+
+        storage = _token_store(plugin_name, server_name)
         metadata = OAuthClientMetadata(
             # 占位端口 0 不合法，用 1 只是为了让 pydantic 校验通过；
             # 真正授权前会被 authorize() 改写为 callback server 的实际端口。
@@ -478,7 +492,7 @@ class McpOAuthProviderFactory:
 
     def has_token(self, plugin_name: str, server_name: str) -> bool:
         """该 server 是否已有可用 token（用于设置卡显示「已授权」）。"""
-        storage = PluginMcpTokenStore(plugin_name, server_name)
+        storage = _token_store(plugin_name, server_name)
         blob = storage._read_blob()
         token = blob.get("token")
         if not isinstance(token, dict) or not token.get("access_token"):
@@ -490,7 +504,7 @@ class McpOAuthProviderFactory:
 
     def peek_expiry(self, plugin_name: str, server_name: str) -> tuple:
         """(has_token, expires_at, has_refresh)。同步只读，UI 线程可调。"""
-        return PluginMcpTokenStore(plugin_name, server_name).peek_expiry()
+        return _token_store(plugin_name, server_name).peek_expiry()
 
     def revoke(self, plugin_name: str, server_name: str) -> bool:
         """清除本地 token 与 client info（登出）。
@@ -500,7 +514,7 @@ class McpOAuthProviderFactory:
         key = self.make_key(plugin_name, server_name)
         self._providers.pop(key, None)
         self._sessions.pop(key, None)
-        storage = PluginMcpTokenStore(plugin_name, server_name)
+        storage = _token_store(plugin_name, server_name)
         ok = storage._write_blob({})
         logger.info(f"[MCP-OAuth] {key} 凭证已清除" if ok else f"[MCP-OAuth] {key} 凭证清除失败")
         return ok

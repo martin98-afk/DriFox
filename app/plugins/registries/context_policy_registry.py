@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import json
 import threading
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
@@ -19,13 +21,78 @@ from loguru import logger
 from app.plugins.contracts.context_policy import ContextBudgetResolver, ContextTier
 
 
+@dataclass(frozen=True)
+class PipelineLayout:
+    resolver: str = ""
+    order: tuple[str, ...] = ()
+    excluded: tuple[str, ...] = ()
+
+    @classmethod
+    def load(cls):
+        from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+        raw = PluginConfigStore().get("system-context", "context_pipeline_layout", "")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                raw = {}
+        if not isinstance(raw, dict):
+            return cls()
+
+        def keys(field):
+            values = raw.get(field)
+            return tuple(dict.fromkeys(k for k in values if isinstance(k, str))) if isinstance(values, list) else ()
+
+        return cls(str(raw.get("resolver") or ""), keys("order"), keys("excluded"))
+
+
+@dataclass(frozen=True)
+class PipelinePlan:
+    resolver: Any
+    chain: list
+    reason: str
+    inactive: dict[str, str]
+    tiers: dict
+    resolvers: dict
+
+
+def tier_snapshot_key(chain: list) -> tuple:
+    """插件热重载、顺序或处理参数改变时让历史和用量缓存同时失效。"""
+    keys = []
+    for tier in chain:
+        try:
+            getter = getattr(tier, "snapshot_key", None)
+            value = getter() if callable(getter) else None
+            hash(value)
+        except Exception:
+            # 未提供稳定可哈希值时，本次不复用缓存。
+            value = object()
+        keys.append((tier.id, id(tier), value))
+    return tuple(keys)
+
+
+def ordered_tiers(chain, order):
+    """只为尚无位置的步骤选择默认插入点，保留用户排好的相对顺序。"""
+    remaining = {tier.id: tier for tier in chain}
+    ordered = [remaining.pop(key) for key in order if key in remaining]
+    for tier in sorted(remaining.values(), key=lambda item: item.order):
+        phase = getattr(tier, "pipeline_phase", 0)
+        index = next(
+            (i for i, other in enumerate(ordered) if getattr(other, "pipeline_phase", 0) > phase), len(ordered)
+        )
+        ordered.insert(index, tier)
+    return ordered
+
+
 class ContextPolicyRegistry:
-    reload_fields = ("_tiers", "_resolvers", "_active_resolver")
+    reload_fields = ("_tiers", "_resolvers", "_layout")
 
     def __init__(self) -> None:
         self._tiers: Dict[str, Tuple[ContextTier, str]] = {}  # id -> (tier, source)
         self._resolvers: Dict[str, Tuple[ContextBudgetResolver, str]] = {}
-        self._active_resolver: str = "builtin"
+        # 显式指定优先。默认按当前已注册的预算和处理层自动组合。
+        self._layout = PipelineLayout()
         self._lock = threading.Lock()
 
     def register(self, item: Any, source: str = "") -> None:
@@ -71,22 +138,97 @@ class ContextPolicyRegistry:
 
     def resolve_chain(self, stage: str) -> List[ContextTier]:
         """按 order 升序返回该 stage 生效的 tier 链。"""
+        return self.resolve_policy(stage)[1]
+
+    def resolve_policy(self, stage: str) -> tuple[Optional[ContextBudgetResolver], list[ContextTier]]:
+        """同一次快照选定预算和各层。只在选中对应策略时替代声明过的内置层。"""
+        plan = self.describe(stage)
+        return plan.resolver, plan.chain
+
+    @property
+    def layout(self) -> PipelineLayout:
         with self._lock:
-            items = list(self._tiers.values())
-        chain = [t for (t, _s) in items if stage in (getattr(t, "stages", None) or frozenset())]
-        return sorted(chain, key=lambda t: getattr(t, "order", 0))
+            return self._layout
+
+    def apply_layout(self, layout: PipelineLayout) -> bool:
+        from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+        serialized = json.dumps(asdict(layout), ensure_ascii=False)
+        if not PluginConfigStore().set_values("system-context", {"context_pipeline_layout": serialized}):
+            return False
+        with self._lock:
+            self._layout = layout
+        return True
+
+    def describe(self, stage: str, layout: PipelineLayout | None = None) -> PipelinePlan:
+        with self._lock:
+            tiers = self._tiers.copy()
+            resolvers = self._resolvers.copy()
+            layout = layout or self._layout
+        selected = layout.resolver
+        missing = {
+            key: [k for k in getattr(r, "required_tiers", ()) if k not in tiers or k in layout.excluded]
+            for key, (r, _) in resolvers.items()
+        }
+        available = {key: r for key, (r, _) in resolvers.items() if not missing[key]}
+        projections = [r for r in available.values() if getattr(r, "request_projection", False)]
+        resolver = available.get(selected)
+        reason = "手动选择"
+        if not selected and len(projections) == 1:
+            resolver = projections[0]
+            reason = "自动选择完整的请求策略"
+        if resolver is None:
+            resolver = available.get("builtin") or next(
+                (r for r in available.values() if not getattr(r, "request_projection", False)), None
+            )
+            if selected:
+                reason = f"{selected} 不可用，已回退"
+            elif len(projections) > 1:
+                reason = "多个请求策略冲突，已回退，请指定策略"
+            else:
+                reason = "使用默认预算" if resolver else "无可用预算插件，使用兜底预算"
+        for key, deps in missing.items():
+            if deps:
+                reason += f" · {key} 缺少 {', '.join(deps)}"
+        active = resolver.id if resolver else ""
+        inactive = {}
+        candidates = []
+        explicit = set(layout.order)
+        for key, (tier, _) in tiers.items():
+            if stage not in tier.stages:
+                continue
+            if key in layout.excluded:
+                inactive[key] = "已移出"
+            elif key not in explicit and not getattr(tier, "default_enabled", True):
+                inactive[key] = "可选步骤"
+            elif key not in explicit and getattr(tier, "resolver_id", active) != active:
+                inactive[key] = f"需要 {getattr(tier, 'resolver_id', '')} 策略"
+            else:
+                candidates.append(tier)
+        if not any(getattr(tier, "manages_history", False) for tier in candidates):
+            for tier in candidates:
+                if getattr(tier, "requires_history", False):
+                    inactive[tier.id] = "请先启用会话历史压缩"
+        for tier in candidates:
+            if tier.id in inactive:
+                continue
+            for key in getattr(tier, "replaces", ()):
+                if key in tiers and stage in tiers[key][0].stages and key not in inactive and key not in explicit:
+                    inactive[key] = f"由 {tier.id} 替代"
+        chain = ordered_tiers([t for t in candidates if t.id not in inactive], layout.order)
+        return PipelinePlan(resolver, chain, reason, inactive, tiers, resolvers)
 
     def get_budget_resolver(self) -> Optional[ContextBudgetResolver]:
-        with self._lock:
-            item = self._resolvers.get(self._active_resolver)
-            if item is None and self._resolvers:
-                item = next(iter(self._resolvers.values()))
-        return item[0] if item else None
+        return self.describe("send").resolver
+
+    def projects_requests(self) -> bool:
+        """整次请求（包括工具续轮）由激活的上下文插件投影。"""
+        return bool(getattr(self.get_budget_resolver(), "request_projection", False))
 
     def set_active_resolver(self, resolver_id: str) -> bool:
         with self._lock:
-            if resolver_id in self._resolvers:
-                self._active_resolver = resolver_id
+            if not resolver_id or resolver_id in self._resolvers:
+                self._layout = replace(self._layout, resolver=resolver_id)
                 return True
             return False
 
@@ -101,7 +243,9 @@ class ContextPolicyRegistry:
             return _instance
         with _instance_lock:
             if _instance is None:
-                _instance = ContextPolicyRegistry()
+                registry = ContextPolicyRegistry()
+                registry._layout = PipelineLayout.load()
+                _instance = registry
             return _instance
 
 

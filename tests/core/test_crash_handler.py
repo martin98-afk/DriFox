@@ -23,6 +23,7 @@ from app.core.infra.crash_handler import (
     _nearby_wer_dump,
     _nearby_wer_report,
     _prune_anomaly_logs,
+    _prune_dumps,
     _setup_wer_localdumps,
     check_pending_crashes,
     install_crash_handler,
@@ -342,8 +343,43 @@ def test_wer_configures_registry(tmp_path, monkeypatch):
     assert all("LocalDumps" in p for p in paths)
     values = {c[1]: (c[2], c[3]) for c in fake.calls}
     assert values["DumpType"] == (_FakeWinReg.REG_DWORD, 2)
-    assert values["DumpCount"] == (_FakeWinReg.REG_DWORD, 50)
+    assert values["DumpCount"] == (_FakeWinReg.REG_DWORD, 3)
     assert values["DumpFolder"][1] == str(crash_dir / "dumps")
+
+
+def test_prune_dumps_keeps_latest_and_budget(tmp_path, monkeypatch):
+    """dmp 按总大小截断：最新一份必留，超预算的旧现场删除。"""
+    monkeypatch.setattr("app.core.infra.crash_handler._DUMP_TOTAL_MAX_MB", 1.5)
+    dumps = tmp_path / "crash" / "dumps"
+    dumps.mkdir(parents=True)
+    now = time.time()
+    # 三份各 0.6MB：预算 1.5MB → 只留最新两份
+    old = dumps / "Drifox.exe.1.dmp"
+    mid = dumps / "Drifox.exe.2.dmp"
+    new = dumps / "Drifox.exe.3.dmp"
+    for i, f in enumerate((old, mid, new)):
+        f.write_bytes(b"MDMP" + b"\0" * (600 * 1024))
+        os.utime(f, (now - 100 + i, now - 100 + i))
+    _prune_dumps(tmp_path / "crash")
+    assert new.exists() and mid.exists()
+    assert not old.exists()
+
+
+def test_prune_dumps_keeps_single_oversize_latest(tmp_path, monkeypatch):
+    """单份超预算时仍保留最新一份（取证现场优先于体积）。"""
+    monkeypatch.setattr("app.core.infra.crash_handler._DUMP_TOTAL_MAX_MB", 1)
+    dumps = tmp_path / "crash" / "dumps"
+    dumps.mkdir(parents=True)
+    latest = dumps / "Drifox.exe.9.dmp"
+    latest.write_bytes(b"MDMP" + b"\0" * (2 * 1024 * 1024))
+    _prune_dumps(tmp_path / "crash")
+    assert latest.exists()
+
+
+def test_prune_dumps_no_dir(tmp_path):
+    """dumps 目录不存在时静默返回（dev 环境不建目录）。"""
+    _prune_dumps(tmp_path / "crash")
+    assert not (tmp_path / "crash" / "dumps").exists()
 
 
 def test_nearby_wer_dump_window(tmp_path):

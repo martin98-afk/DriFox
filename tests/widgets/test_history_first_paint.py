@@ -467,6 +467,23 @@ def test_browser_boot_does_not_count_as_quiet_frames(qtbot, clock):
     assert host.reveals == []
 
 
+def test_skeleton_ready_is_not_first_body_measurement():
+    card = _FakeCard(y=0, height=136, settled=False)
+    card.viewer = types.SimpleNamespace(_is_js_ready=True)
+    card._viewer_async_height = True
+    card._last_applied_viewer_height = 40
+    win = _collector_host([card], value=0)
+    with mock.patch.object(mw, "MessageCard", _FakeCard):
+        assert win._history_first_paint_state()["unrendered_cards"] == 1
+        card.viewer._last_reported_target = 273
+        assert win._history_first_paint_state()["unrendered_cards"] == 1
+        card._last_applied_viewer_height = 273
+        card._layout_height_pinned = True
+        assert win._history_first_paint_state()["unrendered_cards"] == 1
+        card._layout_height_pinned = False
+        assert win._history_first_paint_state()["unrendered_cards"] == 0
+
+
 def test_state_returns_none_when_geometry_unavailable():
     """窗口未布局（viewport 高度 0）→ 采集失败，状态机只等硬超时。"""
     win = _collector_host([_FakeCard(y=0, height=100, settled=True)], value=0, viewport_height=0)

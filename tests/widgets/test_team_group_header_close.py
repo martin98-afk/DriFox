@@ -3,7 +3,7 @@
 
 覆盖：
 ① header 显示团队名（set_team_label）
-② 点击关闭按钮 → teamCloseRequested(team_id) 信号发射
+② 二次点击确认关闭后发射 teamCloseRequested(team_id)
 ③ 关闭按钮 hover 显示/默认隐藏
 ④ 空名兜底（默认"团队"）
 ⑤ TabManagerWindow._on_team_close_requested 倒序遍历同 team 窗口 + 调 leave_team
@@ -71,7 +71,7 @@ def test_header_name_noop_for_unknown_team(qapp):
 
 
 def test_team_close_button_emits_team_id(qapp):
-    """点击关闭按钮 → teamCloseRequested(team_id) 信号发射
+    """二次点击确认关闭后发射 teamCloseRequested(team_id)
 
     注：FluentWidget 的 clicked 信号带 bool 参数（checked state），需在 lambda 中
     用 *args 忽略，否则 emit 会收到 bool 类型不匹配 str 类型而抛 TypeError。
@@ -87,7 +87,8 @@ def test_team_close_button_emits_team_id(qapp):
         # 关闭按钮被 hover 显示后才点击（默认 hidden，但 .click() 不依赖可见性）
         grp = panel._team_groups["team-A"]
         grp._team_close_btn.click()
-
+        assert captured == []
+        grp._team_close_btn.click()
         assert captured == ["team-A"]
     finally:
         panel.deleteLater()
@@ -138,8 +139,8 @@ def test_close_button_visible_on_header_hover(qapp):
 # ── ③ 团队框嵌套结构 ─────────────────────────────
 
 
-def test_team_group_has_header_and_inner_layout(qapp):
-    """team 框必须包含：header (子控件) + inner_layout (成员层)"""
+def test_team_group_has_only_header(qapp):
+    """团队在侧栏只有一个入口，不挂载隐藏成员层。"""
     from app.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
@@ -149,14 +150,8 @@ def test_team_group_has_header_and_inner_layout(qapp):
         assert hasattr(grp, "_team_header")
         assert hasattr(grp, "_team_name_label")
         assert hasattr(grp, "_team_close_btn")
-        assert hasattr(grp, "_team_inner_layout")
-        # 内部布局是嵌套结构（外层 QVBoxLayout 包含 header + inner）
-        from PyQt5.QtWidgets import QVBoxLayout
-
-        assert isinstance(grp.layout(), QVBoxLayout)
-        # header 是布局第一项，inner 是第二项
+        assert grp.layout().count() == 1
         assert grp.layout().itemAt(0).widget() is grp._team_header
-        assert grp.layout().itemAt(1).widget() is grp._team_inner_widget
     finally:
         panel.deleteLater()
 

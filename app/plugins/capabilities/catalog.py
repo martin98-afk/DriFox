@@ -228,19 +228,11 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("mcp.call", _H, "MCP 工具调用", _TOOL, ["mcp"]),
         _spec("mcp.register", _M, "注册进程内 MCP server 工具处理器（工具调用在本机执行）", _UI),
         _spec("lsp.query", _M, "LSP 查询", _TOOL, ["lsp"]),
-        _spec("net.upload", _H, "Gitee 上传（数据外发）", _TOOL, ["gitee"]),
-        _spec("net.download", _M, "从 Gitee 绑定仓库下载文件到本地路径", _BOTH),
         _spec(
             "net.http",
             _H,
             "通用 HTTP(S) 请求（数据外发）：宿主统一超时/代理/证书/UA，仅 http(s) 协议，响应体限 10MB",
             _BOTH,
-        ),
-        _spec(
-            "net.avatar",
-            _L,
-            "Gitee 账户头像（fetch 确保已缓存并返回路径，须后台线程；cached_path 纯本地查，主线程安全）",
-            _UI,
         ),
 
         # ── 界面 ──
@@ -249,6 +241,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("ui.card.hide", _L, "隐藏浮动卡", _UI, ["hide_card"]),
         _spec("ui.exclusive", _M, "独占 UI 模式", _UI, ["enter_exclusive_ui_mode", "exit_exclusive_ui_mode"]),
         _spec("ui.widgets.edge_navigator", _L, "在插件视口创建带预览和书签的刻度导航控件", _UI),
+        _spec("ui.diff.review", _M, "在当前会话工作台复用差异审阅页（统一补丁）", _UI, value_style="factory"),
         _spec("ui.dialog", _L, "文件/目录选择、确认框、单行输入（跟随主题）", _UI),
         _spec("ui.events", _L, "订阅/发布 UI 事件总线（主题切换/欢迎页刷新/全局对话报错 conversation_error 等）", _UI),
         _spec(

@@ -689,6 +689,10 @@ def test_long_history_scrollbar_drag_reaches_first_round(ui_app, qtbot, settled_
             idx, expected_y = landing
             qtbot.waitUntil(lambda: bool(mw._batch_cards[idx] and mw._batch_cards[idx][0].isVisible()))
             card = mw._batch_cards[idx][0]
+            # 整段占位按平均行高估算，落在短提问尾部的偏移可能超过整张卡片。
+            # 此时按阅读锚点约定显示这条消息的最后一屏，不能把它推到视口外。
+            if -expected_y >= card.height():
+                expected_y = -max(0, card.height() - viewport.height())
             for _ in range(50):
                 assert abs(card.mapTo(viewport, QPoint()).y() - expected_y) <= 2
                 qtbot.wait(16)

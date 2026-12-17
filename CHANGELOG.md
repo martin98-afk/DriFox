@@ -1,4 +1,4 @@
-## [v0.8.0-beta] - 2026-12-10 (重新发布 #4)
+## [v0.8.0-beta] - 2026-12-10 (重新发布 #6)
 
 - 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
 - 工作台浏览器对 B 站视频页调用系统视频控件。Windows 使用 WebView2，macOS 使用 WKWebView，Linux 使用 WebKitGTK 4.1，需要 X11 或 XWayland 和系统媒体解码器。
@@ -6,7 +6,7 @@
 - Mermaid 在首次绘图时检测原生 JavaScript API，具备这些能力的引擎跳过 Chromium 83 的兼容脚本。
 - 欢迎页的历史、面板和会话信息图标使用当前主题配色。帧数据从管道进入 Qt 图像时减少一次整帧复制。
 
-自 v0.8.0-beta 首发以来的变更 | 提交数：41 · 文件变更：304 · +14266/-8638 | 贡献者：dingma, martin98-afk, DriFox
+自 v0.8.0-beta 首发以来的变更 | 提交数：121 · 文件变更：709 · +45197/-26554 | 贡献者：dingma, martin98-afk, DriFox, drifox-bot
 
 ### ✨ 新功能 (New Features)
 - **工作台浏览器起始页** (`plugins/browser/ui/start_page.py` · `plugins/browser/ui/browser_window.py`): 新增搜索框、常用站点与最近访问三块。Servo 宿主对非 remote 视图只放行「文档自身 URL」的导航，页内 `<a href>`、`location.assign`、`element.click` 触发的跨页跳转一律被拒，因此所有跳转经 WebChannel 回调 Python 由卡片 `setUrl` 完成；数据用 `runJavaScript` 注入而非重建文档，避免清空用户已输入的搜索词。
@@ -15,6 +15,10 @@
 - **Servo 触控板手势** (`app/widgets/servo_view.py`): macOS 捏合走 `ZoomNativeGesture`（有 `controlWheel` 接收方则转发，否则直接 `setPageZoom`），并拦截 TouchPad 类型的 QTouchEvent，避免原生捏合与原始触控坐标叠加成双倍缩放。
 
 ### 🐛 问题修复 (Bug Fixes)
+- **工作台退出撑满后对话区不恢复** (`app/widgets/tab_manager_window.py`): 退出撑满改走 `_restore_splitter_after_fullscreen` 无条件重建三窗格尺寸，不再复用 `_set_wb_width_now`（它的「工作台宽度已等于目标」早退，在撑满期间被切页签等路径改写过宽度时会把对话区 0 宽的旧布局原样留下，要等下一次窗口 resize 才恢复）；撑满期间切页签保持撑满几何，不再按常规宽度落位；退出时按动画路径同样抑制卡片 resize 预览并在收尾恢复，避免正文被换成占位框。补 `test_fullscreen_survives_tab_switch` 与退出后对话区宽度断言。
+- 修复 Servo 网页滚动条的左键拖动。移出网页后仍可沿滑轨方向调整位置，在外部松开即可结束拖动。
+- **Servo 消息卡折叠错位与延迟** (`app/widgets/render/group_dom.py` · `app/widgets/card_viewers.py`): 长卡片固定定位正文绘制基准，避免焦点滚动叠加 Qt 分段偏移；折叠期间按 50ms 合并高度测量并将动画从 180ms 缩短到 120ms，减少整页布局读取和重复高度报告。
+- **Servo 标签页切回空白** (`app/widgets/servo_view.py`): 暂停帧会将宿主 viewport 缩至 1×1；恢复时即使 Qt 控件尺寸没变，也强制先重发 viewport 尺寸再解除暂停，避免画面留在 1×1 直到窗口 resize。
 - **Servo 长卡片不可见区域卡死** (`app/widgets/servo_view.py`): 原实现等 Qt `paintEvent` 才发 `presented` 释放共享缓冲，父控件裁剪会挡住不可见区域的更新，进而卡住整个 Servo 页面。改为像素复制完成即 `_send("presented")`，并移除 `_frame_pending` 状态。
 - **macOS 原生视频子窗口拦截弹层点击** (`plugins/browser/ui/native_player.py`): Cocoa 的窗口遮罩不能阻止 WKWebView 接收被遮住区域的点击。弹层与视频重叠期间收起子窗口，关闭后恢复同一播放页面；错误态下保持子窗口可见。
 - **等待工具时进度动画停摆** (`app/widgets/markdown_block_viewer.py` · `app/widgets/message_card.py`): `reconcile` 新增 `waiting_for_tools`，正文流式结束但工具尚未归位时进度行保持 active，不再提前收起动画。
@@ -72,6 +76,69 @@
 - **可视化技能参考重整** (`plugins/system-skills/skills/visualization/`): `SKILL.md` 精简 153 行，`playbooks.md` 去掉旧配方表改为复合场景选择，`trigger-eval.json` 升到 3.2 并新增交互缓存与 SVG 动效用例，`html-widget.md`/`svg-guide.md`/`templates.md`/`servo-visual-capabilities.md` 同步补充交互桥接与 WebGL 边界。
 - **性能台账** (`docs/perf/perf-ledger.md`): 补 2026-12-10 两条记录（消息卡片流式更新、隐藏页 surface 回收与本地图形能力），附 `tests/widgets/test_servo_chart.py` 的离屏回归口径。
 
+### ✨ 新功能 (New Features) · 重新发布 #5 追加
+- **系统浏览器 Chrome 风格外壳** (`plugins/system-browser/ui/tab_widget.py` · `plugins/system-browser/ui/url_bar.py` · `plugins/system-browser/ui/theme.py`): 新增带关闭按钮、右键菜单与主题适配的标签栏，地址栏支持 URL 规范化、加载指示与自动补全，并补 Windows 专用播放视图；测试同步到新的插件路径。
+- **设置页 Web 化：服务商与模型管理** (`app/widgets/cards/settings/web_pages/providers.py` · `models.py` · `base.py`): 服务商区支持搜索与操作，模型区支持排序、过滤与批量动作，滚动时按可见性挂起/恢复视图。服务商编辑页改为 Servo 卡片，紧凑表单配模型表。
+- **设置页 Web 化：MCP 与 Hooks** (`app/widgets/cards/settings/web_pages/mcp.py` · `hooks.py` · `app/widgets/cards/settings/hook_setting_card.py`): 新增两类条目组件与操作按钮，MCP SDK 改懒加载，补懒加载与页面行为测试。
+- **设置页结构组件** (`app/widgets/cards/settings/web_settings_page.py`): 可折叠分区（计数与 chevron）、带懒加载的树结构、状态徽章、条目增删与数字输入处理，动态操作按钮与配置写入错误提示。
+- **插件 WebView 与聊天视图隔离** (`app/widgets/webview_pool.py` · `app/widgets/plugin_webview.py` · `app/widgets/servo_view.py`): `_ServoProcess`/`_ChatServoProcess` 增加 `remote` 参数，插件视图由独立的全局宿主属主管理，池按聊天/插件分桶，插件页面与聊天页面不再互相挤占；补隔离测试。
+- **Servo 帧处理与恢复** (`app/widgets/servo_view.py` · `native/servo-host/src/main.rs`): RGBA 帧直接拷入 QImage，省掉一次格式转换；解除暂停前即使控件尺寸未变也先重发 viewport 尺寸，避免画面停在 1×1。
+- **代码块文本复制** (`app/widgets/card_viewers.py` · `app/widgets/servo_view.py`): `CodeWebViewer` 支持复制正文，`ServoView` 补齐键事件处理。
+- **旧消息阶段推断** (`app/widgets/ui_helpers.py`): `_infer_history_phases` 按消息在批次内的位置，为缺少 `_output_phase` 的旧会话消息还原阶段，历史过程描述重新折叠、最终回答保留。
+- **插件组高度统一提交** (`app/widgets/render/group_dom.py`): 插件组完成后在 DOM 更新后统一提交高度，避免测量早于布局。
+- **工作台全屏切换** (`app/widgets/custom_title_bar.py` · `app/widgets/tab_manager_window.py`): 自绘标题栏新增全屏按钮，按状态调整工作台与对话区尺寸，补明暗图标与回归测试。
+- **LLM 设置卡技能动作与行内图片** (`app/widgets/cards/settings/llm_settings_card.py`): 技能动作可点，正文支持行内图片。
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #5 追加
+- **插话新卡与保留会话恢复错序** (`app/main_widget.py`): 插话消费新卡时立即同步批次账本并登记批次归属，隐藏标签页或切回重建时流式卡与问题卡不再错位；恢复保留会话改为按序前置插入并先隐藏欢迎卡；批次恢复定位跳过无归属的实时尾部卡。
+- **设置页高度塌陷与内滚动丢失** (`app/widgets/cards/settings/web_pages/base.py` · `app/widgets/cards/settings/provider_edit_web_card.py`): 空文档或半渲染高度先延迟再应用，resume 占位到期后强制补报；`set_schema` 前保存内滚动位置，提交高度与控件实际高度不一致时仍重新应用。
+- **模型列表排序与主题角标** (`app/widgets/cards/settings/web_pages/models.py` · `app/widgets/bottom_input_area.py`): 表头列可点切换升降序（空值始终靠后），表头复选框三态全选，移除排序下拉与行内删除按钮；动态/音乐角标改为黑底白色 SVG 并补 `aria-label`，切换主题风格时重建外观页同步音乐区块；输入框最小高度 44 并按字体度量兜底。
+- **登录流程与批量栏** (`app/widgets/cards/settings/provider_edit_web_card.py` · `app/widgets/cards/settings/web_pages/models.py`): 修掉 login hook 的 `NameError` 与中止后仍可点击的按钮，登录按钮状态随流程更新，模型工具栏改紧凑、批量栏按上下文出现。
+- **模型能力弹窗** (`app/widgets/model_capability_edit_dialog.py`): 新增接口/容量/能力/思考分组标题，宽度增至 640，重置只清空表单需保存生效，支持 Enter 保存，来源文本改省略号加 tooltip。
+- **Web 设置页输入提示** (`app/widgets/cards/settings/web_pages/base.py`): 用叠层提示替代原生 placeholder，规避 Servo 聚焦时整行选中盖住 caret；模型表头价格列收进同一容器对齐。
+- **标签管理器边距** (`app/widgets/tab_manager_window.py`): 调整布局边距，标签不再压到窗口边框。
+- **崩溃处理限制磁盘占用** (`app/core/infra/crash_handler.py`): 新增 `_prune_dumps`，按 512MB 总预算从旧到新清理 `dumps/*.dmp` 且最新一份始终保留；WER `DumpCount` 由 50 降至 3，避免全内存 dump 累积到数十 GB。
+### ♻️ 代码重构 (Refactoring) · 重新发布 #5 追加
+- **MCP OAuth provider 与内存诊断** (`app/core/mcp_oauth/provider.py` · `app/core/workers/chat_worker.py` · `app/utils/http_client.py`): `PluginMcpTokenStore` 改为延迟导入，避免无谓加载 MCP SDK；token store 获取收进辅助函数；内存诊断改用 `DRIFOX_MEM_DIAG`/`DRIFOX_MEM_TRACE` 环境变量，并同步基准脚本与审计文档；删除废弃的 OpenAI 资源异步预加载。
+- **终端外观跟随主题** (`plugins/terminal/ui/document.py` · `plugins/terminal/web/terminal.html`): 终端文档生成接收背景色参数，HTML/JS 动态应用主题色。
+### 🎨 样式改进 (Style) · 重新发布 #5 追加
+- **Web 设置页组件与样式** (`app/widgets/cards/settings/web_settings_page.py`): 新增紧凑列表、分段控件、带预览的主题色板与范围滑杆，body 加 max-height 与滚动，补可访问性与交互反馈。
+### 📚 文档 (Documentation) · 重新发布 #5 追加
+- **MCP 配置格式** (`plugins/system-skills/skills/plugin-creator/references/components/mcp.md` · `plugins/system-skills/skills/plugin-creator/references/troubleshooting.md`): 按新的 MCP server 配置结构更新示例与排障说明。
+- **性能台账** (`docs/perf/perf-ledger.md`): 补插件组高度提交与工作台全屏切换两条记录。
+### 🔧 其他 (Chores & Build) · 重新发布 #5 追加
+- **Servo host 预编译二进制** (`build.py` · `.github/workflows/release.yml` · `native/servo-host/VERSION`): 构建支持拉取预编译二进制，发布工作流同步调整。
+### ✨ 新功能 (New Features) · 重新发布 #6 追加
+- **OneDrive 云同步替换 Gitee** (`app/core/sync/onedrive.py` · `app/core/sync/config_sync.py` · `app/widgets/cards/settings/personal_info_page.py` · `app/widgets/cards/settings/personal_account_row.py`): 下线 Gitee 账号与上传体系（删除 `app/core/auth/gitee.py`、`app/core/net/gitee_uploader.py`、`gitee_card.py`），改用 OneDrive 同步；新增个人信息页与账号行，展示最后同步时间，支持连接/断开与 API Key 加密选项。
+- **工具插件会话生命周期扩展** (`app/plugins/session_events.py` · `app/main_widget.py` · `app/core/workers/chat_worker.py`): 插件在工具 metadata 声明 `session_event` 回调即可订阅会话 start/emit 事件，声明 `session.read` 才被派发，`session.interrupt` 能力可返回 stop 中断；窗口、线程与派发权保留在宿主。
+- **能力管理器页** (`plugins/capability-manager/`): 新增能力管理页，按 tabs 分组、支持搜索、token 估算、详情视图可调宽度与关闭。
+- **独立 worktree 模式** (`plugins/worktree-manager/hooks/independent_worktree.py` · `plugins/worktree-manager/ui/independent_worktree_chip.py`): 会话级隔离，hook 在每条用户消息前按会话标记注入「先建树」/「完成后合并并切回」提示，阶段状态自愈推进；switch 请求带 window_id。
+- **标题栏会话下拉菜单** (`app/widgets/modules/title_bar_module.py` · `app/widgets/ui_helpers.py`): 会话标题改下拉菜单，项目标识改文件夹图标 + 项目名；项目 chip 复用 composer tray 句柄渲染，双击标题最大化修复。
+- **静默更新下载** (`app/update_checker.py` · `app/widgets/tab_panel.py`): 自动检查发现新版本后后台静默下载，不弹提示；完成后侧栏底部出现「可更新」胶囊（icon + 版本号），点击即安装。手动更新与静默链互不干扰。
+- **IME 事件追踪** (`app/widgets/bottom_input_area.py`): 新增输入法事件追踪，用于排查输入中断。
+- **滚动条动态属性防护** (`app/utils/scrollbar_guard.py` · `main.py`): 处理动态属性变化事件，避免崩溃。
+- **流式期间 iframe 保护** (`app/widgets/card_viewers.py` · `app/widgets/card_render_core.py` · `app/widgets/render/group_dom.py`): 实时更新期间不再销毁 iframe，补探针测试。
+- **聊天占位符与高度估算** (`app/main_widget.py`): 流式回复期间保留用户问题占位符；批量消息高度估算改进并补边界用例。
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #6 追加
+- **撑满切页签与退出后的对话区宽度** (`app/widgets/tab_manager_window.py`): 退出撑满前先抑制卡片 resize 预览，`_restore_splitter_after_fullscreen` 重建三窗格后由 `_finish_wb_fullscreen_restore` 收尾恢复，避免正文被换成占位框；补 `test_workbench_fullscreen` 断言。
+- **插件市场精选分组整页空白** (`plugins/plugin-marketplace/ui/cards.py`): 精选分组同步建首帧。
+- **subagent 会话卡左侧导览点击不跳转** (`plugins/system-subagent/ui/session_card.py`): 修正导览点击命中。
+- **标题胶囊 hover 背景** (`app/widgets/ui_helpers.py`): 补 hover 背景绘制与测试采样。
+- **主容器 padding 适配自定义滚动条** (`plugins/capability-manager/ui/view.css`)。
+### ♻️ 代码重构 (Refactoring) · 重新发布 #6 追加
+- **移除 upload_file 工具** (`plugins/system-interact/tools/interaction_tools.py`): 删除 AI 工具 upload_file。
+- **侧栏集成** (`app/widgets/` · `plugins/agent_trace/` · `plugins/assistant_hub/`): SessionBar 与侧栏布局调整，插件 metadata 更新。
+- **插件工具 schema** (`app/plugins/loaders/plugin_tool_loader.py` · `app/core/lsp/lsp_client.py` · `plugins/*/tools/*.py`): 工具 schema 与测试重构。
+- **实时文本渲染** (`app/widgets/card_render_core.py` · `app/widgets/card_viewers.py` · `app/widgets/render/group_dom.py`): live text 渲染路径重构与性能优化。
+### ⚡ 性能优化 (Performance) · 重新发布 #6 追加
+- **插件市场打开** (`plugins/plugin-marketplace/`): 预热离屏渲染、递归 polish、分组标题、来源 chip 与覆盖行高亮分支，超大图标后台渲染；打开市场首帧阻塞 150ms→42ms，打开阻塞 279ms→41ms。
+- **Qt 渲染通道** (`app/widgets/` · `benchmarks/bench_scene_fluency.py`): 活动文本块拆段渲染去 O(n²)；超长单卡首帧建块分片，历史加载阻塞 1350ms→79ms；正文标签高度按宽度缓存；分片改时间预算。
+- **基准设施** (`benchmarks/bench_scene_fluency.py`): 块控件与函数级插桩、布局链插桩、重排间隔分布与会话体量开关。
+### 📚 文档 (Documentation) · 重新发布 #6 追加
+- **性能台账** (`docs/perf/perf-ledger.md`): 插件市场卡顿台账（279ms→60.8ms）、Qt 通道流畅性优化报告、Qt 重排归因、布局链分解数据与四条否证实验。
+- **对话页插件化评估** (`docs/plugins/`): 前提核实 + 四阶段路径 + 缺口清单。
+- **可视化技能** (`plugins/system-skills/skills/visualization/`): SVG 渲染指南与动画约束更新。
+### 🔧 其他 (Chores & Build) · 重新发布 #6 追加
+- **插件市场自动重生成** (`marketplace.json`): 从 plugin.json 自动重生成 [skip ci]。
 ## [v0.7.11] - 2026-12-08 (重新发布 #4)
 自 v0.7.10 以来的变更 | 提交数：13 · 文件变更：59 · +3946/-657 | 贡献者：dingma, martin98-afk
 ### ✨ 新功能 (New Features)
@@ -189,7 +256,6 @@
 - **MaskDialog 淡出动画期间模态锁死** (`app/utils/mask_dialog_guard.py` · `app/main_widget.py`): 新增关闭守卫，动画未结束时不再重复走模态流程。
 - **图片附件与 tooltip**: 修正附件处理与提示更新。
 - **标题兜底截断** (`plugins/system-title-generator/ui/generator.py`): 截断长度由 15 字提升至 30 字，统一由 `_TITLE_FALLBACK_MAX_CHARS` 控制。
-- **gitee 卡折叠态头像** (`app/widgets/cards/settings/gitee_card.py`): 修正折叠状态头像处理与尺寸计算。
 
 ### ♻️ 代码重构 (Refactoring)
 
@@ -722,7 +788,6 @@
 
 - **主题切换崩溃（NameError: self 未定义）** (`app/main_widget.py` · `tests/widgets/test_main_widget_smoke.py`): `_execute_batched_theme_refresh` 是 `@classmethod`，b8f685db 在其中插入 `self._snapshot_theme_transition()` → 每次切主题抛 `NameError: name 'self' is not defined`，且异常点在 `Colors.refresh()` 之前，整条批量刷新链（配色 / setTheme / EV 派发 / 逐窗刷样式）全部跳过，表现为切主题无反应并刷 traceback。改为遍历 `window_registry.alive_window_instances()`、按顶层窗口去重后逐实例调用快照（Tab 模式下多窗口共享同一顶层，去重防同一 top 重复 grab 叠多层遮罩），整体 try 包裹保证快照失败不阻塞主题切换。测试：`test_no_self_in_class_and_static_methods` AST 守卫，扫描类内全部 `@classmethod`/`@staticmethod` 体内的 `self` 引用。
 - **历史卡片打开卡顿修复：team_run_id 缺索引 + 删除废弃 canvas_id 迁移** (`app/core/store/session_store.py` · `tests/core/test_session_team_index.py`): 打开历史会话卡片时主线程阻塞 544ms（MainThreadWatchdog），栈停在 `get_team_first_question_candidates` 的 `fetchall`。根因：sessions 表只有 updated_at / project 索引，团队首问候选查询 `WHERE team_run_id = ? ORDER BY updated_at DESC` 退化为全表扫描（EXPLAIN: `SCAN sessions USING INDEX idx_updated`）——实测 527MB / 2607 行库单次 15.7ms，卡片为 122 个团队 run 逐个查询（N+1）合计 1779ms。补 `(team_run_id, updated_at DESC)` 复合索引后同一循环 4.3ms（真实库 8.3ms），查询计划转 `SEARCH`，`get_by_team_run_id` 同受益。同时按「不再迁移」决定删除 canvas_id 列迁移（该列 2026-05 起已从建表移除；其 DROP+重建表路径既丢索引又漏团队列，留着只会制造特例）。测试：`tests/core/test_session_team_index.py` 2 例（新库存在 idx_team_run / 首问候选查询计划命中该索引而非 SCAN）。
-- **Gitee 网页带外编辑被本地启动合并覆盖回推修复** (`app/core/sync/lww.py` · `app/core/sync/config_sync.py` · `tests/core/test_config_sync_merge.py`): 用户在 Gitee 网页直接编辑 `drifox/app.config`（只改业务值、不 bump t/h，网页底稿是旧版本时 clock 甚至倒退），本机启动同步的 LWW 合并按「t 平局 → 本地优先」把网页改动吃掉并在 30~60s 内回推覆盖云端（真实事故：2026-11-16 21:56 网页改主题 dark/the-last-of-us，21:58 被本机 light/lumia 覆盖，当天云端 50+ 次提交）。三层修复：① **值三方合并**——新增三方合并基准（`cache/sync_base/app.config.base.json` 业务配置副本，上传成功 / 下载合并 / 冲突合并三处维护，解绑随 `sync_base` 一起丢弃），`merge_config_lww` 合并时逐条目按业务值三方判定（`_three_way_pick`）：只有一侧动了值就直接采纳动过的一侧、不再受 t 约束，判据用实际值而非条目 h（带外编辑改值不 bump h，h 判据对它失明）；base 缺失（升级首装/副本损坏）自动退化为原 LWW 行为，双侧都改仍走 t 裁决/设备字典序/冲突本地优先，种子/墓碑特判优先级不变。② **上传自激消除**——`_unit_content_hash` 对 app.config 改按业务指纹（`_business_view` 剔除 `System.SyncMeta` 与 Gitee token 段后规范化 sha256），`_download_config_merge` 的基准指纹同口径；SyncMeta 是同步自己每轮递增的记账元数据，算进指纹曾使「上传前 flush 写盘 → watch 报变更 → 再上传」以 30~60s 周期自激（每次 clock+1、指纹必变、必真 PUT）；`_flush_sync_meta` 写盘前再补 10s 上传抑制（`pause_upload`）双保险。③ 集合条目（`LLM.SavedProviders` 等）元素级同样走值三方。测试：`TestOutOfBandEdit` 新增 10 例（网页改值赢 / 贴旧底稿 clock 倒退赢 / 集合元素改值赢 / 本地改动不误伤 / 双改退回 t 裁决 / 无 base 退化旧行为 / 合并后副本更新且剔 SyncMeta / 墓碑不进值三方仍按 t 裁决 / 业务指纹剔 SyncMeta / flush 写盘开抑制窗），连同存量同步测试 222 例全绿；pyright 无新增告警。
 - **Anthropic 提示缓存命中率恒为 0 修复** (`plugins/system-transports/transports/anthropic_messages.py` · `app/core/workers/protocol_dispatch.py`): Anthropic 前缀缓存是 opt-in——请求里没有 `cache_control` 断点，服务端既不写也不读，命中率必然 0，而此前全仓无一处发送该字段（新增的 automatic caching 仍要求顶层有一个 `cache_control`）。现按官方推荐在位阶最低的两处挂断点：`tools` 末项（覆盖整段工具定义，system 每轮变动时这一段仍命中）与最后一条消息的最后一个非空 content block（覆盖 tools+system+历史，多轮逐轮累积），断点数 ≤2（官方上限 4）；无 tools 有 system 时退化为 system 单块断点（system 须为块数组才挂得上）。端点拒绝该字段（400 且报错点名 `cache_control`）时自动剥除断点重发一次并告警，不因中转不支持而失败；模型配置写 `提示缓存=false` 可永久关闭（缺省开启）。协议分派补一条兜底：`认证方式=anthropic` 的配置改走原生 `anthropic_messages` 通道（此前落到默认 `openai_chat`，OpenAI 兼容层没有该字段的位置），优先级低于「协议入口」手选与 adapter 声明。新增 `[AnthropicCache]` DEBUG 打点（断点数 + usage 的 prompt/read/write），用于区分「代码没发断点」与「渠道吞了断点」。测试：`tests/plugins/test_anthropic_messages_transport.py` 补 7 例，新建 `tests/core/test_protocol_dispatch.py` 6 例。
 
 - **通用弹框长文本上下被裁切修复** (`app/widgets/common_dialogs.py`): ConfirmDialog / SingleInputDialog / InfoDialog / ChoiceDialog 的内容自适应原先只靠 `adjustSize()`，而含 wordWrap 文本的 widget 其 `sizeHint` 高度按「理想宽度」换行估算——理想宽度超过 `maximumSize` 被截短后，同一段文本实际需要更高的高度（「加载团队模板」确认框：sizeHint 按宽 647 估内容高 85px，实际宽 600 需 129px），layout 把内容 label 压缩后文字垂直溢出、首行/末行各露半截字。新增模块级 `_fit_dialog_widget`：`adjustSize()` 后按截短后的实际宽度用 `heightForWidth` 重求高度再 `resize`，四处调用点统一替换；短文本场景仍按 `DEFAULT_HEIGHT` 保底不膨胀。测试：`tests/widgets/test_common_dialogs.py` 新增 4 例（长文本不裁 / 高度按内容撑开 / 短文本保底 / InfoDialog 长文本不裁）。
@@ -847,7 +912,6 @@
 ### 🐛 问题修复 (Bug Fixes) (重新发布 #2 追加)
 
 - **底部容器卡片切换 fallback 行为** (`app/plugins/registries/ui_plugin_registry.py`): 修正 UI 卡片切换的 fallback 行为判定。
-- **Gitee OAuth 连接移除本地备份步骤** (`app/widgets/cards/settings/gitee_card.py`): 连接流程不再执行本地目录备份（该步骤此前已挪后台线程），连接路径更直接。
 
 ### ♻️ 代码重构 (Refactoring) (重新发布 #2 追加)
 
@@ -906,11 +970,11 @@
 ### ♻️ 代码重构 (Refactoring)
 
 - **`build_openai_client` / `chat_completion_text` 移出 SDK 稳定名单** (`app/plugins/sdk.py`): 二者只构造裸 client，服务商动态请求头（OpenCode 会话头、CodeBuddy OAuth、BCE Basic）由 worker 侧 `resolve_extra_headers` 注入，插件自建 client 必然漏头。插件要一次补全改走 `model.complete`。
-- **`system-tools` 更名 `system-interact`** (`plugins/system-interact/` · `app/plugins/managers/plugin_manager.py` · `marketplace.json`): 拆分后该插件只剩技能加载/MCP 管理/Gitee 上传等交互类工具，插件名与展示名「内置交互工具」对齐。`_NON_DISABLEABLE` 与组件锚点 `_SPLIT_COMPONENT_TO_PLUGIN["tools"]` 同步改写；旧 `system-tools:tools:<tool>` 禁用键迁移表补录留守工具（skill/manage_skill/upload_file/mcp_manage/mcp_list_servers），避免更名后已禁用工具回魂；`_SPLIT_CONFIG_HEIR` 保持历史名 `system-tools`（system-web 旧配置承继链锚点，与现插件名无关）。
+- **`system-tools` 更名 `system-interact`** (`plugins/system-interact/` · `app/plugins/managers/plugin_manager.py` · `marketplace.json`): 拆分后该插件只剩技能加载/MCP 管理/旧版账户服务 上传等交互类工具，插件名与展示名「内置交互工具」对齐。`_NON_DISABLEABLE` 与组件锚点 `_SPLIT_COMPONENT_TO_PLUGIN["tools"]` 同步改写；旧 `system-tools:tools:<tool>` 禁用键迁移表补录留守工具（skill/manage_skill/upload_file/mcp_manage/mcp_list_servers），避免更名后已禁用工具回魂；`_SPLIT_CONFIG_HEIR` 保持历史名 `system-tools`（system-web 旧配置承继链锚点，与现插件名无关）。
 - **多模态服务商迁出为可安装插件** (`plugins/system-providers/providers/volcengine.py`, `plugins/system-providers/providers/minimax_video.py` 删除): 豆包语音合成 / 火山方舟图像 / 豆包录音识别 / 海螺视频四个非 chat 能力服务商定义移入插件市场仓库 `drifox-plugins2` 的 `multimodal-providers` 插件（声明 `min_host_version 0.7.1`，依赖 `ProviderDef.capability_type`），主程序不再内置多模态样例。`system-providers` 回到 14 家 chat 服务商，`tests/core/test_provider_registry.py::test_system_providers_loaded_from_plugins` 的 14 家断言重新成立（此前随样例定义落地失效）。
 - **平台契约去配置结构：`Platform` 枚举与 `PlatformConfig` 全部移除** (`app/gateway/base.py` · `app/plugins/contracts/gateway_platform.py` · `plugins/system-im/`): 平台 id 一律 `str`（`MessageEvent.platform` / `BasePlatformAdapter.platform_id`），`Platform("pt-awesome")` 不再 ValueError，`str(Platform.WECOM)` 得 `"Platform.WECOM"` 的坑一并消失；`PlatformConfig` 及其 WECOM/DINGTALK 字段分支删除（零调用死代码）。`GatewayPlatformDef` 只剩行为回调：`adapter_factory()` 无参、`is_enabled()`、`set_enabled(bool)`、`validate()`，平台配置完全由插件 `config_schema` + `plugin.config.read/write` 能力自管。`GatewayConfigHelper`（`system_im_core/config.py`）随之删除，manager/service 的启用判定、校验、装载全部改走 def 回调；`BasePlatformAdapter.__init__` 去参，适配器在构造里自己读配置。8 个 gateway-* 社区插件同步改造（manifest 补 `plugin.config.read/write`）
 - **IM 网关抽成 `system-im` 系统插件** (`plugins/system-im/` · `app/gateway/__init__.py`): `app/gateway/{manager,session_manager,message_handler,media,text_split,interaction,config}.py`、`app/core/engines/gateway/engine.py`、`app/core/services/gateway_service.py` 整体迁入插件（core/ + engine.py + service.py，按 `module_prefixes` 声明的 `system_im_core` / `system_im_engine` / `system_im_service` 模块名加载）。宿主只留契约层：`app/gateway/base.py`、`group_history.py`、`GatewayPlatformRegistry` 与新增的 `app/core/services/gateway_access.py`（按 `WindowServiceRegistry` 全局槽 `im_gateway` 取服务，插件缺席即网关不可用）。平台适配器仍留在各自 gateway-* 插件，新增 IM 平台不改主程序、不改 system-im。能力池新增 `platform.control`（启停服务/单平台、切换启用、重连、取状态）供插件调用；日志路由 `gateway.log` 增加 `system_im_` 前置与 `gateway_access` 访问器前缀
-- **`app/gateway` 收敛为纯契约层** (`app/core/{auth,net,local_service}/` · `app/gateway/__init__.py`): Gitee OAuth、Gitee 上传/EdgeOne 部署、本地 LLM API 三块与 IM 无关的功能移出 gateway 目录，分别落到 `app/core/auth`、`app/core/net`、`app/core/local_service`；`app/gateway` 只剩 `base.py`（平台契约 + 新增 `get_gateway_data_dir()`，插件不再 import `app.utils`）与 `group_history.py`，包出口不再给 local_service 当懒加载门面。顺带修 `BasePlatformAdapter.handle_message` 的 `finally` 内 `return`（SyntaxWarning，且会吞掉 finally 后续逻辑）
+- **`app/gateway` 收敛为纯契约层** (`app/core/{auth,net,local_service}/` · `app/gateway/__init__.py`): 旧版账户服务 OAuth、旧版账户服务 上传/EdgeOne 部署、本地 LLM API 三块与 IM 无关的功能移出 gateway 目录，分别落到 `app/core/auth`、`app/core/net`、`app/core/local_service`；`app/gateway` 只剩 `base.py`（平台契约 + 新增 `get_gateway_data_dir()`，插件不再 import `app.utils`）与 `group_history.py`，包出口不再给 local_service 当懒加载门面。顺带修 `BasePlatformAdapter.handle_message` 的 `finally` 内 `return`（SyntaxWarning，且会吞掉 finally 后续逻辑）
 - **system-im 落库改走能力池** (`plugins/system-im/{engine,service}.py`): 引擎不再注入宿主 `SessionStore`，改调 `session.persist` 能力（headless 会话专用面），注入 store 仅留作测试桩回退；会话映射目录改取契约层 `get_gateway_data_dir()`（路径不变，存量数据零迁移）。README 增「宿主依赖边界」表，列清合规契约面 / 能力面 / 待还欠债（engine 的 ConversationCore 为大头）
 
 ### ⚡ 性能优化 (Performance)
@@ -1162,7 +1226,7 @@
 - **插件设置页改主从结构**: 「设置 → 插件」原先把所有 config_schema 自动卡平铺成一列，插件多了只能滚动找，不同插件的同名配置块（如「上下文管理阈值」与「上下文压缩阈值」）分不清归属。现改为左侧可搜索插件清单 + 右侧详情（配置 / 权限 / 关于），列表来源从「注册了设置卡的插件」改为 PluginManager 全量清单：没有 config_schema 的插件同样出现在列表里，可查看 manifest 声明的权限与关于信息。搜索覆盖插件名、描述、字段名与能力 id，支持全部 / 待配置 / 已启用 / 已停用筛选，待配置置顶。config_schema 新增 `required` 字段标记：必填项为空时字段名带星号、插件行标「待配置」并置顶。插件自定义设置卡（`register_settings_card` 非自动卡）在详情页配置 tab 渲染，插件独立设置大 tab（`register_settings_tab`）机制保持不变。
 - **审批倒计时同款环形徽标**: 抽出公共控件 `CountdownChip`（进度环 + 剩余时间，分档变色，danger 呼吸光晕），提问卡与审批卡共用。审批徽标原「N s 后自动拒绝」文案写死了 deny 语义（配置 allow/AI 审核时显示错误），改为 tooltip 说明按「安全中心 → 审核处理」配置处理。
 - **提问超时（插件化）**: `question` 工具从 system-tools 拆出为独立插件 `system-question`（tools + ui）。超时策略全部在插件内实现，宿主只提供 `question.control` 能力（订阅生命周期 / 读快照 / 代答 / 倒计时）。三种模式：不设置超时（默认，行为零变化）/ 超时跳过（未答题标记已跳过）/ 超时 AI 判断（由模型代答，结果带 `[AI 代答]` 标注，失败自动降级跳过）。每题独立计时（翻页重置），提问卡右上角显示倒计时徽标。配置在「设置 → 插件 → 提问工具设置」；超时判断模型为模型下拉（新增 config_schema `model` 字段类型，选项经 `provider.list × model.enumerate` 能力动态填充，空值 = 跟随当前会话模型）。
-- **工具插件拆分**: `system-tools` 拆为 `system-core`（文件/终端/待办）、`system-web`（websearch/webfetch + 搜索 API Key 配置）、`system-question`（提问）、`system-team`（团队协作）、`system-diagnostics`（get_diagnostics / lsp），原插件保留技能加载/管理、MCP 管理、Gitee 上传。插件启停、工具级禁用键与搜索 Key 配置均有一次性迁移。
+- **工具插件拆分**: `system-tools` 拆为 `system-core`（文件/终端/待办）、`system-web`（websearch/webfetch + 搜索 API Key 配置）、`system-question`（提问）、`system-team`（团队协作）、`system-diagnostics`（get_diagnostics / lsp），原插件保留技能加载/管理、MCP 管理、旧版账户服务 上传。插件启停、工具级禁用键与搜索 Key 配置均有一次性迁移。
 - **模型协议入口手动选择**: 「接口入口」下拉收口到「服务商 → 模型列表 → 齿轮 → 模型能力」弹窗（参数卡不再渲染：渲染是配置驱动的，键不存在整行不出现，而三条注入链都不产出该键 → 死循环；能力弹窗里手选的插件被禁用/卸载时原值单独成项保留，不静默回退自动）。选项为自动 / Responses API / 已注册协议插件动态枚举，手选值按模型落盘（`ModelOverrides` 同条目）并在 worker 分派单点生效；旧键 `使用ResponsesAPI` 显式设置时优先。子智能体链路对齐 `responses` / 自动，手选插件通道警告回退。
 - **gpt-6 思考流式**: Responses 请求补 `reasoning.summary="auto"`（官方语义：不显式 opt in 就不返回思考摘要，此前只发 `effort` → 服务端只给 reasoning_tokens，UI 一个 reasoning delta 都收不到）；服务端 400 拒绝该字段时去掉后重试一次。Responses API 自动判定改为按 gpt 主版本号（≥5）通用匹配；恢复 worker `_chat_transport` 测试注入点读取（a6946c9f5 搬迁回归）。
 - **Responses API 插件化（Phase 3）**: `/v1/responses` 从 worker 原生通道迁入 `system-transports/transports/openai_responses.py`（id=`openai_responses`）：请求组装（input/instructions/tools/reasoning.summary/max_output_tokens）、SDK 流事件归一（reasoning/content/tool_call 三段/usage/finish）、错误映射全在插件内；worker 与子智能体统一按 `protocol_dispatch.resolve_transport_target` 解析 transport id，删除 `_build_responses_kwargs` / `_process_responses_stream` 与子智能体非流式 responses 实现（主程序净减约 400 行）。adapter `protocol` 字段补 `responses` 声明；SDK 新增 `messages_to_responses_input` / `tools_to_responses` 两个稳定符号。子智能体改走同一 transport + StreamEvent 聚合，不再有独立 responses 分支。
@@ -1393,7 +1457,6 @@
 - **缩略图解码队列会丢机会**: 折叠或快速切换时 `_decode_next_thumb` 已 pop 的条目因控件不可见直接丢弃，再展开时队列已空 → 该图永驻占位符。改为队首不可见就不取，折叠带与列表各用独立队列。
 - **历史折叠随卡片池复用重放；插件 UI 卸载回主线程** (`5fd1df45`): 骨架重建后 `data-collapsed` 回到初始值而折叠标记未失效，历史折叠在卡片池复用/重建后丢失或误放；改为 viewer 生命周期内只应用一次并在绑定后重放。插件市场卸载 UI 统一经 `run_on_main_thread` 回主线程执行（`plugin_host_service` 新增），配套回归测试三件。
 - **云同步目录单元元数据迁移** (`528077d0` · `87cb8937`): 目录单元缺元数据时补一次迁移上传，且迁移只推被标记脏的单元（LWW 新链路收尾补丁）。
-- **gitee 弹出定位与边距** (`680242fc`): 调整弹窗定位与边距，避免屏幕边缘裁切。
 - **滚动诊断增强** (`dc9f284f`): 滚动行为与状态跟踪补诊断打点，便于后续回归定位。
 
 ## [v0.6.12] - 2026-10-27 (重新发布 #8)
@@ -1408,7 +1471,6 @@
 - **`net.avatar` / `net.download` 能力 + `sync.register` 云同步注册** (`5d41046c`): 能力池新增网络头像与下载能力；新增 sync.register 供插件注册云同步。
 - **搜索输入框清空按钮** (`b0f0ad9b`): 各搜索输入框增加一键清空，提升输入体验。
 - **系统卡抑制释放与状态层自动刷新** (`26055f3b`): 系统卡抑制策略支持释放，状态层自动刷新。
-- **Gitee 账号头像异步拉取与缓存** (`e6482bf0`): 头像获取改异步 + 缓存，避免阻塞 UI。
 - **标签页状态环颜色与绘制逻辑** (`b086efc7`): tab 项新增状态环颜色渲染。
 - **高 DPI 头像渲染回归测试 + 侧栏折叠动画状态保持** (`9afc16ab`): `_AvatarCircleWidget` 高 DPI 渲染回归测试；侧栏折叠动画完成前保持 UI 状态。
 
@@ -1485,16 +1547,14 @@
 ### 🐛 问题修复 (Bug Fixes)（重新发布 #8 追加）
 
 - **多设备云同步不再互相覆盖** (`app/core/sync/merge.py` 新增): 同步从「整包后写者胜」改为以 base 版本为基准的三方合并。远端被其他设备改动时先合并再上传，删除「sha 冲突后重新拉取 SHA 覆盖」的自毁逻辑；冲突文件主名保留本机版本，对方版本落 `conflicts/<单元>/<时间戳>-<设备>/`（业务目录之外，插件扫描不到）并归档到远端 `drifox/conflicts/`，两台机器都能找回。下载不再整目录替换并删除本地旧内容，改为文件级合并 + 本地快照留档（`backups/sync/`，保留 5 份）。
-- **无变化不再触发上传** (`app/core/sync/fingerprint.py` 新增): 引入内容指纹（目录清单摘要 + git blob sha，与 Gitee 返回的 sha 同算法）与确定性打包（固定 mtime/顺序/压缩参数）。内容未变时零网络请求跳过；provider 不再搭车 app.config 全量重推（改配置开关不再触发 assistant_hub 等 1MB+ 数据上传）。ZIP 打包排除 `__pycache__`/`.DS_Store`/`*.pyc`/`*.log` 等运行时产物。
-- **app.config 合并细化到集合元素级**: `LLM.SavedProviders` / `MCP.Servers` / `Tools.Toggles` / `Plugin.EnabledPlugins` 等 dict/list 型配置按元素三方合并，双机各自新增的 provider、MCP 服务、插件条目都保留，不再整块冲突丢一边。API Key 本机权威（本地已有值永不被云端密文覆盖，本地为空时才接收云端）；Gitee token 继续本机独立。配置项层禁用删除传播：老版本客户端重写 app.config 丢掉新版本 ConfigItem 时，不会再把「缺失」当成用户删除同步到所有设备导致新配置项集体消失。
+- **无变化不再触发上传** (`app/core/sync/fingerprint.py` 新增): 引入内容指纹（目录清单摘要 + git blob sha，与 旧版账户服务 返回的 sha 同算法）与确定性打包（固定 mtime/顺序/压缩参数）。内容未变时零网络请求跳过；provider 不再搭车 app.config 全量重推（改配置开关不再触发 assistant_hub 等 1MB+ 数据上传）。ZIP 打包排除 `__pycache__`/`.DS_Store`/`*.pyc`/`*.log` 等运行时产物。
+- **app.config 合并细化到集合元素级**: `LLM.SavedProviders` / `MCP.Servers` / `Tools.Toggles` / `Plugin.EnabledPlugins` 等 dict/list 型配置按元素三方合并，双机各自新增的 provider、MCP 服务、插件条目都保留，不再整块冲突丢一边。API Key 本机权威（本地已有值永不被云端密文覆盖，本地为空时才接收云端）；旧版账户服务 token 继续本机独立。配置项层禁用删除传播：老版本客户端重写 app.config 丢掉新版本 ConfigItem 时，不会再把「缺失」当成用户删除同步到所有设备导致新配置项集体消失。
 - **运行期云端变更轮询**: 新增 5 分钟轮询（单轮 2 次目录列表请求），远端有更新且本地无未同步改动时自动合并下载，不再只能靠下次启动整包覆盖收敛。
-- **上传结果自校验** (`5013c981`): Gitee 返回的 `content.sha` 是本机待上传字节的 git blob sha，上传成功后立即比对；不一致说明远端落地内容不是我们发的那份（并发写入 / 服务端异常），打 error 留证据但不判失败，避免脏标记回滚后无限重传。
 - **冲突归档补齐下载路径** (`5013c981`): `_flush_conflict_archive()` 补到两个下载入口，本地与云端同时改过时对方版本同样归档到远端 `drifox/conflicts/`，不再只有上传侧能找回。
 - **流式跟底被非用户滚动永久锁死** (`cff5e5ed`): 旧判据把 Qt 自发的 `valueChanged`（切回标签页重算上界、分栏/宽度重排、卡片收缩钳制）记成「用户滚离底部」，而 away 标志复位依赖下一次「valueChanged 且贴底」，后台标签页里这事件可能再也不来（症状：切回标签页停在旧位置，须手动滚到底）。改为置位必须有 600ms 内真实输入证据（滚轮 / 拖滑块 / 点页槽 / 键盘翻页），贴底一律复位。卡内（WebEngine）同源问题同批修复：`document.body` 与 `#content-placeholder` / `#tool-content` 的 scroll 监听只在 900ms 内有过 wheel/touch/key 才置位，Chromium 几何变化引起的 scroll 不再误锁跟随。
 
 ### 🔧 测试基建 (Testing Infrastructure)（重新发布 #8 追加）
 
-- **多设备云同步仿真** (`tools/sync_sim.py`、`tools/fake_gitee.py`、`5013c981`): 本地假 Gitee contents API（GET 单文件/目录、PUT 带 sha 冲突返 409、POST 已存在返 400，数据落 JSON 跨进程共享，请求全量记录），client 侧走真实 httpx 与真实文件系统，覆盖单测 mock 不到的 base64 往返、409 冲突处理与「内容未变时零写请求」断言。
 - **同步与滚动的回归测试** (`cff5e5ed`): 新增 `tests/core/test_config_sync_merge.py`（内容指纹、目录三方合并、冲突归档）与 `tests/widgets/test_scroll_away_user_input.py`（只有真实输入能置 away）；`test_config_sync.py`、`test_main_widget_scroll_anchor.py`、`test_stream_finish_bottom_follow.py`、`test_message_card_streaming_dock.py` 同步对齐新判据。
 
 ## [v0.6.11] - 2026-10-26 (重新发布 #7)
@@ -1512,7 +1572,7 @@
 - **命令系统按来源精准重载（`source` 全链路贯通）** (`app/plugins/contracts/commands.py` · `app/plugins/registries/command_registry.py` · `app/plugins/managers/builtin_commands.py` · `app/main_widget.py`): ①`CommandDefinition` 新增 `source` 字段与按来源精准卸载 API；②注册点透传 source 并补缓存序列化 roundtrip——`_load_commands_from_plugins` 的 cmd dict 无 source 键、`_register_builtin_agents_as_commands` 写死 `''`，导致缓存回灌条目 source 恒空、按源清理对它们完全失效；③`_reload_new_plugin` 从 `reload_all_commands`（全表重建 + 全窗口快捷键重建 ~2500ms）改走 `reload_plugin_commands` 精准重载，新装插件这条高频路径不再卡两秒半；④顺带修 `main_widget` 调 `CommandManager.get_instance().reload_all_commands()` 的既有 `AttributeError`（该方法根本不存在，一直被 `except Exception` 静默吞掉）。回归测试改走生产链路，不再自造 serialized list 绕开序列化。
 - **页签徽标槽位 `BADGE` + 团队紧凑头像状态环** (`app/plugins/contracts/ui_slots.py` · `app/widgets/workbench_panel.py` · `app/widgets/custom_title_bar.py` · `app/widgets/tab_panel.py`): ①新区域类型 `badge`（`region_id="badge:<target>"`，约定 `"workbench:tab"` 挂工作台页签），payload 三形态：`str` 文本徽标（空串移除）/ `QWidget` 直接挂载 / `Callable` 无参工厂延迟构造；`metadata["tab_id"]` 指定目标页签，同 tab 多条目按 priority 取最高，`tooltip` 悬停提示；②紧凑态团队成员头像外圈加运行状态环，配色支持 HSL 字符串解析（此前只认 hex/rgb，主题里用 hsl 定义的状态色直接静默失效）。测试 `test_tab_badge.py` / `test_tab_panel_compact_team_avatar.py`。
 - **InfoBar 系统级守卫：防死壳 + 强制主线程投递** (`app/utils/info_bar_guard.py` 新增 · `app/plugins/capabilities/providers/ui_core.py` · `main.py`): 插件经能力池弹通知时若主窗口已销毁（死壳），原实现会在失效对象上建 InfoBar，表现为崩溃或通知静默丢失；守卫层接管——检测宿主存活、跨线程调用统一投递主线程再执行，UI 已销毁则只记日志不抛。测试 `test_info_bar_guard.py`。
-- **OAuth 授权流可中止 + 状态探测与拒绝分流** (`app/core/mcp_oauth/{manager,provider,callback_server}.py` · `app/gateway/auth/{base,gitee}.py` · `app/widgets/cards/settings/{gitee,mcp_setting,provider_edit}_card.py` · `plugins/system-providers/providers/{buddy_auth,copilot_auth,codebuddy,github_copilot}.py`): ①授权等待期可点「中止」（`cancel()` 贯通 manager/provider/callback server），不再必须等超时或关窗口；待授权按钮文案不再被裁切；②授权前先发探测请求判定状态，明确的拒绝态（无权限/未开通）直接分流成可执行提示，不再傻等回调到超时。测试 `test_oauth_cancel.py` / `test_mcp_oauth.py` / `test_mcp_row_oauth.py`。
+- **OAuth 授权流可中止 + 状态探测与拒绝分流** (`app/core/mcp_oauth/{manager,provider,callback_server}.py` · `app/gateway/auth/{base,旧版账户服务}.py` · `app/widgets/cards/settings/{旧版账户服务,mcp_setting,provider_edit}_card.py` · `plugins/system-providers/providers/{buddy_auth,copilot_auth,codebuddy,github_copilot}.py`): ①授权等待期可点「中止」（`cancel()` 贯通 manager/provider/callback server），不再必须等超时或关窗口；待授权按钮文案不再被裁切；②授权前先发探测请求判定状态，明确的拒绝态（无权限/未开通）直接分流成可执行提示，不再傻等回调到超时。测试 `test_oauth_cancel.py` / `test_mcp_oauth.py` / `test_mcp_row_oauth.py`。
 - **记忆工具：指纹去重、append 增量写入、fail-closed 守卫** (`plugins/assistant_hub/assistant_manager.py` · `plugins/assistant_hub/core/memory/store.py` · `plugins/assistant_hub/tools/memory_tools.py`): ①写入前算内容指纹，同内容重复写被识别（此前 daily 日志会反复追加同一条）；②`scope=project/global` 新增 append 模式：末尾追加一条、不整篇重写，多会话并发写不再互相覆盖；③`write_memory_guarded` fail-closed——stat 失败或内容读不到一律拒写返 `unreadable`，不再「读不到就当空文件写」（那会把整篇已有内容清空）；④daily 日志移除 `date` 参数：路径恒取系统当日，模型传 date 写别处本就无效，参数留着只会误导。测试 `test_memory_store.py` / `test_memory_tools.py`。
 - **删除命令边界防护：禁止删除工作目录及其祖先** (`app/tools/sandbox.py`): 解析删除命令参数时按 shell 边界切分，识别目标路径后判是否等于/包含当前工作目录，命中即拒绝——此前 `rm -rf .` 或删除父目录会把工作目录连同项目一起扔进回收站。测试覆盖边界切分与祖先判定。
 
@@ -1524,7 +1584,7 @@
 - **插件卸载/重载五处资源泄漏与顺序错位** (`app/plugins/managers/plugin_manager.py` · `app/plugins/managers/*loader*.py` · `app/widgets/card_manager.py`): ①`unload_plugin` 只注销 registry 条目、不摘 `sys.modules`，旧模块对象（含模块级单例）滞留，重装命中旧缓存；现按 `_plugin_tool_<plugin>_<stem>` / `_plugin_provider_<plugin>_<stem>` 命名一并 purge，`reload_plugin` 路径同样补上（顺序在 `_loaded.pop` 之后、重注册之前，只清旧模块）；②`unload_plugin` 只清 `UIPluginRegistry._card_widget_instances`，`CardManager._window_data` 里该 card_id 的 cards/containers/system_cards/压制关系全部残留，重装同名插件打「已注册，将被覆盖」warning 且旧容器映射干扰新卡判定；③`unregister_card` 前移至 `_remove_widget_from_container` 之前（后者已 pop containers，导致 `visible_cards` 复位分支恒不执行），并在 `CardManager.unregister_card` 内补 dock 列表自清；④`_pending_card_restore` 残留条目：卸载前可见的浮动卡会被记入供热重载恢复，但删除路径没有消费方，重装同名插件时会错误恢复一个已删的卡片视图；⑤`ui-slots` 文档补 `unload_ui` 约定：注册表只管条目，插件自建的 QTimer/线程/长连接必须自己释放。
 - **ProviderWatcher 删 `providers/*.py` 后服务商永久残留** (`app/core/.../provider_watcher.py`): `_align_needed` 只对比「磁盘插件名集合 vs `registry.provider_sources()`」，删单个 py 不改插件名集合 → 判无差异 → 跳过全扫。三条规定：①`_scanned_once` 为 False 恒返回 True，封死「启动链 warmup_providers 直接注册 + watcher 无记忆」失配窗口；②改按 `(root_kind, plugin_name, py.name)` 三元组集做 py 文件级对比（不用 item 级：`ProviderDef.name` 与文件名无关，一个 py 可注册多个服务商）；③文件级无差异后再核对启用态。快照以磁盘真实状态为准（部分注册失败时注册表 != 磁盘），判定内只调 `provider_sources()`，严禁 `names()`/`all()`（触发 ensure_loaded → warmup → load_providers 竞态）。
 - **loader 跨根覆盖恢复丢失 + 账本分裂竞态** (`plugin_tool_loader` / `provider_loader` / `_persistent_loader`): ①`_root_of_plugin` 用 set 遍历取根，同插件多根时可能取到低 rank 根，恢复时定位错目录；改取最高 rank 根；②`_persistent_loader` 无锁时两线程可各自构造 loader 实例，后写者覆盖前写者的模块级全局引用 → 前一实例的 `_sources`/`_occupied_by_source` 账本与 registry 脱钩，跨根覆盖判定与精准卸载失真。锁只包 check-then-act 段，不含调用方拿到 loader 后的 `scan_roots`（嵌套会引入与 `_watchers_lock` 的锁序问题）。
-- **退出清理链与补扫静默链路留痕** (`app/main_widget.py` · `app/core/conversation/*loader*.py` · `app/plugins/managers/plugin_manager.py`): ①cleanup 四个 teardown（`LspManager.shutdown` / `PlatformManager.shutdown` / `stop_llm_api_service` / `ConfigSyncService.disable`）失败原先记 debug，与 `GatewayService.stop` 内部 warning 口径不一致，退出期问题难留痕；统一升 warning，并显式关闭 LSP/gateway loop、LLM API 与 Gitee 同步；②warmup 收窄到单组件补扫后，storages/serializers 失败路径原先是裸 `pass`，补扫失败会退化成 noop 引擎/默认 serializer 且无任何痕迹，改记 debug 带失败原因；③`_discovery_signature` 在 `_plugins_dir_signature` 已合并 manifest 元数据后又相加一次，manifest 元数据出现两份、多一轮全插件 manifest stat（28+ 文件），改为直接返回。
+- **退出清理链与补扫静默链路留痕** (`app/main_widget.py` · `app/core/conversation/*loader*.py` · `app/plugins/managers/plugin_manager.py`): ①cleanup 四个 teardown（`LspManager.shutdown` / `PlatformManager.shutdown` / `stop_llm_api_service` / `ConfigSyncService.disable`）失败原先记 debug，与 `GatewayService.stop` 内部 warning 口径不一致，退出期问题难留痕；统一升 warning，并显式关闭 LSP/gateway loop、LLM API 与 旧版账户服务 同步；②warmup 收窄到单组件补扫后，storages/serializers 失败路径原先是裸 `pass`，补扫失败会退化成 noop 引擎/默认 serializer 且无任何痕迹，改记 debug 带失败原因；③`_discovery_signature` 在 `_plugins_dir_signature` 已合并 manifest 元数据后又相加一次，manifest 元数据出现两份、多一轮全插件 manifest stat（28+ 文件），改为直接返回。
 
 ### ♻️ 代码重构 (Refactoring)
 
@@ -1885,7 +1945,6 @@
 ### ♻️ 代码重构 (Refactoring) · 重新发布 #2 追加
 
 - **移除 PixelPet（像素宠物）全链路** (`f50bf42e` `9ac3b28e` `f87e0d0c` `a18da0cc` `e6dbeb47`): 删除 `app/widgets/pixel_pet.py`、MainWidget 与 TabManagerWindow 的全部调用点、worktree-manager UI 集成、主题管理器与图标映射相关逻辑、`icons/pet.png` 与雪碧图生成脚本，并清理剩余测试引用
-- **GiteeAccountRow 布局与样式调整** (`68f535f5`)
 
 ### 🔧 其他 (Chores & Build) · 重新发布 #2 追加
 
@@ -2034,7 +2093,7 @@
 
 ### ✨ 新功能 (New Features)
 
-- **左下角系统菜单重做 + 帮助与反馈** (`app/widgets/cards/settings/gitee_card.py`, `app/widgets/cards/global_card_controller.py`, `plugins/system-skills/skills/issue-reporter/` 新增): 侧栏 Gitee 账号行悬浮菜单按 WorkBuddy 风格重做：圆角卡片 + 柔和投影、图标菜单行（hover 圆角高亮 + 右箭头）；移除「简洁输出」「桌宠」两个快捷开关（设置卡内仍可配），保留深色模式 / 窗口置顶；「打开全部设置」更名「设置」，新增「外观」「插件设置」直跳（打开设置卡并切到对应导航页，插件页懒构建自动触发）与「帮助与反馈」（新建会话并预填 issue 提交引导 prompt 到输入框，用户确认后发送），尾部新增「检查更新」（右侧显示当前版本号，点击走 UpdateChecker 手动检查，与托盘同款）。`GlobalCardController.open_settings` 新增 `initial_tab` 参数。新增系统技能 `issue-reporter`：collect_env.py 自动收集版本/系统/最近错误日志（密钥掩码），create_issue.py 走 GitHub API 提交（读 GITHUB_TOKEN），无 token 自动降级浏览器预填页。
+- **左下角系统菜单重做 + 帮助与反馈** (`app/widgets/cards/settings/旧账户卡`, `app/widgets/cards/global_card_controller.py`, `plugins/system-skills/skills/issue-reporter/` 新增): 侧栏 旧版账户服务 账号行悬浮菜单按 WorkBuddy 风格重做：圆角卡片 + 柔和投影、图标菜单行（hover 圆角高亮 + 右箭头）；移除「简洁输出」「桌宠」两个快捷开关（设置卡内仍可配），保留深色模式 / 窗口置顶；「打开全部设置」更名「设置」，新增「外观」「插件设置」直跳（打开设置卡并切到对应导航页，插件页懒构建自动触发）与「帮助与反馈」（新建会话并预填 issue 提交引导 prompt 到输入框，用户确认后发送），尾部新增「检查更新」（右侧显示当前版本号，点击走 UpdateChecker 手动检查，与托盘同款）。`GlobalCardController.open_settings` 新增 `initial_tab` 参数。新增系统技能 `issue-reporter`：collect_env.py 自动收集版本/系统/最近错误日志（密钥掩码），create_issue.py 走 GitHub API 提交（读 GITHUB_TOKEN），无 token 自动降级浏览器预填页。
 
 - **流式卡片动画优化** (`635d248c`, `669d40e0`): 高度追踪自适应、结束态缓动阈值 16px、打字机 flush 后终渲染、S1 兑底重开 FINISH 窗口（含历史卡守卫）、贴底短路、差量收尾接线（默认关，env 开启）；另含直报防抖降低延迟、tick 自适应提速、auto-scroll IPC 降频。
 
@@ -2044,7 +2103,7 @@
 
 - **项目选择卡片性能优化** (`c2dd9dfe`): project_selector_card 引入行缓存复用机制，减少重建开销，提升面板刷新效率；新增当前项目指示标签。
 
-- **设置卡功能增强与 Gitee 账号管理** (`d5819944`): 增强设置卡功能，改进 Gitee 账号管理体验。
+- **设置卡功能增强与 旧版账户服务 账号管理** (`d5819944`): 增强设置卡功能，改进 旧版账户服务 账号管理体验。
 
 - **深色模式/窗口置顶开关简化** (`61f1d8a1`): 深色模式与窗口置顶开关隐藏标签，提升 UI 清晰度。
 
@@ -2426,7 +2485,7 @@
 
 #### 会话分享 HTML 走 EdgeOne 匿名部署实现在线渲染
 
-- **会话分享 HTML 走 EdgeOne 匿名部署实现在线渲染** (`app/gateway/utils/edgeone_deployer.py` 新增, `app/widgets/cards/floating/share_card.py`, `tests/gateway/test_edgeone_deployer.py` 新增, `tests/widgets/test_share_card_html_deploy.py` 新增): 分享卡片选择 HTML 格式时，「生成链接」按钮改为「🌐 发布网页」，走 EdgeOne Makers 匿名部署得到可在线渲染的站点链接（HTML 被浏览器正常解析，不再像 Gitee raw 那样显示源码或被内容机审拦截）。零配置：申请临时凭证 → COS 签名上传 → 创建部署 → 轮询结果，全流程在后台 QThread 执行，UI 不冻结。链接 30 分钟内有效（EdgeOne 匿名部署的产品设计），InfoBar 明确提示；部署失败时本地 HTML 仍保留在 `~/.drifox/share/sessions/`。JSON / Markdown 格式继续走原 Gitee 链路，行为不变。
+- **会话分享 HTML 走 EdgeOne 匿名部署实现在线渲染** (`app/gateway/utils/edgeone_deployer.py` 新增, `app/widgets/cards/floating/share_card.py`, `tests/gateway/test_edgeone_deployer.py` 新增, `tests/widgets/test_share_card_html_deploy.py` 新增): 分享卡片选择 HTML 格式时，「生成链接」按钮改为「🌐 发布网页」，走 EdgeOne Makers 匿名部署得到可在线渲染的站点链接（HTML 被浏览器正常解析，不再像 旧版账户服务 raw 那样显示源码或被内容机审拦截）。零配置：申请临时凭证 → COS 签名上传 → 创建部署 → 轮询结果，全流程在后台 QThread 执行，UI 不冻结。链接 30 分钟内有效（EdgeOne 匿名部署的产品设计），InfoBar 明确提示；部署失败时本地 HTML 仍保留在 `~/.drifox/share/sessions/`。JSON / Markdown 格式继续走原 旧版账户服务 链路，行为不变。
 
 #### 虚拟滚动增强
 
@@ -2648,7 +2707,7 @@
 
 ### ✨ 新功能 (New Features)
 
-- **API Key 加密三档可配置（keyring / password / none）** (`app/utils/secret_store.py`, `app/utils/config.py`, `app/widgets/cards/settings/secret_mode_card.py` 新增, `app/widgets/secret_unlock_dialog.py` 新增, `app/widgets/secret_password_setup_dialog.py` 新增, `app/widgets/cards/settings/llm_settings_card.py`, `app/main_widget.py`, `app/core/config_sync.py`, `tests/config/test_secret_mode.py` 新增, `tests/utils/test_secret_store.py`, `pyproject.toml`): 服务商 API Key 不再只能依赖「本机绑定」的系统钥匙串——新增 `General.SecretMode`（`keyring` / `password` / `none`）实时切换，老用户旧布尔项 `UseSystemKeyring` 一次性迁移到 `keyring`，行为不变。设置卡位于「设置 → 服务商 → Gitee 账号绑定」下方，切换入口直接调用 `Settings.switch_secret_mode`。密码模式用 scrypt 派生 + Encrypt-then-MAC（`enc:v2:` 前缀），纯 stdlib 零第三方依赖；密文留在 app.config 里随配置云同步，换机器输入同一密码即可解出，不必逐台重填。TabManagerWindow 启动路径延迟服务初始化，加速首屏。`b09126c4`, `687b3298`, `79a50789`, `7075cc13`
+- **API Key 加密三档可配置（keyring / password / none）** (`app/utils/secret_store.py`, `app/utils/config.py`, `app/widgets/cards/settings/secret_mode_card.py` 新增, `app/widgets/secret_unlock_dialog.py` 新增, `app/widgets/secret_password_setup_dialog.py` 新增, `app/widgets/cards/settings/llm_settings_card.py`, `app/main_widget.py`, `app/core/config_sync.py`, `tests/config/test_secret_mode.py` 新增, `tests/utils/test_secret_store.py`, `pyproject.toml`): 服务商 API Key 不再只能依赖「本机绑定」的系统钥匙串——新增 `General.SecretMode`（`keyring` / `password` / `none`）实时切换，老用户旧布尔项 `UseSystemKeyring` 一次性迁移到 `keyring`，行为不变。设置卡位于「设置 → 服务商 → 旧版账户服务 账号绑定」下方，切换入口直接调用 `Settings.switch_secret_mode`。密码模式用 scrypt 派生 + Encrypt-then-MAC（`enc:v2:` 前缀），纯 stdlib 零第三方依赖；密文留在 app.config 里随配置云同步，换机器输入同一密码即可解出，不必逐台重填。TabManagerWindow 启动路径延迟服务初始化，加速首屏。`b09126c4`, `687b3298`, `79a50789`, `7075cc13`
 
 - **CodeBuddy 服务商集成 + 认证头重构** (`app/core/auth_headers.py`, `app/core/provider_capabilities.py`, `plugins/codebuddy-provider/`, `tests/plugins/test_codebuddy_provider.py` 新增, `tests/utils/test_secret_store.py`): OAuth 多账户绑定 + 积分直用 + 6h token 自动刷新 + 每日签到；重构 `auth_headers` 让各 provider 共用同一套注入路径，`provider_capabilities` 注册表统一管理每个 provider 的特性探测；SecretStore 适配各平台 keyring 后端（Windows 缺包时 fallback）。`865fce20`, `31a187ed`
 
@@ -2746,13 +2805,12 @@
 
 - **样式改进（test 模块 docstring 风格统一）** (`tests/`): 各测试模块补模块 docstring 后空行，提升 flake8/编辑器可读性。
 
-- **API Key 加密方式可配置（系统钥匙串 / 密码加密 / 不加密）** (`app/utils/secret_store.py`, `app/utils/config.py`, `app/widgets/cards/settings/secret_mode_card.py` 新增, `app/widgets/secret_unlock_dialog.py` 新增, `app/widgets/cards/settings/llm_settings_card.py`, `app/main_widget.py`, `app/core/config_sync.py`, `tests/config/test_secret_mode.py` 新增, `tests/utils/test_secret_store.py`): 服务商 API Key 不再只能用「本机绑定」的系统钥匙串——新增 `General.SecretMode`（`keyring` / `password` / `none`，旧布尔项 `UseSystemKeyring` 一次性迁移，老用户行为不变），设置卡位于「设置 → 服务商 → Gitee 账号绑定」下方。密码模式用 scrypt KDF + AES-GCM 加密，密文以 `enc:v1:` 前缀留在 app.config 里随配置云同步，换机器输入同一密码即可解出，不必逐台重填；密码可记在本机钥匙串（无钥匙串时退化成每次启动输入）。本机拿不到密码时密钥处于 locked：内存置空（杜绝把密文当 key 发出去）、落盘用密文备份原样回写（不把云端密文覆盖成空），主窗口显示后弹窗解锁，取消不阻塞使用。配套两处关键防护：`_migrate_saved_providers` 在 locked 时跳过 `config_id = hash(API_URL, API_KEY)` 重算（否则 AES-GCM 随机 nonce 会让 config_id 每次启动漂移、打乱已选模型映射），解锁后补跑；模式切换/改密码时若存在未解密密文必须给出正确旧密码，否则拒绝而不是硬切。云同步下载后复用同一回填入口。
+- **API Key 加密方式可配置（系统钥匙串 / 密码加密 / 不加密）** (`app/utils/secret_store.py`, `app/utils/config.py`, `app/widgets/cards/settings/secret_mode_card.py` 新增, `app/widgets/secret_unlock_dialog.py` 新增, `app/widgets/cards/settings/llm_settings_card.py`, `app/main_widget.py`, `app/core/config_sync.py`, `tests/config/test_secret_mode.py` 新增, `tests/utils/test_secret_store.py`): 服务商 API Key 不再只能用「本机绑定」的系统钥匙串——新增 `General.SecretMode`（`keyring` / `password` / `none`，旧布尔项 `UseSystemKeyring` 一次性迁移，老用户行为不变），设置卡位于「设置 → 服务商 → 旧版账户服务 账号绑定」下方。密码模式用 scrypt KDF + AES-GCM 加密，密文以 `enc:v1:` 前缀留在 app.config 里随配置云同步，换机器输入同一密码即可解出，不必逐台重填；密码可记在本机钥匙串（无钥匙串时退化成每次启动输入）。本机拿不到密码时密钥处于 locked：内存置空（杜绝把密文当 key 发出去）、落盘用密文备份原样回写（不把云端密文覆盖成空），主窗口显示后弹窗解锁，取消不阻塞使用。配套两处关键防护：`_migrate_saved_providers` 在 locked 时跳过 `config_id = hash(API_URL, API_KEY)` 重算（否则 AES-GCM 随机 nonce 会让 config_id 每次启动漂移、打乱已选模型映射），解锁后补跑；模式切换/改密码时若存在未解密密文必须给出正确旧密码，否则拒绝而不是硬切。云同步下载后复用同一回填入口。
 
 ### 🐛 问题修复 (Bug Fixes)
 
 - **密钥存储 Windows 直连系统凭证库（修复 401 回归）** (`app/utils/secret_store.py`): keyring 的 WinVaultKeyring 依赖 pywintypes 动态加载链，部分环境/启动时序下 priority 探测偶发失败，后端被跳过后已入库密钥读不回（文件里 API_KEY 已剥空 → 请求 401 Missing API key）。改为 Windows 下 ctypes 直连 advapi32（CredReadW/CredWriteW/CredDeleteW），零第三方依赖、加载稳定，target 命名与 keyring 完全一致（`username@service`），已存条目直接兼容；卡片侧同步去掉「无可用钥匙串」告警行。
 
-- **Gitee token / GitHub token 退出 keyring 范围 + 一次性回迁** (`app/utils/secret_store.py`, `app/utils/config.py`, `app/core/config_sync.py`): 扁平 ConfigItem（Gitee OAuth token / GitHub token）的 value 是不可变 str，`toDict(serialize=False)` 只有最内层 dict/value 是原引用，`unwrap_secrets` 在外壳上的回填写不回 `item.value`——升级后首次重启内存 token 为空 → `_ensure_valid_token` 报「access_token 为空」→ 自动清绑。修复：按用户决策 **Gitee token / GitHub token 彻底退出 keyring 范围**（其云同步面本就由 config_sync 上传剔除/下载合并覆盖），keyring 仅存服务商 API_KEY；新增 `_recover_flat_secrets_from_keyring` 一次性把凭证库残留的 `gitee/user_token`、`gitee/user_refresh_token`、`github/patch_token` 回迁 app.config 并删除条目；顺带修 `strip_secrets` 写凭证库失败时仍清空落盘的双丢缺陷（改为 fail-open 保留明文）。测试隔离：回迁用例 monkeypatch SecretStore，不触碰真实凭证库。
 
 - **输入框主题样式持久化（不依赖裸 `setStyleSheet`）** (`app/widgets/bottom_input_area.py`, `tests/widgets/test_input_theme_style_persistence.py`): `SendableTextEdit` 继承 qfluentwidgets 的 `TextEdit`，构造时被注册进 qfw `styleSheetManager`（LINE_EDIT 源）；DriFox 历史上用裸 `setStyleSheet` 覆盖为「透明融入卡片」样式，但任何一次 qfw `setTheme` 都会 `updateStyleSheet` 遍历重设所有注册 widget 的 Fluent QSS，把自定义样式顶掉——一旦 DriFox 刷新链因幂等跳过或异常中断没盖回，输入框就停留在 Fluent 白底描边样式（楷体 placeholder + 青色下划线，正是「主题更新后输入框变样」的观感）。修复：`_apply_input_style` / `_apply_agent_combo_style`（新增）改走 qfw 官方 `setCustomStyleSheet` 通道，自定义 QSS 并入 styleSheetManager 组合源，主题切换重设时自动携带不再被顶掉；并补 `:hover` / `:focus` / `:disabled` 三态显式透明覆盖（qfw 亮色 qss 的 focus 规则特异性更高，基础规则压不住白底与青色 border-bottom）。3 条回归测试锁死主题 LIGHT/DARK 往返样式存活、`refresh_style` 后仍存活、focus/hover 态不渗入。（同步 pyside6 `74a0d290`）
 
@@ -2854,7 +2912,7 @@
 - **left 卡片嵌入侧边栏右侧** (`app/widgets/tab_manager_window.py`, `tests/widgets/test_left_card_sidebar_embed.py` 新增, `tests/widgets/test_dock_repro2.py`): `container="left"` 的全局浮动卡（历史会话 / 快捷指令等）宿主从对话区 `dockSplitter` 左停靠区迁到 `#tabFrame` 内部新建的 `sidebarSplitter`，嵌在侧边栏圆角框内、TabPanel 右侧，视觉上从侧边栏长出，与对话区彻底解耦。交互语义：卡片打开时 TabPanel 自动收起让位（46px 图标条）、卡片区展开（默认 300px，按插件 per-card 记忆）、`#tabFrame` 整体加宽、对话区让位；卡片关闭时卡片区收 0、TabPanel 恢复打开前宽度、frame 缩回。拖主 splitter（tabFrame ↔ chatFrame）增量只加卡片宽度、TabPanel 保持不动；拖内部分隔条（TabPanel ↔ 卡片区）两者互借宽度、frame 总宽不变，可把 tab 列表重新拉开。实现：`_DockSideWrapper` 新增 `expandedChanged` 信号与伙伴窗格联动（`set_partner_pane`），`_sync` 重入改为置脏重跑（修卡片关闭后 wrapper 停留展开态）；宿主编排 `_on_left_card_area_toggled` / `_sync_tab_frame_cap` / 拖拽落定（`_on_splitter_manually_moved` + `_on_splitter_idle`）显式锁死内部分配 `[tab宽, 卡片宽]`，避免 QSplitter 按比例重排把 TabPanel 摊窄（实测 46→19）；`_apply_restored_panel_width` 启动补射在卡片展开期跳过。新增 10 条回归测试（结构 / 开关 / 主把手拖拽 / 内把手互借 / frame 上限）。**后续修复（同日）**：① 卡片打开期拖内部分隔条导致整个侧边栏宽度坍缩（实测 frame 被压到 60px、卡片区只剩 19px）——根因是 TabPanel.resizeEvent 的宽度自治在共享 splitter 场景下仍会 emit `sidebarToggled`，宿主随即把 frame 压到面板收起宽；新增 `TabPanel._left_card_present` 占位期抑制开关（卡片显隐时由宿主编排置位/复位），占位期面板只同步紧凑 UI、不发信号不自治。② 分隔条上下留空（未贯穿到 frame 上下内缘）——样式里的 `margin: 10px 2px` 改为 `margin: 0`。③ 主把手拖拽门控失效——`_on_splitter_manually_moved` 硬编码 `index != 0` 早退，而实测 `splitterMoved` 上报的是**右邻**窗格索引（左把手 = 1），导致拖拽会话从未开启；改为按把手位置判定（左邻须是 `_tab_frame`）。回归测试增至 15 条（新增坍缩防回归 / 主把手拖拽会话 / 分隔条贯穿样式）。
 - **更新下载代理配置（直连 / 跟随系统 / 加速前缀 / 手动代理）** (`app/utils/update_proxy.py` 新增, `app/widgets/cards/settings/update_proxy_card.py` 新增, `app/utils/config.py`, `app/utils/utils.py`, `app/update_checker.py`, `app/widgets/cards/settings/llm_settings_card.py`, `tests/utils/test_update_proxy.py` 新增): 设置 → 更新页新增「更新下载代理」卡，四选一模式即改即生效。**加速前缀只作用于安装包下载**——实测 8 个主流 GitHub 加速站无一真代理 `api.github.com`（返回 200 的是自家首页 HTML），检查更新始终直连；下载域实测可用（`ghfast.top` 144KB/s vs 直连 38KB/s）。四种模式各自显式指定库参数：`direct`/`prefix` 走 `trust_env=False`（httpx 的 `proxy=None` 不生效，仍会读环境变量代理）、`system` 交给库默认、`http` 转发到指定地址。前缀为自由输入框（默认 `https://ghfast.top/`），带连通性测试按钮——探 release 小资产（287B SHA256SUMS，毫秒级）并**校验响应内容形态**，拦下「加速站返回自家首页 HTML 却给 200」的假阳性；测试在后台线程发起，25s 超时（实测网络受限时 ConnectTimeout 要 21s 才落地）。校验层拒绝 `socks5://` 并说明原因（socksio / PySocks 均未安装）。不做自动故障回退：前缀失败明确报错，静默直连会让用户误以为代理生效。与 plugin-marketplace 的 `proxy.json` 各管各的，互不依赖。25 条单元测试覆盖四模式改写/参数/校验/探测文案/内容判据。
 
-- **系统级密钥存储（keyring）** (`app/utils/secret_store.py` 新增, `app/utils/config.py`, `app/core/config_sync.py`, `build.py`, `Drifox.spec`): 服务商 API Key / Gitee OAuth token / GitHub token 迁入操作系统凭证库（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service），app.config 落盘与云端同步不再含明文密钥（此前 API_KEY 与 GitHub token 会原样上传 Gitee 私库）。`Settings.save()` 深拷贝后剥钥（toDict 内层与内存共享引用，必须隔离）、`load()` 后回填内存（须早于 config_id hash 迁移）；config_sync 两处「磁盘读回」路径（全量重载 / Gitee token 恢复）同步回填，防跨设备同步后本机密钥丢失。降级 fail-open：keyring 未装 / 无后端 / 异常 / 开关关闭（`General/UseSystemKeyring`）→ 完全旁路，明文照旧。密钥不跨设备同步，新设备拉到配置后需重输；PyInstaller 下 keyring 后端发现走 entry points 收不齐，build.py / spec 按平台显式声明后端模块（jaraco/keyring #439/#468）。已知边界：OS 凭证库不防本机同用户进程读取；更换服务商 URL/Key 后旧凭据条目会残留在系统凭据管理器（条目名 `DriFox:provider/xxx`），可手动删除。10 条单元测试 + WinVaultKeyring 真机全链冒烟（迁移/剥钥/回填）。
+- **系统级密钥存储（keyring）** (`app/utils/secret_store.py` 新增, `app/utils/config.py`, `app/core/config_sync.py`, `build.py`, `Drifox.spec`): 服务商 API Key / 旧版账户服务 OAuth token / GitHub token 迁入操作系统凭证库（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service），app.config 落盘与云端同步不再含明文密钥（此前 API_KEY 与 GitHub token 会原样上传 旧版账户服务 私库）。`Settings.save()` 深拷贝后剥钥（toDict 内层与内存共享引用，必须隔离）、`load()` 后回填内存（须早于 config_id hash 迁移）；config_sync 两处「磁盘读回」路径（全量重载 / 旧版账户服务 token 恢复）同步回填，防跨设备同步后本机密钥丢失。降级 fail-open：keyring 未装 / 无后端 / 异常 / 开关关闭（`General/UseSystemKeyring`）→ 完全旁路，明文照旧。密钥不跨设备同步，新设备拉到配置后需重输；PyInstaller 下 keyring 后端发现走 entry points 收不齐，build.py / spec 按平台显式声明后端模块（jaraco/keyring #439/#468）。已知边界：OS 凭证库不防本机同用户进程读取；更换服务商 URL/Key 后旧凭据条目会残留在系统凭据管理器（条目名 `DriFox:provider/xxx`），可手动删除。10 条单元测试 + WinVaultKeyring 真机全链冒烟（迁移/剥钥/回填）。
 
 - **编辑工具运行框的增删行数流式显示** (`app/core/tool_arg_lines.py`, `app/core/workers/chat_worker.py`, `app/widgets/message_card.py`, `plugins/system-tools/tools/_tool_desc.py`): write/edit/multi_edit 在参数流式接收期间显示 `+N/-M` 胶囊（复用完成框 diff 统计的 `.tool-diff-stats` 结构，运行中与完成态形态一致），取代对编辑场景没有信息量的 `(N字符)`。行数从 worker 手里的**半截 JSON 缓冲**估算：按字段取 `"field": "…"` 片段（未闭合截到缓冲末尾），转义感知计数（连续反斜杠奇数才是 `\n`），行数 = 换行转义数 + 1 对齐 diff 语义；同一 tool_call 内只增不减防正则失配抖动，完成后由真实 diff 统计接管。顺带修两处预览缺陷：progress 阶段路径字段扩展 `path/file_path/file/target`，且 path 未到达时显示「编辑文件中」而非空窗「准备中...」；`description` 与文件路径拼接时超 30 字符截断，保证路径不被单行省略裁掉。
 
@@ -2870,7 +2928,6 @@
 
 - **插话可打断 API 自动重试** (`app/core/workers/chat_worker.py`, `tests/core/test_retry_interject_abort.py`): 此前 `_make_api_call` 内部 15 次退避重试（5/10/15…s，累计最长 600s）期间 worker 阻塞在该函数内，而 `_hook_message_queue` 只在每轮 API 调用前由 `_inject_pending_hook_messages` 消费 → 报错重试期间发出的插话要等重试全部跑完才生效，表现为「发了消息 AI 长时间无响应」，实际只有点停止才能打断（停止还会把插话回收回填输入框）。修复：新增 `_has_pending_interject`（只探测不消费，取出后按原顺序放回）与 `_abort_retry_for_interject`（恢复协议错误重试的 partial 备份 + emit `retry_resolved` 收掉重试动画），在每轮 attempt 开头（限 `attempt > 0`，首轮遗留交给循环顶部正常消费）与退避等待循环（沿用 0.5s 粒度）探测插话，命中即放弃剩余重试并返回 `(None, None)`；主循环随后走 `not tool_calls_found` 完成路径把已接收内容落库，再由 `_drain_pending_hooks_before_exit` 注入插话并续跑一轮——保留上下文，不丢已生成内容，也不需要用户点停止。仅认 `_interject` 标记条目，TeamMail / SubAgentFinished 等不触发打断；worker 未持有 tool_executor（单测最小实例）时探测安全返回 False。3 条单元测试锁死：插话打断（只打 1 次 API、队列不被消费、发射 retry_resolved）、空队列照常重试、非插话条目不打断。
 
-- **keyring 化导致 Gitee 绑定失效（token 丢失）** (`app/utils/secret_store.py`, `app/utils/config.py`, `app/core/config_sync.py`): 扁平 ConfigItem（Gitee OAuth token / GitHub token）的 value 是不可变 str，`toDict(serialize=False)` 只有最内层 dict/value 是原引用，`unwrap_secrets` 在外壳上的回填写不回 `item.value`——升级后首次重启内存 token 为空 → `_ensure_valid_token` 报「access_token 为空」→ 自动清绑（SavedProviders 的 dict 值可穿透修改不受影响）。修复：按用户决策 **Gitee token / GitHub token 彻底退出 keyring 范围**（其云同步面本就由 config_sync 上传剔除/下载合并覆盖），keyring 仅存服务商 API_KEY；新增 `_recover_flat_secrets_from_keyring` 一次性把凭证库残留的 gitee/user_token、gitee/user_refresh_token、github/patch_token 回迁 app.config 并删除条目；顺带修 `strip_secrets` 写凭证库失败时仍清空落盘的双丢缺陷（改为 fail-open 保留明文）。测试隔离：回迁用例 monkeypatch SecretStore，不触碰真实凭证库。
 
 - **输入框在主题切换后停留在错误样式（楷体 placeholder + 青色下划线）** (`app/widgets/bottom_input_area.py`, `tests/widgets/test_input_theme_style_persistence.py`): `SendableTextEdit` 继承 qfluentwidgets 的 `TextEdit`，构造时被注册进 qfw `styleSheetManager`（LINE_EDIT 源）；DriFox 历史上用裸 `setStyleSheet` 覆盖为「透明融入卡片」样式，但任何一次 qfw `setTheme` 都会 `updateStyleSheet` 遍历重设所有注册 widget 的 Fluent QSS，把自定义样式顶掉——一旦 DriFox 刷新链因幂等跳过或异常中断没盖回，输入框就停留在 Fluent 白底描边样式（楷体 placeholder + 青色下划线，正是「主题更新后输入框变样」的观感）。修复：`_apply_input_style` / `_apply_agent_combo_style`（新增）改走 qfw 官方 `setCustomStyleSheet` 通道，自定义 QSS 并入 styleSheetManager 组合源，主题切换重设时自动携带不再被顶掉；并补 `:hover` / `:focus` / `:disabled` 三态显式透明覆盖（qfw 亮色 qss 的 focus 规则特异性更高，基础规则压不住白底与青色 border-bottom）。3 条回归测试锁死主题 LIGHT/DARK 往返样式存活、`refresh_style` 后仍存活、focus/hover 态不渗入。（同步 pyside6 74a0d290）
 
@@ -3584,7 +3641,7 @@
 - **gateway adapter 泄漏修复** (`app/gateway/manager.py`): 重建前停止旧实例防止 adapter 泄漏。
 - **gateway _ensure_adapter 配置补齐** (`app/gateway/manager.py`): 配置补齐后重建旧实例，扫码后开开关即可连。
 - **message-card 流式正文上滚位置保持** (`app/widgets/message_card.py`): wheel 同步置位替代 scroll 事件推断，修复流式上滚被拉偏。
-- **window macOS 置顶与最小化** (`app/widgets/tab_manager_window.py` + `app/widgets/cards/settings/gitee_card.py`): macOS 改软置顶修复最小化无响应；修复 AA_DontUseNativeMenuBar 崩溃。
+- **window macOS 置顶与最小化** (`app/widgets/tab_manager_window.py` + `app/widgets/cards/settings/旧账户卡`): macOS 改软置顶修复最小化无响应；修复 AA_DontUseNativeMenuBar 崩溃。
 - **README 软件界面图** (`README.md` + `images/`): 补缺失的软件界面图。
 - **工具区折叠行为对齐 WebEngine 版本** (`app/main_widget.py` + `app/widgets/message_card.py` + `app/core/hook_manager.py`): 工具区折叠行为与 WebEngine 版本对齐，确保 spinner 正常渲染。
 - **思考块内联字体样式更新** (`app/widgets/markdown_block_viewer.py`): 修正思考块内联字体渲染样式。
@@ -3698,7 +3755,7 @@
 
 #### ♻️ 代码重构 (Refactoring)
 
-- **window_registry 收敛窗口实例管理** (`app/core/window_registry.py` + `app/main_widget.py` + `app/widgets/tab_manager_window.py` + `app/widgets/pixel_pet.py` + `app/widgets/cards/global_card_controller.py` + `app/widgets/cards/settings/gitee_card.py` + `app/core/builtin_commands.py` + `app/core/team_manager.py`): 新增 `window_registry` 模块统一管理窗口实例，主窗口/团队管理/内置命令/像素宠物迁移至注册表；新增/更新 `test_main_widget_smoke` / `test_team_add_member` / `test_input_button_hot_reload` 测试。
+- **window_registry 收敛窗口实例管理** (`app/core/window_registry.py` + `app/main_widget.py` + `app/widgets/tab_manager_window.py` + `app/widgets/pixel_pet.py` + `app/widgets/cards/global_card_controller.py` + `app/widgets/cards/settings/旧账户卡` + `app/core/builtin_commands.py` + `app/core/team_manager.py`): 新增 `window_registry` 模块统一管理窗口实例，主窗口/团队管理/内置命令/像素宠物迁移至注册表；新增/更新 `test_main_widget_smoke` / `test_team_add_member` / `test_input_button_hot_reload` 测试。
 - **scene/decoration layer 代码结构优化** (`app/widgets/scene_layer.py` + `app/widgets/decoration_layer.py` + `app/widgets/tab_manager_window.py` + `tests/widgets/test_decoration_layer.py`): 提升可读性与可维护性；scene/decoration layer 内部结构清理；新增 decoration_layer 测试覆盖。
 
 ### 🔄 Hotfix 重新发布 (Re-release · 2026-08-25 · Round 2)
@@ -3719,14 +3776,14 @@
 - **tooltip 父对象弱引用 + 定位改用父控件位置** (`app/widgets/simple_hover_tooltip.py`): `_HoverTooltipFilter` 父对象改弱引用，断开 filter↔父 引用环（避免 per-tab 泄漏）；定位改父控件位置，跨 DPI/主题对齐更稳；cleanup 兜底置 None。
 - **禁用后台模型拉取避免窗口销毁崩溃** (`main.py`): 禁用后台 models.dev 拉取，避免后台线程在窗口销毁后回调到已删除 C++ 对象触发原生崩溃（`STATUS_STACK_BUFFER_OVERRUN`）。
 - **资源管理与多 backend 清理** (`app/main_widget.py` + `app/widgets/cards/settings/history_card.py` + `app/widgets/message_card.py` + `app/widgets/simple_hover_tooltip.py`): 改进各组件资源管理与清理流程（懒加载 + 安全关闭），避免悬挂引用与延迟初始化空指针。
-- **window_registry 弱引用重构** (`app/core/builtin_commands.py` + `app/core/window_registry.py` + `app/main_widget.py` + `app/widgets/cards/card_manager.py` + `app/widgets/cards/global_card_controller.py` + `app/widgets/cards/settings/gitee_card.py` + `app/widgets/tab_manager_window.py`): `window_registry` 改弱引用管理窗口实例，防止多 tab 切换/关闭时内存泄漏。
+- **window_registry 弱引用重构** (`app/core/builtin_commands.py` + `app/core/window_registry.py` + `app/main_widget.py` + `app/widgets/cards/card_manager.py` + `app/widgets/cards/global_card_controller.py` + `app/widgets/cards/settings/旧账户卡` + `app/widgets/tab_manager_window.py`): `window_registry` 改弱引用管理窗口实例，防止多 tab 切换/关闭时内存泄漏。
 - **token ratio 估算统一为 1.0** (`app/core/token_estimator.py` + `plugins/system/providers/{baidu,dashscope,deepseek,gemini,minimax,siliconflow,volcengine}.py`): 基于 cl100k_base 验证将各 provider 的 token 比例统一为 1.0，避免本地估算与官方 API 偏差。
 - **默认字号 key 与 superlarge 配置对齐** (`app/utils/design_tokens.py`): 默认字号 key 更新以匹配新 superlarge 配置。
 
 #### ♻️ 代码重构 (Refactoring)
 
 - **`vDockSplitter` → `chatVsplitter` 重命名** (`app/widgets/tab_manager_window.py`): 命名更清晰，与聊天垂直分割条语义一致；同步更新所有引用点。
-- **`window_registry` 收敛窗口实例管理** (`app/core/window_registry.py` + `app/core/builtin_commands.py` + `app/core/team_manager.py` + `app/main_widget.py` + `app/widgets/cards/global_card_controller.py` + `app/widgets/cards/settings/gitee_card.py` + `app/widgets/pixel_pet.py` + `app/widgets/tab_manager_window.py`): 提取 `window_registry` 模块统一管理窗口实例；补 `test_main_widget_smoke` / `test_team_add_member` / `test_input_button_hot_reload` 测试。
+- **`window_registry` 收敛窗口实例管理** (`app/core/window_registry.py` + `app/core/builtin_commands.py` + `app/core/team_manager.py` + `app/main_widget.py` + `app/widgets/cards/global_card_controller.py` + `app/widgets/cards/settings/旧账户卡` + `app/widgets/pixel_pet.py` + `app/widgets/tab_manager_window.py`): 提取 `window_registry` 模块统一管理窗口实例；补 `test_main_widget_smoke` / `test_team_add_member` / `test_input_button_hot_reload` 测试。
 
 #### 📚 文档 (Documentation)
 
@@ -4433,7 +4490,7 @@
 
 ### ✨ 新功能 (New Features)
 
-- **窗口模型选择跟随云端 SelectedModel** (`app/core/config_sync.py` + `app/main_widget.py`): gitee 同步后窗口模型选择跟随云端 SelectedModel
+- **窗口模型选择跟随云端 SelectedModel** (`app/core/config_sync.py` + `app/main_widget.py`): 旧版账户服务 同步后窗口模型选择跟随云端 SelectedModel
 - **DeepSeek 思考模式兼容** (`app/core/message_content.py` + `app/core/workers/chat_worker.py` + `app/core/workers/subagent_worker.py`): 实现 reasoning_content 必填要求，thinking 模式下兼容 DeepSeek
 - **团队协作工具与图标** (`app/utils/icon_name_map.py` + `app/widgets/render_helpers.py` + `icons/`): 新增团队消息/成员列表工具及「团队」「邮件-发送」SVG 图标（明暗双主题）
 - **消息卡片渲染与团队模板创建增强** (`app/widgets/message_card.py` + `app/main_widget.py`): skeleton HTML 缓存版本化、innerHTML 替换容错、团队模板子代理创建公共规范抽取
@@ -4445,7 +4502,6 @@
 - **SSE 流内 503 请求队列已满自动重试** (`app/core/workers/chat_worker.py`): 503 请求队列已满错误加入自动重试
 - **云端主题同步后全量刷新** (`app/core/config_sync.py` + `app/utils/theme_manager.py`): 主题变化时完整刷新所有窗口
 - **仅未手动选模型的窗口同步跟随云端** (`app/main_widget.py`): 手动选过模型的窗口不再被云端覆盖
-- **gitee 同步后自定义主题静默回退时序修复** (`app/core/config_sync.py`): 自定义主题不被同步时序静默回退默认
 - **diff-viewer 默认统一直列视图** (`app/utils/diff_viewer.py`): 默认进入 unified 视图而非并排 split
 - **provider 图标系统字号适配** (`app/widgets/cards/settings/provider_setting_card.py`): 适配系统字号 + 字母回退跳过非字母字符
 - **插件 watcher 重启** (`app/core/backend.py`): 所有窗口关闭后重新打开时重启插件 watcher
@@ -4543,7 +4599,6 @@
 - **message-card 右键复制选中文本**: 修复右键点击消息卡片时复制全部内容的问题，改为仅复制用户选中的文本
 - **CodeWebViewer 对话框处理增强**: 修复非遮罩对话框（无 mask）导致 WebView 被意外隐藏的问题，改进对话框显示/隐藏交互
 - **TrayManager 最小化窗口状态恢复**: 修复 Windows 上最小化窗口状态恢复异常的问题（4dfc3aaa）
-- **ConfigSyncService 云端单一来源**: 强制 Gitee tokens 以云端为单一来源，避免 refresh_token 漂移导致 401/refresh_token 失效问题（05e7f72e）
 
 ### 🔧 其他 (Chores & Build)
 
@@ -4554,13 +4609,12 @@
 
 自上一版本以来的变更 | 提交数：59 · 文件变更：187 · +6768/-5624 | 贡献者：dingma, mading
 
-> 重点：**Tab 卡片系统全面重构** — 引入 `GlobalCardController` 统一管理全局卡片生命周期，新增 `TabManagerWindow` / `CardContainer` dock 模式与可调分割器比例；**内嵌卡片替代弹窗** —— file-undo、sub-agent 会话改为全局内嵌卡片；**diff-viewer 增强** —— 侧边栏折叠/窄屏自动折叠/默认视图改为 unified；**团队协作系统 (Team)** 全面升级 —— leader 强制首位、team mail 流式注入、`.teams/` 文件级结果存储、self-identity 步骤、成员状态汇总；**UI 插件行增强** —— 卡片位置右键菜单 + SVG 位置图标 + 插件选项帮助；**消息卡片性能 v2 优化** —— `reorganizeContent` 单次扫描 + 顺序哈希 diff，跳过简洁模式 think-block save/restore；**Gitee OAuth token 双入口收敛** —— 统一到 `_ensure_valid_token()`。
+> 重点：**Tab 卡片系统全面重构** — 引入 `GlobalCardController` 统一管理全局卡片生命周期，新增 `TabManagerWindow` / `CardContainer` dock 模式与可调分割器比例；**内嵌卡片替代弹窗** —— file-undo、sub-agent 会话改为全局内嵌卡片；**diff-viewer 增强** —— 侧边栏折叠/窄屏自动折叠/默认视图改为 unified；**团队协作系统 (Team)** 全面升级 —— leader 强制首位、team mail 流式注入、`.teams/` 文件级结果存储、self-identity 步骤、成员状态汇总；**UI 插件行增强** —— 卡片位置右键菜单 + SVG 位置图标 + 插件选项帮助；**消息卡片性能 v2 优化** —— `reorganizeContent` 单次扫描 + 顺序哈希 diff，跳过简洁模式 think-block save/restore；**旧版账户服务 OAuth token 双入口收敛** —— 统一到 `_ensure_valid_token()`。
 
 ### ✨ 新功能 (New Features)
 
 - **Tab/卡片系统重构** (`GlobalCardController` 上线): 全局卡片控制器统一管理 file-undo、diff-viewer、sub-agent、settings 等系统级卡片的生命周期（注册/显示/隐藏/销毁/缓存失效）；新增 `TabManagerWindow` / `CardContainer` dock 模式与可调分割器比例；`enable_tab_manager` / `panel_width` 等配置项接入；`TabPanel` 内嵌 UI 插件列表完全承担插件入口（旧 `UIPluginEdgeLauncher` 移除）；后台图片迁移到 `TabManagerWindow` 单例以优化多 Tab 性能
 - **Tab 管理器增强**: 新增 icon-only 新标签按钮（紧凑模式）；标签标题管理与 UI 更新跨组件统一；侧边栏折叠状态同步；floating card container 新增 `full` 选项用于沉浸式展示
-- **Gitee 账户行重构**: 头像+设置按钮双形态（avatar-only / avatar + 名称 + 设置）；紧凑模式可折叠边栏；标签面板整合 Gitee 仓库与绑定操作；OAuth token 刷新收敛到 `_ensure_valid_token()` 并新增 `ConfigSyncService.pause_upload()` 抑制上传竞态
 - **内嵌卡片替代弹窗**: `file-undo` 不再使用独立弹窗，改为 global card 内嵌显示并通过 diff viewer 切换；`sub-agent` 会话日志改为内嵌卡片实时刷新（替代 `SubAgentSessionDialog` 弹窗）
 - **diff-viewer 折叠与视图优化**: view-bar 新增 `sidebar-toggle` 按钮（chevron 图标）手动折叠侧边栏；窗口宽度 <900px 时自动折叠且不覆盖用户手动选择；`generate_html_report` 默认视图由 `"split"` 改为 `"unified"`
 - **团队协作 (Team) 全面升级**: 强制 leader 角色为团队模板首位；新增团队模板上下文管理并接入 session-start hook；成员会话启动增加 self-identity 步骤；成员结果强制写入 `.teams/` 目录；team mail 作为 hook 消息在流式期间注入（`_inject_team_mail_as_hook` + `_injected_team_mails` 跟踪 + 手动停止同步 + 流结束时固化）；成员状态展示包含任务摘要；`TeamManager` 新增 `get_running_tasks` 方法；`TeamManager` / `TeamTools` 增强成员状态上报与代码可读性
@@ -4582,7 +4636,6 @@
 
 - **chat-window 欢迎卡片生命周期**: `_hide_welcome_cards` 仅调用 `hide()` 而未 `removeWidget()`，导致多次显示/隐藏循环后布局中累积孤儿 widget；`_load_message_batch` 卡片提取循环改用逆序遍历避免索引漂移；显式跳过 `_is_welcome` 标记的卡片，防止被 `_cache_current_session_cards` 的 `deleteLater` 误删（欢迎卡片由 `_welcome_card_cache` 独立管理生命周期）
 - **chat-window 欢迎卡片不刷新（点击新建 / 切换项目后）**: `_welcome_card_cache` 仅按 `_window_id` 缓存，但卡片内容依赖 `_current_project` / `_current_agent`；原唯一失效路径 `sip.isdeleted(cached)` 存在竞态——`_clear_chat_area` 之后 `QTimer.singleShot(0, _show_initial_welcome)` 可能在 `deleteLater` 实际执行前先触发，导致缓存命中返回旧卡片。新增 `_invalidate_welcome_card()` 显式失效辅助，在 `_create_new_session` 入口、`_on_project_selected`、`_on_agent_changed`、`_on_archived_session_deleted/renamed` 等变更点同步 pop 缓存 + `setParent(None)` + `deleteLater()`，消除竞态。同窗口内无变化的重复调用仍走缓存命中路径，性能优化保留
-- **Gitee OAuth token 刷新双入口**: 收敛 `ConfigSyncService._sync_token` 的 token 刷新入口到 `GiteeOAuthBackend._ensure_valid_token()`，避免与 `GiteeUploader` / `gitee_card` 并发/时序竞争导致 Gitee `refresh_token` rotation 漂移（内存新、磁盘旧 → 下次冷启动必报"refresh_token 无效或已被撤销"）。新增 `ConfigSyncService.pause_upload()` 公开方法，token 刷新写盘前抑制 watcher 防止误触发云端上传
 - **MaskDialog 遮罩穿透 webview 文字**: 提升 `ConfirmDialog` / `InfoDialog` 遮罩 alpha（76 → 180 / 140），避免暗色遮罩被 Chromium GPU 合成的代码块文字"透出"
 - **message-card 紧凑模式流式滚动**: 防止 compact 模式下 tool-content 在流式输出时意外滚动到顶部
 - **OpenAIChatToolWindow 压缩缓存**: 简化 `_compaction_cache_summary` 消息逻辑
@@ -4613,13 +4666,12 @@
 
 自上一版本以来的变更 | 提交数：115 · 文件变更：275 · +17684/-9501 | 贡献者：dingma, mading, martin98-afk
 
-> 重点：**Tab 管理器全面重构** — 自定义标题栏、侧边栏折叠/展开、渐变玻璃风格、项目级图标感知、Gitee 账户快捷入口；Hook 管理器并行执行；消息卡片渲染性能优化；异常处理元组语法一致性重构；窗口拖拽性能优化与卡顿分析器。
+> 重点：**Tab 管理器全面重构** — 自定义标题栏、侧边栏折叠/展开、渐变玻璃风格、项目级图标感知、旧版账户服务 账户快捷入口；Hook 管理器并行执行；消息卡片渲染性能优化；异常处理元组语法一致性重构；窗口拖拽性能优化与卡顿分析器。
 
 ### ✨ 新功能 (New Features)
 
 - **Tab 管理器全面重构**: 全新的 Tab 模式 UI —— 自定义标题栏（拖拽/最大化/恢复）、侧边栏折叠/展开动画（QVariantAnimation）、渐变玻璃风格面板（glow 指示器、渐变激活态）；品牌头部、新标签按钮、分割线、会话计数；标签分支信号（tabBranchRequested）、项目级图标感知（DPI 感知、颜色缓存、主题变更失效）；侧边栏折叠/展开同步（IconStripWidget）
 - **Tab 管理器开关与环境集成**: LLM 设置页添加 Tab 管理器切换开关；系统托盘支持 Tab 模式（简化菜单、热键切换）；新增 `enable_tab_manager`、`panel_width` 等配置项；main.py 添加 Tab 模式启动路径；`_duplicate_window` 添加 Tab 模式分支
-- **Gitee 账户快捷入口**: 标签面板中添加 Gitee 账户快捷操作，支持仓库和绑定操作；紧凑绑定状态展示；渲染时避免同步
 - **消息卡片性能优化**: 减少安全渲染间隔，使用异步 JavaScript 执行；缓存渲染 HTML，延迟移除字符计数；ElidedLabel 悬停时展示完整文本
 - **Hook 管理器并行执行**: 实现 UI 线程安全的并行 Hook 执行机制；增强命令执行和环境变量处理，兼容第三方插件
 - **主题刷新协调器**: 实现 ThemeRefreshCoordinator 优化主题管理和缓存刷新
@@ -4628,17 +4680,12 @@
 - **卡片容器智能展开**: showEvent 检测可见卡片时自动展开
 - **Tab 管理器 resize 处理增强**: 优化 resize 事件处理和事件过滤，实现更流畅的 UI 体验
 - **ChatBackend hook_states.json 变更检测**: 新增对 hook_states.json 文件的变更检测支持，提升 Hook 状态管理的实时性和可靠性
-- **Gitee 账户行设置入口改进**: GiteeAccountRow 使用设置按钮替换更多按钮，提供更直观的设置访问入口
-- **Gitee 弹出窗口置顶切换**: GiteeMorePopup 添加窗口置顶开关功能，提升多窗口场景使用便捷性
 - **Tab 管理器窗口置顶功能**: TabManagerWindow 实现窗口置顶功能（基于配置开关），方便用户固定管理窗口
 - **拖拽卡顿分析器 (Drag Stall Profiler)**: 实现窗口拖拽期间的 UI 卡顿检测与分析功能，优化 LSP/MCP 命令可用性检查机制，提升拖拽场景下的 UI 响应性能
 
 ### 🎨 样式改进 (Style)
 
 - **文件树字体样式统一**: 更新文件树字体大小和样式，提升 UI 一致性
-- **GiteeAccountRow 布局间距优化**: 调整 Gitee 账户行布局边距，改善视觉一致性和间距一致性
-- **GiteeCard 控件尺寸调整**: 优化头像和按钮尺寸，提升 UI 一致性
-- **GiteeAccountRow 设置按钮改进**: 调整设置按钮大小和图标样式，优化交互体验
 - **Tab 管理器标签区域视觉增强**: 为标签区域添加圆角边框和统一边距，提升细节质感
 
 ### 🐛 问题修复 (Bug Fixes)
@@ -4672,7 +4719,6 @@
 ### 📚 文档 (Docs)
 
 - Tab 面板渐变玻璃设计实现计划与规范（含折叠功能）
-- Gitee 账户行实现计划与设计规范
 - UI 插件列表实现计划与设计规范
 - Tab 管理器设计规范更新与审查反馈
 
@@ -4680,15 +4726,13 @@
 
 自上一版本以来的变更 | 提交数：16 · 文件变更：24 · +1543/-608 | 贡献者：dingma, mading
 
-> 重点：实现 **Gitee OAuth Token 自动刷新机制**，access_token 过期后自动通过 refresh_token 续期，ConfigSync 全链路同步有效 token，不再因 token 过期导致 401 中断服务。
+> 重点：实现 **旧版账户服务 OAuth Token 自动刷新机制**，access_token 过期后自动通过 refresh_token 续期，ConfigSync 全链路同步有效 token，不再因 token 过期导致 401 中断服务。
 
 ### ✨ 新功能 (New Features)
 
 - **快捷键绑定同步与新窗口操作**: 重构快捷键绑定同步机制，确保命令管理器中的快捷键与系统注册保持同步；托盘菜单新增「新建窗口」「切换窗口」「新建对话」等窗口管理操作，提升多窗口场景的使用便捷性
-- **Gitee OAuth Token 自动刷新**: access_token 过期后自动通过 refresh_token 换取新 token，支持滚动续期（refresh_token 每次刷新同步更新），Token 过期前 60s 自动触发刷新，避免 24h 过期后服务中断
 - **ConfigSync Token 全链路同步**: 新增 `_sync_token()` 方法，在 _do_upload / _do_download / _initial_sync / _check_remote_file 四个入口统一同步有效 token，解决 ConfigSync 持有过期 token 导致 401 的问题
 - **远程下载 Token 保护**: Settings 重载时保存当前刷新后的 token，防止远端旧配置覆盖本地刚刷新的 token
-- **GiteeCard 启动自动同步优化**: 启动时通过 `get_bound_info()` 获取有效 token（含刷新），不再直接读取可能过期的配置值
 - **PlainTextViewer 最大高度约束**: 限制消息卡片中纯文本视图的最大高度，提升消息列表可用性
 - **子智能体工具结果展示增强**: 改进 subagent_para / subagent_dag 工具结果的展示逻辑
 - **配置同步增强**: 在加载过程中从文件到内存同步关键配置段，确保配置一致性
@@ -4700,7 +4744,6 @@
 
 ### ♻️ 代码重构 (Refactoring)
 
-- **Gitee OAuth 集成精简**: 移除废弃的 `gitee_oauth.py` 遗留代码，清理 336 行死代码，简化 OAuth 后端注册流程
 - **分享卡片默认格式改为 JSON**: 将分享卡片默认导出格式从 Markdown 改为 JSON，提升数据结构完整性与后续处理兼容性
 
 ### ⚡ 性能优化 (Performance)
@@ -4715,36 +4758,30 @@
 
 自上一版本以来的变更 | 提交数：40 · 文件变更：38 · +3551/-722 | 贡献者：dingma, mading, martin98-afk
 
-> 重点：包含 **Gitee 账号绑定与 OAuth 集成**、**云配置同步服务**、**Gitee 配置修复与同步增强**、**文件下载 QThread 重构**、**分享记录管理系统**，以及多项重大 bug 修复与 UI 优化。
+> 重点：包含 **旧版账户服务 账号绑定与 OAuth 集成**、**云配置同步服务**、**旧版账户服务 配置修复与同步增强**、**文件下载 QThread 重构**、**分享记录管理系统**，以及多项重大 bug 修复与 UI 优化。
 
 ### ✨ 新功能 (New Features)
 
-- **Gitee 账号绑定与 OAuth 集成**: 新增 Gitee 账号绑定卡片、OAuth 授权流程、仓库可见性选择对话框、自动更新仓库可见性
 - **云配置同步服务**: 实现云端配置同步引擎，支持自动启用、远程 SHA 缓存、用户自定义插件备份恢复、文件变更事件抑制
 - **分享记录管理系统**: 基于 JSON 存储的分享记录管理，支持下载功能与记录增删改查
 - **文件下载 QThread 重构**: 重构文件下载流程为 QThread+信号模式，提升 UI 响应性
-- **Gitee 上传增强**: 使用原始文件名上传、支持抑制窗口与 SHA 缓存重试
 - **后台导出线程**: 实现项目后台导出线程，防止导出时 UI 冻结；增加 ZIP 归档文件大小限制，防止重复导出
 - **上下文压缩与工具块渲染**: 实现自动上下文压缩功能，增强工具块紧凑模式渲染
 - **UI 性能优化**: 优化命令注册时机、延迟设置弹窗加载、默认主题从 fallout 改为 lumia
-- **GiteeCard 按钮样式增强**: 使用 QPushButton 替换 PrimaryPushButton，增强按钮交互样式
 - **插件发现增强**: 确保用户自定义插件具有有效 manifest，能被 PluginManager 发现
 
 ### 🐛 问题修复 (Bug Fixes)
 
-- **GiteeCard 连接与同步修复**: 修复不必要的信号发射，优化 GiteeCard 连接处理；增强远程配置检查与错误处理；简化同步逻辑，移除冗余 enable() 调用
 - **ConfigSyncService 增强**: 改进设置重载逻辑与批量变更处理，提升配置同步的健壮性；精简 message_card 相关冗余代码
 - **ToolPermissionController 同步刷新**: 监听 Settings 变更，使配置同步后自动刷新工具权限列表，无需手动重启
 - **配置变更检测修复**: 改进配置变更检测逻辑，更优雅地处理异常；确保旧监视线程正确清理，防止重复触发
 - **用户自定义备份路径修复**: 修复用户自定义备份路径触发插件监视的问题，优化提取流程
 - **下载处理优化**: 增强下载处理，防止内存泄漏并修复 URL 编码问题
 - **QT_PLUGIN_PATH 冲突修复**: 修复 macOS 上与 Drifox.app 的 QT_PLUGIN_PATH 冲突
-- **Gitee 配置修复**: 修复 Gitee 配置设置与 UUID 路径生成，优化 LLM 设置卡片提示文本
 - **文档显示修复**: 修复 CodeWebViewer 文档高度计算与滚动行为，增强图表工具提示字体族支持
 
 ### ♻️ 代码重构 (Refactoring)
 
-- **GiteeCard 同步逻辑精简**: 简化 GiteeCard 同步逻辑，移除冗余 enable() 调用
 
 ### 🔧 其他 (Chores & Build)
 
@@ -4816,7 +4853,7 @@
 ### ✨ 新功能 (New Features)
 
 - **CodeGraph 能力升级**: 同步 codegraph-py v1.3.5、v1.3.7 与 v1.4.0，支持批量探索、子串匹配、可见性过滤、大小写敏感搜索与风险排序，并增强文件摘要处理
-- **项目导入/导出系统**: ZIP 归档打包导出、异步上传到 Gitee、拖放支持 .drifox_project 文件、导入/导出对话框与背景下载功能
+- **项目导入/导出系统**: ZIP 归档打包导出、拖放支持 .drifox_project 文件、导入/导出对话框与背景下载功能
 - **项目根目录恢复处理**: 文件恢复时根目录路径处理优化
 - **历史记录限制提升至 500**: 与 SQLite 懒加载保持一致性，优化会话处理
 - **紧凑模式思维块渲染优化**: 思维块以纯文本行渲染，消除闪烁问题

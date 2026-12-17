@@ -348,6 +348,7 @@ class MyCard(QWidget):
 - **`deleteLater` 必须连接**——避免内存泄漏
 - **`wait(500)` 给 500ms 超时**——避免主线程无限等待
 - **`deleteLater` 重写**——卡片销毁时清理 worker
+- **接收者必须归属 GUI 线程**：`w.finished.connect(self._on_data_loaded)` 的 `self` 是 QWidget（GUI 线程）时 AutoConnection 才会排队；若接收者是在 worker 线程构造的 QObject / 普通 Python 对象，slot 会在 worker 线程执行。跨线程显式写 `Qt.QueuedConnection`，且不要用 `finished` 覆盖 `QThread` 内置信号（欢迎 tab 异步回填见 `templates-welcome-tab.md` §8.6）
 
 ### 3.4 加载状态 UI 同步
 

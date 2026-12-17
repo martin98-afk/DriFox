@@ -37,11 +37,22 @@ _TEST_PLUGIN = "enable-link-test"
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_state():
-    """重置 registry / PluginManager / Settings 启停状态"""
-    ToolRegistry.reset_instance()
-    pm = PluginManager.get_instance()
-    pm.reset()
+def _cleanup_state(tmp_path, monkeypatch, qapp):
+    """使用隔离的真实发现根和内核分发，不依赖其他测试的初始化副作用。"""
+    from app.plugins import builtin_reloaders, kernel
+
+    pm = PluginManager()
+    monkeypatch.setattr(PluginManager, "_instance", pm)
+    monkeypatch.setattr(ToolRegistry, "_instance", ToolRegistry())
+    pm._SYSTEM_PLUGIN_DIR = tmp_path / "system"
+    pm._CLAUDE_USER_SKILLS_DIR = tmp_path / "skills"
+    pm._CLAUDE_PLUGIN_CACHE_DIR = tmp_path / "claude-cache"
+    monkeypatch.setattr(pm, "_schedule_preload_plugin_tools", lambda: None)
+    monkeypatch.setattr(pm, "_discovery_cache_path", lambda: tmp_path / "cache.json")
+    dispatcher = kernel.ComponentReloaderRegistry()
+    monkeypatch.setattr(kernel, "_registry", dispatcher)
+    monkeypatch.setattr(builtin_reloaders, "_BUILTIN_REGISTERED", [])
+    builtin_reloaders.register_builtin_reloaders(dispatcher)
     cfg = __import__("app.utils.config", fromlist=["Settings"]).Settings.get_instance()
     saved_enabled = list(cfg.enabled_plugins.value or [])
     saved_disabled = list(cfg.disabled_plugins.value or [])
@@ -56,7 +67,7 @@ def _cleanup_state():
 
 def _make_plugin_dir(tmp_path: Path, name: str) -> Path:
     """构造带 tools/ 目录 + manifest 的插件目录"""
-    plugin_dir = tmp_path / name
+    plugin_dir = tmp_path / "plugins" / name
     tools_dir = plugin_dir / "tools"
     tools_dir.mkdir(parents=True)
     (tools_dir / "link_tool.py").write_text(
@@ -76,14 +87,13 @@ def _make_plugin_dir(tmp_path: Path, name: str) -> Path:
 
 def _make_watcher(root: Path, registry=None):
     """构造指向临时根的 watcher（不启动后台线程）"""
-    return PluginToolWatcher(registry=registry or ToolRegistry.get_instance(), roots=[root])
+    return PluginToolWatcher(registry=registry or ToolRegistry.get_instance(), roots=[root / "plugins"])
 
 
 def _register_plugin_in_pm(pm: PluginManager, plugin_dir: Path, name: str):
-    """把临时插件目录注册进 PluginManager（模拟 rescan 发现）"""
-    info = pm._scan_one_plugin_dir(plugin_dir, "user")
-    assert info is not None
-    pm._plugins[name] = info
+    pm.initialize(plugin_dir.parents[1])
+    info = pm.get_plugin(name)
+    assert info is not None and info.path == plugin_dir
     return info
 
 
@@ -179,9 +189,7 @@ class TestPersistAcrossRestart:
         """模拟重启：reset + initialize（复用同一 app_data 目录）"""
         pm.reset()
         pm.initialize(app_data)
-        # 手动注册临时插件（initialize 只扫系统/用户目录；临时插件在 tmp_path）
-        info = pm._scan_one_plugin_dir(plugin_dir, "user")
-        pm._plugins[info.name] = info
+        assert pm.get_plugin(plugin_dir.name).path == plugin_dir
         return pm
 
     def test_disabled_persists_across_restart(self, tmp_path, monkeypatch):
@@ -191,9 +199,7 @@ class TestPersistAcrossRestart:
         _register_plugin_in_pm(pm, plugin_dir, _TEST_PLUGIN)
 
         # 构造独立 app_data（模拟 .drifox 用户插件目录，避免污染真实环境）
-        app_data = tmp_path / "_app_data"
-        app_data.mkdir()
-        pm.initialize(app_data)
+        app_data = tmp_path
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
@@ -229,9 +235,7 @@ class TestPersistAcrossRestart:
         pm = PluginManager.get_instance()
         _register_plugin_in_pm(pm, plugin_dir, _TEST_PLUGIN)
 
-        app_data = tmp_path / "_app_data2"
-        app_data.mkdir()
-        pm.initialize(app_data)
+        app_data = tmp_path
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(

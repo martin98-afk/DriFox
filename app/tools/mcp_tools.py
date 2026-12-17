@@ -1814,7 +1814,22 @@ class MCPClientManager:
 
     # ── 工具调用 ──────────────────────────────────────
 
-    def call_tool_sync(self, prefixed_name: str, arguments: dict, timeout: float = 60) -> ToolResult:
+    def nested_target(self, name):
+        """只允许已启用的精确全名，固定本次审批所对应的连接和工具。"""
+        parsed = self._parse_tool_name(name)
+        if not parsed:
+            return None
+        server, local = parsed
+        with self._lock:
+            conn = self._connections.get(server)
+            if not conn or not conn.session or not (conn.enabled or server in self._ephemeral):
+                return None
+            for tool, schema in zip(conn.tools, self._schemas_of(conn)):
+                if tool.name == local and schema["function"]["name"] == name:
+                    return schema["function"], (name, conn.session, tool)
+        return None
+
+    def call_tool_sync(self, prefixed_name: str, arguments: dict, timeout: float = 60, *, expected=None) -> ToolResult:
         """同步调用 MCP 工具（供 ToolExecutor 调用）
 
         Args:
@@ -1823,7 +1838,8 @@ class MCPClientManager:
             timeout: 超时时间（秒），默认 60 秒（原 120s，见 2026-07-22 perf）
         """
         try:
-            return self._run_async(self._call_tool(prefixed_name, arguments), timeout=timeout)
+            options = {"expected": expected} if expected is not None else {}
+            return self._run_async(self._call_tool(prefixed_name, arguments, **options), timeout=timeout)
         except TimeoutError as e:
             logger.error(f"[MCP] 调用工具 '{prefixed_name}' 超时（{timeout}s）: {e}")
             return ToolResult(False, error=f"MCP 工具调用超时（{timeout}秒），请稍后重试")
@@ -1831,7 +1847,7 @@ class MCPClientManager:
             logger.error(f"[MCP] 调用工具 '{prefixed_name}' 失败: {e}")
             return ToolResult(False, error=f"MCP 工具调用失败: {e}")
 
-    async def _call_tool(self, prefixed_name: str, arguments: dict) -> ToolResult:
+    async def _call_tool(self, prefixed_name: str, arguments: dict, *, expected=None) -> ToolResult:
         parsed = self._parse_tool_name(prefixed_name)
         if not parsed:
             return ToolResult(False, error=f"无效的 MCP 工具名: {prefixed_name}")
@@ -1846,7 +1862,12 @@ class MCPClientManager:
         # call_tool_sync 已在后台循环的独立 Task 里跑本协程，此处再经队列
         # 中转一次，让真正的 session.call_tool 落到 lifespan Task 上执行。
         async def _do_call():
-            result = await conn.session.call_tool(tool_name, arguments)
+            session = conn.session
+            if expected is not None:
+                current = self.nested_target(prefixed_name)
+                if not current or session is not expected[1] or current[1][1] is not session or current[1][2] is not expected[2]:
+                    return ToolResult(False, error="审批期间 MCP 工具已变更")
+            result = await session.call_tool(tool_name, arguments)
             output, images = self._split_tool_content(result)
 
             if result.isError:

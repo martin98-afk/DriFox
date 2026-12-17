@@ -98,6 +98,8 @@ class PluginConfigField:
         action: action 专用，ToolActionSpec 声明（必填；tool+args+可选 poll）
         required: 必填标记（默认 False）。true 时设置表单显示星号，
             当前生效值为空即计入「待配置」（插件条目置顶 + 导航提示）。
+        pipeline: 可选上下文流水线声明（role/scale/of/group/style 等），
+            带此声明的字段会出现在上下文流水线的预算触发页。
     """
 
     key: str
@@ -115,6 +117,7 @@ class PluginConfigField:
     url: str = ""
     action: Optional["ToolActionSpec"] = None
     required: bool = False
+    pipeline: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +157,16 @@ class ToolActionSpec:
     image_width: int = 340
     dialog_width: int = 420
     dialog_height: int = 0
+
+
+class PluginConfigValues(dict[str, Any]):
+    """一次 plugin.config.read() 的结果。数字控件的值也可能是字符串。"""
+
+    def get_int(self, key: str, default: int) -> int:
+        try:
+            return int(self.get(key, default))
+        except TypeError, ValueError, OverflowError:
+            return default
 
 
 @dataclass(frozen=True)
@@ -299,10 +312,19 @@ def parse_config_schema(plugin_name: str, raw: Optional[dict]) -> Optional[Plugi
                 action=action_spec,
                 # 非布尔真值按 bool() 归一化：社区插件常写 "true"/1
                 required=bool(item.get("required", False)),
+                pipeline=_parse_pipeline(item.get("pipeline")),
             )
         )
     return PluginConfigSchema(plugin_name=plugin_name, title=title, fields=fields)
 
+
+def _parse_pipeline(raw: Any) -> Optional[Dict[str, Any]]:
+    """解析字段的上下文流水线声明；role 必须是 capacity/line/plain 之一。"""
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("role") not in ("capacity", "line", "plain"):
+        return None
+    return dict(raw)
 
 def _parse_tool_action(plugin_name: str, key: str, raw: Any) -> Optional[ToolActionSpec]:
     """解析 action 字段的工具编排声明（通用契约，无平台知识）。

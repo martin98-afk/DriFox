@@ -1009,38 +1009,50 @@ class FileTreeModel(QAbstractItemModel):
 
 
 class FileTreeFilterProxy(QSortFilterProxyModel):
-    """文件树搜索过滤代理 — 仅根据文件名过滤"""
+    """文件树搜索过滤代理 — 按整树文件名命中集合过滤
+
+    命中集合由卡片异步整树扫描后经 ``set_match_results`` 投递（覆盖未展开
+    目录；只保留命中项与其祖先目录链，无命中的空目录不显示）。
+    """
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
         self.setRecursiveFilteringEnabled(True)
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
         self.setFilterRole(Qt.DisplayRole)
+        self._search_text = ""
+        self._match_paths: set = set()  # 命中项（normcase 路径）
+        self._match_dirs: set = set()  # 命中项的祖先目录（normcase 路径）
+
+    @staticmethod
+    def _path_key(path: str) -> str:
+        return os.path.normcase(os.path.normpath(path))
+
+    def set_search_text(self, text: str) -> None:
+        """开始/结束筛选（空串清除）；命中集合由 set_match_results 投递"""
+        self._search_text = (text or "").strip()
+        self._match_paths = set()
+        self._match_dirs = set()
+        self.invalidateFilter()
+
+    def set_match_results(self, match_paths, match_dirs) -> None:
+        """投递命中项与祖先目录集合（路径格式内部归一）"""
+        self._match_paths = {self._path_key(p) for p in match_paths}
+        self._match_dirs = {self._path_key(p) for p in match_dirs}
+        self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         model = self.sourceModel()
         if not isinstance(model, FileTreeModel):
             return super().filterAcceptsRow(source_row, source_parent)
 
-        pattern = self.filterRegularExpression().pattern()
-        if not pattern:
+        if not self._search_text:
             return True
 
         idx = model.index(source_row, 0, source_parent)
-        name = model.data(idx, Qt.DisplayRole) or ""
-        is_dir = model.data(idx, model.COL_IS_DIR)
-
-        if pattern.lower() in name.lower():
-            return True
-
-        # 未加载的目录 — 乐观显示（可能子节点会匹配）
-        if is_dir:
-            node = model.find_node(model.data(idx, model.COL_PATH))
-            if node and node.children is None:
-                return True
-
-        # 已加载的依赖 recursiveFilteringEnabled 检查子节点
-        return False
+        path = model.data(idx, model.COL_PATH) or ""
+        key = self._path_key(path)
+        return key in self._match_paths or key in self._match_dirs
 
 
 # ══════════════════════════════════════════════════════════

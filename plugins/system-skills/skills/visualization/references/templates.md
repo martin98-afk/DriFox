@@ -8,19 +8,61 @@
 - 界面间距用 rem（1/1.5/2），组件内部用 px（8/12/16）
 - 表格数据仍用 markdown 表写在正文，不塞进 widget
 - 界面色一律 CSS 变量，禁硬编码 hex（数据编码用 9-ramp，见 html-widget.md）
+- 用下面的组件模板时，先在同一片段开头贴一份内联基座；只复制组件不贴基座，`data-df-*` 没有样式
+
+## 内联基座（贴一次，组件只写 data 属性）
+
+沙箱禁外部资源，基座随片段内联。同一片段里多组件共用一份，不要重复贴。基座只用 CSS2.1 属性选择器、`currentColor` 与 grid 基础能力，不碰未验证的新特性；要改列宽就在容器上覆写 `grid-template-columns`。
+
+```html
+<style>
+[data-df-card]{background:var(--panel);border:.5px solid var(--border);border-radius:12px;padding:1rem 1.25rem}
+[data-df-card="feature"]{border:2px solid var(--accent)}
+[data-df-grid]{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px}
+[data-df-metric]{background:var(--panel-soft);border-radius:8px;padding:1rem}
+[data-df-label]{font:400 13px sans-serif;color:var(--text-muted)}
+[data-df-value]{font:500 24px sans-serif;color:var(--text);margin-top:4px}
+[data-df-title]{font:500 15px sans-serif;color:var(--text);margin:8px 0 4px}
+[data-df-muted]{font:400 13px sans-serif;color:var(--text-secondary)}
+[data-df-badge]{display:inline-block;background:var(--accent-soft);color:var(--accent-text);font:400 12px sans-serif;padding:2px 8px;border-radius:4px}
+[data-df-chip]{display:inline-flex;align-items:center;gap:4px;font:400 12px sans-serif;padding:3px 10px;border-radius:999px;border:1px solid currentColor}
+[data-df-row]{display:flex;flex-wrap:wrap;gap:8px}
+[data-df-media]{display:block;max-width:100%;height:auto;border-radius:8px;border:3px solid var(--panel-soft);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+</style>
+```
+
+基座只管重复出现的版式件。发光、3D 倾斜、环形进度、时间线、步骤条等一次性效果留在各自模板内联，不往基座里堆。
+
+## 页形原则（一屏一页）
+
+- 超过一屏的内容切页，不做无限长条：≤4 组用页签，更多用「上一页 / 下一页 + 页码」，当前页记在 `bridge.storage`，键带数据集标识。
+- 同组各页等高，翻页时卡片高度不跳；内容不足的页留白，不拉伸凑满。
+- 圆角、边框、背景只加在内容块本身，不要再套一层带背景的外壳；外层容器透明，只负责布局。
+- 宿主自动测高并限制 48–1600px。接近上限就分页，不靠长滚动。
+
+## 媒体规则（图片与图组）
+
+- 正文图片用 Markdown 语法；widget 内用 data URL，并写出宽高，避免首帧塌陷。
+- 图片自带相框：`border:3px solid var(--panel-soft)` 加轻阴影（见 `[data-df-media]`）。间隙由 border 提供，不在外层再加 padding。
+- 空白区域不拿模糊副本、拉伸或纯色块填充；宁可留白。
+- 图组里每张图各自持有圆角，组容器不设 `overflow:hidden` 去裁角。
+
+```html
+<img data-df-media src="..." alt="一句话说明" width="320" height="200">
+```
 
 ## 指标卡（指标展示/状态总览首选项）
 
 ```html
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px">
-  <div style="background:var(--panel-soft);border-radius:8px;padding:1rem">
-    <div style="font:400 13px sans-serif;color:var(--text-muted)">CPU 占用</div>
-    <div style="font:500 24px sans-serif;color:var(--text);margin-top:4px">37%</div>
+<div data-df-grid>
+  <div data-df-metric>
+    <div data-df-label>CPU 占用</div>
+    <div data-df-value>37%</div>
   </div>
 </div>
 ```
 
-带环比时在数值右侧加 `<span style="font:400 12px sans-serif;color:var(--success)">▲ 2.1%</span>`（恶化用 `var(--danger)` + ▼）。
+要固定列宽时在容器上覆写 `style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))"`。带环比时在数值右侧加 `<span style="font:400 12px sans-serif;color:var(--success)">▲ 2.1%</span>`（恶化用 `var(--danger)` + ▼）。
 
 ### 发光变体（关键指标/告警聚焦）
 
@@ -29,8 +71,8 @@
   border:1px solid color-mix(in srgb, var(--accent) 35%, transparent);
   border-radius:12px;padding:1rem;
   box-shadow:0 0 24px color-mix(in srgb, var(--accent) 18%, transparent)">
-  <div style="font:400 13px sans-serif;color:var(--text-muted)">P95 延迟</div>
-  <div style="font:500 24px sans-serif;color:var(--accent-text);margin-top:4px">128ms</div>
+  <div data-df-label>P95 延迟</div>
+  <div data-df-value style="color:var(--accent-text)">128ms</div>
 </div>
 ```
 
@@ -58,19 +100,23 @@
 
 ## 方案对比卡（选型/方案对比首选项）
 
-特色方案加 2px 边框 + 徽章：
+特色方案用 `[data-df-card="feature"]` 加 2px 边框与徽章，普通方案用 `[data-df-card]`：
 
 ```html
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">
-  <div style="background:var(--panel);border:2px solid var(--accent);border-radius:12px;padding:1rem 1.25rem">
-    <span style="background:var(--accent-soft);color:var(--accent-text);font-size:12px;padding:2px 8px;border-radius:4px">推荐</span>
-    <p style="font:500 15px sans-serif;color:var(--text);margin:8px 0 4px">方案 A</p>
-    <p style="font:400 13px sans-serif;color:var(--text-secondary);margin:0">要点一句话</p>
+<div data-df-grid style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+  <div data-df-card="feature">
+    <span data-df-badge>推荐</span>
+    <p data-df-title>方案 A</p>
+    <p data-df-muted style="margin:0">要点一句话</p>
+  </div>
+  <div data-df-card>
+    <p data-df-title style="margin:0">方案 B</p>
+    <p data-df-muted style="margin:0">要点一句话</p>
   </div>
 </div>
 ```
 
-非特色方案去掉 2px 边框改 `0.5px solid var(--border)`，删徽章行。
+两张卡要点数量不同时，行数多的一张决定高度，另一张不拉伸；超过一屏按页形原则切页。
 
 ### 3D 倾斜变体（推荐方案立体突出）
 
@@ -94,7 +140,18 @@
 
 ## 数据记录卡（实体/配置/联系人展示）
 
-44px 头像圆（`var(--accent-soft)` 底 + `var(--accent-text)` 字）+ 15px/500 姓名 + 13px 副题，外层 `var(--panel)` 卡、0.5px `var(--border)`、圆角 12px、padding 1rem 1.25rem。
+44px 头像圆（`var(--accent-soft)` 底 + `var(--accent-text)` 字）+ 姓名 + 副题，外壳用 `[data-df-card]`：
+
+```html
+<div data-df-card style="display:flex;align-items:center;gap:12px">
+  <span style="width:44px;height:44px;border-radius:50%;background:var(--accent-soft);
+    color:var(--accent-text);font:500 15px sans-serif;display:flex;align-items:center;justify-content:center">林</span>
+  <div>
+    <div data-df-title style="margin:0">林奕</div>
+    <div data-df-muted>平台组 · 接口负责人</div>
+  </div>
+</div>
+```
 
 ## 交互解释器（参数调节/行为演示）
 
@@ -229,14 +286,14 @@ y 值范围 4~32（viewBox 高 36 上下留 4px）。8~12 个点足够表达走�
 
 ## 状态徽章组（服务/任务状态总览）
 
-透明底 + 1px 语义色边 + 语义色字，不硬编码底色：
+透明底 + 1px 语义色边 + 语义色字，不硬编码底色。`[data-df-chip]` 用 `currentColor` 取边色，只在 `color` 上写语义变量：
 
 ```html
-<div style="display:flex;flex-wrap:wrap;gap:8px">
-  <span style="font:400 12px sans-serif;padding:3px 10px;border-radius:999px;border:1px solid var(--success);color:var(--success)">● API 网关</span>
-  <span style="font:400 12px sans-serif;padding:3px 10px;border-radius:999px;border:1px solid var(--accent);color:var(--accent-text)">● 任务队列</span>
-  <span style="font:400 12px sans-serif;padding:3px 10px;border-radius:999px;border:1px solid var(--danger);color:var(--danger)">● 定时任务</span>
-  <span style="font:400 12px sans-serif;padding:3px 10px;border-radius:999px;border:1px solid var(--border-strong);color:var(--text-muted)">● 旧版服务</span>
+<div data-df-row>
+  <span data-df-chip style="color:var(--success)">● API 网关</span>
+  <span data-df-chip style="color:var(--accent-text)">● 任务队列</span>
+  <span data-df-chip style="color:var(--danger)">● 定时任务</span>
+  <span data-df-chip style="color:var(--text-muted)">● 旧版服务</span>
 </div>
 ```
 

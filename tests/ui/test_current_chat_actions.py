@@ -37,7 +37,7 @@ def test_remove_current_chat(ui_session, qtbot, action, confirm):
         QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(item).center())
 
     QTimer.singleShot(0, select_action)
-    window._share_btn.click()
+    window.title_edit._menu_btn.click()
     history.flush()
     kept = confirm == "取消"
     assert (window.session_manager.get_current_session().session_id == sid) == kept
@@ -55,7 +55,7 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
     assert reg.ensure_plugin_loaded("file-tree", plugins / "file-tree")
     tm.resize(1400, 720)
     tm.set_workbench_visible(False, animate=False)
-    button = chat._share_btn
+    button = chat.title_edit._menu_btn
     toggle = tm.titleBar._workbench_btn
     actions = []
     monkeypatch.setattr(QMenu, "exec_", lambda menu, pos: actions.extend(a.text() for a in menu.actions()))
@@ -86,10 +86,12 @@ def test_session_title_and_menu_follow_workbench_toggle(ui_session, ui_app, qtbo
             assert title_rect.bottom() < viewport.mapToGlobal(QPoint()).y()
             assert chat._session_bar.message_overlap == 0
             assert tm._chat_frame.rect().contains(tm._chat_frame.mapFromGlobal(title_rect.center()))
-        assert button.parentWidget() is chat._session_bar.title_row
+        assert button.parentWidget() is chat.title_edit
         menu_right = button.mapToGlobal(button.rect().topRight()).x()
         # 右侧留白至少 4px；窗口按钮压在同一水平带时还会再让出按钮组宽度。
-        assert chat._session_bar.title_row.width() - button.geometry().right() - 1 >= 4
+        assert chat._session_bar.title_row.width() - chat.title_edit.mapTo(
+            chat._session_bar.title_row, button.rect().topRight()
+        ).x() >= 4
         if tm.titleBar._is_mac:
             right_pad = chat._session_bar.title_row.layout().contentsMargins().right()
             assert right_pad == (0 if expanded else 42)
@@ -130,6 +132,11 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
     def drag_background(x):
         point = QPoint(x, bar.height() // 2)
         target = tm.childAt(point) or tm
+        if chat.isAncestorOf(target):
+            # 测试窗口里会话页盖到顶行（无边框布局未让出标题栏）时，该点不再是
+            # 标题栏背景；直接对宿主窗口验证顶行拖动，别把会话栏里的项目名/
+            # 标题按钮当成背景（点击它们是各自的菜单/面板语义）。
+            target = tm
         drag(target, target.mapFromGlobal(tm.mapToGlobal(point)))
         assert len(moves) == 1, (x, target)
 
@@ -146,12 +153,14 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
             drag_background(tm._workbench_frame.mapTo(tm, QPoint()).x() + 30)
 
     editor = chat.title_edit._edit
-    qtbot.mouseClick(label, Qt.LeftButton)
+    # 标题文字是下拉按钮，行尾空段仍只负责拖窗/双击最大化
+    tail = QPoint(chat.title_edit.width() - 6, chat.title_edit.height() // 2)
+    qtbot.mouseClick(chat.title_edit, Qt.LeftButton, pos=tail)
     assert editor.isHidden()
-    qtbot.mouseDClick(label, Qt.LeftButton)
+    qtbot.mouseDClick(chat.title_edit, Qt.LeftButton, pos=tail)
     qtbot.waitUntil(tm.isMaximized)
     assert editor.isHidden()
-    qtbot.mouseDClick(label, Qt.LeftButton)
+    qtbot.mouseDClick(chat.title_edit, Qt.LeftButton, pos=tail)
     qtbot.waitUntil(lambda: not tm.isMaximized())
     assert editor.isHidden()
 
@@ -161,7 +170,7 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
         qtbot.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
 
     QTimer.singleShot(0, select_rename)
-    chat._share_btn.click()
+    chat.title_edit._menu_btn.click()
     qtbot.waitUntil(editor.hasFocus)
     assert editor.selectedText() == chat.title_edit.text()
     drag(editor, editor.rect().center())
@@ -174,6 +183,35 @@ def test_drag_from_across_top_row(ui_session, ui_app, qtbot, monkeypatch):
     toggle = bar._sidebar_btn
     drag(toggle, toggle.rect().center())
     assert not moves
+
+@pytest.mark.ui
+def test_title_click_menu_delay_and_double_click_maximizes(ui_session, qtbot, monkeypatch):
+    """标题文字＝下拉按钮，但不能吃掉双击最大化。
+
+    单击菜单延后 MENU_CLICK_DELAY_MS 才弹，给双击（MouseButtonDblClick）留判定窗；
+    双击必须恢复窗口最大化且不弹菜单（2026-12-12 用户反馈「双击没法最大化」）。
+    """
+    window = ui_session
+    tm = window.window()
+    opened = []
+    monkeypatch.setattr(QMenu, "exec_", lambda menu, pos: opened.append(menu))
+    label = window.title_edit._label
+    assert label.isVisible()
+
+    assert not tm.isMaximized()
+    qtbot.mouseDClick(label, Qt.LeftButton, pos=label.rect().center())
+    qtbot.waitUntil(tm.isMaximized, timeout=3000)
+    qtbot.wait(300)  # 越过单击菜单延迟窗：双击必须把待发菜单取消掉
+    assert not opened
+
+    qtbot.mouseDClick(label, Qt.LeftButton, pos=label.rect().center())
+    qtbot.waitUntil(lambda: not tm.isMaximized(), timeout=3000)
+
+    opened.clear()
+    qtbot.mouseClick(label, Qt.LeftButton, pos=label.rect().center())
+    assert not opened  # 延迟窗内不应立即弹
+    qtbot.waitUntil(lambda: len(opened) == 1, timeout=3000)
+
 
 
 @pytest.mark.ui

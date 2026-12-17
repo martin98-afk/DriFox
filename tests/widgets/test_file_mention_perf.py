@@ -369,6 +369,40 @@ class TestBrowseMode:
         entries = [i for i in card._filtered_items if i.get("type") not in ("section_title",)]
         assert [i["relative_path"] for i in entries] == ["src/sub/b.py"]
 
+    def test_ttl_rescan_does_not_collapse_height(self):
+        """TTL 重扫闭环（进入目录后 show_card 回写）不得把卡片压成占位高度
+
+        回归：进入目录 → browseChanged → 输入框回写 → show_card 在 TTL 过期时
+        走异步重扫分支，把高度重置为 BREADCRUMB+1 行；扫描完成后列表 path
+        未变，_render_incremental 快速路径只在变短时设高度，卡片卡在 68px。
+        """
+        _ensure_qapp()
+        card = self._make_card()
+        card.load_items("")
+        card._filter_timer.stop()
+        card._do_filter_and_render()
+        card._visible = True
+        card._enter_dir("src")
+        card._filter_timer.stop()
+        card._do_filter_and_render()
+        h_before = card.height()
+        assert h_before == card._card_height(len(card._item_widgets))
+
+        # 模拟缓存过期：闭环 show_card 走异步重扫分支
+        card._root_dir = "/tmp"
+        card._cache_at = 1.0
+        card._cache_dirty = False
+        card._async_pending = False
+        card.show_card("/tmp", "src/")
+        assert card._async_pending is True
+        assert card.height() == h_before, "已有可见内容时 TTL 重扫不得重置占位高度"
+
+        # 扫描完成：path 未变（快速路径）也必须把高度同步回行数
+        card._pending_refresh = True
+        card._pending_query = ""
+        card._on_scan_finished((card._scan_generation, card._file_cache, card._dir_snapshots, [], False))
+        assert card.height() == card._card_height(len(card._item_widgets))
+
 
 class TestScrollAndFlashRegression:
     """滚动卡顿与闪现修复的回归测试

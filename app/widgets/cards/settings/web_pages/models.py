@@ -1,0 +1,676 @@
+# -*- coding: utf-8 -*-
+"""表单输入行与模型列表渲染器（服务商编辑页）"""
+
+NAME = "models"
+
+STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入框），对齐 Qt 版密度 */
+.pe-field {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 40px;
+    padding: 4px 2px;
+    border-bottom: 1px solid var(--border);
+}
+.pe-field:last-child { border-bottom: 0; }
+.pe-field .pe-label {
+    flex: 0 0 88px;
+    text-align: right;
+    font-size: .86em;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+.pe-field .pe-value { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.pe-field .input { flex: 1; height: 32px; font-size: .88em; }
+.pe-field .input.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .84em; }
+.pe-field .pe-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: 5px; }
+.pe-field .pe-readonly { font-size: .9em; color: var(--text); }
+.pe-field .action.small { min-height: 30px; padding: 0 12px; }
+.pe-field .switch { flex: 0 0 auto; }
+.pe-field .dropdown { flex: 0 1 260px; min-width: 0; }
+.pe-field .dropdown .select { width: 100%; }
+.pe-field-toggle .pe-value { justify-content: flex-end; }
+.pe-field-toolbar .pe-toggle-group:first-child { margin-left: auto; }
+.pe-toggle-group { display: flex; align-items: center; gap: 6px; }
+.pe-toggle-label { font-size: .84em; color: var(--text-secondary); white-space: nowrap; }
+.pe-field .pe-toggle-group + .pe-toggle-group { margin-left: 8px; }
+.pe-field-toolbar .pe-toggle-group:last-of-type { margin-right: 8px; }
+.pe-select { flex: 0 1 260px; height: 32px; }
+.pe-section-head {
+    font-size: .8em;
+    font-weight: 600;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 2px 5px;
+    margin: 2px 0 6px;
+}
+.section-pe { margin-top: 10px; }
+.section-pe .section-title {
+    font-size: .8em;
+    font-weight: 600;
+    color: var(--text-secondary);
+    letter-spacing: 0;
+    text-transform: none;
+    border-bottom: 1px solid var(--border);
+    padding: 12px 2px 5px;
+    margin: 0 0 6px;
+}
+
+/* 模型列表：工具条 + 批量操作 + 表头 + 行（名称/价格 + 上下文/能力）+ 候选区 */
+.models { display: flex; flex-direction: column; gap: 10px; }
+.models-toolbar { display: flex; align-items: center; gap: 10px; }
+.models-toggle[data-active="true"] { border-color: var(--accent); color: var(--accent); }
+.model-head .sortable { cursor: pointer; user-select: none; }
+.model-head .sortable:hover { color: var(--text-secondary); }
+.model-head .sortable[data-sort-active="true"] { color: var(--accent); }
+.models-add-row { display: flex; align-items: center; gap: 8px; }
+.models-add-row[hidden] { display: none; }
+.models-add-input { flex: 1; min-width: 180px; height: 32px; }
+.models-batch-bar { display: flex; align-items: center; gap: 8px; }
+.models-batch-bar[hidden] { display: none; }
+.models-batch-count { font-size: .82em; color: var(--text-muted); }
+.models-list {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+}
+.model-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--hover);
+    font-size: .76em;
+    color: var(--text-muted);
+}
+.model-head .model-head-name { flex: 1; min-width: 0; }
+.model-head-check {
+    position: relative;
+    flex: 0 0 auto;
+    width: 14px;
+    height: 14px;
+    border: 1.5px solid var(--border-strong);
+    border-radius: 4px;
+    cursor: pointer;
+}
+.model-head-check[data-checked="true"] {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+/* 半选：部分行已选，点一下变全选 */
+.model-head-check[data-checked="mixed"] {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.model-head-check[data-checked="mixed"]::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    top: 50%;
+    height: 2px;
+    margin-top: -1px;
+    border-radius: 1px;
+    background: var(--switch-knob);
+}
+/* 与行尾开关同宽，表头「状态」才能真正压在开关上方 */
+.model-head-tail { flex: 0 0 auto; width: 44px; text-align: center; font-size: .78em; }
+.model-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 48px;
+    padding: 5px 12px;
+    transition: background .15s cubic-bezier(.33, 1, .68, 1);
+}
+.model-row + .model-row { border-top: 1px solid var(--border); }
+.model-row:hover { background: var(--hover); }
+.model-row[data-selected="true"] { background: var(--selected); }
+.model-row[data-enabled="false"] .model-name { color: var(--text-muted); }
+.model-check {
+    flex: 0 0 auto;
+    width: 14px;
+    height: 14px;
+    border: 1.5px solid var(--border-strong);
+    border-radius: 4px;
+    cursor: pointer;
+}
+.model-row[data-selected="true"] .model-check {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.model-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.model-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.model-line .model-name { flex: 1; min-width: 0; }
+.model-line .model-meta { flex: 0 0 auto; }
+.model-name {
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .9em;
+    font-weight: 600;
+    color: var(--text);
+}
+.model-meta {
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: .76em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+.model-badges { display: flex; gap: 4px; }
+.model-badge {
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--selected);
+    color: var(--text-secondary);
+    font-size: .72em;
+    line-height: 1.6;
+    white-space: nowrap;
+}
+.model-badge-think { background: rgba(243, 156, 18, .16); color: #d68910; }
+.model-badge-effort { background: rgba(155, 89, 182, .16); color: #8e44ad; }
+.model-badge-vision { background: rgba(0, 120, 212, .14); color: #0078d4; }
+.model-prices { flex: 0 0 auto; display: flex; }
+.model-price {
+    width: 62px;
+    text-align: right;
+    font-size: .78em;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.model-row[data-enabled="false"] .model-price { color: var(--text-muted); }
+@media (max-width: 620px) {
+    .model-head .model-prices, .model-head-tail { display: none; }
+    .model-row { align-items: flex-start; flex-wrap: wrap; }
+    .model-row > .switch { margin-top: 4px; }
+    .model-row .model-text { flex: 1 1 calc(100% - 30px); }
+    .model-line:first-child { flex-wrap: wrap; }
+    .model-line:first-child .model-name { flex: 1 1 100%; }
+    .model-row .model-prices {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        width: 100%;
+        gap: 4px;
+        margin-top: 3px;
+    }
+    .model-row .model-price {
+        width: auto;
+        text-align: left;
+        font-size: .72em;
+        white-space: normal;
+    }
+    .model-row .model-price::before {
+        content: attr(data-label) ' ';
+        color: var(--text-muted);
+    }
+}
+.model-head .model-price { color: var(--text-muted); }
+.model-caps {
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: .95em;
+    cursor: pointer;
+}
+.model-caps:hover { color: var(--accent); background: var(--hover); }
+.models-candidates { border-top: 1px dashed var(--border); padding-top: 8px; }
+.models-cand-head {
+    width: 100%;
+    min-height: 30px;
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: .84em;
+    text-align: left;
+    cursor: pointer;
+}
+.models-cand-head:hover { color: var(--text); }
+.models-cand-body { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
+.models-cand-body[hidden] { display: none; }
+.models-cand-chip {
+    padding: 3px 9px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: .8em;
+    cursor: pointer;
+}
+.models-cand-chip:hover { border-color: var(--accent); color: var(--accent); }
+mark.hl {
+    padding: 0 1px;
+    border-radius: 2px;
+    background: var(--selected);
+    color: var(--text);
+}
+
+"""
+
+SCRIPT = """
+function makeInput(row) {
+    const wrap = el(
+        'div',
+        'pe-field' +
+            (row.toggle ? ' pe-field-toggle' : '') +
+            (row.toggles ? ' pe-field-toolbar' : '')
+    );
+    wrap.appendChild(el('span', 'pe-label', row.title || ''));
+    if (row.icon) {
+        const img = el('img', 'pe-icon');
+        img.src = row.icon;
+        img.alt = '';
+        wrap.appendChild(img);
+    }
+    const value = el('div', 'pe-value');
+    if (row.options) {
+        value.appendChild(
+            makeSelect({ key: row.key, options: row.options }, state.values[row.key], '')
+        );
+    } else if (row.toggles) {
+        for (const t of row.toggles) {
+            const group = el('span', 'pe-toggle-group');
+            group.appendChild(el('span', 'pe-toggle-label', t.label || ''));
+            group.appendChild(makeSwitch({ key: t.key }, !!state.values[t.key], ''));
+            value.appendChild(group);
+        }
+    } else if (row.toggle) {
+        value.appendChild(makeSwitch({ key: row.key }, !!state.values[row.key], ''));
+    } else if (row.plain) {
+        value.appendChild(el('span', 'pe-readonly', state.values[row.key] || ''));
+    } else {
+        const input = el('input', 'input');
+        input.type = row.password ? 'password' : 'text';
+        input.placeholder = row.placeholder || '';
+        input.value = state.values[row.key] != null ? state.values[row.key] : '';
+        input.dataset.key = row.key;
+        if (row.readonly) input.disabled = true;
+        if (row.mono) input.classList.add('mono');
+        const commit = () => bridge && bridge.setValue(row.key, input.value);
+        input.addEventListener('change', commit);
+        input.addEventListener('blur', commit);
+        value.appendChild(input);
+    }
+    for (const btn of row.buttons || []) {
+        const b = el('button', btn.danger ? 'action small danger' : 'action small', btn.label);
+        b.type = 'button';
+        b.dataset.action = btn.action || '';
+        b.addEventListener('click', () => bridge && bridge.invoke(btn.action));
+        value.appendChild(b);
+    }
+    wrap.appendChild(value);
+    return wrap;
+}
+
+function makeModels(row) {
+    const box = el('div', 'models');
+    box.dataset.key = row.key;
+
+    let items = (row.items || []).slice();
+    let keyword = '';
+    let onlyEnabled = false;
+    let sortKey = '';
+    let sortDesc = false;
+    let timer = null;
+
+    const toolbar = el('div', 'models-toolbar');
+    const search = el('div', 'plugins-search');
+    search.innerHTML = SEARCH_ICON;
+    const input = el('input', 'input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.placeholder = row.search_placeholder || '搜索模型';
+    input.setAttribute('aria-label', row.search_placeholder || '搜索');
+    search.appendChild(input);
+    const clear = el('button', 'plugins-clear', '×');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', '清空搜索');
+    clear.hidden = true;
+    search.appendChild(clear);
+    toolbar.appendChild(search);
+
+    const only = el('button', 'action small models-toggle', '仅启用');
+    only.type = 'button';
+    only.dataset.active = 'false';
+    only.addEventListener('click', () => {
+        onlyEnabled = !onlyEnabled;
+        only.dataset.active = onlyEnabled ? 'true' : 'false';
+        render();
+    });
+    toolbar.appendChild(only);
+
+    const summary = el('div', 'plugins-summary');
+    toolbar.appendChild(summary);
+    let addRow = null;
+    if (row.add_action) {
+        const addToggle = el('button', 'action small', '+ 添加');
+        addToggle.type = 'button';
+        addToggle.addEventListener('click', () => {
+            if (!addRow) return;
+            addRow.hidden = !addRow.hidden;
+            if (!addRow.hidden) addRow.querySelector('input').focus();
+            reportHeight();
+        });
+        toolbar.appendChild(addToggle);
+    }
+    box.appendChild(toolbar);
+
+    if (row.add_action) {
+        addRow = el('div', 'models-add-row');
+        addRow.hidden = true;
+        const addInput = el('input', 'input models-add-input');
+        addInput.type = 'text';
+        addInput.placeholder = row.add_placeholder || '输入模型名，回车添加';
+        const doAdd = () => {
+            const value = addInput.value.trim();
+            if (!value) return;
+            addInput.value = '';
+            bridge && bridge.invoke(row.add_action + ':' + value);
+        };
+        addInput.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter') return;
+            e.preventDefault();
+            doAdd();
+        });
+        addRow.appendChild(addInput);
+        const addBtn = el('button', 'action small', '添加');
+        addBtn.type = 'button';
+        addBtn.addEventListener('click', doAdd);
+        addRow.appendChild(addBtn);
+        box.appendChild(addRow);
+    }
+
+    const batchBar = el('div', 'models-batch-bar');
+    batchBar.hidden = true;
+    const batchCount = el('span', 'models-batch-count', '');
+    batchBar.appendChild(batchCount);
+    for (const b of row.batch_actions || []) {
+        const btn = el('button', b.danger ? 'action small danger' : 'action small', b.label);
+        btn.type = 'button';
+        btn.addEventListener('click', () => {
+            const names = [...box.querySelectorAll('.model-row[data-selected="true"]')].map(
+                r => r.dataset.model
+            );
+            if (!names.length) return;
+            bridge && bridge.invoke(b.action + ':' + JSON.stringify(names));
+        });
+        batchBar.appendChild(btn);
+    }
+    const clearSel = el('button', 'action small', '清除');
+    clearSel.type = 'button';
+    clearSel.addEventListener('click', () => {
+        for (const r of box.querySelectorAll('.model-row')) r.dataset.selected = 'false';
+        updateBatchBar();
+    });
+    batchBar.appendChild(clearSel);
+    box.appendChild(batchBar);
+
+    const updateBatchBar = () => {
+        const selected = box.querySelectorAll('.model-row[data-selected="true"]').length;
+        const total = box.querySelectorAll('.model-row').length;
+        batchBar.hidden = selected === 0;
+        batchCount.textContent = selected ? '已选 ' + selected + ' 项' : '';
+        const headCheck = list.querySelector('.model-head-check');
+        if (headCheck) {
+            // 三态：全选 / 半选 / 未选。点一下全选或全清（反选）
+            headCheck.dataset.checked =
+                total > 0 && selected === total ? 'true' : (selected > 0 ? 'mixed' : 'false');
+        }
+        reportHeight();
+    };
+
+    const list = el('div', 'models-list');
+    box.appendChild(list);
+    const empty = el('div', 'plugins-empty', row.empty || '暂无模型');
+    empty.hidden = true;
+    box.appendChild(empty);
+
+    const candidates = el('div', 'models-candidates');
+    const candHead = el('button', 'models-cand-head', '候选模型（' + (row.candidates || []).length + '）');
+    candHead.type = 'button';
+    candHead.setAttribute('aria-expanded', 'false');
+    const candBody = el('div', 'models-cand-body');
+    candBody.hidden = true;
+    candHead.addEventListener('click', () => {
+        const open = candHead.getAttribute('aria-expanded') === 'true';
+        candHead.setAttribute('aria-expanded', open ? 'false' : 'true');
+        candBody.hidden = open;
+        reportHeight();
+    });
+    for (const cand of row.candidates || []) {
+        const chip = el('button', 'models-cand-chip', cand.name);
+        chip.type = 'button';
+        chip.title = cand.reason || '';
+        chip.addEventListener('click', () =>
+            bridge && bridge.invoke('pe:model:restore:' + cand.name)
+        );
+        candBody.appendChild(chip);
+    }
+    candidates.appendChild(candHead);
+    candidates.appendChild(candBody);
+    box.appendChild(candidates);
+
+    const matches = (text, q) => (text || '').toLowerCase().includes(q);
+
+    const visible = () => {
+        const q = keyword.trim().toLowerCase();
+        let out = items;
+        if (q) out = out.filter(it => matches(it.name, q));
+        if (onlyEnabled) out = out.filter(it => it.enabled);
+        if (sortKey) {
+            const value = (it) => {
+                if (sortKey === 'name') return it.name.toLowerCase();
+                if (sortKey === 'enabled') return it.enabled ? 1 : 0;
+                const v = it.cost && it.cost[sortKey];
+                return typeof v === 'number' && v >= 0 ? v : null;
+            };
+            out = out.slice().sort((a, b) => {
+                const va = value(a);
+                const vb = value(b);
+                // 空值始终排最后，不随升降序翻转
+                if (va == null && vb == null) return 0;
+                if (va == null) return 1;
+                if (vb == null) return -1;
+                const r = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
+                return sortDesc ? -r : r;
+            });
+        }
+        return out;
+    };
+
+    const render = () => {
+        const rows = visible();
+        list.textContent = '';
+        if (rows.length) {
+            const head = el('div', 'model-head');
+            const headCheck = el('span', 'model-head-check');
+            headCheck.dataset.checked = 'false';
+            headCheck.addEventListener('click', () => {
+                // 已全选则全部取消（反选）；半选或未选则全选
+                const next = headCheck.dataset.checked !== 'true';
+                for (const r of box.querySelectorAll('.model-row')) {
+                    r.dataset.selected = next ? 'true' : 'false';
+                }
+                updateBatchBar();
+            });
+            head.appendChild(headCheck);
+            // 点表头列排序（升序 ↔ 降序），不再另开排序下拉
+            const headCell = (label, key, cls) => {
+                const node = el('span', cls, label);
+                node.classList.add('sortable');
+                node.dataset.sortActive = sortKey === key ? 'true' : 'false';
+                node.title = '点击排序';
+                if (sortKey === key) node.textContent = label + (sortDesc ? ' ↓' : ' ↑');
+                node.addEventListener('click', () => {
+                    if (sortKey === key) sortDesc = !sortDesc;
+                    else {
+                        sortKey = key;
+                        sortDesc = false;
+                    }
+                    render();
+                });
+                return node;
+            };
+            head.appendChild(headCell('模型', 'name', 'model-head-name'));
+            // 价格列包进 .model-prices：与行内同一容器（无 gap），否则列宽逐列偏移
+            const headPrices = el('div', 'model-prices');
+            headPrices.appendChild(headCell('输入', 'input', 'model-price'));
+            headPrices.appendChild(headCell('输出', 'output', 'model-price'));
+            headPrices.appendChild(headCell('缓存读', 'cache_read', 'model-price'));
+            headPrices.appendChild(headCell('缓存写', 'cache_write', 'model-price'));
+            head.appendChild(headPrices);
+            head.appendChild(headCell('状态', 'enabled', 'model-head-tail'));
+            list.appendChild(head);
+        }
+        for (const item of rows) {
+            const line = el('div', 'model-row');
+            line.dataset.model = item.name;
+            line.dataset.enabled = item.enabled ? 'true' : 'false';
+            line.dataset.selected = 'false';
+
+            const check = el('span', 'model-check');
+            check.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const next = line.dataset.selected !== 'true';
+                line.dataset.selected = next ? 'true' : 'false';
+                updateBatchBar();
+            });
+            line.appendChild(check);
+
+            const text = el('div', 'model-text');
+            const line1 = el('div', 'model-line');
+            const name = el('div', 'model-name');
+            name.setAttribute('data-fit', '');
+            name.setAttribute('data-full', item.name);
+            name.setAttribute('data-query', keyword);
+            name.title = item.name;
+            line1.appendChild(name);
+            const prices = el('div', 'model-prices');
+            const priceLabels = {
+                input: '输入', output: '输出', cache_read: '缓存读', cache_write: '缓存写',
+            };
+            for (const key of ['input', 'output', 'cache_read', 'cache_write']) {
+                const price = el('span', 'model-price', (item.prices && item.prices[key]) || '-');
+                price.dataset.label = priceLabels[key];
+                prices.appendChild(price);
+            }
+            line1.appendChild(prices);
+            text.appendChild(line1);
+
+            const line2 = el('div', 'model-line');
+            if (item.meta) line2.appendChild(el('span', 'model-meta', item.meta));
+            if (item.badges && item.badges.length) {
+                const badges = el('div', 'model-badges');
+                for (const b of item.badges) {
+                    const tone = typeof b === 'string' ? '' : b.tone || '';
+                    const label = typeof b === 'string' ? b : b.text || '';
+                    badges.appendChild(
+                        el('span', 'model-badge' + (tone ? ' model-badge-' + tone : ''), label)
+                    );
+                }
+                line2.appendChild(badges);
+            }
+            if (item.caps_action) {
+                const caps = el('button', 'model-caps', '✎');
+                caps.type = 'button';
+                caps.title = '编辑能力声明';
+                caps.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    bridge && bridge.invoke(item.caps_action);
+                });
+                line2.appendChild(caps);
+            }
+            if (line2.childNodes.length) text.appendChild(line2);
+            line.appendChild(text);
+
+            if (item.dup) line.appendChild(el('span', 'list-badge list-badge-warn', '重复'));
+
+            line.appendChild(
+                makeSwitch({ key: 'pe:model_on:' + item.name }, item.enabled, '')
+            );
+            list.appendChild(line);
+        }
+        empty.hidden = rows.length !== 0;
+        if (!rows.length) {
+            empty.textContent = keyword.trim()
+                ? '未找到匹配「' + keyword.trim() + '」的模型'
+                : row.empty || '暂无模型';
+        }
+        const off = items.filter(it => !it.enabled).length;
+        summary.textContent =
+            (row.total_text_prefix || '共 ') +
+            items.length +
+            ' 个 · 停用 ' +
+            off +
+            ' 个' +
+            (keyword.trim() || onlyEnabled ? ' · 显示 ' + rows.length + ' 个' : '');
+        fitAll(list);
+        // 行重建后选中数已清零：表头三态与批量栏必须同步重算，否则删完还显示旧状态
+        updateBatchBar();
+        reportHeight();
+    };
+
+    box.__setItems = (next) => {
+        items = (next || []).slice();
+        render();
+    };
+
+    input.addEventListener('input', () => {
+        clear.hidden = !input.value;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+            keyword = input.value;
+            render();
+        }, 150);
+    });
+    const reset = () => {
+        input.value = '';
+        clear.hidden = true;
+        keyword = '';
+        render();
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !input.value) return;
+        e.preventDefault();
+        reset();
+    });
+    clear.addEventListener('click', () => {
+        reset();
+        input.focus();
+    });
+
+    render();
+    return box;
+}
+
+window.__setModels = function (items) {
+    const box = document.querySelector('.models');
+    if (box && box.__setItems) box.__setItems(items || []);
+};
+// 登录按钮：忙时改「中止」但保持可点（用户可随时退出，不等超时）
+window.__setLoginState = function (busy) {
+    const btn = document.querySelector('[data-action="pe:login"], [data-action="pe:abort"]');
+    if (!btn) return;
+    btn.textContent = busy ? '中止' : '登录';
+    btn.dataset.action = busy ? 'pe:abort' : 'pe:login';
+    btn.disabled = false;
+};
+
+registerPage('input', function (row) {
+    return makeInput(row);
+});
+registerPage('models', function (row) {
+    const wrap = el('div', 'row stacked plain');
+    wrap.appendChild(makeModels(row));
+    return wrap;
+});
+"""

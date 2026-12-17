@@ -92,7 +92,6 @@ def run(mode, directory):
 
     # 独立进程内关闭与 UI 无关的联网预热；不改主程序或用户配置。
     OpenAIChatToolWindow._start_models_dev_sync = lambda self: None
-    OpenAIChatToolWindow._check_gitee_sync_reminder = lambda self: None
     tm = TabManagerWindow.create_instance()
     tm.show()
     tm.show_boot_placeholder()

@@ -13,7 +13,7 @@ P0-1 起 tool_prune 只在 ingest 生效，send/ui 投影不再裁剪历史工�
 """
 
 from collections import OrderedDict
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from loguru import logger
 
@@ -36,6 +36,8 @@ def _unified_snapshot_key(
     from_api=None,
     budget_tokens: Optional[int] = None,
     ratio: Optional[float] = None,
+    api_message_count: Optional[int] = None,
+    tools_key: Any = None,
 ) -> tuple:
     """统一快照键 = hooks/UI 两侧失效来源的语义并集。
     - usage.py 旧签名：(len, id(last), last_api_prompt_tokens)
@@ -55,19 +57,44 @@ def _unified_snapshot_key(
             ratio = resolve_token_ratio(llm_config or {}, model)
         except Exception:
             ratio = 1.0
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry, tier_snapshot_key
+
+    resolver = ContextPolicyRegistry.get_instance().get_budget_resolver()
     if budget_tokens is None:
         budget_tokens = 0
+        if resolver is not None and getattr(resolver, "request_projection", False):
+            try:
+                result = resolver.resolve(llm_config or {}, str(getattr(session, "system_prompt", "") or ""))
+                budget_tokens = int(result.window_tokens or result.budget)
+            except Exception:
+                budget_tokens = 0
+        if budget_tokens <= 0:
+            try:
+                cb = getattr(
+                    getattr(getattr(backend, "chat_engine", None), "_conversation_core", None),
+                    "context_builder",
+                    None,
+                )
+                if cb is not None:
+                    budget_tokens = int(cb.get_context_budget(llm_config))
+            except Exception:
+                budget_tokens = 0
+    if api_message_count is None:
+        api_message_count = int(getattr(session, "last_api_message_count", 0) or 0)
+    if tools_key is None and backend is not None:
         try:
-            cb = getattr(
-                getattr(getattr(backend, "chat_engine", None), "_conversation_core", None),
-                "context_builder",
-                None,
-            )
-            if cb is not None:
-                budget_tokens = int(cb.get_context_budget(llm_config))
+            engine = getattr(backend, "chat_engine", None)
+            get_tools_key = getattr(engine, "_tools_snapshot_key", None)
+            if callable(get_tools_key):
+                tools_key = get_tools_key(str(getattr(session, "session_id", "") or ""))
         except Exception:
-            budget_tokens = 0
+            tools_key = None
+    policy = ContextPolicyRegistry.get_instance().describe("ui")
+    snapshot_key = getattr(resolver, "snapshot_key", None)
     return (
+        (id(resolver), tier_snapshot_key(policy.chain)),
+        snapshot_key() if callable(snapshot_key) else None,
+        id(getattr(session, "compaction_cache", None)),
         str(getattr(session, "session_id", "") or ""),
         id(session),
         int(getattr(session, "_messages_version", 0) or 0),
@@ -78,6 +105,8 @@ def _unified_snapshot_key(
         budget_tokens,
         int(api_prompt_tokens or 0),
         from_api,
+        int(api_message_count or 0),
+        tools_key,
         # 校准因子（多槽 LRU 必需）：calibration 学习写回 session 但不 bump
         # 消息版本，不进键会让旧条目在 LRU 中复活、返回校准前的旧估算
         # （test_calibration_learned_and_applied 抓到）。
@@ -131,9 +160,15 @@ def snapshot_usage_for_hooks(
         # tool call / 每 assistant 消息各一次）直接复用 UI 侧已产出的快照，
         # 免 O(N) 全量重算；任一变化源变动即新键（自然失效）。
         api_tokens = int(getattr(session, "last_api_prompt_tokens", 0) or 0)
+        api_message_count = int(getattr(session, "last_api_message_count", 0) or 0)
         from_api = getattr(session, "last_api_prompt_from_usage", None)
         key = _unified_snapshot_key(
-            session, llm_config, backend=backend, api_prompt_tokens=api_tokens, from_api=from_api
+            session,
+            llm_config,
+            backend=backend,
+            api_prompt_tokens=api_tokens,
+            from_api=from_api,
+            api_message_count=api_message_count,
         )
         cached = _unified_snap_store.get(key)
         if cached is not None:
@@ -151,7 +186,7 @@ def snapshot_usage_for_hooks(
                     session,
                     llm_config,
                     api_prompt_tokens=api_tokens,
-                    api_message_count=int(getattr(session, "last_api_message_count", 0) or 0),
+                    api_message_count=api_message_count,
                     # 三态透传：None = 未知（老记录无该标记）→ 引擎按"可用"处理
                     from_api=from_api,
                 )

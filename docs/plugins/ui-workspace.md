@@ -40,11 +40,13 @@
 
 ## 会话与侧边栏
 
-主窗口分为左侧导航、中间页面和右侧工作台。左栏左上角的按钮负责折叠和展开，收起后仍在原位。「对话」、插件页和已打开的全页卡片共用按钮下方的首行导航。选中页显示图标和名称，其他页显示图标。点击行尾的「更多」可以切换到任意页面。收起侧栏后，最多三个页面图标纵向排列，点击即可切换，选中页保留高亮。其余页面可通过「更多」打开。菜单内可关闭的页面右侧有 ×，可直接关闭后台页面。插件、新建对话和会话行使用相同的悬停过渡，当前会话保留较深的圆角底色。
+主窗口分为左侧导航、中间页面和右侧工作台。左栏左上角的按钮负责折叠和展开，收起后仍在原位。「对话」、插件页和已打开的全页卡片共用按钮下方的首行导航。选中页显示图标和名称，其他页显示图标。点击行尾的「更多」可以切换到任意页面。收起侧栏后，最多三个页面图标纵向排列，点击即可切换，选中页保留高亮。其余页面可通过「更多」打开。菜单内可关闭的页面右侧有 ×，可直接关闭后台页面。插件、新建对话和会话行使用相同的悬停过渡，当前会话保留较深的圆角底色。macOS 上左侧插件卡片遮住折叠按钮时，按钮会暂时让位，并在卡片移开后恢复。
 
 按住窗口顶行的空白处或会话标题可拖动窗口，双击可在最大化与还原之间切换。在会话标题行右端的「⋯」中选择「重命名会话」可打开行内编辑框。有消息的会话在中栏顶部显示项目和可编辑的会话标题。Windows 上，工作台开关和最小化、最大化、关闭按钮沿用左栏折叠开关的主题图标与圆角悬停样式，整个按钮区域都可以点击。工作台收起时，「⋯」位于工作台开关左侧。展开工作台后，「⋯」随会话标题留在中栏右端，右栏在窗口按钮下方显示工作台页签和内容。工作台展开和收起时，消息都可以滚过会话标题，在渐变下方透出。左右拖动左侧分隔条时，左栏页签随可用宽度切换图标和文字，会话标题和渐变同步贴合中栏边缘。
 
 插件沿用 `register_titlebar_tab` 或 `primary_entry.kind="titlebar"` 注册入口。页签优先采用入口的 `icon_path`，缺省时使用插件清单中的当前主题图标。
+
+Windows 上，内置左侧卡片的标题行可按住拖动主窗口，双击切换最大化和还原。标题栏按钮仍支持单击，拖动超过系统阈值时会取消按钮点击。
 
 左侧会话列表的折叠状态和宽度由整个窗口共享。右侧工作台按会话记住展开状态、选中的页签以及手动拖出的宽度。新会话使用标准宽度，窗口暂时变窄不会改写记忆。新会话沿用最近一次手动开关工作台的偏好，首次使用默认收起。
 
@@ -278,13 +280,13 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 ### Servo 聊天卡片和图表查看页
 
-聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。源码开发时，在项目根目录运行 `cargo build --locked --release --manifest-path native/servo-host/Cargo.toml`。需要 Rust、C/C++ 工具链、CMake、Ninja 和 Python。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
+聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。宿主由 DriFox-Servo 仓库的 CI 构建，源码开发时在项目根目录运行 `python tools/fetch_servo_host.py` 下载对应平台产物到 `native/bin`。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
 
 在 macOS arm64 的 Servo 0.8 宿主上，插件可直接使用 `structuredClone`、`Object.hasOwn`、`Array.prototype.at`、`String.prototype.replaceAll` 和 `Element.prototype.replaceChildren`。实测 flex 子项的 `gap: 7px` 产生 7 CSS 像素间距，引擎可解析 `:focus-visible`。本地 `setHtml` 以临时文件导航，已验证包含 3 MiB 文本的文档可以完整读回。图表加载器按引擎实际提供的 API 选择兼容脚本。
 
 Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。独立 Servo 视图隐藏时暂停帧回读，重新显示时恢复；聊天卡片仍使用延迟冻结，以免短暂离屏闪断动画。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。
 
-同一聊天面板的本地消息卡共享一个 Servo 宿主，每张卡片有独立的页面编号。独立浏览器和远程网页保持各自的宿主。离屏卡片可暂停帧回读，可复用的页面进入有容量和空闲期限的池。销毁共享页面只关闭对应编号，最后一页关闭后退出宿主。主程序在后台每 45 秒采样进程 RSS，开启内存诊断时为 3 秒。内存承压时优先回收空闲视图和远离视口的卡片，保留当前输出。切换会话保留有界的 Markdown 渲染缓存和 token 估算缓存。
+同一聊天面板的本地消息卡共享一个 Servo 宿主，每张卡片有独立的页面编号。独立浏览器和远程网页保持各自的宿主。离屏卡片可暂停帧回读，可复用的页面进入有容量和空闲期限的池。销毁共享页面只关闭对应编号，最后一页关闭后退出宿主。暂停时宿主释放该页的共享帧映射与 GPU 读回缓冲，并缩小 surface；恢复前先重新设置视口和映射。帧映射按 RGBA 像素实际字节数分配，共享帧事件带变化行列范围以减少写入和 Qt 更新区域；视口大幅缩小时也会释放宿主保留的高水位读回容量。主程序在后台每 45 秒采样进程 RSS，开启内存诊断时为 3 秒。内存承压时优先回收空闲视图和远离视口的卡片，保留当前输出。切换会话保留有界的 Markdown 渲染缓存和 token 估算缓存。
 
 启用 WebGL 后，Servo 的 `mozangle` 依赖使用 bindgen 生成 shader 绑定。若构建机装有多套 LLVM，请把 `CLANG_PATH` 指向 clang 可执行文件，把 `LIBCLANG_PATH` 指向同一套 LLVM 的 libclang 动态库。Linux 发布任务在 Ubuntu 26.04 上使用 `clang-21` 和 `libclang-21-dev`。Windows 发布任务使用 LLVM 22.1.8，以满足 MSVC 14.52 标准库对 Clang 22 及以上版本的要求。
 
@@ -318,6 +320,8 @@ Servo 0.8 的插件视图支持中文输入法、触控笔与多点触摸、网�
 - `page().siteData(callback)` 返回站点名称及 Cookie、本地存储和会话存储标志。用列表返回的名称调用 `clearSiteData(site, callback)` 可清除该站点的数据。`cacheEntries(callback)` 和 `clearHttpCache()` 操作宿主的 HTTP 缓存。`setNetworkOnline(bool)` 更新网页的在线状态及相应 DOM 事件。
 - `attachInspector()` 和 `detachInspector()` 成对订阅调试信息，`diagnosticMessage(level, text)` 提供控制台和网络请求。网页的 `mediaSessionChanged`、`fullScreenChanged` 和 `statusTextChanged` 可供插件处理。
 - `setAccessibilityActive(True)` 后，`accessibilityTreeUpdated` 交付 AccessKit 增量树更新。`accessibilityAction(action)` 转发符合当前 Servo 版本的 AccessKit 动作。停用时传入 `False`。插件负责把树接到其辅助技术界面。
+
+Windows 上，插件 WebView 页面里 .app-head 自动作为可拖动标题区；自定义标题行可添加 data-drifox-titlebar。按钮、输入框、链接、页签和可编辑区域仍按页面原有方式交互。标题区按住拖动可移动主窗口，双击可在最大化与还原间切换。
 
 新插件可通过 `from app.plugins.sdk import WebView` 创建 Servo 视图。支持 `setHtml(html, baseUrl)`、`load(QUrl)`、`setUrl(QUrl)`、`url()`、`title()`、`reload()`、`urlChanged(QUrl)`、`titleChanged(str)`、`loadStarted()`、`loadFinished(bool)` 和 `page().runJavaScript / toHtml / toPlainText`。本地生成文档与 HTTP(S) 页面使用不同进程。HTML 的 baseUrl 用于解析相对地址，文档自身的安全源仍是临时文件。对于多文件页面，可直接加载 HTML 文件，或把以斜杠结尾的素材目录 URL 传给 `setHtml`。CSS、普通脚本与图片均按页面的基址解析。鼠标悬停时，Servo 将网页命中的光标形状传给 Qt，包括链接手形、文本插入符、抓手和调整尺寸光标。
 

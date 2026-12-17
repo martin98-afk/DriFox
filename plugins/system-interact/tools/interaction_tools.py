@@ -2,8 +2,8 @@
 """
 系统工具插件 — 交互与系统（平台服务）
 
-skill / manage_skill / mcp_manage / upload_file：
-技能库、MCP 客户端、Gitee 上传是平台能力，
+skill / manage_skill / mcp_manage：
+技能库、MCP 客户端是平台能力，
 impl 通过 tool_ctx["services"] / tool_ctx["capabilities"] 调用，工具层逻辑在插件内。
 """
 import re
@@ -13,7 +13,6 @@ from app.plugins.sdk import ToolResult
 from app.plugins.sdk import make_summarize_from_preview
 
 GROUP_INTERACTION = "交互与技能"
-GROUP_SYSTEM = "系统与上传"
 
 
 _SKILL_SCHEMA = {
@@ -21,8 +20,8 @@ _SKILL_SCHEMA = {
     "function": {
         "name": "skill",
         "description": (
-            "当上下文缺少所需技能正文时加载。/技能名 已自动注入正文时直接执行，无需重复调用。"
-            "回答 DriFox 自身用法或设置问题时，先加载 drifox-help。可用技能见「偏好技能」，查找其他技能用 manage_skill(action=list)。"
+            "上下文缺技能正文时加载。/技能名 已注入正文则直接执行，勿重复调用。"
+            "问 DriFox 用法先加载 drifox-help。可用技能见「偏好技能」，查找用 manage_skill(action=list)。"
         ),
         "parameters": {
             "type": "object",
@@ -111,7 +110,7 @@ _MANAGE_SKILL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "manage_skill",
-        "description": "技能生命周期管理(只读指导式)。list=技能清单(来源/位置/agent_created，可按 query/source 过滤，超 30 个降为精简视图)；create/modify/delete 不改文件，只返回目标路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内 agent_created: true 的自建技能可改可删；删前必须征得用户确认。",
+        "description": "技能管理(只读指导)。list=清单(来源/位置/agent_created，可按 query/source 过滤，超 30 降为精简视图)；create/modify/delete 不改文件，只返回路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内 agent_created: true 的自建技能可改可删；删前须用户确认。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -282,11 +281,10 @@ _MCP_MANAGE_SCHEMA = {
     "function": {
         "name": "mcp_manage",
         "description": (
-            "管理 MCP 服务器。list(默认)=全部(含已关闭)与连接状态；"
-            "enable=临时开启一台已关闭的服务器并返回工具定义，之后用 tool_execute(tool_name=\"mcp__服务__工具\", arguments=...) 调用；"
-            "disable=关闭临时开启的服务器。"
-            "只有常驻开启的服务器会注入工具列表，临时的用完必须 disable(不会自动超时)。"
-            "只能开启配置中已存在且被关闭的服务器，新增需用户在设置里添加。"
+            "管理 MCP 服务器。list(默认)=全部(含关闭)与状态；enable=临时开启并返回工具定义，"
+            "用 tool_execute(tool_name=\"mcp__服务__工具\", arguments=...) 调用；disable=关闭临时服务器。"
+            "只有常驻开启的会注入工具列表，临时的用完必须 disable(不自动超时)。"
+            "只能开启已配置且关闭的服务器，新增由用户在设置里加。"
         ),
         "parameters": {
             "type": "object",
@@ -406,29 +404,6 @@ def _mcp_manage_impl(tool_ctx, **kwargs):
     return ToolResult(True, content=f"MCP 服务器 '{name}' 的临时开启已关闭，子进程已回收。")
 
 
-_UPLOAD_FILE_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "upload_file",
-        "description": "上传文件到 Gitee 仓库，返回下载链接。用于 gateway 远程调用；勿滥用，注意敏感信息。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "local_path": {"type": "string", "description": "文件路径(绝对/相对workdir)"},
-            },
-            "required": ["local_path"],
-        },
-    },
-}
-
-
-def _upload_file_impl(tool_ctx, **kwargs):
-    # 经能力池取上传能力（manifest 声明裁剪 + 审计），不走 services 旧键
-    upload = (tool_ctx or {}).get("capabilities", {}).get("net.upload")
-    if upload is None:
-        return ToolResult(False, error="上传服务不可用（net.upload 能力未授权或未注册）")
-    return upload(local_path=kwargs.get("local_path", ""))
-
 
 # ========== preview 闭包（inline 卡/折叠头自然语言预览，随插件定义） ==========
 
@@ -494,9 +469,4 @@ def register(registry):
         preview=_preview_mcp_manage,
         summarize=make_summarize_from_preview(_preview_mcp_manage),
         metadata={"no_offload": True},  # 服务器列表小且结构化，落盘无收益
-    )
-    registry.register(
-        "upload_file", _UPLOAD_FILE_SCHEMA, impl=_upload_file_impl,
-        danger="dangerous", icon="upload-file", cn_name="上传文件",
-        group=GROUP_SYSTEM, description="上传本地文件到Gitee",
     )

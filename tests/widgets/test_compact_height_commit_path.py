@@ -199,6 +199,45 @@ class TestSelfWriteGuard:
         assert card.viewer.fixed == [300]
 
 
+class TestGroupHeightAuthority:
+    def test_late_large_measurement_cannot_restore_pre_fold_height_after_settle(self):
+        card = _make_card(streaming=False, height=78, applied=78)
+        card._group_height_authoritative_target = 78
+
+        card._update_height(6417)
+
+        assert card.viewer.height() == 78
+        assert card.viewer.fixed == []
+
+    def test_late_image_layout_can_grow_a_full_card_immediately(self):
+        card = _make_card(streaming=False, height=78, applied=78)
+        card.viewer._full_card_height = True
+        card._group_height_authoritative_target = 78
+        card._group_height_authoritative_until = time.monotonic() + 1.5
+        card._update_height(640)
+        assert card.viewer.fixed == [640]
+
+    def test_finish_track_reaches_small_positive_target(self, monkeypatch):
+        monkeypatch.setattr("app.widgets.message_card.is_scroll_active", lambda: False)
+        card = _make_card(streaming=False, height=200, applied=200)
+        card._start_finish_height_anim(200, 205)
+        for _ in range(6):
+            if not card._stream_height_tick.isActive():
+                break
+            card._stream_height_tick_step()
+        assert card.viewer.height() == 205
+        assert not card._stream_height_tick.isActive()
+
+    def test_streaming_growth_is_not_limited_by_group_height_authority(self):
+        card = _make_card(streaming=True, height=78, applied=78)
+        card._group_height_authoritative_target = 78
+
+        card._update_height(6417)
+
+        # 大幅增长直接对齐，与下方大台阶用例共用同一规则。
+        assert card.viewer.fixed == [6417]
+
+
 class TestSyncFirstOnLargeGap:
     """小步增长走插值追踪，落后超过一行余隙直接对齐（消除裁剪窗口）。"""
 

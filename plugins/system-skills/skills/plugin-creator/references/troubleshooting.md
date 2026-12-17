@@ -189,6 +189,18 @@ dict，没有 `servers` 包装层，对 list 调 `.get` 即炸，注册失败且
 语言服务器命令是 `.cmd` shim，进程直启找不到，`command` 需用 `node.exe`
 绝对路径直跑 JS 入口。
 
+### ❌ MCP 服务器整组不出现
+
+**症状**：插件带 `.mcp.json`，设置 → MCP 连接器里看不到声明的服务器；
+`validate_plugins.py` 报 `.mcp.json 缺少 mcpServers 字典`。
+
+**原因**：`.mcp.json` 顶层写成了 `{"servers": [{"name": ...}]}`（旧模板格式）。
+宿主只认 `mcpServers` 字典，键即服务器名，没有 `servers` 包装层。
+
+**修法**：改成 `{"mcpServers": {"<server_name>": {type, url|command, ...}}}`，
+字段全集见 [docs/mcp.md](../../../../../docs/mcp.md)。进程内 gateway 的字典键
+必须与 `register_mcp(server_name, ...)` 的 server_name 一致。
+
 ---
 
 ## 发布问题

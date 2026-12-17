@@ -1033,6 +1033,12 @@ class UIPluginRegistry:
         for rid, kind, desc in [
             ("sidebar", LIST_ITEM, "左侧边栏插件项"),
             ("toolbar:input", TOOLBAR_BUTTON, "输入区工具栏按钮"),
+            (
+                "toolbar:composer_tray",
+                TOOLBAR_BUTTON,
+                "输入框上沿托盘（payload=(host)->QWidget，metadata.scope 默认 welcome，可选 chat / all）",
+            ),
+            ("drawer:composer", PANEL, "输入框共享抽屉，payload 为控制器工厂，按优先级匹配"),
             ("menu:message_card", MENU, "消息卡片右键菜单"),
             ("menu:tab", MENU, "Tab 标签右键菜单"),
             ("menu:input_area", MENU, "输入框右键菜单"),
@@ -3141,6 +3147,10 @@ class UIPluginRegistry:
             from app.core.infra.ui_event_bus import EV_WORKBENCH_BADGES_CHANGED, UIEventBus
 
             UIEventBus.get_instance().publish(EV_WORKBENCH_BADGES_CHANGED)
+        elif region_id in ("toolbar:composer_tray", "drawer:composer"):
+            from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, UIEventBus
+
+            UIEventBus.get_instance().publish(EV_COMPOSER_ENTRIES_CHANGED)
 
     def get_region_entries(self, region_id: str) -> list:
         """获取区域条目（priority 降序 → 注册序；未声明区域返回空列表）"""
@@ -4286,11 +4296,11 @@ class UIPluginRegistry:
         # 集合在异常路径下可能与真实加载状态失配（实测「连续两次 Load 零 Unload」），
         # 漏卸载会让旧模块的 unload_ui 永不执行，插件 QTimer/线程/子进程永久泄漏。
         old_module = _sys_backup.modules.get(module_name)
-        if old_module is not None or self.is_loaded(plugin_name):
-            self.unload_plugin(plugin_name)
         # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
         # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
         self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
+        if old_module is not None or self.is_loaded(plugin_name):
+            self.unload_plugin(plugin_name)
 
         try:
             import importlib.util
@@ -4661,7 +4671,8 @@ class UIPluginRegistry:
             logger.debug(f"[UIPluginRegistry] MCP handler 清理失败: {e}")
         # 清理通用区域条目（Phase E）；settings: 分区中 auto_config_card 条目保留（同上）
         removed_badge = False
-        for region in self._regions.values():
+        removed_composer_entry = False
+        for region_id, region in self._regions.items():
             kept = {
                 k: v
                 for k, v in region["entries"].items()
@@ -4670,7 +4681,13 @@ class UIPluginRegistry:
             }
             if region["entries"] is not None and len(kept) != len(region["entries"]) and region.get("kind") == "badge":
                 removed_badge = True
+            if region_id in ("toolbar:composer_tray", "drawer:composer") and len(kept) != len(region["entries"]):
+                removed_composer_entry = True
             region["entries"] = kept
+        if removed_composer_entry:
+            from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, UIEventBus
+
+            UIEventBus.get_instance().publish(EV_COMPOSER_ENTRIES_CHANGED)
         if removed_badge:
             # 徽标区域有条目被清 → 通知 WorkbenchPanel 重挂（主线程，卸载流程在主线程）
             from app.core.infra.ui_event_bus import EV_WORKBENCH_BADGES_CHANGED, UIEventBus
@@ -5206,6 +5223,8 @@ class UIPluginRegistry:
                 forget_host(_plugin, _host)
         # per-tab 可见集合随窗口销毁清理；若被关闭的是当前投影标签，重置作用域
         self._tab_card_visibility.pop(window_id, None)
+        # 工作台卡片 per-tab 打开集合：按 window_id 索引，关窗清理（其他窗口保留）
+        self._workbench_card_scopes.pop(window_id, None)
         if self._active_tab_scope == window_id:
             self._active_tab_scope = None
         if self._main_widget is not None:

@@ -82,6 +82,11 @@ _NOISE_EXCEPTION_CODES = frozenset(
 # anomaly_*.log 保留份数
 _ANOMALY_KEEP = 20
 
+# dumps/*.dmp 保留总大小上限（MB）。WER 的 DumpCount 只约束份数，而 DumpType=2
+# 的全内存 dump 单份即达进程提交内存量级（实测 1145MB / 646MB），份数上限挡不住
+# 体积：按 mtime 从新到旧累加预算，超限删最旧；最新一份无论多大都保留（取证现场）。
+_DUMP_TOTAL_MAX_MB = 512
+
 
 def install_crash_handler(logs_dir: Path) -> Optional[Path]:
     """启用 faulthandler，崩溃时调用栈 dump 到 logs_dir/crash/。
@@ -117,6 +122,7 @@ def install_crash_handler(logs_dir: Path) -> Optional[Path]:
         _prune_anomaly_logs(crash_dir)
         atexit.register(_mark_clean_exit)
         _setup_wer_localdumps(crash_dir)
+        _prune_dumps(crash_dir)
         # 取证增强：0xC0000409（qFatal/fastfail）不触发 faulthandler，
         # 0xC0000005 在 Windows 上走 SEH/WER 也不触发。两类崩溃此前只留下
         # 空文件无法定位 → qInstallMessageHandler 落 qFatal 文本（abort 前必经）。
@@ -259,6 +265,35 @@ def _prune_anomaly_logs(crash_dir: Path) -> None:
         pass
 
 
+def _prune_dumps(crash_dir: Path) -> None:
+    """dumps/*.dmp 按总大小截断：最新一份保留，其余从最旧开始删到预算内。
+
+    只靠 WER DumpCount 会按份数留现场，单份可达 1GB → 累计上 GB。
+    """
+    try:
+        dumps_dir = Path(crash_dir) / "dumps"
+        if not dumps_dir.is_dir():
+            return
+        files = sorted(
+            dumps_dir.glob("*.dmp"), key=lambda p: p.stat().st_mtime, reverse=True
+        )
+        budget = _DUMP_TOTAL_MAX_MB * 1024 * 1024
+        for idx, stale in enumerate(files):
+            try:
+                size = stale.stat().st_size
+            except Exception:  # noqa: BLE001
+                continue
+            if idx == 0:
+                budget -= size  # 最新现场永不删，即便单份超预算
+                continue
+            if budget - size < 0:
+                _silent_remove(stale)
+            else:
+                budget -= size
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _setup_wer_localdumps(crash_dir: Path) -> Optional[Path]:
     """配置 WER LocalDumps（HKLM）：原生崩溃时系统自动写完整 minidump。
 
@@ -285,7 +320,9 @@ def _setup_wer_localdumps(crash_dir: Path) -> Optional[Path]:
             winreg.SetValueEx(
                 key, "DumpType", 0, winreg.REG_DWORD, 2
             )  # 2=完整 dump（含线程栈/寄存器上下文/全模块；1=minidump 实测仅模块表无法定位）
-            winreg.SetValueEx(key, "DumpCount", 0, winreg.REG_DWORD, 50)
+            # 份数上限压到 3：单份是整进程内存量级，50 份最坏几十 GB；
+            # 体积兜底见 _prune_dumps（按总大小截断）。
+            winreg.SetValueEx(key, "DumpCount", 0, winreg.REG_DWORD, 3)
         return dumps_dir
     except Exception:
         return None

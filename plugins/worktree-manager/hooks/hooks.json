@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "python",
+            "function": ".independent_worktree:hook",
+            "add_output_to_context": true,
+            "statusMessage": "独立工作树模式:",
+            "id": "worktree_manager_independent_worktree"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -802,8 +802,8 @@ _ARTIFACT_META_LIMIT = 8
 def normalize_artifact_items(raw: Any) -> List[Dict[str, Any]]:
     """工具成果条目白名单归一化（落库与历史恢复共用）
 
-    只保留展示所需字段并封顶条数/长度：成果栏只需要 path/kind/name/caption/
-    尺寸/meta，其他字段（插件私有数据、大文本）不落库。坏条目静默丢弃。
+    只保留展示所需字段并封顶条数/长度：成果栏只需要 path/kind/name/description/
+    caption/尺寸/meta，其他字段（插件私有数据、大文本）不落库。坏条目静默丢弃。
     """
     if not isinstance(raw, (list, tuple)):
         return []
@@ -815,7 +815,7 @@ def normalize_artifact_items(raw: Any) -> List[Dict[str, Any]]:
         if not path:
             continue
         clean: Dict[str, Any] = {"path": path[:1024]}
-        for key in ("kind", "name", "caption"):
+        for key in ("kind", "name", "description", "caption"):
             value = item.get(key)
             if isinstance(value, str) and value.strip():
                 clean[key] = value.strip()[:_ARTIFACT_TEXT_LIMIT]
@@ -893,6 +893,10 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         normalized["ts_ms"] = int(ts_ms)
 
     # 工具执行分阶段耗时 {perm, exec, other, total}（毫秒，chat_worker 写入）
+    ptc_trace = message.get("ptc_trace")
+    if isinstance(ptc_trace, dict):
+        normalized["ptc_trace"] = ptc_trace
+
     phases = message.get("trace_phases")
     if isinstance(phases, dict) and phases:
         normalized["trace_phases"] = {str(k): float(v) for k, v in phases.items() if isinstance(v, (int, float))}
@@ -1033,7 +1037,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if isinstance(input_atts, list) and input_atts:
             normalized["_input_attachments"] = [str(p) for p in input_atts if p]
         raw_input = message.get("_raw_input_text")
-        if isinstance(raw_input, str) and raw_input:
+        if isinstance(raw_input, str) and (raw_input or normalized.get("_input_attachments")):
             normalized["_raw_input_text"] = raw_input
     else:
         normalized["content"] = content_to_text(raw_content)

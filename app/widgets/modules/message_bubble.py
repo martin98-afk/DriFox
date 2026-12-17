@@ -1,11 +1,7 @@
 # -*- coding: utf-8 -*-
-"""消息气泡容器：圆角底色块 + 顶部小引脚（指向身份行头像侧）
+"""消息气泡：靠近发送者头像的一角收小，其余三个角保持圆润。
 
-用户消息引脚在右上（头像在身份行右缘）、助手消息引脚在左上（头像在左缘）。
-背景与引脚由 paintEvent 一体自绘，不走样式表：
-- 三角引脚与圆角矩形同源同色，无叠加色差；
-- 样式表的 QWidget 类型选择器会命中全部后代控件（viewer 容器/正文视图等），
-  自绘后子控件保持默认透明，不再被父级 QSS 污染。
+轮廓自绘，避免背景样式传播给内部的正文、图片和工具面板。
 """
 
 from typing import Optional
@@ -16,79 +12,39 @@ from PyQt5.QtWidgets import QWidget
 
 from app.widgets.modules.identity_header import _qcolor
 
-# 引脚几何（逻辑像素）
-PIN_HEIGHT = 7  # 引脚突出高度
-PIN_WIDTH = 13  # 引脚底边宽度
-PIN_INSET = 22  # 引脚贴边一侧距气泡边缘的距离（避开 12px 圆角区；尖端 lean 后对齐头像中心）
-RADIUS = 12  # 气泡圆角（与原 _user_bubble 样式表的 12px 一致）
-
-# 气泡可读性保障参数
-MIN_L_DIFF = 44  # 与背景 HSL 明度差低于此值视为「看不清」
-MIN_L_PUSH = 56  # 明度差不足时推开的距离（半透明叠加会稀释对比，故略高于阈值）
-MIN_S = 0.14  # 明度调整后的最低饱和度（仅原有色感时生效，保色相可感知）
-MAX_S = 0.30  # 明度调整后的饱和度上限（极简：艳色压柔，不张扬）
-# assistant 专属（贴近背景的极简策略：靠边框/引脚辨识，不靠色块）
-ASSIST_L_OFFSET = 14  # 明度相对背景的微偏移量
-ASSIST_S_MAX = 0.10  # 饱和度上限（压到几乎无色）
-ASSIST_ALPHA = 150  # 助手气泡底色不透明度上限（0–255）
-PIN_TIP_LEAN = 5  # 引脚尖端向头像外上方偏移量（指向感）
-BORDER_WIDTH = 1.0  # 气泡整体细边框宽度(px)
+RADIUS = 15.0
+SENDER_RADIUS = 5.0
+BORDER_WIDTH = 1.0
 
 
 def ensure_bubble_contrast(bg_spec: str, backdrop_spec: str, role: str = "user") -> str:
-    """气泡底色可读性保障（2026-09-23）。
-
-    按身份从主题色派生气泡底色：
-    - assistant：贴近背景的极简策略 —— 低饱和（≤ ASSIST_S_MAX）+ 明度微偏移
-      （ASSIST_L_OFFSET），颜色不抢戏，辨识靠边框与引脚；
-      主题原色再重（如琥珀暖黄）也收敛到背景近邻。
-    - user：保留主题色相作身份色，仅当与背景明度过近时拉开，
-      饱和度夹在 [MIN_S, MAX_S]。
-
-    Args:
-        bg_spec: 主题气泡色（CSS rgba/十六进制），用户气泡保留原透明度。
-        backdrop_spec: 聊天背景基准色（Colors.CONTENT_BG）。
-        role: "user" / "assistant"（welcome 不调用）。
-
-    Returns:
-        rgba(r, g, b, a) 字符串；输入无效时原样返回。
-    """
+    """助手用聊天背景的浅色层，用户保留主题色相和透明度。"""
     color = _qcolor(bg_spec, QColor(Qt.transparent))
     backdrop = _qcolor(backdrop_spec, QColor(Qt.transparent))
-    if not color.isValid() or color.alpha() == 0:
+    if not color.alpha() or not backdrop.alpha():
         return bg_spec
 
-    h, s, l, a = color.getHslF()
-    if backdrop.isValid():
-        _, _, bl, _ = backdrop.getHslF()
-        if role == "assistant":
-            # 极简：贴背景微偏移 + 低饱和（无论主题原色多重都收敛到背景近邻）
-            l = (bl - ASSIST_L_OFFSET / 255.0) if bl >= 0.5 else (bl + ASSIST_L_OFFSET / 255.0)
-            l = min(1.0, max(0.0, l))
-            s = min(s, ASSIST_S_MAX)
-            out = QColor.fromHslF(h, s, l)
-            return f"rgba({out.red()}, {out.green()}, {out.blue()}, {min(color.alpha(), ASSIST_ALPHA)})"
-        if abs(l - bl) * 255 < MIN_L_DIFF:
-            target = (bl - MIN_L_PUSH / 255.0) if bl >= 0.5 else (bl + MIN_L_PUSH / 255.0)
-            l = min(1.0, max(0.0, target))
-            if s > 0:  # 无色感（灰/白）不硬加色相，纯灰拉开明度即可
-                s = min(max(s, MIN_S), MAX_S)  # 极简：压艳留色相
-            out = QColor.fromHslF(h, s, l)
+    hue, saturation, lightness, alpha = color.getHslF()
+    bg_hue, bg_saturation, bg_lightness, _ = backdrop.getHslF()
+    if role == "assistant":
+        # 取背景色相，避免深蓝等冷色主题的回答区域泛棕。
+        lightness = min(1.0, bg_lightness + 22 / 255)
+        hue, saturation = bg_hue, min(bg_saturation, 0.20)
+    elif abs(lightness - bg_lightness) < 44 / 255:
+        # 浅色主题少压暗、保留更多色彩，避免短消息显成一块灰。
+        if bg_lightness >= 0.5:
+            lightness = bg_lightness - 26 / 255
+            saturation = min(saturation, 0.65)
         else:
-            out = QColor(color)
-    else:
-        out = QColor(color)
-    out.setAlpha(int(round(a * 255)))
-    r, g, b, alpha = out.getRgb()
-    return f"rgba({r}, {g}, {b}, {alpha})"
+            lightness = bg_lightness + 56 / 255
+            saturation = min(saturation, 0.35)
+
+    out = QColor.fromHslF(hue, saturation, lightness, alpha)
+    return f"rgba({out.red()}, {out.green()}, {out.blue()}, {out.alpha()})"
 
 
 class MessageBubble(QWidget):
-    """圆角气泡容器，可带顶部小引脚。
-
-    pin_side: "left" / "right" / None。引脚向上突出，指向气泡上方身份行的头像；
-    内容区顶部自动留出引脚高度（contentsMargins），不被引脚遮挡。
-    """
+    """pin_side 指定发送者所在侧，省略时使用四个相同的圆角。"""
 
     def __init__(self, pin_side: Optional[str] = None, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -96,14 +52,15 @@ class MessageBubble(QWidget):
         self._color = QColor(Qt.transparent)
         self._border_color = QColor(Qt.transparent)
         # 气泡轮廓路径缓存（几何不变即复用，resizeEvent 失效）：流式光带
-        # 50ms/帧逐次 paint 重建 addRoundedRect+united 是热点，缓存后 paint
+        # 50ms/帧逐次 paint 重建路径是热点，缓存后 paint
         # 只复用现成路径（2026-11-19 采样 TOP1 修复）。
         self._shape_path: Optional[QPainterPath] = None
         # ⚠️ 不在这里建 layout：调用方（_setup_user_bubble / _setup_ui）会建自己的
         # layout —— widget 已有 layout 时再 Q-XxxLayout(self) 会产生孤儿 layout，
         # 子控件不再被管理（2026-09-23 用户气泡内容塌缩根因）。
-        # 内容边距：顶部含引脚高度 + 视觉呼吸（5px，2026-09-23 收敛消息间距），左右 12、底部 8
-        self.setContentsMargins(12, (PIN_HEIGHT + 5) if pin_side else 5, 12, 8)
+        # 用户的纯文本视图自带留白。两侧水平内边距与 sync_width 的 24px 预留一致。
+        padding = 4 if pin_side == "right" else 10
+        self.setContentsMargins(12, padding, 12, padding)
 
     def resizeEvent(self, event):
         self._shape_path = None  # 几何变化 → 轮廓缓存失效
@@ -122,8 +79,9 @@ class MessageBubble(QWidget):
         self.update()
 
     def set_border_color(self, color: str) -> None:
-        """设置气泡整体（含引脚）的细边框色（幂等；透明 = 不画）"""
+        """设置气泡的细边框色（幂等；透明 = 不画）"""
         c = _qcolor(color, QColor(Qt.transparent))
+        c.setAlphaF(c.alphaF() * 0.55)
         if c == self._border_color:
             return
         self._border_color = c
@@ -136,8 +94,6 @@ class MessageBubble(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        top = PIN_HEIGHT if self._pin_side else 0
-        w, h = self.width(), self.height()
         has_border = self._border_color.isValid() and self._border_color.alpha() > 0
         shape = self._shape_path
         if shape is None:
@@ -145,25 +101,7 @@ class MessageBubble(QWidget):
             # 实测助手气泡左缘只剩 1 设备像素、右侧 2 像素且更实——左侧看着
             # 像被边界切掉一点（2026-11-28）。有边框时四边内缩半个笔宽。
             inset = (BORDER_WIDTH / 2.0) if has_border else 0.0
-            path = QPainterPath()
-            path.addRoundedRect(
-                inset,
-                float(top) + inset,
-                float(w) - 2.0 * inset,
-                float(max(0.0, h - top - 2.0 * inset)),
-                RADIUS,
-                RADIUS,
-            )
-
-            if self._pin_side == "right":
-                px = float(w - PIN_INSET)
-                pin = self._make_pin_path(px - PIN_WIDTH, px, top, lean=+PIN_TIP_LEAN)
-            elif self._pin_side == "left":
-                px = float(PIN_INSET)
-                pin = self._make_pin_path(px, px + PIN_WIDTH, top, lean=-PIN_TIP_LEAN)
-            else:
-                pin = None
-            shape = path.united(pin) if pin is not None else path
+            shape = self._make_shape(inset)
             self._shape_path = shape
 
         # 填充+描边合并为一次 drawPath（brush 填内部 + pen 描居中轮廓；Qt 同一次
@@ -180,18 +118,23 @@ class MessageBubble(QWidget):
 
         painter.end()
 
-    @staticmethod
-    def _make_pin_path(base_l: float, base_r: float, top: float, lean: float = 0.0) -> QPainterPath:
-        """引脚三角：底边贴气泡上缘（base_l→base_r），尖端向头像外上方偏移 lean
+    def _make_shape(self, inset: float) -> QPainterPath:
+        """从上边开始顺时针描出轮廓，窄气泡的圆角不超过短边的一半。"""
+        x, y = self.width() - inset, self.height() - inset
+        radius = min(RADIUS, (min(x, y) - inset) / 2)
+        small = min(SENDER_RADIUS, radius)
+        left = small if self._pin_side == "left" else radius
+        right = small if self._pin_side == "right" else radius
 
-        lean 偏移让尖端「斜指向」头像而非垂直朝上，指向感更明确。
-        """
-        pin = QPainterPath()
-        pin.moveTo(base_l, top + 0.5)
-        pin.lineTo(base_r, top + 0.5)
-        if base_r > base_l:  # right：头像在右，尖向右上偏
-            pin.lineTo(base_r + lean, 0.0)
-        else:  # left：头像在左，尖向左上偏
-            pin.lineTo(base_l + lean, 0.0)
-        pin.closeSubpath()
-        return pin
+        path = QPainterPath()
+        path.moveTo(inset + left, inset)
+        path.lineTo(x - right, inset)
+        path.quadTo(x, inset, x, inset + right)
+        path.lineTo(x, y - radius)
+        path.quadTo(x, y, x - radius, y)
+        path.lineTo(inset + radius, y)
+        path.quadTo(inset, y, inset, y - radius)
+        path.lineTo(inset, inset + left)
+        path.quadTo(inset, inset, inset + left, inset)
+        path.closeSubpath()
+        return path

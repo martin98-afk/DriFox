@@ -63,8 +63,8 @@ def _assert_title_edges(tm, mw):
     header = mw._session_bar
     assert isinstance(header, SessionBar)
     if bar._is_mac:
-        assert mw.title_edit.isVisible() and mw._share_btn.isVisible()
-        assert header.isAncestorOf(mw.title_edit) and header.isAncestorOf(mw._share_btn)
+        assert mw.title_edit.isVisible() and mw.title_edit._menu_btn.isVisible()
+        assert header.isAncestorOf(mw.title_edit) and header.isAncestorOf(mw.title_edit._menu_btn)
         assert bar._sidebar_btn.isVisible() and bar._workbench_btn.parentWidget() is tm
         workbench_right = bar._workbench_btn.mapTo(tm, QPoint(bar._workbench_btn.width(), 0)).x()
         assert abs(workbench_right - (tm.width() - 10)) <= 1
@@ -85,14 +85,13 @@ def _assert_title_edges(tm, mw):
     assert header.mapTo(mw, header.rect().bottomLeft()).y() < scroll.mapTo(mw, scroll.rect().topLeft()).y()
 
     title = mw.title_edit
-    button = mw._share_btn
+    button = mw.title_edit._menu_btn
     toggle = bar._workbench_btn
     assert title.isVisible() and button.isVisible()
-    assert button.parentWidget() is header.title_row
-    assert header.title_row.rect().contains(button.geometry())
+    assert button.parentWidget() is title
     right_edge = button.mapToGlobal(button.rect().topRight()).x()
     assert right_edge < toggle.mapToGlobal(toggle.rect().topLeft()).x()
-    assert title.mapToGlobal(title.rect().topRight()).x() < button.mapToGlobal(button.rect().topLeft()).x()
+    assert title.mapToGlobal(title.rect().topLeft()).x() < button.mapToGlobal(button.rect().topLeft()).x()
 
 
 @pytest.mark.ui

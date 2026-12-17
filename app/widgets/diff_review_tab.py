@@ -34,9 +34,11 @@ class DiffReviewView(ServoView):
 
 class DiffReviewTab(DiffReviewView):
     @classmethod
-    def open_report(cls, host, owner, html, title, project_root=None):
+    def open_report(cls, host, owner, html, title, project_root=None, *, preview_slot=None):
         session_id = owner._current_session_id
-        key = (session_id, str(project_root or ""), hashlib.sha256(html.encode()).digest())
+        # 消息审阅仍按内容去重；插件连续选文件时复用同一会话、项目下的预览页。
+        identity = ("preview", preview_slot) if preview_slot else hashlib.sha256(html.encode()).digest()
+        key = (session_id, str(project_root or ""), identity)
         reports = getattr(owner, "_diff_review_tabs", None)
         if reports is None:
             reports = owner._diff_review_tabs = {}
@@ -51,6 +53,9 @@ class DiffReviewTab(DiffReviewView):
             tab = cls(host, owner, session_id, html, label, project_root)
             reports[key] = tab
             tab.destroyed.connect(lambda: reports.pop(key, None) if reports.get(key) is tab else None)
+        elif preview_slot:
+            tab.title = title
+            tab.load_report(html)
         if not host.is_workbench_visible():
             host.set_workbench_visible(True)
         tab.mount(activate=True)

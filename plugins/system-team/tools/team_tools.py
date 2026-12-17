@@ -227,6 +227,10 @@ def _team_list_members(tool_ctx) -> ToolResult:
             suffix = " ← 你"
         summary = tm.get_member_task_summary(m["window_id"])
         status_label = _STATUS_LABELS.get(summary["status"], "🟢 空闲")
+        running_count = int(summary.get("running_count", 0) or 0)
+        queued_count = int(summary.get("queued_count", 0) or 0)
+        if running_count or queued_count:
+            status_label += f"（运行 {running_count}，排队 {queued_count}）"
         if summary["subject"]:
             status_label += f" 「{summary['subject'][:40]}」"
         # 🛡️ M1：行格式「agent_name: agent_name@window_id」便于按角色扫读；
@@ -257,7 +261,7 @@ def _team_list_members(tool_ctx) -> ToolResult:
             lines.append(f"其他团队 ({len(other_teams)} 个):")
         for rid, info in other_teams:
             label = info.get("label") or _safe_team_label_by_run(rid) or rid
-            lines.append(f"团队「{label}」({len(info['members'])} 人):")
+            lines.append(f"团队「{label}」({len(info['members'])} 人): run:{rid}")
             for m in info["members"]:
                 lines.append(_render_member(m))
         if _is_member_view:
@@ -323,6 +327,11 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
     link = {"task_id": task_id} if task_id else {}
     if not is_member:
         from_agent = "user"
+        facade = _spawn_facade()
+        if facade and "sync_caller_context" in facade:
+            context = facade["sync_caller_context"]()
+            if context.get("window_id") == window_id and context.get("session_id"):
+                link["origin_session"] = context["session_id"]
 
     # ── 🚪 外部消息统一经 leader（用户定案）：非成员窗口的任何消息不得直投
     # 内部成员——单发成员改投 leader 转交；单发 leader 本身直投（leader 即
@@ -350,9 +359,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
                 resolved.extend(f"{m['agent_name']}@{m['window_id']}" for m in matches)
             if len(target_runs) != 1:
                 return ToolResult(False, error="请按团队分别派单，用 角色@窗口ID 指定收件人。")
-            team_members = [m for m in members if m.get("run_id", "") in target_runs]
-            if not any(m["window_id"] == leader_wid for m in team_members):
-                leader_wid = next((m["window_id"] for m in team_members if m["agent_name"] == "leader"), "")
+            leader_wid = tm.get_leader_window_id(run_id=next(iter(target_runs)))
             to_agent = resolved if is_group else resolved[0]
 
     if not is_member and leader_wid:
@@ -372,6 +379,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
                 from_agent="user",
                 to_identifier=leader_ident,
                 task_description=wrapped,
+                **link,
             )
             if not mail_id0:
                 return ToolResult(False, error=f"改投 leader 失败（{leader_ident} 不在成员表）")
@@ -408,6 +416,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
                 from_agent="user",
                 to_identifier=leader_ident,
                 task_description=wrapped,
+                **link,
             )
             if not mail_id0:
                 return ToolResult(False, error=f"改投 leader 失败（{leader_ident} 不在成员表）")
@@ -642,43 +651,27 @@ def _team_create(tool_ctx, team_name: str, team_role: str, members) -> ToolResul
     )
 
 def _resolve_target_run(tm, team_name: str):
-    """按团队名（team_label）定位目标团队的 run_id（多团队并存寻址）。
-
-    add/remove/leave 写 team_name 时把对外展示名翻译成内部 run_id。
-    匹配顺序：先扫各 run 的成员归属 label，再扫 run 模板槽 name
-    （覆盖刚 create、尚无成员的团队），最后回退顶层 template.name
-    （老单团队）。未命中返回 ("", "")。
-    """
-    want = str(team_name or "").strip()
-    if not want:
-        return "", ""
-    getter_ids = getattr(tm, "get_team_run_ids", None)
-    if callable(getter_ids):
-        try:
-            for rid in getter_ids() or []:
-                label = ""
-                getter = getattr(tm, "get_team_label_by_run", None)
-                if callable(getter):
-                    got = str(getter(rid) or "").strip()
-                    # 反查回退返回 run_id 本身时视为无归属 label
-                    if got and got != rid:
-                        label = got
-                if not label:
-                    slot_getter = getattr(tm, "get_template_for_run_id", None)
-                    if callable(slot_getter):
-                        slot = slot_getter(rid)
-                        if isinstance(slot, dict):
-                            label = str(slot.get("name") or "").strip()
-                if label == want:
-                    return rid, want
-        except Exception:
-            pass
+    """管理操作只接受唯一名称或显式 run:<完整 ID>，重名时禁止猜测。"""
+    want = team_name.strip()
     try:
-        if str(tm.get_team_label() or "").strip() == want:
-            return tm.get_team_run_id(), want
+        runs = {rid: tm.get_team_label_by_run(rid) or rid for rid in tm.get_team_run_ids()}
     except Exception:
-        pass
-    return "", ""
+        return ToolResult(False, error="团队列表不可用，请稍后重试")
+    if want.startswith("run:"):
+        rid = want[4:]
+        if rid in runs:
+            return rid, runs[rid]
+    else:
+        matches = [rid for rid, label in runs.items() if label == want]
+        if len(matches) == 1:
+            return matches[0], want
+        if len(matches) > 1:
+            choices = "、".join(f"run:{rid}" for rid in matches)
+            return ToolResult(False, error=f"团队「{want}」重名，请将 team_name 指定为其中一个：{choices}")
+        if not runs and tm.get_team_label() == want:
+            return "", want
+    return ToolResult(False, error=f'团队「{want}」不存在，请用 team_manage(action="list") 查看现存团队')
+
 
 def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     """调用者退出团队（数据层直接改；无 leader 判定）
@@ -697,7 +690,8 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     was_leader = False
     if window_id:
         try:
-            was_leader = tm.get_leader_window_id() == window_id
+            my_rid = tm.get_member_run_id(window_id)
+            was_leader = tm.get_leader_window_id(run_id=my_rid) == window_id
         except Exception:
             pass
 
@@ -754,7 +748,7 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     lines = ["已退出团队。"]
     if was_leader:
         try:
-            new_leader = str(tm.get_leader_window_id() or "")
+            new_leader = str(tm.get_leader_window_id(run_id=my_rid) or "")
             if new_leader:
                 lines.append(f"leader 已自动移交：{tm.get_member_agent_name(new_leader) or '?'}@{new_leader}")
             else:
@@ -845,12 +839,10 @@ def _team_add_member(
     # 目标团队解析：缺省=本团队（成员专属）；写 team_name=指定团队（非成员可拉）
     target_team = str(team_name or "").strip()
     if target_team:
-        run_id, team_label = _resolve_target_run(tm, target_team)
-        if not team_label:
-            return ToolResult(
-                False,
-                error=f'团队「{target_team}」不存在：用 team_manage(action="list") 查看现存团队，或确认团队名拼写',
-            )
+        target = _resolve_target_run(tm, target_team)
+        if isinstance(target, ToolResult):
+            return target
+        run_id, team_label = target
     else:
         if not window_id:
             return ToolResult(False, error="非团队成员调用 add 必须写 team_name（目标团队名）；不写则仅团队成员可向本团队拉人")
@@ -863,7 +855,7 @@ def _team_add_member(
         run_id = ""
         team_label = ""
         try:
-            run_id = tm.get_member_run_id(window_id) or tm.get_team_run_id()
+            run_id = tm.get_member_run_id(window_id)
             team_label = (tm.get_team_label_by_run(run_id) if run_id else "") or tm.get_team_label()
         except Exception:
             pass
@@ -949,35 +941,22 @@ def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolR
 
     target_team = str(team_name or "").strip()
     if target_team:
-        # 限定目标团队：按 label 定位 run，只移除该 run 内的同名成员窗口
-        run_id, team_label = _resolve_target_run(tm, target_team)
-        if not team_label:
-            return ToolResult(
-                False,
-                error=f'团队「{target_team}」不存在：用 team_manage(action="list") 查看现存团队',
-            )
-        members = tm.get_members(run_id=run_id)
-        targets = [m.get("window_id", "") for m in members if m.get("agent_name") == agent_name]
-        targets = [t for t in targets if t]
-        if not targets:
-            return ToolResult(False, error=f'团队「{team_label}」中未找到名为「{agent_name}」的成员')
-        if window_id and window_id in targets:
-            return ToolResult(False, error="不能移除自己；如需退出请用 team_manage(action=leave)")
-        removed: list = []
-        for wid in targets:
-            removed.extend(mg.remove_member(window_id=wid))
+        target = _resolve_target_run(tm, target_team)
+        if isinstance(target, ToolResult):
+            return target
+        run_id, _ = target
     else:
-        if not window_id:
-            return ToolResult(False, error="非团队成员调用 remove 必须写 team_name（目标团队名）；不写则仅团队成员可移除本团队成员")
-        # 防呆：不能移除自己（退出用 team_manage(action=leave)）
-        try:
-            if tm.get_member_agent_name(window_id) == agent_name:
-                return ToolResult(False, error="不能移除自己；如需退出请用 team_manage(action=leave)")
-            if not tm.is_team_member(window_id):
-                return ToolResult(False, error="调用者不在团队成员表中：非成员移除成员必须写 team_name（目标团队名）；成员缺省操作本团队")
-        except Exception:
-            pass
-        removed = mg.remove_member(agent_name=agent_name)
+        if not window_id or not tm.is_team_member(window_id):
+            return ToolResult(False, error="非团队成员调用 remove 必须写 team_name（目标团队名）")
+        run_id = tm.get_member_run_id(window_id)
+    members = tm.get_members(run_id=run_id)
+    targets = [m["window_id"] for m in members if m.get("agent_name") == agent_name]
+    if window_id in targets:
+        return ToolResult(False, error="不能移除自己；如需退出请用 team_manage(action=leave)")
+    previous_leader = tm.get_leader_window_id(run_id=run_id)
+    removed = []
+    for wid in targets:
+        removed.extend(mg.remove_member(window_id=wid, run_id=run_id))
     if not removed:
         return ToolResult(False, error=f"未找到名为「{agent_name}」的团队成员")
 
@@ -998,14 +977,10 @@ def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolR
         lines.append("⚠ 被移除窗口的 UI 未同步（实时通道未就绪），左侧团队框可能残留。")
     elif removed:
         lines.append("被移除窗口的标签页已自动关闭。")
-    try:
-        new_leader = str(tm.get_leader_window_id() or "")
-        # 顶层 leader_window_id 无 run 维度，多团队并存时可能指向别队 leader；
-        # team_name 分支（跨团队管理）跳过该提示，避免误导。
-        if not target_team and new_leader and new_leader != window_id:
+    if previous_leader in targets:
+        new_leader = tm.get_leader_window_id(run_id=run_id)
+        if new_leader:
             lines.append(f"leader 已自动接任: {tm.get_member_agent_name(new_leader) or '?'}@{new_leader}")
-    except Exception:
-        pass
     return ToolResult(True, content="\n".join(lines))
 
 
@@ -1017,17 +992,17 @@ _TEAM_SEND_SCHEMA = {
     "type": "function",
     "function": {
         "name": "team_send_message",
-        "description": "向团队智能体发任务邮件(成员与非成员均可；对方串行执行并自动开始)。非成员发送标识为 user；团队外消息一律经 leader：非成员发给成员自动改投 leader 转交(发给 leader 直投)，群发整体改投。成员无法回复外部窗口，状态用 team_manage(action=list) 查。",
+        "description": "派发团队任务，对方自动串行执行。非成员以 user 身份发送，由队长转交；成员不能回复外部窗口，用 team_manage 查看状态。",
         "parameters": {
             "type": "object",
             "properties": {
                 "to_agent": {
                     "type": ["string", "array"],
                     "items": {"type": "string"},
-                    "description": "目标成员。单个=私聊(非成员发出自动经 leader 转交)；数组或 [\"*\"]=群发(* 仅本团队并跳过自己，跨团队写 角色@窗口ID；非成员群发改投目标团队 leader)。支持 agent_name 或 agent_name@window_id，用 team_manage(list) 查",
+                    "description": "角色名或角色@窗口ID；数组群发，* 仅本队且跳过自己",
                 },
                 "message": {"type": "string", "description": "消息内容"},
-                "task_id": {"type": "string", "description": "可选，关联本团队已有任务编号。普通沟通省略。"},
+                "task_id": {"type": "string", "description": "关联本队已有任务，普通沟通省略"},
             },
             "required": ["to_agent", "message"],
         },
@@ -1040,12 +1015,8 @@ _TEAM_MANAGE_SCHEMA = {
     "function": {
         "name": "team_manage",
         "description": (
-            "团队管理(action 分发)。"
-            "list=查成员(任何窗口可只读，返回 agent_name@window_id)；"
-            "create=建团队(team_name/team_role 必填，members 可选；leader 与成员全新建窗口，当前窗口不切标签)；"
-            "add=拉成员入队(异步开窗；默认本团队，非成员须写 team_name；agent_name/role 必填；queued/pending_window=已提交)；"
-            "remove=移出成员(agent_name 必填，同名全移除，不能移自己；非成员须写 team_name)；"
-            "leave=退出(leader 退出自动移交；指定团队须写 team_name)。用 list 确认登记后再派单。"
+            "管理团队。list=跨窗口只读，返 agent_name@window_id。create=为队长和成员新开窗口，不切标签。"
+            "add=异步开窗，待 list 确认再派单。remove=同名全移除，不能移自己。leave=队长自动移交。"
         ),
         "parameters": {
             "type": "object",
@@ -1055,11 +1026,11 @@ _TEAM_MANAGE_SCHEMA = {
                     "enum": ["list", "create", "add", "remove", "leave"],
                     "description": "操作类型",
                 },
-                "team_name": {"type": "string", "description": "create 必填：团队名(对外展示)。add/remove/leave 可选：目标团队名(非成员必写)"},
-                "team_role": {"type": "string", "description": "create 必填：团队定位(一句话职责与目标)"},
+                "team_name": {"type": "string", "description": "create 指定团队名；增删默认本团队，重名时用 run:完整运行ID"},
+                "team_role": {"type": "string", "description": "创建必填，职责与目标"},
                 "members": {
                     "type": "array",
-                    "description": "action=create 可选：初始成员角色清单 [{agent_name, description}]",
+                    "description": "创建时的初始成员",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1070,9 +1041,9 @@ _TEAM_MANAGE_SCHEMA = {
                         "required": ["agent_name"],
                     },
                 },
-                "agent_name": {"type": "string", "description": "action=add/remove 必填：角色名（系统中存在的子代理名）"},
-                "role": {"type": "string", "description": "action=add 必填：本次分工，用于权限推导与上下文注入"},
-                "model_profile": {"type": "string", "description": "action=add 可选：新成员使用的模型档案 ID"},
+                "agent_name": {"type": "string", "description": "增删必填，使用已有子代理名"},
+                "role": {"type": "string", "description": "添加必填，用于权限推导和上下文注入"},
+                "model_profile": {"type": "string", "description": "添加成员的模型档案 ID"},
             },
             "required": ["action"],
         },
@@ -1141,20 +1112,168 @@ def _team_manage_impl(tool_ctx, **kwargs):
     return ToolResult(False, error=f'未知 action: {action!r}。可用: list / create / add / remove / leave')
 
 
-def _team_task_impl(tool_ctx, action="", task_id=None, title=None, assignee=None, status=None, progress=None):
+_TASK_LIST_LIMIT = 20
+_TASK_TITLE_LIMIT = 160
+
+
+def _markdown_cell(value) -> str:
+    """转义 Markdown 清单中的特殊字符并保留单元格内容。"""
+    text = str(value if value is not None else "—").replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>")
+
+
+def _task_status_label(status: str) -> str:
+    return {
+        "pending": "待处理",
+        "in_progress": "进行中",
+        "blocked": "阻塞",
+        "completed": "已完成",
+    }.get(status, status or "—")
+
+
+def _format_task_list(tasks: list[dict], *, version: int, total: int, offset: int, has_more: bool, truncate_title: bool) -> str:
+    """用简洁 Markdown 列表展示任务，省去表格重复列名。"""
+    lines = [f"v={version} n={total} f={offset} m={str(has_more).lower()}"]
+    for task in tasks:
+        title = str(task.get("title", ""))
+        if truncate_title and len(title) > _TASK_TITLE_LIMIT:
+            title = title[:_TASK_TITLE_LIMIT].rstrip() + "…"
+        owner = task.get("owner", "")
+        window = task.get("window", "")
+        assignee = f"{owner}@{window}" if owner and window else owner or "未指派"
+        progress = task.get("progress")
+        progress_text = f"{progress}%" if progress is not None else "进度未知"
+        line = (
+            f"- {task.get('id', '')} {_markdown_cell(title)} · "
+            f"{_task_status_label(task.get('status', ''))} {progress_text} · {_markdown_cell(assignee)}"
+        )
+        completed_by = task.get("completed_by", "")
+        completed_window = task.get("completed_by_window", "")
+        if completed_by and (completed_by, completed_window) != (owner, window):
+            completed_by_label = f"{completed_by}@{completed_window}" if completed_window else completed_by
+            line += f" · 完成人 {_markdown_cell(completed_by_label)}"
+        if task.get("depends_on"):
+            dependencies = ",".join(task["depends_on"])
+            readiness = "已就绪" if task.get("ready") else "未就绪"
+            line += f" · 前置 {dependencies} {readiness}"
+        if task.get("blocked_reason"):
+            line += f" · 阻塞 {_markdown_cell(task['blocked_reason'])}"
+        if task.get("assignment_history"):
+            history = task["assignment_history"][-20:]
+            details = "; ".join(
+                f"{event.get('at', '')} {event.get('by', '')} "
+                f"{event.get('from_window', '')}→{event.get('to_window', '')}"
+                for event in history
+            )
+            if len(task["assignment_history"]) > 20:
+                details += f"; 更早记录 {len(task['assignment_history']) - 20}"
+            line += f" · 改派 {details}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _format_task_changes(snapshot: dict, *, since_version: int, offset: int, limit: int) -> str:
+    changes = snapshot.get("changes") or []
+    page = changes[offset : offset + limit]
+    lines = [
+        f"v={snapshot['version']} since={since_version} f={offset} "
+        f"m={str(offset + len(page) < len(changes)).lower()} "
+        f"r={str(not snapshot['changes_complete']).lower()}"
+    ]
+    for change in page:
+        action = "删除" if change.get("deleted") else "更新"
+        line = f"- v{change.get('version', '')} {change.get('id', '')} {action}"
+        task = change.get("task")
+        if task:
+            progress = task.get("progress")
+            progress_text = f"{progress}%" if progress is not None else "进度未知"
+            owner = task.get("owner", "")
+            window = task.get("window", "")
+            assignee = f"{owner}@{window}" if owner and window else owner or "未指派"
+            line += (
+                f" · {_markdown_cell(task.get('title', ''))} · "
+                f"{_task_status_label(task.get('status', ''))} {progress_text} · {_markdown_cell(assignee)}"
+            )
+            if task.get("depends_on"):
+                dependencies = ",".join(task["depends_on"])
+                readiness = "已就绪" if task.get("ready") else "未就绪"
+                line += f" · 前置 {dependencies} {readiness}"
+            if task.get("blocked_reason"):
+                line += f" · 阻塞 {_markdown_cell(task['blocked_reason'])}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _team_task_impl(
+    tool_ctx,
+    action="",
+    task_id=None,
+    title=None,
+    assignee=None,
+    status=None,
+    progress=None,
+    limit=None,
+    offset=0,
+    since_version=None,
+    depends_on=None,
+    blocked_reason=None,
+):
     wid = _resolve_window_id(tool_ctx)
     try:
         if action == "list":
-            data = _get_team_manager().get_team_tasks(wid)["items"]
+            if since_version is not None and any(value is not None for value in (task_id, status, assignee)):
+                raise ValueError("since_version 不能与 task_id / status / assignee 同时使用")
+            page_size = _TASK_LIST_LIMIT if limit is None else limit
+            if type(page_size) is not int or not 1 <= page_size <= 100:
+                raise ValueError("limit 必须是 1 到 100 之间的整数")
+            snapshot = _get_team_manager().get_team_tasks(
+                wid,
+                task_id=task_id,
+                status=status,
+                assignee=assignee,
+                limit=page_size,
+                offset=offset,
+                include_history=task_id is not None,
+                newest_first=True,
+                since_version=since_version,
+            )
+            items = snapshot["items"] or []
+            if since_version is not None:
+                content = _format_task_changes(snapshot, since_version=since_version, offset=offset, limit=page_size)
+            else:
+                content = _format_task_list(
+                    items,
+                    version=snapshot["version"],
+                    total=snapshot["total"],
+                    offset=offset,
+                    has_more=offset + len(items) < snapshot["total"],
+                    truncate_title=task_id is None,
+                )
+            return ToolResult(True, content=content)
+        elif action == "read_mail":
+            data = _get_team_manager().read_team_mail(
+                wid,
+                mail_id=task_id,
+                offset=offset,
+                limit=4000 if limit is None else limit,
+            )
         elif action in ("create", "update", "claim", "delete"):
             data = _get_team_manage().save_team_task(
-                wid, action=action, task_id=task_id, title=title, assignee=assignee, status=status, progress=progress
+                wid,
+                action=action,
+                task_id=task_id,
+                title=title,
+                assignee=assignee,
+                status=status,
+                progress=progress,
+                depends_on=depends_on,
+                blocked_reason=blocked_reason,
             )
         else:
-            raise ValueError("action 应为 list / create / update / claim / delete")
+            raise ValueError("action 应为 list / create / update / claim / delete / read_mail")
     except (ValueError, OSError) as exc:
         return ToolResult(False, error=str(exc))
-    return ToolResult(True, content=json.dumps(data, ensure_ascii=False))
+    return ToolResult(True, content=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
 def register(registry):
@@ -1164,25 +1283,37 @@ def register(registry):
             "type": "function",
             "function": {
                 "name": "team_task",
-                "description": "维护全队共享任务清单。创建或改派给他人会自动通知。空闲成员用 claim 认领；用 update 报进度。改派会通知原负责人并记录 assignment_history。完成回执 outcome=completed 表示本次完成；already_completed 表示此前已完成，按 completed_by 和 completed_at 汇报。completed 锁定任务，delete 按编号清理。",
+                "description": (
+                    "团队任务。list 返回紧凑 Markdown 清单，按最近更新读取 20 项；since_version 读取变更清单，m=true 时用 offset 翻页，r=true 时全量刷新。"
+                    "depends_on 设置前置项，未完成时任务不会开工。read_mail 用 task_id 传邮件编号分页读取完整正文。"
+                ),
                 "parameters": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": ["list", "create", "update", "claim", "delete"]},
-                        "task_id": {
+                        "action": {
                             "type": "string",
-                            "description": "update / claim / delete 必填，如 T-001。claim 由认领人自己调用",
+                            "enum": ["list", "create", "update", "claim", "delete", "read_mail"],
                         },
-                        "title": {"type": "string", "description": "创建必填，更新时可改名"},
-                        "assignee": {"type": "string", "description": "本团队角色或 角色@窗口ID，空字符串为待认领"},
+                        "task_id": {"type": "string", "description": "任务编号；read_mail 时为邮件编号"},
+                        "title": {"type": "string"},
+                        "assignee": {"type": "string", "description": "角色或 角色@窗口ID"},
                         "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
                         "progress": {
                             "type": "integer",
                             "minimum": 0,
                             "maximum": 100,
-                            "description": "实际进度百分比。显式提交 completed 自动记 100%",
                         },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 8000,
+                            "description": "列表 1-100 项；邮件 1-8000 字符",
+                        },
+                        "offset": {"type": "integer", "minimum": 0, "description": "跳过条数"},
+                        "since_version": {"type": "integer", "minimum": 0, "description": "list 读取此版本后的变更"},
+                        "depends_on": {"type": "array", "items": {"type": "string"}, "description": "前置任务编号"},
+                        "blocked_reason": {"type": "string", "description": "阻塞原因，最多 500 字"},
                     },
                 },
             },

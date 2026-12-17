@@ -30,6 +30,12 @@ from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QSplitterHandle
 # 点亮判定的样式表属性名（样式表作者用 QSplitterHandle[splitterHot="true"]）
 PROP_HOT = "splitterHot"
 
+# 应用级过滤器会收到每次绘制、布局和计时事件，先排除无需检查控件类型的事件。
+_CORNER_EVENTS = frozenset({
+    QEvent.ChildAdded, QEvent.Enter, QEvent.Leave,
+    QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+})
+
 # _find_corner 的返回：(handle_a, 索引_a, splitter_a, handle_b, 索引_b, splitter_b)
 Corner = Tuple[QSplitterHandle, int, QSplitter, QSplitterHandle, int, QSplitter]
 
@@ -106,6 +112,8 @@ class SplitterCornerController(QObject):
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
         et = event.type()
+        if et not in _CORNER_EVENTS:
+            return False
 
         # 拖动中：全局接管鼠标（grabMouse 保证事件都落到抓取控件上）
         if self._drag is not None:

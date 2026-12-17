@@ -1,0 +1,400 @@
+# -*- coding: utf-8 -*-
+"""历史会话 Web 页面及其宿主能力适配。"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from PyQt5.QtCore import QPoint, pyqtSignal
+from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+
+from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
+
+from .webui import WebUIPage
+
+
+_FILTER_ALL = "__all__"
+
+
+def _api(capability: str):
+    try:
+        return caps_for(capability)
+    except Exception:
+        return None
+
+
+class HistoryPage(WebUIPage):
+    """项目树历史页，前端由 view.js/view.css 渲染。"""
+
+    # 项目树是高频返回页面，窗口最小化或暂时切页时多保留一会儿，避免重启 Servo 后白屏。
+    _VIEW_RETENTION_MS = 120_000
+
+    closed = pyqtSignal()
+
+    def __init__(self, parent=None, context: dict | None = None):
+        self.context = context or {}
+        self._tab = "history"
+        self._filter = _FILTER_ALL
+        self._preferences: dict[str, Any] = {
+            "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent", "layout": "group"
+        }
+        self._member_lookup: dict[str, dict] = {}
+        super().__init__(parent)
+
+    @property
+    def card(self):
+        return self
+
+    def build(self) -> None:
+        self.emit("data", self._data())
+
+    def refresh(self) -> None:
+        self.emit("data", self._data())
+
+    def refresh_data(self) -> None:
+        self.refresh()
+
+    def show_card(self) -> None:
+        self.setVisible(True)
+        self.refresh()
+
+    def set_opacity(self, opacity: float) -> None:
+        try:
+            self.setWindowOpacity(max(0.0, min(1.0, float(opacity))))
+        except (RuntimeError, TypeError, ValueError):
+            pass
+
+    def open_project_selector(self) -> None:
+        self.emit("project-panel", True)
+
+    def collapse_project_selector(self) -> None:
+        self.emit("project-panel", False)
+
+    def refresh_project_selector_data(self) -> None:
+        self.refresh()
+
+    def set_current_project(self, project: str) -> None:
+        """窗口切项目（宿主 ``_on_project_selected`` 等入口驱动）。
+
+        旧卡片接口兼容：宿主三处切项目路径都会调本方法，缺失会让整条
+        ``_on_project_selected`` 在新建会话前中断（前端弹「操作未生效」）。
+
+        项目树默认视图是「全部项目」（``state.filter === filterAll``）；宿主
+        切项目不改变树范围，只有页面已聚焦某项目时才把过滤跟随到新项目
+        （保持旧卡片「过滤跟随窗口项目」的语义）。
+        """
+        project = str(project or "")
+        if not project or self._filter in (_FILTER_ALL, project):
+            return
+        self._filter = project
+        self.refresh()
+
+    @staticmethod
+    def _snapshot() -> dict:
+        reader = _api("window.current")
+        if not callable(reader):
+            return {}
+        try:
+            value = reader() or {}
+            return value if isinstance(value, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _project_names() -> list[str]:
+        for capability, method in (("project.read", "list"), ("session.history", "projects")):
+            api = _api(capability)
+            if api:
+                try:
+                    names = api[method]()
+                    if names:
+                        return sorted({str(name) for name in names if name})
+                except Exception:
+                    pass
+        return []
+
+    @staticmethod
+    def _relative_time(value: str) -> str:
+        if not value:
+            return ""
+        try:
+            return str(format_relative_time(value) or "")
+        except Exception:
+            return str(value)
+
+    @staticmethod
+    def _branch(path: str) -> str:
+        return os.path.basename(path.rstrip("/\\\\")) if path else ""
+
+    def _history_rows(self) -> list[dict]:
+        api = _api("session.history")
+        if not api:
+            return []
+        try:
+            records = api["list"](None, True) or []
+        except Exception:
+            return []
+
+        current_id = str(self._snapshot().get("session_id") or "")
+        self._member_lookup.clear()
+        rows = []
+        for record in records:
+            project = str(record.get("project") or "默认项目")
+            run_id = str(record.get("team_run_id") or "")
+            members = []
+            selected = str(record.get("session_id") or "") == current_id
+            for member in record.get("members") or []:
+                sid = str(member.get("session_id") or "")
+                name = str(member.get("agent_name") or member.get("title") or "团队成员")
+                key = sid or "team-member:" + ":".join(
+                    (run_id, str(member.get("window_id") or ""), name)
+                )
+                self._member_lookup[key] = dict(member)
+                members.append({"id": key, "name": name, "title": str(member.get("title") or "")})
+                selected = selected or bool(sid and sid == current_id)
+            rows.append({
+                "id": f"{run_id}:{project}" if run_id else str(record.get("session_id") or ""),
+                "title": str(record.get("team_name") or record.get("title") or "未命名会话"),
+                "desc": str(record.get("preview") or ""),
+                "project": project,
+                "branch": self._branch(str(record.get("worktree_path") or "")),
+                "team": run_id,
+                "members": members,
+                "selected": selected,
+                "pinned": bool(record.get("pinned", False)),
+                "meta": self._relative_time(str(record.get("last_time") or "")),
+            })
+        return rows
+
+    def _archived_rows(self) -> list[dict]:
+        api = _api("session.history")
+        if not api:
+            return []
+        try:
+            records = api["archived"]() or []
+        except Exception:
+            return []
+
+        rows = []
+        for record in records:
+            path = str(record.get("path") or "")
+            title = str(record.get("title") or "已归档会话")
+            preview = ""
+            last_time = str(record.get("last_time") or "")
+            if path:
+                try:
+                    data = json.loads(Path(path).read_text(encoding="utf-8"))
+                    messages = data.get("messages") or []
+                    title = str(data.get("title") or title)
+                    last_time = str(data.get("last_time") or data.get("saved_at") or last_time)
+                    preview = str(get_message_preview(messages) or "") if messages else ""
+                except (OSError, ValueError, TypeError):
+                    pass
+            rows.append({
+                "id": path or str(record.get("session_id") or title),
+                "path": path,
+                "title": title,
+                "desc": preview,
+                "project": str(record.get("project") or ""),
+                "branch": "",
+                "team": "",
+                "members": [],
+                "selected": False,
+                "pinned": False,
+                "meta": self._relative_time(last_time),
+            })
+        return rows
+
+    def _data(self) -> dict:
+        rows = self._archived_rows() if self._tab == "archived" else self._history_rows()
+        projects = self._project_names()
+        projects.extend(
+            str(row.get("project") or "") for row in rows
+            if row.get("project") and row.get("project") not in projects
+        )
+        projects = sorted(set(projects))
+        snapshot = self._snapshot()
+        project_api = _api("project.read")
+        if project_api:
+            try:
+                current = str(project_api["current"]() or "")
+                if current and current not in projects:
+                    projects.append(current)
+            except Exception:
+                pass
+        return {
+            "tab": self._tab,
+            "rows": rows,
+            "projects": projects,
+            "preferences": dict(self._preferences),
+            "windowId": str(snapshot.get("window_id") or ""),
+            "filter": self._filter,
+            "filterAll": _FILTER_ALL,
+            "finder": sys.platform == "darwin",
+        }
+
+    @staticmethod
+    def _result(ok: bool) -> dict:
+        return {"ok": bool(ok)}
+
+    def rpc_data(self) -> dict:
+        return self._data()
+
+    def rpc_switch_tab(self, tab: str = "history") -> dict:
+        if tab not in {"history", "archived"}:
+            raise ValueError("未知的历史会话页签")
+        self._tab = tab
+        return self._data()
+
+    def rpc_filter_project(self, value: str = _FILTER_ALL) -> dict:
+        self._filter = str(value or _FILTER_ALL)
+        return self._data()
+
+    def rpc_preferences(self, values: dict | None = None) -> dict:
+        if not isinstance(values, dict):
+            return self._result(False)
+        allowed = {"pinned", "folded", "hidden", "aliases", "sort", "layout"}
+        self._preferences.update({key: value for key, value in values.items() if key in allowed})
+        return self._result(True)
+
+    def rpc_new_session(self, project: str = "") -> dict:
+        if project:
+            api = _api("project.write")
+            switch = api.get("switch") if api else None
+            return self._result(bool(callable(switch) and switch(project)))
+        api = _api("session.manage")
+        return self._result(bool(api and api["new"]()))
+
+    def rpc_select(self, session_id: str = "") -> dict:
+        if not session_id:
+            return self._result(False)
+        member = self._member_lookup.get(session_id)
+        if member is not None:
+            api = _api("team.session")
+            selected = bool(api and api["enter_member"](member))
+        else:
+            api = _api("session.manage")
+            selected = bool(api and api["select"](session_id))
+        return self._result(selected)
+
+    def rpc_pin(self, session_id: str = "", pinned: bool = False) -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["set_pinned"](session_id, pinned)))
+
+    def rpc_move(self, session_id: str = "", project: str = "") -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["move_to_project"](session_id, project)))
+
+    def rpc_archive(self, session_id: str = "") -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["archive"](session_id)))
+
+    def rpc_team(self, action: str = "", run_id: str = "") -> dict:
+        api = _api("team.session")
+        fn = api.get(action) if api else None
+        return self._result(bool(callable(fn) and fn(run_id)))
+
+    def rpc_restore(self, path: str = "") -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["restore"](path)))
+
+    def rpc_delete_archived(self, path: str = "") -> dict:
+        api = _api("session.history.write")
+        return self._result(bool(api and api["delete_archived"](path)))
+
+    def rpc_import_sessions(self) -> dict:
+        api = _api("session.history.write")
+        if not api:
+            return self._result(False)
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "导入会话", "", "会话 JSON (*.json);;所有文件 (*)"
+        )
+        return self._result(all(bool(api["import"](path)) for path in paths) if paths else True)
+
+    def rpc_project(self, action: str = "", project: str = "") -> dict:
+        if action == "alias":
+            value, accepted = QInputDialog.getText(self, "重命名项目", "项目名称", text=project)
+            if accepted and value.strip():
+                api = _api("project.write")
+                rename = api.get("rename") if api else None
+                if not callable(rename) or not rename(project, value.strip()):
+                    return self._result(False)
+                new_name = value.strip()
+                for key in ("pinned", "folded", "hidden"):
+                    self._preferences[key] = [new_name if item == project else item for item in self._preferences[key]]
+                aliases = dict(self._preferences.get("aliases") or {})
+                aliases.pop(project, None)
+                self._preferences["aliases"] = aliases
+                if self._filter == project:
+                    self._filter = new_name
+            return self._result(True)
+        if action == "archive_chats":
+            return self._archive_project_chats(project)
+        api = _api("project.write")
+        fn = api.get(action) if api else None
+        if not callable(fn):
+            return self._result(False)
+        result = fn() if action in {"pick_folder", "import_archive"} else fn(project)
+        return self._result(bool(result))
+
+    def _archive_project_chats(self, project: str) -> dict:
+        if not project:
+            return self._result(False)
+        history = _api("session.history")
+        write = _api("session.history.write")
+        teams = _api("team.session")
+        if not history or not write:
+            return self._result(False)
+        rows = history["list"](project, True) or []
+        if not rows:
+            return self._result(True)
+        answer = QMessageBox.question(
+            self, "归档项目会话",
+            f"将归档“{project}”中的 {len(rows)} 条会话，是否继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return self._result(True)
+        ok = True
+        for row in rows:
+            run_id = str(row.get("team_run_id") or "")
+            if run_id and teams:
+                ok = bool(teams["archive"](run_id)) and ok
+            else:
+                ok = bool(write["archive"](str(row.get("session_id") or ""))) and ok
+        return self._result(ok)
+
+    def rpc_menu(self, id: int, x: float, y: float, width: int, items: list) -> None:
+        del width
+        from .tree_menu import PickerPopup, build_menu
+
+        menu = build_menu(self, items)
+        view = self.view
+        point = view.mapToGlobal(QPoint(round(x), round(y))) if view else self.mapToGlobal(QPoint(0, 0))
+        index = None
+        if isinstance(menu, PickerPopup):
+            menu.exec_(point)
+            index = menu.picked_index
+        else:
+            chosen = menu.exec_(point)
+            index = getattr(menu, "picked_index", None)
+            if index is None and chosen is not None:
+                index = chosen.data()
+            pending = getattr(menu, "pending_entries", None)
+            if pending:
+                # QMenu 里的超长条目被点击：收掉菜单，改为独立浮层承接（可搜索 + IME）
+                popup = PickerPopup(pending, self)
+                anchor = getattr(menu, "pending_point", None) or point
+                popup.exec_(anchor)
+                index = popup.picked_index
+        if index is not None:
+            self.emit("menu-choice", {"id": id, "index": int(index)})
+
+    def rpc_close(self) -> dict:
+        self.closed.emit()
+        self.hide()
+        return self._result(True)

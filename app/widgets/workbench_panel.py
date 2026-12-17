@@ -145,8 +145,10 @@ class WorkbenchPanel(QWidget):
         tab_bar_host.setObjectName("workbenchTabBarHost")
         tab_bar_host.setStyleSheet("background: transparent;")
         # FlowLayout：tab 多时自动折行；AlignRight 整体右对齐（每行独立计算）
+        # 上边距 2：标题栏高度已由宿主单独留空（mac 用 header spacer、其他平台用
+        # 外框上边距），这里再加 8 会叠成双重留白，页签离上方按钮明显过远。
         self._tab_bar_layout = FlowLayout(
-            tab_bar_host, spacing=2, alignment=Qt.AlignRight, margins=(10, 8, 8, 0)
+            tab_bar_host, spacing=2, alignment=Qt.AlignRight, margins=(10, 2, 8, 0)
         )
         root.addWidget(tab_bar_host)
         # 页签滑动指示器：与标题栏顶栏 tab 同款（先于任何按钮创建，天然垫在底层）

@@ -198,16 +198,26 @@ def _notify_changed(summary: str) -> None:
     except Exception as e:  # UI 未加载（纯后端调用等）：刷新通知可缺省
         logger.debug(f"[worktree_tools] UI 刷新通知未送达: {e}")
 
-def _request_switch(path: str, session_id: str = "") -> None:
+def _request_switch(path: str, session_id: str = "", scope: str = "project", window_id: str = "") -> None:
     """请求把发起会话的工作目录切到 path（emit → 主线程异步执行）。
 
     工具面没有 workdir.write / project.workdir 能力（catalog 标 _UI），切换
-    只能投递回主线程，由 WorktreeService 接收端按 session_id 定位发起会话
-    所在窗口后执行。session_id 必须透传：只带路径会让主线程拿「当时活跃
-    窗口」当目标，排队延迟期间用户浏览到别的项目页面就把路径写进错误项目。
+    只能投递回主线程，由 WorktreeService 接收端定位窗口后执行。
+
+    定位优先用 window_id：窗口生命周期内稳定；session_id 会随用户切会话而变
+    （实测建树后模型下一轮调用时窗口已换会话，按 session 查不到窗口，切换
+    静默失败、后续工具仍写主仓库）。两者都缺才放弃。
+
+    scope="session" 时只切该窗口 cwd（不写 project_workdir 表、不团队广播），
+    独立工作树模式据此实现会话级隔离。
     """
     try:
-        _load_get_bridge()().switchRequested.emit(os.path.abspath(path), session_id or "")
+        _load_get_bridge()().switchRequested.emit(
+            os.path.abspath(path),
+            session_id or "",
+            scope if scope in ("project", "session") else "project",
+            window_id or "",
+        )
     except Exception as e:  # UI 未加载：无主线程可投递
         logger.debug(f"[worktree_tools] 切换请求未送达（无 UI 事件循环）: {e}")
         raise
@@ -340,7 +350,12 @@ def _action_create(tool_ctx: dict, kwargs: dict) -> ToolResult:
     # 不切的话新工作树是个孤儿——模型还得再调一次才能进去干活。
     # 切换失败不回滚 create：工作树已建好，模型换 switch action 或手动切都行。
     try:
-        _request_switch(worktree_dir, (tool_ctx or {}).get("session_id") or "")
+        _request_switch(
+            worktree_dir,
+            (tool_ctx or {}).get("session_id") or "",
+            str(kwargs.get("scope") or "project"),
+            (tool_ctx or {}).get("window_id") or "",
+        )
     except Exception as e:  # noqa: BLE001 - UI 未就绪时切换请求可缺省
         logger.warning(f"[worktree_tools] 自动切换请求未送达: {e}")
     _notify_changed(f"created {worktree_dir}")
@@ -551,7 +566,12 @@ def _action_switch(tool_ctx: dict, kwargs: dict) -> ToolResult:
         return ToolResult(True, content=f"当前会话已在 {target_path}，无需切换")
 
     try:
-        _request_switch(target_path, (tool_ctx or {}).get("session_id") or "")
+        _request_switch(
+            target_path,
+            (tool_ctx or {}).get("session_id") or "",
+            str(kwargs.get("scope") or "project"),
+            (tool_ctx or {}).get("window_id") or "",
+        )
     except Exception as e:
         return ToolResult(False, error=f"切换请求投递失败（宿主 UI 未就绪）: {e}")
     tag = "主仓库" if target.is_main else f"工作树（分支 {target.branch}）"
@@ -591,14 +611,8 @@ _WORKTREE_MANAGE_SCHEMA = {
     "function": {
         "name": "manage_worktree",
         "description": (
-            "项目 git 工作树管理(action 分发)。"
-            "list=列全部工作树(路径/分支/领先落后/说明/冲突预判，标注主仓库、当前会话与 AI 创建)。"
-            "create=建工作树(必填 description 一句话说明用途)：默认基于 HEAD 新建 branch_name，已存在则挂载(base_branch 忽略)；"
-            "目录在主仓库 .worktrees/(dir_name 缺省用分支名，/ 转 -)；建完自动切会话工作目录。"
-            "remove=删工作树(prune→删分支，keep_branch=true 留分支)；有未提交改动默认拒绝(force=true 强删)；"
-            "不能删主仓库与当前会话所在工作树(先 switch 切走)。"
-            "merge=把工作树分支合回主仓库当前分支(双向 dirty 预检)：冲突时返回冲突文件与冲突块并保留现场(不 abort)，解决后提交。"
-            "switch=切换当前会话工作目录到指定工作树或主仓库根(异步生效)。"
+            "管理 Git 工作树。list=状态+冲突预判；create=新建或挂载已有分支并切换；switch=异步切换；"
+            "remove=禁删主树/当前树；merge=合入主仓库当前分支，两侧先查未提交改动，冲突留现场，解决后提交。"
         ),
         "parameters": {
             "type": "object",
@@ -606,37 +620,44 @@ _WORKTREE_MANAGE_SCHEMA = {
                 "action": {
                     "type": "string",
                     "enum": ["list", "create", "remove", "merge", "switch"],
-                    "description": "list=列出；create=创建；remove=删除；merge=合并回主仓库；switch=切换会话工作目录",
+                    "description": "工作树操作",
                 },
                 "path": {
                     "type": "string",
-                    "description": "工作树路径或主仓库路径；remove/merge/switch 必填，list 在会话工作目录失效时用它兜底定位仓库",
+                    "description": "remove/merge/switch 必填；list 可用于工作目录失效时定位",
                 },
-                "branch_name": {"type": "string", "description": "create 必填：分支名(已存在则挂载)"},
+                "branch_name": {"type": "string", "description": "create 必填，已存在则挂载"},
                 "description": {
                     "type": "string",
-                    "description": "create 必填：一句话说明用途(≤60 字)，显示在工作树页",
+                    "description": "create 必填，用途 ≤60 字",
                 },
                 "base_branch": {
                     "type": "string",
-                    "description": "create 可选：新分支起点(分支名/提交/标签)，缺省 HEAD",
+                    "description": "新分支起点，默认 HEAD",
                 },
-                "dir_name": {"type": "string", "description": "create 可选：目录名，缺省用分支名(/ 转 -)"},
+                "dir_name": {"type": "string", "description": "目录名，默认分支名，/ 转 -"},
+                "scope": {
+                    "type": "string",
+                    "enum": ["project", "session"],
+                    "description": (
+                        "创建或切换：project 持久化并同步窗口（默认）；session 仅本窗口，独立模式必选"
+                    ),
+                },
                 "keep_branch": {
                     "type": "boolean",
-                    "description": "remove 可选：true=留分支只删目录",
+                    "description": "移除时保留分支，默认删分支",
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "remove 可选：true=强删(含未提交改动与未合分支)",
+                    "description": "强删含未提交改动的工作树，默认拒绝",
                 },
                 "target_branch": {
                     "type": "string",
-                    "description": "merge 可选：目标分支，须为主仓库当前分支",
+                    "description": "须为主仓库当前分支",
                 },
                 "message": {
                     "type": "string",
-                    "description": "merge 可选：合并提交信息，缺省 git 默认",
+                    "description": "合并提交说明，默认由 Git 生成",
                 },
             },
             "required": ["action"],

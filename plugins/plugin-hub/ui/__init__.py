@@ -25,13 +25,13 @@ def register_ui(registry):
     for key in [k for k in sys.modules if k.startswith(prefix)]:
         del sys.modules[key]
 
-    from .hub_card import PluginHubCard
+    from .page import PluginHubPage
 
     try:
         registry.register_floating_card(
             plugin_name=_PLUGIN_NAME,
             card_id="plugin-hub",
-            widget_class=PluginHubCard,
+            widget_class=PluginHubPage,
             container="left",
             title="插件扩展",
             default_visible=False,

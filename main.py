@@ -114,9 +114,26 @@ for _env_key in ("QSG_RHI", "QSG_RHI_BACKEND"):
 # AttributeError（menu.py:764 item 为 None）。必须早于任何菜单实例化，
 # 机理与调用时机见 app/core/infra/qfluentwidgets_compat.py。
 try:
-    from app.core.infra.qfluentwidgets_compat import patch_qfluentwidgets_menu
+    from app.core.infra.qfluentwidgets_compat import (
+        patch_qfluentwidgets_icon_cache,
+        patch_qfluentwidgets_menu,
+    )
 
     patch_qfluentwidgets_menu()
+    # 图标缓存：上游 icon(color=) 每次都 QDomDocument 解析 SVG 并新建
+    # SvgIconEngine，主题切换时每个彩色图标重走一遍（实测单次 52.6ms）。
+    patch_qfluentwidgets_icon_cache()
+except Exception:
+    pass
+
+# ========== qframelesswindow macOS 标题栏缺陷补丁 ==========
+# 上游 paintEvent 每帧都重跑 7 次 AppKit 调用设置幂等窗口属性；用户点最大化
+# /还原时窗口重绘多帧，实测主线程阻塞 513~537ms。补丁加幂等缓存，机制见
+# app/core/infra/qframelesswindow_compat.py。非 macOS 平台为空操作。
+try:
+    from app.core.infra.qframelesswindow_compat import patch_qframelesswindow_mac
+
+    patch_qframelesswindow_mac()
 except Exception:
     pass
 
@@ -188,25 +205,20 @@ _startup_mark_stderr("shell_patches_and_hooks")
 
 
 # ========== 内存诊断开关 ==========
-# 设为 False 可禁用所有 [MEM] 诊断日志和 mem_diag.log 文件
-# 关闭后 Worker 内也不再执行内存快照和自适应 GC 日志
+# 设为 True 可强制开启所有 [MEM] 诊断日志和 mem_diag.log 文件
+# 源码运行也可用环境变量临时开启：DRIFOX_MEM_DIAG=1 python main.py
+# 打包版由 perf_jsonl.env_flag 统一门卫恒关，环境变量撬不开
 MEM_DIAG_ENABLED = False
-
-# 同步给 Worker（Worker 读取 MEM_DIAG 环境变量）
 if MEM_DIAG_ENABLED:
-    os.environ["MEM_DIAG"] = "1"
-else:
-    os.environ.pop("MEM_DIAG", None)  # 不设任何值，Worker 默认启用
+    os.environ["DRIFOX_MEM_DIAG"] = "1"
 
 # ========== tracemalloc 深度追踪 ==========
-# 当 MEM_DIAG_ENABLED=True 且需要定位具体内存分配热点时，设为 True
+# 当内存诊断开启且需要定位具体内存分配热点时，设为 True
 # 会增加运行时开销，仅在排查时开启
-# 可通过命令行 MEM_TRACE=1 python main.py 临时覆盖
+# 也可用命令行临时覆盖：DRIFOX_MEM_TRACE=1 python main.py
 MEM_TRACE_ENABLED = False
 if MEM_TRACE_ENABLED:
-    os.environ["MEM_TRACE"] = "1"
-else:
-    os.environ.pop("MEM_TRACE", None)
+    os.environ["DRIFOX_MEM_TRACE"] = "1"
 
 # 添加项目根目录到 Python 路径
 project_root = os.path.dirname(os.path.abspath(__file__))
@@ -388,9 +400,10 @@ def main():
 
     _install_wheel_guard(app)
 
-    # 🧯 qfluentwidgets ScrollBar 事件类型混淆守卫：底层合成事件可能出现
-    # 「动态类型 QWheelEvent + type=Resize」的错位对象，库内 eventFilter
-    # 直接 e.size() 会崩（2026-11-02 两连发）。详见 app/utils/scrollbar_guard.py。
+    # 🧯 qfluentwidgets 事件类型混淆守卫：底层事件可能出现「包装类型与
+    # type() 错位」的对象——Resize/Wheel 取错接口、DynamicPropertyChange
+    # 取 propertyName() 均会崩（2026-11-02、2026-12-13 复发）。详见
+    # app/utils/scrollbar_guard.py。
     from app.utils.scrollbar_guard import install_guard as _install_scrollbar_guard
 
     _install_scrollbar_guard()
@@ -545,7 +558,7 @@ def main():
         from app.core.infra.telemetry.perf_jsonl import env_flag
 
         diagnostics = env_flag("DRIFOX_HANDLE_TRACE") or env_flag("DRIFOX_GOVERNOR_TRACE")
-        rss_sampler.ensure_started(interval_s=3 if diagnostics else 45)
+        rss_sampler.ensure_started(interval_s=3 if diagnostics else 15)
 
         # 预热纯 Qt 块级渲染器（仅灰度开启时）。
         # [PERF] markdown_block_viewer 已从启动关键路径移除（延迟导入），
@@ -869,23 +882,9 @@ def main():
         tm.remove_boot_placeholder()
         tm._mark_first_window_ready()
         _probe_dump()
-        # [T24] openai 资源预导入推迟到此处（原在 QApp 就绪处）：预热线程的
-        # 串行 import 与主线程 main_widget 级联 import 争 Python import 锁，
-        # 实测拖慢主线程 26%。singleShot(0) 保证不阻塞首帧后的第一次交互；
-        # 预热失败不得阻塞启动。
-        def _preload_openai_resources():
-            try:
-                from app.utils.http_client import preload_openai_resources_async
-
-                preload_openai_resources_async()
-                logger.debug("[Startup] openai resources 子模块预导入已转后台线程（首窗就绪后）")
-            except Exception:
-                logger.exception("[Startup] openai resources 预导入失败（非致命）")
-
-        # 已配置模型的窗口保留首条消息预热。空配置时由首次构造客户端的
-        # worker 通过同一把锁加载 SDK，浏览历史无需常驻端点模型。
-        if Settings.get_instance().llm_saved_providers.value:
-            QTimer.singleShot(0, _preload_openai_resources)
+        # openai SDK 不在启动期预导入：build_openai_client 首次构造客户端时
+        # 在同一把锁下按固定顺序加载 resources（防多线程首导死锁），
+        # 未发起对话前不占常驻内存。
 
         # 首窗就绪后在后台准备插件和技能索引，首次展示直接复用结果。
         # MCP 传输 SDK 由连接线程按需加载，未启用服务器时无需预热。
@@ -1031,10 +1030,47 @@ def main():
     # 调度：主窗口先创建 → 再弹窗 → 最后执行延迟启动
     QTimer.singleShot(0, _show_popup)
     QTimer.singleShot(0, _deferred_startup)
-    # [PERF #37 条 3 分支 B] 已配置同步的用户「进软件就开始同步」：首帧稳定后
-    # 8s 自动启用 ConfigSyncService（原唯一入口是点设置才构造的 GiteeCard，
-    # 冷启动不点设置永不自动同步）。未绑定零网络；与卡片 _auto_enable_sync
-    # 共用 auto_enable_if_bound 幂等（_state 判重），绝不双拉线程。
+
+    # 启动期常驻对象移入永久代（gc.freeze）：全代 GC 的成本与扫描对象数
+    # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上
+    # 百万级，实测主线程阻塞 524ms（2026-12-13 03:00:15 watchdog，栈顶
+    # gc.collect()）。freeze 后同样规模的运行期对象全代 10.8ms → 0.8ms。
+    # 延迟 8s 是安全边界：必须晚于首帧与一次全代回收，否则启动期临时对象
+    # 会被冻进永久代变成真泄漏。见 app/core/infra/memory_governor.py。
+    def _freeze_startup_objects() -> None:
+        try:
+            from app.core.infra.memory_governor import freeze_startup_objects
+
+            frozen = freeze_startup_objects()
+            logger.debug(f"[GC] 启动期常驻对象已 freeze: {frozen} 个")
+        except Exception:
+            logger.warning("[GC] freeze_startup_objects 失败", exc_info=True)
+
+    QTimer.singleShot(8000, _freeze_startup_objects)
+
+    # SVG 图标预热：首次 AppIcon.paint 实测 50.8ms（QtSvg 首次加载 +
+    # QSvgRenderer 首次解析 SVG），发生在用户第一次点发送/停止按钮时，
+    # 表现为「第一次点发送卡一下」。提前渲染一次把成本移到启动后空闲期。
+    # ⚠️ 不能放后台线程：QPixmap/QPainter 只能在 GUI 线程使用。
+    def _preheat_svg_icons() -> None:
+        try:
+            from PyQt5.QtCore import Qt
+            from PyQt5.QtGui import QColor, QPainter, QPixmap
+            from app.utils.app_icon import AppIcon
+
+            icon = AppIcon.SEND.icon(color=QColor("#ffffff"))
+            pm = QPixmap(23, 23)
+            pm.fill(Qt.transparent)
+            painter = QPainter(pm)
+            try:
+                icon.paint(painter, 0, 0, 23, 23)
+            finally:
+                painter.end()
+        except Exception:
+            logger.debug("[Startup] SVG 图标预热失败（非致命）", exc_info=True)
+
+    QTimer.singleShot(1500, _preheat_svg_icons)
+    # 首帧后恢复已连接的个人账户，和主窗口恢复路径共用幂等守卫。
     def _auto_start_config_sync():
         try:
             from app.core.sync.config_sync import auto_enable_if_bound

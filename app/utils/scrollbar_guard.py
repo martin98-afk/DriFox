@@ -11,6 +11,10 @@
 - 2026-11-05，ExpandBorderWidget.eventFilter（expand_setting_card.py:170）
   同一条判断、同一个崩法：
   ``AttributeError: 'QMouseEvent' object has no attribute 'size'``
+- 2026-12-13，CustomStyleSheetWatcher.eventFilter（style_sheet.py:244）
+  ``e.type() == DynamicPropertyChange`` 后调 ``e.propertyName()`` 崩：
+  ``AttributeError: 'QEvent' object has no attribute 'propertyName'``
+  同一秒 6 次（会话卡片 deleteLater 与插件 UI 挂载期间）。
 
 即事件的 Python 包装类型与 ``type()`` 字段来自不同对象。实测（
 tmp 复现脚本）机制是**悬垂 wrapper**：Python 侧长期持有某个事件对象后，
@@ -40,11 +44,15 @@ Qt 自身只信 type 字段、对 Resize 盲转 ``QResizeEvent*``——同样的
 2. **ScrollBar / SmoothScrollDelegate 类级补丁**（2026-11-02 的旧防线，
    保留）：应用级过滤器只覆盖经过 ``QApplication::notify`` 的分发路径，
    monkeypatch 兜住旁路调用与直接实例调用的场景。
+3. **CustomStyleSheetWatcher 类级补丁**（2026-12-13）：这类错位不能靠应用级
+   过滤器吞掉——watcher 收到属性变化后要重刷自定义 QSS，吞掉会丢样式。
+   错位时属性名不可读，补丁改为「widget 带 light/darkCustomQss 任一 key
+   就保守重刷一次」，与原逻辑命中 key 的刷新等价。
 
-两处放行都是「少重定位/少滚动一次」，下一个真事件补回，交互代价为零。
+前两处放行都是「少重定位/少滚动一次」，下一个真事件补回，交互代价为零。
 """
 
-from PyQt5.QtCore import QEvent, QObject
+from PyQt5.QtCore import QDynamicPropertyChangeEvent, QEvent, QObject
 from PyQt5.QtGui import QInputEvent, QResizeEvent, QWheelEvent
 from PyQt5.QtWidgets import QApplication
 from qfluentwidgets.components.widgets.scroll_bar import ScrollBar, SmoothScrollDelegate
@@ -103,6 +111,43 @@ def _patch_delegate_filter(cls) -> None:
     cls.eventFilter = _safe_eventFilter
 
 
+def _patch_custom_qss_watcher() -> None:
+    """CustomStyleSheetWatcher 动态属性事件错位防御（2026-12-13）"""
+    from qfluentwidgets.common.style_sheet import (
+        CustomStyleSheet,
+        CustomStyleSheetWatcher,
+        addStyleSheet,
+    )
+
+    if getattr(CustomStyleSheetWatcher.eventFilter, "_drifox_guarded", False):
+        return
+
+    original = CustomStyleSheetWatcher.eventFilter
+
+    def _safe_eventFilter(self, obj, e):
+        if (
+            e.type() == QEvent.DynamicPropertyChange
+            and not isinstance(e, QDynamicPropertyChangeEvent)
+        ):
+            # 包装错位：propertyName() 不可读（AttributeError）。事件语义上仍是
+            # 某次 setProperty，只是属性名丢失；原逻辑只关心 light/darkCustomQss，
+            # 这里改为「widget 带任一 key 就重刷」——addStyleSheet 内部有样式串
+            # 比较短路，其他属性变化重刷无副作用。
+            try:
+                if obj is not None and (
+                    obj.property(CustomStyleSheet.LIGHT_QSS_KEY)
+                    or obj.property(CustomStyleSheet.DARK_QSS_KEY)
+                ):
+                    addStyleSheet(obj, CustomStyleSheet(obj))
+            except RuntimeError:
+                pass  # obj 在分发途中被销毁
+            return False
+        return original(self, obj, e)
+
+    _safe_eventFilter._drifox_guarded = True
+    CustomStyleSheetWatcher.eventFilter = _safe_eventFilter
+
+
 def install_guard() -> None:
     """安装事件类型守卫（幂等）
 
@@ -117,3 +162,4 @@ def install_guard() -> None:
 
     _patch_scrollbar_filter(ScrollBar)
     _patch_delegate_filter(SmoothScrollDelegate)
+    _patch_custom_qss_watcher()

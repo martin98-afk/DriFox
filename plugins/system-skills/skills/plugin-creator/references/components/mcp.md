@@ -10,21 +10,21 @@ description: MCP（服务器配置）开发指南——文件位置、两种接�
 <plugin>/.mcp.json
 ```
 
+顶层必须是 `mcpServers` 字典（键为服务器名），**不是** `servers` 数组。写成数组会让宿主解析失败、设置页里整组服务器消失。
+
 ### 方式一：外部子进程 server
 
 ```json
 {
-    "servers": [
-        {
-            "name": "my-server",
-            "command": "python",
-            "args": ["-m", "my_mcp_server"],
-            "env": {
-                "API_KEY": "${API_KEY}"
-            },
-            "description": "MCP 服务器说明"
-        }
-    ]
+  "mcpServers": {
+    "my-server": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["-m", "my_mcp_server"],
+      "env": { "API_KEY": "your-key" },
+      "enabled": true
+    }
+  }
 }
 ```
 
@@ -53,19 +53,18 @@ register_mcp("browser", my_handler, tools=MCP_TOOLS)
 
 ```json
 {
-    "servers": [
-        {
-            "name": "browser",
-            "type": "http",
-            "url": "${LOCAL_MCP}/browser",
-            "description": "进程内 browser 工具"
-        }
-    ]
+  "mcpServers": {
+    "browser": {
+      "type": "http",
+      "url": "${LOCAL_MCP}/browser",
+      "enabled": true
+    }
+  }
 }
 ```
 
 - 宿主连接前把 `${LOCAL_MCP}` 替换为 gateway 运行时地址 `http://127.0.0.1:<port>/mcp`（端口 `:0` 由 OS 分配）
-- `name` 必须与注册时的 server_name 一致（gateway 按路径尾段分发）
+- 字典键必须与注册时的 server_name 一致（gateway 按路径尾段分发）
 
 ### 参考
 

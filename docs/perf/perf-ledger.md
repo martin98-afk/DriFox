@@ -11,6 +11,209 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-17 Servo 内存压力闸门改用物理占用
+
+macOS Servo / Metal 进程的 RSS 会漏计大量图形资源。本机采样中，Python RSS 为 971 MiB、共享 Servo 宿主 RSS 为 645 MiB；对应的 phys_footprint 分别为 1,244 MiB 和 2,401 MiB。此前 RSS 阈值均未达到，内存压力回收不会运行。
+
+压力闸门现在按 macOS 物理占用判定，其它平台保留 RSS，原始 RSS 快照继续提供原有指标。Renderer 占用超过 800 MiB 后，活跃窗口会回收距视口至少 4 批的离屏卡片，非活跃窗口至少 2 批，视口内及流式页面仍受保护。压力采样和 UI 回收检查均从 45 秒缩短至 15 秒。新增采样器和压力闸门回归覆盖跨平台回退、RSS 与 footprint 分离、陈旧快照、超阈值且 RSS 未超阈值的场景。
+
+macOS 按子进程分别读取的 footprint 相加可能重复计入共享图形资源，因此它适合触发保守的离屏回收，不等同于精确的应用树总内存。该改动让压力判据能识别实测到的图形负载，最终可回收量仍取决于视口保护范围及 Servo 是否释放已卸载页面的资源。
+
+### 2026-12-15 消息卡片折叠与切页恢复
+
+聊天列表由 Qt 控制纵向滚动。整卡按没有限高的 `body.offsetHeight` 加 2 个逻辑像素排版，独立查看页仍读 `scrollHeight`。取消长回复的分段绘制时，网页和 Qt 都回到上一次确认的起点。快速切页保留卡片，持续隐藏 500 毫秒后再回收可重建的批次。
+
+离屏 Servo 回放中，在约 3048 像素高的正文后加入 710 像素的隐藏绝对定位元素，原滚动高度升至 3758 像素。修复后卡片按正文高度落位，折叠、改宽和恢复后，最后一条追问与卡片页脚相距约 19 个逻辑像素。回归用例见 `tests/ui/test_compact_group_scroll.py`，同时核对网页坐标、Qt 绘制起点和末行像素。
+
+单独测量页面测高开销时，把 120 个含代码正文的容器追加到合成回复，禁用控制台转发，交替执行保留与跳过内层滚动检查的两版 `reportHeight`。每组 40 次，交错 10 轮，本地每次测量约从 0.22 毫秒降至 0.05 毫秒。此项不含跨进程传输、Qt 布局和屏幕合成。
+
+### 2026-12-12 插件市场打开卡顿：首帧阻塞 279ms → 60.8ms（主仓库实测）
+
+**现象**：点击侧栏打开插件市场（`plugin-marketplace` 浮动卡，full 覆盖层）时主线程一次性阻塞。稳态数据（主仓库 `.drifox` + 用户插件环境，8ms 心跳口径）：
+| 项 | 优化前 | 优化后 |
+|---|---:|---:|
+| 首次打开 max 阻塞 | 279.1ms | **60.8ms** |
+| long task（>50ms） | 2 次 | 1 次 |
+| 同步段 toggle | 28~36ms | 26.5ms |
+| 干净数据环境（工作树） | 49.4ms / 0 次 | **33.9~43.5ms / 0 次** |
+
+**根因（按贡献）**：
+1. **超大位图图标主线程解码 258ms**：用户插件 `ponytail/assets/logo.png` 5422×6201 / 567KB，PNG 解码不支持按目标尺寸抽稀，`QImageReader.setScaledSize` 无效。
+2. **图标渲染重复**：原 SVG 每次 `QSvgWidget.load` 3.6ms/个（26 个 93ms）；位图每次解码+缩放 2.4ms/个。
+3. **一次性建卡**：探索页 18 张 `_ExploreCard` × 2.3ms = 88ms、首批 16 行同步建 43ms；行渲染帧预算原为 60ms（本身就允许一次 60ms 阻塞）。
+4. **首次性 C++/QSS 成本**：qfluentwidgets `StyleSheetManager` 首次 `getStyleSheetFromFile` 53ms（polish 时才读）、`StrongBodyLabel` 首建 51ms、首个 `TransparentPushButton`+筛选 QSS 50ms、`QNetworkAccessManager` 首建 55ms。
+5. **调试日志**：`[DEBUG-mp]` 每次渲染写盘实测 52.9ms。
+
+**改动**（`plugins/plugin-marketplace/ui/`）：
+- `_squircle_avatar.py`：图标渲染统一走 `_render_icon_image`（纯 QImage，可跨线程）+ `_scaled_icon_pixmap` 按 (路径, mtime, 尺寸, dpr) 缓存；SVG 用 QSvgRenderer 一次渲好；>300KB 位图走 `QThreadPool` 后台渲染，先显示缩写头像、完成后 signal 回主线程回填并写缓存。
+- `cards.py`：`_RENDER_FRAME_BUDGET_MS` 60→12、新增 `_EXPLORE_FRAME_BUDGET_MS=12`；探索卡填充改**全局队列**（跨分组共享帧预算，原来按分组各自分帧会在同一帧叠加 3×16ms）。
+- `ui/__init__.py`：`register_ui` 时挂 1.5s 空闲预热 `_warm_plugin_ui_do`——NAM、QtSvg 图标渲染、`_ExploreCard`/`_PluginRow`（含已安装/更新/搜索高亮三种分支）/`_ExploreGridSection`/`TransparentPushButton+筛选 QSS`，并对全部子控件 `ensurePolished()`（StyleSheetManager 首次读 QSS 在 polish 路径）。
+- 删除 `_render_plugins`/ctor/show_card/`_start_load` 的 `[DEBUG-mp]` 计时日志（merge-diff 三条保留）。
+
+**验证**：
+- 首次打开（主仓库）：279.1 → 60.8ms；工作树干净数据：49.4 → 33.9/43.5ms、long 0。
+- 图标视觉：改动前后 48k 图标渲染 PNG 像素差异 1.37%（仅抗锯齿，形状/尺寸/位置一致）；异步回填验证 303 个可见图标 = 162 真实图标 + 141 头像兜底、pending 0。
+- 回归：`tests/perf/test_marketplace_scroll_blit.py`、`tests/core/test_ui_plugin_registry.py`（13 failed 为存量基线，主仓库同数）。
+
+**剩余**：主仓库单次 ~52ms 落在首批行首个 `QProgressBar` 创建（C++ 样式引擎首次，预热构造同一控件未消除，疑为 QSS chunk 首次解析）。下一步可把首批行渲染再延后一拍或把进度条 QSS 改为对象名选择器（走已预热的全局样式）。
+
+### 2026-12-12 超长单卡历史加载：首帧建块分片，1.35s 阻塞降到 79ms（残留为冷导入）
+
+**现象**（`benchmarks/bench_scene_fluency.py --scenes history --live`，48k 单卡会话）：切到该会话时同步 `_reconcile` 一次建 377 块，long task 2 次 / 累计阻塞 **1350.6ms** / 单次 max 1242.6ms。
+
+**首帧拆解**（`--instrument-blocks`，`layout` 场景新增 `first render` 打点）：
+| 项 | 次数 | 累计 | 平均 |
+|---|---:|---:|---:|
+| 首帧 `set_markdown` 总计 | 1 | 385~434ms | — |
+| `reconcile_widgets` | 1 | 369ms | — |
+| └ `_build_block_widget` | 377 | 209ms | 0.55ms/块 |
+| `parse_blocks` | 1 | 15.3ms | — |
+| `_md_to_html` | 3 | 14.4ms | — |
+| `_block_key` | 754 | 0.6ms | 0.001ms |
+
+**优化**（`MarkdownBlockViewer`）：非流式首帧且正文 ≥4000 字符、≥40 块时进入分片建块——**按时间预算而非固定块数**：每拍构建到累计 16ms（`_PAGED_BUDGET_MS`）即让出事件循环，块大少建、块小多建（固定 12 块/拍时，代码块密集批仍会冲到 53ms）。追加语义与 `reconcile_widgets` 空表分支一致（slot/fp 直接 append），不走 reconcile 避免每拍 O(n) 重扫。`refresh_theme`/`_perform_update` 等任何整段 `_reconcile` 会先取消分片。`MessageCard.is_layout_height_settled` 对分片未完成的 Qt viewer 判 False，避免回收器取到偏矮的中间高度（滚轮跳动）。
+
+**冷启动预热**（`markdown_block_viewer.warmup_qt_renderer`）：首个 `CodeBlockWidget` 构造 53ms（pygments 高亮编译 + QTextEdit 首次创建 + SVG 图标渲染 + 字体发现），不预热会在首帧计一次长任务。`main_widget` 在 deferred queue 注册 idle 任务（1500ms）预热，预热本身 238ms（不阻塞可见首屏）；`_qt_renderer_enabled()` 关闭时不执行。实测预热后 48k 流式场景 **long=0 / blocked=0ms**（未预热时 1 次 87ms）。验证：主窗 show 后 pump 3s 检查 `_WARMUP_DONE=True`、`qt_renderer_warmup` 已入队。
+
+**A/B（同命令、live、rounds 2）**：
+| 场景 | 同步建块 | 分片建块 |
+|---|---:|---:|
+| history long / 阻塞 | 2 次 / 1350.6ms（max 1242.6） | **1 次 / 79.1ms（max 79.1）** |
+| history p95 | 19.2ms | 34.4ms（分片期每拍有布局尾随） |
+| switch / scroll long | 0 / 0 | **0 / 0** |
+
+分片后残留的 1 次 79ms 阻塞栈为 `_make.py` attrs 类生成与 `importlib.metadata.entry_points`——进程内首次触发的模块冷导入，非渲染成本。
+
+**正确性**：
+- 48k 卡离屏实拍（独立脚本，dev 同步版 vs 分片版）：viewer 高度 39333、377 块、PNG **MD5 相同**。
+- `tests/perf/test_paged_first_render.py`：分片最终块序列与每块文本内容与同步版严格一致（高度不比绝对值：pytest 缺字体目录，且代码块 6px 滚动条高度受建块时序影响）。
+- 回归：分片 + 高度缓存 + 回收 + 流式几何共 7 passed / 5 skipped。
+
+**已知边界**：分片只覆盖「非流式首帧 + 走 body/side 分流路径」；`mode.plan` / `mode.grouped` 分支与主题切换重建仍同步一次性建块（低频，未处理）。
+
+### 2026-12-12 正文块控件拆解：QLabel heightForWidth 全量重排是单次布局主成本
+
+**拆解手段**（`benchmarks/bench_scene_fluency.py` 新增 `--instrument-blocks`、`--layout-iters`、`layout` 场景与消融）：
+- 块控件虚方法插桩必须**子类替换模块级类符号**：Qt 的 `sizeHint/heightForWidth/resizeEvent` 由 C++ 虚分派，运行时 `setattr` 进不了 vtable；替换 `markdown_block_viewer` 内类名后 `_build_block_widget` 按全局名取到探针子类（已验证 `{'sizeHint':1,'heightForWidth':2,'resizeEvent':1}`）。
+- 函数级插桩（`parse_blocks` / `_parse_blocks_incremental` / `_slot_items` / `reconcile_widgets` / `_block_key` / `_build_block_widget`）+ `layout` 场景消融（逐类 hide/缩短）。
+
+**48k 纯 Qt 卡（377 块 = 189 RichTextLabel + 188 CodeBlockWidget）单次正文布局拆解**：
+| 项 | 次数/拍 | 累计/拍 | 说明 |
+|---|---:|---:|---|
+| 正文布局总耗时（宽 ±1px） | 1 | 6.1ms | 全部块都收到 resize |
+| `RichTextLabel.heightForWidth` | 9.4 | 0.35ms | 平均 37µs/次 |
+| `CodeBlockWidget.resizeEvent` | 188 | 0.16ms | 平均 0.9µs/次 |
+| 0ms 高度定时器尾随（`_update_height`） | 188 | 0.71ms | `document().size()`，代码块内容小 |
+| 消融：全部块 hide | — | 0.0ms | 布局成本 = 块数驱动 |
+| 消融：正文改短文本 | — | 8.0ms（≈基线） | **文本长度不是布局成本来源**；成本在「每块几何处理」 |
+
+**流式真实路径（48k、30ms/chunk、会话 12 轮）块控件累计**：
+- `RichTextLabel.heightForWidth`：**271,358 次 / 14,272ms**（52.6µs/次）——流式期第一大单项。
+- 微基准证实根因：QLabel 的 C++ `heightForWidth` **同宽重复调用也每次全量重排 QTextDocument**（98.5µs/次 vs 换宽 83.6µs/次，n=1/189 一致），不按宽度缓存；布局链一次重排会对同一块查 2~3 次。
+
+**优化**（`markdown_block_viewer.RichTextLabel`）：按宽度缓存 `heightForWidth`，`set_html` 与 `changeEvent(FontChange/StyleChange)` 清空，宽度种类 >16 整体清空。
+
+**A/B（48k、30ms/chunk、会话 12 轮、同命令）**：
+| 指标 | 优化前 | 优化后 |
+|---|---:|---:|
+| `heightForWidth` 累计 / 平均 | 14,272ms / 52.6µs | **179ms / 0.73µs（-98.7%）** |
+| `ChatMessageLayout.setGeometry` 平均 / max | 2.30ms / 21.0ms | **0.23ms / 2.1ms（-90%）** |
+| 流式 p95 / max | 19.6 / 74.6ms | **9.6 / 30.1ms** |
+| 长任务（>50ms） / 累计阻塞 | 10 次 / 627.6ms | **0 次 / 0ms** |
+
+96k、30ms/chunk、会话 12 轮：p95 10.1ms、max 32.3ms、**长任务 0**（目标 <5 达成）。`switch`（中位 231ms，含 180ms 等待）与 `scroll`（523ms/42 步）场景长任务均为 0。
+
+**正确性验证**：
+- 缓存值与 `QLabel.heightForWidth` C++ 真实值逐宽度一致：360 组 0 偏差（含 795/794/700/320 交替）。
+- 失效路径：`set_html` 变长/变短、字号 24px→10px 后均与真实值一致。
+- 离屏实拍（同脚本在 dev 与工作树各跑一次 48k 卡，`viewer.grab()`）：PNG **MD5 完全相同**，377 块高度/位置 0 差异。
+- 回归用例：`tests/perf/test_richtext_height_cache.py`（3 passed）。
+
+**剩余**（下一步靶点）：`_perform_update` 2.3ms/次（492 次 / 1.15s）：`parse_blocks+_parse_blocks_incremental` ≈0.57ms、`reconcile_widgets` 1.26ms（其中 `_block_key` 全量扫描 378 次/拍 0.34ms、`_build_block_widget` 一次性 287ms）。长任务已归零，此项只影响每批渲染延迟。
+
+### 2026-12-12 Qt 渲染器通道流式布局卡顿基线（待优化）
+
+`DRIFOX_QT_RENDERER=1` 下 96k 字符流式（每批 40 字符、8ms 节拍，`benchmarks/bench_scene_fluency.py --live --scenes stream --stream-chars 96000 --repeat 2`）：
+
+| 指标 | 轮 1 | 轮 2 |
+|---|---:|---:|
+| 长任务（>50ms） | 265 | 319 |
+| 卡顿（>100ms） | 77 | 86 |
+| 累计阻塞 | 22,485 ms | 28,115 ms |
+| 单次最长 | 173.1 ms | 197.4 ms |
+
+阻塞栈集中在 `ChatMessageLayout.setGeometry`（70.3ms × 114 次）→ 其内部穿透到 `splitter_corners.SplitterCornerController.eventFilter`（全局 app eventFilter，64.0ms × 17 次）与 `MarkdownBlockViewer.resizeEvent → MessageCard._on_qt_viewer_height → _on_message_card_height_changed`。即每次聊天容器重排都要遍历容器内全部卡片（48 卡实测 70ms/次，约 1.45ms/卡），纯 Qt 富文本卡（6k 字符）的重排是主成本。
+
+已有否证实验（不要重复走）：
+
+- 去掉 `setGeometry` 里的同步 `QApplication.sendEvent(area, LayoutRequest)`：长任务 265→247、319→317，无改善。说明成本在 `super().setGeometry()` 内的全量布局，不在那次同步事件。
+- 收尾帧（`ctx.streaming=False`）也走拆段：`_v2_finalize_incremental` 帧实测 finish_ms 从 57.7~63.8ms 涨到 114~242ms。原因是流式期间 v2 走 `_emit_v2_live_slice` 行内尾通道，稳定段根本不进 `BlockCache`，收尾拆段只是把一次整块渲染拆成上百次小渲染（每次重复 markdown 实例 reset 与段解析）。已回退。
+- 硬边界（`\n\n` / ``` / `</think>`）渲染加 50ms 最小间隔：setGeometry 1269→1301 次、阻塞 3835→3903ms，无改善。段落边界不是主要放大源。
+- `_perform_update` 内 `_body_lay.setEnabled(False)` 冻结正文布局再统一重算：setGeometry 1269→1279 次，无改善。失效点不在正文布局层，而在「卡片 sizeHint 变化 → 容器布局」这条父链。
+- 关掉卡片高度上报（`_on_qt_viewer_height` 不 emit、不 updateGeometry）：setGeometry 1269→1016 次（-22%）、阻塞 3835→3756ms（-4%）。高度上报只是链条一环，不是主体。
+
+### 2026-12-12 Qt 通道布局链分解（插桩，`--instrument-layout`）
+
+48k 字符流式、每批 40 字符、30ms 节拍（贴近真实模型 20~60ms/chunk），窗口 1000×700，会话 24 轮 × 6k：
+
+| 插桩项 | 次数 | 累计 ms | 平均 | 最大 |
+|---|---:|---:|---:|---:|
+| `ChatMessageLayout.setGeometry` | 2262 | 4882 | 2.16 | 17.7 |
+| `MarkdownBlockViewer._perform_update` / `_reconcile` | 553 | 1125 | 2.03 | 18.3 |
+| `MessageCard.append_text` | 1600 | — | 0.1 | 2.7 |
+| `SplitterCornerController.eventFilter` | 521,967 | 370 | ~0 | 0.2 |
+| `MarkdownBlockViewer.resizeEvent` | 481 | 20 | 0.04 | 0.3 |
+
+关键比例：**一次正文渲染 → 4.3 次容器重排**（2262 / 553）。空转对照（`--stream-no-append`，同样泵 1200 批事件）只有 8 次 setGeometry / 0.1ms，重排完全由内容投递驱动，不是事件循环底噪。
+
+调用栈指纹（`--stack-for ChatMessageLayout.setGeometry`，12k/30ms）：559 次采样中 544 次栈顶是 `card.append_text` 行，其余零星来自 tab 切换与懒加载——重排由「追加文本 → 卡片 sizeHint 失效 → 容器布局」直接触发，没有第三方定时器参与。
+
+投递速率的影响：同一 48k 文本，8ms 节拍长任务 51 次 / 阻塞 3835ms，30ms 节拍 13 次 / 阻塞 851ms（场景时长同时拉长约 4 倍）。探针人为高频会放大次数；按真实速率仍是「每 2~3 秒一次 >50ms 阻塞」，未达卡顿归零。
+
+下一步方向（按证据优先级）：减少一次渲染引发的重排轮次，而非减少渲染次数——`_reconcile` 内 `reconcile_widgets` 造成多次 sizeHint 失效，需要把「内容变化」与「容器布局提交」解耦（例如流式期间用提交高度代替自适应高度）。
+
+### 2026-12-12 Qt 通道重排归因：次数不是瓶颈，单次成本随内容长度走
+
+三条实验（探针 `--instrument-layout` / `--throttle-height-ms` / `--session-rounds`）：
+
+1. **重排间隔分布**（12k/30ms，551 个间隔）：`<5ms` 375 次、`5~20ms` 54、`20~60ms` 20、`>60ms` 102。即六成重排是同一事件循环内的连锁，而非跨渲染周期。
+2. **固定高度按窗提交**（`--throttle-height-ms 200`，把 `_on_qt_viewer_height` 改成记账 + 定时 `setFixedHeight`）：12k 场景 `setGeometry` 552→245（-56%）、同帧连锁 375→92（-75%）、`resizeEvent` 187→4。但 48k 场景 **长任务 13→16、累计阻塞 851→980ms**（p95 18.2→14.1）。结论：布局次数不是卡顿瓶颈，固定高度反而让每次提交时 viewer 内部压缩重排更大（单次 max 17.7→31.2ms），且存在内容被裁的视觉风险。该方案已回退。
+3. **单次布局成本与会话体量**（同样 12k 流式、30ms 节拍，会话 4/12/24 轮）：`setGeometry` 平均 0.59 / 0.57 / 0.60ms，完全平坦。48k 内容时升到 2.38ms。即**单次重排成本由活动卡当前文本长度决定，与聊天区卡片数无关**。
+
+据此，Qt 通道的优化靶点应为「单张长文本卡每次布局的重排成本」，而不是减少卡片数或重排次数。下一步要拆 `MarkdownBlockViewer` 内部：块控件的 `resizeEvent` / `QTextEdit` 文档重排 / `heightForWidth` 各自占比。
+
+### 2026-12-12 活动文本块拆段渲染去 O(n²)
+
+流式期间活动 `text` 块每批整块重渲：文本逐 chunk 增长 → 块 key 每批变化 → 已定型前缀跟着重跑一遍 markdown 解析，成本随全文线性上升（累计 O(n²)）。`render_blocks` 原本只对「含 think/tool 协议标签」的活动块拆段（稳定段 + 活动尾），普通长正文完全走整块路径。
+
+改法（`app/widgets/render/block_render.py`、`app/widgets/render/cache.py`）：
+
+- `_safe_to_split`：长度 ≥1500 字符的普通正文也走拆段；插件 tag / inline SVG / 渲染型 fence（echarts/mermaid/html/widget/svg + 插件 fence）依赖整段上下文（多 tag 合并、fence 骨架、vault key），一律退回整块。判据用固定行内白名单（`_INLINE_SAFE_TAGS`），不查运行期插件注册表——注册表在插件未加载时为空，会让同一段文本时而拆时而整块。
+- `_locate_segments`：段起点用顺序游标而不是全文 `find`，长文本几百段的定位从 O(段数×全文) 降为 O(n)。段内容重复时 `find` 会命中文中另一处同文段，实测出现过同一段渲染两次。
+- `_merge_adjacent_spans`：相邻列表/引用段先合并区间再取原文连续切片，保住单个 `<ul>/<ol>/<blockquote>`（`- a\n\n- b` 整串是一个 loose list，拆开成两个会间距翻倍、有序编号重置）。合并必须取原文切片，用 `\n\n` 重新拼接后不再是原文子串，回查必然错位。
+- `BlockCache._MAX_ENTRIES` 128 → 1024：96k 纯段落拆出约 820 个稳定段，容量不足时早期段被 LRU 淘汰，O(n²) 原样回来（实测容量 128 时仍是 128ms/批）。
+
+同机测量（`benchmarks/bench_block_render_stream.py`，每批 40 字符）：
+
+| 场景（96k 字符 / 2400 批） | 改动前 | 改动后 |
+|---|---:|---:|
+| 纯段落累计耗时 | 61,223 ms | 5,353 ms（11.4×） |
+| 纯段落末批耗时 | 127.96 ms | 4.20 ms（30×） |
+| 含列表+代码块累计 | 82,528 ms | 6,016 ms（13.7×） |
+| 含列表+代码块末批 | 70.74 ms | 4.43 ms（16×） |
+
+正确性口径：真实会话库 157 条纯 markdown 长消息（≥1500 字符，累计 2M 字符预算）逐条比对「流式拆段 vs 全量渲染」的可见文本，0 差异；另 472 条含 tag/SVG 的长消息按生产口径走整块，不参与拆段。合成语料覆盖段落/列表/有序列表/引用/代码块/混合七种形态。回归锁在 `tests/widgets/test_block_render_stream_split.py`（等价、缓存命中、特殊内容回退、短文本不拆）。
+
+真实 GUI 复测（新增 `benchmarks/bench_scene_fluency.py`，主线程 8ms 心跳 + 后台 5ms 抓阻塞栈，96k 流式三段文本）：改动前 1 次长任务 62.1 ms（栈落在 `block_render.render_block`），改动后 3 轮均为 0 长任务、0 卡顿，最大帧间隔 45.5 ms 且来自 attrs 首次生成类的 52 ms 一次性开销（不在场景采样窗内）。
+
+### 2026-12-11 Servo 正文逐帧续写
+
+活动正文把新增字符写入当前段落、标题或列表项。闭合段切片、尾部 Markdown 更新和流式收尾沿用已经显示的进度。工具组自动收起时先落实其高度，再排版紧随其后的正文。消息卡上的 ECharts 和 Mermaid 节点在尾部刷新时按内容复用。
+
+Windows 离屏回放经 `MessageCard` 注入三轮共四个工具调用，第一轮并发、逆序返回。两张流式生成的图表之间及图后都有正文，最后一段跨行。原始布局采集 230 帧，简洁布局采集 198 帧。在 12 个续写窗口逐帧将新增字形与该段的最终图像对齐，220 帧内均无错位或已显示字形消失。开始续写后相邻文字变化的间隔，原始布局中位数 16.0 ms、P95 32.2 ms，简洁布局中位数 16.1 ms、P95 34.7 ms。这里记录 Servo 提交给 Qt 的图像。复现入口为 `pytest tests/perf/test_servo_prose_frames.py`，设置 `DRIFOX_PROSE_FRAMES` 可指定截图与时间戳的保留目录。
+
+另用 75 段共 13,800 字符的中文 Markdown 样本（含加粗标记），每批输入 40 字符，单独测量 Python 生成页面补丁的开销。预热一轮后取五轮中位数，累计耗时从 78.6 ms 降至 34.3 ms，累计 JavaScript 载荷从 593,579 字节降至 119,599 字节。
+
 ### 2026-12-10 Servo 消息卡片流式更新
 
 原始布局和简洁布局在替换正文块时都按内容复用已渲染的 ECharts 与 Mermaid 节点，并释放已经移除的图表。折叠过渡只在重建区域冻结一帧。工具完成标记在入场动画的时间窗口结束后清除。离屏 Servo 回归通过消息卡片连续追加四段短文本，检查 ECharts 实例、画布身份与工具状态点的动画启动次数，见 `tests/widgets/test_servo_chart.py`。
@@ -552,7 +755,7 @@ Windows 真实主窗口，软件渲染，独立临时用户目录。按旧、新
 
 ### 2026-11-29 · 长对话滚动时的常驻通知图标
 
-Windows 软件渲染的长对话回放中，未绑定 Gitee 的启动提醒常驻在对话上方。首次单独计时，在 8 秒输入的回放窗口内进了 843 次图标 paintEvent，累计耗时 199 ms。原控件每次绘制都解析 XML、修改第一条 SVG 路径的强调色并重新序列化。现在通知持有一份已着色的 SVG 字节，深浅主题或强调色变化时替换，释放随通知销毁。实际绘制仍调用当前 Fluent 绘制函数，已加载的插件可继续在这里处理像素比与位图缓存。未显示提醒的窗口不会加载这个辅助模块。
+Windows 软件渲染的长对话回放中，未绑定旧账户 的启动提醒常驻在对话上方。首次单独计时，在 8 秒输入的回放窗口内进了 843 次图标 paintEvent，累计耗时 199 ms。原控件每次绘制都解析 XML、修改第一条 SVG 路径的强调色并重新序列化。现在通知持有一份已着色的 SVG 字节，深浅主题或强调色变化时替换，释放随通知销毁。实际绘制仍调用当前 Fluent 绘制函数，已加载的插件可继续在这里处理像素比与位图缓存。未显示提醒的窗口不会加载这个辅助模块。
 
 同一工作树在 120 Hz 桌面用 80 轮对话、960 次像素滚动做旧、新、新、旧四次独立进程对照。旧路径通过恢复通知原本的 InfoBarIcon 绘制，其余行为一致。时间单位为毫秒。
 
@@ -951,6 +1154,12 @@ Servo 帧确认移到 QImage 完成像素复制之后。Qt 可能裁掉长卡片
 
 macOS arm64 上用锁文件构建 Servo 0.8 release 宿主。Qt 使用 offscreen 平台，依次新建 1、4、8 个 700×550 逻辑像素的 CodeWebViewer。各视图加载聊天骨架，结束流式态，再注入 90 段短文本。表中数值是一次测量的宿主 RSS 合计，包含进程间共享页的重复记账。主进程、独占内存、桌面合成帧率和滚动延迟需另行测量。
 
+### 2026-12-10 · 分组折叠后的迟到高度
+
+Servo 折叠分组后可能经普通内容高度通道迟到地回报折叠前的 `scrollHeight`，覆盖分组开合专用信号提交的短高度，使卡片底部留下大片空白。Qt 在完成态保留分组开合提交的高度，直到下一次明确开合或宽度重排。明显大于该高度（大于 4 倍且多出至少 32 px）的迟到测量会被忽略，流式期间仍允许真实内容增长。回归在 `tests/widgets/test_compact_height_commit_path.py::TestGroupHeightAuthority`，与流式高度噪声测试共 44 项通过。macOS UI 回归在窗口初始化时因缺失 `toggle_workbench_fullscreen` 方法而未进入用例，Windows 真窗复测待执行。
+
+完成态插件分组在 DOM 搬移、隐藏过程块后统一等待两帧再提交权威高度。此前只有经过折叠动画的分组会走双帧复测，直接应用最终布局的聚焦总结模式可能只触发普通高度观察，读到 Servo 尚未更新的旧 `scrollHeight`。实现位于 `app/widgets/render/group_dom.py` 的 `_applyMessageGroups`。
+
 | 设备缩放 | 1 张 | 4 张 | 8 张 | 8 张隐藏并暂停帧回读 |
 | --- | ---: | ---: | ---: | ---: |
 | 1× | 71 MiB | 304 MiB | 618 MiB | 625 MiB |
@@ -1001,3 +1210,42 @@ macOS Cocoa、2× 缩放。运行 `.venv/bin/python -m tools.bench_servo_desktop
 共享 Servo 宿主仍按 View 保持独立的 `SoftwareRenderingContext`，避免 Servo 0.8 中调整一个 context 会改变同一 Painter 下所有页面的 viewport。页面进入暂停态时，宿主把该 View 的 context 缩到 1 × 1，释放暂停页的 swap-chain backing store。恢复顺序由 Python 侧先发送实际尺寸，再解除暂停，页面仍沿用原有 DOM 和导航状态。
 
 本地聊天宿主不启用 WebGL2/WebGPU 偏好，远程网页宿主继续启用这两项能力。Cargo feature 仍保留，因为当前二进制同时覆盖本地聊天和远程网页两种运行模式。完整 RSS、Windows Private Bytes 和 surface 缩放前后的对照需要在 Windows 原生环境复测，当前代码检查与 Servo 共享宿主回归已通过。
+
+### 2026-12-10 · Servo Qt RGBA 帧缓存
+
+消息卡片完整帧原先把 Servo 提供的 RGBA8888 premultiplied 图像转换成 ARGB32 premultiplied 后缓存。Qt 可直接绘制 RGBA 格式，因此改为复制到 Qt 自有的同格式图像，保留共享帧回执前必须复制的所有权边界，省去通道重排且缓存尺寸、alpha 与画面采样不变。当前 Windows Qt offscreen 环境的 28 次局部微基准（丢弃前三次预热）中，1600 × 900 的复制 P50 为 0.606 ms，原格式转换为 0.716 ms；3840 × 2160 分别为 3.320 ms 和 3.806 ms。该数据只计 QImage 缓存，不包含 Servo 渲染、GPU 读回、共享内存、宿主进程间消息或 QWidget 绘制。
+
+### 2026-12-17 · 聊天卡片、消息队列和设置页的 Qt 子控件
+
+macOS arm64、Python 3.14、Qt offscreen，使用临时数据目录。对各对象分别调用 `findChildren(QWidget)`，包含隐藏控件，不计对象自身。消息样本开启身份行，未注册额外页脚插件，不播放入场动画。
+
+| 场景 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| 系统设置构造完成，尚未预热相邻页 | 234 | 132 |
+| 空排队消息卡首次入队前 | 12 | 0 |
+| 欢迎卡构造完成 | 8 | 6 |
+| 100 轮问答，只构造用户卡和助手卡 | 2,300 | 1,700 |
+| 100 轮问答，用户卡写入短文本，助手卡带模型名与 3 秒耗时 | 3,000 | 2,700 |
+
+两组问答都未挂载助手正文视图。每轮去掉两个身份行的文字容器和用户气泡内的一层容器。模型、耗时、插件统计和分隔点首次需要显示时再创建，后续复用。排队消息首次入队才创建列表，最后一条出队时释放行和编辑器。
+
+设置面板的六个内置延迟加载页各省下一个含 16 个子控件的滚动区。进入页面或触发相邻页预热后再创建，切回已访问页面时复用。插件注册的独立设置页也按需创建滚动区。上述计数不能直接换算为整机内存或 CPU 降幅。
+
+### 2026-12-17 · 侧栏会话行按需创建控件
+
+macOS arm64、Python 3.14.6、Qt offscreen。分别在 `TabItem` 构造后配置普通行、树行和团队行，再用 `findChildren(QWidget)` 统计全部后代控件，不计行本身。
+
+| 场景 | 改动前 | 改动后 |
+| --- | ---: | ---: |
+| 普通会话行 | 10 | 3 |
+| 树形会话行 | 10 | 6 |
+| 团队成员行，含角色 | 10 | 4 |
+| 团队成员行，含角色和活动时间 | 10 | 5 |
+
+标题之外的树形副行、团队角色与活动时间标签、图钉按钮改为首次需要时创建。关闭按钮在首次悬停时创建，只有进入关闭确认流程时才创建 3 秒定时器。树形行保留副标题，悬停或置顶时创建图钉，团队行仍可按需显示角色和活动时间。计数测量不代表进程内存按相同比例下降。
+
+### 2026-12-17 · Servo 帧缓冲按需分配与隐藏页释放
+
+Python 侧把共享帧映射容量从按 MiB 向上取整改为实际 RGBA 字节数，并继续受每视图 128 MiB 上限约束。Servo 宿主收到暂停命令时释放该页的共享帧映射和 GPU 读回 `Vec`，清除待确认帧状态，并把离屏 surface 缩至 1 × 1。视口大幅缩小时，宿主在新帧不超过旧读回容量一半时释放高水位 `Vec`，避免小页面继续保留此前的大帧缓冲。
+
+共享帧事件现在同时带首尾行和首尾列，宿主只写入变化矩形，Python 只复制并绘制该矩形。完整帧协议、RGBA 像素、帧回执顺序和 Qt 图像所有权不变，页面恢复仍先重发实际视口和映射，再解除暂停。新增 Python 容量边界测试，Rust 覆盖容量释放阈值和 GL 行翻转，现有集成测试核对像素与变化区域。容量变化的进程 RSS / phys_footprint 对照尚未测量，因此这里记录分配行为，不将容量差额当作实际驻留内存降幅。

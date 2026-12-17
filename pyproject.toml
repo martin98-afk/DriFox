@@ -27,6 +27,7 @@ dependencies = [
     "loguru>=0.7.0",
     "openai>=1.0.0",
     "httpx>=0.25.0",
+    "cryptography>=43",
     "html2text>=2020.1.16",
     "beautifulsoup4>=4.12.0",
     "PyYAML>=6.0",
@@ -41,6 +42,7 @@ dependencies = [
     "orjson>=3.8.0",
     "msgspec>=0.23.0",
     "pypinyin",
+    "quickjs-ng==0.18.0.2",
     # 全局热键
     "keyboard>=0.13.5",
     # MCP (Model Context Protocol)

@@ -26,6 +26,31 @@ _FILE_PREFIX_PATTERN = re.compile(r"^file:/{1,3}")
 # 插件工具在主线程执行超过此毫秒数即告警（见 _execute_registered_tool 的 _run）
 _MAIN_THREAD_TOOL_WARN_MS = 50.0
 
+# 单参数值写入日志的上限（字符）：write/edit 的 content 可达数十 KB，
+# 全量 repr 会让单条日志膨胀到 22KB（实测 all.log 最大一条），既占磁盘
+# 也拖慢 loguru 入队（enqueue 的 put 会阻塞调用线程）。
+_LOG_ARG_VALUE_LIMIT = 200
+
+
+def _brief_args(args: Any, limit: int = _LOG_ARG_VALUE_LIMIT) -> str:
+    """日志用参数摘要：保留键名，长值截断并标注省略长度。
+
+    字符串走快速路径，先判长度再截，避免为一条 DEBUG 日志先构造完整 repr。
+    """
+    if not isinstance(args, dict):
+        s = repr(args)
+        return s if len(s) <= limit else f"{s[:limit]}…(+{len(s) - limit} chars)"
+    parts = []
+    for k, v in args.items():
+        if isinstance(v, str) and len(v) > limit:
+            parts.append(f"{k}={v[:limit]!r}…(+{len(v) - limit} chars)")
+        else:
+            s = repr(v)
+            if len(s) > limit:
+                s = f"{s[:limit]}…(+{len(s) - limit} chars)"
+            parts.append(f"{k}={s}")
+    return "{" + ", ".join(parts) + "}"
+
 from app.core.lsp.lsp_manager import get_lsp_manager
 from app.tools import BuiltinTools, ToolResult
 from app.utils.utils import resolve_path
@@ -707,7 +732,6 @@ class ToolExecutor:
         """设置当前项目"""
         if self._builtin_tools:
             self._builtin_tools.set_current_project(project)
-            # 工具插件化：stage_files 已自包含，无需注入项目状态
             logger.info(f"[ToolExecutor] set_current_project({project})")
 
     def get_workdir(self) -> Optional[str]:
@@ -797,14 +821,21 @@ class ToolExecutor:
         # 🛡️ 防御性补全 mcp__ 前缀：LLM 偶尔可能漏掉前缀
         # （如从 mcp_manage 返回的裸名、训练数据记忆的短名等），
         # 走完恢复后仍统一为可识别的完整名。
-        tool_name = self._try_recover_mcp_prefix(tool_name) or tool_name
+        expected = (hook_context or {}).get("_expected_entry")
+        if expected is None:
+            tool_name = self._try_recover_mcp_prefix(tool_name) or tool_name
+        elif isinstance(expected, tuple):
+            if not tool_name.startswith("mcp__") or expected[0] != tool_name:
+                return ToolResult(False, error="MCP 调用目标不一致")
+        elif expected.name != tool_name or tool_name.startswith("mcp__"):
+            return ToolResult(False, error="已审批的工具与调用目标不一致")
 
         # 🔒 线程安全：捕获当前 session_id/call_id 到局部变量（后续使用局部变量而非实例变量）
         with self._lock:
             local_session_id = self._session_id
             local_call_id = call_id or self._call_id
 
-        logger.debug(f"[ToolExecutor] Executing tool: {tool_name}, args: {args}")
+        logger.debug(f"[ToolExecutor] Executing tool: {tool_name}, args: {_brief_args(args)}")
 
         # 🛡️ 自杀守卫（宿主统一闸门，永久开启，先于 hook 与参数校验）
         # 任何带 command 参数的工具都在这里过一遍，与工具来自哪个插件无关；
@@ -920,6 +951,8 @@ class ToolExecutor:
                             except _queue.Empty:
                                 break
 
+                    if expected is not None:
+                        return ToolResult(False, error=result.output or "调用被 PreToolUse 阻止")
                     # 返回 hook 输出作为工具结果（单来源：result.content）
                     return ToolResult(
                         True,
@@ -937,11 +970,24 @@ class ToolExecutor:
                             "content": _format_hook_output("PreToolUse", r.output, r.status_message),
                         })
 
-        # 校验必需参数（单一数据源：注册工具从 registry schema 的 function.required 读取；
+        # 空数组可表示清空列表。仅对 schema 明确允许的数组放行，保留其他必填值校验。
         required = self._get_required_args(tool_name)
         missing = [p for p in required if not args.get(p)]
+        if any(args.get(p) == [] for p in missing):
+            from app.tools.registry import ToolRegistry
+
+            entry = ToolRegistry.get_instance().get(tool_name)
+            props = entry.schema["function"]["parameters"].get("properties", {}) if entry else {}
+            missing = [
+                p for p in missing
+                if args.get(p) != [] or props.get(p, {}).get("type") != "array" or props[p].get("minItems", 0)
+            ]
         if missing:
-            return ToolResult(False, error=f"Missing required arguments: {missing}")
+            from app.tools.usage_hint import build_usage_hint
+
+            message = f"Missing required arguments: {missing}"
+            hint = build_usage_hint(tool_name, missing)
+            return ToolResult(False, error=f"{message}\n\n{hint}" if hint else message)
 
         # 文件操作前记录（用于撤销）
         file_path_before = self._record_file_operation_before(tool_name, args, local_session_id, local_call_id)
@@ -951,7 +997,8 @@ class ToolExecutor:
             # MCP 分支在下方 PreToolUse 计算段之前返回，此处尚无
             # current_message_text，传 None 让 _trigger_post_tool_use 走就地重扫兜底。
             return self._execute_mcp_tool(
-                tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages
+                tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages,
+                expected=expected,
             )
 
         # ========== 工具执行前的有效性检查 ==========
@@ -965,9 +1012,11 @@ class ToolExecutor:
         from app.tools.registry import ToolRegistry
 
         _reg = ToolRegistry.get_instance().get(tool_name)
+        if expected is not None and _reg is not expected:
+            return ToolResult(False, error="审批期间工具已变更，请重新调用")
         executor = None
         if _reg is not None and _reg.impl is not None:
-            executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context)
+            executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context, local_call_id)
 
         if executor:
             try:
@@ -991,11 +1040,14 @@ class ToolExecutor:
                     result = self._try_auto_lsp_diagnose(tool_name, args, result)
 
                 # Trigger PostToolUse hook（统一方法，含结果回填）
+                original_content = result.content
                 self._trigger_post_tool_use(
                     tool_name, args, result, enabled=trigger_hooks, current_message_text=current_message_text,
                     hook_messages=hook_messages,
                 )
-
+                # 子调用的结构化副本只对应原文。Hook 替换正文后不得再返回旧数据。
+                if expected is not None and result.content != original_content:
+                    result.data = None
                 return result
             except Exception as e:
                 # 文件编辑操作失败时清理备份
@@ -1046,7 +1098,7 @@ class ToolExecutor:
             return frozenset()
 
     def _execute_registered_tool(
-        self, reg, args: dict, session_id: str, hook_context: Optional[Dict] = None
+        self, reg, args: dict, session_id: str, hook_context: Optional[Dict] = None, call_id: Optional[str] = None
     ) -> Callable:
         """构造注册工具（插件）的执行闭包。
 
@@ -1059,7 +1111,7 @@ class ToolExecutor:
         - session_id / call_id: 会话上下文
         - env: 环境配置（app_data_dir / desktop_automation_enabled）
         - services: 平台能力接口（todo/terminal/subagent/team/lsp/codegraph/
-          mcp/ask_user/skills/gitee/diagnostics）— 主程序基础设施按能力注入，
+          mcp/ask_user/skills/diagnostics）— 主程序基础设施按能力注入，
           不暴露 BuiltinTools 内部结构
         """
         impl = reg.impl
@@ -1118,7 +1170,7 @@ class ToolExecutor:
                 services[_old] = pool.legacy(_old, _cap)
 
         # 高权限旧键保持 [ServiceAudit] 语义（历史测试与日志口径不变）
-        for _svc_key in ("lsp", "mcp", "gitee"):
+        for _svc_key in ("lsp", "mcp"):
             if services.get(_svc_key) is not None:
                 services[_svc_key] = _AuditedService(plugin_name, _svc_key, services[_svc_key])
 
@@ -1130,7 +1182,7 @@ class ToolExecutor:
         ctx = {
             "workdir": self._workdir,
             "session_id": session_id,
-            "call_id": self._call_id,
+            "call_id": call_id or self._call_id,
             "sub_agent_manager": sub_agent,
             "window_id": getattr(self._backend, "_window_id", "") or getattr(bt, "_team_window_id", ""),
             "team_window_id": getattr(bt, "_team_window_id", "") if bt else "",
@@ -1146,6 +1198,26 @@ class ToolExecutor:
             # 用同一集合过滤，避免「搜到但调不动」的误导。
             "denied_tools": self._denied_tools_for_call(hook_context),
         }
+
+        if (bridge := (hook_context or {}).get("_nested_dispatch")) and reg.metadata.get("nested_tools"):
+            ctx["dispatch_readonly"] = bridge.dispatch
+            ctx["is_cancelled"] = bridge.cancelled
+            if bridge.dynamic:
+                ctx["dispatch_tool"] = bridge.dispatch
+                ctx["describe_tools"] = bridge.describe
+        elif (hook_context or {}).get("_expected_entry") is reg:
+            ctx["structured_result"] = True
+            ctx["deadline"] = (hook_context or {}).get("_nested_deadline")
+            ctx["is_cancelled"] = (hook_context or {}).get("_cancelled")
+
+        events = (hook_context or {}).get("_session_events")
+        if events and events.sid == session_id and plugin_name in events.state:
+            ctx["turn_local"] = events.state[plugin_name][1]
+        # 排队中的工具在获得共享资源后仍须检查本轮是否已取消。
+        if getattr(reg, "metadata", {}).get("cancellable") and (cancelled := (hook_context or {}).get("_cancelled")):
+            ctx["is_cancelled"] = lambda: cancelled() or self._session_id != session_id or not self.is_valid()
+            if events and events.sid and events.sid != session_id:
+                return lambda: ToolResult(False, error="会话已切换，操作已取消")
 
         if (hook_context or {}).get("is_subagent_call") and reg.name == "send_parent":
             ctx["parent_messenger"] = hook_context.get("parent_messenger")
@@ -1172,7 +1244,7 @@ class ToolExecutor:
                     _ms = (time.monotonic() - _t0) * 1000
                     if _ms > _MAIN_THREAD_TOOL_WARN_MS:
                         logger.warning(
-                            f"[ToolOnMainThread] tool={tool_name} 在主线程执行 {_ms:.0f}ms"
+                            f"[ToolOnMainThread] tool={reg.name} 在主线程执行 {_ms:.0f}ms"
                             "（应走 worker/工具线程池，长时间持有会冻结界面）"
                         )
             if isinstance(result, ToolResult):
@@ -1183,7 +1255,7 @@ class ToolExecutor:
 
     def _execute_mcp_tool(
         self, tool_name: str, args: dict, trigger_hooks: bool = True, current_message_text: Optional[str] = None,
-        hook_messages: Optional[List[Dict]] = None,
+        hook_messages: Optional[List[Dict]] = None, expected=None,
     ) -> ToolResult:
         """执行 MCP 工具调用"""
         # 执行前检查 ToolExecutor 有效性
@@ -1207,7 +1279,8 @@ class ToolExecutor:
             return ToolResult(False, error="MCP 未连接。请用 mcp_manage 的 list 查看配置，再用 enable 请求启动目标服务器。")
 
         try:
-            result = mcp_manager.call_tool_sync(tool_name, args)
+            options = {"expected": expected} if expected is not None else {}
+            result = mcp_manager.call_tool_sync(tool_name, args, **options)
         except TimeoutError as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' timeout: {e}")
             err_result = ToolResult(False, error="MCP 工具调用超时，请稍后重试")

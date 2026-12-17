@@ -100,3 +100,126 @@ def test_silent_write_signature_poll(tmp_path, monkeypatch, log_capture):
     assert reloaded_calls == ["sig-plug"]
     # 无变化再轮询：不重复触发
     assert reg_ui.poll_silent_ui_changes() == []
+
+
+@pytest.mark.parametrize("bad", ["def register(:", GOOD_V2 + "    raise RuntimeError('no')\n", GOOD_V2.replace("'safe'", "'bad'")])
+def test_tool_reload_transaction(env, bad):
+    import sys
+    from tools.eol_guard import write_text_keep_eol
+
+    root, watcher, reg = env
+    watcher.reload_plugin("lg-plug")
+    old = reg.get("lg_tool")
+    module = sys.modules[old.impl.__module__]
+    calls = []
+    old.metadata["on_plugin_unload"] = lambda: calls.append(1)
+    version = reg.version
+    write_text_keep_eol(root / "lg-plug/tools/t.py", bad)
+    assert watcher.reload_plugin("lg-plug") is False
+    assert reg.get("lg_tool") is old and sys.modules[old.impl.__module__] is module
+    assert reg.version == version and not calls
+    watcher.unload_plugin("lg-plug")
+    assert calls == [1]
+
+
+def test_reload_and_dispose_once(env, monkeypatch):
+    import sys
+    from types import ModuleType
+    from app.plugins.loaders import plugin_tool_loader as loader
+    from tools.eol_guard import write_text_keep_eol
+
+    root, watcher, reg = env
+    watcher.reload_plugin("lg-plug")
+    calls = []
+    old = reg.get("lg_tool")
+    old.metadata["on_plugin_unload"] = lambda: calls.append("old")
+    other = ModuleType("_plugin_tool_lg-plug_more_example")
+    other.__drifox_tool_owner__ = "lg-plug_more"
+    monkeypatch.setitem(sys.modules, other.__name__, other)
+    monkeypatch.setattr(loader, "_ordered_plugin_dirs", lambda *_: pytest.fail("不应遍历其他插件"))
+    write_text_keep_eol(root / "lg-plug/tools/t.py", GOOD_V2)
+    watcher.reload_plugin("lg-plug")
+    assert calls == ["old"] and reg.get("lg_tool").impl() == "v2"
+    def close():
+        calls.append("new")
+
+    reg.get("lg_tool").metadata["on_plugin_unload"] = close
+    reg.register("lg_extra", {}, danger="safe", source="plugin:lg-plug", metadata={"on_plugin_unload": close})
+    watcher.unload_plugin("lg-plug")
+    watcher.unload_plugin("lg-plug")
+    assert calls == ["old", "new"] and reg.get("lg_extra") is None
+    assert sys.modules[other.__name__] is other
+    assert old.impl.__module__ not in sys.modules
+
+
+def test_rescan_disposes_detached_resources(env, monkeypatch):
+    from app.plugins.loaders import plugin_tool_loader as loader
+
+    root, watcher, reg = env
+    monkeypatch.setattr(loader, "_is_selected_plugin_dir", lambda path: path.name == "lg-plug")
+    watcher.scan_now()
+    calls = []
+    reg.get("lg_tool").metadata["on_plugin_unload"] = lambda: calls.append(1)
+    watcher.scan_now()
+    assert calls == [1]
+    watcher.unload_plugin("lg-plug")
+
+
+def test_shared_resource_and_filter_rollback(env):
+    from tools.eol_guard import write_text_keep_eol
+
+    root, watcher, reg = env
+    path = root / "lg-plug/tools/t.py"
+    code = GOOD_V1 + (
+        "    from app.tools.registry import ToolRegistry\n"
+        "    ToolRegistry.get_instance().register_schema_filter('lg-plug', lambda schemas, ctx: ['v1'])\n"
+    )
+    write_text_keep_eol(path, code)
+    watcher.reload_plugin("lg-plug")
+    first = reg._schema_filters["lg-plug"]
+    write_text_keep_eol(path, code.replace("v1", "v2") + "    raise ValueError('fail')\n")
+    watcher.reload_plugin("lg-plug")
+    assert reg._schema_filters["lg-plug"] is first
+    watcher.unload_plugin("lg-plug")
+    assert "lg-plug" not in reg._schema_filters
+
+
+def test_shared_cleanup_and_exception_isolation():
+    from types import SimpleNamespace
+    from app.plugins.loaders.plugin_tool_loader import _dispose
+
+    calls = []
+
+    class Manager:
+        def close(self):
+            calls.append("close")
+
+    def fail():
+        raise RuntimeError("单个回调报错不阻塞其余资源")
+
+    def entry(fn):
+        return SimpleNamespace(name="demo", metadata={"on_plugin_unload": fn})
+
+    manager = Manager()
+    _dispose([entry(manager.close)], [entry(manager.close)])
+    assert not calls
+    _dispose([entry(fail), entry(manager.close), entry(manager.close)])
+    assert calls == ["close"]
+
+
+def test_failed_reload_does_not_broadcast_success(env, monkeypatch):
+    from types import SimpleNamespace
+    from app.plugins.builtin_reloaders import _reload_tools
+    from app.plugins.loaders import plugin_tool_loader
+    from tools.eol_guard import write_text_keep_eol
+
+    root, watcher, reg = env
+    monkeypatch.setattr(plugin_tool_loader, "ensure_plugin_tool_watcher", lambda: watcher)
+    calls = []
+    watcher.on_tools_reloaded(lambda: calls.append(reg.get("lg_tool").impl()))
+    ctx = SimpleNamespace(plugin_name="lg-plug", plugin=object())
+    assert _reload_tools(ctx) is True
+    write_text_keep_eol(root / "lg-plug/tools/t.py", BAD)
+    assert _reload_tools(ctx) is False
+    assert calls == ["v1"]
+    watcher.unload_plugin("lg-plug")

@@ -645,7 +645,7 @@ class PluginHostService(QObject):
     # ========== 插件热更新（watchfiles） ==========
 
     _plugin_watcher_started = False  # 类级别标志，确保全局只启动一次
-    # 🚀 P5e：gitee 同步抑制窗口——config_sync 下载解压 user-custom 期间抑制
+    # 🚀 P5e：云同步抑制窗口——config_sync 下载解压 user-custom 期间抑制
     # 本 watcher 热重载链（backend 独立 watchfiles 线程），避免与 config_sync
     # 应用链（Settings 写回 + 主题刷新）两条主线程重活链同时爆发叠加阻塞。
     # _suppress_watcher_until: 抑制截止时间戳（0=不抑制）；
@@ -964,7 +964,7 @@ class PluginHostService(QObject):
                     if not relevant_changes:
                         continue
 
-                    # 🚀 P5e：外部批量变更期间（gitee 同步解压 user-custom、或插件市场
+                    # 🚀 P5e：外部批量变更期间（云同步解压 user-custom、或插件市场
                     # installer 落盘 plugins/ 目录）抑制 watcher 热重载链。窗口内所有
                     # 变更先标记 pending 并跳过 emit，避免 watcher 链（rescan + agents
                     # 重载 + reload_all_commands ~2500ms + LSP 子进程 + plugin_changed

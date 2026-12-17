@@ -148,6 +148,7 @@ from app.widgets.render_helpers import (
     _reg_metadata_flag,
     _render_inline_tool,
     _tool_font_css,
+    _tool_title_css_var,
     get_tool_qrc_prefix,
     render_tool_block,
 )
@@ -586,18 +587,12 @@ def _edit_tools() -> frozenset:
 
 # =============================
 
-# ======== 欢迎卡片欢迎语（已退役：欢迎卡片不再显示 tips，已迁移至输入框 placeholder 轮播）========
+# 欢迎页留出一行短问候，项目与操作提示由空态控件显示。
 WELCOME_GREETINGS = [
-    "你好！我是 Drifox 飘狐 🦊",
-    "嗨！有什么我可以帮你的吗？",
-    "欢迎回来！今天想聊点什么？",
-    "你好！随时可以问我问题或让我帮忙处理任务",
-    "嗨！准备好一起探索了吗？",
-    "欢迎！需要帮忙分析什么吗？",
-    "你好！可以帮你总结、分析、生成内容哦！",
-    "Drifox 为你准备了最近的会话记录，点击即可继续之前的对话 👇",
-    "欢迎使用 Drifox 飘狐！我是你的智能助手 🚀",
-    "嗨！我是你的 AI 搭档，有问题尽管问 🤖",
+    "你好，今天想聊点什么？",
+    "今天想从哪里开始？",
+    "有什么我可以帮你的？",
+    "今天一起做点什么？",
 ]
 
 # ── [X1] Qt 通道（MarkdownBlockViewer）四级渲染派发间隔 ──
@@ -1286,6 +1281,9 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
 
 # 只扫描可能开始独立图表的行；代码示例内的 SVG 继续交给围栏渲染。
 _SVG_STREAM_MARK = re.compile(r"^ {0,3}(?:`{3,}|~{3,}|<svg(?=[\s/>]|$)|<style(?=[\s>]|$)|<(?:s|sv|st|sty|styl)?\Z)", re.I | re.M)
+# 只作早退过滤；用短字面量捕获 SVG 语言，仍由完整扫描判断围栏配对。
+_SVG_WORD_RE = re.compile(r"[sS][vV][gG]")
+_PARTIAL_SVG_FENCE_RE = re.compile(r" {0,3}(?:`{3,}+|~{3,}+)[^\S\n]*+(?:sv?[^\S\n]*)?\Z", re.I)
 _SVG_TAG = re.compile(r"""<!--.*?(?:-->|\Z)|</?svg(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I | re.S)
 
 
@@ -1301,10 +1299,20 @@ def _svg_block_end(text: str, start: int) -> int | None:
     return None
 
 
-def _svg_stream_prefix(text: str) -> str:
-    """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。"""
-    if "<" not in text and "```" not in text and "~~~" not in text:
-        return text
+def _svg_stream_prefix(text: str, state=None) -> str:
+    """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。
+
+    `state` 为 `StreamScan` 时直接取增量扫描的 svg_cut（与全量结果逐项相等，
+    见 tests/widgets/test_stream_scan_consistency.py）；None 保留原全量实现。
+    """
+    if state is not None:
+        cut = int(state.svg_cut)
+        return text if cut >= len(text) else text[:cut]
+    if "<" not in text:
+        if "```" not in text and "~~~" not in text:
+            return text
+        if not _SVG_WORD_RE.search(text) and not _PARTIAL_SVG_FENCE_RE.match(text, text.rfind("\n") + 1):
+            return text  # 普通代码不需要再次配对全部围栏。
     pos = 0
     while match := _SVG_STREAM_MARK.search(text, pos):
         token = match.group().lstrip().lower()
@@ -1606,16 +1614,16 @@ def _render_tool_streaming_block(
     if not display_name:
         display_name = "工具调用中"
 
-    # 图标与颜色：与 render_tool_block 保持一致（颜色走主题 token）
+    # 图标与颜色：与 render_tool_block 保持一致（标题色走 CSS 变量引用）
     if is_mcp:
         icon_name = "websearch"
-        title_color = Colors.TOOL_TITLE_MCP
+        title_color = _tool_title_css_var("mcp")
     elif is_sub_agent_task:
         icon_name = "设置-subagent"
-        title_color = Colors.TOOL_TITLE_SUBAGENT
+        title_color = _tool_title_css_var("subagent")
     else:
         icon_name = _get_tool_icon(tool_name)
-        title_color = Colors.TOOL_TITLE
+        title_color = _tool_title_css_var("plain")
 
     icon_html = _get_tool_icon_html(icon_name, tool_name=tool_name if not is_mcp else None)
     cn_name = _get_tool_cn_name(tool_name) if not is_mcp else display_name
@@ -1852,8 +1860,8 @@ def _has_unclosed_registered_tag(text: str) -> bool:
 # 观感是"代码流式打出来、fence 闭合后被替换消失"（与 think/mood 泄漏同族）。
 # 未闭合期间静默累积，闭合后由全量渲染落地（chart-streaming 骨架/真图）。
 _CHART_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*([\w+.-]+)", re.MULTILINE)
-# 只枚举行首围栏；正文行交给 C 层跳过，不再逐行切片、strip 和匹配。
-_CHART_FENCE_LINE_RE = re.compile(r"^[^\S\n]*(?:`{3}|~{3})[^\n]*", re.MULTILINE)
+# 先找围栏字面量，再校验它前面是否只有行首缩进，避免正则逐字符尝试行首锚点。
+_CHART_FENCE_MARK_RE = re.compile(r"```|~~~")
 _CHART_FENCE_LANGS = frozenset({"echarts", "mermaid", "html", "widget", "svg"})
 # chunk 边界切开标记的半截尾巴：行尾 1-3 个反引号/波浪（可能正在写 fence 开标记）
 # ⚠️ 本正则**禁止**直接对全文 search：`(?:^|\n)...$` 这类前缀分支 + 尾锚定，
@@ -2152,29 +2160,47 @@ def _has_unclosed_chart_fence(text: str) -> bool:
     # [PERF] 只搜尾部窗口（见 _PARTIAL_FENCE_TAIL_WINDOW 注释）：该正则尾锚定，
     # 命中位置必在串尾，全量 search 与窗口 search 语义严格等价，但前者是 O(n)
     # 逐位回溯（390KB 7.4ms/次），后者 O(1)。
-    if _PARTIAL_FENCE_TAIL_RE.search(text[-_PARTIAL_FENCE_TAIL_WINDOW:]):
+    partial_tail = _PARTIAL_FENCE_TAIL_RE.search(text[-_PARTIAL_FENCE_TAIL_WINDOW:])
+    if partial_tail and partial_tail.group().strip() not in ("```", "~~~"):
         return True
     if "```" not in text and "~~~" not in text:
         return False
-    inside = False
-    chart = False
+    chart_pos, inside = _scan_chart_fences(text)
+    # 单独三个围栏符也可能是新开栏。已经配对的闭合行则立即撤掉占位。
+    return chart_pos >= 0 or (inside and partial_tail is not None)
+
+
+def _scan_chart_fences(text: str) -> tuple[int, bool]:
+    """返回未闭合渲染围栏的起点，以及是否仍在任意围栏内。"""
     marker = ""
-    for fence_line in _CHART_FENCE_LINE_RE.finditer(text):
-        stripped = fence_line.group().strip()
-        if not inside:
-            m = _CHART_FENCE_OPEN_RE.match(stripped)
-            if m:
-                inside = True
-                marker = m.group(1)
-                chart = _is_render_fence_lang(m.group(2))
-            else:
-                inside = True
-                marker = stripped[:3]
-                chart = False
-        elif marker and stripped.startswith(marker):
-            inside = False
-            chart = False
-    return inside and chart
+    chart_pos = -1
+    consumed = 0
+    render_langs: dict[str, bool] = {}
+    for match in _CHART_FENCE_MARK_RE.finditer(text):
+        start = match.start()
+        if start < consumed:
+            continue  # 一行只处理首个围栏标记。
+        line_start = text.rfind("\n", 0, start) + 1
+        end = text.find("\n", start)
+        consumed = end if end >= 0 else len(text)
+        if line_start != start and not text[line_start:start].isspace():
+            continue
+        stripped = text[start:consumed].strip()
+        if not marker:
+            opening = _CHART_FENCE_OPEN_RE.match(stripped)
+            marker = opening.group(1) if opening else stripped[:3]
+            if opening:
+                lang = opening.group(2)
+                # 只在本次扫描内复用，下一批可立即看到插件注册表的变化。
+                if lang not in render_langs:
+                    render_langs[lang] = _is_render_fence_lang(lang)
+                if render_langs[lang]:
+                    chart_pos = start
+        elif stripped.startswith(marker):
+            marker = ""
+            chart_pos = -1
+    return chart_pos, bool(marker)
+
 
 def _contains_render_fence(text: str) -> bool:
     """文本里是否出现渲染型 fence 开栏行（```echarts / ```widget …）。
@@ -2198,30 +2224,7 @@ def _first_unclosed_chart_fence_pos(md: str) -> int:
     """
     if "```" not in md and "~~~" not in md:
         return -1
-    inside = False
-    chart = False
-    marker = ""
-    open_pos = -1
-    offset = 0
-    for line in md.split("\n"):
-        stripped = line.strip()
-        if not inside:
-            m = _CHART_FENCE_OPEN_RE.match(stripped)
-            if m:
-                inside = True
-                marker = m.group(1)
-                chart = _is_render_fence_lang(m.group(2))
-                if chart:
-                    open_pos = offset + line.find(marker)
-            elif stripped.startswith("```") or stripped.startswith("~~~"):
-                inside = True
-                marker = stripped[:3]
-        elif marker and stripped.startswith(marker):
-            inside = False
-            chart = False
-            open_pos = -1
-        offset += len(line) + 1
-    return open_pos if (inside and chart) else -1
+    return _scan_chart_fences(md)[0]
 
 
 def _last_para_break_outside_fence(md: str) -> int:
@@ -4053,7 +4056,31 @@ _SKELETON_CACHE_MAX = 48
 # v153：替换流式正文时保留 HTML 动画和交互 iframe。
 # v154：分组折叠终值高度延迟两个布局帧再报告，避免 Servo 在大幅收起后
 # 仍返回旧 scrollHeight，导致 Qt 外层卡片暂时保留大片空白。
-_SKELETON_CACHE_VERSION = 154
+# v155：整卡绘制起点固定到 Servo 视口，折叠标题获取焦点时保持 Qt 分段坐标。
+# v156：高度通道与折叠动画共用的 DOM 骨架协议。
+# v157：尾部行内重渲改 _replaceLiveTailHtml —— 替换前把已装配的
+#   ```widget / html 围栏节点迁入新树，不再由 live.innerHTML 直接销毁
+#   iframe（图表变白、动画从头播放的物理来源）。旧骨架无此函数，
+#   card_viewers 调它会静默 no-op，必须失效缓存。
+# v158：force_full 清容器前暂存已装配的 widget iframe，patchBlocks 按内容键迁回，
+#   避免全量补渲 / ctx 切换重载仍在消息里的 iframe。
+# v159：流式补丁在已挂载的 iframe 两侧更新 DOM，保留其父节点和绘制状态。
+# v160：正文切片和完成态共用逐帧揭示，续写沿用段落或列表项的行内位置。
+# v161：工具图片按钮的预览事件和焦点样式。
+# v162：有序列表序号改绝对定位——松散列表的 <li> 正文被 <p> 包裹时，
+#   inline-block 的 ::before 后跟块级 <p> 会被拆成两行（数字独占一行）。
+# v163：高度上报增加视口宽度与页面复用代次，在样式落定后读取几何。
+# v164：整卡按自然排版高度落位，只由 Qt 控制纵向滚动。
+# v165：工具标题三色改走 :root CSS 变量；工具图标输出深浅双 <img> 靠
+#   chart-dark 类切显隐（主题切换零重渲）。旧骨架无变量/无显隐规则必须失效。
+# v166：简洁模式分组标题图标标记单色来源（data-group-icon-mono），供浅色主题
+#   反色；旧骨架无该属性，单色白图标在浅色底上不可见。JS 资产变更必须失效。
+# v167：恢复 Servo 流式正文追赶速度（300ms 目标 / 64ms 慢帧计入）；
+#   旧 650ms / 32ms 设置让积压文字显得一段一段出现。
+# v168：工具完成框懒加载优先回填实际发起请求的节点。简洁模式下同一工具块
+#   可能在正文与「工具与思考」区短暂各有一份，按 id 取第一个会把内容注入隐藏
+#   副本，造成可见完成框空白、内容跑到上方以及卡片底部残留空白。
+_SKELETON_CACHE_VERSION = 168
 
 
 def _js_literal(value) -> str:
@@ -4192,7 +4219,7 @@ def _has_unclosed_think_or_tool(md: str) -> bool:
     残段被当普通正文渲染 → 思考内容泄漏到正文。
     含未闭合块时返回 True（基线保持旧值，等完整闭合后再推进）。
     """
-    if not md:
+    if "<" not in md:
         return False
     if md.count("<think>") > md.count("</think>") or md.count("<tool>") > md.count("</tool>"):
         return True
@@ -4224,8 +4251,11 @@ def _last_unpaired_open_pos(md: str, open_tag: str, close_tag: str) -> int:
     return first_open if depth > 0 else -1
 
 
-def _tail_before_unclosed_block(md: str) -> str:
+def _tail_before_unclosed_block(md: str, state=None) -> str:
     """截取 md 中第一个**未闭合** `<think>` / `<tool>` / 注册 tag / 渲染型 fence 之前的部分。
+
+    `state` 为 `StreamScan` 时直接取增量扫描的 tail_cut（与全量结果逐项相等，
+    见 tests/widgets/test_stream_scan_consistency.py）；None 保留原全量实现。
 
     差量渲染的 tail（未闭合尾部）含未闭合协议块时会被静默丢弃（防思考内容泄漏
     到正文、防半截 `<tool>` 被渲染成假卡片、防半截图表源码行内渲染成代码块）。
@@ -4235,6 +4265,9 @@ def _tail_before_unclosed_block(md: str) -> str:
 
     因此丢弃只应发生在未闭合块起点**之后**：之前的正文照常行内渲染。
     """
+    if state is not None:
+        cut = int(state.tail_cut)
+        return md if cut >= len(md) else md[:cut]
     if not md:
         return md
     _fence_pos = _first_unclosed_chart_fence_pos(md)
@@ -4674,7 +4707,9 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     var c = document.getElementById('content-placeholder');
                     if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0;
                         delete c._groupOverrides; }
-                    document.body.classList.remove('dfx-grouped');
+                    document.body.classList.remove('dfx-grouped', 'dock-reading');
+                    window._dfxSetResizing?.(false);
+                    window._dfxCancelGroupMotion?.();
                     var t = document.getElementById('tool-content');
                     if (t) { t.innerHTML = ''; t.scrollTop = 0; }
                     // 计数药丸复位：清空工具区不等于清空头部文本，不复位会让
@@ -5582,7 +5617,7 @@ _CONTENT_AUTOSCROLL_JS = """
                     // （window._userScrolledWithin === false，即用户接近底部）时才拉到底部；
                     // 用户已上滚离开阅读(_userScrolledWithin === true)时绝不触碰，
                     // 保留其阅读位置——这是「不强制控制滚轮、不跳到怪异位置」的关键。
-                    if (!window._userScrolledWithin) {
+                    if (!window._userScrolledWithin && !document.documentElement.classList.contains('dfx-full-card')) {
                         document.body.scrollTop = document.body.scrollHeight;
                     }
                 }
@@ -5669,7 +5704,7 @@ _BODY_HEIGHT_CAP_JS = """
                     //  ② 立刻重报几何，让 Python 的卡内滚动判据
                     //     （scrollHeight - clientHeight）与滚轮内外转发即时跟上。
                     try {
-                        if (window._streamingActive && window._userScrolledWithin !== true) {
+                        if (!fullCard && window._streamingActive && window._userScrolledWithin !== true) {
                             document.body.scrollTop = document.body.scrollHeight;
                         }
                     } catch (e) {}

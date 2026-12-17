@@ -16,8 +16,15 @@ from typing import Any, Dict, List
 from loguru import logger
 
 from app.core.conversation import message_content as mc
+from app.plugins.contracts.context_policy import user_text
 from app.plugins.contracts.message_serializer import SerializeContext
 from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
+
+
+def _tool_text(message: Dict[str, Any], content: Any) -> str:
+    """入库时已由流水线定稿，仅对未标记的旧记录使用兼容裁剪。"""
+    text = str(content or "")
+    return text if message.get("_context_ingested") else mc._prune_tool_content_for_api(text)
 
 
 class OpenAIChatSerializer:
@@ -68,6 +75,8 @@ class OpenAIChatSerializer:
                     instructions_parts.append(text)
                 continue
             if role == "user":
+                if isinstance(content, str):
+                    content = user_text(normalized, content)
                 parts = mc._extract_responses_content(content, supports_vision=ctx.supports_vision)
                 if not parts:
                     continue
@@ -138,7 +147,7 @@ class OpenAIChatSerializer:
                     {
                         "type": "function_call_output",
                         "call_id": call_id,
-                        "output": mc._prune_tool_content_for_api(str(output or "")),
+                        "output": _tool_text(normalized, output),
                     }
                 )
                 continue
@@ -171,21 +180,8 @@ class OpenAIChatSerializer:
                 "role": "user",
                 "content": api_content,
             }
-            # 如果 content 是 str 且有 params → 拼合上下文
-            params = normalized_message.get("params", {})
-            if params and isinstance(api_content, str):
-                context_parts = [
-                    str(value[1])
-                    for value in params.values()
-                    if isinstance(value, (list, tuple)) and len(value) > 1
-                ]
-                combined = "\n\n".join(part for part in context_parts if part)
-                if combined:
-                    api_msg["content"] = (
-                        combined + "\n\n" + api_content
-                        if api_content
-                        else combined
-                    )
+            if isinstance(api_content, str):
+                api_msg["content"] = user_text(normalized_message, api_content)
             return api_msg
         if role == "assistant":
             api_msg: Dict[str, Any] = {
@@ -232,7 +228,7 @@ class OpenAIChatSerializer:
             return {
                 "role": "tool",
                 "tool_call_id": str(normalized_message.get("tool_call_id", "")),
-                "content": mc._prune_tool_content_for_api(str(tool_content or "")),
+                "content": _tool_text(normalized_message, tool_content),
             }
         return {
             "role": role,

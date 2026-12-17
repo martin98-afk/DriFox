@@ -29,11 +29,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # Benchmark 脚本也属于自动化测试入口。统一走测试进程的 Qt 隔离，避免
-# 直接执行 ``python benchmarks/bench_*.py`` 时创建桌面窗口、注册原生窗口
-# 特效或把输入焦点带到测试进程。
+# Benchmark 脚本的 Qt 隔离由 setup_isolation() 显式触发：不在 import 期强制
+# offscreen（--live 真窗口模式需要在 import 后仍能选择真实平台）。
 from tests._desktop_isolation import isolate_desktop  # noqa: E402
-
-isolate_desktop()
 
 # 基准结果输出目录（benchmarks/results/，不进 git 数据库）
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -146,12 +144,19 @@ def spawn_env(extra: dict | None = None) -> dict:
     return env
 
 
-def setup_isolation(tag: str) -> Path:
+def setup_isolation(tag: str, *, live: bool = False) -> Path:
     """chdir 到独立临时目录，隔离 .drifox 用户数据（sessions.db/插件/配置）。
 
-    必须在任何 app.* 模块导入【之前】调用（get_app_data_dir 按需解析，
-    SessionStore/PluginManager 单例首次 get_instance 时才锁定路径）。
+    同时完成 Qt 平台隔离：默认离屏（live=False），--live 真窗口模式传
+    live=True 保留真实平台。必须在任何 app.* 模块导入与 QApplication 创建
+    【之前】调用（get_app_data_dir 按需解析，SessionStore/PluginManager
+    单例首次 get_instance 时才锁定路径）。
     """
+    if live:
+        # 真窗口模式：清掉外部可能残留的离屏设置
+        os.environ.pop("QT_QPA_PLATFORM", None)
+    else:
+        isolate_desktop()
     tmp = Path(tempfile.mkdtemp(prefix=f"drifox_bench_{tag}_"))
     os.chdir(tmp)
     (tmp / ".drifox").mkdir(exist_ok=True)

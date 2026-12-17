@@ -13,16 +13,18 @@
 """
 
 import os
-from typing import Optional, Tuple
+import sys
+from typing import Callable, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import (
     QBrush,
     QColor,
     QFont,
     QIcon,
     QImageReader,
+    QKeySequence,
     QPainter,
     QPalette,
     QPen,
@@ -35,11 +37,15 @@ from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
+    QShortcut,
     QSizePolicy,
     QStackedWidget,
     QTextBrowser,
+    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -64,6 +70,13 @@ icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
 # ── 限流阈值 ──────────────────────────────────────────────
 
 TEXT_MAX_BYTES = 1024 * 1024  # 超过只读前 1MB
+
+# 查找栏匹配数上限：极多的匹配逐条建 ExtraSelection 会拖慢输入响应
+_FIND_MAX_HITS = 1000
+# 编辑入口快捷键：mac 用 ⌘E（Ctrl+E 是系统 emacs 行尾绑定）
+_EDIT_KEY = "Meta+E" if sys.platform == "darwin" else "Ctrl+E"
+_EDIT_KEY_HINT = "⌘E" if sys.platform == "darwin" else "Ctrl+E"
+_SAVE_KEY_HINT = "⌘S" if sys.platform == "darwin" else "Ctrl+S"
 # 显示行数上限。实测（离屏，QPlainTextEdit 全文载入）：2000 行 6ms、1 万行 33ms、
 # 5 万行 213ms —— 视图本身扛得住，原 2000 行偏保守，且会造成「跳行到 3000 行却
 # 静默落在第 2000 行」的失真。语法高亮另有一套阈值（highlight.py 的 256KB / 4000 行），
@@ -152,25 +165,41 @@ def detect_kind(path: str) -> str:
 # ── 读取 ──────────────────────────────────────────────────
 
 
-def _decode_bytes(raw: bytes) -> str:
-    """UTF-8（含 BOM）→ GBK → UTF-8 替换非法字节，全程不抛"""
-    for encoding in ("utf-8-sig", "gbk"):
+def _decode_with_encoding(raw: bytes) -> Tuple[str, str]:
+    """解码并回报编码名（写回按原编码）；UTF-8(含 BOM) → GBK → UTF-8 替换，全程不抛"""
+    if raw.startswith(b"\xef\xbb\xbf"):
         try:
-            return raw.decode(encoding)
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return raw.decode(encoding), encoding
         except (UnicodeDecodeError, LookupError):
             continue
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace"), "utf-8"
 
 
-def read_text(path: str) -> Tuple[str, str]:
-    """读文本，返回 (内容, 限流提示)。二进制内容抛 ``ValueError``。"""
-    size = os.path.getsize(path)
+def _decode_bytes(raw: bytes) -> str:
+    """UTF-8（含 BOM）→ GBK → UTF-8 替换非法字节，全程不抛"""
+    return _decode_with_encoding(raw)[0]
+
+
+def read_text_full(path: str) -> Tuple[str, str, dict]:
+    """读文本，返回 ``(内容, 限流提示, 元数据)``；二进制内容抛 ``ValueError``
+
+    元数据记录写回所需信息：``encoding``（原编码）/ ``eol``（原行尾）/
+    ``truncated``（内容被截断则禁止编辑）/ ``mtime_ns`` / ``size``。
+    """
+    st = os.stat(path)
+    size = st.st_size
     over_bytes = size > TEXT_MAX_BYTES
     with open(path, "rb") as f:
         raw = f.read(TEXT_MAX_BYTES if over_bytes else size + 1)
     if b"\x00" in raw[:8192]:
         raise ValueError("该文件含二进制内容，无法作为文本预览")
-    text = _decode_bytes(raw)
+    text, encoding = _decode_with_encoding(raw)
+    eol = "\r\n" if b"\r\n" in raw else "\n"
 
     over_lines = False
     total_lines = 0
@@ -191,6 +220,19 @@ def read_text(path: str) -> Tuple[str, str]:
         hint = f"文件行数较多，仅显示前 {TEXT_MAX_LINES} 行{tail}"
     else:
         hint = ""
+    meta = {
+        "encoding": encoding,
+        "eol": eol,
+        "truncated": bool(over_bytes or over_lines),
+        "mtime_ns": st.st_mtime_ns,
+        "size": size,
+    }
+    return text, hint, meta
+
+
+def read_text(path: str) -> Tuple[str, str]:
+    """读文本，返回 (内容, 限流提示)。二进制内容抛 ``ValueError``。"""
+    text, hint, _ = read_text_full(path)
     return text, hint
 
 
@@ -772,6 +814,22 @@ class _CodeView(QPlainTextEdit):
             self._language = ""
         return "", "" if self._highlight_on else "off"
 
+    def set_editable(self, editable: bool) -> None:
+        """切换读写态；编辑期间由调用方负责停高亮（spans 按行号索引，改行会错位）"""
+        editable = bool(editable)
+        self.setReadOnly(not editable)
+        self.setUndoRedoEnabled(editable)
+        if editable:
+            self.setFocus()
+
+    def is_editable(self) -> bool:
+        return not self.isReadOnly()
+
+    def refresh_highlight(self) -> None:
+        """保存/退出编辑后按最新文本重算高亮（下一拍异步，不堵保存动作）"""
+        if self._highlight_on and self._source_text:
+            QTimer.singleShot(0, self._run_highlight_async)
+
     def _run_highlight_async(self) -> None:
         """下一拍事件循环里做词法分析（不堵首帧）"""
         text = self._source_text
@@ -1105,6 +1163,113 @@ class _ImageView(QWidget):
 # ── 预览页 ────────────────────────────────────────────────
 
 
+class _FindBar(QFrame):
+    """预览页查找栏：输入框 + 匹配计数 + 上一个/下一个 + 关闭
+
+    Enter / ↓ = 下一个，Shift+Enter / ↑ = 上一个，Esc = 关闭。
+    """
+
+    query_changed = pyqtSignal(str)
+    step_requested = pyqtSignal(int)  # +1 下一个 / -1 上一个
+    closed = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("file-preview-findbar")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 4, 6, 4)
+        lay.setSpacing(4)
+
+        self._edit = QLineEdit(self)
+        self._edit.setObjectName("file-preview-find-input")
+        self._edit.setPlaceholderText("在文件中查找（Enter 下一个，Esc 关闭）")
+        # 不用 QLineEdit 内置清除叉：一个「叉」就够（右侧关闭按钮），窄面板
+        # 下固定宽度控件过多会把关闭按钮挤出可视区，点不到。
+        self._edit.setMinimumWidth(40)
+        self._edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._edit.textChanged.connect(self.query_changed.emit)
+        self._edit.installEventFilter(self)
+
+        self._count = QLabel("", self)
+        self._count.setObjectName("file-preview-find-count")
+        self._count.setMinimumWidth(36)
+        self._count.setAlignment(Qt.AlignCenter)
+
+        self._prev_btn = TransparentToolButton(self)
+        self._prev_btn.setFixedSize(24, 24)
+        self._prev_btn.setText("↑")
+        self._prev_btn.setToolTip("上一个（Shift+Enter）")
+        self._prev_btn.clicked.connect(lambda *_: self.step_requested.emit(-1))
+
+        self._next_btn = TransparentToolButton(self)
+        self._next_btn.setFixedSize(24, 24)
+        self._next_btn.setText("↓")
+        self._next_btn.setToolTip("下一个（Enter）")
+        self._next_btn.clicked.connect(lambda *_: self.step_requested.emit(1))
+
+        self._close_btn = TransparentToolButton(self)
+        self._close_btn.setFixedSize(24, 24)
+        self._close_btn.setToolTip("关闭查找（Esc）")
+        self._close_btn.clicked.connect(self._on_close_clicked)
+
+        lay.addWidget(self._edit, 1)
+        lay.addWidget(self._count)
+        lay.addWidget(self._prev_btn)
+        lay.addWidget(self._next_btn)
+        lay.addWidget(self._close_btn)
+        self.hide()
+
+    def _on_close_clicked(self, *_args) -> None:
+        """clicked(bool) 带参数，不能直接接零参信号 emit"""
+        self.closed.emit()
+
+    def query(self) -> str:
+        return self._edit.text()
+
+    def set_count(self, current: int, total: int) -> None:
+        self._count.setText(f"{current + 1}/{total}" if total else "")
+
+    def open_bar(self) -> None:
+        self.show()
+        self._edit.setFocus()
+        self._edit.selectAll()
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self._edit and event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self.step_requested.emit(-1 if event.modifiers() & Qt.ShiftModifier else 1)
+                return True
+            if key == Qt.Key_Escape:
+                self.closed.emit()
+                return True
+        return super().eventFilter(obj, event)
+
+    def apply_theme(
+        self,
+        text_color: QColor,
+        secondary: QColor,
+        border: QColor,
+        is_dark: bool,
+        family: str,
+        font_size: int,
+    ) -> None:
+        bg = "#2d2d34" if is_dark else "#ffffff"
+        border_css = f"rgba({border.red()},{border.green()},{border.blue()},90)"
+        self.setStyleSheet(
+            f"#file-preview-findbar {{ background: transparent;"
+            f"  border-bottom: 1px solid {border_css}; }}"
+            f"#file-preview-find-input {{ background: {bg}; color: {text_color.name()};"
+            f"  border: 1px solid {border_css}; border-radius: 4px; padding: 2px 6px;"
+            f"  font-family: '{family}'; font-size: {max(11, font_size - 2)}px; }}"
+            f"#file-preview-find-count {{ color: {secondary.name()}; background: transparent;"
+            f"  font-family: '{family}'; font-size: {max(11, font_size - 2)}px; }}"
+            f"#file-preview-findbar QToolButton {{ color: {secondary.name()}; background: transparent;"
+            f"  border: none; }}"
+        )
+        self._close_btn.setIcon(icons.CLOSE.icon(color=secondary))
+
+
 class FilePreviewPage(QWidget):
     """卡片内预览页：顶栏（返回 + 文件名 + 视图开关 + 打开方式）+ 内容区"""
 
@@ -1130,6 +1295,18 @@ class FilePreviewPage(QWidget):
         self._is_dark = True
         self._has_opener_icon = False
         self._zoom_label_enabled = False  # 卡片内页默认不显示百分比（窄栏让给文件名）
+        # ── 编辑 / 查找状态 ──
+        self._text_meta: dict = {}
+        self._edit_mode = False
+        self._edit_allowed = True
+        self._find_ranges: list = []
+        self._find_index = -1
+        self.prompt_unsaved: Optional[Callable[[str], int]] = None  # 返回 QMessageBox 标准按钮
+        self.prompt_overwrite: Optional[Callable[[str], bool]] = None
+        self._find_timer = QTimer(self)
+        self._find_timer.setSingleShot(True)
+        self._find_timer.setInterval(180)
+        self._find_timer.timeout.connect(self._refresh_find)
         self._setup_ui()
 
     # ── 公开接口 ──
@@ -1144,6 +1321,13 @@ class FilePreviewPage(QWidget):
         """文件被替换或预览关闭时释放解码像素。普通窗口隐藏仍保留当前画面。"""
         if self._image_view.has_image():
             self._image_view.set_pixmap(QPixmap())
+
+    def focus_content(self) -> None:
+        """把键盘焦点交给当前内容视图，让 ⌘F/⌘E/⌘S 立即可用（快捷预览不调用，保住树上的方向键导航）"""
+        if self._kind == "markdown" and self._content.currentIndex() == _PAGE_MD:
+            self._md_view.setFocus()
+        elif self._kind in ("text", "markdown"):
+            self._code_view.setFocus()
 
     # ── 差异 / 跳行（工具卡编辑类工具投递）──
 
@@ -1198,6 +1382,9 @@ class FilePreviewPage(QWidget):
     def load(self, path: str) -> bool:
         """载入文件并进入对应视图；返回是否载入成功（失败时显示错误提示页）"""
         self.release_image()
+        self._reset_edit_state()
+        self.close_find(focus=False)
+        self._text_meta = {}
         self._path = path
         self._kind = detect_kind(path)
         self._md_mode = "render"
@@ -1235,11 +1422,13 @@ class FilePreviewPage(QWidget):
             return True
         if self._kind in ("text", "markdown"):
             try:
-                text, hint = read_text(path)
+                text, hint, meta = read_text_full(path)
             except Exception as e:  # noqa: BLE001
                 self._show_message(f"⚠️ {e}")
                 return False
             self._base_hint = hint
+            self._text_meta = meta
+            self._sync_edit_available()
             if self._kind == "markdown":
                 # 渲染放下一拍：布局 18k 字符的文档要 ~120ms，先让点击有响应。
                 # 源码态内容懒加载（切到源码才跑语法分析）。
@@ -1333,8 +1522,338 @@ class FilePreviewPage(QWidget):
         """文件被外部修改后重读（卡片刷新按钮在预览态走这里）"""
         if not self._path or not os.path.isfile(self._path):
             return False
+        if not self.confirm_switch():
+            return True  # 用户取消：保持现状，不算加载失败（避免调用方回树页）
         self.load(self._path)
         return True
+
+    # ── 编辑 / 保存 ──
+
+    def is_editing(self) -> bool:
+        return self._edit_mode
+
+    def has_unsaved_changes(self) -> bool:
+        return bool(self._edit_mode and self._code_view.document().isModified())
+
+    def set_edit_allowed(self, allowed: bool) -> None:
+        """窄面板（快捷预览）不允许进入编辑"""
+        self._edit_allowed = bool(allowed)
+        self._sync_edit_available()
+        if not self._edit_allowed and self._edit_mode:
+            self._exit_edit(restore=True)
+
+    def _sync_edit_available(self) -> None:
+        btn = getattr(self, "_edit_btn", None)
+        if btn is None:
+            return
+        text_like = self._kind in ("text", "markdown")
+        btn.setVisible(text_like and self._edit_allowed)
+        btn.setEnabled(text_like and self._edit_allowed and not self._text_meta.get("truncated"))
+        if self._text_meta.get("truncated"):
+            btn.setToolTip("文件过大（仅显示前部分），不可编辑")
+        else:
+            btn.setToolTip(f"编辑（{_EDIT_KEY_HINT}）")
+        if self._edit_mode:
+            btn.setChecked(True)
+
+    def _reset_edit_state(self) -> None:
+        """load 新文件 / 重载前回到只读态"""
+        self._edit_mode = False
+        self._code_view.set_editable(False)
+        doc = self._code_view.document()
+        if doc is not None:
+            doc.setModified(False)
+        btn = getattr(self, "_edit_btn", None)
+        if btn is not None:
+            btn.setChecked(False)
+            self._save_btn.setVisible(False)
+            self._highlight_btn.setEnabled(True)
+            self._diff_btn.setEnabled(True)
+
+    def _on_toggle_edit(self, *_args) -> None:
+        if self._edit_mode:
+            self._request_exit_edit()
+        elif not self._enter_edit():
+            self._edit_btn.setChecked(False)
+
+    def _enter_edit(self) -> bool:
+        if self._kind not in ("text", "markdown") or not self._edit_allowed:
+            return False
+        if self._text_meta.get("truncated"):
+            self._set_hint("文件过大（仅显示前部分），不可编辑")
+            return False
+        if self._content.currentIndex() == 2:
+            return False
+        if self._kind == "markdown" and self._md_mode == "render":
+            self._md_mode = "source_hl"
+            self._apply_md_mode()
+        if self._code_view.has_diff():
+            self._code_view.show_source()
+            self._code_view.set_diff(None)
+            self._sync_diff_button()
+        self._edit_mode = True
+        self._code_view.set_editable(True)
+        self._code_view.document().setModified(False)
+        self._edit_btn.setChecked(True)
+        self._save_btn.setVisible(True)
+        self._save_btn.setEnabled(False)
+        self._highlight_btn.setEnabled(False)
+        self._diff_btn.setEnabled(False)
+        # 编辑期间停高亮：spans 按行号索引，改行后错位（保存/退出后重算）
+        self._code_view._highlighter.clear()
+        self._set_hint(f"编辑中 · {_SAVE_KEY_HINT} 保存")
+        self._refresh_control_icons()
+        return True
+
+    def _exit_edit(self, restore: bool = False) -> None:
+        """退出编辑态；restore=True 从磁盘重读（放弃修改）"""
+        self._edit_mode = False
+        self._code_view.set_editable(False)
+        self._code_view.document().setModified(False)
+        self._edit_btn.setChecked(False)
+        self._edit_btn.setEnabled(True)
+        self._save_btn.setVisible(False)
+        self._highlight_btn.setEnabled(True)
+        self._diff_btn.setEnabled(True)
+        self._sync_edit_available()
+        if restore:
+            if self._path:
+                self.load(self._path)
+        else:
+            self._code_view.refresh_highlight()
+        self._refresh_control_icons()
+
+    def _request_exit_edit(self) -> None:
+        if not self.has_unsaved_changes():
+            self._exit_edit(restore=True)
+            return
+        action = self._ask_unsaved()
+        if action == QMessageBox.Cancel:
+            self._edit_btn.setChecked(True)
+            return
+        if action == QMessageBox.Yes:
+            if self.save_current():
+                self._exit_edit(restore=False)
+            else:
+                self._edit_btn.setChecked(True)
+            return
+        self._exit_edit(restore=True)
+
+    def confirm_switch(self) -> bool:
+        """切换文件 / 关闭 / 重载前的未保存确认；返回 False 表示用户取消"""
+        if not self.has_unsaved_changes():
+            return True
+        action = self._ask_unsaved()
+        if action == QMessageBox.Cancel:
+            return False
+        if action == QMessageBox.Yes:
+            if not self.save_current():
+                return False
+            self._exit_edit(restore=False)
+            return True
+        self._exit_edit(restore=True)
+        return True
+
+    def _ask_unsaved(self) -> int:
+        text = (
+            f"{os.path.basename(self._path)} 有未保存的修改。\n\n"
+            "是：保存　否：不保存　取消：继续编辑"
+        )
+        callback = self.prompt_unsaved
+        if callable(callback):
+            try:
+                return int(callback(text))
+            except Exception as e:
+                logger.warning(f"[FilePreview] 未保存确认回调异常，退回原生对话框: {e}")
+        return QMessageBox.question(
+            self,
+            "未保存的修改",
+            text,
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+
+    def _ask_overwrite(self) -> bool:
+        text = f"{os.path.basename(self._path)} 已在磁盘上被修改。\n\n是否覆盖磁盘上的内容？"
+        callback = self.prompt_overwrite
+        if callable(callback):
+            try:
+                return bool(callback(text))
+            except Exception as e:
+                logger.warning(f"[FilePreview] 覆盖确认回调异常，退回原生对话框: {e}")
+        return (
+            QMessageBox.question(
+                self, "文件已被修改", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            == QMessageBox.Yes
+        )
+
+    def save_current(self) -> bool:
+        """把编辑内容按原编码/原行尾写回磁盘；成功返回 True"""
+        if not self._edit_mode or not self._path or self._kind not in ("text", "markdown"):
+            return False
+        if self._text_meta.get("truncated"):
+            self._set_hint("文件过大（仅显示前部分），不可编辑")
+            return False
+        try:
+            st = os.stat(self._path)
+        except OSError as e:
+            self._set_hint(f"保存失败：{e}")
+            return False
+        if st.st_mtime_ns != self._text_meta.get("mtime_ns"):
+            if not self._ask_overwrite():
+                return False
+        text = self._code_view.toPlainText()
+        eol = self._text_meta.get("eol", "\n")
+        encoding = self._text_meta.get("encoding", "utf-8")
+        try:
+            payload = text.replace("\n", eol).encode(encoding)
+        except (UnicodeEncodeError, LookupError) as e:
+            self._set_hint(f"保存失败：无法按原编码 {encoding} 写回（{e}）")
+            return False
+        try:
+            with open(self._path, "wb") as f:
+                f.write(payload)
+        except OSError as e:
+            self._set_hint(f"保存失败：{e}")
+            return False
+        try:
+            st = os.stat(self._path)
+            self._text_meta["mtime_ns"] = st.st_mtime_ns
+            self._text_meta["size"] = st.st_size
+        except OSError:
+            pass
+        self._source_text = text
+        self._code_view.document().setModified(False)
+        if self._kind == "markdown":
+            self._md_text = text
+            self._md_source_loaded = True
+        self._save_btn.setEnabled(False)
+        self._set_hint("已保存")
+        self._code_view.refresh_highlight()
+        self._refresh_control_icons()
+        return True
+
+    def _on_document_changed(self) -> None:
+        """编辑态内容变化：更新保存按钮状态并防抖重算查找匹配"""
+        if not self._edit_mode:
+            return
+        changed = bool(self._code_view.document().isModified() and self._path)
+        if self._save_btn.isEnabled() != changed:
+            self._save_btn.setEnabled(changed)
+            self._refresh_control_icons()  # 保存按钮由灰变亮
+        if not self._find_bar.isHidden():
+            self._find_timer.start()
+
+    # ── 文件内查找 ──
+
+    def _on_find_shortcut(self) -> None:
+        """⌘F：查找栏未开则打开；已开则关闭（toggle）"""
+        if self._find_bar.isHidden():
+            self.open_find()
+        else:
+            self.close_find()
+
+    def open_find(self) -> None:
+        if self._kind not in ("text", "markdown"):
+            return
+        if self._content.currentIndex() == 2:
+            return  # 错误提示页
+        if self._kind == "markdown" and self._md_mode == "render":
+            self._md_mode = "source_hl"
+            self._apply_md_mode()
+        if self._content.currentIndex() != _PAGE_TEXT:
+            self._content.setCurrentIndex(_PAGE_TEXT)
+        self._find_bar.open_bar()
+        self._refresh_find()
+
+    def close_find(self, focus: bool = True) -> None:
+        self._find_timer.stop()
+        self._find_bar.hide()
+        self._find_ranges = []
+        self._find_index = -1
+        self._code_view.setExtraSelections([])
+        if focus:
+            self._code_view.setFocus()
+
+    def keyPressEvent(self, event):  # noqa: N802 (Qt 命名)
+        """查找栏打开时，焦点在内容区按 Esc 也能关闭（否则事件继续冒泡）"""
+        if event.key() == Qt.Key_Escape and not self._find_bar.isHidden():
+            self.close_find()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _on_find_query_changed(self, _text: str) -> None:
+        self._find_index = -1
+        self._refresh_find()
+
+    def _refresh_find(self) -> None:
+        if self._find_bar.isHidden():
+            return
+        query = self._find_bar.query()
+        doc = self._code_view.document()
+        ranges = []
+        if query and doc is not None:
+            total = doc.characterCount()
+            pos = 0
+            while pos < total and len(ranges) < _FIND_MAX_HITS:
+                cur = doc.find(query, pos)
+                if cur.isNull():
+                    break
+                start, end = cur.selectionStart(), cur.selectionEnd()
+                if end <= pos:
+                    break  # 防御：避免空匹配/原地循环
+                ranges.append((start, end))
+                pos = end
+        self._find_ranges = ranges
+        if not ranges:
+            self._find_index = -1
+        elif self._find_index < 0 or self._find_index >= len(ranges):
+            self._find_index = 0
+        self._apply_find_highlights()
+        self._select_find_match()
+
+    def _step_find(self, step: int) -> None:
+        if not self._find_ranges:
+            self._refresh_find()
+            return
+        self._find_index = (self._find_index + step) % len(self._find_ranges)
+        self._apply_find_highlights()
+        self._select_find_match()
+
+    def _apply_find_highlights(self) -> None:
+        selections = []
+        doc = self._code_view.document()
+        if doc is not None:
+            normal = QColor(255, 210, 0, 70)
+            current = QColor(self._accent_color)
+            current.setAlpha(110)
+            for i, (start, end) in enumerate(self._find_ranges):
+                sel = QTextEdit.ExtraSelection()
+                cursor = QTextCursor(doc)
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.KeepAnchor)
+                sel.cursor = cursor
+                sel.format.setBackground(current if i == self._find_index else normal)
+                selections.append(sel)
+        self._code_view.setExtraSelections(selections)
+
+    def _select_find_match(self) -> None:
+        total = len(self._find_ranges)
+        if total == 0:
+            self._find_bar.set_count(0, 0)
+            return
+        idx = max(0, min(self._find_index, total - 1))
+        self._find_index = idx
+        start, end = self._find_ranges[idx]
+        doc = self._code_view.document()
+        cursor = QTextCursor(doc)
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.KeepAnchor)
+        self._code_view.setTextCursor(cursor)
+        self._code_view.ensureCursorVisible()
+        self._find_bar.set_count(idx, total)
 
     # ── 打开方式（默认程序图标 + 下拉） ──
 
@@ -1436,6 +1955,7 @@ class FilePreviewPage(QWidget):
             extra_qss=scrollbar_qss,
             is_dark=is_dark,
         )
+        self._find_bar.apply_theme(text_color, secondary, border, is_dark, family, self._font_size)
         # markdown 渲染视图：字体/颜色跟主题；文档内联字体是 setMarkdown 时固化的，
         # 主题切换需要重渲染才算真正生效
         self._md_view.setStyleSheet(
@@ -1482,6 +2002,13 @@ class FilePreviewPage(QWidget):
                 self._highlight_btn.setIcon(
                     icons.CODE.icon(color=accent if self._code_view.highlight_enabled() else inactive)
                 )
+            self._edit_btn.setIcon(icons.EDIT.icon(color=accent if self._edit_mode else inactive))
+            self._save_btn.setIcon(
+                icons.SAVE.icon(color=accent if self._save_btn.isEnabled() else inactive)
+            )
+            if self._edit_mode:
+                self._highlight_btn.setEnabled(False)
+                self._diff_btn.setEnabled(False)
             self._reload_btn.setIcon(icons.SYNC.icon(color=inactive))
             self._open_with_btn.set_icon_color(inactive)
             if not self._has_opener_icon:
@@ -1554,6 +2081,19 @@ class FilePreviewPage(QWidget):
         self._diff_btn.clicked.connect(self._on_toggle_diff)
         self._diff_btn.setVisible(False)
 
+        # 编辑 / 保存（仅文本类可见；保存按钮只在编辑态显示）
+        self._edit_btn = TransparentToolButton(icons.EDIT, self._header)
+        self._edit_btn.setFixedSize(26, 26)
+        self._edit_btn.setCheckable(True)
+        self._edit_btn.setToolTip(f"编辑（{_EDIT_KEY_HINT}）")
+        self._edit_btn.clicked.connect(self._on_toggle_edit)
+
+        self._save_btn = TransparentToolButton(icons.SAVE, self._header)
+        self._save_btn.setFixedSize(26, 26)
+        self._save_btn.setToolTip(f"保存（{_SAVE_KEY_HINT}）")
+        self._save_btn.clicked.connect(self.save_current)
+        self._save_btn.setVisible(False)
+
         # ── 两种视图共用 ──
         self._reload_btn = TransparentToolButton(icons.SYNC, self._header)
         self._reload_btn.setFixedSize(26, 26)
@@ -1571,11 +2111,18 @@ class FilePreviewPage(QWidget):
         head.addWidget(self._wrap_btn)
         head.addWidget(self._highlight_btn)
         head.addWidget(self._diff_btn)
+        head.addWidget(self._edit_btn)
+        head.addWidget(self._save_btn)
         head.addWidget(self._zoom_out_btn)
         head.addWidget(self._zoom_in_btn)
         head.addWidget(self._fit_btn)
         head.addWidget(self._reload_btn)
         head.addWidget(self._open_with_btn)
+
+        self._find_bar = _FindBar(self)
+        self._find_bar.query_changed.connect(self._on_find_query_changed)
+        self._find_bar.step_requested.connect(self._step_find)
+        self._find_bar.closed.connect(self.close_find)
 
         self._hint = QLabel("", self)
         self._hint.setWordWrap(True)
@@ -1588,6 +2135,18 @@ class FilePreviewPage(QWidget):
         self._code_view = _CodeView(self)
         self._code_view.context_menu_requested.connect(self.context_menu_requested.emit)
         self._code_view.highlight_ready.connect(self._on_highlight_ready)
+        self._code_view.document().contentsChanged.connect(self._on_document_changed)
+
+        # 快捷键：⌘/Ctrl+F 查找、⌘/Ctrl+S 保存、⌘/Ctrl+E 编辑切换
+        self._find_sc = QShortcut(QKeySequence.Find, self)
+        self._find_sc.setContext(Qt.WidgetWithChildrenShortcut)
+        self._find_sc.activated.connect(self._on_find_shortcut)
+        self._save_sc = QShortcut(QKeySequence.Save, self)
+        self._save_sc.setContext(Qt.WidgetWithChildrenShortcut)
+        self._save_sc.activated.connect(self.save_current)
+        self._edit_sc = QShortcut(QKeySequence(_EDIT_KEY), self)
+        self._edit_sc.setContext(Qt.WidgetWithChildrenShortcut)
+        self._edit_sc.activated.connect(self._on_toggle_edit)
 
         # markdown 渲染视图：QTextBrowser（只读、无边框、背景交给主题）
         self._md_view = QTextBrowser(self)
@@ -1612,6 +2171,7 @@ class FilePreviewPage(QWidget):
         self._content.addWidget(self._md_view)  # 3: markdown 渲染
 
         layout.addWidget(self._header)
+        layout.addWidget(self._find_bar)
         layout.addWidget(self._hint)
         layout.addWidget(self._content, 1)
 
@@ -1627,6 +2187,7 @@ class FilePreviewPage(QWidget):
     def _set_text_controls_visible(self, visible: bool) -> None:
         self._wrap_btn.setVisible(visible)
         self._highlight_btn.setVisible(visible)
+        self._edit_btn.setVisible(visible and self._edit_allowed)
 
     def _emit_open_with(self) -> None:
         if self._path:
@@ -1886,6 +2447,7 @@ class QuickPreviewPanel(QWidget):
         if self._page is None:
             page = FilePreviewPage(self)
             page.set_header_visible(False)
+            page.set_edit_allowed(False)  # 快捷预览随树选中切换，不适合进入编辑
             page.context_menu_requested.connect(self.context_menu_requested.emit)
             if self._page_theme is not None:
                 page.set_colors(*self._page_theme)

@@ -41,12 +41,27 @@ def page_dialog(parent, event):
             return {"red": color.red(), "green": color.green(), "blue": color.blue()}
 
     elif kind == "select":
+        from PyQt5.QtWidgets import QApplication, QHBoxLayout, QPushButton
+
+        from app.utils.design_tokens import Colors, readable_text_on
+        from app.utils.utils import get_font_family_css
+
+        Colors.refresh()
         dialog = QDialog(parent)
+        dialog.setObjectName("servoSelectDialog")
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
         choices = QListWidget(dialog)
+        choices.setObjectName("servoSelectChoices")
         choices.setSelectionMode(
             QAbstractItemView.MultiSelection if event["multiple"] else QAbstractItemView.SingleSelection
         )
+        choices.setMinimumWidth(320)
+        choices.setMaximumWidth(640)
+        choices.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        choices.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        choices.setTextElideMode(Qt.ElideRight)
         layout.addWidget(choices)
         selected = set(event["selected"])
         for entry in event["options"]:
@@ -60,10 +75,58 @@ def page_dialog(parent, event):
                 if option["is_disabled"]:
                     item.setFlags(Qt.NoItemFlags)
                 item.setSelected(option["id"] in selected)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=dialog)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
+
+        accent_text = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT)
+        dialog.setStyleSheet(f"""
+            QDialog#servoSelectDialog {{ background-color: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            QListWidget#servoSelectChoices {{
+                background-color: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY};
+                border: 1px solid {Colors.BORDER}; border-radius: 6px;
+                padding: 3px; outline: none; font-size: 13px; {get_font_family_css()}
+            }}
+            QListWidget#servoSelectChoices::item {{ padding: 4px 8px; }}
+            QListWidget#servoSelectChoices::item:selected {{
+                background-color: {Colors.TEXT_ACCENT}; color: {accent_text};
+            }}
+            QListWidget#servoSelectChoices::item:disabled {{ color: {Colors.TEXT_SECONDARY}; }}
+            QPushButton#servoSelectCancel {{
+                background-color: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY};
+                border: 1px solid {Colors.BORDER}; border-radius: 6px; padding: 5px 16px;
+            }}
+            QPushButton#servoSelectCancel:hover {{ border-color: {Colors.BORDER_ACCENT}; }}
+            QPushButton#servoSelectAccept {{
+                background-color: {Colors.TEXT_ACCENT}; color: {accent_text};
+                border: none; border-radius: 6px; padding: 5px 16px; font-weight: 600;
+            }}
+        """)
+        choices.ensurePolished()
+        row_heights = [choices.sizeHintForRow(index) for index in range(choices.count())]
+        fallback_row_height = choices.fontMetrics().height() + 16
+        content_height = sum(height if height > 0 else fallback_row_height for height in row_heights)
+        content_height = max(content_height, fallback_row_height)
+        screen = dialog.screen() or QApplication.primaryScreen()
+        available_height = screen.availableGeometry().height() if screen else 800
+        max_list_height = max(48, min(480, int(available_height * 0.65) - 140))
+        choices.setFixedHeight(min(content_height + 2 * choices.frameWidth() + 8, max_list_height))
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(8)
+        button_row.addStretch(1)
+        cancel_button = QPushButton("取消", dialog)
+        cancel_button.setObjectName("servoSelectCancel")
+        accept_button = QPushButton("确定", dialog)
+        accept_button.setObjectName("servoSelectAccept")
+        for button in (cancel_button, accept_button):
+            button.setMinimumWidth(88)
+            button.setFixedHeight(36)
+            button.setAutoDefault(False)
+        accept_button.setDefault(True)
+        cancel_button.clicked.connect(dialog.reject)
+        accept_button.clicked.connect(dialog.accept)
+        button_row.addWidget(cancel_button)
+        button_row.addWidget(accept_button)
+        layout.addLayout(button_row)
+        dialog.adjustSize()
 
         def read():
             return [item.data(Qt.UserRole) for item in choices.selectedItems()]

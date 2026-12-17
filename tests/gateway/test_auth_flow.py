@@ -8,8 +8,6 @@ OAuth 通用抽象层测试（base.py）
   - start_callback_server / stop_callback_server（启停）
   - run_authorization_code_flow（标准授权码流程，mock 网络）
 
-平台无关逻辑集中在此；Gitee 特有的 bind/unbind/仓库管理见
-tests/gateway/test_gitee_backend.py。
 
 Run: pytest tests/gateway/test_auth_flow.py -v
 """
