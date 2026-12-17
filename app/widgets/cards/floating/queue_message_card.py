@@ -264,14 +264,13 @@ class QueueMessageCard(QWidget):
     def entry_count(self) -> int:
         return self._list_layout.count() if self._list_layout is not None else 0
 
-    def set_drawer_expanded(self, expanded: bool):
-        """托盘顶栏已经显示标题和数量。切换内容时保留行、编辑器和滚动位置。"""
+    def set_drawer_expanded(self, expanded: bool | None):
+        """None 恢复独立队列。共用抽屉时由顶栏显示标题，切换时保留行和滚动位置。"""
         self._drawer_expanded = expanded
         if self._list_layout is None:
             return
-        self._header.hide()
-        if self._scroll.isHidden() == expanded:
-            self._scroll.setVisible(expanded)
+        self._header.setVisible(expanded is None)
+        self._scroll.setVisible(expanded is not False)
         self.updateGeometry()
 
     # ───────────────────────────────────────────────────────────

@@ -20,7 +20,6 @@ from PyQt5.QtWidgets import (
 )
 
 from app.core.team.team_manager import TeamManager
-from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.color_parse import parse_color
 from app.utils.utils import get_unified_font
@@ -33,17 +32,6 @@ def session_id(window):
     manager = getattr(window, "session_manager", None)
     session = manager.get_current_session() if manager else None
     return getattr(session, "session_id", "") or ""
-
-
-def board_page():
-    return next(
-        (
-            page.page_id
-            for page in UIPluginRegistry.get_instance().get_workspace_pages()
-            if page.metadata.get("team_only") and page.metadata.get("team_drawer")
-        ),
-        "",
-    )
 
 
 def button(parent, text, action):
@@ -61,17 +49,14 @@ class MemberDrawer(TeamMemberTray):
         self.menuRequested.connect(host._show_team_member_menu)
         self.toggleRequested.connect(host._toggle_team_drawer)
         self.back = button(self, "‹ 发起会话", lambda: controller.back(self.team_id))
-        self.board = button(self, "看板", lambda: controller.open_board(self.team_id))
         self.layout().insertWidget(0, self.back)
-        self.layout().addWidget(self.board)
-        self.can_return = self.has_board = False
+        self.can_return = False
 
     def set_context(self, width, available, queue_open):
         self.back.setVisible(self.can_return)
         self.back.setText("‹ 发起会话" if available > 460 else "‹")
         self.back.setToolTip("返回发起会话")
-        self.board.setVisible(self.has_board and available > 325)
-        reserved = sum(b.sizeHint().width() + 3 for b in (self.back, self.board) if not b.isHidden())
+        reserved = self.back.sizeHint().width() + 3 if self.can_return else 0
         super().set_context(width, available - reserved, queue_open)
 
 
@@ -196,10 +181,9 @@ class OriginDrawer(QFrame):
         actions.setSpacing(4)
         self.result = button(self.actions, "回执", self._result)
         self.send = button(self.actions, "派单", self._send)
-        self.board = button(self.actions, "看板", lambda: controller.open_board(self.selected_run()))
         self.enter = button(self.actions, "进入  ›", self._open)
         self.enter.setObjectName("enterRun")
-        for btn in (self.result, self.send, self.board, self.enter):
+        for btn in (self.result, self.send, self.enter):
             actions.addWidget(btn)
         self.list.viewport().installEventFilter(self)
         self.list.verticalScrollBar().valueChanged.connect(self._place_actions)
@@ -323,7 +307,6 @@ class OriginDrawer(QFrame):
         self.send.setToolTip("向当前团队的 Leader 派单" if info.get("leader") else "当前没有可用的 Leader")
         self.result.setVisible(bool(info.get("reply")))
         self.enter.setEnabled(bool(info.get("count")))
-        self.board.setVisible(bool(board_page()) and bool(info.get("count")))
         self._place_actions()
 
     def _open(self):
@@ -396,11 +379,6 @@ class TeamDrawers:
         self.host._show_conversation_view()
         return True
 
-    def open_board(self, rid):
-        page = board_page()
-        if page and self.enter(rid) and self.host._workspace_page_host.team_scope() == rid:
-            self.host._workspace_page_host.show_page(page)
-
     def dispatch(self, sid, rid, leader, text):
         manager = TeamManager.get_instance()
         win = self.host.get_current_window()
@@ -434,7 +412,6 @@ class TeamDrawers:
             rows = team_members([w for w in host._windows if host._resolve_tab_team_id(w) == rid])
             tray.pinned_window_id = TeamManager.get_instance().get_leader_window_id(run_id=rid)
             tray.can_return = self._source_index(rid) >= 0
-            tray.has_board = bool(board_page())
             tray.recipient = next(m.name for m in rows if m.window_id == current._window_id)
             tray.bind(rid, rows, current._window_id, host._tab_panel.team_collapsed(rid))
             if tray.parentWidget() is current._composer_tray:

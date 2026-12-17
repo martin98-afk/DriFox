@@ -353,7 +353,7 @@ settings:update      PANEL          设置面板更新分区插件卡
 
 - `resolve(current)` 根据当前窗口返回抽屉，返回 `None` 表示让下一个插件处理。抽屉提供顶栏控件、`alert`、`strip`、`set_context(width, available, queue_open)` 和 `refresh_style()`。队列展开时隐藏详情区域。
 - `tracks(window)` 判断成员状态变化是否需要刷新，`release()` 清理闲置资源，`dispose()` 在注册被替换或卸载时销毁控件。跨会话复用的子控件应自行维护主题样式。
-- 团队工作区页面通过 `metadata={"team_only": True, "team_drawer": "看板"}` 提供入口。抽屉打开首个匹配的页面，宿主按当前成员校验团队归属。可选的 `set_return_action(callback)` 接收返回发起会话的动作，收到 `None` 时隐藏入口并清除引用。
+- 团队看板通过 `register_workspace_page` 和 `metadata={"primary_entry": "titlebar", "hide_sidebar": True, "team_only": True}` 注册到团队会话顶栏，输入框抽屉不提供看板入口。宿主按当前成员校验团队归属。可选的 `set_return_action(callback)` 接收返回发起会话的动作，收到 `None` 时隐藏入口并清除引用。
 
 ### 输入托盘插件
 
@@ -386,7 +386,7 @@ def register_ui(registry):
 | `chat` | 已进入对话的输入区 |
 | `all` | 欢迎页和对话页 |
 
-项目、成员、排队、提醒和撤销优先占用空间。插件按 `priority` 从高到低排列，同优先级按注册顺序排列。缩窄窗口时「更多」沿用原控件，因此复选框和按钮的状态会保留。工厂每次返回新的 `QWidget`，避免跨成员移动同一个实例。切换显示范围时控件可能被释放，需跨会话保存的值应写入插件配置或会话数据。
+未挂载抽屉时，排队和撤销各自独占一行，项目与插件共用一行。挂载抽屉后，项目、成员、排队、提醒和撤销优先占用空间。插件按 `priority` 从高到低排列，同优先级按注册顺序排列。缩窄窗口时「更多」沿用原控件，因此复选框和按钮的状态会保留。工厂每次返回新的 `QWidget`，避免跨成员移动同一个实例。切换显示范围时控件可能被释放，需跨会话保存的值应写入插件配置或会话数据。
 
 项目或主题重新加载时，宿主会调用控件可选的 `on_tray_refresh()` 方法。注册、热替换或卸载插件会自动更新入口。原有插件省略 `metadata` 时仍只显示在欢迎页。
 

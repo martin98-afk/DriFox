@@ -128,9 +128,11 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
 
         window._create_new_session()
         qtbot.waitUntil(
-            lambda: tray.isVisible()
-            and window._session_bar.height() == window._session_bar.WELCOME_BAND
-            and not window._session_bar.title_row.isVisible(),
+            lambda: (
+                tray.isVisible()
+                and window._session_bar.height() == window._session_bar.WELCOME_BAND
+                and not window._session_bar.title_row.isVisible()
+            ),
             timeout=10000,
         )
         if bar._is_mac:
@@ -228,22 +230,24 @@ def test_conversation_status_shares_composer_tray(ui_app, qtbot, monkeypatch):
     tray = window._composer_tray
     queue = window._queue_message_card
     undo = window._undo_delete_card
-    monkeypatch.setattr(window, "_pending_message_queue", [{"id": str(i), "text": f"排队消息 {i}"} for i in range(8)])
+    pending = [{"id": "1", "text": "检查最新的修改并整理结果"}]
+    monkeypatch.setattr(window, "_pending_message_queue", pending)
     try:
         window._refresh_queue_card()
-        qtbot.waitUntil(lambda: queue.isVisible() and queue._scroll.verticalScrollBar().maximum() > 0)
+        qtbot.waitUntil(lambda: queue.isVisible() and queue._header.isVisible())
         assert queue.parentWidget() is tray
+        assert tray._members is None and tray.queue_button is None
+        assert queue._hint_label.isVisible() and queue._count_label.isHidden()
+        pending.extend({"id": str(i), "text": f"排队消息 {i}"} for i in range(2, 9))
+        window._refresh_queue_card()
+        qtbot.waitUntil(lambda: queue._scroll.verticalScrollBar().maximum() > 0)
+        assert queue._count_label.isVisible() and queue._count_label.text() == "8 条"
         undo.set_entry("已撤销 11 条消息")
         undo.show_card()
-        qtbot.waitUntil(lambda: undo.isVisible() and undo.geometry().bottom() < queue.geometry().top())
+        qtbot.waitUntil(lambda: undo.isVisible() and queue.geometry().bottom() < undo.geometry().top())
         assert undo.parentWidget() is tray
-        assert tray.queue_button.isChecked() and undo._restore_btn.isVisible()
-        expanded_height = tray.height()
-        tray.queue_button.click()
-        qtbot.waitUntil(lambda: queue._scroll.isHidden() and tray.height() < expanded_height)
+        assert undo._hint_label.isVisible() and undo.width() == tray.width()
         assert undo._restore_btn.isVisible() and undo._ttl_timer.isActive()
-        tray.queue_button.click()
-        qtbot.waitUntil(lambda: queue._scroll.isVisible() and tray.height() == expanded_height)
         assert tray.geometry().bottom() + 1 == window._input_card_wrapper.y() + tray.overlap
         window._pending_message_queue.clear()
         window._refresh_queue_card()
