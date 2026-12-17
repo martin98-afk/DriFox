@@ -19,6 +19,7 @@ psutil 调用。采样间隔默认 3s：内存是慢变量，不会在 3s 内从
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from typing import Optional
@@ -84,10 +85,36 @@ _DEFAULT_SAMPLE_INTERVAL_S = 3.0
 _DEFAULT_MAX_STALE_S = 10.0
 
 
+def _darwin_footprint_mb(pid: int) -> float:
+    """读取指定进程的 macOS 物理占用，失败时返回 0。"""
+    if sys.platform != "darwin":
+        return 0.0
+    try:
+        from app.utils._startup_probe import footprint_mb
+
+        return footprint_mb(pid)
+    except Exception:
+        return 0.0
+
+
+def _pressure_memory_mb(pid: int, rss_mb: float) -> float:
+    """回收闸门用的物理占用，macOS 使用 footprint，其它平台使用 RSS。"""
+    footprint_mb = _darwin_footprint_mb(pid)
+    return footprint_mb if footprint_mb > 0 else rss_mb
+
+
 class _RssSample:
     """一次采样的结果快照（不可变语义，便于无锁读取）。"""
 
-    __slots__ = ("rss_mb", "web_rss_mb", "at", "web_by_pid")
+    __slots__ = (
+        "rss_mb",
+        "web_rss_mb",
+        "at",
+        "web_by_pid",
+        "pressure_mb",
+        "web_pressure_mb",
+        "web_pressure_by_pid",
+    )
 
     def __init__(
         self,
@@ -95,6 +122,9 @@ class _RssSample:
         web_rss_mb: float,
         at: float,
         web_by_pid: Optional[dict] = None,
+        pressure_mb: Optional[float] = None,
+        web_pressure_mb: Optional[float] = None,
+        web_pressure_by_pid: Optional[dict] = None,
     ):
         self.rss_mb = rss_mb
         self.web_rss_mb = web_rss_mb
@@ -102,6 +132,10 @@ class _RssSample:
         # T22 动态阈值闸门用：每个 WebEngine 子进程的 RSS（MB），{pid: mb}。
         # 与 web_rss_mb 同一次遍历顺带记录，零额外采样成本；不可用时为 None。
         self.web_by_pid = web_by_pid
+        # macOS 图形内存可能不进入 RSS，闸门使用 phys_footprint；其它平台沿用 RSS。
+        self.pressure_mb = rss_mb if pressure_mb is None else pressure_mb
+        self.web_pressure_mb = web_rss_mb if web_pressure_mb is None else web_pressure_mb
+        self.web_pressure_by_pid = web_pressure_by_pid
 
 
 class RssSampler:
@@ -157,6 +191,13 @@ class RssSampler:
             return 0.0, 0.0
         return snapshot.rss_mb, snapshot.web_rss_mb
 
+    def cached_pressure_totals(self) -> tuple[float, float]:
+        """返回最近一次主进程与 Servo 宿主物理占用快照，主线程零 psutil 调用。"""
+        snapshot = self._sample
+        if snapshot is None or time.monotonic() - snapshot.at > 2 * self._interval_s:
+            return 0.0, 0.0
+        return snapshot.pressure_mb, snapshot.web_pressure_mb
+
     def rss_mb(self) -> float:
         """主进程 RSS（MB）。不可用时返回 0.0。"""
         s = self._current_sample()
@@ -179,6 +220,12 @@ class RssSampler:
             return dict(s.web_by_pid)
         return {}
 
+    def web_pressure_by_pid(self) -> dict:
+        """按 PID 返回闸门使用的物理占用快照。"""
+        s = self._current_sample()
+        if s and s.web_pressure_by_pid:
+            return dict(s.web_pressure_by_pid)
+        return {}
 
     # ── 内部实现 ──────────────────────────────────────────────
     def _current_sample(self) -> Optional[_RssSample]:
@@ -225,24 +272,38 @@ class RssSampler:
             import psutil
 
             self_proc = psutil.Process()
-            rss_mb = self_proc.memory_info().rss / (1024 * 1024)
+            main_rss_mb = self_proc.memory_info().rss / (1024 * 1024)
+            main_pressure_mb = _pressure_memory_mb(self_proc.pid, main_rss_mb)
 
             web_total = 0.0
+            web_pressure_total = 0.0
             web_by_pid = {}
+            web_pressure_by_pid = {}
             for child in self_proc.children(recursive=True):
                 try:
                     name = (child.name() or "").lower()
                     if name.removesuffix(".exe") == "drifox-servo-host":
-                        mb = child.memory_info().rss / (1024 * 1024)
-                        web_total += mb
-                        web_by_pid[child.pid] = mb
+                        child_rss_mb = child.memory_info().rss / (1024 * 1024)
+                        child_pressure_mb = _pressure_memory_mb(child.pid, child_rss_mb)
+                        web_total += child_rss_mb
+                        web_pressure_total += child_pressure_mb
+                        web_by_pid[child.pid] = child_rss_mb
+                        web_pressure_by_pid[child.pid] = child_pressure_mb
                 except Exception:
                     continue
             if env_flag("DRIFOX_HANDLE_TRACE"):
                 handles = _sample_handles()
                 if handles:
                     append_event("gdi_handles", handles["gdi"], handles)
-            return _RssSample(rss_mb, web_total, now, web_by_pid)
+            return _RssSample(
+                main_rss_mb,
+                web_total,
+                now,
+                web_by_pid,
+                main_pressure_mb,
+                web_pressure_total,
+                web_pressure_by_pid,
+            )
         except Exception:
             return _RssSample(0.0, 0.0, now, {})
 

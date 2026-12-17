@@ -179,18 +179,18 @@ registerPage('personal', function(row) {
       <div class="pi-secret-choices" role="group" aria-label="选择加密方式">
         <button class="pi-choice" data-do="secretKeyring" data-mode="keyring">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8m-12-7h16"/></svg>
-          <span><strong>系统钥匙串</strong><em>仅限本机，换机需重新填写</em></span>
+          <span><strong>系统钥匙串</strong><em>本机钥匙串保存，私有云仓库同步明文</em></span>
         </button>
         <button class="pi-choice" data-do="secretPasswordMode" data-mode="password">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
-          <span><strong>密码加密</strong><em>加密同步，换机用密码恢复</em></span>
+          <span><strong>密码加密</strong><em>私有云仓库保存密文，换机用同一密码解锁</em></span>
         </button>
       </div>
       <div class="pi-secret-footer" hidden><span class="pi-desc">换机时用同一密码即可解出已同步的密钥。</span>
         <div class="pi-secret-actions"><button data-do="secretPassword">设置密码</button><button data-do="secretForget">清除记住的密码</button></div>
       </div>
     </div>
-    <div class="pi-scope"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2l9 4v6q-1 7-9 10-8-3-9-10V6ZM8 12l3 3 5-6"/></svg><span class="pi-desc">同步供应商地址、模型列表及常用偏好，单份上限 128 KiB。OAuth 账号需在新设备上重新授权。</span></div>`;
+    <div class="pi-scope"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2l9 4v6q-1 7-9 10-8-3-9-10V6ZM8 12l3 3 5-6"/></svg><span class="pi-desc">同步完整供应商配置、全部 API Key、模型参数和常用偏好，单份上限 128 KiB。钥匙串和不加密模式上传明文，密码模式上传密文。OAuth 账号需在新设备上重新授权。</span></div>`;
     const find = selector => box.querySelector(selector);
     const input = find('#piNick'), toggle = find('.pi-auto-toggle'), secretToggle = find('.pi-secret-toggle');
     const buttons = find('.pi-buttons');

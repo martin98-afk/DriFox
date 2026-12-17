@@ -558,7 +558,7 @@ def main():
         from app.core.infra.telemetry.perf_jsonl import env_flag
 
         diagnostics = env_flag("DRIFOX_HANDLE_TRACE") or env_flag("DRIFOX_GOVERNOR_TRACE")
-        rss_sampler.ensure_started(interval_s=3 if diagnostics else 45)
+        rss_sampler.ensure_started(interval_s=3 if diagnostics else 15)
 
         # 预热纯 Qt 块级渲染器（仅灰度开启时）。
         # [PERF] markdown_block_viewer 已从启动关键路径移除（延迟导入），

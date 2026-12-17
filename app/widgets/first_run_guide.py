@@ -154,14 +154,14 @@ class FirstRunGuide(ScrollArea):
 
     def _refresh_preferences(self):
         modes = {
-            MODE_KEYRING: "系统钥匙串 · 换设备后需要重新填写密钥。",
+            MODE_KEYRING: "系统钥匙串 · 本机凭据库存储，云端私有仓库同步明文。",
             MODE_PASSWORD: "密码加密 · 换设备后可用同一密码解锁密钥。",
-            MODE_NONE: "不加密 · API Key 以明文保存在配置文件中。",
+            MODE_NONE: "不加密 · API Key 明文保存在配置文件并同步到私有云仓库。",
         }
         mode = self.cfg.secret_mode.value
         hint = modes.get(mode, "选择供应商密钥的保存方式。")
         if mode == MODE_KEYRING and not SecretStore().available:
-            hint = "本机钥匙串不可用，密钥将以明文保存。可改用密码加密。"
+            hint = "本机钥匙串不可用，密钥将以明文保存并同步到私有云仓库。可改用密码加密。"
         self.key_status.setText(hint)
         connected = self.cfg.personal_cloud_connected.value
         if connected:

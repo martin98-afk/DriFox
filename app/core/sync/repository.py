@@ -392,16 +392,22 @@ def sync_providers(records, *, include_api_keys=True):
     return result
 
 
-def restore_providers(existing, incoming):
-    """新设备使用可区分的待授权标识；不把旧设备的密钥指向新地址。"""
+def restore_providers(existing, incoming, *, remove_missing=False):
+    """恢复供应商配置；新设备使用待授权标识，可按完整快照应用删除。"""
+    incoming_records = sync_providers(incoming)
     result = dict(existing)
+    if remove_missing:
+        incoming_ids = set(incoming_records)
+        result = {
+            config_id: info
+            for config_id, info in result.items()
+            if str((info.get("config_id") if isinstance(info, dict) else "") or config_id).strip() in incoming_ids
+        }
     index = {}
     for config_id, info in existing.items():
         for uid in sync_providers({config_id: info}):
             index.setdefault(uid, []).append(config_id)
-    for uid, row in incoming.items():
-        if sync_providers({uid: row}) != {uid: row}:
-            raise SyncError("云端供应商字段无效。")
+    for uid, row in incoming_records.items():
         ids = index.get(uid, [])
         if len(ids) > 1:
             continue
@@ -550,10 +556,35 @@ def transfer(repo, local, path, vault=None):
         raise SyncError("云端配置无效。")
     blob = remote.pop(VAULT, None)
     drop_local_keys(remote)
-    merged = preferences(local)
+    local_view = preferences(local)
+    remote_view = preferences(remote)
+    merged = local_view
     missing = object()
     conflicts = []
-    for group, values in preferences(remote).items():
+    base_providers = ((base or {}).get("LLM") or {}).get("SavedProviders", {})
+    local_providers = (local_view.get("LLM") or {}).get("SavedProviders", {})
+    remote_providers = (remote_view.get("LLM") or {}).get("SavedProviders", {})
+    deleted_locally = set()
+    deleted_remotely = set()
+    for uid, previous in base_providers.items():
+        local_record = local_providers.get(uid, missing)
+        remote_record = remote_providers.get(uid, missing)
+        if local_record is missing and remote_record is not missing:
+            if remote_record == previous:
+                deleted_locally.add(uid)
+            else:
+                conflicts.append((f"LLM.SavedProviders.{uid}", None))
+        elif remote_record is missing and local_record is not missing:
+            deleted_remotely.add(uid)
+            if local_record != previous:
+                conflicts.append((f"LLM.SavedProviders.{uid}", local_record))
+    if deleted_remotely:
+        providers = merged.setdefault("LLM", {}).setdefault("SavedProviders", {})
+        for uid in deleted_remotely:
+            providers.pop(uid, None)
+    if base_providers and (local_providers or remote_providers or deleted_locally or deleted_remotely):
+        merged.setdefault("LLM", {}).setdefault("SavedProviders", {})
+    for group, values in remote_view.items():
         for key, value in values.items():
             item_path = f"{group}.{key}"
             if item_path == "LLM.ModelOverrides":
@@ -568,7 +599,9 @@ def transfer(repo, local, path, vault=None):
             if item_path == "LLM.SavedProviders":
                 target = merged.setdefault("LLM", {}).setdefault(key, {})
                 for uid, record in value.items():
-                    previous = (base or {}).get(group, {}).get(key, {}).get(uid, {})
+                    if uid in deleted_locally:
+                        continue
+                    previous = base_providers.get(uid, {})
                     dest = target.setdefault(uid, {})
                     for field_name, field_value in record.items():
                         old_field = previous.get(field_name, missing)

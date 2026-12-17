@@ -77,3 +77,24 @@ def test_binding_survives_stale_save(qtbot, monkeypatch, tmp_path, provider):
         assert not second.resume_if_bound()
     finally:
         second.disable(clear_state=False)
+
+
+@pytest.mark.parametrize("auto,expected_calls", [(True, 1), (False, 0)])
+def test_resume_syncs_immediately_only_when_auto_enabled(monkeypatch, tmp_path, auto, expected_calls):
+    from app.core.sync.repository import Account
+    from app.utils.config import Settings
+
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    svc = cs.ConfigSyncService()
+    cfg = Settings.get_instance()
+    monkeypatch.setattr(cfg.personal_cloud_connected, "value", True)
+    monkeypatch.setattr(cfg.personal_cloud_auto, "value", auto)
+    svc._resume_pending = True
+    generation = svc._generation
+    try:
+        with patch.object(svc, "enable"), patch.object(svc, "request_sync") as request_sync:
+            svc._finish_resume(Account("GitHub", "demo", "fake"), generation)
+            assert request_sync.call_count == expected_calls
+    finally:
+        svc.disable(clear_state=False)

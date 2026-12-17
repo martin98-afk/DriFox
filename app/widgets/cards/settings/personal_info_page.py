@@ -59,12 +59,12 @@ class PersonalInfoPage(SettingsWebPage):
         has_password = bool(self.cfg._secret_password or self.cfg._cipher_backup)
         local_keys = self._provider_key_count()
         ciphertexts = len(getattr(self.cfg, "_cipher_backup", {}))
-        if mode == "none":
-            status = "加密已关闭，密钥保存在本机，不参与云同步"
-        elif mode == "keyring":
-            status = "密钥仅保存在本机系统凭据库"
-        elif locked:
+        if locked:
             status = "密钥已锁定，请输入密码解锁"
+        elif mode == "none":
+            status = "不加密，API Key 明文保存在配置和私有云仓库"
+        elif mode == "keyring":
+            status = "本机保存在系统凭据库，云端私有仓库同步明文"
         elif has_password:
             status = "密码已设置，密钥可加密同步"
         else:

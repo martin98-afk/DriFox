@@ -2,7 +2,7 @@
 """
 云端配置同步服务 (ConfigSyncService)
 
-个人账户只同步用户偏好。
+个人账户同步完整供应商配置、API Key、模型参数和常用偏好。
 """
 
 import contextlib
@@ -565,8 +565,9 @@ class ConfigSyncService(QObject):
                 logger.warning("[ConfigSync] 无法迁移本机绑定标志，继续沿用 app.config")
         self.enable(account)
 
-        if self._manual_pending:
-            self._manual_pending = False
+        should_sync = self._manual_pending or Settings.get_instance().personal_cloud_auto.value
+        self._manual_pending = False
+        if should_sync:
             self.request_sync()
 
     @property
@@ -675,18 +676,30 @@ class ConfigSyncService(QObject):
                     and not is_ciphertext(str(info.get("API_KEY") or ""))
                     for info in current_providers.values()
                 )
+                mode_snapshot = local.get("General", {}).get("SecretMode")
+                mode_unchanged = now.get("General", {}).get("SecretMode") == mode_snapshot
                 defer_secret_mode = (
                     cloud_secret_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE)
-                    and current_secret_mode != cloud_secret_mode
+                    and mode_unchanged
                     and (
-                        cfg.secrets_locked
+                        (current_secret_mode != cloud_secret_mode and cfg.secrets_locked)
                         or (
                             cloud_secret_mode == MODE_PASSWORD
                             and not cfg._secret_password
-                            and has_local_plain_keys
+                            and (
+                                has_local_plain_keys
+                                or (
+                                    current_secret_mode != cloud_secret_mode
+                                    and bool(cfg._cipher_backup or vault.blob)
+                                )
+                            )
                         )
                     )
                 )
+                preserve_plain_password_keys = (
+                    cloud_secret_mode == MODE_PASSWORD and not cfg._secret_password and has_local_plain_keys
+                )
+                secret_mode_change = ""
                 changes = []
                 providers_applied = False
                 for cls in Settings.__mro__:
@@ -701,12 +714,13 @@ class ConfigSyncService(QObject):
                                 continue
                             if now.get(item.group, {}).get(item.name) != old:
                                 raise SyncError("同步期间供应商配置已更改，请重新同步。")
-                            records = vault.apply(cfg, restore_providers(item.value, value))
+                            records = vault.apply(cfg, restore_providers(item.value, value, remove_missing=True))
                             if records != item.value:
                                 changes.append((item, records))
-                        elif item is cfg.secret_mode and defer_secret_mode:
-                            # 本机密钥锁定或正从本机模式迁移到云端密码模式时，
-                            # 先保留原模式，等用户验证密码后再安全迁移。
+                        elif item is cfg.secret_mode:
+                            if value != old and now.get(item.group, {}).get(item.name) == old:
+                                if not defer_secret_mode:
+                                    secret_mode_change = item.serializer.deserialize(value)
                             continue
                         elif value != old and now.get(item.group, {}).get(item.name) == old:
                             changes.append((item, item.serializer.deserialize(value)))
@@ -716,7 +730,7 @@ class ConfigSyncService(QObject):
                     records = vault.apply(cfg, cfg.llm_saved_providers.value or {})
                     if records != cfg.llm_saved_providers.value:
                         changes.append((cfg.llm_saved_providers, records))
-                if changes:
+                if changes or secret_mode_change:
                     # 合并结果落盘前先整份快照：冲突取云端时，本地值不能只
                     # 存在于内存里（backups/sync 保留最近 5 份）。
                     self._backup_local_unit("app.config", self._config_path)
@@ -725,16 +739,29 @@ class ConfigSyncService(QObject):
                 cfg._provider_vault_ciphertext = str(vault.blob or "")
                 if defer_secret_mode:
                     cfg._pending_cloud_secret_mode = cloud_secret_mode
+                    cfg._pending_cloud_provider_records = result.get("LLM", {}).get("SavedProviders", {})
                     cfg._secrets_locked = True
                 elif cloud_secret_mode == MODE_PASSWORD and not cfg._secret_password:
                     cfg._pending_cloud_secret_mode = ""
-                    cfg._secrets_locked = True
+                    cfg._secrets_locked = bool(cfg._cipher_backup or vault.blob)
                 else:
                     cfg._pending_cloud_secret_mode = ""
                     if not cfg._cipher_backup:
                         cfg._secrets_locked = False
-                if changes:
-                    cfg.save()
+                mode_saved = False
+                if secret_mode_change:
+                    ok, message = cfg.switch_secret_mode(
+                        secret_mode_change,
+                        old_password=str(cfg._secret_password or ""),
+                    )
+                    if not ok:
+                        raise SyncError(message or "无法采用云端 API Key 加密方式。")
+                    mode_saved = True
+                if changes or secret_mode_change:
+                    # password 模式缺少密码时，seal_secrets 会清空无备份的明文 key。
+                    # 先保留整份本机配置，等用户输入密码后再加密并保存。
+                    if not (preserve_plain_password_keys and defer_secret_mode) and not mode_saved:
+                        cfg.save()
                     self.settingsRestored.emit()
                 self._sync_base_dir.mkdir(parents=True, exist_ok=True)
                 base_result = result

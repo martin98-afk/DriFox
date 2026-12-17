@@ -152,6 +152,666 @@ def test_two_devices_edit_different_toggles_and_converge(tmp_path):
     assert merged["Tools"]["Toggles"] == {"a": False, "b": False}
 
 
+
+
+@pytest.mark.parametrize("mode", ["keyring", "none"])
+def test_non_password_modes_sync_every_provider_key(mode, tmp_path):
+    from app.core.sync.repository import preferences
+
+    key = "fictional-provider-key"
+    source = {
+        "General": {"SecretMode": mode},
+        "LLM": {
+            "SavedProviders": {
+                "codebuddy": {"config_id": "codebuddy", "provider_name": "CodeBuddy", "API_KEY": key},
+                "other": {"config_id": "other", "provider_name": "Other", "API_KEY": "second-test-key"},
+            }
+        },
+    }
+    payload = encode(preferences(source))
+    repo = Mock()
+    repo.read.return_value = None, None
+
+    transfer(repo, preferences(source), tmp_path / f"{mode}-base")
+
+    uploaded = repo.write.call_args.args[0]
+    records = json.loads(uploaded)["LLM"]["SavedProviders"]
+    assert records["codebuddy"]["API_KEY"] == key
+    assert records["other"]["API_KEY"] == "second-test-key"
+
+
+@pytest.mark.parametrize("delete_side", ["local", "cloud"])
+def test_provider_deletion_propagates_from_either_device(delete_side, tmp_path):
+    from app.core.sync.repository import preferences
+
+    provider = {
+        "config_id": "provider-id",
+        "provider_name": "demo",
+        "API_URL": "https://example.org/v1",
+        "API_KEY": "provider-key",
+    }
+    base_data = {
+        "General": {"SecretMode": "none"},
+        "LLM": {"SavedProviders": {"provider-id": provider}},
+    }
+    base = tmp_path / delete_side
+    base.write_bytes(encode(base_data))
+    cloud_data = base_data if delete_side == "local" else {
+        "General": {"SecretMode": "none"},
+        "LLM": {"SavedProviders": {}},
+    }
+    repo = Mock()
+    repo.read.return_value = (encode(cloud_data), "v1")
+    local = base_data if delete_side == "cloud" else {
+        "General": {"SecretMode": "none"},
+        "LLM": {"SavedProviders": {}},
+    }
+
+    merged = transfer(repo, preferences(local), base)
+
+    assert merged.get("LLM", {}).get("SavedProviders", {}) == {}
+    if delete_side == "local":
+        assert json.loads(repo.write.call_args.args[0]).get("LLM", {}).get("SavedProviders", {}) == {}
+
+
+@pytest.mark.parametrize("delete_side", ["local", "cloud"])
+def test_provider_deletion_is_applied_to_settings(qtbot, monkeypatch, tmp_path, delete_side):
+    from app.core.sync import config_sync as cs
+    from app.core.sync.provider_vault import ProviderVault
+    from app.core.sync.repository import preferences
+    from app.utils.config import Settings
+
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(Settings, "_closing_down", False)
+    svc = cs.ConfigSyncService.get_instance()
+    cfg = Settings.get_instance()
+    config_path = tmp_path / "app.config"
+    monkeypatch.setattr(cfg, "file", config_path)
+    monkeypatch.setattr(cfg.secret_mode, "value", "none")
+    monkeypatch.setattr(cfg, "_secret_password", "")
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {})
+    provider = {
+        "config_id": "provider-id",
+        "provider_name": "demo",
+        "API_URL": "https://example.org/v1",
+        "API_KEY": "provider-key",
+    }
+    base_data = {
+        "General": {"SecretMode": "none"},
+        "LLM": {"SavedProviders": {"provider-id": provider}},
+    }
+    config_path.write_text(json.dumps(base_data), encoding="utf-8")
+    svc._config_path = config_path
+    svc._sync_base_dir = tmp_path / "cache" / "preferences_base"
+    svc._drive = Mock()
+    svc._generation = 1
+    cfg.llm_saved_providers.value = {} if delete_side == "local" else {"provider-id": dict(provider)}
+    local = preferences(cfg.toDict())
+    cloud_data = base_data if delete_side == "local" else {
+        "General": {"SecretMode": "none"},
+        "LLM": {"SavedProviders": {}},
+    }
+    repo = Mock()
+    repo.read.return_value = (encode(cloud_data), "cloud-v1")
+    svc._drive = repo
+    base = tmp_path / "cache" / "preferences_base" / "base.json"
+    base.parent.mkdir(parents=True, exist_ok=True)
+    base.write_bytes(encode(base_data))
+    vault = ProviderVault(cfg)
+    result = transfer(repo, local, base, vault)
+
+    try:
+        svc._finish_preferences(1, (local, vault), result, "")
+        assert cfg.llm_saved_providers.value == {}
+        assert svc._initial_sync_completed is True
+    finally:
+        svc.disable()
+
+
+@pytest.mark.parametrize("delete_side", ["local", "cloud"])
+def test_concurrent_provider_delete_and_edit_converges_to_cloud(delete_side, tmp_path):
+    from app.core.sync.repository import preferences
+
+    provider = {
+        "config_id": "provider-id",
+        "provider_name": "before",
+        "API_URL": "https://example.org/v1",
+        "API_KEY": "provider-key",
+    }
+    base_data = {
+        "General": {"SecretMode": "none"},
+        "LLM": {"SavedProviders": {"provider-id": provider}},
+    }
+    base = tmp_path / f"delete-edit-{delete_side}"
+    base.write_bytes(encode(base_data))
+    if delete_side == "local":
+        local = {"General": {"SecretMode": "none"}, "LLM": {"SavedProviders": {}}}
+        cloud = {
+            "General": {"SecretMode": "none"},
+            "LLM": {"SavedProviders": {"provider-id": {**provider, "provider_name": "cloud-edit"}}},
+        }
+    else:
+        local = {
+            "General": {"SecretMode": "none"},
+            "LLM": {"SavedProviders": {"provider-id": {**provider, "provider_name": "local-edit"}}},
+        }
+        cloud = {"General": {"SecretMode": "none"}, "LLM": {"SavedProviders": {}}}
+    repo = Mock()
+    repo.read.return_value = (encode(cloud), "v2")
+
+    merged = transfer(repo, preferences(local), base)
+
+    records = merged.get("LLM", {}).get("SavedProviders", {})
+    if delete_side == "local":
+        assert records["provider-id"]["provider_name"] == "cloud-edit"
+    else:
+        assert records == {}
+    archive = sorted((tmp_path / f"delete-edit-{delete_side}").parent.joinpath("conflicts").glob("*-local.json"))
+    assert archive
+    saved_conflicts = json.loads(archive[-1].read_bytes())
+    assert "LLM.SavedProviders.provider-id" in saved_conflicts
+
+
+def test_two_devices_merge_different_provider_fields(tmp_path):
+    from app.core.sync.repository import preferences
+
+    original = {
+        "config_id": "provider-id",
+        "provider_name": "demo",
+        "API_URL": "https://old.example.org/v1",
+        "API_KEY": "old-key",
+        "模型列表": ["model-a"],
+    }
+    base_data = {
+        "General": {"SecretMode": "none"},
+        "LLM": {"SavedProviders": {"provider-id": original}},
+    }
+    base = tmp_path / "provider-fields-base"
+    base.write_bytes(encode(base_data))
+    cloud = {
+        "payload": encode(
+            {
+                "General": {"SecretMode": "none"},
+                "LLM": {
+                    "SavedProviders": {
+                        "provider-id": {
+                            **original,
+                            "provider_name": "cloud-name",
+                            "模型列表": ["model-a", "model-b"],
+                        }
+                    }
+                },
+            }
+        ),
+        "version": "v2",
+    }
+    repo = Mock()
+    repo.read.side_effect = lambda: (cloud["payload"], cloud["version"])
+    repo.write.side_effect = lambda payload, _version: cloud.update(payload=payload, version="v3")
+    local = {
+        "General": {"SecretMode": "none"},
+        "LLM": {
+            "SavedProviders": {
+                "provider-id": {
+                    **original,
+                    "API_URL": "https://local.example.org/v1",
+                    "API_KEY": "local-key",
+                }
+            }
+        },
+    }
+
+    merged = transfer(repo, preferences(local), base)
+    record = merged["LLM"]["SavedProviders"]["provider-id"]
+    assert record["provider_name"] == "cloud-name"
+    assert record["模型列表"] == ["model-a", "model-b"]
+    assert record["API_URL"] == "https://local.example.org/v1"
+    assert record["API_KEY"] == "local-key"
+
+def test_model_overrides_merge_per_model_and_field(tmp_path):
+    base_data = {
+        "LLM": {
+            "ModelOverrides": {
+                "model-a": {"思考等级": "medium", "temperature": 0.2},
+                "model-b": {"思考模式": True},
+            }
+        }
+    }
+    base = tmp_path / "base"
+    base.write_bytes(encode(base_data))
+    cloud = {"payload": encode(base_data), "version": "v1"}
+
+    def make_repo():
+        repo = Mock()
+        repo.read.side_effect = lambda: (cloud["payload"], cloud["version"])
+
+        def write(payload, version):
+            assert version == cloud["version"]
+            cloud["payload"] = payload
+            cloud["version"] = "v2"
+
+        repo.write.side_effect = write
+        return repo
+
+    transfer(
+        make_repo(),
+        {
+            "LLM": {
+                "ModelOverrides": {
+                    "model-a": {"思考等级": "high", "temperature": 0.2},
+                    "model-b": {"思考模式": True},
+                    "model-c": {"max_tokens": 8000},
+                }
+            }
+        },
+        base,
+    )
+    merged = transfer(
+        make_repo(),
+        {
+            "LLM": {
+                "ModelOverrides": {
+                    "model-a": {"思考等级": "medium", "temperature": 0.7},
+                    "model-b": {"思考模式": False},
+                    "model-d": {"思考等级": "low"},
+                }
+            }
+        },
+        base,
+    )
+    assert merged["LLM"]["ModelOverrides"] == {
+        "model-a": {"思考等级": "high", "temperature": 0.7},
+        "model-b": {"思考模式": False},
+        "model-c": {"max_tokens": 8000},
+        "model-d": {"思考等级": "low"},
+    }
+
+
+
+def test_model_override_deletion_and_same_field_conflict(tmp_path):
+    base_data = {
+        "LLM": {
+            "ModelOverrides": {
+                "model-a": {"思考等级": "medium", "temperature": 0.3},
+                "model-b": {"max_tokens": 4000},
+            }
+        }
+    }
+    base = tmp_path / "model-overrides-delete-base"
+    base.write_bytes(encode(base_data))
+    repo = Mock()
+    repo.read.return_value = (
+        encode(
+            {
+                "LLM": {
+                    "ModelOverrides": {
+                        "model-a": {"思考等级": "high", "temperature": 0.3},
+                        "model-b": {"max_tokens": 4000},
+                    }
+                }
+            }
+        ),
+        "v2",
+    )
+    local = {
+        "LLM": {
+            "ModelOverrides": {
+                "model-a": {"temperature": 0.3},
+                "model-b": {"max_tokens": 8000},
+            }
+        }
+    }
+
+    merged = transfer(repo, local, base)
+
+    assert merged["LLM"]["ModelOverrides"] == {
+        "model-a": {"思考等级": "high", "temperature": 0.3},
+        "model-b": {"max_tokens": 8000},
+    }
+    archive = list((tmp_path / "model-overrides-delete-base").parent.joinpath("conflicts").glob("*-local.json"))
+    assert archive
+    assert json.loads(archive[-1].read_bytes()) == {
+        "LLM.ModelOverrides.model-a.思考等级": None,
+    }
+
+@pytest.mark.parametrize("local_mode,cloud_mode", [("none", "keyring"), ("keyring", "none")])
+def test_cloud_secret_mode_uses_secret_migration_path(qtbot, monkeypatch, tmp_path, local_mode, cloud_mode):
+    from app.core.sync import config_sync as cs
+    from app.core.sync.provider_vault import ProviderVault
+    from app.core.sync.repository import preferences
+    from app.utils import secret_store as ss
+    from app.utils.config import Settings
+
+    class MemorySecretStore:
+        available = True
+        values = {}
+
+        def set(self, name, value):
+            self.values[name] = value
+            return True
+
+        def get(self, name):
+            return self.values.get(name, "")
+
+        def delete(self, name):
+            self.values.pop(name, None)
+
+    monkeypatch.setattr(ss, "SecretStore", MemorySecretStore)
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(Settings, "_closing_down", False)
+    svc = cs.ConfigSyncService.get_instance()
+    cfg = Settings.get_instance()
+    config_path = tmp_path / "app.config"
+    monkeypatch.setattr(cfg, "file", config_path)
+    monkeypatch.setattr(cfg.secret_mode, "value", local_mode)
+    monkeypatch.setattr(cfg, "_secret_password", "")
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(
+        cfg.llm_saved_providers,
+        "value",
+        {
+            "local-id": {
+                "config_id": "local-id",
+                "provider_name": "demo",
+                "API_URL": "https://example.org/v1",
+                "API_KEY": "local-key-for-test",
+            }
+        },
+    )
+    config_path.write_text("{}", encoding="utf-8")
+    svc._config_path = config_path
+    svc._sync_base_dir = tmp_path / "cache" / "preferences_base"
+    svc._drive = Mock()
+    svc._generation = 1
+    local = preferences(cfg.toDict())
+    result = json.loads(json.dumps(local))
+    result.setdefault("General", {})["SecretMode"] = cloud_mode
+    result["LLM"]["SavedProviders"]["local-id"]["API_KEY"] = "cloud-key-for-test"
+    vault = ProviderVault(cfg)
+
+    try:
+        svc._finish_preferences(1, (local, vault), result, "")
+        assert cfg.secret_mode.value == cloud_mode
+        assert cfg.llm_saved_providers.value["local-id"]["API_KEY"] == "cloud-key-for-test"
+        disk_key = json.loads(config_path.read_bytes())["LLM"]["SavedProviders"]["local-id"]["API_KEY"]
+        if cloud_mode == "keyring":
+            assert MemorySecretStore.values["provider/local-id"] == "cloud-key-for-test"
+            assert disk_key == ""
+        else:
+            assert disk_key == "cloud-key-for-test"
+    finally:
+        svc.disable()
+
+
+def test_empty_cloud_password_mode_migrates_without_unlock_prompt(qtbot, monkeypatch, tmp_path):
+    from app.core.sync import config_sync as cs
+    from app.core.sync.provider_vault import ProviderVault
+    from app.core.sync.repository import preferences
+    from app.utils.config import Settings
+
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(Settings, "_closing_down", False)
+    svc = cs.ConfigSyncService.get_instance()
+    cfg = Settings.get_instance()
+    config_path = tmp_path / "app.config"
+    monkeypatch.setattr(cfg, "file", config_path)
+    monkeypatch.setattr(cfg.secret_mode, "value", "keyring")
+    monkeypatch.setattr(cfg, "_secret_password", "")
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_secret_mode", "")
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {})
+    config_path.write_text("{}", encoding="utf-8")
+    svc._config_path = config_path
+    svc._sync_base_dir = tmp_path / "cache" / "preferences_base"
+    svc._drive = Mock()
+    svc._generation = 1
+    local = preferences(cfg.toDict())
+    result = json.loads(json.dumps(local))
+    result.setdefault("General", {})["SecretMode"] = "password"
+    vault = ProviderVault(cfg)
+
+    try:
+        svc._finish_preferences(1, (local, vault), result, "")
+        assert svc._initial_sync_completed is True
+        assert cfg.secret_mode.value == "password"
+        assert cfg.secrets_locked is False
+        assert cfg._pending_cloud_secret_mode == ""
+        assert cfg._secret_password == ""
+    finally:
+        svc.disable()
+
+
+def test_new_device_unlocks_password_vault_and_restores_provider_keys(qtbot, monkeypatch, tmp_path):
+    from app.core.sync import config_sync as cs
+    from app.core.sync.provider_vault import VAULT, ProviderVault
+    from app.core.sync.repository import preferences
+    from app.utils.config import Settings
+    from app.utils.secret_store import encrypt_secret, is_ciphertext
+
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(Settings, "_closing_down", False)
+    svc = cs.ConfigSyncService.get_instance()
+    cfg = Settings.get_instance()
+    config_path = tmp_path / "app.config"
+    monkeypatch.setattr(cfg, "file", config_path)
+    monkeypatch.setattr(cfg.secret_mode, "value", "keyring")
+    monkeypatch.setattr(cfg, "_secret_password", "")
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_secret_mode", "")
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {})
+    config_path.write_text("{}", encoding="utf-8")
+
+    cloud_key = "cloud-provider-key-for-test"
+    cloud_metadata = {
+        "config_id": "cloud-id",
+        "provider_name": "CodeBuddy",
+        "API_URL": "https://example.org/v1",
+        "模型名称": "reasoning-model",
+    }
+    cloud_payload = encode(
+        {
+            "General": {"SecretMode": "password"},
+            "LLM": {"SavedProviders": {"cloud-id": cloud_metadata}},
+        },
+        encrypt_secret(json.dumps({VAULT: {"cloud-id": cloud_key}}), "shared-test-password"),
+    )
+    repo = Mock()
+    repo.read.return_value = cloud_payload, "cloud-v1"
+    repo.write.return_value = "cloud-v1"
+    svc._config_path = config_path
+    svc._sync_base_dir = tmp_path / "cache" / "preferences_base"
+    svc._drive = repo
+    svc._generation = 1
+
+    try:
+        first_local = preferences(cfg.toDict())
+        first_vault = ProviderVault(cfg)
+        first_result = transfer(repo, first_local, svc._sync_base_dir / "base.json", first_vault)
+        svc._finish_preferences(1, (first_local, first_vault), first_result, "")
+        assert cfg.secrets_locked is True
+        assert cfg.secret_mode.value == "keyring"
+        assert cfg.unlock_secrets("wrong-test-password") is False
+        assert cfg.secrets_locked is True
+        assert cfg.unlock_secrets("shared-test-password") is True
+        assert cfg.secret_mode.value == "password"
+
+        provider = next(iter(cfg.llm_saved_providers.value.values()))
+        assert provider["provider_name"] == "CodeBuddy"
+        assert provider["模型名称"] == "reasoning-model"
+        assert provider["API_KEY"] == cloud_key
+        disk = json.loads(config_path.read_bytes())
+        disk_provider = next(iter(disk["LLM"]["SavedProviders"].values()))
+        assert is_ciphertext(disk_provider["API_KEY"])
+        assert cloud_key.encode() not in config_path.read_bytes()
+    finally:
+        svc.disable()
+
+
+@pytest.mark.parametrize("cloud_mode", ["keyring", "none"])
+def test_locked_password_machine_adopts_cloud_plaintext_key_and_mode(qtbot, monkeypatch, tmp_path, cloud_mode):
+    from app.core.sync import config_sync as cs
+    from app.core.sync.provider_vault import ProviderVault
+    from app.core.sync.repository import preferences
+    from app.utils import secret_store as ss
+    from app.utils.config import Settings
+    from app.utils.secret_store import is_ciphertext
+
+    class MemorySecretStore:
+        available = True
+        values = {}
+
+        def set(self, name, value):
+            self.values[name] = value
+            return True
+
+        def get(self, name):
+            return self.values.get(name, "")
+
+        def delete(self, name):
+            self.values.pop(name, None)
+            return True
+
+    monkeypatch.setattr(ss, "SecretStore", MemorySecretStore)
+    monkeypatch.setattr(Settings, "_closing_down", False)
+    monkeypatch.setattr(Settings, "_migrate_saved_providers", staticmethod(lambda *a, **k: False))
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    svc = cs.ConfigSyncService.get_instance()
+    cfg = Settings.get_instance()
+    config_path = tmp_path / "app.config"
+    monkeypatch.setattr(cfg, "file", config_path)
+    monkeypatch.setattr(cfg.secret_mode, "value", "password")
+    monkeypatch.setattr(cfg, "_secret_password", "old-device-password")
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_secret_mode", "")
+    local_provider = {
+        "config_id": "local-id",
+        "provider_name": "demo",
+        "API_URL": "https://example.org/v1",
+        "API_KEY": "old-local-key",
+    }
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {"local-id": local_provider})
+    cfg.save()
+    local_ciphertext = json.loads(config_path.read_bytes())["LLM"]["SavedProviders"]["local-id"]["API_KEY"]
+    assert is_ciphertext(local_ciphertext)
+
+    cfg.llm_saved_providers.value["local-id"]["API_KEY"] = ""
+    cfg._secret_password = ""
+    cfg._cipher_backup = {"local-id": local_ciphertext}
+    cfg._secrets_locked = True
+    svc._config_path = config_path
+    svc._sync_base_dir = tmp_path / "cache" / "preferences_base"
+    svc._drive = Mock()
+    svc._generation = 1
+    local = preferences(cfg.toDict())
+    cloud_payload = encode(
+        {
+            "General": {"SecretMode": cloud_mode},
+            "LLM": {
+                "SavedProviders": {
+                    "local-id": {
+                        **local_provider,
+                        "API_KEY": "new-cloud-key",
+                    }
+                }
+            },
+        }
+    )
+    repository = Mock()
+    repository.read.return_value = cloud_payload, "cloud-v1"
+    vault = ProviderVault(cfg)
+    result = transfer(repository, local, tmp_path / "transfer-base", vault)
+    svc._drive = repository
+
+    try:
+        svc._finish_preferences(1, (local, vault), result, "")
+        assert cfg.secrets_locked is True
+        assert cfg._pending_cloud_secret_mode == cloud_mode
+        assert cfg.unlock_secrets("old-device-password") is True
+        assert cfg.secret_mode.value == cloud_mode
+        assert cfg.llm_saved_providers.value["local-id"]["API_KEY"] == "new-cloud-key"
+        disk_key = json.loads(config_path.read_bytes())["LLM"]["SavedProviders"]["local-id"]["API_KEY"]
+        if cloud_mode == "keyring":
+            assert MemorySecretStore.values["provider/local-id"] == "new-cloud-key"
+            assert disk_key == ""
+        else:
+            assert disk_key == "new-cloud-key"
+    finally:
+        svc.disable()
+
+def test_password_sync_without_password_preserves_plaintext_key(qtbot, monkeypatch, tmp_path):
+    from app.core.sync import config_sync as cs
+    from app.core.sync.provider_vault import ProviderVault
+    from app.core.sync.repository import preferences
+    from app.utils.config import Settings
+    from app.utils.secret_store import is_ciphertext
+
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(Settings, "_closing_down", False)
+    svc = cs.ConfigSyncService.get_instance()
+    cfg = Settings.get_instance()
+    config_path = tmp_path / "app.config"
+    monkeypatch.setattr(cfg, "file", config_path)
+    monkeypatch.setattr(cfg.secret_mode, "value", "password")
+    monkeypatch.setattr(cfg, "_secret_password", "")
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_secret_mode", "")
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {
+        "local-id": {
+            "config_id": "local-id",
+            "provider_name": "demo",
+            "API_URL": "https://example.org/v1",
+            "API_KEY": "legacy-key-for-test",
+        }
+    })
+    monkeypatch.setattr(cfg.llm_notify_enabled, "value", False)
+    config_path.write_text(json.dumps({
+        "General": {"SecretMode": "password"},
+        "LLM": {"SavedProviders": cfg.llm_saved_providers.value},
+    }), encoding="utf-8")
+    svc._config_path = config_path
+    svc._sync_base_dir = tmp_path / "cache" / "preferences_base"
+    svc._drive = Mock()
+    svc._generation = 1
+    local = preferences(cfg.toDict())
+    result = json.loads(json.dumps(local))
+    result.setdefault("General", {})["SecretMode"] = "password"
+    result.setdefault("LLM", {})["NotifyEnabled"] = True
+    vault = ProviderVault(cfg)
+
+    try:
+        svc._finish_preferences(1, (local, vault), result, "")
+        assert cfg.llm_saved_providers.value["local-id"]["API_KEY"] == "legacy-key-for-test"
+        assert cfg.secrets_locked is True
+        assert cfg._pending_cloud_secret_mode == "password"
+        assert (
+            json.loads(config_path.read_bytes())["LLM"]["SavedProviders"]["local-id"]["API_KEY"]
+            == "legacy-key-for-test"
+        )
+        assert cfg.unlock_secrets("chosen-test-password") is True
+        disk_key = json.loads(config_path.read_bytes())["LLM"]["SavedProviders"]["local-id"]["API_KEY"]
+        assert is_ciphertext(disk_key)
+    finally:
+        svc.disable()
+
 def test_reject_public_and_oversized():
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"private": False}))) as client:
         repo = Repository(client, Account("Gitee", "user", "fake"))
@@ -348,6 +1008,8 @@ def test_password_sync_roundtrip(qtbot, monkeypatch, tmp_path):
         disk = cfg.file.read_bytes()
         assert b"fictional-test-key" not in disk
         assert is_ciphertext(next(iter(json.loads(disk)["LLM"]["SavedProviders"].values()))["API_KEY"])
+        repo.read.return_value = repo.write.call_args.args[0], "sha"
+        repo.write.reset_mock()
         assert sync()[0]
         repo.write.assert_not_called()
     finally:

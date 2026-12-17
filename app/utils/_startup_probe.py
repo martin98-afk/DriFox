@@ -70,15 +70,15 @@ def _init_footprint() -> bool:
     return _LIBC is not None
 
 
-def _footprint_mb() -> float:
-    """当前进程 phys_footprint（MB）；非 macOS 或读取失败返回 0。"""
+def _footprint_mb(pid: int | None = None) -> float:
+    """指定进程的 phys_footprint（MB）；非 macOS 或读取失败返回 0。"""
     if sys.platform != "darwin" or not _init_footprint():
         return 0.0
     try:
         import ctypes
 
         buf = ctypes.create_string_buffer(_BUF_SIZE)
-        if _LIBC.proc_pid_rusage(os.getpid(), 4, buf) != 0:  # type: ignore[union-attr]
+        if _LIBC.proc_pid_rusage(os.getpid() if pid is None else pid, 4, buf) != 0:  # type: ignore[union-attr]
             return 0.0
         return ctypes.c_uint64.from_buffer(buf, _FP_OFFSET).value / 1048576
     except Exception:
@@ -117,9 +117,9 @@ def trace_enabled() -> bool:
     return not (getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"))
 
 
-def footprint_mb() -> float:
-    """公开入口：当前进程 phys_footprint（MB）；非 macOS 或失败返回 0。"""
-    return _footprint_mb()
+def footprint_mb(pid: int | None = None) -> float:
+    """公开入口：指定进程 phys_footprint（MB）；默认当前进程。"""
+    return _footprint_mb(pid)
 
 
 def _maybe_schedule_exit() -> None:

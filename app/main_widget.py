@@ -1373,7 +1373,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._recycle_lru_call_count: int = 0  # 计数校准（每 20 次重算实际计数）
         self._memory_pressure_timer = QTimer(self)
         self._memory_pressure_timer.timeout.connect(self._release_pages_under_pressure)
-        self._memory_pressure_timer.start(45_000)
+        self._memory_pressure_timer.start(15_000)
         # ★ 用量聚合（T6）：套餐用量结果由进程级单例 UsageService 广播
         # （全局缓存 + 单例轮询，N tab × 同 provider 只发 1 路请求），
         # 替代旧的 per-window _coding_plan_result_ready 信号桥接。

@@ -201,6 +201,7 @@ class Settings(QConfig):
             cls._instance._secret_password = ""  # 本次会话已解锁的密码（仅内存）
             cls._instance._provider_vault_ciphertext = ""  # 最近同步到的云端服务商密钥包
             cls._instance._pending_cloud_secret_mode = ""  # 等用户验证密码后采用的云端密钥模式
+            cls._instance._pending_cloud_provider_records = None  # 解锁后应用首轮云端供应商配置
             # 云同步合并写盘期间的落盘保护：合并结果由后台线程直接写文件，
             # 此刻内存还是合并前的旧值。这段窗口里任何 save() 都会用旧内存态
             # 整文件覆盖磁盘上的合并结果（真实事故：合并后 21 秒被插件迁移的
@@ -781,6 +782,29 @@ class Settings(QConfig):
         self._cipher_backup = {}
         self._secrets_locked = False
         pending_mode = str(getattr(self, "_pending_cloud_secret_mode", "") or "")
+        pending_providers = getattr(self, "_pending_cloud_provider_records", None)
+        if isinstance(pending_providers, dict):
+            try:
+                from app.core.sync.provider_vault import VAULT
+                from app.core.sync.repository import restore_providers
+                from app.utils.secret_store import decrypt_secret
+
+                records = {str(key): dict(value) for key, value in pending_providers.items() if isinstance(value, dict)}
+                cloud_vault = str(getattr(self, "_provider_vault_ciphertext", "") or "")
+                if cloud_vault:
+                    vault_data = json.loads(decrypt_secret(cloud_vault, password))
+                    cloud_keys = vault_data.get(VAULT, {})
+                    for key, info in records.items():
+                        uid = str(info.get("config_id") or key).strip()
+                        if uid in cloud_keys and not str(info.get("API_KEY") or ""):
+                            info["API_KEY"] = cloud_keys[uid]
+                self.llm_saved_providers.value = restore_providers(
+                    self.llm_saved_providers.value or {}, records, remove_missing=True
+                )
+            except Exception:
+                logger.exception("[SecretStore] 解锁后应用云端供应商配置失败")
+                self._secrets_locked = True
+                return False
         if pending_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE):
             # 云端模式切换若遇到本机锁定密文，等用户验证密码后通过统一迁移入口
             # 落盘，避免无密码保存时清空现有 API Key。
@@ -794,8 +818,12 @@ class Settings(QConfig):
                 self._secrets_locked = True
                 return False
             self._pending_cloud_secret_mode = ""
+        self._pending_cloud_provider_records = None
         # 解锁后明文就绪，补跑被跳过的 config_id 迁移（此时 hash 才稳定）
         self._migrate_saved_providers(self)
+        # 新设备的云端模式可能要求用户首次输入密码。统一保存一次，让旧配置中
+        # 暂存的明文 key 立即落成密文，也确保密码模式不会在重启时丢失。
+        self.save()
         logger.info("[SecretStore] 密码模式：密钥已解锁")
         return True
 
@@ -817,7 +845,9 @@ class Settings(QConfig):
         return True
 
     def switch_secret_mode(self, new_mode: str, new_password: str = "", old_password: str = "") -> tuple[bool, str]:
-        """切换加密方式（UI 唯一入口），返回 (是否成功, 提示)。
+        """切换加密方式的统一迁移入口，供设置界面和云端同步共用。
+
+        返回 (是否成功, 提示)。
 
         - 切到 password：需新密码；当前有未解开密文时还需正确旧密码。
         - 从 password 切出（keyring / none）：若有未解开密文，需旧密码解开后
@@ -832,7 +862,20 @@ class Settings(QConfig):
 
         if new_mode == MODE_PASSWORD:
             if not new_password:
-                return False, "切换到密码加密需要先设置密码"
+                saved = self.llm_saved_providers.value
+                has_keys = isinstance(saved, dict) and any(
+                    isinstance(info, dict) and bool(str(info.get("API_KEY") or ""))
+                    for info in saved.values()
+                )
+                if has_keys or self._cipher_backup:
+                    return False, "切换到密码加密需要先设置密码"
+                # 云端密码模式尚无任何 API Key 时可先采用模式，再由用户之后设置密码。
+                self.secret_mode.value = MODE_PASSWORD
+                self._secret_password = ""
+                self._cipher_backup = {}
+                self._secrets_locked = False
+                self.save()
+                return True, ""
             if self._cipher_backup and not self.unlock_secrets(old_password):
                 return False, "旧密码不正确，无法完成切换"
             # 先切模式再落盘：否则中间那次 save 会按旧模式把明文写进文件

@@ -125,7 +125,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         super().__init__(
             get_icon("锁定"),
             "API Key 加密方式",
-            "决定 API Key 是否以加密密文同步到个人云端；目录与设备相关设置留在本机",
+            "所有服务商 API Key 都参与云同步；密码加密模式上传密文，其余模式上传明文",
             parent,
         )
         self.cfg = Settings.get_instance()
@@ -149,8 +149,8 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
         self._rows: dict[str, _ModeRow] = {}
         for mode, title, desc in (
-            (MODE_KEYRING, "系统钥匙串", "本机存系统凭证库，云端同步 API Key 明文"),
-            (MODE_PASSWORD, "密码加密", "随配置同步，换机输密码解出"),
+            (MODE_KEYRING, "系统钥匙串", "本机存系统凭证库，私有云仓库保存明文"),
+            (MODE_PASSWORD, "密码加密", "私有云仓库保存密文，换机用同一密码解锁"),
         ):
             row = _ModeRow(title, desc, self.view)
             row.selected.connect(lambda m=mode: self._on_row_selected(m))

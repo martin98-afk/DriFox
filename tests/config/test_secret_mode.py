@@ -40,6 +40,9 @@ def cfg(qapp, tmp_path, monkeypatch):
         inst._secret_password = ""
         inst._cipher_backup = {}
         inst._secrets_locked = False
+        inst._provider_vault_ciphertext = ""
+        inst._pending_cloud_secret_mode = ""
+        inst._pending_cloud_provider_records = None
     except RuntimeError:
         # 同会话内若有测试提前销毁了 QApplication，ConfigItem 的 C++ 对象会失效
         pytest.skip("Settings 的 Qt 对象已被同会话内的其他测试销毁")

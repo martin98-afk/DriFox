@@ -153,3 +153,17 @@ def test_personal_secret_toggle_bridge(qtbot, monkeypatch, mode, requested, expe
         page.run_action(action)
         card._on_row_selected.assert_called_with(target)
     assert "API Key 加密方式" in page.document()
+
+
+def test_locked_secret_status_is_visible_during_mode_migration(qtbot, monkeypatch):
+    from app.utils.config import Settings
+    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+
+    cfg = Settings.get_instance()
+    monkeypatch.setattr(cfg.secret_mode, "value", "keyring")
+    monkeypatch.setattr(cfg, "_secrets_locked", True)
+    page = PersonalInfoPage()
+    qtbot.addWidget(page)
+    encryption = page.snapshot()["values"]["profile"]["encryption"]
+    assert encryption["locked"] is True
+    assert encryption["status"] == "密钥已锁定，请输入密码解锁"
