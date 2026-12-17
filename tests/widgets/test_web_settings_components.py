@@ -129,11 +129,13 @@ def test_context_page_connects_after_its_initializer_is_defined():
     assert 'role="listbox"' in html
     assert "data-picker-option" in html
     assert "menu.getBoundingClientRect()" in html
-    assert "样例预览 · 整条流水线" in html
-    assert "当前步骤" in html
-    assert "选择步骤查看该步输入和输出" in html
+    assert "整个阶段 · 消息差异" in html
+    assert "data-step-select" in html
+    assert "查看整个阶段" in html
     assert "撤销更改" in html
-    assert "展开余下内容" in html
+    assert "min-height:100vh" not in html
+    assert "new ResizeObserver(reportHeight).observe(root)" in html
+    assert "window.__reportHeightNow=()" in html
     assert "data-open-diff" not in html
 
 
@@ -187,9 +189,10 @@ def test_context_preview_aligns_message_changes_without_shifting_following_messa
 
     assert [(change["status"], (change["after"] or change["before"])["text"]) for change in changes] == [
         ("removed", "intermediate answer"),
-        ("modified", "shortened result"),
+        ("modified", "shortened"),
         ("added", "follow-up"),
     ]
+    assert changes[1]["after"]["suffix"] == " result"
     assert counts == {"modified": 1, "removed": 1, "added": 1, "unchanged": 4}
 
 
@@ -201,9 +204,71 @@ def test_context_preview_detects_changes_beyond_the_visible_excerpt():
 
     changes, counts = _message_changes(before, after)
 
-    assert before[0]["text"] == after[0]["text"]
+    assert changes[0]["before"]["text"] == "A"
+    assert changes[0]["after"]["text"] == "B"
+    assert len(changes[0]["before"]["prefix"]) <= 71
     assert counts["modified"] == 1
     assert changes[0]["status"] == "modified"
+
+
+def test_context_preview_keeps_distinct_tool_ids_separate():
+    from app.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+
+    item = {"role": "tool", "name": "search", "content": "ok"}
+    before = _message_cards("", [{**item, "tool_call_id": "one"}])
+    after = _message_cards("", [{**item, "tool_call_id": "two"}])
+    changes, counts = _message_changes(before, after)
+    assert [c["status"] for c in changes] == ["removed", "added"]
+    assert counts["modified"] == 0
+
+
+def test_context_stage_and_step_use_actual_pipeline_outputs(tmp_path):
+    from app.plugins.contracts.context_policy import TierOutcome
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+
+    class Step:
+        stages = {"ingest"}
+        preview_safe = True
+
+        def __init__(self, name, order):
+            self.id = self.label = name
+            self.order = order
+
+        def should_apply(self, view):
+            return True
+
+        def apply(self, view):
+            assert len(view.messages) == 1 and view.messages[0]["role"] == "tool"
+            return TierOutcome([{**view.messages[0], "content": self.id}], note=self.id)
+
+    page = ContextPipelinePage.__new__(ContextPipelinePage)
+    registry = ContextPolicyRegistry()
+    registry.register(Step("first", 1))
+    registry.register(Step("second", 2))
+    unsafe = Step("unsafe", 3)
+    unsafe.preview_safe = False
+    registry.register(unsafe)
+    page.__dict__.update(
+        stage="ingest", page="steps", selected_tier="", registry=registry, draft=registry.layout, _view=None,
+        _preview_temp_dir=None, _new_preview_artifact_root=lambda: tmp_path,
+        _llm_config=lambda: {"context_limit": 8192},
+        _sample_context=lambda: ("rules", [{"role": "user", "content": "ask"}, {"role": "tool", "content": "raw"}]),
+    )
+    plan = registry.describe("ingest")
+    whole = page._project_sample(plan)
+    assert whole["selected_changes"][0]["before"]["text"] == "raw"
+    assert whole["selected_changes"][0]["after"]["text"] == "second"
+    assert whole["change_counts"]["unchanged"] == 0
+    assert whole["metrics"][-1]["preview_skipped"]
+    page._action("select:second")
+    step = page._project_sample(plan)
+    assert step["selected_changes"][0]["before"]["text"] == "first"
+    assert step["selected_before_tokens"] == whole["metrics"][0]["after"]
+    assert step["selected_after_tokens"] == whole["output_tokens"]
+    page._action("page:budget")
+    assert page.stage == "send"
+    assert page._project_sample(registry.describe("send"))["change_counts"]["unchanged"] == 3
 
 
 def test_schema_groups_plugins_and_component_meta(fake_pm, monkeypatch):
@@ -414,6 +479,8 @@ class TestSkillsPage:
         monkeypatch.setattr(card, "_refresh_skills_summary", lambda: None)
         card._sync_skill_states()
         section.push_values.assert_called_once_with({"skill:a": True, "skill:b": False})
+
+
 class TestWidthChangeHeight:
     """宽度变化后不得用旧宽度量出的高度撑控件（下方留白 + 桥回执被拖慢）。
 
@@ -427,6 +494,7 @@ class TestWidthChangeHeight:
         from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__.update(_resume_until=0.0, _placeholder_height=0, _deferred_height=None)
         page.__dict__["_content_height"] = 12772
         page.__dict__["_content_width"] = 470
         page.__dict__["_committed_height"] = 12772
@@ -460,10 +528,53 @@ class TestWidthChangeHeight:
     def test_commit_height_records_measured_width(self):
         page, _ = self._page()
         page.__dict__["_deferred_height"] = None
-        page.__dict__["_deferred_normal"] = False
         page.__dict__["_placeholder_height"] = 0
         page.__dict__["_resume_until"] = 0.0
         page.__dict__["_apply_height"] = lambda: None
         page.commit_height(7524)
         assert page._content_height == 7524
         assert page._content_width == 1100, "高度必须绑定测量时的宽度"
+
+    def test_resume_applies_shorter_content_after_placeholder(self,monkeypatch):
+        from app.widgets.cards.settings import web_settings_page as web
+
+        callbacks=[]
+        monkeypatch.setattr(web.QTimer, "singleShot", lambda ms, cb: callbacks.append(cb))
+        page,requested=self._page()
+        page.__dict__.update(_content_height=0, _placeholder_height=12772, _resume_until=web.time.monotonic()+1)
+        page.commit_height(12)
+        page.commit_height(7524)
+        callbacks[0]()
+        assert requested == []
+        callbacks[1]()
+        assert ("height",7524) in requested
+        assert page._placeholder_height == 0
+
+    def test_deferred_height_discarded_after_width_change(self,monkeypatch):
+        from app.widgets.cards.settings import web_settings_page as web
+
+        callbacks=[]
+        monkeypatch.setattr(web.QTimer, "singleShot", lambda ms, cb: callbacks.append(cb))
+        page,requested=self._page()
+        page.commit_height(20)
+        page.__dict__["width"] = lambda: 700
+        callbacks[0]()
+        assert requested == [True]
+
+    def test_same_height_cancels_transient_empty_frame(self,monkeypatch):
+        from app.widgets.cards.settings import web_settings_page as web
+
+        callbacks=[]
+        monkeypatch.setattr(web.QTimer, "singleShot", lambda ms, cb: callbacks.append(cb))
+        page,requested=self._page()
+        page.__dict__["width"] = lambda: 470
+        page.commit_height(12)
+        page.commit_height(12772)
+        callbacks[0]()
+        assert requested == []
+
+    def test_second_measurement_after_initial_width_ack(self):
+        page, requested = self._page()
+        page.__dict__.update(_view=object(), _content_width=1100, _run_js=requested.append)
+        page._finish_width_sync()
+        assert "__reportHeightNow" in requested[0]

@@ -2382,7 +2382,7 @@ class TabPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._items: List[Any] = []
+        self._items: list[TabItem | _TeamTabState] = []
         self._active_index: int = -1
         # ── 团队分组：_items 保持扁平索引；_item_team 映射 _items[i] → team_id（"" 表示独立）
         #    _team_groups 缓存 team_id → QFrame 容器（避免反复创建）
@@ -3666,12 +3666,6 @@ class TabPanel(QWidget):
         )
         item._project_text_color = state._project_text_color
         item._apply_project_to_icon()
-        item.set_team_mode(state._team_mode)
-        if state._role_text:
-            item.set_capsule(state._role_text, state._capsule_color)
-        item.set_unified_title(state._unified_title)
-        item.set_member_time(state._member_time_text)
-        item.set_tree_subtitle(state._sub_text, state._sub_time)
         item.set_pinned(state._pinned)
         item.set_streaming(state._streaming, state._stream_error)
         item.set_question(state._question)
@@ -3689,8 +3683,6 @@ class TabPanel(QWidget):
                 self._tree_widget.detach_widget(previous)
             previous.hide()
             previous.deleteLater()
-        if isinstance(replacement, TabItem):
-            replacement.setParent(self._list_widget)
         self._items[index] = replacement
         for group in self._team_groups.values():
             if group._last_member is previous:
@@ -3735,6 +3727,9 @@ class TabPanel(QWidget):
         # 越界插到 stretch 之后。所有行统一由 _rebuild_team_layout 摆放。
         self._items.append(item)
         self._item_team[idx] = team_id
+        if team_id:
+            # 批量建窗期间也要能同步团队标题、项目和上次选中成员。
+            self._get_or_create_team_group(team_id)
 
         # 重建视觉布局：新 tab 作为独立项加入（置于团队框下方）。
         # _rebuild_team_layout 有快照保护，开销小。
@@ -3786,8 +3781,6 @@ class TabPanel(QWidget):
                     self._update_team_badge(_grp)
         self._item_team[index] = team_id
         if team_id:
-            if isinstance(item, TabItem):
-                item.hide()
             item.set_selected(False)
         elif self._active_index == index:
             item.set_selected(True)
@@ -4492,7 +4485,9 @@ class TabPanel(QWidget):
 
         # 2) 再放独立 TabItem（无 team 归属，置于团队框下方）
         for i in independent_indices:
-            self._list_layout.addWidget(self._items[i])
+            row = self._items[i]
+            assert isinstance(row, TabItem)
+            self._list_layout.addWidget(row)
 
         # 3) 末尾 stretch：找到的真 stretch（QSpacerItem）放回末尾；
         #    找不到（历史损坏 stretch 已丢失）则 addStretch() 自愈重建。
@@ -5034,13 +5029,15 @@ class TabPanel(QWidget):
                 indent=_TREE_INDENT_TAB,
                 widget=self._team_groups[team_id],
             )
+        row = self._items[index]
+        assert isinstance(row, TabItem)
         sub, when = self._session_subtitle_parts(rec, wt)
         return TreeNodeSpec(
             key=f"tab:{index}",
             kind=KIND_WIDGET,
             title="",
             indent=_TREE_INDENT_TAB,
-            widget=self._items[index],
+            widget=row,
             record=rec,
             subtitle=sub,
             subtitle_time=when,

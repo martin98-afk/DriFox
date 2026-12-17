@@ -3,7 +3,7 @@
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.widgets.team_member_tray import TeamMemberTray, _MemberMenu
 
@@ -38,7 +38,7 @@ def test_switch_same_role_and_remove_active_member(ui_app, qtbot, monkeypatch):
         assert len(tm.findChildren(TeamMemberTray)) == 1
         assert tray.members[0].role == "leader" and len(tray.members) == 3
         assert tray.members[1].name != tray.members[2].name
-        assert not any(panel._items[tm._windows.index(w)].isVisible() for w in created)
+        assert not any(isinstance(panel._items[tm._windows.index(w)], QWidget) for w in created)
         assert panel._team_groups["team-a"]._team_badge.text() == "3"
         assert panel._team_groups["team-b"]._team_badge.text() == "1"
 

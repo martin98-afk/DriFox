@@ -1810,5 +1810,5 @@ new ResizeObserver(() => {
     reportHeight();
     if (refitTimer) clearTimeout(refitTimer);
     refitTimer = setTimeout(() => fitAll(document.getElementById('root')), 120);
-}).observe(document.body);
+}).observe(document.getElementById('root'));
 """

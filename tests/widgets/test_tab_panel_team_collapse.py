@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QWidget
 
 from app.widgets.tab_panel import TabPanel
 
@@ -45,7 +46,7 @@ def test_single_entry_reactivates_member_after_index_changes(panel, qtbot):
     group = panel._team_groups["run_1"]
     header = group._team_header
     assert group.isVisible() and group._team_badge.text() == "3"
-    assert all(panel._items[i].isHidden() for i in (first, leader, second))
+    assert all(not isinstance(panel._items[i], QWidget) for i in (first, leader, second))
     QTest.mouseClick(header, Qt.LeftButton)
     assert panel.active_index == leader
     panel.set_active_index(second)

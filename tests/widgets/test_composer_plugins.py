@@ -2,9 +2,10 @@
 
 import pytest
 from PyQt5 import sip
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, QPointF, Qt
+from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QCheckBox, QPushButton, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QCheckBox, QPushButton, QVBoxLayout, QWidget
 
 from app.core.infra.ui_event_bus import UIEventBus
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -140,3 +141,69 @@ def test_visibility_scope_and_one_open_panel(qtbot, composer):
     assert tray.isVisible()
     registry.unload_plugin("trial")
     qtbot.waitUntil(tray.isHidden)
+
+
+def test_member_strip_scroll_and_reopen(qtbot, composer):
+    win, tray, _ = composer
+    members = TeamMemberTray(win)
+    rows = (Member("head", "leader", "leader", "idle"),) + tuple(
+        Member(str(i), "review", f"review · {i}", "idle") for i in range(1, 14)
+    )
+    members.bind("run", rows[:4], "head", False)
+    tray.mount_members(members)
+    qtbot.waitUntil(members.strip.isVisible)
+    view = members.member_view
+    viewport = view.viewport()
+    bar = view.horizontalScrollBar()
+    qtbot.waitUntil(lambda: view.width() > 0 and not bar.isVisible())
+    widgets = len(members.strip.findChildren(QWidget))
+    members.bind("run", rows, "head", False)
+    qtbot.waitUntil(lambda: bar.isVisible() and bar.maximum() > 0)
+    assert len(members.strip.findChildren(QWidget)) == widgets
+    assert not viewport.autoFillBackground() and bar.height() <= 6
+    pinned = members.leader.geometry()
+
+    def wheel(pixel, angle):
+        pos = viewport.rect().center()
+        event = QWheelEvent(
+            QPointF(pos),
+            QPointF(viewport.mapToGlobal(pos)),
+            pixel,
+            angle,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        QApplication.sendEvent(viewport, event)
+        assert event.isAccepted()
+
+    wheel(QPoint(), QPoint(0, -120))
+    step = view.gridSize().width()
+    assert bar.value() == step
+    wheel(QPoint(-17, 0), QPoint())
+    assert bar.value() == step + 17
+    rows = (*rows[:-1], Member("13", "review", "review · 13", "thinking"))
+    members.bind("run", rows, "head", False)
+    QApplication.processEvents()
+    assert bar.value() == step + 17
+    bar.setValue(bar.maximum())
+    assert members.leader.geometry() == pinned
+    last = members.model.index(12, 0)
+    requested = []
+    members.selected.connect(requested.append)
+    qtbot.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=view.visualRect(last).center())
+    members.leader.click()
+    assert requested == ["13", "head"]
+
+    members.bind("run", rows, "head", True)
+    assert members.strip.isHidden()
+    bar.setValue(0)
+    members.bind("run", rows, "13", True)
+    members.bind("run", rows, "13", False)
+    qtbot.waitUntil(lambda: viewport.rect().contains(view.visualRect(last)))
+    win.resize(355, 400)
+    qtbot.waitUntil(lambda: view.width() < 300 and viewport.rect().contains(view.visualRect(last)))
+    members.bind("run", rows[1:], "1", False)
+    assert members.leader.isHidden() and members.model.rowCount() == 13
+    qtbot.waitUntil(lambda: viewport.rect().contains(view.visualRect(members.model.index(0, 0))))

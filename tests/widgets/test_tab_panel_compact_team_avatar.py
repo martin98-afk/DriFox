@@ -24,10 +24,9 @@ def panel(qtbot):
     return p
 
 
-def _team_member(panel, role: str, title: str = "成员", team_id: str = "teamX"):
-    """建一个团队成员 tab 并返回其 TabItem"""
+def _team_member(panel, role: str, title: str = "成员"):
+    """单独验证 TabItem 的角色绘制接口，实际组队的侧栏入口另测。"""
     idx = panel.add_tab(title)
-    panel.set_tab_team(idx, team_id)
     panel.set_tab_team_mode(idx, True)
     panel.update_tab_capsule(idx, role)
     return panel._items[idx]
@@ -390,7 +389,7 @@ class TestCompactStatusRing:
 class TestCompactTeamMargins:
     def test_margins_tightened_and_restored(self, panel):
         """折叠收紧边距、展开还原（往返对称）"""
-        _team_member(panel, "coder")
+        panel.add_tab("coder", team_id="teamX")
         grp = panel._team_groups["teamX"]
         gp = grp.layout()
         orig = gp.getContentsMargins()
@@ -404,7 +403,7 @@ class TestCompactTeamMargins:
 
     def test_repeated_collapse_idempotent(self, panel):
         """重复折叠/展开 3 轮后边距仍是展开态原值（不累积漂移）"""
-        _team_member(panel, "coder")
+        panel.add_tab("coder", team_id="teamX")
         gp = panel._team_groups["teamX"].layout()
         for _ in range(3):
             panel.set_collapsed(True)

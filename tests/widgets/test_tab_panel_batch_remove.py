@@ -92,14 +92,9 @@ class TestBatchRemoveEmptyGroup:
         # 剩余 tab：tab0/tab1（team-A）
         assert panel.count == 2
         assert panel._item_team == {0: "team-A", 1: "team-A"}, f"映射错误: {panel._item_team}"
-        # team-A 容器内仍有 2 个成员 tab
         grp = panel._team_groups["team-A"]
-        inner = getattr(grp, "_team_inner_layout", None)
-        if inner is None:
-            inner = grp.layout()
-        member_widgets = [inner.itemAt(i).widget() for i in range(inner.count())]
-        member_widgets = [w for w in member_widgets if w is not None]
-        assert len(member_widgets) == 2, f"team-A 应保留 2 个成员: {len(member_widgets)}"
+        assert grp._team_total == 2 and _layout_widgets(panel) == [grp]
+        assert [item._title for item in panel._items] == ["tab-0", "tab-1"]
 
     def test_batch_remove_partial_then_add_back(self, panel):
         """部分删除后重新 add + 组队 → 布局仍正确（组容器复用）。"""

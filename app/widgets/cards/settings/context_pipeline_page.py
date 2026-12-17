@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import shutil
 from dataclasses import replace
@@ -17,7 +16,7 @@ from app.widgets.cards.settings.web_settings_page import SettingsWebPage, _docum
 
 
 _STYLE = r"""
-#root { min-height:100vh; padding: 12px 14px 18px; color:var(--text); background:var(--panel); }
+#root { padding: 12px 14px 18px; color:var(--text); background:var(--panel); }
 .cp-fallback { min-height:55vh; display:grid; place-items:center; text-align:center; color:var(--text-secondary); }
 .cp-fallback-card { max-width:420px; padding:22px 26px; border:1px solid var(--border); border-radius:14px; background:var(--panel); }
 .cp-fallback-title { color:var(--text); font-size:1.05em; font-weight:650; }
@@ -85,19 +84,13 @@ _STYLE = r"""
 .cpw-add:hover { border-color:var(--accent); color:var(--accent); }
 .cpw-unavail { flex:none; font-size:.8em; color:var(--text-muted); }
 .cpw-empty { padding:12px 8px; border:1px dashed var(--border); border-radius:9px; color:var(--text-muted); font-size:.88em; text-align:center; }
-.cpw-prev { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
-.cpw-prev-row { min-width:0; }
-.cpw-prev-head { display:flex; align-items:center; gap:8px; margin-bottom:4px; font-size:.85em; color:var(--text-secondary); }
-.cpw-prev-head b { color:var(--text); font-size:1.02em; font-variant-numeric:tabular-nums; }
-.cpw-prev-head .cpw-delta-badge { margin-left:auto; min-width:auto; padding:2px 8px; font-size:.88em; }
+.cpw-delta-badge { margin-left:auto; min-width:auto; padding:2px 8px; font-size:.88em; }
 .cpw-stack { display:flex; height:16px; border-radius:5px; overflow:hidden; background:var(--sunken); box-shadow:inset 0 0 0 1px var(--border); }
 .cpw-stack.saved { background:repeating-linear-gradient(135deg, transparent 0 5px, color-mix(in srgb, var(--border) 55%, transparent) 5px 6px); }
 .cpw-stack span { height:100%; }
 .cpw-delta-badge { flex:none; min-width:54px; text-align:center; padding:4px 8px; border-radius:8px; font-size:.92em; font-weight:700; font-variant-numeric:tabular-nums; background:var(--sunken); color:var(--text-secondary); }
 .cpw-delta-badge.good { color:#55bd88; background:color-mix(in srgb, #55bd88 12%, transparent); }
 .cpw-delta-badge.warm { color:#e7a23c; background:color-mix(in srgb, #e7a23c 12%, transparent); }
-.cpw-legend { display:flex; gap:12px; flex-wrap:wrap; margin-top:10px; font-size:.8em; color:var(--text-muted); }
-.cpw-sw { display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:4px; vertical-align:middle; }
 .cpw-bdot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; vertical-align:middle; }
 .cpw-axis { position:relative; height:20px; margin:16px 0 0; border-radius:8px; background:var(--sunken); box-shadow:inset 0 0 0 1px var(--border); }
 .cpw-axis-fill { height:100%; border-radius:inherit; background:linear-gradient(90deg, color-mix(in srgb, var(--accent) 45%, transparent), var(--accent)); }
@@ -134,13 +127,33 @@ _STYLE = r"""
 .cpw-note { margin-top:8px; font-size:.85em; color:var(--text-muted); line-height:1.5; }
 .cpw-note.warn { color:#e35b68; }
 .cpw-msg { padding:6px 10px; border-radius:8px; background:color-mix(in srgb, var(--accent) 12%, transparent); color:var(--text); font-size:.9em; }
-.cpw-step-effect { margin-top:8px; }
-.cpw-effect-summary { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:8px; }
-.cpw-effect-count { display:inline-flex; align-items:center; gap:5px; padding:3px 8px; border:1px solid var(--border); border-radius:999px; color:var(--text-secondary); font-size:.82em; }
-.cpw-effect-count.changed { color:#e7a23c; border-color:color-mix(in srgb,#e7a23c 45%,var(--border)); }
+.cpw-work { display:grid; grid-template-columns:minmax(286px, 38%) minmax(0,1fr); gap:12px; align-items:start; }
+.cpw-work > * { min-width:0; }
+.cpw-work .cpw-step { grid-template-columns:14px 22px minmax(0,1fr) auto; gap:6px; padding:9px 7px; }
+.cpw-work .cpw-step-actions { gap:0; }
+.cpw-work .cpw-step-name { white-space:normal; }
+.cpw-work .cpw-step-desc { font-size:.9em; }
+.cpw-compare { display:flex; align-items:center; justify-content:space-between; gap:6px; width:100%; color:var(--text); font:inherit; border:1px solid var(--border); border-radius:8px; padding:9px; background:transparent; cursor:pointer; }
+.cpw-compare[aria-pressed=true] { border-color:var(--accent); background:var(--selected); }
+.cpw-flow { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:10px 0; padding:10px 12px; background:var(--sunken); border-radius:8px; }
+.cpw-flow strong { font-size:1.26em; display:block; font-variant-numeric:tabular-nums; color:var(--text); }
+.cpw-flow .cpw-delta-badge { margin-left:auto; }
+.cpw-effect-summary { font-size:.9em; color:var(--text-secondary); margin-top:12px; }
+.cpw-work .cpw-muted,.cpw-work .cpw-note,.cpw-stage-note { color:var(--text-secondary); font-size:.9em; }
+.cpw-work .cpw-card-title,.cpw-work .cpw-note { overflow-wrap:anywhere; }
+.cpw-work details summary { cursor:pointer; font-size:.92em; font-weight:600; padding:8px 0; }
+.cpw-work mark { color:inherit; border-radius:2px; background:rgba(218,82,93,.19); }
+.cpw-work .after mark { background:rgba(53,179,129,.22); }
+.cpw-work .cpw-unavail { flex:0 1 auto; }
+.cpw-work .cpw-cand { flex-wrap:wrap; }
+.cpw-work .cpw-cand-copy { flex:1 1 115px; }
 .cpw-changes { display:flex; flex-direction:column; gap:7px; margin-top:9px; }
 .cpw-change { min-width:0; padding:8px; border:1px solid var(--border); border-radius:9px; background:var(--sunken); }
-.cpw-change-head { display:flex; align-items:center; gap:7px; margin-bottom:7px; }
+.cpw-change-head { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin-bottom:7px; }
+.cpw-change-head .cpw-add { max-width:100%; white-space:normal; }
+.cpw-change.expanded pre { max-height:none; }
+.cpw-expand { display:block; margin:6px auto 0; border:0; background:none; font:inherit; font-size:.86em; color:var(--text-secondary); cursor:pointer; }
+.cpw-expand:hover { color:var(--text); }
 .cpw-change-tag { flex:none; padding:2px 6px; border-radius:5px; font-size:.76em; font-weight:700; }
 .cpw-change-tag.modified { color:#e7a23c; background:color-mix(in srgb,#e7a23c 13%,transparent); }
 .cpw-change-tag.removed { color:#e35b68; background:color-mix(in srgb,#e35b68 13%,transparent); }
@@ -151,17 +164,18 @@ _STYLE = r"""
 .cpw-change-side.before { border-left:2px solid #e35b68; }
 .cpw-change-side.after { border-left:2px solid #55bd88; }
 .cpw-change-side.empty { display:grid; place-items:center; color:var(--text-muted); font-size:.82em; text-align:center; }
-.cpw-change-side-title { margin-bottom:5px; color:var(--text-secondary); font-size:.78em; font-weight:600; }
-.cpw-change-side pre { max-height:150px; margin:0; overflow:auto; color:var(--text); font: .82em/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
-.cpw-change-side details { margin-top:5px; color:var(--text-muted); font-size:.78em; }
-.cpw-change-side details summary { cursor:pointer; }
-.cpw-change-side details pre { max-height:320px; margin-top:5px; }
-.cpw-more-changes { margin-top:6px; color:var(--text-muted); font-size:.82em; }
+.cpw-change-side-title { margin-bottom:5px; color:var(--text-secondary); font-size:.86em; font-weight:600; }
+.cpw-change-side pre { max-height:150px; margin:0; overflow:auto; color:var(--text); font: .9em/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 .cpw-no-change { margin-top:8px; padding:9px; border:1px dashed var(--border); border-radius:8px; color:var(--text-secondary); font-size:.88em; }
 @media (max-width:760px) {
   #root { padding:9px 8px 14px; }
   .cpw-main { grid-template-columns:1fr; }
   .cpw-fields { grid-template-columns:1fr 1fr; }
+}
+@media (max-width:690px) {
+  .cpw-work { grid-template-columns:minmax(0,1fr); }
+}
+@media (min-width:691px) and (max-width:844px), (max-width:540px) {
   .cpw-change-pair { grid-template-columns:1fr; }
 }
 @media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:.01ms!important; transition-duration:.01ms!important; scroll-behavior:auto!important; } }
@@ -175,21 +189,81 @@ const root=document.getElementById('root');
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const n=v=>Number(v||0).toLocaleString('en-US');
 const pct=v=>Math.max(0,Math.min(100,Number(v||0)));
-const KINDS=['system','user','assistant','tool-call','tool-result'];
-const COLORS={'system':'#94a3b8','user':'#4d8ff0','assistant':'#9975db','tool-call':'#e6a23c','tool-result':'#42ae9a'};
 const LINE_PALETTE=['#e35b68','#e7a23c','#4d8ff0','#42ae9a','#9975db'];
 function lineColor(key){const i=(state.lines||[]).findIndex(l=>l.key===key);return LINE_PALETTE[(i<0?0:i)%LINE_PALETTE.length];}
 function sendValue(key,value){if(!bridge)return;bridge.setValue(key,JSON.stringify(value));}
 function action(name){if(bridge)bridge.invoke(name)}
-function reportHeight(){if(bridge&&bridge.reportHeight)requestAnimationFrame(()=>bridge.reportHeight(Math.ceil(root.getBoundingClientRect().height)));}
-function kindTotals(items){
-  const totals={system:0,user:0,assistant:0,'tool-call':0,'tool-result':0};
-  (items||[]).forEach(it=>{const k=it.kind&&(it.kind in totals)?it.kind:'assistant';totals[k]+=Number(it.tokens||0)});
-  return totals;
+let heightPending=false, lastHeight=0;
+function reportHeight(){
+  if(!bridge||heightPending) return;
+  heightPending=true;
+  requestAnimationFrame(()=>{
+    heightPending=false;
+    const h=Math.ceil(root.getBoundingClientRect().height);
+    if(h>0&&h!==lastHeight){
+      lastHeight=h;
+      bridge.reportHeight(h);
+    }
+  });
 }
-function stackHtml(parts,base){
-  const total=base||KINDS.reduce((a,k)=>a+parts[k],0)||1;
-  return KINDS.map(k=>parts[k]?`<span style="width:${(parts[k]/total*100).toFixed(2)}%;background:${COLORS[k]}" title="${k} ${n(parts[k])}"></span>`:'').join('');
+window.__reportHeightNow=()=>{lastHeight=0;reportHeight()};
+new ResizeObserver(reportHeight).observe(root);
+function deltaText(value){
+  return value===0?'±0':(value>0?'+':'')+n(value);
+}
+function changeSide(item,which){
+  const before=which==='before';
+  if(!item) return '<div class="cpw-change-side empty">'+(before?'处理前无此消息':'处理后无此消息')+'</div>';
+  const visible=text=>esc(text).replace(/\x1b/g,'␛').replace(/\t/g,'⇥').replace(/ +(?=\n)/g,s=>'·'.repeat(s.length));
+  const diff=item.text?visible(item.text).replace(/ +$/g,s=>item.suffix?s:'·'.repeat(s.length)):(item.length?'∅':'（空消息）');
+  return '<div class="cpw-change-side '+which+'"><div class="cpw-change-side-title">'+
+    (before?'处理前':'处理后')+' · '+n(item.tokens)+' tokens · '+n(item.length)+' 字符</div>'+
+    '<pre>'+visible(item.prefix)+'<mark>'+diff+'</mark>'+visible(item.suffix)+'</pre></div>';
+}
+function changeHtml(c){
+  const item=c.after||c.before;
+  const tag={modified:'修改',removed:'移除',added:'新增'}[c.status];
+  const links=(c.steps||[]).map(id=>{
+    const index=state.preview.metrics.findIndex(m=>m.id===id);
+    const label=state.preview.metrics[index].label;
+    return '<button class="cpw-add" data-select="'+esc(id)+'">第 '+(index+1)+' 步 · '+esc(label)+' ↗</button>';
+  }).join('');
+  return '<article class="cpw-change"><div class="cpw-change-head">'+
+    '<span class="cpw-change-tag '+esc(c.status)+'">'+tag+'</span>'+
+    '<span class="cpw-change-label">'+esc(item.label)+'</span>'+links+'</div>'+
+    '<div class="cpw-change-pair">'+changeSide(c.before,'before')+changeSide(c.after,'after')+'</div>'+
+    '<button class="cpw-expand" aria-expanded="false">展开对照 ▾</button></article>';
+}
+function renderComparison(preview,active){
+  if(preview.failed) return '<section class="cpw-card" role="alert">样例试跑失败 · '+esc(preview.summary)+'</section>';
+  const index=active.findIndex(m=>m.id===selectedTier);
+  const step=active[index];
+  const metric=preview.metrics.find(m=>m.id===selectedTier);
+  const counts=preview.change_counts;
+  const changes=preview.selected_changes;
+  const before=preview.selected_before_tokens, after=preview.selected_after_tokens;
+  const delta=after-before;
+  const title=step?'第 '+(index+1)+' 步 · '+esc(step.label):'整个阶段 · 消息差异';
+  const desc=step?esc(step.description+' · '+step.source_label):'对比本阶段的原始输入与最后一步的输出。';
+  const summary=[['modified','修改'],['removed','移除'],['added','新增'],['unchanged','未变']]
+    .filter(([k])=>counts[k]).map(([k,label])=>label+' '+n(counts[k])+' 条').join('　');
+  const empty=!active.length?'本阶段没有启用步骤，样例原样通过。':
+    (step?'本步没有改变消息内容。':'本阶段的输入和输出一致。');
+  const note=metric?metric.note:preview.preview_notice;
+  const back=step?'<button class="cpw-add" data-select="">查看整个阶段</button>':'';
+  const header='<div class="cpw-row-between"><div class="cpw-card-title">'+title+'</div>'+back+'</div>'+
+    '<div class="cpw-note">'+desc+'</div>';
+  if(metric&&metric.skipped) return '<section class="cpw-card">'+header+'<div class="cpw-no-change">'+esc(note)+'</div></section>';
+  return '<section class="cpw-card" aria-live="polite">'+header+
+    '<div class="cpw-flow"><div class="cpw-muted">输入 · tokens<strong>'+n(before)+'</strong></div>→'+
+    '<div class="cpw-muted">输出 · tokens<strong>'+n(after)+'</strong></div>'+
+    '<span class="cpw-delta-badge '+(delta<0?'good':delta>0?'warm':'')+'">'+deltaText(delta)+
+    (before&&delta?' · '+(100*delta/before).toFixed(1)+'%':'')+'</span></div>'+
+    (note?'<div class="cpw-note">'+esc(note)+'</div>':'')+
+    '<div class="cpw-effect-summary">'+summary+'</div>'+
+    (changes.length?'<div class="cpw-changes">'+changes.map(changeHtml).join('')+'</div>'+
+      '<div class="cpw-note">高亮显示变化范围。… 表示省略，␛ 表示转义符，· 表示行尾空格，∅ 表示空片段。</div>':
+      '<div class="cpw-no-change">'+empty+'</div>')+'</section>';
 }
 function fieldForLine(line){
   if(!line) return null;
@@ -231,79 +305,39 @@ function renderSteps(){
   const preview=state.preview||{};
   const metrics=preview.metrics||[];
   const metricFor=id=>metrics.find(m=>m.id===id);
-  const beforeItems=preview.before_items||[];
-  const afterItems=preview.after_items||[];
-  const beforeTokens=Number(preview.input_tokens||0);
-  const afterTokens=Number(preview.output_tokens||0);
-  const base=Math.max(beforeTokens,afterTokens)||1;
-  const delta=afterTokens-beforeTokens;
   const rows=active.length?active.map((m,i)=>{
     const metric=metricFor(m.id);
     const d=metric?Number(metric.delta||0):0;
     const dcls=d<0?'good':d>0?'warm':'';
-    const dtxt=metric?(metric.preview_skipped?'未预览':(metric.not_triggered?'未触发':(metric.skipped?'跳过':(d===0?'±0':(d>0?'+':'')+n(d))))):'';
+    const dtxt=!metric?'未试跑':metric.preview_skipped?'未预览':metric.failed?'执行失败':
+      metric.not_triggered?'未触发':metric.changed?metric.changed+' 条变化 · '+deltaText(d):'无变化';
     return `<article class="cpw-step${m.id===selectedTier?' selected':''}" data-id="${esc(m.id)}">`+
       `<span class="cpw-grip" data-grip="1" title="拖动排序">⠿</span>`+
       `<span class="cpw-num">${String(i+1).padStart(2,'0')}</span>`+
-      `<button type="button" class="cpw-step-copy cpw-step-select" data-step-select="${esc(m.id)}" aria-pressed="${m.id===selectedTier}"><span class="cpw-step-name">${esc(m.label)}</span><span class="cpw-step-desc">${esc(m.description||'')} · ${esc(m.source_label||'')}</span></button>`+
-      `<span class="cpw-delta ${dcls}" title="${esc(metric?metric.note:'')}" aria-label="${esc(dtxt)}">${dtxt}</span>`+
+      '<button type="button" class="cpw-step-copy cpw-step-select" data-step-select="'+esc(m.id)+'" aria-pressed="'+(m.id===selectedTier)+'" title="'+esc(m.description)+'">'+
+        '<span class="cpw-step-name">'+esc(m.label)+'</span><span class="cpw-step-desc cpw-delta '+dcls+'">'+dtxt+'</span></button>'+
       `<div class="cpw-step-actions">`+
         `<button class="cpw-ibtn" data-move="${esc(m.id)}:-1" ${m.can_up?'':'disabled'} title="${m.can_up?'上移':(i===0?'已是第一步':'受依赖顺序限制，不能上移')}" aria-label="上移 ${esc(m.label)}">↑</button>`+
         `<button class="cpw-ibtn" data-move="${esc(m.id)}:1" ${m.can_down?'':'disabled'} title="${m.can_down?'下移':(i===active.length-1?'已是最后一步':'受依赖顺序限制，不能下移')}" aria-label="下移 ${esc(m.label)}">↓</button>`+
         `<button class="cpw-switch" data-toggle="${esc(m.id)}" role="switch" aria-checked="true" aria-label="从流水线移除 ${esc(m.label)}" title="从流水线移除"><i></i></button>`+
       `</div></article>`+
-      (i<active.length-1?`<div class="cpw-connector"><span>处理后 ${n((metricFor(m.id)||{}).after||0)} tokens</span></div>`:'');
-  }).join(''):'<div class="cpw-empty">流水线还是空的，从右侧候选加入模块。</div>';
+      (i<active.length-1?'<div class="cpw-connector"><span>'+(metric?'↓ '+n(metric.after)+' tokens':'')+'</span></div>':'');
+  }).join(''):'<div class="cpw-empty">没有启用的步骤。</div>';
   const candRows=list=>list.map(c=>{
     const btn=c.can_add?`<button class="cpw-add" data-toggle="${esc(c.id)}">＋ 加入</button>`:`<span class="cpw-unavail">${esc(c.status||'不可用')}</span>`;
     return `<div class="cpw-cand${c.can_add?'':' blocked'}"><div class="cpw-cand-copy"><div class="cpw-cand-name">${esc(c.label)}</div><div class="cpw-cand-desc">${esc(c.description||'')} · ${esc(c.source_label||'')}</div></div>${btn}</div>`;
   }).join('');
-  const selectedBefore=Number(preview.selected_before_tokens||0);
-  const selectedAfter=Number(preview.selected_after_tokens||0);
-  const selectedDelta=selectedAfter-selectedBefore;
-  const changes=preview.selected_changes||[];
-  const changeCounts=preview.change_counts||{};
-  const statusLabel={modified:'内容变化',removed:'已移除',added:'新增'};
-  const changeHtml=c=>{
-    const before=c.before||null, after=c.after||null;
-    const side=(item,which)=>{
-      if(!item) return `<div class="cpw-change-side empty">${which==='before'?'处理前没有这条消息':'处理后没有这条消息'}</div>`;
-      const text=item.text||'';
-      return `<div class="cpw-change-side ${which}"><div class="cpw-change-side-title">${which==='before'?'处理前':'处理后'} · ${n(item.tokens)} tokens</div><pre>${esc(text.slice(0,1600))}${text.length>1600?'\n…':''}</pre>${text.length>1600?`<details><summary>展开余下内容</summary><pre>${esc(text.slice(1600))}</pre></details>`:''}</div>`;
-    };
-    return `<article class="cpw-change"><div class="cpw-change-head"><span class="cpw-change-tag ${esc(c.status)}">${statusLabel[c.status]||'内容变化'}</span><span class="cpw-change-label">${esc((after||before||{}).label||'消息')}</span></div><div class="cpw-change-pair">${side(before,'before')}${side(after,'after')}</div></article>`;
-  };
-  const shownChanges=changes.slice(0,5).map(changeHtml).join('');
-  const moreChanges=changes.length>5?`<details class="cpw-more-changes"><summary>展开其余 ${changes.length-5} 条变化</summary><div class="cpw-changes">${changes.slice(5).map(changeHtml).join('')}</div></details>`:'';
-  const breakdown=[
-    [changeCounts.modified||0,'条内容更新'],
-    [changeCounts.removed||0,'条移除'],
-    [changeCounts.added||0,'条新增'],
-  ].filter(([count])=>count>0).map(([count,label])=>`${n(count)} ${label}`).join(' · ');
-  const selectedTitle=preview.title?esc(preview.title):'尚无启用步骤';
-  const detailHtml=preview.title?`<section class="cpw-card cpw-step-effect"><div class="cpw-row-between"><div class="cpw-card-title">当前步骤 · ${selectedTitle}</div><div class="cpw-muted">${esc(preview.summary||'')}</div></div>`+
-      (preview.failed?'<div class="cpw-no-change">样例执行失败，无法比较消息内容。</div>':
-        `<div class="cpw-effect-summary"><span class="cpw-muted">输入 <b>${n(selectedBefore)} tokens</b></span><span aria-hidden="true">→</span><span class="cpw-muted">输出 <b>${n(selectedAfter)} tokens</b></span><span class="cpw-delta-badge ${selectedDelta<0?'good':selectedDelta>0?'warm':''}">${selectedDelta===0?'±0':(selectedDelta>0?'+':'')+n(selectedDelta)}</span>`+
-        `<span class="cpw-effect-count">${n(changeCounts.unchanged||0)} 条未变化</span><span class="cpw-effect-count changed">${n(changes.length)} 条有变化</span>${breakdown?`<span class="cpw-muted">${breakdown}</span>`:''}</div>`+
-        (changes.length?`<div class="cpw-changes">${shownChanges}</div>${moreChanges}`:'<div class="cpw-no-change">此步骤没有改变消息内容，输入与输出保持一致。</div>'))+
-    `</section>`:`<section class="cpw-card cpw-step-effect"><div class="cpw-card-title">当前步骤</div><div class="cpw-no-change">此阶段没有启用处理步骤，消息会原样通过。</div></section>`;
-  return `<div class="cpw-stage-note">${cur.note?esc(cur.note):''}</div>`+
-    `<section class="cpw-card" style="margin-top:8px">`+
-      `<div class="cpw-row-between"><div class="cpw-card-title">样例预览 · 整条流水线</div><div class="cpw-muted">${esc(preview.preview_notice||'阶段总览')}</div></div>`+
-      `<div class="cpw-prev">`+
-        `<div class="cpw-prev-row"><div class="cpw-prev-head"><span>处理前</span><b>${n(beforeTokens)} tokens</b></div><div class="cpw-stack">${stackHtml(kindTotals(beforeItems),base)}</div></div>`+
-        `<div class="cpw-prev-row"><div class="cpw-prev-head"><span>处理后</span><b>${n(afterTokens)} tokens</b><span class="cpw-delta-badge ${delta<0?'good':delta>0?'warm':''}">${delta===0?'±0':(delta>0?'+':'')+n(delta)}</span></div><div class="cpw-stack saved">${stackHtml(kindTotals(afterItems),base)}</div></div>`+
-      `</div>`+
-      `<div class="cpw-legend"><span><i class="cpw-sw" style="background:${COLORS.system}"></i>系统提示</span><span><i class="cpw-sw" style="background:${COLORS.user}"></i>用户消息</span><span><i class="cpw-sw" style="background:${COLORS.assistant}"></i>助手回复</span><span><i class="cpw-sw" style="background:${COLORS['tool-call']}"></i>工具调用</span><span><i class="cpw-sw" style="background:${COLORS['tool-result']}"></i>工具结果</span></div>`+
-    `</section>`+
-    detailHtml+
-    `<div class="cpw-main" style="margin-top:10px">`+
-      `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">处理步骤 <span class="cpw-count">${active.length}</span></div><div class="cpw-muted">拖动 ⠿ 或用 ↑↓ 调整顺序 · 选择步骤查看该步输入和输出</div></div><div class="cpw-list" id="pipelineList">${rows}</div></section>`+
-      `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">候选模块</div><div class="cpw-muted">${addable.length} 个可加入</div></div>`+
-        (addable.length?`<div class="cpw-group-title">可加入当前阶段 <span>${addable.length}</span></div>${candRows(addable)}`:'<div class="cpw-empty" style="margin-top:8px">当前阶段没有可加入的模块。</div>')+
-        (blocked.length?`<div class="cpw-group-title blocked">暂不可用 <span>${blocked.length}</span></div>${candRows(blocked)}`:'')+
-      `</section>`+
-    `</div>`;
+  const candidates=addable.length?'<div class="cpw-group-title blocked">可加入的模块</div>'+candRows(addable):'';
+  const unavailable=blocked.length?'<details><summary>暂不可用 · '+blocked.length+'</summary>'+candRows(blocked)+'</details>':'';
+  const hint=stage==='ingest'?'用一份 JSON 报告和一段带颜色的测试日志模拟工具入库。':
+    '用包含工具报告、测试日志和一次中断调用的完整对话独立试跑。';
+  return '<div class="cpw-stage-note">内置样例 · '+hint+' 数值为估算 tokens。</div>'+
+    '<div class="cpw-work"><section class="cpw-card">'+
+    '<button class="cpw-compare" data-select="" aria-pressed="'+(!selectedTier)+'"><b>整个阶段</b>'+
+    '<span class="cpw-delta">'+(preview.failed?'试跑失败':n(preview.input_tokens)+' → '+n(preview.output_tokens))+'</span></button>'+
+    '<div class="cpw-note">点步骤看差异，拖动手柄或用 ↑↓ 排序。</div>'+
+    '<div class="cpw-list" id="pipelineList">'+rows+'</div>'+candidates+unavailable+
+    '</section>'+renderComparison(preview,active)+'</div>';
 }
 function renderBudget(){
   const groups=state.groups||[];
@@ -334,12 +368,13 @@ function renderBudget(){
   const resolverPicker=picker('resolver',state.resolver||'',resolvers.map(r=>({value:r.id,label:r.label+(r.missing?' · 缺少 '+r.missing:'')})),'预算策略');
   const ordered=lines.slice().sort((a,b)=>a.tokens-b.tokens);
   const orderText=ordered.length>1?('触发顺序：'+ordered.map(l=>esc(l.label)+' '+l.percent+'%').join(' → ')+'。'):'';
-  const note='标尺按可用容量计满格；拖动刻度线或输入百分比调整阈值。'+orderText;
+  const note='标尺按可用容量计算。拖动刻度线或输入数值调整阈值。'+orderText;
   return `<section class="cpw-card" style="margin-top:8px">`+
-      `<div class="cpw-row-between"><div class="cpw-card-title">压缩效果预览</div><div class="cpw-muted">样例占用 <b>${pct(sample/effective*100).toFixed(1)}%</b> · 可用容量 <b>100%</b></div></div>`+
+      `<div class="cpw-row-between"><div class="cpw-card-title">发送前样例 · 预算占用</div><div class="cpw-muted">样例占用 <b>${(sample/effective*100).toFixed(1)}%</b> · 可用容量 <b>${n(effective)} tokens</b></div></div>`+
       `<div class="cpw-axis" id="budgetAxis"><div class="cpw-axis-fill" style="width:${pct(sample/effective*100)}%"></div>${marks}${ticks}</div>`+
-      `<div class="cpw-axis-labels"><span>0</span><span>样例占用 ${pct(sample/effective*100).toFixed(1)}%</span><span>可用容量 100%</span></div>`+
+      `<div class="cpw-axis-labels"><span>0</span><span>样例占用 ${(sample/effective*100).toFixed(1)}%</span><span>可用容量 100%</span></div>`+
       legend+
+      (preview.failed?'<div role="alert" class="cpw-note warn">样例试跑失败 · '+esc(preview.summary)+'</div>':'')+
     `</section>`+
     `<div class="cpw-main" style="margin-top:10px">`+
       `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">阈值模块 <span class="cpw-count">${groups.length}</span></div><div class="cpw-muted">选中高亮 · 轴上拖拽刻度线改阈值</div></div><div class="cpw-list" id="budgetList">${groupRows}</div>`+
@@ -365,7 +400,7 @@ function render(s){
     return `<button class="cpw-ptab${active?' active':''}" ${attr}>${p.label}</button>`;
   }).join('');
   root.innerHTML=`<main class="cpw">`+
-    `<header class="cpw-head"><div><div class="cpw-title">上下文流水线</div><div class="cpw-sub">入库阶段只处理本批工具结果；发送前阶段处理完整对话；预算触发决定何时压缩</div></div>`+
+    `<header class="cpw-head"><div><div class="cpw-title">上下文流水线</div><div class="cpw-sub">调整顺序和开关后自动试跑，应用更改后影响后续请求。</div></div>`+
     `<div class="cpw-head-actions"><span class="cpw-state${dirty?' dirty':''}">${dirty?'草稿待应用':'已同步'}</span>`+
     `<button class="cpw-btn" data-action="reset" title="撤销本页尚未应用的流水线和阈值改动" ${dirty?'':'disabled'}>撤销更改</button>`+
     `<button class="cpw-btn primary" data-action="apply" ${dirty?'':'disabled'}>应用更改</button></div></header>`+
@@ -374,9 +409,23 @@ function render(s){
     (page==='budget'?renderBudget():renderSteps())+
   `</main>`;
   bind();
+  root.querySelectorAll('details').forEach(el=>el.addEventListener('toggle',reportHeight));
   reportHeight();
 }
 function bind(){
+  root.querySelectorAll('.cpw-expand').forEach(button=>{
+    const card=button.closest('.cpw-change');
+    if(!Array.from(card.querySelectorAll('pre')).some(pre=>pre.scrollHeight>pre.clientHeight)){
+      button.remove();
+      return;
+    }
+    button.addEventListener('click',()=>{
+      const expanded=card.classList.toggle('expanded');
+      button.setAttribute('aria-expanded',String(expanded));
+      button.textContent=expanded?'收起对照 ▴':'展开对照 ▾';
+      reportHeight();
+    });
+  });
   root.querySelectorAll('[data-page]').forEach(b=>b.addEventListener('click',()=>action('page:'+b.dataset.page)));
   root.querySelectorAll('[data-stage]').forEach(b=>b.addEventListener('click',()=>action('stage:'+b.dataset.stage)));
   root.querySelectorAll('[data-select]').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();action('select:'+b.dataset.select)}));
@@ -535,7 +584,7 @@ class ContextPipelinePage(SettingsWebPage):
         self.settings_card = settings_card
         self.registry = ContextPolicyRegistry.get_instance()
         self.page = "steps"
-        self.stage = "send"
+        self.stage = "ingest"
         self.draft = self.registry.layout
         self.selected_tier = ""
         self.selected_group = ""
@@ -813,7 +862,7 @@ class ContextPipelinePage(SettingsWebPage):
         window, effective, lines = self._thresholds(groups, values)
         plan = self.registry.describe(self.stage, self.draft)
         if self.selected_tier not in {tier.id for tier in plan.chain}:
-            self.selected_tier = plan.chain[0].id if plan.chain else ""
+            self.selected_tier = ""
         group_ids = [group["id"] for group in groups]
         if self.selected_group not in group_ids:
             self.selected_group = group_ids[0] if group_ids else ""
@@ -946,12 +995,19 @@ class ContextPipelinePage(SettingsWebPage):
             "tests": [{"name": f"test_case_{i}", "result": "passed", "details": ("assertion trace and expected state transition " * 12)} for i in range(75)],
             "logs": [("worker completed; cache refreshed; no pending error; session checkpoint validated") * 12 for _ in range(40)],
         }, ensure_ascii=False, indent=2)
+        log = "\n".join(f"test_{i:03}  \x1b[32mPASS\x1b[0m    " for i in range(70))
+        calls = [
+            {"id": "report", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"report.json"}'}},
+            {"id": "tests", "type": "function", "function": {"name": "run_tests", "arguments": "{}"}},
+            {"id": "check", "type": "function", "function": {"name": "lint", "arguments": "{}"}},
+        ]
         messages = [
             {"role": "user", "content": "检查工具链并修复回归问题，保持公开 API 与用户约束。"},
             {"role": "assistant", "content": "先定位实现入口和相关测试，再整理低风险改动。"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_sample", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"src/module.py"}'}}]},
-            {"role": "tool", "name": "read_file", "tool_call_id": "call_sample", "content": payload},
-            {"role": "assistant", "content": "工具读取了源码、测试结果和运行日志。接下来保留近期输入，归纳早期调查。"},
+            {"role": "assistant", "content": "", "tool_calls": calls},
+            {"role": "tool", "name": "read_file", "tool_call_id": "report", "content": payload},
+            {"role": "tool", "name": "run_tests", "tool_call_id": "tests", "content": log},
+            {"role": "assistant", "content": "测试已通过，静态检查中断。"},
             {"role": "user", "content": "保留兼容性要求，并说明哪些检查没有通过。"},
             {"role": "assistant", "content": "将按现有架构修复，并验证上下文压缩后的请求投影。"},
         ]
@@ -963,8 +1019,6 @@ class ContextPipelinePage(SettingsWebPage):
         system, messages = self._sample_context()
         config = self._llm_config() or {"模型名称": "gpt-4", "context_limit": 8192}
         config = dict(config)
-        if not any(config.get(k) for k in ("声明_上下文长度", "context_limit", "上下文长度")):
-            config["声明_上下文长度"] = 8192
         pipeline = ContextPipeline(self.registry)
         ingest = self.stage == "ingest"
         # 入库只处理本批工具结果，预览统计也保持相同范围。
@@ -984,7 +1038,7 @@ class ContextPipelinePage(SettingsWebPage):
         initial = previous = _message_cards("" if ingest else system, sample)
         before = after = initial
         metrics, checkpoints = [], []
-        summary, title = "当前阶段没有启用模块。", ""
+        affected: dict[str, list[str]] = {}
         for tier in plan.chain:
             label = getattr(tier, "label", tier.id)
             stat = stats.get(tier.id)
@@ -996,50 +1050,46 @@ class ContextPipelinePage(SettingsWebPage):
             if skipped:
                 note = "未声明可安全预览，已跳过"
             elif stat is None:
-                note = "样例未触发"
+                note = "本次试跑未触发处理条件，或步骤未返回修改。"
             else:
                 note = stat.note or "已执行"
             left, right = _total(previous), _total(current)
+            changes, _ = _message_changes(previous, current)
+            for change in changes:
+                identity = (change["after"] or change["before"])["identity"]
+                if identity:
+                    affected.setdefault(identity, []).append(tier.id)
             metrics.append({
+                "changed": len(changes),
                 "id": tier.id, "label": label, "before": left, "after": right, "delta": right - left,
                 "skipped": not applied, "preview_skipped": skipped, "not_triggered": stat is None, "note": note,
                 "failed": bool(stat and stat.skipped),
             })
             checkpoints.append({"id": tier.id, "label": label, "tokens": right, "applied": applied})
             if tier.id == self.selected_tier:
-                before, after, summary, title = previous, current, note, label
+                before, after = previous, current
             previous = current
+        if not self.selected_tier:
+            before, after = initial, previous
         selected_changes, change_counts = _message_changes(before, after)
-        if ingest:
-            replacements = iter(view.messages)
-            budget_messages = [
-                next(replacements, message) if message.get("role") == "tool" else message for message in messages
-            ]
-            budget_sample_tokens = _total(_message_cards(system, budget_messages))
-        else:
-            budget_sample_tokens = _total(previous)
+        if not self.selected_tier:
+            for change in selected_changes:
+                identity = (change["after"] or change["before"])["identity"]
+                change["steps"] = affected.get(identity, [])
         return {
-            "title": title,
-            "summary": summary,
             "metrics": metrics,
             "checkpoints": checkpoints,
-            "before_items": initial,
-            "after_items": previous,
             "input_tokens": _total(initial),
             "output_tokens": _total(previous),
-            "selected_before_items": before,
-            "selected_after_items": after,
             "selected_before_tokens": _total(before),
             "selected_after_tokens": _total(after),
             "selected_changes": selected_changes,
             "change_counts": change_counts,
             "failed": False,
-            "preview_notice": (
-                "入库预览只运行声明可安全预览的步骤，未安全预览的步骤会在所选步骤说明中标记。"
-                if ingest and any(metric["preview_skipped"] for metric in metrics)
-                else ""
+            "preview_notice": " ".join(
+                f"{m['label']} · {m['note']}" for m in metrics if m["failed"] or m["preview_skipped"]
             ),
-            "sample_tokens": budget_sample_tokens,
+            "sample_tokens": _total(previous),
         }
 
     def _preview(self, plan):
@@ -1051,18 +1101,6 @@ class ContextPipelinePage(SettingsWebPage):
                 "summary": f"{type(exc).__name__}: {exc}",
                 "failed": True,
                 "metrics": [],
-                "checkpoints": [],
-                "before_items": [],
-                "after_items": [],
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "selected_before_items": [],
-                "selected_after_items": [],
-                "selected_before_tokens": 0,
-                "selected_after_tokens": 0,
-                "selected_changes": [],
-                "change_counts": {"modified": 0, "removed": 0, "added": 0, "unchanged": 0},
-                "sample_tokens": 0,
             }
 
     def _dirty(self):
@@ -1117,7 +1155,7 @@ class ContextPipelinePage(SettingsWebPage):
             self._draft_values[key] = value
         else:
             return
-        self._message = "草稿已更新 · 点击「应用更改」后影响后续请求。"
+        self._message = "已更新草稿。阈值应用后参与试跑和后续请求。" if self._dirty() else ""
         self._update_js()
 
     def _with_module(self, key, plan):
@@ -1132,6 +1170,10 @@ class ContextPipelinePage(SettingsWebPage):
             next_page = action.split(":", 1)[1]
             if next_page in ("steps", "budget"):
                 self.page = next_page
+                if next_page == "budget":
+                    self._clear_preview_artifacts()
+                    self.stage = "send"
+                    self.selected_tier = ""
         elif action.startswith("stage:"):
             next_stage = action.split(":", 1)[1]
             if next_stage in ("ingest", "send"):
@@ -1141,6 +1183,7 @@ class ContextPipelinePage(SettingsWebPage):
                 self.page = "steps"
                 self.selected_tier = ""
         elif action.startswith("select:"):
+            self.page = "steps"
             self.selected_tier = action.split(":", 1)[1]
         elif action.startswith("selectgroup:"):
             self.selected_group = action.split(":", 1)[1]
@@ -1149,6 +1192,7 @@ class ContextPipelinePage(SettingsWebPage):
             plan = self.registry.describe(self.stage, self.draft)
             if any(t.id == key for t in plan.chain):
                 self.draft = replace(self.draft, excluded=tuple(sorted((*self.draft.excluded, key))))
+                self.selected_tier = ""
             else:
                 proposed = self._with_module(key, plan)
                 if any(t.id == key for t in self.registry.describe(self.stage, proposed).chain):
@@ -1163,6 +1207,7 @@ class ContextPipelinePage(SettingsWebPage):
             active = [tier.id for tier in self.registry.describe(self.stage, self.draft).chain]
             if len(requested) == len(active) and set(requested) == set(active):
                 self._reorder(requested)
+                self.selected_tier = ""
         elif action == "reset":
             self.draft = self.registry.layout
             self._draft_values = dict(self._saved_values)
@@ -1193,6 +1238,7 @@ class ContextPipelinePage(SettingsWebPage):
             return
         ids[index], ids[target] = ids[target], ids[index]
         self._reorder(ids)
+        self.selected_tier = key
 
     def _reorder(self, ids):
         rest = [value for value in self.draft.order if value not in ids]
@@ -1209,6 +1255,8 @@ class ContextPipelinePage(SettingsWebPage):
         store = PluginConfigStore()
         by_plugin: dict[str, dict[str, str]] = {}
         for key, value in self._draft_values.items():
+            if value == self._saved_values.get(key):
+                continue
             plugin, _, field_key = key.partition("::")
             if not plugin or not field_key:
                 continue
@@ -1259,7 +1307,9 @@ def _message_cards(system: str, messages: list[dict[str, Any]]) -> list[dict[str
     for index, message in enumerate(messages):
         role = str(message.get("role") or "assistant")
         calls = message.get("tool_calls") or []
-        if role == "user":
+        if role == "system":
+            kind, label = "system", "系统消息"
+        elif role == "user":
             kind, label = "user", "用户消息"
         elif role == "tool":
             kind, label = "tool-result", f"工具结果 · {message.get('name') or 'tool'}"
@@ -1271,8 +1321,8 @@ def _message_cards(system: str, messages: list[dict[str, Any]]) -> list[dict[str
         content = message.get("content")
         if isinstance(content, str):
             text = content
-        elif isinstance(content, list):
-            text = "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        elif content is not None:
+            text = json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
         else:
             text = ""
         if calls:
@@ -1283,13 +1333,7 @@ def _message_cards(system: str, messages: list[dict[str, Any]]) -> list[dict[str
                 arguments = function.get("arguments") or "{}"
                 call_labels.append(f"{name}({arguments})")
             text = "\n".join(part for part in (text, *call_labels) if part)
-        fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if not text:
-            text = "（空消息）"
-        # 列表传递有限摘录，token 数仍按完整消息计量。
-        if len(text) > 5000:
-            text = text[:5000] + "\n…（列表仅展示前 5,000 字符）"
-        identity = ""
+        identity = f"message:{message['id']}" if message.get("id") else ""
         if role == "tool" and message.get("tool_call_id"):
             identity = f"tool:{message['tool_call_id']}"
         elif calls:
@@ -1303,11 +1347,29 @@ def _message_cards(system: str, messages: list[dict[str, Any]]) -> list[dict[str
                 "kind": kind,
                 "label": label,
                 "tokens": per_message_tokens(message),
-                "fingerprint": fingerprint,
                 "text": text,
             }
         )
     return items
+
+
+def _excerpt(item, start, end):
+    if item is None:
+        return None
+    text = item["text"]
+    stop = len(text) - end
+    changed = text[start:stop]
+    if len(changed) > 640:
+        changed = f"{changed[:400]}\n… 省略 {len(changed) - 640:,} 字符 …\n{changed[-240:]}"
+    return {
+        "tokens": item["tokens"],
+        "label": item["label"],
+        "identity": item.get("identity", ""),
+        "length": len(text),
+        "prefix": ("…" if start > 70 else "") + text[max(0, start-70):start],
+        "text": changed,
+        "suffix": text[stop:stop+70] + ("…" if end > 70 else ""),
+    }
 
 
 def _message_changes(before: list[dict[str, Any]], after: list[dict[str, Any]]):
@@ -1317,20 +1379,28 @@ def _message_changes(before: list[dict[str, Any]], after: list[dict[str, Any]]):
         identity = str(item.get("identity") or "")
         if identity:
             return f"{item.get('kind', '')}:{identity}"
-        fingerprint = item.get("fingerprint", item.get("text", ""))
-        return f"{item.get('kind', '')}:{item.get('label', '')}:{fingerprint}"
+        return f"{item['kind']}:{item['label']}:{item['text']}"
 
     changes: list[dict[str, Any]] = []
     counts = {"modified": 0, "removed": 0, "added": 0, "unchanged": 0}
 
     def append_change(status: str, left: dict[str, Any] | None, right: dict[str, Any] | None):
         counts[status] += 1
-        changes.append({"status": status, "before": left, "after": right})
-
-    def same_content(left: dict[str, Any], right: dict[str, Any]) -> bool:
-        return all(left.get(field) == right.get(field) for field in ("kind", "label", "tokens")) and left.get(
-            "fingerprint", left.get("text")
-        ) == right.get("fingerprint", right.get("text"))
+        old = left["text"] if left else ""
+        new = right["text"] if right else ""
+        # 先比较全文，再围绕变化位置取摘录。避免长结果只显示相同的前几千字。
+        start = end = 0
+        limit = min(len(old), len(new))
+        if old != new:
+            while start < limit and old[start] == new[start]:
+                start += 1
+            while end < limit - start and old[-1 - end] == new[-1 - end]:
+                end += 1
+        changes.append({
+            "status": status,
+            "before": _excerpt(left, start, end),
+            "after": _excerpt(right, start, end),
+        })
 
     matcher = SequenceMatcher(a=[key(item) for item in before], b=[key(item) for item in after], autojunk=False)
     for tag, left_start, left_end, right_start, right_end in matcher.get_opcodes():
@@ -1338,7 +1408,7 @@ def _message_changes(before: list[dict[str, Any]], after: list[dict[str, Any]]):
         right_items = after[right_start:right_end]
         if tag == "equal":
             for left, right in zip(left_items, right_items, strict=True):
-                if same_content(left, right):
+                if all(left[k] == right[k] for k in ("label", "tokens", "text")):
                     counts["unchanged"] += 1
                 else:
                     append_change("modified", left, right)
@@ -1352,7 +1422,7 @@ def _message_changes(before: list[dict[str, Any]], after: list[dict[str, Any]]):
             paired = min(len(left_items), len(right_items))
             for index in range(paired):
                 left, right = left_items[index], right_items[index]
-                if left.get("kind") == right.get("kind"):
+                if left["kind"] == right["kind"] and left.get("identity") == right.get("identity"):
                     append_change("modified", left, right)
                 else:
                     append_change("removed", left, None)

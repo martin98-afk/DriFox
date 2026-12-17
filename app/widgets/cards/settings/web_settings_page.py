@@ -335,7 +335,6 @@ class SettingsWebPage(QWidget):
         self._content_width = 0
         self._width_sync_pending = False
         self._deferred_height = None
-        self._deferred_normal = False
         self._inner_scroll = False
         self._applying_height = False
         self._hooked_viewport = None
@@ -401,7 +400,6 @@ class SettingsWebPage(QWidget):
         self._committed_height = 0
         self._content_height = 0
         self._deferred_height = None
-        self._deferred_normal = False
         # 记住滚动位置：外层滚动条现取；内滚 scrollTop 由 JS scroll 事件持续上报
         area = self._outer_area()
         if area is not None:
@@ -665,42 +663,40 @@ class SettingsWebPage(QWidget):
         16384px 的物理纹理上限会直接把宿主 panic 成错误页。
         """
         content = max(0, int(height))
-        if content >= 80:
-            # 收到正常高度：排队中的小高度已过期（即使它恰好等于旧值被去重）
-            self._deferred_normal = True
-        if (
-            self._placeholder_height
-            and content < self._placeholder_height
-            and time.monotonic() < self._resume_until
-        ):
-            # resume 首帧（空文档）报小高度：保持占位，等完整内容高度。
-            # 不能只丢：JS 侧 lastHeight 去重，同一个高度不会再报，占位会永久留下。
-            self._deferred_height = content
-            delay = int(max(0.0, self._resume_until - time.monotonic()) * 1000) + 30
-            QTimer.singleShot(delay, self._flush_deferred_height)
+        if content <= 0:
             return
+        # 同高度的回报也会使之前排队的小高度失效。
+        self._deferred_height = None
         if content == self._content_height and self.width() == self._content_width:
             return
+        remaining = self._resume_until - time.monotonic()
+        if self._placeholder_height and content < self._placeholder_height and remaining > 0:
+            # 恢复时旧高度只是占位。真实内容变短后，JS 去重可能不会再上报。
+            self._defer_height(content, int(remaining * 1000) + 30)
+            return
         if content < 80 and self._content_height >= 80:
-            # 空文档/半渲染高度：先不落地，给完整内容一个覆盖它的机会。
-            # JS 侧去重会让同一个高度不再上报，直接应用就把页面永久压扁了。
-            self._deferred_height = content
-            self._deferred_normal = False
-            QTimer.singleShot(300, self._flush_deferred_height)
+            # 空文档/半渲染高度：先给完整内容一个覆盖它的机会。
+            self._defer_height(content, 300)
             return
-        # 更新的权威高度到达：作废还在排队的延迟小高度
-        self._deferred_height = None
-        self._content_height = content
-        self._content_width = self.width()
-        self._apply_height()
+        self._commit_measurement(content)
 
-    def _flush_deferred_height(self) -> None:
-        """resume 占位窗口结束后补应用被推迟的更小高度（只修占位，不压新内容）"""
-        content, self._deferred_height = self._deferred_height, None
-        if content is None or self._deferred_normal:
+    def _defer_height(self, content: int, delay: int) -> None:
+        pending = (content, self.width())
+        self._deferred_height = pending
+        QTimer.singleShot(delay, lambda: self._flush_deferred_height(pending))
+
+    def _flush_deferred_height(self, pending: tuple[int, int]) -> None:
+        if pending is not self._deferred_height:
             return
-        if self._content_height <= content:
+        self._deferred_height = None
+        content, width = pending
+        if width != self.width():
+            self._request_height()
             return
+        self._commit_measurement(content)
+
+    def _commit_measurement(self, content: int) -> None:
+        self._placeholder_height = 0
         self._content_height = content
         self._content_width = self.width()
         self._apply_height()
@@ -780,7 +776,8 @@ class SettingsWebPage(QWidget):
 
     def _finish_width_sync(self) -> None:
         self._width_sync_pending = False
-        if self._content_width and self._content_width != self.width():
+        # 首次回执可能仍是重排前的高度，但 Python 已用新宽度记账，稳定后再量一次。
+        if self._view is not None:
             self._run_js("window.__reportHeightNow && window.__reportHeightNow()")
 
     def _hook_viewport(self) -> None:

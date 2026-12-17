@@ -35,20 +35,16 @@ def panel(qtbot):
 class TestTeamModeTabItem:
     """B1/B2：团队模式成员行头像与退出恢复"""
 
-    def test_team_mode_shows_role_avatar_and_name(self, panel):
-        """B1: 团队模式显示角色单字母头像 + 角色名（普通文字，无胶囊背景）。"""
+    def test_team_mode_records_role_and_color(self, panel):
+        """团队成员在侧栏只保留角色数据。"""
         idx = panel.add_tab("会话A")
         panel.set_tab_team(idx, "run_1")
         panel.set_tab_team_mode(idx, True)
 
+        panel.update_tab_capsule(idx, "coder")
         item = panel._items[idx]
-        assert not item._icon_widget.isHidden(), "团队模式应显示角色单字母头像"
-        # 胶囊照常显示（已改为普通文字，与头像共存）
-        item.set_capsule("coder")
-        assert not item._capsule_label.isHidden(), "团队模式角色名应显示"
-        assert item._capsule_label.text() == "coder"
-        assert item._icon_widget._initials == "C", "头像 = 角色首字母大写"
-        assert "background: transparent" in item._capsule_label.styleSheet(), "角色名不应再有胶囊底色"
+        assert item._role_text == "coder" and item._capsule_color
+        assert not hasattr(item, "_icon_widget")
 
     def test_non_team_mode_restores_icon(self, panel):
         """B2: 退出团队 _icon_widget 恢复项目色块（回归不变）。"""
@@ -60,13 +56,14 @@ class TestTeamModeTabItem:
 
     def test_team_mode_exit_clears_capsule_and_restores_icon(self, panel):
         """B2 变体: 退出团队（refresh_capsule_for_window 路径）角色清除 + icon 恢复。"""
-        idx = panel.add_tab("会话A")
+        idx = panel.add_tab("会话A", project_initials="DF", project_color="#2E7D32")
         panel.set_tab_team(idx, "run_1")
         panel.set_tab_team_mode(idx, True)
         panel._items[idx].set_capsule("coder")
 
         # 模拟退出团队：清角色 + 恢复 icon
         panel._items[idx].clear_capsule()
+        panel.set_tab_team(idx, "")
         panel.set_tab_team_mode(idx, False)
         assert panel._items[idx]._capsule_label.isHidden(), "退出团队应清角色文字"
         assert not panel._items[idx]._icon_widget.isHidden(), "退出团队应恢复 icon"
@@ -77,8 +74,7 @@ class TestTeamModeTabItem:
         panel.set_tab_team(idx, "run_1")
         panel.set_tab_team_mode(idx, True)
         item = panel._items[idx]
-        item.enterEvent(None)
-        assert item._close_btn.isHidden(), "团队成员行 hover 不应显示关闭按钮"
+        assert not hasattr(item, "_close_btn") and not hasattr(item, "_hover_timer")
 
     def test_refresh_style_keeps_team_role_avatar(self, panel):
         """检查点 4: refresh_style 后团队行角色头像保持（不重建为项目 icon）。"""
@@ -88,8 +84,7 @@ class TestTeamModeTabItem:
         panel.update_tab_capsule(idx, "coder")
         panel.refresh_style()
         item = panel._items[idx]
-        assert not item._icon_widget.isHidden(), "refresh_style 后头像应保持可见"
-        assert item._icon_widget._initials == "C", "refresh_style 不得把角色头像换回项目缩写"
+        assert item._role_text == "coder" and item._project_initials == "DF"
 
 
 class TestTeamHeaderIcon:
