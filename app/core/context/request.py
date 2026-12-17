@@ -91,9 +91,12 @@ class RequestContext:
         tools_tokens = count_tools_tokens(tools, model) if tools else 0
         reported = None
         # 新 worker 的第一次请求也沿用服务端计量。系统提示、历史、模型或工具预算变化时重新估算。
-        if not self.message_count and (usage := self.cache.get("prompt_usage")):
+        usage = self.cache.get("prompt_usage")
+        if not self.message_count and isinstance(usage, dict):
             if (
-                usage.get("model") == model
+                isinstance(usage.get("tokens"), int)
+                and usage["tokens"] > 0
+                and usage.get("model") == model
                 and usage.get("tools_tokens") == tools_tokens
                 and checkpoint_matches(messages, usage)
             ):
@@ -160,10 +163,15 @@ class RequestContext:
             source = checkpoint if checkpoint.get("prefix_digest") else checkpoint.get("clips", {})
             cutoff = source.get("cutoff_index", 0)
             # 前置步骤可能补齐或删除工具结果，投影索引不能直接套回原文。
-            # 无一一对应关系时校验本次完整原文，允许后续追加，编辑仍会失效。
+            # 只排除可逐条核对的未压缩尾部，无法对应时保守校验本次完整原文。
             resized = len(view.history_before_compaction) != len(history)
             if resized:
+                tail = view.history_before_compaction[cutoff:]
                 cutoff = len(history)
+                for original, projected in zip(reversed(history), reversed(tail)):
+                    if original != projected:
+                        break
+                    cutoff -= 1
             if 0 < cutoff <= len(history) and (resized or view.history_before_compaction[:cutoff] != history[:cutoff]):
                 view.compaction_cache = {
                     **checkpoint,

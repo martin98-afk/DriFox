@@ -8186,6 +8186,8 @@ class OpenAIChatToolWindow(ToolWindow):
         """
         import time
 
+        if self.__dict__.get("_is_destroyed", False):
+            return
         ring = getattr(self, "context_usage_ring", None)
         if not ring or self.session_manager is None:
             return
@@ -24557,6 +24559,10 @@ class OpenAIChatToolWindow(ToolWindow):
         ring = getattr(self, "context_usage_ring", None)
         if not ring or limit <= 0:
             return
+        if not from_api:
+            # 本地估算统一使用会话快照，避免先绘制未校准的输入量再跳回校准后的值。
+            QTimer.singleShot(0, self._refresh_context_usage_indicator)
+            return
         percent = min(100, int((token_count / limit) * 100))
 
         # 获取压缩状态，以便圆环 tooltip 显示压缩信息
@@ -24587,10 +24593,7 @@ class OpenAIChatToolWindow(ToolWindow):
         card = getattr(self, "_current_assistant_card", None)
         if card and not _is_sip_deleted(card):
             card.set_meta_info(token_usage={"total": token_count})
-        # 流式期间也调度一次补全各类型占比 breakdown（_refresh_context_usage_indicator
-        # 已不再在 _is_streaming 时拦截，0.5s 节流保护）
-        from PyQt5.QtCore import QTimer
-
+        # 后台补全各类用量占比。
         QTimer.singleShot(0, self._refresh_context_usage_indicator)
 
     def _on_skill_requested(self, method: str, params: dict):

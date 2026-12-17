@@ -125,7 +125,14 @@ class ConversationExecutor:
         # 始终绑定启动时捕获的会话。后台标签页结束时不能改写当前选中的会话。
         install = getattr(session, "install_context_checkpoint", None)
         if callable(install):
-            callbacks = {**callbacks, "context_checkpoint": install}
+            owner = self._current_worker
+
+            def install_if_current(checkpoint):
+                # 取消时 disconnect 不能撤回已经排入 Qt 事件队列的信号。
+                if self._current_worker is owner:
+                    install(checkpoint)
+
+            callbacks = {**callbacks, "context_checkpoint": install_if_current}
         self._connect_callbacks(callbacks, direct_signals=direct_signals)
 
         # Worker 完成后重置流式状态（start 前连接，避免竞态）

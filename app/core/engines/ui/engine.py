@@ -1066,16 +1066,21 @@ class UIEngine(BaseEngine):
     ):
         """启动 Worker（委托 ConversationExecutor + UIConversationAdapter）"""
         token = self._callback_token = object()
+        origin = self.get_current_session()
 
-        def bind(callback):
+        def bind(name, callback):
             def deliver(*args):
-                if self._callback_token is token:
-                    callback(*args)
+                if self._callback_token is not token:
+                    return
+                # 切换会话后、下一轮发起前，旧请求的已排队用量也不能写入当前会话。
+                if name == "context_updated" and self.get_current_session() is not origin:
+                    return
+                callback(*args)
 
             return deliver
 
         # Qt 已投递的信号在 disconnect 后仍可能送达；每轮 UI 回调绑定发起它的请求。
-        callbacks = {name: bind(callback) for name, callback in self._adapter.get_callbacks().items()}
+        callbacks = {name: bind(name, callback) for name, callback in self._adapter.get_callbacks().items()}
         # ⚠️ stream_started 由 executor.execute() 统一发射（执行 callbacks 里的
         # adapter 回调 → 本类 _emit → 各消费者）。这里**不能再补发一次**：
         # 2026-05 重构后两处各发一次 → 双信号 → agent_trace 每轮多出 2 条

@@ -300,3 +300,21 @@ def test_ring_rejects_obsolete_snapshot(change, monkeypatch):
     current = window.session_manager.get_current_session()
     window._on_ctx_usage_ready(window._ctx_usage_gen, current.session_id, {"used_tokens": 500}, "")
     assert window.context_usage_ring.set_usage.call_args.args[1] == 500
+
+
+def test_local_usage_waits_for_calibrated_snapshot(monkeypatch):
+    from app.core.conversation.chat_session import ChatSession
+    from app.main_widget import OpenAIChatToolWindow, QTimer
+
+    session = ChatSession()
+    window = MagicMock(
+        _is_destroyed=False,
+        session_manager=SimpleNamespace(get_current_session=lambda: session),
+        context_usage_ring=MagicMock(),
+        _refresh_context_usage_indicator=MagicMock(),
+    )
+    monkeypatch.setattr(QTimer, "singleShot", lambda _, callback: callback())
+    OpenAIChatToolWindow._on_context_updated(window, 3200, 5000, False)
+    window.context_usage_ring.set_usage.assert_not_called()
+    window._refresh_context_usage_indicator.assert_called_once()
+    assert session.last_api_prompt_from_usage is False
