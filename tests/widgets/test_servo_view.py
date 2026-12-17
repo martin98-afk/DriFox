@@ -13,7 +13,7 @@ from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, Qt
 from PyQt5.QtGui import QColor, QImage, QMouseEvent, QNativeGestureEvent, QTouchDevice, QTouchEvent, QWheelEvent
 import pytest
 
-from app.widgets.servo_view import ServoView, servo_host_path
+from app.widgets.servo_view import ServoView, _frame_buffer_capacity, servo_host_path
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa 单独派发触控板滚动与捏合")
@@ -74,6 +74,12 @@ def test_local_and_remote_navigation_are_separate(qapp, tmp_path):
     local = ServoView()
     with pytest.raises(ValueError):
         local.setUrl(QUrl("https://example.org/"))
+
+
+def test_frame_buffer_capacity_matches_pixel_bytes():
+    assert _frame_buffer_capacity(1280 * 720 * 4, 128 * 1024 * 1024) == 1280 * 720 * 4
+    assert _frame_buffer_capacity(0, 128 * 1024 * 1024) == 0
+    assert _frame_buffer_capacity(256 * 1024 * 1024, 128 * 1024 * 1024) == 128 * 1024 * 1024
 
 
 def test_full_frames_reuse_rgba_storage_without_channel_conversion(qtbot):

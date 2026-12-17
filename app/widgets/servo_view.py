@@ -85,6 +85,11 @@ def servo_host_path() -> Path | None:
     return next((path.resolve() for path in paths if path.is_file()), None)
 
 
+def _frame_buffer_capacity(size: int, maximum: int) -> int:
+    """按所需像素字节分配共享映射，避免每页额外向上占满一个 MiB。"""
+    return min(max(0, size), maximum)
+
+
 def _profile_root() -> Path:
     if sys.platform != "win32":
         return get_app_data_dir().resolve() / "servo"
@@ -1114,7 +1119,7 @@ class ServoView(QWidget):
             return
         if self._frames_paused:
             size = 0
-        capacity = min(self._max_bytes, ((size + 1048575) // 1048576) * 1048576)
+        capacity = _frame_buffer_capacity(size, self._max_bytes)
         if capacity == self._frame_capacity or self._frame_capacity >= capacity > self._frame_capacity // 2:
             return
         name = ""

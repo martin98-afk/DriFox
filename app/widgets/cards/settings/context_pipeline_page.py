@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from PyQt5.QtCore import QTimer
 from loguru import logger
 
 from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
@@ -212,6 +213,11 @@ window.__reportHeightNow=()=>{lastHeight=0;reportHeight()};
 new ResizeObserver(reportHeight).observe(root);
 function deltaText(value){
   return value===0?'±0':(value>0?'+':'')+n(value);
+}
+function markDraftDirty(){
+  const badge=root.querySelector('.cpw-state');
+  if(badge){badge.classList.add('dirty');badge.textContent='草稿待应用';}
+  root.querySelectorAll('[data-action="reset"],[data-action="apply"]').forEach(button=>button.disabled=false);
 }
 function changeSide(item,which,title){
   const visible=text=>esc(text).replace(/\x1b/g,'␛').replace(/\t/g,'⇥').replace(/ +(?=\n)/g,s=>'·'.repeat(s.length));
@@ -505,15 +511,44 @@ document.addEventListener('mouseup',()=>{
   if(drag){
     const ids=drag.rows.map(r=>r.dataset.id);
     const from=drag.from, to=drag.newIndex;
-    drag.rows.forEach(r=>{r.style.transform='';r.classList.remove('dragging')});
     const listEl=drag.row.closest('.cpw-list');
+    const oldRects=new Map(drag.rows.map(row=>[row,row.getBoundingClientRect()]));
     if(listEl) listEl.classList.remove('dragging-list');
     if(to!==from && to>=0 && to<ids.length){
       const moved=ids.splice(from,1)[0];
       ids.splice(to,0,moved);
+      const rowsById=new Map(drag.rows.map(row=>[row.dataset.id,row]));
+      const connectorsById=new Map(drag.rows.map(row=>[row.dataset.id,
+        row.nextElementSibling&&row.nextElementSibling.classList.contains('cpw-connector')?row.nextElementSibling:null]));
+      ids.forEach((id,index)=>{
+        const row=rowsById.get(id);
+        listEl.appendChild(row);
+        const connector=connectorsById.get(id);
+        if(connector&&index<ids.length-1) listEl.appendChild(connector);
+      });
+      drag.rows.forEach(row=>{
+        row.classList.remove('dragging');
+        row.style.transition='none';
+        row.style.transform='';
+      });
+      const offsets=drag.rows.map(row=>{
+        const before=oldRects.get(row), after=row.getBoundingClientRect();
+        return {row,x:before.left-after.left,y:before.top-after.top};
+      });
+      offsets.forEach(({row,x,y})=>{row.style.transform=`translate(${x}px,${y}px)`});
+      void listEl.offsetHeight;
+      requestAnimationFrame(()=>offsets.forEach(({row})=>{
+        row.style.transition='';
+        row.style.transform='';
+      }));
+      markDraftDirty();
       action('reorder:'+ids.join('|'));
     }else{
-      render(state);
+      drag.rows.forEach(row=>{
+        row.classList.remove('dragging');
+        row.style.transition='';
+        row.style.transform='';
+      });
     }
     drag=null;
   }
@@ -612,6 +647,9 @@ class ContextPipelinePage(SettingsWebPage):
             actions={"*": self._action},
             parent=parent,
         )
+        self._reorder_refresh_timer = QTimer(self)
+        self._reorder_refresh_timer.setSingleShot(True)
+        self._reorder_refresh_timer.timeout.connect(self._update_js)
         # 显示网页首帧前保留空间，避免 Servo 初始化期间页面区域塌成零高。
         self.setMinimumHeight(320)
 
@@ -1157,6 +1195,9 @@ class ContextPipelinePage(SettingsWebPage):
         return self.draft != self.registry.layout or self._draft_values != self._saved_values
 
     def _update_js(self):
+        timer = self.__dict__.get("_reorder_refresh_timer")
+        if timer is not None and timer.isActive():
+            timer.stop()
         if self._view is not None:
             self.call_js("contextUpdate", self._state())
 
@@ -1256,8 +1297,12 @@ class ContextPipelinePage(SettingsWebPage):
             requested = [item for item in action.split(":", 1)[1].split("|") if item]
             active = [tier.id for tier in self.registry.describe(self.stage, self.draft).chain]
             if len(requested) == len(active) and set(requested) == set(active):
+                previous = self.draft
                 self._reorder(requested)
-                self.selected_tier = ""
+                if self.draft != previous:
+                    # 鼠标松开时先让浏览器完成位置动画，再重算样例并同步全部状态。
+                    self._reorder_refresh_timer.start(220)
+                    return
         elif action == "reset":
             self.draft = self.registry.layout
             self._draft_values = dict(self._saved_values)

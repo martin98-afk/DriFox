@@ -306,6 +306,95 @@ def test_context_stage_and_step_use_actual_pipeline_outputs(tmp_path):
     assert page._project_sample(registry.describe("send"))["change_counts"]["unchanged"] == 3
 
 
+def test_custom_send_tier_is_previewed_from_its_registered_output():
+    from app.plugins.contracts.context_policy import TierOutcome
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+
+    class CustomRewriteTier:
+        id = "community_rewriter"
+        label = "社区内容整理"
+        description = "删除自定义标记并添加处理说明"
+        order = 40
+        stages = {"send"}
+        preview_safe = True
+
+        def should_apply(self, view):
+            return any("[private]" in message.get("content", "") for message in view.messages)
+
+        def apply(self, view):
+            output = [
+                {**message, "content": message["content"].replace("[private]", "").strip()}
+                for message in view.messages
+            ]
+            return TierOutcome(output, note="移除了社区标记")
+
+    registry = ContextPolicyRegistry()
+    registry.register(CustomRewriteTier(), source="plugin:community-context")
+    page = ContextPipelinePage.__new__(ContextPipelinePage)
+    page.__dict__.update(
+        stage="send",
+        selected_tier="community_rewriter",
+        registry=registry,
+        draft=registry.layout,
+        _llm_config=lambda: {"context_limit": 8192},
+        _sample_context=lambda: (
+            "样例系统消息",
+            [{"role": "user", "content": "用户原文 [private]"}],
+        ),
+    )
+
+    preview = page._project_sample(registry.describe("send"))
+
+    before = preview["selected_changes"][0]["before"]
+    after = preview["selected_changes"][0]["after"]
+    assert before["prefix"] + before["text"] + before["suffix"] == "用户原文 [private]"
+    assert after["prefix"] + after["text"] + after["suffix"] == "用户原文"
+    assert preview["metrics"][0]["note"] == "移除了社区标记"
+
+
+def test_context_reorder_defers_preview_refresh_until_animation_finishes():
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+    from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+
+    class Tier:
+        stages = {"send"}
+        preview_safe = True
+
+        def __init__(self, name, order):
+            self.id = self.label = name
+            self.order = order
+
+        def should_apply(self, view):
+            return False
+
+        def apply(self, view):
+            raise AssertionError("此测试不应运行样例")
+
+    registry = ContextPolicyRegistry()
+    registry.register(Tier("first", 1))
+    registry.register(Tier("second", 2))
+    page = ContextPipelinePage.__new__(ContextPipelinePage)
+    timer = MagicMock()
+    updates = []
+    page.__dict__.update(
+        registry=registry,
+        draft=registry.layout,
+        stage="send",
+        selected_tier="first",
+        _message="",
+        _reorder_refresh_timer=timer,
+        _update_js=lambda: updates.append(True),
+    )
+
+    page._action("reorder:second|first")
+
+    assert [tier.id for tier in registry.describe("send", page.draft).chain] == ["second", "first"]
+    assert timer.start.call_args.args == (220,)
+    assert page.selected_tier == "first"
+    assert updates == []
+
+
 def test_schema_groups_plugins_and_component_meta(fake_pm, monkeypatch):
     plugins = [
         _Plugin("sys-tools", True, "系统工具插件", {"tools": True}),
