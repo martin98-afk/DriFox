@@ -1,4 +1,4 @@
-"""仅密码模式参与密钥交换；云文件与合并基准只持有认证密文。"""
+"""密码模式的 API Key 加密包；其他模式将 key 随完整配置同步。"""
 
 import json
 
@@ -39,15 +39,22 @@ def _open(blob, password):
 
 class ProviderVault:
     def __init__(self, cfg):
+        self.mode = str(cfg.secret_mode.value or "")
         self.password = ""
         self.local = {}
         self.restored = {}
+        self.keys = {}
         self.blob = None
-        if cfg.secret_mode.value != MODE_PASSWORD:
+        self.plain_count = 0
+        if self.mode != MODE_PASSWORD:
+            providers = getattr(getattr(cfg, "llm_saved_providers", None), "value", {})
+            self.plain_count = sum(
+                1
+                for _, _, info in _records(providers)
+                if str(info.get("API_KEY") or "") and not is_ciphertext(str(info.get("API_KEY") or ""))
+            )
             return
-        if cfg.secrets_locked:
-            raise SyncError("请先解锁 API Key，再进行同步。")
-        if not cfg._secret_password:
+        if cfg.secrets_locked or not cfg._secret_password:
             # 新设备可能尚未解锁云端密钥包。仍允许先同步偏好并取得密文，
             # ConfigSyncService 随后会要求输入密码，再次同步时恢复全部 API Key。
             return
@@ -76,6 +83,7 @@ class ProviderVault:
             combined[uid] = value
         if combined != cloud:
             self.blob = encrypt_secret(json.dumps({VAULT: combined}, sort_keys=True), self.password)
+        self.keys = dict(combined)
         self.restored = {k: v for k, v in combined.items() if self.local.get(k) != v}
 
     def apply(self, cfg, records):
@@ -93,6 +101,8 @@ class ProviderVault:
         return result
 
     def status(self):
+        if self.mode != MODE_PASSWORD:
+            return f" · {self.plain_count} 个 API Key 随配置同步"
         if not self.password:
             if self.blob is not None:
                 return " · 已下载加密 API Key，请输入云端密码恢复"

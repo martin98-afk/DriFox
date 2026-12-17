@@ -54,8 +54,10 @@ def test_nested_completion_loads_only_requested_body(tmp_path):
     panel.className = 'dfx-group-body';
     document.getElementById('content-placeholder').appendChild(panel);
     panel.innerHTML = SHELLS;
+    panel.appendChild(panel.children[7].cloneNode(true));
     _requestLazyToolBodiesIn(panel);
-    const block = panel.children[7], btn = block.querySelector('button');
+    const matches = panel.querySelectorAll('.tool-block[data-tool-call-id="nested-7"]');
+    const duplicate = matches[0], block = matches[1], btn = block.querySelector('button');
     btn.click(); btn.click();
     _fillToolBody('nested-7', PAYLOAD);
     const detail = block.querySelector('.cm-collapsible__body');
@@ -65,7 +67,8 @@ def test_nested_completion_loads_only_requested_body(tmp_path):
     output.id = 'observed';
     output.textContent = JSON.stringify([calls, closed, detail.offsetHeight > 0,
         !!detail.querySelector('.tool-diff-inline'), panel.querySelectorAll('[data-lazy-body]').length,
-        panel.querySelectorAll('.tool-state-pill, .tool-content-pill').length]);
+        panel.querySelectorAll('.tool-state-pill, .tool-content-pill').length,
+        !!duplicate.querySelector('.tool-diff-inline'), !!block.querySelector('.tool-diff-inline')]);
     document.body.appendChild(output);
     </script>
     """.replace("SHELLS", json.dumps("".join(shells))).replace("PAYLOAD", json.dumps(payload))
@@ -79,7 +82,7 @@ def test_nested_completion_loads_only_requested_body(tmp_path):
     )
     observed = BeautifulSoup(run.stdout, "html.parser").select_one("#observed")
     assert observed and json.loads(observed.get_text()) == [
-        ["pywebview_action:tool_body:nested-7"], True, True, True, 11, 0,
+        ["pywebview_action:tool_body:nested-7"], True, True, True, 12, 0, False, True,
     ]
 
 
@@ -240,13 +243,19 @@ class TestWiringGuards:
         from tests.widgets.test_tool_block_open_path import TestSkeletonWiring
 
         src = TestSkeletonWiring._skeleton_html()
+        request_start = src.find("window._requestToolBodyFor = function")
+        request_end = src.find("window._requestLazyToolBodiesIn", request_start)
+        request = src[request_start:request_end]
         start = src.find("window._fillToolBody = function")
         end = src.find("// 折叠动画期间暂停高度报告", start)
         body = src[start:end]
-        assert "nodes[i].dataset.lazyLoading === '1'" in body
-        assert body.find("nodes[i].dataset.lazyLoading === '1'") < body.find(
-            "if (!block) for (var i = 0; i < nodes.length; i++)"
-        )
+        assert "_toolBodyRequestNodes.set(cid, block)" in request
+        assert "var requested = _toolBodyRequestNodes.get(callId)" in body
+        requested = body.find("if (requested && requested.isConnected")
+        selected = body.find("block = requested", requested)
+        tagged = body.find("nodes[i].dataset.lazyLoading === '1'", selected)
+        fallback = body.find("if (!block) for (var i = 0; i < nodes.length; i++)", tagged)
+        assert 0 <= requested < selected < tagged < fallback
 
 
 class TestContentToMarkdownSlim:

@@ -664,7 +664,7 @@ class ConfigSyncService(QObject):
             try:
                 cfg = Settings.get_instance()
                 now = preferences(cfg.toDict())
-                from app.utils.secret_store import MODE_PASSWORD, is_ciphertext
+                from app.utils.secret_store import MODE_KEYRING, MODE_NONE, MODE_PASSWORD, is_ciphertext
 
                 cloud_secret_mode = str(result.get("General", {}).get("SecretMode") or "")
                 current_secret_mode = str(cfg.secret_mode.value or "")
@@ -675,11 +675,17 @@ class ConfigSyncService(QObject):
                     and not is_ciphertext(str(info.get("API_KEY") or ""))
                     for info in current_providers.values()
                 )
-                defer_password_mode = (
-                    cloud_secret_mode == MODE_PASSWORD
-                    and current_secret_mode != MODE_PASSWORD
-                    and not cfg._secret_password
-                    and has_local_plain_keys
+                defer_secret_mode = (
+                    cloud_secret_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE)
+                    and current_secret_mode != cloud_secret_mode
+                    and (
+                        cfg.secrets_locked
+                        or (
+                            cloud_secret_mode == MODE_PASSWORD
+                            and not cfg._secret_password
+                            and has_local_plain_keys
+                        )
+                    )
                 )
                 changes = []
                 providers_applied = False
@@ -691,14 +697,16 @@ class ConfigSyncService(QObject):
                         value = result[item.group][item.name]
                         if item is cfg.llm_saved_providers:
                             providers_applied = True
+                            if cfg.secrets_locked:
+                                continue
                             if now.get(item.group, {}).get(item.name) != old:
                                 raise SyncError("同步期间供应商配置已更改，请重新同步。")
                             records = vault.apply(cfg, restore_providers(item.value, value))
                             if records != item.value:
                                 changes.append((item, records))
-                        elif item is cfg.secret_mode and defer_password_mode:
-                            # 先保留本机原模式和本机 key，弹出解锁框后再迁移到
-                            # 云端密码模式。无密码直接保存会清空 keyring 回填的明文。
+                        elif item is cfg.secret_mode and defer_secret_mode:
+                            # 本机密钥锁定或正从本机模式迁移到云端密码模式时，
+                            # 先保留原模式，等用户验证密码后再安全迁移。
                             continue
                         elif value != old and now.get(item.group, {}).get(item.name) == old:
                             changes.append((item, item.serializer.deserialize(value)))
@@ -715,17 +723,27 @@ class ConfigSyncService(QObject):
                 for item, value in changes:
                     cfg.set(item, value, save=False)
                 cfg._provider_vault_ciphertext = str(vault.blob or "")
-                if cloud_secret_mode == MODE_PASSWORD and not cfg._secret_password:
-                    cfg._pending_cloud_secret_mode = MODE_PASSWORD if defer_password_mode else ""
+                if defer_secret_mode:
+                    cfg._pending_cloud_secret_mode = cloud_secret_mode
+                    cfg._secrets_locked = True
+                elif cloud_secret_mode == MODE_PASSWORD and not cfg._secret_password:
+                    cfg._pending_cloud_secret_mode = ""
                     cfg._secrets_locked = True
                 else:
                     cfg._pending_cloud_secret_mode = ""
-                    cfg._secrets_locked = False
+                    if not cfg._cipher_backup:
+                        cfg._secrets_locked = False
                 if changes:
                     cfg.save()
                     self.settingsRestored.emit()
                 self._sync_base_dir.mkdir(parents=True, exist_ok=True)
-                _replace_bytes(self._sync_base_dir / "base.json", encode(result, vault.blob))
+                base_result = result
+                if defer_secret_mode:
+                    base_result = dict(result)
+                    base_general = dict(result.get("General") or {})
+                    base_general["SecretMode"] = current_secret_mode
+                    base_result["General"] = base_general
+                _replace_bytes(self._sync_base_dir / "base.json", encode(base_result, vault.blob))
             except SyncError as exc:
                 error = str(exc)
             except Exception:

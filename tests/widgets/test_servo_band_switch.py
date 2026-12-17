@@ -92,6 +92,29 @@ def test_empty_document_window_does_not_shrink_card(qapp):
     assert view._document_height == 2400
 
 
+def test_resize_defers_visible_band_sync(qapp):
+    from PyQt5.QtCore import QCoreApplication, QSize
+    from PyQt5.QtGui import QResizeEvent
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.servo_view import ServoView
+
+    class BareServoView(ServoView):
+        def __init__(self):
+            QWidget.__init__(self)
+
+    view = BareServoView()
+    view._resize_page = lambda: None
+    view._is_js_ready = True
+    calls = []
+    view._sync_visible_band = lambda: calls.append(True)
+    ServoView.resizeEvent(view, QResizeEvent(QSize(20, 20), QSize(10, 10)))
+    assert calls == []
+    QCoreApplication.processEvents()
+    assert calls == [True]
+    view.deleteLater()
+    QCoreApplication.processEvents()
+
+
 def test_band_guard_timeout_drops_pending_without_touching_height(qapp):
     """标记帧迟迟不到：作废等确认状态，不重排、不改高度，等下一拍重切。"""
     view = _viewer_stub()

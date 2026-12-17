@@ -369,49 +369,19 @@ def drop_local_keys(data):
     return data
 
 
-def _portable_url(url):
-    # 不跟随本地地址、代理或附带凭据的 URL。拒绝 IP 字面量及局域网常用后缀。
-    import ipaddress
-
-    if not isinstance(url, str) or not url.isascii() or "\\" in url:
-        return False
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname or ""
-        if (parts.scheme != "https" or parts.username is not None or parts.query or parts.fragment
-                or not re.fullmatch(r"[a-z0-9.-]+[.][a-z]{2,}", host)
-                or host.endswith((".local", ".localhost", ".lan", ".home", ".internal", ".localdomain", ".arpa"))
-                or not re.fullmatch(r"[/a-zA-Z0-9._~-]*", parts.path)):
-            return False
-        if parts.port == 0:
-            return False
-    except ValueError:
-        return False
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return True
-    return False
-
-
-def portable_providers(records):
-    """从 SavedProviders 提取可迁移字段，保留配置项自身的 config_id。"""
+def sync_providers(records, *, include_api_keys=True):
+    """复制 SavedProviders 配置，保留完整字段和稳定 config_id。"""
     result = {}
     if not isinstance(records, dict):
         return result
     for config_id, info in records.items():
-        if not isinstance(info, dict) or not _portable_url(info.get("API_URL")):
+        if not isinstance(info, dict):
             continue
-        row = {k: info[k] for k in ("API_URL", "provider_name", "name", "模型名称", "capability_type")
-               if isinstance(info.get(k), str)}
-        if not row.get("provider_name"):
-            continue
-        for key in ("模型列表", "模型关闭列表"):
-            if isinstance(info.get(key), list):
-                row[key] = [v for v in info[key] if isinstance(v, str)]
-        for key in ("自动刷新模型", "健康检查"):
-            if type(info.get(key)) is bool:
-                row[key] = info[key]
+        row = {
+            key: value
+            for key, value in info.items()
+            if key != "API_KEY" or include_api_keys
+        }
         uid = str(info.get("config_id") or config_id).strip()
         if not uid:
             raise SyncError("供应商缺少 config_id，无法安全同步。")
@@ -427,10 +397,10 @@ def restore_providers(existing, incoming):
     result = dict(existing)
     index = {}
     for config_id, info in existing.items():
-        for uid in portable_providers({config_id: info}):
+        for uid in sync_providers({config_id: info}):
             index.setdefault(uid, []).append(config_id)
     for uid, row in incoming.items():
-        if portable_providers({uid: row}) != {uid: row}:
+        if sync_providers({uid: row}) != {uid: row}:
             raise SyncError("云端供应商字段无效。")
         ids = index.get(uid, [])
         if len(ids) > 1:
@@ -443,9 +413,13 @@ def restore_providers(existing, incoming):
 
 
 def preferences(data):
-    """返回 app.config 的业务副本，保留原分组和字段，不传本地敏感项。"""
+    """返回 app.config 的同步副本，保留本机字段隔离规则。"""
     if not isinstance(data, dict):
         raise SyncError("偏好配置无效。")
+    from app.utils.secret_store import MODE_PASSWORD
+
+    mode = str((data.get("General") or {}).get("SecretMode") or "")
+    include_api_keys = mode != MODE_PASSWORD
     result = {}
     for group, section in data.items():
         if group in LOCAL_GROUPS or not isinstance(section, dict):
@@ -460,10 +434,77 @@ def preferences(data):
             clean.pop("SavedProviders", None)
         if clean:
             result[group] = clean
-    providers = portable_providers(data.get("LLM", {}).get("SavedProviders"))
+    providers = sync_providers(
+        data.get("LLM", {}).get("SavedProviders"),
+        include_api_keys=include_api_keys,
+    )
     if providers:
         result.setdefault("LLM", {})["SavedProviders"] = providers
     return result
+
+
+def _merge_model_overrides(base, local, remote):
+    """逐模型、逐字段合并 ModelOverrides，避免整份模型配置相互覆盖。"""
+    from app.core.sync.lww import MISSING
+
+    base_items = base if isinstance(base, dict) else {}
+    local_items = local if isinstance(local, dict) else {}
+    remote_items = remote if isinstance(remote, dict) else {}
+    merged = {}
+    conflicts = []
+
+    def merge_value(path, old_value, local_value, remote_value):
+        if local_value == remote_value:
+            return local_value
+        if old_value is MISSING:
+            if local_value is MISSING:
+                return remote_value
+            if remote_value is MISSING:
+                return local_value
+        elif local_value == old_value:
+            return remote_value
+        elif remote_value == old_value:
+            return local_value
+        conflicts.append((path, None if local_value is MISSING else local_value))
+        return remote_value
+
+    model_keys = list(base_items)
+    model_keys.extend(key for key in local_items if key not in base_items)
+    model_keys.extend(key for key in remote_items if key not in base_items and key not in local_items)
+
+    for model_key in model_keys:
+        old_entry = base_items.get(model_key, MISSING)
+        local_entry = local_items.get(model_key, MISSING)
+        remote_entry = remote_items.get(model_key, MISSING)
+        entries = (old_entry, local_entry, remote_entry)
+        if not any(isinstance(entry, dict) for entry in entries if entry is not MISSING):
+            chosen = merge_value(
+                f"LLM.ModelOverrides.{model_key}", old_entry, local_entry, remote_entry
+            )
+            if chosen is not MISSING:
+                merged[model_key] = chosen
+            continue
+
+        old_fields = old_entry if isinstance(old_entry, dict) else {}
+        local_fields = local_entry if isinstance(local_entry, dict) else {}
+        remote_fields = remote_entry if isinstance(remote_entry, dict) else {}
+        fields = list(old_fields)
+        fields.extend(key for key in local_fields if key not in old_fields)
+        fields.extend(key for key in remote_fields if key not in old_fields and key not in local_fields)
+        merged_fields = {}
+        for field_name in fields:
+            old_value = old_fields.get(field_name, MISSING)
+            local_value = local_fields.get(field_name, MISSING)
+            remote_value = remote_fields.get(field_name, MISSING)
+            chosen = merge_value(
+                f"LLM.ModelOverrides.{model_key}.{field_name}", old_value, local_value, remote_value
+            )
+            if chosen is not MISSING:
+                merged_fields[field_name] = chosen
+        if merged_fields:
+            merged[model_key] = merged_fields
+
+    return merged, conflicts
 
 
 def encode(data, blob=None):
@@ -499,6 +540,7 @@ def _archive_conflicts(path, conflicts):
 def transfer(repo, local, path, vault=None):
     from app.core.sync.lww import COLLECTION_KEYS, MISSING, merge_collection_values
     from app.core.sync.provider_vault import VAULT
+    from app.utils.secret_store import MODE_PASSWORD
 
     snapshot = json.loads(path.read_bytes()) if path.is_file() else None
     base = preferences(snapshot) if snapshot is not None else None
@@ -514,6 +556,15 @@ def transfer(repo, local, path, vault=None):
     for group, values in preferences(remote).items():
         for key, value in values.items():
             item_path = f"{group}.{key}"
+            if item_path == "LLM.ModelOverrides":
+                current_overrides = merged.get(group, {}).get(key, {})
+                if not isinstance(current_overrides, dict) or not isinstance(value, dict):
+                    raise SyncError("LLM.ModelOverrides 类型不匹配，未覆盖配置。")
+                previous = (base or {}).get(group, {}).get(key, {})
+                merged_value, override_conflicts = _merge_model_overrides(previous, current_overrides, value)
+                merged.setdefault(group, {})[key] = merged_value
+                conflicts.extend(override_conflicts)
+                continue
             if item_path == "LLM.SavedProviders":
                 target = merged.setdefault("LLM", {}).setdefault(key, {})
                 for uid, record in value.items():
@@ -522,6 +573,16 @@ def transfer(repo, local, path, vault=None):
                     for field_name, field_value in record.items():
                         old_field = previous.get(field_name, missing)
                         current_field = dest.get(field_name, missing)
+                        if (
+                            field_name == "API_KEY"
+                            and current_field is not missing
+                            and current_field
+                            and not field_value
+                            and (base is None or old_field is missing or not old_field)
+                        ):
+                            # 首次绑定或旧基准没有记 API_KEY 时，云端遗留的空字段
+                            # 不能清掉本机现有密钥。下一次同步会把本机 key 上传。
+                            continue
                         if base is None or current_field is missing or current_field == old_field:
                             dest[field_name] = field_value
                         elif current_field != field_value and field_value != old_field:
@@ -561,6 +622,13 @@ def transfer(repo, local, path, vault=None):
         raise SyncError("云端包含未知字段，未覆盖配置。")
     if vault is not None:
         vault.merge(blob, (snapshot or {}).get(VAULT))
+        mode = str((merged.get("General") or {}).get("SecretMode") or "")
+        if mode != MODE_PASSWORD and vault.keys:
+            providers = merged.setdefault("LLM", {}).setdefault("SavedProviders", {})
+            for uid, api_key in vault.keys.items():
+                info = providers.get(uid)
+                if isinstance(info, dict) and not str(info.get("API_KEY") or ""):
+                    info["API_KEY"] = api_key
     updated = vault.blob if vault is not None else blob
     if payload is None or merged != remote or updated != blob:
         repo.write(encode(merged, updated), version)

@@ -117,10 +117,10 @@ class PersonalInfoPage(SettingsWebPage):
                 thumb = pixmap.scaled(192, 192, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
                 if thumb.save(buf, "PNG"):
                     self._avatar_url = "data:image/png;base64," + bytes(buf.data().toBase64()).decode("ascii")
-        from app.core.sync.repository import portable_providers, SyncError
+        from app.core.sync.repository import sync_providers, SyncError
 
         try:
-            count = len(portable_providers(self.cfg.llm_saved_providers.value))
+            count = len(sync_providers(self.cfg.llm_saved_providers.value))
         except SyncError:
             count = "重名，请检查"
 

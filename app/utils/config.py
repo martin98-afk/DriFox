@@ -635,7 +635,7 @@ class Settings(QConfig):
             self.save()
             logger.info("[SecretStore] 已从凭证库回迁扁平 token 至 app.config")
 
-    # ── 密钥加密模式：keyring（本机凭证库）/ password（密码加密，随配置同步）/ none（明文） ──
+    # ── 密钥加密模式：keyring（本机凭证库）/ password（密码加密）/ none（明文） ──
 
     def _migrate_secret_mode(self):
         """旧布尔项 UseSystemKeyring → 新模式项 SecretMode（一次性迁移）。
@@ -781,14 +781,19 @@ class Settings(QConfig):
         self._cipher_backup = {}
         self._secrets_locked = False
         pending_mode = str(getattr(self, "_pending_cloud_secret_mode", "") or "")
-        if pending_mode == MODE_PASSWORD:
-            # 首次绑定时本机可能仍有 keyring/明文密钥。等云端密码通过验证后
-            # 再切模式并保存，避免 password 模式在没有密码时把这些密钥清空。
-            self.secret_mode.value = MODE_PASSWORD
-            self._secret_password = password
-            self.secret_kdf_salt.value = ""
+        if pending_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE):
+            # 云端模式切换若遇到本机锁定密文，等用户验证密码后通过统一迁移入口
+            # 落盘，避免无密码保存时清空现有 API Key。
+            ok, message = self.switch_secret_mode(
+                pending_mode,
+                new_password=password,
+                old_password=password,
+            )
+            if not ok:
+                logger.error(f"[SecretStore] 采用云端密钥模式失败: {message}")
+                self._secrets_locked = True
+                return False
             self._pending_cloud_secret_mode = ""
-            self.save()
         # 解锁后明文就绪，补跑被跳过的 config_id 迁移（此时 hash 才稳定）
         self._migrate_saved_providers(self)
         logger.info("[SecretStore] 密码模式：密钥已解锁")
@@ -922,8 +927,8 @@ class Settings(QConfig):
     # 注意：v0.5.12 起真正判定源是 secret_mode，本项仅用于老配置的一次性迁移。
     use_system_keyring = ConfigItem("General", "UseSystemKeyring", True, BoolValidator())
 
-    # API Key 加密方式：keyring=系统钥匙串（本机绑定，换机需重填）/
-    # password=密码加密（密文随配置同步，换机输同一密码即可解出）/ none=明文落盘
+    # API Key 加密方式：keyring=本机钥匙串（云同步文件明文）/
+    # password=密码加密（密文随配置同步）/ none=明文落盘和云同步
     secret_mode = ConfigItem(
         "General",
         "SecretMode",

@@ -246,7 +246,7 @@ def test_provider_move_and_relaunch(tmp_path):
               "General": {"DefaultWorkspacesDir": "D:/local", "SecretMode": "none"},
               "MCP": {"Servers": ["private"]}, "PersonalInfo": {"Nickname": "here"}}
     payload = encode(source)
-    assert b"local-test-only" not in payload and b"not-for-cloud" not in payload
+    assert b"local-test-only" in payload and b"not-for-cloud" in payload
     assert b'"local-id"' in payload and b'"remote-id"' in payload
     assert set(json.loads(payload)) == {"General", "LLM", "PersonalInfo"}
     repo = Mock()
@@ -255,22 +255,23 @@ def test_provider_move_and_relaunch(tmp_path):
     incoming = result["LLM"]["SavedProviders"]
     assert len(incoming) == 2
     restored = restore_providers({}, incoming)
-    assert all(not item["API_KEY"] and item["模型关闭列表"] == ["y"] for item in restored.values())
+    assert all(item["API_KEY"] == "local-test-only" and item["模型关闭列表"] == ["y"] for item in restored.values())
+    assert all(item["extra_headers"] == {"Authorization": "not-for-cloud"} for item in restored.values())
     cfg = SimpleNamespace(llm_saved_providers=SimpleNamespace(value=restored),
                           llm_selected_model=SimpleNamespace(value=""), save=Mock())
     assert Settings._migrate_saved_providers(cfg) is True
     assert len(cfg.llm_saved_providers.value) == 2
     assert preferences(source) == result
     updated = restore_providers({"local-id": {**info, "API_KEY": "other-local"}}, incoming)
-    assert updated["local-id"]["API_KEY"] == "other-local" and len(updated) == 2
+    assert updated["local-id"]["API_KEY"] == "local-test-only" and len(updated) == 2
     repo.write.assert_not_called()
 
 
 @pytest.mark.parametrize("url", ["http://localhost:1234", "https://192.168.1.3/v1", "https://foo.local/api",
                                  "https://example.org/v1?key=private", "https://u:p@example.org/api", "file:///D:/model"])
-def test_skip_device_endpoint(url):
-    from app.core.sync.repository import portable_providers
-    assert not portable_providers({"x": {"provider_name": "demo", "API_URL": url}})
+def test_sync_all_provider_endpoints(url):
+    from app.core.sync.repository import sync_providers
+    assert sync_providers({"x": {"provider_name": "demo", "API_URL": url}})["x"]["API_URL"] == url
 
 
 def test_sync_new_provider_into_settings(qtbot, monkeypatch, tmp_path):
@@ -397,8 +398,8 @@ def test_conflicting_keys_include_login_provider_keys(tmp_path):
         transfer(repo, local, tmp_path / "second", ProviderVault(cfg))
     repo.write.assert_not_called()
     cfg.secrets_locked = True
-    with pytest.raises(SyncError, match="解锁"):
-        ProviderVault(cfg)
+    locked = ProviderVault(cfg)
+    assert not locked.password and not locked.local
 
 
 def test_publisher_oauth_readiness(tmp_path, monkeypatch):

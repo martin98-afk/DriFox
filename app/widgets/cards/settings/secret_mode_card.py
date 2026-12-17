@@ -149,7 +149,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
         self._rows: dict[str, _ModeRow] = {}
         for mode, title, desc in (
-            (MODE_KEYRING, "系统钥匙串", "存系统凭证库，换机需重填"),
+            (MODE_KEYRING, "系统钥匙串", "本机存系统凭证库，云端同步 API Key 明文"),
             (MODE_PASSWORD, "密码加密", "随配置同步，换机输密码解出"),
         ):
             row = _ModeRow(title, desc, self.view)
@@ -263,6 +263,10 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         if not self._ensure_unlocked():
             self._refresh()
             return
+        current = self._current_mode()
+        if target == current:
+            self._refresh()
+            return
         new_password = ""
         if target == MODE_PASSWORD:
             _old, new_password = self._prompt_setup_password(require_old=False)
@@ -286,8 +290,13 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
         def _on_unlocked(password: str, remember: bool):
             result["ok"] = self.cfg.unlock_secrets(password)
-            if result["ok"] and remember:
-                self.cfg.remember_secret_password(password)
+            if result["ok"]:
+                if remember:
+                    self.cfg.remember_secret_password(password)
+                if self.cfg.personal_cloud_connected.value:
+                    from app.core.sync.config_sync import ConfigSyncService
+
+                    ConfigSyncService.get_instance().request_sync()
             else:
                 dialog.set_error("密码不正确，请重试")
 

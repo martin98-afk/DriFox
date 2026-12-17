@@ -3533,11 +3533,6 @@ class TabPanel(QWidget):
         纯色切换下图标本身不变。
         """
         if getattr(self, "_new_chat_label", None) is not None:
-            self._new_chat_row.setAttribute(Qt.WA_StyledBackground, True)
-            set_style_sheet_if_changed(
-                self._new_chat_row,
-                f"QWidget#uiPluginRow {{ background: {Colors.HOVER_BG}; border-radius: 10px; }}",
-            )
             _tf = get_unified_font(13)
             _tf.setWeight(QFont.DemiBold)
             if self._new_chat_label.font() != _tf:
