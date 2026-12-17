@@ -8532,6 +8532,13 @@ class OpenAIChatToolWindow(ToolWindow):
             self._load_model_configs()
         except Exception:
             logger.exception("[SecretUnlock] 刷新模型配置失败")
+        if self.cfg.personal_cloud_connected.value:
+            try:
+                from app.core.sync.config_sync import ConfigSyncService
+
+                ConfigSyncService.get_instance().request_sync()
+            except Exception:
+                logger.exception("[SecretUnlock] 解锁后恢复云端 API Key 失败")
 
     def _on_secret_password_forgotten(self):
         """忘记密码：二次确认后清空所有已保存密钥并转明文模式（不可恢复）"""

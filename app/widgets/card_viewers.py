@@ -5244,12 +5244,16 @@ class CodeWebViewer(ServoView):
                 // 纯占内存（pygments 高亮实测膨胀 12~13 倍：12KB diff → 154KB HTML）。
                 // 展开时经 console 通道请求该块内容（Python 侧 _serve_tool_body 反查
                 // markdown 重渲染），回调用 window._fillToolBody 注入。
+                var _toolBodyRequestNodes = new Map();
                 window._requestToolBodyFor = function (block, expand) {{
                     if (!block) return;
                     var cid = block.dataset.toolCallId || '';
                     if (!cid) return;
+                    var pending = _toolBodyRequestNodes.get(cid);
                     if (expand) syncExpandedAttrs(block, true);
+                    if (pending === block && block.dataset.lazyLoading === '1') return;
                     if (block.dataset.lazyLoading === '1') return;
+                    _toolBodyRequestNodes.set(cid, block);
                     block.dataset.lazyLoading = '1';
                     block.setAttribute('aria-busy', 'true');
                     console.log('pywebview_action:tool_body:' + cid);
@@ -5280,10 +5284,26 @@ class CodeWebViewer(ServoView):
                 window._fillToolBody = function (callId, b64) {{
                     var block = null;
                     var nodes = document.querySelectorAll('.tool-block[data-tool-call-id]');
-                    for (var i = 0; i < nodes.length; i++) {{
+                    var requested = _toolBodyRequestNodes.get(callId);
+                    if (requested && requested.isConnected && requested.dataset.lazyLoading === '1') {{
+                        block = requested;
+                    }}
+                    // 简洁模式搬移期间，同一完成工具可能暂时同时存在于正文和
+                    // 「工具与思考」区。展开请求只会给实际点击的节点打
+                    // data-lazy-loading，优先按该标记回填，避免把 body 注入隐藏副本。
+                    for (var i = 0; !block && i < nodes.length; i++) {{
+                        if (nodes[i].dataset.toolCallId === callId &&
+                            nodes[i].dataset.lazyLoading === '1') {{
+                            block = nodes[i];
+                            break;
+                        }}
+                    }}
+                    // 兼容旧骨架或宿主主动回填的路径，仍保留按 id 的兜底。
+                    if (!block) for (var i = 0; i < nodes.length; i++) {{
                         if (nodes[i].dataset.toolCallId === callId) {{ block = nodes[i]; break; }}
                     }}
                     if (!block) return;
+                    _toolBodyRequestNodes.delete(callId);
                     if (!block.dataset.lazyLoading) return;
                     delete block.dataset.lazyLoading;
                     block.removeAttribute('aria-busy');

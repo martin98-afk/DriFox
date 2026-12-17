@@ -199,6 +199,8 @@ class Settings(QConfig):
             cls._instance._secrets_locked = False  # 密码模式下密钥未解锁
             cls._instance._cipher_backup = {}  # config_id → 密文（locked 期间落盘回写用）
             cls._instance._secret_password = ""  # 本次会话已解锁的密码（仅内存）
+            cls._instance._provider_vault_ciphertext = ""  # 最近同步到的云端服务商密钥包
+            cls._instance._pending_cloud_secret_mode = ""  # 等用户验证密码后采用的云端密钥模式
             # 云同步合并写盘期间的落盘保护：合并结果由后台线程直接写文件，
             # 此刻内存还是合并前的旧值。这段窗口里任何 save() 都会用旧内存态
             # 整文件覆盖磁盘上的合并结果（真实事故：合并后 21 秒被插件迁移的
@@ -737,13 +739,25 @@ class Settings(QConfig):
         return bool(self._secrets_locked)
 
     def verify_secret_password(self, password: str) -> bool:
-        """校验密码能否解开本机密文（无密文时恒真）"""
+        """校验密码能否解开本机密文或最近下载的云端服务商密钥包。"""
+        import json as _json
+
         from app.utils.secret_store import decrypt_secret
 
         for token in self._cipher_backup.values():
             try:
                 decrypt_secret(token, password)
-                return True
+            except Exception:
+                return False
+        cloud_vault = str(getattr(self, "_provider_vault_ciphertext", "") or "")
+        if cloud_vault:
+            try:
+                from app.core.sync.provider_vault import VAULT
+
+                data = _json.loads(decrypt_secret(cloud_vault, password))
+                keys = data[VAULT]
+                if not isinstance(keys, dict) or not all(isinstance(v, str) and v for v in keys.values()):
+                    return False
             except Exception:
                 return False
         return True
@@ -766,6 +780,15 @@ class Settings(QConfig):
         unwrap_secrets(self.toDict(serialize=False), SecretStore(), mode=MODE_PASSWORD, password=password)
         self._cipher_backup = {}
         self._secrets_locked = False
+        pending_mode = str(getattr(self, "_pending_cloud_secret_mode", "") or "")
+        if pending_mode == MODE_PASSWORD:
+            # 首次绑定时本机可能仍有 keyring/明文密钥。等云端密码通过验证后
+            # 再切模式并保存，避免 password 模式在没有密码时把这些密钥清空。
+            self.secret_mode.value = MODE_PASSWORD
+            self._secret_password = password
+            self.secret_kdf_salt.value = ""
+            self._pending_cloud_secret_mode = ""
+            self.save()
         # 解锁后明文就绪，补跑被跳过的 config_id 迁移（此时 hash 才稳定）
         self._migrate_saved_providers(self)
         logger.info("[SecretStore] 密码模式：密钥已解锁")

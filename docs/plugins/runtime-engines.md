@@ -169,6 +169,12 @@ client = build_openai_client(api_key=cfg["API_KEY"], base_url=cfg["API_URL"])
 磁盘文件仍可用于读取**非密钥字段**（`provider_name` / `模型列表` 等），用于渲染
 「服务商:模型名」下拉选项；密钥字段一律走服务。
 
+个人云同步只在 `password` 模式同步服务商 API Key，云端密钥包使用同一密码加密。
+首次绑定后会采用云端的 `General.SecretMode`。若本机还有 keyring/明文密钥且
+云端使用密码模式，会先保留本机密钥并要求验证云端密码，再完成模式迁移和密钥同步。
+所有 `SavedProviders[*].API_KEY` 都进入同一加密密钥包，包括带 `login_hook` 的服务商
+以及元数据不参与跨设备迁移的服务商配置。
+
 > 免鉴权服务商（如 OpenCode 免费模型）API_KEY 本就为空，`build_openai_client`
 > 会剥掉 Authorization 头，此时空 key 是正常的，插件不应以「key 为空」判失败。
 

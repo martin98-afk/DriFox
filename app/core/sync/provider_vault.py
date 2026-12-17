@@ -1,30 +1,27 @@
 """仅密码模式参与密钥交换；云文件与合并基准只持有认证密文。"""
+
 import json
 
-from app.core.sync.repository import SyncError, portable_providers
+from app.core.sync.repository import SyncError
 from app.utils.secret_store import MODE_PASSWORD, decrypt_secret, encrypt_secret, is_ciphertext
 
 VAULT = "ProviderKeysV1"
 
 
-def _eligible(row):
-    from app.plugins.registries.provider_registry import ProviderRegistry
-
-    name = row.get("provider_name", "")
-    provider = ProviderRegistry.get_instance().get(name)
-    return not ("oauth" in name.lower() or (provider and provider.capabilities.get("login_hook")))
-
-
 def _records(records):
     seen = set()
+    if not isinstance(records, dict):
+        return
     for key, info in records.items():
-        for uid, row in portable_providers({key: info}).items():
-            if not _eligible(row):
-                continue
-            if uid in seen:
-                raise SyncError("同地址的供应商重名，请先区分名称再同步密钥。")
-            seen.add(uid)
-            yield uid, key, info
+        if not isinstance(info, dict):
+            continue
+        uid = str(info.get("config_id") or key).strip()
+        if not uid:
+            raise SyncError("供应商缺少 config_id，无法安全同步密钥。")
+        if uid in seen:
+            raise SyncError("供应商 config_id 重复，无法安全同步密钥。")
+        seen.add(uid)
+        yield uid, key, info
 
 
 def _open(blob, password):
@@ -48,15 +45,19 @@ class ProviderVault:
         self.blob = None
         if cfg.secret_mode.value != MODE_PASSWORD:
             return
-        if cfg.secrets_locked or not cfg._secret_password:
+        if cfg.secrets_locked:
             raise SyncError("请先解锁 API Key，再进行同步。")
+        if not cfg._secret_password:
+            # 新设备可能尚未解锁云端密钥包。仍允许先同步偏好并取得密文，
+            # ConfigSyncService 随后会要求输入密码，再次同步时恢复全部 API Key。
+            return
         self.password = cfg._secret_password
         for uid, _, info in _records(cfg.llm_saved_providers.value):
             value = info.get("API_KEY")
             if isinstance(value, str) and value and not is_ciphertext(value):
                 self.local[uid] = value
 
-    def merge(self, remote, base, providers):
+    def merge(self, remote, base):
         if remote is not None and not is_ciphertext(remote):
             raise SyncError("云端密钥格式无效，未执行覆盖。")
         self.blob = remote
@@ -64,8 +65,6 @@ class ProviderVault:
             return
         cloud = _open(remote, self.password)
         previous = _open(base, self.password) if base != remote else cloud
-        if cloud.keys() - providers.keys():
-            raise SyncError("云端密钥与供应商不匹配，已停止同步。")
         combined = dict(cloud)
         for uid, value in self.local.items():
             current = cloud.get(uid)
@@ -82,7 +81,7 @@ class ProviderVault:
     def apply(self, cfg, records):
         if not self.restored:
             return records
-        if (cfg.secret_mode.value != MODE_PASSWORD or cfg.secrets_locked or cfg._secret_password != self.password):
+        if cfg.secret_mode.value != MODE_PASSWORD or cfg.secrets_locked or cfg._secret_password != self.password:
             raise SyncError("密钥保护方式已改变，请重新同步。")
         result = dict(records)
         for uid, key, info in _records(records):
@@ -95,6 +94,8 @@ class ProviderVault:
 
     def status(self):
         if not self.password:
+            if self.blob is not None:
+                return " · 已下载加密 API Key，请输入云端密码恢复"
             return " · 密钥未同步，请选择密码加密"
         if self.restored:
             return f" · 已恢复 {len(self.restored)} 个 API Key"

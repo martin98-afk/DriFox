@@ -235,6 +235,19 @@ class TestWiringGuards:
 
         assert callable(getattr(CodeWebViewer, "_serve_tool_body", None))
 
+    def test_fill_tool_body_prefers_requested_duplicate(self):
+        """同一工具在两个容器短暂各有一份时，回填点击的懒节点。"""
+        from tests.widgets.test_tool_block_open_path import TestSkeletonWiring
+
+        src = TestSkeletonWiring._skeleton_html()
+        start = src.find("window._fillToolBody = function")
+        end = src.find("// 折叠动画期间暂停高度报告", start)
+        body = src[start:end]
+        assert "nodes[i].dataset.lazyLoading === '1'" in body
+        assert body.find("nodes[i].dataset.lazyLoading === '1'") < body.find(
+            "if (!block) for (var i = 0; i < nodes.length; i++)"
+        )
+
 
 class TestContentToMarkdownSlim:
     def test_inline_tool_payload_omitted(self):

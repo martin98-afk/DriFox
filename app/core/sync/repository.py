@@ -560,7 +560,7 @@ def transfer(repo, local, path, vault=None):
     if remote != preferences(remote):
         raise SyncError("云端包含未知字段，未覆盖配置。")
     if vault is not None:
-        vault.merge(blob, (snapshot or {}).get(VAULT), merged.get("LLM", {}).get("SavedProviders", {}))
+        vault.merge(blob, (snapshot or {}).get(VAULT))
     updated = vault.blob if vault is not None else blob
     if payload is None or merged != remote or updated != blob:
         repo.write(encode(merged, updated), version)

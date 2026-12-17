@@ -1174,6 +1174,13 @@ class ServoView(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._resize_page()
+        # 长卡片由 Qt 高度变化触发重排时，Servo 仍可能保留上一绘制带的页面偏移。
+        # 折叠框展开/收起会在同一帧改变卡片高度，旧绘制带继续显示就会把内容画到
+        # 可视区域上方，并在下方留下空白。CodeWebViewer 提供的带同步需要等本次
+        # resize 完成后再读 visibleRegion，延后一帧可避开旧尺寸布局。
+        sync_band = getattr(self, "_sync_visible_band", None)
+        if callable(sync_band) and self.__dict__.get("_is_js_ready", False):
+            QTimer.singleShot(0, sync_band)
 
     def paintEvent(self, event):
         metrics_started = time.perf_counter_ns() if self._frame_metrics_enabled else None

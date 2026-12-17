@@ -369,18 +369,24 @@ def test_preserve_ciphertext_without_importing(mode, tmp_path):
     assert not vault.restored
 
 
-def test_conflicting_keys_and_oauth_exclusion(tmp_path):
+def test_conflicting_keys_include_login_provider_keys(tmp_path):
     from types import SimpleNamespace
     from app.core.sync.provider_vault import ProviderVault
     from app.core.sync.repository import preferences
 
-    records = {"one": {"provider_name": "demo", "API_URL": "https://example.org", "API_KEY": "first"},
-               "two": {"provider_name": "demo-oauth", "API_URL": "https://example.org", "API_KEY": "skip"}}
-    cfg = SimpleNamespace(secret_mode=SimpleNamespace(value="password"), secrets_locked=False,
-                          _secret_password="example", llm_saved_providers=SimpleNamespace(value=records))
+    records = {
+        "one": {"provider_name": "demo", "API_URL": "https://example.org", "API_KEY": "first"},
+        "two": {"provider_name": "demo-oauth", "API_URL": "https://example.org", "API_KEY": "skip"},
+    }
+    cfg = SimpleNamespace(
+        secret_mode=SimpleNamespace(value="password"),
+        secrets_locked=False,
+        _secret_password="example",
+        llm_saved_providers=SimpleNamespace(value=records),
+    )
     local = preferences({"LLM": {"SavedProviders": records}})
     vault = ProviderVault(cfg)
-    assert list(vault.local.values()) == ["first"]
+    assert list(vault.local.values()) == ["first", "skip"]
     repo = Mock()
     repo.read.return_value = None, None
     transfer(repo, local, tmp_path / "first", vault)

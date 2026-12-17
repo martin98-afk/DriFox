@@ -664,7 +664,25 @@ class ConfigSyncService(QObject):
             try:
                 cfg = Settings.get_instance()
                 now = preferences(cfg.toDict())
+                from app.utils.secret_store import MODE_PASSWORD, is_ciphertext
+
+                cloud_secret_mode = str(result.get("General", {}).get("SecretMode") or "")
+                current_secret_mode = str(cfg.secret_mode.value or "")
+                current_providers = cfg.llm_saved_providers.value
+                has_local_plain_keys = isinstance(current_providers, dict) and any(
+                    isinstance(info, dict)
+                    and bool(str(info.get("API_KEY") or ""))
+                    and not is_ciphertext(str(info.get("API_KEY") or ""))
+                    for info in current_providers.values()
+                )
+                defer_password_mode = (
+                    cloud_secret_mode == MODE_PASSWORD
+                    and current_secret_mode != MODE_PASSWORD
+                    and not cfg._secret_password
+                    and has_local_plain_keys
+                )
                 changes = []
+                providers_applied = False
                 for cls in Settings.__mro__:
                     for item in vars(cls).values():
                         if not isinstance(item, ConfigItem) or item.name not in result.get(item.group, {}):
@@ -672,19 +690,37 @@ class ConfigSyncService(QObject):
                         old = local.get(item.group, {}).get(item.name)
                         value = result[item.group][item.name]
                         if item is cfg.llm_saved_providers:
+                            providers_applied = True
                             if now.get(item.group, {}).get(item.name) != old:
                                 raise SyncError("同步期间供应商配置已更改，请重新同步。")
                             records = vault.apply(cfg, restore_providers(item.value, value))
                             if records != item.value:
                                 changes.append((item, records))
+                        elif item is cfg.secret_mode and defer_password_mode:
+                            # 先保留本机原模式和本机 key，弹出解锁框后再迁移到
+                            # 云端密码模式。无密码直接保存会清空 keyring 回填的明文。
+                            continue
                         elif value != old and now.get(item.group, {}).get(item.name) == old:
                             changes.append((item, item.serializer.deserialize(value)))
+                if not providers_applied:
+                    # SavedProviders 元数据可能因本地地址等原因不进入偏好文件，
+                    # 但其 API_KEY 仍属于密钥包，必须对本机全部供应商配置执行回填。
+                    records = vault.apply(cfg, cfg.llm_saved_providers.value or {})
+                    if records != cfg.llm_saved_providers.value:
+                        changes.append((cfg.llm_saved_providers, records))
                 if changes:
                     # 合并结果落盘前先整份快照：冲突取云端时，本地值不能只
                     # 存在于内存里（backups/sync 保留最近 5 份）。
                     self._backup_local_unit("app.config", self._config_path)
                 for item, value in changes:
                     cfg.set(item, value, save=False)
+                cfg._provider_vault_ciphertext = str(vault.blob or "")
+                if cloud_secret_mode == MODE_PASSWORD and not cfg._secret_password:
+                    cfg._pending_cloud_secret_mode = MODE_PASSWORD if defer_password_mode else ""
+                    cfg._secrets_locked = True
+                else:
+                    cfg._pending_cloud_secret_mode = ""
+                    cfg._secrets_locked = False
                 if changes:
                     cfg.save()
                     self.settingsRestored.emit()
