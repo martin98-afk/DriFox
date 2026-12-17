@@ -51,7 +51,7 @@ class TrayMenu(QWidget):
     def __init__(self, tray, *, noun="项目", width=284):
         self._menu_width = width
         # NoDropShadowWindowHint：禁掉 Windows 对无边框顶层窗的系统直角投影
-        #（会在透明边距外露出套层直角框），圆角表面由子面板独立绘制。
+        # （会在透明边距外露出套层直角框），圆角表面由子面板独立绘制。
         super().__init__(tray, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.setObjectName("projectMenuPopup")
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -291,7 +291,8 @@ class ComposerTray(QFrame):
 
         scope = "chat" if self._project.isHidden() else "welcome"
         entries = [
-            entry for entry in UIPluginRegistry.get_instance().get_region_entries("toolbar:composer_tray")
+            entry
+            for entry in UIPluginRegistry.get_instance().get_region_entries("toolbar:composer_tray")
             if entry.metadata.get("scope", "welcome") in (scope, "all")
         ]
         if entries and self._plugins is None:
@@ -325,6 +326,8 @@ class ComposerTray(QFrame):
         """)
         if self.queue_button is not None:
             self.queue_button.setIcon(get_icon("todo"))
+        if self._plugins is not None:
+            self._plugins.refresh_style()
 
     def set_suspended(self, suspended: bool):
         self._suspended = suspended
@@ -401,10 +404,13 @@ class ComposerTray(QFrame):
             self._project.set_compact(compact=(members is not None or queue or undo) and self.width() < 565)
         if members is not None:
             reserved = sum(
-                w.sizeHint().width() for w in (self._project, self._undo, self.queue_button)
+                w.sizeHint().width()
+                for w in (self._project, self._undo, self.queue_button)
                 if w is not None and not w.isHidden()
             )
-            members.set_context(self.width(), self.width() - reserved - (54 if plugins else 21), queue and self._queue_open)
+            members.set_context(
+                self.width(), self.width() - reserved - (54 if plugins else 21), queue and self._queue_open
+            )
 
     def resizeEvent(self, a0):
         super().resizeEvent(a0)

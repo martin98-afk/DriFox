@@ -1,0 +1,142 @@
+"""插件入口与多内容托盘交互。使用真实 QWidget 和注册表，无外部插件依赖。"""
+
+import pytest
+from PyQt5 import sip
+from PyQt5.QtCore import Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QCheckBox, QPushButton, QVBoxLayout, QWidget
+
+from app.core.infra.ui_event_bus import UIEventBus
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.widgets.cards.floating.queue_message_card import QueueMessageCard
+from app.widgets.cards.floating.undo_delete_card import UndoDeleteCard
+from app.widgets.project_tray import ComposerTray, ProjectTray
+from app.widgets.team_member_tray import Member, TeamMemberTray
+
+
+@pytest.fixture
+def composer(qtbot, monkeypatch):
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    bus = UIEventBus()
+    monkeypatch.setattr(UIEventBus, "_instance", bus)
+    win = QWidget()
+    qtbot.addWidget(win)
+    win.resize(720, 400)
+    layout = QVBoxLayout(win)
+    wrapper = QWidget(win)
+    layout.addWidget(wrapper)
+    project = ProjectTray("默认项目", lambda: ["默认项目"], win, host=win)
+    tray = ComposerTray(layout, wrapper, (QueueMessageCard(win), UndoDeleteCard(win), project))
+    win.show()
+    qtbot.waitExposed(win)
+    return win, tray, registry
+
+
+def test_more_uses_real_widget_across_resize_replacement_and_unload(qtbot, composer):
+    win, tray, registry = composer
+    calls = []
+
+    def make(label):
+        def factory(host):
+            assert host is win
+            calls.append(label)
+            btn = QCheckBox(label)
+            btn.setFixedWidth(108)
+            return btn
+
+        return factory
+
+    def register(key, priority, label):
+        registry.register_slot_entry(
+            "toolbar:composer_tray", key, "trial", priority=priority, payload=make(label), metadata={"scope": "all"}
+        )
+
+    register("normal", 5, "普通")
+    register("most", 12, "高优先级")
+    register("another", 5, "同优先级")
+    strip = tray._plugins
+    qtbot.waitUntil(lambda: strip is not None and strip.more.isHidden())
+    assert [strip.line.itemAt(i).widget().text() for i in range(3)] == ["高优先级", "普通", "同优先级"]
+    normal = strip.line.itemAt(1).widget()
+    win.resize(360, 400)
+    qtbot.waitUntil(lambda: strip.more.isVisible())
+    assert strip.line.itemAt(0).widget().text() == "高优先级"
+    assert strip._popup is None
+    strip.more.click()
+    qtbot.waitUntil(normal.isVisible)
+    assert normal.window() is strip._popup
+    normal.click()
+    QTest.keyClick(strip._popup, Qt.Key.Key_Escape)
+    assert not strip._popup.isVisible()
+    win.resize(720, 400)
+    qtbot.waitUntil(lambda: strip.more.isHidden() and normal.isVisible())
+    assert normal.isChecked() and normal.window() is win
+    register("another", 14, "热替换")
+    assert calls == ["普通", "高优先级", "同优先级", "热替换"]
+    assert normal.isChecked() and strip.line.itemAt(0).widget().text() == "热替换"
+    win.resize(280, 400)
+    qtbot.waitUntil(strip.more.isVisible)
+    strip.more.click()
+    registry.unload_plugin("trial")
+    qtbot.waitUntil(lambda: strip.isHidden() and sip.isdeleted(normal))
+    assert not strip._popup.isVisible() and tray._project.isVisible()
+
+
+def test_visibility_scope_and_one_open_panel(qtbot, composer):
+    win, tray, registry = composer
+
+    def add(label, metadata=None):
+        registry.register_slot_entry(
+            "toolbar:composer_tray", label, "trial", payload=lambda host: QPushButton(label), metadata=metadata
+        )
+
+    add("仅欢迎")
+    add("所有", {"scope": "all"})
+    add("聊天", {"scope": "chat"})
+    strip = tray._plugins
+    assert list(strip._items) == ["仅欢迎", "所有"]
+    always = strip._items["所有"][1]
+    tray._project.hide()
+    qtbot.waitUntil(lambda: list(strip._items) == ["所有", "聊天"])
+    assert tray.isVisible() and strip._items["所有"][1] is always
+    members = TeamMemberTray(win)
+    members.bind("run", (Member("1", "leader", "leader", "idle"), Member("2", "plan", "plan", "question")), "1", False)
+    tray.mount_members(members)
+    qtbot.waitUntil(members.strip.isVisible)
+    tray._queue.set_entries([{"id": str(i), "text": str(i)} for i in range(8)])
+    tray._queue.show_card()
+    tray._undo.set_entry("已删除一轮", 2)
+    tray._undo.show_card()
+    qtbot.waitUntil(lambda: members.strip.isHidden() and tray._queue._scroll.isVisible())
+    assert members.alert.isVisible() and tray._undo._restore_btn.isVisible()
+    win.resize(400, 400)
+    qtbot.waitUntil(strip.more.isVisible)
+    actions = (members.handle, members.fold, tray.queue_button, strip.more, members.alert, tray._undo._restore_btn)
+
+    def all_actions_fit():
+        for button in actions:
+            assert button.isVisible()
+            assert button.visibleRegion().boundingRect().width() == button.width(), (
+                button.objectName(),
+                button.geometry(),
+                button.parentWidget().geometry(),
+                tray.geometry(),
+            )
+
+    qtbot.waitUntil(all_actions_fit, timeout=1200)
+    tray.queue_button.click()
+    qtbot.waitUntil(lambda: members.strip.isVisible() and tray._queue._scroll.isHidden())
+    assert tray._undo._ttl_timer.isActive() and tray._queue.entry_count == 8
+    tray.queue_button.click()
+    tray._queue.hide_card()
+    qtbot.waitUntil(members.strip.isVisible)
+    tray.set_suspended(True)
+    assert not tray.isVisible()
+    tray.set_suspended(False)
+    assert members.strip.isVisible()
+    tray.unmount_members(members)
+    tray._undo.hide_card()
+    assert tray.isVisible()
+    registry.unload_plugin("trial")
+    qtbot.waitUntil(tray.isHidden)

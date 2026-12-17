@@ -2274,7 +2274,7 @@ class TabPanel(QWidget):
     newTempTabRequested = pyqtSignal()  # 新建临时对话页（页内会话不落盘、不进历史）
     tabsReordered = pyqtSignal(list)  # 拖拽排序后新顺序（索引列表）
     sidebarToggled = pyqtSignal(bool)  # 侧边栏收起(true)/展开(false)
-    teamMembersChanged = pyqtSignal()  # 成员变化、状态变化或抽屉显隐切换
+    teamMembersChanged = pyqtSignal()  # 成员变化或抽屉显隐切换
     teamCloseRequested = pyqtSignal(str)  # 关闭整个团队（传 team_id）
     teamAddMemberRequested = pyqtSignal(str)  # 团队框"快速新建成员"按钮（传 team_id，可重复角色）
     teamNewTaskRequested = pyqtSignal(str)  # 团队框"新建任务"按钮（传 team_id：全员新会话 + 新 run_id）
@@ -4801,8 +4801,7 @@ class TabPanel(QWidget):
             projects.sort()
 
         # ── 历史会话：只取非团队会话、非已打开 ──
-        # ⚠️ 团队只在列表模式渲染（用户明确要求）：merge_team 聚合出来的团队条目
-        # 树模式整条跳过；已打开的团队成员对话页则平铺到所属项目下，不会消失。
+        # 历史团队由历史会话页管理。已打开的团队在所属项目下只展示一个入口。
         plain_by_project: dict = {}
         for rec in all_sessions:
             proj = (rec.get("project") or "").strip() or "默认项目"

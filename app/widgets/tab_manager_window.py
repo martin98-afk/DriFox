@@ -5597,10 +5597,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     self._tab_panel.update_tab_streaming(cur_idx, False, False)
                     self._tab_panel.update_tab_question(cur_idx, False)
                 # 思考和输出共享同一侧栏状态环，但成员抽屉需区分两个阶段。
-                if getattr(_win, "_team_agent_name", "") and self._resolve_tab_team_id(_win) == self._resolve_tab_team_id(
-                    self.get_current_window()
-                ):
-                    self._sync_team_tray()
+                if getattr(_win, "_team_agent_name", "") and self._team_tray is not None:
+                    if self._resolve_tab_team_id(_win) == self._team_tray.team_id:
+                        self._sync_team_tray()
 
             window._tab_ai_state_slot = _on_ai_state_changed
             window.ai_state_changed.connect(_on_ai_state_changed)
@@ -5736,6 +5735,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         set_recipient = getattr(getattr(current, "input_area", None), "set_team_recipient", None)
         if not team_id or surface is None:
             self._detach_team_tray()
+            if self._team_tray is not None and not panel._team_groups:
+                self._team_tray.deleteLater()
+                self._team_tray = None
             if set_recipient:
                 set_recipient("")
             return

@@ -14,16 +14,16 @@ from PyQt5.QtWidgets import (
 )
 from loguru import logger
 
-from app.utils.design_tokens import Colors, get_unified_scrollbar_style
+from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
 
 
 class _MorePanel(QFrame):
     """仅在出现溢出时创建，随插件区销毁。Qt.Popup 接管外部点击及 Esc。"""
 
-    def __init__(self, parent):
-        super().__init__(
-            parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
-        )
+    def __init__(self, parent, body, rows):
+        super().__init__(parent, Qt.WindowType.Popup)
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+        self.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAccessibleName("更多插件")
         outer = QVBoxLayout(self)
@@ -33,17 +33,15 @@ class _MorePanel(QFrame):
         outer.addWidget(self.surface)
         frame = QVBoxLayout(self.surface)
         frame.setContentsMargins(8, 8, 8, 8)
-        self.scroll = QScrollArea(self.surface)
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.NoFrame)
-        frame.addWidget(self.scroll)
-        self.body = QWidget()
-        self.rows = QVBoxLayout(self.body)
-        self.rows.setSpacing(5)
-        self.rows.setContentsMargins(1, 1, 1, 1)
-        self.scroll.setWidget(self.body)
-        self.body.setAutoFillBackground(False)
-        viewport = self.scroll.viewport()
+        self._area = QScrollArea(self.surface)
+        self._area.setWidgetResizable(True)
+        self._area.setFrameShape(QFrame.NoFrame)
+        frame.addWidget(self._area)
+        self.rows = rows
+        self._area.setWidget(body)
+        body.setAutoFillBackground(False)
+        body.show()
+        viewport = self._area.viewport()
         if viewport is not None:
             viewport.setAutoFillBackground(False)
 
@@ -51,8 +49,8 @@ class _MorePanel(QFrame):
         self.surface.setStyleSheet(
             f"QFrame#trayMoreSurface {{background:{Colors.CARD_BG_SOLID}; border:1px solid {Colors.BORDER}; border-radius:10px;}}"
         )
-        self.scroll.setStyleSheet("QScrollArea { background:transparent; border:none; }")
-        bar = self.scroll.verticalScrollBar()
+        self._area.setStyleSheet("QScrollArea { background:transparent; border:none; }")
+        bar = self._area.verticalScrollBar()
         if bar is not None:
             bar.setStyleSheet(get_unified_scrollbar_style(4))
         point = anchor.mapToGlobal(QPoint())
@@ -94,8 +92,25 @@ class TrayPluginStrip(QFrame):
         self.line.addStretch()
         self._items = {}
         self._popup = None
+        self._overflow = None
+        self._overflow_rows = None
         self._layout_key = None
         self._reflowing = False
+        self.refresh_style()
+
+    def refresh_style(self):
+        # 插件自己的样式优先。未自定义的原生控件沿用托盘主题。
+        self.setStyleSheet(f"""
+            QCheckBox, QRadioButton, QLabel, QToolButton, QPushButton {{
+                color:{Colors.TEXT_PRIMARY}; {font_size_css(12)}
+            }}
+            QCheckBox::indicator {{width:12px; height:12px; border-radius:3px;
+                border:1px solid {Colors.TEXT_MUTED}; background:transparent;}}
+            QCheckBox::indicator:checked {{border-color:{Colors.INPUT_FOCUS_BORDER};
+                background:{Colors.INPUT_FOCUS_BORDER};}}
+            QCheckBox:disabled, QRadioButton:disabled, QLabel:disabled, QToolButton:disabled,
+            QPushButton:disabled {{ color:{Colors.TEXT_MUTED}; }}
+        """)
 
     def sync(self, host, entries):
         """同一注册只装一次。热替换和卸载只销毁受影响的实例。"""
@@ -127,6 +142,9 @@ class TrayPluginStrip(QFrame):
         for _, widget in old.values():
             if not sip.isdeleted(widget):
                 widget.hide()
+                self.line.removeWidget(widget)
+                if self._overflow_rows is not None:
+                    self._overflow_rows.removeWidget(widget)
                 widget.deleteLater()
         self._reflow()
 
@@ -164,13 +182,19 @@ class TrayPluginStrip(QFrame):
             hidden = len(widgets) - split
             if self._popup is not None:
                 self._popup.close()
-            elif hidden:
-                self._popup = _MorePanel(self)
+            # 初始布局可能很窄。溢出时先用隐藏父级保留插件的显隐意图，
+            # 真正点击「更多」才需要顶层窗口、滚动区和滚动条。
+            if hidden and self._overflow is None:
+                self._overflow = QWidget(self)
+                self._overflow.hide()
+                self._overflow_rows = QVBoxLayout(self._overflow)
+                self._overflow_rows.setSpacing(5)
+                self._overflow_rows.setContentsMargins(1, 1, 1, 1)
             self.more.setVisible(bool(hidden))
             self.more.setToolTip(f"更多插件（{hidden}）")
             self.more.setAccessibleName(self.more.toolTip())
             for i, w in enumerate(widgets):
-                target = self.line if i < split else self._popup.rows
+                target = self.line if i < split or self._overflow_rows is None else self._overflow_rows
                 index = i if i < split else i - split
                 if target.indexOf(w) != index:
                     target.insertWidget(index, w)
@@ -179,12 +203,15 @@ class TrayPluginStrip(QFrame):
             self._reflowing = False
 
     def _open_more(self):
-        if self._popup is not None:
-            self._popup.open_above(self.more)
+        if self._overflow is None:
+            return
+        if self._popup is None:
+            self._popup = _MorePanel(self, self._overflow, self._overflow_rows)
+        self._popup.open_above(self.more)
 
-    def event(self, a0):
-        result = super().event(a0)
-        if a0 is not None and a0.type() == QEvent.Type.LayoutRequest and hasattr(self, "_items"):
+    def event(self, e):
+        result = super().event(e)
+        if e is not None and e.type() == QEvent.Type.LayoutRequest and hasattr(self, "_items"):
             self._reflow()
         return result
 
