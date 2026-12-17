@@ -428,3 +428,13 @@ def test_repeat_before_compression_does_not_reference_an_earlier_group(registry,
         sample[2],
     ]
     assert ContextPipeline(registry).project_for_send(messages, {"context_limit": 8192}).messages == messages
+
+
+def test_custom_plugin_phase_only_sets_initial_position():
+    from types import SimpleNamespace
+
+    from app.plugins.registries.context_policy_registry import ordered_tiers
+
+    tiers = [SimpleNamespace(id=key, order=10, pipeline_phase=phase) for key, phase in (("a", 1), ("b", -1), ("c", 0))]
+    assert [tier.id for tier in ordered_tiers(tiers, ())] == ["b", "c", "a"]
+    assert [tier.id for tier in ordered_tiers(tiers, ("a", "c", "b"))] == ["a", "c", "b"]

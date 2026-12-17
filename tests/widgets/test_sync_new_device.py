@@ -32,7 +32,8 @@ def test_new_device(tmp_path, mode, actions):
         subprocess.run(
             [sys.executable, "-m", "tests.widgets.test_sync_new_device", step, mode, host],
             cwd=Path(__file__).resolve().parents[2],
-            env={**os.environ, "DRIFOX_DATA_DIR": str(tmp_path / device)},
+            env={**os.environ, "DRIFOX_DATA_DIR": str(tmp_path / device),
+             "DRIFOX_TEST_CLOUD": str(tmp_path / "cloud.json")},
             timeout=30,
             check=True,
         )
@@ -50,7 +51,7 @@ def run_client(step, mode, host):
 
     root = get_app_data_dir()
     root.mkdir(parents=True, exist_ok=True)
-    cloud = root.parent / "cloud.json"
+    cloud = Path(os.environ["DRIFOX_TEST_CLOUD"])
     credentials = root / "credentials.json"
 
     class Store:

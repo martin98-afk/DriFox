@@ -1400,6 +1400,8 @@ class ContextPipelinePage(SettingsWebPage):
     def _with_module(self, key, plan):
         active = [t.id for t in plan.chain]
         rest = [k for k in self.draft.order if k not in active and k != key]
+        if key not in plan.tiers:
+            return self.draft
         tier = plan.tiers[key][0]
         ordered = ordered_tiers([*plan.chain, tier], active)
         return replace(
