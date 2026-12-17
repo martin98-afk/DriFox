@@ -1,12 +1,14 @@
 """工作台浏览器。Web 外框只控制当前卡片，网页与控制通道隔离。"""
 
+import base64
 import json
 import secrets
 from pathlib import Path
 from urllib.parse import quote
 
 from PyQt5 import sip
-from PyQt5.QtCore import QStandardPaths, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QBuffer, QIODevice, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
 
 from app.plugins.sdk import caps_for, theme_manager
@@ -24,6 +26,42 @@ from .url_bar import is_blank_page, normalize_url
 
 _CURRENT_CARD = None
 _PASSWORD_SCRIPT = (Path(__file__).parent / "password_manager.js").read_text(encoding="utf-8")
+_FAVICON_FORMATS = {
+    "rgba8": (QImage.Format_RGBA8888, 4),
+    "bgra8": (QImage.Format_ARGB32, 4),
+    "rgb8": (QImage.Format_RGB888, 3),
+    "k8": (QImage.Format_Grayscale8, 1),
+}
+
+def _favicon_data_uri(event):
+    """Servo favicon 事件（原始像素 base64）→ PNG data URI，无有效图标返回空串。"""
+    if not isinstance(event, dict) or event.get("empty"):
+        return ""
+    try:
+        width = int(event.get("width") or 0)
+        height = int(event.get("height") or 0)
+        raw = base64.b64decode(str(event.get("data") or ""), validate=True)
+    except (ValueError, TypeError):
+        return ""
+    if not (0 < width <= 512 and 0 < height <= 512):
+        return ""
+    spec = _FAVICON_FORMATS.get(str(event.get("format") or ""))
+    if spec is None:
+        return ""
+    image_format, channels = spec
+    if len(raw) < width * height * channels:
+        return ""
+    image = QImage(raw, width, height, width * channels, image_format)
+    if image.isNull():
+        return ""
+    if image.width() > 32 or image.height() > 32:
+        image = image.scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    else:
+        image = image.copy()
+    buffer = QBuffer()
+    if not buffer.open(QIODevice.WriteOnly) or not image.save(buffer, "PNG"):
+        return ""
+    return "data:image/png;base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
 
 
 def _get_current_card():
@@ -164,13 +202,14 @@ class BrowserWindowCard(QWidget):
     def _new_tab(self, url=""):
         view = BrowserView(self._stack, private=self.private)
         idx = len(self._views)
-        entry = {"view": view, "url": url or "about:blank", "title": "新标签页", "loading": False}
+        entry = {"view": view, "url": url or "about:blank", "title": "新标签页", "loading": False, "favicon": ""}
         self._views.append(entry)
         self._stack.addWidget(view)
         view.openLinkRequested.connect(self._new_tab)
         view.linkMenuRequested.connect(lambda href, x, y: self._link_menu(view, href, x, y))
         view.urlChanged.connect(lambda u: self._url_changed(view, u))
         view.titleChanged.connect(lambda title: self._update(view, title=title or view.url().host() or "新标签页"))
+        view.faviconChanged.connect(lambda event: self._favicon_changed(view, event))
         view.loadStarted.connect(lambda: self._started(view))
         view.loadFinished.connect(lambda ok: self._loaded(view, ok))
         view.renderProcessTerminated.connect(lambda *_: self._loaded(view, False))
@@ -190,6 +229,13 @@ class BrowserWindowCard(QWidget):
 
     def _url_changed(self, view, url):
         self._update(view, url=view.display_url(url).toString())
+
+    def _favicon_changed(self, view, event):
+        if not isinstance(event, dict):
+            return
+        uri = _favicon_data_uri(event)
+        if uri or event.get("empty"):
+            self._update(view, favicon=uri)
 
     def _started(self, view):
         if view is self._current_view():
@@ -226,6 +272,20 @@ class BrowserWindowCard(QWidget):
 
         return normalize_origin(url)
 
+    @staticmethod
+    def _credentials_saved(origin, username, password):
+        """该站点已保存同用户名同密码时不重复弹保存提示。"""
+        from .credentials import get_password, matching_passwords
+
+        needle = username.casefold().strip()
+        for row in matching_passwords(origin, username):
+            if needle and row["username"].casefold().strip() != needle:
+                continue
+            _, saved = get_password(row["id"])
+            if saved and saved == password:
+                return True
+        return False
+
     def _poll_password_candidate(self):
         if self.private or self._password_poll_pending or sip.isdeleted(self):
             return
@@ -259,8 +319,9 @@ class BrowserWindowCard(QWidget):
                     username = str(candidate.get("username") or "").strip()
                     password = candidate.get("password")
                     if isinstance(password, str) and password and len(password) <= 4096:
-                        self._show_password_prompt(view, origin, username, password)
-                        return
+                        if not self._credentials_saved(origin, username, password):
+                            self._show_password_prompt(view, origin, username, password)
+                            return
             lookup = events.get("lookup")
             if isinstance(lookup, dict) and lookup.get("type") == "lookup":
                 if self._origin(lookup.get("origin", "")) == origin:

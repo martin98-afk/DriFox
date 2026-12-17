@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>DriFox 浏览器</title>
 <style>/*shell.css*/</style>
 </head>
@@ -23,6 +23,7 @@
       <input id="address" aria-label="地址栏" placeholder="搜索或输入网址" autocomplete="off" spellcheck="false">
       <button id="star" data-act="star" data-icon="star" title="收藏当前页"></button>
     </div>
+    <button id="external" data-act="external" data-icon="external" title="在系统浏览器打开"></button>
     <button id="pick" data-act="pick" data-icon="pick" title="选择页面元素"></button>
     <button id="share" data-panel="share" data-icon="spark" title="交给 AI"><span>交给 AI</span></button>
     <button id="menu" data-panel="menu" data-icon="menu" title="更多操作"></button>

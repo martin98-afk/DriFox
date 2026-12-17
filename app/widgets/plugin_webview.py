@@ -132,10 +132,11 @@ class WebView(QWidget):
     mediaSessionChanged = pyqtSignal(object)
     fullScreenChanged = pyqtSignal(bool)
     statusTextChanged = pyqtSignal(str)
+    faviconChanged = pyqtSignal(object)
     consoleMessage = pyqtSignal(str)
     consoleEvents = pyqtSignal(object)
 
-    def __init__(self, parent=None, *, storage_dir=None, isolated=False):
+    def __init__(self, parent=None, *, storage_dir=None, isolated=False, owner_factory=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
         self._layout = QVBoxLayout(self)
@@ -147,6 +148,7 @@ class WebView(QWidget):
         self._accessibility_active = False
         self._storage_dir = storage_dir
         self._isolated = bool(isolated)
+        self._owner_factory = owner_factory
         self._pool_idle_since = 0.0
         self._history = WebHistory(self)
         self._view = self._create_view(False)
@@ -159,9 +161,12 @@ class WebView(QWidget):
             # 20~100MB 且冷启动 100~500ms，插件页一多就是几十个进程。
             # 共享宿主接受「本地透明页」与「远程页」，但两者类型不同必须分进程，
             # 所以取哪一类由 remote 决定（同一个 owner 下 remote 类型一致）。
-            from app.widgets.servo_view import plugin_servo_owner
+            if self._owner_factory is not None:
+                owner = self._owner_factory(remote)
+            else:
+                from app.widgets.servo_view import plugin_servo_owner
 
-            owner = plugin_servo_owner(remote=remote)
+                owner = plugin_servo_owner(remote=remote)
         # 本地文档一律透明：底色由宿主 QWidget 提供。
         # 不透明时 Servo 会按自身默认背景先出一帧白（实测 transparent=False
         # 有 7 帧浅色、True 为 0），宿主打开插件页时表现为闪白。
@@ -186,6 +191,7 @@ class WebView(QWidget):
         view.mediaSessionChanged.connect(self.mediaSessionChanged)
         view.fullScreenChanged.connect(self.fullScreenChanged)
         view.statusTextChanged.connect(self.statusTextChanged)
+        view.faviconChanged.connect(self.faviconChanged)
         view.loadStarted.connect(self.loadStarted)
         view.loadStarted.connect(self._apply_inspector)
         view.loadFinished.connect(self.loadFinished)
@@ -247,6 +253,7 @@ class WebView(QWidget):
                 old.mediaSessionChanged.disconnect(self.mediaSessionChanged)
                 old.fullScreenChanged.disconnect(self.fullScreenChanged)
                 old.statusTextChanged.disconnect(self.statusTextChanged)
+                old.faviconChanged.disconnect(self.faviconChanged)
             old.loadFinished.disconnect(self.loadFinished)
             old.urlChanged.disconnect(self.urlChanged)
             old.titleChanged.disconnect(self.titleChanged)
