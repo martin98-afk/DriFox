@@ -12,18 +12,43 @@
         && !input.disabled && input.getClientRects().length);
   };
   const formFor = element => element?.form || element?.closest?.("form") || document;
-  const sendLookup = password => {
+  const usernameLike = input => input && !input.disabled && input.getClientRects().length > 0
+    && (/^(email|text|tel)$/i.test(input.type)
+      || String(input.autocomplete || "").toLowerCase() === "username");
+  const sendLookup = (password, usernameInput) => {
     if (!visible(password) || !location.origin || location.origin === "null") return;
-    const username = usernameField(formFor(password), password)?.value || "";
+    const username = (usernameInput || usernameField(formFor(password), password))?.value || "";
     window.__drifoxPasswordLookup = {
       type:"lookup", origin:location.origin, username:String(username).slice(0,512)
     };
   };
   document.addEventListener("focusin", event => {
-    if (event.target?.type === "password") sendLookup(event.target);
+    const target = event.target;
+    if (target?.type === "password") {
+      sendLookup(target);
+      return;
+    }
+    if (!usernameLike(target) || !location.origin || location.origin === "null") return;
+    const root = formFor(target);
+    const passwords = passwordFields(root);
+    const password = passwords.find(p => usernameField(root, p) === target) || passwords[0];
+    if (password) {
+      sendLookup(password, target);
+      return;
+    }
+    // 分步登录：页面暂无可见密码框，但输入框本身像用户名。
+    const hint = String(target.autocomplete || "") + " " + String(target.name || "")
+      + " " + String(target.id || "") + " " + String(target.placeholder || "");
+    if (String(target.autocomplete || "").toLowerCase() === "username"
+      || /username|email|account|login|user/i.test(hint)) {
+      window.__drifoxPasswordLookup = {
+        type:"lookup", origin:location.origin, username:String(target.value || "").slice(0,512)
+      };
+    }
   }, true);
 
   const sent = new WeakMap();
+  const filled = new Set();
   const capture = form => {
     const passwords = passwordFields(form);
     const password = passwords.find(input => input.value) || passwords[0];
@@ -35,6 +60,7 @@
     const username = usernameField(form, password)?.value || "";
     if (username.length > 512 || password.value.length > 4096) return;
     const key = username + "\u0000" + password.value;
+    if (filled.has(key)) return;
     const previous = sent.get(form);
     if (previous?.key === key && Date.now() - previous.time < 30000) return;
     sent.set(form, {key, time:Date.now()});
@@ -80,10 +106,19 @@
 
   window.__drifoxFillCredentials = (username, password) => {
     const fieldsWithPassword = passwordFields(document);
-    const target = fieldsWithPassword[0];
-    if (!target) return false;
-    const root = formFor(target);
-    const user = usernameField(root, target);
+    let target = fieldsWithPassword[0];
+    let user;
+    if (target) {
+      user = usernameField(formFor(target), target);
+    } else {
+      const inputs = fields(document).filter(input => input.type !== "hidden"
+        && !input.disabled && input.getClientRects().length);
+      user = inputs.find(input => String(input.autocomplete || "").toLowerCase() === "username")
+        || inputs.find(input => usernameLike(input)
+          && /username|email|account|login|user/i.test(String(input.name || "") + " "
+            + String(input.id || "") + " " + String(input.placeholder || "")));
+      if (!user) return false;
+    }
     const set = (input, value) => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
       if (setter) setter.call(input, value);
@@ -92,7 +127,8 @@
       input.dispatchEvent(new Event("change", {bubbles:true}));
     };
     if (user && username) set(user, String(username));
-    set(target, String(password));
+    if (target) set(target, String(password));
+    filled.add(String(username || "") + "\u0000" + String(password || ""));
     return true;
   };
 })();

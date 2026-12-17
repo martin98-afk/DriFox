@@ -354,9 +354,16 @@ class BrowserWindowCard(QWidget):
             return
         username = json.dumps(row["username"])
         secret = json.dumps(password)
-        self._current_view().page().runJavaScript(f"window.__drifoxFillCredentials?.({username},{secret})")
+
+        def done(filled):
+            if sip.isdeleted(self):
+                return
+            self._set_status("未找到可填充的登录框" if filled is False else "已填入登录信息")
+
+        self._current_view().page().runJavaScript(
+            f"window.__drifoxFillCredentials?.({username},{secret})", done
+        )
         self.dismiss()
-        self._set_status("已填入登录信息")
 
     def _refresh_passwords(self):
         from .credentials import available, list_passwords

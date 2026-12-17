@@ -7723,6 +7723,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         panel = getattr(self, "_tab_panel", None)
         if panel is not None:
             panel.set_auto_collapse_suppressed(False)
+        # 兜底：状态切换期间若没有走到 resizeEvent 重算（无 resize 事件路径），
+        # 几何稳定后再补一次，保证撑满态工作台填满右侧（幂等）。
+        if self.is_workbench_fullscreen():
+            self._apply_wb_fullscreen_geometry()
 
     def _release_window_state_preview_guard(self):
         """解除状态切换期的预览抑制；随后排入的异步布局交 settle 守卫
@@ -8064,6 +8068,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._resize_bg_labels()
             self._sync_wb_overlay_geometry()
             self._save_geometry()
+            # 撑满态下最大化/还原：QSplitter 按 stretch 把新增宽度分给对话区
+            # （index 1 stretch=1），工作台停在旧宽 → 右侧空出。该分支不启动
+            # _resize_timer，_deferred_resize_complete 不会跑，需在此直接重算
+            # 撑满几何（先 relayout 让 splitter 拿到新总宽，幂等）。
+            if self.is_workbench_fullscreen():
+                self._force_relayout()
+                self._apply_wb_fullscreen_geometry()
             return
 
         if self._resize_blocking:
