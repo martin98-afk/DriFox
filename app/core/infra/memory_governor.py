@@ -222,12 +222,19 @@ def _gate_soft_unload(host, active: bool) -> int:
 
 
 def enforce_renderer_rss_gate(host, active: bool) -> None:
-    """内存承压时卸载远处页面，macOS 使用 footprint，其他平台使用 RSS。"""
+    """单个宿主的检查入口。"""
+    enforce_renderer_pressure_for_windows(((host, active),))
+
+
+def enforce_renderer_pressure_for_windows(targets) -> None:
+    """每轮只采样一次，超限时才遍历各窗口，并统一清空闲渲染器池。"""
     from app.core.infra.rss_sampler import rss_sampler
     from app.widgets.webview_pool import WebViewPool
 
     main_mb, web_mb = rss_sampler.cached_pressure_totals()
     if main_mb < _MAIN_MEMORY_GATE_SOFT_MB and web_mb < RENDERER_MEMORY_GATE_SOFT_MB:
         return
-    _gate_soft_unload(host, active)
+    for host, active in targets:
+        if not _is_sip_deleted(host):
+            _gate_soft_unload(host, active)
     WebViewPool.get_instance().clear()

@@ -1319,12 +1319,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 实例在 _reapply_splitter_handle_styles 首次调用时创建（全局事件过滤器）
         self._splitter_corners: Optional[SplitterCornerController] = None
 
-        # ── 团队成员行「最后活动时间」周期刷新：刷新点（标题变更/一轮结束/
-        # 加入 Tab）只在活动时刻触发，算出的「刚刚」随闲置僵死；30s 重算一次 ──
-        self._member_time_timer = QTimer(self)
-        self._member_time_timer.setInterval(30 * 1000)
-        self._member_time_timer.timeout.connect(self._refresh_member_times)
-        self._member_time_timer.start()
+        # 只在首次进入团队时创建抽屉。成员状态由信号驱动，无周期轮询。
+        self._team_tray = None
 
         # ── 侧边栏内 left 卡片区（嵌入 sidebarSplitter）──
         # 卡片打开前的 TabPanel frame 宽（卡片关闭时恢复）与「卡片占位期间」标记
@@ -1785,6 +1781,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             _tab_panel = getattr(self, "_tab_panel", None)
             if _tab_panel is not None:
                 _tab_panel.refresh_style()
+                if getattr(self, "_team_tray", None) is not None and not _sip.isdeleted(self._team_tray):
+                    self._team_tray.refresh_style()
         except Exception:
             # 不能静默：此前 except pass 吞掉异常 → tm_tabs 计时缺失且侧栏停留旧主题
             logger.exception("[TabManagerWindow] tab panel theme refresh failed")
@@ -3665,6 +3663,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.newTabRequested.connect(self._on_new_tab_requested)
         self._tab_panel.newTempTabRequested.connect(lambda: self._on_new_tab_requested(temp_scope=True))
         self._tab_panel.sidebarToggled.connect(self._on_sidebar_toggled)
+        self._tab_panel.teamMembersChanged.connect(self._sync_team_tray)
         self._tab_panel.teamCloseRequested.connect(self._on_team_close_requested)
         self._tab_panel.teamAddMemberRequested.connect(self._on_team_add_member_requested)
         self._tab_panel.teamNewTaskRequested.connect(self._on_team_new_task_requested)
@@ -5050,6 +5049,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def _on_active_tab_changed(self, index: int) -> None:
         """切换对话标签页 → 同步覆盖层卡片显隐 + 重建标题栏 full 卡片 tab"""
+        self._sync_team_tray()
         self._sync_overlay_cards_to_active_window()
         self._refresh_titlebar_cards()
         self._sync_plugin_titlebar_tabs()
@@ -5558,7 +5558,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     self._tab_panel.update_tab_capsule(cur_idx, team_agent)
                     # 成员会话标题可能就是团队首个真实标题 → 同步 header 统一标题
                     self._sync_team_header_title(_win)
-                    self._tab_panel.update_tab_member_time(cur_idx, self._member_time_text(_win))
                 else:
                     # 非团队窗口：Tab 标题取窗口标题
                     t = _win.windowTitle() or getattr(_win, "_current_project", None) or "对话"
@@ -5597,9 +5596,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 else:  # idle
                     self._tab_panel.update_tab_streaming(cur_idx, False, False)
                     self._tab_panel.update_tab_question(cur_idx, False)
-                    # 一轮结束：成员行「最后活动时间」可能已变（会话保存后）
-                    if getattr(_win, "_team_agent_name", ""):
-                        self._tab_panel.update_tab_member_time(cur_idx, self._member_time_text(_win))
+                # 思考和输出共享同一侧栏状态环，但成员抽屉需区分两个阶段。
+                if getattr(_win, "_team_agent_name", "") and self._resolve_tab_team_id(_win) == self._resolve_tab_team_id(
+                    self.get_current_window()
+                ):
+                    self._sync_team_tray()
 
             window._tab_ai_state_slot = _on_ai_state_changed
             window.ai_state_changed.connect(_on_ai_state_changed)
@@ -5630,7 +5631,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 # 改用项目 icon + 胶囊 + 最后活动时间
                 self._sync_team_header_title(window)
                 panel.set_tab_team_mode(tab_idx, True)
-                panel.update_tab_member_time(tab_idx, self._member_time_text(window))
                 # 团队标题 icon（团队级 project；团队框此时已创建，重新走
                 # _update_tab_icon 团队分支刷新 header）
                 _update_tab_icon(tab_idx, project)
@@ -5685,13 +5685,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 非团队窗口传 "" 留在独立区。胶囊仍显示角色名（team_agent）。
         team_id = self._resolve_tab_team_id(window)
         self._tab_panel.set_tab_team(idx, team_id)
-        # 团队模式切换：团队成员行改用项目 icon + 胶囊 + 最后活动时间；
+        # 团队模式与单会话模式沿用相同的逻辑索引，便于离队时恢复。
         # 退出团队时恢复标题显示（检查点 2：清胶囊与恢复行内容同时处理，勿漏）
         self._tab_panel.set_tab_team_mode(idx, bool(team_id))
         # 同步团队框 header 标题 + 项目 icon（数据源=团队级 project）
         if team_id:
             self._sync_team_header_title(window)
-            self._tab_panel.update_tab_member_time(idx, self._member_time_text(window))
             project = getattr(window, "_current_project", "") or ""
             self._tab_panel.set_team_project(team_id, *self._team_project_icon_data(window, fallback=project))
         else:
@@ -5714,30 +5713,81 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.set_team_label(team_id, title)
         self._tab_panel.set_team_unified_title(team_id, title)
 
-    def _refresh_member_times(self):
-        """周期刷新团队成员行「最后活动时间」（闲置时「刚刚」僵死修复）"""
-        for w in self._windows:
-            if not getattr(w, "_team_agent_name", ""):
-                continue
-            if _sip.isdeleted(w):
-                continue
-            idx = self._window_to_index.get(id(w), -1)
-            if idx < 0:
-                continue
-            self._tab_panel.update_tab_member_time(idx, self._member_time_text(w))
+    def _detach_team_tray(self):
+        """从旧输入区移出。关闭成员窗口前先交还给管理器，避免跟随父窗口销毁。"""
+        tray = getattr(self, "_team_tray", None)
+        if tray is None:
+            return
+        if _sip.isdeleted(tray):
+            self._team_tray = None
+            return
+        previous = tray.parentWidget()
+        if previous is not self:
+            previous.unmount_members(tray)
+            tray.setParent(self)
 
-    @staticmethod
-    def _member_time_text(win) -> str:
-        """团队成员行「最后活动时间」文本（会话最后更新时间 → 相对时间）"""
-        try:
-            from app.utils.session_preview import format_relative_time
+    def _sync_team_tray(self):
+        panel = self._tab_panel
+        if panel._batch_adding() or getattr(panel, "_batch_remove_depth", 0):
+            return
+        current = self.get_current_window()
+        team_id = self._resolve_tab_team_id(current)
+        surface = getattr(current, "_composer_tray", None)
+        set_recipient = getattr(getattr(current, "input_area", None), "set_team_recipient", None)
+        if not team_id or surface is None:
+            self._detach_team_tray()
+            if set_recipient:
+                set_recipient("")
+            return
 
-            sm = getattr(win, "session_manager", None)
-            session = sm.get_current_session() if sm is not None else None
-            ts = str(getattr(session, "last_updated", "") or "")
-            return format_relative_time(ts) if ts else ""
-        except Exception:
-            return ""
+        from app.widgets.team_member_tray import TeamMemberTray, team_members
+
+        windows = [w for w in self._windows if self._resolve_tab_team_id(w) == team_id]
+        members = team_members(windows)
+        if self._team_tray is None or _sip.isdeleted(self._team_tray):
+            self._team_tray = TeamMemberTray(self)
+            self._team_tray.selected.connect(self._select_team_member)
+            self._team_tray.menuRequested.connect(self._show_team_member_menu)
+            self._team_tray.toggleRequested.connect(self._toggle_team_drawer)
+        tray = self._team_tray
+        if tray.parentWidget() is not surface:
+            self._detach_team_tray()
+        name = next(m.name for m in members if m.window_id == current._window_id)
+        if set_recipient:
+            set_recipient(name)
+        tray.bind(team_id, members, current._window_id, panel.team_collapsed(team_id))
+        if tray.parentWidget() is not surface:
+            surface.mount_members(tray)
+
+    def _toggle_team_drawer(self, team_id: str):
+        tray = self._team_tray
+        if tray is not None and tray.queue_open:
+            tray.parentWidget().show_members()
+            if not self._tab_panel.team_collapsed(team_id):
+                return
+        self._tab_panel.toggle_team_drawer(team_id)
+
+    def _team_member_index(self, window_id: str) -> int:
+        """角色可能重复，菜单展开期间也可能增删成员。只解析当前 run 内仍存活的窗口。"""
+        team_id = self._resolve_tab_team_id(self.get_current_window())
+        if team_id:
+            for index, window in enumerate(self._windows):
+                if window._window_id == window_id and self._resolve_tab_team_id(window) == team_id:
+                    return index
+        return -1
+
+    def _select_team_member(self, window_id: str):
+        index = self._team_member_index(window_id)
+        if index < 0 or index == self._tab_panel.active_index:
+            return
+        # 抽屉连续切人时无需对整个旧页抓图。仍然走统一激活链同步浮动卡、工作台和插件。
+        with self._suppress_fade_activation():
+            self._tab_panel.set_active_index(index)
+
+    def _show_team_member_menu(self, window_id: str, pos: QPoint):
+        index = self._team_member_index(window_id)
+        if index >= 0:
+            self._tab_panel.show_member_menu(index, pos)
 
     def _resolve_team_title(self, window) -> str:
         """团队统一任务标题：run 内最早生成的真实标题，未生成时回退团队名
@@ -5915,6 +5965,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not (0 <= idx < len(self._windows)):
             return
         window = self._windows[idx]
+        tray = getattr(self, "_team_tray", None)
+        if tray is not None and (_sip.isdeleted(tray) or tray.parentWidget() is getattr(window, "_composer_tray", None)):
+            self._detach_team_tray()
         _win_id = getattr(window, "_window_id", None)
         pages = getattr(self, "_workspace_page_host", None)
         if pages:

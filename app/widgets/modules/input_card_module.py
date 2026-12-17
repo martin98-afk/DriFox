@@ -29,7 +29,7 @@ class InputCardModule(UIModule):
     module_id = "input_card"
 
     def build(self, host) -> None:
-        from PyQt5.QtCore import Qt, QTimer
+        from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
         from qfluentwidgets import setFont
 
@@ -117,11 +117,6 @@ class InputCardModule(UIModule):
         # 并触发 _adjust_height_to_content；这里不重复连接，避免一次输入
         # 触发两次布局重算导致抖动。系统卡片开/关路径会显式调用
         # _on_input_area_height_changed。
-        host.input_area.slashTriggered.connect(host._on_slash_triggered)
-        host.input_area.slashDismissed.connect(host._on_slash_dismissed)
-        host.input_area.slashShowHint.connect(host._on_slash_show_hint)
-        host.input_area.atTriggered.connect(host._on_at_triggered)
-        host.input_area.atDismissed.connect(host._on_at_dismissed)
         host.input_area.files_dropped.connect(host._on_files_dropped)
         host.input_area.imagePreviewRequested.connect(host._preview_input_image, Qt.QueuedConnection)
         host.input_area.imageReferenceReplaced.connect(host._replace_image_attachment)
@@ -136,51 +131,18 @@ class InputCardModule(UIModule):
         host.input_area.attachmentsRemoved.connect(host._on_attachments_removed_from_text)
         card_layout.addWidget(host.input_area)
 
-        # 加载输入历史
-        host._load_input_history()
-
-        # 命令卡片 / 文件提及卡片（P1-1 懒实例化）：两卡合计数千行组件
-        # （CommandCard ~3253 行 / FileMentionCard ~2330 行，含 QFileSystemWatcher
-        # + 后台扫描线程），构造段同步创建估 50-150ms，占首帧关键路径。
-        # 改为延迟装配（_install_lazy_cards，singleShot 50ms 错开 critical 批次）：
-        # - 构造段零实例化、零 import（两卡模块的 import 级联也随装配延迟）；
-        # - 装配完成前属性不存在：main_widget 全部消费点为 `if not hasattr(...): return`
-        #   守卫（:7365/:7448/:7475 等）安全跳过；input_area._get_card()/_get_file_mention_card()
-        #   返回 None 且消费点判空（bottom_input_area.py:547/:714）；主题/插件侧
-        #   getattr(card, None) 同样安全 → 窗口期内 slash/@ 菜单暂不可用，无崩溃路径
-        #   （用户最早输入 / 至少数百 ms 后，无感知）。
-        # - 装配完成后属性/注册/信号拓扑与原同步版完全一致（见 _install_lazy_cards）。
-        # 注意：不能用「属性置 None」语义 —— main_widget 守卫是 hasattr 而非判空，
-        # None 会在 :7370 self._command_card.show_card(...) 处 AttributeError。
-        def _install_lazy_cards():
-            """延迟装配命令卡与文件提及卡（P1-1）。
-
-            挂到 host 供测试同步触发（tests/plugins/test_input_card_module.py）。
-            host 已销毁时静默跳过（启动后立即关窗的窗口期）。
-            """
-            try:
-                import sip
-
-                if sip.isdeleted(host):
-                    return
-            except Exception:
-                pass
-            if getattr(host, "_is_destroyed", False):
+        # 每个会话只创建用户实际用过的补全卡。先连接构造器，保证首个信号
+        # 也能在原来的宿主回调中显示；仅粘贴完整路径时无需构建文件树或扫描目录。
+        def _ensure_command_card():
+            if hasattr(host, "_command_card") or getattr(host, "_is_destroyed", False):
                 return
             from app.widgets.cards.floating.command_card import CommandCard
-            from app.widgets.cards.floating.file_mention_card import FileMentionCard
 
-            mgr = host._card_manager
             # 命令卡片（必须是输入框创建后）
             host._command_card = CommandCard(host._bottom_input_container, host=host)
             host._command_card.setVisible(False)
             host.input_area.set_command_card(host._command_card)
-            # 命令卡片：注册到 L1 补全容器（ContainerType.COMPLETION），不再与
-            # BOTTOM 里的状态卡/系统卡同桶 —— 这是"命令卡参数态与排队卡抢高度、
-            # 排队卡被压在参数行上"的结构性修复（见 card_manager.ContainerType 注释）。
-            # 注：不再压制 sub_agent_compact —— L2 状态层（子智能体/排队/撤销）表达的是
-            # "系统正在发生的事"，与输入补全语义正交；压制它会让"子智能体运行中打 /"
-            # 之后状态卡再也不回来（CardManager 有压制声明但无恢复栈）。
+            # 注册到独立的补全层，不挤占排队、撤销等状态卡。
             mgr.register_card(
                 host._window_id,
                 ContainerType.COMPLETION,
@@ -191,7 +153,11 @@ class InputCardModule(UIModule):
             )
             host._completion_container.add_card("command", host._command_card)
 
-            # 文件提及卡片（输入 @ 时显示文件列表）
+        def _ensure_file_mention_card():
+            if hasattr(host, "_file_mention_card") or getattr(host, "_is_destroyed", False):
+                return
+            from app.widgets.cards.floating.file_mention_card import FileMentionCard
+
             host._file_mention_card = FileMentionCard(host._bottom_input_container)
             host._file_mention_card.setVisible(False)
             host.input_area.set_file_mention_card(host._file_mention_card)
@@ -207,16 +173,28 @@ class InputCardModule(UIModule):
             )
             host._completion_container.add_card("file_mention", host._file_mention_card)
 
-        host._install_lazy_cards = _install_lazy_cards
-        # 50ms：错开启动 critical 批次（会话创建等 0ms 任务），早于 200ms 的
-        # _ensure_file_mention_cache（装配先于预缓存，顺序不变）。
-        QTimer.singleShot(50, _install_lazy_cards)
+        def _install_lazy_cards():
+            """保留插件显式预装两卡的入口。"""
+            from PyQt5 import sip
 
-        # 预缓存文件列表：延迟到事件循环空闲后执行，不阻塞 UI 初始化
-        QTimer.singleShot(200, host._ensure_file_mention_cache)
+            if not sip.isdeleted(host):
+                _ensure_command_card()
+                _ensure_file_mention_card()
+
+        mgr = host._card_manager
+        host._install_lazy_cards = _install_lazy_cards
+        host.input_area.slashTriggered.connect(_ensure_command_card)
+        host.input_area.slashShowHint.connect(_ensure_command_card)
+        host.input_area.atTriggered.connect(_ensure_file_mention_card)
+        host.input_area.slashTriggered.connect(host._on_slash_triggered)
+        host.input_area.slashDismissed.connect(host._on_slash_dismissed)
+        host.input_area.slashShowHint.connect(host._on_slash_show_hint)
+        host.input_area.atTriggered.connect(host._on_at_triggered)
+        host.input_area.atDismissed.connect(host._on_at_dismissed)
+        host.input_area.mention_workdir = getattr(host, "_get_current_workdir", None)
+        host._load_input_history()
 
         # 撤销删除卡片
-        mgr = host._card_manager
         host._undo_delete_card = UndoDeleteCard(host._bottom_input_container)
         host._undo_delete_card.setVisible(False)
         host._undo_delete_card.restoreRequested.connect(host._restore_deleted_message)

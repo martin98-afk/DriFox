@@ -162,7 +162,6 @@ from app.widgets.cards import (
     TopCardContainer,
 )
 from app.widgets.question_edge_navigator import QuestionEdgeNavigator, locate_question_batch, question_previews
-from app.widgets.cards.floating.share_card import ShareCardContent
 
 # [PERF] 设置卡导入纪律：顶层仅保留 __init__/setup_ui 直线构造的卡片；
 # 延迟构建（_ensure_*）与运行时回调使用的卡片全部在使用点函数内导入，
@@ -790,6 +789,31 @@ def _get_gen_thread_pool() -> QThreadPool:
         _gen_thread_pool_shared.setMaxThreadCount(2)
     return _gen_thread_pool_shared
 
+def _pressure_targets():
+    """沿用窗口注册表的弱引用，避免定时器额外持有关闭的会话。"""
+    for win in window_registry.alive_window_instances():
+        if _is_sip_deleted(win) or getattr(win, "_is_destroyed", False) or not win._batch_cards:
+            continue
+        if win._is_virtual_recycling or win._is_loading_history_batches or win._is_jump_in_flight():
+            continue
+        yield win, _is_current_tab_active(win)
+
+
+def _check_renderer_pressure():
+    memory_governor.enforce_renderer_pressure_for_windows(_pressure_targets())
+
+
+def _ensure_pressure_timer():
+    """一个应用共享一次 15 秒检查。定时器随 QApplication 销毁。"""
+    app = QApplication.instance()
+    if app is None or getattr(app, "_drifox_pressure_timer", None) is not None:
+        return
+    timer = QTimer(app)
+    timer.timeout.connect(_check_renderer_pressure)
+    timer.start(15_000)
+    app._drifox_pressure_timer = timer
+
+
 def _warmup_qt_renderer_if_enabled() -> None:
     """仅纯 Qt 渲染器通道预热（WebEngine 通道不建这些控件）。"""
     try:
@@ -1362,9 +1386,6 @@ class OpenAIChatToolWindow(ToolWindow):
         self._max_rendered_cards: int = effective_render_quota(base_quota, _primary_screen_dpr())
         self._render_tick: float = 0.0
         self._recycle_lru_call_count: int = 0  # 计数校准（每 20 次重算实际计数）
-        self._memory_pressure_timer = QTimer(self)
-        self._memory_pressure_timer.timeout.connect(self._release_pages_under_pressure)
-        self._memory_pressure_timer.start(15_000)
         # ★ 用量聚合（T6）：套餐用量结果由进程级单例 UsageService 广播
         # （全局缓存 + 单例轮询，N tab × 同 provider 只发 1 路请求），
         # 替代旧的 per-window _coding_plan_result_ready 信号桥接。
@@ -1640,23 +1661,9 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 注册到全局实例列表（用于多窗口事件广播）
         window_registry.register_window(self)
+        _ensure_pressure_timer()
 
-        # 【性能优化】延迟构建重型卡片内容（记忆/历史/模型选择等），
-        # 让窗口外壳（chat_scroll_area + 输入区域）先出现。
-        # 800ms 延迟让首帧绘制完成后再开始填充内容。
-        # 卡片内部进一步按 singleShot(0) 链式逐个构建，避免一次冻结 UI。
-        # P2 懒加载：窗口未激活（Tab 模式非当前页）时定时器回调只置待建标记，
-        # 首次激活（showEvent）时由 _maybe_build_deferred_content 补建，
-        # 避免每个后台 tab 都全量构建重型卡片。
-        self._deferred_build_pending = False
         self._settings_popup_pending = False
-        # 批4 N9：迁移至队列（O4：init_ui_plugins_deferred 之后）
-        self._deferred_queue.register(
-            "deferred_build_cards",
-            lambda: self._safe_timer_call(self._deferred_build_cards),
-            priority="idle",
-            delay_ms=800,
-        )
 
     # 全局标志：自动更新检查在整个应用生命周期内只触发一次
     _global_auto_update_checked = False
@@ -1792,19 +1799,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # History/Memory/ModelConfig: 系统卡片
         # 子智能体运行区不再占底部容器：已迁入 system-subagent 插件的消息卡内嵌面板。
 
-        # 注：history/share/history_questions/memory/model_config/model_selector
-        # 六张系统卡片框架已懒创建（P0-1），注册/入容器在各自 _ensure_xxx_card() 中执行，
-        # 由 _deferred_build_cards 链预构建 + 打开入口兜底，避免 setup_ui 关键路径开销。
-
-        # 注：tool_control 卡批1 懒创建，注册/入容器在 _ensure_tool_control_card() 中执行，
-        # _toggle_tool_control_card 入口兜底。
-
-        # 注：model_selector 卡片框架懒创建，注册/入容器见 _ensure_model_selector_card()
-
-    # ── 六张系统卡片框架懒创建（P0-1 性能优化）──
-    # 原 setup_ui 同步段直接创建框架（每窗口 ~160ms），改为惰性创建：
-    # 由 _deferred_build_cards 链（800ms 后）预构建 + 卡片打开入口 ensure 兜底，
-    # 保证「打开卡片 → 框架已就绪」行为不变。属性名/注册语义与改造前完全一致。
+        # 分享、模型选择和模型参数等面板按需创建。仅浏览会话不创建隐藏控件。
 
     # ── 历史会话页（已插件化：history-manager 插件的工作台页） ──
 
@@ -1844,12 +1839,16 @@ class OpenAIChatToolWindow(ToolWindow):
         return svc.card if svc is not None else None
 
     def _ensure_share_card(self):
-        """确保分享卡片框架已创建（内容由 _build_deferred_card_share 填充）"""
+        """首次分享时创建框架和内容，之后仅替换消息。"""
         if self._share_card is not None:
             return
+        from app.widgets.cards.floating.share_card import ShareCardContent
+
         self._share_card = BaseSettingsCard("分享当前对话", icon_svg="邮件-发送", parent=self)
         self._share_card.set_height_mode("content")
         self._share_card.setVisible(False)
+        self._share_card_content = ShareCardContent(self, header_label=self._share_card.title_label)
+        self._share_card.content_layout.addWidget(self._share_card_content)
         self._share_card.closed.connect(lambda: self._card_manager.hide_card("share", self._window_id))
         self._card_manager.register_card(
             self._window_id, ContainerType.TOP, "share", self._share_card, system_card=True
@@ -1942,7 +1941,7 @@ class OpenAIChatToolWindow(ToolWindow):
             self._bottom_card_container.add_card("permission", self._permission_floating_widget)
 
     def _ensure_model_config_card(self):
-        """确保模型配置卡片框架已创建（内容由 _build_deferred_card_model_config 填充）"""
+        """确保模型配置卡片框架已创建。"""
         if self._model_config_card is not None:
             return
         self._model_config_card = BaseSettingsCard("模型配置", icon_svg="大模型", parent=self)
@@ -1961,12 +1960,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._bottom_card_container.add_card("model_config", self._model_config_card)
 
     def _ensure_model_config_popup(self):
-        """确保模型配置卡片内容已构建（幂等）
-
-        与 _ensure_model_selector_card_content 同理：延迟构建链可能尚未执行，
-        用户提前点击模型参数按钮时兜底立即构建，避免
-        _load_model_config_to_card 访问 _model_config_popup 为 None。
-        """
+        """首次打开时创建模型配置卡片内容并连接信号。"""
         if self._model_config_popup is not None:
             return
         from app.widgets.cards.settings.model_config_card import ModelConfigCard
@@ -1977,7 +1971,7 @@ class OpenAIChatToolWindow(ToolWindow):
         self._model_config_card.content_layout.addWidget(self._model_config_popup)
 
     def _ensure_model_selector_card(self):
-        """确保模型选择浮层已创建（内容由 _build_deferred_card_model_selector 填充）"""
+        """确保模型选择浮层已创建。"""
         if self._model_selector_card is not None:
             return
         from app.widgets.cards.settings.model_selector_card import ModelSelectorPopup
@@ -1994,12 +1988,7 @@ class OpenAIChatToolWindow(ToolWindow):
             return False
 
     def _ensure_model_selector_card_content(self):
-        """确保模型选择卡片内容已构建（幂等）
-
-        延迟构建链（_build_deferred_card_model_selector）可能因 800ms 定时器
-        未触发 / P2 懒加载 pending / 构建失败而尚未执行；用户提前点击模型选择
-        按钮时本方法兜底立即构建，避免 _load_model_selector_to_card 访问 None。
-        """
+        """首次打开时创建模型选择卡片内容并连接信号。"""
         if self._model_selector_card_content is not None:
             return
         from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
@@ -2013,72 +2002,6 @@ class OpenAIChatToolWindow(ToolWindow):
         content.paramsApplied.connect(self._on_config_applied)
         content.closeRequested.connect(self._model_selector_card.dismiss)
         self._model_selector_card.attach_content(content)
-
-    def _deferred_build_cards(self):
-        """【性能优化】延迟构建重型卡片内容（分批渐进式）
-
-        在 setup_ui 中仅创建卡片的轻量框架（BaseSettingsCard），
-        而卡片内部的重量级内容 widget 在本方法中创建并填充。
-
-        性能优化：每个卡片使用独立的 QTimer.singleShot(0) 调度，
-        让 Qt 事件循环在卡片创建之间有机会处理绘制事件，
-        避免 6 张卡片连续同步创建导致 UI 冻结数秒。
-
-        P2 懒加载：若窗口尚未激活（Tab 模式非当前页，isVisible() 为 False），
-        本回调不构建卡片，仅置 _deferred_build_pending 待建标记；
-        待窗口首次变为可见（showEvent）时由 _maybe_build_deferred_content
-        重新触发本方法补建，避免每个后台 tab 都全量构建 7 张重型卡片。
-        """
-        if getattr(self, "_is_destroyed", False):
-            return  # 窗口已销毁：800ms 定时器仍可能触发，直接跳过
-        if not self.isVisible():
-            self._deferred_build_pending = True
-            return
-        self._deferred_card_build_step = 0
-        self._deferred_card_steps = [
-            self._build_deferred_card_share,
-            self._build_deferred_card_model_config,
-            self._build_deferred_card_model_selector,
-        ]
-        self._schedule_next_deferred_card()
-
-    def _schedule_next_deferred_card(self):
-        """调度下一个卡片构建步骤（每次 yield 给事件循环）"""
-        if self._deferred_card_build_step < len(self._deferred_card_steps):
-            step = self._deferred_card_steps[self._deferred_card_build_step]
-            self._deferred_card_build_step += 1
-            QTimer.singleShot(0, step)
-
-    def _build_deferred_card_share(self):
-        """── ② 分享卡片 ──"""
-        try:
-            self._ensure_share_card()  # P0-1：框架惰性创建
-            self._share_card_content = ShareCardContent(self, header_label=self._share_card.title_label)
-            self._share_card.content_layout.addWidget(self._share_card_content)
-        except Exception:
-            logger.exception("[DeferredBuild] ShareCard 构建失败")
-        finally:
-            self._schedule_next_deferred_card()
-
-    def _build_deferred_card_model_config(self):
-        """── ⑤ 模型配置卡片 ──"""
-        try:
-            self._ensure_model_config_card()  # P0-1：框架惰性创建
-            self._ensure_model_config_popup()
-        except Exception:
-            logger.exception("[DeferredBuild] ModelConfigCard 构建失败")
-        finally:
-            self._schedule_next_deferred_card()
-
-    def _build_deferred_card_model_selector(self):
-        """── ⑥ 模型选择卡片 ──"""
-        try:
-            self._ensure_model_selector_card()  # P0-1：框架惰性创建
-            self._ensure_model_selector_card_content()
-        except Exception:
-            logger.exception("[DeferredBuild] ModelSelectorCard 构建失败")
-        finally:
-            self._schedule_next_deferred_card()
 
     def _setup_title_bar(self):
         """设置标题栏按钮"""
@@ -2568,14 +2491,7 @@ class OpenAIChatToolWindow(ToolWindow):
         return apply_model_defaults(config, model_name, provider=config.get("provider_name", ""))
 
     def _maybe_build_deferred_content(self):
-        """【P2 懒加载】窗口首次激活（变为可见）时补建延迟的重型内容
-
-        由 showEvent 触发。仅当本窗口此前因未激活而置了待建标记时才补建：
-        - _deferred_build_pending  → 重新触发 _deferred_build_cards（7 张卡片）
-        - _settings_popup_pending  → 重新触发 _build_settings_popup
-
-        已构建（无 pending）时直接返回，保证"首次激活后与现有行为等价"，
-        不会重复构建、不会改变构建内容与时机。
+        """窗口首次激活时补建后台页推迟加载的设置面板。
 
         销毁守卫：showEvent 是 Qt 事件处理器，其栈内异常会直接 abort（不被
         pytest-qt 捕获）；窗口已销毁（deleteLater 后）触发的补建一律跳过，
@@ -2592,9 +2508,6 @@ class OpenAIChatToolWindow(ToolWindow):
             pass
         if not self.isVisible():
             return
-        if getattr(self, "_deferred_build_pending", False):
-            self._deferred_build_pending = False
-            QTimer.singleShot(0, lambda: self._safe_timer_call(self._deferred_build_cards))
         if getattr(self, "_settings_popup_pending", False):
             self._settings_popup_pending = False
             QTimer.singleShot(0, lambda: self._safe_timer_call(self._build_settings_popup))
@@ -2777,11 +2690,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 priority="critical",
                 delay_ms=2500,
             )
-        # ── 批4：保序约束（O1/O4/O5）+ 屏障（O7）+ 启动（幂等）──
+        # ── 批4：保序约束（O1/O5）+ 屏障（O7）+ 启动（幂等）──
         q.add_order_constraint("sync_working_directory", "load_session_from_record")  # O1
         q.add_order_constraint("sync_working_directory", "apply_branch_or_create_session")  # O1
         q.add_order_constraint("sync_working_directory", "create_new_session")  # O1
-        q.add_order_constraint("init_ui_plugins_deferred", "deferred_build_cards")  # O4
         q.add_order_constraint("models_dev_sync", "load_model_configs")  # O5
         # Qt 渲染器冷启动预热：首个代码块/正文标签的 pygments/QTextEdit/图标
         # 首次构造 ~53ms（实测），放启动空闲期做，避免首帧计入长任务。
@@ -3549,7 +3461,6 @@ class OpenAIChatToolWindow(ToolWindow):
         """（委托全局卡片控制器 GlobalCardController）
 
         P2 懒加载：窗口未激活时跳过构建，置待建标记，激活时补建
-        （与 _deferred_build_cards 同理，避免后台 tab 全量构建 settings）。
         """
         if getattr(self, "_is_destroyed", False):
             return  # 窗口已销毁：3500ms 定时器仍可能触发，直接跳过
@@ -3872,7 +3783,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 # build 时 slot 查空 → 无分支标签；此处注册表已就绪，补装一次
                 self._install_titlebar_widgets()
                 # 托盘条目补挂：首窗 build 时区域尚无条目（插件延迟加载）
-                tray = self.__dict__.get("_project_tray")
+                tray = self.__dict__.get("_composer_tray")
                 if tray is not None:
                     tray.mount_plugin_entries()
                 # 确保 UI 插件命令在 CommandManager 中（覆盖 register_all_commands 的清理）
@@ -4211,9 +4122,9 @@ class OpenAIChatToolWindow(ToolWindow):
                 finally:
                     self._branch_widget = None
             self._install_titlebar_widgets()
-            tray = self.__dict__.get("_project_tray")
+            tray = self.__dict__.get("_composer_tray")
             if tray is not None:
-                tray.rebuild_plugin_entries()
+                tray.mount_plugin_entries()
         except Exception as e:
             logger.warning(f"[MainWidget] 标题栏/托盘插件 widget 重建失败: {e}")
 
@@ -7475,11 +7386,7 @@ class OpenAIChatToolWindow(ToolWindow):
         return ""
 
     def _on_at_triggered(self, query: str):
-        """输入框 @ 触发 - 更新文件提及卡片并显示
-
-        性能保证：缓存已在 ensure_cache 中预填充，
-        show_card 仅做 O(n) 内存过滤，无 I/O。
-        """
+        """首次 @ 由 show_card 异步建立目录缓存，之后复用。"""
         if not hasattr(self, "_file_mention_card"):
             return
 
@@ -7496,14 +7403,6 @@ class OpenAIChatToolWindow(ToolWindow):
         self._card_manager.show_card("file_mention", self._window_id)
         # 把焦点还给输入框
         self.input_area.setFocus(Qt.OtherFocusReason)
-
-    def _ensure_file_mention_cache(self):
-        """延迟预缓存文件列表（UI 初始化完成后调用）"""
-        if not hasattr(self, "_file_mention_card"):
-            return
-        workdir = self._get_current_workdir()
-        if workdir:
-            self._file_mention_card.ensure_cache(workdir)
 
     def _on_at_dismissed(self):
         """输入框 @ 触发结束 - 隐藏文件提及卡片"""
@@ -8831,6 +8730,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if hasattr(self, "input_area"):
             # 标记系统卡片处于打开状态
             self._system_cards_open = True
+            if composer := self.__dict__.get("_composer_tray"):
+                composer.set_suspended(True)
 
             # 项目托盘（项目名 + 分支 chip）挂在输入框上沿的 ComposerTray 里，
             # 不在 _input_card 内部，收起输入卡不会带走它；卡片打开期间它会
@@ -8938,6 +8839,8 @@ class OpenAIChatToolWindow(ToolWindow):
             self.input_area.setFocusPolicy(Qt.ClickFocus)
             self._input_area_collapsed = False
             self._apply_bottom_input_stack_style(self.input_area.hasFocus())
+            if composer := self.__dict__.get("_composer_tray"):
+                composer.set_suspended(False)
             # 恢复打开系统卡时让位的项目托盘：只在欢迎布局（空会话）下可见，
             # 与 _set_welcome_layout 同一判据，避免非欢迎页凭空露出托盘。
             tray = self.__dict__.get("_project_tray")
@@ -14756,11 +14659,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 recent.pop(k, None)
         return True
 
-    def _release_pages_under_pressure(self):
-        if self._is_virtual_recycling or self._is_loading_history_batches or self._is_jump_in_flight():
-            return
-        memory_governor.enforce_renderer_rss_gate(self, _is_current_tab_active(self))
-
     def _recycle_lru_batches(self):
         """B4 温和层：并发页超限时按「距可视区最远优先」淘汰批次 UI。
 
@@ -18528,8 +18426,6 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_share_clicked(self):
         """分享当前对话：切换分享卡片显示"""
-        self._ensure_share_card()  # P0-1：框架懒创建（原 hasattr 检查改为惰性创建）
-
         # 如果卡片正在关闭中（状态为 visible），直接 toggle 关闭
         if self._card_manager.is_card_visible("share", self._window_id):
             self._card_manager.hide_card("share", self._window_id)
@@ -18565,8 +18461,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 注入消息数据后显示（构建与归档一致的完整 session 记录）
         record = self._build_session_export(session, messages)
-        if self._share_card_content:
-            self._share_card_content.set_messages(record, session.name or "")
+        self._ensure_share_card()
+        self._share_card_content.set_messages(record, session.name or "")
         self._card_manager.toggle_card("share", self._window_id)
 
     def _load_full_messages_for_export(self, session) -> list:
@@ -25576,7 +25472,7 @@ class OpenAIChatToolWindow(ToolWindow):
         """
         bw = getattr(self, "_branch_widget", None)
         # 托盘插件条目（独立工作树开关等）跟随主题重刷：不依赖分支标签是否装配
-        tray = self.__dict__.get("_project_tray")
+        tray = self.__dict__.get("_composer_tray")
         if tray is not None:
             tray.notify_entries_refresh()
         if bw is None:

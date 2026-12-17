@@ -1,16 +1,5 @@
 # -*- coding: utf-8 -*-
-"""团队框 header hover 按钮占位回归测试
-
-覆盖：
-- hover 显示/隐藏三按钮（新建任务/快速新建成员/解散），badge.x / 团队名 x 恒定不横移
-  （无占位处理时按钮 hidden→visible 会挤压左侧元素，实测 badge.x 220→148）
-- hover 前后 header 高度恒定
-- 空闲态无常驻空白（#11：btn_area 只定高不定宽，空闲零占位）
-- badge 恒在团队名左侧（#12 用户定案布局）+ 运行/待答文案不裁断
-- 折叠态按钮占位容器整体隐藏（C3 窄条无空白）、展开态恢复
-
-风格对齐 tests/widgets/test_tab_panel_team_project_ui.py 的横向 geometry 断言。
-"""
+"""团队入口在悬停时以操作按钮替换人数，保持标题位置和行高。"""
 
 from unittest.mock import patch
 
@@ -40,7 +29,7 @@ def panel(qtbot):
 
 
 class TestTeamHoverButtonArea:
-    """hover 三按钮占位：显隐不重排"""
+    """hover 操作按钮占位：显隐不重排"""
 
     def _setup_team(self, panel, team_id="run_1"):
         idx = panel.add_tab("会话A")
@@ -49,7 +38,7 @@ class TestTeamHoverButtonArea:
         return idx, grp
 
     def test_hover_buttons_keep_name_x_constant(self, panel, qtbot, isolated_app_state):
-        """三按钮显隐前后团队名 x 恒定（idle 态人数 badge 不展示）"""
+        """操作按钮显隐前后团队名 x 恒定"""
         _, grp = self._setup_team(panel)
         panel.show()
         qtbot.waitExposed(panel)
@@ -59,18 +48,18 @@ class TestTeamHoverButtonArea:
         name = grp._team_name_label
         btn_area = grp._team_btn_area
         assert btn_area is not None and not btn_area.isHidden(), "按钮区展开态应始终可见"
-        assert badge.isHidden(), "人数不展示：idle 态 badge 应隐藏"
+        assert badge.isVisible() and badge.text() == "1"
         name_x_before = name.geometry().x()
 
-        # hover 进入：三按钮 hidden→visible
-        grp._team_new_task_btn.setVisible(True)
-        grp._team_close_btn.setVisible(True)
+        # hover 进入：操作按钮 hidden→visible
+        grp._team_header.enterEvent(None)
+        assert grp._team_close_btn.isVisible() and grp._team_badge.isHidden()
         QApplication.processEvents()
         assert name.geometry().x() == name_x_before, "hover 显示按钮后团队名不得横移"
 
-        # hover 离开：三按钮恢复隐藏
-        grp._team_new_task_btn.setVisible(False)
-        grp._team_close_btn.setVisible(False)
+        # hover 离开：操作按钮恢复隐藏
+        grp._team_header.leaveEvent(None)
+        assert not grp._team_close_btn.isVisible() and grp._team_badge.isVisible()
         QApplication.processEvents()
         assert name.geometry().x() == name_x_before, "hover 隐藏按钮后团队名不得横移"
 
@@ -85,13 +74,13 @@ class TestTeamHoverButtonArea:
         h_before = header.height()
         assert h_before > 0, "布局生效后 header 应有实际高度"
 
-        grp._team_new_task_btn.setVisible(True)
-        grp._team_close_btn.setVisible(True)
+        grp._team_header.enterEvent(None)
+        assert grp._team_close_btn.isVisible() and grp._team_badge.isHidden()
         QApplication.processEvents()
         assert header.height() == h_before, "hover 显示按钮后 header 高度不得变化"
 
-        grp._team_new_task_btn.setVisible(False)
-        grp._team_close_btn.setVisible(False)
+        grp._team_header.leaveEvent(None)
+        assert not grp._team_close_btn.isVisible() and grp._team_badge.isVisible()
         QApplication.processEvents()
         assert header.height() == h_before, "hover 隐藏按钮后 header 高度不得变化"
 
@@ -112,7 +101,7 @@ class TestTeamHoverButtonArea:
 
         #11：btn_area setFixedSize(68,20) 恒占位 → 右侧 68px 空白 + grp 最小宽
         被撑到 154；现只定高不定宽，空闲零占位。
-        #12：badge 恒在团队名左侧。
+        #12：人数在团队名右侧。
         """
         _, grp = self._setup_team(panel)
         panel.show()
@@ -129,31 +118,26 @@ class TestTeamHoverButtonArea:
         assert grp.minimumSizeHint().width() <= 120, (
             f"grp 最小宽应回落（回归时 154），实际 {grp.minimumSizeHint().width()}"
         )
-        # 人数不展示（用户定案）：idle 态 badge 隐藏，不再显示成员数
-        assert badge.isHidden(), "idle 态不应显示成员数 badge"
+        assert badge.isVisible() and badge.geometry().left() > name.geometry().right()
 
-    def test_badge_hidden_on_state_change(self, panel, qtbot, isolated_app_state):
-        """聚合 badge 已停用：待答/运行态变化后 badge 仍保持隐藏（状态由成员行行尾表达）"""
-        _, grp = self._setup_team(panel)
+    def test_badge_counts_members_and_prioritizes_questions(self, panel, qtbot, isolated_app_state):
+        first, grp = self._setup_team(panel)
+        second, _ = self._setup_team(panel)
         panel.show()
         qtbot.waitExposed(panel)
-
-        badge = grp._team_badge
-        for running_count in (1, 12):
-            grp._team_streaming_count = running_count
-            grp._team_question_count = 0
-            panel._update_team_badge(grp)
-            QApplication.processEvents()
-            assert badge.isHidden(), f"运行态 badge 应隐藏，实际可见（count={running_count}）"
-
-        grp._team_streaming_count = 0
-        grp._team_question_count = 3
-        panel._update_team_badge(grp)
-        QApplication.processEvents()
-        assert badge.isHidden(), "待答态 badge 同样应隐藏"
+        panel.update_tab_streaming(first, True)
+        assert grp._team_icon._ring_state == "streaming"
+        panel.update_tab_question(second, True)
+        assert grp._team_badge.text() == "2" and "1 人待确认" in grp._team_badge.toolTip()
+        assert grp._team_icon._ring_state == "question"
+        panel.remove_tab(second)
+        assert grp._team_badge.text() == "1"
+        assert grp._team_icon._ring_state == "streaming"
+        panel.update_tab_streaming(first, False, True)
+        assert grp._team_icon._ring_state == "error"
 
     def test_narrow_panel_hover_name_not_crushed(self, panel, qtbot, isolated_app_state):
-        """窄栏 + hover：团队标题不被 badge 挤压（badge 停用后标题区域完整保留）"""
+        """窄栏 + hover：团队标题不被 badge 挤压"""
         _, grp = self._setup_team(panel)
         panel.show()
         qtbot.waitExposed(panel)
@@ -166,8 +150,8 @@ class TestTeamHoverButtonArea:
         panel.resize(180, 500)
         QApplication.processEvents()
 
-        grp._team_new_task_btn.setVisible(True)
-        grp._team_close_btn.setVisible(True)
+        grp._team_header.enterEvent(None)
+        assert grp._team_close_btn.isVisible() and grp._team_badge.isHidden()
         QApplication.processEvents()
         QApplication.processEvents()
 

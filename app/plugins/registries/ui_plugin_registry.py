@@ -1036,7 +1036,7 @@ class UIPluginRegistry:
             (
                 "toolbar:composer_tray",
                 TOOLBAR_BUTTON,
-                "欢迎页输入框上沿托盘条目（payload=QWidget 或 (host)->QWidget）",
+                "输入框上沿托盘（payload=(host)->QWidget，metadata.scope 默认 welcome，可选 chat / all）",
             ),
             ("menu:message_card", MENU, "消息卡片右键菜单"),
             ("menu:tab", MENU, "Tab 标签右键菜单"),
@@ -3146,6 +3146,10 @@ class UIPluginRegistry:
             from app.core.infra.ui_event_bus import EV_WORKBENCH_BADGES_CHANGED, UIEventBus
 
             UIEventBus.get_instance().publish(EV_WORKBENCH_BADGES_CHANGED)
+        elif region_id == "toolbar:composer_tray":
+            from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, UIEventBus
+
+            UIEventBus.get_instance().publish(EV_COMPOSER_ENTRIES_CHANGED)
 
     def get_region_entries(self, region_id: str) -> list:
         """获取区域条目（priority 降序 → 注册序；未声明区域返回空列表）"""
@@ -4666,7 +4670,8 @@ class UIPluginRegistry:
             logger.debug(f"[UIPluginRegistry] MCP handler 清理失败: {e}")
         # 清理通用区域条目（Phase E）；settings: 分区中 auto_config_card 条目保留（同上）
         removed_badge = False
-        for region in self._regions.values():
+        removed_composer_entry = False
+        for region_id, region in self._regions.items():
             kept = {
                 k: v
                 for k, v in region["entries"].items()
@@ -4675,7 +4680,13 @@ class UIPluginRegistry:
             }
             if region["entries"] is not None and len(kept) != len(region["entries"]) and region.get("kind") == "badge":
                 removed_badge = True
+            if region_id == "toolbar:composer_tray" and len(kept) != len(region["entries"]):
+                removed_composer_entry = True
             region["entries"] = kept
+        if removed_composer_entry:
+            from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, UIEventBus
+
+            UIEventBus.get_instance().publish(EV_COMPOSER_ENTRIES_CHANGED)
         if removed_badge:
             # 徽标区域有条目被清 → 通知 WorkbenchPanel 重挂（主线程，卸载流程在主线程）
             from app.core.infra.ui_event_bus import EV_WORKBENCH_BADGES_CHANGED, UIEventBus

@@ -72,6 +72,8 @@ class UndoDeleteCard(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._compact = False
+        self._depth = 1
         self._ttl_ms = 0
         self._ttl_remaining = 0
         self._ttl_timer = QTimer(self)
@@ -239,12 +241,29 @@ class UndoDeleteCard(QWidget):
             note: 被删内容摘要，作为 tooltip
         """
         self._hint_label.setText(label or "消息已删除")
-        if depth > 1:
-            self._depth_label.setText(f"· 可回退 {depth} 步")
-            self._depth_label.setVisible(True)
-        else:
-            self._depth_label.setVisible(False)
+        self._depth = depth
         self.setToolTip(note or "")
+        self._update_labels()
+
+    def set_compact(self, compact: bool):
+        """多个入口共存时，撤销仍可一步点击，完整说明放入提示。"""
+        if self._compact == compact:
+            return
+        self._compact = compact
+        self._dot.setVisible(not compact)
+        self._hint_label.setVisible(not compact)
+        self.layout().setSpacing(2 if compact else 8)
+        self.layout().setContentsMargins(3 if compact else 12, 0, 4 if compact else 8, 3)
+        self._update_labels()
+
+    def _update_labels(self):
+        depth = self._depth
+        self._depth_label.setVisible(not self._compact and depth > 1)
+        self._depth_label.setText(f"· 可回退 {depth} 步" if depth > 1 else "")
+        self._restore_btn.setText(f"撤销 {depth}" if self._compact and depth > 1 else "撤销")
+        self._restore_btn.setToolTip(
+            f"{self._hint_label.text()}，可回退 {depth} 步" if self._compact else "恢复被删除的消息"
+        )
 
     def restart_ttl(self):
         """（重新）开始撤销窗口计时"""

@@ -251,7 +251,19 @@ class QueueMessageCard(QWidget):
 
     def heightForWidth(self, w):
         """按行数返回卡片目标高度（容器 follow_content 分支的直接输入）"""
-        return self.HEADER_H + self._list_height()
+        header = 0 if self._header.isHidden() else self.HEADER_H
+        return header + (0 if self._scroll.isHidden() else self._list_height())
+
+    @property
+    def entry_count(self) -> int:
+        return self._list_layout.count()
+
+    def set_drawer_expanded(self, expanded: bool):
+        """托盘顶栏已经显示标题和数量。切换内容时保留行、编辑器和滚动位置。"""
+        self._header.hide()
+        if self._scroll.isHidden() == expanded:
+            self._scroll.setVisible(expanded)
+        self.updateGeometry()
 
     # ───────────────────────────────────────────────────────────
     # 对外 API

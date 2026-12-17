@@ -23,6 +23,9 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
     host = ui_app["chat_window"]
     tm = ui_app["tm"]
     qtbot.waitUntil(lambda: not host._initialization_in_progress, timeout=10000)
+    # 主题测试需要验证已装配的提及卡，先实际触发一次文件补全。
+    host.input_area.atTriggered.emit("")
+    host.input_area.atDismissed.emit()
     host._open_settings_popup()
     settings = host._settings_popup
     settings._set_active_page("common")

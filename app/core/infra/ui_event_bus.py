@@ -34,6 +34,8 @@ EV_CONVERSATION_ERROR = "conversation_error"
 # 工作台页签徽标条目已变化（插件 register_slot_entry 到 "workbench:tab" region 后
 # 由注册表发布，WorkbenchPanel 订阅并重挂徽标）。payload: 无（消费方全量重读 region）
 EV_WORKBENCH_BADGES_CHANGED = "workbench.badges_changed"
+# 输入托盘的插件条目增删或替换。由当前窗口按可用宽度重新排布。
+EV_COMPOSER_ENTRIES_CHANGED = "composer.entries_changed"
 # 工作台页签集合已变化（register_workbench_tab 后发布，WorkbenchPanel 订阅并
 # 重跑 sync_plugin_pages reconcile——热加载新插件页时无需重启即可见）。payload: 无
 EV_WORKBENCH_TABS_CHANGED = "workbench.tabs_changed"

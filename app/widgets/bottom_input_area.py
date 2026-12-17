@@ -261,6 +261,7 @@ class SendableTextEdit(TextEdit):
         # 卡片引用前置：_on_slash_trigger_check → _get_card() 会读 _command_card_ref
         self._command_card_ref = None
         self._file_mention_card_ref = None
+        self.mention_workdir = None
 
         if _IME_TRACE_ENABLED:
             # 焦点抖动是「输入法被反复重置成英文」的头号来源：全应用监听一次
@@ -295,7 +296,7 @@ class SendableTextEdit(TextEdit):
         except (AttributeError, RuntimeError):
             pass
         install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)
-        # placeholder 仅用 tips 轮播，不用通用提示语
+        self._team_recipient = ""
         self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
         self.setAcceptRichText(False)
         self.setLineWrapMode(TextEdit.WidgetWidth)
@@ -428,9 +429,22 @@ class SendableTextEdit(TextEdit):
         # 用范围加一页还原内容高度，可排除短文本的虚假溢出，也不用触发文档全量排版。
         return overflow > 0 and overflow + bar.pageStep() > self.viewport().height()
 
+    def set_team_recipient(self, name: str) -> None:
+        """成员输入框固定显示收件人，离队时恢复随机提示。"""
+        if name == self._team_recipient:
+            return
+        self._team_recipient = name
+        if name:
+            self._placeholder_tip_timer.stop()
+            self.setPlaceholderText(f"发给 {name} 的消息…")
+        else:
+            self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
+            if self.isVisible():
+                self._placeholder_tip_timer.start()
+
     def _rotate_placeholder_tip(self):
         """定时随机切换 placeholder tips (QTimer 15s 触发 random.choice)"""
-        if not self.toPlainText():
+        if not self._team_recipient and not self.toPlainText():
             self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
 
     def set_command_card(self, card):
@@ -875,6 +889,13 @@ class SendableTextEdit(TextEdit):
         self._at_trigger_pos = -1
         self.setFocus(Qt.OtherFocusReason)
 
+    def _mention_root_dir(self) -> str:
+        """未打开过补全卡时，粘贴 @路径和展开已有胶囊也能使用当前工作目录。"""
+        root = getattr(self._get_file_mention_card(), "root_dir", "")
+        if not root and self.mention_workdir:
+            root = self.mention_workdir()
+        return root or ""
+
     def _collapse_file_mention_token(self, at_pos: int, cursor_pos: int, raw: str) -> bool:
         """「@相对路径 + 空白」空格确认 → 折叠为一枚文件胶囊
 
@@ -890,8 +911,7 @@ class SendableTextEdit(TextEdit):
         """
         if self._collapsing_mention or at_pos < 0:
             return False
-        file_card = self._get_file_mention_card()
-        root_dir = getattr(file_card, "root_dir", "") if file_card is not None else ""
+        root_dir = self._mention_root_dir()
         if not root_dir:
             return False
         token = raw.rstrip(" \t\u3000")
@@ -1174,8 +1194,7 @@ class SendableTextEdit(TextEdit):
         path = self._file_mention_at(check_pos)
         if not path:
             return False
-        file_card = self._get_file_mention_card()
-        root_dir = getattr(file_card, "root_dir", "") if file_card is not None else ""
+        root_dir = self._mention_root_dir()
         rel = ""
         if root_dir:
             try:
@@ -2201,7 +2220,8 @@ class SendableTextEdit(TextEdit):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._placeholder_tip_timer.start()
+        if not self._team_recipient:
+            self._placeholder_tip_timer.start()
         # 首次显示时同步定位发送按钮——showEvent 在 paintEvent 之前
         # 同步执行，且此时 width()/height() 已由父布局确定。
         # 否则：__init__ 阶段 width/height 都是 0，send_btn 落在 (0, 0)
