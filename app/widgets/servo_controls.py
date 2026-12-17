@@ -47,18 +47,27 @@ def page_dialog(parent, event):
         from app.utils.utils import get_font_family_css
 
         Colors.refresh()
-        dialog = QDialog(parent)
+        anchor = event.get("anchor")
+        popup = bool(anchor)
+        dialog = QDialog(parent, Qt.Popup | Qt.FramelessWindowHint) if popup else QDialog(parent)
         dialog.setObjectName("servoSelectDialog")
         layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(16, 14, 16, 14)
+        if popup:
+            layout.setContentsMargins(2, 2, 2, 2)
+        else:
+            layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
         choices = QListWidget(dialog)
         choices.setObjectName("servoSelectChoices")
         choices.setSelectionMode(
             QAbstractItemView.MultiSelection if event["multiple"] else QAbstractItemView.SingleSelection
         )
-        choices.setMinimumWidth(320)
-        choices.setMaximumWidth(640)
+        if popup:
+            choices.setMinimumWidth(max(160, min(480, int(anchor[2]))))
+            choices.setMaximumWidth(480)
+        else:
+            choices.setMinimumWidth(320)
+            choices.setMaximumWidth(640)
         choices.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         choices.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         choices.setTextElideMode(Qt.ElideRight)
@@ -77,8 +86,9 @@ def page_dialog(parent, event):
                 item.setSelected(option["id"] in selected)
 
         accent_text = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT)
+        frame = f"border: 1px solid {Colors.BORDER};" if popup else ""
         dialog.setStyleSheet(f"""
-            QDialog#servoSelectDialog {{ background-color: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            QDialog#servoSelectDialog {{ background-color: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY}; {frame} }}
             QListWidget#servoSelectChoices {{
                 background-color: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY};
                 border: 1px solid {Colors.BORDER}; border-radius: 6px;
@@ -109,24 +119,47 @@ def page_dialog(parent, event):
         max_list_height = max(48, min(480, int(available_height * 0.65) - 140))
         choices.setFixedHeight(min(content_height + 2 * choices.frameWidth() + 8, max_list_height))
 
-        button_row = QHBoxLayout()
-        button_row.setSpacing(8)
-        button_row.addStretch(1)
-        cancel_button = QPushButton("取消", dialog)
-        cancel_button.setObjectName("servoSelectCancel")
-        accept_button = QPushButton("确定", dialog)
-        accept_button.setObjectName("servoSelectAccept")
-        for button in (cancel_button, accept_button):
-            button.setMinimumWidth(88)
-            button.setFixedHeight(36)
-            button.setAutoDefault(False)
-        accept_button.setDefault(True)
-        cancel_button.clicked.connect(dialog.reject)
-        accept_button.clicked.connect(dialog.accept)
-        button_row.addWidget(cancel_button)
-        button_row.addWidget(accept_button)
-        layout.addLayout(button_row)
+        if not (popup and not event["multiple"]):
+            button_row = QHBoxLayout()
+            button_row.setSpacing(8)
+            button_row.addStretch(1)
+            cancel_button = QPushButton("取消", dialog)
+            cancel_button.setObjectName("servoSelectCancel")
+            accept_button = QPushButton("确定", dialog)
+            accept_button.setObjectName("servoSelectAccept")
+            for button in (cancel_button, accept_button):
+                button.setMinimumWidth(88)
+                button.setFixedHeight(36)
+                button.setAutoDefault(False)
+            accept_button.setDefault(True)
+            cancel_button.clicked.connect(dialog.reject)
+            accept_button.clicked.connect(dialog.accept)
+            button_row.addWidget(cancel_button)
+            button_row.addWidget(accept_button)
+            layout.addLayout(button_row)
         dialog.adjustSize()
+        if popup:
+            from PyQt5.QtCore import QPoint
+
+            x, y, width, height = anchor
+            below = parent.mapToGlobal(QPoint(int(x), int(y + height)))
+            popup_screen = QApplication.screenAt(below) or QApplication.primaryScreen()
+            area = popup_screen.availableGeometry() if popup_screen else None
+            size = dialog.size()
+            px, py = below.x(), below.y()
+            if area is not None:
+                px = max(area.left(), min(px, area.right() - size.width()))
+                if py + size.height() > area.bottom():
+                    above = parent.mapToGlobal(QPoint(int(x), int(y))).y() - size.height()
+                    py = above if above >= area.top() else max(area.top(), area.bottom() - size.height())
+            dialog.move(px, py)
+            if not event["multiple"]:
+                choices.itemClicked.connect(
+                    lambda item: dialog.accept() if item.flags() & Qt.ItemIsEnabled else None
+                )
+            choices.itemActivated.connect(
+                lambda item: dialog.accept() if item.flags() & Qt.ItemIsEnabled else None
+            )
 
         def read():
             return [item.data(Qt.UserRole) for item in choices.selectedItems()]

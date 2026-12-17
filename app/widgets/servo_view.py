@@ -1016,6 +1016,10 @@ class ServoView(QWidget):
         if not self.isVisible():
             self._send("control_reply", key=key, value=None)
             return
+        if event["kind"] == "select" and event.get("rect"):
+            x, y, width, height = event["rect"]
+            scale = self.devicePixelRatioF()
+            event = dict(event, anchor=[x / scale, self._paint_y + y / scale, width / scale, height / scale])
         from app.widgets.servo_controls import page_dialog
 
         dialog, read = page_dialog(self, event)
