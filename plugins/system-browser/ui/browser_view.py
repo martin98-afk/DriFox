@@ -2,6 +2,7 @@
 
 import re
 import sys
+from pathlib import Path
 
 from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
 
@@ -10,6 +11,7 @@ from app.plugins.sdk import WebView
 from .paths import profile_dir
 
 
+_PAGE_COMPAT_SCRIPT = Path(__file__).with_name("page_compat.js").read_text(encoding="utf-8")
 _PLAYER = {"win32": "webview2", "linux": "webkitgtk", "darwin": "wkwebview"}.get(sys.platform, "system-video")
 _VIDEO_PATH = re.compile(r"^/(?:[a-z]{2}(?:-[A-Za-z]+)?/)?(?:video/|bangumi/play/)")
 
@@ -37,6 +39,7 @@ class BrowserView(WebView):
 
     def __init__(self, parent=None, *, private=False):
         super().__init__(parent, isolated=private, owner_factory=None if private else _browser_owner)
+        self.page().setUserContent(scripts=[_PAGE_COMPAT_SCRIPT], remote=True)
         self._start_url = QUrl()
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._link_menu)
