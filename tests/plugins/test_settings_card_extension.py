@@ -273,15 +273,14 @@ class TestSettingsTabRegistry:
 
 
 class TestSettingsTabSync:
-    def test_sync_adds_nav_and_page(self, qtbot, fresh_registry):
+    def test_sync_adds_nav_without_scroll_area(self, qtbot, fresh_registry):
         card = _make_sync_stub_card(qtbot)
         fresh_registry.register_settings_tab("demo", "adv", "高级", _FakePage)
         card._sync_plugin_tabs()
         key = "tab:demo:adv"
         assert key in card._nav_buttons
-        assert key in card._page_widgets
-        assert card._pages_stack.count() == 2
-        # 懒构造：sync 只建骨架，不实例化插件页面
+        assert key not in card._page_widgets
+        assert card._pages_stack.count() == 1
         assert card._plugin_tab_pages == {}
         # 按钮插在「插件」锚点之后
         layout = card._nav_body_layout
@@ -302,6 +301,7 @@ class TestSettingsTabSync:
         fresh_registry.register_settings_tab("demo", "adv", "高级", _FakePage)
         card._sync_plugin_tabs()
         key = "tab:demo:adv"
+        card._ensure_page_ready(key)
         card._current_tab = key  # 模拟用户停留在该页
         fresh_registry.unload_plugin("demo")
         card._sync_plugin_tabs()
@@ -310,14 +310,22 @@ class TestSettingsTabSync:
         assert card._current_tab == "plugins"
         assert card._pages_stack.count() == 1
         assert key not in card._page_ready
+        card._ensure_page_ready(key)  # 已排入队列的预热晚于卸载
+        assert key not in card._page_widgets
 
     def test_sync_idempotent(self, qtbot, fresh_registry):
         card = _make_sync_stub_card(qtbot)
         fresh_registry.register_settings_tab("demo", "adv", "高级", _FakePage)
         card._sync_plugin_tabs()
         card._sync_plugin_tabs()
-        assert card._pages_stack.count() == 2
+        assert card._pages_stack.count() == 1
         assert len(card._nav_buttons) == 2
+        key = "tab:demo:adv"
+        card._ensure_page_ready(key)
+        page = card._page_widgets[key]
+        card._ensure_page_ready(key)
+        assert card._pages_stack.count() == 2
+        assert card._page_widgets[key] is page
 
     def test_tab_icon_falls_back_to_plugin_manifest_icon(self, qtbot, monkeypatch, tmp_path, fresh_registry):
         """未显式传 icon 时用所属插件 manifest 图标，而非默认应用图标"""

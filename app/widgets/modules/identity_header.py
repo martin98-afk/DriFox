@@ -336,14 +336,12 @@ class IdentityHeader(QWidget):
 
         self._avatar = IdentityAvatar(identity, AVATAR_SIZE, self)
 
-        text_col = QWidget(self)
-        text_col.setStyleSheet("background: transparent;")
-        col = QVBoxLayout(text_col)
+        col = QVBoxLayout()
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(TEXT_SPACING)
 
-        self._name_label = QLabel(identity.name or "", text_col)
-        self._time_label = QLabel(text_col)
+        self._name_label = QLabel(identity.name or "", self)
+        self._time_label = QLabel(self)
         alignment = (Qt.AlignRight if align_right else Qt.AlignLeft) | Qt.AlignVCenter
         self._name_label.setAlignment(alignment)
         self._time_label.setAlignment(alignment)
@@ -352,11 +350,11 @@ class IdentityHeader(QWidget):
 
         if align_right:
             layout.addStretch(1)
-            layout.addWidget(text_col)
+            layout.addLayout(col)
             layout.addWidget(self._avatar)
         else:
             layout.addWidget(self._avatar)
-            layout.addWidget(text_col)
+            layout.addLayout(col)
             layout.addStretch(1)
         self.apply_text_color(Colors.TEXT_PRIMARY, time_color)
         self.set_timestamp(timestamp)

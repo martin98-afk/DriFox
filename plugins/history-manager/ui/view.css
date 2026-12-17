@@ -102,14 +102,16 @@ html, body { overflow: hidden; }
     border-top: 1px solid var(--text-secondary);
 }
 #root .tree-body .project > .tool {
+    /* 不用 visibility:hidden：Servo 切回 visible 后不重绘图标，hover 露不出来；
+       opacity 仍可被鼠标命中，pointer-events 兜底与隐藏时不可点语义一致。 */
     opacity: 0;
-    visibility: hidden;
+    pointer-events: none;
     transition: opacity 120ms ease-out;
 }
 #root .tree-body .project:hover > .tool,
 #root .tree-body .project:focus-within > .tool {
     opacity: 1;
-    visibility: visible;
+    pointer-events: auto;
 }
 #root .tree-body .list-item.entering {
     animation: tree-row-reveal 160ms ease-out both;

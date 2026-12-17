@@ -70,3 +70,40 @@ def test_options_and_resize_placeholder_follow_body_after_retry(qtbot, card):
     with qtbot.waitSignal(card.optionSelected) as clicked:
         qtbot.mouseClick(label, Qt.LeftButton)
     assert clicked.args == [option]
+
+
+def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, monkeypatch):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    values = {}
+    registry.register_footer_stat("demo", "first", lambda ctx: values.get("first"), priority=2)
+    registry.register_footer_stat("demo", "second", lambda ctx: values.get("second"), priority=1)
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card._refresh_footer_stats()
+    assert not card._footer_bar.findChildren(QLabel)
+
+    def visible_texts():
+        layout = card._footer_meta
+        labels = [layout.itemAt(i).widget() for i in range(layout.count())]
+        return [label.text() for label in labels if not label.isHidden()]
+
+    values["second"] = {"text": "B"}
+    card._refresh_footer_stats()
+    assert visible_texts() == ["B"]
+    card.start_elapsed_tracking()
+    assert visible_texts() == ["0s", "·", "B"]
+    card.set_model_name("demo")
+    values["first"] = {"text": "A"}
+    card.set_meta_info(elapsed=3)
+    assert visible_texts() == ["demo", "·", "3s", "·", "A", "·", "B"]
+    labels = card._footer_bar.findChildren(QLabel)
+    values["first"] = {"text": ""}
+    card._refresh_footer_stats()
+    assert visible_texts() == ["demo", "·", "3s", "·", "B"]
+    values["first"] = {"text": "C"}
+    card._refresh_footer_stats()
+    assert visible_texts() == ["demo", "·", "3s", "·", "C", "·", "B"]
+    assert card._footer_bar.findChildren(QLabel) == labels

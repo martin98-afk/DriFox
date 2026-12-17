@@ -4,15 +4,18 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from PyQt5.QtCore import QPoint, QRect, QSize, Qt, pyqtBoundSignal, pyqtSignal
-from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt5.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, Qt, pyqtBoundSignal, pyqtSignal
+from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QWheelEvent
 from PyQt5.QtWidgets import (
     QAbstractButton,
     QFrame,
     QHBoxLayout,
+    QListView,
     QListWidgetItem,
     QPushButton,
     QSizePolicy,
+    QStyledItemDelegate,
+    QStyle,
 )
 
 from app.utils.color_parse import parse_color
@@ -101,83 +104,180 @@ def _member_icon(member: Member, target, size: int) -> QIcon:
     return QIcon(pix)
 
 
-class _MemberButton(QAbstractButton):
-    """一个按钮自绘头像、角色和状态；窄栏先让出职责和勾号的空间。"""
+_MEMBER_ROLE = Qt.ItemDataRole.UserRole + 20
+_MEMBER_ACTIVE = _MEMBER_ROLE + 1
 
-    def __init__(self, parent, member: Member):
+
+class _MemberListModel(QAbstractListModel):
+    """一个模型承载成员数据，成员数量不会增加 Qt 控件数量。"""
+
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
-        self.member = member
-        self.active = False
-        self._update_label()
+        self.members: tuple[Member, ...] = ()
+        self.current = ""
 
-    def set_member(self, member: Member, selected: bool):
-        if (member, selected) == (self.member, self.active):
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.members)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or not (0 <= index.row() < len(self.members)):
+            return None
+        member = self.members[index.row()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return member.name
+        if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole):
+            return member.hint
+        if role == _MEMBER_ROLE:
+            return member
+        if role == _MEMBER_ACTIVE:
+            return member.window_id == self.current
+        return None
+
+    def set_members(self, members: tuple[Member, ...], current: str):
+        old_ids = tuple(member.window_id for member in self.members)
+        new_ids = tuple(member.window_id for member in members)
+        old_current = self.current
+        self.current = current
+        if old_ids != new_ids:
+            self.beginResetModel()
+            self.members = members
+            self.endResetModel()
             return
-        self.member, self.active = member, selected
-        self._update_label()
+        if self.members != members or old_current != current:
+            self.members = members
+            if self.members:
+                self.dataChanged.emit(
+                    self.index(0, 0),
+                    self.index(len(self.members) - 1, 0),
+                    [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, _MEMBER_ROLE, _MEMBER_ACTIVE],
+                )
+
+
+class _MemberDelegate(QStyledItemDelegate):
+    """自绘成员卡片，所有成员共用一个视图和一个 delegate。"""
+
+    def sizeHint(self, _option, _index):
+        return QSize(scale_icon_size(164), scale_icon_size(66))
+
+    def paint(self, painter, option, index):
+        member = index.data(_MEMBER_ROLE)
+        if member is None:
+            return
+        active = bool(index.data(_MEMBER_ACTIVE))
+        selected = bool(option.state & (QStyle.State_HasFocus | QStyle.State_Selected))
+        _paint_member_card(
+            painter,
+            option.rect,
+            member,
+            active,
+            bool(option.state & QStyle.State_MouseOver),
+            selected,
+        )
+
+
+def _paint_member_card(painter, bounds: QRect, member: Member, active: bool, hovered: bool, focused: bool):
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    rect = bounds.adjusted(1, 1, -1, -1)
+    if active or hovered or focused:
+        painter.setBrush(parse_color(Colors.CARD_BG_SOLID if active else Colors.HOVER_BG))
+        painter.setPen(
+            QPen(parse_color(Colors.INPUT_FOCUS_BORDER), 1) if active or focused else Qt.PenStyle.NoPen
+        )
+        painter.drawRoundedRect(rect, 9, 9)
+
+    size = scale_icon_size(30)
+    _avatar(painter, member, QRect(rect.x() + 9, rect.center().y() - size // 2, size, size))
+    text_x = rect.x() + 48
+    text_width = max(0, rect.right() - text_x - 8)
+    title_font = get_unified_font(bold=True)
+    title_font.setPixelSize(scale_font_size(13))
+    painter.setFont(title_font)
+    painter.setPen(parse_color(Colors.TEXT_PRIMARY))
+    title_rect = QRect(text_x, rect.y() + 11, text_width, scale_font_size(19))
+    painter.drawText(
+        title_rect,
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        painter.fontMetrics().elidedText(member.name, Qt.TextElideMode.ElideMiddle, title_rect.width()),
+    )
+
+    status_font = get_unified_font()
+    status_font.setPixelSize(scale_font_size(11))
+    painter.setFont(status_font)
+    color = member.accent()
+    status_y = rect.y() + 39
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(color)
+    painter.drawEllipse(QPoint(text_x + 4, status_y + scale_font_size(6)), 3, 3)
+    painter.setPen(color)
+    status = f"{member.status} · {_ROLES.get(member.role, member.role)}"
+    status_rect = QRect(text_x + 12, status_y, text_width - 12, scale_font_size(16))
+    painter.drawText(
+        status_rect,
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        painter.fontMetrics().elidedText(status, Qt.TextElideMode.ElideRight, status_rect.width()),
+    )
+    painter.restore()
+
+
+class _LeaderButton(QAbstractButton):
+    """固定在滚动列表左侧的队长卡片。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.member: Member | None = None
+        self.active = False
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setFixedSize(scale_icon_size(164), scale_icon_size(66))
+
+    def set_member(self, member: Member, active: bool):
+        self.member = member
+        self.active = active
+        self.setChecked(active)
+        self.setAccessibleName(("当前成员，" if active else "切换到") + member.hint)
+        self.setToolTip(member.hint)
         self.update()
 
-    def _update_label(self):
-        self.setAccessibleName(("当前成员，" if self.active else "") + self.member.hint)
-        self.setToolTip(self.member.hint)
+    def paintEvent(self, _event):
+        if self.member is not None:
+            _paint_member_card(self, self.rect(), self.member, self.active, self.underMouse(), self.hasFocus())
 
-    def sizeHint(self):
-        return QSize(150, scale_font_size(14) + scale_font_size(12) + 30)
 
-    def paintEvent(self, e):
-        m = self.member
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = self.rect().adjusted(1, 1, -1, -1)
-        if self.active or self.underMouse() or self.hasFocus():
-            p.setBrush(parse_color(Colors.CARD_BG_SOLID if self.active else Colors.HOVER_BG))
-            p.setPen(
-                QPen(parse_color(Colors.INPUT_FOCUS_BORDER), 1) if self.active or self.hasFocus() else Qt.PenStyle.NoPen
-            )
-            p.drawRoundedRect(r, 9, 9)
-        size = scale_icon_size(30)
-        y = r.center().y()
-        _avatar(p, m, QRect(10, y - size // 2 + 1, size, size))
-        x = 18 + size
-        mark = self.active and self.width() > scale_icon_size(148)
-        right = self.width() - (26 if mark else 8)
-        if mark:
-            get_icon("check").paint(p, QRect(right + 2, 10, 14, 14))
-        p.setPen(parse_color(Colors.TEXT_PRIMARY))
-        font = get_unified_font(bold=True)
-        font.setPixelSize(scale_font_size(14))
-        p.setFont(font)
-        fm = p.fontMetrics()
-        rect = QRect(x, y - fm.height(), max(0, right - x), fm.height())
-        p.drawText(
-            rect,
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            fm.elidedText(m.name, Qt.TextElideMode.ElideMiddle, rect.width()),
-        )
-        role = _ROLES.get(m.role, "")
-        rect.setLeft(x + fm.horizontalAdvance(m.name) + 6)
-        font.setBold(False)
-        font.setPixelSize(scale_font_size(12))
-        p.setFont(font)
-        p.setPen(parse_color(Colors.TEXT_SECONDARY))
-        if p.fontMetrics().horizontalAdvance(role) <= rect.width():
-            p.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, role)
-        h = p.fontMetrics().height()
-        p.setBrush(m.accent())
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QPoint(x + 4, y + 3 + h // 2), 3, 3)
-        p.setPen(m.accent())
-        p.drawText(
-            QRect(x + 13, y + 3, max(0, self.width() - x - 16), h),
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            m.status,
-        )
-        p.end()
+class _MemberListView(QListView):
+    """横向滚动成员视图，支持滚轮和触控板横向手势。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFlow(QListView.Flow.LeftToRight)
+        self.setWrapping(False)
+        self.setMovement(QListView.Movement.Static)
+        self.setResizeMode(QListView.ResizeMode.Fixed)
+        self.setUniformItemSizes(True)
+        self.setSpacing(4)
+        self.setHorizontalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setSelectionMode(QListView.SelectionMode.SingleSelection)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(scale_icon_size(82))
+
+    def wheelEvent(self, event: QWheelEvent):
+        delta = event.pixelDelta().x() or event.pixelDelta().y()
+        if not delta:
+            angle = event.angleDelta()
+            delta = angle.x() or angle.y()
+        if delta:
+            bar = self.horizontalScrollBar()
+            bar.setValue(bar.value() - delta)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
 
 class _MemberMenu(TrayMenu):
@@ -233,7 +333,7 @@ class _MemberMenu(TrayMenu):
 
 
 class TeamMemberTray(QFrame):
-    """一个管理器复用一套控件，超出一行时用可搜索的全员菜单。"""
+    """队长固定在左侧，其他成员由一个可横向滚动的列表呈现。"""
 
     if TYPE_CHECKING:
         selected: pyqtBoundSignal
@@ -252,79 +352,99 @@ class TeamMemberTray(QFrame):
         self.members: tuple[Member, ...] = ()
         self.current = self.team_id = ""
         self.collapsed = False
-        self.buttons: list[_MemberButton] = []
+        self._leader_id = ""
         self._alert_id = ""
         self.queue_open = False
-        self._width = self._available = 0
+        self._width = 0
+        self._available = 0
         head = QHBoxLayout(self)
         head.setContentsMargins(0, 4, 0, 4)
         head.setSpacing(3)
-        self.handle = QPushButton(self)
-        self.handle.clicked.connect(self._open_menu)
-        self.handle.setToolTip("搜索并切换团队成员")
-        self.handle.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.handle.customContextMenuRequested.connect(
-            lambda pt: self.menuRequested.emit(self.current, self.handle.mapToGlobal(pt))
-        )
         self.alert = QPushButton(self)
         self.alert.setObjectName("teamAlert")
         self.alert.clicked.connect(lambda: self.selected.emit(self._alert_id))
         self.fold = QPushButton(self)
         self.fold.clicked.connect(lambda: self.toggleRequested.emit(self.team_id))
         self.fold.setCheckable(True)
+        self.fold.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.fold.customContextMenuRequested.connect(lambda _pt: self._open_menu())
         self.alert.setCursor(Qt.CursorShape.PointingHandCursor)
-        for btn in (self.handle, self.fold):
+        for btn in (self.fold, self.alert):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             head.addWidget(btn)
         self.strip = QFrame(self)
-        self.row = QHBoxLayout(self.strip)
-        self.row.setContentsMargins(8, 0, 8, 5)
-        self.row.setSpacing(4)
+        self.strip.setObjectName("teamMemberStrip")
+        self.strip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        strip_layout = QHBoxLayout(self.strip)
+        strip_layout.setContentsMargins(0, 0, 0, 4)
+        strip_layout.setSpacing(4)
+        self.handle = _LeaderButton(self.strip)
+        self.handle.clicked.connect(self._select_leader)
+        self.handle.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.handle.customContextMenuRequested.connect(
+            lambda pt: self.menuRequested.emit(self._leader_id, self.handle.mapToGlobal(pt))
+        )
+        strip_layout.addWidget(self.handle)
+        self.model = _MemberListModel(self)
+        self.member_view = _MemberListView(self.strip)
+        self.member_view.setObjectName("teamMemberList")
+        self.member_view.setModel(self.model)
+        self.member_view.setItemDelegate(_MemberDelegate(self.member_view))
+        self.member_view.clicked.connect(self._select_member)
+        self.member_view.activated.connect(self._select_member)
+        self.member_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.member_view.customContextMenuRequested.connect(self._show_member_context)
+        strip_layout.addWidget(self.member_view, 1)
         self.refresh_style()
 
     def bind(self, team_id: str, members: tuple[Member, ...], current: str, collapsed: bool):
         if (team_id, members, current, collapsed) == (self.team_id, self.members, self.current, self.collapsed):
             return
+        current_changed = current != self.current
         self.team_id, self.members, self.current, self.collapsed = team_id, members, current, collapsed
-        self._refresh()
+        self._refresh(scroll_current=current_changed)
         for menu in self.findChildren(_MemberMenu):
             if menu.isVisible():
                 menu.refresh_members()
 
     def set_context(self, width: int, available: int, queue_open: bool):
-        self._width, self._available, self.queue_open = width, available, queue_open
-        self._refresh()
+        scroll_current = width != self._width or queue_open != self.queue_open
+        self._width = width
+        self._available, self.queue_open = available, queue_open
+        leader_width = max(scale_icon_size(116), min(scale_icon_size(164), int(width * 0.36)))
+        self.handle.setFixedWidth(leader_width)
+        self._refresh(scroll_current=scroll_current)
 
-    def _refresh(self):
+    def _refresh(self, *, scroll_current: bool = False):
         if not self.members:
             return
-        current = next(m for m in self.members if m.window_id == self.current)
+        leader = next((m for m in self.members if m.role == "leader"), self.members[0])
+        current = next((m for m in self.members if m.window_id == self.current), leader)
+        members = tuple(m for m in self.members if m.window_id != leader.window_id)
+        self._leader_id = leader.window_id
         count = len(self.members)
-        visible = max(1, min(count, (self._width - 12) // (scale_icon_size(123) + 4)))
-        active = self.members.index(current)
-        start = min(max(0, active - visible + 1), count - visible)
-        shown = self.members[start : start + visible]
         full = not self.collapsed and not self.queue_open
-        self.strip.setVisible(full)
         narrow = self._available < 280
-        self.handle.setIconSize(QSize(18, 18))
-        label = self.handle.fontMetrics().elidedText(
-            current.name, Qt.TextElideMode.ElideMiddle, max(48, min(138, self._available - 255))
-        )
-        self.handle.setText((label.replace("&", "&&") + "  ⌃") if self._available >= 214 else "")
-        self.handle.setIcon(_member_icon(current, self, 18))
-        self.handle.setAccessibleName(f"切换团队成员，当前为 {current.name}，共 {count} 人")
-        self.handle.setToolTip(f"当前为 {current.name}，查看全部 {count} 位成员")
+        self.handle.set_member(leader, current.window_id == leader.window_id)
         self.fold.setText(str(count) if narrow else f"成员 {count}")
         self.fold.setChecked(full)
-        self.fold.setToolTip("收起成员列表" if full else "展开成员列表")
+        self.fold.setToolTip(("收起成员列表" if full else "展开成员列表") + "；右键搜索成员")
         self.fold.setAccessibleName(f"{self.fold.toolTip()}，共 {count} 位成员")
         self.fold.setIcon(get_icon("团队"))
         self.fold.setIconSize(QSize(15, 15))
+        self.model.set_members(members, current.window_id)
+        self.member_view.setVisible(bool(members))
+        self.member_view.setAccessibleName(f"团队成员横向列表，共 {len(members)} 位成员")
+        self.strip.setVisible(full)
+        if scroll_current and current.window_id != leader.window_id:
+            for index, member in enumerate(members):
+                if member.window_id == current.window_id:
+                    self.member_view.scrollTo(self.model.index(index, 0), QListView.ScrollHint.EnsureVisible)
+                    break
         alerts = [
             m
             for m in self.members
-            if m.window_id != self.current and m.state in ("question", "error") and (not full or m not in shown)
+            if m.window_id != current.window_id and m.state in ("question", "error")
         ]
         self.alert.setVisible(bool(alerts))
         if alerts:
@@ -341,20 +461,21 @@ class TeamMemberTray(QFrame):
             self.alert.setToolTip("\n".join(m.hint for m in alerts))
             self.alert.setAccessibleName(f"{first.name} {first.status}")
             self.alert.setText(title.replace("&", "&&"))
-        if not full:
-            return
-        while len(self.buttons) < visible:
-            button = _MemberButton(self.strip, shown[len(self.buttons)])
-            button.clicked.connect(lambda _, b=button: self.selected.emit(b.member.window_id))
-            button.customContextMenuRequested.connect(
-                lambda pt, b=button: self.menuRequested.emit(b.member.window_id, b.mapToGlobal(pt))
-            )
-            self.buttons.append(button)
-            self.row.addWidget(button, 1)
-        for i, btn in enumerate(self.buttons):
-            btn.setVisible(i < visible)
-            if i < visible:
-                btn.set_member(shown[i], shown[i] == current)
+    def _select_leader(self):
+        if self._leader_id:
+            self.handle.setChecked(True)
+            self.selected.emit(self._leader_id)
+
+    def _select_member(self, index):
+        member = index.data(_MEMBER_ROLE)
+        if member is not None:
+            self.selected.emit(member.window_id)
+
+    def _show_member_context(self, pos):
+        index = self.member_view.indexAt(pos)
+        member = index.data(_MEMBER_ROLE) if index.isValid() else None
+        if member is not None:
+            self.menuRequested.emit(member.window_id, self.member_view.viewport().mapToGlobal(pos))
 
     def _open_menu(self):
         if self.members and not any(menu.isVisible() for menu in self.findChildren(_MemberMenu)):
@@ -368,13 +489,18 @@ class TeamMemberTray(QFrame):
     def refresh_style(self):
         self.setStyleSheet(f"""
             QFrame#teamMemberTray {{ border: none; background: transparent; }}
+            QFrame#teamMemberStrip {{ border: none; background: transparent; }}
             QPushButton {{ {get_font_family_css()} {font_size_css(12)}
                 color:{Colors.TEXT_SECONDARY}; border:none; background:transparent;
                 padding:4px 7px; border-radius:7px; }}
             QPushButton:checked {{ background:{Colors.CARD_BG_SOLID}; color:{Colors.TEXT_PRIMARY}; }}
             QPushButton:hover, QPushButton:focus {{ background:{Colors.HOVER_BG_STRONG}; }}
+            QListView#teamMemberList {{ border:none; background:transparent; outline:none; }}
+            QListView#teamMemberList QScrollBar:horizontal {{ height:6px; margin:0 8px; }}
+            QListView#teamMemberList QScrollBar::handle:horizontal {{
+                background:{Colors.BORDER}; min-width:24px; border-radius:3px; }}
+            QListView#teamMemberList QScrollBar::add-line:horizontal,
+            QListView#teamMemberList QScrollBar::sub-line:horizontal {{ width:0; }}
         """)
-        for btn in self.buttons:
-            btn.updateGeometry()
-            btn.update()
+        self.member_view.viewport().update()
         self._refresh()

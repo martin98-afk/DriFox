@@ -2371,7 +2371,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         content_layout.setSpacing(0)
 
         # ── 主体：左侧导航 + 右侧分页 ──
-        tabs = [(tab_id, name) for _group, items in self.NAV_GROUPS for tab_id, name, _icon in items]
         body = QWidget(self)
         body_layout = QHBoxLayout(body)
         body_layout.setContentsMargins(8, 4, 12, 8)
@@ -2381,18 +2380,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._pages_stack = QStackedWidget(self)
         self._page_widgets = {}
         self._page_layouts = {}
-        for tab_id, _name in tabs:
-            if tab_id == "plugins":
-                # 两栏各自滚动，直接把插件页布局挂到分页容器。
-                page = QWidget(self)
-                page.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-                page_layout = QVBoxLayout(page)
-                page_layout.setContentsMargins(0, 0, 0, 0)
-            else:
-                page, page_layout = self._make_page()
-            self._page_widgets[tab_id] = page
-            self._page_layouts[tab_id] = page_layout
-            self._pages_stack.addWidget(page)
+        # 首屏、供应商控制器及插件回退页需要常驻，其余滚动区与内容一起按需创建。
+        for tab_id in ("personal", "provider", "plugins"):
+            self._ensure_page_container(tab_id)
         # 页标题固定在滚动区上方，插件工作区共用此处的导航返回入口。
         self._back_btn = QToolButton(self)
         self._back_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -4960,6 +4950,23 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _apply_page_surface(scroll):
         make_scroll_content_opaque(scroll.widget(), Colors.CARD_BG.format(alpha=255), 230, Colors.CONTENT_BG)
 
+    def _ensure_page_container(self, tab_id: str) -> QWidget:
+        page = self._page_widgets.get(tab_id)
+        if page is not None:
+            return page
+        if tab_id == "plugins":
+            # 两栏各自滚动，直接把插件页布局挂到分页容器。
+            page = QWidget(self)
+            page.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(0, 0, 0, 0)
+        else:
+            page, layout = self._make_page()
+        self._page_widgets[tab_id] = page
+        self._page_layouts[tab_id] = layout
+        self._pages_stack.addWidget(page)
+        return page
+
     def _make_page(self) -> tuple:
         """创建单个分页：独立 QScrollArea + 垂直内容布局"""
         page = ScrollArea(self)
@@ -4986,7 +4993,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if tab_id not in self._nav_buttons or self._current_tab == tab_id:
             return
         self._current_tab = tab_id
-        self._pages_stack.setCurrentWidget(self._page_widgets[tab_id])
+        self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
         if tab_id == "appearance":
             # 播放器可能在本页构建之后才加载曲目，进页时补一次「正在播放」
             self._sync_music_playing()
@@ -5225,10 +5232,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 order.append(key)
             if insert_at is not None and nav_layout is not None:
                 nav_layout.insertWidget(insert_at + idx, btn)
-            page, page_layout = self._make_page()
-            self._page_widgets[key] = page
-            self._page_layouts[key] = page_layout
-            self._pages_stack.addWidget(page)
         # 导航宽度按最长项自适应（上限与 _build_side_nav 一致）
         nav_frame = getattr(self, "_nav_frame", None)
         if nav_frame is not None and self._nav_buttons:
@@ -5259,9 +5262,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         改为按页延迟 + 只做一次：进入该页时才付，付完即止。
         """
-        if tab_id in self._page_ready:
+        # 等待预热期间插件可能已卸载，不能为失效导航重建滚动区。
+        if tab_id in self._page_ready or tab_id not in self._nav_buttons:
             return
         try:
+            self._ensure_page_container(tab_id)
             builder = self._LAZY_PAGE_BUILDERS.get(tab_id)
             if builder is not None:
                 getattr(self, builder)()

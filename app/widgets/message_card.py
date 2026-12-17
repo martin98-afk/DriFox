@@ -596,10 +596,10 @@ class MessageCard(SimpleCardWidget):
         self._footer_bar: Optional[QWidget] = None
         self._footer_model_label: Optional[QLabel] = None
         self._footer_elapsed_label: Optional[QLabel] = None
-        # 左区成员表 [(标记或 None, label)]：模型、耗时、插件统计
-        self._footer_left_items: List[Tuple[Optional[QLabel], QLabel]] = []
+        # 顺序固定为模型、耗时、插件统计。空项只保留位置，首次有文字时创建控件。
+        self._footer_left_items: List[Tuple[Optional[QLabel], Optional[QLabel]]] = []
         # 插件注册的页脚信息项（footer_stat 槽位）：{stat_id: QLabel}
-        self._footer_stat_labels: Dict[str, QLabel] = {}
+        self._footer_stat_labels: Dict[str, QLabel | None] = {}
         # footer_stat provider 映射缓存：200ms 节拍下仅插件注册变更时重建
         # （见 _refresh_footer_stats，按 stat_id 序列 tuple 作 key 比对）
         self._footer_stats_key: Optional[tuple] = None
@@ -768,7 +768,8 @@ class MessageCard(SimpleCardWidget):
         self._streaming_live_timer.setSingleShot(True)
         self._streaming_live_timer.setInterval(250)
         self._streaming_live_timer.timeout.connect(self._flush_streaming_live)
-        self._viewer_container = QWidget(self)
+        # 用户气泡只承载正文。助手气泡还会追加内嵌面板，正文需要独立容器。
+        self._viewer_container = MessageBubble("right", self) if role == "user" else QWidget(self)
         self._viewer_layout = QVBoxLayout(self._viewer_container)
         self._viewer_layout.setContentsMargins(0, 0, 0, 0)
         self._setup_ui()
@@ -1042,11 +1043,37 @@ class MessageCard(SimpleCardWidget):
                 """
             )
         # 同步到底部元信息栏
-        if self._footer_model_label:
-            self._footer_model_label.setText(footer_text)
-            self._footer_model_label.setToolTip(f"{footer_text}\n点击切换到目标模型配置")
-            self._footer_model_label.setVisible(True)
-            self._refresh_footer_separators()
+        self._set_footer_model(footer_text)
+        self._refresh_footer_separators()
+
+    def _set_footer_model(self, text: str) -> None:
+        label = self._footer_model_label
+        if label is None:
+            label = _ElidedLabel(text, self._footer_bar)
+            label.setObjectName("footerModel")
+            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            label.setMinimumWidth(18)
+            label.setCursor(Qt.PointingHandCursor)
+            label.mousePressEvent = self._on_footer_model_clicked
+            self._footer_meta.insertWidget(0, label)
+            self._footer_left_items[0] = (None, label)
+            self._footer_model_label = label
+            install_hover_tooltip(label)
+        else:
+            label.setText(text)
+        label.setToolTip(f"{text}\n点击切换到目标模型配置")
+        label.show()
+
+    def _ensure_footer_value(self, index: int) -> QLabel:
+        """插件数据可能乱序到达，首次出现时按注册顺序插入。"""
+        _, label = self._footer_left_items[index]
+        if label is None:
+            label = QLabel(self._footer_bar)
+            label.setTextFormat(Qt.PlainText)
+            pos = sum(w is not None for pair in self._footer_left_items[:index] for w in pair)
+            self._footer_meta.insertWidget(pos, label)
+            self._footer_left_items[index] = (None, label)
+        return label
 
     def _apply_footer_style(self):
         set_style_sheet_if_changed(
@@ -1071,28 +1098,10 @@ class MessageCard(SimpleCardWidget):
         meta.setSpacing(4)
         layout.addLayout(meta)
 
-        footer_text = self._get_footer_model_text()
-        model_l = _ElidedLabel(footer_text, bar)
-        model_l.setObjectName("footerModel")
-        model_l.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        model_l.setMinimumWidth(18)
-        model_l.setVisible(bool(footer_text))
-        model_l.setCursor(Qt.PointingHandCursor)
-        model_l.mousePressEvent = self._on_footer_model_clicked
-        model_l.setToolTip(f"{footer_text}\n点击切换到目标模型配置")
-        install_hover_tooltip(model_l)
-        self._footer_model_label = model_l
-        meta.addWidget(model_l)
-        self._footer_left_items.append((None, model_l))
-
-        sep = QLabel("·", bar)
-        sep.hide()
-        elapsed_l = QLabel("", bar)
-        elapsed_l.hide()
-        self._footer_elapsed_label = elapsed_l
-        meta.addWidget(sep)
-        meta.addWidget(elapsed_l)
-        self._footer_left_items.append((sep, elapsed_l))
+        self._footer_meta = meta
+        self._footer_left_items = [(None, None), (None, None)]
+        if footer_text := self._get_footer_model_text():
+            self._set_footer_model(footer_text)
 
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -1101,15 +1110,8 @@ class MessageCard(SimpleCardWidget):
         except Exception:
             footer_stats = []
         for info in footer_stats:
-            marker = QLabel("·", bar)
-            marker.hide()
-            stat_l = QLabel("", bar)
-            stat_l.setTextFormat(Qt.PlainText)
-            stat_l.hide()
-            self._footer_stat_labels[info.stat_id] = stat_l
-            meta.addWidget(marker)
-            meta.addWidget(stat_l)
-            self._footer_left_items.append((marker, stat_l))
+            self._footer_stat_labels[info.stat_id] = None
+            self._footer_left_items.append((None, None))
 
         layout.addStretch()
         layout.addSpacing(8)
@@ -1177,11 +1179,12 @@ class MessageCard(SimpleCardWidget):
         if self.role != "assistant":
             return
         # 耗时
-        if elapsed is not None and self._footer_elapsed_label:
+        if elapsed is not None:
             self._elapsed_timer.stop()
             self._elapsed_start_time = None
             try:
-                self._footer_elapsed_label.setText(f"{_format_elapsed(elapsed)}")
+                self._footer_elapsed_label = self._ensure_footer_value(1)
+                self._footer_elapsed_label.setText(_format_elapsed(elapsed))
                 self._footer_elapsed_label.setVisible(True)
             except RuntimeError:
                 # 🛡️ 防御：footer label 可能已被 C++ 侧销毁（deleteLater 排队中），
@@ -1238,9 +1241,15 @@ class MessageCard(SimpleCardWidget):
     def _refresh_footer_separators(self):
         """仅在相邻元信息之间展示分隔符。"""
         seen_visible = False
-        for marker, label in self._footer_left_items:
+        for index, (marker, label) in enumerate(self._footer_left_items):
+            if label is None:
+                continue
             try:
                 visible = not label.isHidden()
+                if visible and seen_visible and marker is None:
+                    marker = QLabel("·", self._footer_bar)
+                    self._footer_meta.insertWidget(self._footer_meta.indexOf(label), marker)
+                    self._footer_left_items[index] = (marker, label)
                 if marker is not None:
                     marker.setVisible(visible and seen_visible)
                 seen_visible |= visible
@@ -1483,7 +1492,7 @@ class MessageCard(SimpleCardWidget):
             self._footer_provider_blocked.clear()
         infos = self._footer_stats_info
         ctx = self._footer_stat_context(streaming=streaming, elapsed=elapsed, token_usage=token_usage)
-        for stat_id, label in self._footer_stat_labels.items():
+        for index, (stat_id, label) in enumerate(self._footer_stat_labels.items(), start=2):
             try:
                 if stat_id in self._footer_provider_blocked:
                     # N8 已拉黑：本会话不再调用该 provider，label 维持空隐藏
@@ -1512,16 +1521,19 @@ class MessageCard(SimpleCardWidget):
                             self._footer_provider_slow_streak[stat_id] = streak
                             if streak >= self._FOOTER_SLOW_STREAK_LIMIT:
                                 self._footer_provider_blocked.add(stat_id)
-                                label.setText("")
-                                label.setToolTip("该信息项已停用（响应过慢）")
-                                label.setVisible(False)
+                                if label is not None:
+                                    label.setText("")
+                                    label.setToolTip("该信息项已停用（响应过慢）")
+                                    label.hide()
                                 continue
                         else:
                             self._footer_provider_slow_streak[stat_id] = 0
                     except Exception as e:
                         logger.warning(f"[MessageCard] footer_stat {stat_id} provider 失败: {e}")
-                    if val:
-                        text = str(val.get("text") or "")
+                    if val and (text := str(val.get("text") or "")):
+                        if label is None:
+                            label = self._ensure_footer_value(index)
+                            self._footer_stat_labels[stat_id] = label
                         color = val.get("color")
                         tip = val.get("tooltip")
                         if label.text() != text:
@@ -1531,6 +1543,8 @@ class MessageCard(SimpleCardWidget):
                             label.setStyleSheet(f"color: {color};" if color else "")
                         if tip:
                             install_hover_tooltip(label, str(tip))
+                if label is None:
+                    continue
                 if not text:
                     # provider 返回 None / 插件已注销 → 隐藏（分隔点联动收敛）
                     if label.text():
@@ -1568,8 +1582,7 @@ class MessageCard(SimpleCardWidget):
         """开始实时计时（流式输出时调用）"""
         if self.role != "assistant":
             return
-        if not self._footer_elapsed_label:
-            return
+        self._footer_elapsed_label = self._ensure_footer_value(1)
         self._elapsed_start_time = time.time()
         # 流式采样状态：update_content 累计原文与出字时间，首个内容 chunk 记时刻
         # [PERF] 原文改为「片段列表 + 字符数」：旧实现每批执行
@@ -2226,13 +2239,6 @@ class MessageCard(SimpleCardWidget):
             return
         if self.role == "welcome":
             # 欢迎卡片：无头部（不画头像行 / 标题 / 分隔线），首屏直接从问候语开始。
-            # 仍建 label 引用占位以兼容 hasattr 守卫（refresh_theme 等），但不显示。
-            nm_l = QLabel(self._theme["title"], self)
-            self._name_label = nm_l
-            nm_l.setVisible(False)
-            sub_l = QLabel(self._theme["subtitle"], self)
-            self._subtitle_label = sub_l
-            sub_l.setVisible(False)
             return
         top = QHBoxLayout()
         top.setContentsMargins(4, 0, 4, 0)
@@ -2336,7 +2342,6 @@ class MessageCard(SimpleCardWidget):
         self._viewer_pending_text = None
 
         # 身份行（气泡**外**上方，右对齐）：头像 + 名称 + 时间
-        # 与气泡同宽同侧：加进 bubble_lay 会随气泡收缩，视觉上贴合气泡右缘。
         _header = self._build_identity_header(parent=self, align_right=True)
         self._identity_owner = self
         if _header is not None:
@@ -2346,25 +2351,20 @@ class MessageCard(SimpleCardWidget):
         # 不随气泡底色渲染）。视图与图片条在内。
         #
         # ⚠️ 垂直策略必须是 Maximum：默认 Preferred 会被父级布局拉伸，
-        # 而中间层（viewer_container → PlainTextViewer）的 sizeHint 与实测尺寸
+        # 而 PlainTextViewer 的 sizeHint 与实测尺寸
         # 不一致时，多出的空间全落在气泡上 → 气泡与下方按钮栏脱节、
         # 图片条看起来"漏出"气泡（2026-09-16 用户反馈的三连问题）。
         # Maximum = 取 sizeHint 上限，不额外膨胀。
         # 自绘气泡（右上角靠近头像，圆角较小）：背景由 paintEvent 画，不走样式表，
         # 避免样式表 QWidget 选择器污染后代控件（viewer/正文视图）
-        self._user_bubble = MessageBubble("right", self)
+        self._user_bubble = self._viewer_container
         self._user_bubble.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Maximum)
-        bubble_lay = QVBoxLayout(self._user_bubble)
-        bubble_lay.setContentsMargins(0, 0, 0, 0)
-        bubble_lay.setSpacing(0)
+        self._viewer_layout.setSpacing(0)
         # 右对齐：卡片宽度由「气泡」与「footer」中的较大者决定。窄气泡时卡片会
         # 比气泡宽（多出的部分透明），footer 的时间戳与按钮才有地方放，而不必
         # 反过来把气泡撑宽。
         main.addWidget(self._user_bubble, 0, Qt.AlignRight)
 
-        # 正文视图容器挂到气泡内（原 _viewer_container 直接挂卡片）
-        self._viewer_container.setParent(self._user_bubble)
-        bubble_lay.addWidget(self._viewer_container)
         self._lazy_rendered = True
 
         self._attachment_text = None
@@ -2581,7 +2581,7 @@ class MessageCard(SimpleCardWidget):
         """
         if self.viewer is not None:
             return
-        self.viewer = PlainTextViewer(self)
+        self.viewer = PlainTextViewer(self._viewer_container)
         self.viewer.contentHeightChanged.connect(self._update_height)
         self._viewer_layout.addWidget(self.viewer)
         if getattr(self, "_viewer_pending_text", None):

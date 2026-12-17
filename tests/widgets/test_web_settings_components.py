@@ -129,11 +129,12 @@ def test_context_page_connects_after_its_initializer_is_defined():
     assert 'role="listbox"' in html
     assert "data-picker-option" in html
     assert "menu.getBoundingClientRect()" in html
-    assert "上下文轴" in html
-    assert "可加入的模块" in html
-    assert "data-compare=\"pipeline\"" in html
-    assert "data-module=\"${esc(item.id)}\"" in html
-    assert "cp-boundary" in html
+    assert "样例预览 · 整条流水线" in html
+    assert "当前步骤" in html
+    assert "选择步骤查看该步输入和输出" in html
+    assert "撤销更改" in html
+    assert "展开余下内容" in html
+    assert "data-open-diff" not in html
 
 
 def test_context_message_map_colors_message_kinds():
@@ -151,6 +152,58 @@ def test_context_message_map_colors_message_kinds():
 
     assert [item["kind"] for item in items] == ["system", "user", "tool-call", "tool-result", "assistant"]
     assert all(item["tokens"] > 0 for item in items)
+
+    ingest_items = _message_cards("", [{"role": "tool", "name": "lookup", "content": "result"}])
+    assert [item["kind"] for item in ingest_items] == ["tool-result"]
+
+
+def test_context_preview_aligns_message_changes_without_shifting_following_messages():
+    from app.widgets.cards.settings.context_pipeline_page import _message_changes
+
+    before = [
+        {"identity": "system", "kind": "system", "label": "系统提示", "tokens": 4, "text": "rules"},
+        {"identity": "", "kind": "user", "label": "用户消息", "tokens": 8, "text": "question"},
+        {"identity": "", "kind": "assistant", "label": "助手回复", "tokens": 10, "text": "intermediate answer"},
+        {"identity": "call:call-1", "kind": "tool-call", "label": "工具调用", "tokens": 6, "text": "lookup({})"},
+        {
+            "identity": "tool:call-1",
+            "kind": "tool-result",
+            "label": "工具结果 · lookup",
+            "tokens": 30,
+            "text": "long result",
+        },
+        {"identity": "", "kind": "assistant", "label": "助手回复", "tokens": 8, "text": "final answer"},
+    ]
+    after = [
+        before[0],
+        before[1],
+        before[3],
+        {**before[4], "tokens": 12, "text": "shortened result"},
+        before[5],
+        {"identity": "", "kind": "user", "label": "用户消息", "tokens": 7, "text": "follow-up"},
+    ]
+
+    changes, counts = _message_changes(before, after)
+
+    assert [(change["status"], (change["after"] or change["before"])["text"]) for change in changes] == [
+        ("removed", "intermediate answer"),
+        ("modified", "shortened result"),
+        ("added", "follow-up"),
+    ]
+    assert counts == {"modified": 1, "removed": 1, "added": 1, "unchanged": 4}
+
+
+def test_context_preview_detects_changes_beyond_the_visible_excerpt():
+    from app.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+
+    before = _message_cards("", [{"role": "assistant", "content": "x" * 5000 + "A"}])
+    after = _message_cards("", [{"role": "assistant", "content": "x" * 5000 + "B"}])
+
+    changes, counts = _message_changes(before, after)
+
+    assert before[0]["text"] == after[0]["text"]
+    assert counts["modified"] == 1
+    assert changes[0]["status"] == "modified"
 
 
 def test_schema_groups_plugins_and_component_meta(fake_pm, monkeypatch):

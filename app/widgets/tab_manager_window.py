@@ -5528,12 +5528,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 except Exception:
                     pass
 
+            team_id = self._resolve_tab_team_id(window)
             tab_idx = panel.add_tab(
                 title,
                 icon=None,
                 project_initials=tab_project_initials,
                 project_color=tab_project_color,
                 project_text_color=tab_project_text_color,
+                team_id=team_id,
             )
 
             # 统一回调：标题变更时同步更新 Tab 标题 + 项目图标 + 宿主窗口标题 + 团队胶囊
@@ -5622,7 +5624,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 多次加载产生不同 run_id，不再混组。老窗口无 _team_run_id 时回落
             # 团队名（_team_name，模板名）；非团队窗口传 "" 留在独立区。
             # 胶囊仍显示角色名（team_agent）。
-            team_id = self._resolve_tab_team_id(window)
             panel.set_tab_team(tab_idx, team_id)
             # 同步团队框 header 名称（初次加入 Tab 时即同步）
             if team_id:

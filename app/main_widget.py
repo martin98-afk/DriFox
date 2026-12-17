@@ -22903,7 +22903,8 @@ class OpenAIChatToolWindow(ToolWindow):
         card = getattr(self, "_queue_message_card", None)
         if card is None:
             return
-        if self._pending_message_queue:
+        # 最后一条出队时也要释放旧行和编辑器。临时遮挡时队列仍非空。
+        if self._pending_message_queue or card.entry_count:
             card.set_entries([{"id": e["id"], "text": e["text"]} for e in self._pending_message_queue])
         self._card_manager.refresh_layer(self._window_id, "status")
 

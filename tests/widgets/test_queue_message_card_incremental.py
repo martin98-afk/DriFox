@@ -135,3 +135,35 @@ def test_declares_no_container_animation(qapp):
         "排队卡必须声明 noContainerAnimation（跳闪修复的容器侧前提）"
     )
     card.deleteLater()
+
+
+def test_empty_queue_allocates_no_children_and_releases_last_editor(qtbot):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from app.main_widget import OpenAIChatToolWindow
+
+    card = QueueMessageCard()
+    qtbot.addWidget(card)
+    host = SimpleNamespace(_pending_message_queue=[], _window_id="test", _card_manager=Mock(), _queue_message_card=card)
+    refresh = OpenAIChatToolWindow._refresh_queue_card
+    card.refresh_style()
+    card.set_drawer_expanded(False)
+    refresh(host)
+    assert card.heightForWidth(600) == card.entry_count == 0
+    assert not card.findChildren(QWidget)
+
+    host._pending_message_queue = _entries(1)
+    refresh(host)
+    assert card._scroll.isHidden()
+    card.set_drawer_expanded(True)
+    row = card._rows()[0]
+    card._begin_edit(row)
+    editor = card._editor
+    host._pending_message_queue.clear()
+    refresh(host)
+    assert card.entry_count == 0 and card._editor is None
+    qtbot.waitUntil(lambda: sip.isdeleted(row) and sip.isdeleted(editor))

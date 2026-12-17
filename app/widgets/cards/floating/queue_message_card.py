@@ -76,7 +76,9 @@ class QueueMessageCard(QWidget):
         # 视觉跳闪；条目变化是高频小操作，直接落位观感更稳（与 CommandCard 同款）。
         self.setProperty(CardContainer.NO_ANIMATION_PROP, True)
         self.setVisible(False)
-        self._setup_ui()
+        # 聊天窗口需要先注册信号和托盘位置，首条消息入队时再建滚动区。
+        self._list_layout = None
+        self._drawer_expanded = None
 
     # ───────────────────────────────────────────────────────────
     # 样式
@@ -84,6 +86,8 @@ class QueueMessageCard(QWidget):
 
     def refresh_style(self):
         """刷新样式（主题切换 / 字号变更时调用）"""
+        if self._list_layout is None:
+            return
         Colors.refresh()
         self.setStyleSheet("QueueMessageCard { background: transparent; border: none; }")
         self._icon_label.setPixmap(get_icon("todo").pixmap(14, 14))
@@ -167,7 +171,7 @@ class QueueMessageCard(QWidget):
     def _rows(self) -> list:
         """按布局顺序返回条目行（顺序 = 发送顺序，勿用 findChildren 的任意序）"""
         rows = []
-        for i in range(self._list_layout.count()):
+        for i in range(self.entry_count):
             w = self._list_layout.itemAt(i).widget()
             if w is not None and w.objectName() == "queueRow":
                 rows.append(w)
@@ -251,15 +255,20 @@ class QueueMessageCard(QWidget):
 
     def heightForWidth(self, w):
         """按行数返回卡片目标高度（容器 follow_content 分支的直接输入）"""
+        if self._list_layout is None:
+            return 0
         header = 0 if self._header.isHidden() else self.HEADER_H
         return header + (0 if self._scroll.isHidden() else self._list_height())
 
     @property
     def entry_count(self) -> int:
-        return self._list_layout.count()
+        return self._list_layout.count() if self._list_layout is not None else 0
 
     def set_drawer_expanded(self, expanded: bool):
         """托盘顶栏已经显示标题和数量。切换内容时保留行、编辑器和滚动位置。"""
+        self._drawer_expanded = expanded
+        if self._list_layout is None:
+            return
         self._header.hide()
         if self._scroll.isHidden() == expanded:
             self._scroll.setVisible(expanded)
@@ -278,6 +287,12 @@ class QueueMessageCard(QWidget):
         Args:
             entries: [{"id": str, "text": str}]，顺序即发送顺序
         """
+        if self._list_layout is None:
+            if not entries:
+                return
+            self._setup_ui()
+            if self._drawer_expanded is not None:
+                self.set_drawer_expanded(self._drawer_expanded)
         desired_ids = [str(e.get("id", "")) for e in entries]
         # 编辑中的行：仍在列表则保留编辑态；被移除才拆编辑器
         if self._editor is not None and self._editing_id not in desired_ids:
