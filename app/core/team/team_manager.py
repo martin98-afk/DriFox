@@ -1511,18 +1511,118 @@ class TeamManager:
             self._task_lists[key] = board
         return key, path, self._task_lists[key]
 
-    def get_team_tasks(self, window_id: str, known_version=None, team_name: str = DEFAULT_TEAM):
+    def get_team_tasks(
+        self,
+        window_id: str,
+        known_version=None,
+        team_name: str = DEFAULT_TEAM,
+        *,
+        task_id: str | None = None,
+        status: str | None = None,
+        assignee: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+        include_history: bool = True,
+        newest_first: bool = False,
+    ):
+        """读取团队任务，支持工具侧筛选分页并保留看板旧调用行为。"""
         with self._data_lock:
             key, _, board = self._task_list(window_id, team_name)
             version = board["version"]
+            if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
+                raise ValueError("task_id 不能为空")
+            if status is not None and status not in ("pending", "in_progress", "blocked", "completed"):
+                raise ValueError("状态应为 pending / in_progress / blocked / completed")
+            if assignee is not None and not isinstance(assignee, str):
+                raise ValueError("assignee 必须是字符串")
+            if type(offset) is not int or offset < 0:
+                raise ValueError("offset 必须是非负整数")
+            if limit is not None and (type(limit) is not int or limit < 1):
+                raise ValueError("limit 必须是正整数")
+
+            if (
+                version == known_version
+                and not any(value is not None for value in (task_id, status, assignee, limit))
+                and offset == 0
+                and include_history
+                and not newest_first
+            ):
+                items = None
+                total = len(board["items"])
+            else:
+                if newest_first:
+                    task_ids = sorted(
+                        board["items"],
+                        key=lambda value: (
+                            float(
+                                board["items"][value].get("updated_at")
+                                or board["items"][value].get("created_at")
+                                or 0
+                            ),
+                            int(value[2:]),
+                        ),
+                        reverse=True,
+                    )
+                else:
+                    task_ids = sorted(board["items"], key=lambda value: int(value[2:]))
+                items = []
+                for tid in task_ids:
+                    task = board["items"][tid]
+                    if task_id is not None and tid != task_id.strip():
+                        continue
+                    if status is not None and task.get("status") != status:
+                        continue
+                    if assignee is not None and assignee not in (
+                        task.get("owner", ""),
+                        task.get("window", ""),
+                        f"{task.get('owner', '')}@{task.get('window', '')}" if task.get("window") else "",
+                    ):
+                        continue
+                    item = deepcopy(task)
+                    if not include_history:
+                        item.pop("assignment_history", None)
+                    items.append(item)
+                total = len(items)
+                if offset:
+                    items = items[offset:]
+                if limit is not None:
+                    items = items[:limit]
             return {
                 "run_id": key[1],
                 "label": self.get_team_label_by_run(key[1], team_name),
                 "members": len(self.get_members(team_name, run_id=key[1])),
                 "version": version,
-                "items": None
-                if version == known_version
-                else [deepcopy(board["items"][tid]) for tid in sorted(board["items"], key=lambda tid: int(tid[2:]))],
+                "items": items,
+                "total": total,
+            }
+
+    def read_team_mail(
+        self, window_id: str, mail_id: str, offset: int = 0, limit: int = 4000, team_name: str = DEFAULT_TEAM
+    ) -> dict:
+        """分页读取当前成员邮箱中的一封邮件正文。"""
+        if not isinstance(mail_id, str) or not mail_id.startswith("mail_") or Path(mail_id).name != mail_id:
+            raise ValueError("无效邮件编号")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset 必须是非负整数")
+        if type(limit) is not int or not 1 <= limit <= 8000:
+            raise ValueError("limit 必须是 1 到 8000 之间的整数")
+        with self._data_lock:
+            if not self.is_team_member(window_id, team_name):
+                raise ValueError("仅团队成员可读取团队邮件")
+            path = self._mailbox_dir(team_name, window_id) / f"{mail_id}.json"
+            mail = self._read_json(path)
+            if not mail or mail.get("to_window") != window_id:
+                raise ValueError("当前邮箱中没有这封邮件")
+            body = str(mail.get("body", mail.get("subject", "")))
+            text = body[offset : offset + limit]
+            next_offset = offset + len(text)
+            return {
+                "id": mail_id,
+                "from": f"{mail.get('from_agent', '?')}@{mail.get('from_window', '?')}",
+                "subject": mail.get("subject", ""),
+                "offset": offset,
+                "next": next_offset if next_offset < len(body) else None,
+                "text": text,
             }
 
     def _commit_task_list(self, key, path, board):

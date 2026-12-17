@@ -337,8 +337,82 @@ def test_shared_task_lifecycle_through_tool(tmp_path, monkeypatch):
         **done, "changed": False, "outcome": "already_completed"
     }
     assert json.loads(call("leader", "delete", task_id=tid).content)["deleted"]
-    assert json.loads(call(owner, "list").content) == []
+    assert json.loads(call(owner, "list").content)["x"] == []
     assert TeamManager().save_team_task(owner, title="下一项")["id"] == "T-002"
+
+
+def test_team_task_list_is_compact_and_paginated(tmp_path, monkeypatch):
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    tm.join_team("lead", "lead", run_id="one")
+    tm.join_team("build", "build", run_id="one")
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+
+    tasks = [tm.save_team_task("lead", title=f"Task {index:03d}") for index in range(25)]
+    long_title = "详细任务说明" * 40
+    history_task = tm.save_team_task("lead", title=long_title, assignee="build")
+    _, _, board = tm._task_list("lead", "default")
+    board["items"][tasks[0]["id"]]["updated_at"] = history_task["updated_at"] + 1
+
+    first = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list").content)
+    assert set(first) == {"v", "n", "f", "m", "x"}
+    assert first["n"] == 26 and first["m"] and first["f"] == 0
+    assert first["x"][0]["i"] == tasks[0]["id"]
+    assert first["x"][1]["i"] == history_task["id"]
+    history_summary = next(item for item in first["x"] if item["i"] == history_task["id"])
+    assert set(history_summary) == {"i", "t", "s", "p", "o", "w"}
+    assert len(history_summary["t"]) <= 161
+
+    second = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", offset=20, limit=20).content)
+    assert not second["m"] and len(second["x"]) == 6
+    assert second["f"] == 20
+
+    detail = json.loads(
+        api._team_task_impl(
+            {"team_window_id": "lead"}, action="list", task_id=history_task["id"]
+        ).content
+    )
+    assert detail["n"] == 1
+    assert detail["x"][0]["t"] == long_title
+    assert detail["x"][0]["h"]
+
+    filtered = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", assignee="build").content)
+    assert filtered["n"] == 1 and filtered["x"][0]["i"] == history_task["id"]
+
+
+def test_team_mail_read_returns_scoped_pages(tmp_path, monkeypatch):
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    tm.join_team("worker", "build", run_id="one")
+    tm.join_team("other", "review", run_id="one")
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    body = "完整邮件正文。" * 900
+    mail_id = "mail_long_body"
+    tm._write_mail(
+        "default",
+        "worker",
+        {
+            "id": mail_id,
+            "type": "task",
+            "to_window": "worker",
+            "from_window": "lead",
+            "from_agent": "lead",
+            "subject": "完整正文分页",
+            "body": body,
+        },
+    )
+
+    first = json.loads(api._team_mail_read_impl({"team_window_id": "worker"}, mail_id, limit=4000).content)
+    assert first["text"] == body[:4000] and first["next"] == 4000
+    last = json.loads(
+        api._team_mail_read_impl({"team_window_id": "worker"}, mail_id, offset=first["next"], limit=8000).content
+    )
+    assert last["text"] == body[4000:] and last["next"] is None
+    assert api._team_mail_read_impl({"team_window_id": "other"}, mail_id).error
+    assert api._team_mail_read_impl({"team_window_id": "worker"}, "../mail_long_body").error
 
 
 def test_assignment_mail_recovers_and_stale_assignments_stop(tmp_path, monkeypatch):

@@ -538,11 +538,12 @@ def install_bash_redirect() -> bool:
     else:
         orig = prev
 
-    def _redirect_execute_bash(self, command: str, timeout: int = 120):
+    def _redirect_execute_bash(self, command: str, timeout: int = 120, **kwargs):
         """代理 execute_bash：start/explorer <url|html> → 内置浏览器；其余照常执行
 
         should_intercept / to_browser_url 动态解析当前 redirect_config
         （热重载后配置开关实时生效，不再冻结旧模块引用）。
+        **kwargs 透传给原始 execute_bash（structured / deadline / cancelled 等）。
         """
         if isinstance(command, str):
             try:
@@ -561,7 +562,7 @@ def install_bash_redirect() -> bool:
                         return ToolResult(True, content=f"🌐 已在 DriFox 内置浏览器打开: {url}")
                     _notify_status(f"⚠ bash 拦截失败回退: {command[:80]}")
                     logger.warning(f"[browser-redirect] 内置浏览器打开失败，回退原始命令: {command!r}")
-        return orig(self, command, timeout)
+        return orig(self, command, timeout, **kwargs)
 
     _redirect_execute_bash._drifox_redirect = True  # type: ignore[attr-defined]
     _redirect_execute_bash._drifox_orig_bash = orig  # type: ignore[attr-defined]

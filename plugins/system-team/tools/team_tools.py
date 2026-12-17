@@ -1137,11 +1137,70 @@ def _team_manage_impl(tool_ctx, **kwargs):
     return ToolResult(False, error=f'未知 action: {action!r}。可用: list / create / add / remove / leave')
 
 
-def _team_task_impl(tool_ctx, action="", task_id=None, title=None, assignee=None, status=None, progress=None):
+_TASK_LIST_LIMIT = 20
+_TASK_TITLE_LIMIT = 160
+
+
+def _compact_task(task: dict, include_history: bool = False, truncate_title: bool = True) -> dict:
+    """投影为适合模型上下文的短键任务 JSON。"""
+    title = str(task.get("title", ""))
+    if truncate_title and len(title) > _TASK_TITLE_LIMIT:
+        title = title[:_TASK_TITLE_LIMIT].rstrip() + "…"
+    item = {
+        "i": task.get("id", ""),
+        "t": title,
+        "s": task.get("status", ""),
+        "p": task.get("progress"),
+        "o": task.get("owner", ""),
+        "w": task.get("window", ""),
+    }
+    if task.get("completed_by"):
+        item["b"] = task["completed_by"]
+    if task.get("completed_by_window"):
+        item["bw"] = task["completed_by_window"]
+    if include_history and task.get("assignment_history"):
+        item["h"] = [
+            {"a": event.get("at"), "b": event.get("by", ""), "f": event.get("from_window", ""), "t": event.get("to_window", "")}
+            for event in task["assignment_history"]
+        ]
+    return item
+
+
+def _team_task_impl(
+    tool_ctx,
+    action="",
+    task_id=None,
+    title=None,
+    assignee=None,
+    status=None,
+    progress=None,
+    limit=None,
+    offset=0,
+):
     wid = _resolve_window_id(tool_ctx)
     try:
         if action == "list":
-            data = _get_team_manager().get_team_tasks(wid)["items"]
+            page_size = _TASK_LIST_LIMIT if limit is None else limit
+            if type(page_size) is not int or not 1 <= page_size <= 100:
+                raise ValueError("limit 必须是 1 到 100 之间的整数")
+            snapshot = _get_team_manager().get_team_tasks(
+                wid,
+                task_id=task_id,
+                status=status,
+                assignee=assignee,
+                limit=page_size,
+                offset=offset,
+                include_history=task_id is not None,
+                newest_first=True,
+            )
+            items = snapshot["items"] or []
+            data = {
+                "v": snapshot["version"],
+                "n": snapshot["total"],
+                "f": offset,
+                "m": offset + len(items) < snapshot["total"],
+                "x": [_compact_task(task, task_id is not None, truncate_title=task_id is None) for task in items],
+            }
         elif action in ("create", "update", "claim", "delete"):
             data = _get_team_manage().save_team_task(
                 wid, action=action, task_id=task_id, title=title, assignee=assignee, status=status, progress=progress
@@ -1150,7 +1209,18 @@ def _team_task_impl(tool_ctx, action="", task_id=None, title=None, assignee=None
             raise ValueError("action 应为 list / create / update / claim / delete")
     except (ValueError, OSError) as exc:
         return ToolResult(False, error=str(exc))
-    return ToolResult(True, content=json.dumps(data, ensure_ascii=False))
+    return ToolResult(True, content=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
+def _team_mail_read_impl(tool_ctx, mail_id="", offset=0, limit=4000):
+    """读取成员当前邮箱中的邮件正文片段。"""
+    try:
+        data = _get_team_manager().read_team_mail(
+            _resolve_window_id(tool_ctx), mail_id=mail_id, offset=offset, limit=limit
+        )
+    except (ValueError, OSError) as exc:
+        return ToolResult(False, error=str(exc))
+    return ToolResult(True, content=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
 def register(registry):
@@ -1160,25 +1230,23 @@ def register(registry):
             "type": "function",
             "function": {
                 "name": "team_task",
-                "description": "维护全队共享任务清单。创建或改派自动通知。claim=认领，update=报进度；改派通知原负责人并记 assignment_history。outcome=completed 表本次完成；already_completed 表此前已完成，按 completed_by/completed_at 汇报。completed 锁定任务，delete 按编号清理。",
+                "description": "团队任务。list 默认最新 20 项，可按 task_id/status/assignee 筛选并用 offset 翻页。结果键 v/n/f/m/x，任务键 i/t/s/p/o/w/b/bw，精确查询可含 h 交接记录。",
                 "parameters": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
                         "action": {"type": "string", "enum": ["list", "create", "update", "claim", "delete"]},
-                        "task_id": {
-                            "type": "string",
-                            "description": "update / claim / delete 必填，如 T-001。claim 由认领人自己调用",
-                        },
-                        "title": {"type": "string", "description": "创建必填，更新时可改名"},
-                        "assignee": {"type": "string", "description": "本团队角色或 角色@窗口ID，空字符串为待认领"},
+                        "task_id": {"type": "string", "description": "任务编号，如 T-001"},
+                        "title": {"type": "string"},
+                        "assignee": {"type": "string", "description": "角色或 角色@窗口ID"},
                         "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
                         "progress": {
                             "type": "integer",
                             "minimum": 0,
                             "maximum": 100,
-                            "description": "实际进度百分比。显式提交 completed 自动记 100%",
                         },
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                        "offset": {"type": "integer", "minimum": 0},
                     },
                 },
             },
@@ -1190,6 +1258,33 @@ def register(registry):
         group=GROUP_TEAM,
         description="查看、创建或更新全队共享的任务",
         metadata={"ordered_calls": True},
+        team_only=True,
+    )
+
+    registry.register(
+        "team_mail_read",
+        {
+            "type": "function",
+            "function": {
+                "name": "team_mail_read",
+                "description": "分页读取当前成员邮箱中的邮件正文。响应 next 非空时用其值作为 offset 继续读取。",
+                "parameters": {
+                    "type": "object",
+                    "required": ["mail_id"],
+                    "properties": {
+                        "mail_id": {"type": "string", "description": "邮件编号"},
+                        "offset": {"type": "integer", "minimum": 0, "description": "字符偏移，默认 0"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 8000, "description": "字符数，默认 4000"},
+                    },
+                },
+            },
+        },
+        impl=_team_mail_read_impl,
+        danger="safe",
+        icon="团队",
+        cn_name="读取团队邮件",
+        group=GROUP_TEAM,
+        description="分页读取当前成员收到的邮件",
         team_only=True,
     )
 
