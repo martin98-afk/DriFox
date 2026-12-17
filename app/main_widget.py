@@ -5161,7 +5161,8 @@ class OpenAIChatToolWindow(ToolWindow):
         from app.core.team.template_manager import TemplateManager
         from app.core.team.template_schema import Template, TemplateAgent
 
-        # 收集当前所有活跃窗口的 agent 名称（去重，保留顺序）
+        # 成员只保存所在运行。普通窗口保留原有按全部活跃窗口保存的行为。
+        source_run = getattr(self, "_team_run_id", "")
         # 注意：_instances 可能包含已销毁的窗口（windowClosed=True），需过滤
         seen: set = set()
         agent_names: List[str] = []
@@ -5169,6 +5170,8 @@ class OpenAIChatToolWindow(ToolWindow):
         for win in window_registry.alive_window_instances():
             try:
                 if getattr(win, "_is_destroyed", False):
+                    continue
+                if source_run and getattr(win, "_team_run_id", "") != source_run:
                     continue
                 # 额外检查 windowClosed（OpenAIChatToolWindow 的关闭标志）
                 if getattr(win, "windowClosed", False):
@@ -5203,7 +5206,7 @@ class OpenAIChatToolWindow(ToolWindow):
         role_descs = {}
         try:
             _tm_mgr = self._get_team_manager()
-            _tpl_run_id = _tm_mgr.get_team_run_id()
+            _tpl_run_id = source_run or _tm_mgr.get_team_run_id()
             _tpl = _tm_mgr.get_template_for_run_id(_tpl_run_id)
             for item in (_tpl or {}).get("agents") or []:
                 if isinstance(item, dict) and item.get("agent_name"):
@@ -5941,12 +5944,15 @@ class OpenAIChatToolWindow(ToolWindow):
         顺序关键（防历史污染）：
         1. 先对每个成员窗口 _create_new_session（内部 _auto_save_current_session
            用**旧** run_id 落库旧任务历史 ✅）
-        2. 再 start_team_run(force=True) 生成新 run_id
+        2. 再用 advance_run 统一更新本队成员和恢复快照
         3. 最后更新所有成员窗口 _team_run_id = 新 run_id（后续会话保存落新 run）
         4. 刷新 Tab 分组（run_id 变化 → 窗口移入新团队框分组）
         """
         tm_mgr = self._get_team_manager()
-        members = tm_mgr.get_members()
+        previous_run = getattr(self, "_team_run_id", "")
+        if not tm_mgr.is_team_member(self._window_id) or tm_mgr.get_member_run_id(self._window_id) != previous_run:
+            return
+        members = tm_mgr.get_members(run_id=previous_run)
         if not members:
             InfoBar.warning(
                 "无法新建任务",
@@ -5962,7 +5968,10 @@ class OpenAIChatToolWindow(ToolWindow):
         member_ids = {m.get("window_id") for m in members if m.get("window_id")}
         for inst in list(window_registry.alive_window_instances()):
             wid = getattr(inst, "_window_id", None)
-            if wid in member_ids and not getattr(inst, "_is_destroyed", False):
+            if (
+                wid in member_ids and not getattr(inst, "_is_destroyed", False)
+                and getattr(inst, "_team_run_id", "") == previous_run
+            ):
                 member_windows.append(inst)
         if not member_windows:
             InfoBar.warning(
@@ -5980,65 +5989,64 @@ class OpenAIChatToolWindow(ToolWindow):
         #    主线程导致 UI 冻结；welcome 渲染已由 _schedule_initial_welcome
         #    独立交错（C2），此处不重复。
         #    顺序约束（防历史串台）：全部 _create_new_session 完成（旧 run_id
-        #    落库）→ 才 start_team_run(force) → 更新 _team_run_id → 刷新分组。
+        #    落库）→ 才 advance_run → 更新 _team_run_id → 刷新分组。
         from PyQt5.QtCore import QTimer as _QTimer
 
+        if any(getattr(win, "_starting_team_task", False) for win in member_windows):
+            return
+        for win in member_windows:
+            win._starting_team_task = True
+
+        def _still_here(win):
+            return (
+                not win.__dict__.get("_is_destroyed", False)
+                and win._team_run_id == previous_run
+                and tm_mgr.is_team_member(win._window_id)
+                and tm_mgr.get_member_run_id(win._window_id) == previous_run
+            )
+
         def _run_new_task_steps(_idx: int):
-            # 🛡️ 窗口销毁守卫：PyQt 实例属性访问可能抛 RuntimeError
-            # （未初始化/已销毁），用 __dict__ 检查避免 getattr 触发
-            # PyQt __getattr__（getattr 默认值只兜 AttributeError）。
-            try:
-                if self.__dict__.get("_is_destroyed", False):
+            if _idx < len(member_windows):
+                win = member_windows[_idx]
+                try:
+                    if _still_here(win):
+                        win._create_new_session(force_in_place=True)
+                except Exception as exc:
+                    logger.error(f"[_handle_team_new_task] 成员窗口新建会话失败: {exc}")
+                    for member in member_windows:
+                        member._starting_team_task = False
                     return
-            except Exception:
-                pass
-            if _idx >= len(member_windows):
-                # 2) 生成新 run_id（force：每次新建任务都是独立运行）
-                new_run_id = tm_mgr.start_team_run(force=True)
-                # 3) 更新所有成员窗口的 run_id（后续会话保存落新 run_id）
-                #    🛡️ 修复：新 run_id 必须回写 TeamManager 成员数据两处
-                #    run_id（members[wid] / team_members[wid]）。仅更新窗口
-                #    实例 _team_run_id 而成员表仍旧，会使窗口实例(new)、
-                #    顶层 run_id(new)、成员数据 run_id(旧) 三方不一致——
-                #    多团队严格匹配（M1-r'/M1）按 run_id 查询成员
-                #    （get_members(run_id=new) / get_team_member_snapshot(new)）
-                #    查不到成员，表现为团队收发/添加成员/历史合并断裂。
-                for win in member_windows:
+                _QTimer.singleShot(self._TEAM_NEW_TASK_STAGGER_MS, lambda: _run_new_task_steps(_idx + 1))
+                return
+            try:
+                active = [win for win in member_windows if _still_here(win)]
+                if not active:
+                    return
+                new_run_id = tm_mgr.advance_run(previous_run, [win._window_id for win in active])
+                if not new_run_id:
+                    return
+                for win in active:
                     win._team_run_id = new_run_id
-                    try:
-                        tm_mgr.update_member_team(
-                            win._window_id,
-                            run_id=new_run_id,
-                            team_label=getattr(win, "_team_name", "") or "",
-                        )
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning(f"[_handle_team_new_task] 同步成员 run_id 失败: {e}")
                 # 4) 刷新 Tab 分组：run_id 变化 → 窗口移入新 run_id 团队框分组
                 try:
                     tm_win = TabManagerWindow.get_instance()
                     if tm_win is not None:
-                        for win in member_windows:
+                        for win in active:
                             tm_win.refresh_capsule_for_window(win)
+                        tm_win._sync_team_tray()
+                        tm_win._sync_plugin_titlebar_tabs()
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[_handle_team_new_task] 刷新 Tab 分组失败: {e}")
                 InfoBar.success(
                     "已新建任务",
-                    f"已为 {len(member_windows)} 个成员窗口开启新一轮任务\n新 run: {new_run_id[:8]}…",
-                    parent=TabManagerWindow.get_instance() or self.window(),
+                    f"已为 {len(active)} 个成员窗口开启新一轮任务\n新 run: {new_run_id[:8]}…",
+                    parent=TabManagerWindow.get_instance() or active[0].window(),
                     duration=4000,
                     position=InfoBarPosition.BOTTOM,
                 )
-                return
-            win = member_windows[_idx]
-            try:
-                # force_in_place：流式中也必须就地新建。成员窗口走 _create_new_session
-                # 的 spawn_tab 流式保护会在团队分组外多出普通标签页，且新 run_id 只
-                # 回写到旧窗口，成员表与分组错位。
-                win._create_new_session(force_in_place=True)
-            except Exception as e:  # noqa: BLE001
-                logger.error(f"[_handle_team_new_task] 成员窗口新建会话失败: {e}")
-            # 下一窗交错执行：期间事件循环可处理绘制/输入/welcome
-            _QTimer.singleShot(self._TEAM_NEW_TASK_STAGGER_MS, lambda: _run_new_task_steps(_idx + 1))
+            finally:
+                for member in member_windows:
+                    member._starting_team_task = False
 
         _run_new_task_steps(0)
 
@@ -6156,7 +6164,7 @@ class OpenAIChatToolWindow(ToolWindow):
             if not keep_team_name:
                 # 🛡️ M1'：按当前 run_id 粒度读模板名，多团队并存下顶层 template
                 # 单槽覆盖不再影响本路径（老窗口加入新团队时取对模板名）。
-                _tpl_run_id = tm_mgr.get_team_run_id()
+                _tpl_run_id = getattr(win, "_team_run_id", "") or tm_mgr.get_member_run_id(window_id)
                 win._team_name = (tm_mgr.get_template_for_run_id(_tpl_run_id) or {}).get("name") or "default"
                 # 🛡️ 恢复路径 keep_team_name=True 时保留调用方已设的 run_id
                 # （恢复窗口已设 new_run_id，避免延长期内被中途 start_team_run
@@ -6651,6 +6659,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if self._mail_was_responded(session, mail):
             result = done_result or self._last_non_hook_assistant_text(session)
             tm.mark_mail_done(mail["id"], self._window_id, result)
+            if mail.get("origin_session") and (host := TabManagerWindow.get_instance()):
+                host._sync_team_tray()
             return True
         tm.mark_mail_pending(mail["id"], self._window_id)
         return False
@@ -12265,6 +12275,8 @@ class OpenAIChatToolWindow(ToolWindow):
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
+        if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
+            host._sync_team_tray()
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
         # （session scope 只改窗口缓存 + executor），新会话直接落在别人的
         # 独立工作树里。不在工作树中时本调用零开销直接返回。
@@ -12359,6 +12371,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 关键修复：同步 _current_session_id 与实际显示的会话
         self._current_session_id = session.session_id
+        if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
+            host._sync_team_tray()
 
         if self._welcome_layout_active and any(
             m.get("role") in ("user", "assistant") and not _is_hook_message(m) for m in session.messages
@@ -23733,6 +23747,10 @@ class OpenAIChatToolWindow(ToolWindow):
             except Exception:
                 pass
         if valid:
+            if payload.get("origin_session") and payload.get("leader_agent") and payload.get("keep_current_active"):
+                self._get_team_manager().link_origin(
+                    payload["run_id"], payload["origin_session"], payload.get("team_label") or ""
+                )
             self._spawn_team_members(
                 valid,
                 run_id=str(payload.get("run_id") or ""),

@@ -347,6 +347,14 @@ settings:update      PANEL          设置面板更新分区插件卡
 | `MENU` | `ContextMenuActionInfo` | 右键菜单项 |
 | `PANEL` | `SettingsCardInfo` | 设置面板卡片 |
 
+### 输入框共享抽屉
+
+多个会话复用一套控件时，注册到 `drawer:composer`。系统团队插件在 `plugins/system-team/ui/__init__.py` 注册控制器工厂。宿主按优先级从高到低调用工厂返回的控制器，每个主窗口为每条注册保留一个实例。
+
+- `resolve(current)` 根据当前窗口返回抽屉，返回 `None` 表示让下一个插件处理。抽屉提供顶栏控件、`alert`、`strip`、`set_context(width, available, queue_open)` 和 `refresh_style()`。队列展开时隐藏详情区域。
+- `tracks(window)` 判断成员状态变化是否需要刷新，`release()` 清理闲置资源，`dispose()` 在注册被替换或卸载时销毁控件。跨会话复用的子控件应自行维护主题样式。
+- 团队工作区页面通过 `metadata={"team_only": True, "team_drawer": "看板"}` 提供入口。抽屉打开首个匹配的页面，宿主按当前成员校验团队归属。可选的 `set_return_action(callback)` 接收返回发起会话的动作，收到 `None` 时隐藏入口并清除引用。
+
 ### 输入托盘插件
 
 在 `ui/__init__.py` 中把控件工厂注册到 `toolbar:composer_tray`。宿主为每个符合条件的会话调用工厂，传入当前聊天窗口。下面的按钮把一段提示插入该成员的草稿。

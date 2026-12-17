@@ -137,6 +137,9 @@ def test_context_page_connects_after_its_initializer_is_defined():
     assert "new ResizeObserver(reportHeight).observe(root)" in html
     assert "window.__reportHeightNow=()" in html
     assert "data-open-diff" not in html
+    assert "处理前无此消息" not in html
+    assert "处理后无此消息" not in html
+    assert "查看原文" in html
 
 
 def test_context_message_map_colors_message_kinds():
@@ -209,6 +212,28 @@ def test_context_preview_detects_changes_beyond_the_visible_excerpt():
     assert len(changes[0]["before"]["prefix"]) <= 71
     assert counts["modified"] == 1
     assert changes[0]["status"] == "modified"
+
+
+def test_context_summary_is_not_user_input():
+    from app.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+
+    user = {"role": "user", "content": "保留兼容性"}
+    latest = {"role": "user", "content": "接下来呢？"}
+    summary = {"role": "user", "content": "已检查接口", "_compaction_summary": True}
+    original = _message_cards("", [user, {"role": "assistant", "content": "检查中"}, latest])
+    projected = _message_cards("", [user, summary, latest])
+    retained = []
+    changes, counts = _message_changes(original, projected, retained_users=retained)
+    assert retained == ["保留兼容性", "接下来呢？"]
+    assert counts == {"modified": 0, "removed": 1, "added": 1, "unchanged": 2}
+    added = next(c["after"] for c in changes if c["status"] == "added")
+    assert added["label"] == "历史摘要（自动生成）"
+    assert added["kind"] == "summary"
+    assert added["identity"] == "compaction_summary"
+
+    # 即使摘要替换了用户消息，也不能显示成用户改写了自己的输入。
+    changes, _ = _message_changes(_message_cards("", [user]), _message_cards("", [summary]))
+    assert [change["status"] for change in changes] == ["removed", "added"]
 
 
 def test_context_preview_keeps_distinct_tool_ids_separate():

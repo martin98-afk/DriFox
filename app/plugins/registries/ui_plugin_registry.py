@@ -1038,6 +1038,7 @@ class UIPluginRegistry:
                 TOOLBAR_BUTTON,
                 "输入框上沿托盘（payload=(host)->QWidget，metadata.scope 默认 welcome，可选 chat / all）",
             ),
+            ("drawer:composer", PANEL, "输入框共享抽屉，payload 为控制器工厂，按优先级匹配"),
             ("menu:message_card", MENU, "消息卡片右键菜单"),
             ("menu:tab", MENU, "Tab 标签右键菜单"),
             ("menu:input_area", MENU, "输入框右键菜单"),
@@ -3146,7 +3147,7 @@ class UIPluginRegistry:
             from app.core.infra.ui_event_bus import EV_WORKBENCH_BADGES_CHANGED, UIEventBus
 
             UIEventBus.get_instance().publish(EV_WORKBENCH_BADGES_CHANGED)
-        elif region_id == "toolbar:composer_tray":
+        elif region_id in ("toolbar:composer_tray", "drawer:composer"):
             from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, UIEventBus
 
             UIEventBus.get_instance().publish(EV_COMPOSER_ENTRIES_CHANGED)
@@ -4680,7 +4681,7 @@ class UIPluginRegistry:
             }
             if region["entries"] is not None and len(kept) != len(region["entries"]) and region.get("kind") == "badge":
                 removed_badge = True
-            if region_id == "toolbar:composer_tray" and len(kept) != len(region["entries"]):
+            if region_id in ("toolbar:composer_tray", "drawer:composer") and len(kept) != len(region["entries"]):
                 removed_composer_entry = True
             region["entries"] = kept
         if removed_composer_entry:

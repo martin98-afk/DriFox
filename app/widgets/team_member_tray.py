@@ -416,6 +416,7 @@ class TeamMemberTray(QFrame):
         self.current = self.team_id = ""
         self.collapsed = False
         self._leader_id = ""
+        self.pinned_window_id = ""
         self._icon_key = None
         self._alert_id = ""
         self.queue_open = False
@@ -493,7 +494,9 @@ class TeamMemberTray(QFrame):
     def _refresh(self, *, scroll_current: bool = False):
         if not self.members:
             return
-        leader = next((m for m in self.members if m.role == "leader"), None)
+        leader = next((m for m in self.members if m.window_id == self.pinned_window_id), None)
+        if leader is None:
+            leader = next((m for m in self.members if m.role == "leader"), None)
         current = next((m for m in self.members if m.window_id == self.current), self.members[0])
         self._leader_id = leader.window_id if leader else ""
         members = tuple(m for m in self.members if m is not leader)

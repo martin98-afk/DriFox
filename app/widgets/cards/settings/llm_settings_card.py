@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QSizePolicy,
+    QScrollArea,
     QStackedWidget,
     QToolButton,
     QVBoxLayout,
@@ -35,7 +36,6 @@ from qfluentwidgets import (
     ExpandSettingCard,
     SearchLineEdit,
     OptionsSettingCard,
-    ScrollArea,
     SettingCard,
     SwitchSettingCard,
 )
@@ -4816,7 +4816,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         outer.addWidget(self._nav_search)
 
         # 分组数变多后高度可能超过卡片可视区，导航自身可滚动（内容与分页共用滚动条样式）
-        scroll = ScrollArea(nav)
+        scroll = QScrollArea(nav)
         scroll.setWidgetResizable(True)
         install_fast_wheel(scroll)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -4969,7 +4969,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _make_page(self) -> tuple:
         """创建单个分页：独立 QScrollArea + 垂直内容布局"""
-        page = ScrollArea(self)
+        page = QScrollArea(self)
         page.setWidgetResizable(True)
         install_fast_wheel(page)
         page.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -5321,7 +5321,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             except Exception as e:
                 logger.warning(f"[LLMSettingsCard] {tab_id} 页卡片展开失败: {e}")
         page = self._page_widgets.get(tab_id)
-        if isinstance(page, ScrollArea) and first_visit:
+        if isinstance(page, QScrollArea) and first_visit:
             # 仅首次进页归零；切回保留原滚动位置（网页区块 resume 时自己恢复）
             page.verticalScrollBar().setValue(0)
 
@@ -5490,7 +5490,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """向上查找最近的祖先 QScrollArea（分页改造后卡片在页内滚动区中）"""
         p = widget.parentWidget()
         while p is not None:
-            if isinstance(p, ScrollArea):
+            if isinstance(p, QScrollArea):
                 return p
             p = p.parentWidget()
         return None
@@ -5533,7 +5533,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
             sb_style = get_unified_scrollbar_style(8)
             for page in (self.__dict__.get("_nav_scroll"), *getattr(self, "_page_widgets", {}).values()):
-                if not isinstance(page, ScrollArea):
+                if not isinstance(page, QScrollArea):
                     continue
                 self._apply_page_surface(page)
                 for sb in (page.verticalScrollBar(), page.horizontalScrollBar()):

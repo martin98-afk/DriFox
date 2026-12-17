@@ -136,6 +136,25 @@ class WorkspacePageHost:
     def forget_team_view(self, window_id):
         self._team_views.pop(window_id, None)
 
+    def release_team_window(self, window_id):
+        """窗口关闭时连同隐藏的工作区页面一起释放，普通切页仍复用。"""
+        self.forget_team_view(window_id)
+        for key in list(self._parked):
+            if key[1] == window_id:
+                self._discard_widget(self._parked.pop(key)[1])
+        for pid, (info, _, context) in list(self._loaded.items()):
+            if info.metadata.get("team_only") and context.get("window_id") == window_id:
+                self._destroy_page(pid)
+
+    def sync_return_action(self):
+        """页面只拿到当前抽屉提供的返回动作，热卸载后清除旧引用。"""
+        controller = getattr(self._tab_window, "_active_drawer", None)
+        resolve = getattr(controller, "return_action", None)
+        for info, widget, context in self._loaded.values():
+            update = getattr(widget, "set_return_action", None)
+            if info.metadata.get("team_only") and callable(update):
+                update(resolve(context["team_run_id"]) if callable(resolve) else None)
+
     def restore_team_view(self, window_id):
         saved = self._team_views.get(window_id)
         if saved is None:
@@ -158,6 +177,9 @@ class WorkspacePageHost:
                 if context.get("window_id") == wid:
                     self._destroy_page(pid)
                 else:
+                    reset_action = getattr(widget, "set_return_action", None)
+                    if callable(reset_action):
+                        reset_action(None)
                     key = (pid, context["window_id"], context["team_run_id"])
                     self._parked[key] = self._loaded.pop(pid)
                     if len(self._parked) > 2:
@@ -205,6 +227,8 @@ class WorkspacePageHost:
             widget = info.widget_class(parent=self._tab_window._content_area, context=context)
             self._tab_window._content_area.addWidget(widget)
             self._loaded[page_id] = (info, widget, context)
+        if team_only:
+            self.sync_return_action()
         self._tab_window._content_area.setCurrentWidget(self._loaded[page_id][1])
         if team_only:
             self._tab_window.titleBar.set_active_tab(f"wp-tab:{page_id}")

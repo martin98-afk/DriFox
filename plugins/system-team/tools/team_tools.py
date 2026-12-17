@@ -261,7 +261,7 @@ def _team_list_members(tool_ctx) -> ToolResult:
             lines.append(f"其他团队 ({len(other_teams)} 个):")
         for rid, info in other_teams:
             label = info.get("label") or _safe_team_label_by_run(rid) or rid
-            lines.append(f"团队「{label}」({len(info['members'])} 人):")
+            lines.append(f"团队「{label}」({len(info['members'])} 人): run:{rid}")
             for m in info["members"]:
                 lines.append(_render_member(m))
         if _is_member_view:
@@ -327,6 +327,11 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
     link = {"task_id": task_id} if task_id else {}
     if not is_member:
         from_agent = "user"
+        facade = _spawn_facade()
+        if facade and "sync_caller_context" in facade:
+            context = facade["sync_caller_context"]()
+            if context.get("window_id") == window_id and context.get("session_id"):
+                link["origin_session"] = context["session_id"]
 
     # ── 🚪 外部消息统一经 leader（用户定案）：非成员窗口的任何消息不得直投
     # 内部成员——单发成员改投 leader 转交；单发 leader 本身直投（leader 即
@@ -354,9 +359,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
                 resolved.extend(f"{m['agent_name']}@{m['window_id']}" for m in matches)
             if len(target_runs) != 1:
                 return ToolResult(False, error="请按团队分别派单，用 角色@窗口ID 指定收件人。")
-            team_members = [m for m in members if m.get("run_id", "") in target_runs]
-            if not any(m["window_id"] == leader_wid for m in team_members):
-                leader_wid = next((m["window_id"] for m in team_members if m["agent_name"] == "leader"), "")
+            leader_wid = tm.get_leader_window_id(run_id=next(iter(target_runs)))
             to_agent = resolved if is_group else resolved[0]
 
     if not is_member and leader_wid:
@@ -376,6 +379,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
                 from_agent="user",
                 to_identifier=leader_ident,
                 task_description=wrapped,
+                **link,
             )
             if not mail_id0:
                 return ToolResult(False, error=f"改投 leader 失败（{leader_ident} 不在成员表）")
@@ -412,6 +416,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
                 from_agent="user",
                 to_identifier=leader_ident,
                 task_description=wrapped,
+                **link,
             )
             if not mail_id0:
                 return ToolResult(False, error=f"改投 leader 失败（{leader_ident} 不在成员表）")
@@ -646,43 +651,27 @@ def _team_create(tool_ctx, team_name: str, team_role: str, members) -> ToolResul
     )
 
 def _resolve_target_run(tm, team_name: str):
-    """按团队名（team_label）定位目标团队的 run_id（多团队并存寻址）。
-
-    add/remove/leave 写 team_name 时把对外展示名翻译成内部 run_id。
-    匹配顺序：先扫各 run 的成员归属 label，再扫 run 模板槽 name
-    （覆盖刚 create、尚无成员的团队），最后回退顶层 template.name
-    （老单团队）。未命中返回 ("", "")。
-    """
-    want = str(team_name or "").strip()
-    if not want:
-        return "", ""
-    getter_ids = getattr(tm, "get_team_run_ids", None)
-    if callable(getter_ids):
-        try:
-            for rid in getter_ids() or []:
-                label = ""
-                getter = getattr(tm, "get_team_label_by_run", None)
-                if callable(getter):
-                    got = str(getter(rid) or "").strip()
-                    # 反查回退返回 run_id 本身时视为无归属 label
-                    if got and got != rid:
-                        label = got
-                if not label:
-                    slot_getter = getattr(tm, "get_template_for_run_id", None)
-                    if callable(slot_getter):
-                        slot = slot_getter(rid)
-                        if isinstance(slot, dict):
-                            label = str(slot.get("name") or "").strip()
-                if label == want:
-                    return rid, want
-        except Exception:
-            pass
+    """管理操作只接受唯一名称或显式 run:<完整 ID>，重名时禁止猜测。"""
+    want = team_name.strip()
     try:
-        if str(tm.get_team_label() or "").strip() == want:
-            return tm.get_team_run_id(), want
+        runs = {rid: tm.get_team_label_by_run(rid) or rid for rid in tm.get_team_run_ids()}
     except Exception:
-        pass
-    return "", ""
+        return ToolResult(False, error="团队列表不可用，请稍后重试")
+    if want.startswith("run:"):
+        rid = want[4:]
+        if rid in runs:
+            return rid, runs[rid]
+    else:
+        matches = [rid for rid, label in runs.items() if label == want]
+        if len(matches) == 1:
+            return matches[0], want
+        if len(matches) > 1:
+            choices = "、".join(f"run:{rid}" for rid in matches)
+            return ToolResult(False, error=f"团队「{want}」重名，请将 team_name 指定为其中一个：{choices}")
+        if not runs and tm.get_team_label() == want:
+            return "", want
+    return ToolResult(False, error=f'团队「{want}」不存在，请用 team_manage(action="list") 查看现存团队')
+
 
 def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     """调用者退出团队（数据层直接改；无 leader 判定）
@@ -701,7 +690,8 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     was_leader = False
     if window_id:
         try:
-            was_leader = tm.get_leader_window_id() == window_id
+            my_rid = tm.get_member_run_id(window_id)
+            was_leader = tm.get_leader_window_id(run_id=my_rid) == window_id
         except Exception:
             pass
 
@@ -758,7 +748,7 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     lines = ["已退出团队。"]
     if was_leader:
         try:
-            new_leader = str(tm.get_leader_window_id() or "")
+            new_leader = str(tm.get_leader_window_id(run_id=my_rid) or "")
             if new_leader:
                 lines.append(f"leader 已自动移交：{tm.get_member_agent_name(new_leader) or '?'}@{new_leader}")
             else:
@@ -849,12 +839,10 @@ def _team_add_member(
     # 目标团队解析：缺省=本团队（成员专属）；写 team_name=指定团队（非成员可拉）
     target_team = str(team_name or "").strip()
     if target_team:
-        run_id, team_label = _resolve_target_run(tm, target_team)
-        if not team_label:
-            return ToolResult(
-                False,
-                error=f'团队「{target_team}」不存在：用 team_manage(action="list") 查看现存团队，或确认团队名拼写',
-            )
+        target = _resolve_target_run(tm, target_team)
+        if isinstance(target, ToolResult):
+            return target
+        run_id, team_label = target
     else:
         if not window_id:
             return ToolResult(False, error="非团队成员调用 add 必须写 team_name（目标团队名）；不写则仅团队成员可向本团队拉人")
@@ -867,7 +855,7 @@ def _team_add_member(
         run_id = ""
         team_label = ""
         try:
-            run_id = tm.get_member_run_id(window_id) or tm.get_team_run_id()
+            run_id = tm.get_member_run_id(window_id)
             team_label = (tm.get_team_label_by_run(run_id) if run_id else "") or tm.get_team_label()
         except Exception:
             pass
@@ -953,35 +941,22 @@ def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolR
 
     target_team = str(team_name or "").strip()
     if target_team:
-        # 限定目标团队：按 label 定位 run，只移除该 run 内的同名成员窗口
-        run_id, team_label = _resolve_target_run(tm, target_team)
-        if not team_label:
-            return ToolResult(
-                False,
-                error=f'团队「{target_team}」不存在：用 team_manage(action="list") 查看现存团队',
-            )
-        members = tm.get_members(run_id=run_id)
-        targets = [m.get("window_id", "") for m in members if m.get("agent_name") == agent_name]
-        targets = [t for t in targets if t]
-        if not targets:
-            return ToolResult(False, error=f'团队「{team_label}」中未找到名为「{agent_name}」的成员')
-        if window_id and window_id in targets:
-            return ToolResult(False, error="不能移除自己；如需退出请用 team_manage(action=leave)")
-        removed: list = []
-        for wid in targets:
-            removed.extend(mg.remove_member(window_id=wid))
+        target = _resolve_target_run(tm, target_team)
+        if isinstance(target, ToolResult):
+            return target
+        run_id, _ = target
     else:
-        if not window_id:
-            return ToolResult(False, error="非团队成员调用 remove 必须写 team_name（目标团队名）；不写则仅团队成员可移除本团队成员")
-        # 防呆：不能移除自己（退出用 team_manage(action=leave)）
-        try:
-            if tm.get_member_agent_name(window_id) == agent_name:
-                return ToolResult(False, error="不能移除自己；如需退出请用 team_manage(action=leave)")
-            if not tm.is_team_member(window_id):
-                return ToolResult(False, error="调用者不在团队成员表中：非成员移除成员必须写 team_name（目标团队名）；成员缺省操作本团队")
-        except Exception:
-            pass
-        removed = mg.remove_member(agent_name=agent_name)
+        if not window_id or not tm.is_team_member(window_id):
+            return ToolResult(False, error="非团队成员调用 remove 必须写 team_name（目标团队名）")
+        run_id = tm.get_member_run_id(window_id)
+    members = tm.get_members(run_id=run_id)
+    targets = [m["window_id"] for m in members if m.get("agent_name") == agent_name]
+    if window_id in targets:
+        return ToolResult(False, error="不能移除自己；如需退出请用 team_manage(action=leave)")
+    previous_leader = tm.get_leader_window_id(run_id=run_id)
+    removed = []
+    for wid in targets:
+        removed.extend(mg.remove_member(window_id=wid, run_id=run_id))
     if not removed:
         return ToolResult(False, error=f"未找到名为「{agent_name}」的团队成员")
 
@@ -1002,14 +977,10 @@ def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolR
         lines.append("⚠ 被移除窗口的 UI 未同步（实时通道未就绪），左侧团队框可能残留。")
     elif removed:
         lines.append("被移除窗口的标签页已自动关闭。")
-    try:
-        new_leader = str(tm.get_leader_window_id() or "")
-        # 顶层 leader_window_id 无 run 维度，多团队并存时可能指向别队 leader；
-        # team_name 分支（跨团队管理）跳过该提示，避免误导。
-        if not target_team and new_leader and new_leader != window_id:
+    if previous_leader in targets:
+        new_leader = tm.get_leader_window_id(run_id=run_id)
+        if new_leader:
             lines.append(f"leader 已自动接任: {tm.get_member_agent_name(new_leader) or '?'}@{new_leader}")
-    except Exception:
-        pass
     return ToolResult(True, content="\n".join(lines))
 
 
@@ -1055,7 +1026,7 @@ _TEAM_MANAGE_SCHEMA = {
                     "enum": ["list", "create", "add", "remove", "leave"],
                     "description": "操作类型",
                 },
-                "team_name": {"type": "string", "description": "create/leave 必填；增删默认本团队，非成员须指定"},
+                "team_name": {"type": "string", "description": "create 指定团队名；增删默认本团队，重名时用 run:完整运行ID"},
                 "team_role": {"type": "string", "description": "创建必填，职责与目标"},
                 "members": {
                     "type": "array",

@@ -163,7 +163,9 @@ _STYLE = r"""
 .cpw-change-side { min-width:0; padding:7px; border-radius:7px; background:color-mix(in srgb,var(--panel) 70%,transparent); }
 .cpw-change-side.before { border-left:2px solid #e35b68; }
 .cpw-change-side.after { border-left:2px solid #55bd88; }
-.cpw-change-side.empty { display:grid; place-items:center; color:var(--text-muted); font-size:.82em; text-align:center; }
+.cpw-retained { margin-top:8px; border-top:1px solid var(--border); }
+.cpw-retained ol { margin:0 0 8px; padding-left:22px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.cpw-retained li + li { margin-top:5px; }
 .cpw-change-side-title { margin-bottom:5px; color:var(--text-secondary); font-size:.86em; font-weight:600; }
 .cpw-change-side pre { max-height:150px; margin:0; overflow:auto; color:var(--text); font: .9em/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
 .cpw-no-change { margin-top:8px; padding:9px; border:1px dashed var(--border); border-radius:8px; color:var(--text-secondary); font-size:.88em; }
@@ -211,18 +213,26 @@ new ResizeObserver(reportHeight).observe(root);
 function deltaText(value){
   return value===0?'±0':(value>0?'+':'')+n(value);
 }
-function changeSide(item,which){
-  const before=which==='before';
-  if(!item) return '<div class="cpw-change-side empty">'+(before?'处理前无此消息':'处理后无此消息')+'</div>';
+function changeSide(item,which,title){
   const visible=text=>esc(text).replace(/\x1b/g,'␛').replace(/\t/g,'⇥').replace(/ +(?=\n)/g,s=>'·'.repeat(s.length));
   const diff=item.text?visible(item.text).replace(/ +$/g,s=>item.suffix?s:'·'.repeat(s.length)):(item.length?'∅':'（空消息）');
   return '<div class="cpw-change-side '+which+'"><div class="cpw-change-side-title">'+
-    (before?'处理前':'处理后')+' · '+n(item.tokens)+' tokens · '+n(item.length)+' 字符</div>'+
+    title+' · '+n(item.tokens)+' tokens · '+n(item.length)+' 字符</div>'+
     '<pre>'+visible(item.prefix)+'<mark>'+diff+'</mark>'+visible(item.suffix)+'</pre></div>';
 }
 function changeHtml(c){
   const item=c.after||c.before;
   const tag={modified:'修改',removed:'移除',added:'新增'}[c.status];
+  const summary=item.kind==='summary';
+  let body;
+  if(c.before&&c.after){
+    body='<div class="cpw-change-pair">'+changeSide(c.before,'before','处理前')+
+      changeSide(c.after,'after','处理后')+'</div>';
+  }else if(c.after){
+    body=changeSide(item,'after',summary?'由之前的对话生成，供模型参考':'处理时补入的内容');
+  }else{
+    body=changeSide(item,'before','原文 · 处理后不再单列');
+  }
   const links=(c.steps||[]).map(id=>{
     const index=state.preview.metrics.findIndex(m=>m.id===id);
     const label=state.preview.metrics[index].label;
@@ -231,8 +241,8 @@ function changeHtml(c){
   return '<article class="cpw-change"><div class="cpw-change-head">'+
     '<span class="cpw-change-tag '+esc(c.status)+'">'+tag+'</span>'+
     '<span class="cpw-change-label">'+esc(item.label)+'</span>'+links+'</div>'+
-    '<div class="cpw-change-pair">'+changeSide(c.before,'before')+changeSide(c.after,'after')+'</div>'+
-    '<button class="cpw-expand" aria-expanded="false">展开对照 ▾</button></article>';
+    body+
+    '<button class="cpw-expand" aria-expanded="false">展开内容 ▾</button></article>';
 }
 function renderComparison(preview,active){
   if(preview.failed) return '<section class="cpw-card" role="alert">样例试跑失败 · '+esc(preview.summary)+'</section>';
@@ -240,6 +250,9 @@ function renderComparison(preview,active){
   const step=active[index];
   const metric=preview.metrics.find(m=>m.id===selectedTier);
   const counts=preview.change_counts;
+  const users=preview.retained_users||[];
+  const retained=users.length?'<details class="cpw-retained"><summary>原样保留了 '+users.length+
+    ' 条用户消息 · 查看原文</summary><ol>'+users.map(text=>'<li>'+esc(text)+'</li>').join('')+'</ol></details>':'';
   const changes=preview.selected_changes;
   const before=preview.selected_before_tokens, after=preview.selected_after_tokens;
   const delta=after-before;
@@ -260,7 +273,7 @@ function renderComparison(preview,active){
     '<span class="cpw-delta-badge '+(delta<0?'good':delta>0?'warm':'')+'">'+deltaText(delta)+
     (before&&delta?' · '+(100*delta/before).toFixed(1)+'%':'')+'</span></div>'+
     (note?'<div class="cpw-note">'+esc(note)+'</div>':'')+
-    '<div class="cpw-effect-summary">'+summary+'</div>'+
+    '<div class="cpw-effect-summary">'+summary+'</div>'+retained+
     (changes.length?'<div class="cpw-changes">'+changes.map(changeHtml).join('')+'</div>'+
       '<div class="cpw-note">高亮显示变化范围。… 表示省略，␛ 表示转义符，· 表示行尾空格，∅ 表示空片段。</div>':
       '<div class="cpw-no-change">'+empty+'</div>')+'</section>';
@@ -422,7 +435,7 @@ function bind(){
     button.addEventListener('click',()=>{
       const expanded=card.classList.toggle('expanded');
       button.setAttribute('aria-expanded',String(expanded));
-      button.textContent=expanded?'收起对照 ▴':'展开对照 ▾';
+      button.textContent=expanded?'收起内容 ▴':'展开内容 ▾';
       reportHeight();
     });
   });
@@ -1106,7 +1119,8 @@ class ContextPipelinePage(SettingsWebPage):
             previous = current
         if not self.selected_tier:
             before, after = initial, previous
-        selected_changes, change_counts = _message_changes(before, after)
+        retained_users: list[str] = []
+        selected_changes, change_counts = _message_changes(before, after, retained_users=retained_users)
         if not self.selected_tier:
             for change in selected_changes:
                 identity = (change["after"] or change["before"])["identity"]
@@ -1120,6 +1134,7 @@ class ContextPipelinePage(SettingsWebPage):
             "selected_after_tokens": _total(after),
             "selected_changes": selected_changes,
             "change_counts": change_counts,
+            "retained_users": retained_users,
             "failed": False,
             "preview_notice": " ".join(
                 f"{m['label']} · {m['note']}" for m in metrics if m["failed"] or m["preview_skipped"]
@@ -1342,7 +1357,12 @@ def _message_cards(system: str, messages: list[dict[str, Any]]) -> list[dict[str
     for index, message in enumerate(messages):
         role = str(message.get("role") or "assistant")
         calls = message.get("tool_calls") or []
-        if role == "system":
+        # 压缩插件借用 user 角色承载历史摘录，不能把它与用户原文配对。
+        if message.get("_compaction_summary"):
+            kind, label = "summary", "历史摘要（自动生成）"
+        elif message.get("_hook_event"):
+            kind, label = "hook", "钩子通知"
+        elif role == "system":
             kind, label = "system", "系统消息"
         elif role == "user":
             kind, label = "user", "用户消息"
@@ -1369,7 +1389,9 @@ def _message_cards(system: str, messages: list[dict[str, Any]]) -> list[dict[str
                 call_labels.append(f"{name}({arguments})")
             text = "\n".join(part for part in (text, *call_labels) if part)
         identity = f"message:{message['id']}" if message.get("id") else ""
-        if role == "tool" and message.get("tool_call_id"):
+        if kind == "summary":
+            identity = identity or "compaction_summary"
+        elif role == "tool" and message.get("tool_call_id"):
             identity = f"tool:{message['tool_call_id']}"
         elif calls:
             call_ids = [str(call.get("id")) for call in calls if call.get("id")]
@@ -1400,6 +1422,7 @@ def _excerpt(item, start, end):
         "tokens": item["tokens"],
         "label": item["label"],
         "identity": item.get("identity", ""),
+        "kind": item["kind"],
         "length": len(text),
         "prefix": ("…" if start > 70 else "") + text[max(0, start - 70) : start],
         "text": changed,
@@ -1407,7 +1430,9 @@ def _excerpt(item, start, end):
     }
 
 
-def _message_changes(before: list[dict[str, Any]], after: list[dict[str, Any]]):
+def _message_changes(
+    before: list[dict[str, Any]], after: list[dict[str, Any]], *, retained_users: list[str] | None = None
+):
     """按消息序列对齐前后内容，把变化整理成可读的消息级记录。"""
 
     def key(item: dict[str, Any]) -> str:
@@ -1447,6 +1472,8 @@ def _message_changes(before: list[dict[str, Any]], after: list[dict[str, Any]]):
             for left, right in zip(left_items, right_items, strict=True):
                 if all(left[k] == right[k] for k in ("label", "tokens", "text")):
                     counts["unchanged"] += 1
+                    if retained_users is not None and left["kind"] == "user":
+                        retained_users.append(left["text"])
                 else:
                     append_change("modified", left, right)
         elif tag == "delete":

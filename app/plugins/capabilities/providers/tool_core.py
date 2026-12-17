@@ -497,6 +497,12 @@ def register(registry) -> None:
                 "leader_agent": str(leader_agent or ""),
                 "keep_current_active": bool(keep_current_active),
             }
+            if leader_agent and keep_current_active and backend is not None:
+                # 在投递动作前锁定发起会话，防止后台开窗时用户已切换会话。
+                session = getattr(backend, "get_current_session", lambda: None)()
+                sid = getattr(session, "session_id", None)
+                if isinstance(sid, str) and sid:
+                    payload["origin_session"] = sid
             # 实时路径优先：主窗口注册了 team_spawn 实时处理器时，窗口在本轮
             # 对话进行中就开始创建（用户要求创建即生效，不等流结束）。
             from app.core.conversation.action_queue import submit_immediate
@@ -571,7 +577,12 @@ def register(registry) -> None:
                     bt.set_team_context(target, agent_name)
                 except Exception as e:  # noqa: BLE001
                     return {"ok": False, "error": f"set_team_context 失败: {e}"}
-            return {"ok": True, "window_id": target}
+            session = getattr(backend, "get_current_session", lambda: None)()
+            sid = getattr(session, "session_id", None)
+            context = {"ok": True, "window_id": target}
+            if isinstance(sid, str) and sid:
+                context["session_id"] = sid
+            return context
 
         def clear_caller_context():
             """清空调用窗口团队上下文（leave 语义，对齐 backend 清空行为）。"""

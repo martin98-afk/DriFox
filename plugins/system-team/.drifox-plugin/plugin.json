@@ -17,7 +17,8 @@
   "type": "system",
   "api_version": 2,
   "components": {
-    "tools": true
+    "tools": true,
+    "ui": true
   },
   "capabilities": [
     "agent.read",

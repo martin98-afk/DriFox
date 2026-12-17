@@ -142,3 +142,36 @@ def test_last_member_leave_clears_team(team_env):
     assert r.success
     assert tm.get_leader_window_id() == ""
     assert tm.get_members() == []
+
+
+def test_duplicate_team_names_require_run_and_local_remove_stays_scoped(team_env):
+    tt, tm = team_env["tt"], team_env["tm"]
+    tm.join_team("other", "build", run_id="other-run", team_label="g")
+    external = {"team_window_id": "outside"}
+    for action in ("add", "remove"):
+        result = tt._team_manage_impl(external, action=action, agent_name="build", team_name="g")
+        assert not result.success and "run:other-run" in result.error
+    assert tm.is_team_member("other") and tm.is_team_member("win_91")
+    result = tt._team_manage_impl({"team_window_id": "win_90"}, action="remove", agent_name="build")
+    assert result.success and tm.is_team_member("other") and not tm.is_team_member("win_91")
+    result = tt._team_manage_impl(external, action="remove", agent_name="build", team_name="run:other-run")
+    assert result.success and not tm.is_team_member("other")
+
+
+def test_leader_succession_never_crosses_runs(team_env):
+    tm = team_env["tm"]
+    tm.join_team("second", "leader", run_id="b")
+    tm.join_team("worker", "build", run_id="b")
+    tm.set_leader_window_id("second")
+    tm.leave_team("win_90")
+    assert tm.get_leader_window_id(run_id=team_env["run_id"]) == "win_91"
+    assert tm.get_leader_window_id(run_id="b") == "second"
+    tm.leave_team("second")
+    assert tm.get_leader_window_id(run_id="b") == "worker"
+    tm.link_origin("b", "source", "研发")
+    mail = tm.send_task("outside", "user", "build@worker", "接任后派单", to_run_id="b", origin_session="source")
+    tm.mark_mail_done(mail, "worker", "已处理")
+    assert tm.origin_runs("source")["b"]["reply"] == "已处理"
+    tm.leave_team("worker")
+    assert not tm.get_leader_window_id(run_id="b")
+    assert tm.get_leader_window_id(run_id=team_env["run_id"]) == "win_91"

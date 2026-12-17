@@ -65,7 +65,9 @@ class TeamBoard(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 12)
         layout.setSpacing(10)
-        heading = QHBoxLayout()
+        heading = self.heading = QHBoxLayout()
+        self.return_button = None
+        self._return_action = None
         self.team = QLabel((context or {}).get("team_label") or "团队任务板")
         self.team.setObjectName("teamName")
         self.team.setTextFormat(Qt.TextFormat.PlainText)
@@ -327,7 +329,7 @@ class TeamBoard(QWidget):
         self._apply_metrics()
         font = f"font-family: '{global_font_family()}';"
         self.setStyleSheet(
-            f"QWidget#teamBoard {{ {font} }}"
+            f"QWidget#teamBoard {{ {font} background: {Colors.CONTENT_BG}; }}"
             f"QLabel#teamName {{ {font_size_css(21)} {font} font-weight: 650; color: {c.ink}; }}"
             f"QLabel#summary, QLabel#empty {{ {font_size_css(12)} {font} color: {c.muted}; }}"
             f"QPushButton {{ {font_size_css(12)} {font} border: none; border-radius: 8px;"
@@ -370,6 +372,20 @@ class TeamBoard(QWidget):
             widget.update()
         self.update()
 
+    def set_return_action(self, action):
+        self._return_action = action
+        if action and self.return_button is None:
+            self.return_button = QPushButton("‹ 发起会话", self)
+            self.return_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.return_button.clicked.connect(self._return_to_source)
+            self.heading.insertWidget(0, self.return_button)
+        if self.return_button is not None:
+            self.return_button.setVisible(bool(action))
+
+    def _return_to_source(self):
+        if self._return_action:
+            self._return_action()
+
     def showEvent(self, a0):
         super().showEvent(a0)
         self._poll()
@@ -393,6 +409,8 @@ class TeamBoard(QWidget):
                 future, self._future = self._future, None
                 tasks, timeline = future.result()
                 if tasks["run_id"] != self._run_id:
+                    self._timer.stop()
+                    self.summary.setText("团队已切换，请从当前团队重新打开看板")
                     return
                 if tasks["label"] and tasks["label"] != self._run_id:
                     self.team.setText(tasks["label"])
@@ -489,7 +507,11 @@ class TeamBoard(QWidget):
                 clock_text(t["updated_at"]),
             )
             for col, value in enumerate(values):
-                self.table.setItem(row, col, QTableWidgetItem(value))
+                item = self.table.item(row, col)
+                if item is None:
+                    self.table.setItem(row, col, QTableWidgetItem(value))
+                elif item.text() != value:
+                    item.setText(value)
         self.table.blockSignals(False)
         self.empty_labels[0].setText(
             "暂无团队任务，成员可通过 team_task 创建" if not self._state else "当前状态下没有团队任务"

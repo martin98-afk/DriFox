@@ -2,7 +2,7 @@
 """T2 回归用例：批量解散最后窗口后的活跃集语义 + TeamManager 状态一致性
 
 覆盖（devil-advocate D1 建议 U2/U3）：
-1. `_on_team_close_requested` 批量解散：最后窗口解散后 `_instances` 无存活窗口
+1. `_on_team_close_requested` 批量解散：最后窗口解散后 窗口注册表无存活窗口
    → 循环后统一同步不执行（不会把空集同步给 TeamManager，避免误删成员邮箱）
 2. `set_active_window_ids` 空集合保护：空集不覆盖已知活跃集、不触发清理
 3. `_cleanup_stale_members` 空集保护：活跃窗口信息未知时跳过清理（不误删）
@@ -193,12 +193,12 @@ def _make_tab_manager_window(tm, windows, tab_panel):
 
 
 def test_disband_last_window_skips_sync_when_no_survivor(team_manager, monkeypatch):
-    """批量解散最后窗口：_instances 无存活窗口 → 循环后统一同步不执行。
+    """批量解散最后窗口：窗口注册表无存活窗口 → 循环后统一同步不执行。
 
     关键断言：解散后 TeamManager._active_window_ids 保持解散前的已知活跃集
     （不被空集覆盖），成员已清空，邮箱目录已清理。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from app.core.infra import window_registry
 
     # 构造 2 个同团队窗口（team run-1），并加入 TeamManager
     win_a = _FakeWindow(team_manager, "win_01", team_name="team-A", run_id="run-1")
@@ -206,8 +206,8 @@ def test_disband_last_window_skips_sync_when_no_survivor(team_manager, monkeypat
     _join_members(team_manager, ["win_01", "win_02"])
     _sync_active(team_manager, {"win_01", "win_02"})
 
-    # 模拟 main_widget.OpenAIChatToolWindow._instances 为空（最后窗口已全部关闭）
-    monkeypatch.setattr(OpenAIChatToolWindow, "_instances", [])
+    # 模拟窗口注册表为空（最后窗口已全部关闭）
+    monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [])
 
     tab_panel = _FakeTabPanel()
     windows = [win_a, win_b]
@@ -225,7 +225,7 @@ def test_disband_last_window_skips_sync_when_no_survivor(team_manager, monkeypat
     # 4) _windows 已清空（mock 不 pop，但解散循环按预收集索引遍历完毕）
     assert win_a._leave_called and win_b._leave_called
 
-    # 5) 活跃集不被空集覆盖：_instances 为空 → 循环不执行 → 不同步空集
+    # 5) 活跃集不被空集覆盖：窗口注册表为空 → 循环不执行 → 不同步空集
     #    （解散后不残留错误活跃集：TeamManager 侧 members 已被 leave_team 清空）
     members = team_manager.get_members()
     assert members == [], f"解散后成员应清空: {members}"
@@ -238,10 +238,10 @@ def test_disband_last_window_skips_sync_when_no_survivor(team_manager, monkeypat
 def test_disband_last_window_with_survivor_syncs_active(team_manager, monkeypatch):
     """批量解散 A 团队后仍有 B 团队存活窗口 → 统一同步执行，活跃集只含存活窗口。
 
-    验证 `_instances` 有存活窗口时，循环后的统一同步仍执行（走存活窗口的
+    验证窗口注册表有存活窗口时，循环后的统一同步仍执行（走存活窗口的
     _sync_active_windows_to_team_manager），TeamManager 活跃集更新为存活集合。
     """
-    from app.main_widget import OpenAIChatToolWindow
+    from app.core.infra import window_registry
 
     # A 团队 2 窗口 + B 团队 1 存活窗口
     win_a1 = _FakeWindow(team_manager, "win_01", team_name="team-A", run_id="run-A")
@@ -250,7 +250,7 @@ def test_disband_last_window_with_survivor_syncs_active(team_manager, monkeypatc
     _join_members(team_manager, ["win_01", "win_02", "win_03"])
     _sync_active(team_manager, {"win_01", "win_02", "win_03"})
 
-    # 模拟 _instances：A 已销毁、B 存活（带同步方法）
+    # 模拟窗口注册表：A 已销毁、B 存活（带同步方法）
     sync_log = {}
 
     class _LiveWin(_FakeWindow):
@@ -261,7 +261,7 @@ def test_disband_last_window_with_survivor_syncs_active(team_manager, monkeypatc
     # win_a1/a2 关闭后 _is_destroyed=True
     win_a1._is_destroyed = True
     win_a2._is_destroyed = True
-    monkeypatch.setattr(OpenAIChatToolWindow, "_instances", [win_a1, win_a2, live_b])
+    monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [live_b])
 
     tab_panel = _FakeTabPanel()
     windows = [win_a1, win_a2]

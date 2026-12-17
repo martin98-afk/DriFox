@@ -1,5 +1,7 @@
 """完整主窗口内验证团队寻址、独立状态和输入托盘。"""
 
+from pathlib import Path
+
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
@@ -10,7 +12,26 @@ from app.widgets.team_member_tray import TeamMemberTray, _MemberMenu
 pytestmark = pytest.mark.ui
 
 
-def test_switch_same_role_and_remove_active_member(ui_app, qtbot, monkeypatch):
+@pytest.fixture
+def drawer_plugins(ui_app, qtbot):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    registry = UIPluginRegistry.get_instance()
+    plugins = Path(__file__).resolve().parents[2] / "plugins"
+    qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=25000)
+    added = []
+    for name in ("system-team", "team-board"):
+        if name not in registry.list_loaded_plugins():
+            assert registry.load_plugin(name, plugins / name)
+            added.append(name)
+    ui_app["tm"]._update_shared_launcher()
+    yield registry
+    for name in reversed(added):
+        registry.unload_plugin(name)
+    ui_app["tm"]._update_shared_launcher()
+
+
+def test_switch_same_role_and_remove_active_member(ui_app, qtbot, monkeypatch, drawer_plugins):
     tm = ui_app["tm"]
     origin = ui_app["chat_window"]
     panel = tm._tab_panel
@@ -31,10 +52,10 @@ def test_switch_same_role_and_remove_active_member(ui_app, qtbot, monkeypatch):
         first, leader, second, other = add("build"), add("leader"), add("build"), add("leader", "team-b")
         qtbot.waitUntil(lambda: all(not w._initialization_in_progress for w in created), timeout=30000)
         panel.set_active_index(tm._windows.index(origin))
-        assert tm._team_tray.isHidden()
+        assert origin._composer_tray._members is None
         panel._activate_team("team-a")
+        qtbot.waitUntil(lambda: tm._team_tray is not None and tm._team_tray.strip.isVisible(), timeout=15000)
         tray = tm._team_tray
-        qtbot.waitUntil(lambda: tray.isVisible() and tray.strip.isVisible())
         assert len(tm.findChildren(TeamMemberTray)) == 1
         assert tray.members[0].role == "leader" and len(tray.members) == 3
         assert tray.members[1].name != tray.members[2].name
@@ -155,3 +176,115 @@ def test_first_use_completion_and_model_panels(ui_app, qtbot, monkeypatch, tmp_p
         assert content is not None and content is w._share_card_content
     finally:
         tm.remove_window(w)
+
+
+def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, tmp_path, monkeypatch):
+    from app.core.team.team_manager import TeamManager
+    from PyQt5 import sip
+
+    host, source = ui_app["tm"], ui_app["chat_window"]
+    sid = source.session_manager.get_current_session().session_id
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    manager = TeamManager()
+    monkeypatch.setattr(TeamManager, "_instance", manager)
+    windows = []
+    try:
+        for rid in ("first", "second"):
+            manager.link_origin(rid, sid, "同名团队")
+            w = source._create_fresh_window(team_agent="leader", team_name="同名团队", team_run_id=rid)
+            windows.append(w)
+            manager.join_team(w._window_id, "leader", run_id=rid, team_label="同名团队")
+        qtbot.waitUntil(lambda: all(not w._initialization_in_progress for w in windows), timeout=25000)
+        host._tab_panel.set_active_index(host._windows.index(source))
+        tray = host._team_tray
+        tray.toggle.click()
+        qtbot.waitUntil(tray.strip.isVisible)
+        assert tray.list.count() == 2
+        tray.list.setCurrentRow(1)
+        assert tray.selected_run() == "second"
+        windows[1]._set_ai_state("question")
+        assert tray.selected_run() == "second"
+        assert tray.list.currentRow() == 0
+        windows[1]._set_ai_state("idle")
+        windows[0]._set_ai_state("question")
+        assert tray.selected_run() == "second"
+        assert tray.list.currentRow() == 1
+        qtbot.waitUntil(lambda: tray.list.visualItemRect(tray.list.currentItem()).contains(tray.actions.geometry()))
+        assert not tray.controller.dispatch(sid, "second", windows[0]._window_id, "不能串队")
+        assert not tray.controller.dispatch("stale", "second", windows[1]._window_id, "不能串会话")
+        assert "我的团队 2" in tray.toggle.text()
+        tray.board.click()
+        assert host.get_current_window() is windows[1]
+        board = host._content_area.currentWidget()
+        assert board._run_id == "second"
+        qtbot.waitUntil(board.return_button.isVisible)
+        board.return_button.click()
+        assert host.get_current_window() is source
+        assert not board._timer.isActive()
+        tray.enter.click()
+        assert host.get_current_window() is windows[1]
+        assert host._content_area.currentWidget() is windows[1]
+        host._team_tray.back.click()
+        assert host.get_current_window() is source
+        assert tray.selected_run() == "second"
+        drawer_plugins.unload_plugin("system-team")
+        qtbot.waitUntil(lambda: sip.isdeleted(tray))
+        assert source._composer_tray._members is None
+        assert drawer_plugins.load_plugin(
+            "system-team", Path(__file__).resolve().parents[2] / "plugins" / "system-team"
+        )
+        qtbot.waitUntil(lambda: host._team_tray is not None)
+        assert host._team_tray.list.count() == 2
+        drawer_plugins.unload_plugin("team-board")
+        host._update_shared_launcher()
+        assert host._team_tray.board.isHidden()
+        assert host._team_tray.send.isEnabled()
+        qtbot.waitUntil(lambda: sip.isdeleted(board))
+        assert drawer_plugins.load_plugin("team-board", Path(__file__).resolve().parents[2] / "plugins" / "team-board")
+        host._update_shared_launcher()
+        tray = host._team_tray
+        tray.list.setCurrentRow(1)
+        tray.board.click()
+        board = host._content_area.currentWidget()
+        assert board._run_id == "second"
+        board.return_button.click()
+        host.remove_window(windows[1])
+        qtbot.waitUntil(lambda: sip.isdeleted(board))
+    finally:
+        host._tab_panel.set_active_index(host._windows.index(source))
+        for w in reversed(windows):
+            if w in host._windows:
+                host.remove_window(w)
+
+
+def test_new_task_leaves_other_team_session_untouched(ui_app, qtbot, drawer_plugins, tmp_path, monkeypatch):
+    from app.core.team.team_manager import TeamManager
+
+    host, source = ui_app["tm"], ui_app["chat_window"]
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    manager = TeamManager()
+    monkeypatch.setattr(TeamManager, "_instance", manager)
+    windows = []
+    try:
+        for run in ("run-a", "run-b", "run-a"):
+            w = source._create_fresh_window(
+                team_agent="leader" if len(windows) < 2 else "build", team_name="同名团队", team_run_id=run
+            )
+            windows.append(w)
+            manager.join_team(w._window_id, w._team_agent_name, run_id=run, team_label="同名团队")
+        qtbot.waitUntil(lambda: all(not w._initialization_in_progress for w in windows), timeout=25000)
+        other = windows[1]
+        before = other.session_manager.get_current_session()
+        other.input_area.setPlainText("保留 B 团队的草稿")
+        host._on_team_new_task_requested("run-a")
+        host._on_team_new_task_requested("run-a")
+        qtbot.waitUntil(lambda: windows[0]._team_run_id != "run-a", timeout=5000)
+        assert windows[2]._team_run_id == windows[0]._team_run_id
+        assert other._team_run_id == "run-b"
+        assert other.session_manager.get_current_session() is before
+        assert other.input_area.toPlainText() == "保留 B 团队的草稿"
+    finally:
+        host._tab_panel.set_active_index(host._windows.index(source))
+        for w in reversed(windows):
+            if w in host._windows:
+                host.remove_window(w)

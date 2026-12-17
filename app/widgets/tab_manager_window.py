@@ -1320,7 +1320,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._splitter_corners: Optional[SplitterCornerController] = None
 
         # 只在首次进入团队时创建抽屉。成员状态由信号驱动，无周期轮询。
-        self._team_tray = None
+        self._team_tray = self._active_drawer = None
+        self._drawer_controllers = {}
 
         # ── 侧边栏内 left 卡片区（嵌入 sidebarSplitter）──
         # 卡片打开前的 TabPanel frame 宽（卡片关闭时恢复）与「卡片占位期间」标记
@@ -3664,6 +3665,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.newTempTabRequested.connect(lambda: self._on_new_tab_requested(temp_scope=True))
         self._tab_panel.sidebarToggled.connect(self._on_sidebar_toggled)
         self._tab_panel.teamMembersChanged.connect(self._sync_team_tray)
+        from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, UIEventBus
+
+        UIEventBus.get_instance().subscribe(EV_COMPOSER_ENTRIES_CHANGED, self._drawer_entries_changed)
         self._tab_panel.teamCloseRequested.connect(self._on_team_close_requested)
         self._tab_panel.teamAddMemberRequested.connect(self._on_team_add_member_requested)
         self._tab_panel.teamNewTaskRequested.connect(self._on_team_new_task_requested)
@@ -5046,6 +5050,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             pages.forget_team_view(window_id)
         if window_id == self._current_window_id():
             self._sync_plugin_titlebar_tabs()
+        self._sync_team_tray()
 
     def _on_active_tab_changed(self, index: int) -> None:
         """切换对话标签页 → 同步覆盖层卡片显隐 + 重建标题栏 full 卡片 tab"""
@@ -5600,7 +5605,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     self._tab_panel.update_tab_question(cur_idx, False)
                 # 思考和输出共享同一侧栏状态环，但成员抽屉需区分两个阶段。
                 if getattr(_win, "_team_agent_name", "") and self._team_tray is not None:
-                    if self._resolve_tab_team_id(_win) == self._team_tray.team_id:
+                    if self._active_drawer is not None and self._active_drawer.tracks(_win):
                         self._sync_team_tray()
 
             window._tab_ai_state_slot = _on_ai_state_changed
@@ -5726,41 +5731,53 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             previous.unmount_members(tray)
             tray.setParent(self)
 
+    def _drawer_entries_changed(self, _payload):
+        if not _sip.isdeleted(self) and hasattr(self, "_tab_panel"):
+            self._sync_team_tray()
+
     def _sync_team_tray(self):
+        """共享抽屉由注册的控制器按优先级提供，跨会话移动同一套控件。"""
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
         panel = self._tab_panel
         if panel._batch_adding() or getattr(panel, "_batch_remove_depth", 0):
             return
         current = self.get_current_window()
-        team_id = self._resolve_tab_team_id(current)
         surface = getattr(current, "_composer_tray", None)
-        set_recipient = getattr(getattr(current, "input_area", None), "set_team_recipient", None)
-        if not team_id or surface is None:
+        entries = UIPluginRegistry.get_instance().get_region_entries("drawer:composer")
+        for key, (factory, controller) in list(self._drawer_controllers.items()):
+            if not any(e.entry_id == key and e.payload is factory for e in entries):
+                if controller is self._active_drawer:
+                    self._detach_team_tray()
+                    self._team_tray = self._active_drawer = None
+                controller.dispose()
+                del self._drawer_controllers[key]
+        tray = owner = None
+        if surface is not None:
+            for entry in entries:
+                try:
+                    if entry.entry_id not in self._drawer_controllers:
+                        self._drawer_controllers[entry.entry_id] = (entry.payload, entry.payload(self))
+                    controller = self._drawer_controllers[entry.entry_id][1]
+                    tray = controller.resolve(current)
+                    if tray is not None:
+                        owner = controller
+                        break
+                except Exception as exc:
+                    logger.warning(f"抽屉 {entry.entry_id} 加载失败: {exc}")
+        if self._team_tray is not tray or (tray is not None and tray.parentWidget() is not surface):
             self._detach_team_tray()
-            if self._team_tray is not None and not panel._team_groups:
-                self._team_tray.deleteLater()
-                self._team_tray = None
-            if set_recipient:
-                set_recipient("")
-            return
-
-        from app.widgets.team_member_tray import TeamMemberTray, team_members
-
-        windows = [w for w in self._windows if self._resolve_tab_team_id(w) == team_id]
-        members = team_members(windows)
-        if self._team_tray is None or _sip.isdeleted(self._team_tray):
-            self._team_tray = TeamMemberTray(self)
-            self._team_tray.selected.connect(self._select_team_member)
-            self._team_tray.menuRequested.connect(self._show_team_member_menu)
-            self._team_tray.toggleRequested.connect(self._toggle_team_drawer)
-        tray = self._team_tray
-        if tray.parentWidget() is not surface:
-            self._detach_team_tray()
-        name = next(m.name for m in members if m.window_id == current._window_id)
-        if set_recipient:
-            set_recipient(name)
-        tray.bind(team_id, members, current._window_id, panel.team_collapsed(team_id))
-        if tray.parentWidget() is not surface:
+        self._team_tray, self._active_drawer = tray, owner
+        for _, controller in self._drawer_controllers.values():
+            if controller is not owner:
+                controller.release()
+        if tray is not None and tray.parentWidget() is not surface:
             surface.mount_members(tray)
+        set_recipient = getattr(getattr(current, "input_area", None), "set_team_recipient", None)
+        if set_recipient:
+            set_recipient(getattr(tray, "recipient", ""))
+        if pages := getattr(self, "_workspace_page_host", None):
+            pages.sync_return_action()
 
     def _toggle_team_drawer(self, team_id: str):
         tray = self._team_tray
@@ -5974,7 +5991,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _win_id = getattr(window, "_window_id", None)
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
-            pages.forget_team_view(_win_id)
+            pages.release_team_window(_win_id)
         # 清理按 window_id 索引的 replace 映射（其他窗口保留），防随开关窗累积
         if _win_id is not None:
             try:
@@ -6959,6 +6976,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 工作区页面刷新（Phase G）：注册集变化后重建 sidebar 入口 + 销毁被卸载页面
         if hasattr(self, "_workspace_page_host"):
             self._workspace_page_host.refresh_pages()
+        self._sync_team_tray()
         self._sync_plugin_titlebar_tabs()
 
     def _sync_replace_tab_titles(self) -> None:
