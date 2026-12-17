@@ -30,11 +30,22 @@ function _followGroupTail(panel) {
     panel.scrollTop = bottom;
     panel._followWriteTop = panel.scrollTop;
 }
+function _groupHasInternalScroll(panel) {
+    // 全链卡片由 Qt 外层列表滚动，CSS 会把流式分组改为自然高度并隐藏
+    // 自身滚动条。此时 Servo 的 scrollHeight 可能比 clientHeight 晚一拍，
+    // 按旧高度写 scrollTop 会把组内内容整体推上去，折叠框下方留下空白。
+    return !!panel && !document.documentElement.classList.contains('dfx-full-card');
+}
 // 观察内容的自然高度。外层限高后，继续追加工具或异步展开结果仍能收到通知。
 var _groupResize = new ResizeObserver(function(entries) {
     entries.forEach(function(entry) {
         var panel = entry.target.parentNode;
-        if (!panel || !panel.hasAttribute('data-live') || !panel.clientHeight || !panel._followTail) return;
+        if (
+            !_groupHasInternalScroll(panel) ||
+            !panel.hasAttribute('data-live') ||
+            !panel.clientHeight ||
+            !panel._followTail
+        ) return;
         _followGroupTail(panel);
     });
 });
@@ -46,7 +57,7 @@ function _createGroupPanel() {
     panel.appendChild(items);
     panel._followTail = true;
     panel.onscroll = function() {
-        if (!panel.hasAttribute('data-live') || !panel.clientHeight) return;
+        if (!_groupHasInternalScroll(panel) || !panel.hasAttribute('data-live') || !panel.clientHeight) return;
         var ownWrite = panel._followWriteTop === panel.scrollTop;
         panel._followWriteTop = null;
         if (ownWrite) return;
@@ -182,7 +193,10 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
                 b.setAttribute('aria-expanded', String(opened));
                 var panel = b._panel;
                 _setGroupVisibility(panel, !opened, true);
-                if (opened && panel.hasAttribute('data-live') && panel._followTail && panel.clientHeight) {
+                if (
+                    opened && _groupHasInternalScroll(panel) && panel.hasAttribute('data-live') &&
+                    panel._followTail && panel.clientHeight
+                ) {
                     _followGroupTail(panel);
                 }
             };
@@ -263,7 +277,7 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
     });
     // 搬移或重排后，把仍在跟随的可见分组置底。
     root.querySelectorAll('.dfx-group-body[data-live]').forEach(function(panel) {
-        if (panel._followTail && panel.clientHeight) _followGroupTail(panel);
+        if (_groupHasInternalScroll(panel) && panel._followTail && panel.clientHeight) _followGroupTail(panel);
     });
     // 完成态的插件分组会在这里直接隐藏过程块，不一定经过折叠动画。
     // 普通 ResizeObserver 可能先读到 Servo 缓存的旧 scrollHeight，因而在

@@ -5231,6 +5231,15 @@ class CodeWebViewer(ServoView):
                     body.style.overflow = expand ? '' : 'hidden';
                     cancelFold(body);
                     const to = body.getBoundingClientRect().height;
+                    // 流式期间外层 Qt 卡片也在跟随网页高度增长。逐帧播放工具
+                    // body 的开合动画会把中间高度交给 Qt，下一帧新内容又会改写
+                    // 这个高度，导致页面内容跑到视口上方，卡片底部留下空白。
+                    // 直接提交终态，再等两帧布局稳定后统一上报，避免两套布局
+                    // 同时追踪动画中间值。非流式卡片继续使用原有过渡。
+                    if (window._streamingActive === true || document.body.classList.contains('streaming-dock')) {{
+                        reportGroupHeightAfterLayout();
+                        return;
+                    }}
                     // 收起过程仍需可见，完成后交还折叠态的透明度。
                     body.style.opacity = '1';
                     startFold(body, from, to, expand, function() {{

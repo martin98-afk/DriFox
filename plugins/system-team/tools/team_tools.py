@@ -227,6 +227,10 @@ def _team_list_members(tool_ctx) -> ToolResult:
             suffix = " ← 你"
         summary = tm.get_member_task_summary(m["window_id"])
         status_label = _STATUS_LABELS.get(summary["status"], "🟢 空闲")
+        running_count = int(summary.get("running_count", 0) or 0)
+        queued_count = int(summary.get("queued_count", 0) or 0)
+        if running_count or queued_count:
+            status_label += f"（运行 {running_count}，排队 {queued_count}）"
         if summary["subject"]:
             status_label += f" 「{summary['subject'][:40]}」"
         # 🛡️ M1：行格式「agent_name: agent_name@window_id」便于按角色扫读；
@@ -1158,6 +1162,12 @@ def _compact_task(task: dict, include_history: bool = False, truncate_title: boo
         item["b"] = task["completed_by"]
     if task.get("completed_by_window"):
         item["bw"] = task["completed_by_window"]
+    if task.get("depends_on"):
+        item["d"] = task["depends_on"]
+    if task.get("ready") is not None:
+        item["rdy"] = task["ready"]
+    if task.get("blocked_reason"):
+        item["br"] = task["blocked_reason"]
     if include_history and task.get("assignment_history"):
         history = task["assignment_history"]
         item["h"] = [
@@ -1184,10 +1194,15 @@ def _team_task_impl(
     progress=None,
     limit=None,
     offset=0,
+    since_version=None,
+    depends_on=None,
+    blocked_reason=None,
 ):
     wid = _resolve_window_id(tool_ctx)
     try:
         if action == "list":
+            if since_version is not None and any(value is not None for value in (task_id, status, assignee)):
+                raise ValueError("since_version 不能与 task_id / status / assignee 同时使用")
             page_size = _TASK_LIST_LIMIT if limit is None else limit
             if type(page_size) is not int or not 1 <= page_size <= 100:
                 raise ValueError("limit 必须是 1 到 100 之间的整数")
@@ -1200,15 +1215,41 @@ def _team_task_impl(
                 offset=offset,
                 include_history=task_id is not None,
                 newest_first=True,
+                since_version=since_version,
             )
             items = snapshot["items"] or []
-            data = {
-                "v": snapshot["version"],
-                "n": snapshot["total"],
-                "f": offset,
-                "m": offset + len(items) < snapshot["total"],
-                "x": [_compact_task(task, task_id is not None, truncate_title=task_id is None) for task in items],
-            }
+            if since_version is not None:
+                changes = snapshot["changes"] or []
+                page = changes[offset : offset + page_size]
+                data = {
+                    "v": snapshot["version"],
+                    "f": offset,
+                    "m": offset + len(page) < len(changes),
+                    "r": not snapshot["changes_complete"],
+                    "c": [
+                        {
+                            "v": change["version"],
+                            "i": change["id"],
+                            "d": True,
+                            **({"x": _compact_task(change["task"])} if change.get("task") else {}),
+                        }
+                        if change.get("deleted")
+                        else {
+                            "v": change["version"],
+                            "i": change["id"],
+                            "x": _compact_task(change["task"]),
+                        }
+                        for change in page
+                    ],
+                }
+            else:
+                data = {
+                    "v": snapshot["version"],
+                    "n": snapshot["total"],
+                    "f": offset,
+                    "m": offset + len(items) < snapshot["total"],
+                    "x": [_compact_task(task, task_id is not None, truncate_title=task_id is None) for task in items],
+                }
         elif action == "read_mail":
             data = _get_team_manager().read_team_mail(
                 wid,
@@ -1218,7 +1259,15 @@ def _team_task_impl(
             )
         elif action in ("create", "update", "claim", "delete"):
             data = _get_team_manage().save_team_task(
-                wid, action=action, task_id=task_id, title=title, assignee=assignee, status=status, progress=progress
+                wid,
+                action=action,
+                task_id=task_id,
+                title=title,
+                assignee=assignee,
+                status=status,
+                progress=progress,
+                depends_on=depends_on,
+                blocked_reason=blocked_reason,
             )
         else:
             raise ValueError("action 应为 list / create / update / claim / delete / read_mail")
@@ -1235,8 +1284,9 @@ def register(registry):
             "function": {
                 "name": "team_task",
                 "description": (
-                    "团队任务。list 最新 20 项，可按编号/状态/负责人筛选分页；read_mail 用 task_id 传邮件编号并按页读取。"
-                    "回包 v=版本,n=总数,f=偏移,m=有后页,x=任务；项 i=编号,t=标题,s=状态,p=进度,o=负责人,w=窗口,b/bw=完成人,h=改派记录。"
+                    "团队任务。list 最近 20 项，since_version 读变更；r=true 表示版本过旧需全量刷新。"
+                    "depends_on 设置前置项，未完成时任务不会开工。read_mail 用 task_id 传邮件编号分页读取。"
+                    "回包项 i/t/s/p/o/w/b/bw/d/rdy/br/h。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -1246,7 +1296,7 @@ def register(registry):
                             "type": "string",
                             "enum": ["list", "create", "update", "claim", "delete", "read_mail"],
                         },
-                        "task_id": {"type": "string", "description": "任务编号，如 T-001；read_mail 时为邮件编号"},
+                        "task_id": {"type": "string", "description": "任务编号；read_mail 时为邮件编号"},
                         "title": {"type": "string"},
                         "assignee": {"type": "string", "description": "角色或 角色@窗口ID"},
                         "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
@@ -1255,8 +1305,16 @@ def register(registry):
                             "minimum": 0,
                             "maximum": 100,
                         },
-                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "每页条数"},
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 8000,
+                            "description": "列表 1-100 项；邮件 1-8000 字符",
+                        },
                         "offset": {"type": "integer", "minimum": 0, "description": "跳过条数"},
+                        "since_version": {"type": "integer", "minimum": 0, "description": "list 读取此版本后的变更"},
+                        "depends_on": {"type": "array", "items": {"type": "string"}, "description": "前置任务编号"},
+                        "blocked_reason": {"type": "string", "description": "阻塞原因，最多 500 字"},
                     },
                 },
             },

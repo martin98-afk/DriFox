@@ -182,6 +182,7 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
     tm.complete_construction()
     chat = QWidget()
     chat._window_id = "member"
+    chat._workbench_visible_memory = False
     tm._content_area.addWidget(chat)
     monkeypatch.setattr(tm, "get_current_window", lambda: chat)
     monkeypatch.setattr(tm, "_build_ui_context", lambda: {"window_id": chat._window_id})
@@ -199,6 +200,7 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
     board = tm._content_area.currentWidget()
     other = QWidget()
     other._window_id = "outside"
+    other._workbench_visible_memory = False
     tm._content_area.addWidget(other)
     tm._windows = [chat, other]
     active = [0]
@@ -334,7 +336,9 @@ def test_shared_task_lifecycle_through_tool(tmp_path, monkeypatch):
     for fields in ({"title": "改名"}, {"status": "pending"}, {"assignee": "leader"}, {"progress": 90}):
         assert call("leader", "update", task_id=tid, **fields).error
     assert json.loads(call(owner, "update", task_id=tid, status="completed").content) == {
-        **done, "changed": False, "outcome": "already_completed"
+        **done,
+        "changed": False,
+        "outcome": "already_completed",
     }
     assert json.loads(call("leader", "delete", task_id=tid).content)["deleted"]
     assert json.loads(call(owner, "list").content)["x"] == []
@@ -370,9 +374,7 @@ def test_team_task_list_is_compact_and_paginated(tmp_path, monkeypatch):
     assert second["f"] == 20
 
     detail = json.loads(
-        api._team_task_impl(
-            {"team_window_id": "lead"}, action="list", task_id=history_task["id"]
-        ).content
+        api._team_task_impl({"team_window_id": "lead"}, action="list", task_id=history_task["id"]).content
     )
     assert detail["n"] == 1
     assert detail["x"][0]["t"] == long_title
@@ -380,6 +382,107 @@ def test_team_task_list_is_compact_and_paginated(tmp_path, monkeypatch):
 
     filtered = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", assignee="build").content)
     assert filtered["n"] == 1 and filtered["x"][0]["i"] == history_task["id"]
+
+
+def test_team_task_changes_since_version(tmp_path, monkeypatch):
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    tm.join_team("lead", "lead", run_id="one")
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+
+    initial = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list").content)
+    created = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="create", title="Delta").content)
+    updated = api._team_task_impl({"team_window_id": "lead"}, action="update", task_id=created["id"], progress=25)
+    assert not updated.error
+    changes = json.loads(
+        api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=initial["v"], limit=1).content
+    )
+    assert changes["v"] == 2 and not changes["r"] and changes["m"]
+    assert [change["v"] for change in changes["c"]] == [1]
+    page_two = json.loads(
+        api._team_task_impl(
+            {"team_window_id": "lead"}, action="list", since_version=initial["v"], limit=1, offset=1
+        ).content
+    )
+    assert page_two["f"] == 1 and not page_two["m"]
+    assert [change["v"] for change in page_two["c"]] == [2]
+    assert all(change["x"]["i"] == created["id"] for change in changes["c"] + page_two["c"])
+
+    assert not api._team_task_impl({"team_window_id": "lead"}, action="delete", task_id=created["id"]).error
+    deleted = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=2).content)
+    assert deleted["c"] == [{"v": 3, "i": created["id"], "d": True}]
+
+
+def test_team_task_changes_require_refresh_after_history_rollover(tmp_path, monkeypatch):
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    tm.join_team("lead", "lead", run_id="one")
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+
+    task = tm.save_team_task("lead", title="长期跟踪项")
+    for index in range(257):
+        progress = index % 99 + 1
+        result = api._team_task_impl({"team_window_id": "lead"}, action="update", task_id=task["id"], progress=progress)
+        assert not result.error
+
+    refresh = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=0).content)
+    assert refresh["r"] is True
+    assert refresh["v"] == 258
+    still_old = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=1).content)
+    assert still_old["r"] is True
+    caught_up = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=2).content)
+    assert caught_up["r"] is False
+    assert caught_up["c"][0]["v"] == 3
+
+
+def test_task_dependencies_delay_start_and_release_assignment(tmp_path, monkeypatch):
+    api = import_module("plugins.system-team.tools.team_tools")
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    tm = TeamManager()
+    tm.join_team("lead", "lead", run_id="one")
+    tm.join_team("build", "build", run_id="one")
+    monkeypatch.setattr(api, "_get_team_manager", lambda: tm)
+    monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
+
+    first = tm.save_team_task("lead", title="接口协议")
+    followup = api._team_task_impl(
+        {"team_window_id": "lead"},
+        action="create",
+        title="实现接口",
+        assignee="build",
+        depends_on=[first["id"]],
+    )
+    task = json.loads(followup.content)
+    assert task["waiting_for"] == [first["id"]]
+    assert not tm.get_pending_tasks("build")
+    assert api._team_task_impl({"team_window_id": "build"}, action="claim", task_id=task["id"]).error
+    assert api._team_task_impl(
+        {"team_window_id": "lead"}, action="update", task_id=task["id"], status="in_progress"
+    ).error
+
+    listed = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", task_id=task["id"]).content)
+    assert listed["x"][0]["rdy"] is False and listed["x"][0]["d"] == [first["id"]]
+    cycle = api._team_task_impl(
+        {"team_window_id": "lead"}, action="update", task_id=first["id"], depends_on=[task["id"]]
+    )
+    assert "循环" in cycle.error
+    assert api._team_task_impl({"team_window_id": "lead"}, action="delete", task_id=first["id"]).error
+
+    done = api._team_task_impl({"team_window_id": "lead"}, action="update", task_id=first["id"], status="completed")
+    assert not done.error
+    (mail,) = tm.get_pending_tasks("build")
+    assert mail["team_task_id"] == task["id"]
+    listed = json.loads(api._team_task_impl({"team_window_id": "lead"}, action="list", task_id=task["id"]).content)
+    assert listed["x"][0]["rdy"] is True
+    unlocked = json.loads(
+        api._team_task_impl({"team_window_id": "lead"}, action="list", since_version=listed["v"] - 1).content
+    )
+    ready_change = next(change for change in unlocked["c"] if change["i"] == task["id"])
+    assert ready_change["x"]["rdy"] is True
 
 
 def test_team_mail_read_returns_scoped_pages(tmp_path, monkeypatch):
@@ -406,9 +509,7 @@ def test_team_mail_read_returns_scoped_pages(tmp_path, monkeypatch):
     )
 
     first = json.loads(
-        api._team_task_impl(
-            {"team_window_id": "worker"}, action="read_mail", task_id=mail_id, limit=4000
-        ).content
+        api._team_task_impl({"team_window_id": "worker"}, action="read_mail", task_id=mail_id, limit=4000).content
     )
     assert first["text"] == body[:4000] and first["next"] == 4000
     last = json.loads(
@@ -422,9 +523,7 @@ def test_team_mail_read_returns_scoped_pages(tmp_path, monkeypatch):
     )
     assert last["text"] == body[4000:] and last["next"] is None
     assert api._team_task_impl({"team_window_id": "other"}, action="read_mail", task_id=mail_id).error
-    assert api._team_task_impl(
-        {"team_window_id": "worker"}, action="read_mail", task_id="../mail_long_body"
-    ).error
+    assert api._team_task_impl({"team_window_id": "worker"}, action="read_mail", task_id="../mail_long_body").error
 
 
 def test_assignment_mail_recovers_and_stale_assignments_stop(tmp_path, monkeypatch):
@@ -458,7 +557,7 @@ def test_assignment_mail_recovers_and_stale_assignments_stop(tmp_path, monkeypat
     tm.mark_mail_pending(mail["id"], "build")
     tm.save_team_task("lead", task_id=tid, assignee="review")
     tm.save_team_task("lead", task_id=tid, assignee="review", progress=60)
-    released, = tm.get_pending_tasks("build")
+    (released,) = tm.get_pending_tasks("build")
     assert released["release_event"] and "review@review" in released["body"]
     (mail,) = tm.get_pending_tasks("review")
     assert mail["team_task_id"] == tid and len(tm.get_mailbox_mails("review")) == 1
@@ -480,6 +579,7 @@ def test_legacy_completed_task_is_locked(tmp_path, monkeypatch):
         tm.save_team_task("build", task_id=old["id"], status="pending")
     tm.save_team_task("build", action="delete", task_id=old["id"])
     assert tm.save_team_task("build", title="下一项")["id"] == "T-008"
+
 
 def test_reassignment_ledger_and_duplicate_completion(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
