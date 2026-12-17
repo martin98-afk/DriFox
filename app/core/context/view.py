@@ -93,6 +93,8 @@ class ContextView:
     artifact_root: Path | None = field(default=None, kw_only=True)
     # 仅设置页试跑记录输出。各层只读输入，保留已替换的列表即可。
     step_outputs: dict[str, list[dict[str, Any]]] | None = field(default=None, kw_only=True, repr=False)
+    # 实时用量只重放已经生效的摘要，设置页试跑仍可预测下一次压缩。
+    replay_only: bool = field(default=False, kw_only=True)
     history_pending: bool = field(default=False, kw_only=True)
     history_before_compaction: list[dict[str, Any]] | None = field(default=None, kw_only=True, repr=False)
     summary_request: SummaryRequest | None = None

@@ -11,7 +11,7 @@ from loguru import logger
 from app.core.context.budget import ContextBudgetError, resolve_context_budget
 from app.core.context.pipeline import ContextPipeline
 from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
-from app.plugins.contracts.context_policy import SummaryRequest, prefix_digest
+from app.plugins.contracts.context_policy import SummaryRequest, checkpoint_matches, prefix_digest
 
 
 def request_history(messages: list[dict]) -> list[dict]:
@@ -63,6 +63,19 @@ class RequestContext:
         self._tools_tokens = 0
         self.provider_limit = 0
 
+    def measured_checkpoint(self, messages: list[dict]) -> dict:
+        """把本次真实输入计量绑定到已压缩请求。只保存原文指纹，不复制对话。"""
+        if not self.cache.get("active") or not self.prompt_tokens or not 0 < self.message_count <= len(messages):
+            return self.cache
+        usage = {
+            "model": self._model,
+            "tools_tokens": self._tools_tokens,
+            "cutoff_index": self.message_count,
+            "prefix_digest": prefix_digest(messages, self.message_count),
+            "tokens": self.prompt_tokens,
+        }
+        return {**self.cache, "prompt_usage": usage}
+
     def project(
         self,
         messages: list[dict],
@@ -77,6 +90,17 @@ class RequestContext:
         model = str(config.get("模型名称") or config.get("model") or "gpt-4")
         tools_tokens = count_tools_tokens(tools, model) if tools else 0
         reported = None
+        # 新 worker 的第一次请求也沿用服务端计量。系统提示、历史、模型或工具预算变化时重新估算。
+        if not self.message_count and (usage := self.cache.get("prompt_usage")):
+            if (
+                usage.get("model") == model
+                and usage.get("tools_tokens") == tools_tokens
+                and checkpoint_matches(messages, usage)
+            ):
+                self.message_count = usage["cutoff_index"]
+                self.prompt_tokens = usage["tokens"]
+                self._model = model
+                self._tools_tokens = tools_tokens
         if (
             self.prompt_tokens > 0
             and 0 < self.message_count <= len(messages)
@@ -135,14 +159,20 @@ class RequestContext:
             checkpoint = view.compaction_cache
             source = checkpoint if checkpoint.get("prefix_digest") else checkpoint.get("clips", {})
             cutoff = source.get("cutoff_index", 0)
-            if (
-                0 < cutoff <= len(history)
-                and len(view.history_before_compaction) == len(history)
-                and view.history_before_compaction[:cutoff] != history[:cutoff]
-            ):
-                view.compaction_cache = {**checkpoint, "session_digest": prefix_digest(history, cutoff)}
+            # 前置步骤可能补齐或删除工具结果，投影索引不能直接套回原文。
+            # 无一一对应关系时校验本次完整原文，允许后续追加，编辑仍会失效。
+            resized = len(view.history_before_compaction) != len(history)
+            if resized:
+                cutoff = len(history)
+            if 0 < cutoff <= len(history) and (resized or view.history_before_compaction[:cutoff] != history[:cutoff]):
+                view.compaction_cache = {
+                    **checkpoint,
+                    "session_cutoff": cutoff,
+                    "session_digest": prefix_digest(history, cutoff),
+                }
         if view.compaction_cache != self.cache:
-            self.cache = view.compaction_cache
+            # 裁剪范围改变后上次计量对应的是旧投影。
+            self.cache = {k: v for k, v in view.compaction_cache.items() if k != "prompt_usage"}
             if on_checkpoint is not None:
                 on_checkpoint(self.cache)
         self.estimated_tokens = view.used_tokens + overhead

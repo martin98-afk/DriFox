@@ -292,6 +292,11 @@ class CodexCompactTier:
         valid = compatible and checkpoint_matches(raw, old)
         replay = _replay_clips(raw, old) if compatible else raw
         active = _replacement(replay, old) if valid else replay
+        if view.replay_only:
+            # 圆环展示当前已经使用的摘要和工具限额，不能在回复刚结束时提前切到下轮摘录。
+            if valid or (replay is not raw and not old.get("prefix_digest")):
+                return TierOutcome(active, checkpoint=old)
+            return TierOutcome(list(raw), checkpoint={}) if old.get("active") else TierOutcome.skip()
         used = count_messages_tokens(active) if active is not raw else view.used_tokens
         target = view.target_tokens
         reserve = min(90, max(0, config.get_int("codex_compact_reserve_percent", 25)))
@@ -344,6 +349,9 @@ class CodexCompactTier:
     def _compact(view, raw, policy, valid, active, used, target, keep, config) -> TierOutcome:
         old = view.compaction_cache
         measured = view.reported_tokens if view.reported_tokens is not None else used
+        if old.get("prefix_digest") and not valid:
+            # 旧策略或已失效的摘要不能为重新展开的原文提供用量。
+            measured = used
         if measured < target and used < view.budget:
             if valid:
                 return TierOutcome(active, note="复用上次摘要", checkpoint=old)
