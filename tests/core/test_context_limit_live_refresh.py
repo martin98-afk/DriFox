@@ -261,3 +261,42 @@ def test_overrides_callback_skips_destroyed_window():
     inst._on_model_overrides_changed({})
 
     assert calls == [], "已销毁窗口不应刷新"
+
+
+@pytest.mark.parametrize("change", ["usage", "checkpoint", "history", "session", "force"])
+def test_ring_rejects_obsolete_snapshot(change, monkeypatch):
+    from app.core.conversation.chat_session import ChatSession
+    from app.main_widget import OpenAIChatToolWindow, QTimer
+
+    window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    window._is_destroyed = window._is_streaming = False
+    window._worker_actually_busy = lambda: False
+    window._current_assistant_card = None
+    window.context_usage_ring = MagicMock()
+    window.session_manager = MagicMock()
+    session = ChatSession()
+    window.session_manager.get_current_session.return_value = session
+    window._get_current_model_config = lambda: {"模型名称": "m"}
+    window.backend = window._gen_thread_pool = MagicMock()
+    window._ctx_usage_inflight = window._ctx_usage_pending = False
+    window._ctx_usage_gen = window._last_context_refresh_time = 0
+    pending = []
+    monkeypatch.setattr(QTimer, "singleShot", lambda _, callback: pending.append(callback))
+    window._refresh_context_usage_indicator()
+    if change == "usage":
+        session.last_api_prompt_tokens = 500
+    elif change == "checkpoint":
+        session.install_context_checkpoint({"active": True})
+    elif change == "history":
+        session.add_user_message("more")
+    elif change == "session":
+        window.session_manager.get_current_session.return_value = ChatSession()
+    else:
+        window._refresh_context_usage_indicator(force=True)
+    window._on_ctx_usage_ready(1, session.session_id, {"used_tokens": 9000}, "")
+    window.context_usage_ring.set_usage.assert_not_called()
+    assert len(pending) == 1
+    pending.pop()()
+    current = window.session_manager.get_current_session()
+    window._on_ctx_usage_ready(window._ctx_usage_gen, current.session_id, {"used_tokens": 500}, "")
+    assert window.context_usage_ring.set_usage.call_args.args[1] == 500

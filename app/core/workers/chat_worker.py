@@ -2842,6 +2842,9 @@ class OpenAIChatWorker(QThread):
                     from_api = True
                     if request_context := self.__dict__.get("_request_context"):
                         request_context.prompt_tokens = ctx_count
+                        # 工具循环内由 RequestContext 自身续算，收尾才为下一轮保存计量边界。
+                        if not tool_calls_found and request_context.cache.get("active"):
+                            self.context_checkpoint.emit(request_context.measured_checkpoint(current_messages))
                 elif request_context := self.__dict__.get("_request_context"):
                     ctx_count = request_context.estimated_tokens
                 else:

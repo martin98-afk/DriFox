@@ -29,6 +29,7 @@ from app.core.engines.base import BaseEngine
 from app.core.conversation.message_content import content_to_text
 from app.core.infra.token_estimator import (
     blend_calibration,
+    count_messages_tokens,
     count_tools_tokens,
     per_message_tokens,
     resolve_calibration,
@@ -784,15 +785,9 @@ class UIEngine(BaseEngine):
             except Exception as exc:
                 logger.debug(f"[UIEngine] 上下文预算解析失败，使用内置预算: {type(exc).__name__}")
 
-        reported_tokens = None
-        if project_request and api_prompt_tokens > 0 and from_api is not False:
-            # API 用量含系统提示和工具 schema。ContextPipeline 会在 resolver 预算中
-            # 扣除这两项后再用历史消息用量判断压缩线。
-            reported_tokens = api_prompt_tokens
-            if 0 < api_message_count <= len(session.messages):
-                reported_tokens += sum(
-                    per_message_tokens(message, model) for message in session.messages[api_message_count:]
-                )
+        if api_message_count > len(session.messages):
+            # 撤回或分支已越过上次请求的计量边界。
+            api_prompt_tokens = 0
         tools_key = self._tools_snapshot_key(str(getattr(session, "session_id", "") or ""))
 
         # [PERF] 快照级缓存：键含消息版本/模型/权威值/系统提示/预算，命中即返回拷贝。
@@ -861,9 +856,16 @@ class UIEngine(BaseEngine):
 
         checkpoint = getattr(session, "compaction_cache", {}) or {}
         history = session.messages
+        reported_tokens = None
         if project_request:
             from app.core.context.request import request_history
 
+            if api_prompt_tokens > 0 and from_api is not False:
+                # 复用请求侧的增量算法，避免本地校准系数让圆环和自动压缩判断各用一个值。
+                reported_tokens = api_prompt_tokens
+                if api_message_count > 0:
+                    delta_messages = request_history(history[api_message_count:])
+                    reported_tokens += count_messages_tokens(delta_messages, model=model)
             history = request_history(history)
         _ui_view = ContextPipeline().project_for_ui(
             history,
@@ -872,6 +874,7 @@ class UIEngine(BaseEngine):
             cache=checkpoint if project_request else None,
             tools_tokens=tools_tokens,
             reported_tokens=reported_tokens,
+            replay_only=project_request,
         )
         _projected = _ui_view.messages
         pruned_tokens = sum(s.saved_tokens for s in _ui_view.stats if not s.skipped)
@@ -951,12 +954,12 @@ class UIEngine(BaseEngine):
         if api_prompt_tokens > 0 and from_api is not False:
             current_msg_count = len(session.messages)
             if api_message_count > 0 and current_msg_count > api_message_count:
-                # 上次 API 调用后新增了消息：API 精确值 + 新增消息估算
-                # 性能优化（O-01）：per_message_tokens 累加，避免临时列表+缓存 MISS
-                # 新增部分同样按校准因子缩放，与总量口径一致。
-                new_msgs = session.messages[api_message_count:]
-                delta = sum(per_message_tokens(m, model, ratio) for m in new_msgs)
-                used_tokens = api_prompt_tokens + int(delta * calibration)
+                if reported_tokens is not None:
+                    used_tokens = reported_tokens
+                else:
+                    new_msgs = session.messages[api_message_count:]
+                    delta = sum(per_message_tokens(m, model, ratio) for m in new_msgs)
+                    used_tokens = api_prompt_tokens + int(delta * calibration)
             else:
                 used_tokens = api_prompt_tokens
                 # 同覆盖校准：消息数与上次 API 调用**完全一致**时，本地估算与 API

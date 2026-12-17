@@ -8160,6 +8160,18 @@ class OpenAIChatToolWindow(ToolWindow):
         model_overrides[override_key] = existing
         self.cfg.set(self.cfg.llm_model_overrides, model_overrides, save=True)
 
+    @staticmethod
+    def _context_usage_revision(session):
+        """只有同一份消息、检查点和 API 计量的后台结果才能落到圆环。"""
+        return (
+            id(session),
+            getattr(session, "_messages_version", 0),
+            id(getattr(session, "compaction_cache", None)),
+            getattr(session, "last_api_prompt_tokens", 0),
+            getattr(session, "last_api_message_count", 0),
+            getattr(session, "last_api_prompt_from_usage", None),
+        )
+
     def _refresh_context_usage_indicator(self, force: bool = False):
         """刷新上下文使用环。
 
@@ -8174,25 +8186,30 @@ class OpenAIChatToolWindow(ToolWindow):
         """
         import time
 
-        now = time.monotonic()
-        last = getattr(self, "_last_context_refresh_time", 0.0)
-        # 流式/工具迭代期消息持续增长 → engine 快照缓存恒失效，每次全量重算，
-        # 放宽到 2s 只降频率不降精度（落定后 _is_streaming/worker 复位即回 0.5s）。
-        streaming_busy = bool(getattr(self, "_is_streaming", False)) or self._worker_actually_busy()
-        if not force and now - last < (2.0 if streaming_busy else 0.5):
+        ring = getattr(self, "context_usage_ring", None)
+        if not ring or self.session_manager is None:
             return
-
-        if not getattr(self, "context_usage_ring", None):
-            return
-
         session = self.session_manager.get_current_session()
         if session is None:
             return
+        session_id = session.session_id
+        previous = self.__dict__.get("_ctx_usage_session_id")
+        self._ctx_usage_session_id = session_id
+        if previous is not None and previous != session_id:
+            ring.set_usage(0, 0, 0)
+            force = True
+
+        now = time.monotonic()
+        last = getattr(self, "_last_context_refresh_time", 0.0)
+        streaming_busy = bool(getattr(self, "_is_streaming", False)) or self._worker_actually_busy()
+        if not force and now - last < (2.0 if streaming_busy else 0.5):
+            return
         self._last_context_refresh_time = now
 
-        # 单飞：in-flight 只记 pending，防计算耗时 > 节流间隔时任务堆积
         if getattr(self, "_ctx_usage_inflight", False):
             self._ctx_usage_pending = True
+            if force:
+                self._ctx_usage_gen += 1
             return
 
         backend = self.backend
@@ -8201,7 +8218,7 @@ class OpenAIChatToolWindow(ToolWindow):
         api_message_count = int(getattr(session, "last_api_message_count", 0) or 0)
         # 三态：None = 未知（老会话无该标记）→ 引擎按"来自 API"处理，避免丢弃权威值
         from_api = getattr(session, "last_api_prompt_from_usage", None)
-        session_id = session.session_id
+        self._ctx_usage_revision = self._context_usage_revision(session)
 
         self._ctx_usage_gen = getattr(self, "_ctx_usage_gen", 0) + 1
         gen = self._ctx_usage_gen
@@ -8235,21 +8252,17 @@ class OpenAIChatToolWindow(ToolWindow):
         if getattr(self, "_is_destroyed", False):
             return
         self._ctx_usage_inflight = False
-        if error or not isinstance(snapshot, dict):
+        session = self.session_manager.get_current_session() if self.session_manager is not None else None
+        if session is not None and (
+            session.session_id != session_id or self._ctx_usage_revision != self._context_usage_revision(session)
+        ):
+            self._ctx_usage_pending = True
+        elif error or not isinstance(snapshot, dict):
             if error:
                 logger.debug(f"[CtxRing] 快照后台计算失败: {error}")
-        elif (
-            gen == getattr(self, "_ctx_usage_gen", 0)
-            and self.session_manager.get_current_session() is not None
-            and session_id == self.session_manager.get_current_session().session_id
-        ):
+        elif gen == getattr(self, "_ctx_usage_gen", 0) and session is not None:
             ring = getattr(self, "context_usage_ring", None)
-            session = self.session_manager.get_current_session()
-            if ring and session is not None:
-                # 防闪：流式期间 session.messages 可能尚未包含本轮新增消息（陈旧），快照
-                # used_tokens 会远小于 worker 实时 token_count，导致圆环/卡片闪现异常小的数值。
-                # 以 worker 实时值（last_api_prompt_tokens）作为权威总量下限，避免闪现。
-                api_prompt_tokens = int(getattr(session, "last_api_prompt_tokens", 0) or 0)
+            if ring:
                 ring.set_usage(
                     snapshot.get("percent", 0),
                     snapshot.get("used_tokens", 0),
@@ -8265,13 +8278,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 # （如 send 失败回滚 / 会话切换），C++ 对象已失效时访问 set_meta_info 会抛
                 # RuntimeError: wrapped C/C++ object ... has been deleted。
                 used_for_display = snapshot.get("used_tokens", 0)
-                if api_prompt_tokens and used_for_display < api_prompt_tokens:
-                    used_for_display = api_prompt_tokens
                 card = getattr(self, "_current_assistant_card", None)
                 if card and not _is_sip_deleted(card) and used_for_display > 0:
                     card.set_meta_info(token_usage={"total": used_for_display})
-        # pending 补一轮：in-flight 期间又有刷新请求（gen 会自增使本轮结果过期），
-        # 重置节流时间戳后立即补算最新值
+        # 合并等待中的刷新，立即补算最新值。
         if getattr(self, "_ctx_usage_pending", False):
             self._ctx_usage_pending = False
             self._last_context_refresh_time = 0.0
@@ -24434,10 +24444,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 哨兵+user_count 已在上方完成过期消息拦截，正常流到此处的
         # messages 为合法的新 worker 消息，直接更新 session。
         self._history_preview_messages = None
-        # 注意：preserve_compaction=False
-        # worker 送回来的 current_session_messages 是原始未压缩消息，
-        # 保留旧的压缩缓存会导致 state 不一致（缓存说"已压缩"但消息已膨胀）。
-        # 清空缓存让下一次 ContextBudgetAllocator 从原始消息正确重新压缩。
+        # 回传的是完整原文，set_messages 会校验并保留仍适用的压缩检查点。
 
         # ⚠️ 写入 elapsed 和 config_id 必须在 set_messages 之前：set_messages 内部 consolidate
         # 会创建新 dict，之后修改参数 messages 不会反映到 session.messages
@@ -24463,59 +24470,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 🛡️ Worker 回传了完整消息列表，标记会话脏以确保后续持久化。
         self._session_dirty = True
 
-        # 注：卡片底部 token 显示不再从这里驱动——统一由上下文圆环的快照
-        # （_refresh_context_usage_indicator）驱动，保证两者数字完全一致。
-        # 这里仍保留 msg["token_usage"] 落库，供历史卡片复现使用。
-
-        # 刷新上下文指示器
-        # 工具迭代（最后消息为 tool role）走本地估算以反映含 tool result 的累计上下文；
-        # 最终响应（最后消息为 assistant role）优先使用 API 返回的精确 prompt_tokens，
-        # 避免对话结束时本地估算与 API 结果不一致。
+        # 用更新后的会话补齐回复增量。不要重画窗口上一次收到的输入用量。
         is_tool_iter = bool(messages and messages[-1].get("role") == "tool")
-        if not is_tool_iter:
-            last_tc = getattr(self, "_last_ctx_token_count", 0)
-            last_lim = getattr(self, "_last_ctx_limit", 0)
-            if last_tc > 0 and last_lim > 0:
-                ring = getattr(self, "context_usage_ring", None)
-                if ring:
-                    percent = min(100, int((last_tc / last_lim) * 100))
-                    # 获取压缩状态，避免缓存路径丢失压缩信息
-                    session = self.session_manager.get_current_session()
-                    compaction_state = dict(getattr(session, "compaction_state", {}) or {})
-                    normal_tokens = last_tc
-                    compacted_tokens = 0
-                    if compaction_state.get("active"):
-                        compaction_cache = dict(getattr(session, "compaction_cache", {}) or {})
-                        summary_msg = compaction_cache.get("summary_message")
-                        if isinstance(summary_msg, dict):
-                            content = str(summary_msg.get("content", "") or "")
-                            compacted_tokens = max(10, len(content) // 4)
-                            normal_tokens = max(0, last_tc - compacted_tokens)
-                    ring.set_usage(
-                        percent,
-                        last_tc,
-                        last_lim,
-                        compaction_state,
-                        normal_tokens,
-                        compacted_tokens,
-                        breakdown=getattr(ring, "_breakdown", None) or [],
-                        # 透传上一次的 pruned_tokens，避免该补充路径把节省量闪回 0
-                        pruned_tokens=getattr(ring, "_pruned_tokens", 0),
-                    )
-                    # 卡片底部 token 显示与上下文圆环同步（同一 last_tc）
-                    card = getattr(self, "_current_assistant_card", None)
-                    if card and not _is_sip_deleted(card):
-                        card.set_meta_info(token_usage={"total": last_tc})
-                    # 继续调度节流刷新，补全各类型上下文占比条（breakdown）
-                    from PyQt5.QtCore import QTimer
-
-                    QTimer.singleShot(0, self._refresh_context_usage_indicator)
-                    return
-
-        # 工具迭代中或没有 API 数据时：本地估算 + compaction 信息
-        from PyQt5.QtCore import QTimer
-
-        QTimer.singleShot(0, self._refresh_context_usage_indicator)
+        QTimer.singleShot(0, lambda: self._refresh_context_usage_indicator(force=not is_tool_iter))
 
     def _on_engine_error(self, error: str):
         if self._current_assistant_card:
@@ -24589,33 +24546,31 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _on_context_updated(self, token_count: int, limit: int, from_api: bool = False):
         """实时上下文占用更新回调"""
-        self._last_ctx_token_count = token_count
-        self._last_ctx_limit = limit
-        # 记录最近一次 API 返回的 prompt_tokens，供快照作为权威占用值
+        if self.session_manager is None or getattr(self, "_is_destroyed", False):
+            return
         session = self.session_manager.get_current_session()
-        if session is not None:
-            try:
-                session.last_api_prompt_tokens = token_count
-                session.last_api_message_count = len(session.messages)
-                session.last_api_prompt_from_usage = from_api
-            except Exception:
-                pass
+        if session is None:
+            return
+        session.last_api_prompt_tokens = token_count
+        session.last_api_message_count = len(session.messages)
+        session.last_api_prompt_from_usage = from_api
         ring = getattr(self, "context_usage_ring", None)
         if not ring or limit <= 0:
             return
         percent = min(100, int((token_count / limit) * 100))
 
         # 获取压缩状态，以便圆环 tooltip 显示压缩信息
-        compaction_state = dict(getattr(session, "compaction_state", {}) or {}) if session else {}
+        self._ctx_usage_session_id = session.session_id
+        compaction_state = dict(getattr(session, "compaction_state", {}) or {})
         normal_tokens = token_count
         compacted_tokens = 0
         if compaction_state.get("active"):
             compaction_cache = dict(getattr(session, "compaction_cache", {}) or {})
             summary_msg = compaction_cache.get("summary_message")
             if isinstance(summary_msg, dict):
-                # 用字符长度估算摘要 token 数（仅显示用，不需要精确）
-                content = str(summary_msg.get("content", "") or "")
-                compacted_tokens = max(10, len(content) // 4)
+                from app.core.infra.token_estimator import per_message_tokens
+
+                compacted_tokens = min(token_count, per_message_tokens(summary_msg))
                 normal_tokens = max(0, token_count - compacted_tokens)
 
         ring.set_usage(
@@ -24626,6 +24581,7 @@ class OpenAIChatToolWindow(ToolWindow):
             normal_tokens,
             compacted_tokens,
             breakdown=getattr(ring, "_breakdown", None) or [],
+            pruned_tokens=getattr(ring, "_pruned_tokens", 0),
         )
         # 卡片底部 token 显示与上下文圆环同步（同一 token_count）
         card = getattr(self, "_current_assistant_card", None)

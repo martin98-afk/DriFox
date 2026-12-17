@@ -114,11 +114,13 @@ class ContextPipeline:
         cache: Optional[Dict[str, Any]] = None,
         tools_tokens: int = 0,
         reported_tokens: int | None = None,
+        replay_only: bool = False,
     ) -> ContextView:
         """ui stage：UI 用量估算（禁止副作用，只读）。"""
         resolver, chain = self._policy(STAGE_UI)
         view = self._build_view(messages, llm_config, STAGE_UI, system_content, resolver, tools_tokens, reported_tokens)
         view.compaction_cache = cache or {}
+        view.replay_only = replay_only
         return self.run(view, chain)
 
     # ---------- 核心 cascade ----------

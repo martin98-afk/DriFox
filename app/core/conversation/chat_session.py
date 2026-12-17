@@ -240,7 +240,11 @@ class ChatSession:
             from app.plugins.contracts.context_policy import checkpoint_matches
 
             if original := self.compaction_cache.get("session_digest"):
-                checkpoint = {**checkpoint, "prefix_digest": original}
+                checkpoint = {
+                    **checkpoint,
+                    "prefix_digest": original,
+                    "cutoff_index": self.compaction_cache.get("session_cutoff", checkpoint["cutoff_index"]),
+                }
             preserve_compaction = checkpoint_matches(request_history(self.messages), checkpoint)
         if not preserve_compaction:
             self.reset_compaction_cache()
@@ -318,6 +322,10 @@ class ChatSession:
 
     def install_context_checkpoint(self, checkpoint: Dict) -> None:
         """在发起请求的会话上安装检查点，避免切换标签时写入其他会话。"""
+        # 新摘要生效至本轮 API 返回之间，旧输入用量已不适用于当前前缀。
+        if not checkpoint.get("prompt_usage") and checkpoint != self.compaction_cache:
+            self.last_api_prompt_tokens = self.last_api_message_count = 0
+            self.last_api_prompt_from_usage = None
         self.set_compaction_cache(checkpoint)
         self.set_compaction_state(checkpoint.get("state"))
         self._send_prep_cache = None
