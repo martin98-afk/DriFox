@@ -91,10 +91,38 @@ def _contains_long_string(value: Any, string_limit: int) -> bool:
     return False
 
 
+def _has_candidate_long_string(text: str, string_limit: int) -> bool:
+    """快速扫描 JSON 字符串字面量，避免解析只有大量短字符串的大容器。"""
+    in_string = False
+    escaped = False
+    length = 0
+    for char in text:
+        if not in_string:
+            if char == '"':
+                in_string = True
+                length = 0
+            continue
+        if escaped:
+            escaped = False
+            length += 1
+        elif char == "\\":
+            escaped = True
+            length += 1
+        elif char == '"':
+            in_string = False
+        else:
+            length += 1
+        if length > string_limit:
+            return True
+    return False
+
+
 def _load_json(text: str, string_limit: int) -> tuple[Any, bool] | None:
     """解析 JSON，同时返回是否含有超长字符串值。"""
-    # 总文本不超过字符串阈值时，任何内部字符串都不可能越过阈值。
+    # 先扫描字面量，避免解析仅由大量短字符串组成的大容器。
     if len(text) <= string_limit or not _JSON_START_RE.match(text):
+        return None
+    if not _has_candidate_long_string(text, string_limit):
         return None
     try:
         data = json.loads(text.strip())

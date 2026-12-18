@@ -40,6 +40,14 @@ def test_json_shape_only_offloads_long_string_values(tmp_path, monkeypatch):
     assert str(saved_path) in shaped["items"][0]["payload"]
 
 
+def test_large_json_with_short_values_skips_json_decode(monkeypatch):
+    shape = import_module("plugins.system-context.context_tiers.tool_shape")
+    text = json.dumps({f"key{i}": "v" * 200 for i in range(500)})
+    monkeypatch.setattr(shape.json, "loads", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError()))
+
+    assert shape._load_json(text, 8000) is None
+
+
 def test_shape_memo_bypasses_non_default_threshold():
     shape = import_module("plugins.system-context.context_tiers.tool_shape")
     text = json.dumps({"payload": "x" * 6000})
@@ -51,7 +59,7 @@ def test_json_string_threshold_is_strictly_greater_than_8000():
     shape = import_module("plugins.system-context.context_tiers.tool_shape")
     at_limit = shape._load_json(json.dumps({"payload": "x" * 8000}), 8000)
     above_limit = shape._load_json(json.dumps({"payload": "x" * 8001}), 8000)
-    assert at_limit is not None and not at_limit[1]
+    assert at_limit is None
     assert above_limit is not None and above_limit[1]
 
 
