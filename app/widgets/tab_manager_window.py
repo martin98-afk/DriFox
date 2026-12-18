@@ -7473,14 +7473,25 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if w <= 0 or h <= 0:
                 return None
 
-            scale = max(1.0, self.logicalDpiX() / 96.0)
+            # ★ 原生客户区坐标是物理像素，与 Qt 逻辑坐标之比是 DPR。
+            # logicalDpiX() 在 Qt5 开启 AA_EnableHighDpiScaling 后恒为 96，
+            # 用它算 scale 得到 1.0，热区不会按 DPI 放大。
+            scale = max(1.0, self.devicePixelRatioF())
             side = max(3, int(round(self._RESIZE_BORDER * scale)))
             top_band = max(2, int(round(self._TOP_RESIZE_BAND * scale)))
 
             x, y = pt.x, pt.y
             # 标题栏系统按钮所在的一小条顶部区域：明确判为客户区，
             # 既让按钮可点击，也阻止基类按自己的固定 5px 规则再判成边缘。
-            if y < max(side, top_band) and x >= self._system_buttons_left():
+            # _system_buttons_left() 返回 Qt 逻辑像素，x/w 是原生客户区物理
+            # 像素：必须按 DPR 换算后再比，否则高 DPI 下阈值提前到窗口中部，
+            # 顶边右半会被误判成 HTCLIENT 而无法 resize。
+            buttons_left = self._system_buttons_left()
+            if buttons_left >= self.width():
+                buttons_left_px = w
+            else:
+                buttons_left_px = int(round(buttons_left * scale))
+            if y < max(side, top_band) and x >= buttons_left_px:
                 return _HTCLIENT
 
             left = x < side
