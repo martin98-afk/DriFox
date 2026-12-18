@@ -395,8 +395,8 @@
         },
         {
             "name": "system-context",
-            "description": "工具结果入库时先规范化，超长内容落盘并保留可回读的预览。可在上下文流水线加入日志与搜索提取、重复折叠、历史任务整理和发送前敏感信息检查。",
-            "version": "2.4.0",
+            "description": "管理上下文窗口预算、会话历史压缩与工具结果入库处理：规范化、JSON 骨架化（省略内容逐段落盘可回读）和单条工具结果限额。可在上下文流水线加入长结果落盘、日志与搜索提取、重复折叠、历史任务整理和发送前敏感信息检查。",
+            "version": "3.0.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
             "categories": [],
@@ -411,7 +411,7 @@
                 "budget_resolvers": true
             },
             "display_name": {
-                "zh": "上下文瘦身"
+                "zh": "上下文管理"
             },
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
