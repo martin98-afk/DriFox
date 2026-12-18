@@ -24,21 +24,25 @@ refresh_workbench 时调用），页面自行实现可选协议 ``refresh_data()
 
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import (
+    QHBoxLayout,
+    QMenu,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from app.core.infra.project_changed import dispatch_project_changed, is_active_window
-from app.utils.design_tokens import Colors
+from app.utils.design_tokens import Colors, qcolor_from_token
 from loguru import logger
 from app.widgets._workbench_helpers import _EmptyHint
 from app.widgets.custom_title_bar import CustomTabButton, TabIndicatorController
-from app.widgets.flow_layout import FlowLayout
 from app.widgets.slide_tab_animator import SlideTabAnimator
 
 # ── 尺寸常量 ──
@@ -49,6 +53,99 @@ PANEL_WIDTH_MAX = 820  # 拖拽最大宽
 
 # 注：_EmptyHint 已迁移到 app.widgets._workbench_helpers 共享模块，
 # 被本模块与各插件工作台页共用。
+
+
+class _TabScrollArea(QScrollArea):
+    """工作台页签的单行滚动容器。"""
+
+    def wheelEvent(self, event) -> None:
+        bar = self.horizontalScrollBar()
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta and bar.maximum() > 0:
+            bar.setValue(bar.value() - delta)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class _WorkbenchTabMenu(QMenu):
+    """圆角、可滚动的页签菜单，弹出时限制在主窗口客户区内。"""
+
+    def __init__(self, parent: QWidget, bounds_widget: QWidget):
+        super().__init__(parent)
+        self._bounds_widget = bounds_widget
+        self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setObjectName("workbenchMoreTabsScroll")
+        self._scroll.setFrameShape(QScrollArea.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._list = QWidget()
+        self._list.setObjectName("workbenchMoreTabsContent")
+        self._list_layout = QVBoxLayout(self._list)
+        self._list_layout.setContentsMargins(0, 0, 0, 0)
+        self._list_layout.setSpacing(2)
+        self._scroll.setWidget(self._list)
+        action = QWidgetAction(self)
+        action.setDefaultWidget(self._scroll)
+        self.addAction(action)
+
+    def _window_bounds(self) -> QRect:
+        host = self._bounds_widget.window()
+        origin = host.mapToGlobal(QPoint(0, 0))
+        bounds = QRect(origin, host.size())
+        bounds.adjust(8, 8, -8, -8)
+        return bounds
+
+    def set_tabs(self, tabs: list[tuple[str, str]], current_index: int, on_selected: Callable[[int], None]) -> None:
+        """更新页签项，并按主窗口可用高度限制内部滚动区。"""
+        while self._list_layout.count():
+            item = self._list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+        for index, (tab_id, label) in enumerate(tabs):
+            button = QToolButton(self._list)
+            button.setObjectName("workbenchMoreTabsItem")
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            button.setText(f"✓   {label}" if index == current_index else f"     {label}")
+            button.setProperty("selected", index == current_index)
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setFixedHeight(32)
+            button.clicked.connect(lambda _checked=False, idx=index: self._choose(idx, on_selected))
+            self._list_layout.addWidget(button)
+
+        self._list_layout.activate()
+        content_height = self._list_layout.sizeHint().height()
+        bounds = self._window_bounds()
+        menu_width = max(1, min(230, bounds.width() - 20))
+        scroll_height = max(1, min(content_height, bounds.height() - 20))
+        self._scroll.setFixedSize(menu_width, scroll_height)
+        self._list.setMinimumWidth(0)
+        self.setMaximumSize(bounds.size())
+
+    def _choose(self, index: int, on_selected: Callable[[int], None]) -> None:
+        self.hide()
+        on_selected(index)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        bounds = self._window_bounds()
+        if bounds.width() <= 0 or bounds.height() <= 0:
+            return
+        width = min(self.width(), bounds.width())
+        height = min(self.height(), bounds.height())
+        x = min(max(self.x(), bounds.left()), bounds.right() - width + 1)
+        y = min(max(self.y(), bounds.top()), bounds.bottom() - height + 1)
+        self.setGeometry(x, y, width, height)
 
 
 class _PagePlaceholder(QWidget):
@@ -138,22 +235,56 @@ class WorkbenchPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
 
-        # ── 顶部：页签条（右对齐 + 自动换行）──
-        # 旧头部（「工作台」标题 + 刷新/关闭按钮）已按需求移除：
-        # 显隐由标题栏「右侧边栏」开关负责，数据刷新由 refresh_workbench 驱动。
-        tab_bar_host = QWidget(self)
-        tab_bar_host.setObjectName("workbenchTabBarHost")
-        tab_bar_host.setStyleSheet("background: transparent;")
-        # FlowLayout：tab 多时自动折行；AlignRight 整体右对齐（每行独立计算）
-        # 上边距 2：标题栏高度已由宿主单独留空（mac 用 header spacer、其他平台用
-        # 外框上边距），这里再加 8 会叠成双重留白，页签离上方按钮明显过远。
-        self._tab_bar_layout = FlowLayout(
-            tab_bar_host, spacing=2, alignment=Qt.AlignRight, margins=(10, 2, 8, 0)
-        )
-        root.addWidget(tab_bar_host)
-        # 页签滑动指示器：与标题栏顶栏 tab 同款（先于任何按钮创建，天然垫在底层）
+        # ── 顶部：单行页签条 + 更多菜单 ──
+        # 页签数量增加时保持固定高度，避免多行换行把内容区向下推。可见页签
+        # 在滚动容器内横向滚动，完整页签集合同时通过右侧「更多」菜单提供。
+        self._tab_bar_host = QWidget(self)
+        self._tab_bar_host.setObjectName("workbenchTabBarHost")
+        self._tab_bar_host.setStyleSheet("background: transparent;")
+        tab_bar = QHBoxLayout(self._tab_bar_host)
+        tab_bar.setContentsMargins(10, 2, 8, 0)
+        tab_bar.setSpacing(4)
+
+        self._tab_scroll = _TabScrollArea(self._tab_bar_host)
+        self._tab_scroll.setObjectName("workbenchTabScroll")
+        self._tab_scroll.setFrameShape(QScrollArea.NoFrame)
+        self._tab_scroll.setWidgetResizable(False)
+        self._tab_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._tab_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._tab_scroll.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._tab_scroll.setFocusPolicy(Qt.NoFocus)
+        self._tab_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._tab_host = QWidget(self._tab_scroll)
+        self._tab_host.setObjectName("workbenchTabContent")
+        self._tab_host.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._tab_host.setFixedHeight(CustomTabButton.MAC_HEIGHT)
+        self._tab_bar_layout = QHBoxLayout(self._tab_host)
+        self._tab_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._tab_bar_layout.setSpacing(2)
+        self._tab_scroll.setWidget(self._tab_host)
+        self._tab_scroll.setFixedHeight(CustomTabButton.MAC_HEIGHT)
+        self._tab_scroll.horizontalScrollBar().valueChanged.connect(self._schedule_tab_hover_sync)
+        tab_bar.addWidget(self._tab_scroll, 1)
+
+        self._more_tabs_button = QToolButton(self._tab_bar_host)
+        self._more_tabs_button.setObjectName("moreTabsButton")
+        # 只保留图标，避免页签较多时把「更多」文字挤进标题栏。
+        self._more_tabs_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._more_tabs_button.setPopupMode(QToolButton.InstantPopup)
+        self._more_tabs_button.setFixedSize(30, CustomTabButton.MAC_HEIGHT)
+        self._more_tabs_button.setToolTip("显示全部页签")
+        self._more_tabs_button.setAccessibleName("更多页签")
+        self._more_tabs_menu = _WorkbenchTabMenu(self._more_tabs_button, self)
+        self._more_tabs_menu.setObjectName("workbenchMoreTabsMenu")
+        self._more_tabs_menu.setToolTipsVisible(True)
+        self._more_tabs_menu.aboutToShow.connect(self._populate_more_menu)
+        self._more_tabs_button.setMenu(self._more_tabs_menu)
+        self._more_tabs_button.hide()
+        tab_bar.addWidget(self._more_tabs_button)
+        root.addWidget(self._tab_bar_host)
+        # 页签滑动指示器与按钮处在同一滚动坐标系内。
         self._indicator_ctl = TabIndicatorController(
-            tab_bar_host,
+            self._tab_host,
             self,
             lambda: (
                 self._tab_buttons[self._logical_index].geometry()
@@ -372,7 +503,7 @@ class WorkbenchPanel(QWidget):
     def _rebuild_tab_bar(self) -> None:
         """按当前插件注册表重建页签条（内置页签在前，插件按注册序在后）
 
-        布局：FlowLayout（右对齐 + 自动换行），无需 stretch 占位。
+        布局：单行横向滚动，超过可用宽度时由右侧「更多」菜单补充访问。
 
         ★ specs 未变时跳过重建：页签按钮是 hover/选中动画的载体，切窗换挂
         历史页等高频路径若每次都销毁重建，按钮上的 hover/动画状态全丢，
@@ -404,7 +535,7 @@ class WorkbenchPanel(QWidget):
         self._tab_labels = []
         for tab_id, label in specs:
             closable = tab_id in self._card_tabs
-            btn = CustomTabButton(tab_id, label, self, closable=closable, indicator_managed=True)
+            btn = CustomTabButton(tab_id, label, self._tab_host, closable=closable, indicator_managed=True)
             btn.clicked.connect(self._on_tab_clicked)
             if closable:
                 btn.close_clicked.connect(self._on_card_tab_close)
@@ -418,9 +549,9 @@ class WorkbenchPanel(QWidget):
         cur = self._logical_index
         for i, btn in enumerate(self._tab_buttons):
             btn.set_active(i == cur)
-        # 增删 tab 后布局会平移旧 tab：光标静止时 Qt 不补发 enter/leave，需重算
+        # 增删 tab 后布局会平移旧 tab：光标静止时 Qt 不补发 enter/leave，需重算。
         self._schedule_tab_hover_sync()
-        # 布局重排在下一帧：0ms 仲裁可能拿旧 geometry 漏判，60ms 后补一次兜底
+        QTimer.singleShot(0, self._sync_tab_scroll)
         QTimer.singleShot(60, self._delayed_hover_resync)
         self._apply_badges()
 
@@ -556,8 +687,7 @@ class WorkbenchPanel(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        # 面板宽度变化 → FlowLayout 右对齐平移 tab → 光标静止时 Qt 不补发
-        # enter/leave，必须重算 hover（对齐标题栏 tab 残留修复）
+        self._sync_tab_scroll()
         self._schedule_tab_hover_sync()
 
     def showEvent(self, event) -> None:
@@ -577,6 +707,36 @@ class WorkbenchPanel(QWidget):
                         widget.set_context(context)
         except Exception:
             pass
+
+    def _populate_more_menu(self) -> None:
+        """重建「更多」菜单，菜单项与当前页签集合保持同步。"""
+        tabs = [
+            (tab_id, self._tab_labels[index] if index < len(self._tab_labels) else tab_id)
+            for index, tab_id in enumerate(self._tab_ids)
+        ]
+        self._more_tabs_menu.set_tabs(tabs, self.current_tab(), lambda index: self.set_current_tab(index, user=True))
+
+    def _sync_tab_scroll(self) -> None:
+        """同步页签内容宽度、溢出按钮和当前页签可见性。"""
+        if not hasattr(self, "_tab_host"):
+            return
+        self._tab_bar_layout.activate()
+        hint = self._tab_bar_layout.sizeHint()
+        self._tab_host.resize(max(0, hint.width()), self._tab_host.height())
+        has_tabs = bool(self._tab_ids)
+        self._tab_bar_host.setVisible(has_tabs)
+        self._more_tabs_button.setVisible(has_tabs)
+        self._tab_bar_host.layout().activate()
+        overflow = has_tabs and self._tab_host.width() > self._tab_scroll.viewport().width()
+        self._more_tabs_button.setVisible(overflow)
+        self._more_tabs_button.setToolTip(f"显示全部页签（{len(self._tab_ids)}）")
+        self._tab_bar_host.layout().activate()
+        if not overflow:
+            self._tab_scroll.horizontalScrollBar().setValue(0)
+        index = self.current_tab()
+        if 0 <= index < len(self._tab_buttons):
+            self._tab_scroll.ensureWidgetVisible(self._tab_buttons[index], 12, 0)
+            self._indicator_ctl.move_to(self._tab_buttons[index].geometry(), animate=False)
 
     def _on_tab_clicked(self, tab_id: str) -> None:
         """页签点击：按 tab_id 定位 stack 索引（与 _tab_ids 顺序一致）"""
@@ -983,6 +1143,7 @@ class WorkbenchPanel(QWidget):
         # 滑动指示器：用户点击切换时滑过去；程序性切换（切窗恢复 saved）瞬移落位
         if 0 <= index < len(self._tab_buttons):
             self._indicator_ctl.move_to(self._tab_buttons[index].geometry(), animate=user)
+        QTimer.singleShot(0, self._sync_tab_scroll)
         # 通知宿主记录（当前页签按对话窗口独立记忆，见 TabManagerWindow 回调）
         if user:
             self.current_tab_changed.emit(index)
@@ -1036,7 +1197,30 @@ class WorkbenchPanel(QWidget):
     def refresh_style(self) -> None:
         Colors.refresh()
         # 嵌入式：背景透明（由外层 #workbenchFrame 圆角矩形容器提供背景）
-        self.setStyleSheet("QWidget#workbenchPanel { background: transparent; border: none; }")
+        self.setStyleSheet(
+            "QWidget#workbenchPanel { background: transparent; border: none; }"
+            " QWidget#workbenchTabBarHost, QScrollArea#workbenchTabScroll { background: transparent; border: none; }"
+            f" QToolButton#moreTabsButton {{ color: {Colors.TEXT_SECONDARY}; background: transparent; border: 1px solid transparent;"
+            f" border-radius: 6px; padding: 0; }}"
+            f" QToolButton#moreTabsButton:hover, QToolButton#moreTabsButton:pressed {{ color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; }}"
+            " QToolButton#moreTabsButton::menu-indicator { image: none; width: 0; }"
+        )
+        self._more_tabs_menu.setStyleSheet(
+            f"QMenu#workbenchMoreTabsMenu {{ background: {Colors.CONTENT_BG}; border: 1px solid {Colors.BORDER};"
+            " border-radius: 10px; padding: 6px; }"
+            " QScrollArea#workbenchMoreTabsScroll, QWidget#workbenchMoreTabsContent { background: transparent; border: none; }"
+            f" QToolButton#workbenchMoreTabsItem {{ color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
+            " border-radius: 5px; text-align: left; padding: 5px 10px; }"
+            f" QToolButton#workbenchMoreTabsItem:hover {{ background: {Colors.HOVER_BG}; }}"
+            f" QToolButton#workbenchMoreTabsItem[selected=\"true\"] {{ font-weight: 600; }}"
+            f" QScrollBar:vertical {{ width: 6px; background: transparent; margin: 3px 1px; }}"
+            f" QScrollBar::handle:vertical {{ background: {Colors.BORDER}; border-radius: 3px; min-height: 22px; }}"
+            " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
+        from qfluentwidgets import FluentIcon
+
+        self._more_tabs_button.setIcon(FluentIcon.MORE.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
+        self._more_tabs_button.setIconSize(QSize(14, 14))
         self._empty_page.refresh_style()
         for btn in self._tab_buttons:
             btn.refresh_style()

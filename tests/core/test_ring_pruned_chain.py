@@ -38,7 +38,7 @@ class TestRingPrunedTokensChain:
         assert data.get("pruned_tokens") == 500
 
     def test_tooltip_renders_pruned_line(self, qapp):
-        """_rebuild_extras 渲染「工具结果截断节省」行"""
+        """_rebuild_stats 渲染「工具结果截断节省」tile"""
         ring = _make_ring(qapp)
         ring.set_usage(50, 1000, 2000, pruned_tokens=8888)
         ring._tooltip.set_data({
@@ -53,12 +53,14 @@ class TestRingPrunedTokensChain:
             "cache": {},
             "pruned_tokens": 8888,
         })
-        ring._tooltip._rebuild_extras(ring._tooltip._data)
-        text = ring._tooltip._extras.text()
-        assert "工具结果截断节省: 8,888 tokens" in text
+        ring._tooltip._refresh(force=True)
+        assert ring._tooltip._tile_pruned._ctx_key.text() == "工具结果截断节省"
+        assert "8,888 tokens" in ring._tooltip._tile_pruned._ctx_val.text()
+        assert not ring._tooltip._tile_pruned.isHidden()
+        assert not ring._tooltip._stats_wrap.isHidden()
 
     def test_tooltip_hides_zero_pruned(self, qapp):
-        """pruned_tokens=0 时不显示节省行"""
+        """pruned_tokens=0 时不显示节省 tile"""
         ring = _make_ring(qapp)
         ring.set_usage(50, 1000, 2000, pruned_tokens=0)
         ring._tooltip.set_data({
@@ -73,6 +75,6 @@ class TestRingPrunedTokensChain:
             "cache": {},
             "pruned_tokens": 0,
         })
-        ring._tooltip._rebuild_extras(ring._tooltip._data)
-        text = ring._tooltip._extras.text()
-        assert "工具结果截断节省" not in text
+        ring._tooltip._refresh(force=True)
+        assert ring._tooltip._tile_pruned.isHidden()
+        assert ring._tooltip._stats_wrap.isHidden()
