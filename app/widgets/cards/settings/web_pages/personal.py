@@ -36,6 +36,8 @@ STYLE = """
 .pi .pi-main {display:flex;align-items:center;gap:7px;background:var(--accent);color:var(--switch-knob);border-color:transparent}
 .pi .pi-main:hover {background:var(--accent);opacity:.9}
 .pi .pi-main svg {width:16px;height:16px;flex-shrink:0}
+.pi .pi-spin svg {animation:piSpin .9s linear infinite}
+@keyframes piSpin {from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 /* 危险操作降级为文字按钮，不和主操作抢视觉 */
 .pi .pi-ghost {border-color:transparent;background:transparent;color:var(--text-secondary);padding:8px 10px}
 .pi .pi-ghost:hover {background:transparent;color:var(--danger,#ff7b7b)}
@@ -145,7 +147,7 @@ registerPage('personal', function(row) {
           <div class="pi-account-sub"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></svg><span></span></div>
         </div>
         <div class="pi-account-actions">
-          <button class="pi-main" data-do="sync"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.6 5.9M20 5v6h-6"/></svg><span>立即同步</span></button>
+          <button class="pi-main" data-do="sync"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg><span>立即同步</span></button>
           <button class="pi-ghost" data-do="disconnect">断开连接</button>
         </div>
       </div>
@@ -255,6 +257,7 @@ registerPage('personal', function(row) {
         // 立即同步有两个落点：已连接在账号条内，未连接在按钮行
         for (const btn of box.querySelectorAll('[data-do="sync"]')) {
             btn.disabled = busy || p.authorizing || (!p.connected && !available);
+            btn.classList.toggle('pi-spin', busy);
             btn.lastElementChild.textContent = busy ? '同步中…' : '立即同步';
         }
         action('disconnect').disabled = busy;
