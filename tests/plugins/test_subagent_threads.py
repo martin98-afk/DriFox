@@ -1030,6 +1030,22 @@ def test_legacy_checkpoint_and_retry_after_failed_insert(store, monkeypatch):
     assert json.loads(store.execute(f"SELECT checkpoint FROM {store.turns}")[0]["checkpoint"]) == old
 
 
+def test_stream_chunks_commit_before_the_deferred_write_window(store, tmp_path, monkeypatch):
+    import sqlite3
+
+    from app.utils.db_manager import DatabaseManager
+
+    monkeypatch.setattr(DatabaseManager, "COMMIT_DELAY_SECONDS", 30)
+    start(store)
+    store.append_part("first", "attempt", "content", "already durable")
+    assert not DatabaseManager()._pending_commit
+    conn = sqlite3.connect(tmp_path / "threads.sqlite")
+    try:
+        assert conn.execute(f"SELECT piece FROM {store.parts}").fetchone()[0] == "already durable"
+    finally:
+        conn.close()
+
+
 def test_stream_recovery_after_disconnect_keeps_retries_separate(store, tmp_path):
     import sqlite3
 

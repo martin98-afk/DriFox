@@ -74,6 +74,15 @@ class PluginDBProxy:
 
         return DatabaseManager().execute_sql(sql, tuple(params or ()))
 
+    def execute_immediate(self, sql: str, params: Tuple = ()) -> Tuple[bool, Any]:
+        """对插件命名空间内的一条 DML 立即提交，供不可丢失的追加日志使用。"""
+        reason = self.check_sql(sql)
+        if reason:
+            return False, reason
+        from app.utils.db_manager import DatabaseManager
+
+        return DatabaseManager().execute_sql_immediate(sql, tuple(params or ()))
+
     def query(self, sql: str, params: Tuple = ()) -> List[Dict[str, Any]]:
         """只读便捷入口：失败返回空列表（错误原因走日志，不打断调用方）。"""
         from loguru import logger

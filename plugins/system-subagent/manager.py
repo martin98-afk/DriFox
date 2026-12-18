@@ -137,6 +137,11 @@ class SubAgentTaskStore:
         self._ready = bool(ok)
         return self._ready
 
+    def _write(self, sql: str, params: tuple = ()):
+        immediate = getattr(self._db, "execute_immediate", None)
+        execute = immediate if callable(immediate) else self._db.execute
+        return execute(sql, params)
+
     @staticmethod
     def _now() -> str:
         from datetime import datetime
@@ -161,7 +166,7 @@ class SubAgentTaskStore:
         if not self.ensure():
             return False
         now = self._now()
-        ok, err = self._db.execute(
+        ok, err = self._write(
             f"INSERT INTO {self._table} (task_id, agent_name, task_description, session_id, status, "
             "result, error, logs, summary, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(task_id) DO UPDATE SET agent_name=excluded.agent_name, "
@@ -216,7 +221,7 @@ class SubAgentTaskStore:
             values["error"] = error
         sets = ", ".join(f"{key}=?" for key in values)
         changes = " OR ".join(f"{key} IS NOT ?" for key in values)
-        ok, affected = self._db.execute(
+        ok, affected = self._write(
             f"UPDATE {self._table} SET {sets},updated_at=? WHERE task_id=? AND ({changes})",
             (*values.values(), self._now(), task_id, *values.values()),
         )

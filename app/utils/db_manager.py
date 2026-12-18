@@ -181,6 +181,31 @@ class DatabaseManager:
             finally:
                 self._in_atomic_write = False
 
+    def execute_sql_immediate(self, sql: str, params: tuple = ()) -> Tuple[bool, Any]:
+        """以 FULL 同步和单条原子事务立即提交一条 DML 写入。"""
+        if not self._conn:
+            return False, "未连接数据库"
+        verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        if verb not in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            return False, "立即提交仅允许单条 DML 语句"
+
+        with self._write_lock:
+            try:
+                # 清空旧的延迟事务后设置连接级 FULL。锁持有期间不会插入其他写入。
+                if not self.flush():
+                    return False, "前序事务提交失败"
+                conn = self._conn
+                if conn is None:
+                    return False, "未连接数据库"
+                if int(conn.execute("PRAGMA synchronous").fetchone()[0]) != 2:
+                    conn.execute("PRAGMA synchronous=FULL")
+                with self.atomic_write() as conn:
+                    cursor = conn.execute(sql, params)
+                    affected = int(cursor.rowcount)
+                return True, affected
+            except Exception as e:
+                return False, str(e)
+
     def execute_sql(self, sql: str, params: tuple = ()) -> Tuple[bool, Any]:
         """
         执行 SQL 并返回 (success, result)。

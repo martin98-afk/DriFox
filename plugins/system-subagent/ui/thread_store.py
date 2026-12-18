@@ -37,7 +37,12 @@ class AgentThreadStore:
         self.ready = False
 
     def execute(self, sql, params=()):
-        ok, result = self.db.execute(sql, params)
+        verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        write = getattr(self.db, "execute_immediate", None)
+        if verb in {"INSERT", "UPDATE", "DELETE", "REPLACE"} and callable(write):
+            ok, result = write(sql, params)
+        else:
+            ok, result = self.db.execute(sql, params)
         if not ok:
             raise RuntimeError(f"子线程存储失败: {result}")
         return result
@@ -442,6 +447,7 @@ class AgentThreadStore:
 
     def partial_reply(self, turn_id):
         """仅供历史查看。残缺回复不作为完成的 assistant 消息发回模型。"""
+        self.ensure()
         head = self._head(turn_id)
         if head is None:
             return None
