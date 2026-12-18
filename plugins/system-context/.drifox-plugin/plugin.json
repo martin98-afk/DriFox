@@ -90,12 +90,12 @@
       },
       {
         "key": "json_shape_max_chars",
-        "label": "JSON 骨架化阈值（字符）",
+        "label": "JSON 内长字符串落盘阈值（字符）",
         "type": "number",
         "default": "8000",
         "min": 1000,
         "max": 100000,
-        "description": "超过此长度的 JSON 工具结果保留结构骨架（键名、数组头尾、长串截断），每段省略内容分别落盘并把路径写回结果"
+        "description": "JSON 内字符串值超过此长度时保留前缀并将其余部分落盘；容器总长度和大量短字段不触发本层"
       },
       {
         "key": "codex_effective_percent",
@@ -142,7 +142,7 @@
         "default": "10000",
         "min": 1,
         "max": 1000000,
-        "description": "按 UTF-8 字节预算保留首尾，截断时把完整原文落盘并在标记中写回路径。"
+        "description": "单条结果上限按模型窗口动态收缩，配置值作为上限；截断时把完整原文落盘并在标记中写回路径。"
       },
       {
         "key": "codex_recent_tokens",

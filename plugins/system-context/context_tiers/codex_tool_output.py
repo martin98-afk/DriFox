@@ -8,7 +8,13 @@ from __future__ import annotations
 from app.core.tools.tool_result_persister import ToolResultPersister
 from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
 from app.plugins.contracts.plugin_config import PluginConfigValues
-from app.plugins.sdk import caps_for, prune_skip_tools, tool_registry_api
+from app.plugins.sdk import caps_for, prune_skip_tools, resolve_context_limit, tool_registry_api
+
+
+_DEFAULT_TOOL_TOKENS = 10_000
+_MIN_TOOL_TOKENS = 512
+_MAX_TOOL_SHARE = 0.10
+_OUTPUT_RESERVE = 4_096
 
 
 def _needs_clip(text: str, tokens: int) -> bool:
@@ -80,14 +86,27 @@ class CodexToolOutputTier:
     preview_sample = "开始\n" + "工具返回的中间数据" * 2400 + "\n结束"
     per_message = True
 
+    @staticmethod
+    def _budget_tokens(view, configured: int) -> int:
+        """按模型窗口给单条工具结果分配预算，配置值作为上限。"""
+        try:
+            window = max(1, int(view.hard_limit or resolve_context_limit(view.llm_config or {})))
+        except Exception:
+            return max(1, configured)
+        # 单条结果最多占有效窗口的一小部分，并给回复与协议开销留出空间。
+        available = max(_MIN_TOOL_TOKENS, window - _OUTPUT_RESERVE)
+        dynamic = max(_MIN_TOOL_TOKENS, int(available * _MAX_TOOL_SHARE))
+        return max(1, min(configured, dynamic))
+
     def should_apply(self, view) -> bool:
         return any(needs_tool_projection(msg) for msg in view.messages)
 
     def apply(self, view) -> TierOutcome:
         read = caps_for("plugin.config.read", plugin="system-context", surface="tool")
         config = PluginConfigValues(read() if read else {})
+        configured = max(1, config.get_int("codex_tool_tokens", _DEFAULT_TOOL_TOKENS))
         # Codex 的 history.rs 为工具结果序列化预留额外 20%。
-        tokens = max(1, config.get_int("codex_tool_tokens", 10000)) * 6 // 5
+        tokens = self._budget_tokens(view, configured) * 6 // 5
         skip = prune_skip_tools()
         api = tool_registry_api("read", module_globals=globals())
         exempt = api["is_no_prune"] if api else None
