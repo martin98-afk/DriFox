@@ -47,6 +47,15 @@ class AgentThreadStore:
             raise RuntimeError(f"子线程存储失败: {result}")
         return result
 
+    def execute_many(self, statements):
+        batch = getattr(self.db, "execute_batch_immediate", None)
+        if callable(batch):
+            ok, result = batch(statements)
+            if not ok:
+                raise RuntimeError(f"子线程存储失败: {result}")
+            return result
+        return [self.execute(sql, params) for sql, params in statements]
+
     @staticmethod
     def _owner_alive(owner):
         """owner 进程是否仍在运行。
@@ -190,43 +199,46 @@ class AgentThreadStore:
     def start(self, turn_id, thread_id, session_id, parent_id, source_turn, agent, prompt, cwd, model):
         self.ensure()
         # 单条 INSERT 同时检查续聊基线与活动轮次唯一约束，避免并发追问覆盖上下文。
-        rows = self.execute(
-            f"INSERT INTO {self.turns} (turn_id,thread_id,session_id,parent_id,source_turn,agent,"
-            "prompt,cwd,model,owner,status) SELECT ?,?,?,?,?,?,?,?,?,?,'running' "
-            f"WHERE NOT EXISTS (SELECT 1 FROM {self.closed} WHERE thread_id=?) "
-            f"AND (NOT EXISTS (SELECT 1 FROM {self.turns} WHERE thread_id=?) "
-            f"OR ? = (SELECT turn_id FROM {self.turns} WHERE thread_id=? ORDER BY rowid DESC LIMIT 1))",
-            (
-                turn_id,
-                thread_id,
-                session_id,
-                parent_id,
-                source_turn,
-                agent,
-                prompt,
-                cwd,
-                model,
-                self.owner,
-                thread_id,
-                thread_id,
-                source_turn,
-                thread_id,
-            ),
+        rows = self.execute_many(
+            [
+                (
+                    f"INSERT INTO {self.turns} (turn_id,thread_id,session_id,parent_id,source_turn,agent,"
+                    "prompt,cwd,model,owner,status) SELECT ?,?,?,?,?,?,?,?,?,?,'running' "
+                    f"WHERE NOT EXISTS (SELECT 1 FROM {self.closed} WHERE thread_id=?) "
+                    f"AND (NOT EXISTS (SELECT 1 FROM {self.turns} WHERE thread_id=?) "
+                    f"OR ? = (SELECT turn_id FROM {self.turns} WHERE thread_id=? ORDER BY rowid DESC LIMIT 1))",
+                    (
+                        turn_id, thread_id, session_id, parent_id, source_turn, agent, prompt, cwd,
+                        model, self.owner, thread_id, thread_id, source_turn, thread_id,
+                    ),
+                ),
+                (
+                    f"INSERT INTO {self.events} (turn_id,kind,payload) "
+                    "SELECT ?, 'status', ? WHERE changes()=1",
+                    (turn_id, orjson.dumps("running").decode()),
+                ),
+            ]
         )
-        if rows != 1:
+        if rows[0] != 1:
             raise ValueError("子线程已有更新，请重新查看最新轮次")
 
-        self.event(turn_id, "status", "running")
-
     def status(self, turn_id, status):
-        rows = self.execute(
-            f"UPDATE {self.turns} SET status=? WHERE turn_id=? AND status<>? "
-            "AND status IN ('running','paused','stopping')",
-            (status, turn_id, status),
+        rows, _ = self.execute_many(
+            [
+                (
+                    f"UPDATE {self.turns} SET status=? WHERE turn_id=? AND status<>? "
+                    "AND status IN ('running','paused','stopping')",
+                    (status, turn_id, status),
+                ),
+                (
+                    f"INSERT INTO {self.events} (turn_id,kind,payload) "
+                    "SELECT ?, 'status', ? WHERE changes()=1",
+                    (turn_id, orjson.dumps(status).decode()),
+                ),
+            ]
         )
 
         if rows:
-            self.event(turn_id, "status", status)
             self.notify()
 
     def enqueue(self, turn_id, message):
@@ -261,15 +273,30 @@ class AgentThreadStore:
                 f" AND status IN ('running','paused') AND {self._latest('input_cursor')} >= "
                 f"(SELECT COALESCE(MAX(seq),0) FROM {self.events} WHERE turn_id=? AND kind='input')"
             )
-        rows = self.execute(
-            f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal,created_at) "
-            f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,?,datetime('now') FROM {self.turns} "
-            f"WHERE turn_id=?{condition}",
-            (str(result or ""), status, turn_id) + ((turn_id,) if condition else ()),
+        inserted, changed, _ = self.execute_many(
+            [
+                (
+                    f"INSERT OR IGNORE INTO {self.inbox} "
+                    "(event_id,session_id,thread_id,turn_id,kind,body,terminal,created_at) "
+                    f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,?,datetime('now') "
+                    f"FROM {self.turns} WHERE turn_id=?{condition}",
+                    (str(result or ""), status, turn_id) + ((turn_id,) if condition else ()),
+                ),
+                (
+                    f"UPDATE {self.turns} SET status=? WHERE turn_id=? AND status<>? "
+                    "AND status IN ('running','paused','stopping') AND changes()=1",
+                    (status, turn_id, status),
+                ),
+                (
+                    f"INSERT INTO {self.events} (turn_id,kind,payload) "
+                    "SELECT ?, 'status', ? WHERE changes()=1",
+                    (turn_id, orjson.dumps(status).decode()),
+                ),
+            ]
         )
-        if rows:
-            self.status(turn_id, status)
-        return bool(rows)
+        if changed:
+            self.notify()
+        return bool(inserted)
 
     def publish(self, turn_id, kind, message):
         if kind not in ("report", "question") or not isinstance(message, str) or not message.strip():

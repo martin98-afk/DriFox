@@ -183,11 +183,19 @@ class DatabaseManager:
 
     def execute_sql_immediate(self, sql: str, params: tuple = ()) -> Tuple[bool, Any]:
         """以 FULL 同步和单条原子事务立即提交一条 DML 写入。"""
+        ok, result = self.execute_sql_batch_immediate([(sql, params)])
+        return (True, result[0]) if ok else (False, result)
+
+    def execute_sql_batch_immediate(self, statements: list[tuple[str, tuple]]) -> Tuple[bool, Any]:
+        """将一组 DML 在同一个 FULL 同步事务中立即提交。"""
         if not self._conn:
             return False, "未连接数据库"
-        verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
-        if verb not in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
-            return False, "立即提交仅允许单条 DML 语句"
+        if not statements:
+            return True, []
+        for sql, _ in statements:
+            verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+            if verb not in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+                return False, "立即提交仅允许 DML 语句"
 
         with self._write_lock:
             try:
@@ -200,8 +208,7 @@ class DatabaseManager:
                 if int(conn.execute("PRAGMA synchronous").fetchone()[0]) != 2:
                     conn.execute("PRAGMA synchronous=FULL")
                 with self.atomic_write() as conn:
-                    cursor = conn.execute(sql, params)
-                    affected = int(cursor.rowcount)
+                    affected = [int(conn.execute(sql, params).rowcount) for sql, params in statements]
                 return True, affected
             except Exception as e:
                 return False, str(e)

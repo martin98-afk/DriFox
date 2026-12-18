@@ -1042,11 +1042,12 @@ def test_stream_chunks_commit_before_the_deferred_write_window(store, tmp_path, 
     conn = sqlite3.connect(tmp_path / "threads.sqlite")
     try:
         assert conn.execute(f"SELECT piece FROM {store.parts}").fetchone()[0] == "already durable"
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
     finally:
         conn.close()
 
 
-def test_stream_recovery_after_disconnect_keeps_retries_separate(store, tmp_path):
+def test_stream_recovery_after_disconnect_keeps_retries_separate(store, manager, tmp_path):
     import sqlite3
 
     start(store)
@@ -1078,6 +1079,13 @@ def test_stream_recovery_after_disconnect_keeps_retries_separate(store, tmp_path
     assert fresh.partial_reply("first") == {
         "role": "assistant", "_partial": True, "content": "新新", "reasoning_content": "thinking",
     }
+    history = tools._subagent_thread_impl(
+        {"session_id": "session", "sub_agent_manager": manager},
+        thread_id="first",
+        action="history",
+    )
+    assert history.success
+    assert history.content["partial_reply"]["content"] == "新新"
     fresh.checkpoint("first", prompt + [{"role": "assistant", "content": "完成"}])
     assert fresh.partial_reply("first") is None
 
