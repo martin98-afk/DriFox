@@ -94,6 +94,7 @@ def test_hook_mode_busy_injects_to_hook_queue():
     assert len(msgs) == 1
     assert msgs[0]["role"] == "user"
     assert msgs[0]["_hook_event"] == "SessionSend"
+    assert msgs[0]["_hook_injected"] is True
     assert "催收提醒" in msgs[0]["content"]
     assert q.peek("w-hook-busy") == [], "hook 注入不得同时入动作队列"
 
@@ -113,6 +114,7 @@ def test_hook_mode_custom_hook_event():
             break
     assert len(msgs) == 1
     assert msgs[0]["_hook_event"] == "SubAgentFinished"
+    assert msgs[0]["_hook_injected"] is True
     assert "sub-agent-finished-hook" in msgs[0]["content"]
 
 

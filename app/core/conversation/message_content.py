@@ -106,6 +106,7 @@ def _msg_feature(msg: Any):
             str(msg.get("timestamp") or ""),
             msg.get("ts_ms") if isinstance(msg.get("ts_ms"), (int, str)) else None,
             msg.get("_hook_event", ""),
+            msg.get("_hook_injected", False),
             msg.get("model_name", ""),
             msg.get("provider_name", ""),
             msg.get("config_id", ""),
@@ -881,6 +882,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     normalized: Dict[str, Any] = {"role": role}
     if turn_id := user_turn_id(message):
         normalized["_turn_id"] = turn_id
+    if message.get("_hook_injected") is True:
+        normalized["_hook_injected"] = True
 
     if message.get("timestamp"):
         normalized["timestamp"] = str(message.get("timestamp"))
@@ -1402,7 +1405,10 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
     Returns:
         True 表示是 hook 消息，应跳过渲染
     """
-    # 独立发送的提问有持久 ID；能力池的事件名只记录来源。流式注入直接追加到上下文。
+    # 繁忙时由 hook 队列注入的消息虽然有去重 ID，仍属于内部上下文，不渲染为用户卡片。
+    if msg.get("_hook_injected") is True:
+        return True
+    # 空闲时降级为独立发送的消息有持久 ID，仍作为可见用户轮次。
     if user_turn_id(msg):
         return False
     event = msg.get("_hook_event")

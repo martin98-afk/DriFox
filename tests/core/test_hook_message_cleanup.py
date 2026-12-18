@@ -303,6 +303,29 @@ def test_group_messages_for_display_filters_hooks():
     print("✅ PASS: hook messages filtered from display batches")
 
 
+def test_busy_subagent_hook_with_turn_id_is_hidden_from_display_batches():
+    """繁忙时注入的子代理 hook 保留去重 ID，但懒重建不应把它建成用户卡片。"""
+    message = {
+        "role": "user",
+        "content": "子代理已完成",
+        "_turn_id": "event-1",
+        "_hook_event": "SubAgentFinished",
+        "_hook_injected": True,
+    }
+
+    normalized = consolidate_messages([message])
+
+    assert normalized[0]["_hook_injected"] is True
+    assert _is_hook_message(normalized[0])
+    assert group_messages_for_display(normalized) == []
+
+    # 空闲时降级成普通发送的同类事件仍可见，供用户识别触发本轮的通知。
+    idle_message = {key: value for key, value in message.items() if key != "_hook_injected"}
+    idle_batches = group_messages_for_display([idle_message])
+    assert len(idle_batches) == 1
+    assert idle_batches[0][0]["_hook_event"] == "SubAgentFinished"
+
+
 def test_delete_keeps_next_round_hook():
     """
     关键场景：删除中间 round 时，下一个 round 的 PreUserMessage hook 不能被删掉

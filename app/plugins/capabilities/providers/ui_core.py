@@ -978,6 +978,7 @@ def _send_with_mode(
                             "role": "user",
                             "content": _format_hook_output(hook_event, text, wrap_system_reminder=False),
                             "_hook_event": hook_event,
+                            "_hook_injected": True,
                         }
                     )
                     return True
@@ -1056,6 +1057,7 @@ def _session_control(host: Any):
                             "_hook_event": hook_event,
                             "_turn_id": event_id,
                             "_delivery_session_id": expected_session_id,
+                            "_hook_injected": True,
                         }
                     )
                 except queue_module.Full:

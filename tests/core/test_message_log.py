@@ -78,6 +78,28 @@ def test_edit_delete_undo_truncate_and_duplicate_positions(store):
     assert repo.get_by_project("默认项目")[0]["messages"][4]["content"] == "4"
 
 
+def test_busy_hook_display_marker_survives_message_log_reload(store):
+    from app.core.conversation.message_content import group_messages_for_display
+
+    messages = [
+        {"role": "user", "content": "问题", "_turn_id": "turn-1"},
+        {
+            "role": "user",
+            "content": "子代理已完成",
+            "_turn_id": "event-1",
+            "_hook_event": "SubAgentFinished",
+            "_hook_injected": True,
+        },
+        {"role": "assistant", "content": "答复"},
+    ]
+    assert store.save_session({"session_id": "busy-hook", "messages": messages})
+
+    restored = store.get_full_messages("busy-hook")
+
+    assert restored[1]["_hook_injected"] is True
+    assert all(not msg.get("_hook_injected") for batch in group_messages_for_display(restored) for msg in batch)
+
+
 def test_atomic_legacy_migration_rollback_then_retry(store):
     conn = store._db._conn
     original = [{"role": "user", "content": "旧记录"}]

@@ -547,7 +547,8 @@ def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     OpenAIChatWorker._append_injected_messages(worker, messages)
     OpenAIChatWorker._append_injected_messages(worker, messages)
     assert visible == [
-        {"role": "user", "_turn_id": "report-1", "_hook_event": "SubAgentMessage", "content": "progress"}
+        {"role": "user", "_turn_id": "report-1", "_hook_event": "SubAgentMessage",
+         "_hook_injected": True, "content": "progress"}
     ]
 
 
