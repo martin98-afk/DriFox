@@ -18539,10 +18539,8 @@ class OpenAIChatToolWindow(ToolWindow):
             )
             return
 
-        from app.core import consolidate_messages
-
-        messages = self._load_full_messages_for_export(session) or consolidate_messages(session.messages)
-        if not messages:
+        record = self._load_session_export_record(session)
+        if not record.get("messages"):
             from qfluentwidgets import InfoBar, InfoBarPosition
 
             InfoBar.warning(
@@ -18554,11 +18552,18 @@ class OpenAIChatToolWindow(ToolWindow):
             )
             return
 
-        # 注入消息数据后显示（构建与归档一致的完整 session 记录）
-        record = self._build_session_export(session, messages)
+        # 分享卡在打开时展示快照，实际导出前会重新读库，包含打开卡片后到达的流式片段。
         self._ensure_share_card()
+        self._share_card_content.set_record_provider(lambda: self._load_session_export_record(session))
         self._share_card_content.set_messages(record, session.name or "")
         self._card_manager.toggle_card("share", self._window_id)
+
+    def _load_session_export_record(self, session) -> dict:
+        """读取最新消息并构建分享记录，供打开分享卡及实际导出时共用。"""
+        from app.core import consolidate_messages
+
+        messages = self._load_full_messages_for_export(session) or consolidate_messages(session.messages)
+        return self._build_session_export(session, messages) if messages else {}
 
     def _load_full_messages_for_export(self, session) -> list:
         """导出用全量消息：从存储合并 extras；不可用/落后于内存时返回 []（回退内存）。

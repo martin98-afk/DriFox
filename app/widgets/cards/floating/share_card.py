@@ -12,7 +12,7 @@ import os
 import subprocess
 from datetime import datetime
 from functools import partial
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from PyQt5.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -753,6 +753,7 @@ class ShareCardContent(QWidget):
         self._header_label = header_label
         self._messages: List[Dict] = []
         self._record: Dict = {}
+        self._record_provider: Optional[Callable[[], Dict[str, Any]]] = None
         self._selected_format = "json"
         self._setup_ui()
 
@@ -962,6 +963,21 @@ class ShareCardContent(QWidget):
             return _export_html(self._messages, self._record)
         return ""
 
+    def set_record_provider(self, provider: Optional[Callable[[], Dict[str, Any]]]) -> None:
+        """设置导出前刷新记录的回调，避免分享卡片导出打开时的旧快照。"""
+        self._record_provider = provider
+
+    def _refresh_record_for_export(self) -> None:
+        provider = self._record_provider
+        if not callable(provider):
+            return
+        try:
+            record = provider()
+        except Exception:
+            return
+        if isinstance(record, dict):
+            self.set_messages(record, record.get("title") or "")
+
     def set_messages(self, record: Dict, title: str = ""):
         self._record = record or {}
         self._messages = self._record.get("messages", []) or []
@@ -971,6 +987,7 @@ class ShareCardContent(QWidget):
         self._select_format(self._selected_format)
 
     def _on_copy(self):
+        self._refresh_record_for_export()
         if not self._messages:
             self._show_info("当前会话无消息", "warning")
             return
@@ -985,10 +1002,6 @@ class ShareCardContent(QWidget):
         if not self._messages:
             self._show_info("当前会话无消息", "warning")
             return
-        text = self._get_export_text()
-        if not text:
-            self._show_info("内容为空", "warning")
-            return
         fmt = self._selected_format
         ext_map = {"markdown": "Markdown (*.md)", "json": "JSON (*.json)", "html": "HTML (*.html)"}
         filter_str = ext_map.get(fmt, "All Files (*)")
@@ -998,10 +1011,20 @@ class ShareCardContent(QWidget):
         shared_dir = get_app_data_dir() / "share" / "sessions"
         shared_dir.mkdir(parents=True, exist_ok=True)
         default_path = str(shared_dir / f"{safe_title}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}")
-        notify = _session_export_notice(self._record, len(self._messages), title, fmt)
         path, _ = QFileDialog.getSaveFileName(self, "保存文件", default_path, filter_str)
         if not path:
             return
+        # 文件对话框打开期间流式输出可能继续。确认保存前重新读最新记录。
+        self._refresh_record_for_export()
+        if not self._messages:
+            self._show_info("当前会话无消息", "warning")
+            return
+        text = self._get_export_text()
+        if not text:
+            self._show_info("内容为空", "warning")
+            return
+        title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
+        notify = _session_export_notice(self._record, len(self._messages), title, fmt)
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
@@ -1023,6 +1046,7 @@ class ShareCardContent(QWidget):
             self._show_info(f"保存失败: {e}", "error")
 
     def _on_upload(self):
+        self._refresh_record_for_export()
         if not self._messages:
             self._show_info("当前会话无消息", "warning")
             return
