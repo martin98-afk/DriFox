@@ -31,6 +31,42 @@ def _scrollbar_script():
     return (Path(__file__).resolve().parents[1] / "resources/web/servo-scrollbars.js").read_text(encoding="utf-8")
 
 
+def _servo_proxy_environment() -> dict[str, str]:
+    """把 urllib 解析出的系统代理设置传给 Servo 子进程。"""
+    from urllib.request import getproxies
+
+    proxies = getproxies() or {}
+    http_proxy = str(proxies.get("http") or proxies.get("all") or "").strip()
+    https_proxy = str(proxies.get("https") or proxies.get("all") or http_proxy).strip()
+    environment = {}
+    for key, value in (("HTTP_PROXY", http_proxy), ("HTTPS_PROXY", https_proxy)):
+        if value:
+            environment[key] = value
+            environment[key.lower()] = value
+
+    bypass = str(proxies.get("no_proxy") or proxies.get("no") or "").strip()
+    if not bypass and sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as key:
+                bypass = str(winreg.QueryValueEx(key, "ProxyOverride")[0] or "")
+        except (OSError, ImportError):
+            pass
+    if bypass:
+        entries = [item.strip() for item in bypass.replace(";", ",").split(",") if item.strip()]
+        if any(item.casefold() == "<local>" for item in entries):
+            entries = [item for item in entries if item.casefold() != "<local>"]
+            entries.extend(("localhost", "127.0.0.1", "::1"))
+        value = ",".join(dict.fromkeys(entries))
+        environment["NO_PROXY"] = value
+        environment["no_proxy"] = value
+    return environment
+
+
 # Servo 的光标枚举由原生宿主通过 JSON 传回。Qt 5 没有单独的缩放光标。
 _CURSOR_SHAPES = {
     "Default": Qt.ArrowCursor,
@@ -596,6 +632,10 @@ class ServoView(QWidget):
             self._view_id = process.attach(self)
         if self._process.state() == QProcess.NotRunning:
             environment = QProcessEnvironment.systemEnvironment()
+            # Windows 系统代理通常只保存在 Internet Settings 注册表中，
+            # 不会出现在子进程环境里；Servo 通过 HTTP(S)_PROXY 读取代理。
+            for key, value in _servo_proxy_environment().items():
+                environment.insert(key, value)
             profile_path = self._process.profile.path()
             environment.insert("DRIFOX_SERVO_PROFILE", profile_path)
             if sys.platform == "win32":
