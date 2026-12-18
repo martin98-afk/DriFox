@@ -329,9 +329,12 @@ registerPage('personal', function(row) {
         }));
         const glow = sky.querySelector('[data-glow]');
         const glowBase = glow ? (parseFloat(glow.getAttribute('r')) || 0) : 0;
+        // 流星起点限制在右上天区：终点是起点再往左下 168/66，不侵入左侧文字区
+        const rollMeteorStart = () => [600 + Math.random() * 118, -4 + Math.random() * 46];
         const meteors = Array.from(sky.querySelectorAll('[data-met]')).map((el, i) => ({
             el,
-            start: [[690, 28], [620, 6]][i % 2],
+            start: rollMeteorStart(),
+            prev: 0,
             period: i === 0 ? 12.6 : 17.4,
             offset: i === 0 ? 0 : 6.2,
         }));
@@ -360,6 +363,8 @@ registerPage('personal', function(row) {
             }
             for (const m of meteors) {
                 const local = (t + m.offset) % m.period;
+                if (local < m.prev) m.start = rollMeteorStart();
+                m.prev = local;
                 if (local < METEOR_FLIGHT) {
                     const pr = local / METEOR_FLIGHT;
                     m.el.setAttribute('transform',
