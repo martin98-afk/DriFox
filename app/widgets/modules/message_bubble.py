@@ -58,9 +58,12 @@ class MessageBubble(QWidget):
         # ⚠️ 不在这里建 layout：调用方（_setup_user_bubble / _setup_ui）会建自己的
         # layout —— widget 已有 layout 时再 Q-XxxLayout(self) 会产生孤儿 layout，
         # 子控件不再被管理（2026-09-23 用户气泡内容塌缩根因）。
-        # 用户的纯文本视图自带留白。两侧水平内边距与 sync_width 的 24px 预留一致。
-        padding = 4 if pin_side == "right" else 10
-        self.setContentsMargins(12, padding, 12, padding)
+        if pin_side == "right":
+            # 用户的纯文本视图自带留白。两侧水平内边距与 sync_width 的 24px 预留一致。
+            self.setContentsMargins(12, 4, 12, 4)
+        else:
+            # 助手气泡收紧四边内边距；正文 WebView 自带 body padding，文字不贴边。
+            self.setContentsMargins(8, 6, 8, 6)
 
     def resizeEvent(self, event):
         self._shape_path = None  # 几何变化 → 轮廓缓存失效
