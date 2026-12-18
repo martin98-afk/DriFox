@@ -142,8 +142,8 @@ class ContextBreakdownTooltip(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent, Qt.ToolTip | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        # 与视觉稿一致：定宽 344（内容更长或字号放大时允许撑宽，不裁字）
-        self.setMinimumWidth(344)
+        # 定宽 300（内容更长或字号放大时允许撑宽，不裁字）
+        self.setMinimumWidth(300)
         self._data: Dict = {}
         # 隐藏期间 set_data 被短路后置位，showEvent 据此决定是否需要补刷
         self._refresh_pending = False
@@ -170,29 +170,27 @@ class ContextBreakdownTooltip(QWidget):
     # ---------- UI 构建 ----------
     def _build_ui(self):
         self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(16, 15, 16, 14)
+        self._layout.setContentsMargins(12, 15, 12, 14)
         self._layout.setSpacing(0)
 
-        # 头部：左列（标题 + 用量），右侧大号占比
+        # 头部：第一行 标题 + 大号占比；第二行 用量单独成行（不与占比并排，避免撑宽）
+        self._title = QLabel("上下文占用")
+        self._pct = QLabel("")
+        self._pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
-        title_box = QVBoxLayout()
-        title_box.setContentsMargins(0, 0, 0, 0)
-        title_box.setSpacing(2)
-        self._title = QLabel("上下文占用")
-        self._usage = QLabel("")
-        title_box.addWidget(self._title)
-        title_box.addWidget(self._usage)
-        header.addLayout(title_box)
+        header.addWidget(self._title, 0, Qt.AlignTop)
         header.addStretch(1)
-        self._pct = QLabel("")
-        self._pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         header.addWidget(self._pct, 0, Qt.AlignTop)
         self._layout.addLayout(header)
 
+        self._usage = QLabel("")
+        self._layout.addSpacing(2)
+        self._layout.addWidget(self._usage)
+
         # 堆叠比例条
-        self._layout.addSpacing(11)
+        self._layout.addSpacing(8)
         self._bar = _StackedBar(self)
         self._layout.addWidget(self._bar)
 
@@ -228,10 +226,17 @@ class ContextBreakdownTooltip(QWidget):
         self._compact_panel = QFrame(self._compact_wrap)
         self._compact_panel.setObjectName("ctxCompactPanel")
         cp = QVBoxLayout(self._compact_panel)
-        cp.setContentsMargins(10, 9, 10, 8)
+        cp.setContentsMargins(8, 9, 8, 8)
         cp.setSpacing(0)
         self._compact_title = QLabel("压缩")
-        cp.addWidget(self._compact_title)
+        self._compact_mode = QLabel("")
+        chead = QHBoxLayout()
+        chead.setContentsMargins(0, 0, 0, 0)
+        chead.setSpacing(8)
+        chead.addWidget(self._compact_title)
+        chead.addStretch(1)
+        chead.addWidget(self._compact_mode)
+        cp.addLayout(chead)
         cp.addSpacing(4)
         self._compact_rows_host = QWidget(self._compact_panel)
         self._compact_rows_layout = QVBoxLayout(self._compact_rows_host)
@@ -245,35 +250,37 @@ class ContextBreakdownTooltip(QWidget):
         self._compact_wrap.setVisible(False)
         self._layout.addWidget(self._compact_wrap)
 
-        # 收益统计（两块）：同样带上边距包裹
+        # 收益统计：分隔线 + 键值行（比双 tile 窄；单行时也不拉满整行）
         self._stats_wrap = QWidget(self)
         sw = QVBoxLayout(self._stats_wrap)
         sw.setContentsMargins(0, 12, 0, 0)
         sw.setSpacing(0)
-        self._stats_row = QHBoxLayout()
-        self._stats_row.setContentsMargins(0, 0, 0, 0)
-        self._stats_row.setSpacing(10)
-        self._tile_pruned = self._make_stat_tile(self._stats_wrap)
-        self._tile_cache = self._make_stat_tile(self._stats_wrap)
-        self._stats_row.addWidget(self._tile_pruned, 1)
-        self._stats_row.addWidget(self._tile_cache, 1)
-        sw.addLayout(self._stats_row)
+        self._stats_divider = QFrame(self._stats_wrap)
+        self._stats_divider.setFixedHeight(1)
+        sw.addWidget(self._stats_divider)
+        sw.addSpacing(8)
+        self._stats_rows_host = QWidget(self._stats_wrap)
+        self._stats_rows_layout = QVBoxLayout(self._stats_rows_host)
+        self._stats_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._stats_rows_layout.setSpacing(4)
+        sw.addWidget(self._stats_rows_host)
+        self._pruned_row, self._pruned_key, self._pruned_val = self._make_stat_row(self._stats_rows_host)
+        self._cache_row, self._cache_key, self._cache_val = self._make_stat_row(self._stats_rows_host)
         self._stats_wrap.setVisible(False)
         self._layout.addWidget(self._stats_wrap)
 
-    def _make_stat_tile(self, parent) -> QFrame:
-        tile = QFrame(parent)
-        tile.setObjectName("ctxStatTile")
-        lay = QVBoxLayout(tile)
-        lay.setContentsMargins(9, 7, 9, 6)
-        lay.setSpacing(1)
-        key = QLabel("", tile)
-        val = QLabel("", tile)
-        lay.addWidget(key)
-        lay.addWidget(val)
-        tile._ctx_key = key
-        tile._ctx_val = val
-        return tile
+    def _make_stat_row(self, parent):
+        row = QWidget(parent)
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(8)
+        key = QLabel("", row)
+        val = QLabel("", row)
+        rl.addWidget(key)
+        rl.addStretch(1)
+        rl.addWidget(val)
+        self._stats_rows_layout.addWidget(row)
+        return row, key, val
 
     def _make_row(self, parent, color: str, label: str, tokens: int, pct: str) -> QWidget:
         """图例/压缩块通用行：色块 + 名称 + token 数 + 百分比。"""
@@ -318,15 +325,16 @@ class ContextBreakdownTooltip(QWidget):
             f"QFrame#ctxCompactPanel {{ background-color: {self._soft_bg}; border-radius: 8px; }}"
         )
         self._compact_title.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(11)}")
+        self._compact_mode.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(11)}")
         self._compact_note.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(11)}")
-        for tile in (self._tile_pruned, self._tile_cache):
-            tile.setStyleSheet(
-                f"QFrame#ctxStatTile {{ background-color: {self._soft_bg}; "
-                f"border: 1px solid {self._divider}; border-radius: 8px; }}"
-            )
-            tile._ctx_key.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(11)}")
-            tile._ctx_val.setStyleSheet(
-                f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(13)}"
+        self._stats_divider.setStyleSheet(f"background-color: {self._divider};")
+        for key_lb, val_lb in (
+            (self._pruned_key, self._pruned_val),
+            (self._cache_key, self._cache_val),
+        ):
+            key_lb.setStyleSheet(f"color: {self._text_secondary}; {fam} {font_size_css(12)}")
+            val_lb.setStyleSheet(
+                f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(12)}"
             )
 
     # ---------- 数据更新 ----------
@@ -397,7 +405,7 @@ class ContextBreakdownTooltip(QWidget):
         # 占比文字（变色）
         self._set_pct_text(f"{percent}%", ring_color)
         budget_txt = f"{budget:,}" if budget else "—"
-        self._usage.setText(f"已用 {used:,} · 预算 {budget_txt} tokens")
+        self._usage.setText(f"已用 {used:,} / {budget_txt} tokens")
 
         self._bar.set_theme_colors(self._track_color())
 
@@ -532,20 +540,20 @@ class ContextBreakdownTooltip(QWidget):
 
         summarized = int(compaction.get("summarized_count", 0) or 0)
         kept = int(compaction.get("kept_count", 0) or 0)
-        parts = [f"已压缩 {summarized} 条", f"保留 {kept} 条"]
+        self._compact_note.setText(f"已压缩 {summarized} 条 · 保留 {kept} 条")
         note = str(compaction.get("note", "") or "").strip()
+        mode = ""
         if note:
-            # note 形如「会话压缩 · 本地摘录」，只取后半段模式名
+            # note 形如「会话压缩 · 本地摘录」，只取后半段模式名（放面板标题行右侧）
             mode = note.split("·")[-1].strip() or note
-            parts.append(mode)
-        self._compact_note.setText(" · ".join(parts))
+        self._compact_mode.setText(mode)
 
     def _rebuild_stats(self, cache: Dict, pruned: int):
         has_pruned = pruned > 0
         if has_pruned:
-            self._tile_pruned._ctx_key.setText("工具结果截断节省")
-            self._tile_pruned._ctx_val.setText(f"{pruned:,} tokens")
-        self._tile_pruned.setVisible(has_pruned)
+            self._pruned_key.setText("工具结果截断节省")
+            self._pruned_val.setText(f"{pruned:,} tokens")
+        self._pruned_row.setVisible(has_pruned)
 
         hit = float(cache.get("hit_rate", 0) or 0)
         savings = float(cache.get("cost_savings", 0) or 0)
@@ -556,9 +564,9 @@ class ContextBreakdownTooltip(QWidget):
             parts.append(f"省 ${savings:.2f}" if savings >= 0.01 else "省 < $0.01")
         has_cache = bool(parts)
         if has_cache:
-            self._tile_cache._ctx_key.setText("缓存命中")
-            self._tile_cache._ctx_val.setText(" · ".join(parts))
-        self._tile_cache.setVisible(has_cache)
+            self._cache_key.setText("缓存命中")
+            self._cache_val.setText(" · ".join(parts))
+        self._cache_row.setVisible(has_cache)
 
         self._stats_wrap.setVisible(has_pruned or has_cache)
 
