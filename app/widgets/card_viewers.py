@@ -13795,8 +13795,15 @@ class PlainTextViewer(QWidget):
                 line-height: 1.5;
                 selection-background-color: rgba(102, 198, 255, 0.28);
             }}
-            {get_unified_scrollbar_style(6)}
         """)
+        # ⚠️ 滚动条样式必须直接设在滚动条控件上：MessageCard 的样式表
+        # （CardWidget 透明背景）存在时，text_edit 样式表里的 QScrollBar 规则
+        # 不生效（实测退回 19px 原生滚动条）。占位过宽 → 文档在残留视口宽下
+        # 折行 → 溢出 → 滚动条自锁，气泡高度按无滚动条算却显示滚动条、文字被裁。
+        sb_qss = get_unified_scrollbar_style(6)
+        for sb in (self.text_edit.verticalScrollBar(), self.text_edit.horizontalScrollBar()):
+            if sb is not None:
+                sb.setStyleSheet(sb_qss)
 
     def refresh_font(self):
         self.refresh_theme()
