@@ -96,7 +96,7 @@ def _mark_active(base: Path | None, key: str) -> None:
     except Exception:
         pass
 
-def hook(event: str, context: dict, threshold: float = 0.95) -> str:
+def hook(event: str, context: dict, threshold: float = 0.7) -> str:
     """超过阈值时登记补写提示；始终返回空串或提示文本（不向工具结果追加内容）"""
     context = context or {}
     # 子智能体不参与：交接是会话级动作，触发只会污染父会话的交接文档

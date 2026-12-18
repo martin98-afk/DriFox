@@ -9,6 +9,9 @@ from app.plugins.contracts.plugin_config import PluginConfigValues
 from app.plugins.sdk import caps_for, count_messages_tokens, resolve_context_limit, resolve_max_output_tokens
 
 
+DEFAULT_COMPACT_PERCENT = 60
+
+
 class CodexBudgetResolver:
     id = "codex"
     label = "上下文窗口预算"
@@ -18,7 +21,7 @@ class CodexBudgetResolver:
 
     def snapshot_key(self) -> tuple:
         """配置变更后，未追加消息也要重新投影 UI 用量。"""
-        read = caps_for("plugin.config.read", plugin="codex-context", surface="tool")
+        read = caps_for("plugin.config.read", plugin="system-context", surface="tool")
         config = PluginConfigValues(read() if read else {})
         return (
             self.id,
@@ -33,7 +36,7 @@ class CodexBudgetResolver:
         )
 
     def resolve(self, llm_config: dict[str, Any], system_content: str = "") -> BudgetResult:
-        read = caps_for("plugin.config.read", plugin="codex-context", surface="tool")
+        read = caps_for("plugin.config.read", plugin="system-context", surface="tool")
         config = PluginConfigValues(read() if read else {})
         return self.resolve_config(llm_config, system_content, config)
 
@@ -46,12 +49,13 @@ class CodexBudgetResolver:
         # 服务商显式声明了本次输出长度时，不能超订模型总窗口。
         if any(llm_config.get(k) for k in ("最大输出", "最大新Token", "max_tokens", "max_output_tokens")):
             effective = min(effective, max(1, window - resolve_max_output_tokens(llm_config)))
-        limit = config.get_int("codex_auto_compact_limit", 0)
+        limit = config.get_int("codex_auto_compact_limit", DEFAULT_COMPACT_PERCENT)
         unit = config.get("codex_compact_unit", "auto")
         if limit > 0 and (unit == "percent" or (unit == "auto" and limit <= 100)):
             limit = max(1, window * min(limit, 100) // 100)
         maximum = max(1, window * 9 // 10)
-        trigger = min(effective, maximum, limit if limit > 0 else maximum)
+        default_limit = max(1, window * DEFAULT_COMPACT_PERCENT // 100)
+        trigger = min(effective, maximum, limit if limit > 0 else default_limit)
         overhead = count_messages_tokens([{"role": "system", "content": system_content}]) if system_content else 0
         return BudgetResult(max(0, effective - overhead), max(0, trigger - overhead), window_tokens=effective, compact_tokens=trigger)
 

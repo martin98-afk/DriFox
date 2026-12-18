@@ -1,4 +1,4 @@
-"""Codex 的请求副本规范化，映射到 DriFox 的并行 tool_calls 消息结构。"""
+"""发送前消息规范化：配对工具调用与结果，替换不支持的媒体类型。"""
 
 from __future__ import annotations
 

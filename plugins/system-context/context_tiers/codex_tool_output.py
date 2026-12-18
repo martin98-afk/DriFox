@@ -1,14 +1,24 @@
-"""按 Codex 的历史输出预算在 UTF-8 边界保留两端，原文落盘仍由 system-context 负责。"""
+"""按 UTF-8 字节预算保留单条工具结果的首尾。
+
+截断时把完整原文落盘到会话工具结果目录，并把文件路径写回标记，模型需要细节可按路径回读。
+"""
 
 from __future__ import annotations
 
+from app.core.tools.tool_result_persister import ToolResultPersister
 from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
 from app.plugins.contracts.plugin_config import PluginConfigValues
 from app.plugins.sdk import caps_for, prune_skip_tools, tool_registry_api
 
 
-def truncate_middle(text: str, tokens: int) -> str:
-    """Codex 的标记在预算外，省略数按超出预算的字节数向上取整。"""
+def _needs_clip(text: str, tokens: int) -> bool:
+    if len(text) <= tokens:
+        return False
+    return len(text.encode("utf-8")) > tokens * 4
+
+
+def truncate_middle(text: str, tokens: int, path: str = "") -> str:
+    """保留首尾，省略数按超出预算的字节数向上取整；有文件路径时把路径写回标记。"""
     limit = tokens * 4
     if len(text) <= tokens:
         return text
@@ -18,12 +28,15 @@ def truncate_middle(text: str, tokens: int) -> str:
     head = data[: limit // 2].decode("utf-8", "ignore")
     tail = data[len(data) - limit // 2 :].decode("utf-8", "ignore")
     removed = (len(data) - limit + 3) // 4
-    return f"{head}…{removed} tokens truncated…{tail}"
+    marker = f"…{removed} tokens truncated…"
+    if path:
+        marker = f"…{removed} tokens truncated（完整内容：{path}，可用 read 分段读取）…"
+    return f"{head}{marker}{tail}"
 
 
-def _truncate_content(content, tokens: int):
+def _truncate_content(content, tokens: int, path: str = ""):
     if isinstance(content, str):
-        return truncate_middle(content, tokens)
+        return truncate_middle(content, tokens, path)
     if not isinstance(content, list):
         return content
     result = []
@@ -45,13 +58,22 @@ def _truncate_content(content, tokens: int):
     return result
 
 
+def _make_persister(view):
+    sid = str(getattr(view, "session_id", "") or "")
+    root = getattr(view, "artifact_root", None)
+    if not sid and root is None:
+        return None
+    try:
+        return ToolResultPersister(sid, app_data_root=root)
+    except Exception:
+        return None
+
+
 class CodexToolOutputTier:
     id = "codex_tool_output"
-    resolver_id = "codex"
     label = "单条工具结果限额"
-    description = "长结果优先落盘，剩余文本按 UTF-8 字节预算保留首尾，保留免裁剪工具"
+    description = "长结果优先落盘，剩余文本按 UTF-8 字节预算保留首尾并写回完整内容路径，免裁剪工具不变"
     order = 20
-    replaces = ("tool_result_shape", "tool_prune")
     stages = frozenset({STAGE_INGEST})
     cache_impact = CACHE_NONE
     preview_safe = True
@@ -62,21 +84,31 @@ class CodexToolOutputTier:
         return any(needs_tool_projection(msg) for msg in view.messages)
 
     def apply(self, view) -> TierOutcome:
-        read = caps_for("plugin.config.read", plugin="codex-context", surface="tool")
+        read = caps_for("plugin.config.read", plugin="system-context", surface="tool")
         config = PluginConfigValues(read() if read else {})
         # Codex 的 history.rs 为工具结果序列化预留额外 20%。
         tokens = max(1, config.get_int("codex_tool_tokens", 10000)) * 6 // 5
         skip = prune_skip_tools()
         api = tool_registry_api("read", module_globals=globals())
         exempt = api["is_no_prune"] if api else None
+        persister = None
         result = []
         changed = 0
         for msg in view.messages:
             name = msg.get("name", "")
+            content = msg.get("content")
             if needs_tool_projection(msg) and name not in skip and not (name and exempt and exempt(name)):
-                content = msg.get("content")
                 if not (isinstance(content, str) and "<persisted-output>" in content):
-                    text = _truncate_content(content, tokens)
+                    path = ""
+                    if isinstance(content, str) and _needs_clip(content, tokens):
+                        if persister is None:
+                            persister = _make_persister(view)
+                        if persister is not None:
+                            try:
+                                path = persister.persist_original(msg, content)
+                            except Exception:
+                                path = ""
+                    text = _truncate_content(content, tokens, path)
                     if text != content:
                         msg = {**msg, "content": text, "_context_ingested": True}
                         changed += 1

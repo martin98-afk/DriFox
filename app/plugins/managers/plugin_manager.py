@@ -1979,22 +1979,21 @@ class PluginManager:
             logger.warning(f"[PluginManager] config_schema 注册失败({plugin_name}): {e}")
             return
 
-        if plugin_name == "codex-context":
-            # Codex 参数原先保存在 system-context。首次升级时迁到所属插件，
-            # 目标已有值优先，迁移成功后清除旧副本，避免设置分叉。
+        if plugin_name == "system-context":
+            # 旧版会话上下文管理插件（codex-context）已合并进 system-context。
+            # 首次升级时迁入旧插件存储的阈值，目标已有值优先，避免用户设置丢失。
             try:
                 from app.plugins.managers.plugin_config_store import PluginConfigStore
 
                 store = PluginConfigStore()
-                codex_keys = {field.key for field in config_schema.fields}
-                legacy = store.stored_values("system-context")
+                schema_keys = {field.key for field in config_schema.fields}
+                legacy = store.stored_values("codex-context")
                 current = store.stored_values(plugin_name)
-                moved = {key: value for key, value in legacy.items() if key in codex_keys and key not in current}
+                moved = {key: value for key, value in legacy.items() if key in schema_keys and key not in current}
                 if moved and store.set_values(plugin_name, moved):
-                    store.set_values("system-context", {key: None for key in moved})
-                    logger.info(f"[PluginManager] 已迁移 {len(moved)} 个 Codex 上下文设置到 codex-context")
+                    logger.info(f"[PluginManager] 已迁移 {len(moved)} 个旧会话上下文管理设置到 system-context")
             except Exception as e:
-                logger.warning(f"[PluginManager] Codex 上下文设置迁移失败（不影响插件加载）: {e}")
+                logger.warning(f"[PluginManager] 旧会话上下文设置迁移失败（不影响插件加载）: {e}")
 
         # 自动设置卡：扫描期只登记，不 import UI 链（见 __init__ 的 _pending_config_cards
         # 注释）。真正的 UIPluginRegistry.register_settings_card 由 replay_config_cards()

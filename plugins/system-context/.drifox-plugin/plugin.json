@@ -5,16 +5,21 @@
   },
   "name": "system-context",
   "display_name": {
-      "zh": "上下文瘦身"
+    "zh": "上下文管理"
   },
-  "description": "工具结果入库时先规范化，超长内容落盘并保留可回读的预览。可在上下文流水线加入日志与搜索提取、重复折叠、历史任务整理和发送前敏感信息检查。",
-  "version": "2.4.0",
+  "description": "管理上下文窗口预算、会话历史压缩与工具结果入库处理：规范化、JSON 骨架化（省略内容逐段落盘可回读）和单条工具结果限额。可在上下文流水线加入长结果落盘、日志与搜索提取、重复折叠、历史任务整理和发送前敏感信息检查。",
+  "version": "3.0.0",
   "author": {
     "name": "DriFoxx Team"
   },
   "homepage": "https://github.com/martin98-afk/DriFox",
   "license": "GPL-3.0-or-later",
   "type": "system",
+  "api_version": 2,
+  "capabilities": [
+    "tool.read",
+    "plugin.config.read"
+  ],
   "components": {
     "context_tiers": true,
     "budget_resolvers": true
@@ -57,15 +62,6 @@
         "description": "由上下文工作台保存的预算策略、处理层顺序和停用项。请勿手动编辑。"
       },
       {
-        "key": "tool_result_max_len",
-        "label": "截断阈值（字符）",
-        "type": "number",
-        "default": "0",
-        "min": 0,
-        "max": 1000000,
-        "description": "单条工具结果超过此长度即头尾截断。填 0 表示按模型上下文容量自动放大（8K~24K，推荐）"
-      },
-      {
         "key": "single_result_threshold",
         "label": "落盘阈值（字符）",
         "type": "number",
@@ -93,22 +89,103 @@
         "description": "单条消息内工具结果合计超过此长度时，按大小排序落盘最大的几个"
       },
       {
-        "key": "error_keep_multiplier",
-        "label": "错误结果保留倍数",
-        "type": "number",
-        "default": "4",
-        "min": 1,
-        "max": 100,
-        "description": "工具报错的结果（success=false）截断阈值按此倍数放宽，错误栈优先保留；填 1 关闭保护"
-      },
-      {
         "key": "json_shape_max_chars",
         "label": "JSON 骨架化阈值（字符）",
         "type": "number",
         "default": "8000",
         "min": 1000,
         "max": 100000,
-        "description": "超过此长度的 JSON 工具结果保留结构骨架（键名、数组头尾、长串截断），输出仍是合法 JSON"
+        "description": "超过此长度的 JSON 工具结果保留结构骨架（键名、数组头尾、长串截断），每段省略内容分别落盘并把路径写回结果"
+      },
+      {
+        "key": "codex_effective_percent",
+        "label": "有效窗口（%）",
+        "type": "number",
+        "default": "95",
+        "min": 1,
+        "max": 100,
+        "description": "为输出和协议开销预留空间。",
+        "pipeline": {"group": "上下文窗口", "role": "capacity", "scale": "percent", "of": "window"}
+      },
+      {
+        "key": "codex_compact_unit",
+        "label": "压缩线单位",
+        "type": "select",
+        "default": "auto",
+        "options": {"auto": "自动（1–100 为百分比）", "percent": "原始窗口 %", "tokens": "Token"},
+        "description": "自动模式下大于 100 按 Token 计。小额绝对值请明确选择 Token。",
+        "pipeline": {"group": "上下文窗口", "role": "plain"}
+      },
+      {
+        "key": "codex_auto_compact_limit",
+        "label": "自动压缩线",
+        "type": "number",
+        "default": "60",
+        "min": 0,
+        "max": 10000000,
+        "description": "默认原始窗口的 60%；填 0 也按 60%。受有效窗口与 90% 上限约束。",
+        "pipeline": {"group": "上下文窗口", "role": "line", "style": "compact", "scale": "auto", "of": "window", "unit_field": "codex_compact_unit"}
+      },
+      {
+        "key": "codex_compact_reserve_percent",
+        "label": "压缩后为续轮留空（%）",
+        "type": "number",
+        "default": "25",
+        "min": 0,
+        "max": 90,
+        "description": "给摘要和后续追问预留空间。"
+      },
+      {
+        "key": "codex_tool_tokens",
+        "label": "单条工具结果（估算 Token）",
+        "type": "number",
+        "default": "10000",
+        "min": 1,
+        "max": 1000000,
+        "description": "按 UTF-8 字节预算保留首尾，截断时把完整原文落盘并在标记中写回路径。"
+      },
+      {
+        "key": "codex_recent_tokens",
+        "label": "保留近期完整回合（Token）",
+        "type": "number",
+        "default": "24000",
+        "min": 0,
+        "max": 1000000,
+        "description": "从近到远保留完整回合。"
+      },
+      {
+        "key": "codex_summary_parts",
+        "label": "单次压缩最多摘要请求数",
+        "type": "number",
+        "default": "3",
+        "min": 1,
+        "max": 8,
+        "description": "历史过长时按顺序分段摘要。"
+      },
+      {
+        "key": "codex_user_tokens",
+        "label": "保留历史用户原文（Token）",
+        "type": "number",
+        "default": "20000",
+        "min": 0,
+        "max": 1000000,
+        "description": "从近到远保留用户输入。"
+      },
+      {
+        "key": "codex_summary_tokens",
+        "label": "摘要上限（Token）",
+        "type": "number",
+        "default": "2048",
+        "min": 64,
+        "max": 64000,
+        "description": "按剩余窗口自动缩小摘要长度。"
+      },
+      {
+        "key": "codex_model_summary",
+        "label": "使用当前模型生成摘要",
+        "type": "bool",
+        "default": true,
+        "description": "关闭后使用本地摘录，不额外调用模型。"
       }
     ]
   }
