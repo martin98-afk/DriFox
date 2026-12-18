@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from typing import Any, Callable, cast
 
 import orjson
 
@@ -36,21 +37,23 @@ class AgentThreadStore:
         self.owner = owner
         self.ready = False
 
-    def execute(self, sql, params=()):
+    def execute(self, sql: str, params: tuple = ()) -> Any:
         verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
         write = getattr(self.db, "execute_immediate", None)
         if verb in {"INSERT", "UPDATE", "DELETE", "REPLACE"} and callable(write):
-            ok, result = write(sql, params)
+            writer = cast(Callable[[str, tuple], tuple[bool, Any]], write)
+            ok, result = writer(sql, params)
         else:
             ok, result = self.db.execute(sql, params)
         if not ok:
             raise RuntimeError(f"子线程存储失败: {result}")
         return result
 
-    def execute_many(self, statements):
+    def execute_many(self, statements: list[tuple[str, tuple]]) -> Any:
         batch = getattr(self.db, "execute_batch_immediate", None)
         if callable(batch):
-            ok, result = batch(statements)
+            writer = cast(Callable[[list[tuple[str, tuple]]], tuple[bool, Any]], batch)
+            ok, result = writer(statements)
             if not ok:
                 raise RuntimeError(f"子线程存储失败: {result}")
             return result
