@@ -208,3 +208,24 @@ def test_ui_updates_commit_before_close_and_do_not_duplicate_partial(store, monk
     window._session_switched = False
     window._persist_stream_piece("content", "临时")
     assert store._db._conn.total_changes == changes
+
+
+def test_no_changes_do_not_rewrite_session_or_metadata(store):
+    record = {
+        "session_id": "same", "messages": [{"role": "user", "content": "问题"}],
+        "title": "标题", "pinned": True, "project": "项目",
+    }
+    repo = store.session_repo
+    assert repo.save(record)
+    conn = store._db._conn
+    before = conn.total_changes
+    old = conn.execute("SELECT messages, updated_at FROM sessions").fetchone()
+    assert repo.save(record)
+    assert repo.update_title("same", "标题")
+    assert repo.update_project("same", "项目")
+    assert repo.update_pinned("same", True)
+    assert conn.total_changes == before
+    assert conn.execute("SELECT messages, updated_at FROM sessions").fetchone() == old
+    assert repo.update_title("same", "新标题")
+    assert conn.total_changes == before + 1
+    assert conn.execute("SELECT messages FROM sessions").fetchone()[0] == old[0]

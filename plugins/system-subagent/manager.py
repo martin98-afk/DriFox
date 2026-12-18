@@ -116,6 +116,7 @@ class SubAgentTaskStore:
     def __init__(self, db: Any):
         self._db = db
         self._table = db.table(self.TABLE_SUFFIX) if db is not None else ""
+        self._events = db.table("agent_events") if db is not None else ""
         self._ready = False
         self._warned = False
 
@@ -153,10 +154,12 @@ class SubAgentTaskStore:
         logs: Optional[List[Dict]] = None,
         summary: Optional[Dict] = None,
         session_id: str = "",
-    ) -> None:
-        """全量 upsert（与旧 SessionStore.save_subagent_task 同语义）。"""
+        *,
+        event_logs: bool = False,
+    ) -> bool:
+        """任务表只保存状态和摘要。持久线程的日志由事件表提供，旧任务仍兼容 JSON。"""
         if not self.ensure():
-            return
+            return False
         now = self._now()
         ok, err = self._db.execute(
             f"INSERT INTO {self._table} (task_id, agent_name, task_description, session_id, status, "
@@ -164,7 +167,10 @@ class SubAgentTaskStore:
             "ON CONFLICT(task_id) DO UPDATE SET agent_name=excluded.agent_name, "
             "task_description=excluded.task_description, session_id=excluded.session_id, "
             "status=excluded.status, result=excluded.result, error=excluded.error, "
-            "logs=excluded.logs, summary=excluded.summary, updated_at=excluded.updated_at",
+            "logs=excluded.logs, summary=excluded.summary, updated_at=excluded.updated_at "
+            "WHERE agent_name IS NOT excluded.agent_name OR task_description IS NOT excluded.task_description "
+            "OR session_id IS NOT excluded.session_id OR status IS NOT excluded.status OR result IS NOT excluded.result "
+            "OR error IS NOT excluded.error OR logs IS NOT excluded.logs OR summary IS NOT excluded.summary",
             (
                 task_id,
                 agent_name or "",
@@ -173,14 +179,15 @@ class SubAgentTaskStore:
                 status or "",
                 result or "",
                 error or "",
-                orjson.dumps(list(logs or ())).decode(),
-                orjson.dumps(summary or {}).decode(),
+                None if event_logs else orjson.dumps(list(logs or ()), option=orjson.OPT_SORT_KEYS).decode(),
+                orjson.dumps(summary or {}, option=orjson.OPT_SORT_KEYS).decode(),
                 now,
                 now,
             ),
         )
         if not ok:
             logger.warning(f"[SubAgentManager] 任务落库失败 {task_id}: {err}")
+        return ok
 
     def update_status(
         self,
@@ -190,29 +197,36 @@ class SubAgentTaskStore:
         error: Optional[str] = None,
         logs: Optional[List[Dict]] = None,
         summary: Optional[Dict] = None,
-    ) -> None:
-        """部分更新（None 字段不覆盖，与旧语义一致）。"""
+        *,
+        event_logs: bool = False,
+    ) -> bool:
+        """未传入的字段不覆盖。重复提交成功返回，但不刷新 updated_at。"""
         if not self.ensure():
-            return
-        columns = {"result": result, "error": error}
-        sets = ["status = ?", "updated_at = ?"]
-        params: List[Any] = [status or "", self._now()]
-        if logs is not None:
-            sets.append("logs = ?")
-            params.append(orjson.dumps(list(logs)).decode())
+            return False
+        values = {"status": status or ""}
+        if event_logs:
+            values["logs"] = None
+        elif logs is not None:
+            values["logs"] = orjson.dumps(list(logs), option=orjson.OPT_SORT_KEYS).decode()
         if summary is not None:
-            sets.append("summary = ?")
-            params.append(orjson.dumps(summary).decode())
-        for name, value in columns.items():
-            if value is not None:
-                sets.append(f"{name} = ?")
-                params.append(value)
-        params.append(task_id)
-        ok, affected = self._db.execute(f"UPDATE {self._table} SET {', '.join(sets)} WHERE task_id = ?", tuple(params))
+            values["summary"] = orjson.dumps(summary, option=orjson.OPT_SORT_KEYS).decode()
+        if result is not None:
+            values["result"] = result
+        if error is not None:
+            values["error"] = error
+        sets = ", ".join(f"{key}=?" for key in values)
+        changes = " OR ".join(f"{key} IS NOT ?" for key in values)
+        ok, affected = self._db.execute(
+            f"UPDATE {self._table} SET {sets},updated_at=? WHERE task_id=? AND ({changes})",
+            (*values.values(), self._now(), task_id, *values.values()),
+        )
         if not ok:
             logger.warning(f"[SubAgentManager] 任务状态落库失败 {task_id}: {affected}")
-        elif affected == 0:
+            return False
+        if not affected and not self._db.query(f"SELECT 1 FROM {self._table} WHERE task_id=?", (task_id,)):
             logger.warning(f"[SubAgentManager] 零行更新（行不存在或已被并发清除）task_id={task_id} status={status}")
+            return False
+        return True
 
     def get(self, task_id: str) -> Optional[Dict]:
         if not self.ensure():
@@ -239,8 +253,7 @@ class SubAgentTaskStore:
         ok, count = self._db.execute(f"DELETE FROM {self._table} WHERE updated_at < ?", (cutoff,))
         return int(count) if ok and isinstance(count, int) else 0
 
-    @staticmethod
-    def _row_to_task(row: Dict) -> Dict:
+    def _row_to_task(self, row: Dict) -> Dict:
         def _load(raw: Any, default: Any) -> Any:
             if isinstance(raw, (str, bytes)):
                 try:
@@ -249,6 +262,15 @@ class SubAgentTaskStore:
                     return default
             return raw if isinstance(raw, type(default)) else default
 
+        logs = _load(row.get("logs"), [])
+        if row.get("logs") is None:
+            # 只读取执行器写入的运行日志，排除控制事件和追问输入。
+            entries = self._db.query(
+                f"SELECT payload FROM {self._events} WHERE turn_id=? AND kind NOT IN ('status','input') "
+                "ORDER BY seq DESC LIMIT 200",
+                (row.get("task_id", ""),),
+            )
+            logs = [_load(item["payload"], {}) for item in reversed(entries)]
         return {
             "task_id": row.get("task_id", ""),
             "agent_name": row.get("agent_name", ""),
@@ -257,7 +279,7 @@ class SubAgentTaskStore:
             "status": row.get("status", ""),
             "result": row.get("result", ""),
             "error": row.get("error", ""),
-            "logs": _load(row.get("logs"), []),
+            "logs": logs,
             "summary": _load(row.get("summary"), {}),
             "created_at": row.get("created_at", ""),
             "updated_at": row.get("updated_at", ""),
@@ -427,7 +449,7 @@ class SubAgentManager(QObject):
                     logs = executor.get_logs()
                 if executor and hasattr(executor, "get_summary"):
                     summary = executor.get_summary()
-            self._task_store.save(
+            saved = self._task_store.save(
                 task_id,
                 agent_name,
                 task_description,
@@ -437,8 +459,9 @@ class SubAgentManager(QObject):
                 logs or [],
                 summary or {},
                 session_id=session_id or self._current_session_id,
+                **({"event_logs": True} if self.thread_store is not None else {}),
             )
-            return True
+            return saved is not False
         except Exception as e:
             logger.error(f"[SubAgentManager] 保存任务到数据库失败: {e}")
             return False
@@ -1305,6 +1328,7 @@ class SubAgentManager(QObject):
         if action == "history":
             return {
                 "thread": row,
+                "partial_reply": store.partial_reply(run_id),
                 "events": store.history(
                     row["session_id"],
                     thread_id,
@@ -1627,8 +1651,12 @@ class SubAgentManager(QObject):
         # 保留运行期最后写入的 tool_call_count/elapsed_seconds，避免被清空
         if self._task_store is not None:
             try:
-                self._task_store.update_status(task_id, "finished", result, final_error, logs, summary)
-                self._archived_frozen.add(task_id)  # [B2] 归档落库成功 → 冻结
+                saved = self._task_store.update_status(
+                    task_id, "finished", result, final_error, logs, summary,
+                    **({"event_logs": True} if self.thread_store is not None else {}),
+                )
+                if saved is not False:
+                    self._archived_frozen.add(task_id)
             except Exception as e:
                 logger.warning(f"[SubAgentManager] mark_task_finished 落库失败: {e}")
 

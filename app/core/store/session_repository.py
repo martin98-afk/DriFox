@@ -1640,50 +1640,36 @@ class SessionRepository:
             logger.error(f"[SessionRepository] delete_session 异常: {e}")
             return False
 
-    def update_title(self, session_id: str, title: str) -> bool:
-        """更新会话标题"""
-        if not self.is_initialized:
+    def _update_metadata(self, session_id: str, field: str, value: Any) -> bool:
+        """相同值视为成功，保留原更新时间。字段只能由以下三个入口指定。"""
+        if not self.is_initialized or field not in ("title", "project", "pinned"):
+            return False
+        try:
+            with self._db.atomic_write() as conn:
+                row = conn.execute(f"SELECT {field} FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                if row is None:
+                    return False
+                if row[0] != value:
+                    if field == "pinned":
+                        conn.execute("UPDATE sessions SET pinned=? WHERE session_id=?", (value, session_id))
+                    else:
+                        conn.execute(
+                            f"UPDATE sessions SET {field}=?, updated_at=? WHERE session_id=?",
+                            (value, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), session_id),
+                        )
+            return True
+        except Exception as e:
+            logger.error(f"[SessionRepository] 更新会话 {field} 失败: {e}")
             return False
 
-        try:
-            success, _ = self._execute(
-                f"UPDATE {self.TABLE_NAME} SET title = ?, updated_at = ? WHERE session_id = ?",
-                (title, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), session_id),
-            )
-            return success
-        except Exception as e:
-            logger.error(f"[SessionRepository] update_title 异常: {e}")
-            return False
+    def update_title(self, session_id: str, title: str) -> bool:
+        return self._update_metadata(session_id, "title", title)
 
     def update_project(self, session_id: str, project: str) -> bool:
-        """更新会话的项目归属"""
-        if not self.is_initialized:
-            return False
-
-        try:
-            success, rowcount = self._execute(
-                f"UPDATE {self.TABLE_NAME} SET project = ?, updated_at = ? WHERE session_id = ?",
-                (project, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), session_id),
-            )
-            return bool(success) and int(rowcount or 0) > 0
-        except Exception as e:
-            logger.error(f"[SessionRepository] update_project 异常: {e}")
-            return False
+        return self._update_metadata(session_id, "project", project)
 
     def update_pinned(self, session_id: str, pinned: bool) -> bool:
-        """更新会话置顶标记（只写 pinned 列，不动 messages blob）"""
-        if not self.is_initialized:
-            return False
-        try:
-            success, result = self._execute(
-                f"UPDATE {self.TABLE_NAME} SET pinned = ? WHERE session_id = ?",
-                (1 if pinned else 0, session_id),
-            )
-            # rowcount==0 说明 session_id 不存在（UPDATE 语法成功但不命中行）
-            return bool(success) and int(result or 0) > 0
-        except Exception as e:
-            logger.error(f"[SessionRepository] update_pinned 异常: {e}")
-            return False
+        return self._update_metadata(session_id, "pinned", int(bool(pinned)))
 
     def archive_by_project(self, project: str) -> int:
         """归档指定项目的所有会话（单条 SQL，避免 N+1 查询）"""

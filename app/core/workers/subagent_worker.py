@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Dict, List, Optional
@@ -235,8 +236,7 @@ class SubAgentExecutor(QThread):
         self._last_activity_time: float = time.time()  # 最后活跃时间戳（日志/API/工具），供外部 stall 检测
         # 日志存储: [{"type": "progress"|"thinking"|"ai_response"|"tool_call"|"tool_result"|"finish", "content": str, "timestamp": float}]
         # [T-005C] 有界窗口：原实现无上限 append（长任务 1000+ 条 × ≤2KB 常驻）。
-        # _logs 目前只被 get_logs()（当前无调用方）与 _log_store_callback（无注入点）
-        # 消费，属纯内存累积；保留尾部 200 条供未来 UI 读取。
+        # 运行时仅保留最近 200 条，持久化历史从子线程事件读取。
         self._logs: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=200)
         self._tool_call_count = 0
         self._log_store_callback = None  # 日志存储回调
@@ -847,7 +847,10 @@ class SubAgentExecutor(QThread):
             # 没有工具调用，直接返回结果（提前有结果了）
             if not tool_calls:
                 if store is not None:
-                    store.checkpoint(self.task_id, [*current_messages, {"role": "assistant", "content": response_content}])
+                    reply = {"role": "assistant", "content": response_content}
+                    if current_reasoning:
+                        reply["reasoning_content"] = current_reasoning
+                    store.checkpoint(self.task_id, [*current_messages, reply])
                 # 【修复】将 reasoning_content 以 <think> 标签嵌入结果文本，
                 # 前端 _inject_think_cards 会自动渲染为可折叠思考块
                 if current_reasoning:
@@ -1614,17 +1617,21 @@ class SubAgentExecutor(QThread):
                 tool_calls.append(tc)
             return tc
 
+        # 每次重建网络流都有独立标识。旧请求的半截内容不会拼进重试结果。
+        store = getattr(self, "thread_store", None)
+        attempt = uuid.uuid4().hex if store is not None else ""
         for ev in events:
             if self._is_cancelled:
                 logger.info("[SubAgentWorker] 流式聚合被取消")
                 raise RuntimeError("cancelled")
             etype = getattr(ev, "type", "")
-            if etype == "content_delta":
+            if etype in ("content_delta", "reasoning_delta"):
                 if ev.text:
-                    content_parts.append(ev.text)
-            elif etype == "reasoning_delta":
-                if ev.text:
-                    reasoning_parts.append(ev.text)
+                    is_text = etype == "content_delta"
+                    if store is not None:
+                        field = "content" if is_text else "reasoning_content"
+                        store.append_part(self.task_id, attempt, field, ev.text)
+                    (content_parts if is_text else reasoning_parts).append(ev.text)
             elif etype == "tool_call_begin":
                 tc_id = ev.tool_call_id or ""
                 if not tc_id:
