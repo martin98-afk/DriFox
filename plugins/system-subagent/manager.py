@@ -473,6 +473,20 @@ class SubAgentManager(QObject):
 
     # ========== 日志活力度 Stall 检测 ==========
 
+    def _with_partial_reply_logs(self, task_id: str, logs: List[Dict], status: str) -> List[Dict]:
+        """任务异常结束时把已落库的流式片段补入历史卡片日志。"""
+        if self.thread_store is None or status in {"running", "paused", "stopping"}:
+            return logs
+        partial = self.thread_store.partial_reply(task_id)
+        if not partial:
+            return logs
+        result = list(logs or [])
+        for field, log_type in (("reasoning_content", "thinking"), ("content", "ai_response")):
+            content = _cap_text(partial.get(field, ""), 10000, "内容")
+            if content:
+                result.append({"type": log_type, "content": content, "_partial": True})
+        return result
+
     def start_stall_detector(self):
         """启动 stall 检测定时器（默认在 SubAgentManager 初始化时未启动，由外部调用）"""
         if not self._stall_timer.isActive():
@@ -1707,6 +1721,7 @@ class SubAgentManager(QObject):
                     self.thread_store.find_turn(db_task.get("session_id", ""), task_id) if self.thread_store else None
                 )
                 status = turn["status"] if turn else db_task.get("status", "unknown")
+                logs = self._with_partial_reply_logs(task_id, db_task.get("logs", []), status)
                 summary["status"] = status
                 # 确保 task_description 在 summary 中
                 if not summary.get("task_description"):
@@ -1717,7 +1732,7 @@ class SubAgentManager(QObject):
                 return {
                     "task_id": task_id,
                     "summary": summary,
-                    "logs": db_task.get("logs", []),
+                    "logs": logs,
                     "found": True,
                     "status": status,
                     "agent_name": db_task.get("agent_name", ""),
@@ -1774,6 +1789,7 @@ class SubAgentManager(QObject):
                     summary["display_name"] = self._preset_label(row.get("agent_name") or summary.get("agent_name", ""))
                 turn = self.thread_store.find_turn(session_id, row["task_id"]) if self.thread_store else None
                 status = turn["status"] if turn else row.get("status", "")
+                logs = self._with_partial_reply_logs(row["task_id"], row.get("logs", []), status)
                 summary["status"] = status
                 summary.setdefault("task_id", row["task_id"])
                 summary.setdefault("agent_name", row.get("agent_name", ""))
@@ -1784,7 +1800,7 @@ class SubAgentManager(QObject):
                     "found": True,
                     "task_id": row["task_id"],
                     "agent_name": row.get("agent_name", ""),
-                    "logs": row.get("logs", []),
+                    "logs": logs,
                     "summary": summary,
                     "status": status,
                     "session_id": row.get("session_id", ""),

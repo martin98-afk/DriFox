@@ -1086,6 +1086,14 @@ def test_stream_recovery_after_disconnect_keeps_retries_separate(store, manager,
     )
     assert history.success
     assert history.content["partial_reply"]["content"] == "新新"
+    assert manager._task_store.save(
+        "first", "explore", "question", status="running", session_id="session", event_logs=True
+    )
+    assert fresh.finish("first", "error", "network")
+    recovered_logs = manager.get_task_logs("first")["logs"]
+    assert recovered_logs[-2]["content"] == "thinking"
+    assert recovered_logs[-1]["content"] == "新新"
+    assert recovered_logs[-1]["_partial"] is True
     fresh.checkpoint("first", prompt + [{"role": "assistant", "content": "完成"}])
     assert fresh.partial_reply("first") is None
 
