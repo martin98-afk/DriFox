@@ -121,7 +121,8 @@ class APIHistoryManager:
 
     def _persist_session(self, session_record: Dict) -> None:
         if self._session_store and self._session_store.is_initialized:
-            self._session_store.save_session(session_record)
+            if not self._session_store.save_session(session_record):
+                raise OSError("本地 API 会话写入失败")
 
     @staticmethod
     def _materialize_session_messages(record_src: Dict) -> Dict:
@@ -518,12 +519,14 @@ class APISessionHandler:
             return callback
 
         worker_callbacks = {
+            "user_added": make_callback("user_added"),
             "content_received": make_callback("content"),
             "reasoning_content_received": make_callback("reasoning"),
             "tool_call_started": make_callback("tool_call_started"),
             "tool_result_received": make_callback("tool_result"),
             "error_occurred": make_callback("error"),
             "finished_with_content": make_callback("stream_finished"),
+            "messages_updated": make_callback("messages_updated"),
             "finished_with_messages": make_callback("messages_updated"),
             "question_asked": make_callback("question"),
             "permission_approval_requested": make_callback("permission"),
@@ -575,11 +578,22 @@ class APISessionHandler:
 
     def _handle_engine_event(self, stream_id: str, event_name: str, *args, **kwargs) -> None:
         ctx = self._active_streams.get(stream_id)
-        if not ctx or not ctx.is_active:
+        if not ctx or (not ctx.is_active and event_name != "messages_updated"):
             return
 
         event_data = {"stream_id": stream_id, "event": event_name}
 
+        if event_name == "user_added":
+            self._persist_current_session_from_engine(ctx.engine)
+            return
+        if event_name in ("content", "reasoning") and args and args[0]:
+            from app.plugins.contracts.storage import SessionStreamCapability
+
+            store = getattr(self.history_manager, "_session_store", None)
+            if isinstance(store, SessionStreamCapability):
+                field = "content" if event_name == "content" else "reasoning_content"
+                if not store.append_stream_part(ctx.session_id, field, args[0], "", ""):
+                    logger.error(f"[GatewayLocal] 流式片段未提交 {ctx.session_id}")
         if event_name == "content" and args:
             piece = args[0] if args else ""
             ctx.append_content(piece)
@@ -651,6 +665,7 @@ class APISessionHandler:
                 session = ctx.engine._session_manager.get_current_session()
                 if session:
                     session.set_messages(messages, preserve_compaction=True)
+                    self._persist_current_session_from_engine(ctx.engine)
                     logger.debug(f"[GatewayLocal] 消息已更新到 session: {len(messages)} 条")
             return
 

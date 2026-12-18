@@ -908,6 +908,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     x_idx = message.get("_x_idx")
     if isinstance(x_idx, int) and not isinstance(x_idx, bool):
         normalized["_x_idx"] = x_idx
+        if isinstance(message.get("_x_ref"), str):
+            normalized["_x_ref"] = message["_x_ref"]
 
     # 消息身份快照（发送者头像 + 名称）。与 `_x_idx` 同理：白名单外字段会被
     # 本函数剥掉，而身份必须随消息落库并在历史加载后原样回显（切助手不改写旧消息）。

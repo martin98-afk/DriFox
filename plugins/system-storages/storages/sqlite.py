@@ -77,6 +77,9 @@ class SqliteStorageEngine:
     # ---------- 消费方方法（history_manager / memory_manager / session_handler 调用集，
     # 委托 SessionStore 同名方法，行为零变化） ----------
 
+    def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool:
+        return self._repo.append_stream_part(session_id, field, piece, model, config)
+
     def save_session(self, session: dict) -> bool:
         return self._store.save_session(session)
 

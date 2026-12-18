@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 
+from app.core.store import message_log
 from app.core.store.serde import deserialize, serialize
 
 # 落库时 first_user_msg 的存储上限。团队首问预览只取前 50 字符，留 500 是为了
@@ -56,6 +57,7 @@ def merge_extras_into(messages: List[Any], extras: Dict[int, Dict[str, Any]]) ->
     for i, patch in extras.items():
         if 0 <= i < len(messages) and isinstance(messages[i], dict):
             messages[i].update(patch)
+            messages[i].pop("_x_ref", None)
     return messages
 
 
@@ -549,7 +551,7 @@ def _backfill_offload_light_messages_impl(messages: List[Any], session_id: str, 
             light_pairs.append((i, msg))
     if not light_pairs:
         return messages, False
-    idxs = [i for i, _ in light_pairs]
+    idxs = [msg[OFFLOAD_IDX_FIELD] for _, msg in light_pairs]
     try:
         extras = repo.load_extras_for_session(session_id, idxs)
     except Exception as e:  # noqa: BLE001 — 查询失败不阻塞保存
@@ -566,7 +568,7 @@ def _backfill_offload_light_messages_impl(messages: List[Any], session_id: str, 
     repaired = 0
     missing_rows: list[int] = []
     for i, msg in light_pairs:
-        patch = extras.get(i)
+        patch = extras.get(msg[OFFLOAD_IDX_FIELD])
         if not patch:
             missing_rows.append(i)
             continue
@@ -638,18 +640,14 @@ class SessionRepository:
             db_manager: DatabaseManager 实例
         """
         self._db = db_manager
-        # 内容地址缓存：session_id -> (message_count, last_msg_hash)
-        # 用于跳过内容未变的重复持久化，节省全量序列化+zstd压缩开销
-        self._content_hash_cache: Dict[str, tuple] = {}
+        # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
+        self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
         # [E10] extras 行集基线缓存：session_id -> {(msg_idx, field): 指纹}，最近使用的会话排在末尾
         # _write_extras 差异 upsert 的比对基线（流式拍 extras 集合不变 → 0 写 SQL）。
         # 缓存缺失（重启首拍/写入失败）→ 退化为旧全删全插并重建基线；delete 清理。
         # DB extras 仅本仓储写（唯一 INSERT 点），单实例下行集缓存与 DB 一致。
         self._extras_written: OrderedDict[str, dict[tuple[int, str], bytes]] = OrderedDict()
-        # 保护 _content_hash_cache 的读写原子性。
-        # Gateway（异步写入）+ UI（同步 save）跨线程访问同一缓存时，
-        # 裸 dict 的复合判断+赋值在 GIL 释放窗口内可能丢失更新或脏命中，
-        # 导致两个线程都走昂贵的 serialize+INSERT OR REPLACE 路径。
+        # 提交后才发布缓存，同一仓储的并发写入须串行。
         # RLock 而非 Lock：get() 可能在持锁状态下再次访问缓存。
         self._cache_lock = RLock()
 
@@ -663,7 +661,7 @@ class SessionRepository:
             return False, "数据库未初始化"
         return self._db.execute_sql(sql, params)
 
-    def _row_to_session(self, row, keep_raw_blob: bool = False) -> Dict:
+    def _row_to_session(self, row, keep_raw_blob: bool = False, *, full: bool = False) -> Dict:
         """将数据库行转换为会话字典。
         keep_raw_blob：额外带出库内 messages 原始字节（键 ``_raw_messages_blob``）。
         旧图 blob 迁移的 CAS 条件必须是库内那一份字节 —— 键序 / 压缩器版本任一
@@ -686,14 +684,20 @@ class SessionRepository:
         compaction_state = {}
         compaction_cache = {}
 
-        try:
-            msg_raw = d.get("messages")
-            if isinstance(msg_raw, (str, bytes)):
+        msg_raw = d.get("messages")
+        if head := message_log.revision(msg_raw):
+            with self._db._read_lock:
+                messages = message_log.read_messages(
+                    self._db._conn, d["session_id"], head, KEEP_RECENT_ROUNDS, full=full
+                )
+        elif isinstance(msg_raw, (str, bytes)):
+            try:
                 messages = deserialize(msg_raw) or []
-            elif isinstance(msg_raw, list):
-                messages = msg_raw
-        except Exception as e:
-            logger.warning(f"Failed to deserialize session messages: {e}")
+            except Exception as e:
+                # 仍允许查看元数据；写路径严格解码，禁止用空列表覆盖损坏的历史。
+                logger.warning(f"Failed to deserialize session messages: {e}")
+        elif isinstance(msg_raw, list):
+            messages = msg_raw
 
         try:
             state_raw = d.get("compaction_state")
@@ -760,95 +764,105 @@ class SessionRepository:
             )
         return result
 
+    def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool:
+        try:
+            with self._db.atomic_write() as conn:
+                message_log.append_part(conn, session_id, field, piece, model, config)
+            return True
+        except Exception as e:
+            logger.error(f"[SessionRepository] 流式片段提交失败 {session_id}: {e}")
+            return False
+
     def save(self, session: Dict) -> bool:
-        """
-        原子性保存单个会话（带内容去重，内容未变时跳过序列化和写盘）
-
-        Args:
-            session: 会话数据字典
-
-        Returns:
-            bool: 保存是否成功
-        """
-        if not self.is_initialized:
-            logger.warning("[SessionRepository] 未初始化，无法保存")
+        """序列化同一仓储的写入。提交失败时不发布新基线，允许原样重试。"""
+        sid = session.get("session_id")
+        if not sid or not self.is_initialized or "messages" not in session:
             return False
-
-        session_id = session.get("session_id")
-        if not session_id:
-            logger.warning("[SessionRepository] session_id 不能为空")
-            return False
-
-        # 增量内容指纹：消息流式过程中只追加/修改最后一条消息，
-        # 用 (len, 末条轻量指纹) 二元组替代 hash(str(全量)) 避免 O(n) 字符串化。
-        # 对于"修改历史消息"的非常规场景（如 compaction），后续 serialize 会覆盖写入。
-        # 🛡️ R5（T3）：元组追加 team_members 指纹——消息未变但快照变了
-        # （如 join 新成员后 _get_team_members_snapshot_json 内容更新）时
-        # hash 不同不跳过，保证新快照落库（否则恢复仍丢新成员）。
-        # [PERF] 末条指纹走 _light_msg_fingerprint：原 `hash(str(last_msg))` 在
-        # 末条含大 tool_result/base64 时每次保存都全量复制 1MB 级文本。轻量版
-        # 只取字段数 + 每字段递归内容哈希（字符串取长度 + 首尾 2KB）。
-        # 极端结构（depth>6 / nodes>2000）降级为长度 + 头/中/尾各 1KB 采样，
-        # 仅采样间隙内变化可能碰撞 → 本次写盘被跳过；
-        # 后续变化会整篇补写，但崩溃窗口内的变更会丢（详见函数 docstring）。
-        messages = session.get("messages", [])
-        if messages:
-            last_msg = messages[-1]
-            content_key = (len(messages), _light_msg_fingerprint(last_msg))
-        else:
-            content_key = (0, 0)
-        content_key = content_key + (hash(session.get("team_members") or ""),)
-        # 持锁读 cache：判断是否可跳过序列化+写盘。
-        # 锁粒度最小（仅 cache 读 / 写），不阻塞后续长时间的 serialize+SQL。
         with self._cache_lock:
-            cached = self._content_hash_cache.get(session_id)
-            if cached is not None and cached == content_key:
-                return True  # 消息未变，跳过昂贵的序列化+压缩+写盘
-
-        # message_extras：提取剥离字段（不就地修改 session.messages）
-        # [T2f 修复 c] 前置自愈：轻量剥离消息（带 _x_idx 无字段）先回填 extras
-        backfill_extras_failed = False
-        try:
-            messages, backfill_extras_failed = _backfill_offload_light_messages_impl(messages, session_id, self)
-        except Exception as e:
-            logger.warning(f"[SessionRepository] backfill 自愈失败，按原消息继续保存: {e}")
-            # 自愈异常时 extras 未知，跳过本轮 _write_extras（全删全插会丢字段）
-            backfill_extras_failed = True
-        # [方案 1] vision base64 落盘：data:image 块 → image_ref 文件引用
-        try:
-            from app.utils.app_paths import get_app_data_dir
-
-            messages = _persist_vision_image_blocks_impl(messages, session_id, get_app_data_dir())
-        except Exception as e:
-            logger.warning(f"[SessionRepository] vision 落盘失败，按原消息继续保存: {e}")
-        # [E12] 方案 α：流式拍跳过剥离，blob 直接存全量消息。
-        # 声明通道：尾条 _partial（main_widget._maybe_flush_partial_reply 每 25s
-        # 维护的流式残缺回复标记，落定拍该标记消失）——调用方已声明的流式拍，
-        # 无需新增签名参数。窗口判定：len 不减且增量 ≤ KEEP_RECENT_ROUNDS
-        # （新增全在保活窗内 → 窗外消息集合结构性不变 → extras 差异必为空），
-        # 复用 _content_hash_cache 的 len 分量，零新增结构。基线缺失/get 失效/
-        # 超窗/截断一律走全链（保守正确）。blob 全量使崩溃窗口内（一个流式拍
-        # 周期 25s）强退恢复零丢失成为结构保证；落定拍走完整链恢复剥离。
-        skip_offload = False
-        _tail = messages[-1] if messages else None
-        if isinstance(_tail, dict) and _tail.get("_partial"):
-            with self._cache_lock:
-                _cached_key = self._content_hash_cache.get(session_id)
-            if _cached_key is not None:
-                _prev_len = _cached_key[0]
-                if len(messages) >= _prev_len and len(messages) - _prev_len <= KEEP_RECENT_ROUNDS:
-                    skip_offload = True
-                    logger.debug(f"[SessionRepository] 流式拍跳过剥离（blob 全量，session={session_id[:8]}）")
-        if skip_offload:
-            extras, light_messages = {}, messages
-        else:
             try:
-                extras, light_messages = extract_offload_fields(messages)
+                return self._save_locked(session, sid)
             except Exception as e:
-                logger.warning(f"[SessionRepository] extract_offload_fields 失败，按全量保存: {e}")
-                extras, light_messages = {}, messages
+                self._content_hash_cache.pop(sid, None)
+                self._extras_written.pop(sid, None)
+                logger.error(f"[SessionRepository] 会话事务回滚 {sid}: {e}")
+                return False
 
-        try:
+    def _prepare_messages(self, messages, session_id):
+        from app.utils.app_paths import get_app_data_dir
+
+        # 仅复制可能被补齐或替换的可变容器。索引是视图属性，不参与正文身份计算。
+        prepared = []
+        for msg in messages:
+            if OFFLOAD_IDX_FIELD in msg or isinstance(msg.get("content"), list):
+                msg = dict(msg)
+                if isinstance(msg.get("content"), list):
+                    msg["content"] = list(msg["content"])
+            prepared.append(msg)
+        # 带不可变引用的轻量消息优先按引用读取。撤销可能恢复已不在当前索引中的对象。
+        pending = {}
+        for msg in prepared:
+            if OFFLOAD_IDX_FIELD in msg and (ref := msg.pop("_x_ref", None)):
+                if not any(msg.get(f) for f in OFFLOAD_FIELDS):
+                    pending.setdefault(bytes.fromhex(ref), []).append(msg)
+        keys = list(pending)
+        for start in range(0, len(keys), 400):
+            batch = keys[start : start + 400]
+            placeholders = ",".join("?" * len(batch))
+            rows = self._db._conn.execute(
+                f"SELECT digest, extra FROM session_message_objects WHERE session_id=? AND digest IN ({placeholders})",
+                (session_id, *batch),
+            )
+            for key, data in rows:
+                for msg in pending.pop(key):
+                    msg.update(deserialize(data))
+        if pending:
+            raise RuntimeError("缺少不可变扩展字段，取消本次保存")
+        prepared, failed = _backfill_offload_light_messages_impl(prepared, session_id, self)
+        if failed:
+            # 索引不可读时只能从不可变正文恢复，绝不能把缺字段的快照当成完整版本。
+            conn = self._db._conn
+            raw = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            if not raw or not (head := message_log.revision(raw[0])):
+                raise RuntimeError("无法回填旧消息字段")
+            original = message_log.read_messages(conn, session_id, head, KEEP_RECENT_ROUNDS, full=True)
+            for msg in prepared:
+                if OFFLOAD_IDX_FIELD in msg and not any(msg.get(f) for f in OFFLOAD_FIELDS):
+                    source = original[msg[OFFLOAD_IDX_FIELD]]
+                    msg.update({f: source[f] for f in OFFLOAD_FIELDS if f in source})
+        for msg in prepared:
+            if OFFLOAD_IDX_FIELD in msg and any(msg.get(f) for f in OFFLOAD_FIELDS):
+                msg.pop(OFFLOAD_IDX_FIELD)
+        return _persist_vision_image_blocks_impl(prepared, session_id, get_app_data_dir())
+
+    def _save_locked(self, session: Dict, session_id: str) -> bool:
+        with self._db.atomic_write() as conn:
+            ok, rows = self._execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,))
+            if not ok:
+                raise RuntimeError(rows)
+            old = rows[0] if rows else {}
+            raw = old.get("messages")
+            head = message_log.revision(raw)
+            cached = self._content_hash_cache.get(session_id)
+            if head and cached and cached[0] == head:
+                previous = cached[1]
+            else:
+                self._extras_written.pop(session_id, None)
+                previous = message_log.replay(conn, session_id, head)
+            if not head and raw:
+                # 首次修改旧会话时先记录完整旧版本，迁移失败则旧 BLOB 原样保留。
+                legacy = self._prepare_messages(deserialize(raw), session_id)
+                previous = [message_log.digest(m) for m in legacy]
+                # 旧版程序可能在日志建立后重新写回 BLOB。保留所有已提交事件。
+                base = conn.execute(
+                    "SELECT COALESCE(MAX(revision), 0) FROM session_message_events WHERE session_id=?", (session_id,)
+                ).fetchone()[0]
+                prior = message_log.replay(conn, session_id, base)
+                head = message_log.append_change(conn, session_id, base, prior, previous, legacy, OFFLOAD_FIELDS)
+            messages = self._prepare_messages(session["messages"], session_id)
+            current = [message_log.digest(m) for m in messages]
+            changed = not head or previous != current
+            if changed:
+                head = message_log.append_change(conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS)
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             user_edited = 1 if session.get("user_edited_title", False) else 0
             session_data = {
@@ -856,8 +870,6 @@ class SessionRepository:
                 # 优先使用 topic_summary（UI/Agent生成），其次 name（Gateway创建），兜底空字符串
                 "title": session.get("topic_summary") or session.get("name") or session.get("title", ""),
                 "project": session.get("project", "默认项目"),
-                # 使用 serde 透明压缩（zstd + 格式魔数），DB 体积减少 50-80%
-                "messages": serialize(light_messages),
                 "system_prompt": session.get("system_prompt", ""),
                 "compaction_state": serialize(session.get("compaction_state", {})),
                 "compaction_cache": serialize(session.get("compaction_cache", {})),
@@ -869,7 +881,7 @@ class SessionRepository:
                 "last_api_prompt_tokens": session.get("last_api_prompt_tokens", 0),
                 "last_api_message_count": session.get("last_api_message_count", 0),
                 # None → NULL（未知），绝不能落成 0（0 = "本地估算"，会丢弃权威值）
-                "last_api_prompt_from_usage": session.get("last_api_prompt_from_usage", None),
+                "last_api_prompt_from_usage": _to_sql_bool_or_null(session.get("last_api_prompt_from_usage")),
                 "token_calibration": session.get("token_calibration", 0),
                 "token_calibration_model": session.get("token_calibration_model", "") or "",
                 # 团队元数据透传（方案 A）：非团队会话保持空串
@@ -885,94 +897,62 @@ class SessionRepository:
             # 查询无需反序列化完整 messages（旧路径 246 条约 285MB 常驻）。
             session_data["first_user_ts"], session_data["first_user_msg"] = extract_first_user_question(messages)
 
-            success, result = self._execute(
-                f"""
-                INSERT OR REPLACE INTO {self.TABLE_NAME}
-                (session_id, title, project, messages, system_prompt,
-                 compaction_state, compaction_cache, message_count, user_edited_title,
-                 worktree_path, preview, context_usage,
-                 last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage,
-                 token_calibration, token_calibration_model,
-                 team_run_id, team_name, agent_name, team_members,
-                 pinned,
-                 first_user_msg, first_user_ts,
-                 created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?,
-                    ?, ?, ?, ?,
-                    ?,
-                    ?, ?,
-                    COALESCE((SELECT created_at FROM {self.TABLE_NAME} WHERE session_id = ?), ?),
-                    ?)
-            """,
-                (
-                    session_data["session_id"],
-                    session_data["title"],
-                    session_data["project"],
-                    session_data["messages"],
-                    session_data["system_prompt"],
-                    session_data["compaction_state"],
-                    session_data["compaction_cache"],
-                    session_data["message_count"],
-                    session_data["user_edited_title"],
-                    session_data["worktree_path"],
-                    session_data["preview"],
-                    session_data["context_usage"],
-                    session_data["last_api_prompt_tokens"],
-                    session_data["last_api_message_count"],
-                    _to_sql_bool_or_null(session_data.get("last_api_prompt_from_usage")),
-                    session_data["token_calibration"],
-                    session_data["token_calibration_model"],
-                    session_data["team_run_id"],
-                    session_data["team_name"],
-                    session_data["agent_name"],
-                    session_data["team_members"],
-                    session_data["pinned"],
-                    session_data["first_user_msg"],
-                    session_data["first_user_ts"],
-                    session_id,  # for coalesce
-                    now,  # created_at default
-                    now,  # updated_at
-                ),
-            )
+            session_data["messages"] = f"{message_log.PREFIX}{head}".encode("ascii")
+            # 列名均由上面的固定字段表生成。原行原地更新，保留 created_at 和日志。
+            if any(old.get(k) != v for k, v in session_data.items()):
+                columns = ", ".join(session_data)
+                placeholders = ", ".join("?" for _ in session_data)
+                updates = ", ".join(f"{k}=excluded.{k}" for k in session_data if k != "session_id")
+                conn.execute(
+                    f"INSERT INTO sessions({columns}, created_at, updated_at) VALUES({placeholders}, ?, ?) "
+                    f"ON CONFLICT(session_id) DO UPDATE SET {updates}, updated_at=excluded.updated_at",
+                    (*session_data.values(), now, now),
+                )
+            if changed or not message_log.revision(raw):
+                self._project_extras(session_id, messages, previous, current)
+        self._content_hash_cache[session_id] = (head, current)
+        self._content_hash_cache.move_to_end(session_id)
+        if len(self._content_hash_cache) > _EXTRAS_BASELINE_SESSIONS:
+            self._content_hash_cache.popitem(last=False)
+        return True
 
-            if success:
-                # 更新内容 hash 缓存（持锁写）
-                with self._cache_lock:
-                    self._content_hash_cache[session_id] = content_key
-                # INSERT OR REPLACE = DELETE 旧行 + INSERT 新行，旧页全部进 freelist
-                # 高频率 save（每次用户发消息+Agent 回复）叠加 zstd 压缩后 blob
-                # 大小波动（50KB~500KB），持续制造不可复用的空闲页。
-                # 此处检测 freelist 是否超过安全阈值（5000 页 ≈ 20MB），超过则
-                # 增量回收 500 页（≈2MB），防止 freelist 滚雪球到 GB 级。
-                self._reclaim_freelist_if_needed()
-                # message_extras：全删全插。compaction 重写/截断导致的索引漂移
-                # 由此天然覆盖（每次 save 后 extras 与主 blob 严格一致）。
-                # 🛡️ 独立隔离：extras 写入失败只记日志，不得让异常冒泡到外层
-                # try（主 blob 已落库，误报 False 会误导调用方重试/报错）。
-                # 🛡️ backfill 读失败（load_failed）时跳过：此时 extras 为空不代表
-                # 该会话真无字段，全删全插会把已落库的剥离字段一并抹掉。
-                if backfill_extras_failed:
-                    logger.warning(
-                        f"[SessionRepository] backfill 读失败，跳过本轮 extras 写入"
-                        f"（保留库内旧值，session={session_id[:8]}）"
-                    )
-                elif skip_offload:
-                    # [E12] 流式拍：blob 已全量自含字段，extras 表与本会话基线不动
-                    pass
-                else:
-                    try:
-                        self._write_extras(session_id, extras)
-                    except Exception as e:  # noqa: BLE001
-                        logger.error(f"[SessionRepository] write_extras 调用异常（不影响主保存）: {e}")
+    def _project_extras(self, sid, messages, previous, current):
+        """只处理离开保活窗或内容发生变化的位置，避免重复压缩历史工具结果。"""
+        cached = self._extras_written.get(sid)
+        if cached is None:
+            extras, _ = extract_offload_fields(messages)
+            if not self._write_extras_locked(sid, extras):
+                raise RuntimeError("扩展字段索引写入失败")
+            return
 
-            return success
-
-        except Exception as e:
-            logger.error(f"[SessionRepository] save_session 异常: {e}")
-            # 失败时不更新 cache，下次 save 会重新尝试序列化+写盘
-            return False
+        old_end = max(0, len(previous) - KEEP_RECENT_ROUNDS)
+        end = max(0, len(current) - KEEP_RECENT_ROUNDS)
+        deletes, inserts = [], []
+        for i in range(max(old_end, end)):
+            if i < min(old_end, end) and previous[i] == current[i]:
+                continue
+            for field in OFFLOAD_FIELDS:
+                key = (i, field)
+                value = messages[i].get(field) if i < end else None
+                if not value:
+                    if key in cached:
+                        deletes.append((sid, i, field))
+                        del cached[key]
+                    continue
+                data = serialize(value)
+                signature = data if len(data) < 32 else hashlib.sha256(data).digest()
+                if signature != cached.get(key):
+                    inserts.append((sid, i, field, data))
+                    cached[key] = signature
+        if deletes and not self._executemany_extras(
+            "DELETE FROM session_msg_extras WHERE session_id = ? AND msg_idx = ? AND field = ?", deletes
+        ):
+            raise RuntimeError("扩展字段索引删除失败")
+        if inserts and not self._executemany_extras(
+            "INSERT OR REPLACE INTO session_msg_extras (session_id, msg_idx, field, value) VALUES (?, ?, ?, ?)", inserts
+        ):
+            raise RuntimeError("扩展字段索引写入失败")
+        self._extras_written.move_to_end(sid)
 
     def _reclaim_freelist_if_needed(self, threshold_pages: int = 5000, reclaim_pages: int = 500):
         """
@@ -1182,12 +1162,13 @@ class SessionRepository:
                     (session_id,),
                 )
             result: Dict[int, Dict[str, Any]] = {}
-            if ok:
-                for row in rows or []:
-                    mi = row["msg_idx"] if hasattr(row, "keys") else row[0]
-                    f = row["field"] if hasattr(row, "keys") else row[1]
-                    v = row["value"] if hasattr(row, "keys") else row[2]
-                    result.setdefault(int(mi), {})[str(f)] = deserialize(v)
+            if not ok:
+                return None
+            for row in rows or []:
+                mi = row["msg_idx"] if hasattr(row, "keys") else row[0]
+                f = row["field"] if hasattr(row, "keys") else row[1]
+                v = row["value"] if hasattr(row, "keys") else row[2]
+                result.setdefault(int(mi), {})[str(f)] = deserialize(v)
             return result
         except Exception as e:
             logger.error(f"[SessionRepository] load_extras 异常: {e}")
@@ -1199,11 +1180,13 @@ class SessionRepository:
         get() 每次返回新反序列化的消息列表，就地合并无副作用。
         extras 读失败（None）→ WARNING + 返回轻量消息（降级不炸）。
         """
-        sess = self.get(session_id, keep_raw_blob=True)
+        sess = self.get(session_id, keep_raw_blob=True, full=True)
         if not sess:
             return []
         msgs = sess.get("messages", [])
         raw_blob = sess.pop("_raw_messages_blob", None)
+        if message_log.revision(raw_blob):
+            return msgs
         # [T3] 旧 blob 防御迁移：persist 链引入前的存量 / persist 失败降级残留
         # 仍内嵌 data:image，后台线程堵洞（快筛不命中零开销）
         # raw_blob：CAS 条件用库内原始字节（见 _row_to_session 的讨论）
@@ -1234,7 +1217,8 @@ class SessionRepository:
             return [], []
         msgs = sess.get("messages", [])
         raw_blob = sess.pop("_raw_messages_blob", None)
-        self._schedule_legacy_image_blob_migration(session_id, msgs, raw_blob)
+        if not message_log.revision(raw_blob):
+            self._schedule_legacy_image_blob_migration(session_id, msgs, raw_blob)
         first_set = set(first_idxs or [])
         need = [
             i
@@ -1312,7 +1296,7 @@ class SessionRepository:
 
         Thread(target=_migrate, daemon=True, name=f"migrate-img-blob-{session_id[:8]}").start()
 
-    def get(self, session_id: str, keep_raw_blob: bool = False) -> Optional[Dict]:
+    def get(self, session_id: str, keep_raw_blob: bool = False, *, full: bool = False) -> Optional[Dict]:
         """根据 ID 获取单个会话（同时失效内容 hash 缓存）。
         keep_raw_blob：见 :meth:`_row_to_session`（旧图 blob 迁移 CAS 需要）。
         """
@@ -1329,7 +1313,7 @@ class SessionRepository:
                 with self._cache_lock:
                     self._content_hash_cache.pop(session_id, None)
                     self._extras_written.pop(session_id, None)
-                return self._row_to_session(rows[0], keep_raw_blob=keep_raw_blob)
+                return self._row_to_session(rows[0], keep_raw_blob=keep_raw_blob, full=full)
             return None
         except Exception as e:
             logger.error(f"[SessionRepository] get_session 异常: {e}")
@@ -1647,14 +1631,11 @@ class SessionRepository:
             return False
 
         try:
-            self._content_hash_cache.pop(session_id, None)
-            self._extras_written.pop(session_id, None)  # [E10] 行集基线随会话删除清理
-            success, _ = self._execute(f"DELETE FROM {self.TABLE_NAME} WHERE session_id = ?", (session_id,))
-            if success:
-                # message_extras 级联清理（后删子表）：主表失败则整体未删保持一致；
-                # 主表成功而子表失败只剩无害孤儿行（会话已不存在，无人查询）。
-                self._execute("DELETE FROM session_msg_extras WHERE session_id = ?", (session_id,))
-            return success
+            with self._cache_lock, self._db.atomic_write() as conn:
+                conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
+                self._content_hash_cache.pop(session_id, None)
+                self._extras_written.pop(session_id, None)
+            return True
         except Exception as e:
             logger.error(f"[SessionRepository] delete_session 异常: {e}")
             return False

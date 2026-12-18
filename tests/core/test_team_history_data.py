@@ -39,10 +39,12 @@ def store(tmp_path):
 
 
 @pytest.fixture
-def hm(store, tmp_path):
+def hm(store, tmp_path, monkeypatch):
     """构造 HistoryManager，归档目录重定向到临时目录避免污染真实数据。"""
     from app.utils.history_manager import HistoryManager
 
+    # 使用本用例的临时库，避免注册表仍引用上一用例已关闭的 SQLite 实例。
+    monkeypatch.setattr("app.core.conversation.backend.get_session_storage", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -104,6 +106,7 @@ def _seed(hm, sessions: list, lights: list):
     for s in sessions:
         hm._session_store.save_session(s)
     hm._history_loaded = True
+    hm._refresh_db_signature()  # 种子数据已经在索引中，避免按提交时间覆盖测试时间。
     hm._history_sessions = list(lights)
     hm._cache_dirty = True
 

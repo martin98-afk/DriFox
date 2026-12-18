@@ -87,3 +87,11 @@ def test_multiple_sentinels_single_call_with_dedup():
     assert out[0]["reasoning_content"] == "0"
     assert out[1]["reasoning_content"] == "0"
     assert out[2]["arguments"] == "{}"
+
+
+def test_existing_fields_survive_index_reuse_after_delete():
+    old = {"role": "tool", "_x_idx": 1, "arguments": {"cmd": "old"}}
+    light = {"role": "tool", "_x_idx": 1}
+    batch = materialize_batch_with_extras([old, light], "s", lambda *_: {1: {"arguments": {"cmd": "new"}}})
+    assert batch[0]["arguments"]["cmd"] == "old"
+    assert batch[1]["arguments"]["cmd"] == "new"

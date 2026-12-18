@@ -14,7 +14,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QEventLoop, QThread, QTimer
+from PyQt5.QtCore import QEventLoop, QThread, QTimer, pyqtSignal
 
 from app.core.conversation.agent import PermissionResolver
 from app.core.conversation.chat_session import (
@@ -623,6 +623,13 @@ class UIEngine(BaseEngine):
         loop = QEventLoop()
         pending = (worker, loop)
         self._presend = pending
+
+        # 用户问题在后台预处理期间就已写入会话，不能等网络响应才保存。
+        def on_user_added():
+            if self._presend is pending and self.get_current_session() is session:
+                self._emit("user_added", session)
+
+        worker.user_added.connect(on_user_added)
         self._presend_workers.add(worker)
 
         def release_worker():
@@ -1072,9 +1079,10 @@ class UIEngine(BaseEngine):
             def deliver(*args):
                 if self._callback_token is not token:
                     return
-                # 切换会话后、下一轮发起前，旧请求的已排队用量也不能写入当前会话。
-                if name == "context_updated" and self.get_current_session() is not origin:
-                    return
+                # 会话已切换时，旧请求的片段、完整回复和用量均不得写入当前会话。
+                if name in ("context_updated", "content_received", "reasoning_content_received", "messages_updated"):
+                    if self.get_current_session() is not origin:
+                        return
                 callback(*args)
 
             return deliver
@@ -1230,6 +1238,8 @@ class _PreSendWorker(QThread):
     期间可继续处理 UI 事件（绘制、鼠标、定时器）。
     """
 
+    user_added = pyqtSignal()
+
     def __init__(
         self,
         *,
@@ -1358,6 +1368,7 @@ class _PreSendWorker(QThread):
             if not self._ephemeral:
                 # 交接自动继续等系统触发：消息只进本轮请求，不写 session（不渲染、不进历史）
                 session.add_user_message(content=self._content_to_store, **_add_kwargs)
+                self.user_added.emit()
 
         # ---- 4. PostUserMessage hooks ----
         _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)

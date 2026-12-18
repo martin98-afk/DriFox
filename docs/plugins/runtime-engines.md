@@ -340,6 +340,14 @@ def preview_sample(self, stage):
 
 运行 `pytest tests/perf/test_plugin_reload_real.py -q -rP` 可分别测量单工具文件和清单更新。每组 25 轮，输出宿主收到变更后的 P50、P95、Qt 事件回调最大延迟和实际模块加载次数。
 
+## 会话消息的即时提交
+
+SQLite 引擎实现 `SessionStreamCapability.append_stream_part(session_id, field, piece, model, config)`。先提交用户消息，再按接收顺序追加 `content` 和 `reasoning_content` 片段。完整回复与工具迭代通过原有 `save` 入口提交。仅在事务完成后返回成功。日志引擎关窗时不再保存整个窗口快照，未实现此能力的存储插件继续使用原调度。
+
+插件应通过 `get_session_storage()` 读取当前状态，导出使用 `get_full_messages`。新库的 `sessions.messages` 是版本指针。不可变消息对象和替换区间分别追加到 `session_message_objects`、`session_message_events`，当前版本尚未结束的回复从 `session_stream_parts` 拼接。删除或撤销会重新计算当前下标，禁止将 `_x_idx` 当作跨版本消息 ID。永久删除会话会级联清理日志。
+
+旧会话首次保存时在一个事务中记录原版本和变更，失败则回滚。降级前请先导出会话或使用升级前的完整备份，旧程序无法解码新版指针。已提交的历史编辑在删除整个会话前保留，数据库大小随事件数增长。
+
 ## 8. 相关文件
 
 | 文件 | 职责 |

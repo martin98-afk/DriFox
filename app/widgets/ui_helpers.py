@@ -1534,7 +1534,16 @@ def materialize_batch_with_extras(batch: list, session_id: str, load_extras) -> 
     """
     if not batch or not session_id or not callable(load_extras):
         return batch
-    idxs = [m.get("_x_idx") for m in batch if isinstance(m, dict) and isinstance(m.get("_x_idx"), int)]
+    # 中部删除或恢复后，已加载完整字段的旧消息可能仍带原位置。
+    # 只给真正的轻量消息补字段，避免新位置上的工具结果串到旧消息。
+    def missing_extras(msg):
+        return (
+            isinstance(msg, dict)
+            and isinstance(msg.get("_x_idx"), int)
+            and not any(msg.get(field) for field in ("arguments", "reasoning_content", "diff"))
+        )
+
+    idxs = [m["_x_idx"] for m in batch if missing_extras(m)]
     if not idxs:
         return batch
     try:
@@ -1546,7 +1555,7 @@ def materialize_batch_with_extras(batch: list, session_id: str, load_extras) -> 
     out = []
     for m in batch:
         idx = m.get("_x_idx") if isinstance(m, dict) else None
-        patch = patch_by_idx.get(idx) if idx is not None else None
+        patch = patch_by_idx.get(idx) if missing_extras(m) else None
         if patch:
             m2 = dict(m)
             m2.update(patch)

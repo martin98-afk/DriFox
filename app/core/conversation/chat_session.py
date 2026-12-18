@@ -229,7 +229,8 @@ class ChatSession:
 
     def set_messages(self, messages: List[Dict], preserve_compaction: bool = False):
         # 赋值经 property setter，已自带 bump_messages_version（T33）
-        # [B1] owner=self 同步挂探针（高频发送路径）
+        # 整体提交也可能只改动中间一条，不能命中只检查尾部的追加缓存。
+        invalidate_consolidate_cache(messages)
         self.messages = self._normalize_session_history(messages or [])
         checkpoint = self.compaction_cache
         if not checkpoint.get("prefix_digest"):

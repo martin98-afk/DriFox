@@ -152,3 +152,11 @@ def test_cancelled_worker_cannot_replace_new_checkpoint(engine, monkeypatch):
     executor.cancel_worker()
     deliver({"active": False})
     session.install_context_checkpoint.assert_called_once_with({"active": True})
+
+
+def test_user_added_precedes_network_request(engine, qapp):
+    order = []
+    engine.set_callback("user_added", lambda session: order.append(("user", session.session_id)))
+    engine.conversation_executor.execute.side_effect = lambda **kwargs: order.append(("network", "first")) or True
+    assert engine.send_message("持久化问题")
+    assert order == [("user", "first"), ("network", "first")]

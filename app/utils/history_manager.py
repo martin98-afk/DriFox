@@ -26,9 +26,13 @@ import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, QTimer, pyqtSignal
 
-from app.core.conversation.message_content import consolidate_messages, content_to_text, counts_as_session_input
+from app.core.conversation.message_content import (
+    content_to_text,
+    counts_as_session_input,
+    normalize_message,
+)
 from app.core.infra.token_estimator import count_messages_tokens
-from app.plugins.contracts.storage import SessionBulkGetCapability
+from app.plugins.contracts.storage import SessionBulkGetCapability, SessionStreamCapability
 from app.utils.utils import deserialize_from_json, get_app_data_dir, serialize_for_json
 
 
@@ -162,7 +166,8 @@ _SANITIZE_FILENAME_PATTERN = re.compile(r'[<>:"/\\|?*]')
 
 
 def merge_session_messages(messages: List[Dict]) -> List[Dict]:
-    return consolidate_messages(messages or [])
+    # 持久化必须看到任意历史编辑，不能复用仅检查尾部窗口的显示缓存。
+    return [item for msg in messages or [] if (item := normalize_message(msg))]
 
 
 def extract_message_preview(messages: List[Dict], max_len: int = 50) -> str:
@@ -458,6 +463,11 @@ class HistoryManager:
         # 所有结构变更必须持此锁，且替换一律按 session_id 重新定位。
         self._history_lock = threading.RLock()
         self._save_seq = 0
+        # 日志引擎同步提交，只有失败的会话持有重试副本。不同会话不共享 pending。
+        self._streaming_ids: set[str] = set()
+        self._failed_records: dict[str, dict] = {}
+        self._failed_parts: dict[str, list[tuple]] = {}
+        self._retry_timer = None
         # 🛡️ 在飞写盘计数：_do_save 起线程前把自己登记进来，线程结束（含失败/早退）
         # 时注销。flush / flush_async / 关窗路径据此等待「已交给后台但还没落盘」的写，
         # 否则 pending 提前清空 + 线程 daemon 化的组合会让退出瞬间静默丢最后一次保存。
@@ -736,7 +746,7 @@ class HistoryManager:
         self._persist_session(session_record)
 
     def _persist_session(self, session_record: Dict):
-        """持久化单个会话（延迟保存到 SQLite）"""
+        """日志引擎立即提交，其他插件沿用原保存调度。"""
         if self._use_sqlite and self._session_store:
             self._schedule_save(session_record.get("session_id"))
 
@@ -1427,7 +1437,7 @@ class HistoryManager:
             session_id = session.get("session_id", "")
 
             # 🛡️ 如果 messages 为空（轻量模式），通过 session_id 懒加载完整数据
-            if not session.get("messages") and session_id:
+            if session_id and (not session.get("messages") or session_id in self._streaming_ids):
                 full_session = self.get_session_by_session_id(session_id)
                 if full_session and full_session.get("messages"):
                     session = full_session
@@ -1451,6 +1461,7 @@ class HistoryManager:
 
             # 从内存缓存移除
             with self._history_lock:
+                self._forget_writes(session_id)
                 self._history_sessions = [s for s in self._history_sessions if s.get("session_id") != session_id]
 
             # 从 SQLite 删除
@@ -1470,7 +1481,7 @@ class HistoryManager:
         由 archive_history 与 archive_sessions_by_run_id 复用，保证归档流程单点定义。
         """
         # 🛡️ 如果 messages 为空（轻量模式），通过 session_id 懒加载完整数据
-        if not session.get("messages"):
+        if not session.get("messages") or session.get("session_id") in self._streaming_ids:
             session_id = session.get("session_id", "")
             if session_id:
                 full_session = self.get_session_by_session_id(session_id)
@@ -1499,6 +1510,7 @@ class HistoryManager:
         # 避免误删多条无 id 会话的内存记录。
         if session_id != "unknown":
             with self._history_lock:
+                self._forget_writes(session_id)
                 self._history_sessions = [s for s in self._history_sessions if s.get("session_id") != session_id]
         self._mark_cache_dirty()
 
@@ -1527,6 +1539,7 @@ class HistoryManager:
                 return False
             if self._use_sqlite and (self._session_store is None or not self._session_store.delete_session(session_id)):
                 return False
+            self._forget_writes(session_id)
             if self._pending_save_session_id == session_id:
                 self._pending_save_session_id = None
                 self._cancel_save_timer()
@@ -1952,7 +1965,11 @@ class HistoryManager:
     def peek_session_record(self, session_id: str) -> Optional[Dict]:
         """读取内存索引，可含完整消息；缺失时不补读正文。"""
         with self._history_lock:
-            return next((s for s in self._history_sessions if s.get("session_id") == session_id), None)
+            record = next((s for s in self._history_sessions if s.get("session_id") == session_id), None)
+            if record and session_id in self._streaming_ids:
+                # 流式期间库内片段比内存索引新，禁止快速打开路径返回上一次完整快照。
+                return {**record, "messages": []}
+            return record
 
     def peek_session_messages(self, session_id: str) -> Optional[List[Dict]]:
         """仅查当前内存记录，未命中交由聊天窗口的后台读取路径处理。"""
@@ -2356,8 +2373,10 @@ class HistoryManager:
             team_name=team_name if team_name is not None else existing.get("team_name", ""),
             agent_name=agent_name if agent_name is not None else existing.get("agent_name", ""),
             team_members=team_members if team_members is not None else existing.get("team_members", ""),
+            pinned=existing.get("pinned", False),
             context_usage_hint=existing.get("context_usage", 0),
         )
+        updated["user_edited_title"] = bool(existing.get("user_edited_title"))
         # 2) 锁内按 id 重新定位并替换（移动到列表头，保持与 SQLite
         #    ORDER BY updated_at DESC 一致）。期间不会有别的线程插入导致错位。
         with self._history_lock:
@@ -2468,6 +2487,13 @@ class HistoryManager:
             self._pending_save_session_id = None
             self._cancel_save_timer()
 
+        if self.writes_message_log:
+            try:
+                self._schedule_save(session_id)
+                return True
+            except OSError:
+                return False
+
         try:
             ok = bool(self._session_store.save_session(cleared))
         except Exception as e:  # noqa: BLE001
@@ -2484,12 +2510,72 @@ class HistoryManager:
             logger.info(f"[HistoryManager] 清空会话已落库: session_id={session_id[:8]}...")
         return ok
 
+    @property
+    def writes_message_log(self) -> bool:
+        return self._use_sqlite and isinstance(self._session_store, SessionStreamCapability)
+
+    def _forget_writes(self, session_id: str):
+        self._streaming_ids.discard(session_id)
+        self._failed_records.pop(session_id, None)
+        self._failed_parts.pop(session_id, None)
+
+    def _retry_later(self):
+        if self._retry_timer is None:
+            self._retry_timer = threading.Timer(1.0, self._retry_failed_writes)
+            self._retry_timer.daemon = True
+            self._retry_timer.start()
+
+    def _retry_failed_writes(self):
+        with self._history_lock:
+            self._retry_timer = None
+            for sid in self._failed_records.keys() | self._failed_parts.keys():
+                self._commit_pending(sid)
+
+    def _commit_pending(self, sid: str) -> bool:
+        """调用方持历史锁。失败的片段在同会话内严格按接收顺序重试。"""
+        record = self._failed_records.get(sid)
+        try:
+            if record is not None:
+                if not self._session_store.save_session(record):
+                    raise OSError("会话更新未提交")
+                self._failed_records.pop(sid)
+                if sid not in self._failed_parts:
+                    self._streaming_ids.discard(sid)
+                self._refresh_db_signature()
+            pieces = self._failed_parts.get(sid)
+            while pieces:
+                if not self._session_store.append_stream_part(sid, *pieces[0]):
+                    raise OSError("流式片段未提交")
+                pieces.pop(0)
+            self._failed_parts.pop(sid, None)
+            return True
+        except Exception as exc:
+            logger.error(f"[HistoryManager] 保存失败，已按会话排队重试 {sid}: {exc}")
+            self._retry_later()
+            return False
+
+    def append_stream_part(self, sid: str, field: str, piece: str, model: str, config: str) -> bool:
+        with self._history_lock:
+            self._streaming_ids.add(sid)
+            self._failed_parts.setdefault(sid, []).append((field, piece, model, config))
+            return self._commit_pending(sid)
+
     def _schedule_save(self, session_id: str = None):
-        """
-        延迟保存会话，指定 session_id 时只保存该会话。
-        关键修复：合并对同一 session 的重复保存请求，防止丢失。
-        """
+        """按会话提交当前变更。只为旧存储插件保留延迟调度。"""
         if not session_id:
+            return
+
+        if self.writes_message_log:
+            with self._history_lock:
+                record = next((s for s in self._history_sessions if s.get("session_id") == session_id), None)
+                if record is None or record.get("_messages_released"):
+                    return
+                # 完整的新版本包含已接收的流式片段。旧版本的重试不得越过它。
+                self._failed_parts.pop(session_id, None)
+                self._failed_records[session_id] = record
+                if not self._commit_pending(session_id):
+                    self._failed_records[session_id] = copy.deepcopy(record)
+                    raise OSError(f"会话 {session_id} 未能写入磁盘，正在重试")
             return
 
         # 如果当前已有待保存的请求，且是同一个 session，直接忽略（已被覆盖，无需重复）

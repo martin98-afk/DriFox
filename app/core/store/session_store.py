@@ -388,7 +388,9 @@ class SessionStore:
 
                 # ========== WAL 模式优化：提升并发读写性能 ==========
                 self._db.execute_sql("PRAGMA journal_mode=WAL")
-                self._db.execute_sql("PRAGMA synchronous=NORMAL")
+                ok, error = self._db.execute_sql("PRAGMA synchronous=FULL")
+                if not ok:
+                    raise RuntimeError(error)
                 # 页缓存 15.6MB（负值单位 KB）。原 64MB 热查询收益无感知差异，
                 # 大库省约 29MB 真驻留；与 db_manager.py 的 cache_size=-16000
                 # 保持一致（本连接后设覆盖，两处必须同值）。
@@ -492,6 +494,10 @@ class SessionStore:
                     )
                     """
                 )
+
+                from app.core.store.message_log import initialize_message_log
+
+                initialize_message_log(self._db)
 
                 # 创建索引
                 self._db.execute_sql(f"CREATE INDEX IF NOT EXISTS idx_updated ON {self.TABLE_NAME}(updated_at DESC)")
@@ -767,6 +773,7 @@ class SessionStore:
         SELECT messages → 提取 → UPDATE，避免一次性加载全部 messages 造成的
         数百 MB 峰值。失败仅跳过单条，不阻塞启动。
         """
+        from app.core.store import message_log
         from app.core.store.serde import deserialize
 
         try:
@@ -797,6 +804,9 @@ class SessionStore:
                         continue
                     row0 = r2[0]
                     raw = row0["messages"] if hasattr(row0, "keys") else row0[0]
+                    if message_log.revision(raw):
+                        # 新日志与首问列始终同事务提交，无需回填。
+                        continue
                     ts, msg = extract_first_user_question(deserialize(raw))
                     if not msg:
                         continue
@@ -822,6 +832,11 @@ class SessionStore:
         return self._db.execute_sql(sql, params)
 
     # ==================== 会话操作（委托给 SessionRepository）====================
+
+    def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool:
+        if self._session_repo is None:
+            return False
+        return self._session_repo.append_stream_part(session_id, field, piece, model, config)
 
     def save_session(self, session: Dict) -> bool:
         """保存会话"""

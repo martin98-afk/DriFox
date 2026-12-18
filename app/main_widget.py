@@ -1751,6 +1751,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "tool_result_received": self._on_tool_result_received,
             "stream_started": self._on_stream_started,
             "stream_finished": self._on_stream_finished,
+            "user_added": self._on_user_added,
             "messages_updated": self._on_messages_updated,
             "queued_user_injected": self._on_queued_user_injected,
             "error": self._on_engine_error,
@@ -3106,15 +3107,9 @@ class OpenAIChatToolWindow(ToolWindow):
         # 复用现有的会话显示逻辑
         self._display_current_session()
 
-        # 🛡️ Bug2（恢复窗口落库）：恢复团队会话经本方法注入历史消息后，窗口
-        # _team_run_id 已在恢复循环同步设置（_create_fresh_window 返回后立即
-        # 赋值，先于本方法执行）。显式置脏，保证窗口关闭时 _auto_save_current_session
-        # 落一条带团队元数据（team_run_id/team_name/agent_name/team_members
-        # 快照）的会话记录——否则未触发成员窗口关闭不置脏被跳过保存，历史聚合
-        # _merge_team_lightweight 漏掉该成员。复制窗口（非团队，_team_run_id 空）
-        # 不受影响，保持原"无变更不保存"语义。
-        if getattr(self, "_team_run_id", ""):
-            self._session_dirty = True
+        # 分支创建即为一次变更，不能等到关窗才持久化。
+        if session.messages:
+            self._commit_message_change()
 
         # 🆕 会话数据变更统一通知：分支创建新会话后历史面板 UI 需同步最新数据
         # （被分支的旧会话已 autosave 入库）+ 欢迎卡片失效 + 跨窗口广播
@@ -17700,6 +17695,44 @@ class OpenAIChatToolWindow(ToolWindow):
         ):
             self._scroll_to_bottom()
 
+    def _report_history_write_failure(self):
+        if getattr(self, "_history_write_warning", False):
+            return
+        from qfluentwidgets import InfoBar
+
+        self._history_write_warning = True
+        InfoBar.error(
+            title="消息尚未写入磁盘",
+            content="保存失败，正在自动重试。请检查磁盘空间和写入权限。",
+            duration=10000,
+            parent=self,
+        )
+
+    def _commit_message_change(self):
+        self._session_dirty = True
+        if getattr(getattr(self, "history_manager", None), "writes_message_log", False) is True:
+            self._save_current_session_to_history()
+
+    def _on_user_added(self, session):
+        if not getattr(self, "_is_destroyed", False) and self.session_manager.get_current_session() is session:
+            self._commit_message_change()
+
+    def _persist_stream_piece(self, field: str, piece: str) -> None:
+        if not piece or not getattr(self, "_is_streaming", False) or getattr(self, "_session_switched", False):
+            return
+        history = getattr(self, "history_manager", None)
+        if getattr(history, "writes_message_log", False) is not True:
+            if field == "content":
+                self._maybe_flush_partial_reply()
+            return
+        session = self.session_manager.get_current_session()
+        if not session or getattr(session, "is_temp", False) or not self._session_has_history_to_save(session):
+            return
+        # 仅交付新片段，避免每次拼接卡片全文并重新保存历史。
+        model, config = self._round_model_snapshot()
+        if not history.append_stream_part(session.session_id, field, piece, model or "", config or ""):
+            self._report_history_write_failure()
+
     def _maybe_flush_partial_reply(self) -> None:
         """流式中途把当前已有的部分回复落一次盘（节流，幂等）。
 
@@ -19294,6 +19327,9 @@ class OpenAIChatToolWindow(ToolWindow):
                 )
                 self._notify_history_data_changed()
                 self._refresh_chat_tree()
+            self._session_dirty = False
+        except OSError:
+            self._report_history_write_failure()
         except Exception as e:
             logger.error(f"[RESTORE] Failed to persist session: {e}")
 
@@ -23218,9 +23254,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # 或 MessageCard._SAFETY_RENDER_INTERVAL (2000ms) 安全兜底触发。
         if self._current_assistant_card:
             self._update_assistant_message(self._current_assistant_card, content_piece)
-        # 内容已由 MessageCard.append_chunk 内部累加，无需主窗口冗余存储
-        # 🛡️ 周期落盘（P1）：崩溃/强杀时至少保住已生成的部分回复
-        self._maybe_flush_partial_reply()
+        self._persist_stream_piece("content", content_piece)
 
     def _on_reasoning_content_received(self, reasoning_piece: str):
         """处理 DeepSeek 思考内容（流式接收）"""
@@ -23230,6 +23264,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if card and getattr(card, "_content_data", None) is not None:
             card.start_streaming_anim()
             card.append_reasoning(reasoning_piece)
+        self._persist_stream_piece("reasoning_content", reasoning_piece)
 
     def _on_output_phase_finished(self, phase: str):
         card = self._current_assistant_card
@@ -23661,14 +23696,8 @@ class OpenAIChatToolWindow(ToolWindow):
             # 盲滚底已删：终渲染高度变化经 rangeChanged 即时贴底，早于 500ms，
             # 不再与用户滚轮竞争。
 
-        # 🚀 [PERF] 拆分持久化：save 立即执行（快，仅序列化），flush 延迟执行
-        # 原同步执行 save + flush 与 finish_streaming 的 WebEngine 重渲染连续阻塞主线程。
-        # save 是内存操作+SQLite INSERT（~1-3ms），flush 是 fsync 写盘（~10-50ms）。
-        # 立即 save 保留会话数据以防用户切换，延迟 flush 让 WebEngine 先完成布局/绘制。
-        # _do_post_stream_cleanup 中的 flush 会补上磁盘同步。
         if self.history_manager and not getattr(self, "_session_switched", False):
             self._save_current_session_to_history()
-            # flush 延迟到 _do_post_stream_cleanup，避免阻塞主线程渲染
 
         # 🛡️ 延迟非UI关键操作到下一轮事件循环，让上一次 _perform_update 的
         # WebEngine layout/paint 事件有机会先被处理，避免主线程连续阻塞导致
@@ -23955,12 +23984,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         if self.history_manager:
             self._save_current_session_to_history()
-            # 🛡️ 尽快落盘。[PERF] flush()→flush_async()：flush 是主线程同步
-            # serialize+zstd+fsync（大会话 700ms+，flush_async 注释自证），且本路径
-            # 在 _on_stream_finished 已 save 过一次（脏标记挡掉重复 save，但 flush
-            # 照跑）。改异步后写盘转后台线程，崩溃丢失窗口与原 1s 防抖同级；
-            # 退出路径仍由 aboutToQuit 的同步 flush 兜底。
-            self.history_manager.flush_async()
+            if getattr(self.history_manager, "writes_message_log", False) is not True:
+                self.history_manager.flush_async()
             # 流式完成后同步 batch 结构，确保 _message_batch 包含完整的 assistant batch
             self._sync_batch_structures()
             # 修复：同步可见范围，避免回收机制误删当前轮次的卡片            # 🔧 T5：同时推进 start（否则回收范围为空）+ 登记新卡片（否则永不可回收）
@@ -24110,14 +24135,23 @@ class OpenAIChatToolWindow(ToolWindow):
             return
         if not self._session_has_history_to_save(session):
             return
-        saved_messages = list(session.messages)
-
         # 🛡️ 跳过无变更保存：自上次保存后会话没有新消息/修改，
         # 避免 _do_post_stream_cleanup 等延迟清理路径重复持久化。
         # 脏标记由 _on_send_clicked / _on_messages_updated / _on_finalize_complete
         # / AutoLoop 等消息修改点置 True，由本 save 函数置 False。
         if not self._session_dirty:
             return
+
+        try:
+            self._write_session_history(session)
+            self._history_write_warning = False
+        except OSError:
+            self._session_dirty = True
+            if not getattr(self, "_is_destroyed", False):
+                self._report_history_write_failure()
+
+    def _write_session_history(self, session):
+        saved_messages = list(session.messages)
 
         # 🛡️ 团队元数据：高频保存路径（每轮消息）也需携带团队字段，
         # 否则团队窗口的会话记录缺 team_run_id/agent_name，恢复时按
@@ -24488,8 +24522,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         session.set_messages(messages or [], preserve_compaction=False)
         self._reconcile_injected_interject_cards(messages or [])
-        # 🛡️ Worker 回传了完整消息列表，标记会话脏以确保后续持久化。
-        self._session_dirty = True
+        # 工具迭代和最终回复经所有过期回调守卫确认后立即提交。
+        self._commit_message_change()
 
         # 用更新后的会话补齐回复增量。不要重画窗口上一次收到的输入用量。
         is_tool_iter = bool(messages and messages[-1].get("role") == "tool")
@@ -27277,7 +27311,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 except Exception:
                     pass
             try:
-                win._auto_save_current_session()
+                if getattr(win.history_manager, "writes_message_log", False) is not True:
+                    win._auto_save_current_session()
             except Exception:
                 pass
         # [PERF-log] enqueue=True 的 loguru sink：退出前冲后台写盘队列，
@@ -27762,14 +27797,10 @@ class OpenAIChatToolWindow(ToolWindow):
         self._initialization_in_progress = False
 
         try:
-            # [PERF-close] 关窗保存一律后台 flush：实测主线程同步 flush
-            # 全量序列化+zstd+SQL 600-700ms，是关窗卡顿主因。flush_async
-            # 用非 daemon 线程，应用退出时解释器 shutdown join 保证写盘
-            # 完成（aboutToQuit 跳过已 unregister 的最后一窗，此处是
-            # 唯一保存点，数据安全由非 daemon join 兜底）。
-            # 🛡️ 返回值 = 本次交给后台 flush 的 pending 会话 id（失败为 None），
-            # 经 extra_skip 传给下方释放入口。
-            _pending_flush = self._auto_save_current_session(flush_mode="async")
+            # 日志引擎已在变更时提交，关窗不得用窗口快照覆盖较新的记录。
+            _pending_flush = None
+            if getattr(self.history_manager, "writes_message_log", False) is not True:
+                _pending_flush = self._auto_save_current_session(flush_mode="async")
 
             # ★ 泄漏修复（P0-1）：关闭窗口时释放 HistoryManager 内存缓存中的
             # 会话消息驻留。保留记录元数据，重开会话时 SQLite 懒加载回填。
@@ -27985,7 +28016,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 if getattr(self, "_is_destroyed", False):
                     if reply_token is not self._reply_token:
                         return
-                    # 关窗路径：窗口已销毁，后台线程直接应用中断消息 + 持久化。
+                    if getattr(self.history_manager, "writes_message_log", False) is True:
+                        # 片段已经提交，销毁后禁止过期 worker 快照再写历史。
+                        return
+                    # 兼容未实现日志能力的存储插件。
                     # 主线程回调（_on_finalize_complete 等）检测 _is_destroyed 全 return，
                     # 无并发写；SessionStore 每线程独立连接（threading.local），
                     # flush() 直接 _do_save() 同步落盘不依赖 QTimer。

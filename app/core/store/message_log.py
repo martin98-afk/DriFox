@@ -1,0 +1,183 @@
+"""SQLite 会话日志。正文不可变，编辑和撤销只追加有序列表的替换区间。"""
+
+import hashlib
+from datetime import datetime
+from sqlite3 import Connection
+
+import orjson
+
+from app.core.store.serde import deserialize, serialize
+
+PREFIX = "df-log-v1:"
+DIGEST_SIZE = 32
+
+
+def initialize_message_log(db) -> None:
+    # 只有明确删除整条会话（含项目清理）才物理删除。不能对 sessions 使用 REPLACE。
+    with db.atomic_write() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS session_message_objects (
+                session_id TEXT NOT NULL, digest BLOB NOT NULL, body BLOB NOT NULL, extra BLOB,
+                PRIMARY KEY(session_id, digest)
+            ) WITHOUT ROWID"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS session_message_events (
+                session_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                position INTEGER NOT NULL, removed INTEGER NOT NULL, refs BLOB NOT NULL,
+                PRIMARY KEY(session_id, revision)
+            ) WITHOUT ROWID"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS session_stream_parts (
+                id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                field TEXT NOT NULL, piece TEXT NOT NULL, stamp TEXT NOT NULL, model TEXT, config TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_session_stream
+               ON session_stream_parts(session_id, revision, id)"""
+        )
+        conn.execute(
+            """CREATE TRIGGER IF NOT EXISTS clear_session_message_log AFTER DELETE ON sessions BEGIN
+                DELETE FROM session_stream_parts WHERE session_id=OLD.session_id;
+                DELETE FROM session_message_events WHERE session_id=OLD.session_id;
+                DELETE FROM session_message_objects WHERE session_id=OLD.session_id;
+                DELETE FROM session_msg_extras WHERE session_id=OLD.session_id;
+            END"""
+        )
+
+
+def revision(value) -> int:
+    if isinstance(value, bytes) and value.startswith(PREFIX.encode()):
+        value = value.decode("ascii")
+    if isinstance(value, str) and value.startswith(PREFIX):
+        rev = int(value[len(PREFIX) :])
+        if rev < 1:
+            raise ValueError("无效的消息日志版本")
+        return rev
+    return 0
+
+
+def digest(message: dict) -> bytes:
+    return hashlib.sha256(orjson.dumps(message, option=orjson.OPT_SORT_KEYS)).digest()
+
+
+def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
+    refs: list[bytes] = []
+    count = 0
+    for rev, pos, removed, data in conn.execute(
+        """SELECT revision, position, removed, refs FROM session_message_events
+           WHERE session_id=? AND revision<=? ORDER BY revision""",
+        (sid, head),
+    ):
+        count += 1
+        if rev != count or pos < 0 or removed < 0 or pos + removed > len(refs) or len(data) % DIGEST_SIZE:
+            raise ValueError("消息事件序号或区间损坏")
+        refs[pos : pos + removed] = [data[i : i + DIGEST_SIZE] for i in range(0, len(data), DIGEST_SIZE)]
+    if count != head:
+        raise ValueError("消息事件缺失")
+    return refs
+
+
+def append_change(
+    conn: Connection,
+    sid: str,
+    head: int,
+    previous: list[bytes],
+    current: list[bytes],
+    messages: list,
+    fields: tuple[str, ...],
+) -> int:
+    """按最长公共前后缀定位变化。中部删改、重复消息和撤销不重写后缀正文。"""
+    start = 0
+    limit = min(len(previous), len(current))
+    while start < limit and previous[start] == current[start]:
+        start += 1
+    suffix = 0
+    while suffix < limit - start and previous[-1 - suffix] == current[-1 - suffix]:
+        suffix += 1
+    end = len(current) - suffix
+    removed = len(previous) - start - suffix
+    seen = set(previous) if start < len(previous) else set()
+    for i in range(start, end):
+        key = current[i]
+        if key in seen:
+            continue
+        seen.add(key)
+        msg = messages[i]
+        extra = {f: msg[f] for f in fields if msg.get(f)}
+        body = {k: v for k, v in msg.items() if k not in extra} if extra else msg
+        conn.execute(
+            """INSERT INTO session_message_objects(session_id,digest,body,extra)
+               VALUES(?,?,?,?) ON CONFLICT(session_id,digest) DO NOTHING""",
+            (sid, key, serialize(body), serialize(extra) if extra else None),
+        )
+    conn.execute(
+        "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
+        (sid, head + 1, start, removed, b"".join(current[start:end])),
+    )
+    return head + 1
+
+
+def append_part(conn: Connection, sid: str, field: str, piece: str, model: str, config: str) -> None:
+    """每个 UI 批次一行，和上一份已提交的历史绑定。下一版完整消息提交后自然失效。"""
+    if field not in ("content", "reasoning_content") or not piece:
+        raise ValueError("无效的流式片段")
+    row = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    if not row or not (head := revision(row[0])):
+        raise ValueError("流式回复缺少已提交的会话")
+    conn.execute(
+        """INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp,model,config)
+           VALUES(?,?,?,?,?,?,?)""",
+        (sid, head, field, piece, datetime.now().isoformat(" ", timespec="milliseconds"), model, config),
+    )
+
+
+def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: bool = False) -> list[dict]:
+    refs = replay(conn, sid, head)
+    # 只读取当前可见对象，重复的正文也要反序列化为独立可编辑的字典。
+    messages = []
+    for start in range(0, len(refs), 400):
+        batch = refs[start : start + 400]
+        placeholders = ",".join("?" * len(batch))
+        rows = conn.execute(
+            f"""SELECT digest,body,extra IS NOT NULL,{"extra" if full else "NULL"}
+                FROM session_message_objects WHERE session_id=? AND digest IN ({placeholders})""",
+            (sid, *batch),
+        )
+        objects = {key: (body, has_extra, extra) for key, body, has_extra, extra in rows}
+        for key in batch:
+            body, has_extra, extra = objects[key]
+            msg = deserialize(body)
+            i = len(messages)
+            if has_extra:
+                if i < len(refs) - recent:
+                    msg["_x_idx"] = i
+                    if not full:
+                        # 即使删除/撤销改变位置，后续保存也能定位同一个不可变字段集。
+                        msg["_x_ref"] = key.hex()
+                if full or i >= len(refs) - recent:
+                    if extra is None:
+                        extra = conn.execute(
+                            "SELECT extra FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
+                        ).fetchone()[0]
+                    msg.update(deserialize(extra))
+            messages.append(msg)
+
+    chunks: dict[str, list[str]] = {}
+    partial = {}
+    for field, piece, stamp, model, config in conn.execute(
+        """SELECT field,piece,stamp,model,config FROM session_stream_parts
+           WHERE session_id=? AND revision=? ORDER BY id""",
+        (sid, head),
+    ):
+        if not partial:
+            partial = {"role": "assistant", "content": "", "_partial": True, "timestamp": stamp[:19]}
+            if model:
+                partial.update(model_name=model, config_id=config)
+        chunks.setdefault(field, []).append(piece)
+    if partial:
+        partial.update({field: "".join(pieces) for field, pieces in chunks.items()})
+        messages.append(partial)
+    return messages
