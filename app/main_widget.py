@@ -6022,6 +6022,9 @@ class OpenAIChatToolWindow(ToolWindow):
                     return
                 for win in active:
                     win._team_run_id = new_run_id
+                    session = win.session_manager.get_current_session() if win.session_manager else None
+                    win.title_edit.setText(win._get_session_display_title(session))
+                    win._sync_dialog_title()
                 # 4) 刷新 Tab 分组：run_id 变化 → 窗口移入新 run_id 团队框分组
                 try:
                     tm_win = TabManagerWindow.get_instance()
@@ -6906,19 +6909,52 @@ class OpenAIChatToolWindow(ToolWindow):
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[_refresh_team_ui] 同步 Tab 胶囊/分组跳过: {e}")
 
+    def _get_session_display_title(self, session=None) -> str:
+        """取得会话页显示标题。团队成员共用 run 级任务名，会话自身标题仍独立保存。"""
+        session = session or (self.session_manager.get_current_session() if self.session_manager else None)
+        if not session:
+            return "新对话"
+        local_title = session.topic_summary or session.name or "新对话"
+        run_id = str(getattr(self, "_team_run_id", "") or "")
+        if not run_id:
+            return local_title
+        try:
+            from app.core.team.team_manager import TeamManager
+
+            team_manager = TeamManager.get_instance()
+            title = team_manager.get_team_title_for_run_id(run_id)
+            if title:
+                return title
+        except Exception:
+            pass
+        try:
+            host = TabManagerWindow.get_instance()
+            if host is not None:
+                return host._resolve_team_title(self) or local_title
+        except Exception:
+            pass
+        return local_title
+
+    def _publish_team_title(self, title: str, *, overwrite: bool = False) -> bool:
+        """写入团队 run 的共享标题。普通会话与空标题不产生团队状态。"""
+        run_id = str(getattr(self, "_team_run_id", "") or "")
+        clean = " ".join(str(title or "").split())
+        if not run_id or not clean:
+            return False
+        try:
+            from app.core.team.team_manager import TeamManager
+
+            return TeamManager.get_instance().set_team_title_for_run_id(clean, run_id, overwrite=overwrite)
+        except Exception:
+            logger.debug("写入团队共享标题失败", exc_info=True)
+            return False
+
     def _sync_dialog_title(self):
-        """同步对话框窗口标题为当前会话标题，供 Windows 任务栏区分各窗口
-
-        当会话标题变更（用户重命名 / 主题摘要生成 / 切换会话）时调用，
-        确保每个窗口在 Windows 任务栏右键菜单中显示不同的会话标题。
-
-        团队模式下窗口标题同样保持会话标题（角色名只进胶囊/边框颜色），
-        因此此处不再跳过。
-        """
+        """同步会话页窗口标题。团队成员显示团队 run 共享标题，会话记录保留各自标题。"""
         session = self.session_manager.get_current_session() if self.session_manager else None
         if not session:
             return
-        title = session.topic_summary or session.name or "新对话"
+        title = self._get_session_display_title(session)
         # 临时对话页：窗口/Tab 标题加「临时」前缀（Tab 标题跟随窗口标题）
         if self.__dict__.get("_is_temp_scope", False) and not title.startswith("临时 · "):
             title = f"临时 · {title}"
@@ -12371,7 +12407,7 @@ class OpenAIChatToolWindow(ToolWindow):
             self._push_workbench_updates()
             return
 
-        self.title_edit.setText(session.topic_summary or session.name or "新对话")
+        self.title_edit.setText(self._get_session_display_title(session))
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
         self._sync_dialog_title()
 
@@ -16973,6 +17009,7 @@ class OpenAIChatToolWindow(ToolWindow):
         if current_session and current_session.session_id == session_id:
             current_session.set_topic_summary(new_title)
             current_session.set_user_edited_title(True)
+            self._publish_team_title(new_title, overwrite=True)
             # 4. 同步窗口标题 → Tab 标题（windowTitleChanged 信号自动传播）
             self._sync_dialog_title()
         # 5. 会话数据变更统一通知：刷新历史卡片 + 失效欢迎卡片（recent_sessions
@@ -27259,6 +27296,7 @@ class OpenAIChatToolWindow(ToolWindow):
     def _save_edited_title(self, new_title: str):
         """保存用户编辑的标题"""
         self.title_edit.setText(new_title)
+        self._publish_team_title(new_title, overwrite=True)
 
         # 标记 session 的 user_edited_title = True
         session = self.session_manager.get_current_session()

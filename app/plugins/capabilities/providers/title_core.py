@@ -83,7 +83,8 @@ def _session_title_commit(host: Any):
             if idx is not None:
                 target.history_manager.update_topic_summary(idx, clean)
 
-        target.title_edit.setText(clean)
+        display_title = getattr(target, "_get_session_display_title", None)
+        target.title_edit.setText(display_title(session) if callable(display_title) else clean)
         target._sync_dialog_title()
         return True
 

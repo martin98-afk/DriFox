@@ -21,6 +21,8 @@ from loguru import logger
 
 class DatabaseManager:
     _instance = None
+    _write_lock: Any
+    _read_lock: Any
 
     # 🛡️ P4（T4-TOP6）：写路径批量事务——延迟提交攒批窗口（秒）。
     # SQLite 同步写每次 commit 是主线程卡顿源（WAL+NORMAL 已缓解未消除）。

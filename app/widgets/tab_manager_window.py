@@ -5705,6 +5705,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             project = getattr(window, "_current_project", "") or ""
             _update_tab_icon(idx, project)
 
+    def _sync_team_title_to_view(self, window) -> None:
+        """在激活成员页时把团队 run 标题投影到唯一可见的标题编辑器。"""
+        if not getattr(window, "_team_agent_name", ""):
+            return
+        title = self._resolve_team_title(window)
+        editor = getattr(window, "title_edit", None)
+        if not title or editor is None:
+            return
+        try:
+            if editor.text() != title:
+                editor.setText(title)
+        except (RuntimeError, AttributeError):
+            pass
+
     def _sync_team_header_title(self, window) -> None:
         """团队框 header 任务标题 + 成员行统一标题同步
 
@@ -5829,9 +5843,22 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             def is_default_title(_text: str) -> bool:  # noqa: ARG001
                 return False
 
+        try:
+            from app.core.team.team_manager import TeamManager
+
+            team_manager = TeamManager.get_instance()
+            shared_title = team_manager.get_team_title_for_run_id(run_id)
+            if shared_title:
+                return shared_title
+        except Exception:
+            team_manager = None
+
         best = None  # (created_at, title)；created_at 最早者胜
         tm = TabManagerWindow.get_instance()
-        for w in tm._windows if tm is not None else []:
+        team_windows = list(getattr(tm, "_windows", ()) or ())
+        if window not in team_windows:
+            team_windows.append(window)
+        for w in team_windows:
             try:
                 if TabManagerWindow._resolve_tab_team_id(w) != run_id:
                     continue
@@ -5848,6 +5875,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 continue
         if best is not None:
+            if team_manager is not None:
+                try:
+                    team_manager.set_team_title_for_run_id(best[1], run_id)
+                except Exception:
+                    pass
             return best[1]
         # 成员窗口已关闭：回查历史库（团队会话可能被挤出内存前 500 条，
         # get_team_sessions_by_run_id 直查存储，不受内存上限影响）
@@ -5873,6 +5905,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         resolved = best[1] if best is not None else ""
+        if resolved and team_manager is not None:
+            try:
+                team_manager.set_team_title_for_run_id(resolved, run_id)
+            except Exception:
+                pass
         cache[run_id] = (now, resolved)
         return resolved or team_name
 
@@ -6112,7 +6149,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 团队窗口：宿主窗口标题保持会话标题（角色名只进胶囊），避免被角色名污染
             team_agent = getattr(win, "_team_agent_name", "") or ""
             if team_agent:
-                t = _get_window_session_title(win) or win.windowTitle()
+                t = self._resolve_team_title(win) or win.windowTitle()
             else:
                 t = win.windowTitle()
             if t:
@@ -6198,6 +6235,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if pages:
                 pages.remember_team_view()
             self._activate_content_page(win)
+            self._sync_team_title_to_view(win)
             self.activeTabChanged.emit(index)
             # UI 插件浮动卡片按标签页投影显隐（per-tab 隔离）：
             # 卡片单实例挂全局容器，这里按目标标签页的可见记录 show/hide

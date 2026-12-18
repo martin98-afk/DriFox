@@ -1303,6 +1303,46 @@ class TeamManager:
             data = self._get_team_data(team_name)
             return data.get("run_id", "") or ""
 
+    def get_team_title_for_run_id(self, run_id: str, team_name: str = DEFAULT_TEAM) -> str:
+        """读取团队运行级共享标题。空值表示该 run 尚无任务标题。"""
+        if not run_id:
+            return ""
+        with self._data_lock:
+            data = self._get_team_data(team_name)
+            titles = data.get("titles_by_run_id") or {}
+            return str(titles.get(run_id) or "").strip()
+
+    def set_team_title_for_run_id(
+        self,
+        title: str,
+        run_id: str,
+        team_name: str = DEFAULT_TEAM,
+        *,
+        overwrite: bool = False,
+    ) -> bool:
+        """保存团队运行级共享标题。
+
+        首次生成采用首次写入语义，避免成员切到新会话时覆盖团队标题。
+        用户显式重命名时可传 overwrite=True。标题跟随 run_id 隔离，
+        新团队运行不会继承上一轮任务名。
+        """
+        if not run_id:
+            return False
+        clean = " ".join(str(title or "").split())
+        if not clean:
+            return False
+        with self._data_lock:
+            data = self._get_team_data(team_name)
+            titles = dict(data.get("titles_by_run_id") or {})
+            current = str(titles.get(run_id) or "").strip()
+            if current == clean or (current and not overwrite):
+                return False
+            titles[run_id] = clean
+            keep = self._active_keep_set(data, team_name, run_id)
+            data["titles_by_run_id"] = self._prune_run_mapping(titles, keep)
+            self._save_team_data(team_name)
+            return True
+
     def get_team_run_ids(self, team_name: str = DEFAULT_TEAM) -> List[str]:
         """🛡️ M1：列出当前团队中所有出现过的 run_id（去重，按首次出现顺序）。
 
