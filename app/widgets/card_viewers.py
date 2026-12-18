@@ -3351,7 +3351,8 @@ class CodeWebViewer(ServoView):
                        的 10px 内边距对不上。取与内容行同规格的 4px 10px。 */
                     padding: 4px 10px;
                     color: var(--text-secondary);
-                    background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
+                    /* 无底色：思考预览不再铺灰底条，分区交给左侧竖线。 */
+                    background: transparent;
                     border-radius: 4px;
                     font-family: var(--dfx-font-family, '{font_family}', sans-serif);
                     font-size: {code_font_size}px;
@@ -3988,13 +3989,11 @@ class CodeWebViewer(ServoView):
 
                 .think-block {{
                     margin: 4px 0;
-                    /* 浅底与正文区分；不加左边线/左侧额外 pad，与工具块左对齐（用户要求） */
-                    background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
-                    border-radius: 6px;
+                    /* 无底色：左侧竖线承担分区，与工具块左对齐（用户要求）。 */
+                    background: transparent;
                 }}
                 .think-compact {{
-                    background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
-                    border-radius: 4px;
+                    background: transparent;
                 }}
                 .think-compact[data-block-key] {{
                     display: flex;
@@ -4276,12 +4275,10 @@ class CodeWebViewer(ServoView):
                         animation: none !important;
                     }}
                 }}
-                /* 展开后的内容区补一层浅底：标题行保持透明，只让真正展开出来的
-                   参数表/diff/结果与正文有底色区分（原先全透明，内容与正文混在一起）。 */
+                /* 展开后的内容区不再补浅底：无底色 + 左侧竖线（参考 codex）。 */
                 .tool-block[data-expanded="true"] > .cm-collapsible__body > .tool-expanded-content,
                 .think-block[data-expanded="true"] > .cm-collapsible__body > .think-content {{
-                    background: {"rgba(15, 23, 42, 0.045)" if _is_light_diff else "rgba(255, 255, 255, 0.05)"};
-                    border-radius: 6px;
+                    background: transparent;
                 }}
                 .tool-result-icon {{
                     position: relative;
