@@ -1055,6 +1055,7 @@ def _session_control(host: Any):
                             "role": "user",
                             "content": text,
                             "_hook_event": hook_event,
+                            # delivery ID 用于去重。显示侧按注入标记过滤，避免伪造用户卡片。
                             "_turn_id": event_id,
                             "_delivery_session_id": expected_session_id,
                             "_hook_injected": True,

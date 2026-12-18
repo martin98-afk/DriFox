@@ -1394,16 +1394,14 @@ def _has_hook_markup(text: str) -> bool:
 
 
 def _is_hook_message(msg: Dict[str, Any]) -> bool:
-    """判断消息是否为 hook 内部通知消息
+    """判断消息是否为 hook 内部通知消息。
 
-    带轮次 ID 的用户消息属于独立发送。其余消息沿用两层判断：
-    1. 首选 _hook_event 字段；TeamMail 例外：
-       仅流式 hook 注入形态算 hook（不渲染），非流式的普通任务邮件仍渲染
-    2. 兜底内容格式匹配（<system-reminder><xxx-hook>...</xxx-hook></system-reminder>）
-       用于旧数据或字段丢失的极端情况
+    - ``_hook_injected`` 标记的繁忙态注入即使带去重 ID 也不渲染。
+    - 其他带轮次 ID 的用户消息属于独立发送，保留为可见用户卡片。
+    - 其余消息按 ``_hook_event`` 和 hook 内容标签判断，TeamMail 保留专用规则。
 
     Returns:
-        True 表示是 hook 消息，应跳过渲染
+        True 表示是 hook 消息，应跳过渲染。
     """
     # 繁忙时由 hook 队列注入的消息虽然有去重 ID，仍属于内部上下文，不渲染为用户卡片。
     if msg.get("_hook_injected") is True:
