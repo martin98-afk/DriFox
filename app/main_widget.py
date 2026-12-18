@@ -22072,8 +22072,27 @@ class OpenAIChatToolWindow(ToolWindow):
         return [{"type": "text", "text": user_text}] + image_blocks
 
     def _on_send_clicked_inverse(self):
-        """Ctrl+Enter 发送入口：繁忙时恒为设置项的另一行为"""
+        """Ctrl+Enter 发送入口：繁忙时恒为设置项的另一行为
+
+        新会话（空会话）状态下发送后自动新建会话：本窗口留在原标签页继续运行，
+        新标签页以空会话承接下一个任务；新建失败不影响当前发送。
+        """
+        session = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+        start_fresh = (
+            session is not None
+            and not self._is_streaming
+            and self._deferred_send_pending <= 0
+            and is_session_empty(session)
+        )
         self._on_send_clicked(inverse=True)
+        if not (start_fresh and self._is_streaming):
+            return
+        tm = TabManagerWindow.get_instance()
+        if tm is None:
+            return
+        new = tm.spawn_tab(self, new_session=True, temp_scope=self.__dict__.get("_is_temp_scope", False))
+        if new is not None:
+            QTimer.singleShot(0, lambda: new._safe_timer_call(new._focus_input_if_active))
 
     def _on_send_clicked(
         self,

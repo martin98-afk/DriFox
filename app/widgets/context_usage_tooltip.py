@@ -457,8 +457,11 @@ class ContextBreakdownTooltip(QWidget):
             item = layout.takeAt(0)
             w = item.widget()
             if w:
-                # 先脱离父控件：deleteLater 要等事件循环，可见态刷新时旧行
-                # 仍会残留在窗口上多画一帧
+                # 必须先 hide() 再 setParent(None)：悬浮窗可见时刷新会重建行，
+                # 旧行直接 setParent(None) 脱离父控件即变独立顶层窗口（无父），
+                # 下一拍事件循环被系统当普通窗口显示在屏幕左上角一闪而过（幽灵窗口）。
+                # hide() 先摘掉可见态，再断父引用 + deleteLater 排队销毁。
+                w.hide()
                 w.setParent(None)
                 w.deleteLater()
 
