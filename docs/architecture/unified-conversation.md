@@ -83,15 +83,19 @@
 - **P2b（下一步，最高优先）**：把 `ChatBackend` 的会话级能力收进 `SessionRuntime`（每会话引擎 / worker），
   `ChatBackend` 从「每窗口一份」降为服务内部的会话引擎；旧调用点走兼容门面。
   这是「并行对话」的前提：`_switch_to_session_by_id`（main_widget.py:21782）目前会停流 + `reset_session_state`。
-- **P3 单窗口化**（手术方案已出，行号见交接）：
-  - P3a 壳单窗：`spawn_tab` 路由化（session_record→`_switch_to_session_by_id`、new_session→`_create_new_session`、
-    branch→新会话+bind）；`_windows` 收敛为 `[view]`；`_bind_session(sid)` 取代 `_apply_active_window_switch` 的窗口入参；
-  - P3b 草稿退役：`_draft_window` / `promote_draft` / `enter_new_chat` → 绑定未落盘草稿 sid；
-  - P4a 活动条：`TabPanel` 行数据源切 `ActivityTable`（`app/widgets/activity_strip.py` 控制器已就绪，
-    9 功能用例 + 1 真实 TabPanel offscreen 冒烟）。
-- **P4b 插件 scope**：`WindowServiceRegistry` 已支持 `scope=`（`window_id` 兼容别名）；
+- **P3a 完成（单窗口化）**：`spawn_tab` 路由到唯一视图（session_record→`_switch_to_session_by_id`、
+  new_session→`_create_new_session(close_history=True, force_in_place=True)`、branch→`_create_branched_session`）；
+  `add_window` 只登记唯一视图（`_windows=[view]`，不再 `panel.add_tab`）；`get_current_window`＝`_single_view()`；
+  `_bind_session(sid)` 绑定会话并发布 `EV_SESSION_BOUND`；`_close_window_at` 单窗守卫（关标签=就地新建会话）；
+  `enter_new_chat` 复用唯一视图（不再 new OpenAIChatToolWindow / 草稿窗口）。
+- **P4a 完成（活动会话条）**：TabManagerWindow `_init_activity_strip` 把 `ConversationService.add_activity_listener`
+  经 `activity_changed` 信号投到主线程 → `ActivityStrip.apply`（muted 保护：投影期自动选中不触发切换）；
+  `tabSelected(index)`→`strip.session_at(index)`→`_bind_session(sid)`；`tabCloseRequested`→报错行 dismiss、运行行 stop+forget。
+  `_update_tab_icon` / `refresh_capsule_for_window` 在活动条模式下跳过（窗口索引不再对应行）。
+- **P4b 进行中（插件 scope）**：`WindowServiceRegistry` `scope=` 已支持；回调 ctx 加 `session_id`；
+  `EV_SESSION_BOUND` 已定义并在 `_bind_session` 发布。
   余下：`UIPluginRegistry` 12 个带 window_id 方法 + `_tab_card_visibility` 等字典键、`CapabilityPool` host→UIHost、
-  回调 ctx（+session_id/view）、`EV_SESSION_BOUND`。
+  `_build_card_context` 的 `session_id`。
 - **P4c 清理**：`TabManagerWindow._windows`、`_build_new_window`、per-window 重组件（HookManager/线程池/引擎）。
 
 ## 8. 未决与兼容项
