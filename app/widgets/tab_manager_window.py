@@ -442,6 +442,9 @@ def _update_tab_icon(tab_idx: int, project: str):
     tm = TabManagerWindow.get_instance()
     if tm is None:
         return
+    if getattr(tm, "_activity_strip", None) is not None:
+        # 单窗口化：TabPanel 行 = 活动会话条（由会话 id 驱动，不再与窗口索引对齐）
+        return
     try:
         # 团队窗口：刷新团队框 header 的项目 icon（团队级数据）
         if 0 <= tab_idx < len(tm._windows):
@@ -5521,6 +5524,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         return idx
+
     def refresh_capsule_for_window(self, window):
         """主动刷新指定窗口的 Tab 胶囊（基于其 _team_agent_name）。
 
@@ -5534,6 +5538,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         任务标题（run 内最早生成的真实标题，未生成时回退团队名），成员行
         不再各自重复会话标题；离开团队时 set_tab_team 移除分组自然清理。
         """
+        if getattr(self, "_activity_strip", None) is not None:
+            # 单窗口化：TabPanel 行 = 活动会话条（不按窗口索引），团队胶囊/分组不随窗口更新
+            return
         idx = self._window_to_index.get(id(window), -1)
         if idx < 0 or idx >= len(self._windows):
             return
@@ -6121,8 +6128,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return None
         try:
             self._ensure_view_registered(view)
-            if self._current_view_session_id() != sid:
+            prev_sid = self._current_view_session_id()
+            if prev_sid != sid:
                 view._switch_to_session_by_id(sid)
+                try:
+                    from app.core.infra.ui_event_bus import EV_SESSION_BOUND, UIEventBus
+
+                    UIEventBus.get_instance().publish(
+                        EV_SESSION_BOUND,
+                        session_id=sid,
+                        prev_session_id=prev_sid,
+                        window_id=getattr(view, "_window_id", ""),
+                    )
+                except Exception:
+                    pass
             if activate:
                 with self._suppress_fade_activation():
                     self._apply_active_window_switch(view, -1)

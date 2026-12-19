@@ -127,6 +127,13 @@ def callback_context(plugin_name: str, win, extra: dict) -> dict:
         return ctx
     ctx["main_widget"] = win
     ctx["window_id"] = getattr(win, "_window_id", None)
+    # 统一会话架构：会话作用域键（session_id 为权威 scope；window_id 过渡期保留）
+    try:
+        _sm = getattr(win, "session_manager", None)
+        _sess = _sm.get_current_session() if _sm is not None else None
+        ctx["session_id"] = str(getattr(_sess, "session_id", "") or "") if _sess is not None else ""
+    except Exception:
+        ctx["session_id"] = ""
     # 同 _build_card_context：登记插件 → 窗口绑定，供无 ctx 的后台调用解析 host
     from app.plugins.capabilities.resolve import note_host
 
