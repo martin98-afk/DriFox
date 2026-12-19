@@ -80,9 +80,18 @@
 - **P2a 完成**：`ChatBackend` 事件桥（`_wrap_service_bridge` / `_publish_service_event` / `_publish_service_decision`）：
   流式 / 权限 / 问答 / 报错状态实时投影到 `ConversationService` 活动表 + 会话订阅；
   `tests/core/test_backend_activity_bridge.py`（6 用例）。
-- **P2b（下一步，最高优先）**：把 `ChatBackend` 的会话级能力收进 `SessionRuntime`（每会话引擎 / worker），
-  `ChatBackend` 从「每窗口一份」降为服务内部的会话引擎；旧调用点走兼容门面。
-  这是「并行对话」的前提：`_switch_to_session_by_id`（main_widget.py:21782）目前会停流 + `reset_session_state`。
+- **P2b 核心完成（会话级引擎 / 服务派发 / 订阅事件 / 后台落盘）**：
+  `SessionRunner`（`app/core/conversation/runner.py`，挂 `SessionRuntime.runner`）：`start(PendingRequest)` →
+  该会话独立引擎 `send_message`，`stop(request_id)` → 引擎停止，`cleanup()` 释放引擎。
+  `ConversationService` 派发优先走 `runner.start`、停止/遗忘优先走 `runner.stop`（无 runner 回落 dispatcher/stopper）。
+  `ChatBackend`：`bind_service`（运行时释放钩子清理 runner）、`ensure_session_runner`（每会话独立 `UIEngine` +
+  `BoundSessionManager(session)`）、`send_to_session`（`svc.send` → dispatch → runner）、
+  `_make_service_bridge` 按会话 `session_id` 发布事件 + 无头落盘（`messages_updated` 合并写回 + 持久化，
+  `stream_finished`/`error` 持久化；`message_merge.py` 抽共享纯函数，主窗口同源委托）。
+  切换当前会话（`set_current_session`）不停已派发的后台会话 run。
+  测试：`tests/core/test_session_runner_dispatch.py`、`tests/core/test_backend_session_runner.py`。
+  **余下（UI 接入）**：`_switch_to_session_by_id`（main_widget.py）仍停流 + `reset_session_state`；主窗口发送仍走
+  `_chat_engine` 旧路径未接 `send_to_session`；`_chat_engine` 随绑定会话切换、切回运行中会话的卡片/流式重建待做。
 - **P3a 完成（单窗口化）**：`spawn_tab` 路由到唯一视图（session_record→`_switch_to_session_by_id`、
   new_session→`_create_new_session(close_history=True, force_in_place=True)`、branch→`_create_branched_session`）；
   `add_window` 只登记唯一视图（`_windows=[view]`，不再 `panel.add_tab`）；`get_current_window`＝`_single_view()`；
