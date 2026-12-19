@@ -102,9 +102,13 @@
   `tabSelected(index)`→`strip.session_at(index)`→`_bind_session(sid)`；`tabCloseRequested`→报错行 dismiss、运行行 stop+forget。
   `_update_tab_icon` / `refresh_capsule_for_window` 在活动条模式下跳过（窗口索引不再对应行）。
 - **P4b 进行中（插件 scope）**：`WindowServiceRegistry` `scope=` 已支持；回调 ctx 加 `session_id`；
-  `EV_SESSION_BOUND` 已定义并在 `_bind_session` 发布。
-  余下：`UIPluginRegistry` 12 个带 window_id 方法 + `_tab_card_visibility` 等字典键、`CapabilityPool` host→UIHost、
-  `_build_card_context` 的 `session_id`。
+  `EV_SESSION_BOUND` 已定义并在 `_bind_session` 发布；`GLOBAL_SCOPE` 别名（= `GLOBAL_WINDOW_ID`）；
+  `UIPluginRegistry` 的 `set_context_provider` / `_build_card_context` / `_make_context_provider` /
+  `unregister_window` 接受 `scope=`（与 `window_id` 同时给时双写/双清）；卡片 ctx 必含 `session_id`
+  （provider 未给时从宿主当前会话补）。测试：`tests/plugins/test_ui_registry_scope.py`。
+  余下：`_tab_card_visibility` / `_workbench_card_scopes` / `_plugin_tab_scopes` 调用点切到 session_id
+  （与 `workbench_panel.switch_scope` 协调）、`CapabilityPool` host→UIHost（进程一份池）、
+  `register_window` 等插件独立窗口方法保持 window_id。
 - **P4c 清理**：`TabManagerWindow._windows`、`_build_new_window`、per-window 重组件（HookManager/线程池/引擎）。
 
 ## 8. 未决与兼容项
