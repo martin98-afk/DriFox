@@ -80,6 +80,15 @@ def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
     return refs
 
 
+def prune_stream_parts(conn: Connection, sid: str, head: int) -> int:
+    """清理已被新版本取代的流式片段，只保留当前版本的未完成回复。"""
+    cursor = conn.execute(
+        "DELETE FROM session_stream_parts WHERE session_id=? AND revision<?",
+        (sid, head),
+    )
+    return max(0, cursor.rowcount)
+
+
 def append_change(
     conn: Connection,
     sid: str,
@@ -113,11 +122,14 @@ def append_change(
                VALUES(?,?,?,?) ON CONFLICT(session_id,digest) DO NOTHING""",
             (sid, key, serialize(body), serialize(extra) if extra else None),
         )
+    next_head = head + 1
     conn.execute(
         "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
-        (sid, head + 1, start, removed, b"".join(current[start:end])),
+        (sid, next_head, start, removed, b"".join(current[start:end])),
     )
-    return head + 1
+    # 旧版本片段已被本次提交的完整消息取代，同事务清理避免表随流式回复无限增长。
+    prune_stream_parts(conn, sid, next_head)
+    return next_head
 
 
 def append_part(conn: Connection, sid: str, field: str, piece: str, model: str, config: str) -> None:

@@ -863,6 +863,9 @@ class SessionRepository:
             changed = not head or previous != current
             if changed:
                 head = message_log.append_change(conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS)
+            elif head:
+                # 无新版本时不会走 append_change，仍清掉历史上残留的旧版本片段。
+                message_log.prune_stream_parts(conn, session_id, head)
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             user_edited = 1 if session.get("user_edited_title", False) else 0
             session_data = {

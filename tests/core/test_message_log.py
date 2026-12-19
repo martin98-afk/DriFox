@@ -251,3 +251,55 @@ def test_no_changes_do_not_rewrite_session_or_metadata(store):
     assert repo.update_title("same", "新标题")
     assert conn.total_changes == before + 1
     assert conn.execute("SELECT messages FROM sessions").fetchone()[0] == old[0]
+
+
+def test_new_version_prunes_superseded_stream_parts(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    record = {"session_id": "parts", "messages": [{"role": "user", "content": "问"}]}
+    assert repo.save(record)
+    assert store.append_stream_part("parts", "content", "半截", "", "")
+    assert conn.execute("SELECT count(*) FROM session_stream_parts WHERE session_id='parts'").fetchone()[0] == 1
+    # 无新版本的保存必须保留当前版本片段，否则崩溃恢复会丢未完成回复
+    assert repo.save(record)
+    assert conn.execute("SELECT count(*) FROM session_stream_parts WHERE session_id='parts'").fetchone()[0] == 1
+    assert repo.get("parts")["messages"][-1]["_partial"] is True
+    # 历史遗留的旧版本片段在无变化保存时一并清掉
+    conn.execute(
+        "INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp) "
+        "VALUES('parts',0,'content','旧','2026-01-01 00:00:00')"
+    )
+    conn.commit()
+    assert repo.save(record)
+    assert [r[0] for r in conn.execute("SELECT revision FROM session_stream_parts WHERE session_id='parts'")] == [1]
+    # 新版本提交后旧片段随事务删除
+    changed = {
+        "session_id": "parts",
+        "messages": [{"role": "user", "content": "问"}, {"role": "assistant", "content": "答"}],
+    }
+    assert repo.save(changed)
+    assert conn.execute("SELECT count(*) FROM session_stream_parts WHERE session_id='parts'").fetchone()[0] == 0
+    assert repo.get("parts")["messages"][-1]["content"] == "答"
+    assert not repo.get("parts")["messages"][-1].get("_partial")
+
+
+def test_lazy_light_assistant_message_survives_consolidate_and_save(store):
+    from app.core.conversation.message_content import consolidate_messages, normalize_message
+
+    repo = store.session_repo
+    msgs = [{"role": "user", "content": "q0"}]
+    msgs.append({"role": "assistant", "content": "", "reasoning_content": "只有思考"})
+    msgs.extend({"role": "user", "content": f"q{i}"} for i in range(1, 6))
+    assert repo.save({"session_id": "lazy", "messages": msgs})
+    lazy, pending = repo.get_messages_with_lazy_extras("lazy", [])
+    assert pending
+    light = next(m for m in lazy if "_x_ref" in m)
+    assert light["role"] == "assistant" and "reasoning_content" not in light
+    kept = normalize_message(light)
+    assert kept is not None and kept["_x_idx"] == light["_x_idx"] and kept["_x_ref"] == light["_x_ref"]
+    normalized = consolidate_messages(lazy)
+    assert len(normalized) == len(msgs)
+    assert repo.save({"session_id": "lazy", "messages": [*normalized, {"role": "assistant", "content": "答"}]})
+    reopened = repo.get_full_messages("lazy")
+    assert len(reopened) == len(msgs) + 1
+    assert any(m.get("reasoning_content") == "只有思考" for m in reopened)

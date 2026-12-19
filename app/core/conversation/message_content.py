@@ -1008,8 +1008,14 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if message.get("_partial"):
             normalized["_partial"] = True
 
-        if not normalized.get("content") and not normalized.get("tool_calls") and not normalized.get(
-                "reasoning_content"):
+        # 轻量读出的旧消息只有 _x_idx/_x_ref 哨兵、正文和剥离字段待补载：
+        # 仅凭当前缺 reasoning_content 判定为空会丢弃消息并让后续 extras 索引错位。
+        if (
+            not normalized.get("content")
+            and not normalized.get("tool_calls")
+            and not normalized.get("reasoning_content")
+            and "_x_idx" not in normalized
+        ):
             return None
         return normalized
 

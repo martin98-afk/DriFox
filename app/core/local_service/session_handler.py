@@ -169,14 +169,7 @@ class APIHistoryManager:
                 if not s.get("messages") and self._session_store and self._session_store.is_initialized:
                     full = self._session_store.get_session(session_id)
                     if full:
-                        messages = full.get("messages", [])
-                        # [T2f] 轻量 blob 的剥离字段在 session_msg_extras 表，必须合并回填；
-                        # 否则轻量消息进后续保存链会丢历史 extras
-                        extras = self._session_store.load_msg_extras(session_id)
-                        if extras:
-                            from app.core.store.session_repository import merge_extras_into
-
-                            merge_extras_into(messages, extras)
+                        messages = self._full_messages(session_id, full.get("messages", []))
                         s["messages"] = messages
                         s["message_count"] = full.get("message_count", len(messages))
                         # system_prompt 轻量列表不加载（None 哨兵），借全量查询回填
@@ -188,9 +181,25 @@ class APIHistoryManager:
         if self._session_store and self._session_store.is_initialized:
             s = self._session_store.get_session(session_id)
             if s is not None:
+                s["messages"] = self._full_messages(session_id, s.get("messages", []))
                 self._revive_session_images(s)
             return s
         return None
+
+    def _full_messages(self, session_id: str, messages: List[Dict]) -> List[Dict]:
+        """读取含剥离字段的完整消息；存储不支持完整读时按 extras 表补回。"""
+        reader = getattr(self._session_store, "get_full_messages", None)
+        if callable(reader):
+            try:
+                return reader(session_id) or []
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[APIHistoryManager] 完整消息读取失败 {session_id[:8]}: {e}")
+        extras = self._session_store.load_msg_extras(session_id)
+        if extras:
+            from app.core.store.session_repository import merge_extras_into
+
+            merge_extras_into(messages, extras)
+        return messages
 
     def get_session_by_index(self, idx: int) -> Optional[List[Dict]]:
         if 0 <= idx < len(self._api_sessions):

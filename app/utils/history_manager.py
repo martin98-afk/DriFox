@@ -3068,6 +3068,14 @@ class HistoryManager:
                             # compaction_state 等），导入侧无差异。
                             full = self._session_store.get_session(sid)
                             if full:
+                                reader = getattr(self._session_store, "get_full_messages", None)
+                                if callable(reader):
+                                    try:
+                                        full["messages"] = reader(sid)
+                                    except Exception as e:  # noqa: BLE001
+                                        logger.debug(
+                                            f"[HistoryManager] 导出读取完整消息失败 {sid[:8]}: {e}"
+                                        )
                                 session = full
                         except Exception as e:
                             logger.debug(f"[HistoryManager] 导出读取完整会话失败 {sid[:8]}: {e}")

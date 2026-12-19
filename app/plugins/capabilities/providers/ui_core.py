@@ -738,9 +738,16 @@ def _engine_session_resume(host: Any):
         from app.core.conversation.engine_session import EngineSessionImpl
         from app.core.store import SessionStore
 
-        data = SessionStore.get_instance().get_session(str(session_id))
+        store = SessionStore.get_instance()
+        data = store.get_session(str(session_id))
         if not data:
             raise KeyError(f"session {session_id} not found")
+        reader = getattr(store, "get_full_messages", None)
+        if callable(reader):
+            try:
+                data["messages"] = reader(str(session_id))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[ui_core] 恢复会话读取完整消息失败 {str(session_id)[:8]}: {e}")
         session = ChatSession.from_dict(data)
         backend = getattr(host, "backend", None)
         impl = EngineSessionImpl(
