@@ -113,9 +113,14 @@ def _run_scene(mode: str, out_path: str) -> None:
     bc.setup_isolation(f"32conc_{mode}")
     logging.disable(logging.INFO)
 
+    from PyQt5.QtCore import QCoreApplication, Qt
     from PyQt5.QtWidgets import QApplication
 
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
+    if app is None:
+        QCoreApplication.setAttribute(Qt.AA_UseOpenGLES)
+        QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+        app = QApplication([])
 
     # 导入段（所有场景一致，算进基线）
     from app.core.conversation.backend import ChatBackend  # noqa: F401
@@ -151,6 +156,67 @@ def _run_scene(mode: str, out_path: str) -> None:
         n_runners = sum(1 for b in backends if b._chat_engine is not None)
         policy = None
     elif mode == "baseline":
+        n_runners = 0
+        policy = None
+    elif mode == "window":
+        # 完整主窗口（TabManagerWindow + OpenAIChatToolWindow + 插件栈），
+        # 与 tests/ui/conftest.py 的 ui_app 同链，代表老架构「单个窗口」的 UI 成本。
+        from PyQt5.QtWidgets import QWidget
+        from app.utils.config import Settings
+        from app.widgets.tab_manager_window import TabManagerWindow
+        from app.main_widget import OpenAIChatToolWindow
+
+        settings = Settings.get_instance()
+        try:
+            from qfluentwidgets import setFontFamilies, setTheme, Theme
+
+            setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)
+            setFontFamilies([settings.llm_font_family.value])
+        except Exception:
+            pass
+
+        class _FakePage(QWidget):
+            def __init__(self):
+                super().__init__()
+                self.cfg = Settings.get_instance()
+
+            def isActiveWindow(self):
+                return True
+
+            @property
+            def workflow_name(self):
+                return "bench_window"
+
+            @property
+            def global_variables_changed(self):
+                class _S:
+                    def connect(self, *a, **k):
+                        pass
+
+                return _S()
+
+            def setUpdatesEnabled(self, e):
+                pass
+
+            def update(self):
+                pass
+
+            def show_splitter(self):
+                pass
+
+            def hide_splitter(self):
+                pass
+
+        page = _FakePage()
+        tm = TabManagerWindow.create_instance()
+        tm.complete_construction()
+        window = OpenAIChatToolWindow(page)
+        tm.add_window(window)
+        tm.show()
+        deadline = time.perf_counter() + 120
+        while getattr(window, "_initialization_in_progress", False) and time.perf_counter() < deadline:
+            bc.spin_qt_events(app, 50)
+        bc.spin_qt_events(app, 800)  # 600ms 延迟批（引擎 / git 预热等）落地
         n_runners = 0
         policy = None
     else:
@@ -203,7 +269,7 @@ def _spawn(mode: str, out_path: str) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["baseline", "unified", "legacy"])
+    ap.add_argument("--mode", choices=["baseline", "unified", "legacy", "window"])
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -214,7 +280,7 @@ def main() -> None:
 
     bc.warn_if_drifox_running("32_concurrency_mem")
     results = {}
-    for mode in ("baseline", "unified", "legacy"):
+    for mode in ("baseline", "unified", "legacy", "window"):
         out = os.path.join(str(bc.RESULTS_DIR), f"32conc_{mode}.json")
         results[mode] = _spawn(mode, out)
         print(f"[{mode}] done")
@@ -230,6 +296,12 @@ def main() -> None:
         "unified_extra_ws_mb": round(uni["after_ws_mb"] - results["baseline"]["after_ws_mb"], 1),
         "legacy_extra_ws_mb": round(leg["after_ws_mb"] - results["baseline"]["after_ws_mb"], 1),
     }
+    win = results["window"]
+    win_private = round(win["after_private_mb"] - base, 1)
+    summary["window_ui_private_mb"] = win_private
+    summary["window_ui_ws_mb"] = round(win["after_ws_mb"] - results["baseline"]["after_ws_mb"], 1)
+    # 老架构 32 个标签页 = 32 份完整窗口 UI + 32 份后端（本基准测得 legacy 后端增量）
+    summary["legacy_32_windows_ui_estimate_private_mb"] = round(win_private * N_SESSIONS, 1)
     summary["legacy_over_unified_private"] = round(
         summary["legacy_extra_private_mb"] / max(summary["unified_extra_private_mb"], 0.1), 2
     )
@@ -237,7 +309,7 @@ def main() -> None:
 
     print("\n=== 32 并发资源占用（PrivateUsage / WorkingSet，MB）===")
     print(f"{'mode':<10}{'delta_private':>14}{'delta_ws':>12}{'after_private':>14}{'elapsed_s':>11}")
-    for m in ("baseline", "unified", "legacy"):
+    for m in ("baseline", "unified", "legacy", "window"):
         r = results[m]
         print(
             f"{m:<10}{r['delta_private_mb']:>14.1f}{r['delta_ws_mb']:>12.1f}"
@@ -246,6 +318,10 @@ def main() -> None:
     print(
         f"\nunified +{summary['unified_extra_private_mb']}MB vs legacy +{summary['legacy_extra_private_mb']}MB "
         f"→ legacy/unified = {summary['legacy_over_unified_private']}x"
+    )
+    print(
+        f"单窗口 UI 增量 {summary['window_ui_private_mb']}MB（Private）/ {summary['window_ui_ws_mb']}MB（WS）"
+        f" → 老架构 32 窗口 UI 估算 +{summary['legacy_32_windows_ui_estimate_private_mb']}MB"
     )
     for m in ("unified", "legacy"):
         print(f"{m} instances: {json.dumps(results[m]['instances'], ensure_ascii=False)}")
