@@ -12177,7 +12177,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 独占模式拦截已移除（用户决策 2026-08-21）：autoloop 运行卡（full 覆盖层）
         # 已物理替换发起 tab 的对话框，其他标签页不应被软件级限制阻断。
-        if self._is_streaming and self.backend.chat_engine:
+        # [统一会话] 旧会话正在流：新建会话不打断它——旧会话转后台（无头）跑完，
+        # 事件照常进统一服务（活动条可选回切）；这里只复位窗口级流式展示状态。
+        _prev_sid = str(getattr(self, "_current_session_id", "") or "")
+        _prev_runner = None
+        if self._is_streaming and _prev_sid:
+            try:
+                _prev_runner = self.backend.session_runner(_prev_sid)
+            except Exception:  # noqa: BLE001 - 查询失败按无 runner 处理
+                _prev_runner = None
+        _keep_prev_stream = bool(_prev_runner is not None and getattr(_prev_runner, "busy", False))
+        if _keep_prev_stream:
+            self._set_ai_state("idle")
+            try:
+                self._dismiss_pending_overlay_cards()
+            except Exception as exc:  # noqa: BLE001 - 收卡失败不拦新建会话
+                logger.debug(f"[UnifiedSession] 新建会话收起等待浮层失败: {exc}")
+        elif self._is_streaming and self.backend.chat_engine:
             # 🐛 修复（切换项目/新建会话打断对话）：
             # 1) stop_streaming 返回的中断消息（partial 回复快照）必须应用回 session，
             #    否则被打断的会话缺最后部分回复（对齐 _stop_stream_for_actions /

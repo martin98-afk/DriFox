@@ -460,3 +460,52 @@ def test_parallel_limit_queues_and_auto_dispatches(flow):
         assert mw._is_streaming is False
     finally:
         svc.policy.max_parallel_runs = old_limit
+
+
+def test_new_chat_while_streaming_keeps_stream_uninterrupted(flow):
+    """流式中点「新建会话」（真实入口 tm.enter_new_chat）：旧会话转后台继续流，
+    不得 stop_streaming 打断；新会话绑定 UI 且窗口状态复位为空闲。"""
+    from app.core.conversation.activity import ActivityState
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    assert mw._is_streaming is True
+    sa.messages.append({"role": "user", "content": "hi"})
+    row = svc.activity(sid_a)
+    assert row is not None and row.state is ActivityState.RUNNING
+
+    # 真实用户入口：流式输出中新建会话
+    tm.enter_new_chat()
+    qtbot.wait(80)
+
+    assert not engine_a.stop_calls, "新建会话不得停止并发会话的流"
+    assert engine_a.is_streaming is True, "旧会话应转后台继续流"
+    row = svc.activity(sid_a)
+    assert row is not None and row.state is ActivityState.RUNNING, "活动表应保留旧会话 RUNNING 行"
+
+    new_sess = mw.session_manager.get_current_session()
+    assert new_sess is not None and new_sess.session_id != sid_a
+    flow["history_sids"].add(new_sess.session_id)
+    assert backend._ui_session_id == new_sess.session_id
+    assert mw._is_streaming is False, "新会话窗口展示状态应为空闲"
+    assert mw._ai_state == "idle"
+
+    # 旧会话后台继续流：无头收尾后活动表移除
+    engine_a.emit("content_received", "后台片段")
+    engine_a.emit("stream_finished", "A done")
+    qtbot.wait(120)
+    assert svc.activity(sid_a) is None
+    assert mw._is_streaming is False
