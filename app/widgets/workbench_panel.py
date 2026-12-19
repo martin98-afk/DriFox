@@ -1353,6 +1353,10 @@ class WorkbenchPanel(QWidget):
         backplate.raise_()
         state["backplate"] = backplate
         btn.raise_()
+        try:
+            self._indicator_ctl.indicator.hide()
+        except Exception:
+            pass
         btn.setCursor(Qt.ClosedHandCursor)
         self._show_tab_drop_indicator(placeholder.geometry())
 
@@ -1550,6 +1554,10 @@ class WorkbenchPanel(QWidget):
                 timer.deleteLater()
             except Exception:
                 pass
+        try:
+            self._indicator_ctl.indicator.show()
+        except Exception:
+            pass
         btn = state.get("btn")
         active = bool(state.get("active"))
         try:
