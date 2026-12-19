@@ -433,6 +433,7 @@ class SessionStore:
                         {"name": "first_user_msg", "type": "TEXT", "default": ""},
                         {"name": "first_user_ts", "type": "TEXT", "default": ""},
                         {"name": "last_user_ts", "type": "TEXT", "default": ""},
+                        {"name": "metadata", "type": "TEXT", "default": "{}"},
                     ],
                 )
 
@@ -538,6 +539,7 @@ class SessionStore:
                 self._migrate_add_first_user_columns()
                 self._migrate_add_last_user_ts_column()
                 self._migrate_add_pinned_column()
+                self._migrate_add_metadata_column()
                 # 初始化子模块
                 self._session_repo = SessionRepository(self._db)
                 self._file_op_repo = FileOperationRepository(self._db)
@@ -844,6 +846,20 @@ class SessionStore:
                 logger.info("[SessionStore] pinned 列迁移完成")
         except Exception as e:
             logger.warning(f"[SessionStore] pinned 列迁移失败(可能已存在): {e}")
+
+    def _migrate_add_metadata_column(self):
+        """迁移：添加 metadata 列（会话级扩展元数据 JSON，如会话模型选择）"""
+        if not self._db or not self._db.is_connected:
+            return
+        try:
+            columns = self._db.get_table_info(self.TABLE_NAME)
+            col_names = [c.get("name", "") for c in columns]
+            if "metadata" not in col_names:
+                logger.info("[SessionStore] 迁移：添加 metadata 列")
+                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN metadata TEXT DEFAULT '{{}}'")
+                logger.info("[SessionStore] metadata 列迁移完成")
+        except Exception as e:
+            logger.warning(f"[SessionStore] metadata 列迁移失败(可能已存在): {e}")
 
     def _backfill_first_user_columns(self):
         """一次性回填团队会话的首问列（逐条读写，内存友好）

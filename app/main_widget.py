@@ -2293,6 +2293,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if selected_name not in self._valid_configs:
             return {}
         config = self._valid_configs[selected_name].copy()
+        # 带上所属 config_id：worker 写入每条 assistant 消息的模型元数据（卡片点击回溯用）
+        config["config_id"] = selected_name
         # 确保使用指定模型名称，而非全局配置中的模型名称（多窗口/多会话隔离）
         if model_name:
             config["模型名称"] = model_name
@@ -7790,6 +7792,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         (self._valid_configs.get(config_id) or {}).get("provider_name", "") or ""
                     ),
                 }
+                # 选择随即落库：切走会话时按 metadata["model"] 恢复
+                # （仅改元数据不置脏会被切会话保存链跳过）
+                self._session_dirty = True
+                self._save_current_session_to_history()
         except Exception:  # noqa: BLE001 - 记录失败不拦模型切换
             pass
         # 保存到全局配置（作为新窗口的默认值，不影响当前窗口实例）
@@ -7847,6 +7853,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         provider_hint = str(m.get("provider_name") or "")
         if not model_name:
             return
+        if not self._valid_configs:
+            # 启动早期配置晚于会话显示就绪：暂存待 _load_model_configs 补恢复
+            self._pending_model_restore = (model_name, provider_hint, config_id)
+            return
         target = None
         valid = self._valid_configs or {}
         if config_id and config_id in valid and self._model_belongs_to_provider(model_name, config_id):
@@ -7897,6 +7907,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         target = self._resolve_history_model_target(model_name, provider_hint, config_id)
         if not target:
+            # 同模型名多供应商（历史消息缺 config_id）：按会话记录消歧，
+            # 不用窗口当前（此刻窗口可能还是上一个会话的模型）
+            target_cid = self._disambiguate_model_provider(
+                model_name, self._providers_for_model_name(model_name), allow_window_current=False
+            )
+            if target_cid:
+                target = (target_cid, model_name)
+        if not target:
             return
         if target == (self._current_provider_name, self._current_model_name):
             return  # 已经是该模型，不重复刷新（余额/套餐/圆环刷新的副作用不必要）
@@ -7918,8 +7936,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         valid = self._valid_configs
         if not valid or not model_name:
             return None
-        # 1) config_id 直查
-        if config_id and config_id in valid:
+        # 1) config_id 直查（需模型归属成立：防错配的历史组合把窗口切到
+        #    不存在的「服务商+模型」上）
+        if config_id and config_id in valid and self._model_belongs_to_provider(model_name, config_id):
             return config_id, model_name
         # 2) provider_name / display_name 反查（历史消息存的是 display_name）
         if provider_hint:
@@ -8004,6 +8023,53 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return True  # 无列表可查：无法证伪，放行
         return model_name in model_list
 
+    def _providers_for_model_name(self, model_name: str) -> list:
+        """列出 _valid_configs 中模型归属成立的 config_id（「模型名称」或模型列表命中）。"""
+        if not model_name or not self._valid_configs:
+            return []
+        return [cid for cid in self._valid_configs if self._model_belongs_to_provider(model_name, cid)]
+
+    def _disambiguate_model_provider(
+        self, model_name: str, candidates: list, *, allow_window_current: bool = True
+    ) -> str:
+        """同模型名多供应商时按会话记录消歧（metadata → 历史消息）→ 窗口当前。
+
+        历史消息缺 config_id/provider_name 时，模型名可能命中多个供应商；优先
+        用该会话自己的模型选择/带 config_id 的历史消息，仍不唯一才用窗口当前
+        （切会话恢复时窗口还是上一个会话的选择，调用方传 allow_window_current=False）。
+        返回 config_id 或空串。
+        """
+        if not model_name or not candidates:
+            return ""
+        if len(candidates) == 1:
+            return candidates[0]
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        meta = getattr(session, "metadata", None) if session is not None else None
+        m = meta.get("model") if isinstance(meta, dict) else None
+        if isinstance(m, dict) and str(m.get("model_name") or "") == model_name:
+            cid = str(m.get("config_id") or "")
+            if cid in candidates:
+                return cid
+        if session is not None:
+            for msg in reversed(getattr(session, "messages", None) or []):
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                    continue
+                if str(msg.get("model_name") or "") != model_name:
+                    continue
+                cid = str(msg.get("config_id") or "")
+                if cid in candidates:
+                    return cid
+                hint = str(msg.get("provider_name") or "")
+                if hint:
+                    cid = self._resolve_service_provider(hint) or ""
+                    if cid in candidates:
+                        return cid
+        if allow_window_current and str(getattr(self, "_current_model_name", "") or "") == model_name:
+            cur_cid = str(getattr(self, "_current_provider_name", "") or "")
+            if cur_cid in candidates:
+                return cur_cid
+        return ""
+
     def _switch_to_message_model(self, model_name: str, config_id: str = "", provider_hint: str = "") -> bool:
         """点击消息卡片模型标签：精确切回该消息使用的服务商与模型。
 
@@ -8024,6 +8090,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         target = self._resolve_history_model_target(model_name, provider_hint, "")
         if target and self._model_belongs_to_provider(model_name, target[0]):
             self._on_model_selected_from_popup(target[0], model_name)
+            return True
+        # 3) 同模型名多供应商（历史消息缺 config_id/provider_hint）：按会话记录消歧
+        target_cid = self._disambiguate_model_provider(model_name, self._providers_for_model_name(model_name))
+        if target_cid:
+            self._on_model_selected_from_popup(target_cid, model_name)
             return True
         return False
 
@@ -22847,14 +22918,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     )
                 session = self.session_manager.get_current_session()
                 if session and session.messages:
-                    # 🐛 修复：只更新最近一条 assistant 消息，避免每次新对话把历史消息的
-                    # model_name/provider_name/config_id 都覆盖成当前轮的，导致之前卡片
-                    # 的页脚模型显示全部变成最后那次对话的模型。
+                    # 🐛 修复：只更新本轮回复的 assistant 消息（replies），避免每次新对话
+                    # 把历史消息的 model_name/provider_name/config_id 都覆盖成当前轮的，
+                    # 导致之前卡片的页脚模型显示全部变成最后那次对话的模型。
                     replies = self._reply_messages(session.messages)
-                    if replies:
-                        msg = replies[0]
+                    for msg in replies:
                         msg["model_name"] = round_model
-                        if not msg.get("provider_name"):
+                        if not msg.get("provider_name") and provider_display:
                             msg["provider_name"] = provider_display
                         if not msg.get("config_id") and round_config_id:
                             msg["config_id"] = round_config_id
@@ -23421,6 +23491,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if not getattr(self, "_is_destroyed", False):
                 self._report_history_write_failure()
 
+    @staticmethod
+    def _persistable_session_metadata(session) -> Dict:
+        """只持久化会话元数据的长期键（模型选择等），_ 前缀临时态不落库。"""
+        meta = getattr(session, "metadata", None)
+        if not isinstance(meta, dict):
+            return {}
+        return {k: v for k, v in meta.items() if isinstance(k, str) and not k.startswith("_")}
+
     def _write_session_history(self, session):
         saved_messages = list(session.messages)
         written = False
@@ -23452,6 +23530,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         worktree_path = self._get_current_worktree_path()
         # 🛡️ 始终记录当前 worktree_path（空字符串表示主仓库，清除旧关联）
         worktree_kwargs = {"worktree_path": worktree_path or ""}
+        # 🛡️ 会话元数据（模型选择等）随会话落库；_ 前缀临时态不持久化
+        metadata_kwargs = {"metadata": self._persistable_session_metadata(session)}
 
         # 🛡️ 会话 ID 一致性守卫：数据来自 session 本体，session.session_id 是
         # 权威。后台 finalize / 多标签页并发下 _current_session_id 可能滞后，
@@ -23475,6 +23555,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 **api_usage_kwargs,
                 **worktree_kwargs,
                 **team_kwargs,
+                **metadata_kwargs,
             )
             if not updated:
                 # 🛡️ 内存中找不到（如老会话被 _history_limit=100 截断），
@@ -23493,6 +23574,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     **api_usage_kwargs,
                     **worktree_kwargs,
                     **team_kwargs,
+                    **metadata_kwargs,
                 )
                 self._current_session_id = session.session_id if session else None
                 written = True
@@ -23516,6 +23598,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 **api_usage_kwargs,
                 **worktree_kwargs,
                 **team_kwargs,
+                **metadata_kwargs,
             )
             self._current_session_id = session.session_id if session else None
             written = True
@@ -26705,6 +26788,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         worktree_path = self._get_current_worktree_path() if _last_wt is None else _last_wt
         # 🛡️ 始终记录当前 worktree_path（空字符串表示主仓库，清除旧关联）
         worktree_kwargs = {"worktree_path": worktree_path or ""}
+        # 🛡️ 会话元数据（模型选择等）随会话落库；_ 前缀临时态不持久化
+        metadata_kwargs = {"metadata": self._persistable_session_metadata(session)}
 
         # 🛡️ 会话 ID 一致性守卫（同 _save_current_session_to_history）：
         # 以 session.session_id 为权威，避免后台 finalize / 多标签页并发下
@@ -26743,6 +26828,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 **self._api_usage_kwargs(session),
                 **worktree_kwargs,
                 **team_kwargs,
+                **metadata_kwargs,
             )
             if not updated:
                 # 🛡️ 内存找不到（老会话被截断出 _history_limit）：
@@ -26773,6 +26859,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     **self._api_usage_kwargs(session),
                     **team_save_kwargs,
                     **worktree_kwargs,
+                    **metadata_kwargs,
                 )
                 self._current_session_id = session.session_id
         else:
@@ -26794,6 +26881,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 team_members=self._get_team_members_snapshot_json(),
                 **self._api_usage_kwargs(session),
                 **worktree_kwargs,
+                **metadata_kwargs,
             )
             self._current_session_id = session.session_id
 

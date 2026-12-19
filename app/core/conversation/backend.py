@@ -1571,6 +1571,13 @@ class ChatBackend(QObject):
         compaction_state = getattr(session, "compaction_state", {}) or {}
         compaction_cache = getattr(session, "compaction_cache", {}) or {}
         system_prompt = getattr(session, "system_prompt", "") or ""
+        # 会话级元数据（模型选择等）随会话落盘；_ 前缀临时态不持久化
+        raw_meta = getattr(session, "metadata", None)
+        metadata = (
+            {k: v for k, v in raw_meta.items() if isinstance(k, str) and not k.startswith("_")}
+            if isinstance(raw_meta, dict)
+            else {}
+        )
         try:
             updated = hm.update_session_by_id(
                 sid,
@@ -1578,6 +1585,7 @@ class ChatBackend(QObject):
                 compaction_state=compaction_state,
                 compaction_cache=compaction_cache,
                 system_prompt=system_prompt,
+                metadata=metadata,
             )
             if not updated:
                 project = (
@@ -1593,6 +1601,7 @@ class ChatBackend(QObject):
                     compaction_cache=compaction_cache,
                     system_prompt=system_prompt,
                     project=project,
+                    metadata=metadata,
                 )
         except Exception as exc:  # noqa: BLE001 - 持久化失败只记日志
             logger.warning(f"[ChatBackend] 后台会话落盘失败 {sid[:8]}: {exc}")

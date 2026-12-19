@@ -623,6 +623,7 @@ class HistoryManager:
         agent_name: str = None,
         team_members: str = None,
         pinned: bool = None,
+        metadata: Dict = None,
     ):
         """保存会话
 
@@ -641,6 +642,7 @@ class HistoryManager:
             agent_name: 产出该会话的 agent 角色名，None 保留现值
             team_members: 团队成员快照（JSON 字符串，F3），None 保留现值
             pinned: 置顶标记，None 保留现值
+            metadata: 会话级扩展元数据（如模型选择），None 保留现值
         """
         if not messages:
             return
@@ -700,6 +702,16 @@ class HistoryManager:
                 existing_for_pin = _existing_shared  # perf: 复用合并查询（原为重复查询）
             pinned = bool(existing_for_pin.get("pinned", False)) if existing_for_pin else False
 
+        # metadata「None→保留现值」：调用方未提供时沿用会话现有元数据（如模型选择），
+        # 防止高频保存链不带 metadata 时把已存的选择清零
+        if metadata is None:
+            existing_for_metadata = None
+            if session_id:
+                existing_for_metadata = (
+                    _existing_shared if _existing_queried else self.get_session_by_session_id(session_id)
+                )
+            metadata = dict((existing_for_metadata or {}).get("metadata") or {})
+
         # API 用量字段「None→保留现值」：高频保存路径不带这些字段时，沿用会话
         # 现有值（旧实现默认 0，每次保存都把 API 权威值抹掉）。
         _usage_provided = {
@@ -742,6 +754,7 @@ class HistoryManager:
             agent_name=agent_name,
             team_members=team_members,
             pinned=pinned,
+            metadata=metadata,
             context_usage_hint=_ctx_hint,
         )
         new_session_id = session_record["session_id"]
@@ -818,6 +831,7 @@ class HistoryManager:
         agent_name: str = "",
         team_members: str = "",
         pinned: bool = False,
+        metadata: Dict = None,
         context_usage_hint: Optional[int] = None,
     ) -> Dict:
         now = datetime.now()
@@ -884,6 +898,8 @@ class HistoryManager:
             "team_members": team_members or "",
             # 会话置顶标记（历史面板置顶分组；新会话默认未置顶）
             "pinned": bool(pinned),
+            # 会话级扩展元数据（模型选择等，随会话持久化）
+            "metadata": dict(metadata or {}),
         }
 
     def get_current_title(self, index: int) -> str:
@@ -2283,7 +2299,7 @@ class HistoryManager:
         target["messages"] = messages
         target["message_count"] = full.get("message_count", len(messages))
         # 轻量索引的压缩状态和摘要缓存都是空占位，真正打开时跟随完整记录。
-        for key in ("compaction_state", "compaction_cache"):
+        for key in ("compaction_state", "compaction_cache", "metadata"):
             if key in full:
                 target[key] = full[key]
         if target.get("system_prompt") is None:
@@ -2530,6 +2546,7 @@ class HistoryManager:
         team_name: str = None,
         agent_name: str = None,
         team_members: str = None,
+        metadata: Dict = None,
     ):
         """更新会话（index 兼容入口）。
 
@@ -2565,6 +2582,7 @@ class HistoryManager:
             team_name=team_name,
             agent_name=agent_name,
             team_members=team_members,
+            metadata=metadata,
         )
 
     def update_session_by_id(
@@ -2585,6 +2603,7 @@ class HistoryManager:
         team_name: str = None,
         agent_name: str = None,
         team_members: str = None,
+        metadata: Dict = None,
     ) -> bool:
         """按 session_id 更新会话（并发安全的唯一写入口，命中返回 True）。
 
@@ -2644,6 +2663,7 @@ class HistoryManager:
             agent_name=agent_name if agent_name is not None else existing.get("agent_name", ""),
             team_members=team_members if team_members is not None else existing.get("team_members", ""),
             pinned=existing.get("pinned", False),
+            metadata=metadata if metadata is not None else dict(existing.get("metadata") or {}),
             context_usage_hint=existing.get("context_usage", 0),
         )
         updated["user_edited_title"] = bool(existing.get("user_edited_title"))
@@ -2737,6 +2757,7 @@ class HistoryManager:
             agent_name=existing.get("agent_name", ""),
             team_members=existing.get("team_members", ""),
             pinned=existing.get("pinned", False),
+            metadata=dict(existing.get("metadata") or {}),
         )
         with self._history_lock:
             replaced = False

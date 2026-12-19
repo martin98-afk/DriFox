@@ -82,4 +82,10 @@ class WebUIBridge(QObject):
         batch = [[name, self._queue[name]] for name in self._queue]
         self._queue.clear()
         payload = json.dumps(batch, ensure_ascii=False, default=str)
-        self._page.run_js(f"window.__drifoxEvents && window.__drifoxEvents({payload})")
+        # 直接内联 JS 对象字面量时 Servo 解析 200KB 级 payload 要 ~75ms（大列表每次
+        # 刷新都卡在这里）；字符串字面量 + JSON.parse 只要 ~12ms。json.dumps 默认
+        # ensure_ascii=True 把字符串转成全 ASCII 字面量，避免行分隔符等转义坑。
+        self._page.run_js(
+            "window.__drifoxEvents && window.__drifoxEvents(JSON.parse("
+            + json.dumps(payload) + "))"
+        )

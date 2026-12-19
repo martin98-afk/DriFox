@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,10 @@ from .webui import WebUIPage
 _FILTER_ALL = "__all__"
 # 运行状态聚合优先级：等待回答 > 出错 > 输出中 > 思考中
 _STATE_PRIORITY = {"question": 4, "error": 3, "streaming": 2, "thinking": 1}
+# 相对时间按分钟桶缓存：一次刷新遍历全部行，同一分钟内的重复刷新不再逐行解析时间
+_RELATIVE_TIME_CACHE: dict[tuple[str, int], str] = {}
+# 归档文件元数据缓存：path → (mtime_ns, size, meta)，避免每次刷新重读整个归档 JSON
+_ARCHIVE_META_CACHE: dict[str, tuple[int, int, dict]] = {}
 
 
 def _api(capability: str):
@@ -47,6 +52,9 @@ class HistoryPage(WebUIPage):
         }
         self._member_lookup: dict[str, dict] = {}
         self._last_states: dict[str, str] = {}
+        self._rows_cache: tuple[list[dict], list[str], list[list[str]], list[str]] | None = None
+        self._rows_cache_key: str | None = None
+        self._rows_cache_records: list[dict] | None = None
         self._activity_subscribed = False
         self._states_subscribed = False
         self._state_timer = None
@@ -86,21 +94,51 @@ class HistoryPage(WebUIPage):
                     self._states_subscribed = False
 
     def _on_activity(self, _payload=None) -> None:
-        # 活动事件高频（每次工具调用一对），合并到单次定时器后按状态差异刷新
+        # 活动事件高频（每次工具调用一对）：节流合并——首个事件启动定时器，
+        # 后续事件不重置。debounce 会被连续事件无限推迟，状态标识迟迟不刷新。
         timer = self._state_timer
         if timer is None:
             return
         try:
-            timer.start()
+            if not timer.isActive():
+                timer.start()
         except RuntimeError:
             pass
 
     def _emit_state_refresh(self) -> None:
         if self._tab != "history":
             return
-        if self._runtime_states() == self._last_states:
+        states = self._runtime_states()
+        if states == self._last_states:
             return
-        self.emit("data", self._data())
+        self._last_states = states
+        cached = self._rows_cache
+        if cached is None or self._rows_cache_key is None:
+            self.emit("data", self._data())
+            return
+        # 增量推送：只发状态变化的行/成员，不再每次状态变化都重传全量 rows（200KB+）
+        rows, row_sids, member_sids, _times = cached
+        row_states: dict[str, str] = {}
+        member_states: dict[str, str] = {}
+        for index, row in enumerate(rows):
+            sid = row_sids[index]
+            m_states = [states.get(msid, "") for msid in member_sids[index] if msid]
+            row_state = states.get(sid, "")
+            if row["team"]:
+                row_state = self._dominant_state(m_states) or row_state
+            if row["state"] != row_state:
+                row["state"] = row_state
+                row_states[row["id"]] = row_state
+            members = row["members"]
+            sids = member_sids[index]
+            for m_index, member in enumerate(members):
+                msid = sids[m_index] if m_index < len(sids) else ""
+                m_state = states.get(msid, "") if msid else ""
+                if member["state"] != m_state:
+                    member["state"] = m_state
+                    member_states[member["id"]] = m_state
+        if row_states or member_states:
+            self.emit("state", {"rows": row_states, "members": member_states})
 
     def showEvent(self, event):  # noqa: N802 - Qt 回调
         """重新可见（侧栏展开 / 切回）时补一次刷新，避免隐藏期数据过期。"""
@@ -221,10 +259,20 @@ class HistoryPage(WebUIPage):
     def _relative_time(value: str) -> str:
         if not value:
             return ""
+        bucket = int(time.time() // 60)
+        key = (value, bucket)
+        cached = _RELATIVE_TIME_CACHE.get(key)
+        if cached is not None:
+            return cached
         try:
-            return str(format_relative_time(value) or "")
+            out = str(format_relative_time(value) or "")
         except Exception:
-            return str(value)
+            out = str(value)
+        if len(_RELATIVE_TIME_CACHE) >= 4096:
+            # 只淘汰最旧一条（dict 保持插入序）：清空全表会让下一次刷新全量重算
+            _RELATIVE_TIME_CACHE.pop(next(iter(_RELATIVE_TIME_CACHE)), None)
+        _RELATIVE_TIME_CACHE[key] = out
+        return out
 
     @staticmethod
     def _branch(path: str) -> str:
@@ -242,13 +290,48 @@ class HistoryPage(WebUIPage):
         current_id = str(self._snapshot().get("session_id") or "")
         states = self._runtime_states()
         self._last_states = states
+        # 骨架缓存：records 未变（同一批轻量 dict 对象）且当前会话未变时复用 rows，
+        # 只就地更新 state/selected/meta，省掉每次刷新重建 700+ 行 dict 的开销。
+        # 契约：HistoryManager 任何字段变更都会 _mark_cache_dirty 清空轻量缓存，
+        # 下次 get_history_list 重建新 dict（身份必变）；若上游改成原地改字段，
+        # 这里会误命中旧骨架——改上游时必须同步改成内容指纹判定。
+        prev_records = self._rows_cache_records
+        same_records = (
+            prev_records is not None
+            and len(prev_records) == len(records)
+            and all(a is b for a, b in zip(prev_records, records))
+        )
+        cached = self._rows_cache
+        if cached is not None and same_records and self._rows_cache_key == current_id:
+            rows, row_sids, member_sids, times = cached
+            for index, row in enumerate(rows):
+                sid = row_sids[index]
+                m_states = [states.get(msid, "") for msid in member_sids[index] if msid]
+                row_state = states.get(sid, "")
+                if row["team"]:
+                    row_state = self._dominant_state(m_states) or row_state
+                if row["state"] != row_state:
+                    row["state"] = row_state
+                members = row["members"]
+                sids = member_sids[index]
+                for m_index, member in enumerate(members):
+                    msid = sids[m_index] if m_index < len(sids) else ""
+                    m_state = states.get(msid, "") if msid else ""
+                    if member["state"] != m_state:
+                        member["state"] = m_state
+                row["meta"] = self._relative_time(times[index])
+            return rows
         self._member_lookup.clear()
         rows = []
+        row_sids = []
+        member_sids = []
+        times = []
         for record in records:
             project = str(record.get("project") or "默认项目")
             run_id = str(record.get("team_run_id") or "")
             members = []
             member_states = []
+            sids = []
             selected = str(record.get("session_id") or "") == current_id
             for member in record.get("members") or []:
                 sid = str(member.get("session_id") or "")
@@ -259,11 +342,16 @@ class HistoryPage(WebUIPage):
                 self._member_lookup[key] = dict(member)
                 state = states.get(sid, "") if sid else ""
                 member_states.append(state)
+                sids.append(sid)
                 members.append({"id": key, "name": name, "title": str(member.get("title") or ""), "state": state})
                 selected = selected or bool(sid and sid == current_id)
             row_state = states.get(str(record.get("session_id") or ""), "")
             if run_id:
                 row_state = self._dominant_state(member_states) or row_state
+            row_sids.append(str(record.get("session_id") or ""))
+            member_sids.append(sids)
+            last_time = str(record.get("last_time") or "")
+            times.append(last_time)
             rows.append({
                 "id": f"{run_id}:{project}" if run_id else str(record.get("session_id") or ""),
                 "title": str(record.get("team_name") or record.get("title") or "未命名会话"),
@@ -275,9 +363,41 @@ class HistoryPage(WebUIPage):
                 "selected": selected,
                 "pinned": bool(record.get("pinned", False)),
                 "state": row_state,
-                "meta": self._relative_time(str(record.get("last_time") or "")),
+                "meta": self._relative_time(last_time),
             })
+        self._rows_cache = (rows, row_sids, member_sids, times)
+        self._rows_cache_key = current_id
+        self._rows_cache_records = list(records)
         return rows
+
+    @staticmethod
+    def _archive_meta(path: str) -> dict:
+        """归档文件元数据（title/last_time/preview），按 mtime+size 缓存。
+
+        归档 JSON 含完整 messages，每次刷新重读整个文件会阻塞主线程。
+        """
+        try:
+            st = os.stat(path)
+        except OSError:
+            return {}
+        cached = _ARCHIVE_META_CACHE.get(path)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        meta: dict = {}
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            messages = data.get("messages") or []
+            meta = {
+                "title": str(data.get("title") or ""),
+                "last_time": str(data.get("last_time") or data.get("saved_at") or ""),
+                "preview": str(get_message_preview(messages) or "") if messages else "",
+            }
+        except (OSError, ValueError, TypeError):
+            meta = {}
+        if len(_ARCHIVE_META_CACHE) >= 512:
+            _ARCHIVE_META_CACHE.pop(next(iter(_ARCHIVE_META_CACHE)), None)
+        _ARCHIVE_META_CACHE[path] = (st.st_mtime_ns, st.st_size, meta)
+        return meta
 
     def _archived_rows(self) -> list[dict]:
         api = _api("session.history")
@@ -295,14 +415,11 @@ class HistoryPage(WebUIPage):
             preview = ""
             last_time = str(record.get("last_time") or "")
             if path:
-                try:
-                    data = json.loads(Path(path).read_text(encoding="utf-8"))
-                    messages = data.get("messages") or []
-                    title = str(data.get("title") or title)
-                    last_time = str(data.get("last_time") or data.get("saved_at") or last_time)
-                    preview = str(get_message_preview(messages) or "") if messages else ""
-                except (OSError, ValueError, TypeError):
-                    pass
+                meta = self._archive_meta(path)
+                if meta:
+                    title = str(meta.get("title") or title)
+                    last_time = str(meta.get("last_time") or last_time)
+                    preview = str(meta.get("preview") or "")
             rows.append({
                 "id": path or str(record.get("session_id") or title),
                 "path": path,

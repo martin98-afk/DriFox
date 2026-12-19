@@ -66,9 +66,15 @@ function themeColor(name, fallback) {
         return fallback;
     }
 }
+/* 图标模板缓存：滚动时每帧新建行会创建 2~3 个 SVG，克隆模板比
+   createElementNS + 逐个 setAttribute + innerHTML 便宜；换肤时清空。 */
+const iconTemplates = new Map();
 function icon(name, size, color, fallback) {
     const themeVar = /^--/.test(color || '') ? color : (color ? '' : '--text-secondary');
     const colorFallback = fallback || '#b9b3c2';
+    const key = (name || '') + '|' + (size || 16) + '|' + (themeVar || color || '') + '|' + colorFallback;
+    const cached = iconTemplates.get(key);
+    if (cached) return cached.cloneNode(true);
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('data-kit-icon', name || '');
     svg.setAttribute('viewBox', '0 0 16 16');
@@ -87,7 +93,8 @@ function icon(name, size, color, fallback) {
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     svg.innerHTML = ICONS[name] || '';
-    return svg;
+    if (iconTemplates.size < 512) iconTemplates.set(key, svg);
+    return svg.cloneNode(true);
 }
 /* Servo 不会因已渲染 SVG 的 stroke 变化而重绘（改属性/CSS 变量都只更新
    computed style）；换肤时按当前主题色重建克隆节点并替换以强制重绘。 */
@@ -219,6 +226,7 @@ window.__applyTheme = function (css) {
     const style = document.getElementById('theme');
     if (style) style.textContent = css;
     for (const key in themeColorCache) delete themeColorCache[key];
+    iconTemplates.clear();
     for (const node of document.querySelectorAll('[data-fit]')) delete node._fitSig;
     refreshIcons(document);
     fitAll();

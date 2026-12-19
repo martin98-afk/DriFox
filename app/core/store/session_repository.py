@@ -48,6 +48,31 @@ def _to_sql_bool_or_null(value: Any) -> Optional[int]:
     return 1 if value else 0
 
 
+def _parse_session_metadata(raw: Any) -> Dict:
+    """解析 sessions.metadata 列（JSON TEXT，容忍旧行/坏数据 → {}）。"""
+    if not raw:
+        return {}
+    try:
+        data = deserialize(raw)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Failed to deserialize session metadata: {e}")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _dump_session_metadata(metadata: Any) -> str:
+    """序列化会话 metadata 为 JSON TEXT（空/非 dict → '{}'）。"""
+    if not isinstance(metadata, dict) or not metadata:
+        return "{}"
+    try:
+        import json
+
+        return json.dumps(metadata, ensure_ascii=False, sort_keys=True)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Failed to serialize session metadata: {e}")
+        return "{}"
+
+
 def merge_extras_into(messages: List[Any], extras: Dict[int, Dict[str, Any]]) -> List[Any]:
     """按 msg_idx 把 extras 字段就地合并回消息列表（repo 层共享 helper）。
 
@@ -811,6 +836,8 @@ class SessionRepository:
             or d.get("updated_at", ""),
             "saved_at": d.get("saved_at") or d.get("created_at", ""),
             "user_edited_title": d.get("user_edited_title", False),
+            # 会话级扩展元数据（JSON：模型选择等，随会话持久化）
+            "metadata": _parse_session_metadata(d.get("metadata")),
         }
         if keep_raw_blob:
             raw_messages = d.get("messages")
@@ -951,6 +978,8 @@ class SessionRepository:
                 "team_members": session.get("team_members", "") or "",
                 # 会话置顶标记透传（历史面板置顶分组）
                 "pinned": 1 if session.get("pinned", False) else 0,
+                # 会话级扩展元数据（模型选择等）
+                "metadata": _dump_session_metadata(session.get("metadata")),
             }
             # 首问落库（T4 内存治理）：随保存增量写入，使团队合并条目的预览
             # 查询无需反序列化完整 messages（旧路径 246 条约 285MB 常驻）。
@@ -1482,7 +1511,7 @@ class SessionRepository:
                 f"last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
                 f"token_calibration, token_calibration_model, "
                 f"team_run_id, team_name, agent_name, team_members, "
-                f"pinned, last_user_ts "
+                f"pinned, last_user_ts, metadata "
                 f"FROM {self.TABLE_NAME} {where_sql}ORDER BY updated_at DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )
@@ -1569,6 +1598,8 @@ class SessionRepository:
             # 会话置顶标记：轻量加载必须带上，否则启动重建内存列表后置顶丢失，
             # 且后续 save_session 的「None→保留现值」读到的现值恒为 False（写库清零）
             "pinned": bool(d.get("pinned", 0)),
+            # 会话级扩展元数据（模型选择等，切会话恢复用）
+            "metadata": _parse_session_metadata(d.get("metadata")),
         }
 
     def get_by_project(self, project: str, limit: int = 100) -> List[Dict]:

@@ -36,6 +36,8 @@ const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onI
 const projectOverview = control('项目纵览', 'folder', e => menu(e.currentTarget, overviewMenu()));
 const closeButton = control('关闭', 'close', () => act('close'));
 let renderedFootTab = null;
+let renderedHintTab = null;
+let lastEmbedded = null;
 root.append(head, host, foot);
 // 搜索行暂时去掉（侧栏里太松散）：search 对象仍保留，游离节点上的 set/focus 调用安全
 head.append(projectOverview, closeButton);
@@ -48,11 +50,10 @@ const list = kit.list(host, {
 });
 host.addEventListener('scroll', () => {
     host.classList.add('scrolling');
-    document.dispatchEvent(new Event('drifox-scrollbar-refresh'));
+    // 滚动条脚本已监听 document scroll 事件并按 rAF 合并，无需再手动 dispatch
     window.clearTimeout(scrollTimer);
     scrollTimer = window.setTimeout(() => {
         host.classList.remove('scrolling');
-        document.dispatchEvent(new Event('drifox-scrollbar-refresh'));
         scrollTimer = null;
     }, 700);
 }, {passive:true});
@@ -140,6 +141,8 @@ function sameTreeItem(a, b) {
     if (!a || !b) return false;
     let count = 0;
     for (const key in a) {
+        // entering 只是首帧入场动画标记：下一次 draw 不带它时不应把整行判为变化重建
+        if (key === 'entering') continue;
         count += 1;
         if (!Object.hasOwn(b, key)) return false;
         if (key === 'members') {
@@ -148,7 +151,9 @@ function sameTreeItem(a, b) {
             if (left.length !== right.length || !left.every((m, i) => sameTreeItem(m, right[i]))) return false;
         } else if (!Object.is(a[key], b[key])) return false;
     }
-    for (const key in b) count -= 1;
+    for (const key in b) {
+        if (key !== 'entering') count -= 1;
+    }
     return count === 0;
 }
 
@@ -185,14 +190,21 @@ function apply(data) {
     }
     Object.assign(state, data);
     prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', layout:'group', order:[], ...state.preferences};
-    closeButton.style.display = state.embedded ? 'none' : '';
-    // 侧栏嵌入时整行头部（项目纵览 + 关闭）都不显示，列表直接从「项目」分组开始
-    head.style.display = state.embedded ? 'none' : '';
-    // 侧栏嵌入：头部不再作为窗口标题栏拖拽区（否则拖列表会变成拖主窗口）
-    if (state.embedded) head.removeAttribute('data-drifox-titlebar');
-    else head.setAttribute('data-drifox-titlebar', '');
+    const embedded = !!state.embedded;
+    if (lastEmbedded !== embedded) {
+        lastEmbedded = embedded;
+        closeButton.style.display = embedded ? 'none' : '';
+        // 侧栏嵌入时整行头部（项目纵览 + 关闭）都不显示，列表直接从「项目」分组开始
+        head.style.display = embedded ? 'none' : '';
+        // 侧栏嵌入：头部不再作为窗口标题栏拖拽区（否则拖列表会变成拖主窗口）
+        if (embedded) head.removeAttribute('data-drifox-titlebar');
+        else head.setAttribute('data-drifox-titlebar', '');
+    }
     const archive = state.tab === 'archived';
-    search.querySelector('.hint').textContent = archive ? '搜索归档' : '搜索会话';
+    if (renderedHintTab !== state.tab) {
+        renderedHintTab = state.tab;
+        search.querySelector('.hint').textContent = archive ? '搜索归档' : '搜索会话';
+    }
     if (renderedFootTab !== state.tab) {
         foot.textContent = '';
         foot.append(control(archive ? '全部聊天' : '已归档', archive ? 'inbox' : 'archive',
@@ -338,6 +350,18 @@ function pushProjectRows(result, project, rows) {
     if (!query && rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length});
 }
 
+let rowHeightRevision = -1;
+let rowHeightPx = 26;
+// 行高只在主题/字号变更（visualRevision 递增）时重算；每次 draw 读 getComputedStyle 会强制样式解析
+function rowHeight() {
+    if (rowHeightRevision !== visualRevision) {
+        rowHeightRevision = visualRevision;
+        rowHeightPx = Math.max(26, Math.round(parseFloat(getComputedStyle(root).fontSize) * 1.9));
+        host.style.setProperty('--row-height', rowHeightPx + 'px');
+    }
+    return rowHeightPx;
+}
+
 function draw() {
     if (!prefs.hidden) return;
     const archive = state.tab === 'archived';
@@ -351,8 +375,7 @@ function draw() {
         archive ? '暂无归档会话' :
         prefs.layout === 'merged' ? '通过筛选恢复项目，或点击 ＋ 新建会话'
         : '通过筛选恢复项目，或点击 ＋ 新建项目'});
-    const height = Math.max(26,Math.round(parseFloat(getComputedStyle(root).fontSize) * 1.9));
-    host.style.setProperty('--row-height', height + 'px');
+    const height = rowHeight();
     const previousKeys = new Set(list.items.map(item => item.kind + ':' + item.id));
     list.update(rows.map(item => previousKeys.has(item.kind + ':' + item.id) ? item : {...item, entering:true}), height);
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
@@ -833,6 +856,26 @@ function chatMenu(anchor,item) {
 }
 
 drifox.on('data',apply);
+// 运行状态增量：Python 侧只推状态变化的行/成员，避免每次状态变化都重传全量 rows
+drifox.on('state', payload => {
+    if (!payload || state.tab !== 'history') return;
+    const rowStates = payload.rows || {};
+    const memberStates = payload.members || {};
+    let changed = false;
+    for (const row of state.rows) {
+        if (Object.hasOwn(rowStates, row.id) && row.state !== rowStates[row.id]) {
+            row.state = rowStates[row.id];
+            changed = true;
+        }
+        for (const member of row.members || []) {
+            if (Object.hasOwn(memberStates, member.id) && member.state !== memberStates[member.id]) {
+                member.state = memberStates[member.id];
+                changed = true;
+            }
+        }
+    }
+    if (changed) draw();
+});
 drifox.on('load-error',message => {
     host.textContent = '';
     host.append(control(message+'，点击重试','refresh',() => drifox.rpc('data').then(apply).catch(report),'retry'));

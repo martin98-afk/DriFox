@@ -482,6 +482,12 @@ class OpenAIChatWorker(QThread):
         # 同步设置模型名称，用于模型感知的成本计算
         model_name = str(self.llm_config.get("模型名称", "") or "")
         self._cached_model_name = model_name  # 缓存，避免 _build_response_message_sequence 重复 get
+        # 模型元数据三元组（卡片模型标签点击回溯 / 切会话恢复模型用）：
+        # 旧实现只落 model_name，同名模型多供应商时无法唯一确定服务商配置
+        self._cached_config_id = str(self.llm_config.get("config_id", "") or "")
+        self._cached_provider_name = str(
+            self.llm_config.get("display_name") or self.llm_config.get("provider_name") or ""
+        )
         if model_name:
             self._cache_tracker.set_model(model_name)
         # 服务商插件缓存 usage 钩子：ProviderDef.usage_semantics / usage_normalizer
@@ -3507,6 +3513,16 @@ class OpenAIChatWorker(QThread):
             except Exception as exc:
                 logger.warning(f"回合快照保存失败：{exc}")
 
+    def _attach_model_meta(self, msg):
+        """给 assistant 消息补全模型元数据（model_name / config_id / provider_name）。"""
+        if self._cached_model_name and not msg.get("model_name"):
+            msg["model_name"] = self._cached_model_name
+        if self._cached_config_id:
+            msg["config_id"] = self._cached_config_id
+        if self._cached_provider_name:
+            msg["provider_name"] = self._cached_provider_name
+        return msg
+
     def _make_assistant_msg(self, content, model_name, reasoning_content, timestamp):
         """构建 assistant 消息 dict（消除 3 处重复构造）"""
         # ts_ms：毫秒级时间戳。timestamp 只有秒级精度，同轮内连发的多条
@@ -3527,6 +3543,7 @@ class OpenAIChatWorker(QThread):
             msg["reasoning_content"] = reasoning_content
         if model_name:
             msg["model_name"] = model_name
+        self._attach_model_meta(msg)
         return msg
 
     @staticmethod
@@ -3679,6 +3696,7 @@ class OpenAIChatWorker(QThread):
                     asst_msg["reasoning_content"] = reasoning_content
                 if has_model_name:
                     asst_msg["model_name"] = model_name
+                self._attach_model_meta(asst_msg)
                 # ⚠️ tool_calls assistant 也要落盘本次 API 调用耗时（含 thinking）：
                 # 纯文本回复走 _make_assistant_msg 已带 elapsed_ms，这里漏了
                 # 会导致「思考+决定调工具」的条目在轨迹里耗时为 0 / 拿整轮顶替。
@@ -3712,6 +3730,7 @@ class OpenAIChatWorker(QThread):
                 asst_msg["reasoning_content"] = reasoning_content
             if has_model_name:
                 asst_msg["model_name"] = model_name
+            self._attach_model_meta(asst_msg)
             if tool_call:
                 asst_msg["tool_calls"] = [tool_call]
             _llm_ms = getattr(self, "_last_llm_elapsed_ms", 0.0) or 0.0
@@ -3740,6 +3759,7 @@ class OpenAIChatWorker(QThread):
             empty = {"role": "assistant", "content": [], "timestamp": now_ts}
             if has_model_name:
                 empty["model_name"] = model_name
+            self._attach_model_meta(empty)
             sequence.append(empty)
 
         # ---- Phase 7: token_usage 注入 ----
