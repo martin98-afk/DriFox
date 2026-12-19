@@ -299,7 +299,7 @@ function draw() {
         archive ? '暂无归档会话' :
         prefs.layout === 'merged' ? '通过筛选恢复项目，或点击 ＋ 新建会话'
         : '通过筛选恢复项目，或点击 ＋ 新建项目'});
-    const height = Math.max(28,Math.round(parseFloat(getComputedStyle(root).fontSize) * 2.05));
+    const height = Math.max(26,Math.round(parseFloat(getComputedStyle(root).fontSize) * 1.9));
     host.style.setProperty('--row-height', height + 'px');
     const previousKeys = new Set(list.items.map(item => item.kind + ':' + item.id));
     list.update(rows.map(item => previousKeys.has(item.kind + ':' + item.id) ? item : {...item, entering:true}), height);
@@ -455,12 +455,34 @@ function renderChat(node,item) {
 let projectDrag = null;
 let suppressClick = false;
 
+function cancelProjectDrag() {
+    document.removeEventListener('pointermove', onProjectDragMove);
+    document.removeEventListener('pointerup', onProjectDragEnd);
+    document.removeEventListener('pointercancel', onProjectDragEnd);
+    const drag = projectDrag;
+    projectDrag = null;
+    if (!drag) return;
+    if (drag.ghost) drag.ghost.remove();
+    if (drag.indicator) drag.indicator.remove();
+    if (drag.node) drag.node.classList.remove('drag-source');
+    releaseDragCapture(drag);
+}
+
+function releaseDragCapture(drag) {
+    if (drag.pointerId == null) return;
+    try { drag.node.releasePointerCapture(drag.pointerId); } catch (e) { /* 已释放 */ }
+    drag.pointerId = null;
+}
+
 function beginProjectDrag(event, project) {
-    if (event.button !== 0 || projectDrag) return;
+    if (event.button !== 0) return;
+    // 上一次拖拽没收尾（指针在页面外松开，pointerup 未送达）→ 先清理，否则状态卡死
+    if (projectDrag) cancelProjectDrag();
     if (event.target && event.target.closest && event.target.closest('.tool')) return;
     projectDrag = {
         project, node: event.currentTarget,
         startX: event.clientX, startY: event.clientY,
+        pointerId: event.pointerId == null ? null : event.pointerId,
         active: false, ghost: null, indicator: null, targetIndex: -1,
     };
     document.addEventListener('pointermove', onProjectDragMove);
@@ -474,6 +496,10 @@ function projectRowNodes() {
 
 function activateProjectDrag(drag) {
     drag.active = true;
+    // 指针捕获：拖出 webview 边界后仍能收到 pointermove/pointerup，拖拽不会悬空
+    if (drag.pointerId != null) {
+        try { drag.node.setPointerCapture(drag.pointerId); } catch (e) { /* 不支持则退回 document 监听 */ }
+    }
     const rect = drag.node.getBoundingClientRect();
     drag.grabOffset = drag.startY - rect.top;
     const ghost = drag.node.cloneNode(true);
@@ -518,7 +544,7 @@ function onProjectDragMove(event) {
         activateProjectDrag(drag);
     }
     event.preventDefault();
-    drag.ghost.style.top = (event.clientY - drag.grabOffset) + 'px';
+    if (drag.ghost) drag.ghost.style.top = (event.clientY - drag.grabOffset) + 'px';
     updateProjectIndicator(drag, event.clientY);
 }
 
@@ -529,6 +555,7 @@ function onProjectDragEnd() {
     const drag = projectDrag;
     projectDrag = null;
     if (!drag || !drag.active) return;
+    releaseDragCapture(drag);
     // 拖拽结束后紧跟的 click 不能触发折叠/展开
     suppressClick = true;
     window.setTimeout(() => { suppressClick = false; }, 50);
@@ -546,6 +573,9 @@ function onProjectDragEnd() {
     if (ids.join('\n') === (prefs.order || []).join('\n')) return;
     change({order: ids});
 }
+
+// 窗口失焦（拖拽中切走）→ 取消拖拽，避免残留状态让后续拖拽全部失效
+window.addEventListener('blur', () => { if (projectDrag) cancelProjectDrag(); });
 
 document.addEventListener('click', e => {
     if (!suppressClick) return;

@@ -5,7 +5,7 @@ html, body { overflow: hidden; }
     display: flex;
     flex-direction: column;
     font-family: inherit;
-    padding: 0 8px 4px;
+    padding: 0 6px 2px;
     background: transparent;
     color: var(--text);
     overflow: hidden;
@@ -13,12 +13,12 @@ html, body { overflow: hidden; }
 #root button {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     justify-content: flex-start;
     text-align: left;
     background: transparent;
     border: 0;
-    padding: 0 8px;
+    padding: 0 6px;
     height: 100%;
     border-radius: var(--r-md);
     white-space: nowrap;
@@ -28,13 +28,13 @@ html, body { overflow: hidden; }
 #root button:focus-visible { outline-offset: -2px; }
 .tree-head, .tree-foot { display: flex; align-items: center; flex: none; }
 .tree-head { gap: 6px; padding: 6px 0 4px; }
-.tree-foot { height: 1.9em; min-height: 26px; }
+.tree-foot { height: 1.8em; min-height: 24px; }
 .archive-link { flex: 1; font-weight: 500; }
 #root .tool {
     justify-content: center;
     flex: none;
-    width: 28px;
-    height: 28px;
+    width: 26px;
+    height: 26px;
     padding: 0;
     border-radius: 7px;
     color: var(--text-secondary);
@@ -51,11 +51,11 @@ html, body { overflow: hidden; }
     flex: 1;
     overflow: auto;
     overscroll-behavior: contain;
-    padding: 4px 10px 8px 2px;
+    padding: 2px 8px 6px 2px;
 }
 .tree-body .list-item {
     flex: none;
-    padding: 0 3px 0 0;
+    padding: 0 2px 0 0;
     min-height: 0;
     height: var(--row-height);
     gap: 0;
@@ -68,9 +68,9 @@ html, body { overflow: hidden; }
 }
 .tree-body .list-item + .list-item { border-top: none; }
 .tree-body .current { background: var(--selected); font-weight: 500; }
-.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 8px; font-weight: 500; }
+.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 6px; font-weight: 500; }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
-.tree-body .label:not(:first-child) { padding-top: 2px; }
+.tree-body .label:not(:first-child) { padding-top: 0; }
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
 .tree-body .project-name { font-weight: 500; }
 .folder-glyph {
@@ -143,7 +143,7 @@ html, body { overflow: hidden; }
     from { height: var(--row-height); opacity: 1; }
     to { height: 0; opacity: 0; }
 }
-#root .tree-body .indent { padding-left: 28px; }
+#root .tree-body .indent { padding-left: 24px; }
 .tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }
 .tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -155,11 +155,11 @@ html, body { overflow: hidden; }
 #root .tree-body .list-item:focus-within .chat-side .time { display: none; }
 #root .tree-body .list-item:hover .chat-actions,
 #root .tree-body .list-item:focus-within .chat-actions { display: flex; }
-#root .row-action { width: 26px; height: 26px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
+#root .row-action { width: 24px; height: 24px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
 #root .row-action:hover { color: var(--text); background: var(--hover); }
 #root .reset-filter { gap: 3px; color: var(--accent); font-size: .92em; }
 #root .reset-filter svg { width: 12px; }
-.tree-foot { margin-top: 2px; border-top: 1px solid var(--border); padding-top: 2px; color: var(--text-secondary); font-size: .94em; }
+.tree-foot { margin-top: 1px; border-top: 1px solid var(--border); padding-top: 1px; color: var(--text-secondary); font-size: .94em; }
 #root mark.hl { color: var(--accent); background: var(--hover); padding: 0; }
 @media (max-width: 280px) {
     #root { padding-left: 8px; padding-right: 8px; }

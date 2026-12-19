@@ -17486,6 +17486,11 @@ class OpenAIChatToolWindow(ToolWindow):
         if not session_id:
             return
 
+        # 草稿窗口载入历史会话后不再是「新建页」：转正为标签页。
+        # 否则 _draft_window 仍指向这份已载入会话的窗口，再点「新建对话」会
+        # 复用同一份草稿（已不是空白新建页）→ 表现为点击无反应。
+        self._promote_draft_tab()
+
         self._pending_history_load = None
         # [首屏一次显示] 用户已点开别的会话：上一轮等待（遮罩）立即作废。
         # 冷打开读链是异步的（_kick_load_history_messages），若等它回包后的

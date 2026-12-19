@@ -131,6 +131,8 @@ def register_ui(registry) -> None:
             container="left",
             title="历史会话",
             default_visible=True,  # 左侧停靠区常驻显示
+            # 侧栏列表区已由历史页常驻承载，插件行不再重复显示「历史会话」入口
+            metadata={"hide_sidebar": True},
         )
         logger.info("[history-manager] 已注册左侧浮动卡: history-manager（历史会话）")
     except Exception as e:

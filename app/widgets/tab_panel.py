@@ -3660,9 +3660,8 @@ class TabPanel(QWidget):
             self.newTabRequested.emit()
 
     def _show_new_chat_menu(self):
-        """行尾三点菜单：更多新建方式 + 对话页显示模式切换
+        """行尾三点菜单：新建临时对话页（显示模式切换已移除，侧栏固定历史页）
 
-        原 _mode_btn（模式切换）已并入本菜单 —— 顶栏只保留一个三点入口。
         定位与样式对齐标题栏「切换页面」菜单：右缘对齐锚点、下沉 5px；
         RoundedMenu 保证 macOS 不走原生 NSMenu，QSS 圆角/行高才能生效。
         """
@@ -3676,13 +3675,6 @@ class TabPanel(QWidget):
             + "QMenu::icon { left: 8px; width: 16px; height: 16px; }"
         )
         temp_action = menu.addAction(get_icon("临时会话"), "新建临时对话页")
-        menu.addSeparator()
-        list_action = menu.addAction("列表模式")
-        tree_action = menu.addAction("工作区树模式")
-        list_action.setCheckable(True)
-        tree_action.setCheckable(True)
-        list_action.setChecked(self._mode != PANEL_MODE_TREE)
-        tree_action.setChecked(self._mode == PANEL_MODE_TREE)
         pos = self._new_more_btn.rect().bottomRight() + QPoint(1 - menu.sizeHint().width(), 5)
         pos.setX(max(pos.x(), -self._new_more_btn.x()))
         try:
@@ -3691,10 +3683,6 @@ class TabPanel(QWidget):
             pass
         if action == temp_action:
             self.newTempTabRequested.emit()
-        elif action == list_action:
-            self.set_mode(PANEL_MODE_LIST)
-        elif action == tree_action:
-            self.set_mode(PANEL_MODE_TREE)
 
     def _refresh_top_bar_style(self):
         """刷新顶部行样式：「新建对话」行（颜色/字体/图标）+ 图标按钮（主题图标/图标尺寸）
