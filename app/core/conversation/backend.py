@@ -748,16 +748,19 @@ class ChatBackend(QObject):
             # （用户已切换会话，注入会污染错误 session 的上下文）。
             if event_name in _PRE_DIALOG_EVENTS:
                 if is_async_hook and success and output and output.strip():
-                    session = self.get_current_session()
-                    if session is not None and (not async_session_id or session.session_id == async_session_id):
+                    target_sid = async_session_id or source_session_id
+                    session = self._session_by_id(target_sid) if target_sid else self.get_current_session()
+                    if session is not None and (not target_sid or session.session_id == target_sid):
                         _inject_hook_to_session(session, event_name, output, status_message)
-                        self._hook_messages_updated.emit()
+                        if session.session_id == self._ui_session_id:
+                            self._hook_messages_updated.emit()
+                        else:
+                            self._persist_runner_session(session)
                         logger.info(f"[HookManager] Async hook output injected: {event_name}")
                     else:
                         logger.info(
-                            f"[HookManager] Async hook output dropped (session switched): "
-                            f"{event_name}, expect_sid={async_session_id!r}, "
-                            f"current_sid={getattr(session, 'session_id', None)!r}"
+                            f"[HookManager] Async hook output dropped: "
+                            f"{event_name}, target_sid={target_sid!r}"
                         )
                 return
 
@@ -1319,6 +1322,59 @@ class ChatBackend(QObject):
         runner = self._session_runners.get(session_id)
         return runner.session if runner is not None else None
 
+    def get_session_project(self, session_id: str) -> str:
+        """按会话读取项目，后台调用不依赖窗口当前项目。"""
+        sid = str(session_id or "")
+        session = self._session_by_id(sid)
+        if session is not None:
+            project = str(getattr(session, "originating_project", "") or "")
+            metadata = getattr(session, "metadata", None)
+            if not project and isinstance(metadata, dict):
+                project = str(metadata.get("project") or "")
+            if project:
+                return project
+        if sid and self._history_manager is not None:
+            try:
+                record = self._history_manager.get_session_by_session_id(sid, cache_messages=False)
+                if record:
+                    project = str(record.get("project") or "")
+                    if project:
+                        return project
+            except Exception:
+                pass
+        if sid and sid == self._ui_session_id:
+            return str(self._current_project or "")
+        return "默认项目"
+
+    def get_session_workdir(self, session_id: str) -> str:
+        """按会话解析工具工作目录，后台 run 不跟随前台切换。"""
+        sid = str(session_id or "")
+        executor = self._tool_executor
+        if sid and sid == self._ui_session_id and executor is not None:
+            path = getattr(executor, "_workdir", None)
+            if path:
+                return str(path)
+
+        session = self._session_by_id(sid)
+        metadata = getattr(session, "metadata", None)
+        if isinstance(metadata, dict):
+            worktree_path = str(metadata.get("worktree_path") or "")
+            if worktree_path and os.path.isdir(worktree_path):
+                return worktree_path
+
+        project = self.get_session_project(sid)
+        if self._memory_manager is not None:
+            try:
+                path = self._memory_manager.get_working_directory(project)
+                if path:
+                    return str(path)
+            except Exception:
+                pass
+
+        if executor is not None:
+            return str(getattr(executor, "_workdir", "") or "")
+        return str(getattr(self, "_initial_workdir", "") or "")
+
     def _create_session_engine(self, session):
         """创建会话级独立引擎（测试可注入 ``_session_engine_factory``）。"""
         factory = self._session_engine_factory or self._default_session_engine_factory
@@ -1524,10 +1580,6 @@ class ChatBackend(QObject):
             from app.core.conversation.message_merge import merge_worker_messages
 
             current = list(getattr(session, "messages", None) or [])
-            if current and current[-1].get("_partial") and any(
-                m.get("role") == "assistant" for m in messages if isinstance(m, dict)
-            ):
-                current.pop()
             merged = merge_worker_messages(messages, current)
             session.set_messages(merged, preserve_compaction=False)
         else:
@@ -1543,10 +1595,6 @@ class ChatBackend(QObject):
                     from app.core.conversation.message_merge import merge_worker_messages
 
                     current = list(getattr(session, "messages", None) or [])
-                    if current and current[-1].get("_partial") and any(
-                        m.get("role") == "assistant" for m in arg if isinstance(m, dict)
-                    ):
-                        current.pop()
                     merged = merge_worker_messages(arg, current)
                     session.set_messages(merged, preserve_compaction=False)
                     break
@@ -1588,21 +1636,31 @@ class ChatBackend(QObject):
                 metadata=metadata,
             )
             if not updated:
-                project = (
-                    str(getattr(session, "originating_project", "") or "")
-                    or str(self._current_project or "")
-                    or "默认项目"
-                )
-                hm.save_session(
-                    messages,
-                    title=title,
-                    session_id=sid,
-                    compaction_state=compaction_state,
-                    compaction_cache=compaction_cache,
-                    system_prompt=system_prompt,
-                    project=project,
-                    metadata=metadata,
-                )
+                project = self.get_session_project(sid)
+                existing = None
+                try:
+                    existing = hm.get_session_by_session_id(sid, cache_messages=False)
+                except Exception:
+                    pass
+                if existing and existing.get("project"):
+                    project = str(existing["project"])
+                worktree_path = ""
+                if existing:
+                    worktree_path = str(existing.get("worktree_path") or "")
+                elif isinstance(raw_meta, dict):
+                    worktree_path = str(raw_meta.get("worktree_path") or "")
+                save_kwargs = {
+                    "title": title,
+                    "session_id": sid,
+                    "compaction_state": compaction_state,
+                    "compaction_cache": compaction_cache,
+                    "system_prompt": system_prompt,
+                    "project": project,
+                    "metadata": metadata,
+                }
+                if worktree_path:
+                    save_kwargs["worktree_path"] = worktree_path
+                hm.save_session(messages, **save_kwargs)
         except Exception as exc:  # noqa: BLE001 - 持久化失败只记日志
             logger.warning(f"[ChatBackend] 后台会话落盘失败 {sid[:8]}: {exc}")
 
@@ -1676,8 +1734,6 @@ class ChatBackend(QObject):
     _SERVICE_BRIDGE_EVENTS: frozenset = frozenset(
         {
             "stream_started",
-            "content_received",
-            "reasoning_content_received",
             "content_received",
             "reasoning_content_received",
             "tool_call_started",
@@ -2287,8 +2343,13 @@ class ChatBackend(QObject):
 
         from_api 三态：True=来自 API usage / False=本地估算 / None=未知（按 True）。
         """
-        if self._chat_engine:
-            return self._chat_engine.get_context_usage_snapshot(
+        session_id = str(getattr(session, "session_id", "") or "")
+        runner = self._session_runners.get(session_id)
+        engine = getattr(runner, "engine", None) if runner is not None else None
+        if engine is None and session_id == self._ui_session_id:
+            engine = self._chat_engine
+        if engine is not None:
+            return engine.get_context_usage_snapshot(
                 session,
                 llm_config,
                 api_prompt_tokens=api_prompt_tokens,
@@ -2769,8 +2830,10 @@ class ChatBackend(QObject):
                     _inject_hook_to_session(session, "SessionStart", r.output, r.status_message)
             self._hook_messages_updated.emit()
 
-    def get_current_session(self) -> Optional[ChatSession]:
-        """获取当前会话"""
+    def get_current_session(self, session_id: Optional[str] = None) -> Optional[ChatSession]:
+        """获取指定会话，省略 ID 时返回当前 UI 绑定会话。"""
+        if session_id:
+            return self._session_by_id(str(session_id))
         return self._session_manager.get_current_session()
 
     def switch_session(self, index: int):

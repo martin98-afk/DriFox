@@ -4792,7 +4792,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         else:
             return
 
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         if visible:
             pages = getattr(self, "_workspace_page_host", None)
             if pages and not self._suppress_replace_close:
@@ -4854,7 +4854,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not self._has_other_visible_full(card_id):
             # 仅当关的是当前窗口的激活卡才补位激活剩余卡；后台 tab ×（对话视图
             # 或看其他卡时）不得触发自动切换（回归：胶囊从「对话」滑到最右）
-            was_active_current = self._replace_active.get(self._current_window_id()) == card_id
+            was_active_current = self._replace_active.get(self._current_scope_key()) == card_id
             # 卡片是全局单例：从所有对话的 open 集合中移除（关闭后任何对话都不应再显示）
             owners = [wid for wid, od in self._replace_open.items() if card_id in od]
             for wid in owners:
@@ -4882,7 +4882,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         排除，不自动激活——关闭最后一个临时 tab 后回到聊天，而不是自动弹出
         常驻插件的页面（用户需要时手动点击其常驻 tab）。
         """
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         remaining = [cid for cid in self._replace_open.get(cur_wid, {}) if cid not in self._plugin_titlebar_tab_ids]
         if not remaining:
             # 只剩常驻插件的 full 卡（或全部关闭）：高亮/状态回聊天。
@@ -4935,7 +4935,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         return False
 
     def _set_replace_active(self, card_id: str) -> None:
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         # 长条模型方向：按 old/new 在 titleBar 的位置差缓存，页切换/nudge 消费
         self._cache_slide_direction(self._replace_active.get(cur_wid), card_id)
         self._replace_active[cur_wid] = card_id
@@ -4993,7 +4993,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         反向提升，``_show_conversation_view`` 里被静默吞掉的 hide_card 失败
         会把用户刚点下的「对话」又顶回卡片。
         """
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         open_dict = self._replace_open.get(cur_wid, {})
         active = self._replace_active.get(cur_wid)
         if not active or active == CHAT_TAB_ID:
@@ -5025,12 +5025,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         wid = getattr(win, "_window_id", None)
         return wid or GLOBAL_WINDOW_ID
 
+    def _current_scope_key(self) -> str:
+        """replace 卡片状态分桶键：当前绑定会话 id（无会话时回退窗口 id）
+
+        统一会话架构下标签页=会话：同一窗口内切会话应各自记忆 full 卡片的
+        打开/激活状态，不得把一个会话的覆盖层带到另一个会话。
+        """
+        sid = self._current_view_session_id()
+        if sid:
+            return sid
+        return self._current_window_id()
+
     def _refresh_titlebar_cards(self) -> None:
         """按当前活跃对话标签页重建标题栏 full 卡片 tab（打开列表 + 高亮独立）
 
         全量同步：移除不在 open 集合的卡片 tab（保留「聊天」与插件常驻 tab），
         补齐缺失项，最后同步高亮。"""
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         open_dict = self._replace_open.get(cur_wid, {})
         active = self._replace_active.get(cur_wid)
         for cid in list(self.titleBar._tabs.keys()):
@@ -5080,7 +5091,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if cm is None:
             return
         wid = getattr(self, "_window_id", None) or GLOBAL_WINDOW_ID
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         open_ids = self._replace_open.get(cur_wid, {})
         active = self._replace_active.get(cur_wid)
         if active == CHAT_TAB_ID:
@@ -5132,13 +5143,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """点 full 卡片 tab → 切换/显示对应卡片；点当前 active 不动作"""
         from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
 
-        if card_id == self._replace_active.get(self._current_window_id()):
+        if card_id == self._replace_active.get(self._current_scope_key()):
             return
         if card_id in KNOWN_GLOBAL_REPLACE_CARDS:
             # 内置全局卡：裸 show_card 不自动互斥，需先隐藏其他 replace 卡再恢复显示（内容保留）
             cm = CardManager.get_instance()
             wid = getattr(self, "_window_id", None) or GLOBAL_WINDOW_ID
-            cur_wid = self._current_window_id()
+            cur_wid = self._current_scope_key()
 
             # 卡间互斥切换（覆盖层前台 + 动效开启）：两段式滑动——旧卡画面
             # 整体滑出画外 → swap 闭包在画外执行互斥切换（新卡构建阻塞被掩蔽）
@@ -5207,7 +5218,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         wid = getattr(self, "_window_id", None) or GLOBAL_WINDOW_ID
         # 抑制 hide_card 触发的 visible=False 事件（对话视图下隐藏 replace 卡片是预期行为，open 保留）
         self._suppress_replace_close = True
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
             pages.forget_team_view(cur_wid)
@@ -5248,7 +5259,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
 
         # 卡片是全局单例：从所有对话的 open 集合中移除并清 active（避免切回其他对话仍显示已关卡片）
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         # 仅当关的是当前窗口的激活卡才补位激活剩余卡；后台 tab ×（对话视图
         # 或看其他卡时）不得触发自动切换（回归：胶囊从「对话」滑到最右）
         was_active_current = self._replace_active.get(cur_wid) == card_id
@@ -5907,17 +5918,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
             pages.release_team_window(_win_id)
-        # 清理按 window_id 索引的 replace 映射（其他窗口保留），防随开关窗累积
+        # 清理 replace 映射（统一会话后分桶键为 session_id，回退 window_id）
         if _win_id is not None:
             try:
                 self._replace_open.pop(_win_id, None)
                 self._replace_active.pop(_win_id, None)
+                _scope = self._current_scope_key()
+                self._replace_open.pop(_scope, None)
+                self._replace_active.pop(_scope, None)
             except Exception:
                 pass
             try:
                 _wb = getattr(self, "workbench_panel", None)
                 if _wb is not None:
                     _wb.drop_scope(_win_id)
+                    _scope = self._current_scope_key()
+                    if _scope != _win_id:
+                        _wb.drop_scope(_scope)
             except Exception:
                 pass
         # 先从列表中移除，避免后续操作访问到已销毁的窗口

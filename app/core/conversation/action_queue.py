@@ -139,6 +139,30 @@ class WindowActionQueue:
         self._queues.pop(wid, None)
         self._draining.pop(wid, None)
 
+    def clear_for_session(self, window_id: str, session_id: str) -> None:
+        """清除队列中属于指定会话（或无 expected_session_id 的窗口级）的动作。
+
+        统一会话下同一窗口可并行多个会话：停止当前会话不得误清后台会话
+        已登记的动作（其 expected_session_id 指向别的会话）。
+        """
+        wid = str(window_id or "")
+        sid = str(session_id or "")
+        if self._draining.get(wid):
+            return
+        queue = self._queues.get(wid)
+        if not queue:
+            return
+        kept = deque(
+            item
+            for item in queue
+            if str((item.get("payload") or {}).get("expected_session_id") or "") not in ("", sid)
+        )
+        if kept:
+            self._queues[wid] = kept
+        else:
+            self._queues.pop(wid, None)
+            self._draining.pop(wid, None)
+
     def drain(self, window_id: str, handlers: Dict[str, Callable[[dict], None]]) -> int:
         """按登记顺序执行并清空，返回成功执行的动作数
 

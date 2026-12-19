@@ -15,7 +15,22 @@ from typing import Any, Dict, List
 
 import orjson
 
-from app.core.conversation.message_content import user_turn_id
+from app.core.conversation.message_content import _is_hook_injected_team_mail, _is_hook_message, user_turn_id
+
+
+def _worker_has_reply_after_latest_user(messages: List[Dict[str, Any]]) -> bool:
+    """判断 worker 快照是否已包含最新可见用户轮次的 assistant 消息。"""
+    latest_user = -1
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        if not _is_hook_message(message) or _is_hook_injected_team_mail(message):
+            latest_user = index
+    start = latest_user + 1 if latest_user >= 0 else 0
+    return any(
+        isinstance(message, dict) and message.get("role") == "assistant"
+        for message in messages[start:]
+    )
 
 
 def max_message_ts_ms(messages: List[Dict], window: int = 8) -> int:
@@ -87,6 +102,7 @@ def merge_worker_messages(
     incoming_keys = {key for key in (worker_message_key(message) for message in incoming) if key is not None}
     incoming_fingerprints = collections.Counter(worker_message_fingerprint(message) for message in incoming)
     incoming_max_ts = max_message_ts_ms(incoming)
+    worker_has_reply = _worker_has_reply_after_latest_user(incoming)
     merged = list(incoming)
     appended_keys = set(incoming_keys)
 
@@ -114,10 +130,10 @@ def merge_worker_messages(
             # 时出现一次重复，也不能把真实输入静默丢掉。
             keep = True
         elif message.get("_partial"):
-            # 流式中途周期落盘的占位只有在时间上确实晚于 worker 快照
-            # 时才保留。worker 已生成正式 assistant 结果时让正式结果替换它。
+            # worker 已提交当前用户轮次的 assistant/tool 轮次时，用该快照替换
+            # 期间写入的 partial。否则只保留时间上晚于 worker 快照的 partial。
             ts_ms = message.get("ts_ms")
-            keep = isinstance(ts_ms, int) and ts_ms > incoming_max_ts
+            keep = not worker_has_reply and isinstance(ts_ms, int) and ts_ms > incoming_max_ts
 
         if not keep:
             continue

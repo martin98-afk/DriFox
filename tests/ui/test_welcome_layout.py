@@ -230,7 +230,7 @@ def test_conversation_status_shares_composer_tray(ui_app, qtbot, monkeypatch):
     tray = window._composer_tray
     queue = window._queue_message_card
     undo = window._undo_delete_card
-    pending = [{"id": "1", "text": "检查最新的修改并整理结果"}]
+    pending = [{"id": "1", "text": "检查最新的修改并整理结果", "session_id": window._current_session_id}]
     monkeypatch.setattr(window, "_pending_message_queue", pending)
     try:
         window._refresh_queue_card()
@@ -238,7 +238,10 @@ def test_conversation_status_shares_composer_tray(ui_app, qtbot, monkeypatch):
         assert queue.parentWidget() is tray
         assert tray._members is None and tray.queue_button is None
         assert queue._hint_label.isVisible() and queue._count_label.isHidden()
-        pending.extend({"id": str(i), "text": f"排队消息 {i}"} for i in range(2, 9))
+        pending.extend(
+            {"id": str(i), "text": f"排队消息 {i}", "session_id": window._current_session_id}
+            for i in range(2, 9)
+        )
         window._refresh_queue_card()
         qtbot.waitUntil(lambda: queue._scroll.verticalScrollBar().maximum() > 0)
         assert queue._count_label.isVisible() and queue._count_label.text() == "8 条"

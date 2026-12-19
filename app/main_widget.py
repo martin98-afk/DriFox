@@ -3836,6 +3836,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 "button_id": info.button_id,
                 "plugin_name": info.plugin_name,
                 "window_id": getattr(self, "_window_id", None),
+                "session_id": getattr(self, "_current_session_id", "") or "",
                 "main_widget": self,
                 "services": self._build_ui_services(),
             }
@@ -3852,6 +3853,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 "button_id": info.button_id,
                 "plugin_name": info.plugin_name,
                 "window_id": getattr(self, "_window_id", None),
+                "session_id": getattr(self, "_current_session_id", "") or "",
                 "main_widget": self,
                 "services": self._build_ui_services(),
             }
@@ -3879,6 +3881,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             selected_text = ""
         context = {
             "window_id": getattr(self, "_window_id", None),
+            "session_id": getattr(self, "_current_session_id", "") or "",
             "main_widget": self,
             "selected_text": selected_text,
         }
@@ -12578,6 +12581,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._follow_session_meta_model(session)
         except Exception as exc:  # noqa: BLE001 - 模型恢复失败不拦会话显示
             logger.debug(f"[UnifiedSession] 会话模型恢复失败: {exc}")
+        # 已撤回插话登记是会话级内存态：切会话清空，防跨会话同文本误吞回填
+        self._interject_withdrawn_texts = set()
         # [统一会话] UI 绑定当前会话：组件就绪时切/建该会话 runner 引擎；
         # 切走会话由 backend 自动转无头继续流（不停止其 run）。
         try:
@@ -17640,6 +17645,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 避免"对话完成后立即切换项目导致会话错存到切换后项目"bug。
             if not session.originating_project and self._current_project:
                 session.originating_project = self._current_project
+            session.metadata["project"] = (
+                str(session.originating_project or self._current_project or "默认项目")
+            )
+            try:
+                session.metadata["worktree_path"] = self._get_current_worktree_path() or ""
+            except Exception:
+                pass
 
         # 计算当前 user message 的 round_index
         live = user_round_index is None
@@ -20797,8 +20809,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 设置哨兵防止这些迟到回调将旧会话消息写入新加载的会话。
         # 哨兵在 _on_send_clicked 发起新 AI 请求时清零。
         self._session_switched = True
-        # [并发] 切会话不清排队（条目按 session_id 归属，旧会话后台流结束自动续发）
-        self._refresh_queue_card()
+        # [并发] 切会话不清排队（条目按 session_id 归属，旧会话后台流结束自动续发）；
+        # 队列卡在 _display_current_session 更新 _current_session_id 后按新会话刷新
 
         # 清理旧会话的卡片
         self._cache_current_session_cards()
@@ -20870,7 +20882,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             runner = self.backend.session_runner(session_id)
         except Exception:  # noqa: BLE001 - 查询失败按非流式处理
             runner = None
-        if runner is None or not getattr(runner, "busy", False):
+        if runner is None:
+            return False
+        runner_busy = bool(getattr(runner, "busy", False))
+        service_running = False
+        try:
+            snapshot = self.backend.session_snapshot(session_id)
+            if isinstance(snapshot, dict):
+                service_running = bool(snapshot.get("running"))
+        except Exception:  # noqa: BLE001 - runner 状态是回退来源
+            pass
+        if not runner_busy and not service_running:
             return False
         self._session_switched = False
         self._is_streaming = True
@@ -20883,7 +20905,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session = self.session_manager.get_current_session() if self.session_manager else None
         tail = session.messages[-1] if (session is not None and session.messages) else None
         card = None
-        if tail is not None and tail.get("role") in ("assistant", "tool"):
+        active_tail = bool(
+            isinstance(tail, dict)
+            and (
+                tail.get("_partial")
+                or tail.get("role") == "tool"
+                or (tail.get("role") == "assistant" and tail.get("tool_calls"))
+            )
+        )
+        if active_tail:
             card = self._find_latest_assistant_card()
         if card is None or _is_sip_deleted(card):
             try:
@@ -23145,17 +23175,39 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team_leader_watch] watcher 启动失败: {e}")
 
+    def _only_background_actions(self) -> bool:
+        """当前窗口队列里的动作是否全部属于后台会话（均带 expected_session_id 且非当前会话）。
+
+        统一会话下后台会话可并行运行：它的定向动作（定时器发送/定向中断）
+        不应被当前会话的流式状态阻塞。
+        """
+        try:
+            from app.core.conversation.action_queue import get_action_queue
+
+            cur = str(getattr(self, "_current_session_id", "") or "")
+            items = get_action_queue().peek(str(getattr(self, "_window_id", "") or ""))
+            if not items:
+                return False
+            for item in items:
+                expected = str((item.get("payload") or {}).get("expected_session_id") or "")
+                if not expected or expected == cur:
+                    return False
+            return True
+        except Exception:
+            return False
+
     def _on_action_enqueued(self, wid: str):
         """入队观察者槽（信号已排队回主线程）：空闲期入队的动作立即 drain。
 
         判忙守卫不可省：busy 期入队的 interrupt/new 语义是「本轮结束后才执行」
         （同步停流会杀掉正在执行该工具的 worker），提前 drain 会破坏交接链路
         时序；此类入队仍由 _on_stream_finished 末尾的 drain 消费（原契约）。
+        例外：队列里全部是后台会话的定向动作时立即 drain（定向执行不碰当前会话）。
         drain 本身幂等（空队列直接返回），与老路径双触发无害。
         """
         if wid != str(getattr(self, "_window_id", "") or ""):
             return
-        if self._worker_actually_busy():
+        if self._worker_actually_busy() and not self._only_background_actions():
             return
         self._drain_action_queue()
 
@@ -27316,11 +27368,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._suppress_queue_continue_for(str(getattr(self, "_current_session_id", "") or ""))
 
         # 🛡️ 停止即放弃本轮后续动作：插件登记的队列（停流/新建/发消息）若留着，
-        # 下次 drain 会让「已停止」的会话又自己跑起来，与用户意图相反
+        # 下次 drain 会让「已停止」的会话又自己跑起来，与用户意图相反。
+        # [统一会话] 只清当前会话的动作：后台会话已登记的动作归它自己，不得误清
         try:
             from app.core.conversation.action_queue import get_action_queue
 
-            get_action_queue().clear(str(getattr(self, "_window_id", "") or ""))
+            queue = get_action_queue()
+            clearer = getattr(queue, "clear_for_session", None)
+            if callable(clearer):
+                clearer(
+                    str(getattr(self, "_window_id", "") or ""),
+                    str(getattr(self, "_current_session_id", "") or ""),
+                )
+            else:
+                queue.clear(str(getattr(self, "_window_id", "") or ""))
         except Exception:
             pass
 

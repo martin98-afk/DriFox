@@ -902,14 +902,24 @@ def _session_read(host: Any):
     给副本而非对象：插件无法直接 mutate 会话（改会话走 session.write / manage）。
     """
 
-    def read(window_id: str = "") -> dict:
+    def read(window_id: str = "", session_id: str = "") -> dict:
         target_host = host
         if str(window_id or "").strip():
             target_host = _resolve_window_by_id(str(window_id))
             if target_host is None:
                 return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
         backend = getattr(target_host, "backend", None)
-        session = backend.get_current_session() if backend is not None else None
+        want_sid = str(session_id or "").strip()
+        session = None
+        if want_sid and backend is not None:
+            # [统一会话] 定向到指定会话：异步回调期间窗口可能已切会话
+            getter = getattr(backend, "_session_by_id", None)
+            if callable(getter):
+                session = getter(want_sid)
+            if session is None:
+                return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
+        else:
+            session = backend.get_current_session() if backend is not None else None
         if session is None:
             return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
         session_id = str(getattr(session, "session_id", "") or "")

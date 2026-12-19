@@ -27,7 +27,7 @@ def _session_title_commit(host: Any):
     RuntimeError 守卫。
     """
 
-    def commit(window_id: str = "", title: str = "") -> bool:
+    def commit(window_id: str = "", title: str = "", session_id: str = "") -> bool:
         target = _resolve_window_by_id(window_id) if window_id else host
         if target is None:
             return False
@@ -36,15 +36,29 @@ def _session_title_commit(host: Any):
             return False
 
         backend = getattr(target, "backend", None)
-        session = backend.get_current_session() if backend is not None else None
+        sid = str(session_id or "").strip()
+        session = None
+        if sid and backend is not None:
+            # [统一会话] 定向到发起会话：异步生成期间用户可能已切会话，
+            # 读窗口当前会话会把标题写到别的会话上
+            getter = getattr(backend, "_session_by_id", None)
+            if callable(getter):
+                session = getter(sid)
+            if session is None:
+                return False
+        else:
+            session = backend.get_current_session() if backend is not None else None
         if session is None or getattr(session, "user_edited_title", False):
             return False
+        target_sid = str(getattr(session, "session_id", "") or "")
+        is_current = target_sid == str(getattr(target, "_current_session_id", "") or "")
 
         # 临时对话页：不落库，只刷 UI（其它调用方的兼容分支）
         if getattr(session, "is_temp", False):
             session.set_topic_summary(clean)
-            target.title_edit.setText(clean)
-            target._sync_dialog_title()
+            if is_current:
+                target.title_edit.setText(clean)
+                target._sync_dialog_title()
             return True
 
         if len(clean) > _MAX_TITLE_LENGTH:
@@ -53,7 +67,7 @@ def _session_title_commit(host: Any):
 
         session.set_topic_summary(clean)
 
-        if target._current_session_id is None and session.messages:
+        if not sid and target._current_session_id is None and session.messages:
             worktree_path = target._get_current_worktree_path()
             team_kwargs = {}
             if getattr(target, "_team_run_id", None):
@@ -86,13 +100,14 @@ def _session_title_commit(host: Any):
             store = getattr(target, "session_store", None)
             if store is not None:
                 try:
-                    store.update_session_title(target._current_session_id, clean)
+                    store.update_session_title(target_sid or target._current_session_id, clean)
                 except Exception as e:  # noqa: BLE001 - 落库失败不阻断 UI 标题更新
                     logger.warning(f"[TitleCommit] 标题落库失败: {e}")
 
-        display_title = getattr(target, "_get_session_display_title", None)
-        target.title_edit.setText(display_title(session) if callable(display_title) else clean)
-        target._sync_dialog_title()
+        if is_current:
+            display_title = getattr(target, "_get_session_display_title", None)
+            target.title_edit.setText(display_title(session) if callable(display_title) else clean)
+            target._sync_dialog_title()
         # 通知历史页 / 欢迎卡 / 其他窗口刷新标题（异步生成在保存之后完成，
         # 不通知则列表停留在占位标题「对话 MM-DD HH:MM」）
         notify = getattr(target, "_notify_history_data_changed", None)
