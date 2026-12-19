@@ -73,6 +73,7 @@ from app.widgets.workbench_start_page import (
 PANEL_WIDTH_DEFAULT = 480  # 默认宽度（splitter 初始分配用）
 PANEL_WIDTH_MIN = 320  # 拖拽最小宽
 PANEL_WIDTH_MAX = 820  # 拖拽最大宽
+TAB_MAX_WIDTH = 160  # 页签按钮最大宽（超长标题省略，完整文案走 tooltip）
 
 # 开始页页签的标签与 tab_id 前缀（开始页 tab_id = f"start-{n}"）
 _START_TAB_LABEL = "开始页"
@@ -1169,6 +1170,7 @@ class WorkbenchPanel(QWidget):
                 closable=True,
                 indicator_managed=True,
                 icon_provider=lambda _tid=tab_id: self._tab_icon(_tid),
+                max_width=TAB_MAX_WIDTH,
             )
             btn.clicked.connect(self._on_tab_clicked)
             btn.close_clicked.connect(self._on_tab_close_requested)
