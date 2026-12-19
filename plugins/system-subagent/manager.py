@@ -792,7 +792,7 @@ class SubAgentManager(QObject):
             return True
 
     def _dispatch_result_injection(
-        self, task_id: str, result: str, success: bool, agent_name: str, task_description: str
+        self, task_id: str, result: str, success: bool, agent_name: str, task_description: str, session_id: str = ""
     ) -> None:
         """单条结果经插件注入器发送。
 
@@ -806,12 +806,16 @@ class SubAgentManager(QObject):
             return
         # 结果注入也使用可靠投递 ID。能力层只有在携带目标 session_id 时
         # 才允许 event_id 投递，避免子代理结果被当成普通用户轮次。
-        current = None
-        try:
-            current = self._current_session() if callable(self._current_session) else None
-        except Exception:
+        # [统一会话] 目标会话取任务锁定的 session_id（并发对话下任务完成时窗口可能已切到
+        # 其它会话，读窗口当前会话会把结果投错会话）；拿不到才回退当前会话。
+        target_session_id = str(session_id or "").strip()
+        if not target_session_id:
             current = None
-        target_session_id = str(getattr(current, "session_id", "") or "")
+            try:
+                current = self._current_session() if callable(self._current_session) else None
+            except Exception:
+                current = None
+            target_session_id = str(getattr(current, "session_id", "") or "")
 
         def send_result(text, **kwargs):
             if kwargs.get("event_id") and target_session_id:
@@ -882,12 +886,14 @@ class SubAgentManager(QObject):
         # 当前轮上下文，空闲时直接写入 mailbox，交付延迟不再由最慢任务
         # 决定（此前空闲态整批攒到末尾，一个 stall 就扣住全部已完成结果）。
         # 单条注入与批次汇总由此解耦，streaming 只决定汇总走哪条通道。
-        source_session = getattr(executor, "_task_session_id", "") or archived.get("session_id")
-        if (not self.thread_store or not source_session) and (
-            not source_session or self._active_session_id is None or self._active_session_id() == source_session
-        ):
+        source_session = str(getattr(executor, "_task_session_id", "") or archived.get("session_id") or "")
+        # [统一会话] 不再要求「任务属当前激活会话」：并发会话下后台会话的子代理结果
+        # 也必须投回它自己的会话（expected_session_id 路由），不能丢失。
+        if not self.thread_store or not source_session:
             label = getattr(executor, "display_name", "") or archived.get("display_name") or agent_name
-            self._dispatch_result_injection(task_id, inject_body, success, label, task_description)
+            self._dispatch_result_injection(
+                task_id, inject_body, success, label, task_description, session_id=source_session
+            )
 
         # 批次计数与全完成判定
         self._batch_completed += 1

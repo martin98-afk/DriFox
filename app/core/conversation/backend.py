@@ -460,8 +460,18 @@ class ChatBackend(QObject):
             with self._internal_delivery_lock:
                 self._internal_delivery_pending.discard(delivery_id)
 
-    def _internal_delivery_is_busy(self) -> bool:
-        engine = self._chat_engine
+    def _internal_delivery_is_busy(self, session_id: str = "") -> bool:
+        """目标会话是否正在流式（并发对话：按会话 runner 引擎判定，不读窗口当前引擎）。"""
+        sid = str(session_id or "")
+        engine = None
+        if sid:
+            runner = self._session_runners.get(sid)
+            if runner is not None:
+                engine = getattr(runner, "engine", None)
+            if engine is None and sid == self._ui_session_id:
+                engine = self._chat_engine
+        else:
+            engine = self._chat_engine
         if engine is None:
             return False
         try:
@@ -516,8 +526,10 @@ class ChatBackend(QObject):
             return False
 
         with self._internal_delivery_lock:
-            session = self.get_current_session()
-            if session is None or str(getattr(session, "session_id", "") or "") != session_id:
+            # [统一会话] 按 session_id 定位目标会话：并发对话下子代理结果可投给
+            # 后台会话（不必是窗口当前会话）。
+            session = self._session_by_id(session_id)
+            if session is None:
                 return False
 
             existing = session.messages
@@ -547,7 +559,7 @@ class ChatBackend(QObject):
             if delivery_id in self._internal_delivery_pending:
                 return True
 
-            if self._internal_delivery_is_busy():
+            if self._internal_delivery_is_busy(session_id):
                 accepted = _put_hook_message(
                     self._hook_message_queue,
                     {

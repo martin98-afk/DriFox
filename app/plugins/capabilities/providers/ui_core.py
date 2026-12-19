@@ -140,8 +140,17 @@ def _live_session(window_id, session_id):
         win = next((w for w in alive_window_instances() if w._window_id == window_id), None)
     if win is None or getattr(win, "_is_destroyed", False):
         return None
+    # [统一会话] 单窗口多活跃会话：目标会话可以是窗口内任意会话（含后台运行会话），
+    # 不再只认窗口当前会话；会话存在（SessionManager 持有）即解析成功。
+    try:
+        sessions = win.session_manager.get_all_sessions() or []
+    except Exception:
+        sessions = []
+    for s in sessions:
+        if str(getattr(s, "session_id", "") or "") == str(session_id):
+            return win
     current = win.session_manager.get_current_session()
-    return win if current and current.session_id == session_id else None
+    return win if current and str(getattr(current, "session_id", "") or "") == str(session_id) else None
 
 
 def _raise_main_window(top):
