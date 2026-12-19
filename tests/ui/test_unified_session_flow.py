@@ -687,6 +687,66 @@ def test_enter_new_chat_noop_on_blank_new_page(flow, monkeypatch):
     assert invalidated == [], "空白新建页重复新建不应销毁/重建欢迎卡片"
 
 
+def test_switch_back_streaming_card_gets_streaming_viewer_from_pool(flow):
+    """切回运行中会话：池化复用的 viewer 必须按卡片流式态置回 _streaming=True。
+
+    回归：WebViewPool 复用实例 reset_for_reuse 后 _streaming=False，
+    MessageCard.ensure_rendered 只处理「非流式」分支 → 流式消息切回后
+    走非流式完成态渲染（简洁模式下工具/思考区折叠）。
+    """
+    from app.widgets.card_viewers import CodeWebViewer
+    from app.widgets.message_card import MessageCard
+    from app.widgets.webview_pool import WebViewPool
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    pool = WebViewPool.get_instance()
+
+    def _find_assistant_card():
+        for i in range(mw.chat_layout.count()):
+            w = mw.chat_layout.itemAt(i).widget()
+            if isinstance(w, MessageCard) and getattr(w, "role", "") == "assistant" and w.viewer is not None:
+                return w
+        return None
+
+    # 会话 A：当前会话发送后进入流式；messages 末尾保持 assistant（切回复用历史卡）
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    assert engine_a.is_streaming is True
+
+    # 会话 B：历史会话，等卡片 viewer 创建完成后切回 A → B 的 viewer 归还池
+    _seed_session(
+        mw, "ui-flow-pool-b", "会话B",
+        [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}],
+    )
+    flow["seeded"].add("ui-flow-pool-b")
+    mw._switch_to_session_by_id("ui-flow-pool-b")
+    qtbot.wait(80)
+    qtbot.waitUntil(lambda: _find_assistant_card() is not None, timeout=8000)
+    b_viewer = _find_assistant_card().viewer
+    assert isinstance(b_viewer, CodeWebViewer)
+
+    mw._switch_to_session_by_id(sid_a)
+    qtbot.wait(80)
+    card = mw._current_assistant_card
+    assert card is not None
+    qtbot.waitUntil(lambda: card.viewer is not None, timeout=8000)
+    assert card._streaming is True
+    assert card.viewer._streaming is True, (
+        "池化 viewer 必须按卡片流式态同步，否则流式消息切回后被渲染成非流式完成态（简洁模式折叠）"
+    )
+    assert card.viewer._is_history is False
+
+
 def test_display_session_restores_per_session_model_metadata(flow):
     """模型选择按会话：切会话按 session.metadata['model'] 恢复，不沿用上一个会话的模型。"""
     tm, mw, backend, svc, engines, qtbot = (

@@ -673,6 +673,10 @@ class BoundSessionManager:
     def __init__(self, session: ChatSession) -> None:
         self._session = session
 
+    def bind(self, session: ChatSession) -> None:
+        """Replace the bound object after its runner has become idle."""
+        self._session = session
+
     @property
     def sessions(self) -> List[ChatSession]:
         return [self._session]

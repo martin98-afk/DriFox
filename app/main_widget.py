@@ -1078,6 +1078,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             initial_workdir = str(Path(__file__).resolve().parent.parent)
         self.backend.initialize(
             get_model_config=self._get_current_model_config,
+            get_session_model_config=self._get_session_model_config,
             workdir=initial_workdir,
         )
         # ── 批4：backend 延迟创建迁移至队列（N16-N19）+ 前置保护任务（4-0a/N21）──
@@ -2212,118 +2213,167 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 同时避免鼠标/动画等高频事件长时间占住主线程）。
         QApplication.processEvents(QEventLoop.AllEvents, 5)
 
-    def _current_model_declared_capabilities(self) -> dict:
-        """读取当前模型的「声明_*」六键子集（来自 model_overrides，P1-9 批 b）。
+    def _model_declared_capabilities(self, config_id: str = "", model_name: str = "") -> dict:
+        """读取指定模型的「声明_*」六键子集（来自 model_overrides，P1-9 批 b）。
 
         供 apply_model_defaults(declared=...) 在 overrides 灌入 config 之前
         感知声明（思考摘除/补值判定需要它）。键缺失 = 未声明，原行为。
+        缺省取窗口当前选择；会话级解析传 config_id/model_name。
         """
         from app.core.modelmeta.model_capabilities import DECLARED_CAPABILITY_KEYS
 
+        config_id = config_id or self._current_provider_name
+        model_name = model_name or self._current_model_name
         declared: dict = {}
         model_overrides = getattr(self.cfg, "llm_model_overrides", None)
-        if not model_overrides or not self._current_model_name:
+        if not model_overrides or not model_name:
             return declared
         override_data = model_overrides.value or {}
         overrides = None
-        if self._current_provider_name:
-            pname = self._valid_configs.get(self._current_provider_name, {}).get(
-                "provider_name", self._current_provider_name
-            )
-            overrides = override_data.get(f"{pname}||{self._current_model_name}")
-        # 向后兼容：旧格式（纯模型名）兑底
+        if config_id:
+            pname = self._valid_configs.get(config_id, {}).get("provider_name", config_id)
+            overrides = override_data.get(f"{pname}||{model_name}")
+        # 向后兼容：旧格式（纯模型名）兜底
         if overrides is None:
-            overrides = override_data.get(self._current_model_name, {})
+            overrides = override_data.get(model_name, {})
         if overrides:
             for key in DECLARED_CAPABILITY_KEYS:
                 if key in overrides:
                     declared[key] = overrides[key]
         return declared
 
-    def _current_provider_def_name(self) -> str:
-        """当前配置的 ProviderDef.name（llm_config["provider_name"] 同源）。
+    def _current_model_declared_capabilities(self) -> dict:
+        return self._model_declared_capabilities()
+
+    def _provider_def_name(self, config_id: str = "") -> str:
+        """配置的 ProviderDef.name（llm_config["provider_name"] 同源）。
 
         供 get_model_capabilities 走 L-1 插件 per-model 层：服务商私有模型 ID
         （如 CodeBuddy 的 claude-opus-4.8 带点命名）在 models.dev 不存在，
         不带 provider 查会全链落空——思考胶囊不显示、等级不可轮换。
         """
-        if not self._current_provider_name:
+        config_id = config_id or self._current_provider_name
+        if not config_id:
             return ""
-        return self._valid_configs.get(self._current_provider_name, {}).get(
-            "provider_name", self._current_provider_name
-        )
+        return self._valid_configs.get(config_id, {}).get("provider_name", config_id)
 
-    def _ensure_thinking_fields(self, config: dict):
+    def _current_provider_def_name(self) -> str:
+        return self._provider_def_name()
+
+    def _ensure_thinking_fields(self, config: dict, model_name: str = "", config_id: str = ""):
         """以声明层 / 模型能力为准，确保思考字段与实际能力一致（effective 判定）。
 
         effective 规则（P1-9 批 b）：config["声明_支持思考"] 非空 → 以声明为准
         （不摘不补）；未声明 → 查 caps（带 provider 走分区精确查，防同名模型串味）。
         在 model_overrides 叠加后调用，防止旧覆盖数据回补思考字段。
         """
-        if not self._current_model_name:
+        model_name = model_name or self._current_model_name
+        if not model_name:
             return
         if config.get("声明_支持思考") not in (None, ""):
             return  # 声明优先：用户显式声明思考能力，caps 不得反向覆盖
         from app.core.modelmeta.model_capabilities import get_model_capabilities
 
-        caps = get_model_capabilities(self._current_model_name, self._current_provider_def_name())
+        caps = get_model_capabilities(model_name, self._provider_def_name(config_id))
         if not caps.get("supports_thinking", False):
             config.pop("思考模式", None)
             config.pop("思考等级", None)
             config.pop("思考预算", None)
+
+    def _resolve_model_config_for(self, config_id: str, model_name: str) -> Dict:
+        """按 (config_id, model_name) 解析模型配置（与窗口当前模型同合并链）。
+
+        合并顺序（低 → 高）：
+            1. _valid_configs (provider 实例 + 服务商默认)
+            2. apply_model_defaults (硬编码兜底 + 模型能力)
+            3. model_overrides[服务商||模型名] (用户调过的参数，最高)
+        """
+        selected_name = config_id if config_id else chat_fallback_candidate(self._valid_configs)
+        # 优先从 _valid_configs 获取（已合并默认配置）
+        if selected_name not in self._valid_configs:
+            return {}
+        config = self._valid_configs[selected_name].copy()
+        # 确保使用指定模型名称，而非全局配置中的模型名称（多窗口/多会话隔离）
+        if model_name:
+            config["模型名称"] = model_name
+        # 叠加模型默认值（硬编码兜底 + 模型能力，会覆盖 providers 插件的部分默认值）
+        # declared 提前传声明子集：overrides 在下方才 update（P1-9 批 b effective 时序）
+        config = apply_model_defaults(
+            config,
+            model_name,
+            declared=self._model_declared_capabilities(selected_name, model_name),
+            provider=self._provider_def_name(selected_name),
+        )
+        # 叠加用户按模型名覆盖的参数（最高优先级）
+        # key = "服务商名||模型名"，按服务商隔离同名模型
+        model_overrides = getattr(self.cfg, "llm_model_overrides", None)
+        if model_overrides and model_name:
+            override_data = model_overrides.value or {}
+            overrides = None
+            if selected_name:
+                pname = self._valid_configs.get(selected_name, {}).get("provider_name", selected_name)
+                overrides = override_data.get(f"{pname}||{model_name}")
+            # 向后兼容：旧格式（纯模型名）兜底
+            if overrides is None:
+                overrides = override_data.get(model_name, {})
+            if overrides:
+                config.update(overrides)
+        # 模型覆盖数据可能回补思考字段，以 models.dev 为准重新检查
+        self._ensure_thinking_fields(config, model_name, selected_name)
+        return config
 
     def _get_current_model_config(self):
         """获取当前选中的模型配置，实时从系统配置读取
 
         多窗口隔离：使用 _current_model_name 覆盖全局配置中的模型名称，
         确保每个窗口使用自己选中的模型，而非其他窗口最后选择的模型。
-
-        合并顺序（低 → 高）：
-            1. _valid_configs (provider 实例 + 服务商默认)
-            2. apply_model_defaults (硬编码兜底 + 模型能力)
-            3. model_overrides[当前模型名] (用户调过的参数，最高)
         """
-        selected_name = (
-            self._current_provider_name
-            if self._current_provider_name
-            else (chat_fallback_candidate(self._valid_configs))
-        )
+        return self._resolve_model_config_for(self._current_provider_name, self._current_model_name)
 
-        # 优先从 _valid_configs 获取（已合并默认配置）
-        if selected_name in self._valid_configs:
-            config = self._valid_configs[selected_name].copy()
-            # 确保使用当前窗口选中的模型名称，而非全局配置中的模型名称（多窗口隔离）
-            if self._current_model_name:
-                config["模型名称"] = self._current_model_name
-            # 叠加模型默认值（硬编码兜底 + 模型能力，会覆盖 providers 插件的部分默认值）
-            # declared 提前传声明子集：overrides 在下方才 update（P1-9 批 b effective 时序）
-            config = apply_model_defaults(
-                config,
-                self._current_model_name,
-                declared=self._current_model_declared_capabilities(),
-                provider=self._current_provider_def_name(),
-            )
-            # 叠加用户按模型名覆盖的参数（最高优先级）
-            # key = "服务商名||模型名"，按服务商隔离同名模型
-            model_overrides = getattr(self.cfg, "llm_model_overrides", None)
-            if model_overrides and self._current_model_name:
-                override_data = model_overrides.value or {}
-                overrides = None
-                if self._current_provider_name:
-                    pname = self._valid_configs.get(self._current_provider_name, {}).get(
-                        "provider_name", self._current_provider_name
-                    )
-                    overrides = override_data.get(f"{pname}||{self._current_model_name}")
-                # 向后兼容：旧格式（纯模型名）兜底
-                if overrides is None:
-                    overrides = override_data.get(self._current_model_name, {})
-                if overrides:
-                    config.update(overrides)
-            # 模型覆盖数据可能回补思考字段，以 models.dev 为准重新检查
-            self._ensure_thinking_fields(config)
-            return config
+    def _get_session_model_config(self, session_id: str = "") -> Dict:
+        """按会话解析模型配置：session.metadata["model"] 优先，缺失/失效回退窗口当前模型。
 
-        return {}
+        会话级 runner 引擎、发送/续发/错误上报都按会话取模型，切窗口模型不影响
+        其他会话已发起或待续发的请求。
+        """
+        sid = str(session_id or "")
+        session = None
+        if sid:
+            try:
+                session = self.backend._session_by_id(sid) if self.backend else None
+            except Exception:  # noqa: BLE001 - 查找失败按无会话处理
+                session = None
+            if session is None and self.session_manager is not None:
+                try:
+                    for s in self.session_manager.get_all_sessions():
+                        if str(getattr(s, "session_id", "") or "") == sid:
+                            session = s
+                            break
+                except Exception:  # noqa: BLE001
+                    session = None
+        if session is not None:
+            meta = getattr(session, "metadata", None)
+            m = meta.get("model") if isinstance(meta, dict) else None
+            if isinstance(m, dict):
+                config_id = str(m.get("config_id") or "")
+                model_name = str(m.get("model_name") or "")
+                if model_name:
+                    target = None
+                    if (
+                        config_id
+                        and config_id in self._valid_configs
+                        and self._model_belongs_to_provider(model_name, config_id)
+                    ):
+                        target = (config_id, model_name)
+                    else:
+                        target = self._resolve_history_model_target(
+                            model_name, str(m.get("provider_name") or ""), config_id
+                        )
+                    if target:
+                        cfg = self._resolve_model_config_for(*target)
+                        if cfg:
+                            return cfg
+        return self._get_current_model_config()
 
     def _model_overrides_for(self, provider_name: str, model_name: str) -> Dict:
         """按「provider_name||模型名」取 llm_model_overrides（兼容旧纯模型名 key）。"""
@@ -17350,6 +17400,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _apply_loaded_history(self, session_record: Dict, restored, prepared_history=None):
         """在主线程切换会话并恢复首屏。"""
         self._loading_session_id = ""
+        if self.backend:
+            restored = self.backend.resolve_session_for_runner(restored)
         session_id, title = restored.session_id, restored.name
         messages = restored.messages
 
@@ -20689,6 +20741,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
             restored = create_session_from_record(session_record, messages, title)
+            restored = self.backend.resolve_session_for_runner(restored)
+            session_id, title = restored.session_id, restored.name
+            messages = restored.messages
             init_after_loading_session(self, restored, session_id, title, self.backend)
             # 跟随该会话最后使用的模型（解析不到则不切，保持当前窗口选择）
             self._follow_session_model(messages)
@@ -20762,17 +20817,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 card = None
         self._current_assistant_card = card
         if card is not None:
+            # 先按当前轮完整内容重建卡片，再恢复流式态（重建路径会走
+            # finish_streaming(history=True) 收尾，必须在它之后重开流式动画）
+            self._hydrate_streaming_card_from_runner(runner, card)
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
-            self._hydrate_streaming_card_from_runner(runner, card)
         self._restore_pending_interaction_ui(session_id)
         return True
 
     def _hydrate_streaming_card_from_runner(self, runner, card) -> None:
-        """切回运行中会话：用会话引擎当前 worker 的响应块回填已生成正文。
+        """切回运行中会话：用 worker 当前轮的完整内容重建卡片。
 
-        后台（无头）流式期间 UI 回调不写卡片，切回时若不回填则只能从占位卡
-        接后续片段（前半段正文丢显示，直到下次 messages_updated 落盘）。
+        后台（无头）流式期间 worker 的 ``_response_content_blocks`` 只含当前
+        API 调用的正文与 tool_call_marker（不含 reasoning 与已完成的工具结果），
+        直接 set_content 覆盖会把历史渲染/保留卡片里的工具与思考完成框整段
+        抹掉。改为取当前轮的完整消息（已完成工具轮次 + 当前 API 调用的
+        partial），按历史渲染同一口径重建整张卡。
         """
         if card is None:
             return
@@ -20781,13 +20841,87 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         worker = get_worker() if callable(get_worker) else None
         if worker is None:
             return
-        blocks = getattr(worker, "_response_content_blocks", None)
-        if not blocks:
-            return
         try:
-            card.set_content(list(blocks))
+            round_messages = self._collect_worker_round_messages(worker)
+            if not round_messages:
+                return
+            has_rich = any(
+                isinstance(m, dict)
+                and (m.get("role") == "tool" or m.get("reasoning_content") or m.get("tool_calls"))
+                for m in round_messages
+            )
+            if has_rich:
+                # 完整重建：先清空旧内容（避免与历史渲染/保留卡内容重复），
+                # 再按历史渲染口径重放当前轮（含工具与思考完成框）。
+                card.set_content([])
+                from app.widgets.ui_helpers import render_batch_to_assistant_card
+
+                render_batch_to_assistant_card(card, round_messages, immediate_render=True)
+                return
+            text = "".join(
+                str(m.get("content") or "")
+                for m in round_messages
+                if isinstance(m, dict) and m.get("role") == "assistant"
+            )
+            if text:
+                card.set_content([{"type": "text", "text": text}])
         except Exception as exc:  # noqa: BLE001 - 回填失败不拦流式 UI 恢复
             logger.warning(f"[UnifiedSession] 回填流式正文失败: {exc}")
+
+    def _collect_worker_round_messages(self, worker) -> list:
+        """取 worker 当前轮的完整消息：已完成工具轮次 + 当前 API 调用的 partial。"""
+        from datetime import datetime
+
+        from app.core.conversation.message_content import _is_hook_injected_team_mail, _is_hook_message
+
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        base = list(getattr(session, "messages", None) or [])
+        # 当前 API 调用的最新内容（worker 线程状态）
+        blocks = getattr(worker, "_response_content_blocks", None)
+        text_parts = []
+        if isinstance(blocks, list):
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "text":
+                    t = str(b.get("text", "") or "")
+                    if t:
+                        text_parts.append(t)
+        text = "".join(text_parts)
+        reasoning = ""
+        get_rc = getattr(worker, "_get_reasoning_content", None)
+        if callable(get_rc):
+            try:
+                rc = get_rc()
+            except Exception:  # noqa: BLE001 - worker 状态读取失败按无 reasoning 处理
+                rc = ""
+            if isinstance(rc, str):
+                reasoning = rc
+        if reasoning or text:
+            # 去掉尾部 _partial：内容由 worker 当前 API 调用状态重建（更实时）
+            while base and isinstance(base[-1], dict) and base[-1].get("_partial"):
+                base.pop()
+        # 当前轮 = 最后一个可见 user 消息（或流式 TeamMail 边界）之后
+        start = 0
+        for i in range(len(base) - 1, -1, -1):
+            m = base[i]
+            if (
+                isinstance(m, dict)
+                and m.get("role") == "user"
+                and (not _is_hook_message(m) or _is_hook_injected_team_mail(m))
+            ):
+                start = i + 1
+                break
+        round_messages = [m for m in base[start:] if isinstance(m, dict)]
+        if reasoning or text:
+            partial = {
+                "role": "assistant",
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            if reasoning:
+                partial["reasoning_content"] = reasoning
+            if text:
+                partial["content"] = text
+            round_messages.append(partial)
+        return round_messages
 
     def _restore_pending_interaction_ui(self, session_id: str) -> None:
         """切回等待用户交互的会话：按统一服务快照重建审批/提问浮层。"""
@@ -21167,7 +21301,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 仅拦截"完全无模型配置"；有配置但无 API key 直接放行：
         # - 本地免认证端点（auth=none，如 Ollama）无需 key
         # - 云端端点无 key 时请求发出后服务端返回 401，走现有错误处理
-        llm_config = self._get_current_model_config()
+        llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or ""))
         if not llm_config:
             InfoBar.warning(
                 "请先选择模型",
@@ -21507,6 +21641,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             engine_kwargs["_input_attachments"] = list(input_attachments)
         if raw_input_text is not None:
             engine_kwargs["_raw_input_text"] = raw_input_text
+        # 模型配置按会话解析：切窗口模型不影响本会话已发起的请求
+        _session_sid = str(getattr(session, "session_id", "") or "")
+        _llm_config = self._get_session_model_config(_session_sid)
+        if _llm_config:
+            engine_kwargs["_llm_config"] = _llm_config
         # 系统驱动的 ephemeral 消息：不进排队、不渲染气泡、只进本轮请求
         if ephemeral:
             engine_kwargs["_ephemeral"] = True
@@ -21658,6 +21797,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 "text": user_text,
                 "image_paths": list(image_paths),
                 "hook_event": hook_event,
+                "model_config": copy.deepcopy(
+                    self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
+                ),
                 # [并发] 排队条目归属会话：切走/新建不丢，由该会话（含后台）流结束续发
                 "session_id": str(getattr(self, "_current_session_id", "") or ""),
             }
@@ -21703,7 +21845,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         user_text = str(entry.get("text", ""))
         image_paths = entry.get("image_paths") or []
-        llm_config = self._get_current_model_config() or {}
+        llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
         _user_content = None
         if image_paths:
             _user_content = self._encode_image_attachments_to_multimodal(
@@ -22017,13 +22159,47 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         entry = self._pending_message_queue.pop(idx)
         self._refresh_queue_card()
         text = str(entry.get("text") or "")
-        if not text.strip():
+        image_paths = list(entry.get("image_paths") or [])
+        input_meta = dict(entry.get("input_meta") or {})
+        if not text.strip() and not image_paths and not input_meta:
             return False
         try:
             sender = getattr(self.backend, "send_to_session", None)
             if not callable(sender):
                 raise RuntimeError("send_to_session 不可用")
-            sender(sid, text, ephemeral=False)
+            session = self.backend._session_by_id(sid)
+            # 按会话解析优先：排队期间切模型后，续发用会话当前模型；会话不在内存时用入队快照
+            if session is not None:
+                model_config = dict(self._get_session_model_config(sid) or entry.get("model_config") or {})
+            else:
+                model_config = dict(entry.get("model_config") or {})
+            user_content = None
+            if image_paths:
+                user_content = self._encode_image_attachments_to_multimodal(
+                    user_text=text,
+                    image_paths=image_paths,
+                    model_name=str(model_config.get("模型名称", "") or ""),
+                )
+            payload = dict(input_meta)
+            if user_content is not None:
+                payload["_user_content"] = user_content
+            if image_paths:
+                payload["_image_attachments"] = image_paths
+            if entry.get("hook_event"):
+                payload["_hook_event"] = entry["hook_event"]
+            payload["_turn_id"] = uuid.uuid4().hex
+            payload["_llm_config"] = model_config
+            payload["allow_blank"] = bool(user_content is not None or image_paths or input_meta)
+            request_id = sender(
+                sid,
+                text,
+                session=session,
+                title=str(getattr(session, "name", "") or ""),
+                project=str(getattr(session, "originating_project", "") or self._current_project or ""),
+                **payload,
+            )
+            if not request_id:
+                raise RuntimeError("后台排队消息未被会话服务接受")
             return True
         except Exception:  # noqa: BLE001 - 续发失败回插队列，等下次触发
             self._pending_message_queue.insert(idx, entry)
@@ -22044,7 +22220,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         user_text = str(entry.get("text", ""))
         image_paths = entry.get("image_paths") or []
         hook_event = entry.get("hook_event") or None
-        llm_config = self._get_current_model_config() or {}
+        _entry_sid = str(entry.get("session_id") or getattr(self, "_current_session_id", "") or "")
+        # 按会话解析优先：排队期间切模型后，续发用会话当前模型；会话不在内存时用入队快照
+        if _entry_sid and self.backend is not None and self.backend._session_by_id(_entry_sid) is not None:
+            llm_config = dict(self._get_session_model_config(_entry_sid) or entry.get("model_config") or {})
+        else:
+            llm_config = dict(entry.get("model_config") or self._get_session_model_config(_entry_sid) or {})
         _user_content = None
         if image_paths:
             _user_content = self._encode_image_attachments_to_multimodal(
@@ -22124,6 +22305,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 否则落库后被当成用户亲口说的话（用户气泡 + 进标题/历史指纹）
             if hook_event:
                 engine_kwargs["_hook_event"] = hook_event
+            if llm_config:
+                engine_kwargs["_llm_config"] = llm_config
             if is_delivery:
                 engine_kwargs["_delivery_id"] = entry["event_id"]
                 engine_kwargs["_hook_injected"] = True

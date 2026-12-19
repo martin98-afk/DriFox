@@ -209,12 +209,14 @@ html, body { overflow: hidden; }
     box-sizing: border-box;
     margin-right: -4px;
 }
+/* Servo 无合成器：无限 CSS 动画每帧重绘整个 WebView（linear 实测 ~65 次/秒，
+   连带 Qt 父链 Paint 风暴拖垮主线程）。改 steps 低频步进：8 步/1.6s = 5 次/秒。 */
 .tree-body .run-state.running {
     border: 2px solid var(--border);
     border-top-color: var(--accent);
-    animation: run-state-spin .9s linear infinite;
+    animation: run-state-spin 1.6s steps(8) infinite;
 }
-.tree-body .run-state.waiting { background: var(--warn); animation: run-state-pulse 1s ease-in-out infinite; }
+.tree-body .run-state.waiting { background: var(--warn); animation: run-state-pulse 1.6s steps(4) infinite; }
 .tree-body .run-state.error { background: var(--danger); }
 @keyframes run-state-spin { to { transform: rotate(360deg); } }
 @keyframes run-state-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .25; transform: scale(.78); } }

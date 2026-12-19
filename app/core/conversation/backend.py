@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import orjson as json
 from loguru import logger
-from PyQt5.QtCore import QObject, QThreadPool, pyqtSignal, QTimer
+from PyQt5.QtCore import QObject, QThreadPool, pyqtSignal, QTimer, Qt
 
 from app.core.conversation import events as ev
 
@@ -276,6 +276,7 @@ class ChatBackend(QObject):
     message_received = pyqtSignal(dict)  # 新消息
     # 内部信号：hook 回调添加消息后触发 UI 刷新（跨线程安全）
     _hook_messages_updated = pyqtSignal()
+    _deferred_runner_terminal = pyqtSignal(str, str, object, str)
     # ⚠️ 与引擎回调 ``messages_updated`` 同名：worker 的 ``finished_with_messages``
     # （工具迭代落盘 / 整轮结束）经 executor 回调链到达后转发到此信号。
     # 无此信号时，**落盘事件对插件不可见** —— 工具迭代写入 session.messages 后
@@ -336,6 +337,7 @@ class ChatBackend(QObject):
         # 统一会话服务（P2b）：绑定后的服务句柄 + 每会话 runner（session_id → SessionRunner）
         self._service = None
         self._session_runners: Dict[str, Any] = {}
+        self._runner_partial_persist_at: Dict[str, float] = {}
         # 每会话引擎工厂（测试注入；None 时走默认 UIEngine 工厂）
         self._session_engine_factory: Optional[Callable] = None
         # UI 会话绑定（P2b UI 接入）：当前绑定 UI 的会话 id（切走 = 无头继续流）
@@ -368,6 +370,8 @@ class ChatBackend(QObject):
 
         # 配置回调
         self._get_model_config: Optional[Callable] = None
+        # 按会话解析模型配置的回调（session_id → config）；未注入时回退窗口级
+        self._get_session_model_config: Optional[Callable] = None
 
         # 线程池
         self._thread_pool = QThreadPool()
@@ -628,6 +632,7 @@ class ChatBackend(QObject):
         self,
         get_model_config: Callable[[], Dict[str, Any]],
         workdir: str = None,
+        get_session_model_config: Optional[Callable[[str], Dict[str, Any]]] = None,
     ):
         """
         后端初始化 - 自己创建所有组件（不依赖 Qt）
@@ -651,6 +656,7 @@ class ChatBackend(QObject):
         logger.info("[ChatBackend] 初始化中...")
 
         self._get_model_config = get_model_config
+        self._get_session_model_config = get_session_model_config
         self._initial_workdir = workdir
 
         # 1. 创建 SessionManager（延迟导入，减少 import 级联）
@@ -887,6 +893,9 @@ class ChatBackend(QObject):
 
         # 连接 hook 消息更新信号 → UI 刷新（跨线程安全）
         self._hook_messages_updated.connect(self._on_hook_messages_changed)
+        self._deferred_runner_terminal.connect(
+            self._on_deferred_runner_terminal, Qt.QueuedConnection
+        )
 
         # 8. 非首帧必需组件：QTimer 错峰创建（Memory/ToolExecutor/Engine/SubAgent/MCP/git）
         # [PERF] 延迟段组件失败仅记日志，不阻塞 UI 主流程；发送消息路径通过
@@ -1020,7 +1029,7 @@ class ChatBackend(QObject):
                 "ui",
                 ChatEngine,
                 session_manager=self._session_manager,
-                get_model_config=self._get_model_config,
+                get_model_config=self._session_model_config_getter(self._ui_session_id or ""),
                 tool_executor=self._tool_executor,
                 agent_manager=self._agent_manager,
                 get_chat_cards=getattr(self, "_build_chat_cards_context", None),
@@ -1143,8 +1152,8 @@ class ChatBackend(QObject):
         with lock:
             runner = self._session_runners.get(sid)
             if runner is not None:
-                if session is not None:
-                    runner.session = session
+                if session is not None and runner.session is not session:
+                    self.resolve_session_for_runner(session)
                 return runner
             if session is None:
                 session = self._session_by_id(sid)
@@ -1164,6 +1173,30 @@ class ChatBackend(QObject):
                 svc.attach_runner(sid, runner)
             return runner
 
+    def resolve_session_for_runner(self, session):
+        """Resolve a history-loaded session to the object owned by its runner."""
+        if session is None:
+            return None
+        sid = str(getattr(session, "session_id", "") or "")
+        runner = self._session_runners.get(sid)
+        if runner is None:
+            return session
+        current = getattr(runner, "session", None)
+        if current is None or current is session:
+            return current or session
+        active = bool(getattr(runner, "busy", False))
+        if not active:
+            try:
+                active = bool(self._service_instance().snapshot(sid).get("running"))
+            except Exception:  # noqa: BLE001 - runner state remains the fallback
+                active = False
+        if active:
+            return current
+        replace = getattr(runner, "replace_session", None)
+        if callable(replace) and replace(session):
+            return session
+        return current
+
     def bind_ui_session(self, session_id: str, session=None, *, create: Optional[bool] = None):
         """把 UI 绑定切到 session_id：该会话 runner 引擎成为当前引擎并挂 UI 回调。
 
@@ -1176,10 +1209,10 @@ class ChatBackend(QObject):
             return None
         prev_sid = self._ui_session_id
         self._ui_session_id = sid
+        if session is not None:
+            session = self.resolve_session_for_runner(session)
         runner = self._session_runners.get(sid)
         if runner is not None and runner.engine is self._chat_engine and prev_sid == sid:
-            if session is not None:
-                runner.session = session
             return runner
         if runner is None:
             if create is None:
@@ -1189,8 +1222,8 @@ class ChatBackend(QObject):
             if runner is None:
                 self._chat_engine = None
                 return None
-        elif session is not None:
-            runner.session = session
+        elif session is not None and runner.session is not session:
+            session = self.resolve_session_for_runner(session)
         if self._ui_agent:
             set_agent = getattr(runner.engine, "set_current_agent", None)
             if callable(set_agent):
@@ -1306,6 +1339,14 @@ class ChatBackend(QObject):
             pass
         return None
 
+    def _session_model_config_getter(self, session_id: str) -> Callable[[], Dict[str, Any]]:
+        """按会话解析模型配置的 getter；未注入会话级回调或无 session_id 时回退窗口级。"""
+        sid = str(session_id or "")
+        getter = self._get_session_model_config
+        if callable(getter) and sid:
+            return lambda: getter(sid)
+        return self._get_model_config
+
     def _default_session_engine_factory(self, session):
         # 只补组件（memory/tool_executor），不得重入 ensure_deferred_components：
         # 后者会再调 bind_ui_session/建引擎，形成递归并多建一个孤儿引擎。
@@ -1320,11 +1361,12 @@ class ChatBackend(QObject):
         from app.core.engines.ui import ChatEngine
         from app.plugins.registries.engine_registry import create_engine_for_slot
 
+        sid = str(getattr(session, "session_id", "") or "")
         return create_engine_for_slot(
             "ui",
             ChatEngine,
             session_manager=BoundSessionManager(session),
-            get_model_config=self._get_model_config,
+            get_model_config=self._session_model_config_getter(sid),
             tool_executor=self._tool_executor,
             agent_manager=self._agent_manager,
             get_chat_cards=getattr(self, "_build_chat_cards_context", None),
@@ -1366,16 +1408,61 @@ class ChatBackend(QObject):
         """返回会话 runner 引擎的服务桥回调：先无头收尾，再发布到统一服务。"""
 
         def bridged(*args, **kwargs):
+            request_id = self._service_request_id(session_id) if name in ("stream_finished", "error") else ""
+            if name in ("stream_finished", "error"):
+                runner = self._session_runners.get(session_id)
+                if runner is not None and bool(getattr(runner, "busy", False)):
+                    try:
+                        self._handle_runner_event(session_id, name, args)
+                    except Exception as exc:  # noqa: BLE001 - final persistence is best effort
+                        logger.warning(f"[ChatBackend] 会话 runner 落盘失败 {name}: {exc}")
+                    if request_id:
+                        self._deferred_runner_terminal.emit(session_id, name, args, request_id)
+                    return
             try:
                 self._handle_runner_event(session_id, name, args)
             except Exception as exc:  # 无头收尾失败不得拦事件发布
                 logger.warning(f"[ChatBackend] 会话 runner 落盘失败 {name}: {exc}")
             try:
-                self._publish_service_event(name, args, session_id=session_id)
+                if name not in ("stream_finished", "error") or request_id:
+                    self._publish_service_event(
+                        name,
+                        args,
+                        session_id=session_id,
+                        request_id=request_id if name in ("stream_finished", "error") else None,
+                    )
             except Exception as exc:  # 统一服务异常绝不能影响主流程
                 logger.debug(f"[ChatBackend] 统一服务事件发布失败 {name}: {exc}")
 
         return bridged
+
+    def _on_deferred_runner_terminal(self, session_id: str, name: str, args, request_id: str) -> None:
+        """Publish terminal events after UIEngine has cleared the completed worker."""
+        runner = self._session_runners.get(str(session_id or ""))
+        if runner is not None and bool(getattr(runner, "busy", False)):
+            QTimer.singleShot(
+                10,
+                lambda sid=session_id, event_name=name, event_args=args: self._on_deferred_runner_terminal(
+                    sid, event_name, event_args, request_id
+                ),
+            )
+            return
+        try:
+            self._publish_service_event(
+                name,
+                tuple(args or ()),
+                session_id=session_id,
+                request_id=request_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - terminal publication must not escape Qt callback
+            logger.debug(f"[ChatBackend] 延迟发布终态失败 {str(session_id)[:8]}: {exc}")
+
+    def _service_request_id(self, session_id: str) -> str:
+        """Capture the active request identity before terminal delivery can be delayed."""
+        try:
+            return str((self._service_instance().snapshot(str(session_id or "")) or {}).get("request_id") or "")
+        except Exception:  # noqa: BLE001 - a missing id makes the terminal event unsafe to publish
+            return ""
 
     def _handle_runner_event(self, session_id: str, name: str, args: tuple) -> None:
         """会话 runner 引擎的无头收尾（后台会话不经过主窗口 UI 回调）。
@@ -1383,7 +1470,13 @@ class ChatBackend(QObject):
         - ``messages_updated``：worker 快照与当前 session.messages 合并后写回并持久化；
         - ``stream_finished`` / ``error``：持久化最终会话（后台回复不丢）。
         """
-        if name not in ("messages_updated", "stream_finished", "error"):
+        if name not in (
+            "content_received",
+            "reasoning_content_received",
+            "messages_updated",
+            "stream_finished",
+            "error",
+        ):
             return
         if self._ui_session_id == session_id and name in self._ui_callbacks_wrapped:
             # 当前绑定 UI 的会话：收尾落盘由 UI 回调接管（避免 merge 双写/插话重复）
@@ -1394,13 +1487,48 @@ class ChatBackend(QObject):
         session = getattr(runner, "session", None)
         if session is None:
             return
+        if name in ("content_received", "reasoning_content_received"):
+            piece = str(args[0] or "") if args else ""
+            if not piece:
+                return
+            messages = session.messages
+            partial = messages[-1] if messages and messages[-1].get("_partial") else None
+            if partial is None:
+                from datetime import datetime
+
+                partial = {
+                    "role": "assistant",
+                    "content": "",
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "ts_ms": int(time.time() * 1000),
+                    "_partial": True,
+                    "_partial_session_id": session_id,
+                }
+                messages.append(partial)
+            else:
+                partial["_partial_session_id"] = session_id
+            key = "reasoning_content" if name == "reasoning_content_received" else "content"
+            partial[key] = str(partial.get(key) or "") + piece
+            partial["ts_ms"] = int(time.time() * 1000)
+            session.bump_messages_version()
+            session._update_timestamp()
+            now = time.monotonic()
+            if now - self._runner_partial_persist_at.get(session_id, 0.0) >= 2.0:
+                self._runner_partial_persist_at[session_id] = now
+                self._persist_runner_session(session)
+            return
         if name == "messages_updated":
             messages = args[0] if args else None
             if not isinstance(messages, list) or not messages:
                 return
             from app.core.conversation.message_merge import merge_worker_messages
 
-            merged = merge_worker_messages(messages, list(getattr(session, "messages", None) or []))
+            current = list(getattr(session, "messages", None) or [])
+            if current and current[-1].get("_partial") and any(
+                m.get("role") == "assistant" for m in messages if isinstance(m, dict)
+            ):
+                current.pop()
+            merged = merge_worker_messages(messages, current)
             session.set_messages(merged, preserve_compaction=False)
         else:
             # [并发] stream_finished/error 可能先于最后一批 messages_updated 到达：
@@ -1414,10 +1542,17 @@ class ChatBackend(QObject):
                 ):
                     from app.core.conversation.message_merge import merge_worker_messages
 
-                    merged = merge_worker_messages(arg, list(getattr(session, "messages", None) or []))
+                    current = list(getattr(session, "messages", None) or [])
+                    if current and current[-1].get("_partial") and any(
+                        m.get("role") == "assistant" for m in arg if isinstance(m, dict)
+                    ):
+                        current.pop()
+                    merged = merge_worker_messages(arg, current)
                     session.set_messages(merged, preserve_compaction=False)
                     break
         self._persist_runner_session(session)
+        if name in ("stream_finished", "error"):
+            self._runner_partial_persist_at.pop(session_id, None)
 
     def _persist_runner_session(self, session) -> None:
         """后台会话落盘：与主窗口保存路径同源（HistoryManager.update/save）。"""
@@ -1481,7 +1616,20 @@ class ChatBackend(QObject):
         if runner is None:
             return None
         svc = self._service_instance()
-        return svc.send(sid, content, title=title, project=project, request_id=request_id, **extra)
+        allow_blank = bool(
+            extra.pop("allow_blank", False)
+            or extra.get("_user_content") is not None
+            or extra.get("_image_attachments")
+        )
+        return svc.send(
+            sid,
+            content,
+            title=title,
+            project=project,
+            request_id=request_id,
+            allow_blank=allow_blank,
+            **extra,
+        )
 
     # 引擎回调 → 本对象同名 Qt 信号的转发表：{回调名: 透传给信号的参数个数}
     #
@@ -1521,6 +1669,8 @@ class ChatBackend(QObject):
             "stream_started",
             "content_received",
             "reasoning_content_received",
+            "content_received",
+            "reasoning_content_received",
             "tool_call_started",
             "tool_result_received",
             "question_asked",
@@ -1555,7 +1705,13 @@ class ChatBackend(QObject):
                 session = None
         return str(getattr(session, "session_id", "") or "") if session is not None else ""
 
-    def _publish_service_event(self, name: str, args: tuple, session_id: Optional[str] = None) -> None:
+    def _publish_service_event(
+        self,
+        name: str,
+        args: tuple,
+        session_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> None:
         """把引擎回调事件投影到 ConversationService（活动表状态 + 会话订阅事件流）。
 
         ``session_id`` 非空时事件归属该会话（每会话 runner 引擎）；空时沿用窗口
@@ -1563,7 +1719,7 @@ class ChatBackend(QObject):
         """
         from app.core.conversation.service import ConversationService
 
-        svc = ConversationService.get_instance()
+        svc = self._service_instance()
         explicit_sid = str(session_id or "")
         if name == "stream_started":
             session = self._session_by_id(explicit_sid) if explicit_sid else self.get_current_session()
@@ -1646,13 +1802,21 @@ class ChatBackend(QObject):
         elif name == "stream_finished":
             if not explicit_sid:
                 self._service_session = None
-            svc.publish(sid, ev.RUN_FINISHED, {"ok": True})
+            rid = request_id
+            if rid is None:
+                rid = str((svc.snapshot(sid) or {}).get("request_id") or "")
+            svc.publish(sid, ev.RUN_FINISHED, {"ok": True, "request_id": rid})
         elif name == "error":
             message = str(args[0]) if args else ""
             if not explicit_sid:
                 self._service_session = None
-            svc.publish(sid, ev.ERROR, {"message": message})
-            svc.publish(sid, ev.RUN_FINISHED, {"ok": False, "error": message})
+            rid = request_id
+            if rid is None:
+                rid = str((svc.snapshot(sid) or {}).get("request_id") or "")
+            svc.publish(sid, ev.ERROR, {"message": message, "request_id": rid})
+            svc.publish(
+                sid, ev.RUN_FINISHED, {"ok": False, "error": message, "request_id": rid}
+            )
         elif name == "messages_updated":
             svc.publish(sid, ev.MESSAGES_UPDATED)
         elif name == "context_updated":
@@ -1799,7 +1963,7 @@ class ChatBackend(QObject):
         except Exception:
             pass
         try:
-            getter = self._get_model_config
+            getter = self._session_model_config_getter(payload.get("session_id", ""))
             cfg = getter() if callable(getter) else None
             if isinstance(cfg, dict):
                 payload["provider"] = str(cfg.get("display_name") or cfg.get("provider_name") or "")
@@ -2611,11 +2775,13 @@ class ChatBackend(QObject):
 
     def set_current_session(self, session: ChatSession):
         """设置当前会话"""
+        session = self.resolve_session_for_runner(session)
         self._session_manager.set_current_session(session)
         if session:
             self._track_ui_session(session)
             self.session_changed.emit(session.session_id)
             self._publish_session_activity("changed", session)
+        return session
 
     def _track_ui_session(self, session: ChatSession) -> None:
         """会话切换：UI 绑定跟随目标会话；不停止旧会话 run，也不在此建引擎。"""

@@ -321,7 +321,7 @@ class ConversationService:
         dispatches: list[tuple[str, PendingRequest]] = []
         with self._lock:
             is_dropped = bool(payload.get("dropped"))
-            if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED):
+            if event_type in (ev.ERROR, ev.RUN_FINISHED, ev.RUN_STOPPED):
                 # [并发] 带 request_id 的终态事件必须匹配当前 running 的 request_id：
                 # 迟到/串台事件直接丢弃（不入活动表、不投递、不清槽）；
                 # dropped=True 是排队请求收口事件（投递给订阅者，但不清 running 槽）；
@@ -517,8 +517,16 @@ class ConversationService:
                     logger.exception("[ConversationService] 会话 runner 启动 run 失败")
                     ok = False
                 if ok is False:
-                    self.publish(session_id, ev.ERROR, {"message": "派发失败"})
-                    self.publish(session_id, ev.RUN_FINISHED, {"ok": False, "error": "派发失败"})
+                    self.publish(
+                        session_id,
+                        ev.ERROR,
+                        {"message": "派发失败", "request_id": req.request_id},
+                    )
+                    self.publish(
+                        session_id,
+                        ev.RUN_FINISHED,
+                        {"ok": False, "error": "派发失败", "request_id": req.request_id},
+                    )
                 continue
             dispatcher = self.dispatcher
             if not callable(dispatcher):
@@ -527,8 +535,16 @@ class ConversationService:
                 dispatcher(session_id, req)
             except Exception:  # noqa: BLE001 - 派发失败要收口状态、释放并行槽
                 logger.exception("[ConversationService] 派发 run 失败")
-                self.publish(session_id, ev.ERROR, {"message": "派发失败"})
-                self.publish(session_id, ev.RUN_FINISHED, {"ok": False, "error": "派发失败"})
+                self.publish(
+                    session_id,
+                    ev.ERROR,
+                    {"message": "派发失败", "request_id": req.request_id},
+                )
+                self.publish(
+                    session_id,
+                    ev.RUN_FINISHED,
+                    {"ok": False, "error": "派发失败", "request_id": req.request_id},
+                )
 
     def _stop_run(self, session_id: str, request_id: str, runner: Any = None) -> None:
         """停止一个 run：优先会话 runner.stop，其次宿主 stopper 兼容回调。"""

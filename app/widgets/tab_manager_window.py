@@ -6961,29 +6961,48 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         视觉上整张欢迎卡片重刷一遍。工作树切换不在此短路（交
         WorktreeService.switch_to_worktree 自身的幂等实现）。
         """
-        if not hasattr(view, "session_manager"):
-            return False
-        if (worktree_path or "").strip():
-            return False
-        if project:
-            cur_project = getattr(view, "_current_project", "") or ""
-            if project != cur_project:
-                return False
-        if bool(temp_scope) != bool(getattr(view, "_is_temp_scope", False)):
-            return False
-        if getattr(view, "_is_streaming", False):
-            return False
-        if getattr(view, "_deferred_send_pending", 0) > 0:
-            return False
-        try:
-            session = view.session_manager.get_current_session()
-        except Exception:
-            return False
-        if session is None:
-            return False
-        from app.widgets.ui_helpers import is_session_empty
+        from loguru import logger
 
-        return is_session_empty(session)
+        ok = True
+        reason = "blank_new_page"
+        try:
+            if not hasattr(view, "session_manager"):
+                ok, reason = False, "no_session_manager"
+            elif (worktree_path or "").strip():
+                ok, reason = False, "worktree_path"
+            elif project and project != (getattr(view, "_current_project", "") or ""):
+                ok, reason = False, "project_changed"
+            elif bool(temp_scope) != bool(getattr(view, "_is_temp_scope", False)):
+                ok, reason = False, "temp_scope_changed"
+            elif getattr(view, "_is_streaming", False):
+                ok, reason = False, "streaming"
+            elif getattr(view, "_deferred_send_pending", 0) > 0:
+                ok, reason = False, "deferred_send_pending"
+            else:
+                session = view.session_manager.get_current_session()
+                if session is None:
+                    ok, reason = False, "no_current_session"
+                else:
+                    from app.widgets.ui_helpers import is_session_empty
+
+                    if not is_session_empty(session):
+                        ok, reason = False, "session_not_empty"
+        except Exception as exc:  # noqa: BLE001 - 诊断兜底
+            ok, reason = False, f"error:{exc!r}"
+        try:
+            session = view.session_manager.get_current_session() if hasattr(view, "session_manager") else None
+            msg_count = len(getattr(session, "messages", None) or [])
+        except Exception:
+            msg_count = -1
+        logger.debug(
+            f"[TabManagerWindow] _new_chat_is_noop={ok} reason={reason} "
+            f"project={project!r} worktree={worktree_path!r} temp={temp_scope} "
+            f"view_project={getattr(view, '_current_project', '')!r} "
+            f"view_temp={getattr(view, '_is_temp_scope', False)} "
+            f"streaming={getattr(view, '_is_streaming', False)} "
+            f"deferred={getattr(view, '_deferred_send_pending', 0)} msg_count={msg_count}"
+        )
+        return ok
 
     def enter_new_chat(
         self,

@@ -166,3 +166,36 @@ def test_resume_stream_without_worker_blocks_keeps_placeholder_clean():
     assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-6") is True
     placeholder.set_content.assert_not_called()
     placeholder.start_streaming_anim.assert_called_once()
+
+
+def test_resume_stream_rebuilds_tool_and_thinking_blocks_without_overwrite():
+    """切回后台流式会话：历史/保留卡里的工具与思考完成框不得被正文回填覆盖。"""
+    inst, runner = _make_stub(
+        [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "思考",
+                "tool_calls": [{"id": "t1", "function": {"name": "bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "t1", "name": "bash", "content": "done", "arguments": {}},
+            {"role": "assistant", "content": "前半段", "_partial": True},
+        ]
+    )
+    worker = MagicMock()
+    worker._response_content_blocks = [{"type": "text", "text": "前半段更全"}]
+    runner.engine.get_current_worker.return_value = worker
+    card = MagicMock()
+    inst._find_latest_assistant_card.return_value = card
+
+    ok = OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-7")
+
+    assert ok is True
+    # 先清空再按当前轮完整消息重建（含工具与思考完成框）
+    assert card.set_content.call_args_list[0].args == ([],)
+    card.append_reasoning.assert_called()
+    card.append_tool_result.assert_called_once()
+    assert card.append_tool_result.call_args.kwargs.get("tool_call_id") == "t1"
+    card.start_streaming_anim.assert_called_once()
+    assert inst._current_assistant_card is card

@@ -1078,6 +1078,7 @@ def create_session_from_record(session_record: dict, messages: list, title: str 
     # 恒为 0，圆环/卡片只能退回本地重新估算，与 API 真实值差出几倍）。
     return ChatSession.from_dict(
         {
+            **session_record,
             "session_id": session_id,
             "name": title,
             "messages": messages,
@@ -1092,6 +1093,10 @@ def create_session_from_record(session_record: dict, messages: list, title: str 
             "last_api_prompt_from_usage": session_record.get("last_api_prompt_from_usage", None),
             "token_calibration": session_record.get("token_calibration", 0),
             "token_calibration_model": session_record.get("token_calibration_model", "") or "",
+            "metadata": session_record.get("metadata", {}) or {},
+            "originating_project": (
+                session_record.get("originating_project") or session_record.get("project") or ""
+            ),
         }
     )
 

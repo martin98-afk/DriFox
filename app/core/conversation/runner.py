@@ -39,6 +39,32 @@ class SessionRunner:
         except Exception:  # noqa: BLE001 - 状态读取失败按空闲处理
             return False
 
+    def replace_session(self, session: Any) -> bool:
+        """Rebind an idle engine to a newly loaded session object.
+
+        A running worker owns its original session snapshot, so callers must
+        resolve to ``runner.session`` while the runner is busy.
+        """
+        if session is None or self.busy:
+            return False
+        self.session = session
+        engine = self._engine
+        manager = getattr(engine, "_session_manager", None)
+        bind = getattr(manager, "bind", None)
+        if callable(bind):
+            bind(session)
+        else:
+            set_manager = getattr(engine, "set_session_manager", None)
+            if callable(set_manager):
+                from app.core.conversation.chat_session import BoundSessionManager
+
+                set_manager(BoundSessionManager(session))
+                manager = getattr(engine, "_session_manager", None)
+        core = getattr(engine, "_conversation_core", None)
+        if core is not None and manager is not None:
+            core.session_manager = manager
+        return True
+
     def start(self, req: Any) -> bool:
         """把一条 PendingRequest 送进本会话引擎；引擎忙或失败返回 False。"""
         if self.busy:

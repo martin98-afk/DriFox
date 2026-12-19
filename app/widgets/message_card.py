@@ -4728,6 +4728,7 @@ class MessageCard(SimpleCardWidget):
                 # 🐛 流式态同步必须覆盖「已结束的本轮对话」：_is_history=False 只代表
                 # 保持展开，不代表还在流式。Qt 渲染器同规则保持一致。
                 if self._streaming:
+                    self.viewer._streaming = True
                     self.viewer._sync_streaming_dock(True)
                 else:
                     self.viewer._streaming = False
@@ -4829,8 +4830,11 @@ class MessageCard(SimpleCardWidget):
                 # 渲染走流式分支（流式形态/字数统计），叠加 _on_js_ready 坞态兑底
                 # 误开 → 卡片重现流式结构（多 tab 并行时配额收缩+池被争抢，回退
                 # 新建概率大增，后台标签页切回即触发）。
-                if not self._streaming:
-                    self.viewer._streaming = False
+                # 反向同样必须同步：切回后台运行中会话时卡片 _streaming=True 且
+                # viewer 来自池复用（reset_for_reuse 已置 False），只处理 False 分支
+                # 会让 viewer 保持 False → 渲染走非流式完成态（简洁模式工具/思考区
+                # 折叠），流式消息切回即被折叠。
+                self.viewer._streaming = bool(self._streaming)
                 # 让 viewer 的 restore 逻辑知道哪些工具结果已到达，
                 # 避免全量重渲染时把已完成的运行框以“运行中”状态复活。
                 self.viewer._restore_finished_ids = self._finished_streaming_ids

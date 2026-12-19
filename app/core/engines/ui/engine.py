@@ -518,7 +518,7 @@ class UIEngine(BaseEngine):
 
         # 上一轮的排队信号在本轮预处理的嵌套事件循环中也可能送达。
         self._callback_token = None
-        llm_config = self._get_model_config()
+        llm_config = kwargs.pop("_llm_config", None) or self._get_model_config()
         if not llm_config:
             logger.error("[ChatEngine] No LLM config available")
             self._emit("error", "配置无效，请检查模型设置")

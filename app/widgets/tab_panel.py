@@ -5265,7 +5265,9 @@ class TabPanel(QWidget):
             parts.append(preview)
         if wt:
             parts.append(os.path.basename(wt.rstrip("/\\")) or wt)
-        when = format_relative_time(str((rec or {}).get("last_time") or ""))
+        _rec = rec or {}
+        # 右侧时间取最后一条真实用户消息时间（与列表排序键一致），存量缺失回退 last_time
+        when = format_relative_time(str(_rec.get("last_user_ts") or _rec.get("last_time") or ""))
         return " · ".join(parts), when
 
     @staticmethod
