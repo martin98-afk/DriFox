@@ -1,10 +1,8 @@
 """工作台浏览器的起始页、链接菜单和地址显示。"""
 
-import re
-import sys
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import Qt, QUrl, pyqtSignal
 
 from app.plugins.sdk import WebView
 
@@ -12,8 +10,6 @@ from .paths import profile_dir
 
 
 _PAGE_COMPAT_SCRIPT = Path(__file__).with_name("page_compat.js").read_text(encoding="utf-8")
-_PLAYER = {"win32": "webview2", "linux": "webkitgtk", "darwin": "wkwebview"}.get(sys.platform, "system-video")
-_VIDEO_PATH = re.compile(r"^/(?:[a-z]{2}(?:-[A-Za-z]+)?/)?(?:video/|bangumi/play/)")
 
 def _browser_owner(remote):
     """远程页挂系统浏览器专用持久宿主（登录态跨会话保留），本地页沿用插件宿主。"""
@@ -22,15 +18,6 @@ def _browser_owner(remote):
     if not remote:
         return plugin_servo_owner(remote=False)
     return browser_servo_owner(profile_dir())
-
-
-def is_video_page(url):
-    return (
-        sys.platform in {"win32", "linux", "darwin"}
-        and url.scheme() in ("http", "https")
-        and url.host().lower() in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}
-        and bool(_VIDEO_PATH.match(url.path()))
-    )
 
 
 class BrowserView(WebView):
@@ -43,7 +30,6 @@ class BrowserView(WebView):
         self._start_url = QUrl()
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._link_menu)
-        self.urlChanged.connect(self._route_navigation)
         self.loadFinished.connect(self._explain_connection_error)
         self.controlWheel.connect(self._zoom_by_wheel)
         self.popupRequested.connect(self.openLinkRequested)
@@ -95,33 +81,6 @@ class BrowserView(WebView):
             })()
         """)
 
-    def _route_navigation(self, url):
-        if is_video_page(url) and self._remote != _PLAYER:
-            QTimer.singleShot(0, lambda: self.setUrl(url) if self.url() == url and self._remote != _PLAYER else None)
-
-    def _create_view(self, remote):
-        if remote != _PLAYER:
-            return super()._create_view(remote)
-        if sys.platform == "linux":
-            from .linux_player import LinuxPlayerView
-
-            view = LinuxPlayerView(self)
-        else:
-            from .native_player import NativePlayerView
-
-            view = NativePlayerView(self)
-        view.navigateRequested.connect(self.setUrl)
-        view.openLinkRequested.connect(self.openLinkRequested)
-        view.setPageZoom(self._zoom)
-        view.loadStarted.connect(self.loadStarted)
-        view.loadFinished.connect(self.loadFinished)
-        view.urlChanged.connect(self.urlChanged)
-        view.titleChanged.connect(self.titleChanged)
-        view.renderProcessTerminated.connect(self.renderProcessTerminated)
-        self._layout.addWidget(view)
-        self.setFocusProxy(view)
-        return view
-
     def show_start_page(self):
         # 起始页由外层 Web 文档绘制。标签仅持有空文档，永远不绑定控制通道。
         self.setHtml("<!doctype html><title>新标签页</title>")
@@ -134,9 +93,7 @@ class BrowserView(WebView):
         return self.display_url(super().url())
 
     def setUrl(self, url):
-        if is_video_page(url):
-            self._select_view(_PLAYER).setUrl(url)
-        elif url.scheme().lower() in {"http", "https", "file"} or url.toString() == "about:blank":
+        if url.scheme().lower() in {"http", "https", "file"} or url.toString() == "about:blank":
             super().setUrl(url)
         else:
             self.loadFinished.emit(False)
