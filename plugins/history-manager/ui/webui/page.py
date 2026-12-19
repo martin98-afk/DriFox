@@ -74,6 +74,7 @@ class WebUIPage(QWidget):
         self._ready = False
         self._loading = False
         self._pending_load = False
+        self._pending_theme_refresh = False
         self._suspended = False
         self._script_cache: str | None = None
         self._style_cache: str | None = None
@@ -164,6 +165,9 @@ class WebUIPage(QWidget):
         if self._suspended or self._view is None:
             return
         self._suspend_timer.stop()
+        if self._window_minimized():
+            # 窗口最小化期间不销毁：恢复显示时直接复用最后一帧
+            return
         self._suspended = True
         self._ready = False
         self._loading = False
@@ -199,6 +203,8 @@ class WebUIPage(QWidget):
             return
         self._loading = True
         self._ready = False
+        # 文档用当前 tokens 重新生成，无需再补刷
+        self._pending_theme_refresh = False
         if self._bridge is not None:
             self._bridge.reset()
         self._view.setHtml(self.document())
@@ -213,8 +219,20 @@ class WebUIPage(QWidget):
         super().showEvent(event)
         self._resume_view()
 
+    def _window_minimized(self) -> bool:
+        try:
+            win = self.window()
+            return bool(win is not None and win.isMinimized())
+        except RuntimeError:
+            return False
+
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
         super().hideEvent(event)
+        # 窗口最小化不是切页：保留 view，恢复时直接显示最后一帧，
+        # 不走挂起销毁 → 重建 load 的白屏重载
+        if self._window_minimized():
+            self._suspend_timer.stop()
+            return
         if not self._suspended:
             self._suspend_timer.start()
 
@@ -236,7 +254,17 @@ class WebUIPage(QWidget):
             self._bridge.emit(event, payload)
 
     def refresh_style(self) -> None:
-        """主题/字号变更：只改写 CSS 变量，不重建文档（不闪、不重启管道）"""
+        """主题/字号变更：只改写 CSS 变量，不重建文档（不闪、不重启管道）
+
+        页面尚未握手（加载中 / view 挂起）时置脏，等 on_ready 补刷；
+        挂起期 view 重建走 load() 会用最新 tokens 重新生成文档。
+        """
+        if not self._ready:
+            self._pending_theme_refresh = True
+            return
+        self._apply_theme_js()
+
+    def _apply_theme_js(self) -> None:
         self.run_js(f"window.__applyTheme && window.__applyTheme({json.dumps(tokens.theme_block())})")
 
     # ── JS → Python ───────────────────────────────────────
@@ -255,6 +283,9 @@ class WebUIPage(QWidget):
         if self._ready:
             return
         self._ready = True
+        if self._pending_theme_refresh:
+            self._pending_theme_refresh = False
+            self._apply_theme_js()
         self.build()
 
     def build(self) -> None:

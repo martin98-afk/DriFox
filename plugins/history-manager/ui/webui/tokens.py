@@ -105,6 +105,29 @@ def _surface() -> str:
     except Exception:  # noqa: BLE001
         return "#212126"
 
+def _panel_solid() -> str:
+    """侧栏面板视觉底色（不透明合成）：吸顶行用它遮住滚动内容。
+
+    宿主侧栏 = sidebar 背景色（若启用）叠窗口底，否则 CARD_BG alpha=150 叠
+    窗口底。用 --panel（card_bg_solid）会与面板底色差一档，形成浅色块。
+    """
+    try:
+        from app.utils.design_tokens import _rgba_to_qcolor
+
+        bgs = theme_manager.get_theme_backgrounds(theme_manager.get_current_theme_id()) or {}
+        sb = bgs.get("sidebar") or {}
+        if sb.get("enabled", True) and sb.get("color"):
+            c = _rgba_to_qcolor(str(sb["color"]))
+            if c.isValid():
+                return opaque_surface_color(
+                    str(sb["color"]), c.alpha(), Colors.CONTENT_BG
+                ).name()
+        return opaque_surface_color(
+            Colors.CARD_BG.format(alpha=255), 150, Colors.CONTENT_BG
+        ).name()
+    except Exception:  # noqa: BLE001
+        return "#212126"
+
 def _motion() -> dict[str, str]:
     """时长阶梯（ms）：关闭动效时全部归零，组件过渡自动失效"""
     durations = {
@@ -123,6 +146,7 @@ def theme_css() -> str:
     theme = _theme()
     pairs: list[tuple[str, str]] = [
         ("--surface", _surface()),
+        ("--panel-solid", _panel_solid()),
         ("--switch-knob", _knob_color()),
     ]
     pairs += [(name, str(theme.get(key, fallback))) for name, key, fallback in _SEMANTIC]

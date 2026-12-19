@@ -432,6 +432,7 @@ class SessionStore:
                         {"name": "team_members", "type": "TEXT", "default": ""},
                         {"name": "first_user_msg", "type": "TEXT", "default": ""},
                         {"name": "first_user_ts", "type": "TEXT", "default": ""},
+                        {"name": "last_user_ts", "type": "TEXT", "default": ""},
                     ],
                 )
 
@@ -535,8 +536,8 @@ class SessionStore:
                 self._migrate_add_team_columns()
                 self._migrate_add_team_members_column()
                 self._migrate_add_first_user_columns()
+                self._migrate_add_last_user_ts_column()
                 self._migrate_add_pinned_column()
-
                 # 初始化子模块
                 self._session_repo = SessionRepository(self._db)
                 self._file_op_repo = FileOperationRepository(self._db)
@@ -747,6 +748,84 @@ class SessionStore:
             self._backfill_first_user_columns()
         except Exception as e:
             logger.warning(f"[SessionStore] first_user_* 列迁移失败: {e}")
+
+    def _migrate_add_last_user_ts_column(self):
+        """迁移：添加 last_user_ts 列（最后真实用户消息时间，历史列表排序键）
+
+        老库 ALTER ADD COLUMN 非破坏性；新增后一次性回填存量会话，使历史
+        列表排序从「最近更新」切到「最后用户触发对话时间」，流式/工具更新
+        不再让列表顺序抖动。
+        """
+        if not self._db or not self._db.is_connected:
+            return
+        try:
+            columns = self._db.get_table_info(self.TABLE_NAME)
+            col_names = [c.get("name", "") for c in columns]
+            if "last_user_ts" not in col_names:
+                logger.info("[SessionStore] 迁移：添加 last_user_ts 列")
+                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN last_user_ts TEXT DEFAULT ''")
+                logger.info("[SessionStore] last_user_ts 列迁移完成，开始回填")
+                self._backfill_last_user_ts()
+        except Exception as e:
+            logger.warning(f"[SessionStore] last_user_ts 列迁移失败(可能已存在): {e}")
+
+    def _backfill_last_user_ts(self):
+        """一次性回填 last_user_ts（逐条读写，内存友好）
+
+        消息日志格式只从尾部逐条回读对象正文，旧 BLOB 格式反序列化后反向
+        查找；失败仅跳过单条，不阻塞启动。
+        """
+        from app.core.store import message_log
+        from app.core.store.serde import deserialize
+        from app.core.store.session_repository import extract_last_user_ts, extract_last_user_ts_from_log
+
+        try:
+            ok, rows = self._db.execute_sql(
+                f"SELECT session_id FROM {self.TABLE_NAME} "
+                f"WHERE last_user_ts IS NULL OR last_user_ts = ''"
+            )
+            if not ok or not rows:
+                return
+            ids = []
+            for r in rows:
+                try:
+                    sid = r["session_id"] if hasattr(r, "keys") else r[0]
+                except Exception:
+                    continue
+                if sid:
+                    ids.append(sid)
+            if not ids:
+                return
+            done = 0
+            with self._db.atomic_write() as conn:
+                for sid in ids:
+                    try:
+                        row = conn.execute(
+                            f"SELECT messages FROM {self.TABLE_NAME} WHERE session_id = ?", (sid,)
+                        ).fetchone()
+                        if not row:
+                            continue
+                        raw = row[0]
+                        head = message_log.revision(raw)
+                        if head:
+                            ts = extract_last_user_ts_from_log(conn, sid, head)
+                        elif isinstance(raw, (str, bytes)):
+                            ts = extract_last_user_ts(deserialize(raw) or [])
+                        elif isinstance(raw, list):
+                            ts = extract_last_user_ts(raw)
+                        else:
+                            ts = ""
+                        if ts:
+                            conn.execute(
+                                f"UPDATE {self.TABLE_NAME} SET last_user_ts = ? WHERE session_id = ?",
+                                (ts, sid),
+                            )
+                            done += 1
+                    except Exception as e:
+                        logger.debug(f"[SessionStore] 回填 last_user_ts 失败 {str(sid)[:8]}: {e}")
+            logger.info(f"[SessionStore] last_user_ts 回填完成: {done}/{len(ids)}")
+        except Exception as e:
+            logger.warning(f"[SessionStore] last_user_ts 回填失败: {e}")
 
     def _migrate_add_pinned_column(self):
         """迁移：添加 pinned 列（INTEGER DEFAULT 0，会话置顶标记）

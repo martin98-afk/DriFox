@@ -32,6 +32,7 @@ from app.core.conversation.message_content import (
     normalize_message,
 )
 from app.core.infra.token_estimator import count_messages_tokens
+from app.core.store.session_repository import extract_last_user_ts
 from app.plugins.contracts.storage import SessionBulkGetCapability, SessionStreamCapability
 from app.utils.utils import deserialize_from_json, get_app_data_dir, serialize_for_json
 
@@ -859,6 +860,7 @@ class HistoryManager:
             "title": title,
             "project": project or "默认项目",
             "last_time": last_msg_time,
+            "last_user_ts": extract_last_user_ts(merged_messages),
             "messages": merged_messages,
             "message_count": _pair_count,
             "preview": _preview,
@@ -1173,8 +1175,9 @@ class HistoryManager:
         sessions = self._history_sessions
         if project:
             sessions = [s for s in sessions if s.get("project", "默认项目") == project]
-        # 按最后对话时间 last_time 降序排序
-        sessions = sorted(sessions, key=lambda x: x.get("last_time", ""), reverse=True)
+        # 按最后用户触发对话时间排序（last_user_ts；存量缺列回退 last_time），
+        # 流式回复/工具调用只更新 last_time，不再让列表顺序抖动
+        sessions = sorted(sessions, key=lambda x: x.get("last_user_ts") or x.get("last_time") or "", reverse=True)
 
         if not with_messages:
             # 轻量模式：仅保留列表展示所需字段，剔除重量级字段
@@ -1207,6 +1210,7 @@ class HistoryManager:
             "saved_at": s.get("saved_at", ""),
             "title": s.get("title", ""),
             "project": s.get("project", "默认项目"),
+            "last_user_ts": s.get("last_user_ts", "") or "",
             "last_time": s.get("last_time", ""),
             "message_count": s.get("message_count", 0),
             "preview": preview,
@@ -1259,6 +1263,7 @@ class HistoryManager:
                     "saved_at": s.get("saved_at", ""),
                     "title": (s.get("team_name") or "").strip() or s.get("title", ""),
                     "project": s.get("project", "默认项目"),
+                    "last_user_ts": s.get("last_user_ts", "") or "",
                     "last_time": s.get("last_time", ""),
                     "message_count": 0,
                     "preview": "",
@@ -1296,6 +1301,8 @@ class HistoryManager:
                 group["last_time"] = s.get("last_time", "")
                 group["saved_at"] = s.get("saved_at", "")
                 group["worktree_path"] = s.get("worktree_path", "") or ""
+            if (s.get("last_user_ts") or "") > (group.get("last_user_ts") or ""):
+                group["last_user_ts"] = s.get("last_user_ts", "")
             group["message_count"] += s.get("message_count", 0) or 0
             # 🛡️ F3（T2-P3 第 1/2 层）：合并条目收集成员会话的 team_members 快照
             # （JSON 字符串：手动加入但无会话记录的成员），最后并入成员列表——
@@ -1362,8 +1369,8 @@ class HistoryManager:
             group["member_count"] = len(group["members"])
             result.append(group)
 
-        # 整体按 last_time 降序（合并条目参与排序）
-        result.sort(key=lambda x: x.get("last_time", ""), reverse=True)
+        # 整体按最后用户触发对话时间降序（合并条目参与排序）
+        result.sort(key=lambda x: x.get("last_user_ts") or x.get("last_time") or "", reverse=True)
         return result
 
     def get_projects(self) -> List[str]:

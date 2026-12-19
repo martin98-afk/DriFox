@@ -5787,6 +5787,23 @@ class TabPanel(QWidget):
         if getattr(self, "_update_ready_row", None) is not None:
             self._update_ready_row.refresh_style()
         _TRC.timer_end("tab_plugin")
+        # 历史会话 Web 页（侧栏嵌入）：改写页面 CSS 变量，字号/颜色随主题刷新
+        _TRC.timer_start("tab_history")
+        page = getattr(self, "_history_page", None)
+        if page is not None:
+            try:
+                from PyQt5 import sip
+
+                alive = not sip.isdeleted(page)
+            except Exception:
+                alive = True
+            refresh = getattr(page, "refresh_style", None) if alive else None
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:
+                    logger.exception("[TabPanel] 历史会话页刷新主题失败")
+        _TRC.timer_end("tab_history")
 
     def _apply_custom_card_style(self, compact: bool = False):
         """插件扩展单行样式（与系统插件行同构，容器不画底）。

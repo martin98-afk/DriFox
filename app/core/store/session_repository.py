@@ -628,6 +628,60 @@ def extract_first_user_question(messages: Optional[List]) -> Tuple[str, str]:
     return "", ""
 
 
+def _is_user_trigger_message(msg) -> bool:
+    """是否「真实用户触发对话」的消息（与首问提取同口径）。
+
+    跳过带 _hook_event 的系统消息、非 user 消息、空 content 与
+    "📨 **来自" 开头的任务邮件注入（兼容无 _hook_event 标记的旧数据）。
+    """
+    if not isinstance(msg, dict) or msg.get("_hook_event"):
+        return False
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content", "")
+    if isinstance(content, list):
+        from app.core.conversation.message_content import content_to_text
+
+        content = content_to_text(content)
+    if not content:
+        return False
+    return not str(content).startswith("📨 **来自")
+
+
+def extract_last_user_ts(messages: Optional[List]) -> str:
+    """最后一条真实用户消息的时间戳（历史列表排序键）。
+
+    无有效用户消息时返回空串（调用方回退 last_time）。
+    """
+    for msg in reversed(messages or []):
+        if _is_user_trigger_message(msg):
+            return str(msg.get("timestamp") or "")
+    return ""
+
+
+def extract_last_user_ts_from_log(conn, session_id: str, head: int) -> str:
+    """从消息日志（session_message_objects/events）提取最后真实用户消息时间。
+
+    只从尾部逐条回读对象正文，不反序列化整条会话的 messages。
+    """
+    from app.core.store import message_log
+
+    for digest in reversed(message_log.replay(conn, session_id, head)):
+        row = conn.execute(
+            "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?",
+            (session_id, digest),
+        ).fetchone()
+        if not row:
+            continue
+        try:
+            msg = deserialize(row[0])
+        except Exception:
+            continue
+        if _is_user_trigger_message(msg):
+            return str(msg.get("timestamp") or "")
+    return ""
+
+
 class SessionRepository:
     """会话数据仓储，处理会话的 CRUD 操作"""
 
@@ -748,6 +802,8 @@ class SessionRepository:
             "team_members": d.get("team_members", "") or "",
             # 会话置顶标记（历史面板置顶分组；默认 False）
             "pinned": bool(d.get("pinned", 0)),
+            # 最后真实用户消息时间（历史列表排序键；缺列的老库回退空串）
+            "last_user_ts": d.get("last_user_ts", "") or "",
             # 添加兼容字段（HistoryManager 期望这些字段）
             # 优先使用消息列表中最后一条消息的时间
             "last_time": d.get("last_time")
@@ -899,6 +955,8 @@ class SessionRepository:
             # 首问落库（T4 内存治理）：随保存增量写入，使团队合并条目的预览
             # 查询无需反序列化完整 messages（旧路径 246 条约 285MB 常驻）。
             session_data["first_user_ts"], session_data["first_user_msg"] = extract_first_user_question(messages)
+            # 最后真实用户消息时间：历史列表排序键（流式/工具更新不改变排序位置）
+            session_data["last_user_ts"] = extract_last_user_ts(messages)
 
             session_data["messages"] = f"{message_log.PREFIX}{head}".encode("ascii")
             # 列名均由上面的固定字段表生成。原行原地更新，保留 created_at 和日志。
@@ -1424,7 +1482,7 @@ class SessionRepository:
                 f"last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
                 f"token_calibration, token_calibration_model, "
                 f"team_run_id, team_name, agent_name, team_members, "
-                f"pinned "
+                f"pinned, last_user_ts "
                 f"FROM {self.TABLE_NAME} {where_sql}ORDER BY updated_at DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )
@@ -1504,6 +1562,7 @@ class SessionRepository:
             "agent_name": d.get("agent_name", "") or "",
             # 团队成员快照（F3：JSON 字符串，恢复时找回无会话记录的手动成员）
             "team_members": d.get("team_members", "") or "",
+            "last_user_ts": d.get("last_user_ts", "") or "",
             "last_time": d.get("updated_at", ""),
             "saved_at": d.get("created_at", ""),
             "user_edited_title": d.get("user_edited_title", False),
@@ -1550,7 +1609,7 @@ class SessionRepository:
                 f"last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
                 f"token_calibration, token_calibration_model, "
                 f"team_run_id, team_name, agent_name, team_members, "
-                f"pinned "
+                f"pinned, last_user_ts "
                 f"FROM {self.TABLE_NAME} WHERE team_run_id = ? "
                 f"ORDER BY updated_at DESC",
                 (run_id,),

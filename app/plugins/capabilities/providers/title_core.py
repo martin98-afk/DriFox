@@ -82,10 +82,25 @@ def _session_title_commit(host: Any):
             idx = target.history_manager.find_index_by_session_id(target._current_session_id)
             if idx is not None:
                 target.history_manager.update_topic_summary(idx, clean)
+            # 落库：避免下次 DB 重载/重启后标题回退到占位值
+            store = getattr(target, "session_store", None)
+            if store is not None:
+                try:
+                    store.update_session_title(target._current_session_id, clean)
+                except Exception as e:  # noqa: BLE001 - 落库失败不阻断 UI 标题更新
+                    logger.warning(f"[TitleCommit] 标题落库失败: {e}")
 
         display_title = getattr(target, "_get_session_display_title", None)
         target.title_edit.setText(display_title(session) if callable(display_title) else clean)
         target._sync_dialog_title()
+        # 通知历史页 / 欢迎卡 / 其他窗口刷新标题（异步生成在保存之后完成，
+        # 不通知则列表停留在占位标题「对话 MM-DD HH:MM」）
+        notify = getattr(target, "_notify_history_data_changed", None)
+        if callable(notify):
+            try:
+                notify()
+            except Exception as e:  # noqa: BLE001 - 通知失败不影响标题提交结果
+                logger.warning(f"[TitleCommit] 历史数据变更通知失败: {e}")
         return True
 
     return commit

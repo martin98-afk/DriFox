@@ -91,7 +91,7 @@ function startCaptionSlide(row) {
     text.style.transform = '';
     const overflow = text.scrollWidth - box.clientWidth;
     if (overflow <= 2) return;
-    text.style.transitionDuration = Math.min(2.4, Math.max(0.7, overflow / 70)) + 's';
+    text.style.transitionDuration = Math.min(4, Math.max(1.2, overflow / 40)) + 's';
     text.style.transform = 'translateX(-' + overflow + 'px)';
 }
 
@@ -641,7 +641,7 @@ drifox.on('menu-choice', ({id,index}) => {
 
 function settingsMenu(anchor) {
     const allClosed = state.projects.every(p => prefs.folded.includes(p));
-    const sorting = [['recent','最近更新'],['oldest','最早更新'],['title','按标题']];
+    const sorting = [['recent','最近对话'],['oldest','最早对话'],['title','按标题']];
     menu(anchor,[
         {label:'筛选项目',icon:'folder',children:projectChoices()},
         {label:'排列方式',icon:'layout',children:layoutChoices()},

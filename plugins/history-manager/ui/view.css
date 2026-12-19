@@ -71,12 +71,19 @@ html, body { overflow: hidden; }
 .tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 6px; font-weight: 500; }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 0; }
-/* 「置顶 / 项目」分组行吸顶（虚拟滚动下不生效：行是绝对定位） */
+/* 「置顶 / 项目」分组行吸顶（虚拟滚动下不生效：行是绝对定位）。
+   背景取面板视觉合成色（--panel-solid），去圆角、负 margin 抵消 .tree-body
+   左右 padding 横向铺满：否则是比面板亮一档的圆角块，滚动内容从缝里透出。 */
 .tree-body:not(.list-virtual) .list-item.label {
     position: sticky;
     top: 0;
     z-index: 2;
-    background: var(--panel);
+    background: var(--panel-solid);
+    border-radius: 0;
+    margin-left: -2px;
+    margin-right: -8px;
+    padding-left: 8px;
+    padding-right: 10px;
 }
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
 .tree-body .project-name { font-weight: 500; }
