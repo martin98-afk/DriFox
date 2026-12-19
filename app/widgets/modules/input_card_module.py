@@ -231,9 +231,9 @@ class InputCardModule(UIModule):
             layer="status",
             stackable=True,
             order_hint=20,
-            # 谓词 = 队列非空。宿主只调 _refresh_queue_card 更新内容 + refresh_layer，
-            # 不再手写 show/hide 组合。
-            visible_when=lambda: bool(host._pending_message_queue),
+            # 谓词 = 当前会话有排队条目（按会话归属过滤，切到无排队会话不显示空卡）。
+            # 宿主只调 _refresh_queue_card 更新内容 + refresh_layer，不再手写 show/hide 组合。
+            visible_when=lambda: bool(host._pending_entries_for(getattr(host, "_current_session_id", ""))),
         )
 
         # 撤销删除条目栈（替代原单步裸 dict `_undo_delete_cache` 与死代码

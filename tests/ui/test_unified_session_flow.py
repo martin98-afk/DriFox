@@ -831,3 +831,71 @@ def test_switch_back_streaming_keeps_tool_and_thinking_blocks(flow):
     types = _block_types(card)
     assert types.count("tool_result") == 2, f"工具完成框丢失: {types}"
     assert types.count("reasoning") >= 2, f"思考完成框丢失: {types}"
+
+
+def test_switch_back_uses_worker_copy_when_messages_updated_still_queued(flow):
+    """切回瞬间 messages_updated 还在队列里未合并进 session.messages：
+    必须从 worker 会话副本补齐最新工具轮次（间歇性丢失的竞态窗口）。"""
+    from types import SimpleNamespace
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+
+    _seed_session(
+        mw, "ui-flow-queued-b", "会话B",
+        [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}],
+    )
+    flow["seeded"].add("ui-flow-queued-b")
+    mw._switch_to_session_by_id("ui-flow-queued-b")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-queued-b"
+
+    # 后台 worker 已推进两轮工具调用，但 messages_updated 信号尚未被 UI 线程处理
+    round_messages = [
+        {"role": "user", "content": "问题 A"},
+        {"role": "assistant", "content": "回答 A"},
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "先查一下",
+            "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\": \"ls\"}"}}],
+        },
+        {"role": "tool", "tool_call_id": "t1", "name": "bash", "arguments": {"cmd": "ls"}, "content": "file1.txt", "success": True},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "再想想",
+            "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "t2", "name": "read", "arguments": {}, "content": "content2", "success": True},
+    ]
+    worker = SimpleNamespace(
+        _current_session_messages=round_messages,
+        _response_content_blocks=[{"type": "text", "text": "最终正文"}],
+        _get_reasoning_content=lambda: "当前思考",
+    )
+    engine_a.get_current_worker = lambda: worker
+
+    # 切回 A：session.messages 仍停在 user "hi"（信号未合并）
+    mw._switch_to_session_by_id(sid_a)
+    qtbot.wait(120)
+    card = mw._current_assistant_card
+    assert card is not None
+    types = _block_types(card)
+    assert types.count("tool_result") == 2, f"队列窗口工具完成框丢失: {types}"
+    assert types.count("reasoning") >= 2, f"队列窗口思考完成框丢失: {types}"

@@ -12571,6 +12571,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 关键修复：同步 _current_session_id 与实际显示的会话
         self._current_session_id = session.session_id
+        # 排队消息按会话归属：切会话后按新会话重建队列卡（条目/显隐都按当前会话过滤）
+        self._refresh_queue_card()
         # [并发] 模型选择按会话：切会话优先按会话元数据恢复，不沿用上一个会话的模型
         try:
             self._follow_session_meta_model(session)
@@ -20949,7 +20951,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from app.core.conversation.message_content import _is_hook_injected_team_mail, _is_hook_message
 
         session = self.session_manager.get_current_session() if self.session_manager else None
-        base = list(getattr(session, "messages", None) or [])
+        # worker 线程的会话副本先于 messages_updated 队列信号更新（切回瞬间信号
+        # 可能还在队列里未合并进 session.messages），优先取它才能拿到最新工具轮次。
+        worker_messages = getattr(worker, "_current_session_messages", None)
+        if isinstance(worker_messages, list) and worker_messages:
+            base = list(worker_messages)
+        else:
+            base = list(getattr(session, "messages", None) or [])
         # 当前 API 调用的最新内容（worker 线程状态）
         blocks = getattr(worker, "_response_content_blocks", None)
         text_parts = []
@@ -22132,13 +22140,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return kept
 
     def _pending_entries_for(self, session_id: str) -> list:
-        """排队队列里属于指定会话的条目（无 session_id 的旧条目按通用兼容）。"""
+        """排队队列里属于指定会话的条目（严格按 session_id 归属，不跨会话）"""
         sid = str(session_id or "")
         if not sid:
             return list(self._pending_message_queue)
         return [
             e for e in self._pending_message_queue
-            if str(e.get("session_id") or "") in ("", sid)
+            if str(e.get("session_id") or "") == sid
         ]
 
     def _refresh_queue_card(self):
@@ -22155,7 +22163,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         visible = self._pending_entries_for(getattr(self, "_current_session_id", ""))
         if visible or card.entry_count:
             card.set_entries([{"id": e["id"], "text": e["text"]} for e in visible])
-        self._card_manager.refresh_layer(self._window_id, "status")
+        manager = getattr(self, "_card_manager", None)
+        if manager is not None:
+            manager.refresh_layer(self._window_id, "status")
 
     def _remove_queue_entry(self, msg_id: str):
         """按 id 移出队列，返回被移条目"""
@@ -22194,7 +22204,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         idx = next(
             (
                 i for i, e in enumerate(self._pending_message_queue)
-                if str(e.get("session_id") or "") in ("", cur_sid)
+                if str(e.get("session_id") or "") == cur_sid
             ),
             None,
         )
@@ -22444,7 +22454,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if cur_sid:
             self._pending_message_queue = [
                 e for e in self._pending_message_queue
-                if str(e.get("session_id") or "") not in ("", cur_sid)
+                if str(e.get("session_id") or "") != cur_sid
             ]
         else:
             self._pending_message_queue = []
