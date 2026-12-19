@@ -373,10 +373,26 @@ class HistoryPage(WebUIPage):
         return self._result(True)
 
     def rpc_new_session(self, project: str = "") -> dict:
+        """新建会话：非当前项目先切项目再新建，当前项目直接走纯新建。
+
+        同项目不能走 project.write.switch——宿主 _on_project_selected 没有
+        同项目幂等短路，每次都新建会话并重建欢迎卡片；行内「新建会话」在
+        当前项目上连点会表现为欢迎卡片反复刷新。
+        """
+        project = str(project or "").strip()
         if project:
-            api = _api("project.write")
-            switch = api.get("switch") if api else None
-            return self._result(bool(callable(switch) and switch(project)))
+            read = _api("project.read")
+            getter = read.get("current") if read else None
+            current = ""
+            if callable(getter):
+                try:
+                    current = str(getter() or "").strip()
+                except Exception:
+                    current = ""
+            if project != current:
+                api = _api("project.write")
+                switch = api.get("switch") if api else None
+                return self._result(bool(callable(switch) and switch(project)))
         api = _api("session.manage")
         return self._result(bool(api and api["new"]()))
 
