@@ -278,35 +278,43 @@ function treeRows() {
         (row.pinned ? pins : groups.get(row.project)).push(row);
     }
     const result = [];
-    if (pins.length) result.push({id:'pins', kind:'label', title:'置顶'}, ...pins);
-    result.push({id:'projects', kind:'label', title:'项目', filter:state.filter});
     const orderIndex = new Map((prefs.order || []).map((p,i) => [p,i]));
     projects.sort((a,b) => {
         const ia = orderIndex.has(a) ? orderIndex.get(a) : Infinity;
         const ib = orderIndex.has(b) ? orderIndex.get(b) : Infinity;
         return ia === ib ? 0 : ia - ib;
     });
+    // 置顶区：置顶会话在前、置顶项目（含其会话）在后；项目区只放未置顶项目
+    const pinnedRows = [...pins];
     for (const project of projects) {
-        const rows = groups.get(project);
-        if (query && !rows.length && !matches(project, nameOf(project))) continue;
-        const folded = prefs.folded.includes(project) && !query;
-        result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project)});
-        if (folded) {
-            if (exitingProject === project) result.push(...exitingRows);
-            continue;
-        }
-        if (prefs.sort === 'oldest') rows.reverse();
-        if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
-        const limit = query ? rows.length : Math.max(4, expanded.get(project) || 4);
-        const full = limit >= rows.length;
-        const visible = rows.slice(0, limit);
-        const current = rows.find(r => r.selected);
-        if (current && !visible.includes(current)) visible[visible.length - 1] = current;
-        pushChatRows(result, visible);
-        if (!query && rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length});
+        if (prefs.pinned.includes(project)) pushProjectRows(pinnedRows, project, groups.get(project));
+    }
+    if (pinnedRows.length) result.push({id:'pins', kind:'label', title:'置顶'}, ...pinnedRows);
+    result.push({id:'projects', kind:'label', title:'项目', filter:state.filter});
+    for (const project of projects) {
+        if (!prefs.pinned.includes(project)) pushProjectRows(result, project, groups.get(project));
     }
     if (query && result.length === 1) result.push({id:'empty', kind:'empty', title:'没有匹配的会话'});
     return result;
+}
+
+function pushProjectRows(result, project, rows) {
+    if (query && !rows.length && !matches(project, nameOf(project))) return;
+    const folded = prefs.folded.includes(project) && !query;
+    result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project)});
+    if (folded) {
+        if (exitingProject === project) result.push(...exitingRows);
+        return;
+    }
+    if (prefs.sort === 'oldest') rows.reverse();
+    if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
+    const limit = query ? rows.length : Math.max(4, expanded.get(project) || 4);
+    const full = limit >= rows.length;
+    const visible = rows.slice(0, limit);
+    const current = rows.find(r => r.selected);
+    if (current && !visible.includes(current)) visible[visible.length - 1] = current;
+    pushChatRows(result, visible);
+    if (!query && rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length});
 }
 
 function draw() {
@@ -508,7 +516,7 @@ function beginProjectDrag(event, project) {
     if (projectDrag) cancelProjectDrag();
     if (event.target && event.target.closest && event.target.closest('.tool')) return;
     projectDrag = {
-        project, node: event.currentTarget,
+        project, node: event.currentTarget, pinned: prefs.pinned.includes(project),
         startX: event.clientX, startY: event.clientY,
         pointerId: event.pointerId == null ? null : event.pointerId,
         active: false, ghost: null, indicator: null, targetIndex: -1,
@@ -518,8 +526,9 @@ function beginProjectDrag(event, project) {
     document.addEventListener('pointercancel', onProjectDragEnd);
 }
 
-function projectRowNodes() {
-    return Array.from(host.querySelectorAll('.list-item.project'));
+function projectRowNodes(pinned) {
+    return Array.from(host.querySelectorAll('.list-item.project'))
+        .filter(node => prefs.pinned.includes(node.dataset.project) === pinned);
 }
 
 function activateProjectDrag(drag) {
@@ -546,7 +555,7 @@ function activateProjectDrag(drag) {
 }
 
 function updateProjectIndicator(drag, clientY) {
-    const rows = projectRowNodes();
+    const rows = projectRowNodes(drag.pinned);
     if (!rows.length) return;
     let index = rows.length;
     for (let i = 0; i < rows.length; i += 1) {
@@ -590,7 +599,7 @@ function onProjectDragEnd() {
     if (drag.ghost) drag.ghost.remove();
     if (drag.indicator) drag.indicator.remove();
     drag.node.classList.remove('drag-source');
-    const ids = projectRowNodes().map(node => node.dataset.project).filter(Boolean);
+    const ids = projectRowNodes(drag.pinned).map(node => node.dataset.project).filter(Boolean);
     const from = ids.indexOf(drag.project);
     if (from < 0) return;
     ids.splice(from, 1);
@@ -598,8 +607,11 @@ function onProjectDragEnd() {
     if (from < to) to -= 1;
     to = Math.max(0, Math.min(ids.length, to));
     ids.splice(to, 0, drag.project);
-    if (ids.join('\n') === (prefs.order || []).join('\n')) return;
-    change({order: ids});
+    // 只重排同分区；另一分区的相对顺序保持不变
+    const rest = (prefs.order || []).filter(p => !ids.includes(p));
+    const order = drag.pinned ? [...ids, ...rest] : [...rest, ...ids];
+    if (order.join('\n') === (prefs.order || []).join('\n')) return;
+    change({order});
 }
 
 // 窗口失焦（拖拽中切走）→ 取消拖拽，避免残留状态让后续拖拽全部失效
