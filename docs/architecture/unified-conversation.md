@@ -72,16 +72,27 @@
 | 共享重组件 | `HookManager / ToolExecutor / AgentManager / MemoryManager / QThreadPool` 全局各一份，per-session 状态以参数传入 |
 | 事件 | 只发订阅者 + 活动表增量；流式正文用现有稳定前缀+变动尾块（16ms） |
 
-## 7. 迁移分期与验收
+## 7. 进展与迁移分期
 
-- **P0（本轮）**：本设计文档。
-- **P1（本轮）**：`app/core/conversation/service.py` + `runtime.py` + `activity.py` 纯核心：
-  状态机、活动表、订阅/快照、并行调度与冷却释放策略，含单测（不依赖 Qt 窗口）。
-- **P2**：把 `ChatBackend` 的会话级能力收进 `SessionRuntime`（每会话引擎/worker），
+- **P0 完成**：本设计文档（含 §9 插件迁移）。
+- **P1 完成**：`app/core/conversation/{events,activity,runtime,service}.py` 纯核心：
+  状态机、活动表、订阅/快照、并行调度与冷却释放；`tests/core/test_unified_conversation.py`（13 用例）。
+- **P2a 完成**：`ChatBackend` 事件桥（`_wrap_service_bridge` / `_publish_service_event` / `_publish_service_decision`）：
+  流式 / 权限 / 问答 / 报错状态实时投影到 `ConversationService` 活动表 + 会话订阅；
+  `tests/core/test_backend_activity_bridge.py`（6 用例）。
+- **P2b（下一步，最高优先）**：把 `ChatBackend` 的会话级能力收进 `SessionRuntime`（每会话引擎 / worker），
   `ChatBackend` 从「每窗口一份」降为服务内部的会话引擎；旧调用点走兼容门面。
-- **P3**：抽取 `ConversationView`（单套消息区+输入区），壳窗口只保留一份；切会话=bind。
-- **P4**：侧栏折叠条改 `ActivityTable` 驱动（样式沿用）；历史页角标同源；`TabManagerWindow._windows` 退役；
-  清理 per-window 重组件（HookManager/线程池/引擎）与遗留字段。
+  这是「并行对话」的前提：`_switch_to_session_by_id`（main_widget.py:21782）目前会停流 + `reset_session_state`。
+- **P3 单窗口化**（手术方案已出，行号见交接）：
+  - P3a 壳单窗：`spawn_tab` 路由化（session_record→`_switch_to_session_by_id`、new_session→`_create_new_session`、
+    branch→新会话+bind）；`_windows` 收敛为 `[view]`；`_bind_session(sid)` 取代 `_apply_active_window_switch` 的窗口入参；
+  - P3b 草稿退役：`_draft_window` / `promote_draft` / `enter_new_chat` → 绑定未落盘草稿 sid；
+  - P4a 活动条：`TabPanel` 行数据源切 `ActivityTable`（`app/widgets/activity_strip.py` 控制器已就绪，
+    9 功能用例 + 1 真实 TabPanel offscreen 冒烟）。
+- **P4b 插件 scope**：`WindowServiceRegistry` 已支持 `scope=`（`window_id` 兼容别名）；
+  余下：`UIPluginRegistry` 12 个带 window_id 方法 + `_tab_card_visibility` 等字典键、`CapabilityPool` host→UIHost、
+  回调 ctx（+session_id/view）、`EV_SESSION_BOUND`。
+- **P4c 清理**：`TabManagerWindow._windows`、`_build_new_window`、per-window 重组件（HookManager/线程池/引擎）。
 
 ## 8. 未决与兼容项
 
