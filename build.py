@@ -297,13 +297,9 @@ def build_native_webviews(root: Path):
     prebuilt_path = Path(prebuilt).resolve()
     if not prebuilt_path.is_file():
         raise RuntimeError(f"DRIFOX_SERVO_HOST_PREBUILT 指向的文件不存在：{prebuilt_path}")
-    # 媒体运行时的 DLL 收集依赖 cargo 输出的 servo 源码路径，预编译模式不可用。
-    if os.environ.get("GSTREAMER_1_0_ROOT_MSVC_X86_64"):
-        raise RuntimeError(
-            "DRIFOX_SERVO_HOST_PREBUILT 不能与 GStreamer 媒体运行时收集同时使用；"
-            "发行产物已由 CI 内置媒体后端"
-        )
     binaries.append((str(prebuilt_path), "native/bin"))
+    for dll in sorted(prebuilt_path.parent.glob("*.dll")):
+        binaries.append((str(dll), "native/bin"))
     media_runtime = []
     if sys.platform in ("win32", "darwin"):
         player_manifest = root / "native" / "browser-webview2" / "Cargo.toml"

@@ -144,7 +144,12 @@ jobs:
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
-        run: uv run --no-sync python tools/fetch_servo_host.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          run_id=$(gh run list --repo martin98-afk/DriFox-Servo --workflow build.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$run_id" --repo martin98-afk/DriFox-Servo --name drifox-servo-host-windows-x86_64 --dir native/bin
 
       # ── PyInstaller ──
       - name: Set up Rust
@@ -274,7 +279,13 @@ jobs:
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
-        run: uv run --no-sync python tools/fetch_servo_host.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          run_id=$(gh run list --repo martin98-afk/DriFox-Servo --workflow build.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$run_id" --repo martin98-afk/DriFox-Servo --name drifox-servo-host-macos-arm64 --dir native/bin
+          chmod +x native/bin/drifox-servo-host
 
       # ── PyInstaller ──
       - name: Set up Rust
@@ -403,7 +414,13 @@ jobs:
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
-        run: uv run --no-sync python tools/fetch_servo_host.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          run_id=$(gh run list --repo martin98-afk/DriFox-Servo --workflow build.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$run_id" --repo martin98-afk/DriFox-Servo --name drifox-servo-host-linux-x86_64 --dir native/bin
+          chmod +x native/bin/drifox-servo-host
 
       # ── PyInstaller ──
       - name: Set up Rust
