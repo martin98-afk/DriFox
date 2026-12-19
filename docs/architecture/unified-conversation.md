@@ -124,6 +124,27 @@
   `_windows` 列表（现恒 ≤1 项，仍被切页/活动条/团队路径读取）与 per-window 重组件共享
   （HookManager/线程池/旧共享引擎）留待后续：单窗口化后 per-window 即进程一份，共享改造收益≈0
   且与窗口生命周期耦合深；引擎已按会话 runner + 服务冷却 sweep 管理。
+- **P5 main_widget 拆解（进行中）**：`app/widgets/conversation/` 包（Mixin + 共享常量/纯函数），
+  `OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMixin, ScrollFollowMixin, AttachmentInputMixin)`
+  （ToolWindow 保持首位基类，兼容 `__mro__[1]` 约定）；已抽：
+  - `constants.py`：STREAM_BOTTOM_EVENT_DRIVEN / AT_BOTTOM_TOLERANCE / SCROLL_DIAG / SCROLL_JUMP_SHOW_THRESHOLD /
+    SCROLL_MAX_CACHE_TTL / JUMP_SETTLE_* / JUMP_SCROLL_LOCK_*（main_widget 同名 re-export）；
+  - `helpers.py`：`image_path_to_data_uri`（原 `_image_path_to_data_uri`）；
+  - `history_first_paint_mixin.py`（7 方法）：首屏揭示胶水（`MessageCard` 走 `_message_card_cls()` 动态解析，
+    保持 `patch("app.main_widget.MessageCard")` 有效）；
+  - `reading_position_mixin.py`（4 方法）：会话阅读位置记忆/恢复；
+  - `scroll_follow_mixin.py`（33 方法）：贴底判定/跟随、跳转锁、用户滚动输入、回到底部胶囊（`time` 走代理，
+    保持 `patch.object(mw, "time")` 有效）；
+  - `attachment_input_mixin.py`（21 方法）：输入历史镜像、历史模式附件、附件芯片、多模态组装。
+  死代码清理：main_widget 6 个零引用方法 + TabManagerWindow 4 个零引用函数（`_build_new_window` 等）+
+  `tests/_bench_tab_spawn.py`；AST 级测试（`test_record_input_history_async` / `test_main_widget_smoke`）改为跨
+  mixin 查找。
+  真窗回归：`tests/ui/test_unified_session_flow.py`（切走不停流/切回重建/后台落盘/活动表）、
+  `tests/ui/test_history_first_paint.py`（20 用例）。注意：worktree 需 `native/bin` 构建产物（已从主仓库复制，
+  gitignored），否则渲染器缺失相关 UI 测试失败。
+  余下：继续按域抽（模型/智能体、权限/提问浮层、团队、批量渲染与虚拟滚动、命令/快捷键、主题）；
+  每批注意三个兼容点：模块级名字被 patch（InfoBar/QTimer/MessageCard/time 等）、`__mro__[1]` 依赖、
+  AST 源码测试的查找路径。
 
 ## 8. 未决与兼容项
 
