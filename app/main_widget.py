@@ -13335,7 +13335,15 @@ class OpenAIChatToolWindow(ToolWindow):
             return 2
 
     def _estimate_batch_height(self, batch) -> int:
-        """估算历史批次对应的一张卡片，给估高留出 15% 余量。"""
+        """估算历史批次对应的一张卡片，给估高留出 15% 余量。
+
+        历史卡片（``_is_history``）把工具与思考整体折叠进 ``#tool-section``
+        （``data-collapsed=true`` 时 ``#tool-content`` 高 0；展开也限高 600）。
+        工具结果正文不可见，不得按可见正文行数计价 —— 否则多轮工具批次（子代理
+        会话常见：数十次工具调用、十余万字符结果）占位直接顶到 16k 上限，首屏
+        总高虚增十倍、滚轮行程极长，要等对应批次重建落定才收回正常。
+        折叠态只保留一行标题条，按两行高计入。
+        """
         try:
             from app.utils.design_tokens import get_ui_font_size, scale_font_size
             from app.widgets.card_viewers import PlainTextViewer
@@ -13353,12 +13361,24 @@ class OpenAIChatToolWindow(ToolWindow):
                 if first.get("_image_attachments"):
                     overhead += MessageCard.IMAGE_STRIP_MIN_HEIGHT
 
-            # 同一批的助手回复与工具结果只渲染一张卡，共用正文上限和页脚。
+            # 只计可见正文（助手/用户 content）；tool 消息与思考在历史卡折叠区。
             line_height = int(px * 1.65)
             body = 0
+            has_folded = False
             for msg in batch or []:
-                content = msg.get("content", "") if isinstance(msg, dict) else ""
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("role") == "tool":
+                    has_folded = True
+                    continue
+                if msg.get("reasoning_content"):
+                    has_folded = True
+                content = msg.get("content", "")
                 text = content if isinstance(content, str) else content_to_text(content)
+                if not text.strip() and msg.get("tool_calls"):
+                    # 纯工具轮次的助手消息没有可见正文（content 空），只贡献折叠区
+                    has_folded = True
+                    continue
                 # 每个显示行至多容纳 cols 个字符和一个换行。超过上限时无需拆分全文。
                 remaining = (body_cap - body + line_height - 1) // line_height
                 if len(text) >= remaining * (cols + 1):
@@ -13372,6 +13392,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 body += lines * line_height
                 if body >= body_cap:
                     break
+            if has_folded:
+                body += line_height * 2  # 折叠态标题条（#tool-separator + 内边距）
             return min(int((overhead + body) * 1.15), overhead + body_cap)
         except Exception:  # noqa: BLE001 - 估算失败退回保守值
             return 600
