@@ -141,6 +141,9 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._bound_session_id = ""
         self._last_log_count = 0
         self._result_appended = False
+        # 当前页面是空态页（无 #mainContent / 无 window._appendLogs）：
+        # 后续日志到齐只能全量重建，增量 JS 在空态页上静默失败。
+        self._empty_page = False
         self._poll_timer: Optional[QTimer] = None
         # 懒创建：构造不建 WebView（隐藏互斥后硬释放，renderer 是进程级开销）
         self._web_view: Optional[WebView] = None
@@ -320,6 +323,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._logs_provider = None
         self._last_log_count = 0
         self._result_appended = False
+        self._empty_page = False
         if self._web_view is not None:
             try:
                 self._web_view.setHtml("")
@@ -416,6 +420,22 @@ class SubAgentSessionCard(BaseSettingsCard):
             logs = data.get("logs", [])
             summary = data.get("summary", {})
             status = data.get("status", summary.get("status", "running"))
+
+            if self._empty_page:
+                # 追问新轮次刚派发时日志为空 → 空态页；轮询首次拿到日志/终态必须
+                # 全量重建（空态页无 _appendLogs），否则页面永远停在「暂无会话日志」。
+                self._summary = summary
+                self._update_summary_bar()
+                if logs or status not in _ACTIVE_STATUSES:
+                    self._logs = logs
+                    self._last_log_count = len(logs)
+                    self._result_appended = bool(summary.get("result") or summary.get("error"))
+                    self._render_logs()
+                    if status not in _ACTIVE_STATUSES:
+                        self._stop_polling()
+                    else:
+                        self._auto_scroll_latest()
+                return
 
             log_count = len(logs)
             if log_count == self._last_log_count:
@@ -620,6 +640,7 @@ class SubAgentSessionCard(BaseSettingsCard):
     def _render_logs(self):
         """以 MessageCard 同款样式渲染日志"""
         if not self._logs:
+            self._empty_page = True
             status = self._summary.get("status", "")
             if status == "finished":
                 # 已完成但日志为空 — DB 可能无数据，显示友好提示
@@ -628,6 +649,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                 self._load_html(self._build_empty_html())
             return
 
+        self._empty_page = False
         html = self._build_html()
         self._load_html(html)
 
