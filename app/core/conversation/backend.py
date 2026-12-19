@@ -340,6 +340,11 @@ class ChatBackend(QObject):
         self._ui_session_id: str = ""
         # UI 回调（trace 包装后的原始回调），按 _ui_session_id 动态分发给当前 UI 绑定会话
         self._ui_callbacks_wrapped: Dict[str, Callable] = {}
+        # 窗口当前 agent（新绑定的会话引擎建好后同步，避免每会话引擎丢失窗口 agent 选择）
+        self._ui_agent: str = ""
+        self._ensuring_deferred: bool = False
+        # 当前 UI 绑定会话的服务订阅句柄（pin 运行时；切走时释放）
+        self._ui_subscription = None
 
         # 核心组件（后端自己创建）
         self._session_manager: Optional[SessionManager] = None
@@ -943,6 +948,24 @@ class ChatBackend(QObject):
         flush 把 UI 回调注册进新实例，旧实例回调字典为空，表现为团队对话
         后台正常但前端卡片空白（2026-09-15 团队成员无法对话的根因）。
         """
+        if self._ui_session_id:
+            # UI 会话路径：为当前绑定会话建 runner 引擎（每会话独立引擎）
+            sid = self._ui_session_id
+            runner = self._session_runners.get(sid)
+            if runner is not None and runner.engine is self._chat_engine:
+                return
+            if self._tool_executor is None:
+                logger.warning("[ChatBackend] ToolExecutor 未创建，跳过引擎延迟创建")
+                return
+            try:
+                from app.plugins.loaders.runtime_component_loader import ensure_engine_watcher
+
+                ensure_engine_watcher()
+                self.bind_ui_session(sid, create=True)
+                logger.info("[ChatBackend] 会话引擎延迟创建完成")
+            except Exception as e:
+                logger.error(f"[ChatBackend] 会话引擎延迟创建失败: {e}")
+            return
         if self._chat_engine is not None:
             return
         if self._tool_executor is None:
@@ -998,14 +1021,32 @@ class ChatBackend(QObject):
         用户可能在 600ms 延迟窗口内发起首条消息，此时 chat_engine 尚未创建，
         发送会静默失败。此方法按依赖顺序同步创建缺失组件，保证发送路径可用。
         """
-        if self._chat_engine is not None:
+        if getattr(self, "_ensuring_deferred", False):
             return
-        if self._memory_manager is None:
-            self._deferred_create_memory_manager()
-        if self._tool_executor is None:
-            self._deferred_create_tool_executor()
-        if self._chat_engine is None:
-            self._deferred_create_engines()
+        self._ensuring_deferred = True
+        try:
+            if self._ui_session_id:
+                sid = self._ui_session_id
+                runner = self._session_runners.get(sid)
+                if runner is not None and runner.engine is self._chat_engine:
+                    return
+                if self._memory_manager is None:
+                    self._deferred_create_memory_manager()
+                if self._tool_executor is None:
+                    self._deferred_create_tool_executor()
+                if self._tool_executor is not None:
+                    self.bind_ui_session(sid, create=True)
+                return
+            if self._chat_engine is not None:
+                return
+            if self._memory_manager is None:
+                self._deferred_create_memory_manager()
+            if self._tool_executor is None:
+                self._deferred_create_tool_executor()
+            if self._chat_engine is None:
+                self._deferred_create_engines()
+        finally:
+            self._ensuring_deferred = False
 
     # ========== 统一会话服务：会话级 runner（P2b）==========
 
@@ -1079,8 +1120,13 @@ class ChatBackend(QObject):
         sid = str(session_id or "")
         if not sid:
             return None
+        prev_sid = self._ui_session_id
         self._ui_session_id = sid
         runner = self._session_runners.get(sid)
+        if runner is not None and runner.engine is self._chat_engine and prev_sid == sid:
+            if session is not None:
+                runner.session = session
+            return runner
         if runner is None:
             if create is None:
                 create = self._session_engine_factory is not None or self._tool_executor is not None
@@ -1091,12 +1137,45 @@ class ChatBackend(QObject):
                 return None
         elif session is not None:
             runner.session = session
+        if self._ui_agent:
+            set_agent = getattr(runner.engine, "set_current_agent", None)
+            if callable(set_agent):
+                try:
+                    set_agent(self._ui_agent)
+                except Exception:  # noqa: BLE001 - agent 同步失败不影响绑定
+                    pass
         self._chat_engine = runner.engine
         self._install_session_bridge(sid, runner.engine)
+        self._bind_ui_subscription(sid)
         if self._pending_engine_callbacks:
             # UI 回调已由 _ui_callbacks_wrapped 按会话分发，不再走旧暂存补注册
             self._pending_engine_callbacks.clear()
         return runner
+
+    def _bind_ui_subscription(self, sid: str) -> None:
+        """当前 UI 绑定会话订阅服务事件流（pin 住运行时，防静止期被 sweep 释放）。"""
+        prev = self._ui_subscription
+        self._ui_subscription = None
+        if prev is not None:
+            try:
+                prev.unsubscribe()
+            except Exception:  # noqa: BLE001 - 取消失败不影响重新订阅
+                pass
+        if not sid:
+            return
+        try:
+            svc = self._service_instance()
+            self._ui_subscription = svc.subscribe(sid, self._on_ui_session_event)
+        except Exception:  # noqa: BLE001 - 订阅失败不拦绑定
+            self._ui_subscription = None
+
+    def _on_ui_session_event(self, session_id: str, event: dict) -> None:
+        """当前 UI 绑定会话的服务事件 sink（占位：流式正文由引擎 UI 回调驱动）。"""
+        return None
+
+    def session_runner(self, session_id: str):
+        """取会话 runner（无则 None；不创建）。"""
+        return self._session_runners.get(str(session_id or ""))
 
     def _session_by_id(self, session_id: str):
         if not session_id:
@@ -1669,6 +1748,15 @@ class ChatBackend(QObject):
         # 通知 UI 刷新消息列表
         if self._chat_engine:
             self._chat_engine._emit("messages_updated", list(session.messages))
+        elif self._ui_session_id and session.session_id == self._ui_session_id:
+            # 当前会话引擎尚未就绪（延迟创建窗口）：直接调当前 UI 回调，
+            # 否则 SessionStart 等 hook 注入的消息不会显示
+            cb = self._ui_callbacks_wrapped.get("messages_updated")
+            if cb is not None:
+                try:
+                    cb(list(session.messages))
+                except Exception as exc:  # noqa: BLE001 - UI 回调异常不得打断 hook 链路
+                    logger.debug(f"[ChatBackend] hook 消息 UI 通知失败: {exc}")
 
     # ========== 插件系统初始化 ==========
     def stop_streaming(self, timeout_ms: Optional[int] = None):
@@ -1684,7 +1772,14 @@ class ChatBackend(QObject):
                 避免 Stop hook（command 类型默认超时 30s）拖死界面。
         """
         if self._chat_engine:
-            return self._chat_engine.stop(timeout_ms=timeout_ms)
+            result = self._chat_engine.stop(timeout_ms=timeout_ms)
+            sid = self._ui_session_id
+            if sid:
+                try:
+                    self._service_instance().publish(sid, ev.RUN_STOPPED, {})
+                except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦停止链路
+                    logger.debug(f"[ChatBackend] 停止事件发布失败 {sid[:8]}: {exc}")
+            return result
 
     def cancel_streaming(self):
         """非阻塞取消流式输出
@@ -1757,6 +1852,14 @@ class ChatBackend(QObject):
             except Exception as e:
                 logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")
         self._session_runners.clear()
+        sub = self._ui_subscription
+        self._ui_subscription = None
+        if sub is not None:
+            try:
+                sub.unsubscribe()
+            except Exception:
+                pass
+        self._ui_session_id = ""
         if self._service is not None:
             try:
                 self._service.remove_release_hook(self._on_service_release_runtime)
@@ -1853,6 +1956,8 @@ class ChatBackend(QObject):
 
     def switch_agent(self, agent_name: str):
         """切换 Agent"""
+        if agent_name:
+            self._ui_agent = str(agent_name)
         if self._chat_engine:
             self._chat_engine.switch_agent(agent_name)
         # 同步更新团队工具上下文（使 team_send_message 的 from_agent 正确）
@@ -2223,6 +2328,9 @@ class ChatBackend(QObject):
             trigger_hook: 是否触发 SessionStart hook。初始化时设为 False 避免重复触发。
         """
         session = self._session_manager.create_new_session()
+        if self._ui_session_id:
+            # UI 窗口路径：新建会话紧跟 UI 绑定（_chat_engine 等新会话引擎就绪）
+            self._track_ui_session(session)
         self.session_created.emit(session.session_id)
         self._publish_session_activity("created", session)
 
@@ -2395,6 +2503,8 @@ class ChatBackend(QObject):
 
     def set_current_agent(self, agent_name: str):
         """设置当前 Agent"""
+        if agent_name:
+            self._ui_agent = str(agent_name)
         if self._chat_engine:
             self._chat_engine.set_current_agent(agent_name)
         # 同步更新团队工具上下文

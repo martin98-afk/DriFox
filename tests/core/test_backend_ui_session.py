@@ -209,6 +209,44 @@ def test_send_message_to_engine_blank_text_with_attachments_routes_via_service(q
     assert svc.activity("sess-a") is not None
 
 
+def test_stop_streaming_publishes_run_stopped_to_service(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner = backend.bind_ui_session("sess-a", sa)
+    assert backend.send_message_to_engine("hi") is True
+    assert svc.activity("sess-a").state is ActivityState.RUNNING
+
+    backend.stop_streaming(timeout_ms=10)
+
+    assert runner.engine.stop_calls
+    assert svc.activity("sess-a") is None
+
+
+def test_hook_messages_update_falls_back_to_ui_callback_without_engine(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    ui_got: list = []
+    backend.set_all_callbacks({"messages_updated": lambda msgs: ui_got.append(list(msgs))})
+    backend._ui_session_id = "sess-a"  # UI 绑定但会话引擎尚未创建（延迟创建窗口）
+    sa.messages.append({"role": "user", "content": "hook msg", "_hook_event": "SessionStart"})
+
+    backend._on_hook_messages_changed()
+
+    assert ui_got and [m["content"] for m in ui_got[-1]] == ["hook msg"]
+
+
+def test_ui_bound_session_is_pinned_and_switched_one_releases_on_sweep(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner_a = backend.bind_ui_session("sess-a", sa)
+    runner_b = backend.bind_ui_session("sess-b", sb)
+
+    freed = svc.sweep(now=10**12)
+
+    assert "sess-a" in freed and "sess-b" not in freed
+    assert runner_a.engine.cleaned
+    assert not runner_b.engine.cleaned
+    assert svc.runner_of("sess-b") is runner_b
+    assert backend.session_runner("sess-b") is runner_b
+
+
 def test_set_current_session_tracks_ui_binding_without_creating_engines(qapp):
     backend, svc, sa, sb, engines = _make_backend()
     runner_a = backend.bind_ui_session("sess-a", sa)

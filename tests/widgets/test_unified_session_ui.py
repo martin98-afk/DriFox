@@ -1,0 +1,90 @@
+# -*- coding: utf-8 -*-
+"""主窗口统一会话 UI 接入（P2b）：切回后台运行中会话的流式状态重建。"""
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from app.main_widget import OpenAIChatToolWindow
+
+
+@pytest.fixture(autouse=True)
+def _no_sip_delete(monkeypatch):
+    monkeypatch.setattr("app.main_widget._is_sip_deleted", lambda _obj: False)
+
+
+def _make_stub(session_messages):
+    inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    inst._is_destroyed = False
+    inst._session_switched = True
+    inst._is_streaming = False
+    inst._response_start_time = None
+    inst._processed_tool_result_ids = {"old"}
+    inst._tool_card_map = {"old": object()}
+    session = MagicMock()
+    session.messages = list(session_messages)
+    inst.session_manager = MagicMock()
+    inst.session_manager.get_current_session.return_value = session
+    inst._set_ai_state = MagicMock()
+    inst._toggle_send_stop = MagicMock()
+    inst._find_latest_assistant_card = MagicMock(return_value=None)
+    inst._append_assistant_message = MagicMock(return_value=None)
+    inst.backend = MagicMock()
+    runner = MagicMock()
+    runner.busy = True
+    inst.backend.session_runner.return_value = runner
+    return inst, runner
+
+
+def test_resume_stream_rebuilds_ui_state_for_busy_runner():
+    inst, _runner = _make_stub([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "part"}])
+    card = MagicMock()
+    inst._find_latest_assistant_card.return_value = card
+
+    ok = OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-1")
+
+    assert ok is True
+    assert inst._session_switched is False
+    assert inst._is_streaming is True
+    assert inst._response_start_time is not None
+    inst.backend.session_runner.assert_called_once_with("sess-1")
+    inst._set_ai_state.assert_called_once_with("streaming")
+    inst._toggle_send_stop.assert_called_once_with(True)
+    assert inst._current_assistant_card is card
+    card.start_streaming_anim.assert_called_once()
+    assert inst._processed_tool_result_ids == set()
+    assert inst._tool_card_map == {}
+
+
+def test_resume_stream_creates_placeholder_card_when_tail_is_user():
+    inst, _runner = _make_stub([{"role": "user", "content": "hi"}])
+    placeholder = MagicMock()
+    inst._append_assistant_message.return_value = placeholder
+
+    ok = OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-2")
+
+    assert ok is True
+    inst._find_latest_assistant_card.assert_not_called()
+    inst._append_assistant_message.assert_called_once()
+    assert inst._current_assistant_card is placeholder
+    placeholder.start_streaming_anim.assert_called_once()
+
+
+def test_resume_stream_returns_false_when_runner_idle():
+    inst, runner = _make_stub([{"role": "user", "content": "hi"}])
+    runner.busy = False
+
+    assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-3") is False
+    assert inst._session_switched is True  # 未处于流式：哨兵与展示状态不动
+    assert inst._is_streaming is False
+    inst._set_ai_state.assert_not_called()
+    inst._toggle_send_stop.assert_not_called()
+
+
+def test_resume_stream_returns_false_without_runner():
+    inst, _runner = _make_stub([])
+    inst.backend.session_runner.return_value = None
+
+    assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-4") is False
+    assert inst._is_streaming is False

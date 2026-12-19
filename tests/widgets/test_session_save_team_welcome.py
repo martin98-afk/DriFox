@@ -144,25 +144,25 @@ class TestWelcomeCardTeamFilter:
         )
 
     def test_switch_to_session_stops_before_save(self):
-        """_switch_to_session_by_id 必须先停止流式（应用中断消息）再保存"""
+        """_switch_to_session_by_id 不停旧会话流（统一会话：切为无头继续），切回重建流式 UI"""
         tree = _load_module_ast()
         cls = _get_class(tree, "OpenAIChatToolWindow")
         method = _get_method(cls, "_switch_to_session_by_id")
-        assert _source_contains(method, "interrupted = self.backend.stop_streaming("), (
-            "_switch_to_session_by_id 必须接收 stop_streaming() 返回值（中断消息），否则切换会话时被打断的回复丢失。"
+        assert not _source_contains(method, "self.backend.stop_streaming("), (
+            "统一会话：切走会话不得停止其 run，旧会话由 backend 转无头继续流。"
         )
-        assert _source_contains(method, "self._apply_interrupted_messages_to_session(interrupted)"), (
-            "_switch_to_session_by_id 必须把中断消息应用回 session。"
+        assert _source_contains(method, "self._resume_session_stream_ui("), (
+            "_switch_to_session_by_id 加载目标会话后必须 _resume_session_stream_ui 重建流式卡片状态。"
         )
         assert _calls_with_arg(method, "_set_ai_state", "idle"), (
             "_switch_to_session_by_id 必须 _set_ai_state('idle')，否则 TabPanel 边框停留在 streaming 动画。"
         )
-        # 顺序：stop_streaming 在 _save_current_session_to_history 之前
+        # 顺序：切走复位状态在保存当前会话之前（保存后加载目标会话）
         src = ast.unparse(method)
-        stop_pos = src.find("self.backend.stop_streaming(")
+        idle_pos = src.find("_set_ai_state")
         save_pos = src.find("self._save_current_session_to_history()")
-        assert stop_pos != -1 and save_pos != -1
-        assert stop_pos < save_pos, "必须先停止流式（应用中断消息）再保存，否则保存的是缺 partial 的旧消息。"
+        assert idle_pos != -1 and save_pos != -1
+        assert idle_pos < save_pos
 
     def test_sync_team_markers_method_exists(self):
         """_sync_team_markers_from_record 公共方法存在"""

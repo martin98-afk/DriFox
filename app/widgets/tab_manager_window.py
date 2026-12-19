@@ -6166,8 +6166,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             svc = ConversationService.get_instance()
             svc.add_activity_listener(self._on_service_activity_changed)
             self._activity_strip.sync(svc.list_active())
+            # 资源管控：定时冷却回收（释放无引用/切走会话的运行时与引擎）
+            if getattr(self, "_service_sweep_timer", None) is None:
+                self._service_sweep_timer = QTimer(self)
+                self._service_sweep_timer.setInterval(30000)
+                self._service_sweep_timer.timeout.connect(self._on_service_sweep)
+                self._service_sweep_timer.start()
         except Exception:
             logger.exception("[TabManagerWindow] 活动会话条初始化失败")
+
+    def _on_service_sweep(self) -> None:
+        """定时清理：释放超过冷却 TTL 的无引用会话运行时（主线程执行释放钩子）。"""
+        try:
+            from app.core.conversation.service import ConversationService
+
+            ConversationService.get_instance().sweep()
+        except Exception:
+            logger.exception("[TabManagerWindow] 会话运行时冷却回收失败")
 
     def _on_service_activity_changed(self, session_id, row) -> None:
         """ConversationService 活动表监听（可能来自 worker 线程）→ 投回主线程 UI 槽。"""

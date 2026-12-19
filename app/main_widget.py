@@ -3133,6 +3133,10 @@ class OpenAIChatToolWindow(ToolWindow):
         if hasattr(self, "_project_label"):
             self._project_label.setText(resolved_project)
         self._current_session_id = session.session_id
+        try:
+            self.backend.bind_ui_session(session.session_id, session)
+        except Exception as exc:  # noqa: BLE001 - 绑定失败不拦分支会话
+            logger.warning(f"[UnifiedSession] 分支会话绑定 UI 失败: {exc}")
         self._load_agent_list()
 
         # 清空聊天区域
@@ -12078,8 +12082,8 @@ class OpenAIChatToolWindow(ToolWindow):
             # 保证 set_current_agent → set_team_context 写入正确成员名。
             team_agent = getattr(self, "_team_agent_name", "") or ""
             self._current_agent = team_agent or getattr(self, "_current_agent", "build")
+            self.backend.set_current_agent(self._current_agent)
             if self.backend.chat_engine:
-                self.backend.set_current_agent(self._current_agent)
                 logger.info(
                     f"[_load_agent_list] No button group, synced ChatEngine._current_agent = {self._current_agent}"
                 )
@@ -12120,9 +12124,9 @@ class OpenAIChatToolWindow(ToolWindow):
                     self._current_agent = agents[0].name if agents else "build"
                     self._update_agent_button_style(self._current_agent)
 
-            # 同步 ChatEngine 的 agent
+            # 同步 ChatEngine 的 agent（引擎未就绪时 backend 先记录，建引擎时同步）
+            self.backend.set_current_agent(self._current_agent)
             if self.backend.chat_engine:
-                self.backend.set_current_agent(self._current_agent)
                 logger.info(f"[_load_agent_list] Synced ChatEngine._current_agent = {self._current_agent}")
 
             self._suppress_agent_intro = False
@@ -12400,6 +12404,11 @@ class OpenAIChatToolWindow(ToolWindow):
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
+        # [统一会话] 新会话绑定 UI（组件就绪时立即建该会话 runner 引擎）
+        try:
+            self.backend.bind_ui_session(session.session_id, session)
+        except Exception as exc:  # noqa: BLE001 - 绑定失败不拦新建会话
+            logger.warning(f"[UnifiedSession] 新建会话绑定 UI 失败: {exc}")
         if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
             host._sync_team_tray()
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
@@ -12497,6 +12506,12 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 关键修复：同步 _current_session_id 与实际显示的会话
         self._current_session_id = session.session_id
+        # [统一会话] UI 绑定当前会话：组件就绪时切/建该会话 runner 引擎；
+        # 切走会话由 backend 自动转无头继续流（不停止其 run）。
+        try:
+            self.backend.bind_ui_session(session.session_id, session)
+        except Exception as exc:  # noqa: BLE001 - 绑定失败不拦会话显示
+            logger.warning(f"[UnifiedSession] 绑定 UI 会话失败: {exc}")
         if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
             host._sync_team_tray()
 
@@ -21784,29 +21799,14 @@ class OpenAIChatToolWindow(ToolWindow):
         if not session_id:
             return
 
-        # 🐛 修复（保存顺序）：先停止流式并应用中断消息，再保存当前会话。
-        # 原实现先 _save_current_session_to_history() 再 stop_streaming()——
-        # 保存的是旧消息（缺最后 partial 回复），且 stop 后 _on_finalize_complete
-        # 会被下方 _session_switched 哨兵拦截，中断消息永久丢失。
-        if self._is_streaming and self.backend.chat_engine:
-            # 与 _create_new_session / _stop_stream_for_actions 对齐：
-            # 接收 stop_streaming 返回值应用回 session + 复位 AI 状态（否则
-            # TabPanel 边框停留在 streaming 动画，stop 后 _on_worker_finished
-            # 因 is_streaming=False 忽略 stream_finished，idle 永不触发）。
+        # [统一会话] 切走不停止旧会话的 run：UI 绑定切走后旧会话自动转无头继续流
+        # （事件照常发布到统一服务与活动表 + 无头落盘），切回时由
+        # _resume_session_stream_ui 重挂 UI 回调并重建流式卡片状态。
+        # 这里只复位本窗口的流式展示状态（旧会话引擎保持运行）。
+        if self._is_streaming or self._ai_state != "idle":
             self._set_ai_state("idle")
-            try:
-                # [PERF] UI 主线程热路径：短超时预算。executor 注释自证实测主线程
-                # 阻塞可达 4s（默认 3000+1000），Stop hook（command 类型默认 30s）
-                # 跑完前 wait 一直卡。500ms 内未退出转 requestInterruption+延迟清理。
-                interrupted = self.backend.stop_streaming(timeout_ms=500)
-                if interrupted:
-                    self._apply_interrupted_messages_to_session(interrupted)
-                    self._session_dirty = True
-            except Exception as e:
-                logger.warning(f"[MainWidget] 切换会话停止流式失败: {e}")
             self._is_streaming = False
-        elif self.backend.chat_engine:
-            self.backend.cleanup_worker()
+            self._toggle_send_stop(False)
 
         # 🛡️ 切换前保存当前会话：防止流式刚结束时用户立即切换会话，
         # _do_post_stream_cleanup 的延迟保存尚未触发导致 AI 回复丢失。
@@ -21872,6 +21872,7 @@ class OpenAIChatToolWindow(ToolWindow):
             if _wt_svc is not None:
                 _wt_svc.on_session_loaded(self, session_record)
             self._display_current_session(history_first_paint=True)
+            self._resume_session_stream_ui(session_id)
             self._release_inactive_session_messages()
         else:
             # fallback: session_id 不在 history_manager 中，尝试 SessionManager
@@ -21879,9 +21880,48 @@ class OpenAIChatToolWindow(ToolWindow):
                 if session.session_id == session_id:
                     self.backend.switch_session(i)
                     self._display_current_session(history_first_paint=True)
+                    self._resume_session_stream_ui(session_id)
                     self._release_inactive_session_messages()
                     return
             logger.warning(f"未找到 session_id: {session_id}")
+
+
+    def _resume_session_stream_ui(self, session_id: str) -> bool:
+        """切回后台运行中的会话：重挂 UI 回调（backend.bind_ui_session 自动完成）
+        并重建流式卡片状态（卡片 / 按钮 / AI 状态 / 哨兵）。返回是否处于流式中。"""
+        if getattr(self, "_is_destroyed", False):
+            return False
+        runner = None
+        try:
+            runner = self.backend.session_runner(session_id)
+        except Exception:  # noqa: BLE001 - 查询失败按非流式处理
+            runner = None
+        if runner is None or not getattr(runner, "busy", False):
+            return False
+        self._session_switched = False
+        self._is_streaming = True
+        if self._response_start_time is None:
+            self._response_start_time = time.time()
+        self._set_ai_state("streaming")
+        self._toggle_send_stop(True)
+        self._processed_tool_result_ids = set()
+        self._tool_card_map.clear()
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        tail = session.messages[-1] if (session is not None and session.messages) else None
+        card = None
+        if tail is not None and tail.get("role") in ("assistant", "tool"):
+            card = self._find_latest_assistant_card()
+        if card is None or _is_sip_deleted(card):
+            try:
+                card = self._append_assistant_message(scroll=True)
+            except Exception as exc:  # noqa: BLE001 - 占位卡失败不拦流式状态
+                logger.warning(f"[UnifiedSession] 重建流式占位卡失败: {exc}")
+                card = None
+        self._current_assistant_card = card
+        if card is not None:
+            with contextlib.suppress(Exception):
+                card.start_streaming_anim()
+        return True
 
     def _load_input_history(self, retry: int = 0):
         """从数据库加载输入历史到输入框
