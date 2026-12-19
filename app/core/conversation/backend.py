@@ -18,6 +18,7 @@ import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QObject, QThreadPool, pyqtSignal, QTimer
 
+from app.core.conversation import events as ev
 
 # Auto-compact 防重复触发冷却（秒）
 _AUTO_COMPACT_COOLDOWN = 30.0
@@ -327,6 +328,8 @@ class ChatBackend(QObject):
         self._window_id: str = window_id
         # 当前流所属会话快照。窗口切换会话后，迟到的工具事件仍归到原流。
         self._activity_session = None
+        # 统一服务事件桥的流所属会话（ConversationService.publish 的 session_id 来源）
+        self._service_session = None
 
         # 核心组件（后端自己创建）
         self._session_manager: Optional[SessionManager] = None
@@ -1033,6 +1036,144 @@ class ChatBackend(QObject):
         "content_received": "stream_chunk",
     }
 
+    # 需要同步进统一会话服务（ConversationService：活动表 + per-session 订阅）的引擎回调名。
+    _SERVICE_BRIDGE_EVENTS: frozenset = frozenset(
+        {
+            "stream_started",
+            "content_received",
+            "reasoning_content_received",
+            "tool_call_started",
+            "tool_result_received",
+            "question_asked",
+            "permission_approval_requested",
+            "stream_finished",
+            "error",
+            "messages_updated",
+            "context_updated",
+        }
+    )
+
+    def _wrap_service_bridge(self, name: str, callback: Callable) -> Callable:
+        """把引擎回调再包一层：事件先发布到 ConversationService，再跑原 UI 回调。"""
+        if name not in self._SERVICE_BRIDGE_EVENTS:
+            return callback
+
+        def bridged(*args, **kwargs):
+            try:
+                self._publish_service_event(name, args)
+            except Exception as exc:  # 统一服务异常绝不能影响主流程
+                logger.debug(f"[ChatBackend] 统一服务事件发布失败 {name}: {exc}")
+            return callback(*args, **kwargs)
+
+        return bridged
+
+    def _service_session_id(self) -> str:
+        session = getattr(self, "_service_session", None)
+        if session is None and self._session_manager is not None:
+            try:
+                session = self.get_current_session()
+            except Exception:
+                session = None
+        return str(getattr(session, "session_id", "") or "") if session is not None else ""
+
+    def _publish_service_event(self, name: str, args: tuple) -> None:
+        """把引擎回调事件投影到 ConversationService（活动表状态 + 会话订阅事件流）。"""
+        from app.core.conversation.service import ConversationService
+
+        svc = ConversationService.get_instance()
+        if name == "stream_started":
+            session = self.get_current_session()
+            if session is None:
+                return
+            self._service_session = session
+            svc.publish(
+                session.session_id,
+                ev.STREAM_STARTED,
+                {
+                    "title": str(getattr(session, "name", "") or ""),
+                    "project": str(self._current_project or ""),
+                },
+            )
+            return
+        sid = self._service_session_id()
+        if not sid:
+            return
+        if name == "content_received":
+            svc.publish(sid, ev.STREAM_CHUNK, {"text": args[0] if args else ""})
+        elif name == "reasoning_content_received":
+            svc.publish(sid, ev.REASONING, {"text": args[0] if args else ""})
+        elif name == "tool_call_started":
+            svc.publish(
+                sid,
+                ev.TOOL_STARTED,
+                {
+                    "call_id": args[0] if len(args) > 0 else "",
+                    "name": args[1] if len(args) > 1 else "",
+                    "arguments": args[2] if len(args) > 2 else {},
+                },
+            )
+        elif name == "tool_result_received":
+            svc.publish(
+                sid,
+                ev.TOOL_FINISHED,
+                {
+                    "call_id": args[0] if len(args) > 0 else "",
+                    "name": args[1] if len(args) > 1 else "",
+                },
+            )
+        elif name == "permission_approval_requested":
+            svc.publish(
+                sid,
+                ev.PERMISSION_REQUESTED,
+                {
+                    "call_id": args[0] if len(args) > 0 else "",
+                    "name": args[1] if len(args) > 1 else "",
+                    "arguments": args[2] if len(args) > 2 else {},
+                },
+            )
+        elif name == "question_asked":
+            questions = args[1] if len(args) > 1 else None
+            text = ""
+            first = questions[0] if isinstance(questions, list) and questions else None
+            if isinstance(first, dict):
+                text = str(first.get("question") or first.get("text") or first.get("title") or "")
+            elif first is not None:
+                text = str(first)
+            svc.publish(sid, ev.QUESTION_REQUESTED, {"question": text})
+        elif name == "stream_finished":
+            self._service_session = None
+            svc.publish(sid, ev.RUN_FINISHED, {"ok": True})
+        elif name == "error":
+            message = str(args[0]) if args else ""
+            self._service_session = None
+            svc.publish(sid, ev.ERROR, {"message": message})
+            svc.publish(sid, ev.RUN_FINISHED, {"ok": False, "error": message})
+        elif name == "messages_updated":
+            svc.publish(sid, ev.MESSAGES_UPDATED)
+        elif name == "context_updated":
+            svc.publish(
+                sid,
+                ev.CONTEXT_UPDATED,
+                {
+                    "token_count": args[0] if len(args) > 0 else 0,
+                    "limit": args[1] if len(args) > 1 else 0,
+                },
+            )
+
+    def _publish_service_decision(self, tool_call_id: str, approved: bool) -> None:
+        """权限决策回传后把 waiting_answer 恢复为 running。"""
+        try:
+            sid = self._service_session_id()
+            if not sid:
+                return
+            from app.core.conversation.service import ConversationService
+
+            ConversationService.get_instance().publish(
+                sid, ev.PERMISSION_DECIDED, {"call_id": str(tool_call_id or ""), "approved": bool(approved)}
+            )
+        except Exception as exc:
+            logger.debug(f"[ChatBackend] 权限决策事件发布失败: {exc}")
+
     def _wrap_trace_callback(self, name: str, callback: Callable) -> Callable:
         """把引擎回调包一层：原回调照跑，之后把事件 emit 到同名 Qt 信号。"""
         arity = self._TRACE_SIGNAL_ARITY.get(name)
@@ -1163,6 +1304,7 @@ class ChatBackend(QObject):
 
     def set_callback(self, name: str, callback: Callable):
         """设置回调（代理到 ChatEngine），并顺带把事件转发到同名 Qt 信号。"""
+        callback = self._wrap_service_bridge(name, callback)
         callback = self._wrap_trace_callback(name, callback)
         if self._chat_engine:
             self._chat_engine.set_callback(name, callback)
@@ -1173,7 +1315,10 @@ class ChatBackend(QObject):
 
     def set_all_callbacks(self, callbacks: Dict[str, Callable]):
         """批量设置回调（同样会包装出事件转发）"""
-        wrapped = {name: self._wrap_trace_callback(name, cb) for name, cb in callbacks.items()}
+        wrapped = {
+            name: self._wrap_trace_callback(name, self._wrap_service_bridge(name, cb))
+            for name, cb in callbacks.items()
+        }
         if self._chat_engine:
             for name, callback in wrapped.items():
                 self._chat_engine.set_callback(name, callback)
@@ -1396,6 +1541,7 @@ class ChatBackend(QObject):
             logger.warning(f"[Permission] 决策丢弃：engine 未就绪 id={tool_call_id}")
             return False
         self._chat_engine.approve_tool_permission(tool_call_id, auto_allow, session_allow)
+        self._publish_service_decision(tool_call_id, True)
         return True
 
     def deny_tool_permission(self, tool_call_id: str, reason: str = ""):
@@ -1404,6 +1550,7 @@ class ChatBackend(QObject):
             logger.warning(f"[Permission] 拒绝被丢弃：engine 未就绪 id={tool_call_id}")
             return False
         self._chat_engine.deny_tool_permission(tool_call_id, reason)
+        self._publish_service_decision(tool_call_id, False)
         return True
 
     def decide_tool_permission(self, tool_call_id: str, decision: str, remember: str = "", reason: str = "") -> bool:
@@ -1418,12 +1565,21 @@ class ChatBackend(QObject):
             )
             return False
         self._chat_engine.decide_tool_permission(tool_call_id, decision, remember, reason)
+        self._publish_service_decision(tool_call_id, decision == "allow")
         return True
 
     def provide_question_answer(self, answer: str):
         """提供问题答案"""
         if self._chat_engine:
             self._chat_engine.provide_question_answer(answer)
+            try:
+                sid = self._service_session_id()
+                if sid:
+                    from app.core.conversation.service import ConversationService
+
+                    ConversationService.get_instance().publish(sid, ev.QUESTION_ANSWERED, {"answer": str(answer or "")})
+            except Exception as exc:
+                logger.debug(f"[ChatBackend] 问答事件发布失败: {exc}")
 
     def withdraw_interject(self, text: str, *, turn_id: str | None = None) -> int:
         """从 hook 队列摘除尚未被 worker 消费的插话（撤回/删除幽灵插话卡）
@@ -1814,6 +1970,7 @@ class ChatBackend(QObject):
         from app.core.conversation.activity_feed import publish
 
         self._activity_session = None
+        self._service_session = None
         publish(self._window_id, session, event_type)
 
     def delete_session(self, index: int) -> bool:
