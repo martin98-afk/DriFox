@@ -27756,6 +27756,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
         self._sync_dialog_title()
+        # 通知历史页 / 欢迎卡 / 其他窗口刷新标题
+        self._notify_history_data_changed()
 
     @classmethod
     def _on_app_about_to_quit(cls):
