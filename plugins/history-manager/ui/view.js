@@ -22,6 +22,7 @@ const teams = new Set();
 const teamKey = row => JSON.stringify([row.project, row.team]);
 let prefs = {};
 let query = '';
+let appliedQuery = null;
 let visualRevision = 0;
 let exitingProject = null;
 let exitingRows = [];
@@ -137,16 +138,18 @@ function report(error) {
 function sameTreeItem(a, b) {
     if (a === b) return true;
     if (!a || !b) return false;
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    if (aKeys.length !== bKeys.length) return false;
-    return aKeys.every(key => {
+    let count = 0;
+    for (const key in a) {
+        count += 1;
         if (!Object.hasOwn(b, key)) return false;
-        if (key !== 'members') return Object.is(a[key], b[key]);
-        const left = a.members || [];
-        const right = b.members || [];
-        return left.length === right.length && left.every((member, i) => sameTreeItem(member, right[i]));
-    });
+        if (key === 'members') {
+            const left = a.members || [];
+            const right = b.members || [];
+            if (left.length !== right.length || !left.every((m, i) => sameTreeItem(m, right[i]))) return false;
+        } else if (!Object.is(a[key], b[key])) return false;
+    }
+    for (const key in b) count -= 1;
+    return count === 0;
 }
 
 async function moveChat(item, project) {
@@ -245,11 +248,11 @@ function matches(...fields) {
 function pushChatRows(result, rows) {
     for (const row of rows) {
         if (!row.team) {
-            result.push(row);
+            result.push({...row, kind:'history'});
             continue;
         }
         const opened = teams.has(teamKey(row)) || Boolean(query);
-        result.push({...row, opened, selected:row.selected && !opened});
+        result.push({...row, kind:'history', opened, selected:row.selected && !opened});
         if (opened) {
             for (const member of row.members) {
                 result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name});
@@ -341,6 +344,7 @@ function draw() {
     const filtered = state.filter !== state.filterAll;
     const rows = archive
         ? state.rows.filter(r => (!filtered || r.project === state.filter) && matches(r.title, r.desc))
+            .map(r => ({...r, kind:'archived'}))
         : treeRows();
     if (archive) rows.unshift({id:'archive', kind:'label', title:'已归档'});
     if (rows.length === 1) rows.push({id:'none',kind:'empty',title:query ? '没有匹配的会话' :
@@ -351,11 +355,78 @@ function draw() {
     host.style.setProperty('--row-height', height + 'px');
     const previousKeys = new Set(list.items.map(item => item.kind + ':' + item.id));
     list.update(rows.map(item => previousKeys.has(item.kind + ':' + item.id) ? item : {...item, entering:true}), height);
-    for (const node of host.querySelectorAll('[data-fit]')) node.dataset.query = query;
+    // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
+    if (appliedQuery !== query) {
+        appliedQuery = query;
+        for (const node of host.querySelectorAll('[data-fit]')) node.dataset.query = query;
+    }
+}
+
+const formatMeta = meta => (meta || '').replace('分钟前','分').replace('小时前','时').replace('天前','天');
+
+// 行结构键：这些字段变化会改变 DOM 结构（图标/按钮/类名），需整行重建；
+// 其余字段（title/meta/state/selected/opened/members 数量）走增量更新。
+function rowShape(item) {
+    if (item.kind === 'member') return ['member', item.id, item.project || '', item.name || ''].join('|');
+    return ['chat', item.kind, item.id, item.team || '', item.path || '', item.flat ? 1 : 0,
+        item.pinned ? 1 : 0, item.project || ''].join('|');
+}
+
+function setRowState(node, b, parts, item) {
+    if (parts.state !== item.state) {
+        parts.state = item.state;
+        if (parts.stateBadge) { parts.stateBadge.remove(); parts.stateBadge = null; }
+        const badge = stateBadge(item.state);
+        if (badge) { b.insertBefore(badge, parts.caption); parts.stateBadge = badge; }
+    }
+    const selected = !!item.selected;
+    if (parts.selected !== selected) {
+        parts.selected = selected;
+        node.classList.toggle('current', selected);
+        if (selected) b.setAttribute('aria-current', 'true');
+        else b.removeAttribute('aria-current');
+    }
+}
+
+function updateRow(node, item) {
+    const parts = node._parts;
+    if (!parts) return false;
+    const b = parts.b;
+    if (parts.kind === 'member') {
+        const tip = [item.name, item.desc].filter(Boolean).join(' · ');
+        if (b.title !== tip) b.title = tip;
+        setRowState(node, b, parts, item);
+        return true;
+    }
+    if (parts.title !== item.title) {
+        parts.title = item.title;
+        parts.captionText.textContent = item.title;
+        parts.captionText.dataset.full = item.title;
+        parts.captionText._fitSig = '';
+        if (node._slide) stopCaptionSlide(node);
+    }
+    const tip = [item.title, item.project, item.branch, item.desc].filter(Boolean).join(' · ');
+    if (b.title !== tip) b.title = tip;
+    const meta = formatMeta(item.meta);
+    if (parts.time.textContent !== meta) parts.time.textContent = meta;
+    setRowState(node, b, parts, item);
+    if (item.team) {
+        const opened = String(!!item.opened);
+        if (b.getAttribute('aria-expanded') !== opened) b.setAttribute('aria-expanded', opened);
+        const count = (item.members ? item.members.length : 0) + ' 人';
+        if (parts.memberCount && parts.memberCount.textContent !== count) parts.memberCount.textContent = count;
+    }
+    return true;
 }
 
 function renderRow(node, item) {
+    const prev = node._item;
+    if (prev && node._parts && !item.entering && !item.exiting && !prev.entering && !prev.exiting &&
+        prev.kind === item.kind && rowShape(prev) === rowShape(item) && updateRow(node, item)) {
+        return;
+    }
     node.textContent = '';
+    node._parts = null;
     node.oncontextmenu = null;
     node.onpointerdown = null;
     node.onmouseenter = null;
@@ -419,6 +490,8 @@ function renderRow(node, item) {
             b.setAttribute('aria-current','true');
         }
         node.append(b);
+        node._parts = {kind:'member', b, caption: b.querySelector('.caption'),
+            stateBadge: memberState, state: item.state, selected: !!item.selected};
     } else {
         renderChat(node,item);
     }
@@ -477,19 +550,23 @@ function chatActions(item) {
 }
 
 function renderChat(node,item) {
+    // 增量更新不重建节点：点击/右键时从 node._item 取最新数据（kit.list 渲染后回写）
+    const current = () => node._item || item;
     const b = control(item.title, item.pinned ? 'pin' : item.team ? 'team' : null, () => {
-        if (item.team) {
-            const key = teamKey(item);
+        const cur = current();
+        if (cur.team) {
+            const key = teamKey(cur);
             if (query) { search.set(''); query = ''; }
-            if (item.opened) teams.delete(key);
+            if (cur.opened) teams.delete(key);
             else teams.add(key);
             draw();
-        } else if (item.path) chatMenu(b,item);
-        else act('select',{session_id:item.id});
+        } else if (cur.path) chatMenu(b, cur);
+        else act('select',{session_id:cur.id});
     }, item.pinned || item.path || item.flat ? 'pick' : 'pick indent');
     b.title = [item.title,item.project,item.branch,item.desc].filter(Boolean).join(' · ');
     const caption = el('span', 'caption');
-    caption.append(fit(item.title, 'caption-text', true));
+    const captionText = fit(item.title, 'caption-text', true);
+    caption.append(captionText);
     b.replaceChild(caption, b.lastChild);
     const runState = stateBadge(item.state);
     if (runState) b.insertBefore(runState, b.querySelector('.caption'));
@@ -497,18 +574,23 @@ function renderChat(node,item) {
         node.classList.add('current');
         b.setAttribute('aria-current','true');
     }
+    let memberCount = null;
     if (item.team) {
         b.classList.add('team');
         b.setAttribute('aria-expanded', String(item.opened));
-        b.append(el('span','member-count',item.members.length+' 人'), icon('chevron',12));
+        memberCount = el('span','member-count',item.members.length+' 人');
+        b.append(memberCount, icon('chevron',12));
     }
     const side = el('div', 'chat-side');
-    side.append(el('span', 'time', item.meta.replace('分钟前','分').replace('小时前','时').replace('天前','天')));
+    const time = el('span', 'time', formatMeta(item.meta));
+    side.append(time);
     side.append(chatActions(item));
     node.append(b, side);
+    node._parts = {kind:'chat', b, caption, captionText, stateBadge: runState, state: item.state,
+        time, title: item.title, selected: !!item.selected, memberCount};
     node.onmouseenter = () => startCaptionSlide(node);
     node.onmouseleave = () => stopCaptionSlide(node);
-    node.oncontextmenu = e => {e.preventDefault(); e.stopPropagation(); chatMenu({x:e.clientX, y:e.clientY}, item);};
+    node.oncontextmenu = e => {e.preventDefault(); e.stopPropagation(); chatMenu({x:e.clientX, y:e.clientY}, current());};
 }
 
 // ── 项目拖拽排序（类似 Codex：浮动行跟随指针 + 蓝色插入指示线）──
