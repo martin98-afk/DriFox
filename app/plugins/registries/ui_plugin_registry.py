@@ -3801,6 +3801,18 @@ class UIPluginRegistry:
         card_info = self._floating_cards.get(card_id)
         if card_info is None:
             return
+        # 启动器卡片（metadata.launcher_command）：入口点击只执行插件命令
+        # （如浏览器每次都开一个新的独立浏览器页签），不创建/复用主卡片 tab
+        launcher = str((getattr(card_info, "metadata", None) or {}).get("launcher_command") or "")
+        if launcher:
+            spec = self._ui_commands.get(launcher)
+            handler = spec[1] if spec else None
+            if callable(handler):
+                try:
+                    handler("")
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[UIPluginRegistry] 启动器命令执行失败 ({launcher}): {e}")
+                return
 
         # right 容器卡片 → 工作台动态 tab 页（Tab 模式；宿主无工作台时回退旧路径）
         panel = getattr(host, "workbench_panel", None) if host is not None else None
@@ -4270,6 +4282,7 @@ class UIPluginRegistry:
             "scope": scope,
             "close_cb": close_cb,
         }
+        self._inject_plugin_tab_context(widget, panel, plugin_name)
         self._plugin_tabs[key] = entry
         self._plugin_tab_owners.setdefault(plugin_name, set()).add(key)
         if scope:
@@ -4285,7 +4298,37 @@ class UIPluginRegistry:
             plugin_name=plugin_name,
         )
         self._plugin_tabs_mounted.add(key)
+        if activate:
+            show_card = getattr(widget, "show_card", None)
+            if callable(show_card):
+                try:
+                    show_card()
+                except Exception:
+                    pass
         return True
+
+    def _inject_plugin_tab_context(self, widget: Any, panel: Any, plugin_name: str) -> None:
+        """动态页签 widget 按面板页上下文注入 provider（对齐插件页/卡片页）"""
+        try:
+            builder = getattr(panel, "_build_page_context", None)
+            ctx = builder(plugin_name) if callable(builder) else {}
+            if not isinstance(ctx, dict):
+                ctx = {}
+        except Exception:
+            ctx = {}
+        if not ctx:
+            return
+        provider = ctx.get("context_provider")
+        try:
+            setter = getattr(widget, "set_context_provider", None)
+            if callable(setter) and callable(provider):
+                setter(provider)
+                return
+            set_context = getattr(widget, "set_context", None)
+            if callable(set_context):
+                set_context(ctx)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[UIPluginRegistry] 动态页签上下文注入失败 ({plugin_name}): {e}")
 
     def close_workbench_plugin_tab(self, plugin_name: str, tab_id: str) -> bool:
         """关闭插件自己的动态页签（plugin 主动调用，如预览页返回钮）"""

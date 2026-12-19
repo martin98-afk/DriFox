@@ -138,14 +138,8 @@ def _open_in_browser(url: Any) -> bool:
 
     url = _normalize_to_str(url) if url else url
     try:
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-        from .browser_window import reveal_browser
+        from .browser_window import open_browser_tab
         from .url_bar import normalize_url
-
-        registry = UIPluginRegistry.get_instance()
-        if "browser" not in getattr(registry, "_floating_cards", {}):
-            logger.warning(f"[browser-redirect] browser 卡片未注册，回退系统浏览器: {url}")
-            return False  # 浏览器插件未注册 → 回退系统浏览器
 
         # http/https 走 normalize_url（地址栏 URL 规范化），file:// 直接用
         if url and url.lower().startswith("file://"):
@@ -153,12 +147,9 @@ def _open_in_browser(url: Any) -> bool:
         else:
             target = normalize_url(url) or url
 
-        # 确保浏览器卡片可见（已可见则不重复触发 toggle 关闭）
-        card = reveal_browser()
-        if card is None:
-            logger.warning(f"[browser-redirect] 浏览器卡片实例不可用，回退系统浏览器: {url}")
+        if open_browser_tab(target) is None:
+            logger.warning(f"[browser-redirect] 浏览器页签不可用，回退系统浏览器: {url}")
             return False
-        card._new_tab(target)  # 总是新开标签页
         logger.info(f"[browser-redirect] 已在内置浏览器新标签打开: {target}")
         return True
     except Exception:

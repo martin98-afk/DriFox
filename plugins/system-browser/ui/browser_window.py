@@ -107,7 +107,27 @@ def browser_cards():
     return cards
 
 
+def open_browser_tab(url="", provider=None):
+    """打开一个新的独立浏览器页签（工作台动态页签，不复用现有页签）；失败返回 None"""
+    wb = _workbench_api()
+    if wb is None:
+        return None
+    tab_id = f"page-{secrets.token_hex(4)}"
+    card = BrowserWindowCard(tab_id=tab_id, url=url or "")
+    if provider is not None:
+        card.set_context_provider(provider)
+    try:
+        ok = bool(wb["open_tab"](tab_id, card.tab_title(), card, activate=True))
+    except Exception:
+        ok = False
+    if not ok:
+        card.deleteLater()
+        return None
+    return card
+
+
 def reveal_browser():
+    """取当前可见/可激活的浏览器页签；没有则新开一个独立页签"""
     global _CURRENT_CARD
     card = _get_current_card()
     if card is not None:
@@ -117,10 +137,7 @@ def reveal_browser():
             return card
         if _CURRENT_CARD is card:
             _CURRENT_CARD = None
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-    UIPluginRegistry.get_instance().reveal_floating_card("browser")
-    return _get_current_card()
+    return open_browser_tab("")
 
 
 class BrowserWindowCard(QWidget):
@@ -281,13 +298,8 @@ class BrowserWindowCard(QWidget):
         if self.isVisible():
             return True
         if not self._wb_tab_id:
-            try:
-                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-                UIPluginRegistry.get_instance().reveal_floating_card("browser")
-                return self.isVisible()
-            except Exception:
-                return False
+            # 所有浏览器页签都是动态页签（无 _wb_tab_id 的旧主卡片不再走直连注册表）
+            return False
         wb = _workbench_api()
         if wb is None:
             return False
@@ -326,19 +338,8 @@ class BrowserWindowCard(QWidget):
 
     def _new_tab(self, url=""):
         """新建浏览器标签页：在工作台开一个独立页签（无工作台/隐身窗口时当前页打开）"""
-        if not self.private:
-            wb = _workbench_api()
-            if wb is not None:
-                tab_id = f"page-{secrets.token_hex(4)}"
-                card = BrowserWindowCard(tab_id=tab_id, url=url or "")
-                if self._context_provider is not None:
-                    card.set_context_provider(self._context_provider)
-                try:
-                    if wb["open_tab"](tab_id, card.tab_title(), card, activate=True):
-                        return True
-                except Exception:
-                    pass
-                card.deleteLater()
+        if not self.private and open_browser_tab(url or "", provider=self._context_provider) is not None:
+            return True
         return self._open_in_place(url)
 
     def _open_in_place(self, url=""):
@@ -975,13 +976,16 @@ class BrowserWindowCard(QWidget):
 
     @staticmethod
     def handle_browser_command(args):
-        if card := reveal_browser():
-            card._navigate_to_url(args or "")
+        url = args or ""
+        if open_browser_tab(url) is not None:
+            return
+        card = _get_current_card()
+        if card is not None:
+            card._navigate_to_url(url)
 
     @staticmethod
     def handle_browser_new(args):
-        if card := reveal_browser():
-            card._new_tab()
+        return open_browser_tab(args or "")
 
     @staticmethod
     def handle_browser_devtools(args):

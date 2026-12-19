@@ -78,6 +78,36 @@ def test_open_update_close_and_scope_projection(qapp):
         reg.reset()
 
 
+def test_launcher_command_runs_instead_of_card_tab(qapp):
+    """metadata.launcher_command：点击入口执行插件命令（每次新开独立页签），不建主卡片 tab。"""
+    reg = UIPluginRegistry.get_instance()
+    reg.reset()
+    reg = UIPluginRegistry.get_instance()
+    host = _Host()
+    panel = WorkbenchPanel(host)
+    host.workbench_panel = panel
+    try:
+        calls = []
+        reg.register_ui_command("probe-launch", "探针启动器", lambda args="": calls.append(args), owner="demo")
+        reg.register_floating_card(
+            plugin_name="demo",
+            card_id="probe-launcher",
+            widget_class=QWidget,
+            container="right",
+            title="演示",
+            metadata={"launcher_command": "probe-launch"},
+        )
+        reg._resolve_global_host = lambda: host
+        reg._show_floating_card("probe-launcher")
+        assert calls == [""]
+        assert not panel.has_card_tab("probe-launcher")
+        assert "probe-launcher" not in reg._workbench_card_tabs
+    finally:
+        host.deleteLater()
+        panel.deleteLater()
+        reg.reset()
+
+
 def test_on_close_can_veto_and_plugin_close(qapp):
     reg = UIPluginRegistry.get_instance()
     reg.reset()

@@ -263,12 +263,27 @@ class WorktreeService:
         cls._branch_cache.clear()
         cls._branch_cache_ts.clear()
 
+    @staticmethod
+    def refresh_composer_entries(mw: Any) -> None:
+        """工作目录 / 临时态变化后重算输入托盘插件条目（如「独立工作树」的 git 显隐）"""
+        try:
+            tray = getattr(mw, "_project_tray", None)
+            parent = tray.parentWidget() if tray is not None else None
+            notify = getattr(parent, "notify_entries_refresh", None)
+            if callable(notify):
+                notify()
+        except Exception:
+            pass
+
     def update_branch(self, mw: Any) -> None:
         """刷新分支标签（原 main_widget._update_branch 迁入）。
 
         检测状态（request_id/signals）挂在 per-window 的 BranchChip 上，
         窗口销毁随之回收，服务单例无 per-window 残留。
         """
+        # _sync_working_directory 末尾调用本方法：此时工作目录已落定，
+        # 重算托盘插件条目显隐（独立工作树：无 git / 临时会话时隐藏）
+        self.refresh_composer_entries(mw)
         bw = getattr(mw, "_branch_widget", None)
         if bw is None:
             return

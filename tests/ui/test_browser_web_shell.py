@@ -74,7 +74,9 @@ def test_web_tabs_and_private_window(browser, qtbot):
     assert shell("document.getElementById('address').value") == card.current_url()
     shell("document.getElementById('star').click()")
     qtbot.waitUntil(lambda: bool(card._records.get("bookmarks")))
-    shell("document.querySelector('[data-act=new]').click()")
+    # 外框不再保留自己的新建标签页按钮；新标签 = 新工作台页签
+    assert shell("document.querySelector('[data-act=new]') === null")
+    card._new_tab("")
     # 新标签 = 新工作台页签（新 BrowserWindowCard），当前页切过去
     qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 2)
     second = _get_current_card()

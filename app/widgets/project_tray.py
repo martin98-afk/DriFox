@@ -225,7 +225,7 @@ class _ProjectMenu(TrayMenu):
             layout.addWidget(action)
             if text == "临时会话":
                 self.temporary_action = action
-                action.setToolTip("在独立标签页中开始临时会话，对话不进入历史")
+                action.setToolTip("切换为临时会话（不进入历史）")
             elif tray.temporary:
                 action.hide()
 

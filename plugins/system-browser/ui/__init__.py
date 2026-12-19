@@ -47,7 +47,11 @@ def register_ui(registry):
         container="right",
         title="浏览器",
         default_visible=False,
-        metadata={"primary_entry": {"kind": "sidebar", "icon_path": str(Path(__file__).parents[1] / "icon.svg")}},
+        metadata={
+            "primary_entry": {"kind": "sidebar", "icon_path": str(Path(__file__).parents[1] / "icon.svg")},
+            # 入口（开始页网格 / 侧栏）不是常驻主卡片：每次点击都开一个独立浏览器页签
+            "launcher_command": "browser",
+        },
     )
     install_redirect()
     register = caps_for("mcp.register", surface="ui")

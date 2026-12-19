@@ -302,6 +302,15 @@ def _perform_on_ui(op, args):
     if op not in _LABELS:
         return {"ok": False, "error": "未知操作"}
     if card is None or not card.isVisible():
+        if op == "new_tab":
+            from .browser_window import open_browser_tab
+
+            new_card = open_browser_tab(str(args.get("url") or ""))
+            if new_card is None:
+                return {"ok": False, "error": "浏览器无法打开"}
+            new_card.activity.insert(0, datetime.now().strftime("%H:%M:%S") + "   " + _LABELS[op])
+            del new_card.activity[10:]
+            return {"ok": True}
         card = reveal_browser()
     if card is None:
         return {"ok": False, "error": "浏览器无法打开"}

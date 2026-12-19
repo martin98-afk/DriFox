@@ -23,7 +23,7 @@ def register_ui(registry):
                 state['id'] = value
             else:
                 legacy = _cap('config.read')
-                value = 'original' if legacy and not legacy('ui_compact_tool_area', True) else 'compact'
+                value = 'original' if legacy and not legacy('ui_compact_tool_area', True) else 'focus-summary'
                 choose(value)
                 return value
         return state['id']
