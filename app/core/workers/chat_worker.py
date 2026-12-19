@@ -1243,6 +1243,7 @@ class OpenAIChatWorker(QThread):
                     injected.append(m)
             for msg in injected:
                 msg.pop("_plugin_diff", None)
+                msg.pop("_delivery_session_id", None)
                 # pending 只是预写入插话的传输状态。真正进入 worker 消息流后清掉，
                 # 收尾合并时会用同一 _turn_id 替换会话里的预写入占位。
                 msg.pop("_interject_pending", None)
@@ -1536,9 +1537,24 @@ class OpenAIChatWorker(QThread):
                 except queue.Empty:
                     break
 
-            if msgs:
-                self._append_injected_messages_transactional(msgs, session_messages_target)
-                logger.debug(f"[HookManager] Injected {len(msgs)} pretool msgs from queue")
+            # 并发会话：异会话的 PreToolUse 输出放回队列，等本会话 worker 消费
+            deferred = [
+                m
+                for m in msgs
+                if m.get("_delivery_session_id") and m.get("_delivery_session_id") != self.session_id
+            ]
+            if deferred:
+                from app.core.conversation.backend import _requeue_hook_messages
+
+                _requeue_hook_messages(q, deferred)
+            deferred_ids = {id(m) for m in deferred}
+            own = [m for m in msgs if id(m) not in deferred_ids]
+            for m in own:
+                m.pop("_delivery_session_id", None)
+            if own:
+                self._append_injected_messages_transactional(own, session_messages_target)
+                logger.debug(f"[HookManager] Injected {len(own)} pretool msgs from queue")
+            msgs = own
             from app.core.conversation.backend import _ack_hook_messages
 
             _ack_hook_messages(q, len(msgs))

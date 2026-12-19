@@ -719,6 +719,13 @@ class ChatBackend(QObject):
                 else:
                     event_name = rest
 
+            # [并发] 触发会话归属：HookManager 用 thread-local 传触发 context（回调 5 参
+            # 拿不到 context），取 context.session_id，异步事件名里的 sid 兑底。
+            # 入队消息带 _delivery_session_id，worker 消费时按自身 session_id 过滤/requeue。
+            _finish_local = getattr(getattr(self, "_hook_manager", None), "_finish_local", None)
+            _hook_ctx = getattr(_finish_local, "context", None) or {}
+            source_session_id = str(_hook_ctx.get("session_id") or "") or async_session_id
+
             # BuildSystemPrompt hook 的输出已在 get_agent_system_prompt() 中直接注入 system prompt，
             # 不需要再通过队列注入到 assistant 消息中，跳过回调避免双重注入。
             if event_name == "BuildSystemPrompt":
@@ -762,11 +769,14 @@ class ChatBackend(QObject):
             # prompt hooks → 主队列
             if event_name == "PreToolUse":
                 hook_output = _format_hook_output(event_name, output, status_message)
-                _put_hook_message(self._pre_tool_message_queue, {
+                pre_msg = {
                     "role": "user",
                     "content": hook_output,
                     "_hook_event": event_name,
-                })
+                }
+                if source_session_id:
+                    pre_msg["_delivery_session_id"] = source_session_id
+                _put_hook_message(self._pre_tool_message_queue, pre_msg)
                 logger.debug("[HookManager] PreToolUse queued to pre-tool queue")
             elif is_prompt_hook or event_name in ("PostToolUse", "PluginChanged"):
                 hook_output = _format_hook_output(event_name, output, status_message)
@@ -778,6 +788,8 @@ class ChatBackend(QObject):
                 # 结构化 diff 随消息入队：worker 消费时批内合并，开关抵消（净零）整批不注入
                 if event_name == "PluginChanged" and diff:
                     msg["_plugin_diff"] = diff
+                if source_session_id:
+                    msg["_delivery_session_id"] = source_session_id
                 _put_hook_message(self._hook_message_queue, msg)
                 self._hook_messages_updated.emit()
                 logger.debug(f"[HookManager] Hook queued for worker: {event_name}")

@@ -357,6 +357,26 @@ class AgentThreadStore:
             (session_id,),
         )
 
+    def pending_session_ids(self):
+        """所有有未确认投递的会话 id（投递驱动要覆盖后台会话，不能只看当前会话）。"""
+        self.ensure()
+        rows = self.execute(
+            f"SELECT DISTINCT session_id FROM {self.inbox} "
+            "WHERE acknowledged=0 AND session_id<>'' ORDER BY session_id"
+        )
+        out = []
+        for row in rows or []:
+            if isinstance(row, dict):
+                sid = row.get("session_id", "")
+            else:
+                try:
+                    sid = row[0]
+                except Exception:
+                    sid = ""
+            if sid:
+                out.append(str(sid))
+        return out
+
     def claim(self, event_id):
         now = time.time()
         return (
