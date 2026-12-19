@@ -420,6 +420,17 @@ class SubAgentManager(QObject):
         self._stall_timer.setInterval(10000)  # 每 10 秒检查一次
         self._stall_timer.timeout.connect(self._check_stalled_tasks)
 
+    def _default_session_id(self) -> str:
+        """当前会话 id：优先 _active_session_id()（窗口当前会话），退回 _current_session_id。"""
+        try:
+            if self._active_session_id:
+                sid = str(self._active_session_id() or "")
+                if sid:
+                    return sid
+        except Exception:  # noqa: BLE001 - 取当前会话失败回退旧字段
+            pass
+        return str(self._current_session_id or "")
+
     def set_current_session_id(self, session_id: str):
         """设置当前会话 ID，用于会话隔离"""
         self._current_session_id = session_id
@@ -463,7 +474,7 @@ class SubAgentManager(QObject):
                 error,
                 logs or [],
                 summary or {},
-                session_id=session_id or self._current_session_id,
+                session_id=session_id or self._default_session_id(),
                 **({"event_logs": True} if self.thread_store is not None else {}),
             )
             return saved is not False
@@ -558,7 +569,7 @@ class SubAgentManager(QObject):
             agent_name = executor.agent_name
             task_description = executor.task_description
             logs = executor.get_logs()
-            task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
+            task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
             self._finished_tasks[task_id] = {
                 "result": "",
                 "error": error_msg,
@@ -1073,7 +1084,7 @@ class SubAgentManager(QObject):
                 DirectConnection 让回调直接在 executor 线程里执行，等待方即可被唤醒。
         """
         # 在任务创建时即锁定 session_id，不依赖后续的全局状态
-        task_session_id = session_id or self._current_session_id or (self._active_session_id() if self._active_session_id else "")
+        task_session_id = session_id or self._default_session_id()
 
         # 验证 agent 是否存在且是有效的子智能体类型
         agent = self._agent_manager.get_agent(agent_name)
@@ -1582,7 +1593,7 @@ class SubAgentManager(QObject):
                 tool_call_count = executor.tool_call_count
                 elapsed = int(time.time() - executor.start_time) if executor.start_time else 0
 
-                task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
+                task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
                 # 如果 _on_sub_agent_task_finished 已经写入过，避免覆盖已有字段
                 if task_id not in self._finished_tasks:
                     self._finished_tasks[task_id] = {
@@ -1640,7 +1651,7 @@ class SubAgentManager(QObject):
                 agent_name = executor.agent_name
                 task_description = executor.task_description
                 logs = executor.get_logs()
-                task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
+                task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
 
                 # 写入 finished_tasks（与 _check_stalled_tasks / cancel_task 一致）
                 error_msg = reason
@@ -1694,7 +1705,7 @@ class SubAgentManager(QObject):
         if executor is not None:
             agent_name = executor.agent_name
             task_description = executor.task_description
-            task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
+            task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
             logs = executor.get_logs()
             summary = executor.get_summary()
             final_error = error or ""
@@ -2002,7 +2013,7 @@ class SubAgentManager(QObject):
                 - finished 任务：按"会话内只查一次"策略返回完整 result/error
                 - running/finishing 任务：附带 _hint 提醒调用方不要重复查询
         """
-        target_session = session_id or self._current_session_id
+        target_session = session_id or self._default_session_id()
         # 交接切会话后：新会话还没有自己的任务时，回退到最近派发任务的会话，
         # 让无参 subagent_status 能取回上一任的后台结果（同一段工作的延续）。
         # 当前会话一旦有任务即恢复严格隔离，不混入旧会话任务。

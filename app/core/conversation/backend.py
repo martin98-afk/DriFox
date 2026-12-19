@@ -1127,32 +1127,40 @@ class ChatBackend(QObject):
             logger.debug(f"[ChatBackend] 释放会话 runner 失败 {session_id[:8]}: {exc}")
 
     def ensure_session_runner(self, session_id: str, session=None):
-        """获取/创建会话 runner 并挂到 ConversationService 运行时（每会话一份引擎）。"""
+        """获取/创建会话 runner 并挂到 ConversationService 运行时（每会话一份引擎）。
+
+        [并发] get-or-create 在 _runner_lock 内做双重检查：多线程（UI 线程/后台事件）
+        同时为同一会话建 runner 时不得各建一个（孤儿引擎 + 回调被覆盖）。
+        """
         sid = str(session_id or "")
         if not sid:
             return None
-        runner = self._session_runners.get(sid)
-        if runner is not None:
-            if session is not None:
-                runner.session = session
-            return runner
-        if session is None:
-            session = self._session_by_id(sid)
-        if session is None:
-            logger.warning(f"[ChatBackend] ensure_session_runner 找不到会话: {sid[:8]}")
-            return None
-        engine = self._create_session_engine(session)
-        if engine is None:
-            return None
-        self._install_session_bridge(sid, engine)
-        from app.core.conversation.runner import SessionRunner
+        lock = getattr(self, "_runner_lock", None)
+        if lock is None:
+            lock = self._runner_lock = threading.RLock()
+        with lock:
+            runner = self._session_runners.get(sid)
+            if runner is not None:
+                if session is not None:
+                    runner.session = session
+                return runner
+            if session is None:
+                session = self._session_by_id(sid)
+            if session is None:
+                logger.warning(f"[ChatBackend] ensure_session_runner 找不到会话: {sid[:8]}")
+                return None
+            engine = self._create_session_engine(session)
+            if engine is None:
+                return None
+            self._install_session_bridge(sid, engine)
+            from app.core.conversation.runner import SessionRunner
 
-        svc = self._service_instance()
-        runner = SessionRunner(sid, session, engine, svc)
-        self._session_runners[sid] = runner
-        if hasattr(svc, "attach_runner"):
-            svc.attach_runner(sid, runner)
-        return runner
+            svc = self._service_instance()
+            runner = SessionRunner(sid, session, engine, svc)
+            self._session_runners[sid] = runner
+            if hasattr(svc, "attach_runner"):
+                svc.attach_runner(sid, runner)
+            return runner
 
     def bind_ui_session(self, session_id: str, session=None, *, create: Optional[bool] = None):
         """把 UI 绑定切到 session_id：该会话 runner 引擎成为当前引擎并挂 UI 回调。
@@ -1385,6 +1393,21 @@ class ChatBackend(QObject):
 
             merged = merge_worker_messages(messages, list(getattr(session, "messages", None) or []))
             session.set_messages(merged, preserve_compaction=False)
+        else:
+            # [并发] stream_finished/error 可能先于最后一批 messages_updated 到达：
+            # 事件参数里若带 worker 消息快照（list[dict]），落盘前同样合并，避免丢最后回复。
+            for arg in args or ():
+                if (
+                    isinstance(arg, list)
+                    and arg
+                    and isinstance(arg[0], dict)
+                    and "role" in arg[0]
+                ):
+                    from app.core.conversation.message_merge import merge_worker_messages
+
+                    merged = merge_worker_messages(arg, list(getattr(session, "messages", None) or []))
+                    session.set_messages(merged, preserve_compaction=False)
+                    break
         self._persist_runner_session(session)
 
     def _persist_runner_session(self, session) -> None:
@@ -1636,7 +1659,8 @@ class ChatBackend(QObject):
     def _publish_service_decision(self, tool_call_id: str, approved: bool) -> None:
         """权限决策回传后把 waiting_answer 恢复为 running。"""
         try:
-            sid = self._service_session_id()
+            # [并发] 审批发生在 UI 绑定会话上：优先用它（_service_session 可能被别的会话流覆盖）
+            sid = self._ui_session_id or self._service_session_id()
             if not sid:
                 return
             from app.core.conversation.service import ConversationService
@@ -2101,21 +2125,29 @@ class ChatBackend(QObject):
         if self._tool_executor and self._tool_executor._builtin_tools:
             self._tool_executor._builtin_tools.set_team_context(self._window_id, agent_name)
 
+    def _ui_target_engine(self):
+        """当前 UI 绑定会话的目标引擎（runner 优先；防 _chat_engine 与 _ui_session_id 错位）。"""
+        sid = self._ui_session_id
+        runner = self._session_runners.get(sid) if sid else None
+        return (getattr(runner, "engine", None) if runner is not None else None) or self._chat_engine
+
     def approve_tool_permission(self, tool_call_id: str, auto_allow: bool = False, session_allow: bool = False):
         """批准工具调用权限（返回是否已投递：engine 未就绪时 False）"""
-        if not self._chat_engine:
+        engine = self._ui_target_engine()
+        if not engine:
             logger.warning(f"[Permission] 决策丢弃：engine 未就绪 id={tool_call_id}")
             return False
-        self._chat_engine.approve_tool_permission(tool_call_id, auto_allow, session_allow)
+        engine.approve_tool_permission(tool_call_id, auto_allow, session_allow)
         self._publish_service_decision(tool_call_id, True)
         return True
 
     def deny_tool_permission(self, tool_call_id: str, reason: str = ""):
         """拒绝工具调用权限（reason 非空时回填给模型）"""
-        if not self._chat_engine:
+        engine = self._ui_target_engine()
+        if not engine:
             logger.warning(f"[Permission] 拒绝被丢弃：engine 未就绪 id={tool_call_id}")
             return False
-        self._chat_engine.deny_tool_permission(tool_call_id, reason)
+        engine.deny_tool_permission(tool_call_id, reason)
         self._publish_service_decision(tool_call_id, False)
         return True
 
@@ -2125,21 +2157,23 @@ class ChatBackend(QObject):
         Returns:
             True = 已投递到引擎；False = engine 未就绪，决策未送出（宿主据此提示用户）
         """
-        if not self._chat_engine:
+        engine = self._ui_target_engine()
+        if not engine:
             logger.warning(
                 f"[Permission] 决策丢弃：engine 未就绪 id={tool_call_id} decision={decision}"
             )
             return False
-        self._chat_engine.decide_tool_permission(tool_call_id, decision, remember, reason)
+        engine.decide_tool_permission(tool_call_id, decision, remember, reason)
         self._publish_service_decision(tool_call_id, decision == "allow")
         return True
 
     def provide_question_answer(self, answer: str):
         """提供问题答案"""
-        if self._chat_engine:
-            self._chat_engine.provide_question_answer(answer)
+        engine = self._ui_target_engine()
+        if engine:
+            engine.provide_question_answer(answer)
             try:
-                sid = self._service_session_id()
+                sid = self._ui_session_id or self._service_session_id()
                 if sid:
                     from app.core.conversation.service import ConversationService
 
