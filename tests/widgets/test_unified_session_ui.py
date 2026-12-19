@@ -139,3 +139,30 @@ def test_restore_pending_interaction_noop_without_pending():
 
     inst._show_permission_card.assert_not_called()
     inst._on_question_asked.assert_not_called()
+
+
+def test_resume_stream_hydrates_content_from_worker_blocks():
+    inst, runner = _make_stub([{"role": "user", "content": "hi"}])
+    worker = MagicMock()
+    worker._response_content_blocks = [{"type": "text", "text": "前半段"}]
+    runner.engine.get_current_worker.return_value = worker
+    card = MagicMock()
+    inst._append_assistant_message.return_value = card
+
+    ok = OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-5")
+
+    assert ok is True
+    card.set_content.assert_called_once_with([{"type": "text", "text": "前半段"}])
+    card.start_streaming_anim.assert_called_once()
+    assert inst._current_assistant_card is card
+
+
+def test_resume_stream_without_worker_blocks_keeps_placeholder_clean():
+    inst, runner = _make_stub([{"role": "user", "content": "hi"}])
+    runner.engine.get_current_worker.return_value = None
+    placeholder = MagicMock()
+    inst._append_assistant_message.return_value = placeholder
+
+    assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-6") is True
+    placeholder.set_content.assert_not_called()
+    placeholder.start_streaming_anim.assert_called_once()

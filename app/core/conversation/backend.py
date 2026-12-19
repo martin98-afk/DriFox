@@ -1474,12 +1474,18 @@ class ChatBackend(QObject):
             publish_sid = explicit_sid or str(getattr(session, "session_id", "") or "")
             if not publish_sid:
                 return
+            project = ""
+            if session is not None:
+                meta = getattr(session, "metadata", None) or {}
+                project = str(getattr(session, "originating_project", "") or "") or str(meta.get("project", "") or "")
+            if not project:
+                project = str(self._current_project or "")
             svc.publish(
                 publish_sid,
                 ev.STREAM_STARTED,
                 {
                     "title": str(getattr(session, "name", "") or "") if session is not None else "",
-                    "project": str(self._current_project or ""),
+                    "project": project,
                 },
             )
             return

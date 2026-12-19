@@ -20683,8 +20683,30 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if card is not None:
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
+            self._hydrate_streaming_card_from_runner(runner, card)
         self._restore_pending_interaction_ui(session_id)
         return True
+
+    def _hydrate_streaming_card_from_runner(self, runner, card) -> None:
+        """切回运行中会话：用会话引擎当前 worker 的响应块回填已生成正文。
+
+        后台（无头）流式期间 UI 回调不写卡片，切回时若不回填则只能从占位卡
+        接后续片段（前半段正文丢显示，直到下次 messages_updated 落盘）。
+        """
+        if card is None:
+            return
+        engine = getattr(runner, "engine", None)
+        get_worker = getattr(engine, "get_current_worker", None)
+        worker = get_worker() if callable(get_worker) else None
+        if worker is None:
+            return
+        blocks = getattr(worker, "_response_content_blocks", None)
+        if not blocks:
+            return
+        try:
+            card.set_content(list(blocks))
+        except Exception as exc:  # noqa: BLE001 - 回填失败不拦流式 UI 恢复
+            logger.warning(f"[UnifiedSession] 回填流式正文失败: {exc}")
 
     def _restore_pending_interaction_ui(self, session_id: str) -> None:
         """切回等待用户交互的会话：按统一服务快照重建审批/提问浮层。"""

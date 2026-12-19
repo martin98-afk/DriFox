@@ -320,3 +320,26 @@ def test_default_session_engine_factory_does_not_reenter_ensure_deferred():
 
     src = inspect.getsource(ChatBackend._default_session_engine_factory)
     assert "ensure_deferred_components()" not in src
+
+
+def test_stream_started_project_uses_session_project_not_window(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    backend._current_project = "窗口项目"
+    sa.originating_project = "会话项目"
+    backend.bind_ui_session("sess-a", sa)
+
+    backend.send_message_to_engine("hi")
+
+    row = svc.activity("sess-a")
+    assert row is not None and row.project == "会话项目"
+
+
+def test_stream_started_project_falls_back_to_window_project(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    backend._current_project = "窗口项目"
+    backend.bind_ui_session("sess-a", sa)
+
+    backend.send_message_to_engine("hi")
+
+    row = svc.activity("sess-a")
+    assert row is not None and row.project == "窗口项目"
