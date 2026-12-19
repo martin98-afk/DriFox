@@ -308,7 +308,7 @@
         {
             "name": "system-browser",
             "description": "全页 Web 浏览器，支持多标签、元素选择、对话草稿、AI 自动化和手动接管。",
-            "version": "1.12.0",
+            "version": "1.13.0",
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
             "categories": [
