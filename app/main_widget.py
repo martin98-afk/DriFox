@@ -19270,6 +19270,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             compaction_info = get_session_compaction_info(session)
             worktree_path = self._get_current_worktree_path()
             worktree_kwargs = {"worktree_path": worktree_path or ""}
+            metadata_kwargs = {"metadata": self._persistable_session_metadata(session)}
             # 🛡️ 数据来源是 session 本体：以 session.session_id 为权威。
             # _current_session_id 只是缓存，多标签页/后台 finalize 并发下可能
             # 滞后于 session（旧实现会因此把 A 的内容写进 B 的记录）。
@@ -19286,6 +19287,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 **compaction_info,
                 **self._api_usage_kwargs(session),
                 **worktree_kwargs,
+                **metadata_kwargs,
             )
             if not updated:
                 # 🛡️ 罕见路径（恢复时历史被截断 / 已归档）：用 originating_project
@@ -19300,6 +19302,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     **compaction_info,
                     **self._api_usage_kwargs(session),
                     **worktree_kwargs,
+                    **metadata_kwargs,
                 )
                 self._notify_history_data_changed()
                 self._refresh_chat_tree()

@@ -765,3 +765,69 @@ def test_display_session_restores_per_session_model_metadata(flow):
     assert (mw._current_provider_name, mw._current_model_name) == ("cid-1", "m-one"), (
         "切会话应按该会话元数据恢复模型，不得沿用上一个会话的模型"
     )
+
+
+def _block_types(card) -> list:
+    return [b.get("type") for b in (getattr(card, "_content_data", None) or []) if isinstance(b, dict)]
+
+
+def test_switch_back_streaming_keeps_tool_and_thinking_blocks(flow):
+    """切回后台流式会话：中间折叠的工具与思考完成框必须完整保留。"""
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+
+    _seed_session(
+        mw, "ui-flow-blocks-b", "会话B",
+        [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}],
+    )
+    flow["seeded"].add("ui-flow-blocks-b")
+    mw._switch_to_session_by_id("ui-flow-blocks-b")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-blocks-b"
+
+    # 后台 A：两轮工具调用（含思考）+ 当前正文
+    round_messages = [
+        {"role": "user", "content": "问题 A"},
+        {"role": "assistant", "content": "回答 A"},
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "先查一下",
+            "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\": \"ls\"}"}}],
+        },
+        {"role": "tool", "tool_call_id": "t1", "name": "bash", "arguments": {"cmd": "ls"}, "content": "file1.txt", "success": True},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "再想想",
+            "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "t2", "name": "read", "arguments": {}, "content": "content2", "success": True},
+    ]
+    engine_a.emit("messages_updated", round_messages)
+    engine_a.emit("content_received", "最终正文")
+    qtbot.wait(80)
+
+    # 切回 A
+    mw._switch_to_session_by_id(sid_a)
+    qtbot.wait(120)
+    card = mw._current_assistant_card
+    assert card is not None
+    types = _block_types(card)
+    assert types.count("tool_result") == 2, f"工具完成框丢失: {types}"
+    assert types.count("reasoning") >= 2, f"思考完成框丢失: {types}"

@@ -1292,6 +1292,12 @@ def save_or_archive_session(
     # API 权威上下文占用值随保存透传（否则一次保存即清零，加载后退回本地估算）
     if session is not None and hasattr(session, "api_usage_dict"):
         save_kwargs.update(session.api_usage_dict())
+    # 会话级元数据（模型选择等）随会话落库；_ 前缀临时态不持久化
+    raw_meta = getattr(session, "metadata", None) if session is not None else None
+    if isinstance(raw_meta, dict):
+        save_kwargs["metadata"] = {
+            k: v for k, v in raw_meta.items() if isinstance(k, str) and not k.startswith("_")
+        }
 
     if target_session_id:
         if history_manager.update_session_by_id(target_session_id, session.messages, **save_kwargs):
