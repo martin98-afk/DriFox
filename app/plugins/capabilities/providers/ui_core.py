@@ -1104,6 +1104,12 @@ def _session_control(host: Any):
                 snap = svc.snapshot(str(expected_session_id)) or {}
                 if not snap.get("running") and not snap.get("queued"):
                     return False
+                suppress = getattr(target, "_suppress_queue_continue_for", None)
+                if callable(suppress):
+                    try:
+                        suppress(str(expected_session_id))
+                    except Exception:  # noqa: BLE001 - 抑制失败不拦停流
+                        pass
                 return bool(svc.stop(str(expected_session_id)))
             except Exception:  # noqa: BLE001 - 服务不可用按失败返回
                 return False

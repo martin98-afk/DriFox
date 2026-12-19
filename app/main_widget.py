@@ -1306,7 +1306,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._team_run_id: str = ""  # 团队运行标识（方案 A：/team --load 生成，团队会话自动保存时落库），空=非团队模式
 
         # ── 繁忙时排队消息（内存态，不持久化；切会话清空）──
-        self._pending_message_queue: list = []  # [{id, text, image_paths}]
+        self._pending_message_queue: list = []  # [{id, text, image_paths, session_id}]
+        # [并发] 被「手动停止/定向 interrupt」的会话：其活动行移除时不触发排队续发（旧语义：停止后不自动续）
+        self._suppress_queue_continue: set = set()
         self._pending_message_seq: int = 0
         # 已登记 defer、尚未进入发送收尾的 send 条数（UI 已置 _is_streaming=True，
         # 但 engine 还没启动 worker）。批式触发（多个定时任务同一 drain 出队）时
@@ -12239,10 +12241,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._is_streaming = False
         self._toggle_send_stop(False)
-        # 繁忙时排队消息：切会话即失效（内存态不跨会话），同步隐藏排队卡片
-        # 交接自动新建（keep_pending_queue）保留队列：用户排队消息跟新会话继续消费
-        if not keep_pending_queue:
-            self._clear_pending_message_queue()
+        # [并发] 排队消息按 session_id 归属：切走不清（旧会话后台流结束自动续发），
+        # 新会话不显示旧会话的排队（_refresh_queue_card 按当前会话过滤）
+        self._refresh_queue_card()
 
         try:
             # [PERF H1] flush_mode="async"：主线程同步 flush 大会话 700ms+，
@@ -17229,8 +17230,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 再被后续 save 错误持久化到会话 B 的记录中，造成"当前会话内容覆盖目标会话"的 bug。
         # 哨兵在 _on_send_clicked 发起新 AI 请求时清零。
         self._session_switched = True
-        # 繁忙时排队消息：切会话即失效（内存态不跨会话），同步隐藏排队卡片
-        self._clear_pending_message_queue()
+        # [并发] 切会话不清排队：条目按 session_id 归属，旧会话后台流结束自动续发；
+        # 新切入会话只显示属于自己的排队（卡片按当前会话过滤）
+        self._refresh_queue_card()
 
         self.backend.reset_session_state()
 
@@ -20607,8 +20609,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 设置哨兵防止这些迟到回调将旧会话消息写入新加载的会话。
         # 哨兵在 _on_send_clicked 发起新 AI 请求时清零。
         self._session_switched = True
-        # 繁忙时排队消息：切会话即失效（内存态不跨会话），同步隐藏排队卡片
-        self._clear_pending_message_queue()
+        # [并发] 切会话不清排队（条目按 session_id 归属，旧会话后台流结束自动续发）
+        self._refresh_queue_card()
 
         # 清理旧会话的卡片
         self._cache_current_session_cards()
@@ -21338,7 +21340,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             from app.plugins.session_events import sid_of, valid
 
             ticket = getattr(assistant_card, "_session_ticket", None)
-            if not ticket or not valid(ticket, sid_of(self)) or self._pending_message_queue:
+            if (
+                not ticket
+                or not valid(ticket, sid_of(self))
+                or self._pending_entries_for(getattr(self, "_current_session_id", ""))
+            ):
                 self._is_streaming = False
                 self._toggle_send_stop(False)
                 self._discard_deferred_cards(assistant_card, user_card)
@@ -21569,6 +21575,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 "text": user_text,
                 "image_paths": list(image_paths),
                 "hook_event": hook_event,
+                # [并发] 排队条目归属会话：切走/新建不丢，由该会话（含后台）流结束续发
+                "session_id": str(getattr(self, "_current_session_id", "") or ""),
             }
         )
         self._refresh_queue_card()
@@ -21824,6 +21832,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             kept.append(item)
         return kept
 
+    def _pending_entries_for(self, session_id: str) -> list:
+        """排队队列里属于指定会话的条目（无 session_id 的旧条目按通用兼容）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return list(self._pending_message_queue)
+        return [
+            e for e in self._pending_message_queue
+            if str(e.get("session_id") or "") in ("", sid)
+        ]
+
     def _refresh_queue_card(self):
         """按队列状态刷新排队卡片内容与显隐
 
@@ -21835,8 +21853,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if card is None:
             return
         # 最后一条出队时也要释放旧行和编辑器。临时遮挡时队列仍非空。
-        if self._pending_message_queue or card.entry_count:
-            card.set_entries([{"id": e["id"], "text": e["text"]} for e in self._pending_message_queue])
+        visible = self._pending_entries_for(getattr(self, "_current_session_id", ""))
+        if visible or card.entry_count:
+            card.set_entries([{"id": e["id"], "text": e["text"]} for e in visible])
         self._card_manager.refresh_layer(self._window_id, "status")
 
     def _remove_queue_entry(self, msg_id: str):
@@ -21869,18 +21888,65 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._continue_from_entry(entry)
 
     def _continue_from_queue(self):
-        """worker 自然结束后出队首条续发（复用 worker 语义 = 无缝开新一轮）"""
+        """worker 自然结束后出队首条续发（[并发] 只出队当前会话的条目）"""
         if getattr(self, "_is_destroyed", False):
             return
-        if not self._pending_message_queue:
+        cur_sid = str(getattr(self, "_current_session_id", "") or "")
+        idx = next(
+            (
+                i for i, e in enumerate(self._pending_message_queue)
+                if str(e.get("session_id") or "") in ("", cur_sid)
+            ),
+            None,
+        )
+        if idx is None:
             return
         # 🛡️ 用 worker 真实状态判定（而非可能滞后的 _is_streaming）：worker 已退出时
         # 必须续发，否则排队消息永远等不到下一次调度
         if self._worker_actually_busy():
             return
-        entry = self._pending_message_queue.pop(0)
+        entry = self._pending_message_queue.pop(idx)
         self._refresh_queue_card()
         self._continue_from_entry(entry)
+
+    def _suppress_queue_continue_for(self, session_id: str) -> None:
+        sid = str(session_id or "")
+        if sid:
+            self._suppress_queue_continue.add(sid)
+
+    def _continue_pending_for_session(self, session_id: str) -> bool:
+        """后台会话流结束：该会话排队的消息经统一服务定向续发（不进当前会话 UI）。"""
+        sid = str(session_id or "")
+        if not sid or getattr(self, "_is_destroyed", False):
+            return False
+        if sid in self._suppress_queue_continue:
+            # 手动停止/定向 interrupt 收尾：不自动续发（队列保留，旧语义）
+            self._suppress_queue_continue.discard(sid)
+            return False
+        if sid == str(getattr(self, "_current_session_id", "") or ""):
+            return False  # 当前会话走 _on_stream_finished → _continue_from_queue
+        idx = next(
+            (i for i, e in enumerate(self._pending_message_queue) if str(e.get("session_id") or "") == sid),
+            None,
+        )
+        if idx is None:
+            return False
+        entry = self._pending_message_queue.pop(idx)
+        self._refresh_queue_card()
+        text = str(entry.get("text") or "")
+        if not text.strip():
+            return False
+        try:
+            sender = getattr(self.backend, "send_to_session", None)
+            if not callable(sender):
+                raise RuntimeError("send_to_session 不可用")
+            sender(sid, text, ephemeral=False)
+            return True
+        except Exception:  # noqa: BLE001 - 续发失败回插队列，等下次触发
+            self._pending_message_queue.insert(idx, entry)
+            self._refresh_queue_card()
+            logger.exception(f"[Queue] 后台会话排队消息续发失败 {sid[:8]}")
+            return False
 
     def _continue_from_entry(self, entry: dict):
         """把一条排队消息作为新一轮发送（此刻才创建用户气泡 + 新回复卡）"""
@@ -22033,8 +22099,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._schedule_session_send(session, assistant_card, user_card, _do_deferred_send)
 
     def _clear_pending_message_queue(self):
-        """切会话/新建会话时清空排队消息（内存态不跨会话）"""
-        self._pending_message_queue = []
+        """清空当前会话的排队消息（[并发] 其它会话的排队保留，由其后台上流结束续发）。"""
+        cur_sid = str(getattr(self, "_current_session_id", "") or "")
+        if cur_sid:
+            self._pending_message_queue = [
+                e for e in self._pending_message_queue
+                if str(e.get("session_id") or "") not in ("", cur_sid)
+            ]
+        else:
+            self._pending_message_queue = []
         # 已撤回插话登记同为会话级内存态：旧会话登记残留会在跨会话同文本
         # + stash 迟到时序下误吞新会话本应回填的插话
         self._interject_withdrawn_texts = set()
@@ -22574,7 +22647,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 繁忙时排队消息：本轮自然结束后自动续发下一条（复用 worker 语义 = 无缝开新一轮）。
         # 手动停止（cancel 路径）不走本回调，队列保留待手动处理。
-        if self._pending_message_queue:
+        if self._pending_entries_for(getattr(self, "_current_session_id", "")):
             QTimer.singleShot(0, self._continue_from_queue)
 
         self._focus_input_if_active()
@@ -22632,6 +22705,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 svc = ConversationService.get_instance()
                 snap = svc.snapshot(expected) or {}
                 if snap.get("running") or snap.get("queued"):
+                    self._suppress_queue_continue_for(expected)
                     svc.stop(expected)
             except Exception:  # noqa: BLE001 - 定向停流失败不拦后续动作
                 logger.exception(f"[ActionQueue] 后台会话定向 interrupt 失败 {expected[:8]}")
@@ -26872,6 +26946,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 🛡️ 记录手动停止时刻（F1 P1-3）：停止后 1s 冷却期内不自动拉起 pending 邮件
         self._last_stop_time = time.monotonic()
+        self._suppress_queue_continue_for(str(getattr(self, "_current_session_id", "") or ""))
 
         # 🛡️ 停止即放弃本轮后续动作：插件登记的队列（停流/新建/发消息）若留着，
         # 下次 drain 会让「已停止」的会话又自己跑起来，与用户意图相反

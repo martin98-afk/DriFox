@@ -609,10 +609,61 @@ def test_handoff_new_session_keeps_worktree_and_pending_queue(flow):
         qtbot.wait(60)
         flow["history_sids"].add(mw.session_manager.get_current_session().session_id)
         assert calls == [{}], "普通新建应显式回主仓库"
-        assert mw._pending_message_queue == []
+        assert mw._pending_message_queue == queued, "排队消息按会话归属：新建会话也不清空（旧会话后台续发）"
     finally:
         if old_svc is not None:
             cls._worktree_service = old_svc
         else:
             delattr(cls, "_worktree_service")
         mw._pending_message_queue = []
+
+
+def test_pending_queue_is_per_session_and_background_finish_continues(flow):
+    """排队消息按会话归属：切会话不丢；旧会话后台流结束自动定向续发到它自己的会话。"""
+    from app.core.conversation.activity import ActivityState
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+    assert svc.activity(sid_a) is not None and svc.activity(sid_a).state is ActivityState.RUNNING
+
+    # A 流式中排队一条消息
+    mw._pending_message_queue = []
+    mw._enqueue_pending_message("queued-A", [], None, None)
+
+    # 切到 B：A 的排队不丢（旧语义是切会话即清空）
+    _seed_session(
+        mw, "ui-flow-b", "会话B",
+        [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}],
+    )
+    flow["seeded"].add("ui-flow-b")
+    mw._switch_to_session_by_id("ui-flow-b")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-b"
+    assert any(e.get("text") == "queued-A" for e in mw._pending_message_queue), "切会话不得清掉旧会话的排队消息"
+
+    # A 后台流自然结束 → 活动行移除 → 该会话排队自动定向续发到 A 自己（不发到 B）
+    engine_a.emit("stream_finished", "A done")
+    qtbot.wait(220)
+    assert any(s[0] == "queued-A" for s in engine_a.sent), "后台会话结束后其排队消息应自动续发到该会话"
+    assert not any(e.get("text") == "queued-A" for e in mw._pending_message_queue)
+    engine_b = engines.get("ui-flow-b")
+    if engine_b is not None:
+        assert not any(s[0] == "queued-A" for s in engine_b.sent), "排队消息不得串发到当前会话 B"
+    if engine_a.is_streaming:
+        engine_a.emit("stream_finished", "A done again")
+        qtbot.wait(120)
+    mw._pending_message_queue = []

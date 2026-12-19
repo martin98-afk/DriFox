@@ -6201,6 +6201,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 strip.set_active_session(session_id)
         except Exception:
             logger.exception("[TabManagerWindow] 活动会话条更新失败")
+            return
+        if row is None:
+            # [并发] 会话 run 结束（活动行移除）：若该会话还有排队的待发消息 → 定向续发
+            # （当前会话由 main_widget._on_stream_finished 的 _continue_from_queue 负责，
+            # 手动停止/interrupt 由 _suppress_queue_continue 抑制）
+            try:
+                win = self.get_current_window()
+                fn = getattr(win, "_continue_pending_for_session", None)
+                if callable(fn):
+                    fn(session_id)
+            except Exception:  # noqa: BLE001 - 续发失败不拦活动条更新
+                logger.debug(f"[TabManagerWindow] 会话 {str(session_id)[:8]} 排队续发触发失败")
 
     def _on_activity_strip_activated(self, session_id: str) -> None:
         """用户点了活动会话条上的会话 → 绑定到唯一对话视图。"""
