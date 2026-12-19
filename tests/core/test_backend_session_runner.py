@@ -216,3 +216,57 @@ def test_cleanup_forgets_runners_and_unhooks_service(qapp):
     assert svc.runner_of("sess-a") is None
     assert svc.activity("sess-a") is None
     assert backend._on_service_release_runtime not in svc._release_hooks
+
+
+class _FakeHistory:
+    def __init__(self) -> None:
+        self.updated: list = []
+        self.saved: list = []
+
+    def update_session_by_id(self, sid, messages, **kwargs):
+        self.updated.append((sid, list(messages), kwargs))
+        return True
+
+    def save_session(self, messages, **kwargs):
+        self.saved.append((list(messages), kwargs))
+        return True
+
+
+def test_runner_messages_updated_merges_and_persists_session(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    hm = _FakeHistory()
+    backend._history_manager = hm
+    backend.send_to_session("sess-a", "hi", session=sa)
+    engine = engines["sess-a"]
+
+    # 并发插话：worker 快照之外的新用户消息必须保留
+    sa.messages.append({"role": "user", "content": "插话", "_turn_id": "t-2"})
+    engine.emit(
+        "messages_updated",
+        [
+            {"role": "user", "content": "hi", "_turn_id": "t-1"},
+            {"role": "assistant", "content": "done"},
+        ],
+    )
+
+    contents = [m.get("content") for m in sa.messages]
+    assert "插话" in contents and "done" in contents
+    assert hm.updated and hm.updated[-1][0] == "sess-a"
+
+    # stream_finished 再落盘一次最终会话
+    n = len(hm.updated)
+    engine.emit("stream_finished", "done")
+    assert len(hm.updated) == n + 1
+
+
+def test_runner_persist_falls_back_to_save_session(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    hm = _FakeHistory()
+    hm.update_session_by_id = lambda *a, **k: False
+    backend._history_manager = hm
+    backend.send_to_session("sess-a", "hi", session=sa)
+    engine = engines["sess-a"]
+
+    engine.emit("messages_updated", [{"role": "assistant", "content": "done"}])
+
+    assert hm.saved and hm.saved[-1][1].get("session_id") == "sess-a"

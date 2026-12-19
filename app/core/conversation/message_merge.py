@@ -1,0 +1,129 @@
+# app/core/conversation/message_merge.py
+"""worker 消息快照合并（纯函数，UI 主窗口与后台会话 runner 共用）。
+
+worker 运行期间持有一份会话副本。期间 UI 线程 / 后台可能追加插话、可靠投递或
+hook 注入；收尾 / 工具迭代落盘时用本模块把 worker 快照与当前 session.messages
+合并：
+  - 有稳定 ID（``_delivery_id`` / ``_turn_id``）的消息按 ID 匹配去重；
+  - 无 ID 的历史消息按字典指纹按次消费匹配；
+  - 并发追加的用户消息、可靠内部投递与更新的 ``_partial`` 占位必须保留。
+"""
+from __future__ import annotations
+
+import collections
+from typing import Any, Dict, List
+
+import orjson
+
+from app.core.conversation.message_content import user_turn_id
+
+
+def max_message_ts_ms(messages: List[Dict], window: int = 8) -> int:
+    """取消息列表尾部若干条的最大毫秒时间戳（0 = 无法判定）。
+
+    用途：压缩守卫的时间线判据。旧 worker 的延迟全量快照，其尾部消息
+    必然是清空**之前**产生的，故尾窗最大 ts_ms < 清空切断点；清空后新
+    worker 的最新消息必然 ≥ 切断点。取尾窗而非只看最后一条，是因为收尾
+    阶段可能追加无 ts_ms 的合成消息（错误提示 / hook 注入）。
+    """
+    best = 0
+    for msg in messages[-window:]:
+        if not isinstance(msg, dict):
+            continue
+        ts = msg.get("ts_ms")
+        if isinstance(ts, int) and ts > best:
+            best = ts
+    return best
+
+
+def worker_message_key(message: Dict[str, Any]):
+    """返回可跨 worker 快照匹配的消息键。
+
+    worker 运行期间会持有一份会话副本。UI 线程可能同时追加插话或内部
+    投递，收尾时不能再用整表覆盖真实会话。用户轮次和可靠投递都有稳定
+    ID，老消息没有 ID 时用时间戳和正文作有限兜底。
+    """
+    if not isinstance(message, dict):
+        return None
+    delivery_id = message.get("_delivery_id")
+    if delivery_id:
+        return ("delivery", str(delivery_id))
+    turn_id = user_turn_id(message)
+    if turn_id:
+        return ("turn", turn_id)
+    # 旧历史消息没有稳定身份。正文和时间戳不能作为唯一键，同一句话
+    # 可以合法发送多次，而且旧消息常常没有 ts_ms。调用方会用字典指纹
+    # 消费已存在的同一条，剩余项一律保留。
+    return None
+
+
+def worker_message_fingerprint(message: Dict[str, Any]):
+    """为没有稳定 ID 的消息生成可比较指纹。"""
+    try:
+        # ChatSession.normalize_message 会为普通 user 补上 params={}，
+        # worker 快照可能没有该键。比较时只忽略这个规范化无关差异。
+        comparable = dict(message)
+        if comparable.get("role") == "user" and comparable.get("params") == {}:
+            comparable.pop("params", None)
+        return orjson.dumps(comparable, option=orjson.OPT_SORT_KEYS)
+    except Exception:
+        return repr(message)
+
+
+def merge_worker_messages(
+    worker_messages: List[Dict[str, Any]], current_messages: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """合并 worker 快照与快照期间已写入会话的消息。
+
+    worker 快照负责本轮 assistant / tool 结果。并发期间新增的用户消息、
+    可靠内部投递和未消费插话必须保留。带 ``_partial`` 的旧流式占位仅在
+    worker 没有更新到更晚 assistant 结果时保留。
+    """
+    incoming = list(worker_messages or [])
+    current = list(current_messages or [])
+    if not incoming:
+        return current
+
+    incoming_keys = {key for key in (worker_message_key(message) for message in incoming) if key is not None}
+    incoming_fingerprints = collections.Counter(worker_message_fingerprint(message) for message in incoming)
+    incoming_max_ts = max_message_ts_ms(incoming)
+    merged = list(incoming)
+    appended_keys = set(incoming_keys)
+
+    for message in current:
+        if not isinstance(message, dict):
+            continue
+        key = worker_message_key(message)
+        if key is not None and key in appended_keys:
+            # worker 已消费的预写入插话会以同一 _turn_id 回传。以 worker
+            # 版本替换 pending 标记，避免重复且清除临时状态。
+            continue
+
+        fingerprint = worker_message_fingerprint(message)
+        if incoming_fingerprints[fingerprint]:
+            # 没有稳定 ID 的历史消息按出现次数匹配。这样两条正文相同
+            # 的独立用户消息不会因为同一个 fallback key 被吞掉。
+            incoming_fingerprints[fingerprint] -= 1
+            continue
+
+        role = message.get("role")
+        keep = False
+        if role == "user":
+            # 这些消息可能在 worker 启动后才进入真实会话。
+            # 没有稳定 ID 的旧用户消息也必须保留，宁可在旧元数据被改写
+            # 时出现一次重复，也不能把真实输入静默丢掉。
+            keep = True
+        elif message.get("_partial"):
+            # 流式中途周期落盘的占位只有在时间上确实晚于 worker 快照
+            # 时才保留。worker 已生成正式 assistant 结果时让正式结果替换它。
+            ts_ms = message.get("ts_ms")
+            keep = isinstance(ts_ms, int) and ts_ms > incoming_max_ts
+
+        if not keep:
+            continue
+        if key is not None and key in appended_keys:
+            continue
+        merged.append(message)
+        if key is not None:
+            appended_keys.add(key)
+    return merged

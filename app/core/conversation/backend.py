@@ -1130,15 +1130,86 @@ class ChatBackend(QObject):
                 logger.debug(f"[ChatBackend] 会话桥回调安装失败 {name}: {exc}")
 
     def _make_service_bridge(self, name: str, session_id: str) -> Callable:
-        """返回只做服务发布的桥回调（会话 runner 引擎无 UI 动作时使用）。"""
+        """返回会话 runner 引擎的服务桥回调：先无头收尾，再发布到统一服务。"""
 
         def bridged(*args, **kwargs):
+            try:
+                self._handle_runner_event(session_id, name, args)
+            except Exception as exc:  # 无头收尾失败不得拦事件发布
+                logger.warning(f"[ChatBackend] 会话 runner 落盘失败 {name}: {exc}")
             try:
                 self._publish_service_event(name, args, session_id=session_id)
             except Exception as exc:  # 统一服务异常绝不能影响主流程
                 logger.debug(f"[ChatBackend] 统一服务事件发布失败 {name}: {exc}")
 
         return bridged
+
+    def _handle_runner_event(self, session_id: str, name: str, args: tuple) -> None:
+        """会话 runner 引擎的无头收尾（后台会话不经过主窗口 UI 回调）。
+
+        - ``messages_updated``：worker 快照与当前 session.messages 合并后写回并持久化；
+        - ``stream_finished`` / ``error``：持久化最终会话（后台回复不丢）。
+        """
+        if name not in ("messages_updated", "stream_finished", "error"):
+            return
+        runner = self._session_runners.get(session_id)
+        if runner is None:
+            return
+        session = getattr(runner, "session", None)
+        if session is None:
+            return
+        if name == "messages_updated":
+            messages = args[0] if args else None
+            if not isinstance(messages, list) or not messages:
+                return
+            from app.core.conversation.message_merge import merge_worker_messages
+
+            merged = merge_worker_messages(messages, list(getattr(session, "messages", None) or []))
+            session.set_messages(merged, preserve_compaction=False)
+        self._persist_runner_session(session)
+
+    def _persist_runner_session(self, session) -> None:
+        """后台会话落盘：与主窗口保存路径同源（HistoryManager.update/save）。"""
+        hm = self._history_manager
+        if hm is None or session is None:
+            return
+        if getattr(session, "is_temp", False):
+            return
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return
+        messages = list(getattr(session, "messages", None) or [])
+        if not messages:
+            return
+        title = str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "历史对话")
+        compaction_state = getattr(session, "compaction_state", {}) or {}
+        compaction_cache = getattr(session, "compaction_cache", {}) or {}
+        system_prompt = getattr(session, "system_prompt", "") or ""
+        try:
+            updated = hm.update_session_by_id(
+                sid,
+                messages,
+                compaction_state=compaction_state,
+                compaction_cache=compaction_cache,
+                system_prompt=system_prompt,
+            )
+            if not updated:
+                project = (
+                    str(getattr(session, "originating_project", "") or "")
+                    or str(self._current_project or "")
+                    or "默认项目"
+                )
+                hm.save_session(
+                    messages,
+                    title=title,
+                    session_id=sid,
+                    compaction_state=compaction_state,
+                    compaction_cache=compaction_cache,
+                    system_prompt=system_prompt,
+                    project=project,
+                )
+        except Exception as exc:  # noqa: BLE001 - 持久化失败只记日志
+            logger.warning(f"[ChatBackend] 后台会话落盘失败 {sid[:8]}: {exc}")
 
     def send_to_session(
         self,
