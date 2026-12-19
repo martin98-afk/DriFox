@@ -25,12 +25,14 @@ _SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
 
 
 def _load_method(name: str) -> ast.FunctionDef:
-    tree = ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == name:
-                    return item
+    paths = [_SRC_PATH] + sorted((_REPO_ROOT / "app" / "widgets" / "conversation").glob("*.py"))
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == name:
+                        return item
     raise AssertionError(f"未找到方法 OpenAIChatToolWindow.{name}")
 
 

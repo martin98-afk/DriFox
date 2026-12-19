@@ -1,0 +1,94 @@
+# app/core/conversation/runtime.py
+"""会话运行时（SessionRuntime）：一个被激活会话的引擎侧状态。
+
+不变量：
+  - 一个会话同一时刻最多一个活跃 run（``run_active``）。
+  - ``pinned``（有订阅者或 run 活跃）的运行时不可释放；无引用进入冷却
+    （``idle_since``），由 ConversationService 按 TTL 释放。
+  - 重对象（worker / 引擎实例 / 消息体）的创建与释放由 Service 通过
+    release 钩子处理，本模块只做状态记账。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+
+@dataclass
+class RuntimePolicy:
+    """统一后端的资源上限与冷却策略。"""
+
+    max_parallel_runs: int = 32  # 全局并行 run 上限（最大 32 并发对话）；超额 send 排队
+    idle_ttl_s: float = 60.0  # 无引用 runtime 冷却 TTL（到期释放）
+    max_runtimes: int = 32  # 运行时驻留上限（超额驱逐最久未用的无引用 runtime）
+
+
+class SessionSubscription:
+    """会话事件订阅句柄（幂等释放）。"""
+
+    __slots__ = ("_service", "_sink", "_active", "session_id")
+
+    def __init__(self, service: object, session_id: str, sink: Callable[[str, dict], None]) -> None:
+        self._service = service
+        self.session_id = session_id
+        self._sink = sink
+        self._active = True
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
+    def sink(self) -> Callable[[str, dict], None]:
+        return self._sink
+
+    def unsubscribe(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        self._service._unsubscribe(self)  # noqa: SLF001 - 同一包内协作
+
+    def __enter__(self) -> "SessionSubscription":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.unsubscribe()
+
+
+class SessionRuntime:
+    """会话运行时记账对象（轻量，不依赖 Qt）。"""
+
+    __slots__ = (
+        "session_id",
+        "subscriptions",
+        "run_active",
+        "current_request_id",
+        "created_at",
+        "last_active_at",
+        "idle_since",
+        "runner",
+    )
+
+    def __init__(self, session_id: str, now: float) -> None:
+        self.session_id = session_id
+        self.subscriptions: list[SessionSubscription] = []
+        self.run_active: bool = False
+        self.current_request_id: str = ""
+        self.created_at = now
+        self.last_active_at = now
+        self.idle_since: Optional[float] = now
+        # 引擎绑定（P2：ChatEngine / OpenAIChatWorker 等）；P1 阶段可为 None
+        self.runner: object | None = None
+
+    @property
+    def pinned(self) -> bool:
+        """有订阅者或 run 活跃 → 不可释放。"""
+        return bool(self.subscriptions) or self.run_active
+
+    def refresh_idle(self, now: float) -> None:
+        """按引用状态刷新冷却起点。"""
+        if self.pinned:
+            self.idle_since = None
+            self.last_active_at = now
+        elif self.idle_since is None:
+            self.idle_since = now

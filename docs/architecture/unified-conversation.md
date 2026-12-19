@@ -1,0 +1,177 @@
+# 统一会话架构（Unified Conversation）
+
+> 状态：设计方案 v1（分支 `arch/unified-conversation`）
+> 目标：对话前端只有一套、后端统一服务处理并行会话、活动状态驱动侧栏、资源由服务端集中管控。
+> 参考：DeepSeek Harness（dsh）的 Host `sessionController` + 投影/订阅模型；HanaAgent 的单主进程 + 渲染层切换会话。
+
+## 1. 现状与问题
+
+- 一个标签页 = 一个 `OpenAIChatToolWindow`（`app/main_widget.py`，约 2.6 万行）= 一整套前端控件 + 一整套后端：
+  `ChatBackend`（每窗一个）里各自持有 `SessionManager`、`HookManager`、`QThreadPool`、`ChatEngine`、`ToolExecutor`、`SubAgentManager` 等。
+- 后果：会话越多内存线性上涨；切换会话靠切窗口（`TabManagerWindow._windows`）；并行对话不受控；
+  状态散落在窗口字段（`_activity_session`、`_theme_needs_refresh`…）；侧栏 = 已打开的标签页。
+- 新会话模型是「会话树」：会话属于项目、可 fork/分支/派生子代理会话。UI 不再以「打开了哪些标签页」组织。
+
+## 2. 目标结构
+
+```
+前端（单套）
+  MainWindow 壳（标题栏 / 侧栏 / 工作台 / 对话区）
+    ├─ ActivityStrip      侧栏折叠条：活动会话（样式沿用 TabItem，数据源=ActivityTable）
+    ├─ ConversationView   唯一对话视图：消息区 + 输入区 + 状态条，一次绑定一个 session_id
+    └─ Workbench / 浮动卡 / 插件窗口
+        │  订阅(session_id) / 命令(session_id, …)
+后端（统一服务，进程单例）
+  ConversationService
+    ├─ runtimes: session_id → SessionRuntime（状态机 + run + 消息体 + 订阅者）
+    ├─ ActivityTable  活动表（活动条与历史页角标的唯一状态源）
+    ├─ 共享重组件：HookManager / ToolExecutor / AgentManager / MemoryManager / 引擎工厂 / 线程池
+    ├─ 存储：SessionStore / HistoryManager / SessionRepository（DB 回源）
+    └─ 事件分发：per-session 事件（带 seq）
+```
+
+## 3. 不变量（实现与评审必须满足）
+
+1. `ConversationService` 进程内唯一。所有 API 以 `session_id` 寻址，不接受「当前窗口/当前会话」的隐式上下文。
+2. `ConversationView` 一次只绑定一个 `session_id`。切换 = 退订旧会话 → 取快照 → 订阅新会话。
+3. 一个会话同一时刻最多一个活跃 run；不同会话可并行 run。
+4. 会话运行状态的权威只在服务端 `ActivityTable`，前端只做投影，不自存状态。
+5. 活动会话 = `running` | `waiting_answer` | `error`。`finished` / `stopped` 立即移出（默认不显示）。
+6. 资源所有权在服务端：订阅者与 run 是运行时引用；无引用 → 冷却 → 超时释放重对象（消息体从 DB 重载）。
+7. 事件带 `seq`：先快照后增量；发现 seq 缺口用快照重同步。
+8. UI 层不直接持有会话运行时对象；只持有订阅句柄和快照数据。
+
+## 4. 会话状态机
+
+| 状态 | 进入 | 退出 |
+|---|---|---|
+| `running` | `send()` 接受；`stream_started`；`question_answered` / 权限决定后恢复 | → `waiting_answer` / `error` / 完成 |
+| `waiting_answer` | `permission_requested`；提问（question）事件 | → `running`（回答/决定）；→ 完成/停止 |
+| `error` | `error_occurred` / run 失败 | `dismiss_error()`（用户打开该会话确认）、新 `send()` 成功、删除会话 |
+| 移出活动表 | `stream_finished`（成功）、`stop()`/取消完成、删除会话 | — |
+
+`ActivityRow`：`session_id, title, state, project, updated_at, request_id, error`。
+
+## 5. 事件与订阅
+
+- 事件类型对齐现有 ChatBackend 信号名：`stream_started / stream_chunk / reasoning_content /
+  tool_call_started / tool_result_received / permission_requested / question_requested /
+  error_occurred / stream_finished / messages_updated / context_updated`，外加 `activity_changed`。
+- `ConversationService.session_event(session_id, event)`：只投递给该会话的订阅者。
+- `ConversationService.activity_changed(row, removed)`：轻量投递活动表的增量（活动条/历史页角标）。
+- 线程模型：worker 线程产生事件 → 服务层汇总 → Qt 信号投递到主线程（接收方只读快照/事件 dict）。
+
+## 6. 资源管控
+
+| 项 | 策略 |
+|---|---|
+| 并行 run 上限 | `max_parallel_runs`（可配置，默认 32：最大支持 32 并发对话）；超额 send 进入队列，run 腾出后自动 dispatched |
+| 运行时驻留 | 有引用（订阅者 / 活跃 run）保活；无引用进入冷却，`idle_ttl_s` 到期自动 `release_runtime` |
+| 驻留上限 | `max_runtimes`（默认 32）；超额驱逐最久未用的无引用 runtime |
+| 会话缓存 | `DEFAULT_MAX_CACHED_SESSIONS = 32`（对齐最大并发）；运行中会话由 pin 谓词保护，不淘汰、不释放消息体 |
+| 消息体 | 非绑定、非 running 会话可释放（`release_messages`），需要时从 DB 重载（已有 loader 路径） |
+| 共享重组件 | `HookManager / ToolExecutor / AgentManager / MemoryManager / QThreadPool` 全局各一份，per-session 状态以参数传入 |
+| 事件 | 只发订阅者 + 活动表增量；流式正文用现有稳定前缀+变动尾块（16ms） |
+
+## 7. 进展与迁移分期
+
+- **P0 完成**：本设计文档（含 §9 插件迁移）。
+- **P1 完成**：`app/core/conversation/{events,activity,runtime,service}.py` 纯核心：
+  状态机、活动表、订阅/快照、并行调度与冷却释放；`tests/core/test_unified_conversation.py`（13 用例）。
+- **P2a 完成**：`ChatBackend` 事件桥（`_wrap_service_bridge` / `_publish_service_event` / `_publish_service_decision`）：
+  流式 / 权限 / 问答 / 报错状态实时投影到 `ConversationService` 活动表 + 会话订阅；
+  `tests/core/test_backend_activity_bridge.py`（6 用例）。
+- **P2b 核心完成（会话级引擎 / 服务派发 / 订阅事件 / 后台落盘）**：
+  `SessionRunner`（`app/core/conversation/runner.py`，挂 `SessionRuntime.runner`）：`start(PendingRequest)` →
+  该会话独立引擎 `send_message`，`stop(request_id)` → 引擎停止，`cleanup()` 释放引擎。
+  `ConversationService` 派发优先走 `runner.start`、停止/遗忘优先走 `runner.stop`（无 runner 回落 dispatcher/stopper）。
+  `ChatBackend`：`bind_service`（运行时释放钩子清理 runner）、`ensure_session_runner`（每会话独立 `UIEngine` +
+  `BoundSessionManager(session)`）、`send_to_session`（`svc.send` → dispatch → runner）、
+  `_make_service_bridge` 按会话 `session_id` 发布事件 + 无头落盘（`messages_updated` 合并写回 + 持久化，
+  `stream_finished`/`error` 持久化；`message_merge.py` 抽共享纯函数，主窗口同源委托）。
+  切换当前会话（`set_current_session`）不停已派发的后台会话 run。
+  测试：`tests/core/test_session_runner_dispatch.py`、`tests/core/test_backend_session_runner.py`。
+- **P2b UI 接入完成（当前会话引擎绑定 / 切会话不停流 / 切回重建）**：
+  `ChatBackend.bind_ui_session(sid)`（`_ui_session_id` 动态分发：服务桥总是执行、UI 回调仅当前 UI 绑定会话；
+  `_chat_engine` = 当前绑定会话 runner 引擎；UI 绑定会话为无头落盘让位给 UI 回调避免 merge 双写）；
+  发送 `send_message_to_engine` 经 `ConversationService.send`（`allow_blank` 支持纯附件/内部消息）派发到 runner；
+  `_switch_to_session_by_id` 不再停流（旧会话转无头继续流），切回由 `_resume_session_stream_ui` 重建流式卡片/
+  按钮/哨兵，并按服务快照 `pending`（审批/提问 payload）重建等待浮层；停止/空闲清理发布 `RUN_STOPPED`；
+  UI 绑定会话以服务订阅 pin 住运行时，TabManagerWindow 30s 定时 `sweep()` 冷却回收切走的会话引擎；
+  延迟引擎创建/发送兜底走 `bind_ui_session(create=True)`（无 UI 绑定的 CLI 保持旧共享引擎）。
+  测试：`tests/core/test_backend_ui_session.py`、`tests/widgets/test_unified_session_ui.py`。
+- **P3a 完成（单窗口化）**：`spawn_tab` 路由到唯一视图（session_record→`_switch_to_session_by_id`、
+  new_session→`_create_new_session(close_history=True, force_in_place=True)`、branch→`_create_branched_session`）；
+  `add_window` 只登记唯一视图（`_windows=[view]`，不再 `panel.add_tab`）；`get_current_window`＝`_single_view()`；
+  `_bind_session(sid)` 绑定会话并发布 `EV_SESSION_BOUND`；`_close_window_at` 单窗守卫（关标签=就地新建会话）；
+  `enter_new_chat` 复用唯一视图（不再 new OpenAIChatToolWindow / 草稿窗口）。
+- **P4a 完成（活动会话条）**：TabManagerWindow `_init_activity_strip` 把 `ConversationService.add_activity_listener`
+  经 `activity_changed` 信号投到主线程 → `ActivityStrip.apply`（muted 保护：投影期自动选中不触发切换）；
+  `tabSelected(index)`→`strip.session_at(index)`→`_bind_session(sid)`；`tabCloseRequested`→报错行 dismiss、运行行 stop+forget。
+  `_update_tab_icon` / `refresh_capsule_for_window` 在活动条模式下跳过（窗口索引不再对应行）。
+- **P4b 基本完成（插件 scope / UIHost）**：`WindowServiceRegistry` `scope=` 已支持；回调 ctx 加 `session_id`；
+  `EV_SESSION_BOUND` 已定义并在 `_bind_session` 发布；`GLOBAL_SCOPE` 别名（= `GLOBAL_WINDOW_ID`）；
+  `UIPluginRegistry` 的 `set_context_provider` / `_build_card_context` / `_make_context_provider` /
+  `unregister_window` 接受 `scope=`（与 `window_id` 同时给时双写/双清）；卡片 ctx 必含 `session_id`
+  （provider 未给时从宿主当前会话补）。
+  作用域调用点切 session_id：`_apply_active_window_switch` 用 `_current_view_session_id() or window_id` 驱动
+  `workbench_panel.switch_scope` 与 `UIPluginRegistry.sync_floating_cards_to_tab`（工作台页签集合/浮动卡可见集合/
+  工作台卡片 scope 按会话记忆）；`_resolve_tab_scope` 优先返回当前视图 session_id，回退 window_id。
+  `CapabilityPool` host→`UIHost`（`app/plugins/capabilities/ui_host.py`：属性访问动态转发当前活跃窗口；
+  `get_ui_pool` 进程一份池；`_build_ui_capabilities` 走进程池）。
+  测试：`tests/plugins/test_ui_registry_scope.py`、`tests/plugins/test_ui_host.py`。
+  `register_window` 等插件独立窗口方法按设计保持 window_id（不改）。
+- **P4c 清理（部分）**：已删单窗口化遗留死代码 `TabManagerWindow._build_new_window`（无调用方）。
+  `_windows` 列表（现恒 ≤1 项，仍被切页/活动条/团队路径读取）与 per-window 重组件共享
+  （HookManager/线程池/旧共享引擎）留待后续：单窗口化后 per-window 即进程一份，共享改造收益≈0
+  且与窗口生命周期耦合深；引擎已按会话 runner + 服务冷却 sweep 管理。
+- **P5 main_widget 拆解（进行中）**：`app/widgets/conversation/` 包（Mixin + 共享常量/纯函数），
+  `OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMixin, ScrollFollowMixin, AttachmentInputMixin)`
+  （ToolWindow 保持首位基类，兼容 `__mro__[1]` 约定）；已抽：
+  - `constants.py`：STREAM_BOTTOM_EVENT_DRIVEN / AT_BOTTOM_TOLERANCE / SCROLL_DIAG / SCROLL_JUMP_SHOW_THRESHOLD /
+    SCROLL_MAX_CACHE_TTL / JUMP_SETTLE_* / JUMP_SCROLL_LOCK_*（main_widget 同名 re-export）；
+  - `helpers.py`：`image_path_to_data_uri`（原 `_image_path_to_data_uri`）；
+  - `history_first_paint_mixin.py`（7 方法）：首屏揭示胶水（`MessageCard` 走 `_message_card_cls()` 动态解析，
+    保持 `patch("app.main_widget.MessageCard")` 有效）；
+  - `reading_position_mixin.py`（4 方法）：会话阅读位置记忆/恢复；
+  - `scroll_follow_mixin.py`（33 方法）：贴底判定/跟随、跳转锁、用户滚动输入、回到底部胶囊（`time` 走代理，
+    保持 `patch.object(mw, "time")` 有效）；
+  - `attachment_input_mixin.py`（21 方法）：输入历史镜像、历史模式附件、附件芯片、多模态组装。
+  死代码清理：main_widget 6 个零引用方法 + TabManagerWindow 4 个零引用函数（`_build_new_window` 等）+
+  `tests/_bench_tab_spawn.py`；AST 级测试（`test_record_input_history_async` / `test_main_widget_smoke`）改为跨
+  mixin 查找。
+  真窗回归：`tests/ui/test_unified_session_flow.py`（切走不停流/切回重建/后台落盘/活动表）、
+  `tests/ui/test_history_first_paint.py`（20 用例）。注意：worktree 需 `native/bin` 构建产物（已从主仓库复制，
+  gitignored），否则渲染器缺失相关 UI 测试失败。
+  余下：继续按域抽（模型/智能体、权限/提问浮层、团队、批量渲染与虚拟滚动、命令/快捷键、主题）；
+  每批注意三个兼容点：模块级名字被 patch（InfoBar/QTimer/MessageCard/time 等）、`__mro__[1]` 依赖、
+  AST 源码测试的查找路径。
+
+## 8. 未决与兼容项
+
+- 团队会话（TeamMail）、子代理会话、fork/分支在 `SessionRuntime` 中的表达（子会话与父会话的关系）。
+- 多窗口（`_duplicate_window`）是否保留：短期以「同服务多壳」兼容，长期单壳。
+- `is_temp`（临时对话）与草稿会话（唯一新建页）在活动表中的表达。
+
+## 9. 插件系统迁移
+
+当前插件系统对「每窗口/每标签一套」的耦合点（实测）：
+
+| 耦合点 | 现状 | 迁移后 |
+|---|---|---|
+| `UIPluginRegistry`（273KB，12 个方法带 `window_id` 参数） | `sync_floating_cards_to_tab(scope)`、`_tab_card_visibility: scope→set[card_id]`、`_card_widget_instances[host_wid]`、`sync_workbench_cards_to_tab(scope)`，scope=window_id | scope=session_id（或 GLOBAL） |
+| `WindowServiceRegistry`（`window_services.py`） | `_by_window[window_id]` 分桶；`register(key, instance, plugin_name, window_id="")`；如子智能体管理器每窗口一份 | `_by_scope[session_id]` 分桶；`register(..., scope="")` 新参数，`window_id=` 留兼容别名 |
+| 能力池 `CapabilityPool(host=self)`（main_widget `_build_ui_capabilities`） | host = `OpenAIChatToolWindow` 窗口实例；`_cap_pool_cache` 每窗口一份（建池即固化，重建后旧池返空） | host = 进程唯一 `UIHost`（EngineHost 19 键 + 会话解析）；pool 进程一份 |
+| 插件回调 ctx / `main_widget` 参数 | 带 `window_id`、`main_widget`（窗口实例） | 新增 `session_id`（必填）与 `view`；`window_id`=唯一壳 id；`main_widget` 兼容期指向壳 |
+| 事件 | `EV_TAB_SWITCHED(tab_index, window_id)` | 新增 `EV_SESSION_BOUND(session_id, prev_session_id)`；旧事件过渡期同发 |
+| 视图级扩展点 | `register_input_button` / `register_content_renderer` / `register_message_factory` / `register_footer_*` 每窗口各实例化一套 | 单套 `ConversationView` 只实例化一份 |
+| 插件独立窗口 | `register_window`（`FramelessWindow` 壳） | 不受影响 |
+| `window_id` 引用面 | `plugins/` 下 42 个 .py 文件引用 `window_id` | 兼容期不改插件；清理期再逐个改 `session_id` |
+
+迁移顺序（每步可独立回归）：
+1. **Scope 键**：`GLOBAL_WINDOW_ID`→`GLOBAL_SCOPE`；`WindowServiceRegistry` 与 `UIPluginRegistry` 的 scope 参数接受
+   session_id，`window_id=` 走兼容别名映射（先双写后切读）。
+2. **能力池 host**：新建 `UIHost`（唯一），`CapabilityPool(host=UIHost)`；providers 里「读窗口当前
+   会话/项目/模型」改读绑定会话快照（`ConversationService.snapshot(session_id)`）；`_cap_pool_cache` 收为进程一份。
+3. **回调 ctx / 事件**：ctx 加 `session_id`、`view`；切会话发 `EV_SESSION_BOUND`（`EV_TAB_SWITCHED` 过渡期同发）。
+4. **清理**：移除 `window_id` 参数与 `main_widget` 直传；插件侧按 `session_id` 取值。

@@ -1,0 +1,505 @@
+# app/core/conversation/service.py
+"""统一对话后端服务（ConversationService）：进程内唯一的会话门面。
+
+不变量（见 docs/architecture/unified-conversation.md）：
+  - 所有 API 以 ``session_id`` 寻址，不接受隐式的「当前窗口/当前会话」。
+  - 会话运行状态的权威只在 ``ActivityTable``；前端只读投影。
+  - 一个会话同一时刻最多一个活跃 run；全局并行 run 上限内调度，超额排队。
+  - 订阅者 / 活跃 run 是运行时引用；无引用进入冷却，TTL 到期释放。
+  - 事件带单调 ``seq``：先 ``snapshot()`` 后订阅增量。
+
+本模块不依赖 Qt（纯逻辑可单测）；UI 桥接由宿主的回调/信号完成。
+"""
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from loguru import logger
+
+from app.core.conversation import events as ev
+from app.core.conversation.activity import ActivityListener, ActivityRow, ActivityTable
+from app.core.conversation.runtime import RuntimePolicy, SessionRuntime, SessionSubscription
+
+Dispatcher = Callable[[str, "PendingRequest"], None]  # (session_id, request) → 宿主启动 run
+Stopper = Callable[[str, str], None]  # (session_id, request_id) → 宿主中止 run
+ReleaseHook = Callable[[str], None]  # (session_id) → 释放该会话的重对象（消息体/引擎/worker）
+EventSink = Callable[[str, dict], None]  # (session_id, event)
+
+
+@dataclass
+class PendingRequest:
+    """一条待派发/在跑的用户请求。"""
+
+    request_id: str
+    session_id: str
+    content: str
+    title: str = ""
+    project: str = ""
+    enqueued_at: float = 0.0
+    extra: dict = field(default_factory=dict)
+
+
+class ConversationService:
+    """进程内唯一的会话服务（单例）。"""
+
+    _instance: Optional["ConversationService"] = None
+    _instance_lock = threading.Lock()
+
+    @classmethod
+    def get_instance(cls) -> "ConversationService":
+        inst = cls._instance
+        if inst is None:
+            with cls._instance_lock:
+                inst = cls._instance
+                if inst is None:
+                    inst = cls()
+                    cls._instance = inst
+        return inst
+
+    @classmethod
+    def reset_instance(cls) -> None:
+        """丢弃单例（测试用）。"""
+        with cls._instance_lock:
+            cls._instance = None
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+        policy: Optional[RuntimePolicy] = None,
+        dispatcher: Optional[Dispatcher] = None,
+        stopper: Optional[Stopper] = None,
+    ) -> None:
+        self._clock = clock
+        self._wall = wall
+        self.policy = policy or RuntimePolicy()
+        self.dispatcher = dispatcher
+        self.stopper = stopper
+        self.activity_table = ActivityTable()
+        self._lock = threading.RLock()
+        self._runtimes: dict[str, SessionRuntime] = {}
+        self._seq: dict[str, int] = {}
+        self._queues: dict[str, deque[PendingRequest]] = {}
+        self._running: dict[str, PendingRequest] = {}
+        self._release_hooks: list[ReleaseHook] = []
+        self._deferred_hooks: list[tuple[ReleaseHook, str]] = []
+        # 等待用户交互的挂起载荷（permission_requested / question_requested）
+        self._pending: dict[str, dict] = {}
+
+    # ───────────── 活动表（活动会话条 / 历史页角标读这里）─────────────
+    def list_active(self) -> list[ActivityRow]:
+        return self.activity_table.active()
+
+    def activity(self, session_id: str) -> Optional[ActivityRow]:
+        return self.activity_table.get(session_id)
+
+    def add_activity_listener(self, listener: ActivityListener) -> None:
+        self.activity_table.add_listener(listener)
+
+    def remove_activity_listener(self, listener: ActivityListener) -> None:
+        self.activity_table.remove_listener(listener)
+
+    def dismiss_error(self, session_id: str) -> bool:
+        """用户已确认该会话的报错 → 移出活动表。"""
+        return self.activity_table.dismiss_error(session_id)
+
+    def forget_session(self, session_id: str) -> None:
+        """会话被删除/归档：移出活动表、清队列与 seq、停 run 并释放运行时。"""
+        dispatches: list[tuple[str, PendingRequest]] = []
+        deliveries: list[tuple[list[EventSink], dict]] = []
+        with self._lock:
+            run = self._running.pop(session_id, None)
+            self.activity_table.remove(session_id)
+            self._queues.pop(session_id, None)
+            self._seq.pop(session_id, None)
+            self._pending.pop(session_id, None)
+            rt = self._runtimes.get(session_id)
+            runner = rt.runner if rt is not None else None
+            if rt is not None:
+                rt.run_active = False
+                rt.current_request_id = ""
+                rt.refresh_idle(self._clock())
+            dispatches, deliveries = self._pump_locked()
+        if run is not None:
+            self._stop_run(session_id, run.request_id, runner)
+        with self._lock:
+            self._release_runtime_locked(session_id)
+        self._flush_deferred_hooks()
+        self._deliver_all(deliveries)
+        self._dispatch_all(dispatches)
+
+    # ───────────── 快照与订阅（前端视图绑定一个会话）─────────────
+    def snapshot(self, session_id: str) -> dict:
+        """绑定前取一次基线（seq 之后的增量由订阅补齐）。"""
+        with self._lock:
+            row = self.activity_table.get(session_id)
+            running = self._running.get(session_id)
+            pending = self._pending.get(session_id)
+            return {
+                "session_id": session_id,
+                "seq": self._seq.get(session_id, 0),
+                "activity": row.to_dict() if row is not None else None,
+                "running": running is not None,
+                "request_id": running.request_id if running is not None else "",
+                "queued": len(self._queues.get(session_id) or ()),
+                "pending": dict(pending) if pending is not None else None,
+            }
+
+    def subscribe(self, session_id: str, sink: EventSink) -> SessionSubscription:
+        """订阅某个会话的事件流；返回句柄，unsubscribe 幂等。"""
+        now = self._clock()
+        with self._lock:
+            rt = self._ensure_runtime_locked(session_id, now)
+            sub = SessionSubscription(self, session_id, sink)
+            rt.subscriptions.append(sub)
+            rt.refresh_idle(now)
+        self._flush_deferred_hooks()
+        return sub
+
+    def _unsubscribe(self, sub: SessionSubscription) -> None:
+        now = self._clock()
+        with self._lock:
+            rt = self._runtimes.get(sub.session_id)
+            if rt is not None:
+                try:
+                    rt.subscriptions.remove(sub)
+                except ValueError:
+                    pass
+                rt.refresh_idle(now)
+        self._flush_deferred_hooks()
+
+    # ───────────── 命令（全部 session_id 寻址）─────────────
+    def send(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        title: str = "",
+        project: str = "",
+        request_id: Optional[str] = None,
+        allow_blank: bool = False,
+        **extra: Any,
+    ) -> str:
+        """提交一条用户消息；重复 request_id 幂等。返回 request_id。
+
+        ``allow_blank=True`` 放行空文本（纯附件 / 图片 / 内部会话消息等
+        以 extra 携带实质内容的发送）。
+        """
+        if not session_id:
+            raise ValueError("session_id 不能为空")
+        if not allow_blank and (not isinstance(content, str) or not content.strip()):
+            raise ValueError("消息内容不能为空")
+        if not isinstance(content, str):
+            content = str(content or "")
+        rid = request_id or uuid.uuid4().hex
+        with self._lock:
+            queue = self._queues.setdefault(session_id, deque())
+            current = self._running.get(session_id)
+            if (current is not None and current.request_id == rid) or any(r.request_id == rid for r in queue):
+                return rid
+            queue.append(
+                PendingRequest(
+                    request_id=rid,
+                    session_id=session_id,
+                    content=content,
+                    title=title,
+                    project=project,
+                    enqueued_at=self._clock(),
+                    extra=extra,
+                )
+            )
+            self._ensure_runtime_locked(session_id, self._clock())
+            dispatches, deliveries = self._pump_locked()
+        self._flush_deferred_hooks()
+        self._deliver_all(deliveries)
+        self._dispatch_all(dispatches)
+        return rid
+
+    def stop(self, session_id: str) -> bool:
+        """停止：中止当前 run 并清空该会话排队的请求。"""
+        with self._lock:
+            req = self._running.get(session_id)
+            queue = self._queues.get(session_id)
+            had_queue = bool(queue)
+            if queue:
+                queue.clear()
+            if req is None and not had_queue:
+                return False
+        if req is not None:
+            with self._lock:
+                rt = self._runtimes.get(session_id)
+                runner = rt.runner if rt is not None else None
+            self._stop_run(session_id, req.request_id, runner)
+            self.publish(session_id, ev.RUN_STOPPED, {"request_id": req.request_id})
+        return True
+
+    def pending_count(self, session_id: str) -> int:
+        with self._lock:
+            return len(self._queues.get(session_id) or ())
+
+    def is_pending(self, session_id: str, request_id: str) -> bool:
+        """请求是否仍在运行或排队（已被接受、尚未收尾）。"""
+        rid = str(request_id or "")
+        if not rid:
+            return False
+        with self._lock:
+            run = self._running.get(session_id)
+            if run is not None and run.request_id == rid:
+                return True
+            queue = self._queues.get(session_id)
+            return bool(queue and any(r.request_id == rid for r in queue))
+
+    def drop_pending(self, session_id: str) -> int:
+        """丢弃该会话未派发的排队请求（用户停止/取消），返回丢弃条数。"""
+        with self._lock:
+            queue = self._queues.get(session_id)
+            dropped = len(queue) if queue else 0
+            if queue:
+                queue.clear()
+        return dropped
+
+    def runtime_alive(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._runtimes
+
+    # ───────────── 会话运行时：每会话引擎绑定（P2b）─────────────
+    def attach_runner(self, session_id: str, runner: Any) -> None:
+        """把会话级引擎句柄（backend / worker 等）挂到会话运行时（会话运行时不存在则建）。"""
+        if not session_id:
+            return
+        now = self._clock()
+        with self._lock:
+            rt = self._ensure_runtime_locked(session_id, now)
+            rt.runner = runner
+            rt.last_active_at = now
+        self._flush_deferred_hooks()
+
+    def runner_of(self, session_id: str) -> Optional[Any]:
+        with self._lock:
+            rt = self._runtimes.get(session_id)
+            return rt.runner if rt is not None else None
+
+    def detach_runner(self, session_id: str, *, release: bool = True) -> Optional[Any]:
+        """摘下会话级引擎句柄；release=True 时若运行时无引用则顺带释放。"""
+        with self._lock:
+            rt = self._runtimes.get(session_id)
+            if rt is None:
+                return None
+            runner = rt.runner
+            rt.runner = None
+            if release:
+                self._release_runtime_locked(session_id)
+        self._flush_deferred_hooks()
+        return runner
+
+    # ───────────── 事件入口（引擎 / worker 上报）─────────────
+    def publish(self, session_id: str, event_type: str, payload: Optional[dict] = None) -> dict:
+        """发布一个会话事件：分配 seq、推进活动表、投递给该会话订阅者。
+
+        ``run_finished`` / ``run_stopped`` 会结束该会话的 run 槽并触发下一轮调度。
+        """
+        payload = dict(payload or {})
+        deliveries: list[tuple[list[EventSink], dict]] = []
+        dispatches: list[tuple[str, PendingRequest]] = []
+        with self._lock:
+            event, sinks = self._emit_locked(session_id, event_type, payload)
+            deliveries.append((sinks, event))
+            if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED):
+                self._finish_run_locked(session_id)
+                dispatches, more = self._pump_locked()
+                deliveries.extend(more)
+        self._flush_deferred_hooks()
+        self._deliver_all(deliveries)
+        self._dispatch_all(dispatches)
+        return event
+
+    # ───────────── 资源管控 ─────────────
+    def add_release_hook(self, hook: ReleaseHook) -> None:
+        with self._lock:
+            if hook not in self._release_hooks:
+                self._release_hooks.append(hook)
+
+    def remove_release_hook(self, hook: ReleaseHook) -> None:
+        with self._lock:
+            try:
+                self._release_hooks.remove(hook)
+            except ValueError:
+                pass
+
+    def release_runtime(self, session_id: str) -> bool:
+        """显式释放无引用的运行时（有订阅者或 run 活跃时拒绝）。"""
+        with self._lock:
+            ok = self._release_runtime_locked(session_id)
+        self._flush_deferred_hooks()
+        return ok
+
+    def sweep(self, now: Optional[float] = None) -> list[str]:
+        """冷却回收：释放超过 idle_ttl 的无引用运行时；仍超驻留上限再驱逐最久未用。"""
+        now = self._clock() if now is None else now
+        freed: list[str] = []
+        with self._lock:
+            for sid, rt in list(self._runtimes.items()):
+                if rt.pinned:
+                    continue
+                since = rt.idle_since if rt.idle_since is not None else rt.last_active_at
+                if now - since >= self.policy.idle_ttl_s and self._release_runtime_locked(sid):
+                    freed.append(sid)
+            while len(self._runtimes) > self.policy.max_runtimes:
+                victims = [r for r in self._runtimes.values() if not r.pinned]
+                if not victims:
+                    break
+                victim = min(victims, key=lambda r: r.last_active_at)
+                if not self._release_runtime_locked(victim.session_id):
+                    break
+                freed.append(victim.session_id)
+        self._flush_deferred_hooks()
+        return freed
+
+    # ───────────── 内部（调用方必须持锁）─────────────
+    def _ensure_runtime_locked(self, session_id: str, now: float) -> SessionRuntime:
+        rt = self._runtimes.get(session_id)
+        if rt is not None:
+            rt.last_active_at = now
+            return rt
+        if len(self._runtimes) >= self.policy.max_runtimes:
+            victims = sorted(
+                (r for r in self._runtimes.values() if not r.pinned),
+                key=lambda r: r.last_active_at,
+            )
+            overflow = len(self._runtimes) - self.policy.max_runtimes + 1
+            for victim in victims[:overflow]:
+                self._release_runtime_locked(victim.session_id)
+        rt = SessionRuntime(session_id, now)
+        self._runtimes[session_id] = rt
+        return rt
+
+    def _release_runtime_locked(self, session_id: str) -> bool:
+        rt = self._runtimes.get(session_id)
+        if rt is None or rt.pinned:
+            return False
+        del self._runtimes[session_id]
+        for hook in self._release_hooks:
+            self._deferred_hooks.append((hook, session_id))
+        return True
+
+    def _emit_locked(self, session_id: str, event_type: str, payload: dict) -> tuple[dict, list[EventSink]]:
+        seq = self._seq.get(session_id, 0) + 1
+        self._seq[session_id] = seq
+        event = {**payload, "session_id": session_id, "type": event_type, "seq": seq, "ts": self._wall()}
+        if event_type in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
+            self._pending[session_id] = {**payload, "type": event_type}
+        elif event_type in (
+            ev.PERMISSION_DECIDED,
+            ev.QUESTION_ANSWERED,
+            ev.RUN_STARTED,
+            ev.RUN_FINISHED,
+            ev.RUN_STOPPED,
+            ev.ERROR,
+        ):
+            self._pending.pop(session_id, None)
+        self.activity_table.apply_event(session_id, event_type, payload, seq=seq, ts=event["ts"])
+        rt = self._runtimes.get(session_id)
+        sinks = [s.sink for s in rt.subscriptions] if rt is not None else []
+        return event, sinks
+
+    def _pump_locked(self) -> tuple[list[tuple[str, PendingRequest]], list[tuple[list[EventSink], dict]]]:
+        """在并行上限内按入队顺序派发；返回 (待派发, 待投递)。"""
+        dispatches: list[tuple[str, PendingRequest]] = []
+        deliveries: list[tuple[list[EventSink], dict]] = []
+        limit = max(1, int(self.policy.max_parallel_runs))
+        while len(self._running) < limit:
+            picked: Optional[tuple[str, PendingRequest]] = None
+            for sid, queue in self._queues.items():
+                if not queue or sid in self._running:
+                    continue
+                picked = (sid, queue.popleft())
+                break
+            if picked is None:
+                break
+            sid, req = picked
+            now = self._clock()
+            rt = self._ensure_runtime_locked(sid, now)
+            rt.run_active = True
+            rt.current_request_id = req.request_id
+            rt.refresh_idle(now)
+            self._running[sid] = req
+            event, sinks = self._emit_locked(
+                sid,
+                ev.RUN_STARTED,
+                {"request_id": req.request_id, "title": req.title, "project": req.project},
+            )
+            deliveries.append((sinks, event))
+            dispatches.append((sid, req))
+        return dispatches, deliveries
+
+    def _finish_run_locked(self, session_id: str) -> None:
+        self._running.pop(session_id, None)
+        rt = self._runtimes.get(session_id)
+        if rt is not None:
+            rt.run_active = False
+            rt.current_request_id = ""
+            rt.refresh_idle(self._clock())
+
+    # ───────────── 锁外执行（回调 / 钩子）─────────────
+    def _flush_deferred_hooks(self) -> None:
+        with self._lock:
+            hooks, self._deferred_hooks = self._deferred_hooks, []
+        for hook, session_id in hooks:
+            self._call_hook(hook, session_id)
+
+    @staticmethod
+    def _call_hook(fn: Callable[..., Any], *args: Any) -> None:
+        try:
+            fn(*args)
+        except Exception:  # noqa: BLE001 - 钩子异常不得打断服务主流程
+            logger.exception("[ConversationService] 钩子调用失败")
+
+    @staticmethod
+    def _deliver_all(deliveries: list[tuple[list[EventSink], dict]]) -> None:
+        for sinks, event in deliveries:
+            for sink in sinks:
+                try:
+                    sink(event["session_id"], event)
+                except Exception:  # noqa: BLE001 - 订阅者异常隔离
+                    logger.exception("[ConversationService] 订阅者回调失败")
+
+    def _dispatch_all(self, dispatches: list[tuple[str, PendingRequest]]) -> None:
+        for session_id, req in dispatches:
+            with self._lock:
+                rt = self._runtimes.get(session_id)
+                runner = rt.runner if rt is not None else None
+            start = getattr(runner, "start", None)
+            if callable(start):
+                try:
+                    ok = start(req)
+                except Exception:  # noqa: BLE001 - 会话 runner 异常要收口状态、释放并行槽
+                    logger.exception("[ConversationService] 会话 runner 启动 run 失败")
+                    ok = False
+                if ok is False:
+                    self.publish(session_id, ev.ERROR, {"message": "派发失败"})
+                    self.publish(session_id, ev.RUN_FINISHED, {"ok": False, "error": "派发失败"})
+                continue
+            dispatcher = self.dispatcher
+            if not callable(dispatcher):
+                continue
+            try:
+                dispatcher(session_id, req)
+            except Exception:  # noqa: BLE001 - 派发失败要收口状态、释放并行槽
+                logger.exception("[ConversationService] 派发 run 失败")
+                self.publish(session_id, ev.ERROR, {"message": "派发失败"})
+                self.publish(session_id, ev.RUN_FINISHED, {"ok": False, "error": "派发失败"})
+
+    def _stop_run(self, session_id: str, request_id: str, runner: Any = None) -> None:
+        """停止一个 run：优先会话 runner.stop，其次宿主 stopper 兼容回调。"""
+        stop = getattr(runner, "stop", None)
+        if callable(stop):
+            self._call_hook(stop, request_id)
+            return
+        if callable(self.stopper):
+            self._call_hook(self.stopper, session_id, request_id)

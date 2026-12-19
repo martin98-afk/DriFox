@@ -1,0 +1,462 @@
+# -*- coding: utf-8 -*-
+"""统一会话 UI 接入（P2b）真窗流程回归。
+
+真实 Qt 主窗口（TabManagerWindow + OpenAIChatToolWindow + 活动条）上验证：
+  - 当前会话发送经统一服务派发到该会话 runner 引擎（活动表 RUNNING）；
+  - 切走会话不停止旧会话流（UI 转无头，UI 回调不再触发，活动表保持 RUNNING）；
+  - 后台流结束无头落盘（历史库写入）+ 活动表移除，切回可见最终消息；
+  - 切回运行中会话：UI 回调恢复 + 流式卡片/按钮/哨兵重建。
+
+模型/worker 用可控假引擎替代（真实 UI 回调链、真实会话切换与历史读写不变）。
+运行： ``python -m pytest tests/ui/test_unified_session_flow.py -v``
+"""
+
+from __future__ import annotations
+
+import pytest
+
+pytestmark = pytest.mark.ui
+
+
+class _DummyExecutor:
+    def take_stopped_worker(self):
+        return None
+
+    def finalize_stopped_worker(self, worker, timeout_ms=None):
+        return []
+
+
+class _FakeEngine:
+    """最小会话引擎：可控事件源（真实 UI 回调挂在它上面）。"""
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        self.callbacks: dict = {}
+        self.sent: list = []
+        self.stop_calls: list = []
+        self.cleaned = False
+        self._streaming = False
+        self.agent = ""
+
+    @property
+    def is_streaming(self) -> bool:
+        return self._streaming
+
+    def set_callback(self, name, cb):
+        self.callbacks[name] = cb
+
+    def clear_callbacks(self):
+        self.callbacks.clear()
+
+    def send_message(self, text, **kwargs):
+        if self._streaming:
+            return False
+        self.sent.append((text, dict(kwargs)))
+        self._streaming = True
+        self.emit("stream_started")
+        return True
+
+    def stop(self, timeout_ms=None):
+        self.stop_calls.append(timeout_ms)
+        self._streaming = False
+        return []
+
+    def cleanup(self):
+        self.cleaned = True
+        self._streaming = False
+
+    def cleanup_worker(self):
+        return None
+
+    def get_current_worker(self):
+        return None
+
+    def cancel_streaming(self):
+        self._streaming = False
+
+    def finalize_stop(self, timeout_ms=None):
+        self._streaming = False
+        return []
+
+    def get_last_cache_stats(self):
+        return None
+
+    def set_streaming(self, value):
+        return None
+
+    def _invalidate_session_system_prompt_cache(self):
+        return None
+
+    @property
+    def conversation_executor(self):
+        return _DummyExecutor()
+
+    def set_current_agent(self, name):
+        self.agent = name
+
+    def switch_agent(self, name):
+        self.agent = name
+
+    def approve_tool_permission(self, *a, **k):
+        return None
+
+    def deny_tool_permission(self, *a, **k):
+        return None
+
+    def provide_question_answer(self, answer):
+        return None
+
+    def get_context_usage(self):
+        return (0, 0)
+
+    def get_context_usage_snapshot(self, *a, **k):
+        return {}
+
+    def emit(self, name, *args):
+        if name in ("stream_finished", "error"):
+            self._streaming = False
+        cb = self.callbacks.get(name)
+        if cb is not None:
+            return cb(*args)
+        return None
+
+
+def _wait_idle_init(mw, qtbot) -> None:
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+
+
+@pytest.fixture()
+def flow(ui_app, qtbot):
+    from app.core.conversation.service import ConversationService
+
+    tm = ui_app["tm"]
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+    backend = mw.backend
+    svc = ConversationService.get_instance()
+
+    # 换假引擎工厂：清掉初始化期建的真实 runner 与服务绑定
+    for sid in list(getattr(backend, "_session_runners", {})):
+        try:
+            svc.forget_session(sid)
+        except Exception:
+            pass
+    backend._session_runners.clear()
+    sub = getattr(backend, "_ui_subscription", None)
+    if sub is not None:
+        try:
+            sub.unsubscribe()
+        except Exception:
+            pass
+        backend._ui_subscription = None
+    backend._ui_session_id = ""
+    backend._chat_engine = None
+    engines: dict[str, _FakeEngine] = {}
+
+    def factory(session):
+        eng = _FakeEngine(session.session_id)
+        engines[session.session_id] = eng
+        return eng
+
+    backend._session_engine_factory = factory
+    seeded: set = set()
+    history_sids: set = set()
+    orig_session = mw.session_manager.get_current_session()
+    yield {
+        "tm": tm,
+        "mw": mw,
+        "backend": backend,
+        "svc": svc,
+        "engines": engines,
+        "qtbot": qtbot,
+        "seeded": seeded,
+        "history_sids": history_sids,
+    }
+    # teardown：清理测试留下的会话/运行态，避免污染同进程后续 UI 测试（欢迎卡最近会话列表等）
+    try:
+        for sid in list(getattr(backend, "_session_runners", {})):
+            try:
+                svc.forget_session(sid)
+            except Exception:
+                pass
+        backend._session_runners.clear()
+        sub2 = getattr(backend, "_ui_subscription", None)
+        if sub2 is not None:
+            try:
+                sub2.unsubscribe()
+            except Exception:
+                pass
+        backend._ui_subscription = None
+        backend._ui_session_id = ""
+        backend._chat_engine = None
+        for sid in list(history_sids | seeded):
+            try:
+                mw.history_manager.delete_history_by_id(sid, missing_ok=True)
+            except Exception:
+                pass
+        for sid in list(seeded):
+            try:
+                mw.session_manager.sessions = [
+                    s for s in mw.session_manager.sessions if getattr(s, "session_id", "") != sid
+                ]
+            except Exception:
+                pass
+        if orig_session is not None:
+            try:
+                mw.session_manager.set_current_session(orig_session)
+            except Exception:
+                pass
+        mw._is_streaming = False
+        mw._session_switched = False
+        mw._reset_bottom_follow()
+        mw._dismiss_pending_overlay_cards()
+    except Exception:
+        pass
+    backend._session_engine_factory = None
+
+
+def _seed_session(mw, sid: str, title: str, messages: list) -> None:
+    """把会话写入隔离历史库 + SessionManager，供 _switch_to_session_by_id 读取。"""
+    from app.core.conversation.chat_session import ChatSession
+
+    sm = mw.session_manager
+    sess = ChatSession(name=title)
+    sess.session_id = sid
+    sess.messages = messages
+    sm.sessions.append(sess)
+    mw.history_manager.save_session(messages=messages, title=title, session_id=sid, project="UI测试项目")
+    mw.history_manager.flush()
+
+
+def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
+    from app.core.conversation.activity import ActivityState
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    # 会话 A：当前会话，绑定 fake 引擎
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+    assert sid_a in engines
+
+    # 发送到 A（经统一服务 → 该会话 runner 引擎；真实 UI 回调触发 _on_stream_started）
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    assert engine_a.sent and engine_a.sent[0][0] == "hi"
+    row = svc.activity(sid_a)
+    assert row is not None and row.state is ActivityState.RUNNING
+    assert mw._is_streaming is True
+    # 模拟发送后 session.messages 末尾为用户消息（worker 预处理写入）
+    sa.messages.append({"role": "user", "content": "hi"})
+
+    # 会话 B：写入历史 + SessionManager，经真实入口切会话
+    _seed_session(
+        mw, "ui-flow-b", "会话B", [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
+    )
+    flow["seeded"].add("ui-flow-b")
+    mw._switch_to_session_by_id("ui-flow-b")
+    qtbot.wait(80)
+
+    assert backend._ui_session_id == "ui-flow-b"
+    assert mw._is_streaming is False  # 窗口展示状态已复位
+    assert engine_a.is_streaming is True  # 后台会话不停流
+    assert not engine_a.stop_calls
+    assert svc.activity(sid_a) is not None and svc.activity(sid_a).state is ActivityState.RUNNING
+    # 切走后 A 的 chunk 无头：UI 回调不再被调用（不进入流式展示）
+    engine_a.emit("content_received", "后台片段")
+    assert mw._is_streaming is False
+
+    # 切回运行中的 A：UI 回调恢复 + 流式卡片/按钮重建
+    mw._switch_to_session_by_id(sid_a)
+    qtbot.wait(80)
+    assert backend._ui_session_id == sid_a
+    assert mw._is_streaming is True
+    assert mw._session_switched is False
+    assert mw._current_assistant_card is not None
+    # 切回后引擎事件重新驱动 UI（content_received 进入当前助手卡）
+    engine_a.emit("content_received", "继续输出")
+
+    # 流结束：活动表移除 + UI 收尾
+    engine_a.emit("stream_finished", "done")
+    qtbot.wait(120)
+    assert svc.activity(sid_a) is None
+    assert mw._is_streaming is False
+
+
+def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(60)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+
+    _seed_session(
+        mw, "ui-flow-b2", "会话B2", [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
+    )
+    flow["seeded"].add("ui-flow-b2")
+    mw._switch_to_session_by_id("ui-flow-b2")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-b2"
+
+    # 后台会话落盘（无头）：worker 快照合并 + 持久化
+    worker_snapshot = [
+        {"role": "user", "content": "问题 A"},
+        {"role": "assistant", "content": "回答 A"},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "最终回答"},
+    ]
+    engine_a.emit("messages_updated", worker_snapshot)
+    engine_a.emit("stream_finished", "最终回答")
+    qtbot.wait(120)
+
+    assert svc.activity(sid_a) is None
+    record = mw.history_manager.get_session_by_session_id(sid_a, cache_messages=False)
+    assert record is not None
+    contents = [m.get("content") for m in (record.get("messages") or [])]
+    assert "最终回答" in contents
+
+    # 切回 A（已完成）：展示来自历史库的最新消息
+    mw._switch_to_session_by_id(sid_a)
+    qtbot.wait(80)
+    cur = mw.session_manager.get_current_session()
+    assert cur is not None and cur.session_id == sid_a
+    assert "最终回答" in [m.get("content") for m in cur.messages]
+    assert mw._is_streaming is False
+
+
+def test_background_and_foreground_streams_run_concurrently(flow):
+    """并发对话：A 后台流与 B 前台流同时运行、事件互相隔离、先完成后切回。"""
+    from app.core.conversation.activity import ActivityState
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(60)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+    # A 开始流式，然后切走（A 转后台继续跑）
+    assert backend.send_message_to_engine("hi-A") is True
+    engine_a = engines[sid_a]
+    _seed_session(
+        mw, "ui-flow-b", "会话B", [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
+    )
+    flow["seeded"].add("ui-flow-b")
+    mw._switch_to_session_by_id("ui-flow-b")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-b"
+    assert engine_a.is_streaming is True
+
+    # B 前台发送：两条流并行（各自引擎、各自活动行）
+    assert backend.send_message_to_engine("hi-B") is True
+    engine_b = engines["ui-flow-b"]
+    assert engine_b.sent and engine_b.sent[0][0] == "hi-B"
+    assert engine_a.is_streaming is True and engine_b.is_streaming is True
+    assert svc.activity(sid_a) is not None and svc.activity(sid_a).state is ActivityState.RUNNING
+    assert svc.activity("ui-flow-b") is not None and svc.activity("ui-flow-b").state is ActivityState.RUNNING
+    assert mw._is_streaming is True
+
+    # 事件隔离：各自订阅者只收自己会话的 chunk
+    got_a: list = []
+    got_b: list = []
+    svc.subscribe(sid_a, lambda sid, e: got_a.append(e["type"]))
+    svc.subscribe("ui-flow-b", lambda sid, e: got_b.append(e["type"]))
+    engine_a.emit("content_received", "A-chunk")
+    engine_b.emit("content_received", "B-chunk")
+    assert got_a == ["stream_chunk"] and got_b == ["stream_chunk"]
+
+    # 前台 B 先结束：A 后台流不受影响
+    engine_b.emit("stream_finished", "B done")
+    qtbot.wait(80)
+    assert svc.activity("ui-flow-b") is None
+    assert svc.activity(sid_a) is not None and svc.activity(sid_a).state is ActivityState.RUNNING
+    assert engine_a.is_streaming is True
+    assert mw._is_streaming is False
+
+    # 切回仍在流式的 A：流式 UI 恢复；收尾后活动表清空
+    mw._switch_to_session_by_id(sid_a)
+    qtbot.wait(80)
+    assert mw._is_streaming is True
+    engine_a.emit("stream_finished", "A done")
+    qtbot.wait(100)
+    assert svc.activity(sid_a) is None
+    assert svc.list_active() == []
+    assert mw._is_streaming is False
+
+
+def test_parallel_limit_queues_and_auto_dispatches(flow):
+    """并行槽满：前台 B 发送排队；A 结束后服务自动派发 B（stream_started 驱动 UI 进流式）。"""
+    from app.core.conversation.activity import ActivityState
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    old_limit = svc.policy.max_parallel_runs
+    svc.policy.max_parallel_runs = 1
+    try:
+        sa = mw.session_manager.get_current_session()
+        sid_a = sa.session_id
+        flow["history_sids"].add(sid_a)
+        sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+        mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+        mw.history_manager.flush()
+        mw._display_current_session()
+        qtbot.wait(60)
+        assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+        assert backend.send_message_to_engine("hi-A") is True
+        engine_a = engines[sid_a]
+        _seed_session(
+            mw, "ui-flow-b", "会话B", [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
+        )
+        flow["seeded"].add("ui-flow-b")
+        mw._switch_to_session_by_id("ui-flow-b")
+        qtbot.wait(80)
+        assert backend._ui_session_id == "ui-flow-b"
+
+        # B 前台发送：并行槽被 A 占满 → B 排队（尚未启动）
+        assert backend.send_message_to_engine("hi-B") is True
+        engine_b = engines["ui-flow-b"]
+        assert engine_b.sent == []
+        assert svc.snapshot("ui-flow-b")["queued"] == 1
+        assert svc.activity("ui-flow-b") is None
+        assert mw._is_streaming is False
+        assert svc.activity(sid_a) is not None and svc.activity(sid_a).state is ActivityState.RUNNING
+
+        # A 后台结束 → 槽空出 → 服务自动派发 B，stream_started 驱动 UI 进入流式
+        engine_a.emit("stream_finished", "A done")
+        qtbot.wait(100)
+        assert engine_b.sent == [("hi-B", {})]
+        assert svc.activity("ui-flow-b") is not None and svc.activity("ui-flow-b").state is ActivityState.RUNNING
+        assert mw._is_streaming is True
+
+        engine_b.emit("stream_finished", "B done")
+        qtbot.wait(100)
+        assert svc.activity("ui-flow-b") is None
+        assert mw._is_streaming is False
+    finally:
+        svc.policy.max_parallel_runs = old_limit

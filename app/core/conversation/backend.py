@@ -11,6 +11,7 @@ import queue
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -18,6 +19,7 @@ import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QObject, QThreadPool, pyqtSignal, QTimer
 
+from app.core.conversation import events as ev
 
 # Auto-compact 防重复触发冷却（秒）
 _AUTO_COMPACT_COOLDOWN = 30.0
@@ -327,6 +329,22 @@ class ChatBackend(QObject):
         self._window_id: str = window_id
         # 当前流所属会话快照。窗口切换会话后，迟到的工具事件仍归到原流。
         self._activity_session = None
+        # 统一服务事件桥的流所属会话（ConversationService.publish 的 session_id 来源）
+        self._service_session = None
+        # 统一会话服务（P2b）：绑定后的服务句柄 + 每会话 runner（session_id → SessionRunner）
+        self._service = None
+        self._session_runners: Dict[str, Any] = {}
+        # 每会话引擎工厂（测试注入；None 时走默认 UIEngine 工厂）
+        self._session_engine_factory: Optional[Callable] = None
+        # UI 会话绑定（P2b UI 接入）：当前绑定 UI 的会话 id（切走 = 无头继续流）
+        self._ui_session_id: str = ""
+        # UI 回调（trace 包装后的原始回调），按 _ui_session_id 动态分发给当前 UI 绑定会话
+        self._ui_callbacks_wrapped: Dict[str, Callable] = {}
+        # 窗口当前 agent（新绑定的会话引擎建好后同步，避免每会话引擎丢失窗口 agent 选择）
+        self._ui_agent: str = ""
+        self._ensuring_deferred: bool = False
+        # 当前 UI 绑定会话的服务订阅句柄（pin 运行时；切走时释放）
+        self._ui_subscription = None
 
         # 核心组件（后端自己创建）
         self._session_manager: Optional[SessionManager] = None
@@ -832,6 +850,15 @@ class ChatBackend(QObject):
         except Exception as e:
             logger.warning(f"[ChatBackend] 注入 evict 释放回调失败（跳过）: {e}")
 
+        # [MEM] 会话 pin 谓词：运行中（流式未结束）的会话不得被淘汰/释放消息体，
+        # 否则 32 并发对话时非当前会话的消息体被释放会丢刚发送的上下文。
+        try:
+            _sm = self._session_manager
+            if _sm is not None and hasattr(_sm, "set_pin_predicate"):
+                _sm.set_pin_predicate(self._is_session_pinned)
+        except Exception as e:
+            logger.warning(f"[ChatBackend] 注入会话 pin 谓词失败（跳过）: {e}")
+
         # 连接 hook 消息更新信号 → UI 刷新（跨线程安全）
         self._hook_messages_updated.connect(self._on_hook_messages_changed)
 
@@ -930,6 +957,24 @@ class ChatBackend(QObject):
         flush 把 UI 回调注册进新实例，旧实例回调字典为空，表现为团队对话
         后台正常但前端卡片空白（2026-09-15 团队成员无法对话的根因）。
         """
+        if self._ui_session_id:
+            # UI 会话路径：为当前绑定会话建 runner 引擎（每会话独立引擎）
+            sid = self._ui_session_id
+            runner = self._session_runners.get(sid)
+            if runner is not None and runner.engine is self._chat_engine:
+                return
+            if self._tool_executor is None:
+                logger.warning("[ChatBackend] ToolExecutor 未创建，跳过引擎延迟创建")
+                return
+            try:
+                from app.plugins.loaders.runtime_component_loader import ensure_engine_watcher
+
+                ensure_engine_watcher()
+                self.bind_ui_session(sid, create=True)
+                logger.info("[ChatBackend] 会话引擎延迟创建完成")
+            except Exception as e:
+                logger.error(f"[ChatBackend] 会话引擎延迟创建失败: {e}")
+            return
         if self._chat_engine is not None:
             return
         if self._tool_executor is None:
@@ -944,14 +989,7 @@ class ChatBackend(QObject):
             ensure_engine_watcher()
             # 多窗口隔离：团队成员窗口使用 team_member 策略（跳过 Pre/PostAssistant
             # 等主对话语义 hook，避免污染成员的邮件驱动对话流边界）。
-            hook_policy_id = None
-            try:
-                from app.core.team.team_manager import TeamManager
-
-                if TeamManager.get_instance().is_team_member(self._window_id):
-                    hook_policy_id = "team_member"
-            except Exception:
-                pass
+            hook_policy_id = self._resolve_hook_policy_id()
             self._chat_engine = create_engine_for_slot(
                 "ui",
                 ChatEngine,
@@ -992,14 +1030,377 @@ class ChatBackend(QObject):
         用户可能在 600ms 延迟窗口内发起首条消息，此时 chat_engine 尚未创建，
         发送会静默失败。此方法按依赖顺序同步创建缺失组件，保证发送路径可用。
         """
-        if self._chat_engine is not None:
+        if getattr(self, "_ensuring_deferred", False):
             return
-        if self._memory_manager is None:
-            self._deferred_create_memory_manager()
+        self._ensuring_deferred = True
+        try:
+            if self._ui_session_id:
+                sid = self._ui_session_id
+                runner = self._session_runners.get(sid)
+                if runner is not None and runner.engine is self._chat_engine:
+                    return
+                if self._memory_manager is None:
+                    self._deferred_create_memory_manager()
+                if self._tool_executor is None:
+                    self._deferred_create_tool_executor()
+                if self._tool_executor is not None:
+                    self.bind_ui_session(sid, create=True)
+                return
+            if self._chat_engine is not None:
+                return
+            if self._memory_manager is None:
+                self._deferred_create_memory_manager()
+            if self._tool_executor is None:
+                self._deferred_create_tool_executor()
+            if self._chat_engine is None:
+                self._deferred_create_engines()
+        finally:
+            self._ensuring_deferred = False
+
+    # ========== 统一会话服务：会话级 runner（P2b）==========
+
+    def bind_service(self, service=None):
+        """绑定统一会话服务（幂等）：登记运行时释放钩子，返回服务句柄。"""
+        from app.core.conversation.service import ConversationService
+
+        svc = service or ConversationService.get_instance()
+        if self._service is svc:
+            return svc
+        if self._service is not None:
+            try:
+                self._service.remove_release_hook(self._on_service_release_runtime)
+            except Exception:
+                pass
+        self._service = svc
+        if hasattr(svc, "add_release_hook"):
+            svc.add_release_hook(self._on_service_release_runtime)
+        return svc
+
+    def _service_instance(self):
+        if self._service is None:
+            self.bind_service()
+        return self._service
+
+    def _on_service_release_runtime(self, session_id: str) -> None:
+        """会话运行时被服务释放（冷却/驱逐/遗忘）：清理该会话 runner 的引擎重对象。"""
+        runner = self._session_runners.pop(session_id, None)
+        if runner is None:
+            return
+        try:
+            runner.cleanup()
+        except Exception as exc:  # noqa: BLE001 - 释放钩子异常不得打断服务
+            logger.debug(f"[ChatBackend] 释放会话 runner 失败 {session_id[:8]}: {exc}")
+
+    def ensure_session_runner(self, session_id: str, session=None):
+        """获取/创建会话 runner 并挂到 ConversationService 运行时（每会话一份引擎）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        runner = self._session_runners.get(sid)
+        if runner is not None:
+            if session is not None:
+                runner.session = session
+            return runner
+        if session is None:
+            session = self._session_by_id(sid)
+        if session is None:
+            logger.warning(f"[ChatBackend] ensure_session_runner 找不到会话: {sid[:8]}")
+            return None
+        engine = self._create_session_engine(session)
+        if engine is None:
+            return None
+        self._install_session_bridge(sid, engine)
+        from app.core.conversation.runner import SessionRunner
+
+        svc = self._service_instance()
+        runner = SessionRunner(sid, session, engine, svc)
+        self._session_runners[sid] = runner
+        if hasattr(svc, "attach_runner"):
+            svc.attach_runner(sid, runner)
+        return runner
+
+    def bind_ui_session(self, session_id: str, session=None, *, create: Optional[bool] = None):
+        """把 UI 绑定切到 session_id：该会话 runner 引擎成为当前引擎并挂 UI 回调。
+
+        切走会话不停止其 run（无头继续流）：事件分发器按 ``_ui_session_id``
+        动态决定是否调用 UI 回调。``create=None`` 时按延迟组件是否就绪自动决定
+        是否创建引擎（启动早期不建，等延迟批/发送兜底）。
+        """
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        prev_sid = self._ui_session_id
+        self._ui_session_id = sid
+        runner = self._session_runners.get(sid)
+        if runner is not None and runner.engine is self._chat_engine and prev_sid == sid:
+            if session is not None:
+                runner.session = session
+            return runner
+        if runner is None:
+            if create is None:
+                create = self._session_engine_factory is not None or self._tool_executor is not None
+            if create:
+                runner = self.ensure_session_runner(sid, session)
+            if runner is None:
+                self._chat_engine = None
+                return None
+        elif session is not None:
+            runner.session = session
+        if self._ui_agent:
+            set_agent = getattr(runner.engine, "set_current_agent", None)
+            if callable(set_agent):
+                try:
+                    set_agent(self._ui_agent)
+                except Exception:  # noqa: BLE001 - agent 同步失败不影响绑定
+                    pass
+        self._chat_engine = runner.engine
+        self._install_session_bridge(sid, runner.engine)
+        self._bind_ui_subscription(sid)
+        if self._pending_engine_callbacks:
+            # UI 回调已由 _ui_callbacks_wrapped 按会话分发，不再走旧暂存补注册
+            self._pending_engine_callbacks.clear()
+        return runner
+
+    def _bind_ui_subscription(self, sid: str) -> None:
+        """当前 UI 绑定会话订阅服务事件流（pin 住运行时，防静止期被 sweep 释放）。"""
+        prev = self._ui_subscription
+        self._ui_subscription = None
+        if prev is not None:
+            try:
+                prev.unsubscribe()
+            except Exception:  # noqa: BLE001 - 取消失败不影响重新订阅
+                pass
+        if not sid:
+            return
+        try:
+            svc = self._service_instance()
+            self._ui_subscription = svc.subscribe(sid, self._on_ui_session_event)
+        except Exception:  # noqa: BLE001 - 订阅失败不拦绑定
+            self._ui_subscription = None
+
+    def _on_ui_session_event(self, session_id: str, event: dict) -> None:
+        """当前 UI 绑定会话的服务事件 sink（占位：流式正文由引擎 UI 回调驱动）。"""
+        return None
+
+    def session_runner(self, session_id: str):
+        """取会话 runner（无则 None；不创建）。"""
+        return self._session_runners.get(str(session_id or ""))
+
+    def _is_session_pinned(self, session_id: str) -> bool:
+        """运行中的会话（流式未结束）pin 住：SessionManager 不淘汰、不释放其消息体。"""
+        runner = self._session_runners.get(str(session_id or ""))
+        if runner is None:
+            return False
+        try:
+            return bool(getattr(runner, "busy", False))
+        except Exception:  # noqa: BLE001 - 状态读取失败按未 pin 处理
+            return False
+
+    def session_snapshot(self, session_id: str) -> dict:
+        """取统一服务快照（活动表行 / 运行态 / 挂起交互载荷）；失败返回空 dict。"""
+        sid = str(session_id or "")
+        if not sid:
+            return {}
+        try:
+            return self._service_instance().snapshot(sid) or {}
+        except Exception as exc:  # noqa: BLE001 - 快照失败按无快照处理
+            logger.debug(f"[ChatBackend] 会话快照获取失败 {sid[:8]}: {exc}")
+            return {}
+
+    def _session_by_id(self, session_id: str):
+        if not session_id:
+            return None
+        try:
+            if self._session_manager is not None:
+                for s in self._session_manager.get_all_sessions():
+                    if getattr(s, "session_id", "") == session_id:
+                        return s
+        except Exception:
+            pass
+        runner = self._session_runners.get(session_id)
+        return runner.session if runner is not None else None
+
+    def _create_session_engine(self, session):
+        """创建会话级独立引擎（测试可注入 ``_session_engine_factory``）。"""
+        factory = self._session_engine_factory or self._default_session_engine_factory
+        try:
+            return factory(session)
+        except Exception:
+            logger.exception(f"[ChatBackend] 会话引擎创建失败: {getattr(session, 'session_id', '')[:8]}")
+            return None
+
+    def _resolve_hook_policy_id(self):
+        """团队成员窗口使用 team_member hook 策略（跳过主对话语义 hook）。"""
+        try:
+            from app.core.team.team_manager import TeamManager
+
+            if TeamManager.get_instance().is_team_member(self._window_id):
+                return "team_member"
+        except Exception:
+            pass
+        return None
+
+    def _default_session_engine_factory(self, session):
+        # 只补组件（memory/tool_executor），不得重入 ensure_deferred_components：
+        # 后者会再调 bind_ui_session/建引擎，形成递归并多建一个孤儿引擎。
         if self._tool_executor is None:
-            self._deferred_create_tool_executor()
-        if self._chat_engine is None:
-            self._deferred_create_engines()
+            if self._memory_manager is None:
+                self._deferred_create_memory_manager()
+            if self._tool_executor is None:
+                self._deferred_create_tool_executor()
+        if self._tool_executor is None:
+            return None
+        from app.core.conversation.chat_session import BoundSessionManager
+        from app.core.engines.ui import ChatEngine
+        from app.plugins.registries.engine_registry import create_engine_for_slot
+
+        return create_engine_for_slot(
+            "ui",
+            ChatEngine,
+            session_manager=BoundSessionManager(session),
+            get_model_config=self._get_model_config,
+            tool_executor=self._tool_executor,
+            agent_manager=self._agent_manager,
+            get_chat_cards=getattr(self, "_build_chat_cards_context", None),
+            backend=self,
+            hook_policy_id=self._resolve_hook_policy_id(),
+        )
+
+    def _install_session_bridge(self, session_id: str, engine) -> None:
+        """给会话引擎装会话回调：服务桥（总是）+ 当前 UI 绑定会话的 UI 回调。
+
+        回调名覆盖服务桥事件与 UI 回调全集：UI 回调可能在引擎创建后才设置
+        （set_all_callbacks），届时重调本方法补装分发器。
+        """
+        set_cb = getattr(engine, "set_callback", None)
+        if not callable(set_cb):
+            return
+        names = set(self._SERVICE_BRIDGE_EVENTS) | set(self._ui_callbacks_wrapped)
+        for name in names:
+            try:
+                set_cb(name, self._make_session_callback(name, session_id))
+            except Exception as exc:  # noqa: BLE001 - 单个事件装不上不拦其余
+                logger.debug(f"[ChatBackend] 会话桥回调安装失败 {name}: {exc}")
+
+    def _make_session_callback(self, name: str, session_id: str) -> Callable:
+        """会话引擎动态分发器：服务桥总是执行；仅当前 UI 绑定会话执行 UI 回调。"""
+        bridge = self._make_service_bridge(name, session_id)
+
+        def dispatched(*args, **kwargs):
+            result = bridge(*args, **kwargs)
+            if self._ui_session_id == session_id:
+                cb = self._ui_callbacks_wrapped.get(name)
+                if cb is not None:
+                    return cb(*args, **kwargs)
+            return result
+
+        return dispatched
+
+    def _make_service_bridge(self, name: str, session_id: str) -> Callable:
+        """返回会话 runner 引擎的服务桥回调：先无头收尾，再发布到统一服务。"""
+
+        def bridged(*args, **kwargs):
+            try:
+                self._handle_runner_event(session_id, name, args)
+            except Exception as exc:  # 无头收尾失败不得拦事件发布
+                logger.warning(f"[ChatBackend] 会话 runner 落盘失败 {name}: {exc}")
+            try:
+                self._publish_service_event(name, args, session_id=session_id)
+            except Exception as exc:  # 统一服务异常绝不能影响主流程
+                logger.debug(f"[ChatBackend] 统一服务事件发布失败 {name}: {exc}")
+
+        return bridged
+
+    def _handle_runner_event(self, session_id: str, name: str, args: tuple) -> None:
+        """会话 runner 引擎的无头收尾（后台会话不经过主窗口 UI 回调）。
+
+        - ``messages_updated``：worker 快照与当前 session.messages 合并后写回并持久化；
+        - ``stream_finished`` / ``error``：持久化最终会话（后台回复不丢）。
+        """
+        if name not in ("messages_updated", "stream_finished", "error"):
+            return
+        if self._ui_session_id == session_id and name in self._ui_callbacks_wrapped:
+            # 当前绑定 UI 的会话：收尾落盘由 UI 回调接管（避免 merge 双写/插话重复）
+            return
+        runner = self._session_runners.get(session_id)
+        if runner is None:
+            return
+        session = getattr(runner, "session", None)
+        if session is None:
+            return
+        if name == "messages_updated":
+            messages = args[0] if args else None
+            if not isinstance(messages, list) or not messages:
+                return
+            from app.core.conversation.message_merge import merge_worker_messages
+
+            merged = merge_worker_messages(messages, list(getattr(session, "messages", None) or []))
+            session.set_messages(merged, preserve_compaction=False)
+        self._persist_runner_session(session)
+
+    def _persist_runner_session(self, session) -> None:
+        """后台会话落盘：与主窗口保存路径同源（HistoryManager.update/save）。"""
+        hm = self._history_manager
+        if hm is None or session is None:
+            return
+        if getattr(session, "is_temp", False):
+            return
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return
+        messages = list(getattr(session, "messages", None) or [])
+        if not messages:
+            return
+        title = str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "历史对话")
+        compaction_state = getattr(session, "compaction_state", {}) or {}
+        compaction_cache = getattr(session, "compaction_cache", {}) or {}
+        system_prompt = getattr(session, "system_prompt", "") or ""
+        try:
+            updated = hm.update_session_by_id(
+                sid,
+                messages,
+                compaction_state=compaction_state,
+                compaction_cache=compaction_cache,
+                system_prompt=system_prompt,
+            )
+            if not updated:
+                project = (
+                    str(getattr(session, "originating_project", "") or "")
+                    or str(self._current_project or "")
+                    or "默认项目"
+                )
+                hm.save_session(
+                    messages,
+                    title=title,
+                    session_id=sid,
+                    compaction_state=compaction_state,
+                    compaction_cache=compaction_cache,
+                    system_prompt=system_prompt,
+                    project=project,
+                )
+        except Exception as exc:  # noqa: BLE001 - 持久化失败只记日志
+            logger.warning(f"[ChatBackend] 后台会话落盘失败 {sid[:8]}: {exc}")
+
+    def send_to_session(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        session=None,
+        title: str = "",
+        project: str = "",
+        request_id: Optional[str] = None,
+        **extra: Any,
+    ) -> Optional[str]:
+        """经统一服务向指定会话提交消息：dispatch → 该会话 runner → 独立引擎。"""
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        runner = self.ensure_session_runner(sid, session)
+        if runner is None:
+            return None
+        svc = self._service_instance()
+        return svc.send(sid, content, title=title, project=project, request_id=request_id, **extra)
 
     # 引擎回调 → 本对象同名 Qt 信号的转发表：{回调名: 透传给信号的参数个数}
     #
@@ -1032,6 +1433,170 @@ class ChatBackend(QObject):
         "error": "error_occurred",
         "content_received": "stream_chunk",
     }
+
+    # 需要同步进统一会话服务（ConversationService：活动表 + per-session 订阅）的引擎回调名。
+    _SERVICE_BRIDGE_EVENTS: frozenset = frozenset(
+        {
+            "stream_started",
+            "content_received",
+            "reasoning_content_received",
+            "tool_call_started",
+            "tool_result_received",
+            "question_asked",
+            "permission_approval_requested",
+            "stream_finished",
+            "error",
+            "messages_updated",
+            "context_updated",
+        }
+    )
+
+    def _wrap_service_bridge(self, name: str, callback: Callable, *, session_id: Optional[str] = None) -> Callable:
+        """把引擎回调再包一层：事件先发布到 ConversationService，再跑原 UI 回调。"""
+        if name not in self._SERVICE_BRIDGE_EVENTS:
+            return callback
+
+        def bridged(*args, **kwargs):
+            try:
+                self._publish_service_event(name, args, session_id=session_id)
+            except Exception as exc:  # 统一服务异常绝不能影响主流程
+                logger.debug(f"[ChatBackend] 统一服务事件发布失败 {name}: {exc}")
+            return callback(*args, **kwargs)
+
+        return bridged
+
+    def _service_session_id(self) -> str:
+        session = getattr(self, "_service_session", None)
+        if session is None and self._session_manager is not None:
+            try:
+                session = self.get_current_session()
+            except Exception:
+                session = None
+        return str(getattr(session, "session_id", "") or "") if session is not None else ""
+
+    def _publish_service_event(self, name: str, args: tuple, session_id: Optional[str] = None) -> None:
+        """把引擎回调事件投影到 ConversationService（活动表状态 + 会话订阅事件流）。
+
+        ``session_id`` 非空时事件归属该会话（每会话 runner 引擎）；空时沿用窗口
+        当前流的 ``_service_session``（旧每窗口引擎兼容路径）。
+        """
+        from app.core.conversation.service import ConversationService
+
+        svc = ConversationService.get_instance()
+        explicit_sid = str(session_id or "")
+        if name == "stream_started":
+            session = self._session_by_id(explicit_sid) if explicit_sid else self.get_current_session()
+            if session is None and not explicit_sid:
+                return
+            if not explicit_sid:
+                self._service_session = session
+            publish_sid = explicit_sid or str(getattr(session, "session_id", "") or "")
+            if not publish_sid:
+                return
+            project = ""
+            if session is not None:
+                meta = getattr(session, "metadata", None) or {}
+                project = str(getattr(session, "originating_project", "") or "") or str(meta.get("project", "") or "")
+            if not project:
+                project = str(self._current_project or "")
+            svc.publish(
+                publish_sid,
+                ev.STREAM_STARTED,
+                {
+                    "title": str(getattr(session, "name", "") or "") if session is not None else "",
+                    "project": project,
+                },
+            )
+            return
+        sid = explicit_sid or self._service_session_id()
+        if not sid:
+            return
+        if name == "content_received":
+            svc.publish(sid, ev.STREAM_CHUNK, {"text": args[0] if args else ""})
+        elif name == "reasoning_content_received":
+            svc.publish(sid, ev.REASONING, {"text": args[0] if args else ""})
+        elif name == "tool_call_started":
+            svc.publish(
+                sid,
+                ev.TOOL_STARTED,
+                {
+                    "call_id": args[0] if len(args) > 0 else "",
+                    "name": args[1] if len(args) > 1 else "",
+                    "arguments": args[2] if len(args) > 2 else {},
+                },
+            )
+        elif name == "tool_result_received":
+            svc.publish(
+                sid,
+                ev.TOOL_FINISHED,
+                {
+                    "call_id": args[0] if len(args) > 0 else "",
+                    "name": args[1] if len(args) > 1 else "",
+                },
+            )
+        elif name == "permission_approval_requested":
+            svc.publish(
+                sid,
+                ev.PERMISSION_REQUESTED,
+                {
+                    "call_id": args[0] if len(args) > 0 else "",
+                    "name": args[1] if len(args) > 1 else "",
+                    "arguments": args[2] if len(args) > 2 else {},
+                },
+            )
+        elif name == "question_asked":
+            questions = args[1] if len(args) > 1 else None
+            text = ""
+            first = questions[0] if isinstance(questions, list) and questions else None
+            if isinstance(first, dict):
+                text = str(first.get("question") or first.get("text") or first.get("title") or "")
+            elif first is not None:
+                text = str(first)
+            svc.publish(
+                sid,
+                ev.QUESTION_REQUESTED,
+                {
+                    "question": text,
+                    "call_id": str(args[0]) if args else "",
+                    "questions": list(questions or []) if isinstance(questions, list) else [],
+                    "extra": args[2] if len(args) > 2 else {},
+                },
+            )
+        elif name == "stream_finished":
+            if not explicit_sid:
+                self._service_session = None
+            svc.publish(sid, ev.RUN_FINISHED, {"ok": True})
+        elif name == "error":
+            message = str(args[0]) if args else ""
+            if not explicit_sid:
+                self._service_session = None
+            svc.publish(sid, ev.ERROR, {"message": message})
+            svc.publish(sid, ev.RUN_FINISHED, {"ok": False, "error": message})
+        elif name == "messages_updated":
+            svc.publish(sid, ev.MESSAGES_UPDATED)
+        elif name == "context_updated":
+            svc.publish(
+                sid,
+                ev.CONTEXT_UPDATED,
+                {
+                    "token_count": args[0] if len(args) > 0 else 0,
+                    "limit": args[1] if len(args) > 1 else 0,
+                },
+            )
+
+    def _publish_service_decision(self, tool_call_id: str, approved: bool) -> None:
+        """权限决策回传后把 waiting_answer 恢复为 running。"""
+        try:
+            sid = self._service_session_id()
+            if not sid:
+                return
+            from app.core.conversation.service import ConversationService
+
+            ConversationService.get_instance().publish(
+                sid, ev.PERMISSION_DECIDED, {"call_id": str(tool_call_id or ""), "approved": bool(approved)}
+            )
+        except Exception as exc:
+            logger.debug(f"[ChatBackend] 权限决策事件发布失败: {exc}")
 
     def _wrap_trace_callback(self, name: str, callback: Callable) -> Callable:
         """把引擎回调包一层：原回调照跑，之后把事件 emit 到同名 Qt 信号。"""
@@ -1163,6 +1728,7 @@ class ChatBackend(QObject):
 
     def set_callback(self, name: str, callback: Callable):
         """设置回调（代理到 ChatEngine），并顺带把事件转发到同名 Qt 信号。"""
+        callback = self._wrap_service_bridge(name, callback)
         callback = self._wrap_trace_callback(name, callback)
         if self._chat_engine:
             self._chat_engine.set_callback(name, callback)
@@ -1172,8 +1738,19 @@ class ChatBackend(QObject):
             self._pending_engine_callbacks[name] = callback
 
     def set_all_callbacks(self, callbacks: Dict[str, Callable]):
-        """批量设置回调（同样会包装出事件转发）"""
-        wrapped = {name: self._wrap_trace_callback(name, cb) for name, cb in callbacks.items()}
+        """批量设置回调（UI 绑定会话走按会话分发；否则保持旧双桥包装）"""
+        self._ui_callbacks_wrapped = {
+            name: self._wrap_trace_callback(name, cb) for name, cb in callbacks.items()
+        }
+        sid = self._ui_session_id
+        runner = self._session_runners.get(sid) if sid else None
+        if runner is not None and runner.engine is self._chat_engine:
+            self._install_session_bridge(sid, runner.engine)
+            return
+        wrapped = {
+            name: self._wrap_trace_callback(name, self._wrap_service_bridge(name, cb))
+            for name, cb in callbacks.items()
+        }
         if self._chat_engine:
             for name, callback in wrapped.items():
                 self._chat_engine.set_callback(name, callback)
@@ -1221,6 +1798,15 @@ class ChatBackend(QObject):
         # 通知 UI 刷新消息列表
         if self._chat_engine:
             self._chat_engine._emit("messages_updated", list(session.messages))
+        elif self._ui_session_id and session.session_id == self._ui_session_id:
+            # 当前会话引擎尚未就绪（延迟创建窗口）：直接调当前 UI 回调，
+            # 否则 SessionStart 等 hook 注入的消息不会显示
+            cb = self._ui_callbacks_wrapped.get("messages_updated")
+            if cb is not None:
+                try:
+                    cb(list(session.messages))
+                except Exception as exc:  # noqa: BLE001 - UI 回调异常不得打断 hook 链路
+                    logger.debug(f"[ChatBackend] hook 消息 UI 通知失败: {exc}")
 
     # ========== 插件系统初始化 ==========
     def stop_streaming(self, timeout_ms: Optional[int] = None):
@@ -1236,17 +1822,40 @@ class ChatBackend(QObject):
                 避免 Stop hook（command 类型默认超时 30s）拖死界面。
         """
         if self._chat_engine:
-            return self._chat_engine.stop(timeout_ms=timeout_ms)
+            result = self._chat_engine.stop(timeout_ms=timeout_ms)
+            sid = self._ui_session_id
+            if sid:
+                try:
+                    svc = self._service_instance()
+                    drop = getattr(svc, "drop_pending", None)
+                    if callable(drop):
+                        drop(sid)
+                    svc.publish(sid, ev.RUN_STOPPED, {})
+                except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦停止链路
+                    logger.debug(f"[ChatBackend] 停止事件发布失败 {sid[:8]}: {exc}")
+            return result
 
     def cancel_streaming(self):
         """非阻塞取消流式输出
 
         仅设置取消标志并断开信号，不等待 worker 线程结束。
         调用后可以立即更新 UI，然后在适当时机调用 finalize_stop()。
+
+        同时通知统一服务：丢弃该会话排队请求 + 发布 RUN_STOPPED（清 _running 占用
+        的并行槽；否则取消后服务仍认为该会话在跑，后续发送会永久排队）。
         """
         if self._chat_engine:
             self._chat_engine.cancel_streaming()
-
+        sid = self._ui_session_id
+        if sid:
+            try:
+                svc = self._service_instance()
+                drop = getattr(svc, "drop_pending", None)
+                if callable(drop):
+                    drop(sid)
+                svc.publish(sid, ev.RUN_STOPPED, {})
+            except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦取消链路
+                logger.debug(f"[ChatBackend] 取消事件发布失败 {sid[:8]}: {exc}")
     def finalize_stop(self, timeout_ms: Optional[int] = 400) -> List[Dict]:
         """完成停止流程（阻塞操作，获取中断消息并清理）
 
@@ -1294,6 +1903,35 @@ class ChatBackend(QObject):
             except Exception as e:
                 logger.warning(f"[ChatBackend] cleanup chat_engine: {e}")
             self._chat_engine = None
+
+        # 1b. 清理会话级 runner（P2b）：forget 停 run/移出活动表，释放钩子清理引擎
+        for sid in list(self._session_runners):
+            try:
+                if self._service is not None:
+                    self._service.forget_session(sid)
+            except Exception as e:
+                logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")
+        for sid, runner in list(self._session_runners.items()):
+            self._session_runners.pop(sid, None)
+            try:
+                runner.cleanup()
+            except Exception as e:
+                logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")
+        self._session_runners.clear()
+        sub = self._ui_subscription
+        self._ui_subscription = None
+        if sub is not None:
+            try:
+                sub.unsubscribe()
+            except Exception:
+                pass
+        self._ui_session_id = ""
+        if self._service is not None:
+            try:
+                self._service.remove_release_hook(self._on_service_release_runtime)
+            except Exception:
+                pass
+            self._service = None
 
         # 2. 清理 ToolExecutor 窗口独有状态（共享 BuiltinTools 不碰）
         if self._tool_executor:
@@ -1384,6 +2022,8 @@ class ChatBackend(QObject):
 
     def switch_agent(self, agent_name: str):
         """切换 Agent"""
+        if agent_name:
+            self._ui_agent = str(agent_name)
         if self._chat_engine:
             self._chat_engine.switch_agent(agent_name)
         # 同步更新团队工具上下文（使 team_send_message 的 from_agent 正确）
@@ -1396,6 +2036,7 @@ class ChatBackend(QObject):
             logger.warning(f"[Permission] 决策丢弃：engine 未就绪 id={tool_call_id}")
             return False
         self._chat_engine.approve_tool_permission(tool_call_id, auto_allow, session_allow)
+        self._publish_service_decision(tool_call_id, True)
         return True
 
     def deny_tool_permission(self, tool_call_id: str, reason: str = ""):
@@ -1404,6 +2045,7 @@ class ChatBackend(QObject):
             logger.warning(f"[Permission] 拒绝被丢弃：engine 未就绪 id={tool_call_id}")
             return False
         self._chat_engine.deny_tool_permission(tool_call_id, reason)
+        self._publish_service_decision(tool_call_id, False)
         return True
 
     def decide_tool_permission(self, tool_call_id: str, decision: str, remember: str = "", reason: str = "") -> bool:
@@ -1418,12 +2060,21 @@ class ChatBackend(QObject):
             )
             return False
         self._chat_engine.decide_tool_permission(tool_call_id, decision, remember, reason)
+        self._publish_service_decision(tool_call_id, decision == "allow")
         return True
 
     def provide_question_answer(self, answer: str):
         """提供问题答案"""
         if self._chat_engine:
             self._chat_engine.provide_question_answer(answer)
+            try:
+                sid = self._service_session_id()
+                if sid:
+                    from app.core.conversation.service import ConversationService
+
+                    ConversationService.get_instance().publish(sid, ev.QUESTION_ANSWERED, {"answer": str(answer or "")})
+            except Exception as exc:
+                logger.debug(f"[ChatBackend] 问答事件发布失败: {exc}")
 
     def withdraw_interject(self, text: str, *, turn_id: str | None = None) -> int:
         """从 hook 队列摘除尚未被 worker 消费的插话（撤回/删除幽灵插话卡）
@@ -1522,13 +2173,42 @@ class ChatBackend(QObject):
             return items
 
     def send_message_to_engine(self, text: str, **kwargs) -> bool:
-        """发送消息到引擎，支持 _user_content（multimodal list）"""
+        """发送消息到引擎，支持 _user_content（multimodal list）
+
+        UI 绑定会话的 runner 引擎存在时，经统一服务（ConversationService.send）
+        派发到该会话 runner；旧共享引擎（CLI 等无 UI 绑定）保持直连。
+        """
         # [PERF] 延迟组件兜底：若用户赶在 QTimer 错峰窗口内发送，
         # 同步补建 ToolExecutor/ChatEngine，避免首条消息静默失败。
         self.ensure_deferred_components()
+        sid = self._ui_session_id
+        runner = self._session_runners.get(sid) if sid else None
+        if runner is not None and runner.engine is self._chat_engine:
+            return self._send_to_bound_session(sid, runner, text, **kwargs)
         if self._chat_engine:
             return self._chat_engine.send_message(text, **kwargs)
         return False
+
+    def _send_to_bound_session(self, sid: str, runner, text: str, **kwargs) -> bool:
+        """当前绑定会话发送：svc.send → 该会话 runner；返回是否已接受（运行或排队）。"""
+        svc = self._service_instance()
+        if svc is None:
+            return bool(runner.engine.send_message(text, **kwargs))
+        if getattr(runner, "busy", False):
+            logger.warning(f"[ChatBackend] 会话 {sid[:8]} 引擎正忙，拒绝发送")
+            return False
+        request_id = uuid.uuid4().hex
+        blank = not isinstance(text, str) or not text.strip()
+        try:
+            svc.send(sid, text, request_id=request_id, allow_blank=blank, **kwargs)
+        except Exception:  # noqa: BLE001 - 异常交由 service 收口为 error/run_finished
+            logger.exception(f"[ChatBackend] 当前会话发送失败 {sid[:8]}")
+            return False
+        is_pending = getattr(svc, "is_pending", None)
+        if callable(is_pending):
+            return bool(is_pending(sid, request_id))
+        snap = svc.snapshot(sid)
+        return bool(snap.get("running") and snap.get("request_id") == request_id) or bool(snap.get("queued"))
 
     # ========== ToolExecutor 代理方法 ==========
 
@@ -1714,6 +2394,9 @@ class ChatBackend(QObject):
             trigger_hook: 是否触发 SessionStart hook。初始化时设为 False 避免重复触发。
         """
         session = self._session_manager.create_new_session()
+        if self._ui_session_id:
+            # UI 窗口路径：新建会话紧跟 UI 绑定（_chat_engine 等新会话引擎就绪）
+            self._track_ui_session(session)
         self.session_created.emit(session.session_id)
         self._publish_session_activity("created", session)
 
@@ -1799,6 +2482,7 @@ class ChatBackend(QObject):
         self._session_manager.switch_to_session(index)
         session = self.get_current_session()
         if session:
+            self._track_ui_session(session)
             self.session_changed.emit(session.session_id)
             self._publish_session_activity("changed", session)
 
@@ -1806,14 +2490,29 @@ class ChatBackend(QObject):
         """设置当前会话"""
         self._session_manager.set_current_session(session)
         if session:
+            self._track_ui_session(session)
             self.session_changed.emit(session.session_id)
             self._publish_session_activity("changed", session)
+
+    def _track_ui_session(self, session: ChatSession) -> None:
+        """会话切换：UI 绑定跟随目标会话；不停止旧会话 run，也不在此建引擎。"""
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return
+        self._ui_session_id = sid
+        runner = self._session_runners.get(sid)
+        if runner is not None:
+            self._chat_engine = runner.engine
+            self._install_session_bridge(sid, runner.engine)
+        else:
+            self._chat_engine = None
 
     def _publish_session_activity(self, event_type: str, session: ChatSession) -> None:
         """发布会话切换/创建活动，供通知栈更新会话索引。"""
         from app.core.conversation.activity_feed import publish
 
         self._activity_session = None
+        self._service_session = None
         publish(self._window_id, session, event_type)
 
     def delete_session(self, index: int) -> bool:
@@ -1831,11 +2530,17 @@ class ChatBackend(QObject):
 
         result = self._session_manager.delete_session(index)
         if result:
-            if session_id and self._history_manager:
-                try:
-                    self._history_manager.remove_session(session_id, release_messages_only=True)
-                except Exception:
-                    pass
+            if session_id:
+                if self._service is not None:
+                    try:
+                        self._service.forget_session(session_id)
+                    except Exception:
+                        pass
+                if self._history_manager:
+                    try:
+                        self._history_manager.remove_session(session_id, release_messages_only=True)
+                    except Exception:
+                        pass
             self.session_deleted.emit(index)
         return result
 
@@ -1864,6 +2569,8 @@ class ChatBackend(QObject):
 
     def set_current_agent(self, agent_name: str):
         """设置当前 Agent"""
+        if agent_name:
+            self._ui_agent = str(agent_name)
         if self._chat_engine:
             self._chat_engine.set_current_agent(agent_name)
         # 同步更新团队工具上下文

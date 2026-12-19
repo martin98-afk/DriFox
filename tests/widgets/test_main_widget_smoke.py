@@ -66,6 +66,21 @@ def _get_method(class_node: ast.ClassDef, name: str) -> ast.FunctionDef | None:
     return None
 
 
+def _get_conversation_mixin_classes() -> list:
+    """读取 app/widgets/conversation/ 下的 Mixin 类节点（拆解后方法所在处）。"""
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    classes = []
+    for path in sorted((repo_root / "app" / "widgets" / "conversation").glob("*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                classes.append(node)
+    return classes
+
+
 # ═══════════════════════════════════════════════════════════════
 # 1. 模块导入测试（无 QApplication 依赖）
 # ═══════════════════════════════════════════════════════════════
@@ -213,15 +228,16 @@ class TestClassStructure:
         assert args[1].arg == "branch"
 
     def test_class_has_static_methods(self):
-        """@staticmethod 装饰的方法存在"""
+        """@staticmethod 装饰的方法存在（主类或 conversation Mixin 中的静态方法）"""
         cls = _get_target_class()
         static_methods = []
-        for stmt in cls.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for d in stmt.decorator_list:
-                    if isinstance(d, ast.Name) and d.id == "staticmethod":
-                        static_methods.append(stmt.name)
-                        break
+        for c in [cls] + _get_conversation_mixin_classes():
+            for stmt in c.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for d in stmt.decorator_list:
+                        if isinstance(d, ast.Name) and d.id == "staticmethod":
+                            static_methods.append(stmt.name)
+                            break
         assert "_encode_image_attachments_to_multimodal" in static_methods
         assert "_count_user_messages" in static_methods
         assert "_contains_user_text" in static_methods
