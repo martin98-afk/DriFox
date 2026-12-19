@@ -32,6 +32,16 @@ class _BusSignal:
     def disconnect(self, slot):
         self._bus.unsubscribe(self._event, slot)
 
+class _ActivityTableSignal:
+    """把 ConversationService 活动表监听适配成 signal 形状，供 release_plugin 统一断开。"""
+
+    __slots__ = ("_service",)
+
+    def __init__(self, service):
+        self._service = service
+
+    def disconnect(self, slot):
+        self._service.remove_activity_listener(slot)
 
 def _resolve_tab_window():
     """延迟解析 TabManagerWindow 单例（测试可 monkeypatch 本函数）。"""
@@ -209,6 +219,14 @@ def _session_focus(host: Any):
     return focus
 
 
+def _activity_ui_state(state: Any) -> str:
+    """ActivityTable 状态 → 前端沿用的会话运行状态词表（idle 不收录）。"""
+    return {
+        "running": "streaming",
+        "waiting_answer": "question",
+        "error": "error",
+    }.get(str(getattr(state, "value", state) or ""), "")
+
 def _conversation_activity(host: Any, ctx: Any):
     """跨窗口对话活动通知栈，事件由主程序写入 UIEventBus 历史。"""
     from app.core.conversation.activity_feed import EV_CONVERSATION_ACTIVITY, activity_bus as bus, snapshot
@@ -235,7 +253,51 @@ def _conversation_activity(host: Any, ctx: Any):
                              "permission_id": win.__dict__.get("_manual_permission_id") or ""})
         return rows
 
-    return {"subscribe": subscribe, "snapshot": snapshot, "sessions": sessions}
+    def states():
+        """活动表投影：session_id → 运行状态（含切走后仍在后台跑的会话）。"""
+        from app.core.conversation.service import ConversationService
+
+        out = {}
+        try:
+            rows = ConversationService.get_instance().list_active()
+        except Exception:
+            return out
+        for row in rows:
+            state = _activity_ui_state(row.state)
+            if row.session_id and state:
+                out[row.session_id] = state
+        return out
+
+    def subscribe_states(callback) -> bool:
+        """订阅活动表状态变化：后台会话开始/等待交互/报错/结束都会通知。"""
+        if not callable(callback):
+            return False
+        from app.core.conversation.service import ConversationService
+
+        svc = ConversationService.get_instance()
+
+        def forward(session_id, row) -> None:
+            payload = {
+                "session_id": str(session_id or ""),
+                "state": _activity_ui_state(row.state) if row is not None else "",
+            }
+            if not post_to_main(lambda: callback(payload)):
+                try:
+                    callback(payload)
+                except Exception:  # noqa: BLE001 - 插件回调异常不打断服务事件
+                    pass
+
+        svc.add_activity_listener(forward)
+        ctx.registry.track_subscription(ctx.plugin, _ActivityTableSignal(svc), forward)
+        return True
+
+    return {
+        "subscribe": subscribe,
+        "snapshot": snapshot,
+        "sessions": sessions,
+        "states": states,
+        "subscribe_states": subscribe_states,
+    }
 
 
 def _permission_control(host: Any):

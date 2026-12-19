@@ -706,7 +706,7 @@ plugin.json）、已声明但从未使用（可从清单删）、用到声明外
 
 ## 跨窗口桌面会话（UI）
 
-`conversation.activity` 提供 `subscribe(callback)`、`snapshot(limit)` 和 `sessions()`。最近 200 个活动只存在进程内。活动携带 event_id、window_id、session_id、title、timestamp、event_type、summary、call_id。按窗口和会话聚合，按 event_id 去重。sessions 返回当前存活的来源及等待中的请求 ID。订阅随插件卸载断开。
+`conversation.activity` 提供 `subscribe(callback)`、`snapshot(limit)`、`sessions()`、`states()` 和 `subscribe_states(callback)`。最近 200 个活动只存在进程内。活动携带 event_id、window_id、session_id、title、timestamp、event_type、summary、call_id。按窗口和会话聚合，按 event_id 去重。sessions 返回当前存活的来源及等待中的请求 ID；states 返回活动表的 `session_id → 运行状态`（streaming/question/error，含切走后仍在后台运行的会话），subscribe_states 在活动表状态变化时通知 `{session_id, state}`。订阅随插件卸载断开。
 
 `session.focus(window_id, session_id)` 校验身份后激活原标签。显式传入 `reopen=True` 时会按会话 ID 查找其现有窗口，或在新标签中打开已保存的会话。UI 版 `session.send(text, window_id=..., expected_session_id=..., attachments=[...])` 在入队及消费时核对会话，附件使用宿主原有的文件及图片处理链。`session.new` 和 `session.interrupt` 接受同一对定向参数。定向停止会立即触发用户停止操作。
 

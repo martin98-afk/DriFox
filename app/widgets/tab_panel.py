@@ -1420,16 +1420,43 @@ class TabItem(_SidebarRow):
             try:
                 idx = panel._items.index(self)
                 host = panel._resolve_tab_host()
-                windows = list(getattr(host, "_windows", []) or []) if host is not None else []
-                win = windows[idx] if 0 <= idx < len(windows) else None
             except Exception:
-                win = None
+                idx = -1
+                host = None
+            win = None
+            if host is not None:
+                # 单窗口化：TabPanel 行 = 活动会话条（index ↔ session_id），与
+                # host._windows 下标不再对齐。项目名按该行会话读活动表
+                # row.project；沿用窗口下标会在多会话共享单窗口时越界取空，
+                # 全部回退成「未归属项目」。
+                if idx >= 0:
+                    try:
+                        strip = getattr(host, "_activity_strip", None)
+                        sid = strip.session_at(idx) if strip is not None else ""
+                        if sid:
+                            from app.core.conversation.service import ConversationService
+
+                            row = ConversationService.get_instance().activity(sid)
+                            project = str(getattr(row, "project", "") or "").strip()
+                    except Exception:
+                        project = ""
+                windows = list(getattr(host, "_windows", []) or [])
+                if 0 <= idx < len(windows):
+                    win = windows[idx]
+                elif len(windows) == 1:
+                    win = windows[0]  # 单窗口多会话：共享唯一视图
             if win is not None:
-                project = (getattr(win, "_current_project", "") or "").strip()
+                if not project:
+                    project = (getattr(win, "_current_project", "") or "").strip()
                 try:
                     workdir = (getattr(win, "_current_workdir", {}) or {}).get(project, "") or ""
                 except Exception:
                     workdir = ""
+                if not workdir and project:
+                    try:
+                        workdir = win.backend.memory_manager.get_working_directory(project) or ""
+                    except Exception:
+                        workdir = ""
                 if not workdir:
                     try:
                         workdir = win._get_current_workdir() or ""

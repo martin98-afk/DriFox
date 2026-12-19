@@ -48,6 +48,7 @@ class HistoryPage(WebUIPage):
         self._member_lookup: dict[str, dict] = {}
         self._last_states: dict[str, str] = {}
         self._activity_subscribed = False
+        self._states_subscribed = False
         self._state_timer = None
         super().__init__(parent)
         # QTimer 必须在 QObject 基类构造之后创建（PyQt 子对象 parent 校验）
@@ -65,17 +66,24 @@ class HistoryPage(WebUIPage):
         self.emit("data", self._data())
 
     def _subscribe_activity(self) -> None:
-        """订阅跨窗口对话活动：运行状态变化时刷新行上的状态标识（节流）。"""
-        if self._activity_subscribed:
-            return
+        """订阅跨窗口对话活动与活动表状态：运行状态变化时刷新行上的状态标识（节流）。"""
         api = _api("conversation.activity")
-        subscribe = api.get("subscribe") if api else None
-        if not callable(subscribe):
+        if not api:
             return
-        try:
-            self._activity_subscribed = bool(subscribe(self._on_activity))
-        except Exception:
-            self._activity_subscribed = False
+        if not self._activity_subscribed:
+            subscribe = api.get("subscribe")
+            if callable(subscribe):
+                try:
+                    self._activity_subscribed = bool(subscribe(self._on_activity))
+                except Exception:
+                    self._activity_subscribed = False
+        if not self._states_subscribed:
+            subscribe_states = api.get("subscribe_states")
+            if callable(subscribe_states):
+                try:
+                    self._states_subscribed = bool(subscribe_states(self._on_activity))
+                except Exception:
+                    self._states_subscribed = False
 
     def _on_activity(self, _payload=None) -> None:
         # 活动事件高频（每次工具调用一对），合并到单次定时器后按状态差异刷新
@@ -102,24 +110,38 @@ class HistoryPage(WebUIPage):
 
     @staticmethod
     def _runtime_states() -> dict[str, str]:
-        """当前各窗口会话的运行状态：session_id → streaming/thinking/question/error。
+        """当前各会话的运行状态：session_id → streaming/thinking/question/error。
 
-        数据源 conversation.activity.sessions()（宿主按存活窗口投影），
+        数据源 conversation.activity.sessions()（存活窗口当前会话）与
+        states()（ConversationService 活动表，含已切走后仍在后台运行的会话）；
         idle 不收录（无标识）。
         """
         api = _api("conversation.activity")
         if not api:
             return {}
-        try:
-            rows = api["sessions"]() or []
-        except Exception:
-            return {}
         out: dict[str, str] = {}
-        for row in rows:
-            sid = str(row.get("session_id") or "")
-            state = str(row.get("state") or "")
-            if sid and state and state != "idle":
-                out[sid] = state
+        sessions = api.get("sessions")
+        if callable(sessions):
+            try:
+                rows = sessions() or []
+            except Exception:
+                rows = []
+            for row in rows:
+                sid = str(row.get("session_id") or "")
+                state = str(row.get("state") or "")
+                if sid and state and state != "idle":
+                    out[sid] = state
+        states = api.get("states")
+        if callable(states):
+            try:
+                active = states() or {}
+            except Exception:
+                active = {}
+            for sid, state in active.items():
+                sid = str(sid or "")
+                state = str(state or "")
+                if sid and state and state != "idle":
+                    out[sid] = state
         return out
 
     @staticmethod

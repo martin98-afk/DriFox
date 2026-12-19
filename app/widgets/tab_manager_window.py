@@ -6946,6 +6946,45 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             pass
         return self.add_window(window)
 
+    def _new_chat_is_noop(
+        self,
+        view,
+        *,
+        project: "str | None" = None,
+        worktree_path: "str | None" = None,
+        temp_scope: bool = False,
+    ) -> bool:
+        """当前已在空白新建页且本次目标状态未变 → 新建请求可短路。
+
+        重复点击「新建」若不短路会走 _create_new_session：入口
+        _invalidate_welcome_card 销毁欢迎卡缓存并重建 QWebEngineView，
+        视觉上整张欢迎卡片重刷一遍。工作树切换不在此短路（交
+        WorktreeService.switch_to_worktree 自身的幂等实现）。
+        """
+        if not hasattr(view, "session_manager"):
+            return False
+        if (worktree_path or "").strip():
+            return False
+        if project:
+            cur_project = getattr(view, "_current_project", "") or ""
+            if project != cur_project:
+                return False
+        if bool(temp_scope) != bool(getattr(view, "_is_temp_scope", False)):
+            return False
+        if getattr(view, "_is_streaming", False):
+            return False
+        if getattr(view, "_deferred_send_pending", 0) > 0:
+            return False
+        try:
+            session = view.session_manager.get_current_session()
+        except Exception:
+            return False
+        if session is None:
+            return False
+        from app.widgets.ui_helpers import is_session_empty
+
+        return is_session_empty(session)
+
     def enter_new_chat(
         self,
         *,
@@ -6960,6 +6999,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             view = self._single_view()
             if view is None:
                 return None
+            # 幂等：已在空白新建页且本次目标状态未变 → 复用当前页，不再
+            # _create_new_session（否则每次点「新建」会销毁并重建欢迎卡片）。
+            if self._new_chat_is_noop(
+                view, project=project, worktree_path=worktree_path, temp_scope=temp_scope
+            ):
+                if hasattr(view, "_close_history_panel"):
+                    try:
+                        view._close_history_panel()
+                    except Exception as e:
+                        logger.warning(f"[TabManagerWindow] 新建页收起历史页签失败: {e}")
+                return view
             self._ensure_view_registered(view)
             if project:
                 cur_project = getattr(view, "_current_project", "") or ""

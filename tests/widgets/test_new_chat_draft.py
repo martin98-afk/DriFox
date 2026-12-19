@@ -96,6 +96,27 @@ def test_enter_new_chat_reuses_single_view(tm, monkeypatch):
     assert created == []
 
 
+def test_enter_new_chat_noop_on_blank_new_page(tm, monkeypatch):
+    """已在空白新建页重复点「新建」为幂等：不再重建会话/重刷欢迎卡片。"""
+    from types import SimpleNamespace
+
+    _patch_window_class(monkeypatch)
+    view = _DummyWindow()
+    session = SimpleNamespace(messages=[{"role": "user", "content": "hi"}])
+    view.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    tm.adopt_draft_window(view)
+
+    first = tm.enter_new_chat()  # 当前会话有消息 → 正常新建
+    assert first is view
+    assert view.create_session_calls == [{"close_history": True, "force_in_place": True}]
+
+    # 新建后处于空白新建页：再点「新建」应短路，不再重建会话
+    session.messages = []
+    second = tm.enter_new_chat()
+    assert second is view
+    assert len(view.create_session_calls) == 1
+
+
 def test_promote_draft_registers_single_view(tm, monkeypatch):
     """草稿发首条消息 → promote 登记为唯一对话视图；不再新增标签行（标签行=活动会话条）。"""
     created = _patch_window_class(monkeypatch)
