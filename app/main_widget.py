@@ -12115,6 +12115,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         close_history: bool = False,
         force_in_place: bool = False,
         defer_session_start_hook: bool = False,
+        keep_worktree: bool = False,
+        keep_pending_queue: bool = False,
     ):
         """新建会话
 
@@ -12127,9 +12129,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                           团队分组内，走 spawn_tab 会在团队外多出普通标签页，且新
                           run_id 只回写旧窗口（成员与分组错位）。
             defer_session_start_hook: [R5] 启动路径专用——create_session 用
-                          trigger_hook=False 先建会话（可交互判定点不等 hook 同步段
-                          实测 575ms），SessionStart hook 由后台线程补触发；用户
-                          手动新建不传（保持同步 hook 原语义）。
+                         trigger_hook=False 先建会话（可交互判定点不等 hook 同步段
+                         实测 575ms），SessionStart hook 由后台线程补触发；用户
+                         手动新建不传（保持同步 hook 原语义）。
+            keep_worktree: 继承当前工作树（不显式回主仓库）——交接（handoff）
+                         自动新建会话专用，否则上下文交接后会话跑到主树。
+            keep_pending_queue: 保留待发（排队）消息队列——交接自动新建专用，
+                         否则用户排队的消息在交接时被清空。
         """
         import time as _time
 
@@ -12234,7 +12240,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._is_streaming = False
         self._toggle_send_stop(False)
         # 繁忙时排队消息：切会话即失效（内存态不跨会话），同步隐藏排队卡片
-        self._clear_pending_message_queue()
+        # 交接自动新建（keep_pending_queue）保留队列：用户排队消息跟新会话继续消费
+        if not keep_pending_queue:
+            self._clear_pending_message_queue()
 
         try:
             # [PERF H1] flush_mode="async"：主线程同步 flush 大会话 700ms+，
@@ -12292,8 +12300,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
         # （session scope 只改窗口缓存 + executor），新会话直接落在别人的
         # 独立工作树里。不在工作树中时本调用零开销直接返回。
+        # 交接自动新建（keep_worktree）例外：上下文交接是同一任务延续，
+        # 必须留在原子工作树，否则交接会话跑到主树。
         _wt_svc = self._worktree_service()
-        if _wt_svc is not None:
+        if _wt_svc is not None and not keep_worktree:
             _wt_svc.on_session_loaded(self, {})
         self._history_preview_messages = None
         self._clear_chat_area()
@@ -22813,7 +22823,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._stop_stream_for_actions()
         if self._worker_actually_busy():
             raise RuntimeError("worker 未停止，放弃切换会话")
-        self._create_new_session(close_history=True)
+        # 交接（handoff）：就地新建并继承当前工作树、保留待发消息队列
+        # （上下文交接 = 同一任务延续，不能回主树/清用户排队消息）
+        self._create_new_session(
+            close_history=True,
+            force_in_place=True,
+            keep_worktree=True,
+            keep_pending_queue=True,
+        )
         self._apply_new_session_title(str((payload or {}).get("title") or ""))
 
     def _apply_new_session_title(self, title: str):
