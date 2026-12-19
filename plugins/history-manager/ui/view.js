@@ -82,20 +82,38 @@ function fit(text, cls, fade) {
     return span;
 }
 
-// 会话标题 hover 滑动：溢出时按超出量平移内层文本展示全文，移出时归位
+// 会话/项目标题 hover 滑动：溢出时按超出量平移内层文本展示全文，
+// 到右端后反向滚回起点、如此来回循环；移出时停表归位
 function startCaptionSlide(row) {
     const box = row.querySelector('.caption');
     const text = row.querySelector('.caption-text');
     if (!box || !text) return;
+    stopCaptionSlide(row);
     text.style.transitionDuration = '0s';
     text.style.transform = '';
     const overflow = text.scrollWidth - box.clientWidth;
     if (overflow <= 2) return;
-    text.style.transitionDuration = Math.min(4, Math.max(1.2, overflow / 40)) + 's';
+    const duration = Math.min(4, Math.max(1.2, overflow / 40));
+    const slide = {text, overflow, duration, dir: 1, timer: null};
+    row._slide = slide;
+    text.style.transitionDuration = duration + 's';
     text.style.transform = 'translateX(-' + overflow + 'px)';
+    const step = () => {
+        if (row._slide !== slide) return;
+        slide.dir = -slide.dir;
+        text.style.transitionDuration = duration + 's';
+        text.style.transform = slide.dir > 0 ? 'translateX(-' + overflow + 'px)' : 'translateX(0)';
+        slide.timer = window.setTimeout(step, duration * 1000 + 600);
+    };
+    slide.timer = window.setTimeout(step, duration * 1000 + 600);
 }
 
 function stopCaptionSlide(row) {
+    const slide = row._slide;
+    if (slide) {
+        window.clearTimeout(slide.timer);
+        row._slide = null;
+    }
     const text = row.querySelector('.caption-text');
     if (!text) return;
     text.style.transitionDuration = '0.16s';
@@ -342,6 +360,7 @@ function renderRow(node, item) {
     node.onpointerdown = null;
     node.onmouseenter = null;
     node.onmouseleave = null;
+    if (node._slide) { window.clearTimeout(node._slide.timer); node._slide = null; }
     delete node.dataset.project;
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') +
         item.kind + (item.entering ? ' entering' : '') + (item.exiting ? ' exiting' : '');
@@ -372,13 +391,18 @@ function renderRow(node, item) {
         },'project-name');
         b.prepend(projectGlyph(item.folded));
         b.title = p;
-        // 置顶项目会在标题后追加 pin SVG，不能用 lastChild 作为可截断文本节点。
+        // 项目标题与会话标题同款：右侧渐隐 + hover 来回滑动（不截断加省略号）
         const caption = b.querySelector('.caption');
-        if (caption) caption.dataset.fit = '';
+        if (caption) {
+            caption.textContent = '';
+            caption.append(fit(item.title, 'caption-text', true));
+        }
         b.setAttribute('aria-expanded',String(!item.folded));
         if (item.pinned) b.append(icon('pin',13));
         const more = control('更多项目操作','more',e => projectMenu(e.currentTarget,p));
         node.append(b,more,control('新建会话','compose',() => act('new_session',{project:p})));
+        node.onmouseenter = () => startCaptionSlide(node);
+        node.onmouseleave = () => stopCaptionSlide(node);
         node.oncontextmenu = e => {e.preventDefault(); e.stopPropagation(); projectMenu({x:e.clientX, y:e.clientY}, p);};
         // 整行可拖拽重排（工具按钮除外），位移超过阈值才进入拖拽，否则仍是点击折叠
         node.dataset.project = p;

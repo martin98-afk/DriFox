@@ -6688,6 +6688,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return None
         from loguru import logger
 
+        # 同会话去重：目标会话已有标签页（含正在流式输出的当前页）时只跳转，
+        # 不重复创建新标签页或重新加载（历史列表/工作区树/欢迎卡片全部收敛）。
+        if session_record is not None and not branch:
+            sid = str((session_record or {}).get("session_id") or "")
+            existing = self.find_session_window(sid) if sid else None
+            if existing is not None and self.activate_session_window(sid):
+                return existing
         try:
             new = self._build_new_window(source_window, project=project)
             if new is None:
@@ -6850,6 +6857,48 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception as e:
                 logger.warning(f"[TabManagerWindow] 新建项目失败: {e}")
 
+    def find_session_window(self, session_id: str):
+        """返回当前承载 session_id 的已打开窗口（含正在按目标记录加载的新标签页）。"""
+        if not session_id:
+            return None
+        for win in list(getattr(self, "_windows", None) or []):
+            try:
+                if _sip.isdeleted(win):
+                    continue
+            except Exception:
+                continue
+            try:
+                sm = getattr(win, "session_manager", None)
+                sess = sm.get_current_session() if sm is not None else None
+                if sess is not None and str(getattr(sess, "session_id", "") or "") == session_id:
+                    return win
+                pending = getattr(win, "_target_session_record", None)
+                if isinstance(pending, dict) and str(pending.get("session_id") or "") == session_id:
+                    return win
+                if str(getattr(win, "_loading_session_id", "") or "") == session_id:
+                    return win
+            except Exception:
+                continue
+        return None
+
+    def activate_session_window(self, session_id: str) -> bool:
+        """把已承载 session_id 的标签页切到前台；不存在返回 False。
+
+        历史会话点击去重用：同一会话已在某标签页（含正在流式输出的当前页）时
+        只跳转，不再新开标签页或重复加载。
+        """
+        win = self.find_session_window(session_id)
+        if win is None:
+            return False
+        idx = getattr(self, "_window_to_index", {}).get(id(win), -1)
+        panel = getattr(self, "_tab_panel", None)
+        if panel is None or not (0 <= idx < len(getattr(self, "_windows", None) or [])):
+            return False
+        if panel.active_index != idx:
+            with self._suppress_fade_activation():
+                panel.set_active_index(idx)
+        return True
+
     def _on_open_session_record(self, record):
         """工作区树：打开一条历史会话（新开标签页，不动当前页）
 
@@ -6860,6 +6909,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         record = record if isinstance(record, dict) else {}
         if not str(record.get("session_id") or ""):
+            return
+        if self.activate_session_window(str(record.get("session_id") or "")):
             return
         source = self.get_current_window()
         if source is None:

@@ -1374,6 +1374,8 @@ class OpenAIChatToolWindow(ToolWindow):
 
         self._history_load_ready.connect(self._on_history_load_ready)
         self._pending_history_load = None
+        # 正在异步加载的目标会话 id（重复点击同会话时据此识别已在本窗口加载中）
+        self._loading_session_id = ""
         # 线程安全桥接：中断完成后回到主线程保存会话
         self._interrupt_complete.connect(self._on_finalize_complete)
         # [T4-4] diff 统计后台计算完成 → 主线程校验卡片存活后落数字
@@ -9378,6 +9380,8 @@ class OpenAIChatToolWindow(ToolWindow):
                     new = tm.enter_new_chat()
                 else:
                     record = self._history_popup_card.get_history_at_index(index)
+                    if record is not None and tm.activate_session_window(str(record.get("session_id") or "")):
+                        return
                     new = tm.spawn_tab(self, session_record=record) if record is not None else None
                 if new is not None:
                     # 页签保持：开新标签页不改变工作台当前页签（无历史页强切）
@@ -12298,6 +12302,7 @@ class OpenAIChatToolWindow(ToolWindow):
             # TabManagerWindow 未就绪则降级原行为（原地停流新建）
 
         self._pending_history_load = None
+        self._loading_session_id = ""
         # 🛡️ 失效欢迎卡片缓存（必须在 _clear_chat_area 之前同步执行，
         # 避免 sip.isdeleted 竞态导致 _show_initial_welcome 命中旧缓存）。
         # 缓存内容依赖 _current_project/_current_agent，新建会话时这两个字段
@@ -12467,6 +12472,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _display_current_session(self, *, history_first_paint: bool = False, prepared_history=None):
         self._pending_history_load = None
+        self._loading_session_id = ""
         # 会话切换：撤销条目绑定在具体 session 上，跨会话一律失效
         # （本方法是所有会话加载路径的汇聚点，在此兜底即可覆盖全部调用方）
         self._clear_undo_store_for_session_switch()
@@ -17492,6 +17498,8 @@ class OpenAIChatToolWindow(ToolWindow):
         self._promote_draft_tab()
 
         self._pending_history_load = None
+        self._loading_session_id = session_id
+        self._target_session_record = None
         # [首屏一次显示] 用户已点开别的会话：上一轮等待（遮罩）立即作废。
         # 冷打开读链是异步的（_kick_load_history_messages），若等它回包后的
         # _display_current_session 才取消，旧遮罩会多挂一段且可能揭示错会话。
@@ -17582,11 +17590,13 @@ class OpenAIChatToolWindow(ToolWindow):
         if self._is_destroyed or request is not self._pending_history_load:
             return
         self._pending_history_load = None
+        self._loading_session_id = ""
         if result is not None:
             self._apply_loaded_history(*result)
 
     def _apply_loaded_history(self, session_record: Dict, restored, prepared_history=None):
         """在主线程切换会话并恢复首屏。"""
+        self._loading_session_id = ""
         session_id, title = restored.session_id, restored.name
         messages = restored.messages
 
@@ -22401,6 +22411,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
         # 用户已选择在当前会话发送，迟到的历史读取不得再切走。
         self._pending_history_load = None
+        self._loading_session_id = ""
 
         # 🛡️ 清零会话切换哨兵：用户即将发起新 AI 请求，worker 的旧回调通道已无意义，
         # 后续 _on_messages_updated / _do_post_stream_cleanup 应正常处理新会话。

@@ -118,16 +118,13 @@ html, body { overflow: hidden; }
     border-top: 1px solid var(--text-secondary);
 }
 #root .tree-body .project > .tool {
-    /* 不用 visibility:hidden：Servo 切回 visible 后不重绘图标，hover 露不出来；
-       opacity 仍可被鼠标命中，pointer-events 兜底与隐藏时不可点语义一致。 */
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 120ms ease-out;
+    /* hover 前不占位（opacity 隐藏仍占宽度，会挤压项目名）；
+       display 切换与 chat-actions 同款，Servo 下重绘正常。 */
+    display: none;
 }
 #root .tree-body .project:hover > .tool,
 #root .tree-body .project:focus-within > .tool {
-    opacity: 1;
-    pointer-events: auto;
+    display: flex;
 }
 #root .tree-body .list-item.entering {
     animation: tree-row-reveal 160ms ease-out both;
@@ -161,17 +158,19 @@ html, body { overflow: hidden; }
 .tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }
 .tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: clip; }
-/* 会话标题：右侧渐隐代替省略号（mask 贴在裁切盒上，任何底色都成立）；
-   hover 时取消渐隐，内层文本按超出量平移展示全文（见 view.js startCaptionSlide） */
-.tree-body .history .caption, .tree-body .archived .caption {
+/* 会话/项目标题：右侧渐隐代替省略号（mask 贴在裁切盒上，任何底色都成立）；
+   hover 时取消渐隐，内层文本按超出量来回平移展示全文（见 view.js startCaptionSlide） */
+.tree-body .history .caption, .tree-body .archived .caption, .tree-body .project .caption {
     flex: 1;
     -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
     mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
 }
 .tree-body .list-item.history:hover .caption,
 .tree-body .list-item.archived:hover .caption,
+.tree-body .list-item.project:hover .caption,
 .tree-body .list-item.history:focus-within .caption,
-.tree-body .list-item.archived:focus-within .caption {
+.tree-body .list-item.archived:focus-within .caption,
+.tree-body .list-item.project:focus-within .caption {
     -webkit-mask-image: none;
     mask-image: none;
 }

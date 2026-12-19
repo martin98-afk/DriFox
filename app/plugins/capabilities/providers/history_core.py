@@ -206,6 +206,21 @@ def _session_manage(host: Any):
     def select(session_id: str) -> bool:
         if not session_id:
             return False
+        # 不允许重复加载同一会话：已有标签页承载该会话（含正在流式输出）时
+        # 直接切过去，不再新开标签页或重新加载（避免同一会话多标签/多份状态）。
+        try:
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            tm = TabManagerWindow.get_instance()
+        except Exception:
+            tm = None
+        activate = getattr(tm, "activate_session_window", None)
+        if callable(activate):
+            try:
+                if activate(session_id):
+                    return True
+            except Exception as e:
+                logger.warning(f"[Capability] 跳转已打开会话失败 session={session_id}: {e}")
         record = _history().get_session_by_session_id(session_id)
         if record is None:
             return False
