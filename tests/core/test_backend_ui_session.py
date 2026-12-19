@@ -310,3 +310,13 @@ def test_forget_session_clears_pending_interaction(qapp):
     svc.forget_session("sess-a")
 
     assert svc.snapshot("sess-a")["pending"] is None
+
+
+def test_default_session_engine_factory_does_not_reenter_ensure_deferred():
+    """默认引擎工厂兜底只补组件：重入 ensure_deferred_components 会递归并多建孤儿引擎。"""
+    import inspect
+
+    from app.core.conversation.backend import ChatBackend
+
+    src = inspect.getsource(ChatBackend._default_session_engine_factory)
+    assert "ensure_deferred_components()" not in src

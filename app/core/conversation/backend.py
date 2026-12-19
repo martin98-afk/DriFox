@@ -1222,8 +1222,13 @@ class ChatBackend(QObject):
         return None
 
     def _default_session_engine_factory(self, session):
+        # 只补组件（memory/tool_executor），不得重入 ensure_deferred_components：
+        # 后者会再调 bind_ui_session/建引擎，形成递归并多建一个孤儿引擎。
         if self._tool_executor is None:
-            self.ensure_deferred_components()
+            if self._memory_manager is None:
+                self._deferred_create_memory_manager()
+            if self._tool_executor is None:
+                self._deferred_create_tool_executor()
         if self._tool_executor is None:
             return None
         from app.core.conversation.chat_session import BoundSessionManager
