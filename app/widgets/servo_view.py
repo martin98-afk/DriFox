@@ -647,6 +647,9 @@ class ServoView(QWidget):
                 scratch.mkdir(parents=True, exist_ok=True)
                 environment.insert("TEMP", str(scratch))
                 environment.insert("TMP", str(scratch))
+                # GStreamer downloadbuffer 用 g_get_user_cache_dir()（默认 INetCache）放临时文件，
+                # 低完整性宿主写不进，改指向 profile 内的可写目录。
+                environment.insert("XDG_CACHE_HOME", str(scratch))
             self._process.setProcessEnvironment(environment)
         self._buffer = bytearray()
         self._image = QImage()
