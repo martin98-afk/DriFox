@@ -21807,6 +21807,11 @@ class OpenAIChatToolWindow(ToolWindow):
             self._set_ai_state("idle")
             self._is_streaming = False
             self._toggle_send_stop(False)
+        # 旧会话的审批/提问等待浮层不得留在新会话上（切回时由服务快照重建）
+        try:
+            self._dismiss_pending_overlay_cards()
+        except Exception as exc:  # noqa: BLE001 - 收卡失败不拦切会话
+            logger.debug(f"[UnifiedSession] 切会话收起等待浮层失败: {exc}")
 
         # 🛡️ 切换前保存当前会话：防止流式刚结束时用户立即切换会话，
         # _do_post_stream_cleanup 的延迟保存尚未触发导致 AI 回复丢失。
@@ -21921,7 +21926,48 @@ class OpenAIChatToolWindow(ToolWindow):
         if card is not None:
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
+        self._restore_pending_interaction_ui(session_id)
         return True
+
+    def _restore_pending_interaction_ui(self, session_id: str) -> None:
+        """切回等待用户交互的会话：按统一服务快照重建审批/提问浮层。"""
+        from app.core.conversation import events as ev
+
+        try:
+            snap = self.backend.session_snapshot(session_id) or {}
+        except Exception as exc:  # noqa: BLE001 - 快照失败不拦切回
+            logger.debug(f"[UnifiedSession] 切回读取快照失败: {exc}")
+            return
+        pending = snap.get("pending") or {}
+        ptype = str(pending.get("type") or "")
+        if ptype == ev.PERMISSION_REQUESTED:
+            call_id = str(pending.get("call_id") or "")
+            if not call_id:
+                return
+            try:
+                from app.tools.sandbox import read_approval_policy
+
+                self._show_permission_card(
+                    call_id,
+                    str(pending.get("name") or ""),
+                    dict(pending.get("arguments") or {}),
+                    self._current_permission_workdir(),
+                )
+                self._start_permission_countdown(read_approval_policy())
+            except Exception as exc:  # noqa: BLE001 - 重建失败不拦切回
+                logger.warning(f"[UnifiedSession] 重建审批卡失败: {exc}")
+        elif ptype == ev.QUESTION_REQUESTED:
+            questions = pending.get("questions") or []
+            if not isinstance(questions, list):
+                questions = []
+            try:
+                self._on_question_asked(
+                    str(pending.get("call_id") or ""),
+                    questions,
+                    dict(pending.get("extra") or {}),
+                )
+            except Exception as exc:  # noqa: BLE001 - 重建失败不拦切回
+                logger.warning(f"[UnifiedSession] 重建提问卡失败: {exc}")
 
     def _load_input_history(self, retry: int = 0):
         """从数据库加载输入历史到输入框

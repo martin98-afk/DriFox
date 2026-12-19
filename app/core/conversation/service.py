@@ -89,6 +89,8 @@ class ConversationService:
         self._running: dict[str, PendingRequest] = {}
         self._release_hooks: list[ReleaseHook] = []
         self._deferred_hooks: list[tuple[ReleaseHook, str]] = []
+        # 等待用户交互的挂起载荷（permission_requested / question_requested）
+        self._pending: dict[str, dict] = {}
 
     # ───────────── 活动表（活动会话条 / 历史页角标读这里）─────────────
     def list_active(self) -> list[ActivityRow]:
@@ -116,6 +118,7 @@ class ConversationService:
             self.activity_table.remove(session_id)
             self._queues.pop(session_id, None)
             self._seq.pop(session_id, None)
+            self._pending.pop(session_id, None)
             rt = self._runtimes.get(session_id)
             runner = rt.runner if rt is not None else None
             if rt is not None:
@@ -137,6 +140,7 @@ class ConversationService:
         with self._lock:
             row = self.activity_table.get(session_id)
             running = self._running.get(session_id)
+            pending = self._pending.get(session_id)
             return {
                 "session_id": session_id,
                 "seq": self._seq.get(session_id, 0),
@@ -144,6 +148,7 @@ class ConversationService:
                 "running": running is not None,
                 "request_id": running.request_id if running is not None else "",
                 "queued": len(self._queues.get(session_id) or ()),
+                "pending": dict(pending) if pending is not None else None,
             }
 
     def subscribe(self, session_id: str, sink: EventSink) -> SessionSubscription:
@@ -378,6 +383,17 @@ class ConversationService:
         seq = self._seq.get(session_id, 0) + 1
         self._seq[session_id] = seq
         event = {**payload, "session_id": session_id, "type": event_type, "seq": seq, "ts": self._wall()}
+        if event_type in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
+            self._pending[session_id] = {**payload, "type": event_type}
+        elif event_type in (
+            ev.PERMISSION_DECIDED,
+            ev.QUESTION_ANSWERED,
+            ev.RUN_STARTED,
+            ev.RUN_FINISHED,
+            ev.RUN_STOPPED,
+            ev.ERROR,
+        ):
+            self._pending.pop(session_id, None)
         self.activity_table.apply_event(session_id, event_type, payload, seq=seq, ts=event["ts"])
         rt = self._runtimes.get(session_id)
         sinks = [s.sink for s in rt.subscriptions] if rt is not None else []

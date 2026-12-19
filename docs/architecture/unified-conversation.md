@@ -90,8 +90,15 @@
   `stream_finished`/`error` 持久化；`message_merge.py` 抽共享纯函数，主窗口同源委托）。
   切换当前会话（`set_current_session`）不停已派发的后台会话 run。
   测试：`tests/core/test_session_runner_dispatch.py`、`tests/core/test_backend_session_runner.py`。
-  **余下（UI 接入）**：`_switch_to_session_by_id`（main_widget.py）仍停流 + `reset_session_state`；主窗口发送仍走
-  `_chat_engine` 旧路径未接 `send_to_session`；`_chat_engine` 随绑定会话切换、切回运行中会话的卡片/流式重建待做。
+- **P2b UI 接入完成（当前会话引擎绑定 / 切会话不停流 / 切回重建）**：
+  `ChatBackend.bind_ui_session(sid)`（`_ui_session_id` 动态分发：服务桥总是执行、UI 回调仅当前 UI 绑定会话；
+  `_chat_engine` = 当前绑定会话 runner 引擎；UI 绑定会话为无头落盘让位给 UI 回调避免 merge 双写）；
+  发送 `send_message_to_engine` 经 `ConversationService.send`（`allow_blank` 支持纯附件/内部消息）派发到 runner；
+  `_switch_to_session_by_id` 不再停流（旧会话转无头继续流），切回由 `_resume_session_stream_ui` 重建流式卡片/
+  按钮/哨兵，并按服务快照 `pending`（审批/提问 payload）重建等待浮层；停止/空闲清理发布 `RUN_STOPPED`；
+  UI 绑定会话以服务订阅 pin 住运行时，TabManagerWindow 30s 定时 `sweep()` 冷却回收切走的会话引擎；
+  延迟引擎创建/发送兜底走 `bind_ui_session(create=True)`（无 UI 绑定的 CLI 保持旧共享引擎）。
+  测试：`tests/core/test_backend_ui_session.py`、`tests/widgets/test_unified_session_ui.py`。
 - **P3a 完成（单窗口化）**：`spawn_tab` 路由到唯一视图（session_record→`_switch_to_session_by_id`、
   new_session→`_create_new_session(close_history=True, force_in_place=True)`、branch→`_create_branched_session`）；
   `add_window` 只登记唯一视图（`_windows=[view]`，不再 `panel.add_tab`）；`get_current_window`＝`_single_view()`；

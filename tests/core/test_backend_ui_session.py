@@ -263,3 +263,50 @@ def test_set_current_session_tracks_ui_binding_without_creating_engines(qapp):
 
     backend.set_current_session(sa)
     assert backend._chat_engine is engine_a
+
+
+def test_snapshot_carries_pending_permission_until_decided(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner = backend.bind_ui_session("sess-a", sa)
+    backend.send_message_to_engine("hi")
+    engine = runner.engine
+
+    engine.emit("permission_approval_requested", "call-1", "bash", {"cmd": "ls"})
+    snap = svc.snapshot("sess-a")
+    assert snap["pending"]["type"] == ev.PERMISSION_REQUESTED
+    assert snap["pending"]["call_id"] == "call-1"
+    assert snap["pending"]["name"] == "bash"
+    assert snap["pending"]["arguments"] == {"cmd": "ls"}
+
+    svc.publish("sess-a", ev.PERMISSION_DECIDED, {"call_id": "call-1", "approved": True})
+    assert svc.snapshot("sess-a")["pending"] is None
+
+
+def test_snapshot_carries_full_question_payload_for_restore(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner = backend.bind_ui_session("sess-a", sa)
+    backend.send_message_to_engine("hi")
+    questions = [{"question": "继续吗？", "options": ["是", "否"]}]
+
+    runner.engine.emit("question_asked", "call-2", questions, {"multi": False})
+
+    snap = svc.snapshot("sess-a")
+    pending = snap["pending"]
+    assert pending["type"] == ev.QUESTION_REQUESTED
+    assert pending["call_id"] == "call-2"
+    assert pending["questions"] == questions
+    assert pending["extra"] == {"multi": False}
+
+    runner.engine.emit("stream_finished", "done")
+    assert svc.snapshot("sess-a")["pending"] is None
+
+
+def test_forget_session_clears_pending_interaction(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner = backend.bind_ui_session("sess-a", sa)
+    backend.send_message_to_engine("hi")
+    runner.engine.emit("permission_approval_requested", "call-1", "bash", {"cmd": "ls"})
+
+    svc.forget_session("sess-a")
+
+    assert svc.snapshot("sess-a")["pending"] is None

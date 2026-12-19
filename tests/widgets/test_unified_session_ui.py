@@ -88,3 +88,54 @@ def test_resume_stream_returns_false_without_runner():
 
     assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-4") is False
     assert inst._is_streaming is False
+
+
+def test_restore_pending_interaction_shows_permission_card(monkeypatch):
+    inst, _runner = _make_stub([])
+    inst.backend.session_snapshot.return_value = {
+        "pending": {
+            "type": "permission_requested",
+            "call_id": "c1",
+            "name": "bash",
+            "arguments": {"cmd": "ls"},
+        }
+    }
+    inst._show_permission_card = MagicMock()
+    inst._start_permission_countdown = MagicMock()
+    inst._current_permission_workdir = MagicMock(return_value="/tmp/wd")
+    monkeypatch.setattr("app.tools.sandbox.read_approval_policy", lambda: {"mode": "manual", "timeout_sec": 0})
+
+    OpenAIChatToolWindow._restore_pending_interaction_ui(inst, "sess-1")
+
+    inst._show_permission_card.assert_called_once_with("c1", "bash", {"cmd": "ls"}, "/tmp/wd")
+    inst._start_permission_countdown.assert_called_once()
+
+
+def test_restore_pending_interaction_shows_question_card():
+    inst, _runner = _make_stub([])
+    questions = [{"question": "Q?", "options": ["A", "B"]}]
+    inst.backend.session_snapshot.return_value = {
+        "pending": {
+            "type": "question_requested",
+            "call_id": "c2",
+            "questions": questions,
+            "extra": {"multi": False},
+        }
+    }
+    inst._on_question_asked = MagicMock()
+
+    OpenAIChatToolWindow._restore_pending_interaction_ui(inst, "sess-2")
+
+    inst._on_question_asked.assert_called_once_with("c2", questions, {"multi": False})
+
+
+def test_restore_pending_interaction_noop_without_pending():
+    inst, _runner = _make_stub([])
+    inst.backend.session_snapshot.return_value = {"pending": None}
+    inst._show_permission_card = MagicMock()
+    inst._on_question_asked = MagicMock()
+
+    OpenAIChatToolWindow._restore_pending_interaction_ui(inst, "sess-3")
+
+    inst._show_permission_card.assert_not_called()
+    inst._on_question_asked.assert_not_called()

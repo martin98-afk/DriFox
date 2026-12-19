@@ -1177,6 +1177,17 @@ class ChatBackend(QObject):
         """取会话 runner（无则 None；不创建）。"""
         return self._session_runners.get(str(session_id or ""))
 
+    def session_snapshot(self, session_id: str) -> dict:
+        """取统一服务快照（活动表行 / 运行态 / 挂起交互载荷）；失败返回空 dict。"""
+        sid = str(session_id or "")
+        if not sid:
+            return {}
+        try:
+            return self._service_instance().snapshot(sid) or {}
+        except Exception as exc:  # noqa: BLE001 - 快照失败按无快照处理
+            logger.debug(f"[ChatBackend] 会话快照获取失败 {sid[:8]}: {exc}")
+            return {}
+
     def _session_by_id(self, session_id: str):
         if not session_id:
             return None
@@ -1511,7 +1522,16 @@ class ChatBackend(QObject):
                 text = str(first.get("question") or first.get("text") or first.get("title") or "")
             elif first is not None:
                 text = str(first)
-            svc.publish(sid, ev.QUESTION_REQUESTED, {"question": text})
+            svc.publish(
+                sid,
+                ev.QUESTION_REQUESTED,
+                {
+                    "question": text,
+                    "call_id": str(args[0]) if args else "",
+                    "questions": list(questions or []) if isinstance(questions, list) else [],
+                    "extra": args[2] if len(args) > 2 else {},
+                },
+            )
         elif name == "stream_finished":
             if not explicit_sid:
                 self._service_session = None
