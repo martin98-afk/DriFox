@@ -26,7 +26,8 @@
     "team.session",
     "window.current",
     "window.events",
-    "window.host"
+    "window.host",
+    "conversation.activity"
   ],
   "components": {
     "ui": true

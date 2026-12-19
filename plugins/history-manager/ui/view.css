@@ -5,7 +5,7 @@ html, body { overflow: hidden; }
     display: flex;
     flex-direction: column;
     font-family: inherit;
-    padding: 0 14px 5px;
+    padding: 0 8px 4px;
     background: transparent;
     color: var(--text);
     overflow: hidden;
@@ -13,12 +13,12 @@ html, body { overflow: hidden; }
 #root button {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     justify-content: flex-start;
     text-align: left;
     background: transparent;
     border: 0;
-    padding: 0 10px;
+    padding: 0 8px;
     height: 100%;
     border-radius: var(--r-md);
     white-space: nowrap;
@@ -27,16 +27,16 @@ html, body { overflow: hidden; }
 #root svg { flex: none; }
 #root button:focus-visible { outline-offset: -2px; }
 .tree-head, .tree-foot { display: flex; align-items: center; flex: none; }
-.tree-head { gap: 9px; padding: 12px 0 9px; }
-.tree-foot { height: 2.1em; min-height: 31px; }
+.tree-head { gap: 6px; padding: 6px 0 4px; }
+.tree-foot { height: 1.9em; min-height: 26px; }
 .archive-link { flex: 1; font-weight: 500; }
 #root .tool {
     justify-content: center;
     flex: none;
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
     padding: 0;
-    border-radius: 8px;
+    border-radius: 7px;
     color: var(--text-secondary);
     transition: background .14s, color .14s;
 }
@@ -51,7 +51,7 @@ html, body { overflow: hidden; }
     flex: 1;
     overflow: auto;
     overscroll-behavior: contain;
-    padding: 14px 12px 16px 2px;
+    padding: 4px 10px 8px 2px;
 }
 .tree-body .list-item {
     flex: none;
@@ -63,10 +63,12 @@ html, body { overflow: hidden; }
     box-shadow: none;
     border-radius: var(--r-md);
     overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
 }
 .tree-body .list-item + .list-item { border-top: none; }
 .tree-body .current { background: var(--selected); font-weight: 500; }
-.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 11px; font-weight: 500; }
+.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 8px; font-weight: 500; }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 2px; }
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
@@ -141,7 +143,7 @@ html, body { overflow: hidden; }
     from { height: var(--row-height); opacity: 1; }
     to { height: 0; opacity: 0; }
 }
-#root .tree-body .indent { padding-left: 32px; }
+#root .tree-body .indent { padding-left: 28px; }
 .tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }
 .tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -157,7 +159,7 @@ html, body { overflow: hidden; }
 #root .row-action:hover { color: var(--text); background: var(--hover); }
 #root .reset-filter { gap: 3px; color: var(--accent); font-size: .92em; }
 #root .reset-filter svg { width: 12px; }
-.tree-foot { margin-top: 4px; border-top: 1px solid var(--border); padding-top: 2px; color: var(--text-secondary); font-size: .94em; }
+.tree-foot { margin-top: 2px; border-top: 1px solid var(--border); padding-top: 2px; color: var(--text-secondary); font-size: .94em; }
 #root mark.hl { color: var(--accent); background: var(--hover); padding: 0; }
 @media (max-width: 280px) {
     #root { padding-left: 8px; padding-right: 8px; }
@@ -170,3 +172,81 @@ html, body { overflow: hidden; }
 #root .member-row { flex: 1; padding-left: 62px; font-size: .94em; }
 #root .member-row::before { content: ""; height: 100%; width: 1px; background: var(--border); flex: none; }
 #root .member-row .caption { flex: 1; }
+
+/* 会话运行状态标识（参考 Codex）：运行中旋转环 / 等待回答橙点闪烁 / 出错红点 */
+.tree-body .run-state {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    box-sizing: border-box;
+    margin-right: -4px;
+}
+.tree-body .run-state.running {
+    border: 2px solid var(--border);
+    border-top-color: var(--accent);
+    animation: run-state-spin .9s linear infinite;
+}
+.tree-body .run-state.waiting { background: var(--warn); animation: run-state-pulse 1s ease-in-out infinite; }
+.tree-body .run-state.error { background: var(--danger); }
+@keyframes run-state-spin { to { transform: rotate(360deg); } }
+@keyframes run-state-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .25; transform: scale(.78); } }
+
+/* 项目拖拽排序：浮动行 + 插入指示线（挂 body，样式自包含） */
+.tree-body .list-item.drag-source { opacity: .35; }
+.drag-ghost {
+    position: fixed;
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 0;
+    padding: 0 8px;
+    box-sizing: border-box;
+    pointer-events: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-md);
+    color: var(--text);
+    overflow: hidden;
+}
+.drag-ghost .project-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: 500;
+    text-align: left;
+    white-space: nowrap;
+}
+.drag-ghost .caption { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.drag-ghost .tool { display: none; }
+.drag-indicator {
+    position: fixed;
+    z-index: 9999;
+    display: none;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    pointer-events: none;
+}
+.drag-indicator .drag-dot {
+    position: absolute;
+    left: -4px;
+    top: -3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    box-sizing: border-box;
+    background: var(--surface);
+    border: 2px solid var(--accent);
+}

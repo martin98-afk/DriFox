@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from PyQt5.QtCore import QPoint, pyqtSignal
+from PyQt5.QtCore import QPoint, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
@@ -18,6 +18,8 @@ from .webui import WebUIPage
 
 
 _FILTER_ALL = "__all__"
+# 运行状态聚合优先级：等待回答 > 出错 > 输出中 > 思考中
+_STATE_PRIORITY = {"question": 4, "error": 3, "streaming": 2, "thinking": 1}
 
 
 def _api(capability: str):
@@ -40,17 +42,93 @@ class HistoryPage(WebUIPage):
         self._tab = "history"
         self._filter = _FILTER_ALL
         self._preferences: dict[str, Any] = {
-            "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent", "layout": "group"
+            "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent", "layout": "group",
+            "order": [],
         }
         self._member_lookup: dict[str, dict] = {}
+        self._last_states: dict[str, str] = {}
+        self._activity_subscribed = False
+        self._state_timer = None
         super().__init__(parent)
+        # QTimer 必须在 QObject 基类构造之后创建（PyQt 子对象 parent 校验）
+        self._state_timer = QTimer(self)
+        self._state_timer.setSingleShot(True)
+        self._state_timer.setInterval(120)
+        self._state_timer.timeout.connect(self._emit_state_refresh)
 
     @property
     def card(self):
         return self
 
     def build(self) -> None:
+        self._subscribe_activity()
         self.emit("data", self._data())
+
+    def _subscribe_activity(self) -> None:
+        """订阅跨窗口对话活动：运行状态变化时刷新行上的状态标识（节流）。"""
+        if self._activity_subscribed:
+            return
+        api = _api("conversation.activity")
+        subscribe = api.get("subscribe") if api else None
+        if not callable(subscribe):
+            return
+        try:
+            self._activity_subscribed = bool(subscribe(self._on_activity))
+        except Exception:
+            self._activity_subscribed = False
+
+    def _on_activity(self, _payload=None) -> None:
+        # 活动事件高频（每次工具调用一对），合并到单次定时器后按状态差异刷新
+        timer = self._state_timer
+        if timer is None:
+            return
+        try:
+            timer.start()
+        except RuntimeError:
+            pass
+
+    def _emit_state_refresh(self) -> None:
+        if self._tab != "history":
+            return
+        if self._runtime_states() == self._last_states:
+            return
+        self.emit("data", self._data())
+
+    def showEvent(self, event):  # noqa: N802 - Qt 回调
+        """重新可见（侧栏展开 / 切回）时补一次刷新，避免隐藏期数据过期。"""
+        super().showEvent(event)
+        if self._ready:
+            self.refresh()
+
+    @staticmethod
+    def _runtime_states() -> dict[str, str]:
+        """当前各窗口会话的运行状态：session_id → streaming/thinking/question/error。
+
+        数据源 conversation.activity.sessions()（宿主按存活窗口投影），
+        idle 不收录（无标识）。
+        """
+        api = _api("conversation.activity")
+        if not api:
+            return {}
+        try:
+            rows = api["sessions"]() or []
+        except Exception:
+            return {}
+        out: dict[str, str] = {}
+        for row in rows:
+            sid = str(row.get("session_id") or "")
+            state = str(row.get("state") or "")
+            if sid and state and state != "idle":
+                out[sid] = state
+        return out
+
+    @staticmethod
+    def _dominant_state(states) -> str:
+        best = ""
+        for state in states:
+            if _STATE_PRIORITY.get(state, 0) > _STATE_PRIORITY.get(best, 0):
+                best = state
+        return best
 
     def refresh(self) -> None:
         self.emit("data", self._data())
@@ -140,12 +218,15 @@ class HistoryPage(WebUIPage):
             return []
 
         current_id = str(self._snapshot().get("session_id") or "")
+        states = self._runtime_states()
+        self._last_states = states
         self._member_lookup.clear()
         rows = []
         for record in records:
             project = str(record.get("project") or "默认项目")
             run_id = str(record.get("team_run_id") or "")
             members = []
+            member_states = []
             selected = str(record.get("session_id") or "") == current_id
             for member in record.get("members") or []:
                 sid = str(member.get("session_id") or "")
@@ -154,8 +235,13 @@ class HistoryPage(WebUIPage):
                     (run_id, str(member.get("window_id") or ""), name)
                 )
                 self._member_lookup[key] = dict(member)
-                members.append({"id": key, "name": name, "title": str(member.get("title") or "")})
+                state = states.get(sid, "") if sid else ""
+                member_states.append(state)
+                members.append({"id": key, "name": name, "title": str(member.get("title") or ""), "state": state})
                 selected = selected or bool(sid and sid == current_id)
+            row_state = states.get(str(record.get("session_id") or ""), "")
+            if run_id:
+                row_state = self._dominant_state(member_states) or row_state
             rows.append({
                 "id": f"{run_id}:{project}" if run_id else str(record.get("session_id") or ""),
                 "title": str(record.get("team_name") or record.get("title") or "未命名会话"),
@@ -166,6 +252,7 @@ class HistoryPage(WebUIPage):
                 "members": members,
                 "selected": selected,
                 "pinned": bool(record.get("pinned", False)),
+                "state": row_state,
                 "meta": self._relative_time(str(record.get("last_time") or "")),
             })
         return rows
@@ -205,6 +292,7 @@ class HistoryPage(WebUIPage):
                 "members": [],
                 "selected": False,
                 "pinned": False,
+                "state": "",
                 "meta": self._relative_time(last_time),
             })
         return rows
@@ -235,6 +323,7 @@ class HistoryPage(WebUIPage):
             "filter": self._filter,
             "filterAll": _FILTER_ALL,
             "finder": sys.platform == "darwin",
+            "embedded": bool(self.context.get("embedded")),
         }
 
     @staticmethod
@@ -257,7 +346,7 @@ class HistoryPage(WebUIPage):
     def rpc_preferences(self, values: dict | None = None) -> dict:
         if not isinstance(values, dict):
             return self._result(False)
-        allowed = {"pinned", "folded", "hidden", "aliases", "sort", "layout"}
+        allowed = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order"}
         self._preferences.update({key: value for key, value in values.items() if key in allowed})
         return self._result(True)
 
@@ -324,7 +413,7 @@ class HistoryPage(WebUIPage):
                 if not callable(rename) or not rename(project, value.strip()):
                     return self._result(False)
                 new_name = value.strip()
-                for key in ("pinned", "folded", "hidden"):
+                for key in ("pinned", "folded", "hidden", "order"):
                     self._preferences[key] = [new_name if item == project else item for item in self._preferences[key]]
                 aliases = dict(self._preferences.get("aliases") or {})
                 aliases.pop(project, None)

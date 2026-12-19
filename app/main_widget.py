@@ -9222,9 +9222,18 @@ class OpenAIChatToolWindow(ToolWindow):
         """
         if not self._is_active_window():
             return
-        page = getattr(self, "_history_card", None)
-        if page is not None and page.isVisible():
-            page.refresh()
+        # 历史页可能同时存在两份：侧栏嵌入页 + 左侧浮动卡页；逐页按可见性刷新
+        svc = self._history_service()
+        pages = svc.pages() if svc is not None and hasattr(svc, "pages") else []
+        if not pages:
+            page = getattr(self, "_history_card", None)
+            pages = [page] if page is not None else []
+        for page in pages:
+            try:
+                if page.isVisible():
+                    page.refresh()
+            except RuntimeError:
+                continue
 
     def _notify_history_data_changed(self, broadcast: bool = True):
         """会话数据变更统一通知：刷新历史卡片 + 失效欢迎卡片 + Tab 模式广播其他窗口

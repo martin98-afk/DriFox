@@ -2734,6 +2734,20 @@ class TabPanel(QWidget):
         self._apply_scroll_surface(self._list_widget)
         layout.addWidget(self._scroll_area, 1)
 
+        # ── 中间：历史会话 Web 页（history-manager 插件提供）──
+        # 侧栏列表区由历史会话插件的 Web 页面承载（项目树 / 置顶 / 历史会话），
+        # 替换原生 tab 列表；页面实例经 HistoryService.create_page 创建（与
+        # 浮动卡共用同一页面类）。插件未加载 / 被禁用时回落原生 tab 列表。
+        self._history_host = QWidget(self)
+        self._history_host.setObjectName("historyWebHost")
+        self._history_host.setStyleSheet("background: transparent;")
+        _history_layout = QVBoxLayout(self._history_host)
+        _history_layout.setContentsMargins(0, 0, 0, 0)
+        _history_layout.setSpacing(0)
+        self._history_page = None
+        self._history_host.setVisible(False)
+        layout.addWidget(self._history_host, 1)
+
         # ── 中间（树模式）：工作区树 项目 → 工作树 → 会话 ──
         # 与列表区并列，靠 setVisible 切换。TabItem / 团队框不需要手动搬运：
         # QLayout.addWidget 会自动 reparent，两个重建函数各摆各的容器。
@@ -4689,6 +4703,53 @@ class TabPanel(QWidget):
         except Exception:
             logger.exception("工作区模式提醒弹窗失败")
 
+    def _ensure_history_page(self):
+        """确保侧栏历史会话 Web 页已创建（history-manager 插件提供）。
+
+        页面实例经插件的 HistoryService.create_page 创建（与浮动卡共用同一
+        页面类）；插件未加载 / 被禁用 / 创建失败时返回 None，调用方回落原生
+        tab 列表（_scroll_area）。
+        """
+        try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            svc = UIPluginRegistry.get_instance().get_service("history")
+        except Exception:
+            svc = None
+        page = getattr(self, "_history_page", None)
+        if page is not None:
+            alive = True
+            try:
+                from PyQt5 import sip
+
+                alive = not sip.isdeleted(page)
+            except Exception:
+                pass
+            pages = svc.pages() if svc is not None and hasattr(svc, "pages") else []
+            if alive and svc is not None and any(p is page for p in pages):
+                return page
+            # 已销毁 / 插件热重载后旧页脱离新服务 / 插件被卸载：销毁旧页后重建
+            self._history_page = None
+            try:
+                page.setParent(None)
+                page.deleteLater()
+            except RuntimeError:
+                pass
+        create_page = getattr(svc, "create_page", None)
+        if not callable(create_page):
+            return None
+        try:
+            page = create_page(self._history_host, {"embedded": True})
+        except Exception:
+            logger.exception("[TabPanel] 创建历史会话 Web 页失败")
+            return None
+        if not isinstance(page, QWidget):
+            return None
+        self._history_page = page
+        self._history_host.layout().addWidget(page)
+        page.setVisible(True)
+        return page
+
     def _apply_mode_visibility(self, rebuild: bool = True):
         """按「当前模式 + 折叠态」决定两个滚动区的可见性并重建对应布局
 
@@ -4708,17 +4769,26 @@ class TabPanel(QWidget):
                 self._tree_header.setVisible(False)
             if self._scroll_area is not None:
                 self._scroll_area.setVisible(False)
+            if self._history_host is not None:
+                self._history_host.setVisible(False)
             if self._titlebar_list_host is not None:
                 self._titlebar_list_host.setVisible(True)
             self._apply_titlebar_list_mode()
             return
         tree_active = self._mode == PANEL_MODE_TREE and not self._collapsed
+        self._ensure_history_page()
+        # 历史会话 Web 页替换原生 tab 列表；收起态（46px 窄条）放不下，回退列表渲染
+        history_active = (
+            self._history_page is not None and not tree_active and not self._collapsed
+        )
         if self._tree_scroll is not None:
             self._tree_scroll.setVisible(tree_active)
         if self._tree_header is not None:
             self._tree_header.setVisible(tree_active)
         if self._scroll_area is not None:
-            self._scroll_area.setVisible(not tree_active)
+            self._scroll_area.setVisible(not tree_active and not history_active)
+        if self._history_host is not None:
+            self._history_host.setVisible(history_active)
         if self._tree_widget is not None:
             self._tree_widget.set_compact(self._collapsed)
         # 顶栏改版后无独立模式标题（「新建对话」行替代），标题语义由列表自身承载。

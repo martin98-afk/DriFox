@@ -24,42 +24,83 @@ class HistoryService:
 
     def __init__(self) -> None:
         self._page = None
+        self._pages: list = []
+        self._page_factory = None
+
+    def bind_page_factory(self, factory) -> None:
+        """登记页面工厂：宿主侧栏嵌入时经 create_page 创建同款页面。"""
+        self._page_factory = factory
+
+    def create_page(self, parent=None, context=None):
+        """创建历史页实例（宿主侧栏嵌入用；与浮动卡共用同一页面类）。"""
+        if self._page_factory is None:
+            return None
+        return self._page_factory(parent, context)
 
     def bind_page(self, page) -> None:
         self._page = page
+        self._pages = [p for p in self._pages if p is not page]
+        self._pages.append(page)
+
+    def _live_pages(self) -> list:
+        """存活页面列表（侧栏嵌入页 + 浮动卡页可能同时存在）。"""
+        live = []
+        for page in self._pages:
+            try:
+                from PyQt5 import sip
+
+                if sip.isdeleted(page):
+                    continue
+            except Exception:
+                pass
+            live.append(page)
+        self._pages = live
+        return live
 
     @property
     def page(self):
-        return self._page
+        """主页面：优先首个存活页面（侧栏嵌入页先于浮动卡页创建）。"""
+        live = self._live_pages()
+        if self._page is not None and self._page in live:
+            return self._page
+        return live[0] if live else None
+
+    def pages(self) -> list:
+        """全部存活页面（侧栏嵌入页 / 浮动卡页）。"""
+        return self._live_pages()
 
     @property
     def card(self):
-        return self._page.card if self._page is not None else None
+        page = self.page
+        return page.card if page is not None else None
 
     def refresh(self) -> None:
-        if self._page is not None:
-            self._page.refresh()
+        for page in self._live_pages():
+            page.refresh()
 
     def set_opacity(self, opacity: float) -> None:
-        if self._page is not None:
-            self._page.set_opacity(opacity)
+        for page in self._live_pages():
+            page.set_opacity(opacity)
 
     # ── 项目选择面板代理（宿主标题栏项目 icon / 命令入口驱动） ──
 
     def open_project_selector(self) -> None:
         """展开项目选择面板（并刷新面板数据）"""
-        if self._page is not None and hasattr(self._page, "open_project_selector"):
-            self._page.open_project_selector()
+        for page in self._live_pages():
+            if hasattr(page, "open_project_selector"):
+                page.open_project_selector()
 
     def collapse_project_selector(self) -> None:
         """收起项目选择面板（切项目 / 归档项目后）"""
-        if self._page is not None and hasattr(self._page, "collapse_project_selector"):
-            self._page.collapse_project_selector()
+        for page in self._live_pages():
+            if hasattr(page, "collapse_project_selector"):
+                page.collapse_project_selector()
 
     def refresh_project_selector_data(self) -> None:
         """刷新项目选择面板数据（项目增删 / 导入导出后）"""
-        if self._page is not None and hasattr(self._page, "refresh_project_selector_data"):
-            self._page.refresh_project_selector_data()
+        for page in self._live_pages():
+            if hasattr(page, "refresh_project_selector_data"):
+                page.refresh_project_selector_data()
 
 
 def register_ui(registry) -> None:
@@ -79,6 +120,8 @@ def register_ui(registry) -> None:
             super().__init__(parent)
             self.context = context or {}
             service.bind_page(self)
+
+    service.bind_page_factory(lambda parent=None, context=None: _BoundHistoryPage(parent, context))
 
     try:
         registry.register_floating_card(
