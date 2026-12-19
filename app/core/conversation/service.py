@@ -117,6 +117,7 @@ class ConversationService:
             self._queues.pop(session_id, None)
             self._seq.pop(session_id, None)
             rt = self._runtimes.get(session_id)
+            runner = rt.runner if rt is not None else None
             if rt is not None:
                 rt.run_active = False
                 rt.current_request_id = ""
@@ -124,8 +125,8 @@ class ConversationService:
             self._release_runtime_locked(session_id)
             dispatches, deliveries = self._pump_locked()
         self._flush_deferred_hooks()
-        if run is not None and callable(self.stopper):
-            self._call_hook(self.stopper, session_id, run.request_id)
+        if run is not None:
+            self._stop_run(session_id, run.request_id, runner)
         self._deliver_all(deliveries)
         self._dispatch_all(dispatches)
 
@@ -218,8 +219,10 @@ class ConversationService:
             if req is None and not had_queue:
                 return False
         if req is not None:
-            if callable(self.stopper):
-                self._call_hook(self.stopper, session_id, req.request_id)
+            with self._lock:
+                rt = self._runtimes.get(session_id)
+                runner = rt.runner if rt is not None else None
+            self._stop_run(session_id, req.request_id, runner)
             self.publish(session_id, ev.RUN_STOPPED, {"request_id": req.request_id})
         return True
 
@@ -423,6 +426,20 @@ class ConversationService:
 
     def _dispatch_all(self, dispatches: list[tuple[str, PendingRequest]]) -> None:
         for session_id, req in dispatches:
+            with self._lock:
+                rt = self._runtimes.get(session_id)
+                runner = rt.runner if rt is not None else None
+            start = getattr(runner, "start", None)
+            if callable(start):
+                try:
+                    ok = start(req)
+                except Exception:  # noqa: BLE001 - 会话 runner 异常要收口状态、释放并行槽
+                    logger.exception("[ConversationService] 会话 runner 启动 run 失败")
+                    ok = False
+                if ok is False:
+                    self.publish(session_id, ev.ERROR, {"message": "派发失败"})
+                    self.publish(session_id, ev.RUN_FINISHED, {"ok": False, "error": "派发失败"})
+                continue
             dispatcher = self.dispatcher
             if not callable(dispatcher):
                 continue
@@ -432,3 +449,12 @@ class ConversationService:
                 logger.exception("[ConversationService] 派发 run 失败")
                 self.publish(session_id, ev.ERROR, {"message": "派发失败"})
                 self.publish(session_id, ev.RUN_FINISHED, {"ok": False, "error": "派发失败"})
+
+    def _stop_run(self, session_id: str, request_id: str, runner: Any = None) -> None:
+        """停止一个 run：优先会话 runner.stop，其次宿主 stopper 兼容回调。"""
+        stop = getattr(runner, "stop", None)
+        if callable(stop):
+            self._call_hook(stop, request_id)
+            return
+        if callable(self.stopper):
+            self._call_hook(self.stopper, session_id, request_id)
