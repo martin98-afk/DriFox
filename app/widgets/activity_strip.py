@@ -1,0 +1,111 @@
+# app/widgets/activity_strip.py
+"""活动会话条（ActivityStrip）：把 ``ConversationService`` 的活动表投影到侧栏
+TabPanel 的原生 tab 列表。
+
+语义（替代旧「已打开的标签页」）：
+  - 条上只出现活动会话：running（流式输出中）/ waiting_answer（等待回答）/ error（报错）；
+  - 对话完成 / 停止（活动表移除，``row=None``）即从条上消失，默认不显示；
+  - 样式沿用 TabPanel 现有 TabItem（折叠态窄条图标不变），本类只维护
+    ``index ↔ session_id`` 映射与状态标记。
+
+本类不依赖 Qt（panel 为 duck-typed 的 TabPanel），可直接单测。
+"""
+from __future__ import annotations
+
+from typing import Callable, Iterable, Optional
+
+from app.core.conversation.activity import ActivityRow, ActivityState
+
+
+class ActivityStrip:
+    """活动表 → TabPanel tab 列表的投影控制器。"""
+
+    def __init__(self, panel: object, *, on_activate: Optional[Callable[[str], None]] = None) -> None:
+        self._panel = panel
+        self._on_activate = on_activate
+        self._ids: list[str] = []  # index → session_id（与 panel 的 tab index 对齐）
+        self._rows: dict[str, ActivityRow] = {}
+        self._active_session = ""
+
+    # ── 查询 ──
+    def session_ids(self) -> list[str]:
+        return list(self._ids)
+
+    def index_of(self, session_id: str) -> int:
+        try:
+            return self._ids.index(session_id)
+        except ValueError:
+            return -1
+
+    def session_at(self, index: int) -> str:
+        return self._ids[index] if 0 <= index < len(self._ids) else ""
+
+    # ── 数据投影（由 ConversationService.activity_table 监听器驱动）──
+    def apply(self, session_id: str, row: Optional[ActivityRow]) -> None:
+        """活动表一行变化：添加 / 更新 / 移除（row None）。"""
+        if not session_id:
+            return
+        if row is None:
+            self._remove(session_id)
+            return
+        idx = self.index_of(session_id)
+        if idx < 0:
+            idx = int(self._panel.add_tab(title=row.title or "对话"))
+            self._ids.append(session_id)
+        self._rows[session_id] = row
+        self._render(idx, row)
+
+    def sync(self, rows: Iterable[ActivityRow]) -> None:
+        """全量对齐（绑定活动表监听器时的初始快照 / 修正用）。"""
+        rows = list(rows)
+        wanted = {r.session_id for r in rows}
+        for sid in list(self._ids):
+            if sid not in wanted:
+                self._remove(sid)
+        for row in rows:
+            self.apply(row.session_id, row)
+
+    # ── 激活（用户点条上的会话）──
+    def activate_index(self, index: int) -> str:
+        """TabPanel tabSelected(index) → session_id（交给 on_activate 切会话）。"""
+        sid = self.session_at(index)
+        if sid and callable(self._on_activate):
+            self._on_activate(sid)
+        return sid
+
+    def activate_session(self, session_id: str) -> bool:
+        if self.index_of(session_id) < 0:
+            return False
+        self.set_active_session(session_id)
+        if callable(self._on_activate):
+            self._on_activate(session_id)
+        return True
+
+    def set_active_session(self, session_id: str) -> None:
+        """当前绑定会话 → 选中对应条项（不在条上则不动）。"""
+        self._active_session = session_id or ""
+        idx = self.index_of(self._active_session)
+        if idx >= 0:
+            self._panel.set_active_index(idx)
+
+    # ── 内部 ──
+    def _remove(self, session_id: str) -> None:
+        idx = self.index_of(session_id)
+        if idx < 0:
+            return
+        self._panel.remove_tab(idx)
+        del self._ids[idx]
+        self._rows.pop(session_id, None)
+
+    def _render(self, idx: int, row: ActivityRow) -> None:
+        panel = self._panel
+        panel.update_tab_title(idx, row.title or "对话")
+        if row.state == ActivityState.RUNNING:
+            panel.update_tab_streaming(idx, True)
+            panel.update_tab_question(idx, False)
+        elif row.state == ActivityState.WAITING_ANSWER:
+            panel.update_tab_streaming(idx, False)
+            panel.update_tab_question(idx, True)
+        else:  # ActivityState.ERROR
+            panel.update_tab_streaming(idx, False, error=True)
+            panel.update_tab_question(idx, False)

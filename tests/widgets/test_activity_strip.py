@@ -1,0 +1,134 @@
+# -*- coding: utf-8 -*-
+"""活动会话条（ActivityStrip）：活动表 → 侧栏 TabPanel tab 列表的投影。
+
+行为规约：
+- 活动会话（running / waiting_answer / error）出现在条上；
+- 对话完成 / 停止（活动表移除 = row None）从条上消失；
+- 状态迁移只更新同一行，不重复添加；
+- 用户点条上的会话 → 激活对应 session。
+"""
+from __future__ import annotations
+
+from app.core.conversation.activity import ActivityRow, ActivityState
+from app.widgets.activity_strip import ActivityStrip
+
+
+class FakePanel:
+    """TabPanel 的最小替身：只实现 ActivityStrip 用到的方法。"""
+
+    def __init__(self) -> None:
+        self.tabs: list[dict] = []
+        self.active_index = -1
+
+    def add_tab(self, title="", **kwargs):
+        self.tabs.append({"title": title, "streaming": False, "error": False, "question": False})
+        return len(self.tabs) - 1
+
+    def remove_tab(self, index: int):
+        self.tabs.pop(index)
+
+    def update_tab_title(self, index: int, title: str):
+        self.tabs[index]["title"] = title
+
+    def update_tab_streaming(self, index: int, streaming: bool, error: bool = False):
+        self.tabs[index]["streaming"] = streaming
+        self.tabs[index]["error"] = error
+
+    def update_tab_question(self, index: int, question: bool):
+        self.tabs[index]["question"] = question
+
+    def set_active_index(self, index: int):
+        self.active_index = index
+
+
+def _row(sid: str, state: ActivityState, title: str = "会话") -> ActivityRow:
+    return ActivityRow(session_id=sid, state=state, title=title)
+
+
+def _strip():
+    panel = FakePanel()
+    activated: list[str] = []
+    strip = ActivityStrip(panel, on_activate=activated.append)
+    return strip, panel, activated
+
+
+def test_running_row_adds_tab_with_streaming_marker():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING, "语音入口"))
+    assert len(panel.tabs) == 1
+    assert panel.tabs[0]["title"] == "语音入口"
+    assert panel.tabs[0]["streaming"] is True
+    assert panel.tabs[0]["question"] is False
+
+
+def test_removed_row_disappears_from_strip():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s1", None)
+    assert panel.tabs == []
+
+
+def test_waiting_answer_shows_question_marker():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.WAITING_ANSWER))
+    assert panel.tabs[0]["question"] is True
+    assert panel.tabs[0]["streaming"] is False
+
+
+def test_error_keeps_tab_with_error_marker():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.ERROR))
+    assert panel.tabs[0]["error"] is True
+    assert panel.tabs[0]["streaming"] is False
+
+
+def test_state_transitions_reuse_same_tab():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s1", _row("s1", ActivityState.WAITING_ANSWER))
+    strip.apply("s1", _row("s1", ActivityState.ERROR))
+    assert len(panel.tabs) == 1
+    assert panel.tabs[0]["error"] is True
+    assert panel.tabs[0]["question"] is False
+
+
+def test_index_mapping_stays_correct_after_removal():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s2", _row("s2", ActivityState.RUNNING))
+    strip.apply("s1", None)
+    assert len(panel.tabs) == 1
+    strip.apply("s2", _row("s2", ActivityState.WAITING_ANSWER, "改了名"))
+    assert panel.tabs[0]["title"] == "改了名"
+    assert panel.tabs[0]["question"] is True
+    assert strip.session_at(0) == "s2"
+    assert strip.index_of("s2") == 0
+
+
+def test_activate_index_returns_session_and_calls_callback():
+    strip, panel, activated = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s2", _row("s2", ActivityState.RUNNING))
+    assert strip.activate_index(1) == "s2"
+    assert activated == ["s2"]
+
+
+def test_set_active_session_selects_matching_tab():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.apply("s2", _row("s2", ActivityState.RUNNING))
+    strip.set_active_session("s2")
+    assert panel.active_index == 1
+    strip.set_active_session("unknown")
+    assert panel.active_index == 1  # 不在条上：不动选中态
+
+
+def test_sync_reconciles_full_state():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    strip.sync([_row("s2", ActivityState.RUNNING), _row("s3", ActivityState.ERROR)])
+    assert strip.session_ids() == ["s2", "s3"]
+    assert len(panel.tabs) == 2
+    assert panel.tabs[1]["error"] is True
+    strip.sync([])
+    assert panel.tabs == []
