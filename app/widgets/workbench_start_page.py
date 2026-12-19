@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Tuple
 
 from loguru import logger
@@ -70,6 +71,34 @@ def clear_prefs() -> None:
 
 # ── 主题令牌 → CSS 变量 ───────────────────────────────────────────────
 
+# 开始页 CSS 里用到的字号档位（px 设计值）→ --fs-<name> 变量
+_FONT_SIZES = (
+    ("10", 10), ("10-5", 10.5), ("11", 11), ("12", 12),
+    ("12-5", 12.5), ("13", 13), ("14", 14), ("15", 15),
+)
+
+
+def _css_color(value: str) -> str:
+    """把主题色值规范成 CSS 合法颜色。
+
+    主题色表里 alpha 有两种写法：CSS 0~1（rgba(67, 54, 115, 0.12)）和
+    Qt 0~255（rgba(255, 255, 255, 15)）。WebView 的 CSS 会把 >1 的 alpha
+    clamp 成 1，6% 的分隔线/边框会变成纯白。这里把 0~255 换算回 0~1。
+    """
+    m = re.match(r"\s*rgba\(([^)]*)\)\s*$", value)
+    if m:
+        parts = [p.strip() for p in m.group(1).split(",")]
+        if len(parts) == 4:
+            try:
+                alpha = float(parts[3])
+            except ValueError:
+                return value
+            if alpha > 1:
+                parts[3] = f"{alpha / 255:.3f}"
+                return "rgba(" + ", ".join(parts) + ")"
+    return value
+
+
 def theme_snapshot() -> Tuple[str, bool]:
     """当前主题 → (:root 变量串, 是否深色)。主题未就绪时回退默认浅色。"""
     theme: Dict[str, Any] = {}
@@ -91,7 +120,7 @@ def theme_snapshot() -> Tuple[str, bool]:
 
     def pick(key: str, fallback: str) -> str:
         value = theme.get(key)
-        return str(value) if value else fallback
+        return _css_color(str(value)) if value else fallback
 
     pairs = [
         ("--surface", pick("card_bg_solid", "rgba(255, 255, 255, 252)")),
@@ -103,6 +132,24 @@ def theme_snapshot() -> Tuple[str, bool]:
         ("--hover", pick("hover_bg", "rgba(15, 23, 42, .05)")),
         ("--selected", pick("selected_bg", "rgba(37, 99, 235, .18)")),
         ("--divider", pick("divider_color", "rgba(15, 23, 42, .08)")),
+    ]
+    # 界面字体族：放进变量表，字体切换随 __startApplyTheme 一起刷新
+    try:
+        from app.utils.design_tokens import _get_global_font
+
+        pairs.append(("--font-family", "'" + str(_get_global_font()).replace("'", "") + "'"))
+    except Exception:  # noqa: BLE001
+        pairs.append(("--font-family", "sans-serif"))
+    # 字号随界面字号档位缩放（scale_font_size 同源 delta）
+    try:
+        from app.utils.design_tokens import FONT_SIZE_OPTIONS, get_ui_font_size_key
+
+        delta = FONT_SIZE_OPTIONS[get_ui_font_size_key()]["delta"]
+    except Exception:  # noqa: BLE001
+        delta = 0
+    pairs += [
+        (f"--fs-{name}", f"{max(8, round(size + delta))}px")
+        for name, size in _FONT_SIZES
     ]
     body = "; ".join(f"{name}: {value}" for name, value in pairs)
     return f":root {{ {body}; }}", dark
@@ -151,8 +198,9 @@ html,body{margin:0;padding:0;height:100%;background:transparent}
 html{color-scheme:light}
 html[data-theme="dark"]{color-scheme:dark}
 body{
+  font-family:var(--font-family);
   color:var(--text);
-  font-size:13px;
+  font-size:var(--fs-13);
   line-height:1.5;
   overflow:hidden;
   -webkit-font-smoothing:antialiased;
@@ -173,30 +221,30 @@ button{font-family:inherit}
 .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--hover)}
 .search-box .s-ic{display:inline-flex;color:var(--text-3);flex:0 0 auto}
 .search-box input{flex:1;min-width:0;border:0;outline:0;background:transparent;
-  font-family:inherit;font-size:14px;color:var(--text)}
+  font-family:inherit;font-size:var(--fs-14);color:var(--text)}
 .search-box input::placeholder{color:var(--text-3)}
-.kbd{flex:0 0 auto;font-size:10px;color:var(--text-3);border:1px solid var(--divider);
+.kbd{flex:0 0 auto;font-size:var(--fs-10);color:var(--text-3);border:1px solid var(--divider);
   border-radius:4px;padding:1px 5px;line-height:1.4}
 
 .pop{position:absolute;top:calc(100% + 5px);left:0;right:0;z-index:20;display:none;
   background:var(--surface);border:1px solid var(--border);border-radius:10px;
   box-shadow:0 12px 30px rgba(0,0,0,.22);padding:5px}
 .pop.open{display:block}
-.pop-label{font-size:10.5px;color:var(--text-3);padding:5px 8px 3px}
+.pop-label{font-size:var(--fs-10-5);color:var(--text-3);padding:5px 8px 3px}
 .pop-item{appearance:none;border:0;background:transparent;width:100%;text-align:left;
   display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;
-  font-size:12.5px;color:var(--text);cursor:pointer}
+  font-size:var(--fs-12-5);color:var(--text);cursor:pointer}
 .pop-item:hover,.pop-item.sel{background:var(--selected)}
 .pop-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;
   color:var(--text-2);flex:0 0 auto}
 .pop-ic img.ic{width:15px;height:15px}
-.pop-sub{margin-left:auto;font-size:10.5px;color:var(--text-3)}
+.pop-sub{margin-left:auto;font-size:var(--fs-10-5);color:var(--text-3)}
 .pop-divider{height:1px;background:var(--divider);margin:4px 6px}
-.pop-foot{padding:4px 8px 2px;font-size:10.5px;color:var(--text-3)}
+.pop-foot{padding:4px 8px 2px;font-size:var(--fs-10-5);color:var(--text-3)}
 
 .sec-head{display:flex;align-items:center;justify-content:space-between;margin:22px 2px 10px}
-.sec-title{font-size:13px;font-weight:600;color:var(--text);letter-spacing:.01em}
-.ghost-btn{appearance:none;border:0;background:transparent;color:var(--text-3);font-size:12px;
+.sec-title{font-size:var(--fs-13);font-weight:600;color:var(--text);letter-spacing:.01em}
+.ghost-btn{appearance:none;border:0;background:transparent;color:var(--text-3);font-size:var(--fs-12);
   cursor:pointer;border-radius:6px;padding:3px 7px;display:inline-flex;align-items:center;gap:5px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 
@@ -209,28 +257,28 @@ button{font-family:inherit}
 .pcard:active{transform:translateY(0)}
 .pcard .pic{width:32px;height:32px;border-radius:9px;background:var(--hover);color:var(--accent);
   display:inline-flex;align-items:center;justify-content:center;overflow:hidden}
-.pcard .pname{font-size:13px;font-weight:500;color:var(--text);max-width:100%;overflow:hidden;
+.pcard .pname{font-size:var(--fs-15);font-weight:500;color:var(--text);max-width:100%;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 img.ic{display:block;width:19px;height:19px;object-fit:contain}
 html[data-theme="light"] img.ic.d{display:none}
 html[data-theme="dark"] img.ic.l{display:none}
 html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.9}
-.first-char{font-size:12.5px;font-weight:600;color:var(--accent);line-height:1}
-.empty{display:none;padding:26px 0;text-align:center;color:var(--text-3);font-size:12px}
+.first-char{font-size:var(--fs-12-5);font-weight:600;color:var(--accent);line-height:1}
+.empty{display:none;padding:26px 0;text-align:center;color:var(--text-3);font-size:var(--fs-12)}
 @media (min-width: 620px){
   .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .pcard{min-height:104px}
 }
 
 .mgr-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:2px}
-.mgr-title{font-size:13px;font-weight:600}
-.done-btn{appearance:none;border:0;font-family:inherit;font-size:12px;font-weight:500;
+.mgr-title{font-size:var(--fs-13);font-weight:600}
+.done-btn{appearance:none;border:0;font-family:inherit;font-size:var(--fs-12);font-weight:500;
   color:var(--accent);background:var(--selected);padding:4px 10px;border-radius:7px;cursor:pointer}
-.mgr-hint{font-size:11px;color:var(--text-3);margin:2px 0 9px}
+.mgr-hint{font-size:var(--fs-11);color:var(--text-3);margin:2px 0 9px}
 .mgr-list{list-style:none;margin:0;padding:2px 2px 2px 0;flex:1;min-height:0;overflow:auto;
   display:flex;flex-direction:column;gap:6px}
 .mrow{display:flex;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--divider);
-  border-radius:9px;background:var(--surface);font-size:12.5px;cursor:grab;
+  border-radius:9px;background:var(--surface);font-size:var(--fs-12-5);cursor:grab;
   user-select:none;-webkit-user-select:none;touch-action:none;
   transition:transform .18s cubic-bezier(.25,.46,.45,.94),border-color .14s}
 .mrow .grip{display:inline-flex;color:var(--text-3);cursor:grab;padding:2px 0}
@@ -247,7 +295,7 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
   border-radius:6px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 auto}
 .eye:hover{background:var(--hover);color:var(--text)}
 .mgr-foot{padding-top:8px}
-.linkbtn{appearance:none;border:0;background:transparent;font-family:inherit;font-size:12px;
+.linkbtn{appearance:none;border:0;background:transparent;font-family:inherit;font-size:var(--fs-12);
   color:var(--text-3);cursor:pointer;padding:2px 0}
 .linkbtn:hover{color:var(--text);text-decoration:underline}
 """
@@ -367,7 +415,7 @@ _START_JS = r"""
 
   function popIcon(e) {
     if (!e.hasIcon) {
-      return '<span style="font-size:11px;font-weight:600">' + esc(String(e.title || '?').charAt(0)) + '</span>';
+      return '<span style="font-size:var(--fs-11);font-weight:600">' + esc(String(e.title || '?').charAt(0)) + '</span>';
     }
     var dark = document.documentElement.getAttribute('data-theme') === 'dark';
     var src = dark ? (e.dark || e.light) : (e.light || e.dark);
