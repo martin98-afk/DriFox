@@ -3002,6 +3002,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if hasattr(self, "_project_label"):
             self._project_label.setText(resolved_project)
         self._current_session_id = session.session_id
+
         try:
             self.backend.bind_ui_session(session.session_id, session)
         except Exception as exc:  # noqa: BLE001 - 绑定失败不拦分支会话
@@ -7723,6 +7724,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._user_manually_selected_model = True
         self._current_provider_name = config_id
         self._current_model_name = model_name
+        # [并发] 模型选择按会话保存：单窗口多会话共用窗口模型，不记录到会话会出现
+        # 「改一个会话的模型、切到别的会话全变」。会话无历史消息时也据此恢复。
+        try:
+            cur_session = self.session_manager.get_current_session()
+            if cur_session is not None:
+                meta = getattr(cur_session, "metadata", None)
+                if not isinstance(meta, dict):
+                    meta = {}
+                    cur_session.metadata = meta
+                meta["model"] = {
+                    "config_id": config_id,
+                    "model_name": model_name,
+                    "provider_name": str(
+                        (self._valid_configs.get(config_id) or {}).get("provider_name", "") or ""
+                    ),
+                }
+        except Exception:  # noqa: BLE001 - 记录失败不拦模型切换
+            pass
         # 保存到全局配置（作为新窗口的默认值，不影响当前窗口实例）
         self.cfg.set(self.cfg.llm_selected_model, config_id, save=True)
 
@@ -7761,6 +7780,37 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 关闭模型选择浮层（如果已打开）
         if self._model_selector_visible():
             self._model_selector_card.dismiss()
+
+    def _follow_session_meta_model(self, session) -> None:
+        """按会话元数据里记录的模型选择恢复窗口当前模型（切会话优先于消息扫描）。
+
+        单窗口多会话共用窗口级 _current_model_name；模型选择必须按会话记录
+        （_on_model_selected_from_popup 写入 session.metadata["model"]），
+        否则切会话时会沿用上一个会话的模型（或按历史消息误恢复）。
+        """
+        meta = getattr(session, "metadata", None) or {}
+        m = meta.get("model") if isinstance(meta, dict) else None
+        if not isinstance(m, dict):
+            return
+        model_name = str(m.get("model_name") or "")
+        config_id = str(m.get("config_id") or "")
+        provider_hint = str(m.get("provider_name") or "")
+        if not model_name:
+            return
+        target = None
+        valid = self._valid_configs or {}
+        if config_id and config_id in valid and self._model_belongs_to_provider(model_name, config_id):
+            target = (config_id, model_name)
+        else:
+            target = self._resolve_history_model_target(model_name, provider_hint, config_id)
+        if not target:
+            return
+        if target == (self._current_provider_name, self._current_model_name):
+            return
+        self._current_provider_name, self._current_model_name = target
+        self._user_manually_selected_model = True
+        self._update_model_selector_btn()
+        self._refresh_context_usage_indicator()
 
     def _follow_session_model(self, messages) -> None:
         """加载历史会话后跟随该会话最后使用的模型。
@@ -12400,6 +12450,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 关键修复：同步 _current_session_id 与实际显示的会话
         self._current_session_id = session.session_id
+        # [并发] 模型选择按会话：切会话优先按会话元数据恢复，不沿用上一个会话的模型
+        try:
+            self._follow_session_meta_model(session)
+        except Exception as exc:  # noqa: BLE001 - 模型恢复失败不拦会话显示
+            logger.debug(f"[UnifiedSession] 会话模型恢复失败: {exc}")
         # [统一会话] UI 绑定当前会话：组件就绪时切/建该会话 runner 引擎；
         # 切走会话由 backend 自动转无头继续流（不停止其 run）。
         try:

@@ -667,3 +667,41 @@ def test_pending_queue_is_per_session_and_background_finish_continues(flow):
         engine_a.emit("stream_finished", "A done again")
         qtbot.wait(120)
     mw._pending_message_queue = []
+
+
+
+def test_enter_new_chat_noop_on_blank_new_page(flow, monkeypatch):
+    """真窗：已在空白新建页重复点「新建」短路——不换会话、不重建欢迎卡片。"""
+    tm, mw = flow["tm"], flow["mw"]
+    sa = mw.session_manager.get_current_session()
+    monkeypatch.setattr(sa, "messages", [])
+    monkeypatch.setattr(mw, "_is_streaming", False)
+    monkeypatch.setattr(mw, "_deferred_send_pending", 0)
+    invalidated = []
+    monkeypatch.setattr(mw, "_invalidate_welcome_card", lambda: invalidated.append(1))
+
+    ret = tm.enter_new_chat()
+
+    assert ret is mw
+    assert mw.session_manager.get_current_session() is sa, "空白新建页重复新建不应换会话"
+    assert invalidated == [], "空白新建页重复新建不应销毁/重建欢迎卡片"
+
+
+def test_display_session_restores_per_session_model_metadata(flow):
+    """模型选择按会话：切会话按 session.metadata['model'] 恢复，不沿用上一个会话的模型。"""
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    flow["history_sids"].add(sa.session_id)
+    sa.metadata = dict(getattr(sa, "metadata", None) or {})
+    sa.metadata["model"] = {"config_id": "cid-1", "model_name": "m-one", "provider_name": "prov-one"}
+    mw._valid_configs = {
+        "cid-1": {"模型名称": "m-one", "provider_name": "prov-one", "模型列表": ["m-one"]}
+    }
+    mw._current_provider_name, mw._current_model_name = "cid-other", "other-model"
+    mw._display_current_session()
+    qtbot.wait(50)
+    assert (mw._current_provider_name, mw._current_model_name) == ("cid-1", "m-one"), (
+        "切会话应按该会话元数据恢复模型，不得沿用上一个会话的模型"
+    )
