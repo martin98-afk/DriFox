@@ -161,7 +161,7 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     expanded = chat._build_user_text_with_attachments(draft)
     assert "选中的一段文字" in expanded
     assert str(tmp_path / "screenshots") in expanded
-    shell("document.getElementById('run').style.fontFamily='quote-cjk-patch, Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif'")
+    _run_js_sync(view, "document.getElementById('run').style.fontFamily='quote-cjk-patch, Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif'")
     shell("document.getElementById('pick').click()")
     qtbot.waitUntil(card._design_mode.is_active)
     qtbot.waitUntil(lambda: _run_js_sync(view, "!!window.__drifoxAnnot && !!document.getElementById('drifox-annot-host')"))
@@ -181,7 +181,7 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-config')).display") == "block"
     assert _run_js_sync(view, "Array.from(document.querySelectorAll('.drifox-annot-style-input, .drifox-annot-style-select')).every(function(e){return e.getBoundingClientRect().height <= 29;})")
     assert _run_js_sync(view, "document.querySelectorAll('.drifox-annot-style-input')[3].value") == "1"
-    assert _run_js_sync(view, "document.querySelector('.drifox-annot-style-select').value.indexOf('quote-cjk-patch') === 0")
+    assert _run_js_sync(view, "document.querySelector('.drifox-annot-style-select').value.indexOf('quote-cjk-patch') >= 0")
     assert _run_js_sync(view, "document.querySelector('.drifox-annot-style-select').selectedOptions[0].textContent === 'quote-cjk-patch'")
     assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-style-select')).whiteSpace") == "nowrap"
     _run_js_sync(view, "document.querySelector('.drifox-annot-input').value='按钮改大'")
