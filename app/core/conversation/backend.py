@@ -1845,19 +1845,23 @@ class ChatBackend(QObject):
                 适合后台/关闭场景；**UI 主线程路径必须传 300~500**，
                 避免 Stop hook（command 类型默认超时 30s）拖死界面。
         """
-        if self._chat_engine:
-            result = self._chat_engine.stop(timeout_ms=timeout_ms)
-            sid = self._ui_session_id
-            if sid:
-                try:
-                    svc = self._service_instance()
-                    drop = getattr(svc, "drop_pending", None)
-                    if callable(drop):
-                        drop(sid)
-                    svc.publish(sid, ev.RUN_STOPPED, {})
-                except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦停止链路
-                    logger.debug(f"[ChatBackend] 停止事件发布失败 {sid[:8]}: {exc}")
-            return result
+        # [并发] 按会话定位目标引擎（runner 优先），避免 _chat_engine 与 _ui_session_id 错位时停错会话
+        sid = self._ui_session_id
+        runner = self._session_runners.get(sid) if sid else None
+        engine = (getattr(runner, "engine", None) if runner is not None else None) or self._chat_engine
+        if not engine:
+            return None
+        result = engine.stop(timeout_ms=timeout_ms)
+        if sid:
+            try:
+                svc = self._service_instance()
+                drop = getattr(svc, "drop_pending", None)
+                if callable(drop):
+                    drop(sid)
+            except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦停止链路
+                logger.debug(f"[ChatBackend] 停止事件发布失败 {sid[:8]}: {exc}")
+            self._publish_run_stopped_for(sid)
+        return result
 
     def cancel_streaming(self):
         """非阻塞取消流式输出
@@ -1868,18 +1872,36 @@ class ChatBackend(QObject):
         同时通知统一服务：丢弃该会话排队请求 + 发布 RUN_STOPPED（清 _running 占用
         的并行槽；否则取消后服务仍认为该会话在跑，后续发送会永久排队）。
         """
-        if self._chat_engine:
-            self._chat_engine.cancel_streaming()
         sid = self._ui_session_id
+        runner = self._session_runners.get(sid) if sid else None
+        engine = (getattr(runner, "engine", None) if runner is not None else None) or self._chat_engine
+        if engine:
+            engine.cancel_streaming()
         if sid:
             try:
                 svc = self._service_instance()
                 drop = getattr(svc, "drop_pending", None)
                 if callable(drop):
                     drop(sid)
-                svc.publish(sid, ev.RUN_STOPPED, {})
             except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦取消链路
                 logger.debug(f"[ChatBackend] 取消事件发布失败 {sid[:8]}: {exc}")
+            self._publish_run_stopped_for(sid)
+
+    def _publish_run_stopped_for(self, sid: str) -> None:
+        """发布 RUN_STOPPED 带当前 running 的 request_id（服务侧校验匹配才清槽）。"""
+        if not sid:
+            return
+        try:
+            svc = self._service_instance()
+            rid = ""
+            try:
+                rid = str((svc.snapshot(sid) or {}).get("request_id") or "")
+            except Exception:  # noqa: BLE001 - 快照失败按无 request_id 发布
+                rid = ""
+            svc.publish(sid, ev.RUN_STOPPED, {"request_id": rid} if rid else {})
+        except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦停止链路
+            logger.debug(f"[ChatBackend] 停止事件发布失败 {sid[:8]}: {exc}")
+
     def finalize_stop(self, timeout_ms: Optional[int] = 400) -> List[Dict]:
         """完成停止流程（阻塞操作，获取中断消息并清理）
 

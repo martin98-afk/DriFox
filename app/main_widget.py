@@ -22764,6 +22764,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team_leave] 自动关闭标签页失败: {e}")
 
+    def _session_in_window(self, session_id: str) -> bool:
+        """目标会话是否存在于本窗口（含后台会话，不必是当前会话）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return False
+        try:
+            for s in self.session_manager.get_all_sessions() or []:
+                if str(getattr(s, "session_id", "") or "") == sid:
+                    return True
+        except Exception:  # noqa: BLE001 - 会话表不可用按不存在处理
+            return False
+        return False
+
     def _action_session_matches(self, payload):
         expected = payload.get("expected_session_id")
         if expected is None:
@@ -22801,6 +22814,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             if self._can_deliver_session_event(payload):
                 self._continue_from_entry(payload)
+            return
+        expected = str(payload.get("expected_session_id") or "")
+        if expected and not self._action_session_matches(payload):
+            # [并发] 定向目标在窗口内但不是当前会话（后台会话）：按 session_id 定向派发，
+            # 不得落到 _on_send_clicked（那会把消息发进当前会话，串台）。
+            if self._session_in_window(expected):
+                sender = getattr(self.backend, "send_to_session", None)
+                if callable(sender):
+                    try:
+                        sender(
+                            expected,
+                            str(payload.get("text") or ""),
+                            ephemeral=bool(payload.get("ephemeral", True)),
+                        )
+                    except Exception:  # noqa: BLE001 - 定向派发失败不得静默转给当前会话
+                        logger.exception(f"[ActionQueue] 后台会话定向发送失败 {expected[:8]}")
             return
         if not payload.get("expected_session_id") or self._action_session_matches(payload):
             kwargs = {"attachment_paths": payload["attachments"]} if "attachments" in payload else {}

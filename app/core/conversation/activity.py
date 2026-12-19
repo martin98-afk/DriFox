@@ -156,6 +156,9 @@ class ActivityTable:
                     seq=max(seq, base.seq),
                 )
             elif event_type == ev.RUN_STOPPED:
+                if payload.get("dropped"):
+                    # 排队请求被丢弃（不是 running 的 run 结束）：活动表不动
+                    return False
                 if prev is None:
                     return False
                 removed = True

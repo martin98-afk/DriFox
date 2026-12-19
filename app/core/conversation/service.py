@@ -256,13 +256,25 @@ class ConversationService:
             return bool(queue and any(r.request_id == rid for r in queue))
 
     def drop_pending(self, session_id: str) -> int:
-        """丢弃该会话未派发的排队请求（用户停止/取消），返回丢弃条数。"""
+        """丢弃该会话未派发的排队请求（用户停止/取消），逐条发 RUN_STOPPED 终态。
+
+        终态事件带 request_id 且标 dropped：订阅端能收口排队卡片，activity 不动
+        （不误删同会话 running 的活动行），也不清 running 的并行槽。
+        """
+        dropped: list = []
         with self._lock:
             queue = self._queues.get(session_id)
-            dropped = len(queue) if queue else 0
             if queue:
+                dropped = list(queue)
                 queue.clear()
-        return dropped
+        for req in dropped:
+            try:
+                self.publish(
+                    session_id, ev.RUN_STOPPED, {"request_id": req.request_id, "dropped": True}
+                )
+            except Exception:  # noqa: BLE001 - 单条终态发布失败不拦其余
+                logger.exception("[ConversationService] 丢弃排队请求终态发布失败")
+        return len(dropped)
 
     def runtime_alive(self, session_id: str) -> bool:
         with self._lock:
@@ -308,9 +320,26 @@ class ConversationService:
         deliveries: list[tuple[list[EventSink], dict]] = []
         dispatches: list[tuple[str, PendingRequest]] = []
         with self._lock:
+            is_dropped = bool(payload.get("dropped"))
+            if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED):
+                # [并发] 带 request_id 的终态事件必须匹配当前 running 的 request_id：
+                # 迟到/串台事件直接丢弃（不入活动表、不投递、不清槽）；
+                # dropped=True 是排队请求收口事件（投递给订阅者，但不清 running 槽）；
+                # 无 request_id 保持旧兼容语义。
+                want_rid = str(payload.get("request_id") or "")
+                run = self._running.get(session_id)
+                if not is_dropped and want_rid and (run is None or run.request_id != want_rid):
+                    return {
+                        **payload,
+                        "session_id": session_id,
+                        "type": event_type,
+                        "seq": self._seq.get(session_id, 0),
+                        "ts": self._wall(),
+                        "stale": True,
+                    }
             event, sinks = self._emit_locked(session_id, event_type, payload)
             deliveries.append((sinks, event))
-            if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED):
+            if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped:
                 self._finish_run_locked(session_id)
                 dispatches, more = self._pump_locked()
                 deliveries.extend(more)
@@ -474,6 +503,12 @@ class ConversationService:
             with self._lock:
                 rt = self._runtimes.get(session_id)
                 runner = rt.runner if rt is not None else None
+                # 锁外派发前复核：期间被 stop/forget 收掉的请求不得再打到（可能已清理的）runner
+                still_current = bool(
+                    rt is not None and rt.run_active and rt.current_request_id == req.request_id
+                )
+            if not still_current:
+                continue
             start = getattr(runner, "start", None)
             if callable(start):
                 try:
