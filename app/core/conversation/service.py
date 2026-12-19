@@ -231,6 +231,36 @@ class ConversationService:
         with self._lock:
             return session_id in self._runtimes
 
+    # ───────────── 会话运行时：每会话引擎绑定（P2b）─────────────
+    def attach_runner(self, session_id: str, runner: Any) -> None:
+        """把会话级引擎句柄（backend / worker 等）挂到会话运行时（会话运行时不存在则建）。"""
+        if not session_id:
+            return
+        now = self._clock()
+        with self._lock:
+            rt = self._ensure_runtime_locked(session_id, now)
+            rt.runner = runner
+            rt.last_active_at = now
+        self._flush_deferred_hooks()
+
+    def runner_of(self, session_id: str) -> Optional[Any]:
+        with self._lock:
+            rt = self._runtimes.get(session_id)
+            return rt.runner if rt is not None else None
+
+    def detach_runner(self, session_id: str, *, release: bool = True) -> Optional[Any]:
+        """摘下会话级引擎句柄；release=True 时若运行时无引用则顺带释放。"""
+        with self._lock:
+            rt = self._runtimes.get(session_id)
+            if rt is None:
+                return None
+            runner = rt.runner
+            rt.runner = None
+            if release:
+                self._release_runtime_locked(session_id)
+        self._flush_deferred_hooks()
+        return runner
+
     # ───────────── 事件入口（引擎 / worker 上报）─────────────
     def publish(self, session_id: str, event_type: str, payload: Optional[dict] = None) -> dict:
         """发布一个会话事件：分配 seq、推进活动表、投递给该会话订阅者。

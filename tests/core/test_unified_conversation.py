@@ -199,3 +199,24 @@ def test_forget_session_clears_all_state():
     assert svc.snapshot("s1")["seq"] == 0
     assert svc.pending_count("s1") == 0
     assert not svc.runtime_alive("s1")
+
+
+def test_attach_and_detach_runner():
+    svc, _, _ = _make_service()
+    runner = object()
+    svc.attach_runner("s1", runner)
+    assert svc.runner_of("s1") is runner
+    assert svc.runtime_alive("s1")
+    assert svc.detach_runner("s1") is runner
+    assert svc.runner_of("s1") is None
+    assert not svc.runtime_alive("s1")
+
+
+def test_detach_runner_keeps_pinned_runtime():
+    svc, _, _ = _make_service()
+    sub = svc.subscribe("s1", lambda sid, e: None)
+    svc.attach_runner("s1", "R")
+    assert svc.detach_runner("s1") == "R"
+    assert svc.runtime_alive("s1")  # 仍有订阅者 → 运行时保活
+    assert svc.runner_of("s1") is None
+    sub.unsubscribe()
