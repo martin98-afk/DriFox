@@ -642,3 +642,33 @@ class SessionManager(QObject):
 
     def get_all_sessions(self) -> List[ChatSession]:
         return self.sessions.copy()
+
+
+class BoundSessionManager:
+    """单会话 SessionManager 视图：``get_current_session()`` 恒返回绑定会话。
+
+    会话级引擎（每会话一份 UIEngine，P2b）复用现有引擎实现时以本代理作为
+    ``session_manager`` 参数，让引擎只看到自己的会话，并行会话互不串台。
+    """
+
+    __slots__ = ("_session",)
+
+    def __init__(self, session: ChatSession) -> None:
+        self._session = session
+
+    @property
+    def sessions(self) -> List[ChatSession]:
+        return [self._session]
+
+    @property
+    def current_index(self) -> int:
+        return 0
+
+    def get_current_session(self) -> Optional[ChatSession]:
+        return self._session
+
+    def get_all_sessions(self) -> List[ChatSession]:
+        return [self._session]
+
+    def set_messages_loader(self, loader) -> None:
+        self._session._messages_loader = loader

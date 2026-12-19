@@ -1,0 +1,96 @@
+# app/core/conversation/runner.py
+"""会话级运行器（SessionRunner）：把一个会话的引擎接入 ConversationService。
+
+P2b：ChatBackend 的会话级能力（每会话引擎 / worker / 流状态）收进
+``SessionRuntime.runner``：
+  - ``start(PendingRequest)``：把请求送进本会话的引擎（每会话独立引擎，互不阻塞）。
+  - ``stop(request_id)``：中止本会话当前 run。
+  - ``cleanup()``：会话运行时被服务释放（冷却/驱逐/遗忘）时清理引擎重资源。
+
+事件出口由创建方（ChatBackend）按本会话 ``session_id`` 装到引擎回调上，
+经 ``ConversationService.publish`` 走订阅分发（活动表 + 会话订阅者）。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from loguru import logger
+
+
+class SessionRunner:
+    """一个会话的运行句柄（挂在 ``SessionRuntime.runner`` 上）。"""
+
+    __slots__ = ("session_id", "session", "_engine", "_service")
+
+    def __init__(self, session_id: str, session: Any, engine: Any, service: Any = None) -> None:
+        self.session_id = str(session_id or "")
+        self.session = session
+        self._engine = engine
+        self._service = service
+
+    @property
+    def engine(self) -> Any:
+        return self._engine
+
+    @property
+    def busy(self) -> bool:
+        try:
+            return bool(getattr(self._engine, "is_streaming", False))
+        except Exception:  # noqa: BLE001 - 状态读取失败按空闲处理
+            return False
+
+    def start(self, req: Any) -> bool:
+        """把一条 PendingRequest 送进本会话引擎；引擎忙或失败返回 False。"""
+        if self.busy:
+            logger.warning(
+                f"[SessionRunner] 会话 {self.session_id[:8]} 引擎正忙，拒绝派发 "
+                f"{str(getattr(req, 'request_id', '') or '')[:8]}"
+            )
+            return False
+        extra = dict(getattr(req, "extra", None) or {})
+        content = getattr(req, "content", "")
+        try:
+            ok = self._engine.send_message(content, **extra)
+        except Exception:  # noqa: BLE001 - 引擎异常交由服务收口为 error/run_finished
+            logger.exception(f"[SessionRunner] 会话 {self.session_id[:8]} 启动 run 失败")
+            return False
+        return bool(ok)
+
+    def stop(self, request_id: str = "", *, timeout_ms: int = 500) -> bool:
+        """中止本会话当前 run（默认 500ms 预算，适配主线程停止路径）。"""
+        engine = self._engine
+        stop = getattr(engine, "stop", None) or getattr(engine, "stop_streaming", None)
+        if not callable(stop):
+            return False
+        try:
+            stop(timeout_ms=timeout_ms)
+        except TypeError:
+            try:
+                stop()
+            except Exception:  # noqa: BLE001 - 停止失败不影响服务收口
+                logger.exception(f"[SessionRunner] 会话 {self.session_id[:8]} 停止 run 失败")
+                return False
+        except Exception:  # noqa: BLE001 - 停止失败不影响服务收口
+            logger.exception(f"[SessionRunner] 会话 {self.session_id[:8]} 停止 run 失败")
+            return False
+        return True
+
+    def cleanup(self) -> None:
+        """释放引擎重资源（worker / 回调引用）。"""
+        engine = self._engine
+        try:
+            clear = getattr(engine, "clear_callbacks", None)
+            if callable(clear):
+                clear()
+        except Exception:  # noqa: BLE001 - 清理失败不得打断释放流程
+            logger.debug(f"[SessionRunner] 会话 {self.session_id[:8]} 清回调失败")
+        try:
+            cleanup = getattr(engine, "cleanup", None)
+            if callable(cleanup):
+                cleanup()
+                return
+            cleanup_worker = getattr(engine, "cleanup_worker", None)
+            if callable(cleanup_worker):
+                cleanup_worker()
+        except Exception:  # noqa: BLE001 - 清理失败不得打断释放流程
+            logger.warning(f"[SessionRunner] 会话 {self.session_id[:8]} 清理引擎失败")

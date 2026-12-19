@@ -122,11 +122,12 @@ class ConversationService:
                 rt.run_active = False
                 rt.current_request_id = ""
                 rt.refresh_idle(self._clock())
-            self._release_runtime_locked(session_id)
             dispatches, deliveries = self._pump_locked()
-        self._flush_deferred_hooks()
         if run is not None:
             self._stop_run(session_id, run.request_id, runner)
+        with self._lock:
+            self._release_runtime_locked(session_id)
+        self._flush_deferred_hooks()
         self._deliver_all(deliveries)
         self._dispatch_all(dispatches)
 
