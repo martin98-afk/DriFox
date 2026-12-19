@@ -18,6 +18,12 @@ import time
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer
 
+try:  # 无包上下文（测试按单文件加载本模块）时钩子不可用，退回仅运行态投影
+    from .run_panel import register_panel_created_hook, unregister_panel_created_hook
+except ImportError:  # pragma: no cover - 仅单文件加载路径
+    register_panel_created_hook = None  # type: ignore[assignment]
+    unregister_panel_created_hook = None  # type: ignore[assignment]
+
 PANEL_ID = "subagent_run"
 _SELF_PLUGIN = "system-subagent"
 _HEARTBEAT_MS = 1000
@@ -58,8 +64,8 @@ class SubAgentRunBridge(QObject):
         self._bindings: Dict[str, _Binding] = {}
         # task_id → 运行中任务记录（完成后即出表，行留在面板上）
         self._tasks: Dict[str, Dict[str, Any]] = {}
-        # 已接线动作信号的面板（id 防重复连接；面板销毁后 id 可复用，故同时校验属性）
-        self._wired_panels: set = set()
+        # 面板构造钩子（start 注册 / stop 注销；历史回填的面板也经它接线）
+        self._panel_hook: Optional[Any] = None
 
         self._heartbeat = QTimer(self)
         self._heartbeat.setInterval(_HEARTBEAT_MS)
@@ -69,6 +75,9 @@ class SubAgentRunBridge(QObject):
 
     def start(self) -> None:
         """启动心跳并立刻做一次扫描（插件在窗口已就绪时加载，别等 1s）。"""
+        if register_panel_created_hook is not None:
+            self._panel_hook = self._wire_panel
+            register_panel_created_hook(self._panel_hook)
         self._sync_windows()
         self._heartbeat.start()
 
@@ -79,7 +88,9 @@ class SubAgentRunBridge(QObject):
             self._unbind(binding)
         self._bindings.clear()
         self._tasks.clear()
-        self._wired_panels.clear()
+        hook, self._panel_hook = self._panel_hook, None
+        if hook is not None and unregister_panel_created_hook is not None:
+            unregister_panel_created_hook(hook)
         try:
             self._registry.detach_card_inline_panel(PANEL_ID)
         except Exception:
@@ -283,18 +294,72 @@ class SubAgentRunBridge(QObject):
         self._wire_panel(panel, window_id)
         return panel
 
-    def _wire_panel(self, panel: Any, window_id: str) -> None:
-        """接面板的动作信号（每实例一次）"""
-        if id(panel) in self._wired_panels or getattr(panel, "_drifox_run_bridge_wired", False):
+    def _wire_panel(self, panel: Any, window_id: str = "") -> None:
+        """接面板的动作信号（每实例一次；window_id 由点击时现场解析，历史面板没有该入参）
+
+        判重只认实例属性：按 id 记集合会在面板销毁后 id 复用时漏接新面板。
+        """
+        if getattr(panel, "_drifox_run_bridge_wired", False):
+            if window_id:
+                try:
+                    panel._drifox_bridge_window_id = window_id
+                except (RuntimeError, AttributeError):
+                    pass
             return
         try:
-            panel.enterSessionRequested.connect(lambda tid, name: self._on_enter_session(window_id, tid, name))
-            panel.stopRequested.connect(lambda tid: self._on_stop_requested(window_id, tid))
+            panel.enterSessionRequested.connect(lambda tid, name, _p=panel: self._on_panel_enter_session(_p, tid, name))
+            panel.stopRequested.connect(lambda tid, _p=panel: self._on_panel_stop_requested(_p, tid))
             panel._drifox_run_bridge_wired = True
+            if window_id:
+                panel._drifox_bridge_window_id = window_id
         except (RuntimeError, AttributeError) as e:
             logger.debug(f"[system-subagent] 面板信号接线失败: {e}")
             return
-        self._wired_panels.add(id(panel))
+
+    def _resolve_window_id(self, panel: Any) -> str:
+        """解析面板所属窗口：显式绑定 → 父链宿主窗口 → 桥接窗口表的当前卡 → 活跃窗口。"""
+        wid = str(getattr(panel, "_drifox_bridge_window_id", "") or "")
+        if wid:
+            return wid
+        try:
+            node = panel.parent()
+        except (RuntimeError, AttributeError):
+            node = None
+        for _ in range(64):
+            if node is None:
+                break
+            wid = getattr(node, "_window_id", None)
+            if wid:
+                return str(wid)
+            try:
+                node = node.parent()
+            except (RuntimeError, AttributeError):
+                node = None
+        for wid, binding in list(self._bindings.items()):
+            card = getattr(binding.main_widget, "_current_assistant_card", None)
+            getter = getattr(card, "get_inline_panel", None)
+            if not callable(getter):
+                continue
+            try:
+                if getter(PANEL_ID) is panel:
+                    return wid
+            except (RuntimeError, AttributeError):
+                continue
+        try:
+            from app.plugins.capabilities.resolve import active_main_widget
+
+            mw = active_main_widget()
+            if mw is not None:
+                return str(getattr(mw, "_window_id", "") or "")
+        except Exception:  # noqa: BLE001 - 无窗口解析能力按未知窗口
+            pass
+        return ""
+
+    def _on_panel_enter_session(self, panel: Any, task_id: str, agent_name: str) -> None:
+        self._on_enter_session(self._resolve_window_id(panel), task_id, agent_name)
+
+    def _on_panel_stop_requested(self, panel: Any, task_id: str) -> None:
+        self._on_stop_requested(self._resolve_window_id(panel), task_id)
 
     def _project(self, window_id: str, task_id: str, panel: Any = None) -> Any:
         """把桥里的任务状态全量投影到当前面板（幂等）。

@@ -366,7 +366,7 @@ def bridge_env(fresh_registry, card):
     fresh_registry.register_card_inline_panel("system-subagent", PANEL_ID, SubAgentRunPanel)
 
     bridge = SubAgentRunBridge(fresh_registry, host.subagent)
-    bridge._sync_windows()
+    bridge.start()
     yield bridge, fresh_registry, host, manager, card
     bridge.stop()
     bridge.deleteLater()
@@ -486,6 +486,19 @@ def test_bridge_forwards_row_actions(bridge_env):
     assert host.stopped == ["t1"]
 
 
+def test_history_hydrated_panel_forwards_enter_session(bridge_env):
+    """会话重载回填创建的面板（不经运行态投影）点「进入会话」也要转发到宿主。"""
+    bridge, _reg, host, manager, card = bridge_env
+    # 历史回填路径：ensure_inline_panel 直接建面板 → restore_items 补完成行
+    panel = card.ensure_inline_panel(PANEL_ID, collapsed=True)
+    assert panel is not None
+    panel.restore_items([{"task_id": "t1", "agent_name": "coder", "description": "历史任务"}])
+
+    panel._rows["t1"].enter_session_requested.emit("t1")
+
+    assert host.entered == [("t1", "coder")]
+
+
 def test_bridge_stop_detaches_manager(bridge_env):
     bridge, reg, host, manager, card = bridge_env
     manager._running_tasks["t1"] = _FakeExecutor("coder", "写代码")
@@ -510,7 +523,7 @@ def test_bridge_keeps_windows_isolated(fresh_registry, qapp):
     fresh_registry.register_card_inline_panel("system-subagent", PANEL_ID, SubAgentRunPanel)
 
     bridge = SubAgentRunBridge(fresh_registry, sub)
-    bridge._sync_windows()
+    bridge.start()
     try:
         mgr1._running_tasks["t1"] = _FakeExecutor("coder", "窗口一")
         mgr1.task_started.emit("t1", "coder", "窗口一")
