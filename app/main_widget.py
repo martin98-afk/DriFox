@@ -17194,24 +17194,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # _display_current_session 才取消，旧遮罩会多挂一段且可能揭示错会话。
         self._cancel_history_first_paint()
 
-        if self._is_streaming:
-            self._on_stop_clicked(finalize_in_background=False)
-            # 切会话前同步取出部分回复，随后保存原会话。主线程最多等待 400ms。
+        # [统一会话] 切会话（历史面板 / 团队成员直选）不收流：旧会话转后台继续流，
+        # 与 _switch_to_session_by_id 同语义——只复位窗口级流式展示状态。
+        if self._is_streaming or self._ai_state != "idle":
+            self._set_ai_state("idle")
+            self._is_streaming = False
+            self._toggle_send_stop(False)
             try:
-                from PyQt5.QtCore import QElapsedTimer as _QET
-
-                _t0 = _QET()
-                _t0.start()
-                interrupted = self.backend.finalize_stop(timeout_ms=400) if self.backend.chat_engine else []
-                _ms = _t0.elapsed()
-                if _ms >= 50:
-                    logger.info(f"[Perf][SwitchSession] finalize_stop 同步耗时 {_ms}ms（预算 400ms）")
-                if interrupted:
-                    self._apply_interrupted_messages_to_session(interrupted)
-                    self._session_dirty = True
-                self._persist_stop_elapsed()
-            except Exception as e:
-                logger.warning(f"[MainWidget] 加载历史前同步 finalize 失败: {e}")
+                self._dismiss_pending_overlay_cards()
+            except Exception as exc:  # noqa: BLE001 - 收卡失败不拦切会话
+                logger.debug(f"[UnifiedSession] 切会话收起等待浮层失败: {exc}")
 
         try:
             # [PERF H1] flush_mode="async"：主线程同步 flush 大会话 700ms+，
@@ -17334,6 +17326,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             _wt_svc.on_session_loaded(self, session_record)
 
         self._display_current_session(history_first_paint=True, prepared_history=prepared_history)
+        self._resume_session_stream_ui(session_id)
         self._release_inactive_session_messages()
         from app.plugins.session_events import schedule
 

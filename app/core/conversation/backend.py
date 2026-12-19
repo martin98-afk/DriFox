@@ -2199,6 +2199,15 @@ class ChatBackend(QObject):
             return False
         request_id = uuid.uuid4().hex
         blank = not isinstance(text, str) or not text.strip()
+        session = getattr(runner, "session", None) or self._session_by_id(sid)
+        if session is not None:
+            kwargs.setdefault("title", str(getattr(session, "name", "") or ""))
+            project = str(getattr(session, "originating_project", "") or "")
+        else:
+            project = ""
+        if not project:
+            project = str(getattr(self, "_current_project", "") or "")
+        kwargs.setdefault("project", project)
         try:
             svc.send(sid, text, request_id=request_id, allow_blank=blank, **kwargs)
         except Exception:  # noqa: BLE001 - 异常交由 service 收口为 error/run_finished

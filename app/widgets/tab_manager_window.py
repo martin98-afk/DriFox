@@ -442,8 +442,24 @@ def _update_tab_icon(tab_idx: int, project: str):
     tm = TabManagerWindow.get_instance()
     if tm is None:
         return
-    if getattr(tm, "_activity_strip", None) is not None:
+    strip = getattr(tm, "_activity_strip", None)
+    if strip is not None:
         # 单窗口化：TabPanel 行 = 活动会话条（由会话 id 驱动，不再与窗口索引对齐）
+        # 项目切换时刷新当前视图会话那一行的项目 icon（未在活动条上则无行可刷）。
+        try:
+            sid = tm._current_view_session_id()
+            idx = strip.index_of(sid) if sid else -1
+            if idx >= 0:
+                from app.utils.project_meta import (
+                    extract_project_initials,
+                    get_project_color,
+                )
+
+                tm._tab_panel.update_tab_project(
+                    idx, extract_project_initials(project), get_project_color(project, alpha=255)
+                )
+        except Exception:
+            pass
         return
     try:
         # 团队窗口：刷新团队框 header 的项目 icon（团队级数据）

@@ -509,3 +509,64 @@ def test_new_chat_while_streaming_keeps_stream_uninterrupted(flow):
     qtbot.wait(120)
     assert svc.activity(sid_a) is None
     assert mw._is_streaming is False
+
+
+def test_history_panel_switch_keeps_stream_and_row_has_project_icon(flow):
+    """历史面板点另一个会话（_load_session_from_record）：旧会话不停流；
+    活动行带会话项目 → 条上项目 icon 有值（折叠态窄条不再空白）。"""
+    from app.core.conversation.activity import ActivityState
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.originating_project = "DriFox"
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(
+        messages=sa.messages, title="会话A", session_id=sid_a, project="DriFox"
+    )
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+    row = svc.activity(sid_a)
+    assert row is not None and row.state is ActivityState.RUNNING
+    assert row.project == "DriFox", "活动行 project 应取会话自身项目"
+    assert row.title, "活动行 title 应取会话标题"
+    strip = getattr(tm, "_activity_strip", None)
+    assert strip is not None
+    idx = strip.index_of(sid_a)
+    assert idx >= 0
+    item = tm._tab_panel._items[idx]
+    assert item._project_initials, "活动条行缺项目 icon（折叠态窄条会变空白行）"
+    assert item._project_color
+
+    # 历史面板点开另一个会话
+    _seed_session(
+        mw,
+        "ui-flow-h",
+        "会话H",
+        [{"role": "user", "content": "问题 H"}, {"role": "assistant", "content": "回答 H"}],
+    )
+    flow["seeded"].add("ui-flow-h")
+    record = mw.history_manager.get_session_by_session_id("ui-flow-h", cache_messages=False)
+    assert record
+    mw._load_session_from_record(record)
+    qtbot.wait(80)
+
+    assert not engine_a.stop_calls, "历史面板切会话不得停止并发会话的流"
+    assert engine_a.is_streaming is True
+    row = svc.activity(sid_a)
+    assert row is not None and row.state is ActivityState.RUNNING
+    assert backend._ui_session_id == "ui-flow-h"
+    assert mw._is_streaming is False
+
+    engine_a.emit("stream_finished", "A done")
+    qtbot.wait(120)
+    assert svc.activity(sid_a) is None

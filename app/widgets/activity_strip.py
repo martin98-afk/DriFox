@@ -113,9 +113,27 @@ class ActivityStrip:
         finally:
             self._muted = prev_muted
 
+    def _render_project_icon(self, idx: int, project: str) -> None:
+        """活动行绑定项目 icon：折叠态窄条只显示这个方块，缺了就是空白行。"""
+        if not project:
+            return
+        update = getattr(self._panel, "update_tab_project", None)
+        if not callable(update):
+            return
+        try:
+            from app.utils.project_meta import extract_project_initials, get_project_color
+
+            initials = extract_project_initials(project)
+            color = get_project_color(project, alpha=255)
+        except Exception:  # noqa: BLE001 - 图标计算失败不拦行渲染
+            return
+        if initials:
+            update(idx, initials, color)
+
     def _render(self, idx: int, row: ActivityRow) -> None:
         panel = self._panel
         panel.update_tab_title(idx, row.title or "对话")
+        self._render_project_icon(idx, row.project or "")
         if row.state == ActivityState.RUNNING:
             panel.update_tab_streaming(idx, True)
             panel.update_tab_question(idx, False)

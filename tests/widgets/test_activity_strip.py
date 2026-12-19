@@ -21,8 +21,13 @@ class FakePanel:
         self.active_index = -1
 
     def add_tab(self, title="", **kwargs):
-        self.tabs.append({"title": title, "streaming": False, "error": False, "question": False})
+        self.tabs.append(
+            {"title": title, "streaming": False, "error": False, "question": False, "project_icon": None}
+        )
         return len(self.tabs) - 1
+
+    def update_tab_project(self, index: int, initials: str, color: str, text_color: str = ""):
+        self.tabs[index]["project_icon"] = (initials, color)
 
     def remove_tab(self, index: int):
         self.tabs.pop(index)
@@ -41,8 +46,8 @@ class FakePanel:
         self.active_index = index
 
 
-def _row(sid: str, state: ActivityState, title: str = "会话") -> ActivityRow:
-    return ActivityRow(session_id=sid, state=state, title=title)
+def _row(sid: str, state: ActivityState, title: str = "会话", project: str = "") -> ActivityRow:
+    return ActivityRow(session_id=sid, state=state, title=title, project=project)
 
 
 def _strip():
@@ -50,6 +55,23 @@ def _strip():
     activated: list[str] = []
     strip = ActivityStrip(panel, on_activate=activated.append)
     return strip, panel, activated
+
+
+def test_row_with_project_sets_project_icon():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING, "语音入口", project="DriFox"))
+    from app.utils.project_meta import extract_project_initials
+
+    icon = panel.tabs[0]["project_icon"]
+    assert icon is not None, "活动行必须带项目 icon（折叠窄条只显示这个方块）"
+    assert icon[0] == extract_project_initials("DriFox")
+    assert icon[1], "项目 icon 色不能为空"
+
+
+def test_row_without_project_skips_project_icon():
+    strip, panel, _ = _strip()
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    assert panel.tabs[0]["project_icon"] is None
 
 
 def test_running_row_adds_tab_with_streaming_marker():
