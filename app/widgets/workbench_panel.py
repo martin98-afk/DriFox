@@ -45,6 +45,7 @@ from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QMenu,
     QScrollArea,
     QSizePolicy,
@@ -168,6 +169,12 @@ class _TabScrollArea(QScrollArea):
 class _WorkbenchTabMenu(QMenu):
     """圆角、可滚动的页签菜单，弹出时限制在主窗口客户区内。"""
 
+    _ITEM_HEIGHT = 32
+    _ITEM_PADDING_X = 10
+    _CHECK_SPACING = 6
+    _MIN_WIDTH = 132
+    _MAX_WIDTH = 230
+
     def __init__(self, parent: QWidget, bounds_widget: QWidget):
         super().__init__(parent)
         self._bounds_widget = bounds_widget
@@ -206,25 +213,69 @@ class _WorkbenchTabMenu(QMenu):
                 widget.setParent(None)
                 widget.deleteLater()
 
+        rows = []  # (label, check_label, text_label)
         for index, (tab_id, label) in enumerate(tabs):
+            selected = index == current_index
             button = QToolButton(self._list)
             button.setObjectName("workbenchMoreTabsItem")
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-            button.setText(f"✓   {label}" if index == current_index else f"     {label}")
-            button.setProperty("selected", index == current_index)
-            button.setToolTip(label)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            button.setProperty("selected", selected)
             button.setAccessibleName(label)
             button.setCursor(Qt.PointingHandCursor)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            button.setFixedHeight(32)
+            button.setFixedHeight(self._ITEM_HEIGHT)
+
+            # 自排「勾选列 + 文本列」：QToolButton 文本恒居中且 QSS text-align 不生效，
+            # 原先用空格占位的对齐依赖字体等宽，字号放大/正比字体下会错位
+            row = QHBoxLayout(button)
+            row.setContentsMargins(self._ITEM_PADDING_X, 0, self._ITEM_PADDING_X, 0)
+            row.setSpacing(self._CHECK_SPACING)
+            check = QLabel("✓", button)
+            check.setObjectName("workbenchMoreTabsItemCheck")
+            check.setAlignment(Qt.AlignCenter)
+            check.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            row.addWidget(check)
+            text = QLabel(label, button)
+            text.setObjectName("workbenchMoreTabsItemText")
+            text.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            row.addWidget(text, 1)
+
             button.clicked.connect(lambda _checked=False, idx=index: self._choose(idx, on_selected))
             self._list_layout.addWidget(button)
+            rows.append((label, check, text))
 
         self._list_layout.activate()
+
+        # 按内容量宽并受窗口边界夹取：短标签不再顶满固定 230 留出一片空白
+        check_width = 0
+        text_width = 0
+        for label, check, text in rows:
+            check.ensurePolished()
+            text.ensurePolished()
+            check_width = max(check_width, check.fontMetrics().horizontalAdvance("✓"))
+            text_width = max(text_width, text.fontMetrics().horizontalAdvance(label))
+        for _, check, _ in rows:
+            check.setFixedWidth(check_width)
+
         content_height = self._list_layout.sizeHint().height()
         bounds = self._window_bounds()
-        menu_width = max(1, min(230, bounds.width() - 20))
+        max_width = max(1, min(self._MAX_WIDTH, bounds.width() - 20))
         scroll_height = max(1, min(content_height, bounds.height() - 20))
+        scrollbar_width = 0
+        if content_height > bounds.height() - 20:
+            bar = self._scroll.verticalScrollBar()
+            bar.ensurePolished()
+            scrollbar_width = max(bar.sizeHint().width(), 8)
+        natural_width = (
+            check_width + self._CHECK_SPACING + text_width + 2 * self._ITEM_PADDING_X + scrollbar_width
+        )
+        menu_width = max(min(natural_width, max_width), min(self._MIN_WIDTH, max_width))
+        text_area = menu_width - scrollbar_width - check_width - self._CHECK_SPACING - 2 * self._ITEM_PADDING_X
+        for label, _, text in rows:
+            fm = text.fontMetrics()
+            if fm.horizontalAdvance(label) > text_area:
+                text.setText(fm.elidedText(label, Qt.ElideRight, max(0, text_area)))
         self._scroll.setFixedSize(menu_width, scroll_height)
         self._list.setMinimumWidth(0)
         self.setMaximumSize(bounds.size())
@@ -382,7 +433,6 @@ class WorkbenchPanel(QWidget):
         self._more_tabs_button.setAccessibleName("更多页签")
         self._more_tabs_menu = _WorkbenchTabMenu(self._more_tabs_button, self)
         self._more_tabs_menu.setObjectName("workbenchMoreTabsMenu")
-        self._more_tabs_menu.setToolTipsVisible(True)
         self._more_tabs_menu.aboutToShow.connect(self._populate_more_menu)
         self._more_tabs_button.setMenu(self._more_tabs_menu)
         self._more_tabs_button.hide()
@@ -424,6 +474,7 @@ class WorkbenchPanel(QWidget):
         self._tab_buttons: List[CustomTabButton] = []
         self._tab_ids: List[str] = []
         self._tab_labels: List[str] = []  # 与 _tab_ids 平行，供 _rebuild_tab_bar 标签变更判定
+        self._tab_icons: List[int] = []  # 与 _tab_ids 平行：图标 cacheKey，图标变化也需重建按钮
 
         # 内容栈：索引 = _page_order 顺序（全部由插件注册），卡片 tab 追加在后
         self._stack = QStackedWidget(self._bottom)
@@ -890,7 +941,7 @@ class WorkbenchPanel(QWidget):
     def open_card_tab(
         self, card_id: str, label: str, widget: QWidget, *,
         activate: bool = True, on_close: Optional[Callable[[], object]] = None,
-        plugin_name: str = "",
+        plugin_name: str = "", icon: Optional[QIcon] = None,
     ) -> None:
         """打开/激活一张卡片 tab（已存在则仅激活；同 id 换新实例则替换页内容）
 
@@ -902,6 +953,7 @@ class WorkbenchPanel(QWidget):
         Args:
             on_close: 关闭回调（返回 False 则取消关闭）；插件卡默认通知 registry。
             plugin_name: 页签图标归属的插件名（动态插件页签用；空则按卡片 id 反查）。
+            icon: 可选自定义页签图标（如浏览器网页 favicon）；空/None 时用插件图标。
             activate: True（默认）= 挂载并激活为当前页，且走用户路径写入
                 per-window 页签记忆（用户主动打开卡片 = 切页，切走再切回应
                 停留在此）。False = 仅挂载/重建页签条，不改变当前页签也不
@@ -929,6 +981,7 @@ class WorkbenchPanel(QWidget):
                 "widget": widget,
                 "on_close": on_close,
                 "plugin_name": plugin_name,
+                "icon": icon,
             }
             cur_id = self.current_tab_id()
             if activate and cur_id is not None and cur_id in self._start_tabs:
@@ -950,6 +1003,8 @@ class WorkbenchPanel(QWidget):
         self._card_tabs[card_id]["on_close"] = on_close
         if plugin_name:
             self._card_tabs[card_id]["plugin_name"] = plugin_name
+        if icon is not None:
+            self._card_tabs[card_id]["icon"] = icon
         self._rebuild_tab_bar()
         if not activate:
             return
@@ -1034,7 +1089,11 @@ class WorkbenchPanel(QWidget):
             info = self._plugin_infos.get(tab_id)
             plugin_name = getattr(info, "plugin_name", "") or ""
         elif tab_id in self._card_tabs:
-            plugin_name = self._card_tabs[tab_id].get("plugin_name", "")
+            entry = self._card_tabs[tab_id]
+            custom_icon = entry.get("icon")
+            if isinstance(custom_icon, QIcon) and not custom_icon.isNull():
+                return custom_icon
+            plugin_name = entry.get("plugin_name", "")
             if not plugin_name:
                 try:
                     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -1073,7 +1132,13 @@ class WorkbenchPanel(QWidget):
         specs = self._tab_specs()
         spec_ids = [t for t, _ in specs]
         spec_labels = [label for _, label in specs]
-        if not force and spec_ids == self._tab_ids and spec_labels == self._tab_labels:
+        spec_icons = [self._tab_icon(t).cacheKey() for t, _ in specs]
+        if (
+            not force
+            and spec_ids == self._tab_ids
+            and spec_labels == self._tab_labels
+            and spec_icons == self._tab_icons
+        ):
             # 页签集合与标签都未变：仅重算 hover 仲裁（光标下的高亮跟随真实位置）
             # 徽标与页签集合无关（region 条目可单独变化），早退路径同样要刷
             self._apply_badges()
@@ -1095,6 +1160,7 @@ class WorkbenchPanel(QWidget):
         self._tab_buttons = []
         self._tab_ids = []
         self._tab_labels = []
+        self._tab_icons = list(spec_icons)
         for tab_id, label in specs:
             btn = CustomTabButton(
                 tab_id,
@@ -2107,10 +2173,13 @@ class WorkbenchPanel(QWidget):
             f"QMenu#workbenchMoreTabsMenu {{ background: {Colors.CONTENT_BG}; border: 1px solid {Colors.BORDER};"
             " border-radius: 10px; padding: 6px; }"
             " QScrollArea#workbenchMoreTabsScroll, QWidget#workbenchMoreTabsContent { background: transparent; border: none; }"
-            f" QToolButton#workbenchMoreTabsItem {{ color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
-            f" border-radius: 5px; text-align: left; padding: 5px 10px; {get_font_family_css()} {font_size_css(12)} }}"
+            " QToolButton#workbenchMoreTabsItem { background: transparent; border: none; border-radius: 5px; padding: 0; }"
             f" QToolButton#workbenchMoreTabsItem:hover {{ background: {Colors.HOVER_BG}; }}"
-            f" QToolButton#workbenchMoreTabsItem[selected=\"true\"] {{ font-weight: 600; }}"
+            f" QToolButton#workbenchMoreTabsItem QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
+            f" {get_font_family_css()} {font_size_css(12)} }}"
+            " QToolButton#workbenchMoreTabsItem QLabel#workbenchMoreTabsItemCheck { color: rgba(0, 0, 0, 0); }"
+            f" QToolButton#workbenchMoreTabsItem[selected=\"true\"] QLabel {{ font-weight: 600; }}"
+            f" QToolButton#workbenchMoreTabsItem[selected=\"true\"] QLabel#workbenchMoreTabsItemCheck {{ color: {Colors.TEXT_PRIMARY}; }}"
             f" QScrollBar:vertical {{ width: 6px; background: transparent; margin: 3px 1px; }}"
             f" QScrollBar::handle:vertical {{ background: {Colors.BORDER}; border-radius: 3px; min-height: 22px; }}"
             " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"

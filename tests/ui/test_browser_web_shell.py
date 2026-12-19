@@ -72,8 +72,10 @@ def test_web_tabs_and_private_window(browser, qtbot):
     # 浏览器不再自带内部标签条：DOM 里没有 #tabs / .tab
     assert shell("document.querySelectorAll('#tabs, .tab').length") == 0
     assert shell("document.getElementById('address').value") == card.current_url()
-    shell("document.getElementById('star').click()")
-    qtbot.waitUntil(lambda: bool(card._records.get("bookmarks")))
+    # 收藏夹已移除：没有星标/收藏条；地址栏内改为外部浏览器打开按钮
+    assert shell("document.getElementById('star') === null")
+    assert shell("document.getElementById('favorites') === null")
+    assert shell("document.querySelector('#omnibox #external') !== null")
     # 外框不再保留自己的新建标签页按钮；新标签 = 新工作台页签
     assert shell("document.querySelector('[data-act=new]') === null")
     card._new_tab("")
@@ -128,10 +130,10 @@ def test_ai_actions_and_takeover(browser, qtbot):
             assert "接管" in _call(name)["text"]
     assert _call("resume")["isError"]
     assert card.manual
-    shell("document.getElementById('control').click()")
-    qtbot.waitUntil(lambda: card._panel == "agent")
-    qtbot.waitUntil(lambda: bool(shell("document.querySelector('#panel .primary') !== null")))
-    shell("document.querySelector('#panel .primary').click()")
+    shell("document.getElementById('menu').click()")
+    qtbot.waitUntil(lambda: card._panel == "menu")
+    shell("""(() => { const rows=[...document.querySelectorAll('#panel button')];
+        const b=rows.find(x=>x.textContent.includes('恢复 AI 访问')); if(b)b.click(); return !!b; })()""")
     qtbot.waitUntil(lambda: not card.manual)
     assert "done" in _call("read")["text"]
     assert "请求" in _call("takeover", reason="请完成登录")["text"]
@@ -161,17 +163,21 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     assert str(tmp_path / "screenshots") in expanded
     shell("document.getElementById('pick').click()")
     qtbot.waitUntil(card._design_mode.is_active)
+    qtbot.waitUntil(lambda: _run_js_sync(view, "!!window.__drifoxAnnot && !!document.getElementById('drifox-annot-host')"))
     qtbot.mouseClick(view.focusProxy(), Qt.LeftButton, pos=QPoint(20, 20))
+    qtbot.waitUntil(lambda: _run_js_sync(view, "document.querySelectorAll('.drifox-annot-badge').length") == 1)
+    toolbar_text = _run_js_sync(view, "document.querySelector('.drifox-annot-toolbar').innerText") or ""
+    assert "正在批注 · 1" in toolbar_text
+    _run_js_sync(view, "document.querySelector('.drifox-annot-send').click()")
     qtbot.waitUntil(lambda: len(chat._attachments) == 2)
     assert chat.input_area.toPlainText() == draft
     first, second = (chat._attach_layout.itemAt(i).widget() for i in range(2))
     assert first._label.text().startswith("选文")
-    assert second._label.text().startswith("元素 1")
-    assert "测试按钮" in second.toolTip()
+    assert second._label.text().startswith("页面批注")
     expanded = chat._build_user_text_with_attachments(draft)
     assert "button#run" in expanded
     assert "测试按钮" in expanded
-    assert str(tmp_path / "picks") in expanded
+    assert "正在批注" not in expanded
     assert "done" not in _call("read")["text"]
     card.escape()
     assert not card._design_mode.is_active()

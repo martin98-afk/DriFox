@@ -61,7 +61,7 @@ function host(url) {
 }
 const address=$("address"), panel=$("panel"), shade=$("shade");
 let bridge, state={}, current={}, active="", noticeTimer, geometry="";
-let records={bookmarks:[],history:[],downloads:[]}, errors={}, tools="source";
+let records={history:[],downloads:[]}, errors={}, tools="source";
 const send=(action,value=null)=>bridge.dispatch(action, JSON.stringify(value));
 const open=name=>send("panel",name);
 const navigate=value=>{ if(value.trim()) { address.blur(); send("navigate",value); } };
@@ -73,17 +73,6 @@ function layout() {
     geometry=top+":"+dock;
     send("layout",[top,dock]);
   }
-}
-function updateControl() {
-  const b=$("control");
-  b.classList.toggle("manual",state.manual);
-  b.classList.toggle("on",!state.manual && state.busy);
-  const text=state.private?"隐身":state.manual?"手动接管中":state.busy?"接管 AI 操作":"AI 控制";
-  b.replaceChildren(icon(state.private?"private":state.manual?"hand":"spark"),text);
-  b.disabled=state.private;
-  b.title=state.busy?"点击暂停浏览器工具并接管":"自动化与手动接管";
-  b.onclick=()=>state.busy && !state.manual?send("takeover"):open(active==="agent"?"":"agent");
-  if(active==="agent")renderPanel("agent");
 }
 function render(next) {
   const changed=state.url!==next.url;
@@ -99,42 +88,22 @@ function render(next) {
   $("reload").title=current.loading?"停止":"刷新";
   $("reload").replaceChildren(icon(current.loading?"x":"reload"));
   $("protocol").replaceChildren(icon(state.home?"search":current.url.startsWith("https:")?"lock":"globe"));
-  for(const id of ["pick","share","star"]){
+  for(const id of ["pick","share"]){
     $(id).hidden=state.private;
     $(id).disabled=state.home;
   }
   $("external").disabled=state.home;
   $("pick").classList.toggle("on",state.picking);
-  $("pick").title=state.picking?"退出选择 · Esc":"选择页面元素";
+  $("pick").title=state.picking?"退出标注 · Esc":"选择元素或位置进行标注";
   $("pick").setAttribute("aria-pressed",String(state.picking));
   if(changed || document.activeElement!==address)address.value=state.home?"":current.url;
   if(changed)$("search").value="";
-  updateControl();
-  renderStar();
+  if(active==="agent")renderPanel("agent");
+  if(active==="menu")renderPanel("menu");
   layout();
 }
-function renderStar(){
-  const saved=records.bookmarks.some(row=>row.url===current.url);
-  const star=$("star");
-  star.classList.toggle("saved",saved);
-  star.title=saved?"取消收藏":"收藏当前页";
-  // Servo 缓存 SVG 首次着色，改 class 不会重绘；重建根节点让实心/空心真正生效。
-  const glyph=star.querySelector("svg");
-  if(glyph && glyph.dataset.solid!==String(saved)){
-    const next=icon("star");
-    next.dataset.solid=String(saved);
-    if(saved)next.querySelector("path").setAttribute("fill","currentColor");
-    glyph.replaceWith(next);
-  }
-}
 function renderHome(){
-  const bar=$("favorites"), recent=$("recent");
-  bar.replaceChildren();
-  bar.hidden=!records.bookmarks.length;
-  for(const item of records.bookmarks.slice(0,30)){
-    bar.append(button(item.title||host(item.url),"globe",()=>navigate(item.url)));
-  }
-  renderStar();
+  const recent=$("recent");
   recent.replaceChildren();
   if(records.history.length)recent.append(el("h3","","最近访问"));
   const seen=new Set();
@@ -184,13 +153,19 @@ function renderMenu(){
     item("保存视口截图","camera","screenshot",state.home);
     item("链接另存为","download","save",state.home);
     panel.append(el("hr"));
-    group("收藏夹","star","bookmarks");
     group("历史记录","history","history");
     group("下载管理","folder","downloads");
     group("拦截设置","settings","settings");
     group("已保存的密码","lock","passwords");
   }
   panel.append(el("hr"));
+  const aiLabel=state.private?"隐身浏览":state.manual?"恢复 AI 访问":state.busy?"停止 AI 操作并接管":"浏览器自动化…";
+  action(aiLabel,state.manual?"hand":"spark",()=>{
+    if(state.private)return open("");
+    if(state.manual)return send("resume");
+    if(state.busy)return send("takeover");
+    open("agent");
+  },state.private);
   item("新建隐身窗口","private","private");
   item("网页开发者工具","code","inspect");
   item("关闭当前标签页","x","quit");
@@ -208,7 +183,7 @@ function recordButton(row,kind) {
   return b;
 }
 function renderRecords(kind){
-  const names={history:"历史记录",bookmarks:"收藏夹",downloads:"下载管理"};
+  const names={history:"历史记录",downloads:"下载管理"};
   const prev=$("filter") && $("filter").value || "";
   panel.replaceChildren();
   heading(names[kind]);
@@ -221,7 +196,6 @@ function renderRecords(kind){
     for(const row of records[kind]){
       if(![row.title,row.url,row.path].join(" ").toLowerCase().includes(filter.value.toLowerCase()))continue;
       const entry=line(recordButton(row,kind));
-      if(kind==="bookmarks")entry.append(tiny("取消收藏","x",()=>send("remove",row.url)));
       if(kind!=="downloads")entry.append(tiny("在新标签页中打开","plus",()=>send("new",row.url)));
       list.append(entry);
     }
@@ -230,7 +204,7 @@ function renderRecords(kind){
   filter.oninput=draw;
   const controls=line(filter,tiny("刷新","reload",()=>open(kind)));
   if(kind==="downloads")controls.append(tiny("打开下载目录","folder",()=>send("folder")));
-  if(kind!=="bookmarks")controls.append(confirmButton("清空记录",()=>send("clear",kind)));
+  controls.append(confirmButton("清空记录",()=>send("clear",kind)));
   panel.append(controls,list);
   draw();
 }
@@ -331,7 +305,7 @@ function renderShare(){
   panel.append(note);
   const shot=check("附上当前视口截图的本地路径");
   panel.append(el("p","","网页内容会显示为一条引用。发送前可在输入框上方点 × 单独移除。"));
-  actions(button("选择元素","pick",()=>send("pick",note.value.trim())),button("添加到对话","spark",
+  actions(button("在页面标注","pick",()=>send("pick",note.value.trim())),button("添加到对话","spark",
     ()=>send("share",{note:note.value,shot:shot.checked}),"primary"));
   note.focus();
 }
@@ -348,7 +322,7 @@ function suggestions(){
   panel.replaceChildren();
   const q=address.value.trim().toLowerCase();
   const seen=new Set();
-  for(const row of [...records.bookmarks,...records.history]){
+  for(const row of records.history){
     if(!q || !(row.title+" "+row.url).toLowerCase().includes(q) || seen.has(row.url)) continue;
     seen.add(row.url);
     panel.append(line(recordButton(row,"suggest")));
@@ -368,7 +342,7 @@ function renderPanel(name){
   if(name==="find")renderFind();
   if(name==="agent")renderAgent();
   if(name==="share")renderShare();
-  if(["history","bookmarks","downloads"].includes(name))renderRecords(name);
+  if(["history","downloads"].includes(name))renderRecords(name);
 }
 function renderLink([url,x,y]){
   action("在新标签页打开","plus",()=>send("new",url));

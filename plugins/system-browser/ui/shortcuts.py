@@ -19,7 +19,6 @@ def install_shortcuts(card):
     bind("F12 Ctrl+Shift+I", card.open_devtools)
     bind("Ctrl+Shift+N", card.open_incognito)
     bind("Ctrl+H", lambda: card.open_panel("history"))
-    bind("Ctrl+D", card._toggle_current_bookmark)
     bind("Ctrl+F", lambda: card.open_panel("find"))
     bind("Ctrl+Shift+C", card._toggle_design_mode)
     bind("Alt+Left", lambda: card._current_view().back())

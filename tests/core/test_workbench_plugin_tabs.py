@@ -153,3 +153,34 @@ def test_on_close_can_veto_and_plugin_close(qapp):
         host.deleteLater()
         panel.deleteLater()
         reg.reset()
+
+
+def test_update_tab_icon_shows_in_panel(qapp):
+    """update_tab(icon=QIcon) 替换页签图标并触发页签条刷新。"""
+    from PyQt5.QtGui import QColor, QIcon, QPixmap
+
+    reg = UIPluginRegistry.get_instance()
+    reg.reset()
+    reg = UIPluginRegistry.get_instance()
+    host = _Host()
+    panel = WorkbenchPanel(host)
+    host.workbench_panel = panel
+    try:
+        _setup(reg, panel)
+        w = QWidget()
+        assert reg.open_workbench_plugin_tab("demo", "t9", "图标页", w) is True
+        key = "plugin-tab:demo:t9"
+        pix = QPixmap(8, 8)
+        pix.fill(QColor("#ff0000"))
+        icon = QIcon(pix)
+        assert reg.update_workbench_plugin_tab("demo", "t9", icon=icon) is True
+        assert panel._card_tabs[key]["icon"] is icon
+        assert panel._tab_icon(key).cacheKey() == icon.cacheKey()
+        # 清空为 null QIcon：回退插件图标（不再是自定义图标）
+        if "demo" not in reg._floating_cards:
+            assert reg.update_workbench_plugin_tab("demo", "t9", icon=QIcon()) is True
+            assert panel._tab_icon(key).cacheKey() != icon.cacheKey()
+    finally:
+        host.deleteLater()
+        panel.deleteLater()
+        reg.reset()

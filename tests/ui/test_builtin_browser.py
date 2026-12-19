@@ -32,14 +32,21 @@ def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
     example = tmp_path / "example.html"
     example.write_bytes(b"<title>Browser integration</title><p>local page</p>")
     card.handle_browser_command(example.as_uri())
-    qtbot.waitUntil(lambda: first.title() == "Browser integration", timeout=30000)
-    # 新建标签页 = 新的工作台页签（独立 BrowserWindowCard），不再在卡片内部叠标签
-    card.handle_browser_new("")
+    # browser 命令/开始页搜索每次都新开独立工作台页签
     qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 2)
     second = _get_current_card()
     assert second is not card
-    assert second._current_view() is not first
-    assert second._wb_tab_id
+    target_view = second._current_view()
+    qtbot.waitUntil(lambda: target_view.title() == "Browser integration", timeout=30000)
+    # 新建标签页 = 又一个新的工作台页签（独立 BrowserWindowCard）
+    second.handle_browser_new("")
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 3)
+    third = _get_current_card()
+    assert third not in (card, second)
+    assert third._current_view() is not first
+    assert third._wb_tab_id
+    third._close_card()
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 2 and _get_current_card() is second)
     second._close_card()
     qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 1)
     qtbot.waitUntil(lambda: _get_current_card() is card)

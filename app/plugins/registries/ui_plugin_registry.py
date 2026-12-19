@@ -4256,6 +4256,7 @@ class UIPluginRegistry:
                     activate=True,
                     on_close=entry["close_cb"],
                     plugin_name=plugin_name,
+                    icon=entry.get("icon"),
                 )
                 self._plugin_tabs_mounted.add(key)
             return True
@@ -4339,40 +4340,58 @@ class UIPluginRegistry:
         return True
 
     def update_workbench_plugin_tab(
-        self, plugin_name: str, tab_id: str, *, title: Optional[str] = None
+        self,
+        plugin_name: str,
+        tab_id: str,
+        *,
+        title: Optional[str] = None,
+        icon: Any = None,
     ) -> bool:
-        """更新动态页签标题；也接受本插件名下已挂到工作台的浮动卡片页签"""
-        if title is None:
+        """更新动态页签标题/图标；也接受本插件名下已挂到工作台的浮动卡片页签"""
+        if title is None and icon is None:
             return False
         tab_id = str(tab_id or "")
         key = self._plugin_tab_key(plugin_name, tab_id)
         entry = self._plugin_tabs.get(key)
         if entry is not None:
-            new_title = str(title)
-            if new_title == entry["title"]:
-                return True
-            entry["title"] = new_title
-            if key in self._plugin_tabs_mounted:
+            changed = False
+            if title is not None:
+                new_title = str(title)
+                if new_title != entry["title"]:
+                    entry["title"] = new_title
+                    changed = True
+            if icon is not None:
+                entry["icon"] = icon
+                changed = True
+            if changed and key in self._plugin_tabs_mounted:
                 panel = self._workbench_panel()
                 if panel is not None:
                     panel.open_card_tab(
                         key,
-                        new_title,
+                        entry["title"],
                         entry["widget"],
                         activate=False,
                         on_close=entry["close_cb"],
                         plugin_name=entry["plugin"],
+                        icon=entry.get("icon"),
                     )
             return True
         info = self._floating_cards.get(tab_id)
         if info is not None and info.plugin_name == plugin_name and tab_id in self._workbench_card_tabs:
-            new_title = str(title)
-            self._card_tab_titles[tab_id] = new_title
             panel = self._workbench_panel()
             window_id = self._workbench_card_tabs.get(tab_id)
             widget = self._card_widget_instances.get(window_id, {}).get(tab_id)
+            if title is not None:
+                self._card_tab_titles[tab_id] = str(title)
+            shown_title = self._card_tab_titles.get(tab_id) or info.title or tab_id
             if panel is not None and self._widget_alive(widget):
-                panel.open_card_tab(tab_id, new_title, widget, activate=False)
+                panel.open_card_tab(
+                    tab_id,
+                    shown_title,
+                    widget,
+                    activate=False,
+                    icon=icon if icon is not None else None,
+                )
             return True
         return False
 
@@ -4471,6 +4490,7 @@ class UIPluginRegistry:
                 activate=False,
                 on_close=entry["close_cb"],
                 plugin_name=entry["plugin"],
+                icon=entry.get("icon"),
             )
             self._plugin_tabs_mounted.add(key)
 

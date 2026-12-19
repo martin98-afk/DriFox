@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from PyQt5 import sip
 from PyQt5.QtCore import QBuffer, QIODevice, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal
-from PyQt5.QtGui import QImage
+from PyQt5.QtGui import QIcon, QImage, QPixmap
 from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
 
 from app.plugins.sdk import caps_for, theme_manager
@@ -149,6 +149,7 @@ class BrowserWindowCard(QWidget):
         self.private = private
         self._wb_tab_id = str(tab_id or "")
         self._last_tab_title = None
+        self._last_tab_favicon = None
         self.manual = False
         self.reason = ""
         self.activity = []
@@ -272,19 +273,43 @@ class BrowserWindowCard(QWidget):
             return "新标签页"
         return url
 
+    def _tab_icon_from_favicon(self):
+        """当前网页 favicon data URI → QIcon；无图标时返回空 QIcon（回退插件图标）"""
+        uri = self._entry.get("favicon") or ""
+        prefix = "data:image/png;base64,"
+        if not uri.startswith(prefix):
+            return QIcon()
+        try:
+            raw = base64.b64decode(uri[len(prefix):])
+            pixmap = QPixmap()
+            if not pixmap.loadFromData(raw, "PNG") or pixmap.isNull():
+                return QIcon()
+            return QIcon(pixmap)
+        except Exception:
+            return QIcon()
+
     def _sync_workbench_title(self):
-        """页面标题 → 工作台页签标题（主卡片页签 / 动态页签各自路径）"""
+        """页面标题/favicon → 工作台页签标题与图标"""
         if self.private or sip.isdeleted(self):
             return
         title = self.tab_title()
-        if title == self._last_tab_title:
+        favicon = self._entry.get("favicon") or ""
+        title_changed = title != self._last_tab_title
+        favicon_changed = favicon != self._last_tab_favicon
+        if not title_changed and not favicon_changed:
             return
         self._last_tab_title = title
+        self._last_tab_favicon = favicon
         wb = _workbench_api()
         if wb is None:
             return
+        kwargs = {}
+        if title_changed:
+            kwargs["title"] = title
+        if favicon_changed:
+            kwargs["icon"] = self._tab_icon_from_favicon()
         try:
-            wb["update_tab"](self._wb_tab_id or "browser", title=title)
+            wb["update_tab"](self._wb_tab_id or "browser", **kwargs)
         except Exception:
             pass
 
@@ -665,7 +690,6 @@ class BrowserWindowCard(QWidget):
         if self.private and name in {
             "history",
             "downloads",
-            "bookmarks",
             "settings",
             "agent",
             "passwords",
@@ -676,7 +700,7 @@ class BrowserWindowCard(QWidget):
         self._layout_views()
         self._shell.setFocus()
         self._shell.send("panel", name)
-        if name in {"history", "downloads", "bookmarks"}:
+        if name in {"history", "downloads"}:
             self._query(name)
         elif name == "settings":
             self._shell.send("settings", get_config().get_all())
@@ -704,7 +728,6 @@ class BrowserWindowCard(QWidget):
 
     def refresh_records(self):
         if not self.private:
-            self._query("bookmarks")
             self._query("history")
 
     def _query(self, kind):
@@ -724,18 +747,6 @@ class BrowserWindowCard(QWidget):
     def _refresh_download_panel(self):
         if self._panel == "downloads":
             self._query("downloads")
-
-    def _toggle_current_bookmark(self):
-        if self.home or self.private:
-            return
-        url = self.current_url()
-        if any(row["url"] == url for row in self._records.get("bookmarks", [])):
-            ok = data.remove_bookmark(url)
-        else:
-            ok = data.add_bookmark(url, self._current_view().title())
-        if not ok:
-            self._set_status("无法更新收藏")
-        self._query("bookmarks")
 
     def _toggle_design_mode(self, note=""):
         if not self.home and not self.private:
@@ -866,7 +877,7 @@ class BrowserWindowCard(QWidget):
             self.zoom(value)
         elif action == "clearSite":
             self._inspector.clear(value)
-        elif action in {"settings", "remove", "clear", "folder"}:
+        elif action in {"settings", "clear", "folder"}:
             if not self.private:
                 self._manage_data(action, value)
         else:
@@ -886,9 +897,6 @@ class BrowserWindowCard(QWidget):
             self.dismiss()
             get_config().update({key: bool(value[key]) for key in DEFAULT_CONFIG})
             self._set_status("拦截设置已保存")
-        elif action == "remove":
-            data.remove_bookmark(value)
-            self._query("bookmarks")
         elif action == "clear" and value in {"history", "downloads"}:
             (data.clear_history if value == "history" else data.clear_downloads)()
             self._query(value)
@@ -926,7 +934,6 @@ class BrowserWindowCard(QWidget):
                 "forward": view.forward,
                 "reload": self._reload,
                 "stop": self.stop,
-                "star": self._toggle_current_bookmark,
                 "pick": lambda: self._toggle_design_mode(value or ""),
                 "inspect": self.open_devtools,
                 "refreshTools": self._inspector.refresh,
@@ -963,6 +970,10 @@ class BrowserWindowCard(QWidget):
                 from .incognito import close_all_incognito_windows
 
                 close_all_incognito_windows()
+        try:
+            self._design_mode.stop()
+        except Exception:
+            pass
         self._loader.cleanup()
         self._timer.stop()
         self._password_poll_timer.stop()

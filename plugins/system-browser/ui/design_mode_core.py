@@ -5,6 +5,7 @@
 """
 
 import json
+from pathlib import Path
 
 STYLE_KEYS = (
     "display", "position", "top", "right", "bottom", "left", "z-index",
@@ -264,3 +265,82 @@ def js_pick(x, y):
 def js_hit(x, y):
     """返回只取矩形的 JS，用于悬停高亮（同样跳过不可见命中层）。"""
     return _fill(_JS_HIT_TMPL, x, y, HELPERS=_JS_HELPERS)
+
+
+# ── 页面批注（Codex 风格：页面内 DOM 浮层 + 底部工具条 + 备注编辑） ──
+
+_ANNOT_JS_PATH = Path(__file__).with_name("annot.js")
+_ANNOT_JS_CACHE = None
+
+
+def annotation_js():
+    """页面批注脚本全文（读一次缓存）。"""
+    global _ANNOT_JS_CACHE
+    if _ANNOT_JS_CACHE is None:
+        _ANNOT_JS_CACHE = _ANNOT_JS_PATH.read_text(encoding="utf-8")
+    return _ANNOT_JS_CACHE
+
+
+def js_annotation_install():
+    return annotation_js()
+
+
+def js_annotation_stop():
+    return (
+        "(function(){var a=window.__drifoxAnnot;if(a&&a.stop){try{a.stop();}catch(e){}}return true;})()"
+    )
+
+
+def js_annotation_poll():
+    return (
+        "(function(){var a=window.__drifoxAnnot;if(!a||!a.poll)return null;"
+        "try{return a.poll();}catch(e){return null;}})()"
+    )
+
+
+def build_annotations_prompt(*, url="", title="", items=None):
+    """把页面批注列表组装成对话引用文本（每条含备注/元素信息/位置）。"""
+    items = [it for it in (items or []) if isinstance(it, dict)]
+    parts = [f"页面批注（{len(items)} 处）", f"页面：{url or ''}"]
+    if title:
+        parts.append(f"标题：{title}")
+    for i, item in enumerate(items, 1):
+        index = item.get("index") or i
+        kind = "位置" if item.get("kind") == "point" else "元素"
+        parts.append("")
+        parts.append(f"## 批注 {index}（{kind}）")
+        comment = str(item.get("comment") or "").strip()
+        if comment:
+            parts.append(f"备注：{comment}")
+        if kind == "元素":
+            selector = str(item.get("selector") or "").strip()
+            if selector:
+                parts.append(f"元素：{selector}")
+            text = str(item.get("text") or "").strip()
+            if text:
+                parts.append(f"文本：{text[:2000]}")
+            rect = item.get("rect") or {}
+            if isinstance(rect, dict) and rect:
+                parts.append(
+                    "区域：x={} y={} w={} h={}".format(
+                        int(round(float(rect.get("x") or 0))),
+                        int(round(float(rect.get("y") or 0))),
+                        int(round(float(rect.get("w") or 0))),
+                        int(round(float(rect.get("h") or 0))),
+                    )
+                )
+            html = str(item.get("html") or "")
+            if html:
+                parts.extend(["```html", html[:4000], "```"])
+            styles = item.get("styles")
+            if isinstance(styles, dict) and styles:
+                pairs = [f"{k}: {v}" for k, v in list(styles.items())[:24]]
+                parts.extend(["```css", "; ".join(pairs), "```"])
+        else:
+            parts.append(
+                "位置：x={} y={}".format(
+                    int(round(float(item.get("clientX") or 0))),
+                    int(round(float(item.get("clientY") or 0))),
+                )
+            )
+    return "\n".join(parts)

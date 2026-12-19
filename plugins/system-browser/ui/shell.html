@@ -12,19 +12,16 @@
     <button id="back" data-act="back" data-icon="back" title="后退"></button>
     <button id="forward" data-act="forward" data-icon="forward" title="前进"></button>
     <button id="reload" data-act="reload" data-icon="reload" title="刷新"></button>
+    <button id="pick" data-act="pick" data-icon="pick" title="选择元素或位置进行标注"></button>
     <div id="omnibox" class="line">
       <span id="protocol"></span>
       <input id="address" aria-label="地址栏" placeholder="搜索或输入网址" autocomplete="off" spellcheck="false">
-      <button id="star" data-act="star" data-icon="star" title="收藏当前页"></button>
+      <button id="external" data-act="external" data-icon="external" title="在系统浏览器打开"></button>
     </div>
-    <button id="external" data-act="external" data-icon="external" title="在系统浏览器打开"></button>
-    <button id="pick" data-act="pick" data-icon="pick" title="选择页面元素"></button>
-    <button id="share" data-panel="share" data-icon="spark" title="交给 AI"><span>交给 AI</span></button>
-    <button id="control" title="自动化与手动接管"></button>
-    <span id="notice" role="status"></span>
+    <button id="share" data-panel="share" data-icon="spark" title="交给 AI"></button>
     <button id="menu" data-panel="menu" data-icon="menu" title="更多操作"></button>
+    <span id="notice" role="status"></span>
   </div>
-  <div class="line" id="favorites" hidden></div>
 </header>
 <main id="home">
   <div class="start">
@@ -46,7 +43,6 @@
       <button id="go" data-icon="forward" title="前往"></button>
     </div>
     <div id="quick" class="line">
-      <button data-panel="bookmarks" data-icon="star">收藏夹</button>
       <button data-panel="history" data-icon="history">历史记录</button>
       <button data-panel="downloads" data-icon="download">下载</button>
     </div>

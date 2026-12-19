@@ -367,11 +367,11 @@ def _window_workbench(host: Any, ctx: Any):
 
         return UIPluginRegistry.get_instance().close_workbench_plugin_tab(ctx.plugin, tab_id)
 
-    def update_tab(tab_id: str, *, title: str = None) -> bool:
+    def update_tab(tab_id: str, *, title: str = None, icon: Any = None) -> bool:
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
         return UIPluginRegistry.get_instance().update_workbench_plugin_tab(
-            ctx.plugin, tab_id, title=title
+            ctx.plugin, tab_id, title=title, icon=icon
         )
 
     return {
