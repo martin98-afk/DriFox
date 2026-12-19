@@ -5402,8 +5402,10 @@ class UIPluginRegistry:
         except Exception:
             pass
 
-    def set_context_provider(self, provider: Callable[[], Dict[str, Any]], window_id: str = None) -> None:
-        """设置上下文提供者（多窗口隔离：按 window_id 存储）
+    def set_context_provider(
+        self, provider: Callable[[], Dict[str, Any]], window_id: str = None, *, scope: str = None
+    ) -> None:
+        """设置上下文提供者（按作用域存储：scope=session_id 权威，window_id 兼容别名）
 
         UI 浮动卡片首次显示时，会调用此 provider 获取上下文 dict，
         然后通过 ``widget.set_context(context)`` 传递给卡片。
@@ -5411,30 +5413,39 @@ class UIPluginRegistry:
         Args:
             provider: 无参可调用对象，返回包含上下文键值对的 dict。
                       建议至少提供：project_root, project_name, session_id, window_id。
-            window_id: 窗口唯一标识。传入时注册为窗口专属 provider；
-                      不传则仅设置向后兼容的全局 provider。
+            window_id: 兼容别名（旧窗口唯一标识）。
+            scope: 统一会话作用域键（session_id）或 GLOBAL_SCOPE。
+                   window_id 与 scope 都传且不同时双写（先双写后切读）；都不传则设全局兼容 provider。
         """
-        if window_id:
-            self._context_providers[window_id] = provider
-        else:
+        scope_key = str(scope or "")
+        wid_key = str(window_id or "")
+        if scope_key:
+            self._context_providers[scope_key] = provider
+        if wid_key and wid_key != scope_key:
+            self._context_providers[wid_key] = provider
+        if not scope_key and not wid_key:
             self._context_provider = provider
 
-    def _build_card_context(self, card_info: FloatingCardInfo, window_id: str = None) -> Dict[str, Any]:
+    def _build_card_context(
+        self, card_info: FloatingCardInfo, window_id: str = None, *, scope: str = None
+    ) -> Dict[str, Any]:
         """构建卡片上下文 dict
 
-        优先级：卡片专属 context_provider > 窗口级 provider > 全局兼容 provider。
+        优先级：卡片专属 context_provider > 作用域级 provider > 全局兼容 provider。
         最后叠加卡片元信息（plugin_name, card_id），不会被覆盖。
+        ``scope`` 为权威作用域键（session_id），``window_id`` 兼容别名。
 
         Returns:
             上下文 dict（可能为空）
         """
         ctx: Dict[str, Any] = {}
         global_scope = False
+        scope_key = str(scope or window_id or "")
         try:
             if card_info.context_provider is not None:
                 ctx.update(card_info.context_provider())
-            elif window_id and window_id in self._context_providers:
-                ctx.update(self._context_providers[window_id]())
+            elif scope_key and scope_key in self._context_providers:
+                ctx.update(self._context_providers[scope_key]())
             else:
                 # 全局作用域（Tab 级卡片）：动态解析当前活跃对话窗口的 provider，
                 # 切 Tab 后卡片拉到的是新活跃窗口的 project_root/session_id
@@ -5449,6 +5460,16 @@ class UIPluginRegistry:
         # 卡片元信息始终注入
         ctx.setdefault("plugin_name", card_info.plugin_name)
         ctx.setdefault("card_id", card_info.card_id)
+        # 统一会话架构：session_id 是插件作用域的权威键（window_id 过渡期保留）。
+        # provider 未提供时从宿主当前会话补，保证 ctx 必有 session_id 键。
+        if not ctx.get("session_id"):
+            try:
+                _sess_host = ctx.get("main_widget")
+                _sm = getattr(_sess_host, "session_manager", None) if _sess_host is not None else None
+                _sess = _sm.get_current_session() if _sm is not None else None
+                ctx["session_id"] = str(getattr(_sess, "session_id", "") or "") if _sess is not None else ""
+            except Exception:
+                ctx["session_id"] = ""
 
         # 能力池按插件名重建：窗口级 ctx 是共享的，声明裁剪必须在知道插件身份后做。
         # 这里是所有浮动卡/工作台页/设置卡 ctx 的唯一出口，一处覆盖全部路径。
@@ -5513,21 +5534,22 @@ class UIPluginRegistry:
         return None
 
     def _make_context_provider(
-        self, card_info: FloatingCardInfo, window_id: str = None
+        self, card_info: FloatingCardInfo, window_id: str = None, *, scope: str = None
     ) -> Callable[[], Dict[str, Any]]:
         """创建一个上下文提供函数（闭包），供卡片按需拉取最新上下文
 
         返回的无参函数每次调用都会通过 _build_card_context 重新构建上下文，
         反映当前最新的 project_root / session_id / theme 等状态。
 
-        多窗口隔离：window_id 用于查找对应窗口的专属 context_provider。
+        作用域隔离：``scope``（session_id）/ ``window_id`` 用于查找对应作用域的
+        专属 context_provider。
 
         新卡片应实现 ``set_context_provider(provider)`` 接口，
         在 showEvent / show_card 等时机自行调用 provider 获取最新上下文。
         """
 
         def _provider() -> Dict[str, Any]:
-            return self._build_card_context(card_info, window_id)
+            return self._build_card_context(card_info, window_id, scope=scope)
 
         return _provider
 
@@ -5549,8 +5571,8 @@ class UIPluginRegistry:
             )
 
 
-    def unregister_window(self, window_id: str) -> None:
-        """窗口关闭时注销该窗口的全部 UI 插件状态，释放窗口引用（泄漏修复 P0）。
+    def unregister_window(self, window_id: str, *, scope: str = None) -> None:
+        """窗口关闭时注销该作用域的全部 UI 插件状态，释放引用（泄漏修复 P0）。
 
         窗口 __init__ 会调用 set_main_widget(self) + set_context_provider(
         self._build_ui_context, self._window_id)——provider 闭包持有窗口引用，
@@ -5559,37 +5581,47 @@ class UIPluginRegistry:
         对象树，导致 C++ deleteLater 后 Python 对象无法回收。
 
         清理项：
-        - _context_providers[window_id]：上下文提供者闭包（持有窗口引用）
-        - _window_main_widgets[window_id]：窗口主 widget 引用
-        - _card_widget_instances[window_id]：该窗口的浮动卡片 widget 实例
+        - _context_providers[scope]：上下文提供者闭包（持有窗口引用）
+        - _window_main_widgets[scope]：窗口主 widget 引用
+        - _card_widget_instances[scope]：该窗口的浮动卡片 widget 实例
         - _main_widget：单例兼容路径，若指向该窗口则置 None
 
         Args:
             window_id: 窗口 ID（OpenAIChatToolWindow._window_id）
+            scope: 统一会话作用域键（session_id）；与 window_id 都给时两者都清理。
         """
-        self._context_providers.pop(window_id, None)
-        self._window_main_widgets.pop(window_id, None)
-        self._card_widget_instances.pop(window_id, None)
-        # 插件 → 窗口绑定里指向该窗口的条目一并清掉（后台线程会拿它解析 host）
+        keys: list[str] = []
+        for key in (window_id, scope):
+            key = str(key or "")
+            if key and key not in keys:
+                keys.append(key)
+        if not keys:
+            return
+        for key in keys:
+            self._context_providers.pop(key, None)
+            self._window_main_widgets.pop(key, None)
+            self._card_widget_instances.pop(key, None)
+        # 插件 → 作用域绑定里指向该作用域的条目一并清掉（后台线程会拿它解析 host）
         from app.plugins.capabilities.resolve import _plugin_hosts, forget_host
 
         for _plugin, _host in list(_plugin_hosts.items()):
-            if _host is self._main_widget or getattr(_host, "_window_id", None) == window_id:
+            if _host is self._main_widget or str(getattr(_host, "_window_id", None) or "") in keys:
                 forget_host(_plugin, _host)
-        # per-tab 可见集合随窗口销毁清理；若被关闭的是当前投影标签，重置作用域
-        self._tab_card_visibility.pop(window_id, None)
-        # 工作台卡片 per-tab 打开集合：按 window_id 索引，关窗清理（其他窗口保留）
-        self._workbench_card_scopes.pop(window_id, None)
-        # 该对话窗口作用域下的动态插件页签随窗口关闭一起销毁
-        for key in [k for k, e in list(self._plugin_tabs.items()) if e.get("scope") == window_id]:
-            self._close_plugin_tab_now(key, user=False)
-        self._plugin_tab_scopes.pop(window_id, None)
-        if self._active_tab_scope == window_id:
-            self._active_tab_scope = None
+        for key in keys:
+            # per-tab 可见集合随作用域销毁清理；若被关闭的是当前投影标签，重置作用域
+            self._tab_card_visibility.pop(key, None)
+            # 工作台卡片 per-tab 打开集合：按作用域索引，关窗清理（其他作用域保留）
+            self._workbench_card_scopes.pop(key, None)
+            # 该作用域下的动态插件页签随作用域销毁一起销毁
+            for tab_key in [k for k, e in list(self._plugin_tabs.items()) if e.get("scope") == key]:
+                self._close_plugin_tab_now(tab_key, user=False)
+            self._plugin_tab_scopes.pop(key, None)
+            if self._active_tab_scope == key:
+                self._active_tab_scope = None
         if self._main_widget is not None:
             try:
-                wid = getattr(self._main_widget, "_window_id", None)
-                if wid == window_id:
+                wid = str(getattr(self._main_widget, "_window_id", None) or "")
+                if wid in keys:
                     self._main_widget = None
             except Exception:
                 pass
