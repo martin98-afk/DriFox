@@ -178,13 +178,20 @@ class ConversationService:
         title: str = "",
         project: str = "",
         request_id: Optional[str] = None,
+        allow_blank: bool = False,
         **extra: Any,
     ) -> str:
-        """提交一条用户消息；重复 request_id 幂等。返回 request_id。"""
+        """提交一条用户消息；重复 request_id 幂等。返回 request_id。
+
+        ``allow_blank=True`` 放行空文本（纯附件 / 图片 / 内部会话消息等
+        以 extra 携带实质内容的发送）。
+        """
         if not session_id:
             raise ValueError("session_id 不能为空")
-        if not isinstance(content, str) or not content.strip():
+        if not allow_blank and (not isinstance(content, str) or not content.strip()):
             raise ValueError("消息内容不能为空")
+        if not isinstance(content, str):
+            content = str(content or "")
         rid = request_id or uuid.uuid4().hex
         with self._lock:
             queue = self._queues.setdefault(session_id, deque())
@@ -230,6 +237,18 @@ class ConversationService:
     def pending_count(self, session_id: str) -> int:
         with self._lock:
             return len(self._queues.get(session_id) or ())
+
+    def is_pending(self, session_id: str, request_id: str) -> bool:
+        """请求是否仍在运行或排队（已被接受、尚未收尾）。"""
+        rid = str(request_id or "")
+        if not rid:
+            return False
+        with self._lock:
+            run = self._running.get(session_id)
+            if run is not None and run.request_id == rid:
+                return True
+            queue = self._queues.get(session_id)
+            return bool(queue and any(r.request_id == rid for r in queue))
 
     def runtime_alive(self, session_id: str) -> bool:
         with self._lock:

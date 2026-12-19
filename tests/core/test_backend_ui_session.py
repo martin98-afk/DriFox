@@ -1,0 +1,227 @@
+# -*- coding: utf-8 -*-
+"""ChatBackend UI 会话绑定（P2b UI 接入）。
+
+当前绑定会话的 runner 引擎 = UI 引擎：
+  - 引擎事件按会话走服务桥（统一服务订阅 + 活动表），并调用当前 UI 绑定会话的 UI 回调；
+  - 切走会话 = UI 回调自动停用（切为无头，run 继续），切回自动恢复 UI 回调；
+  - UI 绑定会话的无头落盘让位给 UI 回调（避免 merge 双写/重复插话）；
+  - 当前会话发送经 ConversationService 派发到该会话 runner。
+"""
+from __future__ import annotations
+
+import pytest
+
+from app.core.conversation import events as ev
+from app.core.conversation.activity import ActivityState
+from app.core.conversation.backend import ChatBackend
+from app.core.conversation.chat_session import ChatSession, SessionManager
+from app.core.conversation.service import ConversationService
+
+
+class _FakeEngine:
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        self.callbacks: dict = {}
+        self.sent: list[tuple[str, dict]] = []
+        self.stop_calls: list = []
+        self.cleaned = False
+        self._streaming = False
+
+    @property
+    def is_streaming(self) -> bool:
+        return self._streaming
+
+    def set_callback(self, name, cb):
+        self.callbacks[name] = cb
+
+    def clear_callbacks(self):
+        self.callbacks.clear()
+
+    def send_message(self, text, **kwargs):
+        if self._streaming:
+            return False
+        self.sent.append((text, dict(kwargs)))
+        self._streaming = True
+        self.emit("stream_started")
+        return True
+
+    def stop(self, timeout_ms=None):
+        self.stop_calls.append(timeout_ms)
+        self._streaming = False
+        return []
+
+    def cleanup(self):
+        self.cleaned = True
+        self._streaming = False
+
+    def emit(self, name, *args):
+        if name in ("stream_finished", "error"):
+            self._streaming = False
+        cb = self.callbacks.get(name)
+        if cb is not None:
+            return cb(*args)
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _fresh_service():
+    ConversationService.reset_instance()
+    yield
+    ConversationService.reset_instance()
+
+
+def _make_backend():
+    backend = ChatBackend(window_id="win-ui")
+    sm = SessionManager()
+    backend._session_manager = sm
+    session_a = sm.create_new_session()
+    session_a.session_id = "sess-a"
+    session_a.name = "会话A"
+    session_b = ChatSession(name="会话B")
+    session_b.session_id = "sess-b"
+    sm.sessions.append(session_b)
+    engines: dict[str, _FakeEngine] = {}
+
+    def _factory(session):
+        eng = _FakeEngine(session.session_id)
+        engines[session.session_id] = eng
+        return eng
+
+    backend._session_engine_factory = _factory
+    svc = backend.bind_service()
+    return backend, svc, session_a, session_b, engines
+
+
+def test_bind_ui_session_routes_events_to_ui_callbacks_and_service(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    ui_got: list = []
+    backend.set_all_callbacks({"content_received": lambda text: ui_got.append(text)})
+
+    runner = backend.bind_ui_session("sess-a", sa)
+
+    assert runner is not None
+    assert backend._chat_engine is runner.engine
+    got: list = []
+    svc.subscribe("sess-a", lambda sid, e: got.append(e["type"]))
+
+    runner.engine.emit("content_received", "hello")
+
+    assert ui_got == ["hello"]
+    assert ev.STREAM_CHUNK in got
+
+
+def test_switching_ui_session_detaches_ui_callback_but_keeps_headless_stream(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    ui_got: list = []
+    backend.set_all_callbacks({"content_received": lambda text: ui_got.append(text)})
+    runner_a = backend.bind_ui_session("sess-a", sa)
+    engine_a = runner_a.engine
+    assert backend.send_message_to_engine("hi") is True
+    engine_a.emit("content_received", "one")
+    assert ui_got == ["one"]
+
+    # 切到 B（不停止 A 的流）：A 变无头，UI 回调不再触发
+    backend.bind_ui_session("sess-b", sb)
+    got_a: list = []
+    svc.subscribe("sess-a", lambda sid, e: got_a.append(e["type"]))
+    engine_a.emit("content_received", "two")
+
+    assert ui_got == ["one"]
+    assert not engine_a.stop_calls
+    assert engine_a.is_streaming
+    assert ev.STREAM_CHUNK in got_a
+
+    # 切回 A：UI 回调自动恢复
+    backend.bind_ui_session("sess-a", sa)
+    engine_a.emit("content_received", "three")
+    assert ui_got == ["one", "three"]
+
+
+def test_ui_bound_session_skips_headless_merge_but_background_runs_it(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+
+    class _FakeHistory:
+        def __init__(self) -> None:
+            self.updated: list = []
+            self.saved: list = []
+
+        def update_session_by_id(self, sid, messages, **kwargs):
+            self.updated.append((sid, list(messages)))
+            return True
+
+        def save_session(self, messages, **kwargs):
+            self.saved.append((list(messages), kwargs))
+            return True
+
+    hm = _FakeHistory()
+    backend._history_manager = hm
+    ui_messages: list = []
+    backend.set_all_callbacks({"messages_updated": lambda msgs: ui_messages.append(list(msgs))})
+    runner = backend.bind_ui_session("sess-a", sa)
+
+    # UI 绑定会话：无头落盘让位给 UI 回调（不 merge 写 session、不写库）
+    sa.messages.append({"role": "user", "content": "插话", "_turn_id": "t-2"})
+    runner.engine.emit("messages_updated", [{"role": "assistant", "content": "done"}])
+    assert len(ui_messages) == 1
+    assert hm.updated == []
+    assert [m.get("content") for m in sa.messages] == ["插话"]
+
+    # 切走后（后台会话）：无头落盘恢复执行
+    backend.bind_ui_session("sess-b", sb)
+    runner.engine.emit("messages_updated", [{"role": "assistant", "content": "done"}])
+    assert hm.updated and hm.updated[-1][0] == "sess-a"
+    contents = [m.get("content") for m in sa.messages]
+    assert "done" in contents and "插话" in contents
+
+
+def test_send_message_to_engine_uses_service_for_bound_session(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner = backend.bind_ui_session("sess-a", sa)
+
+    assert backend.send_message_to_engine("hello") is True
+
+    engine = runner.engine
+    assert engine.sent == [("hello", {})]
+    row = svc.activity("sess-a")
+    assert row is not None and row.state is ActivityState.RUNNING
+
+    engine.emit("stream_finished", "hi")
+    assert svc.activity("sess-a") is None
+
+
+def test_send_message_to_engine_returns_false_when_runner_busy(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner = backend.bind_ui_session("sess-a", sa)
+    runner.engine._streaming = True
+
+    assert backend.send_message_to_engine("again") is False
+    assert svc.activity("sess-a") is None
+
+
+def test_send_message_to_engine_blank_text_with_attachments_routes_via_service(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner = backend.bind_ui_session("sess-a", sa)
+
+    ok = backend.send_message_to_engine("", _image_attachments=["a.png"], _raw_input_text="@@")
+
+    assert ok is True
+    assert runner.engine.sent == [("", {"_image_attachments": ["a.png"], "_raw_input_text": "@@"})]
+    assert svc.activity("sess-a") is not None
+
+
+def test_set_current_session_tracks_ui_binding_without_creating_engines(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner_a = backend.bind_ui_session("sess-a", sa)
+    engine_a = runner_a.engine
+    assert backend.send_message_to_engine("hi") is True
+    engine_a.emit("stream_started")
+
+    backend.set_current_session(sb)
+
+    assert backend._ui_session_id == "sess-b"
+    assert backend._chat_engine is None  # 未就绪（无 tool_executor）：等延迟批/发送兜底
+    assert engine_a.is_streaming  # 不停止切走会话的 run
+    assert len(engines) == 1
+
+    backend.set_current_session(sa)
+    assert backend._chat_engine is engine_a
