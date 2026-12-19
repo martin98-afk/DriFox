@@ -39,6 +39,13 @@ def test_remove_current_chat(ui_session, qtbot, action, confirm):
     QTimer.singleShot(0, select_action)
     window.title_edit._menu_btn.click()
     history.flush()
+    if action == "归档":
+        # 归档写盘/删库在后台线程，等完成回调回主线程后再断言
+        qtbot.waitUntil(lambda: history.get_session_by_session_id(sid) is None, timeout=5000)
+        qtbot.waitUntil(
+            lambda: any(item["session_id"] == sid for item in history.get_archived_sessions()),
+            timeout=5000,
+        )
     kept = confirm == "取消"
     assert (window.session_manager.get_current_session().session_id == sid) == kept
     assert (history.get_session_by_session_id(sid) is not None) == kept

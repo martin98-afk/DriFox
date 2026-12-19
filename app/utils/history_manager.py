@@ -266,6 +266,17 @@ class _HistoryLoadSignals(QObject):
     loaded = pyqtSignal()
 
 
+class _ArchiveWriteSignals(QObject):
+    """后台归档写盘 worker 信号：任务结束回主线程交付结果。
+
+    归档的读全量 + 序列化 + 写归档 JSON + 删 SQLite 行都在后台线程完成
+    （原实现全在主线程：大会话/多会话项目归档时 UI 冻结），主线程只做
+    内存记录移除、缓存置脏与完成回调（切会话/刷新 UI）。
+    """
+
+    finished = pyqtSignal(int, list)  # task_id, archived_ids
+
+
 class _ArchiveScanTask(QRunnable):
     """异步扫描归档目录的 QRunnable。
 
@@ -503,6 +514,16 @@ class HistoryManager:
         self._history_load_signals = _HistoryLoadSignals()
         # 当前扫描对应的回调（仅主线程访问，无需锁）。
         self._pending_archive_callback: Optional[Callable[[List[Dict]], None]] = None
+
+        # === 异步归档写盘（IO/序列化转后台线程，防大项目归档卡死 UI）===
+        # signals 必须在主线程创建（Qt 要求 QObject 的线程亲和性）。
+        self._archive_write_signals = _ArchiveWriteSignals()
+        self._archive_write_signals.finished.connect(self._on_archive_write_finished)
+        self._archive_task_seq = 0
+        self._archive_task_callbacks: Dict[int, Callable[[List[str]], None]] = {}
+        self._archive_task_ids: Dict[int, List[str]] = {}
+        self._archive_inflight_ids: set = set()
+        self._archive_task_lock = threading.Lock()
 
         # 初始化存储
         self._init_storage()
@@ -1442,21 +1463,10 @@ class HistoryManager:
                 if full_session and full_session.get("messages"):
                     session = full_session
 
-            title = session.get("title", "未命名")
-            last_time = session.get("last_time", datetime.now().strftime("%Y-%m-%d"))
             session_id = session.get("session_id", "unknown")
 
             # 保存到归档目录 JSON 文件
-            safe_title = sanitize_filename(title[:50])
-            date_str = last_time[:10] if last_time else datetime.now().strftime("%Y-%m-%d")
-            filename = f"{date_str}_{safe_title}_{session_id}.json"
-            archive_file = self.archive_dir / filename
-
-            try:
-                with open(archive_file, "wb") as f:
-                    f.write(json.dumps(serialize_for_json(session), option=json.OPT_INDENT_2))
-            except Exception:
-                logger.warning(f"[HistoryManager] 归档会话失败: {archive_file}")
+            if not self._write_archive_file(session):
                 continue
 
             # 从内存缓存移除
@@ -1475,19 +1485,8 @@ class HistoryManager:
 
         return count
 
-    def _archive_session_record(self, session: Dict) -> bool:
-        """归档单个会话记录：写归档 JSON + 从内存缓存移除 + 从 SQLite 删除。
-
-        由 archive_history 与 archive_sessions_by_run_id 复用，保证归档流程单点定义。
-        """
-        # 🛡️ 如果 messages 为空（轻量模式），通过 session_id 懒加载完整数据
-        if not session.get("messages") or session.get("session_id") in self._streaming_ids:
-            session_id = session.get("session_id", "")
-            if session_id:
-                full_session = self.get_session_by_session_id(session_id)
-                if full_session and full_session.get("messages"):
-                    session = full_session
-
+    def _write_archive_file(self, session: Dict) -> bool:
+        """把会话 JSON 写入归档目录（无共享状态，可在任意线程调用）。"""
         title = session.get("title", "未命名")
         last_time = session.get("last_time", datetime.now().strftime("%Y-%m-%d"))
         session_id = session.get("session_id", "unknown")
@@ -1503,6 +1502,24 @@ class HistoryManager:
                 f.write(json.dumps(serialize_for_json(session), option=json.OPT_INDENT_2))
         except Exception:
             logger.warning(f"[HistoryManager] 归档失败: {archive_file}")
+            return False
+        return True
+
+    def _archive_session_record(self, session: Dict) -> bool:
+        """归档单个会话记录：写归档 JSON + 从内存缓存移除 + 从 SQLite 删除。
+
+        由 archive_history 与 archive_sessions_by_run_id 复用，保证归档流程单点定义。
+        """
+        # 🛡️ 如果 messages 为空（轻量模式），通过 session_id 懒加载完整数据
+        if not session.get("messages") or session.get("session_id") in self._streaming_ids:
+            session_id = session.get("session_id", "")
+            if session_id:
+                full_session = self.get_session_by_session_id(session_id)
+                if full_session and full_session.get("messages"):
+                    session = full_session
+
+        session_id = session.get("session_id", "unknown")
+        if not self._write_archive_file(session):
             return False
 
         # 从内存缓存移除
@@ -1527,6 +1544,252 @@ class HistoryManager:
                 return False
             record = self._history_sessions[index]
         return self._archive_session_record(record)
+
+    # ── 异步归档（读全量/序列化/写盘/删库转后台线程，主线程零 IO） ──
+
+    def archive_session_ids_async(
+        self, session_ids: List[str], on_done: Optional[Callable[[List[str]], None]] = None
+    ) -> int:
+        """后台归档一组会话（单会话/团队归档共用入口）。
+
+        主线程只做索引查询与内存快照；读全量消息、序列化、写归档 JSON、
+        删除 SQLite 行全部在后台线程完成（原实现在主线程同步执行，大会话/
+        多会话项目归档时 UI 冻结）。完成回主线程移除内存记录后调用
+        ``on_done(archived_ids)``（已归档并从库中删除的 session_id 列表）。
+
+        Returns:
+            本次受理并派发到后台的会话条数（0 = 未找到可归档记录或都在归档中）
+        """
+        self._ensure_history_loaded()
+        ids = {sid for sid in (session_ids or []) if sid}
+        if not ids:
+            return 0
+        with self._history_lock:
+            records = [s for s in self._history_sessions if s.get("session_id") in ids]
+        if not records:
+            return 0
+        return self._dispatch_archive_task(self._archive_snapshots(records), on_done=on_done)
+
+    def archive_sessions_by_run_id_async(
+        self, run_id: str, on_done: Optional[Callable[[List[str]], None]] = None
+    ) -> int:
+        """后台归档团队 run 下全部成员会话（同步版本 archive_sessions_by_run_id 的异步入口）。"""
+        if not run_id:
+            return 0
+        records = self.get_team_sessions_by_run_id(run_id)
+        if not records:
+            return 0
+        return self._dispatch_archive_task(self._archive_snapshots(records), on_done=on_done)
+
+    def archive_project_async(
+        self,
+        project_name: str,
+        on_done: Optional[Callable[[List[str]], None]] = None,
+        cleanup_project: Optional[Callable[[str], bool]] = None,
+    ) -> int:
+        """后台归档整个项目：先写每条会话的归档 JSON，全成功后再清理项目关联数据。
+
+        cleanup_project：项目级清理函数（默认用存储层 force_cleanup_project），
+        清 sessions / project_workdir / key_documents / extras，防归档项目复活。
+        部分会话写盘失败时不清项目级数据，只删已成功归档的会话（项目保留可重试）。
+
+        Returns:
+            本次受理并派发到后台的会话条数（项目无会话时仍派发清理任务，返回 0）
+        """
+        self._ensure_history_loaded()
+        self.get_history_list(project_name)  # 与同步 archive_project 同源：跨进程重载 + 去重
+        with self._history_lock:
+            records = [s for s in self._history_sessions if (s.get("project") or "默认项目") == project_name]
+        snapshots = self._archive_snapshots(records)
+        return self._dispatch_archive_task(
+            snapshots, on_done=on_done, project_name=project_name, cleanup_project=cleanup_project
+        )
+
+    @staticmethod
+    def _archive_snapshots(records: List[Dict]) -> List[Dict]:
+        """主线程：给待归档记录做快照（内存里的消息深拷贝，防后台序列化与主线程并发改）。"""
+        snapshots: List[Dict] = []
+        for rec in records:
+            snap = dict(rec)
+            msgs = snap.get("messages")
+            if msgs and not snap.get("_messages_released"):
+                snap["messages"] = copy.deepcopy(msgs)
+            else:
+                snap["messages"] = []
+            snapshots.append(snap)
+        return snapshots
+
+    def _dispatch_archive_task(
+        self,
+        snapshots: List[Dict],
+        *,
+        on_done: Optional[Callable[[List[str]], None]] = None,
+        project_name: Optional[str] = None,
+        cleanup_project: Optional[Callable[[str], bool]] = None,
+    ) -> int:
+        with self._archive_task_lock:
+            fresh = []
+            for snap in snapshots:
+                sid = snap.get("session_id") or ""
+                if sid and sid in self._archive_inflight_ids:
+                    continue  # 已在归档中（重复点击）：不重复派发
+                fresh.append(snap)
+            if snapshots and not fresh:
+                return 0
+            task_ids = [snap.get("session_id") or "" for snap in fresh]
+            self._archive_inflight_ids.update(sid for sid in task_ids if sid)
+        # 待保存防抖指向被归档会话时直接取消：否则归档删库后旧 pending 到期写回 → 会话复活
+        if self._pending_save_session_id and self._pending_save_session_id in set(task_ids):
+            self._pending_save_session_id = None
+            self._cancel_save_timer()
+        with self._archive_task_lock:
+            self._archive_task_seq += 1
+            task_id = self._archive_task_seq
+            if on_done is not None:
+                self._archive_task_callbacks[task_id] = on_done
+            self._archive_task_ids[task_id] = task_ids
+
+        def _worker():
+            try:
+                self._run_archive_task(task_id, fresh, project_name, cleanup_project)
+            except Exception:
+                logger.exception("[HistoryManager] 后台归档任务异常")
+                try:
+                    self._archive_write_signals.finished.emit(task_id, [])
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True, name="history-archive").start()
+        return len(fresh)
+
+    def _run_archive_task(self, task_id, snapshots, project_name, cleanup_project):
+        """后台线程：逐条写归档文件；全成功后删库（项目归档走项目级清理）。"""
+        archived_ids: List[str] = []
+        self._wait_inflight_saves()  # 防在飞旧快照在删除后写回复活
+        store = self._session_store if self._use_sqlite else None
+        for snap in snapshots:
+            sid = snap.get("session_id") or ""
+            if not self._write_archive_snapshot(snap):
+                continue
+            if project_name is None and sid and store is not None:
+                try:
+                    if not store.delete_session(sid):
+                        logger.warning(f"[HistoryManager] 归档后删除会话失败: {sid}")
+                        continue
+                except Exception as e:
+                    logger.warning(f"[HistoryManager] 归档后删除会话异常 {sid}: {e}")
+                    continue
+            if sid:
+                archived_ids.append(sid)
+        if project_name is not None and store is not None:
+            archived_ids = self._cleanup_archived_project(
+                project_name, len(snapshots), archived_ids, cleanup_project
+            )
+        try:
+            self._archive_write_signals.finished.emit(task_id, archived_ids)
+        except Exception:
+            pass
+
+    def _write_archive_snapshot(self, snap: Dict) -> bool:
+        """后台线程：一条会话快照 → 全量数据 → 归档 JSON。"""
+        sid = snap.get("session_id") or ""
+        session = snap if snap.get("messages") else None
+        if session is None and sid and self._use_sqlite and self._session_store is not None:
+            session = self._load_session_from_store(sid)
+        if session is None:
+            if snap.get("message_count"):
+                # 有消息却读不到全量：写空壳归档再删库会丢数据 → 跳过该条
+                logger.warning(f"[HistoryManager] 归档前读取会话全量失败，跳过: {sid}")
+                return False
+            session = snap
+        return self._write_archive_file(session)
+
+    def _load_session_from_store(self, session_id: str) -> Optional[Dict]:
+        """后台线程：从存储读完整会话（全列 + 全量消息含 extras 合并）。"""
+        store = self._session_store
+        if store is None or not session_id:
+            return None
+        try:
+            full = store.get_session(session_id)
+        except Exception as e:
+            logger.warning(f"[HistoryManager] 归档读取会话失败 {session_id}: {e}")
+            return None
+        if not full:
+            return None
+        msgs = full.get("messages") or []
+        load_extras = getattr(store, "load_msg_extras", None)
+        if callable(load_extras):
+            try:
+                extras = load_extras(session_id)
+            except Exception as e:
+                logger.warning(f"[HistoryManager] 归档读取会话 extras 失败 {session_id}: {e}")
+                extras = None
+            if extras:
+                try:
+                    from app.core.store.session_repository import merge_extras_into
+
+                    merge_extras_into(msgs, extras)
+                except Exception as e:
+                    logger.warning(f"[HistoryManager] 归档合并会话 extras 失败 {session_id}: {e}")
+        full["messages"] = msgs
+        return full
+
+    def _cleanup_archived_project(self, project_name, total, archived_ids, cleanup_project=None):
+        """后台线程：项目归档的库内清理（全部成功才清项目级关联数据）。"""
+        store = self._session_store
+        if store is None:
+            return archived_ids
+        if len(archived_ids) == total:
+            # 全部写盘成功（含 0 条会话）：清 sessions/project_workdir/key_documents/extras
+            force = cleanup_project or getattr(store, "force_cleanup_project", None)
+            try:
+                if callable(force):
+                    ok = bool(force(project_name))
+                else:
+                    ok = all(store.delete_session(sid) for sid in archived_ids)
+            except Exception as e:
+                logger.warning(f"[HistoryManager] 归档项目清理失败 {project_name}: {e}")
+                ok = False
+            return archived_ids if ok else []
+        # 部分写盘失败：只删已成功归档的会话，项目与失败会话保留（可重试）
+        kept = []
+        for sid in archived_ids:
+            try:
+                if store.delete_session(sid):
+                    kept.append(sid)
+            except Exception as e:
+                logger.warning(f"[HistoryManager] 归档后删除会话异常 {sid}: {e}")
+        return kept
+
+    def _on_archive_write_finished(self, task_id: int, archived_ids: list):
+        """主线程槽：后台归档结束 → 移除内存记录 + 缓存置脏 + 回调。"""
+        ids = [sid for sid in (archived_ids or []) if sid]
+        try:
+            if ids:
+                id_set = set(ids)
+                with self._history_lock:
+                    self._history_sessions = [
+                        s for s in self._history_sessions if s.get("session_id") not in id_set
+                    ]
+                    for sid in ids:
+                        self._forget_writes(sid)
+                self._mark_cache_dirty()
+                self._refresh_db_signature()
+                if self._pending_save_session_id in id_set:
+                    self._pending_save_session_id = None
+                    self._cancel_save_timer()
+        except Exception:
+            logger.exception("[HistoryManager] 归档完成回主线程处理异常")
+        finally:
+            callback = self._archive_task_callbacks.pop(task_id, None)
+            task_ids = self._archive_task_ids.pop(task_id, [])
+            with self._archive_task_lock:
+                self._archive_inflight_ids -= {sid for sid in task_ids if sid}
+            if callback is not None:
+                try:
+                    callback(ids)
+                except Exception:
+                    logger.exception("[HistoryManager] 归档完成回调异常")
 
     def delete_history_by_id(self, session_id: str, *, missing_ok: bool = False) -> bool:
         """永久删除历史记录。等待已交给后台的旧快照，避免删除后被写回。"""

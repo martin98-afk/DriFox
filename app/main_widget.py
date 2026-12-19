@@ -16967,7 +16967,9 @@ class OpenAIChatToolWindow(ToolWindow):
     def _archive_session_by_id(self, session_id: Optional[str]) -> bool:
         """按 session_id 归档单个历史会话（唯一实现）。
 
-        归档当前会话时创建新会话状态。归档成功后通知所有窗口刷新。
+        归档写盘/删库在后台线程（大历史会话在主线程归档会卡死 UI），完成后
+        由回调在主线程清理文件记录、切换新会话并通知所有窗口刷新。
+        返回值 = 是否受理（找到该会话并已派发归档）。
         """
         if not session_id or self.history_manager is None:
             return False
@@ -16979,27 +16981,32 @@ class OpenAIChatToolWindow(ToolWindow):
 
         archived_current = self._current_session_id is not None and session_id == self._current_session_id
 
-        archived = self.history_manager.archive_history(full_index)
-        if not archived:
-            return False
-        if self.backend.tool_executor and self.backend.file_recorder:
-            self.backend.file_recorder.clear_session(session_id)
-            logger.info(f"[FileRecorder] 已清理归档会话的文件操作记录: {session_id}")
+        def _on_archived(archived_ids: list):
+            if getattr(self, "_is_destroyed", False):
+                return
+            if not archived_ids:
+                InfoBar.error(
+                    "归档失败",
+                    "会话归档未完成，请重试。",
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                )
+                return
+            if self.backend.tool_executor and self.backend.file_recorder:
+                self.backend.file_recorder.clear_session(session_id)
+                logger.info(f"[FileRecorder] 已清理归档会话的文件操作记录: {session_id}")
+            if archived_current and self._current_session_id == session_id:
+                self._reset_after_chat_removal()
+            self._notify_history_data_changed()
+            self._refresh_chat_tree()
 
-        if archived_current:
-            self._reset_after_chat_removal()
-
-        self._notify_history_data_changed()
-        return bool(archived)
+        return bool(self.history_manager.archive_session_ids_async([session_id], on_done=_on_archived))
 
 
     def _on_team_archive_requested(self, run_id: str):
         """归档团队会话（合并条目「归档」按钮）
 
-        按 run_id 收集全部成员会话 → archive_sessions_by_run_id 逐条归档
-        （写 JSON + 从内存/SQLite 删除，D4 归档区逐条显示成员会话）。
-        若当前会话属于该团队，归档后自动切换新会话（复用 _archive_history_session
-        的 archived_current 分支语义）。
+        按 run_id 收集全部成员会话 → 后台逐条写归档 JSON + 删库（归档区逐条
+        显示成员会话）。若当前会话属于该团队，归档完成后由回调切换新会话。
         """
         if not run_id or not self.history_manager:
             return
@@ -17035,32 +17042,45 @@ class OpenAIChatToolWindow(ToolWindow):
                     except Exception:
                         pass
 
-        count = self.history_manager.archive_sessions_by_run_id(run_id)
+        def _on_archived(archived_ids: list):
+            if getattr(self, "_is_destroyed", False):
+                return
+            count = len(archived_ids)
+            if archived_current and count > 0:
+                # 复用 create_new_session_state + init_new_session_after_archive
+                new_state = create_new_session_state(old_session_manager, old_chat_engine)
+                init_new_session_after_archive(
+                    self,
+                    new_state,
+                    self.backend,
+                    self._clear_chat_area,
+                    self._show_initial_welcome,
+                )
 
-        if archived_current and count > 0:
-            # 复用 create_new_session_state + init_new_session_after_archive
-            new_state = create_new_session_state(old_session_manager, old_chat_engine)
-            init_new_session_after_archive(
-                self,
-                new_state,
-                self.backend,
-                self._clear_chat_area,
-                self._show_initial_welcome,
-            )
+            # 会话数据变更统一通知：刷新历史面板（团队合并条目消失 / 成员卡片移除）
+            # + 欢迎卡片失效 + 跨窗口广播
+            self._notify_history_data_changed()
 
-        # 会话数据变更统一通知：刷新历史面板（团队合并条目消失 / 成员卡片移除）
-        # + 欢迎卡片失效 + 跨窗口广播
-        self._notify_history_data_changed()
+            if count > 0:
+                InfoBar.success(
+                    "团队已归档",
+                    f"已归档 {count} 个成员会话",
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                    duration=4000,
+                    position=InfoBarPosition.BOTTOM,
+                )
+            else:
+                InfoBar.warning(
+                    "归档失败",
+                    "没有可归档的成员会话",
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                    duration=3000,
+                    position=InfoBarPosition.BOTTOM,
+                )
 
-        if count > 0:
-            InfoBar.success(
-                "团队已归档",
-                f"已归档 {count} 个成员会话",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=4000,
-                position=InfoBarPosition.BOTTOM,
-            )
-        else:
+        accepted = self.history_manager.archive_sessions_by_run_id_async(run_id, on_done=_on_archived)
+        if not accepted:
+            self._notify_history_data_changed()
             InfoBar.warning(
                 "归档失败",
                 "没有可归档的成员会话",
@@ -26500,94 +26520,109 @@ class OpenAIChatToolWindow(ToolWindow):
                     pass
 
     def _on_archive_project(self, project_name: str):
-        """归档项目处理"""
+        """归档项目处理（归档写盘/删库转后台线程，完成后回主线程切项目与刷新）"""
         if not self.history_manager:
             return
 
-        # 后端执行归档（可能返回0个会话，但项目本身仍应被清理）
-        count = self.history_manager.archive_project(project_name)
+        # 防重复点击：同一项目归档进行中时忽略再次触发
+        archiving = getattr(self, "_archiving_projects", None)
+        if archiving is None:
+            archiving = self._archiving_projects = set()
+        if project_name in archiving:
+            return
+        archiving.add(project_name)
 
         # 强制清理该项目在 SQLite 各表中的所有数据（绕过 repo 层，直接 SQL 删除）
         # 避免 project_workdir / project_notes 残留数据导致 UNION 查询让项目"复活"
+        # ——清理随后台归档线程在全部会话写盘成功后执行，不在主线程删库
+        cleanup_project = None
         if self.backend and self.backend.session_store:
-            self.backend.session_store.force_cleanup_project(project_name)
+            cleanup_project = self.backend.session_store.force_cleanup_project
         else:
             logger.warning(f"[Archive] session_store 不可用，无法强制清理 {project_name} 的关联数据")
 
-        # 如果归档的是当前项目，切换到默认项目
-        if project_name == self._current_project:
-            default_project = "默认项目"
-            self._current_project = default_project
-            self.backend._current_project = default_project
-            self._project_label.setText(default_project)
-            self._refresh_project_branch_style()
-            self._update_branch()
-            _state_set("current_project", default_project)
-            # 同步当前项目到 tool_executor
-            if self.backend and self.backend.tool_executor:
-                self.backend.tool_executor.set_current_project(default_project)
-            # 归档后项目卡片保持展开（用户常在卡片内连续归档/切换）：只切
-            # 项目+新建会话，不再隐藏历史卡（真切换让位仅限用户显式动作）。
-            self._create_new_session(close_history=False)
-            # 团队模式：归档当前项目切回默认项目，同样触发团队级同步
-            # P2-B：prev_project = project_name（归档前项目），此时
-            # _current_project 已切到默认项目，不能靠函数内兜底取值。
-            self._broadcast_team_project(default_project, project_name)
-            # Tab 模式下同步更新 Tab 项目图标（对齐 _on_project_selected /
-            # _on_new_project_created：归档当前项目切回默认项目后必须显式刷新
-            # 左侧 tab_panel 的项目 icon / 团队框 header icon，否则停留在被
-            # 归档项目——团队模式下 _broadcast_team_project 只同步其他成员窗口，
-            # 发送方自身的团队框 header icon 依赖此处刷新）
-            if self.cfg.enable_tab_manager.value:
-                try:
-                    # 仅导入 _update_tab_icon；TabManagerWindow 复用模块级全局导入，
-                    # 不可在此处重导入，否则会把 TabManagerWindow 标记为函数局部变量，
-                    # 非 tab_manager 模式下 if 块不执行 → 下方 parent 表达式 UnboundLocalError。
-                    from app.widgets.tab_manager_window import _update_tab_icon
+        def _finish(archived_ids: list):
+            archiving.discard(project_name)
+            if getattr(self, "_is_destroyed", False):
+                return
+            count = len(archived_ids)
 
-                    tm = TabManagerWindow.get_instance()
-                    if tm and self in tm._windows:
-                        idx = tm._windows.index(self)
-                        _update_tab_icon(idx, default_project)
-                except Exception:
-                    pass
-        else:
-            self._current_history_project = self._current_project
-            self._notify_history_data_changed()
+            # 如果归档的是当前项目，切换到默认项目
+            if project_name == self._current_project:
+                default_project = "默认项目"
+                self._current_project = default_project
+                self.backend._current_project = default_project
+                self._project_label.setText(default_project)
+                self._refresh_project_branch_style()
+                self._update_branch()
+                _state_set("current_project", default_project)
+                # 同步当前项目到 tool_executor
+                if self.backend and self.backend.tool_executor:
+                    self.backend.tool_executor.set_current_project(default_project)
+                # 归档后项目卡片保持展开（用户常在卡片内连续归档/切换）：只切
+                # 项目+新建会话，不再隐藏历史卡（真切换让位仅限用户显式动作）。
+                self._create_new_session(close_history=False)
+                # 团队模式：归档当前项目切回默认项目，同样触发团队级同步
+                # P2-B：prev_project = project_name（归档前项目），此时
+                # _current_project 已切到默认项目，不能靠函数内兜底取值。
+                self._broadcast_team_project(default_project, project_name)
+                # Tab 模式下同步更新 Tab 项目图标（对齐 _on_project_selected /
+                # _on_new_project_created：归档当前项目切回默认项目后必须显式刷新
+                # 左侧 tab_panel 的项目 icon / 团队框 header icon，否则停留在被
+                # 归档项目——团队模式下 _broadcast_team_project 只同步其他成员窗口，
+                # 发送方自身的团队框 header icon 依赖此处刷新）
+                if self.cfg.enable_tab_manager.value:
+                    try:
+                        # 仅导入 _update_tab_icon；TabManagerWindow 复用模块级全局导入，
+                        # 不可在此处重导入，否则会把 TabManagerWindow 标记为函数局部变量，
+                        # 非 tab_manager 模式下 if 块不执行 → 下方 parent 表达式 UnboundLocalError。
+                        from app.widgets.tab_manager_window import _update_tab_icon
 
-        # 🛡️ 归档项目后必须重置历史页的项目筛选（2026-10-15 修复）：
-        # 若用户此前把筛选切到了被归档的项目 X，_project_filter_by_tab 里仍残留
-        # "X"，而 X 的会话已全部归档、get_history_list("X") 恒空 → 列表永空白、
-        # 折叠头仍显示已归档的 X，只能手动点「全部项目」恢复。
-        # 面板保持展开（归档后用户可能继续归档/切换其他项目），仅让筛选
-        # 跟随窗口项目（归档当前项目时窗口已切回默认项目）；列表由结尾
-        # _refresh_project_selector 刷新，被归档项目即时消失。
-        self._history_page_follow_window_project()
+                        tm = TabManagerWindow.get_instance()
+                        if tm and self in tm._windows:
+                            idx = tm._windows.index(self)
+                            _update_tab_icon(idx, default_project)
+                    except Exception:
+                        pass
+            else:
+                self._current_history_project = self._current_project
+                self._notify_history_data_changed()
 
-        # 刷新历史面板（history 服务未就绪时为 None）
-        if self._history_popup_card is not None:
-            self._history_popup_card.refreshRequested.emit()
+            # 🛡️ 归档项目后必须重置历史页的项目筛选（2026-10-15 修复）：
+            # 若用户此前把筛选切到了被归档的项目 X，_project_filter_by_tab 里仍残留
+            # "X"，而 X 的会话已全部归档、get_history_list("X") 恒空 → 列表永空白、
+            # 折叠头仍显示已归档的 X，只能手动点「全部项目」恢复。
+            # 面板保持展开（归档后用户可能继续归档/切换其他项目），仅让筛选
+            # 跟随窗口项目（归档当前项目时窗口已切回默认项目）；列表由结尾
+            # _refresh_project_selector 刷新，被归档项目即时消失。
+            self._history_page_follow_window_project()
 
-        if count > 0:
-            InfoBar.success(
-                "归档成功",
-                f"已归档项目「{project_name}」的 {count} 个会话",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=3000,
-                position=InfoBarPosition.BOTTOM,
-            )
-        else:
-            InfoBar.success(
-                "归档成功",
-                f"已移除项目「{project_name}」（无会话）",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=3000,
-                position=InfoBarPosition.BOTTOM,
-            )
+            # 刷新历史面板（history 服务未就绪时为 None）
+            if self._history_popup_card is not None:
+                self._history_popup_card.refreshRequested.emit()
 
-        # 刷新项目选择卡片的列表
-        # 刷新历史插件内的项目选择面板（已归档项目应从列表消失）
-        self._refresh_project_selector()
+            if count > 0:
+                InfoBar.success(
+                    "归档成功",
+                    f"已归档项目「{project_name}」的 {count} 个会话",
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                    duration=3000,
+                    position=InfoBarPosition.BOTTOM,
+                )
+            else:
+                InfoBar.success(
+                    "归档成功",
+                    f"已移除项目「{project_name}」（无会话）",
+                    parent=TabManagerWindow.get_instance() or self.window(),
+                    duration=3000,
+                    position=InfoBarPosition.BOTTOM,
+                )
+
+            # 刷新项目选择卡片的列表
+            # 刷新历史插件内的项目选择面板（已归档项目应从列表消失）
+            self._refresh_project_selector()
+
+        self.history_manager.archive_project_async(project_name, on_done=_finish, cleanup_project=cleanup_project)
 
 
     def _on_export_project(self, project_name: str):

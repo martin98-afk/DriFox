@@ -239,16 +239,24 @@ class TestTeamArchiveChain:
         from app.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
+        win._is_destroyed = False
         win.history_manager = MagicMock()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {"session_id": "s1", "agent_name": "build"},
             {"session_id": "s2", "agent_name": "plan"},
         ]
-        win.history_manager.archive_sessions_by_run_id.return_value = 2
+        win.history_manager.archive_sessions_by_run_id_async.return_value = 2
         win._current_session_id = "s3"  # 非团队成员 → 不切换新会话
         win._card_manager = MagicMock()
         win._history_card = MagicMock()
         win._history_card.isVisible.return_value = True
+
+        def _fire_done(run_id, on_done=None):
+            if on_done is not None:
+                on_done(["s1", "s2"])
+            return 2
+
+        win.history_manager.archive_sessions_by_run_id_async.side_effect = _fire_done
 
         with patch("app.main_widget.InfoBar") as _mock_infobar:
             with patch("app.main_widget.create_new_session_state") as mock_state:
@@ -256,7 +264,8 @@ class TestTeamArchiveChain:
                     OpenAIChatToolWindow._on_team_archive_requested(win, "R1")
 
         win.history_manager.get_team_sessions_by_run_id.assert_called_once_with("R1")
-        win.history_manager.archive_sessions_by_run_id.assert_called_once_with("R1")
+        win.history_manager.archive_sessions_by_run_id_async.assert_called_once()
+        assert win.history_manager.archive_sessions_by_run_id_async.call_args.args == ("R1",)
         win._notify_history_data_changed.assert_called_once()
         mock_state.assert_not_called(), "非当前会话归档不应创建新会话状态"
         mock_init.assert_not_called(), "非当前会话归档不应初始化新会话"
@@ -269,12 +278,13 @@ class TestTeamArchiveChain:
         from app.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
+        win._is_destroyed = False
         win.history_manager = MagicMock()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {"session_id": "s1", "agent_name": "build"},
             {"session_id": "s2", "agent_name": "plan"},
         ]
-        win.history_manager.archive_sessions_by_run_id.return_value = 2
+        win.history_manager.archive_sessions_by_run_id_async.return_value = 2
         win._current_session_id = "s1"  # 组内成员 → 归档后切换新会话
         win.session_manager = MagicMock()
         win.backend = MagicMock()
@@ -286,13 +296,20 @@ class TestTeamArchiveChain:
         win._history_card = MagicMock()
         win._history_card.isVisible.return_value = True
 
+        def _fire_done(run_id, on_done=None):
+            if on_done is not None:
+                on_done(["s1", "s2"])
+            return 2
+
+        win.history_manager.archive_sessions_by_run_id_async.side_effect = _fire_done
+
         with patch("app.main_widget.InfoBar") as _mock_infobar:
             with patch("app.main_widget.create_new_session_state") as mock_state:
                 mock_state.return_value = {"session_manager": MagicMock(), "new_session_id": "new-1"}
                 with patch("app.main_widget.init_new_session_after_archive") as mock_init:
                     OpenAIChatToolWindow._on_team_archive_requested(win, "R1")
 
-        win.history_manager.archive_sessions_by_run_id.assert_called_once_with("R1")
+        win.history_manager.archive_sessions_by_run_id_async.assert_called_once()
         mock_state.assert_called_once(), "当前会话在组内应创建新会话状态"
         mock_init.assert_called_once(), "应初始化新会话"
         # 清理文件操作记录

@@ -1847,12 +1847,13 @@ class TestTeamMergedCard:
         from app.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
+        win._is_destroyed = False
         win.history_manager = MagicMock()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {"session_id": "s1", "agent_name": "build"},
             {"session_id": "s2", "agent_name": "plan"},
         ]
-        win.history_manager.archive_sessions_by_run_id.return_value = 2
+        win.history_manager.archive_sessions_by_run_id_async.return_value = 2
         win._current_session_id = "s3"  # 非团队成员 → 不切换新会话
         win._card_manager = MagicMock()
 
@@ -1860,7 +1861,8 @@ class TestTeamMergedCard:
             OpenAIChatToolWindow._on_team_archive_requested(win, "run-9")
 
         win.history_manager.get_team_sessions_by_run_id.assert_called_once_with("run-9")
-        win.history_manager.archive_sessions_by_run_id.assert_called_once_with("run-9")
+        win.history_manager.archive_sessions_by_run_id_async.assert_called_once()
+        assert win.history_manager.archive_sessions_by_run_id_async.call_args.args == ("run-9",)
 
     def test_on_team_member_selected_loads_record(self):
         """B-5：成员进入会话直接调 _load_session_from_record，不依赖面板 index。"""
