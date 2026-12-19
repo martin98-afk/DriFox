@@ -340,3 +340,69 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     assert cur is not None and cur.session_id == sid_a
     assert "最终回答" in [m.get("content") for m in cur.messages]
     assert mw._is_streaming is False
+
+
+def test_background_and_foreground_streams_run_concurrently(flow):
+    """并发对话：A 后台流与 B 前台流同时运行、事件互相隔离、先完成后切回。"""
+    from app.core.conversation.activity import ActivityState
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(60)
+    assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+    # A 开始流式，然后切走（A 转后台继续跑）
+    assert backend.send_message_to_engine("hi-A") is True
+    engine_a = engines[sid_a]
+    _seed_session(
+        mw, "ui-flow-b", "会话B", [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
+    )
+    flow["seeded"].add("ui-flow-b")
+    mw._switch_to_session_by_id("ui-flow-b")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-b"
+    assert engine_a.is_streaming is True
+
+    # B 前台发送：两条流并行（各自引擎、各自活动行）
+    assert backend.send_message_to_engine("hi-B") is True
+    engine_b = engines["ui-flow-b"]
+    assert engine_b.sent and engine_b.sent[0][0] == "hi-B"
+    assert engine_a.is_streaming is True and engine_b.is_streaming is True
+    assert svc.activity(sid_a) is not None and svc.activity(sid_a).state is ActivityState.RUNNING
+    assert svc.activity("ui-flow-b") is not None and svc.activity("ui-flow-b").state is ActivityState.RUNNING
+    assert mw._is_streaming is True
+
+    # 事件隔离：各自订阅者只收自己会话的 chunk
+    got_a: list = []
+    got_b: list = []
+    svc.subscribe(sid_a, lambda sid, e: got_a.append(e["type"]))
+    svc.subscribe("ui-flow-b", lambda sid, e: got_b.append(e["type"]))
+    engine_a.emit("content_received", "A-chunk")
+    engine_b.emit("content_received", "B-chunk")
+    assert got_a == ["stream_chunk"] and got_b == ["stream_chunk"]
+
+    # 前台 B 先结束：A 后台流不受影响
+    engine_b.emit("stream_finished", "B done")
+    qtbot.wait(80)
+    assert svc.activity("ui-flow-b") is None
+    assert svc.activity(sid_a) is not None and svc.activity(sid_a).state is ActivityState.RUNNING
+    assert engine_a.is_streaming is True
+    assert mw._is_streaming is False
+
+    # 切回仍在流式的 A：流式 UI 恢复；收尾后活动表清空
+    mw._switch_to_session_by_id(sid_a)
+    qtbot.wait(80)
+    assert mw._is_streaming is True
+    engine_a.emit("stream_finished", "A done")
+    qtbot.wait(100)
+    assert svc.activity(sid_a) is None
+    assert svc.list_active() == []
+    assert mw._is_streaming is False
