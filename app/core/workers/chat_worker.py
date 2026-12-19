@@ -5780,6 +5780,9 @@ class OpenAIChatWorker(QThread):
                     "current_role": "primary",
                     "is_subagent_call": False,
                     "is_team_member": is_team,
+                    # [并发] 调用方会话归属：共享 ToolExecutor 的实例级 _session_id 由
+                    # UI 切会话驱动，并发会话下会指向窗口当前会话（文件记录/hook 串台）。
+                    "session_id": str(getattr(self, "session_id", "") or ""),
                 },
             )
         except Exception as e:

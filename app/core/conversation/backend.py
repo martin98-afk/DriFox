@@ -1106,7 +1106,18 @@ class ChatBackend(QObject):
         return self._service
 
     def _on_service_release_runtime(self, session_id: str) -> None:
-        """会话运行时被服务释放（冷却/驱逐/遗忘）：清理该会话 runner 的引擎重对象。"""
+        """会话运行时被服务释放（冷却/驱逐/遗忘）：清理该会话 runner 的引擎重对象。
+
+        [并发] 释放钩子是 deferred 执行的：期间会话可能已被 ensure_session_runner
+        重建（有新 runtime/新 runner），此时不得把新 runner 当成旧的 pop 并 cleanup。
+        """
+        svc = self._service
+        if svc is not None:
+            try:
+                if svc.runtime_alive(session_id):
+                    return
+            except Exception:  # noqa: BLE001 - 状态查询失败按已释放继续清理
+                pass
         runner = self._session_runners.pop(session_id, None)
         if runner is None:
             return
@@ -1211,14 +1222,28 @@ class ChatBackend(QObject):
         return self._session_runners.get(str(session_id or ""))
 
     def _is_session_pinned(self, session_id: str) -> bool:
-        """运行中的会话（流式未结束）pin 住：SessionManager 不淘汰、不释放其消息体。"""
-        runner = self._session_runners.get(str(session_id or ""))
-        if runner is None:
-            return False
-        try:
-            return bool(getattr(runner, "busy", False))
-        except Exception:  # noqa: BLE001 - 状态读取失败按未 pin 处理
-            return False
+        """运行中的会话 pin 住：SessionManager 不淘汰、不释放其消息体。
+
+        判据 = runner 引擎在流式 或 统一服务里该会话有 running/排队请求
+        （svc 已派发但引擎还没置 is_streaming 的空窗同样 pin 住）。
+        """
+        sid = str(session_id or "")
+        runner = self._session_runners.get(sid)
+        if runner is not None:
+            try:
+                if bool(getattr(runner, "busy", False)):
+                    return True
+            except Exception:  # noqa: BLE001 - 状态读取失败继续看服务态
+                pass
+        svc = self._service
+        if svc is not None:
+            try:
+                snap = svc.snapshot(sid) or {}
+                if snap.get("running") or snap.get("queued"):
+                    return True
+            except Exception:  # noqa: BLE001 - 服务快照失败按未 pin 处理
+                pass
+        return False
 
     def session_snapshot(self, session_id: str) -> dict:
         """取统一服务快照（活动表行 / 运行态 / 挂起交互载荷）；失败返回空 dict。"""

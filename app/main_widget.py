@@ -22609,7 +22609,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             logger.info(f"[ActionQueue] drain 开始 wid={wid} actions={pending}")
             handlers = {
-                "interrupt": lambda p: self._stop_stream_for_actions(),
+                "interrupt": self._handle_action_interrupt,
                 "new": self._handle_action_new,
                 "send": self._handle_action_send,
                 # #10：一句话组队——开窗（TOCTOU 二次过滤后批量拉起）+ leader 分组/watcher
@@ -22620,6 +22620,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.info(f"[ActionQueue] drain 结束 已执行 {done}/{len(pending)} 个")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ActionQueue] 动作队列执行失败: {e}")
+
+    def _handle_action_interrupt(self, payload: dict):
+        """动作队列的 interrupt：入队带了发起会话且已不是当前会话 → 定向停该会话。"""
+        expected = str((payload or {}).get("expected_session_id") or "")
+        if expected and not self._action_session_matches(payload or {}):
+            # [并发] 动作发起会话已不在前台：按会话定向停它自己的 run，不得误停当前会话
+            try:
+                from app.core.conversation.service import ConversationService
+
+                svc = ConversationService.get_instance()
+                snap = svc.snapshot(expected) or {}
+                if snap.get("running") or snap.get("queued"):
+                    svc.stop(expected)
+            except Exception:  # noqa: BLE001 - 定向停流失败不拦后续动作
+                logger.exception(f"[ActionQueue] 后台会话定向 interrupt 失败 {expected[:8]}")
+            return
+        self._stop_stream_for_actions()
 
     def _drain_team_spawn(self, payload: dict):
         """动作队列的团队开窗：角色 TOCTOU 二次过滤后批量拉起（#10）

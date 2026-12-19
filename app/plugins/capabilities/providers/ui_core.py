@@ -1090,12 +1090,32 @@ def _session_control(host: Any):
 
     def interrupt(*, window_id="", expected_session_id="") -> bool:
         if window_id or expected_session_id:
-            target = _live_session(window_id, expected_session_id)
-            if not target or not target._is_streaming:
+            # [并发] 定向中断：按 session_id 经统一服务停止该会话的 run；
+            # 不得调 window._on_stop_clicked（那只停窗口当前会话，会误停用户眼前的会话）。
+            if not expected_session_id:
                 return False
-            target._on_stop_clicked()
-            return True
-        return queue.enqueue(wid, "interrupt", {})
+            target = _live_session(window_id, expected_session_id)
+            if not target:
+                return False
+            try:
+                from app.core.conversation.service import ConversationService
+
+                svc = ConversationService.get_instance()
+                snap = svc.snapshot(str(expected_session_id)) or {}
+                if not snap.get("running") and not snap.get("queued"):
+                    return False
+                return bool(svc.stop(str(expected_session_id)))
+            except Exception:  # noqa: BLE001 - 服务不可用按失败返回
+                return False
+        # 无定向：入队（带出入队时会话 id，drain 时按该会话校验/定向停流）
+        payload = {}
+        try:
+            sid = str(getattr(getattr(host, "backend", None), "_ui_session_id", "") or "")
+            if sid:
+                payload["expected_session_id"] = sid
+        except Exception:  # noqa: BLE001 - 拿不到 sid 保持空 payload（旧语义）
+            payload = {}
+        return queue.enqueue(wid, "interrupt", payload)
 
     def new_session(title: str = "", *, window_id="", expected_session_id="") -> bool:
         payload = {"title": str(title or "").strip()}

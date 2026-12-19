@@ -835,8 +835,10 @@ class ToolExecutor:
             return ToolResult(False, error="已审批的工具与调用目标不一致")
 
         # 🔒 线程安全：捕获当前 session_id/call_id 到局部变量（后续使用局部变量而非实例变量）
+        # [并发] 优先用调用方（worker）传入的 hook_context.session_id：共享 ToolExecutor 的
+        # 实例级 _session_id 由 UI 切会话驱动，并发会话下会指向窗口当前会话（串台）。
         with self._lock:
-            local_session_id = self._session_id
+            local_session_id = (hook_context or {}).get("session_id") or self._session_id
             local_call_id = call_id or self._call_id
 
         logger.debug(f"[ToolExecutor] Executing tool: {tool_name}, args: {_brief_args(args)}")
