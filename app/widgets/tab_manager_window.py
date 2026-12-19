@@ -478,22 +478,6 @@ def _update_tab_icon(tab_idx: int, project: str):
         pass
 
 
-def _get_window_session_title(win) -> str:
-    """获取窗口当前会话标题（topic_summary or name），失败返回空串。
-
-    用于团队窗口：Tab 标题保持会话标题，角色名只进胶囊。
-    """
-    try:
-        sm = getattr(win, "session_manager", None)
-        if sm is None:
-            return ""
-        session = sm.get_current_session()
-        if session is None:
-            return ""
-        return session.topic_summary or session.name or ""
-    except Exception:
-        return ""
-
 
 class _DockSideWrapper(QWidget):
     """LEFT/RIGHT 停靠区侧 wrapper：子控件 visibility 联动 wrapper 与 splitter 大小
@@ -6787,22 +6771,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception as e:
                 logger.warning(f"[TabManagerWindow] 新建项目失败: {e}")
 
-    def find_session_window(self, session_id: str):
-        """返回承载 session_id 的唯一对话视图（当前绑定 / 待载目标）。"""
-        if not session_id:
-            return None
-        view = self._single_view()
-        if view is None:
-            return None
-        if self._current_view_session_id() == session_id:
-            return view
-        pending = getattr(view, "_target_session_record", None)
-        if isinstance(pending, dict) and str(pending.get("session_id") or "") == session_id:
-            return view
-        if str(getattr(view, "_loading_session_id", "") or "") == session_id:
-            return view
-        return None
-
     def activate_session_window(self, session_id: str) -> bool:
         """把唯一对话视图绑定到 session_id（已绑定则 no-op）。返回是否成功。"""
         if not session_id or self._single_view() is None:
@@ -6886,10 +6854,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         self._install_draft_window(window)
 
-    def _create_draft_window(self, source_window, project=None):
-        """单窗口化：不再新建窗口实例——「新建对话」复用唯一对话视图。"""
-        view = self._single_view() or source_window
-        return view if view is not None else None
     def _install_draft_window(self, window) -> None:
         """把窗口挂成唯一新建页草稿：只进内容区，不进标签列表。"""
         from app.utils.config import Settings
@@ -7170,45 +7134,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     open_dict[card_id] = new_title
                     self.titleBar.set_tab_text(card_id, new_title)
                 self.titleBar.set_tab_badge(card_id, parse_sidebar_badge(getattr(info, "metadata", None)))
-
-    @staticmethod
-    def _create_fake_page():
-        """创建一个临时的 FakePage 用于窗口初始化（与 main.py 类似）"""
-        from PyQt5.QtWidgets import QWidget
-
-        class FakePage(QWidget):
-            def __init__(self):
-                super().__init__()
-                self.cfg = Settings.get_instance()
-
-            def isActiveWindow(self):
-                return True
-
-            @property
-            def workflow_name(self):
-                return "tab_manager"
-
-            @property
-            def global_variables_changed(self):
-                class FakeSignal:
-                    def connect(self, *args, **kwargs):
-                        pass
-
-                return FakeSignal()
-
-            def setUpdatesEnabled(self, enabled):
-                pass
-
-            def update(self):
-                pass
-
-            def show_splitter(self):
-                pass
-
-            def hide_splitter(self):
-                pass
-
-        return FakePage()
 
     # ── 几何持久化（简化版）──
 

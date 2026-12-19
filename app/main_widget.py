@@ -2450,12 +2450,6 @@ class OpenAIChatToolWindow(ToolWindow):
 
         return {}
 
-    def _get_current_session_messages_for_tools(self) -> List[Dict[str, Any]]:
-        session = self.session_manager.get_current_session()
-        if not session:
-            return []
-        return list(session.messages or [])
-
     def _model_overrides_for(self, provider_name: str, model_name: str) -> Dict:
         """按「provider_name||模型名」取 llm_model_overrides（兼容旧纯模型名 key）。"""
         cfg = getattr(self, "cfg", None)
@@ -14237,9 +14231,6 @@ class OpenAIChatToolWindow(ToolWindow):
             self.__dict__["_detach_stats"] = stats
         stats[key] = stats.get(key, 0) + 1
 
-    def detach_stats(self) -> dict:
-        return dict(self.__dict__.get("_detach_stats") or {})
-
     def _batch_fully_rendered(self, cards: list) -> bool:
         """批次内所有存活卡片是否都已完成懒渲染**且高度已落定**。
 
@@ -23851,14 +23842,6 @@ class OpenAIChatToolWindow(ToolWindow):
         """/clear 命令：清空当前会话的所有消息（重新显示欢迎页）"""
         self._on_clear_shortcut()
 
-    def _refresh_command_card_detail(self, cmd_name: str):
-        """强制刷新命令卡的 detail 模式参数视图"""
-        if not hasattr(self, "_command_card"):
-            return
-        card = self._command_card
-        if card.is_detail_mode and card.detail_cmd_name == cmd_name:
-            card._refresh_detail_view()
-
     def _on_tool_result_received(self, tool_call_id: str, tool_name: str, arguments: dict, result: Any):
         if getattr(self, "_is_destroyed", False):
             return
@@ -24753,25 +24736,6 @@ class OpenAIChatToolWindow(ToolWindow):
         from app.core.conversation.message_merge import max_message_ts_ms
 
         return max_message_ts_ms(messages, window)
-
-    @staticmethod
-    def _worker_message_key(message: Dict[str, Any]):
-        """返回可跨 worker 快照匹配的消息键。
-
-        worker 运行期间会持有一份会话副本。UI 线程可能同时追加插话或内部
-        投递，收尾时不能再用整表覆盖真实会话。用户轮次和可靠投递都有稳定
-        ID，老消息没有 ID 时用时间戳和正文作有限兜底。
-        """
-        from app.core.conversation.message_merge import worker_message_key
-
-        return worker_message_key(message)
-
-    @staticmethod
-    def _worker_message_fingerprint(message: Dict[str, Any]):
-        """为没有稳定 ID 的消息生成可比较指纹。"""
-        from app.core.conversation.message_merge import worker_message_fingerprint
-
-        return worker_message_fingerprint(message)
 
     @classmethod
     def _merge_worker_messages(
@@ -25968,16 +25932,6 @@ class OpenAIChatToolWindow(ToolWindow):
             messages=list(session.messages),
             fallback=title_source[:_TITLE_FALLBACK_MAX_CHARS],
         )
-
-    def _on_project_label_clicked(self, event):
-        """项目名文字点击 — 展开/收起历史会话插件卡里的项目选择面板
-
-        文件夹 icon 是 TransparentToolButton（clicked 直接接
-        ``_toggle_project_selector_panel``），文字仍是 _ElidedLabel、只能靠
-        事件拦住鼠标按下，故拆出同一个语义核心供两条入口共用。
-        """
-        event.accept()
-        self._toggle_project_selector_panel()
 
     def _toggle_project_selector_panel(self):
         """项目卡可见时再点 = 收起并关整卡；不可见时打开并展开项目选择。"""
