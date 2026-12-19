@@ -54,7 +54,8 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
             assert Colors.CONTENT_BG in plugin.styleSheet()
             assert plugin._content.palette().window().color() == card_container_surface_color(246)
             assert Colors.TEXT_PRIMARY in settings.personalInfoPage.styleSheet()
-            assert Colors.TEXT_MUTED in tm.workbench_panel._empty_page._hint.styleSheet()
+            start_page = next(iter(tm.workbench_panel._start_tabs.values()))
+            assert theme_manager.get_current_colors()["text_primary"] in start_page._theme_css
             assert Colors.TEXT_PRIMARY in host._file_mention_card._crumb_labels[-1].styleSheet()
 
             for widget, alpha in (
@@ -104,7 +105,7 @@ def test_open_file_tree_and_workspace_update_in_place(ui_app, qtbot, monkeypatch
         editor.setText("保留草稿")
         panel.sync_plugin_pages([tab])
         tm.set_workbench_visible(True, animate=False)
-        assert panel.set_current_tab_by_id("file-tree")
+        assert panel.open_plugin_page("file-tree")
         tree = panel._plugin_widgets["file-tree"]
         qtbot.waitUntil(lambda: tree.isVisible() and editor.isVisible())
         path = str(Path(__file__).resolve())
@@ -130,6 +131,7 @@ def test_open_file_tree_and_workspace_update_in_place(ui_app, qtbot, monkeypatch
     finally:
         if tree := panel._plugin_widgets.get("file-tree"):
             tree._close_global_preview()
+            panel._close_plugin_tab("file-tree")
         tm._content_area.setCurrentWidget(original_widget)
         workspace._destroy_page("theme-editor")
         tm.set_workbench_visible(was_visible, animate=False)

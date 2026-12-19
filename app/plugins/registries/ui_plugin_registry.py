@@ -4085,7 +4085,7 @@ class UIPluginRegistry:
             )
             return
         try:
-            closed = panel.close_card_tab(card_id)
+            closed = panel.close_card_tab(card_id, user=True)
         except Exception:
             logger.exception(
                 "[UIPluginRegistry] panel.close_card_tab 异常，页签摘除中断 (card_id=%s)", card_id

@@ -237,6 +237,7 @@ class CustomTabButton(QWidget):
         *,
         closable: bool = False,
         icon_path: str = "",
+        icon_provider: Optional[Callable[[], QIcon]] = None,
         indicator_managed: bool = False,
         font_size: Optional[int] = None,
     ):
@@ -265,9 +266,14 @@ class CustomTabButton(QWidget):
         layout.setContentsMargins(11, 0, 4 if closable else 11, 0)
         layout.setSpacing(2)
         self._icon_label: Optional[QLabel] = None
-        if icon_path:
+        self._icon_path = icon_path
+        self._icon_provider = icon_provider
+        #: 是否需要管图标像素（icon_path / icon_provider）。SidebarPageButton
+        #: 自建图标标签（插件图标解析 + 激活染色），不参与这里的图标刷新。
+        self._icon_managed = bool(icon_path or icon_provider is not None)
+        if self._icon_managed:
             self._icon_label = QLabel(self)
-            self._icon_label.setPixmap(QIcon(icon_path).pixmap(14, 14))
+            self._refresh_icon()
             self._icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             layout.addWidget(self._icon_label)
         self._label = QLabel(text, self)
@@ -545,6 +551,7 @@ class CustomTabButton(QWidget):
         不重置动画进度——主题切换时保持当前 hover/active 视觉状态。
         """
         self._apply_label_color()
+        self._refresh_icon()
         self._apply_badge_style()
         if self._close_btn is not None:
             self._close_btn.setStyleSheet(
@@ -554,6 +561,19 @@ class CustomTabButton(QWidget):
                 f" background: {Colors.HOVER_BG}; }}"
             )
         self.update()
+
+    def _refresh_icon(self) -> None:
+        """刷新页签图标像素（icon_path / icon_provider；主题切换后重取）"""
+        if not getattr(self, "_icon_managed", False) or self._icon_label is None:
+            return
+        try:
+            icon = self._icon_provider() if self._icon_provider is not None else QIcon(self._icon_path)
+        except Exception:  # noqa: BLE001 - 图标异常不拖垮页签条
+            icon = None
+        if icon is None or icon.isNull():
+            self._icon_label.clear()
+            return
+        self._icon_label.setPixmap(icon.pixmap(14, 14))
 
     #: 文字色插值量化步长：1/64 色阶肉眼无差，量化后进度不变就不重设 QSS。
     COLOR_STEPS = 64

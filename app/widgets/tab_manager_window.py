@@ -2513,29 +2513,27 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 logger.exception("[Workbench] 处理工作目录变更失败")
 
     def open_workbench_tab(self, page_id: str) -> bool:
-        """展开工作台并定位到指定页签 id（插件工作台页命令的统一直达入口）
+        """展开工作台并打开指定插件页（插件工作台页命令的统一直达入口）
 
-        与 ``open_workbench_history`` 的差异：本方法
-        不感知具体页语义（不触发任何懒构建），只做「展开 + 按 id 切页」，因此
+        浏览器式语义：已打开 → 切到该页签；未打开 → 加载到当前开始页页签
+        （当前不是开始页时新开一个页签）。本方法不感知具体页语义，
         可被任意插件页命令（``register_workbench_tab`` 联动注册的 ``/{page_id}``）复用。
 
         Args:
-            page_id: 工作台页签 id（如 "worktree-manager" / "history-manager" / 插件自定义 page_id）
+            page_id: 工作台插件页 id（如 "file-tree" / 插件自定义 page_id）
 
         Returns:
-            True 表示页签存在并已切换；False 表示面板不可用或当前无此页签
+            True 表示插件页已打开/激活；False 表示面板不可用或插件未注册
         """
         panel = getattr(self, "workbench_panel", None)
         if panel is None:
             return False
-        # 隐藏期间新注册的页可能尚未挂载；先挂载再按 id 定位。
         if not self.is_workbench_visible():
             self.set_workbench_visible(True)
-            if panel._tab_id_index(page_id) is None:
-                self.refresh_workbench()
-        else:
-            self.refresh_workbench()
-        return panel.set_current_tab_by_id(page_id, user=True)
+        # 同步注册表（含首开尚未 reconcile 的情形）并按窗口记忆定页；
+        # 随后 open_plugin_page 对未打开的插件页会直接加载到当前开始页。
+        self.refresh_workbench()
+        return panel.open_plugin_page(page_id, activate=True)
 
     def open_workbench_history(self) -> None:
         """打开会话历史（已迁对话区左侧停靠区的常驻浮动卡）

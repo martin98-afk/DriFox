@@ -78,11 +78,12 @@ def test_projection_restore_keeps_card_hidden(qtbot, tm_window):
                 label="常驻页",
                 widget_class=_QW,
                 plugin_name="tp",
-                metadata={"order_hint": 0, "default_landing": True},
+                metadata={"order_hint": 0},
             )
         ]
     )
-    assert panel.set_current_tab_by_id("home", user=True)
+    # 当前页签是卡片（非开始页）→ 常驻插件页追加为新页签并激活
+    assert panel.open_plugin_page("home", activate=True)
     qtbot.waitUntil(lambda: panel._stack.currentWidget() is panel.get_plugin_page("home"))
 
     # 3) 切到其他对话 tab：投影摘除卡片

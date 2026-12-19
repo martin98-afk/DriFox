@@ -1268,7 +1268,7 @@ class _FakeWorkbenchPanel:
         if activate:
             self._current = self._tab_ids.index(card_id)
 
-    def close_card_tab(self, card_id):
+    def close_card_tab(self, card_id, *, user=False):
         self.closed.append(card_id)
         if card_id not in self._cards:
             return False
