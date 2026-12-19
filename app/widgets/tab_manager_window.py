@@ -1267,6 +1267,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _sm_t0 = _sm_time.perf_counter()
 
         self._windows: List = []  # List[OpenAIChatToolWindow]
+        # 唯一新建页草稿（未发送消息的新建态）：不进 _windows / 左侧标签列表，
+        # 发送第一条消息时 promote_draft 转正为普通标签页
+        self._draft_window = None
+        self._draft_active: bool = False
         # 最近一次顶部 tab 激活变化推断出的滑动方向（+1/-1/0）：
         # 点击切换时按 old/new 在 titleBar 的位置差缓存，切页消费后清零；
         # 无事件路径（关卡补位、程序切换）消费时端点兜底（开卡 +1 / 回对话 -1）
@@ -1444,11 +1448,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             from app.core.local_service import LLMAPIService
 
             def _active_main_widget():
-                idx = self._tab_panel.active_index if self._tab_panel is not None else -1
-                if 0 <= idx < len(self._windows):
-                    w = self._windows[idx]
-                    if w is not None and not getattr(w, "_is_destroyed", False):
-                        return w
+                w = self.get_current_window()
+                if w is not None and not getattr(w, "_is_destroyed", False):
+                    return w
                 return None
 
             self._api_session_handler = APISessionHandler(_active_main_widget)
@@ -5484,6 +5486,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if existing >= 0 and existing < len(self._windows):
             return existing
 
+        # 草稿转正：出草稿态再由下面的常规流程补 Tab 行/信号绑定
+        if window is getattr(self, "_draft_window", None):
+            self._draft_window = None
+            self._draft_active = False
+            try:
+                window._is_new_chat_draft = False
+            except Exception:
+                pass
+
         if getattr(window, "_workbench_visible_memory", None) is None:
             window._workbench_visible_memory = bool(Settings.get_instance().ui_workbench_visible.value)
         self._windows.append(window)
@@ -5503,7 +5514,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         window.setUpdatesEnabled(False)
         try:
             # 添加到 QStackedWidget（从索引 1 开始，0 是空状态页）
-            stack.addWidget(window)
+            # 草稿窗口已在栈中（_install_draft_window 挂入），转正时不重复添加
+            try:
+                _in_stack = stack.indexOf(window) >= 0
+            except Exception:
+                _in_stack = False
+            if not _in_stack:
+                stack.addWidget(window)
 
             # 获取初始标题：优先用项目名，其次窗口标题，最后默认
             project = getattr(window, "_current_project", None) or ""
@@ -6002,6 +6019,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         if window is None:
             return
+        if window is getattr(self, "_draft_window", None):
+            self._draft_window = None
+            self._draft_active = False
         self._disconnect_window_signals(window)
 
     def _close_window_at(self, idx: int):
@@ -6076,11 +6096,19 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             window.deleteLater()
         except Exception as e:
             logger.error(f"[TabManager] 释放窗口对象树失败: {e}")
-        # 如果所有窗口都被移除，显示空状态页
+        # 如果所有窗口都被移除：有唯一新建页草稿则回到新建态，否则显示空状态页
         if not self._windows:
             self._tab_switch_seq += 1
             self.set_workbench_visible(False, animate=False)
             self._sync_plugin_titlebar_tabs()
+            draft = self._draft_window_alive()
+            if draft is not None:
+                try:
+                    self._activate_draft(draft)
+                except Exception as e:
+                    logger.warning(f"[TabManager] 回到唯一新建页失败: {e}")
+                self.tabCountChanged.emit(len(self._windows))
+                return
             try:
                 self._content_area.widget(0).show()
             except Exception:
@@ -6115,12 +6143,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self.tabCountChanged.emit(len(self._windows))
 
     def get_current_window(self):
-        """获取当前选中的窗口"""
+        """获取当前选中的窗口（含唯一新建页草稿）"""
         # 两阶段构造壳期 _tab_panel 未建（complete_construction 前），防属性缺失
         _panel = getattr(self, "_tab_panel", None)
         idx = _panel.active_index if _panel is not None else -1
         if 0 <= idx < len(self._windows):
             return self._windows[idx]
+        if getattr(self, "_draft_active", False):
+            draft = self._draft_window_alive()
+            if draft is not None:
+                return draft
         return None
 
     def _build_ui_context(self) -> "Dict[str, Any]":
@@ -6190,6 +6222,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def _on_tab_selected(self, index: int):
         if 0 <= index < len(self._windows):
+            self._draft_active = False
+            self._apply_active_window_switch(self._windows[index], index)
+
+    def _apply_active_window_switch(self, win, index: int):
+        """切换到目标窗口（普通标签页或唯一新建页草稿）：内容区/浮动卡/工作台/标题同步。
+
+        index 为 Tab 索引；唯一新建页草稿不在 _windows 中，传 -1。
+        """
+        if win is not None:
             # ★ 切页保宽：工作台显隐是 per-tab 记忆，切页瞬切会重分配 splitter
             #   空间，窗口放不下时左栏被压窄且 TabPanel 同步折叠；切回后释放的
             #   空间全归对话区，左栏宽度被永久污染（挤压自动展开要求窗口总宽
@@ -6233,7 +6274,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             seq = self._tab_switch_seq
             self._dismiss_workbench_preview()
             self._wb_collapsed_by_squeeze = False
-            win = self._windows[index]
             # [ANIM #A4] 用户点击页签走淡出过渡；程序化/启动恢复直接切页。
             pages = getattr(self, "_workspace_page_host", None)
             if pages:
@@ -6776,27 +6816,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 logger.warning(f"[TabManagerWindow] 刷新历史会话卡失败: {e}")
 
     def _on_new_session_in_workspace(self, project: str, worktree_path: str):
-        """工作区树：在指定项目 + 工作树下新建对话页
+        """工作区树：在指定项目 + 工作树下进入新建页（唯一草稿，发送后才出标签页）
 
-        spawn_tab(project=...) 只切窗口的 _current_project，工作树由窗口的
+        project 落到草稿窗口的 _current_project，工作树由窗口的
         _current_workdir[project] 单独维护，必须显式切（_switch_to_worktree 幂等）。
         """
         from loguru import logger
 
         source = self.get_current_window()
-        if source is None:
-            self._on_new_tab_requested()
-            return
         project = (project or "").strip() or getattr(source, "_current_project", "") or "默认项目"
-        new_window = self.spawn_tab(source, new_session=True, project=project)
+        worktree_path = (worktree_path or "").strip()
+        try:
+            new_window = self.enter_new_chat(project=project, worktree_path=worktree_path)
+        except Exception as e:
+            logger.warning(f"[TabManagerWindow] 工作区新建对话页失败: {e}")
+            return
         if new_window is None:
             return
-        worktree_path = (worktree_path or "").strip()
-        if worktree_path and hasattr(new_window, "_switch_to_worktree"):
-            try:
-                new_window._switch_to_worktree(worktree_path)
-            except Exception as e:
-                logger.warning(f"[TabManagerWindow] 切换到工作树失败: {e}")
 
     def _on_new_project_requested(self):
         """工作区树「工作区」标题行 + ：新建项目（名称 + 源文件夹卡片）
@@ -6867,41 +6903,203 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if panel is not None and getattr(panel, "current_mode", lambda: "list")() == "tree":
             self.refresh_workspace_tree()
 
+    # ── 唯一新建页草稿（未发送的新建态，不占标签页）──
+
+    def _draft_window_alive(self):
+        """返回存活的草稿窗口；已销毁时清掉引用。"""
+        draft = getattr(self, "_draft_window", None)
+        if draft is None:
+            return None
+        try:
+            if _sip.isdeleted(draft):
+                self._draft_window = None
+                self._draft_active = False
+                return None
+        except Exception:
+            pass
+        return draft
+
+    def adopt_draft_window(self, window) -> None:
+        """启动首窗挂为唯一新建页草稿（不占左侧标签，发消息后才生成标签页）。"""
+        if window is None:
+            return
+        self._install_draft_window(window)
+
+    def _create_draft_window(self, source_window, project=None):
+        """创建草稿窗口实例（复用 _build_new_window 的上下文复制逻辑）。
+
+        尚未挂入内容区，也不加入 _windows / 标签列表；由 _install_draft_window 挂载。
+        """
+        from loguru import logger
+
+        new = None
+        if source_window is not None:
+            try:
+                if not _sip.isdeleted(source_window) and getattr(source_window, "homepage", None) is not None:
+                    new = self._build_new_window(source_window, project=project)
+            except Exception as e:
+                logger.warning(f"[TabManagerWindow] 创建新建页草稿失败（走基础创建）: {e}")
+                new = None
+        if new is None:
+            from app.main_widget import OpenAIChatToolWindow
+
+            fake_page = self._create_fake_page()
+            new = OpenAIChatToolWindow(fake_page)
+            if project:
+                try:
+                    new._current_project = project
+                    if getattr(new, "backend", None):
+                        new.backend._current_project = project
+                    if getattr(new.backend, "tool_executor", None):
+                        new.backend.tool_executor.set_current_project(project)
+                    if hasattr(new, "_project_label"):
+                        new._project_label.setText(project)
+                    if hasattr(new, "_refresh_project_branch_style"):
+                        new._refresh_project_branch_style()
+                except Exception:
+                    pass
+        try:
+            new._skip_restore_history = True
+            new._is_new_chat_draft = True
+        except Exception:
+            pass
+        return new
+
+    def _install_draft_window(self, window) -> None:
+        """把窗口挂成唯一新建页草稿：只进内容区，不进标签列表。"""
+        from app.utils.config import Settings
+
+        if getattr(window, "_workbench_visible_memory", None) is None:
+            window._workbench_visible_memory = bool(Settings.get_instance().ui_workbench_visible.value)
+        stack = getattr(self, "_content_area", None)
+        if stack is not None:
+            try:
+                if stack.indexOf(window) < 0:
+                    stack.addWidget(window)
+            except Exception:
+                pass
+        self._draft_window = window
+        try:
+            window._is_new_chat_draft = True
+        except Exception:
+            pass
+        try:
+            window.destroyed.connect(self._on_window_destroyed)
+        except Exception:
+            pass
+        self._activate_draft(window)
+        try:
+            # 与 add_window 同口径通知监听者（工作区树等）刷新
+            self.tabCountChanged.emit(len(self._windows))
+        except Exception:
+            pass
+
+    def _activate_draft(self, draft) -> None:
+        """显示唯一新建页草稿（不占 Tab 行：取消左侧标签高亮）。"""
+        if draft is None:
+            return
+        try:
+            if _sip.isdeleted(draft):
+                return
+        except Exception:
+            pass
+        self._draft_window = draft
+        self._draft_active = True
+        if not getattr(self, "_construction_completed", False) or getattr(self, "_tab_panel", None) is None:
+            return
+        try:
+            self._tab_panel.set_active_index(-1)
+        except Exception:
+            pass
+        with self._suppress_fade_activation():
+            self._apply_active_window_switch(draft, -1)
+        if not self.isVisible():
+            self.show()
+
+    def promote_draft(self, window) -> int:
+        """草稿发出首条消息 → 转正为普通标签页（加入 _windows + 左侧列表）。"""
+        draft = getattr(self, "_draft_window", None)
+        if window is None or draft is not window:
+            return -1
+        self._draft_window = None
+        self._draft_active = False
+        try:
+            window._is_new_chat_draft = False
+        except Exception:
+            pass
+        return self.add_window(window)
+
+    def enter_new_chat(
+        self,
+        *,
+        temp_scope: bool = False,
+        project: "str | None" = None,
+        worktree_path: "str | None" = None,
+    ):
+        """进入唯一的新建页草稿（不发消息就不创建标签页）。
+
+        - 全应用只保留一份草稿：重复点击「新建对话 / 新建临时对话页」都回到它，
+          输入框内容原样保留；
+        - temp_scope 决定草稿的临时态（按最后一次入口切换普通 ↔ 临时）；
+        - project / worktree_path：工作区树「在此新建对话页」指定的目标上下文。
+        """
+        from loguru import logger
+
+        try:
+            draft = self._draft_window_alive()
+            if draft is None:
+                source = self.get_current_window()
+                draft = self._create_draft_window(source, project=project)
+                if draft is None:
+                    return None
+                self._install_draft_window(draft)
+            elif project:
+                cur_project = getattr(draft, "_current_project", "") or ""
+                if project != cur_project and hasattr(draft, "_on_project_selected"):
+                    try:
+                        draft._on_project_selected(project)
+                    except Exception as e:
+                        logger.warning(f"[TabManagerWindow] 草稿切换项目失败: {e}")
+            worktree_path = (worktree_path or "").strip()
+            if worktree_path and hasattr(draft, "_switch_to_worktree"):
+                try:
+                    draft._switch_to_worktree(worktree_path)
+                except Exception as e:
+                    logger.warning(f"[TabManagerWindow] 草稿切换工作树失败: {e}")
+            # 临时态按最后一次入口切换（普通 ↔ 临时，草稿窗口复用不重建）
+            if hasattr(draft, "set_temp_scope"):
+                try:
+                    draft.set_temp_scope(bool(temp_scope))
+                except Exception as e:
+                    logger.warning(f"[TabManagerWindow] 草稿切换临时态失败: {e}")
+            panel = getattr(self, "_tab_panel", None)
+            if self.get_current_window() is not draft or (panel is not None and panel.active_index != -1):
+                self._activate_draft(draft)
+            return draft
+        except Exception as e:
+            logger.warning(f"[TabManagerWindow] 进入新建页失败: {e}")
+            return None
+
     def _on_new_tab_requested(self, temp_scope: bool = False):
-        """新建窗口 — 走当前窗口的复制逻辑，复用后端状态
+        """「新建对话 / 新建临时对话页」→ 进入唯一新建页草稿（发送消息后才生成标签页）。
 
         Args:
-            temp_scope: True 时新建临时对话页（页内会话不落盘、不进历史）。
+            temp_scope: True 时草稿切换为临时会话态（页内会话不落盘、不进历史）。
         """
         # 批5 5b：壳期（首窗构造中）点击 + → 排队，ready 后由
         # _mark_first_window_ready 补执行恰一次
         if not getattr(self, "_first_window_ready", True):
             self._pending_new_tab_request = True
+            self._pending_new_tab_temp_scope = bool(temp_scope)
             return
-        current = self.get_current_window()
-        if current is not None:
-            # 从当前窗口复制（保留后端上下文）并新开标签页
-            self.spawn_tab(current, new_session=True, temp_scope=temp_scope)
-        else:
-            # 没有当前窗口时，走基础创建逻辑
-            from app.main_widget import OpenAIChatToolWindow
-
-            fake_page = self._create_fake_page()
-            new_window = OpenAIChatToolWindow(fake_page)
-            new_window._is_temp_scope = temp_scope
-            if temp_scope:
-                new_window._place_branch_widget()
-                new_window._refresh_project_branch_style()
-            self.add_window(new_window)
-            if not self.isVisible():
-                self.show()
+        self.enter_new_chat(temp_scope=temp_scope)
 
     def _mark_first_window_ready(self):
         """批5 5b：首窗就绪标记；壳期排队的 + 请求在此补执行恰一次"""
         self._first_window_ready = True
         if getattr(self, "_pending_new_tab_request", False):
             self._pending_new_tab_request = False
-            self._on_new_tab_requested()
+            self._on_new_tab_requested(bool(getattr(self, "_pending_new_tab_temp_scope", False)))
 
     # ── 批5 5a：壳期占位（首窗构造期间覆盖显示）──
 
@@ -8256,6 +8454,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 w.close()
             except Exception:
                 pass
+        draft = getattr(self, "_draft_window", None)
+        if draft is not None:
+            try:
+                draft.close()
+            except Exception:
+                pass
+        self._draft_window = None
+        self._draft_active = False
         self._windows.clear()
         self._window_to_index.clear()
         self.close()

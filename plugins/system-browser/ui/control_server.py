@@ -199,33 +199,36 @@ def _op_reload() -> dict:
 
 
 def _op_tabs() -> dict:
-    from .browser_window import _get_current_card
+    from .browser_window import _get_current_card, browser_cards
 
-    card = _get_current_card()
-    if card is None:
+    cards = browser_cards()
+    if not cards:
         return {"ok": False, "error": "浏览器未打开"}
-    tabs = []
-    for i, entry in enumerate(card._views):
-        tabs.append(
-            {
-                "index": i,
-                "title": entry.get("title", ""),
-                "url": entry.get("url", ""),
-                "active": i == card.current_index(),
-            }
-        )
-    return {"ok": True, "tabs": tabs, "active": card.current_index()}
+    current = _get_current_card()
+    active = next((i for i, card in enumerate(cards) if card.isVisible()), -1)
+    if active < 0 and current in cards:
+        active = cards.index(current)
+    tabs = [
+        {
+            "index": i,
+            "title": card.tab_title(),
+            "url": card.current_url(),
+            "active": i == active,
+        }
+        for i, card in enumerate(cards)
+    ]
+    return {"ok": True, "tabs": tabs, "active": active}
 
 
 def _op_switch_tab(index: int) -> dict:
-    from .browser_window import _get_current_card
+    from .browser_window import browser_cards
 
-    card = _get_current_card()
-    if card is None:
+    cards = browser_cards()
+    if not cards:
         return {"ok": False, "error": "浏览器未打开"}
-    if not (0 <= index < len(card._views)):
+    if not (0 <= index < len(cards)):
         return {"ok": False, "error": f"标签索引越界: {index}"}
-    card.switch_tab(index)
+    cards[index].activate()
     return {"ok": True, "index": index}
 
 
@@ -235,19 +238,19 @@ def _op_new_tab(url: str = "") -> dict:
     card = reveal_browser()
     if card is None:
         return {"ok": False, "error": "浏览器未打开"}
-    idx = card._new_tab(url)
-    return {"ok": True, "index": idx}
+    card._new_tab(url)
+    return {"ok": True}
 
 
 def _op_close_tab(index: int) -> dict:
-    from .browser_window import _get_current_card
+    from .browser_window import browser_cards
 
-    card = _get_current_card()
-    if card is None:
+    cards = browser_cards()
+    if not cards:
         return {"ok": False, "error": "浏览器未打开"}
-    if not (0 <= index < len(card._views)):
+    if not (0 <= index < len(cards)):
         return {"ok": False, "error": f"标签索引越界: {index}"}
-    card._close_tab(index)
+    cards[index]._close_card()
     return {"ok": True}
 
 

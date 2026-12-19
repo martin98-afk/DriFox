@@ -23,16 +23,8 @@ button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
 svg { width:16px; height:16px; flex-shrink:0; pointer-events:none }
 input { flex:1; min-width:0; padding:0 4px; outline:none }
 .line { display:flex; align-items:center; min-width:0 }
-.strip { height:39px; padding:5px 8px 2px; gap:3px; background:var(--wash); font-size:.9em }
-#tabs { gap:3px; overflow:auto; scrollbar-width:none; flex-shrink:1 }
-.tab { flex:0 1 186px; min-width:92px; max-width:186px; border-radius:8px; color:var(--muted); border:1px solid transparent }
-.tab.active { color:var(--ink); background:var(--surface); border-color:var(--border); box-shadow:0 1px 2px #00000009 }
-.tab>button:first-child { justify-content:flex-start; flex:1; min-width:0; height:28px; padding-right:2px }
-.tab .close { min-width:22px; height:22px; margin-right:3px; padding:0 }
-.tab svg,.close svg,#control svg,#favorites svg { width:14px; height:14px }
-.tab img.favicon { width:14px; height:14px; flex-shrink:0; object-fit:contain; border-radius:2px }
-.tab .close svg { width:12px }
-.tab span,.ellipsis,.note { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; min-width:0 }
+#control svg,#favorites svg { width:14px; height:14px }
+.ellipsis,.note { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; min-width:0 }
 #control { margin-left:auto; font-size:12px; font-weight:500; padding:0 9px; color:var(--muted) }
 #control.on,#pick.on,#share,.on { color:var(--accent); background:var(--tint) }
 #control.manual { color:var(--danger); box-shadow:inset 0 0 0 1px var(--border) }

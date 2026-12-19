@@ -868,7 +868,8 @@ class WorkbenchPanel(QWidget):
 
     def open_card_tab(
         self, card_id: str, label: str, widget: QWidget, *,
-        activate: bool = True, on_close: Optional[Callable[[], None]] = None
+        activate: bool = True, on_close: Optional[Callable[[], object]] = None,
+        plugin_name: str = "",
     ) -> None:
         """打开/激活一张卡片 tab（已存在则仅激活；同 id 换新实例则替换页内容）
 
@@ -878,7 +879,8 @@ class WorkbenchPanel(QWidget):
         本面板只负责挂载/摘除（摘除不销毁，重复打开零重建）。
 
         Args:
-            on_close: 临时页可提供自己的关闭回调；插件卡默认通知 registry。
+            on_close: 关闭回调（返回 False 则取消关闭）；插件卡默认通知 registry。
+            plugin_name: 页签图标归属的插件名（动态插件页签用；空则按卡片 id 反查）。
             activate: True（默认）= 挂载并激活为当前页，且走用户路径写入
                 per-window 页签记忆（用户主动打开卡片 = 切页，切走再切回应
                 停留在此）。False = 仅挂载/重建页签条，不改变当前页签也不
@@ -901,7 +903,12 @@ class WorkbenchPanel(QWidget):
                 entry["widget"] = widget
             entry["label"] = label
         else:
-            self._card_tabs[card_id] = {"label": label, "widget": widget, "on_close": on_close}
+            self._card_tabs[card_id] = {
+                "label": label,
+                "widget": widget,
+                "on_close": on_close,
+                "plugin_name": plugin_name,
+            }
             cur_id = self.current_tab_id()
             if activate and cur_id is not None and cur_id in self._start_tabs:
                 # 当前开始页原位加载卡片（与插件页同口径）
@@ -920,6 +927,8 @@ class WorkbenchPanel(QWidget):
             else:
                 self._append_tab(card_id, widget)
         self._card_tabs[card_id]["on_close"] = on_close
+        if plugin_name:
+            self._card_tabs[card_id]["plugin_name"] = plugin_name
         self._rebuild_tab_bar()
         if not activate:
             return
@@ -957,8 +966,9 @@ class WorkbenchPanel(QWidget):
         callback = self._card_tabs.get(card_id, {}).get("on_close")
         if callback is None:
             self.card_tab_close_requested.emit(card_id)
-        else:
-            callback()
+            return True
+        # 插件动态页签: on_close 返回 False 取消关闭（未保存确认等）
+        return callback() is not False
 
     def _on_tab_close_requested(self, tab_id: str) -> None:
         """页签 × 点击：按类型分发（卡片 / 插件 / 开始页）"""
@@ -1003,13 +1013,15 @@ class WorkbenchPanel(QWidget):
             info = self._plugin_infos.get(tab_id)
             plugin_name = getattr(info, "plugin_name", "") or ""
         elif tab_id in self._card_tabs:
-            try:
-                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+            plugin_name = self._card_tabs[tab_id].get("plugin_name", "")
+            if not plugin_name:
+                try:
+                    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-                card_info = UIPluginRegistry.get_instance().get_floating_cards().get(tab_id)
-                plugin_name = getattr(card_info, "plugin_name", "") or ""
-            except Exception:  # noqa: BLE001
-                plugin_name = ""
+                    card_info = UIPluginRegistry.get_instance().get_floating_cards().get(tab_id)
+                    plugin_name = getattr(card_info, "plugin_name", "") or ""
+                except Exception:  # noqa: BLE001
+                    plugin_name = ""
         return _plugin_icon_qicon(plugin_name)
     def _tab_specs(self) -> List[tuple]:
         """页签规格：按 _tab_order 给每个 tab 配标签（开始页 / 插件页 / 卡片页）"""

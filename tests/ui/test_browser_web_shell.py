@@ -49,7 +49,7 @@ def browser(ui_app, qtbot, monkeypatch, tmp_path):
         f"document.getElementById('search').value={json.dumps(target.as_uri())};document.getElementById('go').click()"
     )
     qtbot.waitUntil(lambda: card._current_view().title().startswith("Demo"), timeout=10000)
-    qtbot.waitUntil(lambda: not card._views[0]["loading"])
+    qtbot.waitUntil(lambda: not card._entry["loading"])
     yield card, shell
     card.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(card))
@@ -62,22 +62,27 @@ def _call(name, **args):
 
 
 def test_web_tabs_and_private_window(browser, qtbot):
+    from ui_plugin_system_browser import browser_window
     from ui_plugin_system_browser.browser_window import _get_current_card
     from ui_plugin_system_browser.incognito import open_incognito_window
 
     card, shell = browser
     view = card._current_view()
     assert view.page().webChannel() is None
-    assert shell("document.querySelectorAll('#tabs img').length") == 0
+    # 浏览器不再自带内部标签条：DOM 里没有 #tabs / .tab
+    assert shell("document.querySelectorAll('#tabs, .tab').length") == 0
     assert shell("document.getElementById('address').value") == card.current_url()
     shell("document.getElementById('star').click()")
     qtbot.waitUntil(lambda: bool(card._records.get("bookmarks")))
-    qtbot.waitUntil(lambda: card._header > 84)
     shell("document.querySelector('[data-act=new]').click()")
-    qtbot.waitUntil(lambda: card.home and len(card._views) == 2)
-    qtbot.waitUntil(lambda: shell("document.querySelectorAll('.tab').length") == 2)
-    shell("document.querySelector('.tab button').click()")
-    qtbot.waitUntil(lambda: card._current_view() is view)
+    # 新标签 = 新工作台页签（新 BrowserWindowCard），当前页切过去
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 2)
+    second = _get_current_card()
+    assert second is not card
+    assert second._wb_tab_id and second._current_view() is not view
+    # 关闭该工作台页签后，当前卡片回到原页
+    second._close_card()
+    qtbot.waitUntil(lambda: card in browser_window.browser_cards() and _get_current_card() is card)
     private = open_incognito_window(card)
     try:
         qtbot.waitUntil(lambda: private._shell.ready, timeout=15000)
@@ -298,7 +303,7 @@ def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
     card, _shell = browser
     try:
         card._navigate_to_url(f"http://127.0.0.1:{server.server_port}/login")
-        qtbot.waitUntil(lambda: not card._views[card.current_index()]["loading"])
+        qtbot.waitUntil(lambda: not card._entry["loading"])
         view = card._current_view()
         qtbot.waitUntil(lambda: "login" in view.url().toString())
         assert _run_js_sync(view, "typeof window.__drifoxFillCredentials") == "function"
@@ -397,7 +402,7 @@ def test_devtools_shows_remote_dom_console_and_network(browser, qtbot):
     card, shell = browser
     try:
         card._navigate_to_url(f"http://127.0.0.1:{server.server_port}/")
-        qtbot.waitUntil(lambda: not card._views[card.current_index()]["loading"])
+        qtbot.waitUntil(lambda: not card._entry["loading"])
         view = card._current_view()
         card.open_devtools()
         qtbot.waitUntil(

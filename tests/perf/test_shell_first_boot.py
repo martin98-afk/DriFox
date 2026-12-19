@@ -153,12 +153,15 @@ def test_new_tab_guard_queues_once(shell_env, monkeypatch):
     assert adds["n"] == 0
     assert tm._pending_new_tab_request is True, "排队标记未置位"
 
-    # ready：补执行恰一次（1 次构造 + 1 次 add_window）
+    # ready：补执行恰一次（1 次构造 + 进入唯一新建页草稿，不生成标签页）
     tm._mark_first_window_ready()
     assert len(created) == 1, f"ready 后补执行构造 {len(created)} 次（应恰一次）"
-    assert adds["n"] == 1, f"ready 后 add_window {adds['n']} 次（应恰一次）"
+    assert adds["n"] == 0, "新建页草稿不应生成标签页（add_window 应为 0 次）"
+    assert tm._draft_window is created[0], "新建请求应落到唯一新建页草稿"
     assert tm._pending_new_tab_request is False
-    # Dummy 未入栈（add_window 被 no-op），无清理残留
+    # 清理 Dummy 草稿引用，避免残留影响后续用例
+    tm._draft_window = None
+    tm._draft_active = False
 
 
 def test_close_event_minimal_when_not_ready(shell_env, monkeypatch):

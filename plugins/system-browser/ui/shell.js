@@ -60,7 +60,7 @@ function host(url) {
   catch { return url; }
 }
 const address=$("address"), panel=$("panel"), shade=$("shade");
-let bridge, state={}, current={}, active="", noticeTimer, geometry="", contextIndex=0;
+let bridge, state={}, current={}, active="", noticeTimer, geometry="";
 let records={bookmarks:[],history:[],downloads:[]}, errors={}, tools="source";
 const send=(action,value=null)=>bridge.dispatch(action, JSON.stringify(value));
 const open=name=>send("panel",name);
@@ -74,50 +74,6 @@ function layout() {
     send("layout",[top,dock]);
   }
 }
-function tabIcon(tab) {
-  if (tab.favicon) {
-    const img=document.createElement("img");
-    img.className="favicon";
-    img.src=tab.favicon;
-    img.alt="";
-    return img;
-  }
-  return icon(tab.loading?"reload":"globe");
-}
-function renderTabs() {
-  const tabs=$("tabs");
-  tabs.replaceChildren();
-  state.tabs.forEach((tab,i)=>{
-    const row=line();
-    row.className+=" tab"+(i===state.index?" active":"");
-    const title=tab.title || host(tab.url);
-    const select=button(title,null,()=>send("switch",i));
-    select.prepend(tabIcon(tab));
-    select.title=title+"\n"+tab.url;
-    select.setAttribute("role","tab");
-    select.setAttribute("aria-selected",String(i===state.index));
-    const close=tiny("关闭标签页","x",()=>send("close",i));
-    close.className="close";
-    row.append(select,close);
-    row.oncontextmenu=e=>{e.preventDefault();contextIndex=i;open("tab");};
-    row.onauxclick=e=>{if(e.button===1)send("close",i);};
-    row.onmousedown=e=>{
-      if(e.button!==0 || e.target.closest(".close")) return;
-      const x=e.clientX;
-      document.onmouseup=up=>{
-        document.onmouseup=null;
-        if(Math.abs(up.clientX-x)<10)return;
-        const to=[...tabs.children].indexOf(up.target.closest(".tab"));
-        if(to>=0 && to!==i)send("move",[i,to]);
-      };
-    };
-    tabs.append(row);
-  });
-  const selected=tabs.children[state.index];
-  if(selected && selected.offsetLeft+selected.offsetWidth>tabs.scrollLeft+tabs.clientWidth)
-    tabs.scrollLeft=selected.offsetLeft+selected.offsetWidth-tabs.clientWidth;
-  if(selected && selected.offsetLeft<tabs.scrollLeft)tabs.scrollLeft=selected.offsetLeft;
-}
 function updateControl() {
   const b=$("control");
   b.classList.toggle("manual",state.manual);
@@ -130,9 +86,9 @@ function updateControl() {
   if(active==="agent")renderPanel("agent");
 }
 function render(next) {
-  const changed=state.index!==next.index || current.url!==next.tabs[next.index].url;
+  const changed=state.url!==next.url;
   state=next;
-  current=state.tabs[state.index];
+  current=state;
   $("home").hidden=!state.home;
   $("tools").hidden=!state.tools;
   $("privacy").hidden=!state.private;
@@ -153,7 +109,6 @@ function render(next) {
   $("pick").setAttribute("aria-pressed",String(state.picking));
   if(changed || document.activeElement!==address)address.value=state.home?"":current.url;
   if(changed)$("search").value="";
-  renderTabs();
   updateControl();
   renderStar();
   layout();
@@ -236,10 +191,9 @@ function renderMenu(){
     group("已保存的密码","lock","passwords");
   }
   panel.append(el("hr"));
-  item("恢复关闭的标签","history","restore");
   item("新建隐身窗口","private","private");
   item("网页开发者工具","code","inspect");
-  item("关闭浏览器","x","quit");
+  item("关闭当前标签页","x","quit");
 }
 function recordButton(row,kind) {
   const download=kind==="downloads";
@@ -406,7 +360,7 @@ function renderPanel(name){
   active=name;
   shade.hidden=!name;
   shade.className=["find","suggest"].includes(name)?"light":"";
-  panel.className=["menu","link","tab"].includes(name)?"compact":"";
+  panel.className=["menu","link"].includes(name)?"compact":"";
   panel.style.top=panel.style.left="";
   panel.replaceChildren();
   if(name==="menu")renderMenu();
@@ -414,10 +368,6 @@ function renderPanel(name){
   if(name==="find")renderFind();
   if(name==="agent")renderAgent();
   if(name==="share")renderShare();
-  if(name==="tab"){
-    action("关闭其他标签","x",()=>send("others",contextIndex));
-    action("恢复关闭的标签","history",()=>send("restore"));
-  }
   if(["history","bookmarks","downloads"].includes(name))renderRecords(name);
 }
 function renderLink([url,x,y]){
@@ -497,7 +447,6 @@ for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>open(acti
 for(const b of document.querySelectorAll("[data-tool]"))b.onclick=()=>toolTab(b.dataset.tool);
 toolTab("source");
 shade.onmousedown=e=>{ if(e.target===shade)open(""); };
-$("tabs").onwheel=e=>{ $("tabs").scrollLeft+=e.deltaY; };
 $("go").onclick=()=>navigate($("search").value);
 for(const input of [address,$("search")])input.onkeydown=e=>{
   if(e.key==="Enter"&&!e.isComposing)navigate(input.value);

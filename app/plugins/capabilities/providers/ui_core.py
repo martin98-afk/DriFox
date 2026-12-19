@@ -316,8 +316,17 @@ def _window_current(host: Any):
     return snapshot
 
 
-def _window_workbench(host: Any):
-    """打开 / 刷新右侧工作台页，或按 key 取页面实例。"""
+def _window_workbench(host: Any, ctx: Any):
+    """打开 / 刷新右侧工作台页，管理插件自绘的动态工作台页签。
+
+    - open/page/refresh：插件登记页（register_workbench_tab）的既有语义
+    - open_tab(tab_id, title, widget, activate=True, on_close=None)：
+      在工作台打开插件自己的动态页签（一个 tab = 一个独立 widget）。
+      已存在同名 tab 时只激活并更新标题（忽略新传入的 widget）；
+      on_close 用于关闭前确认（返回 False 取消关闭）。
+    - close_tab(tab_id)：关闭自己的动态页签
+    - update_tab(tab_id, title=...)：更新页签标题（可更新本插件名下的卡片页签）
+    """
 
     def open_page(key: str) -> None:
         tm = _resolve_tab_window()
@@ -344,7 +353,35 @@ def _window_workbench(host: Any):
         if callable(fn):
             fn()
 
-    return {"open": open_page, "page": page, "refresh": refresh}
+    def open_tab(
+        tab_id: str, title: str, widget: Any = None, *, activate: bool = True, on_close: Any = None
+    ) -> bool:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().open_workbench_plugin_tab(
+            ctx.plugin, tab_id, title, widget, activate=activate, on_close=on_close
+        )
+
+    def close_tab(tab_id: str) -> bool:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().close_workbench_plugin_tab(ctx.plugin, tab_id)
+
+    def update_tab(tab_id: str, *, title: str = None) -> bool:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().update_workbench_plugin_tab(
+            ctx.plugin, tab_id, title=title
+        )
+
+    return {
+        "open": open_page,
+        "page": page,
+        "refresh": refresh,
+        "open_tab": open_tab,
+        "close_tab": close_tab,
+        "update_tab": update_tab,
+    }
 
 
 def _ui_events(host: Any, ctx: Any):
@@ -1200,8 +1237,14 @@ def _input_write(host: Any):
         area = getattr(host, "input_area", None)
         if area is not None:
             return area
-        # Tab 模式：host 是 TabManagerWindow → 活跃对话窗口
+        # Tab 模式：host 是 TabManagerWindow → 活跃对话窗口（含唯一新建页草稿）
         try:
+            getter = getattr(host, "get_current_window", None)
+            win = getter() if callable(getter) else None
+            if win is not None:
+                area = getattr(win, "input_area", None)
+                if area is not None:
+                    return area
             wins = getattr(host, "_windows", None) or []
             panel = getattr(host, "_tab_panel", None)
             idx = getattr(panel, "_active_index", 0) if panel is not None else 0

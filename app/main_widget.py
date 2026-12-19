@@ -1035,8 +1035,10 @@ class OpenAIChatToolWindow(ToolWindow):
         self._is_duplicate_window = source_window is not None
         self._source_window = source_window
         # 临时对话页标记：页内新建会话不落盘、不进历史，工作目录指向独立临时目录，
-        # 关闭时整页目录删除（由 TabManagerWindow.spawn_tab(temp_scope=True) 置位）
+        # 关闭时整页目录删除（由 TabManagerWindow.enter_new_chat(temp_scope=True) / set_temp_scope 置位）
         self._is_temp_scope: bool = False
+        # 唯一新建页草稿标记：尚未发送消息、不占标签页；首条消息发送时转正为标签页
+        self._is_new_chat_draft: bool = False
         # perf: (#6a) provider 未就绪挂起/放行标记（实例级：多窗口隔离，review #8c）。
         # waiting：_load_model_configs 入口就绪门用，回调/5s 兜底双保险消费；
         # force_pass：fire/兜底触发路径置位，就绪门消费即清——异常路径 is_ready()
@@ -4787,7 +4789,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
             # 回退到内置处理器（用于兼容旧命令或未注册的 function 命令）
             if command_name == "new":
-                self._create_new_session(close_history=True)
+                self._new_chat_action()
                 return True
             elif command_name == "new-window":
                 tm = TabManagerWindow.get_instance()
@@ -9364,7 +9366,7 @@ class OpenAIChatToolWindow(ToolWindow):
             tm = TabManagerWindow.get_instance()
             if tm is not None:
                 if index == -1:
-                    new = tm.spawn_tab(self, new_session=True)
+                    new = tm.enter_new_chat()
                 else:
                     record = self._history_popup_card.get_history_at_index(index)
                     new = tm.spawn_tab(self, session_record=record) if record is not None else None
@@ -9373,8 +9375,12 @@ class OpenAIChatToolWindow(ToolWindow):
                     return
             # 降级原行为
         if index == -1:
-            # 新建会话
-            self._create_new_session()
+            # 新建会话：进入唯一新建页草稿（发消息前不占标签页；历史页签保持）
+            tm = TabManagerWindow.get_instance()
+            if tm is not None and hasattr(tm, "enter_new_chat"):
+                tm.enter_new_chat()
+            else:
+                self._create_new_session()
         else:
             self._load_history_session_from_popup(index)
             # 🆕 加载会话 = 真切换：历史页签让位
@@ -12269,15 +12275,15 @@ class OpenAIChatToolWindow(ToolWindow):
         if close_history:
             self._close_history_panel()
 
-        # 🆕 流式保护：当前标签页正在流式输出时，新建会话改开新标签页，
-        # 不强行停止当前对话（由 TabManagerWindow.spawn_tab 承载新会话）。
+        # 🆕 流式保护：当前标签页正在流式输出时，新建会话改进入唯一新建页草稿，
+        # 不强行停止当前对话（由 TabManagerWindow.enter_new_chat 承载；发消息后才出标签页）。
         # 例外：force_in_place（团队「新建任务」）——必须就地打断并清空，
-        # 否则每个正在流式的成员窗口都会在团队框外 spawn 一个普通标签页。
+        # 否则流式中的成员窗口都会跳去新建页。
         if self._is_streaming and not force_in_place:
             tm = TabManagerWindow.get_instance()
             if tm is not None:
-                # 临时页内流式中新建会话：新 tab 继承临时属性（页内新建一律临时）
-                new = tm.spawn_tab(self, new_session=True, temp_scope=self.__dict__.get("_is_temp_scope", False))
+                # 临时页内流式中新建会话：草稿继承临时属性（页内新建一律临时）
+                new = tm.enter_new_chat(temp_scope=self.__dict__.get("_is_temp_scope", False))
                 if new is not None:
                     return
             # TabManagerWindow 未就绪则降级原行为（原地停流新建）
@@ -13113,16 +13119,73 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _select_welcome_project(self, project: str) -> None:
         if self._is_temp_scope:
-            tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
-            tm.spawn_tab(self, new_session=True, project=project)
-            return
+            # 唯一新建页草稿：项目抽屉选项目 = 退出临时态并切到该项目（不再新开标签页）
+            self.set_temp_scope(False)
         if project != self._current_project:
             self._on_project_selected(project)
         self.input_area.setFocus()
 
     def _select_welcome_temporary(self) -> None:
-        tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
-        tm.spawn_tab(self, new_session=True, temp_scope=True)
+        # 唯一新建页草稿：点「临时会话」把当前草稿切到临时态（不再新开标签页）
+        if not self._is_temp_scope:
+            self.set_temp_scope(True)
+        self.input_area.setFocus()
+
+    def set_temp_scope(self, enabled: bool) -> None:
+        """动态切换临时会话态（唯一新建页草稿在普通 ↔ 临时之间切换）。
+
+        临时态：会话不落盘、不进历史、工作目录指向 tmp-sessions/{window_id}；
+        项目抽屉胶囊显示「临时会话」，项目/分支容器隐藏。
+        草稿窗口复用不重建，输入框内容原样保留。
+        """
+        enabled = bool(enabled)
+        if bool(self._is_temp_scope) == enabled:
+            return
+        self._is_temp_scope = enabled
+        session = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+        if session is not None:
+            session.is_temp = enabled
+        if not enabled:
+            # 从临时态切回普通：清掉本窗口的整页临时目录（草稿尚未落盘，没有内容）
+            try:
+                import shutil
+
+                shutil.rmtree(
+                    str(get_app_data_dir() / "tmp-sessions" / str(getattr(self, "_window_id", ""))),
+                    ignore_errors=True,
+                )
+            except Exception:
+                pass
+            container = getattr(self, "_project_branch_container", None)
+            if container is not None:
+                container.setVisible(True)
+        # 强制下次同步重算工作目录（临时目录 ↔ 项目目录）
+        self._last_synced_wd_key = None
+        self._sync_working_directory()
+        self._place_branch_widget()
+        self._refresh_project_branch_style()
+        self._sync_dialog_title()
+
+    def _promote_draft_tab(self) -> None:
+        """唯一新建页草稿发出首条消息 → 转正为普通标签页（幂等）"""
+        if not getattr(self, "_is_new_chat_draft", False):
+            return
+        self._is_new_chat_draft = False
+        tm = TabManagerWindow.get_instance()
+        if tm is not None and hasattr(tm, "promote_draft"):
+            try:
+                tm.promote_draft(self)
+            except Exception:
+                logger.exception("[MainWidget] 草稿转正标签页失败")
+
+    def _new_chat_action(self) -> None:
+        """「新建对话」入口：进入唯一新建页草稿（发消息前不占标签页）"""
+        self._close_history_panel()
+        tm = TabManagerWindow.get_instance()
+        if tm is not None and hasattr(tm, "enter_new_chat"):
+            tm.enter_new_chat()
+            return
+        self._create_new_session(close_history=True)
 
     def _hide_welcome_cards(self):
         """从布局中移除所有欢迎卡片（widget 不删除，由 _welcome_card_cache 管理）"""
@@ -22281,8 +22344,8 @@ class OpenAIChatToolWindow(ToolWindow):
     def _on_send_clicked_inverse(self):
         """Ctrl+Enter 发送入口：繁忙时恒为设置项的另一行为
 
-        新会话（空会话）状态下发送后自动新建会话：本窗口留在原标签页继续运行，
-        新标签页以空会话承接下一个任务；新建失败不影响当前发送。
+        新会话（空会话）状态下发送后自动进入唯一新建页草稿：本窗口（草稿首条
+        消息已转正为标签页）继续运行，新建页草稿承接下一个任务；新建失败不影响当前发送。
         """
         session = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
         start_fresh = (
@@ -22297,7 +22360,7 @@ class OpenAIChatToolWindow(ToolWindow):
         tm = TabManagerWindow.get_instance()
         if tm is None:
             return
-        new = tm.spawn_tab(self, new_session=True, temp_scope=self.__dict__.get("_is_temp_scope", False))
+        new = tm.enter_new_chat(temp_scope=self.__dict__.get("_is_temp_scope", False))
         if new is not None:
             QTimer.singleShot(0, lambda: new._safe_timer_call(new._focus_input_if_active))
 
@@ -22564,6 +22627,10 @@ class OpenAIChatToolWindow(ToolWindow):
             # 保存用户消息文本指纹，用于后续区分新旧 worker 的消息
             # （当新旧 worker 用户消息数相同时，通过检查消息是否包含此文本来识别）
             self._pending_send_user_text = user_text
+
+        # 唯一新建页草稿：发出首条消息才在左侧生成对应标签页
+        if not ephemeral and not hook_event:
+            self._promote_draft_tab()
 
         self._hide_welcome_cards()
 

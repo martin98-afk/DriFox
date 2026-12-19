@@ -878,7 +878,8 @@ def main():
         chat_window = OpenAIChatToolWindow(fake_page)
         chat_window.enable_first_run_guide(_FRESH_INSTALL)
         _smark("first_chat_window", level="info")
-        tm.add_window(chat_window)
+        # 启动首窗挂为唯一新建页草稿：左侧标签列表先空着，发送首条消息才生成标签页
+        tm.adopt_draft_window(chat_window)
         tm.remove_boot_placeholder()
         tm._mark_first_window_ready()
         _probe_dump()

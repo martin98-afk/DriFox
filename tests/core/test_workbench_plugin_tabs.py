@@ -1,0 +1,125 @@
+# -*- coding: utf-8 -*-
+"""插件动态工作台页签（window.workbench.open_tab / close_tab / update_tab）回归测试。"""
+from PyQt5.QtWidgets import QWidget
+
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.widgets.workbench_panel import WorkbenchPanel
+
+
+class _Host(QWidget):
+    def __init__(self):
+        super().__init__()
+        self._window_id = "probe-win"
+        self.workbench_panel = None
+
+    def is_workbench_visible(self):
+        return True
+
+    def set_workbench_visible(self, visible):
+        pass
+
+
+def _setup(reg, panel):
+    reg._resolve_global_host = lambda: panel.parent()
+    reg._workbench_panel = lambda: panel
+    reg._show_workbench_for_plugin_tab = lambda: panel
+    reg._resolve_tab_scope = lambda: "scope-a"
+
+
+def test_open_update_close_and_scope_projection(qapp):
+    reg = UIPluginRegistry.get_instance()
+    reg.reset()
+    reg = UIPluginRegistry.get_instance()
+    host = _Host()
+    panel = WorkbenchPanel(host)
+    host.workbench_panel = panel
+    try:
+        _setup(reg, panel)
+        w1 = QWidget()
+        assert reg.open_workbench_plugin_tab("demo", "t1", "标题A", w1) is True
+        key = "plugin-tab:demo:t1"
+        assert panel.has_card_tab(key)
+        assert panel._card_tabs[key]["label"] == "标题A"
+        assert panel._card_tabs[key]["plugin_name"] == "demo"
+        assert key in reg._plugin_tabs
+        assert key in reg._plugin_tab_owners["demo"]
+        assert key in reg._plugin_tab_scopes["scope-a"]
+
+        # 同名再次打开：只更新标题/激活，不替换已有 widget
+        w2 = QWidget()
+        assert reg.open_workbench_plugin_tab("demo", "t1", "标题B", w2) is True
+        assert panel._card_tabs[key]["widget"] is w1
+        assert panel._card_tabs[key]["label"] == "标题B"
+
+        assert reg.update_workbench_plugin_tab("demo", "t1", title="标题C") is True
+        assert panel._card_tabs[key]["label"] == "标题C"
+        assert reg.update_workbench_plugin_tab("other", "t1", title="越权") is False
+        assert panel._card_tabs[key]["label"] == "标题C"
+
+        # 切到另一个对话标签页作用域：摘挂但保留 widget/定义
+        reg._resolve_tab_scope = lambda: "scope-b"
+        reg._sync_workbench_plugin_tabs_to("scope-b", panel)
+        assert not panel.has_card_tab(key)
+        assert key in reg._plugin_tabs
+        # 切回：恢复挂载
+        reg._sync_workbench_plugin_tabs_to("scope-a", panel)
+        assert panel.has_card_tab(key)
+        assert panel._card_tabs[key]["widget"] is w1
+
+        # 用户点 ×：关闭并从账本移除
+        assert panel._on_card_tab_close(key) is True
+        assert not panel.has_card_tab(key)
+        assert key not in reg._plugin_tabs
+        assert not reg._plugin_tab_owners.get("demo")
+        assert key not in reg._plugin_tab_scopes.get("scope-a", [])
+    finally:
+        host.deleteLater()
+        panel.deleteLater()
+        reg.reset()
+
+
+def test_on_close_can_veto_and_plugin_close(qapp):
+    reg = UIPluginRegistry.get_instance()
+    reg.reset()
+    reg = UIPluginRegistry.get_instance()
+    host = _Host()
+    panel = WorkbenchPanel(host)
+    host.workbench_panel = panel
+    try:
+        _setup(reg, panel)
+        w = QWidget()
+        allowed = [False]
+        assert reg.open_workbench_plugin_tab(
+            "demo", "t2", "待确认", w, on_close=lambda: allowed[0]
+        )
+        key = "plugin-tab:demo:t2"
+        # on_close 返回 False：取消关闭，页签与账本都保留
+        assert panel._on_card_tab_close(key) is False
+        assert panel.has_card_tab(key)
+        assert key in reg._plugin_tabs
+        # 允许关闭后 × 生效
+        allowed[0] = True
+        assert panel._on_card_tab_close(key) is True
+        assert not panel.has_card_tab(key)
+        assert key not in reg._plugin_tabs
+
+        # 插件主动关闭（如预览页返回按钮）不需要再确认 on_close
+        w2 = QWidget()
+        called = []
+        reg.open_workbench_plugin_tab(
+            "demo", "t3", "主动关", w2, on_close=lambda: called.append(1) or False
+        )
+        assert reg.close_workbench_plugin_tab("demo", "t3") is True
+        assert not panel.has_card_tab("plugin-tab:demo:t3")
+        assert called == []
+
+        # 插件卸载：名下动态页签统一清理
+        w3 = QWidget()
+        reg.open_workbench_plugin_tab("demo", "t4", "卸载清", w3)
+        reg.close_plugin_tabs_for_plugin("demo")
+        assert not panel.has_card_tab("plugin-tab:demo:t4")
+        assert "demo" not in reg._plugin_tab_owners
+    finally:
+        host.deleteLater()
+        panel.deleteLater()
+        reg.reset()

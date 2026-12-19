@@ -289,7 +289,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "window.workbench",
             _M,
-            "打开/刷新右侧工作台页；page(key) 取页面实例供插件对自己的页做原位操作",
+            "打开/刷新右侧工作台页、取页实例；open_tab/close_tab/update_tab 管理插件自己的动态工作台页签",
             _UI,
             value_style="value",
         ),

@@ -139,6 +139,43 @@ def test_window_workbench_page_returns_plugin_page(monkeypatch):
     assert api["page"]("other") is None
 
 
+def test_window_workbench_open_close_update_tab(monkeypatch):
+    """open_tab / close_tab / update_tab 透传到注册表并带上当前插件名。"""
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    calls = []
+    inst = UIPluginRegistry.get_instance()
+    monkeypatch.setattr(
+        inst,
+        "open_workbench_plugin_tab",
+        lambda plugin, tab_id, title, widget=None, *, activate=True, on_close=None: calls.append(
+            ("open", plugin, tab_id, title, widget, activate)
+        )
+        or True,
+    )
+    monkeypatch.setattr(
+        inst,
+        "close_workbench_plugin_tab",
+        lambda plugin, tab_id: calls.append(("close", plugin, tab_id)) or True,
+    )
+    monkeypatch.setattr(
+        inst,
+        "update_workbench_plugin_tab",
+        lambda plugin, tab_id, *, title=None: calls.append(("update", plugin, tab_id, title)) or True,
+    )
+    pool = _pool({"window.workbench"}, monkeypatch, tm=_Tm())
+    api = pool["window.workbench"]
+    widget = object()
+    assert api["open_tab"]("t1", "标题", widget, activate=False) is True
+    assert api["close_tab"]("t1") is True
+    assert api["update_tab"]("t1", title="新标题") is True
+    assert calls == [
+        ("open", "demo", "t1", "标题", widget, False),
+        ("close", "demo", "t1"),
+        ("update", "demo", "t1", "新标题"),
+    ]
+
+
 # ──────────────── ui.events ────────────────
 
 

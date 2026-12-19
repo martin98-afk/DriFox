@@ -232,7 +232,10 @@ def _session_manage(host: Any):
         return True
 
     def new() -> bool:
-        fn = getattr(host, "_create_new_session", None)
+        # 唯一新建页草稿：新建对话进入草稿（发消息前不占标签页）
+        fn = getattr(host, "_new_chat_action", None)
+        if not callable(fn):
+            fn = getattr(host, "_create_new_session", None)
         if not callable(fn):
             return False
         try:
