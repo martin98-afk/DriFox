@@ -120,7 +120,10 @@
   `get_ui_pool` 进程一份池；`_build_ui_capabilities` 走进程池）。
   测试：`tests/plugins/test_ui_registry_scope.py`、`tests/plugins/test_ui_host.py`。
   `register_window` 等插件独立窗口方法按设计保持 window_id（不改）。
-- **P4c 清理**：`TabManagerWindow._windows`、`_build_new_window`、per-window 重组件（HookManager/线程池/引擎）。
+- **P4c 清理（部分）**：已删单窗口化遗留死代码 `TabManagerWindow._build_new_window`（无调用方）。
+  `_windows` 列表（现恒 ≤1 项，仍被切页/活动条/团队路径读取）与 per-window 重组件共享
+  （HookManager/线程池/旧共享引擎）留待后续：单窗口化后 per-window 即进程一份，共享改造收益≈0
+  且与窗口生命周期耦合深；引擎已按会话 runner + 服务冷却 sweep 管理。
 
 ## 8. 未决与兼容项
 
