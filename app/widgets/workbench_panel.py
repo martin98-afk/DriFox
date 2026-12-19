@@ -291,6 +291,10 @@ class WorkbenchPanel(QWidget):
         # 页签顺序（tab_id 列表）= QStackedWidget 里 widget 的顺序：
         # 开始页 start-N / 插件页 page_id / 卡片页 card_id 共用同一命名空间
         self._tab_order: List[str] = []
+        # per-对话标签页（window_id）独立的页签集合：
+        # {scope: {"plugins": [page_id...], "has_start": bool}}，卡片页签由 registry 的 per-tab 投影另管
+        self._scope_tabs: Dict[str, Dict[str, Any]] = {}
+        self._scope: Optional[str] = None
         # 宿主窗口缓存（见 _host_window：hover 预览期间 window() 会取到浮层）
         self._host_window_ref: Optional[QWidget] = None
         # 页签记忆：None = 面板尚未打开过（首次打开默认第一个页签，之后恢复上次关闭时页签）
@@ -555,6 +559,87 @@ class WorkbenchPanel(QWidget):
             return
         self._slide.finish_now()
         self.open_start_tab(activate=True)
+
+    # ── 对话标签页作用域（per-tab 独立页签集合） ──
+
+    def switch_scope(self, scope: Optional[str]) -> None:
+        """切换工作台页签作用域（对话标签页 window_id）
+
+        每个对话标签页独立记忆自己的页签集合（打开了哪些插件页 / 是否有开始页）：
+        切走时快照当前集合，切回时恢复目标集合。新对话标签页首次进入时
+        不继承上一个标签页的打开状态——默认只有一个开始页。
+        （卡片页签由 registry 的 per-tab 投影负责，不在此处理。）
+        """
+        scope = scope or None
+        if scope == self._scope:
+            return
+        if self._scope is not None:
+            self._scope_tabs[self._scope] = self._snapshot_scope()
+        self._scope = scope
+        if scope is None:
+            return
+        state = self._scope_tabs.get(scope)
+        if state is None:
+            # 新对话标签页：不保留右侧边栏打开过的 tab，只有一个开始页
+            state = {"plugins": [], "has_start": True}
+            self._scope_tabs[scope] = state
+        self._apply_scope_state(state)
+
+    def drop_scope(self, scope: Optional[str]) -> None:
+        """对话标签页关闭：丢弃它的页签集合记忆，避免残留"""
+        if not scope:
+            return
+        self._scope_tabs.pop(scope, None)
+        if self._scope == scope:
+            self._scope = None
+
+    def _snapshot_scope(self) -> Dict[str, Any]:
+        """当前页签集合快照（只收插件页与开始页；卡片页签归 registry 管理）"""
+        return {
+            "plugins": [tid for tid in self._tab_order if tid in self._plugin_widgets],
+            "has_start": any(tid in self._start_tabs for tid in self._tab_order),
+        }
+
+    def _append_plugin_tab(self, page_id: str) -> bool:
+        """按 id 追加插件页签（不激活、不替换当前开始页）：作用域恢复用"""
+        if page_id in self._plugin_widgets:
+            return True
+        info = self._plugin_infos.get(page_id)
+        if info is None:
+            return False
+        widget = self._create_plugin_widget(info)
+        if widget is None:
+            return False
+        self._append_tab(page_id, widget)
+        self._rebuild_tab_bar()
+        return True
+
+    def _apply_scope_state(self, state: Dict[str, Any]) -> None:
+        """应用某个作用域的页签集合：先补齐目标页签，再关闭不属于目标的页签"""
+        target_plugins = [p for p in state.get("plugins", []) if p in self._plugin_infos]
+        want_start = bool(state.get("has_start", False))
+        if not target_plugins and not want_start:
+            # 空集合状态非法（面板不会没有任何页签）：回退到只有一个开始页
+            want_start = True
+
+        # 先加后删：避免中途清空 _tab_order 触发「关闭最后一页回落新开始页」
+        for pid in target_plugins:
+            if pid not in self._plugin_widgets:
+                self._append_plugin_tab(pid)
+        if want_start and self.start_tab_id() is None:
+            self.open_start_tab(activate=False)
+
+        for pid in [tid for tid in list(self._tab_order) if tid in self._plugin_widgets and tid not in target_plugins]:
+            self._close_plugin_tab(pid, user=False)
+        if not want_start:
+            for sid in [tid for tid in list(self._tab_order) if tid in self._start_tabs]:
+                self._close_start_tab(sid, user=False)
+
+        if self._tab_order:
+            cur_idx = self._logical_index
+            if cur_idx < 0 or cur_idx >= len(self._tab_order):
+                cur_idx = 0
+            self.set_current_tab(cur_idx)
 
     def _start_page_entries(self) -> List[Dict[str, Any]]:
         """开始页的插件清单：常驻右侧（workbench tab）+ 在工作台打开的右侧容器卡片。
@@ -884,7 +969,7 @@ class WorkbenchPanel(QWidget):
         elif tab_id in self._start_tabs:
             self._close_start_tab(tab_id)
 
-    def _close_start_tab(self, tab_id: str) -> None:
+    def _close_start_tab(self, tab_id: str, *, user: bool = True) -> None:
         widget = self._start_tabs.pop(tab_id, None)
         if widget is None:
             return
@@ -897,7 +982,7 @@ class WorkbenchPanel(QWidget):
         if removed_idx < 0:
             self._rebuild_tab_bar()
             return
-        self._finalize_tab_removal(removed_idx, user=True)
+        self._finalize_tab_removal(removed_idx, user=user)
 
     def has_card_tab(self, card_id: str) -> bool:
         return card_id in self._card_tabs
@@ -950,6 +1035,8 @@ class WorkbenchPanel(QWidget):
         历史页等高频路径若每次都销毁重建，按钮上的 hover/动画状态全丢，
         且延迟删除的旧按钮在事件循环繁忙期间可能留下残影（用户实测 hover
         混乱残留的主因）。"""
+        # 有开始页时「+」直接隐藏（开始页至多一个，无需再建）
+        self._new_tab_button.setVisible(self.start_tab_id() is None)
         specs = self._tab_specs()
         spec_ids = [t for t, _ in specs]
         spec_labels = [label for _, label in specs]
@@ -1181,14 +1268,17 @@ class WorkbenchPanel(QWidget):
         margins = bar.contentsMargins()
         spacing = bar.spacing()
         avail = max(0, self._tab_bar_host.width() - margins.left() - margins.right())
-        plus_w = self._new_tab_button.width() + spacing
+        plus_visible = not self._new_tab_button.isHidden()
+        after_w = self._new_tab_button.width() if plus_visible else 0
         content_w = self._tab_host.width()
-        overflow = has_tabs and content_w > max(0, avail - plus_w)
+        # 页签滚动区之后的固定占用：按钮宽 + 布局间距（含 stretch 前那格）
+        reserve = after_w + spacing * (1 + (1 if plus_visible else 0))
+        overflow = has_tabs and content_w > max(0, avail - reserve)
         self._more_tabs_button.setVisible(overflow)
         self._more_tabs_button.setToolTip(f"显示全部页签（{len(self._tab_ids)}）")
         if overflow:
-            avail -= self._more_tabs_button.width() + spacing
-        scroll_w = max(0, min(content_w, avail - plus_w))
+            reserve += self._more_tabs_button.width() + spacing
+        scroll_w = max(0, min(content_w, avail - reserve))
         self._tab_scroll.setFixedWidth(scroll_w)
         bar.activate()
         if not overflow:

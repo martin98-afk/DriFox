@@ -122,25 +122,29 @@ def test_refresh_style_idempotent(panel):
 
 
 def test_new_tab_button_follows_last_tab(panel, qtbot):
-    """「+」紧跟最右侧页签（主流浏览器样式），不贴到行末"""
+    """已有开始页时「+」隐藏；开始页被吃掉后「+」紧跟最右页签（主流浏览器样式）"""
     panel.setFixedWidth(520)
     panel.show()
     qtbot.wait(30)
     btn = panel._new_tab_button
+    assert btn.isHidden(), "有开始页时新建按钮应隐藏"
+    assert panel._tab_ids == ["start-1"]
+
+    # 打开插件（吃掉开始页）→ + 重新出现，且紧跟最右页签
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")
+    qtbot.wait(30)
+    assert not btn.isHidden()
     last = panel._tab_buttons[-1]
     right = last.mapTo(panel._tab_bar_host, last.rect().topRight()).x()
     assert 0 < btn.x() - right <= 16, (btn.x(), right)
     assert btn.x() < panel._tab_bar_host.width() - 80, "页签少时 + 不应贴到行末"
 
-    # 打开插件（吃掉开始页）+ 新开开始页 → 两个页签时 + 仍紧跟最后一个
-    panel.sync_plugin_pages([_info("a", "A页")])
-    panel.open_plugin_page("a")
+    # 新建开始页后 + 再次隐藏
     panel._on_new_tab_button()
     qtbot.wait(30)
     assert panel._tab_ids == ["a", "start-2"]
-    last = panel._tab_buttons[-1]
-    right = last.mapTo(panel._tab_bar_host, last.rect().topRight()).x()
-    assert 0 < btn.x() - right <= 16, (btn.x(), right)
+    assert btn.isHidden()
 
 
 # ── 初始态：开始页 ──
@@ -244,6 +248,7 @@ def test_close_last_tab_creates_new_start_page(panel):
 def test_start_page_is_singleton_and_new_button_noop(panel):
     """开始页至多一个：已有开始页时点 + 不新建、不切页"""
     assert panel.start_tab_id() == "start-1"
+    assert panel._new_tab_button.isHidden(), "有开始页时 + 隐藏"
     panel._on_new_tab_button()
     assert panel._tab_ids == ["start-1"]
     assert panel.current_tab_id() == "start-1"
@@ -251,11 +256,13 @@ def test_start_page_is_singleton_and_new_button_noop(panel):
     assert panel._tab_ids == ["start-1"]
 
     panel.sync_plugin_pages([_info("a", "A页")])
-    panel.open_plugin_page("a")  # 开始页被插件页吃掉
+    panel.open_plugin_page("a")  # 开始页被插件页吃掉 → + 重新出现
     assert panel.start_tab_id() is None
+    assert not panel._new_tab_button.isHidden()
     panel._on_new_tab_button()  # 此时允许新建
     assert panel._tab_ids == ["a", "start-2"]
     assert panel.current_tab_id() == "start-2"
+    assert panel._new_tab_button.isHidden()
 
     panel.set_current_tab_by_id("a")
     panel._on_new_tab_button()  # 已有开始页（非当前）→ 仍无反应，不切页
@@ -304,6 +311,68 @@ def test_apply_default_landing_creates_start_when_missing(panel):
     assert panel.apply_default_landing() is True
     assert panel.current_tab_id() == "start-2"
     assert panel._tab_ids == ["a", "start-2"]
+
+
+# ── 对话标签页作用域（per-tab 独立）──
+
+def test_scope_switch_isolates_tabs_per_tab(panel):
+    """不同对话标签页的右侧页签互相独立；新标签页不继承上一个的 tab"""
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    panel.switch_scope("w1")
+    assert panel._tab_ids == ["start-1"]
+    assert panel.open_plugin_page("a")  # w1: [a]
+    assert panel._tab_ids == ["a"]
+
+    # 新建对话标签页：只有一个开始页，不保留上一个标签页打开过的 tab
+    panel.switch_scope("w2")
+    assert panel._plugin_widgets == {}
+    assert panel.start_tab_id() is not None
+    assert panel._tab_ids == [panel.start_tab_id()]
+
+    # 切回 w1：恢复 w1 的 [a]
+    panel.switch_scope("w1")
+    assert panel._tab_ids == ["a"]
+    assert panel.start_tab_id() is None
+
+    # 再切 w2：仍然只有开始页
+    panel.switch_scope("w2")
+    assert panel._plugin_widgets == {}
+    assert panel._tab_ids == [panel.start_tab_id()]
+
+
+def test_scope_switch_restores_plugins_and_start(panel):
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    panel.switch_scope("w1")
+    panel.open_plugin_page("a")  # [a]
+    panel.open_start_tab()  # [a, start-2]
+    panel.open_plugin_page("b")  # [a, b]
+    assert panel._tab_ids == ["a", "b"]
+
+    panel.switch_scope("w2")
+    assert panel._tab_ids == [panel.start_tab_id()]
+
+    panel.switch_scope("w1")
+    assert panel._tab_ids == ["a", "b"]
+
+    # w1 带开始页的状态也能还原
+    panel.open_start_tab()
+    start_id = panel.start_tab_id()
+    assert panel._tab_ids == ["a", "b", start_id]
+    panel.switch_scope("w2")
+    assert panel.start_tab_id() is not None
+    assert panel._tab_ids == [panel.start_tab_id()]
+    panel.switch_scope("w1")
+    assert panel.start_tab_id() is not None
+    assert {"a", "b"} <= set(panel._tab_ids)
+
+
+def test_drop_scope_forgets_state(panel):
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.switch_scope("w1")
+    panel.open_plugin_page("a")
+    panel.drop_scope("w1")
+    assert "w1" not in panel._scope_tabs
+    assert panel._scope is None
 
 
 # ── context 注入 / 通用协议 ──

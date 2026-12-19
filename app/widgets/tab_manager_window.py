@@ -6034,6 +6034,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self._replace_active.pop(_win_id, None)
             except Exception:
                 pass
+            try:
+                _wb = getattr(self, "workbench_panel", None)
+                if _wb is not None:
+                    _wb.drop_scope(_win_id)
+            except Exception:
+                pass
         # 先从列表中移除，避免后续操作访问到已销毁的窗口
         self._windows.pop(idx)
         self._window_to_index.pop(id(window), None)
@@ -6240,6 +6246,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             try:
                 _wid = getattr(win, "_window_id", None)
                 if _wid:
+                    # 工作台页签集合同样 per-tab 独立：切走前快照、切回恢复；
+                    # 新建的对话标签页默认只有一个开始页（不继承上一个的 tab）
+                    _wb = getattr(self, "workbench_panel", None)
+                    if _wb is not None:
+                        _wb.switch_scope(_wid)
                     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
                     UIPluginRegistry.get_instance().sync_floating_cards_to_tab(_wid)
