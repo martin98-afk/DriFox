@@ -166,6 +166,25 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     qtbot.waitUntil(lambda: _run_js_sync(view, "!!window.__drifoxAnnot && !!document.getElementById('drifox-annot-host')"))
     qtbot.mouseClick(view.focusProxy(), Qt.LeftButton, pos=QPoint(20, 20))
     qtbot.waitUntil(lambda: _run_js_sync(view, "document.querySelectorAll('.drifox-annot-badge').length") == 1)
+    _run_js_sync(view, "document.querySelector('.drifox-annot-save').click()")
+    qtbot.waitUntil(lambda: _run_js_sync(view, "document.querySelectorAll('.drifox-annot-badge').length") == 0)
+    qtbot.mouseClick(view.focusProxy(), Qt.LeftButton, pos=QPoint(20, 20))
+    qtbot.waitUntil(lambda: _run_js_sync(view, "document.querySelectorAll('.drifox-annot-badge').length") == 1)
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-box')).display") == "none"
+    _run_js_sync(view, "document.querySelector('.drifox-annot-badge').dispatchEvent(new MouseEvent('mouseenter'))")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-box')).display") == "block"
+    _run_js_sync(view, "document.querySelector('.drifox-annot-badge').dispatchEvent(new MouseEvent('mouseleave'))")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-box')).display") == "none"
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-delete')).display") == "none"
+    _run_js_sync(view, "document.querySelector('.drifox-annot-config-toggle').click()")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-config')).display") == "block"
+    _run_js_sync(view, "document.querySelector('.drifox-annot-input').value='按钮改大'")
+    _run_js_sync(view, "document.querySelector('.drifox-annot-save').click()")
+    qtbot.waitUntil(lambda: _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-editor')).display") == "none")
+    _run_js_sync(view, "document.querySelector('.drifox-annot-badge').click()")
+    qtbot.waitUntil(lambda: _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-editor')).display") == "block")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-delete')).display") == "inline-flex"
+    assert _run_js_sync(view, "document.querySelector('.drifox-annot-input').value") == "按钮改大"
     toolbar_text = _run_js_sync(view, "document.querySelector('.drifox-annot-toolbar').innerText") or ""
     assert "正在批注 · 1" in toolbar_text
     _run_js_sync(view, "document.querySelector('.drifox-annot-send').click()")
@@ -177,6 +196,7 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     expanded = chat._build_user_text_with_attachments(draft)
     assert "button#run" in expanded
     assert "测试按钮" in expanded
+    assert "备注：按钮改大" in expanded
     assert "正在批注" not in expanded
     assert "done" not in _call("read")["text"]
     card.escape()

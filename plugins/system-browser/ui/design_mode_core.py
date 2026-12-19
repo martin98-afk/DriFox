@@ -312,6 +312,19 @@ def build_annotations_prompt(*, url="", title="", items=None):
         comment = str(item.get("comment") or "").strip()
         if comment:
             parts.append(f"备注：{comment}")
+        changes = item.get("changes")
+        if isinstance(changes, dict) and changes:
+            labels = {
+                "text": "文本",
+                "color": "文本颜色",
+                "background-color": "背景",
+                "opacity": "Opacity",
+                "font-family": "字体",
+                "font-size": "字号",
+            }
+            parts.append("修改项：")
+            for key, val in changes.items():
+                parts.append(f"- {labels.get(key, key)}：{val}")
         if kind == "元素":
             selector = str(item.get("selector") or "").strip()
             if selector:

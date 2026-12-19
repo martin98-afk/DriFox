@@ -55,6 +55,9 @@ def test_annotation_js_and_prompt_contract(qapp):
     assert "window.__drifoxAnnot" in js
     assert "drifox-annot-toolbar" in js and "drifox-annot-badge" in js
     assert "sendAll" in js and "setProperty" in js
+    assert "drifox-annot-config-toggle" in js and "drifox-annot-point" in js
+    assert "hasAnnotationContent" in js and "drifox-annot-cursor-style" in js
+    assert "drifox-annot-swatch" in js and "drifox-annot-style-input" in js
     assert "window.__drifoxAnnot" in core.js_annotation_poll()
     assert "stop()" in core.js_annotation_stop()
 
@@ -70,6 +73,7 @@ def test_annotation_js_and_prompt_contract(qapp):
                 "comment": "改大一点",
                 "html": "<button id='run'>测试按钮</button>",
                 "styles": {"color": "red"},
+                "changes": {"text": "新按钮", "color": "rgb(255, 0, 0)"},
                 "rect": {"x": 10, "y": 20, "w": 120, "h": 50},
             },
             {
@@ -88,6 +92,9 @@ def test_annotation_js_and_prompt_contract(qapp):
     assert "文本：测试按钮" in text
     assert "```html" in text and "```css" in text
     assert "color: red" in text
+    assert "修改项：" in text
+    assert "- 文本：新按钮" in text
+    assert "- 文本颜色：rgb(255, 0, 0)" in text
     assert "## 批注 2（位置）" in text
     assert "位置：x=33 y=44" in text
 

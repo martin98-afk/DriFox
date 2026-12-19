@@ -19,9 +19,12 @@
   var state = {
     active: false,
     hidden: false,
+    pointMode: false,
+    configOpen: false,
     items: [],
     nextId: 1,
     editing: null,
+    hoverItem: null,
     queue: [],
     hoverEl: null,
     listeners: []
@@ -35,6 +38,14 @@
   var countLabel = null;
   var sendButton = null;
   var toggleButton = null;
+  var pointButton = null;
+  var slidersButton = null;
+  var deleteButton = null;
+  var tagLabel = null;
+  var configArea = null;
+  var configScroll = null;
+  var cursorStyle = null;
+  var styleInputs = {};
 
   function css(el, styles) {
     for (var key in styles) {
@@ -142,19 +153,19 @@
   function makeBadge(item, index) {
     var badge = el('button', 'drifox-annot-badge', {
       position: 'absolute',
-      width: '24px',
-      height: '24px',
+      width: '26px',
+      height: '26px',
       padding: '0',
       margin: '0',
       border: '2px solid #ffffff',
-      'border-radius': '50%',
+      'border-radius': '50% 50% 50% 4px',
       'background-color': BLUE,
       color: '#ffffff',
       font: '600 12px/1 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
       display: 'flex',
       'align-items': 'center',
       'justify-content': 'center',
-      'box-shadow': '0 2px 8px rgba(0,0,0,.28)',
+      'box-shadow': '0 2px 10px rgba(0,0,0,.32)',
       cursor: 'pointer',
       'pointer-events': 'auto',
       'box-sizing': 'border-box',
@@ -170,6 +181,14 @@
       ev.stopImmediatePropagation();
       openEditor(item);
     }, true);
+    badge.addEventListener('mouseenter', function () {
+      state.hoverItem = item;
+      refreshPositions();
+    }, false);
+    badge.addEventListener('mouseleave', function () {
+      if (state.hoverItem === item) state.hoverItem = null;
+      refreshPositions();
+    }, false);
     badge.addEventListener('mousedown', function (ev) {
       ev.stopPropagation();
       ev.stopImmediatePropagation();
@@ -194,7 +213,7 @@
           rect = { left: item.rect.x, top: item.rect.y - 0, width: item.rect.w, height: item.rect.h };
         }
       }
-      if (item.kind === 'element' && rect) {
+      if (item.kind === 'element' && rect && state.hoverItem === item) {
         var left = rect.left, top = rect.top, width = rect.width, height = rect.height;
         var visible = width > 0 && height > 0 && left < vw && top < vh && left + width > 0 && top + height > 0;
         css(item.boxEl, { display: visible ? 'block' : 'none' });
@@ -202,20 +221,15 @@
           css(item.boxEl, {
             left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px'
           });
-          placeBadge(item.badgeEl, left + width, top + 12);
-          css(item.badgeEl, { display: 'flex' });
-        } else {
-          css(item.badgeEl, { display: 'none' });
         }
-      } else {
-        if (item.kind === 'point') {
-          var px = item.clientX;
-          var py = item.pageY - scrollY;
-          var onScreen = px >= -20 && py >= -20 && px <= vw + 20 && py <= vh + 20;
-          css(item.badgeEl, { display: onScreen ? 'flex' : 'none' });
-          if (onScreen) placeBadge(item.badgeEl, px, py);
-        }
+      } else if (item.kind === 'element') {
+        css(item.boxEl, { display: 'none' });
       }
+      var px = (item.pageX || 0) - scrollX;
+      var py = (item.pageY || 0) - scrollY;
+      var onScreen = px >= -20 && py >= -20 && px <= vw + 20 && py <= vh + 20;
+      css(item.badgeEl, { display: onScreen ? 'flex' : 'none' });
+      if (onScreen) placeBadge(item.badgeEl, px, py);
     }
     if (state.hidden) {
       css(layer, { display: 'none' });
@@ -226,9 +240,12 @@
 
   function placeBadge(badge, x, y) {
     if (!badge) return;
+    var vw = window.innerWidth || document.documentElement.clientWidth || 1000;
+    var left = Math.max(2, Math.min(vw - 30, x - 2));
+    var top = y < 34 ? y + 4 : y - 26;
     css(badge, {
-      left: (x - 12) + 'px',
-      top: (y - 12) + 'px',
+      left: left + 'px',
+      top: top + 'px',
       transform: 'none'
     });
   }
@@ -282,6 +299,15 @@
         : '<path d="M2.5 12C3.5 9.5 7 5 12 5s8.5 4.5 9.5 7c-1 2.5-4.5 7-9.5 7s-8.5-4.5-9.5-7Z"/><circle cx="12" cy="12" r="2.6"/>');
       toggleButton.title = state.hidden ? '显示标注' : '隐藏标注';
     }
+    if (pointButton) {
+      css(pointButton, {
+        background: state.pointMode ? 'rgba(47,128,237,.45)' : 'transparent',
+        color: state.pointMode ? '#ffffff' : '#dcdee3'
+      });
+      pointButton.title = state.pointMode
+        ? '位置标注模式（点击任意位置落点；再点切回元素选择）'
+        : '切换位置标注模式（任意位置落点）';
+    }
   }
 
   function hideHover() {
@@ -310,9 +336,25 @@
     });
   }
 
-  function addAnnotationAt(clientX, clientY) {
+  function computedStyleSnapshot(node) {
+    var cs = getComputedStyle(node);
+    var text = '';
+    try {
+      text = String(node.innerText != null ? node.innerText : node.textContent || '').trim().slice(0, 400);
+    } catch (e) {}
+    return {
+      text: text,
+      color: cs.color || '',
+      'background-color': cs.backgroundColor || '',
+      opacity: cs.opacity || '',
+      'font-family': cs.fontFamily || '',
+      'font-size': cs.fontSize || ''
+    };
+  }
+
+  function addAnnotationAt(clientX, clientY, forcePoint) {
     var target = pickTarget(clientX, clientY);
-    var isElement = !!target && target !== document.body && target !== document.documentElement &&
+    var isElement = !forcePoint && !!target && target !== document.body && target !== document.documentElement &&
       target.tagName !== 'HTML' && target.getBoundingClientRect().width > 2 &&
       target.getBoundingClientRect().height > 2;
     var scrollX = window.scrollX || 0;
@@ -327,6 +369,10 @@
       text: isElement ? String(target.innerText || target.textContent || '').trim().slice(0, 300) : '',
       styles: isElement ? stylesOf(target) : {},
       comment: '',
+      changes: {},
+      saved: false,
+      origComputed: isElement ? computedStyleSnapshot(target) : null,
+      origStyleAttr: isElement ? target.getAttribute('style') : null,
       clientX: clientX,
       clientY: clientY,
       pageX: clientX + scrollX,
@@ -339,10 +385,37 @@
     }
     state.items.push(item);
     renderAnnotations();
+    openEditor(item);
     return item;
   }
 
+  function restoreItemStyle(item) {
+    var node = item && item.node;
+    if (!node || !document.documentElement.contains(node)) return;
+    try {
+      if (item.origStyleAttr == null) node.removeAttribute('style');
+      else node.setAttribute('style', item.origStyleAttr);
+    } catch (e) {}
+  }
+
+  function applyItemStyle(item) {
+    var node = item && item.node;
+    if (!node || !document.documentElement.contains(node)) return;
+    restoreItemStyle(item);
+    var changes = item.changes || {};
+    var keys = ['color', 'background-color', 'opacity', 'font-family', 'font-size'];
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      var val = changes[key];
+      if (val != null && String(val).trim() !== '') {
+        try { node.style.setProperty(key, String(val).trim(), 'important'); } catch (e) {}
+      }
+    }
+  }
+
   function removeItem(item) {
+    restoreItemStyle(item);
+    if (state.hoverItem === item) state.hoverItem = null;
     var idx = state.items.indexOf(item);
     if (idx >= 0) {
       if (state.items[idx].node) state.items[idx].node = null;
@@ -354,30 +427,150 @@
 
   function closeEditor() {
     state.editing = null;
+    state.configOpen = false;
     if (editor) css(editor, { display: 'none' });
+  }
+
+  function updateSwatch(key, value) {
+    var swatch = styleInputs['__swatch_' + key];
+    if (!swatch) return;
+    try {
+      swatch.style.setProperty('background', String(value || 'transparent'), 'important');
+    } catch (e) {}
+  }
+
+  function setStyleInputs(item) {
+    var value = function (key) {
+      if (item.changes && item.changes[key] != null) return item.changes[key];
+      return (item.origComputed && item.origComputed[key]) || '';
+    };
+    for (var key in styleInputs) {
+      if (!Object.prototype.hasOwnProperty.call(styleInputs, key) || key.indexOf('__') === 0) continue;
+      var input = styleInputs[key];
+      if (!input) continue;
+      var valueText = String(value(key));
+      if (input.tagName === 'SELECT') {
+        var found = false;
+        for (var i = 0; i < input.options.length; i++) {
+          if (input.options[i].value === valueText) { found = true; break; }
+        }
+        if (!found && valueText) {
+          try {
+            var opt = document.createElement('option');
+            opt.value = valueText;
+            opt.textContent = valueText;
+            input.appendChild(opt);
+          } catch (e) {}
+        }
+      }
+      input.value = valueText;
+      if (key === 'color' || key === 'background-color') updateSwatch(key, input.value);
+    }
+  }
+
+  function positionEditor(item) {
+    if (!editor || !item) return;
+    var px = item.clientX || 100, py = item.clientY || 100;
+    var vw = window.innerWidth || 1000, vh = window.innerHeight || 800;
+    var w = 300, h = editor.offsetHeight || 180;
+    var x = px - w - 16;
+    if (x < 10) x = px + 32;
+    x = Math.max(10, Math.min(vw - w - 10, x));
+    var y = Math.max(10, Math.min(vh - h - 10, py - 26));
+    css(editor, { left: x + 'px', top: y + 'px' });
   }
 
   function openEditor(item) {
     if (!editor) return;
-    state.editing = item;
-    editorInput.value = item.comment || '';
-    var x = item.clientX || 100, y = item.clientY || 100;
-    if (item.kind === 'element' && item.rect) {
-      x = item.rect.x + Math.min(item.rect.w, 120);
-      y = item.rect.y + 26;
+    if (state.editing && state.editing !== item) {
+      saveEditor();
     }
-    var vw = window.innerWidth || 1000, vh = window.innerHeight || 800;
-    x = Math.max(10, Math.min(vw - 320, x));
-    y = Math.max(10, Math.min(vh - 130, y));
-    css(editor, { display: 'block', left: x + 'px', top: y + 'px' });
+    state.editing = item;
+    state.configOpen = false;
+    editorInput.value = item.comment || '';
+    var isElement = item.kind === 'element';
+    if (tagLabel) tagLabel.textContent = isElement && item.node && item.node.tagName ? item.node.tagName.toLowerCase() : '';
+    if (deleteButton) css(deleteButton, { display: item.saved ? 'inline-flex' : 'none' });
+    if (slidersButton) {
+      css(slidersButton, { display: isElement ? 'inline-flex' : 'none', background: 'transparent', color: '#6b7280' });
+      slidersButton.title = '展开样式配置';
+    }
+    if (configArea) css(configArea, { display: 'none' });
+    if (isElement) setStyleInputs(item);
+    css(editor, { display: 'block' });
+    positionEditor(item);
     editorInput.focus();
   }
 
-  function saveEditor() {
+  function toggleConfig() {
+    var item = state.editing;
+    if (!item || item.kind !== 'element') return;
+    state.configOpen = !state.configOpen;
+    if (configArea) css(configArea, { display: state.configOpen ? 'block' : 'none' });
+    if (slidersButton) {
+      css(slidersButton, {
+        background: state.configOpen ? 'rgba(17,24,39,.08)' : 'transparent',
+        color: state.configOpen ? '#111827' : '#6b7280'
+      });
+      slidersButton.title = state.configOpen ? '收起样式配置' : '展开样式配置';
+    }
+    positionEditor(item);
+  }
+
+  function readEditorIntoItem() {
+    var item = state.editing;
+    if (!item) return;
+    item.comment = String(editorInput.value || '').trim();
+    if (item.kind === 'element' && item.origComputed) {
+      var next = {};
+      for (var key in styleInputs) {
+        if (!Object.prototype.hasOwnProperty.call(styleInputs, key) || key.indexOf('__') === 0) continue;
+        var input = styleInputs[key];
+        if (!input) continue;
+        var val = String(input.value || '').trim();
+        var orig = String(item.origComputed[key] || '').trim();
+        if (val !== '' && val !== orig) next[key] = val;
+      }
+      item.changes = next;
+    }
+    if (item.badgeEl) {
+      var changed = item.changes && Object.keys(item.changes).length;
+      item.badgeEl.title = item.comment || (changed ? '点击编辑批注/样式' : '点击编辑批注');
+    }
+  }
+
+  function hasAnnotationContent(item) {
+    if (!item) return false;
+    if (String(item.comment || '').trim()) return true;
+    var changes = item.changes || {};
+    for (var key in changes) {
+      if (Object.prototype.hasOwnProperty.call(changes, key) && String(changes[key] || '').trim()) return true;
+    }
+    return false;
+  }
+
+  function saveEditor(close) {
     if (!state.editing) return;
-    state.editing.comment = String(editorInput.value || '').trim();
-    if (state.editing.badgeEl) {
-      state.editing.badgeEl.title = state.editing.comment || '点击编辑批注';
+    var item = state.editing;
+    readEditorIntoItem();
+    if (!hasAnnotationContent(item)) {
+      removeItem(item);
+      return;
+    }
+    applyItemStyle(item);
+    item.saved = true;
+    if (close !== false) {
+      closeEditor();
+      refreshPositions();
+    }
+  }
+
+  function cancelEditor() {
+    var item = state.editing;
+    if (!item) return;
+    if (!hasAnnotationContent(item)) {
+      removeItem(item);
+      return;
     }
     closeEditor();
     refreshPositions();
@@ -392,6 +585,7 @@
       text: item.text || '',
       styles: item.styles || {},
       comment: item.comment || '',
+      changes: item.changes || {},
       clientX: Math.round(item.clientX || 0),
       clientY: Math.round(item.clientY || 0),
       pageX: Math.round(item.pageX || 0),
@@ -407,8 +601,14 @@
 
   function sendAll() {
     if (!state.items.length) return;
+    if (state.editing) saveEditor(false);
+    var targets = [];
+    for (var t = 0; t < state.items.length; t++) {
+      if (hasAnnotationContent(state.items[t])) targets.push(state.items[t]);
+    }
+    if (!targets.length) return;
     var payload = [];
-    for (var i = 0; i < state.items.length; i++) payload.push(serializeItem(state.items[i], i));
+    for (var i = 0; i < targets.length; i++) payload.push(serializeItem(targets[i], i));
     state.queue.push({
       type: 'send',
       url: location.href,
@@ -429,7 +629,7 @@
       hideHover();
       return;
     }
-    if (state.hidden) {
+    if (state.hidden || state.pointMode) {
       hideHover();
       return;
     }
@@ -443,10 +643,10 @@
     ev.stopPropagation();
     ev.stopImmediatePropagation();
     if (state.editing) {
-      closeEditor();
+      saveEditor();
       return;
     }
-    addAnnotationAt(ev.clientX, ev.clientY);
+    addAnnotationAt(ev.clientX, ev.clientY, !!(state.pointMode || ev.altKey));
   }
 
   function onMouseDown(ev) {
@@ -464,7 +664,7 @@
       ev.stopPropagation();
       ev.stopImmediatePropagation();
       if (state.editing) {
-        closeEditor();
+        cancelEditor();
       } else {
         requestClose();
       }
@@ -557,24 +757,25 @@
       b.title = title;
       b.innerHTML = html;
       b.addEventListener('mouseenter', function () { css(b, { background: 'rgba(255,255,255,.12)' }); }, true);
-      b.addEventListener('mouseleave', function () { css(b, { background: 'transparent' }); }, true);
+      b.addEventListener('mouseleave', function () {
+        if (b === pointButton && state.pointMode) {
+          css(b, { background: 'rgba(47,128,237,.45)', color: '#ffffff' });
+        } else {
+          css(b, { background: 'transparent' });
+        }
+      }, true);
       b.addEventListener('mousedown', function (ev) { ev.stopPropagation(); }, false);
       return b;
     }
     toolbar.addEventListener('click', function (ev) { ev.stopPropagation(); }, false);
     toolbar.addEventListener('mousedown', function (ev) { ev.stopPropagation(); }, false);
-    var locate = toolButton('drifox-annot-locate', '定位最近标注',
-      svgIcon('<circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/>'));
-    locate.addEventListener('click', function () {
-      if (!state.items.length) return;
-      var item = state.items[state.items.length - 1];
-      if (item.kind === 'element' && item.node && item.node.scrollIntoView) {
-        item.node.scrollIntoView({ block: 'center', inline: 'nearest' });
-      } else if (typeof item.pageY === 'number') {
-        window.scrollTo(window.scrollX || 0, Math.max(0, item.pageY - (window.innerHeight || 600) / 2));
-      }
-      refreshPositions();
-    }, false);
+    pointButton = toolButton('drifox-annot-point', '切换位置标注模式（任意位置落点）',
+      svgIcon('<circle cx="12" cy="12" r="6.5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/>'));
+    pointButton.addEventListener('click', function () {
+      state.pointMode = !state.pointMode;
+      if (state.pointMode) hideHover();
+      updateToolbar();
+    }, true);
     toggleButton = toolButton('drifox-annot-toggle', '隐藏标注', '');
     toggleButton.addEventListener('click', function () {
       state.hidden = !state.hidden;
@@ -585,7 +786,9 @@
     var clearButton = toolButton('drifox-annot-clear', '清空标注',
       svgIcon('<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/>'));
     clearButton.addEventListener('click', function () {
+      for (var i = 0; i < state.items.length; i++) restoreItemStyle(state.items[i]);
       state.items = [];
+      state.hoverItem = null;
       closeEditor();
       renderAnnotations();
     }, true);
@@ -603,7 +806,7 @@
 
     toolbar.appendChild(grip);
     toolbar.appendChild(countLabel);
-    toolbar.appendChild(locate);
+    toolbar.appendChild(pointButton);
     toolbar.appendChild(toggleButton);
     toolbar.appendChild(clearButton);
     toolbar.appendChild(sendButton);
@@ -613,12 +816,12 @@
       position: 'absolute',
       display: 'none',
       width: '300px',
-      padding: '12px',
-      background: '#ffffff',
+      padding: '0',
+      background: 'transparent',
       color: '#1f2329',
-      border: '1px solid rgba(0,0,0,.08)',
-      'border-radius': '14px',
-      'box-shadow': '0 14px 44px rgba(0,0,0,.26)',
+      border: '0',
+      'border-radius': '0',
+      'box-shadow': 'none',
       'pointer-events': 'auto',
       'box-sizing': 'border-box',
       font: '13px/1.4 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
@@ -627,67 +830,174 @@
     editor.addEventListener('mousedown', function (ev) { ev.stopPropagation(); }, false);
     editor.addEventListener('click', function (ev) { ev.stopPropagation(); }, false);
 
-    var inputRow = el('div', '', { display: 'flex', 'align-items': 'center', gap: '8px' });
-    var sliders = el('span', '', { color: '#6b7280', display: 'inline-flex', 'flex-shrink': '0' });
-    sliders.innerHTML = svgIcon('<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>');
-    editorInput = el('input', 'drifox-annot-input', {
-      flex: '1', 'min-width': '0', height: '34px', padding: '0 10px', margin: '0',
-      border: '1px solid #e5e7eb', 'border-radius': '10px', background: '#ffffff',
-      color: '#1f2329', font: '13px/1.3 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
-      outline: 'none', 'box-sizing': 'border-box'
+    var inputRow = el('div', 'drifox-annot-editor-row', {
+      display: 'flex', 'align-items': 'center', gap: '4px',
+      height: '46px', padding: '0 8px', background: '#ffffff',
+      border: '1px solid rgba(0,0,0,.06)', 'border-radius': '23px',
+      'box-shadow': '0 12px 34px rgba(0,0,0,.18)',
+      'box-sizing': 'border-box'
     });
-    editorInput.type = 'text';
-    editorInput.placeholder = '描述这些更改…';
-    inputRow.appendChild(sliders);
-    inputRow.appendChild(editorInput);
-
-    var actionsRow = el('div', '', {
-      display: 'flex', 'align-items': 'center', gap: '8px', 'margin-top': '10px'
+    deleteButton = el('button', 'drifox-annot-delete', {
+      width: '28px', height: '28px', padding: '0', margin: '0', border: '0',
+      background: 'transparent', color: '#9ca3af', cursor: 'pointer',
+      display: 'none', 'align-items': 'center', 'justify-content': 'center',
+      'flex-shrink': '0', 'border-radius': '50%'
     });
-    var deleteBtn = el('button', 'drifox-annot-delete', {
-      width: '30px', height: '30px', padding: '0', margin: '0', border: '0',
-      background: 'transparent', color: '#6b7280', cursor: 'pointer',
-      display: 'inline-flex', 'align-items': 'center', 'justify-content': 'center'
-    });
-    deleteBtn.type = 'button';
-    deleteBtn.title = '删除标注';
-    deleteBtn.innerHTML = svgIcon('<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>');
-    deleteBtn.addEventListener('click', function (ev) {
+    deleteButton.type = 'button';
+    deleteButton.title = '删除标注';
+    deleteButton.innerHTML = svgIcon('<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>');
+    deleteButton.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
       if (state.editing) removeItem(state.editing);
     }, true);
-    var spacer = el('span', '', { flex: '1' });
-    var cancelBtn = el('button', 'drifox-annot-cancel', {
-      height: '30px', padding: '0 12px', margin: '0', border: '1px solid #e5e7eb',
-      'border-radius': '9px', background: '#ffffff', color: '#1f2329',
-      cursor: 'pointer', font: '13px/1 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif'
+    slidersButton = el('button', 'drifox-annot-config-toggle', {
+      width: '30px', height: '30px', padding: '0', margin: '0',
+      border: '0', 'border-radius': '50%', background: 'transparent',
+      color: '#6b7280', display: 'inline-flex', 'align-items': 'center',
+      'justify-content': 'center', cursor: 'pointer', 'flex-shrink': '0',
+      'box-sizing': 'border-box'
     });
-    cancelBtn.type = 'button';
-    cancelBtn.textContent = '取消';
-    cancelBtn.addEventListener('click', function (ev) {
+    slidersButton.type = 'button';
+    slidersButton.title = '展开样式配置';
+    slidersButton.innerHTML = svgIcon('<path d="M4 8h8M16 8h4M4 16h2M10 16h10"/><circle cx="14" cy="8" r="2"/><circle cx="8" cy="16" r="2"/>');
+    slidersButton.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
-      closeEditor();
+      toggleConfig();
     }, true);
+    editorInput = el('input', 'drifox-annot-input', {
+      flex: '1', 'min-width': '0', height: '34px', padding: '0 4px', margin: '0',
+      border: '0', background: 'transparent', color: '#1f2329',
+      font: '13.5px/1.3 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
+      outline: 'none', 'box-sizing': 'border-box'
+    });
+    editorInput.type = 'text';
+    editorInput.placeholder = '添加评论…';
     var saveBtn = el('button', 'drifox-annot-save', {
-      height: '30px', padding: '0 12px', margin: '0', border: '0',
-      'border-radius': '9px', background: '#111827', color: '#ffffff',
-      cursor: 'pointer', font: '600 13px/1 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif'
+      width: '32px', height: '32px', padding: '0', margin: '0', border: '0',
+      'border-radius': '50%', background: '#b9bfc7', color: '#ffffff',
+      cursor: 'pointer', display: 'inline-flex', 'align-items': 'center',
+      'justify-content': 'center', 'flex-shrink': '0', 'box-sizing': 'border-box'
     });
     saveBtn.type = 'button';
-    saveBtn.textContent = '保存';
+    saveBtn.title = '保存标注';
+    saveBtn.innerHTML = svgIcon('<path d="M5 12.5l4.3 4.3L19 7"/>');
+    saveBtn.addEventListener('mouseenter', function () { css(saveBtn, { background: '#2f80ed' }); }, false);
+    saveBtn.addEventListener('mouseleave', function () { css(saveBtn, { background: '#b9bfc7' }); }, false);
     saveBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
       saveEditor();
     }, true);
-    actionsRow.appendChild(deleteBtn);
-    actionsRow.appendChild(spacer);
-    actionsRow.appendChild(cancelBtn);
-    actionsRow.appendChild(saveBtn);
+    inputRow.appendChild(deleteButton);
+    inputRow.appendChild(slidersButton);
+    inputRow.appendChild(editorInput);
+    inputRow.appendChild(saveBtn);
+
+    function makeStyleInput(key, placeholder) {
+      var input = el('input', 'drifox-annot-style-input', {
+        flex: '1', 'min-width': '0', height: '28px', padding: '0 8px', margin: '0',
+        border: '1px solid #e5e7eb', 'border-radius': '8px', background: '#ffffff',
+        color: '#1f2329', font: '12.5px/1.2 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
+        outline: 'none', 'box-sizing': 'border-box'
+      });
+      input.type = 'text';
+      input.placeholder = placeholder || '';
+      input.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          saveEditor();
+        }
+      }, false);
+      styleInputs[key] = input;
+      return input;
+    }
+
+    function makeColorInput(key) {
+      var wrap = el('div', '', { flex: '1', display: 'flex', gap: '7px', 'align-items': 'center', 'min-width': '0' });
+      var swatch = el('span', 'drifox-annot-swatch', {
+        width: '24px', height: '24px', 'border-radius': '50%', border: '1px solid #d1d5db',
+        background: '#000000', 'flex-shrink': '0', display: 'inline-block', 'box-sizing': 'border-box'
+      });
+      styleInputs['__swatch_' + key] = swatch;
+      var input = makeStyleInput(key, key === 'color' ? 'rgb(0, 0, 0)' : 'rgba(0, 0, 0, 0)');
+      input.addEventListener('input', function () { updateSwatch(key, input.value); }, false);
+      wrap.appendChild(swatch);
+      wrap.appendChild(input);
+      return wrap;
+    }
+
+    function makeFontSelect() {
+      var select = el('select', 'drifox-annot-style-select', {
+        flex: '1', 'min-width': '0', height: '28px', padding: '0 6px', margin: '0',
+        border: '1px solid #e5e7eb', 'border-radius': '8px', background: '#ffffff',
+        color: '#1f2329', font: '12.5px/1.2 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
+        outline: 'none', 'box-sizing': 'border-box'
+      });
+      var options = ['inherit', 'Microsoft YaHei, sans-serif', 'PingFang SC, sans-serif', 'Segoe UI, sans-serif', 'Arial, sans-serif', 'Georgia, serif', 'monospace'];
+      for (var i = 0; i < options.length; i++) {
+        var opt = document.createElement('option');
+        opt.value = options[i];
+        opt.textContent = options[i] === 'inherit' ? '继承' : options[i].split(',')[0].replace(/['"]/g, '');
+        select.appendChild(opt);
+      }
+      select.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); saveEditor(); }
+      }, false);
+      styleInputs['font-family'] = select;
+      return select;
+    }
+
+    function styleRow(label, control) {
+      var row = el('div', '', {
+        display: 'flex', 'align-items': 'center', gap: '10px', padding: '5px 10px'
+      });
+      var lab = el('span', '', {
+        width: '64px', 'flex-shrink': '0', color: '#6b7280',
+        font: '12.5px/1.2 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif'
+      });
+      lab.textContent = label;
+      row.appendChild(lab);
+      row.appendChild(control);
+      return row;
+    }
+
+    configArea = el('div', 'drifox-annot-config', {
+      display: 'none', 'margin-top': '8px', background: '#ffffff',
+      border: '1px solid rgba(0,0,0,.07)', 'border-radius': '12px',
+      'box-shadow': '0 12px 34px rgba(0,0,0,.16)', overflow: 'hidden',
+      'box-sizing': 'border-box'
+    });
+    var tagRow = el('div', '', {
+      display: 'flex', 'align-items': 'center', 'justify-content': 'space-between',
+      height: '34px', padding: '0 12px', background: '#f5f6f8', color: '#4b5563',
+      'border-radius': '0', 'box-sizing': 'border-box'
+    });
+    tagLabel = el('span', 'drifox-annot-tag', {
+      color: '#374151', font: '500 12.5px/1.2 Menlo, Consolas, monospace'
+    });
+    var dots = el('span', '', { color: '#9ca3af', 'letter-spacing': '1px', 'font-size': '12px' });
+    dots.textContent = '⋮⋮';
+    tagRow.appendChild(tagLabel);
+    tagRow.appendChild(dots);
+    configScroll = el('div', 'drifox-annot-config-scroll', {
+      'max-height': '196px', 'overflow-y': 'auto', padding: '3px 0',
+      border: '0', 'border-radius': '0',
+      'box-sizing': 'border-box', background: '#ffffff'
+    });
+    configScroll.appendChild(styleRow('文本', makeStyleInput('text', '文本内容')));
+    configScroll.appendChild(styleRow('文本颜色', makeColorInput('color')));
+    configScroll.appendChild(styleRow('背景', makeColorInput('background-color')));
+    configScroll.appendChild(styleRow('Opacity', makeStyleInput('opacity', '1')));
+    configScroll.appendChild(styleRow('字体', makeFontSelect()));
+    configScroll.appendChild(styleRow('字号', makeStyleInput('font-size', '14px')));
+    configArea.appendChild(tagRow);
+    configArea.appendChild(configScroll);
+
     editor.appendChild(inputRow);
-    editor.appendChild(actionsRow);
+    editor.appendChild(configArea);
 
     host.appendChild(layer);
     host.appendChild(hoverBox);
@@ -695,17 +1005,33 @@
     host.appendChild(editor);
     var root = document.documentElement || document.body;
     root.appendChild(host);
+
+    var cursorSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M12 2v7M12 15v7M2 12h7M15 12h7" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round"/><path d="M12 2v7M12 15v7M2 12h7M15 12h7" stroke="#2f80ed" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="12" r="1.8" fill="#2f80ed"/></svg>';
+    var cursorCss = 'url("data:image/svg+xml;charset=utf-8,' + encodeURIComponent(cursorSvg) + '") 12 12, crosshair';
+    cursorStyle = document.createElement('style');
+    cursorStyle.id = 'drifox-annot-cursor-style';
+    cursorStyle.textContent = 'html, body, body * { cursor: ' + cursorCss + ' !important; }' +
+      '#drifox-annot-host, #drifox-annot-host * { cursor: default !important; }' +
+      '#drifox-annot-host button, #drifox-annot-host .drifox-annot-badge { cursor: pointer !important; }' +
+      '#drifox-annot-host input { cursor: text !important; }';
+    root.appendChild(cursorStyle);
   }
 
   function exit(removeObject) {
     state.active = false;
     state.editing = null;
+    state.hoverItem = null;
     state.hidden = false;
+    state.pointMode = false;
+    state.configOpen = false;
     for (var i = 0; i < state.listeners.length; i++) {
       var entry = state.listeners[i];
       try { entry[0].removeEventListener(entry[1], entry[2], true); } catch (e) {}
     }
     state.listeners = [];
+    for (var j = 0; j < state.items.length; j++) restoreItemStyle(state.items[j]);
+    if (cursorStyle && cursorStyle.parentNode) cursorStyle.parentNode.removeChild(cursorStyle);
+    cursorStyle = null;
     if (host && host.parentNode) host.parentNode.removeChild(host);
     host = null;
     hoverBox = null;
@@ -716,6 +1042,13 @@
     countLabel = null;
     sendButton = null;
     toggleButton = null;
+    pointButton = null;
+    slidersButton = null;
+    deleteButton = null;
+    tagLabel = null;
+    configArea = null;
+    configScroll = null;
+    styleInputs = {};
     state.items = [];
     state.nextId = 1;
     if (!removeObject) {
@@ -727,10 +1060,13 @@
     if (state.active && host) return true;
     state.active = true;
     state.hidden = false;
+    state.pointMode = false;
+    state.configOpen = false;
     state.items = [];
     state.nextId = 1;
     state.queue = [];
     state.editing = null;
+    state.hoverItem = null;
     buildUi();
     bind(window, 'mousemove', onMove);
     bind(window, 'mousedown', onMouseDown);
