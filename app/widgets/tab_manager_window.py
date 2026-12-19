@@ -6173,13 +6173,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._bind_session(session_id)
 
     def _on_tab_selected(self, index: int):
-        """活动会话条选中：index 是条上行号（不再是窗口索引），译成 sid 后绑定。"""
+        """活动会话条选中：index 是条上行号（不再是窗口索引），译成 sid 后绑定。
+
+        strip.muted 为真时的 tabSelected 是活动表投影（增删行）导致的自动选中，不是用户点击，忽略；
+        已绑定的会话重复点击也不再重复载入。
+        """
         strip = getattr(self, "_activity_strip", None)
-        if strip is None:
+        if strip is None or strip.muted:
             return
         self._draft_active = False
         sid = strip.session_at(index)
-        if sid:
+        if sid and sid != self._current_view_session_id():
             self._bind_session(sid)
     def _apply_active_window_switch(self, win, index: int):
         """切换到目标窗口（普通标签页或唯一新建页草稿）：内容区/浮动卡/工作台/标题同步。

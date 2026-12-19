@@ -132,3 +132,22 @@ def test_sync_reconciles_full_state():
     assert panel.tabs[1]["error"] is True
     strip.sync([])
     assert panel.tabs == []
+
+
+def test_apply_mutes_panel_events_during_projection():
+    """投影期（增删行触发 TabPanel 自动选中/发 tabSelected）muted 必须为 True，结束后复位。"""
+    panel = FakePanel()
+    strip = ActivityStrip(panel, on_activate=lambda sid: None)
+    seen: list[bool] = []
+    orig_add = panel.add_tab
+
+    def add_tab(title="", **kw):
+        seen.append(strip.muted)
+        return orig_add(title, **kw)
+
+    panel.add_tab = add_tab
+    strip.apply("s1", _row("s1", ActivityState.RUNNING))
+    assert seen == [True]
+    assert strip.muted is False
+    strip.apply("s1", None)
+    assert strip.muted is False

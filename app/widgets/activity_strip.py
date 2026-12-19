@@ -26,8 +26,14 @@ class ActivityStrip:
         self._ids: list[str] = []  # index → session_id（与 panel 的 tab index 对齐）
         self._rows: dict[str, ActivityRow] = {}
         self._active_session = ""
+        self._muted = False  # 数据投影期间（增删行 → TabPanel 自动选中/发 tabSelected）不触发会话激活
 
     # ── 查询 ──
+    @property
+    def muted(self) -> bool:
+        """正在做活动表 → TabPanel 的投影（此期间的 tabSelected 不是用户点击）。"""
+        return self._muted
+
     def session_ids(self) -> list[str]:
         return list(self._ids)
 
@@ -45,15 +51,20 @@ class ActivityStrip:
         """活动表一行变化：添加 / 更新 / 移除（row None）。"""
         if not session_id:
             return
-        if row is None:
-            self._remove(session_id)
-            return
-        idx = self.index_of(session_id)
-        if idx < 0:
-            idx = int(self._panel.add_tab(title=row.title or "对话"))
-            self._ids.append(session_id)
-        self._rows[session_id] = row
-        self._render(idx, row)
+        prev_muted = self._muted
+        self._muted = True
+        try:
+            if row is None:
+                self._remove(session_id)
+                return
+            idx = self.index_of(session_id)
+            if idx < 0:
+                idx = int(self._panel.add_tab(title=row.title or "对话"))
+                self._ids.append(session_id)
+            self._rows[session_id] = row
+            self._render(idx, row)
+        finally:
+            self._muted = prev_muted
 
     def sync(self, rows: Iterable[ActivityRow]) -> None:
         """全量对齐（绑定活动表监听器时的初始快照 / 修正用）。"""
@@ -93,9 +104,14 @@ class ActivityStrip:
         idx = self.index_of(session_id)
         if idx < 0:
             return
-        self._panel.remove_tab(idx)
-        del self._ids[idx]
-        self._rows.pop(session_id, None)
+        prev_muted = self._muted
+        self._muted = True
+        try:
+            self._panel.remove_tab(idx)
+            del self._ids[idx]
+            self._rows.pop(session_id, None)
+        finally:
+            self._muted = prev_muted
 
     def _render(self, idx: int, row: ActivityRow) -> None:
         panel = self._panel
