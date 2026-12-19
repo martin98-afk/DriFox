@@ -159,7 +159,59 @@ def flow(ui_app, qtbot):
         return eng
 
     backend._session_engine_factory = factory
-    yield {"tm": tm, "mw": mw, "backend": backend, "svc": svc, "engines": engines, "qtbot": qtbot}
+    seeded: set = set()
+    history_sids: set = set()
+    orig_session = mw.session_manager.get_current_session()
+    yield {
+        "tm": tm,
+        "mw": mw,
+        "backend": backend,
+        "svc": svc,
+        "engines": engines,
+        "qtbot": qtbot,
+        "seeded": seeded,
+        "history_sids": history_sids,
+    }
+    # teardown：清理测试留下的会话/运行态，避免污染同进程后续 UI 测试（欢迎卡最近会话列表等）
+    try:
+        for sid in list(getattr(backend, "_session_runners", {})):
+            try:
+                svc.forget_session(sid)
+            except Exception:
+                pass
+        backend._session_runners.clear()
+        sub2 = getattr(backend, "_ui_subscription", None)
+        if sub2 is not None:
+            try:
+                sub2.unsubscribe()
+            except Exception:
+                pass
+        backend._ui_subscription = None
+        backend._ui_session_id = ""
+        backend._chat_engine = None
+        for sid in list(history_sids | seeded):
+            try:
+                mw.history_manager.delete_history_by_id(sid, missing_ok=True)
+            except Exception:
+                pass
+        for sid in list(seeded):
+            try:
+                mw.session_manager.sessions = [
+                    s for s in mw.session_manager.sessions if getattr(s, "session_id", "") != sid
+                ]
+            except Exception:
+                pass
+        if orig_session is not None:
+            try:
+                mw.session_manager.set_current_session(orig_session)
+            except Exception:
+                pass
+        mw._is_streaming = False
+        mw._session_switched = False
+        mw._reset_bottom_follow()
+        mw._dismiss_pending_overlay_cards()
+    except Exception:
+        pass
     backend._session_engine_factory = None
 
 
@@ -185,6 +237,7 @@ def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
     # 会话 A：当前会话，绑定 fake 引擎
     sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
     sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
     mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
     mw.history_manager.flush()
@@ -207,6 +260,7 @@ def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
     _seed_session(
         mw, "ui-flow-b", "会话B", [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
     )
+    flow["seeded"].add("ui-flow-b")
     mw._switch_to_session_by_id("ui-flow-b")
     qtbot.wait(80)
 
@@ -242,6 +296,7 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     )
     sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
     sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
     mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
     mw.history_manager.flush()
@@ -256,6 +311,7 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     _seed_session(
         mw, "ui-flow-b2", "会话B2", [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
     )
+    flow["seeded"].add("ui-flow-b2")
     mw._switch_to_session_by_id("ui-flow-b2")
     qtbot.wait(80)
     assert backend._ui_session_id == "ui-flow-b2"

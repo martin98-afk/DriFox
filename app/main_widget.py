@@ -174,7 +174,8 @@ from app.widgets.conversation_node_preview import (
     ConversationNodePreview,
 )
 from app.widgets.height_commit_batch import HeightCommitBatch
-from app.widgets.history_first_paint import HistoryFirstPaintGate
+from app.widgets.conversation.history_first_paint_mixin import HistoryFirstPaintMixin
+from app.widgets.conversation.reading_position_mixin import ReadingPositionMixin
 from app.widgets.resize_orchestrator import ResizeOrchestrator
 from app.widgets.cards.floating.undo_delete_store import (
     KIND_DELETE_ROUND,
@@ -242,7 +243,7 @@ SCROLL_MAX_CACHE_TTL = 0.12
 
 # 置底跟随事件驱动开关（P1 步骤6）：finish 阶段由 rangeChanged 即时贴底，
 # 取代 500/1000ms 盲滚底。DRIFOX_EVENT_SCROLL=0 回退到纯时间驱动重试链。
-STREAM_BOTTOM_EVENT_DRIVEN = os.environ.get("DRIFOX_EVENT_SCROLL", "1") != "0"
+from app.widgets.conversation.constants import STREAM_BOTTOM_EVENT_DRIVEN  # noqa: E402
 
 # 滚动贴底诊断（DRIFOX_SCROLL_DIAG=1 打开，默认关闭）：把 value / maximum /
 # landed / container 高度 / sizeHint / away / 窗口态打到日志，用于定位
@@ -852,7 +853,7 @@ class _CtxUsageSnapshotTask(QRunnable):
                 pass  # 宿主窗口已析构
 
 
-class OpenAIChatToolWindow(ToolWindow):
+class OpenAIChatToolWindow(HistoryFirstPaintMixin, ReadingPositionMixin, ToolWindow):
     name = "飘狐"
     icon = get_icon("drifox")
     # 所有窗口实例列表（用于广播事件）已外提到 app.core.infra.window_registry.window_instances
@@ -12591,207 +12592,6 @@ class OpenAIChatToolWindow(ToolWindow):
         # 任务看板：重建/懒渲染完成后再挂一次（列表数据是窗口级，不随会话变化）
         QTimer.singleShot(0, lambda: self._sync_todo_panel())
 
-    # ── 历史会话首屏一次揭示（2026-11-28）──────────────────────────
-    # 状态机本体在 app/widgets/history_first_paint.py（只认宿主采集的状态），
-    # 本类只负责三件事：给遮罩找父控件、采集「屏内落地度 + 首屏几何 + 贴底」、
-    # 揭示时补一次贴底。仅在历史重建路径（_display_current_session 非缓存分支）
-    # 启用；缓存恢复 / 空会话 / 实时输出 / 上翻历史一律不经过这里。
-
-    def _history_first_paint_gate(self) -> HistoryFirstPaintGate:
-        """惰性装配首屏揭示状态机（无属性依赖，可安全用于 __new__ 测试桩）。"""
-        gate = self.__dict__.get("_history_first_paint_controller")
-        if gate is None:
-            gate = HistoryFirstPaintGate(
-                cover_parent=self._history_first_paint_cover_parent,
-                state_provider=self._history_first_paint_state,
-                on_reveal=self._reveal_history_first_paint,
-                parent=self,
-            )
-            self.__dict__["_history_first_paint_controller"] = gate
-        return gate
-
-    def _history_first_paint_cover_parent(self):
-        """遮罩父控件 = 聊天滚动区 viewport（盖住内容区，随窗口尺寸自适应）。"""
-        try:
-            return self.chat_scroll_area.viewport()
-        except (AttributeError, RuntimeError):
-            return None
-
-    def _begin_history_first_paint(self, session_id) -> None:
-        """历史重建开始：上罩并等待首屏就绪。失败一律静默（不得影响会话显示）。"""
-        try:
-            self._history_first_paint_gate().begin(session_id)
-        except Exception as exc:  # noqa: BLE001 — 观感增强失败不得影响加载主链
-            logger.debug(f"[first-paint] 开始等待失败: {exc}")
-
-    def _cancel_history_first_paint(self) -> None:
-        """撤销当前等待（切会话 / 清理）。未激活时零开销。"""
-        gate = self.__dict__.get("_history_first_paint_controller")
-        if gate is None:
-            return
-        try:
-            gate.cancel()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[first-paint] 取消等待失败: {exc}")
-
-    def _history_first_paint_theme_changed(self) -> None:
-        """主题切换：等待中的遮罩就地重刷配色（未激活时零开销）。"""
-        gate = self.__dict__.get("_history_first_paint_controller")
-        if gate is None:
-            return
-        try:
-            gate.on_theme_changed()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[first-paint] 遮罩重刷主题失败: {exc}")
-
-    def _reveal_history_first_paint(self, stick_bottom: bool = True) -> None:
-        """揭示动作：屏内正文已落地，补一次贴底锁住落点（屏外落高由既有贴底链兜住）。"""
-        if not stick_bottom:
-            return
-        try:
-            if getattr(self, "_user_intentionally_away_from_bottom", False):
-                return
-            self._scroll_to_bottom(sticky_ms=600)
-        except (AttributeError, RuntimeError):
-            pass
-
-    def _history_first_paint_state(self):
-        """采集就绪判定输入。
-
-        返回 None = 几何不可用（窗口未完成布局 / 离屏），状态机只等硬超时。
-
-        只统计**当前视口内**的卡片：屏外（上方的旧消息）继续后台落高，不参与
-        判定 —— 否则「等整段历史加载完」会把揭示无限推迟（spec：屏外不阻塞）。
-
-        屏内某卡是否落地取 ``MessageCard.is_layout_height_settled()``（正文已
-        呈现 + 高度已提交布局），**不用** ``_lazy_rendered`` 当完成信号：它只
-        代表 viewer 已建，正文与高度都可能还在路上。该标志仅作反面信号（未置位
-        = viewer 还没派发），用于禁止「长时间静止」兜底误判。
-        """
-        try:
-            session = self.session_manager.get_current_session()
-            session_id = getattr(session, "session_id", None) if session else None
-        except (AttributeError, RuntimeError):
-            session_id = None
-        try:
-            area = self.chat_scroll_area
-            layout = self.chat_layout
-            viewport = area.viewport()
-            bar = area.verticalScrollBar()
-            viewport_top = int(bar.value())
-            viewport_height = int(viewport.height())
-        except (AttributeError, RuntimeError, TypeError):
-            return None
-        if viewport_height <= 0:
-            return None  # 窗口几何没就绪（最小化/离屏）：下一拍再看
-        try:
-            at_bottom = bool(self._is_view_at_bottom())
-        except (AttributeError, RuntimeError):
-            at_bottom = False
-        away = bool(getattr(self, "_user_intentionally_away_from_bottom", False))
-        viewport_bottom = viewport_top + viewport_height
-        try:
-            container = area.widget()
-            layout_height = int(container.height()) if container is not None else 0
-        except (AttributeError, RuntimeError, TypeError):
-            layout_height = 0
-
-        visible_cards = 0
-        pending_cards = 0
-        offscreen_pending = False
-        unrendered_cards = 0
-        signature = []
-        try:
-            for index in range(layout.count()):
-                item = layout.itemAt(index)
-                widget = item.widget() if item is not None else None
-                if not isinstance(widget, MessageCard):
-                    continue
-                top = int(widget.y())
-                height = int(widget.height())
-                if top + height < viewport_top or top > viewport_bottom:
-                    if not offscreen_pending:
-                        offscreen_pending = not widget.is_layout_height_settled()
-                    continue  # 不等这张卡；仅防止误把分批落高之间的间隙当成静止
-                visible_cards += 1
-                # 首屏几何用**屏幕坐标**（容器 y − 滚动值）而非容器绝对 y：
-                # 上方旧卡片落高会把屏内卡片整体下移，贴底跟随让它们在屏幕上
-                # 原地不动 —— 只有屏幕位置才是用户真正看到的「稳定」。
-                signature.append((id(widget), height, top - viewport_top))
-                try:
-                    settled = bool(widget.is_layout_height_settled())
-                except (AttributeError, RuntimeError):
-                    settled = False
-                if settled:
-                    continue
-                pending_cards += 1
-                viewer = getattr(widget, "viewer", None)
-                # JS 就绪只代表骨架可用。首份正文高度提交前，40px 起步值和
-                # 回收时钉住的占位都可能连续多帧静止，不能据此提前撤罩。
-                if getattr(widget, "role", None) != "user" and (
-                    not getattr(widget, "_lazy_rendered", False)
-                    or not getattr(viewer, "_is_js_ready", True)
-                    or getattr(widget, "_layout_height_pinned", False)
-                    or (
-                        getattr(widget, "_viewer_async_height", False)
-                        and getattr(widget, "_last_applied_viewer_height", 40) == 40
-                        and getattr(viewer, "_last_reported_target", None) != 40
-                    )
-                ):
-                    unrendered_cards += 1
-        except (AttributeError, RuntimeError, TypeError):
-            return None
-        # 尾部真实卡片连续铺满视口时，上方旧卡落高只改变文档坐标。
-        # 要求滚动值、Qt 上界和容器实际高度同时贴底，排除预抬上界与未落地布局。
-        from app.widgets.modules.chat_area_module import ChatMessageLayout
-
-        batches = self.__dict__.get("_batch_cards")
-        fills_bottom = False
-        if (
-            STREAM_BOTTOM_EVENT_DRIVEN
-            and isinstance(layout, ChatMessageLayout)
-            and self._should_follow_bottom()
-            and signature
-            and pending_cards == 0
-            and not self.__dict__.get("_loading_session")
-            and batches
-            and batches[-1]
-            and signature[-1][0] == id(batches[-1][-1])
-            and viewport_top > 0
-            and viewport_top == bar.maximum() == layout_height - viewport_height
-        ):
-            gap = max(0, layout.spacing())
-            _, last_height, last_top = signature[-1]
-            fills_bottom = (
-                signature[0][2] <= gap
-                and last_top + last_height == viewport_height - layout.contentsMargins().bottom()
-                and all(
-                    top == prev_top + prev_height + gap
-                    for (_, prev_height, prev_top), (_, _, top) in zip(signature, signature[1:])
-                )
-            )
-        pinned = self.__dict__.get("_jump_reading_card")
-        at_reading_position = (
-            pinned is not None
-            and self._is_widget_alive(pinned)
-            and viewport_top == max(0, min(bar.maximum(), pinned.y() - self.__dict__.get("_jump_reading_offset", 0)))
-        )
-        return {
-            "session_id": session_id,
-            "at_reading_position": at_reading_position,
-            "visible_cards": visible_cards,
-            "pending_cards": pending_cards,
-            "offscreen_pending": offscreen_pending,
-            "settled_bottom_viewport": fills_bottom,
-            "unrendered_cards": unrendered_cards,
-            "at_bottom": at_bottom,
-            "away": away,
-            # 屏内几何：揭示后用户看到的就是这几张卡，它们的屏幕位置不变才算稳定
-            "visible_geometry": (viewport_height, tuple(signature)),
-            # 整屏内容高度：屏外卡片落高会改它；揭示时它必须已静止（否则顶走可见内容）
-            "layout_height": layout_height,
-        }
-
     def enable_first_run_guide(self, fresh_install: bool):
         """仅启动首窗参与，在本机记住未完成或已跳过的指引。"""
         state = _state_get("first_run_guide")
@@ -18372,73 +18172,6 @@ class OpenAIChatToolWindow(ToolWindow):
                 block["text"] for block in content if isinstance(block, dict) and isinstance(block.get("text"), str)
             )
         return (message.get("role"), message.get("ts_ms"), hash(content) if isinstance(content, (str, tuple)) else None)
-
-    def _save_session_reading_position(self):
-        sid = self.__dict__.get("_displayed_session_id")
-        if not sid:
-            return
-        positions = self.__dict__.setdefault("_session_reading_positions", {})
-        if self._should_follow_bottom() or self._is_view_at_bottom():
-            positions.pop(sid, None)
-            return
-        position = self._viewport_reading_position()
-        if position is not None:
-            idx, offset = position
-            from app.constants import MAX_SESSION_CARD_CACHE_SIZE
-
-            positions.pop(sid, None)
-            positions[sid] = (idx, self._reading_message_key(self._message_batch[idx][0]), offset)
-            if len(positions) > MAX_SESSION_CARD_CACHE_SIZE:
-                del positions[next(iter(positions))]
-
-    def _viewport_reading_position(self):
-        """按当前布局读取视口第一条消息及其相对上沿的偏移，含未拆开的占位。"""
-        top = self.chat_scroll_area.verticalScrollBar().value()
-        bottom = top + self.chat_scroll_area.viewport().height()
-        placeholders = {w: idx for idx, w in self._batch_placeholders.items()}
-        for i in range(self.chat_layout.count()):
-            widget = self.chat_layout.itemAt(i).widget()
-            if widget is None or not widget.isVisible():
-                continue
-            y = widget.y()
-            if y + widget.height() <= top or y >= bottom:
-                continue
-            if isinstance(widget, MessageCard):
-                idx = getattr(widget, "_message_index", None)
-            else:
-                idx = placeholders.get(widget)
-                span = widget.__dict__.get("_history_span")
-                if idx is not None and span:
-                    count, step = span
-                    # 上沿落在行尾间距时，下一条消息才是首个可见批次。
-                    gap = max(0, self.chat_layout.spacing())
-                    row = min(count - 1, max(0, (top - y + gap) // step))
-                    idx += row
-                    y += row * step
-            if isinstance(idx, int) and 0 <= idx < len(self._message_batch) and self._message_batch[idx]:
-                return idx, y - top
-
-    def _saved_session_reading_position(self, sid):
-        position = self.__dict__.get("_session_reading_positions", {}).get(sid)
-        if position is None:
-            return
-        idx, key, offset = position
-        if idx >= len(self._message_batch):
-            return
-        batch = self._message_batch[idx]
-        if not batch or self._reading_message_key(batch[0]) != key:
-            return None
-        return idx, offset
-
-    def _restore_session_reading_position(self, position):
-        if position is None:
-            return
-        idx, offset = position
-        self._restore_batch_ui(idx)
-        cards = self._batch_cards[idx]
-        if cards and self._is_widget_alive(cards[0]):
-            self.chat_layout.activate()
-            self._start_question_card_jump(cards[0], offset)
 
     def _start_question_card_jump(self, card, offset=None):
         self._lock_scroll_after_jump()
