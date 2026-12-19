@@ -1642,6 +1642,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "context_updated": self._on_context_updated,
         }
         self.backend.set_all_callbacks(callbacks)
+        # [并发] 统一服务 UI 会话事件（挂起审批/提问状态变化）：跨线程 Queued 回主线程刷新浮层
+        try:
+            self.backend.ui_session_event.connect(self._on_ui_service_event)
+        except Exception:  # noqa: BLE001 - 信号已连接/缺失不拦回调注册
+            pass
 
     def _register_cards_to_manager(self):
         """注册所有卡片到 CardManager 并添加到容器
@@ -20768,6 +20773,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦切回
                 logger.warning(f"[UnifiedSession] 重建提问卡失败: {exc}")
+
+    def _on_ui_service_event(self, session_id: str, event: dict) -> None:
+        """统一服务 UI 会话事件（主线程）：等待审批/提问出现→重建浮层；已决策/已回答→收卡。"""
+        if getattr(self, "_is_destroyed", False):
+            return
+        if str(session_id or "") != str(getattr(self, "_current_session_id", "") or ""):
+            return
+        from app.core.conversation import events as ev
+
+        try:
+            etype = str((event or {}).get("type") or "")
+        except Exception:  # noqa: BLE001 - 事件结构异常忽略
+            return
+        if etype in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
+            try:
+                self._restore_pending_interaction_ui(session_id)
+            except Exception as exc:  # noqa: BLE001 - 重建失败不拦事件循环
+                logger.debug(f"[UnifiedSession] UI 事件重建浮层失败: {exc}")
+        elif etype in (ev.PERMISSION_DECIDED, ev.QUESTION_ANSWERED):
+            try:
+                self._dismiss_pending_overlay_cards()
+            except Exception as exc:  # noqa: BLE001 - 收卡失败不拦事件循环
+                logger.debug(f"[UnifiedSession] UI 事件收起浮层失败: {exc}")
 
     # ==================== 历史模式附件管理 ====================
 

@@ -266,6 +266,8 @@ class ChatBackend(QObject):
 
     # ========== 信号定义 ==========
     # 会话相关
+    # 当前 UI 绑定会话的统一服务事件（跨线程 emit，宿主用 QueuedConnection 在主线程刷新 UI）
+    ui_session_event = pyqtSignal(str, object)
     session_created = pyqtSignal(str)  # session_id
     session_changed = pyqtSignal(str)  # session_id
     session_deleted = pyqtSignal(int)  # index
@@ -1222,8 +1224,15 @@ class ChatBackend(QObject):
             self._ui_subscription = None
 
     def _on_ui_session_event(self, session_id: str, event: dict) -> None:
-        """当前 UI 绑定会话的服务事件 sink（占位：流式正文由引擎 UI 回调驱动）。"""
-        return None
+        """当前 UI 绑定会话的服务事件 sink → 信号（跨线程投回主线程刷新 UI）。
+
+        流式正文仍由引擎 UI 回调驱动；这里补「等待审批/回答」等状态增量：
+        后台转 waiting_answer 后切回、或审批/回答后收卡都靠这条事件通知。
+        """
+        try:
+            self.ui_session_event.emit(str(session_id or ""), event)
+        except Exception as exc:  # noqa: BLE001 - 信号发射失败不得打断服务分发
+            logger.debug(f"[ChatBackend] UI 服务事件转发失败 {str(session_id)[:8]}: {exc}")
 
     def session_runner(self, session_id: str):
         """取会话 runner（无则 None；不创建）。"""
