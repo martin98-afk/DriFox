@@ -32,8 +32,8 @@ from app.core.infra.token_estimator import count_messages_tokens
 # 内存泄漏修复：会话消息数软限制
 MAX_SESSION_MESSAGES = 500
 
-# 默认最大缓存会话数（内存中同时保留的会话）
-DEFAULT_MAX_CACHED_SESSIONS = 15
+# 默认最大缓存会话数（内存中同时保留的会话）——与 ConversationService 的最大并发对话数（32）对齐
+DEFAULT_MAX_CACHED_SESSIONS = 32
 
 # 常驻消息体的会话数（当前会话 + 最近访问的前 N-1 个）。
 # 其余会话只保留元数据，消息体释放后按需从 SQLite 重载。
@@ -475,6 +475,8 @@ class SessionManager(QObject):
         self._messages_loader: Optional[Callable[[str], Optional[List[Dict]]]] = None
         # [MEM] 批 IV：淘汰回调（evict 时整会话被丢弃，由宿主注入全局释放钩子）
         self._on_evict: Optional[Callable[[str], None]] = None
+        # 运行中会话的 pin 谓词：返回 True 的会话不淘汰、不释放消息体（并发对话安全）
+        self._pin_predicate: Optional[Callable[[str], bool]] = None
         self.current_index = -1
 
     # ── 消息体惰性重载（内存治理）──────────────────────────────
@@ -493,6 +495,20 @@ class SessionManager(QObject):
         """
         self._on_evict = hook
 
+    def set_pin_predicate(self, predicate: Optional[Callable[[str], bool]]) -> None:
+        """注入会话 pin 谓词：返回 True 的会话（如运行中）既不淘汰也不释放消息体。"""
+        self._pin_predicate = predicate
+
+    def _is_pinned(self, session_id: str) -> bool:
+        pred = self._pin_predicate
+        if pred is None:
+            return False
+        try:
+            return bool(pred(session_id))
+        except Exception as e:  # noqa: BLE001 - 谓词异常按未 pin 处理
+            logger.warning(f"[SessionManager] pin 谓词异常 (sid={str(session_id)[:8]}): {e}")
+            return False
+
     def _attach_loader(self, session: ChatSession) -> None:
         session._messages_loader = self._messages_loader
 
@@ -505,6 +521,7 @@ class SessionManager(QObject):
         candidates = [
             s for s in self.sessions
             if s.session_id != current_id and not s.messages_released and s._messages
+            and not self._is_pinned(s.session_id)
         ]
         if len(candidates) <= self.keep_messages:
             return
@@ -566,7 +583,7 @@ class SessionManager(QObject):
         candidates = [
             (sid, t)
             for sid, t in self._last_access.items()
-            if sid != current_id and sid in session_index
+            if sid != current_id and sid in session_index and not self._is_pinned(sid)
         ]
         if not candidates:
             return

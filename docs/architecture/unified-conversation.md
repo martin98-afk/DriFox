@@ -65,9 +65,10 @@
 
 | 项 | 策略 |
 |---|---|
-| 并行 run 上限 | `max_parallel_runs`（可配置，默认 4）；超额 send 进入队列，run 腾出后自动 dispatched |
+| 并行 run 上限 | `max_parallel_runs`（可配置，默认 32：最大支持 32 并发对话）；超额 send 进入队列，run 腾出后自动 dispatched |
 | 运行时驻留 | 有引用（订阅者 / 活跃 run）保活；无引用进入冷却，`idle_ttl_s` 到期自动 `release_runtime` |
-| 驻留上限 | `max_runtimes`；超额驱逐最久未用的无引用 runtime |
+| 驻留上限 | `max_runtimes`（默认 32）；超额驱逐最久未用的无引用 runtime |
+| 会话缓存 | `DEFAULT_MAX_CACHED_SESSIONS = 32`（对齐最大并发）；运行中会话由 pin 谓词保护，不淘汰、不释放消息体 |
 | 消息体 | 非绑定、非 running 会话可释放（`release_messages`），需要时从 DB 重载（已有 loader 路径） |
 | 共享重组件 | `HookManager / ToolExecutor / AgentManager / MemoryManager / QThreadPool` 全局各一份，per-session 状态以参数传入 |
 | 事件 | 只发订阅者 + 活动表增量；流式正文用现有稳定前缀+变动尾块（16ms） |

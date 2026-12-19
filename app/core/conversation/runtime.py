@@ -18,9 +18,9 @@ from typing import Callable, Optional
 class RuntimePolicy:
     """统一后端的资源上限与冷却策略。"""
 
-    max_parallel_runs: int = 4  # 全局并行 run 上限；超额 send 排队
+    max_parallel_runs: int = 32  # 全局并行 run 上限（最大 32 并发对话）；超额 send 排队
     idle_ttl_s: float = 60.0  # 无引用 runtime 冷却 TTL（到期释放）
-    max_runtimes: int = 8  # 运行时驻留上限（超额驱逐最久未用的无引用 runtime）
+    max_runtimes: int = 32  # 运行时驻留上限（超额驱逐最久未用的无引用 runtime）
 
 
 class SessionSubscription:

@@ -220,3 +220,20 @@ def test_detach_runner_keeps_pinned_runtime():
     assert svc.runtime_alive("s1")  # 仍有订阅者 → 运行时保活
     assert svc.runner_of("s1") is None
     sub.unsubscribe()
+
+
+def test_default_policy_supports_32_parallel_runs():
+    policy = RuntimePolicy()
+    assert policy.max_parallel_runs == 32
+    assert policy.max_runtimes == 32
+    svc, dispatched, _ = _make_service()
+    for i in range(33):
+        svc.send(f"s{i}", f"hi-{i}")
+    assert len(dispatched) == 32
+    assert len(svc.list_active()) == 32
+    assert svc.pending_count("s32") == 1
+    assert svc.activity("s32") is None
+    # 任一 run 结束 → 第 33 个自动派发
+    svc.publish("s0", ev.RUN_FINISHED, {"ok": True})
+    assert len(dispatched) == 33 and dispatched[-1][0] == "s32"
+    assert svc.activity("s32") is not None

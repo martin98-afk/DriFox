@@ -850,6 +850,15 @@ class ChatBackend(QObject):
         except Exception as e:
             logger.warning(f"[ChatBackend] 注入 evict 释放回调失败（跳过）: {e}")
 
+        # [MEM] 会话 pin 谓词：运行中（流式未结束）的会话不得被淘汰/释放消息体，
+        # 否则 32 并发对话时非当前会话的消息体被释放会丢刚发送的上下文。
+        try:
+            _sm = self._session_manager
+            if _sm is not None and hasattr(_sm, "set_pin_predicate"):
+                _sm.set_pin_predicate(self._is_session_pinned)
+        except Exception as e:
+            logger.warning(f"[ChatBackend] 注入会话 pin 谓词失败（跳过）: {e}")
+
         # 连接 hook 消息更新信号 → UI 刷新（跨线程安全）
         self._hook_messages_updated.connect(self._on_hook_messages_changed)
 
@@ -1176,6 +1185,16 @@ class ChatBackend(QObject):
     def session_runner(self, session_id: str):
         """取会话 runner（无则 None；不创建）。"""
         return self._session_runners.get(str(session_id or ""))
+
+    def _is_session_pinned(self, session_id: str) -> bool:
+        """运行中的会话（流式未结束）pin 住：SessionManager 不淘汰、不释放其消息体。"""
+        runner = self._session_runners.get(str(session_id or ""))
+        if runner is None:
+            return False
+        try:
+            return bool(getattr(runner, "busy", False))
+        except Exception:  # noqa: BLE001 - 状态读取失败按未 pin 处理
+            return False
 
     def session_snapshot(self, session_id: str) -> dict:
         """取统一服务快照（活动表行 / 运行态 / 挂起交互载荷）；失败返回空 dict。"""
