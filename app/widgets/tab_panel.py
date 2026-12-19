@@ -4749,8 +4749,8 @@ class TabPanel(QWidget):
                 的延后构建说明（宿主 TabManagerWindow 可能还没初始化完）。
         """
         custom_list_active = self._active_titlebar_list_id is not None
-        self._top_bar.setVisible(not custom_list_active)
         if custom_list_active:
+            self._top_bar.setVisible(False)
             if self._tree_scroll is not None:
                 self._tree_scroll.setVisible(False)
             if self._tree_header is not None:
@@ -4769,6 +4769,8 @@ class TabPanel(QWidget):
         history_active = (
             self._history_page is not None and not tree_active and not self._collapsed
         )
+        # 展开态由历史页填满侧栏（新建入口在历史页内），收起态保留新建对话图标行
+        self._top_bar.setVisible(self._collapsed or not history_active)
         if self._tree_scroll is not None:
             self._tree_scroll.setVisible(tree_active)
         if self._tree_header is not None:

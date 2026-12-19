@@ -131,7 +131,8 @@ function fitText(node, query) {
     }
     const shown = lead + text;
     node.textContent = shown;
-    if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 1) {
+    // data-fade：不截断不加省略号，右侧由 CSS 渐隐遮罩处理（hover 时滑动显示全文）
+    if (!node.hasAttribute('data-fade') && node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 1) {
         let lo = 0;
         let hi = Math.min(shown.length, 240);
         while (lo < hi) {

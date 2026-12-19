@@ -73,11 +73,33 @@ function projectGlyph(folded) {
     return glyph;
 }
 
-function fit(text, cls) {
+function fit(text, cls, fade) {
     const span = el('span', cls, text);
     span.dataset.fit = '';
     span.dataset.query = query;
+    // fade：不做二分截断加省略号，交给 CSS 右侧渐隐（hover 时滑动显示全文）
+    if (fade) span.dataset.fade = '';
     return span;
+}
+
+// 会话标题 hover 滑动：溢出时按超出量平移内层文本展示全文，移出时归位
+function startCaptionSlide(row) {
+    const box = row.querySelector('.caption');
+    const text = row.querySelector('.caption-text');
+    if (!box || !text) return;
+    text.style.transitionDuration = '0s';
+    text.style.transform = '';
+    const overflow = text.scrollWidth - box.clientWidth;
+    if (overflow <= 2) return;
+    text.style.transitionDuration = Math.min(2.4, Math.max(0.7, overflow / 70)) + 's';
+    text.style.transform = 'translateX(-' + overflow + 'px)';
+}
+
+function stopCaptionSlide(row) {
+    const text = row.querySelector('.caption-text');
+    if (!text) return;
+    text.style.transitionDuration = '0.16s';
+    text.style.transform = '';
 }
 
 // 会话运行状态标识（参考 Codex）：运行中旋转环 / 等待回答橙点 / 出错红点
@@ -310,6 +332,8 @@ function renderRow(node, item) {
     node.textContent = '';
     node.oncontextmenu = null;
     node.onpointerdown = null;
+    node.onmouseenter = null;
+    node.onmouseleave = null;
     delete node.dataset.project;
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') +
         item.kind + (item.entering ? ' entering' : '') + (item.exiting ? ' exiting' : '');
@@ -432,7 +456,9 @@ function renderChat(node,item) {
         else act('select',{session_id:item.id});
     }, item.pinned || item.path || item.flat ? 'pick' : 'pick indent');
     b.title = [item.title,item.project,item.branch,item.desc].filter(Boolean).join(' · ');
-    b.replaceChild(fit(item.title,'caption'),b.lastChild);
+    const caption = el('span', 'caption');
+    caption.append(fit(item.title, 'caption-text', true));
+    b.replaceChild(caption, b.lastChild);
     const runState = stateBadge(item.state);
     if (runState) b.insertBefore(runState, b.querySelector('.caption'));
     if (item.selected) {
@@ -448,6 +474,8 @@ function renderChat(node,item) {
     side.append(el('span', 'time', item.meta.replace('分钟前','分').replace('小时前','时').replace('天前','天')));
     side.append(chatActions(item));
     node.append(b, side);
+    node.onmouseenter = () => startCaptionSlide(node);
+    node.onmouseleave = () => stopCaptionSlide(node);
     node.oncontextmenu = e => {e.preventDefault(); e.stopPropagation(); chatMenu({x:e.clientX, y:e.clientY}, item);};
 }
 
