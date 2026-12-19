@@ -6279,15 +6279,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 卡片单实例挂全局容器，这里按目标标签页的可见记录 show/hide
             try:
                 _wid = getattr(win, "_window_id", None)
-                if _wid:
-                    # 工作台页签集合同样 per-tab 独立：切走前快照、切回恢复；
-                    # 新建的对话标签页默认只有一个开始页（不继承上一个的 tab）
+                # [统一会话/P4b] 作用域键 = 当前绑定会话 session_id（回退 window_id）：
+                # 工作台页签集合与浮动卡可见集合按会话独立记忆，切会话即切换作用域
+                _scope = self._current_view_session_id() or _wid
+                if _scope:
+                    # 工作台页签集合同样 per-scope 独立：切走前快照、切回恢复；
+                    # 新会话首次进入默认只有一个开始页（不继承上一个的 tab）
                     _wb = getattr(self, "workbench_panel", None)
                     if _wb is not None:
-                        _wb.switch_scope(_wid)
+                        _wb.switch_scope(_scope)
                     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-                    UIPluginRegistry.get_instance().sync_floating_cards_to_tab(_wid)
+                    UIPluginRegistry.get_instance().sync_floating_cards_to_tab(_scope)
             except Exception:
                 pass
             if pages:

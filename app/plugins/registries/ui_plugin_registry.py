@@ -4520,7 +4520,7 @@ class UIPluginRegistry:
             cards.discard(card_id)
 
     def _resolve_tab_scope(self) -> Optional[str]:
-        """解析浮动卡片可见状态的当前标签页作用域（活跃对话窗口 window_id）"""
+        """解析浮动卡片可见状态的当前作用域（活跃视图的 session_id，回退 window_id）"""
         if self._active_tab_scope is not None:
             return self._active_tab_scope
         try:
@@ -4528,6 +4528,12 @@ class UIPluginRegistry:
 
             tm = TabManagerWindow.get_instance()
             if tm is not None:
+                sid = ""
+                resolver = getattr(tm, "_current_view_session_id", None)
+                if callable(resolver):
+                    sid = str(resolver() or "")
+                if sid:
+                    return sid
                 active = tm.get_current_window()
                 wid = getattr(active, "_window_id", None)
                 if wid:

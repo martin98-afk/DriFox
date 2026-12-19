@@ -82,3 +82,41 @@ def test_global_scope_alias_matches_global_window_id():
     from app.widgets.cards.card_manager import GLOBAL_SCOPE, GLOBAL_WINDOW_ID
 
     assert GLOBAL_SCOPE == GLOBAL_WINDOW_ID
+
+
+def test_resolve_tab_scope_prefers_active_session_id(reg, monkeypatch):
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    class _View:
+        _window_id = "win-legacy"
+
+    class _TM:
+        def _current_view_session_id(self):
+            return "sess-live"
+
+        def get_current_window(self):
+            return _View()
+
+    monkeypatch.setattr(TabManagerWindow, "_instance", _TM())
+    reg._active_tab_scope = None
+
+    assert reg._resolve_tab_scope() == "sess-live"
+
+
+def test_resolve_tab_scope_falls_back_to_window_id(reg, monkeypatch):
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    class _View:
+        _window_id = "win-legacy"
+
+    class _TM:
+        def _current_view_session_id(self):
+            return ""
+
+        def get_current_window(self):
+            return _View()
+
+    monkeypatch.setattr(TabManagerWindow, "_instance", _TM())
+    reg._active_tab_scope = None
+
+    assert reg._resolve_tab_scope() == "win-legacy"

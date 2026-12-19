@@ -108,14 +108,18 @@
   经 `activity_changed` 信号投到主线程 → `ActivityStrip.apply`（muted 保护：投影期自动选中不触发切换）；
   `tabSelected(index)`→`strip.session_at(index)`→`_bind_session(sid)`；`tabCloseRequested`→报错行 dismiss、运行行 stop+forget。
   `_update_tab_icon` / `refresh_capsule_for_window` 在活动条模式下跳过（窗口索引不再对应行）。
-- **P4b 进行中（插件 scope）**：`WindowServiceRegistry` `scope=` 已支持；回调 ctx 加 `session_id`；
+- **P4b 基本完成（插件 scope / UIHost）**：`WindowServiceRegistry` `scope=` 已支持；回调 ctx 加 `session_id`；
   `EV_SESSION_BOUND` 已定义并在 `_bind_session` 发布；`GLOBAL_SCOPE` 别名（= `GLOBAL_WINDOW_ID`）；
   `UIPluginRegistry` 的 `set_context_provider` / `_build_card_context` / `_make_context_provider` /
   `unregister_window` 接受 `scope=`（与 `window_id` 同时给时双写/双清）；卡片 ctx 必含 `session_id`
-  （provider 未给时从宿主当前会话补）。测试：`tests/plugins/test_ui_registry_scope.py`。
-  余下：`_tab_card_visibility` / `_workbench_card_scopes` / `_plugin_tab_scopes` 调用点切到 session_id
-  （与 `workbench_panel.switch_scope` 协调）、`CapabilityPool` host→UIHost（进程一份池）、
-  `register_window` 等插件独立窗口方法保持 window_id。
+  （provider 未给时从宿主当前会话补）。
+  作用域调用点切 session_id：`_apply_active_window_switch` 用 `_current_view_session_id() or window_id` 驱动
+  `workbench_panel.switch_scope` 与 `UIPluginRegistry.sync_floating_cards_to_tab`（工作台页签集合/浮动卡可见集合/
+  工作台卡片 scope 按会话记忆）；`_resolve_tab_scope` 优先返回当前视图 session_id，回退 window_id。
+  `CapabilityPool` host→`UIHost`（`app/plugins/capabilities/ui_host.py`：属性访问动态转发当前活跃窗口；
+  `get_ui_pool` 进程一份池；`_build_ui_capabilities` 走进程池）。
+  测试：`tests/plugins/test_ui_registry_scope.py`、`tests/plugins/test_ui_host.py`。
+  `register_window` 等插件独立窗口方法按设计保持 window_id（不改）。
 - **P4c 清理**：`TabManagerWindow._windows`、`_build_new_window`、per-window 重组件（HookManager/线程池/引擎）。
 
 ## 8. 未决与兼容项
