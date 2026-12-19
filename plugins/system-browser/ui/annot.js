@@ -242,12 +242,21 @@
     if (!badge) return;
     var vw = window.innerWidth || document.documentElement.clientWidth || 1000;
     var left = Math.max(2, Math.min(vw - 30, x - 2));
-    var top = y < 34 ? y + 4 : y - 26;
-    css(badge, {
-      left: left + 'px',
-      top: top + 'px',
-      transform: 'none'
-    });
+    if (y < 34) {
+      css(badge, {
+        left: left + 'px',
+        top: Math.max(2, y - 2) + 'px',
+        'border-radius': '4px 50% 50% 50%',
+        transform: 'none'
+      });
+    } else {
+      css(badge, {
+        left: left + 'px',
+        top: (y - 26) + 'px',
+        'border-radius': '50% 50% 50% 4px',
+        transform: 'none'
+      });
+    }
   }
 
   function renumber() {
@@ -458,7 +467,7 @@
           try {
             var opt = document.createElement('option');
             opt.value = valueText;
-            opt.textContent = valueText;
+            opt.textContent = String(valueText).split(',')[0].replace(/["']/g, '').trim().slice(0, 24) || valueText;
             input.appendChild(opt);
           } catch (e) {}
         }
@@ -930,11 +939,16 @@
     }
 
     function makeFontSelect() {
+      var arrow = 'url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'10\' height=\'6\' viewBox=\'0 0 10 6\'%3E%3Cpath d=\'M1 1l4 4 4-4\' fill=\'none\' stroke=\'%236b7280\' stroke-width=\'1.6\' stroke-linecap=\'round\' stroke-linejoin=\'round\'/%3E%3C/svg%3E")';
       var select = el('select', 'drifox-annot-style-select', {
-        flex: '1', 'min-width': '0', height: '28px', padding: '0 6px', margin: '0',
+        flex: '1', 'min-width': '0', height: '28px', 'max-height': '28px', padding: '0 24px 0 8px', margin: '0',
         border: '1px solid #e5e7eb', 'border-radius': '8px', background: '#ffffff',
-        color: '#1f2329', font: '12.5px/1.2 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
-        outline: 'none', 'box-sizing': 'border-box'
+        color: '#1f2329', font: '12.5px/26px -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
+        outline: 'none', 'box-sizing': 'border-box', overflow: 'hidden',
+        'white-space': 'nowrap', 'text-overflow': 'ellipsis',
+        '-webkit-appearance': 'none', appearance: 'none', cursor: 'pointer',
+        'background-image': arrow, 'background-repeat': 'no-repeat',
+        'background-position': 'right 8px center', 'background-size': '10px 6px'
       });
       var options = ['inherit', 'Microsoft YaHei, sans-serif', 'PingFang SC, sans-serif', 'Segoe UI, sans-serif', 'Arial, sans-serif', 'Georgia, serif', 'monospace'];
       for (var i = 0; i < options.length; i++) {
