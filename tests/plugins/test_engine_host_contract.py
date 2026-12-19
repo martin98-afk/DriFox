@@ -103,13 +103,15 @@ def test_resolve_provider_config_returns_memory_plaintext():
     obj._display_to_config_id = {"MiniMax": "cid1"}
     obj._current_provider_name = "cid1"
     obj._current_model_name = "MiniMax-M3"
-    # 桩需绑定实现依赖的三个内部方法（真实实例上存在）
+    # 桩需绑定实现依赖的内部方法（真实实例上存在）
     obj._resolve_service_provider = types.MethodType(
         OpenAIChatToolWindow._resolve_service_provider, obj
     )
     obj._fuzzy_match_model_name = types.MethodType(
         OpenAIChatToolWindow._fuzzy_match_model_name, obj
     )
+    obj._model_overrides_for = types.MethodType(OpenAIChatToolWindow._model_overrides_for, obj)
+    obj._finalize_model_config = types.MethodType(OpenAIChatToolWindow._finalize_model_config, obj)
     obj._get_model_list_for_provider = lambda cid: obj._valid_configs.get(cid, {}).get("模型列表", [])
 
     resolve = OpenAIChatToolWindow._resolve_provider_config.__get__(obj)

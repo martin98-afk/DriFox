@@ -118,7 +118,8 @@ def test_subagent_delivery_event_is_hidden_from_message_card_batches(monkeypatch
     ) is True
 
     injected = backend._hook_message_queue.get_nowait()
-    assert injected["_turn_id"] == "delivery-1"
+    assert injected["_delivery_id"] == "delivery-1"
+    assert "_turn_id" not in injected
     assert injected["_hook_injected"] is True
     assert group_messages_for_display([injected]) == []
 

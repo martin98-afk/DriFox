@@ -537,6 +537,8 @@ class UIEngine(BaseEngine):
 
         # ---- 提取 hook_event 标记（团队任务邮件等），写入 session 消息时打标 ----
         hook_event = kwargs.pop("_hook_event", None)
+        delivery_id = kwargs.pop("_delivery_id", None)
+        hook_injected = kwargs.pop("_hook_injected", False)
 
         # ---- 提取 ephemeral 标记（交接自动继续等系统触发：不写 session、不渲染气泡）----
         _ephemeral = bool(kwargs.pop("_ephemeral", False))
@@ -607,6 +609,8 @@ class UIEngine(BaseEngine):
             tool_executor=self._tool_executor,
             tools_provider=self.get_session_tools_schema,
             hook_event=hook_event,
+            delivery_id=delivery_id,
+            hook_injected=hook_injected,
             image_attachments=_image_attachments,
             input_attachments=_input_attachments,
             turn_id=kwargs.pop("_turn_id", None),
@@ -1261,6 +1265,8 @@ class _PreSendWorker(QThread):
         image_attachments: list | None = None,
         input_attachments: list | None = None,
         turn_id: str | None = None,
+        delivery_id: str | None = None,
+        hook_injected: bool = False,
         raw_input_text: str | None = None,
         ephemeral: bool = False,
     ):
@@ -1285,6 +1291,8 @@ class _PreSendWorker(QThread):
         self._image_attachments = image_attachments
         self._input_attachments = input_attachments
         self._turn_id = turn_id
+        self._delivery_id = delivery_id
+        self._hook_injected = hook_injected
         self._raw_input_text = raw_input_text
         self._ephemeral = ephemeral
 
@@ -1342,13 +1350,17 @@ class _PreSendWorker(QThread):
                     if r.success and r.output:
                         _inject_hook_to_session(inject_to_session, event_name, r.output, r.status_message)
 
-        # ---- 1. UserPromptSubmit hooks ----
-        _trigger_and_inject("UserPromptSubmit", self._user_prompt_ctx, session)
+        # 可靠内部投递（子代理完成/进展、其它 session.send hook）已经由
+        # 生产端完成上下文分类。它不能再次触发用户输入 hooks，否则会把
+        # 系统通知当成用户发言，产生额外 hook 消息甚至再次注入子代理。
+        if not self._hook_injected:
+            # ---- 1. UserPromptSubmit hooks ----
+            _trigger_and_inject("UserPromptSubmit", self._user_prompt_ctx, session)
 
-        # ---- 2. PreUserMessage hooks ----
-        if self.isInterruptionRequested():
-            return
-        _trigger_and_inject("PreUserMessage", self._pre_user_ctx, session)
+            # ---- 2. PreUserMessage hooks ----
+            if self.isInterruptionRequested():
+                return
+            _trigger_and_inject("PreUserMessage", self._pre_user_ctx, session)
 
         # ---- 3. 添加用户消息 ----
         with self._lock:
@@ -1359,6 +1371,10 @@ class _PreSendWorker(QThread):
                 _add_kwargs["_turn_id"] = self._turn_id
             if self._hook_event:
                 _add_kwargs["_hook_event"] = self._hook_event
+            if isinstance(self._delivery_id, str) and self._delivery_id:
+                _add_kwargs["_delivery_id"] = self._delivery_id
+            if self._hook_injected:
+                _add_kwargs["_hook_injected"] = True
             if self._image_attachments:
                 _add_kwargs["_image_attachments"] = self._image_attachments
             if self._input_attachments:
@@ -1371,7 +1387,8 @@ class _PreSendWorker(QThread):
                 self.user_added.emit()
 
         # ---- 4. PostUserMessage hooks ----
-        _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
+        if not self._hook_injected:
+            _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
 
         # ---- 5. build_messages ----
         if self.isInterruptionRequested():

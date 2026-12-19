@@ -656,8 +656,22 @@ class SubAgentManager(QObject):
             return
 
         # 入队、出现在内存、真正保存到父会话是三个时刻，只有最后一步可确认。
+        from app.core.conversation.message_content import normalize_message
+
         def received(messages):
-            return {m.get("_turn_id") for m in messages if m.get("role") == "user" and m.get("_hook_event")}
+            result = set()
+            for raw in messages or []:
+                m = raw
+                if (
+                    isinstance(raw, dict)
+                    and raw.get("role") == "user"
+                    and raw.get("_hook_event") in {"SubAgentFinished", "SubAgentMessage"}
+                    and raw.get("_hook_injected") is not True
+                ):
+                    m = normalize_message(raw) or raw
+                if m.get("role") == "user" and m.get("_hook_injected") is True and m.get("_delivery_id"):
+                    result.add(m.get("_delivery_id"))
+            return result
 
         saved_messages = (self._session_storage().get(sid) or {}).get("messages") or []
         saved = received(saved_messages)
@@ -670,6 +684,16 @@ class SubAgentManager(QObject):
             activity_ts = live_ts
         for event in pending:
             key = event["event_id"]
+            kind = event["kind"]
+            title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
+            label = self._preset_label(event["agent"])
+            text = f"{title} [{label}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
+            if kind == "question":
+                text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
+            terminal = str(event.get("terminal") or "")
+            if terminal:
+                text += f" [{terminal}]"
+            hook_event = "SubAgentFinished" if kind == "final" else "SubAgentMessage"
             if key in saved:
                 store.acknowledge(key)
                 continue
@@ -687,23 +711,22 @@ class SubAgentManager(QObject):
                 continue
             if not store.claim(key):
                 continue
-            kind = event["kind"]
-            title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
-            label = self._preset_label(event["agent"])
-            text = f"{title} [{label}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
-            if kind == "question":
-                text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
-            terminal = str(event.get("terminal") or "")
-            if terminal:
-                text += f" [{terminal}]"
             send = self._get_session_send()
+            accepted = False
             if send:
-                send(
-                    text + "\n" + event["body"],
-                    expected_session_id=sid,
-                    event_id=key,
-                    hook_event="SubAgentFinished" if kind == "final" else "SubAgentMessage",
-                )
+                try:
+                    accepted = bool(send(
+                        text + "\n" + event["body"],
+                        expected_session_id=sid,
+                        event_id=key,
+                        hook_event=hook_event,
+                    ))
+                except Exception as exc:  # noqa: BLE001 - 通知留在收件箱重试
+                    logger.warning(f"[SubAgentManager] 父会话通知入队失败，保留待重试 {key}: {exc}")
+            if not accepted:
+                store.release(key)
+            else:
+                store.extend_lease(key)
             break
 
     def _suppress_delivery(self, event: Dict[str, Any], activity_ts: Optional[float]) -> bool:
@@ -773,15 +796,30 @@ class SubAgentManager(QObject):
     ) -> None:
         """单条结果经插件注入器发送。
 
-        mode=hook：流式中经 hook 通道静默注入当前对话上下文（不打断）；空闲时
-        session.send 自动降级为普通发送开新轮。文案构建与通道选择均为插件所有物。
+        mode=hook：流式中经 mailbox hook 通道静默注入当前对话上下文（不打断）。
+        空闲时由宿主 backend 直接追加隐藏 delivery 并落库，不启动普通父轮次。
+        文案构建与通道选择均为插件所有物。
         """
         injector = self._resolve_result_injector()
         send = self._get_session_send()
         if injector is None or send is None:
             return
+        # 结果注入也使用可靠投递 ID。能力层只有在携带目标 session_id 时
+        # 才允许 event_id 投递，避免子代理结果被当成普通用户轮次。
+        current = None
         try:
-            delivered = injector(send, task_id, result, success, agent_name, task_description, mode="hook")
+            current = self._current_session() if callable(self._current_session) else None
+        except Exception:
+            current = None
+        target_session_id = str(getattr(current, "session_id", "") or "")
+
+        def send_result(text, **kwargs):
+            if kwargs.get("event_id") and target_session_id:
+                kwargs.setdefault("expected_session_id", target_session_id)
+            return send(text, **kwargs)
+
+        try:
+            delivered = injector(send_result, task_id, result, success, agent_name, task_description, mode="hook")
         except Exception as e:  # noqa: BLE001 - 插件异常不拖垮完成链
             logger.warning(f"[SubAgentManager] 注入器异常: {e}")
             return
@@ -841,7 +879,7 @@ class SubAgentManager(QObject):
             logger.error(f"[SubAgentManager] task_finished.emit 失败 (finished path): {e}")
 
         # 逐条交付：任务一完成就注入，不等同批其他任务。流式中经 hook 静默进
-        # 当前轮上下文；空闲时 hook 降级为 send 开新轮，交付延迟不再由最慢任务
+        # 当前轮上下文，空闲时直接写入 mailbox，交付延迟不再由最慢任务
         # 决定（此前空闲态整批攒到末尾，一个 stall 就扣住全部已完成结果）。
         # 单条注入与批次汇总由此解耦，streaming 只决定汇总走哪条通道。
         source_session = getattr(executor, "_task_session_id", "") or archived.get("session_id")

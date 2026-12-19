@@ -162,28 +162,86 @@ def _resolve_hook_queue_maxsize() -> int:
     return max(16, v)
 
 
-def _put_hook_message(q: "queue.Queue", msg: Dict[str, Any]) -> None:
-    """[⑤] 满时丢最旧保新的非阻塞入队。
+def _is_protected_hook_message(item: Any) -> bool:
+    """判断队列满时是否必须保留消息。用户输入与可靠投递不得被淘汰。"""
+    if not isinstance(item, dict):
+        return False
+    event = item.get("_hook_event")
+    return bool(
+        item.get("_interject") is True
+        or item.get("_hook_injected") is True
+        or item.get("_delivery_id")
+        or item.get("_turn_id")
+        or event in {"TeamMail", "SubAgentFinished", "SubAgentMessage"}
+        or (item.get("role") == "user" and not event)
+    )
 
-    queue.Queue.put 在满时会**阻塞 hook 回调线程**，这里换 nowait：正常路径
-    （队列未满）与 put 逐字节等价；仅异常兜底场景丢弃最旧条目（worker 卡死
-    时 hook 输出本就无法被消费，保新弃旧让最新上下文存活）。drain 路径
-    （withdraw_interject / reclaim_pending_interjects）用 get_nowait，不受影响。
-    """
-    try:
-        q.put_nowait(msg)
+
+def _put_hook_message(q: "queue.Queue", msg: Dict[str, Any]) -> bool:
+    """加入 hook 队列，满时只淘汰普通 hook，用户输入和可靠投递可越过容量上限。"""
+    with q.mutex:
+        items = q.queue
+        if not q.maxsize or len(items) < q.maxsize:
+            items.append(msg)
+            q.unfinished_tasks += 1
+            q.not_empty.notify()
+            return True
+        evict_index = next(
+            (index for index, item in enumerate(items) if not _is_protected_hook_message(item)), None
+        )
+        if evict_index is None:
+            if _is_protected_hook_message(msg):
+                items.append(msg)
+                q.unfinished_tasks += 1
+                q.not_empty.notify()
+                logger.warning("[ChatBackend] hook 队列已满，暂时突破容量以保留用户输入或可靠投递")
+                return True
+            logger.warning("[ChatBackend] hook 队列满且没有可淘汰的普通 hook，拒绝新普通 hook")
+            return False
+        del items[evict_index]
+        # 被淘汰项来自 queue.get 前，必须结束它的未完成计数。
+        q.unfinished_tasks -= 1
+        if q.unfinished_tasks == 0:
+            q.all_tasks_done.notify_all()
+        items.append(msg)
+        q.unfinished_tasks += 1
+        q.not_empty.notify()
+    logger.warning("[ChatBackend] hook 队列满，淘汰一条普通 hook 输出并保留新消息")
+    return True
+
+
+def _ack_hook_messages(q: "queue.Queue", count: int) -> None:
+    """确认已提交或有意丢弃的队列消息，维护 queue.Queue.join 计数。"""
+    if count <= 0:
         return
-    except queue.Full:
-        pass
-    try:
-        q.get_nowait()  # 丢最旧
-    except queue.Empty:
-        pass
-    try:
-        q.put_nowait(msg)
-    except queue.Full:
-        # 理论不可达（刚腾出一格）；并发极端下放弃本条，绝不阻塞回调线程
-        logger.warning("[ChatBackend] hook 队列满且腾格失败，丢弃当前 hook 消息")
+    with q.mutex:
+        q.unfinished_tasks -= count
+        if q.unfinished_tasks <= 0:
+            q.unfinished_tasks = 0
+            q.all_tasks_done.notify_all()
+
+
+def _requeue_hook_messages(q: "queue.Queue", messages: List[Dict[str, Any]]) -> None:
+    """将未能送达的在途消息放回队列，保留其原有未完成任务计数。"""
+    if not messages:
+        return
+    with q.mutex:
+        items = q.queue
+        for message in reversed(messages):
+            if q.maxsize and len(items) >= q.maxsize:
+                evict_index = next(
+                    (index for index, item in enumerate(items) if not _is_protected_hook_message(item)), None
+                )
+                if evict_index is None:
+                    # 保留重新投递的消息，允许短时超过配置上限。
+                    logger.warning("[ChatBackend] 重排可靠投递时队列已满，暂时突破容量")
+                else:
+                    del items[evict_index]
+                    q.unfinished_tasks -= 1
+                    if q.unfinished_tasks == 0:
+                        q.all_tasks_done.notify_all()
+            items.appendleft(message)
+        q.not_empty.notify_all()
 
 
 def _classify_error_text(message: str) -> str:
@@ -279,6 +337,11 @@ class ChatBackend(QObject):
         self._hook_manager: Optional[HookManager] = None
         self._session_store = None
         self._history_manager = None
+        # 子代理/团队通知的独立 mailbox 投递器。内部通知不能复用普通
+        # session.send，否则空闲时会被包装成一轮用户消息并启动父模型。
+        self._internal_delivery_persistor: Optional[Callable[[ChatSession], bool]] = None
+        self._internal_delivery_lock = threading.RLock()
+        self._internal_delivery_pending: set[str] = set()
         self._current_project = None
         # ChatEngine 未创建前暂存的 UI 回调（延迟创建完成后补注册，见 set_all_callbacks）
         self._pending_engine_callbacks: Dict[str, Callable] = {}
@@ -363,6 +426,155 @@ class ChatBackend(QObject):
     def history_manager(self):
         return self._history_manager
 
+    def set_internal_delivery_persistor(self, persistor: Optional[Callable[[ChatSession], bool]]) -> None:
+        """设置内部 mailbox 消息的同步持久化回调。
+
+        回调必须在返回前确认消息已经交给存储层。返回 ``False`` 时，
+        ``deliver_internal_message`` 会撤销刚追加的消息，让子代理收件箱
+        保留事件等待下一次重试。
+        """
+        self._internal_delivery_persistor = persistor if callable(persistor) else None
+
+    def forget_internal_delivery(self, event_id: str) -> None:
+        """丢弃被取消上下文移除的 mailbox 投递号，允许后续重试。"""
+        delivery_id = str(event_id or "").strip()
+        if delivery_id:
+            with self._internal_delivery_lock:
+                self._internal_delivery_pending.discard(delivery_id)
+
+    def _internal_delivery_is_busy(self) -> bool:
+        engine = self._chat_engine
+        if engine is None:
+            return False
+        try:
+            return bool(engine.is_streaming)
+        except Exception:  # noqa: BLE001 - 状态读取失败按空闲处理
+            return False
+
+    def _persist_internal_delivery_fallback(self, session: ChatSession) -> bool:
+        """宿主回调尚未接线时的最小持久化兜底。"""
+        history = self._history_manager
+        if history is None:
+            return False
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return False
+        try:
+            update = getattr(history, "update_session_by_id", None)
+            if callable(update) and callable(getattr(history, "get_session_by_session_id", None)):
+                if history.get_session_by_session_id(sid, cache_messages=False) is not None:
+                    return bool(update(sid, list(session.messages)))
+            save = getattr(history, "save_session", None)
+            if not callable(save):
+                return False
+            result = save(list(session.messages), title=getattr(session, "topic_summary", ""), session_id=sid)
+            # HistoryManager.save_session 的兼容契约没有返回值。只要它没有
+            # 抛异常，就表示保存请求已经交给存储层。明确返回 False 的存储
+            # 插件才表示失败，不能把正常的 None 当作失败回滚 mailbox。
+            return result is not False
+        except Exception as exc:  # noqa: BLE001 - 由调用方回滚并保留收件箱
+            logger.warning(f"[ChatBackend] 内部 mailbox 兜底保存失败: {exc}")
+            return False
+
+    def deliver_internal_message(
+        self,
+        text: str,
+        *,
+        event_id: str,
+        hook_event: str = "SessionSend",
+        expected_session_id: str,
+    ) -> bool:
+        """投递一条父会话内部 mailbox 消息。
+
+        这条链对应父子 agent 的 mailbox 语义。父 worker 忙时消息进入可靠
+        hook 队列，由当前轮消费。父 worker 空闲时直接追加隐藏消息并同步
+        持久化，不创建用户卡片、不触发用户 hooks、不启动普通父模型轮次。
+        """
+        delivery_id = str(event_id or "").strip()
+        session_id = str(expected_session_id or "").strip()
+        body = str(text or "")
+        event = str(hook_event or "SessionSend").strip() or "SessionSend"
+        if not delivery_id or not session_id or not body.strip():
+            return False
+
+        with self._internal_delivery_lock:
+            session = self.get_current_session()
+            if session is None or str(getattr(session, "session_id", "") or "") != session_id:
+                return False
+
+            existing = session.messages
+            if any(
+                isinstance(message, dict)
+                and message.get("_delivery_id") == delivery_id
+                and message.get("_hook_injected") is True
+                for message in existing
+            ):
+                # 旧库消息可能刚由 normalize_message 迁移到内存，原始 DB
+                # 仍没有内部身份字段。对重复 delivery 做一次同步保存，
+                # 让收件箱下一拍能够确认，而不是永久 hold_live。
+                try:
+                    persistor = self._internal_delivery_persistor
+                    persisted = (
+                        bool(persistor(session))
+                        if callable(persistor)
+                        else self._persist_internal_delivery_fallback(session)
+                    )
+                except Exception as exc:  # noqa: BLE001 - 保留收件箱重试
+                    logger.warning(f"[ChatBackend] 既有 mailbox 消息迁移保存失败: {exc}")
+                    return False
+                if not persisted:
+                    return False
+                self._internal_delivery_pending.discard(delivery_id)
+                return True
+            if delivery_id in self._internal_delivery_pending:
+                return True
+
+            if self._internal_delivery_is_busy():
+                accepted = _put_hook_message(
+                    self._hook_message_queue,
+                    {
+                        "role": "user",
+                        "content": body,
+                        "_hook_event": event,
+                        "_delivery_id": delivery_id,
+                        "_delivery_session_id": session_id,
+                        "_hook_injected": True,
+                    },
+                )
+                if accepted:
+                    self._internal_delivery_pending.add(delivery_id)
+                    if len(self._internal_delivery_pending) > 2048:
+                        self._internal_delivery_pending = set(list(self._internal_delivery_pending)[-1024:])
+                return accepted
+
+            before_len = len(existing)
+            try:
+                session.add_user_message(
+                    body,
+                    _hook_event=event,
+                    _delivery_id=delivery_id,
+                    _hook_injected=True,
+                )
+                persistor = self._internal_delivery_persistor
+                persisted = (
+                    bool(persistor(session))
+                    if callable(persistor)
+                    else self._persist_internal_delivery_fallback(session)
+                )
+                if not persisted:
+                    raise OSError("内部 mailbox 消息未确认落库")
+            except Exception as exc:  # noqa: BLE001 - 失败必须回滚，收件箱稍后重试
+                del existing[before_len:]
+                session.bump_messages_version()
+                session._update_timestamp()
+                logger.warning(f"[ChatBackend] 内部 mailbox 投递失败，保留待重试: {exc}")
+                return False
+
+            self._internal_delivery_pending.add(delivery_id)
+            if len(self._internal_delivery_pending) > 2048:
+                self._internal_delivery_pending = set(list(self._internal_delivery_pending)[-1024:])
+            return True
+
 
     def _reload_session_messages(self, session_id: str):
         """消息体重载器：SessionManager 释放非活跃会话消息体后按需重读。
@@ -429,11 +641,8 @@ class ChatBackend(QObject):
         # _pre_tool_message_queue: PreToolUse（同步触发，在 tool 执行后立即消费）
         # 预对话 hook（SessionStart/PreUserMessage/PostUserMessage 等）由 engine.py 直接注入
         # chat_worker 内部 hook（PreAssistant/PostAssistant/Stop）由 worker 直接注入
-        # [⑤内存治理] maxsize 可配（env DRIFOX_HOOK_QUEUE_MAXSIZE，≥16）：
-        # 正常消费路径（worker loop 顶部/tool 后立即）远快于生产，队列常态为空；
-        # 上限只兜底「worker 卡死时 hook 线程被无界 put 拖入内存堆积」。满时
-        # 走 _put_hook_message 丢最旧保新（与 queue 语义的差异仅发生在
-        # 异常兜底场景，正常路径逐字节等价）。
+        # [⑤内存治理] maxsize 可配（env DRIFOX_HOOK_QUEUE_MAXSIZE，≥16）。普通
+        # hook 满时淘汰旧普通 hook 控制堆积，用户插话与可靠投递可以越过容量上限。
         _q_maxsize = _resolve_hook_queue_maxsize()
         self._hook_message_queue: "queue.Queue[Dict]" = queue.Queue(maxsize=_q_maxsize)
         self._pre_tool_message_queue: "queue.Queue[Dict]" = queue.Queue(maxsize=_q_maxsize)
@@ -1242,21 +1451,20 @@ class ChatBackend(QObject):
                 leftover.append(q.get_nowait())
             except queue.Empty:
                 break
-        removed = 0
-        kept: list = []
-        for item in reversed(leftover):
-            if (
-                removed == 0
-                and isinstance(item, dict)
-                and item.get("_interject") is True
-                and item.get("_interject_text") == text
-                and (turn_id is None or item.get("_turn_id") == turn_id)
-            ):
-                removed = 1
-                continue
-            kept.append(item)
-        for item in reversed(kept):
-            q.put(item)
+        removed_index = next(
+            (
+                index for index in range(len(leftover) - 1, -1, -1)
+                if isinstance(leftover[index], dict)
+                and leftover[index].get("_interject") is True
+                and leftover[index].get("_interject_text") == text
+                and (turn_id is None or leftover[index].get("_turn_id") == turn_id)
+            ),
+            None,
+        )
+        removed = int(removed_index is not None)
+        kept = leftover if removed_index is None else leftover[:removed_index] + leftover[removed_index + 1:]
+        _requeue_hook_messages(q, kept)
+        _ack_hook_messages(q, removed)
         if removed:
             logger.info(f"[Interject] 已从队列摘除撤回插话: {text[:40]!r}")
         return removed
@@ -1289,11 +1497,12 @@ class ChatBackend(QObject):
             elif item.get("_interject") is True:
                 recovered.append(item)
             elif item.get("_hook_event") == "TeamMail":
+                self.forget_internal_delivery(item.get("_delivery_id", ""))
                 continue
             else:
                 kept.append(item)
-        for item in kept:
-            q.put(item)
+        _requeue_hook_messages(q, kept)
+        _ack_hook_messages(q, len(leftover) - len(kept))
         if recovered:
             self.stash_recovered_interjects(recovered)
             logger.info(f"[Interject] 停止链路回收 {len(recovered)} 条未消费插话")

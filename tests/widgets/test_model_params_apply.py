@@ -71,3 +71,21 @@ def test_apply_picker_fields_remains_model_scoped(window):
     config = window._get_current_model_config()
     assert "声明_上下文长度" not in config
     assert config["最大输出"] == "8192"
+
+
+def test_query_model_config_keeps_model_overrides(window):
+    """model.config_for/按 query 取模型（子代理统一模型/档案）必须带出模型覆盖。
+
+    漏合并 llm_model_overrides 时上下文长度回落服务商默认（CodeBuddy 8k），
+    子代理预算按 8k 计算，直接触发「系统指令与工具定义已占满输入预算」。
+    """
+    from app.core.modelmeta.model_capabilities import resolve_context_limit
+
+    window._valid_configs["id"].update(
+        {"display_name": "Test", "模型名称": "model", "最大Token": 8192, "模型列表": ["model"]}
+    )
+    window.cfg.llm_model_overrides.value["Test||model"].update({"最大Token": 1000000, "上下文长度": 1000000})
+    for query in ("Test:model", "Test", "model"):
+        cfg = window._resolve_model_config_by_query(query, show_error=False)
+        assert resolve_context_limit(cfg) == 1000000, query
+    assert resolve_context_limit(window._resolve_provider_config("Test", "model")) == 1000000

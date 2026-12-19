@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import collections
 import ctypes
 import heapq
 import os
@@ -1295,6 +1296,9 @@ class OpenAIChatToolWindow(ToolWindow):
             self.backend.tool_executor.set_current_project(self._current_project)
         # 从后端获取组件（前端只负责 UI 逻辑）
         self.history_manager = self.backend.history_manager
+        # 子代理/团队 mailbox 消息必须在确认写库后才算投递成功。
+        # 这条回调绕过普通用户发送链，不创建用户轮次。
+        self.backend.set_internal_delivery_persistor(self._persist_internal_delivery)
         self.session_store = self.backend.session_store
         self.session_manager = self.backend.session_manager
         # 会话卡片缓存只保存轻量状态快照，不再保存整组 QWidget / QWebEngineView 对象
@@ -2448,6 +2452,40 @@ class OpenAIChatToolWindow(ToolWindow):
             return []
         return list(session.messages or [])
 
+    def _model_overrides_for(self, provider_name: str, model_name: str) -> Dict:
+        """按「provider_name||模型名」取 llm_model_overrides（兼容旧纯模型名 key）。"""
+        cfg = getattr(self, "cfg", None)
+        model_overrides = getattr(cfg, "llm_model_overrides", None) if cfg is not None else None
+        if not model_overrides or not model_name:
+            return {}
+        override_data = model_overrides.value or {}
+        overrides = override_data.get(f"{provider_name}||{model_name}") if provider_name else None
+        if overrides is None:
+            overrides = override_data.get(model_name, {})
+        return overrides or {}
+
+    def _finalize_model_config(self, config: Dict, model_name: str) -> Dict:
+        """按已解析出的模型补齐默认参数并叠加用户模型覆盖（按 query 取模型路径的收口）。
+
+        _valid_configs 裸配置只有服务商默认值（如 CodeBuddy 最大Token 8192）；
+        model.config_for 链路（子代理统一模型/模型档案/--model=、标题生成）必须与
+        _get_current_model_config 同序收口：apply_model_defaults → llm_model_overrides。
+        漏掉 overrides 会让参数卡/能力弹窗改的上下文长度、最大Token 失效，预算回落
+        服务商默认 8k，触发「系统指令与工具定义已占满输入预算」。
+        """
+        provider_name = str(config.get("provider_name", "") or "")
+        config["模型名称"] = model_name
+        overrides = self._model_overrides_for(provider_name, model_name)
+        declared = None
+        if overrides:
+            from app.core.modelmeta.model_capabilities import DECLARED_CAPABILITY_KEYS
+
+            declared = {k: overrides[k] for k in DECLARED_CAPABILITY_KEYS if k in overrides}
+        config = apply_model_defaults(config, model_name, declared=declared, provider=provider_name)
+        if overrides:
+            config.update(overrides)
+        return config
+
     def _resolve_provider_config(self, provider: str = "", model: str = "") -> Dict[str, Any]:
         """解析服务商配置为可直接发起 LLM 请求的 llm_config（含明文 API_KEY）。
 
@@ -2488,8 +2526,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 lambda: self._get_model_list_for_provider(config_id),
             )
             model_name = matched or model
-        config["模型名称"] = model_name
-        return apply_model_defaults(config, model_name, provider=config.get("provider_name", ""))
+        return self._finalize_model_config(config, model_name)
 
     def _maybe_build_deferred_content(self):
         """窗口首次激活时补建后台页推迟加载的设置面板。
@@ -6532,7 +6569,6 @@ class OpenAIChatToolWindow(ToolWindow):
         from app.core.conversation.backend import _format_hook_output
 
         tm = self._get_team_manager()
-        tm.mark_mail_running(mail["id"], self._window_id)
 
         task_desc = mail.get("body", mail.get("subject", ""))
         if mail.get("team_task_id"):
@@ -6550,14 +6586,41 @@ class OpenAIChatToolWindow(ToolWindow):
         )
         hook_content = _format_hook_output("TeamMail", content, wrap_system_reminder=False)
 
-        # 推送到 _hook_message_queue，worker 在下一轮 API 调用前自动消费
-        self.backend._hook_message_queue.put(
-            {
-                "role": "user",
-                "content": hook_content,
-                "_hook_event": "TeamMail",
-            }
+        # 团队邮件与子代理结果共用 mailbox 投递语义。mail id 作为稳定
+        # delivery_id，避免 watcher/心跳重复注入同一封邮件。
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        delivery = getattr(self.backend, "deliver_internal_message", None)
+        accepted = bool(
+            callable(delivery)
+            and session is not None
+            and delivery(
+                hook_content,
+                event_id=f"team-mail:{mail['id']}",
+                hook_event="TeamMail",
+                expected_session_id=session.session_id,
+            )
         )
+        if not callable(delivery):
+            # 兼容尚未升级的后端桩/插件宿主。真实 ChatBackend 一定走上面的
+            # mailbox API，旧宿主至少保留可靠 hook 队列语义。
+            from app.core.conversation.backend import _put_hook_message
+
+            accepted = _put_hook_message(
+                self.backend._hook_message_queue,
+                {
+                    "role": "user",
+                    "content": hook_content,
+                    "_hook_event": "TeamMail",
+                    "_hook_injected": True,
+                    "_delivery_id": f"team-mail:{mail['id']}",
+                    **({"_delivery_session_id": session.session_id} if session is not None else {}),
+                },
+            )
+        if not accepted:
+            logger.warning(f"[TeamMail] hook 队列拒绝邮件 #{mail['id']}，保持 pending 等待重试")
+            return
+
+        tm.mark_mail_running(mail["id"], self._window_id)
 
         # 记录注入的邮件信息，供流结束时标记完成
         self._injected_team_mails.append(
@@ -7192,7 +7255,7 @@ class OpenAIChatToolWindow(ToolWindow):
             )
             if matched is not None:
                 config = self._valid_configs[config_id].copy()
-                config["模型名称"] = matched
+                config = self._finalize_model_config(config, matched)
                 config["capability_type"] = capability_type
                 return config
             else:
@@ -7209,10 +7272,10 @@ class OpenAIChatToolWindow(ToolWindow):
         config_id = self._resolve_service_provider(model_value)
         if config_id is not None and _allowed(config_id):
             config = self._valid_configs[config_id].copy()
+            config = self._finalize_model_config(config, str(config.get("模型名称", "") or ""))
             config["capability_type"] = capability_type
             return config
         # 格式: "模型名" — 在当前服务商模糊匹配
-        config = self._get_current_model_config()
         provider = self._current_provider_name
         if not _allowed(provider):
             return None
@@ -7223,8 +7286,8 @@ class OpenAIChatToolWindow(ToolWindow):
             lambda: self._get_model_list_for_provider(provider),
         )
         if matched is not None:
-            config = dict(config)
-            config["模型名称"] = matched
+            config = self._valid_configs.get(provider, {}).copy()
+            config = self._finalize_model_config(config, matched)
             config["capability_type"] = capability_type
             return config
         else:
@@ -17745,6 +17808,30 @@ class OpenAIChatToolWindow(ToolWindow):
             parent=self,
         )
 
+    def _persist_internal_delivery(self, session) -> bool:
+        """同步保存 mailbox 内部消息，供子代理/团队通知确认投递。"""
+        if session is None or getattr(session, "is_temp", False):
+            return False
+        if getattr(self, "_is_destroyed", False):
+            return False
+        current = self.session_manager.get_current_session() if self.session_manager else None
+        if current is not session:
+            return False
+        history = getattr(self, "history_manager", None)
+        if history is None:
+            return False
+        self._session_dirty = True
+        try:
+            written = self._write_session_history(session)
+            # JSON/旧存储仍有延迟保存路径，mailbox 确认必须穿透到磁盘。
+            if getattr(history, "writes_message_log", False) is not True:
+                history.flush()
+            return bool(written)
+        except Exception as exc:  # noqa: BLE001 - backend 会回滚并保留收件箱
+            self._session_dirty = True
+            logger.warning(f"[Mailbox] 内部消息同步保存失败: {exc}")
+            return False
+
     def _commit_message_change(self):
         self._session_dirty = True
         if getattr(getattr(self, "history_manager", None), "writes_message_log", False) is True:
@@ -18945,7 +19032,7 @@ class OpenAIChatToolWindow(ToolWindow):
                     except Exception as e:
                         logger.warning(f"[DELETE] 摘除队列插话失败: {e}")
                 self._interject_withdrawn_texts.add(ghost_text)
-                if self._remove_interject_ghost_card(ghost_text):
+                if self._remove_interject_ghost_card(ghost_text, turn_id=getattr(card, "_turn_id", None)):
                     logger.info("[DELETE] 幽灵插话卡片已移除（session 无对应消息）")
                 return
             if entry is not None:
@@ -22887,6 +22974,7 @@ class OpenAIChatToolWindow(ToolWindow):
             "_interject_text": user_text,
             "_turn_id": uuid.uuid4().hex,
             "_interject_image_paths": list(image_paths),
+            "_interject_pending": True,
             **(entry.get("input_meta") or {}),
         }
         _pending_ctx: dict = {}
@@ -22907,7 +22995,39 @@ class OpenAIChatToolWindow(ToolWindow):
         if _pending_ctx:
             msg["_interject_pending_ctx"] = _pending_ctx
             logger.info(f"[Interject] 携带命令/技能提示词入队: {sorted(_pending_ctx)}")
-        self.backend._hook_message_queue.put(msg)
+        # 用户插话在入队时先写入会话，确保进程在 worker 消费前退出也不会丢消息。
+        # worker 注入时按 _turn_id 去重，API 请求列表仍只追加一次。
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        persisted = False
+        if session is not None:
+            try:
+                session.add_user_message(
+                    content=msg["content"],
+                    _turn_id=msg["_turn_id"],
+                    _interject_pending=True,
+                    _image_attachments=msg.get("_interject_image_paths"),
+                    **(entry.get("input_meta") or {}),
+                )
+                self._commit_message_change()
+                persisted = True
+            except Exception:
+                logger.exception("[Interject] 用户消息预写入会话失败，拒绝进入 worker 队列")
+                return
+        from app.core.conversation.backend import _put_hook_message
+
+        if not _put_hook_message(self.backend._hook_message_queue, msg):
+            # 插话被标记为受保护消息，正常情况下即使队列满也会接收。
+            # 极端失败时撤掉幽灵卡并保留输入，避免界面显示一条未送达消息。
+            logger.error("[Interject] 用户消息未能进入 worker 队列")
+            if persisted and session is not None:
+                session.set_messages(
+                    [m for m in session.messages if m.get("_turn_id") != msg["_turn_id"]],
+                    preserve_compaction=False,
+                )
+                self._commit_message_change()
+            if show_user_card:
+                self.input_area.setPlainText(user_text)
+            return
         logger.info(
             f"[Interject] 入队 win={getattr(self, '_window_id', '?')} "
             f"backend={id(self.backend)} text={user_text[:40]!r}"
@@ -22978,9 +23098,37 @@ class OpenAIChatToolWindow(ToolWindow):
                     withdraw(text, turn_id=turn_id)
             except Exception as e:
                 logger.warning(f"[Interject] 摘除队列插话失败: {e}")
+        # 预写入会话的插话在 worker 消费前被停止或撤回时也要移除，
+        # 否则卡片虽消失，历史仍会留下无法对应回复的用户轮次。
+        self._remove_pending_interject_from_session(turn_id, text)
         self._rebuild_batch_cards_from_layout()
         self._refresh_all_cards_round_index()
         return True
+
+    def _remove_pending_interject_from_session(self, turn_id: str | None, text: str = "") -> bool:
+        """删除仍标记为 pending 的预写入插话并立即保存。"""
+        session_manager = getattr(self, "session_manager", None)
+        session = session_manager.get_current_session() if session_manager else None
+        if session is None:
+            return False
+        kept = []
+        removed = False
+        for message in session.messages:
+            same_turn = bool(turn_id and message.get("_turn_id") == turn_id)
+            same_text = not text or content_to_text(message.get("content", "")) == text
+            if (
+                same_turn
+                and message.get("role") == "user"
+                and message.get("_interject_pending") is True
+                and same_text
+            ):
+                removed = True
+                continue
+            kept.append(message)
+        if removed:
+            session.set_messages(kept, preserve_compaction=False)
+            self._commit_message_change()
+        return removed
 
     def _withdraw_interject_to_input(self, card: MessageCard):
         """幽灵插话卡撤回后取回输入框（文本回填 + 登记去重）
@@ -23088,7 +23236,8 @@ class OpenAIChatToolWindow(ToolWindow):
         if "id" not in entry:
             self._pending_message_seq += 1
             entry["id"] = f"q{self._pending_message_seq}"
-        if entry.get("event_id") and not self._can_deliver_session_event(entry):
+        is_delivery = bool(entry.get("event_id"))
+        if is_delivery and not self._can_deliver_session_event(entry):
             return
         user_text = str(entry.get("text", ""))
         image_paths = entry.get("image_paths") or []
@@ -23101,22 +23250,26 @@ class OpenAIChatToolWindow(ToolWindow):
                 image_paths=list(image_paths),
                 model_name=str(llm_config.get("模型名称", "") or ""),
             )
-        # 用户气泡在实际发送时才进入消息列表（排队时未显示）
-        turn_id = entry.get("event_id") or uuid.uuid4().hex
-        user_card = self._append_user_message(
-            user_text,
-            image_attachments=image_paths or None,
-            input_meta=entry.get("input_meta"),
-            source_message={"role": "user", "content": user_text, "_hook_event": hook_event} if hook_event else None,
-        )
-        user_card._turn_id = turn_id
-        if self._should_follow_bottom():
-            self._scroll_to_bottom()
+        # 内部投递只创建 assistant 卡片，消息本身由 engine 写入隐藏 hook 记录。
+        turn_id = None if is_delivery else uuid.uuid4().hex
+        user_card = None
+        if not is_delivery:
+            user_card = self._append_user_message(
+                user_text,
+                image_attachments=image_paths or None,
+                input_meta=entry.get("input_meta"),
+                source_message={"role": "user", "content": user_text, "_hook_event": hook_event}
+                if hook_event
+                else None,
+            )
+            user_card._turn_id = turn_id
+            if self._should_follow_bottom():
+                self._scroll_to_bottom()
         assistant_card = self._append_assistant_message(
             model_name=self._current_model_name,
             config_id=self._current_provider_name,
         )
-        assistant_card._turn_id = turn_id
+        assistant_card._turn_id = entry.get("event_id") or turn_id
         self._reply_token = object()
         self._current_assistant_card = assistant_card
         self._response_start_time = time.time()
@@ -23130,9 +23283,10 @@ class OpenAIChatToolWindow(ToolWindow):
                 return
             self._deferred_send_pending = max(0, self._deferred_send_pending - 1)
             if self.session_manager.get_current_session() is not session or (
-                entry.get("event_id") and not self._can_deliver_session_event(entry)
+                is_delivery and not self._can_deliver_session_event(entry)
             ):
-                user_card.deleteLater()
+                if user_card is not None:
+                    user_card.deleteLater()
                 assistant_card.deleteLater()
                 if getattr(self, "_current_assistant_card", None) is assistant_card:
                     self._current_assistant_card = None
@@ -23145,7 +23299,8 @@ class OpenAIChatToolWindow(ToolWindow):
             # 在发送前拦下：条目回队首等本轮结束续发，UI 保持流式态。
             if self._worker_actually_busy():
                 assistant_card.deleteLater()
-                user_card.deleteLater()
+                if user_card is not None:
+                    user_card.deleteLater()
                 self._current_assistant_card = None
                 if entry.get("event_id"):
                     # 收件箱会重试；不把绑定会话的通知变成可编辑或跨会话续发的普通消息。
@@ -23156,7 +23311,9 @@ class OpenAIChatToolWindow(ToolWindow):
                 return
             if session and self.backend.tool_executor:
                 self.backend.set_session_context(session.session_id)
-            engine_kwargs = {"_turn_id": turn_id, **(entry.get("input_meta") or {})}
+            engine_kwargs = {**(entry.get("input_meta") or {})}
+            if turn_id:
+                engine_kwargs["_turn_id"] = turn_id
             if _user_content is not None:
                 engine_kwargs["_user_content"] = _user_content
             if image_paths:
@@ -23165,11 +23322,17 @@ class OpenAIChatToolWindow(ToolWindow):
             # 否则落库后被当成用户亲口说的话（用户气泡 + 进标题/历史指纹）
             if hook_event:
                 engine_kwargs["_hook_event"] = hook_event
+            if is_delivery:
+                engine_kwargs["_delivery_id"] = entry["event_id"]
+                engine_kwargs["_hook_injected"] = True
             self._session_dirty = True
             reply_token = self._reply_token
             sent = self.backend.send_message_to_engine(user_text, **engine_kwargs)
             if not sent:
-                stored = session and any(user_turn_id(msg) == turn_id for msg in session.messages)
+                stored = session and any(
+                    (msg.get("_delivery_id") == entry.get("event_id") if is_delivery else user_turn_id(msg) == turn_id)
+                    for msg in session.messages
+                )
                 if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
                     if not stored:
                         self._discard_deferred_cards(assistant_card, user_card)
@@ -23186,7 +23349,8 @@ class OpenAIChatToolWindow(ToolWindow):
                 # 预处理可能已写入用户消息；此时保留已发送的气泡，避免重试重复写入。
                 if stored:
                     return
-                user_card.deleteLater()
+                if user_card is not None:
+                    user_card.deleteLater()
                 if entry.get("event_id"):
                     return
                 self._pending_message_queue.insert(0, entry)
@@ -23967,11 +24131,29 @@ class OpenAIChatToolWindow(ToolWindow):
         return bool(
             session
             and session.session_id == payload.get("expected_session_id")
-            and not any(m.get("_turn_id") == payload["event_id"] and m.get("role") == "user" for m in session.messages)
+            and not any(
+                m.get("_delivery_id") == payload["event_id"]
+                and m.get("role") == "user"
+                and m.get("_hook_injected") is True
+                for m in session.messages
+            )
         )
 
     def _handle_action_send(self, payload):
         if payload.get("event_id"):
+            # 可靠内部通知即使早先已经进入 action_queue，也必须改走
+            # mailbox。不能让旧队列条目落入普通 _continue_from_entry 轮次。
+            delivery = getattr(self.backend, "deliver_internal_message", None)
+            if callable(delivery):
+                if not self._action_session_matches(payload):
+                    return
+                delivery(
+                    str(payload.get("text") or ""),
+                    event_id=str(payload.get("event_id") or ""),
+                    hook_event=str(payload.get("hook_event") or "SessionSend"),
+                    expected_session_id=str(payload.get("expected_session_id") or ""),
+                )
+                return
             if self._can_deliver_session_event(payload):
                 self._continue_from_entry(payload)
             return
@@ -24160,6 +24342,15 @@ class OpenAIChatToolWindow(ToolWindow):
             return False
         if getattr(session, "_has_user_message_cached", False) and session.messages:
             return True
+        # Codex 风格 mailbox 投递是会话数据的一部分，即使当前会话还没有
+        # 真实用户轮次也必须保留 delivery，后续元数据/团队状态变更才能继续落库。
+        if any(
+            isinstance(message, dict)
+            and message.get("_hook_injected") is True
+            and message.get("_delivery_id")
+            for message in session.messages
+        ):
+            return True
         if is_session_empty(session):
             if getattr(session, "_empty_history_cleanup_pending", False):
                 self._discard_empty_session_history(session)
@@ -24194,6 +24385,7 @@ class OpenAIChatToolWindow(ToolWindow):
 
     def _write_session_history(self, session):
         saved_messages = list(session.messages)
+        written = False
 
         # 🛡️ 团队元数据：高频保存路径（每轮消息）也需携带团队字段，
         # 否则团队窗口的会话记录缺 team_run_id/agent_name，恢复时按
@@ -24265,6 +24457,9 @@ class OpenAIChatToolWindow(ToolWindow):
                     **team_kwargs,
                 )
                 self._current_session_id = session.session_id if session else None
+                written = True
+            else:
+                written = True
         else:
             # 🛡️ 新会话首次入库：优先用 session.originating_project（用户首次发消息时锁定），
             # 若未锁定则查 SQLite，最后兜底 _current_project。
@@ -24285,6 +24480,7 @@ class OpenAIChatToolWindow(ToolWindow):
                 **team_kwargs,
             )
             self._current_session_id = session.session_id if session else None
+            written = True
 
         # 🛡️ 成功保存后清除脏标记，后续无变更的重复 save 将被跳过
         self._session_dirty = False
@@ -24293,6 +24489,7 @@ class OpenAIChatToolWindow(ToolWindow):
         # Tab 模式广播其他窗口（跨窗口即时同步）。原实现仅 refresh_history_card_if_visible，
         # 缺失欢迎卡片失效与跨窗口广播 → 历史/欢迎卡片会话 tab 显示陈旧快照。
         self._notify_history_data_changed()
+        return written
 
     @staticmethod
     def _count_user_messages(messages: List[Dict]) -> int:
@@ -24341,6 +24538,103 @@ class OpenAIChatToolWindow(ToolWindow):
             if isinstance(ts, int) and ts > best:
                 best = ts
         return best
+
+    @staticmethod
+    def _worker_message_key(message: Dict[str, Any]):
+        """返回可跨 worker 快照匹配的消息键。
+
+        worker 运行期间会持有一份会话副本。UI 线程可能同时追加插话或内部
+        投递，收尾时不能再用整表覆盖真实会话。用户轮次和可靠投递都有稳定
+        ID，老消息没有 ID 时用时间戳和正文作有限兜底。
+        """
+        if not isinstance(message, dict):
+            return None
+        delivery_id = message.get("_delivery_id")
+        if delivery_id:
+            return ("delivery", str(delivery_id))
+        turn_id = user_turn_id(message)
+        if turn_id:
+            return ("turn", turn_id)
+        # 旧历史消息没有稳定身份。正文和时间戳不能作为唯一键，同一句话
+        # 可以合法发送多次，而且旧消息常常没有 ts_ms。调用方会用字典指纹
+        # 消费已存在的同一条，剩余项一律保留。
+        return None
+
+    @staticmethod
+    def _worker_message_fingerprint(message: Dict[str, Any]):
+        """为没有稳定 ID 的消息生成可比较指纹。"""
+        try:
+            # ChatSession.normalize_message 会为普通 user 补上 params={}，
+            # worker 快照可能没有该键。比较时只忽略这个规范化无关差异。
+            comparable = dict(message)
+            if comparable.get("role") == "user" and comparable.get("params") == {}:
+                comparable.pop("params", None)
+            return json.dumps(comparable, option=json.OPT_SORT_KEYS)
+        except Exception:
+            return repr(message)
+
+    @classmethod
+    def _merge_worker_messages(
+        cls, worker_messages: List[Dict[str, Any]], current_messages: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """合并 worker 快照与快照期间已写入会话的消息。
+
+        worker 快照负责本轮 assistant/tool 结果。并发期间新增的用户消息、
+        可靠内部投递和未消费插话必须保留。带 ``_partial`` 的旧流式占位仅在
+        worker 没有更新到更晚 assistant 结果时保留。
+        """
+        incoming = list(worker_messages or [])
+        current = list(current_messages or [])
+        if not incoming:
+            return current
+
+        incoming_keys = {
+            key for key in (cls._worker_message_key(message) for message in incoming) if key is not None
+        }
+        incoming_fingerprints = collections.Counter(
+            cls._worker_message_fingerprint(message) for message in incoming
+        )
+        incoming_max_ts = cls._max_message_ts_ms(incoming)
+        merged = list(incoming)
+        appended_keys = set(incoming_keys)
+
+        for message in current:
+            if not isinstance(message, dict):
+                continue
+            key = cls._worker_message_key(message)
+            if key is not None and key in appended_keys:
+                # worker 已消费的预写入插话会以同一 _turn_id 回传。以 worker
+                # 版本替换 pending 标记，避免重复且清除临时状态。
+                continue
+
+            fingerprint = cls._worker_message_fingerprint(message)
+            if incoming_fingerprints[fingerprint]:
+                # 没有稳定 ID 的历史消息按出现次数匹配。这样两条正文相同
+                # 的独立用户消息不会因为同一个 fallback key 被吞掉。
+                incoming_fingerprints[fingerprint] -= 1
+                continue
+
+            role = message.get("role")
+            keep = False
+            if role == "user":
+                # 这些消息可能在 worker 启动后才进入真实会话。
+                # 没有稳定 ID 的旧用户消息也必须保留，宁可在旧元数据被改写
+                # 时出现一次重复，也不能把真实输入静默丢掉。
+                keep = True
+            elif message.get("_partial"):
+                # 流式中途周期落盘的占位只有在时间上确实晚于 worker 快照
+                # 时才保留。worker 已生成正式 assistant 结果时让正式结果替换它。
+                ts_ms = message.get("ts_ms")
+                keep = isinstance(ts_ms, int) and ts_ms > incoming_max_ts
+
+            if not keep:
+                continue
+            if key is not None and key in appended_keys:
+                continue
+            merged.append(message)
+            if key is not None:
+                appended_keys.add(key)
+        return merged
 
     def _reconcile_injected_interject_cards(self, messages: List[Dict[str, Any]]) -> bool:
         """把已落入会话的插话临时卡绑定到正式消息批次，避免滚动时重复建卡。"""
@@ -24562,8 +24856,9 @@ class OpenAIChatToolWindow(ToolWindow):
         if callable(_stamp):
             _stamp(messages)
 
-        session.set_messages(messages or [], preserve_compaction=False)
-        self._reconcile_injected_interject_cards(messages or [])
+        merged_messages = self._merge_worker_messages(messages or [], session.messages)
+        session.set_messages(merged_messages, preserve_compaction=False)
+        self._reconcile_injected_interject_cards(merged_messages)
         # 工具迭代和最终回复经所有过期回调守卫确认后立即提交。
         self._commit_message_change()
 
@@ -28139,9 +28434,12 @@ class OpenAIChatToolWindow(ToolWindow):
             )
             return False
 
-        # 直接写入 session，不走 _on_messages_updated（避免触发 ring/卡片刷新副作用）
+        # 直接写入 session，不走 _on_messages_updated（避免触发 ring/卡片刷新副作用）。
+        # worker 只持有启动时副本，合并快照期间已经预写入的用户/内部消息，
+        # 防止停止收尾把插话或可靠投递覆盖掉。
+        merged_messages = self._merge_worker_messages(interrupted_messages, session.messages)
         # preserve_compaction=False：worker 送回的是未压缩消息，保留旧缓存会导致 state 不一致
-        session.set_messages(interrupted_messages, preserve_compaction=False)
+        session.set_messages(merged_messages, preserve_compaction=False)
         return True
 
     def _on_finalize_complete(self, interrupted_messages: List[Dict[str, Any]], reply_token=None):
@@ -28258,7 +28556,7 @@ class OpenAIChatToolWindow(ToolWindow):
             # 🛡️ 插话被回收 = 消息从未落库：删除 _interject_entry 创建的幽灵卡片，
             # 否则该卡片撤回/删除时因 session 无对应消息而静默失败
             # （[UNDO] Cannot determine valid round_index for card）。
-            self._remove_interject_ghost_card(text)
+            self._remove_interject_ghost_card(text, turn_id=item.get("_turn_id"))
             if not self.input_area.toPlainText().strip():
                 self.input_area.setPlainText(text)
             else:

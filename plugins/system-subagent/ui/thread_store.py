@@ -377,6 +377,21 @@ class AgentThreadStore:
             (self.owner, now + 15, event_id, self.owner, now + 5),
         )
 
+    def release(self, event_id):
+        """释放未能入队的投递租约，允许下次心跳立即重试。"""
+        self.execute(
+            f"UPDATE {self.inbox} SET lease_owner='',lease_until=0 WHERE event_id=? AND acknowledged=0 "
+            "AND lease_owner=?",
+            (event_id, self.owner),
+        )
+
+    def extend_lease(self, event_id, seconds=90):
+        """延长当前实例已入队投递的租约，等待 worker 将消息保存到会话。"""
+        self.execute(
+            f"UPDATE {self.inbox} SET lease_until=? WHERE event_id=? AND acknowledged=0 AND lease_owner=?",
+            (time.time() + max(15, int(seconds)), event_id, self.owner),
+        )
+
     def acknowledge(self, event_id):
         self.execute(f"UPDATE {self.inbox} SET acknowledged=1 WHERE event_id=? AND acknowledged=0", (event_id,))
 

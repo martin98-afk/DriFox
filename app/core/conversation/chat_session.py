@@ -281,13 +281,22 @@ class ChatSession:
 
     def add_user_message(self, content, **kwargs):
         """添加用户消息，支持 str 和 list（multimodal content）"""
+        hook_injected = kwargs.get("_hook_injected") is True
         msg = {
             "role": "user",
-            "_turn_id": kwargs.get("_turn_id") or uuid.uuid4().hex,
             "content": content,
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "ts_ms": int(time.time() * 1000),  # 毫秒级，同秒连发时用于排序（见上）
         }
+        if not hook_injected:
+            msg["_turn_id"] = kwargs.get("_turn_id") or uuid.uuid4().hex
+        delivery_id = kwargs.get("_delivery_id")
+        if isinstance(delivery_id, str) and delivery_id:
+            msg["_delivery_id"] = delivery_id
+        if kwargs.get("_hook_injected") is True:
+            msg["_hook_injected"] = True
+        if kwargs.get("_interject_pending") is True:
+            msg["_interject_pending"] = True
         if kwargs.get("params"):
             msg["params"] = kwargs["params"]
         hook_event = kwargs.get("_hook_event")

@@ -307,7 +307,10 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monk
     assert len(sent) == 1
     text, args = sent[0]
     assert "final answer" in text and args["expected_session_id"] == "session"
-    msg = {"role": "user", "_turn_id": args["event_id"], "_hook_event": args["hook_event"], "content": text}
+    msg = {
+        "role": "user", "_delivery_id": args["event_id"], "_hook_event": args["hook_event"],
+        "_hook_injected": True, "content": text,
+    }
     live.messages.append(msg)
     manager.deliver_parent_events()
     assert manager.thread_store.deliveries("session")
@@ -547,7 +550,7 @@ def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     OpenAIChatWorker._append_injected_messages(worker, messages)
     OpenAIChatWorker._append_injected_messages(worker, messages)
     assert visible == [
-        {"role": "user", "_turn_id": "report-1", "_hook_event": "SubAgentMessage",
+        {"role": "user", "_delivery_id": "report-1", "_hook_event": "SubAgentMessage",
          "_hook_injected": True, "content": "progress"}
     ]
 
@@ -567,6 +570,25 @@ def test_lost_queue_replayed_after_restart(store, manager):
     assert delivered == [message, message]
     assert manager.thread_store.lookup("session", "first")["status"] == "interrupted"
     assert manager.thread_store.notifications(["first"], 0)[-1]["terminal"] == "interrupted"
+
+
+def test_subagent_delivery_id_is_not_a_user_turn(manager):
+    """父会话投递 ID 只负责回执幂等，不占用户轮次或撤销定位。"""
+    from app.core.conversation.message_content import (
+        consolidate_messages, counts_as_session_input, find_turn_index, group_messages_for_display,
+    )
+
+    raw = {
+        "role": "user", "content": "完成", "_delivery_id": "event-1",
+        "_hook_event": "SubAgentFinished", "_hook_injected": True,
+    }
+    message = consolidate_messages([raw])[0]
+    assert message["_delivery_id"] == "event-1"
+    assert "_turn_id" not in message
+    assert not counts_as_session_input(message)
+    assert find_turn_index([message], "event-1") is None
+    assert group_messages_for_display([message]) == []
+    assert counts_as_session_input({"role": "user", "content": "真实用户", "_turn_id": "user-1"})
 
 
 def test_parent_tool_registration_and_worker_only_context(monkeypatch):

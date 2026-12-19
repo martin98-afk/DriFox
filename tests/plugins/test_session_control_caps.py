@@ -114,6 +114,7 @@ def test_hook_mode_custom_hook_event():
             break
     assert len(msgs) == 1
     assert msgs[0]["_hook_event"] == "SubAgentFinished"
+    assert "_turn_id" not in msgs[0]
     assert msgs[0]["_hook_injected"] is True
     assert "sub-agent-finished-hook" in msgs[0]["content"]
 

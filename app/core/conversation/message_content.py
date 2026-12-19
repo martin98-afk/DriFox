@@ -103,10 +103,12 @@ def _msg_feature(msg: Any):
         return (
             msg.get("role", ""),
             user_turn_id(msg),
+            msg.get("_delivery_id", ""),
             str(msg.get("timestamp") or ""),
             msg.get("ts_ms") if isinstance(msg.get("ts_ms"), (int, str)) else None,
             msg.get("_hook_event", ""),
             msg.get("_hook_injected", False),
+            msg.get("_interject_pending", False),
             msg.get("model_name", ""),
             msg.get("provider_name", ""),
             msg.get("config_id", ""),
@@ -850,10 +852,10 @@ def user_turn_id(message) -> str | None:
 
 
 def counts_as_session_input(msg: dict) -> bool:
-    """保存和历史计数沿用旧 TeamMail 规则，同时接纳能力池独立发送的轮次。"""
-    return msg.get("role") == "user" and (
-        not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail" or user_turn_id(msg) is not None
-    )
+    """统计真实会话输入，系统投递的上下文事件不占用户轮次。"""
+    if msg.get("role") != "user" or msg.get("_hook_injected") is True:
+        return False
+    return not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail" or user_turn_id(msg) is not None
 
 
 def find_turn_index(messages, turn_id: str) -> int | None:
@@ -880,10 +882,30 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         return None
 
     normalized: Dict[str, Any] = {"role": role}
-    if turn_id := user_turn_id(message):
+    hook_event = message.get("_hook_event")
+    turn_id = user_turn_id(message)
+    # 子代理完成/进展事件本身就代表内部投递。旧版不同版本的文案前缀并不
+    # 稳定，因此迁移依据事件身份，避免依赖正文格式再次漏判。
+    raw_text = content_to_text(message.get("content", ""))
+    legacy_subagent_text = raw_text.startswith(("子代理任务完成", "子代理进展", "子代理提问"))
+    internal_subagent = (
+        role == "user"
+        and hook_event in {"SubAgentFinished", "SubAgentMessage"}
+        and (message.get("_hook_injected") is True or legacy_subagent_text)
+    )
+    if turn_id and not internal_subagent:
         normalized["_turn_id"] = turn_id
+    delivery_id = message.get("_delivery_id")
+    if isinstance(delivery_id, str) and delivery_id:
+        normalized["_delivery_id"] = delivery_id
+    elif internal_subagent and turn_id:
+        normalized["_delivery_id"] = turn_id
     if message.get("_hook_injected") is True:
         normalized["_hook_injected"] = True
+    elif internal_subagent:
+        normalized["_hook_injected"] = True
+    if message.get("_interject_pending") is True:
+        normalized["_interject_pending"] = True
 
     if message.get("timestamp"):
         normalized["timestamp"] = str(message.get("timestamp"))

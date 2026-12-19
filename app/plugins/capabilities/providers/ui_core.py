@@ -945,14 +945,16 @@ def _send_with_mode(
     ephemeral: bool = False,
     mode: str = "queue",
     hook_event: str = "SessionSend",
+    event_id: str = "",
 ) -> bool:
     """session.send 三模式（queue 默认 / skip 流式中忽略 / hook 流式中注入消息列表）。
 
     - queue：入队等本轮结束 drain 后发送（原契约）。
     - skip：流式中直接拒绝（返回 False，调用方感知被忽略）；空闲正常入队。
     - hook：流式中经 backend._hook_message_queue 注入当前对话上下文，worker
-      工具循环下一轮消费（不建卡不打断，同 SubAgentFinished 通道）；空闲时
-      降级为普通 send 开新轮（hook 队列无 worker 消费，滞留会拖到下轮开头）。
+      工具循环下一轮消费（不建卡不打断，同 SubAgentFinished 通道）；无 event_id
+      的普通 hook 仍沿用队列降级语义，可靠内部投递由 _session_control.send
+      的 mailbox 分支处理。
     hook_event：注入消息的 _hook_event 事件标记（也用作 _format_hook_output
     标签），调用方可自定义（如 SubAgentFinished）保留语义。
 
@@ -971,16 +973,30 @@ def _send_with_mode(
             hook_q = getattr(backend, "_hook_message_queue", None)
             if hook_q is not None:
                 try:
-                    from app.core.conversation.backend import _format_hook_output
+                    from app.core.conversation.backend import _format_hook_output, _put_hook_message
 
-                    hook_q.put(
+                    current_session = None
+                    getter = getattr(backend, "get_current_session", None)
+                    if callable(getter):
+                        current_session = getter()
+
+                    accepted = _put_hook_message(
+                        hook_q,
                         {
                             "role": "user",
                             "content": _format_hook_output(hook_event, text, wrap_system_reminder=False),
                             "_hook_event": hook_event,
                             "_hook_injected": True,
+                            **({"_delivery_id": str(event_id)} if event_id else {}),
+                            **(
+                                {"_delivery_session_id": current_session.session_id}
+                                if event_id and current_session is not None
+                                else {}
+                            ),
                         }
                     )
+                    if not accepted:
+                        return False
                     return True
                 except Exception as e:  # noqa: BLE001 - 注入失败退化为普通入队
                     import logging
@@ -991,10 +1007,17 @@ def _send_with_mode(
     # hook_event 必须随队列入参一起带过去：空闲降级为普通发送时，主窗口
     # 经 _on_send_clicked 重建这条消息，标记丢了就会被当成真实用户发言
     # （用户气泡 + 参与标题/历史指纹）。流式分支已直接写进 _hook_event。
+    payload = {
+        "text": text,
+        "ephemeral": bool(ephemeral),
+        "hook_event": hook_event,
+    }
+    if event_id:
+        payload["event_id"] = str(event_id)
     return queue.enqueue(
         wid,
         "send",
-        {"text": text, "ephemeral": bool(ephemeral), "hook_event": hook_event},
+        payload,
     )
 
 
@@ -1046,22 +1069,46 @@ def _session_control(host: Any):
             target = _live_session(window_id or wid, expected_session_id)
             if not target:
                 return False
-            if _engine_busy(target.backend):
-                import queue as queue_module
-
+            # 可靠内部投递走 backend mailbox。空闲时直接追加隐藏消息并落库，
+            # 不能再经 action_queue 进入普通用户轮次。
+            backend_delivery = getattr(type(target.backend), "deliver_internal_message", None)
+            if callable(backend_delivery):
                 try:
-                    target.backend._hook_message_queue.put_nowait(
+                    return bool(
+                        target.backend.deliver_internal_message(
+                            str(text),
+                            event_id=str(event_id),
+                            hook_event=hook_event,
+                            expected_session_id=str(expected_session_id),
+                        )
+                    )
+                except Exception as e:  # noqa: BLE001 - 收件箱保留事件等待重试
+                    from loguru import logger
+
+                    logger.warning(f"[session.send] mailbox 投递失败，等待收件箱重试: {e}")
+                    return False
+            if _engine_busy(target.backend):
+                try:
+                    from app.core.conversation.backend import _put_hook_message
+
+                    accepted = _put_hook_message(
+                        target.backend._hook_message_queue,
                         {
                             "role": "user",
                             "content": text,
                             "_hook_event": hook_event,
-                            # delivery ID 用于去重。显示侧按注入标记过滤，避免伪造用户卡片。
-                            "_turn_id": event_id,
+                            # 投递 ID 只做幂等回执，不能冒充真实用户轮次 ID。
+                            "_delivery_id": event_id,
                             "_delivery_session_id": expected_session_id,
                             "_hook_injected": True,
-                        }
+                        },
                     )
-                except queue_module.Full:
+                    if not accepted:
+                        return False
+                except Exception as e:  # noqa: BLE001 - 通知不可入队时由 inbox 重试
+                    from loguru import logger
+
+                    logger.warning(f"[session.send] 子代理通知未能入队，等待收件箱重试: {e}")
                     return False
                 return True
             return queue.enqueue(
@@ -1094,7 +1141,13 @@ def _session_control(host: Any):
             target_win = _resolve_window_by_id(target_wid)
             target_backend = getattr(target_win, "backend", None) if target_win is not None else None
         return _send_with_mode(
-            target_backend, queue, target_wid, text, ephemeral=ephemeral, mode=mode, hook_event=hook_event
+            target_backend,
+            queue,
+            target_wid,
+            text,
+            ephemeral=ephemeral,
+            mode=mode,
+            hook_event=hook_event,
         )
 
     return {"interrupt": interrupt, "new": new_session, "send": send}

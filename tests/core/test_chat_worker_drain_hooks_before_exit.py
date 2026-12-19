@@ -91,11 +91,11 @@ class _LimitedContinuePolicy:
 
 
 def test_queue_empty_takes_finish_path():
-    """队列空 → 完成路径（False），兜底消费 include_team_mail=False"""
+    """队列空 → 完成路径（False），不调用队列注入"""
     w = _make_worker(_DefaultLikePolicy())
     msgs = [{"role": "assistant", "content": "done"}]
     assert w._drain_pending_hooks_before_exit(msgs) is False
-    assert w._inject_calls == [{"session_messages_target": msgs, "include_team_mail": False}]
+    assert w._inject_calls == []
     assert w._emit_calls == []
 
 
@@ -110,19 +110,20 @@ def test_interject_pending_continues_round():
 
 
 def test_policy_stop_rejects_continuation():
-    """恒 STOP 策略拒绝续轮 → 完成路径（False），兜底 include_team_mail=False"""
+    """恒 STOP 策略拒绝续轮 → 完成路径（False），消息留队等待真实请求"""
     w = _make_worker(_AlwaysStopPolicy())
     w.tool_executor._backend._hook_message_queue.put(
         {"role": "user", "content": "SubAgentFinished 通知", "_hook_event": "SubAgentFinished"}
     )
     msgs = []
     assert w._drain_pending_hooks_before_exit(msgs) is False
-    assert w._inject_calls == [{"session_messages_target": msgs, "include_team_mail": False}]
+    assert w._inject_calls == []
+    assert w.tool_executor._backend._hook_message_queue.qsize() == 1
     assert w._emit_calls == []
 
 
 def test_quota_exhausted_rejects_continuation():
-    """策略 CONTINUE 但 max_rounds 配额耗尽 → 拒绝续轮，兜底 include_team_mail=False。
+    """策略 CONTINUE 但 max_rounds 配额耗尽 → 拒绝续轮，消息留队等待真实请求。
 
     防回归：若无预检，消息注入后才在 while 顶部撞 _check_loop_round_limit 超限，
     消息重新孤儿化且 finished_with_messages 与超限完成路径重复发射。
@@ -132,7 +133,8 @@ def test_quota_exhausted_rejects_continuation():
     w.tool_executor._backend._hook_message_queue.put({"role": "user", "content": "插话"})
     msgs = []
     assert w._drain_pending_hooks_before_exit(msgs) is False
-    assert w._inject_calls == [{"session_messages_target": msgs, "include_team_mail": False}]
+    assert w._inject_calls == []
+    assert w.tool_executor._backend._hook_message_queue.qsize() == 1
     assert w._emit_calls == []
 
 
@@ -202,4 +204,4 @@ def test_missing_backend_takes_finish_path():
     w._inject_pending_hook_messages = lambda **k: w._inject_calls.append(k)
     w._emit_with_callback = lambda *a, **k: None
     assert w._drain_pending_hooks_before_exit([]) is False
-    assert w._inject_calls == [{"session_messages_target": [], "include_team_mail": False}]
+    assert w._inject_calls == []

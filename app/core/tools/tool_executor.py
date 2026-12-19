@@ -633,8 +633,12 @@ class ToolExecutor:
             if hook_messages is not None:
                 hook_messages.append(msg)
             elif (q := getattr(self._backend, "_hook_message_queue", None)) is not None:
-                q.put(msg)
-                self._backend._hook_messages_updated.emit()
+                # 统一走可靠队列入口，维护 maxsize、保护消息和 unfinished_tasks。
+                # 直接 q.put 会绕过满队列保护，且在消费失败重排时破坏 join 计数。
+                from app.core.conversation.backend import _put_hook_message
+
+                if _put_hook_message(q, msg):
+                    self._backend._hook_messages_updated.emit()
 
     # ========== 自动 LSP 诊断（文件编辑后） ==========
 
@@ -948,6 +952,7 @@ class ToolExecutor:
                         while True:
                             try:
                                 _q.get_nowait()
+                                _q.task_done()
                             except _queue.Empty:
                                 break
 

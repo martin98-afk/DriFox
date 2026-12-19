@@ -165,8 +165,8 @@ def _inject_subagent_result(
     """子代理结果注入（插件所有物）：构建文案并经 session.send 发送。
 
     由管理器完成链经 ToolRegistry metadata 发现并调用（send 为 session.send
-    裸 callable）。流式中经 hook 通道静默注入当前对话上下文（worker 下一轮
-    消费，不打断）；空闲时 session.send 自动降级为普通发送开新轮。
+    裸 callable）。流式中经 mailbox hook 通道静默注入当前对话上下文（worker
+    下一轮消费，不打断）；空闲时宿主直接落隐藏 delivery，不启动普通父轮次。
     mode 可选 queue/skip/hook。
     """
     if task_id == "__batch_summary__":
@@ -184,7 +184,12 @@ def _inject_subagent_result(
         content = (
             f"子代理任务完成: {status_icon} {agent_label} {task_description} (id: {task_id})\n执行结果：\n{result}"
         )
-    return bool(send(content, mode=mode, hook_event="SubAgentFinished"))
+    # task_id 作为幂等投递 ID。它只用于内部收件箱/worker 去重，
+    # 不再借用用户消息的 _turn_id，内部 delivery 始终保持独立身份。
+    send_kwargs = {"mode": mode, "hook_event": "SubAgentFinished"}
+    if task_id != "__batch_summary__":
+        send_kwargs["event_id"] = task_id
+    return bool(send(content, **send_kwargs))
 
 
 _LAUNCH_SCHEMA = {
