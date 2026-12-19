@@ -125,30 +125,24 @@ def test_other_items_still_work(panel):
 
 
 def _make_manager_stub(visible: bool):
-    """构造仅含处理器所需属性的 TabManagerWindow 替身
-
-    ★ 用 ``MagicMock`` + ``__getattr__`` 白名单而非 ``Cls.__new__(Cls)``：
-    后者未跑 Qt 基类 ``__init__``，处理器里任何 ``hasattr(self, ...)`` /
-    ``getattr(self, ...)`` 触发 Qt 描述符都会抛 "super-class __init__() was
-    never called"，测试会在与真实逻辑无关的地方失败。
-    """
+    """构造仅含处理器所需属性的 TabManagerWindow 替身（单窗口化：活动会话条 index → session_id）。"""
     from app.widgets.tab_manager_window import TabManagerWindow
 
     tm = MagicMock(spec=TabManagerWindow)
-    tm._windows = [MagicMock(), MagicMock()]
-    tm._tab_panel = MagicMock()
+    tm._activity_strip = MagicMock()
+    tm._activity_strip.session_at.side_effect = lambda i: {1: "sess-1"}.get(i, "")
+    tm._bind_session = MagicMock()
     tm._window_id = "GLOBAL"
     tm._card_manager = MagicMock()
     tm._card_manager.is_card_visible.return_value = visible
-    tm.get_current_window = MagicMock(return_value=tm._windows[1])
-    # spec= 下 MagicMock 不会凭空生成 workbench_panel（真实实例上可能没有）
+    tm.get_current_window = MagicMock(return_value=MagicMock())
     del tm.workbench_panel
     tm._on_tab_switch_session_requested = TabManagerWindow._on_tab_switch_session_requested.__get__(tm)
     return tm
 
 
 def test_handler_switches_tab_and_opens_card_when_hidden():
-    """卡片不可见 → 跳转标签页 + 调 toggle（等价打开）+ 刷新历史数据"""
+    """卡片不可见 → 绑定该行会话 + 调 toggle（等价打开）+ 刷新历史数据"""
     tm = _make_manager_stub(visible=False)
     registry = MagicMock()
     service = MagicMock()
@@ -159,7 +153,7 @@ def test_handler_switches_tab_and_opens_card_when_hidden():
     ):
         tm._on_tab_switch_session_requested(1)
 
-    tm._tab_panel.set_active_index.assert_called_once_with(1)
+    tm._bind_session.assert_called_once_with("sess-1")
     registry.toggle_floating_card.assert_called_once()
     service.refresh.assert_called_once()
     # 刷新须发生在卡片打开之后
@@ -180,13 +174,13 @@ def test_handler_does_not_toggle_when_card_already_visible():
     ):
         tm._on_tab_switch_session_requested(1)
 
-    tm._tab_panel.set_active_index.assert_called_once_with(1)
+    tm._bind_session.assert_called_once_with("sess-1")
     registry.toggle_floating_card.assert_not_called()
     registry.get_service.return_value.refresh.assert_called_once()
 
 
 def test_handler_ignores_out_of_range_index():
-    """越界索引直接返回（不触碰 UI 与注册表）"""
+    """越界/空行索引直接返回（不触碰会话绑定与注册表）"""
     tm = _make_manager_stub(visible=False)
     registry = MagicMock()
     with patch(
@@ -194,5 +188,5 @@ def test_handler_ignores_out_of_range_index():
     ):
         tm._on_tab_switch_session_requested(99)
         tm._on_tab_switch_session_requested(-1)
-    tm._tab_panel.set_active_index.assert_not_called()
+    tm._bind_session.assert_not_called()
     registry.toggle_floating_card.assert_not_called()

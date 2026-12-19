@@ -23,10 +23,14 @@ class _DummyWindow(QWidget):
         self._team_agent_name = ""
         self._workbench_visible_memory = False
         self.temp_scope_calls = []
+        self.create_session_calls = []
         self._input_focus_calls = 0
 
     def set_temp_scope(self, enabled):
         self.temp_scope_calls.append(bool(enabled))
+
+    def _create_new_session(self, *args, **kwargs):
+        self.create_session_calls.append(dict(kwargs))
 
     def windowTitle(self):
         return "新对话"
@@ -73,46 +77,39 @@ def _patch_window_class(monkeypatch):
     return created
 
 
-def test_enter_new_chat_reuses_single_draft(tm, monkeypatch):
-    """多次点击新建对话只保留一份草稿，且不生成标签页。"""
+def test_enter_new_chat_reuses_single_view(tm, monkeypatch):
+    """单窗口化：多次点击新建对话都在唯一视图上就地新建会话，不再创建新窗口/草稿窗口。"""
     created = _patch_window_class(monkeypatch)
+    view = _DummyWindow()
+    tm.adopt_draft_window(view)
 
     first = tm.enter_new_chat()
-    assert first is not None
-    assert created == [first]
-    assert tm._windows == [], "草稿不应进入标签页列表"
-    assert tm._tab_panel.count == 0
-    assert tm._tab_panel.active_index == -1
-    assert tm.get_current_window() is first
+    assert first is view
+    assert created == [], "单窗口化后不再创建新的 OpenAIChatToolWindow"
+    assert view.create_session_calls == [{"close_history": True, "force_in_place": True}]
+    assert tm.get_current_window() is view
 
     second = tm.enter_new_chat(temp_scope=True)
-    assert second is first, "再次新建对话必须回到同一份草稿"
-    assert len(created) == 1
-    assert tm._windows == []
-    assert first.temp_scope_calls == [False, True]
+    assert second is view, "再次新建对话必须回到同一视图"
+    assert len(view.create_session_calls) == 2
+    assert view.temp_scope_calls[-1] is True
+    assert created == []
 
 
-def test_promote_draft_creates_tab(tm, monkeypatch):
-    """草稿发出首条消息 → 转正为标签页并进入左侧列表。"""
-    _patch_window_class(monkeypatch)
-    draft = tm.enter_new_chat()
+def test_promote_draft_registers_single_view(tm, monkeypatch):
+    """草稿发首条消息 → promote 登记为唯一对话视图；不再新增标签行（标签行=活动会话条）。"""
+    created = _patch_window_class(monkeypatch)
+    view = _DummyWindow()
+    tm.adopt_draft_window(view)
 
-    idx = tm.promote_draft(draft)
+    idx = tm.promote_draft(view)
     assert idx == 0
-    assert tm._windows == [draft]
-    assert tm._tab_panel.count == 1
-    assert tm._tab_panel.active_index == 0
+    assert tm._windows == [view]
     assert tm._draft_window is None
-    assert tm.get_current_window() is draft
-    assert getattr(draft, "_is_new_chat_draft", True) is False
-
-    # 转正后再点新建对话会创建新的唯一草稿，而不是复用已转正的标签页
-    next_draft = tm.enter_new_chat()
-    assert next_draft is not None and next_draft is not draft
-    assert tm._windows == [draft]
-    assert tm._tab_panel.count == 1
-
-
+    assert tm.get_current_window() is view
+    assert getattr(view, "_is_new_chat_draft", True) is False
+    assert tm._tab_panel.count == 0, "标签行由活动会话条驱动，不再随窗口生成"
+    assert created == []
 def test_adopt_draft_window_shows_without_tab(tm):
     """启动首窗作为唯一新建页草稿显示：不占标签行、左侧列表为空。"""
     first = _DummyWindow()
@@ -153,16 +150,16 @@ def test_pending_new_tab_keeps_temp_scope(tm, monkeypatch):
     assert calls == [{"temp_scope": True}]
 
 
-def test_closing_last_tab_returns_to_draft(tm, monkeypatch):
-    """关闭最后一个标签页后回到已有草稿，而不是显示空状态页。"""
+def test_closing_last_tab_resets_single_view(tm, monkeypatch):
+    """单窗口化：关闭唯一视图的「标签」不会销毁视图，而是就地新建会话。"""
     _patch_window_class(monkeypatch)
-    tab_window = tm.enter_new_chat()
-    tm.promote_draft(tab_window)
-    draft = tm.enter_new_chat()
-    assert draft is not tab_window
+    view = _DummyWindow()
+    tm.adopt_draft_window(view)
+    tm.promote_draft(view)
 
     tm._close_window_at(0)
 
-    assert tm._windows == []
-    assert tm.get_current_window() is draft
-    assert tm._tab_panel.count == 0
+    assert tm._windows == [view], "唯一对话视图不可销毁"
+    assert tm.get_current_window() is view
+    assert len(view.create_session_calls) == 1
+    assert view.create_session_calls[-1] == {"close_history": True, "force_in_place": True}
