@@ -1807,7 +1807,11 @@ class ChatBackend(QObject):
             sid = self._ui_session_id
             if sid:
                 try:
-                    self._service_instance().publish(sid, ev.RUN_STOPPED, {})
+                    svc = self._service_instance()
+                    drop = getattr(svc, "drop_pending", None)
+                    if callable(drop):
+                        drop(sid)
+                    svc.publish(sid, ev.RUN_STOPPED, {})
                 except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦停止链路
                     logger.debug(f"[ChatBackend] 停止事件发布失败 {sid[:8]}: {exc}")
             return result
@@ -1817,10 +1821,22 @@ class ChatBackend(QObject):
 
         仅设置取消标志并断开信号，不等待 worker 线程结束。
         调用后可以立即更新 UI，然后在适当时机调用 finalize_stop()。
+
+        同时通知统一服务：丢弃该会话排队请求 + 发布 RUN_STOPPED（清 _running 占用
+        的并行槽；否则取消后服务仍认为该会话在跑，后续发送会永久排队）。
         """
         if self._chat_engine:
             self._chat_engine.cancel_streaming()
-
+        sid = self._ui_session_id
+        if sid:
+            try:
+                svc = self._service_instance()
+                drop = getattr(svc, "drop_pending", None)
+                if callable(drop):
+                    drop(sid)
+                svc.publish(sid, ev.RUN_STOPPED, {})
+            except Exception as exc:  # noqa: BLE001 - 服务事件失败不拦取消链路
+                logger.debug(f"[ChatBackend] 取消事件发布失败 {sid[:8]}: {exc}")
     def finalize_stop(self, timeout_ms: Optional[int] = 400) -> List[Dict]:
         """完成停止流程（阻塞操作，获取中断消息并清理）
 

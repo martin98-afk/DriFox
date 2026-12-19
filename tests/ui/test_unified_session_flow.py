@@ -406,3 +406,57 @@ def test_background_and_foreground_streams_run_concurrently(flow):
     assert svc.activity(sid_a) is None
     assert svc.list_active() == []
     assert mw._is_streaming is False
+
+
+def test_parallel_limit_queues_and_auto_dispatches(flow):
+    """并行槽满：前台 B 发送排队；A 结束后服务自动派发 B（stream_started 驱动 UI 进流式）。"""
+    from app.core.conversation.activity import ActivityState
+
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    old_limit = svc.policy.max_parallel_runs
+    svc.policy.max_parallel_runs = 1
+    try:
+        sa = mw.session_manager.get_current_session()
+        sid_a = sa.session_id
+        flow["history_sids"].add(sid_a)
+        sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+        mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+        mw.history_manager.flush()
+        mw._display_current_session()
+        qtbot.wait(60)
+        assert backend.bind_ui_session(sid_a, sa) is not None or backend._ui_session_id == sid_a
+
+        assert backend.send_message_to_engine("hi-A") is True
+        engine_a = engines[sid_a]
+        _seed_session(
+            mw, "ui-flow-b", "会话B", [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
+        )
+        flow["seeded"].add("ui-flow-b")
+        mw._switch_to_session_by_id("ui-flow-b")
+        qtbot.wait(80)
+        assert backend._ui_session_id == "ui-flow-b"
+
+        # B 前台发送：并行槽被 A 占满 → B 排队（尚未启动）
+        assert backend.send_message_to_engine("hi-B") is True
+        engine_b = engines["ui-flow-b"]
+        assert engine_b.sent == []
+        assert svc.snapshot("ui-flow-b")["queued"] == 1
+        assert svc.activity("ui-flow-b") is None
+        assert mw._is_streaming is False
+        assert svc.activity(sid_a) is not None and svc.activity(sid_a).state is ActivityState.RUNNING
+
+        # A 后台结束 → 槽空出 → 服务自动派发 B，stream_started 驱动 UI 进入流式
+        engine_a.emit("stream_finished", "A done")
+        qtbot.wait(100)
+        assert engine_b.sent == [("hi-B", {})]
+        assert svc.activity("ui-flow-b") is not None and svc.activity("ui-flow-b").state is ActivityState.RUNNING
+        assert mw._is_streaming is True
+
+        engine_b.emit("stream_finished", "B done")
+        qtbot.wait(100)
+        assert svc.activity("ui-flow-b") is None
+        assert mw._is_streaming is False
+    finally:
+        svc.policy.max_parallel_runs = old_limit

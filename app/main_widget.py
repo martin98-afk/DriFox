@@ -21454,6 +21454,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._publish_title_request()
         # 用户问题已写入 session，立即刷新徽章（无需等流式结束）
         self._update_history_questions_badge()
+        # 并发排队（跨会话并行槽已满）：服务已接受但本会话 run 未启动。
+        # 标 queued；真正的 stream_started 到来时 _on_stream_started 会切回 streaming。
+        try:
+            _sid = getattr(session, "session_id", "") or ""
+            _snap = self.backend.session_snapshot(_sid) if _sid else {}
+            if _snap and _snap.get("queued") and not _snap.get("running"):
+                self._set_ai_state("queued")
+        except Exception:  # noqa: BLE001 - 状态标记失败不影响发送
+            pass
 
     # ── 繁忙时发送：插话 / 排队 ──────────────────────────────────────
 

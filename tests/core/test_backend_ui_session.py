@@ -50,6 +50,9 @@ class _FakeEngine:
         self._streaming = False
         return []
 
+    def cancel_streaming(self):
+        self._streaming = False
+
     def cleanup(self):
         self.cleaned = True
         self._streaming = False
@@ -343,3 +346,57 @@ def test_stream_started_project_falls_back_to_window_project(qapp):
 
     row = svc.activity("sess-a")
     assert row is not None and row.project == "窗口项目"
+
+
+def test_send_queues_when_parallel_limit_full_then_dispatches(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    svc.policy.max_parallel_runs = 1
+    ra = backend.bind_ui_session("sess-a", sa)
+    assert backend.send_message_to_engine("hi") is True
+    assert svc.activity("sess-a") is not None
+
+    backend.bind_ui_session("sess-b", sb)
+    assert backend.send_message_to_engine("yo") is True
+
+    # B 排队：并行槽被 A 占满，尚未启动
+    assert engines["sess-b"].sent == []
+    assert svc.activity("sess-b") is None
+    assert svc.snapshot("sess-b")["queued"] == 1
+
+    # A 结束 → 服务自动派发 B
+    ra.engine.emit("stream_finished", "done")
+    assert engines["sess-b"].sent == [("yo", {})]
+    assert svc.activity("sess-b") is not None
+
+
+def test_cancel_streaming_clears_service_slot_and_allows_next_send(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    runner = backend.bind_ui_session("sess-a", sa)
+    assert backend.send_message_to_engine("hi") is True
+    assert svc.activity("sess-a") is not None
+
+    backend.cancel_streaming()
+
+    assert svc.activity("sess-a") is None
+    assert svc.snapshot("sess-a")["running"] is False
+    # 引擎已取消（fake cancel_streaming 置 _streaming False）→ 可再次发送
+    assert backend.send_message_to_engine("again") is True
+    assert [t for t, _ in runner.engine.sent] == ["hi", "again"]
+
+
+def test_cancel_streaming_drops_queued_request(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+    svc.policy.max_parallel_runs = 1
+    ra = backend.bind_ui_session("sess-a", sa)
+    backend.send_message_to_engine("hi")
+    backend.bind_ui_session("sess-b", sb)
+    assert backend.send_message_to_engine("yo") is True
+    assert svc.snapshot("sess-b")["queued"] == 1
+
+    backend.cancel_streaming()  # 前台 B 排队中，用户点停止
+
+    assert svc.snapshot("sess-b")["queued"] == 0
+    assert svc.activity("sess-b") is None
+    ra.engine.emit("stream_finished", "done")  # 槽空出后 B 的排队已取消，不会启动
+    assert engines["sess-b"].sent == []
+    assert svc.activity("sess-b") is None

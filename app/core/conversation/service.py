@@ -255,6 +255,15 @@ class ConversationService:
             queue = self._queues.get(session_id)
             return bool(queue and any(r.request_id == rid for r in queue))
 
+    def drop_pending(self, session_id: str) -> int:
+        """丢弃该会话未派发的排队请求（用户停止/取消），返回丢弃条数。"""
+        with self._lock:
+            queue = self._queues.get(session_id)
+            dropped = len(queue) if queue else 0
+            if queue:
+                queue.clear()
+        return dropped
+
     def runtime_alive(self, session_id: str) -> bool:
         with self._lock:
             return session_id in self._runtimes
