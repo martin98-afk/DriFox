@@ -16,9 +16,11 @@ from typing import Any
 
 
 class UIHost:
-    """能力池宿主代理：属性访问转发到当前活跃对话窗口。"""
+    """能力池宿主代理：属性访问转发到当前活跃对话窗口。
 
-    __slots__ = ()
+    允许实例属性（无 __slots__）：``state.kv`` 等 provider 会写 ``host._cap_kv``，
+    落在 UIHost 自身 ``__dict__`` 即进程级能力状态（不再写进某个窗口）。
+    """
 
     @staticmethod
     def _current() -> Any:

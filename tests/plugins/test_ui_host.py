@@ -48,6 +48,17 @@ def test_ui_host_missing_attr_raises(monkeypatch):
         ui_host.get_ui_host()._window_id
 
 
+def test_ui_host_accepts_instance_state_writes(monkeypatch):
+    """state.kv 会写 host._cap_kv：必须落在 UIHost 自身（进程级能力状态）。"""
+    monkeypatch.setattr("app.plugins.capabilities.resolve.active_main_widget", lambda: None)
+    host = ui_host.get_ui_host()
+    try:
+        host._cap_kv = {"k": 1}
+        assert host._cap_kv == {"k": 1}
+    finally:
+        del host._cap_kv
+
+
 def test_get_ui_pool_is_process_wide_and_uses_ui_host():
     pool = ui_host.get_ui_pool()
     assert pool is not None
