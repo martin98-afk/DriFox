@@ -564,17 +564,21 @@ class _ChatServoProcess(_ServoProcess):
         frame = sum(int(v.get("frame_buffer_bytes") or 0) for v in views) / 1048576
         pid = value.get("pid")
         private = ws = 0.0
+        handles = None
         try:
             import psutil
 
-            info = psutil.Process(int(pid)).memory_info()
+            process = psutil.Process(int(pid))
+            info = process.memory_info()
             private = info.private / 1048576
             ws = info.rss / 1048576
+            if sys.platform == "win32":
+                handles = process.num_handles()
         except Exception:
             pass
         logger.info(
             "[servo-diag] pid={} remote={} views={} private={:.1f}MiB ws={:.1f}MiB "
-            "readback={:.1f}MiB frame={:.1f}MiB".format(
+            "readback={:.1f}MiB frame={:.1f}MiB attached_total={} handles={}".format(
                 pid if pid is not None else "?",
                 self.remote,
                 len(views),
@@ -582,6 +586,8 @@ class _ChatServoProcess(_ServoProcess):
                 ws,
                 readback,
                 frame,
+                self.next_id,
+                handles if handles is not None else "-",
             )
         )
         for item in views:

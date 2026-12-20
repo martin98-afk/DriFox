@@ -768,6 +768,7 @@ def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
         assert any(
             "views=1" in line and "readback=2.0MiB" in line and "frame=3.0MiB" in line for line in infos
         )
+        assert any("attached_total=1 handles=" in line for line in infos)
         assert any("view=1" in line and "file:///card.html" in line for line in infos)
     finally:
         process._diag_timer.stop()
