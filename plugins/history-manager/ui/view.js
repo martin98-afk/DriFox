@@ -47,6 +47,8 @@ const list = kit.list(host, {
     equal: sameTreeItem,
     revision: () => visualRevision,
     virtualThreshold: 100,
+    // 虚拟列表/尺寸变化自己 rAF 重排行（不经过 draw）→ 行重排后再同步覆盖层坐标
+    onRender: () => scheduleRunStateOverlay(),
 });
 host.addEventListener('scroll', () => {
     host.classList.add('scrolling');
@@ -56,7 +58,7 @@ host.addEventListener('scroll', () => {
         host.classList.remove('scrolling');
         scrollTimer = null;
     }, 700);
-    scheduleRunStateOverlay();
+    beginRunStateScroll();
 }, {passive:true});
 
 function control(label, glyph, action, cls = 'tool') {
@@ -394,6 +396,8 @@ function draw() {
 let runStateOverlayActive = false;
 let runStateOverlaySig = '';
 let runStateOverlayTimer = 0;
+let runStateScrollTimer = 0;
+let runStateScrollEpoch = 0;
 function runStateOverlayItems() {
     const viewportH = window.innerHeight || 0;
     const out = [];
@@ -411,12 +415,44 @@ function runStateOverlayItems() {
     }
     return out;
 }
+// 滚动期间状态圆点回退到 Web 静态点：Qt 覆盖层靠 JS 上报坐标，RPC 往返追不上
+// Servo 的滚动帧（圆点会滑/掉队）；滚动中先让 CSS 静态点随内容走，停手 160ms
+// 再上报新坐标并切回覆盖层动画。
+function beginRunStateScroll() {
+    runStateScrollEpoch += 1;
+    if (!host.classList.contains('run-state-scrolling')) {
+        host.classList.add('run-state-scrolling');
+        if (runStateOverlaySig !== '[]') {
+            runStateOverlaySig = '[]';
+            drifox.rpc('run_state_rects', {items: []}).catch(() => { runStateOverlaySig = ''; });
+        }
+    }
+    window.clearTimeout(runStateScrollTimer);
+    runStateScrollTimer = window.setTimeout(() => {
+        runStateScrollTimer = 0;
+        endRunStateScroll();
+    }, 160);
+}
+function endRunStateScroll() {
+    if (!host.classList.contains('run-state-scrolling')) return;
+    const epoch = runStateScrollEpoch;
+    const items = runStateOverlayItems();
+    runStateOverlaySig = JSON.stringify(items);
+    const finish = () => {
+        if (epoch === runStateScrollEpoch) host.classList.remove('run-state-scrolling');
+    };
+    drifox.rpc('run_state_rects', {items}).then(finish).catch(() => {
+        runStateOverlaySig = '';
+        finish();
+    });
+}
 function scheduleRunStateOverlay() {
-    if (runStateOverlayTimer) return;
+    if (runStateOverlayTimer || host.classList.contains('run-state-scrolling')) return;
     runStateOverlayTimer = window.setTimeout(syncRunStateOverlay, 0);
 }
 function syncRunStateOverlay() {
     runStateOverlayTimer = 0;
+    if (host.classList.contains('run-state-scrolling')) return;
     const items = runStateOverlayItems();
     const sig = JSON.stringify(items);
     if (sig === runStateOverlaySig) return;
@@ -428,6 +464,16 @@ function syncRunStateOverlay() {
     }).catch(() => { runStateOverlaySig = ''; });
 }
 window.addEventListener('resize', scheduleRunStateOverlay);
+// 鼠标移入/移出时 .chat-actions 显隐（纯 CSS）会把 .run-state 挤左/回右，不经过
+// draw()；补这两个入口，覆盖层坐标才跟着悬停变化同步。
+host.addEventListener('pointerover', scheduleRunStateOverlay, {passive:true});
+host.addEventListener('pointerout', scheduleRunStateOverlay, {passive:true});
+// 宿主（HistoryPage.showEvent）重新可见时调用：覆盖层可能在隐藏期丢过坐标，
+// 而普通同步会被 runStateOverlaySig 短路拦下，这里清 sig 强制重报一次。
+window.__drifoxResyncRunState = function () {
+    runStateOverlaySig = '';
+    if (!host.classList.contains('run-state-scrolling')) scheduleRunStateOverlay();
+};
 
 const formatMeta = meta => (meta || '').replace('分钟前','分').replace('小时前','时').replace('天前','天');
 

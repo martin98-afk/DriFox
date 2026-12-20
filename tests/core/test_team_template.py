@@ -836,12 +836,9 @@ class TestTemplateJoinDelayConstant:
         assert found, "OpenAIChatToolWindow 缺少 _TEMPLATE_JOIN_DELAY_MS 类属性"
 
     def test_handle_team_load_uses_constant_not_magic_number(self):
-        """创建链路应使用 self._TEMPLATE_JOIN_DELAY_MS，不再出现裸 300。
-
-        T5 重构：延迟 join 迁至 _spawn_team_member_window（_handle_team_load
-        委托 _spawn_team_members），常量引用随创建链路迁移。
-        """
+        """会话化创建链路：_spawn_team_members 直接建成员会话（无窗口延迟 join，无裸 300 延时）。"""
         import ast
+        import re
         import textwrap
 
         src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
@@ -849,22 +846,21 @@ class TestTemplateJoinDelayConstant:
 
         target_func = None
         for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_spawn_team_member_window":
+            if isinstance(node, ast.FunctionDef) and node.name == "_spawn_team_members":
                 target_func = node
                 break
-        assert target_func is not None, "缺少 _spawn_team_member_window 公共创建方法"
-
+        assert target_func is not None, "缺少 _spawn_team_members 公共创建方法"
         func_src = textwrap.dedent(ast.unparse(target_func))
-        # 必须引用类常量
-        assert "self._TEMPLATE_JOIN_DELAY_MS" in func_src
-        # 不应再出现裸 300（QTimer.singleShot 的第一参数）
-        # 排除注释、字符串等：直接搜 "300," 或 "300\n" 这种数字字面量
-        import re
+        assert "_create_team_member_session" in func_src, "应逐个角色创建成员会话（会话化）"
+        assert not re.search(r"\b300\b", func_src), "_spawn_team_members 不应残留裸 300 延迟"
 
-        # 简单粗暴：函数体源码里不应有 "300," 这种数字字面量
-        assert not re.search(r"\b300\b", func_src), (
-            "_spawn_team_member_window 中应使用 self._TEMPLATE_JOIN_DELAY_MS 替代裸 300"
-        )
+        loader = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_handle_team_load":
+                loader = node
+                break
+        assert loader is not None
+        assert "_spawn_team_members" in ast.unparse(loader), "_handle_team_load 应委托 _spawn_team_members"
 
 
 # ══════════════════════════════════════════════════════════
@@ -1466,13 +1462,11 @@ class TestLoadMissingDegradation:
 
 
 class TestHistorySessionRestoreRegistersTeamMember:
-    """修复说明：`_load_session_from_record` 恢复团队会话（team_run_id 非空）时
-    原本只设置 UI 标记（_team_run_id/_team_name/_team_agent_name），未调用
-    `TeamManager.join_team()` 重新登记成员 → 成员表缺失，leader 的
-    `team_list_members` 查不到该窗口，发任务报"未找到目标"。
+    """会话化：恢复团队会话 → 按 session_id 重新登记团队成员（leader 可见）。
 
-    修复：record_run_id 分支内补 3 步：join_team + _start_team_watcher +
-    _sync_active_windows_to_team_manager（仅 window_id 与 agent_name 均非空时）。
+    沿用修复语义：打开历史团队会话只设 UI 标记不够，必须补 join_team +
+    _start_team_watcher + _sync_active_windows_to_team_manager。
+    会话化后成员身份 = session_id（记录里的 session_id，不再是窗口 id）。
     """
 
     @staticmethod
@@ -1488,108 +1482,81 @@ class TestHistorySessionRestoreRegistersTeamMember:
         return None
 
     def test_team_branch_calls_join_watcher_sync(self):
-        """AST：`_sync_team_markers_from_record` 团队分支必须 join_team + watcher + 活跃同步。
-
-        回归防护：若有人删掉注册 3 步（例如改回仅 UI 标记），本测试立即失败。
-
-        注：F4 逻辑已于 2026-08-04 提取为公共方法 _sync_team_markers_from_record
-        （_load_session_from_record 与 _switch_to_session_by_id 共用），
-        断言目标随之迁移。
-        """
+        """AST：`_sync_team_markers_from_record` 团队分支必须 join_team + watcher + 活跃同步。"""
         import textwrap
 
         _src_path, src = self._main_widget_src()
         tree = ast.parse(src)
 
-        # ① 公共方法必须存在且两个加载路径都调用它
         sync_fn = self._find_function(tree, "_sync_team_markers_from_record")
         assert sync_fn is not None, "未找到 _sync_team_markers_from_record 公共方法"
-        load_fn = self._find_function(tree, "_load_session_from_record")
         switch_fn = self._find_function(tree, "_switch_to_session_by_id")
-        assert load_fn is not None and switch_fn is not None
-        load_src = ast.unparse(load_fn)
+        assert switch_fn is not None
         switch_src = ast.unparse(switch_fn)
-        assert "self._sync_team_markers_from_record(session_record)" in load_src, (
-            "_load_session_from_record 必须调用 _sync_team_markers_from_record"
-        )
         assert "self._sync_team_markers_from_record(session_record)" in switch_src, (
             "_switch_to_session_by_id 必须调用 _sync_team_markers_from_record"
         )
 
         func_src = textwrap.dedent(ast.unparse(sync_fn))
 
-        # ② 保留原 3 行 UI 标记（不破坏既有语义）
-        # 注：ast.unparse 固定输出单引号字符串字面量，正则按单引号匹配
+        # ② 保留投影标记赋值
         assert "self._team_run_id = record_run_id" in func_src, "团队分支必须保留 _team_run_id 赋值"
-        assert re.search(
-            r"self\._team_name = \(session_record\.get\('team_name'\) or ''\)\.strip\(\)",
-            func_src,
-        ), "团队分支必须保留 _team_name 赋值"
-        assert re.search(
-            r"self\._team_agent_name = \(session_record\.get\('agent_name'\) or ''\)\.strip\(\)",
-            func_src,
-        ), "团队分支必须保留 _team_agent_name 赋值"
+        assert "self._team_name = (session_record.get('team_name') or '').strip()" in func_src, (
+            "团队分支必须保留 _team_name 赋值"
+        )
+        assert "self._team_agent_name = (session_record.get('agent_name') or '').strip()" in func_src, (
+            "团队分支必须保留 _team_agent_name 赋值"
+        )
 
-        # ③ 注册三连必须同时出现（leader 可见性修复核心）
-        assert re.search(
-            r"join_team\s*\(\s*window_id\s*=\s*self\._window_id\s*,\s*agent_name\s*=\s*self\._team_agent_name\s*\)",
-            func_src,
-        ), "必须调用 tm.join_team(window_id=..., agent_name=...) 重新登记成员"
+        # ③ 注册三连（会话化：join_team 的成员 id = session_id）
+        assert re.search(r"tm\.join_team\(\s*window_id=sid", func_src), (
+            "必须调用 tm.join_team(window_id=sid, ...) 按会话 id 重新登记成员"
+        )
         assert re.search(r"self\._start_team_watcher\s*\(\s*\)", func_src), "必须启动邮箱 watcher"
         assert re.search(r"self\._sync_active_windows_to_team_manager\s*\(\s*\)", func_src), (
-            "必须同步活跃窗口（防 _cleanup_stale_members 误清）"
+            "必须同步活跃会话集合（防 _cleanup_stale_members 误清）"
         )
 
-        # ④ join_team 必须出现在 agent_name 赋值之后（同在 record_run_id 团队分支内）
-        agent_assign = re.search(
-            r"self\._team_agent_name = \(session_record\.get\('agent_name'\) or ''\)\.strip\(\)",
-            func_src,
-        )
-        assert agent_assign, "必须存在 _team_agent_name 赋值"
-        after_marker = func_src[agent_assign.end() :]
-        assert re.search(r"join_team", after_marker), "join_team 必须出现在 agent_name 赋值之后（团队分支内）"
-
-        # ⑤ 注册受 window_id + agent_name 守卫（普通会话 / 无 agent 时不注册）
-        assert re.search(r"if\s+self\._window_id\s+and\s+self\._team_agent_name", func_src), (
-            "注册必须受 `if self._window_id and self._team_agent_name` 守卫"
+        # ④ 注册受 sid + agent_name 守卫（普通会话 / 无 agent 时不注册）
+        assert re.search(r"if\s+sid\s+and\s+self\._team_agent_name", func_src), (
+            "注册必须受 `if sid and self._team_agent_name` 守卫"
         )
 
     @staticmethod
     def _make_window_stub():
-        """构造轻量窗口实例（__new__ 绕过 __init__），仅提供 _load_session_from_record 依赖。"""
+        """构造轻量窗口实例（__new__ 绕过 __init__），仅提供 _sync_team_markers_from_record 依赖。"""
         from unittest.mock import MagicMock
 
         import app.main_widget as mw
 
         inst = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
         inst._is_streaming = False
-        inst._auto_save_current_session = MagicMock()
+        inst._window_id = "win_restore_host"
+        inst._team_run_id = ""
+        inst._team_name = ""
+        inst._team_agent_name = ""
+        inst._current_agent = "build"
         inst.backend = MagicMock()
+        inst.backend.get_current_session.return_value = None
+        inst.backend.get_agent.return_value = MagicMock()
         inst.history_manager = MagicMock()
-        inst.history_manager.get_session_messages.return_value = [{"role": "user", "content": "hi"}]
-        inst._project_label = MagicMock()
-        inst._refresh_project_branch_style = MagicMock()
-        inst.cfg = MagicMock()
-        inst.cfg.enable_tab_manager.value = False
-        inst._get_current_worktree_path = MagicMock(return_value="")
-        inst._display_current_session = MagicMock()
-        inst._release_inactive_session_messages = MagicMock()
-        inst._history_card = None
+        inst.session_manager = MagicMock()
+        inst.session_manager.get_current_session.return_value = None
+        inst._tool_permission_controller = None
+        inst._refresh_team_ui = MagicMock()
         inst._start_team_watcher = MagicMock()
         inst._sync_active_windows_to_team_manager = MagicMock()
+        inst._apply_agent_command_permissions = MagicMock()
+        inst._on_agent_changed = MagicMock()
         return inst
 
     @staticmethod
     def _isolate_main_widget_deps(monkeypatch, tmp_path):
-        """隔离 TeamManager 数据目录 + _load_session_from_record 的模块级依赖。"""
-        from unittest.mock import MagicMock
+        """隔离 TeamManager 数据目录 + Settings 单例依赖。"""
+        from types import SimpleNamespace
 
         from app.core.team import team_manager as tm_mod
 
-        # 🛡️ test_legacy_string_agents_supported 直接赋值污染 TeamManager.get_instance
-        # （非 monkeypatch，同一 pytest 会话内永不恢复）。此处显式恢复真实单例逻辑，
-        # 否则 _load_session_from_record 里 TeamManager.get_instance() 会拿到 _FakeTM
-        # （无 is_team_member / join_team 方法）而 AttributeError。
         def _real_get_instance(cls):
             if cls._instance is None:
                 with cls._lock:
@@ -1604,28 +1571,20 @@ class TestHistorySessionRestoreRegistersTeamMember:
         import app.main_widget as mw
 
         monkeypatch.setattr(mw, "_cleanup_global_lru_caches", lambda: None)
-        monkeypatch.setattr(mw, "create_session_from_record", lambda *a, **k: MagicMock())
-        monkeypatch.setattr(mw, "init_after_loading_session", lambda *a, **k: None)
-
-        import app.core.commands.command_manager as cm_mod
-        import app.plugins.registries.ui_plugin_registry as uipr_mod
-
-        monkeypatch.setattr(cm_mod.CommandManager, "get_instance", staticmethod(lambda: MagicMock()))
-        monkeypatch.setattr(uipr_mod.UIPluginRegistry, "get_instance", staticmethod(lambda: MagicMock()))
+        monkeypatch.setattr(
+            mw,
+            "Settings",
+            SimpleNamespace(
+                get_instance=lambda: SimpleNamespace(llm_primary_agent=SimpleNamespace(value="build"))
+            ),
+        )
         return mw, tm_mod
 
     def test_end_to_end_team_session_restore_registers_member(self, tmp_path, monkeypatch):
-        """行为级：恢复团队会话 → 窗口被登记为成员（leader 可见）+ watcher/同步被调用。"""
-        try:
-            import app.main_widget as mw
-        except Exception as _e:  # noqa: BLE001
-            pytest.skip(f"main_widget 导入失败，跳过端到端: {_e!r}")
-
+        """行为级：恢复团队会话 → 会话被登记为成员（成员 id = session_id）+ watcher/同步被调用。"""
         mw, tm_mod = self._isolate_main_widget_deps(monkeypatch, tmp_path)
         inst = self._make_window_stub()
-        inst._window_id = "win_restore_001"
-
-        inst._load_session_from_record(
+        inst._sync_team_markers_from_record(
             {
                 "session_id": "sess_restore_001",
                 "title": "团队会话",
@@ -1637,118 +1596,82 @@ class TestHistorySessionRestoreRegistersTeamMember:
         )
 
         tm = tm_mod.TeamManager.get_instance()
-        assert tm.is_team_member("win_restore_001"), "恢复团队会话后窗口必须登记为团队成员（leader 可见）"
+        assert tm.is_team_member("sess_restore_001"), "恢复团队会话后必须登记为团队成员（会话身份）"
         assert inst._start_team_watcher.called, "必须启动邮箱 watcher"
-        assert inst._sync_active_windows_to_team_manager.called, "必须同步活跃窗口"
-        assert inst._team_run_id == "team-run-001", "UI 标记必须保留"
-        assert inst._team_agent_name == "build", "UI 标记必须保留"
+        assert inst._sync_active_windows_to_team_manager.called, "必须同步活跃会话集合"
+        assert inst._team_run_id == "team-run-001", "UI 投影标记必须保留"
+        assert inst._team_agent_name == "build", "UI 投影标记必须保留"
 
     def test_end_to_end_plain_session_not_registered(self, tmp_path, monkeypatch):
-        """行为级：普通会话（无 team_run_id）加载不触发 join_team（语义不被破坏）。"""
-        try:
-            import app.main_widget as mw
-        except Exception as _e:  # noqa: BLE001
-            pytest.skip(f"main_widget 导入失败，跳过端到端: {_e!r}")
-
+        """行为级：普通会话（无 team_run_id）加载不触发 join_team，并清空团队投影标记。"""
         mw, tm_mod = self._isolate_main_widget_deps(monkeypatch, tmp_path)
         inst = self._make_window_stub()
-        inst._window_id = "win_plain_001"
-
-        inst._load_session_from_record({"session_id": "sess_plain_001", "title": "普通会话"})
+        inst._team_run_id = "old-run"
+        inst._team_name = "old"
+        inst._team_agent_name = "build"
+        inst._sync_team_markers_from_record(
+            {"session_id": "sess_plain_001", "title": "普通会话", "project": "默认项目"}
+        )
 
         tm = tm_mod.TeamManager.get_instance()
-        assert not tm.is_team_member("win_plain_001"), "普通会话加载不得登记团队成员"
-        assert not inst._start_team_watcher.called, "普通会话不得启动 watcher"
-        assert not inst._sync_active_windows_to_team_manager.called, "普通会话不得同步活跃窗口"
-        assert inst._team_run_id == "", "普通会话必须清空团队标记"
+        assert not tm.is_team_member("sess_plain_001"), "普通会话不得登记为团队成员"
+        assert not inst._start_team_watcher.called, "普通会话不得启动邮箱 watcher"
+        assert inst._team_run_id == "" and inst._team_agent_name == "", "普通会话必须清空团队投影标记"
+        assert inst._refresh_team_ui.called, "清空团队标记后应刷新 UI（恢复独立配色）"
 
     def test_record_run_id_with_empty_agent_name_skips_register(self, tmp_path, monkeypatch):
-        """行为级：team_run_id 非空但 agent_name 为空/纯空白 → 守卫跳过，不 join。
-
-        review#13-#2 补充：agent_name 缺失时（异常数据）不得盲目登记，
-        否则 leader 成员表会出现无 agent 的幽灵成员。
-        """
-        try:
-            import app.main_widget as mw
-        except Exception as _e:  # noqa: BLE001
-            pytest.skip(f"main_widget 导入失败，跳过端到端: {_e!r}")
-
+        """agent_name 为空（纯空白）→ 有 team_run_id 也不登记成员（守卫拦截）。"""
         mw, tm_mod = self._isolate_main_widget_deps(monkeypatch, tmp_path)
         inst = self._make_window_stub()
-        inst._window_id = "win_empty_agent_001"
-
-        inst._load_session_from_record(
+        inst._sync_team_markers_from_record(
             {
                 "session_id": "sess_empty_agent_001",
                 "title": "团队会话（无 agent）",
                 "team_run_id": "team-run-002",
                 "team_name": "default",
-                "agent_name": "   ",  # 纯空白 → strip() 后为空，守卫拦截
+                "agent_name": "   ",
                 "project": "默认项目",
             }
         )
 
         tm = tm_mod.TeamManager.get_instance()
-        assert not tm.is_team_member("win_empty_agent_001"), "agent_name 为空时不得登记团队成员"
+        assert not tm.is_team_member("sess_empty_agent_001"), "agent_name 为空时不得登记团队成员"
         assert not inst._start_team_watcher.called, "agent_name 为空时不得启动 watcher"
-        assert not inst._sync_active_windows_to_team_manager.called, "agent_name 为空时不得同步活跃窗口"
+        assert not inst._sync_active_windows_to_team_manager.called, "agent_name 为空时不得同步活跃集合"
 
     def test_registered_member_with_different_agent_name_triggers_rejoin(self, tmp_path, monkeypatch):
-        """行为级：窗口已注册为 build，恢复会话 agent_name 是 review → rejoin 覆盖（防漂移）。
-
-        review#13-#1 核心场景：`is_team_member` 守卫下 agent_name 漂移（UI 显示 review
-        而成员表仍是 build）。修复后必须触发 join_team 覆盖。
-        """
-        try:
-            import app.main_widget as mw
-        except Exception as _e:  # noqa: BLE001
-            pytest.skip(f"main_widget 导入失败，跳过端到端: {_e!r}")
-
+        """会话已登记为 build，恢复会话 agent_name 是 review → rejoin 覆盖（防漂移）。"""
         mw, tm_mod = self._isolate_main_widget_deps(monkeypatch, tmp_path)
         tm = tm_mod.TeamManager.get_instance()
 
-        # 预注册：窗口原本是 build
-        tm.join_team(window_id="win_agent_001", agent_name="build")
+        tm.join_team(window_id="sess_agent_001", agent_name="build")
 
         inst = self._make_window_stub()
-        inst._window_id = "win_agent_001"
-        inst._load_session_from_record(
+        inst._sync_team_markers_from_record(
             {
                 "session_id": "sess_agent_001",
                 "title": "团队会话",
                 "team_run_id": "team-run-003",
                 "team_name": "default",
-                "agent_name": "review",  # 恢复的会话 agent 已变
+                "agent_name": "review",
                 "project": "默认项目",
             }
         )
 
-        # agent_name 已被覆盖为新值（leader team_list_members 不再漂移）
         members = {m["window_id"]: m for m in tm.get_members()}
-        assert members["win_agent_001"]["agent_name"] == "review", "agent_name 不一致时必须 rejoin 覆盖"
+        assert members["sess_agent_001"]["agent_name"] == "review", "agent_name 不一致时必须 rejoin 覆盖"
         assert inst._start_team_watcher.called, "rejoin 后必须启动 watcher"
-        assert inst._sync_active_windows_to_team_manager.called, "rejoin 后必须同步活跃窗口"
+        assert inst._sync_active_windows_to_team_manager.called, "rejoin 后必须同步活跃集合"
 
     def test_existing_window_member_skips_redundant_watcher_sync(self, tmp_path, monkeypatch):
-        """行为级：已是成员且 agent_name 一致 → 跳过 join/watcher/同步（避免不必要写盘）。
-
-        review#13-#2 补充：成员身份与 agent 均未变化时三连全跳过，
-        保持「恢复会话」为轻量操作。
-        """
-        try:
-            import app.main_widget as mw
-        except Exception as _e:  # noqa: BLE001
-            pytest.skip(f"main_widget 导入失败，跳过端到端: {_e!r}")
-
+        """已是成员且 agent_name 一致 → 跳过 join/watcher/同步（保持恢复会话轻量）。"""
         mw, tm_mod = self._isolate_main_widget_deps(monkeypatch, tmp_path)
         tm = tm_mod.TeamManager.get_instance()
 
-        # 预注册：window 已是 review（与将恢复的会话 agent 一致）
-        tm.join_team(window_id="win_agent_002", agent_name="review")
+        tm.join_team(window_id="sess_agent_002", agent_name="review", run_id="team-run-004")
 
         inst = self._make_window_stub()
-        inst._window_id = "win_agent_002"
-        inst._load_session_from_record(
+        inst._sync_team_markers_from_record(
             {
                 "session_id": "sess_agent_002",
                 "title": "团队会话",
@@ -1759,12 +1682,11 @@ class TestHistorySessionRestoreRegistersTeamMember:
             }
         )
 
-        assert tm.is_team_member("win_agent_002"), "成员身份必须保留"
+        assert tm.is_team_member("sess_agent_002"), "成员身份必须保留"
         members = {m["window_id"]: m for m in tm.get_members()}
-        assert members["win_agent_002"]["agent_name"] == "review", "agent_name 不得被改写"
+        assert members["sess_agent_002"]["agent_name"] == "review", "agent_name 不得被改写"
         assert not inst._start_team_watcher.called, "已注册且 agent 一致时不得重复启动 watcher"
         assert not inst._sync_active_windows_to_team_manager.called, "已注册且 agent 一致时不得重复同步"
-
 
 # ══════════════════════════════════════════════════════════
 # 15. 回归：团队邮件发件人角色（build 固化 bug）
@@ -1790,22 +1712,24 @@ class TestTeamMailSenderRoleGuard:
         return src.read_text(encoding="utf-8")
 
     def test_join_poll_waits_chat_engine(self):
-        """_join_new_window_for_template 的 C4 轮询条件必须包含 chat_engine 检查。"""
+        """会话化：成员会话引擎按会话角色/团队策略组装（不再需要延迟轮询窗口就绪）。"""
         import ast
 
-        tree = ast.parse(self._read_main_widget_src())
+        backend_src = (
+            Path(__file__).resolve().parent.parent.parent / "app" / "core" / "conversation" / "backend.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(backend_src)
         target = None
         for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_join_new_window_for_template":
+            if isinstance(node, ast.FunctionDef) and node.name == "_default_session_engine_factory":
                 target = node
                 break
-        assert target is not None, "缺少 _join_new_window_for_template"
+        assert target is not None, "缺少 _default_session_engine_factory"
         src = ast.unparse(target)
-        # 就绪条件必须同时覆盖 agent_manager 与 chat_engine（缺一即重试）
-        assert "win.backend.agent_manager" in src
-        assert "win.backend.chat_engine" in src
-        # 重试分支必须保留（未就绪不直接放弃）
-        assert "_TEAM_JOIN_MAX_RETRIES" in src
+        # 引擎钩子策略按会话 id 判定（团队会话 → team_member 策略）
+        assert "self._resolve_hook_policy_id(sid)" in src
+        # 会话自带角色（metadata.agent）→ 引擎角色（团队角色随会话走，不依赖窗口切换时序）
+        assert "session_agent" in src
 
     def test_load_agent_list_prefers_team_agent(self):
         """_load_agent_list 无按钮组分支：团队窗口优先用 _team_agent_name，禁止回退 build。"""

@@ -204,15 +204,35 @@ def test_member_list_reads_each_mailbox_once(route_env, monkeypatch):
 
 
 def test_restored_chat_retains_team_for_routing(route_env):
+    """会话化：恢复团队会话按 session_id 登记成员身份，可正常路由到队友。"""
     from types import SimpleNamespace
     from app.main_widget import OpenAIChatToolWindow
 
     tm = route_env["tm"]
+    tm.join_team("restored-sess-review", "review", run_id="restored-run")
     chat = SimpleNamespace(
-        _window_id="restored", _team_run_id="", _current_agent="build",
-        _start_team_watcher=lambda: None, _sync_active_windows_to_team_manager=lambda: None,
+        _window_id="win_host",
+        _current_session_id="restored-sess",
+        _team_run_id="",
+        _team_name="",
+        _team_agent_name="",
+        _current_agent="build",
+        backend=None,
+        session_manager=None,
+        _tool_permission_controller=None,
+        _refresh_team_ui=lambda **k: None,
+        _start_team_watcher=lambda: None,
+        _sync_active_windows_to_team_manager=lambda: None,
+        _apply_agent_command_permissions=lambda a: None,
+        _on_agent_changed=lambda a, **k: None,
     )
-    record = {"team_run_id": "restored-run", "team_name": "恢复团队", "agent_name": "build"}
+    record = {
+        "session_id": "restored-sess",
+        "team_run_id": "restored-run",
+        "team_name": "恢复团队",
+        "agent_name": "build",
+    }
     OpenAIChatToolWindow._sync_team_markers_from_record(chat, record)
-    assert tm.get_member_run_id("restored") == "restored-run"
-    assert tm.send_task("restored", "build", "review", "其他团队成员") is None
+    assert tm.get_member_run_id("restored-sess") == "restored-run"
+    assert tm.send_task("restored-sess", "build", "review", "其他团队成员")
+    assert tm.send_task("restored-sess", "build", "nosuch", "其他团队成员") is None

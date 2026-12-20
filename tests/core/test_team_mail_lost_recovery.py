@@ -76,8 +76,8 @@ def _make_window(team_manager, **overrides):
     fake._get_team_manager = lambda: team_manager
     fake._stop_team_watcher = lambda: None
     fake._processed = []  # _process_team_task 拉起记录（供断言）
-    fake._process_team_task = lambda mail: fake._processed.append(mail["id"])
-    fake._inject_team_mail_as_hook = lambda mail: overrides.setdefault("_injected", []).append(mail["id"])
+    fake._process_team_task = lambda mail, *_a: fake._processed.append(mail["id"])
+    fake._inject_team_mail_as_hook = lambda mail, *_a: overrides.setdefault("_injected", []).append(mail["id"])
     for name in (
         "_snapshot_mail_ids",
         "_on_team_mailbox_changed",
@@ -107,7 +107,7 @@ class TestFinalizeRequeue:
         calls = []
         orig_check = win._check_and_process_pending
 
-        def _spy():
+        def _spy(*_a, **_k):
             calls.append(1)
             orig_check()
 

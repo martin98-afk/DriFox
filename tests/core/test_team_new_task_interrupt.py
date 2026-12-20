@@ -81,7 +81,7 @@ def test_new_task_interrupt_unblocks_team_mail(qapp, team_manager):
         backend=backend,
         _get_team_manager=lambda: team_manager,
         session_manager=SimpleNamespace(get_current_session=lambda: sess),
-        _current_session_id="old",
+        _current_session_id="win_B",  # 会话化：成员身份 = session_id（= 邮箱目录名）
         _injected_team_mails=[],  # 显式空列表，避免 __getattr__ 返回不可迭代的 _Null
     )
     # 绑定真实的修复相关方法，其余 self 调用由 _Null 安全 no-op

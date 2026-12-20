@@ -93,11 +93,21 @@ class ActivityStrip:
         return True
 
     def set_active_session(self, session_id: str) -> None:
-        """当前绑定会话 → 选中对应条项（不在条上则不动）。"""
+        """当前绑定会话 → 选中对应条项（不在条上则不动）。
+
+        set_active_index 会无条件发 tabSelected（且宿主监听把它当「用户点选会话」
+        转 _bind_session）；这里是程序性同步选中，必须同 apply/_remove 一样用
+        muted 包住，否则活动表/绑定更新触发的 tabSelected 会把当前会话绑回旧会话。
+        """
         self._active_session = session_id or ""
         idx = self.index_of(self._active_session)
         if idx >= 0:
-            self._panel.set_active_index(idx)
+            prev_muted = self._muted
+            self._muted = True
+            try:
+                self._panel.set_active_index(idx)
+            finally:
+                self._muted = prev_muted
 
     # ── 内部 ──
     def _remove(self, session_id: str) -> None:

@@ -229,6 +229,12 @@ html.run-state-overlay .tree-body .run-state.waiting {
     background: transparent;
     border-color: transparent;
 }
+/* 滚动期间：状态点回退成 Web 静态绘制，随内容一起滚（Qt 覆盖层坐标追不上滚动帧） */
+html.run-state-overlay .tree-body.run-state-scrolling .run-state.running {
+    border: 2px solid var(--border);
+    border-top-color: var(--accent);
+}
+html.run-state-overlay .tree-body.run-state-scrolling .run-state.waiting { background: #f59e0b; }
 
 /* 项目拖拽排序：浮动行 + 插入指示线（挂 body，样式自包含） */
 .tree-body .list-item.drag-source { opacity: .35; }

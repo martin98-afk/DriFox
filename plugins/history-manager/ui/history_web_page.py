@@ -172,13 +172,18 @@ class HistoryPage(WebUIPage):
         """重新可见（侧栏展开 / 切回）时补一次刷新，避免隐藏期数据过期。"""
         super().showEvent(event)
         self._sync_run_state_overlay()
+        overlay = getattr(self, "_run_state_overlay", None)
+        if overlay is not None:
+            overlay.resume()
+        # JS 侧按 sig 短路同步：隐藏期若覆盖层丢过坐标，普通 draw 不会重发 → 强制重同步
+        self.run_js("window.__drifoxResyncRunState && window.__drifoxResyncRunState()")
         if self._ready:
             self.refresh()
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
         overlay = getattr(self, "_run_state_overlay", None)
         if overlay is not None:
-            overlay.clear()
+            overlay.pause()
         super().hideEvent(event)
 
     def refresh_style(self) -> None:

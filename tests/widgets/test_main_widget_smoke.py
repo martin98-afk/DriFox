@@ -587,19 +587,19 @@ class TestMethodSourceLogic:
         assert ".confirmed.connect(" in func_src, "_handle_team_load 应连接 confirmed 信号"
 
     def test_handle_team_load_uses_constant_delay(self):
-        """创建链路使用 self._TEMPLATE_JOIN_DELAY_MS 而非裸 300
+        """会话化：成员创建链路直接建成员会话（无窗口延迟 join / 裸 300 延时）。
 
-        T5 重构：延迟 join 迁至 _spawn_team_member_window（_handle_team_load
-        委托 _spawn_team_members），常量引用随创建链路迁移。
+        T5 重构后延迟 join 已随窗口模型移除：_spawn_team_members →
+        _create_team_member_session 同步建会话并登记成员。
         """
         cls = _get_target_class()
-        method = _get_method(cls, "_spawn_team_member_window")
-        assert method is not None, "缺少 _spawn_team_member_window 公共创建方法"
+        method = _get_method(cls, "_spawn_team_members")
+        assert method is not None, "缺少 _spawn_team_members 公共创建方法"
         func_src = dedent(ast.unparse(method))
-        assert "self._TEMPLATE_JOIN_DELAY_MS" in func_src
+        assert "_create_team_member_session" in func_src
         import re
 
-        assert not re.search(r"\b300\b", func_src), "_spawn_team_member_window 应避免裸 300"
+        assert not re.search(r"\b300\b", func_src), "_spawn_team_members 应避免裸 300"
 
     def test_handle_team_save_uses_active_count(self):
         """_handle_team_save 用 active_count 而非 len(_instances) 统计"""

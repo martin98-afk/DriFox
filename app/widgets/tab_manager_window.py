@@ -6499,10 +6499,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 continue
 
         if ref_win is None:
-            cur = self.get_current_window()
             try:
                 from app.core.team.team_manager import TeamManager
 
+                cur = self.get_current_window()
                 cur_sid = self._current_view_session_id()
                 if (
                     cur is not None
@@ -6554,10 +6554,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 continue
 
         if ref_win is None:
-            cur = self.get_current_window()
             try:
                 from app.core.team.team_manager import TeamManager
 
+                cur = self.get_current_window()
                 cur_sid = self._current_view_session_id()
                 if (
                     cur is not None

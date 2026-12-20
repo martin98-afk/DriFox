@@ -67,6 +67,23 @@ def test_overlay_parses_items_and_drives_timer(overlay_mod, qapp, monkeypatch):
         overlay.hide()
         overlay.deleteLater()
 
+def test_overlay_pause_resume_keeps_items(overlay_mod, qapp, monkeypatch):
+    """宿主隐藏只暂停播放、不丢坐标；回显 resume 继续放（仅强制 JS 重同步刷新坐标）。"""
+    monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
+    overlay = overlay_mod.RunStateOverlay()
+    overlay.show()
+    try:
+        overlay.set_items([{"kind": "waiting", "x": 4, "y": 4, "w": 14, "h": 14}])
+        assert overlay._timer.isActive()
+        overlay.pause()
+        assert not overlay._timer.isActive()
+        assert len(overlay._items) == 1  # 坐标保留，不再 clear 丢点
+        overlay.resume()
+        assert overlay._timer.isActive()
+    finally:
+        overlay.hide()
+        overlay.deleteLater()
+
 def test_overlay_paint_draws_pre_rendered_dot(overlay_mod, qapp, monkeypatch):
     from PyQt5.QtCore import Qt
     from PyQt5.QtGui import QImage
@@ -109,6 +126,11 @@ def test_css_js_wire_overlay_and_drop_web_animations():
     assert "run-state-pulse" not in css
     assert ".tree-body .run-state.waiting { background: #f59e0b; }" in css
     assert "html.run-state-overlay .tree-body .run-state.waiting" in css
+    assert "run-state-scrolling" in css
     js = (ui_dir / "view.js").read_text(encoding="utf-8")
     assert "run_state_rects" in js
     assert "run-state-overlay" in js
+    assert "beginRunStateScroll" in js
+    assert "run-state-scrolling" in js
+    assert "pointerover" in js
+    assert "__drifoxResyncRunState" in js

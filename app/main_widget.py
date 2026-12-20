@@ -296,6 +296,90 @@ def _clip_team_mail_desc(task_desc: str, mail: dict) -> str:
     )
 
 
+def _mw_attr(widget, name, default=None):
+    """安全读取 widget 实例属性（__dict__ 优先：PyQt __new__ 未初始化对象 getattr 会抛
+    RuntimeError「super-class __init__() was never called」）。"""
+    try:
+        return widget.__dict__.get(name, default)
+    except Exception:
+        return default
+
+def _mw_team_current_session_id(widget) -> str:
+    """widget 当前 UI 绑定会话 id（空串=无）。"""
+    return str(_mw_attr(widget, "_current_session_id", "") or "")
+
+def _mw_team_member_id(widget) -> str:
+    """widget 当前会话的团队成员身份 id（会话化：session_id；无会话上下文回退窗口 id）。"""
+    sid = _mw_team_current_session_id(widget)
+    if sid:
+        return sid
+    return str(_mw_attr(widget, "_window_id", "") or "")
+
+def _mw_team_is_bound_member(widget, member_id, *, strict: bool = False) -> bool:
+    """member_id 是否即「当前 UI 绑定会话」。
+
+    strict=False：无会话上下文（旧窗口单会话路径/测试替身）时视为绑定（向后兼容）。
+    """
+    sid = _mw_team_current_session_id(widget)
+    if not sid:
+        return not strict
+    return str(member_id) == sid
+
+def _mw_team_known_ids(widget, member_id):
+    """取某成员会话的已知邮件 id 集合（按会话隔离）。"""
+    known = _mw_attr(widget, "_team_known_ids", None)
+    if not isinstance(known, dict):
+        known = {}
+        try:
+            widget.__dict__["_team_known_ids"] = known
+        except Exception:
+            pass
+    if str(member_id) not in known:
+        known[str(member_id)] = set()
+    return known[str(member_id)]
+
+def _mw_team_injected_list(widget, member_id):
+    """取某成员会话的 hook 注入邮件跟踪列表。"""
+    bucket = _mw_attr(widget, "_team_injected_by_session", None)
+    if not isinstance(bucket, dict):
+        bucket = {}
+        try:
+            widget.__dict__["_team_injected_by_session"] = bucket
+        except Exception:
+            pass
+    if str(member_id) not in bucket:
+        bucket[str(member_id)] = []
+    return bucket[str(member_id)]
+
+def _mw_team_member_ids(widget) -> list:
+    """当前团队成员身份集合（session_id 列表）。"""
+    try:
+        tm = widget._get_team_manager()
+        return [str(m.get("window_id") or "") for m in tm.get_members() if m.get("window_id")]
+    except Exception:
+        return []
+
+def _mw_member_id_from_mailbox_path(widget, path: str) -> str:
+    """由 mailbox 目录路径反查成员身份（session_id）；不是已知成员返回空串。"""
+    try:
+        name = Path(path).name if path else ""
+    except Exception:
+        return ""
+    if not name:
+        return ""
+    try:
+        tm = widget._get_team_manager()
+        if tm.is_team_member(name):
+            return name
+    except Exception:
+        pass
+    try:
+        if name in _mw_team_member_ids(widget):
+            return name
+    except Exception:
+        pass
+    return ""
+
 class _ProjectUrlImportThread(QThread):
     """后台线程：从 URL 下载 .drifox_project 项目压缩包，避免 UI 冻结。
 
@@ -5198,7 +5282,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             session = self.session_manager.get_current_session() if self.session_manager else None
         except Exception:  # noqa: BLE001
             session = None
-        member_id = self._team_member_id()
+        member_id = _mw_team_member_id(self)
         if session is not None:
             try:
                 from app.core.team.team_manager import set_session_team_meta
@@ -5270,7 +5354,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.warning(f"[_handle_team_leave] 离队前保存会话失败: {e}")
 
         tm = self._get_team_manager()
-        member_id = self._team_member_id()
+        member_id = _mw_team_member_id(self)
         session = None
         try:
             session = self.session_manager.get_current_session() if self.session_manager else None
@@ -5286,7 +5370,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[_handle_team_leave] 清除会话团队身份失败: {e}")
 
-        # 1) 离开团队（清理邮箱目录 + 成员表）+ 恢复用户工具权限
+        # 1) 先停 watcher（避免随后 rmtree 邮箱目录与监听竞态）再离开团队
+        self._stop_team_watcher()
         tm.leave_team(member_id, save_now=not batch_disband)
         self._tool_permission_controller.restore_user()
 
@@ -5300,9 +5385,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not batch_disband:
             self._sync_active_windows_to_team_manager()
 
-        # 4) 刷新邮箱监听（去掉已离队成员目录，保留其他成员）
+        # 4) 重建邮箱监听（覆盖其余成员会话；已离队成员目录不再监听）
         try:
-            self._rearm_team_watcher()
+            self._start_team_watcher()
         except Exception:  # noqa: BLE001
             pass
 
@@ -5342,7 +5427,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         tm_mgr = self._get_team_manager()
         source_run = getattr(self, "_team_run_id", "") or ""
         if not source_run:
-            sid = self._team_current_session_id()
+            sid = _mw_team_current_session_id(self)
             if sid:
                 try:
                     if tm_mgr.is_team_member(sid):
@@ -5704,23 +5789,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _team_current_session_id(self) -> str:
         """当前 UI 绑定会话 id（空串=无）。"""
-        try:
-            return str(getattr(self, "_current_session_id", "") or "")
-        except Exception:
-            return ""
+        return _mw_team_current_session_id(self)
 
     def _team_member_id(self) -> str:
-        """当前会话的团队成员身份 id（会话化：成员 id = session_id）。
+        """当前会话的团队成员身份 id（会话化：成员 id = session_id）。"""
+        return _mw_team_member_id(self)
 
-        优先取当前绑定会话 id；测试桩/旧路径无会话上下文字段时回退旧窗口 id。
-        """
-        sid = self._team_current_session_id()
-        if sid:
-            return sid
-        try:
-            return str(getattr(self, "_window_id", "") or "")
-        except Exception:
-            return ""
+    def _team_member_ids(self) -> list:
+        """当前团队成员身份集合（session_id 列表）。"""
+        return _mw_team_member_ids(self)
+
+    def _team_is_bound_member(self, member_id, *, strict: bool = False) -> bool:
+        """member_id 是否即当前 UI 绑定会话（无会话上下文时视为绑定）。"""
+        return _mw_team_is_bound_member(self, member_id, strict=strict)
+
+    def _team_mail_known_ids(self, member_id):
+        """取某成员会话的已知邮件 id 集合（按会话隔离）。"""
+        return _mw_team_known_ids(self, member_id)
+
+    def _team_injected_list(self, member_id):
+        """取某成员会话的 hook 注入邮件跟踪列表。"""
+        return _mw_team_injected_list(self, member_id)
 
     def _persist_session_team_meta(self, session, *, run_id: str, team_name: str = "", agent_name: str = ""):
         """把会话的团队身份写回历史记录（DB 列 + metadata）；失败只记日志。"""
@@ -5956,7 +6045,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 与 get_members(run_id=...) 的 M1' 过滤对齐——同源上下文同源过滤。
         _target_run_id = self._team_run_id or ""
         if not _target_run_id:
-            _sid = self._team_current_session_id()
+            _sid = _mw_team_current_session_id(self)
             if _sid:
                 try:
                     _target_run_id = tm_mgr.get_member_run_id(_sid) or ""
@@ -6048,7 +6137,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         4. 切到新 leader 会话。
         """
         tm_mgr = self._get_team_manager()
-        current_sid = self._team_current_session_id()
+        current_sid = _mw_team_current_session_id(self)
         previous_run = ""
         try:
             if current_sid and tm_mgr.is_team_member(current_sid):
@@ -6259,44 +6348,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     # ── 邮箱监听与任务处理 ───────────────────────────
 
-    def _team_member_ids(self) -> list:
-        """当前团队成员身份集合（session_id 列表）。"""
-        try:
-            tm = self._get_team_manager()
-            return [str(m.get("window_id") or "") for m in tm.get_members() if m.get("window_id")]
-        except Exception:
-            return []
-
-    def _team_is_bound_member(self, member_id, *, strict: bool = False) -> bool:
-        """member_id 是否即「当前 UI 绑定会话」。
-
-        strict=False：无会话上下文（旧窗口单会话路径/测试桩）时视为绑定（向后兼容）。
-        """
-        sid = self._team_current_session_id()
-        if not sid:
-            return not strict
-        return str(member_id) == sid
-
-    def _team_mail_known_ids(self, member_id):
-        """取某成员会话的已知邮件 id 集合（按会话隔离）。"""
-        known = getattr(self, "_team_known_ids", None)
-        if known is None:
-            known = self._team_known_ids = {}
-        return known.setdefault(str(member_id), set())
-
-    def _team_injected_list(self, member_id):
-        """取某成员会话的 hook 注入邮件跟踪列表。"""
-        bucket = getattr(self, "_team_injected_by_session", None)
-        if bucket is None:
-            bucket = self._team_injected_by_session = {}
-        return bucket.setdefault(str(member_id), [])
-
     def _start_team_watcher(self):
         """启动邮箱目录监听（会话化：监听全部成员会话的 mailbox 目录）。"""
         self._rearm_team_watcher()
         # 启动快照（F1 P0-1）：已有邮件 id 记入已知，watcher 只对新 id 响应
-        for mid in self._team_member_ids():
-            self._team_mail_known_ids(mid).update(self._snapshot_mail_ids(mid))
+        for mid in _mw_team_member_ids(self):
+            _mw_team_known_ids(self, mid).update(self._snapshot_mail_ids(mid))
         # 启动时立即处理已有未处理邮件
         self._check_and_process_pending()
         # 目录被删/路径丢失自愈定时器（低频重挂）
@@ -6317,10 +6374,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         try:
             tm = TeamManager.get_instance()
-            member_ids = self._team_member_ids()
+            member_ids = _mw_team_member_ids(self)
             # 测试桩/旧路径：无成员表但有旧窗口身份时保留旧邮箱监听
             if not member_ids:
-                legacy = self._team_member_id()
+                legacy = _mw_team_member_id(self)
                 if not legacy or not getattr(self, "_team_agent_name", ""):
                     return
                 member_ids = [legacy]
@@ -6343,7 +6400,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._team_watch_paths.add(p)
                     # 目录曾消失后重挂：补一次 diff 检查（只处理出现的新邮件 id）
                     current = self._snapshot_mail_ids(mid)
-                    known = self._team_mail_known_ids(mid)
+                    known = _mw_team_known_ids(self, mid)
                     if current - known:
                         known.clear()
                         known.update(current)
@@ -6383,28 +6440,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         try:
             tm = self._get_team_manager()
-            mid = str(member_id or self._team_member_id())
+            mid = str(member_id or _mw_team_member_id(self))
             return {m.get("id") for m in tm.get_mailbox_mails(mid) if m.get("id")}
         except Exception:  # noqa: BLE001
             return set()
 
     def _member_id_from_mailbox_path(self, path: str) -> str:
         """由 mailbox 目录路径反查成员身份（session_id）。"""
-        try:
-            return Path(path).name if path else ""
-        except Exception:
-            return ""
+        return _mw_member_id_from_mailbox_path(self, path or "")
 
     def _on_team_mailbox_changed(self, path: str):
         """邮箱目录变更 → 只检查对应成员会话的新邮件（F1 P0-1）。"""
         if getattr(self, "_is_destroyed", False):
             self._stop_team_watcher()
             return
-        mid = self._member_id_from_mailbox_path(path or "") or self._team_member_id()
+        mid = _mw_member_id_from_mailbox_path(self, path or "") or _mw_team_member_id(self)
         if not mid:
             return
         current_ids = self._snapshot_mail_ids(mid)
-        known = self._team_mail_known_ids(mid)
+        known = _mw_team_known_ids(self, mid)
         if current_ids == known:
             return  # 纯状态写回（running/pending/done），不回流处理
         known.clear()
@@ -6417,15 +6471,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         member_id 缺省 = 当前绑定成员会话；运行中（当前绑定流式或后台 runner
         忙）→ hook 注入不打断；空闲 → 走各会话的普通发送路径拉起新一轮。
         """
-        mid = str(member_id or self._team_member_id())
+        mid = str(member_id or _mw_team_member_id(self))
         if not mid:
             return
-        processing = getattr(self, "_team_processing_sessions", None)
+        processing = _mw_attr(self, "_team_processing_sessions", None)
         if processing is None:
             processing = self._team_processing_sessions = set()
         if mid in processing:
             return  # 正在处理中，跳过
-        if self._team_is_bound_member(mid) and getattr(self, "_team_processing", False):
+        if _mw_team_is_bound_member(self, mid) and _mw_attr(self, "_team_processing", False):
             return
 
         # 🛡️ 停止后冷却（F1 P1-3）：手动停止后 1s 内不自动拉起 pending 邮件。
@@ -6444,7 +6498,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 该会话是否正在运行：当前绑定看 UI 流式标志；后台会话看 runner.busy
         running = False
-        if self._team_is_bound_member(mid):
+        if _mw_team_is_bound_member(self, mid):
             running = bool(getattr(self, "_is_streaming", False))
         else:
             try:
@@ -6456,7 +6510,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._inject_team_mail_as_hook(mail, mid)
         else:
             processing.add(mid)
-            if self._team_is_bound_member(mid):
+            if _mw_team_is_bound_member(self, mid):
                 self._team_processing = True
             self._process_team_task(mail, mid)
 
@@ -6465,11 +6519,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         防重入：同一成员会话同一时刻至多一个待触发重检。
         """
-        mid = str(member_id or self._team_member_id())
-        pending = getattr(self, "_team_pending_recheck", None)
+        mid = str(member_id or _mw_team_member_id(self))
+        pending = _mw_attr(self, "_team_pending_recheck", None)
         if pending is None:
             pending = self._team_pending_recheck = set()
-        if mid in pending or getattr(self, "_pending_recheck_scheduled", False):
+        if mid in pending or _mw_attr(self, "_pending_recheck_scheduled", False):
             return
         pending.add(mid)
         self._pending_recheck_scheduled = True
@@ -6479,8 +6533,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _pending_recheck_fire(self, member_id=None):
         """冷却重检回调：复位防重入标志后重新检查 pending（窗口已销毁则跳过）"""
-        mid = str(member_id or self._team_member_id())
-        pending = getattr(self, "_team_pending_recheck", None)
+        mid = str(member_id or _mw_team_member_id(self))
+        pending = _mw_attr(self, "_team_pending_recheck", None)
         if pending is not None:
             pending.discard(mid)
         self._pending_recheck_scheduled = False
@@ -6497,7 +6551,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from app.core.conversation.backend import _format_hook_output
 
         tm = self._get_team_manager()
-        mid = str(member_id or self._team_member_id())
+        mid = str(member_id or _mw_team_member_id(self))
 
         task_desc = mail.get("body", mail.get("subject", ""))
         if mail.get("team_task_id"):
@@ -6549,7 +6603,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         tm.mark_mail_running(mail["id"], mid)
 
-        self._team_injected_list(mid).append(
+        _mw_team_injected_list(self, mid).append(
             {
                 "mail_id": mail["id"],
                 "mail": mail,
@@ -6561,7 +6615,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _process_team_task(self, mail: dict, member_id=None):
         """处理任务邮件：标记运行中，走对应成员会话的发送路径。"""
         tm = self._get_team_manager()
-        mid = str(member_id or self._team_member_id())
+        mid = str(member_id or _mw_team_member_id(self))
         tm.mark_mail_running(mail["id"], mid)
 
         task_desc = mail.get("body", mail.get("subject", ""))
@@ -6574,12 +6628,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         user_msg = f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n{task_desc}"
 
         ctx = {"mail": mail, "from_agent": from_agent}
-        ctxs = getattr(self, "_team_mail_ctx", None)
-        if ctxs is None:
+        ctxs = _mw_attr(self, "_team_mail_ctx", None)
+        if not isinstance(ctxs, dict):
             ctxs = self._team_mail_ctx = {}
         ctxs[mid] = ctx
 
-        if self._team_is_bound_member(mid):
+        if _mw_team_is_bound_member(self, mid):
             # 当前绑定会话：走 UI 发送路径（卡片/流式渲染/哨兵）
             self._current_team_mail = ctx
             self._on_send_clicked(user_msg, hook_event="TeamMail", preserve_input=True)
@@ -6610,21 +6664,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _rollback_team_mail_processing(self, member_id=None):
         """团队邮件处理被拦截（未进入流式）时复位锁 + 回滚 pending（Bug2）。"""
-        mid = str(member_id or self._team_member_id())
+        mid = str(member_id or _mw_team_member_id(self))
         tm = self._get_team_manager()
-        ctxs = getattr(self, "_team_mail_ctx", None) or {}
-        ctx = ctxs.pop(mid, None)
-        if ctx is None and self._team_is_bound_member(mid):
-            ctx = getattr(self, "_current_team_mail", None)
+        ctxs = _mw_attr(self, "_team_mail_ctx", None)
+        ctx = ctxs.pop(mid, None) if isinstance(ctxs, dict) else None
+        if ctx is None and _mw_team_is_bound_member(self, mid):
+            ctx = _mw_attr(self, "_current_team_mail", None)
+            if not isinstance(ctx, dict):
+                ctx = None
         if ctx:
             try:
                 tm.mark_mail_pending(ctx["mail"]["id"], mid)
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"[TeamMail] 回滚 pending 失败: {e}")
-        processing = getattr(self, "_team_processing_sessions", None)
+        processing = _mw_attr(self, "_team_processing_sessions", None)
         if processing is not None:
             processing.discard(mid)
-        if self._team_is_bound_member(mid):
+        if _mw_team_is_bound_member(self, mid):
             self._current_team_mail = None
             self._team_processing = False
 
@@ -6632,15 +6688,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """延迟兜底（Bug2 防线 2）：1.5s 后锁仍持有且未在运行 → 复位。"""
         if getattr(self, "_is_destroyed", False):
             return
-        mid = str(member_id or self._team_member_id())
-        processing = getattr(self, "_team_processing_sessions", None)
+        mid = str(member_id or _mw_team_member_id(self))
+        processing = _mw_attr(self, "_team_processing_sessions", None)
         held = bool(processing and mid in processing)
-        if not held and self._team_is_bound_member(mid) and getattr(self, "_team_processing", False):
+        if not held and _mw_team_is_bound_member(self, mid) and _mw_attr(self, "_team_processing", False):
             held = True
         if not held:
             return
         running = False
-        if self._team_is_bound_member(mid):
+        if _mw_team_is_bound_member(self, mid):
             running = bool(getattr(self, "_is_streaming", False))
         else:
             try:
@@ -6654,7 +6710,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _finalize_single_team_mail(self, mail: dict, done_result: str = "", member_id=None) -> bool:
         """按实际响应状态收尾单封团队邮件（有响应→done；无响应→回滚 pending）。"""
         tm = self._get_team_manager()
-        mid = str(member_id or self._team_member_id())
+        mid = str(member_id or _mw_team_member_id(self))
         session = None
         backend = getattr(self, "backend", None)
         try:
@@ -6664,7 +6720,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             session = None
         if session is None:
             try:
-                if self._team_is_bound_member(mid):
+                if _mw_team_is_bound_member(self, mid):
                     session = self.session_manager.get_current_session()
             except Exception:  # noqa: BLE001
                 session = None
@@ -6679,21 +6735,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _on_task_stream_finished(self, member_id=None):
         """流式完成后标记任务邮件为已完成（Bug3：按实际响应状态收尾）"""
-        mid = str(member_id or self._team_member_id())
-        ctxs = getattr(self, "_team_mail_ctx", None) or {}
-        ctx = ctxs.pop(mid, None)
-        if ctx is None and self._team_is_bound_member(mid):
-            ctx = getattr(self, "_current_team_mail", None)
+        mid = str(member_id or _mw_team_member_id(self))
+        ctxs = _mw_attr(self, "_team_mail_ctx", None)
+        ctx = ctxs.pop(mid, None) if isinstance(ctxs, dict) else None
+        if ctx is None and _mw_team_is_bound_member(self, mid):
+            ctx = _mw_attr(self, "_current_team_mail", None)
+            if not isinstance(ctx, dict):
+                ctx = None
         if not ctx:
             return
-        if self._team_is_bound_member(mid):
+        if _mw_team_is_bound_member(self, mid):
             self._current_team_mail = None
         mail = ctx["mail"]
         self._finalize_single_team_mail(mail, member_id=mid)
-        processing = getattr(self, "_team_processing_sessions", None)
+        processing = _mw_attr(self, "_team_processing_sessions", None)
         if processing is not None:
             processing.discard(mid)
-        if self._team_is_bound_member(mid):
+        if _mw_team_is_bound_member(self, mid):
             self._team_processing = False
         self._check_and_process_pending(mid)
 
@@ -6707,7 +6765,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             return
         # 仅团队会话（成员/正在处理的邮件）才走收尾
-        processing = getattr(self, "_team_processing_sessions", None) or set()
+        processing = _mw_attr(self, "_team_processing_sessions", None) or set()
         running = []
         try:
             running = tm.get_running_tasks(mid) or []
@@ -6715,8 +6773,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             running = []
         if mid not in processing and not running:
             return
-        ctxs = getattr(self, "_team_mail_ctx", None) or {}
-        ctx = ctxs.pop(mid, None)
+        ctxs = _mw_attr(self, "_team_mail_ctx", None)
+        ctx = ctxs.pop(mid, None) if isinstance(ctxs, dict) else None
         tracked = set()
         if ctx and ctx.get("mail"):
             tracked.add(ctx["mail"].get("id"))
@@ -6799,18 +6857,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         pending 并立即重新拉起（_check_and_process_pending）。
         """
         tm = self._get_team_manager()
-        mid = str(member_id or self._team_member_id())
+        mid = str(member_id or _mw_team_member_id(self))
 
         done = 0
         requeued = 0
         tracked_ids = set()
 
-        bucket = getattr(self, "_team_injected_by_session", None) or {}
+        bucket = _mw_attr(self, "_team_injected_by_session", None)
+        if not isinstance(bucket, dict):
+            bucket = {}
         injected = list(bucket.get(mid, ()) or ())
         if mid in bucket:
             bucket[mid] = []
-        if not injected and self._team_is_bound_member(mid):
-            legacy = list(getattr(self, "_injected_team_mails", None) or [])
+        if not injected and _mw_team_is_bound_member(self, mid):
+            legacy = list(_mw_attr(self, "_injected_team_mails", None) or [])
             if legacy:
                 injected = legacy
                 try:
@@ -6849,31 +6909,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         手动停止）；未被响应的回滚 pending，下次对话重新处理。
         """
         tm = self._get_team_manager()
-        mid = str(member_id or self._team_member_id())
+        mid = str(member_id or _mw_team_member_id(self))
 
         # 1. 正在处理的团队任务邮件
-        ctxs = getattr(self, "_team_mail_ctx", None) or {}
-        ctx = ctxs.pop(mid, None)
-        if ctx is None and self._team_is_bound_member(mid):
-            ctx = getattr(self, "_current_team_mail", None)
+        ctxs = _mw_attr(self, "_team_mail_ctx", None)
+        ctx = ctxs.pop(mid, None) if isinstance(ctxs, dict) else None
+        if ctx is None and _mw_team_is_bound_member(self, mid):
+            ctx = _mw_attr(self, "_current_team_mail", None)
+            if not isinstance(ctx, dict):
+                ctx = None
         if ctx is not None:
             mail = ctx["mail"]
             self._finalize_single_team_mail(mail, done_result="用户手动停止", member_id=mid)
-            processing = getattr(self, "_team_processing_sessions", None)
+            processing = _mw_attr(self, "_team_processing_sessions", None)
             if processing is not None:
                 processing.discard(mid)
-            if self._team_is_bound_member(mid):
+            if _mw_team_is_bound_member(self, mid):
                 self._current_team_mail = None
                 self._team_processing = False
 
         # 2. hook 注入的团队邮件（按会话）
         tracked_ids = set()
-        bucket = getattr(self, "_team_injected_by_session", None) or {}
+        bucket = _mw_attr(self, "_team_injected_by_session", None)
+        if not isinstance(bucket, dict):
+            bucket = {}
         injected = list(bucket.get(mid, ()) or ())
         if mid in bucket:
             bucket[mid] = []
-        if not injected and self._team_is_bound_member(mid):
-            legacy = list(getattr(self, "_injected_team_mails", None) or [])
+        if not injected and _mw_team_is_bound_member(self, mid):
+            legacy = list(_mw_attr(self, "_injected_team_mails", None) or [])
             if legacy:
                 injected = legacy
                 try:
@@ -9223,7 +9287,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """将 AI 状态同步到团队成员 runtime 状态（按当前会话成员身份；非成员静默跳过）"""
         from app.core.team.team_manager import TeamManager
 
-        member_id = self._team_member_id()
+        member_id = _mw_team_member_id(self)
         if not member_id:
             return
         try:
@@ -12614,6 +12678,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.backend.bind_ui_session(session.session_id, session)
         except Exception as exc:  # noqa: BLE001 - 绑定失败不拦会话显示
             logger.warning(f"[UnifiedSession] 绑定 UI 会话失败: {exc}")
+        # 会话级角色同步（引擎已就绪）：团队会话按会话 metadata.agent；
+        # 普通会话消费引擎未就绪期的暂存切换（_pending_agent_switch）。
+        try:
+            from app.core.team.team_manager import session_agent as _mw_session_agent
+
+            _sess_agent = _mw_session_agent(session)
+        except Exception:  # noqa: BLE001
+            _sess_agent = ""
+        try:
+            if _sess_agent:
+                if self.__dict__.get("_current_agent", "") != _sess_agent:
+                    self._on_agent_changed(_sess_agent)
+            else:
+                self._apply_pending_agent_switch()
+        except Exception:  # noqa: BLE001
+            logger.exception("[UnifiedSession] 会话角色同步失败")
         if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
             host._sync_team_tray()
 
@@ -17659,7 +17739,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         from app.core.team.team_manager import TeamManager, set_session_team_meta
 
-        sid = str((session_record.get("session_id") or "").strip() or self._team_current_session_id() or "")
+        sid = str((session_record.get("session_id") or "").strip() or _mw_team_current_session_id(self) or "")
         session_obj = None
         try:
             backend = getattr(self, "backend", None)
@@ -17707,9 +17787,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         team_label=self._team_name,
                     )
                     self._start_team_watcher()
+                    self._sync_active_windows_to_team_manager()
                 elif not _existing.get("run_id"):
                     tm.update_member_team(sid, self._team_run_id, self._team_name)
-                self._sync_active_windows_to_team_manager()
                 # 🛡️ 权限/角色对齐（幂等）
                 _ctrl = self.__dict__.get("_tool_permission_controller")
                 try:
@@ -17732,6 +17812,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._refresh_team_ui(is_team=False)
                 except Exception:  # noqa: BLE001
                     pass
+                # 离开团队会话回普通会话：恢复用户默认智能体与工具权限
+                try:
+                    _ctrl = self.__dict__.get("_tool_permission_controller")
+                    if _ctrl is not None:
+                        _ctrl.restore_user()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    default_agent = Settings.get_instance().llm_primary_agent.value or "build"
+                    if not self.backend.get_agent(default_agent):
+                        agents = self.backend.get_primary_agents()
+                        default_agent = agents[0].name if agents else "build"
+                    if self.__dict__.get("_current_agent", "") != default_agent:
+                        self._on_agent_changed(default_agent)
+                    else:
+                        try:
+                            self.backend.switch_agent(default_agent)
+                        except Exception:  # noqa: BLE001
+                            pass
+                except Exception:  # noqa: BLE001
+                    logger.exception("[TeamMarkers] 恢复默认智能体失败")
             if session_obj is not None:
                 try:
                     if (getattr(session_obj, "metadata", None) or {}).get("team"):
@@ -23563,7 +23664,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
 
         # 团队任务：流式完成后清理邮件状态 + 注入 Stop 提示
-        if getattr(self, "_current_team_mail", None):
+        if _mw_attr(self, "_current_team_mail", None):
             self._on_task_stream_finished()
         else:
             # 🆕 流式结束（非团队任务场景），检查流式过程中是否有新到达的团队邮件
@@ -23811,7 +23912,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if getattr(self, "_is_destroyed", False):
             return
         wid_s = str(wid or "")
-        cur_sid = self._team_current_session_id()
+        cur_sid = _mw_team_current_session_id(self)
         win_id = str(getattr(self, "_window_id", "") or "")
         if wid_s and wid_s != win_id and cur_sid and wid_s != cur_sid:
             try:

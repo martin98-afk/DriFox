@@ -307,9 +307,14 @@ class TestTeamWorkdirInjectPoints:
             assert "_broadcast_team_workdir" in svc_body, f"WorktreeService.{method} 未广播团队 workdir"
 
     def test_team_join_applies_team_workdir(self):
-        """B7: 团队成员加入/创建路径应读取并应用团队级 workdir。"""
+        """B7: 团队成员加入/创建路径应读取并应用团队级 workdir（会话化）。
+
+        - _create_team_member_session：成员会话 metadata 写入团队 workdir（按会话解析）
+        - _do_join_team：手动加入当前会话时读取并应用团队 workdir
+        """
         text = _MAIN_WIDGET.read_text(encoding="utf-8")
-        for method in ("_spawn_team_member_window", "_join_new_window_for_template", "_do_join_team"):
-            body = _method_body(text, method)
-            assert "get_team_workdir" in body, f"{method} 未读取团队 workdir"
-            assert "_apply_team_workdir" in body, f"{method} 未应用团队 workdir"
+        create_body = _method_body(text, "_create_team_member_session")
+        assert "get_team_workdir" in create_body, "_create_team_member_session 未读取团队 workdir"
+        join_body = _method_body(text, "_do_join_team")
+        assert "get_team_workdir" in join_body, "_do_join_team 未读取团队 workdir"
+        assert "_apply_team_workdir" in join_body, "_do_join_team 未应用团队 workdir"

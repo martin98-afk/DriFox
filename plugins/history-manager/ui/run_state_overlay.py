@@ -175,6 +175,15 @@ class RunStateOverlay(QWidget):
         self.set_items([])
         self._phase = 0
 
+    def pause(self) -> None:
+        """宿主页隐藏：停播放但保留圆点坐标（重新显示后由 JS 强制重新同步）。"""
+        self._timer.stop()
+
+    def resume(self) -> None:
+        """宿主页重新可见：按保留坐标恢复播放。"""
+        if self._items and self.isVisible() and _motion_enabled() and not self._timer.isActive():
+            self._timer.start()
+
     def refresh_theme(self) -> None:
         """主题/字号变更后重画当前点（帧缓存按颜色签名自动取新主题的帧）。"""
         for _kind, rect in self._items:

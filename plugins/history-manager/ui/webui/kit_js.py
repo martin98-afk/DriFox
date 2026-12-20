@@ -534,6 +534,7 @@ kit.list = function (host, opts) {
     }
     function render() {
         scheduled = false;
+        if (o.onRender) o.onRender();
         // 自愈：外部若清空过宿主（如空态用 textContent='' 抹掉内容），
         // spacer/viewport 会一起被删。此时 virtual 标志仍是 true，不重建
         // 就永远回不到虚拟滚动 —— 表现为「上千行全部渲染、页面被拉长」。
