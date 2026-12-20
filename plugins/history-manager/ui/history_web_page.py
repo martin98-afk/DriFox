@@ -44,9 +44,6 @@ class HistoryPage(WebUIPage):
 
     # 项目树是高频返回页面，窗口最小化或暂时切页时多保留一会儿，避免重启 Servo 后白屏。
     _VIEW_RETENTION_MS = 120_000
-    # 拖侧栏/窗口期间 Servo 整页重排成本 ~30ms/步：改为停手 100ms 后才提交一次最终视口，
-    # 拖动中旧帧按 rect 拉伸跟随（同消息卡片「宽度即时跟随、内容重排延后」）。
-    _RESIZE_DEBOUNCE_MS = 100
 
     closed = pyqtSignal()
 

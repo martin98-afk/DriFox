@@ -2556,7 +2556,7 @@ class ChatBackend(QObject):
             logger.info(f"[Interject] 已从队列摘除撤回插话: {text[:40]!r}")
         return removed
 
-    def reclaim_pending_interjects(self) -> int:
+    def reclaim_pending_interjects(self, session_id: str = "") -> int:
         """把 hook 队列中的未消费插话全部转入回收 stash（停止链路立即调用）
 
         中止时 worker 可能正阻塞在工具执行（cancel 标志只在检查点生效），
@@ -2566,10 +2566,14 @@ class ChatBackend(QObject):
         不依赖 worker 线程的退出时机。TeamMail 属被取消上下文直接丢弃，
         其他通知放回队列供下一对话消费。
 
+        ``session_id`` 给定（并发会话共用队列）时只回收该会话/无归属的插话，
+        别的会话的插话与通知放回队列等它自己的 worker 消费。
+
         Returns:
             回收的插话条数
         """
         q = self._hook_message_queue
+        target_sid = str(session_id or "")
         leftover: list = []
         while True:
             try:
@@ -2581,7 +2585,12 @@ class ChatBackend(QObject):
         for item in leftover:
             if not isinstance(item, dict):
                 kept.append(item)
-            elif item.get("_interject") is True:
+                continue
+            item_sid = str(item.get("_delivery_session_id") or "")
+            if target_sid and item_sid and item_sid != target_sid:
+                kept.append(item)
+                continue
+            if item.get("_interject") is True:
                 recovered.append(item)
             elif item.get("_hook_event") == "TeamMail":
                 self.forget_internal_delivery(item.get("_delivery_id", ""))
@@ -2608,19 +2617,43 @@ class ChatBackend(QObject):
             items, self._recovered_interjects = self._recovered_interjects, []
             return items
 
-    def send_message_to_engine(self, text: str, **kwargs) -> bool:
+    def send_message_to_engine(self, text: str, _target_session_id: str = "", **kwargs) -> bool:
         """发送消息到引擎，支持 _user_content（multimodal list）
 
         UI 绑定会话的 runner 引擎存在时，经统一服务（ConversationService.send）
         派发到该会话 runner；旧共享引擎（CLI 等无 UI 绑定）保持直连。
+
+        ``_target_session_id``：调用方（UI）实际显示的会话。与 UI 绑定错位时先对齐
+        绑定再发送，绝不把消息派到别的会话的引擎。
         """
         # [PERF] 延迟组件兜底：若用户赶在 QTimer 错峰窗口内发送，
         # 同步补建 ToolExecutor/ChatEngine，避免首条消息静默失败。
         self.ensure_deferred_components()
+        target = str(_target_session_id or "")
+        if target and target != self._ui_session_id:
+            logger.warning(
+                f"[ChatBackend] 发送目标与 UI 绑定错位，对齐绑定: "
+                f"target={target[:8]} bound={str(self._ui_session_id or '')[:8]}"
+            )
+            try:
+                self.bind_ui_session(target, create=True)
+            except Exception as exc:  # noqa: BLE001 - 对齐失败走下方 runner 校验兜底
+                logger.warning(f"[ChatBackend] 发送前对齐 UI 绑定失败 {target[:8]}: {exc}")
         sid = self._ui_session_id
         runner = self._session_runners.get(sid) if sid else None
         if runner is not None and runner.engine is self._chat_engine:
             return self._send_to_bound_session(sid, runner, text, **kwargs)
+        if sid:
+            # [并发] 有 UI 会话绑定：只能走该会话自己的 runner。runner 缺失或
+            # _chat_engine 错位（属别的会话）时对齐该会话引擎，绝不回退到
+            # _chat_engine 直发——否则消息落进另一个会话（发出无回答、回答跑到别处）。
+            runner = self.ensure_session_runner(sid)
+            if runner is not None:
+                self._chat_engine = runner.engine
+                self._install_session_bridge(sid, runner.engine)
+                return self._send_to_bound_session(sid, runner, text, **kwargs)
+            logger.warning(f"[ChatBackend] 会话 {sid[:8]} 引擎缺失，拒绝发送")
+            return False
         if self._chat_engine:
             return self._chat_engine.send_message(text, **kwargs)
         return False
@@ -2996,6 +3029,9 @@ class ChatBackend(QObject):
             self._install_session_bridge(sid, runner.engine)
         else:
             self._chat_engine = None
+        # UI 服务订阅跟随绑定（pin 新会话运行时；否则订阅停在旧会话，且随后
+        # bind_ui_session 命中「同 sid + 同引擎」早退时不会补换订阅）
+        self._bind_ui_subscription(sid)
 
     def _publish_session_activity(self, event_type: str, session: ChatSession) -> None:
         """发布会话切换/创建活动，供通知栈更新会话索引。"""

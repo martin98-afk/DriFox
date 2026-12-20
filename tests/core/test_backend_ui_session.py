@@ -400,3 +400,69 @@ def test_cancel_streaming_drops_queued_request(qapp):
     ra.engine.emit("stream_finished", "done")  # 槽空出后 B 的排队已取消，不会启动
     assert engines["sess-b"].sent == []
     assert svc.activity("sess-b") is None
+
+
+def test_send_message_to_engine_aligns_stale_ui_binding_to_target_session(qapp):
+    """UI 显示会话 A 但 backend 绑定停在 B：发送必须对齐到 A，不能发给 B。"""
+    backend, svc, sa, sb, engines = _make_backend()
+    backend.bind_ui_session("sess-a", sa)
+    backend.bind_ui_session("sess-b", sb)
+    assert backend._ui_session_id == "sess-b"
+
+    sent = backend.send_message_to_engine("hi", _target_session_id="sess-a")
+
+    assert sent is True
+    assert engines["sess-a"].sent == [("hi", {})]
+    assert engines["sess-b"].sent == []
+    assert backend._ui_session_id == "sess-a"
+    assert backend._chat_engine is engines["sess-a"]
+    assert svc.activity("sess-a") is not None
+    assert svc.activity("sess-b") is None
+
+
+def test_send_message_to_engine_realigns_runner_when_chat_engine_is_foreign(qapp):
+    """runner(A) 存在但 _chat_engine 是 B 的引擎：必须走 A 的 runner，绝不直发 B 引擎。"""
+    backend, svc, sa, sb, engines = _make_backend()
+    runner_a = backend.bind_ui_session("sess-a", sa)
+    backend.bind_ui_session("sess-b", sb)
+    # 模拟错位：绑定回到 A，但 _chat_engine 仍指向 B 的引擎
+    backend._ui_session_id = "sess-a"
+    backend._chat_engine = engines["sess-b"]
+
+    sent = backend.send_message_to_engine("hi")
+
+    assert sent is True
+    assert engines["sess-a"].sent == [("hi", {})]
+    assert engines["sess-b"].sent == []
+    assert backend._chat_engine is runner_a.engine
+
+
+def test_send_message_with_ui_binding_refuses_foreign_chat_engine_when_runner_missing(qapp):
+    """有 UI 绑定但会话 runner 无法重建：拒绝发送，不得回退到别的会话的 _chat_engine。"""
+    backend, svc, sa, sb, engines = _make_backend()
+    backend.bind_ui_session("sess-a", sa)
+    backend.bind_ui_session("sess-b", sb)
+    foreign = engines["sess-b"]
+    # 会话对象从 session_manager 移除 + 无历史管理器 → ensure_session_runner 无法重建
+    backend._session_manager.sessions = []
+    backend._session_runners.pop("sess-a", None)
+    backend._ui_session_id = "sess-a"
+    backend._chat_engine = foreign
+
+    sent = backend.send_message_to_engine("hi")
+
+    assert sent is False
+    assert foreign.sent == []
+
+
+def test_track_ui_session_rebinds_ui_subscription(qapp):
+    """set_current_session/switch_session 走 _track_ui_session：UI 订阅必须跟随新会话。"""
+    backend, svc, sa, sb, engines = _make_backend()
+    backend.bind_ui_session("sess-a", sa)
+
+    backend.set_current_session(sb)
+
+    sub = backend._ui_subscription
+    assert sub is not None and sub.session_id == "sess-b"
+    freed = svc.sweep(now=10**12)
+    assert "sess-a" in freed and "sess-b" not in freed

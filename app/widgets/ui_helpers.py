@@ -1167,8 +1167,8 @@ def create_new_session_state(old_session_manager=None, old_chat_engine=None) -> 
     new_session = session_manager.get_current_session()
     new_session_id = new_session.session_id
 
-    if old_chat_engine and hasattr(old_chat_engine, "set_session_manager"):
-        old_chat_engine.set_session_manager(session_manager)
+    # [统一会话] 不再把旧引擎的 session_manager 换成新 SessionManager：每会话引擎
+    # 绑定自己的 BoundSessionManager，换绑会让旧会话 runner 的定向发送写进新会话。
 
     return {
         "session_manager": session_manager,
@@ -1966,6 +1966,12 @@ def init_new_session_after_archive(
         # 🛡️ 同步后端 SessionManager 引用，确保 backend.create_session()
         # 使用正确的 SessionManager，而非归档前已废弃的旧实例。
         backend._session_manager = new_state["session_manager"]
+        # [统一会话] UI 绑定必须跟到新会话：不重绑时 backend._ui_session_id 仍停在
+        # 已归档/删除的旧会话，后续发送会经旧会话 runner/引擎派发 → 消息落进别的会话。
+        try:
+            backend.bind_ui_session(new_state["new_session_id"], new_state.get("new_session"))
+        except Exception as exc:  # noqa: BLE001 - 绑定失败不拦归档后新建
+            logger.warning(f"[UnifiedSession] 归档后新建会话绑定 UI 失败: {exc}")
 
     if clear_chat_func:
         clear_chat_func()

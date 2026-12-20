@@ -230,3 +230,32 @@ def test_unwithdrawn_interject_still_consumed():
 
     injected_texts = [str(m.get("content")) for m in worker._current_session_messages]
     assert "正常插话" in injected_texts
+
+
+def test_worker_exit_reclaims_only_own_session_interjects():
+    """并发会话隔离：取消退出只回收本会话的插话，别会话插话放回队列。"""
+    q = queue.Queue()
+    q.put(_interject("我的插话", _delivery_session_id="me"))
+    q.put(_interject("别人的插话", _delivery_session_id="other"))
+    q.put({"role": "user", "content": "邮件", "_hook_event": "TeamMail", "_delivery_session_id": "other"})
+    worker = _make_worker_with_queue(q)
+    worker.session_id = "me"
+
+    worker._reclaim_pending_interjects_on_exit()
+
+    backend = worker.tool_executor._backend
+    assert [m.get("_interject_text") for m in backend.take_recovered_interjects()] == ["我的插话"]
+    assert [m.get("content") for m in _drain(q)] == ["别人的插话", "邮件"]
+
+
+def test_reclaim_pending_interjects_filters_by_session():
+    """并发会话：停止链路只回收本会话插话，别会话插话放回队列"""
+    q = queue.Queue()
+    q.put(_interject("我的插话", _delivery_session_id="sess-a"))
+    q.put(_interject("别人的插话", _delivery_session_id="sess-b"))
+    backend = _make_backend(q)
+
+    assert backend.reclaim_pending_interjects("sess-a") == 1
+
+    assert [m.get("_interject_text") for m in backend.take_recovered_interjects()] == ["我的插话"]
+    assert [m.get("_interject_text") for m in _drain(q)] == ["别人的插话"]

@@ -647,6 +647,10 @@ class ToolExecutor:
                 # 直接 q.put 会绕过满队列保护，且在消费失败重排时破坏 join 计数。
                 from app.core.conversation.backend import _put_hook_message
 
+                # [并发] 共享 hook 队列由所有在跑会话的 worker 轮询消费：带触发会话归属，
+                # 否则会被别的会话 worker 取走注入到错误会话。
+                if local_session_id:
+                    msg["_delivery_session_id"] = str(local_session_id)
                 if _put_hook_message(q, msg):
                     self._backend._hook_messages_updated.emit()
 

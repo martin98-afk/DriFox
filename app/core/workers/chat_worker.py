@@ -1466,8 +1466,13 @@ class OpenAIChatWorker(QThread):
             kept: List[Dict] = []
             for m in leftover:
                 if isinstance(m, dict) and m.get("_interject") is True:
-                    recovered.append(m)
+                    if self._hook_message_for_other_session(m):
+                        kept.append(m)  # 别的会话的插话：放回队列等它的 worker 消费
+                    else:
+                        recovered.append(m)
                 elif isinstance(m, dict) and m.get("_hook_event") == "TeamMail":
+                    if self._hook_message_for_other_session(m):
+                        kept.append(m)
                     continue  # 取消上下文的 TeamMail 丢弃，防下一对话重复消费
                 else:
                     kept.append(m)
@@ -1483,7 +1488,7 @@ class OpenAIChatWorker(QThread):
             if recovered:
                 logger.info(f"[Interject] 已取消，回收 {len(recovered)} 条未消费插话（不续跑）")
             return False
-        if hook_q is not None and not hook_q.empty():
+        if hook_q is not None and not hook_q.empty() and self._has_consumable_hook_messages(hook_q):
             from app.plugins.contracts.loop_policy import LoopDecision, LoopState
 
             # 续轮配额预检（不消耗计数）：续轮回顶部还要过 _check_loop_round_limit，
@@ -1882,8 +1887,14 @@ class OpenAIChatWorker(QThread):
             if not isinstance(item, dict):
                 kept.append(item)
             elif item.get("_interject") is True:
-                recovered.append(item)
+                if self._hook_message_for_other_session(item):
+                    kept.append(item)  # 别的会话的插话：放回队列等它的 worker 消费
+                else:
+                    recovered.append(item)
             elif item.get("_hook_event") == "TeamMail":
+                if self._hook_message_for_other_session(item):
+                    kept.append(item)
+                    continue
                 forget = getattr(backend, "forget_internal_delivery", None)
                 if callable(forget):
                     forget(item.get("_delivery_id", ""))
@@ -2349,6 +2360,28 @@ class OpenAIChatWorker(QThread):
             self._chunks_total_len = sum(len(c) for c in self._response_chunks)
         self._partial_content_backup = None
 
+    def _hook_message_for_other_session(self, msg: Dict) -> bool:
+        """该 hook 队列消息是否定向给别的会话（带 _delivery_session_id 且不是本会话）。"""
+        if not isinstance(msg, dict):
+            return False
+        sid = msg.get("_delivery_session_id")
+        if not sid:
+            return False
+        return str(sid) != str(getattr(self, "session_id", "") or "")
+
+    def _has_consumable_hook_messages(self, hook_q) -> bool:
+        """队列中是否有本会话可消费的消息（别的会话的定向消息不算）。
+
+        并行会话共用 backend._hook_message_queue：退出前续轮只能由本会话
+        自己的消息触发，否则会把别的会话的消息 requeue 后空跑一轮 API。
+        """
+        try:
+            with hook_q.mutex:
+                items = list(hook_q.queue)
+        except Exception:  # noqa: BLE001 - 探测失败按无消息处理
+            return False
+        return any(not self._hook_message_for_other_session(m) for m in items)
+
     def _has_pending_interject(self) -> bool:
         """探测 hook 队列中是否有用户插话（繁忙时插话发送）
 
@@ -2370,7 +2403,12 @@ class OpenAIChatWorker(QThread):
             return False
         try:
             with q.mutex:
-                return any(isinstance(m, dict) and m.get("_interject") is True for m in q.queue)
+                for m in q.queue:
+                    if not (isinstance(m, dict) and m.get("_interject") is True):
+                        continue
+                    if not self._hook_message_for_other_session(m):
+                        return True
+                return False
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[Interject] 探测 hook 队列失败: {exc}")
             return False

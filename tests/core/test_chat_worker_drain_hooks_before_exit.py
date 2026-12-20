@@ -205,3 +205,33 @@ def test_missing_backend_takes_finish_path():
     w._emit_with_callback = lambda *a, **k: None
     assert w._drain_pending_hooks_before_exit([]) is False
     assert w._inject_calls == []
+
+
+def test_queue_only_other_session_messages_takes_finish_path():
+    """队列里只有别的会话的定向消息 → 不续跑（否则 requeue 后空跑一轮 API）"""
+    w = _make_worker(_DefaultLikePolicy())
+    w.session_id = "me"
+    w.tool_executor._backend._hook_message_queue.put(
+        {"role": "user", "content": "别的会话的消息", "_delivery_session_id": "other"}
+    )
+    assert w._drain_pending_hooks_before_exit([]) is False
+    assert w._inject_calls == []
+    assert w.tool_executor._backend._hook_message_queue.qsize() == 1
+
+
+def test_cancelled_reclaims_only_own_interject():
+    """取消回收只收本会话/无归属插话；别的会话插话放回队列"""
+    w = _make_worker(_DefaultLikePolicy())
+    w.session_id = "me"
+    w._is_cancelled = True
+    backend = w.tool_executor._backend
+    stashed = []
+    backend.stash_recovered_interjects = lambda items: stashed.extend(items)
+    q = backend._hook_message_queue
+    q.put({"role": "user", "content": "我的插话", "_interject": True, "_delivery_session_id": "me"})
+    q.put({"role": "user", "content": "别人的插话", "_interject": True, "_delivery_session_id": "other"})
+
+    assert w._drain_pending_hooks_before_exit([]) is False
+    assert [m["content"] for m in stashed] == ["我的插话"]
+    assert q.qsize() == 1
+    assert q.get_nowait()["content"] == "别人的插话"

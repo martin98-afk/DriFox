@@ -677,7 +677,6 @@ class ServoView(QWidget):
         self._last_resize = None
         self._last_screen = None
         self._resize_coalesce_interval_ms = 0
-        self._resize_coalesce_debounce = False
         self._resize_coalesce_timer: QTimer | None = None
         self._frames_paused = False
         self._preserve_hidden_frame = False
@@ -1308,12 +1307,9 @@ class ServoView(QWidget):
         process.finished.disconnect(self._finished)
         process.close_view()
 
-    def setResizeCoalescingInterval(self, interval_ms: int, *, debounce: bool = False) -> None:
+    def setResizeCoalescingInterval(self, interval_ms: int) -> None:
         # 连续尺寸变化合并处理，只向 Servo 提交最新视口。
-        # debounce=True：每次 resize 重置定时，拖动/动画期间不提交，停手 interval 后
-        # 才提交最终视口（期间保留旧帧，paintEvent 按当前 rect 拉伸铺满）。
         self._resize_coalesce_interval_ms = max(0, int(interval_ms))
-        self._resize_coalesce_debounce = bool(debounce)
         if self._resize_coalesce_interval_ms and self._resize_coalesce_timer is None:
             self._resize_coalesce_timer = QTimer(self)
             self._resize_coalesce_timer.setSingleShot(True)
@@ -1433,9 +1429,6 @@ class ServoView(QWidget):
         timer = self._resize_coalesce_timer
         if self._frames_paused or not self._resize_coalesce_interval_ms or timer is None:
             self._resize_page()
-        elif self._resize_coalesce_debounce:
-            # debounce：重启计时，停手满 interval 后才发一次最终视口。
-            timer.start(self._resize_coalesce_interval_ms)
         elif not timer.isActive():
             timer.start(self._resize_coalesce_interval_ms)
         # 长卡片由 Qt 高度变化触发重排时，Servo 仍可能保留上一绘制带的页面偏移。
@@ -1454,14 +1447,7 @@ class ServoView(QWidget):
         if self._error:
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():
-            dpr = self._image.devicePixelRatio() or 1.0
-            img_w = self._image.width() / dpr
-            img_h = self._image.height() / dpr
-            if self._image_y == 0 and (abs(img_w - self.width()) > 0.5 or abs(img_h - self.height()) > 0.5):
-                # resize 后新帧未到：旧帧按比例铺满当前尺寸，避免露出空白
-                painter.drawImage(self.rect(), self._image)
-            else:
-                painter.drawImage(QPoint(0, self._image_y), self._image)
+            painter.drawImage(QPoint(0, self._image_y), self._image)
         painter.end()
         if metrics_started is not None:
             self._record_frame_metric("qt_paint", time.perf_counter_ns() - metrics_started)

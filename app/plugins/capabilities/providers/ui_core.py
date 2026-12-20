@@ -1115,7 +1115,7 @@ def _send_with_mode(
                             **({"_delivery_id": str(event_id)} if event_id else {}),
                             **(
                                 {"_delivery_session_id": current_session.session_id}
-                                if event_id and current_session is not None
+                                if current_session is not None
                                 else {}
                             ),
                         }

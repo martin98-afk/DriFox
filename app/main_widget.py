@@ -720,6 +720,199 @@ class _CtxUsageSnapshotTask(QRunnable):
                 pass  # 宿主窗口已析构
 
 
+# ── 运行中会话驻留：切回时的流式卡差量补水（不整卡重建） ──
+
+
+def _round_msg_equal(previous, next_msg) -> bool:
+    """比较两条轮内消息（忽略时间戳等展示无关字段）。"""
+    if not isinstance(previous, dict) or not isinstance(next_msg, dict):
+        return False
+    if previous is next_msg:
+        return True
+    keys = (set(previous) | set(next_msg)) - {"timestamp"}
+    return all(previous.get(key) == next_msg.get(key) for key in keys)
+
+
+def _round_msg_without_stream_text(message) -> dict:
+    return {
+        key: value
+        for key, value in message.items()
+        if key not in ("timestamp", "content", "reasoning_content")
+    }
+
+
+def _round_append_ops(messages):
+    """把新出现的消息转成追加动作；不认识的形态返回 None（调用方整卡重建）。"""
+    ops = []
+    for message in messages:
+        if not isinstance(message, dict):
+            return None
+        role = message.get("role")
+        if role == "assistant":
+            content = message.get("content") or ""
+            reasoning = message.get("reasoning_content") or ""
+            if isinstance(content, list):
+                return None
+            if not isinstance(content, str) or not isinstance(reasoning, str):
+                return None
+            if reasoning:
+                ops.append(("reasoning_new", reasoning))
+            if content:
+                ops.append(("content_new", content))
+        elif role == "tool":
+            ops.append(("tool", message))
+        else:
+            return None
+    return ops
+
+
+def _round_delta_ops(prev_msgs, next_msgs):
+    """计算从 prev 到 next 的追加式补丁；不能安全追加时返回 None。"""
+    if not isinstance(prev_msgs, list) or not isinstance(next_msgs, list) or not prev_msgs:
+        return None
+    if len(next_msgs) < len(prev_msgs):
+        return None
+    for index in range(len(prev_msgs) - 1):
+        if not _round_msg_equal(prev_msgs[index], next_msgs[index]):
+            return None
+    prev_last = prev_msgs[-1]
+    next_same = next_msgs[len(prev_msgs) - 1]
+    if not isinstance(prev_last, dict) or not isinstance(next_same, dict):
+        return None
+    appended = _round_append_ops(next_msgs[len(prev_msgs):])
+    if appended is None:
+        return None
+    if _round_msg_equal(prev_last, next_same):
+        return appended
+    if prev_last.get("role") != "assistant" or next_same.get("role") != "assistant":
+        return None
+    if _round_msg_without_stream_text(prev_last) != _round_msg_without_stream_text(next_same):
+        return None
+    prev_content, next_content = prev_last.get("content"), next_same.get("content")
+    if isinstance(prev_content, list) or isinstance(next_content, list):
+        return None
+    if not isinstance(prev_content, (str, type(None))) or not isinstance(next_content, (str, type(None))):
+        return None
+    prev_reasoning = prev_last.get("reasoning_content") or ""
+    next_reasoning = next_same.get("reasoning_content") or ""
+    if not isinstance(prev_reasoning, str) or not isinstance(next_reasoning, str):
+        return None
+    prev_text = prev_content or ""
+    next_text = next_content or ""
+    if not next_text.startswith(prev_text) or not next_reasoning.startswith(prev_reasoning):
+        return None
+    ops = []
+    reasoning_delta = next_reasoning[len(prev_reasoning):]
+    if reasoning_delta:
+        ops.append(("reasoning", reasoning_delta, not prev_reasoning))
+    text_delta = next_text[len(prev_text):]
+    if text_delta:
+        ops.append(("content", text_delta))
+    ops.extend(appended)
+    return ops
+
+
+def _card_round_snapshot_texts(card):
+    """读取卡片当前已渲染的尾段正文/思考，用于确认差量基线一致。"""
+    try:
+        solidify = getattr(card, "_solidify_text_blocks", None)
+        if callable(solidify):
+            solidify()
+        blocks = getattr(card, "_content_data", None)
+        if not isinstance(blocks, list):
+            return None
+        text, reasoning = "", ""
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                text = str(block.get("text") or "")
+            elif kind == "reasoning":
+                reasoning = str(block.get("content") or block.get("text") or "")
+        return text, reasoning
+    except Exception:  # noqa: BLE001 - 读取失败按基线不匹配处理
+        return None
+
+
+def _card_matches_round_snapshot(card, round_msgs) -> bool:
+    """卡片已渲染的尾段是否等于快照里的当前 partial（防驻留期间漏帧）。"""
+    if not isinstance(round_msgs, list) or not round_msgs:
+        return False
+    last = None
+    for message in reversed(round_msgs):
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            last = message
+            break
+    if last is None:
+        return True
+    expected_text = last.get("content") or ""
+    expected_reasoning = last.get("reasoning_content") or ""
+    if not isinstance(expected_text, str) or not isinstance(expected_reasoning, str):
+        return False
+    if not expected_text and not expected_reasoning:
+        return True
+    snapshot = _card_round_snapshot_texts(card)
+    if snapshot is None:
+        return False
+    text, reasoning = snapshot
+    if expected_text and text != expected_text:
+        return False
+    if expected_reasoning and reasoning != expected_reasoning:
+        return False
+    return True
+
+
+def _apply_round_delta_to_card(card, prev_msgs, next_msgs) -> bool:
+    """按差量把保留的流式卡补到最新 worker 状态；返回 False 由调用方整卡重建。"""
+    ops = _round_delta_ops(prev_msgs, next_msgs)
+    if ops is None:
+        return False
+    if not _card_matches_round_snapshot(card, prev_msgs):
+        return False
+    if not ops:
+        return True
+    appended_tools = []
+    try:
+        for op in ops:
+            kind = op[0]
+            if kind == "reasoning":
+                _, text, new_block = op
+                if new_block:
+                    starter = getattr(card, "start_new_thinking_block", None)
+                    if callable(starter):
+                        starter()
+                card.append_reasoning(text)
+            elif kind == "reasoning_new":
+                card.append_reasoning(op[1], defer_render=False, force_new_block=True)
+            elif kind == "content":
+                card.update_content(op[1])
+            elif kind == "content_new":
+                card.append_text(op[1], immediate_render=True)
+            elif kind == "tool":
+                message = op[1]
+                card.append_tool_result(
+                    tool_name=message.get("name", ""),
+                    arguments=message.get("arguments", {}) or {},
+                    result=message.get("content", ""),
+                    success=bool(message.get("success", True)),
+                    tool_call_id=message.get("tool_call_id", ""),
+                    diff=message.get("diff"),
+                    echarts=message.get("echarts"),
+                )
+                appended_tools.append(message)
+        if appended_tools:
+            try:
+                from app.widgets.ui_helpers import _hydrate_inline_panels
+
+                _hydrate_inline_panels(card, appended_tools)
+            except Exception:  # noqa: BLE001 - 面板回填失败不拦补水
+                pass
+    except Exception:  # noqa: BLE001 - 补水失败由调用方整卡重建
+        return False
+    return True
+
+
 class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMixin, ScrollFollowMixin, AttachmentInputMixin):
     name = "飘狐"
     icon = get_icon("drifox")
@@ -1443,9 +1636,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # None——布局传播是异步的，快照只在同拍内可信，拍外一律实时遍历。
         self._last_layout_scan: Optional[dict] = None
         # [A3-C] 方案 C：非活动标签卡片延迟销毁（DRIFOX_TAB_KEEP_SECS，默认 0）。
-        # 0 = 现状（切走即走 _clear_chat_area 销毁链，本槽恒 None 无任何副作用）；
-        # >0 = 切走时保留最近一个会话的卡片（单名额），快速切回零重建。
-        self._kept_session_tab: Optional[dict] = None
+        # 0 = 非运行会话切走即走 _clear_chat_area 销毁链；>0 = 保留最近一个未运行会话的卡片。
+        # [运行中驻留] 运行中会话（backend pin 判据）不受 keep 限制：切走时保留整棵
+        # 卡片树、不设过期，可同时驻留多个；运行结束后退役。
+        self._kept_session_tabs: Dict[str, dict] = {}
+        # 切回驻留的运行中会话时交给 _resume_session_stream_ui 做流式卡差量补水。
+        self._pending_kept_restore: Optional[dict] = None
         self.toolStartUiSyncRequested.connect(self._handle_tool_start_ui_sync, type=Qt.QueuedConnection)
         self._is_streaming = False
         self._ai_state = "idle"  # 当前 AI 状态（驱动 Tab 边框动画）
@@ -12431,7 +12627,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         previous_session = self.session_manager.get_current_session()
         had_messages = bool(previous_session and previous_session.messages)
-        self._cache_current_session_cards()
+        # 运行中会话驻留卡片树（非运行且未开保留期 → 原销毁链）
+        self._park_or_cache_current_session_cards()
         _t2 = _time.perf_counter()
         # 清空批量渲染索引，避免虚拟滚动定时器触发时遍历到已移出布局的旧卡片产生虚假警告
         self._batch_cards = []
@@ -12551,6 +12748,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _display_current_session(self, *, history_first_paint: bool = False, prepared_history=None):
         self._pending_history_load = None
         self._loading_session_id = ""
+        # 驻留恢复标记只在本次切换内有效：清掉上一轮遗留（随后由
+        # _restore_kept_session 按本次命中重新写入）。
+        self._pending_kept_restore = None
         # 会话切换：撤销条目绑定在具体 session 上，跨会话一律失效
         # （本方法是所有会话加载路径的汇聚点，在此兜底即可覆盖全部调用方）
         self._clear_undo_store_for_session_switch()
@@ -14574,6 +14774,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         actual += _rendered_web_pages(card)
                 except RuntimeError:
                     continue
+        actual += self._kept_rendered_pages()
         self._sync_global_rendered_pages(actual)
 
     def _recount_rendered_after_lazy(self, reason: str) -> None:
@@ -15019,8 +15220,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 🐛 清空聊天区 = 会话上下文已切换，必须复位底部跟随。
         # 否则上一个会话遗留的 away=True 会让新会话首屏停在历史中间。
         self._reset_bottom_follow()
-        # ★ B4：清空聊天区 = 本窗口已渲染卡片数归零（_batch_cards 由调用方重建）
-        self._sync_global_rendered_pages(0)
+        # ★ B4：清空聊天区 = 当前卡片离场；已渲染页计数只保留驻留会话树占用的页
+        kept_pages = 0
+        kept_rendered = getattr(self, "_kept_rendered_pages", None)
+        if callable(kept_rendered):
+            try:
+                kept_pages = kept_rendered()
+            except Exception:  # noqa: BLE001 - 统计失败按 0 处理
+                kept_pages = 0
+        self._sync_global_rendered_pages(kept_pages)
+        self._pending_kept_restore = None
         # 先收集所有 widget（不能在迭代中修改 layout），再统一处理
         widgets = []
         while self.chat_layout.count():
@@ -15107,22 +15316,186 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pass
         return 0
 
-    def _keep_previous_session_tab(self) -> bool:
-        """切走时保留最近一个会话的卡片 widget（单名额，keep>0 才生效）。
+    def _session_is_running(self, session_id: str) -> bool:
+        """运行中判据：与 backend 会话 pin 同源（runner.busy / 服务快照 running·queued）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return False
+        backend = self.__dict__.get("backend")
+        if backend is None:
+            return False
+        try:
+            predicate = getattr(backend, "_is_session_pinned", None)
+            if callable(predicate):
+                return bool(predicate(sid))
+        except Exception:  # noqa: BLE001 - 判据失败继续回退
+            pass
+        try:
+            snapshot = backend.session_snapshot(sid) if hasattr(backend, "session_snapshot") else None
+            if isinstance(snapshot, dict) and (snapshot.get("running") or snapshot.get("queued")):
+                return True
+        except Exception:  # noqa: BLE001 - 快照失败按未运行
+            pass
+        try:
+            runner = backend.session_runner(sid) if hasattr(backend, "session_runner") else None
+            if runner is not None and bool(getattr(runner, "busy", False)):
+                return True
+        except Exception:  # noqa: BLE001 - runner 查询失败按未运行
+            pass
+        return False
 
-        Returns:
-            True = 已保留（调用方跳过 _clear_chat_area 的销毁段，状态重置照做）；
-            False = 未保留（keep=0 / 无显示中会话 / 布局空）→ 走原销毁链。
-        """
+    def _find_loaded_session_by_id(self, session_id: str):
+        sm = self.__dict__.get("session_manager")
+        if sm is None or not session_id:
+            return None
+        try:
+            for session in sm.get_all_sessions():
+                if getattr(session, "session_id", "") == session_id:
+                    return session
+        except Exception:  # noqa: BLE001 - 查询失败按无会话
+            pass
+        return None
+
+    def _capture_kept_stream_snapshot(self, session_id: str):
+        """切走运行中会话时记下 worker 当前轮的完整消息，供切回时差量补水。"""
+        try:
+            backend = self.__dict__.get("backend")
+            if backend is None:
+                return None
+            runner = backend.session_runner(session_id)
+            engine = getattr(runner, "engine", None)
+            get_worker = getattr(engine, "get_current_worker", None)
+            worker = get_worker() if callable(get_worker) else None
+            if worker is None:
+                return None
+            session = self._find_loaded_session_by_id(session_id)
+            messages = self._collect_worker_round_messages(worker, session=session)
+            return list(messages) if isinstance(messages, list) else None
+        except Exception:  # noqa: BLE001 - 快照失败退回整卡重建
+            return None
+
+    def _kept_rendered_pages(self) -> int:
+        total = 0
+        for entry in (self.__dict__.get("_kept_session_tabs") or {}).values():
+            for widget in entry.get("widgets") or ():
+                try:
+                    if self._is_widget_alive(widget):
+                        total += _rendered_web_pages(widget)
+                except Exception:  # noqa: BLE001
+                    continue
+        return total
+
+    def _remember_session_card_cache_meta(self, session_id: str, has_widgets: bool) -> None:
+        cache = self.__dict__.get("_session_card_cache")
+        if cache is None or not session_id:
+            return
+        cache[session_id] = {
+            "batch_count": len(self._message_batch),
+            "visible_batch_start": self._visible_batch_start,
+            "visible_batch_end": self._visible_batch_end,
+            "has_widgets": has_widgets,
+            "cached_at": time.time(),
+        }
+        try:
+            self._cleanup_session_card_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _park_or_cache_current_session_cards(self) -> bool:
+        """离开当前会话前调用：可驻留（运行中 / 保留期）则保留卡片树，否则走原销毁链。"""
+        try:
+            if self._keep_previous_session_tab():
+                return True
+        except Exception:  # noqa: BLE001 - 驻留失败退回原销毁链
+            logger.exception("[KeptSession] 驻留当前会话卡片失败，退回销毁链")
+        self._cache_current_session_cards()
+        return False
+
+    def _hook_kept_activity(self) -> None:
+        """挂活动表变化：后台运行结束后让驻留的运行中会话退役。"""
+        if self.__dict__.get("_kept_activity_hooked", False):
+            return
+        try:
+            tm = TabManagerWindow.get_instance()
+        except Exception:  # noqa: BLE001
+            tm = None
+        if tm is None:
+            return
+        try:
+            tm.activity_changed.connect(self._on_kept_activity_changed)
+            self._kept_activity_hooked = True
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_kept_activity_changed(self, session_id: str, _row) -> None:
+        sid = str(session_id or "")
+        entry = (self.__dict__.get("_kept_session_tabs") or {}).get(sid)
+        if entry is None or not entry.get("running"):
+            return
+        # 推迟一拍：行移除后宿主还会尝试排队续发（新 run 可能立刻开始）。
+        try:
+            QTimer.singleShot(
+                0,
+                lambda held=sid: self._safe_timer_call(
+                    lambda: self._retire_kept_running_if_idle(held)
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _retire_kept_running_if_idle(self, session_id: str) -> None:
+        entry = (self.__dict__.get("_kept_session_tabs") or {}).get(session_id)
+        if entry is None or not entry.get("running"):
+            return
+        if self._session_is_running(session_id):
+            return
         keep = self._load_tab_keep_secs()
         if keep <= 0:
-            return False
-        # 名额被占（快速 A→B→A→B）：旧的先走原销毁链，腾出名额
-        if self._kept_session_tab is not None:
-            self._expire_kept_session()
+            # 运行中捕获的卡片树缺后台收尾内容（终态只落库不补 UI）：默认不留，
+            # 切回时按历史最新记录重建。
+            self._expire_kept_session(session_id)
+            return
+        # 转普通 LRU：沿用非运行会话的单槽语义，挤掉旧的未运行驻留
+        for held_sid in [
+            other for other, held in list(self._kept_session_tabs.items())
+            if other != session_id and not held.get("running")
+        ]:
+            self._expire_kept_session(held_sid)
+        entry["running"] = False
+        entry["stream_snapshot"] = None
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda held=session_id: self._expire_kept_session(held))
+        timer.start(keep * 1000)
+        entry["timer"] = timer
+
+    def _keep_previous_session_tab(self) -> bool:
+        """切走时保留当前会话的卡片 widget（多槽）。
+
+        - 运行中会话（_session_is_running）：常驻，不设过期，可同时驻留多个。
+        - 非运行会话：沿用 DRIFOX_TAB_KEEP_SECS（默认 0），只保留最近一个。
+        """
+        keep = self._load_tab_keep_secs()
         if not self._displayed_session_id or not self.chat_layout.count():
             return False
         sid = self._displayed_session_id  # _take_chat_widgets 会置空它，先取
+        running = self._session_is_running(sid)
+        if not running and keep <= 0:
+            return False
+        self._hook_kept_activity()
+        if sid in self._kept_session_tabs:
+            self._expire_kept_session(sid)
+        if not running:
+            # 非运行会话沿用原单槽语义：挤掉旧的未运行驻留
+            for held_sid in [
+                other for other, entry in list(self._kept_session_tabs.items())
+                if not entry.get("running")
+            ]:
+                self._expire_kept_session(held_sid)
+        try:
+            self._save_session_reading_position()
+        except Exception:  # noqa: BLE001 - 阅读位置保存失败不拦驻留
+            pass
         widgets = self._take_chat_widgets()  # hide + 摘布局 + 跳过欢迎卡（现成助手）
         if not widgets:
             return False
@@ -15132,19 +15505,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             getattr(self, "_user_prefix_cache", [0]),
             self._node_batch_map_cache,
         )
-        # 不挂 parent：__new__ 最小实例（测试）无 QObject 包装；生产中槽引用
-        # 保持 timer 存活，到期/切回后槽置 None 即无泄漏
-        timer = QTimer()
-        timer.setSingleShot(True)
-        timer.timeout.connect(self._expire_kept_session)
-        timer.start(keep * 1000)
-        self._kept_session_tab = {
+        timer = None
+        if not running:
+            # 不挂 parent：__new__ 最小实例（测试）无 QObject 包装；生产中槽引用
+            # 保持 timer 存活，到期/切回后槽移除即无泄漏
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda held=sid: self._expire_kept_session(held))
+            timer.start(keep * 1000)
+        self._kept_session_tabs[sid] = {
             "sid": sid, "widgets": widgets, "snap": snap, "timer": timer,
             "placeholders": self.__dict__.get("_batch_placeholders", {}),
             "overheads": self.__dict__.get("_batch_placeholder_overhead", {}),
             "full_range": self.__dict__.get("_history_drag_full", False),
             "window": (self._visible_batch_start, self._visible_batch_end),
+            "running": running,
+            "stream_snapshot": self._capture_kept_stream_snapshot(sid) if running else None,
         }
+        self._remember_session_card_cache_meta(sid, has_widgets=True)
         # 状态重置段：与 _clear_chat_area 头部语义保持同步（widget 已由
         # _take_chat_widgets 摘出，这里只复位窗口状态，供新会话干净重建）
         self._visible_batch_start = 0
@@ -15153,19 +15531,32 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._pending_lazy_cards.clear()
         self._lazy_batch_timer_active = False
         self._prepared_history = None
+        self._history_drag_full = False
         self._reset_bottom_follow()
-        self._sync_global_rendered_pages(0)
+        # 已渲染页计数只保留驻留树占用的页（当前会话卡已转入驻留）
+        self._sync_global_rendered_pages(self._kept_rendered_pages())
         return True
 
     def _restore_kept_session(self, session_id: str) -> bool:
-        """切回保留期未过期的会话：零重建恢复（widget 回布局 + 快照还原）"""
-        kept = self._kept_session_tab
-        if kept is None or kept["sid"] != session_id:
+        """切回驻留中的会话：零重建恢复（widget 回布局 + 快照还原）"""
+        kept = self._kept_session_tabs.pop(session_id, None)
+        if kept is None:
             return False
-        kept["timer"].stop()
+        timer = kept.get("timer")
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
         widgets = [w for w in kept["widgets"] if self._is_widget_alive(w)]
         if not widgets:
-            self._expire_kept_session()
+            self._sync_global_rendered_pages(
+                max(0, int(getattr(self, "_rendered_card_count", 0)) - self._kept_pages_of_entry(kept))
+            )
+            return False
+        # 驻留期间运行态变了（后台结束 / 久置后重新开跑）：内容已失真，退役重载
+        if bool(kept.get("running")) != self._session_is_running(session_id):
+            self._expire_kept_entry(kept)
             return False
         # 保留的是有内容的会话：先摘掉可能挂在布局里的欢迎卡（它属于空会话
         # 展示），否则前置插入后欢迎卡会被压到消息下方。
@@ -15193,24 +15584,112 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._history_drag_full = kept["full_range"]
         self._visible_batch_start, self._visible_batch_end = kept["window"]
         self._displayed_session_id = session_id
-        self._kept_session_tab = None
+        # 驻留期间后台可能有新消息落库：只重建发生变化的尾段批次，前缀卡片原样保留
+        if self._reconcile_restored_kept_batches(session_id):
+            kept["stream_snapshot"] = None
+        self._pending_kept_restore = kept if kept.get("running") else None
         return True
 
-    def _expire_kept_session(self):
-        """保留到期 / 名额腾挪：对保留中的卡片执行原销毁链（cleanup→hide→脱父→deleteLater）"""
-        kept = self._kept_session_tab
+    def _reconcile_restored_kept_batches(self, session_id: str) -> bool:
+        """驻留期间后台有新消息落库：只重建变化尾段批次，前缀卡片保持原样。"""
+        sm = self.__dict__.get("session_manager")
+        session = sm.get_current_session() if sm is not None else None
+        if session is None or getattr(session, "session_id", "") != session_id:
+            return False
+        try:
+            fresh = group_messages_for_display(getattr(session, "messages", None) or [])
+        except Exception:  # noqa: BLE001 - 分组失败保持驻留原样
+            return False
+        old = self.__dict__.get("_message_batch") or []
+        prefix = 0
+        limit = min(len(old), len(fresh))
+        while prefix < limit and old[prefix] == fresh[prefix]:
+            prefix += 1
+        if prefix == len(old) and prefix == len(fresh):
+            return False
+        # 旧尾段：摘除卡片/占位（前缀卡片保留）
+        for idx in range(prefix, len(old)):
+            cards = self._batch_cards[idx] if idx < len(self._batch_cards) else None
+            for card in cards or ():
+                if not self._is_widget_alive(card):
+                    continue
+                if hasattr(card, "cleanup"):
+                    try:
+                        card.cleanup()
+                    except Exception:
+                        pass
+                try:
+                    card.hide()
+                    if card.parent() is not None:
+                        card.setParent(None)
+                except Exception:
+                    pass
+                card.deleteLater()
+            if idx < len(self._batch_cards):
+                self._batch_cards[idx] = None
+            ph = self._batch_placeholders.pop(idx, None)
+            self._batch_placeholder_overhead.pop(idx, None)
+            if ph is not None and self._is_widget_alive(ph):
+                try:
+                    self._remove_placeholder_widget(ph)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._last_visible_card_ids -= {id(c) for c in (cards or ())}
+        self._message_batch = fresh
+        self._build_user_prefix_cache()
+        self._batch_cards = list(self._batch_cards[:prefix]) + [None] * (len(fresh) - prefix)
+        self._node_batch_map_cache = None
+        if len(fresh) != len(old):
+            # 尾段长度变化（后台新增消息）：已加载窗口推进到新末尾
+            self._visible_batch_end = len(fresh)
+            self._visible_batch_start = max(
+                0,
+                self._visible_batch_end - int(getattr(self, "_initial_visible_batch_count", 12)),
+            )
+        elif self._visible_batch_end > len(fresh):
+            self._visible_batch_end = len(fresh)
+            self._visible_batch_start = min(
+                self._visible_batch_start,
+                max(0, self._visible_batch_end - int(getattr(self, "_initial_visible_batch_count", 12))),
+            )
+        if prefix < len(fresh):
+            self._render_message_to_card(fresh[prefix:], batch_offset=prefix)
+        try:
+            self._refresh_all_cards_round_index()
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    @staticmethod
+    def _kept_pages_of_entry(kept: dict) -> int:
+        total = 0
+        for widget in kept.get("widgets") or ():
+            try:
+                total += _rendered_web_pages(widget)
+            except Exception:  # noqa: BLE001
+                continue
+        return total
+
+    def _expire_kept_entry(self, kept: Optional[dict]) -> None:
+        """对单个驻留项执行原销毁链（cleanup→hide→脱父→deleteLater）。"""
         if kept is None:
             return
-        self._kept_session_tab = None
-        # [A3-2] 保留卡销毁同样使 tool_call_id 映射失效
-        self._tool_card_map.clear()
-        try:
-            kept["timer"].stop()
-        except RuntimeError:
-            pass
-        for widget in kept["widgets"]:
+        timer = kept.get("timer")
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+        released = 0
+        expired_widgets = []
+        for widget in kept.get("widgets") or ():
             if not self._is_widget_alive(widget):
                 continue
+            try:
+                released += _rendered_web_pages(widget)
+            except Exception:  # noqa: BLE001
+                pass
+            expired_widgets.append(widget)
             if hasattr(widget, "cleanup"):
                 try:
                     widget.cleanup()
@@ -15223,6 +15702,36 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:
                 pass
             widget.deleteLater()
+        if expired_widgets:
+            # 只剔除指向已销毁驻留卡的映射，不误伤当前会话的工具卡映射
+            tool_map = self.__dict__.get("_tool_card_map")
+            if isinstance(tool_map, dict) and tool_map:
+                dead_ids = {id(w) for w in expired_widgets}
+                for key, card in list(tool_map.items()):
+                    if id(card) in dead_ids:
+                        tool_map.pop(key, None)
+        if released:
+            self._sync_global_rendered_pages(
+                max(0, int(getattr(self, "_rendered_card_count", 0)) - released)
+            )
+
+    def _expire_kept_session(self, session_id: Optional[str] = None):
+        """保留到期 / 名额腾挪 / 退役：对驻留卡片执行原销毁链。
+
+        session_id=None 时释放全部驻留项（兼容整窗回收路径）。
+        """
+        kept_tabs = self.__dict__.get("_kept_session_tabs") or {}
+        if session_id is None:
+            entries = list(kept_tabs.values())
+            kept_tabs.clear()
+        else:
+            entry = kept_tabs.pop(str(session_id), None)
+            entries = [entry] if entry is not None else []
+        pending = self.__dict__.get("_pending_kept_restore")
+        if pending is not None and any(pending is entry for entry in entries):
+            self._pending_kept_restore = None
+        for entry in entries:
+            self._expire_kept_entry(entry)
 
     def _take_chat_widgets(self) -> List[QWidget]:
         """从布局中取出所有 widgets，返回列表（不删除，由调用方负责删除）"""
@@ -20830,8 +21339,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [并发] 切会话不清排队（条目按 session_id 归属，旧会话后台流结束自动续发）；
         # 队列卡在 _display_current_session 更新 _current_session_id 后按新会话刷新
 
-        # 清理旧会话的卡片
-        self._cache_current_session_cards()
+        # 离开旧会话：运行中会话驻留卡片树（切回零重建），否则走原销毁链
+        self._park_or_cache_current_session_cards()
         # 只重置会话状态，保留 tool_executor
         self.backend.reset_session_state()
 
@@ -20902,6 +21411,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         并重建流式卡片状态（卡片 / 按钮 / AI 状态 / 哨兵）。返回是否处于流式中。"""
         if getattr(self, "_is_destroyed", False):
             return False
+        pending_kept = self.__dict__.get("_pending_kept_restore")
+        if not isinstance(pending_kept, dict) or pending_kept.get("sid") != session_id:
+            pending_kept = None
+        self._pending_kept_restore = None
         runner = None
         try:
             runner = self.backend.session_runner(session_id)
@@ -20960,13 +21473,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if card is not None:
             # 先按当前轮完整内容重建卡片，再恢复流式态（重建路径会走
             # finish_streaming(history=True) 收尾，必须在它之后重开流式动画）
-            self._hydrate_streaming_card_from_runner(runner, card)
+            self._hydrate_streaming_card_from_runner(runner, card, kept=pending_kept)
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
         self._restore_pending_interaction_ui(session_id)
         return True
 
-    def _hydrate_streaming_card_from_runner(self, runner, card) -> None:
+    def _hydrate_streaming_card_from_runner(self, runner, card, kept=None) -> None:
         """切回运行中会话：用 worker 当前轮的完整内容重建卡片。
 
         后台（无头）流式期间 worker 的 ``_response_content_blocks`` 只含当前
@@ -20974,6 +21487,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         直接 set_content 覆盖会把历史渲染/保留卡片里的工具与思考完成框整段
         抹掉。改为取当前轮的完整消息（已完成工具轮次 + 当前 API 调用的
         partial），按历史渲染同一口径重建整张卡。
+
+        kept 为切回命中的驻留项时：若驻留卡已渲染的尾段等于离开时快照，走
+        差量追加（只补驻留期间后台新增的正文/思考/工具结果），不整卡重建。
         """
         if card is None:
             return
@@ -20986,6 +21502,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             round_messages = self._collect_worker_round_messages(worker)
             if not round_messages:
                 return
+            if kept is not None:
+                snapshot = kept.get("stream_snapshot")
+                if snapshot is not None and _apply_round_delta_to_card(card, snapshot, round_messages):
+                    kept["stream_snapshot"] = round_messages
+                    return
             has_rich = any(
                 isinstance(m, dict)
                 and (m.get("role") == "tool" or m.get("reasoning_content") or m.get("tool_calls"))
@@ -21009,13 +21530,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as exc:  # noqa: BLE001 - 回填失败不拦流式 UI 恢复
             logger.warning(f"[UnifiedSession] 回填流式正文失败: {exc}")
 
-    def _collect_worker_round_messages(self, worker) -> list:
+    def _collect_worker_round_messages(self, worker, session=None) -> list:
         """取 worker 当前轮的完整消息：已完成工具轮次 + 当前 API 调用的 partial。"""
         from datetime import datetime
 
         from app.core.conversation.message_content import _is_hook_injected_team_mail, _is_hook_message
 
-        session = self.session_manager.get_current_session() if self.session_manager else None
+        if session is None:
+            session = self.session_manager.get_current_session() if self.session_manager else None
         # worker 线程的会话副本先于 messages_updated 队列信号更新（切回瞬间信号
         # 可能还在队列里未合并进 session.messages），优先取它才能拿到最新工具轮次。
         worker_messages = getattr(worker, "_current_session_messages", None)
@@ -21861,7 +22383,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 或引擎报错提前返回，脏标记也能确保关闭窗口/新建会话时不会漏存。
         self._session_dirty = True
         reply_token = self._reply_token
-        sent = self.backend.send_message_to_engine(user_text, **engine_kwargs)
+        sent = self.backend.send_message_to_engine(user_text, _target_session_id=_session_sid, **engine_kwargs)
         # 预处理期间被取消的请求可能尚未写入会话。只摘这种占位，保留已经落定的提问。
         if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
             if not sent and not (session and turn_id and any(user_turn_id(msg) == turn_id for msg in session.messages)):
@@ -22084,6 +22606,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session = self.session_manager.get_current_session() if self.session_manager else None
         persisted = False
         if session is not None:
+            # [并发] 插话归属本会话：共享 hook 队列由所有在跑会话的 worker 轮询消费，
+            # 不带归属会被别的会话 worker 取走（插到非当前会话）。
+            msg["_delivery_session_id"] = str(session.session_id)
             try:
                 session.add_user_message(
                     content=msg["content"],
@@ -22516,7 +23041,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 engine_kwargs["_hook_injected"] = True
             self._session_dirty = True
             reply_token = self._reply_token
-            sent = self.backend.send_message_to_engine(user_text, **engine_kwargs)
+            sent = self.backend.send_message_to_engine(
+                user_text, _target_session_id=str(getattr(session, "session_id", "") or ""), **engine_kwargs
+            )
             if not sent:
                 stored = session and any(
                     (msg.get("_delivery_id") == entry.get("event_id") if is_delivery else user_turn_id(msg) == turn_id)
@@ -27522,7 +28049,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             backend = self._safe_instance_attr(self, "backend")
             if backend is not None:
-                backend.reclaim_pending_interjects()
+                backend.reclaim_pending_interjects(str(getattr(self, "_current_session_id", "") or ""))
         except Exception as e:
             logger.warning(f"[Interject] 停止链路回收插话失败: {e}")
 
