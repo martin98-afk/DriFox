@@ -12,6 +12,12 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
     from app.widgets.ui_helpers import delete_widgets_from_layout
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
+    from app.utils.config import Settings
+
+    cfg = Settings.get_instance()
+    prev_identity = bool(cfg.ui_message_identity.value)
+    # 出厂默认关闭身份行；本用例验证折叠时头像位置不跳，需显式开启
+    cfg.set(cfg.ui_message_identity, True, save=False)
     mw = ui_app["chat_window"]
     area = mw.chat_scroll_area
     bar = area.verticalScrollBar()
@@ -93,6 +99,7 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
     finally:
         delete_widgets_from_layout([card], mw.chat_layout)
         qtbot.waitUntil(lambda: sip.isdeleted(card))
+        cfg.set(cfg.ui_message_identity, prev_identity, save=False)
 
 
 @pytest.mark.ui

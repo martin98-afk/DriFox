@@ -1447,7 +1447,14 @@ class ServoView(QWidget):
         if self._error:
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():
-            painter.drawImage(QPoint(0, self._image_y), self._image)
+            dpr = self._image.devicePixelRatio() or 1.0
+            img_w = self._image.width() / dpr
+            img_h = self._image.height() / dpr
+            if self._image_y == 0 and (abs(img_w - self.width()) > 0.5 or abs(img_h - self.height()) > 0.5):
+                # resize 后新帧未到：旧帧按比例铺满当前尺寸，避免露出空白
+                painter.drawImage(self.rect(), self._image)
+            else:
+                painter.drawImage(QPoint(0, self._image_y), self._image)
         painter.end()
         if metrics_started is not None:
             self._record_frame_metric("qt_paint", time.perf_counter_ns() - metrics_started)

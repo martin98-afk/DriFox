@@ -174,6 +174,11 @@ class WebUIPage(QWidget):
         if servo_view is not None:
             # 窗口最小化或收起时保留最后一帧，恢复期间避免闪白。
             servo_view._preserve_hidden_frame = True
+            # 隐藏不立即暂停/释放帧映射（对齐消息卡片 CodeWebViewer）：
+            # 立即 setFramesPaused(True) 会把 surface 缩到 1×1 并释放帧映射，
+            # 恢复时要重建映射 + 重发 viewport + 等 Servo 重排，期间只画旧帧
+            # （尺寸变了就露空白）；不暂停则隐藏期 resize 照常下发，帧始终跟随尺寸。
+            servo_view._manage_hidden_frame_pause = False
             set_resize_interval = getattr(servo_view, "setResizeCoalescingInterval", None)
             if callable(set_resize_interval):
                 set_resize_interval(16)
@@ -227,27 +232,45 @@ class WebUIPage(QWidget):
             pass
 
     def _suspend_view(self) -> None:
-        """保留期结束：销毁 view 回收内存，只留 Python 状态"""
+        """保留期结束：暂停帧渲染并释放帧映射（保留 view 与文档状态）。
+
+        旧实现销毁 view 回收内存，但切回时要重新建 Servo 视图 + load 文档 +
+        握手 + 全量 data 推送，期间整块白屏（折叠侧栏/切页超过保留期最常见）。
+        改为只 setFramesPaused(True)：释放帧映射（共享内存大头）并暂停渲染，
+        文档/JS 状态保留，切回 setFramesPaused(False) 即可快速出新帧。
+        """
         if self._suspended or self._view is None:
             return
         self._suspend_timer.stop()
         if self._window_minimized():
-            # 窗口最小化期间不销毁：恢复显示时直接复用最后一帧
+            # 窗口最小化期间不暂停：恢复显示时直接复用最后一帧
             return
         self._suspended = True
-        self._ready = False
-        self._discard_view()
+        servo_view = self._servo_view
+        if servo_view is not None:
+            try:
+                servo_view.setFramesPaused(True)
+            except RuntimeError:
+                pass
 
     def _resume_view(self) -> None:
-        """切回：重建 view 并重载文档"""
+        """切回：恢复帧渲染；view 已被销毁（异常恢复路径）时才重建文档"""
         self._suspend_timer.stop()
         if not self._suspended:
             return
         self._recovery_timer.stop()
         self._recovery_pending = False
         self._suspended = False
-        self._create_view()
-        self.load()
+        if self._view is None:
+            self._create_view()
+            self.load()
+            return
+        servo_view = self._servo_view
+        if servo_view is not None:
+            try:
+                servo_view.setFramesPaused(False)
+            except RuntimeError:
+                pass
 
     def _recover_view(self, reason: str) -> None:
         # 文档加载、握手或渲染失败后重建页面。

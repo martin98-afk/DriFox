@@ -2198,13 +2198,13 @@ class MessageCard(SimpleCardWidget):
             pass
 
     def _identity_enabled(self) -> bool:
-        """身份行显示开关（设置项，默认开；取配置失败时视为开启）"""
+        """身份行显示开关（设置项，默认关；取配置失败时视为关闭）"""
         try:
             from app.utils.config import Settings
 
             return bool(Settings.get_instance().ui_message_identity.value)
         except Exception:
-            return True
+            return False
 
     def _build_identity_header(self, parent, align_right: bool):
         """构建身份行控件（两行：名称 + 时间）；开关关闭或不适用时返回 None。"""

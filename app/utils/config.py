@@ -1118,8 +1118,8 @@ class Settings(QConfig):
         OptionsValidator(["narrow", "standard", "wide", "full"]),
     )
 
-    # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）
-    ui_message_identity = ConfigItem("UI", "MessageIdentity", True, BoolValidator())
+    # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）；出厂默认关闭
+    ui_message_identity = ConfigItem("UI", "MessageIdentity", False, BoolValidator())
 
     # 系统「减少动态效果」关闭时是否仍播放动效（外观页「始终播放动效」）。
     # 默认 False = 尊重系统辅助功能偏好；True 时不查询系统开关。
