@@ -324,7 +324,10 @@ class TimerScheduler:
             )
         else:
             delivered = self._send(
-                f"⏰ 定时任务触发：{snapshot['prompt']}", window_id, mode=snapshot.get("mode", "queue")
+                f"⏰ 定时任务触发：{snapshot['prompt']}",
+                window_id,
+                mode=snapshot.get("mode", "queue"),
+                session_id=snapshot["session_id"],
             )
             if not delivered:
                 logger.warning(f"[system-timer] 任务 {task_id} 触发消息发送被拒（窗口忙/正在关闭）")
@@ -508,7 +511,9 @@ class TimerScheduler:
             )
         else:
             text = self._render_event_message(snapshot, payload)
-            delivered = self._send(text, window_id, mode=snapshot.get("mode", "queue"))
+            delivered = self._send(
+                text, window_id, mode=snapshot.get("mode", "queue"), session_id=snapshot["session_id"]
+            )
             if not delivered:
                 logger.warning(f"[system-timer] 事件任务 {task_id} 触发消息发送被拒（窗口忙/正在关闭）")
 
@@ -605,8 +610,12 @@ class TimerScheduler:
         except Exception:  # noqa: BLE001
             return False
 
-    def _send(self, text: str, window_id: str, mode: str = "queue") -> bool:
-        """经目标窗口 tool surface 能力池 session.send 入队（mode 透传触发方式）。"""
+    def _send(self, text: str, window_id: str, mode: str = "queue", session_id: str = "") -> bool:
+        """经目标窗口 tool surface 能力池 session.send 入队（mode 透传触发方式）
+
+        session_id 非空时按会话定向（统一会话：单窗口下 window_id 恒一，
+        不指定会话会发到窗口当前会话——定时任务属于哪个会话就发回哪个会话）。
+        """
         try:
             from app.plugins.capabilities.bootstrap import ensure_registered
             from app.plugins.capabilities.registry import CapabilityRegistry
@@ -625,7 +634,10 @@ class TimerScheduler:
             if not callable(send):
                 logger.warning("[system-timer] session.send 能力形状异常（非可调用）")
                 return False
-            return bool(send(text, mode=mode))
+            kwargs = {"mode": mode}
+            if session_id:
+                kwargs["expected_session_id"] = session_id
+            return bool(send(text, **kwargs))
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[system-timer] 触发消息发送失败: {e}")
             return False

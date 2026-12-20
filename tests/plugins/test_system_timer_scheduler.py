@@ -96,7 +96,7 @@ class _SendRecorder:
     def find_window(self, session_id):
         return "w-rec"
 
-    def send(self, text, window_id, mode="queue"):
+    def send(self, text, window_id, mode="queue", session_id=""):
         self.calls.append((window_id, text))
         if self.on_send is not None:
             self.on_send()
@@ -211,7 +211,7 @@ class TestPureLogic:
         """worker 线程并发 add（工具 impl 线程纪律）：50 并发不丢不崩"""
         s = fresh_scheduler
         s._find_window = lambda sid: None
-        s._send = lambda text, wid, mode="queue": False
+        s._send = lambda text, wid, mode="queue", session_id="": False
 
         def _adder():
             for _ in range(50):
@@ -234,7 +234,7 @@ class TestPureLogic:
         calls = []
         state = {"boom": True}
 
-        def _send(text, window_id, mode="queue"):
+        def _send(text, window_id, mode="queue", session_id=""):
             calls.append(text)
             if state["boom"]:
                 state["boom"] = False
@@ -417,7 +417,7 @@ class TestBusyWindowGate:
         win = _mount_window(self._reg, "w1", "s1")
         calls = []
 
-        def fake_send(text, window_id, mode="queue"):
+        def fake_send(text, window_id, mode="queue", session_id=""):
             calls.append((window_id, text, mode))
             win.backend.chat_engine.is_streaming = True
             return True

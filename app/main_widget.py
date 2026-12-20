@@ -22183,14 +22183,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """按队列状态刷新排队卡片内容与显隐
 
         只更新数据 + 触发层级重算：显隐由 message_queue 的 visible_when 谓词
-        （队列非空）决定，不再手写 show/hide 组合 —— 即便卡片曾被系统模态卡压制，
-        只要队列仍非空就会在恢复时机自动回到可见集。
+        （当前会话有排队条目）决定，不再手写 show/hide 组合 —— 即便卡片曾被
+        系统模态卡压制，只要当前会话仍有排队就会在恢复时机自动回到可见集。
         """
         card = getattr(self, "_queue_message_card", None)
         if card is None:
             return
         # 最后一条出队时也要释放旧行和编辑器。临时遮挡时队列仍非空。
-        visible = self._pending_entries_for(getattr(self, "_current_session_id", ""))
+        entries_for = getattr(self, "_pending_entries_for", None)
+        if callable(entries_for):
+            visible = entries_for(getattr(self, "_current_session_id", ""))
+        else:
+            visible = list(self._pending_message_queue)
         if visible or card.entry_count:
             card.set_entries([{"id": e["id"], "text": e["text"]} for e in visible])
         manager = getattr(self, "_card_manager", None)
@@ -23038,7 +23042,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             QTimer.singleShot(0, self._close_tab_after_leave)
 
         # 插件登记的动作（停流/新建/发消息）：本轮真正结束，主线程按序执行。
-        # 放最后：drain 里新建会话会清空待发队列，避免旧会话的消息续发到新会话。
+        # 放最后：drain 里新建会话会切走当前会话，避免旧会话的续发调度落在新会话上
+        # （排队消息本身按 session_id 归属，切会话不丢不清）。
         self._drain_action_queue()
         from app.plugins.session_events import schedule
 
@@ -23175,27 +23180,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team_leader_watch] watcher 启动失败: {e}")
 
-    def _only_background_actions(self) -> bool:
-        """当前窗口队列里的动作是否全部属于后台会话（均带 expected_session_id 且非当前会话）。
-
-        统一会话下后台会话可并行运行：它的定向动作（定时器发送/定向中断）
-        不应被当前会话的流式状态阻塞。
-        """
-        try:
-            from app.core.conversation.action_queue import get_action_queue
-
-            cur = str(getattr(self, "_current_session_id", "") or "")
-            items = get_action_queue().peek(str(getattr(self, "_window_id", "") or ""))
-            if not items:
-                return False
-            for item in items:
-                expected = str((item.get("payload") or {}).get("expected_session_id") or "")
-                if not expected or expected == cur:
-                    return False
-            return True
-        except Exception:
-            return False
-
     def _on_action_enqueued(self, wid: str):
         """入队观察者槽（信号已排队回主线程）：空闲期入队的动作立即 drain。
 
@@ -23207,8 +23191,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if wid != str(getattr(self, "_window_id", "") or ""):
             return
-        if self._worker_actually_busy() and not self._only_background_actions():
-            return
+        if self._worker_actually_busy():
+            # 内联判定（不走 self._only_background_actions）：测试用 mock 窗口以
+            # unbound 方式调用本槽，属性访问会命中 mock 自动属性而非类方法
+            background_only = False
+            try:
+                from app.core.conversation.action_queue import get_action_queue
+
+                cur = str(getattr(self, "_current_session_id", "") or "")
+                items = get_action_queue().peek(str(getattr(self, "_window_id", "") or ""))
+                if items:
+                    background_only = all(
+                        str((item.get("payload") or {}).get("expected_session_id") or "")
+                        not in ("", cur)
+                        for item in items
+                    )
+            except Exception:
+                background_only = False
+            if not background_only:
+                return
         self._drain_action_queue()
 
     def _on_team_spawn_now(self, wid: str, payload: dict):
@@ -24906,7 +24907,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pool = pool_for("system-title-generator", surface="ui", host=self)
             commit = pool.get("session.title.commit") if pool else None
             if callable(commit):
-                commit(window_id, title_source)
+                try:
+                    commit(window_id, title_source, session_id=str(getattr(session, "session_id", "") or ""))
+                except TypeError:  # 旧签名兼容
+                    commit(window_id, title_source)
             return
         UIEventBus.get_instance().publish(
             "title.request",

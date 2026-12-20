@@ -1644,14 +1644,15 @@ class OpenAIChatWorker(QThread):
 
                 workdir = _os.getcwd()
 
-            # 获取 session_id
-            _session_id = ""
-            try:
-                _session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
-                if _session:
-                    _session_id = _session.session_id or ""
-            except Exception:
-                pass
+            # 获取 session_id：优先本 worker 所属会话（并发下窗口当前会话可能是别的）
+            _session_id = str(getattr(self, "session_id", "") or "")
+            if not _session_id:
+                try:
+                    _session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
+                    if _session:
+                        _session_id = _session.session_id or ""
+                except Exception:
+                    pass
 
             ctx = {
                 "project_root": workdir,

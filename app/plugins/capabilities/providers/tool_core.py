@@ -292,6 +292,7 @@ def register(registry) -> None:
             mode: str = "queue",
             hook_event: str = "SessionSend",
             window_id: str = "",
+            expected_session_id: str = "",
         ) -> bool:
             # 三模式复用 ui_core 同实现（先例：_ui_artifacts_show 跨 provider 复用）
             # window_id 定向：hook 无 ctx、host 常是活跃窗口，不给定向就会把消息
@@ -299,6 +300,29 @@ def register(registry) -> None:
             from app.plugins.capabilities.providers.ui_core import _resolve_window_by_id, _send_with_mode
 
             target_wid = str(window_id or "").strip() or wid
+            target_sid = str(expected_session_id or "").strip()
+            if target_sid:
+                # [统一会话] 按会话定向：单窗口下 window_id 恒一，不带会话键会落到
+                # 窗口当前会话（定时器/交接提示串到别的会话）。定向走队列语义，
+                # drain 侧按 expected_session_id 路由（后台会话经 send_to_session）。
+                if not str(text or "").strip():
+                    return False
+                if str(mode).strip().lower() == "skip":
+                    # skip 语义：目标会话忙则拒绝（按目标会话 runner 引擎判定）
+                    checker = getattr(backend, "_internal_delivery_is_busy", None)
+                    if callable(checker):
+                        try:
+                            if checker(target_sid):
+                                return False
+                        except Exception:  # noqa: BLE001 - 判忙失败按空闲处理
+                            pass
+                payload = {
+                    "text": str(text),
+                    "expected_session_id": target_sid,
+                    "hook_event": str(hook_event or "SessionSend").strip() or "SessionSend",
+                    "ephemeral": bool(ephemeral),
+                }
+                return queue.enqueue(target_wid, "send", payload)
             target_backend = backend
             if target_wid != wid or (backend is None and str(mode).strip().lower() in ("hook", "skip")):
                 # 定时器仅提供 window_id；按目标窗口的引擎状态决定是否开新轮。

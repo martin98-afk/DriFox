@@ -1154,6 +1154,8 @@ class SubAgentExecutor(QThread):
             ctx["window_id"] = str(getattr(_backend, "_window_id", "") or "")
         except Exception:
             ctx["window_id"] = ""
+        # session_id：任务锁定会话（统一会话下定向投递/发送的权威键）
+        ctx["session_id"] = str(getattr(self, "_task_session_id", "") or "")
         if extra:
             ctx.update(extra)
         return ctx
