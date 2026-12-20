@@ -28,9 +28,16 @@ def _page_document() -> str:
     css = (_WEB_DIR / "transcript.css").read_text(encoding="utf-8")
     js = (_WEB_DIR / "transcript.js").read_text(encoding="utf-8")
     return (
-        html.replace("<!--STYLE-->", f"<style>{css}</style>")
+        html.replace("<!--BASE_STYLE-->", f'<style id="dfx-base-css">{_base_css()}</style>')
+        .replace("<!--STYLE-->", f"<style>{css}</style>")
         .replace("<!--SCRIPT-->", f"<script>{js}</script>")
     )
+
+
+def _base_css() -> str:
+    from app.widgets.transcript.style import build_transcript_css
+
+    return build_transcript_css()
 
 
 class TranscriptView(ServoView):
@@ -169,6 +176,7 @@ class TranscriptView(ServoView):
         self._theme_vars = {str(k): str(v) for k, v in (css_vars or {}).items()}
         if highlight_css:
             self._hl_css = highlight_css
+        self._call("setBaseCss", _base_css())
         self._call("setTheme", self._theme_vars)
         if highlight_css:
             self._call("setHighlightCss", highlight_css)

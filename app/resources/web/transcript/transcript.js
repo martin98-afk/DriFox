@@ -106,6 +106,10 @@
         style.setProperty(name, String(vars[key]));
       }
     },
+    setBaseCss: function (css) {
+      var el = document.getElementById("dfx-base-css");
+      if (el) el.textContent = String(css || "");
+    },
     setHighlightCss: function (css) {
       var el = document.getElementById("hl-css");
       if (el) el.textContent = String(css || "");
