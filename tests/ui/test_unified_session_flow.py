@@ -672,6 +672,74 @@ def test_handoff_action_bundle_continues_in_new_session(flow, monkeypatch):
         assert len(engines[sid_a].sent) == count_before, "源会话不得收到继续指令（后台继续跑）"
     finally:
         queue.clear(wid)
+
+def test_handoff_action_bundle_from_background_session_continues_in_new_session(flow, monkeypatch):
+    """后台会话（非当前前台）触发交接三连：new 不得被丢弃，继续指令落到新会话。
+
+    统一会话后后台会话上下文超阈值触发 update_handoff → interrupt/new/send 三连
+    的 expected_session_id 是源会话（不在前台）。旧逻辑 new 被 _action_session_matches
+    按「不匹配当前会话」丢弃 → send 定向派发回后台源会话，原会话循环续跑、新会话
+    永不出现。这里锁定：切回源会话恢复上下文后新建会话，继续指令发到新会话。
+    """
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    from app.core.conversation.action_queue import get_action_queue
+
+    # 源会话 A：当前会话，发消息进入流式
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+    count_before = len(engine_a.sent)
+
+    # 切到 B：A 转后台继续流（统一会话：切走不停流）
+    _seed_session(
+        mw, "ui-flow-bg-b", "会话B",
+        [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}],
+    )
+    flow["seeded"].add("ui-flow-bg-b")
+    mw._switch_to_session_by_id("ui-flow-bg-b")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-bg-b"
+    assert engine_a.is_streaming is True
+
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    wid = str(mw._window_id)
+    queue = get_action_queue()
+    queue.clear(wid)
+    try:
+        assert queue.enqueue(wid, "interrupt", {"expected_session_id": sid_a})
+        assert queue.enqueue(wid, "new", {"expected_session_id": sid_a, "title": "交接延续"})
+        assert queue.enqueue(wid, "send", {
+            "text": "继续完成「会话A」会话的交接任务。",
+            "expected_session_id": sid_a,
+            "mode": "queue",
+            "hook_event": "SessionSend",
+            "ephemeral": False,
+        })
+        mw._drain_action_queue()
+        qtbot.wait(250)
+
+        new_sid = mw.session_manager.get_current_session().session_id
+        flow["history_sids"].add(new_sid)
+        assert new_sid not in (sid_a, "ui-flow-bg-b"), "后台会话交接必须新建会话"
+        assert backend._ui_session_id == new_sid
+        eng_new = engines.get(new_sid)
+        assert eng_new is not None and eng_new.sent, "继续指令必须发到新会话引擎"
+        assert "继续完成" in eng_new.sent[0][0]
+        assert len(engine_a.sent) == count_before, "源会话不得收到继续指令（后台循环续跑）"
+        assert engine_a.is_streaming is False, "源会话应被交接 interrupt 定向停止"
+    finally:
+        queue.clear(wid)
+
 def test_pending_queue_is_per_session_and_background_finish_continues(flow):
     """排队消息按会话归属：切会话不丢；旧会话后台流结束自动定向续发到它自己的会话。"""
     from app.core.conversation.activity import ActivityState
