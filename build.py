@@ -229,13 +229,12 @@ if platform.system() == "Windows":
     _exclude_modules.append("win32ui")
 
 def hidden_imports():
-    # 收集由插件和核心懒加载的子模块，电脑控制的 SDK 也由插件动态导入。
+    # 收集由插件和核心懒加载的子模块。
     from PyInstaller.utils.hooks import collect_submodules
 
     return (
         collect_submodules("app.core")
         + collect_submodules("app.plugins")
-        + collect_submodules("cua_driver")
         + _hidden_imports
     )
 
@@ -263,20 +262,6 @@ if any(_oauth_public.values()):
     _oauth_file.write_bytes(json.dumps(_oauth_public).encode())
     bundle_data.append((str(_oauth_file), "app/core/sync"))
 
-
-def computer_use_binaries():
-    """收集当前构建平台的 CUA Driver 原生 SDK。"""
-    try:
-        import cua_driver
-    except ImportError as exc:
-        raise RuntimeError("电脑控制打包依赖缺失，请先同步 cua-driver") from exc
-
-    package_dir = Path(cua_driver.__file__).resolve().parent
-    libraries = list(package_dir.glob("libcua_driver_sdk.*"))
-    libraries.extend(package_dir.glob("cua_driver_sdk.dll"))
-    if not libraries:
-        raise RuntimeError(f"当前平台 cua-driver wheel 未提供原生库：{package_dir}")
-    return [(str(path), "cua_driver") for path in libraries]
 
 
 def build_native_webviews(root: Path):
