@@ -208,14 +208,10 @@ def _group_button_html(start: int, opened: bool, label: str, suffix: str, item_h
     style = f" style=\"--dfx-group-icon:url('{_e(icon_src)}')\"" if icon_src else ""
     label_html = f'<span class="dfx-group-label">{_e(label)}</span>'
     fail_html = f'<span class="dfx-group-fail">{_e(failed)}</span>' if failed else ""
-    button = f'<button {" ".join(attrs)}{style}>{label_html}{fail_html}</button>'
+    button = f"<button {' '.join(attrs)}{style}>{label_html}{fail_html}</button>"
     live_attr = ' data-live="true"' if streaming else ""
     hidden_attr = "" if opened else " data-group-hidden"
-    panel = (
-        f'<div class="dfx-group-body"{live_attr}{hidden_attr}>'
-        f'<div class="dfx-group-items">{group_html}</div>'
-        "</div>"
-    )
+    panel = f'<div class="dfx-group-body"{live_attr}{hidden_attr}><div class="dfx-group-items">{group_html}</div></div>'
     return button + panel
 
 
@@ -231,9 +227,11 @@ def _render_blocks(card: TranscriptCard):
             layout_items,
             selected_mode,
         )
-        from app.widgets.render import RenderCtx, render_message
+        from app.widgets.render import RenderCtx, active_block_index, render_message
 
-        mode = selected_mode() if card.role == "assistant" else ORIGINAL
+        mode = card.meta.get("output_mode") if card.role == "assistant" else ORIGINAL
+        if mode is None and card.role == "assistant":
+            mode = selected_mode()
         streaming = bool(card.streaming)
         layout_mode = mode.layout_for(streaming)
         compact = bool(layout_mode.grouped)
@@ -274,9 +272,44 @@ def _render_blocks(card: TranscriptCard):
             icon_prefix=icon_prefix,
             code_font_size=code_font_size,
         )
-        mr = render_message(blocks, ctx, char_count=(streaming and not compact))
+        active = active_block_index(blocks, streaming)
+        live_index = None
+        live_html = ""
+        if active is not None:
+            from app.widgets.card_viewers import CodeWebViewer
+
+            block = blocks[active]
+            reasoning = block.get("type") == "reasoning"
+            text = str(block.get("content" if reasoning else "text") or "")
+            if active < len(blocks) - 1:
+                active = -1
+            elif text and (reasoning or not CodeWebViewer._has_prose_markup(text)):
+                live_index = active
+                live_html = CodeWebViewer._v2_live_html(text, reasoning)
+
+        signature = (compact, ctx.heavy_caps, style, icon_prefix, code_font_size)
+        previous = card.meta.get("_rendered") if card.meta.get("_render_signature") == signature else None
+        mr = render_message(
+            blocks,
+            ctx,
+            active_index=active,
+            live_index=live_index,
+            live_html=live_html,
+            previous=previous,
+            char_count=(streaming and not compact),
+        )
+        if streaming:
+            card.meta["_rendered"] = mr
+            card.meta["_render_signature"] = signature
+        else:
+            card.meta.pop("_rendered", None)
+            card.meta.pop("_render_signature", None)
+
+        def wrap(block):
+            return f'<div data-block-wrapper="1" data-render-key="{_e(block.key)}">{block.html}</div>'
+
         if compact:
-            block_htmls = [f'<div data-block-wrapper="1">{b.html}</div>' for b in mr.content]
+            block_htmls = [wrap(b) for b in mr.content]
             kinds = []
             for i, r in enumerate(mr.content):
                 blk = blocks[i] if i < len(blocks) else {}
@@ -306,18 +339,14 @@ def _render_blocks(card: TranscriptCard):
             while i < len(block_htmls):
                 if i in group_map:
                     stop, opened, label, suffix = group_map[i]
-                    parts.append(
-                        _group_button_html(i, opened, label, suffix, block_htmls[i:stop], streaming)
-                    )
+                    parts.append(_group_button_html(i, opened, label, suffix, block_htmls[i:stop], streaming))
                     i = stop
                 else:
                     parts.append(block_htmls[i])
                     i += 1
             return "".join(parts), ""
-        content_html = "".join(
-            f'<div data-block-wrapper="1">{b.html}</div>' for b in mr.content if b.html
-        )
-        tool_html = "".join(f'<div data-block-wrapper="1">{b.html}</div>' for b in mr.tool if b.html)
+        content_html = "".join(wrap(b) for b in mr.content if b.html)
+        tool_html = "".join(wrap(b) for b in mr.tool if b.html)
         return content_html, tool_html
     except Exception:
         return None
@@ -369,6 +398,8 @@ def _identity_html(card: TranscriptCard, role: str) -> str:
     if not _identity_enabled():
         return ""
     ident = card.identity or {}
+    if not isinstance(ident, dict):
+        ident = ident.to_dict() if hasattr(ident, "to_dict") else {}
     if role == "user":
         name = ident.get("name") or ident.get("display_name") or "User"
         avatar = ident.get("avatar") or "U"
@@ -399,10 +430,7 @@ def _attachments_html(card: TranscriptCard) -> str:
             except ValueError:
                 continue
         if src:
-            parts.append(
-                f'<img class="tcard__attachment" src="{_e(src)}" alt="" '
-                'loading="lazy" draggable="false">'
-            )
+            parts.append(f'<img class="tcard__attachment" src="{_e(src)}" alt="" loading="lazy" draggable="false">')
     if not parts:
         return ""
     return '<div class="tcard__attachments">' + "".join(parts) + "</div>"
@@ -468,17 +496,28 @@ def _options_html(card: TranscriptCard) -> str:
     return '<div class="tcard__options">' + "".join(parts) + "</div>"
 
 
-def render_card_html(card: TranscriptCard) -> str:
+def render_card_html(card: TranscriptCard, *, native: bool = False) -> str:
     """生成整张卡片的 HTML 片段（单页里 ``article.tcard`` 一颗）。"""
     role = (card.role or "assistant").lower()
     classes = ["tcard", f"tcard--{role}"]
+    if role == "assistant":
+        try:
+            from app.plugins.contracts.message_layout import selected_mode
+
+            mode = card.meta.get("output_mode") or selected_mode()
+            if mode.layout_for(bool(card.streaming)).grouped:
+                classes.append("tcard--compact")
+        except Exception:
+            pass
     if card.streaming:
         classes.append("is-streaming")
     if card.error:
         classes.append("is-error")
     cid = _e(card.card_id)
-    body_html = _body_html(card)
-    identity = _identity_html(card, role)
+    if native and role == "user":
+        return f'<article class="tcard tcard--user tcard--native" data-card-id="{cid}"></article>'
+    body_html = "" if native else _body_html(card)
+    identity = "" if native else _identity_html(card, role)
     attachments = _attachments_html(card)
 
     if role == "welcome":
@@ -505,6 +544,8 @@ def render_card_html(card: TranscriptCard) -> str:
         )
 
     rendered = _render_blocks(card)
+    if native and rendered is None:
+        body_html = _body_html(card)
     if rendered is not None:
         content_html, tool_html = rendered
         body_html = content_html
@@ -513,11 +554,15 @@ def render_card_html(card: TranscriptCard) -> str:
             body_html = (body_html + tool_section) if card.streaming else (tool_section + body_html)
 
     error_html = (
-        f'<div class="tcard__error">{_e(card.error_message)}</div>'
-        if card.error and card.error_message
-        else ""
+        f'<div class="tcard__error">{_e(card.error_message)}</div>' if card.error and card.error_message else ""
     )
     options = _options_html(card)
+    if native:
+        classes.append("tcard--native")
+        return (
+            f'<article class="{" ".join(classes)}" data-card-id="{cid}" data-role="{_e(role)}">'
+            f'<div class="tcard__body">{body_html}{attachments}{error_html}{options}</div></article>'
+        )
     footer_parts: list[str] = []
     if card.model_name:
         footer_parts.append(

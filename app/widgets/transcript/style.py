@@ -863,8 +863,8 @@ def build_transcript_css(*, font_family: str = "", light_skeleton: bool = False)
                 .code-table {{ width: 100%; border-collapse: collapse; }}
                 .code-table td {{ padding: 0; vertical-align: top; }}
                 .lineno {{ width: 32px; text-align: right; padding-right: 8px !important; color: #606060; border-right: 1px solid #404040; user-select: none; font-size: {
-            small_font_size
-        }px; line-height: 1.5; }}
+        small_font_size
+    }px; line-height: 1.5; }}
                 /* 优化后的代码块布局：行号固定，代码可横向滚动 */
                 .code-container {{
                     display: flex;
@@ -904,7 +904,9 @@ def build_transcript_css(*, font_family: str = "", light_skeleton: bool = False)
                     font-size: {code_font_size}px !important;
                     line-height: 1.5 !important;
                 }}
-                .code-line {{ padding-left: 12px !important; white-space: pre; font-family: var(--dfx-font-mono, {mono_font}); }}
+                .code-line {{ padding-left: 12px !important; white-space: pre; font-family: var(--dfx-font-mono, {
+        mono_font
+    }); }}
 
                 /* Pygments 高亮主题（class 化，noclasses=False）：内容 HTML 只带
                    span class，颜色全由独立的 #hl-css 样式块决定（在本块之后）。
@@ -1589,7 +1591,9 @@ def build_transcript_css(*, font_family: str = "", light_skeleton: bool = False)
                     padding: 6px 12px;
                     /* 参数行分隔线降到主题弱对比：原先 var(--border) 硬线在折叠区里
                        与围栏叠成多层表格感，读起来比内容本身重。 */
-                    border-bottom: 1px solid {"rgba(15, 23, 42, 0.06)" if _is_light_diff else "rgba(255, 255, 255, 0.06)"};
+                    border-bottom: 1px solid {
+        "rgba(15, 23, 42, 0.06)" if _is_light_diff else "rgba(255, 255, 255, 0.06)"
+    };
                     font-size: {tag_font_size}px;
                 }}
                 .args-row:last-child {{
@@ -1740,6 +1744,9 @@ def build_transcript_css(*, font_family: str = "", light_skeleton: bool = False)
                     align-items: center;
                     justify-content: center;
                     padding: 0;
+                    color: var(--text-secondary, #d0d7de);
+                    font-size: 17px;
+                    line-height: 1;
                 }}
                 .chart-toolbar button:hover {{
                     background: {"rgba(228, 233, 240, 1)" if _is_light_diff else "rgba(40, 46, 56, 0.95)"};

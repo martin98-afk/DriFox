@@ -220,9 +220,9 @@ class ChatAreaModule(UIModule):
         try:
             from app.widgets.transcript.welcome_tabs import WelcomeTabsBar
 
-            tabs_bar = WelcomeTabsBar(host.chat_container)
+            # 固定在聊天视口底沿，避免单页占满滚动区后把欢迎页 tabs 推到视口外。
+            tabs_bar = WelcomeTabsBar(host.chat_scroll_area.viewport())
             host._welcome_tabs_bar = tabs_bar
-            host.chat_layout.addWidget(tabs_bar, 0)
             on_welcome_tab = getattr(host, "_on_welcome_tab_selected", None)
             if callable(on_welcome_tab):
                 tabs_bar.modeSelected.connect(on_welcome_tab)

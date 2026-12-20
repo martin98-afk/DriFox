@@ -34,26 +34,60 @@ def _page_document() -> str:
     html = (_WEB_DIR / "index.html").read_text(encoding="utf-8")
     css = (_WEB_DIR / "transcript.css").read_text(encoding="utf-8")
     js = (_WEB_DIR / "transcript.js").read_text(encoding="utf-8")
+    chart_urls = _chart_urls()
+    try:
+        from app.widgets.card_viewers import _code_icon_mask_uri
+
+        chart_icons = {
+            "expand": _code_icon_mask_uri("最大化.svg"),
+            "save": _code_icon_mask_uri("导入.svg"),
+        }
+    except Exception:
+        chart_icons = {}
+    from app.utils.design_tokens import scale_font_size
+    from app.widgets.card_render_core import _mmd_theme_vars_js
+
+    chart_config = (
+        f"<script>window.DFX_CHART_URLS={_js(chart_urls)};"
+        f"window.DFX_CHART_ICONS={_js(chart_icons)};"
+        f"window.DFX_MMD_THEME={_mmd_theme_vars_js(scale_font_size(14))};</script>"
+    )
     base_css = _base_css() + "\n" + _bubble_vars_css() + "\n" + _output_mode_css()
     return (
         html.replace("<!--BASE_STYLE-->", f'<style id="dfx-base-css">{base_css}</style>')
         .replace("<!--STYLE-->", f"<style>{css}</style>")
-        .replace("<!--SCRIPT-->", f"<script>{js}</script>")
+        .replace("<!--SCRIPT-->", chart_config + f"<script>{js}</script>")
     )
+
+
+def _chart_urls() -> dict:
+    """单页共享图表库地址，与旧卡片使用相同的本地优先解析规则。"""
+    try:
+        from app.widgets.card_render_core import _get_echarts_vendor_urls, _get_mermaid_vendor_urls
+
+        mermaid_metrics, mermaid = _get_mermaid_vendor_urls()
+        echarts, _wordcloud = _get_echarts_vendor_urls()
+        return {"mermaidMetrics": mermaid_metrics, "mermaid": mermaid, "echarts": echarts}
+    except Exception:
+        return {}
 
 
 def _base_css() -> str:
     from app.widgets.transcript.style import build_transcript_css
 
-    return build_transcript_css()
+    # 旧多卡片实现为同一会话统一使用一个输出模式。单页复用多个历史回合时，
+    # 每条卡片必须按创建时保存的模式独立应用紧凑阅读规则。
+    return build_transcript_css().replace(".compact-reading", ".tcard--compact")
 
 
 def _output_mode_css() -> str:
     """当前消息输出模式（简洁/聚焦总结等）的插件 CSS，单卡 id 替换为单页类名。"""
     try:
-        from app.plugins.contracts.message_layout import selected_mode
+        from app.plugins.contracts.message_layout import output_modes, selected_mode
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-        css = str(getattr(selected_mode(), "css", "") or "")
+        modes = [selected_mode(), *output_modes(UIPluginRegistry.get_instance())]
+        css = "\n".join(dict.fromkeys(m.css for m in modes if m.css))
         return css.replace("#content-placeholder", ".tcard__body").replace("#tool-content", ".tcard__tools")
     except Exception:
         return ""
@@ -114,6 +148,7 @@ def _bubble_vars_css() -> str:
             f"--dfx-assistant-bubble-bg: {assistant_bg};"
             f"--dfx-user-bubble-bg: {user_bg};"
             f"--dfx-bubble-border: {border_css};"
+            f"--dfx-card-bg-dim: {_css_color(Colors.CARD_BG_DIM)};"
             "}"
         )
     except Exception:
@@ -148,6 +183,8 @@ class TranscriptView(ServoView):
     def __init__(self, parent=None, *, chat_owner=None):
         owner = chat_owner if chat_owner is not None else chat_servo_owner(parent)
         super().__init__(parent, transparent=True, chat_owner=owner)
+        self.native_cards = True
+        self._visible_shells = {}
         self._stores: dict[str, TranscriptStore] = {}
         self._adapters: dict[str, dict] = {}
         self._current_session = DEFAULT_SESSION
@@ -208,6 +245,8 @@ class TranscriptView(ServoView):
         sid = str(session_id or DEFAULT_SESSION)
         if sid == self._current_session:
             return
+        if getattr(self, "_visible_shells", None):
+            self._place_shells([])
         self._current_session = sid
         self._store_for(sid)
         self._op("switchSession", sid)
@@ -227,13 +266,18 @@ class TranscriptView(ServoView):
         else:
             self._pending_ops.append((method, tuple(args)))
 
-    def _payload(self, card: TranscriptCard, *, index: Optional[int] = None) -> dict:
+    def _payload(self, card: TranscriptCard, *, index: Optional[int] = None, session_id=None) -> dict:
+        native = card.role in ("assistant", "user") and card.card_id in getattr(self, "_adapters", {}).get(
+            self._session_of(session_id), {}
+        )
         payload = {
             "id": card.card_id,
-            "html": render_card_html(card),
+            "html": render_card_html(card, native=native),
             "role": card.role,
             "streaming": bool(card.streaming),
         }
+        if native:
+            payload["margins"] = card.meta.get("native_margins", (8, 32) if card.role == "assistant" else (0, 72))
         if index is not None:
             payload["index"] = int(index)
         return payload
@@ -250,10 +294,12 @@ class TranscriptView(ServoView):
             return
         if text.startswith(_SCROLL_PREFIX):
             try:
-                data = json.loads(text[len(_SCROLL_PREFIX):])
+                data = json.loads(text[len(_SCROLL_PREFIX) :])
             except Exception:
                 return
             if isinstance(data, dict):
+                if "slots" in data and data.get("session") == self._current_session:
+                    self._place_shells(data["slots"])
                 self.scrollMetrics.emit(
                     str(data.get("session") or ""),
                     int(data.get("top") or 0),
@@ -262,14 +308,64 @@ class TranscriptView(ServoView):
                 )
             return
         if text.startswith(_EVENT_PREFIX):
-            raw = text[len(_EVENT_PREFIX):]
+            raw = text[len(_EVENT_PREFIX) :]
             try:
                 event = json.loads(raw)
             except Exception:
                 logger.debug(f"[transcript] 忽略非法事件: {raw[:200]}")
                 return
             if isinstance(event, dict):
+                if event.get("action") == "outline_mermaid":
+                    token = str(event.get("token", ""))
+                    svg = event.get("svg")
+                    if token.isdigit() and isinstance(svg, str) and len(svg) < 8_000_000:
+
+                        def outlined(result):
+                            if result and not sip.isdeleted(self):
+                                self._call("showMermaid", token, result)
+
+                        self.outlineSvg(svg, outlined)
+                    return
                 self.cardAction.emit(str(event.get("card") or ""), str(event.get("action") or ""), raw)
+
+    def paintEvent(self, event):
+        from PyQt5.QtGui import QPainter
+
+        painter = QPainter(self)
+        for shell in getattr(self, "_visible_shells", {}).values():
+            if shell.role == "assistant" and not shell.isHidden():
+                body = shell._viewer_container
+                painter.fillRect(
+                    body.geometry().translated(shell.pos() + shell._assistant_bubble.pos()),
+                    shell._assistant_bubble._color,
+                )
+        painter.end()
+        super().paintEvent(event)
+
+    def _place_shells(self, slots):
+        visible = {}
+        for card_id, x, y, width, body_height in slots:
+            adapter = self.adapter_for(card_id, self._current_session)
+            if adapter is None:
+                continue
+            shell = adapter.native_shell()
+            shell.place(x, y, width, body_height)
+            visible[card_id] = shell
+        for key in self._visible_shells.keys() - visible.keys():
+            shell = self._visible_shells[key]
+            if shell._inline_panels or shell._todo_panel is not None:
+                shell._slot = None
+                shell.hide()
+            else:
+                shell.release()
+        self._visible_shells = visible
+        self.update()
+
+    def _release_shell(self, card_id, adapter):
+        self._visible_shells.pop(card_id, None)
+        shell = getattr(adapter, "_shell", None)
+        if shell is not None:
+            shell.release()
 
     def _on_page_ready(self) -> None:
         if self._theme_vars:
@@ -309,7 +405,7 @@ class TranscriptView(ServoView):
         payloads: list[dict] = []
         for card in cards:
             store.upsert(card)
-            payloads.append(self._payload(card))
+            payloads.append(self._payload(card, session_id=sid))
         self._op("setCards", sid, payloads)
 
     def upsert_card(
@@ -323,7 +419,7 @@ class TranscriptView(ServoView):
         store = self._store_for(sid)
         store.upsert(card, index=index)
         pos = store.index_of(card.card_id)
-        payload = self._payload(card, index=pos if pos >= 0 else None)
+        payload = self._payload(card, session_id=sid, index=pos if pos >= 0 else None)
         self._op("upsertCard", sid, payload)
 
     def upsert_cards(self, cards: Iterable[TranscriptCard], session_id: Optional[str] = None) -> None:
@@ -333,7 +429,7 @@ class TranscriptView(ServoView):
         for card in cards:
             store.upsert(card)
             pos = store.index_of(card.card_id)
-            payloads.append(self._payload(card, index=pos if pos >= 0 else None))
+            payloads.append(self._payload(card, session_id=sid, index=pos if pos >= 0 else None))
         self._op("upsertCards", sid, payloads)
 
     def remove_card(self, card_id: str, session_id: Optional[str] = None) -> bool:
@@ -342,15 +438,20 @@ class TranscriptView(ServoView):
         removed = store.remove(card_id)
         bucket = self._adapters.get(sid)
         if bucket:
-            bucket.pop(card_id, None)
+            self._release_shell(card_id, bucket.pop(card_id, None))
         if removed:
             self._op("removeCard", sid, card_id)
         return removed
 
+    def fill_tool_body(self, card_id: str, tool_call_id: str, html: str) -> None:
+        """把 Python 按需生成的工具详情填入单页中的懒加载占位。"""
+        self._call("fillToolBody", str(card_id), str(tool_call_id), str(html or ""))
+
     def clear(self, session_id: Optional[str] = None) -> None:
         sid = self._session_of(session_id)
         self._store_for(sid).clear()
-        self._adapters.pop(sid, None)
+        for key, adapter in self._adapters.pop(sid, {}).items():
+            self._release_shell(key, adapter)
         self._op("clear", sid)
 
     def set_theme(self, css_vars: dict[str, str], *, highlight_css: str = "") -> None:

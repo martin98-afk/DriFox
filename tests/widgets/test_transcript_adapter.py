@@ -153,9 +153,7 @@ def test_assistant_tool_result_rendered_via_block_pipeline(fake_view):
 
     card = TranscriptCardWidget(role="assistant")
     card.append_text("先看看文件")
-    card.append_tool_result(
-        tool_name="read", arguments={"path": "a.py"}, result="ok", success=True, tool_call_id="t1"
-    )
+    card.append_tool_result(tool_name="read", arguments={"path": "a.py"}, result="ok", success=True, tool_call_id="t1")
     html = render_card_html(card.card)
     assert "tool-block" in html
     assert "先看看文件" in html
@@ -166,17 +164,69 @@ def test_compact_output_mode_renders_tool_section(fake_view, monkeypatch):
     from app.plugins.contracts.message_layout import OutputMode
     from app.widgets.transcript.cards import render_card_html
 
-    compact = OutputMode(
-        "compact", "简洁", "x", groups=lambda kinds, *, streaming: [(0, len(kinds), streaming)]
-    )
+    compact = OutputMode("compact", "简洁", "x", groups=lambda kinds, *, streaming: [(0, len(kinds), streaming)])
     monkeypatch.setattr(message_layout, "selected_mode", lambda: compact)
     card = TranscriptCardWidget(role="assistant")
     card.append_text("正文")
-    card.append_tool_result(
-        tool_name="read", arguments={"path": "a.py"}, result="ok", success=True, tool_call_id="t1"
-    )
+    card.append_tool_result(tool_name="read", arguments={"path": "a.py"}, result="ok", success=True, tool_call_id="t1")
     html = render_card_html(card.card)
     assert "dfx-group-button" in html
     assert "dfx-group-body" in html
     assert "工具 1 次" in html
     assert "tool-block" in html
+
+
+def test_output_mode_is_captured_per_assistant_card(fake_view, monkeypatch):
+    from app.plugins.contracts import message_layout
+    from app.plugins.contracts.message_layout import OutputMode
+    from app.widgets.transcript.cards import render_card_html
+
+    compact = OutputMode("compact", "简洁", "x", groups=lambda kinds, *, streaming: [(0, len(kinds), streaming)])
+    original = OutputMode("original", "原始", "x")
+    monkeypatch.setattr(message_layout, "selected_mode", lambda: compact)
+    card = TranscriptCardWidget(role="assistant")
+    card.append_text("正文")
+    card.append_tool_result(tool_name="read", result="ok", tool_call_id="t1")
+
+    monkeypatch.setattr(message_layout, "selected_mode", lambda: original)
+    card.finish_streaming()
+
+    html = render_card_html(card.card)
+    assert "dfx-group-button" in html
+    assert "tcard--compact" in html
+
+
+def test_focus_summary_keeps_its_own_finished_layout(fake_view, monkeypatch):
+    from app.plugins.contracts import message_layout
+    from app.plugins.contracts.message_layout import OutputMode
+    from app.widgets.transcript.cards import render_card_html
+
+    compact = OutputMode("compact", "简洁", "x", groups=lambda kinds, *, streaming: [(0, len(kinds), streaming)])
+
+    def focus_plan(items, *, streaming):
+        kinds = [item.kind for item in items]
+        if "reasoning" not in kinds and "tool" not in kinds:
+            return []
+        stop = next((i for i, kind in enumerate(kinds) if kind == "text"), len(kinds))
+        return [(0, stop, False)] if stop else []
+
+    focused = OutputMode(
+        "focus-summary",
+        "聚焦总结",
+        "x",
+        summary=lambda items: "执行过程 · 1 次工具调用",
+        plan=focus_plan,
+        streaming_layout=compact,
+    )
+    monkeypatch.setattr(message_layout, "selected_mode", lambda: focused)
+    card = TranscriptCardWidget(role="assistant")
+    card.append_reasoning("先检查文件。")
+    card.append_tool_result("read", {"path": "a.py"}, "内容", True, "focus-tool")
+    card.append_text("总结内容。")
+    card.finish_streaming()
+
+    html = render_card_html(card.card)
+    assert "执行过程 · 1 次工具调用" in html
+    assert 'class="dfx-group-button"' in html
+    assert 'aria-expanded="false"' in html
+    assert "总结内容。" in html

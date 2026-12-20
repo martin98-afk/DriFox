@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import List, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy
 
 from app.utils.design_tokens import scale_font_size
@@ -35,7 +35,15 @@ class WelcomeTabsBar(TabHoverSyncHost):
         self._snap_timer = QTimer(self)
         self._snap_timer.setSingleShot(True)
         self._snap_timer.timeout.connect(self._snap)
+        self.installEventFilter(self)
+        if parent is not None:
+            parent.installEventFilter(self)
         self.setVisible(False)
+
+    def eventFilter(self, watched, event):
+        if watched is self.parentWidget() and event.type() == QEvent.Resize:
+            self._place_at_bottom()
+        return super().eventFilter(watched, event)
 
     # ── 状态 ──────────────────────────────────────────────
     def _active_geometry(self) -> Optional[QRect]:
@@ -110,6 +118,16 @@ class WelcomeTabsBar(TabHoverSyncHost):
                 self.setFixedHeight(h)
         except Exception:
             pass
+        self._place_at_bottom()
+
+    def _place_at_bottom(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        h = self.sizeHint().height()
+        if h > 0:
+            self.setGeometry(0, max(0, parent.height() - h), parent.width(), h)
+            self.raise_()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

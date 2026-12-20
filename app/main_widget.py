@@ -13285,6 +13285,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _hide_welcome_cards(self):
         """从布局/单页 store 中移除欢迎卡片（不删除，由 _welcome_card_cache 管理）"""
         self._set_welcome_layout(False)
+        cached = getattr(self, "_welcome_card_cache", {}).get(getattr(self, "_window_id", ""))
+        if cached is not None:
+            try:
+                cached.set_welcome_visible(False)
+            except Exception:
+                pass
         view = getattr(self, "_transcript_view", None)
         if view is not None:
             try:
@@ -17522,6 +17528,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except TypeError:
                     view.upsert_card(widget.card, index=insert_index)
             if widget.role == "welcome":
+                widget.set_welcome_visible(True)
                 self._sync_welcome_tabs_bar(widget)
                 self._set_welcome_layout(True)
             elif self._welcome_layout_active:
@@ -20962,6 +20969,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._on_code_action(_b64(payload.get("data", "")), "copy")
         elif action == "save_code":
             self._on_save_file_requested(_b64(payload.get("data", "")), payload.get("lang", ""))
+        elif action == "chart_expand":
+            chart_type = str(payload.get("chartType") or "")
+            chart_payload = str(payload.get("payload") or "")
+            if chart_type in ("echarts", "mermaid") and chart_payload:
+                from app.widgets.ui_helpers import show_chart_viewer
+
+                show_chart_viewer(adapter or self, chart_type, chart_payload)
+        elif action == "save_chart_png":
+            png = str(payload.get("png") or "")
+            if png:
+                from app.widgets.ui_helpers import save_png_from_b64
+
+                save_png_from_b64(adapter or self, png, str(payload.get("name") or "图表"))
+        elif action == "export_mermaid":
+            svg = _b64(payload.get("svg", ""))
+            if svg and view is not None:
+                from app.utils.theme_manager import theme_manager
+                from app.widgets.ui_helpers import save_png_from_b64
+
+                color = [255, 255, 255] if theme_manager.is_light_theme() else [27, 30, 36]
+                view.exportSvg(
+                    svg,
+                    color,
+                    lambda result: (
+                        save_png_from_b64(adapter or self, result["png"], "图表")
+                        if result and result.get("png")
+                        else None
+                    ),
+                )
         elif action == "copy_card":
             if adapter is not None:
                 from PyQt5.QtWidgets import QApplication
@@ -20971,6 +21007,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._on_footer_model_label_clicked(
                 payload.get("model", ""), payload.get("config", ""), payload.get("provider", "")
             )
+        elif action == "expand_tool":
+            tool_call_id = str(payload.get("tool_call_id") or "")
+            render_body = getattr(adapter, "render_tool_body", None) if adapter is not None else None
+            if tool_call_id and callable(render_body):
+                view.fill_tool_body(card_id, tool_call_id, render_body(tool_call_id))
         elif action == "branch_card":
             if adapter is not None:
                 ridx = getattr(adapter, "_round_index", None)
@@ -21023,6 +21064,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 from PyQt5.QtGui import QDesktopServices
 
                 QDesktopServices.openUrl(QUrl(url))
+        elif action == "open_file":
+            path = str(payload.get("path") or "")
+            if path:
+                self._on_open_file_requested(path, str(payload.get("tool_call_id") or ""))
         elif action == "preview_image":
             src = payload.get("src", "")
             preview = getattr(self, "_on_preview_image", None)

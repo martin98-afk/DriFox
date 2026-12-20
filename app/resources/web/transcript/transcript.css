@@ -103,7 +103,7 @@ body {
 .tcard.is-error .tcard__bubble { border-color: var(--danger); }
 
 .tcard__body { word-break: break-word; overflow-wrap: anywhere; min-width: 0; }
-.tcard--assistant .tcard__body { padding: 6px 8px 8px 14px; }
+.tcard--assistant .tcard__body { padding: 10px 8px 4px 14px; }
 .tcard--user .tcard__body { padding: 2px 0; }
 .tcard__body > :first-child { margin-top: 0; }
 .tcard__body > :last-child { margin-bottom: 0; }
@@ -226,3 +226,22 @@ body {
 .welcome-empty-icon { width: 68px; height: 68px; display: block; }
 .welcome-empty-title { font-size: 24px; font-weight: 600; color: var(--text); line-height: 1.3; }
 .welcome-empty-desc { font-size: 13px; color: var(--text-muted); line-height: 1.6; }
+
+/* 由原生气泡、身份行、面板和页脚量出上下占位。正文孔不叠加边框。 */
+.tsession > .tcard:not(.tcard--welcome) { flex: none; }
+.tcard--native { box-sizing: content-box; width: auto; padding: 8px 12px 32px; }
+.tcard--native .tcard__body {
+  flex: none;
+  box-sizing: border-box;
+  padding: 6px 14px 2px;
+  display: flow-root;
+  min-height: 13px;
+}
+
+/* dev 的整卡模式由列表统一纵向滚动。避免工具区和列表争抢滚轮。 */
+.tcard--native :is(.think-content,.result-content,.dfx-group-body[data-live]),
+.tcard--native .table-scroll-wrapper td,
+.tcard--native .tcard__tool-section:not([data-collapsed="true"]) .tcard__tools {
+  max-height: none;
+  overflow-y: hidden;
+}

@@ -103,6 +103,8 @@ class TranscriptCardWidget(QObject):
     modelLabelClicked = pyqtSignal(str, str, str)
     welcomeModeChanged = pyqtSignal(str)
     saveChartPngRequested = pyqtSignal(str, str)
+    enterSessionRequested = pyqtSignal(str, str)
+    stopRequested = pyqtSignal(str)
 
     IMAGE_STRIP_MIN_HEIGHT = 0
 
@@ -122,8 +124,17 @@ class TranscriptCardWidget(QObject):
         **kwargs,
     ):
         super().__init__()
+        self._shell = None
         self._host = chat_host if chat_host is not None else parent
         self._view = _resolve_view(self._host)
+        # 与旧 MessageCard 一致，输出模式在卡片创建时确定。设置页说明它作用于
+        # 下一条消息，流式收尾与后续重绘必须继续使用同一个模式实例。
+        try:
+            from app.plugins.contracts.message_layout import ORIGINAL, selected_mode
+
+            self._output_mode = selected_mode() if role == "assistant" else ORIGINAL
+        except Exception:
+            self._output_mode = None
         self._session_id = str(
             session_id
             or getattr(self._host, "_displayed_session_id", None)
@@ -133,7 +144,10 @@ class TranscriptCardWidget(QObject):
         )
         self.role = role
         self._is_welcome = role == "welcome"
-        self.timestamp = timestamp or ""
+        self._welcome_visible = True
+        from datetime import datetime
+
+        self.timestamp = timestamp or datetime.now().strftime("%m-%d %H:%M")
         self._message_index: Optional[int] = None
         self._round_index: Optional[int] = None
         self._question_live_round: Optional[int] = None
@@ -145,6 +159,8 @@ class TranscriptCardWidget(QObject):
         self._streaming_finished = False
         self._content_data: Any = "" if role == "user" else []
         self._active_thinking_block: Optional[dict] = None
+        if role == "assistant" and kwargs.get("reasoning_content"):
+            self._content_data.append({"type": "reasoning", "content": str(kwargs["reasoning_content"])})
         self._user_text: Optional[str] = None
         self._welcome_html: Optional[str] = None
         self._welcome_ctx_provider = None
@@ -161,10 +177,13 @@ class TranscriptCardWidget(QObject):
         self.resize_placeholder = None
         self._attachments: List[dict] = []
         self._file_paths: List[str] = []
+        self._finished_tools: set[str] = set()
         self._streaming_tools: Dict[str, dict] = {}
         self._model_name = model_name or ""
         self._provider_name = provider_name or ""
         self._config_id = config_id or ""
+        self._last_text_time = None
+        self._gen_seconds = 0.0
         self._elapsed_start: Optional[float] = None
         self._elapsed_start_time: Optional[float] = None
         self._elapsed_timer = _NoopTimer()
@@ -199,7 +218,16 @@ class TranscriptCardWidget(QObject):
     def card_id(self) -> str:
         return self.card.card_id
 
+    def native_shell(self):
+        if self._shell is None and getattr(self._view, "native_cards", False):
+            from app.widgets.transcript.native_card import NativeCard
+
+            self._shell = NativeCard(self)
+        return self._shell
+
     def _push(self) -> None:
+        if self._is_welcome and not self._welcome_visible:
+            return
         card = self.card
         register = getattr(self._view, "register_adapter", None)
         if callable(register):
@@ -207,10 +235,13 @@ class TranscriptCardWidget(QObject):
                 register(card.card_id, self, session_id=self._session_id)
             except TypeError:
                 register(card.card_id, self)
-        card.markdown = self._markdown_text()
+        self._solidify()
+        card.content = self._content_data
+        card.markdown = "" if self._view_uses_native() and isinstance(card.content, list) else self._markdown_text()
         card.html = self._welcome_html or ""
-        card.content = self._render_content_blocks()
         card.meta["is_history"] = bool(self._is_history)
+        if self._output_mode is not None:
+            card.meta["output_mode"] = self._output_mode
         card.streaming = bool(self._streaming)
         card.error = bool(self._error)
         card.error_message = self._error_message
@@ -218,32 +249,16 @@ class TranscriptCardWidget(QObject):
         card.provider_name = self._provider_name
         card.config_id = self._config_id
         card.attachments = self._attachments
-        if self._elapsed_start is not None and not self._streaming:
+        if self._elapsed_start is not None and not self._streaming and "elapsed" not in card.meta:
             card.meta["elapsed"] = max(0.0, time.time() - self._elapsed_start)
-        if self.role == "assistant":
+        if self._shell is not None:
+            self._shell.sync_data()
+        if self.role == "assistant" and not getattr(self._view, "native_cards", False):
             card.meta["footer_stats"] = self._collect_footer_stats()
         self._view_call("upsert_card", card, session_id=self._session_id)
 
-    def _render_content_blocks(self):
-        """渲染用块列表：标准内容块 + 运行中的工具流式块（不改动 _content_data）。"""
-        data = self._content_data
-        if not isinstance(data, list) or not self._streaming_tools:
-            return data
-        blocks = list(data)
-        for tool_call_id, item in self._streaming_tools.items():
-            blocks.append(
-                {
-                    "type": "tool_streaming",
-                    "tool_call_id": tool_call_id,
-                    "name": item.get("tool_name") or "",
-                    "preview": item.get("preview") or "",
-                    "char_count": int(item.get("char_count") or 0),
-                    "completed": bool(item.get("completed", False)),
-                    "add_lines": int(item.get("add_lines") or 0),
-                    "del_lines": int(item.get("del_lines") or 0),
-                }
-            )
-        return blocks
+    def _view_uses_native(self):
+        return self.role in ("user", "assistant") and getattr(self._view, "native_cards", False)
 
     def _view_call(self, method: str, *args, **kwargs):
         """调用视图方法；兼容只接受旧单会话签名的测试替身。"""
@@ -259,9 +274,7 @@ class TranscriptCardWidget(QObject):
             return fn(*args, **kwargs)
 
     # ── 插件页脚（footer_stat / footer_action）──────────────
-    def _footer_stat_context(
-        self, streaming: bool = False, elapsed=None, token_usage=None
-    ) -> Dict[str, Any]:
+    def _footer_stat_context(self, streaming: bool = False, elapsed=None, token_usage=None) -> Dict[str, Any]:
         host = self._host
         ctx: Dict[str, Any] = {
             "window_id": getattr(host, "_window_id", "") if host is not None else "",
@@ -359,8 +372,12 @@ class TranscriptCardWidget(QObject):
             except Exception:
                 pass
             return
-        self._footer_stats_ts = 0.0
-        self._push()
+        if self._view_uses_native():
+            if self._shell is not None and self._shell.isVisible():
+                self._shell._refresh_footer_stats(streaming=True)
+        else:
+            self._footer_stats_ts = 0.0
+            self._push()
 
     def _markdown_text(self) -> str:
         data = self._content_data
@@ -390,7 +407,7 @@ class TranscriptCardWidget(QObject):
             parts.append(
                 _render_tool_streaming_block(
                     tool_call_id,
-                    item.get("tool_name") or "",
+                    item.get("name") or "",
                     item.get("preview") or "",
                     char_count=item.get("char_count", 0),
                     completed=False,
@@ -415,6 +432,17 @@ class TranscriptCardWidget(QObject):
 
     # ── 内容写入 ──────────────────────────────────────────
     def set_content(self, content: Any):
+        self._active_thinking_block = None
+        self._streaming_tools.clear()
+        self._finished_tools.clear()
+        self.card.meta.pop("finished_tool_fingerprints", None)
+        if self.role == "assistant" and isinstance(content, list):
+            from app.plugins.contracts.tool_result_view import prepare_result_view
+
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    prepare_result_view(block, self._host)
+
         if isinstance(content, str):
             self._content_data = content
         else:
@@ -422,9 +450,16 @@ class TranscriptCardWidget(QObject):
         self._push()
 
     def update_content(self, txt):
+        if self.role == "assistant" and not self._streaming:
+            self.start_streaming_anim()
         if isinstance(txt, list):
             self.set_content(txt)
             return
+        if txt and self.role == "assistant":
+            now = time.time()
+            if self._last_text_time is not None and 0 < now - self._last_text_time <= 2.0:
+                self._gen_seconds += now - self._last_text_time
+            self._last_text_time = now
         self.append_text(txt)
 
     def append_text(self, text: str, immediate_render: bool = True, *, output_phase=None):
@@ -433,11 +468,20 @@ class TranscriptCardWidget(QObject):
             return
         if not isinstance(self._content_data, list):
             self._content_data = [{"type": "text", "text": str(self._content_data or "")}]
+        self._active_thinking_block = None
         blocks = self._content_data
-        if blocks and isinstance(blocks[-1], dict) and blocks[-1].get("type") == "text":
+        if (
+            blocks
+            and isinstance(blocks[-1], dict)
+            and blocks[-1].get("type") == "text"
+            and blocks[-1].get("_output_phase") == output_phase
+        ):
             blocks[-1].setdefault("_pend", []).append(text)
         else:
-            blocks.append({"type": "text", "text": "", "_pend": [text]})
+            block = {"type": "text", "text": "", "_pend": [text]}
+            if output_phase:
+                block["_output_phase"] = output_phase
+            blocks.append(block)
         self._push()
 
     def append_reasoning(self, text: str, defer_render: bool = False, force_new_block: bool = False):
@@ -446,11 +490,8 @@ class TranscriptCardWidget(QObject):
         target = None
         if not force_new_block:
             target = self._active_thinking_block if isinstance(self._active_thinking_block, dict) else None
-            if target is None:
-                for block in reversed(self._content_data):
-                    if isinstance(block, dict) and block.get("type") == "reasoning":
-                        target = block
-                        break
+            if target is None and self._content_data and self._content_data[-1].get("type") == "reasoning":
+                target = self._content_data[-1]
         if target is None:
             target = {"type": "reasoning", "content": "", "_pend": [text or ""]}
             self._content_data.append(target)
@@ -469,10 +510,17 @@ class TranscriptCardWidget(QObject):
         self._active_thinking_block = self._content_data[-1]
 
     def _maybe_finish_thinking_for_tool(self, tool_call_id: str):
-        return None
+        self._active_thinking_block = None
 
     def finish_output_phase(self, phase: str):
-        return None
+        if not getattr(self._output_mode, "uses_phases", False) or not isinstance(self._content_data, list):
+            return
+        for block in reversed(self._content_data):
+            if block.get("type") == "text":
+                if "_output_phase" in block:
+                    break
+                block["_output_phase"] = phase
+        self._push()
 
     def append_tool_result(
         self,
@@ -486,8 +534,8 @@ class TranscriptCardWidget(QObject):
     ):
         if not isinstance(self._content_data, list):
             self._content_data = []
-        if tool_call_id:
-            self._streaming_tools.pop(tool_call_id, None)
+        self._active_thinking_block = None
+        running = self._streaming_tools.pop(tool_call_id, None)
         try:
             from app.core.conversation.message_content import make_tool_result_block
 
@@ -508,37 +556,59 @@ class TranscriptCardWidget(QObject):
                 "success": bool(success),
                 "tool_call_id": tool_call_id or "",
             }
-        self._content_data.append(block)
+        from app.plugins.contracts.tool_result_view import prepare_result_view
+        from app.widgets.card_render_core import _tool_fingerprint
+
+        prepare_result_view(block, self._host)
+        if running is not None:
+            running.clear()
+            running.update(block)
+        else:
+            self._content_data.append(block)
+        if tool_call_id:
+            self._finished_tools.add(tool_call_id)
+        self.card.meta.setdefault("finished_tool_fingerprints", set()).add(
+            _tool_fingerprint(tool_name, arguments or {})
+        )
         self._push()
 
     def update_tool_streaming(self, tool_call_id: str, tool_name: str, partial_args: Optional[dict] = None):
-        if not tool_call_id:
+        if not tool_call_id or tool_call_id in self._finished_tools:
             return
-        preview, char_count, add_lines, del_lines = _tool_streaming_preview(
-            tool_name, partial_args, completed=False
+        self._active_thinking_block = None
+        if not isinstance(self._content_data, list):
+            self._content_data = [{"type": "text", "text": str(self._content_data or "")}]
+        preview, char_count, add_lines, del_lines = _tool_streaming_preview(tool_name, partial_args, completed=False)
+        item = self._streaming_tools.get(tool_call_id)
+        if item is None:
+            item = self._streaming_tools[tool_call_id] = {"type": "tool_streaming", "tool_call_id": tool_call_id}
+            self._content_data.append(item)
+        item.update(
+            {
+                "name": tool_name or "",
+                "preview": preview,
+                "char_count": char_count,
+                "add_lines": add_lines,
+                "del_lines": del_lines,
+                "completed": False,
+            }
         )
-        self._streaming_tools[tool_call_id] = {
-            "tool_name": tool_name or "",
-            "preview": preview,
-            "char_count": char_count,
-            "add_lines": add_lines,
-            "del_lines": del_lines,
-            "completed": False,
-        }
         self._push()
 
     def finish_streaming(self, history: bool = False, force_dock_off: bool = False, immediate: bool = True):
         self._streaming = False
         self._streaming_finished = True if not history else False
         self._is_history = bool(history)
-        self._streaming_tools.clear()
+        if self._streaming_tools:
+            self._content_data[:] = [b for b in self._content_data if b.get("type") != "tool_streaming"]
+            self._streaming_tools.clear()
         if self._footer_timer is not None:
             try:
                 self._footer_timer.stop()
             except Exception:
                 pass
         self._footer_stats_ts = 0.0
-        if self._elapsed_start is not None:
+        if self._elapsed_start is not None and "elapsed" not in self.card.meta:
             self.card.meta["elapsed"] = max(0.0, time.time() - self._elapsed_start)
         self._elapsed_start_time = None
         self._retrying = False
@@ -567,6 +637,8 @@ class TranscriptCardWidget(QObject):
         self._push()
 
     def start_elapsed_tracking(self):
+        self._last_text_time = None
+        self._gen_seconds = 0.0
         self._elapsed_start = time.time()
         self._elapsed_start_time = self._elapsed_start
         if self.role == "assistant":
@@ -583,6 +655,7 @@ class TranscriptCardWidget(QObject):
         self._push()
 
     def set_input_attachments(self, raw_text, paths, image_paths, content):
+        self._input_attachments = (raw_text, paths, image_paths, content)
         self._file_paths = [str(p) for p in (paths or []) if p]
         self._attachments = [{"path": p} for p in self._file_paths]
         self._user_text = raw_text if isinstance(raw_text, str) else None
@@ -613,7 +686,11 @@ class TranscriptCardWidget(QObject):
     def set_reasoning_content(self, content: str):
         if not isinstance(self._content_data, list):
             self._content_data = []
-        self._content_data.insert(0, {"type": "reasoning", "content": content or ""})
+        if self._content_data and self._content_data[0].get("type") == "reasoning":
+            self._content_data[0].pop("_pend", None)
+            self._content_data[0]["content"] = content or ""
+        elif content:
+            self._content_data.insert(0, {"type": "reasoning", "content": content})
         self._push()
 
     def set_html_direct(self, html: str):
@@ -632,25 +709,30 @@ class TranscriptCardWidget(QObject):
     def is_layout_height_settled(self) -> bool:
         return True
 
-    def ensure_inline_panel(self, *args, **kwargs):
-        return None
+    def ensure_inline_panel(self, panel_id: str, *, collapsed: bool = False):
+        if self.role != "assistant" or not panel_id:
+            return None
+        shell = self.native_shell()
+        return shell.ensure_inline_panel(panel_id, collapsed=collapsed) if shell is not None else None
 
-    def get_inline_panel(self, *args, **kwargs):
-        return None
+    def get_inline_panel(self, panel_id: str):
+        return self._shell.get_inline_panel(panel_id) if self._shell is not None else None
 
-    def push_inline_items(self, *args, **kwargs):
-        return None
+    def push_inline_items(self, panel_id: str, items):
+        if self.role != "assistant" or not items:
+            return 0
+        shell = self.native_shell()
+        return shell.push_inline_items(panel_id, items) if shell is not None else 0
 
-    def remove_inline_panel(self, *args, **kwargs):
-        return None
+    def remove_inline_panel(self, panel_id: str):
+        if self._shell is not None:
+            self._shell.remove_inline_panel(panel_id)
 
     def finish_tool_streaming(self, tool_call_id: str, tool_name: str, arguments: dict = None):
         item = self._streaming_tools.get(tool_call_id)
         if item is None:
             return
-        preview, char_count, add_lines, del_lines = _tool_streaming_preview(
-            tool_name, arguments, completed=True
-        )
+        preview, char_count, add_lines, del_lines = _tool_streaming_preview(tool_name, arguments, completed=True)
         if preview:
             item["preview"] = preview
             item["char_count"] = char_count
@@ -660,7 +742,9 @@ class TranscriptCardWidget(QObject):
         self._push()
 
     def remove_tool_streaming(self, tool_call_id: str):
-        if self._streaming_tools.pop(tool_call_id, None) is not None:
+        item = self._streaming_tools.pop(tool_call_id, None)
+        if item is not None:
+            self._content_data[:] = [b for b in self._content_data if b is not item]
             self._push()
 
     def set_intervention_mode(self, enabled: bool):
@@ -714,11 +798,28 @@ class TranscriptCardWidget(QObject):
         return None
 
     def refresh_theme(self):
+        if self._shell is not None:
+            self._shell.refresh_theme()
         self._footer_stats_ts = 0.0
         self._push()
 
     def refresh_identity(self) -> None:
-        return None
+        if self._shell is not None:
+            self._shell.refresh_identity()
+        try:
+            from app.core.infra.message_identity import resolve_for_message
+
+            session_id = str(getattr(self._host, "_current_session_id", "") or "")
+            self.card.identity = resolve_for_message(
+                self._source_message,
+                "user" if self.role == "user" else "assistant",
+                session_id=session_id,
+                team_agent=str(getattr(self._host, "_team_agent_name", "") or ""),
+                window_id=str(getattr(self._host, "_window_id", "") or ""),
+            ).to_dict()
+        except Exception:
+            pass
+        self._push()
 
     def refresh_welcome_data(
         self, recent_sessions=None, top_by_count=None, search_query: str = "", *args, **kwargs
@@ -738,6 +839,11 @@ class TranscriptCardWidget(QObject):
     def set_welcome_mode(self, mode: str, *, sync_tab: bool = True):
         self._welcome_mode = str(mode or "sessions")
         self._render_welcome()
+
+    def set_welcome_visible(self, visible: bool) -> None:
+        self._welcome_visible = bool(visible)
+        if self._welcome_visible:
+            self._push()
 
     def _welcome_tab_specs(self) -> list:
         specs = [("sessions", "会话")]
@@ -858,23 +964,63 @@ class TranscriptCardWidget(QObject):
 
     def append_history_blocks(self, blocks: list) -> None:
         if isinstance(blocks, list) and isinstance(self._content_data, list):
-            self._content_data.extend(blocks)
+            self._active_thinking_block = None
+            self._content_data.extend(dict(b) for b in blocks if isinstance(b, dict))
             self._push()
 
     def rerender_custom_blocks(self, plugin_name: str = "") -> bool:
         return False
 
     def update_todo_list(self, todos):
+        if self.role == "assistant" and (shell := self.native_shell()) is not None:
+            return shell.update_todo_list(todos)
         self.card.meta["todos"] = list(todos or [])
         self._push()
 
     def clear_todo_list(self):
+        if self._shell is not None:
+            return self._shell.clear_todo_list()
         if "todos" in self.card.meta:
             self.card.meta.pop("todos", None)
             self._push()
 
     def set_tool_progress_blocks(self, blocks):
         return None
+
+    def render_tool_body(self, tool_call_id: str) -> str:
+        """按需渲染折叠工具体，与旧 CodeWebViewer 的 tool_body 通道同源。"""
+        target = str(tool_call_id or "")
+        if not target:
+            return ""
+        block = next(
+            (
+                item
+                for item in self._content_data
+                if isinstance(item, dict)
+                and item.get("type") == "tool_result"
+                and str(item.get("tool_call_id") or "") == target
+            ),
+            None,
+        )
+        if block is None:
+            return ""
+        try:
+            from app.widgets.render_helpers import render_tool_block
+
+            return render_tool_block(
+                str(block.get("name") or ""),
+                block.get("arguments") if isinstance(block.get("arguments"), dict) else {},
+                result=str(block.get("result") or ""),
+                success=block.get("success"),
+                collapsed=True,
+                tool_call_id=target,
+                diff=str(block.get("diff") or ""),
+                echarts=block.get("echarts"),
+                lazy_body=False,
+                body_only=True,
+            )
+        except Exception:
+            return ""
 
     def is_user_reading_inside(self) -> bool:
         return False
