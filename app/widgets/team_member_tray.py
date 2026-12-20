@@ -551,18 +551,32 @@ class TeamMemberTray(QFrame):
         # 整张卡片对齐视口，只有横向滑动途中才会露出半张卡片。
         size = self._card_size
         room = max(1, self._width - 12 - (5 if pinned and count else 0))
-        leader_width = min(size.width(), self._leader_width + 12)
-        if count and room < leader_width + size.width():
-            leader_width = max(self._leader_width, room - size.width())
-            if room < 2 * self._leader_width:
-                leader_width = scale_icon_size(28) + 18
+        slots = count + (1 if pinned else 0)
+        min_width = scale_icon_size(28) + 18
         if pinned:
-            self.leader.setFixedSize(leader_width, size.height())
-            room = max(1, room - leader_width)
-        columns = max(1, min(count, room // size.width()))
-        cell_width = room // columns
-        if count <= columns:
-            cell_width = min(size.width() + 16, cell_width)
+            if count:
+                # leader 与成员卡统一宽度：放得下全部时统一到 min(标准卡宽, 均分宽)；
+                # 窄到最小可读宽仍放不下（成员很多）时保持标准卡宽横向滚动，
+                # 并让 leader 与单列成员卡平分可用宽（否则视口窄到放不下一张卡）。
+                target = size.width()
+                if room < slots * target:
+                    narrowed = room // slots
+                    target = narrowed if narrowed >= min_width else max(min_width, min(size.width(), room // 2))
+                self.leader.setFixedSize(target, size.height())
+                room = max(1, room - target)
+                columns = max(1, min(count, room // target))
+                cell_width = target
+            else:
+                leader_width = min(size.width(), self._leader_width + 12)
+                self.leader.setFixedSize(leader_width, size.height())
+                room = max(1, room - leader_width)
+                columns = 1
+                cell_width = min(size.width() + 16, room)
+        else:
+            columns = max(1, min(count, room // size.width()))
+            cell_width = room // columns
+            if count <= columns:
+                cell_width = min(size.width() + 16, cell_width)
         cell = QSize(cell_width, size.height())
         view = self.member_view
         if view.gridSize() != cell:

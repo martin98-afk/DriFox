@@ -389,8 +389,9 @@ def test_lru_recycle_degrades_when_all_batches_protected(monkeypatch):
     assert win._batch_cards[1] is not None and win._batch_cards[5] is not None
 
 
-def test_lru_recycle_never_unloads_viewport_batches():
+def test_lru_recycle_never_unloads_viewport_batches(monkeypatch):
     """降级淘汰不得碰视口内批次（distance == 0 即刻停止）。"""
+    monkeypatch.setenv("DRIFOX_RENDER_QUOTA_HARD", "0")
     win = _make_window()
     win._batch_cards = [[_card()] for _ in range(3)]
     win._rendered_card_count = 3
@@ -959,3 +960,35 @@ def test_idle_tail_prebuilds_nearby_reply_for_short_drag():
     win.chat_layout.indexOf.return_value = 0
     win._recycle_out_of_view_batches()
     win._render_message_to_card.assert_called_once_with(win._message_batch[:1], batch_offset=0, anchor_layout_index=0)
+
+
+def test_small_session_protection_band_respects_card_quota():
+    """小会话（批数 ≤ 保护带）保护带必须按配额裁剪，不能整段受保护。
+
+    复现：4 批 28 卡、视口在最后一批、quota=6。修复前 restore_win=3 把全部
+    4 批都判为受保护 → cand=0 → 所有卡片常驻（实测 26 个视图 3.4GB）。
+    修复后保护带按「视口外已渲染卡 ≤ 配额余额」裁剪到 0，离屏批次必须卸载。
+    """
+    win = _make_window()
+    win._batch_cards = [[_card(idx=b * 7 + i) for i in range(7)] for b in range(4)]
+    win._rendered_card_count = 28
+    win._effective_max_rendered_cards = lambda: 6
+    win._resolve_viewport_range = lambda vp=None: (3, 3)
+    win._batch_fully_rendered = lambda cards: True
+    win._batch_is_streaming_or_welcome = lambda idx: False
+    win._incremental_visible_batch_count = 8
+    win._virtual_scroll_buffer = 1
+    unloaded = []
+
+    def _fake_unload(idx, force=False):
+        win._batch_cards[idx] = None
+        unloaded.append(idx)
+        win._rendered_card_count -= 7
+        return 0
+
+    win._unload_batch = _fake_unload
+    win._recycle_lru_batches()
+
+    assert 3 not in unloaded, "视口批次不得卸载"
+    assert sorted(unloaded) == [0, 1, 2], f"视口外批次必须按配额卸载，实际 {unloaded}"
+    assert win._rendered_card_count == 7, "只剩视口批次的 7 张卡"

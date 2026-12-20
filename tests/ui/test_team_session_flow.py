@@ -195,3 +195,102 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
             pass
         tm_mod.TeamManager.reset_instance()
         ConversationService.get_instance()
+
+
+def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp_path, monkeypatch):
+    """团队会话的窗口级角色/权限不得泄漏到普通会话（切回存活 runner / 新建会话）。"""
+    import app.widgets.common_dialogs as dialogs_mod
+    from app.core.conversation.agent import Agent
+    from app.core.conversation.service import ConversationService
+    from app.core.team import team_manager as tm_mod
+
+    tm = ui_app["tm"]
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+
+    am = mw.backend.agent_manager
+    # leader 的 permission 全 deny（只留团队工具）——与真实模板一致，泄漏时普通会话 tools 全被禁
+    am._agents["leader"] = Agent(
+        name="leader",
+        description="leader",
+        mode="all",
+        permission={
+            "question": "allow",
+            "team_manage": "allow",
+            "team_task": "allow",
+            "team_send_message": "allow",
+            "update_handoff": "allow",
+            "timer": "allow",
+            "*": "deny",
+        },
+    )
+    for n in ("plan", "build", "review"):
+        am._agents[n] = Agent(name=n, description=n, mode="all", permission={"*": "allow"})
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(am._agents.values()))
+
+    try:
+        # 普通会话（已落库 + 活跃 runner）：切回走历史加载主路径，
+        # _track_ui_session 会立刻拿到非空 engine（团队角色残留的触发条件）
+        mw._create_new_session()
+        qtbot.wait(50)
+        normal_sid = mw._current_session_id
+        mw.history_manager.save_session(
+            [{"role": "user", "content": "你好"}],
+            title="普通会话",
+            session_id=normal_sid,
+            project="默认项目",
+        )
+        mw.backend.bind_ui_session(normal_sid, mw.session_manager.get_current_session(), create=True)
+        assert mw.backend.session_runner(normal_sid) is not None
+
+        ctrl = mw._tool_permission_controller
+        assert ctrl.get_active_agent_name() is None
+        assert mw._current_agent != "leader"
+
+        # 加载团队 → 切到 leader 会话：窗口级角色/权限被团队角色接管
+        mw._handle_team_load("default-team")
+        qtbot.wait(50)
+        assert mw._current_agent == "leader"
+        assert ctrl.get_active_agent_name() == "leader"
+        # 团队角色是会话级的：不得残留窗口级暂存切换（否则会把普通会话翻回 leader）
+        assert getattr(mw, "_pending_agent_switch", None) is None
+
+        # 切回有活跃 runner 的普通会话：角色/权限必须恢复用户态
+        tm._bind_session(normal_sid)
+        qtbot.wait(50)
+        assert mw._current_agent == "build", f"普通会话角色被团队泄漏，实际 {mw._current_agent}"
+        assert mw.backend._ui_agent == "build"
+        assert ctrl.get_active_agent_name() is None, "普通会话工具权限未恢复用户态"
+        assert mw._team_run_id == "" and mw._team_agent_name == ""
+        runner = mw.backend.session_runner(normal_sid)
+        assert getattr(runner.engine, "_current_agent", None) == "build"
+        assert ctrl.get_toggles().get("read") is True, "普通会话工具开关不应被 leader 的 * deny 覆盖"
+
+        # 团队会话 → 新建会话：同样恢复默认角色与用户权限
+        leader_sid = next(m["window_id"] for m in tmgr.get_members() if m["agent_name"] == "leader")
+        tm._bind_session(leader_sid)
+        qtbot.wait(50)
+        assert mw._current_agent == "leader" and ctrl.get_active_agent_name() == "leader"
+        mw._create_new_session()
+        qtbot.wait(50)
+        assert mw._current_agent == "build"
+        assert mw.backend._ui_agent == "build"
+        assert ctrl.get_active_agent_name() is None
+        assert mw._team_run_id == "" and mw._team_agent_name == ""
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        ConversationService.get_instance()

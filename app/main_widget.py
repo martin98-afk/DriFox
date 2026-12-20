@@ -1043,12 +1043,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     # 工具热重载风险通知：进程级注册标记（多窗口只注册一次 listener）
     _tool_reload_notice_registered: bool = False
 
-    # 团队模板：新建窗口延后 join team 的延迟（ms），等 backend 初始化完成
-    # TODO: 根据用户机器性能动态调整此值
+    # 团队模板加载延迟（ms）：会话化后成员会话同步创建，仅保留常量供历史引用/测试
     _TEMPLATE_JOIN_DELAY_MS: int = 300
-    # 团队 join 就绪轮询：backend 未就绪时的重试上限与间隔（C4）
-    # 30×50ms=1500ms 上限：给 UI 补注册更多机会；重试循环已有
-    # _is_destroyed 守卫 + E3 计数收口，无风险
+    # 团队 join 就绪轮询间隔（历史窗口模型常量，会话化后不再使用）
     _TEAM_JOIN_MAX_RETRIES: int = 30
     _TEAM_JOIN_RETRY_INTERVAL_MS: int = 50
 
@@ -3317,17 +3314,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             logger.exception("Failed to auto-save current session before creating a branched session")
 
-        # 停止当前对话并清理（UI 主线程：短超时预算，防 Stop hook 拖死界面）
-        if self._is_streaming and self.backend.chat_engine:
+        # [统一会话] 流式保护：被分支的会话正在运行时不得打断它——旧会话转后台
+        # （无头）继续跑，事件照常进统一服务，切回由 _resume_session_stream_ui
+        # 恢复；这里只复位本窗口的流式展示状态（与 _create_new_session /
+        # _switch_to_session_by_id 同口径）。仅当旧流程无统一 runner（不在运行）
+        # 才保留原 stop/cleanup 兜底。
+        _prev_sid = str(getattr(self, "_current_session_id", "") or "")
+        _keep_prev_stream = bool(_prev_sid and self._session_is_running(_prev_sid))
+        if _keep_prev_stream:
+            self._set_ai_state("idle")
+            self._is_streaming = False
+            self._toggle_send_stop(False)
+        elif self._is_streaming and self.backend.chat_engine:
+            # 停止当前对话并清理（UI 主线程：短超时预算，防 Stop hook 拖死界面）
             self.backend.stop_streaming(timeout_ms=500)
             self._is_streaming = False
             self._toggle_send_stop(False)
         elif self.backend.chat_engine:
             # 即使不在流式输出，也要清理 worker
             self.backend.cleanup_worker()
+        # 旧会话的审批/提问等待浮层不得留在分支会话上（切回时由服务快照重建）
+        try:
+            self._dismiss_pending_overlay_cards()
+        except Exception as exc:  # noqa: BLE001 - 收卡失败不拦分支会话
+            logger.debug(f"[UnifiedSession] 分支会话收起等待浮层失败: {exc}")
+        # 🛡️ 标记会话切换：旧会话后台流的迟到回调不得写入新分支会话
+        self._session_switched = True
 
-        # 切换会话前彻底清理卡片
-        self._cache_current_session_cards()
+        # 离开当前会话：运行中会话驻留卡片树（切回零重建），否则走原销毁链
+        self._park_or_cache_current_session_cards()
         # 清空批量渲染索引，防止虚拟滚动定时器触发的回收访问已移出布局的旧卡片
         self._batch_cards = []
         self._message_batch = []
@@ -3339,7 +3354,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self.backend.tool_executor:
             self.backend.reset_session_state()
         session = self.backend.create_session()
-        session.messages = messages
+        # 深拷贝隔离：源会话后台流式会继续写入其消息 dict，浅拷贝会串改分支快照
+        session.messages = copy.deepcopy(messages)
         session.name = name
         session.topic_summary = name  # 同步 topic_summary，避免 _display_current_session 覆盖 title_edit
         # 记录分支所属项目(走 metadata 而非新增字段,保持核心数据模型不变)
@@ -3365,6 +3381,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.backend.bind_ui_session(session.session_id, session)
         except Exception as exc:  # noqa: BLE001 - 绑定失败不拦分支会话
             logger.warning(f"[UnifiedSession] 分支会话绑定 UI 失败: {exc}")
+        # 分支会话是普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
+        self._restore_normal_session_context()
         self._load_agent_list()
 
         # 清空聊天区域
@@ -12271,13 +12289,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._pending_agent_switch = None
         self._on_agent_changed(pending)
 
-    def _on_agent_changed(self, agent_name: str, skip_welcome: bool = False):
+    def _on_agent_changed(self, agent_name: str, skip_welcome: bool = False, defer: bool = True):
         """智能体切换处理
 
         Args:
             agent_name: 目标智能体名
             skip_welcome: True 时跳过欢迎卡片重建（批量解散场景：窗口即将
                 关闭，重建 QWebEngineView 100-500ms/窗口纯属浪费）。
+            defer: 引擎未就绪时是否暂存到窗口级 _pending_agent_switch。窗口级
+                暂存只服务用户默认智能体；团队会话角色是会话级的，传 False，
+                否则残留的团队角色会在切回普通会话时把会话角色重新翻回团队角色。
         """
         if getattr(self, "_is_destroyed", False):
             return
@@ -12287,11 +12308,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 批4 4-0a：引擎未就绪（ChatEngine 延迟创建中）不再静默丢弃切换，
             # 暂存后由队列 apply_pending_agent 任务在 create_engines(N18) 完成
             # 后补执行（保序对 O8：create_engines → apply_pending_agent）。
-            self._pending_agent_switch = agent_name
+            if defer:
+                self._pending_agent_switch = agent_name
             return
 
         logger.info(f"[_on_agent_changed] Switching from {self._current_agent} to {agent_name}")
 
+        self._pending_agent_switch = None
         self._current_agent = agent_name
         self.backend.switch_agent(agent_name)
         self._update_agent_status(agent_name)
@@ -12544,10 +12567,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
-        # 团队会话化：新建会话 = 普通对话，清窗口投影团队标记（成员身份随会话走）
-        self._team_agent_name = ""
-        self._team_name = ""
-        self._team_run_id = ""
+        # 团队会话化：新建会话 = 普通对话（团队投影/角色/权限在绑定引擎后恢复）
         # 输入框草稿按会话隔离：新会话无草稿则清空，已有草稿则恢复
         self._restore_input_draft_for_session(session.session_id)
         # [并发] 排队消息按 session_id 归属：切走不清（旧会话后台流结束自动续发），
@@ -12559,6 +12579,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.backend.bind_ui_session(session.session_id, session)
         except Exception as exc:  # noqa: BLE001 - 绑定失败不拦新建会话
             logger.warning(f"[UnifiedSession] 新建会话绑定 UI 失败: {exc}")
+        # 普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
+        self._restore_normal_session_context()
         if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
             host._sync_team_tray()
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
@@ -12689,7 +12711,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             if _sess_agent:
                 if self.__dict__.get("_current_agent", "") != _sess_agent:
-                    self._on_agent_changed(_sess_agent)
+                    self._on_agent_changed(_sess_agent, defer=False)
             else:
                 self._apply_pending_agent_switch()
         except Exception:  # noqa: BLE001
@@ -14467,7 +14489,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _restore_window_batches(self) -> int:
         """回收保护用较宽的一侧，避免预建的页面被同一轮卸载。"""
-        return max(1, *self._restore_batch_margins(*self._resolve_viewport_range()))
+        return max(*self._restore_batch_margins(*self._resolve_viewport_range()))
 
     def _restore_batch_margins(self, vp_start: int, vp_end: int) -> tuple[int, int]:
         """分别覆盖视口上下各 1.5 屏，同时在回收缓冲区内留出淘汰余量。"""
@@ -14481,27 +14503,82 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except (AttributeError, RuntimeError, TypeError, ValueError):
             viewport_h = 0
         if viewport_h <= 0:
-            fallback = max(1, limit // 2)
-            return fallback, fallback
-        need_px = int(viewport_h * 1.5)
+            span_up = span_down = max(1, limit // 2)
+        else:
+            need_px = int(viewport_h * 1.5)
+            # 上方：从 vp_start 向上累加
+            span_up = 0
+            acc = 0
+            idx = vp_start - 1
+            while idx >= 0 and acc < need_px and span_up < limit:
+                acc += self._batch_height_estimate(idx)
+                span_up += 1
+                idx -= 1
+            # 下方：从 vp_end 向下累加
+            span_down = 0
+            acc = 0
+            idx = vp_end + 1
+            total = len(getattr(self, "_batch_cards", []) or [])
+            while idx < total and acc < need_px and span_down < limit:
+                acc += self._batch_height_estimate(idx)
+                span_down += 1
+                idx += 1
 
-        # 上方：从 vp_start 向上累加
-        span_up = 0
-        acc = 0
-        idx = vp_start - 1
-        while idx >= 0 and acc < need_px and span_up < limit:
-            acc += self._batch_height_estimate(idx)
-            span_up += 1
-            idx -= 1
-        # 下方：从 vp_end 向下累加
-        span_down = 0
-        acc = 0
-        idx = vp_end + 1
-        total = len(getattr(self, "_batch_cards", []) or [])
-        while idx < total and acc < need_px and span_down < limit:
-            acc += self._batch_height_estimate(idx)
-            span_down += 1
-            idx += 1
+        # 配额预算：视口外保留的已渲染卡数不得超过配额余额（上下共享）。
+        # 保护带只按批数算时，小会话（批数 ≤ 保护带）会整段受保护 → 配额
+        # 永不生效（实测 4 批 26 卡全部常驻）。按「离视口由近到远」纳入，
+        # 预算用尽后更远的批次不再预建/保护。
+        try:
+            quota = int(self._effective_max_rendered_cards())
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            quota = 0
+        if quota > 0:
+            batches = self.__dict__.get("_batch_cards") or []
+            vp_cards = 0
+            for idx in range(vp_start, vp_end + 1):
+                if 0 <= idx < len(batches) and batches[idx]:
+                    for card in batches[idx]:
+                        try:
+                            vp_cards += _rendered_web_pages(card)
+                        except (RuntimeError, TypeError):
+                            pass
+            budget = max(0, quota - vp_cards)
+            used = 0
+            keep_up = 0
+            keep_down = 0
+            for step in range(1, max(span_up, span_down) + 1):
+                if step <= span_up:
+                    idx = vp_start - step
+                    cards = batches[idx] if 0 <= idx < len(batches) else None
+                    n = 0
+                    if cards:
+                        for card in cards:
+                            try:
+                                n += _rendered_web_pages(card)
+                            except (RuntimeError, TypeError):
+                                pass
+                    if used + n <= budget:
+                        used += n
+                        keep_up = step
+                    else:
+                        span_up = min(span_up, step - 1)
+                if step <= span_down:
+                    idx = vp_end + step
+                    cards = batches[idx] if 0 <= idx < len(batches) else None
+                    n = 0
+                    if cards:
+                        for card in cards:
+                            try:
+                                n += _rendered_web_pages(card)
+                            except (RuntimeError, TypeError):
+                                pass
+                    if used + n <= budget:
+                        used += n
+                        keep_down = step
+                    else:
+                        span_down = min(span_down, step - 1)
+            span_up = keep_up
+            span_down = keep_down
 
         return span_up, span_down
 
@@ -14790,8 +14867,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             waiting_for_height |= not fully
             dist = self._batch_distance(idx, vp_range)
             try:
+                in_viewport = vp_range is not None and vp_range[0] <= idx <= vp_range[1]
                 protected = (
-                    dist <= restore_win or (scrolling and not fully) or self._batch_must_stay_loaded(idx)
+                    in_viewport
+                    or (restore_win > 0 and dist <= restore_win)
+                    or (scrolling and not fully)
+                    or self._batch_must_stay_loaded(idx)
                 )
             except (RuntimeError, TypeError):
                 protected = True
@@ -17729,6 +17810,44 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
 
+    def _restore_normal_session_context(self):
+        """普通会话上下文：清窗口团队投影，恢复用户工具权限与默认智能体（幂等）。
+
+        单窗口化下 controller / _ui_agent / _current_agent 是窗口级的，团队会话的
+        角色与权限（leader 等角色 permission 多为 "*": deny）会覆盖它们；离开团队
+        会话（切历史会话 / 新建会话 / 分支 / 内存在册兜底路径）必须显式恢复。
+        """
+        had_team = bool(
+            self.__dict__.get("_team_run_id")
+            or self.__dict__.get("_team_name")
+            or self.__dict__.get("_team_agent_name")
+        )
+        self._team_run_id = ""
+        self._team_name = ""
+        self._team_agent_name = ""
+        if had_team:
+            try:
+                self._refresh_team_ui(is_team=False)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            _ctrl = self.__dict__.get("_tool_permission_controller")
+            if _ctrl is not None and _ctrl.is_agent_active():
+                _ctrl.restore_user()
+        except Exception:  # noqa: BLE001
+            logger.exception("[TeamMarkers] 恢复用户工具权限失败")
+        try:
+            default_agent = Settings.get_instance().llm_primary_agent.value or "build"
+            if self.backend and not self.backend.get_agent(default_agent):
+                agents = self.backend.get_primary_agents()
+                default_agent = agents[0].name if agents else default_agent
+            if self.__dict__.get("_current_agent", "") != default_agent:
+                self._on_agent_changed(default_agent)
+            elif self.backend and getattr(self.backend, "_ui_agent", "") != default_agent:
+                self.backend.switch_agent(default_agent)
+        except Exception:  # noqa: BLE001
+            logger.exception("[TeamMarkers] 恢复默认智能体失败")
+
     def _sync_team_markers_from_record(self, session_record: Dict):
         """从会话记录同步当前会话的团队身份（F4 公共逻辑，两个加载路径共用）
 
@@ -17799,40 +17918,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     logger.exception(f"[TeamMarkers] 补应用成员工具权限失败: {self._team_agent_name}")
                 try:
                     if self.__dict__.get("_current_agent", "") != self._team_agent_name:
-                        self._on_agent_changed(self._team_agent_name)
+                        self._on_agent_changed(self._team_agent_name, defer=False)
                 except Exception:
                     logger.exception(f"[TeamMarkers] 补切换引擎角色失败: {self._team_agent_name}")
         else:
             # 普通会话：清空投影标记与会话团队身份（成员身份随会话走）
-            if self.__dict__.get("_team_run_id") or self.__dict__.get("_team_agent_name"):
-                self._team_run_id = ""
-                self._team_name = ""
-                self._team_agent_name = ""
-                try:
-                    self._refresh_team_ui(is_team=False)
-                except Exception:  # noqa: BLE001
-                    pass
-                # 离开团队会话回普通会话：恢复用户默认智能体与工具权限
-                try:
-                    _ctrl = self.__dict__.get("_tool_permission_controller")
-                    if _ctrl is not None:
-                        _ctrl.restore_user()
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    default_agent = Settings.get_instance().llm_primary_agent.value or "build"
-                    if not self.backend.get_agent(default_agent):
-                        agents = self.backend.get_primary_agents()
-                        default_agent = agents[0].name if agents else "build"
-                    if self.__dict__.get("_current_agent", "") != default_agent:
-                        self._on_agent_changed(default_agent)
-                    else:
-                        try:
-                            self.backend.switch_agent(default_agent)
-                        except Exception:  # noqa: BLE001
-                            pass
-                except Exception:  # noqa: BLE001
-                    logger.exception("[TeamMarkers] 恢复默认智能体失败")
+            self._restore_normal_session_context()
             if session_obj is not None:
                 try:
                     if (getattr(session_obj, "metadata", None) or {}).get("team"):
@@ -21363,6 +21454,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             for i, session in enumerate(self.session_manager.get_all_sessions()):
                 if session.session_id == session_id:
                     self.backend.switch_session(i)
+                    # 同步团队上下文：未落库会话同样要走标记同步，否则从团队会话
+                    # 切过来会残留成员角色/权限（普通会话恢复用户权限与默认智能体）
+                    _fb_rec = {"session_id": session_id}
+                    try:
+                        from app.core.team.team_manager import session_team_meta
+
+                        _fb_meta = session_team_meta(session)
+                        if _fb_meta:
+                            _fb_rec.update(
+                                team_run_id=_fb_meta.get("run_id", ""),
+                                team_name=_fb_meta.get("name", ""),
+                                agent_name=_fb_meta.get("agent", ""),
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._sync_team_markers_from_record(_fb_rec)
                     self._display_current_session(history_first_paint=True)
                     self._resume_session_stream_ui(session_id)
                     self._release_inactive_session_messages()
@@ -23681,12 +23788,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._focus_input_if_active()
 
-        # 已退出团队的窗口：本轮结束后自动关闭标签页（流式中不能立刻销毁，
-        # 否则 worker 执行工具期间窗口对象树被删）。延后到下一 tick 执行，
-        # 保证本回调栈完整退出。
-        if getattr(self, "_pending_close_after_leave", False):
-            QTimer.singleShot(0, self._close_tab_after_leave)
-
         # 插件登记的动作（停流/新建/发消息）：本轮真正结束，主线程按序执行。
         # 放最后：drain 里新建会话会切走当前会话，避免旧会话的续发调度落在新会话上
         # （排队消息本身按 session_id 归属，切会话不丢不清）。
@@ -23928,20 +24029,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._handle_team_leave(silent=True)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team_leave] 实时退出 UI 失败: {e}")
-
-    def _close_tab_after_leave(self):
-        """关闭已退出团队的窗口标签页（流式结束后或空闲时调用）。"""
-        self._pending_close_after_leave = False
-        if getattr(self, "_is_destroyed", False):
-            return
-        try:
-            tm_win = TabManagerWindow.get_instance()
-            if tm_win is not None:
-                tm_win.remove_window(self)
-            else:
-                self.close()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[team_leave] 自动关闭标签页失败: {e}")
 
     def _session_in_window(self, session_id: str) -> bool:
         """目标会话是否属于本窗口（含统一会话的后台会话，不必是当前会话）。
