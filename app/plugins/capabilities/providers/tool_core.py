@@ -359,13 +359,16 @@ def register(registry) -> None:
             if not target_sid and target_wid == wid:
                 target_sid = _active_tool_session_id(host)
             target_backend = backend
-            if target_wid != wid or (backend is None and str(mode).strip().lower() in ("hook", "skip")):
+            if target_wid != wid or target_backend is None:
                 # 定时器只提供 window_id；判忙与 hook 注入都必须使用目标窗口 backend。
                 target_win = _resolve_window_by_id(target_wid)
-                target_backend = getattr(target_win, "backend", None) if target_win is not None else None
+                if target_wid != wid and target_win is None:
+                    return False
+                if target_wid != wid or target_backend is None:
+                    target_backend = getattr(target_win, "backend", None) if target_win is not None else None
 
             if target_sid:
-                if not str(text or "").strip():
+                if not str(text or "").strip() or target_backend is None:
                     return False
                 owns = getattr(target_backend, "owns_session", None)
                 if callable(owns):
@@ -397,9 +400,7 @@ def register(registry) -> None:
                                 hook_queue,
                                 {
                                     "role": "user",
-                                    "content": _format_hook_output(
-                                        event, str(text), wrap_system_reminder=False
-                                    ),
+                                    "content": _format_hook_output(event, str(text), wrap_system_reminder=False),
                                     "_hook_event": event,
                                     "_hook_injected": True,
                                     "_delivery_session_id": target_sid,

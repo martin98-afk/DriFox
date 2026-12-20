@@ -160,7 +160,7 @@ class TestReceiverRoutesByWindow:
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
         ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s-gone", "session", "w1")
-        svc.switch_to_worktree.assert_called_once_with(win1, "D:/wt", scope="session")
+        svc.switch_to_worktree.assert_called_once_with(win1, "D:/wt", scope="session", session_id="s-gone")
 
     def test_falls_back_to_session(self, ui_module, monkeypatch):
         """无 window_id 时回退会话查找（旧调用方兼容）。"""
@@ -169,7 +169,7 @@ class TestReceiverRoutesByWindow:
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
         ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s2", "session", "")
-        svc.switch_to_worktree.assert_called_once_with(win2, "D:/wt", scope="session")
+        svc.switch_to_worktree.assert_called_once_with(win2, "D:/wt", scope="session", session_id="s2")
 
     def test_unknown_locator_aborts(self, ui_module, monkeypatch):
         """两者都定位不到 → 放弃切换，不碰活跃窗口。"""
@@ -214,7 +214,9 @@ class TestReceiverRoutesByWindow:
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
         ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s-gone", "project", "w1", "项目B")
-        svc.switch_to_worktree.assert_called_once_with(win1, "D:/wt", scope="project", project="项目B")
+        svc.switch_to_worktree.assert_called_once_with(
+            win1, "D:/wt", scope="project", session_id="s-gone", project="项目B"
+        )
 
     def test_receiver_resolves_project_from_session(self, ui_module, monkeypatch):
         """project 缺省时按 session_id 解析发起会话项目（不依赖窗口当前项目）。"""
@@ -237,7 +239,7 @@ class TestReceiverRoutesByWindow:
         monkeypatch.setattr(ui_module, "_resolve_tab_manager", lambda: tm)
         svc = Mock()
         ui_module._SwitchReceiver(svc).on_switch_requested("D:/wt", "s1", "project", "w1")
-        svc.switch_to_worktree.assert_called_once_with(win1, "D:/wt", scope="project")
+        svc.switch_to_worktree.assert_called_once_with(win1, "D:/wt", scope="project", session_id="s1")
 
 class TestListCurrentWorktree:
     """回归：worktree 建在主仓库 .worktrees/ 下，list 的前缀判定会误标主仓库。"""

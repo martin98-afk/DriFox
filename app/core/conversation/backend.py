@@ -1707,6 +1707,12 @@ class ChatBackend(QObject):
             if isinstance(raw_meta, dict)
             else {}
         )
+        project = self.get_session_project(sid)
+        worktree_path = (
+            str(raw_meta.get("worktree_path") or "")
+            if isinstance(raw_meta, dict) and "worktree_path" in raw_meta
+            else None
+        )
         try:
             updated = hm.update_session_by_id(
                 sid,
@@ -1714,10 +1720,11 @@ class ChatBackend(QObject):
                 compaction_state=compaction_state,
                 compaction_cache=compaction_cache,
                 system_prompt=system_prompt,
+                project=project,
+                worktree_path=worktree_path,
                 metadata=metadata,
             )
             if not updated:
-                project = self.get_session_project(sid)
                 existing = None
                 try:
                     existing = hm.get_session_by_session_id(sid, cache_messages=False)
@@ -1725,10 +1732,9 @@ class ChatBackend(QObject):
                     pass
                 if existing and existing.get("project"):
                     project = str(existing["project"])
-                worktree_path = ""
-                if existing:
+                if worktree_path is None and existing:
                     worktree_path = str(existing.get("worktree_path") or "")
-                elif isinstance(raw_meta, dict):
+                elif worktree_path is None and isinstance(raw_meta, dict):
                     worktree_path = str(raw_meta.get("worktree_path") or "")
                 save_kwargs = {
                     "title": title,
@@ -1739,7 +1745,7 @@ class ChatBackend(QObject):
                     "project": project,
                     "metadata": metadata,
                 }
-                if worktree_path:
+                if worktree_path is not None:
                     save_kwargs["worktree_path"] = worktree_path
                 hm.save_session(messages, **save_kwargs)
         except Exception as exc:  # noqa: BLE001 - 持久化失败只记日志

@@ -20782,7 +20782,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # （事件照常发布到统一服务与活动表 + 无头落盘），切回时由
         # _resume_session_stream_ui 重挂 UI 回调并重建流式卡片状态。
         # 这里只复位本窗口的流式展示状态（旧会话引擎保持运行）。
+        current_session = self.session_manager.get_current_session() if self.session_manager else None
+        current_sid = str(getattr(current_session, "session_id", "") or self._current_session_id or "")
         was_streaming = bool(self._is_streaming)
+        if current_sid and not was_streaming:
+            try:
+                runner = self.backend.session_runner(current_sid)
+                was_streaming = bool(getattr(runner, "busy", False))
+                if not was_streaming:
+                    snapshot = self.backend.session_snapshot(current_sid) or {}
+                    was_streaming = bool(snapshot.get("running"))
+            except Exception:  # noqa: BLE001 - UI flag remains the fallback
+                pass
         if self._is_streaming or self._ai_state != "idle":
             self._set_ai_state("idle")
             self._is_streaming = False
@@ -23335,8 +23346,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """目标会话是否属于本窗口（含统一会话的后台会话，不必是当前会话）。
 
         单窗口化后切走的会话不在 session_manager 当前位/会话表里（set_current_session
-        覆盖当前位），需再经 backend 会话表 / runner / 历史记录识别，否则后台会话
-        的定向发送（定时器、排队续发）会被当成串台丢弃。
+        覆盖当前位），需再经 backend 会话表、runner 或 backend 归属记录识别，否则
+        后台会话的定向发送（定时器、排队续发）会被当成串台丢弃。
         """
         sid = str(session_id or "")
         if not sid:

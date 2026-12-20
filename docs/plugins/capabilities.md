@@ -184,7 +184,7 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `session.manage` | **high** | 切换 / 新建当前会话（加载历史会话、清空开新会话） |
 | `session.interrupt` | medium | 停止当前流式输出（入队，本轮结束后执行） |
 | `session.new` | medium | 新建会话（入队，停流后执行） |
-| `session.send` | medium | 发消息驱动一轮对话（`mode`: queue 排队 / skip 目标会话忙或已有排队请求时拒绝 / hook 目标会话流式中注入当前轮；`ephemeral` 不写会话、不渲染气泡；`window_id` 可定向到指定窗口） |
+| `session.send` | medium | 发消息驱动一轮对话，支持 queue 排队、skip 在目标会话忙或已有待处理请求时拒绝、hook 在目标会话流式中注入当前轮，ephemeral 不写会话且不渲染气泡，window_id 可定向到指定窗口 |
 
 > `session.list` 与 `session.history` 不是一回事：前者是**当前窗口内存里的活跃会话对象**（`host.session_manager.sessions`），后者是 `HistoryManager` 的**跨会话落库记录**（含归档、项目归属、团队 run_id）。取历史面板数据必须用 `session.history`。
 
@@ -192,7 +192,7 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 
 > `session.interrupt` / `session.new` / `session.send` 从工具线程调用时先登记到按 `window_id` 隔离的动作队列，避免工具在自己的 worker 中同步停流。前台会话的动作等当前 worker 安全收尾后执行；定向到后台会话的发送由主线程转交给该会话 runner，不切换前台视图。缺少有效窗口 ID 时拒绝写入。
 >
-> `session.send` 的 `mode` 参数按目标会话执行：`queue`（默认）进入该会话的请求队列；`skip` 在目标会话正在运行或已有待处理请求时返回 False；`hook` 在目标会话流式中经 `_hook_message_queue` 静默注入当前轮（worker 后续消费，不建卡不打断），空闲时降级为普通发送。忙状态同时读取目标 runner 与 ConversationService 的运行及排队快照。
+> `session.send` 的 `mode` 按目标会话执行。queue 默认进入该会话的请求队列。skip 在目标会话正在运行或已有待处理请求时返回 False。hook 在目标会话流式中经 `_hook_message_queue` 静默注入当前轮，worker 后续消费且不建卡、不打断。目标会话空闲时 hook 降级为普通发送。忙状态读取目标 runner 和 ConversationService 的运行及排队快照。
 
 能力池消息实际开启新一轮并写入会话时，会分配持久的 `_turn_id`。子智能体完成通知和定时器触发的消息同样可以在历史刻度定位、撤销和查看本轮文件更改。流式中的 hook 投递归入正在进行的轮次。
 >
