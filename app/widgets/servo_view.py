@@ -501,13 +501,15 @@ class _ChatServoProcess(_ServoProcess):
         profile.remove()
         if sip.isdeleted(self):
             return
-        if not self.views:
-            if self.remote:
-                self._idle_close.start(self._IDLE_CLOSE_MS)
-            else:
-                self.close_view()
-        elif not self.retiring and self.state() == QProcess.Running:
+        if not self.views and not self.remote:
+            self.close_view()
+            return
+        # 空闲复用窗口内重建时进程不会退出，最后一个视图此时也必须通知宿主关闭，
+        # 否则旧 HostView 一直留在共享宿主里，反复销毁重建内存线性增长。
+        if not self.retiring and self.state() == QProcess.Running:
             self.write(json.dumps({"command": "close_view", "view_id": view_id}).encode() + b"\n")
+        if not self.views:
+            self._idle_close.start(self._IDLE_CLOSE_MS)
 
     def _live_views(self):
         for weak_view in list(self.views.values()):

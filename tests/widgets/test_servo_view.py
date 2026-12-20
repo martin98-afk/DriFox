@@ -694,3 +694,34 @@ def test_chat_servo_owner_is_shared_across_windows(qapp, monkeypatch):
     assert servo_view.chat_servo_owner(second) is owner
     monkeypatch.setenv("DRIFOX_SHARED_SERVO", "0")
     assert servo_view.chat_servo_owner(first) is None
+
+
+def test_shared_remote_process_closes_last_view_before_idle_reuse(qapp, tmp_path):
+    """最后一个视图销毁后 5s 内重建会复用宿主进程，旧视图必须已发 close_view。"""
+    import json
+
+    from PyQt5.QtCore import QObject
+    from app.widgets.servo_view import _ChatServoProcess
+
+    profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
+    process = _ChatServoProcess(profile, remote=True)
+    writes = []
+    process.state = lambda: QProcess.Running
+    process.write = lambda data: writes.append(json.loads(data)) or len(data)
+
+    views = [QObject(), QObject()]
+    for view in views:
+        view._profile = profile
+    view_ids = [process.attach(view) for view in views]
+    try:
+        process.detach(view_ids[0], profile)
+        assert writes == [{"command": "close_view", "view_id": view_ids[0]}]
+        assert not process._idle_close.isActive()
+
+        process.detach(view_ids[1], profile)
+        assert writes[-1] == {"command": "close_view", "view_id": view_ids[1]}
+        assert process._idle_close.isActive()
+    finally:
+        process._idle_close.stop()
+        process.retiring = True
+        process.deleteLater()
