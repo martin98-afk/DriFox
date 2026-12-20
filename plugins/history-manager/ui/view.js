@@ -400,7 +400,13 @@ function setRowState(node, b, parts, item) {
         parts.state = item.state;
         if (parts.stateBadge) { parts.stateBadge.remove(); parts.stateBadge = null; }
         const badge = stateBadge(item.state);
-        if (badge) { b.insertBefore(badge, parts.caption); parts.stateBadge = badge; }
+        if (badge) {
+            if (parts.side) parts.side.insertBefore(badge, parts.time);
+            else b.append(badge);
+            parts.stateBadge = badge;
+        }
+        // 运行中（有状态徽标）不显示右侧时间
+        if (parts.side) parts.side.classList.toggle('has-state', !!badge);
     }
     const selected = !!item.selected;
     if (parts.selected !== selected) {
@@ -549,8 +555,8 @@ function toggleProjectFold(project) {
 
 function chatActions(item) {
     const box = el('div', 'chat-actions');
-    const add = (label, glyph, action) => {
-        const btn = el('button', 'row-action');
+    const add = (label, glyph, action, extra) => {
+        const btn = el('button', 'row-action' + (extra ? ' ' + extra : ''));
         btn.type = 'button';
         btn.title = label;
         btn.setAttribute('aria-label', label);
@@ -567,7 +573,8 @@ function chatActions(item) {
     } else {
         add(item.pinned ? '取消置顶' : '置顶', 'pin',
             () => act('pin', {session_id:item.id, pinned:!item.pinned}));
-        add('归档', 'archive', () => act('archive', {session_id:item.id}));
+        // 运行中（chat-side.has-state）只保留置顶按钮，归档按钮隐藏
+        add('归档', 'archive', () => act('archive', {session_id:item.id}), 'archive-action');
     }
     return box;
 }
@@ -591,8 +598,6 @@ function renderChat(node,item) {
     const captionText = fit(item.title, 'caption-text', true);
     caption.append(captionText);
     b.replaceChild(caption, b.lastChild);
-    const runState = stateBadge(item.state);
-    if (runState) b.insertBefore(runState, b.querySelector('.caption'));
     if (item.selected) {
         node.classList.add('current');
         b.setAttribute('aria-current','true');
@@ -605,11 +610,13 @@ function renderChat(node,item) {
         b.append(memberCount, icon('chevron',12));
     }
     const side = el('div', 'chat-side');
+    const runState = stateBadge(item.state);
     const time = el('span', 'time', formatMeta(item.meta));
+    if (runState) { side.append(runState); side.classList.add('has-state'); }
     side.append(time);
     side.append(chatActions(item));
     node.append(b, side);
-    node._parts = {kind:'chat', b, caption, captionText, stateBadge: runState, state: item.state,
+    node._parts = {kind:'chat', b, caption, captionText, side, stateBadge: runState, state: item.state,
         time, title: item.title, selected: !!item.selected, memberCount};
     node.onmouseenter = () => startCaptionSlide(node);
     node.onmouseleave = () => stopCaptionSlide(node);

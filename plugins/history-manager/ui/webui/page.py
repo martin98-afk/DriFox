@@ -68,6 +68,9 @@ class WebUIPage(QWidget):
     _READY_TIMEOUT_MS = 8000
     _FRAME_TIMEOUT_MS = 5000
     _MAX_RECOVERY_ATTEMPTS = 2
+    # >0 时启用 resize 防抖：连续拖动/动画期间不向 Servo 提交视口，
+    # 停手 N 毫秒后只提交一次最终尺寸（期间旧帧拉伸铺满，避免每一步都重排）
+    _RESIZE_DEBOUNCE_MS = 0
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -181,7 +184,11 @@ class WebUIPage(QWidget):
             servo_view._manage_hidden_frame_pause = False
             set_resize_interval = getattr(servo_view, "setResizeCoalescingInterval", None)
             if callable(set_resize_interval):
-                set_resize_interval(16)
+                debounce_ms = int(getattr(self, "_RESIZE_DEBOUNCE_MS", 0) or 0)
+                if debounce_ms > 0:
+                    set_resize_interval(debounce_ms, debounce=True)
+                else:
+                    set_resize_interval(16)
             frame_signal = getattr(servo_view, "framePresented", None)
             if frame_signal is not None:
                 frame_signal.connect(self._on_frame_presented)
