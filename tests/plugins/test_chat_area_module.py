@@ -92,8 +92,8 @@ def test_session_bar_mounts_above_viewport_and_forwards_wheel(qapp):
     assert header.geometry().bottom() <= host._top_card_container.geometry().top()
     assert header.geometry().bottom() < area.geometry().top()
     assert not header.geometry().intersects(area.viewport().geometry().translated(area.pos()))
-    # 顶部 2px 视口留白已并入 chat_layout（6+2），首条消息位置不变。
-    assert host.chat_layout.contentsMargins().top() == 8
+    # 单页消息列表：chat_layout 只装 TranscriptView，外边距归零（页面内边距自管）。
+    assert host.chat_layout.contentsMargins().top() == 0
     assert area.viewportMargins().top() == 0
     assert header.message_overlap == 0
 

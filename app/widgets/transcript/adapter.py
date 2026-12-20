@@ -125,6 +125,9 @@ class TranscriptCardWidget(QObject):
 
     def _push(self) -> None:
         card = self.card
+        register = getattr(self._view, "register_adapter", None)
+        if callable(register):
+            register(card.card_id, self)
         card.markdown = self._markdown_text()
         card.html = self._welcome_html or ""
         card.streaming = bool(self._streaming)

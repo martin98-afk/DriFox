@@ -488,7 +488,7 @@ class _SentAttachmentStrip(QWidget):
             self.setFixedHeight(height)
 
 
-class MessageCard(SimpleCardWidget):
+class _LegacyMessageCard(SimpleCardWidget):
     IMAGE_STRIP_MIN_HEIGHT = 86
 
     heightChanged = pyqtSignal(int)
@@ -7282,7 +7282,7 @@ def create_welcome_card(
     top_by_count: list = None,
     mode: str = "sessions",
     context_provider: Optional[Callable[[], Dict[str, Any]]] = None,
-) -> MessageCard:
+) -> "_LegacyMessageCard":
     """创建欢迎卡片
 
     Args:
@@ -7540,3 +7540,28 @@ def _render_sessions_body(
         '</div>'
     )
     return f'<div id="welcome-sessions-root">{intro}{sessions_html}{hero_html}</div>'
+
+
+# ════════════════════════════════════════════════════════════════════
+# 单页消息列表重构：MessageCard 不再是 QWidget —— 统一由 TranscriptCardWidget
+# 适配器实现（状态写 TranscriptCard，DOM 渲染在全局唯一的 TranscriptView 页面）。
+# 旧 QWidget 实现保留为 _LegacyMessageCard 仅供移植期参考，不参与运行。
+# ════════════════════════════════════════════════════════════════════
+from app.widgets.transcript.adapter import TranscriptCardWidget as _TranscriptCardWidget
+
+
+class _MessageCardMeta(type):
+    """isinstance(x, MessageCard) 对适配器实例返回 True；未知类属性转发给旧类。"""
+
+    def __instancecheck__(cls, instance):
+        return isinstance(instance, _TranscriptCardWidget)
+
+    def __getattr__(cls, name):
+        return getattr(_LegacyMessageCard, name)
+
+
+class MessageCard(metaclass=_MessageCardMeta):
+    IMAGE_STRIP_MIN_HEIGHT = 0
+
+    def __new__(cls, *args, **kwargs):
+        return _TranscriptCardWidget(*args, **kwargs)

@@ -2835,6 +2835,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pass
 
     def showEvent(self, event):
+        # 单页消息列表：全应用唯一的 TranscriptView 跟随激活窗口 reparent
+        try:
+            _tv = getattr(self, "_transcript_view", None)
+            if _tv is not None:
+                _tv.attach_to(self)
+        except Exception:
+            pass
         # P2 懒加载：窗口变为可见（Tab 模式被选中 / 独立窗口显示）时，
         # 已构建的窗口此方法为空操作，不影响现有首次初始化流程。
         self._maybe_build_deferred_content()
@@ -15215,12 +15222,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 kept_pages = 0
         self._sync_global_rendered_pages(kept_pages)
         self._pending_kept_restore = None
+        # 单页消息列表：TranscriptView 不随清空销毁，只清内容；先从布局暂摘，循环后再放回
+        _transcript_view = getattr(self, "_transcript_view", None)
+        if _transcript_view is not None:
+            try:
+                self.chat_layout.removeWidget(_transcript_view)
+            except Exception:
+                pass
         # 先收集所有 widget（不能在迭代中修改 layout），再统一处理
         widgets = []
         while self.chat_layout.count():
             item = self.chat_layout.takeAt(0)
             if item and item.widget():
                 widgets.append(item.widget())
+        if _transcript_view is not None:
+            try:
+                self.chat_layout.addWidget(_transcript_view, 1)
+                _transcript_view.clear()
+            except Exception:
+                pass
         # 🛡️ 剔除已标记待删的 widget：_invalidate_welcome_card 对它做过
         # hide() + setParent(None) + deleteLater()，deleteLater 只排队不立即
         # 执行，此时其 C++ 对象仍活着但已脱离父窗口树。若继续走下方 hide()
@@ -17367,6 +17387,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if getattr(self, "_is_destroyed", False):
             return
         self._hide_first_run_guide()
+        from app.widgets.transcript.adapter import TranscriptCardWidget
+
+        if isinstance(widget, TranscriptCardWidget):
+            # 单页消息列表：卡片不进 Qt 布局，直接推给全局 TranscriptView
+            view = getattr(self, "_transcript_view", None)
+            if view is not None:
+                view.upsert_card(widget.card, index=insert_index)
+            return
         if isinstance(widget, MessageCard):
             if widget.role == "welcome":
                 self._set_welcome_layout(True)
@@ -20773,6 +20801,71 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 position=InfoBarPosition.BOTTOM,
             )
 
+    def _on_transcript_action(self, card_id: str, action: str, payload_json: str = "") -> None:
+        """单页消息列表的交互事件（页面 console 通道）→ 既有槽。"""
+        view = getattr(self, "_transcript_view", None)
+        if view is None:
+            return
+        try:
+            if view.parentWidget() is not getattr(self, "chat_container", None):
+                return  # 单页此刻挂在别的窗口
+        except Exception:
+            return
+        import base64
+        import json as _json
+
+        try:
+            payload = _json.loads(payload_json) if payload_json else {}
+        except Exception:
+            payload = {}
+        adapter = view.adapter_for(card_id) if card_id else None
+
+        def _b64(data: str) -> str:
+            try:
+                return base64.b64decode(data or "").decode("utf-8", "replace")
+            except Exception:
+                return ""
+
+        if action == "copy_code":
+            self._on_code_action(_b64(payload.get("data", "")), "copy")
+        elif action == "save_code":
+            self._on_save_file_requested(_b64(payload.get("data", "")), payload.get("lang", ""))
+        elif action == "copy_card":
+            if adapter is not None:
+                from PyQt5.QtWidgets import QApplication
+
+                QApplication.clipboard().setText(adapter.get_plain_text())
+        elif action == "model_click":
+            self._on_footer_model_label_clicked(
+                payload.get("model", ""), payload.get("config", ""), payload.get("provider", "")
+            )
+        elif action == "branch_card":
+            if adapter is not None:
+                ridx = getattr(adapter, "_round_index", None)
+                midx = getattr(adapter, "_message_index", None)
+                self._on_branch_from_card_requested(
+                    int(ridx) if ridx is not None else -1,
+                    int(midx) if midx is not None else -1,
+                )
+        elif action == "delete_card":
+            if adapter is not None:
+                self._delete_message(adapter)
+        elif action == "undo_card":
+            if adapter is not None:
+                self._undo_from_message(adapter)
+        elif action == "open_url":
+            url = payload.get("url", "")
+            if url:
+                from PyQt5.QtCore import QUrl
+                from PyQt5.QtGui import QDesktopServices
+
+                QDesktopServices.openUrl(QUrl(url))
+        elif action == "preview_image":
+            src = payload.get("src", "")
+            preview = getattr(self, "_on_preview_image", None)
+            if callable(preview) and src:
+                preview(src)
+
     def _on_code_action(self, code: str, action: str = "copy"):
         from loguru import logger
 
@@ -23605,6 +23698,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._scroll_to_bottom()
 
     def _find_latest_assistant_card(self) -> Optional[MessageCard]:
+        view = getattr(self, "_transcript_view", None)
+        if view is not None:
+            for card in reversed(view.store.cards()):
+                if getattr(card, "role", None) == "assistant":
+                    adapter = view.adapter_for(card.card_id)
+                    if adapter is not None:
+                        return adapter
+            return None
         for i in range(self.chat_layout.count() - 1, -1, -1):
             item = self.chat_layout.itemAt(i)
             if item and item.widget():

@@ -66,6 +66,7 @@ class TranscriptView(ServoView):
         owner = chat_owner if chat_owner is not None else chat_servo_owner(parent)
         super().__init__(parent, transparent=True, chat_owner=owner)
         self.store = TranscriptStore()
+        self._adapters: dict = {}
         self._page_ready = False
         self._pending_payloads: list[dict] = []
         self._pending_reset = False
@@ -124,6 +125,13 @@ class TranscriptView(ServoView):
         self.pageReady.emit()
 
     # ── 公开 API ───────────────────────────────────────────
+    def register_adapter(self, card_id: str, widget) -> None:
+        """记录卡片数据 → TranscriptCardWidget 的反向映射（交互事件回查用）。"""
+        self._adapters[card_id] = widget
+
+    def adapter_for(self, card_id: str):
+        return self._adapters.get(card_id)
+
     def set_cards(self, cards: Iterable[TranscriptCard]) -> None:
         """整页替换（切会话 / 历史加载完成）。"""
         self.store.clear()
@@ -157,6 +165,7 @@ class TranscriptView(ServoView):
 
     def remove_card(self, card_id: str) -> bool:
         removed = self.store.remove(card_id)
+        self._adapters.pop(card_id, None)
         if removed:
             if self._page_ready:
                 self._call("removeCard", card_id)
@@ -166,6 +175,7 @@ class TranscriptView(ServoView):
 
     def clear(self) -> None:
         self.store.clear()
+        self._adapters.clear()
         if self._page_ready:
             self._call("clear")
         else:
@@ -190,3 +200,18 @@ class TranscriptView(ServoView):
 
     def scroll_to_bottom(self, *, smooth: bool = False) -> None:
         self._call("scrollToBottom", bool(smooth))
+
+    def attach_to(self, host) -> None:
+        """把单页挂进指定聊天窗口（全局唯一 view，多窗口共享 reparent）。"""
+        from PyQt5.QtWidgets import QSizePolicy
+
+        container = getattr(host, "chat_container", None)
+        layout = getattr(host, "chat_layout", None)
+        if container is None or layout is None:
+            return
+        if self.parentWidget() is container and layout.indexOf(self) >= 0:
+            return
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(1, 1)
+        layout.addWidget(self, 1)
+        self.show()

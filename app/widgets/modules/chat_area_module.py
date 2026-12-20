@@ -200,10 +200,22 @@ class ChatAreaModule(UIModule):
         host.chat_layout = ChatMessageLayout(host.chat_container, host.chat_scroll_area)
         # 底 2：贴底滚动时与输入区顶部留白（容器 top 3 + 主 margin 1）合计 ≈8，
         # 原 6 使 footer 行上贴卡 10 / 下离输入框 23 明显失衡
-        host.chat_layout.setContentsMargins(6, 8, 6, 2)
-        host.chat_layout.setSpacing(6)  # 消息间距（2026-09-23 收敛：8→6，配合卡片内边距收紧）
-        host.chat_layout.setAlignment(Qt.AlignBottom)
+        host.chat_layout.setContentsMargins(0, 0, 0, 0)
+        host.chat_layout.setSpacing(0)
         host.chat_scroll_area.setWidget(host.chat_container)
+
+        # ── 单页消息列表（全应用唯一 Servo 页面）：整个聊天记录都在这一个页面里 ──
+        from app.widgets.transcript.view import TranscriptView
+
+        transcript = TranscriptView.instance(host)
+        host._transcript_view = transcript
+        transcript.attach_to(host)
+        on_transcript_action = getattr(host, "_on_transcript_action", None)
+        if callable(on_transcript_action):
+            try:
+                transcript.cardAction.connect(on_transcript_action)
+            except Exception:
+                pass
         # 聊天区同样关掉平滑动画：流式期每帧逐帧滚动会把整视口重绘叠加到
         # 渲染负载上；接管器保留连续滚轮加速，一次 setValue 到位。
         install_fast_wheel(host.chat_scroll_area, native_scrollbar=True, smooth_ms=0)
