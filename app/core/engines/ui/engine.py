@@ -440,15 +440,24 @@ class UIEngine(BaseEngine):
         本身也变了，缓存段本来就会断）。
         """
         in_team = False
-        builtin_tools = getattr(self._tool_executor, "_builtin_tools", None) if self._tool_executor else None
-        window_id = getattr(builtin_tools, "_team_window_id", "") if builtin_tools else ""
-        if window_id:
+        sid_key = str(session_id or "")
+        if sid_key:
             try:
                 from app.core.team.team_manager import TeamManager
 
-                in_team = TeamManager.get_instance().is_team_member(window_id)
+                in_team = TeamManager.get_instance().is_team_member(sid_key)
             except Exception:
-                pass
+                in_team = False
+        if not in_team:
+            builtin_tools = getattr(self._tool_executor, "_builtin_tools", None) if self._tool_executor else None
+            window_id = getattr(builtin_tools, "_team_window_id", "") if builtin_tools else ""
+            if window_id:
+                try:
+                    from app.core.team.team_manager import TeamManager
+
+                    in_team = TeamManager.get_instance().is_team_member(window_id)
+                except Exception:
+                    pass
         return (session_id, self._current_agent or "", bool(in_team))
 
     def _aggregate_tools(self, session_id: str) -> List[Dict]:

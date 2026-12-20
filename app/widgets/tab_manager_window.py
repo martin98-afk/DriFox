@@ -5062,11 +5062,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 工具线程增删成员时由 Qt 投递到 UI 线程。
         self.teamMembershipChanged.emit(payload["window_id"])
 
-    def _on_team_membership_changed(self, window_id: str) -> None:
+    def _on_team_membership_changed(self, member_id: str) -> None:
+        # 会话化：payload 里的 window_id 字段承载成员身份（session_id）
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
-            pages.forget_team_view(window_id)
-        if window_id == self._current_window_id():
+            pages.forget_team_view(member_id)
+        cur_sid = self._current_view_session_id()
+        if member_id and (member_id == cur_sid or member_id == self._current_window_id()):
             self._sync_plugin_titlebar_tabs()
         self._sync_team_tray()
 
@@ -5676,25 +5678,26 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return
         self._tab_panel.toggle_team_drawer(team_id)
 
-    def _team_member_index(self, window_id: str) -> int:
-        """角色可能重复，菜单展开期间也可能增删成员。只解析当前 run 内仍存活的窗口。"""
-        team_id = self._resolve_tab_team_id(self.get_current_window())
-        if team_id:
-            for index, window in enumerate(self._windows):
-                if window._window_id == window_id and self._resolve_tab_team_id(window) == team_id:
-                    return index
+    def _team_member_index(self, member_id: str) -> int:
+        """成员在活动会话条上的行号（不在条上返回 -1）。
+
+        会话化：成员身份 = session_id；活动条行=活动会话，故只在成员会话
+        正在运行/待答/报错时才有行号。
+        """
+        strip = getattr(self, "_activity_strip", None)
+        if strip is not None and member_id:
+            return strip.index_of(str(member_id))
         return -1
 
-    def _select_team_member(self, window_id: str):
-        index = self._team_member_index(window_id)
-        if index < 0 or index == self._tab_panel.active_index:
+    def _select_team_member(self, member_id: str):
+        """点击团队抽屉成员卡片：切到该成员会话（统一视图绑定）。"""
+        sid = str(member_id or "")
+        if not sid or sid == self._current_view_session_id():
             return
-        # 抽屉连续切人时无需对整个旧页抓图。仍然走统一激活链同步浮动卡、工作台和插件。
-        with self._suppress_fade_activation():
-            self._tab_panel.set_active_index(index)
+        self._bind_session(sid)
 
-    def _show_team_member_menu(self, window_id: str, pos: QPoint):
-        index = self._team_member_index(window_id)
+    def _show_team_member_menu(self, member_id: str, pos: QPoint):
+        index = self._team_member_index(member_id)
         if index >= 0:
             self._tab_panel.show_member_menu(index, pos)
 
@@ -5917,7 +5920,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _win_id = getattr(window, "_window_id", None)
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
-            pages.release_team_window(_win_id)
+            pages.release_team_window(getattr(window, "_current_session_id", None) or _win_id)
         # 清理 replace 映射（统一会话后分桶键为 session_id，回退 window_id）
         if _win_id is not None:
             try:
@@ -6323,7 +6326,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 pass
             if pages:
-                pages.restore_team_view(getattr(win, "_window_id", None))
+                pages.restore_team_view(self._current_view_session_id() or getattr(win, "_window_id", None))
             # Phase E：发布 Tab 切换事件
             try:
                 from app.core.infra.ui_event_bus import EV_TAB_SWITCHED, UIEventBus
@@ -6413,143 +6416,61 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             svc.forget_session(sid)
 
     def _on_team_close_requested(self, team_id: str):
-        """团队关闭按钮回调：解散整个团队（匹配 team_id 的所有窗口都退出）
+        """团队关闭按钮回调：解散整个团队（团队全部成员会话解绑成员身份，会话保留）。
 
-        复用 _handle_team_leave 的 7 步副作用逻辑（silent=True 避免重复弹 InfoBar）：
-        1) 停 watcher 2) tm.leave_team 3) restore_user 工具权限
-        4) 清 _team_* 标记 5) 刷新团队 UI 6) 同步活跃窗口
-        7) 还原默认智能体身份
-
-        🛡️ W3a（W2 联调审查问题 4）：降级路径（窗口无 _handle_team_leave）同样
-        先停 watcher 再 leave_team（见循环内 else 分支），与主路径行为对齐，
-        消除与 U3/F3 后台 rmtree 的竞态窗口。
-
-        🛡️ U2 批量解散优化：循环内改走 _handle_team_leave 轻量路径
-        （batch_disband=True，跳过每窗全局同步 + 欢迎卡片 QWebEngineView 重建），
-        循环结束后统一执行 1 次 _sync_active_windows_to_team_manager——
-        全局同步由原 2n 次降为 1 次；另以 begin_batch_remove/end_batch_remove
-        包裹（U1 契约，未合入时 hasattr 降级）避免逐窗 O(N²) 布局重建。
-        解散单个窗口（非本方法场景）行为与原先完全一致。
-
-        索引处理：先收集匹配窗口的索引列表（降序排序），倒序遍历避免 pop 后索引漂移。
-
-        Args:
-            team_id: Tab 分组 key（优先 _team_run_id，回退 _team_name/"default"）
+        会话化：成员身份 = session_id。当前绑定会话走窗口完整离开路径
+        （清投影标记/权限/默认智能体）；其余成员会话逐一解绑（后台成员离队）。
         """
         if not team_id:
             return
+        from app.core.team.team_manager import TeamManager
 
-        # 收集匹配 team_id 的窗口索引（按 _resolve_tab_team_id 同样优先级）
-        matching_indices = []
-        for idx, win in enumerate(self._windows):
+        tm = TeamManager.get_instance()
+        try:
+            members = tm.get_members(run_id=team_id) or []
+        except Exception:
+            members = []
+        if not members:
             try:
-                if self._resolve_tab_team_id(win) == team_id:
-                    matching_indices.append(idx)
+                members = tm.get_members()
             except Exception:
-                continue
-
-        if not matching_indices:
+                members = []
+        member_ids = [str(m.get("window_id") or "") for m in members if m.get("window_id")]
+        if not member_ids:
             return
 
-        # 🛡️ U2 批量解散：调用 U1 的批量删除接口（契约：
-        # begin_batch_remove/end_batch_remove 成对包裹，期间 remove_tab 跳过
-        # _rebuild_team_layout，end 时统一重建一次，避免逐窗 O(N²) 布局重建）。
-        # U1 尚未合入时 hasattr 守卫自动降级为原逐次重建行为，联调时统一验证。
-        try:
-            if hasattr(self._tab_panel, "begin_batch_remove"):
-                self._tab_panel.begin_batch_remove()
-        except Exception:
-            pass
-
-        try:
-            # 倒序遍历：先关高索引再关低索引，避免 pop 后索引漂移
-            for idx in sorted(matching_indices, reverse=True):
-                if idx >= len(self._windows):
+        cur_sid = self._current_view_session_id()
+        cur_win = self.get_current_window()
+        for mid in member_ids:
+            if mid == cur_sid and cur_win is not None and hasattr(cur_win, "_handle_team_leave"):
+                try:
+                    cur_win._handle_team_leave(silent=True, batch_disband=True)
                     continue
-                window = self._windows[idx]
-                # 调用窗口的 _handle_team_leave（silent=True 不弹 InfoBar；
-                # batch_disband=True 走轻量路径：跳过每窗全局同步与欢迎卡片
-                # 重建，全局同步由循环结束后统一执行 1 次）；
-                # 不存在时（老窗口/非主窗口）走最小可降级路径：仅调 tm.leave_team
-                try:
-                    if hasattr(window, "_handle_team_leave") and callable(window._handle_team_leave):
-                        window._handle_team_leave(silent=True, batch_disband=True)
-                    else:
-                        from app.core.team.team_manager import TeamManager
-
-                        # 🛡️ W3a（W2 联调审查问题 4）：降级路径（无 _handle_team_leave
-                        # 的老窗口/非主窗口）在 leave_team 前必须先停 team watcher——
-                        # 与主路径 _handle_team_leave（main_widget.py:4089 先
-                        # _stop_team_watcher）行为对齐，消除与 U3/F3 后台 rmtree 的
-                        # 竞态窗口（watcher 仍监视邮箱目录时被 rmtree 删除会触发
-                        # FindNextChangeNotification 报错）。hasattr 守卫与现有
-                        # 风格一致（main_widget.py:7486），无该方法时保持原行为。
-                        stop_watcher = getattr(window, "_stop_team_watcher", None)
-                        if callable(stop_watcher):
-                            try:
-                                stop_watcher()
-                            except Exception:
-                                pass
-                        wid = getattr(window, "_window_id", "")
-                        if wid:
-                            # 🛡️ W3b-2：批量解散循环内挂起落盘（save_now=False），
-                            # 由循环后 flush_pending_saves 统一写盘 1 次——
-                            # 与主路径 _handle_team_leave 的批量语义对齐。
-                            TeamManager.get_instance().leave_team(wid, save_now=False)
-                except Exception as e:
-                    logger.error(f"[TabManager] 退出团队失败: {e}")
-
-                # 关闭窗口（统一走 _close_window_at）
-                try:
-                    self._close_window_at(idx)
-                except Exception as e:
-                    logger.error(f"[TabManager] 关闭团队窗口失败: {e}")
-        finally:
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[TabManager] 当前会话离开团队失败: {e}")
             try:
-                if hasattr(self._tab_panel, "end_batch_remove"):
-                    self._tab_panel.end_batch_remove()
-            except Exception:
-                pass
+                leave_fn = getattr(cur_win, "_leave_team_member_session", None)
+                if callable(leave_fn):
+                    leave_fn(mid, save_now=False)
+                else:
+                    tm.leave_team(mid, save_now=False)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[TabManager] 退出团队失败: {e}")
 
-        # 🛡️ W3b-2：批量解散循环后统一落盘挂起的团队数据（1 次写盘替代 N 次）。
-        # 主路径 _handle_team_leave / 降级路径 leave_team 在批量模式下均传
-        # save_now=False 挂起（team_manager._save_team_data 仅标记 pending），
-        # 此处 flush 一次原子写盘。flush 是优化项，失败静默不破坏解散流程。
         try:
-            from app.core.team.team_manager import TeamManager
-
-            TeamManager.get_instance().flush_pending_saves()
+            tm.flush_pending_saves()
         except Exception:
             pass
-
-        # 🛡️ A1-4（P5b 收尾）+ F4 异步化：批量解散循环后统一处理 DeferredDelete
-        # 事件，加速窗口对象树回收（_close_window_at 中对窗口调用的 deleteLater
-        # 在事件循环空闲时才销毁）。
-        # F4：同步排空会把整批窗口树析构拉回主线程阻塞解散路径（perf-analyzer
-        # A2 实测 ~0.23s/3窗，占解散耗时 31%），故改为 QTimer.singleShot(0)
-        # 异步后置——下个事件循环周期执行排空（≈立即，但不在当前调用栈内
-        # 阻塞），保留"加速回收"意图，消除主路径同步等待析构。QTimer 已在
-        # 文件头部导入，此处复用。lambda 经 try/except 包裹，不引用已销毁对象。
         try:
-            from PyQt5.QtCore import QCoreApplication, QEvent
-
-            QTimer.singleShot(0, lambda: QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete))
+            sync = getattr(cur_win, "_sync_active_windows_to_team_manager", None)
+            if callable(sync):
+                sync()
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[TabManager] 解散后同步活跃会话失败: {e}")
+        try:
+            self._sync_team_tray()
         except Exception:
             pass
-
-        # 🛡️ U2 批量解散收尾：统一全局同步 1 次（替代原每成员 2 次：
-        # _handle_team_leave 第 4 步 1 次 + 各窗口 closeEvent 1 次）。
-        # 已关闭窗口已从 _instances 移除且 _is_destroyed=True，取任一存活
-        # 窗口实例执行即可覆盖全量活跃集；无存活窗口时无需同步。
-        try:
-            for inst in list(window_registry.alive_window_instances()):
-                if not getattr(inst, "_is_destroyed", False) and callable(
-                    getattr(inst, "_sync_active_windows_to_team_manager", None)
-                ):
-                    inst._sync_active_windows_to_team_manager()
-                    break
-        except Exception as e:
-            logger.error(f"[TabManager] 解散后同步活跃窗口失败: {e}")
 
     def _on_team_add_member_requested(self, team_id: str):
         """团队框"快速新建成员"按钮回调：为当前团队新建成员会话（可重复角色，F14）
@@ -6577,6 +6498,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 continue
 
+        if ref_win is None:
+            cur = self.get_current_window()
+            try:
+                from app.core.team.team_manager import TeamManager
+
+                cur_sid = self._current_view_session_id()
+                if (
+                    cur is not None
+                    and cur_sid
+                    and TeamManager.get_instance().get_member_run_id(cur_sid) == team_id
+                ):
+                    ref_win = cur
+            except Exception:
+                pass
         if ref_win is None:
             logger.warning(f"[TabManager] 新建成员：未找到 team_id={team_id} 的窗口")
             return
@@ -6618,6 +6553,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 continue
 
+        if ref_win is None:
+            cur = self.get_current_window()
+            try:
+                from app.core.team.team_manager import TeamManager
+
+                cur_sid = self._current_view_session_id()
+                if (
+                    cur is not None
+                    and cur_sid
+                    and TeamManager.get_instance().get_member_run_id(cur_sid) == team_id
+                ):
+                    ref_win = cur
+            except Exception:
+                pass
         if ref_win is None:
             logger.warning(f"[TabManager] 新建任务：未找到 team_id={team_id} 的窗口")
             return

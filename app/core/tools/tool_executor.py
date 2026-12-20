@@ -1294,14 +1294,40 @@ class ToolExecutor:
         if sub_agent is not None:
             sub_agent = _AuditedService(plugin_name, "subagent", sub_agent)
 
+        # 团队身份（会话化）：成员身份 = session_id。优先按执行会话查 TeamManager；
+        # 未命中时回退旧窗口级 builtin_tools 上下文（兼容老路径/无会话调用）。
+        team_member_id = ""
+        team_agent_name = ""
+        try:
+            from app.core.team.team_manager import TeamManager
+
+            tm = TeamManager.get_instance()
+            sid_key = str(session_id or "")
+            if sid_key and tm.is_team_member(sid_key):
+                team_member_id = sid_key
+                team_agent_name = tm.get_member_agent_name(sid_key) or ""
+        except Exception:
+            pass
+        if not team_member_id and bt is not None:
+            member_id = getattr(bt, "_team_window_id", "") or ""
+            if member_id:
+                try:
+                    from app.core.team.team_manager import TeamManager
+
+                    if TeamManager.get_instance().is_team_member(member_id):
+                        team_member_id = member_id
+                        team_agent_name = getattr(bt, "_team_agent_name", "") or ""
+                except Exception:
+                    pass
+
         ctx = {
             "workdir": self._resolve_session_workdir(session_id),
             "session_id": session_id,
             "call_id": call_id or self._call_id,
             "sub_agent_manager": sub_agent,
-            "window_id": getattr(self._backend, "_window_id", "") or getattr(bt, "_team_window_id", ""),
-            "team_window_id": getattr(bt, "_team_window_id", "") if bt else "",
-            "team_agent_name": getattr(bt, "_team_agent_name", "") if bt else "",
+            "window_id": getattr(self._backend, "_window_id", "") or team_member_id,
+            "team_window_id": team_member_id,
+            "team_agent_name": team_agent_name,
             # #4（team_create 回填通道）：工具 impl 经此引用调
             # set_team_context 回填窗口团队上下文（快照 key 依赖）。
             # 拿不到实例时为 None，impl 判空跳过回填并提示，不抛异常。

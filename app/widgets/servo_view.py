@@ -23,6 +23,8 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QTouchDevice, QTouchEvent
 from PyQt5.QtWidgets import QWidget
 
+from loguru import logger
+
 from app.utils.app_paths import get_app_data_dir
 
 
@@ -466,6 +468,16 @@ def browser_servo_owner(storage_dir=None, *, remote: bool = True):
     return owner
 
 
+def _servo_diag_interval_ms() -> int:
+    """宿主诊断轮询间隔；DRIFOX_SERVO_DIAG_SECONDS=0 关闭，默认 30 秒。"""
+    raw = os.environ.get("DRIFOX_SERVO_DIAG_SECONDS", "30").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return 0
+    try:
+        return max(1000, int(float(raw) * 1000))
+    except ValueError:
+        return 30_000
+
 class _ChatServoProcess(_ServoProcess):
     _header = struct.Struct("<IIII")
     # 插件网页常开开关关：最后一个视图卸下后留一段复用窗口，避免每次重开都
@@ -486,6 +498,12 @@ class _ChatServoProcess(_ServoProcess):
         self.readyReadStandardError.connect(self._read_stderr)
         self.errorOccurred.connect(self._on_error)
         self.finished.connect(self._on_finished)
+        self._diag_timer = QTimer(self)
+        self._diag_pending = False
+        interval = _servo_diag_interval_ms()
+        if interval:
+            self._diag_timer.setInterval(interval)
+            self._diag_timer.timeout.connect(self._log_diag)
 
     def attach(self, view):
         self._idle_close.stop()
@@ -493,6 +511,8 @@ class _ChatServoProcess(_ServoProcess):
         view_id = self.next_id
         self.views[view_id] = ref(view)
         view.destroyed.connect(partial(self.detach, view_id, view._profile))
+        if self._diag_timer.interval() and not self._diag_timer.isActive():
+            self._diag_timer.start()
         return view_id
 
     def detach(self, view_id, profile, *_):
@@ -516,6 +536,71 @@ class _ChatServoProcess(_ServoProcess):
             view = weak_view()
             if view is not None and not sip.isdeleted(view) and not view._closed:
                 yield view
+
+    def _clear_diag_pending(self):
+        if not sip.isdeleted(self):
+            self._diag_pending = False
+
+    def _log_diag(self):
+        if self.retiring or self.state() != QProcess.Running or self._diag_pending:
+            return
+        views = list(self._live_views())
+        if not views:
+            return
+        self._diag_pending = True
+
+        def done(value):
+            self._clear_diag_pending()
+            if isinstance(value, dict):
+                self._on_debug_stats(value)
+
+        # 旧宿主不识别 debug_stats 时不回包，超时复位避免卡住后续轮询。
+        QTimer.singleShot(5000, self._clear_diag_pending)
+        views[0].requestDebugStats(done)
+
+    def _on_debug_stats(self, value):
+        views = value.get("views") or []
+        readback = sum(int(v.get("readback_bytes") or 0) for v in views) / 1048576
+        frame = sum(int(v.get("frame_buffer_bytes") or 0) for v in views) / 1048576
+        pid = value.get("pid")
+        private = ws = 0.0
+        try:
+            import psutil
+
+            info = psutil.Process(int(pid)).memory_info()
+            private = info.private / 1048576
+            ws = info.rss / 1048576
+        except Exception:
+            pass
+        logger.info(
+            "[servo-diag] pid={} remote={} views={} private={:.1f}MiB ws={:.1f}MiB "
+            "readback={:.1f}MiB frame={:.1f}MiB".format(
+                pid if pid is not None else "?",
+                self.remote,
+                len(views),
+                private,
+                ws,
+                readback,
+                frame,
+            )
+        )
+        for item in views:
+            document = str(item.get("document") or "")
+            if len(document) > 80:
+                document = document[:40] + "…" + document[-36:]
+            logger.info(
+                "[servo-diag] view={} paused={} awaiting={} rb={:.1f}MiB fb={:.1f}MiB "
+                "popups={} zoom={:.2f} doc={}".format(
+                    item.get("view_id"),
+                    bool(item.get("paused")),
+                    bool(item.get("awaiting_frame")),
+                    (item.get("readback_bytes") or 0) / 1048576,
+                    (item.get("frame_buffer_bytes") or 0) / 1048576,
+                    item.get("popups", 0),
+                    float(item.get("zoom") or 1.0),
+                    document,
+                )
+            )
 
     def _start_views(self):
         self.buffer.clear()
@@ -809,6 +894,9 @@ class ServoView(QWidget):
         """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。"""
         self._request("get_cookies", callback, url=bytes(url.toEncoded()).decode("ascii"))
 
+    def requestDebugStats(self, callback: Callable):
+        """向宿主查询视图与内存诊断（宿主 debug_stats 命令）。"""
+        self._request("debug_stats", callback)
     def _request(self, command, callback, **fields):
         if self._closed or sip.isdeleted(self._process) or self._process.retiring or self._process.state() != QProcess.Running:
             if callback is not None:

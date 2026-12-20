@@ -725,3 +725,51 @@ def test_shared_remote_process_closes_last_view_before_idle_reuse(qapp, tmp_path
         process._idle_close.stop()
         process.retiring = True
         process.deleteLater()
+
+
+def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
+    """诊断轮询向 live view 发 debug_stats 并把摘要写入日志。"""
+    from PyQt5.QtCore import QObject
+    from app.widgets import servo_view
+    from app.widgets.servo_view import _ChatServoProcess
+
+    profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
+    process = _ChatServoProcess(profile, remote=True)
+    process.state = lambda: QProcess.Running
+    view = QObject()
+    view._profile = profile
+    view._closed = False
+    view._url = ""
+    process.attach(view)
+    calls = []
+    infos = []
+
+    def fake_request(callback):
+        calls.append(1)
+        callback(
+            {
+                "pid": os.getpid(),
+                "views": [
+                    {
+                        "view_id": 1,
+                        "readback_bytes": 2 * 1048576,
+                        "frame_buffer_bytes": 3 * 1048576,
+                        "document": "file:///card.html",
+                    }
+                ],
+            }
+        )
+
+    view.requestDebugStats = fake_request
+    monkeypatch.setattr(servo_view, "logger", SimpleNamespace(info=lambda msg: infos.append(str(msg))))
+    try:
+        process._log_diag()
+        assert calls == [1]
+        assert any(
+            "views=1" in line and "readback=2.0MiB" in line and "frame=3.0MiB" in line for line in infos
+        )
+        assert any("view=1" in line and "file:///card.html" in line for line in infos)
+    finally:
+        process._diag_timer.stop()
+        process.retiring = True
+        process.deleteLater()

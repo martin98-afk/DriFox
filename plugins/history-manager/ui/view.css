@@ -202,8 +202,12 @@ html, body { overflow: hidden; }
 #root .member-row::before { content: ""; height: 100%; width: 1px; background: var(--border); flex: none; }
 #root .member-row .caption { flex: 1; }
 
-/* 会话运行状态标识（参考 Codex）：运行中旋转环 / 等待回答橙点闪烁 / 出错红点
-   位置在右侧 chat-side（时间左侧）；成员行 append 在行尾 */
+/* 会话运行状态标识（参考 Codex）：运行中旋转环 / 等待回答橙点 / 出错红点
+   位置在右侧 chat-side（时间左侧）；成员行 append 在行尾。
+   running / waiting 的动画由 Qt 覆盖层（run_state_overlay.py）用预渲染帧播放：
+   Servo 无合成器，CSS 动画每帧整幅重绘回读（实测 ~65 次/秒拖垮主线程），
+   steps 低频又只有 2.5~5 帧/秒。Web 侧只留 14×14 占位 + 静态兜底（覆盖层
+   就绪后由 html.run-state-overlay 隐藏）；error 是静态红点仍由 Web 渲染。 */
 .tree-body .run-state {
     flex: none;
     width: 14px;
@@ -213,17 +217,18 @@ html, body { overflow: hidden; }
     margin-right: 4px;
 }
 .tree-body .member-row .run-state { margin-right: 0; margin-left: 4px; }
-/* Servo 无合成器：无限 CSS 动画每帧重绘整个 WebView（linear 实测 ~65 次/秒，
-   连带 Qt 父链 Paint 风暴拖垮主线程）。改 steps 低频步进：8 步/1.6s = 5 次/秒。 */
 .tree-body .run-state.running {
     border: 2px solid var(--border);
     border-top-color: var(--accent);
-    animation: run-state-spin 1.6s steps(8) infinite;
 }
-.tree-body .run-state.waiting { background: var(--warn); animation: run-state-pulse 1.6s steps(4) infinite; }
+/* 等待回答固定橙（不跟主题 accent_warm：lumia 是红橙 #c2410c、true-black 是灰） */
+.tree-body .run-state.waiting { background: #f59e0b; }
 .tree-body .run-state.error { background: var(--danger); }
-@keyframes run-state-spin { to { transform: rotate(360deg); } }
-@keyframes run-state-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .25; transform: scale(.78); } }
+html.run-state-overlay .tree-body .run-state.running,
+html.run-state-overlay .tree-body .run-state.waiting {
+    background: transparent;
+    border-color: transparent;
+}
 
 /* 项目拖拽排序：浮动行 + 插入指示线（挂 body，样式自包含） */
 .tree-body .list-item.drag-source { opacity: .35; }

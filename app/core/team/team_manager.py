@@ -44,6 +44,56 @@ def check_team_member(backend_or_window_id) -> bool:
     except Exception:
         return False
 
+# ── 会话级团队身份（团队会话化：成员身份 = session_id，身份随会话 metadata 走）──
+
+def session_team_meta(session) -> Dict[str, str]:
+    """读取会话的团队身份：{"run_id", "name", "agent"}；普通会话返回空 dict。"""
+    meta = getattr(session, "metadata", None)
+    if not isinstance(meta, dict):
+        return {}
+    team = meta.get("team")
+    if not isinstance(team, dict):
+        return {}
+    run_id = str(team.get("run_id") or "")
+    if not run_id:
+        return {}
+    return {
+        "run_id": run_id,
+        "name": str(team.get("name") or ""),
+        "agent": str(team.get("agent") or ""),
+    }
+
+def set_session_team_meta(session, *, run_id: str, name: str = "", agent: str = "") -> None:
+    """写入/清除会话的团队身份（agent 同时作为该会话引擎的角色）。"""
+    meta = getattr(session, "metadata", None)
+    if not isinstance(meta, dict):
+        meta = {}
+        session.metadata = meta
+    if run_id:
+        meta["team"] = {"run_id": str(run_id), "name": str(name or ""), "agent": str(agent or "")}
+        if agent:
+            meta["agent"] = str(agent)
+    else:
+        meta.pop("team", None)
+        meta.pop("agent", None)
+
+def session_agent(session) -> str:
+    """读取会话绑定的角色名（团队会话 = 成员角色；普通会话空串）。"""
+    meta = getattr(session, "metadata", None)
+    if isinstance(meta, dict):
+        return str(meta.get("agent") or "")
+    return ""
+
+def session_is_team_member(session_or_id) -> bool:
+    """会话级团队身份判定：入参可为 session 对象或 session_id。"""
+    try:
+        sid = session_or_id if isinstance(session_or_id, str) else str(getattr(session_or_id, "session_id", "") or "")
+        if not sid:
+            return False
+        return TeamManager.get_instance().is_team_member(sid)
+    except Exception:
+        return False
+
 
 class TeamManager:
     """团队协作管理器（单例）"""

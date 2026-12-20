@@ -225,26 +225,41 @@ def _accepts_per_request_client(fn) -> bool:
     return "client" in params
 
 
-def _check_team_member(backend) -> bool:
-    """检查当前窗口是否是团队成员（委托给共用函数）"""
-    from app.core.team.team_manager import check_team_member
+def _check_team_member(backend, session_id: str = "") -> bool:
+    """检查当前会话/窗口是否是团队成员（优先按 session_id，回退旧窗口身份）"""
+    try:
+        sid = str(session_id or "")
+        if sid:
+            from app.core.team.team_manager import TeamManager
 
-    return check_team_member(backend)
+            if TeamManager.get_instance().is_team_member(sid):
+                return True
+    except Exception:
+        pass
+    try:
+        from app.core.team.team_manager import check_team_member
+
+        return check_team_member(backend)
+    except Exception:
+        return False
 
 
-def _check_team_leader(backend) -> bool:
-    """检查当前窗口是否是团队 leader（与 _check_team_member 同口径：默认团队）
+def _check_team_leader(backend, session_id: str = "") -> bool:
+    """检查当前会话/窗口是否是团队 leader（与 _check_team_member 同口径：默认团队）
 
     Stop hook 用它跳过「回报告」指令：leader 的职责是收成员报告并汇总，
     再要求它 team_send_message 回报告只会自己发给自己。
     """
     try:
-        window_id = getattr(backend, "_window_id", None)
-        if not window_id:
-            return False
         from app.core.team.team_manager import TeamManager
 
         tm = TeamManager.get_instance()
+        sid = str(session_id or "")
+        if sid and tm.is_team_member(sid):
+            return tm.get_leader_window_id() == sid
+        window_id = getattr(backend, "_window_id", None)
+        if not window_id:
+            return False
         return bool(tm.is_team_member(window_id)) and tm.get_leader_window_id() == window_id
     except Exception:
         return False
@@ -1377,7 +1392,7 @@ class OpenAIChatWorker(QThread):
                 "message": text,
                 "current_role": "primary",
                 "is_subagent_call": False,
-                "is_team_member": _check_team_member(backend),
+                "is_team_member": _check_team_member(backend, session_id),
             }
 
         out: List[Dict] = []
@@ -1616,7 +1631,9 @@ class OpenAIChatWorker(QThread):
             StopEvent,
         )
 
-        is_team = _check_team_member(getattr(self.tool_executor, "_backend", None))
+        is_team = _check_team_member(
+            getattr(self.tool_executor, "_backend", None), str(getattr(self, "session_id", "") or "")
+        )
 
         # 提前计算 current_message_text：事件构造与后续 trigger_event 都依赖它，
         # 必须在事件构造（PreAssistantMessageEvent/PostAssistantMessageEvent）之前赋值，
@@ -1682,10 +1699,10 @@ class OpenAIChatWorker(QThread):
                 # 【新增】让 hook 能识别当前执行角色（与 subagent_worker._build_hook_context 对齐）
                 "current_role": "primary",
                 "is_subagent_call": False,
-                # 团队上下文：当前窗口是否是团队成员
-                "is_team_member": _check_team_member(backend),
+                # 团队上下文：当前会话（回退窗口）是否是团队成员
+                "is_team_member": _check_team_member(backend, _session_id),
                 # 团队 leader 标记：Stop hook 据此跳过「回报告」指令（leader 只汇总）
-                "is_team_leader": _check_team_leader(backend),
+                "is_team_leader": _check_team_leader(backend, _session_id),
             }
 
             # PreAssistantMessage / PostAssistantMessage：注入上下文使用量信息
@@ -5822,7 +5839,9 @@ class OpenAIChatWorker(QThread):
 
         from app.plugins.contracts.hook_policy import PreToolUseEvent
 
-        is_team = _check_team_member(getattr(self.tool_executor, "_backend", None))
+        is_team = _check_team_member(
+            getattr(self.tool_executor, "_backend", None), str(getattr(self, "session_id", "") or "")
+        )
         # Hook 参与级别：按 hook policy 插件判定 PreToolUse / PostToolUse 是否触发。
         # 默认 AllHookPolicy 触发全部（兼容原 HookPolicy.ALL）；
         # NONE / tool_only 插件可声明更精细的过滤。

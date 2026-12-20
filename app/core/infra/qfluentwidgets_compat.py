@@ -165,4 +165,3 @@ def patch_qfluentwidgets_icon_cache() -> None:
 
     icon._drifox_cached = True  # type: ignore[attr-defined]
     FluentIconBase.icon = icon
-    logger.debug("[qfluentwidgets-compat] 图标缓存补丁已安装")

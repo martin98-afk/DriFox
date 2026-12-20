@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
 
+from .run_state_overlay import RunStateOverlay
 from .webui import WebUIPage
 
 
@@ -71,6 +72,9 @@ class HistoryPage(WebUIPage):
         self._state_timer.setSingleShot(True)
         self._state_timer.setInterval(120)
         self._state_timer.timeout.connect(self._emit_state_refresh)
+        # 运行状态圆点的呼吸/旋转动画：Qt 透明覆盖层播放预渲染帧（见 run_state_overlay.py）
+        self._run_state_overlay = RunStateOverlay(self)
+        self._sync_run_state_overlay()
 
     @property
     def card(self):
@@ -147,11 +151,41 @@ class HistoryPage(WebUIPage):
         if row_states or member_states:
             self.emit("state", {"rows": row_states, "members": member_states})
 
+    def _sync_run_state_overlay(self) -> None:
+        """覆盖层与页面同尺寸并置顶（view 重建 / 页面尺寸变化后调用）。"""
+        overlay = getattr(self, "_run_state_overlay", None)
+        if overlay is None:
+            return
+        overlay.setGeometry(self.rect())
+        overlay.raise_()
+
+    def _create_view(self) -> None:
+        # view 重建会重新 addWidget 到布局尾部，须把覆盖层再抬到最上
+        super()._create_view()
+        self._sync_run_state_overlay()
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt 回调
+        super().resizeEvent(event)
+        self._sync_run_state_overlay()
+
     def showEvent(self, event):  # noqa: N802 - Qt 回调
         """重新可见（侧栏展开 / 切回）时补一次刷新，避免隐藏期数据过期。"""
         super().showEvent(event)
+        self._sync_run_state_overlay()
         if self._ready:
             self.refresh()
+
+    def hideEvent(self, event):  # noqa: N802 - Qt 回调
+        overlay = getattr(self, "_run_state_overlay", None)
+        if overlay is not None:
+            overlay.clear()
+        super().hideEvent(event)
+
+    def refresh_style(self) -> None:
+        super().refresh_style()
+        overlay = getattr(self, "_run_state_overlay", None)
+        if overlay is not None:
+            overlay.refresh_theme()
 
     @staticmethod
     def _runtime_states() -> dict[str, str]:
@@ -475,6 +509,13 @@ class HistoryPage(WebUIPage):
     @staticmethod
     def _result(ok: bool) -> dict:
         return {"ok": bool(ok)}
+
+    def rpc_run_state_rects(self, items: list | None = None) -> dict:
+        """JS 上报的可见运行状态圆点矩形（视口 CSS px）：交覆盖层播放预渲染帧。"""
+        overlay = getattr(self, "_run_state_overlay", None)
+        if overlay is not None:
+            overlay.set_items(items or [])
+        return self._result(True)
 
     def rpc_data(self) -> dict:
         return self._data()

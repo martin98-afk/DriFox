@@ -624,6 +624,7 @@ class HistoryManager:
         team_members: str = None,
         pinned: bool = None,
         metadata: Dict = None,
+        allow_empty: bool = False,
     ):
         """保存会话
 
@@ -643,8 +644,11 @@ class HistoryManager:
             team_members: 团队成员快照（JSON 字符串，F3），None 保留现值
             pinned: 置顶标记，None 保留现值
             metadata: 会话级扩展元数据（如模型选择），None 保留现值
+            allow_empty: 允许空消息落库——团队成员会话创建时先登记一条记录
+                （无对话内容也要出现在历史/可切换/可恢复）；普通保存保持
+                `not messages` 早退（防内存释放态空消息覆盖 DB）。
         """
-        if not messages:
+        if not messages and not allow_empty:
             return
 
         # 保存前先完成 SQLite 懒加载，避免新会话进入待保存队列后，

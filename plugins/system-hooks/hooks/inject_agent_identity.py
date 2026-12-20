@@ -54,7 +54,8 @@ def hook(event: str, context: dict) -> str:
     if not context.get("is_team_member"):
         return ""
 
-    window_id = context.get("window_id", "") or ""
+    # 成员身份 ID：会话化后 = session_id（team_member_id）；兼容旧窗口身份回退 window_id
+    window_id = context.get("team_member_id", "") or context.get("window_id", "") or ""
     if not window_id:
         return ""
 

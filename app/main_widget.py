@@ -1247,9 +1247,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             mw = _mw_weak()
             if mw is None or getattr(mw, "_is_destroyed", False):
                 return False
-            if str(wid) != str(getattr(mw, "_window_id", "") or ""):
-                return False
-            mw._team_leave_now.emit(str(wid))
+            wid_s = str(wid or "")
+            if wid_s != str(getattr(mw, "_window_id", "") or ""):
+                # 会话化：成员身份 = session_id，仅处理归属本窗口的会话
+                owned = False
+                try:
+                    backend = getattr(mw, "backend", None)
+                    owned = bool(backend is not None and backend.owns_session(wid_s))
+                except Exception:
+                    owned = False
+                if not owned:
+                    return False
+            mw._team_leave_now.emit(wid_s)
             return True
 
         register_immediate_handler("team_leave", _team_leave_handler)
@@ -1494,13 +1503,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._team_fs_watcher = QFileSystemWatcher(self)
         self._team_fs_watcher.directoryChanged.connect(self._on_team_mailbox_changed)
         self._team_watch_paths: set = set()
-        self._team_processing: bool = False  # 串行处理锁
-        self._known_mail_ids: set = set()  # 已知邮箱邮件 id 快照（区分新邮件 vs 状态写回，F1 P0-1）
+        self._team_watch_member_ids: set = set()  # 当前已监听邮箱目录的成员身份（session_id）
+        # 团队会话化：邮件处理状态按成员会话（session_id）隔离
+        self._team_processing_sessions: set = set()  # 正在处理邮件的成员会话 id
+        self._team_mail_ctx: dict = {}  # session_id → {"mail":..., "from_agent":...}
+        self._team_injected_by_session: dict = {}  # session_id → [{% mail_id, mail, injected_at}]
+        self._team_known_ids: dict = {}  # session_id → set(mail_id)（区分新邮件/状态写回）
+        self._team_pending_recheck: set = set()  # 冷却期内待重检的成员会话 id
+        # 兼容旧字段（当前绑定会话的邮件处理状态投影；外部脚本/测试仍可读写）
+        self._team_processing: bool = False  # 串行处理锁（当前绑定成员会话）
+        self._known_mail_ids: set = set()  # 已知邮箱邮件 id 快照（当前绑定成员会话）
         self._last_stop_time: float = 0.0  # 手动停止时刻（停止后冷却，防止自动重触发，F1 P1-3）
-        self._injected_team_mails: list = []  # 流式中 hook 注入的团队邮件（流结束时标记完成）
-        self._team_agent_name: str = ""  # 团队模式下的 agent 名称，空=非团队模式
-        self._team_name: str = ""  # 团队名（TeamManager 模板名），空=非团队模式；供 Tab 分组使用
-        self._team_run_id: str = ""  # 团队运行标识（方案 A：/team --load 生成，团队会话自动保存时落库），空=非团队模式
+        self._injected_team_mails: list = []  # 当前绑定会话流式中注入的团队邮件
+        self._current_team_mail = None  # 当前绑定会话正在处理的任务邮件上下文
+        self._team_agent_name: str = ""  # 团队模式下的 agent 名称（当前会话投影），空=非团队模式
+        self._team_name: str = ""  # 团队名（TeamManager 模板名，当前会话投影），空=非团队模式
+        self._team_run_id: str = ""  # 团队运行标识（当前会话投影），空=非团队模式
 
         # ── 繁忙时排队消息（内存态，不持久化；切会话清空）──
         self._pending_message_queue: list = []  # [{id, text, image_paths, session_id}]
@@ -1842,6 +1860,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "context_updated": self._on_context_updated,
         }
         self.backend.set_all_callbacks(callbacks)
+        # 团队邮件会话化：后台成员会话 run 终态（stream_finished/error）回调 → 收尾该会话邮件
+        try:
+            self.backend.set_session_terminal_hook(self._on_team_session_terminal)
+        except Exception:  # noqa: BLE001 - 测试桩/旧后端正无该方法时不拦
+            pass
         # [并发] 统一服务 UI 会话事件（挂起审批/提问状态变化）：跨线程 Queued 回主线程刷新浮层
         try:
             self.backend.ui_session_event.connect(self._on_ui_service_event)
@@ -5124,7 +5147,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._do_join_team(agent_name)
 
     def _do_join_team(self, agent_name: str):
-        """实际执行加入团队"""
+        """实际执行加入团队（会话化：当前会话作为成员加入，成员身份 = session_id）"""
         agent_mgr = self.backend.agent_manager
         if not agent_mgr:
             return
@@ -5148,13 +5171,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         tm = self._get_team_manager()
         # 🆕 项目隔离：按当前标签页所属项目解析团队运行——同项目复用同一
         # run，项目尚无团队（无成员归属的 run）时新建一个空团队运行。
-        # 不能再用 get_team_run_id()：它取 team.json 顶层 run_id（跨项目全局
-        # 单槽），会让任意项目的标签页并进最近一次团队运行。
         project = str(self.__dict__.get("_current_project") or "")
         # 临时对话页的工作目录是 tmp-sessions/{window_id}，不能写进团队级
         # workdir（会污染整个团队的统一工作树）。
         join_workdir = "" if self.__dict__.get("_is_temp_scope", False) else (self._resolve_project_workdir() or "")
         run_id = tm.resolve_run_id_for_project(project, join_workdir)
+        if not run_id:
+            run_id = tm.get_team_run_id()
         self._team_run_id = run_id
         # 🛡️ M1'：按 run_id 粒度读模板名，多团队并存下不再被顶层 template
         # 单槽的最新一次写入覆盖（A 团队成员 /team --join 时不会拿到
@@ -5163,27 +5186,37 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._team_name = (tm.get_template_for_run_id(run_id) or {}).get("name") or project or "default"
         # 🛡️ M1：手动 join 路径也透传 run_id / team_label 到 TeamManager，
         # 让成员记录带上团队归属（多团队分组、跨团队拦截的前置条件）。
-        # team_label 按 run 反查：老成员记录里可能已有别的展示名；
-        # 反查失败（返回 run_id 本身）时用本 run 的模板名/项目名。
         team_label = tm.get_team_label_by_run(run_id)
         if not team_label or team_label == run_id:
             team_label = self._team_name
+        # 🛡️ B1：self._team_agent_name 必须与 agent_name 同步（界面投影）
+        self._team_agent_name = agent_name
+
+        # 会话级团队身份：写当前绑定会话 metadata + 落库（切回/重载仍识别成员身份）
+        session = None
+        try:
+            session = self.session_manager.get_current_session() if self.session_manager else None
+        except Exception:  # noqa: BLE001
+            session = None
+        member_id = self._team_member_id()
+        if session is not None:
+            try:
+                from app.core.team.team_manager import set_session_team_meta
+
+                set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
+                self._persist_session_team_meta(
+                    session, run_id=run_id, team_name=team_label, agent_name=agent_name
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[_do_join_team] 写入会话团队身份失败: {e}")
 
         tm.join_team(
-            window_id=self._window_id,
+            window_id=member_id,
             agent_name=agent_name,
             run_id=run_id,
             team_label=team_label,
         )
-        # 🛡️ B1（review 阻断修复）—— self._team_agent_name 必须保持与
-        # agent_name 同步：会话保存（agent_name 字段落空）、项目/工作目录广播
-        # （getattr 守卫拦截）、恢复路径 join_team 守卫、getattr fallback 链路
-        # 等 4 处业务功能均依赖该字段。join_team 仅写 TeamManager 成员表，
-        # 不回写窗口实例标记——此处必须显式赋值（与原行为一致）。
-        self._team_agent_name = agent_name
         # 应用团队级统一项目（若已设置）：手动加入团队后与团队共享同一项目。
-        # #5a-fix Plan C：按 run_id 粒度读取，与 tab_panel 团队框分组维度对齐。
-        # run_id 尚未生成（手动 join 早期阶段）时回退到 team_name 粒度接口。
         team_project = ""
         join_run_id = getattr(self, "_team_run_id", "") or ""
         join_team_name = getattr(self, "_team_name", "") or tm.DEFAULT_TEAM
@@ -5195,26 +5228,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._apply_team_project(team_project)
         # 应用团队级统一工作目录/工作树（若已设置）：与团队共享同一工作树
         if join_run_id:
-            # 🐛 按 run_id 粒度读取（与 projects_by_run_id 对齐），未命中不回退
-            # 顶层——顶层是跨 run_id 的污染单槽（残留值串台到新团队）。
             team_workdir = tm.get_team_workdir(join_run_id, team_name=join_team_name)
         else:
-            # run_id 尚未生成（手动 join 早期）：回退顶层兼容行为
             team_workdir = tm.get_team_workdir(team_name=join_team_name)
         if team_workdir:
             self._apply_team_workdir(team_workdir)
         self._refresh_team_ui(agent_name)
 
-        # 同步活跃窗口列表（触发失效成员清理）
+        # 同步活跃会话集合（触发失效成员清理）
         self._sync_active_windows_to_team_manager()
 
         # 启动邮箱文件监听（检测新任务邮件）
         self._start_team_watcher()
 
         # 🛡️ 团队 hook 补注入：手动 /team --join 不新建会话，SessionStart 不再
-        # 触发，团队三 hook（协作指引/团队上下文/智能体身份）挂在 SessionStart
-        # 的 #team_member matcher 下会永久缺失（新建会话才补上）。此处 join 完成
-        # 后只补触发该 matcher 组，无 matcher 组（技能/子智能体列表）不重复注入。
+        # 触发，团队三 hook 挂在 SessionStart 的 #team_member matcher 下会缺失。
         self.backend.trigger_session_event("startup", only_matchers={"#team_member"})
 
         InfoBar.success(
@@ -5226,59 +5254,57 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
     def _handle_team_leave(self, silent: bool = False, batch_disband: bool = False):
-        """离开团队
+        """离开团队（会话化：当前会话解绑成员身份，会话本身保留为普通对话）。
 
         Args:
-            silent: True 时跳过 InfoBar 提示（批量退出场景，如团队关闭按钮
-                对每个成员窗口调用此方法时，避免重复弹"已离开团队"提示）。
-            batch_disband: True 时（团队批量解散循环，TabManager
-                _on_team_close_requested 对每个成员窗口调用）走轻量路径：
-                - 跳过第 4 步全局同步（循环结束后由 TabManager 统一同步 1 次，
-                  替代原每成员 2 次 O(n×m) 全局清理）；
-                - 跳过第 5 步欢迎卡片 QWebEngineView 重建（窗口即将关闭，
-                  重建 100-500ms/窗口纯属浪费）；
-                - 置位 _batch_disband_in_progress，使该窗口 closeEvent 内的
-                  _sync_active_windows_to_team_manager 一并跳过（单窗关闭不受影响）。
+            silent: True 时跳过 InfoBar 提示（批量解散场景）。
+            batch_disband: True 时跳过逐步全局同步（解散循环结束后统一同步）。
         """
-        # 0) 批量解散标志：本窗口 closeEvent 据此跳过全局同步
         if batch_disband:
             self._batch_disband_in_progress = True
 
-        # 0.5) 🛡️ 离队前先把当前会话落盘（必须早于清团队标记）
-        # 离队后成员窗口随即关闭，closeEvent 的 _auto_save 此时 _team_run_id
-        # 已被清空；若该会话尚未入库（模板团队新建窗口复制的分支会话就是这种），
-        # 首次保存会落成 team_* 全空的普通会话，混进欢迎卡片「最近会话」。
-        # 此处提前保存，使记录落在本 run 分组下；随后关窗的二次保存走 update
-        # 路径（不传团队字段 = 保留现值），不会清空元数据。
+        # 0) 离队前先落盘当前会话（保留本轮对话内容）
         try:
-            # async：与关窗路径同口径（非 daemon 后台写盘，退出 join 兜底），
-            # 解散循环里避免 n 次同步 flush 阻塞主线程。
             self._auto_save_current_session(flush_mode="async")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_handle_team_leave] 离队前保存会话失败: {e}")
 
-        # 1) 先停 watcher，避免后续 rmtree 触发 watcher 事件重建目录
-        self._stop_team_watcher()
-
-        # 2) 离开团队（清理邮箱目录）+ 恢复用户工具权限
         tm = self._get_team_manager()
-        # 🛡️ W3b-2 1a：批量解散循环内挂起落盘（save_now=False），由 TabManager
-        # 在解散循环结束后统一 flush_pending_saves() 合并写盘（n 次 json.dump
-        # → 1 次）。单窗离开路径 save_now=True 行为不变（立即写盘）。
-        tm.leave_team(self._window_id, save_now=not batch_disband)
+        member_id = self._team_member_id()
+        session = None
+        try:
+            session = self.session_manager.get_current_session() if self.session_manager else None
+        except Exception:  # noqa: BLE001
+            session = None
+        # 清会话 metadata 团队身份并落库（避免切回/重载又被当团队成员）
+        if session is not None:
+            try:
+                from app.core.team.team_manager import set_session_team_meta
+
+                set_session_team_meta(session, run_id="")
+                self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[_handle_team_leave] 清除会话团队身份失败: {e}")
+
+        # 1) 离开团队（清理邮箱目录 + 成员表）+ 恢复用户工具权限
+        tm.leave_team(member_id, save_now=not batch_disband)
         self._tool_permission_controller.restore_user()
 
-        # 3) 清除团队标记后刷新 UI
+        # 2) 清除窗口投影团队标记后刷新 UI
         self._team_agent_name = ""
         self._team_name = ""
         self._team_run_id = ""
         self._refresh_team_ui(is_team=False)
 
-        # 4) 同步活跃窗口列表（触发失效成员清理）
-        # 🛡️ 批量解散场景跳过：每个窗口单独同步是 O(n×m) 重复清理，
-        # 由 TabManager 在解散循环结束后统一执行 1 次。
+        # 3) 同步活跃会话集合（触发失效成员清理）
         if not batch_disband:
             self._sync_active_windows_to_team_manager()
+
+        # 4) 刷新邮箱监听（去掉已离队成员目录，保留其他成员）
+        try:
+            self._rearm_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
 
         # 5) 还原智能体身份到系统 hook 设定
         try:
@@ -5286,8 +5312,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if not self.backend.get_agent(default_agent):
                 agents = self.backend.get_primary_agents()
                 default_agent = agents[0].name if agents else "build"
-            # 🛡️ 批量解散场景：窗口即将关闭，跳过 _show_initial_welcome 的
-            # QWebEngineView 重建（_on_agent_changed 其余切换逻辑保留）。
             self._on_agent_changed(default_agent, skip_welcome=batch_disband)
         except Exception:
             logger.exception("[_handle_team_leave] 切换默认智能体失败")
@@ -5295,23 +5319,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 6) 恢复模型选择按钮的 tooltip（离开团队后不再显示 agent 信息）
         self._update_model_selector_btn()
 
-        # 7) 退出团队后自动关闭本窗口标签页（团队窗口是一次性工作窗口，
-        # 留在独立区没有意义）。流式中先按标准停流路径停下 worker（与停止
-        # 按钮同语义，最多等 3s），再关窗——不能直接销毁仍在执行工具的
-        # worker 所属窗口对象树。批量解散由 TabManager 统一关闭，不重复调度。
-        if not batch_disband:
-            self._pending_close_after_leave = True
-            if getattr(self, "_is_streaming", False) or self._worker_actually_busy():
-                try:
-                    self._stop_stream_for_actions()
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[_handle_team_leave] 停流失败（继续关窗）: {e}")
-            QTimer.singleShot(0, self._close_tab_after_leave)
-
         if not silent:
             InfoBar.info(
                 "已离开团队",
-                "窗口已恢复独立模式",
+                "当前会话已恢复为普通对话",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
@@ -5320,52 +5331,58 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     # ── 团队模板（save / load / list / delete）────────
 
     def _handle_team_save(self, name: str):
-        """保存当前活跃窗口的 agent 列表为命名模板到 user-custom 插件。
+        """保存当前团队成员的 agent 角色列表为命名模板到 user-custom 插件（会话化）。
 
-        收集所有 window_registry.window_instances 的 _current_agent，
-        去重后写入 .drifox/plugins/user-custom/team_templates/<name>.yaml。
+        团队会话：取当前 run 的 TeamManager 成员角色（去重）；非团队会话：
+        取当前会话绑定的 agent（若有）。
         """
         from app.core.team.template_manager import TemplateManager
         from app.core.team.template_schema import Template, TemplateAgent
 
-        # 成员只保存所在运行。普通窗口保留原有按全部活跃窗口保存的行为。
-        source_run = getattr(self, "_team_run_id", "")
-        # 注意：_instances 可能包含已销毁的窗口（windowClosed=True），需过滤
+        tm_mgr = self._get_team_manager()
+        source_run = getattr(self, "_team_run_id", "") or ""
+        if not source_run:
+            sid = self._team_current_session_id()
+            if sid:
+                try:
+                    if tm_mgr.is_team_member(sid):
+                        source_run = tm_mgr.get_member_run_id(sid) or ""
+                except Exception:
+                    source_run = ""
         seen: set = set()
         agent_names: List[str] = []
-        active_windows: List["OpenAIChatToolWindow"] = []
-        for win in window_registry.alive_window_instances():
+        active_count = 0
+        if source_run:
             try:
-                if getattr(win, "_is_destroyed", False):
-                    continue
-                if source_run and getattr(win, "_team_run_id", "") != source_run:
-                    continue
-                # 额外检查 windowClosed（OpenAIChatToolWindow 的关闭标志）
-                if getattr(win, "windowClosed", False):
-                    continue
-                agent = getattr(win, "_current_agent", None)
-                if not agent:
-                    continue
-                active_windows.append(win)
-                if agent in seen:
-                    continue
-                seen.add(agent)
-                agent_names.append(agent)
+                for m in tm_mgr.get_members(run_id=source_run) or []:
+                    agent = str(m.get("agent_name") or "").strip()
+                    if not agent:
+                        continue
+                    active_count += 1
+                    if agent in seen:
+                        continue
+                    seen.add(agent)
+                    agent_names.append(agent)
             except Exception:
-                continue
+                pass
+        if not agent_names:
+            try:
+                cur_agent = str(getattr(self, "_current_agent", "") or "").strip()
+            except Exception:
+                cur_agent = ""
+            if cur_agent:
+                agent_names.append(cur_agent)
+                active_count = 1
 
         if not agent_names:
             InfoBar.warning(
                 "无法保存",
-                "当前没有任何活跃窗口持有有效 agent。请先 /team --join=<agent>",
+                "当前团队成员为空。请先 /team --load=<模板> 或 /team --join=<agent>",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=4000,
                 position=InfoBarPosition.BOTTOM,
             )
             return
-
-        # description 用「实际非已关闭窗口数」而非 _instances 长度（含已销毁的会偏大）
-        active_count = len(active_windows)
         # 角色描述复用：若当前团队已加载过模板（/team --load），该模板 agents 中
         # 带有的角色描述可直接复用到保存的模板；手动加入的成员无描述则保持旧格式（兼容）
         # 🛡️ M1'：按当前 run_id 读模板，避免多团队并存下顶层 template 单槽
@@ -5488,7 +5505,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             title="加载团队模板",
             content=(
                 f"确定要加载模板「{name}」吗？\n"
-                f"将新建 {needed_count} 个全新窗口并加入团队，已有标签页不会被修改或移动。\n\n"
+                f"将新建 {needed_count} 个成员会话并加入团队，当前对话不会被修改或移动。\n\n"
                 f"将加载角色：{role_names}"
             ),
             confirm_text="确认",
@@ -5685,199 +5702,178 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.debug(f"[team] 模型档案解析失败 profile={profile_id}: {exc}")
             return ""
 
-    def _spawn_team_member_window(
+    def _team_current_session_id(self) -> str:
+        """当前 UI 绑定会话 id（空串=无）。"""
+        try:
+            return str(getattr(self, "_current_session_id", "") or "")
+        except Exception:
+            return ""
+
+    def _team_member_id(self) -> str:
+        """当前会话的团队成员身份 id（会话化：成员 id = session_id）。
+
+        优先取当前绑定会话 id；测试桩/旧路径无会话上下文字段时回退旧窗口 id。
+        """
+        sid = self._team_current_session_id()
+        if sid:
+            return sid
+        try:
+            return str(getattr(self, "_window_id", "") or "")
+        except Exception:
+            return ""
+
+    def _persist_session_team_meta(self, session, *, run_id: str, team_name: str = "", agent_name: str = ""):
+        """把会话的团队身份写回历史记录（DB 列 + metadata）；失败只记日志。"""
+        try:
+            if session is None or self.history_manager is None:
+                return
+            sid = str(getattr(session, "session_id", "") or "")
+            if not sid:
+                return
+            meta = self._persistable_session_metadata(session)
+            messages = list(getattr(session, "messages", None) or [])
+            updated = self.history_manager.update_session_by_id(
+                sid,
+                messages,
+                team_run_id=run_id,
+                team_name=team_name,
+                agent_name=agent_name,
+                metadata=meta,
+            )
+            if not updated:
+                self.history_manager.save_session(
+                    messages,
+                    title=str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or ""),
+                    session_id=sid,
+                    project=self.__dict__.get("_current_project") or "默认项目",
+                    team_run_id=run_id,
+                    team_name=team_name,
+                    agent_name=agent_name,
+                    metadata=meta,
+                    allow_empty=True,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[team] 会话团队身份落库失败: {e}")
+
+    def _create_team_member_session(
         self,
         agent_name: str,
+        *,
         run_id: str = "",
         team_label: str = "",
         team_name: str = "",
         model_profile: str = "",
-        initial_session_delay_ms: int = 0,
         is_leader: bool = False,
-    ) -> Optional["OpenAIChatToolWindow"]:
-        """为团队新建一个成员窗口（_handle_team_load 与团队框"快速新建成员"共用）。
+        initial_messages=None,
+        title: str = "",
+        project: str = "",
+        trigger_hook: bool = True,
+    ):
+        """为团队新建一个成员会话（团队会话化：成员 = 会话，身份 = session_id）。
 
-        创建链路（与 _handle_team_load 原始循环体一致）：
-        1. _create_fresh_window 新建全新空白窗口（不复制任何已有窗口上下文），
-           团队标记（_team_agent_name/_team_name/_team_run_id）作为参数**前置**
-           传入，在 add_window 之前写入（D2）——Tab 管理器 add_window 时
-           _resolve_tab_team_id 直接命中团队分组，消除"tab 先落独立区"竞态。
-        2. 同步前置 join：返回后立即登记团队成员身份。此时 showEvent 排队的
-           QTimer(0) → _create_new_session 仍在事件队列中未执行，join 完成后
-           create_session 触发 SessionStart hook 时 is_team_member 已为 True，
-           团队 hook（#team_member matcher）才能命中。同时写入团队名/角色名，
-           供 Tab 管理器分组与胶囊使用。
-        3. 应用团队级统一项目（若已设置，否则继承执行构建的源窗口项目）
-        4. 300ms 延迟 _join_new_window_for_template（等 backend.agent_manager
-           就绪；C3：该回调退化为纯 UI 补注册，不再重复 join 写盘），
-           join 完成递减 _pending_arrange_count。
-           🛡️ M2：延迟回调传 keep_team_name=True——保留本方法前置写入的
-           权威归属（透传 run_id/team_name），防止回调内 get_team_run_id()
-           取到 team.json 顶层 run_id（其他团队/新 run）覆盖导致分组漂移。
-
-        ⚠️ run_id 关键约束：**复用现有 run_id**（get_team_run_id()），
-        禁止 start_team_run(force=True) 生成新 run_id——否则新窗口按
-        TabManagerWindow._resolve_tab_team_id 分组进**新团队框**而非当前团队框
-        （T3 坑 1）。仅"开新团队"路径（/team --load）与"新建任务"
-        （_handle_team_new_task）先行 force 生成 run_id。
-
-        🛡️ M1：调用方透传的 run_id / team_label / team_name 优先——多团队
-        并存场景下，team.json 顶层 run_id 可能不是调用方期望的归属（典型：
-        快速添加成员时 team.json 顶层是其他团队的 run_id，导致新窗口
-        "漂"到错误团队框）。_handle_team_load / _handle_team_add_member
-        必须各自透传自身期望的目标 run_id。
-
-        ⚠️ 角色重复：**允许同 agent_name 多窗口**（F14 快速新建成员可重复角色）。
-        TeamManager.join_team 以 window_id 为 key，同角色多窗口互不冲突；
-        Tab 分组 key 为 run_id，同组多 TabItem 渲染正常。
-
-        Args:
-            agent_name: 要创建的角色名
-            run_id: 目标团队 run_id；空串时回退到 team.json 顶层
-            team_label: 团队显示名（写入快照）；空串时回退到当前 TeamManager 推断值
-            team_name: 团队名（窗口实例 _team_name）；空串时回退到当前模板名
-
-        Returns:
-            新建窗口；创建失败返回 None（调用方负责计数与提示）
+        不再新建窗口：在 backend 上创建一个不进 UI 会话槽的会话，写 team metadata
+        （run_id/name/agent），落库（历史可见/可切回/可恢复），登记 TeamManager
+        成员（成员 id = session_id），并触发 SessionStart hook 注入团队上下文。
         """
         try:
-            tm_mgr = self._get_team_manager()
-            # 🛡️ M1：run_id 同样以调用方透传优先；空串回退到 team.json 顶层
-            # （兼容历史单团队时代的隐式行为，但多团队并存时应由调用方显式传入）。
-            # 🛡️ M1'：run_id 提前计算——下面模板名回退按 run_id 粒度读。
-            team_run_id = run_id or tm_mgr.get_team_run_id()
-            # 🛡️ D2 根治：团队标记前置传入 _create_fresh_window（add_window
-            # 之前写入），Tab 管理器 add_window 时直接命中团队分组，消除
-            # "tab 先落独立区、依赖 300ms 后置 refresh 补救"的竞态窗口期。
-            # 🛡️ M1：调用方透传的 team_name 优先（_handle_team_add_member 透传
-            # self._team_name 锁定目标团队）；空串回退到模板名（_handle_team_load 场景）。
-            # 🛡️ M1'：模板名按 run_id 粒度读，避免多团队并存下顶层 template
-            # 单槽覆盖导致新窗口 _team_name 取错（/team --load=A 后 /team --load=B
-            # 时 A 团队的成员 _team_name 全变成 B 的模板名）。
-            team_name = team_name or (tm_mgr.get_template_for_run_id(team_run_id) or {}).get("name") or "default"
-            win = self._create_fresh_window(
-                team_agent=agent_name,
-                team_name=team_name,
-                team_run_id=team_run_id,
-                # 🆕 4a：错峰触发 _create_new_session（创建团队场景专用），
-                # _spawn_team_members 按 idx × _TEAM_NEW_TASK_STAGGER_MS 透传过来。
-                # 默认 0 不影响快速新建成员（_handle_team_add_member）等单窗场景。
-                initial_session_delay_ms=initial_session_delay_ms,
-            )
-            if win is None:
+            from app.core.team.team_manager import set_session_team_meta
+
+            backend = getattr(self, "backend", None)
+            if backend is None:
                 return None
-            # 幂等赋值（防御 + 兼容：_create_fresh_window 可能被 mock/子类覆盖，
-            # 此处确保标记一定就位，供 SessionStart hook / Tab 分组使用）
-            win._team_agent_name = agent_name
-            win._team_name = team_name
-            win._team_model_profile = model_profile
-            # 复用现有 run_id（不 start_team_run，避免新成员分组漂移）
-            win._team_run_id = team_run_id
-            # 🆕 团队构建模型继承：成员窗口默认使用「发起构建的标签页」当前
-            # 选中的模型（_apply_model_selection_to_window 内部处理配置视图
-            # 复制 + 按钮刷新；异步 _load_model_configs 不会覆盖）。
-            profile_model = self._team_model_for_profile(model_profile)
-            if profile_model:
-                profile_config = self._resolve_model_config_by_query(profile_model, show_error=False)
-                if profile_config:
-                    self._apply_model_selection_to_window(
-                        win,
-                        str(profile_config.get("模型名称") or ""),
-                        str(profile_config.get("display_name") or profile_config.get("provider_name") or ""),
-                        str(profile_config.get("config_id") or ""),
-                    )
-                else:
-                    self._apply_model_selection_to_window(win)
-            else:
-                self._apply_model_selection_to_window(win)
-            # 🛡️ M1：把 run_id / team_label 透传到 join_team——**仅当调用方
-            # 显式传参（非空）时才追加到 kwargs**，避免老路径（如测试 mock
-            # 严格断言）收到意外 kwargs。
-            # 🆕 M1'：_handle_team_add_member 也透传 self._team_run_id/
-            # team_label，避免新成员加入错误的团队（多团队并存场景）；
-            # _handle_team_load 路径透传 new_run_id/team_label → 写入归属字段。
-            # _do_join_team 等其他"老路径"调用不传 → 走 TeamManager 默认空归属
-            # （向后兼容）。
-            join_kwargs = {"window_id": win._window_id, "agent_name": agent_name}
-            if team_run_id:
-                join_kwargs["run_id"] = team_run_id
-            if team_label:
-                join_kwargs["team_label"] = team_label
+            tm = self._get_team_manager()
+            run_id = str(run_id or "") or tm.get_team_run_id()
+            team_label = str(team_label or team_name or "").strip()
+            if hasattr(backend, "create_detached_session"):
+                session = backend.create_detached_session()
+            else:  # 测试桩/stub 兼容
+                session = backend.create_session(trigger_hook=False)
+            if session is None:
+                return None
+            sid = str(getattr(session, "session_id", "") or "")
+            set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
             if model_profile:
-                join_kwargs["model_profile"] = model_profile
-            tm_mgr.join_team(**join_kwargs)
-            # team_manage(create) 路径：leader 由该新窗口担任，join 后立即回写
-            # 顶层 leader_window_id（remove/群发的 leader 门禁据此判定）。
-            # 写在这里而不是 create 工具侧：window_id 只有开窗后才存在。
+                try:
+                    session.metadata["team_model_profile"] = str(model_profile)
+                except Exception:
+                    pass
+            # 团队级工作目录/项目：写进会话 metadata/归属，切回该会话时按会话解析
+            try:
+                team_wd = tm.get_team_workdir(run_id) if run_id else ""
+                if team_wd:
+                    session.metadata["workdir"] = team_wd
+            except Exception:  # noqa: BLE001
+                pass
+            if not project:
+                try:
+                    project = tm.get_project_for_run_id(run_id) if run_id else ""
+                except Exception:  # noqa: BLE001
+                    project = ""
+            project = project or (self.__dict__.get("_current_project") or "默认项目")
+            try:
+                session.originating_project = project
+            except Exception:
+                pass
+            if initial_messages:
+                try:
+                    session.set_messages(list(initial_messages), preserve_compaction=True)
+                except Exception:
+                    logger.warning(f"[_create_team_member_session] 写入初始消息失败: {agent_name}")
+            if title:
+                try:
+                    session.topic_summary = title
+                except Exception:
+                    pass
+                try:
+                    session.name = title
+                except Exception:
+                    pass
+            tm.join_team(
+                window_id=sid,
+                agent_name=agent_name,
+                run_id=run_id,
+                team_label=team_label,
+                model_profile=model_profile,
+            )
             if is_leader:
                 try:
-                    tm_mgr.set_leader_window_id(win._window_id)
-                    logger.info(f"[_spawn_team_member_window] leader 已登记: {agent_name}@{win._window_id}")
+                    tm.set_leader_window_id(sid)
                 except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[_spawn_team_member_window] leader 登记失败: {e}")
-            # 应用团队级统一项目：新窗口与团队共享同一项目。
-            # 🐛 构建团队默认项目继承：首次 /team --load / 快速新建成员时
-            # 团队级项目尚未设置（get_team_project 为空串），此前新窗口会回落到
-            # 全局默认项目，而不是继承「执行本次构建的那个标签页」的项目。
-            # 修复：从发起构建的源窗口（self._current_project）复制项目并写入
-            # 团队级，使本次所有新成员窗口与后续恢复路径共享同一项目。
-            # 注：用 __dict__.get 而非 getattr——测试用 __new__ 构造实例时
-            # 访问 Qt 子类实例属性会触发 super().__init__ 检查抛 RuntimeError。
-            # #5a-fix Plan C：按 run_id 粒度读取/写入新团队项目，避免与其他团队
-            # 残留的 DEFAULT_TEAM.project 互相覆盖。
-            # 🛡️ M1'：team_name_local 同样按 run_id 粒度读模板名，避免多团队并存下
-            # 顶层 template 单槽覆盖导致写入 projects_by_run_id 时定位错团队。
-            team_run_id_local = getattr(win, "_team_run_id", "") or tm_mgr.get_team_run_id()
-            team_name_local = (
-                getattr(win, "_team_name", "")
-                or (tm_mgr.get_template_for_run_id(team_run_id_local) or {}).get("name")
-                or "default"
-            )
-            team_project = ""
-            if team_run_id_local:
-                team_project = tm_mgr.get_project_for_run_id(team_run_id_local, team_name=team_name_local)
-            if not team_project:
-                team_project = tm_mgr.get_team_project(team_name=team_name_local)
-            if not team_project:
-                src_project = self.__dict__.get("_current_project") or ""
-                if src_project:
-                    team_project = src_project
-                    if team_run_id_local:
-                        tm_mgr.set_project_for_run_id(team_project, team_run_id_local, team_name=team_name_local)
-                    else:
-                        tm_mgr.set_team_project(team_project, team_name=team_name_local)
-            if team_project:
-                win._apply_team_project(team_project)
-            # 应用团队级统一工作目录/工作树（若已设置）：新窗口与团队共享同一工作树
-            # 🐛 按 run_id 粒度读取（与 projects_by_run_id 对齐），未命中不回退
-            # 顶层——顶层是跨 run_id 的污染单槽（残留值串台到新团队）。
-            team_workdir = tm_mgr.get_team_workdir(team_run_id_local, team_name=team_name_local)
-            if team_workdir:
-                win._apply_team_workdir(team_workdir)
-            # 延迟 join（确保 backend.agent_manager 已初始化）
-            wid = getattr(win, "_window_id", "?")
-            # 🛡️ M2（快速新建成员分组漂移根治）：延迟补注册必须传
-            # keep_team_name=True——本方法已在创建时前置写入权威归属
-            # （_team_run_id/_team_name，透传自调用方，M1/M1' 约定），
-            # _join_new_window_for_template 默认 keep_team_name=False 会在
-            # 300ms 后用 team.json **顶层** run_id（get_team_run_id()）与
-            # 当前模板名无条件覆盖：多团队并存时顶层 run_id 是其他团队的
-            # （或期间 /team --load force 生成的新 run_id），新成员窗口
-            # 归属被改写 → refresh_capsule_for_window 重分组时落入错误的
-            # / 全新的团队框（"快速添加成员漂到独立新团队"bug 根因）。
-            # 与恢复路径（_on_team_restore_requested 传 keep_team_name=True）
-            # 语义对齐：保留调用方已设的归属字段。
-            QTimer.singleShot(
-                self._TEMPLATE_JOIN_DELAY_MS,
-                lambda w=win, a=agent_name, wid=wid: self._join_new_window_for_template(w, a, wid, keep_team_name=True),
-            )
-            return win
+                    logger.warning(f"[_create_team_member_session] leader 登记失败: {e}")
+            # 落库（含 team_members 快照）：切换/恢复路径按 session_id 从历史读取团队字段
+            try:
+                if self.history_manager is not None and not getattr(session, "is_temp", False):
+                    import json as _json
+
+                    snapshot_json = ""
+                    try:
+                        snapshot_json = _json.dumps(
+                            tm.get_team_member_snapshot(run_id=run_id), ensure_ascii=False
+                        )
+                    except Exception:  # noqa: BLE001
+                        snapshot_json = ""
+                    self.history_manager.save_session(
+                        list(getattr(session, "messages", None) or []),
+                        title=title or str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or ""),
+                        session_id=sid,
+                        project=project,
+                        team_run_id=run_id,
+                        team_name=team_label,
+                        agent_name=agent_name,
+                        team_members=snapshot_json,
+                        metadata=self._persistable_session_metadata(session),
+                        allow_empty=True,
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[_create_team_member_session] 成员会话落库失败 {agent_name}: {e}")
+            if trigger_hook:
+                try:
+                    backend.trigger_session_start_hook(session)
+                except Exception:  # noqa: BLE001
+                    logger.exception(f"[_create_team_member_session] SessionStart hook 失败: {agent_name}")
+            return session
         except Exception as e:  # noqa: BLE001
-            logger.error(f"[_spawn_team_member_window] 创建成员窗口失败: {e}")
-            # 🛡️ E1 回收：窗口已构造但 join/标记失败 → 主动回收（_instances
-            # 移除 + Tab 注销 + close），避免残留"幽灵窗口"。
-            if "win" in locals() and win is not None:
-                _abort_team_window(win)
+            logger.error(f"[_create_team_member_session] 创建成员会话失败 {agent_name}: {e}")
             return None
 
     def _spawn_team_members(
@@ -5889,125 +5885,58 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         keep_current_active: bool = False,
         leader_agent: str = "",
     ) -> int:
-        """批量创建团队成员窗口（去重由调用方保证）。
+        """批量创建团队成员会话（会话化）。
 
         Args:
-            agent_names: 要创建的角色名列表（不含已存在成员）
-            run_id: 🛡️ M1 多团队归属——透传给 join_team；缺省时空串
-                （_spawn_team_member_window 回退到 tm_mgr.get_team_run_id()）
-            team_label: 🛡️ M1 多团队归属——透传给 join_team；缺省时空串
-            team_name: 🛡️ M1' 透传给 _spawn_team_member_window 的窗口实例
-                _team_name（_handle_team_add_member 锁定当前团队名，
-                避免 team.json 模板名覆盖为别的团队）
-            keep_current_active: True 时保持发起者当前 tab 不动（抑制
-                add_window 逐窗激活 + 结束后恢复原激活 tab，而非切到首个
-                成员）——供 pixel-team-studio 等管理入口与 team_manage(create)
-                使用，批量建成员不打断用户焦点；默认 False 保持 /team --load
-                现有行为。
-            leader_agent: 非空时，该角色对应的窗口创建后登记为团队 leader
-                （只认第一个匹配；team_manage(create) 传 "leader"）。
+            agent_names: 角色名或 [{agent_name, model_profile}] 列表
+            run_id / team_label / team_name: 团队归属（成员会话 metadata + TeamManager）
+            keep_current_active: True 时不把 UI 切到首个新成员会话（create 路径）
+            leader_agent: leader 角色名（缺省按 "leader"）
 
         Returns:
-            成功创建的窗口数
+            成功创建的会话数
         """
-        new_windows: List["OpenAIChatToolWindow"] = []
-        # C1 批量布局：连续 add_tab 期间跳过每次全量重建，结束统一重建一次
-
-        _tmw = TabManagerWindow.get_instance()
-        _origin_win = None
-        if _tmw is not None:
-            _tmw._tab_panel.begin_batch_add()
-            if keep_current_active:
-                try:
-                    _origin_win = _tmw.get_current_window()
-                except Exception:  # noqa: BLE001
-                    _origin_win = None
-                _tmw.begin_suppress_add_activate()
+        created = []
+        leader_assigned = False
+        leader_role = str(leader_agent or "leader").strip()
+        for entry in agent_names or []:
+            is_dict = isinstance(entry, dict)
+            name = str(entry.get("agent_name", "") if is_dict else entry).strip()
+            if not name:
+                continue
+            profile = str(entry.get("model_profile", "") if is_dict else "").strip().lower()
+            is_leader = (not leader_assigned) and (name == leader_role)
+            if is_leader:
+                leader_assigned = True
+            session = self._create_team_member_session(
+                name,
+                run_id=run_id,
+                team_label=team_label,
+                team_name=team_name,
+                model_profile=profile,
+                is_leader=is_leader,
+            )
+            if session is not None:
+                created.append(session)
+        # 活跃成员集合（防 _cleanup_stale_members 误清）
         try:
-            # 🆕 4a：错峰触发各窗 _create_new_session，避免 N 窗口 showEvent →
-            # QTimer(0) 背靠背入队让 SessionStart→BuildSystemPrompt hook 同步重入
-            # 堆叠（单窗 1.5s×N → 4 窗 8-10s 主线程封锁）。复用现有 _TEAM_NEW_TASK_STAGGER_MS
-            # 与「新建任务」链式错峰（_handle_team_new_task:5483）同常量同语义，
-            # 第 i 窗 (i × 50ms) 后再触发 session 创建。idx 从 0 起→首窗仍 0ms 行为
-            # 不变；后续窗依次 50/100/150ms 错峰，事件循环得以穿插处理绘制/输入。
-            # 仅「创建团队」路径改这一支，「新建任务」/ 单窗会话入口不动。
-            _leader_assigned = False
-            for idx, agent_entry in enumerate(agent_names):
-                agent_name = str(
-                    agent_entry.get("agent_name", "") if isinstance(agent_entry, dict) else agent_entry
-                ).strip()
-                if not agent_name:
-                    continue
-                model_profile = str(
-                    agent_entry.get("model_profile", "") if isinstance(agent_entry, dict) else ""
-                ).strip().lower()
-                _initial_session_delay_ms = idx * self._TEAM_NEW_TASK_STAGGER_MS
-                # leader 只认第一个匹配角色（create 路径清单里 leader 恒在首位）
-                _is_leader = bool(leader_agent) and not _leader_assigned and agent_name == leader_agent
-                if _is_leader:
-                    _leader_assigned = True
-                # 🛡️ M1：run_id / team_label 透传到 join_team，保证一次 /team --load
-                # 生成的所有新窗口共享同一团队归属（多团队分组基础）。
-                # 🛡️ M1'：team_name 同样透传，避免窗口实例 _team_name 被 team.json
-                # 模板名覆盖为别的团队（多团队并存下模板可能不是当前团队）。
-                win = self._spawn_team_member_window(
-                    agent_name,
-                    run_id=run_id,
-                    team_label=team_label,
-                    team_name=team_name,
-                    model_profile=model_profile,
-                    initial_session_delay_ms=_initial_session_delay_ms,
-                    is_leader=_is_leader,
-                )
-                if win is not None:
-                    new_windows.append(win)
-        finally:
-            if _tmw is not None:
-                _tmw._tab_panel.end_batch_add()
-                if keep_current_active:
-                    _tmw.end_suppress_add_activate()
-        # 🐛 模板加载后 tab 自动切到第一个成员：add_window 每次激活新窗口
-        # （批量创建 N 个成员后激活停在最后一个），此处统一切回第一个新窗口。
-        # 注：单个成员（快速新建成员 _handle_team_add_member）时切回自身，
-        # 行为不变；仅批量场景（/team --load）生效。
-        # keep_current_active：不切新成员，恢复发起前的原激活 tab（管理入口
-        # 批量建成员不打断用户焦点）。
-        if _tmw is not None and keep_current_active:
-            # 静默预热：新窗口从未被激活时，QStackedWidget 不做首次布局/渲染，
-            # 后续团队邮件（_on_send_clicked）追加的消息卡片不显示（需切到该
-            # 成员一次才补上）。这里在冻结重绘下逐窗 setCurrentWidget 一帧完成
-            # 首次布局，再恢复原 tab——用户无感，消息列表即时可显示。
+            self._sync_active_windows_to_team_manager()
+        except Exception:  # noqa: BLE001
+            pass
+        # 切到首个成员会话（leader 在首位时即 leader）
+        if created and not keep_current_active:
             try:
-                _stack = _tmw._content_area
-                _stack.setUpdatesEnabled(False)
-                for _nw in new_windows:
-                    _stack.setCurrentWidget(_nw)
+                _tmw = TabManagerWindow.get_instance()
+                if _tmw is not None:
+                    _tmw._bind_session(str(getattr(created[0], "session_id", "") or ""))
             except Exception as e:  # noqa: BLE001
-                logger.debug(f"[_spawn_team_members] 静默预热失败: {e}")
-            finally:
-                try:
-                    _stack.setUpdatesEnabled(True)
-                except Exception:  # noqa: BLE001
-                    pass
-            if _origin_win is not None and not getattr(_origin_win, "_is_destroyed", False):
-                try:
-                    _origin_idx = _tmw._window_to_index.get(id(_origin_win), -1)
-                    if 0 <= _origin_idx < len(_tmw._windows):
-                        _tmw._tab_panel.set_active_index(_origin_idx)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[_spawn_team_members] 恢复原激活 tab 失败: {e}")
-        elif new_windows and _tmw is not None:
-            try:
-                _first_idx = _tmw._window_to_index.get(id(new_windows[0]), -1)
-                if 0 <= _first_idx < len(_tmw._windows):
-                    _tmw._tab_panel.set_active_index(_first_idx)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_spawn_team_members] 切回首个成员 tab 失败: {e}")
-        # 初始化延迟计数（新窗口 join 完成后逐个递减并排列）
-        self._pending_arrange_count = len(new_windows)
-        if self._pending_arrange_count == 0:
-            self._do_team_window_arrange()
-        return len(new_windows)
+                logger.warning(f"[_spawn_team_members] 切换到首个成员会话失败: {e}")
+        # 团队邮件监听：按当前成员会话重挂
+        try:
+            self._start_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+        return len(created)
 
     def _handle_team_add_member(self):
         """团队框"快速新建成员"交互：列出可选角色（可重复），选择后创建成员会话。
@@ -6025,7 +5954,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # template 单槽被最新一次 /team --load 覆盖，导致快速新建成员弹窗
         # 展示错误模板的角色（"快速新建混入其他团队角色"bug 根因）。
         # 与 get_members(run_id=...) 的 M1' 过滤对齐——同源上下文同源过滤。
-        _target_run_id = self._team_run_id or tm_mgr.get_team_run_id()
+        _target_run_id = self._team_run_id or ""
+        if not _target_run_id:
+            _sid = self._team_current_session_id()
+            if _sid:
+                try:
+                    _target_run_id = tm_mgr.get_member_run_id(_sid) or ""
+                except Exception:
+                    _target_run_id = ""
+        if not _target_run_id:
+            _target_run_id = tm_mgr.get_team_run_id()
         template = tm_mgr.get_template_for_run_id(_target_run_id)
         # 可选角色：模板 agents ∪ 当前成员角色（去重展示；选择时可重复创建）
         all_agents: List[str] = []
@@ -6088,7 +6026,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # _handle_team_load 路径透传 new_run_id 同理。
         created = self._spawn_team_members(
             [agent_name],
-            run_id=self._team_run_id or "",
+            run_id=_target_run_id,
             team_label=self._team_name or "",
             team_name=self._team_name or "",
         )
@@ -6102,321 +6040,102 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
     def _handle_team_new_task(self):
-        """团队框"新建任务"：全员内部新建会话 + 团队级生成新 run_id（F14）。
+        """团队框"新建任务"：全员换新会话 + 团队级生成新 run_id（会话化，F14）。
 
-        一轮任务结束后，一键开启新一轮：所有成员窗口清空当前对话（内部
-        新建会话，保留窗口），团队 run_id 更新为新值——新任务所有成员共享
-        新 run_id，历史独立条目（旧任务归旧 run_id）。
-
-        顺序关键（防历史污染）：
-        1. 先对每个成员窗口 _create_new_session（内部 _auto_save_current_session
-           用**旧** run_id 落库旧任务历史 ✅）
-        2. 再用 advance_run 统一更新本队成员和恢复快照
-        3. 最后更新所有成员窗口 _team_run_id = 新 run_id（后续会话保存落新 run）
-        4. 刷新 Tab 分组（run_id 变化 → 窗口移入新团队框分组）
+        1. advance_run 生成新 run_id 并复制本队模板/项目/工作目录槽位；
+        2. 旧成员会话离队（会话历史保留在旧 run_id 分组下，不删除）；
+        3. 为每个旧成员角色建一个全新成员会话（空会话，归属新 run_id）；
+        4. 切到新 leader 会话。
         """
         tm_mgr = self._get_team_manager()
-        previous_run = getattr(self, "_team_run_id", "")
-        if not tm_mgr.is_team_member(self._window_id) or tm_mgr.get_member_run_id(self._window_id) != previous_run:
+        current_sid = self._team_current_session_id()
+        previous_run = ""
+        try:
+            if current_sid and tm_mgr.is_team_member(current_sid):
+                previous_run = tm_mgr.get_member_run_id(current_sid) or ""
+        except Exception:
+            previous_run = ""
+        if not previous_run:
+            previous_run = getattr(self, "_team_run_id", "") or ""
+        if not previous_run:
             return
         members = tm_mgr.get_members(run_id=previous_run)
         if not members:
             InfoBar.warning(
                 "无法新建任务",
-                "当前团队没有成员窗口，无法新建任务",
+                "当前团队没有成员会话，无法新建任务",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=4000,
                 position=InfoBarPosition.BOTTOM,
             )
             return
 
-        # 收集团队成员窗口实例（按 _window_id 匹配）
-        member_windows: List["OpenAIChatToolWindow"] = []
-        member_ids = {m.get("window_id") for m in members if m.get("window_id")}
-        for inst in list(window_registry.alive_window_instances()):
-            wid = getattr(inst, "_window_id", None)
-            if (
-                wid in member_ids and not getattr(inst, "_is_destroyed", False)
-                and getattr(inst, "_team_run_id", "") == previous_run
-            ):
-                member_windows.append(inst)
-        if not member_windows:
+        old_ids = [m["window_id"] for m in members if m.get("window_id")]
+        old_roles = [
+            (str(m.get("agent_name") or "").strip(), str(m.get("model_profile") or "").strip())
+            for m in members
+            if m.get("window_id")
+        ]
+        team_label = ""
+        try:
+            team_label = (tm_mgr.get_template_for_run_id(previous_run) or {}).get("name") or ""
+        except Exception:
+            team_label = ""
+        new_run_id = tm_mgr.advance_run(previous_run, old_ids)
+        if not new_run_id:
             InfoBar.warning(
                 "无法新建任务",
-                "未找到团队成员的活跃窗口",
+                "团队成员状态已变化，请重试",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=4000,
                 position=InfoBarPosition.BOTTOM,
             )
             return
-
-        # 1) 全员内部新建会话（先保存旧历史到旧 run_id）。
-        #    C3 优化：QTimer 链式交错（每窗 _TEAM_NEW_TASK_STAGGER_MS），
-        #    避免 N 个窗口的 auto_save/create_session/UI 清理背靠背占用
-        #    主线程导致 UI 冻结；welcome 渲染已由 _schedule_initial_welcome
-        #    独立交错（C2），此处不重复。
-        #    顺序约束（防历史串台）：全部 _create_new_session 完成（旧 run_id
-        #    落库）→ 才 advance_run → 更新 _team_run_id → 刷新分组。
-        from PyQt5.QtCore import QTimer as _QTimer
-
-        if any(getattr(win, "_starting_team_task", False) for win in member_windows):
-            return
-        for win in member_windows:
-            win._starting_team_task = True
-
-        def _still_here(win):
-            return (
-                not win.__dict__.get("_is_destroyed", False)
-                and win._team_run_id == previous_run
-                and tm_mgr.is_team_member(win._window_id)
-                and tm_mgr.get_member_run_id(win._window_id) == previous_run
-            )
-
-        def _run_new_task_steps(_idx: int):
-            if _idx < len(member_windows):
-                win = member_windows[_idx]
-                try:
-                    if _still_here(win):
-                        win._create_new_session(force_in_place=True)
-                except Exception as exc:
-                    logger.error(f"[_handle_team_new_task] 成员窗口新建会话失败: {exc}")
-                    for member in member_windows:
-                        member._starting_team_task = False
-                    return
-                _QTimer.singleShot(self._TEAM_NEW_TASK_STAGGER_MS, lambda: _run_new_task_steps(_idx + 1))
-                return
+        # 旧成员会话离队（旧会话记录/历史保留，仅解绑成员身份）
+        for mid in old_ids:
             try:
-                active = [win for win in member_windows if _still_here(win)]
-                if not active:
-                    return
-                new_run_id = tm_mgr.advance_run(previous_run, [win._window_id for win in active])
-                if not new_run_id:
-                    return
-                for win in active:
-                    win._team_run_id = new_run_id
-                    session = win.session_manager.get_current_session() if win.session_manager else None
-                    win.title_edit.setText(win._get_session_display_title(session))
-                    win._sync_dialog_title()
-                # 4) 刷新 Tab 分组：run_id 变化 → 窗口移入新 run_id 团队框分组
-                try:
-                    tm_win = TabManagerWindow.get_instance()
-                    if tm_win is not None:
-                        for win in active:
-                            tm_win.refresh_capsule_for_window(win)
-                        tm_win._sync_team_tray()
-                        tm_win._sync_plugin_titlebar_tabs()
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[_handle_team_new_task] 刷新 Tab 分组失败: {e}")
-                InfoBar.success(
-                    "已新建任务",
-                    f"已为 {len(active)} 个成员窗口开启新一轮任务\n新 run: {new_run_id[:8]}…",
-                    parent=TabManagerWindow.get_instance() or active[0].window(),
-                    duration=4000,
-                    position=InfoBarPosition.BOTTOM,
-                )
-            finally:
-                for member in member_windows:
-                    member._starting_team_task = False
-
-        _run_new_task_steps(0)
-
-    def _team_join_schedule_retry(self, win, agent_name, window_id, track_arrange, keep_team_name):
-        """C4 就绪轮询：安排一次延迟重试；耗尽则放弃并收口计数（E3）"""
-        retries = getattr(win, "_team_join_retries", 0)
-        if retries < self._TEAM_JOIN_MAX_RETRIES:
-            win._team_join_retries = retries + 1
-            logger.warning(
-                f"[_join_new_window_for_template] window {window_id} backend/chat_engine 未就绪，"
-                f"重试 {win._team_join_retries}/{self._TEAM_JOIN_MAX_RETRIES}"
+                tm_mgr.leave_team(mid)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[_handle_team_new_task] 旧成员会话离队失败 {str(mid)[:8]}: {e}")
+        created = []
+        leader_assigned = False
+        for role, profile in old_roles:
+            if not role:
+                continue
+            is_leader = (not leader_assigned) and role == "leader"
+            if is_leader:
+                leader_assigned = True
+            session = self._create_team_member_session(
+                role,
+                run_id=new_run_id,
+                team_label=team_label,
+                model_profile=profile,
+                is_leader=is_leader,
             )
-            QTimer.singleShot(
-                self._TEAM_JOIN_RETRY_INTERVAL_MS,
-                lambda w=win, a=agent_name, wid=window_id, ta=track_arrange, kn=keep_team_name: (
-                    self._join_new_window_for_template(w, a, wid, ta, kn)
-                ),
-            )
-            return
-        logger.error(f"[_join_new_window_for_template] window {window_id} backend 重试耗尽，放弃")
-        # 🛡️ 权限/角色兜底：耗尽不等于放弃成员身份——团队标记已前置写入，
-        # 若就此返回，controller 永不 apply（走用户权限）、引擎角色永停在
-        # build。AgentManager 在构造期同步段已就绪，权限可立即补；引擎角色
-        # 由 _on_agent_changed 内部未就绪暂存机制（_pending_agent_switch）
-        # 在 create_engines 后补执行，不依赖本轮 backend 状态。
-        if agent_name:
-            try:
-                if hasattr(win, "_apply_agent_command_permissions"):
-                    win._apply_agent_command_permissions(agent_name)
-            except Exception:  # noqa: BLE001
-                logger.exception(f"[_join_new_window_for_template] 耗尽兜底补权限失败: {agent_name}@{window_id}")
-            try:
-                if hasattr(win, "_on_agent_changed"):
-                    win._on_agent_changed(agent_name)
-            except Exception:  # noqa: BLE001
-                logger.exception(f"[_join_new_window_for_template] 耗尽兜底补切角色失败: {agent_name}@{window_id}")
-        # C4a：watcher 不依赖 backend，无条件补启动（缺则任务邮件永不主动触发；
-        # 有 _is_destroyed 守卫 + _start_team_watcher 内部 try/except）
+            if session is not None:
+                created.append(session)
         try:
-            if not getattr(win, "_is_destroyed", False):
-                win._start_team_watcher()
-        except Exception:
-            pass
-        # E3：重试耗尽同样收口计数
-        if track_arrange:
-            self._pending_arrange_count = max(0, self._pending_arrange_count - 1)
-            if self._pending_arrange_count == 0:
-                self._do_team_window_arrange()
-
-    def _join_new_window_for_template(
-        self,
-        win,
-        agent_name: str,
-        window_id: str,
-        track_arrange: bool = True,
-        keep_team_name: bool = False,
-    ):
-        """为模板新建的窗口延后执行团队 UI 补注册（确保 backend 已初始化）。
-
-        Args:
-            track_arrange: False 时旁路模板专用排列计数（恢复路径自行排列，
-                避免 _pending_arrange_count 被误递减破坏模板加载计数）
-            keep_team_name: True 时保留调用方已设置的 _team_name
-                （恢复路径用会话记录里的团队名，不覆盖为模板名）
-
-        语义（C3 写盘合并）：
-        - join_team 已由调用方**同步前置**执行（_spawn_team_member_window /
-          _on_team_restore_requested 各恰好一次），本方法**不再写盘 join**，
-          退化为纯 UI 补注册：agent 切换 + 权限 + 团队项目 + UI 刷新 + watcher。
-        - backend 未就绪 → C4 就绪轮询（_TEAM_JOIN_MAX_RETRIES 次 ×
-          _TEAM_JOIN_RETRY_INTERVAL_MS 间隔）后放弃。
-        - 所有提前 return 路径（窗口销毁 / 重试耗尽 / 异常）统一递减
-          _pending_arrange_count（E3 计数兜底），保证排列回调不垛死。
-        """
-        try:
-            if getattr(win, "_is_destroyed", False):
-                # E3：窗口已销毁 → 计数无人递减，此处统一收口
-                if track_arrange:
-                    self._pending_arrange_count = max(0, self._pending_arrange_count - 1)
-                    if self._pending_arrange_count == 0:
-                        self._do_team_window_arrange()
-                return
-            if (
-                not getattr(win, "backend", None)
-                or not win.backend.agent_manager
-                # 🐛 团队邮件角色 build 修复：_on_agent_changed 有
-                # `not self.backend.chat_engine` 守卫（ChatEngine 400ms 延迟创建），
-                # 仅等 agent_manager 会导致回调在 chat_engine 就绪前提前 return，
-                # switch_agent/set_team_context 未写入正确角色 → 邮件发件人恒为默认 build。
-                # 补查 chat_engine，就绪后再回调，从根上消除竞态。
-                or not win.backend.chat_engine
-            ):
-                # 批4 4-0b：同步补建延迟组件（DeferredTaskQueue 下 backend 组件
-                # 可能仍在队列等待；发送路径同款 ensure 兜底）。补建后复查：
-                # 就绪则当轮继续 join（重试计数不增）；仍不就绪才进入 C4 轮询。
-                try:
-                    if getattr(win, "backend", None):
-                        win.backend.ensure_deferred_components()
-                except Exception:  # noqa: BLE001
-                    logger.warning("[_join_new_window_for_template] ensure_deferred_components 失败", exc_info=True)
-                if not (getattr(win, "backend", None) and win.backend.agent_manager and win.backend.chat_engine):
-                    self._team_join_schedule_retry(win, agent_name, window_id, track_arrange, keep_team_name)
-                    return
-                # 补建成功 → 落下去继续走角色切换。原实现在此处无条件 return，
-                # 导致靠 ensure_deferred_components() 才补齐 chat_engine 的窗口
-                # 跳过 _on_agent_changed / 权限注入 / _refresh_team_ui：成员表里
-                # 角色名正确，引擎却停在默认 build，SessionStart 的身份注入与
-                # 团队工具全按错误角色走（批量建团靠后成员「丢智能体身份」根因）。
-            if hasattr(win, "_on_agent_changed"):
-                win._on_agent_changed(agent_name)
-            if hasattr(win, "_apply_agent_command_permissions"):
-                win._apply_agent_command_permissions(agent_name)
-            win._team_agent_name = agent_name
-            tm_mgr = self._get_team_manager()
-            if not keep_team_name:
-                # 🛡️ M1'：按当前 run_id 粒度读模板名，多团队并存下顶层 template
-                # 单槽覆盖不再影响本路径（老窗口加入新团队时取对模板名）。
-                _tpl_run_id = getattr(win, "_team_run_id", "") or tm_mgr.get_member_run_id(window_id)
-                win._team_name = (tm_mgr.get_template_for_run_id(_tpl_run_id) or {}).get("name") or "default"
-                # 🛡️ 恢复路径 keep_team_name=True 时保留调用方已设的 run_id
-                # （恢复窗口已设 new_run_id，避免延长期内被中途 start_team_run
-                # 刷新覆盖，导致恢复窗口归入错误 run_id 分组漂移）
-                win._team_run_id = _tpl_run_id
-            # 🛡️ C3：不再重复 join_team（调用方已同步前置执行，恰好一次写盘）
-            # 应用团队级统一项目（若已设置）：延迟补注册后与团队共享同一项目。
-            # #5a-fix Plan C：按 run_id 粒度读取，与 tab_panel 团队框分组对齐。
-            team_project = ""
-            join_run_id_local = getattr(win, "_team_run_id", "") or ""
-            join_team_name_local = getattr(win, "_team_name", "") or "default"
-            if join_run_id_local:
-                team_project = tm_mgr.get_project_for_run_id(join_run_id_local, team_name=join_team_name_local)
-            if not team_project:
-                team_project = tm_mgr.get_team_project(team_name=join_team_name_local)
-            if team_project:
-                win._apply_team_project(team_project)
-            # 应用团队级统一工作目录/工作树（若已设置）：与团队共享同一工作树
-            # 🐛 按 run_id 粒度读取（与 projects_by_run_id 对齐），未命中不回退
-            # 顶层——顶层是跨 run_id 的污染单槽（残留值串台到新团队）。
-            team_workdir = tm_mgr.get_team_workdir(join_run_id_local, team_name=join_team_name_local)
-            if team_workdir:
-                win._apply_team_workdir(team_workdir)
-            if hasattr(win, "_refresh_team_ui"):
-                try:
-                    win._refresh_team_ui(agent_name)
-                except Exception:
-                    pass
-            if hasattr(win, "_start_team_watcher"):
-                try:
-                    win._start_team_watcher()
-                except Exception:
-                    pass
             self._sync_active_windows_to_team_manager()
-            logger.info(f"[_join_new_window_for_template] {agent_name}@{window_id} 已加入模板团队")
-
-            if track_arrange:
-                # 选中该窗口并递减待排列计数
-                self._pending_arrange_count = max(0, self._pending_arrange_count - 1)
-                try:
-                    from app.tray_manager import TrayManager
-
-                    tm_tray = TrayManager.get_instance()
-                    dialog = win.window() if hasattr(win, "window") else win
-                    if dialog and dialog is not win and hasattr(dialog, "set_selection_indicator"):
-                        tm_tray._select_window(dialog)
-                except Exception:
-                    pass
-
-                if self._pending_arrange_count == 0:
-                    self._do_team_window_arrange()
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[_join_new_window_for_template] 失败: {e}")
-            # 🛡️ C4 兜底：异常时窗口可能已建成，至少刷新胶囊使其归入团队分组
+        except Exception:  # noqa: BLE001
+            pass
+        if created:
             try:
-                if not getattr(win, "_is_destroyed", False):
-                    tm_win = TabManagerWindow.get_instance()
-                    if tm_win is not None:
-                        tm_win.refresh_capsule_for_window(win)
-            except Exception:
-                pass
-            # C4a 兜底：角色切换等步骤异常时正常路径末尾的 watcher 启动会被跳过，
-            # 缺 watcher 成员永远收不到任务邮件。_rearm_team_watcher 自带
-            # _team_agent_name 守卫，非成员窗口调用是 no-op。
+                tmw = TabManagerWindow.get_instance()
+                if tmw is not None:
+                    tmw._bind_session(str(getattr(created[0], "session_id", "") or ""))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[_handle_team_new_task] 切换到新成员会话失败: {e}")
             try:
-                if not getattr(win, "_is_destroyed", False):
-                    win._start_team_watcher()
+                self._start_team_watcher()
             except Exception:  # noqa: BLE001
                 pass
-            if track_arrange:
-                self._pending_arrange_count = max(0, self._pending_arrange_count - 1)
-                if self._pending_arrange_count == 0:
-                    self._do_team_window_arrange()
-
-    def _do_team_window_arrange(self):
-        """在模板加载后自动排列已选中的窗口（归零回调）。"""
-        try:
-            from app.tray_manager import TrayManager
-
-            TrayManager.get_instance().arrange_selected_windows_grid()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[_do_team_window_arrange] 网格排列失败: {e}")
+        InfoBar.success(
+            "已新建任务",
+            f"已为 {len(created)} 个成员会话开启新一轮任务\n新 run: {new_run_id[:8]}…",
+            parent=TabManagerWindow.get_instance() or self.window(),
+            duration=4000,
+            position=InfoBarPosition.BOTTOM,
+        )
 
     def _handle_team_templates(self):
         """列出所有已保存模板。"""
@@ -6540,19 +6259,47 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     # ── 邮箱监听与任务处理 ───────────────────────────
 
+    def _team_member_ids(self) -> list:
+        """当前团队成员身份集合（session_id 列表）。"""
+        try:
+            tm = self._get_team_manager()
+            return [str(m.get("window_id") or "") for m in tm.get_members() if m.get("window_id")]
+        except Exception:
+            return []
+
+    def _team_is_bound_member(self, member_id, *, strict: bool = False) -> bool:
+        """member_id 是否即「当前 UI 绑定会话」。
+
+        strict=False：无会话上下文（旧窗口单会话路径/测试桩）时视为绑定（向后兼容）。
+        """
+        sid = self._team_current_session_id()
+        if not sid:
+            return not strict
+        return str(member_id) == sid
+
+    def _team_mail_known_ids(self, member_id):
+        """取某成员会话的已知邮件 id 集合（按会话隔离）。"""
+        known = getattr(self, "_team_known_ids", None)
+        if known is None:
+            known = self._team_known_ids = {}
+        return known.setdefault(str(member_id), set())
+
+    def _team_injected_list(self, member_id):
+        """取某成员会话的 hook 注入邮件跟踪列表。"""
+        bucket = getattr(self, "_team_injected_by_session", None)
+        if bucket is None:
+            bucket = self._team_injected_by_session = {}
+        return bucket.setdefault(str(member_id), [])
+
     def _start_team_watcher(self):
-        """启动邮箱目录的文件系统监听"""
+        """启动邮箱目录监听（会话化：监听全部成员会话的 mailbox 目录）。"""
         self._rearm_team_watcher()
-
-        # 🛡️ 启动快照（F1 P0-1）：记录当前已有邮件 id，后续 watcher 事件只对"新 id"响应，
-        # 状态写回（mark_mail_running/pending/done 改写同一文件）不会回流重触发。
-        self._known_mail_ids = self._snapshot_mail_ids()
-
+        # 启动快照（F1 P0-1）：已有邮件 id 记入已知，watcher 只对新 id 响应
+        for mid in self._team_member_ids():
+            self._team_mail_known_ids(mid).update(self._snapshot_mail_ids(mid))
         # 启动时立即处理已有未处理邮件
         self._check_and_process_pending()
-
-        # 🛡️ 邮箱目录一旦被外部删除（清理逻辑 / 手工删除），QFileSystemWatcher 会永久
-        # 丢失该路径且不再回调，成员将彻底收不到任务邮件。用低频定时器自愈。
+        # 目录被删/路径丢失自愈定时器（低频重挂）
         timer = getattr(self, "_team_watch_guard_timer", None)
         if timer is None:
             timer = QTimer(self)
@@ -6563,147 +6310,194 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             timer.start()
 
     def _rearm_team_watcher(self):
-        """确保邮箱目录存在且处于监听中（目录被删后可自愈重建）"""
+        """确保所有成员会话的 mailbox 目录存在且处于监听中（目录被删可自愈重建）。"""
         if getattr(self, "_is_destroyed", False):
             return
-        if not getattr(self, "_team_agent_name", ""):
-            return  # 非团队模式，无需监听
         from app.core.team.team_manager import TeamManager
 
         try:
             tm = TeamManager.get_instance()
-            mailbox_path = tm._mailbox_dir("default", self._window_id)
-            mailbox_path.mkdir(parents=True, exist_ok=True)
-            mailbox_dir = str(mailbox_path)
-            # Qt 会在路径失效时把它从 directories() 中剔除，需重新 addPath
-            if mailbox_dir not in self._team_fs_watcher.directories():
-                self._team_fs_watcher.addPath(mailbox_dir)
-                self._team_watch_paths.add(mailbox_dir)
-                # 目录曾经消失过，重新挂载后补一次轮询，避免漏掉期间到达的邮件。
-                # 仅当出现"新邮件 id"才处理：状态写回（running/pending/done 改写
-                # 同一文件）不回流，否则停止回滚的 pending 邮件会被 5s 重挂轮询
-                # 再次拉起 → 自动重触发（F1 P0-1）。
-                current_ids = self._snapshot_mail_ids()
-                if current_ids - self._known_mail_ids:
-                    self._known_mail_ids = current_ids
-                    self._check_and_process_pending()
-                else:
-                    self._known_mail_ids = current_ids
-            tm.retry_assignment_notifications(self._window_id)
+            member_ids = self._team_member_ids()
+            # 测试桩/旧路径：无成员表但有旧窗口身份时保留旧邮箱监听
+            if not member_ids:
+                legacy = self._team_member_id()
+                if not legacy or not getattr(self, "_team_agent_name", ""):
+                    return
+                member_ids = [legacy]
+            wanted = {}
+            for mid in member_ids:
+                path = tm._mailbox_dir("default", mid)
+                path.mkdir(parents=True, exist_ok=True)
+                wanted[str(path)] = mid
+            # 移除已不在成员表的旧路径
+            for p in list(getattr(self, "_team_watch_paths", set())):
+                if p not in wanted:
+                    try:
+                        self._team_fs_watcher.removePath(p)
+                    except Exception:
+                        pass
+                    self._team_watch_paths.discard(p)
+            for p, mid in wanted.items():
+                if p not in self._team_fs_watcher.directories():
+                    self._team_fs_watcher.addPath(p)
+                    self._team_watch_paths.add(p)
+                    # 目录曾消失后重挂：补一次 diff 检查（只处理出现的新邮件 id）
+                    current = self._snapshot_mail_ids(mid)
+                    known = self._team_mail_known_ids(mid)
+                    if current - known:
+                        known.clear()
+                        known.update(current)
+                        self._check_and_process_pending(mid)
+                    else:
+                        known.clear()
+                        known.update(current)
+                try:
+                    tm.retry_assignment_notifications(mid)
+                except Exception:
+                    pass
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[TeamWatcher] 重挂邮箱监听失败: {e}")
 
     def _stop_team_watcher(self):
-        """停止邮箱文件监听"""
+        """停止邮箱文件监听（全部成员目录）。"""
         timer = getattr(self, "_team_watch_guard_timer", None)
         if timer is not None:
             try:
                 timer.stop()
             except Exception:
                 pass
-        for p in list(self._team_watch_paths):
+        for p in list(getattr(self, "_team_watch_paths", set())):
             try:
                 self._team_fs_watcher.removePath(p)
             except Exception:
                 pass
         self._team_watch_paths.clear()
+        self._team_watch_member_ids = set()
 
-    def _snapshot_mail_ids(self) -> set:
-        """扫描当前邮箱目录的邮件 id 集合（F1 P0-1）。
+    def _snapshot_mail_ids(self, member_id=None) -> set:
+        """扫描某成员会话邮箱目录的邮件 id 集合（F1 P0-1）。
 
-        用于区分"新邮件到达"与"状态写回"：TeamManager 状态写回
-        （mark_mail_running/pending/done 经 _write_json 改写邮箱目录内
-        mail_*.json）也会触发 directoryChanged（Windows 实测），但状态变化
-        由调用方直接驱动，watcher 回流只会造成"停止后 pending 邮件立即被
-        重新拉起"的自触发循环。id 集合不变 → 纯状态写回；出现新 id → 新邮件。
+        用于区分「新邮件到达」与「状态写回」：TeamManager 状态写回
+        （mark_mail_running/pending/done 改写 mail_*.json）也会触发
+        directoryChanged；id 集合不变 → 纯状态写回；出现新 id → 新邮件。
         """
         try:
             tm = self._get_team_manager()
-            return {m.get("id") for m in tm.get_mailbox_mails(self._window_id) if m.get("id")}
+            mid = str(member_id or self._team_member_id())
+            return {m.get("id") for m in tm.get_mailbox_mails(mid) if m.get("id")}
         except Exception:  # noqa: BLE001
             return set()
 
+    def _member_id_from_mailbox_path(self, path: str) -> str:
+        """由 mailbox 目录路径反查成员身份（session_id）。"""
+        try:
+            return Path(path).name if path else ""
+        except Exception:
+            return ""
+
     def _on_team_mailbox_changed(self, path: str):
-        """邮箱目录变更 → 检查新邮件，串行处理（F1 P0-1：只响应新邮件文件）"""
+        """邮箱目录变更 → 只检查对应成员会话的新邮件（F1 P0-1）。"""
         if getattr(self, "_is_destroyed", False):
             self._stop_team_watcher()
             return
-        current_ids = self._snapshot_mail_ids()
-        if current_ids == self._known_mail_ids:
+        mid = self._member_id_from_mailbox_path(path or "") or self._team_member_id()
+        if not mid:
+            return
+        current_ids = self._snapshot_mail_ids(mid)
+        known = self._team_mail_known_ids(mid)
+        if current_ids == known:
             return  # 纯状态写回（running/pending/done），不回流处理
-        self._known_mail_ids = current_ids
-        self._check_and_process_pending()
+        known.clear()
+        known.update(current_ids)
+        self._check_and_process_pending(mid)
 
-    def _check_and_process_pending(self):
-        """检查并处理待办任务邮件（串行：一次只处理一个）
+    def _check_and_process_pending(self, member_id=None):
+        """检查并处理某成员会话的待办任务邮件（每会话串行：一次只处理一个）。
 
-        流式路径：作为 hook 消息注入到当前消息流，不中断流式。
-        LLM 在下一轮 API 调用时自动看到（与子智能体完成信号机制相同）。
-        非流式路径：正常走对话流程处理。
+        member_id 缺省 = 当前绑定成员会话；运行中（当前绑定流式或后台 runner
+        忙）→ hook 注入不打断；空闲 → 走各会话的普通发送路径拉起新一轮。
         """
-        if self._team_processing:
+        mid = str(member_id or self._team_member_id())
+        if not mid:
+            return
+        processing = getattr(self, "_team_processing_sessions", None)
+        if processing is None:
+            processing = self._team_processing_sessions = set()
+        if mid in processing:
             return  # 正在处理中，跳过
-
+        if self._team_is_bound_member(mid) and getattr(self, "_team_processing", False):
+            return
 
         # 🛡️ 停止后冷却（F1 P1-3）：手动停止后 1s 内不自动拉起 pending 邮件。
-        # 停止回滚（mark_mail_pending 写回邮箱 JSON）与 watcher 事件之间的
-        # 竞态窗口内，任何 watcher/rearm 触发的本函数都可能把同一封邮件立即
-        # 重开新对话（用户视角"停止停不掉"）。用户手动发消息不经过本函数
-        # （worker 侧 _inject_pending_hook_messages 注入路径），不受影响。
         if time.monotonic() - getattr(self, "_last_stop_time", 0.0) < 1.0:
             logger.debug("[TeamMail] 停止冷却期内，跳过 pending 自动处理")
-            # 🛡️ G3 修复：冷却只应延迟而非吞掉本次检查——新邮件恰在冷却窗口
-            # 到达时，watcher 事件已消费（新 id 已记入 _known_mail_ids），
-            # 错过即躺尸到成员下次对话（发送方已显示发送成功，接收方无反应）。
-            # 安排冷却过期后自动重检（1s 冷却语义不变）。
-            self._schedule_pending_recheck()
+            # G3：冷却只延迟不吞掉本次检查——安排过期后自动重检
+            self._schedule_pending_recheck(mid)
             return
 
         tm = self._get_team_manager()
-        pending = tm.get_pending_tasks(self._window_id)
+        pending = tm.get_pending_tasks(mid)
         if not pending:
             return
 
         mail = pending[0]
 
-        # 🆕 流式路径：作为 hook 消息注入到当前消息流，不中断流式
-        if self._is_streaming:
-            self._inject_team_mail_as_hook(mail)
+        # 该会话是否正在运行：当前绑定看 UI 流式标志；后台会话看 runner.busy
+        running = False
+        if self._team_is_bound_member(mid):
+            running = bool(getattr(self, "_is_streaming", False))
         else:
-            # 非流式路径：正常走对话流程处理
-            self._team_processing = True
-            self._process_team_task(mail)
+            try:
+                runner = self.backend.session_runner(mid) if getattr(self, "backend", None) else None
+                running = bool(runner is not None and getattr(runner, "busy", False))
+            except Exception:
+                running = False
+        if running:
+            self._inject_team_mail_as_hook(mail, mid)
+        else:
+            processing.add(mid)
+            if self._team_is_bound_member(mid):
+                self._team_processing = True
+            self._process_team_task(mail, mid)
 
-    def _schedule_pending_recheck(self):
-        """安排冷却过期后的 pending 重检（G3：冷却窗口错过不丢邮件）
+    def _schedule_pending_recheck(self, member_id=None):
+        """安排冷却过期后的 pending 重检（G3：冷却窗口错过不丢邮件）。
 
-        冷却期可能连续命中（用户反复停止/新邮件连发），防重入标志保证
-        同一时刻至多一个待触发的重检；触发时若仍在冷却则再次顺延。
+        防重入：同一成员会话同一时刻至多一个待触发重检。
         """
-        if getattr(self, "_pending_recheck_scheduled", False):
+        mid = str(member_id or self._team_member_id())
+        pending = getattr(self, "_team_pending_recheck", None)
+        if pending is None:
+            pending = self._team_pending_recheck = set()
+        if mid in pending or getattr(self, "_pending_recheck_scheduled", False):
             return
+        pending.add(mid)
         self._pending_recheck_scheduled = True
         from PyQt5.QtCore import QTimer as _QTimer
 
-        _QTimer.singleShot(1150, self._pending_recheck_fire)
+        _QTimer.singleShot(1150, lambda m=mid: self._pending_recheck_fire(m))
 
-    def _pending_recheck_fire(self):
+    def _pending_recheck_fire(self, member_id=None):
         """冷却重检回调：复位防重入标志后重新检查 pending（窗口已销毁则跳过）"""
+        mid = str(member_id or self._team_member_id())
+        pending = getattr(self, "_team_pending_recheck", None)
+        if pending is not None:
+            pending.discard(mid)
         self._pending_recheck_scheduled = False
         if getattr(self, "_is_destroyed", False):
             return
-        self._check_and_process_pending()
+        self._check_and_process_pending(mid)
 
-    def _inject_team_mail_as_hook(self, mail: dict):
-        """流式中：将团队任务邮件作为 hook 消息注入到当前消息流
+    def _inject_team_mail_as_hook(self, mail: dict, member_id=None):
+        """流式中：将团队任务邮件作为 hook 消息注入对应会话的消息流。
 
-        复用 backend._hook_message_queue 机制（与子智能体完成信号相同），
-        邮件包装为 <system-reminder> 格式，chat_worker 在下一轮 API 调用前
-        自动消费并注入上下文，LLM 在下一轮响应中即可感知任务邮件。
+        复用 backend.deliver_internal_message（按 expected_session_id 定向；
+        会话忙时进入可靠 hook 队列由该会话 worker 下一轮消费）。
         """
         from app.core.conversation.backend import _format_hook_output
 
         tm = self._get_team_manager()
+        mid = str(member_id or self._team_member_id())
 
         task_desc = mail.get("body", mail.get("subject", ""))
         if mail.get("team_task_id"):
@@ -6713,7 +6507,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from_window = mail.get("from_window", "?")
         sender_id = f"{from_agent}@{from_window}"
 
-        # 构建 hook 内容
         content = (
             f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n"
             f"{task_desc}\n\n"
@@ -6721,162 +6514,232 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
         hook_content = _format_hook_output("TeamMail", content, wrap_system_reminder=False)
 
-        # 团队邮件与子代理结果共用 mailbox 投递语义。mail id 作为稳定
-        # delivery_id，避免 watcher/心跳重复注入同一封邮件。
-        session = self.session_manager.get_current_session() if self.session_manager else None
         delivery = getattr(self.backend, "deliver_internal_message", None)
         accepted = bool(
             callable(delivery)
-            and session is not None
+            and mid
             and delivery(
                 hook_content,
                 event_id=f"team-mail:{mail['id']}",
                 hook_event="TeamMail",
-                expected_session_id=session.session_id,
+                expected_session_id=mid,
             )
         )
-        if not callable(delivery):
-            # 兼容尚未升级的后端桩/插件宿主。真实 ChatBackend 一定走上面的
-            # mailbox API，旧宿主至少保留可靠 hook 队列语义。
-            from app.core.conversation.backend import _put_hook_message
+        if not accepted:
+            # 兼容尚未升级的后端桩/测试替身：回退旧 hook 队列语义
+            try:
+                from app.core.conversation.backend import _put_hook_message
 
-            accepted = _put_hook_message(
-                self.backend._hook_message_queue,
-                {
-                    "role": "user",
-                    "content": hook_content,
-                    "_hook_event": "TeamMail",
-                    "_hook_injected": True,
-                    "_delivery_id": f"team-mail:{mail['id']}",
-                    **({"_delivery_session_id": session.session_id} if session is not None else {}),
-                },
-            )
+                accepted = _put_hook_message(
+                    self.backend._hook_message_queue,
+                    {
+                        "role": "user",
+                        "content": hook_content,
+                        "_hook_event": "TeamMail",
+                        "_hook_injected": True,
+                        "_delivery_id": f"team-mail:{mail['id']}",
+                        "_delivery_session_id": mid,
+                    },
+                )
+            except Exception:
+                accepted = False
         if not accepted:
             logger.warning(f"[TeamMail] hook 队列拒绝邮件 #{mail['id']}，保持 pending 等待重试")
             return
 
-        tm.mark_mail_running(mail["id"], self._window_id)
+        tm.mark_mail_running(mail["id"], mid)
 
-        # 记录注入的邮件信息，供流结束时标记完成
-        self._injected_team_mails.append(
+        self._team_injected_list(mid).append(
             {
                 "mail_id": mail["id"],
                 "mail": mail,
                 "injected_at": time.time(),
             }
         )
+        logger.info(f"[TeamMail] 流式注入团队邮件: #{mail['id']} from [{sender_id}] → {str(mid)[:8]}")
 
-        logger.info(f"[TeamMail] 流式注入团队邮件: #{mail['id']} from [{sender_id}]")
-
-    def _process_team_task(self, mail: dict):
-        """处理任务邮件：标记运行中，插入聊天流走正常对话流程"""
+    def _process_team_task(self, mail: dict, member_id=None):
+        """处理任务邮件：标记运行中，走对应成员会话的发送路径。"""
         tm = self._get_team_manager()
-        tm.mark_mail_running(mail["id"], self._window_id)
+        mid = str(member_id or self._team_member_id())
+        tm.mark_mail_running(mail["id"], mid)
 
         task_desc = mail.get("body", mail.get("subject", ""))
         if mail.get("team_task_id"):
             task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
         task_desc = _clip_team_mail_desc(task_desc, mail)
         from_agent = mail.get("from_agent", "?")
-
-        # 保存邮件上下文（供流完成时清理用）
-        self._current_team_mail = {
-            "mail": mail,
-            "from_agent": from_agent,
-        }
-
-        # 显示完整发送方身份（agent@window），方便 member 回调
         from_window = mail.get("from_window", "?")
         sender_id = f"{from_agent}@{from_window}"
-
-        # 像正常对话一样发送任务消息
-        # 🔧 hook_event="TeamMail"：给消息打 _hook_event 标记，
-        # 使 get_team_first_question 等预览逻辑能识别并跳过邮件内容（R1 源头打标）
-        # 🛡️ preserve_input=True：邮件自动发送不得清空用户正在编辑的输入框/附件
-        # （Bug 修复：此前复用 _on_send_clicked 会无条件 input_area.clear()，
-        # 成员邮件到达时把用户输入框内容抹掉）。
         user_msg = f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n{task_desc}"
-        self._on_send_clicked(user_msg, hook_event="TeamMail", preserve_input=True)
 
-        # 🛡️ 团队邮件锁释放（Bug2）：_on_send_clicked 有 8+ 个 send 前提前 return
-        # 分支（模型无效无 API_KEY / 命令拦截 / 技能切换 / 无文本等），命中任一分支
-        # 都不会进入流式，但 _team_processing 已被 _check_and_process_pending 置 True。
-        # 若不释放：后续所有团队邮件被 _team_processing 拦截，且该邮件永久卡 running
-        # （团队邮件系统死锁）。_on_send_clicked 在 _do_deferred_send（下一 tick）之前
-        # 同步置 _is_streaming=True，因此返回后检查 _is_streaming 可精准区分
-        # "被提前 return 拦截" vs "正常进入流式"。
-        if not self._is_streaming:
-            self._rollback_team_mail_processing()
+        ctx = {"mail": mail, "from_agent": from_agent}
+        ctxs = getattr(self, "_team_mail_ctx", None)
+        if ctxs is None:
+            ctxs = self._team_mail_ctx = {}
+        ctxs[mid] = ctx
+
+        if self._team_is_bound_member(mid):
+            # 当前绑定会话：走 UI 发送路径（卡片/流式渲染/哨兵）
+            self._current_team_mail = ctx
+            self._on_send_clicked(user_msg, hook_event="TeamMail", preserve_input=True)
+            # 🛡️ 团队邮件锁释放（Bug2）：_on_send_clicked 有多个 send 前提前 return
+            # 分支；同步检查 _is_streaming 可区分「被拦截」vs「正常进入流式」。
+            if not self._is_streaming:
+                self._rollback_team_mail_processing(mid)
+                return
+            from PyQt5.QtCore import QTimer as _QTimer
+
+            _QTimer.singleShot(1500, lambda m=mid: self._delayed_team_mail_lock_guard(m))
             return
-        # 兜底（Bug2 防线 2）：_do_deferred_send 内 send_message_to_engine 失败会
-        # 把 _is_streaming 置回 False（下一 tick 异步发生，同步检查看不到），
-        # 1.5s 后若锁仍持有且未流式 → 复位，杜绝任何漏网路径造成永久死锁。
+
+        # 后台成员会话：经统一服务向该会话提交消息（无头运行 + 活动条可见）
+        delivered = False
+        try:
+            send = getattr(self.backend, "send_to_session", None) if getattr(self, "backend", None) else None
+            if callable(send):
+                delivered = bool(send(mid, user_msg, hook_event="TeamMail"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[TeamMail] 后台成员会话发送失败 {str(mid)[:8]}: {e}")
+        if not delivered:
+            self._rollback_team_mail_processing(mid)
+            return
         from PyQt5.QtCore import QTimer as _QTimer
 
-        _QTimer.singleShot(1500, self._delayed_team_mail_lock_guard)
+        _QTimer.singleShot(1500, lambda m=mid: self._delayed_team_mail_lock_guard(m))
 
-    def _rollback_team_mail_processing(self):
-        """团队邮件处理被拦截（未进入流式）时复位锁 + 回滚 pending（Bug2）。
-
-        与 _sync_team_mail_on_stop 的未响应分支一致：mark_mail_pending 回滚，
-        由后续 _check_and_process_pending 重新排队处理（宁可重复处理不丢失）。
-        """
+    def _rollback_team_mail_processing(self, member_id=None):
+        """团队邮件处理被拦截（未进入流式）时复位锁 + 回滚 pending（Bug2）。"""
+        mid = str(member_id or self._team_member_id())
         tm = self._get_team_manager()
-        ctx = getattr(self, "_current_team_mail", None)
+        ctxs = getattr(self, "_team_mail_ctx", None) or {}
+        ctx = ctxs.pop(mid, None)
+        if ctx is None and self._team_is_bound_member(mid):
+            ctx = getattr(self, "_current_team_mail", None)
         if ctx:
             try:
-                tm.mark_mail_pending(ctx["mail"]["id"], self._window_id)
+                tm.mark_mail_pending(ctx["mail"]["id"], mid)
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"[TeamMail] 回滚 pending 失败: {e}")
+        processing = getattr(self, "_team_processing_sessions", None)
+        if processing is not None:
+            processing.discard(mid)
+        if self._team_is_bound_member(mid):
             self._current_team_mail = None
-        self._team_processing = False
+            self._team_processing = False
 
-    def _delayed_team_mail_lock_guard(self):
-        """延迟兜底（Bug2 防线 2）：1.5s 后锁仍持有且未进入流式 → 复位。
+    def _delayed_team_mail_lock_guard(self, member_id=None):
+        """延迟兜底（Bug2 防线 2）：1.5s 后锁仍持有且未在运行 → 复位。"""
+        if getattr(self, "_is_destroyed", False):
+            return
+        mid = str(member_id or self._team_member_id())
+        processing = getattr(self, "_team_processing_sessions", None)
+        held = bool(processing and mid in processing)
+        if not held and self._team_is_bound_member(mid) and getattr(self, "_team_processing", False):
+            held = True
+        if not held:
+            return
+        running = False
+        if self._team_is_bound_member(mid):
+            running = bool(getattr(self, "_is_streaming", False))
+        else:
+            try:
+                runner = self.backend.session_runner(mid) if getattr(self, "backend", None) else None
+                running = bool(runner is not None and getattr(runner, "busy", False))
+            except Exception:
+                running = False
+        if not running:
+            self._rollback_team_mail_processing(mid)
 
-        覆盖 _do_deferred_send 中 send_message_to_engine 失败（异步把 _is_streaming
-        置回 False）等同步检查不可见的漏网路径，杜绝团队邮件系统永久死锁。
-        """
-        if not getattr(self, "_is_destroyed", False) and getattr(self, "_team_processing", False):
-            if not self._is_streaming:
-                self._rollback_team_mail_processing()
-
-    def _finalize_single_team_mail(self, mail: dict, done_result: str = "") -> bool:
-        """按实际响应状态收尾单封团队邮件（Bug3：复用 _mail_was_responded 判定）。
-
-        有响应 → mark_mail_done（结果取 last_assistant_text 或显式 done_result）；
-        无响应 → mark_mail_pending 回滚（宁可下次重复处理，不误标终态 done 丢失）。
-
-        Returns:
-            True=标 done；False=回滚 pending
-        """
+    def _finalize_single_team_mail(self, mail: dict, done_result: str = "", member_id=None) -> bool:
+        """按实际响应状态收尾单封团队邮件（有响应→done；无响应→回滚 pending）。"""
         tm = self._get_team_manager()
-        session = self.session_manager.get_current_session() if hasattr(self, "session_manager") else None
-        if self._mail_was_responded(session, mail):
+        mid = str(member_id or self._team_member_id())
+        session = None
+        backend = getattr(self, "backend", None)
+        try:
+            if backend is not None and hasattr(backend, "get_current_session"):
+                session = backend.get_current_session(mid)
+        except Exception:  # noqa: BLE001
+            session = None
+        if session is None:
+            try:
+                if self._team_is_bound_member(mid):
+                    session = self.session_manager.get_current_session()
+            except Exception:  # noqa: BLE001
+                session = None
+        if session is not None and self._mail_was_responded(session, mail):
             result = done_result or self._last_non_hook_assistant_text(session)
-            tm.mark_mail_done(mail["id"], self._window_id, result)
+            tm.mark_mail_done(mail["id"], mid, result)
             if mail.get("origin_session") and (host := TabManagerWindow.get_instance()):
                 host._sync_team_tray()
             return True
-        tm.mark_mail_pending(mail["id"], self._window_id)
+        tm.mark_mail_pending(mail["id"], mid)
         return False
 
-    def _on_task_stream_finished(self):
+    def _on_task_stream_finished(self, member_id=None):
         """流式完成后标记任务邮件为已完成（Bug3：按实际响应状态收尾）"""
-        ctx = getattr(self, "_current_team_mail", None)
+        mid = str(member_id or self._team_member_id())
+        ctxs = getattr(self, "_team_mail_ctx", None) or {}
+        ctx = ctxs.pop(mid, None)
+        if ctx is None and self._team_is_bound_member(mid):
+            ctx = getattr(self, "_current_team_mail", None)
         if not ctx:
             return
-        self._current_team_mail = None
-
+        if self._team_is_bound_member(mid):
+            self._current_team_mail = None
         mail = ctx["mail"]
-        # 🛡️ 修复（Bug3）：LLM 流式结束 ≠ 邮件已响应。若流式仅产生工具调用/
-        # 响应被截断/未输出实质内容，无条件 mark_mail_done 会把邮件误标终态
-        # 永久丢失（done 不可回退）。复用 _mail_was_responded 判定：
-        # 有响应 → done（结果取最后一条非 hook assistant 文本）；
-        # 无响应 → mark_mail_pending 回滚，由 _check_and_process_pending 重新排队。
-        self._finalize_single_team_mail(mail)
-        self._team_processing = False
-        self._check_and_process_pending()
+        self._finalize_single_team_mail(mail, member_id=mid)
+        processing = getattr(self, "_team_processing_sessions", None)
+        if processing is not None:
+            processing.discard(mid)
+        if self._team_is_bound_member(mid):
+            self._team_processing = False
+        self._check_and_process_pending(mid)
+
+    def _on_team_session_terminal(self, session_id: str, event_name: str = ""):
+        """后台成员会话 run 终态（backend 回调）：收尾该会话的团队邮件并续跑下一封。"""
+        mid = str(session_id or "")
+        if not mid:
+            return
+        try:
+            tm = self._get_team_manager()
+        except Exception:
+            return
+        # 仅团队会话（成员/正在处理的邮件）才走收尾
+        processing = getattr(self, "_team_processing_sessions", None) or set()
+        running = []
+        try:
+            running = tm.get_running_tasks(mid) or []
+        except Exception:
+            running = []
+        if mid not in processing and not running:
+            return
+        ctxs = getattr(self, "_team_mail_ctx", None) or {}
+        ctx = ctxs.pop(mid, None)
+        tracked = set()
+        if ctx and ctx.get("mail"):
+            tracked.add(ctx["mail"].get("id"))
+            self._finalize_single_team_mail(ctx["mail"], member_id=mid)
+        try:
+            self._finalize_injected_team_mails(mid)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[TeamMail] 后台会话注入邮件收尾失败: {e}")
+            tracked = set()
+        # 兜底：仍未收尾的 running 邮件
+        for mail in running:
+            if mail.get("id") in tracked:
+                continue
+            try:
+                self._finalize_single_team_mail(mail, member_id=mid)
+            except Exception:
+                pass
+        if processing is not None:
+            processing.discard(mid)
+        try:
+            self._check_and_process_pending(mid)
+        except Exception:
+            pass
 
     def _mail_was_responded(self, session, mail) -> bool:
         """判断邮件是否被 LLM 实际响应过（修复 T23：收尾不误标 done）。
@@ -6925,44 +6788,50 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return content or ""
         return ""
 
-    def _finalize_injected_team_mails(self):
-        """流式结束时，按处理状态收尾所有 hook 注入的团队邮件（修复 T23）。
+    def _finalize_injected_team_mails(self, member_id=None):
+        """流式结束时，按处理状态收尾注入的团队邮件（按成员会话）。
 
         覆盖两条注入路径：
-        1. main_widget._inject_team_mail_as_hook → _injected_team_mails 跟踪
-        2. chat_worker._inject_pending_hook_messages → 邮件状态为 "running"
+        1. _inject_team_mail_as_hook → 按会话记录的跟踪列表
+        2. chat_worker 直接注入的 "running" 邮件（tm.get_running_tasks）
 
-        关键修复：**注入 ≠ 处理**。收尾阶段注入的邮件可能未被 LLM 响应
-        （chat_worker 退出前最后一次注入后直接 return，无新一轮 API），
-        无条件 mark_mail_done 会误杀（done 是终态，永久丢失）。改为按
-        _mail_was_responded 判断：有响应 → done（结果取最后一条非 hook
-        assistant 文本）；无响应 → mark_mail_pending 回滚，由流结束后的
-        _check_and_process_pending 重新排队处理。
+        **注入 ≠ 处理**：按 _mail_was_responded 判断：有响应→done；无响应→回滚
+        pending 并立即重新拉起（_check_and_process_pending）。
         """
         tm = self._get_team_manager()
+        mid = str(member_id or self._team_member_id())
 
         done = 0
         requeued = 0
         tracked_ids = set()
 
-        # 路径 1：main_widget 跟踪的注入邮件
-        injected = getattr(self, "_injected_team_mails", None)
+        bucket = getattr(self, "_team_injected_by_session", None) or {}
+        injected = list(bucket.get(mid, ()) or ())
+        if mid in bucket:
+            bucket[mid] = []
+        if not injected and self._team_is_bound_member(mid):
+            legacy = list(getattr(self, "_injected_team_mails", None) or [])
+            if legacy:
+                injected = legacy
+                try:
+                    self._injected_team_mails.clear()
+                except Exception:  # noqa: BLE001
+                    pass
+
         if injected:
             for ctx in injected:
                 mail = ctx["mail"]
                 tracked_ids.add(mail["id"])
-                if self._finalize_single_team_mail(mail):
+                if self._finalize_single_team_mail(mail, member_id=mid):
                     done += 1
                 else:
                     requeued += 1
-            self._injected_team_mails.clear()
 
-        # 路径 2：worker 直接注入的 "running" 邮件
-        for mail in tm.get_running_tasks(self._window_id):
+        for mail in tm.get_running_tasks(mid):
             if mail["id"] in tracked_ids:
                 continue
             tracked_ids.add(mail["id"])
-            if self._finalize_single_team_mail(mail):
+            if self._finalize_single_team_mail(mail, member_id=mid):
                 done += 1
             else:
                 requeued += 1
@@ -6970,48 +6839,64 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if done or requeued:
             logger.info(f"[TeamMail] 流式结束：{done} 封已处理标 done，{requeued} 封未处理回滚 pending")
 
-        # 🛡️ G1 修复：回滚 pending 的邮件必须立即重新拉起，兑现本函数
-        # docstring 声称的"由流结束后的 _check_and_process_pending 重新排队
-        # 处理"。时序陷阱：_on_stream_finished 中 _check_and_process_pending
-        # 先于本函数执行——此刻邮件仍为 running 状态，check 落空；随后回滚
-        # 写文件触发的 directoryChanged 被 P0-1 id 快照拦截（状态写回不
-        # 回流）→ 不补拉起则邮件躺尸到成员下次对话（用户感知：发送方显示
-        # 已发送，接收成员永远没反应）。内部自带冷却守卫，停止语义不受影响。
-        self._check_and_process_pending()
+        # G1：回滚 pending 的邮件必须立即重新拉起（内部自带冷却守卫）
+        self._check_and_process_pending(mid)
 
-    def _sync_team_mail_on_stop(self):
-        """手动停止时，按处理状态收尾所有团队邮件（修复 T23：未处理回滚 pending）。
+    def _sync_team_mail_on_stop(self, member_id=None):
+        """手动停止时，按处理状态收尾团队邮件（未处理回滚 pending，按会话）。
 
         用户停止对话 ≠ 邮件处理完毕：已被 LLM 响应的邮件标 done（结果记录为
-        手动停止）；未被响应的回滚 pending，下次对话 _check_and_process_pending
-        重新处理，避免误标 done 导致邮件永久丢失。
+        手动停止）；未被响应的回滚 pending，下次对话重新处理。
         """
         tm = self._get_team_manager()
+        mid = str(member_id or self._team_member_id())
 
-        # 1. 正在处理的团队任务邮件（_process_team_task 路径）
-        if getattr(self, "_current_team_mail", None):
-            mail = self._current_team_mail["mail"]
-            self._finalize_single_team_mail(mail, done_result="用户手动停止")
-            self._current_team_mail = None
-            self._team_processing = False
+        # 1. 正在处理的团队任务邮件
+        ctxs = getattr(self, "_team_mail_ctx", None) or {}
+        ctx = ctxs.pop(mid, None)
+        if ctx is None and self._team_is_bound_member(mid):
+            ctx = getattr(self, "_current_team_mail", None)
+        if ctx is not None:
+            mail = ctx["mail"]
+            self._finalize_single_team_mail(mail, done_result="用户手动停止", member_id=mid)
+            processing = getattr(self, "_team_processing_sessions", None)
+            if processing is not None:
+                processing.discard(mid)
+            if self._team_is_bound_member(mid):
+                self._current_team_mail = None
+                self._team_processing = False
 
-        # 2. hook 注入的团队邮件（_inject_team_mail_as_hook + worker 路径）
+        # 2. hook 注入的团队邮件（按会话）
         tracked_ids = set()
-        injected = getattr(self, "_injected_team_mails", None)
+        bucket = getattr(self, "_team_injected_by_session", None) or {}
+        injected = list(bucket.get(mid, ()) or ())
+        if mid in bucket:
+            bucket[mid] = []
+        if not injected and self._team_is_bound_member(mid):
+            legacy = list(getattr(self, "_injected_team_mails", None) or [])
+            if legacy:
+                injected = legacy
+                try:
+                    self._injected_team_mails.clear()
+                except Exception:  # noqa: BLE001
+                    pass
         if injected:
-            for ctx in injected:
-                mail = ctx["mail"]
+            for ctx2 in injected:
+                mail = ctx2["mail"]
                 tracked_ids.add(mail["id"])
-                self._finalize_single_team_mail(mail, done_result="用户手动停止")
-            self._injected_team_mails.clear()
+                self._finalize_single_team_mail(mail, done_result="用户手动停止", member_id=mid)
 
-        for mail in tm.get_running_tasks(self._window_id):
+        for mail in tm.get_running_tasks(mid):
             if mail["id"] in tracked_ids:
                 continue
-            self._finalize_single_team_mail(mail, done_result="用户手动停止")
+            self._finalize_single_team_mail(mail, done_result="用户手动停止", member_id=mid)
 
     def _sync_active_windows_to_team_manager(self):
-        """同步当前所有活跃窗口 ID 到 TeamManager，触发失效成员清理"""
+        """同步当前活跃会话集合到 TeamManager，触发失效成员清理。
+
+        会话化后成员身份 = session_id：活跃集合 = 进程内所有存活会话 id
+        （各 backend 归属/会话表/runner + 当前会话）∪ 旧窗口身份（兼容老数据）。
+        """
         from app.core.team.team_manager import TeamManager
 
         tm = TeamManager.get_instance()
@@ -7020,16 +6905,41 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             wid = getattr(inst, "_window_id", None)
             if wid and not getattr(inst, "_is_destroyed", False):
                 active_ids.add(wid)
-        # 🛡️ __init__ 阶段本窗口尚未 append 进 _instances（注册在数百行之后），
-        # 若不显式补入：首个窗口会同步出空集合、后续窗口会把自己排除在活跃集之外，
-        # 导致 TeamManager 把在册成员判为 stale 并 rmtree 其邮箱目录。
-        # 窗口关闭路径已先置 _is_destroyed=True，故此处不会把将死窗口重新算作活跃。
+            if getattr(inst, "_is_destroyed", False):
+                continue
+            backend = getattr(inst, "backend", None)
+            if backend is not None:
+                try:
+                    active_ids.update(str(s) for s in getattr(backend, "_owned_session_ids", set()) or ())
+                except Exception:
+                    pass
+                try:
+                    active_ids.update(str(s) for s in getattr(backend, "_session_runners", {}) or ())
+                except Exception:
+                    pass
+                try:
+                    for s in backend.get_all_sessions() or []:
+                        sid = str(getattr(s, "session_id", "") or "")
+                        if sid:
+                            active_ids.add(sid)
+                except Exception:
+                    pass
+            try:
+                sm = getattr(inst, "session_manager", None)
+                if sm is not None:
+                    for s in sm.get_all_sessions() or []:
+                        sid = str(getattr(s, "session_id", "") or "")
+                        if sid:
+                            active_ids.add(sid)
+            except Exception:
+                pass
         self_wid = getattr(self, "_window_id", None)
         if self_wid and not getattr(self, "_is_destroyed", False):
             active_ids.add(self_wid)
+        self_sid = str(getattr(self, "_current_session_id", "") or "")
+        if self_sid:
+            active_ids.add(self_sid)
         tm.set_active_window_ids(active_ids)
-
-    # ── 内部辅助 ─────────────────────────────────────
 
     def _get_team_manager(self):
         from app.core.team.team_manager import TeamManager
@@ -9310,15 +9220,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._sync_team_member_runtime_status(state)
 
     def _sync_team_member_runtime_status(self, state: str) -> None:
-        """将 AI 状态同步到团队成员 runtime 状态（仅团队成员生效，非成员静默跳过）"""
-        from app.core.team.team_manager import TeamManager, check_team_member
+        """将 AI 状态同步到团队成员 runtime 状态（按当前会话成员身份；非成员静默跳过）"""
+        from app.core.team.team_manager import TeamManager
 
-        if not check_team_member(self._window_id):
+        member_id = self._team_member_id()
+        if not member_id:
+            return
+        try:
+            tm = TeamManager.get_instance()
+            if not tm.is_team_member(member_id):
+                return
+        except Exception:
             return
         if state in ("thinking", "streaming", "question"):
-            TeamManager.get_instance().set_member_runtime_status(self._window_id, "busy")
+            tm.set_member_runtime_status(member_id, "busy")
         elif state == "idle":
-            TeamManager.get_instance().set_member_runtime_status(self._window_id, "idle")
+            tm.set_member_runtime_status(member_id, "idle")
         # error 等其余状态不覆盖（重试期保持 busy，避免闪烁）
 
     # ══════════════════════════════════════════════════════════════
@@ -9653,16 +9570,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 保持批量翻阅体验；非流式路径已在上方加载后收起
 
     def _on_team_restore_requested(self, run_id: str):
-        """从历史面板恢复团队会话（方案 A 一键恢复）
+        """从历史面板恢复团队会话（会话化：按旧成员角色建全新成员会话）。
 
-        按 run_id 收集该团队全部成员会话（直接查 SQLite，绕开
-        _history_limit=500 截断）→ 按 agent_name 去重（每组取最新会话，
-        空消息 agent 也建窗口）→ 为每个角色新建全新窗口、加载对应历史
-        会话内容、重新登记为团队成员（join_team）→ 全部共享**全新** run_id
-        （独立团队：现有团队不被动，Tab 上独立成另一团队框；多团队并存）。
-
-        恢复语义：内容恢复 + 新 session_id + 新 run_id（恢复是一次新的团队
-        运行，产生新会话记录，不覆盖原历史记录）。
+        恢复语义：内容恢复 + 新 session_id + 新 run_id（恢复是一次新的团队运行，
+        产生新会话记录，不覆盖原历史记录）。成员会话建在当前唯一窗口的 backend 上，
+        登记 TeamManager（成员 id = 新 session_id），最后切到 leader 会话。
 
         Args:
             run_id: 要恢复的团队运行标识（来自 history_card.teamRestoreRequested）
@@ -9672,16 +9584,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not self.history_manager:
             return
 
-        # 1) 收集该团队会话（权威数据源 = SQLite）。
-        # 🛡️ 直接查 SQLite 绕开 _history_limit=500 截断——团队会话长期运行
-        # 可能被挤出内存前 500 条，用 get_history_list() 收集会漏成员
-        # （恢复成员不全的根因之一）。
+        # 1) 收集该团队会话（权威数据源 = SQLite，绕开 _history_limit 截断）
         member_sessions = []
         try:
             member_sessions = self.history_manager.get_team_sessions_by_run_id(run_id)
         except Exception:
             member_sessions = []
-
         if not member_sessions:
             InfoBar.warning(
                 "恢复失败",
@@ -9692,23 +9600,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             return
 
-        # 2) 多团队并存（M1）：恢复 = 创建**独立**新团队，不动现有团队——
-        #    - 不再调用 disband：现有团队的成员窗口 / 邮箱 / 成员登记全保留，
-        #      Tab 上原团队框继续存在；
-        #    - 不复用现有 team.json 顶层 run_id：start_team_run(force=True)
-        #      会改写顶层 run_id → 后续 /team --join 等读取 get_team_run_id()
-        #      的入口会"漂"到新团队，破坏现有团队。
-        #    → 改为直接生成 UUID 作为本次恢复的 run_id，仅写入新成员记录
-        #      （join_team 透传），不动 team.json 顶层 run_id；恢复窗口的
-        #      _team_run_id / members.run_id / team_members.run_id 三处一致
-        #      用这个 UUID → Tab 分组 key 唯一，落到独立的新团队框。
+        # 2) 恢复 = 创建**独立**新团队：新 run_id（不动现有团队/现有 run 槽位）
         tm_mgr = self._get_team_manager()
         new_run_id = uuid.uuid4().hex
 
-        # 4) 按 agent_name 去重：每组取 last_time 最新一条会话，
-        #    避免同 agent 多轮会话建重复窗口（恢复成员 4→1 的修复之一）。
-        #    空消息 agent 不跳过：窗口照常创建（仅消息为空），
-        #    保证恢复窗口数 = agent 数。
         by_agent: Dict[str, Dict] = {}
         for session in member_sessions:
             agent_name = (session.get("agent_name") or "").strip()
@@ -9718,15 +9613,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if cur is None or (session.get("last_time") or "") > (cur.get("last_time") or ""):
                 by_agent[agent_name] = session
 
-        # 🛡️ F3/T3/T18（第 3 层收口）：恢复窗口集合 = last_time 最新会话的
-        # team_members 快照（快照 = 最近一次团队状态，含全部活跃成员 wid）。
-        # - T3：快照含 window_id → 同角色多成员各建独立窗口（逐条计）；
-        #   无 wid 老格式（纯名字快照）→ 每 agent 计 1 窗口（无法区分多成员）
-        # - T18：只取最新会话快照，不并集全部会话——每次恢复都会产生携带
-        #   新 wid 快照的新会话，旧会话快照保留历史 wid；并集会随恢复次数
-        #   累积（2→4→6…）导致窗口数线性膨胀。所有成员会话都写全量快照
-        #   （_get_team_members_snapshot_json 取 team.json 全量），最新会话
-        #   快照即最近一次团队状态，天然收敛且不丢成员（F3 找回语义保留）。
+        # 成员快照：最新会话的 team_members（含同角色多成员）→ 成员计划；
+        # 无快照（老数据）→ 按 agent 每角色 1 个
         from app.utils.history_manager import parse_team_members_snapshot
 
         _latest_session = max(member_sessions, key=lambda s: s.get("last_time") or "", default=None)
@@ -9736,202 +9624,125 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if rec not in snapshot_members:
                     snapshot_members.append(rec)
 
-        # 4) 为每个 agent 创建窗口并注入恢复数据。
-        # E3（T3）：会话按 agent 分组（last_time 降序），同 agent 多窗口
-        # （同角色多成员）依次取会话——每窗口最多 1 条，不够则空窗口仍创建。
         sessions_by_agent: Dict[str, List[Dict]] = {}
         for session in member_sessions:
             agent_name = (session.get("agent_name") or "").strip()
-            if not agent_name:
-                continue
-            sessions_by_agent.setdefault(agent_name, []).append(session)
+            if agent_name:
+                sessions_by_agent.setdefault(agent_name, []).append(session)
         for lst in sessions_by_agent.values():
             lst.sort(key=lambda s: s.get("last_time") or "", reverse=True)
-        # 窗口计划（Bug 3 修复）：快照成员逐条建窗时，模板 agents（无 wid）
-        # 不再与同 agent 的 wid 记录重复建窗——get_team_member_snapshot 合并
-        # 模板 agents（无 wid）与快照成员（有 wid）落库会话快照，若逐条全建，
-        # 恢复窗口数随恢复次数线性膨胀（模板 3+成员 3 → 6→9→12…）。
-        # 语义保持：
-        # - 有 wid 记录：逐条建窗（T3 同角色多成员，如两个 build 各建 1 窗）
-        # - 无 wid 记录（模板 agents / 老格式快照）：仅当该 agent 没有任何 wid
-        #   记录时才兜底建 1 窗（F3 找回语义——模板角色无实际成员也建窗）
-        # - 最新快照为空（老数据无快照）→ by_agent 兜底（每 agent 1 窗口）
-        window_plan: List[tuple] = []
-        _wid_agents: set = set()
+
+        plan: List[tuple] = []
         if snapshot_members:
+            _wid_agents: set = set()
             for rec in snapshot_members:
                 agent = rec["agent_name"]
                 if rec.get("window_id"):
-                    window_plan.append((agent, rec["window_id"], rec.get("model_profile", "")))
+                    plan.append((agent, rec.get("model_profile", "")))
                     _wid_agents.add(agent)
             _plain_seen: set = set()
             for rec in snapshot_members:
                 agent = rec["agent_name"]
-                if rec.get("window_id"):
+                if rec.get("window_id") or agent in _wid_agents or agent in _plain_seen:
                     continue
-                if agent in _wid_agents:
-                    continue
-                if agent not in _plain_seen:
-                    _plain_seen.add(agent)
-                    window_plan.append((agent, "", ""))
+                _plain_seen.add(agent)
+                plan.append((agent, ""))
         else:
-            window_plan = [(agent, "", "") for agent in by_agent]
+            plan = [(agent, "") for agent in by_agent]
 
-        restored_count = 0
-        restored_windows = []
-        # 🛡️ 恢复窗口团队名直接用会话记录里的 team_name（set_template 仅保留
-        # 给 /team --load 模板加载路径，恢复路径不再篡改模板上下文）。
-        # 遍历取第一个非空 team_name，避免 member_sessions[0] 恰好无团队名时
-        # 兜底失败。
         team_display_name = next(
             (s.get("team_name") for s in member_sessions if (s.get("team_name") or "").strip()),
             "团队对话",
         )
-        _agent_window_index: Dict[str, int] = {}
-        # [I8] 批量预取全部成员会话消息：N 次 get_session_messages（每次
-        # SELECT * 全 blob 读+解压+extras）→ 引擎 get_by_ids 1~2 次 IN 查询
-        # + 每会话 extras 小查询。预取顺序复刻下方循环的 idx 选择逻辑，保证
-        # 命中同一批 session_id；未命中（引擎无能力/批量失败/DB 无记录）时
-        # 循环内回退原单读，语义与旧实现一致。
-        _bulk_member_messages: Dict[str, List[Dict]] = {}
-        try:
-            _probe_index: Dict[str, int] = {}
-            _plan_sids: List[str] = []
-            for _p_agent, _p_wid, _p_profile in window_plan:
-                _p_idx = _probe_index.get(_p_agent, 0)
-                _probe_index[_p_agent] = _p_idx + 1
-                _p_sessions = sessions_by_agent.get(_p_agent, [])
-                _p_session = _p_sessions[_p_idx] if _p_idx < len(_p_sessions) else {}
-                _p_sid = _p_session.get("session_id", "")
-                if _p_sid:
-                    _plan_sids.append(_p_sid)
-            if _plan_sids and self.history_manager:
-                _bulk_member_messages = self.history_manager.get_sessions_messages_bulk(_plan_sids)
-        except Exception as _bulk_err:
-            logger.warning(f"[RestoreTeam] 成员会话批量预取失败，回退逐个读取: {_bulk_err}")
-            _bulk_member_messages = {}
-        # C1 批量布局：连续 add_tab 期间跳过每次全量重建，结束统一重建一次
-        from app.widgets.tab_manager_window import TabManagerWindow as _TMW
 
-        _tmw = _TMW.get_instance()
-        if _tmw is not None:
-            _tmw._tab_panel.begin_batch_add()
-        try:
-            for agent_name, _snap_wid, model_profile in window_plan:
-                idx = _agent_window_index.get(agent_name, 0)
-                _agent_window_index[agent_name] = idx + 1
-                agent_sessions = sessions_by_agent.get(agent_name, [])
-                session = agent_sessions[idx] if idx < len(agent_sessions) else {}
-                session_id = session.get("session_id", "")
-                try:
-                    if session_id and session_id in _bulk_member_messages:
-                        messages = _bulk_member_messages[session_id]
-                    else:
-                        messages = self.history_manager.get_session_messages(session_id) or []
-                except Exception:
-                    messages = []
-                try:
-                    # 🛡️ 分支数据在 _create_fresh_window 内部 add_window（触发
-                    # showEvent）之前赋值，消除"分支数据赋值太晚"竞态——避免
-                    # showEvent 先走 _create_new_session 导致历史消息无法加载。
-                    # project 透传保持会话原项目归属（历史会话"无法加载"修复）。
-                    # 🛡️ D2：团队标记随调用前置传入（add_window 之前写入），
-                    # 恢复窗口 Tab 直接命中团队分组（同 run_id 团队框）。
-                    win = self._create_fresh_window(
-                        branch_data={
-                            "messages": messages,
-                            "name": session.get("title") or session.get("name") or f"团队对话 {agent_name}",
-                            "project": session.get("project") or "",
-                        },
-                        team_agent=agent_name,
-                        team_name=team_display_name,
-                        team_run_id=new_run_id,
-                    )
-                    if win is None:
-                        continue
-                    # 🆕 恢复成员最后使用的模型：从该成员最新会话消息提取
-                    # assistant 消息的 model_name/provider_name/config_id 还原到
-                    # 窗口（config_id 最精确，优先直查；无 assistant 消息 →
-                    # 回退继承构建者标签页模型）。
-                    _last_model, _last_provider, _last_config_id = "", "", ""
-                    for _m in reversed(messages):
-                        if _m.get("role") == "assistant" and _m.get("model_name"):
-                            _last_model = _m["model_name"]
-                            _last_provider = _m.get("provider_name", "") or ""
-                            _last_config_id = _m.get("config_id", "") or ""
-                            break
-                    self._apply_model_selection_to_window(win, _last_model, _last_provider, _last_config_id)
-                    # 团队标记 + 重新登记成员（join_team 幂等；标记由 D2 前置赋值，
-                    # 此处幂等重写保持与 _spawn_team_member_window 一致的防御语义）
-                    win._team_agent_name = agent_name
-                    win._team_name = team_display_name
-                    win._team_run_id = new_run_id
-                    win._team_model_profile = model_profile
-                    # 🛡️ M1：恢复路径也补回团队归属——run_id 沿用局部变量
-                    # new_run_id（用户期望恢复后归属原 run_id），team_label
-                    # 沿用 team_display_name（恢复窗口与原团队同名）。
-                    tm_mgr.join_team(
-                        window_id=win._window_id,
-                        agent_name=agent_name,
-                        run_id=new_run_id,
-                        team_label=team_display_name,
-                        model_profile=model_profile,
-                    )
-                    restored_windows.append(win)
-                    restored_count += 1
-                except Exception as e:  # noqa: BLE001
-                    logger.error(f"[_on_team_restore_requested] 恢复成员 {agent_name} 失败: {e}")
-        finally:
-            if _tmw is not None:
-                _tmw._tab_panel.end_batch_add()
+        # 3) 每个计划角色新建成员会话（复用旧会话消息内容）
+        restored_sessions = []
+        restored_infos = []
+        agent_index: Dict[str, int] = {}
+        leader_assigned = False
+        for agent_name, model_profile in plan:
+            idx = agent_index.get(agent_name, 0)
+            agent_index[agent_name] = idx + 1
+            agent_sessions = sessions_by_agent.get(agent_name, [])
+            old = agent_sessions[idx] if idx < len(agent_sessions) else {}
+            old_sid = str(old.get("session_id") or "")
+            try:
+                messages = self.history_manager.get_session_messages(old_sid) if old_sid else []
+            except Exception:
+                messages = []
+            title = (old.get("title") or old.get("name") or "").strip()
+            is_leader = (not leader_assigned) and agent_name == "leader"
+            if is_leader:
+                leader_assigned = True
+            try:
+                session = self._create_team_member_session(
+                    agent_name,
+                    run_id=new_run_id,
+                    team_label=team_display_name,
+                    model_profile=model_profile,
+                    is_leader=is_leader,
+                    initial_messages=messages or None,
+                    title=title,
+                    project=str(old.get("project") or ""),
+                )
+                if session is None:
+                    continue
+                restored_sessions.append(session)
+                restored_infos.append((str(session.session_id or ""), agent_name, model_profile))
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[_on_team_restore_requested] 恢复成员 {agent_name} 失败: {e}")
 
-        # 🛡️ T18：重建顶层 team_members 快照——仅保留本次实际恢复的窗口，
-        # 清除历史残留 wid（T3 key=window_id 后快照只增不删，残留会导致
-        # 下次恢复按 snap_counts 计数 → 窗口数随恢复次数线性膨胀 2→4→6…）。
-        # 重建后快照 = 实际窗口集合，多次恢复窗口数恒定（= 成员数）。
-        # 🛡️ M1：传 4 元组 (wid, agent, run_id, team_label)——把团队归属一并
-        # 写入快照，恢复路径不依赖后续 update_member_team 二次回填（已
-        # 在 join_team 写入 + 重建确认）。
+        # 4) 重建 team_members 快照（清除历史残留 wid，多次恢复成员数恒定）
         try:
             tm_mgr.rebuild_team_members_snapshot(
                 [
-                    (
-                        w._window_id,
-                        w._team_agent_name,
-                        new_run_id,
-                        team_display_name,
-                        getattr(w, "_team_model_profile", ""),
-                    )
-                    for w in restored_windows
+                    (sid, agent_name, new_run_id, team_display_name, model_profile)
+                    for sid, agent_name, model_profile in restored_infos
                 ]
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_on_team_restore_requested] 重建成员快照失败: {e}")
 
-        # 5) 延后为每个恢复窗口执行完整初始化（切换 agent + 注册成员 +
-        #    刷新 UI + 启动 watcher）。与模板加载路径共用
-        #    _join_new_window_for_template，但：
-        #    - track_arrange=False：旁路模板专用排列计数（恢复路径自行排列，
-        #      避免 _pending_arrange_count 被误递减破坏模板加载计数）
-        #    - keep_team_name=True：保留会话记录里的团队名（不覆盖为模板名，
-        #      保护 test_restore_uses_team_name_from_session）
-        for win in restored_windows:
-            QTimer.singleShot(
-                self._TEMPLATE_JOIN_DELAY_MS,
-                lambda w=win: self._join_new_window_for_template(
-                    w,
-                    getattr(w, "_team_agent_name", ""),
-                    getattr(w, "_window_id", "?"),
-                    track_arrange=False,
-                    keep_team_name=True,
-                ),
+        # 5) 新会话记录补写 team_members 快照（历史恢复不依赖当前 team.json）
+        try:
+            import json as _json
+
+            snapshot_json = _json.dumps(
+                tm_mgr.get_team_member_snapshot(run_id=new_run_id), ensure_ascii=False
             )
+            for session in restored_sessions:
+                try:
+                    self.history_manager.update_session_by_id(
+                        str(session.session_id or ""),
+                        list(getattr(session, "messages", None) or []),
+                        team_members=snapshot_json,
+                    )
+                except Exception:
+                    pass
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_on_team_restore_requested] 写成员快照失败: {e}")
 
-        # 6) 延后排列恢复的窗口（等窗口初始化完成后统一网格排列）
-        if restored_windows:
-            QTimer.singleShot(self._TEMPLATE_JOIN_DELAY_MS, self._do_team_window_arrange)
-
+        restored_count = len(restored_sessions)
         if restored_count > 0:
+            try:
+                self._sync_active_windows_to_team_manager()
+            except Exception:  # noqa: BLE001
+                pass
+            # 切到 leader 会话（无 leader 则首个成员会话）
+            try:
+                leader_sid = next(
+                    (sid for sid, agent_name, _p in restored_infos if agent_name == "leader"),
+                    restored_infos[0][0],
+                )
+                tmw = TabManagerWindow.get_instance()
+                if tmw is not None and leader_sid:
+                    tmw._bind_session(leader_sid)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[_on_team_restore_requested] 切换到恢复成员会话失败: {e}")
+            try:
+                self._start_team_watcher()
+            except Exception:  # noqa: BLE001
+                pass
             InfoBar.success(
                 "团队已恢复",
                 f"已恢复 {restored_count} 个成员会话",
@@ -9940,19 +9751,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 position=InfoBarPosition.BOTTOM,
             )
         else:
-            # 🛡️ S-3：恢复失败（无可建窗）但未触碰现有团队——独立新团队语义下
-            # 现有团队完整保留，无需"重新发起恢复"措辞；只提示本次未恢复。
             InfoBar.warning(
                 "团队会话恢复失败",
-                "未创建任何恢复窗口（可能为空会话）",
+                "未创建任何恢复成员会话（可能为空会话）",
                 parent=TabManagerWindow.get_instance() or self.window(),
                 duration=4000,
                 position=InfoBarPosition.BOTTOM,
             )
-        # 会话数据变更统一通知：恢复团队会话产生新会话记录（新 run_id），
-        # 历史面板/欢迎卡片需同步 + 跨窗口广播
-        self._notify_history_data_changed()
-        # ★ 页签保持：团队恢复后不强制切页签（原跳工作树已移除）
+        # 会话数据变更统一通知：恢复团队会话产生新会话记录（新 run_id）
+        try:
+            self._notify_history_data_changed()
+        except Exception:  # noqa: BLE001
+            pass
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -12670,6 +12480,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
+        # 团队会话化：新建会话 = 普通对话，清窗口投影团队标记（成员身份随会话走）
+        self._team_agent_name = ""
+        self._team_name = ""
+        self._team_run_id = ""
         # 输入框草稿按会话隔离：新会话无草稿则清空，已有草稿则恢复
         self._restore_input_draft_for_session(session.session_id)
         # [并发] 排队消息按 session_id 归属：切走不清（旧会话后台流结束自动续发），
@@ -17836,83 +17650,67 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
     def _sync_team_markers_from_record(self, session_record: Dict):
-        """从会话记录同步窗口团队标记（F4 公共逻辑，两个加载路径共用）
+        """从会话记录同步当前会话的团队身份（F4 公共逻辑，两个加载路径共用）
 
-        - _load_session_from_record：历史面板 index / 成员直选加载
-        - _switch_to_session_by_id：欢迎卡片会话标签 / 跨窗口切换
-
-        判定依据：team_run_id 非空 = 团队会话（权威字段；普通会话恒为空串）。
-        - 团队会话 → 设置团队上下文（run_id/team_name/agent_name），后续
-          保存（_save_current_session_to_history team_kwargs 守卫）继续保留团队分组
-        - 普通会话 → 清空团队标记，避免团队窗口加载普通会话后 _team_run_id
-          残留，导致保存时普通会话被写入团队字段、混入团队合并条目
+        会话化：成员身份 = session_id（记录里的 session_id，而不是窗口 id）。
+        - 团队会话 → 设置窗口投影标记（run_id/team_name/agent_name）+ 会话
+          metadata 团队身份（引擎角色/工具上下文用）+ 补登记 TeamManager 成员
+        - 普通会话 → 清空投影标记与会话团队身份
         """
+        from app.core.team.team_manager import TeamManager, set_session_team_meta
+
+        sid = str((session_record.get("session_id") or "").strip() or self._team_current_session_id() or "")
+        session_obj = None
+        try:
+            backend = getattr(self, "backend", None)
+            if backend is not None and sid and hasattr(backend, "get_current_session"):
+                session_obj = backend.get_current_session(sid)
+            if session_obj is None and self.session_manager is not None:
+                cur = self.session_manager.get_current_session()
+                if cur is not None and (not sid or getattr(cur, "session_id", "") == sid):
+                    session_obj = cur
+        except Exception:  # noqa: BLE001
+            session_obj = None
+
         record_run_id = (session_record.get("team_run_id") or "").strip()
         if record_run_id:
-            # 🛡️ Bug3 守卫：窗口已是团队成员（is_team_member 判定）且
-            # _team_run_id 非空（处于当前团队运行）→ 保留当前 run_id，
-            # 仅同步 team_name/agent_name——避免恢复窗口(R2)加载旧记录(R1)
-            # 后被记录 run_id 覆盖脱钩当前团队分组，导致后续对话保存丢
-            # 团队元数据（被存为普通会话）。仅非团队窗口才采用记录 run_id
-            # （此时加载团队会话 = 进入该团队上下文，登记为新成员）。
-            try:
-                from app.core.team.team_manager import TeamManager
-
-                _member_guard = bool(self._window_id) and TeamManager.get_instance().is_team_member(self._window_id)
-            except Exception:
-                _member_guard = False
-            # 读取窗口当前 run_id：git 测试 stub（__new__ 绕过 __init__ 的 PyQt 对象）
-            # 上 getattr 默认值可能因 C++ 对象未初始化抛 RuntimeError，try/except 兜底
-            try:
-                _current_run_id = self._team_run_id
-            except Exception:
-                _current_run_id = ""
-            if not (_member_guard and _current_run_id):
-                self._team_run_id = record_run_id
+            self._team_run_id = record_run_id
             self._team_name = (session_record.get("team_name") or "").strip()
             self._team_agent_name = (session_record.get("agent_name") or "").strip()
-            # 🆕 恢复团队会话即重新登记成员（否则 leader 的 team_manage(action=list) 查不到
-            # 本窗口，发任务报"未找到目标"）。历史会话恢复原本只设置 UI 标记，
-            # 未调用 join_team → 成员表缺失；此处补注册 + 启动 watcher + 同步活跃
-            # 窗口（防 _cleanup_stale_members 误清）。仅 window_id 与 agent_name
-            # 均非空时执行，不破坏普通会话加载语义。
-            if self._window_id and self._team_agent_name:
-                from app.core.team.team_manager import TeamManager
-
+            # 会话 metadata 团队身份（引擎角色 / 工具上下文按会话解析）
+            if session_obj is not None:
+                try:
+                    set_session_team_meta(
+                        session_obj,
+                        run_id=record_run_id,
+                        name=self._team_name,
+                        agent=self._team_agent_name,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            # 补登记成员（恢复/打开历史团队会话 = 回到团队上下文；成员 id = session_id）
+            if sid and self._team_agent_name:
                 tm = TeamManager.get_instance()
-                # 🆕 review#13-#1：守卫从「未注册」升级为「未注册 OR 已注册但 agent_name 不一致」。
-                # 原 `is_team_member` 守卫的漏洞：窗口已注册（如 build）但本次恢复的会话
-                # agent_name 不同（如 review）时返回 True → join_team 被拦截 → 团队数据里
-                # agent_name 仍是旧值，与 UI 实际 agent 漂移，leader team_manage(action=list) 不一致。
-                # join_team 幂等覆盖，仅在需要时触发（已注册且 agent_name 一致则跳过，免写盘）。
                 _existing = None
                 try:
                     for _m in tm.get_members() or []:
-                        if _m.get("window_id") == self._window_id:
+                        if _m.get("window_id") == sid:
                             _existing = _m
                             break
-                except Exception:
+                except Exception:  # noqa: BLE001
                     _existing = None
                 if _existing is None or _existing.get("agent_name") != self._team_agent_name:
                     tm.join_team(
-                        window_id=self._window_id,
+                        window_id=sid,
                         agent_name=self._team_agent_name,
                         run_id=self._team_run_id,
                         team_label=self._team_name,
                     )
                     self._start_team_watcher()
-                    self._sync_active_windows_to_team_manager()
                 elif not _existing.get("run_id"):
-                    tm.update_member_team(self._window_id, self._team_run_id, self._team_name)
-                # 🛡️ 权限/角色对齐（幂等）：标记恢复不代表权限生效——apply_agent
-                # 只发生在延迟 join 与 /agent 命令路径，窗口存活期加载团队会话
-                # 两条路径都错过，controller 停在用户模式（执行层直接放行、
-                # 开关回落用户偏好），引擎角色也停在 build。此处补齐：
-                # - controller 已激活同一角色 → 跳过（不打断用户手动调整）
-                # - 引擎角色已一致 → 跳过（避免重复重建欢迎卡片）
-                # 🛡️ __dict__.get 而非 getattr：未初始化 PyQt 对象（测试 __new__
-                # 构造）上 getattr 读未赋值属性直接抛 RuntimeError，default 不拦截
-                # （项目既有惯例，同 chat_worker token_update_callback）。
+                    tm.update_member_team(sid, self._team_run_id, self._team_name)
+                self._sync_active_windows_to_team_manager()
+                # 🛡️ 权限/角色对齐（幂等）
                 _ctrl = self.__dict__.get("_tool_permission_controller")
                 try:
                     if _ctrl is not None and _ctrl.get_active_agent_name() != self._team_agent_name:
@@ -17925,26 +17723,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except Exception:
                     logger.exception(f"[TeamMarkers] 补切换引擎角色失败: {self._team_agent_name}")
         else:
-            # 🛡️ F4 修复：仅非团队成员窗口清空标记；已登记成员（is_team_member）
-            # 保留团队标记，避免"查看普通历史会话"清空成员身份导致后续保存落普通。
-            # 语义：成员身份由 join_team 决定——成员窗口后续编辑/产出会话归团队
-            # （保存时带团队字段入团队合并条目），此为有意设计，非污染。
-            try:
-                from app.core.team.team_manager import TeamManager
-
-                is_member = bool(self._window_id) and TeamManager.get_instance().is_team_member(self._window_id)
-            except Exception:
-                is_member = False
-            if not is_member:
+            # 普通会话：清空投影标记与会话团队身份（成员身份随会话走）
+            if self.__dict__.get("_team_run_id") or self.__dict__.get("_team_agent_name"):
                 self._team_run_id = ""
                 self._team_name = ""
                 self._team_agent_name = ""
-                # 🛡️ F4 补充：清空团队标记后刷新 UI，恢复独立模式边框/标题栏配色，
-                # 消除团队窗口加载普通会话后的团队配色残留（对齐 :3924 用法；
-                # try/except 防御，与下方 Tab 同步分支风格一致）
                 try:
                     self._refresh_team_ui(is_team=False)
-                except Exception:
+                except Exception:  # noqa: BLE001
+                    pass
+            if session_obj is not None:
+                try:
+                    if (getattr(session_obj, "metadata", None) or {}).get("team"):
+                        set_session_team_meta(session_obj, run_id="")
+                except Exception:  # noqa: BLE001
                     pass
 
     def _load_session_from_record(self, session_record: Dict):
@@ -23981,15 +23773,55 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team_spawn] 实时开窗失败: {e}")
 
+    def _leave_team_member_session(self, session_id: str, *, save_now: bool = True) -> None:
+        """解绑一个成员会话的团队身份（后台会话离队/移除用；不动当前 UI）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return
+        tm = self._get_team_manager()
+        try:
+            tm.leave_team(sid, save_now=save_now)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            backend = getattr(self, "backend", None)
+            session = backend.get_current_session(sid) if backend is not None else None
+            if session is not None:
+                from app.core.team.team_manager import set_session_team_meta
+
+                set_session_team_meta(session, run_id="")
+                self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._sync_active_windows_to_team_manager()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._rearm_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _on_team_leave_now(self, wid: str):
         """团队退出实时槽（主线程）：工具 leave 后立即完成 UI 收尾。
 
-        完整走 _handle_team_leave（TeamManager.leave_team 幂等，重复调用无害），
-        清团队标记、刷新胶囊/分组，并按其中第 7 步安排标签页自动关闭。
+        wid 为成员身份（session_id）。当前绑定会话 → 走完整
+        _handle_team_leave；后台成员会话 → 只解绑该会话成员身份。
         """
-        if wid != str(getattr(self, "_window_id", "") or ""):
-            return
         if getattr(self, "_is_destroyed", False):
+            return
+        wid_s = str(wid or "")
+        cur_sid = self._team_current_session_id()
+        win_id = str(getattr(self, "_window_id", "") or "")
+        if wid_s and wid_s != win_id and cur_sid and wid_s != cur_sid:
+            try:
+                self._leave_team_member_session(wid_s)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[team_leave] 后台成员会话离队失败: {e}")
+            return
+        if wid_s and not cur_sid and wid_s != win_id:
+            return
+        if cur_sid and wid_s and wid_s != cur_sid and wid_s != win_id:
             return
         try:
             self._handle_team_leave(silent=True)
@@ -24367,14 +24199,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # _current_session 同口径）——否则仅靠关闭窗口时的 _auto_save 落库，
         # 没对话过的成员（无自身会话、仅靠快照找回）在历史合并条目中不显示
         # （_merge_team_lightweight 快照成员并入依赖会话记录里的 team_members）。
-        team_kwargs = {}
-        if getattr(self, "_team_run_id", None):
-            team_kwargs = {
-                "team_run_id": self._team_run_id,
-                "team_name": getattr(self, "_team_name", "") or "",
-                "agent_name": getattr(self, "_team_agent_name", "") or "",
-                "team_members": self._get_team_members_snapshot_json(),
-            }
+        team_kwargs = self._team_kwargs_for_session(session)
 
         system_prompt = getattr(session, "system_prompt", "") or ""
         # 优先使用已有的 topic_summary，避免被用户消息前30字覆盖
@@ -27559,26 +27384,53 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             pass
 
-    def _get_team_members_snapshot_json(self) -> str:
+    def _get_team_members_snapshot_json(self, run_id: str = "") -> str:
         """获取团队成员快照 JSON 字符串（供会话落库，F3 第 2 层）。
 
         仅团队模式有值；非团队窗口返回空串（避免普通会话写入团队字段）。
-
-        🛡️ M1-r：快照按当前 run_id 过滤——M1 多团队并存时 default team.json
-        的 team_members 含所有 run 的成员，不过滤会把其他团队的成员写进
-        本团队会话快照（会话保存"成员污染"）；传入 run_id 后仅保存
-        当前团队的成员，且含没对话过的成员（join 即入快照）。
+        会话化：成员 id = session_id；run_id 缺省取当前会话投影的 _team_run_id。
         """
-        if not getattr(self, "_team_run_id", ""):
+        rid = str(run_id or getattr(self, "_team_run_id", "") or "")
+        if not rid:
             return ""
         try:
             tm = self._get_team_manager()
-            snapshot = tm.get_team_member_snapshot(run_id=self._team_run_id or "")
+            snapshot = tm.get_team_member_snapshot(run_id=rid)
             import json as _json
 
             return _json.dumps(snapshot, ensure_ascii=False)
         except Exception:
             return ""
+
+    def _team_kwargs_for_session(self, session) -> Dict:
+        """会话保存时要带的团队元数据：优先会话自身 metadata.team，回退窗口投影标记。"""
+        try:
+            from app.core.team.team_manager import session_team_meta
+
+            meta = session_team_meta(session)
+        except Exception:
+            meta = {}
+        run_id = str(meta.get("run_id") or "")
+        if run_id:
+            return {
+                "team_run_id": run_id,
+                "team_name": meta.get("name") or "",
+                "agent_name": meta.get("agent") or "",
+                "team_members": self._get_team_members_snapshot_json(run_id),
+            }
+        # 兼容旧窗口投影路径（当前会话场景）
+        try:
+            cur = self.session_manager.get_current_session() if self.session_manager else None
+            if session is not None and cur is session and getattr(self, "_team_run_id", ""):
+                return {
+                    "team_run_id": self._team_run_id,
+                    "team_name": getattr(self, "_team_name", "") or "",
+                    "agent_name": getattr(self, "_team_agent_name", "") or "",
+                    "team_members": self._get_team_members_snapshot_json(),
+                }
+        except Exception:  # noqa: BLE001
+            pass
+        return {}
 
     def _auto_save_current_session(self, flush_mode: str = "sync") -> Optional[str]:
         """自动保存当前会话。
@@ -27665,17 +27517,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 团队元数据：update_session 语义为 None 保留现值，故仅当本窗口
             # 处于团队模式（_team_run_id 非空）才显式传参覆盖；非团队窗口
             # 不传（None）→ 保留历史值，避免普通编辑把团队会话元数据清空。
-            team_kwargs = {}
-            if self._team_run_id:
-                team_kwargs = {
-                    "team_run_id": self._team_run_id,
-                    "team_name": self._team_name or "",
-                    "agent_name": self._team_agent_name or "",
-                    # 🛡️ F3（T2-P3 第 2 层）：团队成员快照随会话落库——
-                    # 恢复不依赖当前 team.json（历史 run 的 team.json 会被新
-                    # run 覆盖），手动成员在历史 run 中也能找回。
-                    "team_members": self._get_team_members_snapshot_json(),
-                }
+            team_kwargs = self._team_kwargs_for_session(session)
             updated = self.history_manager.update_session_by_id(
                 self._current_session_id,
                 session.messages,

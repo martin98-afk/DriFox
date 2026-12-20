@@ -25,7 +25,7 @@ from app.utils.color_parse import parse_color
 from app.utils.utils import get_unified_font
 from app.utils.design_tokens import scale_font_size
 from app.widgets.tab_panel import _stable_text_hue
-from app.widgets.team_member_tray import TeamMemberTray, team_members
+from app.widgets.team_member_tray import Member, TeamMemberTray
 
 
 def session_id(window):
@@ -343,48 +343,123 @@ class TeamDrawers:
         self.host = host
         self.members = self.origin = None
 
-    def _source_index(self, rid):
-        sid = TeamManager.get_instance().origin_session(rid)
-        if sid:
-            for i, win in enumerate(self.host._windows):
-                if not self.host._resolve_tab_team_id(win) and session_id(win) == sid:
-                    return i
-        return -1
+    @staticmethod
+    def _member_run_id(sid: str) -> str:
+        """会话的团队运行 id（成员表权威；空=非成员）。"""
+        if not sid:
+            return ""
+        try:
+            tm = TeamManager.get_instance()
+            return (tm.get_member_run_id(sid) or "") if tm.is_team_member(sid) else ""
+        except Exception:
+            return ""
+
+    def _session_state(self, sid: str) -> str:
+        """成员会话状态（_ai_state 口径：idle/thinking/streaming/question/error）。"""
+        cur = self.host.get_current_window()
+        if sid and session_id(cur) == sid:
+            st = getattr(cur, "_ai_state", "idle") or "idle"
+            if st != "idle":
+                return st
+        try:
+            from app.core.conversation.service import ConversationService
+
+            row = ConversationService.get_instance().activity(sid)
+            if row is not None:
+                return {
+                    "running": "streaming",
+                    "waiting_answer": "question",
+                    "error": "error",
+                }.get(str(getattr(row, "state", "") or ""), "idle")
+        except Exception:
+            pass
+        return "idle"
+
+    def _member_rows(self, rid: str):
+        """把当前 run 的成员（session_id）投影成 TeamMemberTray 的 Member 元组。"""
+        try:
+            records = TeamManager.get_instance().get_members(run_id=rid) or []
+        except Exception:
+            records = []
+        counts = Counter(str(m.get("agent_name") or "") for m in records)
+        cur_sid = session_id(self.host.get_current_window())
+        members = []
+        for m in sorted(records, key=lambda x: str(x.get("agent_name") or "") != "leader"):
+            role = str(m.get("agent_name") or "")
+            mid = str(m.get("window_id") or "")
+            if not role or not mid:
+                continue
+            name = role if counts[role] == 1 else f"{role} · {mid[:6]}"
+            state = self._session_state(mid)
+            members.append(Member(window_id=mid, role=role, name=name, state=state))
+        return tuple(members)
+
+    def _origin_session(self, rid: str) -> str:
+        try:
+            return str(TeamManager.get_instance().origin_session(rid) or "")
+        except Exception:
+            return ""
 
     def return_action(self, rid):
-        if self._source_index(rid) >= 0:
-            return lambda: self.back(rid)
-        return None
+        sid = self._origin_session(rid)
+        if not sid:
+            return None
+
+        def _back():
+            try:
+                self.host._bind_session(sid)
+            except Exception:
+                pass
+
+        return _back
 
     def back(self, rid):
-        index = self._source_index(rid)
-        if index >= 0 and self.host._resolve_tab_team_id(self.host.get_current_window()) == rid:
-            self.host._tab_panel.set_active_index(index)
+        sid = self._origin_session(rid)
+        if not sid:
+            return
+        try:
+            if session_id(self.host.get_current_window()) == sid:
+                return
+            self.host._bind_session(sid)
+        except Exception:
+            pass
 
     def enter(self, rid):
+        """从发起会话进入团队（切到 leader 会话）。"""
         if not rid:
             return False
+        manager = TeamManager.get_instance()
         current = self.host.get_current_window()
-        if self.host._resolve_tab_team_id(current) != rid:
-            sid = session_id(current)
-            if (
-                not sid
-                or self.host._resolve_tab_team_id(current)
-                or TeamManager.get_instance().origin_session(rid) != sid
-            ):
-                return False
-            self.host._tab_panel._activate_team(rid)
-        if self.host._resolve_tab_team_id(self.host.get_current_window()) != rid:
+        cur_sid = session_id(current)
+        if self._member_run_id(cur_sid) == rid:
+            self.host._show_conversation_view()
+            return True
+        if not cur_sid or manager.origin_session(rid) != cur_sid or self._member_run_id(cur_sid):
+            return False
+        leader = ""
+        try:
+            leader = str(manager.get_leader_window_id(run_id=rid) or "")
+            if not leader or not manager.is_team_member(leader):
+                members = manager.get_members(run_id=rid) or []
+                leader = str(members[0].get("window_id") or "") if members else ""
+        except Exception:
+            leader = ""
+        if not leader:
+            return False
+        try:
+            self.host._bind_session(leader)
+        except Exception:
             return False
         self.host._show_conversation_view()
-        return True
+        return self._member_run_id(session_id(self.host.get_current_window())) == rid
 
     def dispatch(self, sid, rid, leader, text):
         manager = TeamManager.get_instance()
         win = self.host.get_current_window()
-        if not sid or not text or session_id(win) != sid or manager.origin_session(rid) != sid:
+        cur_sid = session_id(win)
+        if not sid or not text or cur_sid != sid or manager.origin_session(rid) != sid:
             return False
-        if self.host._resolve_tab_team_id(win) or manager.is_team_member(win._window_id):
+        if self._member_run_id(cur_sid) or manager.is_team_member(cur_sid):
             return False
         if manager.get_leader_window_id(run_id=rid) != leader:
             return False
@@ -392,11 +467,11 @@ class TeamDrawers:
         if not role:
             return False
         return bool(
-            manager.send_task(win._window_id, "user", role + "@" + leader, text, to_run_id=rid, origin_session=sid)
+            manager.send_task(cur_sid, "user", role + "@" + leader, text, to_run_id=rid, origin_session=sid)
         )
 
     def tracks(self, window):
-        rid = self.host._resolve_tab_team_id(window)
+        rid = self._member_run_id(session_id(window))
         tray = self.host._team_tray
         return (tray is self.members and self.members is not None and self.members.team_id == rid) or (
             tray is self.origin and self.origin is not None and rid in self.origin.runs
@@ -404,34 +479,44 @@ class TeamDrawers:
 
     def resolve(self, current):
         host = self.host
-        rid = host._resolve_tab_team_id(current)
+        cur_sid = session_id(current)
+        rid = self._member_run_id(cur_sid)
         if rid:
             if self.members is None or sip.isdeleted(self.members):
                 self.members = MemberDrawer(self)
             tray = self.members
-            rows = team_members([w for w in host._windows if host._resolve_tab_team_id(w) == rid])
-            tray.pinned_window_id = TeamManager.get_instance().get_leader_window_id(run_id=rid)
-            tray.can_return = self._source_index(rid) >= 0
-            tray.recipient = next(m.name for m in rows if m.window_id == current._window_id)
-            tray.bind(rid, rows, current._window_id, host._tab_panel.team_collapsed(rid))
+            rows = self._member_rows(rid)
+            if not rows:
+                return None
+            try:
+                manager = TeamManager.get_instance()
+                tray.pinned_window_id = manager.get_leader_window_id(run_id=rid)
+                tray.can_return = bool(manager.origin_session(rid))
+            except Exception:
+                tray.pinned_window_id = ""
+                tray.can_return = False
+            tray.recipient = next((m.name for m in rows if m.window_id == cur_sid), rows[0].name)
+            tray.bind(rid, rows, cur_sid, host._tab_panel.team_collapsed(rid))
             if tray.parentWidget() is current._composer_tray:
                 current._composer_tray._sync_visibility()
             return tray
-        sid = session_id(current)
-        links = TeamManager.get_instance().origin_runs(sid)
+        # 发起会话（非成员）：展示本会话发起的团队列表
+        try:
+            links = TeamManager.get_instance().origin_runs(cur_sid)
+        except Exception:
+            links = {}
         if not links:
             return None
-        groups = defaultdict(list)
-        for w in host._windows:
-            run = host._resolve_tab_team_id(w)
-            if run in links:
-                groups[run].append(w)
         runs = {}
         for run, info in links.items():
-            group = groups[run]
-            if not group and not info.get("reply"):
+            try:
+                records = TeamManager.get_instance().get_members(run_id=run) or []
+            except Exception:
+                records = []
+            member_ids = [str(m.get("window_id") or "") for m in records if m.get("window_id")]
+            if not member_ids and not info.get("reply"):
                 continue
-            states = {getattr(w, "_ai_state", "idle") for w in group}
+            states = {self._session_state(mid) for mid in member_ids}
             state = next(
                 (
                     v
@@ -445,22 +530,27 @@ class TeamDrawers:
                 ),
                 None,
             )
-            leader = TeamManager.get_instance().get_leader_window_id(run_id=run)
-            if not any(w._window_id == leader for w in group):
+            try:
+                leader = TeamManager.get_instance().get_leader_window_id(run_id=run)
+            except Exception:
+                leader = ""
+            if leader not in member_ids:
                 leader = ""
             info.update(
-                number="#" + leader.removeprefix("win_") if leader else rid[:6],
-                count=len(group),
+                number="#" + (leader[-4:] if leader else run[:6]),
+                count=len(member_ids),
                 leader=leader,
                 urgent=state in ("待确认", "出错"),
-                state=state or ("已关闭" if not group else "已回复" if info.get("reply") else "空闲"),
+                state=state or ("已关闭" if not member_ids else "已回复" if info.get("reply") else "空闲"),
             )
             runs[run] = info
         if not runs:
             return None
         if self.origin is None or sip.isdeleted(self.origin):
             self.origin = OriginDrawer(self)
-        self.origin.bind(sid, dict(sorted(runs.items(), key=lambda row: (not row[1]["urgent"], not row[1]["count"]))))
+        self.origin.bind(
+            cur_sid, dict(sorted(runs.items(), key=lambda row: (not row[1]["urgent"], not row[1]["count"])))
+        )
         return self.origin
 
     def release(self):

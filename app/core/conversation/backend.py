@@ -352,6 +352,8 @@ class ChatBackend(QObject):
         self._ensuring_deferred: bool = False
         # 当前 UI 绑定会话的服务订阅句柄（pin 运行时；切走时释放）
         self._ui_subscription = None
+        # 后台会话终态回调（session_id, event_name）：团队邮件按会话收尾（main_widget 注入）
+        self._session_terminal_hook = None
 
         # 核心组件（后端自己创建）
         self._session_manager: Optional[SessionManager] = None
@@ -1287,11 +1289,18 @@ class ChatBackend(QObject):
                 return None
         elif session is not None and runner.session is not session:
             session = self.resolve_session_for_runner(session)
-        if self._ui_agent:
+        try:
+            from app.core.team.team_manager import session_agent
+
+            bound_session = getattr(runner, "session", None) or session
+            target_agent = session_agent(bound_session) or self._ui_agent
+        except Exception:  # noqa: BLE001 - 读取失败退回窗口 agent
+            target_agent = self._ui_agent
+        if target_agent:
             set_agent = getattr(runner.engine, "set_current_agent", None)
             if callable(set_agent):
                 try:
-                    set_agent(self._ui_agent)
+                    set_agent(target_agent)
                 except Exception:  # noqa: BLE001 - agent 同步失败不影响绑定
                     pass
         self._chat_engine = runner.engine
@@ -1465,12 +1474,20 @@ class ChatBackend(QObject):
             logger.exception(f"[ChatBackend] 会话引擎创建失败: {getattr(session, 'session_id', '')[:8]}")
             return None
 
-    def _resolve_hook_policy_id(self):
-        """团队成员窗口使用 team_member hook 策略（跳过主对话语义 hook）。"""
+    def _resolve_hook_policy_id(self, session_id: str = ""):
+        """团队成员会话使用 team_member hook 策略（跳过主对话语义 hook）。
+
+        会话化后成员身份按 session_id 判定；未命中时回退旧窗口身份
+        （兼容无会话上下文的调用方）。
+        """
         try:
             from app.core.team.team_manager import TeamManager
 
-            if TeamManager.get_instance().is_team_member(self._window_id):
+            tm = TeamManager.get_instance()
+            sid = str(session_id or "")
+            if sid and tm.is_team_member(sid):
+                return "team_member"
+            if tm.is_team_member(self._window_id):
                 return "team_member"
         except Exception:
             pass
@@ -1499,7 +1516,7 @@ class ChatBackend(QObject):
         from app.plugins.registries.engine_registry import create_engine_for_slot
 
         sid = str(getattr(session, "session_id", "") or "")
-        return create_engine_for_slot(
+        engine = create_engine_for_slot(
             "ui",
             ChatEngine,
             session_manager=BoundSessionManager(session),
@@ -1508,8 +1525,19 @@ class ChatBackend(QObject):
             agent_manager=self._agent_manager,
             get_chat_cards=getattr(self, "_build_chat_cards_context", None),
             backend=self,
-            hook_policy_id=self._resolve_hook_policy_id(),
+            hook_policy_id=self._resolve_hook_policy_id(sid),
         )
+        # 会话级角色：团队会话（或显式带 metadata.agent 的会话）引擎用自己的角色，
+        # 不跟随窗口当前 agent；普通会话保持引擎默认（后续由 UI 绑定同步窗口 agent）。
+        try:
+            from app.core.team.team_manager import session_agent
+
+            agent = session_agent(session)
+            if agent and engine is not None:
+                engine.set_current_agent(agent)
+        except Exception:  # noqa: BLE001 - 角色同步失败不拦引擎创建
+            pass
+        return engine
 
     def _install_session_bridge(self, session_id: str, engine) -> None:
         """给会话引擎装会话回调：服务桥（总是）+ 当前 UI 绑定会话的 UI 回调。
@@ -1682,6 +1710,16 @@ class ChatBackend(QObject):
         self._persist_runner_session(session)
         if name in ("stream_finished", "error"):
             self._runner_partial_persist_at.pop(session_id, None)
+            hook = getattr(self, "_session_terminal_hook", None)
+            if callable(hook):
+                try:
+                    hook(str(session_id or ""), name)
+                except Exception as exc:  # noqa: BLE001 - 宿主收尾失败不得打断主流程
+                    logger.debug(f"[ChatBackend] 会话终态回调失败 {str(session_id)[:8]}: {exc}")
+
+    def set_session_terminal_hook(self, hook: Optional[Callable[[str, str], None]]) -> None:
+        """登记后台会话终态回调（session_id, event_name）——团队邮件按会话收尾用。"""
+        self._session_terminal_hook = hook
 
     def _persist_runner_session(self, session) -> None:
         """后台会话落盘：与主窗口保存路径同源（HistoryManager.update/save）。"""
@@ -1707,6 +1745,13 @@ class ChatBackend(QObject):
             if isinstance(raw_meta, dict)
             else {}
         )
+        team_meta = {}
+        try:
+            from app.core.team.team_manager import session_team_meta
+
+            team_meta = session_team_meta(session) or {}
+        except Exception:
+            team_meta = {}
         project = self.get_session_project(sid)
         worktree_path = (
             str(raw_meta.get("worktree_path") or "")
@@ -1722,6 +1767,9 @@ class ChatBackend(QObject):
                 system_prompt=system_prompt,
                 project=project,
                 worktree_path=worktree_path,
+                team_run_id=team_meta.get("run_id") or None,
+                team_name=team_meta.get("name") or None,
+                agent_name=team_meta.get("agent") or None,
                 metadata=metadata,
             )
             if not updated:
@@ -1744,7 +1792,14 @@ class ChatBackend(QObject):
                     "system_prompt": system_prompt,
                     "project": project,
                     "metadata": metadata,
+                    "allow_empty": True,
                 }
+                if team_meta:
+                    save_kwargs.update(
+                        team_run_id=team_meta.get("run_id") or "",
+                        team_name=team_meta.get("name") or "",
+                        agent_name=team_meta.get("agent") or "",
+                    )
                 if worktree_path is not None:
                     save_kwargs["worktree_path"] = worktree_path
                 hm.save_session(messages, **save_kwargs)
@@ -2856,15 +2911,24 @@ class ChatBackend(QObject):
         # 主程序只提供 project_root / state 这类通用上下文。
 
         # 团队模式：让 SessionStart hook 也能按 #team_member matcher 精确触发
-        # （与 chat_worker._trigger_worker_hook 注入的 is_team_member 字段对齐）
+        # （与 chat_worker._trigger_worker_hook 注入的 is_team_member 字段对齐）。
+        # 会话化后成员身份 = session_id；无 session 上下文时回退旧窗口身份。
+        team_member_id = ""
         try:
-            from app.core.workers.chat_worker import _check_team_member
+            from app.core.team.team_manager import TeamManager
 
-            ctx["is_team_member"] = _check_team_member(self)
+            tm = TeamManager.get_instance()
+            if sid and tm.is_team_member(sid):
+                team_member_id = sid
+            elif not sid and tm.is_team_member(self._window_id):
+                team_member_id = self._window_id
         except Exception:
-            ctx["is_team_member"] = False
+            team_member_id = ""
+        ctx["is_team_member"] = bool(team_member_id)
+        # 团队成员身份 ID（session_id）：团队 hook 按此定位成员角色
+        ctx["team_member_id"] = team_member_id
 
-        # 当前窗口 ID：供团队上下文 hook 按成员定位角色（模板 agents 条目 → 角色描述）
+        # 当前窗口 ID（保留给其他以窗口为粒度的 hook / 插件）
         ctx["window_id"] = getattr(self, "_window_id", "") or ""
 
         # 项目笔记由 read_project_notes hook（BuildSystemPrompt）从本地 AGENTS.md 直接读取，
@@ -2924,6 +2988,38 @@ class ChatBackend(QObject):
 
         return session
 
+    def create_detached_session(self) -> ChatSession:
+        """创建并登记一个「不进 UI 当前会话槽」的会话对象（团队成员会话用）。
+
+        - 不改变 SessionManager.current_index、不切 UI 绑定（后台成员会话）；
+        - 登记归属（owned_session_ids）并挂消息重载器，后续可随时绑定/派发；
+        - 持久化由调用方按团队会话写库（带 team_run_id/agent_name 等列）。
+        """
+        from app.core.conversation.chat_session import ChatSession
+
+        session = ChatSession()
+        if self._session_manager is not None:
+            try:
+                self._session_manager._attach_loader(session)
+            except Exception:  # noqa: BLE001 - 重载器挂接失败不影响会话创建
+                pass
+        self._owned_session_ids.add(str(session.session_id or ""))
+        return session
+
+    def register_owned_session(self, session: ChatSession) -> None:
+        """登记一个外部构造的会话对象（恢复/重建路径）：归属本 backend + 挂重载器。"""
+        if session is None:
+            return
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return
+        if self._session_manager is not None:
+            try:
+                self._session_manager._attach_loader(session)
+            except Exception:  # noqa: BLE001 - 重载器挂接失败不影响归属登记
+                pass
+        self._owned_session_ids.add(sid)
+
     def trigger_session_start_hook(self, session: ChatSession) -> None:
         """补触发 SessionStart hook 并注入 session.messages（create_session 的 hook 段独立出口）。
 
@@ -2968,7 +3064,7 @@ class ChatBackend(QObject):
         if not self._hook_manager:
             return
         session = self.get_current_session()
-        ctx = self._build_session_context(state)
+        ctx = self._build_session_context(state, session.session_id if session else "")
         if session:
             ctx["session_id"] = session.session_id  # Claude Code 兼容字段
         if extra_context:

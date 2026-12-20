@@ -56,6 +56,7 @@ host.addEventListener('scroll', () => {
         host.classList.remove('scrolling');
         scrollTimer = null;
     }, 700);
+    scheduleRunStateOverlay();
 }, {passive:true});
 
 function control(label, glyph, action, cls = 'tool') {
@@ -383,7 +384,50 @@ function draw() {
         appliedQuery = query;
         for (const node of host.querySelectorAll('[data-fit]')) node.dataset.query = query;
     }
+    scheduleRunStateOverlay();
 }
+
+// ── 运行状态圆点：动画交给 Qt 覆盖层播放预渲染帧（见 run_state_overlay.py）──
+// Servo 无合成器：Web 内 CSS 动画每帧整幅重绘回读、steps 低频又只有 2.5~5 帧/秒。
+// 这里只上报可见圆点的矩形（视口 CSS px = Qt 逻辑 px），动画在 Qt 侧 30fps 播放；
+// 首次上报成功后加 html.run-state-overlay，把 Web 侧静态兜底圆点藏掉。
+let runStateOverlayActive = false;
+let runStateOverlaySig = '';
+let runStateOverlayTimer = 0;
+function runStateOverlayItems() {
+    const viewportH = window.innerHeight || 0;
+    const out = [];
+    for (const node of host.querySelectorAll('.run-state.running, .run-state.waiting')) {
+        const r = node.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (r.bottom <= 0 || r.top >= viewportH) continue;
+        out.push({
+            kind: node.classList.contains('waiting') ? 'waiting' : 'running',
+            x: Math.round(r.left * 100) / 100,
+            y: Math.round(r.top * 100) / 100,
+            w: Math.round(r.width * 100) / 100,
+            h: Math.round(r.height * 100) / 100,
+        });
+    }
+    return out;
+}
+function scheduleRunStateOverlay() {
+    if (runStateOverlayTimer) return;
+    runStateOverlayTimer = window.setTimeout(syncRunStateOverlay, 0);
+}
+function syncRunStateOverlay() {
+    runStateOverlayTimer = 0;
+    const items = runStateOverlayItems();
+    const sig = JSON.stringify(items);
+    if (sig === runStateOverlaySig) return;
+    runStateOverlaySig = sig;
+    drifox.rpc('run_state_rects', {items}).then(() => {
+        if (runStateOverlayActive) return;
+        runStateOverlayActive = true;
+        document.documentElement.classList.add('run-state-overlay');
+    }).catch(() => { runStateOverlaySig = ''; });
+}
+window.addEventListener('resize', scheduleRunStateOverlay);
 
 const formatMeta = meta => (meta || '').replace('分钟前','分').replace('小时前','时').replace('天前','天');
 
