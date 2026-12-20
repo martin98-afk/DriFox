@@ -181,7 +181,10 @@ class WebUIPage(QWidget):
             servo_view._manage_hidden_frame_pause = False
             set_resize_interval = getattr(servo_view, "setResizeCoalescingInterval", None)
             if callable(set_resize_interval):
-                set_resize_interval(16)
+                # 不用 QTimer 合并视口：Windows 粗粒度定时器把 16ms 拉到 ~35ms 才发一次
+                # resize（帧间隔 36ms，拖动慢一拍）。改为 resizeEvent 直接提交：_resize_page
+                # 自带尺寸去重，Servo 端出帧前取最新视口（实测帧间隔 17~21ms、无积压）。
+                set_resize_interval(0)
             # 指针离开控件时 Servo 不发 mouseleave（:hover/标题滑动会卡在最后一行）：
             # 离开时把指针挪到 kit.js 在页面左上角放的 1×1 无样式安全元素上清 hover。
             set_hover_safe = getattr(servo_view, "setHoverSafePoint", None)
