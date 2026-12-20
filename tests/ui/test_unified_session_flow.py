@@ -899,3 +899,84 @@ def test_switch_back_uses_worker_copy_when_messages_updated_still_queued(flow):
     types = _block_types(card)
     assert types.count("tool_result") == 2, f"队列窗口工具完成框丢失: {types}"
     assert types.count("reasoning") >= 2, f"队列窗口思考完成框丢失: {types}"
+
+
+def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
+    """跨项目切会话（_switch_to_session_by_id）：工作目录必须跟随会话所属项目。
+
+    回归：该路径缺 _sync_working_directory —— 窗口 _current_project 已切到会话
+    项目，但 tool_executor._workdir 仍停在上一个会话项目的目录；前台会话
+    get_session_workdir 直接取 executor._workdir，导致上下文 project_root /
+    工具 cwd 串到旧项目，发消息时 metadata["workdir"] 也被写成旧项目目录。
+    """
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    import os
+
+    from app.core.conversation.chat_session import ChatSession
+
+    dir_a = tmp_path / "proj_a"
+    dir_b = tmp_path / "proj_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    proj_a, proj_b = "UI测试项目A", "UI测试项目B"
+    mm = backend.memory_manager
+    old_project = mw._current_project
+    old_workdirs = dict(mw._current_workdir)
+    old_key = getattr(mw, "_last_synced_wd_key", None)
+    old_wd = backend.tool_executor.get_workdir()
+    try:
+        mm.set_working_directory(proj_a, str(dir_a))
+        mm.set_working_directory(proj_b, str(dir_b))
+        # 当前窗口在项目 A
+        mw._current_project = proj_a
+        backend._current_project = proj_a
+        mw._current_workdir[proj_a] = str(dir_a)
+        mw._last_synced_wd_key = None
+        mw._sync_working_directory()
+        assert backend.tool_executor.get_workdir() == str(dir_a)
+
+        # 项目 B 的历史会话
+        sid_b = "ui-flow-proj-b"
+        sess = ChatSession(name="会话B")
+        sess.session_id = sid_b
+        sess.messages = [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}]
+        mw.session_manager.sessions.append(sess)
+        flow["seeded"].add(sid_b)
+        flow["history_sids"].add(sid_b)
+        mw.history_manager.save_session(
+            messages=sess.messages, title="会话B", session_id=sid_b, project=proj_b
+        )
+        mw.history_manager.flush()
+
+        mw._switch_to_session_by_id(sid_b)
+        qtbot.wait(80)
+
+        def _norm(p):
+            return os.path.normcase(os.path.normpath(str(p)))
+
+        assert mw._current_project == proj_b
+        assert _norm(backend.tool_executor.get_workdir()) == _norm(dir_b), (
+            "切会话后 executor workdir 必须跟随会话项目"
+        )
+        assert _norm(backend.get_session_workdir(sid_b)) == _norm(dir_b)
+        assert _norm(mw._get_current_workdir()) == _norm(dir_b)
+    finally:
+        from app.main_widget import _state_set
+
+        mw._current_project = old_project
+        backend._current_project = old_project
+        _state_set("current_project", old_project)
+        mw._current_workdir.clear()
+        mw._current_workdir.update(old_workdirs)
+        mw._last_synced_wd_key = old_key
+        try:
+            backend.tool_executor.set_workdir(old_wd)
+        except Exception:
+            pass
+        try:
+            mm.clear_working_directory(proj_a)
+            mm.clear_working_directory(proj_b)
+        except Exception:
+            pass

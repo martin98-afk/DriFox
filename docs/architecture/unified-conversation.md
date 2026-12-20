@@ -99,7 +99,10 @@
   按钮/哨兵，并按服务快照 `pending`（审批/提问 payload）重建等待浮层；停止/空闲清理发布 `RUN_STOPPED`；
   会话消息恢复优先读取 runner worker 的完整当前轮，服务终态事件补齐切回时的卡片收尾；
   活跃流切换时不以旧 UI 消息覆盖 runner 持有的最新流，后台增量和终态由 runner 持久化；
-  共享 `ToolExecutor` 通过执行上下文按 `session_id` 解析工作目录、项目、agent、消息、hook 与 token 快照，
+  共享 `ToolExecutor` 通过执行上下文按 `session_id` 解析工作目录、项目、agent、模型配置、消息、hook 与 token 快照，
+  backend 维护会话归属，历史记录本身不作为窗口归属依据；runner 回收后只允许重建本 backend 已接管的会话。
+  `session.send` 默认投递到工具所属会话，queue/skip/hook 按目标 runner 与服务排队状态执行；
+  定时器保存创建时的 `window_id` 和 `session_id`，工作树切换请求携带发起会话项目，避免后台项目污染前台目录。
   取消判断读取本轮 worker 的取消标记，不随 UI 切换误取消；恢复的历史会话带回 worktree/workdir 元数据；
   UI 绑定会话以服务订阅 pin 住运行时，TabManagerWindow 30s 定时 `sweep()` 冷却回收切走的会话引擎；
   延迟引擎创建/发送兜底走 `bind_ui_session(create=True)`（无 UI 绑定的 CLI 保持旧共享引擎）。

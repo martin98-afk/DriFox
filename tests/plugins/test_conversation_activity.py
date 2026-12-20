@@ -164,6 +164,26 @@ def test_targeted_send_and_drain(desktop):
     queue.drain("wb", {"send": handler})
     assert b._on_send_clicked.call_count == 1
 
+def test_targeted_send_to_background_session(desktop):
+    """统一会话：目标会话已切走（不在 session_manager 当前位）仍按会话定向派发。"""
+    from app.main_widget import OpenAIChatToolWindow
+
+    pool, windows, _, queue = desktop
+    b = windows["wb"]
+    b.session_manager.get_current_session().session_id = "current"
+    b._session_in_window = OpenAIChatToolWindow._session_in_window.__get__(b)
+    b.history_manager = None
+    b.backend = SimpleNamespace(
+        _session_by_id=lambda sid: object() if sid == "bg" else None,
+        session_runner=lambda sid: None,
+        send_to_session=Mock(return_value="rid"),
+    )
+    handler = OpenAIChatToolWindow._handle_action_send.__get__(b)
+    queue.enqueue("wb", "send", {"text": "后台提醒", "expected_session_id": "bg", "ephemeral": False})
+    queue.drain("wb", {"send": handler})
+    b.backend.send_to_session.assert_called_once_with("bg", "后台提醒", _ephemeral=False)
+    b._on_send_clicked.assert_not_called()
+
 
 def test_request_identity_and_native_cooldown(desktop, qtbot):
     from app.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget, RISK_DANGER

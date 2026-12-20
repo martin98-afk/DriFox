@@ -204,8 +204,9 @@ def _create(scheduler, tool_ctx, kwargs: dict) -> ToolResult:
     trigger = str(kwargs.get("trigger") or "time").strip().lower()
     if trigger not in ("time", "event"):
         return ToolResult(False, error=f"非法 trigger：{trigger}，可用值 time/event")
+    window_id = str((tool_ctx or {}).get("window_id") or "")
     if trigger == "event":
-        return _create_event(scheduler, session_id, prompt, kwargs, mode_val)
+        return _create_event(scheduler, session_id, prompt, kwargs, mode_val, window_id)
 
     delay_val = _as_positive_int(kwargs.get("delay_seconds"))
     interval_val = _as_positive_int(kwargs.get("interval_minutes"))
@@ -231,6 +232,7 @@ def _create(scheduler, tool_ctx, kwargs: dict) -> ToolResult:
         delay_seconds=delay_val if delay_val is not None else fire_delay,
         interval_minutes=interval_val,
         mode=mode_val,
+        window_id=window_id,
     )
     kind = "循环" if task["type"] == "loop" else "一次性"
     mode_note = {
@@ -253,7 +255,9 @@ def _create(scheduler, tool_ctx, kwargs: dict) -> ToolResult:
     )
 
 
-def _create_event(scheduler, session_id: str, prompt: str, kwargs: dict, mode_val: str) -> ToolResult:
+def _create_event(
+    scheduler, session_id: str, prompt: str, kwargs: dict, mode_val: str, window_id: str = ""
+) -> ToolResult:
     """事件任务分支：校验事件名与 watch，交给调度器登记。"""
     event = str(kwargs.get("event") or "").strip()
     if event not in _EVENT_NAMES:
@@ -286,6 +290,7 @@ def _create_event(scheduler, session_id: str, prompt: str, kwargs: dict, mode_va
         repeat=repeat,
         cooldown_seconds=cooldown,
         max_fires=max_fires,
+        window_id=window_id,
     )
     life = f"每次命中触发，间隔≥{cooldown}秒，最多{max_fires}次" if repeat else "命中一次后自动结束"
     return ToolResult(

@@ -2317,6 +2317,7 @@ def _model_complete(host: Any):
         temperature: float = 0.3,
         max_tokens: int = 2000,
         timeout: float = 60.0,
+        session_id: str = "",
     ) -> str:
         """prompt 两种形态：
 
@@ -2343,6 +2344,16 @@ def _model_complete(host: Any):
         try:
             if model_query:
                 cfg = dict(_model_config_for(real)(model_query) or {})
+            elif session_id:
+                backend = getattr(real, "backend", None)
+                getter_factory = getattr(backend, "_session_model_config_getter", None) if backend else None
+                getter = getter_factory(session_id) if callable(getter_factory) else None
+                if callable(getter):
+                    cfg = dict(getter() or {})
+                else:
+                    session_getter = getattr(real, "_get_session_model_config", None)
+                    source = session_getter(session_id) if callable(session_getter) else real._get_current_model_config()
+                    cfg = dict(source or {})
             else:
                 cfg = dict(real._get_current_model_config() or {})
         except Exception as e:  # noqa: BLE001
@@ -2353,13 +2364,14 @@ def _model_complete(host: Any):
         if not model_name or not base_url:
             logger.warning("[Capability] model.complete 模型配置不完整（缺模型名或 API_URL）")
             return ""
-        session_id = ""
-        try:
-            backend = getattr(real, "backend", None)
-            session = backend.get_current_session() if backend is not None else None
-            session_id = str(getattr(session, "session_id", "") or "")
-        except Exception:  # noqa: BLE001 - 会话不可用则不注入会话头
-            session_id = ""
+        session_id = str(session_id or "")
+        if not session_id:
+            try:
+                backend = getattr(real, "backend", None)
+                session = backend.get_current_session() if backend is not None else None
+                session_id = str(getattr(session, "session_id", "") or "")
+            except Exception:  # noqa: BLE001 - 会话不可用则不注入会话头
+                session_id = ""
         messages = []
         if system:
             messages.append({"role": "system", "content": str(system)})

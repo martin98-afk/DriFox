@@ -106,7 +106,9 @@ class WorktreeService:
         elif not worktree_path and current_wt:
             self.restore_main_repo(mw)
 
-    def switch_to_worktree(self, mw: Any, worktree_path: str, scope: str = "project") -> bool:
+    def switch_to_worktree(
+        self, mw: Any, worktree_path: str, scope: str = "project", project: Optional[str] = None
+    ) -> bool:
         """切换到指定 worktree 或主仓库，幂等——已在目标目录则跳过。
 
         加载会话时自动调用：会话关联了哪个 worktree，就切到哪个 worktree。
@@ -116,6 +118,8 @@ class WorktreeService:
             scope: "project"（默认）= 写 project_workdir 表 + 会话内同步（新窗口/
                 重启后仍在该目录）；"session" = 只切本窗口 cwd，不写表不广播，
                 供独立工作树模式实现会话级隔离。
+            project: 发起请求的会话所属项目（并发会话下后台会话的工具调用，
+                窗口当前可能显示另一个项目）。缺省 = 窗口当前项目。
 
         Returns:
             是否已切到目标（已在目标也算 True）。工具侧请求是异步投递，
@@ -133,10 +137,32 @@ class WorktreeService:
             worktree_path
         ):
             logger.warning(
-                f"[WorktreeService] 跳过切换到已失效的 worktree: {worktree_path}（项目: {mw._current_project}）"
+                f"[WorktreeService] 跳过切换到已失效的 worktree: {worktree_path}（项目: {project or mw._current_project}）"
             )
             return False
-        project = mw._current_project
+        project = str(project or mw._current_project or "")
+
+        # 跨项目请求（并发会话：后台会话的工具调用，窗口当前显示另一个项目）：
+        # 只持久化发起会话所属项目的根目录，不得改写窗口当前项目的 cwd/缓存
+        # （否则窗口当前项目根目录会被设成别的项目的工作树）。
+        if project != str(getattr(mw, "_current_project", "") or ""):
+            if str(scope or "project").lower() == "session":
+                # 会话级作用域只切窗口 cwd，窗口已不在该会话 → 拒绝，避免串项目
+                logger.warning(
+                    f"[WorktreeService] 拒绝跨项目会话级切换: {worktree_path}（发起项目: {project}，"
+                    f"窗口项目: {mw._current_project}）"
+                )
+                return False
+            pwd = _cap("project.workdir", mw)
+            if pwd is None:
+                return False
+            ok = bool(pwd["switch"](project, worktree_path))
+            if ok:
+                logger.info(
+                    f"[WorktreeService] 已持久化后台会话项目的工作目录: {worktree_path}"
+                    f"（项目: {project}，窗口当前项目: {mw._current_project}）"
+                )
+            return ok
 
         # 幂等：已在目标 worktree 中则跳过（路径归一：Windows 大小写/斜杠差异会误判）
         cur_workdir = mw._current_workdir.get(project)
@@ -498,8 +524,10 @@ class _SwitchReceiver(QObject):
         super().__init__()
         self._service = service
 
-    @pyqtSlot(str, str, str, str)
-    def on_switch_requested(self, path: str, session_id: str, scope: str = "project", window_id: str = "") -> None:
+    @pyqtSlot(str, str, str, str, str)
+    def on_switch_requested(
+        self, path: str, session_id: str, scope: str = "project", window_id: str = "", project: str = ""
+    ) -> None:
         try:
             # 定位优先级：window_id（稳定）→ session_id（回退）→ 放弃
             win = _find_window_by_id(window_id) or _find_window_by_session(session_id)
@@ -511,7 +539,20 @@ class _SwitchReceiver(QObject):
                 )
                 _notify_switch_failed(path, "无法定位发起窗口")
                 return
-            if not self._service.switch_to_worktree(win, path, scope=scope or "project"):
+            # 发起会话项目：优先用工具上下文携带的 project；缺失时按 session_id 解析
+            # （并发会话下窗口当前项目可能已切到别的项目，不能用窗口当前项目代替）
+            target_project = str(project or "")
+            if not target_project and session_id:
+                get_project = getattr(getattr(win, "backend", None), "get_session_project", None)
+                if callable(get_project):
+                    try:
+                        target_project = str(get_project(session_id) or "")
+                    except Exception:  # noqa: BLE001 - 解析失败回落窗口当前项目
+                        target_project = ""
+            kwargs = {"scope": scope or "project"}
+            if target_project:
+                kwargs["project"] = target_project
+            if not self._service.switch_to_worktree(win, path, **kwargs):
                 _notify_switch_failed(path, "目标路径不可用或已被 git 移除")
         except Exception as e:  # noqa: BLE001 - 切换失败不能炸主线程
             logger.warning(f"[WorktreeService] 工具请求切换失败: {e}")

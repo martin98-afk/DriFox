@@ -270,3 +270,32 @@ def test_runner_persist_falls_back_to_save_session(qapp):
     engine.emit("messages_updated", [{"role": "assistant", "content": "done"}])
 
     assert hm.saved and hm.saved[-1][1].get("session_id") == "sess-a"
+
+
+def test_send_to_session_reloads_background_session_from_history(qapp):
+    """统一会话：后台会话切走且 runner 已回收，定向发送从历史重建会话。"""
+    backend, svc, sa, sb, engines = _make_backend()
+
+    class _History:
+        def get_session_by_session_id(self, sid, *, cache_messages=True):
+            if sid != "sess-gone":
+                return None
+            return {
+                "session_id": "sess-gone",
+                "title": "后台会话",
+                "messages": [{"role": "user", "content": "旧问题"}],
+                "project": "项目X",
+                "metadata": {},
+            }
+
+    backend._history_manager = _History()
+    assert backend._session_by_id("sess-gone") is None
+
+    rid = backend.send_to_session("sess-gone", "定时提醒")
+
+    assert rid
+    engine = engines["sess-gone"]
+    assert engine.sent == [("定时提醒", {})]
+    runner = backend.session_runner("sess-gone")
+    assert runner is not None and runner.session.name == "后台会话"
+    assert runner.session.originating_project == "项目X"

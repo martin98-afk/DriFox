@@ -20852,6 +20852,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 同步当前项目到 tool_executor
             if self.backend and self.backend.tool_executor:
                 self.backend.tool_executor.set_current_project(session_project)
+            # 🐛 修复（跨项目会话加载后 workdir 不跟随）：按会话所属项目同步
+            # 工作目录（实例缓存 → DB → 临时目录）。缺这一步时 tool_executor
+            # 仍停在上一个会话项目的目录，前台会话 get_session_workdir 直接取
+            # executor._workdir → 上下文 project_root/工具 cwd 串到旧项目，
+            # 且发消息时 metadata["workdir"] 被写成旧项目目录（对齐
+            # _apply_loaded_history 的同款同步）。
+            self._sync_working_directory()
             self._refresh_project_branch_style()
             # 🐛 修复（团队标记同步）：加载团队会话后必须恢复 _team_run_id /
             # _team_name / _team_agent_name（对齐 _load_session_from_record 的
@@ -21139,7 +21146,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if request_id and current_request_id and request_id != current_request_id:
             return
         runner = self.backend.session_runner(session_id)
-        if bool(getattr(runner, "busy", False)) or snapshot.get("running"):
+        snapshot_available = isinstance(snapshot, dict) and "running" in snapshot
+        if snapshot_available:
+            if snapshot.get("running"):
+                return
+        elif bool(getattr(runner, "busy", False)):
             return
         if event_type == "error":
             error = str((event or {}).get("message") or "会话运行失败")
@@ -23321,7 +23332,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.warning(f"[team_leave] 自动关闭标签页失败: {e}")
 
     def _session_in_window(self, session_id: str) -> bool:
-        """目标会话是否存在于本窗口（含后台会话，不必是当前会话）。"""
+        """目标会话是否属于本窗口（含统一会话的后台会话，不必是当前会话）。
+
+        单窗口化后切走的会话不在 session_manager 当前位/会话表里（set_current_session
+        覆盖当前位），需再经 backend 会话表 / runner / 历史记录识别，否则后台会话
+        的定向发送（定时器、排队续发）会被当成串台丢弃。
+        """
         sid = str(session_id or "")
         if not sid:
             return False
@@ -23329,8 +23345,30 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             for s in self.session_manager.get_all_sessions() or []:
                 if str(getattr(s, "session_id", "") or "") == sid:
                     return True
-        except Exception:  # noqa: BLE001 - 会话表不可用按不存在处理
-            return False
+        except Exception:  # noqa: BLE001 - 会话表不可用继续看其余判据
+            pass
+        backend = getattr(self, "backend", None)
+        if backend is not None:
+            lookup = getattr(backend, "_session_by_id", None)
+            if callable(lookup):
+                try:
+                    if lookup(sid) is not None:
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+            runner_of = getattr(backend, "session_runner", None)
+            if callable(runner_of):
+                try:
+                    if runner_of(sid) is not None:
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+        owns = getattr(backend, "owns_session", None) if backend is not None else None
+        if callable(owns):
+            try:
+                return bool(owns(sid))
+            except Exception:  # noqa: BLE001 - 归属查询失败按不属于处理
+                pass
         return False
 
     def _action_session_matches(self, payload):
@@ -23382,7 +23420,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         sender(
                             expected,
                             str(payload.get("text") or ""),
-                            ephemeral=bool(payload.get("ephemeral", True)),
+                            _ephemeral=bool(payload.get("ephemeral", True)),
                         )
                     except Exception:  # noqa: BLE001 - 定向派发失败不得静默转给当前会话
                         logger.exception(f"[ActionQueue] 后台会话定向发送失败 {expected[:8]}")

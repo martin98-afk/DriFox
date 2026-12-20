@@ -540,7 +540,12 @@ class SubAgentExecutor(QThread):
             _sub_workdir = ""
             _sub_project_name = ""
             try:
-                if self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
+                backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
+                session_id = str(getattr(self, "_task_session_id", "") or "")
+                get_workdir = getattr(backend, "get_session_workdir", None)
+                if session_id and callable(get_workdir):
+                    _sub_workdir = get_workdir(session_id) or ""
+                elif self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
                     _sub_workdir = self.tool_executor.get_workdir() or ""
             except Exception:
                 pass
@@ -1143,7 +1148,12 @@ class SubAgentExecutor(QThread):
         }
         # project_root：用于 read_project_notes 等需要 workdir 的 hook
         try:
-            if self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
+            backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
+            session_id = str(getattr(self, "_task_session_id", "") or "")
+            get_workdir = getattr(backend, "get_session_workdir", None)
+            if session_id and callable(get_workdir):
+                ctx["project_root"] = get_workdir(session_id) or ""
+            elif self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
                 ctx["project_root"] = self.tool_executor.get_workdir() or ""
         except Exception:
             pass
@@ -1884,7 +1894,15 @@ class SubAgentExecutor(QThread):
                     )
                     continue
                 if getattr(self, "thread_cwd", None) is not None and hasattr(self.tool_executor, "get_workdir"):
-                    if str(self.tool_executor.get_workdir() or "") != self.thread_cwd:
+                    backend = getattr(self.tool_executor, "_backend", None)
+                    session_id = str(getattr(self, "_task_session_id", "") or "")
+                    get_workdir = getattr(backend, "get_session_workdir", None)
+                    current_workdir = (
+                        get_workdir(session_id)
+                        if session_id and callable(get_workdir)
+                        else self.tool_executor.get_workdir()
+                    )
+                    if str(current_workdir or "") != self.thread_cwd:
                         raise RuntimeError("子线程工作目录已切换，工具执行已停止")
                 # 工具结果与本次工具 hook 分开收集，不读父会话收件箱。
                 result = self.tool_executor.execute(
@@ -1893,7 +1911,7 @@ class SubAgentExecutor(QThread):
                     hook_messages=hook_messages,
                     hook_context={
                         "parent_messenger": self.send_parent,
-                        "session_id": str(getattr(self, "session_id", "") or ""),
+                        "session_id": str(getattr(self, "_task_session_id", "") or ""),
                         "current_role": "subagent",
                         "is_subagent_call": True,
                         "agent_name": self.agent_name,

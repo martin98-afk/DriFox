@@ -874,6 +874,8 @@ class ToolExecutor:
                         return path
                 except Exception:
                     pass
+                # A background session must never inherit the executor's mutable UI cwd.
+                return str(getattr(self._backend, "_initial_workdir", "") or self._default_workdir())
         return str(self._workdir or self._default_workdir())
 
     def _execute_with_session_context(

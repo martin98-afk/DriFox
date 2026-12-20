@@ -275,3 +275,42 @@ class TestSwitchBackToMainRepo:
         assert svc.switch_to_worktree(mw, str(wt)) is False
         assert calls == [], "失效 worktree 不得写入工作目录"
 
+class TestCrossProjectSwitch:
+    """并发会话：后台会话的工具切换请求不得改写窗口当前项目的根目录。
+
+    回归：switch_to_worktree 原先固定用 mw._current_project —— 后台会话（项目 B）
+    的 manage_worktree 请求投递到主线程时窗口当前是项目 A，结果 A 的
+    project_workdir / 实例缓存 / tool_executor 全被设成 B 的工作树。
+    """
+
+    def _stub_caps(self, monkeypatch):
+        service_mod = sys.modules["ui_plugin_worktree_manager.service"]
+        calls = []
+
+        def _cap(cap, host):
+            if cap == "project.workdir":
+                return {"switch": lambda project, path: calls.append(("persist", project, path)) or True}
+            if cap == "workdir.write":
+                return lambda path, broadcast=True: calls.append(("write", path))
+            return None
+
+        monkeypatch.setattr(service_mod, "_cap", _cap)
+        return calls
+
+    def test_cross_project_project_scope_only_persists(self, svc, tmp_path, monkeypatch):
+        calls = self._stub_caps(monkeypatch)
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        mw = _mw(project="项目A", workdir=str(tmp_path / "a"))
+        assert svc.switch_to_worktree(mw, str(wt), scope="project", project="项目B") is True
+        assert calls == [("persist", "项目B", str(wt))], "跨项目只持久化发起项目，不动窗口当前项目"
+        assert mw._current_workdir == {"项目A": str(tmp_path / "a")}, "窗口当前项目缓存不得被改写"
+
+    def test_cross_project_session_scope_rejected(self, svc, tmp_path, monkeypatch):
+        calls = self._stub_caps(monkeypatch)
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        mw = _mw(project="项目A", workdir=str(tmp_path / "a"))
+        assert svc.switch_to_worktree(mw, str(wt), scope="session", project="项目B") is False
+        assert calls == [], "跨项目 session 作用域不得落任何写入"
+

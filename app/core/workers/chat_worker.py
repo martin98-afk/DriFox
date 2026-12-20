@@ -1352,6 +1352,14 @@ class OpenAIChatWorker(QThread):
 
         def _base_ctx() -> Dict:
             session_id = str(getattr(self, "session_id", "") or "")
+            session = None
+            try:
+                if hasattr(backend, "get_current_session"):
+                    session = backend.get_current_session(session_id or None)
+                    if session and not session_id:
+                        session_id = session.session_id or ""
+            except Exception:
+                session = None
             workdir = None
             get_workdir = getattr(backend, "get_session_workdir", None)
             if session_id and callable(get_workdir):
@@ -1359,22 +1367,10 @@ class OpenAIChatWorker(QThread):
                     workdir = get_workdir(session_id)
                 except Exception:
                     workdir = None
-            if not workdir and backend.tool_executor:
+            elif backend.tool_executor:
                 workdir = backend.tool_executor.get_workdir()
             if not workdir:
                 workdir = os.getcwd()
-            try:
-                session = (
-                    backend.get_current_session(session_id)
-                    if session_id and hasattr(backend, "get_current_session")
-                    else None
-                )
-                if not session and hasattr(backend, "get_current_session"):
-                    session = backend.get_current_session()
-                if session and not session_id:
-                    session_id = session.session_id or ""
-            except Exception:
-                pass
             return {
                 "project_root": workdir,
                 "session_id": session_id,
@@ -1657,12 +1653,6 @@ class OpenAIChatWorker(QThread):
                     workdir = get_workdir(_session_id)
                 except Exception:
                     workdir = None
-            if not workdir and backend.tool_executor:
-                workdir = backend.tool_executor.get_workdir()
-            if not workdir:
-                import os as _os
-
-                workdir = _os.getcwd()
             if not _session_id:
                 try:
                     _session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
@@ -1670,6 +1660,12 @@ class OpenAIChatWorker(QThread):
                         _session_id = _session.session_id or ""
                 except Exception:
                     pass
+            if not workdir and not (_session_id and callable(get_workdir)) and backend.tool_executor:
+                workdir = backend.tool_executor.get_workdir()
+            if not workdir:
+                import os as _os
+
+                workdir = _os.getcwd()
 
             ctx = {
                 "project_root": workdir,
@@ -5739,7 +5735,13 @@ class OpenAIChatWorker(QThread):
                 return
             wd = None
             try:
-                wd = self.tool_executor.get_workdir()
+                backend = getattr(self.tool_executor, "_backend", None)
+                session_id = str(getattr(self, "session_id", "") or "")
+                get_workdir = getattr(backend, "get_session_workdir", None)
+                if session_id and callable(get_workdir):
+                    wd = get_workdir(session_id)
+                else:
+                    wd = self.tool_executor.get_workdir()
             except Exception:  # noqa: BLE001 - 取不到基准时回退内部默认
                 wd = None
             workdir = Path(wd) if wd else None

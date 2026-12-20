@@ -72,18 +72,12 @@ def register(registry) -> None:
         return get_window_services().get("subagent", window_id)
 
     def _model_config_for(host: Any):
-        """按 query 解析完整模型配置（复用 ui_core 实现，窗口经 active_main_widget）。
+        """按 query 解析完整模型配置（复用所属窗口的 ui_core 实现）。
 
-        工具侧 host 是 ToolExecutor，没有窗口的模型配置缓存；解析逻辑必须落到
-        宿主窗口。取不到窗口返回恒 None 的实现（后台任务无窗口是正常态）。
+        工具侧 host 是 ToolExecutor，没有窗口的模型配置缓存；优先从后端的模型
+        getter 反查所属窗口，取不到时再回退到活跃窗口。无窗口时返回 None。
         """
-        real = None
-        try:
-            from app.plugins.capabilities.resolve import active_main_widget
-
-            real = active_main_widget()
-        except Exception:  # noqa: BLE001 - 无窗口场景退化为空实现
-            real = None
+        real = _tool_window(host)
         if real is None:
             return lambda query: None
         from app.plugins.capabilities.providers.ui_core import _model_config_for as _impl
@@ -91,23 +85,25 @@ def register(registry) -> None:
         return _impl(real)
 
     def _model_complete(host: Any):
-        """tool 面的 model.complete：委托 ui_core 实现。
+        """tool 面的 model.complete：委托所属窗口实现并传入工具会话 ID。
 
-        ToolExecutor 自身没窗口的模型配置与后端会话，取不到窗口时返回恒空实现
-        （后台工具无窗口是正常态，非错误）。
+        ToolExecutor 自身没有模型配置缓存；优先从后端 getter 反查所属窗口，
+        取不到窗口时返回空实现（无窗口后台任务是正常态）。
         """
-        real = None
-        try:
-            from app.plugins.capabilities.resolve import active_main_widget
-
-            real = active_main_widget()
-        except Exception:  # noqa: BLE001 - 无窗口场景退化为空实现
-            real = None
+        real = _tool_window(host)
         if real is None:
             return lambda *args, **kwargs: ""
         from app.plugins.capabilities.providers.ui_core import _model_complete as _impl
 
-        return _impl(real)
+        complete = _impl(real)
+
+        def run(*args, **kwargs):
+            session_id = _active_tool_session_id(host)
+            if session_id:
+                kwargs.setdefault("session_id", session_id)
+            return complete(*args, **kwargs)
+
+        return run
 
     def _storage_db(host: Any, ctx: Any):
         """通用数据库执行权限（与 ui_core 同一受限代理实现）。"""
@@ -148,6 +144,46 @@ def register(registry) -> None:
         candidate = getattr(host, "backend", None)
         return candidate if hasattr(candidate, "get_current_session") else None
 
+    def _active_tool_session_id(host: Any) -> str:
+        from app.core.tools.execution_context import get_active_tool_context
+
+        context = get_active_tool_context()
+        if context.get("tool_executor") is not host:
+            return ""
+        return str(context.get("session_id") or "")
+
+    def _session_model_config_getter(host: Any):
+        backend = _backend(host)
+        session_id = _active_tool_session_id(host)
+        factory = getattr(backend, "_session_model_config_getter", None) if backend is not None else None
+        if session_id and callable(factory):
+            try:
+                getter = factory(session_id)
+                if callable(getter):
+                    return getter
+            except Exception:
+                pass
+        return getattr(_builtin(host), "_get_llm_config", None)
+
+    def _tool_window(host: Any):
+        backend = _backend(host)
+        getter = getattr(backend, "_get_model_config", None) if backend is not None else None
+        window = getattr(getter, "__self__", None)
+        if window is not None:
+            try:
+                from app.plugins.capabilities.resolve import host_alive
+
+                if host_alive(window):
+                    return window
+            except Exception:
+                pass
+        try:
+            from app.plugins.capabilities.resolve import active_main_widget
+
+            return active_main_widget()
+        except Exception:
+            return None
+
     def _builtin(host: Any):
         return getattr(host, "_builtin_tools", None)
 
@@ -155,7 +191,7 @@ def register(registry) -> None:
         """当前模型元数据（与 ui_core 同口径：provider / model）。"""
 
         def metadata() -> dict:
-            getter = getattr(_builtin(host), "_get_llm_config", None)
+            getter = _session_model_config_getter(host)
             if not callable(getter):
                 return {"provider": "", "model": ""}
             try:
@@ -178,7 +214,7 @@ def register(registry) -> None:
         """
 
         def current() -> dict:
-            getter = getattr(_builtin(host), "_get_llm_config", None)
+            getter = _session_model_config_getter(host)
             if not callable(getter):
                 return {}
             try:
@@ -292,11 +328,17 @@ def register(registry) -> None:
         queue = get_action_queue()
 
         def interrupt() -> bool:
-            return queue.enqueue(wid, "interrupt", {})
+            session_id = _active_tool_session_id(host)
+            payload = {"expected_session_id": session_id} if session_id else {}
+            return queue.enqueue(wid, "interrupt", payload)
 
         def new_session(title: str = "") -> bool:
             """新建会话；title 非空时新会话直接用它作标题（交接沿用源会话主题）"""
-            return queue.enqueue(wid, "new", {"title": str(title or "").strip()})
+            payload = {"title": str(title or "").strip()}
+            session_id = _active_tool_session_id(host)
+            if session_id:
+                payload["expected_session_id"] = session_id
+            return queue.enqueue(wid, "new", payload)
 
         def send(
             text: str,
@@ -314,21 +356,58 @@ def register(registry) -> None:
 
             target_wid = str(window_id or "").strip() or wid
             target_sid = str(expected_session_id or "").strip()
+            if not target_sid and target_wid == wid:
+                target_sid = _active_tool_session_id(host)
+            target_backend = backend
+            if target_wid != wid or (backend is None and str(mode).strip().lower() in ("hook", "skip")):
+                # 定时器只提供 window_id；判忙与 hook 注入都必须使用目标窗口 backend。
+                target_win = _resolve_window_by_id(target_wid)
+                target_backend = getattr(target_win, "backend", None) if target_win is not None else None
+
             if target_sid:
-                # [统一会话] 按会话定向：单窗口下 window_id 恒一，不带会话键会落到
-                # 窗口当前会话（定时器/交接提示串到别的会话）。定向走队列语义，
-                # drain 侧按 expected_session_id 路由（后台会话经 send_to_session）。
                 if not str(text or "").strip():
                     return False
-                if str(mode).strip().lower() == "skip":
-                    # skip 语义：目标会话忙则拒绝（按目标会话 runner 引擎判定）
-                    checker = getattr(backend, "_internal_delivery_is_busy", None)
-                    if callable(checker):
+                owns = getattr(target_backend, "owns_session", None)
+                if callable(owns):
+                    try:
+                        if not owns(target_sid):
+                            return False
+                    except Exception:  # noqa: BLE001 - 归属无法确认时拒绝定向发送
+                        return False
+                mode_name = str(mode or "queue").strip().lower()
+                if mode_name not in ("queue", "skip", "hook"):
+                    mode_name = "queue"
+                checker = getattr(target_backend, "_internal_delivery_is_busy", None)
+                target_busy = False
+                if callable(checker):
+                    try:
+                        target_busy = bool(checker(target_sid))
+                    except Exception:  # noqa: BLE001 - 忙状态查询失败按空闲处理
+                        target_busy = False
+                if mode_name == "skip" and target_busy:
+                    return False
+                if mode_name == "hook" and target_busy:
+                    hook_queue = getattr(target_backend, "_hook_message_queue", None)
+                    if hook_queue is not None:
                         try:
-                            if checker(target_sid):
-                                return False
-                        except Exception:  # noqa: BLE001 - 判忙失败按空闲处理
-                            pass
+                            from app.core.conversation.backend import _format_hook_output, _put_hook_message
+
+                            event = str(hook_event or "SessionSend").strip() or "SessionSend"
+                            accepted = _put_hook_message(
+                                hook_queue,
+                                {
+                                    "role": "user",
+                                    "content": _format_hook_output(
+                                        event, str(text), wrap_system_reminder=False
+                                    ),
+                                    "_hook_event": event,
+                                    "_hook_injected": True,
+                                    "_delivery_session_id": target_sid,
+                                },
+                            )
+                            return bool(accepted)
+                        except Exception as exc:  # noqa: BLE001 - 失败时沿用普通排队路径
+                            logger.debug(f"[session.send] 目标会话 hook 注入失败，改为排队: {exc}")
                 payload = {
                     "text": str(text),
                     "expected_session_id": target_sid,
@@ -336,11 +415,6 @@ def register(registry) -> None:
                     "ephemeral": bool(ephemeral),
                 }
                 return queue.enqueue(target_wid, "send", payload)
-            target_backend = backend
-            if target_wid != wid or (backend is None and str(mode).strip().lower() in ("hook", "skip")):
-                # 定时器仅提供 window_id；按目标窗口的引擎状态决定是否开新轮。
-                target_win = _resolve_window_by_id(target_wid)
-                target_backend = getattr(target_win, "backend", None) if target_win is not None else None
 
             return _send_with_mode(
                 target_backend,

@@ -337,6 +337,9 @@ class ChatBackend(QObject):
         # 统一会话服务（P2b）：绑定后的服务句柄 + 每会话 runner（session_id → SessionRunner）
         self._service = None
         self._session_runners: Dict[str, Any] = {}
+        # 会话归属必须由 backend 实例记录。HistoryManager 是全局共享的，
+        # 不能用「历史里存在」推断会话属于当前窗口。
+        self._owned_session_ids: set[str] = set()
         self._runner_partial_persist_at: Dict[str, float] = {}
         # 每会话引擎工厂（测试注入；None 时走默认 UIEngine 工厂）
         self._session_engine_factory: Optional[Callable] = None
@@ -478,12 +481,22 @@ class ChatBackend(QObject):
                 engine = self._chat_engine
         else:
             engine = self._chat_engine
-        if engine is None:
-            return False
-        try:
-            return bool(engine.is_streaming)
-        except Exception:  # noqa: BLE001 - 状态读取失败按空闲处理
-            return False
+        if engine is not None:
+            try:
+                if bool(engine.is_streaming):
+                    return True
+            except Exception:  # noqa: BLE001 - 服务快照仍可补足判定
+                pass
+        if sid:
+            service = getattr(self, "_service", None)
+            snapshot = getattr(service, "snapshot", None)
+            if callable(snapshot):
+                try:
+                    state = snapshot(sid) or {}
+                    return bool(state.get("running") or int(state.get("queued", 0) or 0) > 0)
+                except Exception:  # noqa: BLE001 - 状态查询失败沿用引擎判定
+                    pass
+        return False
 
     def _persist_internal_delivery_fallback(self, session: ChatSession) -> bool:
         """宿主回调尚未接线时的最小持久化兜底。"""
@@ -1149,6 +1162,11 @@ class ChatBackend(QObject):
         sid = str(session_id or "")
         if not sid:
             return None
+        if session is not None and str(getattr(session, "session_id", "") or "") != sid:
+            logger.warning(f"[ChatBackend] 拒绝绑定错位会话对象: {sid[:8]}")
+            return None
+        if session is not None:
+            self._owned_session_ids.add(sid)
         lock = getattr(self, "_runner_lock", None)
         if lock is None:
             lock = self._runner_lock = threading.RLock()
@@ -1160,9 +1178,15 @@ class ChatBackend(QObject):
                 return runner
             if session is None:
                 session = self._session_by_id(sid)
+            if session is None and sid in self._owned_session_ids:
+                # [统一会话] 已由本 backend 接管的后台会话可能被 sweep 回收；
+                # 从历史重建前先校验归属，避免全局 HistoryManager 把别的窗口会话
+                # 当成本窗口会话重新启动。
+                session = self._load_session_from_history(sid)
             if session is None:
-                logger.warning(f"[ChatBackend] ensure_session_runner 找不到会话: {sid[:8]}")
+                logger.warning(f"[ChatBackend] ensure_session_runner 找不到本窗口会话: {sid[:8]}")
                 return None
+            self._owned_session_ids.add(sid)
             engine = self._create_session_engine(session)
             if engine is None:
                 return None
@@ -1175,6 +1199,42 @@ class ChatBackend(QObject):
             if hasattr(svc, "attach_runner"):
                 svc.attach_runner(sid, runner)
             return runner
+
+    def _load_session_from_history(self, session_id: str):
+        """从历史记录构造 ChatSession（定向发送时内存无会话的兜底）。"""
+        hm = self._history_manager
+        if hm is None or not session_id or session_id not in self._owned_session_ids:
+            return None
+        try:
+            record = hm.get_session_by_session_id(session_id, cache_messages=False)
+        except Exception as exc:  # noqa: BLE001 - 读取失败按无记录处理
+            logger.debug(f"[ChatBackend] 读取历史会话失败 {session_id[:8]}: {exc}")
+            return None
+        if not record:
+            return None
+        try:
+            from app.core.conversation.chat_session import ChatSession
+
+            title = record.get("title") or record.get("name") or "历史对话"
+            metadata = dict(record.get("metadata", {}) or {})
+            if record.get("worktree_path") and not metadata.get("worktree_path"):
+                metadata["worktree_path"] = record.get("worktree_path")
+            return ChatSession.from_dict(
+                {
+                    **record,
+                    "session_id": record.get("session_id") or session_id,
+                    "name": title,
+                    "topic_summary": title,
+                    "messages": record.get("messages") or [],
+                    "metadata": metadata,
+                    "originating_project": (
+                        record.get("originating_project") or record.get("project") or ""
+                    ),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - 构造失败按无法解析处理
+            logger.warning(f"[ChatBackend] 从历史重建会话失败 {session_id[:8]}: {exc}")
+            return None
 
     def resolve_session_for_runner(self, session):
         """Resolve a history-loaded session to the object owned by its runner."""
@@ -1316,11 +1376,20 @@ class ChatBackend(QObject):
             if self._session_manager is not None:
                 for s in self._session_manager.get_all_sessions():
                     if getattr(s, "session_id", "") == session_id:
+                        self._owned_session_ids.add(str(session_id))
                         return s
         except Exception:
             pass
         runner = self._session_runners.get(session_id)
-        return runner.session if runner is not None else None
+        if runner is not None:
+            self._owned_session_ids.add(str(session_id))
+            return runner.session
+        return None
+
+    def owns_session(self, session_id: str) -> bool:
+        """判断会话是否由此 backend 接管，包含 runner 被回收后的会话。"""
+        sid = str(session_id or "")
+        return bool(sid and (sid in self._owned_session_ids or self._session_by_id(sid) is not None))
 
     def get_session_project(self, session_id: str) -> str:
         """按会话读取项目，后台调用不依赖窗口当前项目。"""
@@ -1333,7 +1402,7 @@ class ChatBackend(QObject):
                 project = str(metadata.get("project") or "")
             if project:
                 return project
-        if sid and self._history_manager is not None:
+        if sid and sid in self._owned_session_ids and self._history_manager is not None:
             try:
                 record = self._history_manager.get_session_by_session_id(sid, cache_messages=False)
                 if record:
@@ -1364,7 +1433,7 @@ class ChatBackend(QObject):
                     return path
 
         # worktree_path is stored as a history column in older records, outside metadata.
-        if sid and self._history_manager is not None:
+        if sid and sid in self._owned_session_ids and self._history_manager is not None:
             try:
                 record = self._history_manager.get_session_by_session_id(sid, cache_messages=False)
                 if record:
@@ -2263,6 +2332,7 @@ class ChatBackend(QObject):
             except Exception as e:
                 logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")
         self._session_runners.clear()
+        self._owned_session_ids.clear()
         sub = self._ui_subscription
         self._ui_subscription = None
         if sub is not None:
@@ -2802,6 +2872,7 @@ class ChatBackend(QObject):
             trigger_hook: 是否触发 SessionStart hook。初始化时设为 False 避免重复触发。
         """
         session = self._session_manager.create_new_session()
+        self._owned_session_ids.add(str(session.session_id or ""))
         if self._ui_session_id:
             # UI 窗口路径：新建会话紧跟 UI 绑定（_chat_engine 等新会话引擎就绪）
             self._track_ui_session(session)
@@ -2891,6 +2962,7 @@ class ChatBackend(QObject):
         self._session_manager.switch_to_session(index)
         session = self.get_current_session()
         if session:
+            self._owned_session_ids.add(str(session.session_id or ""))
             self._track_ui_session(session)
             self.session_changed.emit(session.session_id)
             self._publish_session_activity("changed", session)
@@ -2910,6 +2982,7 @@ class ChatBackend(QObject):
         sid = str(getattr(session, "session_id", "") or "")
         if not sid:
             return
+        self._owned_session_ids.add(sid)
         self._ui_session_id = sid
         runner = self._session_runners.get(sid)
         if runner is not None:
@@ -2942,6 +3015,7 @@ class ChatBackend(QObject):
         result = self._session_manager.delete_session(index)
         if result:
             if session_id:
+                self._owned_session_ids.discard(str(session_id))
                 if self._service is not None:
                     try:
                         self._service.forget_session(session_id)

@@ -91,12 +91,31 @@ class _WindowHost:
     """能力池 host 替身：session.send 入队只需要 window_id。
 
     tool_core._session_control(host) 的解析顺序是 backend._window_id →
-    host._window_id；本替身无 backend 属性，window_id 精确落到目标窗口
-    （多窗口不串）。
+    host._window_id；本替身同时解析目标窗口 backend（供 skip 模式按目标
+    会话 runner 判忙），解析不到时仍按 host._window_id 精确落窗。
     """
 
     def __init__(self, window_id: str):
         self._window_id = window_id
+        self._backend = self._resolve_backend(window_id)
+
+    @staticmethod
+    def _resolve_backend(window_id: str) -> Any:
+        try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            registry = UIPluginRegistry.get_instance()
+            widgets = getattr(registry, "_window_main_widgets", {}) if registry is not None else {}
+            widget = widgets.get(window_id) or widgets.get(str(window_id))
+            backend = getattr(widget, "backend", None) if widget is not None else None
+            # 只认 window_id 对得上的真实 backend：替身/已解绑窗口的 backend 不可信，
+            # 否则 _session_control 会拿替身的非字符串 _window_id 入错队列。
+            bid = getattr(backend, "_window_id", None)
+            if not isinstance(bid, str) or bid != str(window_id):
+                return None
+            return backend
+        except Exception:  # noqa: BLE001 - 窗口表不可用按无 backend 处理
+            return None
 
 
 class TimerScheduler:
@@ -154,6 +173,7 @@ class TimerScheduler:
         delay_seconds: Optional[int] = None,
         interval_minutes: Optional[int] = None,
         mode: str = "queue",
+        window_id: str = "",
     ) -> Dict[str, Any]:
         """登记任务并返回快照。一次性（delay_seconds）与循环（interval_minutes）
         二选一，合法性由调用方（工具层）校验。mode 为触发方式（queue/skip/hook），
@@ -163,6 +183,7 @@ class TimerScheduler:
             task: Dict[str, Any] = {
                 "id": uuid.uuid4().hex[:8],
                 "session_id": session_id,
+                "window_id": str(window_id or ""),
                 "prompt": prompt,
                 "type": "loop",
                 "mode": mode,
@@ -173,6 +194,7 @@ class TimerScheduler:
             task = {
                 "id": uuid.uuid4().hex[:8],
                 "session_id": session_id,
+                "window_id": str(window_id or ""),
                 "prompt": prompt,
                 "type": "once",
                 "mode": mode,
@@ -195,6 +217,7 @@ class TimerScheduler:
         repeat: bool = False,
         cooldown_seconds: float = 5.0,
         max_fires: int = 100,
+        window_id: str = "",
     ) -> Dict[str, Any]:
         """登记事件任务并返回快照。watch 已在工具层解析为 kind/value。
 
@@ -204,6 +227,7 @@ class TimerScheduler:
         task: Dict[str, Any] = {
             "id": uuid.uuid4().hex[:8],
             "session_id": session_id,
+            "window_id": str(window_id or ""),
             "prompt": prompt,
             "type": "event",
             "trigger": "event",
@@ -289,7 +313,7 @@ class TimerScheduler:
             # 同 tick 余下任务自然被拦在同一处。skip/hook 不改语义：它们本就要求
             # 在忙时走各自的拒绝/注入分支。
             if snapshot.get("mode", "queue") == "queue" and self._session_busy(
-                snapshot.get("session_id", "")
+                snapshot.get("session_id", ""), str(snapshot.get("window_id") or "")
             ):
                 with self._lock:
                     task = self._tasks.get(snapshot["id"])
@@ -316,7 +340,9 @@ class TimerScheduler:
         """
         task_id = snapshot["id"]
         delivered = False
-        window_id = self._find_window(snapshot["session_id"])
+        window_id = self._find_window(
+            snapshot["session_id"], str(snapshot.get("window_id") or "")
+        )
         if window_id is None:
             logger.warning(
                 f"[system-timer] 任务 {task_id} 未找到目标窗口"
@@ -503,7 +529,9 @@ class TimerScheduler:
         """触发一个命中的事件任务：渲染模板 → session.send 入队 → 计数/出表。"""
         task_id = snapshot["id"]
         delivered = False
-        window_id = self._find_window(snapshot["session_id"])
+        window_id = self._find_window(
+            snapshot["session_id"], str(snapshot.get("window_id") or "")
+        )
         if window_id is None:
             logger.warning(
                 f"[system-timer] 事件任务 {task_id} 未找到目标窗口"
@@ -549,44 +577,111 @@ class TimerScheduler:
         label = snapshot.get("watch_label") or "当前会话"
         return f"🔔 事件触发（{label} · {snapshot.get('event')}）：{text}"
 
-    def _find_window(self, session_id: str) -> Optional[str]:
-        """按 session_id 反查窗口 id（遍历 UIPluginRegistry 的窗口主部件表）。"""
-        entry = self._find_window_entry(session_id)
+    def _find_window(self, session_id: str, window_id: str = "") -> Optional[str]:
+        """优先按任务保存的窗口 ID 定位，再按 session_id 反查。"""
+        entry = self._find_window_entry(session_id, window_id)
         return entry[0] if entry is not None else None
 
-    def _find_window_entry(self, session_id: str) -> Optional[tuple]:
-        """按 session_id 反查 (window_id, main_widget)，供窗口忙判定复用。"""
+    def _find_window_entry(self, session_id: str, window_id: str = "") -> Optional[tuple]:
+        """按目标窗口 ID 或 session_id 解析 (window_id, main_widget)。
+
+        [统一会话] 单窗口下会话切换不再换窗口：目标会话可能已切走成为后台
+        会话（不在窗口 session_manager 当前位）。先按当前会话匹配，再按窗口
+        backend 的会话表 / runner / 窗口会话判定定位所属窗口。
+        """
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
             registry = UIPluginRegistry.get_instance()
             if registry is None:
                 return None
-            for window_id, main_widget in list(getattr(registry, "_window_main_widgets", {}).items()):
+            widgets = dict(getattr(registry, "_window_main_widgets", {}) or {})
+            if window_id:
+                widget = widgets.get(str(window_id))
+                if widget is None:
+                    return None
+                return str(window_id), widget
+            for candidate_id, main_widget in list(widgets.items()):
                 try:
                     session = main_widget.session_manager.get_current_session()
-                except Exception:  # noqa: BLE001 - 单窗口异常不影响其余窗口匹配
+                except Exception:  # noqa: BLE001 - 窗口已销毁/不可访问，不参与匹配
                     continue
                 if session is not None and getattr(session, "session_id", "") == session_id:
-                    return str(window_id), main_widget
+                    return str(candidate_id), main_widget
+                if self._window_has_session(main_widget, session_id):
+                    return str(candidate_id), main_widget
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[system-timer] 窗口定位失败: {e}")
         return None
 
-    def _session_busy(self, session_id: str) -> bool:
-        """目标会话所在窗口是否在途（流式中/发送待启动）。找不到窗口返回 False，
+    @staticmethod
+    def _window_has_session(main_widget: Any, session_id: str) -> bool:
+        """目标会话是否属于该窗口（统一会话后台会话：不在当前会话位）。"""
+        backend = getattr(main_widget, "backend", None)
+        if backend is not None:
+            lookup = getattr(backend, "_session_by_id", None)
+            if callable(lookup):
+                try:
+                    if lookup(session_id) is not None:
+                        return True
+                except Exception:  # noqa: BLE001 - 单判据失败继续看其余判据
+                    pass
+            runner_of = getattr(backend, "session_runner", None)
+            if callable(runner_of):
+                try:
+                    if runner_of(session_id) is not None:
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+        checker = getattr(main_widget, "_session_in_window", None)
+        if callable(checker):
+            try:
+                return bool(checker(session_id))
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    @staticmethod
+    def _is_current_session(main_widget: Any, session_id: str) -> bool:
+        try:
+            session = main_widget.session_manager.get_current_session()
+        except Exception:  # noqa: BLE001 - 窗口已销毁按不匹配处理
+            return False
+        return session is not None and getattr(session, "session_id", "") == session_id
+
+    def _session_busy(self, session_id: str, window_id: str = "") -> bool:
+        """目标会话是否在途（流式中/发送待启动）。找不到窗口返回 False，
         交给 _fire 走「未找到目标窗口」的 missed 分支，与原有语义一致。
 
+        [统一会话] 忙判定按目标会话自己的 runner 引擎，不读窗口当前引擎：
+        当前会话在流式不应拦住后台会话的定时任务，反之亦然。
         整体 try：本方法在 tick 的 QTimer 槽内调用，槽内未捕获异常会 abort 进程
         （PyQt5 ≥5.5），查询失败一律按「不忙」退回原行为。
         """
         try:
-            entry = self._find_window_entry(session_id)
+            entry = self._find_window_entry(session_id, window_id)
             if entry is None:
                 return False
-            return self._widget_busy(entry[1])
+            main_widget = entry[1]
+            if self._is_current_session(main_widget, session_id):
+                return self._widget_busy(main_widget)
+            backend = getattr(main_widget, "backend", None)
+            checker = getattr(backend, "_internal_delivery_is_busy", None)
+            if callable(checker):
+                try:
+                    return bool(checker(session_id))
+                except Exception:  # noqa: BLE001 - 判忙失败按空闲处理
+                    pass
+            runner_of = getattr(backend, "session_runner", None)
+            if callable(runner_of):
+                try:
+                    runner = runner_of(session_id)
+                    return bool(getattr(runner, "busy", False)) if runner is not None else False
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
         except Exception as e:  # noqa: BLE001
-            logger.debug(f"[system-timer] 窗口忙判定失败，按空闲处理: {e}")
+            logger.debug(f"[system-timer] 会话忙判定失败，按空闲处理: {e}")
             return False
 
     @staticmethod
@@ -649,6 +744,7 @@ class TimerScheduler:
         snap = {
             "id": task["id"],
             "session_id": task["session_id"],
+            "window_id": str(task.get("window_id") or ""),
             "prompt": task["prompt"],
             "type": task["type"],
             "trigger": task.get("trigger", "time"),
