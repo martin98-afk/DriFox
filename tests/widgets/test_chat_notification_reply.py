@@ -35,15 +35,39 @@ def test_stale_notification_reports_unsent_reply(monkeypatch, windows):
         chat._on_send_clicked.assert_not_called()
 
 
-def test_body_click_uses_current_tab_index(monkeypatch):
+def test_body_click_activates_notification_session(monkeypatch):
     chat = _chat("win_01", "a")
     monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [chat])
     tray = Mock()
     tray._tab_manager_window._window_to_index = {id(chat): 3}
     TrayManager._on_chat_notification(tray, "win_01", "a", None)
     tray._show_window.assert_called_once_with(chat)
-    tray._tab_manager_window._tab_panel.set_active_index.assert_called_once_with(3)
+    tray._activate_session.assert_called_once_with("a", 3)
     chat._on_send_clicked.assert_not_called()
+
+def test_body_click_switches_background_session(monkeypatch):
+    # 会话级：通知来自后台会话（当前绑定的是别的会话）时点击也要跳回该会话
+    chat = _chat("win_01", "other-session")
+    monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [chat])
+    tray = Mock()
+    tray._tab_manager_window._window_to_index = {id(chat): 0}
+    TrayManager._on_chat_notification(tray, "win_01", "a", None)
+    tray._show_window.assert_called_once_with(chat)
+    tray._activate_session.assert_called_once_with("a", 0)
+    chat._on_send_clicked.assert_not_called()
+
+def test_activate_session_prefers_session_binding():
+    tray = Mock()
+    tray._tab_manager_window._bind_session.return_value = object()
+    TrayManager._activate_session(tray, "sess-a", 0)
+    tray._tab_manager_window._bind_session.assert_called_once_with("sess-a")
+    tray._tab_manager_window._tab_panel.set_active_index.assert_not_called()
+
+def test_activate_session_falls_back_to_tab_index():
+    tray = Mock()
+    tray._tab_manager_window._bind_session.return_value = None
+    TrayManager._activate_session(tray, "sess-a", 0)
+    tray._tab_manager_window._tab_panel.set_active_index.assert_called_once_with(0)
 
 
 def test_native_notification_actions(monkeypatch):

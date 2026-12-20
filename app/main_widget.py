@@ -23632,17 +23632,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if reply_session_id and tray.notify_chat_completion(title, message, self, reply_session_id):
             return
 
-        # Tab 模式：计算当前窗口对应的标签页索引，点击通知时自动跳转
-        tab_index = -1
-        try:
-            tm = TabManagerWindow.get_instance()
-            if tm is not None:
-                tab_index = tm._window_to_index.get(id(self), -1)
-        except Exception:
-            pass
-
+        # 会话级：通知携带当前会话 id，点击时在唯一视图上绑定该会话
+        session_id = reply_session_id or str(getattr(self, "_current_session_id", "") or "")
         top_window = self.window() if callable(self.window) else self
-        tray.notify(title, message, window=top_window, tab_index=tab_index)
+        tray.notify(title, message, window=top_window, session_id=session_id)
 
     def _should_show_inactive_notification(self) -> bool:
         """Only notify when the app window is not effectively visible to the user."""

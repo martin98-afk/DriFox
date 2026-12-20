@@ -138,7 +138,8 @@ class TrayManager(QObject):
 
         self._windows: list = []  # 已注册的 ToolPopupDialog 列表
         self._pending_notification: dict = {}  # 当前待处理的托盘通知 {notification_id: window}
-        self._last_notification_tab_index: int = -1  # 最近通知关联的 tab 索引（Tab 模式）
+        self._last_notification_tab_index: int = -1  # 最近通知关联的 tab 索引（旧窗口级模式回退）
+        self._last_notification_session_id: str = ""  # 最近通知关联的会话 id（会话级跳转）
         self._chat_notification_activated.connect(self._on_chat_notification, Qt.QueuedConnection)
 
         # 创建托盘图标
@@ -604,19 +605,67 @@ class TrayManager(QObject):
         for chat in alive_window_instances():
             if chat._window_id != window_id or getattr(chat, "_is_destroyed", False):
                 continue
+            if reply is None:
+                # 点击通知主体：显示窗口并跳到通知对应的会话（会话级：通知可能来自后台会话）
+                self._show_window(chat)
+                tm = self._tab_manager_window
+                idx = tm._window_to_index.get(id(chat), -1) if tm is not None else -1
+                self._activate_session(session_id, idx)
+                return
             session = chat.session_manager.get_current_session()
             if session is None or session.session_id != session_id:
                 break
-            if reply is None:
-                self._show_window(chat)
-                tm = self._tab_manager_window
-                if tm is not None and (idx := tm._window_to_index.get(id(chat), -1)) >= 0:
-                    tm._tab_panel.set_active_index(idx)
-            elif reply.strip():
+            if reply.strip():
                 chat._on_send_clicked(user_text=reply.strip(), preserve_input=True)
             return
         if reply and reply.strip():
             self.notify("快捷回复未发送", "原会话已关闭或切换。")
+
+    def _activate_session(self, session_id: str, fallback_index: int = -1) -> None:
+        """点击通知跳转到对应会话：优先按 session_id 绑定，失败回退旧标签页索引。"""
+        tm = self._tab_manager_window
+        if tm is not None and session_id:
+            bind = getattr(tm, "_bind_session", None)
+            if callable(bind):
+                try:
+                    if bind(session_id) is not None:
+                        return
+                except Exception as e:
+                    logger.warning(f"[_activate_session] 按会话跳转失败: {e}")
+        if tm is not None and fallback_index >= 0:
+            try:
+                tm._tab_panel.set_active_index(fallback_index)
+            except Exception as e:
+                logger.warning(f"[_activate_session] 回退跳转 tab 失败: {e}")
+
+    def notify(
+        self,
+        title: str,
+        message: str,
+        window: QObject = None,
+        tab_index: int = -1,
+        session_id: str = "",
+    ) -> None:
+        """发送 Windows 通知
+
+        Args:
+            title: 通知标题
+            message: 通知内容
+            window: 触发通知的窗口对象，点击通知时会显示该窗口
+            tab_index: 旧窗口级模式下关联的标签页索引（-1 表示不跳转）
+            session_id: 会话级模式下通知关联的会话 id，点击通知时绑定该会话
+        """
+        if self._tray_icon.isVisible():
+            # 生成唯一 ID 关联通知和窗口
+            notification_id = str(uuid.uuid4())
+            self._pending_notification[notification_id] = window or self._get_first_valid_window()
+            # 保存到实例属性，供 messageClicked 信号处理器使用
+            self._last_notification_window = self._pending_notification.get(notification_id)
+            self._last_notification_tab_index = tab_index
+            self._last_notification_session_id = session_id
+            self._tray_icon.showMessage(title, message, QSystemTrayIcon.MessageIcon(1), 4000)
+            # 4秒后清理（与 showMessage 的显示时长一致）
+            QTimer.singleShot(4500, lambda: self._pending_notification.pop(notification_id, None))
 
     def notify(self, title: str, message: str, window: QObject = None, tab_index: int = -1) -> None:
         """发送 Windows 通知
@@ -689,15 +738,14 @@ class TrayManager(QObject):
                 self._show_window(window)
 
         # Tab 模式：跳转到通知对应的标签页
-        if self._tab_manager_window is not None and self._last_notification_tab_index >= 0:
+        # 会话级：按通知关联的 session_id 绑定会话；旧模式回退标签页索引
+        session_id = getattr(self, "_last_notification_session_id", "")
+        if self._tab_manager_window is not None and (session_id or self._last_notification_tab_index >= 0):
             try:
-                logger.debug(f"[_on_message_clicked] 跳转到 tab {self._last_notification_tab_index}")
-                self._tab_manager_window._tab_panel.set_active_index(self._last_notification_tab_index)
+                logger.debug(f"[_on_message_clicked] 跳转到会话 {session_id or self._last_notification_tab_index}")
+                self._activate_session(session_id, self._last_notification_tab_index)
             except Exception as e:
-                logger.warning(f"[_on_message_clicked] 跳转 tab 失败: {e}")
-
-    def _on_tray_activated(self, reason):
-        """Windows 托盘图标点击处理"""
+                logger.warning(f"[_on_message_clicked] 跳转会话失败: {e}")
         # QSystemTrayIcon.Trigger = 单击, DoubleClick = 双击
         if reason == QSystemTrayIcon.Trigger:
             self._show_or_create_window()
