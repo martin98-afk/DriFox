@@ -58,3 +58,26 @@ def test_rejects_wrong_gstreamer_package_before_unpacking(tmp_path):
     with pytest.raises(ValueError, match="SHA-256"):
         servo_macos_runtime.extract_runtime(package, tmp_path / "lib")
     assert not (tmp_path / "lib").exists()
+
+
+def test_expand_macos_component_payloads(tmp_path, monkeypatch):
+    manifest = tmp_path / "manifest"
+    manifest.write_bytes(b"libgstplay-1.0.0.dylib\ngstreamer-1.0/libgstapplemedia.dylib\n")
+    package = tmp_path / "gstreamer.pkg"
+    package.write_bytes(b"package")
+    monkeypatch.setattr(servo_macos_runtime, "MANIFEST", manifest)
+    monkeypatch.setattr(servo_macos_runtime, "SHA256", servo_macos_runtime.hashlib.sha256(b"package").hexdigest())
+
+    def expand(cmd, check):
+        assert cmd[:3] == ["/usr/sbin/pkgutil", "--expand-full", package]
+        root = cmd[3]
+        assert not root.exists() and check
+        for component, name in enumerate(manifest.read_text(encoding="utf-8").splitlines()):
+            path = root / f"{component}.pkg" / "Payload" / "lib" / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"dylib")
+
+    monkeypatch.setattr(servo_macos_runtime.subprocess, "run", expand)
+    dest = tmp_path / "output"
+    servo_macos_runtime.extract_runtime(package, dest)
+    assert sorted(p.name for p in dest.iterdir()) == ["libgstapplemedia.dylib", "libgstplay-1.0.0.dylib"]

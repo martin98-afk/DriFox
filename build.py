@@ -482,7 +482,7 @@ if __name__ == "__main__":
     print("[Build] Starting PyInstaller build for Drifox...")
 
     # 发行构建使用 VERSION 指定的正式资产。工作流预取的 main 构建可能比标签旧。
-    if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ.get("RELEASE_TAG"):
+    if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RELEASE_TAG"):
         from tools.fetch_servo_host import fetch
 
         pinned = fetch(Path(base_dir) / "build" / "servo-prebuilt" / sys.platform)

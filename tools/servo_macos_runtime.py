@@ -16,23 +16,32 @@ def extract_runtime(package: Path, destination: Path) -> None:
     with package.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != SHA256:
             raise ValueError("GStreamer 安装包 SHA-256 校验失败")
-    required = {f"lib/{name}" for name in MANIFEST.read_text(encoding="utf-8").splitlines() if name}
+    required = {name for name in MANIFEST.read_text(encoding="utf-8").splitlines() if name}
     with tempfile.TemporaryDirectory() as tmp:
-        # macOS 自带的 bsdtar 同时支持外层 xar 和各组件的 cpio。
-        subprocess.run(["tar", "-xf", package.resolve(), "-C", tmp, "*/Payload"], check=True)
-        for payload in sorted(Path(tmp).glob("*.pkg/Payload")):
-            members = subprocess.check_output(["tar", "-tf", payload], text=True).splitlines()
-            selected = {name.removeprefix("./"): name for name in members if name.removeprefix("./") in required}
-            if not selected:
-                continue
-            subprocess.run(["tar", "-xf", payload, "-C", tmp, *sorted(selected.values())], check=True)
-            required.difference_update(selected)
-        if required:
-            raise FileNotFoundError(f"GStreamer 运行包缺少 {sorted(required)}")
-        destination.mkdir(exist_ok=True, parents=True)
-        for source in sorted((Path(tmp) / "lib").rglob("*.dylib")):
-            shutil.copy2(source, destination / source.name)
-        print(f"已提取 {len(list(destination.glob('*.dylib')))} 个 GStreamer 运行库及插件")
+        # pkgutil 要求目标目录尚不存在。只展开文件，不执行安装包内的脚本。
+        expanded = Path(tmp) / "expanded"
+        subprocess.run(["/usr/sbin/pkgutil", "--expand-full", package.resolve(), expanded], check=True)
+        copy_libraries(expanded, destination, required)
+
+
+def copy_libraries(expanded: Path, destination: Path, required: set[str]) -> None:
+    """从组件的 Payload/lib 提取清单文件，插件与其依赖同层放置。"""
+    sources = {}
+    for library in expanded.rglob("*.dylib"):
+        if "Payload" not in library.parts or not library.is_file():
+            continue
+        name = library.name
+        if library.parent.name == "gstreamer-1.0":
+            name = f"gstreamer-1.0/{name}"
+        if name in required:
+            sources[name] = library
+    if missing := required - sources.keys():
+        raise FileNotFoundError(f"GStreamer 运行包缺少 {sorted(missing)}")
+    destination.mkdir(exist_ok=True, parents=True)
+    for name in sorted(sources):
+        source = sources[name]
+        shutil.copy2(source, destination / source.name)
+    print(f"已提取 {len(sources)} 个 GStreamer 运行库及插件")
 
 
 def fetch_runtime(destination: Path) -> None:
