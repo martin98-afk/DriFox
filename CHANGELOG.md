@@ -9,7 +9,7 @@
 - **PTC 本地工具调用** (`plugins/system-ptc/tools/programmatic.py` · `app/core/tools/tool_executor.py`): 基于 QuickJS 的本地 programmatic tool calling，支持按会话权限编排任意工具、并行执行、search/defer、动态输出限制与截断警告、deferred jobs 批量轮询。
 - **引用式快照文件编辑 V2** (`plugins/system-core/tools/_file_edit_v2.py` · `_file_read_v2.py` · `app/core/context/tool_prune.py`): 文件编辑改为引用式快照，区间编辑支持 anchor 行校验，schema 只暴露引用式协议，兼容宿主序列化的 edits/corrections，失败信息直接给出事务号。
 - **云同步增强** (`app/core/sync/config_sync.py` · `provider_vault.py` · `repository.py` · `lww.py`): 支持完整供应商配置与模型参数合并、密钥包延迟解锁恢复、元素级集合合并、本地密钥删除前备份；同步密钥模式变化即时生效。
-- **Servo 宿主升级** (`native/servo-host/VERSION` · `app/widgets/servo_view.py`): 宿主版本 v0.8.0-beta.2 → v0.9.8；新增系统代理设置、弹窗处理与动态尺寸、pointer lock 与光标管理、跨屏文本选择与滚动、IntersectionObserver shim、console 事件与帧指标、隐藏帧保留、RGBA 存储复用。
+- **Servo 宿主升级** (`native/servo-host/VERSION` · `app/widgets/servo_view.py`): 宿主版本 v0.8.0-beta.2 → v0.9.9；新增系统代理设置、弹窗处理与动态尺寸、pointer lock 与光标管理、跨屏文本选择与滚动、IntersectionObserver shim、console 事件与帧指标、隐藏帧保留、RGBA 存储复用。
 - **工作台浏览器** (`plugins/system-browser/ui/`): B 站视频页改由 Servo 原生播放；独立标签页打开与启动器命令；密码管理；favicon 处理与持久会话 owner；页签水平滚动与更多页签菜单；页签宽度限制与超长标题省略。
 - **页面标注** (`plugins/system-browser/ui/annot.js` · `app/widgets/workbench_panel.py`): DOM overlay 与工具栏，可在文档中拾取元素并添加标注。
 - **历史管理器** (`plugins/history-manager/ui/` · `app/utils/history_manager.py`): sticky headers 与标题滑动效果、增量行更新、会话加载去重、pinned sessions 与拖拽、last_user_ts 追踪与迁移、异步归档、项目重命名、run state overlay 状态指示。
@@ -47,7 +47,7 @@
 - **插件市场样式** (`plugins/plugin-marketplace/ui/`): 重构 UI 样式。
 
 ### 🔧 其他 (Chores & Build)
-- **Servo host 版本升级**: v0.9.1 → v0.9.2 → v0.9.3 → v0.9.5 → v0.9.8；fetch_servo_host.py 支持 Windows zip 资产。
+- **Servo host 版本升级**: v0.9.1 → v0.9.2 → v0.9.3 → v0.9.5 → v0.9.9；fetch_servo_host.py 支持 Windows zip 资产。
 - **市场自动同步**: marketplace auto-regenerate 多次。
 - **工具描述压缩**: 压缩工具描述、人格文案与 hook 契约文本。
 - **可视化技能**: 更新 visualization skill 版本与 Servo 0.9 能力文档。
