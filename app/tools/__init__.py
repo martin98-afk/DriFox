@@ -41,14 +41,15 @@ class BuiltinTools(QObject):
         self._team_agent_name: str = ""
 
         if workdir:
-            self.workdir = Path(workdir)
+            self._workdir = Path(workdir)
         else:
             try:
                 from app.utils.utils import resource_path
 
-                self.workdir = Path(resource_path("/"))
+                self._workdir = Path(resource_path("/"))
             except Exception:
-                self.workdir = Path.cwd()
+                self._workdir = Path.cwd()
+        self._tool_executor = None
 
         # Initialize all tool instances
         self._tools: Dict[str, Any] = {}
@@ -109,6 +110,40 @@ class BuiltinTools(QObject):
             self._mcp_manager = MCPClientManager.get_instance()
             self._mcp_manager.acquire()
         return self._mcp_manager
+
+    @property
+    def workdir(self) -> Path:
+        """Return the active tool call's workdir, or the UI fallback when idle."""
+        try:
+            from app.core.tools.execution_context import get_active_tool_context
+
+            context = get_active_tool_context()
+            if context.get("builtin_tools") is self and context.get("workdir"):
+                return Path(context["workdir"])
+        except Exception:
+            pass
+        return self._workdir
+
+    @workdir.setter
+    def workdir(self, value) -> None:
+        self._workdir = Path(value)
+
+    @property
+    def _current_project(self) -> str:
+        """Return the active tool call's project when executing in the background."""
+        try:
+            from app.core.tools.execution_context import get_active_tool_context
+
+            context = get_active_tool_context()
+            if context.get("builtin_tools") is self and "project" in context:
+                return str(context["project"])
+        except Exception:
+            pass
+        return self.__current_project
+
+    @_current_project.setter
+    def _current_project(self, value: str) -> None:
+        self.__current_project = str(value or "")
 
     def __getattr__(self, name: str):
         """

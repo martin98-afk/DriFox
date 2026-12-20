@@ -1347,7 +1347,7 @@ class ChatBackend(QObject):
         return "默认项目"
 
     def get_session_workdir(self, session_id: str) -> str:
-        """按会话解析工具工作目录，后台 run 不跟随前台切换。"""
+        """按会话解析工作目录，后台 run 不读取前台当前目录。"""
         sid = str(session_id or "")
         executor = self._tool_executor
         if sid and sid == self._ui_session_id and executor is not None:
@@ -1358,9 +1358,22 @@ class ChatBackend(QObject):
         session = self._session_by_id(sid)
         metadata = getattr(session, "metadata", None)
         if isinstance(metadata, dict):
-            worktree_path = str(metadata.get("worktree_path") or "")
-            if worktree_path and os.path.isdir(worktree_path):
-                return worktree_path
+            for key in ("worktree_path", "workdir"):
+                path = str(metadata.get(key) or "")
+                if path and os.path.isdir(path):
+                    return path
+
+        # worktree_path is stored as a history column in older records, outside metadata.
+        if sid and self._history_manager is not None:
+            try:
+                record = self._history_manager.get_session_by_session_id(sid, cache_messages=False)
+                if record:
+                    for key in ("worktree_path", "workdir"):
+                        path = str(record.get(key) or "")
+                        if path and os.path.isdir(path):
+                            return path
+            except Exception:
+                pass
 
         project = self.get_session_project(sid)
         if self._memory_manager is not None:
@@ -1371,8 +1384,7 @@ class ChatBackend(QObject):
             except Exception:
                 pass
 
-        if executor is not None:
-            return str(getattr(executor, "_workdir", "") or "")
+        # Never fall back to the executor's mutable foreground workdir for a background run.
         return str(getattr(self, "_initial_workdir", "") or "")
 
     def _create_session_engine(self, session):
@@ -2570,9 +2582,37 @@ class ChatBackend(QObject):
     # ========== ToolExecutor 代理方法 ==========
 
     def set_session_context(self, session_id: str):
-        """设置会话上下文"""
+        """设置 UI 会话的兼容上下文；后台工具通过 worker session_id 定向。"""
         if self._tool_executor:
             self._tool_executor.set_session_context(session_id)
+
+    def save_messages_to_session(
+        self, messages: Optional[List[Dict[str, Any]]], task_prompt: str = "", session_id: Optional[str] = None
+    ) -> bool:
+        """把插件生成的消息保存到指定会话，避免后台工具写入前台会话。"""
+        sid = str(session_id or self._ui_session_id or "")
+        session = self.get_current_session(sid or None)
+        if session is None:
+            return False
+        values = list(messages or [])
+        from app.core.conversation.message_content import counts_as_session_input
+
+        if task_prompt and not any(counts_as_session_input(message) for message in values):
+            from datetime import datetime
+
+            values.insert(
+                0,
+                {
+                    "role": "user",
+                    "content": str(task_prompt),
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                },
+            )
+        session.set_messages(values, preserve_compaction=True)
+        self._persist_runner_session(session)
+        if session.session_id == self._ui_session_id:
+            self._hook_messages_updated.emit()
+        return True
 
     def reset_session_state(self):
         """重置会话状态"""
@@ -2619,7 +2659,7 @@ class ChatBackend(QObject):
 
     # ========== 会话管理 ==========
 
-    def _build_worktree_context_dict(self) -> Dict[str, Any]:
+    def _build_worktree_context_dict(self, session_id: str = "") -> Dict[str, Any]:
         """构建 worktree + 路径使用建议上下文（PreUserMessage 每次触发时更新）
 
         将原本在 SessionStart 中的动态内容（可能随分支切换变化）
@@ -2634,13 +2674,17 @@ class ChatBackend(QObject):
         # 当前进程工作目录误当成"项目根目录"显示出来，与"未配置就不显示"的设计不符。
         # get_workdir() 在用户显式设置前返回 None（初始化默认兜底不算用户设置），
         # 这里统一转为空串，避免把软件启动路径注入 project_root。
-        project_root = self._tool_executor.get_workdir() if self._tool_executor else ""
-        if project_root is None:
-            project_root = ""
-
+        sid = str(session_id or "")
+        project_root = (
+            self.get_session_workdir(sid)
+            if sid
+            else (self._tool_executor.get_workdir() if self._tool_executor else "")
+        )
+        project_root = project_root or ""
+        project_name = self.get_session_project(sid) if sid else self._current_project
         ctx: Dict[str, Any] = {
             "project_root": project_root,
-            "project_name": self._current_project or (os.path.basename(project_root) if project_root else ""),
+            "project_name": project_name or (os.path.basename(project_root) if project_root else ""),
         }
 
         # Worktree / git 分支信息
@@ -2672,7 +2716,7 @@ class ChatBackend(QObject):
 
         return ctx
 
-    def _build_session_context(self, state: str) -> Dict[str, Any]:
+    def _build_session_context(self, state: str, session_id: str = "") -> Dict[str, Any]:
         """构建 SessionStart hook 上下文 — 预取所有项目数据，hook 只做格式化
 
         Args:
@@ -2683,14 +2727,21 @@ class ChatBackend(QObject):
         """
         # 多窗口隔离：使用当前窗口的工作目录，不依赖进程级 os.getcwd()
         # get_workdir() 返回 None 表示未设置根目录，统一用 "" 表示"无"
-        project_root = self._tool_executor.get_workdir() if self._tool_executor else ""
-        if project_root is None:
-            project_root = ""
+        sid = str(session_id or "")
+        project_root = (
+            self.get_session_workdir(sid)
+            if sid
+            else (self._tool_executor.get_workdir() if self._tool_executor else "")
+        )
+        project_root = project_root or ""
+        project_name = self.get_session_project(sid) if sid else self._current_project
         ctx: Dict[str, Any] = {
             "project_root": project_root,
             "state": state,
-            "project_name": self._current_project or (os.path.basename(project_root) if project_root else ""),
+            "project_name": project_name or (os.path.basename(project_root) if project_root else ""),
         }
+        if sid:
+            ctx["session_id"] = sid
 
         # 插件自定义注入内容由各自 hook 从窗口级 state.kv 等通道自行读取，
         # 主程序只提供 project_root / state 这类通用上下文。
@@ -2774,8 +2825,7 @@ class ChatBackend(QObject):
         """
         if not self._hook_manager:
             return
-        context = self._build_session_context("startup")
-        context["session_id"] = session.session_id  # Claude Code 兼容字段
+        context = self._build_session_context("startup", session.session_id)
         # 🛡️ W1：UI 线程（新建/分支会话等 GUI 场景）→ trigger_async=True，
         # command/http 类型 hook 后台执行 + finished 回调回补注入，主线程不被
         # 外部进程/网络阻塞（PROMPT 类型仍同步顺序注入，语义不变）。

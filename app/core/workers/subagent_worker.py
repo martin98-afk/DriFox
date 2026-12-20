@@ -1893,6 +1893,7 @@ class SubAgentExecutor(QThread):
                     hook_messages=hook_messages,
                     hook_context={
                         "parent_messenger": self.send_parent,
+                        "session_id": str(getattr(self, "session_id", "") or ""),
                         "current_role": "subagent",
                         "is_subagent_call": True,
                         "agent_name": self.agent_name,

@@ -195,6 +195,7 @@ class ToolExecutor:
 
         logger.info(f"[ToolExecutor] Initialized with workdir: {workdir}")
         self._builtin_tools = BuiltinTools(self._homepage, workdir)
+        self._builtin_tools._tool_executor = self
 
     @property
     def builtin_tools(self) -> Optional[BuiltinTools]:
@@ -445,7 +446,7 @@ class ToolExecutor:
     # Auto-compact 防重复触发冷却（秒）
     _AUTO_COMPACT_COOLDOWN = 30.0
 
-    def _get_context_usage_info(self) -> tuple:
+    def _get_context_usage_info(self, session_id: str = "") -> tuple:
         """获取当前会话的 token 使用量和上下文限制
 
         与上下文圆环同源（backend.get_context_usage_snapshot）：API 精确
@@ -464,13 +465,21 @@ class ToolExecutor:
         if not (self._backend and self._backend.session_manager):
             return 0, 0
 
-        session = self._backend.get_current_session()
+        session = self._backend.get_current_session(session_id or None)
         if not session or not getattr(session, "messages", None):
             return 0, 0
 
         from app.core.context.usage import snapshot_usage_for_hooks
 
-        return snapshot_usage_for_hooks(self._backend, session=session)
+        llm_config = None
+        getter_factory = getattr(self._backend, "_session_model_config_getter", None)
+        if session_id and callable(getter_factory):
+            try:
+                getter = getter_factory(session_id)
+                llm_config = getter() if callable(getter) else None
+            except Exception:
+                llm_config = None
+        return snapshot_usage_for_hooks(self._backend, session=session, llm_config=llm_config)
 
     def _trigger_post_tool_use(
         self,
@@ -480,6 +489,7 @@ class ToolExecutor:
         enabled: bool = True,
         current_message_text: Optional[str] = None,
         hook_messages: Optional[List[Dict]] = None,
+        session_id: str = "",
     ) -> None:
         """触发 PostToolUse hook（统一方法，减少重复代码）
 
@@ -497,9 +507,9 @@ class ToolExecutor:
             return
 
         # 获取 session_id
-        local_session_id = ""
+        local_session_id = str(session_id or self._session_id or "")
         if self._backend and self._backend.session_manager:
-            session = self._backend.get_current_session()
+            session = self._backend.get_current_session(local_session_id or None)
             if session:
                 local_session_id = session.session_id or ""
 
@@ -523,7 +533,7 @@ class ToolExecutor:
                     _edit["old_string"] = _edit["oldString"]
 
         context = {
-            "project_root": self._workdir or os.getcwd(),
+            "project_root": self._resolve_session_workdir(local_session_id) or os.getcwd(),
             # Claude Code 风格工具名（PascalCase），使第三方插件能通过
             # 'Edit|Write|MultiEdit' 等大小写敏感匹配识别工具
             "tool_name": ToolNameMapper.to_claude_style(tool_name),
@@ -579,7 +589,7 @@ class ToolExecutor:
         if current_message_text is None:
             current_message_text = ""
             if self._backend.session_manager:
-                session = self._backend.get_current_session()
+                session = self._backend.get_current_session(local_session_id)
                 if session and hasattr(session, "messages"):
                     for msg in reversed(session.messages):
                         if msg.get("role") == "user":
@@ -587,7 +597,7 @@ class ToolExecutor:
                             break
 
         # ====== 注入上下文使用量信息（供 auto-compact hook 检测）======
-        token_count, token_limit = self._get_context_usage_info()
+        token_count, token_limit = self._get_context_usage_info(local_session_id)
         context["token_count"] = token_count
         context["token_limit"] = token_limit
         if token_count > 0 and token_limit > 0:
@@ -739,11 +749,19 @@ class ToolExecutor:
             logger.info(f"[ToolExecutor] set_current_project({project})")
 
     def get_workdir(self) -> Optional[str]:
-        """获取当前工作目录（多窗口隔离：返回实例级值，非 DB 全局值）
+        """获取当前工作目录（执行工具时按会话隔离，空闲时使用 UI 值）
 
         返回 None 表示用户未设置根目录（已清除，或仍处于初始化默认兜底状态）。
         上游调用方需自行处理 None 情况（如回退到 os.getcwd() 或""）。
         """
+        try:
+            from app.core.tools.execution_context import get_active_tool_context
+
+            context = get_active_tool_context()
+            if context.get("tool_executor") is self and context.get("workdir"):
+                return str(context["workdir"])
+        except Exception:
+            pass
         # 未经过 set_workdir 显式设置时返回 None：
         # _workdir 初始值可能是源码根/exe 目录（软件启动路径），
         # 它不是用户选择的项目目录，不应作为项目根返回。
@@ -801,6 +819,73 @@ class ToolExecutor:
         trigger_hooks: bool = True,
         hook_messages: Optional[List[Dict]] = None,
     ) -> ToolResult:
+        """Run one tool with an isolated session context on the shared executor."""
+        from app.core.tools.execution_context import activate_tool_context, reset_tool_context
+
+        supplied_context = hook_context or {}
+        events = supplied_context.get("_session_events")
+        with self._lock:
+            session_id = str(
+                supplied_context.get("session_id")
+                or getattr(events, "sid", "")
+                or self._session_id
+                or ""
+            )
+        workdir = self._resolve_session_workdir(session_id)
+        project = ""
+        if self._backend is not None and session_id:
+            get_project = getattr(self._backend, "get_session_project", None)
+            if callable(get_project):
+                try:
+                    project = str(get_project(session_id) or "")
+                except Exception:
+                    project = ""
+        context_token = activate_tool_context(
+            {
+                "tool_executor": self,
+                "builtin_tools": self._builtin_tools,
+                "session_id": session_id,
+                "workdir": workdir,
+                "project": project,
+                "agent_name": self._current_agent_name(supplied_context, session_id),
+            }
+        )
+        try:
+            return self._execute_with_session_context(
+                tool_name,
+                args,
+                call_id=call_id,
+                hook_context=hook_context,
+                trigger_hooks=trigger_hooks,
+                hook_messages=hook_messages,
+                session_id=session_id,
+            )
+        finally:
+            reset_tool_context(context_token)
+
+    def _resolve_session_workdir(self, session_id: str) -> str:
+        """Resolve a tool call's workdir without consulting the currently bound session."""
+        if session_id and self._backend is not None:
+            getter = getattr(self._backend, "get_session_workdir", None)
+            if callable(getter):
+                try:
+                    path = str(getter(session_id) or "")
+                    if path:
+                        return path
+                except Exception:
+                    pass
+        return str(self._workdir or self._default_workdir())
+
+    def _execute_with_session_context(
+        self,
+        tool_name: str,
+        args: dict,
+        call_id: str = None,
+        hook_context: Optional[Dict] = None,
+        trigger_hooks: bool = True,
+        hook_messages: Optional[List[Dict]] = None,
+        session_id: str = "",
+    ) -> ToolResult:
         """
         执行工具调用
 
@@ -838,7 +923,14 @@ class ToolExecutor:
         # [并发] 优先用调用方（worker）传入的 hook_context.session_id：共享 ToolExecutor 的
         # 实例级 _session_id 由 UI 切会话驱动，并发会话下会指向窗口当前会话（串台）。
         with self._lock:
-            local_session_id = (hook_context or {}).get("session_id") or self._session_id
+            events = (hook_context or {}).get("_session_events")
+            local_session_id = str(
+                session_id
+                or (hook_context or {}).get("session_id")
+                or getattr(events, "sid", "")
+                or self._session_id
+                or ""
+            )
             local_call_id = call_id or self._call_id
 
         logger.debug(f"[ToolExecutor] Executing tool: {tool_name}, args: {_brief_args(args)}")
@@ -887,7 +979,7 @@ class ToolExecutor:
             _hook_ctx = hook_context or {}
 
             context = {
-                "project_root": self._workdir or os.getcwd(),
+                "project_root": self._resolve_session_workdir(local_session_id) or os.getcwd(),
                 # Claude Code 风格工具名（PascalCase），使第三方插件能通过
                 # 'Edit|Write|MultiEdit' 等大小写敏感匹配识别工具
                 "tool_name": ToolNameMapper.to_claude_style(tool_name),
@@ -919,7 +1011,7 @@ class ToolExecutor:
             context["args"] = args
             current_message_text = ""
             if self._backend.session_manager:
-                session = self._backend.get_current_session()
+                session = self._backend.get_current_session(local_session_id or None)
                 if session and hasattr(session, "messages"):
                     for msg in reversed(session.messages):
                         if msg.get("role") == "user":
@@ -1006,6 +1098,7 @@ class ToolExecutor:
             return self._execute_mcp_tool(
                 tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages,
                 expected=expected,
+                session_id=local_session_id,
             )
 
         # ========== 工具执行前的有效性检查 ==========
@@ -1051,6 +1144,7 @@ class ToolExecutor:
                 self._trigger_post_tool_use(
                     tool_name, args, result, enabled=trigger_hooks, current_message_text=current_message_text,
                     hook_messages=hook_messages,
+                    session_id=local_session_id,
                 )
                 # 子调用的结构化副本只对应原文。Hook 替换正文后不得再返回旧数据。
                 if expected is not None and result.content != original_content:
@@ -1062,7 +1156,8 @@ class ToolExecutor:
                     self._cleanup_backup_on_failure(local_session_id, local_call_id)
                 err_result = ToolResult(False, error=f"Execution error: {str(e)}")
                 self._trigger_post_tool_use(tool_name, args, err_result, enabled=trigger_hooks,
-                                            current_message_text=current_message_text, hook_messages=hook_messages)
+                                            current_message_text=current_message_text, hook_messages=hook_messages,
+                                            session_id=local_session_id)
                 return err_result
 
         return ToolResult(False, error=f"Unknown tool: {tool_name}")
@@ -1081,19 +1176,26 @@ class ToolExecutor:
             pass
         return []
 
-    def _current_agent_name(self, hook_context: Optional[Dict] = None) -> str:
-        """当前执行角色名：调用方显式传入优先，否则读引擎当前 agent。"""
+    def _current_agent_name(self, hook_context: Optional[Dict] = None, session_id: str = "") -> str:
+        """当前执行角色名：调用方显式传入优先，再按会话 runner 查找。"""
         name = str((hook_context or {}).get("agent_name") or "")
         if name:
             return name
         try:
+            if session_id:
+                runner_getter = getattr(self._backend, "session_runner", None)
+                runner = runner_getter(session_id) if callable(runner_getter) else None
+                engine = getattr(runner, "engine", None)
+                name = str(getattr(engine, "_current_agent", "") or "")
+                if name:
+                    return name
             return str(getattr(self._backend.chat_engine, "_current_agent", "") or "")
         except Exception:
             return ""
 
-    def _denied_tools_for_call(self, hook_context: Optional[Dict] = None) -> frozenset:
+    def _denied_tools_for_call(self, hook_context: Optional[Dict] = None, session_id: str = "") -> frozenset:
         """当前角色明确 deny 的工具名（schema 层已裁，插件搜索层同口径过滤）。"""
-        agent_name = self._current_agent_name(hook_context)
+        agent_name = self._current_agent_name(hook_context, session_id)
         if not agent_name:
             return frozenset()
         try:
@@ -1187,7 +1289,7 @@ class ToolExecutor:
             sub_agent = _AuditedService(plugin_name, "subagent", sub_agent)
 
         ctx = {
-            "workdir": self._workdir,
+            "workdir": self._resolve_session_workdir(session_id),
             "session_id": session_id,
             "call_id": call_id or self._call_id,
             "sub_agent_manager": sub_agent,
@@ -1203,7 +1305,7 @@ class ToolExecutor:
             "capabilities": pool,
             # schema 层已按角色裁过；tool_search 的搜索/名录/精确三条路径
             # 用同一集合过滤，避免「搜到但调不动」的误导。
-            "denied_tools": self._denied_tools_for_call(hook_context),
+            "denied_tools": self._denied_tools_for_call(hook_context, session_id),
         }
 
         if (bridge := (hook_context or {}).get("_nested_dispatch")) and reg.metadata.get("nested_tools"):
@@ -1222,9 +1324,9 @@ class ToolExecutor:
             ctx["turn_local"] = events.state[plugin_name][1]
         # 排队中的工具在获得共享资源后仍须检查本轮是否已取消。
         if getattr(reg, "metadata", {}).get("cancellable") and (cancelled := (hook_context or {}).get("_cancelled")):
-            ctx["is_cancelled"] = lambda: cancelled() or self._session_id != session_id or not self.is_valid()
+            ctx["is_cancelled"] = lambda: cancelled() or not self.is_valid()
             if events and events.sid and events.sid != session_id:
-                return lambda: ToolResult(False, error="会话已切换，操作已取消")
+                return lambda: ToolResult(False, error="工具调用会话上下文不一致，操作已取消")
 
         if (hook_context or {}).get("is_subagent_call") and reg.name == "send_parent":
             ctx["parent_messenger"] = hook_context.get("parent_messenger")
@@ -1262,7 +1364,7 @@ class ToolExecutor:
 
     def _execute_mcp_tool(
         self, tool_name: str, args: dict, trigger_hooks: bool = True, current_message_text: Optional[str] = None,
-        hook_messages: Optional[List[Dict]] = None, expected=None,
+        hook_messages: Optional[List[Dict]] = None, expected=None, session_id: str = "",
     ) -> ToolResult:
         """执行 MCP 工具调用"""
         # 执行前检查 ToolExecutor 有效性
@@ -1294,6 +1396,7 @@ class ToolExecutor:
             self._trigger_post_tool_use(
                 tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
                 hook_messages=hook_messages,
+                session_id=session_id,
             )
             return err_result
         except Exception as e:
@@ -1302,6 +1405,7 @@ class ToolExecutor:
             self._trigger_post_tool_use(
                 tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
                 hook_messages=hook_messages,
+                session_id=session_id,
             )
             return err_result
 
@@ -1311,8 +1415,15 @@ class ToolExecutor:
             # 不再尝试修改 result，避免访问已删除的 QObject 属性
 
         # Trigger PostToolUse hook for MCP tools
-        self._trigger_post_tool_use(tool_name, args, result, enabled=trigger_hooks,
-                                    current_message_text=current_message_text, hook_messages=hook_messages)
+        self._trigger_post_tool_use(
+            tool_name,
+            args,
+            result,
+            enabled=trigger_hooks,
+            current_message_text=current_message_text,
+            hook_messages=hook_messages,
+            session_id=session_id,
+        )
 
         return result
 

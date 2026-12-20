@@ -97,6 +97,10 @@
   发送 `send_message_to_engine` 经 `ConversationService.send`（`allow_blank` 支持纯附件/内部消息）派发到 runner；
   `_switch_to_session_by_id` 不再停流（旧会话转无头继续流），切回由 `_resume_session_stream_ui` 重建流式卡片/
   按钮/哨兵，并按服务快照 `pending`（审批/提问 payload）重建等待浮层；停止/空闲清理发布 `RUN_STOPPED`；
+  会话消息恢复优先读取 runner worker 的完整当前轮，服务终态事件补齐切回时的卡片收尾；
+  活跃流切换时不以旧 UI 消息覆盖 runner 持有的最新流，后台增量和终态由 runner 持久化；
+  共享 `ToolExecutor` 通过执行上下文按 `session_id` 解析工作目录、项目、agent、消息、hook 与 token 快照，
+  取消判断读取本轮 worker 的取消标记，不随 UI 切换误取消；恢复的历史会话带回 worktree/workdir 元数据；
   UI 绑定会话以服务订阅 pin 住运行时，TabManagerWindow 30s 定时 `sweep()` 冷却回收切走的会话引擎；
   延迟引擎创建/发送兜底走 `bind_ui_session(create=True)`（无 UI 绑定的 CLI 保持旧共享引擎）。
   测试：`tests/core/test_backend_ui_session.py`、`tests/widgets/test_unified_session_ui.py`。

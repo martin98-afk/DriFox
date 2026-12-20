@@ -545,13 +545,15 @@ class UIEngine(BaseEngine):
         internal = kwargs.pop("_session_input", None) if _ephemeral else None
 
         # ---- 主线程准备 context（无 I/O，纯数据组装） ----
+        _session_id = session.session_id if session else ""
+        get_session_workdir = getattr(self._backend, "get_session_workdir", None) if self._backend else None
         _window_workdir = (
-            self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None
+            get_session_workdir(_session_id)
+            if _session_id and callable(get_session_workdir)
+            else (self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None)
         )
         if not _window_workdir:
             _window_workdir = os.getcwd()
-
-        _session_id = session.session_id if session else ""
         hook_mgr = getattr(self._backend, "hook_manager", None) if self._backend else None
 
         # 预构建 hook context dicts（主线程，快速；实际 hook 执行在 worker 线程）
@@ -564,7 +566,7 @@ class UIEngine(BaseEngine):
             worktree_ctx = {}
             try:
                 if self._backend:
-                    worktree_ctx = self._backend._build_worktree_context_dict() or {}
+                    worktree_ctx = self._backend._build_worktree_context_dict(_session_id) or {}
             except Exception:
                 pass
             # ⚠️ metadata.pop 必须在主线程（避免与 worker 线程竞态）
@@ -749,14 +751,20 @@ class UIEngine(BaseEngine):
                     # （否则 ProjectNotesHook 等依赖 project_root/project_name 的 hook 会拿到空值）
                     extra_context: Dict[str, Any] = {}
                     try:
-                        if self._tool_executor and hasattr(self._tool_executor, "get_workdir"):
+                        sid = str(getattr(session, "session_id", "") or "")
+                        get_workdir = getattr(self._backend, "get_session_workdir", None) if self._backend else None
+                        if sid and callable(get_workdir):
+                            extra_context["project_root"] = get_workdir(sid) or ""
+                        elif self._tool_executor and hasattr(self._tool_executor, "get_workdir"):
                             extra_context["project_root"] = self._tool_executor.get_workdir() or ""
-                        if self._backend and hasattr(self._backend, "current_project"):
+                        get_project = getattr(self._backend, "get_session_project", None) if self._backend else None
+                        if sid and callable(get_project):
+                            extra_context["project_name"] = get_project(sid) or ""
+                        elif self._backend and hasattr(self._backend, "current_project"):
                             extra_context["project_name"] = self._backend.current_project or ""
                         # session_id 必须透传：assistant_hub 等插件按它解析会话级助手，
                         # 缺了会按主助手构建；而本方法会把结果缓存回 session.system_prompt，
                         # 后续 build_messages 命中缓存 → 选中的助手身份被主助手顶掉。
-                        sid = str(getattr(session, "session_id", "") or "")
                         if sid:
                             extra_context["session_id"] = sid
                     except Exception:
@@ -1176,8 +1184,11 @@ class UIEngine(BaseEngine):
                         break
 
         # 多窗口隔离：使用当前窗口的工作目录
+        get_session_workdir = getattr(self._backend, "get_session_workdir", None) if self._backend else None
         project_root = (
-            self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None
+            get_session_workdir(session_id)
+            if session_id and callable(get_session_workdir)
+            else (self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None)
         )
         if not project_root:
             project_root = os.getcwd()

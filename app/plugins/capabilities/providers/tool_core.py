@@ -228,9 +228,17 @@ def register(registry) -> None:
     def _session_read(host: Any):
         """当前会话只读快照（拿副本，不拿会话对象）。"""
 
-        def read() -> dict:
+        def read(session_id: str = "") -> dict:
             backend = _backend(host)
-            session = backend.get_current_session() if backend is not None else None
+            from app.core.tools.execution_context import get_active_tool_context
+
+            context = get_active_tool_context()
+            target_sid = str(session_id or context.get("session_id") or "")
+            session = (
+                backend.get_current_session(target_sid or None)
+                if backend is not None
+                else None
+            )
             if session is None:
                 return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
             return {
@@ -249,14 +257,19 @@ def register(registry) -> None:
         改为委托 ChatBackend 暴露的同名入口；缺失时返回 0 表示未写入。
         """
 
-        def write(messages, task_prompt: str = "") -> int:
+        def write(messages, task_prompt: str = "", session_id: str = "") -> int:
             backend = _backend(host)
             fn = getattr(backend, "save_messages_to_session", None) if backend is not None else None
             if not callable(fn):
                 return 0
+            from app.core.tools.execution_context import get_active_tool_context
+
+            context = get_active_tool_context()
+            target_sid = str(session_id or context.get("session_id") or "")
             try:
-                fn(messages, task_prompt=task_prompt)
-                return len(messages)
+                if not fn(messages, task_prompt=task_prompt, session_id=target_sid or None):
+                    return 0
+                return len(messages) if messages is not None else 0
             except Exception:
                 return 0
 
@@ -357,7 +370,7 @@ def register(registry) -> None:
         ``set_workdir`` 显式设置时返回 None（启动路径不算用户选择），
         而工具侧要的是执行器当前实际工作目录，恒为字符串。
         """
-        return lambda: getattr(host, "_workdir", None) or ""
+        return lambda: getattr(host, "get_workdir", lambda: getattr(host, "_workdir", None))() or ""
 
     def _storage_data_dir(host: Any):
         """插件持久化数据根目录（<app_data>）。

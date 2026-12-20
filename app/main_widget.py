@@ -17650,6 +17650,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             try:
                 session.metadata["worktree_path"] = self._get_current_worktree_path() or ""
+                session.metadata["workdir"] = self._get_current_workdir() or ""
             except Exception:
                 pass
 
@@ -20781,6 +20782,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # （事件照常发布到统一服务与活动表 + 无头落盘），切回时由
         # _resume_session_stream_ui 重挂 UI 回调并重建流式卡片状态。
         # 这里只复位本窗口的流式展示状态（旧会话引擎保持运行）。
+        was_streaming = bool(self._is_streaming)
         if self._is_streaming or self._ai_state != "idle":
             self._set_ai_state("idle")
             self._is_streaming = False
@@ -20801,7 +20803,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 下方 get_session_by_session_id 读的是目标会话，与本次 save 的当前会话
         # 无读写竞态。
         if self.history_manager:
-            self._save_current_session_to_history()
+            # 活跃流的消息源属于 runner/worker。此时用 UI 的旧内存列表全量
+            # 保存会覆盖刚由 append_stream_part 写入的正文，runner 会在切走后
+            # 接管增量与终态持久化。
+            if not was_streaming:
+                self._save_current_session_to_history()
             self.history_manager.flush_async()
 
         # 🛡️ 标记会话切换：stop_streaming 后 old worker 的 finished_with_messages
@@ -20904,13 +20910,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._tool_card_map.clear()
         session = self.session_manager.get_current_session() if self.session_manager else None
         tail = session.messages[-1] if (session is not None and session.messages) else None
+        engine = getattr(runner, "engine", None)
+        get_worker = getattr(engine, "get_current_worker", None)
+        worker = get_worker() if callable(get_worker) else None
+        worker_round = self._collect_worker_round_messages(worker) if worker is not None else []
+        worker_has_assistant = any(
+            isinstance(message, dict) and message.get("role") == "assistant" for message in worker_round
+        )
         card = None
         active_tail = bool(
-            isinstance(tail, dict)
-            and (
-                tail.get("_partial")
-                or tail.get("role") == "tool"
-                or (tail.get("role") == "assistant" and tail.get("tool_calls"))
+            worker_has_assistant
+            or (
+                isinstance(tail, dict)
+                and (
+                    tail.get("_partial")
+                    or tail.get("role") == "tool"
+                    or (tail.get("role") == "assistant" and tail.get("tool_calls"))
+                )
             )
         )
         if active_tail:
@@ -21076,7 +21092,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.warning(f"[UnifiedSession] 重建提问卡失败: {exc}")
 
     def _on_ui_service_event(self, session_id: str, event: dict) -> None:
-        """统一服务 UI 会话事件（主线程）：等待审批/提问出现→重建浮层；已决策/已回答→收卡。"""
+        """统一服务 UI 会话事件：恢复交互浮层并接收后台 run 的终态。"""
         if getattr(self, "_is_destroyed", False):
             return
         if str(session_id or "") != str(getattr(self, "_current_session_id", "") or ""):
@@ -21097,6 +21113,53 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._dismiss_pending_overlay_cards()
             except Exception as exc:  # noqa: BLE001 - 收卡失败不拦事件循环
                 logger.debug(f"[UnifiedSession] UI 事件收起浮层失败: {exc}")
+        elif etype in (ev.ERROR, ev.RUN_FINISHED, ev.RUN_STOPPED):
+            # 服务终态可排在 UI 回调之前。延期一轮让已排队的正常 UI 回调
+            # 先完成，随后只兜底收掉切回窗口仍残留的流式状态。
+            QTimer.singleShot(
+                0,
+                lambda sid=str(session_id), kind=etype, payload=dict(event or {}):
+                    self._finish_resumed_session_stream(sid, kind, payload),
+            )
+
+    def _finish_resumed_session_stream(self, session_id: str, event_type: str, event: dict) -> None:
+        """Apply a service terminal event if its original UI callback missed this view."""
+        if getattr(self, "_is_destroyed", False):
+            return
+        if str(session_id or "") != str(getattr(self, "_current_session_id", "") or ""):
+            return
+        if not self._is_streaming:
+            return
+        request_id = str((event or {}).get("request_id") or "")
+        try:
+            snapshot = self.backend.session_snapshot(session_id) or {}
+        except Exception:
+            snapshot = {}
+        current_request_id = str(snapshot.get("request_id") or "")
+        if request_id and current_request_id and request_id != current_request_id:
+            return
+        runner = self.backend.session_runner(session_id)
+        if bool(getattr(runner, "busy", False)) or snapshot.get("running"):
+            return
+        if event_type == "error":
+            error = str((event or {}).get("message") or "会话运行失败")
+            self._on_engine_error(error)
+            return
+        if event_type == "run_finished":
+            self._on_stream_finished("")
+            return
+
+        self._is_streaming = False
+        self._toggle_send_stop(False)
+        self._set_ai_state("idle")
+        self._response_start_time = None
+        self._dismiss_pending_overlay_cards()
+        card = self._current_assistant_card
+        if card is not None and not _is_sip_deleted(card):
+            with contextlib.suppress(Exception):
+                card.finish_streaming()
+        if self.history_manager:
+            self._save_current_session_to_history()
 
     # ==================== 历史模式附件管理 ====================
 

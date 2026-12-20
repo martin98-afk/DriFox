@@ -1093,7 +1093,14 @@ def create_session_from_record(session_record: dict, messages: list, title: str 
             "last_api_prompt_from_usage": session_record.get("last_api_prompt_from_usage", None),
             "token_calibration": session_record.get("token_calibration", 0),
             "token_calibration_model": session_record.get("token_calibration_model", "") or "",
-            "metadata": session_record.get("metadata", {}) or {},
+            "metadata": {
+                **(session_record.get("metadata", {}) or {}),
+                **(
+                    {"worktree_path": session_record.get("worktree_path")}
+                    if session_record.get("worktree_path")
+                    else {}
+                ),
+            },
             "originating_project": (
                 session_record.get("originating_project") or session_record.get("project") or ""
             ),

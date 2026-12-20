@@ -1351,15 +1351,27 @@ class OpenAIChatWorker(QThread):
             text = str(content)
 
         def _base_ctx() -> Dict:
+            session_id = str(getattr(self, "session_id", "") or "")
             workdir = None
-            if backend.tool_executor:
+            get_workdir = getattr(backend, "get_session_workdir", None)
+            if session_id and callable(get_workdir):
+                try:
+                    workdir = get_workdir(session_id)
+                except Exception:
+                    workdir = None
+            if not workdir and backend.tool_executor:
                 workdir = backend.tool_executor.get_workdir()
             if not workdir:
                 workdir = os.getcwd()
-            session_id = ""
             try:
-                session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
-                if session:
+                session = (
+                    backend.get_current_session(session_id)
+                    if session_id and hasattr(backend, "get_current_session")
+                    else None
+                )
+                if not session and hasattr(backend, "get_current_session"):
+                    session = backend.get_current_session()
+                if session and not session_id:
                     session_id = session.session_id or ""
             except Exception:
                 pass
@@ -1377,7 +1389,7 @@ class OpenAIChatWorker(QThread):
             # PreUserMessage 增强 ctx：worktree 建议（对齐 engine.py）
             pre_ctx = _base_ctx()
             try:
-                pre_ctx.update(backend._build_worktree_context_dict() or {})
+                pre_ctx.update(backend._build_worktree_context_dict(str(getattr(self, "session_id", "") or "")) or {})
             except Exception as e:
                 logger.debug(f"[Interject] PreUserMessage 增强 ctx 构建失败（降级基础 ctx）: {e}")
             if pending_ctx:
@@ -1636,16 +1648,21 @@ class OpenAIChatWorker(QThread):
             if not backend or not backend.hook_manager:
                 return None
 
+            # 获取 session_id：优先本 worker 所属会话（并发下窗口当前会话可能是别的）
+            _session_id = str(getattr(self, "session_id", "") or "")
             workdir = None
-            if backend.tool_executor:
+            get_workdir = getattr(backend, "get_session_workdir", None)
+            if _session_id and callable(get_workdir):
+                try:
+                    workdir = get_workdir(_session_id)
+                except Exception:
+                    workdir = None
+            if not workdir and backend.tool_executor:
                 workdir = backend.tool_executor.get_workdir()
             if not workdir:
                 import os as _os
 
                 workdir = _os.getcwd()
-
-            # 获取 session_id：优先本 worker 所属会话（并发下窗口当前会话可能是别的）
-            _session_id = str(getattr(self, "session_id", "") or "")
             if not _session_id:
                 try:
                     _session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
@@ -1674,7 +1691,7 @@ class OpenAIChatWorker(QThread):
             # 让 hook（如 system-handoff 的 auto_compact_trigger）能检测当前 token 占比
             # 与圆环同源（engine 快照口径），保证 hook 触发占比与显示一致
             if event_name in ("PreAssistantMessage", "PostAssistantMessage"):
-                token_count, token_limit = self._hook_context_usage(backend)
+                token_count, token_limit = self._hook_context_usage(backend, _session_id)
                 ctx["token_count"] = token_count
                 ctx["token_limit"] = token_limit
                 if token_count > 0 and token_limit > 0:
@@ -1741,12 +1758,14 @@ class OpenAIChatWorker(QThread):
             logger.error(f"[HookManager] Worker hook exception: {event_name} - {e}")
             return None
 
-    def _hook_context_usage(self, backend) -> tuple:
-        """hook 注入用上下文用量（与圆环同源，见 app/core/context_usage.py）"""
+    def _hook_context_usage(self, backend, session_id: str = "") -> tuple:
+        """按 worker 会话计算 hook 用量（与圆环同源）。"""
         from app.core.context.usage import snapshot_usage_for_hooks
 
+        session = backend.get_current_session(session_id or None) if backend else None
         return snapshot_usage_for_hooks(
             backend,
+            session=session,
             llm_config=getattr(self, "llm_config", None),
         )
 

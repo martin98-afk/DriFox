@@ -109,8 +109,19 @@ class ContextBudgetAllocator:
         extra_context: Dict[str, Any] = {}
         if self.backend:
             try:
-                project_root = self.backend.tool_executor.get_workdir() if self.backend.tool_executor else ""
-                project_name = self.backend.current_project or ""
+                sid = str(getattr(session, "session_id", "") or "")
+                get_workdir = getattr(self.backend, "get_session_workdir", None)
+                project_root = (
+                    get_workdir(sid)
+                    if sid and callable(get_workdir)
+                    else (self.backend.tool_executor.get_workdir() if self.backend.tool_executor else "")
+                )
+                get_project = getattr(self.backend, "get_session_project", None)
+                project_name = (
+                    get_project(sid)
+                    if sid and callable(get_project)
+                    else (self.backend.current_project or "")
+                )
                 extra_context["project_root"] = project_root
                 extra_context["project_name"] = project_name
                 # 项目笔记由 read_project_notes hook 从本地 AGENTS.md 直接读取，不再预取
