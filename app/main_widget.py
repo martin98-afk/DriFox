@@ -1374,6 +1374,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._current_history_project: Optional[str] = None  # 当前历史面板项目过滤
         self._welcome_card_cache: Dict[str, MessageCard] = {}
         self._displayed_session_id: Optional[str] = None
+        # 输入框文本按会话缓存：切会话各自恢复未发送草稿，不互相串台
+        self._input_draft_texts: Dict[str, str] = {}
+        self._restoring_input_draft = False
         self._initial_visible_batch_count = 12
         self._incremental_visible_batch_count = 8
         self._history_load_threshold = 48
@@ -3585,6 +3588,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from app.widgets.ui_composition import compose
 
         compose(host=self, module_ids=["input_card"], root_layout_factory=lambda h: None)
+        # 输入框草稿按会话隔离：每次文本变更同步记入当前会话的草稿缓存
+        if getattr(self, "input_area", None) is not None:
+            self.input_area.textChanged.connect(self._on_input_draft_text_changed)
 
         # ── 底部工具栏（Phase F 模块化：装配代码已迁 app/widgets/modules/bottom_toolbar_module.py）──
         from app.widgets.ui_composition import compose
@@ -12664,6 +12670,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
+        # 输入框草稿按会话隔离：新会话无草稿则清空，已有草稿则恢复
+        self._restore_input_draft_for_session(session.session_id)
         # [并发] 排队消息按 session_id 归属：切走不清（旧会话后台流结束自动续发），
         # 新会话不显示旧会话的排队（_refresh_queue_card 按当前会话过滤）。
         # 必须在 _current_session_id 更新之后刷新，否则过滤的仍是旧会话 id。
@@ -12775,6 +12783,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 关键修复：同步 _current_session_id 与实际显示的会话
         self._current_session_id = session.session_id
+        # 输入框草稿按会话隔离：切到本会话时恢复其缓存文本（无草稿清空）
+        self._restore_input_draft_for_session(session.session_id)
         # 排队消息按会话归属：切会话后按新会话重建队列卡（条目/显隐都按当前会话过滤）
         self._refresh_queue_card()
         # [并发] 模型选择按会话：切会话优先按会话元数据恢复，不沿用上一个会话的模型
@@ -17497,6 +17507,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._batch_cards = []
         new_state = create_new_session_state(self.session_manager, self.backend.chat_engine)
         init_new_session_after_archive(self, new_state, self.backend, self._clear_chat_area, self._show_initial_welcome)
+        self._restore_input_draft_for_session(self._current_session_id)
         self._sync_dialog_title()
 
     def _archive_session_by_id(self, session_id: Optional[str]) -> bool:
@@ -17591,6 +17602,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._clear_chat_area,
                     self._show_initial_welcome,
                 )
+                self._restore_input_draft_for_session(self._current_session_id)
 
             # 会话数据变更统一通知：刷新历史面板（团队合并条目消失 / 成员卡片移除）
             # + 欢迎卡片失效 + 跨窗口广播
@@ -21824,6 +21836,70 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._on_files_dropped([path])
         self.input_area.insert_file_mention(path)
         self.input_area.setFocus()
+
+    def _on_input_draft_text_changed(self, *_):
+        """输入框文本变化 → 记入当前会话的草稿缓存（供会话切换时恢复）"""
+        if self.__dict__.get("_restoring_input_draft", False):
+            return
+        sid = ""
+        try:
+            mgr = self.__dict__.get("session_manager")
+            sess = mgr.get_current_session() if mgr is not None else None
+            sid = str(getattr(sess, "session_id", "") or "") if sess is not None else ""
+        except Exception:
+            sid = ""
+        if not sid:
+            sid = str(self.__dict__.get("_current_session_id", "") or "")
+        if not sid:
+            return
+        try:
+            text = self.input_area.toPlainText()
+        except Exception:
+            return
+        drafts = self.__dict__.setdefault("_input_draft_texts", {})
+        if text:
+            drafts[sid] = text
+        else:
+            drafts.pop(sid, None)
+
+    def _restore_input_draft_for_session(self, session_id: str) -> None:
+        """切会话后恢复该会话缓存的输入框文本（无草稿则清空为空白）
+
+        程序化回填期间禁用「文本 → 附件」反向同步与斜杠触发，避免恢复动作
+        被误判成用户删掉了占位符 / 自动弹出命令卡片。
+        """
+        sid = str(session_id or "")
+        input_area = self.__dict__.get("input_area")
+        if not sid or input_area is None:
+            return
+        drafts = self.__dict__.get("_input_draft_texts") or {}
+        target = drafts.get(sid, "")
+        try:
+            if input_area.toPlainText() == target:
+                return
+        except Exception:
+            return
+        from PyQt5.QtGui import QTextCursor
+
+        self._restoring_input_draft = True
+        try:
+            input_area._reset_history_mode()
+            input_area._suppress_slash_trigger = target.strip().startswith("/")
+            input_area.set_attachment_sync_enabled(False)
+            try:
+                input_area.setPlainText(target)
+                if target:
+                    # 历史恢复同口径：[[basename]] / @名字 依当前附件与提及提供者还原胶囊外观
+                    input_area.convert_placeholders_to_mentions(list(self.__dict__.get("_attachments") or []))
+            finally:
+                input_area.set_attachment_sync_enabled(True)
+            cursor = input_area.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            input_area.setTextCursor(cursor)
+        except Exception as e:
+            logger.debug(f"[InputDraft] 恢复会话输入草稿失败: {e}")
+        finally:
+            self._restoring_input_draft = False
 
     def _clear_input_area(self):
         """清空输入框，且不触发「文本 → 附件」反向同步
