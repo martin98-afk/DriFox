@@ -23421,6 +23421,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._continue_from_entry(payload)
             return
         expected = str(payload.get("expected_session_id") or "")
+        if expected and str(payload.get("mode") or "").strip().lower() == "skip":
+            checker = getattr(self.backend, "_internal_delivery_is_busy", None)
+            if callable(checker):
+                try:
+                    if checker(expected):
+                        return
+                except Exception:  # noqa: BLE001 - 判忙失败保留既有派发路径
+                    pass
         if expected and not self._action_session_matches(payload):
             # [并发] 定向目标在窗口内但不是当前会话（后台会话）：按 session_id 定向派发，
             # 不得落到 _on_send_clicked（那会把消息发进当前会话，串台）。

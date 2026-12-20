@@ -35,7 +35,7 @@ from typing import Any
 
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWebChannel import QWebChannel
-from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 from loguru import logger
 
 from app.plugins.sdk import WebView
@@ -65,10 +65,15 @@ class WebUIPage(QWidget):
     style: str = ""
     # 切走后保留 view 的时长：快速返回可复用，超时销毁以回收 20~100MB
     _VIEW_RETENTION_MS = 8000
+    _READY_TIMEOUT_MS = 8000
+    _FRAME_TIMEOUT_MS = 5000
+    _MAX_RECOVERY_ATTEMPTS = 2
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._view: WebView | None = None
+        self._servo_view: Any = None
+        self._recovery_placeholder: QWidget | None = None
         self._channel = None
         self._bridge: WebUIBridge | None = None
         self._ready = False
@@ -76,12 +81,26 @@ class WebUIPage(QWidget):
         self._pending_load = False
         self._pending_theme_refresh = False
         self._suspended = False
+        self._recovery_attempts = 0
+        self._recovery_pending = False
+        self._frame_received = False
         self._script_cache: str | None = None
         self._style_cache: str | None = None
         self._suspend_timer = QTimer(self)
         self._suspend_timer.setSingleShot(True)
         self._suspend_timer.setInterval(self._VIEW_RETENTION_MS)
         self._suspend_timer.timeout.connect(self._suspend_view)
+        self._ready_timer = QTimer(self)
+        self._ready_timer.setSingleShot(True)
+        self._ready_timer.setInterval(self._READY_TIMEOUT_MS)
+        self._ready_timer.timeout.connect(self._on_ready_timeout)
+        self._recovery_timer = QTimer(self)
+        self._recovery_timer.setSingleShot(True)
+        self._recovery_timer.timeout.connect(self._retry_view)
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setSingleShot(True)
+        self._frame_timer.setInterval(self._FRAME_TIMEOUT_MS)
+        self._frame_timer.timeout.connect(self._on_frame_timeout)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -148,17 +167,64 @@ class WebUIPage(QWidget):
     # ── view 生命周期 ─────────────────────────────────────
 
     def _create_view(self) -> None:
+        self._clear_recovery_placeholder()
         self._view = WebView(self)
         servo_view = getattr(self._view, "_view", None)
+        self._servo_view = servo_view
         if servo_view is not None:
-            # 历史面板在窗口最小化时保留最后一帧，恢复期间避免闪白。
+            # 窗口最小化或收起时保留最后一帧，恢复期间避免闪白。
             servo_view._preserve_hidden_frame = True
+            set_resize_interval = getattr(servo_view, "setResizeCoalescingInterval", None)
+            if callable(set_resize_interval):
+                set_resize_interval(16)
+            frame_signal = getattr(servo_view, "framePresented", None)
+            if frame_signal is not None:
+                frame_signal.connect(self._on_frame_presented)
         self._layout.addWidget(self._view, 1)
         self._channel = QWebChannel(self)
         self._bridge = WebUIBridge(self)
         self._channel.registerObject(CHANNEL_OBJECT, self._bridge)
         self._view.page().setWebChannel(self._channel)
         self._view.loadFinished.connect(self._on_load_finished)
+        self._view.renderProcessTerminated.connect(self._on_render_process_terminated)
+
+    def _discard_view(self) -> None:
+        # 替换桥接和 Servo 视图前先断开旧文档。
+        self._ready_timer.stop()
+        self._frame_timer.stop()
+        self._frame_received = False
+        self._loading = False
+        self._pending_load = False
+        view, self._view = self._view, None
+        servo_view, self._servo_view = self._servo_view, None
+        bridge, self._bridge = self._bridge, None
+        channel, self._channel = self._channel, None
+        if bridge is not None:
+            bridge.reset()
+            bridge.deleteLater()
+        if channel is not None:
+            channel.deleteLater()
+        if servo_view is not None:
+            try:
+                servo_view.framePresented.disconnect(self._on_frame_presented)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        if view is None:
+            return
+        try:
+            view.loadFinished.disconnect(self._on_load_finished)
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            view.renderProcessTerminated.disconnect(self._on_render_process_terminated)
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            self._layout.removeWidget(view)
+            view.setParent(None)
+            view.deleteLater()
+        except RuntimeError:
+            pass
 
     def _suspend_view(self) -> None:
         """保留期结束：销毁 view 回收内存，只留 Python 状态"""
@@ -170,25 +236,92 @@ class WebUIPage(QWidget):
             return
         self._suspended = True
         self._ready = False
-        self._loading = False
-        self._pending_load = False
-        view, self._view = self._view, None
-        self._bridge = None
-        self._channel = None
-        try:
-            view.setParent(None)
-            view.deleteLater()
-        except RuntimeError:
-            pass
+        self._discard_view()
 
     def _resume_view(self) -> None:
         """切回：重建 view 并重载文档"""
         self._suspend_timer.stop()
         if not self._suspended:
             return
+        self._recovery_timer.stop()
+        self._recovery_pending = False
         self._suspended = False
         self._create_view()
         self.load()
+
+    def _recover_view(self, reason: str) -> None:
+        # 文档加载、握手或渲染失败后重建页面。
+        if self._view is None or self._recovery_pending:
+            return
+        self._ready = False
+        self._suspended = True
+        self._discard_view()
+        if self._recovery_attempts >= self._MAX_RECOVERY_ATTEMPTS:
+            logger.error(f"[WebUI] 页面恢复失败，达到重试上限: {reason}")
+            self._show_recovery_placeholder()
+            return
+        self._recovery_attempts += 1
+        logger.warning(f"[WebUI] 页面恢复中（{self._recovery_attempts}/{self._MAX_RECOVERY_ATTEMPTS}）: {reason}")
+        if not self.isVisible():
+            return
+        self._recovery_pending = True
+        self._recovery_timer.start(180 * self._recovery_attempts)
+
+    def _retry_view(self) -> None:
+        self._recovery_pending = False
+        if not self._suspended or not self.isVisible():
+            return
+        self._suspended = False
+        self._create_view()
+        self.load()
+
+    def _show_recovery_placeholder(self) -> None:
+        if self._recovery_placeholder is not None:
+            return
+        placeholder = QWidget(self)
+        layout = QVBoxLayout(placeholder)
+        layout.addStretch(1)
+        message = QLabel("历史会话页面加载失败", placeholder)
+        message.setAlignment(Qt.AlignCenter)
+        retry = QPushButton("重试", placeholder)
+        retry.clicked.connect(self._retry_from_placeholder)
+        layout.addWidget(message, 0, Qt.AlignHCenter)
+        layout.addWidget(retry, 0, Qt.AlignHCenter)
+        layout.addStretch(1)
+        self._layout.addWidget(placeholder, 1)
+        self._recovery_placeholder = placeholder
+
+    def _clear_recovery_placeholder(self) -> None:
+        placeholder, self._recovery_placeholder = self._recovery_placeholder, None
+        if placeholder is None:
+            return
+        self._layout.removeWidget(placeholder)
+        placeholder.setParent(None)
+        placeholder.deleteLater()
+
+    def _retry_from_placeholder(self, _checked: bool = False) -> None:
+        self._recovery_attempts = 0
+        self._resume_view()
+
+    def _on_ready_timeout(self) -> None:
+        if not self._ready and self._view is not None:
+            self._recover_view("页面握手超时")
+
+    def _on_frame_presented(self) -> None:
+        self._frame_received = True
+        self._frame_timer.stop()
+
+    def _start_frame_watchdog(self) -> None:
+        if self._ready and self._view is not None and self.isVisible() and not self._frame_received:
+            self._frame_timer.start()
+
+    def _on_frame_timeout(self) -> None:
+        if self._ready and self._view is not None and self.isVisible() and not self._frame_received:
+            self._recover_view("页面就绪后没有收到画面")
+
+    def _on_render_process_terminated(self, status: int, exit_code: int) -> None:
+        if self._view is not None:
+            self._recover_view(f"Servo 渲染进程退出 status={status} code={exit_code}")
 
     def load(self) -> None:
         """加载文档；加载中再调用则排队，等当前文档落地后再发
@@ -207,17 +340,26 @@ class WebUIPage(QWidget):
         self._pending_theme_refresh = False
         if self._bridge is not None:
             self._bridge.reset()
+        self._frame_timer.stop()
+        self._frame_received = False
+        self._ready_timer.start()
         self._view.setHtml(self.document())
 
-    def _on_load_finished(self, _ok: bool) -> None:
+    def _on_load_finished(self, ok: bool) -> None:
         self._loading = False
+        if not ok:
+            self._recover_view("文档加载失败")
+            return
         if self._pending_load:
             self._pending_load = False
             self.load()
 
     def showEvent(self, event):  # noqa: N802 - Qt 回调
+        self._frame_received = False
         super().showEvent(event)
         self._resume_view()
+        if self._ready:
+            QTimer.singleShot(0, self._start_frame_watchdog)
 
     def _window_minimized(self) -> bool:
         try:
@@ -227,6 +369,7 @@ class WebUIPage(QWidget):
             return False
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
+        self._frame_timer.stop()
         super().hideEvent(event)
         # 窗口最小化不是切页：保留 view，恢复时直接显示最后一帧，
         # 不走挂起销毁 → 重建 load 的白屏重载
@@ -282,11 +425,15 @@ class WebUIPage(QWidget):
         """页面握手完成（由 bridge 调用）；子类覆盖 ``build`` 而非本方法"""
         if self._ready:
             return
+        self._ready_timer.stop()
+        self._recovery_attempts = 0
+        self._recovery_pending = False
         self._ready = True
         if self._pending_theme_refresh:
             self._pending_theme_refresh = False
             self._apply_theme_js()
         self.build()
+        self._start_frame_watchdog()
 
     def build(self) -> None:
         """页面（重新）就绪后同步状态；子类覆盖"""

@@ -412,6 +412,7 @@ def register(registry) -> None:
                 payload = {
                     "text": str(text),
                     "expected_session_id": target_sid,
+                    "mode": mode_name,
                     "hook_event": str(hook_event or "SessionSend").strip() or "SessionSend",
                     "ephemeral": bool(ephemeral),
                 }

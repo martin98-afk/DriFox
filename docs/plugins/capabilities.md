@@ -192,7 +192,7 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 
 > `session.interrupt` / `session.new` / `session.send` 从工具线程调用时先登记到按 `window_id` 隔离的动作队列，避免工具在自己的 worker 中同步停流。前台会话的动作等当前 worker 安全收尾后执行；定向到后台会话的发送由主线程转交给该会话 runner，不切换前台视图。缺少有效窗口 ID 时拒绝写入。
 >
-> `session.send` 的 `mode` 按目标会话执行。queue 默认进入该会话的请求队列。skip 在目标会话正在运行或已有待处理请求时返回 False。hook 在目标会话流式中经 `_hook_message_queue` 静默注入当前轮，worker 后续消费且不建卡、不打断。目标会话空闲时 hook 降级为普通发送。忙状态读取目标 runner 和 ConversationService 的运行及排队快照。
+> `session.send` 的 `mode` 按目标会话执行。queue 默认进入该会话的请求队列。skip 在调用时目标会话正在运行或已有待处理请求时返回 False，并在动作执行前再次检查，避免并发入队后重复派发。hook 在目标会话流式中经 `_hook_message_queue` 静默注入当前轮，worker 后续消费且不建卡、不打断。目标会话空闲时 hook 降级为普通发送。忙状态读取目标 runner 和 ConversationService 的运行及排队快照。
 
 能力池消息实际开启新一轮并写入会话时，会分配持久的 `_turn_id`。子智能体完成通知和定时器触发的消息同样可以在历史刻度定位、撤销和查看本轮文件更改。流式中的 hook 投递归入正在进行的轮次。
 >

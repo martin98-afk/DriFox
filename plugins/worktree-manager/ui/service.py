@@ -142,6 +142,7 @@ class WorktreeService:
         sid = str(session_id or "")
         if not sid:
             return True
+        backend = getattr(mw, "backend", None)
         session = session or self._resolve_session_for_workdir(mw, sid)
         if session is None or str(getattr(session, "session_id", "") or "") != sid:
             return False
@@ -205,7 +206,7 @@ class WorktreeService:
         project = str(project or mw._current_project or "")
         backend = getattr(mw, "backend", None)
         current_sid = str(getattr(backend, "_ui_session_id", "") or getattr(mw, "_current_session_id", "") or "")
-        background_session = bool(session_id and current_sid and str(session_id) != current_sid)
+        background_session = bool(session_id and str(session_id) != current_sid)
         session = self._resolve_session_for_workdir(mw, session_id) if session_id else None
         if session_id and session is None:
             return False

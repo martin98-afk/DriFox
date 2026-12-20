@@ -575,6 +575,7 @@ class ServoView(QWidget):
     consoleEvents = pyqtSignal(object)
     controlWheel = pyqtSignal(float, float, float)
     renderFailed = pyqtSignal(str)
+    framePresented = pyqtSignal()
     renderProcessTerminated = pyqtSignal(int, int)
     popupRequested = pyqtSignal(str)
     diagnosticMessage = pyqtSignal(str, str)
@@ -675,6 +676,8 @@ class ServoView(QWidget):
         self._image_y = 0
         self._last_resize = None
         self._last_screen = None
+        self._resize_coalesce_interval_ms = 0
+        self._resize_coalesce_timer: QTimer | None = None
         self._frames_paused = False
         self._preserve_hidden_frame = False
         self._ready = False
@@ -1280,6 +1283,7 @@ class ServoView(QWidget):
         self._image_y = self._paint_y
         # Servo 的共享缓冲区只有在像素复制完成后才可复用。
         self._send("presented")
+        self.framePresented.emit()
         self._finish_frame_metrics(metrics_started)
 
     def shutdownRenderer(self):
@@ -1303,10 +1307,22 @@ class ServoView(QWidget):
         process.finished.disconnect(self._finished)
         process.close_view()
 
+    def setResizeCoalescingInterval(self, interval_ms: int) -> None:
+        # 连续尺寸变化合并处理，只向 Servo 提交最新视口。
+        self._resize_coalesce_interval_ms = max(0, int(interval_ms))
+        if self._resize_coalesce_interval_ms and self._resize_coalesce_timer is None:
+            self._resize_coalesce_timer = QTimer(self)
+            self._resize_coalesce_timer.setSingleShot(True)
+            self._resize_coalesce_timer.timeout.connect(self._resize_page)
+        elif not self._resize_coalesce_interval_ms and self._resize_coalesce_timer is not None:
+            self._resize_coalesce_timer.stop()
+
     def setFramesPaused(self, paused):
         if paused == self._frames_paused:
             return
         self._frames_paused = paused
+        if self._resize_coalesce_timer is not None:
+            self._resize_coalesce_timer.stop()
         if not paused:
             # 宿主暂停时把 Servo surface 缩到了 1×1。即使 QWidget 尺寸未变，
             # 恢复前也必须重发 viewport 尺寸，再解除暂停。
@@ -1375,6 +1391,8 @@ class ServoView(QWidget):
         return self.height()
 
     def _resize_page(self):
+        if self._resize_coalesce_timer is not None and self._resize_coalesce_timer.isActive():
+            self._resize_coalesce_timer.stop()
         # 暂停期（离屏/隐藏）不下发尺寸：宿主的 hide() 会跳过绘制，而 resize 会
         # 重新唤醒 viewport 更新，等于把刚停下的页面又拉起来。帧映射仍要在这里
         # 释放（capacity=0），否则共享内存会一直挂在暂停的页面上。
@@ -1408,7 +1426,11 @@ class ServoView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._resize_page()
+        timer = self._resize_coalesce_timer
+        if self._frames_paused or not self._resize_coalesce_interval_ms or timer is None:
+            self._resize_page()
+        elif not timer.isActive():
+            timer.start(self._resize_coalesce_interval_ms)
         # 长卡片由 Qt 高度变化触发重排时，Servo 仍可能保留上一绘制带的页面偏移。
         # 折叠框展开/收起会在同一帧改变卡片高度，旧绘制带继续显示就会把内容画到
         # 可视区域上方，并在下方留下空白。CodeWebViewer 提供的带同步需要等本次

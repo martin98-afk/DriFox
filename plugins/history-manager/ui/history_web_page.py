@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
@@ -10,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from PyQt5.QtCore import QPoint, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
@@ -19,6 +21,9 @@ from .webui import WebUIPage
 
 
 _FILTER_ALL = "__all__"
+_PLUGIN_NAME = "history-manager"
+_PREF_KEY = "preferences"
+_PREF_KEYS = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order"}
 # 运行状态聚合优先级：等待回答 > 出错 > 输出中 > 思考中
 _STATE_PRIORITY = {"question": 4, "error": 3, "streaming": 2, "thinking": 1}
 # 相对时间按分钟桶缓存：一次刷新遍历全部行，同一分钟内的重复刷新不再逐行解析时间
@@ -50,6 +55,8 @@ class HistoryPage(WebUIPage):
             "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent", "layout": "group",
             "order": [],
         }
+        self._preferences.update(self._load_preferences())
+        self._prefs_saved = copy.deepcopy(self._preferences)
         self._member_lookup: dict[str, dict] = {}
         self._last_states: dict[str, str] = {}
         self._rows_cache: tuple[list[dict], list[str], list[list[str]], list[str]] | None = None
@@ -482,12 +489,43 @@ class HistoryPage(WebUIPage):
         self._filter = str(value or _FILTER_ALL)
         return self._data()
 
+    @staticmethod
+    def _load_preferences() -> dict:
+        """读取持久化的侧栏偏好（项目置顶/折叠/隐藏/别名/排序/布局/顺序）。
+
+        旧实现只存内存 self._preferences，重启后全部回默认（项目置顶丢失）。
+        """
+        try:
+            from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+            stored = PluginConfigStore().get(_PLUGIN_NAME, _PREF_KEY, None)
+            if isinstance(stored, dict):
+                return {key: value for key, value in stored.items() if key in _PREF_KEYS}
+        except Exception as e:
+            logger.warning(f"[history-manager] 读取侧栏偏好失败: {e}")
+        return {}
+
+    def _save_preferences(self) -> bool:
+        # view.js 每次 apply(data) 都会回传整份偏好：内容未变不写盘
+        snapshot = copy.deepcopy(self._preferences)
+        if snapshot == self._prefs_saved:
+            return True
+        try:
+            from app.plugins.managers.plugin_config_store import PluginConfigStore
+
+            ok = bool(PluginConfigStore().set_values(_PLUGIN_NAME, {_PREF_KEY: snapshot}))
+            if ok:
+                self._prefs_saved = snapshot
+            return ok
+        except Exception as e:
+            logger.warning(f"[history-manager] 保存侧栏偏好失败: {e}")
+            return False
+
     def rpc_preferences(self, values: dict | None = None) -> dict:
         if not isinstance(values, dict):
             return self._result(False)
-        allowed = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order"}
-        self._preferences.update({key: value for key, value in values.items() if key in allowed})
-        return self._result(True)
+        self._preferences.update({key: value for key, value in values.items() if key in _PREF_KEYS})
+        return self._result(self._save_preferences())
 
     def rpc_new_session(self, project: str = "") -> dict:
         """新建会话：非当前项目先切项目再新建，当前项目直接走纯新建。
@@ -575,6 +613,7 @@ class HistoryPage(WebUIPage):
                 self._preferences["aliases"] = aliases
                 if self._filter == project:
                     self._filter = new_name
+                self._save_preferences()
             return self._result(True)
         if action == "archive_chats":
             return self._archive_project_chats(project)

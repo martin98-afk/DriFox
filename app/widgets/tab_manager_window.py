@@ -6650,6 +6650,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 label.setText(proj)
             if hasattr(view, "_refresh_project_branch_style"):
                 view._refresh_project_branch_style()
+            # 单窗口化复用同一视图：旧 _build_new_window 由新窗口构造期同步工作目录，
+            # 这里只换项目字段，流式保护分支切项目后新会话的 workdir 会残留旧项目
+            # 根路径（欢迎卡/工具写入都对不上）→ 显式同步。
+            if hasattr(view, "_sync_working_directory"):
+                view._sync_working_directory()
         except Exception:
             pass
 
