@@ -32,12 +32,12 @@ def asset_name() -> str:
     raise SystemExit(f"不支持的平台: {sys.platform}")
 
 
-def main() -> None:
+def fetch(directory: Path) -> Path:
     tag = (ROOT / "native" / "servo-host" / "VERSION").read_text(encoding="utf-8").strip()
     if not tag:
         raise SystemExit("native/servo-host/VERSION 为空")
     asset = asset_name()
-    target = ROOT / "native" / "bin" / ("drifox-servo-host.exe" if sys.platform == "win32" else "drifox-servo-host")
+    target = directory / ("drifox-servo-host.exe" if sys.platform == "win32" else "drifox-servo-host")
     url = f"https://github.com/{REPO}/releases/download/{tag}/{asset}"
     target.parent.mkdir(parents=True, exist_ok=True)
     print(f"下载 Servo 宿主 {tag}: {url}", flush=True)
@@ -59,7 +59,19 @@ def main() -> None:
         raise SystemExit(f"下载为空: {url}")
     if sys.platform != "win32":
         os.chmod(target, 0o755)
+    if sys.platform == "darwin":
+        if __package__:
+            from .servo_macos_runtime import fetch_runtime
+        else:
+            from servo_macos_runtime import fetch_runtime
+
+        fetch_runtime(directory / "lib")
     print(f"✅ {target}  {target.stat().st_size / (1 << 20):.1f} MB", flush=True)
+    return target
+
+
+def main() -> None:
+    fetch(ROOT / "native" / "bin")
 
 
 if __name__ == "__main__":

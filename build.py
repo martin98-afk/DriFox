@@ -282,7 +282,8 @@ def build_native_webviews(root: Path):
     prebuilt_path = Path(prebuilt).resolve()
     if not prebuilt_path.is_file():
         raise RuntimeError(f"DRIFOX_SERVO_HOST_PREBUILT 指向的文件不存在：{prebuilt_path}")
-    binaries.append((str(prebuilt_path), "native/bin"))
+    if sys.platform != "darwin":
+        binaries.append((str(prebuilt_path), "native/bin"))
     for dll in sorted(prebuilt_path.parent.glob("*.dll")):
         binaries.append((str(dll), "native/bin"))
     media_runtime = []
@@ -300,6 +301,27 @@ def build_native_webviews(root: Path):
         )
         binaries.append((player_dll, "native/bin"))
     return binaries, media_runtime
+
+
+def install_macos_servo(dist_path: str, prebuilt: Path) -> Path:
+    """在 PyInstaller 收集后按原布局复制，避免二次改写宿主和插件的加载路径。"""
+    from tools.servo_macos_runtime import MANIFEST
+
+    runtime = prebuilt.parent / "lib"
+    libraries = [runtime / Path(item).name for item in MANIFEST.read_text(encoding="utf-8").splitlines() if item]
+    for library in libraries:
+        if not library.is_file():
+            raise FileNotFoundError(f"Servo macOS 运行库不完整，缺少 {library}")
+    for base in (Path(dist_path) / "_internal", Path(dist_path + ".app") / "Contents" / "Frameworks"):
+        target = base / "native" / "bin"
+        target.mkdir(parents=True, exist_ok=True)
+        host = target / "drifox-servo-host"
+        shutil.copy2(prebuilt, host)
+        host.chmod(0o755)
+        (target / "lib").mkdir(exist_ok=True)
+        for dylib in libraries:
+            shutil.copy2(dylib, target / "lib" / dylib.name)
+    return host
 
 
 def _cleanup_targets(dist_path):
@@ -404,13 +426,13 @@ def inject_macos_info_plist(dist_path):
         info = plistlib.load(fh)
     changed = {k: v for k, v in _MAC_INFO_PLIST.items() if info.get(k) != v}
     if not changed:
-        print("  [Plist] 权限描述已存在，无需改动")
-        return
-    info.update(changed)
-    with open(plist_path, "wb") as fh:
-        plistlib.dump(info, fh)
-    for key in changed:
-        print(f"  [Plist] 已写入 {key}")
+        print("  [Plist] 权限描述已存在，仍需重签新增的 Servo 运行库")
+    else:
+        info.update(changed)
+        with open(plist_path, "wb") as fh:
+            plistlib.dump(info, fh)
+        for key in changed:
+            print(f"  [Plist] 已写入 {key}")
 
     # 重签：与 PyInstaller 默认一致走 adhoc（identity=None → '-'）
     result = subprocess.run(
@@ -420,8 +442,7 @@ def inject_macos_info_plist(dist_path):
         encoding="utf-8",
     )
     if result.returncode:
-        print(f"  [Plist] 警告：重签失败（退出码 {result.returncode}）")
-        print(f"  [Plist] {result.stdout.strip()[:500]}")
+        raise RuntimeError(f"macOS 应用重签失败（退出码 {result.returncode}）{result.stdout.strip()[:500]}")
     else:
         print("  [Plist] 已重签 .app（adhoc，deep）")
 
@@ -460,16 +481,32 @@ if __name__ == "__main__":
 
     print("[Build] Starting PyInstaller build for Drifox...")
 
+    # 发行构建使用 VERSION 指定的正式资产。工作流预取的 main 构建可能比标签旧。
+    if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ.get("RELEASE_TAG"):
+        from tools.fetch_servo_host import fetch
+
+        pinned = fetch(Path(base_dir) / "build" / "servo-prebuilt" / sys.platform)
+        os.environ["DRIFOX_SERVO_HOST_PREBUILT"] = str(pinned)
+
     # 执行打包
     PyInstaller.__main__.run([str(Path(base_dir) / "Drifox-release.spec"), "--clean", "--noconfirm"])
 
     # 4. 后置处理
     dist_final = os.path.join("dist", "Drifox")
-    if os.path.exists(dist_final):
+    if sys.platform == "darwin" and not Path(dist_final + ".app", "Contents", "Info.plist").is_file():
+        raise FileNotFoundError("缺少 Drifox.app，无法验证包内的 Servo 宿主")
+    if os.path.exists(dist_final) or sys.platform == "darwin":
         # 顺序不可颠倒：先做体积精简（删文件），再注入 plist 并重签。
         # 若先重签再删文件，签名密封（CodeResources）会与实际内容不符而失效。
         post_build_cleanup(dist_final)
-        inject_macos_info_plist(dist_final)
+        if sys.platform == "darwin":
+            host = install_macos_servo(dist_final, Path(os.environ["DRIFOX_SERVO_HOST_PREBUILT"]).resolve())
+            inject_macos_info_plist(dist_final)
+            subprocess.run(
+                [sys.executable, str(Path(base_dir) / "tools/check_servo_render.py"), str(host)],
+                check=True,
+                timeout=90,
+            )
 
     print("[Build] Build completed successfully!")
 

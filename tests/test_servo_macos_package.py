@@ -1,0 +1,60 @@
+"""macOS 打包必须保留宿主、插件以及间接依赖的相对布局。"""
+
+import io
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import build
+from tools import fetch_servo_host, servo_macos_runtime
+
+
+def test_macos_fetch_uses_pinned_host_and_installs_runtime(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetch_servo_host, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(fetch_servo_host.platform, "machine", lambda: "arm64")
+    requests = []
+    destinations = []
+
+    def download(request, timeout):
+        requests.append(request.full_url)
+        return io.BytesIO(b"servo")
+
+    monkeypatch.setattr(fetch_servo_host.urllib.request, "urlopen", download)
+    monkeypatch.setattr(servo_macos_runtime, "fetch_runtime", destinations.append)
+    host = fetch_servo_host.fetch(tmp_path)
+    tag = (fetch_servo_host.ROOT / "native/servo-host/VERSION").read_text(encoding="utf-8").strip()
+    assert requests[0].endswith(f"/{tag}/drifox-servo-host-macos-arm64")
+    assert host.read_bytes() == b"servo"
+    assert destinations == [tmp_path / "lib"]
+
+
+def test_macos_bundle_contains_matching_host_and_libs(tmp_path):
+    source = tmp_path / "input"
+    lib = source / "lib"
+    lib.mkdir(parents=True)
+    host = source / "drifox-servo-host"
+    host.write_bytes(b"servo")
+    names = [Path(item).name for item in servo_macos_runtime.MANIFEST.read_text(encoding="utf-8").splitlines()]
+    assert len(names) == len(set(names))
+    assert {"libgstplay-1.0.0.dylib", "libgstapplemedia.dylib", "libgstreamer-1.0.0.dylib"} <= set(names)
+    for name in names:
+        (lib / name).write_bytes(b"library")
+    (lib / "unrelated.dylib").touch()
+    dist = str(tmp_path / "Drifox")
+    packaged = build.install_macos_servo(dist, host)
+    assert packaged == tmp_path / "Drifox.app/Contents/Frameworks/native/bin/drifox-servo-host"
+    for directory in [packaged.parent, tmp_path / "Drifox/_internal/native/bin"]:
+        assert (directory / host.name).read_bytes() == b"servo"
+        assert {item.name for item in (directory / "lib").iterdir()} == set(names)
+    (lib / "libgstplay-1.0.0.dylib").unlink()
+    with pytest.raises(FileNotFoundError, match="libgstplay"):
+        build.install_macos_servo(dist, host)
+
+
+def test_rejects_wrong_gstreamer_package_before_unpacking(tmp_path):
+    package = tmp_path / "gstreamer.pkg"
+    package.write_bytes(b"incomplete")
+    with pytest.raises(ValueError, match="SHA-256"):
+        servo_macos_runtime.extract_runtime(package, tmp_path / "lib")
+    assert not (tmp_path / "lib").exists()
