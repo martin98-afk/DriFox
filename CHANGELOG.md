@@ -1,3 +1,58 @@
+## [v0.8.0b2] - 2026-12-20
+
+自上一版本以来的变更 | 提交数：282 · 文件变更：1975 · +103775/-76687 | 贡献者：dingma, drifox-bot, martin98-afk
+
+### ✨ 新功能 (New Features)
+- **统一会话服务与并发会话** (`app/core/conversation/service.py` · `runtime.py` · `activity.py` · `events.py` · `backend.py` · `app/main_widget.py`): 新增会话级 ChatBackend runner 与统一服务核心（活动表/运行时/订阅/并行调度/冷却），事件桥把流式、权限、问答状态实时投影到活动表；并发上限提到 32 并加运行中会话 pin 保护；切会话不停流、流式中新建会话不再打断并发会话（旧会话转后台继续流，活动条可回切）；待发消息按会话归属、审批/问答按 UI 会话定向、子代理会话路由按会话 id 定向；交接自动新建会话继承当前工作树并保留待发消息；切回等待会话重建审批/提问浮层。
+- **单窗口化与活动会话条** (`app/widgets/tab_manager_window.py` · `app/widgets/activity_strip.py`): spawn_tab 路由到唯一视图，TabPanel 行改为活动表投影（增加/更新/移除/激活/选中），活动条行补项目 icon。
+- **main_widget 拆解** (`app/main_widget.py` · `app/widgets/conversation/`): 拆出历史首屏揭示与阅读位置、滚动贴底跟随、附件/输入历史/多模态组装三个 Mixin，main_widget 减约 1500 行；删除零引用死方法与 `_build_new_window`。
+- **PTC 本地工具调用** (`plugins/system-ptc/tools/programmatic.py` · `app/core/tools/tool_executor.py`): 基于 QuickJS 的本地 programmatic tool calling，支持按会话权限编排任意工具、并行执行、search/defer、动态输出限制与截断警告、deferred jobs 批量轮询。
+- **引用式快照文件编辑 V2** (`plugins/system-core/tools/_file_edit_v2.py` · `_file_read_v2.py` · `app/core/context/tool_prune.py`): 文件编辑改为引用式快照，区间编辑支持 anchor 行校验，schema 只暴露引用式协议，兼容宿主序列化的 edits/corrections，失败信息直接给出事务号。
+- **云同步增强** (`app/core/sync/config_sync.py` · `provider_vault.py` · `repository.py` · `lww.py`): 支持完整供应商配置与模型参数合并、密钥包延迟解锁恢复、元素级集合合并、本地密钥删除前备份；同步密钥模式变化即时生效。
+- **Servo 宿主升级** (`native/servo-host/VERSION` · `app/widgets/servo_view.py`): 宿主版本 v0.8.0-beta.2 → v0.9.8；新增系统代理设置、弹窗处理与动态尺寸、pointer lock 与光标管理、跨屏文本选择与滚动、IntersectionObserver shim、console 事件与帧指标、隐藏帧保留、RGBA 存储复用。
+- **工作台浏览器** (`plugins/system-browser/ui/`): B 站视频页改由 Servo 原生播放；独立标签页打开与启动器命令；密码管理；favicon 处理与持久会话 owner；页签水平滚动与更多页签菜单；页签宽度限制与超长标题省略。
+- **页面标注** (`plugins/system-browser/ui/annot.js` · `app/widgets/workbench_panel.py`): DOM overlay 与工具栏，可在文档中拾取元素并添加标注。
+- **历史管理器** (`plugins/history-manager/ui/` · `app/utils/history_manager.py`): sticky headers 与标题滑动效果、增量行更新、会话加载去重、pinned sessions 与拖拽、last_user_ts 追踪与迁移、异步归档、项目重命名、run state overlay 状态指示。
+- **团队与任务板** (`app/widgets/team_member_tray.py` · `app/core/team/team_manager.py` · `plugins/team-board/`): TeamMemberTray 成员抽屉；任务依赖与状态跟踪、压缩 Markdown 列表格式、邮件分页与过滤；团队标题跨会话同步。
+- **上下文管理** (`app/core/context/` · `app/widgets/cards/settings/context_pipeline_page.py`): 预算解析与布局、replay/checkpoint、工具重复分层折叠、上下文管线页 diff 预览、请求参数同步。
+- **插件市场 Web 化** (`plugins/plugin-marketplace/ui/`): 市场 UI 从 Qt widgets 迁移到 Web 页面，新增 WebUIPage 基类与设计 token，支持窗口拖动与取消流程。
+- **会话级草稿与模型选择** (`app/main_widget.py`): 输入草稿按会话隔离；模型选择按会话保存（session.metadata）并在切会话显示时恢复。
+- **其他**: SWE-bench Verified 推理 harness (`benchmarks/harness/` · `app/widgets/stream_scan.py`)；个人页动态背景与同步按钮加载动画；标题栏拖动；模型选择器改为 popup；欢迎消息更新；原生保存对话框；file-tree 大小写不敏感过滤；artifacts 描述字段。
+
+### 🐛 问题修复 (Bug Fixes)
+- **并发相关修复** (`app/core/conversation/` · `app/plugins/capabilities/providers/ui_core.py`): P0 hook 队列按会话归属、子代理收件箱投递覆盖后台会话；P1 终态事件 request_id 校验、pin 对齐 run_active、release 防误清重建 runner、工具会话归属、interrupt 定向；P2 审批/问答按 UI 会话定向、runner 并发加锁、终态事件合并 worker 快照、默认会话回退、executor 延迟清理队列加锁。
+- **待发消息与取消** (`app/main_widget.py` · `app/core/conversation/action_queue.py`): 待发消息按会话归属，切会话不丢；drop_pending 清排队请求、cancel/stop 发布 RUN_STOPPED 释放并行槽、排队未启动标 queued；handoff 期间 expected_session_id 的 session rebase。
+- **资源泄漏修复**: 动作队列、团队任务缓存、关窗映射、进程 Job、LSP 客户端。
+- **低完整性宿主** (`app/widgets/servo_view.py`): 设置 XDG_CACHE_HOME 与临时存储目录，修复 GStreamer 临时文件不可写导致视频加载失败与低完整性宿主 panic。
+- **内存闸门** (`app/core/infra/memory_governor.py`): 改用 macOS phys_footprint，完善云同步延迟解锁与配置合并。
+- **UI 修复**: 附件条换行与高度计算按宽度自适应；file mention card 二级目录高度塌陷；用户气泡宽度计算；UIHost 允许实例状态写入（修复 UI services 投影失败）；活动条投影期 muted 保护；PlainTextViewer 滚动条样式；TabItem 样式刷新限定。
+- **模型与请求**: 空 max_output 不再发送（避免网关错误）；默认会话引擎工厂不再重入 ensure_deferred_components。
+- **同步**: 空 base hash 视为无删除意图；plan tiers 键存在性校验。
+- **其他**: 防止角色泄漏与上下文恢复；新会话隐藏旧会话队列；历史面板切会话不再停流。
+
+### ♻️ 代码重构 (Refactoring)
+- **PTC runtime** (`plugins/system-ptc/`): 重构 programmatic tool handling 与脚本执行。
+- **浏览器标签管理** (`plugins/system-browser/ui/`): 标签管理与 UI 更新、URL bar 重构。
+- **终端 UI 与任务管理**、**历史管理器 UI 组件**、**模型选择器**。
+- **移除 X11 surface 实现与构建脚本** (`native/servo-host/`)。
+
+### ⚡ 性能优化 (Performance)
+- **主线程阻塞源** (`app/core/infra/`): 修复 5 处主线程阻塞源，新增 8 个卡顿探针与图标缓存回归测试。
+- **工具调用与上下文 token** (`app/core/tools/` · `app/core/context/`): 减少冗余工具调用与上下文 token。
+- **Servo 帧缓冲** (`app/widgets/servo_view.py`): 帧缓冲容量分配优化、图像处理复用 RGBA 存储避免通道转换。
+- **窗口 resize** (`app/widgets/tab_manager_window.py` · `app/main_widget.py`): resizeEvent 优化与 resize 防抖，历史会话 resize 性能探针。
+- **历史管理器渲染** (`plugins/history-manager/`): text fitting 缓存与批处理、增量行渲染。
+
+### 🎨 样式改进 (Style)
+- **插件市场样式** (`plugins/plugin-marketplace/ui/`): 重构 UI 样式。
+
+### 🔧 其他 (Chores & Build)
+- **Servo host 版本升级**: v0.9.1 → v0.9.2 → v0.9.3 → v0.9.5 → v0.9.8；fetch_servo_host.py 支持 Windows zip 资产。
+- **市场自动同步**: marketplace auto-regenerate 多次。
+- **工具描述压缩**: 压缩工具描述、人格文案与 hook 契约文本。
+- **可视化技能**: 更新 visualization skill 版本与 Servo 0.9 能力文档。
+- **移除电脑控制插件**: 新增后移除。
+
 ## [v0.8.0-beta] - 2026-12-10 (重新发布 #6)
 
 - 聊天、图表和插件网页使用 Servo 0.8。长消息按正文高度布局，按可视区域绘制，流式输出时随窗口宽度调整。
