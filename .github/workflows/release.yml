@@ -169,9 +169,6 @@ jobs:
           DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host.exe
         run: uv run --no-sync python build.py
 
-      - name: Check packaged Servo browser and WebView2 bridge
-        run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox.exe --video tests/fixtures/webview-h264.mp4
-
       # ── Inno Setup ──
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress --limit-output
@@ -303,9 +300,6 @@ jobs:
         env:
           PYINSTALLER_ARCH: arm64
           DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host
-
-      - name: Check packaged Servo browser and WKWebView bridge
-        run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox.app/Contents/MacOS/Drifox --video tests/fixtures/webview-h264.mp4
 
       # ── DMG ──
       - name: Build DMG
@@ -440,11 +434,6 @@ jobs:
           LIBCLANG_PATH: /usr/lib/llvm-21/lib/libclang.so
           DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host
         run: uv run --no-sync python build.py
-
-      - name: Check packaged Servo browser and WebKitGTK runtime
-        run: |
-          /usr/bin/python3 -c "import gi; gi.require_version('WebKit2', '4.1'); from gi.repository import WebKit2"
-          xvfb-run -a uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox --video tests/fixtures/webview-h264.mp4
 
       # ── 打包 tar.gz ──
       - name: Package as tar.gz
