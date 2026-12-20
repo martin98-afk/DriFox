@@ -77,6 +77,21 @@ def test_new_keeps_send_enqueued_after_it():
     assert [i["payload"]["text"] for i in q.peek("w1") if i["action"] == "send"] == ["新"]
 
 
+def test_rebase_expected_session_rewrites_same_source_only():
+    """new 执行后，同源会话的后续动作重定基到新会话；其他会话动作不动。"""
+    q = WindowActionQueue()
+    q.enqueue("w1", "new", {"expected_session_id": "old"})
+    q.enqueue("w1", "send", {"text": "继续", "expected_session_id": "old"})
+    q.enqueue("w1", "send", {"text": "后台", "expected_session_id": "bg"})
+    seen = []
+
+    def on_new(_payload):
+        assert q.rebase_expected_session("w1", "old", "new") == 1
+
+    q.drain("w1", {"new": on_new, "send": lambda p: seen.append((p["text"], p["expected_session_id"]))})
+    assert seen == [("继续", "new"), ("后台", "bg")]
+
+
 def test_windows_isolated():
     q = WindowActionQueue()
     q.enqueue("w1", "new", {})

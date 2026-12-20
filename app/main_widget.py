@@ -24161,6 +24161,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             keep_worktree=True,
             keep_pending_queue=True,
         )
+        # 交接三连（interrupt → new → send）：new 之后当前会话已是新会话，
+        # 队列里剩余的 send 仍带发起时的 expected_session_id（源会话）。
+        # 统一会话下源会话仍在窗口内，按原值会走「后台定向派发」把继续指令
+        # 发回源会话（后台重跑），新会话空转——把同源会话的后续动作重定基到新会话。
+        old_sid = str((payload or {}).get("expected_session_id") or "")
+        new_sid = str(getattr(self, "_current_session_id", "") or "")
+        if old_sid and new_sid and old_sid != new_sid:
+            try:
+                from app.core.conversation.action_queue import get_action_queue
+
+                rebased = get_action_queue().rebase_expected_session(
+                    str(getattr(self, "_window_id", "") or ""), old_sid, new_sid
+                )
+                if rebased:
+                    logger.info(
+                        f"[ActionQueue] 新建会话后重定基 {rebased} 个后续动作: {old_sid[:8]} → {new_sid[:8]}"
+                    )
+            except Exception as exc:  # noqa: BLE001 - 重定基失败不拦交接新建
+                logger.warning(f"[ActionQueue] 新建会话后重定基后续动作失败: {exc}")
         self._apply_new_session_title(str((payload or {}).get("title") or ""))
 
     def _apply_new_session_title(self, title: str):
