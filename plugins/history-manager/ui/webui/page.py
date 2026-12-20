@@ -182,6 +182,11 @@ class WebUIPage(QWidget):
             set_resize_interval = getattr(servo_view, "setResizeCoalescingInterval", None)
             if callable(set_resize_interval):
                 set_resize_interval(16)
+            # 指针离开控件时 Servo 不发 mouseleave（:hover/标题滑动会卡在最后一行）：
+            # 离开时把指针挪到 kit.js 在页面左上角放的 1×1 无样式安全元素上清 hover。
+            set_hover_safe = getattr(servo_view, "setHoverSafePoint", None)
+            if callable(set_hover_safe):
+                set_hover_safe(0.5, 0.5)
             frame_signal = getattr(servo_view, "framePresented", None)
             if frame_signal is not None:
                 frame_signal.connect(self._on_frame_presented)

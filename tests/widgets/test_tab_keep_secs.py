@@ -411,6 +411,78 @@ def test_reconcile_restored_kept_batches_keeps_prefix_and_rebuilds_tail(win):
     win._render_message_to_card.assert_called_once_with(win._message_batch[3:], batch_offset=3)
 
 
+def test_running_tail_batch_kept_when_background_adds_reply_batch(win):
+    """运行中会话后台补出助手批次：驻留流式卡原位挂到尾批次，不重建卡片"""
+    from types import SimpleNamespace
+
+    win._batch_placeholders = {}
+    win._batch_placeholder_overhead = {}
+    win._initial_visible_batch_count = 12
+    win._visible_batch_start = 0
+    win._visible_batch_end = 1
+    win._batch_cards = [[]]
+    win._message_batch = [[{"role": "user", "content": "q1", "params": {}}]]
+    user_card = QWidget()
+    active_card = QWidget()
+    active_card.role = "assistant"
+    win.chat_layout.addWidget(user_card)
+    session = SimpleNamespace(
+        session_id="s1",
+        messages=[
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "partial", "_partial": True},
+        ],
+    )
+    win.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    win._build_user_prefix_cache = MagicMock()
+    win._refresh_all_cards_round_index = MagicMock()
+    win._render_message_to_card = MagicMock()
+
+    changed = win._reconcile_restored_kept_batches(
+        "s1", {"running": True, "active_card": active_card}
+    )
+    assert changed is False
+    assert len(win._message_batch) == 2
+    assert win._batch_cards[1] == [active_card]
+    assert active_card._message_index == 1
+    win._render_message_to_card.assert_not_called()
+
+
+def test_running_tail_same_length_content_change_keeps_card(win):
+    """运行中回合尾批次内容增长：原地保留助手卡与批次槽，只换数据"""
+    from types import SimpleNamespace
+
+    win._batch_placeholders = {}
+    win._batch_placeholder_overhead = {}
+    user_card = QWidget()
+    assistant_card = QWidget()
+    win.chat_layout.addWidget(user_card)
+    win.chat_layout.addWidget(assistant_card)
+    win._batch_cards = [[user_card], [assistant_card]]
+    win._message_batch = [
+        [{"role": "user", "content": "q1", "params": {}}],
+        [{"role": "assistant", "content": "partial"}],
+    ]
+    session = SimpleNamespace(
+        session_id="s1",
+        messages=[
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "partial more"},
+        ],
+    )
+    win.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    win._build_user_prefix_cache = MagicMock()
+    win._refresh_all_cards_round_index = MagicMock()
+    win._render_message_to_card = MagicMock()
+
+    changed = win._reconcile_restored_kept_batches("s1", {"running": True, "active_card": None})
+    assert changed is False
+    assert win._message_batch[-1][0]["content"] == "partial more"
+    assert win._batch_cards[1] == [assistant_card]
+    assert not _is_deleted(assistant_card)
+    win._render_message_to_card.assert_not_called()
+
+
 def test_round_delta_ops_append_only_and_fallback():
     from app.main_widget import _round_delta_ops
 

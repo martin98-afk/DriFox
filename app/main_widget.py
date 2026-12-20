@@ -15496,6 +15496,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._save_session_reading_position()
         except Exception:  # noqa: BLE001 - 阅读位置保存失败不拦驻留
             pass
+        active_card = self.__dict__.get("_current_assistant_card")
         widgets = self._take_chat_widgets()  # hide + 摘布局 + 跳过欢迎卡（现成助手）
         if not widgets:
             return False
@@ -15515,13 +15516,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             timer.start(keep * 1000)
         self._kept_session_tabs[sid] = {
             "sid": sid, "widgets": widgets, "snap": snap, "timer": timer,
-            "placeholders": self.__dict__.get("_batch_placeholders", {}),
-            "overheads": self.__dict__.get("_batch_placeholder_overhead", {}),
+            "placeholders": dict(self.__dict__.get("_batch_placeholders", {}) or {}),
+            "overheads": dict(self.__dict__.get("_batch_placeholder_overhead", {}) or {}),
             "full_range": self.__dict__.get("_history_drag_full", False),
             "window": (self._visible_batch_start, self._visible_batch_end),
             "running": running,
             "stream_snapshot": self._capture_kept_stream_snapshot(sid) if running else None,
+            "active_card": active_card,
         }
+        # 占位登记随驻留树归档：当前会话上下文已不复用这些占位控件
+        self._batch_placeholders = {}
+        self._batch_placeholder_overhead = {}
         self._remember_session_card_cache_meta(sid, has_widgets=True)
         # 状态重置段：与 _clear_chat_area 头部语义保持同步（widget 已由
         # _take_chat_widgets 摘出，这里只复位窗口状态，供新会话干净重建）
@@ -15585,13 +15590,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._visible_batch_start, self._visible_batch_end = kept["window"]
         self._displayed_session_id = session_id
         # 驻留期间后台可能有新消息落库：只重建发生变化的尾段批次，前缀卡片原样保留
-        if self._reconcile_restored_kept_batches(session_id):
+        if self._reconcile_restored_kept_batches(session_id, kept):
             kept["stream_snapshot"] = None
         self._pending_kept_restore = kept if kept.get("running") else None
         return True
 
-    def _reconcile_restored_kept_batches(self, session_id: str) -> bool:
-        """驻留期间后台有新消息落库：只重建变化尾段批次，前缀卡片保持原样。"""
+    def _reconcile_restored_kept_batches(self, session_id: str, kept: Optional[dict] = None) -> bool:
+        """驻留期间后台有新消息落库：只重建变化尾段批次，前缀卡片保持原样。
+
+        返回 True 表示重建过尾段卡片（调用方须清掉流式差量基线）。
+        """
         sm = self.__dict__.get("session_manager")
         session = sm.get_current_session() if sm is not None else None
         if session is None or getattr(session, "session_id", "") != session_id:
@@ -15607,38 +15615,89 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             prefix += 1
         if prefix == len(old) and prefix == len(fresh):
             return False
-        # 旧尾段：摘除卡片/占位（前缀卡片保留）
+        if bool(kept and kept.get("running")):
+            def _is_reply_batch(batch) -> bool:
+                return (
+                    isinstance(batch, list)
+                    and bool(batch)
+                    and isinstance(batch[0], dict)
+                    and str(batch[0].get("role") or "") in ("assistant", "tool")
+                )
+
+            # 运行中回合继续产出：差异只在最后一个助手批次内容上，或仅在尾部多出
+            # 这一个助手批次 → 保留驻留的流式卡原地更新（不销毁 ServoView、不重建
+            # 卡片），内容由 _resume_session_stream_ui 的补水接上。
+            if prefix == len(old) == len(fresh) - 1 and _is_reply_batch(fresh[-1]):
+                active_card = kept.get("active_card")
+                if (
+                    active_card is not None
+                    and self._is_widget_alive(active_card)
+                    and str(getattr(active_card, "role", "") or "") == "assistant"
+                ):
+                    self._message_batch = fresh
+                    self._build_user_prefix_cache()
+                    self._batch_cards = list(self._batch_cards[:len(old)]) + [[active_card]]
+                    self._node_batch_map_cache = None
+                    try:
+                        active_card._message_index = len(fresh) - 1
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return False
+            if (
+                prefix == len(old) - 1 == len(fresh) - 1
+                and _is_reply_batch(fresh[-1])
+                and (not old[-1] or _is_reply_batch(old[-1]))
+            ):
+                self._message_batch = fresh
+                self._build_user_prefix_cache()
+                self._node_batch_map_cache = None
+                return False
+        # 需要保留的前缀卡片/占位（其余布局项一律视为与当前消息不一致的旧尾段）
+        preserved = set()
+        for cards in self._batch_cards[:prefix]:
+            for card in cards or ():
+                preserved.add(id(card))
+        for idx, holder in list((self._batch_placeholders or {}).items()):
+            if idx < prefix:
+                preserved.add(id(holder))
+        doomed = []
+        # 旧尾段批次卡与占位：摘除并销毁
         for idx in range(prefix, len(old)):
             cards = self._batch_cards[idx] if idx < len(self._batch_cards) else None
             for card in cards or ():
-                if not self._is_widget_alive(card):
-                    continue
-                if hasattr(card, "cleanup"):
-                    try:
-                        card.cleanup()
-                    except Exception:
-                        pass
-                try:
-                    card.hide()
-                    if card.parent() is not None:
-                        card.setParent(None)
-                except Exception:
-                    pass
-                card.deleteLater()
+                if self._is_widget_alive(card):
+                    doomed.append(card)
             if idx < len(self._batch_cards):
                 self._batch_cards[idx] = None
             ph = self._batch_placeholders.pop(idx, None)
             self._batch_placeholder_overhead.pop(idx, None)
-            if ph is not None and self._is_widget_alive(ph):
-                try:
-                    self._remove_placeholder_widget(ph)
-                except Exception:  # noqa: BLE001
-                    pass
-            self._last_visible_card_ids -= {id(c) for c in (cards or ())}
+            if ph is not None:
+                doomed.append(ph)
         self._message_batch = fresh
         self._build_user_prefix_cache()
         self._batch_cards = list(self._batch_cards[:prefix]) + [None] * (len(fresh) - prefix)
         self._node_batch_map_cache = None
+        # 驻留期间留下的实时流式卡等未登记布局项也属于旧尾段：不清理会在重建尾段
+        # 后与新卡并排出现两张助手卡（同轮内容撕裂/重复）。
+        for i in range(self.chat_layout.count()):
+            item = self.chat_layout.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is None or getattr(widget, "_is_welcome", False):
+                continue
+            if id(widget) in preserved:
+                continue
+            doomed.append(widget)
+        unique_doomed = []
+        seen_ids = set()
+        for widget in doomed:
+            if id(widget) in seen_ids:
+                continue
+            seen_ids.add(id(widget))
+            if self._is_widget_alive(widget):
+                unique_doomed.append(widget)
+        if unique_doomed:
+            delete_widgets_from_layout(unique_doomed, self.chat_layout, call_cleanup=True)
+            self._last_visible_card_ids -= {id(w) for w in unique_doomed}
         if len(fresh) != len(old):
             # 尾段长度变化（后台新增消息）：已加载窗口推进到新末尾
             self._visible_batch_end = len(fresh)
@@ -21463,6 +21522,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
         if active_tail:
             card = self._find_latest_assistant_card()
+        if card is None or _is_sip_deleted(card):
+            if pending_kept is not None:
+                held_card = pending_kept.get("active_card")
+                if held_card is not None and not _is_sip_deleted(held_card):
+                    card = held_card
         if card is None or _is_sip_deleted(card):
             try:
                 card = self._append_assistant_message(scroll=True)

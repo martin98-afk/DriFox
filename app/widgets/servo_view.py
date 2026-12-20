@@ -691,6 +691,7 @@ class ServoView(QWidget):
         self._pointer_restore_position = None
         self._last_pointer = QPoint()
         self._pointer_warp_pending = False
+        self._hover_safe_point = None
         self._page_cursor = Qt.ArrowCursor
         self.setAttribute(Qt.WA_AcceptTouchEvents, True)
         self.setMouseTracking(True)
@@ -1317,6 +1318,19 @@ class ServoView(QWidget):
         elif not self._resize_coalesce_interval_ms and self._resize_coalesce_timer is not None:
             self._resize_coalesce_timer.stop()
 
+    def setHoverSafePoint(self, x: float, y: float) -> None:
+        """指针离开视口时把 Servo 指针挪到该逻辑坐标（页面在此放 1×1 无样式元素）。
+
+        Servo 不向页面发 mouseleave：指针移出控件后 :hover 与标题滑动会卡在最后一行。
+        离开时 move 到安全点让渲染器重新命中并派发 mouseleave；未设置时不改变行为。
+        """
+        self._hover_safe_point = QPointF(float(x), float(y))
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        safe = self.__dict__.get("_hover_safe_point")
+        if safe is not None and getattr(self, "_lock_anchor", None) is None:
+            self._send_pointer("move", safe)
     def setFramesPaused(self, paused):
         if paused == self._frames_paused:
             return

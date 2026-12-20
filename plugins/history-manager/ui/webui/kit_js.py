@@ -851,4 +851,17 @@ const shell = {
 };
 window.kit = kit;
 window.shell = shell;
+
+/* hover 安全点：Servo 页在指针离开视口后不会收到 mouseleave，:hover 与标题
+   滑动会卡在最后一行。宿主 ServoView.leaveEvent 把指针 move 到这里（1×1
+   无样式命中元素），让渲染器刷新 hover 链并派发 mouseleave。 */
+(() => {
+    const safe = document.createElement('div');
+    safe.id = 'dr-hover-safe';
+    safe.setAttribute('aria-hidden', 'true');
+    safe.style.cssText =
+        'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:auto;'
+        + 'z-index:2147483647;margin:0;padding:0;border:0;background:transparent;';
+    if (document.body) document.body.appendChild(safe);
+})();
 """
