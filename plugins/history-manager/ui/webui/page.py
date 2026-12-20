@@ -355,10 +355,13 @@ class WebUIPage(QWidget):
             self.load()
 
     def showEvent(self, event):  # noqa: N802 - Qt 回调
-        self._frame_received = False
         super().showEvent(event)
         self._resume_view()
-        if self._ready:
+        # 不重置 _frame_received：最小化/折叠恢复时 Servo 保留最后一帧不重绘
+        # （_preserve_hidden_frame），framePresented 不会再来；重置会让 watchdog
+        # 5s 后误判「没有收到画面」→ 销毁重建 → 白屏/卡顿。只有从未出过帧的
+        # 新文档（load 时已置 False）才需要 watchdog。
+        if self._ready and not self._frame_received:
             QTimer.singleShot(0, self._start_frame_watchdog)
 
     def _window_minimized(self) -> bool:

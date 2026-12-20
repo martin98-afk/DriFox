@@ -525,7 +525,10 @@ class HistoryPage(WebUIPage):
         if not isinstance(values, dict):
             return self._result(False)
         self._preferences.update({key: value for key, value in values.items() if key in _PREF_KEYS})
-        return self._result(self._save_preferences())
+        ok = self._save_preferences()
+        if not ok:
+            logger.warning(f"[history-manager] 侧栏偏好保存失败: {self._preferences}")
+        return self._result(ok)
 
     def rpc_new_session(self, project: str = "") -> dict:
         """新建会话：非当前项目先切项目再新建，当前项目直接走纯新建。
@@ -565,7 +568,13 @@ class HistoryPage(WebUIPage):
 
     def rpc_pin(self, session_id: str = "", pinned: bool = False) -> dict:
         api = _api("session.history.write")
-        return self._result(bool(api and api["set_pinned"](session_id, pinned)))
+        ok = bool(api and api["set_pinned"](session_id, pinned))
+        if not ok:
+            logger.warning(
+                f"[history-manager] 会话置顶失败 session={session_id[:8]}... pinned={pinned} "
+                f"api={'有' if api else '无'}"
+            )
+        return self._result(ok)
 
     def rpc_move(self, session_id: str = "", project: str = "") -> dict:
         api = _api("session.history.write")

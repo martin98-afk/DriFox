@@ -12420,9 +12420,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._is_streaming = False
         self._toggle_send_stop(False)
-        # [并发] 排队消息按 session_id 归属：切走不清（旧会话后台流结束自动续发），
-        # 新会话不显示旧会话的排队（_refresh_queue_card 按当前会话过滤）
-        self._refresh_queue_card()
 
         try:
             # [PERF H1] flush_mode="async"：主线程同步 flush 大会话 700ms+，
@@ -12470,6 +12467,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
+        # [并发] 排队消息按 session_id 归属：切走不清（旧会话后台流结束自动续发），
+        # 新会话不显示旧会话的排队（_refresh_queue_card 按当前会话过滤）。
+        # 必须在 _current_session_id 更新之后刷新，否则过滤的仍是旧会话 id。
+        self._refresh_queue_card()
         # [统一会话] 新会话绑定 UI（组件就绪时立即建该会话 runner 引擎）
         try:
             self.backend.bind_ui_session(session.session_id, session)

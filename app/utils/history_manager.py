@@ -2218,7 +2218,16 @@ class HistoryManager:
         # 只写 pinned 列（SQLite 路径）；JSON 存储路径随下次整体 flush 落盘
         if self._use_sqlite and self._session_store is not None:
             try:
-                self._session_store.update_session_pinned(session_id, bool(pinned))
+                ok = self._session_store.update_session_pinned(session_id, bool(pinned))
+                if not ok:
+                    logger.warning(
+                        f"[HistoryManager] update_session_pinned 未落库（会话不在库内？）: "
+                        f"session={session_id[:8]}... pinned={pinned}"
+                    )
+                else:
+                    # 本进程刚写库：刷新签名，避免下次 get_history_list 误判为
+                    # 「其他进程修改」触发全量重载（重载会用库值覆盖内存）
+                    self._refresh_db_signature()
             except Exception as e:
                 logger.warning(f"[HistoryManager] update_session_pinned 失败: {e}")
         return True

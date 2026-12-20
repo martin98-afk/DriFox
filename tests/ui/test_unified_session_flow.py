@@ -668,6 +668,35 @@ def test_pending_queue_is_per_session_and_background_finish_continues(flow):
         qtbot.wait(120)
     mw._pending_message_queue = []
 
+def test_new_session_hides_previous_session_queue_card(flow):
+    """真窗：新建会话后队列卡按新会话过滤隐藏（旧会话排队按归属保留）。
+
+    回归：_create_new_session 曾在 _current_session_id 更新前刷新队列卡，
+    过滤用的还是旧会话 id → 新建页仍显示旧会话的排队消息；
+    而点击其他会话走 _display_current_session（先更新 id 再刷新）能正确隐藏。
+    """
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    old_sid = mw._current_session_id
+    mw._pending_message_queue = [
+        {"id": "q-old", "text": "旧会话排队", "session_id": old_sid}
+    ]
+    mw._refresh_queue_card()
+    card = mw._queue_message_card
+    qtbot.waitUntil(lambda: card.isVisible() and card.entry_count == 1, timeout=5000)
+
+    try:
+        mw._create_new_session(close_history=True, force_in_place=True)
+        qtbot.wait(80)
+        new_sid = mw._current_session_id
+        assert new_sid != old_sid
+        qtbot.waitUntil(card.isHidden, timeout=5000)
+        assert card.entry_count == 0
+        assert any(e["id"] == "q-old" for e in mw._pending_message_queue), "旧会话排队条目按归属保留"
+    finally:
+        mw._pending_message_queue = []
+        mw._refresh_queue_card()
+
+
 
 
 def test_enter_new_chat_noop_on_blank_new_page(flow, monkeypatch):
