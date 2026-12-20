@@ -115,3 +115,68 @@ def test_widget_compat_surface(fake_view):
     card.show()
     card.deleteLater()
     assert card.parentWidget() is None
+
+
+def test_plugin_footer_action_and_stat_render(fake_view):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets.transcript.cards import render_card_html
+
+    reg = UIPluginRegistry.get_instance()
+    old_actions = dict(reg._footer_actions)
+    old_stats = dict(reg._footer_stats)
+    clicked = []
+    try:
+        reg.register_footer_action(
+            "test-plugin", "act-test", tooltip="测试动作", on_click=lambda ctx: clicked.append(ctx)
+        )
+        reg.register_footer_stat(
+            "test-plugin", "stat-test", provider=lambda ctx: {"text": "12 tok/s", "color": "#123456"}
+        )
+        card = TranscriptCardWidget(role="assistant")
+        card.set_model_name("gpt-4o")
+        card._footer_stats_ts = 0.0
+        card._push()
+        html = render_card_html(card.card)
+        assert 'data-action="plugin_footer"' in html
+        assert 'data-action-id="act-test"' in html
+        assert "12 tok/s" in html
+        card._on_footer_plugin_action_by_id("act-test")
+        assert clicked and clicked[0]["card"] is card
+        assert clicked[0]["role"] == "assistant"
+    finally:
+        reg._footer_actions = old_actions
+        reg._footer_stats = old_stats
+
+
+def test_assistant_tool_result_rendered_via_block_pipeline(fake_view):
+    from app.widgets.transcript.cards import render_card_html
+
+    card = TranscriptCardWidget(role="assistant")
+    card.append_text("先看看文件")
+    card.append_tool_result(
+        tool_name="read", arguments={"path": "a.py"}, result="ok", success=True, tool_call_id="t1"
+    )
+    html = render_card_html(card.card)
+    assert "tool-block" in html
+    assert "先看看文件" in html
+
+
+def test_compact_output_mode_renders_tool_section(fake_view, monkeypatch):
+    from app.plugins.contracts import message_layout
+    from app.plugins.contracts.message_layout import OutputMode
+    from app.widgets.transcript.cards import render_card_html
+
+    compact = OutputMode(
+        "compact", "简洁", "x", groups=lambda kinds, *, streaming: [(0, len(kinds), streaming)]
+    )
+    monkeypatch.setattr(message_layout, "selected_mode", lambda: compact)
+    card = TranscriptCardWidget(role="assistant")
+    card.append_text("正文")
+    card.append_tool_result(
+        tool_name="read", arguments={"path": "a.py"}, result="ok", success=True, tool_call_id="t1"
+    )
+    html = render_card_html(card.card)
+    assert "dfx-group-button" in html
+    assert "dfx-group-body" in html
+    assert "工具 1 次" in html
+    assert "tool-block" in html

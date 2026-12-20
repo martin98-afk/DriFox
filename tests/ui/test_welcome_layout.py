@@ -35,10 +35,14 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
     try:
         window._create_new_session()
         window._show_initial_welcome()
+        view = window._transcript_view
         card = window._welcome_card_cache[window._window_id]
         tray = window._project_tray
-        viewport = window.chat_scroll_area.viewport()
-        qtbot.waitUntil(lambda: card.isVisible() and tray.handle.isVisible())
+        welcome_cards = [c for c in view.store.cards() if c.role == "welcome"]
+        assert len(welcome_cards) == 1
+        assert "welcome-sessions-root" in (card._welcome_html or "")
+        assert card.viewer is None, "欢迎卡不能再持有独立 WebView"
+        qtbot.waitUntil(lambda: tray.handle.isVisible())
         assert not window.title_edit.isVisible()
         branch = window._branch_widget
         fallback_branch = branch is None
@@ -54,14 +58,12 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         assert surface.x() > front.left() and surface.geometry().right() < front.right()
         assert surface.geometry().bottom() - front.top() + 1 == surface.overlap
         composer_y = window.input_area.mapTo(window, QPoint()).y()
-        tabs_y = card._welcome_tab_host.mapTo(window, QPoint()).y()
         QTest.mouseClick(tray.handle, Qt.LeftButton)
         menu = _visible_menu(tray)
         # 测试主窗口物理出屏，AppKit 不给离屏 Tool 窗口 key 状态，全局 focusWidget
         # 恒为 None；这里验证浮层内部焦点控件即可（屏内实测 search 同时持有全局焦点）。
         assert menu is not None and menu.focusWidget() is menu.search
         assert window.input_area.mapTo(window, QPoint()).y() == composer_y
-        assert card._welcome_tab_host.mapTo(window, QPoint()).y() == tabs_y
         assert menu.windowFlags() & Qt.NoDropShadowWindowHint
         popup_pixels = menu.grab().toImage()
         rect = popup_pixels.rect()
@@ -82,35 +84,20 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         window._show_initial_welcome()
         card = window._welcome_card_cache[window._window_id]
 
+        # 插件欢迎页签：Qt 页签条（不在 Web 内）+ 单页内插件正文 HTML
         card.set_welcome_mode("long-page")
-        card.ensure_rendered()
-        qtbot.waitUntil(lambda: card.viewer is not None and card.viewer._is_js_ready, timeout=30000)
-        for height in (720, 570):
-            ui_app["tm"].resize(1080, height)
-            qtbot.waitUntil(lambda: card.geometry() == window.chat_layout.contentsRect())
-            assert card.viewer.mapTo(window.chat_scroll_area, QPoint()).y() == 0
-            session_bar = window._session_bar
-            assert session_bar.isVisible() and session_bar.height() == session_bar.WELCOME_BAND
-            assert not session_bar.title_row.isVisible()
-            qtbot.waitUntil(lambda: card.viewer.height() >= card.height() - card._welcome_tab_host.height() - 32)
-            assert card._welcome_tab_host.isVisible()
-            assert card._welcome_tab_host.y() >= card._viewer_container.geometry().bottom()
-            assert card.height() <= viewport.height()
-            assert window.chat_scroll_area.verticalScrollBar().maximum() == 0
-
-        view = card.viewer
-        qtbot.waitUntil(lambda: view._inner_scroll_range()[1] > view.height(), timeout=10000)
-        target = view
-        pos = target.rect().center()
-        wheel = QWheelEvent(
-            pos, target.mapToGlobal(pos), QPoint(), QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False
-        )
-        QApplication.sendEvent(target, wheel)
-        qtbot.waitUntil(lambda: view._inner_scroll_range()[0] > 0, timeout=5000)
+        assert "插件正文" in (card._welcome_html or "")
+        assert 'data-action="welcome_mode"' not in (card._welcome_html or "")
+        bar = window._welcome_tabs_bar
+        assert bar is not None and bar.isVisible()
+        assert "long-page" in bar._ids
+        payload = view._payload(card.card)
+        assert "插件正文" in payload["html"]
 
         session = window.session_manager.get_current_session()
         session.set_messages([{"role": "user", "content": "第一条消息"}])
         window._display_current_session()
+        assert not any(c.role == "welcome" for c in view.store.cards())
         assert window.title_edit.isVisible() and window.title_edit._menu_btn.isVisible()
         frame = ui_app["tm"]._chat_frame
         header = window._session_bar

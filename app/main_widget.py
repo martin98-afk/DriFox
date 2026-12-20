@@ -2840,6 +2840,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             _tv = getattr(self, "_transcript_view", None)
             if _tv is not None:
                 _tv.attach_to(self)
+                _sid = getattr(self, "_displayed_session_id", None) or getattr(
+                    self, "_current_session_id", None
+                )
+                if _sid:
+                    _tv.switch_session(_sid)
         except Exception:
             pass
         # P2 懒加载：窗口变为可见（Tab 模式被选中 / 独立窗口显示）时，
@@ -11154,6 +11159,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             result.get("commands") or result.get("skills") or result.get("agents", 0) > 0 or result.get("ui")
         )
 
+        # 单页消息列表：插件热重载后刷新已渲染卡片的页脚动作/统计
+        if result.get("ui"):
+            try:
+                from PyQt5 import sip
+
+                from app.widgets.transcript.view import TranscriptView
+
+                _tv = TranscriptView._instance
+                if _tv is not None and not sip.isdeleted(_tv):
+                    _tv.refresh_all_cards()
+            except Exception:
+                pass
+
         # 广播给所有窗口实例
         for win in list(window_registry.alive_window_instances()):
             if not OpenAIChatToolWindow._win_alive(win, "_command_card"):
@@ -12690,6 +12708,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 关键修复：同步 _current_session_id 与实际显示的会话
         self._current_session_id = session.session_id
+        # 单页消息列表：切换到该会话的独立 DOM 容器（全局唯一 WebView 内按会隔离）
+        _transcript = getattr(self, "_transcript_view", None)
+        if _transcript is not None:
+            try:
+                _transcript.switch_session(session.session_id)
+            except Exception:
+                pass
         # 输入框草稿按会话隔离：切到本会话时恢复其缓存文本（无草稿清空）
         self._restore_input_draft_for_session(session.session_id)
         # 排队消息按会话归属：切会话后按新会话重建队列卡（条目/显隐都按当前会话过滤）
@@ -12776,7 +12801,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 重建 user 前缀和缓存（用于 O(1) 的 round_index 计算）
         self._build_user_prefix_cache()
         self._visible_batch_end = len(self._message_batch)
-        self._visible_batch_start = max(0, self._visible_batch_end - self._initial_visible_batch_count)
+        if getattr(self, "_transcript_view", None) is not None:
+            # 单页消息列表：全部批次直接交给单页 DOM，不再走 Qt 侧 12 批分页
+            # （旧分页靠外层滚动条上滚触发加载，单页内部滚动不会驱动它）。
+            self._visible_batch_start = 0
+        else:
+            self._visible_batch_start = max(0, self._visible_batch_end - self._initial_visible_batch_count)
 
         if not self._message_batch:
             # 🛡️ 关键修复：切到空会话（含撤销至空 / _switch_to_session_by_id 切到空会话）
@@ -12797,7 +12827,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if position is not None and position[0] < self._visible_batch_start:
             # 阅读点在远处：整段先占位，首批网页预算留给真正要显示的内容。
             self._visible_batch_start = self._visible_batch_end
-        if history_first_paint:
+        if history_first_paint and getattr(self, "_transcript_view", None) is None:
             self._begin_history_first_paint(session.session_id)
         self._load_message_batch(initial=True)
         self._restore_session_reading_position(position)
@@ -12888,6 +12918,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.debug(f"[OpenAIChatToolWindow] _show_initial_welcome: 流式中跳过（wid={self._window_id}）")
             return
         _cur = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+        # 单页消息列表：当前会话已经进入对话展示（_displayed_session_id 已绑定当前会话）
+        # 时，迟到的欢迎渲染不得把欢迎卡重新塞回消息下方。
+        if (
+            _cur is not None
+            and getattr(self, "_displayed_session_id", None)
+            and self._displayed_session_id == getattr(_cur, "session_id", None)
+        ):
+            logger.debug(
+                f"[OpenAIChatToolWindow] _show_initial_welcome: 当前会话已显示消息，跳过（wid={self._window_id}）"
+            )
+            return
         # 🛡️ hook 注入消息（_hook_event 标记，如 SessionStart/插话/流式注入的
         # 团队邮件）不算「用户已发言」，否则团队成员窗口 create_session 同步注入
         # hook 消息 → 欢迎卡永不渲染。非流式的普通任务邮件是真实用户消息，
@@ -12929,6 +12970,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             return
         try:
+            _tv = getattr(self, "_transcript_view", None)
+            _sid = getattr(self, "_current_session_id", None)
+            if _tv is not None and _sid:
+                try:
+                    _tv.switch_session(_sid)
+                except Exception:
+                    pass
             self._clear_chat_area(delete_widgets=False)
             if self._first_run_enabled:
                 self._show_first_run_guide()
@@ -12943,6 +12991,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
                 return
             self._displayed_session_id = None
+            self._sync_welcome_tabs_bar(welcome_card)
             self._add_chat_widget(welcome_card)
             self._welcome_rendered_once = True
             # 🛡️ 渲染落地 = 排队中的重复渲染已过时，就地作废（否则新建会话时
@@ -13156,6 +13205,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._project_tray.setVisible(active and not getattr(self, "_system_cards_open", False))
         if active:
             self._project_tray.refresh(self._current_project, self._is_temp_scope)
+        tabs_bar = getattr(self, "_welcome_tabs_bar", None)
+        if tabs_bar is not None:
+            try:
+                tabs_bar.setVisible(bool(active) and len(getattr(tabs_bar, "_ids", [])) > 1)
+            except Exception:
+                pass
 
     def _select_welcome_project(self, project: str) -> None:
         if self._is_temp_scope:
@@ -13228,8 +13283,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._create_new_session(close_history=True)
 
     def _hide_welcome_cards(self):
-        """从布局中移除所有欢迎卡片（widget 不删除，由 _welcome_card_cache 管理）"""
+        """从布局/单页 store 中移除欢迎卡片（不删除，由 _welcome_card_cache 管理）"""
         self._set_welcome_layout(False)
+        view = getattr(self, "_transcript_view", None)
+        if view is not None:
+            try:
+                for sid, store in list(getattr(view, "_stores", {}).items()):
+                    for card in list(store.cards()):
+                        if getattr(card, "role", None) == "welcome":
+                            view.remove_card(card.card_id, session_id=sid)
+            except Exception:
+                pass
+        bar = getattr(self, "_welcome_tabs_bar", None)
+        if bar is not None:
+            try:
+                bar.setVisible(False)
+            except Exception:
+                pass
         for i in range(self.chat_layout.count() - 1, -1, -1):
             item = self.chat_layout.itemAt(i)
             if item and item.widget():
@@ -13346,6 +13416,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 的悬垂 widget，实测会导致 hide() access violation 闪退）
         if not OpenAIChatToolWindow._qt_widget_alive(cached):
             return
+        # 单页消息列表：欢迎卡为 TranscriptCardWidget 适配器，需同步清掉所有会话的 store/DOM 卡片
+        _card = getattr(cached, "card", None)
+        _view = getattr(self, "_transcript_view", None)
+        if _card is not None and _view is not None:
+            for _sid in list(getattr(_view, "_stores", {}).keys()):
+                try:
+                    _view.remove_card(_card.card_id, session_id=_sid)
+                except Exception:
+                    pass
+        _bar = getattr(self, "_welcome_tabs_bar", None)
+        if _bar is not None:
+            try:
+                _bar.setVisible(False)
+            except Exception:
+                pass
         # 从 chat_layout 摘除：**必须先于 setParent(None)**。
         # setParent(None) 会让 widget 从布局的 item 列表移除吗？不会——Qt 只在
         # reparent 时同步摘 item，但本处的隐患是时序：deleteLater() 只是把销毁
@@ -13397,7 +13482,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._initial_scroll_to_bottom = False  # 重置滚底标记，让首次懒渲染强制滚底
         # [T-011 §3] 首屏只建视口内的 tail 批，其余批次用等高占位撑住总高，
         # 占位进入视口或邻域时复用正常的恢复路径。DRIFOX_FIRST_PAINT_BATCHES=0 时整批建卡。
-        tail_n = self._first_paint_batch_count() if initial else 0
+        tail_n = 0 if getattr(self, "_transcript_view", None) is not None else (
+            self._first_paint_batch_count() if initial else 0
+        )
         head_count = max(0, len(visible_batches) - tail_n) if tail_n else 0
         try:
             if head_count > 0:
@@ -15222,25 +15309,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 kept_pages = 0
         self._sync_global_rendered_pages(kept_pages)
         self._pending_kept_restore = None
-        # 单页消息列表：TranscriptView 不随清空销毁，只清内容；先从布局暂摘，循环后再放回
+        # 单页消息列表：TranscriptView 常驻布局（全局唯一，不随清空销毁），只清当前会话 DOM。
         _transcript_view = getattr(self, "_transcript_view", None)
         if _transcript_view is not None:
             try:
-                self.chat_layout.removeWidget(_transcript_view)
-            except Exception:
-                pass
-        # 先收集所有 widget（不能在迭代中修改 layout），再统一处理
-        widgets = []
-        while self.chat_layout.count():
-            item = self.chat_layout.takeAt(0)
-            if item and item.widget():
-                widgets.append(item.widget())
-        if _transcript_view is not None:
-            try:
-                self.chat_layout.addWidget(_transcript_view, 1)
                 _transcript_view.clear()
             except Exception:
                 pass
+        # 先收集所有非单页 widget（不能在迭代中修改 layout），再统一处理。
+        widgets = []
+        for _layout_pos in range(self.chat_layout.count() - 1, -1, -1):
+            _item = self.chat_layout.itemAt(_layout_pos)
+            _w = _item.widget() if _item is not None else None
+            if _w is None or _w is _transcript_view:
+                continue
+            self.chat_layout.takeAt(_layout_pos)
+            widgets.append(_w)
         # 🛡️ 剔除已标记待删的 widget：_invalidate_welcome_card 对它做过
         # hide() + setParent(None) + deleteLater()，deleteLater 只排队不立即
         # 执行，此时其 C++ 对象仍活着但已脱离父窗口树。若继续走下方 hide()
@@ -15804,22 +15888,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._current_assistant_card = None
         self._deferred_send_pending = 0
         self._displayed_session_id = None
-        while self.chat_layout.count():
-            item = self.chat_layout.takeAt(0)
-            if item and item.widget():
-                w = item.widget()
-                # 🐛 焦点摘除先于 hide()：焦点在待删子树内时 hide() 会触发 Qt
-                # 焦点链自动转移 + 滚动区 scrollContentsBy 自动滚动（视口瞬跳，
-                # 见 ui_helpers._detach_focus_from_widgets 注释）。列表在循环内
-                # 逐个取出，故每次 hide 前调用；首次命中后焦点已清，后续零成本。
-                _detach_focus_from_widgets([w])
-                # 跳过欢迎卡片：它由 _welcome_card_cache 独立管理，
-                # 不应被 _cache_current_session_cards 的 deleteLater 误删。
-                if getattr(w, "_is_welcome", False):
-                    w.hide()
-                    continue
-                w.hide()
-                widgets.append(w)
+        _transcript = getattr(self, "_transcript_view", None)
+        for _layout_pos in range(self.chat_layout.count() - 1, -1, -1):
+            _item = self.chat_layout.itemAt(_layout_pos)
+            _w = _item.widget() if _item is not None else None
+            if _w is None or _w is _transcript:
+                continue
+            self.chat_layout.takeAt(_layout_pos)
+            # 🐛 焦点摘除先于 hide()：焦点在待删子树内时 hide() 会触发 Qt
+            # 焦点链自动转移 + 滚动区 scrollContentsBy 自动滚动（视口瞬跳，
+            # 见 ui_helpers._detach_focus_from_widgets 注释）。列表在循环内
+            # 逐个取出，故每次 hide 前调用；首次命中后焦点已清，后续零成本。
+            _detach_focus_from_widgets([_w])
+            # 跳过欢迎卡片：它由 _welcome_card_cache 独立管理，
+            # 不应被 _cache_current_session_cards 的 deleteLater 误删。
+            if getattr(_w, "_is_welcome", False):
+                _w.hide()
+                continue
+            _w.hide()
+            widgets.append(_w)
         # [T36 P1] 会话切换后新卡可能复用刚释放卡片的堆地址（id() 相同）→
         # _sync_visible_cards_on_scroll 会误判「已在视口、宽度已同步」而永久
         # 跳过宽度同步；同时旧卡的 id 残留在集合里也会让后续高亮/同步错位。
@@ -16130,6 +16217,28 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if _state_get("welcome_plugin_tab") == new_mode:
                 return
             _state_set("welcome_plugin_tab", new_mode)
+
+    def _on_welcome_tab_selected(self, mode: str):
+        """Qt 欢迎页签条点击：切欢迎卡模式并持久化。"""
+        card = self._welcome_card_cache.get(self._window_id)
+        if card is None:
+            return
+        try:
+            card.set_welcome_mode(mode)
+            card.welcomeModeChanged.emit(mode)
+        except Exception:
+            pass
+
+    def _sync_welcome_tabs_bar(self, card) -> None:
+        bar = getattr(self, "_welcome_tabs_bar", None)
+        if bar is None or card is None:
+            return
+        try:
+            specs = card._welcome_tab_specs()
+            active = getattr(card, "_welcome_mode", "") or (specs[0][0] if specs else "sessions")
+            bar.set_specs(specs, active)
+        except Exception:
+            pass
 
     def _sanitize_user_message_for_display(self, content: str) -> str:
         """清理用户消息用于显示（保留向后兼容）"""
@@ -17303,6 +17412,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         }
 
     def _sync_current_assistant_card_ref(self):
+        card = self._find_latest_assistant_card()
+        if card is not None:
+            self._current_assistant_card = card
+            return
         self._current_assistant_card = find_last_assistant_card(self.chat_layout)
 
     def _finalize_local_session_mutation(self):
@@ -17392,8 +17505,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if isinstance(widget, TranscriptCardWidget):
             # 单页消息列表：卡片不进 Qt 布局，直接推给全局 TranscriptView
             view = getattr(self, "_transcript_view", None)
+            sid = getattr(widget, "_session_id", None)
+            if widget.role == "welcome" and view is not None:
+                sid = getattr(view, "current_session_id", None) or sid
+                widget._session_id = sid
+                # 欢迎卡缓存跨会话复用：清掉其他会话里的残留卡片
+                for other_sid in list(getattr(view, "_stores", {}).keys()):
+                    if other_sid != sid:
+                        try:
+                            view.remove_card(widget.card.card_id, session_id=other_sid)
+                        except Exception:
+                            pass
             if view is not None:
-                view.upsert_card(widget.card, index=insert_index)
+                try:
+                    view.upsert_card(widget.card, index=insert_index, session_id=sid)
+                except TypeError:
+                    view.upsert_card(widget.card, index=insert_index)
+            if widget.role == "welcome":
+                self._sync_welcome_tabs_bar(widget)
+                self._set_welcome_layout(True)
+            elif self._welcome_layout_active:
+                self._hide_welcome_cards()
             return
         if isinstance(widget, MessageCard):
             if widget.role == "welcome":
@@ -20853,6 +20985,37 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         elif action == "undo_card":
             if adapter is not None:
                 self._undo_from_message(adapter)
+        elif action == "option_pick":
+            if adapter is not None:
+                try:
+                    options = adapter.card.meta.get("interactive_options") or []
+                    idx = int(payload.get("index", -1))
+                    if 0 <= idx < len(options):
+                        adapter.optionSelected.emit(options[idx])
+                except Exception:
+                    pass
+        elif action == "welcome_mode":
+            if adapter is not None:
+                mode = str(payload.get("mode") or "")
+                if mode:
+                    adapter.set_welcome_mode(mode)
+                    adapter.welcomeModeChanged.emit(mode)
+        elif action == "context_action":
+            if adapter is not None:
+                from urllib.parse import unquote
+
+                content = unquote(str(payload.get("content") or ""))
+                kind = str(payload.get("type") or "")
+                try:
+                    adapter.contextActionRequested.emit(content, kind)
+                except Exception:
+                    pass
+        elif action == "plugin_footer":
+            if adapter is not None:
+                try:
+                    adapter._on_footer_plugin_action_by_id(str(payload.get("action_id") or ""))
+                except Exception:
+                    pass
         elif action == "open_url":
             url = payload.get("url", "")
             if url:

@@ -2276,6 +2276,18 @@ def add_message_to_layout(widget, chat_layout, is_alive_func=None, *, insert_ind
     """新建、重排和会话恢复共用同一套消息对齐规则。"""
     if is_alive_func and not is_alive_func(widget):
         return
+    # 单页消息列表：卡片是 TranscriptCardWidget 适配器（非 QWidget），不进 Qt 布局，
+    # 直接按目标位置推到全局 TranscriptView。
+    view = getattr(widget, "_view", None)
+    card = getattr(widget, "card", None)
+    upsert = getattr(view, "upsert_card", None)
+    if card is not None and callable(upsert):
+        session_id = getattr(widget, "_session_id", None)
+        try:
+            upsert(card, index=insert_index, session_id=session_id)
+        except TypeError:
+            upsert(card, index=insert_index)
+        return
     index = -1 if insert_index is None else insert_index
     role = getattr(widget, "role", None)
     if role == "welcome":

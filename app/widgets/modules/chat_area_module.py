@@ -216,6 +216,18 @@ class ChatAreaModule(UIModule):
                 transcript.cardAction.connect(on_transcript_action)
             except Exception:
                 pass
+        # 欢迎页模式页签条（Qt 层，不放进 WebView；仅欢迎页显示）
+        try:
+            from app.widgets.transcript.welcome_tabs import WelcomeTabsBar
+
+            tabs_bar = WelcomeTabsBar(host.chat_container)
+            host._welcome_tabs_bar = tabs_bar
+            host.chat_layout.addWidget(tabs_bar, 0)
+            on_welcome_tab = getattr(host, "_on_welcome_tab_selected", None)
+            if callable(on_welcome_tab):
+                tabs_bar.modeSelected.connect(on_welcome_tab)
+        except Exception:
+            pass
         # 聊天区同样关掉平滑动画：流式期每帧逐帧滚动会把整视口重绘叠加到
         # 渲染负载上；接管器保留连续滚轮加速，一次 setValue 到位。
         install_fast_wheel(host.chat_scroll_area, native_scrollbar=True, smooth_ms=0)

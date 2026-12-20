@@ -67,7 +67,7 @@ def test_render_card_html_user_uses_user_bubble():
     html = render_card_html(card)
     assert "tcard--user" in html
     assert 'data-card-id="u1"' in html
-    assert 'data-action="edit_card"' in html
+    assert 'data-action="undo_card"' in html
     assert "question" in html
 
 

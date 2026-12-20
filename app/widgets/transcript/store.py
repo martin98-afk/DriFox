@@ -73,14 +73,31 @@ class TranscriptStore:
     def get(self, card_id: str) -> Optional[TranscriptCard]:
         return self._by_id.get(card_id)
 
+    def index_of(self, card_id: str) -> int:
+        card = self._by_id.get(card_id)
+        if card is None:
+            return -1
+        try:
+            return self._cards.index(card)
+        except ValueError:
+            return -1
+
     def upsert(self, card: TranscriptCard, index: Optional[int] = None) -> TranscriptCard:
-        """插入或替换卡片；替换时保持原位置与 ``seq``。"""
+        """插入或替换卡片；替换时保持原位置；传 ``index`` 时移动到该位置。
+
+        首次 ``_push`` 已把卡片放进 store，主流程随后 ``_add_chat_widget``
+        传入目标插入位，因此已有卡片需按最终序列落位（先摘除再插入）。
+        """
         existing = self._by_id.get(card.card_id)
         if existing is not None:
             pos = self._cards.index(existing)
             card.seq = existing.seq
             self._cards[pos] = card
             self._by_id[card.card_id] = card
+            if index is not None:
+                self._cards.pop(pos)
+                target = max(0, min(int(index), len(self._cards)))
+                self._cards.insert(target, card)
             return card
         if index is None or index < 0 or index >= len(self._cards):
             self._cards.append(card)

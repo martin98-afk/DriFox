@@ -1,5 +1,7 @@
 /* 单页消息列表：页面外壳 + 卡片容器。
-   正文样式来自 style.py（旧 CodeWebViewer 骨架 <style> 段逐行抽取，保证同源）。 */
+   正文样式来自 style.py（旧 CodeWebViewer 骨架 <style> 段逐行抽取，保证同源）。
+   卡片外壳对齐旧 MessageCard：气泡 15px 圆角（发送者一侧 5px）、1px 半透明边框、
+   身份行默认关闭、用户操作行 hover 浮现。 */
 
 html, body {
   height: 100%;
@@ -14,16 +16,30 @@ body {
 }
 
 #transcript {
+  position: relative;
   box-sizing: border-box;
   height: 100vh;
+  width: 100%;
+  overflow: hidden;
+}
+
+/* 每个会话一个独立滚动容器（DOM 与滚动位置互不串扰）。
+   旧布局：chat_layout 边距 6/8/6/2 + 卡片内边距 4/2/4/2，卡片间距 6。 */
+.tsession {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 6px 8px 60px 14px;
-  display: flex;
+  padding: 8px 6px 2px 6px;
+  display: none;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
   scrollbar-width: thin;
 }
+.tsession.is-active { display: flex; }
+/* 旧 chat_layout 设了 Qt.AlignBottom：内容不足一屏时贴底，超出时正常滚动 */
+.tsession > :first-child { margin-top: auto; }
 
 /* ── 卡片外壳（原 MessageCard QSS 的 HTML 版） ─────────── */
 .tcard {
@@ -34,24 +50,27 @@ body {
   width: 100%;
   align-items: stretch;
   box-sizing: border-box;
+  padding: 2px 4px;
 }
 .tcard--user { align-items: flex-end; }
 
-.tcard__meta,
-.tcard__header {
+/* 身份行（设置项 ui_message_identity 打开时才输出，默认无头部） */
+.tcard__identity {
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 0 4px;
   font-size: 12px;
   color: var(--text-muted);
   min-width: 0;
 }
+.tcard__identity--right { flex-direction: row-reverse; }
 .tcard__avatar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   background: var(--panel-soft);
   border: 1px solid var(--border);
@@ -59,39 +78,62 @@ body {
   color: var(--accent);
   flex: 0 0 auto;
 }
-.tcard__name { font-weight: 600; color: var(--text-secondary); }
-.tcard__time { color: var(--text-muted); }
+.tcard__name { font-weight: 700; font-size: 14px; color: var(--text); }
+.tcard__time { font-size: 11px; color: var(--text-muted); }
 
+/* 气泡：旧 MessageBubble 15px 圆角 + 发送者一侧 5px + 1px 半透明边框 */
 .tcard__bubble {
   min-width: 0;
   max-width: 100%;
-  padding: 10px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--panel-soft);
   box-sizing: border-box;
+  border: 1px solid var(--dfx-bubble-border, var(--border));
+  border-radius: 15px;
+  background: var(--dfx-assistant-bubble-bg, var(--panel-soft));
+}
+.tcard--assistant .tcard__bubble {
+  padding: 6px 8px;
+  border-top-left-radius: 5px;
 }
 .tcard--user .tcard__bubble {
   max-width: 82%;
-  background: var(--panel);
+  padding: 4px 12px;
+  background: var(--dfx-user-bubble-bg, var(--panel));
+  border-top-right-radius: 5px;
 }
 .tcard.is-error .tcard__bubble { border-color: var(--danger); }
 
 .tcard__body { word-break: break-word; overflow-wrap: anywhere; min-width: 0; }
+.tcard--assistant .tcard__body { padding: 6px 8px 8px 14px; }
+.tcard--user .tcard__body { padding: 2px 0; }
 .tcard__body > :first-child { margin-top: 0; }
 .tcard__body > :last-child { margin-bottom: 0; }
 
-.tcard__footer,
-.tcard__actions {
+/* 助手页脚：气泡外一行，模型/统计在左、操作在右；旧版无顶部分隔线 */
+.tcard__footer {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  font-size: 12px;
+  gap: 4px;
+  padding: 2px 6px 0 8px;
+  font-size: 11px;
   color: var(--text-muted);
   min-width: 0;
 }
-.tcard__footer { border-top: 1px solid var(--border); padding-top: 6px; }
+/* 用户操作行：气泡外右对齐，hover 才浮现（旧版固定 28px 占位） */
+.tcard__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  height: 28px;
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.tcard--user:hover .tcard__actions { opacity: 1; }
+
 .tcard__spacer { flex: 1 1 auto; }
 .tcard__btn,
 .tcard__model {
@@ -99,7 +141,7 @@ body {
   border: 0;
   color: var(--text-muted);
   font: inherit;
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1.4;
   padding: 2px 6px;
   border-radius: 6px;
@@ -109,7 +151,32 @@ body {
 .tcard__btn:hover,
 .tcard__model:hover { background: var(--row-hover); color: var(--text); }
 .tcard__model { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
-.tcard__stats { white-space: nowrap; }
+.tcard__stats,
+.tcard__stat { white-space: nowrap; }
+.tcard__options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+
+/* 页脚图标按钮：对齐旧 LiteIconButton（透明底、5px 圆角、hover 极淡底） */
+.tcard__iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tcard__iconbtn:hover { background: rgba(127, 127, 127, 0.07); color: var(--text); }
+.tcard__iconbtn:active { background: rgba(127, 127, 127, 0.11); }
+.tcard__iconbtn img { width: 12px; height: 12px; display: block; pointer-events: none; }
+.tcard__actions .tcard__iconbtn { width: 26px; height: 26px; }
+.tcard__actions .tcard__iconbtn img { width: 16px; height: 16px; }
 
 .tcard__error {
   margin-top: 8px;
@@ -128,3 +195,34 @@ body {
   border: 1px solid var(--border);
   cursor: pointer;
 }
+
+/* ── 欢迎页：无气泡，正文垂直居中 + 页签条 ─────────────── */
+.tcard--welcome { flex: 1 1 auto; min-height: 0; }
+.tcard--welcome .welcome-page {
+  box-sizing: border-box;
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 2px 16px 4px;
+}
+.tcard--welcome .welcome-page .tcard__body {
+  flex: 0 0 auto;
+  margin: auto 0;
+  min-width: 0;
+  display: flow-root;
+  overflow-wrap: anywhere;
+}
+.welcome-empty-root {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 50vh;
+  text-align: center;
+}
+.welcome-empty-icon { width: 68px; height: 68px; display: block; }
+.welcome-empty-title { font-size: 24px; font-weight: 600; color: var(--text); line-height: 1.3; }
+.welcome-empty-desc { font-size: 13px; color: var(--text-muted); line-height: 1.6; }
