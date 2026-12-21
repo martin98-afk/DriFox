@@ -105,16 +105,19 @@ Fox Runtime 保留 pi 的核心思想，包括清晰的 agent loop、模型与�
 
 这套设计把“插件兼容”与“审计可信度”分开。插件可以继续工作，但任何黑盒行为都会在审计结果中显式暴露，不能悄悄混入精确链路。
 
-## MVP
+## 当前基础设施
 
 - `AgentEngine` 和 `AgentSession`
+- `FoxRuntimeHost` / `DriFoxHost`，统一装配桌面、gateway 和 CLI
 - `ModelPort`、`ToolRegistry`、`PermissionPort`、`ContextPort`
 - 结构化 `EngineEvent` 和 `RunResult`
 - 内存与 JSONL transcript store
 - 取消、超时、工具错误、权限拒绝和最大步数守卫
 - DriFox `EngineSession` 与 `ContextPipeline` adapter
+- `ApprovalBroker` 提供同一 run 内可恢复的 `ask` 审批
+- `CapabilityLease` 限定 agent、run、工具集合和有效期
+- `EvidenceGraph` 记录工具、运行和结论之间的证据关系
+- `RuntimePluginHost` 提供带 owner 的工具、context stage 和 hook 安装卸载
 
-当前 MVP 支持通过 `ToolSpec.execution_mode="parallel"` 对一组独立工具调用并行执行。可恢复的 `ask` 审批、证据 artifact 和预算感知工具选择属于下一阶段，核心 API 已为这些能力保留端口边界。
-
-当前代码仍处于内核验证阶段。它已经具备 Context Ledger、生命周期 hooks 和显式 delegation，但还没有完整实现 Capability Lease、Evidence Graph 和事件级恢复。把这三个能力补齐后，Fox Runtime 才达到复杂系统基础设施的产品标准。
+当前基础设施支持通过 `ToolSpec.execution_mode="parallel"` 对一组独立工具调用并行执行。预算感知工具选择和完整 artifact 持久化仍属于后续增强，端口边界已经固定。
 

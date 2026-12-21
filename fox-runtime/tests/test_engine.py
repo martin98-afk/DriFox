@@ -19,6 +19,10 @@ from fox_runtime import (
 )
 from fox_runtime.context_audit import TokenSequence, build_ledger
 from fox_runtime.hooks import HookEventName, HookRegistry, HookResult
+from fox_runtime.approval import ApprovalBroker, ApprovalRequest
+from fox_runtime.capabilities import CapabilityLease, LeasePermission
+from fox_runtime.context import ContextPipeline, ContextStage
+from fox_runtime.evidence import EvidenceGraph
 from fox_runtime.models import Message
 from fox_runtime.ports import ToolSpec
 
@@ -65,7 +69,9 @@ async def test_context_port_runs_send_and_ingest_stages():
             stages.append(stage)
             return messages
 
-    engine = AgentEngine(model=FakeModel(), tools=ToolRegistry([ToolSpec("add", "add", execute=lambda args, **_: 5)]), context=Context())
+    engine = AgentEngine(
+        model=FakeModel(), tools=ToolRegistry([ToolSpec("add", "add", execute=lambda args, **_: 5)]), context=Context()
+    )
     session = await engine.create_session("context")
     await engine.run(session, user="calculate")
     assert "send" in stages
@@ -137,9 +143,7 @@ async def test_parallel_tool_specs_run_as_one_batch():
         async def complete(self, request, *, cancel_event):
             self.calls += 1
             if self.calls == 1:
-                return AssistantResponse(
-                    tool_calls=[ToolCall("a", "one", {}), ToolCall("b", "two", {})]
-                )
+                return AssistantResponse(tool_calls=[ToolCall("a", "one", {}), ToolCall("b", "two", {})])
             return AssistantResponse(content="parallel")
 
     started = 0
@@ -230,7 +234,9 @@ async def test_hooks_can_patch_and_block_without_breaking_optional_extensions():
                 return AssistantResponse(tool_calls=[ToolCall("blocked", "x", {})])
             return AssistantResponse(content="ok")
 
-    engine = AgentEngine(model=Model(), hooks=hooks, tools=ToolRegistry([ToolSpec("x", "x", execute=lambda args, **_: "bad")]))
+    engine = AgentEngine(
+        model=Model(), hooks=hooks, tools=ToolRegistry([ToolSpec("x", "x", execute=lambda args, **_: "bad")])
+    )
     session = await engine.create_session("hooked")
     result = await engine.run(session, user="hello")
     assert result.status is RunStatus.COMPLETED
@@ -256,3 +262,48 @@ async def test_coordinator_delegates_to_isolated_child_sessions():
     assert [item.result.text for item in results] == ["one", "two"]
     assert results[0].session_id != results[1].session_id
 
+
+def test_capability_lease_scopes_agent_and_run():
+    lease = CapabilityLease.issue(agent_id="a", run_id="r", tools={"read"}, ttl=60)
+    assert lease.allows("read", agent_id="a", run_id="r")
+    assert not lease.allows("write", agent_id="a", run_id="r")
+    assert not lease.allows("read", agent_id="b", run_id="r")
+
+
+def test_evidence_graph_rejects_unknown_edges():
+    graph = EvidenceGraph()
+    source = graph.add("tool", {"ok": True}, run_id="r")
+    target = graph.add("answer", "done", run_id="r")
+    graph.link(source, target, relation="supports", run_id="r")
+    assert graph.export()["edges"][0]["relation"] == "supports"
+    with pytest.raises(KeyError):
+        graph.link(source.node_id, "missing", relation="supports", run_id="r")
+
+
+@pytest.mark.asyncio
+async def test_approval_broker_pauses_and_resumes():
+    broker = ApprovalBroker()
+    request = None
+
+    async def wait_for_request():
+        nonlocal request
+        result = await broker.request(ApprovalRequest("q", "write", {}, {}))
+        return result
+
+    task = asyncio.create_task(wait_for_request())
+    await asyncio.sleep(0)
+    request = broker.pending()[0]
+    assert request.request_id == "q"
+    assert broker.resolve("q", PermissionDecision.ALLOW)
+    assert await task is PermissionDecision.ALLOW
+
+
+@pytest.mark.asyncio
+async def test_context_pipeline_returns_projection_ledger():
+    pipeline = ContextPipeline([ContextStage("trim", lambda messages, **_: messages[:-1], order=1)])
+    projection = await pipeline.project(
+        [Message("user", "one"), Message("assistant", "two")], stage="send", metadata={"session_id": "s"}
+    )
+    assert len(projection.messages) == 1
+    assert projection.ledger is not None
+    assert any(route.transformation == "dropped" for route in projection.ledger.routes)

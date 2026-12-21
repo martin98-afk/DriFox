@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Mapping
 
 from .events import EngineEvent, EventType
+from .approval import ApprovalRequest
 from .context_audit import AuditLevel, ContextProjection, HeuristicTokenizer, TokenRoute, TokenSpan, TokenizerPort, build_ledger
 from .hooks import HookContext, HookDecision, HookDispatch, HookEventName, HookRegistry
 from .models import AssistantResponse, Message, ModelRequest, RunResult, RunStatus, ToolCall, ToolResult
@@ -24,6 +25,7 @@ from .ports import (
     ContextPort,
     ModelPort,
     PermissionDecision,
+    ApprovalPort,
     PermissionPort,
     ToolPort,
     ToolRegistry,
@@ -83,6 +85,7 @@ class AgentEngine:
         store: TranscriptStore | None = None,
         tokenizer: TokenizerPort | None = None,
         hooks: HookRegistry | None = None,
+        approvals: ApprovalPort | None = None,
         agent_id: str = "default",
         max_steps: int = 32,
     ) -> None:
@@ -95,6 +98,7 @@ class AgentEngine:
         self.store = store or InMemoryTranscriptStore()
         self.tokenizer = tokenizer or HeuristicTokenizer()
         self.hooks = hooks or HookRegistry()
+        self.approvals = approvals
         self.agent_id = agent_id
         self.max_steps = max_steps
 
@@ -120,9 +124,11 @@ class AgentEngine:
         if not request_messages:
             raise ValueError("run() requires user or messages")
         run_metadata = dict(metadata or {})
+        run_metadata.update({"session_id": session.session_id, "run_id": run_id, "agent_id": self.agent_id})
         async with session._lock:
             cancel_event = asyncio.Event()
             session._cancel_event = cancel_event
+            session.metadata["parent_run_id"] = parent_run_id
             started = time.monotonic()
             await self._emit(on_event, EventType.RUN_STARTED, session, run_id, {"message_count": len(request_messages)})
             try:
@@ -348,7 +354,25 @@ class AgentEngine:
         call = ToolCall(call.id, call.name, dict(tool_dispatch.patch.get("arguments", call.arguments)))
         await self._emit(on_event, EventType.PERMISSION_REQUESTED, session, run_id, {"tool": call.name, "call_id": call.id, "arguments": call.arguments})
         decision = PermissionDecision(await resolve(self.permissions.decide(call.name, call.arguments, metadata=metadata)))
-        await self._emit(on_event, EventType.PERMISSION_RESOLVED, session, run_id, {"tool": call.name, "call_id": call.id, "decision": decision.value})
+        if decision is PermissionDecision.ASK and self.approvals is not None:
+            request_id = f"{run_id}:{call.id}"
+            await self._emit(
+                on_event,
+                EventType.PERMISSION_REQUESTED,
+                session,
+                run_id,
+                {"tool": call.name, "call_id": call.id, "request_id": request_id, "arguments": call.arguments},
+            )
+            decision = await self.approvals.request(ApprovalRequest(request_id, call.name, call.arguments, metadata))
+            await self._emit(
+                on_event,
+                EventType.PERMISSION_RESOLVED,
+                session,
+                run_id,
+                {"tool": call.name, "call_id": call.id, "request_id": request_id, "decision": decision.value},
+            )
+        else:
+            await self._emit(on_event, EventType.PERMISSION_RESOLVED, session, run_id, {"tool": call.name, "call_id": call.id, "decision": decision.value})
         if decision is not PermissionDecision.ALLOW:
             return ToolResult(call.id, call.name, f"tool call {decision.value}: {call.name}", is_error=True)
         tool = self.tools.get(call.name)
@@ -373,19 +397,38 @@ class AgentEngine:
 
     async def _dispatch_hook(self, event: HookEventName, session: AgentSession, run_id: str, parent_run_id: str, *, step: int = 0, payload: Mapping[str, Any]) -> HookDispatch:
         dispatch = await self.hooks.dispatch(
-            HookContext(event, session.session_id, run_id, self.agent_id, parent_run_id, step, dict(payload))
+            HookContext(
+                event,
+                session.session_id,
+                run_id,
+                self.agent_id,
+                parent_run_id,
+                step,
+                dict(payload),
+                int(session.metadata.get("event_sequence", 0)),
+            )
         )
         if dispatch.diagnostics:
             session.metadata.setdefault("hook_diagnostics", []).extend(
                 {"source": item.source, "event": item.event.value, "message": item.message, "fatal": item.fatal}
                 for item in dispatch.diagnostics
             )
+        if dispatch.conflicts:
+            session.metadata.setdefault("hook_conflicts", []).extend(dispatch.conflicts)
         return dispatch
 
     async def _emit(self, sink: EventSink | None, event_type: EventType, session: AgentSession, run_id: str, data: Mapping[str, Any]) -> None:
         sequence = int(session.metadata.get("event_sequence", 0)) + 1
         session.metadata["event_sequence"] = sequence
-        event = EngineEvent(event_type, session.session_id, run_id, sequence, dict(data))
+        event = EngineEvent(
+            event_type,
+            session.session_id,
+            run_id,
+            sequence,
+            dict(data),
+            parent_run_id=str(data.get("parent_run_id", session.metadata.get("parent_run_id", ""))),
+            agent_id=self.agent_id,
+        )
         session.events.append(event)
         if sink is not None:
             await resolve(sink(event))

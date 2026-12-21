@@ -4,3 +4,6 @@ from .drifox import DrifoxContextPort, DrifoxTurnPort
 
 __all__ = ["DrifoxContextPort", "DrifoxTurnPort"]
 
+from .drifox_tools import DriFoxToolPort
+
+__all__ = ["DriFoxToolPort"]

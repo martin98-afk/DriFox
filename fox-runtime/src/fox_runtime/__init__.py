@@ -20,6 +20,7 @@ from .models import (
 )
 from .ports import (
     ContextPort,
+    ApprovalPort,
     ModelPort,
     PermissionDecision,
     PermissionPort,
@@ -29,6 +30,13 @@ from .ports import (
     TranscriptStore,
 )
 from .transcript import InMemoryTranscriptStore, JsonlTranscriptStore
+from .capabilities import CapabilityLease, LeasePermission
+from .evidence import EvidenceEdge, EvidenceGraph, EvidenceNode
+from .host import DriFoxHost, FoxRuntimeHost, HostConfig
+from .context import ContextPipeline, ContextStage
+from .approval import ApprovalBroker, ApprovalRequest
+from .hooks import HookContext, HookDecision, HookDispatch, HookEventName, HookRegistry, HookResult
+from .plugins import PluginManifest, RuntimePluginHost
 
 __all__ = [
     "AgentEngine",
@@ -38,6 +46,7 @@ __all__ = [
     "AuditLevel",
     "AssistantResponse",
     "ContextPort",
+    "ApprovalPort",
     "ContextProjection",
     "EngineEvent",
     "EventType",
@@ -63,5 +72,25 @@ __all__ = [
     "TokenSpan",
     "TokenizerPort",
     "TranscriptStore",
+    "CapabilityLease",
+    "LeasePermission",
+    "EvidenceEdge",
+    "EvidenceGraph",
+    "EvidenceNode",
+    "DriFoxHost",
+    "FoxRuntimeHost",
+    "HostConfig",
+    "ContextPipeline",
+    "ContextStage",
+    "ApprovalBroker",
+    "ApprovalRequest",
+    "HookContext",
+    "HookDecision",
+    "HookDispatch",
+    "HookEventName",
+    "HookRegistry",
+    "HookResult",
+    "PluginManifest",
+    "RuntimePluginHost",
 ]
 

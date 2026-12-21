@@ -31,4 +31,6 @@ class EngineEvent:
     run_id: str
     sequence: int
     data: Mapping[str, Any] = field(default_factory=dict)
+    parent_run_id: str = ""
+    agent_id: str = ""
 

@@ -37,6 +37,11 @@ class PermissionPort(Protocol):
     def decide(self, tool_name: str, arguments: Mapping[str, Any], *, metadata: Mapping[str, Any]) -> MaybeAwaitable: ...
 
 
+@runtime_checkable
+class ApprovalPort(Protocol):
+    async def request(self, request: Any) -> PermissionDecision: ...
+
+
 @dataclass(slots=True)
 class ToolSpec:
     name: str
@@ -84,6 +89,11 @@ class ToolRegistry:
 
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
+
+    def remove_source(self, source: str) -> int:
+        before = len(self._tools)
+        self._tools = {name: tool for name, tool in self._tools.items() if tool.source != source}
+        return before - len(self._tools)
 
 
 @runtime_checkable

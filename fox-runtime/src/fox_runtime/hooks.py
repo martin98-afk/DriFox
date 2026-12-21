@@ -1,13 +1,12 @@
-"""Composable lifecycle hooks with failure isolation.
+"""Observable lifecycle middleware.
 
-Hooks are ordered, source-owned and explicit about whether they continue,
-modify or block an operation. A broken optional hook is reported as a
-diagnostic and does not take down the agent loop unless strict mode is used.
+Hooks are data-plane middleware. Every registration has an owner and every
+dispatch returns diagnostics and the accumulated patch. This keeps plugin
+extensions compatible while making mutation and failure visible to the host.
 """
 
 from __future__ import annotations
 
-import inspect
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Awaitable, Callable, Mapping
@@ -29,6 +28,9 @@ class HookEventName(StrEnum):
     RUN_END = "run_end"
     RUN_ERROR = "run_error"
     RUN_CANCELLED = "run_cancelled"
+    SESSION_END = "session_end"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_RESOLVED = "approval_resolved"
 
 
 class HookDecision(StrEnum):
@@ -45,6 +47,7 @@ class HookContext:
     parent_run_id: str = ""
     step: int = 0
     payload: Mapping[str, Any] = field(default_factory=dict)
+    sequence: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -64,6 +67,7 @@ class HookDiagnostic:
     event: HookEventName
     message: str
     fatal: bool = False
+    detail: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -72,6 +76,8 @@ class HookDispatch:
     reason: str = ""
     patch: dict[str, Any] = field(default_factory=dict)
     diagnostics: list[HookDiagnostic] = field(default_factory=list)
+    applied_sources: list[str] = field(default_factory=list)
+    conflicts: list[Mapping[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -82,6 +88,7 @@ class _Registration:
     priority: int
     strict: bool
     order: int
+    registration_id: str
 
 
 class HookRegistry:
@@ -97,12 +104,19 @@ class HookRegistry:
         source: str = "runtime",
         priority: int = 0,
         strict: bool = False,
-    ) -> None:
+    ) -> str:
         if not callable(handler):
             raise TypeError("hook handler must be callable")
         self._order += 1
-        self._items.append(_Registration(HookEventName(event), handler, source or "runtime", priority, strict, self._order))
+        registration_id = f"{source or 'runtime'}:{self._order}"
+        self._items.append(_Registration(HookEventName(event), handler, source or "runtime", priority, strict, self._order, registration_id))
         self._items.sort(key=lambda item: (-item.priority, item.order))
+        return registration_id
+
+    def unregister(self, registration_id: str) -> bool:
+        before = len(self._items)
+        self._items = [item for item in self._items if item.registration_id != registration_id]
+        return len(self._items) != before
 
     def unregister_source(self, source: str) -> int:
         before = len(self._items)
@@ -115,19 +129,28 @@ class HookRegistry:
 
     async def dispatch(self, context: HookContext) -> HookDispatch:
         result = HookDispatch()
+        seen_patch: dict[str, str] = {}
         for item in self._items:
             if item.event is not context.event:
                 continue
             try:
                 value = await resolve(item.handler(context))
                 hook_result = self._normalize(value)
-                result.patch.update(hook_result.patch)
+                for key, patch_value in hook_result.patch.items():
+                    previous = seen_patch.get(key)
+                    if previous is not None:
+                        result.conflicts.append(
+                            {"field": key, "first": previous, "second": item.source, "event": context.event.value}
+                        )
+                    result.patch[key] = patch_value
+                    seen_patch[key] = item.source
+                result.applied_sources.append(item.source)
                 if hook_result.decision is HookDecision.BLOCK:
                     result.blocked = True
                     result.reason = hook_result.reason or f"blocked by hook {item.source}"
                     break
             except Exception as exc:
-                diagnostic = HookDiagnostic(item.source, context.event, str(exc), item.strict)
+                diagnostic = HookDiagnostic(item.source, context.event, str(exc), item.strict, {"registration_id": item.registration_id})
                 result.diagnostics.append(diagnostic)
                 if item.strict:
                     result.blocked = True
