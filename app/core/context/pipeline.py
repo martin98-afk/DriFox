@@ -224,6 +224,24 @@ class ContextPipeline:
             else:
                 view.clear_failure(tier.id)
         view.history_pending = False
+        if view.compaction_cache.get("active") and view.stats:
+            # 仅保存可读审计信息，不保存消息正文。这样消息卡片可以解释本次
+            # 压缩由哪些 tier 完成，同时不会把原始工具输出重复写入会话。
+            checkpoint = dict(view.compaction_cache)
+            checkpoint["pipeline_stats"] = [
+                {
+                    "tier_id": stat.tier_id,
+                    "label": stat.label,
+                    "before_tokens": stat.before_tokens,
+                    "after_tokens": stat.after_tokens,
+                    "saved_tokens": stat.saved_tokens,
+                    "cache_impact": stat.cache_impact,
+                    "note": stat.note,
+                    "skipped": stat.skipped,
+                }
+                for stat in view.stats
+            ]
+            view.compaction_cache = checkpoint
         return view
 
     # ---------- 内部 ----------

@@ -216,6 +216,12 @@ def test_panel_emits_height_on_data_change(panel):
     assert len(hits) >= 3
 
 
+def test_completed_row_can_show_delivery_status(panel):
+    panel.show_completed_task("t1", "coder", "任务")
+    panel.set_task_delivery_status("t1", "已自动投递")
+    assert panel._rows["t1"].status_hint() == "已自动投递"
+
+
 # ──────────────────── 主题着色 ────────────────────
 
 

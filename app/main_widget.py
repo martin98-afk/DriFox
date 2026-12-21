@@ -1478,6 +1478,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._initial_visible_batch_count = 12
         self._incremental_visible_batch_count = 8
         self._history_load_threshold = 48
+        # 历史窗口状态：session.messages 仍保留完整数据，消息区只投影最近窗口。
+        self._history_window_active = False
+        self._history_loaded_start = 0
+        self._history_has_more_before = False
+        self._history_message_count = 0
+        self._history_window_limit = 120
         # 虚拟滚动：可见范围外前后保留多少个增量批次（缓冲区）
         # 增加缓冲区：保留 1 倍可视区域批次数量的额外卡片，减少 WebEngine 重建
         # 值越大回收越保守（减少 WebEngine 重建），值越小内存越低
@@ -12912,6 +12918,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 返回 False = 未保留（keep=0 或无可保留内容）→ 走原销毁链，逐字节等价。
         if not self._keep_previous_session_tab():
             self._clear_chat_area()
+        self._history_window_active = False
+        self._history_loaded_start = 0
+        self._history_has_more_before = False
+        self._history_message_count = 0
         # 项目/团队切换回调可能已替换会话或更新消息，只接收同一快照的结果。
         if prepared_history is not None and prepared_history.matches(session):
             self._message_batch = prepared_history.batches
@@ -12919,8 +12929,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._update_history_questions_badge(previews=prepared_history.previews)
         else:
             self._prepared_history = None
+            display_messages = self._history_window_for_display(session)
             self._message_batch = group_messages_for_display(
-                session.messages, compaction_cache=getattr(session, "compaction_cache", None)
+                display_messages, compaction_cache=getattr(session, "compaction_cache", None)
             )
         # 新会话的布局已清空。先前的占位可能已析构，或属于保留中的另一会话。
         self._batch_placeholders = {}
@@ -13725,11 +13736,95 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:  # noqa: BLE001 - 估算失败退回保守值
             return 600
 
+    def _history_window_for_display(self, session) -> List[Dict[str, Any]]:
+        """为首屏读取有限历史窗口，失败或未持久化会话时回退全量消息。"""
+        messages = list(session.messages)
+        self._history_window_active = False
+        self._history_message_count = len(messages)
+        reader = getattr(self.history_manager, "get_session_message_window", None)
+        if not callable(reader) or len(messages) <= self._history_window_limit:
+            self._history_loaded_start = 0
+            return messages
+        try:
+            result = reader(session.session_id, limit=self._history_window_limit)
+        except Exception as exc:  # noqa: BLE001 - 历史窗口失败不影响会话打开
+            logger.debug(f"[HistoryWindow] 首屏窗口读取失败，回退全量: {exc}")
+            self._history_loaded_start = 0
+            return messages
+        window = result.get("messages") if isinstance(result, dict) else None
+        start = int(result.get("start_index", 0) or 0) if isinstance(result, dict) else 0
+        count = int(result.get("message_count", len(messages)) or len(messages)) if isinstance(result, dict) else len(messages)
+        if not isinstance(window, list) or not window or start <= 0 or count <= len(window):
+            self._history_loaded_start = 0
+            return messages
+        self._history_window_active = True
+        self._history_loaded_start = start
+        self._history_message_count = count
+        self._history_has_more_before = bool(result.get("has_more_before", start > 0))
+        return window
+
+    def _load_more_history_window(self) -> bool:
+        """读取一页更早消息并插入当前投影，返回是否成功插入。"""
+        if not self._history_window_active or not self._history_has_more_before:
+            return False
+        session = self.session_manager.get_current_session()
+        reader = getattr(self.history_manager, "get_session_message_window", None)
+        if session is None or not callable(reader):
+            return False
+        try:
+            result = reader(session.session_id, before_index=self._history_loaded_start, limit=self._history_window_limit)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[HistoryWindow] 追加窗口读取失败: {exc}")
+            return False
+        older = result.get("messages") if isinstance(result, dict) else None
+        if not isinstance(older, list) or not older:
+            self._history_has_more_before = False
+            return False
+
+        old_start = self._visible_batch_start
+        old_batches = list(self._message_batch)
+        # 当前窗口可能在读取后追加了新消息，按绝对索引从会话取最新尾部。
+        current = list(session.messages[self._history_loaded_start :])
+        compaction_cache = getattr(session, "compaction_cache", None)
+        combined = group_messages_for_display(
+            list(older) + current, compaction_cache=compaction_cache
+        )
+        # 只有新增的前缀需要重建卡片。旧批次已经在布局中，整体向后平移。
+        prepend_count = max(0, len(combined) - len(old_batches))
+        if prepend_count <= 0:
+            self._history_loaded_start = int(result.get("start_index", 0) or 0)
+            self._history_has_more_before = bool(result.get("has_more_before", False))
+            return False
+        self._message_batch = combined
+        old_cards = list(self._batch_cards)
+        self._batch_cards = [None] * prepend_count + old_cards
+        self._build_user_prefix_cache()
+        self._batch_placeholders = {
+            index + prepend_count: widget for index, widget in self._batch_placeholders.items()
+        }
+        self._batch_placeholder_overhead = {
+            index + prepend_count: value for index, value in self._batch_placeholder_overhead.items()
+        }
+        self._visible_batch_start = old_start + prepend_count
+        self._visible_batch_end += prepend_count
+        self._history_loaded_start = int(result.get("start_index", 0) or 0)
+        self._history_has_more_before = bool(result.get("has_more_before", self._history_loaded_start > 0))
+        self._prepend_history_batches(old_start, old_start + prepend_count, max(1, self.chat_scroll_area.viewport().height()))
+        return True
+
     def _has_more_history_batches(self) -> bool:
-        return self._visible_batch_start > 0
+        return self._visible_batch_start > 0 or self._history_has_more_before
 
     def _load_more_history_batches(self):
         if self._is_loading_history_batches or not self._has_more_history_batches():
+            return
+        if self._visible_batch_start <= 0 and self._history_has_more_before:
+            self._is_loading_history_batches = True
+            try:
+                self._load_more_history_window()
+            finally:
+                self._is_loading_history_batches = False
+            QTimer.singleShot(0, self._recycle_lru_batches)
             return
         scroll_bar = self.chat_scroll_area.verticalScrollBar()
         top = scroll_bar.value()

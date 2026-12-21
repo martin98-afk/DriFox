@@ -1413,11 +1413,12 @@ class ServoView(QWidget):
                 # 保持第三方 receiver 与旧版测试替身的兼容性。
                 ref = receiver.receive(width, height)
             try:
+                stale = bool(self._last_resize) and (width, height) != self._last_resize[:2]
                 if (
                     self._frames_paused
                     or not self.isVisible()
                     or not self._last_resize
-                    or (width, height) != self._last_resize[:2]
+                    or (stale and not self._can_present_stale_frame(width, height))
                 ):
                     self._send("presented")
                     return
@@ -1429,6 +1430,17 @@ class ServoView(QWidget):
         except (ImportError, AttributeError, OSError, RuntimeError, ValueError) as exc:
             self._fallback_surface(exc)
             self._send("presented")
+
+    def _can_present_stale_frame(self, width, height) -> bool:
+        """resize 拖拽中到达的旧尺寸帧能否拉伸呈现。
+
+        全页视图（``_paint_y == 0``、无分段切带）把旧帧按当前尺寸缩放铺满，
+        拖动中内容即时跟随（时间列等右侧列不再等新帧才回位）；长卡片分段视图
+        的帧高随宽度变化，拉伸会错位，仍丢弃等匹配帧。
+        """
+        if self._paint_y or self.__dict__.get("_band_pending") is not None:
+            return False
+        return width >= 16 and height >= 16
 
     def _present_frame(
         self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None, *, surface=None
@@ -1443,7 +1455,14 @@ class ServoView(QWidget):
                 cover = page.__dict__.get("_history_cover") if page is not None else None
                 if cover is not None:
                     cover.hold_surface(self._surface_widget)
-            self._surface_widget.present(surface, width, height, self._paint_y)
+            last = self._last_resize
+            if last and (width, height) != last[:2]:
+                # 旧尺寸帧：按当前控件尺寸缩放铺满，跟随 resize 拖动。
+                self._surface_widget.present(
+                    surface, width, height, self._paint_y, self.width(), self._surface_height()
+                )
+            else:
+                self._surface_widget.present(surface, width, height, self._paint_y)
             self._image_y = self._paint_y
             if not self._image.isNull():
                 self._image = QImage()

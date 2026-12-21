@@ -66,12 +66,30 @@ def test_presented_only_after_blit(surface_view):
     assert view._image.isNull()
 
 
-@pytest.mark.parametrize("paused,width", [(True, 100), (False, 99)])
-def test_paused_or_resized_frame_drains_port_and_acks(surface_view, paused, width):
+def test_paused_frame_drains_port_and_acks(surface_view):
     view, calls = surface_view
-    view._frames_paused = paused
-    view._dispatch({"event": "surface_frame", "width": width, "height": 50})
-    assert calls == [("receive", width, 50), ("presented", {}), ("release", 42)]
+    view._frames_paused = True
+    view._dispatch({"event": "surface_frame", "width": 100, "height": 50})
+    assert calls == [("receive", 100, 50), ("presented", {}), ("release", 42)]
+
+def test_resized_frame_scales_to_current_view(surface_view):
+    """拖拽 resize 中到达的旧尺寸帧：全页视图按当前控件尺寸缩放呈现，不再丢弃。"""
+    view, calls = surface_view
+    view._dispatch({"event": "surface_frame", "width": 99, "height": 50})
+    assert calls == [
+        ("receive", 99, 50),
+        ("blit", 42, 99, 50, 0, view.width(), view.height()),
+        ("presented", {}),
+        ("display",),
+        ("release", 42),
+    ]
+
+def test_resized_frame_on_band_view_still_drains_port(surface_view):
+    """长卡片分段视图的帧高随宽度变化，旧尺寸帧拉伸会错位，仍丢弃等匹配帧。"""
+    view, calls = surface_view
+    view._paint_y = 700
+    view._dispatch({"event": "surface_frame", "width": 99, "height": 50})
+    assert calls == [("receive", 99, 50), ("presented", {}), ("release", 42)]
 
 
 def test_import_failure_restores_baseline_before_ack(surface_view):
@@ -99,3 +117,65 @@ def test_send_failure_has_no_frame_to_ack(surface_view):
     view, calls = surface_view
     view._dispatch({"event": "surface_failed"})
     assert calls == [("close",), ("remap",), ("surface_stream", {"service": None})]
+
+def test_blit_texture_scales_to_destination():
+    """共享纹理合成支持目标尺寸：源 100×50 铺到 200×100 的 FBO。"""
+    from app.widgets import servo_iosurface
+
+    blits = []
+
+    class FakeGL:
+        def glGenFramebuffers(self, count, out):
+            pass
+
+        def glBindFramebuffer(self, target, name):
+            pass
+
+        def glFramebufferTexture2D(self, target, attachment, texture_target, texture, level):
+            pass
+
+        def glCheckFramebufferStatus(self, target):
+            return 0x8CD5
+
+        def glDeleteFramebuffers(self, count, out):
+            pass
+
+        def glDisable(self, cap):
+            pass
+
+        def glBlitFramebuffer(self, *args):
+            blits.append(args)
+
+        def glFinish(self):
+            pass
+
+        def glGetError(self):
+            return 0
+
+    servo_iosurface._blit_texture(7, 100, 50, 1, 0x0DE1, FakeGL(), 200, 100)
+    assert blits == [(0, 0, 100, 50, 0, 0, 200, 100, 0x4000, 0x2600)]
+
+def test_surface_widget_present_scales_to_target(qtbot, monkeypatch):
+    """旧尺寸帧：控件铺到目标逻辑尺寸，合成按目标物理尺寸缩放。"""
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets import servo_iosurface
+
+    parent = QWidget()
+    parent._transparent = False
+    qtbot.addWidget(parent)
+    widget = servo_iosurface.SurfaceWidget(parent)
+    calls = []
+    monkeypatch.setattr(widget, "isValid", lambda: True)
+    monkeypatch.setattr(widget, "makeCurrent", lambda: None)
+    monkeypatch.setattr(widget, "doneCurrent", lambda: None)
+    monkeypatch.setattr(widget, "update", lambda: None)
+    monkeypatch.setattr(widget, "show", lambda: None)
+    monkeypatch.setattr(
+        servo_iosurface, "blit_surface", lambda *args: calls.append(args)
+    )
+    ratio = widget.devicePixelRatioF()
+    widget.present(42, 200, 100, 0, 300, 150)
+    assert (widget.width(), widget.height()) == (300, 150)
+    assert calls == [
+        (42, 200, 100, widget.defaultFramebufferObject(), round(300 * ratio), round(150 * ratio))
+    ]

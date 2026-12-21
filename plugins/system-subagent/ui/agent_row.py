@@ -102,6 +102,7 @@ class AgentTaskRow(QFrame):
         self._is_finished = False
         self._is_expanded = False
         self._context_info = ""  # 上下文用量信息（如 token 数）
+        self._delivery_status = ""
 
         # 旋转图标（浅色主题时叠加半透明黑色以适配亮背景）
         self._rotating_icon = RotatingIcon(":/icons/执行中.svg", size=16, parent=self)
@@ -426,14 +427,25 @@ class AgentTaskRow(QFrame):
         self.status_label.setText(text)
         self.status_label.setVisible(bool(text))
 
+    def status_hint(self) -> str:
+        """返回当前阶段或重试提示，供桥接迁移和测试读取。"""
+        return self.status_label.text()
+
+    def set_delivery_status(self, text: str):
+        """设置完成后的投递状态，完成行也允许更新。"""
+        text = (text or "").replace("\r", " ").replace("\n", " ").strip()
+        self._delivery_status = text
+        self.status_label.setText(text)
+        self.status_label.setVisible(bool(text))
+
     def finish(self, success: bool = True):
         """标记任务完成（正常完成或中止）"""
         if self._is_finished:
             return
         self.is_running = False
         self._is_finished = True
-        self.status_label.setText("")
-        self.status_label.setVisible(False)
+        self.status_label.setText(self._delivery_status)
+        self.status_label.setVisible(bool(self._delivery_status))
         self.update_elapsed()
         self._rotating_icon.setVisible(False)
 

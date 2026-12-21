@@ -350,6 +350,7 @@ class SubAgentManager(QObject):
     _dispatch_requested = pyqtSignal(object, object)
     task_started = pyqtSignal(str, str, str)  # task_id, agent_name, task_description
     task_finished = pyqtSignal(str, str)  # task_id, result
+    delivery_status = pyqtSignal(str, str)  # task_id, status
     batch_finished = pyqtSignal(str, int)  # callback_content, failed（批次全部完成时触发）
     # ★ T24：子智能体 ask 权限请求转发（window_id, task_id, tool_name, arguments）→ 主线程弹窗
     permission_requested = pyqtSignal(str, str, str, dict)
@@ -833,7 +834,7 @@ class SubAgentManager(QObject):
 
     def _dispatch_result_injection(
         self, task_id: str, result: str, success: bool, agent_name: str, task_description: str, session_id: str = ""
-    ) -> None:
+    ) -> bool:
         """单条结果经插件注入器发送。
 
         mode=hook：流式中经 mailbox hook 通道静默注入当前对话上下文（不打断）。
@@ -843,7 +844,7 @@ class SubAgentManager(QObject):
         injector = self._resolve_result_injector()
         send = self._get_session_send()
         if injector is None or send is None:
-            return
+            return False
         # 结果注入也使用可靠投递 ID。能力层只有在携带目标 session_id 时
         # 才允许 event_id 投递，避免子代理结果被当成普通用户轮次。
         # [统一会话] 目标会话取任务锁定的 session_id（并发对话下任务完成时窗口可能已切到
@@ -866,8 +867,9 @@ class SubAgentManager(QObject):
             delivered = injector(send_result, task_id, result, success, agent_name, task_description, mode="hook")
         except Exception as e:  # noqa: BLE001 - 插件异常不拖垮完成链
             logger.warning(f"[SubAgentManager] 注入器异常: {e}")
-            return
+            return False
         logger.debug(f"[SubAgentManager] 结果注入: task_id={task_id[:12]}, delivered={delivered}")
+        return bool(delivered)
 
     def _on_executor_error(self, task_id: str, error: str):
         """executor error 出口统一结算。
@@ -931,9 +933,12 @@ class SubAgentManager(QObject):
         # 也必须投回它自己的会话（expected_session_id 路由），不能丢失。
         if not self.thread_store or not source_session:
             label = getattr(executor, "display_name", "") or archived.get("display_name") or agent_name
-            self._dispatch_result_injection(
+            delivered = self._dispatch_result_injection(
                 task_id, inject_body, success, label, task_description, session_id=source_session
             )
+            self.delivery_status.emit(task_id, "已自动投递" if delivered else "等待投递")
+        else:
+            self.delivery_status.emit(task_id, "已进入投递队列")
 
         # 批次计数与全完成判定
         self._batch_completed += 1

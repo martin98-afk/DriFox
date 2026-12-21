@@ -208,6 +208,12 @@ class SubAgentRunPanel(QWidget):
         if row is not None:
             row.set_status_hint(text)
 
+    def set_task_delivery_status(self, task_id: str, text: str) -> None:
+        """设置已完成任务的结果投递状态。"""
+        row = self._rows.get(task_id)
+        if row is not None:
+            row.set_delivery_status(text)
+
     def set_task_model(self, task_id: str, model_name: str) -> None:
         """运行中补设模型名（派发时还拿不到配置的场景）。"""
         row = self._rows.get(task_id)

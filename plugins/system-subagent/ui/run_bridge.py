@@ -30,6 +30,14 @@ _HEARTBEAT_MS = 1000
 # 跨会话完成态保留上限：等窗口切回任务所属会话后补投影收尾，防无限累积
 _MAX_RETAINED_FINISHED = 64
 
+_PHASE_LABELS = {
+    "compacting": "正在整理上下文",
+    "waiting_model": "等待模型响应",
+    "generating": "模型输出中",
+    "planning_tools": "正在准备工具",
+    "running_tools": "正在执行工具",
+}
+
 
 def _alive(widget: Any) -> bool:
     """widget 是否存活（已 deleteLater 的 wrapper 一律按不存活处理）"""
@@ -195,6 +203,12 @@ class SubAgentRunBridge(QObject):
             manager.task_finished,
             lambda tid, result, _wid=window_id: self._on_task_finished(_wid, tid, result),
         )
+        delivery_signal = getattr(manager, "delivery_status", None)
+        if delivery_signal is not None:
+            _connect(
+                delivery_signal,
+                lambda tid, status, _wid=window_id: self._on_delivery_status(_wid, tid, status),
+            )
         self._bindings[window_id] = binding
         logger.debug(f"[system-subagent] 运行面板已绑定窗口 {window_id}")
 
@@ -243,6 +257,9 @@ class SubAgentRunBridge(QObject):
             "context": "",
             "finished": False,
             "success": True,
+            "phase": "",
+            "phase_detail": "",
+            "status": "",
             # 计时基线（优先 executor 真起点）：迁卡后新行按此回拨，耗时连续不归零
             "started_at": float(getattr(executor, "start_time", None) or time.time()),
         }
@@ -266,6 +283,14 @@ class SubAgentRunBridge(QObject):
                     lambda tid, msg, _wid=window_id: self._on_retry_status(_wid, tid, msg)
                 )
             except (RuntimeError, TypeError):
+                pass
+            try:
+                executor.activity_updated.connect(
+                    lambda tid, phase, detail, _wid=window_id: self._on_activity_updated(
+                        _wid, tid, phase, detail
+                    )
+                )
+            except (RuntimeError, TypeError, AttributeError):
                 pass
 
         self._project(window_id, task_id)
@@ -301,10 +326,34 @@ class SubAgentRunBridge(QObject):
         重试期间主线程收不到其他事件，行内只剩计时器在动；把状态写出来
         才能区分「真在跑」和「在退避等待」。
         """
+        rec = self._tasks.get(task_id)
+        if rec is not None:
+            rec["status"] = message or ""
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
             try:
                 panel.set_task_status(task_id, message)
+            except (RuntimeError, AttributeError):
+                pass
+
+    def _on_activity_updated(self, window_id: str, task_id: str, phase: str, detail: str) -> None:
+        """执行器阶段 → 面板行状态，阶段文案比单一旋转图标更可观察。"""
+        rec = self._tasks.get(task_id)
+        if rec is None:
+            return
+        phase = str(phase or "").strip()
+        detail = str(detail or "").replace("\r", " ").replace("\n", " ").strip()
+        rec["phase"] = phase
+        rec["phase_detail"] = detail
+        # 重试文案优先保留，下一次阶段事件再恢复正常阶段提示。
+        text = _PHASE_LABELS.get(phase, phase or "运行中")
+        if detail:
+            text = f"{text} · {detail}"
+        rec["status"] = text
+        panel = self._panel_or_project(window_id, task_id)
+        if panel is not None:
+            try:
+                panel.set_task_status(task_id, text)
             except (RuntimeError, AttributeError):
                 pass
 
@@ -338,6 +387,14 @@ class SubAgentRunBridge(QObject):
         finished_ids = [tid for tid, r in self._tasks.items() if r.get("finished")]
         while len(finished_ids) > _MAX_RETAINED_FINISHED:
             self._tasks.pop(finished_ids.pop(0), None)
+
+    def _on_delivery_status(self, window_id: str, task_id: str, status: str) -> None:
+        panel = self._panel(window_id)
+        if panel is not None:
+            try:
+                panel.set_task_delivery_status(task_id, status)
+            except (RuntimeError, AttributeError):
+                pass
 
     # ── 投影 ──
 
@@ -452,6 +509,8 @@ class SubAgentRunBridge(QObject):
                 panel.set_task_tool_count(task_id, rec["tool_count"])
             if rec["context"]:
                 panel.set_task_context(task_id, rec["context"])
+            if rec.get("status"):
+                panel.set_task_status(task_id, rec["status"])
             if rec["finished"]:
                 panel.finish_task(task_id, rec["success"])
         except (RuntimeError, AttributeError) as e:

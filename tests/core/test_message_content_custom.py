@@ -36,6 +36,25 @@ def test_inactive_compaction_checkpoint_adds_no_history_card():
     assert batches[0][0]["content"] == "hello"
 
 
+def test_compaction_record_distinguishes_summary_and_physical_tool_clips():
+    batches = group_messages_for_display(
+        [{"role": "user", "content": "继续"}],
+        compaction_cache={
+            "active": True,
+            "summary_message": {"content": "模型保留的目标"},
+            "state": {"summarized_count": 4, "note": "会话压缩 · 模型摘要"},
+            "clips": {"limits": [[3, 100], [5, 200]]},
+            "pipeline_stats": [{"label": "工具结果截断", "saved_tokens": 300, "note": "按预算保留"}],
+        },
+    )
+
+    content = batches[0][0]["content"]
+    assert "模型摘要" in content
+    assert "截断 2 个工具结果" in content
+    assert "处理步骤" in content
+    assert "节省 300 tokens" in content
+
+
 def test_tool_call_reasoning_content_is_preserved_when_explicitly_empty():
     messages = [
         {

@@ -1477,11 +1477,38 @@ def group_messages_for_display(
             else "本地摘录" if has_summary else "仅保留近期上下文"
         )
         compacted_count = max(0, int(state.get("summarized_count", 0) or 0))
-        label = f"上下文压缩记录 · {summary_kind} · 收纳 {compacted_count} 条旧消息"
-        body = html.escape(summary.strip()) if has_summary else "未生成摘要正文，本次只调整了历史消息保留窗口。"
+        clips = (compaction_cache or {}).get("clips") or {}
+        clip_limits = clips.get("limits") if isinstance(clips, dict) else []
+        clip_count = len(clip_limits) if isinstance(clip_limits, list) else 0
+        pipeline_stats = (compaction_cache or {}).get("pipeline_stats") or []
+        label_parts = ["上下文处理记录", summary_kind]
+        if compacted_count:
+            label_parts.append(f"收纳 {compacted_count} 条旧消息")
+        if clip_count:
+            label_parts.append(f"截断 {clip_count} 个工具结果")
+        label = " · ".join(label_parts)
+        body_parts = []
+        if has_summary:
+            body_parts.append(f"<h4>摘要正文</h4><pre>{html.escape(summary.strip())}</pre>")
+        else:
+            body_parts.append("<p>未生成模型摘要，本次只调整了历史消息保留窗口。</p>")
+        if clip_count:
+            body_parts.append(f"<p>物理工具结果截断：{clip_count} 个结果按预算保留首尾内容。</p>")
+        if pipeline_stats:
+            rows = []
+            for stat in pipeline_stats:
+                if not isinstance(stat, dict):
+                    continue
+                name = html.escape(str(stat.get("label") or stat.get("tier_id") or "处理步骤"))
+                saved = int(stat.get("saved_tokens", 0) or 0)
+                note = html.escape(str(stat.get("note") or ""))
+                suffix = f"，节省 {saved:,} tokens" if saved > 0 else ""
+                rows.append(f"<li>{name}{suffix}{(' · ' + note) if note else ''}</li>")
+            if rows:
+                body_parts.append("<h4>处理步骤</h4><ul>" + "".join(rows) + "</ul>")
+        body = "".join(body_parts)
         details = (
-            f'<details class="dfx-compaction-record"><summary>{html.escape(label)} · 查看结果</summary><pre>'
-            f"{body}</pre></details>"
+            f'<details class="dfx-compaction-record"><summary>{html.escape(label)} · 查看结果</summary>{body}</details>'
         )
         batches.append(
             [

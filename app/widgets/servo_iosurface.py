@@ -268,12 +268,18 @@ _COLOR_ATTACHMENT = 0x8CE0
 _FRAMEBUFFER_COMPLETE = 0x8CD5
 
 
-def blit_surface(ref, width, height, target):
-    """把共享纹理直接复制到 Qt 的持久 FBO。两端均使用 GL 左下原点。"""
+def blit_surface(ref, width, height, target, dst_width=None, dst_height=None):
+    """把共享纹理复制到 Qt 的持久 FBO。两端均使用 GL 左下原点。
+
+    dst_width/dst_height 缺省时 1:1 复制；给出时按目标尺寸缩放铺满（resize 拖拽中
+    旧尺寸帧跟随当前控件宽度，避免等到新帧才刷新）。
+    """
     if isinstance(ref, _WindowsSurface):
-        return _blit_windows(ref, width, height, target)
+        return _blit_windows(ref, width, height, target, dst_width, dst_height)
     if isinstance(ref, _LinuxSurface):
-        return _blit_linux(ref, width, height, target)
+        return _blit_linux(ref, width, height, target, dst_width, dst_height)
+    dst_width = width if dst_width is None else int(dst_width)
+    dst_height = height if dst_height is None else int(dst_height)
     context = _gl.CGLGetCurrentContext()
     if not context or not target:
         raise OSError("Qt OpenGL 上下文不可用")
@@ -291,7 +297,7 @@ def blit_surface(ref, width, height, target):
             raise OSError("共享纹理帧缓冲不可读")
         _gl.glBindFramebufferEXT(_DRAW_FRAMEBUFFER, target)
         _gl.glDisable(0x0C11)  # GL_SCISSOR_TEST
-        _gl.glBlitFramebufferEXT(0, 0, width, height, 0, 0, width, height, 0x4000, 0x2600)
+        _gl.glBlitFramebufferEXT(0, 0, width, height, 0, 0, dst_width, dst_height, 0x4000, 0x2600)
         # Qt 后续重绘只读取自己的 FBO。确认 GPU 已经用完共享表面后才能回执。
         _gl.glFinish()
         if error := _gl.glGetError():
@@ -309,7 +315,9 @@ def _load_gl(name):
     return getattr(gl, name, None) or getattr(gl, name + "ANGLE", None)
 
 
-def _blit_texture(texture, width, height, target, texture_target, gl):
+def _blit_texture(texture, width, height, target, texture_target, gl, dst_width=None, dst_height=None):
+    dst_width = width if dst_width is None else int(dst_width)
+    dst_height = height if dst_height is None else int(dst_height)
     source = c.c_uint()
     gen_framebuffers = getattr(gl, "glGenFramebuffers", None) or getattr(gl, "glGenFramebuffersEXT", None)
     bind_framebuffer = getattr(gl, "glBindFramebuffer", None) or getattr(gl, "glBindFramebufferEXT", None)
@@ -329,7 +337,7 @@ def _blit_texture(texture, width, height, target, texture_target, gl):
         blit = getattr(gl, "glBlitFramebuffer", None) or getattr(gl, "glBlitFramebufferANGLE", None)
         if blit is None:
             raise OSError("Qt OpenGL 没有 framebuffer blit 扩展")
-        blit(0, 0, width, height, 0, 0, width, height, 0x4000, 0x2600)
+        blit(0, 0, width, height, 0, 0, dst_width, dst_height, 0x4000, 0x2600)
         gl.glFinish()
         if gl.glGetError():
             raise OSError("共享纹理合成失败")
@@ -338,7 +346,7 @@ def _blit_texture(texture, width, height, target, texture_target, gl):
         delete_framebuffers(1, c.byref(source))
 
 
-def _blit_windows(ref, width, height, target):
+def _blit_windows(ref, width, height, target, dst_width=None, dst_height=None):
     egl = ref.receiver._egl
     gl = c.WinDLL("libGLESv2.dll")
     texture = c.c_uint()
@@ -347,14 +355,14 @@ def _blit_windows(ref, width, height, target):
         gl.glBindTexture(0x0DE1, texture.value)
         if not egl.eglBindTexImage(ref.receiver._display, ref.surface, 0x305B):
             raise OSError("ANGLE 无法绑定共享 surface")
-        _blit_texture(texture.value, width, height, target, 0x0DE1, gl)
+        _blit_texture(texture.value, width, height, target, 0x0DE1, gl, dst_width, dst_height)
         egl.eglReleaseTexImage(ref.receiver._display, ref.surface, 0x305B)
     finally:
         gl.glBindTexture(0x0DE1, 0)
         gl.glDeleteTextures(1, c.byref(texture))
 
 
-def _blit_linux(ref, width, height, target):
+def _blit_linux(ref, width, height, target, dst_width=None, dst_height=None):
     egl = c.CDLL("libEGL.so.1")
     egl.eglGetCurrentDisplay.restype = c.c_void_p
     egl.eglGetProcAddress.restype = c.c_void_p
@@ -395,7 +403,7 @@ def _blit_linux(ref, width, height, target):
     try:
         gl.glBindTexture(0x0DE1, texture.value)
         target_image(0x0DE1, image)
-        _blit_texture(texture.value, width, height, target, 0x0DE1, gl)
+        _blit_texture(texture.value, width, height, target, 0x0DE1, gl, dst_width, dst_height)
     finally:
         gl.glBindTexture(0x0DE1, 0)
         gl.glDeleteTextures(1, c.byref(texture))
@@ -417,15 +425,22 @@ class SurfaceWidget(QOpenGLWidget):
         self.setFormat(fmt)
         self.lower()
 
-    def present(self, ref, width, height, y):
+    def present(self, ref, width, height, y, target_width=None, target_height=None):
         ratio = self.devicePixelRatioF()
-        self.setGeometry(0, y, round(width / ratio), round(height / ratio))
+        logical_w, logical_h = round(width / ratio), round(height / ratio)
+        if target_width is not None and target_height is not None:
+            # 旧尺寸帧：控件铺到目标尺寸，合成时缩放，拖动中内容即时跟随。
+            logical_w, logical_h = int(target_width), int(target_height)
+        self.setGeometry(0, y, logical_w, logical_h)
         self.show()
         if not self.isValid():
             raise OSError("Qt 无法初始化 OpenGL 控件")
         self.makeCurrent()
         try:
-            blit_surface(ref, width, height, self.defaultFramebufferObject())
+            blit_surface(
+                ref, width, height, self.defaultFramebufferObject(),
+                round(logical_w * ratio), round(logical_h * ratio),
+            )
         finally:
             self.doneCurrent()
         self.update()
