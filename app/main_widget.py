@@ -4071,23 +4071,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if bar is not None:
             bar.hide()
         self._message_search_query = ""
-        self._message_search_hit_batches = []
+        self._message_search_hits = []
         self._message_search_hit_index = -1
+        self._message_search_active_card = None
         self._apply_message_search_highlight("")
 
     def _on_message_search_query(self, query: str):
-        from app.widgets.message_search import count_query_matches, searchable_message_text
+        from app.widgets.message_search import collect_message_search_hits
 
         query = str(query or "").strip()
         self._message_search_query = query
-        self._message_search_hit_batches = []
-        total = 0
-        for batch_index, batch in enumerate(getattr(self, "_message_batch", ())):
-            batch_count = sum(count_query_matches(searchable_message_text(message), query) for message in batch)
-            if batch_count:
-                self._message_search_hit_batches.append(batch_index)
-                total += batch_count
+        self._message_search_hits = collect_message_search_hits(getattr(self, "_message_batch", []), query)
+        total = len(self._message_search_hits)
         self._message_search_hit_index = -1
+        self._message_search_active_card = None
         bar = getattr(self, "_message_search_bar", None)
         if bar is not None:
             if query:
@@ -4095,7 +4092,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             else:
                 bar.result_label.clear()
         self._apply_message_search_highlight(query)
-        if query and self._message_search_hit_batches:
+        if total:
             self._navigate_message_search(1)
 
     def _apply_message_search_highlight(self, query: str, *, scroll: bool = False):
@@ -4107,29 +4104,58 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     continue
 
     def _navigate_message_search(self, direction: int = 1):
-        hits = getattr(self, "_message_search_hit_batches", []) or []
+        hits = getattr(self, "_message_search_hits", [])
         if not hits:
             return
-        current = getattr(self, "_message_search_hit_index", -1)
+        current = self._message_search_hit_index
         self._message_search_hit_index = (current + (1 if direction >= 0 else -1)) % len(hits)
-        batch_index = hits[self._message_search_hit_index]
-        self._scroll_to_batch_index(batch_index)
-        cards = self._batch_cards[batch_index] if batch_index < len(self._batch_cards) else None
-        query = getattr(self, "_message_search_query", "")
-        focused = False
-        for card in cards or ():
+        batch_index, message_index, occurrence = hits[self._message_search_hit_index]
+        bar = getattr(self, "_message_search_bar", None)
+        if bar is not None:
+            bar.set_result_count(len(hits), self._message_search_hit_index + 1)
+        if batch_index >= len(self._batch_cards) or batch_index >= len(self._message_batch):
+            return
+        batch = self._message_batch[batch_index]
+        if message_index >= len(batch):
+            return
+        role = "user" if batch[message_index].get("role") == "user" else "assistant"
+        if self._batch_cards[batch_index] is None:
+            self._restore_batch_ui(batch_index)
+        cards = self._batch_cards[batch_index] or ()
+        target = next((card for card in cards if card.role == role), None)
+        if target is None:
+            if role == "user":
+                self._scroll_to_batch_index(batch_index)
+            return
+        query = self._message_search_query
+        previous = getattr(self, "_message_search_active_card", None)
+        if previous is not None and previous is not target:
             try:
-                viewer = getattr(card, "viewer", None)
-                text = ""
-                if viewer is not None and hasattr(viewer, "get_plain_text"):
-                    text = viewer.get_plain_text()
-                elif viewer is not None:
-                    text = str(getattr(viewer, "_markdown_text", "") or "")
-                if not focused and query.casefold() in text.casefold():
-                    card.apply_search_highlight(query, scroll=True)
-                    focused = True
-            except (AttributeError, RuntimeError):
-                continue
+                previous.apply_search_highlight(query)
+            except RuntimeError:
+                pass  # 已被虚拟滚动回收
+        self._message_search_active_card = target
+        self._start_question_card_jump(target, offset=60)
+        target.ensure_rendered()
+        hit_message = batch[message_index]
+        tool_call_id = hit_message.get("tool_call_id") if hit_message.get("role") == "tool" else None
+        target.apply_search_highlight(
+            query, scroll=True, occurrence_index=occurrence, tool_call_id=tool_call_id,
+            on_position=lambda y, jump_target=target: self._position_search_match(jump_target, y),
+        )
+
+    def _position_search_match(self, card, y):
+        if card is not self.__dict__.get("_message_search_active_card"):
+            return
+        try:
+            from PyQt5.QtCore import QPoint
+
+            offset = self.chat_container.mapFromGlobal(card.mapToGlobal(QPoint(0, 0))).y() + int(y)
+            target = max(0, min(self.chat_scroll_area.verticalScrollBar().maximum(), offset - 80))
+            with self._programmatic_scroll():
+                self.chat_scroll_area.verticalScrollBar().setValue(target)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
 
     def _clear_command_shortcuts(self):
         """清空本实例对命令快捷键的引用
@@ -12802,8 +12828,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if self.__dict__.get("_displayed_session_id") not in (None, session.session_id):
             self.__dict__["_message_search_query"] = ""
-            self.__dict__["_message_search_hit_batches"] = []
+            self.__dict__["_message_search_hits"] = []
             self.__dict__["_message_search_hit_index"] = -1
+            self.__dict__["_message_search_active_card"] = None
             search_bar = self.__dict__.get("_message_search_bar")
             if search_bar is not None:
                 search_bar.input.clear()

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, cast
 
 from PyQt5.QtCore import QEvent, pyqtSignal, Qt
@@ -30,18 +31,24 @@ def searchable_message_text(message: dict[str, Any]) -> str:
 
 def count_query_matches(text: str, query: str) -> int:
     """统计不重叠的大小写不敏感命中数。"""
-    needle = str(query or "").casefold()
-    haystack = str(text or "").casefold()
-    if not needle:
-        return 0
-    count = 0
-    start = 0
-    while True:
-        index = haystack.find(needle, start)
-        if index < 0:
-            return count
-        count += 1
-        start = index + len(needle)
+    return str(text or "").casefold().count(query.casefold()) if query else 0
+
+
+def collect_message_search_hits(batches: list, query: str) -> list[tuple[int, int, int]]:
+    """返回批次、消息下标及卡片正文内的匹配序号。每个工具结果独立计数。"""
+    if not query:
+        return []
+    hits = []
+    for batch_index, batch in enumerate(batches or []):
+        offset = 0
+        for message_index, message in enumerate(batch or []):
+            count = count_query_matches(searchable_message_text(message), query)
+            is_tool = message.get("role") == "tool"
+            start = 0 if is_tool else offset
+            hits.extend((batch_index, message_index, start + i) for i in range(count))
+            if not is_tool:
+                offset += count
+    return hits
 
 
 class MessageSearchBar(QFrame):
@@ -134,3 +141,112 @@ class MessageSearchBar(QFrame):
             "QPushButton { border: none; border-radius: 5px; padding: 0; }"
             f"QPushButton:hover {{ background: {Colors.HOVER_BG}; }}"
         )
+
+
+
+def search_highlight_script(query: str, index: int, tool_call_id: str | int | None = None) -> str:
+    return f"{_SEARCH_JS}({json.dumps(query)}, {index}, {json.dumps(tool_call_id)})"
+
+
+_SEARCH_JS = r"""((q, index, toolId) => {
+    const root = document.body;
+    if (!root) return null;
+    const parents = new Set();
+    for (const mark of root.querySelectorAll('mark.dfx-find-hit')) {
+        parents.add(mark.parentNode);
+        mark.replaceWith(...mark.childNodes);
+    }
+    parents.forEach(parent => parent.normalize());
+    if (!q) return null;
+
+    function reveal(element) {
+        const panel = element.closest('.dfx-group-body');
+        if (panel && panel.hasAttribute('data-group-hidden')) {
+            const button = panel.previousElementSibling;
+            const root = document.getElementById('content-placeholder');
+            button?.setAttribute('aria-expanded', 'true');
+            root?._groupOverrides?.set(button?.dataset.groupStart, true);
+            panel.removeAttribute('data-group-hidden');
+            if (panel.hasAttribute('data-live')) window._requestLazyToolBodiesIn?.(panel);
+        }
+        const section = element.closest('#tool-section');
+        if (section) {
+            section.dataset.collapsed = 'false';
+            document.getElementById('tool-separator')?.setAttribute('aria-expanded', 'true');
+        }
+        for (let el = element; el; el = el.parentElement) {
+            if (el.tagName === 'DETAILS') el.open = true;
+            if (!el.matches('.cm-collapsible')) continue;
+            if (typeof syncExpandedAttrs === 'function') syncExpandedAttrs(el, true);
+            else el.dataset.expanded = 'true';
+            const body = el.querySelector('.cm-collapsible__body');
+            if (body) Object.assign(body.style, {height: 'auto', opacity: '1', overflow: ''});
+        }
+        if (typeof reportGroupHeightAfterLayout === 'function') reportGroupHeightAfterLayout();
+    }
+
+    let target = null;
+    if (index >= 0 && toolId !== null) {
+        const tools = Array.from(root.querySelectorAll('.tool-block'));
+        target = typeof toolId === 'number' ? tools[toolId] : tools.find(el => el.dataset.toolCallId === toolId);
+        if (!target) return null;
+        reveal(target);
+        if (target.dataset.lazyBody === '1') {
+            window._requestToolBodyFor?.(target, true);
+            return null;
+        }
+    }
+
+    // 同一个段落内允许跨链接、强调和代码着色节点，块之间不能拼出命中。
+    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node, lastBlock, text = '';
+    const parts = [];
+    while ((node = walker.nextNode())) {
+        const parent = node.parentElement;
+        if (!parent || parent.closest('script,style,button,textarea,input,summary,.tool-block__header,.args-key,[aria-hidden="true"]')) continue;
+        const tool = parent.closest('.tool-block');
+        if (tool && tool.querySelector('.result-row') && !parent.closest('.result-row')) continue;
+        if (parent.matches('.result-row .args-value') && parent.querySelector('details')) continue;
+        const block = parent.closest('p,div,li,td,th,pre,h1,h2,h3,h4,h5,h6,blockquote');
+        if (block !== lastBlock) text += '\n';
+        lastBlock = block;
+        parts.push({node, start: text.length, eligible: tool === target});
+        text += node.data;
+    }
+
+    // 每个文本节点独立替换，避免 Range.extractContents 拆开链接、丢失事件监听器。
+    let count = 0, active = null, match = re.exec(text);
+    for (const {node, start, eligible} of parts) {
+        const end = start + node.length;
+        if (!match) break;
+        if (match.index >= end) continue;
+        const fragment = document.createDocumentFragment();
+        let pos = 0;
+        while (match && match.index < end) {
+            const from = Math.max(0, match.index - start);
+            const to = Math.min(node.length, re.lastIndex - start);
+            if (from > pos) fragment.append(node.data.slice(pos, from));
+            const mark = document.createElement('mark');
+            mark.className = 'dfx-find-hit';
+            mark.textContent = node.data.slice(from, to);
+            mark.style.background = eligible && count === index ? '#ffad42' : '#ffe08a';
+            mark.style.color = '#1f2937';
+            if (eligible && count === index) {
+                mark.dataset.dfxFindActive = 'true';
+                if (!active) active = mark;
+            }
+            fragment.append(mark);
+            pos = to;
+            if (re.lastIndex > end) break;
+            if (eligible) count++;
+            match = re.exec(text);
+        }
+        if (pos < node.length) fragment.append(node.data.slice(pos));
+        node.replaceWith(fragment);
+    }
+    if (!active) return null;
+    reveal(active);
+    active.scrollIntoView?.({block: 'center'});
+    return active.getBoundingClientRect().top;
+})"""

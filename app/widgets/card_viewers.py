@@ -13988,6 +13988,10 @@ class PlainTextViewer(QWidget):
         vp_w = self.text_edit.viewport().width()
         if vp_w <= 20:
             return False  # 未布局/隐藏态，显示文档排版宽不可信
+        # 滚动条可见 → viewport 被占 6px，显示文档按窄宽排版的高度偏大（自锁态），
+        # 回退全量路径按无滚动条宽重测并同步策略（真超高由全量 tall_cap 快速路径接管）
+        if self.text_edit.verticalScrollBar().isVisible():
+            return False
         doc_h = self.text_edit.document().documentLayout().documentSize().height()
         if doc_h <= 0:
             return False
@@ -13998,7 +14002,30 @@ class PlainTextViewer(QWidget):
         if self.height() != h:
             self.setFixedSize(base_w, h)
             self.contentHeightChanged.emit(h)
+        self._sync_scrollbar_policy(h)
         return True
+
+    def _sync_scrollbar_policy(self, h: int) -> None:
+        """按定型高度同步内滚条策略，打破「滚动条占位 → 视口变窄 → 多折行 → 自锁」。
+
+        QTextEdit 的滚动条显隐与排版宽互为因果：隐藏态/旧窄宽排版残留时文档虚高，
+        显示后 QTextEdit 先按「有滚动条」占位 6px 再重排 → 多折一行 → 仍溢出 →
+        滚动条不再消失（实测 fuzz seed=138：h=95 需求 2 行，自锁后文档 3 行溢出 21px）。
+        高度定型口径（_update_height / _try_incremental_height）本就按无滚动条宽测量，
+        h < MAX_HEIGHT 时内容必然放得下 → 强制 AlwaysOff 让 viewport 恢复全宽，
+        QTextEdit 按全宽重排后文档高度回到测量值；仅撞限高才需要 AsNeeded 内滚。
+        """
+        te = self.text_edit
+        if te is None:
+            return
+        try:
+            if sip.isdeleted(te):
+                return
+        except RuntimeError:
+            return
+        want = Qt.ScrollBarAsNeeded if h >= self.MAX_HEIGHT else Qt.ScrollBarAlwaysOff
+        if te.verticalScrollBarPolicy() != want:
+            te.setVerticalScrollBarPolicy(want)
 
     def _update_height(self, incremental: bool = False):
         """宽度自适应 + 高度重算：气泡按未换行理想宽度收缩，不占满整行"""
@@ -14021,6 +14048,7 @@ class PlainTextViewer(QWidget):
                 if self.width() != cap or self.height() != self.MAX_HEIGHT:
                     self.setFixedSize(cap, self.MAX_HEIGHT)
                     self.contentHeightChanged.emit(self.MAX_HEIGHT)
+                self._sync_scrollbar_policy(self.MAX_HEIGHT)
                 return
         elif len(self._text) >= self._definitely_tall_chars():
             # [PERF] 宽度上限尚未注入（cap=初始未限宽态）时的超长文本快速路径。
@@ -14034,6 +14062,7 @@ class PlainTextViewer(QWidget):
             if self.height() != self.MAX_HEIGHT:
                 self.setFixedSize(max(self.width(), 60), self.MAX_HEIGHT)
                 self.contentHeightChanged.emit(self.MAX_HEIGHT)
+            self._sync_scrollbar_policy(self.MAX_HEIGHT)
             return
 
         # 测量用独立同步文档：共享文档被 QTextEdit 钉在 viewport 宽且布局异步，
@@ -14109,6 +14138,9 @@ class PlainTextViewer(QWidget):
             self.setFixedSize(bubble_w, h)
             self._stream_base_w = bubble_w  # 宽度定型 → 流式增量高度基线就绪
             self.contentHeightChanged.emit(h)
+        # 尺寸未变也要同步策略：隐藏态/旧窄宽排版残留导致的自锁在显示后尺寸不变，
+        # 只有策略翻转才能让 viewport 恢复全宽并让 QTextEdit 按全宽重排。
+        self._sync_scrollbar_policy(h)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

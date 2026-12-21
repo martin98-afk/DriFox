@@ -4598,9 +4598,15 @@ class MessageCard(SimpleCardWidget):
             except (RuntimeError, TypeError):
                 pass
 
-    def apply_search_highlight(self, query: str, *, scroll: bool = False) -> int:
+    def apply_search_highlight(
+        self, query: str, *, scroll: bool = False, occurrence_index: int = 0,
+        tool_call_id: str | int | None = None, on_position=None,
+    ) -> int:
         """在当前卡片正文中高亮搜索词。网页正文通过 DOM，用户气泡使用选区。"""
         query = str(query or "").strip()
+        token = self._search_token = object()
+        if scroll and self.role == "user" and self.viewer is None:
+            self._ensure_user_viewer()
         viewer = getattr(self, "viewer", None)
         if viewer is None:
             return 0
@@ -4621,87 +4627,44 @@ class MessageCard(SimpleCardWidget):
                     selection.format = fmt
                     selections.append(selection)
                 if selections and scroll:
-                    edit.setTextCursor(selections[0].cursor)
+                    target = selections[min(max(0, occurrence_index), len(selections) - 1)]
+                    edit.setTextCursor(target.cursor)
                     edit.ensureCursorVisible()
             edit.setExtraSelections(selections)
             return len(selections)
-        if hasattr(viewer, "page") and viewer.page() is not None:
+        if not hasattr(viewer, "page"):
+            return 0
+        from app.widgets.message_search import search_highlight_script
+
+        script = search_highlight_script(query, occurrence_index if scroll else -1, tool_call_id)
+
+        def current():
+            return (self._search_token is token and self.viewer is viewer
+                    and not (isinstance(viewer, QObject) and sip.isdeleted(viewer)))
+
+        def run(remaining=20):
+            if not current():
+                return
+
+            def retry():
+                if remaining and query and current():
+                    QTimer.singleShot(100, lambda: run(remaining - 1))
+
+            def positioned(top):
+                if not current() or not scroll:
+                    return
+                if not isinstance(top, (int, float)):
+                    retry()
+                elif on_position:
+                    on_position(round(top * getattr(viewer, "zoomFactor", lambda: 1)()))
+
             if not getattr(viewer, "_is_js_ready", True):
-                self._pending_search_query = query
-                self._pending_search_scroll = bool(scroll)
-                retries = int(getattr(self, "_search_highlight_retries", 0) or 0)
-                if retries < 20:
-                    self._search_highlight_retries = retries + 1
-                    QTimer.singleShot(100, self._retry_search_highlight)
-                return 0
-            self._search_highlight_retries = 0
-            import json as std_json
+                retry()
+            elif (page := viewer.page()) is not None:
+                page.runJavaScript(script, positioned if scroll else None)
 
-            query_literal = std_json.dumps(query, ensure_ascii=False)
-            scroll_literal = "true" if scroll else "false"
-            script = f"""
-            (() => {{
-                const root = document.body;
-                if (!root) return 0;
-                for (const mark of Array.from(root.querySelectorAll('mark.dfx-find-hit'))) {{
-                    mark.replaceWith(document.createTextNode(mark.textContent || ''));
-                }}
-                const q = {query_literal};
-                if (!q) return 0;
-                const escaped = q.replace(/[.*+?^${{}}()|[\\]\\\\]/g, '\\\\$&');
-                const re = new RegExp(escaped, 'gi');
-                const nodes = [];
-                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-                let node;
-                while ((node = walker.nextNode())) {{
-                    const parent = node.parentElement;
-                    if (parent && !parent.closest('script,style,mark,button,textarea,input,[aria-hidden="true"]')) nodes.push(node);
-                }}
-                let count = 0;
-                let first = null;
-                for (const textNode of nodes) {{
-                    const text = textNode.nodeValue || '';
-                    re.lastIndex = 0;
-                    if (!re.test(text)) continue;
-                    re.lastIndex = 0;
-                    const fragment = document.createDocumentFragment();
-                    let last = 0;
-                    let match;
-                    while ((match = re.exec(text))) {{
-                        if (match.index > last) fragment.append(textNode.ownerDocument.createTextNode(text.slice(last, match.index)));
-                        const mark = document.createElement('mark');
-                        mark.className = 'dfx-find-hit';
-                        mark.textContent = match[0];
-                        mark.style.background = '#ffe08a';
-                        mark.style.color = '#1f2937';
-                        fragment.append(mark);
-                        if (!first) first = mark;
-                        count += 1;
-                        last = match.index + match[0].length;
-                    }}
-                    if (last < text.length) fragment.append(textNode.ownerDocument.createTextNode(text.slice(last)));
-                    textNode.parentNode.replaceChild(fragment, textNode);
-                }}
-                if ({scroll_literal} && first) first.scrollIntoView({{block: 'center', behavior: 'smooth'}});
-                return count;
-            }})()
-            """
-            try:
-                viewer.page().runJavaScript(script)
-            except RuntimeError:
-                pass
+        run()
         return 0
-
-    def _retry_search_highlight(self):
-        query = getattr(self, "_pending_search_query", "")
-        viewer = getattr(self, "viewer", None)
-        if not query or viewer is None:
-            return
-        if getattr(viewer, "_is_js_ready", True):
-            self.apply_search_highlight(query, scroll=bool(getattr(self, "_pending_search_scroll", False)))
-        elif int(getattr(self, "_search_highlight_retries", 0) or 0) < 20:
-            self._search_highlight_retries += 1
-            QTimer.singleShot(100, self._retry_search_highlight)
 
     def recyclable_for_pool(self) -> bool:
         """T-021：当前是否可被回收进池（隐藏/切 tab 触发的批量回收用）。
