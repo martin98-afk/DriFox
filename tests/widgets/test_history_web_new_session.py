@@ -52,3 +52,15 @@ def test_new_session_without_project_uses_session_new(monkeypatch):
 
     assert res == {"ok": True}
     assert calls == [("new",)]
+
+
+def test_new_temp_session_uses_capability(monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    calls = []
+    mapping = {"session.manage": {"new_temp": lambda: calls.append(("new_temp",)) or True}}
+    _patch_api(monkeypatch, web, mapping)
+
+    res = web.HistoryPage.rpc_new_temp_session(_page(web))
+
+    assert res == {"ok": True}
+    assert calls == [("new_temp",)]

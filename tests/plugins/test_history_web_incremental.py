@@ -194,3 +194,57 @@ def test_relative_time_cached_per_minute(monkeypatch):
     assert web.HistoryPage._relative_time("2026-12-20 03:00:00") == "1分钟前"
     assert web.HistoryPage._relative_time("2026-12-20 03:00:00") == "1分钟前"
     assert len(calls) == 1
+
+
+def test_unread_marked_for_finished_background_session_and_cleared_when_viewed(monkeypatch):
+    """后台会话从运行态结束→标未读；它成为当前会话后（展开/点击）自动清除。"""
+    web = _web()
+    records = _records()
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    page = _make_page(web, current_id="s0")
+    page._last_states = {"s1": "streaming"}
+    rows = page._history_rows()
+    assert rows[1]["unread"] is True
+    assert rows[0]["unread"] is False
+    assert "s1" in page._unread
+
+    # 切换到 s1（点击阅读）：当前会话清未读并重建行
+    page._snapshot = lambda: {"session_id": "s1"}
+    page._runtime_states = lambda: {}
+    rows = page._history_rows()
+    assert rows[1]["unread"] is False
+    assert "s1" not in page._unread
+
+
+def test_rpc_select_clears_unread_immediately(monkeypatch):
+    web = _web()
+    calls = []
+    mapping = {"session.manage": {"select": lambda sid: calls.append(sid) or True}}
+    monkeypatch.setattr(web, "_api", lambda cap: mapping.get(cap))
+    page = SimpleNamespace(_result=web.HistoryPage._result, _unread={"s1"}, _member_lookup={})
+    assert web.HistoryPage.rpc_select(page, "s1") == {"ok": True}
+    assert calls == ["s1"]
+    assert "s1" not in page._unread
+
+
+def test_data_rev_changes_only_when_visible_rows_change(monkeypatch):
+    web = _web()
+    records = _records()
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    page = _make_page(web)
+    page.context = {}
+    page._project_names = lambda: []
+    page._data = lambda: web.HistoryPage._data(page)
+    page._refresh = lambda: web.HistoryPage.refresh(page)
+    page.emitted = []
+    page.refresh = page._refresh
+    page.refresh()
+    rev1 = page.emitted[-1][1]["rev"]
+    page.refresh()  # 无变化：不重复 emit
+    assert len(page.emitted) == 1
+
+    changed = [dict(records[0], title="改过的标题"), records[1]]
+    monkeypatch.setattr(web, "_api", _api_for(changed))
+    page.refresh()
+    assert len(page.emitted) == 2
+    assert page.emitted[-1][1]["rev"] > rev1

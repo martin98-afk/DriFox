@@ -33,12 +33,11 @@ html, body { overflow: hidden; }
 #root .tool {
     justify-content: center;
     flex: none;
-    width: 26px;
-    height: 26px;
+    width: 22px;
+    height: 22px;
     padding: 0;
-    border-radius: 7px;
+    border-radius: 6px;
     color: var(--text-secondary);
-    transition: background .14s, color .14s;
 }
 #root button.tool:hover, #root .tree-head button:hover, #root .tree-foot button:hover { color: var(--text); background: var(--hover); }
 #root button.tool:active { background: var(--selected); }
@@ -51,7 +50,7 @@ html, body { overflow: hidden; }
     flex: 1;
     overflow: auto;
     overscroll-behavior: contain;
-    padding: 2px 8px 6px 2px;
+    padding: 2px 8px 4px 2px;
 }
 .tree-body .list-item {
     flex: none;
@@ -65,38 +64,47 @@ html, body { overflow: hidden; }
     overflow: hidden;
     user-select: none;
     -webkit-user-select: none;
+    transition: none;
 }
 .tree-body .list-item + .list-item { border-top: none; }
 .tree-body .current { background: var(--selected); font-weight: 500; }
 .tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 6px; font-weight: 500; }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 0; }
-/* 分组标题（置顶 / 最近 / 项目）可折叠：整行标题是按钮，箭头指示展开态 */
+/* 分组标题（置顶 / 最近 / 项目）可折叠：整行标题是按钮，CSS 箭头指示展开态 */
 #root .tree-body .label .section-toggle {
     flex: 1;
     min-width: 0;
     padding: 0;
-    gap: 4px;
+    gap: 5px;
     color: inherit;
     font-weight: inherit;
 }
 #root .tree-body .label .section-toggle:hover { color: var(--text); }
 #root .tree-body .label .section-toggle .caption { flex: 1; }
-#root .tree-body .label .section-toggle svg { transition: transform .12s; }
-#root .tree-body .label .section-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
-/* 「置顶 / 项目」分组行吸顶（虚拟滚动下不生效：行是绝对定位）。
-   背景取面板视觉合成色（--panel-solid），去圆角、负 margin 抵消 .tree-body
-   左右 padding 横向铺满：否则是比面板亮一档的圆角块，滚动内容从缝里透出。 */
-.tree-body:not(.list-virtual) .list-item.label {
-    position: sticky;
-    top: 0;
-    z-index: 2;
-    background: var(--panel-solid);
-    border-radius: 0;
-    margin-left: -2px;
-    margin-right: -8px;
-    padding-left: 8px;
-    padding-right: 10px;
+/* 折叠箭头用边框画小折角：不依赖 SVG（Servo 下 SVG 旋转/重绘偶发整枚消失） */
+.tree-body .label .section-caret {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin: 0 3px 1px 2px;
+    border-right: 1.5px solid var(--text-secondary);
+    border-bottom: 1.5px solid var(--text-secondary);
+    transform: rotate(-45deg);
+}
+#root .tree-body .label .section-toggle[aria-expanded="true"] .section-caret {
+    transform: rotate(45deg);
+}
+/* 分组标题右侧动作按钮：仅 hover / 键盘聚焦时显示，不常态占宽挤标题 */
+#root .tree-body .label .label-actions {
+    flex: none;
+    display: none;
+    align-items: center;
+    gap: 1px;
+}
+#root .tree-body .label:hover .label-actions,
+#root .tree-body .label:focus-within .label-actions {
+    display: flex;
 }
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
 .tree-body .project-name { font-weight: 500; }
@@ -143,34 +151,8 @@ html, body { overflow: hidden; }
 #root .tree-body .project > .tool.pin-toggle {
     display: flex;
 }
-#root .tree-body .list-item.entering {
-    animation: tree-row-reveal 160ms ease-out both;
-}
-#root .tree-body:not(.list-virtual) .list-item.entering {
-    animation: tree-row-expand 160ms ease-out both;
-    overflow: hidden;
-}
-#root .tree-body:not(.list-virtual) .list-item.exiting {
-    animation: tree-row-collapse 140ms ease-in both;
-    overflow: hidden;
-    pointer-events: none;
-}
-@keyframes tree-row-reveal {
-    from { opacity: .35; }
-    to { opacity: 1; }
-}
-@keyframes tree-row-exit {
-    from { opacity: 1; }
-    to { opacity: 0; }
-}
-@keyframes tree-row-expand {
-    from { height: 0; opacity: 0; }
-    to { height: var(--row-height); opacity: 1; }
-}
-@keyframes tree-row-collapse {
-    from { height: var(--row-height); opacity: 1; }
-    to { height: 0; opacity: 0; }
-}
+/* 行入场/退场动画去掉：Servo 无合成器，高度/透明度动画逐帧整幅重绘，
+   且折叠时多行同时高0→高行使列表偶发残影/错位。折叠即时生效更稳。 */
 #root .tree-body .indent { padding-left: 24px; }
 .tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }
@@ -191,9 +173,19 @@ html, body { overflow: hidden; }
     -webkit-mask-image: none;
     mask-image: none;
 }
-.tree-body .caption-text { display: inline-block; transition: transform .16s ease-out; }
+.tree-body .caption-text { display: inline-block; }
 #root .tree-body .chat-side { flex: none; display: flex; align-items: center; justify-content: flex-end; min-width: 0; height: 100%; }
 #root .tree-body .chat-side .time { font-size: .82em; color: var(--text-secondary); font-variant-numeric: tabular-nums; padding-right: 2px; }
+/* 未读蓝点：对话结束但用户未点击阅读时显示，选中/点击后由 Python 清标记 */
+.tree-body .unread-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    margin-right: 4px;
+    border-radius: 50%;
+    background: #3b82f6;
+}
+#root .tree-body .member-row .unread-dot { margin: 0 4px 0 0; }
 #root .tree-body .chat-actions { display: none; align-items: center; gap: 1px; flex: none; }
 #root .tree-body .list-item:hover .chat-side .time { display: none; }
 #root .tree-body .chat-side.has-state .time { display: none; }
@@ -201,7 +193,7 @@ html, body { overflow: hidden; }
 /* 置顶/归档按钮只在 hover 时显示：选中行点击后 button 获焦会命中 :focus-within，
    曾导致选中态常显按钮（去掉 focus-within 规则） */
 #root .tree-body .list-item:hover .chat-actions { display: flex; }
-#root .row-action { width: 24px; height: 24px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
+#root .row-action { width: 22px; height: 22px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
 #root .row-action:hover { color: var(--text); background: var(--hover); }
 #root .reset-filter { gap: 3px; color: var(--accent); font-size: .92em; }
 #root .reset-filter svg { width: 12px; }

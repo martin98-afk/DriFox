@@ -23,6 +23,10 @@ const teamKey = row => JSON.stringify([row.project, row.team]);
 let prefs = {};
 let pendingPrefs = {};
 let prefSeq = 0;
+// 后台异步归档中的行：先从本地列表隐藏，完成后由 data 事件确认/清掉，
+// 超时（失败或丢通知）自动回滚显示。
+const archiving = new Set();
+let archivingTimer = 0;
 let query = '';
 let appliedQuery = null;
 let visualRevision = 0;
@@ -182,10 +186,16 @@ async function moveChat(item, project) {
     } catch (e) { report(e); }
 }
 
-async function act(method, args = {}) {
+async function act(method, args = {}, hideRowId = null) {
     try {
         const result = await drifox.rpc(method, args);
         if (!result.ok) throw new Error('操作未生效，请刷新后重试');
+        if (hideRowId) {
+            archiving.add(hideRowId);
+            window.clearTimeout(archivingTimer);
+            archivingTimer = window.setTimeout(() => { archiving.clear(); draw(); }, 4000);
+            draw();
+        }
         if (method !== 'close') apply(await drifox.rpc('data'));
     } catch (e) { report(e); }
 }
@@ -213,6 +223,12 @@ function apply(data) {
         callbacks = [];
     }
     Object.assign(state, data);
+    if (archiving.size) {
+        const present = new Set((state.rows || []).map(row => row.id));
+        for (const id of Array.from(archiving)) {
+            if (!present.has(id)) archiving.delete(id);
+        }
+    }
     stateRowById = new Map();
     stateMemberById = new Map();
     for (const row of state.rows || []) {
@@ -330,6 +346,7 @@ function mergedRows() {
     const ordered = [];
     for (const row of state.rows) {
         if (!allowed.has(row.project)) continue;
+        if (archiving.has(row.id)) continue;
         if (query && !matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
             ...row.members.flatMap(m => [m.name,m.title]))) continue;
         ordered.push(row);
@@ -367,6 +384,7 @@ function treeRows() {
     const allowed = [];
     for (const row of state.rows) {
         if (!groups.has(row.project)) continue;
+        if (archiving.has(row.id)) continue;
         if (query && !matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
             ...row.members.flatMap(m => [m.name,m.title]))) continue;
         allowed.push(row);
@@ -562,6 +580,21 @@ function rowShape(item) {
         item.pinned ? 1 : 0, item.project || ''].join('|');
 }
 
+function setUnread(b, parts, item) {
+    const want = !!item.unread;
+    if (parts.unread === want) return;
+    parts.unread = want;
+    if (parts.unreadDot) { parts.unreadDot.remove(); parts.unreadDot = null; }
+    if (!want) return;
+    const dot = el('span', 'unread-dot');
+    dot.title = '未读';
+    dot.setAttribute('aria-hidden', 'true');
+    if (parts.side) parts.side.insertBefore(dot, parts.time);
+    else if (parts.caption) b.insertBefore(dot, parts.caption);
+    else b.append(dot);
+    parts.unreadDot = dot;
+}
+
 function setRowState(node, b, parts, item) {
     if (parts.state !== item.state) {
         parts.state = item.state;
@@ -582,6 +615,7 @@ function setRowState(node, b, parts, item) {
         if (selected) b.setAttribute('aria-current', 'true');
         else b.removeAttribute('aria-current');
     }
+    setUnread(b, parts, item);
 }
 
 function updateRow(node, item) {
@@ -617,7 +651,7 @@ function updateRow(node, item) {
 
 function renderRow(node, item) {
     const prev = node._item;
-    if (prev && node._parts && !item.entering && !item.exiting && !prev.entering && !prev.exiting &&
+    if (prev && node._parts &&
         prev.kind === item.kind && rowShape(prev) === rowShape(item) && updateRow(node, item)) {
         return;
     }
@@ -629,25 +663,33 @@ function renderRow(node, item) {
     node.onmouseleave = null;
     if (node._slide) { window.clearTimeout(node._slide.timer); node._slide = null; }
     delete node.dataset.project;
-    node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') +
-        item.kind + (item.entering ? ' entering' : '') + (item.exiting ? ' exiting' : '');
+    node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind;
     if (item.kind === 'label') {
         if (item.section) {
             const b = control(item.title, null, () => toggle('collapsed', item.id), 'section-toggle');
             b.setAttribute('aria-expanded', String(!item.folded));
-            b.prepend(icon('chevron', 12));
+            // 折叠箭头用 CSS 边框绘制（不用 SVG）：Servo 下 SVG 旋转/重绘偶发丢帧显示空白
+            b.prepend(el('span', 'section-caret'));
             node.append(b);
         } else {
             node.append(el('span','grow',item.title));
         }
-        if (item.id === 'projects') {
+        if (item.id === 'recent') {
+            const actions = el('div', 'label-actions');
+            actions.append(
+                control('新建会话','compose',() => act('new_session')),
+                control('新建临时会话','clock',() => act('new_temp_session')));
+            node.append(actions);
+        } else if (item.id === 'projects') {
             if (state.filter !== state.filterAll) {
                 node.append(control('全部项目','close',() => filterProject(state.filterAll),'reset-filter'));
             }
-            node.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
+            const actions = el('div', 'label-actions');
+            actions.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
                 prefs.layout === 'merged'
                     ? control('新建会话','plus',() => act('new_session'))
                     : control('新建项目','plus',() => projectAction('pick_folder')));
+            node.append(actions);
         }
     } else if (item.kind === 'empty') {
         node.append(el('span','empty-message',item.title));
@@ -699,37 +741,16 @@ function renderRow(node, item) {
         }
         node.append(b);
         node._parts = {kind:'member', b, caption: b.querySelector('.caption'),
-            stateBadge: memberState, state: item.state, selected: !!item.selected};
+            stateBadge: memberState, state: item.state, selected: !!item.selected,
+            unread: false, unreadDot: null};
+        setUnread(b, node._parts, item);
     } else {
         renderChat(node,item);
     }
 }
 
 function toggleProjectFold(project) {
-    if (exitTimer) window.clearTimeout(exitTimer);
-    const isFolded = prefs.folded.includes(project);
-    if (!isFolded) {
-        const projectIndex = list.items.findIndex(row => row.kind === 'project' && row.id === project);
-        exitingRows = [];
-        for (let i = projectIndex + 1; i < list.items.length; i += 1) {
-            const row = list.items[i];
-    if (row.kind === 'project' || row.kind === 'label') break;
-            exitingRows.push({...row, entering:false, exiting:true});
-        }
-        exitingProject = project;
-    } else {
-        exitingProject = null;
-        exitingRows = [];
-    }
     toggle('folded', project);
-    if (!isFolded) {
-        exitTimer = window.setTimeout(() => {
-            exitingProject = null;
-            exitingRows = [];
-            exitTimer = null;
-            draw();
-        }, 150);
-    }
 }
 
 function chatActions(item) {
@@ -748,12 +769,12 @@ function chatActions(item) {
         add('彻底删除', 'trash', () => act('delete_archived', {path:item.path}));
     } else if (item.team) {
         add('恢复团队', 'refresh', () => act('team', {action:'restore', run_id:item.team}));
-        add('归档团队', 'archive', () => act('team', {action:'archive', run_id:item.team}));
+        add('归档团队', 'archive', () => act('team', {action:'archive', run_id:item.team}, item.id));
     } else {
         add(item.pinned ? '取消置顶' : '置顶', 'pin',
             () => act('pin', {session_id:item.id, pinned:!item.pinned}));
         // 运行中（chat-side.has-state）只保留置顶按钮，归档按钮隐藏
-        add('归档', 'archive', () => act('archive', {session_id:item.id}), 'archive-action');
+        add('归档', 'archive', () => act('archive', {session_id:item.id}, item.id), 'archive-action');
     }
     return box;
 }
@@ -796,7 +817,8 @@ function renderChat(node,item) {
     side.append(chatActions(item));
     node.append(b, side);
     node._parts = {kind:'chat', b, caption, captionText, side, stateBadge: runState, state: item.state,
-        time, title: item.title, selected: !!item.selected, memberCount};
+        time, title: item.title, selected: !!item.selected, memberCount, unread: false, unreadDot: null};
+    setUnread(b, node._parts, item);
     node.onmouseenter = () => startCaptionSlide(node);
     node.onmouseleave = () => stopCaptionSlide(node);
     node.oncontextmenu = e => {e.preventDefault(); e.stopPropagation(); chatMenu({x:e.clientX, y:e.clientY}, current());};
@@ -1026,7 +1048,7 @@ function chatMenu(anchor,item) {
         menu(anchor,[
             {label:'恢复整个团队',icon:'team',action:() => act('team',{action:'restore',run_id:item.team})},
             '-',
-            {label:'归档整个团队',icon:'archive',action:() => act('team',{action:'archive',run_id:item.team})},
+            {label:'归档整个团队',icon:'archive',action:() => act('team',{action:'archive',run_id:item.team}, item.id)},
         ]);
     } else {
         const targets = state.projects.filter(p => p!==item.project);
@@ -1034,32 +1056,59 @@ function chatMenu(anchor,item) {
             {label:item.pinned?'取消置顶':'置顶',icon:'pin',action:() => act('pin',{session_id:sid,pinned:!item.pinned})},
             ...(targets.length ? [{label:'移动到项目',icon:'folder',children:targets.map(p =>
                 ({label:nameOf(p),action:() => moveChat(item,p)}))}] : []),'-',
-            {label:'归档',icon:'archive',action:() => act('archive',{session_id:sid})},
+            {label:'归档',icon:'archive',action:() => act('archive',{session_id:sid}, item.id)},
         ]);
     }
 }
 
 drifox.on('data',apply);
-// 运行状态增量：Python 侧只推状态变化的行/成员，避免每次状态变化都重传全量 rows
-drifox.on('state', payload => {
+// 运行状态/未读增量：Python 侧只推变化的行/成员。这里只替换受影响投影项，
+// kit.list 增量 updateRow 就地改徽标/圆点，不重算 treeRows、不重建 DOM。
+function applyStatePatch(payload) {
     if (!payload || state.tab !== 'history') return;
     const rowStates = payload.rows || {};
     const memberStates = payload.members || {};
-    let changed = false;
-    for (const row of state.rows) {
-        if (Object.hasOwn(rowStates, row.id) && row.state !== rowStates[row.id]) {
-            row.state = rowStates[row.id];
-            changed = true;
-        }
-        for (const member of row.members || []) {
-            if (Object.hasOwn(memberStates, member.id) && member.state !== memberStates[member.id]) {
-                member.state = memberStates[member.id];
-                changed = true;
-            }
-        }
+    const unreadRows = payload.unreadRows || {};
+    const unreadMembers = payload.unreadMembers || {};
+    for (const id in rowStates) {
+        const row = stateRowById.get(id);
+        if (row && row.state !== rowStates[id]) row.state = rowStates[id];
     }
-    if (changed) draw();
-});
+    for (const id in memberStates) {
+        const member = stateMemberById.get(id);
+        if (member && member.state !== memberStates[id]) member.state = memberStates[id];
+    }
+    for (const id in unreadRows) {
+        const row = stateRowById.get(id);
+        if (row && !!row.unread !== !!unreadRows[id]) row.unread = !!unreadRows[id];
+    }
+    for (const id in unreadMembers) {
+        const member = stateMemberById.get(id);
+        if (member && !!member.unread !== !!unreadMembers[id]) member.unread = !!unreadMembers[id];
+    }
+    const items = list.items;
+    let changed = false;
+    const next = items.map(item => {
+        if (item.kind === 'label' || item.kind === 'project' || item.kind === 'more' || item.kind === 'empty') {
+            return item;
+        }
+        if (item.kind === 'member') {
+            const stateValue = Object.hasOwn(memberStates, item.id) ? memberStates[item.id] : item.state;
+            const unread = Object.hasOwn(unreadMembers, item.id) ? !!unreadMembers[item.id] : !!item.unread;
+            if (stateValue === item.state && unread === !!item.unread) return item;
+            changed = true;
+            return {...item, state: stateValue, unread};
+        }
+        const stateValue = Object.hasOwn(rowStates, item.id) ? rowStates[item.id] : item.state;
+        const unread = Object.hasOwn(unreadRows, item.id) ? !!unreadRows[item.id] : !!item.unread;
+        if (stateValue === item.state && unread === !!item.unread) return item;
+        changed = true;
+        return {...item, state: stateValue, unread};
+    });
+    if (!changed) return;
+    list.update(next, rowHeight());
+}
+drifox.on('state', applyStatePatch);
 drifox.on('load-error',message => {
     host.textContent = '';
     host.append(control(message+'，点击重试','refresh',() => drifox.rpc('data').then(apply).catch(report),'retry'));
@@ -1103,6 +1152,8 @@ const theme = window.__applyTheme;
 window.__applyTheme = css => {
     theme(css);
     visualRevision += 1;
+    // rev 去重会让 apply 短路；换肤/字号变化必须清掉 rev 强制整表重算行高与图标
+    state.rev = undefined;
     apply(state);
     refreshChromeIcons();
 };

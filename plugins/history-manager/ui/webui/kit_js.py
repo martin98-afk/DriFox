@@ -135,12 +135,19 @@ function fitText(node, query, width) {
     if (!node.hasAttribute('data-full')) node.setAttribute('data-full', node.textContent || '');
     const full = node.getAttribute('data-full') || '';
     const q = query != null ? query : node.getAttribute('data-query') || '';
-    const w = width != null ? width : node.clientWidth;
-    // 文本、查询词、可用宽度都没变 → 跳过（不写 textContent，避免整表重排）
-    const sig = full + '\u0001' + q + '\u0001' + w;
+    const fade = node.hasAttribute('data-fade');
+    const w = width != null ? width : (fade ? 0 : node.clientWidth);
+    // fade 节点不截断也不量宽度：文本/查询词没变就跳过（resize 时零 DOM 写入）
+    const sig = full + '\u0001' + q + (fade ? '' : '\u0001' + w);
     if (node._fitSig === sig) return;
     node._fitSig = sig;
     node.setAttribute('data-query', q);
+    if (fade) {
+        // data-fade：不截断不加省略号，右侧由 CSS 渐隐遮罩处理（hover 时滑动显示全文）
+        if (q) highlightInto(node, full, q);
+        else if (node.firstElementChild || node.textContent !== full) node.textContent = full;
+        return;
+    }
     let text = full;
     let lead = '';
     if (q) {
@@ -149,8 +156,8 @@ function fitText(node, query, width) {
     }
     const shown = lead + text;
     node.textContent = shown;
-    // data-fade：不截断不加省略号，右侧由 CSS 渐隐遮罩处理（hover 时滑动显示全文）
-    if (!node.hasAttribute('data-fade') && w > 0 && node.scrollWidth > w + 1) {
+    // 非 fade（普通数据列表）按实测宽度二分截断，尾部补省略号
+    if (w > 0 && node.scrollWidth > w + 1) {
         let lo = 0;
         let hi = Math.min(shown.length, 240);
         while (lo < hi) {
@@ -161,7 +168,7 @@ function fitText(node, query, width) {
         }
         node.textContent = shown.slice(0, lo).trimEnd() + '…';
     }
-    highlightInto(node, node.textContent, q);
+    if (q) highlightInto(node, node.textContent, q);
 }
 function fitAll(root) {
     const nodes = (root || document).querySelectorAll('[data-fit]');

@@ -18361,6 +18361,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             card._question_live_round = self._current_assistant_round_index
         # 连接模型标签点击信号到切换逻辑
         card.modelLabelClicked.connect(self._on_footer_model_label_clicked)
+        card.retryRequested.connect(self._on_error_retry_requested)
 
         self._add_chat_widget(card, insert_index=insert_index)
         # 新卡建好后任务看板随之迁移（挂在最新 assistant 卡片内）：
@@ -24858,15 +24859,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         is_tool_iter = bool(messages and messages[-1].get("role") == "tool")
         QTimer.singleShot(0, lambda: self._refresh_context_usage_indicator(force=not is_tool_iter))
 
+    def _on_error_retry_requested(self):
+        """报错卡片「重试」：一键发送继续任务。"""
+        if getattr(self, "_is_destroyed", False) or self._is_streaming:
+            return
+        self._on_send_clicked(user_text="继续当前任务")
+
     def _on_engine_error(self, error: str):
         if self._current_assistant_card:
-            self._current_assistant_card.stop_streaming_anim()
-            self._current_assistant_card.set_error_state(True, error_message=error)
-            # 🐛 注意顺序：update_content 在 _streaming=False 时会经 start_streaming_anim
-            # 重开流式态与坞态，必须在其后强制收尾，否则错误卡片永久停留在
-            # 流式结构（工具区限高、不折叠）。
-            self._current_assistant_card.update_content(error)
-            self._current_assistant_card.finish_streaming(force_dock_off=True)
+            card = self._current_assistant_card
+            # 先收尾流式（finish_streaming 内部的 stop_streaming_anim 会把 error
+            # 置回 False 并隐藏错误卡片），再设错误态，否则错误卡片会被立刻清掉。
+            # 错误文本不再追加到正文，改由独立错误卡片展示（带重试按钮）。
+            card.finish_streaming(force_dock_off=True)
+            card.set_error_state(True, error_message=error)
 
         self._is_streaming = False
         self._set_ai_state("error")

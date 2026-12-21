@@ -40,6 +40,76 @@ def _api(capability: str):
         return None
 
 
+def _known_session_ids(page) -> set[str]:
+    """当前行缓存里出现的所有会话 id（行 + 团队成员）。"""
+    cached = page.__dict__.get("_rows_cache")
+    if not cached:
+        return set()
+    rows, row_sids, member_sids, _times = cached
+    known = {sid for sid in row_sids if sid}
+    for sids in member_sids:
+        known.update(sid for sid in sids if sid)
+    return known
+
+
+def _apply_unread_transitions(page, states: dict[str, str], known: set[str] | None = None,
+                              current_id: str | None = None) -> bool:
+    """把运行态 → 结束态的会话标成未读；返回未读集合是否有可见变化。"""
+    box = page.__dict__
+    unread = box.setdefault("_unread", set())
+    pending = box.setdefault("_pending_finished", set())
+    if current_id is None:
+        current_id = str(page._snapshot().get("session_id") or "")
+    if known is None:
+        known = _known_session_ids(page)
+    changed = False
+    for sid in list(pending):
+        pending.discard(sid)
+        if states.get(sid) or not sid:
+            continue
+        if sid != current_id and sid in known and sid not in unread:
+            unread.add(sid)
+            changed = True
+    for sid, old in list(box.get("_last_states", {}).items()):
+        if old and not states.get(sid):
+            if sid != current_id and sid in known and sid not in unread:
+                unread.add(sid)
+                changed = True
+    if current_id and current_id in unread:
+        unread.discard(current_id)
+        changed = True
+    if known:
+        stale = unread - known
+        if stale:
+            unread -= stale
+            changed = True
+    box["_last_states"] = dict(states)
+    return changed
+
+
+def _mark_rows_changed(page) -> None:
+    page._rows_version = int(page.__dict__.get("_rows_version", 0)) + 1
+
+
+def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedded: bool) -> int:
+    """页面可见数据版本号：元信息或 rows 变化时递增，供前端跳过重复 apply。"""
+    box = page.__dict__
+    meta_key = (
+        page._tab, page._filter, window_id, tuple(projects), finder, embedded,
+        json.dumps(page._preferences, sort_keys=True, ensure_ascii=False, default=str),
+    )
+    rev = int(box.get("_ui_rev", 0))
+    if meta_key != box.get("_last_meta_key"):
+        box["_last_meta_key"] = meta_key
+        rev += 1
+    rows_version = int(box.get("_rows_version", 0))
+    if rows_version != box.get("_rev_rows_version"):
+        box["_rev_rows_version"] = rows_version
+        rev += 1
+    box["_ui_rev"] = rev
+    return rev
+
+
 class HistoryPage(WebUIPage):
     """项目树历史页，前端由 view.js/view.css 渲染。"""
 
@@ -86,6 +156,10 @@ class HistoryPage(WebUIPage):
         # 运行状态圆点的呼吸/旋转动画：Qt 透明覆盖层播放预渲染帧（见 run_state_overlay.py）
         self._run_state_overlay = RunStateOverlay(self)
         self._sync_run_state_overlay()
+        # 当前弹出的右键菜单（QMenu / PickerPopup）。exec_ 是嵌套事件循环，
+        # 切标签/连续右键时可能在旧菜单未关时又进来一次；弹新菜单前先关旧的，
+        # 避免两个菜单叠加（表现为残留上个标签页的菜单、点一下弹两个）。
+        self._active_menu = None
 
     @property
     def card(self):
@@ -145,63 +219,12 @@ class HistoryPage(WebUIPage):
         except RuntimeError:
             pass
 
-    def _known_session_ids(self) -> set[str]:
-        """当前行缓存里出现的所有会话 id（行 + 团队成员）。"""
-        cached = self.__dict__.get("_rows_cache")
-        if not cached:
-            return set()
-        rows, row_sids, member_sids, _times = cached
-        known = {sid for sid in row_sids if sid}
-        for sids in member_sids:
-            known.update(sid for sid in sids if sid)
-        return known
-
-    def _apply_unread_transitions(self, states: dict[str, str], known: set[str] | None = None,
-                                  current_id: str | None = None) -> bool:
-        """把运行态 → 结束态的会话标成未读；返回未读集合是否有可见变化。"""
-        box = self.__dict__
-        unread = box.setdefault("_unread", set())
-        pending = box.setdefault("_pending_finished", set())
-        if current_id is None:
-            current_id = str(self._snapshot().get("session_id") or "")
-        if known is None:
-            known = self._known_session_ids()
-        changed = False
-        # 1) subscribe_states 精确捕捉到的 运行态→结束 回调
-        for sid in list(pending):
-            pending.discard(sid)
-            if states.get(sid) or not sid:
-                continue
-            if sid != current_id and sid in known and sid not in unread:
-                unread.add(sid)
-                changed = True
-        # 2) 活动表快照差集兜底：上次仍在运行、这次消失
-        for sid, old in list(box.get("_last_states", {}).items()):
-            if old and not states.get(sid):
-                if sid != current_id and sid in known and sid not in unread:
-                    unread.add(sid)
-                    changed = True
-        # 3) 当前打开的会话视为已读；已不在历史列表里的会话清理掉
-        if current_id and current_id in unread:
-            unread.discard(current_id)
-            changed = True
-        if known:
-            stale = unread - known
-            if stale:
-                unread -= stale
-                changed = True
-        box["_last_states"] = dict(states)
-        return changed
-
-    def _mark_rows_changed(self) -> None:
-        self._rows_version = int(self.__dict__.get("_rows_version", 0)) + 1
-
     def _emit_state_refresh(self) -> None:
         if self._tab != "history":
             return
         states = self._runtime_states()
         state_changed = states != self._last_states
-        unread_changed = self._apply_unread_transitions(states)
+        unread_changed = _apply_unread_transitions(self, states)
         if not state_changed and not unread_changed:
             return
         cached = self._rows_cache
@@ -454,7 +477,7 @@ class HistoryPage(WebUIPage):
         cached = self._rows_cache
         if cached is not None and same_records and self._rows_cache_key == current_id:
             rows, row_sids, member_sids, times = cached
-            changed = self._apply_unread_transitions(states, self._known_session_ids(), current_id)
+            changed = _apply_unread_transitions(self, states, _known_session_ids(self), current_id)
             unread = self.__dict__.get("_unread") or set()
             for index, row in enumerate(rows):
                 sid = row_sids[index]
@@ -487,7 +510,7 @@ class HistoryPage(WebUIPage):
                     row["meta"] = meta
                     changed = True
             if changed:
-                self._mark_rows_changed()
+                _mark_rows_changed(self)
             return rows
         self._member_lookup.clear()
         rows = []
@@ -541,8 +564,8 @@ class HistoryPage(WebUIPage):
                 "unread": False,
                 "meta": self._relative_time(last_time),
             })
-        known = all_sids | self._known_session_ids()
-        self._apply_unread_transitions(states, known, current_id)
+        known = all_sids | _known_session_ids(self)
+        _apply_unread_transitions(self, states, known, current_id)
         unread = self.__dict__.get("_unread") or set()
         for index, row in enumerate(rows):
             row_unread_flag = bool(row_sids[index] and row_sids[index] in unread)
@@ -556,7 +579,7 @@ class HistoryPage(WebUIPage):
         self._rows_cache = (rows, row_sids, member_sids, times)
         self._rows_cache_key = current_id
         self._rows_cache_records = list(records)
-        self._mark_rows_changed()
+        _mark_rows_changed(self)
         return rows
 
     @staticmethod
@@ -625,24 +648,6 @@ class HistoryPage(WebUIPage):
             })
         return rows
 
-    def _current_rev(self, projects: list[str], window_id: str, finder: bool, embedded: bool) -> int:
-        """页面可见数据版本号：元信息或 rows 变化时递增，供前端跳过重复 apply。"""
-        box = self.__dict__
-        meta_key = (
-            self._tab, self._filter, window_id, tuple(projects), finder, embedded,
-            json.dumps(self._preferences, sort_keys=True, ensure_ascii=False, default=str),
-        )
-        rev = int(box.get("_ui_rev", 0))
-        if meta_key != box.get("_last_meta_key"):
-            box["_last_meta_key"] = meta_key
-            rev += 1
-        rows_version = int(box.get("_rows_version", 0))
-        if rows_version != box.get("_rev_rows_version"):
-            box["_rev_rows_version"] = rows_version
-            rev += 1
-        box["_ui_rev"] = rev
-        return rev
-
     def _data(self) -> dict:
         rows = self._archived_rows() if self._tab == "archived" else self._history_rows()
         projects = self._project_names()
@@ -673,7 +678,7 @@ class HistoryPage(WebUIPage):
             "filterAll": _FILTER_ALL,
             "finder": finder,
             "embedded": embedded,
-            "rev": self._current_rev(projects, window_id, finder, embedded),
+            "rev": _current_rev(self, projects, window_id, finder, embedded),
         }
 
     @staticmethod
@@ -980,10 +985,21 @@ class HistoryPage(WebUIPage):
         del width
         from .tree_menu import PickerPopup, build_menu
 
+        # exec_ 开了嵌套事件循环，切标签/连续右键时旧菜单可能还开着又进来一次。
+        # 先把上一个菜单关掉，让它的 exec_ 返回；旧调用靠 token 比对放弃回传，
+        # 否则旧菜单被抢占后仍会 emit 一次过期的 menu-choice。
+        previous = self._active_menu
+        if previous is not None:
+            try:
+                previous.close()
+            except RuntimeError:
+                pass
         menu = build_menu(self, items)
+        self._active_menu = menu
         view = self.view
         point = view.mapToGlobal(QPoint(round(x), round(y))) if view else self.mapToGlobal(QPoint(0, 0))
         index = None
+        final_menu = menu
         if isinstance(menu, PickerPopup):
             menu.exec_(point)
             index = menu.picked_index
@@ -997,8 +1013,14 @@ class HistoryPage(WebUIPage):
                 # QMenu 里的超长条目被点击：收掉菜单，改为独立浮层承接（可搜索 + IME）
                 popup = PickerPopup(pending, self)
                 anchor = getattr(menu, "pending_point", None) or point
+                final_menu = popup
+                self._active_menu = popup
                 popup.exec_(anchor)
                 index = popup.picked_index
+        # 只有当前菜单自己的选择才回传；被新菜单抢占的那次直接丢弃。
+        if self._active_menu is not final_menu:
+            return
+        self._active_menu = None
         if index is not None:
             self.emit("menu-choice", {"id": id, "index": int(index)})
 

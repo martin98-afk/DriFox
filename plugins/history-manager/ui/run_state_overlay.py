@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""运行状态圆点的 Qt 覆盖层：预渲染帧 + 本地播放。
+"""运行状态圆点的 Qt 覆盖层：预渲染帧 + 低频播放。
 
 背景：历史页由 Servo WebView 渲染，Servo 无合成器——CSS 动画每帧都会触发
-整幅重绘 + 整幅回读（实测 65 帧/秒、Qt 父链 Paint 1000+/秒），此前只能压成
-steps 低频（2.5~5 帧/秒），观感很卡。
+整幅重绘 + 整幅回读（实测 65 帧/秒、Qt 父链 Paint 1000+/秒）。这里把「运行中
+旋转环 / 等待回答点」从 Web 挪到 WebView 外的透明 QWidget：位图预渲染成
+帧缓存，只需 drawPixmap。
 
-这里把「运行中旋转环 / 等待回答呼吸点」的动画从 Web 挪到 WebView 外的
-透明 QWidget：每帧图像事先一次性预渲染成位图缓存，页面 JS 只上报可见圆点
-的矩形，QTimer 30fps 只重绘圆点那一小块并 drawPixmap 现成的帧。不触碰
-Servo、不触发整页重绘，帧率与 Servo 的重绘成本解耦。
+⚠️ 帧率必须保持低（当前 8fps，每拍跳 3 帧）：覆盖层是透明子控件，每次
+update 都会让整窗父链重绘一遍；实测 30fps 会产生 1100~2200 Paint 事件/秒，
+主线程被打满，历史列表刷新/归档回喋明显卡顿。应用退到后台时暂停。
 """
 
 from __future__ import annotations
@@ -17,11 +17,12 @@ import math
 
 from PyQt5.QtCore import QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QApplication, QWidget
 
 _DOT = 14.0  # 与 view.css `.run-state` 的 14×14 对齐（CSS px = Qt 逻辑 px）
-_FRAME_COUNT = 48  # 1.6s 一周期 @ 33ms（30fps）
-_FRAME_INTERVAL_MS = 33
+_FRAME_COUNT = 48  # 1.6s 一周期 @ 30fps 原始序列
+_ANIM_INTERVAL_MS = 125  # 8fps：兼顾可见转动与整窗重绘开销
+_ANIM_STEP = 3  # 每拍推进 3 帧（48/3 * 125ms = 2s 一周期）
 # 固定橙：不跟主题 accent_warm（lumia 是红橙 #c2410c、true-black 是灰），
 # 与报错红点（--danger）拉开系；与 tab_panel 的 question 状态环同色。
 _WAITING_COLOR = QColor(245, 158, 11)
@@ -147,10 +148,20 @@ class RunStateOverlay(QWidget):
         self._items: list[tuple[str, QRectF]] = []
         self._phase = 0
         self._timer = QTimer(self)
-        self._timer.setInterval(_FRAME_INTERVAL_MS)
+        self._timer.setInterval(_ANIM_INTERVAL_MS)
         self._timer.timeout.connect(self._advance)
 
     # ── 输入（JS 上报）──────────────────────────────────
+    def _should_play(self) -> bool:
+        return bool(self._items and self.isVisible() and _motion_enabled())
+
+    def _sync_timer(self) -> None:
+        if self._should_play():
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
     def set_items(self, items) -> None:
         """接收 JS 上报的可见圆点：[{kind, x, y, w, h}]（视口 CSS px）。
 
@@ -165,11 +176,7 @@ class RunStateOverlay(QWidget):
             self.update(self._dirty_rect(rect))
         for _kind, rect in parsed:
             self.update(self._dirty_rect(rect))
-        if parsed and self.isVisible() and _motion_enabled():
-            if not self._timer.isActive():
-                self._timer.start()
-        else:
-            self._timer.stop()
+        self._sync_timer()
 
     def clear(self) -> None:
         self.set_items([])
@@ -181,15 +188,13 @@ class RunStateOverlay(QWidget):
 
     def resume(self) -> None:
         """宿主页重新可见：按保留坐标恢复播放。"""
-        if self._items and self.isVisible() and _motion_enabled() and not self._timer.isActive():
-            self._timer.start()
+        self._sync_timer()
 
     def refresh_theme(self) -> None:
         """主题/字号变更后重画当前点（帧缓存按颜色签名自动取新主题的帧）。"""
         for _kind, rect in self._items:
             self.update(self._dirty_rect(rect))
-        if self._items and self.isVisible() and _motion_enabled() and not self._timer.isActive():
-            self._timer.start()
+        self._sync_timer()
 
     @staticmethod
     def _parse_items(items) -> list[tuple[str, QRectF]]:
@@ -219,7 +224,13 @@ class RunStateOverlay(QWidget):
 
     # ── 播放 ───────────────────────────────────────────
     def _advance(self) -> None:
-        self._phase = (self._phase + 1) % _FRAME_COUNT
+        # 应用退到后台不重绘（定时器空转极轻）；回到前台后自然接上
+        try:
+            if QApplication.applicationState() != Qt.ApplicationActive:
+                return
+        except Exception:
+            pass
+        self._phase = (self._phase + _ANIM_STEP) % _FRAME_COUNT
         for _kind, rect in self._items:
             self.update(self._dirty_rect(rect))
 
@@ -244,8 +255,7 @@ class RunStateOverlay(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         super().showEvent(event)
-        if self._items and _motion_enabled() and not self._timer.isActive():
-            self._timer.start()
+        self._sync_timer()
 
     def hideEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         self._timer.stop()

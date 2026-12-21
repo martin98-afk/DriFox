@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""运行状态圆点覆盖层：预渲染帧、30fps 播放、JS 上报解析与页面挂载。"""
+"""运行状态圆点覆盖层：预渲染帧、低帧播放、JS 上报解析与页面挂载。"""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def test_running_frames_use_theme_ring(overlay_mod):
     assert first.pixelColor(7, 1).alpha() > 0
     assert first.constBits() != last_half.constBits()
 
-def test_overlay_parses_items_and_drives_timer(overlay_mod, qapp, monkeypatch):
+def test_overlay_parses_items_and_runs_low_fps_timer(overlay_mod, qapp, monkeypatch):
     monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
     overlay = overlay_mod.RunStateOverlay()
     overlay.show()
@@ -59,7 +59,10 @@ def test_overlay_parses_items_and_drives_timer(overlay_mod, qapp, monkeypatch):
             ]
         )
         assert [kind for kind, _ in overlay._items] == ["waiting", "running"]
+        # 低频播放：8fps（整窗重绘开销大，不能回到 30fps）
         assert overlay._timer.isActive()
+        assert overlay._timer.interval() == overlay_mod._ANIM_INTERVAL_MS
+        assert overlay._timer.interval() >= 100
         overlay.clear()
         assert overlay._items == []
         assert not overlay._timer.isActive()
@@ -68,7 +71,7 @@ def test_overlay_parses_items_and_drives_timer(overlay_mod, qapp, monkeypatch):
         overlay.deleteLater()
 
 def test_overlay_pause_resume_keeps_items(overlay_mod, qapp, monkeypatch):
-    """宿主隐藏只暂停播放、不丢坐标；回显 resume 继续放（仅强制 JS 重同步刷新坐标）。"""
+    """宿主隐藏暂停、不丢坐标；回显 resume 继续放（仅强制 JS 重同步刷新坐标）。"""
     monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
     overlay = overlay_mod.RunStateOverlay()
     overlay.show()
@@ -77,7 +80,7 @@ def test_overlay_pause_resume_keeps_items(overlay_mod, qapp, monkeypatch):
         assert overlay._timer.isActive()
         overlay.pause()
         assert not overlay._timer.isActive()
-        assert len(overlay._items) == 1  # 坐标保留，不再 clear 丢点
+        assert len(overlay._items) == 1
         overlay.resume()
         assert overlay._timer.isActive()
     finally:

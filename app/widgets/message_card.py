@@ -503,6 +503,7 @@ class MessageCard(SimpleCardWidget):
     openFileRequested = pyqtSignal(str, str)  # (path, tool_call_id) — 工具卡路径点击 → 宿主打开
     subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
     branchRequested = pyqtSignal(int, int)  # round_index, message_index — 用户点击页脚「分支」按钮时触发
+    retryRequested = pyqtSignal()  # 报错卡片「重试」→ 宿主发送继续任务
     saveFileRequested = pyqtSignal(str, str)  # code, lang
     lazyRenderCompleted = pyqtSignal()  # 懒渲染完成信号，用于通知滚动保持
     modelLabelClicked = pyqtSignal(str, str, str)  # model_name, config_id, provider_name — 用户点击页脚模型标签时触发
@@ -881,6 +882,8 @@ class MessageCard(SimpleCardWidget):
         self._apply_card_style()
         if self._footer_bar is not None:
             self._apply_footer_style()
+        if self._error_card is not None:
+            self._error_card.refresh_theme()
         # 更新头像
         if hasattr(self, "_av_label"):
             set_style_sheet_if_changed(self._av_label, self._build_avatar_style())
@@ -2640,6 +2643,7 @@ class MessageCard(SimpleCardWidget):
         # 记录正文末项，按实际使用顺序创建的附加控件始终排在页脚前。
         self._details_anchor = main.itemAt(main.count() - 1).widget()
         self._retry_status_widget = None
+        self._error_card = None
 
         if self.role == "welcome":
             self._build_welcome_mode_tabs(main)
@@ -2838,6 +2842,8 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             return
         self._apply_card_style()
+        if self._error_card is not None:
+            self._error_card.hide()
         if self._retry_status_widget is not None:
             self._retry_status_widget.hide()
         # [PERF] 去掉 repaint()：同步强制重绘会把整卡 paint 塞进当前这一拍，
@@ -2875,6 +2881,8 @@ class MessageCard(SimpleCardWidget):
         self._anim_timer.stop()
         self._retrying = False
         self.error = False
+        if self._error_card is not None:
+            self._error_card.hide()
         if self._retry_status_widget is not None:
             self._retry_status_widget.hide()
         self._apply_card_style()
@@ -3120,14 +3128,13 @@ class MessageCard(SimpleCardWidget):
 
         Args:
             is_error: 是否为错误状态
-            error_message: 错误信息（错误状态时显示在状态栏）
+            error_message: 错误信息（错误状态时显示在独立错误卡片）
         """
         self.error = is_error
         if is_error:
             self._retrying = False
             self._anim_timer.stop()
-            # 显示错误状态栏（而不是隐藏）
-            self._show_error_status(error_message)
+            self._show_error_card(error_message)
             # 检测深浅色模式，选择合适背景
             try:
                 from app.utils.theme_manager import theme_manager
@@ -3138,56 +3145,33 @@ class MessageCard(SimpleCardWidget):
             bd = "#ff4d4d"
             bg = "#FFF5F5" if _is_light else "#2a1f1f"
         else:
+            if self._error_card is not None:
+                self._error_card.hide()
             if self._retry_status_widget is not None:
                 self._retry_status_widget.hide()
             bd, bg = self._base_border, self._base_bg
         self._apply_card_style(border=bd, bg=bg)
 
-    def _show_error_status(self, error_message: str):
-        """显示错误状态信息（复用重试状态栏UI，但显示错误信息）"""
-        self._ensure_retry_status_bar()
-        self._retry_error_type = "错误"
-        self._retry_type_label.setText("❌")
-        self._retry_attempt_label.setText(error_message if error_message else "请求失败")
-        self._retry_wait_label.setText("")
-        self._retry_spinner.setText("⚠")
-        # 检测深浅色模式，选择合适的错误文字颜色
-        try:
-            from app.utils.theme_manager import theme_manager
+    def _ensure_error_card(self):
+        """懒创建独立错误卡片（正文之后、页脚之前，与重试状态栏同位）。"""
+        if self._error_card is not None:
+            return
+        from app.widgets.error_card import ErrorCard
 
-            _is_light = theme_manager.is_light_theme()
-        except Exception:
-            _is_light = False
-        _err_text_color = "#DC2626" if _is_light else "#ff6b6b"
-        _err_sub_color = "#B91C1C" if _is_light else "#ff9999"
-        # 改变状态栏样式为错误风格
-        self._retry_status_widget.setStyleSheet(
-            """
-            QWidget {
-                background: rgba(255, 40, 40, 0.08);
-                border-top: 1px solid rgba(255, 60, 60, 0.2);
-                border-radius: 0px;
-            }
-            """
-        )
-        self._retry_type_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: {_err_text_color};
-                font-size: {scale_font_size(14)}px;
-                font-weight: bold;
-            }}
-            """
-        )
-        self._retry_attempt_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: {_err_sub_color};
-                font-size: {scale_font_size(12)}px;
-            }}
-            """
-        )
-        self._retry_status_widget.setVisible(True)
+        self._error_card = ErrorCard(self)
+        self._error_card.setVisible(False)
+        self._error_card.retryRequested.connect(self.retryRequested.emit)
+        self._error_card.copyRequested.connect(lambda text: self.actionRequested.emit(text, "copy"))
+        main = self.layout()
+        anchor = self.__dict__.get("options_widget") or self.__dict__.get("resize_placeholder") or self._details_anchor
+        main.insertWidget(main.indexOf(anchor) + 1, self._error_card)
+
+    def _show_error_card(self, error_message: str):
+        """显示独立错误卡片（替代旧的状态栏错误文本）。"""
+        self._ensure_error_card()
+        self._error_card.set_error(error_message)
+        self._error_card.setVisible(True)
+
 
     def is_user_reading_inside(self) -> bool:
         """用户是否正在卡片内部（WebEngine 侧）滚动阅读。
@@ -7126,6 +7110,7 @@ class MessageCard(SimpleCardWidget):
             self.saveFileRequested,
             self.lazyRenderCompleted,
             self.modelLabelClicked,
+            self.retryRequested,
         ]
         for sig in signals:
             try:

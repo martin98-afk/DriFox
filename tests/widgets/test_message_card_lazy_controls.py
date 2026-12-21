@@ -16,18 +16,20 @@ def card(qtbot):
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
-def test_retry_and_error_share_one_status_bar(card):
+def test_error_uses_independent_card_and_retry_uses_status_bar(card):
     card.set_error_state(False)
-    assert card._retry_status_widget is None
-    card.set_error_state(True, "连接失败")
-    bar = card._retry_status_widget
-    assert not bar.isHidden()
-    assert card._retry_attempt_label.text() == "连接失败"
+    assert card._error_card is None
+    card.set_error_state(True, "[连接失败] 无法连接到 API 服务器。详情: Connection error: refused")
+    error_card = card._error_card
+    assert not error_card.isHidden()
+    assert error_card._title.text() == "连接失败"
+    assert error_card._summary.text() == "无法连接到 API 服务器。"
+    assert error_card._detail.text() == "Connection error: refused"
     card.start_retry_anim("超时", 1, 3, 2)
-    assert card._retry_status_widget is bar
+    assert card._retry_status_widget is not None
     assert card._retry_attempt_label.text() == "第 1/3 次重试"
     card.stop_streaming_anim()
-    assert bar.isHidden()
+    assert error_card.isHidden()
 
 
 def test_stream_animation_tracks_visibility(card):
@@ -64,8 +66,8 @@ def test_options_and_resize_placeholder_follow_body_after_retry(qtbot, card):
     main = card.layout()
     assert main.indexOf(card._assistant_bubble) < main.indexOf(card.resize_placeholder)
     assert main.indexOf(card.resize_placeholder) < main.indexOf(card.options_widget)
-    assert main.indexOf(card.options_widget) < main.indexOf(card._retry_status_widget)
-    assert main.indexOf(card._retry_status_widget) < main.indexOf(card._footer_bar)
+    assert main.indexOf(card.options_widget) < main.indexOf(card._error_card)
+    assert main.indexOf(card._error_card) < main.indexOf(card._footer_bar)
     label = next(label for label in card.options_widget.findChildren(QLabel) if label.text() == "• 继续")
     with qtbot.waitSignal(card.optionSelected) as clicked:
         qtbot.mouseClick(label, Qt.LeftButton)
