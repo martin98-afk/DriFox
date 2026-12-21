@@ -486,7 +486,7 @@ class ProjectTray(QFrame):
         self.setStyleSheet(f"""
             QFrame#projectTray {{ background: transparent; border: none; }}
             QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
-                background: {Colors.CARD_BG_SOLID}; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 10px; }}
+                background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 10px; }}
             QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{ background: {Colors.HOVER_BG}; }}
             QPushButton#projectTrayHandle:focus {{ border-color: {Colors.INPUT_BORDER}; }}
         """)

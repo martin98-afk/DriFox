@@ -26,6 +26,19 @@ from app.widgets.webview_pool import (  # noqa: E402
 )
 from PyQt5.QtWidgets import QApplication, QWidget  # noqa: E402
 
+
+@pytest.mark.parametrize(
+    ("seconds", "expected_ms"),
+    [(None, 5000), ("0.5", 500), ("0", 0), ("-1", 0), ("360", 300_000), ("nan", 5000)],
+)
+def test_idle_gc_converts_seconds_to_milliseconds(monkeypatch, seconds, expected_ms):
+    if seconds is None:
+        monkeypatch.delenv("DRIFOX_WEBVIEW_POOL_IDLE_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("DRIFOX_WEBVIEW_POOL_IDLE_SECONDS", seconds)
+    assert pool_mod._load_idle_gc_delay_ms() == expected_ms
+
+
 @pytest.fixture(scope="module")
 def qapp():
     app = QApplication.instance() or QApplication([])

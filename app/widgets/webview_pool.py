@@ -80,7 +80,8 @@ def _load_idle_gc_delay_ms() -> int:
             raise ValueError
     except (OverflowError, ValueError):
         seconds = 5.0
-    return max(0, min(300, int(seconds * 1000)))
+    # 配置上限为 300 秒，先按秒限制范围，再换算成 Qt 定时器的毫秒。
+    return int(max(0, min(300, seconds)) * 1000)
 
 
 # The old value was 180s.  That made a hidden tab retain renderer pages for
