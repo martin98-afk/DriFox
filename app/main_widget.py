@@ -24863,7 +24863,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """报错卡片「重试」：一键发送继续任务。"""
         if getattr(self, "_is_destroyed", False) or self._is_streaming:
             return
-        self._on_send_clicked(user_text="继续当前任务")
+        # preserve_input=True：不碰用户输入框/附件草稿，也不污染输入历史
+        self._on_send_clicked(user_text="继续当前任务", preserve_input=True)
 
     def _on_engine_error(self, error: str):
         if self._current_assistant_card:
