@@ -1633,8 +1633,17 @@ class OpenAIChatWorker(QThread):
             StopEvent,
         )
 
-        is_team = _check_team_member(
-            getattr(self.tool_executor, "_backend", None), str(getattr(self, "session_id", "") or "")
+        try:
+            worker_session_id = str(getattr(self, "session_id", "") or "")
+        except RuntimeError:
+            # PyQt worker 由测试或恢复路径通过 __new__ 构造时，SIP 属性读取
+            # 可能抛出未初始化异常。此时交给 backend 的当前会话回退。
+            worker_session_id = ""
+        backend_for_team = getattr(self.tool_executor, "_backend", None)
+        is_team = (
+            _check_team_member(backend_for_team, worker_session_id)
+            if worker_session_id
+            else _check_team_member(backend_for_team)
         )
 
         # 提前计算 current_message_text：事件构造与后续 trigger_event 都依赖它，
@@ -1669,7 +1678,7 @@ class OpenAIChatWorker(QThread):
                 return None
 
             # 获取 session_id：优先本 worker 所属会话（并发下窗口当前会话可能是别的）
-            _session_id = str(getattr(self, "session_id", "") or "")
+            _session_id = worker_session_id
             workdir = None
             get_workdir = getattr(backend, "get_session_workdir", None)
             if _session_id and callable(get_workdir):

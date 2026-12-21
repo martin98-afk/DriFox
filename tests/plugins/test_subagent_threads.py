@@ -296,14 +296,6 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monk
     manager._session_storage = lambda: history
     manager.set_session_send(send)
     manager.deliver_parent_events()
-    assert not sent
-    db = DatabaseManager()
-    db.close()
-    db.connect(str(tmp_path / SessionStore.DB_FILENAME))
-    manager.thread_store = AgentThreadStore(store.db, "restart")
-    live.session_id = "session"
-    manager.deliver_parent_events()
-    manager.deliver_parent_events()
     assert len(sent) == 1
     text, args = sent[0]
     assert "final answer" in text and args["expected_session_id"] == "session"
@@ -311,11 +303,15 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monk
         "role": "user", "_delivery_id": args["event_id"], "_hook_event": args["hook_event"],
         "_hook_injected": True, "content": text,
     }
+    live.session_id = "session"
     live.messages.append(msg)
     manager.deliver_parent_events()
     assert manager.thread_store.deliveries("session")
     # 消息已保存但还没 ack 就重启，仍然只出现一次。
     assert history.save({"session_id": "session", "messages": [msg.copy()]})
+    db = DatabaseManager()
+    db.close()
+    db.connect(str(tmp_path / SessionStore.DB_FILENAME))
     manager.thread_store = AgentThreadStore(store.db, "next restart")
     manager.deliver_parent_events()
     assert not manager.thread_store.deliveries("session")

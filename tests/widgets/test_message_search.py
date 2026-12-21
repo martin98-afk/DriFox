@@ -43,6 +43,43 @@ def test_main_widget_search_collects_batches_and_navigates(monkeypatch):
     assert [item for item in calls if item[0] == "scroll"] == [("scroll", 0), ("scroll", 0), ("scroll", 2), ("scroll", 0)]
 
 
+def test_search_loads_unread_history_window_before_collecting_hits():
+    from app.main_widget import OpenAIChatToolWindow
+
+    calls = []
+    win = SimpleNamespace(
+        _history_window_active=True,
+        _history_has_more_before=True,
+        _history_loaded_start=120,
+        _message_batch=[[{"role": "assistant", "content": "recent"}]],
+        _batch_cards=[[]],
+        _message_search_bar=SimpleNamespace(
+            set_result_count=lambda *values: calls.append(("count", *values)), result_label=SimpleNamespace(clear=lambda: None)
+        ),
+        _apply_message_search_highlight=lambda query: calls.append(("highlight", query)),
+        _restore_batch_ui=lambda index: None,
+        _scroll_to_batch_index=lambda index: calls.append(("scroll", index)),
+    )
+
+    def load_more():
+        win._message_batch = [
+            [{"role": "user", "content": "old needle"}],
+            *win._message_batch,
+        ]
+        win._batch_cards = [None, *win._batch_cards]
+        win._history_loaded_start = 0
+        win._history_has_more_before = False
+        return True
+
+    win._load_more_history_window = load_more
+    win._load_all_history_for_search = lambda: OpenAIChatToolWindow._load_all_history_for_search(win)
+    win._navigate_message_search = lambda direction: OpenAIChatToolWindow._navigate_message_search(win, direction)
+    OpenAIChatToolWindow._on_message_search_query(win, "needle")
+
+    assert win._message_search_hits == [(0, 0, 0)]
+    assert ("count", 1) in calls
+
+
 def test_searchable_message_text_handles_multimodal_content():
     message = {"content": [{"type": "text", "text": "alpha"}, {"type": "image_url", "image_url": {}}]}
     assert searchable_message_text(message) == "alpha"

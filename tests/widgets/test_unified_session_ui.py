@@ -30,6 +30,8 @@ def _make_stub(session_messages):
     inst._toggle_send_stop = MagicMock()
     inst._find_latest_assistant_card = MagicMock(return_value=None)
     inst._append_assistant_message = MagicMock(return_value=None)
+    inst.chat_layout = MagicMock()
+    inst.chat_layout.count.return_value = 0
     inst.backend = MagicMock()
     runner = MagicMock()
     runner.busy = True
@@ -199,3 +201,68 @@ def test_resume_stream_rebuilds_tool_and_thinking_blocks_without_overwrite():
     assert card.append_tool_result.call_args.kwargs.get("tool_call_id") == "t1"
     card.start_streaming_anim.assert_called_once()
     assert inst._current_assistant_card is card
+
+
+def test_resume_idle_session_restores_error_card_from_activity():
+    """后台报错切回：活动表 ERROR 行 → 在最新助手卡上恢复报错卡片。"""
+    inst, runner = _make_stub([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "partial"}])
+    runner.busy = False
+    inst.backend.session_snapshot.return_value = {
+        "activity": {"state": "error", "error": "[连接失败] 无法连接到 API 服务器"}
+    }
+    card = MagicMock()
+    inst._find_latest_assistant_card.return_value = card
+
+    assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-err") is False
+    card.set_error_state.assert_called_once_with(True, error_message="[连接失败] 无法连接到 API 服务器")
+    inst._set_ai_state.assert_called_once_with("error")
+    inst._append_assistant_message.assert_not_called()
+
+
+def test_resume_idle_session_restores_error_card_with_placeholder_when_tail_is_user():
+    """报错发生在无内容阶段（尾部是 user）：建占位助手卡承载报错卡片。"""
+    inst, runner = _make_stub([{"role": "user", "content": "hi"}])
+    runner.busy = False
+    inst.backend.session_snapshot.return_value = {"activity": {"state": "error", "error": "连接超时"}}
+    placeholder = MagicMock()
+    inst._append_assistant_message.return_value = placeholder
+
+    assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-err2") is False
+    inst._append_assistant_message.assert_called_once()
+    placeholder.set_error_state.assert_called_once_with(True, error_message="连接超时")
+    inst._find_latest_assistant_card.assert_not_called()
+
+
+def test_resume_idle_session_without_error_activity_keeps_idle():
+    """活动表无错误行（正常空闲会话）：切回不误触发报错卡片。"""
+    inst, runner = _make_stub([{"role": "user", "content": "hi"}])
+    runner.busy = False
+    inst.backend.session_snapshot.return_value = {"activity": {"state": "running", "error": ""}}
+    card = MagicMock()
+    inst._find_latest_assistant_card.return_value = card
+
+    assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-idle") is False
+    card.set_error_state.assert_not_called()
+    inst._set_ai_state.assert_not_called()
+    inst._append_assistant_message.assert_not_called()
+
+
+def test_resume_idle_session_reuses_kept_placeholder_assistant_card():
+    """保留卡片树已有占位助手卡（尾部仍是 user）：复用它而不是再建一张。"""
+    from app.widgets.message_card import MessageCard
+
+    inst, runner = _make_stub([{"role": "user", "content": "hi"}])
+    runner.busy = False
+    inst.backend.session_snapshot.return_value = {"activity": {"state": "error", "error": "连接超时"}}
+    kept_card = MagicMock(spec=MessageCard)
+    kept_card.role = "assistant"
+    item = MagicMock()
+    item.widget.return_value = kept_card
+    inst.chat_layout = MagicMock()
+    inst.chat_layout.count.return_value = 1
+    inst.chat_layout.itemAt.return_value = item
+    inst._find_latest_assistant_card.return_value = kept_card
+
+    assert OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-err3") is False
+    inst._append_assistant_message.assert_not_called()
+    kept_card.set_error_state.assert_called_once_with(True, error_message="连接超时")

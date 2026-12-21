@@ -1232,7 +1232,16 @@ def _session_control(host: Any):
             # 不能再经 action_queue 进入普通用户轮次。
             backend_delivery = getattr(type(target.backend), "deliver_internal_message", None)
             if callable(backend_delivery):
-                busy_before = bool(_engine_busy(target.backend))
+                # mailbox 内部已经按 expected_session_id 判断忙态。这里沿用同一
+                # 判据，避免窗口当前引擎与后台目标会话不一致时错误启动新轮次。
+                busy_checker = getattr(target.backend, "_internal_delivery_is_busy", None)
+                if callable(busy_checker):
+                    try:
+                        busy_before = bool(busy_checker(str(expected_session_id)))
+                    except Exception:  # noqa: BLE001 - 回退到公开引擎状态
+                        busy_before = bool(_engine_busy(target.backend))
+                else:
+                    busy_before = bool(_engine_busy(target.backend))
                 try:
                     accepted = bool(target.backend.deliver_internal_message(
                             str(text),

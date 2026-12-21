@@ -4088,6 +4088,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         query = str(query or "").strip()
         self._message_search_query = query
+        load_history = getattr(self, "_load_all_history_for_search", None)
+        if callable(load_history):
+            load_history()
         self._message_search_hits = collect_message_search_hits(getattr(self, "_message_batch", []), query)
         total = len(self._message_search_hits)
         self._message_search_hit_index = -1
@@ -4101,6 +4104,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._apply_message_search_highlight(query)
         if total:
             self._navigate_message_search(1)
+
+    def _load_all_history_for_search(self) -> None:
+        """搜索前补齐分段历史，确保老消息也能命中并定位。"""
+        if not getattr(self, "_history_window_active", False):
+            return
+        previous_start = None
+        # 每次读取由存储层限制为一页。游标没有前进时停止，避免存储插件
+        # 返回异常游标导致搜索卡死。
+        while getattr(self, "_history_has_more_before", False):
+            current_start = getattr(self, "_history_loaded_start", None)
+            if current_start == previous_start:
+                break
+            previous_start = current_start
+            if not self._load_more_history_window():
+                next_start = getattr(self, "_history_loaded_start", None)
+                if next_start == current_start:
+                    break
 
     def _apply_message_search_highlight(self, query: str, *, scroll: bool = False):
         for cards in getattr(self, "_batch_cards", ()) or ():
@@ -21878,22 +21898,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not isinstance(pending_kept, dict) or pending_kept.get("sid") != session_id:
             pending_kept = None
         self._pending_kept_restore = None
+        snapshot = {}
+        try:
+            snap = self.backend.session_snapshot(session_id)
+            if isinstance(snap, dict):
+                snapshot = snap
+        except Exception:  # noqa: BLE001 - runner 状态是回退来源
+            snapshot = {}
         runner = None
         try:
             runner = self.backend.session_runner(session_id)
         except Exception:  # noqa: BLE001 - 查询失败按非流式处理
             runner = None
         if runner is None:
+            self._restore_session_error_ui(session_id, snapshot)
             return False
         runner_busy = bool(getattr(runner, "busy", False))
-        service_running = False
-        try:
-            snapshot = self.backend.session_snapshot(session_id)
-            if isinstance(snapshot, dict):
-                service_running = bool(snapshot.get("running"))
-        except Exception:  # noqa: BLE001 - runner 状态是回退来源
-            pass
+        service_running = bool(snapshot.get("running"))
         if not runner_busy and not service_running:
+            # 后台会话报错走无头路径（UI 回调不执行），错误文本只在活动表行里：
+            # 切回时据此恢复报错卡片，否则报错态在切回后丢失。
+            self._restore_session_error_ui(session_id, snapshot)
             return False
         self._session_switched = False
         self._is_streaming = True
@@ -21946,6 +21971,54 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 card.start_streaming_anim()
         self._restore_pending_interaction_ui(session_id)
         return True
+
+    def _restore_session_error_ui(self, session_id: str, snapshot: dict) -> bool:
+        """切回后台已报错的会话：按活动表错误行恢复报错卡片。
+
+        后台会话报错走无头路径（UI 回调 _on_engine_error 不执行），错误文本只留在
+        活动表（ActivityRow.error，保留到 dismiss / 新 run / 删除）与活动通知里；
+        切回时据此重建报错卡片，否则报错态在切回后丢失。返回是否恢复了错误态。
+        """
+        activity = snapshot.get("activity") if isinstance(snapshot, dict) else None
+        if not isinstance(activity, dict) or str(activity.get("state") or "") != "error":
+            return False
+        error = str(activity.get("error") or "")
+        if not error:
+            return False
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        tail = session.messages[-1] if (session is not None and session.messages) else None
+        card = None
+        if isinstance(tail, dict) and tail.get("role") in ("assistant", "tool"):
+            card = self._find_latest_assistant_card()
+        elif self._chat_tail_card_is_assistant():
+            # 保留卡片树里已有上次恢复的占位助手卡（尾部仍是 user 消息）：复用，
+            # 避免重复建卡。
+            card = self._find_latest_assistant_card()
+        if card is None or _is_sip_deleted(card):
+            # 报错发生在无内容阶段（尾部仍是 user 消息）：建占位助手卡承载报错卡片，
+            # 与前台 _on_send_clicked 的占位卡形态一致。
+            try:
+                card = self._append_assistant_message(scroll=True)
+            except Exception as exc:  # noqa: BLE001 - 占位卡失败不拦切回
+                logger.warning(f"[UnifiedSession] 重建报错占位卡失败: {exc}")
+                card = None
+        if card is None:
+            return False
+        card.set_error_state(True, error_message=error)
+        self._set_ai_state("error")
+        return True
+
+    def _chat_tail_card_is_assistant(self) -> bool:
+        """布局最后一张消息卡是否为助手卡（跳过欢迎卡）。"""
+        for i in range(self.chat_layout.count() - 1, -1, -1):
+            item = self.chat_layout.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is None or getattr(widget, "_is_welcome", False):
+                continue
+            if isinstance(widget, MessageCard):
+                return str(getattr(widget, "role", "") or "") == "assistant"
+            return False
+        return False
 
     def _hydrate_streaming_card_from_runner(self, runner, card, kept=None) -> None:
         """切回运行中会话：用 worker 当前轮的完整内容重建卡片。

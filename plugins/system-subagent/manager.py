@@ -837,8 +837,8 @@ class SubAgentManager(QObject):
     ) -> bool:
         """单条结果经插件注入器发送。
 
-        mode=hook：流式中经 mailbox hook 通道静默注入当前对话上下文（不打断）。
-        空闲时由宿主 backend 直接追加隐藏 delivery 并落库，不启动普通父轮次。
+        mode=queue：空闲父会话启动新轮，流式父会话由 mailbox 保持当前轮注入。
+        宿主 backend 负责可靠追加隐藏 delivery 并按 delivery_id 去重。
         文案构建与通道选择均为插件所有物。
         """
         injector = self._resolve_result_injector()
