@@ -660,6 +660,86 @@ def test_new_device_unlocks_password_vault_and_restores_provider_keys(qtbot, mon
         svc.disable()
 
 
+def test_keyring_machine_with_stale_ciphertext_defers_password_mode(qtbot, monkeypatch, tmp_path):
+    """本机 keyring 模式残留跨设备密文时，云端 password 模式必须延迟迁移而不是同步失败。"""
+    from app.core.sync import config_sync as cs
+    from app.core.sync.provider_vault import VAULT, ProviderVault
+    from app.core.sync.repository import preferences
+    from app.utils.config import Settings
+    from app.utils.secret_store import encrypt_secret, is_ciphertext
+
+    monkeypatch.setattr(cs.ConfigSyncService, "_instance", None)
+    monkeypatch.setattr(cs, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(Settings, "_closing_down", False)
+    svc = cs.ConfigSyncService.get_instance()
+    cfg = Settings.get_instance()
+    config_path = tmp_path / "app.config"
+    monkeypatch.setattr(cfg, "file", config_path)
+    monkeypatch.setattr(cfg.secret_mode, "value", "keyring")
+    monkeypatch.setattr(cfg, "_secret_password", "")
+    monkeypatch.setattr(cfg, "_cipher_backup", {})
+    monkeypatch.setattr(cfg, "_secrets_locked", False)
+    monkeypatch.setattr(cfg, "_provider_vault_ciphertext", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_secret_mode", "")
+    monkeypatch.setattr(cfg, "_pending_cloud_provider_records", None)
+    monkeypatch.setattr(cfg.preferences_base_hash, "value", "")
+    monkeypatch.setattr(
+        cfg.llm_saved_providers,
+        "value",
+        {
+            "local-id": {
+                "config_id": "local-id",
+                "provider_name": "demo",
+                "API_URL": "https://example.org/v1",
+                "API_KEY": encrypt_secret("stale-key", "other-device-password"),
+            }
+        },
+    )
+    config_path.write_text("{}", encoding="utf-8")
+
+    cloud_key = "cloud-provider-key-for-test"
+    cloud_payload = encode(
+        {
+            "General": {"SecretMode": "password"},
+            "LLM": {
+                "SavedProviders": {
+                    "local-id": {
+                        "config_id": "local-id",
+                        "provider_name": "demo",
+                        "API_URL": "https://example.org/v1",
+                    }
+                }
+            },
+        },
+        encrypt_secret(json.dumps({VAULT: {"local-id": cloud_key}}), "shared-test-password"),
+    )
+    repo = Mock()
+    repo.read.return_value = cloud_payload, "cloud-v1"
+    repo.write.return_value = "cloud-v1"
+    svc._config_path = config_path
+    svc._sync_base_dir = tmp_path / "cache" / "preferences_base"
+    svc._drive = repo
+    svc._generation = 1
+    local = preferences(cfg.toDict())
+    vault = ProviderVault(cfg)
+    result = transfer(repo, local, svc._sync_base_dir / "base.json", vault, expected_base="")
+
+    try:
+        svc._finish_preferences(1, (local, vault), result, "")
+        assert svc._initial_sync_completed is True
+        assert svc._state == "idle"
+        assert cfg.secret_mode.value == "keyring"
+        assert cfg.secrets_locked is True
+        assert cfg._pending_cloud_secret_mode == "password"
+        assert cfg.unlock_secrets("shared-test-password") is True
+        assert cfg.secret_mode.value == "password"
+        assert cfg.llm_saved_providers.value["local-id"]["API_KEY"] == cloud_key
+        disk = json.loads(config_path.read_bytes())
+        assert is_ciphertext(disk["LLM"]["SavedProviders"]["local-id"]["API_KEY"])
+    finally:
+        svc.disable()
+
+
 @pytest.mark.parametrize("cloud_mode", ["keyring", "none"])
 def test_locked_password_machine_adopts_cloud_plaintext_key_and_mode(qtbot, monkeypatch, tmp_path, cloud_mode):
     from app.core.sync import config_sync as cs

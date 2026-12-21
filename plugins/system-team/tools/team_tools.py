@@ -29,6 +29,20 @@ from app.plugins.sdk import ToolResult
 GROUP_TEAM = "团队协作"
 
 
+def _member_label(agent_name, window_id) -> str:
+    """成员对外展示标识：长会话 ID 只展示后 4 位（如 plan@a453）。"""
+    from app.core.team.team_manager import member_label
+
+    return member_label(agent_name, window_id)
+
+
+def _ident_matches(member: dict, ident: str) -> bool:
+    """成员目标匹配：角色名 / 角色@完整ID / 角色@短后缀。"""
+    from app.core.team.team_manager import member_ident_matches
+
+    return member_ident_matches(member, ident)
+
+
 # ============================================================
 # 团队服务（内联实现：TeamManager 为主程序平台能力，插件 import 调用）
 # ============================================================
@@ -235,7 +249,7 @@ def _team_list_members(tool_ctx) -> ToolResult:
             status_label += f" 「{summary['subject'][:40]}」"
         # 🛡️ M1：行格式「agent_name: agent_name@window_id」便于按角色扫读；
         # 同时保留 @window_id 以满足现有按 window_id 标识成员的调用方式。
-        line = f"  - {m['agent_name']}: {m['agent_name']}@{m['window_id']}  {status_label}{suffix}"
+        line = f"  - {m['agent_name']}: {_member_label(m['agent_name'], m['window_id'])}  {status_label}{suffix}"
         desc = role_descs.get(m["agent_name"], "")
         if desc:
             line += f"\n      角色: {desc}"
@@ -352,19 +366,19 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
             target_runs = set()
             resolved = []
             for ident in ids:
-                matches = [m for m in members if ident in (m["agent_name"], f"{m['agent_name']}@{m['window_id']}")]
+                matches = [m for m in members if _ident_matches(m, ident)]
                 if not matches:
-                    return ToolResult(False, error="请用 team_manage(action=list) 查看目标团队，指定 角色@窗口ID。")
+                    return ToolResult(False, error="请用 team_manage(action=list) 查看目标团队，指定 角色@短ID。")
                 target_runs.update(m.get("run_id", "") for m in matches)
-                resolved.extend(f"{m['agent_name']}@{m['window_id']}" for m in matches)
+                resolved.extend(_member_label(m["agent_name"], m["window_id"]) for m in matches)
             if len(target_runs) != 1:
-                return ToolResult(False, error="请按团队分别派单，用 角色@窗口ID 指定收件人。")
+                return ToolResult(False, error="请按团队分别派单，用 角色@短ID 指定收件人。")
             leader_wid = tm.get_leader_window_id(run_id=next(iter(target_runs)))
             to_agent = resolved if is_group else resolved[0]
 
     if not is_member and leader_wid:
         leader_agent = tm.get_member_agent_name(leader_wid) or "leader"
-        leader_ident = f"{leader_agent}@{leader_wid}"
+        leader_ident = _member_label(leader_agent, leader_wid)
         text = str(message or "")
 
         if is_group:
@@ -401,11 +415,11 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
         if (target_pre or {}).get("window_id", "") != leader_wid:
             if target_pre is None:
                 members = tm.get_members()
-                available = ", ".join(f"{m['agent_name']}@{m['window_id']}" for m in members)
+                available = ", ".join(_member_label(m['agent_name'], m['window_id']) for m in members)
                 return ToolResult(False, error=f"未找到目标「{single}」。当前团队成员: {available}")
             wrapped = (
                 f"【外部消息改投·请转交】\n"
-                f"原目标: {target_pre.get('agent_name', '?')}@{target_pre.get('window_id', '?')}\n"
+                f"原目标: {_member_label(target_pre.get('agent_name', '?'), target_pre.get('window_id', '?'))}\n"
                 f"来自: 外部窗口(user)\n---\n{text}"
             )
             sender0 = _get_team_sender()
@@ -424,7 +438,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
                 True,
                 content=(
                     f"团队外消息须经 leader：已改投 leader「{leader_ident}」转交 (#{mail_id0})，"
-                    f"原目标「{target_pre.get('agent_name', '?')}@{target_pre.get('window_id', '?')}」。"
+                    f"原目标「{_member_label(target_pre.get('agent_name', '?'), target_pre.get('window_id', '?'))}」。"
                     f"\n执行状态用 team_manage(action=\"list\") 查看。"
                 ),
             )
@@ -481,7 +495,8 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
     if target is None:
         return ToolResult(False, error=f"未找到目标「{to_agent}」。请用 team_manage(action=list) 确认成员已就绪及窗口 ID。")
     to_run_id = target.get("run_id", "")
-    target_label = f"{target['agent_name']}@{target['window_id']}"
+    target_ident = f"{target['agent_name']}@{target['window_id']}"
+    target_label = _member_label(target["agent_name"], target["window_id"])
     cross_team_notice = ""
     if from_run_id and to_run_id and from_run_id != to_run_id:
         cross_team_notice = f"\n⚠ 跨团队消息已发送（{from_run_id} → {to_run_id}）：建议经双方 leader 协调任务边界"
@@ -493,7 +508,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
     mail_id = sender.send_task(
         from_window=window_id,
         from_agent=from_agent,
-        to_identifier=target_label,
+        to_identifier=target_ident,
         task_description=message,
         from_run_id=from_run_id,
         to_run_id=to_run_id,
@@ -517,7 +532,7 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
         )
     else:
         members = tm.get_members()
-        available = ", ".join(f"{m['agent_name']}@{m['window_id']}" for m in members)
+        available = ", ".join(_member_label(m['agent_name'], m['window_id']) for m in members)
         return ToolResult(False, error=f"未找到目标「{to_agent}」。当前团队成员: {available}")
 
 # ============================================================
@@ -750,7 +765,9 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
         try:
             new_leader = str(tm.get_leader_window_id(run_id=my_rid) or "")
             if new_leader:
-                lines.append(f"leader 已自动移交：{tm.get_member_agent_name(new_leader) or '?'}@{new_leader}")
+                lines.append(
+                    f"leader 已自动移交：{_member_label(tm.get_member_agent_name(new_leader) or '?', new_leader)}"
+                )
             else:
                 lines.append("团队已无存活成员，团队状态已清空。")
         except Exception:
@@ -962,7 +979,7 @@ def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolR
 
     lines = [f"已移除 {len(removed)} 个成员窗口：" if len(removed) > 1 else "已移除成员："]
     for r in removed:
-        lines.append(f"  - {r['agent_name']}@{r['window_id']}")
+        lines.append(f"  - {_member_label(r['agent_name'], r['window_id'])}")
     # 被移除窗口同步 UI 退出：清胶囊/团队分组并恢复权限与默认智能体
     # （否则成员窗口仍挂在左侧团队框里，看起来像没被踢掉）
     try:
@@ -980,7 +997,9 @@ def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolR
     if previous_leader in targets:
         new_leader = tm.get_leader_window_id(run_id=run_id)
         if new_leader:
-            lines.append(f"leader 已自动接任: {tm.get_member_agent_name(new_leader) or '?'}@{new_leader}")
+            lines.append(
+                f"leader 已自动接任: {_member_label(tm.get_member_agent_name(new_leader) or '?', new_leader)}"
+            )
     return ToolResult(True, content="\n".join(lines))
 
 
@@ -999,7 +1018,7 @@ _TEAM_SEND_SCHEMA = {
                 "to_agent": {
                     "type": ["string", "array"],
                     "items": {"type": "string"},
-                    "description": "角色名或角色@窗口ID；数组群发，* 仅本队且跳过自己",
+                    "description": "角色名或角色@短ID（成员会话 ID 后 4 位，如 plan@a453）；数组群发，* 仅本队且跳过自己",
                 },
                 "message": {"type": "string", "description": "消息内容"},
                 "task_id": {"type": "string", "description": "关联本队已有任务，普通沟通省略"},
@@ -1015,7 +1034,7 @@ _TEAM_MANAGE_SCHEMA = {
     "function": {
         "name": "team_manage",
         "description": (
-            "管理团队。list=跨窗口只读，返 agent_name@window_id。create=为队长和成员新开窗口，不切标签。"
+            "管理团队。list=跨窗口只读，返 agent_name@短ID（成员会话 ID 后 4 位，如 plan@a453）。create=为队长和成员新开窗口，不切标签。"
             "add=异步开窗，待 list 确认再派单。remove=同名全移除，不能移自己。leave=队长自动移交。"
         ),
         "parameters": {
@@ -1140,7 +1159,7 @@ def _format_task_list(tasks: list[dict], *, version: int, total: int, offset: in
             title = title[:_TASK_TITLE_LIMIT].rstrip() + "…"
         owner = task.get("owner", "")
         window = task.get("window", "")
-        assignee = f"{owner}@{window}" if owner and window else owner or "未指派"
+        assignee = _member_label(owner, window) if owner and window else owner or "未指派"
         progress = task.get("progress")
         progress_text = f"{progress}%" if progress is not None else "进度未知"
         line = (
@@ -1150,7 +1169,9 @@ def _format_task_list(tasks: list[dict], *, version: int, total: int, offset: in
         completed_by = task.get("completed_by", "")
         completed_window = task.get("completed_by_window", "")
         if completed_by and (completed_by, completed_window) != (owner, window):
-            completed_by_label = f"{completed_by}@{completed_window}" if completed_window else completed_by
+            completed_by_label = (
+                _member_label(completed_by, completed_window) if completed_window else completed_by
+            )
             line += f" · 完成人 {_markdown_cell(completed_by_label)}"
         if task.get("depends_on"):
             dependencies = ",".join(task["depends_on"])
@@ -1189,7 +1210,7 @@ def _format_task_changes(snapshot: dict, *, since_version: int, offset: int, lim
             progress_text = f"{progress}%" if progress is not None else "进度未知"
             owner = task.get("owner", "")
             window = task.get("window", "")
-            assignee = f"{owner}@{window}" if owner and window else owner or "未指派"
+            assignee = _member_label(owner, window) if owner and window else owner or "未指派"
             line += (
                 f" · {_markdown_cell(task.get('title', ''))} · "
                 f"{_task_status_label(task.get('status', ''))} {progress_text} · {_markdown_cell(assignee)}"
@@ -1297,7 +1318,7 @@ def register(registry):
                         },
                         "task_id": {"type": "string", "description": "任务编号；read_mail 时为邮件编号"},
                         "title": {"type": "string"},
-                        "assignee": {"type": "string", "description": "角色或 角色@窗口ID"},
+                        "assignee": {"type": "string", "description": "角色名或 角色@短ID（成员会话 ID 后 4 位）"},
                         "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]},
                         "progress": {
                             "type": "integer",

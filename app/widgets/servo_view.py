@@ -1475,9 +1475,22 @@ class ServoView(QWidget):
             return
         if self._frames_paused:
             size = 0
-        capacity = _frame_buffer_capacity(size, self._max_bytes)
-        if capacity == self._frame_capacity or self._frame_capacity >= capacity > self._frame_capacity // 2:
+        needed = _frame_buffer_capacity(size, self._max_bytes)
+        current = self._frame_capacity
+        if needed == current:
             return
+        if needed > current:
+            # 连续拖拽放大时，每 1px 宽度都会增加几 KB 像素字节；按精确容量重映射会让
+            # 每一帧都重建临时文件/mmap 并通知 Servo host 重新映射（在途帧作废 → 画面发滞）。
+            # 初始按精确容量（不额外占内存），之后的扩容预留 25%（至少 64KB）余量。
+            capacity = needed
+            if current > 0:
+                headroom = max(64 * 1024, needed // 4)
+                capacity = min(self._max_bytes, needed + headroom)
+        elif current >= needed > current // 2:
+            return  # 缩容不超过一半：沿用旧映射
+        else:
+            capacity = needed  # 缩到一半以下（或暂停归零）：释放多余内存
         name = ""
         self._release_frame_mapping()
         if capacity and size <= capacity:

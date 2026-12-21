@@ -1304,7 +1304,9 @@ class OpenAIChatWorker(QThread):
                         task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
                     from_agent = mail.get("from_agent", "?")
                     from_window = mail.get("from_window", "?")
-                    sender_id = f"{from_agent}@{from_window}"
+                    from app.core.team.team_manager import member_label
+
+                    sender_id = member_label(from_agent, from_window)
                     content = (
                         f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n"
                         f"{task_desc}\n\n"

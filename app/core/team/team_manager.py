@@ -95,6 +95,44 @@ def session_is_team_member(session_or_id) -> bool:
         return False
 
 
+# ── 成员展示标识：长会话 ID 只展示后 4 位（省 token；解析仍接受完整 ID 与短后缀）──
+
+_MEMBER_SHORT_LEN = 4
+_MEMBER_SHORT_MIN_LEN = 9  # 仅长身份 ID（session_id 32 位）缩写；历史短 ID（win_01）原样
+
+
+def short_member_id(window_id: str) -> str:
+    """成员标识后缀：长身份 ID（会话 ID）取后 4 位；旧短 ID 原样返回。"""
+    wid = str(window_id or "")
+    if len(wid) < _MEMBER_SHORT_MIN_LEN:
+        return wid
+    return wid[-_MEMBER_SHORT_LEN:]
+
+
+def member_label(agent_name: str, window_id: str) -> str:
+    """成员对外展示标识 agent@短后缀（如 plan@a453）。"""
+    agent = str(agent_name or "")
+    short = short_member_id(window_id)
+    return f"{agent}@{short}" if short else agent
+
+
+def member_ident_matches(member: dict, ident: str) -> bool:
+    """成员标识匹配：角色名 / 角色@完整ID / 角色@短后缀（会话 ID 后 4 位）。"""
+    ident = str(ident or "")
+    if not ident:
+        return False
+    agent = str(member.get("agent_name") or "")
+    wid = str(member.get("window_id") or "")
+    if ident in (agent, wid):
+        return True
+    if "@" in ident:
+        id_agent, id_wid = ident.rsplit("@", 1)
+        if id_agent != agent or not id_wid:
+            return False
+        return wid == id_wid or (len(id_wid) >= 4 and wid.endswith(id_wid))
+    return False
+
+
 class TeamManager:
     """团队协作管理器（单例）"""
 
@@ -846,6 +884,16 @@ class TeamManager:
             for m in members:
                 if m.get("agent_name") == agent and m.get("window_id") == wid:
                     return m
+            # 短后缀匹配（展示层用 session_id 后 4 位）：仅唯一命中才有效
+            if wid and len(wid) >= 4:
+                suffix = [
+                    m
+                    for m in members
+                    if m.get("agent_name") == agent
+                    and str(m.get("window_id") or "").endswith(wid)
+                ]
+                if len(suffix) == 1:
+                    return suffix[0]
             return None
 
         # 按 agent 名匹配
@@ -1775,10 +1823,9 @@ class TeamManager:
                         continue
                     if status is not None and task.get("status") != status:
                         continue
-                    if assignee is not None and assignee not in (
-                        task.get("owner", ""),
-                        task.get("window", ""),
-                        f"{task.get('owner', '')}@{task.get('window', '')}" if task.get("window") else "",
+                    if assignee is not None and not member_ident_matches(
+                        {"agent_name": task.get("owner", ""), "window_id": task.get("window", "")},
+                        assignee,
                     ):
                         continue
                     item = deepcopy(task)
@@ -1830,7 +1877,7 @@ class TeamManager:
             next_offset = offset + len(text)
             return {
                 "id": mail_id,
-                "from": f"{mail.get('from_agent', '?')}@{mail.get('from_window', '?')}",
+                "from": member_label(mail.get("from_agent", "?"), mail.get("from_window", "?")),
                 "subject": mail.get("subject", ""),
                 "offset": offset,
                 "next": next_offset if next_offset < len(body) else None,
@@ -1955,7 +2002,7 @@ class TeamManager:
                     body=task["title"],
                 )
         if prior_wid and any(m["window_id"] == prior_wid for m in self.get_members(key[0], run_id=key[1])):
-            target = f"{task['owner']}@{next_wid}" if next_wid else "待认领"
+            target = member_label(task["owner"], next_wid) if next_wid else "待认领"
             outbox[f"{tid}:release:{prior_wid}"] = dict(
                 common,
                 id=self._next_mail_id(),
@@ -1963,7 +2010,7 @@ class TeamManager:
                 to_window=prior_wid,
                 to_agent=old["owner"],
                 subject=f"负责人变更 · {tid}",
-                body=f"{actor} 已将「{task['title']}」的负责人从 {old['owner']}@{prior_wid} 改为 {target}。请停止按原指派继续执行。",
+                body=f"{actor} 已将「{task['title']}」的负责人从 {member_label(old['owner'], prior_wid)} 改为 {target}。请停止按原指派继续执行。",
             )
 
     def save_team_task(
@@ -2082,7 +2129,7 @@ class TeamManager:
                     raise ValueError("前置任务尚未完成，当前任务暂不可认领")
                 if task["window"] and task["window"] != window_id:
                     if any(m["window_id"] == task["window"] for m in self.get_members(team_name, run_id=key[1])):
-                        raise ValueError(f"任务已由 {task['owner']}@{task['window']} 负责")
+                        raise ValueError(f"任务已由 {member_label(task['owner'], task['window'])} 负责")
                 task.update(owner=actor, window=window_id)
                 if task["status"] == "pending":
                     task["status"] = "in_progress"
@@ -2113,10 +2160,10 @@ class TeamManager:
                     matches = [
                         m
                         for m in self.get_members(team_name, run_id=key[1])
-                        if assignee in (m["window_id"], m["agent_name"], f"{m['agent_name']}@{m['window_id']}")
+                        if member_ident_matches(m, assignee)
                     ]
                     if len(matches) != 1:
-                        raise ValueError("请选择唯一的本团队负责人，可用 角色@窗口ID 指定")
+                        raise ValueError("请选择唯一的本团队负责人，可用 角色@短ID 指定")
                     task.update(owner=matches[0]["agent_name"], window=matches[0]["window_id"])
                 else:
                     task.update(owner="", window="")
@@ -2382,7 +2429,7 @@ class TeamManager:
             self._write_mail(team_name, wid, mail)
             sent.append(
                 {
-                    "identifier": f"{mail['to_agent']}@{wid}",
+                    "identifier": member_label(mail["to_agent"], wid),
                     "mail_id": this_mail_id,
                     "to_run_id": to_run_id,
                     "cross_team": bool(from_run_id and to_run_id and from_run_id != to_run_id),

@@ -6580,7 +6580,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         task_desc = _clip_team_mail_desc(task_desc, mail)
         from_agent = mail.get("from_agent", "?")
         from_window = mail.get("from_window", "?")
-        sender_id = f"{from_agent}@{from_window}"
+        from app.core.team.team_manager import member_label
+
+        sender_id = member_label(from_agent, from_window)
 
         content = (
             f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n"
@@ -6645,7 +6647,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         task_desc = _clip_team_mail_desc(task_desc, mail)
         from_agent = mail.get("from_agent", "?")
         from_window = mail.get("from_window", "?")
-        sender_id = f"{from_agent}@{from_window}"
+        from app.core.team.team_manager import member_label
+
+        sender_id = member_label(from_agent, from_window)
         user_msg = f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n{task_desc}"
 
         ctx = {"mail": mail, "from_agent": from_agent}
@@ -6831,7 +6835,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if not session or not session.messages:
             return False
-        target_sender = f"{mail.get('from_agent', '?')}@{mail.get('from_window', '?')}"
+        from app.core.team.team_manager import member_label
+
+        target_sender = member_label(mail.get("from_agent", "?"), mail.get("from_window", "?"))
+        full_sender = f"{mail.get('from_agent', '?')}@{mail.get('from_window', '?')}"
         mail_id = mail.get("id", "")
         marker_idx = -1
         for i, msg in enumerate(session.messages):
@@ -6843,7 +6850,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
                 content = content_to_text(content)
             text = str(content)
-            if (mail_id and mail_id in text) or (target_sender in text and "任务邮件" in text):
+            if (mail_id and mail_id in text) or (
+                (target_sender in text or full_sender in text) and "任务邮件" in text
+            ):
                 marker_idx = i
         if marker_idx < 0:
             return False

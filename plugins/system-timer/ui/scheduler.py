@@ -402,7 +402,7 @@ class TimerScheduler:
         if text.startswith("agent:"):
             ident = text[len("agent:") :].strip()
             if not ident:
-                return "", "", "", "watch=agent: 需要提供角色名（可写 agent@window_id）"
+                return "", "", "", "watch=agent: 需要提供角色名（可写 agent@短ID，成员会话 ID 后 4 位）"
             window_id = self._resolve_agent_window(ident)
             if not window_id:
                 return "", "", "", f"未找到团队成员 {ident}（团队未组建或成员已退出）"
@@ -412,7 +412,7 @@ class TimerScheduler:
 
     @staticmethod
     def _resolve_agent_window(ident: str) -> str:
-        """团队成员标识（角色名或角色名@window_id）→ 窗口 id。"""
+        """团队成员标识（角色名或角色名@短ID）→ 窗口 id。"""
         try:
             from app.core.team.team_manager import TeamManager
 

@@ -791,7 +791,7 @@ class Settings(QConfig):
         """用密码解锁密钥：成功则回填明文、清除 locked，返回 True"""
         if not self.verify_secret_password(password):
             return False
-        from app.utils.secret_store import SecretStore, unwrap_secrets
+        from app.utils.secret_store import SecretStore, is_ciphertext, unwrap_secrets
 
         # locked 期间内存里是空值（密文只留在 _cipher_backup），先把密文填回
         # 内存再解密，否则 unwrap 对空值无动作、解锁后仍拿不到明文
@@ -810,9 +810,16 @@ class Settings(QConfig):
                 from app.utils.secret_store import decrypt_secret
 
                 records = deepcopy(pending_providers)
+                # 跨设备残留的密文占位不是可用密钥：先清掉，让云端密钥包回填，
+                # 云端没有该条时 restore_providers 会保留本机刚解出的明文。
+                for info in records.values():
+                    if isinstance(info, dict) and is_ciphertext(info.get("API_KEY")):
+                        info.pop("API_KEY", None)
                 if self._provider_vault_ciphertext:
                     cloud_keys = json.loads(decrypt_secret(self._provider_vault_ciphertext, password))[VAULT]
                     for key, info in records.items():
+                        if not isinstance(info, dict):
+                            continue
                         uid = str(info.get("config_id") or key).strip()
                         if uid in cloud_keys and not info.get("API_KEY"):
                             info["API_KEY"] = cloud_keys[uid]

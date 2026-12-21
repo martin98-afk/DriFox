@@ -1975,13 +1975,39 @@ class SubAgentExecutor(QThread):
 
         controller = None
         backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
+        session_role = ""
+        sid = str(getattr(self, "_task_session_id", "") or "")
         if backend is not None:
             controller = getattr(backend, "tool_permission_controller", None)
+            try:
+                sess = backend.get_current_session(sid) if sid else None
+                if sess is not None:
+                    from app.core.team.team_manager import session_agent
+
+                    session_role = str(session_agent(sess) or "")
+            except Exception:
+                session_role = ""
 
         policies: Dict[str, str] = {}
+        use_controller_layer = False
         if controller is not None:
-            toggles = controller.get_toggles()
-            behavior = controller.get_behavior()
+            active_agent = str(controller.get_active_agent_name() or "")
+            if session_role:
+                use_controller_layer = (not active_agent) or active_agent == session_role
+            else:
+                # 普通会话：仅当子代理所属任务会话即窗口当前绑定会话时，active 层才代表它
+                try:
+                    bound = str(getattr(backend, "_ui_session_id", "") or "")
+                    use_controller_layer = (not active_agent) or (bool(sid) and sid == bound)
+                except Exception:
+                    use_controller_layer = not active_agent
+            if use_controller_layer:
+                toggles = controller.get_toggles()
+                behavior = controller.get_behavior()
+            else:
+                toggles = controller.get_user_toggles()
+                behavior = controller.get_user_behavior()
+                policies = controller.get_user_tool_policies()
         else:
             from app.utils.config import Settings
 
@@ -1995,11 +2021,21 @@ class SubAgentExecutor(QThread):
             # per-tool 关闭策略优先，缺失回退全局 behavior（与 UI 引擎 _check_tool_permission 同口径）
             from app.core.tools.tool_permission_controller import resolve_tool_off_policy
 
-            return resolve_tool_off_policy(check_name, controller, policies, behavior)
+            return resolve_tool_off_policy(
+                check_name,
+                controller if use_controller_layer else None,
+                policies,
+                behavior,
+            )
 
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（覆盖模板 deny）
         # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
-        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
+        if (
+            controller is not None
+            and use_controller_layer
+            and check_name == tool_name
+            and controller.is_user_modified(check_name)
+        ):
             return "allow"
 
         # 未调整（默认开启）→ 模板 PermissionResolver（模板 deny 执行层拦截）

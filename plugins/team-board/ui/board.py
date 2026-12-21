@@ -588,22 +588,24 @@ class TeamBoard(QWidget):
         self._show_detail()
 
     def _show_detail(self):
+        from app.core.team.team_manager import member_label as _member_label
+
         heading = meta = body = result = ""
         if self.tabs.currentIndex() == 0:
             task = self._tasks.get(self._selected)
             if task:
                 heading = f"{task['id']}　{task['title']}"
-                owner = f"{task['owner']}@{task['window']}" if task["window"] else "待认领"
+                owner = _member_label(task["owner"], task["window"]) if task["window"] else "待认领"
                 meta = f"{STATES.get(task['status'], task['status'])}　·　{owner}　·　{task['created_by']} 创建"
                 if task.get("progress") is not None:
                     meta += f"　·　{task['progress']}%"
                 body = f"创建于 {clock_text(task['created_at'])}　·　更新于 {clock_text(task['updated_at'])}"
                 for change in task.get("assignment_history", ()):
-                    old = f"{change['from_owner']}@{change['from_window']}" if change["from_window"] else "待认领"
-                    new = f"{change['to_owner']}@{change['to_window']}" if change["to_window"] else "待认领"
-                    body += f"\n{clock_text(change['at'])}　{change['by']}@{change['by_window']}　{old} → {new}"
+                    old = _member_label(change["from_owner"], change["from_window"]) if change["from_window"] else "待认领"
+                    new = _member_label(change["to_owner"], change["to_window"]) if change["to_window"] else "待认领"
+                    body += f"\n{clock_text(change['at'])}　{_member_label(change['by'], change['by_window'])}　{old} → {new}"
                 if task.get("completed_at"):
-                    body += f"\n{task['completed_by']}@{task['completed_by_window']} 完成于 {clock_text(task['completed_at'])}"
+                    body += f"\n{_member_label(task['completed_by'], task['completed_by_window'])} 完成于 {clock_text(task['completed_at'])}"
         elif self._event_key:
             mail = self.flow_model.mails.get(self._event_key[0])
             if mail:

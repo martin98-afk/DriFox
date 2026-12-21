@@ -259,10 +259,34 @@ class UIEngine(BaseEngine):
         if self._backend is not None:
             controller = getattr(self._backend, "tool_permission_controller", None)
 
+        # 会话级团队角色（metadata.agent）：成员会话的权限属于会话自身，不能依赖
+        # 窗口级 controller 的 active 层——同窗口其它会话绑定/切换角色会覆盖它，
+        # 让后台运行中的会话（建团开成员会话时尤甚）工具短暂被误禁。
+        session_role = ""
+        try:
+            from app.core.team.team_manager import session_agent
+
+            _sess = self._session_manager.get_current_session() if self._session_manager is not None else None
+            if _sess is not None:
+                session_role = str(session_agent(_sess) or "")
+        except Exception:
+            session_role = ""
+
         policies: Dict[str, str] = {}
+        use_controller_layer = False
         if controller is not None:
-            toggles = controller.get_toggles()
-            behavior = controller.get_behavior()
+            active_agent = str(controller.get_active_agent_name() or "")
+            engine_role = str(self._current_agent or "")
+            # 窗口 controller 的 active 层属于当前绑定会话：与引擎角色一致或处于
+            # 用户模式（无激活角色，active==user 偏好）时可用；否则退回用户偏好层。
+            use_controller_layer = (not active_agent) or active_agent == engine_role
+            if use_controller_layer:
+                toggles = controller.get_toggles()
+                behavior = controller.get_behavior()
+            else:
+                toggles = controller.get_user_toggles()
+                behavior = controller.get_user_behavior()
+                policies = controller.get_user_tool_policies()
         else:
             # 兜底：全局 Settings（API 模式等无 controller 的场景）
             from app.utils.config import Settings
@@ -277,13 +301,23 @@ class UIEngine(BaseEngine):
             # per-tool 关闭策略优先，缺失回退全局 behavior（ask/deny 由 INTERACTIVE 策略驱动对话框）
             from app.core.tools.tool_permission_controller import resolve_tool_off_policy
 
-            policy = resolve_tool_off_policy(check_name, controller, policies, behavior)
+            policy = resolve_tool_off_policy(
+                check_name,
+                controller if use_controller_layer else None,
+                policies,
+                behavior,
+            )
             logger.info(f"[ToolToggle] tool={tool_name} check_name={check_name} enabled=False policy={policy}")
             return policy
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（跳过模板 deny）
         # 与子智能体 _check_ui_tool_permission 语义一致："UI 覆盖模板"
         # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
-        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
+        if (
+            controller is not None
+            and use_controller_layer
+            and check_name == tool_name
+            and controller.is_user_modified(check_name)
+        ):
             logger.debug(f"[ToolToggle] tool={tool_name} 用户显式开启，放行（覆盖模板）")
             return "allow"
         # ========== 工具开关过滤结束 ==========
@@ -297,8 +331,11 @@ class UIEngine(BaseEngine):
         # UI 开关(user toggles)控制，不再受 _current_agent(团队角色 /
         # UI 切换角色)的 permission 模板限制——否则恢复后执行行为与
         # agent 激活期间一致，用户感觉"权限控制没生效"。
-        if controller is not None and not controller.is_agent_active():
-            return "allow"
+        # 例外：团队会话自带角色（session_role 非空）→ 始终按本会话角色模板判定，
+        # 不受窗口 controller 当前激活角色/用户模式切换影响。
+        if not session_role and controller is not None:
+            if not controller.is_agent_active() or not use_controller_layer:
+                return "allow"
 
         try:
             agent = agent_manager.get_agent(self._current_agent)

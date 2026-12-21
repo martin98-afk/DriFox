@@ -685,6 +685,13 @@ class ConfigSyncService(QObject):
                     and not is_ciphertext(str(info.get("API_KEY") or ""))
                     for info in current_providers.values()
                 )
+                # switch_secret_mode 拒绝无密码切到 password 的判据是「存在非空
+                # API_KEY（含密文）或 _cipher_backup」，与 has_local_plain_keys 不同：
+                # 本机残留跨设备密文时也必须延迟迁移，否则 switch 失败直接报同步失败。
+                has_local_keys = isinstance(current_providers, dict) and any(
+                    isinstance(info, dict) and bool(str(info.get("API_KEY") or ""))
+                    for info in current_providers.values()
+                )
                 mode_snapshot = local.get("General", {}).get("SecretMode")
                 if current_secret_mode != mode_snapshot or (vault.password and cfg._secret_password != vault.password):
                     # 只记下已完成的上传，不能用旧快照覆盖刚选择的加密方式。
@@ -697,6 +704,10 @@ class ConfigSyncService(QObject):
                     cloud_secret_mode == MODE_PASSWORD and not cfg._secret_password and has_local_plain_keys
                 )
                 defer_secret_mode = preserve_plain_password_keys or (
+                    cloud_secret_mode == MODE_PASSWORD
+                    and not cfg._secret_password
+                    and (has_local_keys or bool(cfg._cipher_backup))
+                ) or (
                     cloud_secret_mode in (MODE_KEYRING, MODE_PASSWORD, MODE_NONE)
                     and current_secret_mode != cloud_secret_mode
                     and bool(cfg._cipher_backup)

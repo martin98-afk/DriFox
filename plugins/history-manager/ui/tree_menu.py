@@ -54,6 +54,7 @@ _ICONS = {
     "team": "团队",
     "close": "关闭",
     "trash": "删除",
+    "copy": "复制",
 }
 
 # 叶子条目超过该数量时改走「可搜索的独立浮层」：普通 QMenu 会把整屏铺满
@@ -424,7 +425,9 @@ class _DangerMenuRow(QWidget):
         self.setFixedHeight(max(32, scale_font_size(13) + 20))
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 0, 24, 0)
-        layout.setSpacing(10)
+        # 自绘 QWidgetAction 不吃 QSS 的 QMenu::item padding，文字起点比普通行
+        # 偏左 26px（实测）；图标已对齐，只能靠这段间距补齐。
+        layout.setSpacing(36)
         glyph = QLabel(self)
         glyph.setFixedWidth(16)
         glyph.setAttribute(Qt.WA_TransparentForMouseEvents, True)

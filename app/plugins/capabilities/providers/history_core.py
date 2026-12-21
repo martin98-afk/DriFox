@@ -260,7 +260,27 @@ def _session_manage(host: Any):
             return False
         return True
 
-    return {"select": select, "new": new}
+    def new_temp() -> bool:
+        # 先走正常新建（旧会话在 _create_new_session 内落盘），再把空白新会话切到临时态；
+        # 不直接调 set_temp_scope(True) 否则旧会话会被提前标成临时而跳过落盘。
+        fn = getattr(host, "_new_chat_action", None)
+        if not callable(fn):
+            fn = getattr(host, "_create_new_session", None)
+        if not callable(fn):
+            return False
+        try:
+            fn()
+            setter = getattr(host, "set_temp_scope", None)
+            if callable(setter):
+                setter(True)
+            input_area = getattr(host, "input_area", None)
+            if input_area is not None and hasattr(input_area, "setFocus"):
+                input_area.setFocus()
+        except Exception as e:
+            logger.warning(f"[Capability] 新建临时会话失败: {e}")
+            return False
+        return True
+    return {"select": select, "new": new, "new_temp": new_temp}
 
 
 # ──────────────────── 项目（读 / 写） ────────────────────
