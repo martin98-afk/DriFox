@@ -748,6 +748,11 @@ class _StartBridge(QObject):
 
 # ── 页面 widget ───────────────────────────────────────────────────────
 
+# 开始页隐藏超过该时长即释放 Servo 视图，让共享插件宿主随最后一个视图消失而
+# 自行退出（空闲插件宿主实测常驻 272 MiB）；再次显示时由 showEvent 懒重建。
+_IDLE_RELEASE_MS = 120_000
+
+
 class WorkbenchStartPage(QWidget):
     """右侧工作台开始页（WebView 渲染）。
 
@@ -772,6 +777,9 @@ class WorkbenchStartPage(QWidget):
         self._entries: List[Dict[str, Any]] = []
         self._theme_css, self._dark = theme_snapshot()
         self._push_pending = False
+        self._idle_release_timer = QTimer(self)
+        self._idle_release_timer.setSingleShot(True)
+        self._idle_release_timer.timeout.connect(self._release_view)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -800,7 +808,36 @@ class WorkbenchStartPage(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         super().showEvent(event)
+        self._idle_release_timer.stop()
         self._ensure_view()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt 回调
+        super().hideEvent(event)
+        if self._view is not None and _IDLE_RELEASE_MS > 0:
+            self._idle_release_timer.start(_IDLE_RELEASE_MS)
+
+    def _release_view(self) -> None:
+        """隐藏超时后释放 Servo 视图：共享插件宿主随最后一个视图销毁退出。"""
+        view = self._view
+        if view is None:
+            return
+        self._view = None
+        self._ready = False
+        self._push_pending = False
+        channel, self._channel = self._channel, None
+        bridge, self._bridge = self._bridge, None
+        try:
+            self._layout.removeWidget(view)
+        except RuntimeError:
+            pass
+        view.deleteLater()
+        for obj in (bridge, channel):
+            if obj is None:
+                continue
+            try:
+                obj.deleteLater()
+            except RuntimeError:
+                pass
 
     def _ensure_view(self) -> None:
         if self._view is not None:

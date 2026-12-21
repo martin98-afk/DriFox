@@ -160,13 +160,15 @@ class ChatAreaModule(UIModule):
 
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt, QTimer
-        from PyQt5.QtWidgets import QSizePolicy, QWidget
+        from PyQt5.QtGui import QKeySequence
+        from PyQt5.QtWidgets import QShortcut, QSizePolicy, QWidget
         from qfluentwidgets import SingleDirectionScrollArea
 
         # CHAT_SCROLL_STYLE 单一数据源在 ui_helpers（2026-09-29 断反向 import）
         from app.widgets.ui_helpers import CHAT_SCROLL_STYLE
         from app.utils.theme_manager import theme_manager
         from app.widgets.decoration_layer import DecorationLayer
+        from app.widgets.message_search import MessageSearchBar
 
         layout = host.layout()
 
@@ -221,11 +223,29 @@ class ChatAreaModule(UIModule):
         # _top_card_container / _bottom_card_container 已在 setup_ui 头部创建
         if getattr(host, "_top_card_container", None) is not None:
             layout.addWidget(host._top_card_container)
+        host._message_search_bar = MessageSearchBar(host)
+        query_handler = getattr(host, "_on_message_search_query", None)
+        next_handler = getattr(host, "_navigate_message_search", None)
+        close_handler = getattr(host, "_close_message_search", None)
+        if callable(query_handler):
+            host._message_search_bar.queryChanged.connect(query_handler)
+        if callable(next_handler):
+            host._message_search_bar.nextRequested.connect(lambda: next_handler(1))
+            host._message_search_bar.previousRequested.connect(lambda: next_handler(-1))
+        if callable(close_handler):
+            host._message_search_bar.closed.connect(close_handler)
+        host._message_search_bar.hide()
         layout.addWidget(host.chat_scroll_area, 1)
         if getattr(host, "_bottom_card_container", None) is not None:
             layout.addWidget(host._bottom_card_container)
 
         overlay_session_bar(host)
+
+        toggle_handler = getattr(host, "_toggle_message_search", None)
+        if callable(toggle_handler):
+            host._message_search_shortcut = QShortcut(QKeySequence.StandardKey.Find, host)
+            host._message_search_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            host._message_search_shortcut.activated.connect(toggle_handler)
 
         # ── PR3：装饰件叠加层（decorations） ──
         # 注意：scene_layer 由 TabManagerWindow 在自己的 _chat_frame 上创建

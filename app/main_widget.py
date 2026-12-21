@@ -3607,6 +3607,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             else:
                 # 兜底：原 setup_ui 装配代码（保持向后兼容）
                 layout.addWidget(self._top_card_container)
+                from PyQt5.QtGui import QKeySequence
+                from PyQt5.QtWidgets import QShortcut
+                from app.widgets.message_search import MessageSearchBar
+
+                self._message_search_bar = MessageSearchBar(self)
+                self._message_search_bar.queryChanged.connect(self._on_message_search_query)
+                self._message_search_bar.nextRequested.connect(lambda: self._navigate_message_search(1))
+                self._message_search_bar.previousRequested.connect(lambda: self._navigate_message_search(-1))
+                self._message_search_bar.closed.connect(self._close_message_search)
+                self._message_search_bar.hide()
 
                 self.chat_scroll_area = SingleDirectionScrollArea(self)
                 # 与 ChatAreaModule 同口径：1px 下限，宽度随视口收缩
@@ -3643,6 +3653,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 下方卡片容器
                 layout.addWidget(self._bottom_card_container)
                 overlay_session_bar(self)
+                self._message_search_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
+                self._message_search_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+                self._message_search_shortcut.activated.connect(self._toggle_message_search)
 
                 # [P1 步骤6] chat_scroll_area 就绪后接 rangeChanged 事件驱动贴底
                 self._wire_scroll_range_changed()
@@ -4031,6 +4044,92 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         tm = TabManagerWindow.get_instance()
         if tm is not None:
             tm.open_workbench_history()
+
+    def _toggle_message_search(self):
+        """切换消息列表内搜索条，Ctrl+F 重复按下时保留当前查询。"""
+        bar = getattr(self, "_message_search_bar", None)
+        if bar is None:
+            return
+        if bar.isVisible():
+            bar.input.setFocus()
+            bar.input.selectAll()
+        else:
+            bar.show_search(getattr(self, "_message_search_query", ""))
+        self._position_message_search_bar()
+
+    def _position_message_search_bar(self):
+        bar = getattr(self, "_message_search_bar", None)
+        area = getattr(self, "chat_scroll_area", None)
+        if bar is None or area is None:
+            return
+        rect = area.geometry()
+        bar.setGeometry(rect.x() + 10, rect.y() + 6, max(180, rect.width() - 20), 42)
+        bar.raise_()
+
+    def _close_message_search(self):
+        bar = getattr(self, "_message_search_bar", None)
+        if bar is not None:
+            bar.hide()
+        self._message_search_query = ""
+        self._message_search_hit_batches = []
+        self._message_search_hit_index = -1
+        self._apply_message_search_highlight("")
+
+    def _on_message_search_query(self, query: str):
+        from app.widgets.message_search import count_query_matches, searchable_message_text
+
+        query = str(query or "").strip()
+        self._message_search_query = query
+        self._message_search_hit_batches = []
+        total = 0
+        for batch_index, batch in enumerate(getattr(self, "_message_batch", ())):
+            batch_count = sum(count_query_matches(searchable_message_text(message), query) for message in batch)
+            if batch_count:
+                self._message_search_hit_batches.append(batch_index)
+                total += batch_count
+        self._message_search_hit_index = -1
+        bar = getattr(self, "_message_search_bar", None)
+        if bar is not None:
+            if query:
+                bar.set_result_count(total)
+            else:
+                bar.result_label.clear()
+        self._apply_message_search_highlight(query)
+        if query and self._message_search_hit_batches:
+            self._navigate_message_search(1)
+
+    def _apply_message_search_highlight(self, query: str, *, scroll: bool = False):
+        for cards in getattr(self, "_batch_cards", ()) or ():
+            for card in cards or ():
+                try:
+                    card.apply_search_highlight(query, scroll=scroll)
+                except (AttributeError, RuntimeError):
+                    continue
+
+    def _navigate_message_search(self, direction: int = 1):
+        hits = getattr(self, "_message_search_hit_batches", []) or []
+        if not hits:
+            return
+        current = getattr(self, "_message_search_hit_index", -1)
+        self._message_search_hit_index = (current + (1 if direction >= 0 else -1)) % len(hits)
+        batch_index = hits[self._message_search_hit_index]
+        self._scroll_to_batch_index(batch_index)
+        cards = self._batch_cards[batch_index] if batch_index < len(self._batch_cards) else None
+        query = getattr(self, "_message_search_query", "")
+        focused = False
+        for card in cards or ():
+            try:
+                viewer = getattr(card, "viewer", None)
+                text = ""
+                if viewer is not None and hasattr(viewer, "get_plain_text"):
+                    text = viewer.get_plain_text()
+                elif viewer is not None:
+                    text = str(getattr(viewer, "_markdown_text", "") or "")
+                if not focused and query.casefold() in text.casefold():
+                    card.apply_search_highlight(query, scroll=True)
+                    focused = True
+            except (AttributeError, RuntimeError):
+                continue
 
     def _clear_command_shortcuts(self):
         """清空本实例对命令快捷键的引用
@@ -9867,6 +9966,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if getattr(self, "_message_search_bar", None) is not None:
+            self._position_message_search_bar()
         # 对话区横向下限恒 1px：宽度跟随所在窗格，内容随视口收缩。
         # 旧实现按「窗口总宽 - 左 dock 最小需求」在 320/0 之间切换，
         # 拖动中间 splitter 时下限反复跳变（320↔0）造成把手卡顿/回弹；
@@ -11701,6 +11802,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:
                 pass  # 模块 / 主题系统未就绪不阻塞主题刷新
             self._safe_refresh(getattr(self, "_session_bar", None), "refresh_theme")
+            self._safe_refresh(getattr(self, "_message_search_bar", None), "refresh_theme")
             # [首屏一次显示] 同上：等待中的首屏遮罩按新主题重刷（幂等，未激活零开销）
             self._history_first_paint_theme_changed()
 
@@ -12697,6 +12799,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 面板不可见零开销（refresh_workbench 首行 return），可安全调用。
             self._push_workbench_updates()
             return
+
+        if self.__dict__.get("_displayed_session_id") not in (None, session.session_id):
+            self.__dict__["_message_search_query"] = ""
+            self.__dict__["_message_search_hit_batches"] = []
+            self.__dict__["_message_search_hit_index"] = -1
+            search_bar = self.__dict__.get("_message_search_bar")
+            if search_bar is not None:
+                search_bar.input.clear()
+                search_bar.result_label.clear()
 
         self.title_edit.setText(self._get_session_display_title(session))
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
@@ -17179,6 +17290,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if scrolling and self.__dict__.get("_history_drag_full") and not self.__dict__.get("_thumb_dragging"):
                     self._reuse_distant_history_page(card)
                 card.ensure_rendered()
+                search_query = self.__dict__.get("_message_search_query", "")
+                if search_query:
+                    try:
+                        card.apply_search_highlight(search_query)
+                    except (AttributeError, RuntimeError):
+                        pass
                 new_count += _rendered_web_pages(card)
             if time.perf_counter() >= deadline:
                 break

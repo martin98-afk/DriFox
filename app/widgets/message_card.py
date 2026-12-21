@@ -60,6 +60,8 @@ from PyQt5.QtGui import (
     QColor,
     QFontMetrics,
     QPixmap,
+    QTextCharFormat,
+    QTextCursor,
     QTextDocument,
     QWheelEvent,
 )
@@ -4595,6 +4597,111 @@ class MessageCard(SimpleCardWidget):
                 signal.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
+
+    def apply_search_highlight(self, query: str, *, scroll: bool = False) -> int:
+        """在当前卡片正文中高亮搜索词。网页正文通过 DOM，用户气泡使用选区。"""
+        query = str(query or "").strip()
+        viewer = getattr(self, "viewer", None)
+        if viewer is None:
+            return 0
+        if self.role == "user" and hasattr(viewer, "text_edit"):
+            edit = viewer.text_edit
+            selections = []
+            if query:
+                cursor = QTextCursor(edit.document())
+                fmt = QTextCharFormat()
+                fmt.setBackground(QColor("#ffe08a"))
+                fmt.setForeground(QColor("#1f2937"))
+                while True:
+                    cursor = edit.document().find(query, cursor)
+                    if cursor.isNull():
+                        break
+                    selection = QTextEdit.ExtraSelection()
+                    selection.cursor = cursor
+                    selection.format = fmt
+                    selections.append(selection)
+                if selections and scroll:
+                    edit.setTextCursor(selections[0].cursor)
+                    edit.ensureCursorVisible()
+            edit.setExtraSelections(selections)
+            return len(selections)
+        if hasattr(viewer, "page") and viewer.page() is not None:
+            if not getattr(viewer, "_is_js_ready", True):
+                self._pending_search_query = query
+                self._pending_search_scroll = bool(scroll)
+                retries = int(getattr(self, "_search_highlight_retries", 0) or 0)
+                if retries < 20:
+                    self._search_highlight_retries = retries + 1
+                    QTimer.singleShot(100, self._retry_search_highlight)
+                return 0
+            self._search_highlight_retries = 0
+            import json as std_json
+
+            query_literal = std_json.dumps(query, ensure_ascii=False)
+            scroll_literal = "true" if scroll else "false"
+            script = f"""
+            (() => {{
+                const root = document.body;
+                if (!root) return 0;
+                for (const mark of Array.from(root.querySelectorAll('mark.dfx-find-hit'))) {{
+                    mark.replaceWith(document.createTextNode(mark.textContent || ''));
+                }}
+                const q = {query_literal};
+                if (!q) return 0;
+                const escaped = q.replace(/[.*+?^${{}}()|[\\]\\\\]/g, '\\\\$&');
+                const re = new RegExp(escaped, 'gi');
+                const nodes = [];
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                let node;
+                while ((node = walker.nextNode())) {{
+                    const parent = node.parentElement;
+                    if (parent && !parent.closest('script,style,mark,button,textarea,input,[aria-hidden="true"]')) nodes.push(node);
+                }}
+                let count = 0;
+                let first = null;
+                for (const textNode of nodes) {{
+                    const text = textNode.nodeValue || '';
+                    re.lastIndex = 0;
+                    if (!re.test(text)) continue;
+                    re.lastIndex = 0;
+                    const fragment = document.createDocumentFragment();
+                    let last = 0;
+                    let match;
+                    while ((match = re.exec(text))) {{
+                        if (match.index > last) fragment.append(textNode.ownerDocument.createTextNode(text.slice(last, match.index)));
+                        const mark = document.createElement('mark');
+                        mark.className = 'dfx-find-hit';
+                        mark.textContent = match[0];
+                        mark.style.background = '#ffe08a';
+                        mark.style.color = '#1f2937';
+                        fragment.append(mark);
+                        if (!first) first = mark;
+                        count += 1;
+                        last = match.index + match[0].length;
+                    }}
+                    if (last < text.length) fragment.append(textNode.ownerDocument.createTextNode(text.slice(last)));
+                    textNode.parentNode.replaceChild(fragment, textNode);
+                }}
+                if ({scroll_literal} && first) first.scrollIntoView({{block: 'center', behavior: 'smooth'}});
+                return count;
+            }})()
+            """
+            try:
+                viewer.page().runJavaScript(script)
+            except RuntimeError:
+                pass
+        return 0
+
+    def _retry_search_highlight(self):
+        query = getattr(self, "_pending_search_query", "")
+        viewer = getattr(self, "viewer", None)
+        if not query or viewer is None:
+            return
+        if getattr(viewer, "_is_js_ready", True):
+            self.apply_search_highlight(query, scroll=bool(getattr(self, "_pending_search_scroll", False)))
+        elif int(getattr(self, "_search_highlight_retries", 0) or 0) < 20:
+            self._search_highlight_retries += 1
+            QTimer.singleShot(100, self._retry_search_highlight)
 
     def recyclable_for_pool(self) -> bool:
         """T-021：当前是否可被回收进池（隐藏/切 tab 触发的批量回收用）。
