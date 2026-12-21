@@ -154,6 +154,18 @@ def test_cancelled_worker_cannot_replace_new_checkpoint(engine, monkeypatch):
     session.install_context_checkpoint.assert_called_once_with({"active": True})
 
 
+def test_ui_engine_forwards_context_checkpoint_callback(engine):
+    events = []
+    engine.set_callback("context_checkpoint", lambda checkpoint: events.append(checkpoint))
+    assert engine._start_worker([], {"model": "test"}, [])
+
+    callbacks = engine.conversation_executor.execute.call_args.kwargs["callbacks"]
+    checkpoint = {"active": True, "state": {"note": "session compacted"}}
+    callbacks["context_checkpoint"](checkpoint)
+
+    assert events == [checkpoint]
+
+
 def test_user_added_precedes_network_request(engine, qapp):
     order = []
     engine.set_callback("user_added", lambda session: order.append(("user", session.session_id)))

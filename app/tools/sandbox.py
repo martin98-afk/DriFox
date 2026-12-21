@@ -60,7 +60,7 @@ DEFAULT_CONFIG = {
     # 审核处理：审批方式/超时/超时处理/AI 审核模型（安全中心「审核处理」组）
     "approval": {
         "mode": "manual",  # manual 人工审批 | ai AI审批（静默决策，失败回落人工）
-        "timeout_sec": 120,  # 人工审批等待超时秒数，0=不超时
+        "timeout_sec": 0,  # 本机人工审批默认持续等待，配置为正数时才自动超时
         "timeout_action": "deny",  # deny 拒绝 | allow 允许 | ai AI审核
         "ai_model": "",  # 审核模型 "服务商display_name:模型名"，空=跟随主模型
     },

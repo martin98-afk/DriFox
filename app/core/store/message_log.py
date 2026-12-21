@@ -193,3 +193,76 @@ def read_messages(conn: Connection, sid: str, head: int, recent: int, *, full: b
         partial.update({field: "".join(pieces) for field, pieces in chunks.items()})
         messages.append(partial)
     return messages
+
+
+def read_message_window(
+    conn: Connection,
+    sid: str,
+    head: int,
+    before_index: int | None,
+    limit: int,
+    recent: int,
+    *,
+    full: bool = True,
+) -> dict:
+    """Read a bounded message window from the append-only reference index.
+
+    The reference list is replayed to preserve stable positional semantics, while
+    only bodies in the requested slice are fetched and deserialized.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    refs = replay(conn, sid, head)
+    end = len(refs) if before_index is None else min(len(refs), max(0, int(before_index)))
+    start = max(0, end - limit)
+    selected = refs[start:end]
+    messages = []
+    if selected:
+        placeholders = ",".join("?" * len(selected))
+        rows = conn.execute(
+            f"""SELECT digest,body,extra IS NOT NULL,extra FROM session_message_objects
+                WHERE session_id=? AND digest IN ({placeholders})""",
+            (sid, *selected),
+        )
+        objects = {key: (body, has_extra, extra) for key, body, has_extra, extra in rows}
+        for index, key in enumerate(selected, start):
+            body, has_extra, extra = objects[key]
+            message = deserialize(body)
+            if has_extra:
+                if index < len(refs) - recent:
+                    message["_x_idx"] = index
+                    message["_x_ref"] = key.hex()
+                if full or index >= len(refs) - recent:
+                    message.update(deserialize(extra))
+            message["message_index"] = index
+            # Digest alone identifies shared immutable content, not a transcript
+            # occurrence. Prefix the absolute position so duplicate messages remain
+            # independently addressable within this transcript revision.
+            message["message_id"] = f"{index}:{key.hex()}"
+            messages.append(message)
+
+    partial = None
+    if end == len(refs):
+        chunks: dict[str, list[str]] = {}
+        for field, piece, stamp, model, config in conn.execute(
+            """SELECT field,piece,stamp,model,config FROM session_stream_parts
+               WHERE session_id=? AND revision=? ORDER BY id""",
+            (sid, head),
+        ):
+            if partial is None:
+                partial = {"role": "assistant", "content": "", "_partial": True, "timestamp": stamp[:19]}
+                if model:
+                    partial.update(model_name=model, config_id=config)
+            chunks.setdefault(field, []).append(piece)
+        if partial is not None:
+            partial.update({field: "".join(pieces) for field, pieces in chunks.items()})
+            partial["message_index"] = len(refs)
+            messages.append(partial)
+    return {
+        "messages": messages,
+        "start_index": start,
+        "end_index": end,
+        "has_more_before": start > 0,
+        "next_before_index": start if start > 0 else None,
+        "message_count": len(refs),
+    }

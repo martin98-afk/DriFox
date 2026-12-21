@@ -2446,6 +2446,59 @@ class HistoryManager:
             return session.get("messages", [])
         return None
 
+    def get_session_message_window(
+        self, session_id: str, *, before_index: int | None = None, limit: int = 60, content_limit: int = 0
+    ) -> Dict:
+        """Return a bounded history page with stable absolute message indices."""
+        if not session_id or limit <= 0:
+            return {
+                "messages": [],
+                "start_index": 0,
+                "end_index": 0,
+                "has_more_before": False,
+                "next_before_index": None,
+                "message_count": 0,
+                "compaction_state": {},
+                "compaction_cache": {},
+            }
+        store = self._session_store
+        reader = getattr(store, "get_message_window", None) if store is not None else None
+        if callable(reader):
+            try:
+                result = reader(
+                    session_id,
+                    before_index=before_index,
+                    limit=limit,
+                    content_limit=content_limit,
+                )
+                if isinstance(result, dict):
+                    return result
+            except Exception as exc:  # noqa: BLE001 - history navigation must degrade safely
+                logger.warning(f"历史窗口读取失败 {session_id[:8]}: {exc}")
+        messages = self.get_session_messages(session_id) or []
+        end = len(messages) if before_index is None else min(len(messages), max(0, before_index))
+        start = max(0, end - limit)
+        page: List[Dict[str, Any]] = [
+            {**message, "message_index": index} for index, message in enumerate(messages[start:end], start)
+        ]
+        if content_limit > 0:
+            for message in page:
+                content = message.get("content")
+                if isinstance(content, str) and len(content) > content_limit:
+                    message["content"] = content[:content_limit]
+                    message["content_truncated"] = True
+        record = self.get_session_by_session_id(session_id, cache_messages=False) or {}
+        return {
+            "messages": page,
+            "start_index": start,
+            "end_index": end,
+            "has_more_before": start > 0,
+            "next_before_index": start if start > 0 else None,
+            "message_count": len(messages),
+            "compaction_state": record.get("compaction_state") or {},
+            "compaction_cache": record.get("compaction_cache") or {},
+        }
+
     def get_sessions_messages_bulk(self, session_ids: List[str]) -> Dict[str, List[Dict]]:
         """[I8] 批量取多会话全量消息（团队恢复循环读批量化）。
 

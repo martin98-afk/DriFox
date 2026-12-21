@@ -73,6 +73,16 @@ def _session_history(host: Any):
     def get_messages(session_id: str) -> Any:
         return _history().get_session_messages(session_id)
 
+    def get_message_window(
+        session_id: str, *, before_index: int | None = None, limit: int = 60, content_limit: int = 0
+    ) -> dict:
+        return _history().get_session_message_window(
+            session_id,
+            before_index=before_index,
+            limit=limit,
+            content_limit=content_limit,
+        )
+
     def team_sessions(run_id: str) -> list:
         return list(_history().get_team_sessions_by_run_id(run_id) or [])
 
@@ -83,6 +93,7 @@ def _session_history(host: Any):
         "find_index": find_index,
         "session": get_session,
         "messages": get_messages,
+        "message_window": get_message_window,
         "team_sessions": team_sessions,
     }
 

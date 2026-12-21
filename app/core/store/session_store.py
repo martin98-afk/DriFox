@@ -1000,6 +1000,25 @@ class SessionStore:
             return self._session_repo.get_full_messages(session_id)
         return []
 
+    def get_message_window(
+        self, session_id: str, *, before_index: Optional[int] = None, limit: int = 60, content_limit: int = 0
+    ) -> Dict:
+        """读取有限历史窗口，优先从消息日志索引只加载该窗口正文。"""
+        if self._session_repo:
+            return self._session_repo.get_message_window(
+                session_id, before_index=before_index, limit=limit, content_limit=content_limit
+            )
+        return {
+            "messages": [],
+            "start_index": 0,
+            "end_index": 0,
+            "has_more_before": False,
+            "next_before_index": None,
+            "message_count": 0,
+            "compaction_state": {},
+            "compaction_cache": {},
+        }
+
     def get_messages_with_lazy_extras(self, session_id: str, first_idxs: List[int]):
         """[E14] 打开链懒 merge 入口（透传 repo）；导出/深读仍走 get_full_messages。"""
         if self._session_repo:

@@ -78,6 +78,51 @@ def test_edit_delete_undo_truncate_and_duplicate_positions(store):
     assert repo.get_by_project("默认项目")[0]["messages"][4]["content"] == "4"
 
 
+def test_message_window_reads_only_requested_log_bodies(store, monkeypatch):
+    repo = store.session_repo
+    messages = [{"role": "user", "content": f"message-{index}"} for index in range(20)]
+    assert repo.save({"session_id": "windowed", "messages": messages})
+
+    decoded = []
+    original_deserialize = __import__("app.core.store.message_log", fromlist=["deserialize"]).deserialize
+
+    def recording_deserialize(raw):
+        decoded.append(raw)
+        return original_deserialize(raw)
+
+    monkeypatch.setattr(message_log, "deserialize", recording_deserialize)
+    result = repo.get_message_window("windowed", before_index=20, limit=4)
+
+    assert [message["content"] for message in result["messages"]] == [f"message-{i}" for i in range(16, 20)]
+    assert [message["message_index"] for message in result["messages"]] == list(range(16, 20))
+    assert result["has_more_before"] is True
+    assert result["next_before_index"] == 16
+    assert len(decoded) == 4
+
+
+def test_history_manager_exposes_content_capped_window(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    assert store.session_repo.save(
+        {"session_id": "window-api", "messages": [{"role": "user", "content": "x" * 40} for _ in range(3)]}
+    )
+
+    result = hm.get_session_message_window("window-api", limit=2, content_limit=8)
+
+    assert [item["message_index"] for item in result["messages"]] == [1, 2]
+    assert all(len(item["content"]) == 8 and item["content_truncated"] for item in result["messages"])
+    assert result["has_more_before"]
+    assert result["compaction_cache"] == {}
+
+
+def test_window_ids_distinguish_duplicate_message_occurrences(store):
+    message = {"role": "user", "content": "repeat"}
+    assert store.session_repo.save({"session_id": "window-dupes", "messages": [message, message.copy()]})
+
+    result = store.get_message_window("window-dupes", limit=2)
+
+    assert result["messages"][0]["message_id"] != result["messages"][1]["message_id"]
+
+
 def test_busy_hook_display_marker_survives_message_log_reload(store):
     from app.core.conversation.message_content import group_messages_for_display
 

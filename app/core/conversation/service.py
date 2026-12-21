@@ -344,6 +344,27 @@ class ConversationService:
                 dispatches, more = self._pump_locked()
                 deliveries.extend(more)
         self._flush_deferred_hooks()
+        if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped and not event.get("stale"):
+            try:
+                from app.core.infra.ui_event_bus import EV_TURN_ENDED, UIEventBus
+
+                ok = bool(payload.get("ok", event_type == ev.RUN_FINISHED))
+                UIEventBus.get_instance().publish(
+                    EV_TURN_ENDED,
+                    session_id=session_id,
+                    turn_id=str(payload.get("request_id") or event.get("request_id") or ""),
+                    reason=(
+                        "completed"
+                        if event_type == ev.RUN_FINISHED and ok
+                        else "failed"
+                        if event_type == ev.RUN_FINISHED
+                        else "cancelled"
+                    ),
+                    ok=ok,
+                    error=str(payload.get("error") or ""),
+                )
+            except Exception as exc:  # noqa: BLE001 - 插件观察者不能改变回合收尾
+                logger.debug(f"[ConversationService] 发布 turn_ended 失败: {exc}")
         self._deliver_all(deliveries)
         self._dispatch_all(dispatches)
         return event

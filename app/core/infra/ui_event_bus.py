@@ -17,6 +17,7 @@ from loguru import logger
 
 # ── 事件常量（payload 字段在注释中约定）──
 EV_SESSION_EXPORTED = "session.exported"  # session_id, project, title, message_count, format, path, url
+EV_TURN_ENDED = "session:turn_ended"  # session_id, turn_id, reason, ok, error
 EV_PROJECT_EXPORTED = "project.exported"  # project, path, url
 EV_THEME_CHANGED = "theme_changed"  # payload: theme_id, theme_name, is_dark
 EV_TEAM_MEMBERSHIP_CHANGED = "team.membership_changed"  # payload: window_id

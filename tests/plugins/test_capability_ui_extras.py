@@ -212,6 +212,24 @@ def test_ui_events_publish(monkeypatch):
         CapabilityRegistry_cleanup()
 
 
+def test_session_history_exposes_bounded_message_window(monkeypatch):
+    import app.plugins.capabilities.providers.history_core as history_core
+
+    expected = {"messages": [{"message_index": 12}], "has_more_before": True}
+    monkeypatch.setattr(history_core, "_history", lambda: SimpleNamespace(
+        get_session_message_window=lambda sid, **kwargs: (sid, kwargs, expected)
+    ))
+
+    api = history_core._session_history(None)
+    result = api["message_window"]("session-x", before_index=20, limit=8, content_limit=500)
+
+    assert result == (
+        "session-x",
+        {"before_index": 20, "limit": 8, "content_limit": 500},
+        expected,
+    )
+
+
 def CapabilityRegistry_cleanup():
     from app.core.infra.ui_event_bus import UIEventBus
 

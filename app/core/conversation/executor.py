@@ -128,11 +128,14 @@ class ConversationExecutor:
         install = getattr(session, "install_context_checkpoint", None)
         if callable(install):
             owner = self._current_worker
+            checkpoint_callback = callbacks.get("context_checkpoint")
 
             def install_if_current(checkpoint):
                 # 取消时 disconnect 不能撤回已经排入 Qt 事件队列的信号。
                 if self._current_worker is owner:
                     install(checkpoint)
+                    if checkpoint_callback is not None:
+                        checkpoint_callback(checkpoint)
 
             callbacks = {**callbacks, "context_checkpoint": install_if_current}
         self._connect_callbacks(callbacks, direct_signals=direct_signals)

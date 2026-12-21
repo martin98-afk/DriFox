@@ -147,6 +147,7 @@ class UIEngine(BaseEngine):
         self._adapter.retry_resolved.connect(lambda: self._emit("retry_resolved"))
         self._adapter.stream_started.connect(lambda: self._emit("stream_started"))
         self._adapter.context_updated.connect(lambda tc, lim, fa=False: self._emit("context_updated", tc, lim, fa))
+        self._adapter.context_checkpoint.connect(lambda checkpoint: self._emit("context_checkpoint", checkpoint))
 
         # 调用父类构造
         super().__init__(self._conversation_core, self._conversation_executor)
@@ -1138,7 +1139,13 @@ class UIEngine(BaseEngine):
                 if self._callback_token is not token:
                     return
                 # 会话已切换时，旧请求的片段、完整回复和用量均不得写入当前会话。
-                if name in ("context_updated", "content_received", "reasoning_content_received", "messages_updated"):
+                if name in (
+                    "context_updated",
+                    "context_checkpoint",
+                    "content_received",
+                    "reasoning_content_received",
+                    "messages_updated",
+                ):
                     if self.get_current_session() is not origin:
                         return
                 callback(*args)

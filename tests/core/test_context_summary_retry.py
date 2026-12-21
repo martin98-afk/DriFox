@@ -56,3 +56,11 @@ def test_summary_returns_empty_when_cancelled_before_call():
     result = collect_summary(SimpleNamespace(messages=[], max_tokens=32), {}, _Transport(), lambda: True)
 
     assert result == ""
+
+
+def test_summary_failure_reason_uses_closed_retry_categories():
+    from app.core.context.request import summary_failure_reason
+
+    assert summary_failure_reason(OSError("read failed")) == "transport"
+    assert summary_failure_reason(ValueError("bad summary event")) == "invalid_response"
+    assert summary_failure_reason(RuntimeError("unknown")) == "unknown"

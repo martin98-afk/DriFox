@@ -14,6 +14,42 @@ from app.core.infra.token_estimator import count_messages_tokens, count_tools_to
 from app.plugins.contracts.context_policy import SummaryRequest, checkpoint_matches, prefix_digest
 
 
+SUMMARY_FAILURE_REASONS = frozenset(
+    {
+        "transient_provider",
+        "provider_rejected",
+        "summary_request_too_large",
+        "provider_error",
+        "transport",
+        "invalid_response",
+        "unknown",
+    }
+)
+
+
+def summary_failure_reason(error: Exception) -> str:
+    """Return a stable, bounded category for summary fallback diagnostics."""
+    if isinstance(error, (TimeoutError, ConnectionError, OSError)):
+        return "transport"
+    if isinstance(error, (TypeError, ValueError)):
+        return "invalid_response"
+    from app.core.workers.error_handler.retry_helper import classify_error
+
+    classified = classify_error(error)
+    if classified is not None:
+        reason = str(getattr(classified.reason, "value", classified.reason) or "")
+        if reason == "unknown":
+            return "unknown"
+        if reason in {"rate_limit", "overloaded", "server_error", "timeout"}:
+            return "transient_provider"
+        if reason in {"auth", "auth_permanent", "billing", "model_not_found", "format_error"}:
+            return "provider_rejected"
+        if reason in {"context_overflow", "payload_too_large"}:
+            return "summary_request_too_large"
+        return "provider_error"
+    return "unknown"
+
+
 def request_history(messages: list[dict]) -> list[dict]:
     """发送、预览和检查点校验共用相同的消息索引，跳过未完成回复和已替换的旧系统提示。"""
     return [
@@ -67,7 +103,7 @@ def collect_summary(
     except Exception as exc:
         if cancelled():
             return ""
-        logger.warning(f"[Context] 摘要请求失败 ({type(exc).__name__})")
+        logger.warning(f"[Context] 摘要请求失败，类别={summary_failure_reason(exc)}")
         return ""
 
 

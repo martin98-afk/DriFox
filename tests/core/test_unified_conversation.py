@@ -60,6 +60,46 @@ def test_send_marks_running_and_finish_clears():
     assert svc.list_active() == []
 
 
+def test_terminal_run_publishes_one_turn_ended_event(monkeypatch):
+    from app.core.infra.ui_event_bus import UIEventBus
+
+    bus = UIEventBus()
+    monkeypatch.setattr(UIEventBus, "_instance", bus)
+    events = []
+    bus.subscribe("session:turn_ended", lambda payload: events.append(payload))
+    svc, _, _ = _make_service()
+    rid = svc.send("session-1", "hello")
+
+    svc.publish("session-1", ev.RUN_FINISHED, {"ok": True, "request_id": rid})
+    svc.publish("session-1", ev.RUN_FINISHED, {"ok": True, "request_id": rid})
+
+    assert events == [
+        {
+            "session_id": "session-1",
+            "turn_id": rid,
+            "reason": "completed",
+            "ok": True,
+            "error": "",
+        }
+    ]
+
+
+def test_dropped_or_stale_run_does_not_publish_turn_ended(monkeypatch):
+    from app.core.infra.ui_event_bus import UIEventBus
+
+    bus = UIEventBus()
+    monkeypatch.setattr(UIEventBus, "_instance", bus)
+    events = []
+    bus.subscribe("session:turn_ended", lambda payload: events.append(payload))
+    svc, _, _ = _make_service()
+    rid = svc.send("session-1", "hello")
+
+    svc.publish("session-1", ev.RUN_STOPPED, {"request_id": "old-turn"})
+    svc.publish("session-1", ev.RUN_STOPPED, {"request_id": "queued-turn", "dropped": True})
+    assert svc.snapshot("session-1")["request_id"] == rid
+    assert events == []
+
+
 def test_waiting_answer_roundtrip():
     svc, _, _ = _make_service()
     svc.send("s1", "hi")

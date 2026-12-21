@@ -1287,6 +1287,52 @@ class SessionRepository:
             return msgs
         return merge_extras_into(msgs, extras)
 
+    def get_message_window(
+        self, session_id: str, *, before_index: int | None = None, limit: int = 60, content_limit: int = 0
+    ) -> Dict[str, Any]:
+        """Read a bounded history window without materializing older message bodies."""
+        if not session_id or not self._db:
+            return {"messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
+                    "next_before_index": None, "message_count": 0}
+        with self._db._read_lock:
+            row = self._db._conn.execute(
+                "SELECT messages, compaction_state, compaction_cache FROM sessions WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return {"messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
+                        "next_before_index": None, "message_count": 0}
+            raw, state_raw, cache_raw = row
+            head = message_log.revision(raw)
+            if head:
+                result = message_log.read_message_window(
+                    self._db._conn, session_id, head, before_index, limit, KEEP_RECENT_ROUNDS
+                )
+            else:
+                # Legacy compressed blobs have no reference index, so preserve their
+                # readable behavior while clearly keeping the optimized path for v1 logs.
+                messages = deserialize(raw) if isinstance(raw, (bytes, str)) else []
+                messages = messages or []
+                end = len(messages) if before_index is None else min(len(messages), max(0, before_index))
+                start = max(0, end - max(1, limit))
+                result = {
+                    "messages": [dict(message, message_index=index) for index, message in enumerate(messages[start:end], start)],
+                    "start_index": start,
+                    "end_index": end,
+                    "has_more_before": start > 0,
+                    "next_before_index": start if start > 0 else None,
+                    "message_count": len(messages),
+                }
+            result["compaction_state"] = deserialize(state_raw) if isinstance(state_raw, (bytes, str)) else state_raw or {}
+            result["compaction_cache"] = deserialize(cache_raw) if isinstance(cache_raw, (bytes, str)) else cache_raw or {}
+        if content_limit > 0:
+            for message in result["messages"]:
+                content = message.get("content")
+                if isinstance(content, str) and len(content) > content_limit:
+                    message["content"] = content[:content_limit]
+                    message["content_truncated"] = True
+        return result
+
     def get_messages_with_lazy_extras(
         self, session_id: str, first_idxs: List[int]
     ) -> Tuple[List[Dict[str, Any]], List[int]]:
