@@ -130,6 +130,7 @@ class AgentEngine:
             session._cancel_event = cancel_event
             session.metadata["parent_run_id"] = parent_run_id
             started = time.monotonic()
+            result = RunResult(run_id, RunStatus.FAILED, error="run did not start", messages=list(session.messages))
             await self._emit(on_event, EventType.RUN_STARTED, session, run_id, {"message_count": len(request_messages)})
             try:
                 start_dispatch = await self._dispatch_hook(
@@ -352,7 +353,6 @@ class AgentEngine:
         if tool_dispatch.blocked:
             return ToolResult(call.id, call.name, tool_dispatch.reason, is_error=True)
         call = ToolCall(call.id, call.name, dict(tool_dispatch.patch.get("arguments", call.arguments)))
-        await self._emit(on_event, EventType.PERMISSION_REQUESTED, session, run_id, {"tool": call.name, "call_id": call.id, "arguments": call.arguments})
         decision = PermissionDecision(await resolve(self.permissions.decide(call.name, call.arguments, metadata=metadata)))
         if decision is PermissionDecision.ASK and self.approvals is not None:
             request_id = f"{run_id}:{call.id}"
@@ -363,7 +363,17 @@ class AgentEngine:
                 run_id,
                 {"tool": call.name, "call_id": call.id, "request_id": request_id, "arguments": call.arguments},
             )
-            decision = await self.approvals.request(ApprovalRequest(request_id, call.name, call.arguments, metadata))
+            approval_task = asyncio.create_task(
+                self.approvals.request(ApprovalRequest(request_id, call.name, call.arguments, metadata))
+            )
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            done, pending = await asyncio.wait({approval_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            if cancel_task in done and cancel_event.is_set():
+                approval_task.cancel()
+                return ToolResult(call.id, call.name, "approval cancelled", is_error=True)
+            decision = approval_task.result()
             await self._emit(
                 on_event,
                 EventType.PERMISSION_RESOLVED,
@@ -372,6 +382,13 @@ class AgentEngine:
                 {"tool": call.name, "call_id": call.id, "request_id": request_id, "decision": decision.value},
             )
         else:
+            await self._emit(
+                on_event,
+                EventType.PERMISSION_REQUESTED,
+                session,
+                run_id,
+                {"tool": call.name, "call_id": call.id, "arguments": call.arguments},
+            )
             await self._emit(on_event, EventType.PERMISSION_RESOLVED, session, run_id, {"tool": call.name, "call_id": call.id, "decision": decision.value})
         if decision is not PermissionDecision.ALLOW:
             return ToolResult(call.id, call.name, f"tool call {decision.value}: {call.name}", is_error=True)
@@ -380,7 +397,10 @@ class AgentEngine:
             return ToolResult(call.id, call.name, f"unknown tool: {call.name}", is_error=True)
         await self._emit(on_event, EventType.TOOL_STARTED, session, run_id, {"tool": call.name, "call_id": call.id})
         try:
-            value = await resolve(tool.execute(call.arguments, metadata=metadata, cancel_event=cancel_event))
+            execute = tool.execute
+            if execute is None:
+                return ToolResult(call.id, call.name, f"tool has no executor: {call.name}", is_error=True)
+            value = await resolve(execute(call.arguments, metadata=metadata, cancel_event=cancel_event))
             result = ToolResult(call.id, call.name, value)
         except Exception as exc:
             result = ToolResult(call.id, call.name, str(exc), is_error=True)

@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .approval import ApprovalBroker
-from .capabilities import CapabilityLease
+from .capabilities import CapabilityLease, LeasePermission
+from .context import ContextPipeline
 from .coordinator import AgentCoordinator
 from .engine import AgentEngine, AgentSession
 from .evidence import EvidenceGraph
@@ -113,6 +114,9 @@ class FoxRuntimeHost:
 
     def issue_lease(self, *, agent_id: str, run_id: str, tools: set[str], ttl: float | None = None) -> CapabilityLease:
         return CapabilityLease.issue(agent_id=agent_id, run_id=run_id, tools=tools, ttl=ttl)
+
+    def permission_for_lease(self, lease: CapabilityLease, delegate: PermissionPort | None = None) -> LeasePermission:
+        return LeasePermission(lease, delegate or self.engine.permissions)
 
     async def _engine_for_child(self, definition):
         return AgentEngine(

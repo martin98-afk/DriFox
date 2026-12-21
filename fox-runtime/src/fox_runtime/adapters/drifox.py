@@ -48,7 +48,8 @@ class DrifoxTurnPort:
         for item in assistant.get("tool_calls") or []:
             if not isinstance(item, dict):
                 continue
-            function = item.get("function") or {}
+            function_value = item.get("function")
+            function = function_value if isinstance(function_value, dict) else {}
             calls.append(
                 ToolCall(
                     str(item.get("id", "")),
@@ -69,7 +70,8 @@ class DrifoxContextPort:
     def project(self, messages, *, stage: str, metadata):
         before = list(messages)
         raw = [message.to_dict() for message in before]
-        config = self.llm_config() if callable(self.llm_config) else dict(self.llm_config or {})
+        raw_config = self.llm_config() if callable(self.llm_config) else self.llm_config
+        config = dict(raw_config or {}) if isinstance(raw_config, dict) else {}
         if stage == "send":
             view = self.pipeline.project_for_send(raw, config)
             raw = view.messages

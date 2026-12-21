@@ -83,6 +83,11 @@ class Deny:
         return PermissionDecision.DENY
 
 
+class Ask:
+    def decide(self, tool_name, arguments, *, metadata):
+        return PermissionDecision.ASK
+
+
 class OneShotModel:
     async def complete(self, request, *, cancel_event):
         return AssistantResponse(tool_calls=[ToolCall("c1", "danger", {})])
@@ -100,6 +105,35 @@ async def test_permission_denial_returns_tool_error_and_respects_step_limit():
     result = await engine.run(session, user="run")
     assert result.status is RunStatus.MAX_STEPS
     assert session.messages[-1].metadata["is_error"] is True
+
+
+@pytest.mark.asyncio
+async def test_approval_request_resumes_same_run():
+    broker = ApprovalBroker()
+
+    class Model:
+        calls = 0
+
+        async def complete(self, request, *, cancel_event):
+            self.calls += 1
+            if self.calls == 1:
+                return AssistantResponse(tool_calls=[ToolCall("c1", "write", {})])
+            return AssistantResponse(content="approved")
+
+    engine = AgentEngine(
+        model=Model(),
+        tools=ToolRegistry([ToolSpec("write", "write", execute=lambda args, **_: "ok")]),
+        permissions=Ask(),
+        approvals=broker,
+    )
+    session = await engine.create_session("approval")
+    task = asyncio.create_task(engine.run(session, user="write"))
+    while not broker.pending():
+        await asyncio.sleep(0)
+    assert broker.resolve(broker.pending()[0].request_id, PermissionDecision.ALLOW)
+    result = await task
+    assert result.status is RunStatus.COMPLETED
+    assert result.text == "approved"
 
 
 @pytest.mark.asyncio
