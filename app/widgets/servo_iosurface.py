@@ -165,6 +165,14 @@ class SurfaceReceiver:
                 fds.extend((c.c_int * (len(data) // c.sizeof(c.c_int))).from_buffer_copy(data))
         if not fds:
             raise OSError("dma-buf 文件描述符缺失")
+        for extra in fds[1:]:
+            os.close(int(extra))
+        if int(event.get("fourcc", 0)) not in {0x34325241, 0x34325258, 0x34324241, 0x34324258}:
+            os.close(int(fds[0]))
+            raise OSError("不支持的 dma-buf 像素格式")
+        if int(event.get("stride", 0)) < width * 4:
+            os.close(int(fds[0]))
+            raise OSError("dma-buf stride 无效")
         return _LinuxSurface(
             self,
             int(fds[0]),
@@ -303,13 +311,20 @@ def _load_gl(name):
 
 def _blit_texture(texture, width, height, target, texture_target, gl):
     source = c.c_uint()
-    gl.glGenFramebuffers(1, c.byref(source))
+    gen_framebuffers = getattr(gl, "glGenFramebuffers", None) or getattr(gl, "glGenFramebuffersEXT", None)
+    bind_framebuffer = getattr(gl, "glBindFramebuffer", None) or getattr(gl, "glBindFramebufferEXT", None)
+    attach_texture = getattr(gl, "glFramebufferTexture2D", None) or getattr(gl, "glFramebufferTexture2DEXT", None)
+    check_framebuffer = getattr(gl, "glCheckFramebufferStatus", None) or getattr(gl, "glCheckFramebufferStatusEXT", None)
+    delete_framebuffers = getattr(gl, "glDeleteFramebuffers", None) or getattr(gl, "glDeleteFramebuffersEXT", None)
+    if not all((gen_framebuffers, bind_framebuffer, attach_texture, check_framebuffer, delete_framebuffers)):
+        raise OSError("Qt OpenGL 没有 framebuffer API")
+    gen_framebuffers(1, c.byref(source))
     try:
-        gl.glBindFramebuffer(0x8CA8, source.value)
-        gl.glFramebufferTexture2D(0x8CA8, _COLOR_ATTACHMENT, texture_target, texture, 0)
-        if gl.glCheckFramebufferStatus(0x8CA8) != _FRAMEBUFFER_COMPLETE:
+        bind_framebuffer(0x8CA8, source.value)
+        attach_texture(0x8CA8, _COLOR_ATTACHMENT, texture_target, texture, 0)
+        if check_framebuffer(0x8CA8) != _FRAMEBUFFER_COMPLETE:
             raise OSError("共享纹理帧缓冲不可读")
-        gl.glBindFramebuffer(0x8CA9, target)
+        bind_framebuffer(0x8CA9, target)
         gl.glDisable(0x0C11)
         blit = getattr(gl, "glBlitFramebuffer", None) or getattr(gl, "glBlitFramebufferANGLE", None)
         if blit is None:
@@ -319,8 +334,8 @@ def _blit_texture(texture, width, height, target, texture_target, gl):
         if gl.glGetError():
             raise OSError("共享纹理合成失败")
     finally:
-        gl.glBindFramebuffer(0x8CA8, target)
-        gl.glDeleteFramebuffers(1, c.byref(source))
+        bind_framebuffer(0x8CA8, target)
+        delete_framebuffers(1, c.byref(source))
 
 
 def _blit_windows(ref, width, height, target):
@@ -346,10 +361,15 @@ def _blit_linux(ref, width, height, target):
     display = egl.eglGetCurrentDisplay()
     if not display:
         raise OSError("Qt EGL display 不可用")
+    create_ptr = egl.eglGetProcAddress(b"eglCreateImageKHR")
+    destroy_ptr = egl.eglGetProcAddress(b"eglDestroyImageKHR")
+    target_ptr = egl.eglGetProcAddress(b"glEGLImageTargetTexture2DOES")
+    if not create_ptr or not destroy_ptr or not target_ptr:
+        raise OSError("EGL 没有 dma-buf image 扩展")
     create = c.CFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint, c.c_void_p, c.POINTER(c.c_int))(
-        egl.eglGetProcAddress(b"eglCreateImageKHR")
+        create_ptr
     )
-    destroy = c.CFUNCTYPE(c.c_uint, c.c_void_p, c.c_void_p)(egl.eglGetProcAddress(b"eglDestroyImageKHR"))
+    destroy = c.CFUNCTYPE(c.c_uint, c.c_void_p, c.c_void_p)(destroy_ptr)
     image_attrs = (c.c_int * 17)(
         0x3271,
         ref.fourcc,
@@ -369,10 +389,7 @@ def _blit_linux(ref, width, height, target):
     if not image:
         raise OSError("EGL 无法导入 dma-buf")
     gl = c.CDLL(None)
-    target_image = getattr(gl, "glEGLImageTargetTexture2DOES", None)
-    if target_image is None:
-        destroy(display, image)
-        raise OSError("OpenGL 没有 EGLImage 导入扩展")
+    target_image = c.CFUNCTYPE(None, c.c_uint, c.c_void_p)(target_ptr)
     texture = c.c_uint()
     gl.glGenTextures(1, c.byref(texture))
     try:
