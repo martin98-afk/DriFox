@@ -2863,6 +2863,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._hidden_release_timer.stop()
             super().showEvent(event)
             self._connect_opacity_signal()
+            # 卡片可能在本窗口隐藏期间因可见性门控而停留在懒渲染队列中。
+            # MessageCard 不一定会再次收到 showEvent（例如外层 QStackedWidget
+            # 切页只显示已有页面），因此在窗口恢复时统一唤醒一次队列。
+            self._resume_pending_lazy_cards()
             # Qt 切回时尚未重算滚动条。把重建和校准串在同一拍，A→B→A 只执行最新一次。
             token = self._reshow_token = object()
 
@@ -17429,13 +17433,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         deadline = time.perf_counter() + (_SCROLL_RENDER_BUDGET_S if scrolling else 0.016)
         new_count = 0
         attempted = False
-        while self._pending_lazy_cards:
+        # 每次只消费进入本拍时的队列快照。不可见卡片的 ensure_rendered 会
+        # 设置 _render_deferred 并返回，必须重新留队等待窗口恢复，否则它会
+        # 从队列消失并永久停留在空白占位态。
+        pending_this_tick = len(self._pending_lazy_cards)
+        processed_this_tick = 0
+        while self._pending_lazy_cards and processed_this_tick < pending_this_tick:
             card = self._pending_lazy_cards.pop(0)
+            processed_this_tick += 1
             if self._is_widget_alive(card) and not getattr(card, "_lazy_rendered", False):
                 attempted = True
                 if scrolling and self.__dict__.get("_history_drag_full") and not self.__dict__.get("_thumb_dragging"):
                     self._reuse_distant_history_page(card)
                 card.ensure_rendered()
+                if not getattr(card, "_lazy_rendered", False) and getattr(card, "_render_deferred", False) is True:
+                    self._pending_lazy_cards.append(card)
+                    continue
                 search_query = self.__dict__.get("_message_search_query", "")
                 if search_query:
                     try:
@@ -17477,6 +17490,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 滚动时尽快接上下一张；首屏批量建 viewer 时留时间给 Chromium 完成初始化。
         if self._pending_lazy_cards:
+            # 隐藏标签页不能继续轮询。showEvent 会调用
+            # _resume_pending_lazy_cards，在页面真正可见后恢复 drain。
+            if not self._is_lazy_render_page_active():
+                self._lazy_batch_timer_active = False
+                return
             QTimer.singleShot(16 if scrolling else 80, self._process_next_lazy_batch)
         else:
             finished_initial_load = self._loading_session
@@ -17501,6 +17519,38 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if _lazy_batch is not None:
                     _lazy_batch.begin()
                 self._scroll_to_bottom(sticky_ms=900)
+
+    def _is_lazy_render_page_active(self) -> bool:
+        """判断当前窗口是否适合创建正文 viewer。"""
+        try:
+            if self.__dict__.get("_chat_page_hidden", False):
+                return False
+        except (AttributeError, RuntimeError):
+            pass
+        widget_lifecycle_known = False
+        try:
+            visible = self.isVisible()
+            widget_lifecycle_known = True
+            if not visible:
+                return False
+        except (AttributeError, RuntimeError):
+            # 裸实例单测没有 QWidget 生命周期，沿用原有 drain 行为。
+            pass
+        if not widget_lifecycle_known:
+            return True
+        try:
+            return bool(self._is_tab_active())
+        except (AttributeError, RuntimeError):
+            return True
+
+    def _resume_pending_lazy_cards(self) -> None:
+        """窗口恢复可见后重新启动仍未渲染的卡片队列。"""
+        if not self._pending_lazy_cards or self._lazy_batch_timer_active:
+            return
+        if not self._is_lazy_render_page_active():
+            return
+        self._lazy_batch_timer_active = True
+        QTimer.singleShot(0, self._process_next_lazy_batch)
 
     def _get_current_user_round_index(self) -> int:
         """获取当前 user message 应该是第几个 user（从 0 开始）
@@ -21340,6 +21390,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _prepare_history_drag_range(self):
         """把尚未分页的前缀纳入滑块行程，跨越的消息共用占位，不逐条建卡。"""
+        # 首屏历史窗口只读取会话尾部。滑块是全会话导航入口，按下时必须先把
+        # 更早窗口补进批次索引，否则滑块中段仍然映射到最近窗口，拖不到很早
+        # 的会话。这里沿用分页读取链并保留当前屏幕锚点，真正的卡片仍由下面
+        # 的 HistorySpan 占位和视口展开逻辑按需创建。
+        if self.__dict__.get("_history_window_active") and self.__dict__.get("_history_has_more_before"):
+            scroll_bar = self.chat_scroll_area.verticalScrollBar()
+            previous_value = scroll_bar.value()
+            previous_height = self.chat_container.sizeHint().height()
+            previous_start = self._visible_batch_start
+            while self.__dict__.get("_history_has_more_before"):
+                before_start = self._history_loaded_start
+                if not self._load_more_history_window() or self._history_loaded_start >= before_start:
+                    break
+            self.chat_layout.activate()
+            self._scroll_max_cache = None
+            maximum = self._sync_scroll_maximum()
+            current_height = self.chat_container.sizeHint().height()
+            delta = max(0, current_height - previous_height)
+            if delta or self._visible_batch_start != previous_start:
+                with self._programmatic_scroll():
+                    scroll_bar.setValue(min(maximum, previous_value + delta))
         end = self._visible_batch_start
         if end <= 0 or self.__dict__.get("_history_drag_full"):
             return
