@@ -1,3 +1,33 @@
+## [v0.8.0b4] - 2026-12-21
+
+自上一版本以来的变更 | 提交数：31 · 文件变更：265 · +11074/-1124 | 贡献者：dingma, martin98-afk
+
+### ✨ 新功能 (New Features)
+- **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
+- **消息搜索** (`app/widgets/message_search.py` · `app/widgets/message_card.py` · `app/main_widget.py`): 聊天界面内消息搜索，支持高亮与结果导航。
+- **会话历史增强** (`app/utils/history_manager.py` · `plugins/history-manager/` · `app/core/store/`): 临时会话与内容搜索；项目状态摘要；项目永久删除与侧栏分组折叠；新建页草稿隔离。
+- **懒渲染与历史管理** (`app/main_widget.py`): 延迟卡片懒渲染处理、滚动锚点与历史首屏渲染优化。
+- **子代理与团队** (`plugins/system-subagent/` · `app/core/team/team_manager.py` · `plugins/system-team/`): 子代理活动状态处理；成员短 ID 支持与团队识别改进。
+- **消息卡片与错误处理** (`app/widgets/error_card.py` · `app/widgets/message_card.py`): 独立报错卡片与未读标记；错误处理时 footer 操作可见性控制。
+- **历史窗口与权限审查** (`app/plugins/capabilities/permission_review.py` · `app/main_widget.py`): 历史窗口消息显示与插件权限审查。
+- **后台工具结果与消息定位** (`app/core/conversation/backend.py` · `app/main_widget.py`): 后台工具结果处理与消息定位器。
+- **上下文管理** (`app/core/context/request.py` · `app/core/conversation/service.py`): 消息窗口检索与上下文检查点处理；上下文摘要重试与压缩消息显示。
+- **Servo 共享纹理** (`app/widgets/servo_iosurface.py` · `app/widgets/servo_view.py`): servo_iosurface 增强 dma-buf 处理与 OpenGL 帧缓冲管理，跨平台 GPU surface 处理与初始化逻辑。
+- **文件工具指纹** (`plugins/system-core/tools/file_tools.py`): grep 指纹逻辑与内容指纹。
+- **其他**: chart viewer 与 diff review 集成 chat servo owner；附件管理与历史管理器右键菜单；ProjectTray 按钮样式与 idle GC delay 转换。
+
+### 🐛 问题修复 (Bug Fixes)
+- **消息搜索** (`app/widgets/message_search.py` · `app/widgets/message_card.py`): 修复搜索栏定位与覆盖问题；修复 PlainTextViewer 滚动条锁定。
+- **消息投递** (`app/core/engines/ui/engine.py` · `app/plugins/capabilities/providers/ui_core.py`): 空闲会话消息投递防重复并启动新轮次；重发当前任务时保留用户输入。
+- **会话处理** (`app/core/workers/chat_worker.py` · `app/main_widget.py`): 会话错误恢复；兼容旧团队 hook 检查器。
+- **历史管理器** (`plugins/history-manager/`): 修复右键菜单重入。
+
+### ♻️ 代码重构 (Refactoring)
+- 移除 TrayManager 未使用的 notify 方法 (`app/tray_manager.py`)。
+
+### ⚡ 性能优化 (Performance)
+- Servo macOS layout workers 调优 (`app/widgets/servo_view.py`)。
+
 ## [v0.8.0b3] - 2026-12-21
 
 ### 修复
