@@ -388,7 +388,9 @@ class SessionStore:
 
                 # ========== WAL 模式优化：提升并发读写性能 ==========
                 self._db.execute_sql("PRAGMA journal_mode=WAL")
-                self._db.execute_sql("PRAGMA synchronous=NORMAL")
+                ok, error = self._db.execute_sql("PRAGMA synchronous=FULL")
+                if not ok:
+                    raise RuntimeError(error)
                 # 页缓存 15.6MB（负值单位 KB）。原 64MB 热查询收益无感知差异，
                 # 大库省约 29MB 真驻留；与 db_manager.py 的 cache_size=-16000
                 # 保持一致（本连接后设覆盖，两处必须同值）。
@@ -430,6 +432,8 @@ class SessionStore:
                         {"name": "team_members", "type": "TEXT", "default": ""},
                         {"name": "first_user_msg", "type": "TEXT", "default": ""},
                         {"name": "first_user_ts", "type": "TEXT", "default": ""},
+                        {"name": "last_user_ts", "type": "TEXT", "default": ""},
+                        {"name": "metadata", "type": "TEXT", "default": "{}"},
                     ],
                 )
 
@@ -493,6 +497,10 @@ class SessionStore:
                     """
                 )
 
+                from app.core.store.message_log import initialize_message_log
+
+                initialize_message_log(self._db)
+
                 # 创建索引
                 self._db.execute_sql(f"CREATE INDEX IF NOT EXISTS idx_updated ON {self.TABLE_NAME}(updated_at DESC)")
                 self._db.execute_sql(f"CREATE INDEX IF NOT EXISTS idx_project ON {self.TABLE_NAME}(project)")
@@ -529,8 +537,9 @@ class SessionStore:
                 self._migrate_add_team_columns()
                 self._migrate_add_team_members_column()
                 self._migrate_add_first_user_columns()
+                self._migrate_add_last_user_ts_column()
                 self._migrate_add_pinned_column()
-
+                self._migrate_add_metadata_column()
                 # 初始化子模块
                 self._session_repo = SessionRepository(self._db)
                 self._file_op_repo = FileOperationRepository(self._db)
@@ -742,6 +751,84 @@ class SessionStore:
         except Exception as e:
             logger.warning(f"[SessionStore] first_user_* 列迁移失败: {e}")
 
+    def _migrate_add_last_user_ts_column(self):
+        """迁移：添加 last_user_ts 列（最后真实用户消息时间，历史列表排序键）
+
+        老库 ALTER ADD COLUMN 非破坏性；新增后一次性回填存量会话，使历史
+        列表排序从「最近更新」切到「最后用户触发对话时间」，流式/工具更新
+        不再让列表顺序抖动。
+        """
+        if not self._db or not self._db.is_connected:
+            return
+        try:
+            columns = self._db.get_table_info(self.TABLE_NAME)
+            col_names = [c.get("name", "") for c in columns]
+            if "last_user_ts" not in col_names:
+                logger.info("[SessionStore] 迁移：添加 last_user_ts 列")
+                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN last_user_ts TEXT DEFAULT ''")
+                logger.info("[SessionStore] last_user_ts 列迁移完成，开始回填")
+                self._backfill_last_user_ts()
+        except Exception as e:
+            logger.warning(f"[SessionStore] last_user_ts 列迁移失败(可能已存在): {e}")
+
+    def _backfill_last_user_ts(self):
+        """一次性回填 last_user_ts（逐条读写，内存友好）
+
+        消息日志格式只从尾部逐条回读对象正文，旧 BLOB 格式反序列化后反向
+        查找；失败仅跳过单条，不阻塞启动。
+        """
+        from app.core.store import message_log
+        from app.core.store.serde import deserialize
+        from app.core.store.session_repository import extract_last_user_ts, extract_last_user_ts_from_log
+
+        try:
+            ok, rows = self._db.execute_sql(
+                f"SELECT session_id FROM {self.TABLE_NAME} "
+                f"WHERE last_user_ts IS NULL OR last_user_ts = ''"
+            )
+            if not ok or not rows:
+                return
+            ids = []
+            for r in rows:
+                try:
+                    sid = r["session_id"] if hasattr(r, "keys") else r[0]
+                except Exception:
+                    continue
+                if sid:
+                    ids.append(sid)
+            if not ids:
+                return
+            done = 0
+            with self._db.atomic_write() as conn:
+                for sid in ids:
+                    try:
+                        row = conn.execute(
+                            f"SELECT messages FROM {self.TABLE_NAME} WHERE session_id = ?", (sid,)
+                        ).fetchone()
+                        if not row:
+                            continue
+                        raw = row[0]
+                        head = message_log.revision(raw)
+                        if head:
+                            ts = extract_last_user_ts_from_log(conn, sid, head)
+                        elif isinstance(raw, (str, bytes)):
+                            ts = extract_last_user_ts(deserialize(raw) or [])
+                        elif isinstance(raw, list):
+                            ts = extract_last_user_ts(raw)
+                        else:
+                            ts = ""
+                        if ts:
+                            conn.execute(
+                                f"UPDATE {self.TABLE_NAME} SET last_user_ts = ? WHERE session_id = ?",
+                                (ts, sid),
+                            )
+                            done += 1
+                    except Exception as e:
+                        logger.debug(f"[SessionStore] 回填 last_user_ts 失败 {str(sid)[:8]}: {e}")
+            logger.info(f"[SessionStore] last_user_ts 回填完成: {done}/{len(ids)}")
+        except Exception as e:
+            logger.warning(f"[SessionStore] last_user_ts 回填失败: {e}")
+
     def _migrate_add_pinned_column(self):
         """迁移：添加 pinned 列（INTEGER DEFAULT 0，会话置顶标记）
 
@@ -760,6 +847,20 @@ class SessionStore:
         except Exception as e:
             logger.warning(f"[SessionStore] pinned 列迁移失败(可能已存在): {e}")
 
+    def _migrate_add_metadata_column(self):
+        """迁移：添加 metadata 列（会话级扩展元数据 JSON，如会话模型选择）"""
+        if not self._db or not self._db.is_connected:
+            return
+        try:
+            columns = self._db.get_table_info(self.TABLE_NAME)
+            col_names = [c.get("name", "") for c in columns]
+            if "metadata" not in col_names:
+                logger.info("[SessionStore] 迁移：添加 metadata 列")
+                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN metadata TEXT DEFAULT '{{}}'")
+                logger.info("[SessionStore] metadata 列迁移完成")
+        except Exception as e:
+            logger.warning(f"[SessionStore] metadata 列迁移失败(可能已存在): {e}")
+
     def _backfill_first_user_columns(self):
         """一次性回填团队会话的首问列（逐条读写，内存友好）
 
@@ -767,6 +868,7 @@ class SessionStore:
         SELECT messages → 提取 → UPDATE，避免一次性加载全部 messages 造成的
         数百 MB 峰值。失败仅跳过单条，不阻塞启动。
         """
+        from app.core.store import message_log
         from app.core.store.serde import deserialize
 
         try:
@@ -797,6 +899,9 @@ class SessionStore:
                         continue
                     row0 = r2[0]
                     raw = row0["messages"] if hasattr(row0, "keys") else row0[0]
+                    if message_log.revision(raw):
+                        # 新日志与首问列始终同事务提交，无需回填。
+                        continue
                     ts, msg = extract_first_user_question(deserialize(raw))
                     if not msg:
                         continue
@@ -822,6 +927,11 @@ class SessionStore:
         return self._db.execute_sql(sql, params)
 
     # ==================== 会话操作（委托给 SessionRepository）====================
+
+    def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool:
+        if self._session_repo is None:
+            return False
+        return self._session_repo.append_stream_part(session_id, field, piece, model, config)
 
     def save_session(self, session: Dict) -> bool:
         """保存会话"""
@@ -889,6 +999,35 @@ class SessionStore:
         if self._session_repo:
             return self._session_repo.get_full_messages(session_id)
         return []
+
+    def get_message_window(
+        self,
+        session_id: str,
+        *,
+        before_index: Optional[int] = None,
+        limit: int = 60,
+        content_limit: int = 0,
+        message_around_id: str = "",
+    ) -> Dict:
+        """读取有限历史窗口，优先从消息日志索引只加载该窗口正文。"""
+        if self._session_repo:
+            return self._session_repo.get_message_window(
+                session_id,
+                before_index=before_index,
+                limit=limit,
+                content_limit=content_limit,
+                message_around_id=message_around_id,
+            )
+        return {
+            "messages": [],
+            "start_index": 0,
+            "end_index": 0,
+            "has_more_before": False,
+            "next_before_index": None,
+            "message_count": 0,
+            "compaction_state": {},
+            "compaction_cache": {},
+        }
 
     def get_messages_with_lazy_extras(self, session_id: str, first_idxs: List[int]):
         """[E14] 打开链懒 merge 入口（透传 repo）；导出/深读仍走 get_full_messages。"""

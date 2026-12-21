@@ -11,6 +11,7 @@ SQLite 数据库管理器 - 单例模式
 - 写缓存去重：同一内容的重复写入自动跳过（由上层 SessionRepository 负责）
 """
 import sqlite3
+from contextlib import contextmanager
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,6 +21,8 @@ from loguru import logger
 
 class DatabaseManager:
     _instance = None
+    _write_lock: Any
+    _read_lock: Any
 
     # 🛡️ P4（T4-TOP6）：写路径批量事务——延迟提交攒批窗口（秒）。
     # SQLite 同步写每次 commit 是主线程卡顿源（WAL+NORMAL 已缓解未消除）。
@@ -33,8 +36,10 @@ class DatabaseManager:
             cls._instance._conn = None
             cls._instance._db_path = None
             # 读锁（共享）和写锁（排他）分离，提升并发读性能
-            cls._instance._read_lock = threading.Lock()
-            cls._instance._write_lock = threading.Lock()
+            # 同一连接的读写必须共用锁，禁止其他线程读到日志事务的一半。
+            cls._instance._write_lock = threading.RLock()
+            cls._instance._read_lock = cls._instance._write_lock
+            cls._instance._in_atomic_write = False
             cls._instance._wal_mode_enabled = False
             # P4：延迟提交状态（_pending_commit=True 表示存在未提交写；
             # _commit_timer 为攒批提交定时器，到期批量 commit）
@@ -158,6 +163,58 @@ class DatabaseManager:
 
 
 
+    @contextmanager
+    def atomic_write(self):
+        """消息日志专用事务。成功返回代表 COMMIT 完成，失败只回滚本次写入。"""
+        with self._write_lock:
+            conn = self._conn
+            if conn is None or self._in_atomic_write:
+                raise RuntimeError("无法启动消息事务")
+            if self._pending_commit and not self._commit_now():
+                raise RuntimeError("前序事务提交失败")
+            conn.execute("BEGIN IMMEDIATE")
+            self._in_atomic_write = True
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                self._in_atomic_write = False
+
+    def execute_sql_immediate(self, sql: str, params: tuple = ()) -> Tuple[bool, Any]:
+        """以 FULL 同步和单条原子事务立即提交一条 DML 写入。"""
+        ok, result = self.execute_sql_batch_immediate([(sql, params)])
+        return (True, result[0]) if ok else (False, result)
+
+    def execute_sql_batch_immediate(self, statements: list[tuple[str, tuple]]) -> Tuple[bool, Any]:
+        """将一组 DML 在同一个 FULL 同步事务中立即提交。"""
+        if not self._conn:
+            return False, "未连接数据库"
+        if not statements:
+            return True, []
+        for sql, _ in statements:
+            verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+            if verb not in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+                return False, "立即提交仅允许 DML 语句"
+
+        with self._write_lock:
+            try:
+                # 清空旧的延迟事务后设置连接级 FULL。锁持有期间不会插入其他写入。
+                if not self.flush():
+                    return False, "前序事务提交失败"
+                conn = self._conn
+                if conn is None:
+                    return False, "未连接数据库"
+                if int(conn.execute("PRAGMA synchronous").fetchone()[0]) != 2:
+                    conn.execute("PRAGMA synchronous=FULL")
+                with self.atomic_write() as conn:
+                    affected = [int(conn.execute(sql, params).rowcount) for sql, params in statements]
+                return True, affected
+            except Exception as e:
+                return False, str(e)
+
     def execute_sql(self, sql: str, params: tuple = ()) -> Tuple[bool, Any]:
         """
         执行 SQL 并返回 (success, result)。
@@ -245,6 +302,8 @@ class DatabaseManager:
         攒批窗口：COMMIT_DELAY_SECONDS（0.5s ≤ 1s）。窗口内所有写合并为
         一次 commit；timer 已运行时复用（不重置窗口），到期统一提交。
         """
+        if getattr(self, "_in_atomic_write", False):
+            return
         self._pending_commit = True
         timer = self._commit_timer
         if timer is not None and timer.is_alive():

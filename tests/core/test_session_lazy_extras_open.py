@@ -6,7 +6,7 @@
 ③ 首屏 extras 行数断言：get_messages_with_lazy_extras 只载首屏 idx
    （SQL trace 锁定 SELECT 行集），pending 恰为其余哨兵 idx。
 ④ 导出通道等价：懒首屏 + 全量补载 merge 后与 get_full_messages 逐字段一致。
-α 共存：E12 全量 blob（流式拍落库形态）无哨兵 → pending 空、零 extras 查询。
+流式片段不会移动已提交的历史字段索引。
 """
 
 from __future__ import annotations
@@ -187,16 +187,13 @@ def test_concurrent_lazy_reads_no_cross_session_leak(store):
             assert m.get("reasoning_content", None) == full[i].get("reasoning_content", None)
 
 
-def test_alpha_full_blob_zero_pending(store):
-    """α 共存：流式拍落库的全量 blob 无哨兵 → pending 空、零 extras 查询。"""
+def test_stream_preserves_lazy_extras(store):
+    """追加流式片段不改变历史消息的懒加载位置。"""
     repo = store._session_repo
     sid = "s-alpha"
     msgs = _mk_msgs(10)
-    repo.save(_make_session(sid, msgs))
-    # E12 α：流式拍（_partial 尾条）blob 全量
-    repo.save(
-        _make_session(sid, msgs + [{"role": "assistant", "content": "半截…", "_partial": True, "timestamp": "t"}])
-    )
+    assert repo.save(_make_session(sid, msgs))
+    assert repo.append_stream_part(sid, "content", "半截…", "", "")
     stmts: list[str] = []
     conn = repo._db._conn
     conn.set_trace_callback(stmts.append)
@@ -204,14 +201,10 @@ def test_alpha_full_blob_zero_pending(store):
         got, pending = repo.get_messages_with_lazy_extras(sid, [])
     finally:
         conn.set_trace_callback(None)
-    assert pending == [], "α 全量 blob 无哨兵 → pending 必须为空"
-    extras_selects = [q for q in stmts if "FROM session_msg_extras" in q and "IN (" in q]
-    assert extras_selects == [], "α 共存：不应有任何 extras 定向查询"
-    # 字段直接从 blob 就位
-    assert got[1].get("reasoning_content") == msgs[1]["reasoning_content"]
-
-
-# ── E16：C1 并发防护 ────────────────────────────────
+    assert pending == _expected_sentinels(msgs)
+    assert not any("FROM session_msg_extras" in q for q in stmts)
+    assert got[-1]["_partial"] and got[-1]["content"] == "半截…"
+    assert repo.get_full_messages(sid)[1]["reasoning_content"] == msgs[1]["reasoning_content"]
 
 
 def test_c1_write_extras_concurrent_sessions_no_baseline_corruption(store):

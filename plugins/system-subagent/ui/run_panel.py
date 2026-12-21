@@ -16,8 +16,9 @@
 （契约同 ``InlineTodoPanel``：必须报实际占高，宿主据此做外层滚动锚定补偿）。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from loguru import logger
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
@@ -33,6 +34,32 @@ _ROTATION_TICK_MS = 60
 # 超限淘汰最老完成行（进行中行永不参与）。历史回填（restore_items 批量补几十行）
 # 是无上限增长的主通道。
 MAX_FINISHED_ROWS = 50
+
+
+# 面板构造钩子：历史回填（registry.hydrate_inline_panels → ensure_inline_panel）创建的面板
+# 不经过运行态投影，桥接层（SubAgentRunBridge）靠这个钩子在构造时补接线，
+# 否则历史行上的「进入会话」信号无人接收，点击无任何反应。
+_panel_created_hooks: List[Callable[[Any], None]] = []
+
+
+def register_panel_created_hook(hook: Callable[[Any], None]) -> None:
+    if hook not in _panel_created_hooks:
+        _panel_created_hooks.append(hook)
+
+
+def unregister_panel_created_hook(hook: Callable[[Any], None]) -> None:
+    try:
+        _panel_created_hooks.remove(hook)
+    except ValueError:
+        pass
+
+
+def _notify_panel_created(panel: Any) -> None:
+    for hook in list(_panel_created_hooks):
+        try:
+            hook(panel)
+        except Exception as e:  # noqa: BLE001 - 接线失败不拖垮面板创建
+            logger.debug(f"[system-subagent] 面板构造钩子失败: {e}")
 
 
 class SubAgentRunPanel(QWidget):
@@ -81,6 +108,7 @@ class SubAgentRunPanel(QWidget):
         self._collapse_btn.set_progress(1.0)
 
         self.hide()  # 无任务整区隐藏
+        _notify_panel_created(self)
 
     # ── 公共查询 ──
 
@@ -179,6 +207,12 @@ class SubAgentRunPanel(QWidget):
         row = self._rows.get(task_id)
         if row is not None:
             row.set_status_hint(text)
+
+    def set_task_delivery_status(self, task_id: str, text: str) -> None:
+        """设置已完成任务的结果投递状态。"""
+        row = self._rows.get(task_id)
+        if row is not None:
+            row.set_delivery_status(text)
 
     def set_task_model(self, task_id: str, model_name: str) -> None:
         """运行中补设模型名（派发时还拿不到配置的场景）。"""

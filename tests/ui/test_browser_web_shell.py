@@ -49,7 +49,7 @@ def browser(ui_app, qtbot, monkeypatch, tmp_path):
         f"document.getElementById('search').value={json.dumps(target.as_uri())};document.getElementById('go').click()"
     )
     qtbot.waitUntil(lambda: card._current_view().title().startswith("Demo"), timeout=10000)
-    qtbot.waitUntil(lambda: not card._views[0]["loading"])
+    qtbot.waitUntil(lambda: not card._entry["loading"])
     yield card, shell
     card.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(card))
@@ -62,22 +62,31 @@ def _call(name, **args):
 
 
 def test_web_tabs_and_private_window(browser, qtbot):
+    from ui_plugin_system_browser import browser_window
     from ui_plugin_system_browser.browser_window import _get_current_card
     from ui_plugin_system_browser.incognito import open_incognito_window
 
     card, shell = browser
     view = card._current_view()
     assert view.page().webChannel() is None
-    assert shell("document.querySelectorAll('#tabs img').length") == 0
+    # 浏览器不再自带内部标签条：DOM 里没有 #tabs / .tab
+    assert shell("document.querySelectorAll('#tabs, .tab').length") == 0
     assert shell("document.getElementById('address').value") == card.current_url()
-    shell("document.getElementById('star').click()")
-    qtbot.waitUntil(lambda: bool(card._records.get("bookmarks")))
-    qtbot.waitUntil(lambda: card._header > 84)
-    shell("document.querySelector('[data-act=new]').click()")
-    qtbot.waitUntil(lambda: card.home and len(card._views) == 2)
-    qtbot.waitUntil(lambda: shell("document.querySelectorAll('.tab').length") == 2)
-    shell("document.querySelector('.tab button').click()")
-    qtbot.waitUntil(lambda: card._current_view() is view)
+    # 收藏夹已移除：没有星标/收藏条；地址栏内改为外部浏览器打开按钮
+    assert shell("document.getElementById('star') === null")
+    assert shell("document.getElementById('favorites') === null")
+    assert shell("document.querySelector('#omnibox #external') !== null")
+    # 外框不再保留自己的新建标签页按钮；新标签 = 新工作台页签
+    assert shell("document.querySelector('[data-act=new]') === null")
+    card._new_tab("")
+    # 新标签 = 新工作台页签（新 BrowserWindowCard），当前页切过去
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 2)
+    second = _get_current_card()
+    assert second is not card
+    assert second._wb_tab_id and second._current_view() is not view
+    # 关闭该工作台页签后，当前卡片回到原页
+    second._close_card()
+    qtbot.waitUntil(lambda: card in browser_window.browser_cards() and _get_current_card() is card)
     private = open_incognito_window(card)
     try:
         qtbot.waitUntil(lambda: private._shell.ready, timeout=15000)
@@ -121,10 +130,10 @@ def test_ai_actions_and_takeover(browser, qtbot):
             assert "接管" in _call(name)["text"]
     assert _call("resume")["isError"]
     assert card.manual
-    shell("document.getElementById('control').click()")
-    qtbot.waitUntil(lambda: card._panel == "agent")
-    qtbot.waitUntil(lambda: bool(shell("document.querySelector('#panel .primary') !== null")))
-    shell("document.querySelector('#panel .primary').click()")
+    shell("document.getElementById('menu').click()")
+    qtbot.waitUntil(lambda: card._panel == "menu")
+    shell("""(() => { const rows=[...document.querySelectorAll('#panel button')];
+        const b=rows.find(x=>x.textContent.includes('恢复 AI 访问')); if(b)b.click(); return !!b; })()""")
     qtbot.waitUntil(lambda: not card.manual)
     assert "done" in _call("read")["text"]
     assert "请求" in _call("takeover", reason="请完成登录")["text"]
@@ -152,19 +161,49 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     expanded = chat._build_user_text_with_attachments(draft)
     assert "选中的一段文字" in expanded
     assert str(tmp_path / "screenshots") in expanded
+    _run_js_sync(view, "document.getElementById('run').style.fontFamily='quote-cjk-patch, Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif'")
     shell("document.getElementById('pick').click()")
     qtbot.waitUntil(card._design_mode.is_active)
+    qtbot.waitUntil(lambda: _run_js_sync(view, "!!window.__drifoxAnnot && !!document.getElementById('drifox-annot-host')"))
     qtbot.mouseClick(view.focusProxy(), Qt.LeftButton, pos=QPoint(20, 20))
+    qtbot.waitUntil(lambda: _run_js_sync(view, "document.querySelectorAll('.drifox-annot-badge').length") == 1)
+    _run_js_sync(view, "document.querySelector('.drifox-annot-save').click()")
+    qtbot.waitUntil(lambda: _run_js_sync(view, "document.querySelectorAll('.drifox-annot-badge').length") == 0)
+    qtbot.mouseClick(view.focusProxy(), Qt.LeftButton, pos=QPoint(20, 20))
+    qtbot.waitUntil(lambda: _run_js_sync(view, "document.querySelectorAll('.drifox-annot-badge').length") == 1)
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-box')).display") == "none"
+    _run_js_sync(view, "document.querySelector('.drifox-annot-badge').dispatchEvent(new MouseEvent('mouseenter'))")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-box')).display") == "block"
+    _run_js_sync(view, "document.querySelector('.drifox-annot-badge').dispatchEvent(new MouseEvent('mouseleave'))")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-box')).display") == "none"
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-delete')).display") == "none"
+    _run_js_sync(view, "document.querySelector('.drifox-annot-config-toggle').click()")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-config')).display") == "block"
+    assert _run_js_sync(view, "Array.from(document.querySelectorAll('.drifox-annot-style-input, .drifox-annot-style-select')).every(function(e){return e.getBoundingClientRect().height <= 29;})")
+    assert _run_js_sync(view, "document.querySelectorAll('.drifox-annot-style-input')[3].value") == "1"
+    assert _run_js_sync(view, "document.querySelector('.drifox-annot-style-select').value.indexOf('quote-cjk-patch') >= 0")
+    assert _run_js_sync(view, "document.querySelector('.drifox-annot-style-select').selectedOptions[0].textContent === 'quote-cjk-patch'")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-style-select')).whiteSpace") == "nowrap"
+    _run_js_sync(view, "document.querySelector('.drifox-annot-input').value='按钮改大'")
+    _run_js_sync(view, "document.querySelector('.drifox-annot-save').click()")
+    qtbot.waitUntil(lambda: _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-editor')).display") == "none")
+    _run_js_sync(view, "document.querySelector('.drifox-annot-badge').click()")
+    qtbot.waitUntil(lambda: _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-editor')).display") == "block")
+    assert _run_js_sync(view, "getComputedStyle(document.querySelector('.drifox-annot-delete')).display") != "none"
+    assert _run_js_sync(view, "document.querySelector('.drifox-annot-input').value") == "按钮改大"
+    toolbar_text = _run_js_sync(view, "document.querySelector('.drifox-annot-toolbar').innerText") or ""
+    assert "正在批注 · 1" in toolbar_text
+    _run_js_sync(view, "document.querySelector('.drifox-annot-send').click()")
     qtbot.waitUntil(lambda: len(chat._attachments) == 2)
     assert chat.input_area.toPlainText() == draft
     first, second = (chat._attach_layout.itemAt(i).widget() for i in range(2))
     assert first._label.text().startswith("选文")
-    assert second._label.text().startswith("元素 1")
-    assert "测试按钮" in second.toolTip()
+    assert second._label.text().startswith("页面批注")
     expanded = chat._build_user_text_with_attachments(draft)
     assert "button#run" in expanded
     assert "测试按钮" in expanded
-    assert str(tmp_path / "picks") in expanded
+    assert "备注：按钮改大" in expanded
+    assert "正在批注" not in expanded
     assert "done" not in _call("read")["text"]
     card.escape()
     assert not card._design_mode.is_active()
@@ -298,7 +337,7 @@ def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
     card, _shell = browser
     try:
         card._navigate_to_url(f"http://127.0.0.1:{server.server_port}/login")
-        qtbot.waitUntil(lambda: not card._views[card.current_index()]["loading"])
+        qtbot.waitUntil(lambda: not card._entry["loading"])
         view = card._current_view()
         qtbot.waitUntil(lambda: "login" in view.url().toString())
         assert _run_js_sync(view, "typeof window.__drifoxFillCredentials") == "function"
@@ -397,7 +436,7 @@ def test_devtools_shows_remote_dom_console_and_network(browser, qtbot):
     card, shell = browser
     try:
         card._navigate_to_url(f"http://127.0.0.1:{server.server_port}/")
-        qtbot.waitUntil(lambda: not card._views[card.current_index()]["loading"])
+        qtbot.waitUntil(lambda: not card._entry["loading"])
         view = card._current_view()
         card.open_devtools()
         qtbot.waitUntil(

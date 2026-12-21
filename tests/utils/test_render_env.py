@@ -144,3 +144,12 @@ def test_servo_process_receives_selected_backend(qtbot, tmp_path, monkeypatch, b
     view = ServoView(storage_dir=tmp_path / "profile")
     qtbot.addWidget(view)
     assert view._process.processEnvironment().value("DRIFOX_SERVO_GRAPHICS") == expected
+
+
+@pytest.mark.parametrize("backend", ["software", "software_gl", "swiftshader"])
+def test_mac_explicit_software_disables_shared_texture(tmp_path, monkeypatch, backend):
+    monkeypatch.setattr(render_env.sys, "platform", "darwin")
+    monkeypatch.delenv("DRIFOX_SERVO_SHARED_TEXTURE", raising=False)
+    apply_render_env(_write_config(tmp_path, {"RenderBackend": backend}))
+    assert os.environ["DRIFOX_SERVO_SHARED_TEXTURE"] == "0"
+    assert "DRIFOX_SERVO_SHARED_TEXTURE" not in render_env.restart_render_env()

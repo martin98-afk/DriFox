@@ -97,7 +97,7 @@ def test_inject_failure_task_icon():
     text, kwargs = rec.calls[0]
     assert "❌" in text
     assert "task_fail_xyz" in text and "[FailAgent]" in text
-    assert kwargs["mode"] == "hook"  # 缺省 mode
+    assert kwargs["mode"] == "queue"  # 缺省 mode：空闲父会话应启动新轮
 
 def test_inject_batch_summary_passthrough():
     """__batch_summary__：汇总内容原样作为 text，不拼任务模板"""

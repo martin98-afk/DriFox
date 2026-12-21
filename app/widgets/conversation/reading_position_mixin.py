@@ -1,0 +1,78 @@
+# -*- coding: utf-8 -*-
+"""会话阅读位置 Mixin（OpenAIChatToolWindow 拆分 2/N）。
+
+按会话记住/恢复滚动阅读位置：视口首条可见消息 + 相对偏移（含折叠占位展开）。
+"""
+from __future__ import annotations
+
+from app.widgets.message_card import MessageCard
+
+
+class ReadingPositionMixin:
+
+    def _save_session_reading_position(self):
+        sid = self.__dict__.get("_displayed_session_id")
+        if not sid:
+            return
+        positions = self.__dict__.setdefault("_session_reading_positions", {})
+        if self._should_follow_bottom() or self._is_view_at_bottom():
+            positions.pop(sid, None)
+            return
+        position = self._viewport_reading_position()
+        if position is not None:
+            idx, offset = position
+            from app.constants import MAX_SESSION_CARD_CACHE_SIZE
+
+            positions.pop(sid, None)
+            positions[sid] = (idx, self._reading_message_key(self._message_batch[idx][0]), offset)
+            if len(positions) > MAX_SESSION_CARD_CACHE_SIZE:
+                del positions[next(iter(positions))]
+
+    def _viewport_reading_position(self):
+        """按当前布局读取视口第一条消息及其相对上沿的偏移，含未拆开的占位。"""
+        top = self.chat_scroll_area.verticalScrollBar().value()
+        bottom = top + self.chat_scroll_area.viewport().height()
+        placeholders = {w: idx for idx, w in self._batch_placeholders.items()}
+        for i in range(self.chat_layout.count()):
+            widget = self.chat_layout.itemAt(i).widget()
+            if widget is None or not widget.isVisible():
+                continue
+            y = widget.y()
+            if y + widget.height() <= top or y >= bottom:
+                continue
+            if isinstance(widget, MessageCard):
+                idx = getattr(widget, "_message_index", None)
+            else:
+                idx = placeholders.get(widget)
+                span = widget.__dict__.get("_history_span")
+                if idx is not None and span:
+                    count, step = span
+                    # 上沿落在行尾间距时，下一条消息才是首个可见批次。
+                    gap = max(0, self.chat_layout.spacing())
+                    row = min(count - 1, max(0, (top - y + gap) // step))
+                    idx += row
+                    y += row * step
+            if isinstance(idx, int) and 0 <= idx < len(self._message_batch) and self._message_batch[idx]:
+                return idx, y - top
+
+    def _saved_session_reading_position(self, sid):
+        position = self.__dict__.get("_session_reading_positions", {}).get(sid)
+        if position is None:
+            return
+        idx, key, offset = position
+        if idx >= len(self._message_batch):
+            return
+        batch = self._message_batch[idx]
+        if not batch or self._reading_message_key(batch[0]) != key:
+            return None
+        return idx, offset
+
+    def _restore_session_reading_position(self, position):
+        if position is None:
+            return
+        idx, offset = position
+        self._restore_batch_ui(idx)
+        cards = self._batch_cards[idx]
+        if cards and self._is_widget_alive(cards[0]):
+            self.chat_layout.activate()
+            self._start_question_card_jump(cards[0], offset)

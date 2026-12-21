@@ -1,79 +1,37 @@
 # -*- coding: utf-8 -*-
-"""Design Mode 控制器：事件拦截 + 查询 + 截图 + 回填。
+"""页面批注（Codex 风格）：页面内 DOM 浮层 + 编号标注 + 底部工具条 + 备注编辑。
 
-事件挂在 view.focusProxy() 上（Servo 渲染控件），
-页面内只做无状态的 runJavaScript 查询，高亮框是 Python 侧的透明 QWidget。
-纯函数与 JS 片段在 design_mode_core.py。
+交互全部在页面里完成（annot.js）：点击元素或位置留下编号标注，底部出现
+「正在批注 · N / 隐藏 / 清空 / 发送 / 关闭」工具条；点标注编号可编辑备注。
+控制器只负责注入脚本、轮询事件队列、把批注整理成对话引用。
 """
-
-import time
-
-from PyQt5.QtCore import QEvent, QObject, QPoint, QTimer, Qt
-from PyQt5.QtGui import QColor, QPainter, QPen
-from PyQt5.QtWidgets import QWidget
+from PyQt5 import sip
+from PyQt5.QtCore import QObject, QTimer
+from loguru import logger
 
 from .design_mode_core import (
-    build_prompt,
-    clamp_rect,
-    filter_pick_styles,
-    js_hit,
-    js_pick,
+    build_annotations_prompt,
+    js_annotation_install,
+    js_annotation_poll,
+    js_annotation_stop,
 )
 
 
-def _picks_dir():
-    from .paths import picks_dir
-
-    root = picks_dir()
-    root.mkdir(parents=True, exist_ok=True)
-    return root
-
-
-class _Highlight(QWidget):
-    """元素高亮框：透明、不接收鼠标、画在 view 之上。"""
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WA_NoSystemBackground)
-        self.setCursor(Qt.CrossCursor)
-        self.hide()
-        self._color = QColor(64, 158, 255)
-
-    def set_color(self, color):
-        if isinstance(color, QColor):
-            self._color = color
-            self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(self._color, 2))
-        fill = QColor(self._color)
-        fill.setAlpha(40)
-        painter.setBrush(fill)
-        painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
-
-
 class DesignMode(QObject):
-    """拾取模式控制器。"""
+    """页面批注模式控制器（对外保持旧 DesignMode 接口）。"""
 
-    HOVER_MS = 60
+    POLL_MS = 120
 
     def __init__(self, card):
         super().__init__(card)
         self._card = card
         self._view = None
-        self._proxy = None
-        self._highlight = None
         self._active = False
-        self._count = 0
-        self._pending = False
-        self._last_pos = QPoint()
+        self._note = ""
+        self._polling = False
         self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.setInterval(self.HOVER_MS)
-        self._timer.timeout.connect(self._query_hover)
+        self._timer.setInterval(self.POLL_MS)
+        self._timer.timeout.connect(self._poll)
 
     # ── 生命周期 ──
 
@@ -88,173 +46,98 @@ class DesignMode(QObject):
 
     def start(self, note=""):
         view = self._card._current_view()
-        if view is None:
+        if view is None or sip.isdeleted(view):
             self._card._set_status("当前标签不可用")
             return
-        proxy = view.focusProxy() or view
+        if self._active:
+            self._stop_internal()
         self._view = view
-        self._proxy = proxy
-        self._highlight = _Highlight(view)
-        self._highlight.hide()
-        proxy.installEventFilter(self)
         self._active = True
-        self._note = note
-        self._count = 0
+        self._note = note or ""
+        self._polling = False
         view.setFocus()
-        self._card._set_status("点击页面元素，Esc 退出")
+        try:
+            view.page().runJavaScript(js_annotation_install())
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[browser] 注入批注脚本失败: {e}")
+        self._timer.start()
+        self._card._set_status("点击页面元素或位置添加批注（Esc 退出）")
         self._sync_button()
 
     def stop(self):
         if not self._active:
             return
+        self._stop_internal()
+        self._card._set_status("已退出批注模式")
+
+    def _stop_internal(self):
         self._active = False
+        self._polling = False
         self._timer.stop()
-        if self._proxy is not None:
-            try:
-                self._proxy.removeEventFilter(self)
-            except RuntimeError:
-                pass
-        if self._highlight is not None:
-            self._highlight.deleteLater()
-            self._highlight = None
+        view = self._view
         self._view = None
-        self._proxy = None
+        if view is not None and not sip.isdeleted(view):
+            try:
+                view.page().runJavaScript(js_annotation_stop())
+            except Exception:
+                pass
         self._sync_button()
-        if self._count:
-            self._card._set_status(f"已退出选择模式，共追加 {self._count} 个元素")
-        else:
-            self._card._set_status("已退出选择模式")
 
     def _sync_button(self):
         self._card._changed()
 
-    # ── 事件 ──
+    # ── 页面事件轮询 ──
 
-    def eventFilter(self, obj, event):
-        if not self._active:
-            return False
-        kind = event.type()
-        if kind == QEvent.MouseMove:
-            self._last_pos = event.pos()
-            if not self._timer.isActive():
-                self._timer.start()
-            return True
-        if kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
-            return True
-        if kind == QEvent.MouseButtonRelease:
-            if event.button() == Qt.LeftButton:
-                self._pick(event.pos())
-            return True
-        if kind == QEvent.Resize and self._highlight is not None and self._view is not None:
-            self._highlight.hide()
-        return False
-
-    def _to_page(self, pos):
-        """focusProxy 坐标 → 页面 CSS 坐标。"""
-        if self._proxy is not None and self._view is not None:
-            pos = self._proxy.mapTo(self._view, pos)
-        zoom = 1.0
+    def _poll(self):
+        if not self._active or self._polling:
+            return
+        view = self._view
+        if view is None or sip.isdeleted(view):
+            self._stop_internal()
+            return
+        self._polling = True
         try:
-            zoom = self._view.page().zoomFactor() or 1.0
-        except Exception:
-            pass
-        return pos.x() / zoom, pos.y() / zoom
-
-    # ── 查询 ──
-
-    def _query_hover(self):
-        if not self._active or self._pending or self._view is None:
-            return
-        x, y = self._to_page(self._last_pos)
-        self._pending = True
-
-        view = self._view
-
-        def done(result):
-            self._pending = False
-            if self._view is not view:
-                return
-            if not self._active or not isinstance(result, dict):
-                return
-            rect = result.get("rect") or {}
-            w = int(rect.get("w") or 0)
-            h = int(rect.get("h") or 0)
-            if w <= 0 or h <= 0 or self._highlight is None:
-                if self._highlight is not None:
-                    self._highlight.hide()
-                return
-            scale = view.zoomFactor()
-            self._highlight.setGeometry(*(round(value * scale) for value in (rect["x"], rect["y"], w, h)))
-            self._highlight.show()
-            self._highlight.raise_()
-
-        self._view.page().runJavaScript(js_hit(x, y), done)
-
-    def _pick(self, pos):
-        if self._view is None:
-            return
-        x, y = self._to_page(pos)
-        view = self._view
-
-        def done(result):
-            if not self._active or view is not self._view:
-                return
-            if not isinstance(result, dict):
-                self._card._set_status("该位置取不到元素")
-                return
-            self._count += 1
-            styles = filter_pick_styles(result.get("styles") or {}, bool(result.get("is_svg")))
-            shot = self._capture(result.get("rect") or {}, self._count)
-            text = build_prompt(
-                index=self._count,
-                url=view.url().toString(),
-                title=view.title(),
-                selector=result.get("selector") or "unknown",
-                html=result.get("html") or "",
-                styles=styles,
-                shot_path=str(shot) if shot else None,
+            view.page().runJavaScript(
+                js_annotation_poll(), lambda result, v=view: self._on_poll_result(v, result)
             )
-            label = (result.get("text") or "").strip() or (result.get("selector") or "").split(" > ")[-1]
-            if self._card.attach_context(f"元素 {self._count} · {label}", text, self._note):
-                self._note = ""
-                self._card._set_status(f"已添加第 {self._count} 个元素（Esc 退出）")
-            else:
-                self._card._set_status("已拾取，但输入框写入失败")
+        except Exception:
+            self._polling = False
 
-        view.page().runJavaScript(js_pick(x, y), done)
+    def _on_poll_result(self, view, result):
+        self._polling = False
+        if view is not self._view or not self._active:
+            return
+        if not isinstance(result, list) or not result:
+            return
+        for event in result:
+            if not self._active:
+                break
+            self._handle_event(event)
 
-    # ── 截图 ──
+    def _handle_event(self, event):
+        if not isinstance(event, dict):
+            return
+        etype = event.get("type")
+        if etype == "send":
+            self._handle_send(event)
+        elif etype == "close":
+            self._stop_internal()
+            self._card._set_status("已退出批注模式")
 
-    def _capture(self, rect, index):
-        """按元素矩形（外扩 40px）裁剪当前视口截图；失败返回 None。"""
-        view = self._view
-        if view is None:
-            return None
-        rect = {key: value * view.zoomFactor() for key, value in rect.items()}
-        if self._highlight:
-            self._highlight.hide()
-        pixmap = view.grab()
-        if pixmap.isNull():
-            return None
-        dpr = view.devicePixelRatioF() or 1.0
-        vw = pixmap.width() / dpr
-        vh = pixmap.height() / dpr
-        box = clamp_rect(
-            rect.get("x", 0),
-            rect.get("y", 0),
-            rect.get("w", 0),
-            rect.get("h", 0),
-            vw,
-            vh,
-            pad=40,
-        )
-        if box is None:
-            return None
-        x, y, w, h = (int(round(v * dpr)) for v in box)
-        cropped = pixmap.copy(x, y, w, h)
-        if cropped.isNull() or cropped.width() == 0 or cropped.height() == 0:
-            return None
-        path = _picks_dir() / f"pick_{int(time.time() * 1000)}_{index}.png"
-        if not cropped.save(str(path), "PNG"):
-            return None
-        return path
+    def _handle_send(self, event):
+        items = event.get("items")
+        if not isinstance(items, list) or not items:
+            self._stop_internal()
+            return
+        url = str(event.get("url") or self._card.current_url() or "")
+        title = str(event.get("title") or "")
+        note = self._note
+        self._note = ""
+        # 先退出批注态：attach_context 以 is_active 决定是否聚焦输入框
+        self._stop_internal()
+        text = build_annotations_prompt(url=url, title=title, items=items)
+        label = f"页面批注 · {len(items)} 处"
+        if self._card.attach_context(label, text, note):
+            self._card._set_status(f"已将 {len(items)} 处批注发送到输入框")
+        else:
+            self._card._set_status("批注已整理，但输入框写入失败")

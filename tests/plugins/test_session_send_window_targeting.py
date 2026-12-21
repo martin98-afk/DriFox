@@ -94,6 +94,36 @@ def test_timer_host_uses_its_target_engine_state(monkeypatch, mode):
     assert actions.peek("w1")[0]["payload"] == {"text": "提醒", "hook_event": "SessionSend", "ephemeral": False}
 
 
+def test_subagent_delivery_event_is_hidden_from_message_card_batches(monkeypatch):
+    """繁忙态子代理投递带去重 ID，也必须在历史/懒重建时保持为内部 hook。"""
+    from app.core.conversation.message_content import group_messages_for_display
+    from app.plugins.capabilities.providers import ui_core
+    from app.plugins.capabilities.providers.ui_core import _session_control
+
+    backend = SimpleNamespace(chat_engine=SimpleNamespace(is_streaming=True), _hook_message_queue=queue.Queue())
+    session = SimpleNamespace(session_id="session-1")
+    win = SimpleNamespace(
+        _window_id="w-subagent-event",
+        backend=backend,
+        session_manager=SimpleNamespace(get_current_session=lambda: session),
+    )
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: win if wid == win._window_id else None)
+
+    send = _session_control(win)["send"]
+    assert send(
+        "子代理结果",
+        expected_session_id="session-1",
+        event_id="delivery-1",
+        hook_event="SubAgentFinished",
+    ) is True
+
+    injected = backend._hook_message_queue.get_nowait()
+    assert injected["_delivery_id"] == "delivery-1"
+    assert "_turn_id" not in injected
+    assert injected["_hook_injected"] is True
+    assert group_messages_for_display([injected]) == []
+
+
 def test_chat_worker_hook_context_carries_window_id(monkeypatch):
     """_trigger_worker_hook 的 ctx 必须带 backend 的 window_id（hook 定向依据）"""
     from app.core.hooks.hook_manager import HookManager

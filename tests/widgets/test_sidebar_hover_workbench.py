@@ -240,6 +240,7 @@ class TestPluginPageContextDuringPreview:
 
         # 1) frame 正常嵌在 splitter → 完整 context（基准）
         panel.sync_plugin_pages([info], force=True)
+        assert panel.open_plugin_page("worktree")
         assert "backend" in store[-1]._context
 
         # 2) frame 被摘到 hover 浮层（预览态）→ 依然必须拿到完整 context
@@ -261,6 +262,7 @@ class TestPluginPageContextDuringPreview:
         info = self._worktree_info(store)
 
         panel.sync_plugin_pages([info], force=True)
+        assert panel.open_plugin_page("worktree")
         first = panel._plugin_widgets["worktree"]
         assert "backend" in first._context
 

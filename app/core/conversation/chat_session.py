@@ -32,8 +32,8 @@ from app.core.infra.token_estimator import count_messages_tokens
 # 内存泄漏修复：会话消息数软限制
 MAX_SESSION_MESSAGES = 500
 
-# 默认最大缓存会话数（内存中同时保留的会话）
-DEFAULT_MAX_CACHED_SESSIONS = 15
+# 默认最大缓存会话数（内存中同时保留的会话）——与 ConversationService 的最大并发对话数（32）对齐
+DEFAULT_MAX_CACHED_SESSIONS = 32
 
 # 常驻消息体的会话数（当前会话 + 最近访问的前 N-1 个）。
 # 其余会话只保留元数据，消息体释放后按需从 SQLite 重载。
@@ -186,10 +186,11 @@ class ChatSession:
         """释放消息体（保留元数据与 message_count），返回释放的条数。
 
         前置条件：已注入 loader，否则拒绝释放（数据不可恢复就不释放）。
+        临时会话不落盘、loader 重载不到，释放即丢消息，一律拒绝。
         """
         if self._messages_released or not self._messages:
             return 0
-        if self._messages_loader is None:
+        if self._messages_loader is None or getattr(self, "is_temp", False):
             return 0
         released = len(self._messages)
         self.message_count = released
@@ -229,7 +230,8 @@ class ChatSession:
 
     def set_messages(self, messages: List[Dict], preserve_compaction: bool = False):
         # 赋值经 property setter，已自带 bump_messages_version（T33）
-        # [B1] owner=self 同步挂探针（高频发送路径）
+        # 整体提交也可能只改动中间一条，不能命中只检查尾部的追加缓存。
+        invalidate_consolidate_cache(messages)
         self.messages = self._normalize_session_history(messages or [])
         checkpoint = self.compaction_cache
         if not checkpoint.get("prefix_digest"):
@@ -240,8 +242,16 @@ class ChatSession:
             from app.plugins.contracts.context_policy import checkpoint_matches
 
             if original := self.compaction_cache.get("session_digest"):
-                checkpoint = {**checkpoint, "prefix_digest": original}
+                checkpoint = {
+                    **checkpoint,
+                    "prefix_digest": original,
+                    "cutoff_index": self.compaction_cache.get("session_cutoff", checkpoint["cutoff_index"]),
+                }
             preserve_compaction = checkpoint_matches(request_history(self.messages), checkpoint)
+        if self.last_api_message_count > len(self.messages) or (
+            not preserve_compaction and self.compaction_cache.get("active")
+        ):
+            self._reset_prompt_usage()
         if not preserve_compaction:
             self.reset_compaction_cache()
             self.reset_compaction_state()
@@ -272,13 +282,22 @@ class ChatSession:
 
     def add_user_message(self, content, **kwargs):
         """添加用户消息，支持 str 和 list（multimodal content）"""
+        hook_injected = kwargs.get("_hook_injected") is True
         msg = {
             "role": "user",
-            "_turn_id": kwargs.get("_turn_id") or uuid.uuid4().hex,
             "content": content,
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "ts_ms": int(time.time() * 1000),  # 毫秒级，同秒连发时用于排序（见上）
         }
+        if not hook_injected:
+            msg["_turn_id"] = kwargs.get("_turn_id") or uuid.uuid4().hex
+        delivery_id = kwargs.get("_delivery_id")
+        if isinstance(delivery_id, str) and delivery_id:
+            msg["_delivery_id"] = delivery_id
+        if kwargs.get("_hook_injected") is True:
+            msg["_hook_injected"] = True
+        if kwargs.get("_interject_pending") is True:
+            msg["_interject_pending"] = True
         if kwargs.get("params"):
             msg["params"] = kwargs["params"]
         hook_event = kwargs.get("_hook_event")
@@ -316,8 +335,15 @@ class ChatSession:
         if summary and not summary.startswith(DEFAULT_TITLE_PREFIX):
             self.name = summary
 
+    def _reset_prompt_usage(self) -> None:
+        self.last_api_prompt_tokens = self.last_api_message_count = 0
+        self.last_api_prompt_from_usage = None
+
     def install_context_checkpoint(self, checkpoint: Dict) -> None:
         """在发起请求的会话上安装检查点，避免切换标签时写入其他会话。"""
+        # 新摘要生效至本轮 API 返回之间，旧输入用量已不适用于当前前缀。
+        if not checkpoint.get("prompt_usage") and checkpoint != self.compaction_cache:
+            self._reset_prompt_usage()
         self.set_compaction_cache(checkpoint)
         self.set_compaction_state(checkpoint.get("state"))
         self._send_prep_cache = None
@@ -353,6 +379,7 @@ class ChatSession:
         self.bump_messages_version()
         self.topic_summary = ""
         self.invalidate_compaction()
+        self._reset_prompt_usage()
         self._update_timestamp()
 
     def to_dict(self, consolidated: bool = True) -> Dict:
@@ -449,6 +476,8 @@ class SessionManager(QObject):
         self._messages_loader: Optional[Callable[[str], Optional[List[Dict]]]] = None
         # [MEM] 批 IV：淘汰回调（evict 时整会话被丢弃，由宿主注入全局释放钩子）
         self._on_evict: Optional[Callable[[str], None]] = None
+        # 运行中会话的 pin 谓词：返回 True 的会话不淘汰、不释放消息体（并发对话安全）
+        self._pin_predicate: Optional[Callable[[str], bool]] = None
         self.current_index = -1
 
     # ── 消息体惰性重载（内存治理）──────────────────────────────
@@ -467,6 +496,20 @@ class SessionManager(QObject):
         """
         self._on_evict = hook
 
+    def set_pin_predicate(self, predicate: Optional[Callable[[str], bool]]) -> None:
+        """注入会话 pin 谓词：返回 True 的会话（如运行中）既不淘汰也不释放消息体。"""
+        self._pin_predicate = predicate
+
+    def _is_pinned(self, session_id: str) -> bool:
+        pred = self._pin_predicate
+        if pred is None:
+            return False
+        try:
+            return bool(pred(session_id))
+        except Exception as e:  # noqa: BLE001 - 谓词异常按未 pin 处理
+            logger.warning(f"[SessionManager] pin 谓词异常 (sid={str(session_id)[:8]}): {e}")
+            return False
+
     def _attach_loader(self, session: ChatSession) -> None:
         session._messages_loader = self._messages_loader
 
@@ -479,6 +522,7 @@ class SessionManager(QObject):
         candidates = [
             s for s in self.sessions
             if s.session_id != current_id and not s.messages_released and s._messages
+            and not self._is_pinned(s.session_id)
         ]
         if len(candidates) <= self.keep_messages:
             return
@@ -540,7 +584,7 @@ class SessionManager(QObject):
         candidates = [
             (sid, t)
             for sid, t in self._last_access.items()
-            if sid != current_id and sid in session_index
+            if sid != current_id and sid in session_index and not self._is_pinned(sid)
         ]
         if not candidates:
             return
@@ -616,3 +660,37 @@ class SessionManager(QObject):
 
     def get_all_sessions(self) -> List[ChatSession]:
         return self.sessions.copy()
+
+
+class BoundSessionManager:
+    """单会话 SessionManager 视图：``get_current_session()`` 恒返回绑定会话。
+
+    会话级引擎（每会话一份 UIEngine，P2b）复用现有引擎实现时以本代理作为
+    ``session_manager`` 参数，让引擎只看到自己的会话，并行会话互不串台。
+    """
+
+    __slots__ = ("_session",)
+
+    def __init__(self, session: ChatSession) -> None:
+        self._session = session
+
+    def bind(self, session: ChatSession) -> None:
+        """Replace the bound object after its runner has become idle."""
+        self._session = session
+
+    @property
+    def sessions(self) -> List[ChatSession]:
+        return [self._session]
+
+    @property
+    def current_index(self) -> int:
+        return 0
+
+    def get_current_session(self) -> Optional[ChatSession]:
+        return self._session
+
+    def get_all_sessions(self) -> List[ChatSession]:
+        return [self._session]
+
+    def set_messages_loader(self, loader) -> None:
+        self._session._messages_loader = loader

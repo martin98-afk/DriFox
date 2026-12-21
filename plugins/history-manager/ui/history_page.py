@@ -1087,23 +1087,23 @@ class HistoryPage(QWidget):
             history_list = hist["list"](self._resolved_project_filter(), True) if hist is not None else []
             self._card.set_history(history_list, self._locate_current_index(history_list))
 
-    # ── 项目筛选：按标签页独立（window_id 分桶）──
+    # ── 项目筛选：按会话独立（session_id 分桶，回退 window_id）──
 
     def _active_window_id(self) -> Optional[str]:
-        """本页所在窗口的 id（分桶键）；不可用时 None
+        """筛选记忆的分桶键：当前绑定会话 id（无会话时回退窗口 id）
 
-        走 ``window.current`` 快照而非 ``window.active``：分桶键语义是「本页
-        所在的窗口」，宿主窗口优先就是正确口径（旧实现取活跃窗口，多标签
-        下页在 A 而活跃在 B 时会记错桶）。
+        统一会话架构下标签页=会话：同一窗口内切会话应各自记忆项目筛选。
+        走 ``window.current`` 快照：快照同时给出 session_id 与 window_id。
         """
         snap = _caps("window.current")
         if snap is None:
             return None
         try:
-            wid = (snap() or {}).get("window_id")
+            data = snap() or {}
+            key = str(data.get("session_id") or "") or str(data.get("window_id") or "")
         except Exception:
             return None
-        return str(wid) if wid else None
+        return key or None
 
     def _get_tab_filter(self) -> str:
         """当前活跃标签页的筛选值；未筛选过 = 跟随当前项目"""

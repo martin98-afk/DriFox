@@ -113,16 +113,20 @@ class WorkspacePageHost:
             except Exception as e:
                 logger.warning(f"[WorkspacePageHost] titlebar tab register failed ({tab_id}): {e}")
 
+    def _scope_id(self, window=None) -> str:
+        """团队页绑定键（会话化）：当前会话 id，无会话上下文时回退窗口 id。"""
+        win = window if window is not None else (self._tab_window.get_current_window() if self._tab_window else None)
+        return str(getattr(win, "_current_session_id", "") or getattr(win, "_window_id", "") or "")
+
     def team_scope(self) -> Optional[str]:
         """None 表示普通会话，空串是仍可使用任务板的旧版无 run 团队。"""
         from app.core.team.team_manager import TeamManager
 
-        window = self._tab_window.get_current_window() if self._tab_window else None
-        wid = getattr(window, "_window_id", "")
-        if wid:
+        sid = self._scope_id()
+        if sid:
             tm = TeamManager.get_instance()
-            if tm.is_team_member(wid):
-                return tm.get_member_run_id(wid)
+            if tm.is_team_member(sid):
+                return tm.get_member_run_id(sid)
         return None
 
     def remember_team_view(self):
@@ -167,7 +171,7 @@ class WorkspacePageHost:
 
     def sync_team_pages(self, run_id: Optional[str]) -> None:
         """离开当前团队立即清理其页面，避免切到其他会话时复用上一团队的数据。"""
-        wid = getattr(self._tab_window.get_current_window(), "_window_id", None)
+        wid = self._scope_id() or None
         for pid, (info, widget, context) in list(self._loaded.items()):
             if info.metadata.get("team_only") and (context.get("team_run_id") != run_id or context.get("window_id") != wid):
                 if self._tab_window._content_area.currentWidget() is widget:
@@ -204,7 +208,7 @@ class WorkspacePageHost:
             self.sync_team_pages(run_id)
             if run_id is None:
                 return
-            wid = self._tab_window.get_current_window()._window_id
+            wid = self._scope_id()
             saved = self._team_views.get(wid)
             state = saved[2] if saved and saved[:2] == (page_id, run_id) else {}
             self._tab_window._show_conversation_view()
@@ -214,7 +218,7 @@ class WorkspacePageHost:
                 self._loaded[page_id] = parked
         elif self._team_views:
             active = self._tab_window.get_current_window()
-            self.forget_team_view(getattr(active, "_window_id", None))
+            self.forget_team_view(self._scope_id(active))
         if page_id not in self._loaded:
             context = self._tab_window._build_ui_context()
             if team_only:

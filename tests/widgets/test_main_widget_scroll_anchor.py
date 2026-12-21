@@ -152,6 +152,51 @@ def test_lazy_batch_scroll_bottom_when_near_bottom():
     scroll_bar.setValue.assert_called_once_with(1000)
 
 
+def test_deferred_lazy_card_stays_queued_until_it_can_render(monkeypatch):
+    """不可见卡片的 ensure_rendered 延期后，队列不能把它永久丢掉。"""
+    win = _make_window(_loading_session=True)
+    card = _make_card(lazy_rendered=False)
+    card._render_deferred = True
+    card.ensure_rendered.side_effect = lambda: setattr(card, "_render_deferred", True)
+    win._pending_lazy_cards = [card]
+    win._is_lazy_render_page_active = lambda: False
+
+    scheduled = []
+    monkeypatch.setattr(
+        "app.main_widget.QTimer.singleShot",
+        staticmethod(lambda delay, callback: scheduled.append((delay, callback))),
+    )
+
+    win._process_next_lazy_batch()
+
+    assert win._pending_lazy_cards == [card]
+    assert not win._lazy_batch_timer_active
+    assert scheduled == []
+
+
+def test_deferred_lazy_card_resumes_when_window_becomes_active(monkeypatch):
+    """窗口恢复可见时，仍在队列中的延期卡片会重新启动 drain。"""
+    win = _make_window(_session_initialized=True)
+    card = _make_card(lazy_rendered=False)
+    win._pending_lazy_cards = [card]
+    win._lazy_batch_timer_active = False
+    win._is_destroyed = False
+    win._is_lazy_render_page_active = lambda: True
+    win.isVisible = lambda: True
+    win._is_tab_active = lambda: True
+    scheduled = []
+    monkeypatch.setattr(
+        "app.main_widget.QTimer.singleShot",
+        staticmethod(lambda delay, callback: scheduled.append((delay, callback))),
+    )
+
+    OpenAIChatToolWindow._resume_pending_lazy_cards(win)
+
+    assert win._lazy_batch_timer_active is True
+    assert scheduled
+    assert scheduled[-1][1] == win._process_next_lazy_batch
+
+
 # ─── sticky 滚底分支（pending 清空后） ──────────────────────────
 
 

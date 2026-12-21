@@ -9,11 +9,39 @@ import sys
 import threading
 from types import SimpleNamespace
 
-from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, Qt, QTimer, QUrl
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, QProcessEnvironment, Qt, QTimer, QUrl
 from PyQt5.QtGui import QColor, QImage, QMouseEvent, QNativeGestureEvent, QTouchDevice, QTouchEvent, QWheelEvent
 import pytest
 
-from app.widgets.servo_view import ServoView, _frame_buffer_capacity, servo_host_path
+from app.widgets.servo_view import (
+    ServoView,
+    _apply_servo_process_defaults,
+    _frame_buffer_capacity,
+    _servo_diag_interval_ms,
+    servo_host_path,
+)
+
+
+def test_servo_diagnostics_are_opt_in(monkeypatch):
+    monkeypatch.delenv("DRIFOX_SERVO_DIAG_SECONDS", raising=False)
+    assert _servo_diag_interval_ms() == 0
+    monkeypatch.setenv("DRIFOX_SERVO_DIAG_SECONDS", "45")
+    assert _servo_diag_interval_ms() == 45_000
+
+
+def test_servo_layout_default_is_macos_only_and_respects_override():
+    mac_environment = QProcessEnvironment()
+    _apply_servo_process_defaults(mac_environment, "darwin")
+    assert mac_environment.value("DRIFOX_SERVO_PREFS") == '{"layout_threads":2}'
+
+    user_environment = QProcessEnvironment()
+    user_environment.insert("DRIFOX_SERVO_PREFS", '{"layout_threads":4}')
+    _apply_servo_process_defaults(user_environment, "darwin")
+    assert user_environment.value("DRIFOX_SERVO_PREFS") == '{"layout_threads":4}'
+
+    linux_environment = QProcessEnvironment()
+    _apply_servo_process_defaults(linux_environment, "linux")
+    assert not linux_environment.contains("DRIFOX_SERVO_PREFS")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa 单独派发触控板滚动与捏合")
@@ -694,3 +722,83 @@ def test_chat_servo_owner_is_shared_across_windows(qapp, monkeypatch):
     assert servo_view.chat_servo_owner(second) is owner
     monkeypatch.setenv("DRIFOX_SHARED_SERVO", "0")
     assert servo_view.chat_servo_owner(first) is None
+
+
+def test_shared_remote_process_closes_last_view_before_idle_reuse(qapp, tmp_path):
+    """最后一个视图销毁后 5s 内重建会复用宿主进程，旧视图必须已发 close_view。"""
+    import json
+
+    from PyQt5.QtCore import QObject
+    from app.widgets.servo_view import _ChatServoProcess
+
+    profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
+    process = _ChatServoProcess(profile, remote=True)
+    writes = []
+    process.state = lambda: QProcess.Running
+    process.write = lambda data: writes.append(json.loads(data)) or len(data)
+
+    views = [QObject(), QObject()]
+    for view in views:
+        view._profile = profile
+    view_ids = [process.attach(view) for view in views]
+    try:
+        process.detach(view_ids[0], profile)
+        assert writes == [{"command": "close_view", "view_id": view_ids[0]}]
+        assert not process._idle_close.isActive()
+
+        process.detach(view_ids[1], profile)
+        assert writes[-1] == {"command": "close_view", "view_id": view_ids[1]}
+        assert process._idle_close.isActive()
+    finally:
+        process._idle_close.stop()
+        process.retiring = True
+        process.deleteLater()
+
+
+def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
+    """诊断轮询向 live view 发 debug_stats 并把摘要写入日志。"""
+    from PyQt5.QtCore import QObject
+    from app.widgets import servo_view
+    from app.widgets.servo_view import _ChatServoProcess
+
+    profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
+    process = _ChatServoProcess(profile, remote=True)
+    process.state = lambda: QProcess.Running
+    view = QObject()
+    view._profile = profile
+    view._closed = False
+    view._url = ""
+    process.attach(view)
+    calls = []
+    infos = []
+
+    def fake_request(callback):
+        calls.append(1)
+        callback(
+            {
+                "pid": os.getpid(),
+                "views": [
+                    {
+                        "view_id": 1,
+                        "readback_bytes": 2 * 1048576,
+                        "frame_buffer_bytes": 3 * 1048576,
+                        "document": "file:///card.html",
+                    }
+                ],
+            }
+        )
+
+    view.requestDebugStats = fake_request
+    monkeypatch.setattr(servo_view, "logger", SimpleNamespace(info=lambda msg: infos.append(str(msg))))
+    try:
+        process._log_diag()
+        assert calls == [1]
+        assert any(
+            "views=1" in line and "readback=2.0MiB" in line and "frame=3.0MiB" in line for line in infos
+        )
+        assert any("attached_total=1 handles=" in line for line in infos)
+        assert any("view=1" in line and "file:///card.html" in line for line in infos)
+    finally:
+        process._diag_timer.stop()
+        process.retiring = True
+        process.deleteLater()

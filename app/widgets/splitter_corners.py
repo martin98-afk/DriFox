@@ -46,13 +46,24 @@ def _handle_rect(handle: QSplitterHandle) -> QRect:
 
 
 def _min_extent(widget: QWidget, orientation: Qt.Orientation) -> int:
-    """窗格在该轴上的最小尺寸（与 QSplitter 排序约束同口径）"""
+    """窗格在该轴上的最小尺寸（与 QSplitter 的窗格下限同口径）
+
+    QSplitter 取窗格下限时：显式 minimumSize 在该轴 > 0 就直接采用该值，
+    否则才回落到 minimumSizeHint。不能无条件把 hint 算进来——「显式锁
+    1px」的窗格（如 _chat_frame.setMinimumSize(1, 1)）会被内容 hint 重新
+    钳死：多标签页时 QStackedWidget 的 minimumSizeHint 取所有页最大值，
+    数据一多就把 hints 顶到接近窗口宽，角点拖动被钳得拖不动。
+    """
     if widget is None or widget.isHidden():
         return 0
-    hint = widget.minimumSizeHint()
+    explicit = widget.minimumSize()
     if orientation == Qt.Horizontal:
-        return max(0, widget.minimumWidth(), hint.width())
-    return max(0, widget.minimumHeight(), hint.height())
+        if explicit.width() > 0:
+            return explicit.width()
+        return max(0, widget.minimumSizeHint().width())
+    if explicit.height() > 0:
+        return explicit.height()
+    return max(0, widget.minimumSizeHint().height())
 
 
 def _has_splitter_ancestor(widget: QWidget, depth: int = 8) -> bool:
@@ -134,9 +145,17 @@ class SplitterCornerController(QObject):
             return False
 
         if isinstance(obj, QScrollBar) and et in (QEvent.MouseMove, QEvent.MouseButtonPress):
-            # 滚动条即使与分栏角点重叠，也应接收自己的按下与拖动。
-            if self._cursor_widget is not None:
-                self._restore_cursor()
+            # 滚动条与分栏角点重叠时（左侧栏贴边滚动条正贴着主分隔条）：
+            # 命中角点的按下优先启动角点拖拽——否则在滚动条上按下永远
+            # 拖不宽侧栏；滚动条其余区域与未命中角点时照常滚动。
+            # MouseMove 只同步对角光标，不拦截事件。
+            if et == QEvent.MouseButtonPress:
+                if event.button() == Qt.LeftButton and self._begin_drag(obj, event.globalPos()):
+                    return True
+                if self._cursor_widget is not None:
+                    self._restore_cursor()
+                return False
+            self._sync_cursor(obj, event.globalPos())
             return False
 
         if et == QEvent.Enter and isinstance(obj, QSplitterHandle):

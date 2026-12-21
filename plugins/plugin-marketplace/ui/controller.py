@@ -29,6 +29,7 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
 from app.plugins.contracts.plugin_display import plugin_display_name
 from app.plugins.deps_loader import check_host_compat, check_platform, host_version_string
+from app.plugins.capabilities.permission_review import review_manifest_permissions
 
 from . import cancel as _cancel
 from ._squircle_avatar import extract_initials, name_color, resolve_remote_icon_urls
@@ -424,6 +425,7 @@ class MarketplaceController(QObject):
         self._sort_mode: str = "default"
         self._query: str = ""
         self._page_limit: int = _PAGE_SIZE
+        self._permission_reviews: dict[str, dict] = {}
 
         # 加载 / 渲染合并
         self._loading: bool = False
@@ -1263,8 +1265,25 @@ class MarketplaceController(QObject):
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
+        manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
+        # system 插件不会从市场安装。已明确标为 system 的本地条目保持内部调用兼容。
+        if str(manifest.get("type") or meta.get("type") or "") == "system":
+            self._async_install(meta)
+            return {"ok": True}
+        review = review_manifest_permissions(manifest)
+        self._permission_reviews[name] = review
+        return {"ok": True, "review_required": True, "review": review}
+
+    def confirm_install(self, name: str) -> dict:
+        """用户确认权限审查后才进入实际安装队列。"""
+        meta = self._find_plugin(name)
+        if meta is None:
+            return {"ok": False, "message": "插件不存在"}
+        review = self._permission_reviews.pop(name, None)
+        if review is None:
+            return {"ok": False, "message": "权限审查已过期，请重新发起安装"}
         self._async_install(meta)
-        return {"ok": True}
+        return {"ok": True, "confirmed": True}
 
     def _async_install(self, plugin_meta: dict) -> None:
         name = plugin_meta.get("name", "")

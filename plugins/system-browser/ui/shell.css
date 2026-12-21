@@ -23,32 +23,21 @@ button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
 svg { width:16px; height:16px; flex-shrink:0; pointer-events:none }
 input { flex:1; min-width:0; padding:0 4px; outline:none }
 .line { display:flex; align-items:center; min-width:0 }
-.strip { height:39px; padding:5px 8px 2px; gap:3px; background:var(--wash); font-size:.9em }
-#tabs { gap:3px; overflow:auto; scrollbar-width:none; flex-shrink:1 }
-.tab { flex:0 1 186px; min-width:92px; max-width:186px; border-radius:8px; color:var(--muted); border:1px solid transparent }
-.tab.active { color:var(--ink); background:var(--surface); border-color:var(--border); box-shadow:0 1px 2px #00000009 }
-.tab>button:first-child { justify-content:flex-start; flex:1; min-width:0; height:28px; padding-right:2px }
-.tab .close { min-width:22px; height:22px; margin-right:3px; padding:0 }
-.tab svg,.close svg,#control svg,#favorites svg { width:14px; height:14px }
-.tab .close svg { width:12px }
-.tab span,.ellipsis,.note { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; min-width:0 }
-#control { margin-left:auto; font-size:12px; font-weight:500; padding:0 9px; color:var(--muted) }
-#control.on,#pick.on,#share,.on { color:var(--accent); background:var(--tint) }
-#control.manual { color:var(--danger); box-shadow:inset 0 0 0 1px var(--border) }
+.ellipsis,.note { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; min-width:0 }
 #notice { background:var(--ink); color:var(--surface); position:absolute; z-index:5; top:4px; left:8px; max-width:calc(100% - 16px); padding:6px 12px; border-radius:8px; pointer-events:none; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 #notice:empty { display:none }
 .nav { padding:4px 8px 7px; height:45px; gap:2px; background:var(--surface); border-bottom:1px solid var(--border) }
 .nav>button { padding:0 6px }
-#omnibox { height:33px; margin:0 5px; padding:0 1px 0 10px; flex:1; background:var(--wash); border-radius:10px; border:1px solid transparent; font-size:.95em }
+#omnibox { height:33px; margin:0 5px; padding:0 1px 0 10px; flex:1; background:var(--wash); border-radius:16px; border:1px solid transparent; font-size:.95em }
 #omnibox:focus-within,.search:focus-within,textarea:focus { border-color:var(--accent); background:var(--surface); box-shadow:0 0 0 3px var(--tint) }
 #protocol { color:var(--muted); margin-right:4px }
 #protocol svg { width:14px }
-#star { color:var(--muted); height:28px }
-#star.saved svg { fill:var(--accent); color:var(--accent) }
-#share { font-size:.9em; padding:0 10px; font-weight:600 }
-#share:hover,#go:hover { opacity:.8 }
-#favorites { height:30px; overflow:auto; scrollbar-width:none; border-bottom:1px solid var(--border); padding:0 8px; background:var(--surface); font-size:.86em }
-#favorites button { max-width:155px; height:24px; justify-content:flex-start }
+#external { color:var(--muted); height:28px; min-width:28px; padding:0 4px; flex-shrink:0 }
+#pick { width:32px; height:32px; min-width:32px; padding:0; border-radius:16px; color:var(--muted) }
+#pick.on { color:var(--accent); background:var(--tint) }
+#share,#menu { padding:0; min-width:32px; height:32px; border-radius:16px; color:var(--muted) }
+#share:hover,#menu:hover { color:var(--ink) }
+#go:hover { opacity:.8 }
 main { position:absolute; left:0; right:0; top:var(--top); bottom:0; overflow:auto; background:var(--surface) }
 .start { margin:0 auto; max-width:600px; padding:clamp(16px,12vh,136px) 26px 28px; text-align:center }
 #orbit { width:141px; height:91px; vertical-align:bottom }
@@ -99,7 +88,6 @@ hr { border:0; border-top:1px solid var(--border); margin:6px }
 #panel .item { flex-direction:column; align-items:flex-start; gap:2px; }
 #panel .item small { max-width:100%; }
 @media(max-width:520px) {
-  #share span { display:none } #share { padding:0 6px }
   .nav { gap:0; padding-left:4px; padding-right:4px } #omnibox { margin:0 2px }
   #quick { gap:1px } .start { padding-left:18px; padding-right:18px }
 }

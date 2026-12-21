@@ -10,7 +10,7 @@ NAME = 'system-message-output'
 PATH = Path(__file__).resolve().parents[2] / 'plugins' / NAME
 
 
-@pytest.mark.parametrize('legacy,expected', [(True, 'compact'), (False, 'original')])
+@pytest.mark.parametrize('legacy,expected', [(True, 'focus-summary'), (False, 'original')])
 def test_load_choose_reload_unload(qapp, qtbot, monkeypatch, tmp_path, output_config_schema, legacy, expected):
     from app.utils.config import Settings
 
@@ -30,8 +30,8 @@ def test_load_choose_reload_unload(qapp, qtbot, monkeypatch, tmp_path, output_co
     assert selected_mode().id == expected
     card = reg.get_settings_cards()[0].widget_class()
     qtbot.addWidget(card)
-    card._choices["focus-summary"].click()
-    assert selected_mode().id == "focus-summary"
+    card._choices["compact"].click()
+    assert selected_mode().id == "compact"
     card._choices['example'].click()
     assert selected_mode() is extra
     assert reg.unload_plugin(NAME)

@@ -350,22 +350,28 @@ class ContextUsageRing(QWidget):
         painter.drawArc(rect, 0, 360 * 16)
 
         total_tokens = self._normal_tokens + self._compacted_tokens
+        total_span = int(360 * 16 * (self._percent / 100.0))
 
-        if total_tokens > 0 and self._compacted_tokens > 0:
-            normal_ratio = self._normal_tokens / total_tokens
-            compacted_ratio = self._compacted_tokens / total_tokens
+        if total_tokens > 0 and self._compacted_tokens > 0 and total_span > 0:
+            # 压缩段按真实比例只占已用弧的极小角（7% × 5% ≈ 1.2°，22px 环上不足
+            # 1px，实际看不见）。给压缩段保底 10° 可见角，剩余角度给保留段；
+            # 总弧长仍等于占用量，不改变「用了多少」的语义。
+            real_compacted = total_span * self._compacted_tokens / total_tokens
+            min_compacted_span = 10 * 16  # 10°
+            if real_compacted >= min_compacted_span:
+                compacted_span = int(real_compacted)
+            else:
+                compacted_span = min(min_compacted_span, total_span // 2)
+            normal_span = total_span - compacted_span
 
-            compacted_span = int(-360 * 16 * (compacted_ratio * self._percent / 100))
             compacted_pen = QPen(self._compacted_color, stroke_w)
             painter.setPen(compacted_pen)
-            painter.drawArc(rect, start_angle, compacted_span)
+            painter.drawArc(rect, start_angle, -compacted_span)
 
-            normal_span = int(-360 * 16 * (normal_ratio * self._percent / 100))
             ring_pen = QPen(self._ring_color, stroke_w)
             painter.setPen(ring_pen)
-            painter.drawArc(rect, start_angle + compacted_span, normal_span)
+            painter.drawArc(rect, start_angle - compacted_span, -normal_span)
         else:
-            span_angle = int(-360 * 16 * (self._percent / 100.0))
             ring_pen = QPen(self._ring_color, stroke_w)
             painter.setPen(ring_pen)
-            painter.drawArc(rect, start_angle, span_angle)
+            painter.drawArc(rect, start_angle, -total_span)

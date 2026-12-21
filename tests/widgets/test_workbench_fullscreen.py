@@ -110,3 +110,21 @@ def test_fullscreen_survives_tab_switch(tm_window, add_chat, qtbot):
     assert sizes[1] > 1, f"退出撑满后对话区必须恢复宽度，实际 {sizes}"
     assert sizes[2] <= 834, f"退出后工作台回到常规宽度，实际 {sizes}"
     assert tm_window._splitter.sizes()[2] <= 834
+
+
+def test_fullscreen_refills_after_window_state_resize(tm_window, add_chat, qtbot):
+    """撑满态下窗口最大化/还原（状态切换 guard 期间 resize）后工作台必须重新填满右侧"""
+    add_chat("A")
+    tm_window.set_workbench_visible(True, animate=False)
+    qtbot.waitUntil(lambda: tm_window._splitter.sizes()[2] > 0)
+    tm_window.set_workbench_fullscreen(True)
+    assert tm_window.is_workbench_fullscreen()
+    assert tm_window._splitter.sizes()[1] <= 1
+
+    # 模拟系统最大化：状态切换期（guard 活跃）的 resize 走 guard 分支，
+    # 该分支不启动 _resize_timer，_deferred_resize_complete 不会兜底重算。
+    tm_window._begin_window_state_guard()
+    tm_window.resize(1920, 1000)
+    sizes = tm_window._splitter.sizes()
+    assert sizes[1] <= 1, f"最大化后对话区应仍为 0，实际 {sizes}"
+    assert sizes[2] == sum(sizes) - sizes[0] - sizes[1], f"工作台应填满右侧，实际 {sizes}"

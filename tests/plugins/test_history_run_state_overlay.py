@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+"""运行状态圆点覆盖层：预渲染帧、低帧播放、JS 上报解析与页面挂载。"""
+
+from __future__ import annotations
+
+import importlib
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+@pytest.fixture()
+def overlay_mod():
+    return importlib.import_module("plugins.history-manager.ui.run_state_overlay")
+
+@pytest.fixture()
+def web_mod():
+    return importlib.import_module("plugins.history-manager.ui.history_web_page")
+
+def test_waiting_frames_pre_rendered_orange_breathing(overlay_mod):
+    """等待回答帧：一次预渲染 48 帧，橙色、首相位最亮、半周期最暗且带缩放。"""
+    frames = overlay_mod._frames("waiting", 1.0)
+    assert len(frames) == overlay_mod._FRAME_COUNT
+    assert overlay_mod._frames("waiting", 1.0) is frames  # 命中缓存，不重复渲染
+
+    first = frames[0].toImage()
+    middle = frames[len(frames) // 2].toImage()
+    assert (first.width(), first.height()) == (14, 14)
+    head = first.pixelColor(7, 7)
+    dim = middle.pixelColor(7, 7)
+    assert (head.red(), head.green(), head.blue()) == (245, 158, 11)
+    assert head.alpha() == 255
+    assert dim.alpha() < 100  # 半周期 alpha ≈ 64
+    # 缩放呼吸：中间相位缩小，角落像素不透明覆盖面积变小
+    assert first.constBits() != middle.constBits()
+
+def test_running_frames_use_theme_ring(overlay_mod):
+    """运行中帧：旋转环同样预渲染 48 帧，环上有非透明像素且帧间有变化。"""
+    frames = overlay_mod._frames("running", 1.0)
+    assert len(frames) == overlay_mod._FRAME_COUNT
+    first = frames[0].toImage()
+    last_half = frames[len(frames) // 4].toImage()
+    # 圆环边缘（顶部）有像素；亮弧位置随相位旋转
+    assert first.pixelColor(7, 1).alpha() > 0
+    assert first.constBits() != last_half.constBits()
+
+def test_overlay_parses_items_and_runs_low_fps_timer(overlay_mod, qapp, monkeypatch):
+    monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
+    overlay = overlay_mod.RunStateOverlay()
+    overlay.show()
+    try:
+        overlay.set_items(
+            [
+                {"kind": "waiting", "x": 10, "y": 20.5, "w": 14, "h": 14},
+                {"kind": "running", "x": 5, "y": 3, "w": 14, "h": 14},
+                {"kind": "error", "x": 0, "y": 0, "w": 14, "h": 14},
+                {"kind": "waiting", "x": 0, "y": 0, "w": 0, "h": 14},
+                "junk",
+            ]
+        )
+        assert [kind for kind, _ in overlay._items] == ["waiting", "running"]
+        # 低频播放：8fps（整窗重绘开销大，不能回到 30fps）
+        assert overlay._timer.isActive()
+        assert overlay._timer.interval() == overlay_mod._ANIM_INTERVAL_MS
+        assert overlay._timer.interval() >= 100
+        overlay.clear()
+        assert overlay._items == []
+        assert not overlay._timer.isActive()
+    finally:
+        overlay.hide()
+        overlay.deleteLater()
+
+def test_overlay_pause_resume_keeps_items(overlay_mod, qapp, monkeypatch):
+    """宿主隐藏暂停、不丢坐标；回显 resume 继续放（仅强制 JS 重同步刷新坐标）。"""
+    monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
+    overlay = overlay_mod.RunStateOverlay()
+    overlay.show()
+    try:
+        overlay.set_items([{"kind": "waiting", "x": 4, "y": 4, "w": 14, "h": 14}])
+        assert overlay._timer.isActive()
+        overlay.pause()
+        assert not overlay._timer.isActive()
+        assert len(overlay._items) == 1
+        overlay.resume()
+        assert overlay._timer.isActive()
+    finally:
+        overlay.hide()
+        overlay.deleteLater()
+
+def test_overlay_paint_draws_pre_rendered_dot(overlay_mod, qapp, monkeypatch):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage
+
+    monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
+    overlay = overlay_mod.RunStateOverlay()
+    overlay.resize(80, 60)
+    overlay.show()
+    try:
+        overlay.set_items([{"kind": "waiting", "x": 20, "y": 20, "w": 14, "h": 14}])
+        image = QImage(80, 60, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        overlay.render(image)
+        color = image.pixelColor(27, 27)
+        assert color.alpha() == 255
+        assert (color.red(), color.green(), color.blue()) == (245, 158, 11)
+        # 圆点区域外保持透明
+        assert image.pixelColor(2, 2).alpha() == 0
+    finally:
+        overlay.hide()
+        overlay.deleteLater()
+
+def test_rpc_run_state_rects_forwards_to_overlay(web_mod):
+    seen = []
+    page = SimpleNamespace(
+        _run_state_overlay=SimpleNamespace(set_items=seen.append),
+        _result=lambda ok: {"ok": bool(ok)},
+    )
+    result = web_mod.HistoryPage.rpc_run_state_rects(
+        page, [{"kind": "waiting", "x": 1, "y": 2, "w": 14, "h": 14}]
+    )
+    assert result == {"ok": True}
+    assert seen and seen[0][0]["kind"] == "waiting"
+
+def test_css_js_wire_overlay_and_drop_web_animations():
+    """Web 侧不再跑无限动画；等待回答固定橙色；JS 上报 run_state_rects。"""
+    ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
+    css = (ui_dir / "view.css").read_text(encoding="utf-8")
+    assert "run-state-spin" not in css
+    assert "run-state-pulse" not in css
+    assert ".tree-body .run-state.waiting { background: #f59e0b; }" in css
+    assert "html.run-state-overlay .tree-body .run-state.waiting" in css
+    assert "run-state-scrolling" in css
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    assert "run_state_rects" in js
+    assert "run-state-overlay" in js
+    assert "beginRunStateScroll" in js
+    assert "run-state-scrolling" in js
+    assert "pointerover" in js
+    assert "__drifoxResyncRunState" in js

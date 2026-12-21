@@ -26,13 +26,16 @@ class WorktreeChangeBridge(QObject):
     """工作树变更通知（跨线程安全：任意线程 emit，主线程收槽）"""
 
     changed = pyqtSignal(str)  # 操作摘要（如 "created <path>"）
-    # 切换会话工作目录到该路径（绝对路径）+ 发起会话 session_id + 作用域 + 发起窗口 window_id。
+    # 切换会话工作目录到该路径（绝对路径）+ 发起会话 session_id + 作用域 + 发起窗口 window_id
+    # + 发起会话所属项目 project。
     # window_id 是首选定位键：窗口生命周期内稳定，而 session_id 会随用户切会话而变
     # （实测：建树后模型下一轮调用时窗口已切过会话，按 _current_session_id 找不到）。
     # 两者都缺时放弃切换，绝不回落「当前活跃窗口」（会把路径写进错误项目）。
+    # project：并发会话下窗口当前项目可能已切到别的项目，切换必须按发起会话项目
+    # 持久化/同步，不能拿窗口当前项目代替（否则把别的项目根目录设成该工作树）。
     # scope："project"=写 project_workdir 表（默认，持久化）；"session"=只切
     # 当前窗口 cwd，不写表不广播，供独立工作树模式用。
-    switchRequested = pyqtSignal(str, str, str, str)
+    switchRequested = pyqtSignal(str, str, str, str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)

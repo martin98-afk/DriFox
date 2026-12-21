@@ -42,6 +42,8 @@ class ConversationExecutor:
         self._cleanup_lock = threading.Lock()
         # B6：超时未退出 worker 的延迟清理队列（线程退出后由 finished 信号触发清理）
         self._pending_cleanup_workers: list = []
+        # [并发] 延迟清理队列跨线程（调用线程 / finished 信号线程 / watchdog Timer 线程）
+        self._pending_cleanup_lock = threading.Lock()
         self._watchdog_timer: Optional[threading.Timer] = None  # M10: 延迟清理看门狗
 
     @property
@@ -125,7 +127,17 @@ class ConversationExecutor:
         # 始终绑定启动时捕获的会话。后台标签页结束时不能改写当前选中的会话。
         install = getattr(session, "install_context_checkpoint", None)
         if callable(install):
-            callbacks = {**callbacks, "context_checkpoint": install}
+            owner = self._current_worker
+            checkpoint_callback = callbacks.get("context_checkpoint")
+
+            def install_if_current(checkpoint):
+                # 取消时 disconnect 不能撤回已经排入 Qt 事件队列的信号。
+                if self._current_worker is owner:
+                    install(checkpoint)
+                    if checkpoint_callback is not None:
+                        checkpoint_callback(checkpoint)
+
+            callbacks = {**callbacks, "context_checkpoint": install_if_current}
         self._connect_callbacks(callbacks, direct_signals=direct_signals)
 
         # Worker 完成后重置流式状态（start 前连接，避免竞态）
@@ -214,10 +226,11 @@ class ConversationExecutor:
         """
         if worker is None:
             return
-        for w, _ in self._pending_cleanup_workers:
-            if w is worker:
-                return
-        self._pending_cleanup_workers.append((worker, time.monotonic()))
+        with self._pending_cleanup_lock:
+            for w, _ in self._pending_cleanup_workers:
+                if w is worker:
+                    return
+            self._pending_cleanup_workers.append((worker, time.monotonic()))
         try:
             worker.finished.connect(
                 lambda w=worker: self._on_deferred_worker_finished(w)
@@ -233,10 +246,11 @@ class ConversationExecutor:
 
     def _on_deferred_worker_finished(self, worker):
         """B6: worker 线程结束后执行延迟收尾（cleanup + deleteLater）"""
-        for i, (w, _) in enumerate(self._pending_cleanup_workers):
-            if w is worker:
-                del self._pending_cleanup_workers[i]
-                break
+        with self._pending_cleanup_lock:
+            for i, (w, _) in enumerate(self._pending_cleanup_workers):
+                if w is worker:
+                    del self._pending_cleanup_workers[i]
+                    break
         self._finalize_worker_cleanup(worker)
 
     # ========== 延迟清理看门狗（M10：兜底回收卡死 worker） ==========
@@ -245,7 +259,9 @@ class ConversationExecutor:
         """M10: 启动/续期看门狗（队列非空时周期扫描，防无限泄漏）"""
         if self._watchdog_timer is not None and self._watchdog_timer.is_alive():
             return
-        if not self._pending_cleanup_workers:
+        with self._pending_cleanup_lock:
+            has_pending = bool(self._pending_cleanup_workers)
+        if not has_pending:
             self._watchdog_timer = None
             return
         self._watchdog_timer = threading.Timer(30.0, self._cleanup_watchdog_scan)
@@ -255,11 +271,14 @@ class ConversationExecutor:
     def _cleanup_watchdog_scan(self):
         """M10: 扫描延迟清理队列，对 >60s 未退出的 worker 强制中断+回收（最后兜底）"""
         now = time.monotonic()
-        for w, ts in list(self._pending_cleanup_workers):
+        with self._pending_cleanup_lock:
+            snapshot = list(self._pending_cleanup_workers)
+        for w, ts in snapshot:
             if now - ts <= 60.0:
                 continue
             try:
-                self._pending_cleanup_workers.remove((w, ts))
+                with self._pending_cleanup_lock:
+                    self._pending_cleanup_workers.remove((w, ts))
             except ValueError:
                 pass
             # 卡死兜底：finished 信号未触发（线程卡死），仅再次中断+quit 提醒。

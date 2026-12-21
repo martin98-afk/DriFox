@@ -200,10 +200,11 @@ def test_wire_user_scroll_input_registers_forward_hook(monkeypatch):
     鼠标停在卡片上滚轮永远不算用户意图 → away 永不置位 → 任何内容更新都把
     视口拽回底部（用户报障：只有靠近最底部才该自动置底）。
     """
-    import app.main_widget as mw
-
     registered = []
-    monkeypatch.setattr(mw, "set_wheel_input_hook", lambda area, hook, *, with_event: registered.append((area, hook, with_event)))
+    monkeypatch.setattr(
+        "app.widgets.conversation.scroll_follow_mixin.set_wheel_input_hook",
+        lambda area, hook, *, with_event: registered.append((area, hook, with_event)),
+    )
     win = _make_win()
     win._wire_user_scroll_input()
     assert len(registered) == 1, "聊天滚动区必须登记一次输入回调"

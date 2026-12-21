@@ -103,6 +103,8 @@ DOCK_CONTAINER_TYPES = frozenset({ContainerType.LEFT, ContainerType.RIGHT})
 # 不再绑定单个对话窗口，统一注册在该保留 window_id 下。
 # 对话级卡片（项目/会话/模型选择等）仍使用各窗口自己的 window_id。
 GLOBAL_WINDOW_ID = "__global__"
+# 统一会话架构：scope 是权威键名（session_id / GLOBAL_SCOPE）；旧 window_id 调用兼容。
+GLOBAL_SCOPE = GLOBAL_WINDOW_ID
 
 
 class CardManager:

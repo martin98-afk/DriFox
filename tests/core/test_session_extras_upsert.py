@@ -324,7 +324,8 @@ def test_retry_same_save_after_extras_write_failure(store, monkeypatch):
     session = _make_session("retry", _mk_msgs(16))
     with monkeypatch.context() as patch:
         patch.setattr(repo, "_executemany_extras", lambda *args: False)
-        assert repo.save(session)
+        assert not repo.save(session)
+        assert repo.get("retry") is None
     assert "retry" not in repo._extras_written
     assert repo.save(session)
     _assert_roundtrip(repo, "retry", session["messages"])

@@ -5,7 +5,7 @@ html, body { overflow: hidden; }
 #root { height: 100%; min-height: 0; }
 /* 与迁移前 Qt 版一致：内容最大宽度 1080px，在宿主面板内水平居中 */
 .app { width: 100%; max-width: 1080px; margin: 0 auto; }
-.app-body { padding: 10px 0 16px; }
+.app-body { padding: 10px 12px 16px 0; }
 .app-body.mk-locked { overflow: hidden; }
 
 /* ── 顶栏：标题 / 页签胶囊 / 搜索 / 动作合并为一行 ─── */

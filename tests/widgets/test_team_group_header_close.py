@@ -207,109 +207,139 @@ def _build_tm_instance(windows):
 
 
 def test_on_team_close_collects_matching_windows_in_reverse(qapp):
-    """_on_team_close_requested 按 team_id 匹配 + 倒序遍历，避免索引漂移"""
-    from app.widgets.tab_manager_window import TabManagerWindow
-
-    # 准备 4 个 fake window：2 个 team-A + 1 个 team-B + 1 个独立
-    win_a1 = _make_fake_window("win01", team_run_id="run-A", team_name="group-A", team_agent="build")
-    win_a2 = _make_fake_window("win02", team_run_id="run-A", team_name="group-A", team_agent="plan")
-    win_b1 = _make_fake_window("win03", team_run_id="run-B", team_name="group-B", team_agent="review")
-    win_n1 = _make_fake_window("win04", team_run_id="", team_name="", team_agent="")
-
-    tm_instance = _build_tm_instance([win_a1, win_a2, win_b1, win_n1])
-
-    try:
-        TabManagerWindow._on_team_close_requested(tm_instance, "run-A")
-
-        # team-A 窗口调用了 _handle_team_leave
-        assert win_a1._handle_team_leave.called, "team-A 第 1 个窗口应被退出"
-        assert win_a2._handle_team_leave.called, "team-A 第 2 个窗口应被退出"
-        # team-B 和独立窗口未受影响
-        assert not win_b1._handle_team_leave.called, "team-B 不应被关闭"
-        assert not win_n1._handle_team_leave.called, "独立窗口不应被关闭"
-    finally:
-        TabManagerWindow._instance = None
-
-
-def test_on_team_close_no_op_for_unknown_team(qapp):
-    """未知 team_id 调用应静默 no-op（不调任何 _handle_team_leave）"""
-    from app.widgets.tab_manager_window import TabManagerWindow
-
-    win = _make_fake_window("win01", team_run_id="run-A", team_name="group-A", team_agent="build")
-    tm_instance = _build_tm_instance([win])
-
-    try:
-        TabManagerWindow._on_team_close_requested(tm_instance, "run-UNKNOWN")
-
-        assert not win._handle_team_leave.called
-    finally:
-        TabManagerWindow._instance = None
-
-
-def test_on_team_close_empty_team_id_no_op(qapp):
-    """空 team_id 防御：直接 return，不匹配任何窗口"""
-    from app.widgets.tab_manager_window import TabManagerWindow
-
-    win = _make_fake_window("win01", team_run_id="run-A", team_name="group-A", team_agent="build")
-    tm_instance = _build_tm_instance([win])
-
-    try:
-        TabManagerWindow._on_team_close_requested(tm_instance, "")
-
-        assert not win._handle_team_leave.called
-    finally:
-        TabManagerWindow._instance = None
-
-
-def test_on_team_close_falls_back_to_handle_team_leave_or_minimal(qapp):
-    """窗口无 _handle_team_leave 时降级：仅调 tm.leave_team(window_id)"""
+    """_on_team_close_requested（会话化）：当前绑定成员走完整离开路径，后台成员解绑。"""
     from app.core.team import team_manager as tm_mod
     from app.widgets.tab_manager_window import TabManagerWindow
 
-    # window 没有 _handle_team_leave（部分老窗口可能没有）
-    win = _make_fake_window("win05", team_run_id="run-Z", team_name="group-Z", team_agent="qa")
-    del win._handle_team_leave
-    tm_instance = _build_tm_instance([win])
-
-    # mock TeamManager.leave_team 以便监控
     fake_tm = MagicMock()
+    fake_tm.get_members.return_value = [
+        {"window_id": "sess-a1", "agent_name": "build"},
+        {"window_id": "sess-a2", "agent_name": "plan"},
+    ]
+    cur_win = MagicMock()
+    cur_win._handle_team_leave = MagicMock()
+    cur_win._leave_team_member_session = MagicMock()
+    cur_win._sync_active_windows_to_team_manager = MagicMock()
+
+    tm_instance = _build_tm_instance([])
+    tm_instance._current_view_session_id = lambda: "sess-a1"
+    tm_instance.get_current_window = lambda: cur_win
+    tm_instance._sync_team_tray = MagicMock()
+
+    try:
+        with patch.object(tm_mod.TeamManager, "get_instance", classmethod(lambda cls: fake_tm)):
+            TabManagerWindow._on_team_close_requested(tm_instance, "run-A")
+
+        # 当前绑定会话走完整离开路径（静默 + 批量）
+        cur_win._handle_team_leave.assert_called_once_with(silent=True, batch_disband=True)
+        # 其余成员会话逐个解绑（不改当前 UI）
+        cur_win._leave_team_member_session.assert_called_once_with("sess-a2", save_now=False)
+        fake_tm.flush_pending_saves.assert_called_once()
+        cur_win._sync_active_windows_to_team_manager.assert_called_once()
+        tm_instance._sync_team_tray.assert_called_once()
+    finally:
+        TabManagerWindow._instance = None
+
+def test_on_team_close_no_op_for_unknown_team(qapp):
+    """未知 team_id（成员表无成员）调用应静默 no-op。"""
+    from app.core.team import team_manager as tm_mod
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    fake_tm = MagicMock()
+    fake_tm.get_members.return_value = []
+    cur_win = MagicMock()
+    cur_win._handle_team_leave = MagicMock()
+    cur_win._leave_team_member_session = MagicMock()
+
+    tm_instance = _build_tm_instance([])
+    tm_instance._current_view_session_id = lambda: "sess-a1"
+    tm_instance.get_current_window = lambda: cur_win
+
+    try:
+        with patch.object(tm_mod.TeamManager, "get_instance", classmethod(lambda cls: fake_tm)):
+            TabManagerWindow._on_team_close_requested(tm_instance, "run-UNKNOWN")
+
+        assert not cur_win._handle_team_leave.called
+        assert not cur_win._leave_team_member_session.called
+    finally:
+        TabManagerWindow._instance = None
+
+def test_on_team_close_empty_team_id_no_op(qapp):
+    """空 team_id 防御：直接 return，不查询成员表。"""
+    from app.core.team import team_manager as tm_mod
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    fake_tm = MagicMock()
+    cur_win = MagicMock()
+    tm_instance = _build_tm_instance([])
+    tm_instance._current_view_session_id = lambda: "sess-a1"
+    tm_instance.get_current_window = lambda: cur_win
+
+    try:
+        with patch.object(tm_mod.TeamManager, "get_instance", classmethod(lambda cls: fake_tm)):
+            TabManagerWindow._on_team_close_requested(tm_instance, "")
+
+        assert not fake_tm.get_members.called
+        assert not cur_win._handle_team_leave.called
+    finally:
+        TabManagerWindow._instance = None
+
+def test_on_team_close_falls_back_to_handle_team_leave_or_minimal(qapp):
+    """窗口无离开方法时降级：仅调 tm.leave_team(成员 id, save_now=False)。"""
+    from types import SimpleNamespace
+
+    from app.core.team import team_manager as tm_mod
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    fake_tm = MagicMock()
+    fake_tm.get_members.return_value = [{"window_id": "sess-z", "agent_name": "qa"}]
+    cur_win = SimpleNamespace()  # 无 _handle_team_leave / _leave_team_member_session
+
+    tm_instance = _build_tm_instance([])
+    tm_instance._current_view_session_id = lambda: "sess-z"
+    tm_instance.get_current_window = lambda: cur_win
+    tm_instance._sync_team_tray = MagicMock()
+
     try:
         with patch.object(tm_mod.TeamManager, "get_instance", classmethod(lambda cls: fake_tm)):
             TabManagerWindow._on_team_close_requested(tm_instance, "run-Z")
 
-        # 降级路径必须调 tm.leave_team
-        assert fake_tm.leave_team.called
-        assert fake_tm.leave_team.call_args.args[0] == "win05"
+        fake_tm.leave_team.assert_called_once_with("sess-z", save_now=False)
+        fake_tm.flush_pending_saves.assert_called_once()
     finally:
         TabManagerWindow._instance = None
-
 
 def test_on_team_close_handles_index_drift_in_reverse(qapp):
-    """倒序遍历避免索引漂移：3 个 team-A 窗口，关闭后 self._windows 长度递减正确
-
-    关键回归保护：如果用正序遍历，pop 后第 2 个窗口的索引会错位，导致漏关闭
-    或访问越界。倒序遍历确保每次 pop 都在末尾。
-    """
+    """解散全部成员会话：当前成员 + 其余后台成员逐一解绑，不重不漏。"""
+    from app.core.team import team_manager as tm_mod
     from app.widgets.tab_manager_window import TabManagerWindow
 
-    wins = [_make_fake_window(f"win0{i}", team_run_id="run-A", team_name="g-A", team_agent="a") for i in range(1, 4)]
-    other = _make_fake_window("win99", team_run_id="run-B", team_name="g-B", team_agent="b")
+    fake_tm = MagicMock()
+    fake_tm.get_members.return_value = [
+        {"window_id": "sess-1", "agent_name": "a"},
+        {"window_id": "sess-2", "agent_name": "a"},
+        {"window_id": "sess-3", "agent_name": "b"},
+    ]
+    cur_win = MagicMock()
+    cur_win._handle_team_leave = MagicMock()
+    cur_win._leave_team_member_session = MagicMock()
+    cur_win._sync_active_windows_to_team_manager = MagicMock()
 
-    tm_instance = _build_tm_instance([wins[0], other, wins[1], wins[2]])
+    tm_instance = _build_tm_instance([])
+    tm_instance._current_view_session_id = lambda: "sess-2"
+    tm_instance.get_current_window = lambda: cur_win
+    tm_instance._sync_team_tray = MagicMock()
 
     try:
-        TabManagerWindow._on_team_close_requested(tm_instance, "run-A")
+        with patch.object(tm_mod.TeamManager, "get_instance", classmethod(lambda cls: fake_tm)):
+            TabManagerWindow._on_team_close_requested(tm_instance, "run-A")
 
-        # 3 个 team-A 窗口都退出；team-B 不动
-        for w in wins:
-            assert w._handle_team_leave.called, f"{w._window_id} 应被关闭"
-        assert not other._handle_team_leave.called
+        # 当前绑定会话走完整离开；其余 2 个后台成员逐一解绑
+        cur_win._handle_team_leave.assert_called_once_with(silent=True, batch_disband=True)
+        left_ids = [c.args[0] for c in cur_win._leave_team_member_session.call_args_list]
+        assert left_ids == ["sess-1", "sess-3"], f"应解绑其余 2 个成员会话，实际 {left_ids}"
     finally:
         TabManagerWindow._instance = None
-
-
-# ── ⑤ TabPanel 信号已暴露 ─────────────────────────────
-
 
 def test_tabpanel_has_team_close_signal(qapp):
     """TabPanel 暴露 teamCloseRequested(str) 信号（验证 Signal 而非具体行为）"""

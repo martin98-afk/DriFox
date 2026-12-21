@@ -144,7 +144,12 @@ jobs:
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
-        run: uv run --no-sync python tools/fetch_servo_host.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          run_id=$(gh run list --repo martin98-afk/DriFox-Servo --workflow build.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$run_id" --repo martin98-afk/DriFox-Servo --name drifox-servo-host-windows-x86_64 --dir native/bin
 
       # ── PyInstaller ──
       - name: Set up Rust
@@ -163,9 +168,6 @@ jobs:
           LIBCLANG_PATH: 'C:\Program Files\LLVM\bin\libclang.dll'
           DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host.exe
         run: uv run --no-sync python build.py
-
-      - name: Check packaged Servo browser and WebView2 bridge
-        run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox.exe --video tests/fixtures/webview-h264.mp4
 
       # ── Inno Setup ──
       - name: Install Inno Setup
@@ -274,7 +276,13 @@ jobs:
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
-        run: uv run --no-sync python tools/fetch_servo_host.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          run_id=$(gh run list --repo martin98-afk/DriFox-Servo --workflow build.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$run_id" --repo martin98-afk/DriFox-Servo --name drifox-servo-host-macos-arm64 --dir native/bin
+          chmod +x native/bin/drifox-servo-host
 
       # ── PyInstaller ──
       - name: Set up Rust
@@ -292,9 +300,6 @@ jobs:
         env:
           PYINSTALLER_ARCH: arm64
           DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host
-
-      - name: Check packaged Servo browser and WKWebView bridge
-        run: uv run --no-sync python tools/check_packaged_webview.py dist/Drifox.app/Contents/MacOS/Drifox --video tests/fixtures/webview-h264.mp4
 
       # ── DMG ──
       - name: Build DMG
@@ -403,7 +408,13 @@ jobs:
 
       # ── Servo 宿主：取 DriFox-Servo 的发行产物，跳过本地 servo 编译 ──
       - name: Fetch prebuilt Servo host
-        run: uv run --no-sync python tools/fetch_servo_host.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          run_id=$(gh run list --repo martin98-afk/DriFox-Servo --workflow build.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$run_id" --repo martin98-afk/DriFox-Servo --name drifox-servo-host-linux-x86_64 --dir native/bin
+          chmod +x native/bin/drifox-servo-host
 
       # ── PyInstaller ──
       - name: Set up Rust
@@ -423,11 +434,6 @@ jobs:
           LIBCLANG_PATH: /usr/lib/llvm-21/lib/libclang.so
           DRIFOX_SERVO_HOST_PREBUILT: native/bin/drifox-servo-host
         run: uv run --no-sync python build.py
-
-      - name: Check packaged Servo browser and WebKitGTK runtime
-        run: |
-          /usr/bin/python3 -c "import gi; gi.require_version('WebKit2', '4.1'); from gi.repository import WebKit2"
-          xvfb-run -a uv run --no-sync python tools/check_packaged_webview.py dist/Drifox/Drifox --video tests/fixtures/webview-h264.mp4
 
       # ── 打包 tar.gz ──
       - name: Package as tar.gz

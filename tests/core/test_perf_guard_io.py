@@ -245,7 +245,7 @@ def test_save_session_extras_match_primary_blob(store):
 
 def test_reclaim_freelist_does_not_change_session_payload(store, monkeypatch):
     """锁住：freelist 阈值/回收开关前后，会话字段与消息字节必须完全一致。"""
-    from app.core.store.serde import deserialize
+    from app.core.store.message_log import revision
 
     repo = store._session_repo
     payload = _session("s-vac", [
@@ -271,7 +271,8 @@ def test_reclaim_freelist_does_not_change_session_payload(store, monkeypatch):
     assert got["system_prompt"] == "sys"
     assert got["compaction_state"] == {"round": 2}
     assert got["compaction_cache"] == {"hit": True}
-    assert deserialize(blob_before)[0]["content"] == "问题"
+    assert revision(blob_before) == 1
+    assert got["messages"][0]["content"] == "问题"
     assert store.get_full_messages("s-vac")[1]["reasoning_content"] == "内部推理"
 
 

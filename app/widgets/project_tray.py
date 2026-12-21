@@ -225,7 +225,7 @@ class _ProjectMenu(TrayMenu):
             layout.addWidget(action)
             if text == "临时会话":
                 self.temporary_action = action
-                action.setToolTip("在独立标签页中开始临时会话，对话不进入历史")
+                action.setToolTip("切换为临时会话（不进入历史）")
             elif tray.temporary:
                 action.hide()
 
@@ -234,7 +234,7 @@ class _ProjectMenu(TrayMenu):
 
 
 class ComposerTray(QFrame):
-    """项目和操作共用顶栏。成员列表与排队消息共用下方的一块内容区。"""
+    """普通会话按行展示排队、撤销和项目。挂载抽屉后才共用顶栏与详情区。"""
 
     overlap = 8
 
@@ -242,7 +242,7 @@ class ComposerTray(QFrame):
         super().__init__(input_wrapper.parentWidget())
         self.setObjectName("composerTray")
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        rows = QVBoxLayout(self)
+        rows = self._rows = QVBoxLayout(self)
         rows.setContentsMargins(0, 0, 0, self.overlap)
         rows.setSpacing(0)
         self._queue, self._undo, self._project = sections
@@ -257,9 +257,9 @@ class ComposerTray(QFrame):
         self._top.setVerticalSpacing(0)
         self._top.addWidget(self._project, 0, 0)
         self._top.setColumnStretch(3, 1)
-        self._top.addWidget(self._undo, 0, 5)
-        rows.addLayout(self._top)
         rows.addWidget(self._queue)
+        rows.addWidget(self._undo)
+        rows.addLayout(self._top)
         self._queue.heightChanged.connect(self._sync_visibility)
 
         self._stack = QGridLayout()
@@ -282,7 +282,8 @@ class ComposerTray(QFrame):
         self.mount_plugin_entries()
 
     def _on_entries_changed(self, _payload):
-        if not sip.isdeleted(self):
+        # 窗口关闭时 CardManager 先释放卡片，托盘可能仍收到插件热更新。
+        if not sip.isdeleted(self) and not sip.isdeleted(self._queue):
             self.mount_plugin_entries()
 
     def mount_plugin_entries(self):
@@ -321,7 +322,7 @@ class ComposerTray(QFrame):
             QPushButton#teamAlert:hover, QPushButton#teamAlert:focus {{ background:{Colors.HOVER_BG_STRONG}; }}
             QPushButton#queueToggle {{ {get_font_family_css()} {font_size_css(12)}
                 color: {Colors.TEXT_SECONDARY}; border: none; padding: 5px 8px; border-radius: 7px; }}
-            QPushButton#queueToggle:checked {{ background: {Colors.CARD_BG_SOLID}; color: {Colors.TEXT_PRIMARY}; }}
+            QPushButton#queueToggle:checked {{ background: transparent; color: {Colors.TEXT_PRIMARY}; }}
             QPushButton#queueToggle:hover, QPushButton#queueToggle:focus {{ background: {Colors.HOVER_BG_STRONG}; }}
         """)
         if self.queue_button is not None:
@@ -338,22 +339,40 @@ class ComposerTray(QFrame):
         if members is self._members:
             return
         self._members = members
+        rows = self._rows
+        rows.removeWidget(self._undo)
+        self._top.addWidget(self._undo, 0, 5)
+        rows.removeWidget(self._queue)
+        rows.addWidget(self._queue)
         self._top.addWidget(members, 0, 1)
         self._top.addWidget(members.alert, 0, 4)
-        self.layout().addWidget(members.strip)
+        rows.addWidget(members.strip)
         members.show()
         self._sync_visibility()
 
     def unmount_members(self, members):
+        if members is not self._members:
+            return
         self._members = None
         self._top.removeWidget(members)
         self._top.removeWidget(members.alert)
         members.alert.hide()
         members.alert.setParent(members)
-        self.layout().removeWidget(members.strip)
+        rows = self._rows
+        rows.removeWidget(members.strip)
         members.strip.hide()
         members.strip.setParent(members)
         members.hide()
+        # 复用原卡片，恢复独立页眉和撤销文案，保留编辑器及倒计时。
+        self._top.removeWidget(self._undo)
+        rows.removeWidget(self._queue)
+        rows.insertWidget(0, self._queue)
+        rows.insertWidget(1, self._undo)
+        self._queue.set_drawer_expanded(None)
+        self._undo.set_compact(False)
+        self._project.set_compact(False)
+        if self.queue_button is not None:
+            self.queue_button.hide()
         self._sync_visibility()
 
     def _toggle_queue(self):
@@ -365,6 +384,8 @@ class ComposerTray(QFrame):
         self._sync_visibility()
 
     def _sync_visibility(self):
+        if sip.isdeleted(self._queue) or sip.isdeleted(self._undo):
+            return
         project = not self._project.isHidden()
         queue = not self._queue.isHidden()
         undo = not self._undo.isHidden()
@@ -373,7 +394,7 @@ class ComposerTray(QFrame):
         visible = not self._suspended and (project or queue or undo or members is not None or plugins)
         self._stack.setRowMinimumHeight(1, self.overlap if visible else 0)
         self.setVisible(visible)
-        if not visible:
+        if not visible or members is None:
             return
 
         # 卡片可用性始终由 CardManager 决定。只切换详情区，保留队列编辑和撤销计时。
@@ -390,27 +411,21 @@ class ComposerTray(QFrame):
         if queue:
             button = self.queue_button
             count = self._queue.entry_count
-            button.setText(f"排队 {count}" if self.width() >= 490 or not members else str(count))
+            button.setText(f"排队 {count}" if self.width() >= 490 else str(count))
             button.setToolTip(f"排队消息 {count} 条，当前回合结束后按顺序自动发送")
             button.setAccessibleName(f"排队消息 {count} 条")
             button.setChecked(self._queue_open)
             self._queue.set_drawer_expanded(self._queue_open)
-        compact = members is not None or project or queue or plugins or self.width() < 350
         if undo:
-            self._undo.set_compact(compact)
-        self._top.setColumnStretch(3, int(compact))
-        self._top.setColumnStretch(5, int(not compact))
+            self._undo.set_compact(True)
         if project:
-            self._project.set_compact(compact=(members is not None or queue or undo) and self.width() < 565)
-        if members is not None:
-            reserved = sum(
-                w.sizeHint().width()
-                for w in (self._project, self._undo, self.queue_button)
-                if w is not None and not w.isHidden()
-            )
-            members.set_context(
-                self.width(), self.width() - reserved - (54 if plugins else 21), queue and self._queue_open
-            )
+            self._project.set_compact(self.width() < 565)
+        reserved = sum(
+            w.sizeHint().width()
+            for w in (self._project, self._undo, self.queue_button)
+            if w is not None and not w.isHidden()
+        )
+        members.set_context(self.width(), self.width() - reserved - (54 if plugins else 21), queue and self._queue_open)
 
     def resizeEvent(self, a0):
         super().resizeEvent(a0)
@@ -471,7 +486,7 @@ class ProjectTray(QFrame):
         self.setStyleSheet(f"""
             QFrame#projectTray {{ background: transparent; border: none; }}
             QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
-                background: {Colors.CARD_BG_SOLID}; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 10px; }}
+                background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 10px; }}
             QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{ background: {Colors.HOVER_BG}; }}
             QPushButton#projectTrayHandle:focus {{ border-color: {Colors.INPUT_BORDER}; }}
         """)

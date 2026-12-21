@@ -11,6 +11,7 @@ let activeTab = 'browse';
 let detailName = null;
 let detailData = null;
 let confirmName = null;
+let installReview = null;
 let drawerBusyNode = null;
 let filterOpen = false;
 let loadingMore = false;
@@ -355,6 +356,7 @@ function openDetail(name) {
     detailName = name;
     detailData = null;
     confirmName = null;
+    installReview = null;
     renderDrawer();
     if (!wasOpen) {
         void drawer.offsetWidth;
@@ -369,6 +371,7 @@ function closeDetail() {
     detailName = null;
     detailData = null;
     confirmName = null;
+    installReview = null;
     drawerBusyNode = null;
     backdrop.classList.remove('open');
     drawer.classList.remove('open');
@@ -582,10 +585,39 @@ function renderDrawer() {
             size: 'sm', variant: 'primary',
             onClick: () => call('update', { name: p.name }),
         }));
+    } else if (!installed && installReview && installReview.name === p.name) {
+        const review = installReview.review || {};
+        const reviewBox = el('div', 'mk-permission-review');
+        reviewBox.appendChild(el('div', 'mk-dsec', '安装前权限审查'));
+        for (const text of (review.summary || [])) reviewBox.appendChild(el('div', 'mk-sub', text));
+        const items = review.required || [];
+        if (items.length) {
+            for (const item of items.slice(0, 8)) {
+                const line = el('div', 'mk-sub', (item.level_label || '能力') + ' · ' + item.summary);
+                reviewBox.appendChild(line);
+            }
+            if (items.length > 8) reviewBox.appendChild(el('div', 'mk-sub', '其余能力已收起，共 ' + items.length + ' 项'));
+        }
+        body.appendChild(reviewBox);
+        foot.appendChild(kit.button('返回', {
+            size: 'sm', variant: 'ghost', onClick: () => { installReview = null; renderDrawer(); },
+        }));
+        foot.appendChild(el('span', 'mk-grow'));
+        foot.appendChild(kit.button('确认并安装', {
+            size: 'sm', variant: 'primary',
+            onClick: () => call('confirm_install', { name: p.name }).then((res) => {
+                if (res && res.ok) { installReview = null; renderDrawer(); }
+            }),
+        }));
     } else if (!installed) {
         foot.appendChild(kit.button('安装', {
             size: 'sm', variant: 'primary',
-            onClick: () => call('install', { name: p.name }),
+            onClick: () => call('install', { name: p.name }).then((res) => {
+                if (res && res.ok && res.review_required) {
+                    installReview = { name: p.name, review: res.review || {} };
+                    renderDrawer();
+                }
+            }),
         }));
     }
     drawer.appendChild(foot);

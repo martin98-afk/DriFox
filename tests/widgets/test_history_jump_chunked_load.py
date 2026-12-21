@@ -302,6 +302,27 @@ def test_scroll_skips_restore_when_cards_alive():
     assert sb.setValue.called
 
 
+def test_history_search_locator_scrolls_to_matching_message_batch():
+    win = _make_win(batch_count=3, visible_start=0)
+    win._message_batch[1][0]["message_id"] = "msg-target"
+    win._scroll_to_batch_index = MagicMock()
+
+    assert win._jump_to_history_message("msg-target") is True
+    win._scroll_to_batch_index.assert_called_once_with(1)
+    assert win._jump_to_history_message("missing") is False
+
+
+def test_history_search_locator_loads_older_batch_before_scrolling():
+    win = _make_win(batch_count=5, visible_start=4)
+    win._message_batch[1][0]["message_id"] = "msg-older"
+    win._load_history_to_index = MagicMock()
+
+    assert win._jump_to_history_message("msg-older") is True
+    assert win._pending_scroll_to_index == 0
+    assert win._pending_scroll_to_batch == 1
+    win._load_history_to_index.assert_called_once_with(1)
+
+
 def test_jump_repairs_first_batch_without_card_or_placeholder(qapp):
     win, _ = _make_scroll_win()
     target = win._message_batch[0][0]
@@ -384,19 +405,57 @@ def test_estimated_height_ignores_embedded_image_bytes(qapp):
     assert estimate(40, "说明", ["a.png", "b.png"]) == estimate(40, "说明", ["a.png"]) > short
 
 
-def test_estimate_skips_split_for_saturated_tool_result(qapp):
-    from app.main_widget import _MAX_ESTIMATED_CARD_H
+def test_estimate_skips_folded_tool_result(qapp):
+    """工具结果折叠进 #tool-section：不参与正文行数估算，也不拆分全文。
+
+    回归：按全文行数估算会把多轮工具批次（子代理会话的数百次调用/十几万字符
+    结果）顶到 16k 占位上限，真实折叠卡只有几百 px → 首屏滚轮行程虚增十倍。
+    """
 
     class LargeText(str):
         def split(self, *args, **kwargs):
-            pytest.fail("已超过占位高度上限，不应拆分全文")
+            pytest.fail("折叠的工具结果不应参与正文估算（不拆分全文）")
 
     win = _make_win()
     viewport = QWidget()
     viewport.resize(960, 700)
     win.chat_scroll_area.viewport = lambda: viewport
+    plain = win._estimate_batch_height([{"role": "assistant", "content": "摘要"}])
     batch = [{"role": "assistant", "content": "摘要"}, {"role": "tool", "content": LargeText("日志\n" * 100_000)}]
-    assert win._estimate_batch_height(batch) == _MAX_ESTIMATED_CARD_H + 150
+    height = win._estimate_batch_height(batch)
+    assert plain < height < plain + 200  # 只多一行折叠标题条
+
+
+def test_estimate_does_not_count_tool_result_body(qapp):
+    """同一批的助手回复与工具结果一张卡，但工具结果在历史卡里折叠不可见。"""
+    win = _make_win()
+    viewport = QWidget()
+    viewport.resize(960, 700)
+    win.chat_scroll_area.viewport = lambda: viewport
+    plain = win._estimate_batch_height([{"role": "assistant", "content": "说明"}])
+    reply = [{"role": "assistant", "content": "说明"}, {"role": "tool", "content": "结果\n" * 2000}]
+    folded = win._estimate_batch_height(reply)
+    assert plain < folded < plain + 200
+    # 工具结果全文变大不抬高占位
+    huge = [{"role": "assistant", "content": "说明"}, {"role": "tool", "content": "结果\n" * 50000}]
+    assert win._estimate_batch_height(huge) == folded
+
+
+def test_huge_tool_batch_estimate_stays_collapsed_size(qapp):
+    """子代理会话式巨型批次（数十次调用、十几万字符）占位不超过千 px 量级。"""
+    from app.main_widget import _MAX_ESTIMATED_CARD_H
+
+    win = _make_win()
+    viewport = QWidget()
+    viewport.resize(960, 700)
+    win.chat_scroll_area.viewport = lambda: viewport
+    batch = []
+    for i in range(56):
+        batch.append({"role": "assistant", "content": "", "tool_calls": [{"id": str(i)}]})
+        batch.append({"role": "tool", "content": "结果\n" * 3000})
+    height = win._estimate_batch_height(batch)
+    assert height < 1000
+    assert height < _MAX_ESTIMATED_CARD_H // 4
 
 
 def test_estimate_preserves_empty_and_wrapped_lines(qapp, monkeypatch):
@@ -412,17 +471,15 @@ def test_estimate_preserves_empty_and_wrapped_lines(qapp, monkeypatch):
         assert win._estimate_batch_height([{"role": "assistant", "content": text}]) == int((150 + lines * 16) * 1.15)
 
 
-def test_grouped_tool_results_share_one_placeholder_estimate(qapp):
+def test_grouped_tool_results_not_counted_as_tall_body(qapp):
+    """旧行为（工具结果与正文共用正文上限顶到 16k）已废弃：历史卡折叠工具区。"""
     from app.main_widget import _MAX_ESTIMATED_CARD_H
 
     win = _make_win()
     viewport = QWidget()
     win.chat_scroll_area.viewport = lambda: viewport
-    reply = [{"role": "assistant", "content": "说明"}, {"role": "tool", "content": "结果\n" * 2000}]
-    height = win._estimate_batch_height(reply)
-    assert height == _MAX_ESTIMATED_CARD_H + 150
-    assert win._estimate_batch_height(reply * 20) == height
-    assert win._estimate_batch_height([{"role": "assistant", "content": "长回复\n" * 2000}]) == height
+    long_reply = [{"role": "assistant", "content": "长回复\n" * 2000}]
+    assert win._estimate_batch_height(long_reply) == _MAX_ESTIMATED_CARD_H + 150
 
 
 if __name__ == "__main__":

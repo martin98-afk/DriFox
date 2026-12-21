@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass, field
@@ -1171,6 +1172,10 @@ class HookManager:
         # diff：PluginChanged 的结构化工具/MCP 变更明细，随消息入队供消费端合并判定
         self._on_finished_callback: Optional[Callable[[str, str, bool, str, Optional[dict]], None]] = None
 
+        # 触发上下文（触发事件的 context，含 session_id）：回调签名固定 5 参拿不到
+        # context，用 thread-local 传递，供 backend 给 hook 消息打会话归属（并发会话不串台）
+        self._finish_local = threading.local()
+
         # 决策回调（每个窗口独立）
         self._on_decision_callback: Optional[Callable[[str, HookDecision], None]] = None
 
@@ -2260,11 +2265,17 @@ class HookManager:
                     async_event = f"__async__:{context.get('event_name', '')}:{_async_sid}"
                 else:
                     async_event = f"__async__:{context.get('event_name', '')}"
-                signals.finished.connect(
-                    lambda _ev, _out, _ok, _st, _ae=async_event, _diff=context.get("diff"): self._on_finished_callback(
-                        _ae, _out, _ok, _st, _diff
-                    )
-                )
+                def _on_async_finished(
+                    _ev, _out, _ok, _st, _ae=async_event, _diff=context.get("diff"), _ctx=context
+                ):
+                    self._finish_local.context = _ctx
+                    try:
+                        if self._on_finished_callback:
+                            self._on_finished_callback(_ae, _out, _ok, _st, _diff)
+                    finally:
+                        self._finish_local.context = None
+
+                signals.finished.connect(_on_async_finished)
 
             # 连接状态回调（异步结束时触发 is_start=False）
             if status_message and self._on_status_callback:
@@ -2452,7 +2463,11 @@ class HookManager:
                     # PROMPT 类型 hook 用前缀标记，backend 据此总是加入消息列表
                     if hook.type == HookType.PROMPT.value:
                         callback_event = f"__prompt__:{callback_event}"
-                    self._on_finished_callback(callback_event, output, success, status_message, context.get("diff"))
+                    self._finish_local.context = context
+                    try:
+                        self._on_finished_callback(callback_event, output, success, status_message, context.get("diff"))
+                    finally:
+                        self._finish_local.context = None
 
                 # 每次工具调用都会命中 Pre/PostToolUse，事件名本身无诊断信息；
                 # 需要逐条轨迹时用 DRIFOX_LOG_LEVEL=TRACE。
@@ -2477,7 +2492,11 @@ class HookManager:
                     callback_event = context.get("event_name", "")
                     if hook.type == HookType.PROMPT.value:
                         callback_event = f"__prompt__:{callback_event}"
-                    self._on_finished_callback(callback_event, f"Error: {str(e)}", False, status_message)
+                    self._finish_local.context = context
+                    try:
+                        self._on_finished_callback(callback_event, f"Error: {str(e)}", False, status_message)
+                    finally:
+                        self._finish_local.context = None
                 return HookExecutionResult(success=False, output=str(e), status_message=status_message)
 
     def _resolve_command_cwd(self, hook: Hook, context: Dict[str, Any]) -> Optional[str]:

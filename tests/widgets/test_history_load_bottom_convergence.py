@@ -331,7 +331,7 @@ def test_event_driven_switch_off_keeps_legacy_behaviour():
     win, bar = _make_window()
     with (
         mock.patch.object(mw, "time", types.SimpleNamespace(monotonic=clock.monotonic)),
-        mock.patch.object(mw, "STREAM_BOTTOM_EVENT_DRIVEN", False),
+        mock.patch("app.widgets.conversation.scroll_follow_mixin.STREAM_BOTTOM_EVENT_DRIVEN", False),
     ):
         win._ensure_ab_active = True
         win._ensure_ab_active_until = clock.monotonic() + 2.4

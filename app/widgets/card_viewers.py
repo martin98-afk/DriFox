@@ -1582,6 +1582,8 @@ class CodeWebViewer(ServoView):
         # 接下来的干净帧才属于新位置。切换期间 Qt 继续在原位显示上次的图像。
         marker = secrets.token_bytes(3) + b"\xff"
         self._band_pending = marker
+        if self.__dict__.get("_surface_receiver") is not None:
+            self._send("surface_probe", enabled=True)
         self._band_target = top
         self._band_marker_seen = False
         self._band_guard_timer.start()
@@ -1608,6 +1610,8 @@ class CodeWebViewer(ServoView):
 
     def _band_release_guard(self) -> None:
         """停掉标记帧超时守卫（幂等，对象已析构时静默）。"""
+        if self.__dict__.get("_surface_receiver") is not None:
+            self._send("surface_probe", enabled=False)
         timer = self.__dict__.get("_band_guard_timer")
         if timer is not None:
             try:
@@ -1641,12 +1645,12 @@ class CodeWebViewer(ServoView):
             self.update()
 
     def _present_frame(
-        self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None
+        self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None, *, surface=None
     ):
         marker = self._band_pending
         if marker is None:
             return super()._present_frame(
-                pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col
+                pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col, surface=surface
             )
         # 共享映射始终保留完整 RGBA，pipe 回退也提供完整帧。
         # ⚠️ 只有 `first == 0`（脏行从帧顶开始）时 pixels[:4] 才是左上角像素。
@@ -1655,6 +1659,8 @@ class CodeWebViewer(ServoView):
         # 与页面实际位置错开，表现为长卡片滚到底/折叠展开后下方一片空白。
         # 只有重绘了顶行的帧才能确认标记出现或消失。其余帧可能只更新了正文。
         top_updated = first == 0 and end != 0 and first_col == 0 and end_col != 0
+        if surface is not None:
+            top_updated = len(pixels) == 4
         marked = top_updated and pixels[:4] == marker
         if not top_updated or marked or not self._band_marker_seen:
             self._send("presented")
@@ -1671,7 +1677,7 @@ class CodeWebViewer(ServoView):
         self._band_retries = 0
         self._band_release_guard()
         # 中间帧已经确认并丢弃，共享映射的脏行相对上一张宿主帧，必须完整复制。
-        super()._present_frame(pixels, width, height, generation=generation)
+        super()._present_frame(pixels, width, height, generation=generation, surface=surface)
         self._sync_visible_band()
         if self._band_pending is None:
             for command, point, fields in self._band_input:
@@ -1863,6 +1869,7 @@ class CodeWebViewer(ServoView):
         self._geom_cycle = None
         self._geometry_epoch = self.__dict__.get("_geometry_epoch", 0) + 1
         self._image = QImage()
+        self._discard_surface_widget()
         self._image_generation = None
         for name in ("_render_timer", "_resize_unlock_timer", "_finish_measure_timer", "_thaw_measure_timer"):
             if (timer := self.__dict__.get(name)) is not None:
@@ -3351,7 +3358,8 @@ class CodeWebViewer(ServoView):
                        的 10px 内边距对不上。取与内容行同规格的 4px 10px。 */
                     padding: 4px 10px;
                     color: var(--text-secondary);
-                    background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
+                    /* 无底色：思考预览不再铺灰底条，分区交给左侧竖线。 */
+                    background: transparent;
                     border-radius: 4px;
                     font-family: var(--dfx-font-family, '{font_family}', sans-serif);
                     font-size: {code_font_size}px;
@@ -3988,13 +3996,11 @@ class CodeWebViewer(ServoView):
 
                 .think-block {{
                     margin: 4px 0;
-                    /* 浅底与正文区分；不加左边线/左侧额外 pad，与工具块左对齐（用户要求） */
-                    background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
-                    border-radius: 6px;
+                    /* 无底色：左侧竖线承担分区，与工具块左对齐（用户要求）。 */
+                    background: transparent;
                 }}
                 .think-compact {{
-                    background: {"rgba(15, 23, 42, 0.03)" if _is_light_diff else "rgba(255, 255, 255, 0.03)"};
-                    border-radius: 4px;
+                    background: transparent;
                 }}
                 .think-compact[data-block-key] {{
                     display: flex;
@@ -4276,12 +4282,10 @@ class CodeWebViewer(ServoView):
                         animation: none !important;
                     }}
                 }}
-                /* 展开后的内容区补一层浅底：标题行保持透明，只让真正展开出来的
-                   参数表/diff/结果与正文有底色区分（原先全透明，内容与正文混在一起）。 */
+                /* 展开后的内容区不再补浅底：无底色 + 左侧竖线（参考 codex）。 */
                 .tool-block[data-expanded="true"] > .cm-collapsible__body > .tool-expanded-content,
                 .think-block[data-expanded="true"] > .cm-collapsible__body > .think-content {{
-                    background: {"rgba(15, 23, 42, 0.045)" if _is_light_diff else "rgba(255, 255, 255, 0.05)"};
-                    border-radius: 6px;
+                    background: transparent;
                 }}
                 .tool-result-icon {{
                     position: relative;
@@ -13795,8 +13799,15 @@ class PlainTextViewer(QWidget):
                 line-height: 1.5;
                 selection-background-color: rgba(102, 198, 255, 0.28);
             }}
-            {get_unified_scrollbar_style(6)}
         """)
+        # ⚠️ 滚动条样式必须直接设在滚动条控件上：MessageCard 的样式表
+        # （CardWidget 透明背景）存在时，text_edit 样式表里的 QScrollBar 规则
+        # 不生效（实测退回 19px 原生滚动条）。占位过宽 → 文档在残留视口宽下
+        # 折行 → 溢出 → 滚动条自锁，气泡高度按无滚动条算却显示滚动条、文字被裁。
+        sb_qss = get_unified_scrollbar_style(6)
+        for sb in (self.text_edit.verticalScrollBar(), self.text_edit.horizontalScrollBar()):
+            if sb is not None:
+                sb.setStyleSheet(sb_qss)
 
     def refresh_font(self):
         self.refresh_theme()
@@ -13977,6 +13988,10 @@ class PlainTextViewer(QWidget):
         vp_w = self.text_edit.viewport().width()
         if vp_w <= 20:
             return False  # 未布局/隐藏态，显示文档排版宽不可信
+        # 滚动条可见 → viewport 被占 6px，显示文档按窄宽排版的高度偏大（自锁态），
+        # 回退全量路径按无滚动条宽重测并同步策略（真超高由全量 tall_cap 快速路径接管）
+        if self.text_edit.verticalScrollBar().isVisible():
+            return False
         doc_h = self.text_edit.document().documentLayout().documentSize().height()
         if doc_h <= 0:
             return False
@@ -13987,7 +14002,30 @@ class PlainTextViewer(QWidget):
         if self.height() != h:
             self.setFixedSize(base_w, h)
             self.contentHeightChanged.emit(h)
+        self._sync_scrollbar_policy(h)
         return True
+
+    def _sync_scrollbar_policy(self, h: int) -> None:
+        """按定型高度同步内滚条策略，打破「滚动条占位 → 视口变窄 → 多折行 → 自锁」。
+
+        QTextEdit 的滚动条显隐与排版宽互为因果：隐藏态/旧窄宽排版残留时文档虚高，
+        显示后 QTextEdit 先按「有滚动条」占位 6px 再重排 → 多折一行 → 仍溢出 →
+        滚动条不再消失（实测 fuzz seed=138：h=95 需求 2 行，自锁后文档 3 行溢出 21px）。
+        高度定型口径（_update_height / _try_incremental_height）本就按无滚动条宽测量，
+        h < MAX_HEIGHT 时内容必然放得下 → 强制 AlwaysOff 让 viewport 恢复全宽，
+        QTextEdit 按全宽重排后文档高度回到测量值；仅撞限高才需要 AsNeeded 内滚。
+        """
+        te = self.text_edit
+        if te is None:
+            return
+        try:
+            if sip.isdeleted(te):
+                return
+        except RuntimeError:
+            return
+        want = Qt.ScrollBarAsNeeded if h >= self.MAX_HEIGHT else Qt.ScrollBarAlwaysOff
+        if te.verticalScrollBarPolicy() != want:
+            te.setVerticalScrollBarPolicy(want)
 
     def _update_height(self, incremental: bool = False):
         """宽度自适应 + 高度重算：气泡按未换行理想宽度收缩，不占满整行"""
@@ -14010,6 +14048,7 @@ class PlainTextViewer(QWidget):
                 if self.width() != cap or self.height() != self.MAX_HEIGHT:
                     self.setFixedSize(cap, self.MAX_HEIGHT)
                     self.contentHeightChanged.emit(self.MAX_HEIGHT)
+                self._sync_scrollbar_policy(self.MAX_HEIGHT)
                 return
         elif len(self._text) >= self._definitely_tall_chars():
             # [PERF] 宽度上限尚未注入（cap=初始未限宽态）时的超长文本快速路径。
@@ -14023,6 +14062,7 @@ class PlainTextViewer(QWidget):
             if self.height() != self.MAX_HEIGHT:
                 self.setFixedSize(max(self.width(), 60), self.MAX_HEIGHT)
                 self.contentHeightChanged.emit(self.MAX_HEIGHT)
+            self._sync_scrollbar_policy(self.MAX_HEIGHT)
             return
 
         # 测量用独立同步文档：共享文档被 QTextEdit 钉在 viewport 宽且布局异步，
@@ -14098,6 +14138,9 @@ class PlainTextViewer(QWidget):
             self.setFixedSize(bubble_w, h)
             self._stream_base_w = bubble_w  # 宽度定型 → 流式增量高度基线就绪
             self.contentHeightChanged.emit(h)
+        # 尺寸未变也要同步策略：隐藏态/旧窄宽排版残留导致的自锁在显示后尺寸不变，
+        # 只有策略翻转才能让 viewport 恢复全宽并让 QTextEdit 按全宽重排。
+        self._sync_scrollbar_policy(h)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

@@ -469,3 +469,185 @@ def test_capability_pool_no_prune_tools_are_exempt(monkeypatch):
     assert view.messages[-1]["content"].endswith(" y")
     assert view.messages[-2]["content"] == messages[-2]["content"]
     assert view.used_tokens <= view.budget
+
+
+def test_measured_checkpoint_survives_new_worker_until_trigger(settings):
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.store.serde import deserialize, serialize
+
+    settings.update(codex_effective_percent=61, codex_auto_compact_limit=36, codex_compact_unit="percent")
+    session = ChatSession(messages=[user("old"), reply(" foo" * 3600), user("task"), *group(0, 3000)])
+    calls = []
+
+    def summarize(request):
+        calls.append(request)
+        return "handoff"
+
+    raw = [SYSTEM, *session.messages]
+    ctx = RequestContext()
+    first = ctx.project(raw, CONFIG, [], summarize, session.install_context_checkpoint)
+    assert len(calls) == 1 and ctx.estimated_tokens > 8192 * 0.36
+    ctx.prompt_tokens = 1300
+    session.install_context_checkpoint(ctx.measured_checkpoint(raw))
+    session.set_messages([*session.messages, reply("done")])
+    loaded = ChatSession.from_dict(deserialize(serialize(session.to_dict())))
+    loaded.add_user_message("continue")
+    next_raw = [SYSTEM, *loaded.messages]
+    replay = RequestContext(loaded.compaction_cache).project(next_raw, CONFIG, [], summarize)
+    assert len(calls) == 1 and replay[:-2] == first
+
+    # 更换模型、改动上轮实际输入、或追加内容真正跨线时不能沿用旧计量压住触发。
+    for messages, config in [
+        (next_raw, {**CONFIG, "模型名称": "another-model"}),
+        ([dict(SYSTEM, content="changed"), *next_raw[1:]], CONFIG),
+        ([*next_raw, reply(" foo" * 1750), user("more")], CONFIG),
+    ]:
+        before = len(calls)
+        RequestContext(loaded.compaction_cache).project(messages, config, [], summarize)
+        assert len(calls) > before
+
+
+def test_session_replays_after_normalizer_adds_missing_tool_result(settings):
+    from app.core.conversation.chat_session import ChatSession
+    from app.plugins.registries.context_policy_registry import PipelineLayout
+
+    registry = ContextPolicyRegistry.get_instance()
+    registry._layout = PipelineLayout(order=("codex_normalize", "codex_compact"))
+    session = ChatSession(messages=[user("old"), group(0, 1)[0], reply(" foo" * 8000), user("new")])
+    first = RequestContext().project(session.messages, CONFIG, [], lambda _: "summary", session.install_context_checkpoint)
+    session.set_messages([*session.messages, reply("done")])
+    assert session.compaction_cache["active"]
+    session.add_user_message("continue")
+    again = RequestContext(session.compaction_cache).project(
+        session.messages, CONFIG, [], lambda _: pytest.fail("不应重新摘要")
+    )
+    assert again[:-2] == first
+    session.set_messages([*session.messages[:3], user("changed tail")])
+    assert session.compaction_cache["active"]
+    session.set_messages([user("edit"), *session.messages[1:]])
+    assert not session.compaction_cache["active"]
+
+
+def test_live_ring_does_not_predict_next_compaction(settings):
+    from tests.core.test_context_limit_live_refresh import _make_engine
+
+    settings.update(codex_effective_percent=61, codex_auto_compact_limit=36)
+    raw = [user("old"), reply(" foo" * 3600), user("task"), *group(0, 3000)]
+    ctx = RequestContext()
+    ctx.project([SYSTEM, *raw], CONFIG, [], lambda _: "summary")
+    history = [*raw, reply("done"), user("continue")]
+    engine, session = _make_engine(history, system_prompt="rules", budget_fn=lambda _: 4997)
+    session.compaction_cache = ctx.cache
+    session.token_calibration = 0.5
+    session.token_calibration_model = "gpt-4"
+    for measured in (1300, 2955):
+        snap = engine.get_context_usage_snapshot(None, CONFIG, measured, len(raw), True)
+        assert snap["used_tokens"] == measured + count_messages_tokens(history[len(raw):])
+        assert snap["compaction"] == ctx.cache["state"]
+    # 设置页试跑保留预测行为。
+    preview = ContextPipeline().project_for_ui(history, CONFIG, cache=ctx.cache)
+    assert preview.compaction_cache["cutoff_index"] > ctx.cache["cutoff_index"]
+
+
+def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core.context.builder import ContextBudgetAllocator
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.workers.chat_worker import OpenAIChatWorker
+
+    settings.update(codex_effective_percent=61, codex_auto_compact_limit=36)
+    session = ChatSession(messages=[user("old"), reply(" foo" * 3600), user("task"), *group(0, 3000)])
+    builder = ContextBudgetAllocator(SimpleNamespace(get_agent_system_prompt=lambda *a, **kw: "rules"))
+    summaries, requests, errors = [], [], []
+
+    def stream(config, messages, **kwargs):
+        if "最大输出" in config:
+            summaries.append(messages)
+            return iter([SimpleNamespace(type="content_delta", text="summary")])
+        requests.append(messages)
+        return iter([])
+
+    def send(with_usage=True):
+        worker = OpenAIChatWorker(
+            messages=builder.build_messages(session, CONFIG),
+            session_messages=session.get_context_messages(),
+            initial_compaction_cache=session.compaction_cache,
+            llm_config=CONFIG,
+        )
+
+        def consume(*args, **kwargs):
+            worker._last_usage = {"prompt_tokens": 1300} if with_usage else None
+            worker._response_chunks.append("done")
+            worker._response_content_blocks.append({"type": "text", "text": "done"})
+            return False, False
+
+        monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=wire(msgs)[1]))
+        monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *args, **kwargs: None)
+        monkeypatch.setattr(worker, "_consume_stream_via_sink", consume)
+        monkeypatch.setattr(worker, "_chat_transport", SimpleNamespace(create_stream=stream), raising=False)
+        worker.context_checkpoint.connect(session.install_context_checkpoint)
+        worker.finished_with_messages.connect(session.set_messages)
+        worker.error_occurred.connect(errors.append)
+        worker.run()
+        assert not errors
+
+    send()
+    assert session.compaction_cache["prompt_usage"]["tokens"] == 1300
+    session.add_user_message("continue")
+    send()
+    assert len(summaries) == 1 and len(requests) == 2
+    assert requests[0] == requests[1][:-2]
+    session.add_user_message("more")
+    send(with_usage=False)
+    assert len(summaries) == 1 and "prompt_usage" not in session.compaction_cache
+
+
+@pytest.mark.parametrize("responses", [False, True])
+def test_measured_replay_from_sqlite_and_trigger_boundary(settings, tmp_path, monkeypatch, responses):
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.store.session_store import SessionStore
+    from app.utils.db_manager import DatabaseManager
+
+    settings.update(codex_effective_percent=61, codex_auto_compact_limit=36)
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    store = SessionStore(str(tmp_path))
+    try:
+        old = dict(reply(" foo" * 3500), reasoning_content="reasoning")
+        history = [user("old"), old, user("task"), *group(0, 3000)]
+        session = ChatSession(messages=history)
+        raw = [SYSTEM, *session.messages]
+        ctx = RequestContext()
+        first = ctx.project(raw, CONFIG, [], lambda _: "handoff")
+        ctx.prompt_tokens = 1300
+        session.install_context_checkpoint(ctx.measured_checkpoint(raw))
+        session.add_assistant_message("done")
+        assert store.save_session(session.to_dict())
+        record = store.get_session(session.session_id)
+        assert record and "reasoning_content" not in record["messages"][1]
+        record["messages"] = store.get_full_messages(session.session_id)
+        restored = ChatSession.from_dict(record)
+        restored.add_user_message("continue")
+        messages = [SYSTEM, *restored.messages]
+        replay = RequestContext(restored.compaction_cache).project(
+            messages, CONFIG, [], lambda _: pytest.fail("重开后低用量不得重复压缩")
+        )
+        assert wire(replay[:-2], responses) == wire(first, responses)
+
+        trigger = 8192 * 36 // 100
+        for diff in (-1, 0, 1):
+            ctx.prompt_tokens = trigger - count_messages_tokens(messages[len(raw):]) + diff
+            calls = []
+            RequestContext(ctx.measured_checkpoint(raw)).project(
+                messages, CONFIG, [], lambda req: calls.append(req) or "next"
+            )
+            assert bool(calls) == (diff >= 0)
+
+        restored.last_api_prompt_tokens = 1300
+        restored.last_api_message_count = len(raw) - 1
+        restored.clear()
+        assert not restored.compaction_cache["active"]
+        assert restored.last_api_message_count == restored.last_api_prompt_tokens == 0
+    finally:
+        store.close()

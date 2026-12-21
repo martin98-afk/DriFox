@@ -17,10 +17,10 @@ CSS = '''
  /* 行高与组内内容行同一度量：padding 4px×2 + 22px 图标槽 = 30px 行高，
    标题行与工具/思考行等高，展开时行距才不会一紧一松。 */
  line-height:22px; color:var(--text-muted); cursor:pointer;
- /* 与组内内容行同度量：左右 padding 10px、首槽 22px、槽到文字 6px，
-    标题行文字与下方工具/思考行文字落在同一竖线。
+ /* 首槽 22px、槽到文字 6px，左侧不留 padding：整个折叠框贴正文左缘，
+    标题图标槽中心（11px）由组内容竖线承接（见 group_dom GROUP_CSS）。
     间距一律用 margin：Qt WebEngine 5.15(Chromium 83) 布局层不支持 flex gap。 */
- padding:4px 10px; margin:2px 0; }
+ padding:4px 10px 4px 0; margin:2px 0; }
 /* 首槽固定 22px：箭头/图标无论多大都占同一格，后面文字左缘才稳定。
    箭头/图标自身宽 .38em / 1em，两侧 margin 各补一半余量 → 总占位恒为 22px。 */
 .dfx-group-button:not([data-group-complete])::before, .dfx-group-button[data-group-complete]::after {

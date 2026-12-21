@@ -303,6 +303,80 @@ def test_group_messages_for_display_filters_hooks():
     print("✅ PASS: hook messages filtered from display batches")
 
 
+def test_busy_subagent_hook_with_turn_id_is_hidden_from_display_batches():
+    """繁忙时注入的子代理 hook 保留去重 ID，但懒重建不应把它建成用户卡片。"""
+    message = {
+        "role": "user",
+        "content": "子代理已完成",
+        "_turn_id": "event-1",
+        "_hook_event": "SubAgentFinished",
+        "_hook_injected": True,
+    }
+
+    normalized = consolidate_messages([message])
+
+    assert normalized[0]["_hook_injected"] is True
+    assert _is_hook_message(normalized[0])
+    assert group_messages_for_display(normalized) == []
+
+    # 空闲时降级成普通发送的同类事件仍可见，供用户识别触发本轮的通知。
+    idle_message = {key: value for key, value in message.items() if key != "_hook_injected"}
+    idle_batches = group_messages_for_display([idle_message])
+    assert len(idle_batches) == 1
+    assert idle_batches[0][0]["_hook_event"] == "SubAgentFinished"
+
+
+def test_legacy_subagent_delivery_turn_id_is_migrated_to_internal_delivery_id():
+    """旧库里的子代理完成消息不应继续占用用户轮次。"""
+    message = {
+        "role": "user",
+        "content": "子代理任务完成: ✅ [build] 任务\n执行结果：完成",
+        "_turn_id": "final-event-1",
+        "_hook_event": "SubAgentFinished",
+    }
+
+    normalized = consolidate_messages([message])[0]
+
+    assert normalized.get("_delivery_id") == "final-event-1"
+    assert "_turn_id" not in normalized
+    assert normalized.get("_hook_injected") is True
+    assert group_messages_for_display([normalized]) == []
+
+
+def test_legacy_subagent_delivery_without_completion_colon_is_migrated():
+    """真实旧库格式 ``子代理任务完成 [agent]`` 也必须迁移为内部投递。"""
+    message = {
+        "role": "user",
+        "content": "子代理任务完成 [rapid-prototyping-engineer] 任务\n执行结果：完成",
+        "_turn_id": "final-event-2",
+        "_hook_event": "SubAgentFinished",
+    }
+
+    normalized = consolidate_messages([message])[0]
+
+    assert normalized.get("_delivery_id") == "final-event-2"
+    assert "_turn_id" not in normalized
+    assert normalized.get("_hook_injected") is True
+    assert group_messages_for_display([normalized]) == []
+
+
+def test_legacy_subagent_progress_without_colon_is_migrated():
+    """真实旧库格式 ``子代理进展 [agent]`` 不能占用户轮次。"""
+    message = {
+        "role": "user",
+        "content": "子代理进展 [build] 已完成第一阶段",
+        "_turn_id": "progress-event-1",
+        "_hook_event": "SubAgentMessage",
+    }
+
+    normalized = consolidate_messages([message])[0]
+
+    assert normalized.get("_delivery_id") == "progress-event-1"
+    assert "_turn_id" not in normalized
+    assert normalized.get("_hook_injected") is True
+    assert group_messages_for_display([normalized]) == []
+
+
 def test_delete_keeps_next_round_hook():
     """
     关键场景：删除中间 round 时，下一个 round 的 PreUserMessage hook 不能被删掉

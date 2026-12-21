@@ -25,8 +25,17 @@ class ChangesController(QObject):
 
     def on_card(self, event):
         host, card = event["host"], event["card"]
-        session = host.session_manager.get_current_session()
-        if not session or not host.backend.file_recorder:
+        if card is None or sip.isdeleted(card):
+            return
+        # 事件带 session_id 时按它归属（后台会话的驻留卡片不属于当前 UI 会话）；
+        # 缺省回退当前会话（原有 UI 回调/历史渲染路径）。
+        sid = str(event.get("session_id") or "")
+        if not sid:
+            session = host.session_manager.get_current_session()
+            if not session:
+                return
+            sid = str(session.session_id or "")
+        if not sid or not host.backend.file_recorder:
             return
         # 卡片自身在流式期间按调用序记录过全量 tool_call_id（update_tool_streaming
         # 写入 _tool_call_order）。热重载补回时 _message_batch 里的当前回合 batch
@@ -44,7 +53,7 @@ class ChangesController(QObject):
         calls.update(dict.fromkeys(ids))
         # 空 messages 属流式中的补回，不按历史折叠面板
         history = bool(event.get("messages"))
-        self.pending[ref(card)] = (ref(host), session.session_id, tuple(calls), history)
+        self.pending[ref(card)] = (ref(host), sid, tuple(calls), history)
         self._start_next()
 
     def restore_open_cards(self):
@@ -86,7 +95,14 @@ class ChangesController(QObject):
 
     @staticmethod
     def _current(host, sid):
-        return host is not None and not sip.isdeleted(host) and host._current_session_id_for_extras() == sid
+        if host is None or sip.isdeleted(host):
+            return False
+        if host._current_session_id_for_extras() == sid:
+            return True
+        # 后台会话（切走后驻留卡片）：sid 仍在驻留表里就允许收集并挂到驻留卡片，
+        # 切回时卡片树零重建恢复，更改栏已是最新。
+        kept = getattr(host, "_kept_session_tabs", None)
+        return isinstance(kept, dict) and sid in kept
 
     def _apply(self, target, rows):
         self.busy = False

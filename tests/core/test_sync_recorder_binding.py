@@ -31,6 +31,17 @@ def clean_recorder(monkeypatch):
     monkeypatch.setattr(mr, "_recorder_singleton", None)
     yield mr
     monkeypatch.setattr(mr, "_recorder_singleton", None)
+    # 直接调用 _apply_config_merge 的用例不会经过主线程重载信号，
+    # 手动清理同步期间的保存保护，避免污染后续 Settings 单测。
+    try:
+        from app.utils.config import Settings
+
+        instance = getattr(Settings, "_instance", None)
+        if instance is not None:
+            instance._suppress_save_reason = ""
+            instance._suppress_since = None
+    except Exception:
+        pass
 
 class TestSettingsSaveUsesRecorderEntries:
     """Settings.save() 必须落地记账器当前的条目表"""

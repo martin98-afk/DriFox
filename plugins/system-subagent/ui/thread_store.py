@@ -1,8 +1,11 @@
 """子线程存储。一次派发对应一个 turn，续聊沿用 thread_id。"""
 
+import hashlib
 import threading
-import uuid
 import time
+import uuid
+from collections import OrderedDict
+from typing import Any, Callable, cast
 
 import orjson
 
@@ -27,14 +30,34 @@ class AgentThreadStore:
         self.closed = db.table("closed_threads")
         self.events = db.table("agent_events")
         self.inbox = db.table("parent_inbox")
+        self.checkpoints = db.table("agent_checkpoints")
+        self.parts = db.table("agent_stream_parts")
+        self._baselines = OrderedDict()
+        self._checkpoint_lock = threading.RLock()
         self.owner = owner
         self.ready = False
 
-    def execute(self, sql, params=()):
-        ok, result = self.db.execute(sql, params)
+    def execute(self, sql: str, params: tuple = ()) -> Any:
+        verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        write = getattr(self.db, "execute_immediate", None)
+        if verb in {"INSERT", "UPDATE", "DELETE", "REPLACE"} and callable(write):
+            writer = cast(Callable[[str, tuple], tuple[bool, Any]], write)
+            ok, result = writer(sql, params)
+        else:
+            ok, result = self.db.execute(sql, params)
         if not ok:
             raise RuntimeError(f"子线程存储失败: {result}")
         return result
+
+    def execute_many(self, statements: list[tuple[str, tuple]]) -> Any:
+        batch = getattr(self.db, "execute_batch_immediate", None)
+        if callable(batch):
+            writer = cast(Callable[[list[tuple[str, tuple]]], tuple[bool, Any]], batch)
+            ok, result = writer(statements)
+            if not ok:
+                raise RuntimeError(f"子线程存储失败: {result}")
+            return result
+        return [self.execute(sql, params) for sql, params in statements]
 
     @staticmethod
     def _owner_alive(owner):
@@ -91,6 +114,21 @@ class AgentThreadStore:
             "payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         self.execute(f"CREATE INDEX IF NOT EXISTS {self.events}_turn ON {self.events} (turn_id,seq)")
+        # 老 checkpoint 保留为只读基线。增量与输入游标放同一行，提交时不可分割。
+        self.execute(
+            f"CREATE TABLE IF NOT EXISTS {self.checkpoints} ("
+            "turn_id TEXT NOT NULL, revision INTEGER NOT NULL, position INTEGER NOT NULL, "
+            "removed INTEGER NOT NULL, payload BLOB NOT NULL, input_cursor INTEGER NOT NULL, "
+            "initial_size INTEGER NOT NULL, PRIMARY KEY(turn_id,revision)) WITHOUT ROWID"
+        )
+        self.execute(
+            f"CREATE TABLE IF NOT EXISTS {self.parts} ("
+            "seq INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, revision INTEGER NOT NULL, "
+            "attempt TEXT NOT NULL, field TEXT NOT NULL, piece TEXT NOT NULL)"
+        )
+        self.execute(
+            f"CREATE INDEX IF NOT EXISTS {self.parts}_turn ON {self.parts} (turn_id,revision,seq)"
+        )
         self.execute(
             f"CREATE TABLE IF NOT EXISTS {self.inbox} (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
             "event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
@@ -164,42 +202,46 @@ class AgentThreadStore:
     def start(self, turn_id, thread_id, session_id, parent_id, source_turn, agent, prompt, cwd, model):
         self.ensure()
         # 单条 INSERT 同时检查续聊基线与活动轮次唯一约束，避免并发追问覆盖上下文。
-        rows = self.execute(
-            f"INSERT INTO {self.turns} (turn_id,thread_id,session_id,parent_id,source_turn,agent,"
-            "prompt,cwd,model,owner,status) SELECT ?,?,?,?,?,?,?,?,?,?,'running' "
-            f"WHERE NOT EXISTS (SELECT 1 FROM {self.closed} WHERE thread_id=?) "
-            f"AND (NOT EXISTS (SELECT 1 FROM {self.turns} WHERE thread_id=?) "
-            f"OR ? = (SELECT turn_id FROM {self.turns} WHERE thread_id=? ORDER BY rowid DESC LIMIT 1))",
-            (
-                turn_id,
-                thread_id,
-                session_id,
-                parent_id,
-                source_turn,
-                agent,
-                prompt,
-                cwd,
-                model,
-                self.owner,
-                thread_id,
-                thread_id,
-                source_turn,
-                thread_id,
-            ),
+        rows = self.execute_many(
+            [
+                (
+                    f"INSERT INTO {self.turns} (turn_id,thread_id,session_id,parent_id,source_turn,agent,"
+                    "prompt,cwd,model,owner,status) SELECT ?,?,?,?,?,?,?,?,?,?,'running' "
+                    f"WHERE NOT EXISTS (SELECT 1 FROM {self.closed} WHERE thread_id=?) "
+                    f"AND (NOT EXISTS (SELECT 1 FROM {self.turns} WHERE thread_id=?) "
+                    f"OR ? = (SELECT turn_id FROM {self.turns} WHERE thread_id=? ORDER BY rowid DESC LIMIT 1))",
+                    (
+                        turn_id, thread_id, session_id, parent_id, source_turn, agent, prompt, cwd,
+                        model, self.owner, thread_id, thread_id, source_turn, thread_id,
+                    ),
+                ),
+                (
+                    f"INSERT INTO {self.events} (turn_id,kind,payload) "
+                    "SELECT ?, 'status', ? WHERE changes()=1",
+                    (turn_id, orjson.dumps("running").decode()),
+                ),
+            ]
         )
-        if rows != 1:
+        if rows[0] != 1:
             raise ValueError("子线程已有更新，请重新查看最新轮次")
 
-        self.event(turn_id, "status", "running")
-
     def status(self, turn_id, status):
-        rows = self.execute(
-            f"UPDATE {self.turns} SET status=? WHERE turn_id=? AND status IN ('running','paused','stopping')",
-            (status, turn_id),
+        rows, _ = self.execute_many(
+            [
+                (
+                    f"UPDATE {self.turns} SET status=? WHERE turn_id=? AND status<>? "
+                    "AND status IN ('running','paused','stopping')",
+                    (status, turn_id, status),
+                ),
+                (
+                    f"INSERT INTO {self.events} (turn_id,kind,payload) "
+                    "SELECT ?, 'status', ? WHERE changes()=1",
+                    (turn_id, orjson.dumps(status).decode()),
+                ),
+            ]
         )
 
         if rows:
-            self.event(turn_id, "status", status)
             self.notify()
 
     def enqueue(self, turn_id, message):
@@ -219,7 +261,7 @@ class AgentThreadStore:
     def pending(self, turn_id):
         rows = self.execute(
             f"SELECT seq,payload FROM {self.events} WHERE turn_id=? AND kind='input' "
-            f"AND seq>(SELECT input_cursor FROM {self.turns} WHERE turn_id=?) ORDER BY seq",
+            f"AND seq>(SELECT {self._latest('input_cursor')} FROM {self.turns} WHERE turn_id=?) ORDER BY seq",
             (turn_id, turn_id),
         )
         return ([{"role": "user", "content": orjson.loads(r["payload"])} for r in rows], rows[-1]["seq"] if rows else 0)
@@ -231,18 +273,33 @@ class AgentThreadStore:
         condition = ""
         if require_drained:
             condition = (
-                f" AND status IN ('running','paused') AND input_cursor >= "
+                f" AND status IN ('running','paused') AND {self._latest('input_cursor')} >= "
                 f"(SELECT COALESCE(MAX(seq),0) FROM {self.events} WHERE turn_id=? AND kind='input')"
             )
-        rows = self.execute(
-            f"INSERT OR IGNORE INTO {self.inbox} (event_id,session_id,thread_id,turn_id,kind,body,terminal,created_at) "
-            f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,?,datetime('now') FROM {self.turns} "
-            f"WHERE turn_id=?{condition}",
-            (str(result or ""), status, turn_id) + ((turn_id,) if condition else ()),
+        inserted, changed, _ = self.execute_many(
+            [
+                (
+                    f"INSERT OR IGNORE INTO {self.inbox} "
+                    "(event_id,session_id,thread_id,turn_id,kind,body,terminal,created_at) "
+                    f"SELECT 'final-'||turn_id,session_id,thread_id,turn_id,'final',?,?,datetime('now') "
+                    f"FROM {self.turns} WHERE turn_id=?{condition}",
+                    (str(result or ""), status, turn_id) + ((turn_id,) if condition else ()),
+                ),
+                (
+                    f"UPDATE {self.turns} SET status=? WHERE turn_id=? AND status<>? "
+                    "AND status IN ('running','paused','stopping') AND changes()=1",
+                    (status, turn_id, status),
+                ),
+                (
+                    f"INSERT INTO {self.events} (turn_id,kind,payload) "
+                    "SELECT ?, 'status', ? WHERE changes()=1",
+                    (turn_id, orjson.dumps(status).decode()),
+                ),
+            ]
         )
-        if rows:
-            self.status(turn_id, status)
-        return bool(rows)
+        if changed:
+            self.notify()
+        return bool(inserted)
 
     def publish(self, turn_id, kind, message):
         if kind not in ("report", "question") or not isinstance(message, str) or not message.strip():
@@ -300,6 +357,26 @@ class AgentThreadStore:
             (session_id,),
         )
 
+    def pending_session_ids(self):
+        """所有有未确认投递的会话 id（投递驱动要覆盖后台会话，不能只看当前会话）。"""
+        self.ensure()
+        rows = self.execute(
+            f"SELECT DISTINCT session_id FROM {self.inbox} "
+            "WHERE acknowledged=0 AND session_id<>'' ORDER BY session_id"
+        )
+        out = []
+        for row in rows or []:
+            if isinstance(row, dict):
+                sid = row.get("session_id", "")
+            else:
+                try:
+                    sid = row[0]
+                except Exception:
+                    sid = ""
+            if sid:
+                out.append(str(sid))
+        return out
+
     def claim(self, event_id):
         now = time.time()
         return (
@@ -320,15 +397,137 @@ class AgentThreadStore:
             (self.owner, now + 15, event_id, self.owner, now + 5),
         )
 
+    def release(self, event_id):
+        """释放未能入队的投递租约，允许下次心跳立即重试。"""
+        self.execute(
+            f"UPDATE {self.inbox} SET lease_owner='',lease_until=0 WHERE event_id=? AND acknowledged=0 "
+            "AND lease_owner=?",
+            (event_id, self.owner),
+        )
+
+    def extend_lease(self, event_id, seconds=90):
+        """延长当前实例已入队投递的租约，等待 worker 将消息保存到会话。"""
+        self.execute(
+            f"UPDATE {self.inbox} SET lease_until=? WHERE event_id=? AND acknowledged=0 AND lease_owner=?",
+            (time.time() + max(15, int(seconds)), event_id, self.owner),
+        )
+
     def acknowledge(self, event_id):
-        self.execute(f"UPDATE {self.inbox} SET acknowledged=1 WHERE event_id=?", (event_id,))
+        self.execute(f"UPDATE {self.inbox} SET acknowledged=1 WHERE event_id=? AND acknowledged=0", (event_id,))
+
+    def _latest(self, field):
+        """同一查询中优先取日志头的游标或初始长度，未升级时回落旧轮次列。"""
+        return (
+            f"COALESCE((SELECT c.{field} FROM {self.checkpoints} c WHERE c.turn_id={self.turns}.turn_id "
+            f"ORDER BY c.revision DESC LIMIT 1),{self.turns}.{field})"
+        )
+
+    @staticmethod
+    def _digests(messages):
+        return [hashlib.sha256(orjson.dumps(m, option=orjson.OPT_SORT_KEYS)).digest() for m in messages]
+
+    def _replay(self, turn_id, revision):
+        rows = self.execute(f"SELECT checkpoint FROM {self.turns} WHERE turn_id=?", (turn_id,))
+        if not rows:
+            return []
+        messages = orjson.loads(rows[0]["checkpoint"])
+        if not isinstance(messages, list):
+            raise ValueError("子代理旧检查点格式错误")
+        changes = self.execute(
+            f"SELECT revision,position,removed,payload FROM {self.checkpoints} "
+            "WHERE turn_id=? AND revision<=? ORDER BY revision", (turn_id, revision)
+        )
+        if len(changes) != revision:
+            raise ValueError("子代理检查点缺失")
+        for number, change in enumerate(changes, 1):
+            start, removed = change["position"], change["removed"]
+            items = orjson.loads(change["payload"])
+            if (change["revision"] != number or start < 0 or removed < 0
+                    or start + removed > len(messages) or not isinstance(items, list)):
+                raise ValueError("子代理检查点顺序或范围错误")
+            messages[start:start + removed] = items
+        return messages
+
+    def _head(self, turn_id):
+        rows = self.execute(
+            f"SELECT revision,input_cursor,initial_size FROM {self.checkpoints} "
+            "WHERE turn_id=? ORDER BY revision DESC LIMIT 1", (turn_id,)
+        )
+        if not rows:
+            rows = self.execute(
+                f"SELECT 0 AS revision,input_cursor,initial_size FROM {self.turns} WHERE turn_id=?", (turn_id,)
+            )
+        return rows[0] if rows else None
 
     def checkpoint(self, turn_id, messages, cursor=0):
-        self.execute(
-            f"UPDATE {self.turns} SET checkpoint=?,input_cursor=MAX(input_cursor,?), "
-            "initial_size=CASE WHEN initial_size=0 THEN ? ELSE initial_size END WHERE turn_id=?",
-            (orjson.dumps(messages).decode(), cursor, len(messages), turn_id),
+        """只写发生变更的区间。缓存仅包含摘要，重启时从不可变日志还原。"""
+        self.ensure()
+        with self._checkpoint_lock:
+            head = self._head(turn_id)
+            if head is None:
+                raise ValueError("找不到子代理轮次")
+            revision = head["revision"]
+            baseline = self._baselines.get(turn_id)
+            if baseline and baseline[0] == revision:
+                old = baseline[1]
+            else:
+                old = self._digests(self._replay(turn_id, revision))
+            new = self._digests(messages)
+            cursor = max(cursor, head["input_cursor"])
+            if old == new and cursor == head["input_cursor"]:
+                return
+            start = 0
+            limit = min(len(old), len(new))
+            while start < limit and old[start] == new[start]:
+                start += 1
+            suffix = 0
+            while suffix < limit - start and old[-1 - suffix] == new[-1 - suffix]:
+                suffix += 1
+            # 版本为复合主键。并发插入同一版本时必须报错，不能发布错误的基线。
+            self.execute(
+                f"INSERT INTO {self.checkpoints} "
+                "(turn_id,revision,position,removed,payload,input_cursor,initial_size) VALUES (?,?,?,?,?,?,?)",
+                (turn_id, revision + 1, start, len(old) - start - suffix,
+                 orjson.dumps(messages[start:len(new) - suffix]), cursor, head["initial_size"] or len(new)),
+            )
+            self._baselines[turn_id] = (revision + 1, new)
+            self._baselines.move_to_end(turn_id)
+            if len(self._baselines) > 32:
+                self._baselines.popitem(last=False)
+
+    def append_part(self, turn_id, attempt, field, piece):
+        """每个非空片段独立提交。重复文字是有效输入，网络重试则另起一条流。"""
+        if not piece:
+            return
+        if field not in ("content", "reasoning_content"):
+            raise ValueError("未知的子代理片段类型")
+        count = self.execute(
+            f"INSERT INTO {self.parts} (turn_id,revision,attempt,field,piece) "
+            f"SELECT turn_id,COALESCE((SELECT MAX(revision) FROM {self.checkpoints} WHERE turn_id=?),0),?,?,? "
+            f"FROM {self.turns} WHERE turn_id=? AND status IN ('running','paused','stopping')",
+            (turn_id, attempt, field, piece, turn_id),
         )
+        if not count:
+            raise RuntimeError("子代理轮次已关闭，无法记录片段")
+
+    def partial_reply(self, turn_id):
+        """仅供历史查看。残缺回复不作为完成的 assistant 消息发回模型。"""
+        self.ensure()
+        head = self._head(turn_id)
+        if head is None:
+            return None
+        rows = self.execute(
+            f"SELECT field,piece FROM {self.parts} WHERE turn_id=? AND revision=? AND attempt=("
+            f"SELECT attempt FROM {self.parts} WHERE turn_id=? AND revision=? ORDER BY seq DESC LIMIT 1) "
+            "ORDER BY seq",
+            (turn_id, head["revision"], turn_id, head["revision"]),
+        )
+        if not rows:
+            return None
+        chunks = {"content": [], "reasoning_content": []}
+        for row in rows:
+            chunks[row["field"]].append(row["piece"])
+        return {"role": "assistant", "_partial": True, **{k: "".join(v) for k, v in chunks.items()}}
 
     def event(self, turn_id, kind, payload):
         self.execute(
@@ -339,7 +538,8 @@ class AgentThreadStore:
     def lookup(self, session_id, thread_id, turn_id=""):
         self.ensure()
         columns = (
-            "turn_id,thread_id,parent_id,source_turn,session_id,agent,prompt,cwd,model,status,created_at,initial_size"
+            "turn_id,thread_id,parent_id,source_turn,session_id,agent,prompt,cwd,model,status,created_at,"
+            f"{self._latest('initial_size')} AS initial_size"
         )
         sql = f"SELECT {columns} FROM {self.turns} WHERE session_id=? AND thread_id=?"
         params = (session_id, thread_id)
@@ -367,8 +567,9 @@ class AgentThreadStore:
         return rows[0]["session_id"] if rows else None
 
     def messages(self, turn_id):
-        rows = self.execute(f"SELECT checkpoint FROM {self.turns} WHERE turn_id=?", (turn_id,))
-        return orjson.loads(rows[0]["checkpoint"]) if rows else []
+        self.ensure()
+        head = self._head(turn_id)
+        return self._replay(turn_id, head["revision"]) if head else []
 
     def history(self, session_id, thread_id, after, limit, *, turn_id=""):
         self.ensure()

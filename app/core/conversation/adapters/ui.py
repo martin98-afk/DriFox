@@ -33,6 +33,7 @@ class UIConversationAdapter(QObject):
     retry_status = pyqtSignal(str, int, int, float)
     retry_resolved = pyqtSignal()
     context_updated = pyqtSignal(int, int, bool)  # token_count, limit, from_api
+    context_checkpoint = pyqtSignal(dict)
 
     def __init__(self, core: ConversationCore, executor: ConversationExecutor):
         super().__init__()
@@ -102,6 +103,9 @@ class UIConversationAdapter(QObject):
     def on_context_updated(self, token_count: int, limit: int, from_api: bool = False):
         self.context_updated.emit(token_count, limit, from_api)
 
+    def on_context_checkpoint(self, checkpoint: dict):
+        self.context_checkpoint.emit(checkpoint)
+
     def get_callbacks(self) -> Dict[str, Callable]:
         return {
             "content_received": self.on_content_received,
@@ -121,4 +125,5 @@ class UIConversationAdapter(QObject):
             "retry_resolved": self.on_retry_resolved,
             "stream_started": self.on_stream_started,
             "context_updated": self.on_context_updated,
+            "context_checkpoint": self.on_context_checkpoint,
         }

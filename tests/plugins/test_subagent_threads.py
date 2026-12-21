@@ -296,23 +296,22 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monk
     manager._session_storage = lambda: history
     manager.set_session_send(send)
     manager.deliver_parent_events()
-    assert not sent
-    db = DatabaseManager()
-    db.close()
-    db.connect(str(tmp_path / SessionStore.DB_FILENAME))
-    manager.thread_store = AgentThreadStore(store.db, "restart")
-    live.session_id = "session"
-    manager.deliver_parent_events()
-    manager.deliver_parent_events()
     assert len(sent) == 1
     text, args = sent[0]
     assert "final answer" in text and args["expected_session_id"] == "session"
-    msg = {"role": "user", "_turn_id": args["event_id"], "_hook_event": args["hook_event"], "content": text}
+    msg = {
+        "role": "user", "_delivery_id": args["event_id"], "_hook_event": args["hook_event"],
+        "_hook_injected": True, "content": text,
+    }
+    live.session_id = "session"
     live.messages.append(msg)
     manager.deliver_parent_events()
     assert manager.thread_store.deliveries("session")
     # 消息已保存但还没 ack 就重启，仍然只出现一次。
     assert history.save({"session_id": "session", "messages": [msg.copy()]})
+    db = DatabaseManager()
+    db.close()
+    db.connect(str(tmp_path / SessionStore.DB_FILENAME))
     manager.thread_store = AgentThreadStore(store.db, "next restart")
     manager.deliver_parent_events()
     assert not manager.thread_store.deliveries("session")
@@ -547,7 +546,8 @@ def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     OpenAIChatWorker._append_injected_messages(worker, messages)
     OpenAIChatWorker._append_injected_messages(worker, messages)
     assert visible == [
-        {"role": "user", "_turn_id": "report-1", "_hook_event": "SubAgentMessage", "content": "progress"}
+        {"role": "user", "_delivery_id": "report-1", "_hook_event": "SubAgentMessage",
+         "_hook_injected": True, "content": "progress"}
     ]
 
 
@@ -566,6 +566,25 @@ def test_lost_queue_replayed_after_restart(store, manager):
     assert delivered == [message, message]
     assert manager.thread_store.lookup("session", "first")["status"] == "interrupted"
     assert manager.thread_store.notifications(["first"], 0)[-1]["terminal"] == "interrupted"
+
+
+def test_subagent_delivery_id_is_not_a_user_turn(manager):
+    """父会话投递 ID 只负责回执幂等，不占用户轮次或撤销定位。"""
+    from app.core.conversation.message_content import (
+        consolidate_messages, counts_as_session_input, find_turn_index, group_messages_for_display,
+    )
+
+    raw = {
+        "role": "user", "content": "完成", "_delivery_id": "event-1",
+        "_hook_event": "SubAgentFinished", "_hook_injected": True,
+    }
+    message = consolidate_messages([raw])[0]
+    assert message["_delivery_id"] == "event-1"
+    assert "_turn_id" not in message
+    assert not counts_as_session_input(message)
+    assert find_turn_index([message], "event-1") is None
+    assert group_messages_for_display([message]) == []
+    assert counts_as_session_input({"role": "user", "content": "真实用户", "_turn_id": "user-1"})
 
 
 def test_parent_tool_registration_and_worker_only_context(monkeypatch):
@@ -969,3 +988,157 @@ def test_dispatch_name_snapshot_and_legacy_history(manager, monkeypatch):
     assert manager.latest_task_for_session("old-session")["summary"]["display_name"] == "新名字"
     manager._agent_manager.get_agent = lambda name: None
     assert manager.get_task_logs("old")["summary"]["display_name"] == "sa-42"
+
+
+def test_checkpoint_only_appends_changed_interval_and_cursor(store):
+    from app.utils.db_manager import DatabaseManager
+
+    start(store)
+    conn = DatabaseManager()._conn
+    original = [{"role": "user", "content": "x" * 50000}]
+    store.checkpoint("first", original)
+    before = conn.total_changes
+    store.checkpoint("first", deepcopy(original))
+    store.status("first", "running")
+    assert conn.total_changes == before
+    answer = {"role": "assistant", "content": "ok"}
+    store.checkpoint("first", original + [answer])
+    rows = store.execute(f"SELECT * FROM {store.checkpoints} ORDER BY revision")
+    assert len(rows) == 2
+    assert rows[1]["position"] == 1 and rows[1]["removed"] == 0
+    assert json.loads(rows[1]["payload"]) == [answer]
+    assert store.execute(f"SELECT checkpoint FROM {store.turns}")[0]["checkpoint"] == "[]"
+    assert store.enqueue("first", "input")
+    pending, cursor = store.pending("first")
+    assert not store.finish_if_drained("first")
+    edits = [{"role": "user", "content": "new"}, answer]
+    store.checkpoint("first", edits)
+    store.checkpoint("first", edits + pending, cursor=cursor)
+    fresh = AgentThreadStore(store.db, store.owner)
+    assert fresh.messages("first") == edits + pending
+    assert fresh.lookup("session", "first")["initial_size"] == 1
+    assert fresh.pending("first") == ([], 0)
+    assert fresh.finish_if_drained("first")
+
+
+def test_legacy_checkpoint_and_retry_after_failed_insert(store, monkeypatch):
+    start(store)
+    old = [{"role": "user", "content": "旧问题"}]
+    store.execute(f"UPDATE {store.turns} SET checkpoint=?,initial_size=1", (json.dumps(old),))
+    assert store.messages("first") == old
+    newer = old + [{"role": "assistant", "content": "答复"}]
+    store.enqueue("first", "pending")
+    pending, cursor = store.pending("first")
+    execute = store.execute
+
+    def fail(sql, params=()):
+        if sql.startswith(f"INSERT INTO {store.checkpoints}"):
+            raise RuntimeError("disk full")
+        return execute(sql, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "execute", fail)
+        with pytest.raises(RuntimeError, match="disk full"):
+            store.checkpoint("first", newer + pending, cursor)
+    assert store.messages("first") == old
+    assert store.pending("first") == (pending, cursor)
+    store.checkpoint("first", newer + pending, cursor)
+    store.checkpoint("first", newer)
+    assert store.messages("first") == newer
+    assert store.pending("first") == ([], 0)
+    assert json.loads(store.execute(f"SELECT checkpoint FROM {store.turns}")[0]["checkpoint"]) == old
+
+
+def test_stream_chunks_commit_before_the_deferred_write_window(store, tmp_path, monkeypatch):
+    import sqlite3
+
+    from app.utils.db_manager import DatabaseManager
+
+    monkeypatch.setattr(DatabaseManager, "COMMIT_DELAY_SECONDS", 30)
+    start(store)
+    store.append_part("first", "attempt", "content", "already durable")
+    assert not DatabaseManager()._pending_commit
+    conn = sqlite3.connect(tmp_path / "threads.sqlite")
+    try:
+        assert conn.execute(f"SELECT piece FROM {store.parts}").fetchone()[0] == "already durable"
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+
+def test_stream_recovery_after_disconnect_keeps_retries_separate(store, manager, tmp_path):
+    import sqlite3
+
+    start(store)
+    prompt = [{"role": "user", "content": "question"}]
+    store.checkpoint("first", prompt)
+    executor = runtime.SubAgentExecutor(
+        task_id="first", agent_name="explore", task_description="test",
+        llm_config={}, agent_manager=None, tool_executor=None,
+    )
+    executor.thread_store = store
+
+    def interrupted(text):
+        yield SimpleNamespace(type="reasoning_delta", text="thinking")
+        yield SimpleNamespace(type="content_delta", text=text)
+        yield SimpleNamespace(type="content_delta", text=text)
+        raise RuntimeError("network")
+
+    for text in ("old", "新"):
+        with pytest.raises(RuntimeError, match="network"):
+            executor._aggregate_events(interrupted(text))
+    # 另一连接在没有 flush 或关闭的情况下必须已能看见每个片段。
+    conn = sqlite3.connect(tmp_path / "threads.sqlite")
+    try:
+        assert conn.execute(f"SELECT count(*) FROM {store.parts}").fetchone()[0] == 6
+    finally:
+        conn.close()
+    fresh = AgentThreadStore(store.db, store.owner)
+    assert fresh.messages("first") == prompt
+    assert fresh.partial_reply("first") == {
+        "role": "assistant", "_partial": True, "content": "新新", "reasoning_content": "thinking",
+    }
+    history = tools._subagent_thread_impl(
+        {"session_id": "session", "sub_agent_manager": manager},
+        thread_id="first",
+        action="history",
+    )
+    assert history.success
+    assert history.content["partial_reply"]["content"] == "新新"
+    assert manager._task_store.save(
+        "first", "explore", "question", status="running", session_id="session", event_logs=True
+    )
+    assert fresh.finish("first", "error", "network")
+    recovered_logs = manager.get_task_logs("first")["logs"]
+    assert recovered_logs[-2]["content"] == "thinking"
+    assert recovered_logs[-1]["content"] == "新新"
+    assert recovered_logs[-1]["_partial"] is True
+    fresh.checkpoint("first", prompt + [{"role": "assistant", "content": "完成"}])
+    assert fresh.partial_reply("first") is None
+
+
+def test_task_snapshot_dedup_and_event_log_projection(store, manager):
+    from app.utils.db_manager import DatabaseManager
+
+    start(store)
+    task = manager._task_store
+    logs = [{"type": "progress", "content": "step"}]
+    store.event("first", "progress", logs[0])
+    args = ("first", "explore", "question")
+    assert manager._save_task_to_store(*args, logs=logs, summary={"x": 1, "y": 2}, session_id="session")
+    row = store.execute(f"SELECT logs,updated_at FROM {task._table}")[0]
+    assert row["logs"] is None
+    conn = DatabaseManager()._conn
+    before = conn.total_changes
+    assert manager._save_task_to_store(*args, logs=logs, summary={"y": 2, "x": 1}, session_id="session")
+    assert task.update_status("first", "running", summary={"x": 1, "y": 2})
+    assert conn.total_changes == before
+    assert task.get("first")["updated_at"] == row["updated_at"]
+    assert task.get("first")["logs"] == logs
+    store.enqueue("first", "追问")
+    store.event("first", "tool_call", {"type": "tool_call", "content": "read"})
+    projected = task.latest_for_session("session")["logs"]
+    assert [entry["type"] for entry in projected] == ["progress", "tool_call"]
+    assert task.update_status("first", "finished", result="done", event_logs=True)
+    assert task.get("first")["result"] == "done"
+    assert task.get("first")["logs"] == projected

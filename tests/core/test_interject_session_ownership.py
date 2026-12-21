@@ -1,0 +1,64 @@
+# -*- coding: utf-8 -*-
+"""插话必须带目标会话归属：同窗口并行会话共用一个 hook 队列时，
+只有发起插话的会话 worker 能消费，其它会话 worker 不得抢先消费。"""
+import queue
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+from PyQt5.QtCore import QObject
+
+from app.core.workers.chat_worker import OpenAIChatWorker
+from app.main_widget import OpenAIChatToolWindow
+
+
+def _make_widget(target_sid="session-A"):
+    w = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    w._window_id = "win-test"
+    w._is_destroyed = False
+    w._current_session_id = target_sid
+    session = NS(session_id=target_sid, metadata={}, add_user_message=Mock())
+    w.session_manager = Mock()
+    w.session_manager.get_current_session.return_value = session
+    w.backend = NS(_hook_message_queue=queue.Queue())
+    w._get_session_model_config = lambda sid: {}
+    w._commit_message_change = lambda: None
+    return w
+
+
+def _make_worker(session_id, hook_queue):
+    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    QObject.__init__(worker)
+    worker.tool_executor = NS(_backend=NS(_hook_message_queue=hook_queue))
+    worker.session_id = session_id
+    worker._live_messages = []
+    worker._append_to_api_cache = Mock()
+    worker._trigger_interject_user_hooks = lambda m: [m]
+    worker._emit_with_callback = Mock()
+    return worker
+
+
+def test_interject_only_consumed_by_its_own_session_worker():
+    widget = _make_widget("session-A")
+    OpenAIChatToolWindow._interject_entry(
+        widget, {"text": "只给 A 的插话"}, show_user_card=False,
+    )
+    q = widget.backend._hook_message_queue
+
+    other = _make_worker("session-B", q)
+    other_session = []
+    other._inject_pending_hook_messages(other_session, include_team_mail=False)
+    assert other_session == []
+    assert other._live_messages == []
+    assert not q.empty(), "别的会话 worker 不得消费别人的插话，必须放回队列"
+    assert all(
+        call.args[0] != "queued_user_injected"
+        for call in other._emit_with_callback.call_args_list
+    )
+
+    owner = _make_worker("session-A", q)
+    owner_session = []
+    owner._inject_pending_hook_messages(owner_session, include_team_mail=False)
+    assert [(m["role"], m["content"]) for m in owner_session] == [
+        ("user", "只给 A 的插话")
+    ]
+    assert owner_session == owner._live_messages, "插话必须同步进本会话 live messages"

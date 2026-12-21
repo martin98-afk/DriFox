@@ -393,9 +393,8 @@ def test_on_team_add_member_missing_handler_no_op(qapp):
 
 
 # ══════════════════════════════════════════════════════════
-# ⑤ main_widget._spawn_team_member_window：run_id 复用 + 同步 join + 可重复角色
+# ⑤ main_widget._create_team_member_session：会话化成员创建（身份 = session_id）
 # ══════════════════════════════════════════════════════════
-
 
 def _make_main_widget_instance():
     """构造跳过 __init__ 的 OpenAIChatToolWindow 实例（重依赖隔离）"""
@@ -408,248 +407,228 @@ def _make_main_widget_instance():
     return inst
 
 
-def test_spawn_team_member_window_reuses_run_id(qapp):
-    """⚠️ 核心约束：新建成员必须复用现有 run_id，禁止 start_team_run(force=True)"""
-    import app.main_widget as mw
+class _FakeSession:
+    """最小会话语义的对象（团队成员会话替身）"""
+
+    def __init__(self, sid="sess-1"):
+        self.session_id = sid
+        self.metadata = {}
+        self.messages = []
+        self.name = ""
+        self.topic_summary = ""
+        self.originating_project = ""
+        self.is_temp = False
+
+    def set_messages(self, msgs, preserve_compaction=False):
+        self.messages = list(msgs)
+
+
+def _make_create_host(sess=None):
+    """构造带 backend/history_manager 的窗口替身，用于 _create_team_member_session"""
+    from unittest.mock import MagicMock
 
     inst = _make_main_widget_instance()
-
-    fake_win = MagicMock()
-    fake_win._window_id = "win-99"
+    sess = sess or _FakeSession("sess-1")
+    backend = MagicMock()
+    backend.create_detached_session.return_value = sess
+    inst.backend = backend
+    inst.history_manager = MagicMock()
+    inst.__dict__["_current_project"] = "默认项目"
     fake_tm = MagicMock()
-    fake_tm.get_template_for_run_id.return_value = {"name": "default-team", "agents": [{"agent_name": "build"}]}
-    fake_tm.get_team_run_id.return_value = "run-ABC"
-    fake_tm.get_team_project.return_value = ""
-
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
+    fake_tm.get_team_run_id.return_value = "run-TOP"
+    fake_tm.get_team_workdir.return_value = ""
+    fake_tm.get_project_for_run_id.return_value = ""
+    fake_tm.get_team_member_snapshot.return_value = []
     inst._get_team_manager = MagicMock(return_value=fake_tm)
-    inst._join_new_window_for_template = MagicMock()
-
-    with patch.object(mw.QTimer, "singleShot") as m_single_shot:
-        result = inst._spawn_team_member_window("build")
-
-    assert result is fake_win
-    # 复用现有 run_id（T3 坑 1 防线）
-    assert fake_win._team_run_id == "run-ABC"
-    assert fake_win._team_agent_name == "build"
-    assert fake_win._team_name == "default-team"
-    # 禁止 force 新 run_id
-    assert not fake_tm.start_team_run.called, "新建成员不得 start_team_run(force=True)"
-    # 同步 join（前置登记成员身份；M1：透传 run_id 归属）
-    fake_tm.join_team.assert_called_once_with(window_id="win-99", agent_name="build", run_id="run-ABC")
-    # 300ms 延迟 join 已安排
-    assert m_single_shot.called
-    delay = m_single_shot.call_args.args[0]
-    assert delay == 300
+    return inst, sess, backend, fake_tm
 
 
-def test_spawn_team_member_window_keep_team_name_preserves_run_id(qapp):
-    """🐛 回归（快速新建成员漂移 bug）：延迟补注册必须传 keep_team_name=True，
-    防止 _join_new_window_for_template 用 team.json 顶层 run_id / 当前模板名
-    覆盖 _spawn_team_member_window 前置写入的权威归属（多团队并存时顶层 run_id
-    是其他团队或新 run，新成员会被重分组进错误的 / 全新的团队框）。"""
-    import app.main_widget as mw
+def test_create_team_member_session_uses_session_identity(qapp):
+    """核心：成员 = 会话（身份 = session_id）——metadata/落库/join_team 全按 session_id。"""
+    inst, sess, backend, fake_tm = _make_create_host()
+    out = inst._create_team_member_session("build", run_id="run-ABC", team_label="default-team")
 
+    assert out is sess
+    # 1) 会话团队身份（metadata）
+    assert sess.metadata.get("agent") == "build"
+    assert sess.metadata.get("team") == {"run_id": "run-ABC", "name": "default-team", "agent": "build"}
+    # 2) 成员登记：成员 id = session_id（不建窗口）
+    kwargs = fake_tm.join_team.call_args.kwargs
+    assert kwargs.get("window_id") == "sess-1"
+    assert kwargs.get("agent_name") == "build"
+    assert kwargs.get("run_id") == "run-ABC"
+    assert kwargs.get("team_label") == "default-team"
+    # 3) 落库（历史可见/可切回）：team 列 + allow_empty
+    save_kwargs = inst.history_manager.save_session.call_args.kwargs
+    assert save_kwargs.get("session_id") == "sess-1"
+    assert save_kwargs.get("team_run_id") == "run-ABC"
+    assert save_kwargs.get("team_name") == "default-team"
+    assert save_kwargs.get("agent_name") == "build"
+    assert save_kwargs.get("allow_empty") is True
+    # 4) SessionStart hook 触发（注入团队上下文/角色身份）
+    backend.trigger_session_start_hook.assert_called_once_with(sess)
+    # 5) 禁止 force 新 run_id
+    assert not fake_tm.start_team_run.called
+
+
+def test_create_team_member_session_reuses_top_run_id_when_empty(qapp):
+    """run_id 为空时回退 get_team_run_id（复用团队现有 run_id，禁止 force 新 run）。"""
+    inst, sess, backend, fake_tm = _make_create_host()
+    inst._create_team_member_session("build")
+
+    assert sess.metadata["team"]["run_id"] == "run-TOP"
+    assert not fake_tm.start_team_run.called
+    assert fake_tm.join_team.call_args.kwargs.get("run_id") == "run-TOP"
+
+
+def test_create_team_member_session_leader(qapp):
+    """is_leader=True → 登记 leader_window_id（成员身份 = session_id）。"""
+    inst, sess, backend, fake_tm = _make_create_host()
+    inst._create_team_member_session("leader", run_id="run-ABC", is_leader=True)
+    fake_tm.set_leader_window_id.assert_called_once_with("sess-1")
+
+
+def test_create_team_member_session_failure_returns_none(qapp):
+    """backend 无会话创建能力/返回 None → 返回 None（不抛异常）。"""
     inst = _make_main_widget_instance()
-    fake_win = MagicMock()
-    fake_win._window_id = "win-77"
-    fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {"name": "other-template", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-TOP"  # 顶层 run_id（其他团队/新 run）
-    fake_tm.get_team_project.return_value = ""
-
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-    inst._join_new_window_for_template = MagicMock()
-
-    with patch.object(mw.QTimer, "singleShot") as m_single_shot:
-        inst._spawn_team_member_window("build", run_id="run-A", team_label="团队A", team_name="团队A")
-
-    # 创建时前置写入透传的权威归属（而非顶层 run_id）
-    assert fake_win._team_run_id == "run-A"
-    assert fake_win._team_name == "团队A"
-    # 同步 join 透传权威 run_id（M1）
-    fake_tm.join_team.assert_called_once_with(
-        window_id="win-77", agent_name="build", run_id="run-A", team_label="团队A"
-    )
-    # 延迟回调必须 keep_team_name=True：执行回调后不应覆盖窗口归属
-    assert m_single_shot.called
-    delay, callback = m_single_shot.call_args.args[:2]
-    assert delay == 300
-    callback()
-    inst._join_new_window_for_template.assert_called_once_with(fake_win, "build", "win-77", keep_team_name=True)
-
-
-def test_spawn_team_member_window_allows_duplicate_role(qapp):
-    """⚠️ F14：允许重复角色——同 agent 可建多个窗口（join_team 以 window_id 为 key）"""
-    import app.main_widget as mw
-
-    inst = _make_main_widget_instance()
-
-    fake_win = MagicMock()
-    fake_win._window_id = "win-99"
-    fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {"name": "t", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-X"
-    fake_tm.get_team_project.return_value = ""
-
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-
-    with patch.object(mw.QTimer, "singleShot"):
-        # 同角色创建两次（模拟重复角色）→ 两次都成功且各自独立窗口
-        inst._spawn_team_member_window("build")
-        inst._spawn_team_member_window("build")
-
-    assert inst._create_fresh_window.call_count == 2, "重复角色应创建两个独立窗口"
-    assert fake_tm.join_team.call_count == 2, "每个窗口独立 join"
-
-
-def test_spawn_team_member_window_creates_fresh_window(qapp):
-    """创建链路必须走 _create_fresh_window（全新空白窗口，不复制上下文）"""
-    import app.main_widget as mw
-
-    inst = _make_main_widget_instance()
-    fake_win = MagicMock()
-    fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {"name": "t", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-X"
-    fake_tm.get_team_project.return_value = ""
-
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-
-    with patch.object(mw.QTimer, "singleShot"):
-        inst._spawn_team_member_window("plan")
-
-    inst._create_fresh_window.assert_called_once()
-
-
-def test_spawn_team_member_window_inherits_source_project_when_team_empty(qapp):
-    """🐛 回归：构建团队（/team --load / 快速新建成员）时若团队级项目尚未
-    设置，新成员窗口应继承执行构建的源窗口（self._current_project）的项目，
-    而非回落到全局默认项目。
-    #5a-fix Plan C：按 run_id 粒度写入 projects_by_run_id[run_id]。
-    """
-    import app.main_widget as mw
-
-    inst = _make_main_widget_instance()
-    inst.__dict__["_current_project"] = "项目-X"  # 源窗口当前项目
-
-    fake_win = MagicMock()
-    fake_win._window_id = "win-9"
-    fake_tm = MagicMock()
-    fake_tm.get_template_for_run_id.return_value = {"name": "t", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-X"
-    fake_tm.get_project_for_run_id.return_value = ""  # 团队级项目未设置
-    fake_tm.get_team_project.return_value = ""  # 团队级项目未设置（回退接口）
-
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-
-    with patch.object(mw.QTimer, "singleShot"):
-        inst._spawn_team_member_window("build")
-
-    # 源窗口项目被复制并按 run_id 粒度落盘（#5a-fix Plan C）
-    fake_tm.set_project_for_run_id.assert_called_once_with("项目-X", "run-X", team_name="t")
-    # 并把项目应用到新窗口
-    fake_win._apply_team_project.assert_called_once_with("项目-X")
-
-
-def test_spawn_team_member_window_reuses_already_set_team_project(qapp):
-    """团队级项目已设置时，新成员窗口沿用团队项目，不覆盖为源窗口项目。
-    #5a-fix Plan C：按 run_id 粒度读取 get_project_for_run_id。
-    """
-    import app.main_widget as mw
-
-    inst = _make_main_widget_instance()
-    inst.__dict__["_current_project"] = "源项目"
-
-    fake_win = MagicMock()
-    fake_win._window_id = "win-10"
-    fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {"name": "t", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-X"
-    fake_tm.get_project_for_run_id.return_value = "团队项目"  # run_id 已有项目
-    fake_tm.get_team_project.return_value = "团队项目"  # 回退接口
-
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-
-    with patch.object(mw.QTimer, "singleShot"):
-        inst._spawn_team_member_window("build")
-
-    fake_tm.set_project_for_run_id.assert_not_called()  # 不覆盖已有团队项目
-    fake_tm.set_team_project.assert_not_called()
-    fake_win._apply_team_project.assert_called_once_with("团队项目")
-
-
-def test_spawn_team_member_window_none_on_failure(qapp):
-    """_create_fresh_window 返回 None → 方法返回 None（不抛异常）"""
-    inst = _make_main_widget_instance()
-    inst._create_fresh_window = MagicMock(return_value=None)
+    inst.backend = MagicMock()
+    inst.backend.create_detached_session.return_value = None
     inst._get_team_manager = MagicMock(return_value=MagicMock())
+    assert inst._create_team_member_session("build") is None
 
-    assert inst._spawn_team_member_window("build") is None
+
+def test_create_team_member_session_project_and_workdir(qapp):
+    """团队级项目/工作目录写入会话归属（会话化替代窗口应用）。"""
+    inst, sess, backend, fake_tm = _make_create_host()
+    inst.__dict__["_current_project"] = "源项目"
+    fake_tm.get_project_for_run_id.return_value = ""
+    fake_tm.get_team_workdir.return_value = "/tmp/team-wd"
+
+    inst._create_team_member_session("build", run_id="run-ABC")
+
+    # 团队项目为空 → 继承源项目（写入 originating_project）
+    assert sess.originating_project == "源项目"
+    assert sess.metadata.get("workdir") == "/tmp/team-wd"
+    assert inst.history_manager.save_session.call_args.kwargs.get("project") == "源项目"
+
+    # 团队级项目已设置 → 沿用团队项目
+    sess2 = _FakeSession("sess-2")
+    backend.create_detached_session.return_value = sess2
+    fake_tm.get_project_for_run_id.return_value = "团队项目"
+    inst._create_team_member_session("plan", run_id="run-ABC")
+    assert sess2.originating_project == "团队项目"
 
 
 # ══════════════════════════════════════════════════════════
-# ⑥ main_widget._spawn_team_members：批量计数 / 归零排列
+# ⑥ main_widget._spawn_team_members：批量创建成员会话
 # ══════════════════════════════════════════════════════════
 
-
-def test_spawn_team_members_counts_and_arranges(qapp):
-    """批量创建：计数 = 创建数；未归零不排列；全失败时立即排列"""
-    inst = _make_main_widget_instance()
-
-    # 场景 1：全部成功 → 计数 2，不触发立即排列
-    w1, w2 = MagicMock(), MagicMock()
-    inst._spawn_team_member_window = MagicMock(side_effect=[w1, w2])
-    inst._do_team_window_arrange = MagicMock()
-    n = inst._spawn_team_members(["build", "plan"])
-    assert n == 2
-    assert inst._pending_arrange_count == 2
-    inst._do_team_window_arrange.assert_not_called()
-
-    # 场景 2：全部失败 → 计数 0，立即排列（join 无人递减）
-    inst._spawn_team_member_window = MagicMock(return_value=None)
-    n = inst._spawn_team_members(["build", "plan"])
-    assert n == 0
-    assert inst._pending_arrange_count == 0
-    inst._do_team_window_arrange.assert_called_once()
-
-
-def test_spawn_team_members_activates_first_member_tab(qapp):
-    """批量创建后激活 tab 切回第一个成员（修复：add_window 每次激活新窗口，
-    批量创建 N 个后激活停在最后一个成员）。
-
-    回归场景：/team --load=<模板> 加载 N 个角色 → 应自动选中第一个成员 tab，
-    而非最后一个。单个成员（快速新建成员）时切回自身，行为不变。
-    """
-    from unittest.mock import call
+def test_spawn_team_members_counts_and_creates_sessions(qapp):
+    """批量创建：逐角色建成员会话；计数 = 成功数；切到首个成员；重挂 watcher/同步活跃集合。"""
+    from unittest.mock import MagicMock
 
     from app.widgets.tab_manager_window import TabManagerWindow
 
     inst = _make_main_widget_instance()
+    s1, s2 = _FakeSession("sess-1"), _FakeSession("sess-2")
+    inst._create_team_member_session = MagicMock(side_effect=[s1, s2])
+    inst._sync_active_windows_to_team_manager = MagicMock()
+    inst._start_team_watcher = MagicMock()
 
-    w1, w2, w3 = MagicMock(), MagicMock(), MagicMock()
-    inst._spawn_team_member_window = MagicMock(side_effect=[w1, w2, w3])
-    inst._do_team_window_arrange = MagicMock()
-
-    # 模拟 TabManagerWindow：add_window 每次激活最新窗口（idx = 该窗口在
-    # _windows 中的索引），批量创建后激活停在最后一个（w3 → idx 2）。
     tm_instance = TabManagerWindow.__new__(TabManagerWindow)
-    tm_instance._windows = [w1, w2, w3]
-    tm_instance._window_to_index = {id(w1): 0, id(w2): 1, id(w3): 2}
-    tm_instance._tab_panel = MagicMock()
+    tm_instance._bind_session = MagicMock()
     TabManagerWindow._instance = tm_instance
     try:
-        n = inst._spawn_team_members(["build", "plan", "review"])
-        assert n == 3
-        # 批量创建后必须把激活 tab 切回第一个成员（w1 → idx 0）
-        calls = tm_instance._tab_panel.set_active_index.call_args_list
-        assert calls, "批量创建后未切换激活 tab"
-        assert calls[-1] == call(0), f"激活应切回第一个成员 tab(idx 0)，实际: {calls[-1]}"
+        n = inst._spawn_team_members(["build", "plan"], run_id="run-1", team_label="t")
+    finally:
+        TabManagerWindow._instance = None
+
+    assert n == 2
+    assert inst._create_team_member_session.call_count == 2
+    # 角色 / run_id / team_label 透传
+    first_kwargs = inst._create_team_member_session.call_args_list[0].kwargs
+    assert first_kwargs.get("run_id") == "run-1"
+    assert first_kwargs.get("team_label") == "t"
+    # 切到首个成员会话
+    tm_instance._bind_session.assert_called_once_with("sess-1")
+    inst._start_team_watcher.assert_called_once()
+    inst._sync_active_windows_to_team_manager.assert_called_once()
+
+
+def test_spawn_team_members_leader_agent_marking(qapp):
+    """leader 角色（首个匹配）标记 is_leader=True；其余 False。"""
+    from unittest.mock import MagicMock
+
+    inst = _make_main_widget_instance()
+    inst._create_team_member_session = MagicMock(side_effect=[_FakeSession("a"), _FakeSession("b")])
+    inst._sync_active_windows_to_team_manager = MagicMock()
+    inst._start_team_watcher = MagicMock()
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    TabManagerWindow._instance = None
+
+    inst._spawn_team_members(["leader", "build"], run_id="run-1", team_label="t", keep_current_active=True)
+
+    calls = inst._create_team_member_session.call_args_list
+    assert calls[0].kwargs.get("is_leader") is True
+    assert calls[1].kwargs.get("is_leader") is False
+
+
+def test_spawn_team_members_keep_current_active_skips_bind(qapp):
+    """keep_current_active=True（create 路径）→ 不把 UI 切到新成员会话。"""
+    from unittest.mock import MagicMock
+
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    inst = _make_main_widget_instance()
+    inst._create_team_member_session = MagicMock(return_value=_FakeSession("sess-1"))
+    inst._sync_active_windows_to_team_manager = MagicMock()
+    inst._start_team_watcher = MagicMock()
+    tm_instance = TabManagerWindow.__new__(TabManagerWindow)
+    tm_instance._bind_session = MagicMock()
+    TabManagerWindow._instance = tm_instance
+    try:
+        n = inst._spawn_team_members(["build"], run_id="run-1", keep_current_active=True)
+    finally:
+        TabManagerWindow._instance = None
+
+    assert n == 1
+    assert not tm_instance._bind_session.called, "create 路径不应抢当前会话焦点"
+
+
+def test_spawn_team_members_allows_duplicate_role(qapp):
+    """F14：允许重复角色——同角色建多个独立成员会话（身份按 session_id 隔离）。"""
+    from unittest.mock import MagicMock
+
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    TabManagerWindow._instance = None
+    inst = _make_main_widget_instance()
+    inst._create_team_member_session = MagicMock(side_effect=[_FakeSession("sess-1"), _FakeSession("sess-2")])
+    inst._sync_active_windows_to_team_manager = MagicMock()
+    inst._start_team_watcher = MagicMock()
+    try:
+        n = inst._spawn_team_members(["build", "build"], run_id="run-1", keep_current_active=True)
+    finally:
+        TabManagerWindow._instance = None
+
+    assert n == 2
+    assert inst._create_team_member_session.call_count == 2
+
+
+def test_spawn_team_members_none_not_counted(qapp):
+    """创建失败返回 None → 不计入计数。"""
+    from unittest.mock import MagicMock
+
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    TabManagerWindow._instance = None
+    inst = _make_main_widget_instance()
+    inst._create_team_member_session = MagicMock(return_value=None)
+    inst._sync_active_windows_to_team_manager = MagicMock()
+    inst._start_team_watcher = MagicMock()
+    try:
+        assert inst._spawn_team_members(["build"], run_id="run-1") == 0
     finally:
         TabManagerWindow._instance = None
 
@@ -799,166 +778,98 @@ def test_handle_team_add_member_no_batch_fill_action(qapp):
 
 
 # ══════════════════════════════════════════════════════════
-# ⑧ main_widget._handle_team_new_task：新建任务（全员新会话 + 新 run_id）
+# ⑧ main_widget._handle_team_new_task：新建任务（全员新成员会话 + 新 run_id）
 # ══════════════════════════════════════════════════════════
 
+def _make_new_task_host(members):
+    """构造 _handle_team_new_task 宿主：当前会话是首个成员（会话化）"""
+    from unittest.mock import MagicMock
 
-def _make_member_window(window_id: str, run_id: str):
-    """构造成员窗口 fake（含 _create_new_session / _team_run_id）"""
-    win = MagicMock()
-    win._window_id = window_id
-    win._team_run_id = run_id
-    win._is_destroyed = False
-    return win
+    inst = _make_main_widget_instance()
+    inst.__dict__["_current_session_id"] = members[0]["window_id"] if members else "sess-cur"
+    inst.__dict__["_team_run_id"] = "old-run-1"
+    fake_tm = MagicMock()
+    fake_tm.is_team_member.return_value = bool(members)
+    fake_tm.get_member_run_id.return_value = "old-run-1"
+    fake_tm.get_members.return_value = list(members)
+    fake_tm.get_template_for_run_id.return_value = {"name": "团队A"}
+    fake_tm.advance_run.return_value = "new-run-123"
+    inst._get_team_manager = MagicMock(return_value=fake_tm)
+    inst._sync_active_windows_to_team_manager = MagicMock()
+    inst._start_team_watcher = MagicMock()
+    return inst, fake_tm
 
 
 def test_handle_team_new_task_rotates_run_id(qapp):
-    """新建任务：全员 _create_new_session + 生成新 run_id + 窗口 _team_run_id 更新"""
+    """新建任务（会话化）：advance_run → 旧成员会话离队 → 按原角色建全新成员会话。"""
     from qfluentwidgets import InfoBar
 
-    inst = _make_main_widget_instance()
-    fake_tm = MagicMock()
-    fake_tm.get_members.return_value = [
-        {"window_id": "win01", "agent_name": "build"},
-        {"window_id": "win02", "agent_name": "plan"},
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    members = [
+        {"window_id": "sess-old1", "agent_name": "leader", "model_profile": ""},
+        {"window_id": "sess-old2", "agent_name": "build", "model_profile": ""},
     ]
-    fake_tm.start_team_run.return_value = "new-run-123"
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
+    inst, fake_tm = _make_new_task_host(members)
+    s1, s2 = _FakeSession("sess-new1"), _FakeSession("sess-new2")
+    inst._create_team_member_session = MagicMock(side_effect=[s1, s2])
 
-    win1 = _make_member_window("win01", "old-run-1")
-    win2 = _make_member_window("win02", "old-run-1")
-
-    # 注册到 _instances 供收集（只放完整成员 fake；inst 是 __new__ 实例不能放，
-    # PyQt 未初始化实例访问属性会抛 RuntimeError。保存原列表，测试后恢复）
-    from app.main_widget import OpenAIChatToolWindow
-
-    import weakref as _weakref
-
-    orig_instances = list(window_registry.window_instances)
-    # window_instances 存的是弱引用（见 window_registry.register_window），
-    # 直接塞强引用会被 alive_window_instances 的 r() 二次调用成 MagicMock。
-    window_registry.window_instances = [_weakref.ref(win1), _weakref.ref(win2)]
-
-    # mock TabManagerWindow.get_instance（刷新分组）
-    with (
-        patch("app.widgets.tab_manager_window.TabManagerWindow.get_instance") as m_tm_win,
-        patch.object(InfoBar, "success") as m_success,
-        # C3 链式交错：把窗间间隔压为 0，pure processEvents 即可推进全链
-        # （singleShot(0) 不依赖真实时间流逝，避免 sleep 时序边界 flaky）
-        patch.object(OpenAIChatToolWindow, "_TEAM_NEW_TASK_STAGGER_MS", 0),
-    ):
-        try:
+    tm_instance = TabManagerWindow.__new__(TabManagerWindow)
+    tm_instance._bind_session = MagicMock()
+    TabManagerWindow._instance = tm_instance
+    try:
+        with patch.object(InfoBar, "success") as m_success:
             inst._handle_team_new_task()
-            # 链式调度：step0(win1) 同步 → 0ms → step1(win2) → 0ms → step2(收尾)。
-            # 每轮 processEvents 触发一个已到期 timer，多轮推进完整链。
-            from PyQt5.QtCore import QCoreApplication
+    finally:
+        TabManagerWindow._instance = None
 
-            for _ in range(8):
-                QCoreApplication.processEvents()
-        finally:
-            window_registry.window_instances = orig_instances
-
-    # 1) 全员先 _create_new_session（保存旧历史到旧 run_id）。
-    #    force_in_place=True：流式中不得走 spawn_tab，否则每个成员都在团队外
-    #    新建普通标签页（回归：团队框「新建任务」冒出 N 个团队外标签）。
-    win1._create_new_session.assert_called_once_with(force_in_place=True)
-    win2._create_new_session.assert_called_once_with(force_in_place=True)
-    # 2) force 生成新 run_id
-    fake_tm.start_team_run.assert_called_once_with(force=True)
-    # 3) 窗口 _team_run_id 更新为新值
-    assert win1._team_run_id == "new-run-123", "成员窗口应更新为新 run_id（后续保存落新 run）"
-    assert win2._team_run_id == "new-run-123"
-    # 4) Tab 分组刷新（run_id 变化 → 窗口移入新组）
-    assert m_tm_win.return_value.refresh_capsule_for_window.call_count == 2
+    # 1) advance_run 生成新 run_id（旧成员 id 迁移后离队）
+    fake_tm.advance_run.assert_called_once_with("old-run-1", ["sess-old1", "sess-old2"])
+    # 2) 旧成员会话离队（旧会话历史保留）
+    assert [c.args[0] for c in fake_tm.leave_team.call_args_list] == ["sess-old1", "sess-old2"]
+    # 3) 按原角色建全新成员会话（新 run_id / 模板名）
+    calls = inst._create_team_member_session.call_args_list
+    assert [c.args[0] for c in calls] == ["leader", "build"]
+    for c in calls:
+        assert c.kwargs.get("run_id") == "new-run-123"
+        assert c.kwargs.get("team_label") == "团队A"
+    assert calls[0].kwargs.get("is_leader") is True
+    # 4) 切到新 leader 会话 + 重挂 watcher/同步 + 提示
+    tm_instance._bind_session.assert_called_once_with("sess-new1")
+    inst._start_team_watcher.assert_called_once()
+    inst._sync_active_windows_to_team_manager.assert_called_once()
     m_success.assert_called_once()
 
 
 def test_handle_team_new_task_no_members_warns(qapp):
-    """无成员 → InfoBar.warning，不 start_team_run"""
+    """无成员 → InfoBar.warning，不 advance_run。"""
     from qfluentwidgets import InfoBar
 
-    inst = _make_main_widget_instance()
-    fake_tm = MagicMock()
-    fake_tm.get_members.return_value = []
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-
+    inst, fake_tm = _make_new_task_host([])
     with patch.object(InfoBar, "warning") as m_warn:
         inst._handle_team_new_task()
 
     m_warn.assert_called_once()
-    assert not fake_tm.start_team_run.called
+    assert not fake_tm.advance_run.called
 
 
-def test_handle_team_new_task_no_active_windows_warns(qapp):
-    """成员记录存在但无活跃窗口 → InfoBar.warning，不 start_team_run"""
+def test_handle_team_new_task_advance_failure_warns(qapp):
+    """advance_run 失败（成员状态已变化）→ InfoBar.warning，不建新会话。"""
     from qfluentwidgets import InfoBar
 
-    inst = _make_main_widget_instance()
-    fake_tm = MagicMock()
-    fake_tm.get_members.return_value = [{"window_id": "win01", "agent_name": "build"}]
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-
-    from app.main_widget import OpenAIChatToolWindow
-
-    orig_instances = list(window_registry.window_instances)
-    window_registry.window_instances = []  # 无 win01（inst 是 __new__ 实例不能放）
-    try:
-        with patch.object(InfoBar, "warning") as m_warn:
-            inst._handle_team_new_task()
-    finally:
-        window_registry.window_instances = orig_instances
+    inst, fake_tm = _make_new_task_host([{"window_id": "sess-old1", "agent_name": "leader"}])
+    fake_tm.advance_run.return_value = ""
+    inst._create_team_member_session = MagicMock()
+    with patch.object(InfoBar, "warning") as m_warn:
+        inst._handle_team_new_task()
 
     m_warn.assert_called_once()
-    assert not fake_tm.start_team_run.called
+    assert not inst._create_team_member_session.called
 
 
 # ══════════════════════════════════════════════════════════
 # ⑨ D2 标记前置 + E1/E2 幽灵窗口回收（子任务 #9）
 # ══════════════════════════════════════════════════════════
-
-
-def test_spawn_team_member_window_passes_team_marks_to_create_fresh(qapp):
-    """D-T3：D2 根治——团队标记（agent/team_name/run_id）须作为参数传入
-    _create_fresh_window（add_window 之前写入，Tab 分组直接命中团队框）"""
-    import app.main_widget as mw
-
-    inst = _make_main_widget_instance()
-    fake_win = MagicMock()
-    fake_win._window_id = "win-99"
-    fake_tm = MagicMock()
-    fake_tm.get_template_for_run_id.return_value = {"name": "dev-team", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-D2"
-    fake_tm.get_team_project.return_value = ""
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-    inst._join_new_window_for_template = MagicMock()
-    with patch.object(mw.QTimer, "singleShot"):
-        inst._spawn_team_member_window("build")
-    # 团队三参数必须前置传入 _create_fresh_window
-    _args, kwargs = inst._create_fresh_window.call_args
-    assert kwargs.get("team_agent") == "build"
-    assert kwargs.get("team_name") == "dev-team"
-    assert kwargs.get("team_run_id") == "run-D2"
-
-
-def test_spawn_team_member_window_aborts_on_join_failure(qapp):
-    """E-T1：join_team 抛异常 → 主动回收半建窗口（_abort_team_window）+ 返回 None"""
-    import app.main_widget as mw
-
-    inst = _make_main_widget_instance()
-    fake_win = MagicMock()
-    fake_win._window_id = "win-99"
-    fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {"name": "dev-team", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-E1"
-    fake_tm.get_team_project.return_value = ""
-    fake_tm.join_team.side_effect = RuntimeError("join boom")
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-    with patch.object(mw, "_abort_team_window") as m_abort:
-        result = inst._spawn_team_member_window("build")
-    assert result is None, "join 失败应返回 None"
-    m_abort.assert_called_once_with(fake_win), "半建窗口应调用 _abort_team_window 回收"
 
 
 def test_create_fresh_window_aborts_on_add_window_failure(qapp):
@@ -1030,58 +941,25 @@ def _make_builder_with_model(inst):
 
 
 def test_spawn_team_member_window_inherits_builder_model(qapp):
-    """需求 1：团队构建时成员窗口继承构建者标签页当前选中的模型"""
-    import app.main_widget as mw
+    """会话化：成员会话模型按 metadata["model"] 优先、缺失回退窗口当前模型（继承构建者）。"""
+    from unittest.mock import MagicMock
 
-    inst = _make_main_widget_instance()
+    inst, sess, backend, fake_tm = _make_create_host()
     _make_builder_with_model(inst)
+    backend._session_by_id.return_value = sess
+    inst.session_manager = None
+    inst._resolve_model_config_for = MagicMock(side_effect=lambda cid, model: {"模型名称": model, "config_id": cid})
+    inst._model_belongs_to_provider = MagicMock(return_value=True)
+    inst._resolve_history_model_target = MagicMock(return_value=None)
+    inst._get_current_model_config = MagicMock(return_value={"模型名称": "gpt-4o", "config_id": "prov-1"})
 
-    fake_win = MagicMock()
-    fake_win._is_destroyed = False
-    fake_win._window_id = "win-99"
-    fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {"name": "dev-team", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-ABC"
-    fake_tm.get_team_project.return_value = ""
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-    inst._join_new_window_for_template = MagicMock()
-    with patch.object(mw.QTimer, "singleShot"):
-        inst._spawn_team_member_window("build")
+    # 无会话级 model → 回退窗口当前模型（继承构建者）
+    assert inst._get_session_model_config("sess-1").get("模型名称") == "gpt-4o"
 
-    # 成员窗口继承构建者模型选择
-    assert fake_win._current_provider_name == "prov-1"
-    assert fake_win._current_model_name == "gpt-4o"
-    assert fake_win._user_manually_selected_model is True
-    # 配置视图复制：异步 _load_model_configs 完成前即可匹配/渲染按钮
-    assert fake_win._valid_configs == inst._valid_configs
-    assert fake_win._display_to_config_id == {"Provider A": "prov-1", "Provider B": "prov-2"}
-    fake_win._update_model_selector_btn.assert_called_once()
-
-
-def test_spawn_team_member_window_without_builder_model_keeps_default(qapp):
-    """构建者未选模型（__new__ 实例无模型属性）→ 不覆盖新窗口、不抛异常"""
-    import app.main_widget as mw
-
-    inst = _make_main_widget_instance()
-    fake_win = MagicMock()
-    fake_win._is_destroyed = False
-    fake_win._window_id = "win-99"
-    fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {"name": "dev-team", "agents": []}
-    fake_tm.get_team_run_id.return_value = "run-ABC"
-    fake_tm.get_team_project.return_value = ""
-    inst._create_fresh_window = MagicMock(return_value=fake_win)
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
-    inst._join_new_window_for_template = MagicMock()
-    with patch.object(mw.QTimer, "singleShot"):
-        result = inst._spawn_team_member_window("build")
-
-    assert result is fake_win
-    # 未设置 provider → 不写 _current_provider_name（__new__ 实例无模型属性，
-    # 方法内部 self._valid_configs 访问抛 RuntimeError 被静默兜底）
-    assert "_current_provider_name" not in fake_win.__dict__
-
+    # 会话 metadata["model"] 显式设置 → 优先
+    sess.metadata["model"] = {"config_id": "prov-2", "model_name": "claude-3.5", "provider_name": "Provider B"}
+    cfg = inst._get_session_model_config("sess-1")
+    assert (cfg or {}).get("模型名称") == "claude-3.5", f"会话级模型应优先，实际 {cfg!r}"
 
 def test_apply_model_selection_restores_member_model(qapp):
     """辅助方法：按 provider_name（display_name）还原成员最后使用的模型"""

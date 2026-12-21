@@ -179,20 +179,28 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `session.read` | medium | 当前 session_id 与消息列表（`window_id` 可定向到指定窗口） |
 | `session.write` | medium | 消息写回当前会话（入库 + 刷 UI + 发事件；`window_id` 可定向，返回写入条数） |
 | `session.list` | medium | 窗口内存会话列表与元数据（`host.session_manager.sessions`） |
-| `session.history` | medium | **持久化**历史会话只读面（列表 / 归档 / 项目聚合 / 按 session_id 定位 / 团队会话查询） |
+| `session.history` | medium | **持久化**历史会话只读面（列表 / 归档 / 项目聚合 / 有界消息窗口与稳定消息定位 / 团队会话查询 / 当前窗口临时会话列表） |
 | `session.history.write` | **high** | 改写持久化历史（置顶 / 移动项目 / 归档 / 恢复 / 删除 / 导入） |
-| `session.manage` | **high** | 切换 / 新建当前会话（加载历史会话、清空开新会话） |
+| `session.manage` | **high** | 切换 / 新建当前会话（加载历史会话、清空开新会话），其中 `select(session_id, message_id="")` 可在打开会话后按稳定消息 ID 定位 |
 | `session.interrupt` | medium | 停止当前流式输出（入队，本轮结束后执行） |
 | `session.new` | medium | 新建会话（入队，停流后执行） |
-| `session.send` | medium | 发消息驱动一轮对话（`mode`: queue 流式中排队默认 / skip 流式中忽略 / hook 流式中注入消息列表；`ephemeral` 不写会话、不渲染气泡；`window_id` 可定向到指定窗口） |
+| `session.send` | medium | 发消息驱动一轮对话，支持 queue 排队、skip 在目标会话忙或已有待处理请求时拒绝、hook 在目标会话流式中注入当前轮，ephemeral 不写会话且不渲染气泡，window_id 可定向到指定窗口 |
 
 > `session.list` 与 `session.history` 不是一回事：前者是**当前窗口内存里的活跃会话对象**（`host.session_manager.sessions`），后者是 `HistoryManager` 的**跨会话落库记录**（含归档、项目归属、团队 run_id）。取历史面板数据必须用 `session.history`。
 
+> `session.history.temp_sessions()` 返回当前窗口内存里的临时会话（不落盘、不属于任何项目），供历史列表「最近」分组显示；切走时宿主保留会话对象，点击仍走 `session.manage.select(session_id)` 切回。
+
+> `session.history.message_window(session_id, limit=..., before_index=...)` 返回带绝对索引和稳定 `message_id` 的有限窗口。传入 `message_around_id` 会按该 ID 居中读取；ID 内含位置与消息摘要，旧消息改写或删除后会返回 `found=false`，避免跳到相同内容的其他消息。
+
+> `session.manage.select(session_id, message_id=...)` 在历史会话加载完成后定位到消息所属轮次；未提供 ID 时保持普通会话切换行为。
+
 > `session.history.write` 的写动作**内部已含宿主联动通知**（历史页刷新 + 欢迎卡片失效 + 跨窗口广播）。插件调完不必再自己调窗口方法。
 
-> `session.interrupt` / `session.new` / `session.send` 是**入队语义**：插件在工具执行期调用只登记动作，主程序在本轮结束（`stream_finished`）后按登记顺序执行。原因：工具跑在 worker 线程，同步停流会杀掉自己所在的 worker。队列按 `window_id` 隔离，拿不到 id 一律拒绝（写操作回退「活跃窗口」会在多窗口同时交接时串窗）。
+> `session.interrupt` / `session.new` / `session.send` 从工具线程调用时先登记到按 `window_id` 隔离的动作队列，避免工具在自己的 worker 中同步停流。前台会话的动作等当前 worker 安全收尾后执行；定向到后台会话的发送由主线程转交给该会话 runner，不切换前台视图。缺少有效窗口 ID 时拒绝写入。
 >
-> `session.send` 的 `mode` 参数改变流式中的行为：`queue`（默认）本轮结束后发送并开新轮；`skip` 流式中直接拒绝（返回 False，调用方感知被忽略）；`hook` 流式中经 `_hook_message_queue` 静默注入当前对话上下文（worker 下一轮消费，不建卡不打断，同 SubAgentFinished 通道），空闲时降级为普通发送。三模式判忙均以 `chat_engine.is_streaming` 为准。
+> 同一队列中 `session.new` 执行后，链上尚未执行且 `expected_session_id` 仍指向被替换源会话的动作（典型：交接三连 `interrupt → new → send` 的继续指令）自动重定基到新会话，按当前会话发送路径落到新会话。
+>
+> `session.send` 的 `mode` 按目标会话执行。queue 默认进入该会话的请求队列。skip 在调用时目标会话正在运行或已有待处理请求时返回 False，并在动作执行前再次检查，避免并发入队后重复派发。hook 在目标会话流式中经 `_hook_message_queue` 静默注入当前轮，worker 后续消费且不建卡、不打断。目标会话空闲时 hook 降级为普通发送。忙状态读取目标 runner 和 ConversationService 的运行及排队快照。
 
 能力池消息实际开启新一轮并写入会话时，会分配持久的 `_turn_id`。子智能体完成通知和定时器触发的消息同样可以在历史刻度定位、撤销和查看本轮文件更改。流式中的 hook 投递归入正在进行的轮次。
 >
@@ -706,7 +714,7 @@ plugin.json）、已声明但从未使用（可从清单删）、用到声明外
 
 ## 跨窗口桌面会话（UI）
 
-`conversation.activity` 提供 `subscribe(callback)`、`snapshot(limit)` 和 `sessions()`。最近 200 个活动只存在进程内。活动携带 event_id、window_id、session_id、title、timestamp、event_type、summary、call_id。按窗口和会话聚合，按 event_id 去重。sessions 返回当前存活的来源及等待中的请求 ID。订阅随插件卸载断开。
+`conversation.activity` 提供 `subscribe(callback)`、`snapshot(limit)`、`sessions()`、`states()` 和 `subscribe_states(callback)`。最近 200 个活动只存在进程内。活动携带 event_id、window_id、session_id、title、timestamp、event_type、summary、call_id。按窗口和会话聚合，按 event_id 去重。sessions 返回当前存活的来源及等待中的请求 ID；states 返回活动表的 `session_id → 运行状态`（streaming/question/error，含切走后仍在后台运行的会话），subscribe_states 在活动表状态变化时通知 `{session_id, state}`。订阅随插件卸载断开。
 
 `session.focus(window_id, session_id)` 校验身份后激活原标签。显式传入 `reopen=True` 时会按会话 ID 查找其现有窗口，或在新标签中打开已保存的会话。UI 版 `session.send(text, window_id=..., expected_session_id=..., attachments=[...])` 在入队及消费时核对会话，附件使用宿主原有的文件及图片处理链。`session.new` 和 `session.interrupt` 接受同一对定向参数。定向停止会立即触发用户停止操作。
 

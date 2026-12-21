@@ -851,7 +851,7 @@ class SendableTextEdit(TextEdit):
 
     @staticmethod
     def _make_mention_format(file_path: str) -> QTextCharFormat:
-        """构造 inline 文件胶囊的字符格式（objectType + 路径属性 + tooltip）
+        """构造 inline 文件胶囊的字符格式（objectType + 路径属性）
 
         路径存在自定义 property 里，读取侧统一用 ``fmt.stringProperty(key)``。
         ⚠️ 写入只能用 ``setProperty``：Qt 只有只读的 ``stringProperty(int)``，
@@ -860,8 +860,6 @@ class SendableTextEdit(TextEdit):
         fmt = QTextCharFormat()
         fmt.setObjectType(_FILE_MENTION_TYPE)
         fmt.setProperty(_FILE_MENTION_PATH_PROP, file_path)
-        hint = "\n双击预览与标注" if AttachmentChip.supports_image_preview(file_path) else ""
-        fmt.setToolTip(file_path + hint)
         return fmt
 
     def insert_file_mention(self, file_path: str):

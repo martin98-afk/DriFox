@@ -42,6 +42,44 @@ def test_git_timeout_marks_not_ok(branch_mod):
     assert captured[0][2] == ""
 
 
+def test_chip_click_triggers_on_release_not_press(branch_mod, qapp, monkeypatch):
+    """按下不触发；原地松开才展开工作树（标题栏拖窗会被误当点击）。"""
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtTest import QTest
+
+    calls = []
+    monkeypatch.setattr(
+        branch_mod, "_caps", lambda cap_id: (lambda name: calls.append(name)) if cap_id == "ui.card.show" else None
+    )
+    chip = branch_mod.BranchChip()
+    chip.resize(120, 28)
+    center = QPoint(60, 14)
+    QTest.mousePress(chip, Qt.LeftButton, pos=center)
+    assert calls == []
+    QTest.mouseRelease(chip, Qt.LeftButton, pos=center)
+    assert calls == ["worktree-manager"]
+
+
+def test_chip_drag_release_does_not_trigger(branch_mod, qapp, monkeypatch):
+    """按下后拖动再松开（或松开在控件外）不算点击。"""
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtTest import QTest
+
+    calls = []
+    monkeypatch.setattr(
+        branch_mod, "_caps", lambda cap_id: (lambda name: calls.append(name)) if cap_id == "ui.card.show" else None
+    )
+    chip = branch_mod.BranchChip()
+    chip.resize(120, 28)
+    center = QPoint(60, 14)
+    QTest.mousePress(chip, Qt.LeftButton, pos=center)
+    QTest.mouseRelease(chip, Qt.LeftButton, pos=QPoint(90, 14))
+    assert calls == []
+    QTest.mousePress(chip, Qt.LeftButton, pos=center)
+    QTest.mouseRelease(chip, Qt.LeftButton, pos=QPoint(-40, -40))
+    assert calls == []
+
+
 def test_worktree_scroll_shows_sidebar_background(qapp):
     from PyQt5.QtGui import QColor
     from PyQt5.QtWidgets import QVBoxLayout, QWidget

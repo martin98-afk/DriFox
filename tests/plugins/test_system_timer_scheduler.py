@@ -96,7 +96,7 @@ class _SendRecorder:
     def find_window(self, session_id):
         return "w-rec"
 
-    def send(self, text, window_id, mode="queue"):
+    def send(self, text, window_id, mode="queue", session_id=""):
         self.calls.append((window_id, text))
         if self.on_send is not None:
             self.on_send()
@@ -211,7 +211,7 @@ class TestPureLogic:
         """worker 线程并发 add（工具 impl 线程纪律）：50 并发不丢不崩"""
         s = fresh_scheduler
         s._find_window = lambda sid: None
-        s._send = lambda text, wid, mode="queue": False
+        s._send = lambda text, wid, mode="queue", session_id="": False
 
         def _adder():
             for _ in range(50):
@@ -234,7 +234,7 @@ class TestPureLogic:
         calls = []
         state = {"boom": True}
 
-        def _send(text, window_id, mode="queue"):
+        def _send(text, window_id, mode="queue", session_id=""):
             calls.append(text)
             if state["boom"]:
                 state["boom"] = False
@@ -296,12 +296,18 @@ def _mount_window(reg, wid: str, session_id: str):
     """挂一个空闲状态的假窗口：忙判据三个数据源都显式给 False。
 
     MagicMock 的未设属性是 truthy 的 MagicMock，若不显式置空，
-    TimerScheduler._widget_busy 会把每个假窗口都判成 busy。
+    TimerScheduler._widget_busy 会把每个假窗口都判成 busy；统一会话的
+    后台会话判据（_session_in_window / _session_by_id / session_runner）
+    同样必须显式置空，否则任意 session_id 都会被误判成属于该窗口。
     """
     win = MagicMock()
     win._window_id = wid
     win.session_manager.get_current_session.return_value.session_id = session_id
     win.backend.chat_engine.is_streaming = False
+    win.backend._session_by_id.return_value = None
+    win.backend.session_runner.return_value = None
+    win.backend._internal_delivery_is_busy.return_value = False
+    win._session_in_window.return_value = False
     win._is_streaming = False
     win._deferred_send_pending = 0
     reg._window_main_widgets = {wid: win}
@@ -417,7 +423,7 @@ class TestBusyWindowGate:
         win = _mount_window(self._reg, "w1", "s1")
         calls = []
 
-        def fake_send(text, window_id, mode="queue"):
+        def fake_send(text, window_id, mode="queue", session_id=""):
             calls.append((window_id, text, mode))
             win.backend.chat_engine.is_streaming = True
             return True
@@ -492,6 +498,64 @@ class TestBusyWindowGate:
         assert s._widget_busy(win) is False
         s.stop()
 
+
+# ═══════════════════════════════════════════════════════════════
+# 组 2c：统一会话后台会话（单窗口多会话）
+# ═══════════════════════════════════════════════════════════════
+
+class TestUnifiedSessionBackground:
+    """单窗口化后切走会话不再换窗口：定时任务必须能送达后台会话。
+
+    回归：_find_window_entry 只匹配窗口当前会话，目标会话切走后找不到窗口
+    → 一次性任务按 missed 终结；且忙判定读窗口当前引擎，当前会话流式会
+    误拦后台会话的定时任务。
+    """
+
+    @pytest.fixture(autouse=True)
+    def _isolated_registry(self):
+        from app.plugins.capabilities.bootstrap import reset_bootstrap
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        UIPluginRegistry.get_instance().reset()
+        self._reg = UIPluginRegistry.get_instance()
+        yield
+        UIPluginRegistry.get_instance().reset()
+        reset_bootstrap()
+
+    def _mount_background(self, timer_mod, monkeypatch, busy=False):
+        s = _scheduler_mod(timer_mod).TimerScheduler()
+        stub = _StubCapRegistry()
+        monkeypatch.setattr("app.plugins.capabilities.registry.CapabilityRegistry", stub)
+        win = _mount_window(self._reg, "w1", "s-current")
+        win._session_in_window = lambda sid: sid == "s-bg"
+        win.backend._session_by_id = lambda sid: object() if sid == "s-bg" else None
+        win.backend.session_runner = lambda sid: object() if sid == "s-bg" else None
+        win.backend._internal_delivery_is_busy = lambda sid: bool(busy and sid == "s-bg")
+        return s, stub, win
+
+    def test_background_session_task_fires(self, timer_mod, monkeypatch):
+        s, stub, _win = self._mount_background(timer_mod, monkeypatch)
+        s.add_task("s-bg", "后台会话提醒", delay_seconds=1)
+        s.tick(time.monotonic() + 5)
+        assert stub.sent == [("w1", "⏰ 定时任务触发：后台会话提醒", "queue")]
+        assert s.list_tasks() == []
+        s.stop()
+
+    def test_current_session_busy_does_not_block_background_task(self, timer_mod, monkeypatch):
+        s, stub, win = self._mount_background(timer_mod, monkeypatch)
+        win.backend.chat_engine.is_streaming = True  # 窗口当前会话在流式
+        s.add_task("s-bg", "后台照发", delay_seconds=1)
+        s.tick(time.monotonic() + 5)
+        assert [c[1] for c in stub.sent] == ["⏰ 定时任务触发：后台照发"]
+        s.stop()
+
+    def test_background_session_busy_keeps_task(self, timer_mod, monkeypatch):
+        s, stub, _win = self._mount_background(timer_mod, monkeypatch, busy=True)
+        task = s.add_task("s-bg", "等后台空闲", delay_seconds=1)
+        s.tick(time.monotonic() + 5)
+        assert stub.sent == []
+        assert [t["id"] for t in s.list_tasks()] == [task["id"]]
+        s.stop()
 
 # ═══════════════════════════════════════════════════════════════
 # 组 3：QTimer 壳（qapp + _drain，先例 test_deferred_task_queue）

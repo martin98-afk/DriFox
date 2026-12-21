@@ -42,7 +42,10 @@ def win(qapp):
         "_is_destroyed": False,
         "_displayed_session_id": None,
         "_current_session_id": None,
-        "_kept_session_tab": None,
+        "_kept_session_tabs": {},
+        "_pending_kept_restore": None,
+        "_session_card_cache": {},
+        "_rendered_card_count": 0,
         "_batch_cards": [],
         "_message_batch": [],
         "_user_prefix_cache": [0],
@@ -91,7 +94,7 @@ def test_default_zero_keeps_old_behavior(monkeypatch, win):
     _make_cards(win, 2)
     win._displayed_session_id = "s1"
     assert win._keep_previous_session_tab() is False
-    assert win._kept_session_tab is None
+    assert win._kept_session_tabs == {}
 
 
 def test_keep_then_restore_same_widgets(monkeypatch, win):
@@ -101,7 +104,7 @@ def test_keep_then_restore_same_widgets(monkeypatch, win):
     snap_ref = win._batch_cards  # 快照应还原到同一列表对象
     win._displayed_session_id = "s1"
     assert win._keep_previous_session_tab() is True
-    kept = win._kept_session_tab
+    kept = win._kept_session_tabs["s1"]
     assert kept is not None and kept["sid"] == "s1"
     for c in cards:
         assert not _is_deleted(c), "保留期内卡片被销毁"
@@ -113,7 +116,7 @@ def test_keep_then_restore_same_widgets(monkeypatch, win):
 
     # 切回：同一 widget 对象恢复（零重建）
     assert win._restore_kept_session("s1") is True
-    assert win._kept_session_tab is None
+    assert win._kept_session_tabs == {}
     assert win._batch_cards is snap_ref  # 快照还原（同一列表对象）
     assert win._batch_cards[0][0] is cards[0]
     for c in cards:
@@ -142,7 +145,7 @@ def test_expire_runs_destroy_chain(monkeypatch, win):
     cards = _make_cards(win, 2)
     win._displayed_session_id = "s1"
     win._keep_previous_session_tab()
-    kept = win._kept_session_tab
+    kept = win._kept_session_tabs["s1"]
     for c in cards:
         c.cleanup = MagicMock()
         c.setParent(win.chat_layout.parentWidget())
@@ -150,7 +153,7 @@ def test_expire_runs_destroy_chain(monkeypatch, win):
     for c in cards:
         c.cleanup.assert_called_once()
         assert c.parent() is None, "销毁链未解除父引用"
-    assert win._kept_session_tab is None
+    assert win._kept_session_tabs == {}
     assert not kept["timer"].isActive()
 
 
@@ -164,7 +167,7 @@ def test_single_slot_no_accumulation(monkeypatch, win):
     kept_b = _make_cards(win, 1, prefix="B")
     win._displayed_session_id = "B"
     win._keep_previous_session_tab()  # 名额被占：A 保留先销毁
-    assert win._kept_session_tab["sid"] == "B"
+    assert list(win._kept_session_tabs) == ["B"]
     from PyQt5.QtCore import QCoreApplication, QEvent
 
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)  # 强投删除队列
@@ -172,7 +175,7 @@ def test_single_slot_no_accumulation(monkeypatch, win):
     _make_cards(win, 1, prefix="A2")
     win._displayed_session_id = "A"
     win._keep_previous_session_tab()
-    assert win._kept_session_tab["sid"] == "A"
+    assert list(win._kept_session_tabs) == ["A"]
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     assert _is_deleted(kept_b[0]), "被挤出的 B 卡未走销毁链"
 
@@ -194,15 +197,17 @@ def test_tool_card_map_cleared_on_switch(win, monkeypatch):
     assert win._tool_card_map.get("new_tid") is new_card
 
 
-def test_tool_card_map_cleared_on_expire(win, monkeypatch):
-    """[A3-2] 保留卡到期销毁同样清空 _tool_card_map"""
+def test_tool_card_map_entries_of_expired_kept_cards_pruned(win, monkeypatch):
+    """驻留卡到期销毁：只剔除指向已销毁驻留卡的映射，不误伤当前会话的映射"""
     monkeypatch.setenv("DRIFOX_TAB_KEEP_SECS", "30")
-    _make_cards(win, 1)
+    cards = _make_cards(win, 1)
     win._displayed_session_id = "s1"
     win._keep_previous_session_tab()
-    win._tool_card_map = {"kept_tid": MagicMock()}
+    live = QWidget()
+    win._tool_card_map = {"kept_tid": cards[0], "live_tid": live}
     win._expire_kept_session()
-    assert not win._tool_card_map, "保留卡到期后映射未清空"
+    assert "kept_tid" not in win._tool_card_map, "已销毁驻留卡的映射未剔除"
+    assert win._tool_card_map.get("live_tid") is live, "当前会话映射被误清"
 
 
 def test_invalid_env_falls_back_to_zero(win, monkeypatch):
@@ -256,3 +261,259 @@ def test_restore_preserves_alignment_and_spacer_stretch(monkeypatch, win):
     assert user.geometry().right() == layout.contentsRect().right()
     assert assistant.geometry().left() == layout.contentsRect().left()
     assert spacer.width() == layout.contentsRect().width()
+
+
+def _attach_running_backend(win, running_ids):
+    class _Backend:
+        def _is_session_pinned(self, sid):
+            return sid in running_ids
+
+    win.backend = _Backend()
+
+
+def test_running_session_kept_without_keep_env(monkeypatch, win):
+    """运行中会话不受 DRIFOX_TAB_KEEP_SECS 限制：默认 0 也驻留卡片树（无过期）"""
+    monkeypatch.delenv("DRIFOX_TAB_KEEP_SECS", raising=False)
+    _attach_running_backend(win, {"s1"})
+    win._capture_kept_stream_snapshot = MagicMock(return_value=None)
+    cards = _make_cards(win, 2)
+    win._displayed_session_id = "s1"
+
+    assert win._keep_previous_session_tab() is True
+    entry = win._kept_session_tabs["s1"]
+    assert entry["running"] is True and entry["timer"] is None
+    for card in cards:
+        assert not _is_deleted(card), "运行中会话驻留期卡片被销毁"
+
+    # 切回零重建：同一 widget 对象回布局
+    win._batch_cards = [None]
+    win._message_batch = [[]]
+    assert win._restore_kept_session("s1") is True
+    assert win._kept_session_tabs == {}
+    assert win.chat_layout.itemAt(0).widget() is cards[0]
+    assert win._pending_kept_restore is not None
+
+
+def test_multiple_running_sessions_kept_simultaneously(monkeypatch, win):
+    """可同时驻留多个运行中会话的卡片树（互不挤占）"""
+    monkeypatch.delenv("DRIFOX_TAB_KEEP_SECS", raising=False)
+    _attach_running_backend(win, {"s1", "s2"})
+    win._capture_kept_stream_snapshot = MagicMock(return_value=None)
+
+    a_cards = _make_cards(win, 1, prefix="A")
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab() is True
+    b_cards = _make_cards(win, 1, prefix="B")
+    win._displayed_session_id = "s2"
+    assert win._keep_previous_session_tab() is True
+    assert set(win._kept_session_tabs) == {"s1", "s2"}
+
+    assert win._restore_kept_session("s1") is True
+    assert win.chat_layout.itemAt(0).widget() is a_cards[0]
+    assert "s2" in win._kept_session_tabs
+    assert not _is_deleted(b_cards[0]), "另一运行中会话的驻留卡被误销毁"
+
+
+def test_restore_kept_running_session_passes_stream_snapshot(win):
+    _attach_running_backend(win, {"s1"})
+    snapshot = [{"role": "assistant", "content": "前半"}]
+    win._capture_kept_stream_snapshot = MagicMock(return_value=snapshot)
+    _make_cards(win, 1)
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab() is True
+
+    assert win._restore_kept_session("s1") is True
+    assert win._pending_kept_restore is not None
+    assert win._pending_kept_restore.get("stream_snapshot") == snapshot
+
+
+def test_restore_rejected_when_run_state_changed(win):
+    """驻留期间运行态变了（后台结束/久置后重新开跑）：不复用失真卡片树"""
+    _attach_running_backend(win, {"s1"})
+    win._capture_kept_stream_snapshot = MagicMock(return_value=None)
+    cards = _make_cards(win, 1)
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab() is True
+
+    _attach_running_backend(win, set())  # 后台结束：pin 判据转为不运行
+    assert win._restore_kept_session("s1") is False
+    assert "s1" not in win._kept_session_tabs
+    assert cards[0].parent() is None, "失真驻留卡未走销毁链"
+
+
+def test_retire_running_kept_after_background_finish(monkeypatch, win):
+    monkeypatch.delenv("DRIFOX_TAB_KEEP_SECS", raising=False)
+    _attach_running_backend(win, {"s1"})
+    win._capture_kept_stream_snapshot = MagicMock(return_value=None)
+    _make_cards(win, 1)
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab() is True
+
+    _attach_running_backend(win, set())
+    win._retire_kept_running_if_idle("s1")
+    assert "s1" not in win._kept_session_tabs
+
+
+def test_retire_running_kept_converts_to_normal_lru_when_keep_enabled(monkeypatch, win):
+    """运行结束后仍开 keep：转普通 LRU（单槽 + 过期计时），不再无期限常驻"""
+    monkeypatch.setenv("DRIFOX_TAB_KEEP_SECS", "30")
+    _attach_running_backend(win, {"s1"})
+    win._capture_kept_stream_snapshot = MagicMock(return_value=None)
+    _make_cards(win, 1)
+    win._displayed_session_id = "s1"
+    assert win._keep_previous_session_tab() is True
+    entry = win._kept_session_tabs["s1"]
+    assert entry["running"] is True and entry["timer"] is None
+
+    _attach_running_backend(win, set())
+    win._retire_kept_running_if_idle("s1")
+    assert entry["running"] is False
+    assert entry["timer"] is not None and entry["timer"].isActive()
+    assert "s1" in win._kept_session_tabs
+
+
+def test_reconcile_restored_kept_batches_keeps_prefix_and_rebuilds_tail(win):
+    """驻留期间后台新增/更新尾段：前缀卡片保留，只销毁并重建变化尾段"""
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import QCoreApplication, QEvent
+
+    win._batch_placeholders = {}
+    win._batch_placeholder_overhead = {}
+    win._initial_visible_batch_count = 12
+    win._visible_batch_start = 0
+    win._visible_batch_end = 4
+    cards = _make_cards(win, 4, prefix="R")
+    old = [
+        [{"role": "user", "content": "q1", "params": {}}],
+        [{"role": "assistant", "content": "a1"}],
+        [{"role": "user", "content": "q2", "params": {}}],
+        [{"role": "assistant", "content": "partial"}],
+    ]
+    win._message_batch = old
+    session = SimpleNamespace(
+        session_id="s1",
+        messages=old[0] + old[1] + old[2] + [{"role": "assistant", "content": "partial more"}],
+    )
+    win.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    win._build_user_prefix_cache = MagicMock()
+    win._refresh_all_cards_round_index = MagicMock()
+    win._render_message_to_card = MagicMock()
+
+    assert win._reconcile_restored_kept_batches("s1") is True
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    # 前 3 批保持不变；第 4 批旧卡销毁，仅新尾段交渲染
+    assert not _is_deleted(cards[0]) and not _is_deleted(cards[1]) and not _is_deleted(cards[2])
+    assert win._batch_cards[0] is not None and win._batch_cards[2] is not None
+    assert win._batch_cards[3] is None
+    assert _is_deleted(cards[3])
+    assert win._message_batch[3] == [{"role": "assistant", "content": "partial more"}]
+    win._render_message_to_card.assert_called_once_with(win._message_batch[3:], batch_offset=3)
+
+
+def test_running_tail_batch_kept_when_background_adds_reply_batch(win):
+    """运行中会话后台补出助手批次：驻留流式卡原位挂到尾批次，不重建卡片"""
+    from types import SimpleNamespace
+
+    win._batch_placeholders = {}
+    win._batch_placeholder_overhead = {}
+    win._initial_visible_batch_count = 12
+    win._visible_batch_start = 0
+    win._visible_batch_end = 1
+    win._batch_cards = [[]]
+    win._message_batch = [[{"role": "user", "content": "q1", "params": {}}]]
+    user_card = QWidget()
+    active_card = QWidget()
+    active_card.role = "assistant"
+    win.chat_layout.addWidget(user_card)
+    session = SimpleNamespace(
+        session_id="s1",
+        messages=[
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "partial", "_partial": True},
+        ],
+    )
+    win.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    win._build_user_prefix_cache = MagicMock()
+    win._refresh_all_cards_round_index = MagicMock()
+    win._render_message_to_card = MagicMock()
+
+    changed = win._reconcile_restored_kept_batches(
+        "s1", {"running": True, "active_card": active_card}
+    )
+    assert changed is False
+    assert len(win._message_batch) == 2
+    assert win._batch_cards[1] == [active_card]
+    assert active_card._message_index == 1
+    win._render_message_to_card.assert_not_called()
+
+
+def test_running_tail_same_length_content_change_keeps_card(win):
+    """运行中回合尾批次内容增长：原地保留助手卡与批次槽，只换数据"""
+    from types import SimpleNamespace
+
+    win._batch_placeholders = {}
+    win._batch_placeholder_overhead = {}
+    user_card = QWidget()
+    assistant_card = QWidget()
+    win.chat_layout.addWidget(user_card)
+    win.chat_layout.addWidget(assistant_card)
+    win._batch_cards = [[user_card], [assistant_card]]
+    win._message_batch = [
+        [{"role": "user", "content": "q1", "params": {}}],
+        [{"role": "assistant", "content": "partial"}],
+    ]
+    session = SimpleNamespace(
+        session_id="s1",
+        messages=[
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "partial more"},
+        ],
+    )
+    win.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    win._build_user_prefix_cache = MagicMock()
+    win._refresh_all_cards_round_index = MagicMock()
+    win._render_message_to_card = MagicMock()
+
+    changed = win._reconcile_restored_kept_batches("s1", {"running": True, "active_card": None})
+    assert changed is False
+    assert win._message_batch[-1][0]["content"] == "partial more"
+    assert win._batch_cards[1] == [assistant_card]
+    assert not _is_deleted(assistant_card)
+    win._render_message_to_card.assert_not_called()
+
+
+def test_round_delta_ops_append_only_and_fallback():
+    from app.main_widget import _round_delta_ops
+
+    prev = [{"role": "assistant", "content": "前半", "reasoning_content": "想"}]
+    nxt = [{"role": "assistant", "content": "前半后段", "reasoning_content": "想法"}]
+    assert _round_delta_ops(prev, nxt) == [("reasoning", "法", False), ("content", "后段")]
+    # 非前缀增长 → 不能安全追加
+    assert _round_delta_ops(prev, [{"role": "assistant", "content": "别的内容"}]) is None
+    # 快照之后新增工具消息 → 工具追加动作
+    tool = {"role": "tool", "name": "bash", "content": "done", "tool_call_id": "t1"}
+    assert _round_delta_ops(prev, prev + [tool]) == [("tool", tool)]
+
+
+def test_apply_round_delta_appends_only_tail():
+    from app.main_widget import _apply_round_delta_to_card
+
+    card = MagicMock()
+    card._content_data = [{"type": "text", "text": "前半"}]
+    prev = [{"role": "assistant", "content": "前半", "reasoning_content": ""}]
+    nxt = [{"role": "assistant", "content": "前半后段", "reasoning_content": ""}]
+    assert _apply_round_delta_to_card(card, prev, nxt) is True
+    card.set_content.assert_not_called()
+    card.update_content.assert_called_once_with("后段")
+
+
+def test_apply_round_delta_falls_back_when_card_lags_snapshot():
+    from app.main_widget import _apply_round_delta_to_card
+
+    card = MagicMock()
+    card._content_data = [{"type": "text", "text": "前半"}]
+    prev = [{"role": "assistant", "content": "前半后半", "reasoning_content": ""}]
+    nxt = [{"role": "assistant", "content": "前半后半尾", "reasoning_content": ""}]
+    assert _apply_round_delta_to_card(card, prev, nxt) is False
+    card.update_content.assert_not_called()

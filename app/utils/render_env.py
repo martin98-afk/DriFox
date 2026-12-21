@@ -37,6 +37,8 @@ def apply_render_env(config_path) -> dict:
     render = _read_render_group(config_path)
     settings = compute_settings(render)
     _APPLIED.update(settings)
+    if sys.platform == "darwin" and render.get("RenderBackend") in ("software", "software_gl", "swiftshader"):
+        _set_default_env("DRIFOX_SERVO_SHARED_TEXTURE", "0")
     if sys.platform == "win32":
         if render.get("RenderBackend") in ("software", "swiftshader"):
             _set_default_env("DRIFOX_SERVO_GRAPHICS", "warp")

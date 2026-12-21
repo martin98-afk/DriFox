@@ -216,6 +216,12 @@ def test_panel_emits_height_on_data_change(panel):
     assert len(hits) >= 3
 
 
+def test_completed_row_can_show_delivery_status(panel):
+    panel.show_completed_task("t1", "coder", "任务")
+    panel.set_task_delivery_status("t1", "已自动投递")
+    assert panel._rows["t1"].status_hint() == "已自动投递"
+
+
 # ──────────────────── 主题着色 ────────────────────
 
 
@@ -346,6 +352,7 @@ class _FakeHost(QObject):
         self.subagent.managers[window_id] = manager
         self.entered = self.subagent.entered
         self.stopped = self.subagent.stopped
+        self.backend = None
 
 
 @pytest.fixture()
@@ -366,7 +373,7 @@ def bridge_env(fresh_registry, card):
     fresh_registry.register_card_inline_panel("system-subagent", PANEL_ID, SubAgentRunPanel)
 
     bridge = SubAgentRunBridge(fresh_registry, host.subagent)
-    bridge._sync_windows()
+    bridge.start()
     yield bridge, fresh_registry, host, manager, card
     bridge.stop()
     bridge.deleteLater()
@@ -486,6 +493,19 @@ def test_bridge_forwards_row_actions(bridge_env):
     assert host.stopped == ["t1"]
 
 
+def test_history_hydrated_panel_forwards_enter_session(bridge_env):
+    """会话重载回填创建的面板（不经运行态投影）点「进入会话」也要转发到宿主。"""
+    bridge, _reg, host, manager, card = bridge_env
+    # 历史回填路径：ensure_inline_panel 直接建面板 → restore_items 补完成行
+    panel = card.ensure_inline_panel(PANEL_ID, collapsed=True)
+    assert panel is not None
+    panel.restore_items([{"task_id": "t1", "agent_name": "coder", "description": "历史任务"}])
+
+    panel._rows["t1"].enter_session_requested.emit("t1")
+
+    assert host.entered == [("t1", "coder")]
+
+
 def test_bridge_stop_detaches_manager(bridge_env):
     bridge, reg, host, manager, card = bridge_env
     manager._running_tasks["t1"] = _FakeExecutor("coder", "写代码")
@@ -510,7 +530,7 @@ def test_bridge_keeps_windows_isolated(fresh_registry, qapp):
     fresh_registry.register_card_inline_panel("system-subagent", PANEL_ID, SubAgentRunPanel)
 
     bridge = SubAgentRunBridge(fresh_registry, sub)
-    bridge._sync_windows()
+    bridge.start()
     try:
         mgr1._running_tasks["t1"] = _FakeExecutor("coder", "窗口一")
         mgr1.task_started.emit("t1", "coder", "窗口一")
@@ -526,6 +546,104 @@ def test_bridge_keeps_windows_isolated(fresh_registry, qapp):
         card1.deleteLater()
         card2.deleteLater()
 
+
+class _FakeBackend:
+    """最小 backend：只提供 UI 绑定会话 id（run_bridge 会话校验用）。"""
+
+    def __init__(self, session_id: str):
+        self._ui_session_id = session_id
+
+    def get_current_session(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(session_id=self._ui_session_id)
+
+def test_bridge_does_not_migrate_rows_across_sessions(bridge_env, qapp):
+    """切到别的会话后，工具事件不得把行挂到新会话卡片，也不得摘除原会话面板。"""
+    bridge, _reg, host, manager, card = bridge_env
+    host.backend = _FakeBackend("sess-A")
+    executor = _FakeExecutor("coder", "写代码")
+    executor._task_session_id = "sess-A"
+    manager._running_tasks["t1"] = executor
+    manager.task_started.emit("t1", "coder", "写代码")
+    assert card.get_inline_panel(PANEL_ID).has_task("t1") is True
+
+    from app.widgets.message_card import MessageCard
+
+    other_card = MessageCard(role="assistant")
+    host._current_assistant_card = other_card
+    host.backend._ui_session_id = "sess-B"
+
+    executor.tool_call_started.emit("t1", "read_file", {})
+    bridge._on_tool_call("w1", "t1")
+
+    assert other_card.get_inline_panel(PANEL_ID) is None, "别的会话卡片上不得出现子代理面板"
+    assert card.get_inline_panel(PANEL_ID) is not None, "原会话卡片上的面板不得被摘除"
+    assert card.get_inline_panel(PANEL_ID).has_task("t1") is True
+    other_card.deleteLater()
+
+def test_bridge_skips_projection_for_background_session_task(bridge_env):
+    """后台会话派发的任务：窗口当前是别的会话时不挂到当前卡片上。"""
+    bridge, _reg, host, manager, card = bridge_env
+    host.backend = _FakeBackend("sess-B")
+    executor = _FakeExecutor("coder", "后台任务")
+    executor._task_session_id = "sess-A"
+    manager._running_tasks["t1"] = executor
+    manager.task_started.emit("t1", "coder", "后台任务")
+
+    assert card.get_inline_panel(PANEL_ID) is None, "后台会话的子代理不得显示在当前会话卡片上"
+
+def test_bridge_defers_finish_across_sessions_and_flushes_on_return(bridge_env, qapp):
+    """跨会话完成：完成态挂起，切回任务所属会话后心跳补投影收尾。"""
+    bridge, _reg, host, manager, card = bridge_env
+    host.backend = _FakeBackend("sess-A")
+    executor = _FakeExecutor("coder", "写代码")
+    executor._task_session_id = "sess-A"
+    manager._running_tasks["t1"] = executor
+    manager.task_started.emit("t1", "coder", "写代码")
+    panel = card.get_inline_panel(PANEL_ID)
+
+    from app.widgets.message_card import MessageCard
+
+    other_card = MessageCard(role="assistant")
+    host._current_assistant_card = other_card
+    host.backend._ui_session_id = "sess-B"
+
+    manager._finished_tasks["t1"] = {"error": ""}
+    manager._running_tasks.pop("t1")
+    manager.task_finished.emit("t1", "结果")
+
+    assert other_card.get_inline_panel(PANEL_ID) is None
+    assert panel._rows["t1"].is_running is True, "跨会话完成时原会话行暂不更新"
+    assert "t1" in bridge._tasks, "完成态保留待切回补投影"
+
+    # 切回原会话：心跳补投影把完成态补到面板
+    host._current_assistant_card = card
+    host.backend._ui_session_id = "sess-A"
+    bridge._sync_windows()
+
+    assert panel._rows["t1"].is_running is False
+    assert "t1" not in bridge._tasks
+    other_card.deleteLater()
+
+def test_bridge_still_migrates_within_same_session(bridge_env, qapp):
+    """同会话内换卡（新 assistant 卡片）仍正常迁移，会话校验不误伤。"""
+    bridge, _reg, host, manager, card = bridge_env
+    host.backend = _FakeBackend("sess-A")
+    executor = _FakeExecutor("coder", "写代码")
+    executor._task_session_id = "sess-A"
+    manager._running_tasks["t1"] = executor
+    manager.task_started.emit("t1", "coder", "写代码")
+
+    from app.widgets.message_card import MessageCard
+
+    new_card = MessageCard(role="assistant")
+    host._current_assistant_card = new_card
+    bridge._on_tool_call("w1", "t1")
+
+    assert card.get_inline_panel(PANEL_ID) is None
+    assert new_card.get_inline_panel(PANEL_ID).has_task("t1") is True
+    new_card.deleteLater()
 
 # ──────────────────── 插件入口 ────────────────────
 

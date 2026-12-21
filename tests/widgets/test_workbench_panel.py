@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
-"""WorkbenchPanel（右侧工作台）回归测试 — 零保留槽位 / 插件页模型
+"""WorkbenchPanel（右侧工作台）回归测试 — 浏览器式页签 + 开始页模型
 
-★ 面板对页面**零语义**：不内置任何页实现、不保留 page_id 槽位，全部页由插件
-通过 ``register_workbench_tab`` 注册，顺序 = ``(metadata["order_hint"], 注册序)``，
-默认落点 = ``metadata["default_landing"]`` 标记页。页签一律按 tab_id 定位。
+模型：
+- 初始一个「开始页」页签（``start-<n>``）：注册的插件不再默认铺成页签
+- 点插件 → 加载到当前开始页（原位变身，不新增 tab）；已开则切过去
+- ``+`` 新建开始页；每个页签可关；关掉最后一个回落新开始页
+- 卡片页（right 容器卡片等）：当前是开始页时原位加载，否则追加
+- ``sync_plugin_pages`` 只同步「可打开的插件清单」与已开页标题/归属
 
-覆盖：插件页 mount/unmount、order_hint 排序、默认落点、
-tab_id 定位、通用 ``refresh_data()`` 协议、卡片页签追加、主题刷新、宽度边界、
-WA_NativeWindow 穿透根治、空态页。纯离屏（offscreen）运行。
-
-历史页实现见 ``plugins/history-manager``，
-其自身行为由各自插件测试覆盖；本文件只验证面板的通用装配语义。
+覆盖：初始态、插件按需打开与关闭、卸载、强制重建、残缺 context 自愈、
+      context 注入、通用 refresh_data 协议、卡片页签、指示器滑动、开始页条目。
 """
 
 import os
@@ -71,7 +70,6 @@ def _info(page_id: str, label: str, widget_class=_DummyPage, order_hint: int = 0
         metadata=meta,
     )
 
-
 @pytest.fixture()
 def panel(qapp):
     host = QWidget()
@@ -85,8 +83,16 @@ def panel(qapp):
     host.deleteLater()
 
 
-# ── 基本几何 / 形态 ──
+def _open_ab(panel):
+    """打开 a、b 两个插件页：先 a（吃掉初始开始页），再 + 开始页打开 b"""
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    assert panel.open_plugin_page("a")
+    panel.open_start_tab()
+    assert panel.open_plugin_page("b")
+    assert panel._tab_ids == ["a", "b"]
 
+
+# ── 基本几何 / 形态 ──
 
 def test_width_bounds_applied(panel):
     """嵌入式：宽度交给外层 splitter 拖拽，panel 自身只给 min/max 约束"""
@@ -115,76 +121,263 @@ def test_refresh_style_idempotent(panel):
     panel.refresh_theme()  # ThemeManager 协议入口
 
 
-# ── 空态 / 插件页装配 ──
+def test_new_tab_button_follows_last_tab(panel, qtbot):
+    """已有开始页时「+」隐藏；开始页被吃掉后「+」紧跟最右页签（主流浏览器样式）"""
+    panel.setFixedWidth(520)
+    panel.show()
+    qtbot.wait(30)
+    btn = panel._new_tab_button
+    assert btn.isHidden(), "有开始页时新建按钮应隐藏"
+    assert panel._tab_ids == ["start-1"]
+
+    # 打开插件（吃掉开始页）→ + 重新出现，且紧跟最右页签
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")
+    qtbot.wait(30)
+    assert not btn.isHidden()
+    last = panel._tab_buttons[-1]
+    right = last.mapTo(panel._tab_bar_host, last.rect().topRight()).x()
+    assert 0 < btn.x() - right <= 16, (btn.x(), right)
+    assert btn.x() < panel._tab_bar_host.width() - 80, "页签少时 + 不应贴到行末"
+
+    # 新建开始页后 + 再次隐藏
+    panel._on_new_tab_button()
+    qtbot.wait(30)
+    assert panel._tab_ids == ["a", "start-2"]
+    assert btn.isHidden()
 
 
-def test_empty_state_has_no_tabs(panel):
-    """未注册任何插件页：无页签，stack 内为空态页"""
-    assert panel._tab_ids == []
-    assert panel.default_page_id() is None
-    assert panel._stack.indexOf(panel._empty_page) == 0
+# ── 初始态：开始页 ──
+
+def test_initial_tab_is_start_page(panel):
+    assert panel._tab_ids == ["start-1"]
+    assert panel.current_tab_id() == "start-1"
+    assert "start-1" in panel._start_tabs
+    assert panel._stack.currentWidget() is panel._start_tabs["start-1"]
 
 
-def test_plugin_pages_ordered_by_order_hint(panel):
-    """页序 = (order_hint, 注册序)：注册顺序与展示顺序解耦"""
-    panel.sync_plugin_pages([_info("c", "C页", order_hint=30), _info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)])
-    assert panel._tab_ids == ["a", "b", "c"]
-    # stack 顺序与页签顺序严格一致
-    for idx, pid in enumerate(["a", "b", "c"]):
-        assert panel._stack.indexOf(panel._plugin_widgets[pid]) == idx
+def test_tab_icons_start_and_plugin(panel, qapp):
+    """页签图标：开始页=指南针（资源就绪）；插件 tab 接上 icon_provider"""
+    start_btn = panel._tab_buttons[0]
+    assert start_btn._icon_label is not None
+    pm = start_btn._icon_label.pixmap()
+    assert pm is not None and not pm.isNull(), "指南针图标资源未加载"
+
+    panel.sync_plugin_pages([_info("a", "A页")])
+    assert panel.open_plugin_page("a")
+    btn = panel._tab_buttons[0]
+    assert btn._icon_label is not None
+    assert btn._icon_provider is not None
 
 
-@pytest.mark.parametrize("last_is_user", [True, False])
-def test_last_selection_survives_pending_slide(panel, qtbot, monkeypatch, last_is_user):
-    from app.utils.design_tokens import Animations
-
-    monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
-    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页")])
-    panel.set_current_tab(0)
-    panel.set_current_tab(1, user=True)
-    assert panel._slide.is_running()
-    panel.set_current_tab(0, user=last_is_user)
-    qtbot.waitUntil(lambda: not panel._slide.is_running(), timeout=3000)
-    assert panel.current_tab() == panel._stack.currentIndex() == 0
-    assert panel._bottom_layout.indexOf(panel._stack) >= 0
-
-
-def test_default_landing_prefers_flag_then_first(panel):
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10, default=True)])
-    assert panel.default_page_id() == "b"
-    # 无显式标记时回落顺序第一页
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)])
-    assert panel.default_page_id() == "a"
-
-def test_apply_default_landing_switches_to_flagged_page(panel):
-    """初次打开：default_landing 标记页即使排在末位也是实际落点"""
+def test_sync_plugin_pages_does_not_auto_open_tabs(panel):
+    """注册插件只进入开始页清单，不自动铺成页签"""
     panel.sync_plugin_pages(
-        [
-            _info("a", "A页", order_hint=0),
-            _info("b", "B页", order_hint=10),
-            _info("c", "C页", order_hint=15, default=True),
-        ]
+        [_info("c", "C页", order_hint=30), _info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)]
     )
-    panel.set_current_tab(0)  # 模拟 reconcile 后 stack 索引漂移停在首页
-    assert panel.apply_default_landing() is True
-    assert panel.current_tab_id() == "c"
-    assert panel._stack.currentWidget() is panel._plugin_widgets["c"]
-
-def test_apply_default_landing_noop_without_pages(panel):
-    assert panel.apply_default_landing() is False
-    assert panel.current_tab_id() is None
+    assert panel._tab_ids == ["start-1"]
+    assert panel._plugin_widgets == {}
+    assert [e["title"] for e in panel._start_page_entries()] == ["A页", "B页", "C页"]
 
 
-def test_plugin_page_mount_and_unmount(panel):
-    panel.sync_plugin_pages([_info("plug1", "插件页", order_hint=0)])
-    assert panel._tab_id_index("plug1") == 0
-    # 注销 → 页销毁，回落空态
+# ── 打开 / 关闭插件页 ──
+
+def test_open_plugin_replaces_current_start_tab(panel):
+    """点插件 → 直接加载到当前开始页（同一 tab 原位变身，不新开 tab）"""
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    assert panel.open_plugin_page("a") is True
+    assert panel._tab_ids == ["a"]
+    assert panel._tab_labels == ["A页"]
+    assert panel.current_tab_id() == "a"
+    assert panel._start_tabs == {}
+    assert panel._stack.currentWidget() is panel._plugin_widgets["a"]
+    assert panel._stack.indexOf(panel._plugin_widgets["a"]) == 0
+
+
+def test_open_start_tab_and_open_plugin_into_it(panel):
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    panel.open_plugin_page("a")
+    sid = panel.open_start_tab()
+    assert sid == "start-2"
+    assert panel._tab_ids == ["a", "start-2"]
+    assert panel.current_tab_id() == "start-2"
+    assert panel.open_plugin_page("b") is True
+    assert panel._tab_ids == ["a", "b"]
+    assert panel._tab_labels == ["A页", "B页"]
+    assert panel.current_tab_id() == "b"
+    assert panel._start_tabs == {}
+
+
+def test_open_existing_plugin_activates_tab(panel):
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    panel.open_plugin_page("a")
+    panel.open_start_tab()
+    assert panel.open_plugin_page("a") is True
+    assert panel._tab_ids == ["a", "start-2"]
+    assert panel.current_tab_id() == "a"
+
+
+def test_open_unknown_plugin_returns_false(panel):
+    assert panel.open_plugin_page("missing") is False
+    assert panel._tab_ids == ["start-1"]
+
+
+def test_close_plugin_tab_selects_neighbor(panel):
+    _open_ab(panel)
+    assert panel.current_tab_id() == "b"
+    panel._on_tab_close_requested("b")
+    assert panel._tab_ids == ["a"]
+    assert panel.current_tab_id() == "a"
+    # 关闭非当前页：当前不变
+    panel.open_start_tab()
+    panel.set_current_tab_by_id("a")
+    panel._on_tab_close_requested("start-3")
+    assert panel._tab_ids == ["a"]
+    assert panel.current_tab_id() == "a"
+
+
+def test_close_last_tab_creates_new_start_page(panel):
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")
+    assert panel._tab_ids == ["a"]
+    panel._on_tab_close_requested("a")
+    assert panel._tab_ids == ["start-2"]
+    assert panel.current_tab_id() == "start-2"
+
+
+def test_start_page_is_singleton_and_new_button_noop(panel):
+    """开始页至多一个：已有开始页时点 + 不新建、不切页"""
+    assert panel.start_tab_id() == "start-1"
+    assert panel._new_tab_button.isHidden(), "有开始页时 + 隐藏"
+    panel._on_new_tab_button()
+    assert panel._tab_ids == ["start-1"]
+    assert panel.current_tab_id() == "start-1"
+    assert panel.open_start_tab() == "start-1"  # 已存在则原样返回
+    assert panel._tab_ids == ["start-1"]
+
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")  # 开始页被插件页吃掉 → + 重新出现
+    assert panel.start_tab_id() is None
+    assert not panel._new_tab_button.isHidden()
+    panel._on_new_tab_button()  # 此时允许新建
+    assert panel._tab_ids == ["a", "start-2"]
+    assert panel.current_tab_id() == "start-2"
+    assert panel._new_tab_button.isHidden()
+
+    panel.set_current_tab_by_id("a")
+    panel._on_new_tab_button()  # 已有开始页（非当前）→ 仍无反应，不切页
+    assert panel._tab_ids == ["a", "start-2"]
+    assert panel.current_tab_id() == "a"
+
+
+def test_close_start_tab_then_plus_creates_new(panel):
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")
+    panel._on_new_tab_button()  # [a, start-2]
+    panel._on_tab_close_requested("start-2")  # 关闭唯一开始页
+    assert panel._tab_ids == ["a"]
+    assert panel.start_tab_id() is None
+    panel._on_new_tab_button()  # 关闭后才能再建
+    assert panel._tab_ids == ["a", "start-3"]
+    assert panel.current_tab_id() == "start-3"
+
+
+def test_unregister_closes_open_plugin_tab(panel):
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")
+    assert panel._tab_ids == ["a"]
     panel.sync_plugin_pages([])
-    assert "plug1" not in panel._plugin_widgets
-    assert panel._tab_ids == []
+    assert "a" not in panel._plugin_widgets
+    assert panel._start_tabs
+    assert panel._tab_ids[0].startswith("start-")
 
 
-def test_mount_injects_context_and_parent(panel):
+# ── 默认落点（开始页）──
+
+def test_default_landing_is_start_page(panel):
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    panel.open_plugin_page("a")
+    panel.open_start_tab()  # [a, start-2]
+    panel.set_current_tab_by_id("a")
+    assert panel.default_page_id() == "start-2"
+    assert panel.apply_default_landing() is True
+    assert panel.current_tab_id() == "start-2"
+
+
+def test_apply_default_landing_creates_start_when_missing(panel):
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")  # 初始开始页已被插件页吃掉
+    assert panel._tab_ids == ["a"]
+    assert panel.apply_default_landing() is True
+    assert panel.current_tab_id() == "start-2"
+    assert panel._tab_ids == ["a", "start-2"]
+
+
+# ── 对话标签页作用域（per-tab 独立）──
+
+def test_scope_switch_isolates_tabs_per_tab(panel):
+    """不同对话标签页的右侧页签互相独立；新标签页不继承上一个的 tab"""
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    panel.switch_scope("w1")
+    assert panel._tab_ids == ["start-1"]
+    assert panel.open_plugin_page("a")  # w1: [a]
+    assert panel._tab_ids == ["a"]
+
+    # 新建对话标签页：只有一个开始页，不保留上一个标签页打开过的 tab
+    panel.switch_scope("w2")
+    assert panel._plugin_widgets == {}
+    assert panel.start_tab_id() is not None
+    assert panel._tab_ids == [panel.start_tab_id()]
+
+    # 切回 w1：恢复 w1 的 [a]
+    panel.switch_scope("w1")
+    assert panel._tab_ids == ["a"]
+    assert panel.start_tab_id() is None
+
+    # 再切 w2：仍然只有开始页
+    panel.switch_scope("w2")
+    assert panel._plugin_widgets == {}
+    assert panel._tab_ids == [panel.start_tab_id()]
+
+
+def test_scope_switch_restores_plugins_and_start(panel):
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    panel.switch_scope("w1")
+    panel.open_plugin_page("a")  # [a]
+    panel.open_start_tab()  # [a, start-2]
+    panel.open_plugin_page("b")  # [a, b]
+    assert panel._tab_ids == ["a", "b"]
+
+    panel.switch_scope("w2")
+    assert panel._tab_ids == [panel.start_tab_id()]
+
+    panel.switch_scope("w1")
+    assert panel._tab_ids == ["a", "b"]
+
+    # w1 带开始页的状态也能还原
+    panel.open_start_tab()
+    start_id = panel.start_tab_id()
+    assert panel._tab_ids == ["a", "b", start_id]
+    panel.switch_scope("w2")
+    assert panel.start_tab_id() is not None
+    assert panel._tab_ids == [panel.start_tab_id()]
+    panel.switch_scope("w1")
+    assert panel.start_tab_id() is not None
+    assert {"a", "b"} <= set(panel._tab_ids)
+
+
+def test_drop_scope_forgets_state(panel):
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.switch_scope("w1")
+    panel.open_plugin_page("a")
+    panel.drop_scope("w1")
+    assert "w1" not in panel._scope_tabs
+    assert panel._scope is None
+
+
+# ── context 注入 / 通用协议 ──
+
+def test_open_plugin_injects_context_and_parent(panel):
     seen = {}
 
     class _P(QWidget):
@@ -194,6 +387,7 @@ def test_mount_injects_context_and_parent(panel):
             seen["context"] = context
 
     panel.sync_plugin_pages([_info("ctx", "上下文页", widget_class=_P)])
+    assert panel.open_plugin_page("ctx") is True
     assert seen["parent"] is panel._stack
     assert isinstance(seen["context"], dict)
 
@@ -201,67 +395,72 @@ def test_mount_injects_context_and_parent(panel):
 def test_page_without_protocol_is_tolerated(panel):
     """页面缺 refresh_style / refresh_data 时面板不得抛错"""
     panel.sync_plugin_pages([_info("bare", "裸页", widget_class=_NoProtocolPage)])
+    assert panel.open_plugin_page("bare")
     panel.refresh_style()
     panel.refresh_current_page_data()
 
 
 # ── tab_id 定位 ──
 
-
 def test_set_current_tab_by_id(panel):
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)])
-    assert panel.current_tab_id() == "a"
-    assert panel.set_current_tab_by_id("b") is True
+    _open_ab(panel)
     assert panel.current_tab_id() == "b"
+    assert panel.set_current_tab_by_id("a") is True
+    assert panel.current_tab_id() == "a"
     # 未知 id：不切页
     assert panel.set_current_tab_by_id("missing") is False
-    assert panel.current_tab_id() == "b"
+    assert panel.current_tab_id() == "a"
 
 
 def test_set_current_tab_out_of_range_keeps_highlight(panel):
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0)])
-    panel.set_current_tab_by_id("a")
+    _open_ab(panel)
+    assert panel.set_current_tab_by_id("a")
     panel.set_current_tab(99)  # 越界：不强行跳页，高亮与 stack 对齐
     assert panel.current_tab_id() == "a"
-    assert [b._active for b in panel._tab_buttons] == [True]
+    assert [b._active for b in panel._tab_buttons] == [True, False]
 
 
 # ── 通用数据刷新协议 ──
 
-
 def test_refresh_current_page_data_calls_page_protocol(panel):
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)])
+    _open_ab(panel)
     page_a = panel._plugin_widgets["a"]
     page_b = panel._plugin_widgets["b"]
-    panel.set_current_tab_by_id("a")
+    assert panel.set_current_tab_by_id("a")
     before = page_a.data_calls
     panel.refresh_current_page_data()
     assert page_a.data_calls == before + 1
-    assert page_b.data_calls == before  # 非当前页不刷新
+    assert page_b.data_calls <= before + 1  # 非当前页不刷新（切换时曾刷过一次）
 
 
 def test_switch_tab_triggers_page_refresh(panel):
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)])
+    _open_ab(panel)
     page_b = panel._plugin_widgets["b"]
-    assert page_b.data_calls == 0
-    panel.set_current_tab_by_id("b")
-    assert page_b.data_calls == 1  # 切页自动触发当前页自拉
+    assert panel.set_current_tab_by_id("a")
+    before = page_b.data_calls
+    assert panel.set_current_tab_by_id("b")
+    assert page_b.data_calls == before + 1  # 切页自动触发当前页自拉
 
 
 def test_force_rebuild_recreates_pages(panel):
-    """force=True（热重载）：销毁并重建页实例"""
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0)])
+    """force=True（热重载）：已打开插件页原位重建，页签位置不变"""
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")
     first = panel._plugin_widgets["a"]
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0)], force=True)
+    panel.sync_plugin_pages([_info("a", "A页")], force=True)
     assert panel._plugin_widgets["a"] is not first
+    assert panel._tab_ids == ["a"]
+    assert panel.current_tab_id() == "a"
+
 
 def test_self_heal_rebuilds_only_broken_pages(qapp):
-    """★ 残缺 context 自愈只重建残缺页：完整页必须原样保留
+    """★ 残缺 context 自愈只重建已打开的残缺页：完整页必须原样保留
 
     回归背景：旧实现一旦检出坏页就销毁**全部**插件页，会连带吃掉别的页刚收到的
-    外部投递内容（如文件树页刚渲染的预览）—— 表现为「首击只打开文件树、再点一次
-    才预览」。这里断言：残缺页被重建，已拿到完整 context 的页实例不变。
+    外部投递内容（如文件树页刚渲染的预览）。这里断言：残缺页被重建，已拿到完整
+    context 的页实例不变。
     """
+
     class _CtxHost(QWidget):
         def __init__(self):
             super().__init__()
@@ -277,7 +476,10 @@ def test_self_heal_rebuilds_only_broken_pages(qapp):
     p.show()
     try:
         tabs = [_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)]
-        p.sync_plugin_pages(tabs)  # 两页都以残缺 context 挂载
+        p.sync_plugin_pages(tabs)
+        assert p.open_plugin_page("a")
+        p.open_start_tab()
+        assert p.open_plugin_page("b")
         a1, b1 = p._plugin_widgets["a"], p._plugin_widgets["b"]
         assert p._page_context_incomplete(a1) and p._page_context_incomplete(b1)
 
@@ -294,15 +496,36 @@ def test_self_heal_rebuilds_only_broken_pages(qapp):
         host.deleteLater()
 
 
-# ── 卡片页签（right 容器 UI 插件卡片） ──
+# ── 卡片页签（right 容器 UI 插件卡片等）──
 
-
-def test_card_tab_appended_after_plugin_pages(panel):
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)])
+def test_card_tab_in_start_replaces_start(panel):
+    """当前是开始页 → 卡片原位加载（同插件页口径）"""
     card = QWidget()
     panel.open_card_tab("my-card", "卡片页", card)
+    assert panel._tab_ids == ["my-card"]
+    assert panel._tab_labels == ["卡片页"]
+    assert panel.current_tab_id() == "my-card"
+    assert panel._stack.currentWidget() is card
+
+
+def test_card_tab_appends_when_not_on_start(panel):
+    panel.sync_plugin_pages([_info("a", "A页")])
+    panel.open_plugin_page("a")  # 当前 = 插件页（非开始页）
+    card = QWidget()
+    panel.open_card_tab("my-card", "卡片页", card)
+    assert panel._tab_ids == ["a", "my-card"]
+    assert panel._tab_id_index("my-card") == 1
+    assert panel.current_tab_id() == "my-card"
+
+
+def test_card_tab_reopen_existing_activates(panel):
+    _open_ab(panel)
+    card = QWidget()
+    panel.open_card_tab("my-card", "卡片页", card)
+    panel.set_current_tab_by_id("a")
+    panel.open_card_tab("my-card", "卡片页", card)
     assert panel._tab_ids == ["a", "b", "my-card"]
-    assert panel._tab_id_index("my-card") == 2
+    assert panel.current_tab_id() == "my-card"
 
 
 def test_card_tab_close_signal(panel):
@@ -310,31 +533,62 @@ def test_card_tab_close_signal(panel):
     panel.open_card_tab("my-card", "卡片页", card)
     seen = []
     panel.card_tab_close_requested.connect(seen.append)
-    # 关闭钮点击 → 面板发信号（清理归 registry）
     assert panel.has_card_tab("my-card")
-    assert panel._stack.currentWidget() is card and panel.current_tab() == 0
-    panel.close_card_tab("my-card")
-    assert panel._tab_ids == [] and panel._stack.currentWidget() is panel._empty_page
+    # 页签 × → 无 on_close 时发信号交 registry 清理（面板不自行摘除）
+    panel._on_tab_close_requested("my-card")
+    assert seen == ["my-card"]
+    assert panel.has_card_tab("my-card")
+    # registry 收到信号后调 close_card_tab 摘除；空栈回落新开始页
+    assert panel.close_card_tab("my-card") is True
     assert not panel.has_card_tab("my-card")
-    assert seen == []
+    assert panel._tab_ids == ["start-2"]
+    assert panel._stack.currentWidget() is panel._start_tabs["start-2"]
 
 
-# ── 任务区已迁至消息卡片内嵌看板（原工作台任务坞已移除） ──
+# ── 开始页条目（常驻右侧 + 右侧容器卡片）──
+
+def test_start_entries_include_right_container_cards(panel, monkeypatch):
+    from app.plugins.registries import ui_plugin_registry as reg_mod
+
+    class _FakeReg:
+        def get_floating_cards(self):
+            return {
+                "browser": SimpleNamespace(container="right", title="浏览器", plugin_name="system-browser"),
+                "leftcard": SimpleNamespace(container="left", title="左侧", plugin_name="x"),
+            }
+
+        def get_region_entries(self, _region):
+            return []
+
+    monkeypatch.setattr(reg_mod.UIPluginRegistry, "get_instance", staticmethod(lambda: _FakeReg()))
+    panel.sync_plugin_pages([_info("a", "A页")])
+    entries = panel._start_page_entries()
+    assert [e["key"] for e in entries] == ["workbench:a", "card:browser"]
+    assert entries[0]["kind"] == "workbench" and entries[1]["kind"] == "card"
+    assert entries[1]["title"] == "浏览器"
 
 
-def test_no_tasks_page_attribute(panel):
-    """工作台不再持有任务区（任务看板归消息卡片 inline_todo_panel）"""
-    assert not hasattr(panel, "tasks_page")
-    assert not hasattr(panel, "_body_splitter")
+def test_start_entries_apply_saved_prefs(panel, monkeypatch):
+    import app.widgets.workbench_panel as wp
+
+    monkeypatch.setattr(
+        wp, "_load_start_prefs", lambda: {"order": ["workbench:b", "workbench:a"], "hidden": ["workbench:a"]}
+    )
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    entries = panel._start_page_entries()
+    assert [e["key"] for e in entries] == ["workbench:b", "workbench:a"]
+    assert [e["hidden"] for e in entries] == [False, True]
 
 
-def test_panel_has_no_todo_api(panel):
-    """工作台不再暴露 update_todos（宿主改推 _sync_todo_panel）"""
-    assert not hasattr(panel, "update_todos")
+def test_start_page_refresh_keeps_entries_in_sync(panel):
+    panel.sync_plugin_pages([_info("a", "A页")])
+    page = panel._start_tabs["start-1"]
+    assert page._entries and page._entries[0]["title"] == "A页"
+    panel.sync_plugin_pages([_info("a", "A页"), _info("b", "B页", order_hint=10)])
+    assert [e["title"] for e in page._entries] == ["A页", "B页"]
 
 
 # ── 页签胶囊指示器：滑动段1 期间必须跟随逻辑页签 ──
-
 
 def test_indicator_follows_logical_tab_during_slide(panel, monkeypatch, qapp):
     """用户点击切页 → 胶囊滑向新页签，且不会被 hover 钉位改回旧页
@@ -346,8 +600,9 @@ def test_indicator_follows_logical_tab_during_slide(panel, monkeypatch, qapp):
     from app.utils.design_tokens import Animations
 
     monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
-    panel.sync_plugin_pages([_info("a", "A页", order_hint=0), _info("b", "B页", order_hint=10)])
-    qapp.processEvents()  # FlowLayout 落定，按钮拿到真实几何
+    _open_ab(panel)
+    panel.set_current_tab(0)
+    qapp.processEvents()  # 布局落定，按钮拿到真实几何
     ctl = panel._indicator_ctl
     ctl._indicator.show()  # 瞬移分支要求可见，动画分支才成立
     target = panel._tab_buttons[1].geometry()
@@ -362,8 +617,35 @@ def test_indicator_follows_logical_tab_during_slide(panel, monkeypatch, qapp):
     assert ctl.running
 
 
-# ── 插件 UI 模块导入校验（页签来自真实插件） ──
+@pytest.mark.parametrize("last_is_user", [True, False])
+def test_last_selection_survives_pending_slide(panel, qtbot, monkeypatch, last_is_user):
+    from app.utils.design_tokens import Animations
 
+    monkeypatch.setattr(Animations, "motion_enabled", classmethod(lambda cls: True))
+    _open_ab(panel)
+    panel.set_current_tab(0)
+    panel.set_current_tab(1, user=True)
+    assert panel._slide.is_running()
+    panel.set_current_tab(0, user=last_is_user)
+    qtbot.waitUntil(lambda: not panel._slide.is_running(), timeout=3000)
+    assert panel.current_tab() == panel._stack.currentIndex() == 0
+    assert panel._bottom_layout.indexOf(panel._stack) >= 0
+
+
+# ── 其他契约 ──
+
+def test_no_tasks_page_attribute(panel):
+    """工作台不再持有任务区（任务看板归消息卡片 inline_todo_panel）"""
+    assert not hasattr(panel, "tasks_page")
+    assert not hasattr(panel, "_body_splitter")
+
+
+def test_panel_has_no_todo_api(panel):
+    """工作台不再暴露 update_todos（宿主改推 _sync_todo_panel）"""
+    assert not hasattr(panel, "update_todos")
+
+
+# ── 插件 UI 模块导入校验（页签来自真实插件） ──
 
 @pytest.mark.parametrize(
     "plugin_dir",

@@ -1,71 +1,300 @@
 # -*- coding: utf-8 -*-
 """
-右侧工作台浮层（WorkbenchPanel）— 纯悬浮，不挤压窗口内部元素
+右侧工作台（WorkbenchPanel）— 浏览器式页签 + 开始页
 
-形态：TabManagerWindow 的 child widget，几何贴主窗口右侧（标题栏下方），
-不进任何 layout，作为悬浮层由标题栏「右侧边栏」按钮 toggle 显隐。
+形态：TabManagerWindow splitter 的第三格（左 #tabFrame | 中 #chatFrame |
+右 #workbenchFrame），外层套同款圆角矩形容器。
 
-内置区域：无（页签全部由插件注册，见下）
+页签模型（浏览器式）：
+- 面板初始就有一个「开始页」页签（Web 开始页，见 workbench_start_page.py）；
+- 插件页由插件通过
+  ``UIPluginRegistry.register_workbench_tab(plugin_name, page_id, label, widget_class, metadata=...)``
+  注册 —— 注册只进入开始页的插件清单，**不再默认全部铺成页签**；
+- 从开始页点插件：直接加载到当前开始页页签（原位变身为插件页，不新开 tab）；
+- 页签行尾 ``+`` 新建一个开始页；每个页签都可关闭，关掉最后一个回落新开始页；
+- 右侧容器卡片（``register_floating_card(container="right")``）经 open_card_tab
+  打开：当前是开始页时同样原位加载，否则追加新页签。
 
-★ 页面已**完全插件化 · 零保留槽位**：面板不内置任何页实现、不识任何
-page_id 语义，全部页由插件通过
-``UIPluginRegistry.register_workbench_tab(plugin_name, page_id, label, widget_class, metadata=...)``
-注册：
-- ``page_id="file-tree"``           → ``plugins/file-tree/ui/cards.py``（order_hint=15，default_landing）
-- ``page_id="history-manager"``  → 已迁浮动卡，不再注册工作台页
-页序 = ``(metadata["order_hint"], 注册序)``；默认落点页 = ``metadata["default_landing"]``
-标记页，缺省为顺序第一页（仅首次挂载页集合时生效一次，之后保留用户当前页）一个页都没注册时显示空态页。页签一律按 **tab_id**
-定位（``set_current_tab_by_id`` / ``current_tab_id``），宿主不得假设 index。
+页签一律按 **tab_id** 定位（``set_current_tab_by_id`` / ``current_tab_id``）：
+开始页 ``start-<n>`` / 插件页 page_id / 卡片页 card_id。tab 顺序即
+``_tab_order``（与 stack 的 widget 顺序严格一致），不再按 order_hint 排序。
 
 数据由页面**自拉**：面板只提供无参 ``refresh_current_page_data()``（切页 /
 refresh_workbench 时调用），页面自行实现可选协议 ``refresh_data()`` 从
 ``context`` / 活跃窗口取数 —— 面板不承载任何页面专属逻辑、不持有 backend 引用。
 """
 
-from typing import Any, Callable, Dict, List, Optional
+import base64
+import mimetypes
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QCursor
+from PyQt5.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt5.QtGui import QCursor, QIcon
 from PyQt5.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from app.core.infra.project_changed import dispatch_project_changed, is_active_window
-from app.utils.design_tokens import Colors
+from app.utils.design_tokens import Colors, font_size_css, qcolor_from_token
+from app.utils.utils import get_font_family_css
 from loguru import logger
-from app.widgets._workbench_helpers import _EmptyHint
 from app.widgets.custom_title_bar import CustomTabButton, TabIndicatorController
-from app.widgets.flow_layout import FlowLayout
 from app.widgets.slide_tab_animator import SlideTabAnimator
+from app.widgets.workbench_start_page import (
+    WorkbenchStartPage,
+    clear_prefs as _clear_start_prefs,
+    load_prefs as _load_start_prefs,
+    save_prefs as _save_start_prefs,
+)
 
 # ── 尺寸常量 ──
 PANEL_WIDTH_DEFAULT = 480  # 默认宽度（splitter 初始分配用）
 PANEL_WIDTH_MIN = 320  # 拖拽最小宽
 PANEL_WIDTH_MAX = 820  # 拖拽最大宽
+TAB_MAX_WIDTH = 160  # 页签按钮最大宽（超长标题省略，完整文案走 tooltip）
+
+# 开始页页签的标签与 tab_id 前缀（开始页 tab_id = f"start-{n}"）
+_START_TAB_LABEL = "开始页"
+_START_TAB_PREFIX = "start-"
+
+_ICON_URI_CACHE: Dict[Tuple[str, int], str] = {}
 
 
-# 注：_EmptyHint 已迁移到 app.widgets._workbench_helpers 共享模块，
-# 被本模块与各插件工作台页共用。
+def _read_icon_uri(path: Any) -> str:
+    """插件图标文件 → data URI（读取失败返回空串）"""
+    try:
+        p = Path(str(path))
+        if not p.is_file():
+            return ""
+        stat = p.stat()
+        key = (str(p), int(stat.st_mtime_ns))
+        cached = _ICON_URI_CACHE.get(key)
+        if cached is not None:
+            return cached
+        mime = mimetypes.guess_type(p.name)[0] or "image/svg+xml"
+        uri = f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+        if len(_ICON_URI_CACHE) > 256:
+            _ICON_URI_CACHE.clear()
+        _ICON_URI_CACHE[key] = uri
+        return uri
+    except Exception:  # noqa: BLE001 - 图标缺失不阻断开始页
+        return ""
 
 
-class _PagePlaceholder(QWidget):
-    """页签占位页：插件页未注册 / 已卸载时的兜底内容
+def _plugin_icon_uris(plugin_name: str) -> Tuple[bool, str, str, bool]:
+    """插件图标（浅色 / 深色 data URI）。
 
-    插件未加载时显示本占位，避免出现空白页。
+    返回 (has_icon, light, dark, invert)：深浅图标同源文件时 invert=True，
+    JS 在深色主题下给图标反色（否则黑色图标在深色底上看不清）。
     """
+    if not plugin_name:
+        return False, "", "", False
+    try:
+        from app.plugins.managers.plugin_manager import PluginManager
 
-    def __init__(self, text: str = "页面未加载\n\n插件未注册或已卸载", parent=None):
+        info = PluginManager.get_instance().get_plugin(plugin_name)
+    except Exception:  # noqa: BLE001
+        info = None
+    if info is None:
+        return False, "", "", False
+    try:
+        cfg = info.icon_config or {}
+    except Exception:  # noqa: BLE001
+        cfg = {}
+    light_path = cfg.get("light") or cfg.get("dark") or ""
+    dark_path = cfg.get("dark") or cfg.get("light") or ""
+    light = _read_icon_uri(light_path)
+    dark = _read_icon_uri(dark_path)
+    if not light and not dark:
+        return False, "", "", False
+    if not light:
+        light = dark
+    if not dark:
+        dark = light
+    invert = str(light_path) == str(dark_path)
+    return True, light, dark, invert
+
+
+def _plugin_icon_qicon(plugin_name: str) -> QIcon:
+    """插件图标（按当前主题取 light/dark）→ QIcon；不可用返回空 QIcon"""
+    if not plugin_name:
+        return QIcon()
+    try:
+        from app.plugins.managers.plugin_manager import PluginManager
+        from app.utils.theme_manager import theme_manager
+
+        info = PluginManager.get_instance().get_plugin(plugin_name)
+        cfg = (info.icon_config if info is not None else None) or {}
+        theme = "light" if theme_manager.is_light_theme() else "dark"
+        path = cfg.get(theme) or cfg.get("light") or cfg.get("dark") or ""
+        return QIcon(str(path)) if path else QIcon()
+    except Exception:  # noqa: BLE001
+        return QIcon()
+
+
+class _TabScrollArea(QScrollArea):
+    """工作台页签的单行滚动容器。"""
+
+    def wheelEvent(self, event) -> None:
+        bar = self.horizontalScrollBar()
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta and bar.maximum() > 0:
+            bar.setValue(bar.value() - delta)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class _WorkbenchTabMenu(QMenu):
+    """圆角、可滚动的页签菜单，弹出时限制在主窗口客户区内。"""
+
+    _ITEM_HEIGHT = 32
+    _ITEM_PADDING_X = 10
+    _CHECK_SPACING = 6
+    _MIN_WIDTH = 132
+    _MAX_WIDTH = 230
+
+    def __init__(self, parent: QWidget, bounds_widget: QWidget):
         super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self._hint = _EmptyHint(text, self)
-        layout.addWidget(self._hint)
+        self._bounds_widget = bounds_widget
+        self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
 
-    def refresh_style(self) -> None:
-        self._hint.refresh_style()
+        self._scroll = QScrollArea(self)
+        self._scroll.setObjectName("workbenchMoreTabsScroll")
+        self._scroll.setFrameShape(QScrollArea.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._list = QWidget()
+        self._list.setObjectName("workbenchMoreTabsContent")
+        self._list_layout = QVBoxLayout(self._list)
+        self._list_layout.setContentsMargins(0, 0, 0, 0)
+        self._list_layout.setSpacing(2)
+        self._scroll.setWidget(self._list)
+        action = QWidgetAction(self)
+        action.setDefaultWidget(self._scroll)
+        self.addAction(action)
+
+    def _window_bounds(self) -> QRect:
+        host = self._bounds_widget.window()
+        origin = host.mapToGlobal(QPoint(0, 0))
+        bounds = QRect(origin, host.size())
+        bounds.adjust(8, 8, -8, -8)
+        return bounds
+
+    def set_tabs(self, tabs: list[tuple[str, str]], current_index: int, on_selected: Callable[[int], None]) -> None:
+        """更新页签项，并按主窗口可用高度限制内部滚动区。"""
+        while self._list_layout.count():
+            item = self._list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+        rows = []  # (label, check_label, text_label)
+        for index, (tab_id, label) in enumerate(tabs):
+            selected = index == current_index
+            button = QToolButton(self._list)
+            button.setObjectName("workbenchMoreTabsItem")
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            button.setProperty("selected", selected)
+            button.setAccessibleName(label)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setFixedHeight(self._ITEM_HEIGHT)
+
+            # 自排「勾选列 + 文本列」：QToolButton 文本恒居中且 QSS text-align 不生效，
+            # 原先用空格占位的对齐依赖字体等宽，字号放大/正比字体下会错位
+            row = QHBoxLayout(button)
+            row.setContentsMargins(self._ITEM_PADDING_X, 0, self._ITEM_PADDING_X, 0)
+            row.setSpacing(self._CHECK_SPACING)
+            check = QLabel("✓", button)
+            check.setObjectName("workbenchMoreTabsItemCheck")
+            check.setAlignment(Qt.AlignCenter)
+            check.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            row.addWidget(check)
+            text = QLabel(label, button)
+            text.setObjectName("workbenchMoreTabsItemText")
+            text.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            row.addWidget(text, 1)
+
+            button.clicked.connect(lambda _checked=False, idx=index: self._choose(idx, on_selected))
+            self._list_layout.addWidget(button)
+            rows.append((label, check, text))
+
+        self._list_layout.activate()
+
+        # 按内容量宽并受窗口边界夹取：短标签不再顶满固定 230 留出一片空白
+        check_width = 0
+        text_width = 0
+        for label, check, text in rows:
+            check.ensurePolished()
+            text.ensurePolished()
+            check_width = max(check_width, check.fontMetrics().horizontalAdvance("✓"))
+            text_width = max(text_width, text.fontMetrics().horizontalAdvance(label))
+        for _, check, _ in rows:
+            check.setFixedWidth(check_width)
+
+        content_height = self._list_layout.sizeHint().height()
+        bounds = self._window_bounds()
+        max_width = max(1, min(self._MAX_WIDTH, bounds.width() - 20))
+        scroll_height = max(1, min(content_height, bounds.height() - 20))
+        scrollbar_width = 0
+        if content_height > bounds.height() - 20:
+            bar = self._scroll.verticalScrollBar()
+            bar.ensurePolished()
+            scrollbar_width = max(bar.sizeHint().width(), 8)
+        natural_width = (
+            check_width + self._CHECK_SPACING + text_width + 2 * self._ITEM_PADDING_X + scrollbar_width
+        )
+        menu_width = max(min(natural_width, max_width), min(self._MIN_WIDTH, max_width))
+        text_area = menu_width - scrollbar_width - check_width - self._CHECK_SPACING - 2 * self._ITEM_PADDING_X
+        for label, _, text in rows:
+            fm = text.fontMetrics()
+            if fm.horizontalAdvance(label) > text_area:
+                text.setText(fm.elidedText(label, Qt.ElideRight, max(0, text_area)))
+        self._scroll.setFixedSize(menu_width, scroll_height)
+        self._list.setMinimumWidth(0)
+        self.setMaximumSize(bounds.size())
+
+    def _choose(self, index: int, on_selected: Callable[[int], None]) -> None:
+        self.hide()
+        on_selected(index)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        bounds = self._window_bounds()
+        if bounds.width() <= 0 or bounds.height() <= 0:
+            return
+        width = min(self.width(), bounds.width())
+        height = min(self.height(), bounds.height())
+        x = min(max(self.x(), bounds.left()), bounds.right() - width + 1)
+        y = min(max(self.y(), bounds.top()), bounds.bottom() - height + 1)
+        self.setGeometry(x, y, width, height)
 
 
 class WorkbenchPanel(QWidget):
@@ -113,16 +342,23 @@ class WorkbenchPanel(QWidget):
 
         # 任务区已迁至消息卡片内嵌看板（见 app/widgets/inline_todo_panel.py），
         # 面板不再有下半区：内容栈直接吃满整个面板。
-        # 页面账本（由插件注册表 reconcile，见 sync_plugin_pages）
-        # ★ 面板不认任何 page_id 语义、不保留槽位：worktree / artifacts / history
-        #   与其它插件页一视同仁，顺序由 metadata["order_hint"] 决定。
+        # 插件页账本（由插件注册表 reconcile，见 sync_plugin_pages）
+        # ★ 面板不认任何 page_id 语义、不保留槽位：注册只进入开始页的插件清单
+        #   （默认顺序 = (order_hint, 注册序)），不再默认铺成页签。
         self._page_order: List[str] = []
         # 动态卡片 tab（right 容器 UI 插件卡片，见 open_card_tab）
         # {card_id: {"label": str, "widget": QWidget}}；widget 生命周期归 registry 管
         self._card_tabs: Dict[str, Dict[str, Any]] = {}
-        self._default_page_id: Optional[str] = None
-        # 空态页（未注册任何插件页时占位，无对应页签）
-        self._empty_page = _PagePlaceholder(parent=None)
+        # 开始页 tab：{tab_id: WorkbenchStartPage}；tab_id = f"start-{n}"
+        self._start_tabs: Dict[str, QWidget] = {}
+        self._start_seq: int = 0
+        # 页签顺序（tab_id 列表）= QStackedWidget 里 widget 的顺序：
+        # 开始页 start-N / 插件页 page_id / 卡片页 card_id 共用同一命名空间
+        self._tab_order: List[str] = []
+        # per-对话标签页（window_id）独立的页签集合：
+        # {scope: {"plugins": [page_id...], "has_start": bool}}，卡片页签由 registry 的 per-tab 投影另管
+        self._scope_tabs: Dict[str, Dict[str, Any]] = {}
+        self._scope: Optional[str] = None
         # 宿主窗口缓存（见 _host_window：hover 预览期间 window() 会取到浮层）
         self._host_window_ref: Optional[QWidget] = None
         # 页签记忆：None = 面板尚未打开过（首次打开默认第一个页签，之后恢复上次关闭时页签）
@@ -138,22 +374,76 @@ class WorkbenchPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
 
-        # ── 顶部：页签条（右对齐 + 自动换行）──
-        # 旧头部（「工作台」标题 + 刷新/关闭按钮）已按需求移除：
-        # 显隐由标题栏「右侧边栏」开关负责，数据刷新由 refresh_workbench 驱动。
-        tab_bar_host = QWidget(self)
-        tab_bar_host.setObjectName("workbenchTabBarHost")
-        tab_bar_host.setStyleSheet("background: transparent;")
-        # FlowLayout：tab 多时自动折行；AlignRight 整体右对齐（每行独立计算）
-        # 上边距 2：标题栏高度已由宿主单独留空（mac 用 header spacer、其他平台用
-        # 外框上边距），这里再加 8 会叠成双重留白，页签离上方按钮明显过远。
-        self._tab_bar_layout = FlowLayout(
-            tab_bar_host, spacing=2, alignment=Qt.AlignRight, margins=(10, 2, 8, 0)
+        # ── 顶部：单行页签条 + 更多菜单 ──
+        # 页签数量增加时保持固定高度，避免多行换行把内容区向下推。可见页签
+        # 在滚动容器内横向滚动，完整页签集合同时通过右侧「更多」菜单提供。
+        self._tab_bar_host = QWidget(self)
+        self._tab_bar_host.setObjectName("workbenchTabBarHost")
+        self._tab_bar_host.setStyleSheet("background: transparent;")
+        tab_bar = QHBoxLayout(self._tab_bar_host)
+        tab_bar.setContentsMargins(10, 2, 8, 0)
+        tab_bar.setSpacing(4)
+
+        self._tab_scroll = _TabScrollArea(self._tab_bar_host)
+        self._tab_scroll.setObjectName("workbenchTabScroll")
+        self._tab_scroll.setFrameShape(QScrollArea.NoFrame)
+        self._tab_scroll.setWidgetResizable(False)
+        self._tab_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._tab_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._tab_scroll.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._tab_scroll.setFocusPolicy(Qt.NoFocus)
+        self._tab_scroll.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self._tab_host = QWidget(self._tab_scroll)
+        self._tab_host.setObjectName("workbenchTabContent")
+        self._tab_host.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._tab_host.setFixedHeight(CustomTabButton.MAC_HEIGHT)
+        self._tab_bar_layout = QHBoxLayout(self._tab_host)
+        self._tab_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self._tab_bar_layout.setSpacing(2)
+        # 页签拖拽排序：拖动时显示插入指示条，松手写入 _tab_order 并重建页签条
+        self._tab_drag: Optional[Dict[str, Any]] = None
+        self._tab_drop_indicator = QFrame(self._tab_host)
+        self._tab_drop_indicator.setObjectName("workbenchTabDropIndicator")
+        self._tab_drop_indicator.setFixedWidth(3)
+        self._tab_drop_indicator.setStyleSheet(
+            f"background-color: {Colors.TEXT_PRIMARY}; border-radius: 1px;"
         )
-        root.addWidget(tab_bar_host)
-        # 页签滑动指示器：与标题栏顶栏 tab 同款（先于任何按钮创建，天然垫在底层）
+        self._tab_drop_indicator.hide()
+        self._tab_scroll.setWidget(self._tab_host)
+        self._tab_scroll.setFixedHeight(CustomTabButton.MAC_HEIGHT)
+        self._tab_scroll.horizontalScrollBar().valueChanged.connect(self._schedule_tab_hover_sync)
+        tab_bar.addWidget(self._tab_scroll)
+
+        # 新建开始页（浏览器式「+」）：位于页签滚动区与「更多」之间
+        self._new_tab_button = QToolButton(self._tab_bar_host)
+        self._new_tab_button.setObjectName("newWorkbenchTabButton")
+        self._new_tab_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._new_tab_button.setFixedSize(30, CustomTabButton.MAC_HEIGHT)
+        self._new_tab_button.setToolTip("新建开始页")
+        self._new_tab_button.setAccessibleName("新建开始页")
+        self._new_tab_button.clicked.connect(self._on_new_tab_button)
+        tab_bar.addWidget(self._new_tab_button)
+
+        self._more_tabs_button = QToolButton(self._tab_bar_host)
+        self._more_tabs_button.setObjectName("moreTabsButton")
+        # 只保留图标，避免页签较多时把「更多」文字挤进标题栏。
+        self._more_tabs_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._more_tabs_button.setPopupMode(QToolButton.InstantPopup)
+        self._more_tabs_button.setFixedSize(30, CustomTabButton.MAC_HEIGHT)
+        self._more_tabs_button.setToolTip("显示全部页签")
+        self._more_tabs_button.setAccessibleName("更多页签")
+        self._more_tabs_menu = _WorkbenchTabMenu(self._more_tabs_button, self)
+        self._more_tabs_menu.setObjectName("workbenchMoreTabsMenu")
+        self._more_tabs_menu.aboutToShow.connect(self._populate_more_menu)
+        self._more_tabs_button.setMenu(self._more_tabs_menu)
+        self._more_tabs_button.hide()
+        tab_bar.addWidget(self._more_tabs_button)
+        # 剩余空间交给 stretch：「+」紧跟最右侧页签（页签少时不贴行末）
+        tab_bar.addStretch(1)
+        root.addWidget(self._tab_bar_host)
+        # 页签滑动指示器与按钮处在同一滚动坐标系内。
         self._indicator_ctl = TabIndicatorController(
-            tab_bar_host,
+            self._tab_host,
             self,
             lambda: (
                 self._tab_buttons[self._logical_index].geometry()
@@ -185,6 +475,7 @@ class WorkbenchPanel(QWidget):
         self._tab_buttons: List[CustomTabButton] = []
         self._tab_ids: List[str] = []
         self._tab_labels: List[str] = []  # 与 _tab_ids 平行，供 _rebuild_tab_bar 标签变更判定
+        self._tab_icons: List[int] = []  # 与 _tab_ids 平行：图标 cacheKey，图标变化也需重建按钮
 
         # 内容栈：索引 = _page_order 顺序（全部由插件注册），卡片 tab 追加在后
         self._stack = QStackedWidget(self._bottom)
@@ -197,8 +488,6 @@ class WorkbenchPanel(QWidget):
         self._bottom_layout.addWidget(self._stack, 1)
         # 页签切换滑动（长条模型两段式，与标题栏顶栏 tab 同款体验）
         self._slide = SlideTabAnimator(self._stack, self._bottom_layout, self)
-        # 初始无任何插件页 → 先挂空态页（首帧不出现空白无提示）
-        self._sync_empty_page()
 
         root.addWidget(self._bottom, 1)
 
@@ -208,11 +497,10 @@ class WorkbenchPanel(QWidget):
         # 属于谁」，而卸载后该页已从注册表消失，届时查不到归属——必须就地记账。
         self._page_owner: Dict[str, str] = {}
         self._plugin_infos: Dict[str, Any] = {}
-        self._plugin_sig: Optional[tuple] = None
 
         self._rebuild_tab_bar()
-        # 初始默认选中第一个页签（非「默认工作树」特判；当前首个页签恰为工作树）
-        self.set_current_tab(0)
+        # 初始即一个「开始页」页签（浏览器式落地页）：注册的插件不再默认铺成页签
+        self.open_start_tab(activate=True)
         self.refresh_style()
         self._subscribe_project_changed()
 
@@ -250,20 +538,423 @@ class WorkbenchPanel(QWidget):
     def is_panel_visible(self) -> bool:
         return self.isVisible()
 
+    # ── 页签模型（开始页 / 插件页 / 卡片页共用同一 _tab_order）──
+
+    def _remove_widget_from_stack(self, widget: QWidget) -> None:
+        """摘出内容栈：先 hide + 脱父树再 removeWidget（防 WebEngine 类可见态摘除崩溃）"""
+        # 🛡️ 热重载防崩（2026-11-03 crash_20261103_152810）：含 QWebEngineView 的
+        # 页面在可见态被 removeWidget 摘出栈，会同步触发 Chromium 绑定层销毁链
+        # （Qt5WebEngineWidgets.dll 经 ctypes/libffi 读 0x0 → ACCESS_VIOLATION）。
+        # 摘除前先 hide + 脱父树收敛可见性/父子链，再摘出栈；sip 已标记 deleted
+        # 的 wrapper 跳过全部 Qt 侧操作（C++ 析构时 QStackedLayout 自清条目）。
+        from PyQt5 import sip
+
+        try:
+            wrapper_deleted = sip.isdeleted(widget)
+        except Exception:
+            wrapper_deleted = False
+        if wrapper_deleted:
+            return
+        try:
+            if self._stack.indexOf(widget) >= 0:
+                widget.hide()
+                widget.setParent(None)
+                # 脱父树后 QStackedLayout 通常已自清条目，此兜底防实现差异
+                if self._stack.indexOf(widget) >= 0:
+                    self._stack.removeWidget(widget)
+        except RuntimeError:
+            # wrapper 已被并发析构：Qt 侧条目自清，只走上方簿记收尾
+            pass
+
+    def _finalize_tab_removal(self, removed_idx: int, *, user: bool = False) -> None:
+        """tab 移除后的选中收敛：空栈回落新开始页，否则选邻近 tab 并重建页签条"""
+        self._slide.finish_now()
+        if not self._tab_order:
+            self.open_start_tab(activate=True)
+            return
+        old_cur = self._logical_index
+        if old_cur < 0:
+            target = 0
+        elif removed_idx == old_cur:
+            target = min(removed_idx, len(self._tab_order) - 1)
+        elif removed_idx < old_cur:
+            target = old_cur - 1
+        else:
+            target = old_cur
+        target = max(0, min(target, len(self._tab_order) - 1))
+        was_current = removed_idx == old_cur
+        self._logical_index = target
+        self._rebuild_tab_bar()
+        self.set_current_tab(target, user=user and was_current)
+
+    def _append_tab(self, tab_id: str, widget: QWidget) -> None:
+        """把 widget 追加成页签（stack 尾部）"""
+        self._tab_order.append(tab_id)
+        self._stack.addWidget(widget)
+
+    # ── 开始页 tab ──
+
+    def start_tab_id(self) -> Optional[str]:
+        """当前打开的开始页 tab_id（至多一个；没有返回 None）"""
+        for tab_id in self._tab_order:
+            if tab_id in self._start_tabs:
+                return tab_id
+        return None
+
+    def open_start_tab(self, *, activate: bool = True) -> str:
+        """新建「开始页」页签（开始页至多一个：已存在则原样返回，不新建）
+
+        仅在无开始页 tab 时允许创建（初始、+ 按钮、关闭最后一页回落、
+        apply_default_landing 兜底）；已有开始页时「+」不产生任何反应。
+        """
+        existing = self.start_tab_id()
+        if existing is not None:
+            return existing
+        self._start_seq += 1
+        tab_id = f"{_START_TAB_PREFIX}{self._start_seq}"
+        page = WorkbenchStartPage(self._stack)
+        page.pluginRequested.connect(self._on_start_page_plugin_requested)
+        page.webSearchRequested.connect(self._on_start_page_web_search)
+        page.prefsChanged.connect(self._on_start_page_prefs_changed)
+        page.prefsResetRequested.connect(self._on_start_page_prefs_reset)
+        self._start_tabs[tab_id] = page
+        self._slide.finish_now()
+        self._append_tab(tab_id, page)
+        page.set_entries(self._start_page_entries())
+        self._rebuild_tab_bar()
+        if activate:
+            self.set_current_tab(len(self._tab_order) - 1, user=True)
+        return tab_id
+
+    def _on_new_tab_button(self) -> None:
+        # 开始页至多一个：已存在时点「+」不做任何事（不新建也不切页）
+        if self.start_tab_id() is not None:
+            return
+        self._slide.finish_now()
+        self.open_start_tab(activate=True)
+
+    # ── 对话标签页作用域（per-tab 独立页签集合） ──
+
+    def switch_scope(self, scope: Optional[str]) -> None:
+        """切换工作台页签作用域（对话标签页 window_id）
+
+        每个对话标签页独立记忆自己的页签集合（打开了哪些插件页 / 是否有开始页）：
+        切走时快照当前集合，切回时恢复目标集合。新对话标签页首次进入时
+        不继承上一个标签页的打开状态——默认只有一个开始页。
+        （卡片页签由 registry 的 per-tab 投影负责，不在此处理。）
+        """
+        scope = scope or None
+        if scope == self._scope:
+            return
+        if self._scope is not None:
+            self._scope_tabs[self._scope] = self._snapshot_scope()
+        self._scope = scope
+        if scope is None:
+            return
+        state = self._scope_tabs.get(scope)
+        if state is None:
+            # 新对话标签页：不保留右侧边栏打开过的 tab，只有一个开始页
+            state = {"plugins": [], "has_start": True}
+            self._scope_tabs[scope] = state
+        self._apply_scope_state(state)
+
+    def drop_scope(self, scope: Optional[str]) -> None:
+        """对话标签页关闭：丢弃它的页签集合记忆，避免残留"""
+        if not scope:
+            return
+        self._scope_tabs.pop(scope, None)
+        if self._scope == scope:
+            self._scope = None
+
+    def _snapshot_scope(self) -> Dict[str, Any]:
+        """当前页签集合快照（只收插件页与开始页；卡片页签归 registry 管理）"""
+        return {
+            "plugins": [tid for tid in self._tab_order if tid in self._plugin_widgets],
+            "has_start": any(tid in self._start_tabs for tid in self._tab_order),
+        }
+
+    def _append_plugin_tab(self, page_id: str) -> bool:
+        """按 id 追加插件页签（不激活、不替换当前开始页）：作用域恢复用"""
+        if page_id in self._plugin_widgets:
+            return True
+        info = self._plugin_infos.get(page_id)
+        if info is None:
+            return False
+        widget = self._create_plugin_widget(info)
+        if widget is None:
+            return False
+        self._append_tab(page_id, widget)
+        self._rebuild_tab_bar()
+        return True
+
+    def _apply_scope_state(self, state: Dict[str, Any]) -> None:
+        """应用某个作用域的页签集合：先补齐目标页签，再关闭不属于目标的页签"""
+        target_plugins = [p for p in state.get("plugins", []) if p in self._plugin_infos]
+        want_start = bool(state.get("has_start", False))
+        if not target_plugins and not want_start:
+            # 空集合状态非法（面板不会没有任何页签）：回退到只有一个开始页
+            want_start = True
+
+        # 先加后删：避免中途清空 _tab_order 触发「关闭最后一页回落新开始页」
+        for pid in target_plugins:
+            if pid not in self._plugin_widgets:
+                self._append_plugin_tab(pid)
+        if want_start and self.start_tab_id() is None:
+            self.open_start_tab(activate=False)
+
+        for pid in [tid for tid in list(self._tab_order) if tid in self._plugin_widgets and tid not in target_plugins]:
+            self._close_plugin_tab(pid, user=False)
+        if not want_start:
+            for sid in [tid for tid in list(self._tab_order) if tid in self._start_tabs]:
+                self._close_start_tab(sid, user=False)
+
+        if self._tab_order:
+            cur_idx = self._logical_index
+            if cur_idx < 0 or cur_idx >= len(self._tab_order):
+                cur_idx = 0
+            self.set_current_tab(cur_idx)
+
+    def _start_page_entries(self) -> List[Dict[str, Any]]:
+        """开始页的插件清单：常驻右侧（workbench tab）+ 在工作台打开的右侧容器卡片。
+
+        顺序：先按用户保存的排序，未知项（新注册）按默认顺序追加；
+        每项带 ``hidden`` 标记（管理里隐藏）。
+        """
+        raw: List[Dict[str, Any]] = []
+        for pid in self._page_order:
+            info = self._plugin_infos.get(pid)
+            if info is None:
+                continue
+            raw.append({
+                "key": "workbench:" + pid,
+                "kind": "workbench",
+                "id": pid,
+                "title": info.label or pid,
+                "plugin_name": getattr(info, "plugin_name", "") or "",
+            })
+        try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            cards = UIPluginRegistry.get_instance().get_floating_cards()
+        except Exception:
+            cards = {}
+        for card_id, info in (cards or {}).items():
+            if getattr(info, "container", "") != "right":
+                continue
+            raw.append({
+                "key": "card:" + card_id,
+                "kind": "card",
+                "id": card_id,
+                "title": getattr(info, "title", "") or card_id,
+                "plugin_name": getattr(info, "plugin_name", "") or "",
+            })
+
+        prefs = _load_start_prefs()
+        saved_order = prefs["order"]
+        hidden = set(prefs["hidden"])
+        raw_by_key = {e["key"]: e for e in raw}
+        ordered: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for key in saved_order:
+            entry = raw_by_key.get(key)
+            if entry is not None and key not in seen:
+                ordered.append(entry)
+                seen.add(key)
+        for entry in raw:
+            if entry["key"] not in seen:
+                ordered.append(entry)
+
+        icon_cache: Dict[str, Tuple[bool, str, str, bool]] = {}
+        result: List[Dict[str, Any]] = []
+        for entry in ordered:
+            plugin_name = entry["plugin_name"]
+            if plugin_name not in icon_cache:
+                icon_cache[plugin_name] = _plugin_icon_uris(plugin_name)
+            has_icon, light, dark, invert = icon_cache[plugin_name]
+            result.append({
+                "key": entry["key"],
+                "kind": entry["kind"],
+                "id": entry["id"],
+                "title": entry["title"],
+                "hasIcon": has_icon,
+                "light": light,
+                "dark": dark,
+                "invert": invert,
+                "hidden": entry["key"] in hidden,
+            })
+        return result
+
+    def _refresh_start_pages(self) -> None:
+        """把最新插件清单推给所有开始页（注册表变化 / 切页刷新时调用）"""
+        if not self._start_tabs:
+            return
+        entries = self._start_page_entries()
+        for page in self._start_tabs.values():
+            try:
+                page.set_entries(entries)
+            except RuntimeError:
+                pass
+
+    def _on_start_page_plugin_requested(self, kind: str, entry_id: str) -> None:
+        """开始页里点了插件卡片 / 搜索结果：加载到当前开始页（或切到已开页签）"""
+        if kind == "workbench":
+            self.open_plugin_page(entry_id, activate=True)
+        elif kind == "card":
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                UIPluginRegistry.get_instance().reveal_floating_card(entry_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[WorkbenchPanel] 打开右侧卡片失败 ({entry_id}): {e}")
+
+    def _on_start_page_web_search(self, query: str) -> None:
+        """开始页的「在浏览器中搜索」：走内置浏览器命令；不可用回退系统浏览器"""
+        query = (query or "").strip()
+        if not query:
+            return
+        handled = False
+        try:
+            from app.core.commands.builtin_commands import FunctionCommandHandlers
+
+            handler = FunctionCommandHandlers.get("browser")
+            if callable(handler):
+                handler(query)
+                handled = True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[WorkbenchPanel] 调用浏览器命令失败: {e}")
+        if handled:
+            return
+        try:
+            from urllib.parse import quote
+
+            from PyQt5.QtCore import QUrl
+            from PyQt5.QtGui import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl("https://www.bing.com/search?q=" + quote(query)))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[WorkbenchPanel] 打开系统浏览器搜索失败: {e}")
+
+    def _on_start_page_prefs_changed(self, order: list, hidden: list) -> None:
+        _save_start_prefs(list(order), list(hidden))
+
+    def _on_start_page_prefs_reset(self) -> None:
+        _clear_start_prefs()
+        self._refresh_start_pages()
+
+    # ── 插件页 tab（按需创建：注册只进开始页清单） ──
+
+    def _create_plugin_widget(self, info: Any) -> Optional[QWidget]:
+        page_id = info.page_id
+        existing = self._plugin_widgets.get(page_id)
+        if existing is not None:
+            return existing
+        widget = self._make_page_widget(info)
+        if widget is None:
+            return None
+        self._plugin_widgets[page_id] = widget
+        self._page_owner[page_id] = getattr(info, "plugin_name", "") or ""
+        from app.utils.theme_style import ensure_theme_fresh
+
+        ensure_theme_fresh(widget)
+        self._wire_page_signals(widget)
+        return widget
+
+    def _close_plugin_tab(self, page_id: str, *, user: bool = False) -> None:
+        """关闭一个插件页签（卸载 / 用户关页签）：销毁 widget 并从 _tab_order 摘除"""
+        widget = self._plugin_widgets.get(page_id)
+        if widget is None:
+            return
+        self._slide.finish_now()
+        removed_idx = self._tab_order.index(page_id) if page_id in self._tab_order else -1
+        self._destroy_plugin_page(page_id)
+        if removed_idx < 0:
+            self._rebuild_tab_bar()
+            return
+        self._finalize_tab_removal(removed_idx, user=user)
+
+    def _rebuild_plugin_widget(self, page_id: str, info: Any) -> None:
+        """原位重建插件页 widget（热重载 / 残缺 context 自愈）：保留 tab 位置"""
+        old = self._plugin_widgets.pop(page_id, None)
+        self._page_owner.pop(page_id, None)
+        idx = -1
+        if old is not None:
+            self._slide.finish_now()
+            idx = self._stack.indexOf(old)
+            self._remove_widget_from_stack(old)
+            old.deleteLater()
+        widget = self._create_plugin_widget(info)
+        if widget is None:
+            return
+        if idx >= 0 and page_id in self._tab_order:
+            self._stack.insertWidget(idx, widget)
+        else:
+            # 页已不在页签集合里（正常不会走到）：保底追加
+            if page_id not in self._tab_order:
+                self._tab_order.append(page_id)
+            self._stack.addWidget(widget)
+
+    def open_plugin_page(self, page_id: str, *, activate: bool = True) -> bool:
+        """打开插件页：已打开→切过去；否则加载到当前开始页页签（不新增 tab）
+
+        当前页签不是开始页时（如命令直接打开）追加新页签。
+        """
+        info = self._plugin_infos.get(page_id)
+        if info is None:
+            return False
+        existing = self._plugin_widgets.get(page_id)
+        if existing is not None:
+            if activate:
+                idx = self._stack.indexOf(existing)
+                if idx >= 0:
+                    self.set_current_tab(idx, user=True)
+            return True
+        widget = self._create_plugin_widget(info)
+        if widget is None:
+            return False
+
+        cur_id = self.current_tab_id()
+        if cur_id is not None and cur_id in self._start_tabs:
+            # 原位把当前开始页页签变身为插件页（同 index，tab 标题跟随）
+            self._slide.finish_now()
+            start_widget = self._start_tabs.pop(cur_id)
+            idx = self._stack.indexOf(start_widget)
+            if idx < 0:
+                idx = self._tab_order.index(cur_id) if cur_id in self._tab_order else len(self._tab_order) - 1
+            if cur_id in self._tab_order:
+                self._tab_order[self._tab_order.index(cur_id)] = page_id
+            else:
+                self._tab_order.insert(idx, page_id)
+            self._remove_widget_from_stack(start_widget)
+            start_widget.deleteLater()
+            self._stack.insertWidget(idx, widget)
+            self._rebuild_tab_bar()
+            if activate:
+                self.set_current_tab(idx, user=True)
+        else:
+            self._append_tab(page_id, widget)
+            self._rebuild_tab_bar()
+            if activate:
+                self.set_current_tab(len(self._tab_order) - 1, user=True)
+        return True
+
     # ── 动态卡片 tab（right 容器 UI 插件卡片） ──
 
     def open_card_tab(
         self, card_id: str, label: str, widget: QWidget, *,
-        activate: bool = True, on_close: Optional[Callable[[], None]] = None
+        activate: bool = True, on_close: Optional[Callable[[], object]] = None,
+        plugin_name: str = "", icon: Optional[QIcon] = None,
     ) -> None:
         """打开/激活一张卡片 tab（已存在则仅激活；同 id 换新实例则替换页内容）
 
-        卡片页追加在 stack 末尾（内置 3 页 + 插件页之后），与 _tab_specs
-        的追加顺序严格一致。widget 生命周期归调用方（registry）管理，
+        当前页签是开始页且 activate=True 时：直接加载到该开始页（原位变身，
+        不新开 tab），对齐「点插件加载到当前开始页」的浏览器式语义；
+        否则追加到页签尾部。widget 生命周期归调用方（registry）管理，
         本面板只负责挂载/摘除（摘除不销毁，重复打开零重建）。
 
         Args:
-            on_close: 临时页可提供自己的关闭回调；插件卡默认通知 registry。
+            on_close: 关闭回调（返回 False 则取消关闭）；插件卡默认通知 registry。
+            plugin_name: 页签图标归属的插件名（动态插件页签用；空则按卡片 id 反查）。
+            icon: 可选自定义页签图标（如浏览器网页 favicon）；空/None 时用插件图标。
             activate: True（默认）= 挂载并激活为当前页，且走用户路径写入
                 per-window 页签记忆（用户主动打开卡片 = 切页，切走再切回应
                 停留在此）。False = 仅挂载/重建页签条，不改变当前页签也不
@@ -276,20 +967,45 @@ class WorkbenchPanel(QWidget):
                 old = entry["widget"]
                 pos = self._stack.indexOf(old)
                 if pos >= 0:
-                    self._stack.removeWidget(old)
-                    old.setParent(None)
+                    self._slide.finish_now()
+                    self._remove_widget_from_stack(old)
                     # ★ 原位替换而非 remove+append：append 会把卡片移到栈尾，
-                    # 多卡片时栈顺序与页签顺序（按注册序）错位 → tab 与内容对不上
+                    # 多卡片时栈顺序与页签顺序错位 → tab 与内容对不上
                     self._stack.insertWidget(pos, widget)
                 else:
                     self._stack.addWidget(widget)
                 entry["widget"] = widget
             entry["label"] = label
         else:
-            self._card_tabs[card_id] = {"label": label, "widget": widget}
-            self._stack.addWidget(widget)
-            self._sync_empty_page()
+            self._card_tabs[card_id] = {
+                "label": label,
+                "widget": widget,
+                "on_close": on_close,
+                "plugin_name": plugin_name,
+                "icon": icon,
+            }
+            cur_id = self.current_tab_id()
+            if activate and cur_id is not None and cur_id in self._start_tabs:
+                # 当前开始页原位加载卡片（与插件页同口径）
+                self._slide.finish_now()
+                start_widget = self._start_tabs.pop(cur_id)
+                idx = self._stack.indexOf(start_widget)
+                if idx < 0:
+                    idx = self._tab_order.index(cur_id) if cur_id in self._tab_order else len(self._tab_order) - 1
+                if cur_id in self._tab_order:
+                    self._tab_order[self._tab_order.index(cur_id)] = card_id
+                else:
+                    self._tab_order.insert(idx, card_id)
+                self._remove_widget_from_stack(start_widget)
+                start_widget.deleteLater()
+                self._stack.insertWidget(idx, widget)
+            else:
+                self._append_tab(card_id, widget)
         self._card_tabs[card_id]["on_close"] = on_close
+        if plugin_name:
+            self._card_tabs[card_id]["plugin_name"] = plugin_name
+        if icon is not None:
+            self._card_tabs[card_id]["icon"] = icon
         self._rebuild_tab_bar()
         if not activate:
             return
@@ -297,8 +1013,13 @@ class WorkbenchPanel(QWidget):
         if idx >= 0:
             self.set_current_tab(idx, user=True)
 
-    def close_card_tab(self, card_id: str) -> bool:
+    def close_card_tab(self, card_id: str, *, user: bool = False) -> bool:
         """关闭卡片 tab：从页签条与内容栈摘除（widget 不销毁，交还调用方）
+
+        Args:
+            user: 用户主动关闭（页签关闭钮 / 卡片自身关闭）→ 当前页变化时发射
+                current_tab_changed 更新 per-window 页签记忆；投影切换等
+                程序化摘除保持 False。
 
         Returns:
             True 表示确实移除了一个 tab；False 表示该 tab 不存在（幂等）
@@ -308,80 +1029,117 @@ class WorkbenchPanel(QWidget):
             return False
         # 关页前收敛：slide 目标页可能就是被移除的这张卡
         self._slide.finish_now()
-        widget = entry["widget"]
-        # 🛡️ 热重载防崩（2026-11-03 crash_20261103_152810）：含 QWebEngineView 的
-        # 页面在可见态被 removeWidget 摘出栈，会同步触发 Chromium 绑定层销毁链
-        # （Qt5WebEngineWidgets.dll 经 ctypes/libffi 读 0x0 → ACCESS_VIOLATION）。
-        # 摘除前先 hide + 脱父树收敛可见性/父子链，再摘出栈；sip 已标记 deleted
-        # 的 wrapper 跳过全部 Qt 侧操作（C++ 析构时 QStackedLayout 自清条目）。
-        # 刻意不用 ui_helpers.is_widget_alive：其模块链会拉起 MessageCard/WebEngine，
-        # 此处只需 sip.isdeleted 一个判定，避免重依赖。
-        from PyQt5 import sip
-
-        try:
-            wrapper_deleted = sip.isdeleted(widget)
-        except Exception:
-            wrapper_deleted = False
-
-        if not wrapper_deleted:
-            try:
-                if self._stack.indexOf(widget) >= 0:
-                    widget.hide()
-                    widget.setParent(None)
-                    # 脱父树后 QStackedLayout 通常已自清条目，此兜底防实现差异
-                    if self._stack.indexOf(widget) >= 0:
-                        self._stack.removeWidget(widget)
-            except RuntimeError:
-                # wrapper 已被并发析构：Qt 侧条目自清，只走下方簿记收尾
-                pass
-        self._sync_empty_page()
-        self._rebuild_tab_bar()
-        # 当前页被移除时 QStackedWidget 已自动切到邻近页，这里同步按钮高亮；
-        # 极端情况（空栈）回落第一页
-        self.set_current_tab(max(0, self._stack.currentIndex()))
+        removed_idx = self._tab_order.index(card_id) if card_id in self._tab_order else -1
+        self._remove_widget_from_stack(entry["widget"])
+        if removed_idx >= 0:
+            self._tab_order.pop(removed_idx)
+        if removed_idx < 0:
+            self._rebuild_tab_bar()
+            return True
+        self._finalize_tab_removal(removed_idx, user=user)
         return True
 
     def _on_card_tab_close(self, card_id: str) -> None:
         callback = self._card_tabs.get(card_id, {}).get("on_close")
         if callback is None:
             self.card_tab_close_requested.emit(card_id)
-        else:
-            callback()
+            return True
+        # 插件动态页签: on_close 返回 False 取消关闭（未保存确认等）
+        return callback() is not False
+
+    def _on_tab_close_requested(self, tab_id: str) -> None:
+        """页签 × 点击：按类型分发（卡片 / 插件 / 开始页）"""
+        if tab_id in self._card_tabs:
+            self._on_card_tab_close(tab_id)
+        elif tab_id in self._plugin_widgets:
+            self._close_plugin_tab(tab_id, user=True)
+        elif tab_id in self._start_tabs:
+            self._close_start_tab(tab_id)
+
+    def _close_start_tab(self, tab_id: str, *, user: bool = True) -> None:
+        widget = self._start_tabs.pop(tab_id, None)
+        if widget is None:
+            return
+        self._slide.finish_now()
+        removed_idx = self._tab_order.index(tab_id) if tab_id in self._tab_order else -1
+        self._remove_widget_from_stack(widget)
+        widget.deleteLater()
+        if removed_idx >= 0:
+            self._tab_order.pop(removed_idx)
+        if removed_idx < 0:
+            self._rebuild_tab_bar()
+            return
+        self._finalize_tab_removal(removed_idx, user=user)
 
     def has_card_tab(self, card_id: str) -> bool:
         return card_id in self._card_tabs
 
-    # ── 页签条构建（内置 + 插件，顺序与 stack 一致） ──
+    # ── 页签条构建（顺序 = _tab_order，与 stack 一致） ──
 
+    def _tab_icon(self, tab_id: str) -> QIcon:
+        """页签图标：开始页=指南针；插件页/插件卡片=所属插件的主题图标"""
+        if tab_id in self._start_tabs:
+            try:
+                from app.utils.utils import get_icon
+
+                return get_icon("compass")
+            except Exception:  # noqa: BLE001
+                return QIcon()
+        plugin_name = ""
+        if tab_id in self._plugin_widgets:
+            info = self._plugin_infos.get(tab_id)
+            plugin_name = getattr(info, "plugin_name", "") or ""
+        elif tab_id in self._card_tabs:
+            entry = self._card_tabs[tab_id]
+            custom_icon = entry.get("icon")
+            if isinstance(custom_icon, QIcon) and not custom_icon.isNull():
+                return custom_icon
+            plugin_name = entry.get("plugin_name", "")
+            if not plugin_name:
+                try:
+                    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                    card_info = UIPluginRegistry.get_instance().get_floating_cards().get(tab_id)
+                    plugin_name = getattr(card_info, "plugin_name", "") or ""
+                except Exception:  # noqa: BLE001
+                    plugin_name = ""
+        return _plugin_icon_qicon(plugin_name)
     def _tab_specs(self) -> List[tuple]:
-        """页签规格：插件页（按 _page_order）+ 卡片页（顺序与 QStackedWidget 一致）
-
-        ★ 面板**不认任何 page_id 语义**：页与其标签均来自插件注册
-        （``register_workbench_tab``），顺序由 ``metadata["order_hint"]`` 决定。
-        """
+        """页签规格：按 _tab_order 给每个 tab 配标签（开始页 / 插件页 / 卡片页）"""
         infos = getattr(self, "_plugin_infos", {})
-        specs: List[tuple] = [
-            (pid, infos[pid].label if pid in infos and infos[pid].label else pid)
-            for pid in getattr(self, "_page_order", [])
-        ]
-        # 动态卡片 tab 追加在插件页之后（与 stack 追加顺序一致）
-        for card_id, entry in self._card_tabs.items():
-            specs.append((card_id, entry["label"]))
+        specs: List[tuple] = []
+        for tab_id in self._tab_order:
+            if tab_id in self._start_tabs:
+                specs.append((tab_id, _START_TAB_LABEL))
+            elif tab_id in self._plugin_widgets:
+                info = infos.get(tab_id)
+                label = info.label if info is not None and info.label else tab_id
+                specs.append((tab_id, label))
+            elif tab_id in self._card_tabs:
+                specs.append((tab_id, self._card_tabs[tab_id]["label"]))
         return specs
 
-    def _rebuild_tab_bar(self) -> None:
-        """按当前插件注册表重建页签条（内置页签在前，插件按注册序在后）
+    def _rebuild_tab_bar(self, force: bool = False) -> None:
+        """按 _tab_order 重建页签条（全部页签带关闭 ×）
 
-        布局：FlowLayout（右对齐 + 自动换行），无需 stretch 占位。
+        布局：单行横向滚动，超过可用宽度时由右侧「更多」菜单补充访问。
 
         ★ specs 未变时跳过重建：页签按钮是 hover/选中动画的载体，切窗换挂
         历史页等高频路径若每次都销毁重建，按钮上的 hover/动画状态全丢，
         且延迟删除的旧按钮在事件循环繁忙期间可能留下残影（用户实测 hover
         混乱残留的主因）。"""
+        # 有开始页时「+」直接隐藏（开始页至多一个，无需再建）
+        self._new_tab_button.setVisible(self.start_tab_id() is None)
         specs = self._tab_specs()
         spec_ids = [t for t, _ in specs]
         spec_labels = [label for _, label in specs]
-        if spec_ids == self._tab_ids and spec_labels == self._tab_labels:
+        spec_icons = [self._tab_icon(t).cacheKey() for t, _ in specs]
+        if (
+            not force
+            and spec_ids == self._tab_ids
+            and spec_labels == self._tab_labels
+            and spec_icons == self._tab_icons
+        ):
             # 页签集合与标签都未变：仅重算 hover 仲裁（光标下的高亮跟随真实位置）
             # 徽标与页签集合无关（region 条目可单独变化），早退路径同样要刷
             self._apply_badges()
@@ -389,6 +1147,7 @@ class WorkbenchPanel(QWidget):
             return
         # 重建前收敛在途滑动：stack 可能已被摘离布局，且 index 会变
         self._slide.finish_now()
+        self._finish_tab_drag()
         while self._tab_bar_layout.count():
             item = self._tab_bar_layout.takeAt(0)
             w = item.widget()
@@ -402,12 +1161,20 @@ class WorkbenchPanel(QWidget):
         self._tab_buttons = []
         self._tab_ids = []
         self._tab_labels = []
+        self._tab_icons = list(spec_icons)
         for tab_id, label in specs:
-            closable = tab_id in self._card_tabs
-            btn = CustomTabButton(tab_id, label, self, closable=closable, indicator_managed=True)
+            btn = CustomTabButton(
+                tab_id,
+                label,
+                self._tab_host,
+                closable=True,
+                indicator_managed=True,
+                icon_provider=lambda _tid=tab_id: self._tab_icon(_tid),
+                max_width=TAB_MAX_WIDTH,
+            )
             btn.clicked.connect(self._on_tab_clicked)
-            if closable:
-                btn.close_clicked.connect(self._on_card_tab_close)
+            btn.close_clicked.connect(self._on_tab_close_requested)
+            btn.installEventFilter(self)
             self._tab_bar_layout.addWidget(btn)
             self._tab_buttons.append(btn)
             self._tab_ids.append(tab_id)
@@ -418,9 +1185,9 @@ class WorkbenchPanel(QWidget):
         cur = self._logical_index
         for i, btn in enumerate(self._tab_buttons):
             btn.set_active(i == cur)
-        # 增删 tab 后布局会平移旧 tab：光标静止时 Qt 不补发 enter/leave，需重算
+        # 增删 tab 后布局会平移旧 tab：光标静止时 Qt 不补发 enter/leave，需重算。
         self._schedule_tab_hover_sync()
-        # 布局重排在下一帧：0ms 仲裁可能拿旧 geometry 漏判，60ms 后补一次兜底
+        QTimer.singleShot(0, self._sync_tab_scroll)
         QTimer.singleShot(60, self._delayed_hover_resync)
         self._apply_badges()
 
@@ -556,8 +1323,7 @@ class WorkbenchPanel(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        # 面板宽度变化 → FlowLayout 右对齐平移 tab → 光标静止时 Qt 不补发
-        # enter/leave，必须重算 hover（对齐标题栏 tab 残留修复）
+        self._sync_tab_scroll()
         self._schedule_tab_hover_sync()
 
     def showEvent(self, event) -> None:
@@ -577,6 +1343,426 @@ class WorkbenchPanel(QWidget):
                         widget.set_context(context)
         except Exception:
             pass
+
+    # ── 页签拖拽排序（跟手拖动 + 其余页签让位动画） ──
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        """页签按钮事件：左键按下拖动超阈值开始跟手，松手后按落位动画收拢"""
+        if not isinstance(obj, CustomTabButton) or obj not in self._tab_buttons:
+            return super().eventFilter(obj, event)
+        etype = event.type()
+        if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            self._tab_drag = {
+                "btn": obj,
+                "tab_id": obj.tab_id,
+                "start": event.globalPos(),
+                "active": False,
+                "settling": False,
+                "target": -1,
+            }
+            return False
+        state = self._tab_drag
+        if state is None or state.get("btn") is not obj:
+            return super().eventFilter(obj, event)
+        if etype == QEvent.MouseMove:
+            if state.get("settling"):
+                return True
+            if not (event.buttons() & Qt.LeftButton):
+                self._finish_tab_drag()
+                return False
+            if not state["active"]:
+                delta = event.globalPos() - state["start"]
+                if abs(delta.x()) + abs(delta.y()) < QApplication.startDragDistance():
+                    return False
+                self._begin_tab_drag(state)
+            self._update_tab_drag(event.globalPos())
+            return True
+        if etype == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            if not state.get("active") or state.get("settling"):
+                self._finish_tab_drag()
+                return False
+            self._update_tab_drag(event.globalPos())
+            self._settle_tab_drag()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _begin_tab_drag(self, state: Dict[str, Any]) -> None:
+        """拖动开始：叶签脱离布局跟手，其余页签留在布局里按占位槽位让位"""
+        btn = state["btn"]
+        state["active"] = True
+        state["y"] = btn.y()
+        orig_idx = self._tab_buttons.index(btn)
+        state["others"] = [b for b in self._tab_buttons if b is not btn]
+        state["target"] = orig_idx
+        host_pos = self._tab_host.mapFromGlobal(state["start"])
+        state["offset"] = host_pos.x() - btn.x()
+        state["anims"] = {}
+        state["settle_anims"] = []
+        placeholder = QWidget(self._tab_host)
+        placeholder.setFixedSize(btn.width(), btn.height())
+        placeholder.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        placeholder.setStyleSheet("background: transparent;")
+        state["placeholder"] = placeholder
+        layout = self._tab_bar_layout
+        layout.removeWidget(btn)
+        layout.insertWidget(max(0, min(orig_idx, layout.count())), placeholder)
+        # 必须 show：隐藏控件会被 QHBoxLayout 排除在尺寸分配外，其它页签被拉宽且占位不占位
+        placeholder.show()
+        layout.activate()
+        # 不透明底板：被拖页签浮到其它页签上方时遮住底下文字（自绘胶囊底色只有低不透明度）
+        backplate = QFrame(self._tab_host)
+        backplate.setObjectName("workbenchTabDragBackplate")
+        backplate.setStyleSheet(
+            f"QFrame#workbenchTabDragBackplate {{ background-color: {Colors.CONTENT_BG};"
+            f" border: 1px solid {Colors.BORDER}; border-radius: {CustomTabButton.RADIUS}px; }}"
+        )
+        backplate.setGeometry(btn.geometry())
+        backplate.show()
+        backplate.raise_()
+        state["backplate"] = backplate
+        btn.raise_()
+        try:
+            self._indicator_ctl.indicator.hide()
+        except Exception:
+            pass
+        btn.setCursor(Qt.ClosedHandCursor)
+        self._show_tab_drop_indicator(placeholder.geometry())
+
+    def _layout_slot_geo(self, state: Dict[str, Any], target: int) -> Dict[Any, QRect]:
+        """按「被拖页签插入 target」的最终顺序算出每个其它按钮的目标几何"""
+        btn = state["btn"]
+        out: Dict[Any, QRect] = {}
+        x = 0
+        spacing = max(0, self._tab_bar_layout.spacing())
+        items = list(state["others"][:target]) + [None] + list(state["others"][target:])
+        for item in items:
+            if item is None:
+                x += btn.width() + spacing
+            else:
+                out[item] = QRect(x, state["y"], item.width(), item.height())
+                x += item.width() + spacing
+        return out
+
+    def _update_tab_drag(self, global_pos: QPoint) -> None:
+        """刷新跟手位置；光标中心越过相邻页签槽位中心时触发让位动画"""
+        state = self._tab_drag
+        if state is None or not state.get("active"):
+            return
+        btn = state["btn"]
+        host_x = self._tab_host.mapFromGlobal(global_pos).x()
+        width = btn.width()
+        host_w = max(width, self._tab_host.width())
+        desired_x = host_x - int(state.get("offset", 0))
+        x = max(0, min(host_w - width, desired_x))
+        btn.move(x, state["y"])
+        self._sync_tab_drag_backplate(state, x)
+        # 让位阈值用光标在页签条内的位置（不受被拖页签宽度/抓取点影响）
+        center = float(host_x)
+        target = int(state.get("target", 0))
+        others = state["others"]
+        total = len(others)
+        for _ in range(total + 2):
+            geos = self._layout_slot_geo(state, target)
+            changed = False
+            if target < total:
+                right_geo = geos.get(others[target])
+                if right_geo is not None and center >= right_geo.center().x():
+                    target += 1
+                    changed = True
+            if not changed and target > 0:
+                left_geo = geos.get(others[target - 1])
+                if left_geo is not None and center <= left_geo.center().x():
+                    target -= 1
+                    changed = True
+            if not changed:
+                break
+        if target != state.get("target", -1):
+            self._set_tab_drag_target(state, target)
+
+    def _sync_tab_drag_backplate(self, state: Dict[str, Any], x: int) -> None:
+        backplate = state.get("backplate")
+        if backplate is None:
+            return
+        btn = state["btn"]
+        try:
+            backplate.setGeometry(int(x), state["y"], btn.width(), btn.height())
+        except Exception:
+            pass
+
+    def _set_tab_drag_target(self, state: Dict[str, Any], target: int) -> None:
+        """插入位变化：搬动布局占位，其它页签从当前几何动画到新槽位"""
+        state["target"] = target
+        placeholder = state.get("placeholder")
+        if placeholder is None:
+            return
+        layout = self._tab_bar_layout
+        others = state["others"]
+        for anim in list(state.get("anims", {}).values()):
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except Exception:
+                pass
+        state.setdefault("anims", {}).clear()
+        old_pos = {b: b.geometry() for b in others}
+        layout.removeWidget(placeholder)
+        layout.insertWidget(max(0, min(target, layout.count())), placeholder)
+        layout.activate()
+        for b in others:
+            start = old_pos[b]
+            end = b.geometry()
+            if start == end:
+                continue
+            b.setGeometry(start)
+            anim = QPropertyAnimation(b, b"geometry", self)
+            anim.setDuration(170)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            anim.setStartValue(start)
+            anim.setEndValue(end)
+            state["anims"][b] = anim
+            anim.start()
+        self._show_tab_drop_indicator(placeholder.geometry())
+
+    def _settle_tab_drag(self) -> None:
+        """松手：拖动页签与可能仍在让位的其它页签一起动画收拢到最终槽位"""
+        state = self._tab_drag
+        if state is None or not state.get("active") or state.get("settling"):
+            return
+        state["settling"] = True
+        for anim in list(state.get("anims", {}).values()):
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except Exception:
+                pass
+        state.setdefault("anims", {}).clear()
+        target = max(0, min(int(state.get("target", 0)), len(state["others"])))
+        btn = state["btn"]
+        y = state["y"]
+        spacing = max(0, self._tab_bar_layout.spacing())
+        seq = list(state["others"][:target]) + [btn] + list(state["others"][target:])
+        x = 0
+        anims = []
+        for b in seq:
+            end = QRect(x, y, b.width(), b.height())
+            x += b.width() + spacing
+            start = b.geometry()
+            if start == end:
+                b.setGeometry(end)
+                if b is btn:
+                    self._sync_tab_drag_backplate(state, end.x())
+                continue
+            anim = QPropertyAnimation(b, b"geometry", self)
+            anim.setDuration(150)
+            anim.setEasingCurve(QEasingCurve.OutCubic)
+            anim.setStartValue(start)
+            anim.setEndValue(end)
+            if b is btn:
+                backplate = state.get("backplate")
+                if backplate is not None:
+
+                    def _follow(value, bp=backplate):
+                        try:
+                            bp.setGeometry(value)
+                        except RuntimeError:
+                            pass
+
+                    anim.valueChanged.connect(_follow)
+            anim.start()
+            anims.append(anim)
+        state["settle_anims"] = anims
+        self._hide_tab_drop_indicator()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda s=state: self._finalize_tab_drag(s))
+        state["settle_timer"] = timer
+        timer.start(160)
+
+    def _finalize_tab_drag(self, state: Dict[str, Any]) -> None:
+        """落位动画结束：清拖拽态，应用顺序变更（或强制重建恢复布局）"""
+        if self._tab_drag is not state:
+            return
+        tab_id = state.get("tab_id")
+        target = max(0, int(state.get("target", 0)))
+        self._tab_drag = None
+        self._hide_tab_drop_indicator()
+        self._cleanup_tab_drag(state)
+        if tab_id not in self._tab_order:
+            self._rebuild_tab_bar(force=True)
+            return
+        old_idx = self._tab_order.index(tab_id)
+        remaining = self._tab_order[:old_idx] + self._tab_order[old_idx + 1 :]
+        target = max(0, min(target, len(remaining)))
+        if target != old_idx:
+            self._reorder_tab(tab_id, target)
+        else:
+            self._rebuild_tab_bar(force=True)
+
+    def _finish_tab_drag(self) -> None:
+        state = self._tab_drag
+        if state is None:
+            return
+        self._tab_drag = None
+        self._hide_tab_drop_indicator()
+        self._cleanup_tab_drag(state)
+
+    def _cleanup_tab_drag(self, state: Dict[str, Any]) -> None:
+        for anim in list(state.get("anims", {}).values()) + list(state.get("settle_anims", [])):
+            try:
+                anim.stop()
+            except Exception:
+                pass
+        state.setdefault("anims", {}).clear()
+        state["settle_anims"] = []
+        timer = state.get("settle_timer")
+        state["settle_timer"] = None
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+        try:
+            self._indicator_ctl.indicator.show()
+        except Exception:
+            pass
+        btn = state.get("btn")
+        active = bool(state.get("active"))
+        try:
+            from PyQt5 import sip
+
+            if btn is not None and not sip.isdeleted(btn):
+                btn.setGraphicsEffect(None)
+                btn.unsetCursor()
+        except Exception:
+            pass
+        backplate = state.get("backplate")
+        if backplate is not None:
+            try:
+                backplate.hide()
+                backplate.setParent(None)
+                backplate.deleteLater()
+            except Exception:
+                pass
+        placeholder = state.get("placeholder")
+        if placeholder is not None:
+            try:
+                self._tab_bar_layout.removeWidget(placeholder)
+            except Exception:
+                pass
+            try:
+                placeholder.hide()
+                placeholder.setParent(None)
+                placeholder.deleteLater()
+            except Exception:
+                pass
+        if active and btn is not None:
+            # 拖动中源按钮已从布局摘出：不随重建删除时会残留悬浮按钮
+            try:
+                from PyQt5 import sip
+
+                if not sip.isdeleted(btn):
+                    try:
+                        self._tab_bar_layout.removeWidget(btn)
+                    except Exception:
+                        pass
+                    btn.hide()
+                    btn.setParent(None)
+                    btn.deleteLater()
+            except Exception:
+                pass
+
+    def _show_tab_drop_indicator(self, slot_rect: QRect) -> None:
+        indicator = self._tab_drop_indicator
+        height = max(10, self._tab_host.height() - 8)
+        y = max(0, (self._tab_host.height() - height) // 2)
+        x = max(0, min(self._tab_host.width() - indicator.width(), slot_rect.left()))
+        indicator.setGeometry(int(x), int(y), indicator.width(), int(height))
+        indicator.show()
+        indicator.raise_()
+
+    def _hide_tab_drop_indicator(self) -> None:
+        try:
+            self._tab_drop_indicator.hide()
+        except Exception:
+            pass
+
+    def _reorder_tab(self, tab_id: str, target: int) -> bool:
+        """把页签移到目标下标（0..n-1，按移除自身后的插入位理解）"""
+        if tab_id not in self._tab_order:
+            return False
+        old_idx = self._tab_order.index(tab_id)
+        remaining = self._tab_order[:old_idx] + self._tab_order[old_idx + 1 :]
+        target = max(0, min(int(target), len(remaining)))
+        if target == old_idx:
+            return False
+        widget = self._stack.widget(old_idx)
+        if widget is None:
+            return False
+        current_id = self._tab_id_at(self._logical_index)
+        self._slide.finish_now()
+        self._tab_order = remaining[:target] + [tab_id] + remaining[target:]
+        # insertWidget 会把已在栈中的 widget 移到新位置，保持与 _tab_order 对齐
+        self._stack.insertWidget(target, widget)
+        if current_id is not None and current_id in self._tab_order:
+            cur_idx = self._tab_order.index(current_id)
+            self._logical_index = cur_idx
+            if self._stack.currentIndex() != cur_idx:
+                self._stack.setCurrentIndex(cur_idx)
+        elif self._stack.currentWidget() is not None:
+            self._logical_index = self._stack.currentIndex()
+        self._rebuild_tab_bar()
+        return True
+
+    def _populate_more_menu(self) -> None:
+        """重建「更多」菜单，菜单项与当前页签集合保持同步。"""
+        tabs = [
+            (tab_id, self._tab_labels[index] if index < len(self._tab_labels) else tab_id)
+            for index, tab_id in enumerate(self._tab_ids)
+        ]
+        self._more_tabs_menu.set_tabs(tabs, self.current_tab(), lambda index: self.set_current_tab(index, user=True))
+
+    def _sync_tab_scroll(self) -> None:
+        """同步页签内容宽度、溢出按钮和当前页签可见性。
+
+        ``+`` 紧跟最后一个页签右侧（主流浏览器行为）：页签少时滚动区只占内容宽，
+        ``+`` 紧随其后；溢出时滚动区压到可用宽，``+`` 仍在行内右端，
+        并显示「更多」菜单。
+        """
+        if not hasattr(self, "_tab_host"):
+            return
+        if getattr(self, "_tab_drag", None) is not None:
+            # 拖拽/落位动画期间布局由拖拽逻辑接管，不能重算页签区宽度
+            return
+        self._tab_bar_layout.activate()
+        hint = self._tab_bar_layout.sizeHint()
+        self._tab_host.resize(max(0, hint.width()), self._tab_host.height())
+        has_tabs = bool(self._tab_ids)
+        self._tab_bar_host.setVisible(has_tabs)
+
+        bar = self._tab_bar_host.layout()
+        margins = bar.contentsMargins()
+        spacing = bar.spacing()
+        avail = max(0, self._tab_bar_host.width() - margins.left() - margins.right())
+        plus_visible = not self._new_tab_button.isHidden()
+        after_w = self._new_tab_button.width() if plus_visible else 0
+        content_w = self._tab_host.width()
+        # 页签滚动区之后的固定占用：按钮宽 + 布局间距（含 stretch 前那格）
+        reserve = after_w + spacing * (1 + (1 if plus_visible else 0))
+        overflow = has_tabs and content_w > max(0, avail - reserve)
+        self._more_tabs_button.setVisible(overflow)
+        self._more_tabs_button.setToolTip(f"显示全部页签（{len(self._tab_ids)}）")
+        if overflow:
+            reserve += self._more_tabs_button.width() + spacing
+        scroll_w = max(0, min(content_w, avail - reserve))
+        self._tab_scroll.setFixedWidth(scroll_w)
+        bar.activate()
+        if not overflow:
+            self._tab_scroll.horizontalScrollBar().setValue(0)
+        index = self.current_tab()
+        if 0 <= index < len(self._tab_buttons):
+            self._tab_scroll.ensureWidgetVisible(self._tab_buttons[index], 12, 0)
+            self._indicator_ctl.move_to(self._tab_buttons[index].geometry(), animate=False)
 
     def _on_tab_clicked(self, tab_id: str) -> None:
         """页签点击：按 tab_id 定位 stack 索引（与 _tab_ids 顺序一致）"""
@@ -622,29 +1808,20 @@ class WorkbenchPanel(QWidget):
         force: bool = False,
         force_plugin: str = "",
     ) -> None:
-        """按插件注册表 reconcile 工作台页（签名不变则跳过重建）
+        """按插件注册表同步插件清单（不自动把注册页铺成页签）
 
-        ★ 面板对页面**零语义**：不识 page_id、不保留槽位、不内置任何页实现。
-        - 顺序：``(metadata["order_hint"], 注册序)``
-        - 默认落点：``metadata["default_landing"]`` 标记页，缺省为顺序第一页
-        - 未注册任何页时显示空态页（无页签）
+        注册表决定两件事：开始页网格里有哪些插件可打开、已打开插件页的标题/归属。
+        页签只包含用户真正打开的页（开始页 / 插件页 / 卡片页）；未打开的插件
+        不构建 widget、不占内容栈。
 
-        force=True（热重载）：签名不变但实现已变 → 销毁全部插件页强制重建
-        （数据由页面自身 ``refresh_data()`` / ``showEvent`` 重新拉取）。
-
-        ★ 精准重建：``force_plugin="<插件名>"`` 只销毁重建**归属该插件**的页，
-        其余插件页原样保留。用于「热重载插件 A 时不连带销毁重建 B/C/D 的页」——
-        旧行为 force=True 会无差别销毁全部插件页，导致无关插件的页状态
-        （滚动位置/展开项/输入草稿）丢失、并造成明显卡顿。
-
-        ★ 判定完全**无状态**：只比对「此刻注册表传入的 tabs」与「此刻已挂载页
-        及其记录的归属」，不依赖任何跨调用的历史快照。热重载是异步广播 + 多
-        入口 + 可重入的，任何「上一次记录 → 这一次消费」的快照都会与真实时序
-        错位（曾导致「有时刷新、有时不刷、卸载后残留旧实例」）。
+        - 新注册：只刷新开始页清单，不自动开 tab
+        - 注销：若其页正在打开 → 关闭该页签并销毁 widget；否则仅从开始页移除
+        - force=True / force_plugin：只重建**已打开**的插件页（热重载换新实现）
+        - 残缺 context 自愈：已打开页的 context 缺 backend 时原位重建（宿主能提供
+          完整 context 才触发）
 
         Args:
-            force_plugin: 需定向重建的**插件名**（不是 page_id）。插件卸载后其
-                页已从 tabs 中消失，靠 ``_page_owner`` 就地记账才能定位并销毁。
+            force_plugin: 需定向重建的**插件名**（不是 page_id）。
         """
         raw = list(tabs or [])
         ordered = sorted(
@@ -653,119 +1830,77 @@ class WorkbenchPanel(QWidget):
         )
         infos: Dict[str, Any] = {info.page_id: info for _i, info in ordered}
         order: List[str] = [info.page_id for _i, info in ordered]
-        sig = tuple((pid, infos[pid].label) for pid in order)
 
+        cur_id = self.current_tab_id()
+        prev_sig = tuple((pid, getattr(self._plugin_infos.get(pid), "label", None)) for pid in self._page_order)
+        sig = tuple((pid, getattr(infos[pid], "label", None)) for pid in order)
         self._plugin_infos = infos
         self._page_order = order
-        self._default_page_id = self._resolve_default_page_id(order, infos)
 
-        # ★ 残缺 context 自愈（插件页通用）：工作台 frame 在 hover 预览期间会被
-        #   setParent 到浮层，此时构建出的插件页可能只拿到残缺 UI context
-        #   （缺 backend）—— 症状：工作树页空列表、添加/删除/切换全部静默失效。
-        #   检出这种坏页时，即便 (page_id,label) 签名未变也强制重建；仅在
-        #   「宿主此刻确实能提供 backend」时触发，避免无 backend 的测试/降级
-        #   环境下反复销毁重建。
-        # ★ 只重建**确实残缺**的页（与 force_plugin 的精准重建同口径）：旧实现
-        #   一旦命中就销毁全部插件页，会连带吃掉别的页刚收到的外部投递内容
-        #   （如文件树页刚渲染的预览），表现为「首击只开树、再点一次才预览」。
-        broken_pages: List[str] = []
-        if not force and self._plugin_widgets:
-            broken_pages = [
-                pid for pid, w in self._plugin_widgets.items() if self._page_context_incomplete(w)
-            ]
-            if broken_pages:
+        # 1) 注销：关闭仍在打开的已注销插件页（_finalize 会重建页签条/修正选中）
+        removed = [pid for pid in list(self._tab_order) if pid in self._plugin_widgets and pid not in infos]
+        for pid in removed:
+            self._close_plugin_tab(pid, user=False)
+
+        # 2) 强制重建 / 残缺 context 自愈（只作用于已打开的插件页）
+        rebuild: List[str] = []
+        if force:
+            rebuild = list(self._plugin_widgets.keys())
+        elif force_plugin:
+            rebuild = [pid for pid, owner in self._page_owner.items() if owner == force_plugin]
+        elif self._plugin_widgets:
+            # ★ 残缺 context 自愈（插件页通用）：工作台 frame 在 hover 预览期间会被
+            #   setParent 到浮层，此时构建出的插件页可能只拿到残缺 UI context
+            #   （缺 backend）—— 检测到就原位重建；仅当宿主此刻确实能提供
+            #   backend 才触发，避免无 backend 的测试/降级环境反复销毁重建。
+            broken = [pid for pid, w in self._plugin_widgets.items() if self._page_context_incomplete(w)]
+            if broken:
                 try:
                     probe_ctx = self._host_window()._build_ui_context()
                 except Exception:
                     probe_ctx = {}
-                if not (probe_ctx or {}).get("backend"):
-                    broken_pages = []  # 宿主此刻也拿不出 backend：重建无意义
+                if (probe_ctx or {}).get("backend"):
+                    rebuild = broken
 
-        if force_plugin:
-            # 定向重建：销毁归属该插件的全部页（含已从注册表注销的页）。
-            # 置空签名使其落到下方常规 reconcile，由 _mount_plugin_page 按新
-            # widget_class 重建；被卸载的页则因不在 infos 中而不再重建。
-            # 无目标页（首次安装 / 该插件本就没有工作台页）时交给下方 reconcile。
-            targets = [pid for pid, owner in self._page_owner.items() if owner == force_plugin]
-            if targets:
-                self._plugin_sig = None
-                for page_id in targets:
-                    self._destroy_plugin_page(page_id)
-        if force:
-            self._plugin_sig = None
-            for page_id in list(self._plugin_widgets.keys()):
-                self._destroy_plugin_page(page_id)
-        elif broken_pages:
-            self._plugin_sig = None
-            for page_id in broken_pages:
-                self._destroy_plugin_page(page_id)
-        elif sig == self._plugin_sig and set(order) == set(self._plugin_widgets.keys()):
-            # 页集合与 (page_id,label) 签名均未变：只补一次页签条 reconcile
-            # （label 未入旧签名时可能残留旧标签；_rebuild_tab_bar 内部再做
-            #  id+label 比对，集合未变时仅重算 hover，成本为零）
-            self._rebuild_tab_bar()
-            return
+        for pid in rebuild:
+            info = infos.get(pid)
+            if info is not None and pid in self._plugin_widgets:
+                self._rebuild_plugin_widget(pid, info)
 
-        # 空态页先对齐（非空时先摘除，避免占用 index 0 干扰下面的重排）
-        self._sync_empty_page()
-        # 卸载已注销页
-        for page_id in list(self._plugin_widgets.keys()):
-            if page_id not in infos:
-                self._destroy_plugin_page(page_id)
-        # 挂载新页 + 按 order 重排 stack
-        for index, page_id in enumerate(order):
-            if page_id not in self._plugin_widgets:
-                self._mount_plugin_page(infos[page_id])
-            widget = self._plugin_widgets.get(page_id)
-            if widget is None:
-                continue
-            cur_idx = self._stack.indexOf(widget)
-            if cur_idx != index:
-                self._stack.removeWidget(widget)
-                self._stack.insertWidget(index, widget)
-        self._plugin_sig = sig
-        current = self._stack.currentIndex()
+        # 3) 页签条标签 / 开始页清单同步
+        if sig != prev_sig or removed:
+            self._refresh_start_pages()
         self._rebuild_tab_bar()
-        if current >= self._stack.count() or current < 0:
-            current = 0
-        self.set_current_tab(current)
 
-    def _resolve_default_page_id(self, order: List[str], infos: Dict[str, Any]) -> Optional[str]:
-        """默认落点页：显式 ``metadata["default_landing"]`` 优先，否则顺序第一页"""
-        for pid in order:
-            meta = getattr(infos[pid], "metadata", None) or {}
-            if meta.get("default_landing"):
-                return pid
-        return order[0] if order else None
+        # 4) 选中对齐：当前页仍存在则保持；已被移除时按原位置收敛邻居
+        if not self._tab_order:
+            self.open_start_tab(activate=True)
+            return
+        if cur_id in self._tab_order:
+            idx = self._tab_order.index(cur_id)
+        else:
+            idx = min(max(self._logical_index, 0), len(self._tab_order) - 1)
+        self.set_current_tab(idx)
 
     def default_page_id(self) -> Optional[str]:
-        """默认落点页 id（工作台首次打开 / 无页签记忆时使用）"""
-        return getattr(self, "_default_page_id", None)
+        """默认落点 tab_id = 第一个开始页页签（无开始页时 None）"""
+        for tab_id in self._tab_order:
+            if tab_id in self._start_tabs:
+                return tab_id
+        return None
 
     def apply_default_landing(self) -> bool:
-        """切到默认落点页（幂等；未注册页/无此页时返回 False）
-
-        宿主在「当前对话窗口没有页签记忆」时调用：初次打开工作台应落插件声明的
-        默认页，而不是依赖 ``_stack.currentIndex()``——插件分批注册与 reconcile
-        重排会让当前索引漂移，曾导致首次打开落到非预期页。
+        """切到默认落点（开始页）：宿主在「当前对话窗口没有页签记忆」时调用。
 
         ★ user=False：不发射 current_tab_changed、不写 per-window 记忆，
           用户主动切页后才锁定其选择。
         """
-        pid = self._default_page_id
-        if pid is None:
-            return False
-        return self.set_current_tab_by_id(pid)
-
-    def _sync_empty_page(self) -> None:
-        """页集合为空时挂上空态页（无页签），非空时移除"""
-        empty = self._empty_page
-        has_pages = bool(self._page_order or self._card_tabs)
-        if not has_pages:
-            if self._stack.indexOf(empty) < 0:
-                self._stack.addWidget(empty)
-        elif self._stack.indexOf(empty) >= 0:
-            self._stack.removeWidget(empty)
+        for idx, tab_id in enumerate(self._tab_order):
+            if tab_id in self._start_tabs:
+                self.set_current_tab(idx)
+                return True
+        self.open_start_tab(activate=True)
+        return True
 
     def refresh_current_page_data(self) -> None:
         """让当前页自拉数据（插件页可选协议：``refresh_data()``）
@@ -775,6 +1910,12 @@ class WorkbenchPanel(QWidget):
         从而不承载任何页面专属逻辑。
         """
         page = self._stack.currentWidget()
+        if page is not None and any(page is p for p in self._start_tabs.values()):
+            # 开始页：切回 / 刷新时同步最新插件清单（含右侧容器卡片）
+            try:
+                page.set_entries(self._start_page_entries())
+            except RuntimeError:
+                pass
         fn = getattr(page, "refresh_data", None)
         if callable(fn):
             try:
@@ -913,30 +2054,14 @@ class WorkbenchPanel(QWidget):
             widget = info.widget_class(parent=self._stack)
         return widget if isinstance(widget, QWidget) else None
 
-    def _mount_plugin_page(self, info: Any) -> None:
-        """构建并挂载插件页 widget（构造 parent + context，兼容无 context 的老签名）"""
-        widget = self._make_page_widget(info)
-        if widget is None:
-            return
-        self._stack.addWidget(widget)
-        self._plugin_widgets[info.page_id] = widget
-        self._page_owner[info.page_id] = getattr(info, "plugin_name", "") or ""
-        # 挂载点补刷：页面构造可能早于主题应用（启动期插件加载先于 Colors 就绪），
-        # 构造期固化的 QSS 是旧主题色；此后无人再通知它。
-        # 刷完记纪元，切页补刷时不会对同一页白刷第二遍。
-        from app.utils.theme_style import ensure_theme_fresh
-
-        ensure_theme_fresh(widget)
-        # 通用信号接线（页面若定义 workingDirChanged 则转发为面板同名信号）
-        self._wire_page_signals(widget)
-
     def _destroy_plugin_page(self, page_id: str) -> None:
-        """销毁插件页 widget（显式隐藏 + 移除布局，避免残影）"""
+        """销毁插件页 widget 并从 _tab_order 摘除（显式隐藏 + 移除布局，避免残影）"""
         widget = self._plugin_widgets.pop(page_id, None)
         self._page_owner.pop(page_id, None)
+        if page_id in self._tab_order:
+            self._tab_order.remove(page_id)
         if widget is not None:
-            widget.hide()
-            self._stack.removeWidget(widget)
+            self._remove_widget_from_stack(widget)
             widget.deleteLater()
 
     # ── 页签 ──
@@ -983,6 +2108,7 @@ class WorkbenchPanel(QWidget):
         # 滑动指示器：用户点击切换时滑过去；程序性切换（切窗恢复 saved）瞬移落位
         if 0 <= index < len(self._tab_buttons):
             self._indicator_ctl.move_to(self._tab_buttons[index].geometry(), animate=user)
+        QTimer.singleShot(0, self._sync_tab_scroll)
         # 通知宿主记录（当前页签按对话窗口独立记忆，见 TabManagerWindow 回调）
         if user:
             self.current_tab_changed.emit(index)
@@ -1036,8 +2162,39 @@ class WorkbenchPanel(QWidget):
     def refresh_style(self) -> None:
         Colors.refresh()
         # 嵌入式：背景透明（由外层 #workbenchFrame 圆角矩形容器提供背景）
-        self.setStyleSheet("QWidget#workbenchPanel { background: transparent; border: none; }")
-        self._empty_page.refresh_style()
+        self.setStyleSheet(
+            "QWidget#workbenchPanel { background: transparent; border: none; }"
+            " QWidget#workbenchTabBarHost, QScrollArea#workbenchTabScroll { background: transparent; border: none; }"
+            f" QToolButton#moreTabsButton, QToolButton#newWorkbenchTabButton {{ color: {Colors.TEXT_SECONDARY}; background: transparent; border: 1px solid transparent;"
+            f" border-radius: 6px; padding: 0; }}"
+            f" QToolButton#moreTabsButton:hover, QToolButton#moreTabsButton:pressed,"
+            f" QToolButton#newWorkbenchTabButton:hover, QToolButton#newWorkbenchTabButton:pressed {{ color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; }}"
+            " QToolButton#moreTabsButton::menu-indicator { image: none; width: 0; }"
+        )
+        self._more_tabs_menu.setStyleSheet(
+            f"QMenu#workbenchMoreTabsMenu {{ background: {Colors.CONTENT_BG}; border: 1px solid {Colors.BORDER};"
+            " border-radius: 10px; padding: 6px; }"
+            " QScrollArea#workbenchMoreTabsScroll, QWidget#workbenchMoreTabsContent { background: transparent; border: none; }"
+            " QToolButton#workbenchMoreTabsItem { background: transparent; border: none; border-radius: 5px; padding: 0; }"
+            f" QToolButton#workbenchMoreTabsItem:hover {{ background: {Colors.HOVER_BG}; }}"
+            f" QToolButton#workbenchMoreTabsItem QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
+            f" {get_font_family_css()} {font_size_css(12)} }}"
+            " QToolButton#workbenchMoreTabsItem QLabel#workbenchMoreTabsItemCheck { color: rgba(0, 0, 0, 0); }"
+            f" QToolButton#workbenchMoreTabsItem[selected=\"true\"] QLabel {{ font-weight: 600; }}"
+            f" QToolButton#workbenchMoreTabsItem[selected=\"true\"] QLabel#workbenchMoreTabsItemCheck {{ color: {Colors.TEXT_PRIMARY}; }}"
+            f" QScrollBar:vertical {{ width: 6px; background: transparent; margin: 3px 1px; }}"
+            f" QScrollBar::handle:vertical {{ background: {Colors.BORDER}; border-radius: 3px; min-height: 22px; }}"
+            " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
+        from qfluentwidgets import FluentIcon
+        self._more_tabs_button.setIcon(FluentIcon.MORE.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
+        self._more_tabs_button.setIconSize(QSize(14, 14))
+        self._new_tab_button.setIcon(FluentIcon.ADD.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
+        self._new_tab_button.setIconSize(QSize(14, 14))
+        if hasattr(self, "_tab_drop_indicator"):
+            self._tab_drop_indicator.setStyleSheet(
+                f"background-color: {Colors.TEXT_PRIMARY}; border-radius: 1px;"
+            )
         for btn in self._tab_buttons:
             btn.refresh_style()
         from app.utils.theme_style import refresh_page_theme
@@ -1048,6 +2205,11 @@ class WorkbenchPanel(QWidget):
             widget = entry.get("widget")
             if widget is not None:
                 refresh_page_theme(widget)
+        for page in self._start_tabs.values():
+            try:
+                page.refresh_theme()
+            except RuntimeError:
+                pass
 
     def refresh_theme(self) -> None:
         """ThemeManager 协议入口（dispatch_refresh 只认 refresh_theme）

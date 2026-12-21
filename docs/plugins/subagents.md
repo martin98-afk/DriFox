@@ -23,6 +23,8 @@
 
 派发后用 `subagent_thread(action="send", thread_id=…, message=…)` 给运行中的任务补充说明或追问已完成的任务，用 `action="close"` 关闭实例。只读的批量查询仍用 `subagent_status`。
 
+子代理空闲看门狗按最近活动时间判断静默。持续流式输出即使仍处于同一可见阶段，也会刷新活动时间；阶段与文案未变化时不会重复发送 UI 状态更新。
+
 插件注册 5 个工具。默认主对话使用 `subagent_list`、`subagent`、`subagent_status` 和 `subagent_thread`。子代理使用 `send_parent`（联系主智能体）汇报进展或向父会话提问。设置页分别显示注册数量和默认主对话数量。
 
 ## 创建和管理预设

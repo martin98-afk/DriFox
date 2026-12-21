@@ -11,7 +11,43 @@ from loguru import logger
 from app.core.context.budget import ContextBudgetError, resolve_context_budget
 from app.core.context.pipeline import ContextPipeline
 from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
-from app.plugins.contracts.context_policy import SummaryRequest, prefix_digest
+from app.plugins.contracts.context_policy import SummaryRequest, checkpoint_matches, prefix_digest
+
+
+SUMMARY_FAILURE_REASONS = frozenset(
+    {
+        "transient_provider",
+        "provider_rejected",
+        "summary_request_too_large",
+        "provider_error",
+        "transport",
+        "invalid_response",
+        "unknown",
+    }
+)
+
+
+def summary_failure_reason(error: Exception) -> str:
+    """Return a stable, bounded category for summary fallback diagnostics."""
+    if isinstance(error, (TimeoutError, ConnectionError, OSError)):
+        return "transport"
+    if isinstance(error, (TypeError, ValueError)):
+        return "invalid_response"
+    from app.core.workers.error_handler.retry_helper import classify_error
+
+    classified = classify_error(error)
+    if classified is not None:
+        reason = str(getattr(classified.reason, "value", classified.reason) or "")
+        if reason == "unknown":
+            return "unknown"
+        if reason in {"rate_limit", "overloaded", "server_error", "timeout"}:
+            return "transient_provider"
+        if reason in {"auth", "auth_permanent", "billing", "model_not_found", "format_error"}:
+            return "provider_rejected"
+        if reason in {"context_overflow", "payload_too_large"}:
+            return "summary_request_too_large"
+        return "provider_error"
+    return "unknown"
 
 
 def request_history(messages: list[dict]) -> list[dict]:
@@ -34,21 +70,41 @@ def collect_summary(
     if cancelled():
         return ""
     params = {**config, "最大输出": request.max_tokens}
-    stream = transport.create_stream(params, request.messages, tools=None, api_messages=request.messages, **options)
+
+    def create_and_consume() -> str:
+        stream = transport.create_stream(params, request.messages, tools=None, api_messages=request.messages, **options)
+        try:
+            parts = []
+            for event in stream:
+                if cancelled():
+                    return ""
+                if event.type in ("error", "tool_call_begin", "tool_call_done"):
+                    raise RuntimeError("摘要响应包含错误或工具调用")
+                if event.type == "content_delta" and event.text:
+                    parts.append(event.text)
+                if event.type == "finish" and event.finish_reason in ("content_filter", "length", "error"):
+                    raise RuntimeError(f"摘要未完整生成: {event.finish_reason}")
+            return "".join(parts).strip()
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+
     try:
-        parts = []
-        for event in stream:
-            if cancelled() or event.type in ("error", "tool_call_begin", "tool_call_done"):
-                return ""
-            if event.type == "content_delta" and event.text:
-                parts.append(event.text)
-            if event.type == "finish" and event.finish_reason in ("content_filter", "length", "error"):
-                return ""
-        return "".join(parts).strip()
-    finally:
-        close = getattr(stream, "close", None)
-        if callable(close):
-            close()
+        from app.core.workers.error_handler.retry_helper import create_api_call_with_retry
+
+        return create_api_call_with_retry(
+            options.get("client"),
+            create_and_consume,
+            max_retries=3,
+            retry_delay=1.0,
+            cancel_check=cancelled,
+        )
+    except Exception as exc:
+        if cancelled():
+            return ""
+        logger.warning(f"[Context] 摘要请求失败，类别={summary_failure_reason(exc)}")
+        return ""
 
 
 class RequestContext:
@@ -62,6 +118,19 @@ class RequestContext:
         self._model = ""
         self._tools_tokens = 0
         self.provider_limit = 0
+
+    def measured_checkpoint(self, messages: list[dict]) -> dict:
+        """把本次真实输入计量绑定到已压缩请求。只保存原文指纹，不复制对话。"""
+        if not self.cache.get("active") or not self.prompt_tokens or not 0 < self.message_count <= len(messages):
+            return self.cache
+        usage = {
+            "model": self._model,
+            "tools_tokens": self._tools_tokens,
+            "cutoff_index": self.message_count,
+            "prefix_digest": prefix_digest(messages, self.message_count),
+            "tokens": self.prompt_tokens,
+        }
+        return {**self.cache, "prompt_usage": usage}
 
     def project(
         self,
@@ -77,6 +146,20 @@ class RequestContext:
         model = str(config.get("模型名称") or config.get("model") or "gpt-4")
         tools_tokens = count_tools_tokens(tools, model) if tools else 0
         reported = None
+        # 新 worker 的第一次请求也沿用服务端计量。系统提示、历史、模型或工具预算变化时重新估算。
+        usage = self.cache.get("prompt_usage")
+        if not self.message_count and isinstance(usage, dict):
+            if (
+                isinstance(usage.get("tokens"), int)
+                and usage["tokens"] > 0
+                and usage.get("model") == model
+                and usage.get("tools_tokens") == tools_tokens
+                and checkpoint_matches(messages, usage)
+            ):
+                self.message_count = usage["cutoff_index"]
+                self.prompt_tokens = usage["tokens"]
+                self._model = model
+                self._tools_tokens = tools_tokens
         if (
             self.prompt_tokens > 0
             and 0 < self.message_count <= len(messages)
@@ -135,14 +218,25 @@ class RequestContext:
             checkpoint = view.compaction_cache
             source = checkpoint if checkpoint.get("prefix_digest") else checkpoint.get("clips", {})
             cutoff = source.get("cutoff_index", 0)
-            if (
-                0 < cutoff <= len(history)
-                and len(view.history_before_compaction) == len(history)
-                and view.history_before_compaction[:cutoff] != history[:cutoff]
-            ):
-                view.compaction_cache = {**checkpoint, "session_digest": prefix_digest(history, cutoff)}
+            # 前置步骤可能补齐或删除工具结果，投影索引不能直接套回原文。
+            # 只排除可逐条核对的未压缩尾部，无法对应时保守校验本次完整原文。
+            resized = len(view.history_before_compaction) != len(history)
+            if resized:
+                tail = view.history_before_compaction[cutoff:]
+                cutoff = len(history)
+                for original, projected in zip(reversed(history), reversed(tail)):
+                    if original != projected:
+                        break
+                    cutoff -= 1
+            if 0 < cutoff <= len(history) and (resized or view.history_before_compaction[:cutoff] != history[:cutoff]):
+                view.compaction_cache = {
+                    **checkpoint,
+                    "session_cutoff": cutoff,
+                    "session_digest": prefix_digest(history, cutoff),
+                }
         if view.compaction_cache != self.cache:
-            self.cache = view.compaction_cache
+            # 裁剪范围改变后上次计量对应的是旧投影。
+            self.cache = {k: v for k, v in view.compaction_cache.items() if k != "prompt_usage"}
             if on_checkpoint is not None:
                 on_checkpoint(self.cache)
         self.estimated_tokens = view.used_tokens + overhead

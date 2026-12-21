@@ -20,6 +20,7 @@ def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
         assert registry.load_plugin("system-browser", plugin_path)
     sidebar = ui_app["tm"].findChild(TabPanel)
     sidebar._on_ui_plugin_clicked("browser")
+    from ui_plugin_system_browser import browser_window
     from ui_plugin_system_browser.browser_window import _get_current_card
 
     card = _get_current_card()
@@ -31,12 +32,24 @@ def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
     example = tmp_path / "example.html"
     example.write_bytes(b"<title>Browser integration</title><p>local page</p>")
     card.handle_browser_command(example.as_uri())
-    qtbot.waitUntil(lambda: first.title() == "Browser integration", timeout=30000)
-    card.handle_browser_new("")
-    assert card._current_view() is not first
-    card._close_tab(card.current_index())
-    assert card._current_view() is first
-    assert card._stack.currentWidget() is first
+    # browser 命令/开始页搜索每次都新开独立工作台页签
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 2)
+    second = _get_current_card()
+    assert second is not card
+    target_view = second._current_view()
+    qtbot.waitUntil(lambda: target_view.title() == "Browser integration", timeout=30000)
+    # 新建标签页 = 又一个新的工作台页签（独立 BrowserWindowCard）
+    second.handle_browser_new("")
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 3)
+    third = _get_current_card()
+    assert third not in (card, second)
+    assert third._current_view() is not first
+    assert third._wb_tab_id
+    third._close_card()
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 2 and _get_current_card() is second)
+    second._close_card()
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 1)
+    qtbot.waitUntil(lambda: _get_current_card() is card)
 
 
 @pytest.mark.ui
@@ -159,6 +172,7 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
         assert registry.load_plugin(
             "system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
         )
+    from ui_plugin_system_browser import browser_window
     from ui_plugin_system_browser.browser_window import _get_current_card
     from ui_plugin_system_browser.native_player import NativePlayerView, _Controller
 
@@ -173,35 +187,39 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     card = _get_current_card()
     start = card._current_view()
     start.openLinkRequested.emit("https://www.bilibili.com/video/BV1NskvzwE7n/")
-    player = card._current_view()._view
+    # 链接新开页 → 新工作台页签里的独立浏览器卡片
+    qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 2)
+    active = _get_current_card()
+    assert active is not card
+    player = active._current_view()._view
     assert isinstance(player, NativePlayerView)
     assert handles == [int(player._surface.winId())]
     assert not panel.testAttribute(Qt.WA_NativeWindow)
     assert not start.testAttribute(Qt.WA_NativeWindow)
     # 经过主窗坐标命中测试，确认视频区域外的工具栏仍能接收点击。
     window = ui_app["tm"]
-    assert window.isAncestorOf(card)
-    qtbot.waitUntil(lambda: card._shell.ready, timeout=15000)
+    assert window.isAncestorOf(active)
+    qtbot.waitUntil(lambda: active._shell.ready, timeout=15000)
     from ui_plugin_system_browser.control_server import _run_js_sync
 
     def menu_position():
         x, y = _run_js_sync(
-            card._shell,
+            active._shell,
             """(() => {
             const r=document.getElementById('menu').getBoundingClientRect();
             return [r.left+r.width/2,r.top+r.height/2];
         })()""",
         )
-        return card._shell.mapTo(window, QPoint(round(x), round(y)))
+        return active._shell.mapTo(window, QPoint(round(x), round(y)))
 
-    qtbot.waitUntil(lambda: window.childAt(menu_position()) is card._shell.focusProxy(), timeout=5000)
+    qtbot.waitUntil(lambda: window.childAt(menu_position()) is active._shell.focusProxy(), timeout=5000)
     QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_position())
-    qtbot.waitUntil(lambda: card._panel == "menu")
+    qtbot.waitUntil(lambda: active._panel == "menu")
     qtbot.waitUntil(player._container.isHidden)
     QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_position())
     qtbot.waitUntil(player._container.isVisible)
-    card._close_tab(card.current_index())
-    qtbot.waitUntil(lambda: card._current_view() is start)
+    active._close_card()
+    qtbot.waitUntil(lambda: _get_current_card() is card)
 
 
 def _panel_text(card):

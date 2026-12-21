@@ -51,18 +51,30 @@ const ICONS = {
     star: '<path d="M8 2.2l1.8 3.7 4 .5-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4L2.2 6.4l4-.5z"/>',
 };
 /* Servo 的 SVG 内 stroke 不跟随 CSS color（会落成近黑，深色主题下完全看不见），
-   所以图标必须显式给具体色值。取主题变量解析后的实际颜色，跟着换肤走。 */
+   所以图标必须显式给具体色值。取主题变量解析后的实际颜色，跟着换肤走。
+   解析结果按变量名缓存（getComputedStyle 每次都要样式解析，行重渲染时每行
+   2~3 个图标；换肤时 __applyTheme 清空）。 */
+const themeColorCache = {};
 function themeColor(name, fallback) {
+    if (Object.hasOwn(themeColorCache, name)) return themeColorCache[name];
     try {
         const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-        return value || fallback;
+        const out = value || fallback;
+        themeColorCache[name] = out;
+        return out;
     } catch (e) {
         return fallback;
     }
 }
+/* 图标模板缓存：滚动时每帧新建行会创建 2~3 个 SVG，克隆模板比
+   createElementNS + 逐个 setAttribute + innerHTML 便宜；换肤时清空。 */
+const iconTemplates = new Map();
 function icon(name, size, color, fallback) {
     const themeVar = /^--/.test(color || '') ? color : (color ? '' : '--text-secondary');
     const colorFallback = fallback || '#b9b3c2';
+    const key = (name || '') + '|' + (size || 16) + '|' + (themeVar || color || '') + '|' + colorFallback;
+    const cached = iconTemplates.get(key);
+    if (cached) return cached.cloneNode(true);
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('data-kit-icon', name || '');
     svg.setAttribute('viewBox', '0 0 16 16');
@@ -81,7 +93,8 @@ function icon(name, size, color, fallback) {
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     svg.innerHTML = ICONS[name] || '';
-    return svg;
+    if (iconTemplates.size < 512) iconTemplates.set(key, svg);
+    return svg.cloneNode(true);
 }
 /* Servo 不会因已渲染 SVG 的 stroke 变化而重绘（改属性/CSS 变量都只更新
    computed style）；换肤时按当前主题色重建克隆节点并替换以强制重绘。 */
@@ -118,11 +131,23 @@ function highlightInto(node, text, query) {
         pos = idx + q.length;
     }
 }
-function fitText(node, query) {
+function fitText(node, query, width) {
     if (!node.hasAttribute('data-full')) node.setAttribute('data-full', node.textContent || '');
     const full = node.getAttribute('data-full') || '';
     const q = query != null ? query : node.getAttribute('data-query') || '';
+    const fade = node.hasAttribute('data-fade');
+    const w = width != null ? width : (fade ? 0 : node.clientWidth);
+    // fade 节点不截断也不量宽度：文本/查询词没变就跳过（resize 时零 DOM 写入）
+    const sig = full + '\u0001' + q + (fade ? '' : '\u0001' + w);
+    if (node._fitSig === sig) return;
+    node._fitSig = sig;
     node.setAttribute('data-query', q);
+    if (fade) {
+        // data-fade：不截断不加省略号，右侧由 CSS 渐隐遮罩处理（hover 时滑动显示全文）
+        if (q) highlightInto(node, full, q);
+        else if (node.firstElementChild || node.textContent !== full) node.textContent = full;
+        return;
+    }
     let text = full;
     let lead = '';
     if (q) {
@@ -131,21 +156,26 @@ function fitText(node, query) {
     }
     const shown = lead + text;
     node.textContent = shown;
-    if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 1) {
+    // 非 fade（普通数据列表）按实测宽度二分截断，尾部补省略号
+    if (w > 0 && node.scrollWidth > w + 1) {
         let lo = 0;
         let hi = Math.min(shown.length, 240);
         while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);
             node.textContent = shown.slice(0, mid).trimEnd() + '…';
-            if (node.scrollWidth <= node.clientWidth + 1) lo = mid;
+            if (node.scrollWidth <= w + 1) lo = mid;
             else hi = mid - 1;
         }
         node.textContent = shown.slice(0, lo).trimEnd() + '…';
     }
-    highlightInto(node, node.textContent, q);
+    if (q) highlightInto(node, node.textContent, q);
 }
 function fitAll(root) {
-    for (const node of (root || document).querySelectorAll('[data-fit]')) fitText(node);
+    const nodes = (root || document).querySelectorAll('[data-fit]');
+    // 先批量读宽度再逐个写：读写交替会让每个节点各触发一次强制布局
+    const widths = new Array(nodes.length);
+    for (let i = 0; i < nodes.length; i += 1) widths[i] = nodes[i].clientWidth;
+    for (let i = 0; i < nodes.length; i += 1) fitText(nodes[i], undefined, widths[i]);
 }
 let fitTimer = null;
 function scheduleFit(root) {
@@ -202,6 +232,9 @@ window.__drifoxEvents = function (batch) {
 window.__applyTheme = function (css) {
     const style = document.getElementById('theme');
     if (style) style.textContent = css;
+    for (const key in themeColorCache) delete themeColorCache[key];
+    iconTemplates.clear();
+    for (const node of document.querySelectorAll('[data-fit]')) delete node._fitSig;
     refreshIcons(document);
     fitAll();
 };
@@ -465,6 +498,7 @@ kit.list = function (host, opts) {
     let spacer = null;
     let viewport = null;
     let scheduled = false;
+    let fitDirty = false;
     let emptyNode = null;
     let adopted = false;
 
@@ -507,6 +541,7 @@ kit.list = function (host, opts) {
     }
     function render() {
         scheduled = false;
+        if (o.onRender) o.onRender();
         // 自愈：外部若清空过宿主（如空态用 textContent='' 抹掉内容），
         // spacer/viewport 会一起被删。此时 virtual 标志仍是 true，不重建
         // 就永远回不到虚拟滚动 —— 表现为「上千行全部渲染、页面被拉长」。
@@ -545,6 +580,8 @@ kit.list = function (host, opts) {
             if (!wanted.has(key)) { node.remove(); nodes.delete(key); }
         }
         const ordered = [];
+        let rendered = false;
+        const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
         for (const [key, index] of wanted) {
             let node = nodes.get(key);
             if (!node) {
@@ -552,19 +589,23 @@ kit.list = function (host, opts) {
                 node.dataset.key = key;
                 nodes.set(key, node);
             }
-            node.classList.toggle('virtual', !!virtual);
+            if (node._virtual !== !!virtual) {
+                node._virtual = !!virtual;
+                node.classList.toggle('virtual', !!virtual);
+            }
             if (virtual) {
                 node.style.height = rowHeight + 'px';
-                node.style.transform = 'translateY(' + (index * rowHeight) + 'px)';
-            } else {
+                const tf = 'translateY(' + (index * rowHeight) + 'px)';
+                if (node.style.transform !== tf) node.style.transform = tf;
+            } else if (node.style.height || node.style.transform) {
                 node.style.height = '';
                 node.style.transform = '';
             }
             // 只重绘内容变化的行，维持图标节点和按钮状态，避免列表轻刷新时整栏闪动。
-            const revision = typeof o.revision === 'function' ? o.revision() : o.revision;
             const equal = typeof o.equal === 'function' ? o.equal(node._item, items[index]) : node._item === items[index];
             if (o.render && (node._item == null || !equal || node._renderRevision !== revision)) {
                 o.render(node, items[index], index);
+                rendered = true;
             }
             node._item = items[index];
             node._renderRevision = revision;
@@ -576,15 +617,21 @@ kit.list = function (host, opts) {
         }
         if (virtual) spacer.style.height = (items.length * rowHeight) + 'px';
         if (emptyNode) emptyNode.hidden = items.length > 0;
-        scheduleFit(parent);
+        if (rendered || fitDirty) {
+            fitDirty = false;
+            scheduleFit(parent);
+        }
     }
     function schedule() {
         if (scheduled) return;
         scheduled = true;
         requestAnimationFrame(render);
     }
-    host.addEventListener('scroll', schedule, { passive: true });
-    if (window.ResizeObserver) new ResizeObserver(schedule).observe(host);
+    // 非虚拟模式滚动不改变可见集合，不需要重排（虚拟模式才按 range 增删行）
+    host.addEventListener('scroll', () => { if (virtual) schedule(); }, { passive: true });
+    if (window.ResizeObserver) {
+        new ResizeObserver(() => { fitDirty = true; schedule(); }).observe(host);
+    }
 
     return {
         node: host,
@@ -812,4 +859,17 @@ const shell = {
 };
 window.kit = kit;
 window.shell = shell;
+
+/* hover 安全点：Servo 页在指针离开视口后不会收到 mouseleave，:hover 与标题
+   滑动会卡在最后一行。宿主 ServoView.leaveEvent 把指针 move 到这里（1×1
+   无样式命中元素），让渲染器刷新 hover 链并派发 mouseleave。 */
+(() => {
+    const safe = document.createElement('div');
+    safe.id = 'dr-hover-safe';
+    safe.setAttribute('aria-hidden', 'true');
+    safe.style.cssText =
+        'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:auto;'
+        + 'z-index:2147483647;margin:0;padding:0;border:0;background:transparent;';
+    if (document.body) document.body.appendChild(safe);
+})();
 """

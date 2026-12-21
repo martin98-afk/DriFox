@@ -69,3 +69,19 @@ class TestRunBridgeProgressProjection:
         bridge._panel_or_project = lambda window_id, task_id: panel
         bridge._on_retry_status("w1", "t1", "模型请求失败（APIConnectionError），第 1/5 次重试，5s 后继续")
         assert "第 1/5 次重试" in panel.status["t1"]
+
+    def test_activity_phase_is_projected_with_detail(self, qapp, bridge_cls):
+        class _Panel:
+            def __init__(self):
+                self.status = {}
+
+            def set_task_status(self, task_id, text):
+                self.status[task_id] = text
+
+        bridge = bridge_cls(registry=object(), host=object())
+        bridge._tasks["t1"] = {"window_id": "w1", "session_id": "s1"}
+        panel = _Panel()
+        bridge._panel_or_project = lambda window_id, task_id: panel
+        bridge._on_activity_updated("w1", "t1", "running_tools", "read_file")
+        assert panel.status["t1"] == "正在执行工具 · read_file"
+        assert bridge._tasks["t1"]["phase"] == "running_tools"

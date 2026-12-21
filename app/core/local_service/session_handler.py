@@ -121,7 +121,8 @@ class APIHistoryManager:
 
     def _persist_session(self, session_record: Dict) -> None:
         if self._session_store and self._session_store.is_initialized:
-            self._session_store.save_session(session_record)
+            if not self._session_store.save_session(session_record):
+                raise OSError("本地 API 会话写入失败")
 
     @staticmethod
     def _materialize_session_messages(record_src: Dict) -> Dict:
@@ -168,14 +169,7 @@ class APIHistoryManager:
                 if not s.get("messages") and self._session_store and self._session_store.is_initialized:
                     full = self._session_store.get_session(session_id)
                     if full:
-                        messages = full.get("messages", [])
-                        # [T2f] 轻量 blob 的剥离字段在 session_msg_extras 表，必须合并回填；
-                        # 否则轻量消息进后续保存链会丢历史 extras
-                        extras = self._session_store.load_msg_extras(session_id)
-                        if extras:
-                            from app.core.store.session_repository import merge_extras_into
-
-                            merge_extras_into(messages, extras)
+                        messages = self._full_messages(session_id, full.get("messages", []))
                         s["messages"] = messages
                         s["message_count"] = full.get("message_count", len(messages))
                         # system_prompt 轻量列表不加载（None 哨兵），借全量查询回填
@@ -187,9 +181,25 @@ class APIHistoryManager:
         if self._session_store and self._session_store.is_initialized:
             s = self._session_store.get_session(session_id)
             if s is not None:
+                s["messages"] = self._full_messages(session_id, s.get("messages", []))
                 self._revive_session_images(s)
             return s
         return None
+
+    def _full_messages(self, session_id: str, messages: List[Dict]) -> List[Dict]:
+        """读取含剥离字段的完整消息；存储不支持完整读时按 extras 表补回。"""
+        reader = getattr(self._session_store, "get_full_messages", None)
+        if callable(reader):
+            try:
+                return reader(session_id) or []
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[APIHistoryManager] 完整消息读取失败 {session_id[:8]}: {e}")
+        extras = self._session_store.load_msg_extras(session_id)
+        if extras:
+            from app.core.store.session_repository import merge_extras_into
+
+            merge_extras_into(messages, extras)
+        return messages
 
     def get_session_by_index(self, idx: int) -> Optional[List[Dict]]:
         if 0 <= idx < len(self._api_sessions):
@@ -518,12 +528,14 @@ class APISessionHandler:
             return callback
 
         worker_callbacks = {
+            "user_added": make_callback("user_added"),
             "content_received": make_callback("content"),
             "reasoning_content_received": make_callback("reasoning"),
             "tool_call_started": make_callback("tool_call_started"),
             "tool_result_received": make_callback("tool_result"),
             "error_occurred": make_callback("error"),
             "finished_with_content": make_callback("stream_finished"),
+            "messages_updated": make_callback("messages_updated"),
             "finished_with_messages": make_callback("messages_updated"),
             "question_asked": make_callback("question"),
             "permission_approval_requested": make_callback("permission"),
@@ -575,11 +587,22 @@ class APISessionHandler:
 
     def _handle_engine_event(self, stream_id: str, event_name: str, *args, **kwargs) -> None:
         ctx = self._active_streams.get(stream_id)
-        if not ctx or not ctx.is_active:
+        if not ctx or (not ctx.is_active and event_name != "messages_updated"):
             return
 
         event_data = {"stream_id": stream_id, "event": event_name}
 
+        if event_name == "user_added":
+            self._persist_current_session_from_engine(ctx.engine)
+            return
+        if event_name in ("content", "reasoning") and args and args[0]:
+            from app.plugins.contracts.storage import SessionStreamCapability
+
+            store = getattr(self.history_manager, "_session_store", None)
+            if isinstance(store, SessionStreamCapability):
+                field = "content" if event_name == "content" else "reasoning_content"
+                if not store.append_stream_part(ctx.session_id, field, args[0], "", ""):
+                    logger.error(f"[GatewayLocal] 流式片段未提交 {ctx.session_id}")
         if event_name == "content" and args:
             piece = args[0] if args else ""
             ctx.append_content(piece)
@@ -651,6 +674,7 @@ class APISessionHandler:
                 session = ctx.engine._session_manager.get_current_session()
                 if session:
                     session.set_messages(messages, preserve_compaction=True)
+                    self._persist_current_session_from_engine(ctx.engine)
                     logger.debug(f"[GatewayLocal] 消息已更新到 session: {len(messages)} 条")
             return
 

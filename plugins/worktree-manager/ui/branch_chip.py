@@ -14,7 +14,7 @@ import sys
 
 from loguru import logger
 from PyQt5.QtCore import QObject, QRunnable, Qt, pyqtSignal
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy
+from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QSizePolicy
 
 from app.plugins.sdk import GitWorktreeDetector
 from app.plugins.sdk import get_icon
@@ -147,6 +147,9 @@ class BranchChip(QFrame):
         self._detect_signals: BranchDetectSignals | None = None
         self._detect_request_id = 0
 
+        # 左键按下起点（globalPos）：松开未构成拖拽才触发展开工作树
+        self._press_global_pos = None
+
         self._apply_style()
 
     def text(self) -> str:
@@ -209,8 +212,28 @@ class BranchChip(QFrame):
         return p
 
     def mousePressEvent(self, event) -> None:
-        """点击展开左侧边栏中的工作树。"""
+        """按下只记录起点；松开未拖拽才展开左侧边栏中的工作树。
+
+        标题栏拖窗（_TopRowDragFilter）靠按下后的移动发起系统拖动；按下瞬间
+        打开工作树会把拖动误当成点击。
+        """
+        if event.button() == Qt.LeftButton:
+            self._press_global_pos = event.globalPos()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        press_pos = self._press_global_pos
+        self._press_global_pos = None
+        if event.button() != Qt.LeftButton or press_pos is None:
+            super().mouseReleaseEvent(event)
+            return
         event.accept()
+        if not self.rect().contains(event.pos()):
+            return
+        if (event.globalPos() - press_pos).manhattanLength() > QApplication.startDragDistance():
+            return
         try:
             show = _caps("ui.card.show")
             if show is not None:

@@ -143,6 +143,29 @@ def test_visibility_scope_and_one_open_panel(qtbot, composer):
     qtbot.waitUntil(tray.isHidden)
 
 
+def test_detach_drawer_restores_standalone_queue_and_undo(qtbot, composer):
+    win, tray, _ = composer
+    queue, undo = tray._queue, tray._undo
+    queue.set_entries([{"id": "1", "text": "保留排队消息"}])
+    queue.show_card()
+    undo.set_entry("消息已删除", 2)
+    undo.show_card()
+    qtbot.waitUntil(queue._header.isVisible)
+    assert tray.queue_button is None
+    row = queue._rows()[0]
+    members = TeamMemberTray(win)
+    members.bind("run", (Member("head", "leader", "leader", "idle"),), "head", False)
+    tray.mount_members(members)
+    assert tray.queue_button.isChecked() and queue._header.isHidden()
+    tray.queue_button.click()
+    assert queue._scroll.isHidden()
+    tray.unmount_members(members)
+    qtbot.waitUntil(lambda: queue._header.isVisible() and row.isVisible())
+    assert tray.queue_button.isHidden() and undo._depth_label.isVisible()
+    assert undo._ttl_timer.isActive() and tray._project.handle.text()
+    assert queue.geometry().bottom() < undo.y() < tray._project.y()
+
+
 def test_member_strip_scroll_and_reopen(qtbot, composer):
     win, tray, _ = composer
     members = TeamMemberTray(win)

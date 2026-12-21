@@ -18,9 +18,25 @@ import time
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer
 
+try:  # 无包上下文（测试按单文件加载本模块）时钩子不可用，退回仅运行态投影
+    from .run_panel import register_panel_created_hook, unregister_panel_created_hook
+except ImportError:  # pragma: no cover - 仅单文件加载路径
+    register_panel_created_hook = None  # type: ignore[assignment]
+    unregister_panel_created_hook = None  # type: ignore[assignment]
+
 PANEL_ID = "subagent_run"
 _SELF_PLUGIN = "system-subagent"
 _HEARTBEAT_MS = 1000
+# 跨会话完成态保留上限：等窗口切回任务所属会话后补投影收尾，防无限累积
+_MAX_RETAINED_FINISHED = 64
+
+_PHASE_LABELS = {
+    "compacting": "正在整理上下文",
+    "waiting_model": "等待模型响应",
+    "generating": "模型输出中",
+    "planning_tools": "正在准备工具",
+    "running_tools": "正在执行工具",
+}
 
 
 def _alive(widget: Any) -> bool:
@@ -58,8 +74,8 @@ class SubAgentRunBridge(QObject):
         self._bindings: Dict[str, _Binding] = {}
         # task_id → 运行中任务记录（完成后即出表，行留在面板上）
         self._tasks: Dict[str, Dict[str, Any]] = {}
-        # 已接线动作信号的面板（id 防重复连接；面板销毁后 id 可复用，故同时校验属性）
-        self._wired_panels: set = set()
+        # 面板构造钩子（start 注册 / stop 注销；历史回填的面板也经它接线）
+        self._panel_hook: Optional[Any] = None
 
         self._heartbeat = QTimer(self)
         self._heartbeat.setInterval(_HEARTBEAT_MS)
@@ -69,6 +85,9 @@ class SubAgentRunBridge(QObject):
 
     def start(self) -> None:
         """启动心跳并立刻做一次扫描（插件在窗口已就绪时加载，别等 1s）。"""
+        if register_panel_created_hook is not None:
+            self._panel_hook = self._wire_panel
+            register_panel_created_hook(self._panel_hook)
         self._sync_windows()
         self._heartbeat.start()
 
@@ -79,7 +98,9 @@ class SubAgentRunBridge(QObject):
             self._unbind(binding)
         self._bindings.clear()
         self._tasks.clear()
-        self._wired_panels.clear()
+        hook, self._panel_hook = self._panel_hook, None
+        if hook is not None and unregister_panel_created_hook is not None:
+            unregister_panel_created_hook(hook)
         try:
             self._registry.detach_card_inline_panel(PANEL_ID)
         except Exception:
@@ -116,6 +137,54 @@ class SubAgentRunBridge(QObject):
         for window_id in [wid for wid in self._bindings if wid not in seen]:
             self._unbind(self._bindings.pop(window_id, None))
 
+        try:
+            self._flush_window_tasks()
+        except Exception as e:  # noqa: BLE001 - 补投影异常不能打断心跳
+            logger.debug(f"[system-subagent] 运行面板补投影失败: {e}")
+
+    def _window_session_id(self, window_id: str) -> str:
+        """窗口当前显示的会话 id（UI 绑定会话；取不到返回空串）。"""
+        binding = self._bindings.get(window_id)
+        mw = binding.main_widget if binding is not None else None
+        if not _alive(mw):
+            return ""
+        backend = getattr(mw, "backend", None)
+        if backend is None:
+            return ""
+        sid = str(getattr(backend, "_ui_session_id", "") or "")
+        if sid:
+            return sid
+        try:
+            session = backend.get_current_session()
+        except Exception:  # noqa: BLE001
+            session = None
+        return str(getattr(session, "session_id", "") or "")
+
+    def _flush_window_tasks(self) -> None:
+        """心跳补投影：窗口切回任务所属会话后，把挂起的行/完成态补到当前卡片。
+
+        只处理「任务所属会话 == 窗口当前会话」的记录，避免在当前会话卡片上
+        无端创建空面板；跨会话完成的记录在此处收尾后出表。
+        """
+        for window_id in list(self._bindings):
+            current_sid = self._window_session_id(window_id)
+            if not current_sid:
+                continue
+            for task_id, rec in list(self._tasks.items()):
+                if rec.get("window_id") != window_id:
+                    continue
+                if str(rec.get("session_id") or "") != current_sid:
+                    continue
+                panel = self._panel_or_project(window_id, task_id)
+                if panel is None:
+                    continue
+                if rec.get("finished"):
+                    try:
+                        panel.finish_task(task_id, bool(rec.get("success", True)))
+                    except (RuntimeError, AttributeError):
+                        pass
+                    self._tasks.pop(task_id, None)
+
     def _bind(self, window_id: str, main_widget: Any, manager: Any) -> None:
         binding = _Binding(window_id, main_widget, manager)
 
@@ -134,6 +203,12 @@ class SubAgentRunBridge(QObject):
             manager.task_finished,
             lambda tid, result, _wid=window_id: self._on_task_finished(_wid, tid, result),
         )
+        delivery_signal = getattr(manager, "delivery_status", None)
+        if delivery_signal is not None:
+            _connect(
+                delivery_signal,
+                lambda tid, status, _wid=window_id: self._on_delivery_status(_wid, tid, status),
+            )
         self._bindings[window_id] = binding
         logger.debug(f"[system-subagent] 运行面板已绑定窗口 {window_id}")
 
@@ -167,8 +242,14 @@ class SubAgentRunBridge(QObject):
             llm_cfg = getattr(executor, "llm_config", {}) or {}
             model_name = str(llm_cfg.get("模型名称", "") or llm_cfg.get("model", "") or "")
 
+        # 任务所属会话：优先任务锁定值（execute_task 写入 executor），拿不到回退窗口当前会话
+        session_id = str(getattr(executor, "_task_session_id", "") or "") if executor is not None else ""
+        if not session_id:
+            session_id = self._window_session_id(window_id)
+
         self._tasks[task_id] = {
             "window_id": window_id,
+            "session_id": session_id,
             "agent_name": getattr(executor, "display_name", "") or agent_name,
             "description": task_description,
             "model_name": model_name,
@@ -176,6 +257,9 @@ class SubAgentRunBridge(QObject):
             "context": "",
             "finished": False,
             "success": True,
+            "phase": "",
+            "phase_detail": "",
+            "status": "",
             # 计时基线（优先 executor 真起点）：迁卡后新行按此回拨，耗时连续不归零
             "started_at": float(getattr(executor, "start_time", None) or time.time()),
         }
@@ -199,6 +283,14 @@ class SubAgentRunBridge(QObject):
                     lambda tid, msg, _wid=window_id: self._on_retry_status(_wid, tid, msg)
                 )
             except (RuntimeError, TypeError):
+                pass
+            try:
+                executor.activity_updated.connect(
+                    lambda tid, phase, detail, _wid=window_id: self._on_activity_updated(
+                        _wid, tid, phase, detail
+                    )
+                )
+            except (RuntimeError, TypeError, AttributeError):
                 pass
 
         self._project(window_id, task_id)
@@ -234,10 +326,34 @@ class SubAgentRunBridge(QObject):
         重试期间主线程收不到其他事件，行内只剩计时器在动；把状态写出来
         才能区分「真在跑」和「在退避等待」。
         """
+        rec = self._tasks.get(task_id)
+        if rec is not None:
+            rec["status"] = message or ""
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
             try:
                 panel.set_task_status(task_id, message)
+            except (RuntimeError, AttributeError):
+                pass
+
+    def _on_activity_updated(self, window_id: str, task_id: str, phase: str, detail: str) -> None:
+        """执行器阶段 → 面板行状态，阶段文案比单一旋转图标更可观察。"""
+        rec = self._tasks.get(task_id)
+        if rec is None:
+            return
+        phase = str(phase or "").strip()
+        detail = str(detail or "").replace("\r", " ").replace("\n", " ").strip()
+        rec["phase"] = phase
+        rec["phase_detail"] = detail
+        # 重试文案优先保留，下一次阶段事件再恢复正常阶段提示。
+        text = _PHASE_LABELS.get(phase, phase or "运行中")
+        if detail:
+            text = f"{text} · {detail}"
+        rec["status"] = text
+        panel = self._panel_or_project(window_id, task_id)
+        if panel is not None:
+            try:
+                panel.set_task_status(task_id, text)
             except (RuntimeError, AttributeError):
                 pass
 
@@ -256,23 +372,46 @@ class SubAgentRunBridge(QObject):
                 executor = getattr(binding.manager, "_running_tasks", {}).get(task_id)
                 error = getattr(executor, "_execution_error", None) if executor else None
             success = not error
+        rec["finished"] = True
+        rec["success"] = success
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
             try:
                 panel.finish_task(task_id, success)
             except (RuntimeError, AttributeError):
                 pass
-        # 完成后即出表：面板行保留展示，新批次不再迁移旧行（跟最新卡语义）
-        self._tasks.pop(task_id, None)
+            # 完成后即出表：面板行保留展示，新批次不再迁移旧行（跟最新卡语义）
+            self._tasks.pop(task_id, None)
+            return
+        # 跨会话（窗口当前不是任务所属会话）：保留完成态，切回该会话后由心跳补投影收尾
+        finished_ids = [tid for tid, r in self._tasks.items() if r.get("finished")]
+        while len(finished_ids) > _MAX_RETAINED_FINISHED:
+            self._tasks.pop(finished_ids.pop(0), None)
+
+    def _on_delivery_status(self, window_id: str, task_id: str, status: str) -> None:
+        panel = self._panel(window_id)
+        if panel is not None:
+            try:
+                panel.set_task_delivery_status(task_id, status)
+            except (RuntimeError, AttributeError):
+                pass
 
     # ── 投影 ──
 
-    def _panel(self, window_id: str):
-        """取该窗口最新卡片上的运行面板（不存在则触发创建/迁卡）。"""
+    def _panel(self, window_id: str, session_id: str = ""):
+        """取该窗口最新卡片上的运行面板（不存在则触发创建/迁卡）。
+
+        session_id 非空时校验窗口当前会话：窗口已切到别的会话就返回 None，
+        不把任务行挂到别的会话卡片上（也不摘除原会话卡片上的面板）。
+        """
         binding = self._bindings.get(window_id)
         mw = binding.main_widget if binding is not None else None
         if not _alive(mw):
             return None
+        if session_id:
+            current_sid = self._window_session_id(window_id)
+            if current_sid and current_sid != session_id:
+                return None
         try:
             panel = self._registry.attach_card_inline_panel(PANEL_ID, main_widget=mw)
         except Exception as e:  # noqa: BLE001 - 宿主卡片异常不拖垮任务链
@@ -283,18 +422,72 @@ class SubAgentRunBridge(QObject):
         self._wire_panel(panel, window_id)
         return panel
 
-    def _wire_panel(self, panel: Any, window_id: str) -> None:
-        """接面板的动作信号（每实例一次）"""
-        if id(panel) in self._wired_panels or getattr(panel, "_drifox_run_bridge_wired", False):
+    def _wire_panel(self, panel: Any, window_id: str = "") -> None:
+        """接面板的动作信号（每实例一次；window_id 由点击时现场解析，历史面板没有该入参）
+
+        判重只认实例属性：按 id 记集合会在面板销毁后 id 复用时漏接新面板。
+        """
+        if getattr(panel, "_drifox_run_bridge_wired", False):
+            if window_id:
+                try:
+                    panel._drifox_bridge_window_id = window_id
+                except (RuntimeError, AttributeError):
+                    pass
             return
         try:
-            panel.enterSessionRequested.connect(lambda tid, name: self._on_enter_session(window_id, tid, name))
-            panel.stopRequested.connect(lambda tid: self._on_stop_requested(window_id, tid))
+            panel.enterSessionRequested.connect(lambda tid, name, _p=panel: self._on_panel_enter_session(_p, tid, name))
+            panel.stopRequested.connect(lambda tid, _p=panel: self._on_panel_stop_requested(_p, tid))
             panel._drifox_run_bridge_wired = True
+            if window_id:
+                panel._drifox_bridge_window_id = window_id
         except (RuntimeError, AttributeError) as e:
             logger.debug(f"[system-subagent] 面板信号接线失败: {e}")
             return
-        self._wired_panels.add(id(panel))
+
+    def _resolve_window_id(self, panel: Any) -> str:
+        """解析面板所属窗口：显式绑定 → 父链宿主窗口 → 桥接窗口表的当前卡 → 活跃窗口。"""
+        wid = str(getattr(panel, "_drifox_bridge_window_id", "") or "")
+        if wid:
+            return wid
+        try:
+            node = panel.parent()
+        except (RuntimeError, AttributeError):
+            node = None
+        for _ in range(64):
+            if node is None:
+                break
+            wid = getattr(node, "_window_id", None)
+            if wid:
+                return str(wid)
+            try:
+                node = node.parent()
+            except (RuntimeError, AttributeError):
+                node = None
+        for wid, binding in list(self._bindings.items()):
+            card = getattr(binding.main_widget, "_current_assistant_card", None)
+            getter = getattr(card, "get_inline_panel", None)
+            if not callable(getter):
+                continue
+            try:
+                if getter(PANEL_ID) is panel:
+                    return wid
+            except (RuntimeError, AttributeError):
+                continue
+        try:
+            from app.plugins.capabilities.resolve import active_main_widget
+
+            mw = active_main_widget()
+            if mw is not None:
+                return str(getattr(mw, "_window_id", "") or "")
+        except Exception:  # noqa: BLE001 - 无窗口解析能力按未知窗口
+            pass
+        return ""
+
+    def _on_panel_enter_session(self, panel: Any, task_id: str, agent_name: str) -> None:
+        self._on_enter_session(self._resolve_window_id(panel), task_id, agent_name)
+
+    def _on_panel_stop_requested(self, panel: Any, task_id: str) -> None:
+        self._on_stop_requested(self._resolve_window_id(panel), task_id)
 
     def _project(self, window_id: str, task_id: str, panel: Any = None) -> Any:
         """把桥里的任务状态全量投影到当前面板（幂等）。
@@ -305,7 +498,7 @@ class SubAgentRunBridge(QObject):
         if rec is None:
             return panel
         if panel is None:
-            panel = self._panel(window_id)
+            panel = self._panel(window_id, str(rec.get("session_id") or ""))
         if panel is None:
             return None
         try:
@@ -316,6 +509,8 @@ class SubAgentRunBridge(QObject):
                 panel.set_task_tool_count(task_id, rec["tool_count"])
             if rec["context"]:
                 panel.set_task_context(task_id, rec["context"])
+            if rec.get("status"):
+                panel.set_task_status(task_id, rec["status"])
             if rec["finished"]:
                 panel.finish_task(task_id, rec["success"])
         except (RuntimeError, AttributeError) as e:
@@ -324,7 +519,9 @@ class SubAgentRunBridge(QObject):
 
     def _panel_or_project(self, window_id: str, task_id: str):
         """取面板；若该行不在当前面板上（迁卡后的新卡），先全量补齐再返回。"""
-        panel = self._panel(window_id)
+        rec = self._tasks.get(task_id)
+        session_id = str(rec.get("session_id") or "") if rec is not None else ""
+        panel = self._panel(window_id, session_id)
         if panel is None:
             return None
         try:

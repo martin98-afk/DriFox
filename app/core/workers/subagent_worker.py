@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Dict, List, Optional
@@ -166,6 +167,8 @@ class SubAgentExecutor(QThread):
     # 重试状态（task_id, 文案）：API 失败进入退避时发射，供面板显示「第 N/M 次重试」。
     # 与 progress_updated 分开：后者是任务阶段播报，不能当状态位用。
     retry_status = pyqtSignal(str, str)
+    # 稳定的运行阶段，供面板在模型静默、摘要和工具间隙显示当前工作。
+    activity_updated = pyqtSignal(str, str, str)  # task_id, phase, detail
     # ★ T24：ask 行为权限请求（task_id, tool_name, arguments）→ 主线程弹窗
     permission_requested = pyqtSignal(str, str, dict)
 
@@ -233,10 +236,11 @@ class SubAgentExecutor(QThread):
         self._permission_answered = False
         self._start_time: Optional[float] = None  # Unix timestamp, 访问用 @property
         self._last_activity_time: float = time.time()  # 最后活跃时间戳（日志/API/工具），供外部 stall 检测
+        self._activity_phase = ""
+        self._activity_detail = ""
         # 日志存储: [{"type": "progress"|"thinking"|"ai_response"|"tool_call"|"tool_result"|"finish", "content": str, "timestamp": float}]
         # [T-005C] 有界窗口：原实现无上限 append（长任务 1000+ 条 × ≤2KB 常驻）。
-        # _logs 目前只被 get_logs()（当前无调用方）与 _log_store_callback（无注入点）
-        # 消费，属纯内存累积；保留尾部 200 条供未来 UI 读取。
+        # 运行时仅保留最近 200 条，持久化历史从子线程事件读取。
         self._logs: "collections.deque[Dict[str, Any]]" = collections.deque(maxlen=200)
         self._tool_call_count = 0
         self._log_store_callback = None  # 日志存储回调
@@ -295,6 +299,24 @@ class SubAgentExecutor(QThread):
             if self._in_flight_depth == 0:
                 self._in_flight_since = None
                 self._last_activity_time = time.time()
+
+    def _set_activity(self, phase: str, detail: str = "") -> None:
+        """Publish a deduplicated phase update for the task's visible status row."""
+        phase = str(phase or "").strip()
+        detail = str(detail or "").replace("\r", " ").replace("\n", " ").strip()
+        if not phase:
+            return
+        # 相同阶段的流式事件不需要重复刷新 UI，但每个事件都代表真实活跃。
+        # 必须先刷新看门狗时间，避免持续输出同阶段 token 时被判成静默。
+        self._last_activity_time = time.time()
+        if phase == self._activity_phase and detail == self._activity_detail:
+            return
+        self._activity_phase = phase
+        self._activity_detail = detail
+        try:
+            self.activity_updated.emit(self.task_id, phase, detail)
+        except Exception as exc:  # noqa: BLE001 - observability must not break execution
+            logger.debug(f"[SubAgentWorker] 活动状态上报失败: {exc}")
 
     def set_log_store_callback(self, callback):
         """设置日志存储回调"""
@@ -540,7 +562,12 @@ class SubAgentExecutor(QThread):
             _sub_workdir = ""
             _sub_project_name = ""
             try:
-                if self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
+                backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
+                session_id = str(getattr(self, "_task_session_id", "") or "")
+                get_workdir = getattr(backend, "get_session_workdir", None)
+                if session_id and callable(get_workdir):
+                    _sub_workdir = get_workdir(session_id) or ""
+                elif self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
                     _sub_workdir = self.tool_executor.get_workdir() or ""
             except Exception:
                 pass
@@ -847,7 +874,10 @@ class SubAgentExecutor(QThread):
             # 没有工具调用，直接返回结果（提前有结果了）
             if not tool_calls:
                 if store is not None:
-                    store.checkpoint(self.task_id, [*current_messages, {"role": "assistant", "content": response_content}])
+                    reply = {"role": "assistant", "content": response_content}
+                    if current_reasoning:
+                        reply["reasoning_content"] = current_reasoning
+                    store.checkpoint(self.task_id, [*current_messages, reply])
                 # 【修复】将 reasoning_content 以 <think> 标签嵌入结果文本，
                 # 前端 _inject_think_cards 会自动渲染为可折叠思考块
                 if current_reasoning:
@@ -1140,7 +1170,12 @@ class SubAgentExecutor(QThread):
         }
         # project_root：用于 read_project_notes 等需要 workdir 的 hook
         try:
-            if self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
+            backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
+            session_id = str(getattr(self, "_task_session_id", "") or "")
+            get_workdir = getattr(backend, "get_session_workdir", None)
+            if session_id and callable(get_workdir):
+                ctx["project_root"] = get_workdir(session_id) or ""
+            elif self.tool_executor and hasattr(self.tool_executor, "get_workdir"):
                 ctx["project_root"] = self.tool_executor.get_workdir() or ""
         except Exception:
             pass
@@ -1151,6 +1186,11 @@ class SubAgentExecutor(QThread):
             ctx["window_id"] = str(getattr(_backend, "_window_id", "") or "")
         except Exception:
             ctx["window_id"] = ""
+        # session_id：任务锁定会话（统一会话下定向投递/发送的权威键）
+        try:
+            ctx["session_id"] = str(getattr(self, "_task_session_id", "") or "")
+        except RuntimeError:
+            ctx["session_id"] = ""
         if extra:
             ctx.update(extra)
         return ctx
@@ -1527,6 +1567,7 @@ class SubAgentExecutor(QThread):
                 ctx = self._request_context = RequestContext()
 
             def summarize(request):
+                self._set_activity("compacting", "正在整理较早的对话记录")
                 return collect_summary(
                     request,
                     config,
@@ -1550,6 +1591,7 @@ class SubAgentExecutor(QThread):
 
         def create_and_consume():
             """建流 + 消费流一体：SSE 读超时/断流发生在迭代期，只包住建流等于没重试。"""
+            self._set_activity("waiting_model", "等待模型响应")
             stream = transport.create_stream(
                 config,
                 materialized,
@@ -1614,18 +1656,24 @@ class SubAgentExecutor(QThread):
                 tool_calls.append(tc)
             return tc
 
+        # 每次重建网络流都有独立标识。旧请求的半截内容不会拼进重试结果。
+        store = getattr(self, "thread_store", None)
+        attempt = uuid.uuid4().hex if store is not None else ""
         for ev in events:
             if self._is_cancelled:
                 logger.info("[SubAgentWorker] 流式聚合被取消")
                 raise RuntimeError("cancelled")
             etype = getattr(ev, "type", "")
-            if etype == "content_delta":
+            if etype in ("content_delta", "reasoning_delta"):
                 if ev.text:
-                    content_parts.append(ev.text)
-            elif etype == "reasoning_delta":
-                if ev.text:
-                    reasoning_parts.append(ev.text)
+                    self._set_activity("generating", "模型正在输出")
+                    is_text = etype == "content_delta"
+                    if store is not None:
+                        field = "content" if is_text else "reasoning_content"
+                        store.append_part(self.task_id, attempt, field, ev.text)
+                    (content_parts if is_text else reasoning_parts).append(ev.text)
             elif etype == "tool_call_begin":
+                self._set_activity("planning_tools", "模型正在准备工具调用")
                 tc_id = ev.tool_call_id or ""
                 if not tc_id:
                     tc_id = f"subagent_{len(tool_calls)}"
@@ -1772,6 +1820,7 @@ class SubAgentExecutor(QThread):
             if not self._wait_if_paused():
                 tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": "任务已停止，工具未执行"})
                 continue
+            self._set_activity("running_tools", f"正在执行 {tc.get('function', {}).get('name', '工具')}")
             resolved = ToolRegistry.get_instance().resolve_forwarded_call(tc)
             if resolved is not tc:
                 wrapper = tc["function"]["name"]
@@ -1875,7 +1924,15 @@ class SubAgentExecutor(QThread):
                     )
                     continue
                 if getattr(self, "thread_cwd", None) is not None and hasattr(self.tool_executor, "get_workdir"):
-                    if str(self.tool_executor.get_workdir() or "") != self.thread_cwd:
+                    backend = getattr(self.tool_executor, "_backend", None)
+                    session_id = str(getattr(self, "_task_session_id", "") or "")
+                    get_workdir = getattr(backend, "get_session_workdir", None)
+                    current_workdir = (
+                        get_workdir(session_id)
+                        if session_id and callable(get_workdir)
+                        else self.tool_executor.get_workdir()
+                    )
+                    if str(current_workdir or "") != self.thread_cwd:
                         raise RuntimeError("子线程工作目录已切换，工具执行已停止")
                 # 工具结果与本次工具 hook 分开收集，不读父会话收件箱。
                 result = self.tool_executor.execute(
@@ -1884,6 +1941,7 @@ class SubAgentExecutor(QThread):
                     hook_messages=hook_messages,
                     hook_context={
                         "parent_messenger": self.send_parent,
+                        "session_id": str(getattr(self, "_task_session_id", "") or ""),
                         "current_role": "subagent",
                         "is_subagent_call": True,
                         "agent_name": self.agent_name,
@@ -1947,13 +2005,39 @@ class SubAgentExecutor(QThread):
 
         controller = None
         backend = getattr(self.tool_executor, "_backend", None) if self.tool_executor else None
+        session_role = ""
+        sid = str(getattr(self, "_task_session_id", "") or "")
         if backend is not None:
             controller = getattr(backend, "tool_permission_controller", None)
+            try:
+                sess = backend.get_current_session(sid) if sid else None
+                if sess is not None:
+                    from app.core.team.team_manager import session_agent
+
+                    session_role = str(session_agent(sess) or "")
+            except Exception:
+                session_role = ""
 
         policies: Dict[str, str] = {}
+        use_controller_layer = False
         if controller is not None:
-            toggles = controller.get_toggles()
-            behavior = controller.get_behavior()
+            active_agent = str(controller.get_active_agent_name() or "")
+            if session_role:
+                use_controller_layer = (not active_agent) or active_agent == session_role
+            else:
+                # 普通会话：仅当子代理所属任务会话即窗口当前绑定会话时，active 层才代表它
+                try:
+                    bound = str(getattr(backend, "_ui_session_id", "") or "")
+                    use_controller_layer = (not active_agent) or (bool(sid) and sid == bound)
+                except Exception:
+                    use_controller_layer = not active_agent
+            if use_controller_layer:
+                toggles = controller.get_toggles()
+                behavior = controller.get_behavior()
+            else:
+                toggles = controller.get_user_toggles()
+                behavior = controller.get_user_behavior()
+                policies = controller.get_user_tool_policies()
         else:
             from app.utils.config import Settings
 
@@ -1967,11 +2051,21 @@ class SubAgentExecutor(QThread):
             # per-tool 关闭策略优先，缺失回退全局 behavior（与 UI 引擎 _check_tool_permission 同口径）
             from app.core.tools.tool_permission_controller import resolve_tool_off_policy
 
-            return resolve_tool_off_policy(check_name, controller, policies, behavior)
+            return resolve_tool_off_policy(
+                check_name,
+                controller if use_controller_layer else None,
+                policies,
+                behavior,
+            )
 
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（覆盖模板 deny）
         # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
-        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
+        if (
+            controller is not None
+            and use_controller_layer
+            and check_name == tool_name
+            and controller.is_user_modified(check_name)
+        ):
             return "allow"
 
         # 未调整（默认开启）→ 模板 PermissionResolver（模板 deny 执行层拦截）

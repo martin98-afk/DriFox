@@ -595,7 +595,11 @@ def prepare_history_display(session, *, consolidated=False):
 
     # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
     messages = session.messages if consolidated else consolidate_messages(session.messages, owner=session)
-    batches = group_messages_for_display(messages, consolidated=True)
+    batches = group_messages_for_display(
+        messages,
+        consolidated=True,
+        compaction_cache=getattr(session, "compaction_cache", None),
+    )
     if consolidated:
         batches = RestoredHistoryBatches(batches)
     if isinstance(batches, RestoredHistoryBatches):
@@ -1078,6 +1082,7 @@ def create_session_from_record(session_record: dict, messages: list, title: str 
     # 恒为 0，圆环/卡片只能退回本地重新估算，与 API 真实值差出几倍）。
     return ChatSession.from_dict(
         {
+            **session_record,
             "session_id": session_id,
             "name": title,
             "messages": messages,
@@ -1092,6 +1097,17 @@ def create_session_from_record(session_record: dict, messages: list, title: str 
             "last_api_prompt_from_usage": session_record.get("last_api_prompt_from_usage", None),
             "token_calibration": session_record.get("token_calibration", 0),
             "token_calibration_model": session_record.get("token_calibration_model", "") or "",
+            "metadata": {
+                **(session_record.get("metadata", {}) or {}),
+                **(
+                    {"worktree_path": session_record.get("worktree_path")}
+                    if session_record.get("worktree_path")
+                    else {}
+                ),
+            },
+            "originating_project": (
+                session_record.get("originating_project") or session_record.get("project") or ""
+            ),
         }
     )
 
@@ -1155,8 +1171,8 @@ def create_new_session_state(old_session_manager=None, old_chat_engine=None) -> 
     new_session = session_manager.get_current_session()
     new_session_id = new_session.session_id
 
-    if old_chat_engine and hasattr(old_chat_engine, "set_session_manager"):
-        old_chat_engine.set_session_manager(session_manager)
+    # [统一会话] 不再把旧引擎的 session_manager 换成新 SessionManager：每会话引擎
+    # 绑定自己的 BoundSessionManager，换绑会让旧会话 runner 的定向发送写进新会话。
 
     return {
         "session_manager": session_manager,
@@ -1287,6 +1303,12 @@ def save_or_archive_session(
     # API 权威上下文占用值随保存透传（否则一次保存即清零，加载后退回本地估算）
     if session is not None and hasattr(session, "api_usage_dict"):
         save_kwargs.update(session.api_usage_dict())
+    # 会话级元数据（模型选择等）随会话落库；_ 前缀临时态不持久化
+    raw_meta = getattr(session, "metadata", None) if session is not None else None
+    if isinstance(raw_meta, dict):
+        save_kwargs["metadata"] = {
+            k: v for k, v in raw_meta.items() if isinstance(k, str) and not k.startswith("_")
+        }
 
     if target_session_id:
         if history_manager.update_session_by_id(target_session_id, session.messages, **save_kwargs):
@@ -1534,7 +1556,16 @@ def materialize_batch_with_extras(batch: list, session_id: str, load_extras) -> 
     """
     if not batch or not session_id or not callable(load_extras):
         return batch
-    idxs = [m.get("_x_idx") for m in batch if isinstance(m, dict) and isinstance(m.get("_x_idx"), int)]
+    # 中部删除或恢复后，已加载完整字段的旧消息可能仍带原位置。
+    # 只给真正的轻量消息补字段，避免新位置上的工具结果串到旧消息。
+    def missing_extras(msg):
+        return (
+            isinstance(msg, dict)
+            and isinstance(msg.get("_x_idx"), int)
+            and not any(msg.get(field) for field in ("arguments", "reasoning_content", "diff"))
+        )
+
+    idxs = [m["_x_idx"] for m in batch if missing_extras(m)]
     if not idxs:
         return batch
     try:
@@ -1546,7 +1577,7 @@ def materialize_batch_with_extras(batch: list, session_id: str, load_extras) -> 
     out = []
     for m in batch:
         idx = m.get("_x_idx") if isinstance(m, dict) else None
-        patch = patch_by_idx.get(idx) if idx is not None else None
+        patch = patch_by_idx.get(idx) if missing_extras(m) else None
         if patch:
             m2 = dict(m)
             m2.update(patch)
@@ -1939,6 +1970,12 @@ def init_new_session_after_archive(
         # 🛡️ 同步后端 SessionManager 引用，确保 backend.create_session()
         # 使用正确的 SessionManager，而非归档前已废弃的旧实例。
         backend._session_manager = new_state["session_manager"]
+        # [统一会话] UI 绑定必须跟到新会话：不重绑时 backend._ui_session_id 仍停在
+        # 已归档/删除的旧会话，后续发送会经旧会话 runner/引擎派发 → 消息落进别的会话。
+        try:
+            backend.bind_ui_session(new_state["new_session_id"], new_state.get("new_session"))
+        except Exception as exc:  # noqa: BLE001 - 绑定失败不拦归档后新建
+            logger.warning(f"[UnifiedSession] 归档后新建会话绑定 UI 失败: {exc}")
 
     if clear_chat_func:
         clear_chat_func()

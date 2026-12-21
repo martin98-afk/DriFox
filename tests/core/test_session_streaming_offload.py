@@ -1,17 +1,5 @@
 # -*- coding: utf-8 -*-
-"""[E12] 方案 α 前提与行为回归：流式拍 blob 存全量（跳过 extract+write_extras）。
-
-方案 α（leader 批准）：流式拍（尾条 ``_partial`` 声明 + 窗口长度判定成立）跳过
-extract+write_extras，blob 直接存全量消息；落定拍（无 ``_partial``）走完整链
-恢复剥离。窗口内强退恢复由 blob 自含全量结构性保证（崩溃窗口上限 = 一个
-流式拍周期，复用 main_widget 现有 25s partial flush，无新增定时器）。
-
-三个附加验证：
-1. merge_extras_into 对「blob 已含字段」幂等（α 成立前提）：重复 merge 不双写
-   不冲突，结果与单次一致；extras 值与 blob 值相同（窗外未变判定保证）。
-2. 净收益复测见 tmp 基准（serialize 膨胀 vs 跳过节省，汇报数字对照）。
-3. finish 拍触发点 = 现有落定保存链（无 ``_partial`` 的普通 save 即恢复剥离）。
-"""
+"""流式增量恢复、工具扩展字段及旧版残缺回复兼容性回归。"""
 from __future__ import annotations
 
 import os
@@ -123,57 +111,46 @@ def test_merge_extras_blob_field_wins_when_equal():
 # ── 附加验证 3：finish 拍恢复剥离 + α 流式拍行为 ────────────────────
 
 
-def test_streaming_tick_stores_full_blob_and_finish_restores_offload(store):
-    """α 主行为：流式拍（_partial 尾条）blob 全量 + extras 表不写；落定拍恢复剥离。
-
-    崩溃窗口验证：流式拍后直接读库（不调落定 save），窗外字段从 blob 完整恢复
-    （结构性保证，不依赖 extras 表）。
-    """
+def test_streaming_appends_only_parts_and_finish_preserves_offload(store):
+    """片段在独立事务提交，期间主版本与字段索引均不写。"""
     repo = store._session_repo
     sid = "s-alpha"
-    # 落定拍：建基线（剥离生效）
     msgs = _mk_msgs(20)
-    repo.save(_make_session(sid, msgs))
-    ok, rows = repo._execute("SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id = ?", (sid,))
-    assert rows[0]["n"] > 0, "前置：落定拍应有 extras 行"
-    # 流式拍：尾条 _partial（内容变化仅尾条，窗外不变）→ blob 全量、extras 表不动
-    before_rows = rows[0]["n"]
-    streaming = msgs + [{"role": "assistant", "content": "半截回复…", "_partial": True, "timestamp": "t"}]
-    repo.save(_make_session(sid, streaming))
-    ok, rows = repo._execute("SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id = ?", (sid,))
-    assert rows[0]["n"] == before_rows, "流式拍不应写 extras（跳过 write_extras）"
-    # 崩溃模拟：流式拍后直接读库，窗外字段从 blob 完整恢复（零丢失）
-    got = repo.get(sid)["messages"]
-    assert got[1].get("reasoning_content") == msgs[1]["reasoning_content"], "流式拍 blob 应自含窗外字段"
-    # 落定拍：无 _partial → 恢复剥离（extras 表与轻量 blob 回到稳态）
-    repo.save(_make_session(sid, msgs))
-    ok, rows = repo._execute("SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id = ?", (sid,))
-    assert rows[0]["n"] > 0, "落定拍应恢复 extras 剥离"
-    light = repo.get(sid)["messages"]
-    assert "reasoning_content" not in light[1], "落定拍 blob 应回到轻量形态"
-    _roundtrip_ok(repo, sid, msgs)
+    assert repo.save(_make_session(sid, msgs))
+    conn = store._db._conn
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        assert repo.append_stream_part(sid, "content", "半截", "model", "cfg")
+        assert repo.append_stream_part(sid, "content", "回复", "model", "cfg")
+    finally:
+        conn.set_trace_callback(None)
+    writes = [q.strip() for q in statements if q.strip().upper().startswith(("INSERT", "UPDATE", "DELETE"))]
+    assert len(writes) == 2
+    assert all(q.startswith("INSERT INTO session_stream_parts") for q in writes)
+    got = repo.get_full_messages(sid)
+    assert got[1]["reasoning_content"] == msgs[1]["reasoning_content"]
+    assert got[-1]["content"] == "半截回复" and got[-1]["_partial"]
+    final = msgs + [{"role": "assistant", "content": "完整回复"}]
+    assert repo.save(_make_session(sid, final))
+    assert "reasoning_content" not in repo.get(sid)["messages"][1]
+    _roundtrip_ok(repo, sid, final)
 
 
-def test_streaming_tick_new_messages_within_window_skips_offload(store):
-    """流式拍新增消息仍在保活窗内（len 增 ≤ KEEP_RECENT_ROUNDS）→ 同样跳过。"""
+def test_stream_does_not_replay_over_next_turn(store):
     repo = store._session_repo
     sid = "s-win"
     msgs = _mk_msgs(20)
-    repo.save(_make_session(sid, msgs))
-    ok, rows = repo._execute("SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id = ?", (sid,))
-    before = rows[0]["n"]
-    # 追加 3 条（窗宽 3）+ partial 尾条：新增全部在窗内，窗外不变
-    add = [
-        {"role": "user", "content": "新问题", "timestamp": "t"},
-        {"role": "assistant", "content": "新回答", "reasoning_content": "新思考", "timestamp": "t"},
-        {"role": "assistant", "content": "半截…", "_partial": True, "timestamp": "t"},
-    ]
-    repo.save(_make_session(sid, msgs + add))
-    ok, rows = repo._execute("SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id = ?", (sid,))
-    assert rows[0]["n"] == before, "窗内新增的流式拍不应写 extras"
-    # 落定恢复
-    repo.save(_make_session(sid, msgs + add[:2]))
-    _roundtrip_ok(repo, sid, msgs + add[:2])
+    assert repo.save(_make_session(sid, msgs))
+    assert repo.append_stream_part(sid, "reasoning_content", "新思考", "", "")
+    assert repo.append_stream_part(sid, "content", "半截", "", "")
+    assert repo.get_full_messages(sid)[-1]["reasoning_content"] == "新思考"
+    final = msgs + [{"role": "assistant", "content": "完成"}, {"role": "user", "content": "下轮"}]
+    assert repo.save(_make_session(sid, final))
+    assert repo.append_stream_part(sid, "content", "第二轮", "", "")
+    got = repo.get_full_messages(sid)
+    assert len(got) == len(final) + 1
+    assert got[-1]["content"] == "第二轮" and "reasoning_content" not in got[-1]
 
 
 def test_streaming_tick_beyond_window_or_shrink_runs_full_chain(store):

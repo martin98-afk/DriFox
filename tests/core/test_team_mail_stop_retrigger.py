@@ -63,10 +63,10 @@ class TestWatcherNoRetriggerOnStatusWriteback:
         """用例1：状态写回（running/pending）不触发 _check_and_process_pending"""
         win = self._make_window(team_manager)
         mail_id = _drop_mail(team_manager, "win_02")
-        win._known_mail_ids = win._snapshot_mail_ids()  # 模拟启动快照
+        win._team_known_ids = {"win_02": win._snapshot_mail_ids()}  # 模拟启动快照
 
         calls = []
-        win._check_and_process_pending = lambda: calls.append("called")
+        win._check_and_process_pending = lambda *a, **k: calls.append("called")
 
         # 模拟流式注入（mark running 写回 → directoryChanged）
         team_manager.mark_mail_running(mail_id, "win_02")
@@ -81,10 +81,10 @@ class TestWatcherNoRetriggerOnStatusWriteback:
         """用例2：新邮件文件出现仍触发处理（回归保护）"""
         win = self._make_window(team_manager)
         _drop_mail(team_manager, "win_02", mail_id="mail_1")
-        win._known_mail_ids = win._snapshot_mail_ids()
+        win._team_known_ids = {"win_02": win._snapshot_mail_ids()}
 
         calls = []
-        win._check_and_process_pending = lambda: calls.append("called")
+        win._check_and_process_pending = lambda *a, **k: calls.append("called")
 
         # 新邮件到达（新建文件 → directoryChanged）
         _drop_mail(team_manager, "win_02", mail_id="mail_2")
@@ -98,10 +98,10 @@ class TestWatcherNoRetriggerOnStatusWriteback:
         win._team_fs_watcher = SimpleNamespace(directories=lambda: [], addPath=lambda p: None)  # 目录从 watcher 丢失
         win._rearm_team_watcher = MethodType(OpenAIChatToolWindow._rearm_team_watcher, win)
         _drop_mail(team_manager, "win_02", mail_id="mail_1")
-        win._known_mail_ids = win._snapshot_mail_ids()
+        win._team_known_ids = {"win_02": win._snapshot_mail_ids()}
 
         calls = []
-        win._check_and_process_pending = lambda: calls.append("called")
+        win._check_and_process_pending = lambda *a, **k: calls.append("called")
 
         # 状态写回后重挂：不应触发（停止回滚 pending 不被 5s 轮询重新拉起）
         team_manager.mark_mail_pending("mail_1", "win_02")
@@ -173,7 +173,7 @@ class TestStopCooldown:
         )
         fake._get_team_manager = lambda: team_manager
         # G3 修复后冷却分支会安排重检：打桩隔离 QTimer（本用例只断言"冷却内不拉起"）
-        fake._schedule_pending_recheck = lambda: None
+        fake._schedule_pending_recheck = lambda *a, **k: None
         fake._check_and_process_pending = MethodType(OpenAIChatToolWindow._check_and_process_pending, fake)
         return fake
 
@@ -184,8 +184,8 @@ class TestStopCooldown:
         win._last_stop_time = time.monotonic()  # 刚停止
 
         processed = []
-        win._process_team_task = lambda mail: processed.append(mail["id"])
-        win._inject_team_mail_as_hook = lambda mail: processed.append(("hook", mail["id"]))
+        win._process_team_task = lambda mail, *_a: processed.append(mail["id"])
+        win._inject_team_mail_as_hook = lambda mail, *_a: processed.append(("hook", mail["id"]))
 
         win._check_and_process_pending()
         assert processed == [], f"冷却期内不应处理 pending 邮件，实际 {processed}"
@@ -197,8 +197,8 @@ class TestStopCooldown:
         win._last_stop_time = time.monotonic() - 5.0  # 5s 前停止，已过期
 
         processed = []
-        win._process_team_task = lambda mail: processed.append(mail["id"])
-        win._inject_team_mail_as_hook = lambda mail: processed.append(("hook", mail["id"]))
+        win._process_team_task = lambda mail, *_a: processed.append(mail["id"])
+        win._inject_team_mail_as_hook = lambda mail, *_a: processed.append(("hook", mail["id"]))
 
         win._check_and_process_pending()
         assert processed == [mail_id], f"冷却过期后应处理 pending 邮件，实际 {processed}"

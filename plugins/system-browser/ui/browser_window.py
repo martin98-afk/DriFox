@@ -1,12 +1,14 @@
 """工作台浏览器。Web 外框只控制当前卡片，网页与控制通道隔离。"""
 
+import base64
 import json
 import secrets
 from pathlib import Path
 from urllib.parse import quote
 
 from PyQt5 import sip
-from PyQt5.QtCore import QStandardPaths, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QBuffer, QIODevice, QStandardPaths, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QIcon, QImage, QPixmap
 from PyQt5.QtWidgets import QApplication, QStackedWidget, QWidget
 
 from app.plugins.sdk import caps_for, theme_manager
@@ -23,31 +25,131 @@ from .theme import theme_colors
 from .url_bar import is_blank_page, normalize_url
 
 _CURRENT_CARD = None
+_OPEN_CARDS: list = []  # 所有存活的非隐身浏览器卡片（一个卡片 = 一个工作台页签）
 _PASSWORD_SCRIPT = (Path(__file__).parent / "password_manager.js").read_text(encoding="utf-8")
+_FAVICON_FORMATS = {
+    "rgba8": (QImage.Format_RGBA8888, 4),
+    "bgra8": (QImage.Format_ARGB32, 4),
+    "rgb8": (QImage.Format_RGB888, 3),
+    "k8": (QImage.Format_Grayscale8, 1),
+}
+
+def _favicon_data_uri(event):
+    """Servo favicon 事件（原始像素 base64）→ PNG data URI，无有效图标返回空串。"""
+    if not isinstance(event, dict) or event.get("empty"):
+        return ""
+    try:
+        width = int(event.get("width") or 0)
+        height = int(event.get("height") or 0)
+        raw = base64.b64decode(str(event.get("data") or ""), validate=True)
+    except (ValueError, TypeError):
+        return ""
+    if not (0 < width <= 512 and 0 < height <= 512):
+        return ""
+    spec = _FAVICON_FORMATS.get(str(event.get("format") or ""))
+    if spec is None:
+        return ""
+    image_format, channels = spec
+    if len(raw) < width * height * channels:
+        return ""
+    image = QImage(raw, width, height, width * channels, image_format)
+    if image.isNull():
+        return ""
+    if image.width() > 32 or image.height() > 32:
+        image = image.scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    else:
+        image = image.copy()
+    buffer = QBuffer()
+    if not buffer.open(QIODevice.WriteOnly) or not image.save(buffer, "PNG"):
+        return ""
+    return "data:image/png;base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
+
+
+def _alive(widget):
+    return widget is not None and not sip.isdeleted(widget)
+
+
+def _forget_open_card(card):
+    try:
+        _OPEN_CARDS.remove(card)
+    except ValueError:
+        pass
+
+
+def _workbench_api():
+    try:
+        return caps_for("window.workbench", plugin="system-browser", surface="ui")
+    except Exception:
+        return None
 
 
 def _get_current_card():
-    if _CURRENT_CARD is not None and not sip.isdeleted(_CURRENT_CARD):
+    global _CURRENT_CARD
+    if _alive(_CURRENT_CARD):
         return _CURRENT_CARD
-    return None
+    _CURRENT_CARD = None
+    for card in reversed(_OPEN_CARDS):
+        if _alive(card) and (not card.isWindow() or card.isVisible()):
+            _CURRENT_CARD = card
+            break
+    return _CURRENT_CARD
+
+
+def browser_cards():
+    """当前打开的浏览器页签卡片（工作台页签 / 独立窗口），按创建顺序"""
+    cards = []
+    for card in _OPEN_CARDS:
+        if not _alive(card):
+            continue
+        if card.isWindow() and not card.isVisible():
+            continue
+        cards.append(card)
+    return cards
+
+
+def open_browser_tab(url="", provider=None):
+    """打开一个新的独立浏览器页签（工作台动态页签，不复用现有页签）；失败返回 None"""
+    wb = _workbench_api()
+    if wb is None:
+        return None
+    tab_id = f"page-{secrets.token_hex(4)}"
+    card = BrowserWindowCard(tab_id=tab_id, url=url or "")
+    if provider is not None:
+        card.set_context_provider(provider)
+    try:
+        ok = bool(wb["open_tab"](tab_id, card.tab_title(), card, activate=True))
+    except Exception:
+        ok = False
+    if not ok:
+        card.deleteLater()
+        return None
+    return card
 
 
 def reveal_browser():
-    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
+    """取当前可见/可激活的浏览器页签；没有则新开一个独立页签"""
+    global _CURRENT_CARD
     card = _get_current_card()
-    if card is None or not card.isVisible():
-        UIPluginRegistry.get_instance().reveal_floating_card("browser")
-    return _get_current_card()
+    if card is not None:
+        if card.isVisible():
+            return card
+        if card.activate() and _alive(card) and card.isVisible():
+            return card
+        if _CURRENT_CARD is card:
+            _CURRENT_CARD = None
+    return open_browser_tab("")
 
 
 class BrowserWindowCard(QWidget):
     closed = pyqtSignal()
 
-    def __init__(self, parent=None, *, private=False):
+    def __init__(self, parent=None, *, private=False, url="", tab_id=""):
         super().__init__(parent)
         global _CURRENT_CARD
         self.private = private
+        self._wb_tab_id = str(tab_id or "")
+        self._last_tab_title = None
+        self._last_tab_favicon = None
         self.manual = False
         self.reason = ""
         self.activity = []
@@ -67,8 +169,8 @@ class BrowserWindowCard(QWidget):
         self.busy.setSingleShot(True)
         self.busy.timeout.connect(self._changed)
         self._context_provider = None
-        self._views = []
-        self._closed_stack = []
+        self._view = None
+        self._entry = {"url": "about:blank", "title": "新标签页", "loading": False, "favicon": ""}
         self._loader = data.AsyncDataLoader(self)
         self._requests = {}
         self._records = {}
@@ -84,11 +186,20 @@ class BrowserWindowCard(QWidget):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._sync)
-        self._new_tab()
+        self._setup_view(url)
         install_shortcuts(self)
         theme_manager.register_refresh_target(self)
         if not private:
             _CURRENT_CARD = self
+            _OPEN_CARDS.append(self)
+            self.destroyed.connect(lambda *_, c=self: _forget_open_card(c))
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if not self.private:
+            global _CURRENT_CARD
+            _CURRENT_CARD = self
+            QTimer.singleShot(0, lambda: None if sip.isdeleted(self) else self._sync_workbench_title())
 
     def set_context_provider(self, provider):
         self._context_provider = provider
@@ -120,21 +231,24 @@ class BrowserWindowCard(QWidget):
 
     @property
     def home(self):
-        return not self._views or is_blank_page(self.current_url())
+        return self._view is None or is_blank_page(self.current_url())
 
     def _changed(self):
         self._timer.start(0)
 
     def _sync(self):
         view = self._current_view()
-        if not view:
+        if view is None:
             return
         self._layout_views()
+        entry = self._entry
         self._shell.send(
             "state",
             {
-                "tabs": [{k: v for k, v in tab.items() if k != "view"} for tab in self._views],
-                "index": self.current_index(),
+                "url": entry["url"],
+                "title": entry["title"],
+                "loading": entry["loading"],
+                "favicon": entry["favicon"],
                 "home": self.home,
                 "private": self.private,
                 "back": view.history().canGoBack(),
@@ -148,56 +262,150 @@ class BrowserWindowCard(QWidget):
                 "busy": not self.manual and bool(self.running or self.busy.isActive()),
             },
         )
+        self._sync_workbench_title()
+
+    def tab_title(self):
+        title = (self._entry.get("title") or "").strip()
+        if title:
+            return title
+        url = self._entry.get("url") or ""
+        if not url or is_blank_page(url):
+            return "新标签页"
+        return url
+
+    def _tab_icon_from_favicon(self):
+        """当前网页 favicon data URI → QIcon；无图标时返回空 QIcon（回退插件图标）"""
+        uri = self._entry.get("favicon") or ""
+        prefix = "data:image/png;base64,"
+        if not uri.startswith(prefix):
+            return QIcon()
+        try:
+            raw = base64.b64decode(uri[len(prefix):])
+            pixmap = QPixmap()
+            if not pixmap.loadFromData(raw, "PNG") or pixmap.isNull():
+                return QIcon()
+            return QIcon(pixmap)
+        except Exception:
+            return QIcon()
+
+    def _sync_workbench_title(self):
+        """页面标题/favicon → 工作台页签标题与图标"""
+        if self.private or sip.isdeleted(self):
+            return
+        title = self.tab_title()
+        favicon = self._entry.get("favicon") or ""
+        title_changed = title != self._last_tab_title
+        favicon_changed = favicon != self._last_tab_favicon
+        if not title_changed and not favicon_changed:
+            return
+        self._last_tab_title = title
+        self._last_tab_favicon = favicon
+        wb = _workbench_api()
+        if wb is None:
+            return
+        kwargs = {}
+        if title_changed:
+            kwargs["title"] = title
+        if favicon_changed:
+            kwargs["icon"] = self._tab_icon_from_favicon()
+        try:
+            wb["update_tab"](self._wb_tab_id or "browser", **kwargs)
+        except Exception:
+            pass
+
+    def activate(self):
+        """切到本页签（工作台页签激活 / 隐身窗口抬窗）"""
+        if self.private:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            return True
+        if self.isVisible():
+            return True
+        if not self._wb_tab_id:
+            # 所有浏览器页签都是动态页签（无 _wb_tab_id 的旧主卡片不再走直连注册表）
+            return False
+        wb = _workbench_api()
+        if wb is None:
+            return False
+        try:
+            return bool(wb["open_tab"](self._wb_tab_id, self.tab_title(), self, activate=True))
+        except Exception:
+            return False
 
     def _current_view(self):
-        return self._stack.currentWidget()
-
-    def current_index(self):
-        return self._index_for_view(self._current_view())
-
-    def _index_for_view(self, view):
-        return next((i for i, tab in enumerate(self._views) if tab["view"] is view), -1)
+        view = getattr(self, "_view", None)
+        return view if _alive(view) else None
 
     def current_url(self):
-        return self._views[self.current_index()]["url"]
+        return self._entry["url"]
 
-    def _new_tab(self, url=""):
+    def _setup_view(self, url=""):
         view = BrowserView(self._stack, private=self.private)
-        idx = len(self._views)
-        entry = {"view": view, "url": url or "about:blank", "title": "新标签页", "loading": False}
-        self._views.append(entry)
+        self._view = view
+        self._entry = {"url": "about:blank", "title": "新标签页", "loading": False, "favicon": ""}
         self._stack.addWidget(view)
         view.openLinkRequested.connect(self._new_tab)
         view.linkMenuRequested.connect(lambda href, x, y: self._link_menu(view, href, x, y))
         view.urlChanged.connect(lambda u: self._url_changed(view, u))
-        view.titleChanged.connect(lambda title: self._update(view, title=title or view.url().host() or "新标签页"))
+        view.titleChanged.connect(
+            lambda title: self._update(view, title=title or view.url().host() or "新标签页")
+        )
+        view.faviconChanged.connect(lambda event: self._favicon_changed(view, event))
         view.loadStarted.connect(lambda: self._started(view))
         view.loadFinished.connect(lambda ok: self._loaded(view, ok))
         view.renderProcessTerminated.connect(lambda *_: self._loaded(view, False))
         view.controlWheel.connect(lambda *_: self._changed())
-        self.switch_tab(idx)
-        if is_blank_page(url):
+        if is_blank_page(url or ""):
             view.show_start_page()
         else:
             self._navigate_to_url(url)
-        return idx
+
+    def _new_tab(self, url=""):
+        """新建浏览器标签页：在工作台开一个独立页签（无工作台/隐身窗口时当前页打开）"""
+        if not self.private and open_browser_tab(url or "", provider=self._context_provider) is not None:
+            return True
+        return self._open_in_place(url)
+
+    def _open_in_place(self, url=""):
+        """回退路径：没有工作台能力时在当前页面里打开（隐身窗口单页模式）"""
+        view = self._current_view()
+        if view is None:
+            return False
+        if url and not is_blank_page(url):
+            self._navigate_to_url(url)
+            return True
+        self.dismiss()
+        self._design_mode.stop()
+        self._entry.update(url="about:blank", title="新标签页", loading=False, favicon="")
+        view.show_start_page()
+        self._changed()
+        return True
 
     def _update(self, view, **values):
-        idx = self._index_for_view(view)
-        if idx >= 0:
-            self._views[idx].update(values)
-            self._changed()
+        if view is not self._current_view():
+            return
+        self._entry.update(values)
+        self._changed()
 
     def _url_changed(self, view, url):
         self._update(view, url=view.display_url(url).toString())
 
+    def _favicon_changed(self, view, event):
+        if not isinstance(event, dict):
+            return
+        uri = _favicon_data_uri(event)
+        if uri or event.get("empty"):
+            self._update(view, favicon=uri)
+
     def _started(self, view):
-        if view is self._current_view():
-            self._design_mode.stop()
+        if view is not self._current_view():
+            return
+        self._design_mode.stop()
         self._update(view, loading=True)
 
     def _loaded(self, view, ok):
-        if self._index_for_view(view) < 0:
+        if view is not self._current_view():
             return
         url = view.url().toString()
         self._update(view, loading=False, url=url)
@@ -225,6 +433,20 @@ class BrowserWindowCard(QWidget):
         from .credentials import normalize_origin
 
         return normalize_origin(url)
+
+    @staticmethod
+    def _credentials_saved(origin, username, password):
+        """该站点已保存同用户名同密码时不重复弹保存提示。"""
+        from .credentials import get_password, matching_passwords
+
+        needle = username.casefold().strip()
+        for row in matching_passwords(origin, username):
+            if needle and row["username"].casefold().strip() != needle:
+                continue
+            _, saved = get_password(row["id"])
+            if saved and saved == password:
+                return True
+        return False
 
     def _poll_password_candidate(self):
         if self.private or self._password_poll_pending or sip.isdeleted(self):
@@ -259,8 +481,9 @@ class BrowserWindowCard(QWidget):
                     username = str(candidate.get("username") or "").strip()
                     password = candidate.get("password")
                     if isinstance(password, str) and password and len(password) <= 4096:
-                        self._show_password_prompt(view, origin, username, password)
-                        return
+                        if not self._credentials_saved(origin, username, password):
+                            self._show_password_prompt(view, origin, username, password)
+                            return
             lookup = events.get("lookup")
             if isinstance(lookup, dict) and lookup.get("type") == "lookup":
                 if self._origin(lookup.get("origin", "")) == origin:
@@ -354,9 +577,16 @@ class BrowserWindowCard(QWidget):
             return
         username = json.dumps(row["username"])
         secret = json.dumps(password)
-        self._current_view().page().runJavaScript(f"window.__drifoxFillCredentials?.({username},{secret})")
+
+        def done(filled):
+            if sip.isdeleted(self):
+                return
+            self._set_status("未找到可填充的登录框" if filled is False else "已填入登录信息")
+
+        self._current_view().page().runJavaScript(
+            f"window.__drifoxFillCredentials?.({username},{secret})", done
+        )
         self.dismiss()
-        self._set_status("已填入登录信息")
 
     def _refresh_passwords(self):
         from .credentials import available, list_passwords
@@ -389,39 +619,6 @@ class BrowserWindowCard(QWidget):
         self._h264_checked = True
         if not supported:
             self._set_status("当前内核不支持 H.264，可在菜单中用系统浏览器打开")
-
-    def switch_tab(self, index):
-        if not 0 <= index < len(self._views):
-            return
-        self.dismiss()
-        self._design_mode.stop()
-        view = self._views[index]["view"]
-        self._stack.setCurrentWidget(view)
-        if self._tools:
-            self._inspector.attach(view)
-        self._changed()
-
-    def _close_tab(self, index):
-        if not 0 <= index < len(self._views):
-            return
-        if index == self.current_index():
-            self._design_mode.stop()
-            self._inspector.detach()
-        entry = self._views.pop(index)
-        if not is_blank_page(entry["url"]):
-            self._closed_stack = (self._closed_stack + [entry["url"]])[-10:]
-        self._stack.removeWidget(entry["view"])
-        entry["view"].deleteLater()
-        if not self._views:
-            self._new_tab()
-        else:
-            self.switch_tab(self.current_index())
-
-    def restore_tab(self):
-        if self._closed_stack:
-            self._new_tab(self._closed_stack.pop())
-        else:
-            self._set_status("没有可恢复的标签")
 
     def _navigate_to_url(self, text):
         text = text.strip()
@@ -458,7 +655,7 @@ class BrowserWindowCard(QWidget):
             view._leave_page_fullscreen()
         elif self._design_mode.is_active():
             self._design_mode.stop()
-        elif self._views[self.current_index()]["loading"]:
+        elif self._entry["loading"]:
             self.stop()
         elif self._tools:
             self.open_devtools()
@@ -493,7 +690,6 @@ class BrowserWindowCard(QWidget):
         if self.private and name in {
             "history",
             "downloads",
-            "bookmarks",
             "settings",
             "agent",
             "passwords",
@@ -504,7 +700,7 @@ class BrowserWindowCard(QWidget):
         self._layout_views()
         self._shell.setFocus()
         self._shell.send("panel", name)
-        if name in {"history", "downloads", "bookmarks"}:
+        if name in {"history", "downloads"}:
             self._query(name)
         elif name == "settings":
             self._shell.send("settings", get_config().get_all())
@@ -532,7 +728,6 @@ class BrowserWindowCard(QWidget):
 
     def refresh_records(self):
         if not self.private:
-            self._query("bookmarks")
             self._query("history")
 
     def _query(self, kind):
@@ -552,18 +747,6 @@ class BrowserWindowCard(QWidget):
     def _refresh_download_panel(self):
         if self._panel == "downloads":
             self._query("downloads")
-
-    def _toggle_current_bookmark(self):
-        if self.home or self.private:
-            return
-        url = self.current_url()
-        if any(row["url"] == url for row in self._records.get("bookmarks", [])):
-            ok = data.remove_bookmark(url)
-        else:
-            ok = data.add_bookmark(url, self._current_view().title())
-        if not ok:
-            self._set_status("无法更新收藏")
-        self._query("bookmarks")
 
     def _toggle_design_mode(self, note=""):
         if not self.home and not self.private:
@@ -694,7 +877,7 @@ class BrowserWindowCard(QWidget):
             self.zoom(value)
         elif action == "clearSite":
             self._inspector.clear(value)
-        elif action in {"settings", "remove", "clear", "folder"}:
+        elif action in {"settings", "clear", "folder"}:
             if not self.private:
                 self._manage_data(action, value)
         else:
@@ -714,9 +897,6 @@ class BrowserWindowCard(QWidget):
             self.dismiss()
             get_config().update({key: bool(value[key]) for key in DEFAULT_CONFIG})
             self._set_status("拦截设置已保存")
-        elif action == "remove":
-            data.remove_bookmark(value)
-            self._query("bookmarks")
         elif action == "clear" and value in {"history", "downloads"}:
             (data.clear_history if value == "history" else data.clear_downloads)()
             self._query(value)
@@ -729,16 +909,7 @@ class BrowserWindowCard(QWidget):
 
     def _browser_action(self, action, value):
         view = self._current_view()
-        if action == "move":
-            source, dest = value
-            if 0 <= source < len(self._views) and 0 <= dest < len(self._views):
-                self._views.insert(dest, self._views.pop(source))
-                self._changed()
-        elif action == "others" and 0 <= value < len(self._views):
-            for i in reversed(range(len(self._views))):
-                if i != value:
-                    self._close_tab(i)
-        elif action == "external" and not self.home:
+        if action == "external" and not self.home:
             from .external_open import open_url_external
 
             if not open_url_external(self.current_url()):
@@ -759,14 +930,10 @@ class BrowserWindowCard(QWidget):
             handlers = {
                 "navigate": lambda: self._navigate_to_url(value),
                 "new": lambda: self._new_tab(value or ""),
-                "switch": lambda: self.switch_tab(value),
-                "close": lambda: self._close_tab(value),
-                "restore": self.restore_tab,
                 "back": view.back,
                 "forward": view.forward,
                 "reload": self._reload,
                 "stop": self.stop,
-                "star": self._toggle_current_bookmark,
                 "pick": lambda: self._toggle_design_mode(value or ""),
                 "inspect": self.open_devtools,
                 "refreshTools": self._inspector.refresh,
@@ -782,17 +949,31 @@ class BrowserWindowCard(QWidget):
         self.dismiss()
         if self.private:
             self.close()
+        elif self._wb_tab_id:
+            wb = _workbench_api()
+            try:
+                if wb is not None and wb["close_tab"](self._wb_tab_id):
+                    return
+            except Exception:
+                pass
+            self.closed.emit()
         else:
             self.hide()
             self.closed.emit()
 
     def deleteLater(self):
         global _CURRENT_CARD
+        _forget_open_card(self)
         if _CURRENT_CARD is self:
             _CURRENT_CARD = None
-            from .incognito import close_all_incognito_windows
+            if not self._wb_tab_id:
+                from .incognito import close_all_incognito_windows
 
-            close_all_incognito_windows()
+                close_all_incognito_windows()
+        try:
+            self._design_mode.stop()
+        except Exception:
+            pass
         self._loader.cleanup()
         self._timer.stop()
         self._password_poll_timer.stop()
@@ -806,13 +987,16 @@ class BrowserWindowCard(QWidget):
 
     @staticmethod
     def handle_browser_command(args):
-        if card := reveal_browser():
-            card._navigate_to_url(args or "")
+        url = args or ""
+        if open_browser_tab(url) is not None:
+            return
+        card = _get_current_card()
+        if card is not None:
+            card._navigate_to_url(url)
 
     @staticmethod
     def handle_browser_new(args):
-        if card := reveal_browser():
-            card._new_tab()
+        return open_browser_tab(args or "")
 
     @staticmethod
     def handle_browser_devtools(args):

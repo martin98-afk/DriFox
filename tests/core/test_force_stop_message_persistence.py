@@ -83,6 +83,34 @@ def test_apply_interrupted_messages_to_session_basic():
     assert last["content"] == "partial streamed reply"
 
 
+def test_apply_interrupted_messages_keeps_late_interject_written_to_session():
+    """worker 启动后预写入的插话不能被旧快照覆盖。"""
+    widget = _make_widget_with_session([
+        {"role": "user", "content": "hello", "_turn_id": "u1"},
+    ])
+    session = widget.session_manager.get_current_session()
+    session.messages.append(
+        {
+            "role": "user",
+            "content": "late interject",
+            "_turn_id": "u2",
+            "_interject_pending": True,
+        }
+    )
+
+    applied = widget._apply_interrupted_messages_to_session([
+        {"role": "user", "content": "hello", "_turn_id": "u1"},
+        {"role": "assistant", "content": "partial streamed reply"},
+    ])
+
+    assert applied is True
+    assert [m.get("content") for m in session.messages] == [
+        "hello",
+        "partial streamed reply",
+        "late interject",
+    ]
+
+
 def test_apply_interrupted_messages_to_session_empty_input():
     """空 messages → 不应用，session 保持不变"""
     widget = _make_widget_with_session([

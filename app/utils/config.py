@@ -791,7 +791,7 @@ class Settings(QConfig):
         """用密码解锁密钥：成功则回填明文、清除 locked，返回 True"""
         if not self.verify_secret_password(password):
             return False
-        from app.utils.secret_store import SecretStore, unwrap_secrets
+        from app.utils.secret_store import SecretStore, is_ciphertext, unwrap_secrets
 
         # locked 期间内存里是空值（密文只留在 _cipher_backup），先把密文填回
         # 内存再解密，否则 unwrap 对空值无动作、解锁后仍拿不到明文
@@ -810,9 +810,16 @@ class Settings(QConfig):
                 from app.utils.secret_store import decrypt_secret
 
                 records = deepcopy(pending_providers)
+                # 跨设备残留的密文占位不是可用密钥：先清掉，让云端密钥包回填，
+                # 云端没有该条时 restore_providers 会保留本机刚解出的明文。
+                for info in records.values():
+                    if isinstance(info, dict) and is_ciphertext(info.get("API_KEY")):
+                        info.pop("API_KEY", None)
                 if self._provider_vault_ciphertext:
                     cloud_keys = json.loads(decrypt_secret(self._provider_vault_ciphertext, password))[VAULT]
                     for key, info in records.items():
+                        if not isinstance(info, dict):
+                            continue
                         uid = str(info.get("config_id") or key).strip()
                         if uid in cloud_keys and not info.get("API_KEY"):
                             info["API_KEY"] = cloud_keys[uid]
@@ -947,7 +954,7 @@ class Settings(QConfig):
     auto_start = ConfigItem("General", "AutoStart", False, BoolValidator())
 
     # 版本信息
-    current_version = "v0.8.0-beta"
+    current_version = "v0.8.0b4"
     # 构建变体：pyqt5 | pyside6。同一 Release 同时挂两套安装包，更新器据此选包，
     # 插件市场据此选官方插件库分支（pyqt5 → main，pyside6 → pyside6）。
     # CI 构建期由 release.yml 的 Inject build_variant 步骤按 matrix 覆写，缺省取本分支值。
@@ -1118,8 +1125,8 @@ class Settings(QConfig):
         OptionsValidator(["narrow", "standard", "wide", "full"]),
     )
 
-    # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）
-    ui_message_identity = ConfigItem("UI", "MessageIdentity", True, BoolValidator())
+    # 消息身份行：每条消息顶部显示发送者头像 + 名称（插件可覆盖身份）；出厂默认关闭
+    ui_message_identity = ConfigItem("UI", "MessageIdentity", False, BoolValidator())
 
     # 系统「减少动态效果」关闭时是否仍播放动效（外观页「始终播放动效」）。
     # 默认 False = 尊重系统辅助功能偏好；True 时不查询系统开关。

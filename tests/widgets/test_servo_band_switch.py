@@ -157,3 +157,21 @@ def test_partial_frame_cannot_confirm_marker_removal(qapp, first, end):
     assert sent == ["presented"]
     assert view._band_pending == _MARKER
     assert view._paint_y == 0
+
+
+def test_texture_waits_for_probed_marker_and_clean_frame(qapp, monkeypatch):
+    from app.widgets.servo_view import ServoView
+
+    calls = []
+    view = _viewer_stub(
+        _surface_receiver=object(),
+        _sync_visible_band=lambda: None,
+        _send=lambda cmd, **fields: calls.append((cmd, fields)),
+    )
+    monkeypatch.setattr(ServoView, "_present_frame", lambda self, *args, **kw: calls.append(("show", kw["surface"])))
+    view._present_frame(_MARKER, 8, 8, surface=1)
+    view._present_frame(b"", 8, 8, surface=2)
+    assert view._band_pending == _MARKER
+    view._present_frame(bytes(4), 8, 8, surface=3)
+    assert view._paint_y == 400
+    assert calls == [("presented", {}), ("presented", {}), ("surface_probe", {"enabled": False}), ("show", 3)]

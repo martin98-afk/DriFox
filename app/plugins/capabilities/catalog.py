@@ -102,7 +102,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "session.history",
             _M,
-            "持久化历史会话只读面（列表/归档/项目聚合/按 session_id 定位；经 HistoryManager）",
+            "持久化历史只读面（会话列表、按 session_id 定位、有限消息窗口与压缩状态；经 HistoryManager）",
             _UI,
         ),
         _spec(
@@ -289,7 +289,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "window.workbench",
             _M,
-            "打开/刷新右侧工作台页；page(key) 取页面实例供插件对自己的页做原位操作",
+            "打开/刷新右侧工作台页、取页实例；open_tab/close_tab/update_tab 管理插件自己的动态工作台页签",
             _UI,
             value_style="value",
         ),

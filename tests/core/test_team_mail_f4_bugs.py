@@ -228,7 +228,7 @@ class TestTaskStreamFinishedFinalize:
         fake._last_non_hook_assistant_text = staticmethod(lambda s: "AI 回复")
         fake._finalize_single_team_mail = MethodType(OpenAIChatToolWindow._finalize_single_team_mail, fake)
         fake._on_task_stream_finished = MethodType(OpenAIChatToolWindow._on_task_stream_finished, fake)
-        fake._check_and_process_pending = lambda: None
+        fake._check_and_process_pending = lambda *a, **k: None
         return fake
 
     def test_unresponded_requeues_pending(self, team_manager):

@@ -60,6 +60,8 @@ from PyQt5.QtGui import (
     QColor,
     QFontMetrics,
     QPixmap,
+    QTextCharFormat,
+    QTextCursor,
     QTextDocument,
     QWheelEvent,
 )
@@ -503,6 +505,7 @@ class MessageCard(SimpleCardWidget):
     openFileRequested = pyqtSignal(str, str)  # (path, tool_call_id) — 工具卡路径点击 → 宿主打开
     subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
     branchRequested = pyqtSignal(int, int)  # round_index, message_index — 用户点击页脚「分支」按钮时触发
+    retryRequested = pyqtSignal()  # 报错卡片「重试」→ 宿主发送继续任务
     saveFileRequested = pyqtSignal(str, str)  # code, lang
     lazyRenderCompleted = pyqtSignal()  # 懒渲染完成信号，用于通知滚动保持
     modelLabelClicked = pyqtSignal(str, str, str)  # model_name, config_id, provider_name — 用户点击页脚模型标签时触发
@@ -881,6 +884,8 @@ class MessageCard(SimpleCardWidget):
         self._apply_card_style()
         if self._footer_bar is not None:
             self._apply_footer_style()
+        if self._error_card is not None:
+            self._error_card.refresh_theme()
         # 更新头像
         if hasattr(self, "_av_label"):
             set_style_sheet_if_changed(self._av_label, self._build_avatar_style())
@@ -1120,13 +1125,12 @@ class MessageCard(SimpleCardWidget):
         hb = QHBoxLayout(hover_btns)
         hb.setContentsMargins(0, 0, 0, 0)
         hb.setSpacing(1)
-        for ic, tp, cb in [
-            (get_icon("分支"), "从此条分支新对话", lambda: self._emit_branch_requested()),
-            (get_icon("复制"), "复制", lambda: self.actionRequested.emit(self.get_plain_text(), "copy")),
-        ]:
-            b = self._make_footer_button(ic, tp)
-            b.clicked.connect(cb)
-            hb.addWidget(b)
+        branch_btn = self._make_footer_button(get_icon("分支"), "从此条分支新对话")
+        branch_btn.clicked.connect(lambda: self._emit_branch_requested())
+        hb.addWidget(branch_btn)
+        copy_btn = self._make_footer_button(get_icon("复制"), "复制")
+        copy_btn.clicked.connect(lambda: self._copy_footer_text(copy_btn))
+        hb.addWidget(copy_btn)
 
         footer_actions = []
         try:
@@ -1168,6 +1172,43 @@ class MessageCard(SimpleCardWidget):
             button.setToolTip(tooltip)
             install_hover_tooltip(button, delay_ms=200)
         return button
+
+    def _copy_footer_text(self, button):
+        """页脚复制按钮：复制全文，图标短暂切换为勾号后自动恢复（不弹 InfoBar）。"""
+        from PyQt5.QtWidgets import QApplication
+
+        try:
+            clipboard = QApplication.clipboard()
+            if clipboard is None:
+                return
+            clipboard.setText(self.get_plain_text())
+        except Exception as e:
+            logger.warning(f"[MessageCard] 页脚复制失败: {e}")
+            return
+        self._flash_copy_icon(button)
+
+    def _flash_copy_icon(self, button):
+        """复制成功反馈：图标短暂切换为勾号，1.5s 后自动恢复。"""
+        if button is None:
+            return
+        try:
+            button.setIcon(get_icon("check"))
+            timer = getattr(button, "_copy_reset_timer", None)
+            if timer is None:
+                timer = QTimer(button)
+                timer.setSingleShot(True)
+                timer.timeout.connect(lambda: self._restore_copy_icon(button))
+                button._copy_reset_timer = timer
+            timer.start(1500)
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _restore_copy_icon(button):
+        try:
+            button.setIcon(get_icon("复制"))
+        except RuntimeError:
+            pass
 
     def set_meta_info(self, elapsed: float = None, token_usage: dict = None):
         """设置助手卡片的元信息（耗时；token 总量与速度展示已移除，由插件经 footer_stat 注入）
@@ -2198,13 +2239,13 @@ class MessageCard(SimpleCardWidget):
             pass
 
     def _identity_enabled(self) -> bool:
-        """身份行显示开关（设置项，默认开；取配置失败时视为开启）"""
+        """身份行显示开关（设置项，默认关；取配置失败时视为关闭）"""
         try:
             from app.utils.config import Settings
 
             return bool(Settings.get_instance().ui_message_identity.value)
         except Exception:
-            return True
+            return False
 
     def _build_identity_header(self, parent, align_right: bool):
         """构建身份行控件（两行：名称 + 时间）；开关关闭或不适用时返回 None。"""
@@ -2434,13 +2475,16 @@ class MessageCard(SimpleCardWidget):
                     f"[MessageCard] 用户按钮栏插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}"
                 )
         for ic, tp, cb in [
-            (get_icon("复制"), "复制", lambda: self._copy_user_message()),
+            (get_icon("复制"), "复制", None),
             (get_icon("撤销"), "撤销到这里", self.undoRequested.emit),
             (get_icon("删除"), "删除", self.deleteRequested.emit),
         ]:
             b = LiteIconButton(ic, self)
             b.setToolTip(tp)
-            b.clicked.connect(cb)
+            if cb is None:
+                b.clicked.connect(lambda _c=False, _b=b: self._copy_user_message(_b))
+            else:
+                b.clicked.connect(cb)
             b.setFixedSize(26, 26)  # 弱化处理：比助手卡 32px 更小
             install_hover_tooltip(b, delay_ms=200)
             bl.addWidget(b)
@@ -2640,6 +2684,7 @@ class MessageCard(SimpleCardWidget):
         # 记录正文末项，按实际使用顺序创建的附加控件始终排在页脚前。
         self._details_anchor = main.itemAt(main.count() - 1).widget()
         self._retry_status_widget = None
+        self._error_card = None
 
         if self.role == "welcome":
             self._build_welcome_mode_tabs(main)
@@ -2838,6 +2883,8 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             return
         self._apply_card_style()
+        if self._error_card is not None:
+            self._error_card.hide()
         if self._retry_status_widget is not None:
             self._retry_status_widget.hide()
         # [PERF] 去掉 repaint()：同步强制重绘会把整卡 paint 塞进当前这一拍，
@@ -2875,6 +2922,8 @@ class MessageCard(SimpleCardWidget):
         self._anim_timer.stop()
         self._retrying = False
         self.error = False
+        if self._error_card is not None:
+            self._error_card.hide()
         if self._retry_status_widget is not None:
             self._retry_status_widget.hide()
         self._apply_card_style()
@@ -3120,14 +3169,13 @@ class MessageCard(SimpleCardWidget):
 
         Args:
             is_error: 是否为错误状态
-            error_message: 错误信息（错误状态时显示在状态栏）
+            error_message: 错误信息（错误状态时显示在独立错误卡片）
         """
         self.error = is_error
         if is_error:
             self._retrying = False
             self._anim_timer.stop()
-            # 显示错误状态栏（而不是隐藏）
-            self._show_error_status(error_message)
+            self._show_error_card(error_message)
             # 检测深浅色模式，选择合适背景
             try:
                 from app.utils.theme_manager import theme_manager
@@ -3138,56 +3186,33 @@ class MessageCard(SimpleCardWidget):
             bd = "#ff4d4d"
             bg = "#FFF5F5" if _is_light else "#2a1f1f"
         else:
+            if self._error_card is not None:
+                self._error_card.hide()
             if self._retry_status_widget is not None:
                 self._retry_status_widget.hide()
             bd, bg = self._base_border, self._base_bg
         self._apply_card_style(border=bd, bg=bg)
 
-    def _show_error_status(self, error_message: str):
-        """显示错误状态信息（复用重试状态栏UI，但显示错误信息）"""
-        self._ensure_retry_status_bar()
-        self._retry_error_type = "错误"
-        self._retry_type_label.setText("❌")
-        self._retry_attempt_label.setText(error_message if error_message else "请求失败")
-        self._retry_wait_label.setText("")
-        self._retry_spinner.setText("⚠")
-        # 检测深浅色模式，选择合适的错误文字颜色
-        try:
-            from app.utils.theme_manager import theme_manager
+    def _ensure_error_card(self):
+        """懒创建独立错误卡片（正文之后、页脚之前，与重试状态栏同位）。"""
+        if self._error_card is not None:
+            return
+        from app.widgets.error_card import ErrorCard
 
-            _is_light = theme_manager.is_light_theme()
-        except Exception:
-            _is_light = False
-        _err_text_color = "#DC2626" if _is_light else "#ff6b6b"
-        _err_sub_color = "#B91C1C" if _is_light else "#ff9999"
-        # 改变状态栏样式为错误风格
-        self._retry_status_widget.setStyleSheet(
-            """
-            QWidget {
-                background: rgba(255, 40, 40, 0.08);
-                border-top: 1px solid rgba(255, 60, 60, 0.2);
-                border-radius: 0px;
-            }
-            """
-        )
-        self._retry_type_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: {_err_text_color};
-                font-size: {scale_font_size(14)}px;
-                font-weight: bold;
-            }}
-            """
-        )
-        self._retry_attempt_label.setStyleSheet(
-            f"""
-            QLabel {{
-                color: {_err_sub_color};
-                font-size: {scale_font_size(12)}px;
-            }}
-            """
-        )
-        self._retry_status_widget.setVisible(True)
+        self._error_card = ErrorCard(self)
+        self._error_card.setVisible(False)
+        self._error_card.retryRequested.connect(self.retryRequested.emit)
+        self._error_card.copyRequested.connect(lambda text: self.actionRequested.emit(text, "copy"))
+        main = self.layout()
+        anchor = self.__dict__.get("options_widget") or self.__dict__.get("resize_placeholder") or self._details_anchor
+        main.insertWidget(main.indexOf(anchor) + 1, self._error_card)
+
+    def _show_error_card(self, error_message: str):
+        """显示独立错误卡片（替代旧的状态栏错误文本）。"""
+        self._ensure_error_card()
+        self._error_card.set_error(error_message)
+        self._error_card.setVisible(True)
+
 
     def is_user_reading_inside(self) -> bool:
         """用户是否正在卡片内部（WebEngine 侧）滚动阅读。
@@ -4573,6 +4598,82 @@ class MessageCard(SimpleCardWidget):
             except (RuntimeError, TypeError):
                 pass
 
+    def apply_search_highlight(
+        self,
+        query: str,
+        *,
+        scroll: bool = False,
+        occurrence_index: int = 0,
+        tool_call_id: str | int | None = None,
+        on_position=None,
+    ) -> int:
+        """在当前卡片正文中高亮搜索词。网页正文通过 DOM，用户气泡使用选区。"""
+        query = str(query or "").strip()
+        token = self._search_token = object()
+        if scroll and self.role == "user" and self.viewer is None:
+            self._ensure_user_viewer()
+        viewer = getattr(self, "viewer", None)
+        if viewer is None:
+            return 0
+        if self.role == "user" and hasattr(viewer, "text_edit"):
+            edit = viewer.text_edit
+            selections = []
+            if query:
+                cursor = QTextCursor(edit.document())
+                fmt = QTextCharFormat()
+                fmt.setBackground(QColor("#ffe08a"))
+                fmt.setForeground(QColor("#1f2937"))
+                while True:
+                    cursor = edit.document().find(query, cursor)
+                    if cursor.isNull():
+                        break
+                    selection = QTextEdit.ExtraSelection()
+                    selection.cursor = cursor
+                    selection.format = fmt
+                    selections.append(selection)
+                if selections and scroll:
+                    target = selections[min(max(0, occurrence_index), len(selections) - 1)]
+                    edit.setTextCursor(target.cursor)
+                    edit.ensureCursorVisible()
+            edit.setExtraSelections(selections)
+            return len(selections)
+        if not hasattr(viewer, "page"):
+            return 0
+        from app.widgets.message_search import search_highlight_script
+
+        script = search_highlight_script(query, occurrence_index if scroll else -1, tool_call_id)
+
+        def current():
+            return (
+                self._search_token is token
+                and self.viewer is viewer
+                and not (isinstance(viewer, QObject) and sip.isdeleted(viewer))
+            )
+
+        def run(remaining=20):
+            if not current():
+                return
+
+            def retry():
+                if remaining and query and current():
+                    QTimer.singleShot(100, lambda: run(remaining - 1))
+
+            def positioned(top):
+                if not current() or not scroll:
+                    return
+                if not isinstance(top, (int, float)):
+                    retry()
+                elif on_position:
+                    on_position(round(top * getattr(viewer, "zoomFactor", lambda: 1)()))
+
+            if not getattr(viewer, "_is_js_ready", True):
+                retry()
+            elif (page := viewer.page()) is not None:
+                page.runJavaScript(script, positioned if scroll else None)
+
+        run()
+        return 0
+
     def recyclable_for_pool(self) -> bool:
         """T-021：当前是否可被回收进池（隐藏/切 tab 触发的批量回收用）。
 
@@ -4728,6 +4829,7 @@ class MessageCard(SimpleCardWidget):
                 # 🐛 流式态同步必须覆盖「已结束的本轮对话」：_is_history=False 只代表
                 # 保持展开，不代表还在流式。Qt 渲染器同规则保持一致。
                 if self._streaming:
+                    self.viewer._streaming = True
                     self.viewer._sync_streaming_dock(True)
                 else:
                     self.viewer._streaming = False
@@ -4829,8 +4931,11 @@ class MessageCard(SimpleCardWidget):
                 # 渲染走流式分支（流式形态/字数统计），叠加 _on_js_ready 坞态兑底
                 # 误开 → 卡片重现流式结构（多 tab 并行时配额收缩+池被争抢，回退
                 # 新建概率大增，后台标签页切回即触发）。
-                if not self._streaming:
-                    self.viewer._streaming = False
+                # 反向同样必须同步：切回后台运行中会话时卡片 _streaming=True 且
+                # viewer 来自池复用（reset_for_reuse 已置 False），只处理 False 分支
+                # 会让 viewer 保持 False → 渲染走非流式完成态（简洁模式工具/思考区
+                # 折叠），流式消息切回即被折叠。
+                self.viewer._streaming = bool(self._streaming)
                 # 让 viewer 的 restore 逻辑知道哪些工具结果已到达，
                 # 避免全量重渲染时把已完成的运行框以“运行中”状态复活。
                 self.viewer._restore_finished_ids = self._finished_streaming_ids
@@ -5820,14 +5925,16 @@ class MessageCard(SimpleCardWidget):
         except Exception:
             pass
 
-    def _copy_user_message(self):
+    def _copy_user_message(self, button=None):
         """用户卡片工具栏「复制」：直接复制全文，不走 actionRequested 信号链
 
         避免信号链引起的 _on_code_action（clipboard.setText + InfoBar 动画），
         消除主线程阻塞（大文本 clipboard 操作）和 InfoBar 滑入动画叠加造成的闪烁。
+        传入 button 时复制成功后图标短暂切换为勾号。
         """
         if hasattr(self.viewer, "_copy_to_clipboard"):
             self.viewer._copy_to_clipboard(copy_selection=False)
+            self._flash_copy_icon(button)
 
     def get_plain_text(self) -> str:
         if self.role == "assistant":
@@ -7122,6 +7229,7 @@ class MessageCard(SimpleCardWidget):
             self.saveFileRequested,
             self.lazyRenderCompleted,
             self.modelLabelClicked,
+            self.retryRequested,
         ]
         for sig in signals:
             try:

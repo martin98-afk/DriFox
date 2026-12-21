@@ -35,10 +35,10 @@
         "key": "handoff_threshold_percent",
         "label": "交接线（有效容量 %）",
         "type": "number",
-        "default": "95",
+        "default": "70",
         "min": 50,
         "max": 99,
-        "description": "按有效上下文容量计。请设置在自动压缩触发线之上，仅当压缩后的请求仍超线时交接。",
+        "description": "按有效上下文容量计，默认 70%。请设置在自动压缩触发线之上，仅当压缩后的请求仍超线时交接。",
         "pipeline": {"group": "handoff", "role": "line", "style": "handoff", "scale": "percent", "of": "effective"}
       }
     ]

@@ -96,7 +96,7 @@ def _mark_active(base: Path | None, key: str) -> None:
     except Exception:
         pass
 
-def hook(event: str, context: dict, threshold: float = 0.95) -> str:
+def hook(event: str, context: dict, threshold: float = 0.7) -> str:
     """超过阈值时登记补写提示；始终返回空串或提示文本（不向工具结果追加内容）"""
     context = context or {}
     # 子智能体不参与：交接是会话级动作，触发只会污染父会话的交接文档
@@ -139,14 +139,21 @@ def hook(event: str, context: dict, threshold: float = 0.95) -> str:
     _mark_active(base, key)
 
     wid = str(context.get("window_id") or "").strip()
+    sid = str(context.get("session_id") or "").strip()
     from app.plugins.sdk import caps_for
 
     send = caps_for("session.send")
-    if send is not None and wid:
+    if send is not None and (wid or sid):
         # 队列里再留一条：本轮若提前结束，补写提示会作为独立消息发出。
-        # 必须带 window_id：不带就落到活跃窗口（串窗根因）。
+        # 必须带 window_id + expected_session_id：不带就落到活跃窗口/窗口当前
+        # 会话（多窗口串窗、单窗口切会话串会话）。
         try:
-            send(_COMPACT_PROMPT, ephemeral=True, window_id=wid)
+            kwargs = {"ephemeral": True}
+            if wid:
+                kwargs["window_id"] = wid
+            if sid:
+                kwargs["expected_session_id"] = sid
+            send(_COMPACT_PROMPT, **kwargs)
         except Exception:
             pass
 

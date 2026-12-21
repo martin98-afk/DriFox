@@ -73,8 +73,46 @@ def _session_history(host: Any):
     def get_messages(session_id: str) -> Any:
         return _history().get_session_messages(session_id)
 
+    def get_message_window(
+        session_id: str,
+        *,
+        before_index: int | None = None,
+        limit: int = 60,
+        content_limit: int = 0,
+        message_around_id: str = "",
+    ) -> dict:
+        return _history().get_session_message_window(
+            session_id,
+            before_index=before_index,
+            limit=limit,
+            content_limit=content_limit,
+            message_around_id=message_around_id,
+        )
+
+    def search_content(
+        query: str,
+        *,
+        session_ids: list[str] | None = None,
+        limit: int = 100,
+        is_cancelled=None,
+    ) -> list[dict]:
+        return _history().search_session_content(
+            query, session_ids=session_ids, limit=limit, is_cancelled=is_cancelled
+        )
+
     def team_sessions(run_id: str) -> list:
         return list(_history().get_team_sessions_by_run_id(run_id) or [])
+
+    def temp_sessions() -> list:
+        """当前窗口内存里的临时会话（不落盘、不属于任何项目，供「最近」分组显示）。"""
+        fn = getattr(host, "_list_temp_sessions", None)
+        if not callable(fn):
+            return []
+        try:
+            return list(fn() or [])
+        except Exception as e:
+            logger.warning(f"[Capability] 读取临时会话失败: {e}")
+            return []
 
     return {
         "list": list_sessions,
@@ -83,7 +121,10 @@ def _session_history(host: Any):
         "find_index": find_index,
         "session": get_session,
         "messages": get_messages,
+        "message_window": get_message_window,
+        "search_content": search_content,
         "team_sessions": team_sessions,
+        "temp_sessions": temp_sessions,
     }
 
 
@@ -104,14 +145,11 @@ def _session_history_write(host: Any):
         return ok
 
     def move_to_project(session_id: str, project: str) -> bool:
-        """按 session_id 移动会话到项目（内部做 index 解析，调用方不必自己查）。"""
+        """按 session_id 移动会话到项目（按 id 定位，避免 index 竞态）。"""
         if not session_id or not project:
             return False
         hm = _history()
-        idx = hm.find_index_by_session_id(session_id)
-        if idx is None:
-            return False
-        ok = bool(hm.move_to_project(idx, project))
+        ok = bool(hm.move_to_project_by_id(session_id, project))
         if ok:
             _notify(host)
         return ok
@@ -203,9 +241,29 @@ def _session_manage(host: Any):
       承担，这里只做纯新建）
     """
 
-    def select(session_id: str) -> bool:
+    def select(session_id: str, message_id: str = "") -> bool:
         if not session_id:
             return False
+        # 不允许重复加载同一会话：已有标签页承载该会话（含正在流式输出）时
+        # 直接切过去，不再新开标签页或重新加载（避免同一会话多标签/多份状态）。
+        try:
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            tm = TabManagerWindow.get_instance()
+        except Exception:
+            tm = None
+        activate = getattr(tm, "activate_session_window", None)
+        if callable(activate):
+            try:
+                if activate(session_id):
+                    if message_id:
+                        target_host = tm._single_view() if tm is not None else host
+                        target = getattr(target_host, "_jump_to_history_message", None)
+                        if callable(target):
+                            target(message_id)
+                    return True
+            except Exception as e:
+                logger.warning(f"[Capability] 跳转已打开会话失败 session={session_id}: {e}")
         record = _history().get_session_by_session_id(session_id)
         if record is None:
             return False
@@ -217,14 +275,22 @@ def _session_manage(host: Any):
                 from app.widgets.tab_manager_window import TabManagerWindow
 
                 tm = TabManagerWindow.get_instance()
-                if tm is not None and tm.spawn_tab(host, session_record=record) is not None:
-                    return True
+                if tm is not None:
+                    target_host = tm.spawn_tab(host, session_record=record)
+                    if target_host is not None:
+                        if message_id:
+                            target = getattr(target_host, "_jump_to_history_message", None)
+                            if callable(target):
+                                target(message_id)
+                        return True
             except Exception as e:
                 logger.warning(f"[Capability] 流式保护开新标签页失败: {e}")
         loader = getattr(host, "_load_session_from_record", None)
         if not callable(loader):
             return False
         try:
+            if message_id:
+                setattr(host, "_pending_history_message_id", message_id)
             loader(record)
         except Exception as e:
             logger.warning(f"[Capability] 加载会话失败 session={session_id}: {e}")
@@ -232,7 +298,10 @@ def _session_manage(host: Any):
         return True
 
     def new() -> bool:
-        fn = getattr(host, "_create_new_session", None)
+        # 唯一新建页草稿：新建对话进入草稿（发消息前不占标签页）
+        fn = getattr(host, "_new_chat_action", None)
+        if not callable(fn):
+            fn = getattr(host, "_create_new_session", None)
         if not callable(fn):
             return False
         try:
@@ -242,7 +311,27 @@ def _session_manage(host: Any):
             return False
         return True
 
-    return {"select": select, "new": new}
+    def new_temp() -> bool:
+        # 先走正常新建（旧会话在 _create_new_session 内落盘），再把空白新会话切到临时态；
+        # 不直接调 set_temp_scope(True) 否则旧会话会被提前标成临时而跳过落盘。
+        fn = getattr(host, "_new_chat_action", None)
+        if not callable(fn):
+            fn = getattr(host, "_create_new_session", None)
+        if not callable(fn):
+            return False
+        try:
+            fn()
+            setter = getattr(host, "set_temp_scope", None)
+            if callable(setter):
+                setter(True)
+            input_area = getattr(host, "input_area", None)
+            if input_area is not None and hasattr(input_area, "setFocus"):
+                input_area.setFocus()
+        except Exception as e:
+            logger.warning(f"[Capability] 新建临时会话失败: {e}")
+            return False
+        return True
+    return {"select": select, "new": new, "new_temp": new_temp}
 
 
 # ──────────────────── 项目（读 / 写） ────────────────────
@@ -328,6 +417,19 @@ def _project_write(host: Any):
             return False
         return _call("_on_archive_project", project)
 
+    def delete(project: str) -> bool:
+        """永久删除项目（会话/工作目录/偏好关联数据）。"""
+        if not project:
+            return False
+        fn = getattr(host, "_on_delete_project", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(project))
+        except Exception as e:
+            logger.warning(f"[Capability] 项目操作 _on_delete_project 失败: {e}")
+            return False
+
     def export_archive(project: str) -> bool:
         if not project:
             return False
@@ -373,6 +475,7 @@ def _project_write(host: Any):
         "create": create,
         "submit": submit,
         "archive": archive,
+        "delete": delete,
         "export_archive": export_archive,
         "import_archive": import_archive,
         "open_folder": open_folder,
@@ -411,12 +514,12 @@ def _team_session(host: Any):
             return False
         return True
 
-    def enter_member(member_record: dict) -> bool:
+    def enter_member(member_record: dict, message_id: str = "") -> bool:
         fn = getattr(host, "_on_team_member_selected", None)
         if not callable(fn) or not isinstance(member_record, dict):
             return False
         try:
-            fn(member_record)
+            fn(member_record, message_id=message_id)
         except Exception as e:
             logger.warning(f"[Capability] 进入团队成员会话失败: {e}")
             return False

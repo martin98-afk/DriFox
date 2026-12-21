@@ -51,8 +51,52 @@ class IndependentWorktreeChip(QCheckBox):
         except Exception:
             return ""
 
+    def _temp_scope(self) -> bool:
+        """当前窗口是否临时会话（临时对话页 / 唯一新建页草稿临时态）。"""
+        try:
+            return bool(getattr(self._host, "_is_temp_scope", False))
+        except Exception:
+            return False
+
+    def _workdir(self) -> str:
+        """当前窗口生效工作目录（优先宿主解析，缺失退回实例缓存）。"""
+        try:
+            resolver = getattr(self._host, "_resolve_project_workdir", None)
+            if callable(resolver):
+                wd = resolver()
+                if wd:
+                    return str(wd)
+            project = getattr(self._host, "_current_project", "") or ""
+            wd_map = getattr(self._host, "_current_workdir", {}) or {}
+            return str(wd_map.get(project, "") or "")
+        except Exception:
+            return ""
+
+    def _git_initialized(self) -> bool:
+        """工作目录是否在 git 仓库内（含 worktree / 仓库子目录）。"""
+        workdir = self._workdir()
+        if not workdir:
+            return False
+        try:
+            from app.plugins.sdk import GitWorktreeDetector
+
+            return bool(GitWorktreeDetector.detect_git(workdir))
+        except Exception:
+            return False
+
     def on_tray_refresh(self) -> None:
-        """托盘刷新钩子：跟随当前会话同步勾选态（切会话/切项目时重读）"""
+        """托盘刷新钩子：同步勾选态 + 显隐（切会话/切项目/临时态切换时重读）。
+
+        无 git 初始化（没有可建树的目标）或临时会话（不落盘、无项目语义）时
+        自动隐藏；恢复 git 项目 / 退出临时态后自动重新显示。
+        """
+        visible = (not self._temp_scope()) and self._git_initialized()
+        if not visible:
+            self.setVisible(False)
+        elif self.parentWidget() is not None:
+            # 无 parent 时（托盘 sync 前的构造期）不调 setVisible(True)：
+            # 顶层 QWidget 会被当窗口 show，交给 TrayPluginStrip.sync 挂载后显示
+            self.setVisible(True)
         enabled = is_enabled(self._session_id())
         self._syncing = True
         try:

@@ -193,88 +193,82 @@ def _make_tab_manager_window(tm, windows, tab_panel):
 
 
 def test_disband_last_window_skips_sync_when_no_survivor(team_manager, monkeypatch):
-    """批量解散最后窗口：窗口注册表无存活窗口 → 循环后统一同步不执行。
+    """会话化解散：当前绑定成员走完整离开路径、后台成员解绑、flush/同步/促刷各一次。"""
+    monkeypatch.setattr(tm_mod.TeamManager, "get_instance", classmethod(lambda cls: team_manager))
+    team_manager.join_team("sess_a1", "leader", run_id="run-1")
+    team_manager.join_team("sess_a2", "build", run_id="run-1")
+    team_manager.set_active_window_ids({"sess_a1", "sess_a2"})
 
-    关键断言：解散后 TeamManager._active_window_ids 保持解散前的已知活跃集
-    （不被空集覆盖），成员已清空，邮箱目录已清理。
-    """
-    from app.core.infra import window_registry
+    calls = {}
 
-    # 构造 2 个同团队窗口（team run-1），并加入 TeamManager
-    win_a = _FakeWindow(team_manager, "win_01", team_name="team-A", run_id="run-1")
-    win_b = _FakeWindow(team_manager, "win_02", team_name="team-A", run_id="run-1")
-    _join_members(team_manager, ["win_01", "win_02"])
-    _sync_active(team_manager, {"win_01", "win_02"})
+    class _CurWin:
+        def _handle_team_leave(self, silent=False, batch_disband=False):
+            calls["leave_silent"] = silent
+            calls["leave_batch"] = batch_disband
+            team_manager.leave_team("sess_a1")
 
-    # 模拟窗口注册表为空（最后窗口已全部关闭）
-    monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [])
+        def _leave_team_member_session(self, sid, *, save_now=True):
+            calls.setdefault("bg_left", []).append((sid, save_now))
+            team_manager.leave_team(sid, save_now=save_now)
 
-    tab_panel = _FakeTabPanel()
-    windows = [win_a, win_b]
-    tmw, close_log = _make_tab_manager_window(team_manager, windows, tab_panel)
+        def _sync_active_windows_to_team_manager(self):
+            calls["synced"] = True
 
-    # 调用团队关闭（批量解散）
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    tmw = TabManagerWindow.__new__(TabManagerWindow)
+    tmw._current_view_session_id = lambda: "sess_a1"
+    tmw.get_current_window = lambda: _CurWin()
+    tmw._sync_team_tray = lambda: calls.setdefault("tray", True)
+
     tmw._on_team_close_requested("run-1")
 
-    # 1) 所有窗口已退出团队（_handle_team_leave 被调用）
-    assert win_a._leave_called and win_b._leave_called, "两个窗口都应调用 _handle_team_leave"
-    # 2) batch 成对调用
-    assert tab_panel.batch_begin == 1 and tab_panel.batch_end == 1, "begin/end_batch_remove 应成对"
-    # 3) 逆序关闭索引正确（先关高索引再关低索引，无漂移）
-    assert close_log == [1, 0], f"逆序关闭索引错误: {close_log}"
-    # 4) _windows 已清空（mock 不 pop，但解散循环按预收集索引遍历完毕）
-    assert win_a._leave_called and win_b._leave_called
-
-    # 5) 活跃集不被空集覆盖：窗口注册表为空 → 循环不执行 → 不同步空集
-    #    （解散后不残留错误活跃集：TeamManager 侧 members 已被 leave_team 清空）
-    members = team_manager.get_members()
-    assert members == [], f"解散后成员应清空: {members}"
-    # 6) 下次 join 正常（window_id 复用不残留）
-    team_manager.join_team("win_01", "agent-new", "default")
+    assert calls.get("leave_silent") is True and calls.get("leave_batch") is True
+    assert calls.get("bg_left") == [("sess_a2", False)], f"后台成员应解绑: {calls.get('bg_left')}"
+    assert calls.get("synced") is True, "解散后应同步活跃会话集合"
+    assert calls.get("tray") is True, "解散后应刷新团队抽屉"
+    assert team_manager.get_members() == [], "解散后成员应清空"
+    # 下次 join 正常（成员身份复用不残留）
+    team_manager.join_team("sess_a1", "agent-new", "default")
     assert len(team_manager.get_members()) == 1
-    assert team_manager._mailbox_dir("default", "win_01").exists()
-
+    assert team_manager._mailbox_dir("default", "sess_a1").exists()
 
 def test_disband_last_window_with_survivor_syncs_active(team_manager, monkeypatch):
-    """批量解散 A 团队后仍有 B 团队存活窗口 → 统一同步执行，活跃集只含存活窗口。
+    """解散 run-A 不影响其他团队（run-B）成员；统一同步/促刷执行。"""
+    monkeypatch.setattr(tm_mod.TeamManager, "get_instance", classmethod(lambda cls: team_manager))
+    team_manager.join_team("sess_a1", "leader", run_id="run-A")
+    team_manager.join_team("sess_a2", "build", run_id="run-A")
+    team_manager.join_team("sess_b1", "build", run_id="run-B")
+    team_manager.set_active_window_ids({"sess_a1", "sess_a2", "sess_b1"})
 
-    验证窗口注册表有存活窗口时，循环后的统一同步仍执行（走存活窗口的
-    _sync_active_windows_to_team_manager），TeamManager 活跃集更新为存活集合。
-    """
-    from app.core.infra import window_registry
+    calls = {}
 
-    # A 团队 2 窗口 + B 团队 1 存活窗口
-    win_a1 = _FakeWindow(team_manager, "win_01", team_name="team-A", run_id="run-A")
-    win_a2 = _FakeWindow(team_manager, "win_02", team_name="team-A", run_id="run-A")
-    win_b1 = _FakeWindow(team_manager, "win_03", team_name="team-B", run_id="run-B", is_destroyed=False)
-    _join_members(team_manager, ["win_01", "win_02", "win_03"])
-    _sync_active(team_manager, {"win_01", "win_02", "win_03"})
+    class _CurWin:
+        def _handle_team_leave(self, silent=False, batch_disband=False):
+            calls["leave"] = True
+            team_manager.leave_team("sess_a1")
 
-    # 模拟窗口注册表：A 已销毁、B 存活（带同步方法）
-    sync_log = {}
+        def _leave_team_member_session(self, sid, *, save_now=True):
+            calls.setdefault("bg_left", []).append(sid)
+            team_manager.leave_team(sid, save_now=save_now)
 
-    class _LiveWin(_FakeWindow):
         def _sync_active_windows_to_team_manager(self):
-            sync_log["called"] = True
+            calls["synced"] = True
 
-    live_b = _LiveWin(team_manager, "win_03", team_name="team-B", run_id="run-B")
-    # win_a1/a2 关闭后 _is_destroyed=True
-    win_a1._is_destroyed = True
-    win_a2._is_destroyed = True
-    monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [live_b])
+    from app.widgets.tab_manager_window import TabManagerWindow
 
-    tab_panel = _FakeTabPanel()
-    windows = [win_a1, win_a2]
-    tmw, close_log = _make_tab_manager_window(team_manager, windows, tab_panel)
+    tmw = TabManagerWindow.__new__(TabManagerWindow)
+    tmw._current_view_session_id = lambda: "sess_a1"
+    tmw.get_current_window = lambda: _CurWin()
+    tmw._sync_team_tray = lambda: None
 
     tmw._on_team_close_requested("run-A")
 
-    # 解散 A 团队：A 窗口全部退出
-    assert win_a1._leave_called and win_a2._leave_called
-    assert close_log == [1, 0]
-    # 存活窗口的同步被调用（统一同步 1 次）
-    assert sync_log.get("called") is True, "有存活窗口时应执行统一同步"
-
+    assert calls.get("leave") is True
+    assert calls.get("bg_left") == ["sess_a2"]
+    assert calls.get("synced") is True
+    remaining = {m["window_id"] for m in team_manager.get_members()}
+    assert remaining == {"sess_b1"}, f"其他团队成员不应受影响，实际 {remaining}"
 
 def test_disband_then_join_same_window_id_reuses_mailbox(team_manager):
     """解散后快速 rejoin 同一 window_id：邮箱目录可复用（rmtree 竞态防护）。"""

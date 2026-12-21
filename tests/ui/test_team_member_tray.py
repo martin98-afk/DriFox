@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QPushButton, QWidget
 
 from app.widgets.team_member_tray import TeamMemberTray, _MemberMenu
 
@@ -178,15 +178,25 @@ def test_first_use_completion_and_model_panels(ui_app, qtbot, monkeypatch, tmp_p
         tm.remove_window(w)
 
 
-def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, tmp_path, monkeypatch):
+@pytest.fixture
+def team_manager(ui_app, tmp_path, monkeypatch):
     from app.core.team.team_manager import TeamManager
+
+    # 主窗口已分配过 ID，隔离团队数据时沿用同一个编号器，避免覆盖发起会话的卡片。
+    allocate = TeamManager.get_instance().generate_window_id
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
+    manager = TeamManager()
+    monkeypatch.setattr(manager, "generate_window_id", allocate)
+    monkeypatch.setattr(TeamManager, "_instance", manager)
+    return manager
+
+
+def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, team_manager):
     from PyQt5 import sip
 
     host, source = ui_app["tm"], ui_app["chat_window"]
     sid = source.session_manager.get_current_session().session_id
-    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
-    manager = TeamManager()
-    monkeypatch.setattr(TeamManager, "_instance", manager)
+    manager = team_manager
     windows = []
     try:
         for rid in ("first", "second"):
@@ -213,8 +223,15 @@ def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, tmp_path, monkeypa
         assert not tray.controller.dispatch(sid, "second", windows[0]._window_id, "不能串队")
         assert not tray.controller.dispatch("stale", "second", windows[1]._window_id, "不能串会话")
         assert "我的团队 2" in tray.toggle.text()
-        tray.board.click()
+        tab = "wp-tab:team-board"
+        assert tab not in host.titleBar._tabs
+        assert "team_drawer" not in drawer_plugins.get_workspace_page("team-board").metadata
+        assert not any(b.text() == "看板" for b in source._composer_tray.findChildren(QPushButton))
+        tray.enter.click()
         assert host.get_current_window() is windows[1]
+        assert not any(b.text() == "看板" for b in windows[1]._composer_tray.findChildren(QPushButton))
+        qtbot.waitUntil(lambda: tab in host.titleBar._tabs)
+        qtbot.mouseClick(host.titleBar._tabs[tab], Qt.MouseButton.LeftButton)
         board = host._content_area.currentWidget()
         assert board._run_id == "second"
         qtbot.waitUntil(board.return_button.isVisible)
@@ -237,14 +254,16 @@ def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, tmp_path, monkeypa
         assert host._team_tray.list.count() == 2
         drawer_plugins.unload_plugin("team-board")
         host._update_shared_launcher()
-        assert host._team_tray.board.isHidden()
+        assert all(t.tab_id != tab for t in drawer_plugins.get_titlebar_tabs())
         assert host._team_tray.send.isEnabled()
         qtbot.waitUntil(lambda: sip.isdeleted(board))
         assert drawer_plugins.load_plugin("team-board", Path(__file__).resolve().parents[2] / "plugins" / "team-board")
         host._update_shared_launcher()
         tray = host._team_tray
         tray.list.setCurrentRow(1)
-        tray.board.click()
+        tray.enter.click()
+        qtbot.waitUntil(lambda: tab in host.titleBar._tabs)
+        qtbot.mouseClick(host.titleBar._tabs[tab], Qt.MouseButton.LeftButton)
         board = host._content_area.currentWidget()
         assert board._run_id == "second"
         board.return_button.click()
@@ -257,13 +276,9 @@ def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, tmp_path, monkeypa
                 host.remove_window(w)
 
 
-def test_new_task_leaves_other_team_session_untouched(ui_app, qtbot, drawer_plugins, tmp_path, monkeypatch):
-    from app.core.team.team_manager import TeamManager
-
+def test_new_task_leaves_other_team_session_untouched(ui_app, qtbot, drawer_plugins, team_manager):
     host, source = ui_app["tm"], ui_app["chat_window"]
-    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
-    manager = TeamManager()
-    monkeypatch.setattr(TeamManager, "_instance", manager)
+    manager = team_manager
     windows = []
     try:
         for run in ("run-a", "run-b", "run-a"):

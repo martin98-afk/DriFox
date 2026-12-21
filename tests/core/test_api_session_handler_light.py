@@ -186,3 +186,20 @@ def test_r6_list_sessions_reads_last_time(store, monkeypatch):
     raw_last = mgr.get_history_list()[0].get("last_time")
     assert raw_last, "内存记录应带 last_time"
     assert lst[0]["updated_at"] == raw_last, "updated_at 应取 last_time（原 last_updated 键位错取空串）"
+
+
+def test_r2b_store_fallback_returns_full_messages(store, monkeypatch):
+    """会话不在内存轻量列表时直查存储，也必须带回剥离字段（旧消息的思考/参数）。"""
+    msgs = [
+        {"role": "assistant", "content": "done", "arguments": {"command": "ls -la"}, "reasoning_content": "思考中"},
+        *[{"role": "user", "content": f"q{i}"} for i in range(4)],
+    ]
+    assert store.save_session(
+        {"session_id": "r2b", "title": "会话 r2b", "messages": msgs, "message_count": len(msgs)}
+    )
+    mgr = _make_manager(monkeypatch, store)
+    mgr._api_sessions = []
+    s = mgr.get_session_by_session_id("r2b")
+    assert s is not None
+    assert s["messages"][0].get("reasoning_content") == "思考中", "直查分支不得丢失剥离字段"
+    assert s["messages"][0].get("arguments") == {"command": "ls -la"}

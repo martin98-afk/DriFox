@@ -63,6 +63,87 @@ def test_replay_and_unload(desktop):
     assert len(seen) == 2
 
 
+def test_activity_states_include_background_session(desktop):
+    """活动表状态投影覆盖后台运行会话：切走后旧会话仍可被历史页角标读到。"""
+    from app.core.conversation import events as ev
+    from app.core.conversation.activity import ActivityState
+    from app.core.conversation.service import ConversationService
+
+    pool, windows, registry, _ = desktop
+    api = pool["conversation.activity"]
+    ConversationService.reset_instance()
+    svc = ConversationService.get_instance()
+    seen = []
+    try:
+        assert api["subscribe_states"](seen.append)
+        windows["wa"]._ai_state = "idle"
+
+        svc.publish("bg", ev.STREAM_STARTED, {"title": "后台会话"})
+        assert svc.activity("bg").state is ActivityState.RUNNING
+        assert api["states"]() == {"bg": "streaming"}
+        assert seen[-1] == {"session_id": "bg", "state": "streaming"}
+        assert all(row["session_id"] != "bg" for row in api["sessions"]())
+
+        svc.publish("bg", ev.QUESTION_REQUESTED, {"question": "继续吗"})
+        assert api["states"]()["bg"] == "question"
+        assert seen[-1] == {"session_id": "bg", "state": "question"}
+
+        svc.publish("bg", ev.RUN_FINISHED, {"ok": True})
+        assert api["states"]() == {}
+        assert seen[-1] == {"session_id": "bg", "state": ""}
+
+        count = len(seen)
+        registry.release_plugin("companion")
+        svc.publish("bg2", ev.STREAM_STARTED, {})
+        assert len(seen) == count
+    finally:
+        ConversationService.reset_instance()
+
+
+def test_history_runtime_states_merge_activity_table(monkeypatch):
+    """历史页运行状态：窗口当前会话之外，含活动表里的后台会话；活动表优先。"""
+    from importlib import import_module
+
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    api = {
+        "sessions": lambda: [
+            {"session_id": "cur", "state": "thinking"},
+            {"session_id": "idle", "state": "idle"},
+        ],
+        "states": lambda: {"cur": "question", "bg": "streaming"},
+    }
+    monkeypatch.setattr(web, "_api", lambda cap: api if cap == "conversation.activity" else None)
+    assert web.HistoryPage._runtime_states() == {"cur": "question", "bg": "streaming"}
+
+    monkeypatch.setattr(web, "_api", lambda cap: (
+        {"sessions": api["sessions"]} if cap == "conversation.activity" else None
+    ))
+    assert web.HistoryPage._runtime_states() == {"cur": "thinking"}
+
+
+def test_history_page_subscribes_activity_states(monkeypatch):
+    """历史页 build 时同时订阅活动通知与活动表状态（重复调用不重复订阅）。"""
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    calls = []
+    api = {
+        "subscribe": lambda cb: calls.append(("activity", cb)) or True,
+        "subscribe_states": lambda cb: calls.append(("states", cb)) or True,
+    }
+    monkeypatch.setattr(web, "_api", lambda cap: api if cap == "conversation.activity" else None)
+    page = SimpleNamespace(
+        _activity_subscribed=False,
+        _states_subscribed=False,
+        _on_activity=lambda payload=None: None,
+    )
+    web.HistoryPage._subscribe_activity(page)
+    web.HistoryPage._subscribe_activity(page)
+    assert [kind for kind, _ in calls] == ["activity", "states"]
+    assert page._activity_subscribed and page._states_subscribed
+
+
 def test_targeted_send_and_drain(desktop):
     from app.main_widget import OpenAIChatToolWindow
 
@@ -82,6 +163,26 @@ def test_targeted_send_and_drain(desktop):
     b.session_manager.get_current_session().session_id = "new"
     queue.drain("wb", {"send": handler})
     assert b._on_send_clicked.call_count == 1
+
+def test_targeted_send_to_background_session(desktop):
+    """统一会话：目标会话已切走（不在 session_manager 当前位）仍按会话定向派发。"""
+    from app.main_widget import OpenAIChatToolWindow
+
+    pool, windows, _, queue = desktop
+    b = windows["wb"]
+    b.session_manager.get_current_session().session_id = "current"
+    b._session_in_window = OpenAIChatToolWindow._session_in_window.__get__(b)
+    b.history_manager = None
+    b.backend = SimpleNamespace(
+        _session_by_id=lambda sid: object() if sid == "bg" else None,
+        session_runner=lambda sid: None,
+        send_to_session=Mock(return_value="rid"),
+    )
+    handler = OpenAIChatToolWindow._handle_action_send.__get__(b)
+    queue.enqueue("wb", "send", {"text": "后台提醒", "expected_session_id": "bg", "ephemeral": False})
+    queue.drain("wb", {"send": handler})
+    b.backend.send_to_session.assert_called_once_with("bg", "后台提醒", _ephemeral=False)
+    b._on_send_clicked.assert_not_called()
 
 
 def test_request_identity_and_native_cooldown(desktop, qtbot):

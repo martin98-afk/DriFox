@@ -114,10 +114,10 @@ class TestTeamRunInjectPoints:
         assert "self._team_run_id" in text, "main_widget 缺少 _team_run_id 窗口属性"
 
     def test_handle_team_load_injects_run_id(self):
-        """团队加载路径应 start_team_run 并给新窗口注入 run_id。
+        """团队加载路径应 start_team_run 并把 run_id 注入每个成员会话（成员身份 = session_id）。
 
-        T5 重构：run_id 注入迁至公共创建方法 _spawn_team_member_window
-        （_handle_team_load → _spawn_team_members → _spawn_team_member_window）。
+        会话化：run_id 注入迁至 _create_team_member_session（_handle_team_load →
+        _spawn_team_members → _create_team_member_session）。
         """
         src = Path(__file__).resolve().parent.parent.parent / "app" / "main_widget.py"
         text = src.read_text(encoding="utf-8")
@@ -132,18 +132,20 @@ class TestTeamRunInjectPoints:
                 body_end = min(body_end, idx)
         body = text[start:body_end]
         assert "start_team_run" in body, "_handle_team_load 未调用 start_team_run"
+        assert "_spawn_team_members" in body, "_handle_team_load 未委托 _spawn_team_members"
 
-        # 新窗口 run_id 注入在 _spawn_team_member_window（创建链路语义所在）
-        start = text.find("    def _spawn_team_member_window(")
-        assert start >= 0, "缺少 _spawn_team_member_window 公共创建方法"
+        # 成员会话 run_id 注入在 _create_team_member_session（创建链路语义所在）
+        start = text.find("    def _create_team_member_session(")
+        assert start >= 0, "缺少 _create_team_member_session 公共创建方法"
         body_end = len(text)
         for probe in ("\n    def ", "\n    class "):
             idx = text.find(probe, start + 10)
             if idx >= 0:
                 body_end = min(body_end, idx)
         body = text[start:body_end]
-        assert "win._team_run_id" in body, "_spawn_team_member_window 未给新窗口注入 _team_run_id"
-        assert "get_team_run_id" in body, "_spawn_team_member_window 应复用团队 run_id（禁止 force 新 run_id）"
+        assert "set_session_team_meta(" in body, "_create_team_member_session 未给成员会话注入 team metadata"
+        assert "get_team_run_id" in body, "_create_team_member_session 应复用团队 run_id（禁止 force 新 run_id）"
+        assert "tm.join_team(" in body, "_create_team_member_session 未登记团队成员（成员 id = session_id）"
 
     def test_do_join_team_reads_run_id(self):
         """_do_join_team 应读取团队已有 run_id 赋给窗口。"""

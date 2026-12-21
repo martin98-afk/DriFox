@@ -1,0 +1,17 @@
+[project]
+name = "fox-runtime"
+version = "0.1.0"
+description = "Fox Runtime, an observable and adaptive agent runtime for DriFox and external hosts"
+requires-python = ">=3.14"
+license = { text = "GPL-3.0-or-later" }
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+

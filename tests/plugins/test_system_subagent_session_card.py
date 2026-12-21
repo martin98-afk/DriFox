@@ -101,6 +101,38 @@ def test_runJavaScript_guards_after_release(card):
     card._poll_update()  # 不抛异常即守卫生效
 
 
+def test_poll_after_empty_load_rebuilds_page_when_logs_arrive(card):
+    """追问新轮次刚派发时无日志 → 空态页；轮询拿到日志后必须全量重建页面。
+
+    回归：空态页没有 window._appendLogs / #mainContent，增量追加 JS 静默失败，
+    会话卡永久停在「暂无会话日志 / 任务状态：running」，只有摘要栏变成已完成。
+    """
+    rendered = []
+    card._load_html = lambda html: rendered.append(html)
+    card.load(
+        "t-new",
+        "explore",
+        [],
+        {"status": "running"},
+        lambda: {"found": True, "logs": [], "summary": {"status": "running"}, "status": "running"},
+    )
+    assert card._empty_page is True
+    assert "暂无会话日志" in rendered[-1]
+
+    card._logs_provider = lambda: {
+        "found": True,
+        "logs": [{"type": "ai_response", "content": "答复内容", "timestamp": 1}],
+        "summary": {"status": "finished", "result": "答复内容"},
+        "status": "finished",
+    }
+    card._poll_update()
+
+    assert card._empty_page is False
+    assert card._last_log_count == 1
+    assert "答复内容" in rendered[-1] and "暂无会话日志" not in rendered[-1]
+    assert card._poll_timer is None  # 终态后停表
+
+
 class _FakeWidget:
     def __init__(self, visible: bool = False):
         self.visible = visible

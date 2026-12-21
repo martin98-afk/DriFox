@@ -191,13 +191,13 @@ class _TitleController:
         with self._lock:
             self._inflight.discard(window_id)
         try:
-            # 定向到发起窗口：无参会解析到全局活跃窗口，多窗口下切窗后误杀结果。
-            current = self._pool["session.read"](window_id) or {}
+            # 定向到发起窗口 + 发起会话：无参会解析到全局活跃窗口，切会话后误杀/误写结果。
+            current = self._pool["session.read"](window_id, session_id=session_id) or {}
         except Exception:
             return
         if str(current.get("session_id") or "") != session_id:
             return
-        self._pool["session.title.commit"](window_id, title)
+        self._pool["session.title.commit"](window_id, title, session_id=session_id)
 
 
 _controller: Optional[_TitleController] = None

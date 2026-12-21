@@ -116,6 +116,7 @@ class SubAgentTaskStore:
     def __init__(self, db: Any):
         self._db = db
         self._table = db.table(self.TABLE_SUFFIX) if db is not None else ""
+        self._events = db.table("agent_events") if db is not None else ""
         self._ready = False
         self._warned = False
 
@@ -136,6 +137,11 @@ class SubAgentTaskStore:
         self._ready = bool(ok)
         return self._ready
 
+    def _write(self, sql: str, params: tuple = ()):
+        immediate = getattr(self._db, "execute_immediate", None)
+        execute = immediate if callable(immediate) else self._db.execute
+        return execute(sql, params)
+
     @staticmethod
     def _now() -> str:
         from datetime import datetime
@@ -153,18 +159,23 @@ class SubAgentTaskStore:
         logs: Optional[List[Dict]] = None,
         summary: Optional[Dict] = None,
         session_id: str = "",
-    ) -> None:
-        """全量 upsert（与旧 SessionStore.save_subagent_task 同语义）。"""
+        *,
+        event_logs: bool = False,
+    ) -> bool:
+        """任务表只保存状态和摘要。持久线程的日志由事件表提供，旧任务仍兼容 JSON。"""
         if not self.ensure():
-            return
+            return False
         now = self._now()
-        ok, err = self._db.execute(
+        ok, err = self._write(
             f"INSERT INTO {self._table} (task_id, agent_name, task_description, session_id, status, "
             "result, error, logs, summary, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(task_id) DO UPDATE SET agent_name=excluded.agent_name, "
             "task_description=excluded.task_description, session_id=excluded.session_id, "
             "status=excluded.status, result=excluded.result, error=excluded.error, "
-            "logs=excluded.logs, summary=excluded.summary, updated_at=excluded.updated_at",
+            "logs=excluded.logs, summary=excluded.summary, updated_at=excluded.updated_at "
+            "WHERE agent_name IS NOT excluded.agent_name OR task_description IS NOT excluded.task_description "
+            "OR session_id IS NOT excluded.session_id OR status IS NOT excluded.status OR result IS NOT excluded.result "
+            "OR error IS NOT excluded.error OR logs IS NOT excluded.logs OR summary IS NOT excluded.summary",
             (
                 task_id,
                 agent_name or "",
@@ -173,14 +184,15 @@ class SubAgentTaskStore:
                 status or "",
                 result or "",
                 error or "",
-                orjson.dumps(list(logs or ())).decode(),
-                orjson.dumps(summary or {}).decode(),
+                None if event_logs else orjson.dumps(list(logs or ()), option=orjson.OPT_SORT_KEYS).decode(),
+                orjson.dumps(summary or {}, option=orjson.OPT_SORT_KEYS).decode(),
                 now,
                 now,
             ),
         )
         if not ok:
             logger.warning(f"[SubAgentManager] 任务落库失败 {task_id}: {err}")
+        return ok
 
     def update_status(
         self,
@@ -190,29 +202,36 @@ class SubAgentTaskStore:
         error: Optional[str] = None,
         logs: Optional[List[Dict]] = None,
         summary: Optional[Dict] = None,
-    ) -> None:
-        """部分更新（None 字段不覆盖，与旧语义一致）。"""
+        *,
+        event_logs: bool = False,
+    ) -> bool:
+        """未传入的字段不覆盖。重复提交成功返回，但不刷新 updated_at。"""
         if not self.ensure():
-            return
-        columns = {"result": result, "error": error}
-        sets = ["status = ?", "updated_at = ?"]
-        params: List[Any] = [status or "", self._now()]
-        if logs is not None:
-            sets.append("logs = ?")
-            params.append(orjson.dumps(list(logs)).decode())
+            return False
+        values = {"status": status or ""}
+        if event_logs:
+            values["logs"] = None
+        elif logs is not None:
+            values["logs"] = orjson.dumps(list(logs), option=orjson.OPT_SORT_KEYS).decode()
         if summary is not None:
-            sets.append("summary = ?")
-            params.append(orjson.dumps(summary).decode())
-        for name, value in columns.items():
-            if value is not None:
-                sets.append(f"{name} = ?")
-                params.append(value)
-        params.append(task_id)
-        ok, affected = self._db.execute(f"UPDATE {self._table} SET {', '.join(sets)} WHERE task_id = ?", tuple(params))
+            values["summary"] = orjson.dumps(summary, option=orjson.OPT_SORT_KEYS).decode()
+        if result is not None:
+            values["result"] = result
+        if error is not None:
+            values["error"] = error
+        sets = ", ".join(f"{key}=?" for key in values)
+        changes = " OR ".join(f"{key} IS NOT ?" for key in values)
+        ok, affected = self._write(
+            f"UPDATE {self._table} SET {sets},updated_at=? WHERE task_id=? AND ({changes})",
+            (*values.values(), self._now(), task_id, *values.values()),
+        )
         if not ok:
             logger.warning(f"[SubAgentManager] 任务状态落库失败 {task_id}: {affected}")
-        elif affected == 0:
+            return False
+        if not affected and not self._db.query(f"SELECT 1 FROM {self._table} WHERE task_id=?", (task_id,)):
             logger.warning(f"[SubAgentManager] 零行更新（行不存在或已被并发清除）task_id={task_id} status={status}")
+            return False
+        return True
 
     def get(self, task_id: str) -> Optional[Dict]:
         if not self.ensure():
@@ -239,8 +258,7 @@ class SubAgentTaskStore:
         ok, count = self._db.execute(f"DELETE FROM {self._table} WHERE updated_at < ?", (cutoff,))
         return int(count) if ok and isinstance(count, int) else 0
 
-    @staticmethod
-    def _row_to_task(row: Dict) -> Dict:
+    def _row_to_task(self, row: Dict) -> Dict:
         def _load(raw: Any, default: Any) -> Any:
             if isinstance(raw, (str, bytes)):
                 try:
@@ -249,6 +267,15 @@ class SubAgentTaskStore:
                     return default
             return raw if isinstance(raw, type(default)) else default
 
+        logs = _load(row.get("logs"), [])
+        if row.get("logs") is None:
+            # 只读取执行器写入的运行日志，排除控制事件和追问输入。
+            entries = self._db.query(
+                f"SELECT payload FROM {self._events} WHERE turn_id=? AND kind NOT IN ('status','input') "
+                "ORDER BY seq DESC LIMIT 200",
+                (row.get("task_id", ""),),
+            )
+            logs = [_load(item["payload"], {}) for item in reversed(entries)]
         return {
             "task_id": row.get("task_id", ""),
             "agent_name": row.get("agent_name", ""),
@@ -257,7 +284,7 @@ class SubAgentTaskStore:
             "status": row.get("status", ""),
             "result": row.get("result", ""),
             "error": row.get("error", ""),
-            "logs": _load(row.get("logs"), []),
+            "logs": logs,
             "summary": _load(row.get("summary"), {}),
             "created_at": row.get("created_at", ""),
             "updated_at": row.get("updated_at", ""),
@@ -323,6 +350,7 @@ class SubAgentManager(QObject):
     _dispatch_requested = pyqtSignal(object, object)
     task_started = pyqtSignal(str, str, str)  # task_id, agent_name, task_description
     task_finished = pyqtSignal(str, str)  # task_id, result
+    delivery_status = pyqtSignal(str, str)  # task_id, status
     batch_finished = pyqtSignal(str, int)  # callback_content, failed（批次全部完成时触发）
     # ★ T24：子智能体 ask 权限请求转发（window_id, task_id, tool_name, arguments）→ 主线程弹窗
     permission_requested = pyqtSignal(str, str, str, dict)
@@ -393,6 +421,17 @@ class SubAgentManager(QObject):
         self._stall_timer.setInterval(10000)  # 每 10 秒检查一次
         self._stall_timer.timeout.connect(self._check_stalled_tasks)
 
+    def _default_session_id(self) -> str:
+        """当前会话 id：优先 _active_session_id()（窗口当前会话），退回 _current_session_id。"""
+        try:
+            if self._active_session_id:
+                sid = str(self._active_session_id() or "")
+                if sid:
+                    return sid
+        except Exception:  # noqa: BLE001 - 取当前会话失败回退旧字段
+            pass
+        return str(self._current_session_id or "")
+
     def set_current_session_id(self, session_id: str):
         """设置当前会话 ID，用于会话隔离"""
         self._current_session_id = session_id
@@ -427,7 +466,7 @@ class SubAgentManager(QObject):
                     logs = executor.get_logs()
                 if executor and hasattr(executor, "get_summary"):
                     summary = executor.get_summary()
-            self._task_store.save(
+            saved = self._task_store.save(
                 task_id,
                 agent_name,
                 task_description,
@@ -436,14 +475,29 @@ class SubAgentManager(QObject):
                 error,
                 logs or [],
                 summary or {},
-                session_id=session_id or self._current_session_id,
+                session_id=session_id or self._default_session_id(),
+                **({"event_logs": True} if self.thread_store is not None else {}),
             )
-            return True
+            return saved is not False
         except Exception as e:
             logger.error(f"[SubAgentManager] 保存任务到数据库失败: {e}")
             return False
 
     # ========== 日志活力度 Stall 检测 ==========
+
+    def _with_partial_reply_logs(self, task_id: str, logs: List[Dict], status: str) -> List[Dict]:
+        """任务异常结束时把已落库的流式片段补入历史卡片日志。"""
+        if self.thread_store is None or status in {"running", "paused", "stopping"}:
+            return logs
+        partial = self.thread_store.partial_reply(task_id)
+        if not partial:
+            return logs
+        result = list(logs or [])
+        for field, log_type in (("reasoning_content", "thinking"), ("content", "ai_response")):
+            content = _cap_text(partial.get(field, ""), 10000, "内容")
+            if content:
+                result.append({"type": log_type, "content": content, "_partial": True})
+        return result
 
     def start_stall_detector(self):
         """启动 stall 检测定时器（默认在 SubAgentManager 初始化时未启动，由外部调用）"""
@@ -516,7 +570,7 @@ class SubAgentManager(QObject):
             agent_name = executor.agent_name
             task_description = executor.task_description
             logs = executor.get_logs()
-            task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
+            task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
             self._finished_tasks[task_id] = {
                 "result": "",
                 "error": error_msg,
@@ -605,36 +659,86 @@ class SubAgentManager(QObject):
         store = self.thread_store
         if store is None or self._current_session is None or self._session_storage is None:
             return
-        current = self._current_session()
-        if current is None:
+        # [并发会话] 投递驱动覆盖「当前会话 + 收件箱有未确认投递的所有会话」：
+        # 只轮询当前会话会让后台会话（无头继续跑）的子代理事件永久滞留收件箱。
+        sids: list = []
+        cur = None
+        try:
+            cur = self._current_session()
+        except Exception:  # noqa: BLE001 - 拿不到当前会话仍继续后台会话投递
+            cur = None
+        cur_sid = str(getattr(cur, "session_id", "") or "") if cur is not None else ""
+        if cur_sid:
+            sids.append(cur_sid)
+        try:
+            for raw_sid in store.pending_session_ids() or []:
+                sid = str(raw_sid or "")
+                if sid and sid not in sids:
+                    sids.append(sid)
+        except Exception as exc:  # noqa: BLE001 - 旧 store 无该方法时退化为只投当前会话
+            logger.debug(f"[SubAgentManager] pending_session_ids 不可用: {exc}")
+        for sid in sids:
+            try:
+                self._deliver_session_events(sid, cur if sid == cur_sid else None)
+            except Exception as exc:  # noqa: BLE001 - 单会话投递失败不拦其它会话
+                logger.warning(f"[SubAgentManager] 会话 {sid[:8]} 通知投递失败: {exc}")
+
+    def _deliver_session_events(self, sid: str, current) -> None:
+        """把 sid 会话的未确认收件箱投递逐条注入（current 非空 = 它是窗口当前会话）。"""
+        store = self.thread_store
+        if store is None or self._session_storage is None:
             return
-        sid = current.session_id
         pending = store.deliveries(sid)
         if not pending:
             return
 
         # 入队、出现在内存、真正保存到父会话是三个时刻，只有最后一步可确认。
+        from app.core.conversation.message_content import normalize_message
+
         def received(messages):
-            return {m.get("_turn_id") for m in messages if m.get("role") == "user" and m.get("_hook_event")}
+            result = set()
+            for raw in messages or []:
+                m = raw
+                if (
+                    isinstance(raw, dict)
+                    and raw.get("role") == "user"
+                    and raw.get("_hook_event") in {"SubAgentFinished", "SubAgentMessage"}
+                    and raw.get("_hook_injected") is not True
+                ):
+                    m = normalize_message(raw) or raw
+                if m.get("role") == "user" and m.get("_hook_injected") is True and m.get("_delivery_id"):
+                    result.add(m.get("_delivery_id"))
+            return result
 
         saved_messages = (self._session_storage().get(sid) or {}).get("messages") or []
         saved = received(saved_messages)
-        live = received(current.messages)
+        live = received(current.messages) if current is not None else set()
         # 会话最后一次活动时间：事件早于它说明用户在该任务结束后又继续说过话，
         # 打开这类历史会话只标记已读，不补发。
         activity_ts = self._last_activity_ts(saved_messages)
-        live_ts = self._last_activity_ts(current.messages)
-        if live_ts is not None and (activity_ts is None or live_ts > activity_ts):
-            activity_ts = live_ts
+        if current is not None:
+            live_ts = self._last_activity_ts(current.messages)
+            if live_ts is not None and (activity_ts is None or live_ts > activity_ts):
+                activity_ts = live_ts
         for event in pending:
             key = event["event_id"]
+            kind = event["kind"]
+            title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
+            label = self._preset_label(event["agent"])
+            text = f"{title} [{label}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
+            if kind == "question":
+                text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
+            terminal = str(event.get("terminal") or "")
+            if terminal:
+                text += f" [{terminal}]"
+            hook_event = "SubAgentFinished" if kind == "final" else "SubAgentMessage"
             if key in saved:
                 store.acknowledge(key)
                 continue
             if key in live:
                 store.hold_live(key)
                 continue
-            if self._suppress_delivery(event, activity_ts):
+            if self._suppress_delivery(event, activity_ts, sid):
                 # 历史/失败终态不作为新消息补发：开新轮会打断用户且浪费模型调用。
                 # 结果仍可在子代理面板与会话卡查看，收件箱只需标记已读。
                 logger.debug(
@@ -645,26 +749,25 @@ class SubAgentManager(QObject):
                 continue
             if not store.claim(key):
                 continue
-            kind = event["kind"]
-            title = {"final": "子代理任务完成", "report": "子代理进展", "question": "子代理提问"}[kind]
-            label = self._preset_label(event["agent"])
-            text = f"{title} [{label}] {event['prompt'][:160]} (thread_id={event['thread_id']}, turn_id={event['turn_id']})"
-            if kind == "question":
-                text += f"。请用 subagent_thread(action=send, question_id={key}) 回答。"
-            terminal = str(event.get("terminal") or "")
-            if terminal:
-                text += f" [{terminal}]"
             send = self._get_session_send()
+            accepted = False
             if send:
-                send(
-                    text + "\n" + event["body"],
-                    expected_session_id=sid,
-                    event_id=key,
-                    hook_event="SubAgentFinished" if kind == "final" else "SubAgentMessage",
-                )
+                try:
+                    accepted = bool(send(
+                        text + "\n" + event["body"],
+                        expected_session_id=sid,
+                        event_id=key,
+                        hook_event=hook_event,
+                    ))
+                except Exception as exc:  # noqa: BLE001 - 通知留在收件箱重试
+                    logger.warning(f"[SubAgentManager] 父会话通知入队失败，保留待重试 {key}: {exc}")
+            if not accepted:
+                store.release(key)
+            else:
+                store.extend_lease(key)
             break
 
-    def _suppress_delivery(self, event: Dict[str, Any], activity_ts: Optional[float]) -> bool:
+    def _suppress_delivery(self, event: Dict[str, Any], activity_ts: Optional[float], session_id: str = "") -> bool:
         """终态事件补投门槛（只在收件箱通道生效）。
 
         - 失败类（error/cancelled/stalled/interrupted）在引擎空闲时不主动
@@ -682,7 +785,7 @@ class SubAgentManager(QObject):
         created_ts = event.get("created_ts")
         if created_ts is None:
             return True
-        if self._engine_busy():
+        if self._engine_busy(session_id):
             return False
         if terminal in self.FAILED_TERMINALS:
             return True
@@ -716,34 +819,57 @@ class SubAgentManager(QObject):
                 return ts
         return None
 
-    def _engine_busy(self) -> bool:
-        """引擎是否正在流式（未注入回调时保守按繁忙处理，维持原补投行为）。"""
+    def _engine_busy(self, session_id: str = "") -> bool:
+        """目标会话引擎是否正在流式（未注入回调时保守按繁忙处理，维持原补投行为）。"""
         getter = self._engine_busy_getter
         if not callable(getter):
             return True
         try:
-            return bool(getter())
+            try:
+                return bool(getter(session_id))
+            except TypeError:
+                return bool(getter())
         except Exception:  # noqa: BLE001 - 状态读取失败时不吞通知
             return True
 
     def _dispatch_result_injection(
-        self, task_id: str, result: str, success: bool, agent_name: str, task_description: str
-    ) -> None:
+        self, task_id: str, result: str, success: bool, agent_name: str, task_description: str, session_id: str = ""
+    ) -> bool:
         """单条结果经插件注入器发送。
 
-        mode=hook：流式中经 hook 通道静默注入当前对话上下文（不打断）；空闲时
-        session.send 自动降级为普通发送开新轮。文案构建与通道选择均为插件所有物。
+        mode=queue：空闲父会话启动新轮，流式父会话由 mailbox 保持当前轮注入。
+        宿主 backend 负责可靠追加隐藏 delivery 并按 delivery_id 去重。
+        文案构建与通道选择均为插件所有物。
         """
         injector = self._resolve_result_injector()
         send = self._get_session_send()
         if injector is None or send is None:
-            return
+            return False
+        # 结果注入也使用可靠投递 ID。能力层只有在携带目标 session_id 时
+        # 才允许 event_id 投递，避免子代理结果被当成普通用户轮次。
+        # [统一会话] 目标会话取任务锁定的 session_id（并发对话下任务完成时窗口可能已切到
+        # 其它会话，读窗口当前会话会把结果投错会话）；拿不到才回退当前会话。
+        target_session_id = str(session_id or "").strip()
+        if not target_session_id:
+            current = None
+            try:
+                current = self._current_session() if callable(self._current_session) else None
+            except Exception:
+                current = None
+            target_session_id = str(getattr(current, "session_id", "") or "")
+
+        def send_result(text, **kwargs):
+            if kwargs.get("event_id") and target_session_id:
+                kwargs.setdefault("expected_session_id", target_session_id)
+            return send(text, **kwargs)
+
         try:
-            delivered = injector(send, task_id, result, success, agent_name, task_description, mode="hook")
+            delivered = injector(send_result, task_id, result, success, agent_name, task_description, mode="queue")
         except Exception as e:  # noqa: BLE001 - 插件异常不拖垮完成链
             logger.warning(f"[SubAgentManager] 注入器异常: {e}")
-            return
+            return False
         logger.debug(f"[SubAgentManager] 结果注入: task_id={task_id[:12]}, delivered={delivered}")
+        return bool(delivered)
 
     def _on_executor_error(self, task_id: str, error: str):
         """executor error 出口统一结算。
@@ -799,15 +925,20 @@ class SubAgentManager(QObject):
             logger.error(f"[SubAgentManager] task_finished.emit 失败 (finished path): {e}")
 
         # 逐条交付：任务一完成就注入，不等同批其他任务。流式中经 hook 静默进
-        # 当前轮上下文；空闲时 hook 降级为 send 开新轮，交付延迟不再由最慢任务
+        # 当前轮上下文，空闲时直接写入 mailbox，交付延迟不再由最慢任务
         # 决定（此前空闲态整批攒到末尾，一个 stall 就扣住全部已完成结果）。
         # 单条注入与批次汇总由此解耦，streaming 只决定汇总走哪条通道。
-        source_session = getattr(executor, "_task_session_id", "") or archived.get("session_id")
-        if (not self.thread_store or not source_session) and (
-            not source_session or self._active_session_id is None or self._active_session_id() == source_session
-        ):
+        source_session = str(getattr(executor, "_task_session_id", "") or archived.get("session_id") or "")
+        # [统一会话] 不再要求「任务属当前激活会话」：并发会话下后台会话的子代理结果
+        # 也必须投回它自己的会话（expected_session_id 路由），不能丢失。
+        if not self.thread_store or not source_session:
             label = getattr(executor, "display_name", "") or archived.get("display_name") or agent_name
-            self._dispatch_result_injection(task_id, inject_body, success, label, task_description)
+            delivered = self._dispatch_result_injection(
+                task_id, inject_body, success, label, task_description, session_id=source_session
+            )
+            self.delivery_status.emit(task_id, "已自动投递" if delivered else "等待投递")
+        else:
+            self.delivery_status.emit(task_id, "已进入投递队列")
 
         # 批次计数与全完成判定
         self._batch_completed += 1
@@ -958,7 +1089,7 @@ class SubAgentManager(QObject):
                 DirectConnection 让回调直接在 executor 线程里执行，等待方即可被唤醒。
         """
         # 在任务创建时即锁定 session_id，不依赖后续的全局状态
-        task_session_id = session_id or self._current_session_id or (self._active_session_id() if self._active_session_id else "")
+        task_session_id = session_id or self._default_session_id()
 
         # 验证 agent 是否存在且是有效的子智能体类型
         agent = self._agent_manager.get_agent(agent_name)
@@ -1305,6 +1436,7 @@ class SubAgentManager(QObject):
         if action == "history":
             return {
                 "thread": row,
+                "partial_reply": store.partial_reply(run_id),
                 "events": store.history(
                     row["session_id"],
                     thread_id,
@@ -1466,7 +1598,7 @@ class SubAgentManager(QObject):
                 tool_call_count = executor.tool_call_count
                 elapsed = int(time.time() - executor.start_time) if executor.start_time else 0
 
-                task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
+                task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
                 # 如果 _on_sub_agent_task_finished 已经写入过，避免覆盖已有字段
                 if task_id not in self._finished_tasks:
                     self._finished_tasks[task_id] = {
@@ -1524,7 +1656,7 @@ class SubAgentManager(QObject):
                 agent_name = executor.agent_name
                 task_description = executor.task_description
                 logs = executor.get_logs()
-                task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
+                task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
 
                 # 写入 finished_tasks（与 _check_stalled_tasks / cancel_task 一致）
                 error_msg = reason
@@ -1578,7 +1710,7 @@ class SubAgentManager(QObject):
         if executor is not None:
             agent_name = executor.agent_name
             task_description = executor.task_description
-            task_session_id = getattr(executor, "_task_session_id", self._current_session_id)
+            task_session_id = (getattr(executor, "_task_session_id", "") or self._default_session_id())
             logs = executor.get_logs()
             summary = executor.get_summary()
             final_error = error or ""
@@ -1627,8 +1759,12 @@ class SubAgentManager(QObject):
         # 保留运行期最后写入的 tool_call_count/elapsed_seconds，避免被清空
         if self._task_store is not None:
             try:
-                self._task_store.update_status(task_id, "finished", result, final_error, logs, summary)
-                self._archived_frozen.add(task_id)  # [B2] 归档落库成功 → 冻结
+                saved = self._task_store.update_status(
+                    task_id, "finished", result, final_error, logs, summary,
+                    **({"event_logs": True} if self.thread_store is not None else {}),
+                )
+                if saved is not False:
+                    self._archived_frozen.add(task_id)
             except Exception as e:
                 logger.warning(f"[SubAgentManager] mark_task_finished 落库失败: {e}")
 
@@ -1674,6 +1810,7 @@ class SubAgentManager(QObject):
                     self.thread_store.find_turn(db_task.get("session_id", ""), task_id) if self.thread_store else None
                 )
                 status = turn["status"] if turn else db_task.get("status", "unknown")
+                logs = self._with_partial_reply_logs(task_id, db_task.get("logs", []), status)
                 summary["status"] = status
                 # 确保 task_description 在 summary 中
                 if not summary.get("task_description"):
@@ -1684,7 +1821,7 @@ class SubAgentManager(QObject):
                 return {
                     "task_id": task_id,
                     "summary": summary,
-                    "logs": db_task.get("logs", []),
+                    "logs": logs,
                     "found": True,
                     "status": status,
                     "agent_name": db_task.get("agent_name", ""),
@@ -1741,6 +1878,7 @@ class SubAgentManager(QObject):
                     summary["display_name"] = self._preset_label(row.get("agent_name") or summary.get("agent_name", ""))
                 turn = self.thread_store.find_turn(session_id, row["task_id"]) if self.thread_store else None
                 status = turn["status"] if turn else row.get("status", "")
+                logs = self._with_partial_reply_logs(row["task_id"], row.get("logs", []), status)
                 summary["status"] = status
                 summary.setdefault("task_id", row["task_id"])
                 summary.setdefault("agent_name", row.get("agent_name", ""))
@@ -1751,7 +1889,7 @@ class SubAgentManager(QObject):
                     "found": True,
                     "task_id": row["task_id"],
                     "agent_name": row.get("agent_name", ""),
-                    "logs": row.get("logs", []),
+                    "logs": logs,
                     "summary": summary,
                     "status": status,
                     "session_id": row.get("session_id", ""),
@@ -1880,7 +2018,7 @@ class SubAgentManager(QObject):
                 - finished 任务：按"会话内只查一次"策略返回完整 result/error
                 - running/finishing 任务：附带 _hint 提醒调用方不要重复查询
         """
-        target_session = session_id or self._current_session_id
+        target_session = session_id or self._default_session_id()
         # 交接切会话后：新会话还没有自己的任务时，回退到最近派发任务的会话，
         # 让无参 subagent_status 能取回上一任的后台结果（同一段工作的延续）。
         # 当前会话一旦有任务即恢复严格隔离，不混入旧会话任务。
@@ -2040,6 +2178,17 @@ def create_manager(backend: Any, caps: Any = None) -> SubAgentManager:
         manager._current_session = backend.get_current_session
         manager._session_storage = getattr(backend, "get_session_storage", None)
         manager._active_session_id = lambda: getattr(backend.get_current_session(), "session_id", "")
-    # 与 ui_core._engine_busy 同源：只读 chat_engine.is_streaming，引擎未建按空闲处理。
-    manager._engine_busy_getter = lambda: bool(getattr(getattr(backend, "chat_engine", None), "is_streaming", False))
+    # 与 ui_core._engine_busy 同源：优先按目标会话 runner 引擎判忙（并发会话不串判据），
+    # 拿不到 session_id 时退回窗口当前引擎。
+    def _engine_busy_for(sid: str = "") -> bool:
+        if sid:
+            checker = getattr(backend, "_internal_delivery_is_busy", None)
+            if callable(checker):
+                try:
+                    return bool(checker(sid))
+                except Exception:  # noqa: BLE001 - 回退窗口当前引擎
+                    pass
+        return bool(getattr(getattr(backend, "chat_engine", None), "is_streaming", False))
+
+    manager._engine_busy_getter = _engine_busy_for
     return manager

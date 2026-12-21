@@ -5,7 +5,7 @@
 - 计划中直接列出关键文件路径。原 `stage_files` 仅回显路径，不保存标记，已移除。
 - 看函数附近的实现，用 `grep(pattern="^def load_config", include="*.py", context=8, max_matches=3)`。冒号标记命中行，短横线标记上下文行。相邻命中的上下文只展示一次。
 - 列出引用文件，用 `grep(pattern="load_config", files_only=true, max_matches=20)`。上限按文件计，每个路径只显示一次。省略上限时，目录搜索会统计全部命中文件。结果超出显示范围时，可缩小路径或模式。
-- 按范围读取，用 `read(path="settings.py", startline=101, endline=150)`。行号从 1 开始，两端均包含。默认每页 500 行。有后续内容时，返回头给出 `has_more=true` 和下次调用的 `next_startline`；到达文件末尾时返回 `has_more=false`。
+- 按范围读取，用 `read(path="settings.py", startline=101, endline=150)`。行号从 1 开始，两端均包含。默认每页 500 行。有后续内容时，返回头给出 `has_more=true` 和下次调用的 `next_startline`；到达文件末尾时返回 `has_more=false`。可编辑文本文件的 Read/Grep 头还会带四位内容指纹（`路径#xxxx`），用于识别引用对应的文件版本；超出快照大小上限时不显示。
 - 连续使用 `edit`、`multi_edit` 时可省略 `ref`。工具会合并本会话中该文件当前版本已读的区间，按修改后的行号继续编辑。传入旧 `ref` 做行编辑时，行号仍以原快照为准。`grep` 只授权命中行或长行中展示的片段。遇到外部修改时，重新读取受影响的区间。
 
 - 按文件名找路径时，`glob(pattern="**/*.py", limit=100)` 按工作区相对路径分页。把 `next_offset` 传给同一查询的 `offset` 可取下一页。`list` 使用同样的分页参数。目录变化后需重新从第一页枚举。

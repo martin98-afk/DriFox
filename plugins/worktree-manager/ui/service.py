@@ -106,7 +106,71 @@ class WorktreeService:
         elif not worktree_path and current_wt:
             self.restore_main_repo(mw)
 
-    def switch_to_worktree(self, mw: Any, worktree_path: str, scope: str = "project") -> bool:
+    def _resolve_session_for_workdir(self, mw: Any, session_id: str) -> Any:
+        """解析发起会话，防止路径持久化后才发现会话已不可用。"""
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        backend = getattr(mw, "backend", None)
+        session = None
+        getter = getattr(backend, "get_current_session", None)
+        if callable(getter):
+            try:
+                session = getter(sid)
+            except TypeError:
+                try:
+                    session = getter()
+                except Exception:  # noqa: BLE001 - backend/session 关闭时按不可用处理
+                    session = None
+            except Exception:  # noqa: BLE001 - backend/session 关闭时按不可用处理
+                session = None
+        if session is None:
+            lookup = getattr(backend, "_session_by_id", None)
+            if callable(lookup):
+                try:
+                    session = lookup(sid)
+                except Exception:  # noqa: BLE001 - 会话不可用时报告失败
+                    session = None
+        if session is None or str(getattr(session, "session_id", "") or "") != sid:
+            return None
+        return session
+
+    def _sync_session_workdir(
+        self, mw: Any, session_id: str, project: str, worktree_path: str, session: Any = None
+    ) -> bool:
+        """更新发起会话的工作目录元数据，不改动窗口当前会话。"""
+        sid = str(session_id or "")
+        if not sid:
+            return True
+        backend = getattr(mw, "backend", None)
+        session = session or self._resolve_session_for_workdir(mw, sid)
+        if session is None or str(getattr(session, "session_id", "") or "") != sid:
+            return False
+
+        metadata = getattr(session, "metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        metadata["workdir"] = worktree_path
+        metadata["worktree_path"] = worktree_path if os.path.isfile(os.path.join(worktree_path, ".git")) else ""
+        if project:
+            metadata.setdefault("project", project)
+            if not getattr(session, "originating_project", ""):
+                session.originating_project = project
+        session.metadata = metadata
+
+        persist = getattr(backend, "_persist_runner_session", None)
+        if callable(persist):
+            persist(session)
+        return True
+
+    def switch_to_worktree(
+        self,
+        mw: Any,
+        worktree_path: str,
+        scope: str = "project",
+        project: Optional[str] = None,
+        session_id: str = "",
+    ) -> bool:
         """切换到指定 worktree 或主仓库，幂等——已在目标目录则跳过。
 
         加载会话时自动调用：会话关联了哪个 worktree，就切到哪个 worktree。
@@ -116,6 +180,9 @@ class WorktreeService:
             scope: "project"（默认）= 写 project_workdir 表 + 会话内同步（新窗口/
                 重启后仍在该目录）；"session" = 只切本窗口 cwd，不写表不广播，
                 供独立工作树模式实现会话级隔离。
+            project: 发起请求的会话所属项目（并发会话下后台会话的工具调用，
+                窗口当前可能显示另一个项目）。缺省 = 窗口当前项目。
+            session_id: 发起请求的会话；工作目录写入该会话元数据，后台请求不改前台 cwd。
 
         Returns:
             是否已切到目标（已在目标也算 True）。工具侧请求是异步投递，
@@ -133,10 +200,42 @@ class WorktreeService:
             worktree_path
         ):
             logger.warning(
-                f"[WorktreeService] 跳过切换到已失效的 worktree: {worktree_path}（项目: {mw._current_project}）"
+                f"[WorktreeService] 跳过切换到已失效的 worktree: {worktree_path}（项目: {project or mw._current_project}）"
             )
             return False
-        project = mw._current_project
+        project = str(project or mw._current_project or "")
+        backend = getattr(mw, "backend", None)
+        current_sid = str(getattr(backend, "_ui_session_id", "") or getattr(mw, "_current_session_id", "") or "")
+        background_session = bool(session_id and str(session_id) != current_sid)
+        session = self._resolve_session_for_workdir(mw, session_id) if session_id else None
+        if session_id and session is None:
+            return False
+
+        # 跨项目请求（并发会话：后台会话的工具调用，窗口当前显示另一个项目）：
+        # 只持久化发起会话所属项目的根目录，不得改写窗口当前项目的 cwd/缓存
+        # （否则窗口当前项目根目录会被设成别的项目的工作树）。
+        if project != str(getattr(mw, "_current_project", "") or ""):
+            if str(scope or "project").lower() == "session":
+                if background_session:
+                    # 后台会话的 session 作用域只更新会话元数据，不能切前台 cwd。
+                    return self._sync_session_workdir(mw, session_id, project, worktree_path, session)
+                logger.warning(
+                    f"[WorktreeService] 拒绝跨项目会话级切换: {worktree_path}（发起项目: {project}，"
+                    f"窗口项目: {mw._current_project}）"
+                )
+                return False
+            pwd = _cap("project.workdir", mw)
+            if pwd is None:
+                return False
+            ok = bool(pwd["switch"](project, worktree_path))
+            if ok and session_id:
+                ok = self._sync_session_workdir(mw, session_id, project, worktree_path, session)
+            if ok:
+                logger.info(
+                    f"[WorktreeService] 已持久化后台会话项目的工作目录: {worktree_path}"
+                    f"（项目: {project}，窗口当前项目: {mw._current_project}）"
+                )
+            return ok
 
         # 幂等：已在目标 worktree 中则跳过（路径归一：Windows 大小写/斜杠差异会误判）
         cur_workdir = mw._current_workdir.get(project)
@@ -146,13 +245,22 @@ class WorktreeService:
             # 短路前仍刷一次分支标签：同目录内切过分支时 chip 可能陈旧，
             # 直接 return 会让它永远停在旧分支（模型重复 switch 也修不好）
             self.update_branch(mw)
-            return True
+            return self._sync_session_workdir(mw, session_id, project, worktree_path, session)
+
+        session_scope = str(scope or "project").lower() == "session"
+        if background_session:
+            # 后台会话只能改自身上下文。project 作用域仍更新项目默认目录，
+            # session 作用域只修改该会话元数据，两者都不触碰前台 executor。
+            if not session_scope:
+                pwd = _cap("project.workdir", mw)
+                if pwd is not None and not pwd["switch"](project, worktree_path):
+                    return False
+            return self._sync_session_workdir(mw, session_id, project, worktree_path, session)
 
         # 1+2. 一次语义动作：写库（工作目录持久化）
         #      + 实例缓存 + tool_executor 同步 + 团队广播 + UI 同步。
         # 这几步原先在本插件里手拼，并直接摸 backend.memory_manager /
         # backend.tool_executor / _broadcast_team_workdir，属于宿主内部实现。
-        session_scope = str(scope or "project").lower() == "session"
         if not session_scope:
             # session 作用域不得动项目库：否则新窗口/重启会跟着进工作树，
             # 「会话级隔离」失效。
@@ -166,6 +274,8 @@ class WorktreeService:
                 wd(worktree_path, broadcast=False)
             else:
                 wd(worktree_path)
+        if not self._sync_session_workdir(mw, session_id, project, worktree_path, session):
+            return False
         self.update_branch(mw)
 
         # 3. 刷新右侧工作台工作树 UI
@@ -263,12 +373,27 @@ class WorktreeService:
         cls._branch_cache.clear()
         cls._branch_cache_ts.clear()
 
+    @staticmethod
+    def refresh_composer_entries(mw: Any) -> None:
+        """工作目录 / 临时态变化后重算输入托盘插件条目（如「独立工作树」的 git 显隐）"""
+        try:
+            tray = getattr(mw, "_project_tray", None)
+            parent = tray.parentWidget() if tray is not None else None
+            notify = getattr(parent, "notify_entries_refresh", None)
+            if callable(notify):
+                notify()
+        except Exception:
+            pass
+
     def update_branch(self, mw: Any) -> None:
         """刷新分支标签（原 main_widget._update_branch 迁入）。
 
         检测状态（request_id/signals）挂在 per-window 的 BranchChip 上，
         窗口销毁随之回收，服务单例无 per-window 残留。
         """
+        # _sync_working_directory 末尾调用本方法：此时工作目录已落定，
+        # 重算托盘插件条目显隐（独立工作树：无 git / 临时会话时隐藏）
+        self.refresh_composer_entries(mw)
         bw = getattr(mw, "_branch_widget", None)
         if bw is None:
             return
@@ -483,8 +608,10 @@ class _SwitchReceiver(QObject):
         super().__init__()
         self._service = service
 
-    @pyqtSlot(str, str, str, str)
-    def on_switch_requested(self, path: str, session_id: str, scope: str = "project", window_id: str = "") -> None:
+    @pyqtSlot(str, str, str, str, str)
+    def on_switch_requested(
+        self, path: str, session_id: str, scope: str = "project", window_id: str = "", project: str = ""
+    ) -> None:
         try:
             # 定位优先级：window_id（稳定）→ session_id（回退）→ 放弃
             win = _find_window_by_id(window_id) or _find_window_by_session(session_id)
@@ -496,7 +623,22 @@ class _SwitchReceiver(QObject):
                 )
                 _notify_switch_failed(path, "无法定位发起窗口")
                 return
-            if not self._service.switch_to_worktree(win, path, scope=scope or "project"):
+            # 发起会话项目：优先用工具上下文携带的 project；缺失时按 session_id 解析
+            # （并发会话下窗口当前项目可能已切到别的项目，不能用窗口当前项目代替）
+            target_project = str(project or "")
+            if not target_project and session_id:
+                get_project = getattr(getattr(win, "backend", None), "get_session_project", None)
+                if callable(get_project):
+                    try:
+                        target_project = str(get_project(session_id) or "")
+                    except Exception:  # noqa: BLE001 - 解析失败回落窗口当前项目
+                        target_project = ""
+            kwargs = {"scope": scope or "project"}
+            if session_id:
+                kwargs["session_id"] = session_id
+            if target_project:
+                kwargs["project"] = target_project
+            if not self._service.switch_to_worktree(win, path, **kwargs):
                 _notify_switch_failed(path, "目标路径不可用或已被 git 移除")
         except Exception as e:  # noqa: BLE001 - 切换失败不能炸主线程
             logger.warning(f"[WorktreeService] 工具请求切换失败: {e}")

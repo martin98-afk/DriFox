@@ -9,5 +9,5 @@ def register_ui(registry):
         page_id="team-board",
         title="团队",
         widget_class=TeamBoard,
-        metadata={"primary_entry": "titlebar", "hide_sidebar": True, "team_only": True, "team_drawer": "看板"},
+        metadata={"primary_entry": "titlebar", "hide_sidebar": True, "team_only": True},
     )

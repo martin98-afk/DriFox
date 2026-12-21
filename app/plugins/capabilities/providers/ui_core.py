@@ -32,6 +32,16 @@ class _BusSignal:
     def disconnect(self, slot):
         self._bus.unsubscribe(self._event, slot)
 
+class _ActivityTableSignal:
+    """把 ConversationService 活动表监听适配成 signal 形状，供 release_plugin 统一断开。"""
+
+    __slots__ = ("_service",)
+
+    def __init__(self, service):
+        self._service = service
+
+    def disconnect(self, slot):
+        self._service.remove_activity_listener(slot)
 
 def _resolve_tab_window():
     """延迟解析 TabManagerWindow 单例（测试可 monkeypatch 本函数）。"""
@@ -140,8 +150,17 @@ def _live_session(window_id, session_id):
         win = next((w for w in alive_window_instances() if w._window_id == window_id), None)
     if win is None or getattr(win, "_is_destroyed", False):
         return None
+    # [统一会话] 单窗口多活跃会话：目标会话可以是窗口内任意会话（含后台运行会话），
+    # 不再只认窗口当前会话；会话存在（SessionManager 持有）即解析成功。
+    try:
+        sessions = win.session_manager.get_all_sessions() or []
+    except Exception:
+        sessions = []
+    for s in sessions:
+        if str(getattr(s, "session_id", "") or "") == str(session_id):
+            return win
     current = win.session_manager.get_current_session()
-    return win if current and current.session_id == session_id else None
+    return win if current and str(getattr(current, "session_id", "") or "") == str(session_id) else None
 
 
 def _raise_main_window(top):
@@ -192,6 +211,14 @@ def _session_focus(host: Any):
                     win = tm.spawn_tab(tm.get_current_window(), session_record=record, project=record.get("project"))
         if win is None:
             return False
+        # [单窗口] 唯一视图按会话绑定：旧逻辑按窗口索引激活会把活动条第一行绑成目标。
+        activate = getattr(tm, "activate_session_window", None) if tm is not None else None
+        if callable(activate):
+            try:
+                if activate(session_id) is True:
+                    return _raise_main_window(win.window())
+            except Exception as exc:  # noqa: BLE001 - 回退旧窗口索引路径
+                logger.debug(f"[Capability] 激活会话失败 session={session_id}: {exc}")
         if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
             tm._tab_panel.set_active_index(index)
             tm._show_conversation_view()
@@ -199,6 +226,14 @@ def _session_focus(host: Any):
 
     return focus
 
+
+def _activity_ui_state(state: Any) -> str:
+    """ActivityTable 状态 → 前端沿用的会话运行状态词表（idle 不收录）。"""
+    return {
+        "running": "streaming",
+        "waiting_answer": "question",
+        "error": "error",
+    }.get(str(getattr(state, "value", state) or ""), "")
 
 def _conversation_activity(host: Any, ctx: Any):
     """跨窗口对话活动通知栈，事件由主程序写入 UIEventBus 历史。"""
@@ -226,7 +261,51 @@ def _conversation_activity(host: Any, ctx: Any):
                              "permission_id": win.__dict__.get("_manual_permission_id") or ""})
         return rows
 
-    return {"subscribe": subscribe, "snapshot": snapshot, "sessions": sessions}
+    def states():
+        """活动表投影：session_id → 运行状态（含切走后仍在后台跑的会话）。"""
+        from app.core.conversation.service import ConversationService
+
+        out = {}
+        try:
+            rows = ConversationService.get_instance().list_active()
+        except Exception:
+            return out
+        for row in rows:
+            state = _activity_ui_state(row.state)
+            if row.session_id and state:
+                out[row.session_id] = state
+        return out
+
+    def subscribe_states(callback) -> bool:
+        """订阅活动表状态变化：后台会话开始/等待交互/报错/结束都会通知。"""
+        if not callable(callback):
+            return False
+        from app.core.conversation.service import ConversationService
+
+        svc = ConversationService.get_instance()
+
+        def forward(session_id, row) -> None:
+            payload = {
+                "session_id": str(session_id or ""),
+                "state": _activity_ui_state(row.state) if row is not None else "",
+            }
+            if not post_to_main(lambda: callback(payload)):
+                try:
+                    callback(payload)
+                except Exception:  # noqa: BLE001 - 插件回调异常不打断服务事件
+                    pass
+
+        svc.add_activity_listener(forward)
+        ctx.registry.track_subscription(ctx.plugin, _ActivityTableSignal(svc), forward)
+        return True
+
+    return {
+        "subscribe": subscribe,
+        "snapshot": snapshot,
+        "sessions": sessions,
+        "states": states,
+        "subscribe_states": subscribe_states,
+    }
 
 
 def _permission_control(host: Any):
@@ -316,8 +395,17 @@ def _window_current(host: Any):
     return snapshot
 
 
-def _window_workbench(host: Any):
-    """打开 / 刷新右侧工作台页，或按 key 取页面实例。"""
+def _window_workbench(host: Any, ctx: Any):
+    """打开 / 刷新右侧工作台页，管理插件自绘的动态工作台页签。
+
+    - open/page/refresh：插件登记页（register_workbench_tab）的既有语义
+    - open_tab(tab_id, title, widget, activate=True, on_close=None)：
+      在工作台打开插件自己的动态页签（一个 tab = 一个独立 widget）。
+      已存在同名 tab 时只激活并更新标题（忽略新传入的 widget）；
+      on_close 用于关闭前确认（返回 False 取消关闭）。
+    - close_tab(tab_id)：关闭自己的动态页签
+    - update_tab(tab_id, title=...)：更新页签标题（可更新本插件名下的卡片页签）
+    """
 
     def open_page(key: str) -> None:
         tm = _resolve_tab_window()
@@ -344,7 +432,35 @@ def _window_workbench(host: Any):
         if callable(fn):
             fn()
 
-    return {"open": open_page, "page": page, "refresh": refresh}
+    def open_tab(
+        tab_id: str, title: str, widget: Any = None, *, activate: bool = True, on_close: Any = None
+    ) -> bool:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().open_workbench_plugin_tab(
+            ctx.plugin, tab_id, title, widget, activate=activate, on_close=on_close
+        )
+
+    def close_tab(tab_id: str) -> bool:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().close_workbench_plugin_tab(ctx.plugin, tab_id)
+
+    def update_tab(tab_id: str, *, title: str = None, icon: Any = None) -> bool:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().update_workbench_plugin_tab(
+            ctx.plugin, tab_id, title=title, icon=icon
+        )
+
+    return {
+        "open": open_page,
+        "page": page,
+        "refresh": refresh,
+        "open_tab": open_tab,
+        "close_tab": close_tab,
+        "update_tab": update_tab,
+    }
 
 
 def _ui_events(host: Any, ctx: Any):
@@ -738,9 +854,16 @@ def _engine_session_resume(host: Any):
         from app.core.conversation.engine_session import EngineSessionImpl
         from app.core.store import SessionStore
 
-        data = SessionStore.get_instance().get_session(str(session_id))
+        store = SessionStore.get_instance()
+        data = store.get_session(str(session_id))
         if not data:
             raise KeyError(f"session {session_id} not found")
+        reader = getattr(store, "get_full_messages", None)
+        if callable(reader):
+            try:
+                data["messages"] = reader(str(session_id))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[ui_core] 恢复会话读取完整消息失败 {str(session_id)[:8]}: {e}")
         session = ChatSession.from_dict(data)
         backend = getattr(host, "backend", None)
         impl = EngineSessionImpl(
@@ -787,14 +910,24 @@ def _session_read(host: Any):
     给副本而非对象：插件无法直接 mutate 会话（改会话走 session.write / manage）。
     """
 
-    def read(window_id: str = "") -> dict:
+    def read(window_id: str = "", session_id: str = "") -> dict:
         target_host = host
         if str(window_id or "").strip():
             target_host = _resolve_window_by_id(str(window_id))
             if target_host is None:
                 return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
         backend = getattr(target_host, "backend", None)
-        session = backend.get_current_session() if backend is not None else None
+        want_sid = str(session_id or "").strip()
+        session = None
+        if want_sid and backend is not None:
+            # [统一会话] 定向到指定会话：异步回调期间窗口可能已切会话
+            getter = getattr(backend, "_session_by_id", None)
+            if callable(getter):
+                session = getter(want_sid)
+            if session is None:
+                return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
+        else:
+            session = backend.get_current_session() if backend is not None else None
         if session is None:
             return {"session_id": "", "name": "", "messages": [], "system_prompt": ""}
         session_id = str(getattr(session, "session_id", "") or "")
@@ -945,14 +1078,16 @@ def _send_with_mode(
     ephemeral: bool = False,
     mode: str = "queue",
     hook_event: str = "SessionSend",
+    event_id: str = "",
 ) -> bool:
     """session.send 三模式（queue 默认 / skip 流式中忽略 / hook 流式中注入消息列表）。
 
     - queue：入队等本轮结束 drain 后发送（原契约）。
     - skip：流式中直接拒绝（返回 False，调用方感知被忽略）；空闲正常入队。
     - hook：流式中经 backend._hook_message_queue 注入当前对话上下文，worker
-      工具循环下一轮消费（不建卡不打断，同 SubAgentFinished 通道）；空闲时
-      降级为普通 send 开新轮（hook 队列无 worker 消费，滞留会拖到下轮开头）。
+      工具循环下一轮消费（不建卡不打断，同 SubAgentFinished 通道）；无 event_id
+      的普通 hook 仍沿用队列降级语义，可靠内部投递由 _session_control.send
+      的 mailbox 分支处理。
     hook_event：注入消息的 _hook_event 事件标记（也用作 _format_hook_output
     标签），调用方可自定义（如 SubAgentFinished）保留语义。
 
@@ -971,15 +1106,30 @@ def _send_with_mode(
             hook_q = getattr(backend, "_hook_message_queue", None)
             if hook_q is not None:
                 try:
-                    from app.core.conversation.backend import _format_hook_output
+                    from app.core.conversation.backend import _format_hook_output, _put_hook_message
 
-                    hook_q.put(
+                    current_session = None
+                    getter = getattr(backend, "get_current_session", None)
+                    if callable(getter):
+                        current_session = getter()
+
+                    accepted = _put_hook_message(
+                        hook_q,
                         {
                             "role": "user",
                             "content": _format_hook_output(hook_event, text, wrap_system_reminder=False),
                             "_hook_event": hook_event,
+                            "_hook_injected": True,
+                            **({"_delivery_id": str(event_id)} if event_id else {}),
+                            **(
+                                {"_delivery_session_id": current_session.session_id}
+                                if current_session is not None
+                                else {}
+                            ),
                         }
                     )
+                    if not accepted:
+                        return False
                     return True
                 except Exception as e:  # noqa: BLE001 - 注入失败退化为普通入队
                     import logging
@@ -990,10 +1140,17 @@ def _send_with_mode(
     # hook_event 必须随队列入参一起带过去：空闲降级为普通发送时，主窗口
     # 经 _on_send_clicked 重建这条消息，标记丢了就会被当成真实用户发言
     # （用户气泡 + 参与标题/历史指纹）。流式分支已直接写进 _hook_event。
+    payload = {
+        "text": text,
+        "ephemeral": bool(ephemeral),
+        "hook_event": hook_event,
+    }
+    if event_id:
+        payload["event_id"] = str(event_id)
     return queue.enqueue(
         wid,
         "send",
-        {"text": text, "ephemeral": bool(ephemeral), "hook_event": hook_event},
+        payload,
     )
 
 
@@ -1013,12 +1170,38 @@ def _session_control(host: Any):
 
     def interrupt(*, window_id="", expected_session_id="") -> bool:
         if window_id or expected_session_id:
-            target = _live_session(window_id, expected_session_id)
-            if not target or not target._is_streaming:
+            # [并发] 定向中断：按 session_id 经统一服务停止该会话的 run；
+            # 不得调 window._on_stop_clicked（那只停窗口当前会话，会误停用户眼前的会话）。
+            if not expected_session_id:
                 return False
-            target._on_stop_clicked()
-            return True
-        return queue.enqueue(wid, "interrupt", {})
+            target = _live_session(window_id, expected_session_id)
+            if not target:
+                return False
+            try:
+                from app.core.conversation.service import ConversationService
+
+                svc = ConversationService.get_instance()
+                snap = svc.snapshot(str(expected_session_id)) or {}
+                if not snap.get("running") and not snap.get("queued"):
+                    return False
+                suppress = getattr(target, "_suppress_queue_continue_for", None)
+                if callable(suppress):
+                    try:
+                        suppress(str(expected_session_id))
+                    except Exception:  # noqa: BLE001 - 抑制失败不拦停流
+                        pass
+                return bool(svc.stop(str(expected_session_id)))
+            except Exception:  # noqa: BLE001 - 服务不可用按失败返回
+                return False
+        # 无定向：入队（带出入队时会话 id，drain 时按该会话校验/定向停流）
+        payload = {}
+        try:
+            sid = str(getattr(getattr(host, "backend", None), "_ui_session_id", "") or "")
+            if sid:
+                payload["expected_session_id"] = sid
+        except Exception:  # noqa: BLE001 - 拿不到 sid 保持空 payload（旧语义）
+            payload = {}
+        return queue.enqueue(wid, "interrupt", payload)
 
     def new_session(title: str = "", *, window_id="", expected_session_id="") -> bool:
         payload = {"title": str(title or "").strip()}
@@ -1045,20 +1228,68 @@ def _session_control(host: Any):
             target = _live_session(window_id or wid, expected_session_id)
             if not target:
                 return False
-            if _engine_busy(target.backend):
-                import queue as queue_module
-
+            # 可靠内部投递走 backend mailbox。空闲时直接追加隐藏消息并落库，
+            # 不能再经 action_queue 进入普通用户轮次。
+            backend_delivery = getattr(type(target.backend), "deliver_internal_message", None)
+            if callable(backend_delivery):
+                # mailbox 内部已经按 expected_session_id 判断忙态。这里沿用同一
+                # 判据，避免窗口当前引擎与后台目标会话不一致时错误启动新轮次。
+                busy_checker = getattr(target.backend, "_internal_delivery_is_busy", None)
+                if callable(busy_checker):
+                    try:
+                        busy_before = bool(busy_checker(str(expected_session_id)))
+                    except Exception:  # noqa: BLE001 - 回退到公开引擎状态
+                        busy_before = bool(_engine_busy(target.backend))
+                else:
+                    busy_before = bool(_engine_busy(target.backend))
                 try:
-                    target.backend._hook_message_queue.put_nowait(
+                    accepted = bool(target.backend.deliver_internal_message(
+                            str(text),
+                            event_id=str(event_id),
+                            hook_event=hook_event,
+                            expected_session_id=str(expected_session_id),
+                        ))
+                except Exception as e:  # noqa: BLE001 - 收件箱保留事件等待重试
+                    from loguru import logger
+
+                    logger.warning(f"[session.send] mailbox 投递失败，等待收件箱重试: {e}")
+                    return False
+                # 子代理完成通知采用 queue 模式时，空闲父会话需要真正开始一轮
+                # 对话。消息已经由 mailbox 写入，会话引擎只复用 delivery_id 做
+                # 去重，避免再追加一条相同的隐藏消息。
+                if accepted and not busy_before and mode == "queue":
+                    started = target.backend.send_message_to_engine(
+                        str(text),
+                        _target_session_id=str(expected_session_id),
+                        _hook_event=hook_event,
+                        _delivery_id=str(event_id),
+                        _hook_injected=True,
+                    )
+                    if not started:
+                        return False
+                return accepted
+            if _engine_busy(target.backend):
+                try:
+                    from app.core.conversation.backend import _put_hook_message
+
+                    accepted = _put_hook_message(
+                        target.backend._hook_message_queue,
                         {
                             "role": "user",
                             "content": text,
                             "_hook_event": hook_event,
-                            "_turn_id": event_id,
+                            # 投递 ID 只做幂等回执，不能冒充真实用户轮次 ID。
+                            "_delivery_id": event_id,
                             "_delivery_session_id": expected_session_id,
-                        }
+                            "_hook_injected": True,
+                        },
                     )
-                except queue_module.Full:
+                    if not accepted:
+                        return False
+                except Exception as e:  # noqa: BLE001 - 通知不可入队时由 inbox 重试
+                    from loguru import logger
+
+                    logger.warning(f"[session.send] 子代理通知未能入队，等待收件箱重试: {e}")
                     return False
                 return True
             return queue.enqueue(
@@ -1091,7 +1322,13 @@ def _session_control(host: Any):
             target_win = _resolve_window_by_id(target_wid)
             target_backend = getattr(target_win, "backend", None) if target_win is not None else None
         return _send_with_mode(
-            target_backend, queue, target_wid, text, ephemeral=ephemeral, mode=mode, hook_event=hook_event
+            target_backend,
+            queue,
+            target_wid,
+            text,
+            ephemeral=ephemeral,
+            mode=mode,
+            hook_event=hook_event,
         )
 
     return {"interrupt": interrupt, "new": new_session, "send": send}
@@ -1137,8 +1374,14 @@ def _input_write(host: Any):
         area = getattr(host, "input_area", None)
         if area is not None:
             return area
-        # Tab 模式：host 是 TabManagerWindow → 活跃对话窗口
+        # Tab 模式：host 是 TabManagerWindow → 活跃对话窗口（含唯一新建页草稿）
         try:
+            getter = getattr(host, "get_current_window", None)
+            win = getter() if callable(getter) else None
+            if win is not None:
+                area = getattr(win, "input_area", None)
+                if area is not None:
+                    return area
             wins = getattr(host, "_windows", None) or []
             panel = getattr(host, "_tab_panel", None)
             idx = getattr(panel, "_active_index", 0) if panel is not None else 0
@@ -2104,6 +2347,7 @@ def _model_complete(host: Any):
         temperature: float = 0.3,
         max_tokens: int = 2000,
         timeout: float = 60.0,
+        session_id: str = "",
     ) -> str:
         """prompt 两种形态：
 
@@ -2130,6 +2374,16 @@ def _model_complete(host: Any):
         try:
             if model_query:
                 cfg = dict(_model_config_for(real)(model_query) or {})
+            elif session_id:
+                backend = getattr(real, "backend", None)
+                getter_factory = getattr(backend, "_session_model_config_getter", None) if backend else None
+                getter = getter_factory(session_id) if callable(getter_factory) else None
+                if callable(getter):
+                    cfg = dict(getter() or {})
+                else:
+                    session_getter = getattr(real, "_get_session_model_config", None)
+                    source = session_getter(session_id) if callable(session_getter) else real._get_current_model_config()
+                    cfg = dict(source or {})
             else:
                 cfg = dict(real._get_current_model_config() or {})
         except Exception as e:  # noqa: BLE001
@@ -2140,13 +2394,14 @@ def _model_complete(host: Any):
         if not model_name or not base_url:
             logger.warning("[Capability] model.complete 模型配置不完整（缺模型名或 API_URL）")
             return ""
-        session_id = ""
-        try:
-            backend = getattr(real, "backend", None)
-            session = backend.get_current_session() if backend is not None else None
-            session_id = str(getattr(session, "session_id", "") or "")
-        except Exception:  # noqa: BLE001 - 会话不可用则不注入会话头
-            session_id = ""
+        session_id = str(session_id or "")
+        if not session_id:
+            try:
+                backend = getattr(real, "backend", None)
+                session = backend.get_current_session() if backend is not None else None
+                session_id = str(getattr(session, "session_id", "") or "")
+            except Exception:  # noqa: BLE001 - 会话不可用则不注入会话头
+                session_id = ""
         messages = []
         if system:
             messages.append({"role": "system", "content": str(system)})

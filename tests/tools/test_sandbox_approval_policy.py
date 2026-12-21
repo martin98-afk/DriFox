@@ -21,7 +21,7 @@ def test_default_approval_node(isolated_cfg):
     from app.tools.sandbox import read_approval_policy
 
     p = read_approval_policy(isolated_cfg)
-    assert p == {"mode": "manual", "timeout_sec": 120, "timeout_action": "deny", "ai_model": ""}
+    assert p == {"mode": "manual", "timeout_sec": 0, "timeout_action": "deny", "ai_model": ""}
 
 
 def test_old_config_without_approval_node_merges_defaults(tmp_path):

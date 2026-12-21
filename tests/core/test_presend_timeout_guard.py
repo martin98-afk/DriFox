@@ -126,3 +126,49 @@ def test_error_hook_keeps_originating_session_and_user_text(engine, monkeypatch)
     event = engine._backend.hook_manager.trigger_event.call_args
     assert event.kwargs["context"]["session_id"] == "first"
     assert event.kwargs["current_message"] == "original"
+
+
+def test_late_usage_cannot_overwrite_new_session_ring(engine):
+    events = []
+    engine.set_callback("context_updated", lambda *args: events.append(args))
+    assert engine._start_worker([], {"model": "test"}, [])
+    callbacks = engine.conversation_executor.execute.call_args.kwargs["callbacks"]
+    callbacks["context_updated"](400, 1000, True)
+    engine._session_manager.get_current_session.return_value = Mock(session_id="second")
+    callbacks["context_updated"](950, 1000, True)
+    assert events == [(400, 1000, True)]
+
+
+def test_cancelled_worker_cannot_replace_new_checkpoint(engine, monkeypatch):
+    from app.core.conversation.executor import ConversationExecutor
+
+    executor = engine.conversation_executor
+    session = engine.get_current_session()
+    worker = Mock()
+    monkeypatch.setattr(executor, "_worker_factory", lambda **kwargs: worker)
+    assert ConversationExecutor.execute(executor, [], {"model": "test"}, [])
+    deliver = worker.context_checkpoint.connect.call_args.args[0]
+    deliver({"active": True})
+    executor.cancel_worker()
+    deliver({"active": False})
+    session.install_context_checkpoint.assert_called_once_with({"active": True})
+
+
+def test_ui_engine_forwards_context_checkpoint_callback(engine):
+    events = []
+    engine.set_callback("context_checkpoint", lambda checkpoint: events.append(checkpoint))
+    assert engine._start_worker([], {"model": "test"}, [])
+
+    callbacks = engine.conversation_executor.execute.call_args.kwargs["callbacks"]
+    checkpoint = {"active": True, "state": {"note": "session compacted"}}
+    callbacks["context_checkpoint"](checkpoint)
+
+    assert events == [checkpoint]
+
+
+def test_user_added_precedes_network_request(engine, qapp):
+    order = []
+    engine.set_callback("user_added", lambda session: order.append(("user", session.session_id)))
+    engine.conversation_executor.execute.side_effect = lambda **kwargs: order.append(("network", "first")) or True
+    assert engine.send_message("持久化问题")
+    assert order == [("user", "first"), ("network", "first")]

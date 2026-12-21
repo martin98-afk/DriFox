@@ -442,6 +442,25 @@ def _update_tab_icon(tab_idx: int, project: str):
     tm = TabManagerWindow.get_instance()
     if tm is None:
         return
+    strip = getattr(tm, "_activity_strip", None)
+    if strip is not None:
+        # 单窗口化：TabPanel 行 = 活动会话条（由会话 id 驱动，不再与窗口索引对齐）
+        # 项目切换时刷新当前视图会话那一行的项目 icon（未在活动条上则无行可刷）。
+        try:
+            sid = tm._current_view_session_id()
+            idx = strip.index_of(sid) if sid else -1
+            if idx >= 0:
+                from app.utils.project_meta import (
+                    extract_project_initials,
+                    get_project_color,
+                )
+
+                tm._tab_panel.update_tab_project(
+                    idx, extract_project_initials(project), get_project_color(project, alpha=255)
+                )
+        except Exception:
+            pass
+        return
     try:
         # 团队窗口：刷新团队框 header 的项目 icon（团队级数据）
         if 0 <= tab_idx < len(tm._windows):
@@ -474,22 +493,6 @@ def _update_tab_icon(tab_idx: int, project: str):
     except Exception:
         pass
 
-
-def _get_window_session_title(win) -> str:
-    """获取窗口当前会话标题（topic_summary or name），失败返回空串。
-
-    用于团队窗口：Tab 标题保持会话标题，角色名只进胶囊。
-    """
-    try:
-        sm = getattr(win, "session_manager", None)
-        if sm is None:
-            return ""
-        session = sm.get_current_session()
-        if session is None:
-            return ""
-        return session.topic_summary or session.name or ""
-    except Exception:
-        return ""
 
 
 class _DockSideWrapper(QWidget):
@@ -1244,6 +1247,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     tabCountChanged = pyqtSignal(int)
     teamMembershipChanged = pyqtSignal(str)
     activeTabChanged = pyqtSignal(int)
+    activity_changed = pyqtSignal(str, object)  # 活动会话条（ConversationService 活动表变化 → 主线程 UI 槽）
 
     @classmethod
     def get_instance(cls) -> Optional["TabManagerWindow"]:
@@ -1267,6 +1271,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _sm_t0 = _sm_time.perf_counter()
 
         self._windows: List = []  # List[OpenAIChatToolWindow]
+        # 唯一新建页草稿（未发送消息的新建态）：不进 _windows / 左侧标签列表，
+        # 发送第一条消息时 promote_draft 转正为普通标签页
+        self._draft_window = None
+        self._draft_active: bool = False
         # 最近一次顶部 tab 激活变化推断出的滑动方向（+1/-1/0）：
         # 点击切换时按 old/new 在 titleBar 的位置差缓存，切页消费后清零；
         # 无事件路径（关卡补位、程序切换）消费时端点兜底（开卡 +1 / 回对话 -1）
@@ -1444,11 +1452,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             from app.core.local_service import LLMAPIService
 
             def _active_main_widget():
-                idx = self._tab_panel.active_index if self._tab_panel is not None else -1
-                if 0 <= idx < len(self._windows):
-                    w = self._windows[idx]
-                    if w is not None and not getattr(w, "_is_destroyed", False):
-                        return w
+                w = self.get_current_window()
+                if w is not None and not getattr(w, "_is_destroyed", False):
+                    return w
                 return None
 
             self._api_session_handler = APISessionHandler(_active_main_widget)
@@ -2513,29 +2519,27 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 logger.exception("[Workbench] 处理工作目录变更失败")
 
     def open_workbench_tab(self, page_id: str) -> bool:
-        """展开工作台并定位到指定页签 id（插件工作台页命令的统一直达入口）
+        """展开工作台并打开指定插件页（插件工作台页命令的统一直达入口）
 
-        与 ``open_workbench_history`` 的差异：本方法
-        不感知具体页语义（不触发任何懒构建），只做「展开 + 按 id 切页」，因此
+        浏览器式语义：已打开 → 切到该页签；未打开 → 加载到当前开始页页签
+        （当前不是开始页时新开一个页签）。本方法不感知具体页语义，
         可被任意插件页命令（``register_workbench_tab`` 联动注册的 ``/{page_id}``）复用。
 
         Args:
-            page_id: 工作台页签 id（如 "worktree-manager" / "history-manager" / 插件自定义 page_id）
+            page_id: 工作台插件页 id（如 "file-tree" / 插件自定义 page_id）
 
         Returns:
-            True 表示页签存在并已切换；False 表示面板不可用或当前无此页签
+            True 表示插件页已打开/激活；False 表示面板不可用或插件未注册
         """
         panel = getattr(self, "workbench_panel", None)
         if panel is None:
             return False
-        # 隐藏期间新注册的页可能尚未挂载；先挂载再按 id 定位。
         if not self.is_workbench_visible():
             self.set_workbench_visible(True)
-            if panel._tab_id_index(page_id) is None:
-                self.refresh_workbench()
-        else:
-            self.refresh_workbench()
-        return panel.set_current_tab_by_id(page_id, user=True)
+        # 同步注册表（含首开尚未 reconcile 的情形）并按窗口记忆定页；
+        # 随后 open_plugin_page 对未打开的插件页会直接加载到当前开始页。
+        self.refresh_workbench()
+        return panel.open_plugin_page(page_id, activate=True)
 
     def open_workbench_history(self) -> None:
         """打开会话历史（已迁对话区左侧停靠区的常驻浮动卡）
@@ -3698,6 +3702,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
 
+        # 活动会话条：侧栏 tab 列表数据源 = ConversationService 活动表（替代「已打开的标签页」）
+        self._init_activity_strip()
+
     def _on_chat_width_changed(self, *_args):
         """限宽档位变化 → 重算对话区/覆盖层留白 + 消息卡宽度"""
         # 先保护正文，再改变留白；守卫启动的收尾定时器会按最终宽度分帧同步。
@@ -4785,7 +4792,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         else:
             return
 
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         if visible:
             pages = getattr(self, "_workspace_page_host", None)
             if pages and not self._suppress_replace_close:
@@ -4847,7 +4854,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not self._has_other_visible_full(card_id):
             # 仅当关的是当前窗口的激活卡才补位激活剩余卡；后台 tab ×（对话视图
             # 或看其他卡时）不得触发自动切换（回归：胶囊从「对话」滑到最右）
-            was_active_current = self._replace_active.get(self._current_window_id()) == card_id
+            was_active_current = self._replace_active.get(self._current_scope_key()) == card_id
             # 卡片是全局单例：从所有对话的 open 集合中移除（关闭后任何对话都不应再显示）
             owners = [wid for wid, od in self._replace_open.items() if card_id in od]
             for wid in owners:
@@ -4875,7 +4882,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         排除，不自动激活——关闭最后一个临时 tab 后回到聊天，而不是自动弹出
         常驻插件的页面（用户需要时手动点击其常驻 tab）。
         """
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         remaining = [cid for cid in self._replace_open.get(cur_wid, {}) if cid not in self._plugin_titlebar_tab_ids]
         if not remaining:
             # 只剩常驻插件的 full 卡（或全部关闭）：高亮/状态回聊天。
@@ -4928,7 +4935,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         return False
 
     def _set_replace_active(self, card_id: str) -> None:
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         # 长条模型方向：按 old/new 在 titleBar 的位置差缓存，页切换/nudge 消费
         self._cache_slide_direction(self._replace_active.get(cur_wid), card_id)
         self._replace_active[cur_wid] = card_id
@@ -4986,7 +4993,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         反向提升，``_show_conversation_view`` 里被静默吞掉的 hide_card 失败
         会把用户刚点下的「对话」又顶回卡片。
         """
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         open_dict = self._replace_open.get(cur_wid, {})
         active = self._replace_active.get(cur_wid)
         if not active or active == CHAT_TAB_ID:
@@ -5018,12 +5025,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         wid = getattr(win, "_window_id", None)
         return wid or GLOBAL_WINDOW_ID
 
+    def _current_scope_key(self) -> str:
+        """replace 卡片状态分桶键：当前绑定会话 id（无会话时回退窗口 id）
+
+        统一会话架构下标签页=会话：同一窗口内切会话应各自记忆 full 卡片的
+        打开/激活状态，不得把一个会话的覆盖层带到另一个会话。
+        """
+        sid = self._current_view_session_id()
+        if sid:
+            return sid
+        return self._current_window_id()
+
     def _refresh_titlebar_cards(self) -> None:
         """按当前活跃对话标签页重建标题栏 full 卡片 tab（打开列表 + 高亮独立）
 
         全量同步：移除不在 open 集合的卡片 tab（保留「聊天」与插件常驻 tab），
         补齐缺失项，最后同步高亮。"""
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         open_dict = self._replace_open.get(cur_wid, {})
         active = self._replace_active.get(cur_wid)
         for cid in list(self.titleBar._tabs.keys()):
@@ -5044,11 +5062,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 工具线程增删成员时由 Qt 投递到 UI 线程。
         self.teamMembershipChanged.emit(payload["window_id"])
 
-    def _on_team_membership_changed(self, window_id: str) -> None:
+    def _on_team_membership_changed(self, member_id: str) -> None:
+        # 会话化：payload 里的 window_id 字段承载成员身份（session_id）
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
-            pages.forget_team_view(window_id)
-        if window_id == self._current_window_id():
+            pages.forget_team_view(member_id)
+        cur_sid = self._current_view_session_id()
+        if member_id and (member_id == cur_sid or member_id == self._current_window_id()):
             self._sync_plugin_titlebar_tabs()
         self._sync_team_tray()
 
@@ -5073,7 +5093,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if cm is None:
             return
         wid = getattr(self, "_window_id", None) or GLOBAL_WINDOW_ID
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         open_ids = self._replace_open.get(cur_wid, {})
         active = self._replace_active.get(cur_wid)
         if active == CHAT_TAB_ID:
@@ -5125,13 +5145,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """点 full 卡片 tab → 切换/显示对应卡片；点当前 active 不动作"""
         from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
 
-        if card_id == self._replace_active.get(self._current_window_id()):
+        if card_id == self._replace_active.get(self._current_scope_key()):
             return
         if card_id in KNOWN_GLOBAL_REPLACE_CARDS:
             # 内置全局卡：裸 show_card 不自动互斥，需先隐藏其他 replace 卡再恢复显示（内容保留）
             cm = CardManager.get_instance()
             wid = getattr(self, "_window_id", None) or GLOBAL_WINDOW_ID
-            cur_wid = self._current_window_id()
+            cur_wid = self._current_scope_key()
 
             # 卡间互斥切换（覆盖层前台 + 动效开启）：两段式滑动——旧卡画面
             # 整体滑出画外 → swap 闭包在画外执行互斥切换（新卡构建阻塞被掩蔽）
@@ -5200,7 +5220,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         wid = getattr(self, "_window_id", None) or GLOBAL_WINDOW_ID
         # 抑制 hide_card 触发的 visible=False 事件（对话视图下隐藏 replace 卡片是预期行为，open 保留）
         self._suppress_replace_close = True
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
             pages.forget_team_view(cur_wid)
@@ -5241,7 +5261,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
 
         # 卡片是全局单例：从所有对话的 open 集合中移除并清 active（避免切回其他对话仍显示已关卡片）
-        cur_wid = self._current_window_id()
+        cur_wid = self._current_scope_key()
         # 仅当关的是当前窗口的激活卡才补位激活剩余卡；后台 tab ×（对话视图
         # 或看其他卡时）不得触发自动切换（回归：胶囊从「对话」滑到最右）
         was_active_current = self._replace_active.get(cur_wid) == card_id
@@ -5481,187 +5501,41 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._suppress_add_activate = max(0, depth - 1)
 
     def add_window(self, window) -> int:
-        """添加窗口到 Tab 管理器，返回索引"""
-        existing = self._window_to_index.get(id(window), -1)
-        if existing >= 0 and existing < len(self._windows):
-            return existing
-
+        """登记唯一对话视图（单窗口化：全应用仅一个 OpenAIChatToolWindow；标签行=活动会话条）。"""
+        if window is None:
+            return -1
+        idx = self._ensure_view_registered(window)
+        if idx < 0:
+            return -1
         if getattr(window, "_workbench_visible_memory", None) is None:
             window._workbench_visible_memory = bool(Settings.get_instance().ui_workbench_visible.value)
-        self._windows.append(window)
-        idx = len(self._windows) - 1  # 0-based
-        self._window_to_index[id(window)] = idx
-
-        # ── P0-2 性能优化：冻结更新，批量完成 addWidget + addTab + 激活 ──
-        # setCurrentWidget 会触发新窗口 showEvent 与整棵子控件树的布局/绘制，
-        # 冻结期间抑制逐控件绘制，恢复后一次性 polish + updateGeometry，
-        # 把绘制/样式传播开销压缩到单次重绘。
-        # 信号时序不变：set_active_index → tabSelected → setCurrentWidget 仍同步，
-        # 恢复更新后才发射 tabCountChanged。
         stack = self._content_area
-        panel = self._tab_panel
-        stack.setUpdatesEnabled(False)
-        panel.setUpdatesEnabled(False)
-        window.setUpdatesEnabled(False)
         try:
-            # 添加到 QStackedWidget（从索引 1 开始，0 是空状态页）
-            stack.addWidget(window)
-
-            # 获取初始标题：优先用项目名，其次窗口标题，最后默认
-            project = getattr(window, "_current_project", None) or ""
-            title = window.windowTitle() or project or "新建会话"
-
-            # 获取初始图标：提取项目缩写+颜色，交给 _TabProjectIcon 直接 QPainter 绘制
-            tab_project_initials = ""
-            tab_project_color = ""
-            tab_project_text_color = ""
-            # 临时对话页：初始标题加「临时」前缀；图标用固定隐身紫「临」（不用项目色，字色固定白）
-            if getattr(window, "_is_temp_scope", False):
-                title = f"临时 · {title}"
-                tab_project_initials = "临"
-                tab_project_color = "#8B5CF6"
-                tab_project_text_color = "#FFFFFF"
-            elif project:
-                try:
-                    from app.utils.project_meta import (
-                        extract_project_initials,
-                        get_project_color,
-                    )
-
-                    tab_project_initials = extract_project_initials(project)
-                    tab_project_color = get_project_color(project, alpha=255)
-                except Exception:
-                    pass
-
-            team_id = self._resolve_tab_team_id(window)
-            tab_idx = panel.add_tab(
-                title,
-                icon=None,
-                project_initials=tab_project_initials,
-                project_color=tab_project_color,
-                project_text_color=tab_project_text_color,
-                team_id=team_id,
-            )
-
-            # 统一回调：标题变更时同步更新 Tab 标题 + 项目图标 + 宿主窗口标题 + 团队胶囊
-            # ★ 使用 _window_to_index O(1) 字典查找，替代 _windows.index() O(n)
-            def _on_win_title_changed(_new_title, _win=window):
-                if _sip.isdeleted(_win):
-                    return
-                cur_idx = self._window_to_index.get(id(_win), -1)
-                if cur_idx < 0 or cur_idx >= len(self._windows):
-                    return
-                # 团队模式：Tab 标题保持会话标题，角色名只进胶囊
-                team_agent = getattr(_win, "_team_agent_name", "") or ""
-                if team_agent:
-                    # 团队窗口：保持会话标题（不采用窗口标题，避免被角色名覆盖）
-                    t = (
-                        _get_window_session_title(_win)
-                        or _win.windowTitle()
-                        or getattr(_win, "_current_project", None)
-                        or "对话"
-                    )
-                    self._tab_panel.update_tab_title(cur_idx, t)
-                    self._tab_panel.update_tab_capsule(cur_idx, team_agent)
-                    # 成员会话标题可能就是团队首个真实标题 → 同步 header 统一标题
-                    self._sync_team_header_title(_win)
-                else:
-                    # 非团队窗口：Tab 标题取窗口标题
-                    t = _win.windowTitle() or getattr(_win, "_current_project", None) or "对话"
-                    self._tab_panel.update_tab_title(cur_idx, t)
-                    self._tab_panel.clear_tab_capsule(cur_idx)
-                # 更新项目图标
-                p = getattr(_win, "_current_project", None) or ""
-                _update_tab_icon(cur_idx, p)
-                # 如果该窗口是当前选中 Tab，同步宿主窗口标题
-                if self._tab_panel.active_index == cur_idx:
-                    self._sync_window_title()
-
-            # ★ 泄漏修复（P0）：保存闭包引用到窗口属性，供 _close_window_at 显式断开。
-            # 闭包通过 __defaults__（_win=window）持有窗口引用，C++ 对象销毁后
-            # Qt 虽自动断开信号，但 PyQt 对 Python slot 的释放滞后，wrapper 残留
-            # 导致窗口对象树无法回收（T5 诊断第⑦条引用链：信号表自环）。
-            window._tab_title_changed_slot = _on_win_title_changed
-            window.windowTitleChanged.connect(_on_win_title_changed)
-
-            # 监听 AI 状态变化（流式/错误/提问 → Tab 边框指示）
-            def _on_ai_state_changed(state, _win=window):
-                if _sip.isdeleted(_win):
-                    return
-                cur_idx = self._window_to_index.get(id(_win), -1)
-                if cur_idx < 0 or cur_idx >= len(self._windows):
-                    return
-                if state in ("streaming", "thinking"):
-                    self._tab_panel.update_tab_streaming(cur_idx, True, False)
-                    self._tab_panel.update_tab_question(cur_idx, False)  # 互斥：退出 question
-                elif state == "error":
-                    self._tab_panel.update_tab_streaming(cur_idx, False, True)
-                    self._tab_panel.update_tab_question(cur_idx, False)
-                elif state == "question":
-                    self._tab_panel.update_tab_question(cur_idx, True)
-                    self._tab_panel.update_tab_streaming(cur_idx, False, False)
-                else:  # idle
-                    self._tab_panel.update_tab_streaming(cur_idx, False, False)
-                    self._tab_panel.update_tab_question(cur_idx, False)
-                # 思考和输出共享同一侧栏状态环，但成员抽屉需区分两个阶段。
-                if getattr(_win, "_team_agent_name", "") and self._team_tray is not None:
-                    if self._active_drawer is not None and self._active_drawer.tracks(_win):
-                        self._sync_team_tray()
-
-            window._tab_ai_state_slot = _on_ai_state_changed
-            window.ai_state_changed.connect(_on_ai_state_changed)
-
-            # ★ destroyed 兜底：窗体被 Qt 直接销毁（绕过 _close_window_at，
-            # 如 cleanup() 的 w.close() 路径）时由 _on_window_destroyed 断开
-            # 上述闭包连接，打破 __defaults__ 对 window 的引用环，防止整树泄漏。
-            # _close_window_at 已覆盖常规关闭路径（close 前显式断开）。
-            window.destroyed.connect(self._on_window_destroyed)
-
-            # 立即触发一次初始图标更新 + 团队胶囊状态同步
-            logger.info(f"[TabMode] 初始图标: project={project!r}, tab_idx={tab_idx}")
-            _update_tab_icon(tab_idx, project)
-            team_agent = getattr(window, "_team_agent_name", "") or ""
-            if team_agent:
-                panel.update_tab_capsule(tab_idx, team_agent)
-            # 同步初始团队分组（窗口加入 Tab 时可能已是团队成员）
-            # 分组 key 用团队运行标识（_team_run_id，方案 A：同一次 /team --load
-            # 的所有成员共享同一 run_id），同团队多窗口圈进同一容器；同一模板
-            # 多次加载产生不同 run_id，不再混组。老窗口无 _team_run_id 时回落
-            # 团队名（_team_name，模板名）；非团队窗口传 "" 留在独立区。
-            # 胶囊仍显示角色名（team_agent）。
-            panel.set_tab_team(tab_idx, team_id)
-            # 同步团队框 header 名称（初次加入 Tab 时即同步）
-            if team_id:
-                # 团队框 header = 统一任务标题（整个团队只显示一个）；成员行
-                # 改用项目 icon + 胶囊 + 最后活动时间
-                self._sync_team_header_title(window)
-                panel.set_tab_team_mode(tab_idx, True)
-                # 团队标题 icon（团队级 project；团队框此时已创建，重新走
-                # _update_tab_icon 团队分支刷新 header）
-                _update_tab_icon(tab_idx, project)
-            else:
-                # 非团队窗口：Tab 保持显示项目 icon（回归不变）
-                panel.set_tab_team_mode(tab_idx, False)
-
-            # 隐藏空状态页；激活新窗口——抑制模式下（批量建成员保持焦点）
-            # 且已有激活内容窗口时跳过，避免逐窗跳 tab
-            stack.widget(0).hide()
-            if getattr(self, "_suppress_add_activate", 0) <= 0 or self._tab_panel.active_index < 0:
-                # 程序化激活（新建/分支标签页）：跳过旧页快照淡出。新页本来就该
-                # 立即出现，快照只会多一次整页 render + 170ms 遮罩合成（低配机
-                # 单次 render 可达百 ms）。用户点击页签的路径不受影响。
-                with self._suppress_fade_activation():
-                    panel.set_active_index(idx)
+            stack.setUpdatesEnabled(False)
+            try:
+                in_stack = stack.indexOf(window) >= 0
+            except Exception:
+                in_stack = False
+            if not in_stack:
+                stack.addWidget(window)
+            try:
+                stack.widget(0).hide()
+            except Exception:
+                pass
         finally:
-            window.setUpdatesEnabled(True)
-            panel.setUpdatesEnabled(True)
             stack.setUpdatesEnabled(True)
-            # 恢复更新后一次性重算布局/绘制
             stack.updateGeometry()
-            panel.updateGeometry()
             window.update()
-
-        self.tabCountChanged.emit(len(self._windows))
+        try:
+            window.windowTitleChanged.connect(self._sync_window_title)
+        except Exception:
+            pass
+        with self._suppress_fade_activation():
+            self._apply_active_window_switch(window, -1)
+        try:
+            self.tabCountChanged.emit(len(self._windows))
+        except Exception:
+            pass
         return idx
 
     def refresh_capsule_for_window(self, window):
@@ -5677,6 +5551,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         任务标题（run 内最早生成的真实标题，未生成时回退团队名），成员行
         不再各自重复会话标题；离开团队时 set_tab_team 移除分组自然清理。
         """
+        if getattr(self, "_activity_strip", None) is not None:
+            # 单窗口化：TabPanel 行 = 活动会话条（不按窗口索引），团队胶囊/分组不随窗口更新
+            return
         idx = self._window_to_index.get(id(window), -1)
         if idx < 0 or idx >= len(self._windows):
             return
@@ -5704,6 +5581,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 时的初值——review #11 问题 2：退出团队后 Tab 图标过时）
             project = getattr(window, "_current_project", "") or ""
             _update_tab_icon(idx, project)
+
+    def _sync_team_title_to_view(self, window) -> None:
+        """在激活成员页时把团队 run 标题投影到唯一可见的标题编辑器。"""
+        if not getattr(window, "_team_agent_name", ""):
+            return
+        title = self._resolve_team_title(window)
+        editor = getattr(window, "title_edit", None)
+        if not title or editor is None:
+            return
+        try:
+            if editor.text() != title:
+                editor.setText(title)
+        except (RuntimeError, AttributeError):
+            pass
 
     def _sync_team_header_title(self, window) -> None:
         """团队框 header 任务标题 + 成员行统一标题同步
@@ -5787,25 +5678,26 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return
         self._tab_panel.toggle_team_drawer(team_id)
 
-    def _team_member_index(self, window_id: str) -> int:
-        """角色可能重复，菜单展开期间也可能增删成员。只解析当前 run 内仍存活的窗口。"""
-        team_id = self._resolve_tab_team_id(self.get_current_window())
-        if team_id:
-            for index, window in enumerate(self._windows):
-                if window._window_id == window_id and self._resolve_tab_team_id(window) == team_id:
-                    return index
+    def _team_member_index(self, member_id: str) -> int:
+        """成员在活动会话条上的行号（不在条上返回 -1）。
+
+        会话化：成员身份 = session_id；活动条行=活动会话，故只在成员会话
+        正在运行/待答/报错时才有行号。
+        """
+        strip = getattr(self, "_activity_strip", None)
+        if strip is not None and member_id:
+            return strip.index_of(str(member_id))
         return -1
 
-    def _select_team_member(self, window_id: str):
-        index = self._team_member_index(window_id)
-        if index < 0 or index == self._tab_panel.active_index:
+    def _select_team_member(self, member_id: str):
+        """点击团队抽屉成员卡片：切到该成员会话（统一视图绑定）。"""
+        sid = str(member_id or "")
+        if not sid or sid == self._current_view_session_id():
             return
-        # 抽屉连续切人时无需对整个旧页抓图。仍然走统一激活链同步浮动卡、工作台和插件。
-        with self._suppress_fade_activation():
-            self._tab_panel.set_active_index(index)
+        self._bind_session(sid)
 
-    def _show_team_member_menu(self, window_id: str, pos: QPoint):
-        index = self._team_member_index(window_id)
+    def _show_team_member_menu(self, member_id: str, pos: QPoint):
+        index = self._team_member_index(member_id)
         if index >= 0:
             self._tab_panel.show_member_menu(index, pos)
 
@@ -5829,9 +5721,22 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             def is_default_title(_text: str) -> bool:  # noqa: ARG001
                 return False
 
+        try:
+            from app.core.team.team_manager import TeamManager
+
+            team_manager = TeamManager.get_instance()
+            shared_title = team_manager.get_team_title_for_run_id(run_id)
+            if shared_title:
+                return shared_title
+        except Exception:
+            team_manager = None
+
         best = None  # (created_at, title)；created_at 最早者胜
         tm = TabManagerWindow.get_instance()
-        for w in tm._windows if tm is not None else []:
+        team_windows = list(getattr(tm, "_windows", ()) or ())
+        if window not in team_windows:
+            team_windows.append(window)
+        for w in team_windows:
             try:
                 if TabManagerWindow._resolve_tab_team_id(w) != run_id:
                     continue
@@ -5848,6 +5753,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 continue
         if best is not None:
+            if team_manager is not None:
+                try:
+                    team_manager.set_team_title_for_run_id(best[1], run_id)
+                except Exception:
+                    pass
             return best[1]
         # 成员窗口已关闭：回查历史库（团队会话可能被挤出内存前 500 条，
         # get_team_sessions_by_run_id 直查存储，不受内存上限影响）
@@ -5873,6 +5783,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         resolved = best[1] if best is not None else ""
+        if resolved and team_manager is not None:
+            try:
+                team_manager.set_team_title_for_run_id(resolved, run_id)
+            except Exception:
+                pass
         cache[run_id] = (now, resolved)
         return resolved or team_name
 
@@ -5967,6 +5882,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         if window is None:
             return
+        if window is getattr(self, "_draft_window", None):
+            self._draft_window = None
+            self._draft_active = False
         self._disconnect_window_signals(window)
 
     def _close_window_at(self, idx: int):
@@ -5984,6 +5902,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         if not (0 <= idx < len(self._windows)):
             return
+        if len(self._windows) == 1:
+            # 单窗口化：唯一对话视图不可销毁——「关闭标签」退化为就地新建会话
+            try:
+                self._windows[0]._create_new_session(close_history=True, force_in_place=True)
+            except Exception as e:
+                logger.warning(f"[TabManager] 关闭唯一标签回退新建失败: {e}")
+            try:
+                self.tabCountChanged.emit(len(self._windows))
+            except Exception:
+                pass
+            return
         window = self._windows[idx]
         tray = getattr(self, "_team_tray", None)
         if tray is not None and (_sip.isdeleted(tray) or tray.parentWidget() is getattr(window, "_composer_tray", None)):
@@ -5991,12 +5920,24 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _win_id = getattr(window, "_window_id", None)
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
-            pages.release_team_window(_win_id)
-        # 清理按 window_id 索引的 replace 映射（其他窗口保留），防随开关窗累积
+            pages.release_team_window(getattr(window, "_current_session_id", None) or _win_id)
+        # 清理 replace 映射（统一会话后分桶键为 session_id，回退 window_id）
         if _win_id is not None:
             try:
                 self._replace_open.pop(_win_id, None)
                 self._replace_active.pop(_win_id, None)
+                _scope = self._current_scope_key()
+                self._replace_open.pop(_scope, None)
+                self._replace_active.pop(_scope, None)
+            except Exception:
+                pass
+            try:
+                _wb = getattr(self, "workbench_panel", None)
+                if _wb is not None:
+                    _wb.drop_scope(_win_id)
+                    _scope = self._current_scope_key()
+                    if _scope != _win_id:
+                        _wb.drop_scope(_scope)
             except Exception:
                 pass
         # 先从列表中移除，避免后续操作访问到已销毁的窗口
@@ -6035,11 +5976,19 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             window.deleteLater()
         except Exception as e:
             logger.error(f"[TabManager] 释放窗口对象树失败: {e}")
-        # 如果所有窗口都被移除，显示空状态页
+        # 如果所有窗口都被移除：有唯一新建页草稿则回到新建态，否则显示空状态页
         if not self._windows:
             self._tab_switch_seq += 1
             self.set_workbench_visible(False, animate=False)
             self._sync_plugin_titlebar_tabs()
+            draft = self._draft_window_alive()
+            if draft is not None:
+                try:
+                    self._activate_draft(draft)
+                except Exception as e:
+                    logger.warning(f"[TabManager] 回到唯一新建页失败: {e}")
+                self.tabCountChanged.emit(len(self._windows))
+                return
             try:
                 self._content_area.widget(0).show()
             except Exception:
@@ -6074,13 +6023,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self.tabCountChanged.emit(len(self._windows))
 
     def get_current_window(self):
-        """获取当前选中的窗口"""
-        # 两阶段构造壳期 _tab_panel 未建（complete_construction 前），防属性缺失
-        _panel = getattr(self, "_tab_panel", None)
-        idx = _panel.active_index if _panel is not None else -1
-        if 0 <= idx < len(self._windows):
-            return self._windows[idx]
-        return None
+        """获取唯一对话视图（单窗口化：不再按 tab index 从 _windows 取窗口）。"""
+        return self._single_view()
 
     def _build_ui_context(self) -> "Dict[str, Any]":
         """委托当前活跃聊天窗口构建 UI 上下文（window._build_ui_context 约定）。
@@ -6112,7 +6056,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 团队窗口：宿主窗口标题保持会话标题（角色名只进胶囊），避免被角色名污染
             team_agent = getattr(win, "_team_agent_name", "") or ""
             if team_agent:
-                t = _get_window_session_title(win) or win.windowTitle()
+                t = self._resolve_team_title(win) or win.windowTitle()
             else:
                 t = win.windowTitle()
             if t:
@@ -6147,8 +6091,172 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         else:
             self._content_area.set_current_widget_faded(window)
 
+    # ── 单窗口化：唯一对话视图 / 绑定会话 / 活动会话条 ──
+
+    def _single_view(self):
+        """唯一对话视图：_windows[0]（已登记）或 _draft_window（草稿态）。"""
+        for w in list(getattr(self, "_windows", None) or []):
+            try:
+                if w is not None and not _sip.isdeleted(w):
+                    return w
+            except Exception:
+                continue
+        draft = getattr(self, "_draft_window", None)
+        if draft is not None:
+            try:
+                if not _sip.isdeleted(draft):
+                    return draft
+            except Exception:
+                return None
+        return None
+
+    def _ensure_view_registered(self, view) -> int:
+        """确保唯一视图登记进 _windows（草稿转正；单窗口列表至多 1 项）。"""
+        if view is None:
+            return -1
+        existing = self._window_to_index.get(id(view), -1)
+        if 0 <= existing < len(self._windows) and self._windows[existing] is view:
+            return existing
+        if view is getattr(self, "_draft_window", None):
+            self._draft_window = None
+            self._draft_active = False
+            try:
+                view._is_new_chat_draft = False
+            except Exception:
+                pass
+        self._windows = [view]
+        self._window_to_index = {id(view): 0}
+        return 0
+
+    def _current_view_session_id(self) -> str:
+        """唯一视图当前绑定的会话 id（无则空串）。"""
+        view = self._single_view()
+        if view is None:
+            return ""
+        try:
+            sm = getattr(view, "session_manager", None)
+            sess = sm.get_current_session() if sm is not None else None
+            return str(getattr(sess, "session_id", "") or "") if sess is not None else ""
+        except Exception:
+            return ""
+
+    def _bind_session(self, session_id: str, *, activate: bool = True):
+        """在唯一对话视图上绑定 session_id（切会话 = 在该视图上载入目标会话）。"""
+        sid = str(session_id or "")
+        view = self._single_view()
+        if view is None or not sid:
+            return None
+        try:
+            self._ensure_view_registered(view)
+            prev_sid = self._current_view_session_id()
+            if prev_sid != sid:
+                view._switch_to_session_by_id(sid)
+                try:
+                    from app.core.infra.ui_event_bus import EV_SESSION_BOUND, UIEventBus
+
+                    UIEventBus.get_instance().publish(
+                        EV_SESSION_BOUND,
+                        session_id=sid,
+                        prev_session_id=prev_sid,
+                        window_id=getattr(view, "_window_id", ""),
+                    )
+                except Exception:
+                    pass
+            if activate:
+                with self._suppress_fade_activation():
+                    self._apply_active_window_switch(view, -1)
+                strip = getattr(self, "_activity_strip", None)
+                if strip is not None:
+                    strip.set_active_session(sid)
+        except Exception:
+            logger.exception(f"[TabManagerWindow] 绑定会话失败: {sid}")
+            return None
+        return view
+
+    def _init_activity_strip(self) -> None:
+        """初始化活动会话条：TabPanel 的 tab 列表改由 ConversationService 活动表驱动。"""
+        if getattr(self, "_activity_strip", None) is not None:
+            return
+        try:
+            from app.core.conversation.service import ConversationService
+            from app.widgets.activity_strip import ActivityStrip
+
+            self._activity_strip = ActivityStrip(self._tab_panel, on_activate=self._on_activity_strip_activated)
+            self.activity_changed.connect(self._on_activity_changed_ui)
+            svc = ConversationService.get_instance()
+            svc.add_activity_listener(self._on_service_activity_changed)
+            self._activity_strip.sync(svc.list_active())
+            # 资源管控：定时冷却回收（释放无引用/切走会话的运行时与引擎）
+            if getattr(self, "_service_sweep_timer", None) is None:
+                self._service_sweep_timer = QTimer(self)
+                self._service_sweep_timer.setInterval(30000)
+                self._service_sweep_timer.timeout.connect(self._on_service_sweep)
+                self._service_sweep_timer.start()
+        except Exception:
+            logger.exception("[TabManagerWindow] 活动会话条初始化失败")
+
+    def _on_service_sweep(self) -> None:
+        """定时清理：释放超过冷却 TTL 的无引用会话运行时（主线程执行释放钩子）。"""
+        try:
+            from app.core.conversation.service import ConversationService
+
+            ConversationService.get_instance().sweep()
+        except Exception:
+            logger.exception("[TabManagerWindow] 会话运行时冷却回收失败")
+
+    def _on_service_activity_changed(self, session_id, row) -> None:
+        """ConversationService 活动表监听（可能来自 worker 线程）→ 投回主线程 UI 槽。"""
+        try:
+            self.activity_changed.emit(str(session_id or ""), row)
+        except Exception:
+            pass
+
+    def _on_activity_changed_ui(self, session_id: str, row) -> None:
+        strip = getattr(self, "_activity_strip", None)
+        if strip is None:
+            return
+        try:
+            strip.apply(session_id, row)
+            if row is not None and self._current_view_session_id() == session_id:
+                strip.set_active_session(session_id)
+        except Exception:
+            logger.exception("[TabManagerWindow] 活动会话条更新失败")
+            return
+        if row is None:
+            # [并发] 会话 run 结束（活动行移除）：若该会话还有排队的待发消息 → 定向续发
+            # （当前会话由 main_widget._on_stream_finished 的 _continue_from_queue 负责，
+            # 手动停止/interrupt 由 _suppress_queue_continue 抑制）
+            try:
+                win = self.get_current_window()
+                fn = getattr(win, "_continue_pending_for_session", None)
+                if callable(fn):
+                    fn(session_id)
+            except Exception:  # noqa: BLE001 - 续发失败不拦活动条更新
+                logger.debug(f"[TabManagerWindow] 会话 {str(session_id)[:8]} 排队续发触发失败")
+
+    def _on_activity_strip_activated(self, session_id: str) -> None:
+        """用户点了活动会话条上的会话 → 绑定到唯一对话视图。"""
+        self._bind_session(session_id)
+
     def _on_tab_selected(self, index: int):
-        if 0 <= index < len(self._windows):
+        """活动会话条选中：index 是条上行号（不再是窗口索引），译成 sid 后绑定。
+
+        strip.muted 为真时的 tabSelected 是活动表投影（增删行）导致的自动选中，不是用户点击，忽略；
+        已绑定的会话重复点击也不再重复载入。
+        """
+        strip = getattr(self, "_activity_strip", None)
+        if strip is None or strip.muted:
+            return
+        self._draft_active = False
+        sid = strip.session_at(index)
+        if sid and sid != self._current_view_session_id():
+            self._bind_session(sid)
+    def _apply_active_window_switch(self, win, index: int):
+        """切换到目标窗口（普通标签页或唯一新建页草稿）：内容区/浮动卡/工作台/标题同步。
+
+        index 为 Tab 索引；唯一新建页草稿不在 _windows 中，传 -1。
+        """
+        if win is not None:
             # ★ 切页保宽：工作台显隐是 per-tab 记忆，切页瞬切会重分配 splitter
             #   空间，窗口放不下时左栏被压窄且 TabPanel 同步折叠；切回后释放的
             #   空间全归对话区，左栏宽度被永久污染（挤压自动展开要求窗口总宽
@@ -6192,25 +6300,33 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             seq = self._tab_switch_seq
             self._dismiss_workbench_preview()
             self._wb_collapsed_by_squeeze = False
-            win = self._windows[index]
             # [ANIM #A4] 用户点击页签走淡出过渡；程序化/启动恢复直接切页。
             pages = getattr(self, "_workspace_page_host", None)
             if pages:
                 pages.remember_team_view()
             self._activate_content_page(win)
+            self._sync_team_title_to_view(win)
             self.activeTabChanged.emit(index)
             # UI 插件浮动卡片按标签页投影显隐（per-tab 隔离）：
             # 卡片单实例挂全局容器，这里按目标标签页的可见记录 show/hide
             try:
                 _wid = getattr(win, "_window_id", None)
-                if _wid:
+                # [统一会话/P4b] 作用域键 = 当前绑定会话 session_id（回退 window_id）：
+                # 工作台页签集合与浮动卡可见集合按会话独立记忆，切会话即切换作用域
+                _scope = self._current_view_session_id() or _wid
+                if _scope:
+                    # 工作台页签集合同样 per-scope 独立：切走前快照、切回恢复；
+                    # 新会话首次进入默认只有一个开始页（不继承上一个的 tab）
+                    _wb = getattr(self, "workbench_panel", None)
+                    if _wb is not None:
+                        _wb.switch_scope(_scope)
                     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-                    UIPluginRegistry.get_instance().sync_floating_cards_to_tab(_wid)
+                    UIPluginRegistry.get_instance().sync_floating_cards_to_tab(_scope)
             except Exception:
                 pass
             if pages:
-                pages.restore_team_view(getattr(win, "_window_id", None))
+                pages.restore_team_view(self._current_view_session_id() or getattr(win, "_window_id", None))
             # Phase E：发布 Tab 切换事件
             try:
                 from app.core.infra.ui_event_bus import EV_TAB_SWITCHED, UIEventBus
@@ -6278,147 +6394,83 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 )
 
     def _on_tab_close_requested(self, index: int):
-        """标签关闭按钮回调：按索引关闭单个窗口"""
-        self._close_window_at(index)
+        """活动条行的关闭：报错行 → dismiss_error；运行/等待行 → stop + 移出活动表。
+
+        唯一对话视图不销毁（单窗口化）。
+        """
+        strip = getattr(self, "_activity_strip", None)
+        if strip is None:
+            return
+        sid = strip.session_at(index)
+        if not sid:
+            return
+        from app.core.conversation.activity import ActivityState
+        from app.core.conversation.service import ConversationService
+
+        svc = ConversationService.get_instance()
+        row = svc.activity(sid)
+        if row is not None and row.state == ActivityState.ERROR:
+            svc.dismiss_error(sid)
+        else:
+            svc.stop(sid)
+            svc.forget_session(sid)
 
     def _on_team_close_requested(self, team_id: str):
-        """团队关闭按钮回调：解散整个团队（匹配 team_id 的所有窗口都退出）
+        """团队关闭按钮回调：解散整个团队（团队全部成员会话解绑成员身份，会话保留）。
 
-        复用 _handle_team_leave 的 7 步副作用逻辑（silent=True 避免重复弹 InfoBar）：
-        1) 停 watcher 2) tm.leave_team 3) restore_user 工具权限
-        4) 清 _team_* 标记 5) 刷新团队 UI 6) 同步活跃窗口
-        7) 还原默认智能体身份
-
-        🛡️ W3a（W2 联调审查问题 4）：降级路径（窗口无 _handle_team_leave）同样
-        先停 watcher 再 leave_team（见循环内 else 分支），与主路径行为对齐，
-        消除与 U3/F3 后台 rmtree 的竞态窗口。
-
-        🛡️ U2 批量解散优化：循环内改走 _handle_team_leave 轻量路径
-        （batch_disband=True，跳过每窗全局同步 + 欢迎卡片 QWebEngineView 重建），
-        循环结束后统一执行 1 次 _sync_active_windows_to_team_manager——
-        全局同步由原 2n 次降为 1 次；另以 begin_batch_remove/end_batch_remove
-        包裹（U1 契约，未合入时 hasattr 降级）避免逐窗 O(N²) 布局重建。
-        解散单个窗口（非本方法场景）行为与原先完全一致。
-
-        索引处理：先收集匹配窗口的索引列表（降序排序），倒序遍历避免 pop 后索引漂移。
-
-        Args:
-            team_id: Tab 分组 key（优先 _team_run_id，回退 _team_name/"default"）
+        会话化：成员身份 = session_id。当前绑定会话走窗口完整离开路径
+        （清投影标记/权限/默认智能体）；其余成员会话逐一解绑（后台成员离队）。
         """
         if not team_id:
             return
+        from app.core.team.team_manager import TeamManager
 
-        # 收集匹配 team_id 的窗口索引（按 _resolve_tab_team_id 同样优先级）
-        matching_indices = []
-        for idx, win in enumerate(self._windows):
+        tm = TeamManager.get_instance()
+        try:
+            members = tm.get_members(run_id=team_id) or []
+        except Exception:
+            members = []
+        if not members:
             try:
-                if self._resolve_tab_team_id(win) == team_id:
-                    matching_indices.append(idx)
+                members = tm.get_members()
             except Exception:
-                continue
-
-        if not matching_indices:
+                members = []
+        member_ids = [str(m.get("window_id") or "") for m in members if m.get("window_id")]
+        if not member_ids:
             return
 
-        # 🛡️ U2 批量解散：调用 U1 的批量删除接口（契约：
-        # begin_batch_remove/end_batch_remove 成对包裹，期间 remove_tab 跳过
-        # _rebuild_team_layout，end 时统一重建一次，避免逐窗 O(N²) 布局重建）。
-        # U1 尚未合入时 hasattr 守卫自动降级为原逐次重建行为，联调时统一验证。
-        try:
-            if hasattr(self._tab_panel, "begin_batch_remove"):
-                self._tab_panel.begin_batch_remove()
-        except Exception:
-            pass
-
-        try:
-            # 倒序遍历：先关高索引再关低索引，避免 pop 后索引漂移
-            for idx in sorted(matching_indices, reverse=True):
-                if idx >= len(self._windows):
+        cur_sid = self._current_view_session_id()
+        cur_win = self.get_current_window()
+        for mid in member_ids:
+            if mid == cur_sid and cur_win is not None and hasattr(cur_win, "_handle_team_leave"):
+                try:
+                    cur_win._handle_team_leave(silent=True, batch_disband=True)
                     continue
-                window = self._windows[idx]
-                # 调用窗口的 _handle_team_leave（silent=True 不弹 InfoBar；
-                # batch_disband=True 走轻量路径：跳过每窗全局同步与欢迎卡片
-                # 重建，全局同步由循环结束后统一执行 1 次）；
-                # 不存在时（老窗口/非主窗口）走最小可降级路径：仅调 tm.leave_team
-                try:
-                    if hasattr(window, "_handle_team_leave") and callable(window._handle_team_leave):
-                        window._handle_team_leave(silent=True, batch_disband=True)
-                    else:
-                        from app.core.team.team_manager import TeamManager
-
-                        # 🛡️ W3a（W2 联调审查问题 4）：降级路径（无 _handle_team_leave
-                        # 的老窗口/非主窗口）在 leave_team 前必须先停 team watcher——
-                        # 与主路径 _handle_team_leave（main_widget.py:4089 先
-                        # _stop_team_watcher）行为对齐，消除与 U3/F3 后台 rmtree 的
-                        # 竞态窗口（watcher 仍监视邮箱目录时被 rmtree 删除会触发
-                        # FindNextChangeNotification 报错）。hasattr 守卫与现有
-                        # 风格一致（main_widget.py:7486），无该方法时保持原行为。
-                        stop_watcher = getattr(window, "_stop_team_watcher", None)
-                        if callable(stop_watcher):
-                            try:
-                                stop_watcher()
-                            except Exception:
-                                pass
-                        wid = getattr(window, "_window_id", "")
-                        if wid:
-                            # 🛡️ W3b-2：批量解散循环内挂起落盘（save_now=False），
-                            # 由循环后 flush_pending_saves 统一写盘 1 次——
-                            # 与主路径 _handle_team_leave 的批量语义对齐。
-                            TeamManager.get_instance().leave_team(wid, save_now=False)
-                except Exception as e:
-                    logger.error(f"[TabManager] 退出团队失败: {e}")
-
-                # 关闭窗口（统一走 _close_window_at）
-                try:
-                    self._close_window_at(idx)
-                except Exception as e:
-                    logger.error(f"[TabManager] 关闭团队窗口失败: {e}")
-        finally:
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[TabManager] 当前会话离开团队失败: {e}")
             try:
-                if hasattr(self._tab_panel, "end_batch_remove"):
-                    self._tab_panel.end_batch_remove()
-            except Exception:
-                pass
+                leave_fn = getattr(cur_win, "_leave_team_member_session", None)
+                if callable(leave_fn):
+                    leave_fn(mid, save_now=False)
+                else:
+                    tm.leave_team(mid, save_now=False)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[TabManager] 退出团队失败: {e}")
 
-        # 🛡️ W3b-2：批量解散循环后统一落盘挂起的团队数据（1 次写盘替代 N 次）。
-        # 主路径 _handle_team_leave / 降级路径 leave_team 在批量模式下均传
-        # save_now=False 挂起（team_manager._save_team_data 仅标记 pending），
-        # 此处 flush 一次原子写盘。flush 是优化项，失败静默不破坏解散流程。
         try:
-            from app.core.team.team_manager import TeamManager
-
-            TeamManager.get_instance().flush_pending_saves()
+            tm.flush_pending_saves()
         except Exception:
             pass
-
-        # 🛡️ A1-4（P5b 收尾）+ F4 异步化：批量解散循环后统一处理 DeferredDelete
-        # 事件，加速窗口对象树回收（_close_window_at 中对窗口调用的 deleteLater
-        # 在事件循环空闲时才销毁）。
-        # F4：同步排空会把整批窗口树析构拉回主线程阻塞解散路径（perf-analyzer
-        # A2 实测 ~0.23s/3窗，占解散耗时 31%），故改为 QTimer.singleShot(0)
-        # 异步后置——下个事件循环周期执行排空（≈立即，但不在当前调用栈内
-        # 阻塞），保留"加速回收"意图，消除主路径同步等待析构。QTimer 已在
-        # 文件头部导入，此处复用。lambda 经 try/except 包裹，不引用已销毁对象。
         try:
-            from PyQt5.QtCore import QCoreApplication, QEvent
-
-            QTimer.singleShot(0, lambda: QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete))
+            sync = getattr(cur_win, "_sync_active_windows_to_team_manager", None)
+            if callable(sync):
+                sync()
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[TabManager] 解散后同步活跃会话失败: {e}")
+        try:
+            self._sync_team_tray()
         except Exception:
             pass
-
-        # 🛡️ U2 批量解散收尾：统一全局同步 1 次（替代原每成员 2 次：
-        # _handle_team_leave 第 4 步 1 次 + 各窗口 closeEvent 1 次）。
-        # 已关闭窗口已从 _instances 移除且 _is_destroyed=True，取任一存活
-        # 窗口实例执行即可覆盖全量活跃集；无存活窗口时无需同步。
-        try:
-            for inst in list(window_registry.alive_window_instances()):
-                if not getattr(inst, "_is_destroyed", False) and callable(
-                    getattr(inst, "_sync_active_windows_to_team_manager", None)
-                ):
-                    inst._sync_active_windows_to_team_manager()
-                    break
-        except Exception as e:
-            logger.error(f"[TabManager] 解散后同步活跃窗口失败: {e}")
 
     def _on_team_add_member_requested(self, team_id: str):
         """团队框"快速新建成员"按钮回调：为当前团队新建成员会话（可重复角色，F14）
@@ -6446,6 +6498,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 continue
 
+        if ref_win is None:
+            try:
+                from app.core.team.team_manager import TeamManager
+
+                cur = self.get_current_window()
+                cur_sid = self._current_view_session_id()
+                if (
+                    cur is not None
+                    and cur_sid
+                    and TeamManager.get_instance().get_member_run_id(cur_sid) == team_id
+                ):
+                    ref_win = cur
+            except Exception:
+                pass
         if ref_win is None:
             logger.warning(f"[TabManager] 新建成员：未找到 team_id={team_id} 的窗口")
             return
@@ -6488,6 +6554,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 continue
 
         if ref_win is None:
+            try:
+                from app.core.team.team_manager import TeamManager
+
+                cur = self.get_current_window()
+                cur_sid = self._current_view_session_id()
+                if (
+                    cur is not None
+                    and cur_sid
+                    and TeamManager.get_instance().get_member_run_id(cur_sid) == team_id
+                ):
+                    ref_win = cur
+            except Exception:
+                pass
+        if ref_win is None:
             logger.warning(f"[TabManager] 新建任务：未找到 team_id={team_id} 的窗口")
             return
 
@@ -6501,69 +6581,31 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception as e:  # noqa: BLE001
             logger.error(f"[TabManager] 新建任务失败: {e}")
 
-    def _build_new_window(self, source_window, project=None):
-        """创建并配置一个新窗口实例（复制源窗口的项目/模型上下文）。
-
-        提取自 MainWidget._duplicate_window 的创建逻辑，供 spawn_tab 统一编排。
-        返回尚未加入 Tab 管理器的窗口实例；source 无效时返回 None。
-        """
-        from PyQt5 import sip
-
+    def _apply_view_project(self, view, project: str) -> None:
+        """把项目上下文写到唯一视图（单窗口化替换旧 _build_new_window 的项目复制段）。"""
+        proj = str(project or "").strip()
+        if not proj or proj == getattr(view, "_current_project", None):
+            return
         try:
-            if sip.isdeleted(source_window) or sip.isdeleted(getattr(source_window, "homepage", None)):
-                return None
-        except Exception:
-            return None
-        if getattr(source_window, "homepage", None) is None:
-            return None
-
-        from app.main_widget import OpenAIChatToolWindow
-
-        new_instance = OpenAIChatToolWindow(source_window.homepage, source_window=source_window)
-
-        # ── 多窗口隔离：把源窗口的项目上下文原样复制给新窗口 ──
-        proj = project or getattr(source_window, "_current_project", None) or "默认项目"
-        new_instance._current_project = proj
-        if getattr(new_instance, "backend", None):
-            new_instance.backend._current_project = proj
-        if getattr(new_instance, "backend", None) and getattr(new_instance.backend, "tool_executor", None):
-            try:
-                new_instance.backend.tool_executor.set_current_project(proj)
-            except Exception:
-                pass
-        if hasattr(new_instance, "_project_label"):
-            new_instance._project_label.setText(proj)
-        if hasattr(new_instance, "_refresh_project_branch_style"):
-            new_instance._refresh_project_branch_style()
-        if hasattr(new_instance, "_copy_branch_from"):
-            new_instance._copy_branch_from(source_window)
-        elif hasattr(new_instance, "_update_branch"):
-            new_instance._update_branch()
-
-        # 复制模型选择（确保两个实例都已初始化 UI）
-        try:
-            src_provider = getattr(source_window, "_current_provider_name", None)
-            if src_provider:
-                # 模型名补全：空模型名会让新窗口长期以「跟随全局配置模型名称」
-                # 的方式运行，其他标签页改模型时本窗口实际请求模型跟着变。
-                src_model = getattr(source_window, "_current_model_name", "") or ""
-                if not src_model:
-                    src_model = (getattr(source_window, "_valid_configs", {}) or {}).get(src_provider, {}).get(
-                        "模型名称", ""
-                    )
-                new_instance._current_provider_name = src_provider
-                new_instance._current_model_name = src_model
-                new_instance._user_manually_selected_model = getattr(
-                    source_window, "_user_manually_selected_model", False
-                )
-                new_instance._valid_configs = dict(getattr(source_window, "_valid_configs", {}) or {})
-                new_instance._update_model_selector_btn()
+            view._current_project = proj
+            backend = getattr(view, "backend", None)
+            if backend is not None:
+                backend._current_project = proj
+                te = getattr(backend, "tool_executor", None)
+                if te is not None:
+                    te.set_current_project(proj)
+            label = getattr(view, "_project_label", None)
+            if label is not None:
+                label.setText(proj)
+            if hasattr(view, "_refresh_project_branch_style"):
+                view._refresh_project_branch_style()
+            # 单窗口化复用同一视图：旧 _build_new_window 由新窗口构造期同步工作目录，
+            # 这里只换项目字段，流式保护分支切项目后新会话的 workdir 会残留旧项目
+            # 根路径（欢迎卡/工具写入都对不上）→ 显式同步。
+            if hasattr(view, "_sync_working_directory"):
+                view._sync_working_directory()
         except Exception:
             pass
-
-        # 跳过历史会话恢复，由 spawn_tab 按内容加载意图决定
-        new_instance._skip_restore_history = True
-        return new_instance
 
     def spawn_tab(
         self,
@@ -6577,119 +6619,86 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         branch_name: "str | None" = None,
         temp_scope: bool = False,
     ) -> "OpenAIChatToolWindow | None":
-        """统一创建新标签页并加载内容。
+        """单窗口化：不再新建窗口；把目标会话绑定到唯一对话视图并返回它。
 
-        把「新标签页 / 分支标签页」的创建与内容加载逻辑收敛到 TabManagerWindow 管理。
-        调用方（MainWidget 各入口）需自行判断当前标签页是否流式，并仅在需要时调用本方法，
-        故本方法不处理停流逻辑。
-
-        Args:
-            source_window: 源窗口（复制项目/模型上下文的来源）
-            new_session: 新 tab 新建会话（可配合 project 指定项目上下文）
-            session_record: 直接加载的历史会话记录（注入 showEvent，跳过空会话）
-            project: 目标项目上下文（覆盖源窗口当前项目）
-            branch: 复制源窗口当前会话消息到新 tab
-            branch_messages: 分支内容（消息卡片级分支用）。传入时以此为分支消息，
-                不传则复制整个当前会话（tab 级分支的原行为）。
-            branch_name: 分支会话标题；不传时由当前会话名 + " [分支]" 生成。
-            temp_scope: 临时对话页（页内会话不落盘、不进历史，
-                使用独立临时工作目录，关闭时删除）。
-        Returns:
-            新窗口实例；失败返回 None（调用方应降级为原行为）
+        - session_record：在唯一视图上切到该会话（_switch_to_session_by_id）
+        - branch：以当前会话/给定消息为源，在唯一视图上创建分支会话
+        - 其它：在唯一视图上新建会话（_create_new_session，force_in_place）
         """
-        if source_window is None:
-            return None
         from loguru import logger
 
+        view = self._single_view() or source_window
+        if view is None:
+            return None
         try:
-            new = self._build_new_window(source_window, project=project)
-            if new is None:
-                return None
-            # 临时对话页标记：必须在 showEvent 前设置（_sync_working_directory
-            # 首次同步时读此标记决定 workdir 指向）
-            new._is_temp_scope = temp_scope
-            # 临时对话页：窗口内部「项目 avatar + 分支 chip」容器整体隐藏
-            # （构造期已创建；首次 show 前置为不可见，后续
-            # _refresh_project_branch_style 会保持隐藏）
-            if temp_scope:
-                new._place_branch_widget()
-                new._project_tray.refresh(new._current_project, temporary=True)
-                container = getattr(new, "_project_branch_container", None)
-                if container is not None:
-                    container.setVisible(False)
-
+            if not self.isVisible():
+                self.show()
+            self._ensure_view_registered(view)
+            if session_record is not None and not branch:
+                sid = str((session_record or {}).get("session_id") or "")
+                if sid and self._current_view_session_id() == sid:
+                    strip = getattr(self, "_activity_strip", None)
+                    if strip is not None:
+                        strip.set_active_session(sid)
+                    return view
+                if sid:
+                    self._bind_session(sid)
+                return view
             if branch:
                 cur = getattr(source_window, "session_manager", None)
                 cur_session = cur.get_current_session() if cur else None
-                # 消息卡片级分支：优先用调用方传入的截断消息；不传则整会话复制（tab 级分支原行为）
-                if cur_session is not None or branch_messages:
-                    messages = list(branch_messages) if branch_messages is not None else list(cur_session.messages)
-                    name = branch_name or ((cur_session.name or "对话") if cur_session is not None else "对话") + " [分支]"
-                    new._branch_session_data = {
-                        "messages": messages,
-                        "name": name,
-                        "project": project or getattr(source_window, "_current_project", None) or "",
-                    }
-                new._skip_restore_history = True
-                # 🛡️ 分支窗口继承源窗口工具权限（对齐原 _duplicate_window 的 branch 分支）
+                messages = (
+                    list(branch_messages)
+                    if branch_messages is not None
+                    else list(getattr(cur_session, "messages", []) or [])
+                )
+                if messages:
+                    name = branch_name or (
+                        ((cur_session.name or "对话") if cur_session is not None else "对话") + " [分支]"
+                    )
+                    view._create_branched_session(
+                        messages, name, project=project or getattr(source_window, "_current_project", "") or ""
+                    )
+                    with self._suppress_fade_activation():
+                        self._apply_active_window_switch(view, -1)
+                return view
+            # 新建会话（new_session / 默认）
+            if project:
+                self._apply_view_project(view, project)
+            if temp_scope and hasattr(view, "set_temp_scope"):
                 try:
-                    if hasattr(source_window, "_tool_permission_controller") and hasattr(
-                        new, "_tool_permission_controller"
-                    ):
-                        new._tool_permission_controller.copy_state_from(source_window._tool_permission_controller)
+                    view.set_temp_scope(True)
                 except Exception:
                     pass
-            elif session_record is not None:
-                new._target_session_record = session_record
-                new._skip_restore_history = True
-            # new_session / 其他：showEvent 默认建空新会话（_current_project 已设）
-
-            if not self.isVisible():
-                self.show()
-            self.add_window(new)
-            idx = self._window_to_index.get(id(new), -1)
-            # add_window 已同步激活；仅在未激活时补一次（避免 _on_tab_selected
-            # 全量跑两遍：浮动卡投影、宽度恢复、主题补刷都不便宜）。
-            if idx >= 0 and idx != self._tab_panel.active_index:
-                with self._suppress_fade_activation():
-                    self._tab_panel.set_active_index(idx)
-            return new
+            view._create_new_session(close_history=True, force_in_place=True)
+            with self._suppress_fade_activation():
+                self._apply_active_window_switch(view, -1)
+            return view
         except Exception as e:
             logger.warning(f"[TabManagerWindow] spawn_tab 失败: {e}")
             return None
-
     def _on_tab_branch_requested(self, index: int):
-        """分支窗口 — 从指定标签页创建分支"""
-        if 0 <= index < len(self._windows):
-            window = self._windows[index]
-            # 临时对话页做分支无意义（不落盘）：入口已隐藏，此处兑底忽略
-            if getattr(window, "_is_temp_scope", False):
-                return
-            if window is not None:
-                self.spawn_tab(window, branch=True)
-
-    def _on_tab_switch_session_requested(self, index: int):
-        """标签页右键「切换会话」：跳转到该标签页并展开左侧历史会话卡
-
-        两步语义（用户视角是一次点击）：
-        1. **跳转标签页** —— ``_tab_panel.set_active_index(index)`` 同步发
-           ``tabSelected`` → ``_on_tab_selected``（内容区切换 + per-tab 浮动卡
-           投影 + 会话数据同步），无需额外切换动作。
-        2. **打开历史会话** —— 历史卡是 ``container="left"`` 的全局浮动卡
-           （``GLOBAL_WINDOW_ID``），走 ``toggle_floating_card``。★ 该入口是
-           **toggle 语义**：卡片已可见时再调会把卡片关掉，故先用
-           ``CardManager.is_card_visible`` 判定，仅在不可见时调用。
-        3. 卡片按新活跃窗口重刷 —— ``HistoryService.refresh()`` 会经
-           ``_locate_current_index()`` 重新定位「当前会话」，等价于跳到
-           该标签页的会话位置（高亮 + 该分组渲染在列表最前）。
-        """
-        if not (0 <= index < len(self._windows)):
+        """活动条右键分支：以该行会话为源，在唯一对话视图上创建分支会话。"""
+        strip = getattr(self, "_activity_strip", None)
+        view = self._single_view()
+        if strip is None or view is None:
             return
-        # 1) 跳转标签页（同步：set_active_index → tabSelected → _on_tab_selected）
+        if getattr(view, "_is_temp_scope", False):
+            return
+        sid = strip.session_at(index)
+        if sid and self._current_view_session_id() != sid:
+            self._bind_session(sid)
+        self.spawn_tab(view, branch=True)
+    def _on_tab_switch_session_requested(self, index: int):
+        """活动条右键「切换会话」：绑定该会话并展开左侧历史会话卡。"""
+        strip = getattr(self, "_activity_strip", None)
+        sid = strip.session_at(index) if strip is not None else ""
+        if not sid:
+            return
         try:
-            self._tab_panel.set_active_index(index)
+            self._bind_session(sid)
         except Exception as e:
-            logger.warning(f"[TabManagerWindow] 切换标签页失败: {e}")
+            logger.warning(f"[TabManagerWindow] 切换会话失败: {e}")
         # 2) 展开左侧历史会话卡（非 toggle；不可见时才调用）
         registry = None
         try:
@@ -6709,7 +6718,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             visible = False
             if card_manager is not None:
                 visible = card_manager.is_card_visible(card_id, wid)
-            # 「工作台页签」形态：卡片已挂到右侧工作台 tab 时也算已打开
             if not visible and hasattr(self, "workbench_panel"):
                 try:
                     visible = self.workbench_panel.has_card_tab(card_id)
@@ -6727,29 +6735,24 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 service.refresh()
             except Exception as e:
                 logger.warning(f"[TabManagerWindow] 刷新历史会话卡失败: {e}")
-
     def _on_new_session_in_workspace(self, project: str, worktree_path: str):
-        """工作区树：在指定项目 + 工作树下新建对话页
+        """工作区树：在指定项目 + 工作树下进入新建页（唯一草稿，发送后才出标签页）
 
-        spawn_tab(project=...) 只切窗口的 _current_project，工作树由窗口的
+        project 落到草稿窗口的 _current_project，工作树由窗口的
         _current_workdir[project] 单独维护，必须显式切（_switch_to_worktree 幂等）。
         """
         from loguru import logger
 
         source = self.get_current_window()
-        if source is None:
-            self._on_new_tab_requested()
-            return
         project = (project or "").strip() or getattr(source, "_current_project", "") or "默认项目"
-        new_window = self.spawn_tab(source, new_session=True, project=project)
+        worktree_path = (worktree_path or "").strip()
+        try:
+            new_window = self.enter_new_chat(project=project, worktree_path=worktree_path)
+        except Exception as e:
+            logger.warning(f"[TabManagerWindow] 工作区新建对话页失败: {e}")
+            return
         if new_window is None:
             return
-        worktree_path = (worktree_path or "").strip()
-        if worktree_path and hasattr(new_window, "_switch_to_worktree"):
-            try:
-                new_window._switch_to_worktree(worktree_path)
-            except Exception as e:
-                logger.warning(f"[TabManagerWindow] 切换到工作树失败: {e}")
 
     def _on_new_project_requested(self):
         """工作区树「工作区」标题行 + ：新建项目（名称 + 源文件夹卡片）
@@ -6767,6 +6770,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception as e:
                 logger.warning(f"[TabManagerWindow] 新建项目失败: {e}")
 
+    def activate_session_window(self, session_id: str) -> bool:
+        """把唯一对话视图绑定到 session_id（已绑定则 no-op）。返回是否成功。"""
+        if not session_id or self._single_view() is None:
+            return False
+        return self._bind_session(session_id) is not None
+
     def _on_open_session_record(self, record):
         """工作区树：打开一条历史会话（新开标签页，不动当前页）
 
@@ -6777,6 +6786,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         record = record if isinstance(record, dict) else {}
         if not str(record.get("session_id") or ""):
+            return
+        if self.activate_session_window(str(record.get("session_id") or "")):
             return
         source = self.get_current_window()
         if source is None:
@@ -6820,41 +6831,224 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if panel is not None and getattr(panel, "current_mode", lambda: "list")() == "tree":
             self.refresh_workspace_tree()
 
+    # ── 唯一新建页草稿（未发送的新建态，不占标签页）──
+
+    def _draft_window_alive(self):
+        """返回存活的草稿窗口；已销毁时清掉引用。"""
+        draft = getattr(self, "_draft_window", None)
+        if draft is None:
+            return None
+        try:
+            if _sip.isdeleted(draft):
+                self._draft_window = None
+                self._draft_active = False
+                return None
+        except Exception:
+            pass
+        return draft
+
+    def adopt_draft_window(self, window) -> None:
+        """启动首窗挂为唯一新建页草稿（不占左侧标签，发消息后才生成标签页）。"""
+        if window is None:
+            return
+        self._install_draft_window(window)
+
+    def _install_draft_window(self, window) -> None:
+        """把窗口挂成唯一新建页草稿：只进内容区，不进标签列表。"""
+        from app.utils.config import Settings
+
+        if getattr(window, "_workbench_visible_memory", None) is None:
+            window._workbench_visible_memory = bool(Settings.get_instance().ui_workbench_visible.value)
+        stack = getattr(self, "_content_area", None)
+        if stack is not None:
+            try:
+                if stack.indexOf(window) < 0:
+                    stack.addWidget(window)
+            except Exception:
+                pass
+        self._draft_window = window
+        try:
+            window._is_new_chat_draft = True
+        except Exception:
+            pass
+        try:
+            window.destroyed.connect(self._on_window_destroyed)
+        except Exception:
+            pass
+        self._activate_draft(window)
+        try:
+            # 与 add_window 同口径通知监听者（工作区树等）刷新
+            self.tabCountChanged.emit(len(self._windows))
+        except Exception:
+            pass
+
+    def _activate_draft(self, draft) -> None:
+        """显示唯一新建页草稿（不占 Tab 行：取消左侧标签高亮）。"""
+        if draft is None:
+            return
+        try:
+            if _sip.isdeleted(draft):
+                return
+        except Exception:
+            pass
+        self._draft_window = draft
+        self._draft_active = True
+        if not getattr(self, "_construction_completed", False) or getattr(self, "_tab_panel", None) is None:
+            return
+        try:
+            self._tab_panel.set_active_index(-1)
+        except Exception:
+            pass
+        with self._suppress_fade_activation():
+            self._apply_active_window_switch(draft, -1)
+        if not self.isVisible():
+            self.show()
+
+    def promote_draft(self, window) -> int:
+        """草稿发出首条消息 → 转正为普通标签页（加入 _windows + 左侧列表）。"""
+        draft = getattr(self, "_draft_window", None)
+        if window is None or draft is not window:
+            return -1
+        self._draft_window = None
+        self._draft_active = False
+        try:
+            window._is_new_chat_draft = False
+        except Exception:
+            pass
+        return self.add_window(window)
+
+    def _new_chat_is_noop(
+        self,
+        view,
+        *,
+        project: "str | None" = None,
+        worktree_path: "str | None" = None,
+        temp_scope: bool = False,
+    ) -> bool:
+        """当前已在空白新建页且本次目标状态未变 → 新建请求可短路。
+
+        重复点击「新建」若不短路会走 _create_new_session：入口
+        _invalidate_welcome_card 销毁欢迎卡缓存并重建 QWebEngineView，
+        视觉上整张欢迎卡片重刷一遍。工作树切换不在此短路（交
+        WorktreeService.switch_to_worktree 自身的幂等实现）。
+        """
+        from loguru import logger
+
+        ok = True
+        reason = "blank_new_page"
+        try:
+            if not hasattr(view, "session_manager"):
+                ok, reason = False, "no_session_manager"
+            elif (worktree_path or "").strip():
+                ok, reason = False, "worktree_path"
+            elif project and project != (getattr(view, "_current_project", "") or ""):
+                ok, reason = False, "project_changed"
+            elif bool(temp_scope) != bool(getattr(view, "_is_temp_scope", False)):
+                ok, reason = False, "temp_scope_changed"
+            elif getattr(view, "_is_streaming", False):
+                ok, reason = False, "streaming"
+            elif getattr(view, "_deferred_send_pending", 0) > 0:
+                ok, reason = False, "deferred_send_pending"
+            else:
+                session = view.session_manager.get_current_session()
+                if session is None:
+                    ok, reason = False, "no_current_session"
+                else:
+                    from app.widgets.ui_helpers import is_session_empty
+
+                    if not is_session_empty(session):
+                        ok, reason = False, "session_not_empty"
+        except Exception as exc:  # noqa: BLE001 - 诊断兜底
+            ok, reason = False, f"error:{exc!r}"
+        try:
+            session = view.session_manager.get_current_session() if hasattr(view, "session_manager") else None
+            msg_count = len(getattr(session, "messages", None) or [])
+        except Exception:
+            msg_count = -1
+        logger.debug(
+            f"[TabManagerWindow] _new_chat_is_noop={ok} reason={reason} "
+            f"project={project!r} worktree={worktree_path!r} temp={temp_scope} "
+            f"view_project={getattr(view, '_current_project', '')!r} "
+            f"view_temp={getattr(view, '_is_temp_scope', False)} "
+            f"streaming={getattr(view, '_is_streaming', False)} "
+            f"deferred={getattr(view, '_deferred_send_pending', 0)} msg_count={msg_count}"
+        )
+        return ok
+
+    def enter_new_chat(
+        self,
+        *,
+        temp_scope: bool = False,
+        project: "str | None" = None,
+        worktree_path: "str | None" = None,
+    ):
+        """新建对话（单窗口化：复用唯一对话视图，就地新建会话；不再创建新窗口/草稿窗口）。"""
+        from loguru import logger
+
+        try:
+            view = self._single_view()
+            if view is None:
+                return None
+            # 幂等：已在空白新建页且本次目标状态未变 → 复用当前页，不再
+            # _create_new_session（否则每次点「新建」会销毁并重建欢迎卡片）。
+            if self._new_chat_is_noop(
+                view, project=project, worktree_path=worktree_path, temp_scope=temp_scope
+            ):
+                if hasattr(view, "_close_history_panel"):
+                    try:
+                        view._close_history_panel()
+                    except Exception as e:
+                        logger.warning(f"[TabManagerWindow] 新建页收起历史页签失败: {e}")
+                return view
+            self._ensure_view_registered(view)
+            if project:
+                cur_project = getattr(view, "_current_project", "") or ""
+                if project != cur_project and hasattr(view, "_on_project_selected"):
+                    try:
+                        view._on_project_selected(project)
+                    except Exception as e:
+                        logger.warning(f"[TabManagerWindow] 新建页切换项目失败: {e}")
+            worktree_path = (worktree_path or "").strip()
+            if worktree_path and hasattr(view, "_switch_to_worktree"):
+                try:
+                    view._switch_to_worktree(worktree_path)
+                except Exception as e:
+                    logger.warning(f"[TabManagerWindow] 新建页切换工作树失败: {e}")
+            if hasattr(view, "set_temp_scope"):
+                try:
+                    view.set_temp_scope(bool(temp_scope))
+                except Exception as e:
+                    logger.warning(f"[TabManagerWindow] 新建页切换临时态失败: {e}")
+            view._create_new_session(close_history=True, force_in_place=True)
+            with self._suppress_fade_activation():
+                self._apply_active_window_switch(view, -1)
+            strip = getattr(self, "_activity_strip", None)
+            if strip is not None:
+                strip.set_active_session(self._current_view_session_id())
+            return view
+        except Exception as e:
+            logger.warning(f"[TabManagerWindow] 进入新建页失败: {e}")
+            return None
     def _on_new_tab_requested(self, temp_scope: bool = False):
-        """新建窗口 — 走当前窗口的复制逻辑，复用后端状态
+        """「新建对话 / 新建临时对话页」→ 进入唯一新建页草稿（发送消息后才生成标签页）。
 
         Args:
-            temp_scope: True 时新建临时对话页（页内会话不落盘、不进历史）。
+            temp_scope: True 时草稿切换为临时会话态（页内会话不落盘、不进历史）。
         """
         # 批5 5b：壳期（首窗构造中）点击 + → 排队，ready 后由
         # _mark_first_window_ready 补执行恰一次
         if not getattr(self, "_first_window_ready", True):
             self._pending_new_tab_request = True
+            self._pending_new_tab_temp_scope = bool(temp_scope)
             return
-        current = self.get_current_window()
-        if current is not None:
-            # 从当前窗口复制（保留后端上下文）并新开标签页
-            self.spawn_tab(current, new_session=True, temp_scope=temp_scope)
-        else:
-            # 没有当前窗口时，走基础创建逻辑
-            from app.main_widget import OpenAIChatToolWindow
-
-            fake_page = self._create_fake_page()
-            new_window = OpenAIChatToolWindow(fake_page)
-            new_window._is_temp_scope = temp_scope
-            if temp_scope:
-                new_window._place_branch_widget()
-                new_window._refresh_project_branch_style()
-            self.add_window(new_window)
-            if not self.isVisible():
-                self.show()
+        self.enter_new_chat(temp_scope=temp_scope)
 
     def _mark_first_window_ready(self):
         """批5 5b：首窗就绪标记；壳期排队的 + 请求在此补执行恰一次"""
         self._first_window_ready = True
         if getattr(self, "_pending_new_tab_request", False):
             self._pending_new_tab_request = False
-            self._on_new_tab_requested()
+            self._on_new_tab_requested(bool(getattr(self, "_pending_new_tab_temp_scope", False)))
 
     # ── 批5 5a：壳期占位（首窗构造期间覆盖显示）──
 
@@ -7008,45 +7202,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     open_dict[card_id] = new_title
                     self.titleBar.set_tab_text(card_id, new_title)
                 self.titleBar.set_tab_badge(card_id, parse_sidebar_badge(getattr(info, "metadata", None)))
-
-    @staticmethod
-    def _create_fake_page():
-        """创建一个临时的 FakePage 用于窗口初始化（与 main.py 类似）"""
-        from PyQt5.QtWidgets import QWidget
-
-        class FakePage(QWidget):
-            def __init__(self):
-                super().__init__()
-                self.cfg = Settings.get_instance()
-
-            def isActiveWindow(self):
-                return True
-
-            @property
-            def workflow_name(self):
-                return "tab_manager"
-
-            @property
-            def global_variables_changed(self):
-                class FakeSignal:
-                    def connect(self, *args, **kwargs):
-                        pass
-
-                return FakeSignal()
-
-            def setUpdatesEnabled(self, enabled):
-                pass
-
-            def update(self):
-                pass
-
-            def show_splitter(self):
-                pass
-
-            def hide_splitter(self):
-                pass
-
-        return FakePage()
 
     # ── 几何持久化（简化版）──
 
@@ -7473,14 +7628,25 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if w <= 0 or h <= 0:
                 return None
 
-            scale = max(1.0, self.logicalDpiX() / 96.0)
+            # ★ 原生客户区坐标是物理像素，与 Qt 逻辑坐标之比是 DPR。
+            # logicalDpiX() 在 Qt5 开启 AA_EnableHighDpiScaling 后恒为 96，
+            # 用它算 scale 得到 1.0，热区不会按 DPI 放大。
+            scale = max(1.0, self.devicePixelRatioF())
             side = max(3, int(round(self._RESIZE_BORDER * scale)))
             top_band = max(2, int(round(self._TOP_RESIZE_BAND * scale)))
 
             x, y = pt.x, pt.y
             # 标题栏系统按钮所在的一小条顶部区域：明确判为客户区，
             # 既让按钮可点击，也阻止基类按自己的固定 5px 规则再判成边缘。
-            if y < max(side, top_band) and x >= self._system_buttons_left():
+            # _system_buttons_left() 返回 Qt 逻辑像素，x/w 是原生客户区物理
+            # 像素：必须按 DPR 换算后再比，否则高 DPI 下阈值提前到窗口中部，
+            # 顶边右半会被误判成 HTCLIENT 而无法 resize。
+            buttons_left = self._system_buttons_left()
+            if buttons_left >= self.width():
+                buttons_left_px = w
+            else:
+                buttons_left_px = int(round(buttons_left * scale))
+            if y < max(side, top_band) and x >= buttons_left_px:
                 return _HTCLIENT
 
             left = x < side
@@ -7723,6 +7889,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         panel = getattr(self, "_tab_panel", None)
         if panel is not None:
             panel.set_auto_collapse_suppressed(False)
+        # 兜底：状态切换期间若没有走到 resizeEvent 重算（无 resize 事件路径），
+        # 几何稳定后再补一次，保证撑满态工作台填满右侧（幂等）。
+        if self.is_workbench_fullscreen():
+            self._apply_wb_fullscreen_geometry()
 
     def _release_window_state_preview_guard(self):
         """解除状态切换期的预览抑制；随后排入的异步布局交 settle 守卫
@@ -8064,6 +8234,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._resize_bg_labels()
             self._sync_wb_overlay_geometry()
             self._save_geometry()
+            # 撑满态下最大化/还原：QSplitter 按 stretch 把新增宽度分给对话区
+            # （index 1 stretch=1），工作台停在旧宽 → 右侧空出。该分支不启动
+            # _resize_timer，_deferred_resize_complete 不会跑，需在此直接重算
+            # 撑满几何（先 relayout 让 splitter 拿到新总宽，幂等）。
+            if self.is_workbench_fullscreen():
+                self._force_relayout()
+                self._apply_wb_fullscreen_geometry()
             return
 
         if self._resize_blocking:
@@ -8187,6 +8364,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 w.close()
             except Exception:
                 pass
+        draft = getattr(self, "_draft_window", None)
+        if draft is not None:
+            try:
+                draft.close()
+            except Exception:
+                pass
+        self._draft_window = None
+        self._draft_active = False
         self._windows.clear()
         self._window_to_index.clear()
         self.close()

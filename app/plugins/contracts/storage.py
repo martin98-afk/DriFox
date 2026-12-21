@@ -30,6 +30,13 @@ class SessionStorageEngine(Protocol):
 
 
 @runtime_checkable
+class SessionStreamCapability(Protocol):
+    """将每个已交付的正文或推理片段绑定到当前已提交版本。"""
+
+    def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool: ...
+
+
+@runtime_checkable
 class SessionTitleCapability(Protocol):
     """可选能力：更新会话标题"""
 

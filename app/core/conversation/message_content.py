@@ -103,9 +103,12 @@ def _msg_feature(msg: Any):
         return (
             msg.get("role", ""),
             user_turn_id(msg),
+            msg.get("_delivery_id", ""),
             str(msg.get("timestamp") or ""),
             msg.get("ts_ms") if isinstance(msg.get("ts_ms"), (int, str)) else None,
             msg.get("_hook_event", ""),
+            msg.get("_hook_injected", False),
+            msg.get("_interject_pending", False),
             msg.get("model_name", ""),
             msg.get("provider_name", ""),
             msg.get("config_id", ""),
@@ -849,10 +852,10 @@ def user_turn_id(message) -> str | None:
 
 
 def counts_as_session_input(msg: dict) -> bool:
-    """保存和历史计数沿用旧 TeamMail 规则，同时接纳能力池独立发送的轮次。"""
-    return msg.get("role") == "user" and (
-        not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail" or user_turn_id(msg) is not None
-    )
+    """统计真实会话输入，系统投递的上下文事件不占用户轮次。"""
+    if msg.get("role") != "user" or msg.get("_hook_injected") is True:
+        return False
+    return not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail" or user_turn_id(msg) is not None
 
 
 def find_turn_index(messages, turn_id: str) -> int | None:
@@ -879,8 +882,30 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         return None
 
     normalized: Dict[str, Any] = {"role": role}
-    if turn_id := user_turn_id(message):
+    hook_event = message.get("_hook_event")
+    turn_id = user_turn_id(message)
+    # 子代理完成/进展事件本身就代表内部投递。旧版不同版本的文案前缀并不
+    # 稳定，因此迁移依据事件身份，避免依赖正文格式再次漏判。
+    raw_text = content_to_text(message.get("content", ""))
+    legacy_subagent_text = raw_text.startswith(("子代理任务完成", "子代理进展", "子代理提问"))
+    internal_subagent = (
+        role == "user"
+        and hook_event in {"SubAgentFinished", "SubAgentMessage"}
+        and (message.get("_hook_injected") is True or legacy_subagent_text)
+    )
+    if turn_id and not internal_subagent:
         normalized["_turn_id"] = turn_id
+    delivery_id = message.get("_delivery_id")
+    if isinstance(delivery_id, str) and delivery_id:
+        normalized["_delivery_id"] = delivery_id
+    elif internal_subagent and turn_id:
+        normalized["_delivery_id"] = turn_id
+    if message.get("_hook_injected") is True:
+        normalized["_hook_injected"] = True
+    elif internal_subagent:
+        normalized["_hook_injected"] = True
+    if message.get("_interject_pending") is True:
+        normalized["_interject_pending"] = True
 
     if message.get("timestamp"):
         normalized["timestamp"] = str(message.get("timestamp"))
@@ -908,6 +933,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     x_idx = message.get("_x_idx")
     if isinstance(x_idx, int) and not isinstance(x_idx, bool):
         normalized["_x_idx"] = x_idx
+        if isinstance(message.get("_x_ref"), str):
+            normalized["_x_ref"] = message["_x_ref"]
 
     # 消息身份快照（发送者头像 + 名称）。与 `_x_idx` 同理：白名单外字段会被
     # 本函数剥掉，而身份必须随消息落库并在历史加载后原样回显（切助手不改写旧消息）。
@@ -981,8 +1008,14 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if message.get("_partial"):
             normalized["_partial"] = True
 
-        if not normalized.get("content") and not normalized.get("tool_calls") and not normalized.get(
-                "reasoning_content"):
+        # 轻量读出的旧消息只有 _x_idx/_x_ref 哨兵、正文和剥离字段待补载：
+        # 仅凭当前缺 reasoning_content 判定为空会丢弃消息并让后续 extras 索引错位。
+        if (
+            not normalized.get("content")
+            and not normalized.get("tool_calls")
+            and not normalized.get("reasoning_content")
+            and "_x_idx" not in normalized
+        ):
             return None
         return normalized
 
@@ -1389,18 +1422,19 @@ def _has_hook_markup(text: str) -> bool:
 
 
 def _is_hook_message(msg: Dict[str, Any]) -> bool:
-    """判断消息是否为 hook 内部通知消息
+    """判断消息是否为 hook 内部通知消息。
 
-    带轮次 ID 的用户消息属于独立发送。其余消息沿用两层判断：
-    1. 首选 _hook_event 字段；TeamMail 例外：
-       仅流式 hook 注入形态算 hook（不渲染），非流式的普通任务邮件仍渲染
-    2. 兜底内容格式匹配（<system-reminder><xxx-hook>...</xxx-hook></system-reminder>）
-       用于旧数据或字段丢失的极端情况
+    - ``_hook_injected`` 标记的繁忙态注入即使带去重 ID 也不渲染。
+    - 其他带轮次 ID 的用户消息属于独立发送，保留为可见用户卡片。
+    - 其余消息按 ``_hook_event`` 和 hook 内容标签判断，TeamMail 保留专用规则。
 
     Returns:
-        True 表示是 hook 消息，应跳过渲染
+        True 表示是 hook 消息，应跳过渲染。
     """
-    # 独立发送的提问有持久 ID；能力池的事件名只记录来源。流式注入直接追加到上下文。
+    # 繁忙时由 hook 队列注入的消息虽然有去重 ID，仍属于内部上下文，不渲染为用户卡片。
+    if msg.get("_hook_injected") is True:
+        return True
+    # 空闲时降级为独立发送的消息有持久 ID，仍作为可见用户轮次。
     if user_turn_id(msg):
         return False
     event = msg.get("_hook_event")
@@ -1422,11 +1456,70 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
 
 
 def group_messages_for_display(
-    messages: List[Dict[str, Any]], *, consolidated: bool = False
+    messages: List[Dict[str, Any]], *, consolidated: bool = False, compaction_cache: Dict[str, Any] | None = None
 ) -> List[List[Dict[str, Any]]]:
     canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     batches: List[List[Dict[str, Any]]] = []
     current_batch: List[Dict[str, Any]] = []
+
+    # The checkpoint stores the compacted summary separately from session.messages.
+    # Add a render-only assistant card so users can inspect what the model retained.
+    summary_message = (compaction_cache or {}).get("summary_message") or {}
+    summary = summary_message.get("content") if isinstance(summary_message, dict) else ""
+    if (compaction_cache or {}).get("active"):
+        import html
+
+        state = (compaction_cache or {}).get("state") or {}
+        has_summary = isinstance(summary, str) and bool(summary.strip())
+        summary_kind = (
+            "模型摘要"
+            if "模型摘要" in str(state.get("note") or "")
+            else "本地摘录" if has_summary else "仅保留近期上下文"
+        )
+        compacted_count = max(0, int(state.get("summarized_count", 0) or 0))
+        clips = (compaction_cache or {}).get("clips") or {}
+        clip_limits = clips.get("limits") if isinstance(clips, dict) else []
+        clip_count = len(clip_limits) if isinstance(clip_limits, list) else 0
+        pipeline_stats = (compaction_cache or {}).get("pipeline_stats") or []
+        label_parts = ["上下文处理记录", summary_kind]
+        if compacted_count:
+            label_parts.append(f"收纳 {compacted_count} 条旧消息")
+        if clip_count:
+            label_parts.append(f"截断 {clip_count} 个工具结果")
+        label = " · ".join(label_parts)
+        body_parts = []
+        if has_summary:
+            body_parts.append(f"<h4>摘要正文</h4><pre>{html.escape(summary.strip())}</pre>")
+        else:
+            body_parts.append("<p>未生成模型摘要，本次只调整了历史消息保留窗口。</p>")
+        if clip_count:
+            body_parts.append(f"<p>物理工具结果截断：{clip_count} 个结果按预算保留首尾内容。</p>")
+        if pipeline_stats:
+            rows = []
+            for stat in pipeline_stats:
+                if not isinstance(stat, dict):
+                    continue
+                name = html.escape(str(stat.get("label") or stat.get("tier_id") or "处理步骤"))
+                saved = int(stat.get("saved_tokens", 0) or 0)
+                note = html.escape(str(stat.get("note") or ""))
+                suffix = f"，节省 {saved:,} tokens" if saved > 0 else ""
+                rows.append(f"<li>{name}{suffix}{(' · ' + note) if note else ''}</li>")
+            if rows:
+                body_parts.append("<h4>处理步骤</h4><ul>" + "".join(rows) + "</ul>")
+        body = "".join(body_parts)
+        details = (
+            f'<details class="dfx-compaction-record"><summary>{html.escape(label)} · 查看结果</summary>{body}</details>'
+        )
+        batches.append(
+            [
+                {
+                    "role": "assistant",
+                    "content": details,
+                    "timestamp": "压缩记录",
+                    "_compaction_record": True,
+                }
+            ]
+        )
 
     for msg in canonical_messages:
         role = msg.get("role")

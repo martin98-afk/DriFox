@@ -127,6 +127,13 @@ def callback_context(plugin_name: str, win, extra: dict) -> dict:
         return ctx
     ctx["main_widget"] = win
     ctx["window_id"] = getattr(win, "_window_id", None)
+    # 统一会话架构：会话作用域键（session_id 为权威 scope；window_id 过渡期保留）
+    try:
+        _sm = getattr(win, "session_manager", None)
+        _sess = _sm.get_current_session() if _sm is not None else None
+        ctx["session_id"] = str(getattr(_sess, "session_id", "") or "") if _sess is not None else ""
+    except Exception:
+        ctx["session_id"] = ""
     # 同 _build_card_context：登记插件 → 窗口绑定，供无 ctx 的后台调用解析 host
     from app.plugins.capabilities.resolve import note_host
 
@@ -1019,6 +1026,15 @@ class UIPluginRegistry:
         # 工作台卡片 tab 的 per-tab 打开集合：{scope(window_id): set(card_id)}
         # 切换对话标签页时按目标集合投影（open/close），实现各标签页工作区内容独立
         self._workbench_card_scopes: Dict[str, set] = {}
+        # 主浮动卡片页签的当前标题（插件通过 window.workbench.update_tab 更新）
+        self._card_tab_titles: Dict[str, str] = {}
+        # 插件动态工作台页签（window.workbench.open_tab）：
+        # key = f"plugin-tab:{plugin}:{tab_id}" → {plugin, tab_id, title, widget, on_close, scope, close_cb}
+        self._plugin_tabs: Dict[str, Dict[str, Any]] = {}
+        self._plugin_tab_owners: Dict[str, set] = {}
+        # 动态页签 per-tab 打开集合（有序，恢复时保持打开顺序）：{scope: [key, ...]}
+        self._plugin_tab_scopes: Dict[str, list] = {}
+        self._plugin_tabs_mounted: set = set()
         # 工作区页面槽（Phase G）：{page_id: WorkspacePageInfo}，页面级扩展
         self._workspace_pages: Dict[str, Any] = {}
         # 通用区域挂载模型（Phase E）：宿主声明区域 → 插件挂载条目
@@ -3792,6 +3808,18 @@ class UIPluginRegistry:
         card_info = self._floating_cards.get(card_id)
         if card_info is None:
             return
+        # 启动器卡片（metadata.launcher_command）：入口点击只执行插件命令
+        # （如浏览器每次都开一个新的独立浏览器页签），不创建/复用主卡片 tab
+        launcher = str((getattr(card_info, "metadata", None) or {}).get("launcher_command") or "")
+        if launcher:
+            spec = self._ui_commands.get(launcher)
+            handler = spec[1] if spec else None
+            if callable(handler):
+                try:
+                    handler("")
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[UIPluginRegistry] 启动器命令执行失败 ({launcher}): {e}")
+                return
 
         # right 容器卡片 → 工作台动态 tab 页（Tab 模式；宿主无工作台时回退旧路径）
         panel = getattr(host, "workbench_panel", None) if host is not None else None
@@ -4045,7 +4073,9 @@ class UIPluginRegistry:
         # per-tab 归属：记录到当前活跃对话标签页的打开集合（切 tab 投影用）
         scope = self._resolve_tab_scope() or window_id
         self._workbench_card_scopes.setdefault(scope, set()).add(card_id)
-        panel.open_card_tab(card_id, card_info.title or card_id, widget, activate=activate)
+        # 插件可通过 window.workbench.update_tab 覆盖卡片页签标题（如浏览器显示页面标题）
+        tab_title = self._card_tab_titles.get(card_id) or card_info.title or card_id
+        panel.open_card_tab(card_id, tab_title, widget, activate=activate)
         # ★ 卡片数据加载入口：旧路径经 CardManager.show_card 调 widget.show_card()，
         #   工作台路径必须显式补调，否则卡片只建骨架不拉数据（表现为 tab 空白）。
         # ★ 仅激活路径调用：插件模板的 show_card() 末尾普遍带 setVisible(True)，
@@ -4071,6 +4101,7 @@ class UIPluginRegistry:
     def _close_workbench_card_tab(self, card_id: str) -> None:
         """摘除工作台卡片 tab（tab × / 卡片内部关闭按钮 / hide_floating_card_globally 共用）"""
         self._workbench_card_tabs.pop(card_id, None)
+        self._card_tab_titles.pop(card_id, None)
         # 从所有对话标签页的打开集合移除（用户关闭 = 任何标签页都不再恢复）
         for cards in self._workbench_card_scopes.values():
             cards.discard(card_id)
@@ -4085,7 +4116,7 @@ class UIPluginRegistry:
             )
             return
         try:
-            closed = panel.close_card_tab(card_id)
+            closed = panel.close_card_tab(card_id, user=True)
         except Exception:
             logger.exception(
                 "[UIPluginRegistry] panel.close_card_tab 异常，页签摘除中断 (card_id=%s)", card_id
@@ -4140,6 +4171,12 @@ class UIPluginRegistry:
             self._show_floating_card_in_workbench(
                 card_info, panel, self._resolve_global_host(), auto_expand=False, activate=False
             )
+        # 动态插件页签（window.workbench.open_tab）同口径投影：不属目标标签页的
+        # 临时摘挂（widget 保留，切回恢复），恢复时只挂载不抢当前页签
+        try:
+            self._sync_workbench_plugin_tabs_to(scope, panel)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[UIPluginRegistry] 同步动态页签投影失败: {e}")
         # 还原摘除前所在页签（若摘除的正是当前卡片页，则保持 Qt 选定的邻近页）
         if prev_id is not None:
             try:
@@ -4148,6 +4185,321 @@ class UIPluginRegistry:
                     panel.set_current_tab(restore_idx)
             except Exception:
                 pass
+
+    # ── 插件动态工作台页签（window.workbench.open_tab / close_tab / update_tab） ──
+
+    @staticmethod
+    def _plugin_tab_key(plugin_name: str, tab_id: str) -> str:
+        return f"plugin-tab:{plugin_name or ''}:{tab_id}"
+
+    @staticmethod
+    def _widget_alive(widget: Any) -> bool:
+        if widget is None:
+            return False
+        try:
+            from PyQt5 import sip
+
+            return not sip.isdeleted(widget)
+        except Exception:
+            return True
+
+    def _show_workbench_for_plugin_tab(self):
+        """取全局工作台面板并按需展开（无 Tab 宿主返回 None）"""
+        try:
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            tm = TabManagerWindow.get_instance()
+        except Exception:
+            tm = None
+        if tm is None:
+            return None
+        panel = getattr(tm, "workbench_panel", None)
+        if panel is None:
+            return None
+        try:
+            if hasattr(tm, "is_workbench_visible") and not tm.is_workbench_visible():
+                tm.set_workbench_visible(True)
+        except Exception:
+            pass
+        return panel
+
+    def open_workbench_plugin_tab(
+        self,
+        plugin_name: str,
+        tab_id: str,
+        title: str,
+        widget: Any = None,
+        *,
+        activate: bool = True,
+        on_close: Any = None,
+    ) -> bool:
+        """在工作台打开/激活插件自己的动态页签（window.workbench.open_tab）
+
+        - 已存在同名页签：激活并更新标题（忽略本次传入的 widget）
+        - 首次打开：挂载 widget 为卡片式页签（当前是开始页且 activate=True 时
+          原位替换开始页，与插件页/卡片页同一浏览器语义）
+        - on_close：用户点 × 前的确认回调，返回 False 可取消关闭
+        - 按对话标签页作用域隔离；插件卸载时统一清理
+        """
+        plugin_name = str(plugin_name or "")
+        tab_id = str(tab_id or "").strip()
+        if not plugin_name or not tab_id:
+            return False
+        key = self._plugin_tab_key(plugin_name, tab_id)
+        entry = self._plugin_tabs.get(key)
+        if entry is not None and self._widget_alive(entry.get("widget")):
+            if title:
+                entry["title"] = str(title)
+            if on_close is not None:
+                entry["on_close"] = on_close
+            if activate:
+                panel = self._show_workbench_for_plugin_tab()
+                if panel is None:
+                    return False
+                panel.open_card_tab(
+                    key,
+                    entry["title"],
+                    entry["widget"],
+                    activate=True,
+                    on_close=entry["close_cb"],
+                    plugin_name=plugin_name,
+                    icon=entry.get("icon"),
+                )
+                self._plugin_tabs_mounted.add(key)
+            return True
+        if entry is not None:
+            # widget 已被销毁（外部 deleteLater）：丢弃旧记录重建
+            self._plugin_tabs_mounted.discard(key)
+            self._dispose_plugin_tab(key)
+        if widget is None or not self._widget_alive(widget):
+            return False
+        if activate:
+            panel = self._show_workbench_for_plugin_tab()
+        else:
+            panel = self._workbench_panel()
+        if panel is None:
+            return False
+        scope = self._resolve_tab_scope()
+        close_cb = lambda k=key: self._on_plugin_tab_close_requested(k)
+        entry = {
+            "plugin": plugin_name,
+            "tab_id": tab_id,
+            "title": str(title or tab_id),
+            "widget": widget,
+            "on_close": on_close,
+            "scope": scope,
+            "close_cb": close_cb,
+        }
+        self._inject_plugin_tab_context(widget, panel, plugin_name)
+        self._plugin_tabs[key] = entry
+        self._plugin_tab_owners.setdefault(plugin_name, set()).add(key)
+        if scope:
+            scoped = self._plugin_tab_scopes.setdefault(scope, [])
+            if key not in scoped:
+                scoped.append(key)
+        panel.open_card_tab(
+            key,
+            entry["title"],
+            widget,
+            activate=activate,
+            on_close=close_cb,
+            plugin_name=plugin_name,
+        )
+        self._plugin_tabs_mounted.add(key)
+        if activate:
+            show_card = getattr(widget, "show_card", None)
+            if callable(show_card):
+                try:
+                    show_card()
+                except Exception:
+                    pass
+        return True
+
+    def _inject_plugin_tab_context(self, widget: Any, panel: Any, plugin_name: str) -> None:
+        """动态页签 widget 按面板页上下文注入 provider（对齐插件页/卡片页）"""
+        try:
+            builder = getattr(panel, "_build_page_context", None)
+            ctx = builder(plugin_name) if callable(builder) else {}
+            if not isinstance(ctx, dict):
+                ctx = {}
+        except Exception:
+            ctx = {}
+        if not ctx:
+            return
+        provider = ctx.get("context_provider")
+        try:
+            setter = getattr(widget, "set_context_provider", None)
+            if callable(setter) and callable(provider):
+                setter(provider)
+                return
+            set_context = getattr(widget, "set_context", None)
+            if callable(set_context):
+                set_context(ctx)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[UIPluginRegistry] 动态页签上下文注入失败 ({plugin_name}): {e}")
+
+    def close_workbench_plugin_tab(self, plugin_name: str, tab_id: str) -> bool:
+        """关闭插件自己的动态页签（plugin 主动调用，如预览页返回钮）"""
+        key = self._plugin_tab_key(plugin_name, tab_id)
+        if key not in self._plugin_tabs:
+            return False
+        self._close_plugin_tab_now(key, user=True)
+        return True
+
+    def update_workbench_plugin_tab(
+        self,
+        plugin_name: str,
+        tab_id: str,
+        *,
+        title: Optional[str] = None,
+        icon: Any = None,
+    ) -> bool:
+        """更新动态页签标题/图标；也接受本插件名下已挂到工作台的浮动卡片页签"""
+        if title is None and icon is None:
+            return False
+        tab_id = str(tab_id or "")
+        key = self._plugin_tab_key(plugin_name, tab_id)
+        entry = self._plugin_tabs.get(key)
+        if entry is not None:
+            changed = False
+            if title is not None:
+                new_title = str(title)
+                if new_title != entry["title"]:
+                    entry["title"] = new_title
+                    changed = True
+            if icon is not None:
+                entry["icon"] = icon
+                changed = True
+            if changed and key in self._plugin_tabs_mounted:
+                panel = self._workbench_panel()
+                if panel is not None:
+                    panel.open_card_tab(
+                        key,
+                        entry["title"],
+                        entry["widget"],
+                        activate=False,
+                        on_close=entry["close_cb"],
+                        plugin_name=entry["plugin"],
+                        icon=entry.get("icon"),
+                    )
+            return True
+        info = self._floating_cards.get(tab_id)
+        if info is not None and info.plugin_name == plugin_name and tab_id in self._workbench_card_tabs:
+            panel = self._workbench_panel()
+            window_id = self._workbench_card_tabs.get(tab_id)
+            widget = self._card_widget_instances.get(window_id, {}).get(tab_id)
+            if title is not None:
+                self._card_tab_titles[tab_id] = str(title)
+            shown_title = self._card_tab_titles.get(tab_id) or info.title or tab_id
+            if panel is not None and self._widget_alive(widget):
+                panel.open_card_tab(
+                    tab_id,
+                    shown_title,
+                    widget,
+                    activate=False,
+                    icon=icon if icon is not None else None,
+                )
+            return True
+        return False
+
+    def _on_plugin_tab_close_requested(self, key: str) -> bool:
+        """面板 × 点击回调：先走插件确认（可取消），再真正关闭"""
+        entry = self._plugin_tabs.get(key)
+        if entry is None:
+            panel = self._workbench_panel()
+            if panel is not None:
+                panel.close_card_tab(key, user=True)
+            return True
+        confirm = entry.get("on_close")
+        if callable(confirm):
+            try:
+                if confirm() is False:
+                    return False
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[UIPluginRegistry] 动态页签关闭确认失败 ({key}): {e}")
+        self._close_plugin_tab_now(key, user=True)
+        return True
+
+    def _close_plugin_tab_now(self, key: str, *, user: bool = True) -> None:
+        entry = self._plugin_tabs.get(key)
+        if entry is None:
+            return
+        panel = self._workbench_panel()
+        if panel is not None and panel.has_card_tab(key):
+            try:
+                panel.close_card_tab(key, user=user)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[UIPluginRegistry] 摘下动态页签失败 ({key}): {e}")
+        self._dispose_plugin_tab(key)
+
+    def _dispose_plugin_tab(self, key: str):
+        """从账本移除动态页签并销毁其 widget（不触碰面板）"""
+        entry = self._plugin_tabs.pop(key, None)
+        if entry is None:
+            return None
+        self._plugin_tabs_mounted.discard(key)
+        owner = entry.get("plugin") or ""
+        owned = self._plugin_tab_owners.get(owner)
+        if owned is not None:
+            owned.discard(key)
+            if not owned:
+                self._plugin_tab_owners.pop(owner, None)
+        scope = entry.get("scope")
+        if scope:
+            scoped = self._plugin_tab_scopes.get(scope)
+            if scoped and key in scoped:
+                scoped.remove(key)
+            if scoped is not None and not scoped:
+                self._plugin_tab_scopes.pop(scope, None)
+        widget = entry.get("widget")
+        if self._widget_alive(widget):
+            try:
+                widget.deleteLater()
+            except Exception:
+                pass
+        return entry
+
+    def close_plugin_tabs_for_plugin(self, plugin_name: str) -> None:
+        """插件卸载：关闭并清理其名下全部动态页签"""
+        for key in list(self._plugin_tab_owners.get(plugin_name, ())):
+            self._close_plugin_tab_now(key, user=False)
+
+    def _sync_workbench_plugin_tabs_to(self, scope: str, panel: Any) -> None:
+        """切换对话标签页：按目标作用域摘挂动态插件页签（widget 保留，切回恢复）"""
+        if panel is None or not scope:
+            return
+        for key in list(self._plugin_tabs_mounted):
+            entry = self._plugin_tabs.get(key)
+            if entry is None:
+                self._plugin_tabs_mounted.discard(key)
+                continue
+            entry_scope = entry.get("scope")
+            if entry_scope and entry_scope != scope:
+                try:
+                    panel.close_card_tab(key)
+                except Exception:
+                    pass
+                self._plugin_tabs_mounted.discard(key)
+        for key in list(self._plugin_tab_scopes.get(scope, ())):
+            entry = self._plugin_tabs.get(key)
+            if entry is None or key in self._plugin_tabs_mounted:
+                continue
+            widget = entry.get("widget")
+            if not self._widget_alive(widget):
+                continue
+            if panel.has_card_tab(key):
+                self._plugin_tabs_mounted.add(key)
+                continue
+            panel.open_card_tab(
+                key,
+                entry["title"],
+                widget,
+                activate=False,
+                on_close=entry["close_cb"],
+                plugin_name=entry["plugin"],
+                icon=entry.get("icon"),
+            )
+            self._plugin_tabs_mounted.add(key)
 
     def _record_tab_card_state(self, card_id: str, card_manager, host_window_id: str) -> None:
         """把卡片当前可见状态记录到活跃标签页的可见集合（Tab 模式）
@@ -4168,7 +4520,7 @@ class UIPluginRegistry:
             cards.discard(card_id)
 
     def _resolve_tab_scope(self) -> Optional[str]:
-        """解析浮动卡片可见状态的当前标签页作用域（活跃对话窗口 window_id）"""
+        """解析浮动卡片可见状态的当前作用域（活跃视图的 session_id，回退 window_id）"""
         if self._active_tab_scope is not None:
             return self._active_tab_scope
         try:
@@ -4176,6 +4528,12 @@ class UIPluginRegistry:
 
             tm = TabManagerWindow.get_instance()
             if tm is not None:
+                sid = ""
+                resolver = getattr(tm, "_current_view_session_id", None)
+                if callable(resolver):
+                    sid = str(resolver() or "")
+                if sid:
+                    return sid
                 active = tm.get_current_window()
                 wid = getattr(active, "_window_id", None)
                 if wid:
@@ -4575,6 +4933,7 @@ class UIPluginRegistry:
         for cid in cards_to_remove:
             self._unregister_command_for_card(cid)
             self._floating_cards.pop(cid, None)
+            self._card_tab_titles.pop(cid, None)
             # per-tab 可见集合同步清理（插件卸载后卡片不再存在，残留条目
             # 会在重新安装同名插件时误恢复显示）
             for tab_cards in self._tab_card_visibility.values():
@@ -4650,6 +5009,8 @@ class UIPluginRegistry:
         self._settings_tabs = {k: v for k, v in self._settings_tabs.items() if v.plugin_name != plugin_name}
         # 清理工作区页面槽（Phase G）
         self._workspace_pages = {k: v for k, v in self._workspace_pages.items() if v.plugin_name != plugin_name}
+        # 清理该插件的动态工作台页签（window.workbench.open_tab）
+        self.close_plugin_tabs_for_plugin(plugin_name)
         # 清理右侧工作台页签槽位（含其联动命令）
         self.unregister_workbench_tabs(plugin_name)
         # 兜底：注销该插件登记进账本的其余 UI 命令（工作区页等）
@@ -5047,8 +5408,10 @@ class UIPluginRegistry:
         except Exception:
             pass
 
-    def set_context_provider(self, provider: Callable[[], Dict[str, Any]], window_id: str = None) -> None:
-        """设置上下文提供者（多窗口隔离：按 window_id 存储）
+    def set_context_provider(
+        self, provider: Callable[[], Dict[str, Any]], window_id: str = None, *, scope: str = None
+    ) -> None:
+        """设置上下文提供者（按作用域存储：scope=session_id 权威，window_id 兼容别名）
 
         UI 浮动卡片首次显示时，会调用此 provider 获取上下文 dict，
         然后通过 ``widget.set_context(context)`` 传递给卡片。
@@ -5056,30 +5419,39 @@ class UIPluginRegistry:
         Args:
             provider: 无参可调用对象，返回包含上下文键值对的 dict。
                       建议至少提供：project_root, project_name, session_id, window_id。
-            window_id: 窗口唯一标识。传入时注册为窗口专属 provider；
-                      不传则仅设置向后兼容的全局 provider。
+            window_id: 兼容别名（旧窗口唯一标识）。
+            scope: 统一会话作用域键（session_id）或 GLOBAL_SCOPE。
+                   window_id 与 scope 都传且不同时双写（先双写后切读）；都不传则设全局兼容 provider。
         """
-        if window_id:
-            self._context_providers[window_id] = provider
-        else:
+        scope_key = str(scope or "")
+        wid_key = str(window_id or "")
+        if scope_key:
+            self._context_providers[scope_key] = provider
+        if wid_key and wid_key != scope_key:
+            self._context_providers[wid_key] = provider
+        if not scope_key and not wid_key:
             self._context_provider = provider
 
-    def _build_card_context(self, card_info: FloatingCardInfo, window_id: str = None) -> Dict[str, Any]:
+    def _build_card_context(
+        self, card_info: FloatingCardInfo, window_id: str = None, *, scope: str = None
+    ) -> Dict[str, Any]:
         """构建卡片上下文 dict
 
-        优先级：卡片专属 context_provider > 窗口级 provider > 全局兼容 provider。
+        优先级：卡片专属 context_provider > 作用域级 provider > 全局兼容 provider。
         最后叠加卡片元信息（plugin_name, card_id），不会被覆盖。
+        ``scope`` 为权威作用域键（session_id），``window_id`` 兼容别名。
 
         Returns:
             上下文 dict（可能为空）
         """
         ctx: Dict[str, Any] = {}
         global_scope = False
+        scope_key = str(scope or window_id or "")
         try:
             if card_info.context_provider is not None:
                 ctx.update(card_info.context_provider())
-            elif window_id and window_id in self._context_providers:
-                ctx.update(self._context_providers[window_id]())
+            elif scope_key and scope_key in self._context_providers:
+                ctx.update(self._context_providers[scope_key]())
             else:
                 # 全局作用域（Tab 级卡片）：动态解析当前活跃对话窗口的 provider，
                 # 切 Tab 后卡片拉到的是新活跃窗口的 project_root/session_id
@@ -5094,6 +5466,16 @@ class UIPluginRegistry:
         # 卡片元信息始终注入
         ctx.setdefault("plugin_name", card_info.plugin_name)
         ctx.setdefault("card_id", card_info.card_id)
+        # 统一会话架构：session_id 是插件作用域的权威键（window_id 过渡期保留）。
+        # provider 未提供时从宿主当前会话补，保证 ctx 必有 session_id 键。
+        if not ctx.get("session_id"):
+            try:
+                _sess_host = ctx.get("main_widget")
+                _sm = getattr(_sess_host, "session_manager", None) if _sess_host is not None else None
+                _sess = _sm.get_current_session() if _sm is not None else None
+                ctx["session_id"] = str(getattr(_sess, "session_id", "") or "") if _sess is not None else ""
+            except Exception:
+                ctx["session_id"] = ""
 
         # 能力池按插件名重建：窗口级 ctx 是共享的，声明裁剪必须在知道插件身份后做。
         # 这里是所有浮动卡/工作台页/设置卡 ctx 的唯一出口，一处覆盖全部路径。
@@ -5158,21 +5540,22 @@ class UIPluginRegistry:
         return None
 
     def _make_context_provider(
-        self, card_info: FloatingCardInfo, window_id: str = None
+        self, card_info: FloatingCardInfo, window_id: str = None, *, scope: str = None
     ) -> Callable[[], Dict[str, Any]]:
         """创建一个上下文提供函数（闭包），供卡片按需拉取最新上下文
 
         返回的无参函数每次调用都会通过 _build_card_context 重新构建上下文，
         反映当前最新的 project_root / session_id / theme 等状态。
 
-        多窗口隔离：window_id 用于查找对应窗口的专属 context_provider。
+        作用域隔离：``scope``（session_id）/ ``window_id`` 用于查找对应作用域的
+        专属 context_provider。
 
         新卡片应实现 ``set_context_provider(provider)`` 接口，
         在 showEvent / show_card 等时机自行调用 provider 获取最新上下文。
         """
 
         def _provider() -> Dict[str, Any]:
-            return self._build_card_context(card_info, window_id)
+            return self._build_card_context(card_info, window_id, scope=scope)
 
         return _provider
 
@@ -5194,8 +5577,8 @@ class UIPluginRegistry:
             )
 
 
-    def unregister_window(self, window_id: str) -> None:
-        """窗口关闭时注销该窗口的全部 UI 插件状态，释放窗口引用（泄漏修复 P0）。
+    def unregister_window(self, window_id: str, *, scope: str = None) -> None:
+        """窗口关闭时注销该作用域的全部 UI 插件状态，释放引用（泄漏修复 P0）。
 
         窗口 __init__ 会调用 set_main_widget(self) + set_context_provider(
         self._build_ui_context, self._window_id)——provider 闭包持有窗口引用，
@@ -5204,33 +5587,47 @@ class UIPluginRegistry:
         对象树，导致 C++ deleteLater 后 Python 对象无法回收。
 
         清理项：
-        - _context_providers[window_id]：上下文提供者闭包（持有窗口引用）
-        - _window_main_widgets[window_id]：窗口主 widget 引用
-        - _card_widget_instances[window_id]：该窗口的浮动卡片 widget 实例
+        - _context_providers[scope]：上下文提供者闭包（持有窗口引用）
+        - _window_main_widgets[scope]：窗口主 widget 引用
+        - _card_widget_instances[scope]：该窗口的浮动卡片 widget 实例
         - _main_widget：单例兼容路径，若指向该窗口则置 None
 
         Args:
             window_id: 窗口 ID（OpenAIChatToolWindow._window_id）
+            scope: 统一会话作用域键（session_id）；与 window_id 都给时两者都清理。
         """
-        self._context_providers.pop(window_id, None)
-        self._window_main_widgets.pop(window_id, None)
-        self._card_widget_instances.pop(window_id, None)
-        # 插件 → 窗口绑定里指向该窗口的条目一并清掉（后台线程会拿它解析 host）
+        keys: list[str] = []
+        for key in (window_id, scope):
+            key = str(key or "")
+            if key and key not in keys:
+                keys.append(key)
+        if not keys:
+            return
+        for key in keys:
+            self._context_providers.pop(key, None)
+            self._window_main_widgets.pop(key, None)
+            self._card_widget_instances.pop(key, None)
+        # 插件 → 作用域绑定里指向该作用域的条目一并清掉（后台线程会拿它解析 host）
         from app.plugins.capabilities.resolve import _plugin_hosts, forget_host
 
         for _plugin, _host in list(_plugin_hosts.items()):
-            if _host is self._main_widget or getattr(_host, "_window_id", None) == window_id:
+            if _host is self._main_widget or str(getattr(_host, "_window_id", None) or "") in keys:
                 forget_host(_plugin, _host)
-        # per-tab 可见集合随窗口销毁清理；若被关闭的是当前投影标签，重置作用域
-        self._tab_card_visibility.pop(window_id, None)
-        # 工作台卡片 per-tab 打开集合：按 window_id 索引，关窗清理（其他窗口保留）
-        self._workbench_card_scopes.pop(window_id, None)
-        if self._active_tab_scope == window_id:
-            self._active_tab_scope = None
+        for key in keys:
+            # per-tab 可见集合随作用域销毁清理；若被关闭的是当前投影标签，重置作用域
+            self._tab_card_visibility.pop(key, None)
+            # 工作台卡片 per-tab 打开集合：按作用域索引，关窗清理（其他作用域保留）
+            self._workbench_card_scopes.pop(key, None)
+            # 该作用域下的动态插件页签随作用域销毁一起销毁
+            for tab_key in [k for k, e in list(self._plugin_tabs.items()) if e.get("scope") == key]:
+                self._close_plugin_tab_now(tab_key, user=False)
+            self._plugin_tab_scopes.pop(key, None)
+            if self._active_tab_scope == key:
+                self._active_tab_scope = None
         if self._main_widget is not None:
             try:
-                wid = getattr(self._main_widget, "_window_id", None)
-                if wid == window_id:
+                wid = str(getattr(self._main_widget, "_window_id", None) or "")
+                if wid in keys:
                     self._main_widget = None
             except Exception:
                 pass
@@ -5282,6 +5679,11 @@ class UIPluginRegistry:
         self._workbench_tabs.clear()
         self._workbench_card_tabs.clear()
         self._workbench_card_scopes.clear()
+        self._card_tab_titles.clear()
+        self._plugin_tabs.clear()
+        self._plugin_tab_owners.clear()
+        self._plugin_tab_scopes.clear()
+        self._plugin_tabs_mounted.clear()
         self._workspace_pages.clear()
         for region in self._regions.values():
             region.get("entries", {}).clear()

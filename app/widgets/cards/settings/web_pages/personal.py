@@ -5,9 +5,11 @@ NAME = "personal"
 STYLE = """
 .pi {line-height:1.5;color:var(--text);min-width:0}
 .pi [hidden] {display:none!important}
-.pi-cover {position:relative;overflow:hidden;border-radius:var(--r-xl,18px);background:radial-gradient(ellipse at 85% 128%,#fe9665 0%,#be545c 23%,transparent 58%),linear-gradient(117deg,#161729,#35305a 68%,#765071);color:white;padding:26px 24px;min-height:154px;display:flex;align-items:center;gap:20px}
-.pi-land {position:absolute;right:0;bottom:0;height:100%;width:47%;pointer-events:none}
-.pi-photo,.pi-id {position:relative;z-index:1}
+.pi-cover {position:relative;overflow:hidden;border-radius:var(--r-xl,18px);background:radial-gradient(ellipse at 85% 128%,#fe9665 0%,#be545c 23%,transparent 58%),linear-gradient(117deg,#161729,#35305a 68%,#765071);color:white;padding:26px 24px;min-height:154px;display:flex;align-items:center;gap:20px;isolation:isolate}
+.pi-land,.pi-fx {position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;z-index:0}
+/* 左侧文字压在星空上：暗角保证可读 */
+.pi-cover:before {content:'';position:absolute;inset:0;background:linear-gradient(90deg,rgba(10,10,24,.62) 0%,rgba(10,10,24,.28) 42%,transparent 66%);pointer-events:none;z-index:1}
+.pi-photo,.pi-id {position:relative;z-index:2}
 .pi-photo {width:84px;height:84px;flex-shrink:0;border-radius:50%;border:3px solid #ffffffdc;background:#29263e;box-shadow:0 0 0 6px #ffffff17;overflow:hidden}
 .pi-photo img,.pi-photo svg {width:100%;height:100%;object-fit:cover;display:block}
 .pi-id {min-width:0;max-width:58%}
@@ -36,6 +38,8 @@ STYLE = """
 .pi .pi-main {display:flex;align-items:center;gap:7px;background:var(--accent);color:var(--switch-knob);border-color:transparent}
 .pi .pi-main:hover {background:var(--accent);opacity:.9}
 .pi .pi-main svg {width:16px;height:16px;flex-shrink:0}
+.pi .pi-spin svg {animation:piSpin .9s linear infinite}
+@keyframes piSpin {from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 /* 危险操作降级为文字按钮，不和主操作抢视觉 */
 .pi .pi-ghost {border-color:transparent;background:transparent;color:var(--text-secondary);padding:8px 10px}
 .pi .pi-ghost:hover {background:transparent;color:var(--danger,#ff7b7b)}
@@ -99,29 +103,50 @@ STYLE = """
 
 .pi-scope {padding:14px 4px 4px;display:flex;gap:10px;align-items:flex-start}
 .pi-scope svg {width:18px;height:18px;flex-shrink:0;color:var(--text-secondary);margin-top:2px}
-.pi-star {animation:piPulse 3.4s ease-in-out infinite alternate}
 @keyframes piPulse {from{opacity:.32}to{opacity:1}}
 @media(max-width:520px){.pi .pi-choice {flex-basis:100%}.pi-stats {flex-wrap:wrap}.pi-stat {flex:1 1 calc(50% - 5px)}.pi-account {flex-wrap:wrap}.pi-account-actions {width:100%;justify-content:flex-end}}
-@media(max-width:480px){.pi-cover{padding:20px 16px;gap:14px;min-height:124px}.pi-photo{width:62px;height:62px}.pi-name{font-size:1.35em}.pi-card{padding:14px 16px}.pi-form{flex-wrap:wrap}.pi-form input{width:100px;flex:1}.pi-land{opacity:.55}.pi-id{max-width:69%}.pi button{padding:8px 10px}.pi-line{flex-wrap:wrap}}
+@media(max-width:480px){.pi-cover{padding:20px 16px;gap:14px;min-height:124px}.pi-photo{width:62px;height:62px}.pi-name{font-size:1.35em}.pi-card{padding:14px 16px}.pi-form{flex-wrap:wrap}.pi-form input{width:100px;flex:1}.pi-cover:before{background:linear-gradient(90deg,rgba(10,10,24,.72) 0%,rgba(10,10,24,.5) 60%,rgba(10,10,24,.15) 100%)}.pi-id{max-width:69%}.pi button{padding:8px 10px}.pi-line{flex-wrap:wrap}}
 @media(prefers-reduced-motion:reduce){.pi *{animation:none!important;transition:none!important}}
 """
 
 SCRIPT = """
+let piSkyToken = 0;
 registerPage('personal', function(row) {
     const box = el('div','pi');
     // 仅静态绘图和结构使用模板。账号、昵称、错误信息始终用 textContent。
     box.innerHTML = `
     <div class="pi-cover">
-      <svg class="pi-land" viewBox="0 0 300 160" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
-        <circle cx="222" cy="79" r="66" fill="none" stroke="#ffddbf" stroke-opacity=".24"/>
-        <circle cx="222" cy="79" r="54" fill="none" stroke="#ffddbf" stroke-opacity=".36"/>
-        <circle cx="222" cy="79" r="42" fill="#ffcf92"/>
-        <path fill="#ffe5b0" d="M180 79a42 42 0 0 1 84 0Z"/>
-        <path d="M20 160L136 75 167 106 196 86 225 114 276 63 314 92V160Z" fill="#92516d"/>
-        <path d="M0 160L109 95 169 133 221 98 266 117 300 87V160Z" fill="#51385c"/>
-        <path d="M0 160L97 132 155 146 251 112 300 135V160Z" fill="#27243f"/>
-        <path fill="#ffc688" d="M193 130l6-13 1-10 7 5 8-6-1 12 6 5 11-7-4 11-11 4-8-5Z"/>
-        <g fill="#fff5e1" class="pi-star"><path d="M123 24l2 7 7 2-7 2-2 7-2-7-7-2 7-2Z"/><circle cx="85" cy="58" r="2"/><circle cx="268" cy="21" r="1.7"/><circle cx="154" cy="53" r="1.6"/><circle cx="64" cy="26" r="1"/></g>
+      <svg class="pi-land" viewBox="0 0 720 200" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
+        <defs>
+          <linearGradient id="piSky" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f1226"/><stop offset=".55" stop-color="#2a2850"/><stop offset="1" stop-color="#6a4769"/></linearGradient>
+          <radialGradient id="piSun" cx=".5" cy=".35" r=".7"><stop offset="0" stop-color="#fff3bd"/><stop offset=".55" stop-color="#ffd08a"/><stop offset="1" stop-color="#f09a69"/></radialGradient>
+        </defs>
+        <rect width="720" height="200" fill="url(#piSky)"/>
+        <circle cx="592" cy="88" r="38" fill="url(#piSun)"/>
+        <path d="M554 88a38 38 0 0 1 76 0Z" fill="#ffe7b7" opacity=".45"/>
+        <path d="M290 200L410 108L478 142L548 94L632 136L720 78L720 200Z" fill="#7a4d72"/>
+        <path d="M310 200L428 150L498 174L578 120L662 154L720 126L720 200Z" fill="#46345e"/>
+        <path d="M330 200L462 176L546 188L650 150L720 176L720 200Z" fill="#221f3c"/>
+      </svg>
+      <svg class="pi-fx" viewBox="0 0 720 200" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
+        <defs>
+          <radialGradient id="piGl" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#ffd9a0" stop-opacity=".5"/><stop offset="1" stop-color="#ffd9a0" stop-opacity="0"/></radialGradient>
+        </defs>
+        <circle data-glow cx="592" cy="88" r="82" fill="url(#piGl)"/>
+        <g fill="#fff4df">
+          <circle data-tw data-ph="0.4" cx="72" cy="40" r="1.3" opacity=".65"/>
+          <circle data-tw data-ph="1.8" cx="142" cy="22" r="1.1" opacity=".5"/>
+          <circle data-tw data-ph="3.0" cx="212" cy="62" r="1.5" opacity=".7"/>
+          <circle data-tw data-ph="0.8" cx="286" cy="30" r="1.2" opacity=".55"/>
+          <circle data-tw data-ph="2.2" cx="344" cy="74" r="1.1" opacity=".5"/>
+          <circle data-tw data-ph="1.3" cx="410" cy="30" r="1.4" opacity=".65"/>
+          <circle data-tw data-ph="3.5" cx="486" cy="56" r="1.2" opacity=".55"/>
+          <circle data-tw data-ph="0.6" cx="536" cy="24" r="1.4" opacity=".65"/>
+          <circle data-tw data-ph="2.9" cx="656" cy="54" r="1.2" opacity=".55"/>
+        </g>
+        <g data-dust></g>
+        <line data-met="0" x1="0" y1="0" x2="84" y2="-33" stroke="#ffe9c4" stroke-width="2" stroke-linecap="round" transform="translate(-300 -300)"/>
+        <line data-met="1" x1="0" y1="0" x2="60" y2="-23" stroke="#ffd8b0" stroke-width="1.4" stroke-linecap="round" transform="translate(-300 -300)"/>
       </svg>
       <div class="pi-photo"><svg viewBox="0 0 80 80" aria-hidden="true"><circle cx="40" cy="40" r="40" fill="#44365f"/><path fill="#ff9851" d="M9 13l22 11h18l22-11-5 35-26 21L14 48Z"/><path fill="#ffe2b7" d="M14 48l11-7 12 10 3 9 3-9 12-10 11 7-26 21Z"/><path fill="#28223b" d="M21 35l12 6 2 6-9-3ZM59 35l-12 6-2 6 9-3ZM34 55h12l-6 7Z"/></svg><img hidden alt="账户头像"></div>
       <div class="pi-id"><div class="pi-kicker">DRIFOX</div><div class="pi-name"></div><div class="pi-caption"></div></div>
@@ -145,7 +170,7 @@ registerPage('personal', function(row) {
           <div class="pi-account-sub"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/></svg><span></span></div>
         </div>
         <div class="pi-account-actions">
-          <button class="pi-main" data-do="sync"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.6 5.9M20 5v6h-6"/></svg><span>立即同步</span></button>
+          <button class="pi-main" data-do="sync"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg><span>立即同步</span></button>
           <button class="pi-ghost" data-do="disconnect">断开连接</button>
         </div>
       </div>
@@ -255,6 +280,7 @@ registerPage('personal', function(row) {
         // 立即同步有两个落点：已连接在账号条内，未连接在按钮行
         for (const btn of box.querySelectorAll('[data-do="sync"]')) {
             btn.disabled = busy || p.authorizing || (!p.connected && !available);
+            btn.classList.toggle('pi-spin', busy);
             btn.lastElementChild.textContent = busy ? '同步中…' : '立即同步';
         }
         action('disconnect').disabled = busy;
@@ -275,6 +301,84 @@ registerPage('personal', function(row) {
         reportHeight();
     };
     window.updatePersonal(state.values[row.key]);
+    // 封面动态背景：星尘漂移 + 流星 + 星芒闪烁 + 日晕呼吸（rAF 改 SVG 属性）
+    // 动态元素全部放在独立层 .pi-fx，静态天空/太阳/山留在 .pi-land 不再被改属性，
+    // 这样每帧重栅格只落在小尺寸动态层，代价可控；仍节流到 ~15fps
+    const sky = find('.pi-fx');
+    const token = ++piSkyToken;
+    if (sky) {
+        const NS = 'http://www.w3.org/2000/svg';
+        const dustLayer = sky.querySelector('[data-dust]');
+        const particles = [];
+        const dustColors = ['#ffe8c2', '#d5c8ff', '#9fe0ff', '#ffc9ad'];
+        for (let i = 0; i < 20; i++) {
+            const dot = document.createElementNS(NS, 'circle');
+            const p = { x: Math.random() * 720, y: Math.random() * 200,
+                vx: 5 + Math.random() * 12, vy: -(2 + Math.random() * 7),
+                ph: Math.random() * 6.28, amp: 3 + Math.random() * 8, el: dot };
+            dot.setAttribute('cx', p.x.toFixed(1));
+            dot.setAttribute('cy', p.y.toFixed(1));
+            dot.setAttribute('r', (0.8 + Math.random() * 1.9).toFixed(2));
+            dot.setAttribute('fill', dustColors[i % dustColors.length]);
+            dot.setAttribute('opacity', (0.3 + Math.random() * 0.55).toFixed(2));
+            dustLayer.appendChild(dot);
+            particles.push(p);
+        }
+        const twinkles = Array.from(sky.querySelectorAll('[data-tw]')).map(el => ({
+            el, base: parseFloat(el.getAttribute('r')) || 1.5, ph: parseFloat(el.getAttribute('data-ph')) || 0,
+        }));
+        const glow = sky.querySelector('[data-glow]');
+        const glowBase = glow ? (parseFloat(glow.getAttribute('r')) || 0) : 0;
+        // 流星起点限制在右上天区：终点是起点再往左下 168/66，不侵入左侧文字区
+        const rollMeteorStart = () => [600 + Math.random() * 118, -4 + Math.random() * 46];
+        const meteors = Array.from(sky.querySelectorAll('[data-met]')).map((el, i) => ({
+            el,
+            start: rollMeteorStart(),
+            prev: 0,
+            period: i === 0 ? 12.6 : 17.4,
+            offset: i === 0 ? 0 : 6.2,
+        }));
+        const METEOR_FLIGHT = 1.45;
+        const FRAME_MS = 66;
+        let last = Date.now(), painted = 0, t = 0;
+        const frame = () => {
+            if (token !== piSkyToken || document.querySelector('.pi-fx') !== sky) return;
+            requestAnimationFrame(frame);
+            const now = Date.now();
+            if (now - painted < FRAME_MS) return;
+            const dt = Math.min(0.2, (now - last) / 1000);
+            last = now;
+            painted = now;
+            t += dt;
+            for (const p of particles) {
+                p.x += p.vx * dt; p.y += p.vy * dt;
+                if (p.x > 730) p.x = -10;
+                if (p.y < -10) p.y = 210;
+                p.el.setAttribute('cx', (p.x + Math.sin(t * 1.1 + p.ph) * p.amp).toFixed(1));
+                p.el.setAttribute('cy', p.y.toFixed(1));
+            }
+            for (let i = 0; i < twinkles.length; i++) {
+                const s = twinkles[i];
+                s.el.setAttribute('r', (s.base * (0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t * 1.7 + s.ph)))).toFixed(2));
+            }
+            for (const m of meteors) {
+                const local = (t + m.offset) % m.period;
+                if (local < m.prev) m.start = rollMeteorStart();
+                m.prev = local;
+                if (local < METEOR_FLIGHT) {
+                    const pr = local / METEOR_FLIGHT;
+                    m.el.setAttribute('transform',
+                        'translate(' + (m.start[0] - 168 * pr).toFixed(1) + ' ' + (m.start[1] + 66 * pr).toFixed(1) + ')');
+                    m.el.setAttribute('opacity', Math.pow(Math.sin(Math.PI * pr), 1.5).toFixed(2));
+                } else if (m.el.getAttribute('opacity') !== '0') {
+                    m.el.setAttribute('transform', 'translate(-300 -300)');
+                    m.el.setAttribute('opacity', '0');
+                }
+            }
+            if (glow) glow.setAttribute('r', (glowBase * (1 + 0.05 * Math.sin(t * 1.5))).toFixed(1));
+        };
+        requestAnimationFrame(frame);
+    }
     return box;
 });
 """

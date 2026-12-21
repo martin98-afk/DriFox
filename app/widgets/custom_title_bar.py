@@ -61,6 +61,7 @@ from app.utils.design_tokens import (
 )
 from app.utils.main_thread_watchdog import resume_reporting, suspend_reporting
 from app.utils.utils import get_font_family_css, get_icon
+from app.widgets.elided_label import _ElidedLabel
 from app.widgets.rounded_menu import RoundedMenu
 
 # ── Windows 原生消息常量（仅 win32 分支使用，模块级常量避免热路径重复定义）──
@@ -237,8 +238,10 @@ class CustomTabButton(QWidget):
         *,
         closable: bool = False,
         icon_path: str = "",
+        icon_provider: Optional[Callable[[], QIcon]] = None,
         indicator_managed: bool = False,
         font_size: Optional[int] = None,
+        max_width: Optional[int] = None,
     ):
         super().__init__(parent)
         self.tab_id = tab_id
@@ -265,15 +268,32 @@ class CustomTabButton(QWidget):
         layout.setContentsMargins(11, 0, 4 if closable else 11, 0)
         layout.setSpacing(2)
         self._icon_label: Optional[QLabel] = None
-        if icon_path:
+        self._icon_path = icon_path
+        self._icon_provider = icon_provider
+        #: 是否需要管图标像素（icon_path / icon_provider）。SidebarPageButton
+        #: 自建图标标签（插件图标解析 + 激活染色），不参与这里的图标刷新。
+        self._icon_managed = bool(icon_path or icon_provider is not None)
+        if self._icon_managed:
             self._icon_label = QLabel(self)
-            self._icon_label.setPixmap(QIcon(icon_path).pixmap(14, 14))
+            self._refresh_icon()
             self._icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             layout.addWidget(self._icon_label)
-        self._label = QLabel(text, self)
+        #: 页签最大宽度（None = 不限制，宽度由文本 sizeHint 决定）。设置后
+        #: 超长标题走 _ElidedLabel 右侧省略，完整文案挂到按钮 tooltip。
+        self._max_width = int(max_width) if max_width else None
+        if self._max_width is not None:
+            self.setMaximumWidth(self._max_width)
+            self._label = _ElidedLabel(text, self, elide_mode=Qt.ElideRight)
+            # _ElidedLabel 构造时自动 setToolTip(全文)：label 鼠标事件穿透，
+            # tooltip 收不到，还会被全局 monkey-patch 装成双 tooltip；清掉改挂按钮侧
+            self._label.setToolTip("")
+            self.setToolTip(text)
+        else:
+            self._label = QLabel(text, self)
         # 鼠标事件穿透到父 widget，使整卡点击触发切换
         self._label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        layout.addWidget(self._label)
+        # 省略标签是 Ignored 策略（可压缩），须带 stretch 才能拿到按钮剩余宽度
+        layout.addWidget(self._label, 1 if self._max_width is not None else 0)
         # 徽标（页签旁小圆标）：默认隐藏，set_badge 非空文本时显示。
         # 插件经 slot region "workbench:tab" 挂载（WorkbenchPanel._apply_badges）。
         self._badge_label: Optional[QLabel] = None
@@ -392,10 +412,23 @@ class CustomTabButton(QWidget):
         TabIndicatorController 监听 LayoutRequest 自动重钉，这里不碰几何。
         """
         text = str(text or "")
-        if self._label.text() == text:
+        # _ElidedLabel 的 text() 是省略后的显示文本，比较须用完整文案
+        current = getattr(self._label, "_full_text", self._label.text())
+        if current == text:
             return
         self._label.setText(text)
+        if self._max_width is not None:
+            self._label.setToolTip("")  # 同上：tooltip 统一挂按钮侧
+            self.setToolTip(text)
         self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        """页签自然宽度：_ElidedLabel 的 Ignored 策略让布局忽略其 sizeHint
+        （允许压缩），这里把完整文本宽度补回，否则按钮会缩成只有图标+关闭钮"""
+        hint = super().sizeHint()
+        if self._max_width is None:
+            return hint
+        return QSize(hint.width() + self._label.sizeHint().width(), hint.height())
 
     def set_hover(self, hovered: bool) -> None:
         """设置悬浮态（幂等；进度卡在中途会自动补一次收尾）"""
@@ -545,6 +578,7 @@ class CustomTabButton(QWidget):
         不重置动画进度——主题切换时保持当前 hover/active 视觉状态。
         """
         self._apply_label_color()
+        self._refresh_icon()
         self._apply_badge_style()
         if self._close_btn is not None:
             self._close_btn.setStyleSheet(
@@ -554,6 +588,19 @@ class CustomTabButton(QWidget):
                 f" background: {Colors.HOVER_BG}; }}"
             )
         self.update()
+
+    def _refresh_icon(self) -> None:
+        """刷新页签图标像素（icon_path / icon_provider；主题切换后重取）"""
+        if not getattr(self, "_icon_managed", False) or self._icon_label is None:
+            return
+        try:
+            icon = self._icon_provider() if self._icon_provider is not None else QIcon(self._icon_path)
+        except Exception:  # noqa: BLE001 - 图标异常不拖垮页签条
+            icon = None
+        if icon is None or icon.isNull():
+            self._icon_label.clear()
+            return
+        self._icon_label.setPixmap(icon.pixmap(14, 14))
 
     #: 文字色插值量化步长：1/64 色阶肉眼无差，量化后进度不变就不重设 QSS。
     COLOR_STEPS = 64

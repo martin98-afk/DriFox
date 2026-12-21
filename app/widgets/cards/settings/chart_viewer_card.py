@@ -30,7 +30,7 @@ from PyQt5.QtWidgets import QDialog, QVBoxLayout
 
 from app.widgets.chart_svg import SVG_LABEL_SCRIPT, svg_motion_script
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-from app.widgets.servo_view import ServoView
+from app.widgets.servo_view import ServoView, chat_servo_owner
 
 # payload b64 上限（与消息卡 JS 侧拦截一致，防御异常大图打爆 console 通道）
 _MAX_PAYLOAD_B64 = 8 * 1024 * 1024
@@ -559,7 +559,9 @@ class ChartViewerCard(BaseSettingsCard):
         self.set_height_mode("proportional")
         self._export_ready = False
         self._export_requested = False
-        self._webview = ServoView(self)
+        # 页面自带实色背景，透明宿主下视觉不变；并入全局聊天共享宿主，
+        # 避免每个图表查看卡片各起独立 Servo 进程。
+        self._webview = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
         self._webview.controlWheel.connect(self._on_control_wheel)
         self._webview.consoleMessage.connect(self._on_console_message)
         self._webview.loadFinished.connect(self._on_load_finished)

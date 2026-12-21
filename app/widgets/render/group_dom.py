@@ -1,10 +1,13 @@
 """就地插入标题，不包裹或重建 patchBlocks 的子节点。"""
 GROUP_CSS = """
 .dfx-group-body, .dfx-group-items { display:flow-root; }
-/* 展开后的整条栏补浅底：标题行保持透明，只有真正展开出来的这块内容带底色，
-   与正文区分（原先容器全透明，工具/思考行看着和正文连成一片）。 */
-.dfx-group-body { background:rgba(127,127,127,.08); border-radius:6px; }
-/* 组内思考行原本自带 0.03 底，叠在分组底上会比其他行深一档；统一交给容器底色。 */
+/* 无底色：左侧竖线承担从属层级（参考 codex）。竖线落在分组标题图标槽中心
+   （标题 padding-left 0 + 22px 图标槽 / 2 = 11px），内容再缩进到标题文字左缘
+   （标题文字 = 0 + 22 + 6 = 28px；组内容起点 11 + 1.5 + 5.5 = 18px，
+   条目行自带 10px 左 padding → 图标 28px，与标题文字同一竖线）。 */
+.dfx-group-body { background:transparent; border-left:1.5px solid var(--border);
+    margin-left:11px; padding-left:5.5px; border-radius:0; }
+/* 组内思考行不自带底色，避免叠出第二层底。 */
 .dfx-group-body .think-compact { background:transparent; }
 .dfx-group-body[data-live] { max-height:264px; overflow-y:auto; overflow-anchor:none; }
 [data-fold-motion] {

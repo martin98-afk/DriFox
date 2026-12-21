@@ -1004,26 +1004,34 @@ class AgentManager:
             # 被主智能体调用时，强制过滤
             all_tools = [t for t in all_tools if t["function"]["name"].lower() not in forbidden_tools]
 
-        # 团队协作工具：仅当当前窗口已加入团队时才暴露
+        # 团队协作工具：仅当当前会话（或旧窗口）已加入团队时才暴露
         # 避免浪费 token 和误导 LLM（非团队成员看到也用不了）
-        # 【多窗口修复】使用传入的 builtin_tools（_bt）而非 self._builtin_tools，
-        # 确保 is_in_team 检查的是当前窗口的团队状态，而非全局单例的最后覆盖值。
+        # 会话化：优先按 session_id 判定成员身份；未命中回退旧窗口级上下文
+        # （builtin_tools._team_window_id）。
         is_in_team = False
-        bt_window_id = ""
+        team_member_id = str(session_id or "")
+        if team_member_id:
+            try:
+                from app.core.team.team_manager import TeamManager
 
-        if _bt:
+                is_in_team = TeamManager.get_instance().is_team_member(team_member_id)
+            except Exception:
+                is_in_team = False
+        if not is_in_team and _bt:
             bt_window_id = getattr(_bt, "_team_window_id", "")
             if bt_window_id:
                 try:
                     from app.core.team.team_manager import TeamManager
 
                     is_in_team = TeamManager.get_instance().is_team_member(bt_window_id)
+                    if is_in_team:
+                        team_member_id = bt_window_id
                 except Exception:
                     pass  # 团队管理器未就绪时，不暴露团队工具
 
         logger.debug(
             f"[TeamToolsSchema] agent={agent_name}, is_subagent_call={is_subagent_call}, "
-            f"team_window_id={bt_window_id!r}, is_in_team={is_in_team}"
+            f"team_window_id={team_member_id!r}, is_in_team={is_in_team}"
         )
 
         # 团队专用工具（registry 标记 team_only=True，可扩展）：

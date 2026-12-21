@@ -280,7 +280,25 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 ### Servo 聊天卡片和图表查看页
 
-聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo 0.8。宿主由 DriFox-Servo 仓库的 CI 构建，源码开发时在项目根目录运行 `python tools/fetch_servo_host.py` 下载对应平台产物到 `native/bin`。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
+#### macOS 共享纹理
+
+使用支持 IOSurface 的本地宿主时，Cocoa 上可见的 ServoView 自动协商共享纹理。Qt 为每个视图注册随机命名的 Mach 接收端口。Servo 完成绘制后将交换链前缓冲的发送权交给 Qt，Qt 把纹理复制到自己的 QOpenGLWidget 帧缓冲，确认 GPU 已完成读取后发回 `presented`。普通帧省去整帧 CPU 读回、逐像素比较和 QImage 更新。长卡片切带期间只读取左上角一个标记像素。显式截图仍会读取像素。此路径仍包含 GPU 同步和一次整幅纹理拷贝。
+
+无需独立显卡。使用旧宿主、Qt offscreen、显式软件档或共享失败时，页面沿用像素帧。运行中导入失败会重建该视图的帧映射并请求完整刷新，同进程的其他视图保持原有传输方式。可在启动前设置 `DRIFOX_SERVO_SHARED_TEXTURE=0`，只关闭共享纹理。此开关不替代 Servo 所需的图形驱动或软件渲染后端。
+
+开发时优先查找 `native/servo-host/target/release/drifox-servo-host`，也可以用 `DRIFOX_SERVO_HOST` 指向自编译的宿主。运行 `python -m tools.check_servo_iosurface` 可在不显示桌面窗口的情况下检查双视图合成、透明度、尺寸变化、暂停恢复、截图和单页回退。该检查需要原生 Cocoa，不加入 pytest。检查会主动关闭一个 Mach 端口，预期出现一条回退警告。
+
+宿主的 `debug_stats` 按视图报告 `iosurface`、`readback_bytes` 和 `frame_buffer_bytes`。共享生效后，后两项为零。启用 `DRIFOX_SERVO_FRAME_METRICS=1` 可查看宿主的 `iosurface_present` 和 Qt 的 `iosurface_blit`，二者包含各自的 GPU 同步耗时。
+
+#### 宿主与其他平台
+
+Windows 和 Linux 也支持原生共享纹理协商。Windows 使用 Servo surfman 生成的 DXGI shared handle，Qt ANGLE 在当前 EGL context 中导入后合成。Linux 使用 EGLImage 的 Mesa dma-buf 导出，通过每个视图独立的 Unix datagram socket 传递文件描述符，Qt 使用 `EGL_EXT_image_dma_buf_import` 导入。两条路径都沿用一帧在途和 `presented` 回执，只有 Qt 完成 GPU 读取后 Servo 才继续复用交换链 surface。Linux 仅接受单平面 32 位 RGBA/BGRA dma-buf，并校验 stride、fourcc 和 modifier。
+
+Windows 的 WARP、`software_gl`、Qt software OpenGL、Linux 的 llvmpipe/softpipe、Wayland/X11 EGL 不可用、驱动不支持导出或 Qt 无法导入时，自动使用现有像素帧路径。`DRIFOX_SERVO_SHARED_TEXTURE=0` 可在启动前关闭全部平台的共享纹理。共享纹理导入失败只影响当前视图，视图会重建映射并请求完整基准帧。
+
+聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo。宿主由 DriFox-Servo 仓库的 CI 构建，源码开发时在项目根目录运行 `python tools/fetch_servo_host.py` 下载对应平台产物到 `native/bin`。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
+
+macOS 上若未设置 `DRIFOX_SERVO_PREFS`，DriFox 会为 Servo host 默认设置 `layout_threads=2`。本机 1800 与 8000 节点 DOM 基准中，布局脚本耗时比默认 3 线程低约 6–8%，进程 CPU 时间低约 29%。此设置不覆盖用户提供的 `DRIFOX_SERVO_PREFS`。Windows 和 Linux 仍使用 Servo 默认线程数，待对应平台实机对照后再调整。
 
 在 macOS arm64 的 Servo 0.8 宿主上，插件可直接使用 `structuredClone`、`Object.hasOwn`、`Array.prototype.at`、`String.prototype.replaceAll` 和 `Element.prototype.replaceChildren`。实测 flex 子项的 `gap: 7px` 产生 7 CSS 像素间距，引擎可解析 `:focus-visible`。本地 `setHtml` 以临时文件导航，已验证包含 3 MiB 文本的文档可以完整读回。图表加载器按引擎实际提供的 API 选择兼容脚本。
 
@@ -299,6 +317,10 @@ Linux 发行构建检测到 GStreamer 开发库时会启用媒体后端。手动
 设置中的「渲染」页显示默认网页内核。Windows 的桌面图形后端和共享 Qt 图形上下文开关只影响桌面界面，重启后生效。旧配置中的 Chromium 滚动、内存和进程参数由 Servo 忽略。
 
 消息卡片在高度复核后继续接收正文尺寸变化，支持接着输出文字或再次折叠。
+
+历史刻度、滚动条和切换会话时保存的阅读位置共用同一套消息批次序号。打开长会话时，消息列表先从会话数据建立索引，只为首屏附近的消息创建卡片。较早的消息分段占位，滚动或跳转到目标位置后，列表在原位加载对应的提问与回复。切回标签页时，列表会继续渲染隐藏期间暂缓的正文。
+
+在消息列表中按 `Ctrl+F` 会打开悬浮搜索条，不改变虚拟滚动布局。命中计数和前后导航按消息中的每次出现计算，支持 `Enter` / `Shift+Enter` 跳转，`Esc` 关闭。用户气泡用 Qt 选区高亮，助手网页正文用保留原节点结构的标记高亮，词语跨行内 Markdown 样式时仍能匹配。虚拟滚动卸载的消息会先恢复卡片；跳转到助手或工具消息时定位到对应卡片和具体命中。隐藏的工具分组会自动展开，工具结果正文按需加载后再定位。搜索只扫描当前会话已恢复的消息数据。
 
 Servo 的普通网页在内容溢出时显示可拖动的横向或纵向滑块。将光标移入支持滚动的代码块或表格时，该区域显示自己的滑块。长消息的纵向滚动由外层聊天列表负责。在 macOS 上，普通 Servo 网页支持双指滑动滚动、两指张开放大、合拢缩小。插件可以监听 `controlWheel(factor, x, y)` 自行处理缩放；没有监听时，插件网页使用 `zoomFactor()` 记录当前倍率。
 

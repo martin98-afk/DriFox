@@ -71,3 +71,43 @@ def test_tool_hooks_delivered_to_caller_and_replace_does_not_drain_parent(monkey
     assert backend._hook_message_queue.get_nowait() is pending
     assert backend._hook_message_queue.empty() and backend._pre_tool_message_queue.empty()
 
+
+def test_foreign_session_interject_not_consumed_by_other_worker():
+    """共享 hook 队列：插话带 _delivery_session_id 时别的会话 worker 不得消费。"""
+    backend = NS(_hook_message_queue=queue.Queue(), _pre_tool_message_queue=queue.Queue())
+    foreign = {'role': 'user', 'content': '给别的会话', '_interject': True, '_delivery_session_id': 'other'}
+    backend._hook_message_queue.put(foreign)
+    executor = NS(_backend=backend)
+    parent = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    QObject.__init__(parent)
+    parent.tool_executor = executor
+    parent.session_id = 'parent'
+    parent._live_messages = []
+    parent._append_to_api_cache = Mock()
+    parent._trigger_interject_user_hooks = lambda m: [m]
+    parent._emit_with_callback = Mock()
+    session = []
+    parent._inject_pending_hook_messages(session, include_team_mail=False)
+    assert session == []
+    assert backend._hook_message_queue.get_nowait() is foreign
+
+
+def test_own_session_interject_consumed_and_delivery_key_stripped():
+    """本会话插话正常消费；_delivery_session_id 传输键不落入消息。"""
+    backend = NS(_hook_message_queue=queue.Queue(), _pre_tool_message_queue=queue.Queue())
+    mine = {'role': 'user', 'content': '我的插话', '_interject': True, '_delivery_session_id': 'parent'}
+    backend._hook_message_queue.put(mine)
+    executor = NS(_backend=backend)
+    parent = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    QObject.__init__(parent)
+    parent.tool_executor = executor
+    parent.session_id = 'parent'
+    parent._live_messages = []
+    parent._append_to_api_cache = Mock()
+    parent._trigger_interject_user_hooks = lambda m: [m]
+    parent._emit_with_callback = Mock()
+    session = []
+    parent._inject_pending_hook_messages(session, include_team_mail=False)
+    assert [m['content'] for m in session] == ['我的插话']
+    assert all('_delivery_session_id' not in m for m in session)
+

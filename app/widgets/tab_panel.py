@@ -1420,16 +1420,43 @@ class TabItem(_SidebarRow):
             try:
                 idx = panel._items.index(self)
                 host = panel._resolve_tab_host()
-                windows = list(getattr(host, "_windows", []) or []) if host is not None else []
-                win = windows[idx] if 0 <= idx < len(windows) else None
             except Exception:
-                win = None
+                idx = -1
+                host = None
+            win = None
+            if host is not None:
+                # 单窗口化：TabPanel 行 = 活动会话条（index ↔ session_id），与
+                # host._windows 下标不再对齐。项目名按该行会话读活动表
+                # row.project；沿用窗口下标会在多会话共享单窗口时越界取空，
+                # 全部回退成「未归属项目」。
+                if idx >= 0:
+                    try:
+                        strip = getattr(host, "_activity_strip", None)
+                        sid = strip.session_at(idx) if strip is not None else ""
+                        if sid:
+                            from app.core.conversation.service import ConversationService
+
+                            row = ConversationService.get_instance().activity(sid)
+                            project = str(getattr(row, "project", "") or "").strip()
+                    except Exception:
+                        project = ""
+                windows = list(getattr(host, "_windows", []) or [])
+                if 0 <= idx < len(windows):
+                    win = windows[idx]
+                elif len(windows) == 1:
+                    win = windows[0]  # 单窗口多会话：共享唯一视图
             if win is not None:
-                project = (getattr(win, "_current_project", "") or "").strip()
+                if not project:
+                    project = (getattr(win, "_current_project", "") or "").strip()
                 try:
                     workdir = (getattr(win, "_current_workdir", {}) or {}).get(project, "") or ""
                 except Exception:
                     workdir = ""
+                if not workdir and project:
+                    try:
+                        workdir = win.backend.memory_manager.get_working_directory(project) or ""
+                    except Exception:
+                        workdir = ""
                 if not workdir:
                     try:
                         workdir = win._get_current_workdir() or ""
@@ -2734,6 +2761,20 @@ class TabPanel(QWidget):
         self._apply_scroll_surface(self._list_widget)
         layout.addWidget(self._scroll_area, 1)
 
+        # ── 中间：历史会话 Web 页（history-manager 插件提供）──
+        # 侧栏列表区由历史会话插件的 Web 页面承载（项目树 / 置顶 / 历史会话），
+        # 替换原生 tab 列表；页面实例经 HistoryService.create_page 创建（与
+        # 浮动卡共用同一页面类）。插件未加载 / 被禁用时回落原生 tab 列表。
+        self._history_host = QWidget(self)
+        self._history_host.setObjectName("historyWebHost")
+        self._history_host.setStyleSheet("background: transparent;")
+        _history_layout = QVBoxLayout(self._history_host)
+        _history_layout.setContentsMargins(0, 0, 0, 0)
+        _history_layout.setSpacing(0)
+        self._history_page = None
+        self._history_host.setVisible(False)
+        layout.addWidget(self._history_host, 1)
+
         # ── 中间（树模式）：工作区树 项目 → 工作树 → 会话 ──
         # 与列表区并列，靠 setVisible 切换。TabItem / 团队框不需要手动搬运：
         # QLayout.addWidget 会自动 reparent，两个重建函数各摆各的容器。
@@ -3646,9 +3687,8 @@ class TabPanel(QWidget):
             self.newTabRequested.emit()
 
     def _show_new_chat_menu(self):
-        """行尾三点菜单：更多新建方式 + 对话页显示模式切换
+        """行尾三点菜单：新建临时对话页（显示模式切换已移除，侧栏固定历史页）
 
-        原 _mode_btn（模式切换）已并入本菜单 —— 顶栏只保留一个三点入口。
         定位与样式对齐标题栏「切换页面」菜单：右缘对齐锚点、下沉 5px；
         RoundedMenu 保证 macOS 不走原生 NSMenu，QSS 圆角/行高才能生效。
         """
@@ -3662,13 +3702,6 @@ class TabPanel(QWidget):
             + "QMenu::icon { left: 8px; width: 16px; height: 16px; }"
         )
         temp_action = menu.addAction(get_icon("临时会话"), "新建临时对话页")
-        menu.addSeparator()
-        list_action = menu.addAction("列表模式")
-        tree_action = menu.addAction("工作区树模式")
-        list_action.setCheckable(True)
-        tree_action.setCheckable(True)
-        list_action.setChecked(self._mode != PANEL_MODE_TREE)
-        tree_action.setChecked(self._mode == PANEL_MODE_TREE)
         pos = self._new_more_btn.rect().bottomRight() + QPoint(1 - menu.sizeHint().width(), 5)
         pos.setX(max(pos.x(), -self._new_more_btn.x()))
         try:
@@ -3677,10 +3710,6 @@ class TabPanel(QWidget):
             pass
         if action == temp_action:
             self.newTempTabRequested.emit()
-        elif action == list_action:
-            self.set_mode(PANEL_MODE_LIST)
-        elif action == tree_action:
-            self.set_mode(PANEL_MODE_TREE)
 
     def _refresh_top_bar_style(self):
         """刷新顶部行样式：「新建对话」行（颜色/字体/图标）+ 图标按钮（主题图标/图标尺寸）
@@ -4689,6 +4718,53 @@ class TabPanel(QWidget):
         except Exception:
             logger.exception("工作区模式提醒弹窗失败")
 
+    def _ensure_history_page(self):
+        """确保侧栏历史会话 Web 页已创建（history-manager 插件提供）。
+
+        页面实例经插件的 HistoryService.create_page 创建（与浮动卡共用同一
+        页面类）；插件未加载 / 被禁用 / 创建失败时返回 None，调用方回落原生
+        tab 列表（_scroll_area）。
+        """
+        try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            svc = UIPluginRegistry.get_instance().get_service("history")
+        except Exception:
+            svc = None
+        page = getattr(self, "_history_page", None)
+        if page is not None:
+            alive = True
+            try:
+                from PyQt5 import sip
+
+                alive = not sip.isdeleted(page)
+            except Exception:
+                pass
+            pages = svc.pages() if svc is not None and hasattr(svc, "pages") else []
+            if alive and svc is not None and any(p is page for p in pages):
+                return page
+            # 已销毁 / 插件热重载后旧页脱离新服务 / 插件被卸载：销毁旧页后重建
+            self._history_page = None
+            try:
+                page.setParent(None)
+                page.deleteLater()
+            except RuntimeError:
+                pass
+        create_page = getattr(svc, "create_page", None)
+        if not callable(create_page):
+            return None
+        try:
+            page = create_page(self._history_host, {"embedded": True})
+        except Exception:
+            logger.exception("[TabPanel] 创建历史会话 Web 页失败")
+            return None
+        if not isinstance(page, QWidget):
+            return None
+        self._history_page = page
+        self._history_host.layout().addWidget(page)
+        page.setVisible(True)
+        return page
+
     def _apply_mode_visibility(self, rebuild: bool = True):
         """按「当前模式 + 折叠态」决定两个滚动区的可见性并重建对应布局
 
@@ -4700,25 +4776,36 @@ class TabPanel(QWidget):
                 的延后构建说明（宿主 TabManagerWindow 可能还没初始化完）。
         """
         custom_list_active = self._active_titlebar_list_id is not None
-        self._top_bar.setVisible(not custom_list_active)
         if custom_list_active:
+            self._top_bar.setVisible(False)
             if self._tree_scroll is not None:
                 self._tree_scroll.setVisible(False)
             if self._tree_header is not None:
                 self._tree_header.setVisible(False)
             if self._scroll_area is not None:
                 self._scroll_area.setVisible(False)
+            if self._history_host is not None:
+                self._history_host.setVisible(False)
             if self._titlebar_list_host is not None:
                 self._titlebar_list_host.setVisible(True)
             self._apply_titlebar_list_mode()
             return
         tree_active = self._mode == PANEL_MODE_TREE and not self._collapsed
+        self._ensure_history_page()
+        # 历史会话 Web 页替换原生 tab 列表；收起态（46px 窄条）放不下，回退列表渲染
+        history_active = (
+            self._history_page is not None and not tree_active and not self._collapsed
+        )
+        # 展开态由历史页填满侧栏（新建入口在历史页内），收起态保留新建对话图标行
+        self._top_bar.setVisible(self._collapsed or not history_active)
         if self._tree_scroll is not None:
             self._tree_scroll.setVisible(tree_active)
         if self._tree_header is not None:
             self._tree_header.setVisible(tree_active)
         if self._scroll_area is not None:
-            self._scroll_area.setVisible(not tree_active)
+            self._scroll_area.setVisible(not tree_active and not history_active)
+        if self._history_host is not None:
+            self._history_host.setVisible(history_active)
         if self._tree_widget is not None:
             self._tree_widget.set_compact(self._collapsed)
         # 顶栏改版后无独立模式标题（「新建对话」行替代），标题语义由列表自身承载。
@@ -5178,7 +5265,9 @@ class TabPanel(QWidget):
             parts.append(preview)
         if wt:
             parts.append(os.path.basename(wt.rstrip("/\\")) or wt)
-        when = format_relative_time(str((rec or {}).get("last_time") or ""))
+        _rec = rec or {}
+        # 右侧时间取最后一条真实用户消息时间（与列表排序键一致），存量缺失回退 last_time
+        when = format_relative_time(str(_rec.get("last_user_ts") or _rec.get("last_time") or ""))
         return " · ".join(parts), when
 
     @staticmethod
@@ -5727,6 +5816,23 @@ class TabPanel(QWidget):
         if getattr(self, "_update_ready_row", None) is not None:
             self._update_ready_row.refresh_style()
         _TRC.timer_end("tab_plugin")
+        # 历史会话 Web 页（侧栏嵌入）：改写页面 CSS 变量，字号/颜色随主题刷新
+        _TRC.timer_start("tab_history")
+        page = getattr(self, "_history_page", None)
+        if page is not None:
+            try:
+                from PyQt5 import sip
+
+                alive = not sip.isdeleted(page)
+            except Exception:
+                alive = True
+            refresh = getattr(page, "refresh_style", None) if alive else None
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:
+                    logger.exception("[TabPanel] 历史会话页刷新主题失败")
+        _TRC.timer_end("tab_history")
 
     def _apply_custom_card_style(self, compact: bool = False):
         """插件扩展单行样式（与系统插件行同构，容器不画底）。

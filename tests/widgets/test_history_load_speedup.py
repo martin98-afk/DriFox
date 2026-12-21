@@ -24,6 +24,7 @@ class _FakeCard:
 
     def __init__(self, lazy_rendered: bool = False):
         self._lazy_rendered = lazy_rendered
+        self.show = MagicMock()
 
 
 @pytest.fixture

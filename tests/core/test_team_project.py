@@ -318,13 +318,17 @@ class TestTeamProjectInjectPoints:
         assert "_create_new_session" not in calls, "接收方不得触发新建会话"
 
     def test_team_load_applies_team_project(self):
-        """团队加载路径应读取并应用团队级 project。
+        """团队加载路径：成员会话创建时按 run 读取团队项目并写入会话归属（会话化）。
 
-        T5 重构：创建链路抽到 _spawn_team_member_window（_handle_team_load 委托
-        _spawn_team_members），团队 project 的读取/应用语义随创建链路迁移。
+        会话化：成员 = 会话，不再建窗口 → 团队项目写入会话 originating_project /
+        历史记录 project；加入已有团队路径（_do_join_team）仍直接应用团队项目。
         """
         text = _MAIN_WIDGET.read_text(encoding="utf-8")
-        for method in ("_spawn_team_member_window", "_join_new_window_for_template"):
-            body = _method_body(text, method)
-            assert "get_team_project" in body, f"{method} 未读取团队 project"
-            assert "_apply_team_project" in body, f"{method} 未应用团队 project"
+        create_body = _method_body(text, "_create_team_member_session")
+        assert "get_project_for_run_id" in create_body, "_create_team_member_session 未读取团队 project"
+        assert "originating_project" in create_body, "_create_team_member_session 未写入会话项目归属"
+        join_body = _method_body(text, "_do_join_team")
+        assert "get_project_for_run_id" in join_body or "get_team_project" in join_body, (
+            "_do_join_team 未读取团队 project"
+        )
+        assert "_apply_team_project" in join_body, "_do_join_team 未应用团队 project"

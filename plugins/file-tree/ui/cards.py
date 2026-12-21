@@ -14,6 +14,7 @@
 - 不导入 app.core 或 app.widgets 内部的任何模块
 """
 
+import hashlib
 import os
 import re
 import shutil
@@ -449,6 +450,110 @@ class _SearchEdit(QLineEdit):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class PreviewTabPage(QWidget):
+    """独立预览页签：双击文件后在工作台新页签里承载 FilePreviewPage。"""
+
+    def __init__(self, tree: "FileTreeCard", path: str, tab_id: str):
+        super().__init__()
+        self._tree = tree
+        self._tab_id = tab_id
+        self._theme_provider = getattr(tree, "_host_context_provider", None)
+        self._colors: dict = dict(getattr(tree, "_colors", {}) or {})
+        self._page = FilePreviewPage(self)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._page)
+        self._page.back_requested.connect(self._close_tab)
+        self._page.open_with_requested.connect(self._on_open_with)
+        self._page.open_default_requested.connect(FileTreeCard._open_file)
+        self._page.context_menu_requested.connect(self._on_context_menu)
+        self._page.prompt_unsaved = self._prompt_unsaved
+        self._page.prompt_overwrite = self._prompt_overwrite
+        self.refresh_style()
+        self._page.load(path)
+
+    def _tree_alive(self) -> bool:
+        tree = self._tree
+        if tree is None:
+            return False
+        try:
+            from PyQt5 import sip
+
+            return not sip.isdeleted(tree)
+        except Exception:
+            return False
+
+    def refresh_style(self) -> None:
+        """主题变化：重取宿主上下文刷预览页配色（不依赖文件树页本身是否还开着）"""
+        ctx = None
+        provider = self._theme_provider
+        if callable(provider):
+            try:
+                ctx = provider()
+            except Exception:
+                ctx = None
+        if isinstance(ctx, dict) and ctx:
+            ctx = _file_tree_context(ctx)
+        elif self._tree_alive():
+            ctx = _file_tree_context(getattr(self._tree, "_context", {}) or {})
+        if isinstance(ctx, dict) and ctx:
+            self._colors = _make_colors_from_context(ctx)
+        self._page.set_colors(
+            self._colors,
+            font_family=(ctx or {}).get("font_family", ""),
+            font_size=(ctx or {}).get("font_size", 0),
+            scrollbar_qss="",
+        )
+
+    def confirm_close(self) -> bool:
+        """页签 × 关闭前确认（未保存修改时可取消）"""
+        return bool(self._page.confirm_switch())
+
+    def _close_tab(self) -> None:
+        wb = caps_for("window.workbench", plugin="file-tree", surface="ui")
+        try:
+            if wb is not None and wb["close_tab"](self._tab_id):
+                return
+        except Exception:
+            pass
+
+    def _on_open_with(self, path: str) -> None:
+        if self._tree_alive():
+            self._tree._show_open_with_menu(path, anchor=self._page.open_with_anchor())
+        else:
+            FileTreeCard._open_file(path)
+
+    def _on_context_menu(self, pos: QPoint) -> None:
+        if self._tree_alive():
+            self._tree._on_preview_context_menu(self._page, pos)
+
+    def _prompt_unsaved(self, text: str) -> int:
+        return _styled_message_box(
+            self._colors,
+            QMessageBox.Warning,
+            "有未保存的修改",
+            text,
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.Yes,
+            parent_widget=self.window(),
+        )
+
+    def _prompt_overwrite(self, text: str) -> bool:
+        return (
+            _styled_message_box(
+                self._colors,
+                QMessageBox.Warning,
+                "文件已被修改",
+                text,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+                parent_widget=self.window(),
+            )
+            == QMessageBox.Yes
+        )
 
 
 # ══════════════════════════════════════════════════════════
@@ -2766,10 +2871,45 @@ class FileTreeCard(QWidget):
         if _same_path(os.path.dirname(path), dir_path):
             self._quick_panel.show_path(path)
 
+    def _open_preview_tab(self, path: str) -> bool:
+        """双击预览文件 → 独立工作台页签（window.workbench.open_tab）；不可用返回 False"""
+        wb = caps_for("window.workbench", plugin="file-tree", surface="ui")
+        if not wb:
+            return False
+        try:
+            open_tab = wb["open_tab"]
+        except Exception:
+            return False
+        if not callable(open_tab):
+            return False
+        tab_id = "preview-" + hashlib.sha1(path.encode("utf-8", "ignore")).hexdigest()[:12]
+        title = os.path.basename(path) or path
+        # 同一文件只开一个页签：已存在时只激活（widget 传 None，不白建预览页）
+        try:
+            if open_tab(tab_id, title, None, activate=True):
+                return True
+        except Exception:
+            pass
+        page = PreviewTabPage(self, path, tab_id)
+        try:
+            ok = bool(
+                open_tab(tab_id, title, page, activate=True, on_close=page.confirm_close)
+            )
+        except Exception as e:
+            logger.warning(f"[FileTree] 打开独立预览页签失败: {e}")
+            ok = False
+        if not ok:
+            try:
+                page.deleteLater()
+            except Exception:
+                pass
+        return ok
+
     def _on_file_activated(self, path: str) -> None:
-        """双击分流：可预览类型进预览，其余仍交系统默认程序"""
+        """双击分流：可预览类型 → 独立工作台页签（能力不可用回退卡片内预览），其余仍交系统默认程序"""
         if detect_kind(path):
-            self._open_preview(path)
+            if not self._open_preview_tab(path):
+                self._open_preview(path)
         else:
             self._open_file(path)
 

@@ -139,6 +139,43 @@ def test_window_workbench_page_returns_plugin_page(monkeypatch):
     assert api["page"]("other") is None
 
 
+def test_window_workbench_open_close_update_tab(monkeypatch):
+    """open_tab / close_tab / update_tab 透传到注册表并带上当前插件名。"""
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    calls = []
+    inst = UIPluginRegistry.get_instance()
+    monkeypatch.setattr(
+        inst,
+        "open_workbench_plugin_tab",
+        lambda plugin, tab_id, title, widget=None, *, activate=True, on_close=None: calls.append(
+            ("open", plugin, tab_id, title, widget, activate)
+        )
+        or True,
+    )
+    monkeypatch.setattr(
+        inst,
+        "close_workbench_plugin_tab",
+        lambda plugin, tab_id: calls.append(("close", plugin, tab_id)) or True,
+    )
+    monkeypatch.setattr(
+        inst,
+        "update_workbench_plugin_tab",
+        lambda plugin, tab_id, *, title=None, icon=None: calls.append(("update", plugin, tab_id, title, icon)) or True,
+    )
+    pool = _pool({"window.workbench"}, monkeypatch, tm=_Tm())
+    api = pool["window.workbench"]
+    widget = object()
+    assert api["open_tab"]("t1", "标题", widget, activate=False) is True
+    assert api["close_tab"]("t1") is True
+    assert api["update_tab"]("t1", title="新标题") is True
+    assert calls == [
+        ("open", "demo", "t1", "标题", widget, False),
+        ("close", "demo", "t1"),
+        ("update", "demo", "t1", "新标题", None),
+    ]
+
+
 # ──────────────── ui.events ────────────────
 
 
@@ -173,6 +210,46 @@ def test_ui_events_publish(monkeypatch):
         assert got == [{"k": 1}]
     finally:
         CapabilityRegistry_cleanup()
+
+
+def test_session_history_exposes_bounded_message_window(monkeypatch):
+    import app.plugins.capabilities.providers.history_core as history_core
+
+    expected = {"messages": [{"message_index": 12}], "has_more_before": True}
+    monkeypatch.setattr(history_core, "_history", lambda: SimpleNamespace(
+        get_session_message_window=lambda sid, **kwargs: (sid, kwargs, expected)
+    ))
+
+    api = history_core._session_history(None)
+    result = api["message_window"](
+        "session-x", before_index=20, limit=8, content_limit=500, message_around_id="12:abc123"
+    )
+
+    assert result == (
+        "session-x",
+        {"before_index": 20, "limit": 8, "content_limit": 500, "message_around_id": "12:abc123"},
+        expected,
+    )
+
+
+def test_session_history_exposes_content_search(monkeypatch):
+    import app.plugins.capabilities.providers.history_core as history_core
+
+    expected = [{"session_id": "session-x", "message_id": "3:abc"}]
+    monkeypatch.setattr(
+        history_core,
+        "_history",
+        lambda: SimpleNamespace(search_session_content=lambda query, **kwargs: (query, kwargs, expected)),
+    )
+
+    api = history_core._session_history(None)
+    result = api["search_content"]("distinct phrase", session_ids=["session-x"], limit=12)
+
+    assert result == (
+        "distinct phrase",
+        {"session_ids": ["session-x"], "limit": 12, "is_cancelled": None},
+        expected,
+    )
 
 
 def CapabilityRegistry_cleanup():

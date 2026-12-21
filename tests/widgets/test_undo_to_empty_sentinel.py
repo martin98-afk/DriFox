@@ -220,14 +220,15 @@ def test_clear_removes_sqlite_history_and_restore_reuses_session_id(tmp_path, mo
         manager.flush()
         assert store.get_session(sid)["messages"][0]["content"] == "提问"
 
-        # 模拟旧 worker 的快照和已排队的历史保存。
+        # 模拟旧 worker 的快照。新历史在变更时已经提交，无待写快照。
         def stop():
             assert not widget._apply_interrupted_messages_to_session(original)
             widget._is_streaming = False
 
         widget._on_stop_clicked = stop
         manager.update_session_by_id(sid, original)
-        assert manager._pending_save_session_id == sid
+        assert manager._pending_save_session_id is None
+        assert store.get_full_messages(sid)[0]["_turn_id"] == "one"
         widget._message_batch = [original]
         widget._batch_cards = [[MagicMock()]]
         widget._handle_clear_command("")
@@ -254,7 +255,9 @@ def test_clear_removes_sqlite_history_and_restore_reuses_session_id(tmp_path, mo
         assert store.get_session("other") is not None
 
         # 旧版清空会留下空正文，启动维护保留仍有压缩上下文或实际消息的记录。
-        assert store.save_session({"session_id": "old-empty", "messages": []})
+        assert store._db.execute_sql(
+            "INSERT INTO sessions(session_id, messages) VALUES (?, ?)", ("old-empty", "[]")
+        )[0]
         assert store.save_session({"session_id": "compacted", "messages": [], "compaction_cache": {"summary": "摘要"}})
         manager.flush()
         monkeypatch.setattr(store, "_check_and_repair_database", lambda conn: None)

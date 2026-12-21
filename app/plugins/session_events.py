@@ -189,7 +189,9 @@ def schedule(window):
     def attempt():
         if getattr(window, "_is_destroyed", False) or token is not window._reply_token or sid != sid_of(window):
             return
-        if window._is_streaming or window._deferred_send_pending or window._pending_message_queue:
+        entries_for = getattr(window, "_pending_entries_for", None)
+        own_pending = entries_for(sid) if callable(entries_for) else window._pending_message_queue
+        if window._is_streaming or window._deferred_send_pending or own_pending:
             return
         if getattr(window, "_pending_history_load", None) or getattr(window, "_pending_close_after_leave", False):
             return

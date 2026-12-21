@@ -43,6 +43,7 @@ from app.utils.thread_guard import mark_thread_active
 # 快速失败不重试（使用点：_make_api_call 异常分类、_handle_error 文案分支）
 _PLUGIN_CODE_ERRORS = (AttributeError, NameError, TypeError, KeyError, ImportError, NotImplementedError)
 
+
 # openai 异常类惰性加载（T16-B1）：模块级 from openai import 会在启动 critical 泵
 # （deferred create_new_session -> import chat_worker）同步拉起 openai 包（T2 画像
 # 实测 ~1.86s）。异常类仅在异常路径使用，首次需要时双检锁加载一次。
@@ -224,26 +225,41 @@ def _accepts_per_request_client(fn) -> bool:
     return "client" in params
 
 
-def _check_team_member(backend) -> bool:
-    """检查当前窗口是否是团队成员（委托给共用函数）"""
-    from app.core.team.team_manager import check_team_member
+def _check_team_member(backend, session_id: str = "") -> bool:
+    """检查当前会话/窗口是否是团队成员（优先按 session_id，回退旧窗口身份）"""
+    try:
+        sid = str(session_id or "")
+        if sid:
+            from app.core.team.team_manager import TeamManager
 
-    return check_team_member(backend)
+            if TeamManager.get_instance().is_team_member(sid):
+                return True
+    except Exception:
+        pass
+    try:
+        from app.core.team.team_manager import check_team_member
+
+        return check_team_member(backend)
+    except Exception:
+        return False
 
 
-def _check_team_leader(backend) -> bool:
-    """检查当前窗口是否是团队 leader（与 _check_team_member 同口径：默认团队）
+def _check_team_leader(backend, session_id: str = "") -> bool:
+    """检查当前会话/窗口是否是团队 leader（与 _check_team_member 同口径：默认团队）
 
     Stop hook 用它跳过「回报告」指令：leader 的职责是收成员报告并汇总，
     再要求它 team_send_message 回报告只会自己发给自己。
     """
     try:
-        window_id = getattr(backend, "_window_id", None)
-        if not window_id:
-            return False
         from app.core.team.team_manager import TeamManager
 
         tm = TeamManager.get_instance()
+        sid = str(session_id or "")
+        if sid and tm.is_team_member(sid):
+            return tm.get_leader_window_id() == sid
+        window_id = getattr(backend, "_window_id", None)
+        if not window_id:
+            return False
         return bool(tm.is_team_member(window_id)) and tm.get_leader_window_id() == window_id
     except Exception:
         return False
@@ -481,6 +497,12 @@ class OpenAIChatWorker(QThread):
         # 同步设置模型名称，用于模型感知的成本计算
         model_name = str(self.llm_config.get("模型名称", "") or "")
         self._cached_model_name = model_name  # 缓存，避免 _build_response_message_sequence 重复 get
+        # 模型元数据三元组（卡片模型标签点击回溯 / 切会话恢复模型用）：
+        # 旧实现只落 model_name，同名模型多供应商时无法唯一确定服务商配置
+        self._cached_config_id = str(self.llm_config.get("config_id", "") or "")
+        self._cached_provider_name = str(
+            self.llm_config.get("display_name") or self.llm_config.get("provider_name") or ""
+        )
         if model_name:
             self._cache_tracker.set_model(model_name)
         # 服务商插件缓存 usage 钩子：ProviderDef.usage_semantics / usage_normalizer
@@ -998,35 +1020,139 @@ class OpenAIChatWorker(QThread):
         按对象身份去重：既有调用点把 API 列表当 session 目标传，不去重会双写。
         """
         if any("_delivery_session_id" in m for m in msgs):
+            live_session_messages = self.__dict__.get("_live_session_messages")
+            fallback_messages = self.__dict__.get("session_messages") or self.__dict__.get("messages") or []
+            existing_messages = live_session_messages if isinstance(live_session_messages, list) else fallback_messages
+            session_id = self.__dict__.get("session_id", "")
             existing = {
-                m.get("_turn_id")
-                for m in (getattr(self, "_live_session_messages", None) or self.messages)
-                if m.get("role") == "user"
+                m.get("_delivery_id")
+                for m in existing_messages
+                if m.get("_delivery_id")
             }
             accepted = []
             for msg in msgs:
                 if "_delivery_session_id" in msg:
-                    if msg["_delivery_session_id"] != self.session_id or msg["_turn_id"] in existing:
+                    delivery_id = msg.get("_delivery_id")
+                    if (
+                        msg["_delivery_session_id"] != session_id
+                        or not delivery_id
+                        or delivery_id in existing
+                    ):
                         continue
-                    existing.add(msg["_turn_id"])
+                    existing.add(delivery_id)
                     msg = {k: v for k, v in msg.items() if k != "_delivery_session_id"}
                 accepted.append(msg)
             msgs = accepted
             if not msgs:
                 return
-        self._append_to_api_cache(msgs)
-        targets = [
-            getattr(self, "_live_messages", None),
-            getattr(self, "_live_session_messages", None),
-            getattr(self, "_current_session_messages", None),
+        # 注入消息可能已经由生产者预写入会话（例如可靠插话）。先识别稳定
+        # 身份，在动 API cache 和其它消息列表前决定是否追加，避免回滚不完整。
+        targets = []
+        for target in (
+            self.__dict__.get("_live_messages"),
+            self.__dict__.get("_live_session_messages"),
+            self.__dict__.get("_current_session_messages"),
             session_messages_target,
-        ]
+        ):
+            if isinstance(target, list) and all(id(target) != id(existing) for existing in targets):
+                targets.append(target)
+
+        def message_key(message):
+            if not isinstance(message, dict):
+                return None
+            if message.get("_delivery_id"):
+                return ("delivery", message["_delivery_id"])
+            if message.get("role") == "user" and message.get("_turn_id"):
+                return ("turn", message["_turn_id"])
+            return None
+
+        live_messages = self.__dict__.get("_live_messages")
+        live_keys = {key for key in (message_key(item) for item in live_messages or []) if key is not None}
+        accepted = []
+        api_msgs = []
+        batch_keys = set()
+        for msg in msgs:
+            key = message_key(msg)
+            if key is not None and key in batch_keys:
+                continue
+            accepted.append(msg)
+            if key is None or key not in live_keys:
+                api_msgs.append(msg)
+            if key is not None:
+                batch_keys.add(key)
+        msgs = accepted
+        if not msgs:
+            return
+        if api_msgs:
+            self._append_to_api_cache(api_msgs)
+
         seen = set()
+        pending_to_clear = []
         for target in targets:
-            if target is None or id(target) in seen:
+            # The same list is often supplied as both the live request target and
+            # session target. Extend each object once.
+            if id(target) in seen:
                 continue
             seen.add(id(target))
-            target.extend(msgs)
+            existing_keys = {message_key(item) for item in target}
+            for msg in msgs:
+                key = message_key(msg)
+                if key is not None and key in existing_keys:
+                    # 此消息可能已经在会话/镜像中。保留已有字段和位置，只清
+                    # 除临时状态，避免覆盖生产者写入的附件或元数据。
+                    for existing_item in target:
+                        if message_key(existing_item) == key and existing_item.get("_interject_pending") is True:
+                            pending_to_clear.append(existing_item)
+                            break
+                    continue
+                target.append(msg)
+                if key is not None:
+                    existing_keys.add(key)
+        for message in pending_to_clear:
+            message.pop("_interject_pending", None)
+
+    def _append_injected_messages_transactional(
+        self, msgs: List[Dict[str, Any]], session_messages_target: Optional[List[Dict[str, Any]]] = None
+    ) -> None:
+        """向请求缓存和会话副本原子追加一批消息，失败时回滚已写入部分。"""
+        old_cache = self.__dict__.get("_api_messages_cache")
+        old_cache_len = len(old_cache) if isinstance(old_cache, list) else 0
+        old_vision_flag = self.__dict__.get("_api_cache_has_vision_refs")
+        targets = [
+            self.__dict__.get("_live_messages"),
+            self.__dict__.get("_live_session_messages"),
+            self.__dict__.get("_current_session_messages"),
+            session_messages_target,
+        ]
+        target_lengths = {}
+        pending_states = []
+        for target in targets:
+            if isinstance(target, list):
+                target_lengths.setdefault(id(target), (target, len(target)))
+                pending_states.extend(
+                    (item, item.get("_interject_pending"))
+                    for item in target
+                    if isinstance(item, dict) and "_interject_pending" in item
+                )
+        try:
+            self._append_injected_messages(msgs, session_messages_target)
+        except Exception:
+            for target, length in target_lengths.values():
+                del target[length:]
+            current_cache = self.__dict__.get("_api_messages_cache")
+            if current_cache is old_cache and isinstance(current_cache, list):
+                del current_cache[old_cache_len:]
+            self._api_messages_cache = old_cache
+            self._api_cache_has_vision_refs = old_vision_flag
+            state = self.__dict__.get("_state")
+            if state is not None:
+                state.api_cache.cache = old_cache
+            for item, pending in pending_states:
+                if pending is None:
+                    item.pop("_interject_pending", None)
+                else:
+                    item["_interject_pending"] = pending
+            raise
 
     def _inject_pending_hook_messages(
         self, session_messages_target: List = None, include_team_mail: bool = True
@@ -1068,14 +1194,39 @@ class OpenAIChatWorker(QThread):
                     msgs.append(q.get_nowait())
                 except queue.Empty:
                     break
+            original_msgs = list(msgs)
+            deferred_msgs = [
+                msg
+                for msg in original_msgs
+                if msg.get("_delivery_session_id") and msg.get("_delivery_session_id") != self.session_id
+            ]
+            if deferred_msgs:
+                from app.core.conversation.backend import _requeue_hook_messages
 
-            # PluginChanged 净零合并：连续开关插件（中间无消费）时各条 diff 相互抵消，整批不注入
+                _requeue_hook_messages(q, deferred_msgs)
+            deferred_ids = {id(msg) for msg in deferred_msgs}
+            queue_messages = [msg for msg in original_msgs if id(msg) not in deferred_ids]
+            msgs = list(queue_messages)
+            # 即使 PluginChanged 净零合并后不再注入，也必须确认所有已取出的
+            # queue 项。这里不能用过滤后的 msgs 长度，否则 queue.join 永远
+            # 等待被净零删除的条目。
+            queue_count = len(queue_messages)
+            committed = False
+
+            # PluginChanged 净零合并提前判定，以原队列索引跟踪消费确认。
             try:
-                from app.core.hooks.hook_manager import filter_net_zero_plugin_messages
+                from app.core.hooks.hook_manager import merge_plugin_diffs_net_zero
 
-                msgs = filter_net_zero_plugin_messages(msgs)
+                diff_indices = [
+                    i for i, msg in enumerate(msgs)
+                    if msg.get("_hook_event") == "PluginChanged" and msg.get("_plugin_diff")
+                ]
+                if diff_indices and merge_plugin_diffs_net_zero([msgs[i]["_plugin_diff"] for i in diff_indices]):
+                    for i in reversed(diff_indices):
+                        del msgs[i]
             except Exception as e:
                 logger.debug(f"[HookManager] 净零合并判定跳过: {e}")
+
             # ── 用户插话（繁忙时插话发送）：剥离传输键 + 补触发用户消息 hook 链 ──
             # 传输键仅用于进程内识别（UI 切卡 / 取消回收），注入前必须剥净，
             # 落库后是干净 user 消息。
@@ -1086,7 +1237,8 @@ class OpenAIChatWorker(QThread):
             # PostUserMessage 仅感知不注入。
             interject_count = 0
             injected: List[Dict] = []
-            for m in msgs:
+            for original in msgs:
+                m = dict(original)
                 is_interject = m.pop("_interject", None) is True
                 m.pop("_interject_text", None)
                 interject_paths = m.pop("_interject_image_paths", None)
@@ -1097,20 +1249,41 @@ class OpenAIChatWorker(QThread):
                     # 不建缩略图条，图片直接消失。
                     if isinstance(interject_paths, list) and interject_paths and not m.get("_image_attachments"):
                         m["_image_attachments"] = [str(p) for p in interject_paths if p]
-                    injected.extend(self._trigger_interject_user_hooks(m))
+                    try:
+                        injected.extend(self._trigger_interject_user_hooks(m))
+                    except Exception:
+                        # 某条插话 hook 链故障不能连带吞掉用户消息，直接送入本轮。
+                        logger.exception("[Interject] 用户 hook 链异常，回退直注入原始用户消息")
+                        fallback = dict(original)
+                        for key in ("_interject", "_interject_text", "_interject_image_paths", "_interject_pending_ctx"):
+                            fallback.pop(key, None)
+                        if isinstance(interject_paths, list) and interject_paths:
+                            fallback.setdefault("_image_attachments", [str(p) for p in interject_paths if p])
+                        injected.append(fallback)
                 else:
                     injected.append(m)
+            for msg in injected:
+                msg.pop("_plugin_diff", None)
+                msg.pop("_delivery_session_id", None)
+                # pending 只是预写入插话的传输状态。真正进入 worker 消息流后清掉，
+                # 收尾合并时会用同一 _turn_id 替换会话里的预写入占位。
+                msg.pop("_interject_pending", None)
+            if injected:
+                self._append_injected_messages_transactional(injected, session_messages_target)
+                logger.debug(f"[HookManager] Injected {len(injected)} hook msgs from queue")
+            # API 请求缓存和会话列表已全部写入后才确认出队。净零过滤掉的
+            # PluginChanged 也包含在 queue_count 中，统一完成 queue 计数。
+            from app.core.conversation.backend import _ack_hook_messages
+
+            _ack_hook_messages(q, queue_count)
+            committed = True
             if interject_count:
                 logger.info(
                     f"[Interject] 消费插话 {interject_count} 条 session={str(self.session_id)[:8]} "
                     f"backend={id(getattr(self.tool_executor, '_backend', None))}"
                 )
-                # 信号先于本轮 _make_api_call 的流式 chunk（queued 保序）→ UI 新卡先建好
+                # 消息提交成功后再开用户卡，下一步才可能到达流式 chunk。
                 self._emit_with_callback("queued_user_injected", self.queued_user_injected, interject_count)
-
-            if injected:
-                self._append_injected_messages(injected, session_messages_target)
-                logger.debug(f"[HookManager] Injected {len(injected)} hook msgs from queue")
 
             # 🆕 主动检查团队待处理邮件（不依赖 QFileSystemWatcher）
             if not include_team_mail:
@@ -1123,7 +1296,6 @@ class OpenAIChatWorker(QThread):
                 pending = tm.get_pending_tasks(window_id)
                 if pending:
                     mail = pending[0]
-                    tm.mark_mail_running(mail["id"], window_id)
 
                     from app.core.conversation.backend import _format_hook_output
 
@@ -1132,20 +1304,34 @@ class OpenAIChatWorker(QThread):
                         task_desc = f"[团队任务 {mail['team_task_id']}]\n{task_desc}"
                     from_agent = mail.get("from_agent", "?")
                     from_window = mail.get("from_window", "?")
-                    sender_id = f"{from_agent}@{from_window}"
+                    from app.core.team.team_manager import member_label
+
+                    sender_id = member_label(from_agent, from_window)
                     content = (
                         f"📨 **来自 [{sender_id}] 的任务邮件：**\n\n"
                         f"{task_desc}\n\n"
                         f"（以上是系统自动注入的团队成员任务邮件，请根据上下文酌情处理）"
                     )
                     hook_content = _format_hook_output("TeamMail", content, wrap_system_reminder=False)
-                    msg = {"role": "user", "content": hook_content, "_hook_event": "TeamMail"}
+                    msg = {
+                        "role": "user",
+                        "content": hook_content,
+                        "_hook_event": "TeamMail",
+                        "_hook_injected": True,
+                        "_delivery_id": f"team-mail:{mail['id']}",
+                        "_delivery_session_id": self.session_id,
+                    }
 
-                    self._append_injected_messages([msg], session_messages_target)
+                    self._append_injected_messages_transactional([msg], session_messages_target)
+                    tm.mark_mail_running(mail["id"], window_id)
 
                     logger.info(f"[TeamMail] Worker 注入团队邮件: #{mail['id']} from [{sender_id}]")
         except Exception as e:
-            logger.debug(f"[HookManager] Failed to inject pending hook msgs: {e}")
+            if 'q' in locals() and 'queue_messages' in locals() and not committed:
+                from app.core.conversation.backend import _requeue_hook_messages
+
+                _requeue_hook_messages(q, queue_messages)
+            logger.exception(f"[HookManager] 注入待处理消息失败，未确认的消息已留队重试: {e}")
 
     def _trigger_interject_user_hooks(self, msg: Dict) -> List[Dict]:
         """插话消息消费时补触发用户消息 hook 链，返回最终注入的消息列表
@@ -1182,25 +1368,33 @@ class OpenAIChatWorker(QThread):
             text = str(content)
 
         def _base_ctx() -> Dict:
+            session_id = str(getattr(self, "session_id", "") or "")
+            session = None
+            try:
+                if hasattr(backend, "get_current_session"):
+                    session = backend.get_current_session(session_id or None)
+                    if session and not session_id:
+                        session_id = session.session_id or ""
+            except Exception:
+                session = None
             workdir = None
-            if backend.tool_executor:
+            get_workdir = getattr(backend, "get_session_workdir", None)
+            if session_id and callable(get_workdir):
+                try:
+                    workdir = get_workdir(session_id)
+                except Exception:
+                    workdir = None
+            elif backend.tool_executor:
                 workdir = backend.tool_executor.get_workdir()
             if not workdir:
                 workdir = os.getcwd()
-            session_id = ""
-            try:
-                session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
-                if session:
-                    session_id = session.session_id or ""
-            except Exception:
-                pass
             return {
                 "project_root": workdir,
                 "session_id": session_id,
                 "message": text,
                 "current_role": "primary",
                 "is_subagent_call": False,
-                "is_team_member": _check_team_member(backend),
+                "is_team_member": _check_team_member(backend, session_id),
             }
 
         out: List[Dict] = []
@@ -1208,7 +1402,7 @@ class OpenAIChatWorker(QThread):
             # PreUserMessage 增强 ctx：worktree 建议（对齐 engine.py）
             pre_ctx = _base_ctx()
             try:
-                pre_ctx.update(backend._build_worktree_context_dict() or {})
+                pre_ctx.update(backend._build_worktree_context_dict(str(getattr(self, "session_id", "") or "")) or {})
             except Exception as e:
                 logger.debug(f"[Interject] PreUserMessage 增强 ctx 构建失败（降级基础 ctx）: {e}")
             if pending_ctx:
@@ -1286,13 +1480,23 @@ class OpenAIChatWorker(QThread):
                 except queue.Empty:
                     break
             recovered: List[Dict] = []
+            kept: List[Dict] = []
             for m in leftover:
                 if isinstance(m, dict) and m.get("_interject") is True:
-                    recovered.append(m)
+                    if self._hook_message_for_other_session(m):
+                        kept.append(m)  # 别的会话的插话：放回队列等它的 worker 消费
+                    else:
+                        recovered.append(m)
                 elif isinstance(m, dict) and m.get("_hook_event") == "TeamMail":
+                    if self._hook_message_for_other_session(m):
+                        kept.append(m)
                     continue  # 取消上下文的 TeamMail 丢弃，防下一对话重复消费
                 else:
-                    hook_q.put(m)
+                    kept.append(m)
+            from app.core.conversation.backend import _ack_hook_messages, _requeue_hook_messages
+
+            _requeue_hook_messages(hook_q, kept)
+            _ack_hook_messages(hook_q, len(leftover) - len(kept))
             if recovered and backend is not None:
                 try:
                     backend.stash_recovered_interjects(recovered)
@@ -1301,7 +1505,7 @@ class OpenAIChatWorker(QThread):
             if recovered:
                 logger.info(f"[Interject] 已取消，回收 {len(recovered)} 条未消费插话（不续跑）")
             return False
-        if hook_q is not None and not hook_q.empty():
+        if hook_q is not None and not hook_q.empty() and self._has_consumable_hook_messages(hook_q):
             from app.plugins.contracts.loop_policy import LoopDecision, LoopState
 
             # 续轮配额预检（不消耗计数）：续轮回顶部还要过 _check_loop_round_limit，
@@ -1344,10 +1548,8 @@ class OpenAIChatWorker(QThread):
                 logger.warning("[LoopPolicy] 策略拒绝退出前续轮，维持完成路径")
             else:
                 logger.info("[LoopPolicy] 退出前续轮将超出 max_rounds，维持完成路径")
-        # 兜底消费（队列空时 no-op）：include_team_mail=False——完成路径上注入
-        # 的邮件会孤儿化（修复 T23），保持 pending 由流结束后的
-        # _check_and_process_pending 走非流式路径处理
-        self._inject_pending_hook_messages(session_messages_target=current_session_messages, include_team_mail=False)
+        # 策略拒绝续轮时保留队列，消息等到下一次真实 API 请求前再注入。
+        # 否则会进入会话历史却永远没有对应模型响应，可靠收件箱投递也无法确认。
         return False
 
     def _inject_pending_pretool_messages(self, session_messages_target: List = None) -> None:
@@ -1371,11 +1573,33 @@ class OpenAIChatWorker(QThread):
                 except queue.Empty:
                     break
 
-            if msgs:
-                self._append_injected_messages(msgs, session_messages_target)
-                logger.debug(f"[HookManager] Injected {len(msgs)} pretool msgs from queue")
+            # 并发会话：异会话的 PreToolUse 输出放回队列，等本会话 worker 消费
+            deferred = [
+                m
+                for m in msgs
+                if m.get("_delivery_session_id") and m.get("_delivery_session_id") != self.session_id
+            ]
+            if deferred:
+                from app.core.conversation.backend import _requeue_hook_messages
+
+                _requeue_hook_messages(q, deferred)
+            deferred_ids = {id(m) for m in deferred}
+            own = [m for m in msgs if id(m) not in deferred_ids]
+            for m in own:
+                m.pop("_delivery_session_id", None)
+            if own:
+                self._append_injected_messages_transactional(own, session_messages_target)
+                logger.debug(f"[HookManager] Injected {len(own)} pretool msgs from queue")
+            msgs = own
+            from app.core.conversation.backend import _ack_hook_messages
+
+            _ack_hook_messages(q, len(msgs))
         except Exception as e:
-            logger.debug(f"[HookManager] Failed to inject pending pretool msgs: {e}")
+            if 'q' in locals() and 'msgs' in locals():
+                from app.core.conversation.backend import _requeue_hook_messages
+
+                _requeue_hook_messages(q, msgs)
+            logger.exception(f"[HookManager] PreToolUse 注入失败，消息保留待重试: {e}")
 
     def _trigger_worker_hook(
         self,
@@ -1409,7 +1633,22 @@ class OpenAIChatWorker(QThread):
             StopEvent,
         )
 
-        is_team = _check_team_member(getattr(self.tool_executor, "_backend", None))
+        try:
+            worker_session_id = str(getattr(self, "session_id", "") or "")
+        except RuntimeError:
+            # PyQt worker 由测试或恢复路径通过 __new__ 构造时，SIP 属性读取
+            # 可能抛出未初始化异常。此时交给 backend 的当前会话回退。
+            worker_session_id = ""
+        backend_for_team = getattr(self.tool_executor, "_backend", None)
+
+        def _team_check(checker, backend, session_id):
+            try:
+                return checker(backend, session_id) if session_id else checker(backend)
+            except TypeError:
+                # 兼容旧的测试替身和第三方 worker checker，它们只接收 backend。
+                return checker(backend)
+
+        is_team = _team_check(_check_team_member, backend_for_team, worker_session_id)
 
         # 提前计算 current_message_text：事件构造与后续 trigger_event 都依赖它，
         # 必须在事件构造（PreAssistantMessageEvent/PostAssistantMessageEvent）之前赋值，
@@ -1442,22 +1681,28 @@ class OpenAIChatWorker(QThread):
             if not backend or not backend.hook_manager:
                 return None
 
+            # 获取 session_id：优先本 worker 所属会话（并发下窗口当前会话可能是别的）
+            _session_id = worker_session_id
             workdir = None
-            if backend.tool_executor:
+            get_workdir = getattr(backend, "get_session_workdir", None)
+            if _session_id and callable(get_workdir):
+                try:
+                    workdir = get_workdir(_session_id)
+                except Exception:
+                    workdir = None
+            if not _session_id:
+                try:
+                    _session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
+                    if _session:
+                        _session_id = _session.session_id or ""
+                except Exception:
+                    pass
+            if not workdir and not (_session_id and callable(get_workdir)) and backend.tool_executor:
                 workdir = backend.tool_executor.get_workdir()
             if not workdir:
                 import os as _os
 
                 workdir = _os.getcwd()
-
-            # 获取 session_id
-            _session_id = ""
-            try:
-                _session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
-                if _session:
-                    _session_id = _session.session_id or ""
-            except Exception:
-                pass
 
             ctx = {
                 "project_root": workdir,
@@ -1469,17 +1714,17 @@ class OpenAIChatWorker(QThread):
                 # 【新增】让 hook 能识别当前执行角色（与 subagent_worker._build_hook_context 对齐）
                 "current_role": "primary",
                 "is_subagent_call": False,
-                # 团队上下文：当前窗口是否是团队成员
-                "is_team_member": _check_team_member(backend),
+                # 团队上下文：当前会话（回退窗口）是否是团队成员
+                "is_team_member": _team_check(_check_team_member, backend, _session_id),
                 # 团队 leader 标记：Stop hook 据此跳过「回报告」指令（leader 只汇总）
-                "is_team_leader": _check_team_leader(backend),
+                "is_team_leader": _team_check(_check_team_leader, backend, _session_id),
             }
 
             # PreAssistantMessage / PostAssistantMessage：注入上下文使用量信息
             # 让 hook（如 system-handoff 的 auto_compact_trigger）能检测当前 token 占比
             # 与圆环同源（engine 快照口径），保证 hook 触发占比与显示一致
             if event_name in ("PreAssistantMessage", "PostAssistantMessage"):
-                token_count, token_limit = self._hook_context_usage(backend)
+                token_count, token_limit = self._hook_context_usage(backend, _session_id)
                 ctx["token_count"] = token_count
                 ctx["token_limit"] = token_limit
                 if token_count > 0 and token_limit > 0:
@@ -1546,12 +1791,14 @@ class OpenAIChatWorker(QThread):
             logger.error(f"[HookManager] Worker hook exception: {event_name} - {e}")
             return None
 
-    def _hook_context_usage(self, backend) -> tuple:
-        """hook 注入用上下文用量（与圆环同源，见 app/core/context_usage.py）"""
+    def _hook_context_usage(self, backend, session_id: str = "") -> tuple:
+        """按 worker 会话计算 hook 用量（与圆环同源）。"""
         from app.core.context.usage import snapshot_usage_for_hooks
 
+        session = backend.get_current_session(session_id or None) if backend else None
         return snapshot_usage_for_hooks(
             backend,
+            session=session,
             llm_config=getattr(self, "llm_config", None),
         )
 
@@ -1672,13 +1919,24 @@ class OpenAIChatWorker(QThread):
             if not isinstance(item, dict):
                 kept.append(item)
             elif item.get("_interject") is True:
-                recovered.append(item)
+                if self._hook_message_for_other_session(item):
+                    kept.append(item)  # 别的会话的插话：放回队列等它的 worker 消费
+                else:
+                    recovered.append(item)
             elif item.get("_hook_event") == "TeamMail":
+                if self._hook_message_for_other_session(item):
+                    kept.append(item)
+                    continue
+                forget = getattr(backend, "forget_internal_delivery", None)
+                if callable(forget):
+                    forget(item.get("_delivery_id", ""))
                 continue
             else:
                 kept.append(item)
-        for item in kept:
-            q.put(item)
+        from app.core.conversation.backend import _ack_hook_messages, _requeue_hook_messages
+
+        _requeue_hook_messages(q, kept)
+        _ack_hook_messages(q, len(leftover) - len(kept))
         if recovered:
             try:
                 backend.stash_recovered_interjects(recovered)
@@ -2134,6 +2392,28 @@ class OpenAIChatWorker(QThread):
             self._chunks_total_len = sum(len(c) for c in self._response_chunks)
         self._partial_content_backup = None
 
+    def _hook_message_for_other_session(self, msg: Dict) -> bool:
+        """该 hook 队列消息是否定向给别的会话（带 _delivery_session_id 且不是本会话）。"""
+        if not isinstance(msg, dict):
+            return False
+        sid = msg.get("_delivery_session_id")
+        if not sid:
+            return False
+        return str(sid) != str(getattr(self, "session_id", "") or "")
+
+    def _has_consumable_hook_messages(self, hook_q) -> bool:
+        """队列中是否有本会话可消费的消息（别的会话的定向消息不算）。
+
+        并行会话共用 backend._hook_message_queue：退出前续轮只能由本会话
+        自己的消息触发，否则会把别的会话的消息 requeue 后空跑一轮 API。
+        """
+        try:
+            with hook_q.mutex:
+                items = list(hook_q.queue)
+        except Exception:  # noqa: BLE001 - 探测失败按无消息处理
+            return False
+        return any(not self._hook_message_for_other_session(m) for m in items)
+
     def _has_pending_interject(self) -> bool:
         """探测 hook 队列中是否有用户插话（繁忙时插话发送）
 
@@ -2153,23 +2433,17 @@ class OpenAIChatWorker(QThread):
             return False
         if q is None:
             return False
-        items: List[Dict] = []
         try:
-            while True:
-                try:
-                    items.append(q.get_nowait())
-                except queue.Empty:
-                    break
+            with q.mutex:
+                for m in q.queue:
+                    if not (isinstance(m, dict) and m.get("_interject") is True):
+                        continue
+                    if not self._hook_message_for_other_session(m):
+                        return True
+                return False
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[Interject] 探测 hook 队列失败: {exc}")
             return False
-        finally:
-            for item in items:
-                try:
-                    q.put(item)
-                except Exception:  # noqa: BLE001
-                    pass
-        return any(isinstance(m, dict) and m.get("_interject") is True for m in items)
 
     def _abort_retry_for_interject(self):
         """放弃剩余重试，让插话尽快进入对话流
@@ -2842,8 +3116,15 @@ class OpenAIChatWorker(QThread):
                     from_api = True
                     if request_context := self.__dict__.get("_request_context"):
                         request_context.prompt_tokens = ctx_count
+                        # 工具循环内由 RequestContext 自身续算，收尾才为下一轮保存计量边界。
+                        if not tool_calls_found and request_context.cache.get("active"):
+                            self.context_checkpoint.emit(request_context.measured_checkpoint(current_messages))
                 elif request_context := self.__dict__.get("_request_context"):
                     ctx_count = request_context.estimated_tokens
+                    if not tool_calls_found and "prompt_usage" in request_context.cache:
+                        # 本轮服务商未返回计量，下一轮不能误用更早请求的计量边界。
+                        checkpoint = {k: v for k, v in request_context.cache.items() if k != "prompt_usage"}
+                        self.context_checkpoint.emit(checkpoint)
                 else:
                     try:
                         model_name = str(self.llm_config.get("model", "") or "gpt-4")
@@ -3318,6 +3599,16 @@ class OpenAIChatWorker(QThread):
             except Exception as exc:
                 logger.warning(f"回合快照保存失败：{exc}")
 
+    def _attach_model_meta(self, msg):
+        """给 assistant 消息补全模型元数据（model_name / config_id / provider_name）。"""
+        if self._cached_model_name and not msg.get("model_name"):
+            msg["model_name"] = self._cached_model_name
+        if self._cached_config_id:
+            msg["config_id"] = self._cached_config_id
+        if self._cached_provider_name:
+            msg["provider_name"] = self._cached_provider_name
+        return msg
+
     def _make_assistant_msg(self, content, model_name, reasoning_content, timestamp):
         """构建 assistant 消息 dict（消除 3 处重复构造）"""
         # ts_ms：毫秒级时间戳。timestamp 只有秒级精度，同轮内连发的多条
@@ -3338,6 +3629,7 @@ class OpenAIChatWorker(QThread):
             msg["reasoning_content"] = reasoning_content
         if model_name:
             msg["model_name"] = model_name
+        self._attach_model_meta(msg)
         return msg
 
     @staticmethod
@@ -3490,6 +3782,7 @@ class OpenAIChatWorker(QThread):
                     asst_msg["reasoning_content"] = reasoning_content
                 if has_model_name:
                     asst_msg["model_name"] = model_name
+                self._attach_model_meta(asst_msg)
                 # ⚠️ tool_calls assistant 也要落盘本次 API 调用耗时（含 thinking）：
                 # 纯文本回复走 _make_assistant_msg 已带 elapsed_ms，这里漏了
                 # 会导致「思考+决定调工具」的条目在轨迹里耗时为 0 / 拿整轮顶替。
@@ -3523,6 +3816,7 @@ class OpenAIChatWorker(QThread):
                 asst_msg["reasoning_content"] = reasoning_content
             if has_model_name:
                 asst_msg["model_name"] = model_name
+            self._attach_model_meta(asst_msg)
             if tool_call:
                 asst_msg["tool_calls"] = [tool_call]
             _llm_ms = getattr(self, "_last_llm_elapsed_ms", 0.0) or 0.0
@@ -3551,6 +3845,7 @@ class OpenAIChatWorker(QThread):
             empty = {"role": "assistant", "content": [], "timestamp": now_ts}
             if has_model_name:
                 empty["model_name"] = model_name
+            self._attach_model_meta(empty)
             sequence.append(empty)
 
         # ---- Phase 7: token_usage 注入 ----
@@ -5510,7 +5805,13 @@ class OpenAIChatWorker(QThread):
                 return
             wd = None
             try:
-                wd = self.tool_executor.get_workdir()
+                backend = getattr(self.tool_executor, "_backend", None)
+                session_id = str(getattr(self, "session_id", "") or "")
+                get_workdir = getattr(backend, "get_session_workdir", None)
+                if session_id and callable(get_workdir):
+                    wd = get_workdir(session_id)
+                else:
+                    wd = self.tool_executor.get_workdir()
             except Exception:  # noqa: BLE001 - 取不到基准时回退内部默认
                 wd = None
             workdir = Path(wd) if wd else None
@@ -5553,7 +5854,9 @@ class OpenAIChatWorker(QThread):
 
         from app.plugins.contracts.hook_policy import PreToolUseEvent
 
-        is_team = _check_team_member(getattr(self.tool_executor, "_backend", None))
+        is_team = _check_team_member(
+            getattr(self.tool_executor, "_backend", None), str(getattr(self, "session_id", "") or "")
+        )
         # Hook 参与级别：按 hook policy 插件判定 PreToolUse / PostToolUse 是否触发。
         # 默认 AllHookPolicy 触发全部（兼容原 HookPolicy.ALL）；
         # NONE / tool_only 插件可声明更精细的过滤。
@@ -5591,6 +5894,9 @@ class OpenAIChatWorker(QThread):
                     "current_role": "primary",
                     "is_subagent_call": False,
                     "is_team_member": is_team,
+                    # [并发] 调用方会话归属：共享 ToolExecutor 的实例级 _session_id 由
+                    # UI 切会话驱动，并发会话下会指向窗口当前会话（文件记录/hook 串台）。
+                    "session_id": str(getattr(self, "session_id", "") or ""),
                 },
             )
         except Exception as e:

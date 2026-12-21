@@ -70,11 +70,11 @@ def _unified_snapshot_key(
                 budget_tokens = 0
         if budget_tokens <= 0:
             try:
-                cb = getattr(
-                    getattr(getattr(backend, "chat_engine", None), "_conversation_core", None),
-                    "context_builder",
-                    None,
-                )
+                sid = str(getattr(session, "session_id", "") or "")
+                runner_getter = getattr(backend, "session_runner", None)
+                runner = runner_getter(sid) if sid and callable(runner_getter) else None
+                engine = getattr(runner, "engine", None) or getattr(backend, "chat_engine", None)
+                cb = getattr(getattr(engine, "_conversation_core", None), "context_builder", None)
                 if cb is not None:
                     budget_tokens = int(cb.get_context_budget(llm_config))
             except Exception:
@@ -83,7 +83,10 @@ def _unified_snapshot_key(
         api_message_count = int(getattr(session, "last_api_message_count", 0) or 0)
     if tools_key is None and backend is not None:
         try:
-            engine = getattr(backend, "chat_engine", None)
+            sid = str(getattr(session, "session_id", "") or "")
+            runner_getter = getattr(backend, "session_runner", None)
+            runner = runner_getter(sid) if sid and callable(runner_getter) else None
+            engine = getattr(runner, "engine", None) or getattr(backend, "chat_engine", None)
             get_tools_key = getattr(engine, "_tools_snapshot_key", None)
             if callable(get_tools_key):
                 tools_key = get_tools_key(str(getattr(session, "session_id", "") or ""))

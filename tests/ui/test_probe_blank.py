@@ -37,7 +37,7 @@ def test_target_blank(ui_app, qtbot):
             assert registry.load_plugin("system-browser", plugin_path)
         sidebar = ui_app["tm"].findChild(TabPanel)
         sidebar._on_ui_plugin_clicked("browser")
-        from ui_plugin_system_browser.browser_window import _get_current_card
+        from ui_plugin_system_browser.browser_window import _get_current_card, browser_cards
         card = _get_current_card()
         assert card is not None
         view = card._current_view()
@@ -46,22 +46,22 @@ def test_target_blank(ui_app, qtbot):
         card.handle_browser_command(f"http://127.0.0.1:{port}/")
         qtbot.wait(2000)
         servo = view.focusProxy() or view
-        print("start:", view.url().toString(), "tabs:", len(card._views))
+        print("start:", view.url().toString(), "tabs:", len(browser_cards()))
         # 点击 target=_blank 链接
         qtbot.mouseClick(servo, Qt.LeftButton, pos=QPoint(50, 30))
         qtbot.wait(1500)
-        print("after blank click: url=", view.url().toString(), "tabs=", len(card._views), "opened=", opened)
+        print("after blank click: url=", view.url().toString(), "tabs=", len(browser_cards()), "opened=", opened)
         # 点击同页链接
         qtbot.mouseClick(servo, Qt.LeftButton, pos=QPoint(50, 90))
         qtbot.wait(1500)
-        print("after self click: url=", view.url().toString(), "tabs=", len(card._views), "opened=", opened)
+        print("after self click: url=", view.url().toString(), "tabs=", len(browser_cards()), "opened=", opened)
         # window.open 走同一条 request_create_new 路径
         card.handle_browser_command(f"http://127.0.0.1:{port}/")
         qtbot.wait(1500)
         opened.clear()
         view.page().runJavaScript("window.open('/target')")
         qtbot.wait(1200)
-        print("after window.open: tabs=", len(card._views), "opened=", opened)
+        print("after window.open: tabs=", len(browser_cards()), "opened=", opened)
         print("stderr:", servo._stderr[-800:])
     finally:
         server.shutdown()

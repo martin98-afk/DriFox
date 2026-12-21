@@ -13,6 +13,7 @@ API 调用重试辅助工具
 
 import random
 import time
+from email.utils import parsedate_to_datetime
 from functools import wraps
 from typing import Any, Callable, Optional
 
@@ -126,6 +127,38 @@ def get_error_type_name(e: Exception) -> str:
 # 可达 22 小时（5*2^14），调用方视角等同于永久卡死；封顶后最坏总时长可控。
 MAX_RETRY_DELAY_SECONDS = 30.0
 
+
+def _retry_after_seconds(e: Exception, *, now: Optional[float] = None) -> Optional[float]:
+    """Read a valid Retry-After header as seconds or an HTTP date."""
+    response = getattr(e, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            return None
+        return max(0.0, retry_at.timestamp() - (time.time() if now is None else now))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _bounded_retry_after(e: Exception, max_delay: float = MAX_RETRY_DELAY_SECONDS) -> Optional[float]:
+    delay = _retry_after_seconds(e)
+    if delay is None:
+        return None
+    return min(delay, max(0.0, max_delay))
+
 def get_retry_delay(
         e: Exception,
         attempt: int,
@@ -144,6 +177,10 @@ def get_retry_delay(
     Returns:
         延迟秒数
     """
+    retry_after = _bounded_retry_after(e, max_delay)
+    if retry_after is not None:
+        return retry_after
+
     if _HAS_ERROR_CLASSIFIER:
         classified = classify_error(e)
         if classified:
@@ -213,12 +250,15 @@ def retry_on_api_error(
 
                     if attempt < max_retries - 1:
                         # 使用智能延迟计算
-                        wait_time = get_retry_delay(
-                            e, attempt, retry_delay
-                        ) * backoff_multiplier
-
-                        # 添加随机抖动
-                        wait_time = wait_time * (0.5 + random.random() * 0.5)
+                        retry_after = _bounded_retry_after(e)
+                        wait_time = (
+                            retry_after
+                            if retry_after is not None
+                            else get_retry_delay(e, attempt, retry_delay) * backoff_multiplier
+                        )
+                        if retry_after is None:
+                            # 本地指数退避加入抖动，服务端给出的 Retry-After 则原样遵守。
+                            wait_time = wait_time * (0.5 + random.random() * 0.5)
 
                         error_type = get_error_type_name(e)
                         logger.warning(
@@ -297,10 +337,12 @@ def create_api_call_with_retry(
                         raise
 
             if attempt < max_retries - 1:
-                wait_time = get_retry_delay(e, attempt, retry_delay)
+                retry_after = _bounded_retry_after(e)
+                wait_time = retry_after if retry_after is not None else get_retry_delay(e, attempt, retry_delay)
 
-                # 添加随机抖动
-                wait_time = wait_time * (0.5 + random.random() * 0.5)
+                if retry_after is None:
+                    # 本地指数退避加入抖动，服务端给出的 Retry-After 则原样遵守。
+                    wait_time = wait_time * (0.5 + random.random() * 0.5)
 
                 error_type = get_error_type_name(e)
                 logger.warning(

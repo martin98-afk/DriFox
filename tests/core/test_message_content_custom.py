@@ -1,7 +1,58 @@
 # -*- coding: utf-8 -*-
 """message_content custom 块测试"""
 
-from app.core.conversation.message_content import ensure_content_blocks, content_to_markdown, messages_to_api
+from app.core.conversation.message_content import (
+    content_to_markdown,
+    ensure_content_blocks,
+    group_messages_for_display,
+    messages_to_api,
+)
+
+
+def test_compaction_checkpoint_is_a_render_only_expandable_history_card():
+    messages = [{"role": "user", "content": "接着做"}]
+    batches = group_messages_for_display(
+        messages,
+        compaction_cache={
+            "active": True,
+            "summary_message": {"content": "目标：完成上下文压缩\n待办：补充测试"},
+        },
+    )
+
+    assert batches[0][0]["_compaction_record"] is True
+    assert batches[0][0]["role"] == "assistant"
+    assert "<details" in batches[0][0]["content"]
+    assert "目标：完成上下文压缩" in batches[0][0]["content"]
+    assert messages == [{"role": "user", "content": "接着做"}]
+
+
+def test_inactive_compaction_checkpoint_adds_no_history_card():
+    batches = group_messages_for_display(
+        [{"role": "user", "content": "hello"}],
+        compaction_cache={"active": False, "summary_message": {"content": "old summary"}},
+    )
+
+    assert len(batches) == 1
+    assert batches[0][0]["content"] == "hello"
+
+
+def test_compaction_record_distinguishes_summary_and_physical_tool_clips():
+    batches = group_messages_for_display(
+        [{"role": "user", "content": "继续"}],
+        compaction_cache={
+            "active": True,
+            "summary_message": {"content": "模型保留的目标"},
+            "state": {"summarized_count": 4, "note": "会话压缩 · 模型摘要"},
+            "clips": {"limits": [[3, 100], [5, 200]]},
+            "pipeline_stats": [{"label": "工具结果截断", "saved_tokens": 300, "note": "按预算保留"}],
+        },
+    )
+
+    content = batches[0][0]["content"]
+    assert "模型摘要" in content
+    assert "截断 2 个工具结果" in content
+    assert "处理步骤" in content
+    assert "节省 300 tokens" in content
 
 
 def test_tool_call_reasoning_content_is_preserved_when_explicitly_empty():
@@ -95,6 +146,7 @@ def test_content_to_markdown_fallback_for_unregistered_type():
     md = content_to_markdown(blocks)
     assert "unknown" in md
 
+
 def test_large_tool_preview_preserves_complete_json_values_inside_first_field():
     import orjson
 
@@ -107,14 +159,14 @@ def test_large_tool_preview_preserves_complete_json_values_inside_first_field():
         preview = _safe_truncate_json_array_or_object(encoded, limit)
         assert len(preview) <= limit
         visible = orjson.loads(preview).get("rows", [])
-        assert visible == data["rows"][:len(visible)]
+        assert visible == data["rows"][: len(visible)]
     block = {"type": "tool_result", "name": "bulk", "arguments": {"payload": data}, "result": "结果"}
     protocol = content_to_markdown([block])
     args_line = next(line for line in protocol.splitlines() if line.startswith("args: "))
     visible = orjson.loads(args_line[6:])["payload"]["rows"]
     assert 0 < len(visible) < len(data["rows"])
-    assert visible == data["rows"][:len(visible)] and len(data["rows"]) == 5000
-    assert _safe_truncate_json_array_or_object('[1,2,333]', 5) == '[1,2]'
+    assert visible == data["rows"][: len(visible)] and len(data["rows"]) == 5000
+    assert _safe_truncate_json_array_or_object("[1,2,333]", 5) == "[1,2]"
 
 
 def test_tool_preview_orders_short_fields_without_formatting_the_only_container():

@@ -14,7 +14,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QEventLoop, QThread, QTimer
+from PyQt5.QtCore import QEventLoop, QThread, QTimer, pyqtSignal
 
 from app.core.conversation.agent import PermissionResolver
 from app.core.conversation.chat_session import (
@@ -29,6 +29,7 @@ from app.core.engines.base import BaseEngine
 from app.core.conversation.message_content import content_to_text
 from app.core.infra.token_estimator import (
     blend_calibration,
+    count_messages_tokens,
     count_tools_tokens,
     per_message_tokens,
     resolve_calibration,
@@ -146,6 +147,7 @@ class UIEngine(BaseEngine):
         self._adapter.retry_resolved.connect(lambda: self._emit("retry_resolved"))
         self._adapter.stream_started.connect(lambda: self._emit("stream_started"))
         self._adapter.context_updated.connect(lambda tc, lim, fa=False: self._emit("context_updated", tc, lim, fa))
+        self._adapter.context_checkpoint.connect(lambda checkpoint: self._emit("context_checkpoint", checkpoint))
 
         # 调用父类构造
         super().__init__(self._conversation_core, self._conversation_executor)
@@ -258,10 +260,34 @@ class UIEngine(BaseEngine):
         if self._backend is not None:
             controller = getattr(self._backend, "tool_permission_controller", None)
 
+        # 会话级团队角色（metadata.agent）：成员会话的权限属于会话自身，不能依赖
+        # 窗口级 controller 的 active 层——同窗口其它会话绑定/切换角色会覆盖它，
+        # 让后台运行中的会话（建团开成员会话时尤甚）工具短暂被误禁。
+        session_role = ""
+        try:
+            from app.core.team.team_manager import session_agent
+
+            _sess = self._session_manager.get_current_session() if self._session_manager is not None else None
+            if _sess is not None:
+                session_role = str(session_agent(_sess) or "")
+        except Exception:
+            session_role = ""
+
         policies: Dict[str, str] = {}
+        use_controller_layer = False
         if controller is not None:
-            toggles = controller.get_toggles()
-            behavior = controller.get_behavior()
+            active_agent = str(controller.get_active_agent_name() or "")
+            engine_role = str(self._current_agent or "")
+            # 窗口 controller 的 active 层属于当前绑定会话：与引擎角色一致或处于
+            # 用户模式（无激活角色，active==user 偏好）时可用；否则退回用户偏好层。
+            use_controller_layer = (not active_agent) or active_agent == engine_role
+            if use_controller_layer:
+                toggles = controller.get_toggles()
+                behavior = controller.get_behavior()
+            else:
+                toggles = controller.get_user_toggles()
+                behavior = controller.get_user_behavior()
+                policies = controller.get_user_tool_policies()
         else:
             # 兜底：全局 Settings（API 模式等无 controller 的场景）
             from app.utils.config import Settings
@@ -276,13 +302,23 @@ class UIEngine(BaseEngine):
             # per-tool 关闭策略优先，缺失回退全局 behavior（ask/deny 由 INTERACTIVE 策略驱动对话框）
             from app.core.tools.tool_permission_controller import resolve_tool_off_policy
 
-            policy = resolve_tool_off_policy(check_name, controller, policies, behavior)
+            policy = resolve_tool_off_policy(
+                check_name,
+                controller if use_controller_layer else None,
+                policies,
+                behavior,
+            )
             logger.info(f"[ToolToggle] tool={tool_name} check_name={check_name} enabled=False policy={policy}")
             return policy
         # ★ T28：UI 显式开启（用户调整过该工具）→ UI 为准，放行（跳过模板 deny）
         # 与子智能体 _check_ui_tool_permission 语义一致："UI 覆盖模板"
         # 本地同名工具的显式开启不能代替 MCP 工具的角色授权。
-        if controller is not None and check_name == tool_name and controller.is_user_modified(check_name):
+        if (
+            controller is not None
+            and use_controller_layer
+            and check_name == tool_name
+            and controller.is_user_modified(check_name)
+        ):
             logger.debug(f"[ToolToggle] tool={tool_name} 用户显式开启，放行（覆盖模板）")
             return "allow"
         # ========== 工具开关过滤结束 ==========
@@ -296,8 +332,11 @@ class UIEngine(BaseEngine):
         # UI 开关(user toggles)控制，不再受 _current_agent(团队角色 /
         # UI 切换角色)的 permission 模板限制——否则恢复后执行行为与
         # agent 激活期间一致，用户感觉"权限控制没生效"。
-        if controller is not None and not controller.is_agent_active():
-            return "allow"
+        # 例外：团队会话自带角色（session_role 非空）→ 始终按本会话角色模板判定，
+        # 不受窗口 controller 当前激活角色/用户模式切换影响。
+        if not session_role and controller is not None:
+            if not controller.is_agent_active() or not use_controller_layer:
+                return "allow"
 
         try:
             agent = agent_manager.get_agent(self._current_agent)
@@ -439,15 +478,24 @@ class UIEngine(BaseEngine):
         本身也变了，缓存段本来就会断）。
         """
         in_team = False
-        builtin_tools = getattr(self._tool_executor, "_builtin_tools", None) if self._tool_executor else None
-        window_id = getattr(builtin_tools, "_team_window_id", "") if builtin_tools else ""
-        if window_id:
+        sid_key = str(session_id or "")
+        if sid_key:
             try:
                 from app.core.team.team_manager import TeamManager
 
-                in_team = TeamManager.get_instance().is_team_member(window_id)
+                in_team = TeamManager.get_instance().is_team_member(sid_key)
             except Exception:
-                pass
+                in_team = False
+        if not in_team:
+            builtin_tools = getattr(self._tool_executor, "_builtin_tools", None) if self._tool_executor else None
+            window_id = getattr(builtin_tools, "_team_window_id", "") if builtin_tools else ""
+            if window_id:
+                try:
+                    from app.core.team.team_manager import TeamManager
+
+                    in_team = TeamManager.get_instance().is_team_member(window_id)
+                except Exception:
+                    pass
         return (session_id, self._current_agent or "", bool(in_team))
 
     def _aggregate_tools(self, session_id: str) -> List[Dict]:
@@ -517,7 +565,7 @@ class UIEngine(BaseEngine):
 
         # 上一轮的排队信号在本轮预处理的嵌套事件循环中也可能送达。
         self._callback_token = None
-        llm_config = self._get_model_config()
+        llm_config = kwargs.pop("_llm_config", None) or self._get_model_config()
         if not llm_config:
             logger.error("[ChatEngine] No LLM config available")
             self._emit("error", "配置无效，请检查模型设置")
@@ -536,19 +584,23 @@ class UIEngine(BaseEngine):
 
         # ---- 提取 hook_event 标记（团队任务邮件等），写入 session 消息时打标 ----
         hook_event = kwargs.pop("_hook_event", None)
+        delivery_id = kwargs.pop("_delivery_id", None)
+        hook_injected = kwargs.pop("_hook_injected", False)
 
         # ---- 提取 ephemeral 标记（交接自动继续等系统触发：不写 session、不渲染气泡）----
         _ephemeral = bool(kwargs.pop("_ephemeral", False))
         internal = kwargs.pop("_session_input", None) if _ephemeral else None
 
         # ---- 主线程准备 context（无 I/O，纯数据组装） ----
+        _session_id = session.session_id if session else ""
+        get_session_workdir = getattr(self._backend, "get_session_workdir", None) if self._backend else None
         _window_workdir = (
-            self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None
+            get_session_workdir(_session_id)
+            if _session_id and callable(get_session_workdir)
+            else (self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None)
         )
         if not _window_workdir:
             _window_workdir = os.getcwd()
-
-        _session_id = session.session_id if session else ""
         hook_mgr = getattr(self._backend, "hook_manager", None) if self._backend else None
 
         # 预构建 hook context dicts（主线程，快速；实际 hook 执行在 worker 线程）
@@ -561,7 +613,7 @@ class UIEngine(BaseEngine):
             worktree_ctx = {}
             try:
                 if self._backend:
-                    worktree_ctx = self._backend._build_worktree_context_dict() or {}
+                    worktree_ctx = self._backend._build_worktree_context_dict(_session_id) or {}
             except Exception:
                 pass
             # ⚠️ metadata.pop 必须在主线程（避免与 worker 线程竞态）
@@ -606,6 +658,8 @@ class UIEngine(BaseEngine):
             tool_executor=self._tool_executor,
             tools_provider=self.get_session_tools_schema,
             hook_event=hook_event,
+            delivery_id=delivery_id,
+            hook_injected=hook_injected,
             image_attachments=_image_attachments,
             input_attachments=_input_attachments,
             turn_id=kwargs.pop("_turn_id", None),
@@ -622,6 +676,13 @@ class UIEngine(BaseEngine):
         loop = QEventLoop()
         pending = (worker, loop)
         self._presend = pending
+
+        # 用户问题在后台预处理期间就已写入会话，不能等网络响应才保存。
+        def on_user_added():
+            if self._presend is pending and self.get_current_session() is session:
+                self._emit("user_added", session)
+
+        worker.user_added.connect(on_user_added)
         self._presend_workers.add(worker)
 
         def release_worker():
@@ -737,14 +798,20 @@ class UIEngine(BaseEngine):
                     # （否则 ProjectNotesHook 等依赖 project_root/project_name 的 hook 会拿到空值）
                     extra_context: Dict[str, Any] = {}
                     try:
-                        if self._tool_executor and hasattr(self._tool_executor, "get_workdir"):
+                        sid = str(getattr(session, "session_id", "") or "")
+                        get_workdir = getattr(self._backend, "get_session_workdir", None) if self._backend else None
+                        if sid and callable(get_workdir):
+                            extra_context["project_root"] = get_workdir(sid) or ""
+                        elif self._tool_executor and hasattr(self._tool_executor, "get_workdir"):
                             extra_context["project_root"] = self._tool_executor.get_workdir() or ""
-                        if self._backend and hasattr(self._backend, "current_project"):
+                        get_project = getattr(self._backend, "get_session_project", None) if self._backend else None
+                        if sid and callable(get_project):
+                            extra_context["project_name"] = get_project(sid) or ""
+                        elif self._backend and hasattr(self._backend, "current_project"):
                             extra_context["project_name"] = self._backend.current_project or ""
                         # session_id 必须透传：assistant_hub 等插件按它解析会话级助手，
                         # 缺了会按主助手构建；而本方法会把结果缓存回 session.system_prompt，
                         # 后续 build_messages 命中缓存 → 选中的助手身份被主助手顶掉。
-                        sid = str(getattr(session, "session_id", "") or "")
                         if sid:
                             extra_context["session_id"] = sid
                     except Exception:
@@ -784,15 +851,9 @@ class UIEngine(BaseEngine):
             except Exception as exc:
                 logger.debug(f"[UIEngine] 上下文预算解析失败，使用内置预算: {type(exc).__name__}")
 
-        reported_tokens = None
-        if project_request and api_prompt_tokens > 0 and from_api is not False:
-            # API 用量含系统提示和工具 schema。ContextPipeline 会在 resolver 预算中
-            # 扣除这两项后再用历史消息用量判断压缩线。
-            reported_tokens = api_prompt_tokens
-            if 0 < api_message_count <= len(session.messages):
-                reported_tokens += sum(
-                    per_message_tokens(message, model) for message in session.messages[api_message_count:]
-                )
+        if api_message_count > len(session.messages):
+            # 撤回或分支已越过上次请求的计量边界。
+            api_prompt_tokens = 0
         tools_key = self._tools_snapshot_key(str(getattr(session, "session_id", "") or ""))
 
         # [PERF] 快照级缓存：键含消息版本/模型/权威值/系统提示/预算，命中即返回拷贝。
@@ -861,9 +922,16 @@ class UIEngine(BaseEngine):
 
         checkpoint = getattr(session, "compaction_cache", {}) or {}
         history = session.messages
+        reported_tokens = None
         if project_request:
             from app.core.context.request import request_history
 
+            if api_prompt_tokens > 0 and from_api is not False:
+                # 复用请求侧的增量算法，避免本地校准系数让圆环和自动压缩判断各用一个值。
+                reported_tokens = api_prompt_tokens
+                if api_message_count > 0:
+                    delta_messages = request_history(history[api_message_count:])
+                    reported_tokens += count_messages_tokens(delta_messages, model=model)
             history = request_history(history)
         _ui_view = ContextPipeline().project_for_ui(
             history,
@@ -872,6 +940,7 @@ class UIEngine(BaseEngine):
             cache=checkpoint if project_request else None,
             tools_tokens=tools_tokens,
             reported_tokens=reported_tokens,
+            replay_only=project_request,
         )
         _projected = _ui_view.messages
         pruned_tokens = sum(s.saved_tokens for s in _ui_view.stats if not s.skipped)
@@ -951,12 +1020,12 @@ class UIEngine(BaseEngine):
         if api_prompt_tokens > 0 and from_api is not False:
             current_msg_count = len(session.messages)
             if api_message_count > 0 and current_msg_count > api_message_count:
-                # 上次 API 调用后新增了消息：API 精确值 + 新增消息估算
-                # 性能优化（O-01）：per_message_tokens 累加，避免临时列表+缓存 MISS
-                # 新增部分同样按校准因子缩放，与总量口径一致。
-                new_msgs = session.messages[api_message_count:]
-                delta = sum(per_message_tokens(m, model, ratio) for m in new_msgs)
-                used_tokens = api_prompt_tokens + int(delta * calibration)
+                if reported_tokens is not None:
+                    used_tokens = reported_tokens
+                else:
+                    new_msgs = session.messages[api_message_count:]
+                    delta = sum(per_message_tokens(m, model, ratio) for m in new_msgs)
+                    used_tokens = api_prompt_tokens + int(delta * calibration)
             else:
                 used_tokens = api_prompt_tokens
                 # 同覆盖校准：消息数与上次 API 调用**完全一致**时，本地估算与 API
@@ -1063,16 +1132,28 @@ class UIEngine(BaseEngine):
     ):
         """启动 Worker（委托 ConversationExecutor + UIConversationAdapter）"""
         token = self._callback_token = object()
+        origin = self.get_current_session()
 
-        def bind(callback):
+        def bind(name, callback):
             def deliver(*args):
-                if self._callback_token is token:
-                    callback(*args)
+                if self._callback_token is not token:
+                    return
+                # 会话已切换时，旧请求的片段、完整回复和用量均不得写入当前会话。
+                if name in (
+                    "context_updated",
+                    "context_checkpoint",
+                    "content_received",
+                    "reasoning_content_received",
+                    "messages_updated",
+                ):
+                    if self.get_current_session() is not origin:
+                        return
+                callback(*args)
 
             return deliver
 
         # Qt 已投递的信号在 disconnect 后仍可能送达；每轮 UI 回调绑定发起它的请求。
-        callbacks = {name: bind(callback) for name, callback in self._adapter.get_callbacks().items()}
+        callbacks = {name: bind(name, callback) for name, callback in self._adapter.get_callbacks().items()}
         # ⚠️ stream_started 由 executor.execute() 统一发射（执行 callbacks 里的
         # adapter 回调 → 本类 _emit → 各消费者）。这里**不能再补发一次**：
         # 2026-05 重构后两处各发一次 → 双信号 → agent_trace 每轮多出 2 条
@@ -1156,8 +1237,11 @@ class UIEngine(BaseEngine):
                         break
 
         # 多窗口隔离：使用当前窗口的工作目录
+        get_session_workdir = getattr(self._backend, "get_session_workdir", None) if self._backend else None
         project_root = (
-            self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None
+            get_session_workdir(session_id)
+            if session_id and callable(get_session_workdir)
+            else (self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None)
         )
         if not project_root:
             project_root = os.getcwd()
@@ -1222,6 +1306,8 @@ class _PreSendWorker(QThread):
     期间可继续处理 UI 事件（绘制、鼠标、定时器）。
     """
 
+    user_added = pyqtSignal()
+
     def __init__(
         self,
         *,
@@ -1243,6 +1329,8 @@ class _PreSendWorker(QThread):
         image_attachments: list | None = None,
         input_attachments: list | None = None,
         turn_id: str | None = None,
+        delivery_id: str | None = None,
+        hook_injected: bool = False,
         raw_input_text: str | None = None,
         ephemeral: bool = False,
     ):
@@ -1267,6 +1355,8 @@ class _PreSendWorker(QThread):
         self._image_attachments = image_attachments
         self._input_attachments = input_attachments
         self._turn_id = turn_id
+        self._delivery_id = delivery_id
+        self._hook_injected = hook_injected
         self._raw_input_text = raw_input_text
         self._ephemeral = ephemeral
 
@@ -1324,13 +1414,17 @@ class _PreSendWorker(QThread):
                     if r.success and r.output:
                         _inject_hook_to_session(inject_to_session, event_name, r.output, r.status_message)
 
-        # ---- 1. UserPromptSubmit hooks ----
-        _trigger_and_inject("UserPromptSubmit", self._user_prompt_ctx, session)
+        # 可靠内部投递（子代理完成/进展、其它 session.send hook）已经由
+        # 生产端完成上下文分类。它不能再次触发用户输入 hooks，否则会把
+        # 系统通知当成用户发言，产生额外 hook 消息甚至再次注入子代理。
+        if not self._hook_injected:
+            # ---- 1. UserPromptSubmit hooks ----
+            _trigger_and_inject("UserPromptSubmit", self._user_prompt_ctx, session)
 
-        # ---- 2. PreUserMessage hooks ----
-        if self.isInterruptionRequested():
-            return
-        _trigger_and_inject("PreUserMessage", self._pre_user_ctx, session)
+            # ---- 2. PreUserMessage hooks ----
+            if self.isInterruptionRequested():
+                return
+            _trigger_and_inject("PreUserMessage", self._pre_user_ctx, session)
 
         # ---- 3. 添加用户消息 ----
         with self._lock:
@@ -1341,18 +1435,32 @@ class _PreSendWorker(QThread):
                 _add_kwargs["_turn_id"] = self._turn_id
             if self._hook_event:
                 _add_kwargs["_hook_event"] = self._hook_event
+            if isinstance(self._delivery_id, str) and self._delivery_id:
+                _add_kwargs["_delivery_id"] = self._delivery_id
+            if self._hook_injected:
+                _add_kwargs["_hook_injected"] = True
             if self._image_attachments:
                 _add_kwargs["_image_attachments"] = self._image_attachments
             if self._input_attachments:
                 _add_kwargs["_input_attachments"] = self._input_attachments
             if self._raw_input_text is not None:
                 _add_kwargs["_raw_input_text"] = self._raw_input_text
-            if not self._ephemeral:
+            duplicate_delivery = False
+            if self._hook_injected and isinstance(self._delivery_id, str) and self._delivery_id:
+                duplicate_delivery = any(
+                    isinstance(message, dict)
+                    and message.get("_delivery_id") == self._delivery_id
+                    and message.get("_hook_injected") is True
+                    for message in session.messages
+                )
+            if not self._ephemeral and not duplicate_delivery:
                 # 交接自动继续等系统触发：消息只进本轮请求，不写 session（不渲染、不进历史）
                 session.add_user_message(content=self._content_to_store, **_add_kwargs)
+                self.user_added.emit()
 
         # ---- 4. PostUserMessage hooks ----
-        _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
+        if not self._hook_injected:
+            _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
 
         # ---- 5. build_messages ----
         if self.isInterruptionRequested():

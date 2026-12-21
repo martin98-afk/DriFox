@@ -10,6 +10,7 @@ from PyQt5.QtCore import QEventLoop, QLockFile
 
 def run_oneshot(backend, args):
     from app.core.conversation.chat_session import ChatSession
+    from app.plugins.contracts.storage import SessionStreamCapability
 
     prompt = args.oneshot
     validator = None
@@ -58,7 +59,32 @@ def run_oneshot(backend, args):
         if args.jsonl:
             print(json.dumps({"type": kind, "session_id": sid, **values}), file=args.output, flush=True)
 
+    journal = isinstance(storage, SessionStreamCapability)
+
+    def persist():
+        nonlocal error
+        data = {**record, **session.to_dict(consolidated=False)}
+        data["worktree_path"] = str(Path(args.workdir or ".").resolve())
+        if not storage.save(data):
+            error = error or "保存会话失败"
+
+    def updated(messages):
+        session.set_messages(messages, preserve_compaction=True)
+        if journal:
+            persist()
+
+    def append_piece(field, piece):
+        nonlocal error
+        if journal and piece and not storage.append_stream_part(sid, field, piece, "", ""):
+            error = error or "保存流式消息失败"
+
+    def reasoning(piece):
+        append_piece("reasoning_content", piece)
+        if not machine:
+            print(piece, end="", file=sys.stderr)
+
     def content(chunk):
+        append_piece("content", chunk)
         chunks.append(chunk)
         event("text.delta", text=chunk)
         if not machine:
@@ -88,8 +114,9 @@ def run_oneshot(backend, args):
 
     backend.set_all_callbacks({
         "content_received": content,
-        "reasoning_content_received": lambda text: None if machine else print(text, end="", file=sys.stderr),
-        "messages_updated": lambda messages: session.set_messages(messages, preserve_compaction=True),
+        "reasoning_content_received": reasoning,
+        "user_added": lambda _: persist() if journal else None,
+        "messages_updated": updated,
         "tool_call_started": tool_started,
         "tool_result_received": tool_finished,
         "stream_finished": done,
@@ -107,10 +134,7 @@ def run_oneshot(backend, args):
             validator.validate(json.loads(final))
         except Exception as exc:
             error = f"最终输出不符合 JSON Schema：{exc}"
-    data = {**record, **session.to_dict()}
-    data["worktree_path"] = str(Path(args.workdir or ".").resolve())
-    if not storage.save(data):
-        error = error or "保存会话失败"
+    persist()
     if error:
         event("turn.failed", error=error)
     else:

@@ -1,0 +1,436 @@
+"""真实 SQLite 消息日志的跨连接恢复、原子提交和历史操作。"""
+
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from app.core.store import message_log
+from app.core.store.serde import serialize
+from app.core.store.session_store import SessionStore
+from app.utils.db_manager import DatabaseManager
+from app.utils.history_manager import HistoryManager
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
+    instance = SessionStore(str(tmp_path))
+    assert instance.is_initialized
+    yield instance
+    instance.close()
+
+
+def history(store, monkeypatch, tmp_path):
+    from app.utils import history_manager
+
+    monkeypatch.setattr(history_manager, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("LLM_SESSION_SQLITE", "0")
+    hm = HistoryManager()
+    hm._session_store = store
+    hm._use_sqlite = True
+    return hm
+
+
+def test_edit_delete_undo_truncate_and_duplicate_positions(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    original = [{"role": "user", "content": str(i), "_turn_id": str(i)} for i in range(10)]
+    original[1]["arguments"] = {"key": "第一个"}
+    original[2]["arguments"] = {"key": "第二个"}
+    original.append(dict(original[-1]))
+    record = {"session_id": "s", "messages": original}
+    assert repo.save(record)
+    before = conn.execute("SELECT digest, body FROM session_message_objects").fetchall()
+    assert len(before) == 10
+    assert repo.save(record)
+    assert conn.execute("SELECT count(*) FROM session_message_events").fetchone()[0] == 1
+
+    edited = [dict(m) for m in original]
+    edited[4]["content"] = "中部编辑"
+    record["messages"] = edited
+    assert repo.save(record)
+    assert repo.get("s")["messages"][4]["content"] == "中部编辑"
+    assert tuple(
+        conn.execute("SELECT position, removed, length(refs) FROM session_message_events WHERE revision=2").fetchone()
+    ) == (4, 1, 32)
+    light = repo.get("s")["messages"]
+    removed = light.pop(1)
+    record["messages"] = light
+    assert repo.save(record)
+    assert repo.get_full_messages("s")[1]["arguments"] == {"key": "第二个"}
+    assert repo.get("s")["messages"][1]["_x_idx"] == 1
+    light.insert(1, removed)
+    assert repo.save(record)
+    assert repo.get_full_messages("s")[1]["arguments"] == {"key": "第一个"}
+    assert repo.get_full_messages("s")[2]["arguments"] == {"key": "第二个"}
+    for target in [edited, edited[:4], [], original]:
+        assert repo.save({"session_id": "s", "messages": target})
+        assert [m["_turn_id"] for m in repo.get_full_messages("s")] == [m["_turn_id"] for m in target]
+    assert set(before) <= set(conn.execute("SELECT digest, body FROM session_message_objects"))
+    assert conn.execute("SELECT count(*) FROM session_message_objects").fetchone()[0] == 11
+    assert repo.get_by_ids(["s"])["s"]["messages"][-1]["content"] == "9"
+    assert repo.get_by_project("默认项目")[0]["messages"][4]["content"] == "4"
+
+
+def test_message_window_reads_only_requested_log_bodies(store, monkeypatch):
+    repo = store.session_repo
+    messages = [{"role": "user", "content": f"message-{index}"} for index in range(20)]
+    assert repo.save({"session_id": "windowed", "messages": messages})
+
+    decoded = []
+    original_deserialize = __import__("app.core.store.message_log", fromlist=["deserialize"]).deserialize
+
+    def recording_deserialize(raw):
+        decoded.append(raw)
+        return original_deserialize(raw)
+
+    monkeypatch.setattr(message_log, "deserialize", recording_deserialize)
+    result = repo.get_message_window("windowed", before_index=20, limit=4)
+
+    assert [message["content"] for message in result["messages"]] == [f"message-{i}" for i in range(16, 20)]
+    assert [message["message_index"] for message in result["messages"]] == list(range(16, 20))
+    assert result["has_more_before"] is True
+    assert result["next_before_index"] == 16
+    assert len(decoded) == 4
+
+
+def test_history_manager_exposes_content_capped_window(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    assert store.session_repo.save(
+        {"session_id": "window-api", "messages": [{"role": "user", "content": "x" * 40} for _ in range(3)]}
+    )
+
+    result = hm.get_session_message_window("window-api", limit=2, content_limit=8)
+
+    assert [item["message_index"] for item in result["messages"]] == [1, 2]
+    assert all(len(item["content"]) == 8 and item["content_truncated"] for item in result["messages"])
+    assert result["has_more_before"]
+    assert result["compaction_cache"] == {}
+
+
+def test_window_ids_distinguish_duplicate_message_occurrences(store):
+    message = {"role": "user", "content": "repeat"}
+    assert store.session_repo.save({"session_id": "window-dupes", "messages": [message, message.copy()]})
+
+    result = store.get_message_window("window-dupes", limit=2)
+
+    assert result["messages"][0]["message_id"] != result["messages"][1]["message_id"]
+
+
+def test_message_window_can_center_on_stable_message_id(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [{"role": "user", "content": f"message-{index}"} for index in range(20)]
+    assert store.session_repo.save({"session_id": "around", "messages": messages})
+    target_id = store.session_repo.get_message_window("around", before_index=11, limit=1)["messages"][0]["message_id"]
+
+    result = hm.get_session_message_window("around", limit=4, message_around_id=target_id)
+
+    assert result["found"] is True
+    assert [message["message_index"] for message in result["messages"]] == [9, 10, 11, 12]
+    assert result["messages"][1]["message_id"] == target_id
+
+
+def test_message_window_rejects_unknown_around_id(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    assert store.session_repo.save({"session_id": "around-missing", "messages": [{"role": "user", "content": "x"}]})
+
+    result = hm.get_session_message_window("around-missing", limit=4, message_around_id="0:deadbeef")
+
+    assert result["found"] is False
+    assert result["messages"] == []
+
+
+def test_legacy_message_window_returns_stable_ids_for_followup_navigation(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [{"role": "user", "content": f"legacy-{index}"} for index in range(6)]
+    assert store.session_repo.save({"session_id": "legacy-around", "messages": messages})
+    with store._db.atomic_write() as conn:
+        conn.execute("UPDATE sessions SET messages=? WHERE session_id=?", (serialize(messages), "legacy-around"))
+
+    first = hm.get_session_message_window("legacy-around", limit=2)
+    target_id = first["messages"][0]["message_id"]
+    centered = hm.get_session_message_window("legacy-around", limit=3, message_around_id=target_id)
+
+    assert centered["found"] is True
+    assert centered["messages"][1]["message_id"] == target_id
+
+
+def test_history_content_search_finds_older_message_and_returns_locator(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "这里记录了独特搜索词 blue-otter-739"},
+        {"role": "user", "content": "last"},
+    ]
+    assert store.session_repo.save({"session_id": "searchable", "messages": messages})
+
+    results = hm.search_session_content("blue-otter-739", session_ids=["searchable"])
+
+    assert len(results) == 1
+    assert results[0]["session_id"] == "searchable"
+    assert results[0]["message_index"] == 1
+    assert results[0]["message_id"] == store.session_repo.get_message_window("searchable", before_index=2, limit=1)[
+        "messages"
+    ][0]["message_id"]
+
+
+def test_history_content_search_walks_older_bounded_pages(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [{"role": "user", "content": f"row-{index}"} for index in range(250)]
+    messages[7] = {"role": "assistant", "content": "the archived needle cobalt-comet-842"}
+    assert store.session_repo.save({"session_id": "search-pages", "messages": messages})
+
+    results = hm.search_session_content("cobalt-comet-842", session_ids=["search-pages"], page_size=40)
+
+    assert len(results) == 1
+    assert results[0]["message_index"] == 7
+    assert "cobalt-comet-842" in results[0]["snippet"]
+
+
+def test_history_content_search_ignores_queries_shorter_than_three_characters(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    assert store.session_repo.save({"session_id": "short-query", "messages": [{"role": "user", "content": "ab"}]})
+
+    assert hm.search_session_content("ab", session_ids=["short-query"]) == []
+
+
+def test_history_content_search_stops_when_cancelled(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    assert store.session_repo.save({"session_id": "cancel-search", "messages": [{"role": "user", "content": "x"}]})
+
+    results = hm.search_session_content("cancellation", session_ids=["cancel-search"], is_cancelled=lambda: True)
+
+    assert results == []
+
+
+def test_busy_hook_display_marker_survives_message_log_reload(store):
+    from app.core.conversation.message_content import group_messages_for_display
+
+    messages = [
+        {"role": "user", "content": "问题", "_turn_id": "turn-1"},
+        {
+            "role": "user",
+            "content": "子代理已完成",
+            "_turn_id": "event-1",
+            "_hook_event": "SubAgentFinished",
+            "_hook_injected": True,
+        },
+        {"role": "assistant", "content": "答复"},
+    ]
+    assert store.save_session({"session_id": "busy-hook", "messages": messages})
+
+    restored = store.get_full_messages("busy-hook")
+
+    assert restored[1]["_hook_injected"] is True
+    assert all(not msg.get("_hook_injected") for batch in group_messages_for_display(restored) for msg in batch)
+
+
+def test_atomic_legacy_migration_rollback_then_retry(store):
+    conn = store._db._conn
+    original = [{"role": "user", "content": "旧记录"}]
+    blob = serialize(original)
+    conn.execute("INSERT INTO sessions(session_id, messages) VALUES(?,?)", ("legacy", blob))
+    conn.commit()
+    assert store.get_session("legacy")["messages"] == original
+    conn.execute("""CREATE TEMP TRIGGER abort_write BEFORE UPDATE ON sessions
+                    BEGIN SELECT RAISE(ABORT,'模拟磁盘故障'); END""")
+    changed = {"session_id": "legacy", "messages": original + [{"role": "assistant", "content": "答复"}]}
+    assert not store.save_session(changed)
+    assert conn.execute("SELECT messages FROM sessions").fetchone()[0] == blob
+    assert conn.execute("SELECT count(*) FROM session_message_events").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM session_message_objects").fetchone()[0] == 0
+    conn.execute("DROP TRIGGER abort_write")
+    assert store.save_session(changed)
+    assert message_log.read_messages(conn, "legacy", 1, 3) == original
+    assert store.get_full_messages("legacy") == changed["messages"]
+
+
+def test_process_exit_without_close_or_flush(tmp_path):
+    # 跳过 Python 清理、Qt 关窗和定时器，另一进程直接从 WAL 恢复。
+    code = """
+import os, sys
+from app.core.store.session_store import SessionStore
+store = SessionStore(sys.argv[1])
+assert store.save_session({"session_id":"s","messages":[{"role":"user","content":"q"}]})
+assert store.append_stream_part("s","reasoning_content","think","m","c")
+assert store.append_stream_part("s","content","one","m","c")
+assert store.append_stream_part("s","content","two","m","c")
+os._exit(0)
+"""
+    assert os.environ["QT_QPA_PLATFORM"] == "offscreen"
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], check=True, cwd=Path(__file__).parents[2], timeout=20)
+    conn = sqlite3.connect(tmp_path / "sessions.db")
+    try:
+        head = message_log.revision(conn.execute("SELECT messages FROM sessions").fetchone()[0])
+        got = message_log.read_messages(conn, "s", head, 3)
+        assert got[0]["content"] == "q"
+        assert got[1]["_partial"] and got[1]["content"] == "onetwo"
+        assert got[1]["reasoning_content"] == "think"
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+
+
+def test_immediate_updates_and_no_writes_on_flush(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [{"role": "user", "content": str(i)} for i in range(16)]
+    hm.save_session(messages, session_id="s")
+    messages[3]["content"] = "新内容"
+    assert hm.update_session_by_id("s", messages)
+    assert hm.append_stream_part("s", "content", "片段", "", "")
+    assert not hm.peek_session_record("s")["messages"]
+    assert hm.get_session_by_session_id("s")["messages"][-1]["content"] == "片段"
+    independent = sqlite3.connect(store._db_path)
+    try:
+        head = message_log.revision(independent.execute("SELECT messages FROM sessions").fetchone()[0])
+        got = message_log.read_messages(independent, "s", head, 3)
+        assert got[3]["content"] == "新内容" and got[-1]["content"] == "片段"
+    finally:
+        independent.close()
+    assert hm._pending_save_session_id is None and hm._save_timer is None
+    changes = store._db._conn.total_changes
+    hm.flush()
+    assert store._db._conn.total_changes == changes
+    assert store._db._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+
+
+def test_retry_isolated_by_session_and_delete_cancels_retry(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(hm, "_retry_later", lambda: None)
+    real = store.save_session
+    monkeypatch.setattr(store, "save_session", lambda r: r["session_id"] == "b" and real(r))
+    with pytest.raises(OSError):
+        hm.save_session([{"role": "user", "content": "a"}], session_id="a")
+    hm.save_session([{"role": "user", "content": "b"}], session_id="b")
+    assert store.get_session("b")["messages"][0]["content"] == "b"
+    assert not hm.append_stream_part("a", "content", "1", "", "")
+    assert not hm.append_stream_part("a", "content", "2", "", "")
+    monkeypatch.setattr(store, "save_session", real)
+    hm._retry_failed_writes()
+    assert store.get_full_messages("a")[-1]["content"] == "12"
+    assert hm.delete_history_by_id("a")
+    hm._retry_failed_writes()
+    for table in ("session_message_events", "session_message_objects", "session_stream_parts"):
+        assert store._db._conn.execute(f"SELECT count(*) FROM {table} WHERE session_id='a'").fetchone()[0] == 0
+    assert store.get_session("b")
+
+
+def test_ui_updates_commit_before_close_and_do_not_duplicate_partial(store, monkeypatch, tmp_path):
+    from app.core.conversation.chat_session import ChatSession, SessionManager
+    from app.main_widget import OpenAIChatToolWindow
+
+    window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    window.session_manager = SessionManager()
+    session = ChatSession()
+    window.session_manager.sessions.append(session)
+    window.session_manager.current_index = 0
+    window.history_manager = history(store, monkeypatch, tmp_path)
+    window._current_session_id = session.session_id
+    window._current_project = "demo"
+    window._window_id = "test"
+    window._team_run_id = ""
+    window._is_destroyed = False
+    window._session_switched = False
+    window._is_streaming = True
+    window._round_model_snapshot = lambda: ("model", "config")
+    window._get_current_worktree_path = lambda: ""
+    window._resolve_session_project_fallback = lambda *a, **kw: "demo"
+    window._update_node_preview = lambda: None
+    window._notify_history_data_changed = lambda: None
+    session.add_user_message("提问")
+    window._on_user_added(session)
+    assert store.get_full_messages(session.session_id)[0]["content"] == "提问"
+    window._persist_stream_piece("reasoning_content", "思考")
+    window._persist_stream_piece("content", "回")
+    window._persist_stream_piece("content", "答")
+    assert store.get_full_messages(session.session_id)[1]["content"] == "回答"
+    session.add_assistant_message("回答")
+    window._commit_message_change()
+    got = store.get_full_messages(session.session_id)
+    assert len(got) == 2 and "_partial" not in got[-1]
+    changes = store._db._conn.total_changes
+    window._session_switched = True
+    window._persist_stream_piece("content", "过期")
+    session.is_temp = True
+    window._session_switched = False
+    window._persist_stream_piece("content", "临时")
+    assert store._db._conn.total_changes == changes
+
+
+def test_no_changes_do_not_rewrite_session_or_metadata(store):
+    record = {
+        "session_id": "same", "messages": [{"role": "user", "content": "问题"}],
+        "title": "标题", "pinned": True, "project": "项目",
+    }
+    repo = store.session_repo
+    assert repo.save(record)
+    conn = store._db._conn
+    before = conn.total_changes
+    old = conn.execute("SELECT messages, updated_at FROM sessions").fetchone()
+    assert repo.save(record)
+    assert repo.update_title("same", "标题")
+    assert repo.update_project("same", "项目")
+    assert repo.update_pinned("same", True)
+    assert conn.total_changes == before
+    assert conn.execute("SELECT messages, updated_at FROM sessions").fetchone() == old
+    assert repo.update_title("same", "新标题")
+    assert conn.total_changes == before + 1
+    assert conn.execute("SELECT messages FROM sessions").fetchone()[0] == old[0]
+
+
+def test_new_version_prunes_superseded_stream_parts(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    record = {"session_id": "parts", "messages": [{"role": "user", "content": "问"}]}
+    assert repo.save(record)
+    assert store.append_stream_part("parts", "content", "半截", "", "")
+    assert conn.execute("SELECT count(*) FROM session_stream_parts WHERE session_id='parts'").fetchone()[0] == 1
+    # 无新版本的保存必须保留当前版本片段，否则崩溃恢复会丢未完成回复
+    assert repo.save(record)
+    assert conn.execute("SELECT count(*) FROM session_stream_parts WHERE session_id='parts'").fetchone()[0] == 1
+    assert repo.get("parts")["messages"][-1]["_partial"] is True
+    # 历史遗留的旧版本片段在无变化保存时一并清掉
+    conn.execute(
+        "INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp) "
+        "VALUES('parts',0,'content','旧','2026-01-01 00:00:00')"
+    )
+    conn.commit()
+    assert repo.save(record)
+    assert [r[0] for r in conn.execute("SELECT revision FROM session_stream_parts WHERE session_id='parts'")] == [1]
+    # 新版本提交后旧片段随事务删除
+    changed = {
+        "session_id": "parts",
+        "messages": [{"role": "user", "content": "问"}, {"role": "assistant", "content": "答"}],
+    }
+    assert repo.save(changed)
+    assert conn.execute("SELECT count(*) FROM session_stream_parts WHERE session_id='parts'").fetchone()[0] == 0
+    assert repo.get("parts")["messages"][-1]["content"] == "答"
+    assert not repo.get("parts")["messages"][-1].get("_partial")
+
+
+def test_lazy_light_assistant_message_survives_consolidate_and_save(store):
+    from app.core.conversation.message_content import consolidate_messages, normalize_message
+
+    repo = store.session_repo
+    msgs = [{"role": "user", "content": "q0"}]
+    msgs.append({"role": "assistant", "content": "", "reasoning_content": "只有思考"})
+    msgs.extend({"role": "user", "content": f"q{i}"} for i in range(1, 6))
+    assert repo.save({"session_id": "lazy", "messages": msgs})
+    lazy, pending = repo.get_messages_with_lazy_extras("lazy", [])
+    assert pending
+    light = next(m for m in lazy if "_x_ref" in m)
+    assert light["role"] == "assistant" and "reasoning_content" not in light
+    kept = normalize_message(light)
+    assert kept is not None and kept["_x_idx"] == light["_x_idx"] and kept["_x_ref"] == light["_x_ref"]
+    normalized = consolidate_messages(lazy)
+    assert len(normalized) == len(msgs)
+    assert repo.save({"session_id": "lazy", "messages": [*normalized, {"role": "assistant", "content": "答"}]})
+    reopened = repo.get_full_messages("lazy")
+    assert len(reopened) == len(msgs) + 1
+    assert any(m.get("reasoning_content") == "只有思考" for m in reopened)

@@ -8,7 +8,7 @@ QLineEdit 拿不到输入法上下文，中文拼音无法组词（只剩原始�
 _ProjectMenu 同一做法）后窗口能成 key window，IME 正常挂载。
 """
 
-from PyQt5.QtCore import QEvent, QEventLoop, QPoint, QRect, QSize, Qt, QTimer
+from PyQt5.QtCore import QEvent, QEventLoop, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -21,11 +21,13 @@ from PyQt5.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QSizePolicy,
     QStyledItemDelegate,
     QStyle,
     QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from app.plugins.sdk import (
@@ -34,11 +36,14 @@ from app.plugins.sdk import (
     get_font_family_css,
     get_icon,
     get_unified_scrollbar_style,
+    qcolor_from_token,
     scale_font_size,
 )
 
 _ICONS = {
     "folder": "folder",
+    "compose": "新建会话",
+    "hourglass": "临时会话",
     "pin": "置顶",
     "edit": "编辑",
     "sort": "arrow-up",
@@ -51,6 +56,7 @@ _ICONS = {
     "team": "团队",
     "close": "关闭",
     "trash": "删除",
+    "copy": "复制",
 }
 
 # 叶子条目超过该数量时改走「可搜索的独立浮层」：普通 QMenu 会把整屏铺满
@@ -108,6 +114,7 @@ def _flatten_entries(entries: list) -> list:
                     "index": child.get("index"),
                     "checked": bool(child.get("checked", False)),
                     "icon": child.get("icon"),
+                    "danger": bool(child.get("danger", False)),
                 })
             continue
         out.append({
@@ -116,6 +123,7 @@ def _flatten_entries(entries: list) -> list:
             "index": item.get("index"),
             "checked": bool(item.get("checked", False)),
             "icon": item.get("icon"),
+            "danger": bool(item.get("danger", False)),
         })
     return out
 
@@ -205,6 +213,8 @@ class PickerPopup(QWidget):
                     item.setIcon(get_icon(_ICONS[icon_name]))
                 item.setData(_CHECK_ROLE, bool(entry.get("checked")))
                 item.setData(Qt.UserRole, entry.get("index"))
+                if entry.get("danger"):
+                    item.setForeground(qcolor_from_token(Colors.ERROR))
             self.list.addItem(item)
 
         self.setStyleSheet(f"""
@@ -403,6 +413,80 @@ class PickerPopup(QWidget):
             super().keyPressEvent(event)
 
 
+class _DangerMenuRow(QWidget):
+    """危险操作菜单行：QMenu 的 QSS 无法按 QAction 设字色，用自绘行画红字。"""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, label: str, icon_name, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._hover = False
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(max(32, scale_font_size(13) + 20))
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 0, 24, 0)
+        # 自绘 QWidgetAction 不吃 QSS 的 QMenu::item padding，文字起点比普通行
+        # 偏左 26px（实测）；图标已对齐，只能靠这段间距补齐。
+        layout.setSpacing(36)
+        glyph = QLabel(self)
+        glyph.setFixedWidth(16)
+        glyph.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        if icon_name in _ICONS:
+            glyph.setPixmap(get_icon(_ICONS[icon_name]).pixmap(16, 16))
+        layout.addWidget(glyph)
+        text = QLabel(label, self)
+        text.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        text.setStyleSheet(
+            f"color: {Colors.ERROR}; background: transparent; "
+            f"{get_font_family_css()} {font_size_css(13)}"
+        )
+        layout.addWidget(text, 1)
+
+    def enterEvent(self, event):  # noqa: N802 - Qt 回调
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802 - Qt 回调
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):  # noqa: N802 - Qt 回调
+        if not self._hover:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(qcolor_from_token(Colors.TAB_HOVER_BG))
+        painter.drawRoundedRect(self.rect(), 8, 8)
+        painter.end()
+
+    def mouseReleaseEvent(self, event):  # noqa: N802 - Qt 回调
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+def _add_danger_action(menu: QMenu, item: dict, root: QMenu) -> None:
+    """危险操作项：自绘 QWidgetAction，点击后回写 picked_index 供调用方取用。"""
+    row = _DangerMenuRow(str(item.get("label") or ""), item.get("icon"), menu)
+    index = item.get("index")
+
+    def _pick():
+        root.picked_index = index
+        menu.close()
+
+    row.clicked.connect(_pick)
+    action = QWidgetAction(menu)
+    action.setDefaultWidget(row)
+    menu.addAction(action)
+
+
 def _apply_icon(action: QAction, item: dict) -> None:
     if item.get("icon") in _ICONS:
         action.setIcon(get_icon(_ICONS[item["icon"]]))
@@ -444,6 +528,9 @@ def _fill_menu(menu: QMenu, entries: list, root: QMenu, style: str) -> None:
                 action.setCheckable(True)
                 action.setChecked(bool(item["checked"]))
             continue
+        if item.get("danger"):
+            _add_danger_action(menu, item, root)
+            continue
         action = QAction(item["label"].replace("&", "&&"), menu)
         action.setData(item.get("index"))
         menu.addAction(action)
@@ -477,6 +564,7 @@ def build_menu(parent: QWidget, items: list):
     root.setProperty("tree_menu_root", True)
     root.pending_entries = None
     root.pending_point = None
+    root.picked_index = None
     root.setWindowFlag(Qt.WindowType.FramelessWindowHint)
     root.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     root.setStyleSheet(_menu_style())

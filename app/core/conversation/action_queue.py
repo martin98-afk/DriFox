@@ -139,6 +139,57 @@ class WindowActionQueue:
         self._queues.pop(wid, None)
         self._draining.pop(wid, None)
 
+    def clear_for_session(self, window_id: str, session_id: str) -> None:
+        """清除队列中属于指定会话（或无 expected_session_id 的窗口级）的动作。
+
+        统一会话下同一窗口可并行多个会话：停止当前会话不得误清后台会话
+        已登记的动作（其 expected_session_id 指向别的会话）。
+        """
+        wid = str(window_id or "")
+        sid = str(session_id or "")
+        if self._draining.get(wid):
+            return
+        queue = self._queues.get(wid)
+        if not queue:
+            return
+        kept = deque(
+            item
+            for item in queue
+            if str((item.get("payload") or {}).get("expected_session_id") or "") not in ("", sid)
+        )
+        if kept:
+            self._queues[wid] = kept
+        else:
+            self._queues.pop(wid, None)
+            self._draining.pop(wid, None)
+
+    def rebase_expected_session(self, window_id: str, old_session_id: str, new_session_id: str) -> int:
+        """把队列中尚未执行的 expected_session_id 从 old 改为 new（交接链路用）。
+
+        交接三连（interrupt → new → send）的每个动作入队时都按发起会话填
+        expected_session_id。new 执行后当前会话已换成新会话，剩余 send 若仍按
+        源会话定向，统一会话下会被派发回仍在窗口内的源会话（后台继续跑），
+        新会话空转。此处只改 expected 等于源会话的后续动作，不影响后台会话
+        专属动作。返回重写条数。
+        """
+        wid = str(window_id or "")
+        old = str(old_session_id or "")
+        new = str(new_session_id or "")
+        if not (wid and old and new) or old == new:
+            return 0
+        queue = self._queues.get(wid)
+        if not queue:
+            return 0
+        changed = 0
+        for item in queue:
+            payload = item.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("expected_session_id") or "") == old:
+                payload["expected_session_id"] = new
+                changed += 1
+        return changed
+
     def drain(self, window_id: str, handlers: Dict[str, Callable[[dict], None]]) -> int:
         """按登记顺序执行并清空，返回成功执行的动作数
 
