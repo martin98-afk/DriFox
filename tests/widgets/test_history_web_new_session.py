@@ -64,3 +64,13 @@ def test_new_temp_session_uses_capability(monkeypatch):
 
     assert res == {"ok": True}
     assert calls == [("new_temp",)]
+
+
+def test_new_menu_icon_keys_resolve_to_app_icons():
+    """「最近」分组新建菜单的两项图标 key 必须映射到存在的应用图标。"""
+    tm = import_module("plugins.history-manager.ui.tree_menu")
+    from app.utils.icon_name_map import ICON_NAME_TO_FILE
+
+    for key in ("compose", "hourglass"):
+        assert key in tm._ICONS
+        assert tm._ICONS[key] in ICON_NAME_TO_FILE

@@ -24,14 +24,12 @@ class _RecordingHistory:
         self.saved = []
         self.updated = []
 
-    def find_index_by_session_id(self, sid):
-        return 1 if sid == "s-1" else None
-
     def save_session(self, messages, **kw):
         self.saved.append(kw)
 
-    def update_topic_summary(self, idx, title):
-        self.updated.append((idx, title))
+    def update_session_title_by_id(self, sid, title):
+        self.updated.append((sid, title))
+        return True
 
 
 class _TitleEdit:
@@ -134,7 +132,48 @@ def test_commit_new_session_saves_team_metadata(monkeypatch):
     assert kw["agent_name"] == "alice"
     assert "team_members" not in kw
     assert kw["worktree_path"] == "/repo/.worktrees/wt-a"
-    assert host.history_manager.updated == [(1, "新标题")]
+    assert host.history_manager.updated == [("s-1", "新标题")]
+
+
+class _SwitchBackend:
+    """异步生成期间用户已新建/切到 s-2：按 session_id 定向取原会话 s-1。"""
+
+    def __init__(self):
+        self._sessions = {"s-1": _CommitSession(False, False), "s-2": _CommitSession(False, False)}
+        self._sessions["s-2"].session_id = "s-2"
+
+    def _session_by_id(self, sid):
+        return self._sessions.get(sid)
+
+    def get_current_session(self):
+        return self._sessions["s-2"]
+
+
+class _RecordingStore:
+    def __init__(self):
+        self.titles = []
+
+    def update_session_title(self, sid, title):
+        self.titles.append((sid, title))
+        return True
+
+
+def test_commit_targets_origin_session_after_user_switched(monkeypatch):
+    """旧会话标题必须写到发起会话 s-1，不能写到用户新开的当前会话 s-2。"""
+    from app.plugins.capabilities.providers import title_core
+
+    host = _CommitHost(session_id="s-2")
+    host.backend = _SwitchBackend()
+    host.session_store = _RecordingStore()
+    monkeypatch.setattr(title_core, "_resolve_window_by_id", lambda wid: host)
+
+    ok = title_core._session_title_commit(host)("w-1", "旧会话新标题", session_id="s-1")
+
+    assert ok is True
+    assert host.history_manager.updated == [("s-1", "旧会话新标题")]
+    assert host.session_store.titles == [("s-1", "旧会话新标题")]
+    assert host.title_edit.text == ""
+    assert host._synced == []
 
 
 def test_commit_dead_window_returns_false(monkeypatch):

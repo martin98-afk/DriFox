@@ -5,7 +5,6 @@ Object.assign(ICONS, {
     folded: '<path d="M1.6 12V4a1 1 0 0 1 1-1H6l1.6 1.8h5.5a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H2.6a1 1 0 0 1-1-1Z"/>',
     sliders: '<path d="M2 4.5h6m4 0h2M2 11.5h2m4 0h6"/><circle cx="10" cy="4.5" r="2"/><circle cx="6" cy="11.5" r="2"/>',
     pin: '<path d="M9 1.5l5.5 5.6-2.2.5-2.5 2.5-.9 3.2-6.2-6.2 3.2-.9 2.5-2.5zM5.7 10.3l-4 4"/>',
-    hourglass: '<path d="M4 2.5h8M4 13.5h8M5.5 2.5v2.2L8 7.8 5.5 10.9v2.6M10.5 2.5v2.2L8 7.8l2.5 3.1v2.6"/>',
     more: '<path d="M3 8h.1M8 8h.1M13 8h.1" stroke-width="2.4"/>',
     download: '<path d="M8 2v8L5 7m3 3 3-3M2 10v3h12v-3"/>',
     close: '<path d="M3 3l10 10M13 3 3 13"/>',
@@ -73,7 +72,7 @@ function control(label, glyph, action, cls = 'tool') {
     b.type = 'button';
     b.title = label;
     b.setAttribute('aria-label', label);
-    if (glyph) b.append(icon(glyph, cls === 'tool' || cls === 'tool-text' ? 16 : 18));
+    if (glyph) b.append(icon(glyph, cls === 'tool' ? 16 : 18));
     if (cls !== 'tool') b.append(el('span', 'caption', label));
     b.onclick = action;
     return b;
@@ -100,6 +99,8 @@ function fit(text, cls, fade) {
 // 节奏参数：约 36 步走完一趟、每步 80ms（原 22 步 × 70ms 速度过快读不全文字）。
 const CAPTION_SLIDE_STEPS = 36;
 const CAPTION_SLIDE_INTERVAL_MS = 80;
+// 悬停后先静置一小段再滑动：鼠标快速划过列表时不该每行都闪一下（对齐 _ElidedLabel）
+const CAPTION_SLIDE_START_DELAY_MS = 300;
 function startCaptionSlide(row) {
     const box = row.querySelector('.caption');
     const text = row.querySelector('.caption-text');
@@ -131,7 +132,7 @@ function startCaptionSlide(row) {
         text.style.transform = slide.pos ? 'translateX(-' + slide.pos + 'px)' : '';
         slide.timer = window.setTimeout(tick, CAPTION_SLIDE_INTERVAL_MS);
     };
-    slide.timer = window.setTimeout(tick, CAPTION_SLIDE_INTERVAL_MS);
+    slide.timer = window.setTimeout(tick, CAPTION_SLIDE_START_DELAY_MS);
 }
 
 function stopCaptionSlide(row) {
@@ -153,6 +154,72 @@ function stateBadge(state) {
     dot.setAttribute('aria-hidden', 'true');
     dot.title = kind === 'waiting' ? '等待回答' : kind === 'error' ? '出错' : '运行中';
     return dot;
+}
+
+// 运行状态归类：question→等待回答，error→出错，其他非空（streaming/thinking）→运行中
+function stateKind(state) {
+    if (!state || state === 'idle') return '';
+    if (state === 'question') return 'waiting';
+    if (state === 'error') return 'error';
+    return 'running';
+}
+
+// 项目行状态摘要：按项目聚合其下会话的运行状态计数（state.rows 原始数据）。
+// 团队行按成员各自状态计（成员是独立会话窗口），无成员时退回团队行自身状态；
+// 置顶会话也算入所属项目，正在归档的（archiving）不计。
+function projectStateCounts() {
+    const out = new Map();
+    for (const row of state.rows || []) {
+        if (archiving.has(row.id)) continue;
+        let bucket = out.get(row.project);
+        if (!bucket) {
+            bucket = {running:0, waiting:0, error:0};
+            out.set(row.project, bucket);
+        }
+        const members = row.team && row.members && row.members.length ? row.members : null;
+        if (members) {
+            let counted = 0;
+            for (const member of members) {
+                const kind = stateKind(member.state);
+                if (kind) { bucket[kind] += 1; counted += 1; }
+            }
+            // 成员状态都为空但团队行自身有状态（如成员列表不含 leader）时按行状态计一次
+            if (!counted) {
+                const kind = stateKind(row.state);
+                if (kind) bucket[kind] += 1;
+            }
+        } else {
+            const kind = stateKind(row.state);
+            if (kind) bucket[kind] += 1;
+        }
+    }
+    return out;
+}
+
+function stateCountsTitle(item) {
+    const parts = [];
+    if (item.runCount > 0) parts.push(item.runCount + ' 运行中');
+    if (item.waitCount > 0) parts.push(item.waitCount + ' 等待回答');
+    if (item.errCount > 0) parts.push(item.errCount + ' 出错');
+    return parts.join(' · ');
+}
+
+// 项目行状态摘要节点：按 运行→等待→报错 固定顺序显示 符号+数字，0 不显示，全 0 返回 null。
+// 用独立类名（不挂 .run-state）：静态小号符号，避免被 Qt 覆盖层按 14px 帧重画。
+function projectCountBadge(item) {
+    const cells = [['running', item.runCount, '运行中'], ['waiting', item.waitCount, '等待回答'],
+        ['error', item.errCount, '出错']];
+    if (!cells.some(([, n]) => n > 0)) return null;
+    const box = el('span', 'project-state-counts');
+    box.title = stateCountsTitle(item);
+    for (const [kind, n, label] of cells) {
+        if (!(n > 0)) continue;
+        const cell = el('span', 'state-count ' + kind);
+        cell.title = n + ' 个会话' + label;
+        cell.append(el('span', 'state-dot'), el('span', null, String(n)));
+        box.append(cell);
+    }
+    return box;
 }
 
 function report(error) {
@@ -401,15 +468,20 @@ function treeRows() {
         return ia === ib ? 0 : ia - ib;
     });
     // 置顶区：置顶会话在前、置顶项目（含其会话）在后；项目区只放未置顶项目
+    const countsByProject = projectStateCounts();
     const pinnedRows = [];
     pushChatRows(pinnedRows, pins.map(row => ({...row, flat:true})));
     for (const project of projects) {
-        if (prefs.pinned.includes(project)) pushProjectRows(pinnedRows, project, groups.get(project));
+        if (prefs.pinned.includes(project)) {
+            pushProjectRows(pinnedRows, project, groups.get(project), countsByProject.get(project));
+        }
     }
     const recentRows = recentChatRows(allowed);
     const projectRows = [];
     for (const project of projects) {
-        if (!prefs.pinned.includes(project)) pushProjectRows(projectRows, project, groups.get(project));
+        if (!prefs.pinned.includes(project)) {
+            pushProjectRows(projectRows, project, groups.get(project), countsByProject.get(project));
+        }
     }
     const folded = id => !query && prefs.collapsed.includes(id);
     const result = [];
@@ -427,10 +499,12 @@ function treeRows() {
     return result;
 }
 
-function pushProjectRows(result, project, rows) {
+function pushProjectRows(result, project, rows, counts) {
     if (query && !rows.length && !matches(project, nameOf(project))) return;
     const folded = prefs.folded.includes(project) && !query;
-    result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project)});
+    result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project),
+        runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
+        errCount: counts ? counts.error : 0});
     if (folded) return;
     if (prefs.sort === 'oldest') rows.reverse();
     if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
@@ -680,9 +754,7 @@ function renderRow(node, item) {
         }
         if (item.id === 'recent') {
             const actions = el('div', 'label-actions');
-            actions.append(
-                control('新建会话','compose',() => act('new_session'), 'tool-text'),
-                control('新建临时会话','hourglass',() => act('new_temp_session'), 'tool-text'));
+            actions.append(control('新建','plus',e => newMenu(e.currentTarget)));
             node.append(actions);
         } else if (item.id === 'projects') {
             if (state.filter !== state.filterAll) {
@@ -710,7 +782,8 @@ function renderRow(node, item) {
             toggleProjectFold(p);
         },'project-name');
         b.prepend(projectGlyph(item.folded));
-        b.title = p;
+        const countsTitle = stateCountsTitle(item);
+        b.title = countsTitle ? p + ' · ' + countsTitle : p;
         // 项目标题与会话标题同款：右侧渐隐 + hover 来回滑动（不截断加省略号）
         const caption = b.querySelector('.caption');
         if (caption) {
@@ -720,6 +793,8 @@ function renderRow(node, item) {
         b.setAttribute('aria-expanded',String(!item.folded));
         const more = control('更多项目操作','more',e => projectMenu(e.currentTarget,p));
         node.append(b);
+        const summary = projectCountBadge(item);
+        if (summary) node.append(summary);
         if (item.pinned) {
             const pin = control('取消置顶','pin',e => { e.stopPropagation(); toggle('pinned',p); });
             pin.classList.add('pin-toggle');
@@ -1015,6 +1090,13 @@ function layoutChoices() {
         ({label,checked:(prefs.layout || 'group')===key,action:() => change({layout:key})}));
 }
 
+function newMenu(anchor) {
+    menu(anchor,[
+        {label:'新建会话',icon:'compose',action:() => act('new_session')},
+        {label:'新建临时会话',icon:'hourglass',action:() => act('new_temp_session')},
+    ]);
+}
+
 function overviewMenu() {
     return [
         {label:'排列方式',icon:'layout',children:layoutChoices()},'-',
@@ -1090,10 +1172,24 @@ function applyStatePatch(payload) {
         const member = stateMemberById.get(id);
         if (member && !!member.unread !== !!unreadMembers[id]) member.unread = !!unreadMembers[id];
     }
+    const stateChanged = Object.keys(rowStates).length > 0 || Object.keys(memberStates).length > 0;
+    const countsByProject = stateChanged ? projectStateCounts() : null;
     const items = list.items;
     let changed = false;
     const next = items.map(item => {
-        if (item.kind === 'label' || item.kind === 'project' || item.kind === 'more' || item.kind === 'empty') {
+        if (item.kind === 'project') {
+            if (!countsByProject) return item;
+            const counts = countsByProject.get(item.id);
+            const runCount = counts ? counts.running : 0;
+            const waitCount = counts ? counts.waiting : 0;
+            const errCount = counts ? counts.error : 0;
+            if (runCount === item.runCount && waitCount === item.waitCount && errCount === item.errCount) {
+                return item;
+            }
+            changed = true;
+            return {...item, runCount, waitCount, errCount};
+        }
+        if (item.kind === 'label' || item.kind === 'more' || item.kind === 'empty') {
             return item;
         }
         if (item.kind === 'member') {

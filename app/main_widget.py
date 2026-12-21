@@ -9613,10 +9613,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             session = history_list[session_index]
             session_id = session.get("session_id")
             if session_id:
-                # 更新项目的 session 记录
-                idx = self.history_manager.find_index_by_session_id(session_id)
-                if idx is not None:
-                    self.history_manager.move_to_project(idx, project)
+                # 更新项目的 session 记录（按 session_id 定位，避免 index 并发错位）
+                if self.history_manager.move_to_project_by_id(session_id, project):
                     # 会话数据变更统一通知：会话项目归属变化影响历史列表
                     # 过滤 + 欢迎卡片（按项目过滤）+ 跨窗口广播
                     self._notify_history_data_changed()
@@ -17636,12 +17634,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session_id = session_record.get("session_id")
         if not session_id:
             return
-        idx = self.history_manager.find_index_by_session_id(session_id)
-        if idx is None:
+        # 1. 更新 history_manager 内存缓存（按 session_id 定位，避免 index 并发错位）
+        if not self.history_manager.update_session_title_by_id(session_id, new_title):
             return
-        # 1. 更新 history_manager 内存缓存
-        self.history_manager.update_session_title(idx, new_title)
-        self.history_manager.set_user_edited_title(idx, True)
+        self.history_manager.set_user_edited_title_by_id(session_id, True)
         # 2. 持久化到 DB
         if self.session_store:
             self.session_store.update_session_title(session_id, new_title)
@@ -27725,17 +27721,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             session.set_user_edited_title(True)
             session.set_topic_summary(new_title)
 
-        # 更新 history_manager 中的标题
-        if self._current_session_id is not None:
-            idx = self.history_manager.find_index_by_session_id(self._current_session_id)
-            if idx is not None:
-                self.history_manager.update_session_title(idx, new_title)
-                # 同步 user_edited_title 标记
-                self.history_manager.set_user_edited_title(idx, True)
+        # 更新 history_manager 中的标题（以会话本体 id 为准，_current_session_id 可能滞后）
+        target_sid = str(getattr(session, "session_id", "") or "") or self._current_session_id
+        if target_sid is not None:
+            self.history_manager.update_session_title_by_id(target_sid, new_title)
+            # 同步 user_edited_title 标记
+            self.history_manager.set_user_edited_title_by_id(target_sid, True)
 
         # 持久化到 DB
-        if self._current_session_id and self.session_store:
-            self.session_store.update_session_title(self._current_session_id, new_title)
+        if target_sid and self.session_store:
+            self.session_store.update_session_title(target_sid, new_title)
 
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
         self._sync_dialog_title()

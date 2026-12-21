@@ -1123,13 +1123,12 @@ class MessageCard(SimpleCardWidget):
         hb = QHBoxLayout(hover_btns)
         hb.setContentsMargins(0, 0, 0, 0)
         hb.setSpacing(1)
-        for ic, tp, cb in [
-            (get_icon("分支"), "从此条分支新对话", lambda: self._emit_branch_requested()),
-            (get_icon("复制"), "复制", lambda: self.actionRequested.emit(self.get_plain_text(), "copy")),
-        ]:
-            b = self._make_footer_button(ic, tp)
-            b.clicked.connect(cb)
-            hb.addWidget(b)
+        branch_btn = self._make_footer_button(get_icon("分支"), "从此条分支新对话")
+        branch_btn.clicked.connect(lambda: self._emit_branch_requested())
+        hb.addWidget(branch_btn)
+        copy_btn = self._make_footer_button(get_icon("复制"), "复制")
+        copy_btn.clicked.connect(lambda: self._copy_footer_text(copy_btn))
+        hb.addWidget(copy_btn)
 
         footer_actions = []
         try:
@@ -1171,6 +1170,43 @@ class MessageCard(SimpleCardWidget):
             button.setToolTip(tooltip)
             install_hover_tooltip(button, delay_ms=200)
         return button
+
+    def _copy_footer_text(self, button):
+        """页脚复制按钮：复制全文，图标短暂切换为勾号后自动恢复（不弹 InfoBar）。"""
+        from PyQt5.QtWidgets import QApplication
+
+        try:
+            clipboard = QApplication.clipboard()
+            if clipboard is None:
+                return
+            clipboard.setText(self.get_plain_text())
+        except Exception as e:
+            logger.warning(f"[MessageCard] 页脚复制失败: {e}")
+            return
+        self._flash_copy_icon(button)
+
+    def _flash_copy_icon(self, button):
+        """复制成功反馈：图标短暂切换为勾号，1.5s 后自动恢复。"""
+        if button is None:
+            return
+        try:
+            button.setIcon(get_icon("check"))
+            timer = getattr(button, "_copy_reset_timer", None)
+            if timer is None:
+                timer = QTimer(button)
+                timer.setSingleShot(True)
+                timer.timeout.connect(lambda: self._restore_copy_icon(button))
+                button._copy_reset_timer = timer
+            timer.start(1500)
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _restore_copy_icon(button):
+        try:
+            button.setIcon(get_icon("复制"))
+        except RuntimeError:
+            pass
 
     def set_meta_info(self, elapsed: float = None, token_usage: dict = None):
         """设置助手卡片的元信息（耗时；token 总量与速度展示已移除，由插件经 footer_stat 注入）
@@ -2437,13 +2473,16 @@ class MessageCard(SimpleCardWidget):
                     f"[MessageCard] 用户按钮栏插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}"
                 )
         for ic, tp, cb in [
-            (get_icon("复制"), "复制", lambda: self._copy_user_message()),
+            (get_icon("复制"), "复制", None),
             (get_icon("撤销"), "撤销到这里", self.undoRequested.emit),
             (get_icon("删除"), "删除", self.deleteRequested.emit),
         ]:
             b = LiteIconButton(ic, self)
             b.setToolTip(tp)
-            b.clicked.connect(cb)
+            if cb is None:
+                b.clicked.connect(lambda _c=False, _b=b: self._copy_user_message(_b))
+            else:
+                b.clicked.connect(cb)
             b.setFixedSize(26, 26)  # 弱化处理：比助手卡 32px 更小
             install_hover_tooltip(b, delay_ms=200)
             bl.addWidget(b)
@@ -5823,14 +5862,16 @@ class MessageCard(SimpleCardWidget):
         except Exception:
             pass
 
-    def _copy_user_message(self):
+    def _copy_user_message(self, button=None):
         """用户卡片工具栏「复制」：直接复制全文，不走 actionRequested 信号链
 
         避免信号链引起的 _on_code_action（clipboard.setText + InfoBar 动画），
         消除主线程阻塞（大文本 clipboard 操作）和 InfoBar 滑入动画叠加造成的闪烁。
+        传入 button 时复制成功后图标短暂切换为勾号。
         """
         if hasattr(self.viewer, "_copy_to_clipboard"):
             self.viewer._copy_to_clipboard(copy_selection=False)
+            self._flash_copy_icon(button)
 
     def get_plain_text(self) -> str:
         if self.role == "assistant":

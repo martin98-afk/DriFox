@@ -211,6 +211,14 @@ def _session_focus(host: Any):
                     win = tm.spawn_tab(tm.get_current_window(), session_record=record, project=record.get("project"))
         if win is None:
             return False
+        # [单窗口] 唯一视图按会话绑定：旧逻辑按窗口索引激活会把活动条第一行绑成目标。
+        activate = getattr(tm, "activate_session_window", None) if tm is not None else None
+        if callable(activate):
+            try:
+                if activate(session_id) is True:
+                    return _raise_main_window(win.window())
+            except Exception as exc:  # noqa: BLE001 - 回退旧窗口索引路径
+                logger.debug(f"[Capability] 激活会话失败 session={session_id}: {exc}")
         if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
             tm._tab_panel.set_active_index(index)
             tm._show_conversation_view()

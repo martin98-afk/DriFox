@@ -42,6 +42,8 @@ from app.plugins.sdk import (
 
 _ICONS = {
     "folder": "folder",
+    "compose": "新建会话",
+    "hourglass": "临时会话",
     "pin": "置顶",
     "edit": "编辑",
     "sort": "arrow-up",

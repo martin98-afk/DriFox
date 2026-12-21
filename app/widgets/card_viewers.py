@@ -1582,6 +1582,8 @@ class CodeWebViewer(ServoView):
         # 接下来的干净帧才属于新位置。切换期间 Qt 继续在原位显示上次的图像。
         marker = secrets.token_bytes(3) + b"\xff"
         self._band_pending = marker
+        if self.__dict__.get("_surface_receiver") is not None:
+            self._send("surface_probe", enabled=True)
         self._band_target = top
         self._band_marker_seen = False
         self._band_guard_timer.start()
@@ -1608,6 +1610,8 @@ class CodeWebViewer(ServoView):
 
     def _band_release_guard(self) -> None:
         """停掉标记帧超时守卫（幂等，对象已析构时静默）。"""
+        if self.__dict__.get("_surface_receiver") is not None:
+            self._send("surface_probe", enabled=False)
         timer = self.__dict__.get("_band_guard_timer")
         if timer is not None:
             try:
@@ -1641,12 +1645,12 @@ class CodeWebViewer(ServoView):
             self.update()
 
     def _present_frame(
-        self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None
+        self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None, *, surface=None
     ):
         marker = self._band_pending
         if marker is None:
             return super()._present_frame(
-                pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col
+                pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col, surface=surface
             )
         # 共享映射始终保留完整 RGBA，pipe 回退也提供完整帧。
         # ⚠️ 只有 `first == 0`（脏行从帧顶开始）时 pixels[:4] 才是左上角像素。
@@ -1655,6 +1659,8 @@ class CodeWebViewer(ServoView):
         # 与页面实际位置错开，表现为长卡片滚到底/折叠展开后下方一片空白。
         # 只有重绘了顶行的帧才能确认标记出现或消失。其余帧可能只更新了正文。
         top_updated = first == 0 and end != 0 and first_col == 0 and end_col != 0
+        if surface is not None:
+            top_updated = len(pixels) == 4
         marked = top_updated and pixels[:4] == marker
         if not top_updated or marked or not self._band_marker_seen:
             self._send("presented")
@@ -1671,7 +1677,7 @@ class CodeWebViewer(ServoView):
         self._band_retries = 0
         self._band_release_guard()
         # 中间帧已经确认并丢弃，共享映射的脏行相对上一张宿主帧，必须完整复制。
-        super()._present_frame(pixels, width, height, generation=generation)
+        super()._present_frame(pixels, width, height, generation=generation, surface=surface)
         self._sync_visible_band()
         if self._band_pending is None:
             for command, point, fields in self._band_input:
@@ -1863,6 +1869,7 @@ class CodeWebViewer(ServoView):
         self._geom_cycle = None
         self._geometry_epoch = self.__dict__.get("_geometry_epoch", 0) + 1
         self._image = QImage()
+        self._discard_surface_widget()
         self._image_generation = None
         for name in ("_render_timer", "_resize_unlock_timer", "_finish_measure_timer", "_thaw_measure_timer"):
             if (timer := self.__dict__.get(name)) is not None:

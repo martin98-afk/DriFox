@@ -912,18 +912,45 @@ class HistoryManager:
                 return self._history_sessions[index].get("title", "")
         return ""
 
-    def update_session_title(self, index: int, new_title: str):
+    def update_session_title_by_id(self, session_id: str, new_title: str) -> bool:
+        """按 session_id 更新标题（锁内定位，避免并发插入导致 index 错位）。"""
+        if not session_id:
+            return False
         with self._history_lock:
-            if 0 <= index < len(self._history_sessions):
-                self._history_sessions[index]["title"] = new_title
-                self._cache_dirty = True
+            for session in self._history_sessions:
+                if session.get("session_id") == session_id:
+                    session["title"] = new_title
+                    self._mark_cache_dirty()
+                    return True
+        return False
+
+    def set_user_edited_title_by_id(self, session_id: str, edited: bool = True) -> bool:
+        """按 session_id 标记标题已被用户编辑"""
+        if not session_id:
+            return False
+        with self._history_lock:
+            for session in self._history_sessions:
+                if session.get("session_id") == session_id:
+                    session["user_edited_title"] = edited
+                    self._mark_cache_dirty()
+                    return True
+        return False
+
+    def update_session_title(self, index: int, new_title: str):
+        """index 兼容入口：先取 session_id 再按 id 定位（index 可能在并发插入后错位）。"""
+        with self._history_lock:
+            if not (0 <= index < len(self._history_sessions)):
+                return
+            session_id = self._history_sessions[index].get("session_id")
+        self.update_session_title_by_id(session_id, new_title)
 
     def set_user_edited_title(self, index: int, edited: bool = True):
-        """标记会话标题已被用户编辑"""
+        """index 兼容入口：先取 session_id 再按 id 定位。"""
         with self._history_lock:
-            if 0 <= index < len(self._history_sessions):
-                self._history_sessions[index]["user_edited_title"] = edited
-                self._cache_dirty = True
+            if not (0 <= index < len(self._history_sessions)):
+                return
+            session_id = self._history_sessions[index].get("session_id")
+        self.set_user_edited_title_by_id(session_id, edited)
 
 
     def update_topic_summary(self, index: int, summary: str):
@@ -1406,15 +1433,13 @@ class HistoryManager:
             return ["默认项目"]
         return sorted(projects)
 
-    def move_to_project(self, index: int, project: str) -> bool:
-        """将会话移动到指定项目"""
+    def move_to_project_by_id(self, session_id: str, project: str) -> bool:
+        """按 session_id 将会话移动到指定项目（避免调用方先查 index 再写入的竞态）。"""
+        if not session_id:
+            return False
         self._ensure_history_loaded()
         with self._history_lock:
-            if not (0 <= index < len(self._history_sessions)):
-                return False
-            session = self._history_sessions[index]
-            session_id = session.get("session_id")
-            if not session_id:
+            if not any(item.get("session_id") == session_id for item in self._history_sessions):
                 return False
 
         if self._use_sqlite and self._session_store:
@@ -1438,6 +1463,15 @@ class HistoryManager:
                 target["project"] = project
         self._mark_cache_dirty()
         return True
+
+    def move_to_project(self, index: int, project: str) -> bool:
+        """index 兼容入口：先取 session_id 再按 id 定位（index 可能在并发插入后错位）。"""
+        self._ensure_history_loaded()
+        with self._history_lock:
+            if not (0 <= index < len(self._history_sessions)):
+                return False
+            session_id = self._history_sessions[index].get("session_id")
+        return self.move_to_project_by_id(session_id, project)
 
     def rename_project(self, old_name: str, new_name: str) -> bool:
         """重命名项目并同步更新所有会话记录。"""
@@ -2740,6 +2774,11 @@ class HistoryManager:
             replaced = False
             for i, s in enumerate(self._history_sessions):
                 if s.get("session_id") == session_id:
+                    # 构建期间标题可能被并发更新（异步标题提交 / 重命名）：
+                    # 以列表里当前记录的标题为准，别用构建时的旧快照覆盖新标题。
+                    if "title" in s:
+                        updated["title"] = s.get("title")
+                    updated["user_edited_title"] = bool(s.get("user_edited_title"))
                     self._history_sessions.pop(i)
                     self._history_sessions.insert(0, updated)
                     replaced = True

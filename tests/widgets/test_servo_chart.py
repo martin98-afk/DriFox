@@ -191,8 +191,8 @@ def test_svg_pixels_remain_visible_during_zoom_and_held_drag(qtbot, qapp, monkey
     visible = []
     present = view._present_frame
 
-    def record(*args):
-        present(*args)
+    def record(*args, **kwargs):
+        present(*args, **kwargs)
         visible.append(red_at(start))
 
     monkeypatch.setattr(view, "_present_frame", record)
@@ -1254,8 +1254,8 @@ def test_animated_chart_scroll_keeps_heading_pixels_at_document_position(qtbot, 
         errors = []
         present = view._present_frame
 
-        def sample_frame(*args):
-            present(*args)
+        def sample_frame(*args, **kwargs):
+            present(*args, **kwargs)
             image = view._image
             if image.isNull():
                 return

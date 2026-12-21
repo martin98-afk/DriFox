@@ -955,3 +955,58 @@ def test_open_from_storage_get_without_sqlite_helpers(monkeypatch, tmp_path):
         manager._history_sessions = index
         assert manager.get_session_by_session_id(sid, cache_messages=False)["messages"] == full["messages"]
         assert manager.peek_session_messages(sid) is None
+
+
+def test_update_session_title_by_id_targets_session_not_shifted_index(monkeypatch, tmp_path):
+    """并发插入新会话使 index 错位时，按 session_id 更新标题仍写到原会话。"""
+    manager = _make_manager_with_records(monkeypatch, tmp_path, [_mk_record("a"), _mk_record("b")])
+    # 模拟后台保存把新会话插到头部：原 index 0 现在指向 "new"
+    manager._history_sessions.insert(0, _mk_record("new"))
+    assert manager.update_session_title_by_id("b", "新标题") is True
+    by_id = {s["session_id"]: s for s in manager._history_sessions}
+    assert by_id["b"]["title"] == "新标题"
+    assert by_id["a"]["title"] == "会话a"
+    assert by_id["new"]["title"] == "会话new"
+    assert manager.update_session_title_by_id("不存在", "x") is False
+    # 缓存整表作废：下次 get_history_list 读到新标题
+    listed = {s["session_id"]: s for s in manager.get_history_list(None)}
+    assert listed["b"]["title"] == "新标题"
+
+
+def test_set_user_edited_title_by_id_marks_target(monkeypatch, tmp_path):
+    manager = _make_manager_with_records(monkeypatch, tmp_path, [_mk_record("a"), _mk_record("b")])
+    manager._history_sessions.insert(0, _mk_record("new"))
+    assert manager.set_user_edited_title_by_id("b", True) is True
+    by_id = {s["session_id"]: s for s in manager._history_sessions}
+    assert by_id["b"]["user_edited_title"] is True
+    assert not by_id["new"].get("user_edited_title")
+
+
+def test_update_session_by_id_keeps_title_updated_during_build(monkeypatch, tmp_path):
+    """构建期间标题被并发更新（异步标题提交）：替换时不得用旧快照覆盖新标题。"""
+    manager = _make_manager_with_records(monkeypatch, tmp_path, [_mk_record("a")])
+    manager._schedule_save = lambda _sid: None
+    orig_build = manager._build_session_record
+
+    def build_and_race(*args, **kwargs):
+        record = orig_build(*args, **kwargs)
+        # 模拟构建期间另一线程/回调更新了标题
+        manager._history_sessions[0]["title"] = "并发新标题"
+        return record
+
+    monkeypatch.setattr(manager, "_build_session_record", build_and_race)
+    assert manager.update_session_by_id("a", [{"role": "user", "content": "hi2"}]) is True
+    by_id = {s["session_id"]: s for s in manager._history_sessions}
+    assert by_id["a"]["title"] == "并发新标题"
+
+
+def test_move_to_project_by_id_targets_session_not_shifted_index(monkeypatch, tmp_path):
+    """并发插入新会话使 index 错位时，按 session_id 移动项目仍移动原会话。"""
+    manager = _make_manager_with_records(monkeypatch, tmp_path, [_mk_record("a"), _mk_record("b")])
+    manager._history_sessions.insert(0, _mk_record("new"))
+    assert manager.move_to_project_by_id("b", "项目X") is True
+    by_id = {s["session_id"]: s for s in manager._history_sessions}
+    assert by_id["b"]["project"] == "项目X"
+    assert by_id["a"]["project"] == "默认项目"
+    assert by_id["new"]["project"] == "默认项目"
+    assert manager.move_to_project_by_id("不存在", "项目X") is False

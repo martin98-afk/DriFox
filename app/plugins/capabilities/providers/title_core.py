@@ -92,15 +92,19 @@ def _session_title_commit(host: Any):
             )
             target._current_session_id = session.session_id
 
-        if target._current_session_id is not None:
-            idx = target.history_manager.find_index_by_session_id(target._current_session_id)
-            if idx is not None:
-                target.history_manager.update_topic_summary(idx, clean)
+        # 按发起会话的 session_id 定位，不能用 target._current_session_id：
+        # 异步生成期间用户可能已新建/切换会话，用当前会话 id 会把旧会话的
+        # 标题写到新会话的内存记录上（DB 写的是 target_sid，列表与库不一致）。
+        target_id = target_sid or str(target._current_session_id or "")
+        if target_id:
+            hm = getattr(target, "history_manager", None)
+            if hm is not None:
+                hm.update_session_title_by_id(target_id, clean)
             # 落库：避免下次 DB 重载/重启后标题回退到占位值
             store = getattr(target, "session_store", None)
             if store is not None:
                 try:
-                    store.update_session_title(target_sid or target._current_session_id, clean)
+                    store.update_session_title(target_id, clean)
                 except Exception as e:  # noqa: BLE001 - 落库失败不阻断 UI 标题更新
                     logger.warning(f"[TitleCommit] 标题落库失败: {e}")
 

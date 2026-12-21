@@ -104,14 +104,11 @@ def _session_history_write(host: Any):
         return ok
 
     def move_to_project(session_id: str, project: str) -> bool:
-        """按 session_id 移动会话到项目（内部做 index 解析，调用方不必自己查）。"""
+        """按 session_id 移动会话到项目（按 id 定位，避免 index 竞态）。"""
         if not session_id or not project:
             return False
         hm = _history()
-        idx = hm.find_index_by_session_id(session_id)
-        if idx is None:
-            return False
-        ok = bool(hm.move_to_project(idx, project))
+        ok = bool(hm.move_to_project_by_id(session_id, project))
         if ok:
             _notify(host)
         return ok

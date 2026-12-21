@@ -1,4 +1,4 @@
-"""Servo 内嵌网页视图。渲染器只通过 QProcess 的匿名管道交换命令和像素。"""
+"""Servo 内嵌网页视图。通过 QProcess 交换命令，按能力使用共享纹理或像素帧。"""
 
 import atexit
 from collections.abc import Callable
@@ -121,6 +121,17 @@ def servo_host_path() -> Path | None:
         target = native / "servo-host" / "target"
         paths = [target / "release" / name, native / "bin" / name, target / "debug" / name]
     return next((path.resolve() for path in paths if path.is_file()), None)
+
+
+def _allow_shared_surfaces() -> bool:
+    return (
+        sys.platform == "darwin"
+        and QGuiApplication.platformName() == "cocoa"
+        and os.getenv("DRIFOX_SERVO_SHARED_TEXTURE", "auto").lower() not in {"0", "off", "false"}
+        and os.getenv("DRIFOX_SERVO_GRAPHICS", "").lower() not in {"software", "warp"}
+        and os.getenv("QT_OPENGL", "").lower() != "software"
+        and not QCoreApplication.testAttribute(Qt.AA_UseSoftwareOpenGL)
+    )
 
 
 def _frame_buffer_capacity(size: int, maximum: int) -> int:
@@ -762,6 +773,9 @@ class ServoView(QWidget):
         self._image_generation = None
         self._early_ready = False
         self._frame_generation = 0
+        self._surface_capable = False
+        self._surface_receiver = None
+        self._surface_widget = None
         self._frame_metrics_enabled = os.environ.get("DRIFOX_SERVO_FRAME_METRICS", "").lower() in {"1", "true", "yes"}
         self._frame_metrics_samples = {}
         self._frame_sent_at_unix_ns = None
@@ -877,6 +891,7 @@ class ServoView(QWidget):
         if self._url:
             self.setUrl(QUrl("about:blank"))
         self._image = QImage()
+        self._discard_surface_widget()
         self.update()
 
     def runJavaScript(self, script: str, callback: Callable | None = None):
@@ -927,12 +942,13 @@ class ServoView(QWidget):
     def _started(self):
         self._last_resize = None
         self._last_screen = None
+        self._close_surface_stream()
         self._release_frame_mapping()
         self._resize_page()
         self._send("focus", focused=self.hasFocus())
         if self._early_ready:
-            self._early_ready = False
-            self._dispatch({"event": "ready"})
+            event, self._early_ready = self._early_ready, False
+            self._dispatch(event)
 
     def _read_error(self):
         self._stderr = (self._stderr + bytes(self._process.readAllStandardError()).decode(errors="replace"))[-2000:]
@@ -952,6 +968,7 @@ class ServoView(QWidget):
         self._reset_controls()
         self.can_go_back = self.can_go_forward = False
         self._error = error
+        self._close_surface_stream()
         self._image = QImage()
         callbacks, self._callbacks = self._callbacks, {}
         self.update()
@@ -1003,9 +1020,11 @@ class ServoView(QWidget):
             case "ready":
                 # 快速宿主可能先交付标准输出，随后 Qt 才发出 started。
                 if self._process.state() == QProcess.Starting:
-                    self._early_ready = True
+                    self._early_ready = event
                     return
                 self._ready = True
+                self._surface_capable = event.get("iosurface") is True and _allow_shared_surfaces()
+                self._start_surface_stream()
                 self._send_theme()
                 scripts, styles = self._user_content
                 if scripts or styles:
@@ -1043,6 +1062,10 @@ class ServoView(QWidget):
                         self._commit_url(event["url"])
                         self.runJavaScript(_scrollbar_script())
                     self.loadFinished.emit(event["ok"])
+            case "surface_frame":
+                self._receive_surface(event)
+            case "surface_failed":
+                self._fallback_surface("宿主无法共享 IOSurface")
             case "frame":
                 width, height = event["width"], event["height"]
                 length = width * height * 4
@@ -1279,8 +1302,8 @@ class ServoView(QWidget):
         samples.append(elapsed_ns)
         if len(samples) > 512:
             del samples[:256]
-        frame_samples = self._frame_metrics_samples.get("qimage_update", [])
-        if stage != "qimage_update" or len(frame_samples) < 120:
+        frame_samples = self._frame_metrics_samples[stage]
+        if stage not in {"qimage_update", "iosurface_blit"} or len(frame_samples) < 120:
             return
 
         def summarize(values):
@@ -1298,17 +1321,17 @@ class ServoView(QWidget):
             "pipeline": "qt",
             "frames": len(frame_samples),
             "ipc_notice_to_qt": summarize(self._frame_metrics_samples.get("ipc_notice_to_qt", [])),
-            "qimage_update": summarize(frame_samples),
+            stage: summarize(frame_samples),
             "qt_paint": summarize(self._frame_metrics_samples.get("qt_paint", [])),
         }
         self._frame_metrics_samples.clear()
         self.diagnosticMessage.emit("frame_metrics", json.dumps(summary, ensure_ascii=False))
 
-    def _finish_frame_metrics(self, started):
+    def _finish_frame_metrics(self, started, stage="qimage_update"):
         if not self._frame_metrics_enabled:
             return
         if started is not None:
-            self._record_frame_metric("qimage_update", time.perf_counter_ns() - started)
+            self._record_frame_metric(stage, time.perf_counter_ns() - started)
         sent_at = self._frame_sent_at_unix_ns
         self._frame_sent_at_unix_ns = None
         if sent_at is not None:
@@ -1317,10 +1340,102 @@ class ServoView(QWidget):
             except (TypeError, ValueError):
                 pass
 
+    def _start_surface_stream(self):
+        if not self._surface_capable or self._closed or not self.isVisible():
+            return
+        if self._surface_receiver is None:
+            try:
+                from app.widgets.servo_iosurface import SurfaceReceiver
+
+                receiver = SurfaceReceiver()
+            except (ImportError, AttributeError, OSError, ValueError) as exc:
+                self._surface_capable = False
+                logger.warning("Servo 无法启用共享纹理，继续使用像素帧 {}", exc)
+                return
+            self._surface_receiver = receiver
+            self.destroyed.connect(partial(receiver.close))
+            # 作废启用前已经在管道里的共享内存帧。
+            self._frame_generation += 1
+            self._release_frame_mapping()
+        # 再次显示时请求一帧，覆盖隐藏期间跳过的更新。
+        self._send("surface_stream", service=self._surface_receiver.name)
+        if self.__dict__.get("_band_pending") is not None:
+            self._send("surface_probe", enabled=True)
+
+    def _discard_surface_widget(self):
+        widget = self.__dict__.get("_surface_widget")
+        if widget is not None:
+            self._surface_widget = None
+            widget.hide()
+            widget.deleteLater()
+
+    def _close_surface_stream(self):
+        self._surface_capable = False
+        if self._surface_receiver is not None:
+            self._surface_receiver.close()
+            self._surface_receiver = None
+        self._discard_surface_widget()
+
+    def _fallback_surface(self, reason):
+        if self._surface_receiver is None:
+            return
+        logger.warning("Servo 共享纹理不可用，切回像素帧 {}", reason)
+        self._close_surface_stream()
+        self._image_generation = None
+        # 先建立全新映射，再要求宿主重画。即使网页静止也会收到完整的基准帧。
+        self._resize_page()
+        self._send("surface_stream", service=None)
+
+    def _receive_surface(self, event):
+        receiver = self._surface_receiver
+        width, height = event["width"], event["height"]
+        if receiver is None:
+            self._send("presented")
+            return
+        try:
+            if min(width, height) < 1 or width * height * 4 > self._max_bytes:
+                raise ValueError("共享纹理尺寸无效")
+            ref = receiver.receive(width, height)
+            try:
+                if (
+                    self._frames_paused
+                    or not self.isVisible()
+                    or not self._last_resize
+                    or (width, height) != self._last_resize[:2]
+                ):
+                    self._send("presented")
+                    return
+                # 切带时只附带左上角的 RGBA。沿用聊天卡片的标记与输入排队逻辑。
+                self._frame_sent_at_unix_ns = event.get("sent_at_unix_ns")
+                self._present_frame(bytes(event.get("pixel") or ()), width, height, surface=ref)
+            finally:
+                receiver.release(ref)
+        except (ImportError, AttributeError, OSError, RuntimeError, ValueError) as exc:
+            self._fallback_surface(exc)
+            self._send("presented")
+
     def _present_frame(
-        self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None
+        self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None, *, surface=None
     ):
         metrics_started = time.perf_counter_ns() if self._frame_metrics_enabled else None
+        if surface is not None:
+            if self._surface_widget is None:
+                from app.widgets.servo_iosurface import SurfaceWidget
+
+                self._surface_widget = SurfaceWidget(self)
+                page = self.__dict__.get("_page")
+                cover = page.__dict__.get("_history_cover") if page is not None else None
+                if cover is not None:
+                    cover.hold_surface(self._surface_widget)
+            self._surface_widget.present(surface, width, height, self._paint_y)
+            self._image_y = self._paint_y
+            if not self._image.isNull():
+                self._image = QImage()
+                self.update()
+            self._send("presented")
+            self.framePresented.emit()
+            self._finish_frame_metrics(metrics_started, "iosurface_blit")
+            return
         ratio = self.devicePixelRatioF()
         stride = width * 4
         end_col = width if end_col is None else end_col
@@ -1391,6 +1506,7 @@ class ServoView(QWidget):
         self._closed = True
         self._reset_controls()
         self._callbacks.clear()
+        self._close_surface_stream()
         self._release_frame_mapping()
         if self._view_id:
             process.detach(self._view_id, self._profile)
@@ -1443,6 +1559,7 @@ class ServoView(QWidget):
         # 避免清空图像后短暂露出 QWidget 的白色默认背景。
         if paused and not self._preserve_hidden_frame:
             self._image = QImage()
+            self._discard_surface_widget()
 
     def hideEvent(self, event):
         """隐藏即暂停帧。子类自带延迟冻结策略时用 ``_manage_hidden_frame_pause=False`` 接管。"""
@@ -1457,6 +1574,7 @@ class ServoView(QWidget):
         super().showEvent(event)
         if self._manage_hidden_frame_pause:
             self.setFramesPaused(False)
+        self._start_surface_stream()
         if self._remote and self.hasFocus():
             self._send("focus", focused=True)
 
@@ -1535,7 +1653,8 @@ class ServoView(QWidget):
                 self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:])
         width = max(1, round(self.width() * scale))
         height = max(1, round(self._surface_height() * scale))
-        self._resize_frame_mapping(width * height * 4)
+        if self._surface_receiver is None:
+            self._resize_frame_mapping(width * height * 4)
         size = (width, height, scale)
         if size == self._last_resize:
             return
@@ -1549,8 +1668,8 @@ class ServoView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        timer = self._resize_coalesce_timer
-        if self._frames_paused or not self._resize_coalesce_interval_ms or timer is None:
+        timer = self.__dict__.get("_resize_coalesce_timer")
+        if timer is None or self._frames_paused or not self._resize_coalesce_interval_ms:
             self._resize_page()
         elif not timer.isActive():
             timer.start(self._resize_coalesce_interval_ms)

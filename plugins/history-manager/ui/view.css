@@ -106,18 +106,6 @@ html, body { overflow: hidden; }
 #root .tree-body .label:focus-within .label-actions {
     display: flex;
 }
-/* 最近分组动作按钮：图标配文字，单看时钟/铅笔图标认不出含义 */
-#root .tree-body .label .label-actions .tool-text {
-    width: auto;
-    height: 22px;
-    gap: 4px;
-    padding: 0 6px;
-    color: var(--text-secondary);
-}
-#root .tree-body .label .label-actions .tool-text:hover {
-    color: var(--text);
-    background: var(--hover);
-}
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
 .tree-body .project-name { font-weight: 500; }
 .folder-glyph {
@@ -163,6 +151,37 @@ html, body { overflow: hidden; }
 #root .tree-body .project > .tool.pin-toggle {
     display: flex;
 }
+/* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
+   符号为静态小号（不挂 .run-state，避免被 Qt 覆盖层按 14px 帧重画）；
+   hover/聚焦时摘要让位给置顶/更多/新建按钮，与 .project > .tool 显隐联动。 */
+#root .tree-body .project-state-counts {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 4px 0 2px;
+    font-size: .82em;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+}
+#root .tree-body .state-count { display: inline-flex; align-items: center; gap: 3px; }
+#root .tree-body .state-count .state-dot {
+    flex: none;
+    box-sizing: border-box;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+}
+#root .tree-body .state-count.running .state-dot {
+    width: 11px;
+    height: 11px;
+    border: 1.7px solid var(--border);
+    border-top-color: var(--accent);
+}
+#root .tree-body .state-count.waiting .state-dot { background: #f59e0b; }
+#root .tree-body .state-count.error .state-dot { background: var(--danger); }
+#root .tree-body .project:hover > .project-state-counts,
+#root .tree-body .project:focus-within > .project-state-counts { display: none; }
 /* 行入场/退场动画去掉：Servo 无合成器，高度/透明度动画逐帧整幅重绘，
    且折叠时多行同时高0→高行使列表偶发残影/错位。折叠即时生效更稳。 */
 #root .tree-body .indent { padding-left: 24px; }
@@ -207,8 +226,19 @@ html, body { overflow: hidden; }
 #root .tree-body .list-item:hover .chat-actions { display: flex; }
 #root .row-action { width: 22px; height: 22px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
 #root .row-action:hover { color: var(--text); background: var(--hover); }
-#root .reset-filter { gap: 3px; color: var(--accent); font-size: .92em; }
-#root .reset-filter svg { width: 12px; }
+/* 当前项目筛选态：可点的胶囊（✕ 全部项目），与分组标题拉开层级 */
+#root .reset-filter {
+    flex: none;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px 0 6px;
+    border-radius: 999px;
+    margin-right: 4px;
+    color: var(--accent);
+    background: var(--hover);
+}
+#root .reset-filter:hover { background: var(--selected); }
+#root .reset-filter svg { width: 12px; height: 12px; }
 .tree-foot { margin-top: 1px; border-top: 1px solid var(--border); padding-top: 1px; color: var(--text-secondary); font-size: .94em; }
 #root mark.hl { color: var(--accent); background: var(--hover); padding: 0; }
 @media (max-width: 280px) {
