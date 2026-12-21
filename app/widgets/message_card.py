@@ -4599,8 +4599,13 @@ class MessageCard(SimpleCardWidget):
                 pass
 
     def apply_search_highlight(
-        self, query: str, *, scroll: bool = False, occurrence_index: int = 0,
-        tool_call_id: str | int | None = None, on_position=None,
+        self,
+        query: str,
+        *,
+        scroll: bool = False,
+        occurrence_index: int = 0,
+        tool_call_id: str | int | None = None,
+        on_position=None,
     ) -> int:
         """在当前卡片正文中高亮搜索词。网页正文通过 DOM，用户气泡使用选区。"""
         query = str(query or "").strip()
@@ -4639,8 +4644,11 @@ class MessageCard(SimpleCardWidget):
         script = search_highlight_script(query, occurrence_index if scroll else -1, tool_call_id)
 
         def current():
-            return (self._search_token is token and self.viewer is viewer
-                    and not (isinstance(viewer, QObject) and sip.isdeleted(viewer)))
+            return (
+                self._search_token is token
+                and self.viewer is viewer
+                and not (isinstance(viewer, QObject) and sip.isdeleted(viewer))
+            )
 
         def run(remaining=20):
             if not current():

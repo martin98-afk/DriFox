@@ -4,7 +4,7 @@
 from types import SimpleNamespace
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QTextEdit
 
@@ -229,3 +229,23 @@ def test_assistant_jump_targets_lazy_tool_result(search_page, qtbot):
     assert evaluate("document.querySelector('[data-dfx-find-active]').textContent") == "fox"
     assert evaluate("document.querySelector('[data-dfx-find-active]').closest('.tool-block').dataset.toolCallId") == "target"
     assert evaluate("document.querySelector('[data-dfx-find-active]').getBoundingClientRect().height") > 0
+
+
+def test_search_bar_is_owned_tool_window_for_gl_overlay(qapp):
+    from PyQt5.QtWidgets import QWidget
+
+    parent = QWidget()
+    bar = MessageSearchBar(parent)
+    assert bar.isWindow()
+    assert bar.parentWidget() is parent
+    assert bar.windowFlags() & Qt.Tool
+    parent.move(20, 30)
+    parent.resize(640, 480)
+    area = QWidget(parent)
+    area.setGeometry(30, 40, 500, 300)
+    from app.main_widget import OpenAIChatToolWindow
+
+    win = SimpleNamespace(_message_search_bar=bar, chat_scroll_area=area)
+    OpenAIChatToolWindow._position_message_search_bar(win)
+    assert bar.geometry().topLeft() == area.mapToGlobal(QPoint(10, 6))
+    assert bar.width() == 480

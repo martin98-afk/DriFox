@@ -29,6 +29,7 @@ from PyQt5.QtCore import (
     QEventLoop,
     QFileSystemWatcher,
     QMetaObject,
+    QPoint,
     QObject,
     QRunnable,
     Qt,
@@ -4062,8 +4063,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         area = getattr(self, "chat_scroll_area", None)
         if bar is None or area is None:
             return
-        rect = area.geometry()
-        bar.setGeometry(rect.x() + 10, rect.y() + 6, max(180, rect.width() - 20), 42)
+        point = area.mapToGlobal(QPoint(10, 6))
+        bar.setGeometry(point.x(), point.y(), max(180, area.width() - 20), 42)
         bar.raise_()
 
     def _close_message_search(self):
@@ -4140,7 +4141,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         hit_message = batch[message_index]
         tool_call_id = hit_message.get("tool_call_id") if hit_message.get("role") == "tool" else None
         target.apply_search_highlight(
-            query, scroll=True, occurrence_index=occurrence, tool_call_id=tool_call_id,
+            query,
+            scroll=True,
+            occurrence_index=occurrence,
+            tool_call_id=tool_call_id,
             on_position=lambda y, jump_target=target: self._position_search_match(jump_target, y),
         )
 
@@ -4154,7 +4158,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             target = max(0, min(self.chat_scroll_area.verticalScrollBar().maximum(), offset - 80))
             with self._programmatic_scroll():
                 self.chat_scroll_area.verticalScrollBar().setValue(target)
-        except (AttributeError, RuntimeError, TypeError, ValueError):
+        except AttributeError, RuntimeError, TypeError, ValueError:
             pass
 
     def _clear_command_shortcuts(self):

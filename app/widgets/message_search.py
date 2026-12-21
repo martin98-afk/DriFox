@@ -62,6 +62,9 @@ class MessageSearchBar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("messageSearchBar")
+        # QOpenGLWidget/Servo 共享纹理可能盖住普通 QWidget 子项。作为宿主拥有的
+        # Tool 窗口显示，确保搜索栏始终浮在消息卡片渲染表面之上。
+        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(42)
         layout = QHBoxLayout(self)
@@ -141,7 +144,6 @@ class MessageSearchBar(QFrame):
             "QPushButton { border: none; border-radius: 5px; padding: 0; }"
             f"QPushButton:hover {{ background: {Colors.HOVER_BG}; }}"
         )
-
 
 
 def search_highlight_script(query: str, index: int, tool_call_id: str | int | None = None) -> str:
