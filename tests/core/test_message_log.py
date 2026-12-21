@@ -123,6 +123,92 @@ def test_window_ids_distinguish_duplicate_message_occurrences(store):
     assert result["messages"][0]["message_id"] != result["messages"][1]["message_id"]
 
 
+def test_message_window_can_center_on_stable_message_id(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [{"role": "user", "content": f"message-{index}"} for index in range(20)]
+    assert store.session_repo.save({"session_id": "around", "messages": messages})
+    target_id = store.session_repo.get_message_window("around", before_index=11, limit=1)["messages"][0]["message_id"]
+
+    result = hm.get_session_message_window("around", limit=4, message_around_id=target_id)
+
+    assert result["found"] is True
+    assert [message["message_index"] for message in result["messages"]] == [9, 10, 11, 12]
+    assert result["messages"][1]["message_id"] == target_id
+
+
+def test_message_window_rejects_unknown_around_id(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    assert store.session_repo.save({"session_id": "around-missing", "messages": [{"role": "user", "content": "x"}]})
+
+    result = hm.get_session_message_window("around-missing", limit=4, message_around_id="0:deadbeef")
+
+    assert result["found"] is False
+    assert result["messages"] == []
+
+
+def test_legacy_message_window_returns_stable_ids_for_followup_navigation(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [{"role": "user", "content": f"legacy-{index}"} for index in range(6)]
+    assert store.session_repo.save({"session_id": "legacy-around", "messages": messages})
+    with store._db.atomic_write() as conn:
+        conn.execute("UPDATE sessions SET messages=? WHERE session_id=?", (serialize(messages), "legacy-around"))
+
+    first = hm.get_session_message_window("legacy-around", limit=2)
+    target_id = first["messages"][0]["message_id"]
+    centered = hm.get_session_message_window("legacy-around", limit=3, message_around_id=target_id)
+
+    assert centered["found"] is True
+    assert centered["messages"][1]["message_id"] == target_id
+
+
+def test_history_content_search_finds_older_message_and_returns_locator(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "这里记录了独特搜索词 blue-otter-739"},
+        {"role": "user", "content": "last"},
+    ]
+    assert store.session_repo.save({"session_id": "searchable", "messages": messages})
+
+    results = hm.search_session_content("blue-otter-739", session_ids=["searchable"])
+
+    assert len(results) == 1
+    assert results[0]["session_id"] == "searchable"
+    assert results[0]["message_index"] == 1
+    assert results[0]["message_id"] == store.session_repo.get_message_window("searchable", before_index=2, limit=1)[
+        "messages"
+    ][0]["message_id"]
+
+
+def test_history_content_search_walks_older_bounded_pages(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    messages = [{"role": "user", "content": f"row-{index}"} for index in range(250)]
+    messages[7] = {"role": "assistant", "content": "the archived needle cobalt-comet-842"}
+    assert store.session_repo.save({"session_id": "search-pages", "messages": messages})
+
+    results = hm.search_session_content("cobalt-comet-842", session_ids=["search-pages"], page_size=40)
+
+    assert len(results) == 1
+    assert results[0]["message_index"] == 7
+    assert "cobalt-comet-842" in results[0]["snippet"]
+
+
+def test_history_content_search_ignores_queries_shorter_than_three_characters(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    assert store.session_repo.save({"session_id": "short-query", "messages": [{"role": "user", "content": "ab"}]})
+
+    assert hm.search_session_content("ab", session_ids=["short-query"]) == []
+
+
+def test_history_content_search_stops_when_cancelled(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    assert store.session_repo.save({"session_id": "cancel-search", "messages": [{"role": "user", "content": "x"}]})
+
+    results = hm.search_session_content("cancellation", session_ids=["cancel-search"], is_cancelled=lambda: True)
+
+    assert results == []
+
+
 def test_busy_hook_display_marker_survives_message_log_reload(store):
     from app.core.conversation.message_content import group_messages_for_display
 

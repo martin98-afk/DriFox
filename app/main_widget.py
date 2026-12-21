@@ -1182,6 +1182,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 临时对话页标记：页内新建会话不落盘、不进历史，工作目录指向独立临时目录，
         # 关闭时整页目录删除（由 TabManagerWindow.enter_new_chat(temp_scope=True) / set_temp_scope 置位）
         self._is_temp_scope: bool = False
+        # 临时会话保留表（session_id → ChatSession）：切到其他会话后仍留在窗口内存，
+        # 历史列表「最近」分组可显示并切回；不落盘、不属于任何项目
+        self._temp_sessions: dict = {}
         # 唯一新建页草稿标记：尚未发送消息、不占标签页；首条消息发送时转正为标签页
         self._is_new_chat_draft: bool = False
         # perf: (#6a) provider 未就绪挂起/放行标记（实例级：多窗口隔离，review #8c）。
@@ -12540,6 +12543,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         _t1 = _time.perf_counter()
 
         previous_session = self.session_manager.get_current_session()
+        # 临时会话不落盘：新建会话前登记到保留表，切走后历史列表仍能显示与切回
+        self._remember_temp_session(previous_session)
         had_messages = bool(previous_session and previous_session.messages)
         # 运行中会话驻留卡片树（非运行且未开保留期 → 原销毁链）
         self._park_or_cache_current_session_cards()
@@ -13189,19 +13194,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         self._is_temp_scope = enabled
         session = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
-        if session is not None:
+        # 只同步空白草稿的临时属性：非空会话的 is_temp 在创建时已定，切临时态
+        # 不能把正在聊的普通会话标成临时（否则切走时跳过落盘直接丢失）
+        if session is not None and is_session_empty(session):
             session.is_temp = enabled
         if not enabled:
-            # 从临时态切回普通：清掉本窗口的整页临时目录（草稿尚未落盘，没有内容）
-            try:
-                import shutil
+            # 从临时态切回普通：没有保留的临时会话时清掉整页临时目录；
+            # 还有保留的临时会话（历史列表可切回）时目录要留着当工作目录
+            kept = bool(self.__dict__.get("_temp_sessions"))
+            if not kept and session is not None and getattr(session, "is_temp", False):
+                try:
+                    kept = not is_session_empty(session)
+                except Exception:
+                    kept = True
+            if not kept:
+                try:
+                    import shutil
 
-                shutil.rmtree(
-                    str(get_app_data_dir() / "tmp-sessions" / str(getattr(self, "_window_id", ""))),
-                    ignore_errors=True,
-                )
-            except Exception:
-                pass
+                    shutil.rmtree(
+                        str(get_app_data_dir() / "tmp-sessions" / str(getattr(self, "_window_id", ""))),
+                        ignore_errors=True,
+                    )
+                except Exception:
+                    pass
             container = getattr(self, "_project_branch_container", None)
             if container is not None:
                 container.setVisible(True)
@@ -13211,6 +13226,62 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._place_branch_widget()
         self._refresh_project_branch_style()
         self._sync_dialog_title()
+
+    def _remember_temp_session(self, session) -> None:
+        """登记临时会话到窗口保留表（切走不丢，历史列表「最近」可显示并切回）。
+
+        空草稿不登记（没有内容，切走即弃）；临时会话不落盘，靠窗口内存保留。
+        """
+        if session is None or not getattr(session, "is_temp", False):
+            return
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            return
+        try:
+            if is_session_empty(session):
+                return
+        except Exception:
+            return
+        box = self.__dict__.setdefault("_temp_sessions", {})
+        box[sid] = session
+
+    def _list_temp_sessions(self) -> list:
+        """当前窗口的临时会话（不落盘、不归属任何项目），供历史列表「最近」分组显示。"""
+        from app.utils.session_preview import get_message_preview
+
+        sessions = list((self.__dict__.get("_temp_sessions") or {}).values())
+        cur = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+        if cur is not None and getattr(cur, "is_temp", False):
+            sessions.insert(0, cur)
+        out = []
+        seen = set()
+        for session in sessions:
+            if session is None:
+                continue
+            sid = str(getattr(session, "session_id", "") or "")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            try:
+                if is_session_empty(session):
+                    continue
+                messages = list(getattr(session, "messages", None) or [])
+            except Exception:
+                continue
+            if not messages:
+                continue
+            title = str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "临时会话")
+            out.append(
+                {
+                    "session_id": sid,
+                    "title": title,
+                    "preview": str(get_message_preview(messages) or ""),
+                    "last_time": str(getattr(session, "last_updated", "") or ""),
+                    "message_count": len(messages),
+                }
+            )
+        out.sort(key=lambda item: item["last_time"], reverse=True)
+        return out
 
     def _promote_draft_tab(self) -> None:
         """唯一新建页草稿发出首条消息 → 转正为普通标签页（幂等）"""
@@ -17967,6 +18038,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 复用同一份草稿（已不是空白新建页）→ 表现为点击无反应。
         self._promote_draft_tab()
 
+        # 切到历史会话：当前临时会话先登记到窗口保留表（不落盘，切回靠它），
+        # 并退出临时态（保留的临时会话还在，不删临时目录）
+        self._remember_temp_session(
+            self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+        )
+        self.set_temp_scope(False)
+
         self._pending_history_load = None
         self._loading_session_id = session_id
         self._target_session_record = None
@@ -21375,6 +21453,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # _resume_session_stream_ui 重挂 UI 回调并重建流式卡片状态。
         # 这里只复位本窗口的流式展示状态（旧会话引擎保持运行）。
         current_session = self.session_manager.get_current_session() if self.session_manager else None
+        # 临时会话不落盘：切走前登记到窗口保留表，历史列表「最近」可显示并切回
+        self._remember_temp_session(current_session)
         current_sid = str(getattr(current_session, "session_id", "") or self._current_session_id or "")
         was_streaming = bool(self._is_streaming)
         if current_sid and not was_streaming:
@@ -21430,6 +21510,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 即便 session_id 在当前 SessionManager 中存在，其他窗口可能已更新该会话
         session_record = self.history_manager.get_session_by_session_id(session_id, cache_messages=False)
         if session_record:
+            # 切到历史会话：退出临时态（保留的临时会话还在，不删临时目录）
+            self.set_temp_scope(False)
             messages = session_record.get("messages") or []
             title = session_record.get("title") or session_record.get("name") or "历史对话"
             from app.widgets.ui_helpers import (
@@ -21476,8 +21558,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._display_current_session(history_first_paint=True)
             self._resume_session_stream_ui(session_id)
             self._release_inactive_session_messages()
+            # 历史页刷新：切走后临时会话行仍在「最近」、选中态跟随新会话
+            self._notify_history_data_changed()
         else:
-            # fallback: session_id 不在 history_manager 中，尝试 SessionManager
+            # fallback: 临时会话（不落盘，保留在本窗口内存）或 SessionManager 中未落库的会话
+            temp_session = (self.__dict__.get("_temp_sessions") or {}).get(session_id)
+            if temp_session is not None:
+                self.set_temp_scope(True)
+                self.backend.set_current_session(temp_session)
+                self._sync_team_markers_from_record({"session_id": session_id})
+                self._display_current_session(history_first_paint=True)
+                self._resume_session_stream_ui(session_id)
+                self._release_inactive_session_messages()
+                self._notify_history_data_changed()
+                return
             for i, session in enumerate(self.session_manager.get_all_sessions()):
                 if session.session_id == session_id:
                     self.backend.switch_session(i)
@@ -28249,7 +28343,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 临时对话页：关闭时删除整页临时工作目录（不入回收站，ignore_errors 防文件占用）。
             # ★ 必须在 cancel_streaming 之后：流式中关页时 worker 还持有 tmp 目录内
             # 文件句柄，先删会因 Windows 句柄锁基本失败（review m3）
-            if self.__dict__.get("_is_temp_scope", False):
+            # 保留的临时会话（_temp_sessions）同样用这份目录，关窗一并清掉
+            if self.__dict__.get("_is_temp_scope", False) or self.__dict__.get("_temp_sessions"):
                 try:
                     import shutil
 

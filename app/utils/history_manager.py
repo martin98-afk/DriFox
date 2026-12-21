@@ -2447,7 +2447,13 @@ class HistoryManager:
         return None
 
     def get_session_message_window(
-        self, session_id: str, *, before_index: int | None = None, limit: int = 60, content_limit: int = 0
+        self,
+        session_id: str,
+        *,
+        before_index: int | None = None,
+        limit: int = 60,
+        content_limit: int = 0,
+        message_around_id: str = "",
     ) -> Dict:
         """Return a bounded history page with stable absolute message indices."""
         if not session_id or limit <= 0:
@@ -2470,16 +2476,39 @@ class HistoryManager:
                     before_index=before_index,
                     limit=limit,
                     content_limit=content_limit,
+                    message_around_id=message_around_id,
                 )
                 if isinstance(result, dict):
                     return result
             except Exception as exc:  # noqa: BLE001 - history navigation must degrade safely
                 logger.warning(f"历史窗口读取失败 {session_id[:8]}: {exc}")
         messages = self.get_session_messages(session_id) or []
+        from app.core.store import message_log
+
+        if message_around_id:
+            target_index, _, digest_text = message_around_id.partition(":")
+            try:
+                target = int(target_index)
+            except ValueError:
+                target = -1
+            found = (
+                0 <= target < len(messages)
+                and message_log.digest(messages[target]).hex() == digest_text.lower()
+            )
+            if not found:
+                return {"messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
+                        "next_before_index": None, "message_count": len(messages), "found": False}
+            start = max(0, min(target - (limit - 1) // 2, len(messages) - limit))
+            before_index = min(len(messages), start + limit)
         end = len(messages) if before_index is None else min(len(messages), max(0, before_index))
         start = max(0, end - limit)
         page: List[Dict[str, Any]] = [
-            {**message, "message_index": index} for index, message in enumerate(messages[start:end], start)
+            {
+                **message,
+                "message_index": index,
+                "message_id": message_log.stable_message_id(index, message_log.digest(message)),
+            }
+            for index, message in enumerate(messages[start:end], start)
         ]
         if content_limit > 0:
             for message in page:
@@ -2495,9 +2524,90 @@ class HistoryManager:
             "has_more_before": start > 0,
             "next_before_index": start if start > 0 else None,
             "message_count": len(messages),
+            "found": True,
             "compaction_state": record.get("compaction_state") or {},
             "compaction_cache": record.get("compaction_cache") or {},
         }
+
+    def search_session_content(
+        self,
+        query: str,
+        *,
+        session_ids: Optional[List[str]] = None,
+        limit: int = 100,
+        page_size: int = 120,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Search transcript bodies in bounded pages and return one newest hit per session.
+
+        Queries shorter than three characters are ignored to keep interactive search
+        from scanning common fragments. Each matching result includes a stable message
+        locator that can be passed back to ``get_session_message_window``.
+        """
+        needle = str(query or "").strip().casefold()
+        if len(needle) < 3 or limit <= 0 or page_size <= 0:
+            return []
+        if session_ids is None:
+            session_ids = []
+            for record in self.get_history_list(None, merge_team=True) or []:
+                if record.get("session_id"):
+                    session_ids.append(str(record["session_id"]))
+                session_ids.extend(
+                    str(member.get("session_id") or "")
+                    for member in record.get("members") or []
+                    if member.get("session_id")
+                )
+
+        def searchable_text(value: Any) -> str:
+            if isinstance(value, str):
+                return value
+            if isinstance(value, list):
+                return "\n".join(searchable_text(part) for part in value)
+            if isinstance(value, dict):
+                if isinstance(value.get("text"), str):
+                    return value["text"]
+                return "\n".join(searchable_text(part) for part in value.values())
+            return ""
+
+        results: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw_sid in session_ids:
+            if is_cancelled and is_cancelled():
+                return results
+            sid = str(raw_sid or "")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            before_index = None
+            while len(results) < limit:
+                if is_cancelled and is_cancelled():
+                    return results
+                window = self.get_session_message_window(sid, before_index=before_index, limit=page_size)
+                messages = window.get("messages") or []
+                for message in reversed(messages):
+                    text = searchable_text(message.get("content"))
+                    folded = text.casefold()
+                    offset = folded.find(needle)
+                    if offset < 0:
+                        continue
+                    start = max(0, offset - 80)
+                    end = min(len(text), offset + len(query) + 120)
+                    snippet = text[start:end]
+                    results.append(
+                        {
+                            "session_id": sid,
+                            "message_index": message.get("message_index"),
+                            "message_id": message.get("message_id"),
+                            "role": message.get("role", ""),
+                            "snippet": ("…" if start else "") + snippet + ("…" if end < len(text) else ""),
+                            "match_offset": offset,
+                        }
+                    )
+                    break
+                if len(results) >= limit or not window.get("has_more_before"):
+                    break
+                before_index = window.get("next_before_index")
+        return results
 
     def get_sessions_messages_bulk(self, session_ids: List[str]) -> Dict[str, List[Dict]]:
         """[I8] 批量取多会话全量消息（团队恢复循环读批量化）。

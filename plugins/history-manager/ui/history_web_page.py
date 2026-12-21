@@ -7,7 +7,9 @@ import copy
 import json
 import os
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -131,7 +133,7 @@ class HistoryPage(WebUIPage):
         self._member_lookup: dict[str, dict] = {}
         self._last_states: dict[str, str] = {}
         self._rows_cache: tuple[list[dict], list[str], list[list[str]], list[str]] | None = None
-        self._rows_cache_key: str | None = None
+        self._rows_cache_key: tuple | None = None
         self._rows_cache_records: list[dict] | None = None
         # 未读会话集合：后台会话从运行态结束（run_finished/run_stopped）时记录，
         # 点击该会话（rpc_select）或成为当前会话后清除。
@@ -463,7 +465,23 @@ class HistoryPage(WebUIPage):
 
         current_id = str(self._snapshot().get("session_id") or "")
         states = self._runtime_states()
-        # 骨架缓存：records 未变（同一批轻量 dict 对象）且当前会话未变时复用 rows，
+        # 当前窗口的临时会话（不落盘、不属于任何项目）：只进「最近」分组
+        temp_api = api.get("temp_sessions") if isinstance(api, dict) else None
+        try:
+            temp_records = list(temp_api() or []) if callable(temp_api) else []
+        except Exception:
+            temp_records = []
+        temp_sig = tuple(
+            (
+                str(item.get("session_id") or ""),
+                str(item.get("title") or ""),
+                str(item.get("preview") or ""),
+                str(item.get("last_time") or ""),
+            )
+            for item in temp_records
+        )
+        cache_key = (current_id, temp_sig)
+        # 骨架缓存：records 未变（同一批轻量 dict 对象）且当前会话/临时会话未变时复用 rows，
         # 只就地更新 state/selected/meta/unread，省掉每次刷新重建 700+ 行 dict 的开销。
         # 契约：HistoryManager 任何字段变更都会 _mark_cache_dirty 清空轻量缓存，
         # 下次 get_history_list 重建新 dict（身份必变）；若上游改成原地改字段，
@@ -475,7 +493,7 @@ class HistoryPage(WebUIPage):
             and all(a is b for a, b in zip(prev_records, records))
         )
         cached = self._rows_cache
-        if cached is not None and same_records and self._rows_cache_key == current_id:
+        if cached is not None and same_records and self._rows_cache_key == cache_key:
             rows, row_sids, member_sids, times = cached
             changed = _apply_unread_transitions(self, states, _known_session_ids(self), current_id)
             unread = self.__dict__.get("_unread") or set()
@@ -518,6 +536,33 @@ class HistoryPage(WebUIPage):
         member_sids = []
         times = []
         all_sids: set[str] = set()
+        # 临时会话行（当前窗口内存，不落盘）：project 留空 = 不属于任何项目，
+        # 前端只把它们放进「最近」分组，不进项目分组/全部会话
+        for item in temp_records:
+            sid = str(item.get("session_id") or "")
+            if not sid:
+                continue
+            last_time = str(item.get("last_time") or "")
+            row_sids.append(sid)
+            member_sids.append([])
+            times.append(last_time)
+            all_sids.add(sid)
+            rows.append({
+                "id": sid,
+                "session_id": sid,
+                "title": str(item.get("title") or "临时会话"),
+                "desc": str(item.get("preview") or ""),
+                "project": "",
+                "branch": "",
+                "team": "",
+                "members": [],
+                "selected": sid == current_id,
+                "pinned": False,
+                "state": states.get(sid, ""),
+                "unread": False,
+                "meta": self._relative_time(last_time),
+                "temp": True,
+            })
         for record in records:
             project = str(record.get("project") or "默认项目")
             run_id = str(record.get("team_run_id") or "")
@@ -537,7 +582,7 @@ class HistoryPage(WebUIPage):
                 sids.append(sid)
                 if sid:
                     all_sids.add(sid)
-                members.append({"id": key, "name": name, "title": str(member.get("title") or ""),
+                members.append({"id": key, "session_id": sid, "name": name, "title": str(member.get("title") or ""),
                                 "state": state, "unread": False})
                 selected = selected or bool(sid and sid == current_id)
             row_state = states.get(str(record.get("session_id") or ""), "")
@@ -552,6 +597,7 @@ class HistoryPage(WebUIPage):
             times.append(last_time)
             rows.append({
                 "id": f"{run_id}:{project}" if run_id else row_sid,
+                "session_id": row_sid,
                 "title": str(record.get("team_name") or record.get("title") or "未命名会话"),
                 "desc": str(record.get("preview") or ""),
                 "project": project,
@@ -577,7 +623,7 @@ class HistoryPage(WebUIPage):
                 row_unread_flag = row_unread_flag or m_unread
             row["unread"] = row_unread_flag
         self._rows_cache = (rows, row_sids, member_sids, times)
-        self._rows_cache_key = current_id
+        self._rows_cache_key = cache_key
         self._rows_cache_records = list(records)
         _mark_rows_changed(self)
         return rows
@@ -779,7 +825,7 @@ class HistoryPage(WebUIPage):
         fn = api.get("new_temp") if api else None
         return self._result(bool(callable(fn) and fn()))
 
-    def rpc_select(self, session_id: str = "") -> dict:
+    def rpc_select(self, session_id: str = "", message_id: str = "") -> dict:
         if not session_id:
             return self._result(False)
         # 点击阅读即已读：清掉该会话（含团队成员对应会话）的未读标记
@@ -791,11 +837,76 @@ class HistoryPage(WebUIPage):
             if member_sid:
                 unread.discard(member_sid)
             api = _api("team.session")
-            selected = bool(api and api["enter_member"](member))
+            selected = bool(api and api["enter_member"](member, message_id=message_id))
         else:
             api = _api("session.manage")
-            selected = bool(api and api["select"](session_id))
+            select = api.get("select") if api else None
+            if callable(select):
+                try:
+                    selected = bool(select(session_id, message_id=message_id))
+                except TypeError:
+                    # 兼容未升级的第三方 session.manage provider。
+                    selected = bool(select(session_id))
+            else:
+                selected = False
         return self._result(selected)
+
+    def rpc_search_content(self, query: str = "", request_id: str = "") -> dict:
+        """Search visible history transcripts asynchronously and return message locators."""
+        jobs = self.__dict__.setdefault("_content_search_jobs", {})
+        lock = self.__dict__.setdefault("_content_search_lock", threading.Lock())
+        if request_id:
+            with lock:
+                job = jobs.get(request_id)
+                if job is None:
+                    return {"done": True, "results": []}
+                if not job["done"]:
+                    return {"done": False, "request_id": request_id}
+                jobs.pop(request_id, None)
+                return {"done": True, "results": job["results"]}
+        with lock:
+            for job in jobs.values():
+                if not job["done"]:
+                    job["cancel"].set()
+            jobs.clear()
+        term = str(query or "").strip()
+        if len(term) < 3 or self._tab != "history":
+            return {"done": True, "results": []}
+        api = _api("session.history")
+        search = api.get("search_content") if api else None
+        if not callable(search):
+            return {"done": True, "results": []}
+        session_ids = []
+        for row in self._history_rows():
+            if self._filter not in (_FILTER_ALL, str(row.get("project") or "")):
+                continue
+            session_id = str(row.get("session_id") or "")
+            if session_id:
+                session_ids.append(session_id)
+            session_ids.extend(
+                str(member.get("session_id") or "")
+                for member in row.get("members") or []
+                if member.get("session_id")
+            )
+        with lock:
+            token = uuid.uuid4().hex
+            cancel = threading.Event()
+            jobs[token] = {"done": False, "results": [], "cancel": cancel}
+
+        def run_search() -> None:
+            try:
+                results = search(term, session_ids=session_ids, limit=100, is_cancelled=cancel.is_set) or []
+            except Exception as exc:  # noqa: BLE001 - content search must not break the history pane
+                logger.warning(f"[history-manager] 正文搜索失败: {exc}")
+                results = []
+            with lock:
+                current = jobs.get(token)
+                if current is not None:
+                    current["results"] = results
+                    current["done"] = True
+
+        threading.Thread(target=run_search, name="DriFoxHistorySearch", daemon=True).start()
+        return {"done": False, "request_id": token}
 
     def rpc_pin(self, session_id: str = "", pinned: bool = False) -> dict:
         api = _api("session.history.write")

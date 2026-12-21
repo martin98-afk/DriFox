@@ -1001,12 +1001,22 @@ class SessionStore:
         return []
 
     def get_message_window(
-        self, session_id: str, *, before_index: Optional[int] = None, limit: int = 60, content_limit: int = 0
+        self,
+        session_id: str,
+        *,
+        before_index: Optional[int] = None,
+        limit: int = 60,
+        content_limit: int = 0,
+        message_around_id: str = "",
     ) -> Dict:
         """读取有限历史窗口，优先从消息日志索引只加载该窗口正文。"""
         if self._session_repo:
             return self._session_repo.get_message_window(
-                session_id, before_index=before_index, limit=limit, content_limit=content_limit
+                session_id,
+                before_index=before_index,
+                limit=limit,
+                content_limit=content_limit,
+                message_around_id=message_around_id,
             )
         return {
             "messages": [],

@@ -133,13 +133,17 @@ def theme_snapshot() -> Tuple[str, bool]:
         ("--selected", pick("selected_bg", "rgba(37, 99, 235, .18)")),
         ("--divider", pick("divider_color", "rgba(15, 23, 42, .08)")),
     ]
-    # 界面字体族：放进变量表，字体切换随 __startApplyTheme 一起刷新
+    # 界面字体族：放进变量表，字体切换随 __startApplyTheme 一起刷新。
+    # Qt 字体名在 WebView 里可能不可用（如 macOS 的「楷体」），必须带无衬线回退，
+    # 否则 Servo 回退到默认衬线体，与 Qt 界面（回退系统字体）不一致。
     try:
         from app.utils.design_tokens import _get_global_font
 
-        pairs.append(("--font-family", "'" + str(_get_global_font()).replace("'", "") + "'"))
+        family = str(_get_global_font()).replace("'", "").strip()
     except Exception:  # noqa: BLE001
-        pairs.append(("--font-family", "sans-serif"))
+        family = ""
+    fallback = f"'{family}', " if family else ""
+    pairs.append(("--font-family", fallback + "'PingFang SC', 'Microsoft YaHei', sans-serif"))
     # 字号随界面字号档位缩放（scale_font_size 同源 delta）
     try:
         from app.utils.design_tokens import FONT_SIZE_OPTIONS, get_ui_font_size_key
@@ -246,18 +250,16 @@ button{font-family:inherit}
 .sec-title{font-size:var(--fs-13);font-weight:600;color:var(--text);letter-spacing:.01em}
 .ghost-btn{appearance:none;border:0;background:transparent;color:var(--text-3);font-size:var(--fs-12);
   cursor:pointer;border-radius:6px;padding:3px 7px;display:inline-flex;align-items:center;gap:5px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:10px}
-.pcard{appearance:none;font-family:inherit;display:flex;flex-direction:column;align-items:flex-start;
-  justify-content:flex-start;gap:12px;min-height:92px;padding:14px;border:1px solid var(--divider);
-  border-radius:14px;background:var(--surface);color:var(--text);cursor:pointer;text-align:left;
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:8px}
+.pcard{appearance:none;font-family:inherit;display:flex;flex-direction:row;align-items:center;
+  justify-content:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--divider);
+  border-radius:12px;background:var(--surface);color:var(--text);cursor:pointer;text-align:left;
   transition:border-color .14s,transform .14s}
 .pcard:hover{border-color:var(--accent);transform:translateY(-1px)}
 .pcard:active{transform:translateY(0)}
-.pcard .pic{width:32px;height:32px;border-radius:9px;background:var(--hover);color:var(--accent);
-  display:inline-flex;align-items:center;justify-content:center;overflow:hidden}
-.pcard .pname{font-size:var(--fs-15);font-weight:500;color:var(--text);max-width:100%;overflow:hidden;
+.pcard .pic{width:32px;height:32px;border-radius:8px;background:var(--hover);color:var(--accent);
+  display:inline-flex;align-items:center;justify-content:center;overflow:hidden;flex:0 0 auto}
+.pcard .pname{flex:1;min-width:0;font-size:var(--fs-14);font-weight:500;color:var(--text);overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 img.ic{display:block;width:19px;height:19px;object-fit:contain}
 html[data-theme="light"] img.ic.d{display:none}
@@ -267,7 +269,6 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
 .empty{display:none;padding:26px 0;text-align:center;color:var(--text-3);font-size:var(--fs-12)}
 @media (min-width: 620px){
   .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .pcard{min-height:104px}
 }
 
 .mgr-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:2px}

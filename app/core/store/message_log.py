@@ -63,6 +63,11 @@ def digest(message: dict) -> bytes:
     return hashlib.sha256(orjson.dumps(message, option=orjson.OPT_SORT_KEYS)).digest()
 
 
+def stable_message_id(index: int, message_digest: bytes) -> str:
+    """Return a transcript-occurrence ID that remains distinct for duplicates."""
+    return f"{index}:{message_digest.hex()}"
+
+
 def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
     refs: list[bytes] = []
     count = 0
@@ -238,7 +243,7 @@ def read_message_window(
             # Digest alone identifies shared immutable content, not a transcript
             # occurrence. Prefix the absolute position so duplicate messages remain
             # independently addressable within this transcript revision.
-            message["message_id"] = f"{index}:{key.hex()}"
+            message["message_id"] = stable_message_id(index, key)
             messages.append(message)
 
     partial = None

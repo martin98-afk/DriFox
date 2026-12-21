@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import time
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -95,6 +96,50 @@ def test_history_rows_cache_updates_selected_and_state(monkeypatch):
     assert rows2 is not rows
     assert rows2[1]["selected"] and not rows2[0]["selected"]
     assert rows2[1]["state"] == "streaming"
+
+
+def test_history_content_search_scopes_to_visible_session_and_team_member_ids(monkeypatch):
+    web = _web()
+    records = [
+        {
+            "session_id": "leader-1",
+            "team_run_id": "run-1",
+            "team_name": "团队",
+            "title": "领导会话",
+            "project": "项目 P",
+            "members": [{"session_id": "member-1", "agent_name": "成员"}],
+        },
+        {"session_id": "session-2", "title": "普通会话", "project": "项目 P"},
+    ]
+    captured = {}
+
+    def api_for(cap):
+        if cap != "session.history":
+            return None
+        return {
+            "list": lambda *args: records,
+            "search_content": lambda query, **kwargs: captured.update(query=query, **kwargs) or [],
+        }
+
+    monkeypatch.setattr(web, "_api", api_for)
+    page = _make_page(web)
+
+    started = web.HistoryPage.rpc_search_content(page, "rare phrase")
+    assert started["done"] is False
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        result = web.HistoryPage.rpc_search_content(page, request_id=started["request_id"])
+        if result["done"]:
+            break
+        time.sleep(0.01)
+
+    assert result == {"done": True, "results": []}
+    assert {key: value for key, value in captured.items() if key != "is_cancelled"} == {
+        "query": "rare phrase",
+        "session_ids": ["leader-1", "member-1", "session-2"],
+        "limit": 100,
+    }
+    assert callable(captured["is_cancelled"])
 
 
 def test_state_refresh_emits_incremental_state_only(monkeypatch):

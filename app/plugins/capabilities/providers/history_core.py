@@ -74,17 +74,45 @@ def _session_history(host: Any):
         return _history().get_session_messages(session_id)
 
     def get_message_window(
-        session_id: str, *, before_index: int | None = None, limit: int = 60, content_limit: int = 0
+        session_id: str,
+        *,
+        before_index: int | None = None,
+        limit: int = 60,
+        content_limit: int = 0,
+        message_around_id: str = "",
     ) -> dict:
         return _history().get_session_message_window(
             session_id,
             before_index=before_index,
             limit=limit,
             content_limit=content_limit,
+            message_around_id=message_around_id,
+        )
+
+    def search_content(
+        query: str,
+        *,
+        session_ids: list[str] | None = None,
+        limit: int = 100,
+        is_cancelled=None,
+    ) -> list[dict]:
+        return _history().search_session_content(
+            query, session_ids=session_ids, limit=limit, is_cancelled=is_cancelled
         )
 
     def team_sessions(run_id: str) -> list:
         return list(_history().get_team_sessions_by_run_id(run_id) or [])
+
+    def temp_sessions() -> list:
+        """当前窗口内存里的临时会话（不落盘、不属于任何项目，供「最近」分组显示）。"""
+        fn = getattr(host, "_list_temp_sessions", None)
+        if not callable(fn):
+            return []
+        try:
+            return list(fn() or [])
+        except Exception as e:
+            logger.warning(f"[Capability] 读取临时会话失败: {e}")
+            return []
 
     return {
         "list": list_sessions,
@@ -94,7 +122,9 @@ def _session_history(host: Any):
         "session": get_session,
         "messages": get_messages,
         "message_window": get_message_window,
+        "search_content": search_content,
         "team_sessions": team_sessions,
+        "temp_sessions": temp_sessions,
     }
 
 

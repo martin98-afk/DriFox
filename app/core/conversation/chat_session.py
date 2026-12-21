@@ -186,10 +186,11 @@ class ChatSession:
         """释放消息体（保留元数据与 message_count），返回释放的条数。
 
         前置条件：已注入 loader，否则拒绝释放（数据不可恢复就不释放）。
+        临时会话不落盘、loader 重载不到，释放即丢消息，一律拒绝。
         """
         if self._messages_released or not self._messages:
             return 0
-        if self._messages_loader is None:
+        if self._messages_loader is None or getattr(self, "is_temp", False):
             return 0
         released = len(self._messages)
         self.message_count = released

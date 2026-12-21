@@ -1288,7 +1288,13 @@ class SessionRepository:
         return merge_extras_into(msgs, extras)
 
     def get_message_window(
-        self, session_id: str, *, before_index: int | None = None, limit: int = 60, content_limit: int = 0
+        self,
+        session_id: str,
+        *,
+        before_index: int | None = None,
+        limit: int = 60,
+        content_limit: int = 0,
+        message_around_id: str = "",
     ) -> Dict[str, Any]:
         """Read a bounded history window without materializing older message bodies."""
         if not session_id or not self._db:
@@ -1305,6 +1311,20 @@ class SessionRepository:
             raw, state_raw, cache_raw = row
             head = message_log.revision(raw)
             if head:
+                if message_around_id:
+                    refs = message_log.replay(self._db._conn, session_id, head)
+                    target_index, _, digest_text = message_around_id.partition(":")
+                    try:
+                        target = int(target_index)
+                    except ValueError:
+                        target = -1
+                    if not (0 <= target < len(refs)) or refs[target].hex() != digest_text.lower():
+                        return {
+                            "messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
+                            "next_before_index": None, "message_count": len(refs), "found": False,
+                        }
+                    start = max(0, min(target - (limit - 1) // 2, len(refs) - limit))
+                    before_index = min(len(refs), start + limit)
                 result = message_log.read_message_window(
                     self._db._conn, session_id, head, before_index, limit, KEEP_RECENT_ROUNDS
                 )
@@ -1313,16 +1333,41 @@ class SessionRepository:
                 # readable behavior while clearly keeping the optimized path for v1 logs.
                 messages = deserialize(raw) if isinstance(raw, (bytes, str)) else []
                 messages = messages or []
+                if message_around_id:
+                    target_index, _, digest_text = message_around_id.partition(":")
+                    try:
+                        target = int(target_index)
+                    except ValueError:
+                        target = -1
+                    found = (
+                        0 <= target < len(messages)
+                        and message_log.digest(messages[target]).hex() == digest_text.lower()
+                    )
+                    if not found:
+                        return {
+                            "messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
+                            "next_before_index": None, "message_count": len(messages), "found": False,
+                        }
+                    start = max(0, min(target - (limit - 1) // 2, len(messages) - limit))
+                    before_index = min(len(messages), start + limit)
                 end = len(messages) if before_index is None else min(len(messages), max(0, before_index))
                 start = max(0, end - max(1, limit))
                 result = {
-                    "messages": [dict(message, message_index=index) for index, message in enumerate(messages[start:end], start)],
+                    "messages": [
+                        dict(
+                            message,
+                            message_index=index,
+                            message_id=message_log.stable_message_id(index, message_log.digest(message)),
+                        )
+                        for index, message in enumerate(messages[start:end], start)
+                    ],
                     "start_index": start,
                     "end_index": end,
                     "has_more_before": start > 0,
                     "next_before_index": start if start > 0 else None,
                     "message_count": len(messages),
                 }
+            result["found"] = True
             result["compaction_state"] = deserialize(state_raw) if isinstance(state_raw, (bytes, str)) else state_raw or {}
             result["compaction_cache"] = deserialize(cache_raw) if isinstance(cache_raw, (bytes, str)) else cache_raw or {}
         if content_limit > 0:

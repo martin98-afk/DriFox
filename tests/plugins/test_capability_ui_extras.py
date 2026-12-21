@@ -221,11 +221,33 @@ def test_session_history_exposes_bounded_message_window(monkeypatch):
     ))
 
     api = history_core._session_history(None)
-    result = api["message_window"]("session-x", before_index=20, limit=8, content_limit=500)
+    result = api["message_window"](
+        "session-x", before_index=20, limit=8, content_limit=500, message_around_id="12:abc123"
+    )
 
     assert result == (
         "session-x",
-        {"before_index": 20, "limit": 8, "content_limit": 500},
+        {"before_index": 20, "limit": 8, "content_limit": 500, "message_around_id": "12:abc123"},
+        expected,
+    )
+
+
+def test_session_history_exposes_content_search(monkeypatch):
+    import app.plugins.capabilities.providers.history_core as history_core
+
+    expected = [{"session_id": "session-x", "message_id": "3:abc"}]
+    monkeypatch.setattr(
+        history_core,
+        "_history",
+        lambda: SimpleNamespace(search_session_content=lambda query, **kwargs: (query, kwargs, expected)),
+    )
+
+    api = history_core._session_history(None)
+    result = api["search_content"]("distinct phrase", session_ids=["session-x"], limit=12)
+
+    assert result == (
+        "distinct phrase",
+        {"session_ids": ["session-x"], "limit": 12, "is_cancelled": None},
         expected,
     )
 

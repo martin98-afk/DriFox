@@ -9,6 +9,7 @@ Object.assign(ICONS, {
     download: '<path d="M8 2v8L5 7m3 3 3-3M2 10v3h12v-3"/>',
     close: '<path d="M3 3l10 10M13 3 3 13"/>',
     team: '<circle cx="6" cy="5" r="2.5"/><path d="M1.5 13a4.5 4 0 0 1 9 0M11 3a2.5 2.5 0 0 1 0 5m1 1q2.5 1 2.5 4"/>',
+    hourglass: '<path d="M4 2.5h8M4 13.5h8M5 2.5c0 3 3 3.6 3 5.5s-3 2.5-3 5.5M11 2.5c0 3-3 3.6-3 5.5s3 2.5 3 5.5"/>',
 });
 
 const root = document.getElementById('root');
@@ -28,6 +29,9 @@ let prefSeq = 0;
 const archiving = new Set();
 let archivingTimer = 0;
 let query = '';
+let contentHits = new Map();
+let contentSearchSeq = 0;
+let contentSearchTimer = 0;
 let appliedQuery = null;
 let visualRevision = 0;
 let scrollTimer = null;
@@ -35,6 +39,18 @@ let stateRowById = new Map();
 let stateMemberById = new Map();
 const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onInput: value => {
     query = value.trim().toLowerCase();
+    contentHits = new Map();
+    const seq = ++contentSearchSeq;
+    window.clearTimeout(contentSearchTimer);
+    if (query.length >= 3 && state.tab !== 'archived') {
+        contentSearchTimer = window.setTimeout(() => {
+            drifox.rpc('search_content', {query}).then(result => {
+                if (seq !== contentSearchSeq || query !== value.trim().toLowerCase()) return;
+                if (result.done) applyContentSearch(result.results || []);
+                else pollContentSearch(result.request_id, seq, query);
+            }).catch(() => {});
+        }, 260);
+    }
     host.scrollTop = 0;
     draw();
 }});
@@ -47,6 +63,23 @@ root.append(head, host, foot);
 // 搜索行暂时去掉（侧栏里太松散）：search 对象仍保留，游离节点上的 set/focus 调用安全
 head.append(projectOverview, closeButton);
 const rowKey = item => item.kind + (item.zone ? ':' + item.zone : '') + ':' + item.id;
+
+function applyContentSearch(results) {
+    contentHits = new Map(results.map(item => [item.session_id, item]));
+    draw();
+}
+
+function pollContentSearch(requestId, seq, expectedQuery) {
+    if (!requestId || seq !== contentSearchSeq || query !== expectedQuery) return;
+    window.setTimeout(() => {
+        if (seq !== contentSearchSeq || query !== expectedQuery) return;
+        drifox.rpc('search_content', {request_id:requestId}).then(result => {
+            if (seq !== contentSearchSeq || query !== expectedQuery) return;
+            if (result.done) applyContentSearch(result.results || []);
+            else pollContentSearch(requestId, seq, expectedQuery);
+        }).catch(() => {});
+    }, 140);
+}
 const list = kit.list(host, {
     key: rowKey,
     render: renderRow,
@@ -170,6 +203,7 @@ function stateKind(state) {
 function projectStateCounts() {
     const out = new Map();
     for (const row of state.rows || []) {
+        if (row.temp) continue; // 临时会话不属于任何项目
         if (archiving.has(row.id)) continue;
         let bucket = out.get(row.project);
         if (!bucket) {
@@ -377,18 +411,31 @@ function matches(...fields) {
     return fields.some(field => field && field.toLowerCase().includes(query));
 }
 
+function matchesRow(row, ...fields) {
+    return matches(...fields) || contentHits.has(row.session_id)
+        || (row.members || []).some(member => contentHits.has(member.session_id));
+}
+
 function pushChatRows(result, rows) {
     for (const row of rows) {
+        const rootHit = contentHits.get(row.session_id);
+        const localMatch = matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
+            ...(row.members || []).flatMap(member => [member.name, member.title]));
         if (!row.team) {
-            result.push({...row, kind:'history', unread:!!row.unread});
+            result.push({...row, desc:rootHit ? rootHit.snippet : row.desc, kind:'history', unread:!!row.unread});
             continue;
         }
         const opened = teams.has(teamKey(row)) || Boolean(query);
         result.push({...row, kind:'history', unread:!!row.unread, opened, selected:row.selected && !opened});
         if (opened) {
-            for (const member of row.members) {
+            const visibleMembers = !localMatch && !rootHit
+                ? row.members.filter(member => contentHits.has(member.session_id))
+                : row.members;
+            for (const member of visibleMembers) {
+                const hit = contentHits.get(member.session_id);
                 result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name,
-                    state:member.state || '', unread:!!member.unread, zone:row.zone || ''});
+                    ...(hit ? {desc:hit.snippet} : {}), state:member.state || '', unread:!!member.unread,
+                    zone:row.zone || ''});
             }
         }
     }
@@ -400,7 +447,8 @@ function sectionLabel(id, title, folded, extra) {
     return {id, kind:'label', title, section:true, folded, ...extra};
 }
 
-// 最近分组：按最后用户发言时间倒序（state.rows 顺序）取前 N 条，方便追踪刚聊过的会话
+// 最近分组：按最后用户发言时间倒序（state.rows 顺序）取前 N 条，方便追踪刚聊过的会话；
+// 临时会话（不落盘、不属于任何项目）排最前，只进本分组
 function recentChatRows(rows) {
     const out = [];
     pushChatRows(out, rows.slice(0, RECENT_LIMIT).map(row => ({...row, flat:true, zone:'recent'})));
@@ -408,17 +456,27 @@ function recentChatRows(rows) {
 }
 
 function mergedRows() {
-    const projects = state.filter !== state.filterAll
+    const filtered = state.filter !== state.filterAll;
+    const projects = filtered
         ? [state.filter]
         : state.projects.filter(p => !prefs.hidden.includes(p));
     const allowed = new Set(projects);
     const pins = [];
     const rest = [];
     const ordered = [];
+    const tempRows = [];
     for (const row of state.rows) {
+        if (row.temp) {
+            // 临时会话不属于任何项目：只在「最近」分组显示（筛选某项目时不显示）
+            if (filtered) continue;
+            if (archiving.has(row.id)) continue;
+            if (query && !matchesRow(row, row.title, row.desc, row.branch)) continue;
+            tempRows.push(row);
+            continue;
+        }
         if (!allowed.has(row.project)) continue;
         if (archiving.has(row.id)) continue;
-        if (query && !matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
+        if (query && !matchesRow(row, row.title, row.desc, row.project, nameOf(row.project), row.branch,
             ...row.members.flatMap(m => [m.name,m.title]))) continue;
         ordered.push(row);
         (row.pinned ? pins : rest).push(row);
@@ -428,7 +486,7 @@ function mergedRows() {
     const folded = id => !query && prefs.collapsed.includes(id);
     const pinRows = [];
     pushChatRows(pinRows, pins.map(row => ({...row, flat:true})));
-    const recentRows = recentChatRows(ordered);
+    const recentRows = recentChatRows([...tempRows, ...ordered]);
     const restRows = [];
     pushChatRows(restRows, rest.map(row => ({...row, flat:true})));
     const result = [];
@@ -453,10 +511,19 @@ function treeRows() {
     const groups = new Map(projects.map(name => [name, []]));
     const pins = [];
     const allowed = [];
+    const tempRows = [];
     for (const row of state.rows) {
+        if (row.temp) {
+            // 临时会话不属于任何项目：只在「最近」分组显示（筛选某项目时不显示）
+            if (filtered) continue;
+            if (archiving.has(row.id)) continue;
+            if (query && !matchesRow(row, row.title, row.desc, row.branch)) continue;
+            tempRows.push(row);
+            continue;
+        }
         if (!groups.has(row.project)) continue;
         if (archiving.has(row.id)) continue;
-        if (query && !matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
+        if (query && !matchesRow(row, row.title, row.desc, row.project, nameOf(row.project), row.branch,
             ...row.members.flatMap(m => [m.name,m.title]))) continue;
         allowed.push(row);
         (row.pinned ? pins : groups.get(row.project)).push(row);
@@ -476,7 +543,7 @@ function treeRows() {
             pushProjectRows(pinnedRows, project, groups.get(project), countsByProject.get(project));
         }
     }
-    const recentRows = recentChatRows(allowed);
+    const recentRows = recentChatRows([...tempRows, ...allowed]);
     const projectRows = [];
     for (const project of projects) {
         if (!prefs.pinned.includes(project)) {
@@ -655,7 +722,7 @@ const formatMeta = meta => (meta || '').replace('分钟前','分').replace('小�
 function rowShape(item) {
     if (item.kind === 'member') return ['member', item.id, item.project || '', item.name || ''].join('|');
     return ['chat', item.kind, item.id, item.team || '', item.path || '', item.flat ? 1 : 0,
-        item.pinned ? 1 : 0, item.project || ''].join('|');
+        item.pinned ? 1 : 0, item.project || '', item.temp ? 1 : 0].join('|');
 }
 
 function setUnread(b, parts, item) {
@@ -808,7 +875,10 @@ function renderRow(node, item) {
         node.dataset.project = p;
         node.onpointerdown = e => beginProjectDrag(e, p);
     } else if (item.kind === 'member') {
-        const b = control(item.name,null,() => act('select',{session_id:item.id}),'member-row');
+        const b = control(item.name,null,() => {
+            const hit = contentHits.get(item.id);
+            act('select',{session_id:item.id, message_id:hit ? hit.message_id : ''});
+        },'member-row');
         b.title = [item.name,item.desc].filter(Boolean).join(' · ');
         b.lastChild.dataset.fit = '';
         b.lastChild.dataset.query = query;
@@ -834,6 +904,8 @@ function toggleProjectFold(project) {
 
 function chatActions(item) {
     const box = el('div', 'chat-actions');
+    // 临时会话不落盘：没有置顶/归档/移动项目等持久化操作
+    if (item.temp) return box;
     const add = (label, glyph, action, extra) => {
         const btn = el('button', 'row-action' + (extra ? ' ' + extra : ''));
         btn.type = 'button';
@@ -861,7 +933,7 @@ function chatActions(item) {
 function renderChat(node,item) {
     // 增量更新不重建节点：点击/右键时从 node._item 取最新数据（kit.list 渲染后回写）
     const current = () => node._item || item;
-    const b = control(item.title, item.pinned ? 'pin' : item.team ? 'team' : null, () => {
+    const b = control(item.title, item.pinned ? 'pin' : item.team ? 'team' : item.temp ? 'hourglass' : null, () => {
         const cur = current();
         if (cur.team) {
             const key = teamKey(cur);
@@ -870,7 +942,10 @@ function renderChat(node,item) {
             else teams.add(key);
             draw();
         } else if (cur.path) chatMenu(b, cur);
-        else act('select',{session_id:cur.id});
+        else {
+            const hit = contentHits.get(cur.id);
+            act('select',{session_id:cur.id, message_id:hit ? hit.message_id : ''});
+        }
     }, item.pinned || item.path || item.flat ? 'pick' : 'pick indent');
     b.title = [item.title,item.project,item.branch,item.desc].filter(Boolean).join(' · ');
     const caption = el('span', 'caption');
@@ -900,7 +975,13 @@ function renderChat(node,item) {
     setUnread(b, node._parts, item);
     node.onmouseenter = () => startCaptionSlide(node);
     node.onmouseleave = () => stopCaptionSlide(node);
-    node.oncontextmenu = e => {e.preventDefault(); e.stopPropagation(); chatMenu({x:e.clientX, y:e.clientY}, current());};
+    node.oncontextmenu = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const cur = current();
+        if (cur.temp) return; // 临时会话不落盘，不弹置顶/移动/归档菜单
+        chatMenu({x:e.clientX, y:e.clientY}, cur);
+    };
 }
 
 // ── 项目拖拽排序（类似 Codex：浮动行跟随指针 + 蓝色插入指示线）──
