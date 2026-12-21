@@ -13465,6 +13465,33 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         out.sort(key=lambda item: item["last_time"], reverse=True)
         return out
 
+    def _close_temp_session(self, session_id: str) -> bool:
+        """关闭（丢弃）窗口内存里的临时会话（历史列表临时行的「关闭」）。
+
+        非当前会话：从保留表移除即可；当前会话：流式中拒绝，否则重置为
+        新的空白会话（继承当前页的临时态）。临时会话不落盘，不写归档。
+        """
+        sid = str(session_id or "")
+        if not sid:
+            return False
+        box = self.__dict__.setdefault("_temp_sessions", {})
+        current = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+        current_sid = str(getattr(current, "session_id", "") or "")
+        is_current = bool(current is not None and current_sid == sid and getattr(current, "is_temp", False))
+        if not is_current and sid not in box:
+            return False
+        if is_current and getattr(self, "_is_streaming", False):
+            return False
+        box.pop(sid, None)
+        if is_current:
+            self._reset_after_chat_removal()
+            # 临时对话页内新建的空白会话一律继承临时态（与 _create_new_session 同口径）
+            new_session = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+            if new_session is not None:
+                new_session.is_temp = bool(self.__dict__.get("_is_temp_scope", False))
+        self._notify_history_data_changed()
+        return True
+
     def _promote_draft_tab(self) -> None:
         """唯一新建页草稿发出首条消息 → 转正为普通标签页（幂等）"""
         if not getattr(self, "_is_new_chat_draft", False):
@@ -18863,6 +18890,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _on_user_added(self, session):
         if not getattr(self, "_is_destroyed", False) and self.session_manager.get_current_session() is session:
             self._commit_message_change()
+            if getattr(session, "is_temp", False):
+                # 临时会话不落盘（保存链空操作）：用户消息入库后通知历史列表刷新
+                self._notify_history_data_changed()
 
     def _persist_stream_piece(self, field: str, piece: str) -> None:
         if not piece or not getattr(self, "_is_streaming", False) or getattr(self, "_session_switched", False):
@@ -24357,6 +24387,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if self.history_manager and not getattr(self, "_session_switched", False):
             self._save_current_session_to_history()
+            _finished_session = self.session_manager.get_current_session()
+            if _finished_session is not None and getattr(_finished_session, "is_temp", False):
+                # 临时会话不落盘：流结束仍通知历史列表刷新（时间/预览）
+                self._notify_history_data_changed()
 
         # 🛡️ 延迟非UI关键操作到下一轮事件循环，让上一次 _perform_update 的
         # WebEngine layout/paint 事件有机会先被处理，避免主线程连续阻塞导致

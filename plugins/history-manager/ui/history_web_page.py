@@ -825,6 +825,12 @@ class HistoryPage(WebUIPage):
         fn = api.get("new_temp") if api else None
         return self._result(bool(callable(fn) and fn()))
 
+    def rpc_close_temp(self, session_id: str = "") -> dict:
+        """关闭临时会话（不落盘）：从窗口内存移除；当前会话则回到空白临时页。"""
+        api = _api("session.manage")
+        fn = api.get("close_temp") if api else None
+        return self._result(bool(callable(fn) and fn(session_id)))
+
     def rpc_select(self, session_id: str = "", message_id: str = "") -> dict:
         if not session_id:
             return self._result(False)

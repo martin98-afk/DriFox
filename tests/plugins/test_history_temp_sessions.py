@@ -269,3 +269,112 @@ def test_temp_session_messages_never_released():
     released = session.release_messages()
     assert released == 0
     assert session.messages and not session.messages_released
+
+
+def test_close_temp_session_removes_kept_session():
+    """关闭非当前临时会话：从保留表移除并通知历史刷新；不存在的 id 返回 False。"""
+    import app.main_widget as mw
+
+    temp = _temp_chat()
+    calls = []
+    widget = SimpleNamespace(
+        _temp_sessions={temp.session_id: temp},
+        session_manager=SimpleNamespace(get_current_session=lambda: None),
+        _is_streaming=False,
+        _notify_history_data_changed=lambda: calls.append("notify"),
+        _reset_after_chat_removal=lambda: calls.append("reset"),
+    )
+    assert mw.OpenAIChatToolWindow._close_temp_session(widget, temp.session_id) is True
+    assert temp.session_id not in widget._temp_sessions
+    assert calls == ["notify"]
+    assert mw.OpenAIChatToolWindow._close_temp_session(widget, "missing") is False
+
+
+def test_close_current_temp_session_resets_to_temp_blank():
+    """关闭当前临时会话：流式中拒绝；否则重置为空白会话并继承临时态。"""
+    import app.main_widget as mw
+
+    temp = _temp_chat()
+    blank = _temp_chat(name="新对话", content="")
+    blank.is_temp = False
+    holder = {"current": temp}
+    calls = []
+    widget = SimpleNamespace(
+        _temp_sessions={},
+        session_manager=SimpleNamespace(get_current_session=lambda: holder["current"]),
+        _is_streaming=True,
+        _is_temp_scope=True,
+        _notify_history_data_changed=lambda: calls.append("notify"),
+    )
+    assert mw.OpenAIChatToolWindow._close_temp_session(widget, temp.session_id) is False
+    assert calls == []
+
+    widget._is_streaming = False
+
+    def _reset():
+        calls.append("reset")
+        holder["current"] = blank
+
+    widget._reset_after_chat_removal = _reset
+    assert mw.OpenAIChatToolWindow._close_temp_session(widget, temp.session_id) is True
+    assert calls == ["reset", "notify"]
+    assert blank.is_temp is True
+
+
+def test_on_user_added_notifies_for_temp_session_only():
+    """临时会话发消息后通知历史列表刷新；普通会话仍走保存链。"""
+    import app.main_widget as mw
+
+    temp = _temp_chat()
+    calls = []
+    widget = SimpleNamespace(
+        session_manager=SimpleNamespace(get_current_session=lambda: temp),
+        _is_destroyed=False,
+        _commit_message_change=lambda: calls.append("commit"),
+        _notify_history_data_changed=lambda: calls.append("notify"),
+    )
+    mw.OpenAIChatToolWindow._on_user_added(widget, temp)
+    assert calls == ["commit", "notify"]
+
+    calls.clear()
+    normal = _temp_chat()
+    normal.is_temp = False
+    widget.session_manager = SimpleNamespace(get_current_session=lambda: normal)
+    mw.OpenAIChatToolWindow._on_user_added(widget, normal)
+    assert calls == ["commit"]
+
+
+def test_title_commit_temp_notifies_history():
+    """临时会话标题只刷 UI：提交后通知历史列表刷新标题。"""
+    from app.plugins.capabilities.providers.title_core import _session_title_commit
+
+    session = _temp_chat(name="旧标题")
+    calls = []
+    target = SimpleNamespace(
+        backend=SimpleNamespace(get_current_session=lambda: session),
+        _current_session_id=session.session_id,
+        title_edit=SimpleNamespace(setText=lambda t: calls.append(("title", t))),
+        _sync_dialog_title=lambda: calls.append(("sync",)),
+        _notify_history_data_changed=lambda: calls.append(("notify",)),
+    )
+    commit = _session_title_commit(target)
+    assert commit(title="新标题") is True
+    assert session.topic_summary == "新标题"
+    assert ("notify",) in calls
+
+
+def test_session_manage_close_temp_and_rpc(monkeypatch):
+    """session.manage.close_temp 转发宿主关闭；历史页 rpc_close_temp 调该动作。"""
+    from app.plugins.capabilities.providers.history_core import _session_manage
+
+    seen = []
+    host = SimpleNamespace(_close_temp_session=lambda sid: (seen.append(sid), True)[1])
+    api = _session_manage(host)
+    assert api["close_temp"]("t1") is True
+    assert seen == ["t1"]
+
+    web = _web()
+    monkeypatch.setattr(web, "_api", lambda cap: api if cap == "session.manage" else None)
+    page = SimpleNamespace(_result=lambda ok: {"ok": bool(ok)})
+    assert web.HistoryPage.rpc_close_temp(page, "t2")["ok"] is True
+    assert seen == ["t1", "t2"]

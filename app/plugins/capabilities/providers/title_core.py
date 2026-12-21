@@ -59,6 +59,13 @@ def _session_title_commit(host: Any):
             if is_current:
                 target.title_edit.setText(clean)
                 target._sync_dialog_title()
+            # 通知历史列表刷新临时会话标题（列表行取窗口内存会话的 topic_summary）
+            notify = getattr(target, "_notify_history_data_changed", None)
+            if callable(notify):
+                try:
+                    notify()
+                except Exception as e:  # noqa: BLE001 - 通知失败不影响标题提交结果
+                    logger.warning(f"[TitleCommit] 历史数据变更通知失败: {e}")
             return True
 
         if len(clean) > _MAX_TITLE_LENGTH:

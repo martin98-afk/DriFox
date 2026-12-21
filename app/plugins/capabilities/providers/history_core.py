@@ -331,7 +331,17 @@ def _session_manage(host: Any):
             logger.warning(f"[Capability] 新建临时会话失败: {e}")
             return False
         return True
-    return {"select": select, "new": new, "new_temp": new_temp}
+    def close_temp(session_id: str = "") -> bool:
+        # 关闭（丢弃）窗口内存里的临时会话；不落盘、不归档
+        fn = getattr(host, "_close_temp_session", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(session_id))
+        except Exception as e:
+            logger.warning(f"[Capability] 关闭临时会话失败: {e}")
+            return False
+    return {"select": select, "new": new, "new_temp": new_temp, "close_temp": close_temp}
 
 
 # ──────────────────── 项目（读 / 写） ────────────────────

@@ -904,8 +904,6 @@ function toggleProjectFold(project) {
 
 function chatActions(item) {
     const box = el('div', 'chat-actions');
-    // 临时会话不落盘：没有置顶/归档/移动项目等持久化操作
-    if (item.temp) return box;
     const add = (label, glyph, action, extra) => {
         const btn = el('button', 'row-action' + (extra ? ' ' + extra : ''));
         btn.type = 'button';
@@ -915,6 +913,11 @@ function chatActions(item) {
         btn.onclick = action;
         box.append(btn);
     };
+    // 临时会话不落盘：没有置顶/移动项目等持久化操作，只提供「关闭」（丢弃窗口内存里的临时会话）
+    if (item.temp) {
+        add('关闭', 'close', () => act('close_temp', {session_id:item.id}, item.id), 'archive-action');
+        return box;
+    }
     if (item.path) {
         add('恢复会话', 'refresh', () => act('restore', {path:item.path}));
         add('彻底删除', 'trash', () => act('delete_archived', {path:item.path}));
@@ -978,9 +981,7 @@ function renderChat(node,item) {
     node.oncontextmenu = e => {
         e.preventDefault();
         e.stopPropagation();
-        const cur = current();
-        if (cur.temp) return; // 临时会话不落盘，不弹置顶/移动/归档菜单
-        chatMenu({x:e.clientX, y:e.clientY}, cur);
+        chatMenu({x:e.clientX, y:e.clientY}, current());
     };
 }
 
@@ -1206,7 +1207,12 @@ function projectMenu(anchor,p) {
 
 function chatMenu(anchor,item) {
     const sid = item.id;
-    if (item.path) {
+    if (item.temp) {
+        // 临时会话不落盘：无置顶/移动/归档，只能关闭（丢弃窗口内存里的会话）
+        menu(anchor,[
+            {label:'关闭',icon:'close',action:() => act('close_temp',{session_id:sid}, item.id)},
+        ]);
+    } else if (item.path) {
         menu(anchor,[
             {label:'恢复会话',icon:'refresh',action:() => act('restore',{path:item.path})},'-',
             {label:'彻底删除…',icon:'trash',danger:true,action:() => act('delete_archived',{path:item.path})},
