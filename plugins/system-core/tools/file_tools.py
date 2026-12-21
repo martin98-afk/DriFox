@@ -14,6 +14,7 @@
 """
 import base64
 import difflib
+import hashlib
 import fnmatch
 import importlib.util
 import json
@@ -365,6 +366,20 @@ def _compile_grep_pattern(pattern: str) -> re.Pattern:
     return re.compile(pattern)
 
 
+def _file_fingerprint(path: Path, tool_ctx: dict | None = None, ref: str | None = None) -> str:
+    """Return a compact content fingerprint for the exact read/grep snapshot."""
+    try:
+        if tool_ctx is not None and ref:
+            store, owner = _edit_engine.state(tool_ctx)
+            raw = store.find(owner, path, ref).raw
+            return hashlib.blake2s(raw, digest_size=2).hexdigest()
+        if path.stat().st_size > _edit_engine.MAX_BYTES:
+            return ""
+        return hashlib.blake2s(path.read_bytes(), digest_size=2).hexdigest()
+    except OSError:
+        return ""
+
+
 # ========== read ==========
 
 
@@ -509,7 +524,9 @@ def _read_impl(tool_ctx, **kwargs):
         page = f"has_more=true next_startline={end_idx + 1}" if has_more else "has_more=false"
         ref = _issue_ref(tool_ctx, full_path, startline, end_idx)
         tag = f" [ref={ref}]" if ref else ""
-        header = f"#File: {display}{tag} (Lines {startline}-{end_idx} of {total_lines}) {page}"
+        fingerprint = _file_fingerprint(full_path, tool_ctx, ref)
+        fingerprint_tag = f"#{fingerprint}" if fingerprint else ""
+        header = f"#File: {display}{fingerprint_tag}{tag} (Lines {startline}-{end_idx} of {total_lines}) {page}"
         if show_line_numbers:
             body = "\n".join(
                 f"{lineno}:{line.rstrip(chr(10))}" for lineno, line in enumerate(content_slice, startline)
@@ -1236,7 +1253,9 @@ def _grep_impl(tool_ctx, **kwargs):
                     ref = _grep_ref(tool_ctx, fp, block, pattern)
                     if ref:
                         refs[display] = ref
-                        block = block.replace("\n", f" [ref={ref}]\n", 1)
+                        fingerprint = _file_fingerprint(fp, tool_ctx, ref)
+                        fingerprint_tag = f"#{fingerprint}" if fingerprint else ""
+                        block = block.replace("\n", f"{fingerprint_tag} [ref={ref}]\n", 1)
                 chunk = ("\n" if chunks else "") + block
                 if len(chunk) > room:
                     truncated = True

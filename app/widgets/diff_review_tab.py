@@ -11,14 +11,16 @@ from PyQt5.QtWebChannel import QWebChannel
 from app.utils.diff_review_html import review_document
 from app.widgets.diff_review_bridge import ClipboardBridge, ReviewBridge
 from app.widgets.servo_channel import LocalDocumentTransport
-from app.widgets.servo_view import ServoView
+from app.widgets.servo_view import ServoView, chat_servo_owner
 
 
 class DiffReviewView(ServoView):
     """工作台共用的差异渲染器。只有对话审阅页提供行评论桥接。"""
 
     def __init__(self, parent, project_root, bridge_factory=ClipboardBridge, *, review=True):
-        super().__init__(parent, transparent=review)
+        # 本地文档统一并入全局聊天共享宿主，避免每个差异页各起独立 Servo 进程。
+        # 共享宿主只接受透明本地页：页面自带实色背景，透明宿主下视觉不变。
+        super().__init__(parent, transparent=True, chat_owner=chat_servo_owner(parent))
         self._review = review
         self.setAttribute(Qt.WA_TranslucentBackground, review)
         self.channel = QWebChannel(self)
