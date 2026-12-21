@@ -13,7 +13,14 @@ from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, Qt
 from PyQt5.QtGui import QColor, QImage, QMouseEvent, QNativeGestureEvent, QTouchDevice, QTouchEvent, QWheelEvent
 import pytest
 
-from app.widgets.servo_view import ServoView, _frame_buffer_capacity, servo_host_path
+from app.widgets.servo_view import ServoView, _frame_buffer_capacity, _servo_diag_interval_ms, servo_host_path
+
+
+def test_servo_diagnostics_are_opt_in(monkeypatch):
+    monkeypatch.delenv("DRIFOX_SERVO_DIAG_SECONDS", raising=False)
+    assert _servo_diag_interval_ms() == 0
+    monkeypatch.setenv("DRIFOX_SERVO_DIAG_SECONDS", "45")
+    assert _servo_diag_interval_ms() == 45_000
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa 单独派发触控板滚动与捏合")

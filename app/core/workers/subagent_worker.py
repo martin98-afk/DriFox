@@ -304,11 +304,15 @@ class SubAgentExecutor(QThread):
         """Publish a deduplicated phase update for the task's visible status row."""
         phase = str(phase or "").strip()
         detail = str(detail or "").replace("\r", " ").replace("\n", " ").strip()
-        if not phase or (phase == self._activity_phase and detail == self._activity_detail):
+        if not phase:
+            return
+        # 相同阶段的流式事件不需要重复刷新 UI，但每个事件都代表真实活跃。
+        # 必须先刷新看门狗时间，避免持续输出同阶段 token 时被判成静默。
+        self._last_activity_time = time.time()
+        if phase == self._activity_phase and detail == self._activity_detail:
             return
         self._activity_phase = phase
         self._activity_detail = detail
-        self._last_activity_time = time.time()
         try:
             self.activity_updated.emit(self.task_id, phase, detail)
         except Exception as exc:  # noqa: BLE001 - observability must not break execution

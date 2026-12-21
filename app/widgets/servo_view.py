@@ -484,8 +484,8 @@ def browser_servo_owner(storage_dir=None, *, remote: bool = True):
 
 
 def _servo_diag_interval_ms() -> int:
-    """宿主诊断轮询间隔；DRIFOX_SERVO_DIAG_SECONDS=0 关闭，默认 30 秒。"""
-    raw = os.environ.get("DRIFOX_SERVO_DIAG_SECONDS", "30").strip().lower()
+    """宿主诊断轮询间隔；默认关闭，设置 DRIFOX_SERVO_DIAG_SECONDS 可启用。"""
+    raw = os.environ.get("DRIFOX_SERVO_DIAG_SECONDS", "0").strip().lower()
     if raw in ("", "0", "false", "no", "off"):
         return 0
     try:

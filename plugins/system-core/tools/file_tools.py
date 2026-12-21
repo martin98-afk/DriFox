@@ -1248,14 +1248,17 @@ def _grep_impl(tool_ctx, **kwargs):
         for hits, block, omitted, fp, display in results():
             if hits:
                 count += 1
+                fingerprint = _file_fingerprint(fp) if not files_only else ""
+                if fingerprint:
+                    first_line, separator, remainder = block.partition("\n")
+                    block = f"{first_line}#{fingerprint}{separator}{remainder}"
                 # 预留截断提示，绝不为被裁掉的命中签发权限。
                 if not files_only and len(block) + 20 + len(marker) <= room and len(refs) < 128:
                     ref = _grep_ref(tool_ctx, fp, block, pattern)
                     if ref:
                         refs[display] = ref
-                        fingerprint = _file_fingerprint(fp, tool_ctx, ref)
-                        fingerprint_tag = f"#{fingerprint}" if fingerprint else ""
-                        block = block.replace("\n", f"{fingerprint_tag} [ref={ref}]\n", 1)
+                        first_line, separator, remainder = block.partition("\n")
+                        block = f"{first_line} [ref={ref}]{separator}{remainder}"
                 chunk = ("\n" if chunks else "") + block
                 if len(chunk) > room:
                     truncated = True

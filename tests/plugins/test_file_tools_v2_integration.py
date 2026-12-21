@@ -69,6 +69,18 @@ def test_grep_header_includes_short_content_fingerprint(tmp_path):
     assert f"fingerprint.py#{expected}" in result.content
 
 
+def test_grep_fingerprint_is_kept_when_edit_reference_is_unavailable(tmp_path, monkeypatch):
+    target = tmp_path / "fingerprint.py"
+    target.write_bytes(b"alpha = 1\n")
+    monkeypatch.setattr(ft, "_grep_ref", lambda *args: None)
+    result = ft._grep_impl(_ctx(tmp_path), pattern="alpha", path="fingerprint.py")
+    assert result.success
+    import hashlib
+
+    expected = hashlib.blake2s(target.read_bytes(), digest_size=2).hexdigest()
+    assert f"fingerprint.py#{expected}" in result.content
+
+
 def test_unrelated_external_insert_is_merged(tmp_path):
     target = tmp_path / "b.py"
     target.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8", newline="")
