@@ -298,6 +298,8 @@ Windows 的 WARP、`software_gl`、Qt software OpenGL、Linux 的 llvmpipe/softp
 
 聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo。宿主由 DriFox-Servo 仓库的 CI 构建，源码开发时在项目根目录运行 `python tools/fetch_servo_host.py` 下载对应平台产物到 `native/bin`。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
 
+macOS 上若未设置 `DRIFOX_SERVO_PREFS`，DriFox 会为 Servo host 默认设置 `layout_threads=2`。本机 1800 与 8000 节点 DOM 基准中，布局脚本耗时比默认 3 线程低约 6–8%，进程 CPU 时间低约 29%。此设置不覆盖用户提供的 `DRIFOX_SERVO_PREFS`。Windows 和 Linux 仍使用 Servo 默认线程数，待对应平台实机对照后再调整。
+
 在 macOS arm64 的 Servo 0.8 宿主上，插件可直接使用 `structuredClone`、`Object.hasOwn`、`Array.prototype.at`、`String.prototype.replaceAll` 和 `Element.prototype.replaceChildren`。实测 flex 子项的 `gap: 7px` 产生 7 CSS 像素间距，引擎可解析 `:focus-visible`。本地 `setHtml` 以临时文件导航，已验证包含 3 MiB 文本的文档可以完整读回。图表加载器按引擎实际提供的 API 选择兼容脚本。
 
 Windows 宿主使用 GUI 子系统，内置 Surfman 0.14.0 回移了上游 #427 的隐藏 WGL 初始化窗口修复。Windows 帧使用分页文件共享内存传给 Qt，宿主收到绘制回执后复用该内存。独立 Servo 视图隐藏时暂停帧回读，重新显示时恢复；聊天卡片仍使用延迟冻结，以免短暂离屏闪断动画。整张消息的 PNG 导出分段等待 Servo 合成完毕后再截图。每个视图在系统已知文件夹 LocalAppDataLow 下创建独立的临时存储，视图销毁时回收。中文字体回退采用 DirectWrite 返回的已安装字体本地化名称。

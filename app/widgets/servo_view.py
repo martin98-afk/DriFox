@@ -493,6 +493,13 @@ def _servo_diag_interval_ms() -> int:
     except ValueError:
         return 30_000
 
+
+def _apply_servo_process_defaults(environment: QProcessEnvironment, platform: str | None = None) -> None:
+    """应用已测平台的 Servo 偏好，保留调用者显式配置。"""
+    if (platform or sys.platform) == "darwin" and not environment.contains("DRIFOX_SERVO_PREFS"):
+        environment.insert("DRIFOX_SERVO_PREFS", '{"layout_threads":2}')
+
+
 class _ChatServoProcess(_ServoProcess):
     _header = struct.Struct("<IIII")
     # 插件网页常开开关关：最后一个视图卸下后留一段复用窗口，避免每次重开都
@@ -741,6 +748,7 @@ class ServoView(QWidget):
             self._view_id = process.attach(self)
         if self._process.state() == QProcess.NotRunning:
             environment = QProcessEnvironment.systemEnvironment()
+            _apply_servo_process_defaults(environment)
             # Windows 系统代理通常只保存在 Internet Settings 注册表中，
             # 不会出现在子进程环境里；Servo 通过 HTTP(S)_PROXY 读取代理。
             for key, value in _servo_proxy_environment().items():

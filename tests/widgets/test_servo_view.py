@@ -9,11 +9,17 @@ import sys
 import threading
 from types import SimpleNamespace
 
-from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, Qt, QTimer, QUrl
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QProcess, QProcessEnvironment, Qt, QTimer, QUrl
 from PyQt5.QtGui import QColor, QImage, QMouseEvent, QNativeGestureEvent, QTouchDevice, QTouchEvent, QWheelEvent
 import pytest
 
-from app.widgets.servo_view import ServoView, _frame_buffer_capacity, _servo_diag_interval_ms, servo_host_path
+from app.widgets.servo_view import (
+    ServoView,
+    _apply_servo_process_defaults,
+    _frame_buffer_capacity,
+    _servo_diag_interval_ms,
+    servo_host_path,
+)
 
 
 def test_servo_diagnostics_are_opt_in(monkeypatch):
@@ -21,6 +27,21 @@ def test_servo_diagnostics_are_opt_in(monkeypatch):
     assert _servo_diag_interval_ms() == 0
     monkeypatch.setenv("DRIFOX_SERVO_DIAG_SECONDS", "45")
     assert _servo_diag_interval_ms() == 45_000
+
+
+def test_servo_layout_default_is_macos_only_and_respects_override():
+    mac_environment = QProcessEnvironment()
+    _apply_servo_process_defaults(mac_environment, "darwin")
+    assert mac_environment.value("DRIFOX_SERVO_PREFS") == '{"layout_threads":2}'
+
+    user_environment = QProcessEnvironment()
+    user_environment.insert("DRIFOX_SERVO_PREFS", '{"layout_threads":4}')
+    _apply_servo_process_defaults(user_environment, "darwin")
+    assert user_environment.value("DRIFOX_SERVO_PREFS") == '{"layout_threads":4}'
+
+    linux_environment = QProcessEnvironment()
+    _apply_servo_process_defaults(linux_environment, "linux")
+    assert not linux_environment.contains("DRIFOX_SERVO_PREFS")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa 单独派发触控板滚动与捏合")
