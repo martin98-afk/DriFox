@@ -667,25 +667,6 @@ class TrayManager(QObject):
             # 4秒后清理（与 showMessage 的显示时长一致）
             QTimer.singleShot(4500, lambda: self._pending_notification.pop(notification_id, None))
 
-    def notify(self, title: str, message: str, window: QObject = None, tab_index: int = -1) -> None:
-        """发送 Windows 通知
-
-        Args:
-            title: 通知标题
-            message: 通知内容
-            window: 触发通知的窗口对象，点击通知时会显示该窗口
-            tab_index: Tab 模式下，关联的标签页索引（-1 表示不跳转）
-        """
-        if self._tray_icon.isVisible():
-            # 生成唯一 ID 关联通知和窗口
-            notification_id = str(uuid.uuid4())
-            self._pending_notification[notification_id] = window or self._get_first_valid_window()
-            # 保存到实例属性，供 messageClicked 信号处理器使用
-            self._last_notification_window = self._pending_notification.get(notification_id)
-            self._last_notification_tab_index = tab_index
-            self._tray_icon.showMessage(title, message, QSystemTrayIcon.MessageIcon(1), 4000)
-            # 4秒后清理（与 showMessage 的显示时长一致）
-            QTimer.singleShot(4500, lambda: self._pending_notification.pop(notification_id, None))
 
     def _get_first_valid_window(self):
         # D3: dead code — _windows 恒空（Tab 模式），保留作回退兜底
@@ -746,6 +727,9 @@ class TrayManager(QObject):
                 self._activate_session(session_id, self._last_notification_tab_index)
             except Exception as e:
                 logger.warning(f"[_on_message_clicked] 跳转会话失败: {e}")
+
+    def _on_tray_activated(self, reason):
+        """Windows 托盘图标点击处理"""
         # QSystemTrayIcon.Trigger = 单击, DoubleClick = 双击
         if reason == QSystemTrayIcon.Trigger:
             self._show_or_create_window()
