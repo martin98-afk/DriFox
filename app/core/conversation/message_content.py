@@ -1456,11 +1456,43 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
 
 
 def group_messages_for_display(
-    messages: List[Dict[str, Any]], *, consolidated: bool = False
+    messages: List[Dict[str, Any]], *, consolidated: bool = False, compaction_cache: Dict[str, Any] | None = None
 ) -> List[List[Dict[str, Any]]]:
     canonical_messages = messages if consolidated else consolidate_messages(messages or [])
     batches: List[List[Dict[str, Any]]] = []
     current_batch: List[Dict[str, Any]] = []
+
+    # The checkpoint stores the compacted summary separately from session.messages.
+    # Add a render-only assistant card so users can inspect what the model retained.
+    summary_message = (compaction_cache or {}).get("summary_message") or {}
+    summary = summary_message.get("content") if isinstance(summary_message, dict) else ""
+    if (compaction_cache or {}).get("active"):
+        import html
+
+        state = (compaction_cache or {}).get("state") or {}
+        has_summary = isinstance(summary, str) and bool(summary.strip())
+        summary_kind = (
+            "模型摘要"
+            if "模型摘要" in str(state.get("note") or "")
+            else "本地摘录" if has_summary else "仅保留近期上下文"
+        )
+        compacted_count = max(0, int(state.get("summarized_count", 0) or 0))
+        label = f"上下文压缩记录 · {summary_kind} · 收纳 {compacted_count} 条旧消息"
+        body = html.escape(summary.strip()) if has_summary else "未生成摘要正文，本次只调整了历史消息保留窗口。"
+        details = (
+            f'<details class="dfx-compaction-record"><summary>{html.escape(label)} · 查看结果</summary><pre>'
+            f"{body}</pre></details>"
+        )
+        batches.append(
+            [
+                {
+                    "role": "assistant",
+                    "content": details,
+                    "timestamp": "压缩记录",
+                    "_compaction_record": True,
+                }
+            ]
+        )
 
     for msg in canonical_messages:
         role = msg.get("role")

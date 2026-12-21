@@ -167,6 +167,8 @@ class SubAgentExecutor(QThread):
     # 重试状态（task_id, 文案）：API 失败进入退避时发射，供面板显示「第 N/M 次重试」。
     # 与 progress_updated 分开：后者是任务阶段播报，不能当状态位用。
     retry_status = pyqtSignal(str, str)
+    # 稳定的运行阶段，供面板在模型静默、摘要和工具间隙显示当前工作。
+    activity_updated = pyqtSignal(str, str, str)  # task_id, phase, detail
     # ★ T24：ask 行为权限请求（task_id, tool_name, arguments）→ 主线程弹窗
     permission_requested = pyqtSignal(str, str, dict)
 
@@ -234,6 +236,8 @@ class SubAgentExecutor(QThread):
         self._permission_answered = False
         self._start_time: Optional[float] = None  # Unix timestamp, 访问用 @property
         self._last_activity_time: float = time.time()  # 最后活跃时间戳（日志/API/工具），供外部 stall 检测
+        self._activity_phase = ""
+        self._activity_detail = ""
         # 日志存储: [{"type": "progress"|"thinking"|"ai_response"|"tool_call"|"tool_result"|"finish", "content": str, "timestamp": float}]
         # [T-005C] 有界窗口：原实现无上限 append（长任务 1000+ 条 × ≤2KB 常驻）。
         # 运行时仅保留最近 200 条，持久化历史从子线程事件读取。
@@ -295,6 +299,20 @@ class SubAgentExecutor(QThread):
             if self._in_flight_depth == 0:
                 self._in_flight_since = None
                 self._last_activity_time = time.time()
+
+    def _set_activity(self, phase: str, detail: str = "") -> None:
+        """Publish a deduplicated phase update for the task's visible status row."""
+        phase = str(phase or "").strip()
+        detail = str(detail or "").replace("\r", " ").replace("\n", " ").strip()
+        if not phase or (phase == self._activity_phase and detail == self._activity_detail):
+            return
+        self._activity_phase = phase
+        self._activity_detail = detail
+        self._last_activity_time = time.time()
+        try:
+            self.activity_updated.emit(self.task_id, phase, detail)
+        except Exception as exc:  # noqa: BLE001 - observability must not break execution
+            logger.debug(f"[SubAgentWorker] 活动状态上报失败: {exc}")
 
     def set_log_store_callback(self, callback):
         """设置日志存储回调"""
@@ -1542,6 +1560,7 @@ class SubAgentExecutor(QThread):
                 ctx = self._request_context = RequestContext()
 
             def summarize(request):
+                self._set_activity("compacting", "正在整理较早的对话记录")
                 return collect_summary(
                     request,
                     config,
@@ -1565,6 +1584,7 @@ class SubAgentExecutor(QThread):
 
         def create_and_consume():
             """建流 + 消费流一体：SSE 读超时/断流发生在迭代期，只包住建流等于没重试。"""
+            self._set_activity("waiting_model", "等待模型响应")
             stream = transport.create_stream(
                 config,
                 materialized,
@@ -1639,12 +1659,14 @@ class SubAgentExecutor(QThread):
             etype = getattr(ev, "type", "")
             if etype in ("content_delta", "reasoning_delta"):
                 if ev.text:
+                    self._set_activity("generating", "模型正在输出")
                     is_text = etype == "content_delta"
                     if store is not None:
                         field = "content" if is_text else "reasoning_content"
                         store.append_part(self.task_id, attempt, field, ev.text)
                     (content_parts if is_text else reasoning_parts).append(ev.text)
             elif etype == "tool_call_begin":
+                self._set_activity("planning_tools", "模型正在准备工具调用")
                 tc_id = ev.tool_call_id or ""
                 if not tc_id:
                     tc_id = f"subagent_{len(tool_calls)}"
@@ -1791,6 +1813,7 @@ class SubAgentExecutor(QThread):
             if not self._wait_if_paused():
                 tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": "任务已停止，工具未执行"})
                 continue
+            self._set_activity("running_tools", f"正在执行 {tc.get('function', {}).get('name', '工具')}")
             resolved = ToolRegistry.get_instance().resolve_forwarded_call(tc)
             if resolved is not tc:
                 wrapper = tc["function"]["name"]

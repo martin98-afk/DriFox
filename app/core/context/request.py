@@ -34,21 +34,41 @@ def collect_summary(
     if cancelled():
         return ""
     params = {**config, "最大输出": request.max_tokens}
-    stream = transport.create_stream(params, request.messages, tools=None, api_messages=request.messages, **options)
+
+    def create_and_consume() -> str:
+        stream = transport.create_stream(params, request.messages, tools=None, api_messages=request.messages, **options)
+        try:
+            parts = []
+            for event in stream:
+                if cancelled():
+                    return ""
+                if event.type in ("error", "tool_call_begin", "tool_call_done"):
+                    raise RuntimeError("摘要响应包含错误或工具调用")
+                if event.type == "content_delta" and event.text:
+                    parts.append(event.text)
+                if event.type == "finish" and event.finish_reason in ("content_filter", "length", "error"):
+                    raise RuntimeError(f"摘要未完整生成: {event.finish_reason}")
+            return "".join(parts).strip()
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+
     try:
-        parts = []
-        for event in stream:
-            if cancelled() or event.type in ("error", "tool_call_begin", "tool_call_done"):
-                return ""
-            if event.type == "content_delta" and event.text:
-                parts.append(event.text)
-            if event.type == "finish" and event.finish_reason in ("content_filter", "length", "error"):
-                return ""
-        return "".join(parts).strip()
-    finally:
-        close = getattr(stream, "close", None)
-        if callable(close):
-            close()
+        from app.core.workers.error_handler.retry_helper import create_api_call_with_retry
+
+        return create_api_call_with_retry(
+            options.get("client"),
+            create_and_consume,
+            max_retries=3,
+            retry_delay=1.0,
+            cancel_check=cancelled,
+        )
+    except Exception as exc:
+        if cancelled():
+            return ""
+        logger.warning(f"[Context] 摘要请求失败 ({type(exc).__name__})")
+        return ""
 
 
 class RequestContext:

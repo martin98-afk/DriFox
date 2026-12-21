@@ -67,7 +67,9 @@ def main():
         wait_for(app, lambda: stats)
         entries = stats[0]["views"]
         assert len(entries) == 2
-        assert all(item["iosurface"] and not item["readback_bytes"] and not item["frame_buffer_bytes"] for item in entries)
+        assert all(
+            item["iosurface"] and not item["readback_bytes"] and not item["frame_buffer_bytes"] for item in entries
+        )
         shots = []
         first.captureFrame(shots.append)
         wait_for(app, lambda: shots)

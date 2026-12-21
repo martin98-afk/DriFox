@@ -12767,7 +12767,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._update_history_questions_badge(previews=prepared_history.previews)
         else:
             self._prepared_history = None
-            self._message_batch = group_messages_for_display(session.messages)
+            self._message_batch = group_messages_for_display(
+                session.messages, compaction_cache=getattr(session, "compaction_cache", None)
+            )
         # 新会话的布局已清空。先前的占位可能已析构，或属于保留中的另一会话。
         self._batch_placeholders = {}
         self._batch_placeholder_overhead = {}
@@ -15602,7 +15604,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if session is None or getattr(session, "session_id", "") != session_id:
             return False
         try:
-            fresh = group_messages_for_display(getattr(session, "messages", None) or [])
+            fresh = group_messages_for_display(
+                getattr(session, "messages", None) or [],
+                compaction_cache=getattr(session, "compaction_cache", None),
+            )
         except Exception:  # noqa: BLE001 - 分组失败保持驻留原样
             return False
         old = self.__dict__.get("_message_batch") or []
@@ -16261,7 +16266,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not session:
             return
 
-        new_batch = group_messages_for_display(session.messages)
+        new_batch = group_messages_for_display(
+            session.messages, compaction_cache=getattr(session, "compaction_cache", None)
+        )
         self._message_batch = new_batch
         self._build_user_prefix_cache()
 
@@ -19385,7 +19392,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [T23 改动3] 截断 = 尾部卡片离场，节点定位结构变化
 
         # === 4. 同步 _message_batch 和 _batch_cards 到 session 的新状态 ===
-        self._message_batch = group_messages_for_display(session.messages)
+        self._message_batch = group_messages_for_display(
+            session.messages, compaction_cache=getattr(session, "compaction_cache", None)
+        )
         # 同步裁剪 _batch_cards 长度，防止旧引用残留
         new_len = len(self._message_batch)
         if new_len > len(self._batch_cards):
@@ -19762,8 +19771,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
 
         old_batch_count = len(self._message_batch)
-        all_batches = group_messages_for_display(session.messages)
-        batch_index = len(group_messages_for_display(list(session.messages[:insert_at])))
+        compaction_cache = getattr(session, "compaction_cache", None)
+        all_batches = group_messages_for_display(session.messages, compaction_cache=compaction_cache)
+        batch_index = len(
+            group_messages_for_display(list(session.messages[:insert_at]), compaction_cache=compaction_cache)
+        )
         restored_count = len(all_batches) - old_batch_count
         if restored_count <= 0:
             # 回填的消息不产生新的展示批次（如全是 hook 消息）：只同步结构
@@ -19841,7 +19853,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             self._invalidate_current_session_card_cache()
             self._clear_chat_area()
-            self._message_batch = group_messages_for_display(session.messages)
+            self._message_batch = group_messages_for_display(
+                session.messages, compaction_cache=getattr(session, "compaction_cache", None)
+            )
             self._batch_cards = [None for _ in self._message_batch]
             self._build_user_prefix_cache()
             if self._message_batch:
@@ -20080,7 +20094,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
         # === 3. 同步 _message_batch 和 _batch_cards 到 session 的新状态 ===
-        self._message_batch = group_messages_for_display(session.messages)
+        self._message_batch = group_messages_for_display(
+            session.messages, compaction_cache=getattr(session, "compaction_cache", None)
+        )
         # 重建 _batch_cards：从 layout 中存活卡片按顺序分配到对应 batch 位置
         # 不能简单裁剪（_batch_cards[:new_len]），因为删除中间 round 后，
         # 后面 round 的卡片（如 c_u2）仍在 layout 中但会被裁剪掉，
