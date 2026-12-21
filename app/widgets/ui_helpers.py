@@ -595,7 +595,11 @@ def prepare_history_display(session, *, consolidated=False):
 
     # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
     messages = session.messages if consolidated else consolidate_messages(session.messages, owner=session)
-    batches = group_messages_for_display(messages, consolidated=True)
+    batches = group_messages_for_display(
+        messages,
+        consolidated=True,
+        compaction_cache=getattr(session, "compaction_cache", None),
+    )
     if consolidated:
         batches = RestoredHistoryBatches(batches)
     if isinstance(batches, RestoredHistoryBatches):

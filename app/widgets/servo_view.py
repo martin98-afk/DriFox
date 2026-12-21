@@ -125,8 +125,12 @@ def servo_host_path() -> Path | None:
 
 def _allow_shared_surfaces() -> bool:
     return (
-        sys.platform == "darwin"
-        and QGuiApplication.platformName() == "cocoa"
+        sys.platform in {"darwin", "win32", "linux"}
+        and (
+            (sys.platform == "darwin" and QGuiApplication.platformName() == "cocoa")
+            or (sys.platform == "win32" and QGuiApplication.platformName() in {"windows", "windowsdesktop"})
+            or (sys.platform == "linux" and QGuiApplication.platformName() in {"xcb", "wayland"})
+        )
         and os.getenv("DRIFOX_SERVO_SHARED_TEXTURE", "auto").lower() not in {"0", "off", "false"}
         and os.getenv("DRIFOX_SERVO_GRAPHICS", "").lower() not in {"software", "warp"}
         and os.getenv("QT_OPENGL", "").lower() != "software"
@@ -1023,7 +1027,7 @@ class ServoView(QWidget):
                     self._early_ready = event
                     return
                 self._ready = True
-                self._surface_capable = event.get("iosurface") is True and _allow_shared_surfaces()
+                self._surface_capable = bool(event.get("shared_texture") or event.get("iosurface")) and _allow_shared_surfaces()
                 self._start_surface_stream()
                 self._send_theme()
                 scripts, styles = self._user_content
@@ -1065,7 +1069,7 @@ class ServoView(QWidget):
             case "surface_frame":
                 self._receive_surface(event)
             case "surface_failed":
-                self._fallback_surface("宿主无法共享 IOSurface")
+                self._fallback_surface("宿主无法导入共享 GPU surface")
             case "frame":
                 width, height = event["width"], event["height"]
                 length = width * height * 4
@@ -1395,7 +1399,11 @@ class ServoView(QWidget):
         try:
             if min(width, height) < 1 or width * height * 4 > self._max_bytes:
                 raise ValueError("共享纹理尺寸无效")
-            ref = receiver.receive(width, height)
+            try:
+                ref = receiver.receive(width, height, event)
+            except TypeError:
+                # 保持第三方 receiver 与旧版测试替身的兼容性。
+                ref = receiver.receive(width, height)
             try:
                 if (
                     self._frames_paused

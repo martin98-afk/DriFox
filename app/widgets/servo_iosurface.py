@@ -1,22 +1,30 @@
-"""macOS 下通过 Mach 端口接收 Servo 的 IOSurface，在 Qt 的 GL 上下文内合成。"""
+"""跨平台接收 Servo 的原生 GPU surface，并在 Qt 的 GL 上下文内合成。"""
 
 import ctypes as c
+import os
 import secrets
+import socket
+import tempfile
+from pathlib import Path
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QLibraryInfo, Qt
 from PyQt5.QtGui import QOpenGLContext
 from PyQt5.QtWidgets import QOpenGLWidget
 
-_system = c.CDLL(None)
-_surface = c.CDLL("/System/Library/Frameworks/IOSurface.framework/IOSurface")
-_gl = c.CDLL("/System/Library/Frameworks/OpenGL.framework/OpenGL")
-_task = c.c_uint.in_dll(_system, "mach_task_self_").value
-_bootstrap = c.c_uint.in_dll(_system, "bootstrap_port").value
-_surface.IOSurfaceLookupFromMachPort.restype = c.c_void_p
-_surface.IOSurfaceGetWidth.restype = _surface.IOSurfaceGetHeight.restype = c.c_size_t
-_gl.CGLGetCurrentContext.restype = c.c_void_p
-_gl.CGLTexImageIOSurface2D.argtypes = [c.c_void_p, *([c.c_uint] * 6), c.c_void_p, c.c_uint]
-_gl.CGLTexImageIOSurface2D.restype = c.c_int
+if os.sys.platform == "darwin":
+    _system = c.CDLL(None)
+    _surface = c.CDLL("/System/Library/Frameworks/IOSurface.framework/IOSurface")
+    _gl = c.CDLL("/System/Library/Frameworks/OpenGL.framework/OpenGL")
+    _task = c.c_uint.in_dll(_system, "mach_task_self_").value
+    _bootstrap = c.c_uint.in_dll(_system, "bootstrap_port").value
+    _surface.IOSurfaceLookupFromMachPort.restype = c.c_void_p
+    _surface.IOSurfaceGetWidth.restype = _surface.IOSurfaceGetHeight.restype = c.c_size_t
+    _gl.CGLGetCurrentContext.restype = c.c_void_p
+    _gl.CGLTexImageIOSurface2D.argtypes = [c.c_void_p, *([c.c_uint] * 6), c.c_void_p, c.c_uint]
+    _gl.CGLTexImageIOSurface2D.restype = c.c_int
+else:
+    _system = _surface = _gl = None
+    _task = _bootstrap = 0
 
 # mach_msg_header_t 后预留 trailer 空间，消息本身没有描述符或数据。
 _HEADER_BYTES = 24
@@ -26,6 +34,16 @@ _RECEIVE_NOW = 0x02 | 0x100
 
 class SurfaceReceiver:
     def __init__(self):
+        self._kind = os.sys.platform
+        self._socket_path = None
+        self._socket = None
+        self._egl = None
+        if os.sys.platform == "win32":
+            self._init_windows()
+            return
+        if os.sys.platform != "darwin":
+            self._init_linux()
+            return
         # 在插入 QOpenGLWidget、改变整个窗口的合成方式前，先检查 Qt 的 GL 后端。
         context = QOpenGLContext.globalShareContext()
         if context is None:
@@ -43,12 +61,143 @@ class SurfaceReceiver:
             self.close()
             raise OSError("注册 IOSurface 接收端口失败")
 
+    def _init_windows(self):
+        context = QOpenGLContext.currentContext() or QOpenGLContext.globalShareContext()
+        if context is None or not context.isValid() or not context.isOpenGLES():
+            raise OSError("Qt 没有可用的 ANGLE EGL 上下文")
+        binaries = Path(QLibraryInfo.location(QLibraryInfo.BinariesPath))
+        library = binaries / "libEGL.dll"
+        try:
+            self._egl = c.WinDLL(str(library) if library.is_file() else "libEGL.dll")
+        except OSError as exc:
+            raise OSError("Qt ANGLE EGL 库不可用") from exc
+        self._egl.eglGetCurrentDisplay.restype = c.c_void_p
+        self._egl.eglChooseConfig.restype = c.c_uint
+        self._egl.eglCreatePbufferFromClientBuffer.restype = c.c_void_p
+        self._egl.eglBindTexImage.restype = c.c_uint
+        self._egl.eglReleaseTexImage.restype = c.c_uint
+        self._egl.eglDestroySurface.restype = c.c_uint
+        display = self._egl.eglGetCurrentDisplay()
+        if not display:
+            raise OSError("Qt EGL display 不可用")
+        self._display = display
+        self._config = self._choose_egl_config(display)
+        if not self._config:
+            raise OSError("ANGLE 没有可导入纹理的 EGLConfig")
+        self.name = "drifox.surface." + secrets.token_hex(24)
+
+    def _choose_egl_config(self, display):
+        attrs = (c.c_int * 15)(
+            0x3033,
+            0x0001,  # EGL_SURFACE_TYPE / EGL_PBUFFER_BIT
+            0x3040,
+            0x0004,  # EGL_RENDERABLE_TYPE / EGL_OPENGL_ES2_BIT
+            0x3031,
+            1,  # EGL_BIND_TO_TEXTURE_RGBA
+            0x3024,
+            8,
+            0x3023,
+            8,
+            0x3022,
+            8,
+            0x3021,
+            8,
+            0x3038,
+        )
+        configs = (c.c_void_p * 16)()
+        count = c.c_int()
+        if not self._egl.eglChooseConfig(display, attrs, configs, 16, c.byref(count)) or not count.value:
+            return None
+        return configs[0]
+
+    def _init_linux(self):
+        if QOpenGLContext.currentContext() is None and QOpenGLContext.globalShareContext() is None:
+            raise OSError("Qt 没有可用的 OpenGL 上下文")
+        directory = tempfile.mkdtemp(prefix="drifox-surface-")
+        self._socket_path = str(Path(directory) / "surface.sock")
+        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            self._socket.bind(self._socket_path)
+            self._socket.setblocking(False)
+        except OSError:
+            self.close()
+            raise
+        self.name = self._socket_path
+
+    def _receive_windows(self, width, height, event):
+        handle = int(event.get("handle", 0))
+        if not handle:
+            raise OSError("DXGI shared handle 缺失")
+        attrs = (c.c_int * 9)(
+            0x3057,
+            width,
+            0x3056,
+            height,
+            0x3080,
+            0x305E,
+            0x3081,
+            0x305F,
+            0x3038,
+        )
+        surface = self._egl.eglCreatePbufferFromClientBuffer(
+            self._display,
+            0x33A0,  # EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE
+            c.c_void_p(handle),
+            self._config,
+            attrs,
+        )
+        if not surface:
+            raise OSError("ANGLE 无法导入 DXGI shared handle")
+        return _WindowsSurface(self, surface, width, height)
+
+    def _receive_linux(self, width, height, event):
+        try:
+            _, ancdata, flags, _ = self._socket.recvmsg(1, socket.CMSG_SPACE(c.sizeof(c.c_int)))
+        except (BlockingIOError, OSError) as exc:
+            raise OSError("未收到 dma-buf 文件描述符") from exc
+        if flags & socket.MSG_CTRUNC:
+            raise OSError("dma-buf ancillary 数据被截断")
+        fds = []
+        for level, kind, data in ancdata:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                if len(data) % c.sizeof(c.c_int):
+                    raise OSError("dma-buf 文件描述符数据无效")
+                fds.extend((c.c_int * (len(data) // c.sizeof(c.c_int))).from_buffer_copy(data))
+        if not fds:
+            raise OSError("dma-buf 文件描述符缺失")
+        return _LinuxSurface(
+            self,
+            int(fds[0]),
+            width,
+            height,
+            int(event.get("fourcc", 0)),
+            int(event.get("stride", 0)),
+            int(event.get("offset", 0)),
+            int(event.get("modifier", 0)),
+        )
+
     def close(self):
+        if self._socket is not None:
+            self._socket.close()
+            self._socket = None
+            if self._socket_path:
+                try:
+                    Path(self._socket_path).unlink()
+                    Path(self._socket_path).parent.rmdir()
+                except OSError:
+                    pass
+            return
+        if self._kind == "win32":
+            return
         if self.port.value:
             _system.mach_port_destroy(_task, self.port)
             self.port.value = 0
 
-    def receive(self, width, height):
+    def receive(self, width, height, event=None):
+        if self._kind == "win32":
+            return self._receive_windows(width, height, event or {})
+        if self._kind != "darwin":
+            return self._receive_linux(width, height, event or {})
         # 宿主先投递 Mach 消息，再写 stdout 事件。任何错误都不能阻塞 GUI。
         msg = (c.c_uint * 32)()
         if _system.mach_msg(msg, _RECEIVE_NOW, 0, c.sizeof(msg), self.port, 0, 0):
@@ -68,7 +217,40 @@ class SurfaceReceiver:
 
     @staticmethod
     def release(ref):
+        if isinstance(ref, (_WindowsSurface, _LinuxSurface)):
+            ref.release()
+            return
         _system.CFRelease(ref)
+
+
+class _WindowsSurface:
+    def __init__(self, receiver, surface, width, height):
+        self.receiver = receiver
+        self.surface = surface
+        self.width = width
+        self.height = height
+
+    def release(self):
+        if self.surface:
+            self.receiver._egl.eglDestroySurface(self.receiver._display, self.surface)
+            self.surface = None
+
+
+class _LinuxSurface:
+    def __init__(self, receiver, fd, width, height, fourcc, stride, offset, modifier):
+        self.receiver = receiver
+        self.fd = fd
+        self.width = width
+        self.height = height
+        self.fourcc = fourcc
+        self.stride = stride
+        self.offset = offset
+        self.modifier = modifier
+
+    def release(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
 
 
 _TEXTURE_RECTANGLE = 0x84F5
@@ -80,6 +262,10 @@ _FRAMEBUFFER_COMPLETE = 0x8CD5
 
 def blit_surface(ref, width, height, target):
     """把共享纹理直接复制到 Qt 的持久 FBO。两端均使用 GL 左下原点。"""
+    if isinstance(ref, _WindowsSurface):
+        return _blit_windows(ref, width, height, target)
+    if isinstance(ref, _LinuxSurface):
+        return _blit_linux(ref, width, height, target)
     context = _gl.CGLGetCurrentContext()
     if not context or not target:
         raise OSError("Qt OpenGL 上下文不可用")
@@ -107,6 +293,96 @@ def blit_surface(ref, width, height, target):
         _gl.glBindTexture(_TEXTURE_RECTANGLE, 0)
         _gl.glDeleteFramebuffersEXT(1, c.byref(source))
         _gl.glDeleteTextures(1, c.byref(texture))
+
+
+def _load_gl(name):
+    library = "libGLESv2.dll" if os.sys.platform == "win32" else None
+    gl = c.WinDLL(library) if library else c.CDLL(None)
+    return getattr(gl, name, None) or getattr(gl, name + "ANGLE", None)
+
+
+def _blit_texture(texture, width, height, target, texture_target, gl):
+    source = c.c_uint()
+    gl.glGenFramebuffers(1, c.byref(source))
+    try:
+        gl.glBindFramebuffer(0x8CA8, source.value)
+        gl.glFramebufferTexture2D(0x8CA8, _COLOR_ATTACHMENT, texture_target, texture, 0)
+        if gl.glCheckFramebufferStatus(0x8CA8) != _FRAMEBUFFER_COMPLETE:
+            raise OSError("共享纹理帧缓冲不可读")
+        gl.glBindFramebuffer(0x8CA9, target)
+        gl.glDisable(0x0C11)
+        blit = getattr(gl, "glBlitFramebuffer", None) or getattr(gl, "glBlitFramebufferANGLE", None)
+        if blit is None:
+            raise OSError("Qt OpenGL 没有 framebuffer blit 扩展")
+        blit(0, 0, width, height, 0, 0, width, height, 0x4000, 0x2600)
+        gl.glFinish()
+        if gl.glGetError():
+            raise OSError("共享纹理合成失败")
+    finally:
+        gl.glBindFramebuffer(0x8CA8, target)
+        gl.glDeleteFramebuffers(1, c.byref(source))
+
+
+def _blit_windows(ref, width, height, target):
+    egl = ref.receiver._egl
+    gl = c.WinDLL("libGLESv2.dll")
+    texture = c.c_uint()
+    gl.glGenTextures(1, c.byref(texture))
+    try:
+        gl.glBindTexture(0x0DE1, texture.value)
+        if not egl.eglBindTexImage(ref.receiver._display, ref.surface, 0x305B):
+            raise OSError("ANGLE 无法绑定共享 surface")
+        _blit_texture(texture.value, width, height, target, 0x0DE1, gl)
+        egl.eglReleaseTexImage(ref.receiver._display, ref.surface, 0x305B)
+    finally:
+        gl.glBindTexture(0x0DE1, 0)
+        gl.glDeleteTextures(1, c.byref(texture))
+
+
+def _blit_linux(ref, width, height, target):
+    egl = c.CDLL("libEGL.so.1")
+    egl.eglGetCurrentDisplay.restype = c.c_void_p
+    egl.eglGetProcAddress.restype = c.c_void_p
+    display = egl.eglGetCurrentDisplay()
+    if not display:
+        raise OSError("Qt EGL display 不可用")
+    create = c.CFUNCTYPE(c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint, c.c_void_p, c.POINTER(c.c_int))(
+        egl.eglGetProcAddress(b"eglCreateImageKHR")
+    )
+    destroy = c.CFUNCTYPE(c.c_uint, c.c_void_p, c.c_void_p)(egl.eglGetProcAddress(b"eglDestroyImageKHR"))
+    image_attrs = (c.c_int * 17)(
+        0x3271,
+        ref.fourcc,
+        0x3272,
+        ref.fd,
+        0x3273,
+        ref.offset,
+        0x3274,
+        ref.stride,
+        0x3275,
+        ref.modifier & 0xFFFFFFFF,
+        0x3276,
+        (ref.modifier >> 32) & 0xFFFFFFFF,
+        0x3038,
+    )
+    image = create(display, c.c_void_p(0), 0x3270, c.c_void_p(0), image_attrs)
+    if not image:
+        raise OSError("EGL 无法导入 dma-buf")
+    gl = c.CDLL(None)
+    target_image = getattr(gl, "glEGLImageTargetTexture2DOES", None)
+    if target_image is None:
+        destroy(display, image)
+        raise OSError("OpenGL 没有 EGLImage 导入扩展")
+    texture = c.c_uint()
+    gl.glGenTextures(1, c.byref(texture))
+    try:
+        gl.glBindTexture(0x0DE1, texture.value)
+        target_image(0x0DE1, image)
+        _blit_texture(texture.value, width, height, target, 0x0DE1, gl)
+    finally:
+        gl.glBindTexture(0x0DE1, 0)
+        gl.glDeleteTextures(1, c.byref(texture))
+        destroy(display, image)
 
 
 class SurfaceWidget(QOpenGLWidget):
