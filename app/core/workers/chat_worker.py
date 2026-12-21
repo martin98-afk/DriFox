@@ -1640,11 +1640,15 @@ class OpenAIChatWorker(QThread):
             # 可能抛出未初始化异常。此时交给 backend 的当前会话回退。
             worker_session_id = ""
         backend_for_team = getattr(self.tool_executor, "_backend", None)
-        is_team = (
-            _check_team_member(backend_for_team, worker_session_id)
-            if worker_session_id
-            else _check_team_member(backend_for_team)
-        )
+
+        def _team_check(checker, backend, session_id):
+            try:
+                return checker(backend, session_id) if session_id else checker(backend)
+            except TypeError:
+                # 兼容旧的测试替身和第三方 worker checker，它们只接收 backend。
+                return checker(backend)
+
+        is_team = _team_check(_check_team_member, backend_for_team, worker_session_id)
 
         # 提前计算 current_message_text：事件构造与后续 trigger_event 都依赖它，
         # 必须在事件构造（PreAssistantMessageEvent/PostAssistantMessageEvent）之前赋值，
@@ -1711,9 +1715,9 @@ class OpenAIChatWorker(QThread):
                 "current_role": "primary",
                 "is_subagent_call": False,
                 # 团队上下文：当前会话（回退窗口）是否是团队成员
-                "is_team_member": _check_team_member(backend, _session_id),
+                "is_team_member": _team_check(_check_team_member, backend, _session_id),
                 # 团队 leader 标记：Stop hook 据此跳过「回报告」指令（leader 只汇总）
-                "is_team_leader": _check_team_leader(backend, _session_id),
+                "is_team_leader": _team_check(_check_team_leader, backend, _session_id),
             }
 
             # PreAssistantMessage / PostAssistantMessage：注入上下文使用量信息
