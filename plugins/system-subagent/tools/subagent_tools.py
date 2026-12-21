@@ -160,14 +160,14 @@ def _inject_subagent_result(
     success: bool,
     agent_name: str,
     task_description: str,
-    mode: str = "hook",
+    mode: str = "queue",
 ) -> bool:
     """子代理结果注入（插件所有物）：构建文案并经 session.send 发送。
 
     由管理器完成链经 ToolRegistry metadata 发现并调用（send 为 session.send
     裸 callable）。流式中经 mailbox hook 通道静默注入当前对话上下文（worker
     下一轮消费，不打断）；空闲时宿主直接落隐藏 delivery，不启动普通父轮次。
-    mode 可选 queue/skip/hook。
+    mode 可选 queue/skip/hook。queue 模式在父会话空闲时会启动一轮新对话。
     """
     if task_id == "__batch_summary__":
         content = str(result or "")

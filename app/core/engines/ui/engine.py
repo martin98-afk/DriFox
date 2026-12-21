@@ -1445,7 +1445,15 @@ class _PreSendWorker(QThread):
                 _add_kwargs["_input_attachments"] = self._input_attachments
             if self._raw_input_text is not None:
                 _add_kwargs["_raw_input_text"] = self._raw_input_text
-            if not self._ephemeral:
+            duplicate_delivery = False
+            if self._hook_injected and isinstance(self._delivery_id, str) and self._delivery_id:
+                duplicate_delivery = any(
+                    isinstance(message, dict)
+                    and message.get("_delivery_id") == self._delivery_id
+                    and message.get("_hook_injected") is True
+                    for message in session.messages
+                )
+            if not self._ephemeral and not duplicate_delivery:
                 # 交接自动继续等系统触发：消息只进本轮请求，不写 session（不渲染、不进历史）
                 session.add_user_message(content=self._content_to_store, **_add_kwargs)
                 self.user_added.emit()

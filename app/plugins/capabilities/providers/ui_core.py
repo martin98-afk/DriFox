@@ -1232,20 +1232,33 @@ def _session_control(host: Any):
             # 不能再经 action_queue 进入普通用户轮次。
             backend_delivery = getattr(type(target.backend), "deliver_internal_message", None)
             if callable(backend_delivery):
+                busy_before = bool(_engine_busy(target.backend))
                 try:
-                    return bool(
-                        target.backend.deliver_internal_message(
+                    accepted = bool(target.backend.deliver_internal_message(
                             str(text),
                             event_id=str(event_id),
                             hook_event=hook_event,
                             expected_session_id=str(expected_session_id),
-                        )
-                    )
+                        ))
                 except Exception as e:  # noqa: BLE001 - 收件箱保留事件等待重试
                     from loguru import logger
 
                     logger.warning(f"[session.send] mailbox 投递失败，等待收件箱重试: {e}")
                     return False
+                # 子代理完成通知采用 queue 模式时，空闲父会话需要真正开始一轮
+                # 对话。消息已经由 mailbox 写入，会话引擎只复用 delivery_id 做
+                # 去重，避免再追加一条相同的隐藏消息。
+                if accepted and not busy_before and mode == "queue":
+                    started = target.backend.send_message_to_engine(
+                        str(text),
+                        _target_session_id=str(expected_session_id),
+                        _hook_event=hook_event,
+                        _delivery_id=str(event_id),
+                        _hook_injected=True,
+                    )
+                    if not started:
+                        return False
+                return accepted
             if _engine_busy(target.backend):
                 try:
                     from app.core.conversation.backend import _put_hook_message

@@ -72,6 +72,7 @@ def test_paused_frame_drains_port_and_acks(surface_view):
     view._dispatch({"event": "surface_frame", "width": 100, "height": 50})
     assert calls == [("receive", 100, 50), ("presented", {}), ("release", 42)]
 
+
 def test_resized_frame_scales_to_current_view(surface_view):
     """拖拽 resize 中到达的旧尺寸帧：全页视图按当前控件尺寸缩放呈现，不再丢弃。"""
     view, calls = surface_view
@@ -83,6 +84,7 @@ def test_resized_frame_scales_to_current_view(surface_view):
         ("display",),
         ("release", 42),
     ]
+
 
 def test_resized_frame_on_band_view_still_drains_port(surface_view):
     """长卡片分段视图的帧高随宽度变化，旧尺寸帧拉伸会错位，仍丢弃等匹配帧。"""
@@ -117,6 +119,7 @@ def test_send_failure_has_no_frame_to_ack(surface_view):
     view, calls = surface_view
     view._dispatch({"event": "surface_failed"})
     assert calls == [("close",), ("remap",), ("surface_stream", {"service": None})]
+
 
 def test_blit_texture_scales_to_destination():
     """共享纹理合成支持目标尺寸：源 100×50 铺到 200×100 的 FBO。"""
@@ -155,6 +158,7 @@ def test_blit_texture_scales_to_destination():
     servo_iosurface._blit_texture(7, 100, 50, 1, 0x0DE1, FakeGL(), 200, 100)
     assert blits == [(0, 0, 100, 50, 0, 0, 200, 100, 0x4000, 0x2600)]
 
+
 def test_surface_widget_present_scales_to_target(qtbot, monkeypatch):
     """旧尺寸帧：控件铺到目标逻辑尺寸，合成按目标物理尺寸缩放。"""
     from PyQt5.QtWidgets import QWidget
@@ -170,12 +174,8 @@ def test_surface_widget_present_scales_to_target(qtbot, monkeypatch):
     monkeypatch.setattr(widget, "doneCurrent", lambda: None)
     monkeypatch.setattr(widget, "update", lambda: None)
     monkeypatch.setattr(widget, "show", lambda: None)
-    monkeypatch.setattr(
-        servo_iosurface, "blit_surface", lambda *args: calls.append(args)
-    )
+    monkeypatch.setattr(servo_iosurface, "blit_surface", lambda *args: calls.append(args))
     ratio = widget.devicePixelRatioF()
     widget.present(42, 200, 100, 0, 300, 150)
     assert (widget.width(), widget.height()) == (300, 150)
-    assert calls == [
-        (42, 200, 100, widget.defaultFramebufferObject(), round(300 * ratio), round(150 * ratio))
-    ]
+    assert calls == [(42, 200, 100, widget.defaultFramebufferObject(), round(300 * ratio), round(150 * ratio))]

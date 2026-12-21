@@ -864,7 +864,7 @@ class SubAgentManager(QObject):
             return send(text, **kwargs)
 
         try:
-            delivered = injector(send_result, task_id, result, success, agent_name, task_description, mode="hook")
+            delivered = injector(send_result, task_id, result, success, agent_name, task_description, mode="queue")
         except Exception as e:  # noqa: BLE001 - 插件异常不拖垮完成链
             logger.warning(f"[SubAgentManager] 注入器异常: {e}")
             return False
