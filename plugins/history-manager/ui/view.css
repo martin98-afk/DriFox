@@ -71,6 +71,19 @@ html, body { overflow: hidden; }
 .tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 6px; font-weight: 500; }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 0; }
+/* 分组标题（置顶 / 最近 / 项目）可折叠：整行标题是按钮，箭头指示展开态 */
+#root .tree-body .label .section-toggle {
+    flex: 1;
+    min-width: 0;
+    padding: 0;
+    gap: 4px;
+    color: inherit;
+    font-weight: inherit;
+}
+#root .tree-body .label .section-toggle:hover { color: var(--text); }
+#root .tree-body .label .section-toggle .caption { flex: 1; }
+#root .tree-body .label .section-toggle svg { transition: transform .12s; }
+#root .tree-body .label .section-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
 /* 「置顶 / 项目」分组行吸顶（虚拟滚动下不生效：行是绝对定位）。
    背景取面板视觉合成色（--panel-solid），去圆角、负 margin 抵消 .tree-body
    左右 padding 横向铺满：否则是比面板亮一档的圆角块，滚动内容从缝里透出。 */
@@ -124,6 +137,10 @@ html, body { overflow: hidden; }
 }
 #root .tree-body .project:hover > .tool,
 #root .tree-body .project:focus-within > .tool {
+    display: flex;
+}
+/* 置顶标记常显且可点击（点击取消置顶），不随 hover 显隐 */
+#root .tree-body .project > .tool.pin-toggle {
     display: flex;
 }
 #root .tree-body .list-item.entering {

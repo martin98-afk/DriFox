@@ -41,8 +41,9 @@ let lastEmbedded = null;
 root.append(head, host, foot);
 // 搜索行暂时去掉（侧栏里太松散）：search 对象仍保留，游离节点上的 set/focus 调用安全
 head.append(projectOverview, closeButton);
+const rowKey = item => item.kind + (item.zone ? ':' + item.zone : '') + ':' + item.id;
 const list = kit.list(host, {
-    key: item => item.kind + ':' + item.id,
+    key: rowKey,
     render: renderRow,
     equal: sameTreeItem,
     revision: () => visualRevision,
@@ -192,7 +193,7 @@ function apply(data) {
         callbacks = [];
     }
     Object.assign(state, data);
-    prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', layout:'group', order:[], ...state.preferences};
+    prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', layout:'group', order:[], collapsed:[], ...state.preferences};
     const embedded = !!state.embedded;
     if (lastEmbedded !== embedded) {
         lastEmbedded = embedded;
@@ -270,10 +271,24 @@ function pushChatRows(result, rows) {
         result.push({...row, kind:'history', opened, selected:row.selected && !opened});
         if (opened) {
             for (const member of row.members) {
-                result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name});
+                result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name,
+                    zone:row.zone || ''});
             }
         }
     }
+}
+
+const RECENT_LIMIT = 10;
+
+function sectionLabel(id, title, folded, extra) {
+    return {id, kind:'label', title, section:true, folded, ...extra};
+}
+
+// 最近分组：按最后用户发言时间倒序（state.rows 顺序）取前 N 条，方便追踪刚聊过的会话
+function recentChatRows(rows) {
+    const out = [];
+    pushChatRows(out, rows.slice(0, RECENT_LIMIT).map(row => ({...row, flat:true, zone:'recent'})));
+    return out;
 }
 
 function mergedRows() {
@@ -283,21 +298,34 @@ function mergedRows() {
     const allowed = new Set(projects);
     const pins = [];
     const rest = [];
+    const ordered = [];
     for (const row of state.rows) {
         if (!allowed.has(row.project)) continue;
         if (query && !matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
             ...row.members.flatMap(m => [m.name,m.title]))) continue;
+        ordered.push(row);
         (row.pinned ? pins : rest).push(row);
     }
     if (prefs.sort === 'oldest') rest.reverse();
     if (prefs.sort === 'title') rest.sort((a,b) => a.title.localeCompare(b.title,'zh'));
+    const folded = id => !query && prefs.collapsed.includes(id);
+    const pinRows = [];
+    pushChatRows(pinRows, pins.map(row => ({...row, flat:true})));
+    const recentRows = recentChatRows(ordered);
+    const restRows = [];
+    pushChatRows(restRows, rest.map(row => ({...row, flat:true})));
     const result = [];
-    if (pins.length) {
-        result.push({id:'pins', kind:'label', title:'置顶'});
-        pushChatRows(result, pins.map(row => ({...row, flat:true})));
+    if (pinRows.length) {
+        result.push(sectionLabel('pins', '置顶', folded('pins')));
+        if (!folded('pins')) result.push(...pinRows);
     }
-    result.push({id:'projects', kind:'label', title:'全部会话', filter:state.filter});
-    pushChatRows(result, rest.map(row => ({...row, flat:true})));
+    result.push(sectionLabel('recent', '最近', folded('recent')));
+    if (!folded('recent')) result.push(...recentRows);
+    result.push(sectionLabel('projects', '全部会话', folded('projects'), {filter:state.filter}));
+    if (!folded('projects')) result.push(...restRows);
+    if (!pinRows.length && !recentRows.length && !restRows.length) {
+        result.push({id:'empty', kind:'empty', title: query ? '没有匹配的会话' : '通过筛选恢复项目，或点击 ＋ 新建会话'});
+    }
     return result;
 }
 
@@ -307,13 +335,14 @@ function treeRows() {
     const projects = filtered ? [state.filter] : state.projects.filter(p => !prefs.hidden.includes(p));
     const groups = new Map(projects.map(name => [name, []]));
     const pins = [];
+    const allowed = [];
     for (const row of state.rows) {
         if (!groups.has(row.project)) continue;
         if (query && !matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
             ...row.members.flatMap(m => [m.name,m.title]))) continue;
+        allowed.push(row);
         (row.pinned ? pins : groups.get(row.project)).push(row);
     }
-    const result = [];
     const orderIndex = new Map((prefs.order || []).map((p,i) => [p,i]));
     projects.sort((a,b) => {
         const ia = orderIndex.has(a) ? orderIndex.get(a) : Infinity;
@@ -325,12 +354,24 @@ function treeRows() {
     for (const project of projects) {
         if (prefs.pinned.includes(project)) pushProjectRows(pinnedRows, project, groups.get(project));
     }
-    if (pinnedRows.length) result.push({id:'pins', kind:'label', title:'置顶'}, ...pinnedRows);
-    result.push({id:'projects', kind:'label', title:'项目', filter:state.filter});
+    const recentRows = recentChatRows(allowed);
+    const projectRows = [];
     for (const project of projects) {
-        if (!prefs.pinned.includes(project)) pushProjectRows(result, project, groups.get(project));
+        if (!prefs.pinned.includes(project)) pushProjectRows(projectRows, project, groups.get(project));
     }
-    if (query && result.length === 1) result.push({id:'empty', kind:'empty', title:'没有匹配的会话'});
+    const folded = id => !query && prefs.collapsed.includes(id);
+    const result = [];
+    if (pinnedRows.length) {
+        result.push(sectionLabel('pins', '置顶', folded('pins')));
+        if (!folded('pins')) result.push(...pinnedRows);
+    }
+    result.push(sectionLabel('recent', '最近', folded('recent')));
+    if (!folded('recent')) result.push(...recentRows);
+    result.push(sectionLabel('projects', '项目', folded('projects'), {filter:state.filter}));
+    if (!folded('projects')) result.push(...projectRows);
+    if (!pinnedRows.length && !recentRows.length && !projectRows.length) {
+        result.push({id:'empty', kind:'empty', title: query ? '没有匹配的会话' : '通过筛选恢复项目，或点击 ＋ 新建项目'});
+    }
     return result;
 }
 
@@ -373,14 +414,13 @@ function draw() {
         ? state.rows.filter(r => (!filtered || r.project === state.filter) && matches(r.title, r.desc))
             .map(r => ({...r, kind:'archived'}))
         : treeRows();
-    if (archive) rows.unshift({id:'archive', kind:'label', title:'已归档'});
-    if (rows.length === 1) rows.push({id:'none',kind:'empty',title:query ? '没有匹配的会话' :
-        archive ? '暂无归档会话' :
-        prefs.layout === 'merged' ? '通过筛选恢复项目，或点击 ＋ 新建会话'
-        : '通过筛选恢复项目，或点击 ＋ 新建项目'});
+    if (archive) {
+        rows.unshift({id:'archive', kind:'label', title:'已归档'});
+        if (rows.length === 1) rows.push({id:'none', kind:'empty', title: query ? '没有匹配的会话' : '暂无归档会话'});
+    }
     const height = rowHeight();
-    const previousKeys = new Set(list.items.map(item => item.kind + ':' + item.id));
-    list.update(rows.map(item => previousKeys.has(item.kind + ':' + item.id) ? item : {...item, entering:true}), height);
+    const previousKeys = new Set(list.items.map(rowKey));
+    list.update(rows.map(item => previousKeys.has(rowKey(item)) ? item : {...item, entering:true}), height);
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
     if (appliedQuery !== query) {
         appliedQuery = query;
@@ -555,7 +595,14 @@ function renderRow(node, item) {
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') +
         item.kind + (item.entering ? ' entering' : '') + (item.exiting ? ' exiting' : '');
     if (item.kind === 'label') {
-        node.append(el('span','grow',item.title));
+        if (item.section) {
+            const b = control(item.title, null, () => toggle('collapsed', item.id), 'section-toggle');
+            b.setAttribute('aria-expanded', String(!item.folded));
+            b.prepend(icon('chevron', 12));
+            node.append(b);
+        } else {
+            node.append(el('span','grow',item.title));
+        }
         if (item.id === 'projects') {
             if (state.filter !== state.filterAll) {
                 node.append(control('全部项目','close',() => filterProject(state.filterAll),'reset-filter'));
@@ -588,9 +635,14 @@ function renderRow(node, item) {
             caption.append(fit(item.title, 'caption-text', true));
         }
         b.setAttribute('aria-expanded',String(!item.folded));
-        if (item.pinned) b.append(icon('pin',13));
         const more = control('更多项目操作','more',e => projectMenu(e.currentTarget,p));
-        node.append(b,more,control('新建会话','compose',() => act('new_session',{project:p})));
+        node.append(b);
+        if (item.pinned) {
+            const pin = control('取消置顶','pin',e => { e.stopPropagation(); toggle('pinned',p); });
+            pin.classList.add('pin-toggle');
+            node.append(pin);
+        }
+        node.append(more,control('新建会话','compose',() => act('new_session',{project:p})));
         node.onmouseenter = () => startCaptionSlide(node);
         node.onmouseleave = () => stopCaptionSlide(node);
         node.oncontextmenu = e => {e.preventDefault(); e.stopPropagation(); projectMenu({x:e.clientX, y:e.clientY}, p);};
@@ -862,9 +914,9 @@ function menu(anchor, items) {
     callbacks = [];
     function describe(item) {
         if (item === '-') return null;
-        const {label, icon, checked, children, action} = item;
+        const {label, icon, checked, danger, children, action} = item;
         if (children) return {label, icon, children: children.map(describe)};
-        return {label, icon, checked, index: callbacks.push(action) - 1};
+        return {label, icon, checked, danger, index: callbacks.push(action) - 1};
     }
     drifox.rpc('menu', {id, x, y, width:window.innerWidth,
         items:items.map(describe)}).catch(report);
@@ -921,10 +973,7 @@ function projectMenu(anchor,p) {
         {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},
         {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},'-',
         {label:'归档聊天…',icon:'archive',action:() => projectAction('archive_chats',p)},'-',
-        {label:prefs.hidden.includes(p)?'恢复到侧栏':'移出侧栏',icon:'close',action:() => {
-            toggle('hidden',p);
-            if (state.filter === p) filterProject(state.filterAll);
-        }},
+        {label:'删除项目',icon:'trash',danger:true,action:() => projectAction('delete_project',p)},
     ]);
 }
 
@@ -983,8 +1032,10 @@ drifox.on('project-panel',open => {
     menu({x:rect.left + 10, y:rect.top + 6}, projectChoices());
 });
 drifox.on('reveal-project',p => {
-    if (prefs.folded.includes(p) || prefs.hidden.includes(p)) {
-        change({folded:prefs.folded.filter(v=>v!==p),hidden:prefs.hidden.filter(v=>v!==p)});
+    const collapsed = prefs.collapsed || [];
+    const openSections = collapsed.filter(v => v !== 'pins' && v !== 'projects');
+    if (prefs.folded.includes(p) || prefs.hidden.includes(p) || openSections.length !== collapsed.length) {
+        change({folded:prefs.folded.filter(v=>v!==p),hidden:prefs.hidden.filter(v=>v!==p),collapsed:openSections});
     }
     const index = list.items.findIndex(r=>r.kind==='project' && r.id===p);
     if (index<0) return;

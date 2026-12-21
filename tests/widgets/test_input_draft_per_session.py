@@ -11,7 +11,7 @@
 
 import ast
 from pathlib import Path
-from types import MethodType
+from types import MethodType, SimpleNamespace
 
 from app.main_widget import OpenAIChatToolWindow
 from app.widgets.bottom_input_area import SendableTextEdit
@@ -19,18 +19,22 @@ from app.widgets.bottom_input_area import SendableTextEdit
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
 
-
 def _make_host(initial_sid: str = "sid-a"):
     class _Host:
         _is_destroyed = False
         _input_draft_texts = {}
         _restoring_input_draft = False
         _attachments = []
+        _current_project = ""
+        _is_temp_scope = False
 
     host = _Host()
     host._current_session_id = initial_sid
     host.input_area = SendableTextEdit()
     host.input_area._initializing = False
+    host._input_draft_key = MethodType(
+        OpenAIChatToolWindow._input_draft_key, host
+    )
     host._on_input_draft_text_changed = MethodType(
         OpenAIChatToolWindow._on_input_draft_text_changed, host
     )
@@ -39,6 +43,13 @@ def _make_host(initial_sid: str = "sid-a"):
     )
     host.input_area.textChanged.connect(host._on_input_draft_text_changed)
     return host
+
+class _FakeSessionManager:
+    def __init__(self, current):
+        self.current = current
+
+    def get_current_session(self):
+        return self.current
 
 
 def test_drafts_are_saved_and_restored_per_session():
@@ -145,3 +156,46 @@ def test_draft_wiring_in_session_switch_paths():
         assert _calls_attr(method, "_restore_input_draft_for_session"), (
             f"{name} 必须恢复目标会话的输入框草稿"
         )
+
+def test_new_chat_draft_isolated_per_project():
+    """新建草稿页输入内容按项目独立保存：切项目各自恢复，互不覆盖。"""
+    host = _make_host("sid-draft-a")
+    host.session_manager = _FakeSessionManager(SimpleNamespace(session_id="sid-draft-a", messages=[]))
+    host._current_project = "项目A"
+    area = host.input_area
+
+    area.setPlainText("项目A的草稿")
+    assert host._input_draft_texts == {"__draft__:项目A": "项目A的草稿"}
+
+    # 切到项目 B：新建会话是空白草稿页，恢复 B 自己的草稿（空）
+    host._current_project = "项目B"
+    host._current_session_id = "sid-draft-b"
+    host.session_manager.current = SimpleNamespace(session_id="sid-draft-b", messages=[])
+    host._restore_input_draft_for_session("sid-draft-b")
+    assert area.toPlainText() == ""
+    assert host._input_draft_texts["__draft__:项目A"] == "项目A的草稿"
+
+    area.setPlainText("项目B的草稿")
+    assert host._input_draft_texts["__draft__:项目B"] == "项目B的草稿"
+
+    # 切回项目 A（新 session_id 也是空白草稿页）：恢复 A 的草稿
+    host._current_project = "项目A"
+    host._current_session_id = "sid-draft-a2"
+    host.session_manager.current = SimpleNamespace(session_id="sid-draft-a2", messages=[])
+    host._restore_input_draft_for_session("sid-draft-a2")
+    assert area.toPlainText() == "项目A的草稿"
+
+    # 临时会话独立草稿槽：进入临时态恢复临时草稿（空），退出恢复项目草稿
+    # 临时态仍属当前项目草稿页：输入框内容原样保留，不串到其他项目
+    host._is_temp_scope = True
+    host._restore_input_draft_for_session("sid-draft-a2")
+    assert area.toPlainText() == "项目A的草稿"
+    area.setPlainText("临时态编辑")
+    assert host._input_draft_texts["__draft__:项目A"] == "临时态编辑"
+    host._is_temp_scope = False
+
+    # 草稿页清空输入框：删除该项目草稿，不残留旧文本
+    area.setPlainText("")
+    assert "__draft__:项目A" not in host._input_draft_texts
+    area.setPlainText("")
+    assert "__draft__:项目A" not in host._input_draft_texts

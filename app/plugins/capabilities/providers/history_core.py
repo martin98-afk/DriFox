@@ -346,6 +346,19 @@ def _project_write(host: Any):
             return False
         return _call("_on_archive_project", project)
 
+    def delete(project: str) -> bool:
+        """永久删除项目（会话/工作目录/偏好关联数据）。"""
+        if not project:
+            return False
+        fn = getattr(host, "_on_delete_project", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(project))
+        except Exception as e:
+            logger.warning(f"[Capability] 项目操作 _on_delete_project 失败: {e}")
+            return False
+
     def export_archive(project: str) -> bool:
         if not project:
             return False
@@ -391,6 +404,7 @@ def _project_write(host: Any):
         "create": create,
         "submit": submit,
         "archive": archive,
+        "delete": delete,
         "export_archive": export_archive,
         "import_archive": import_archive,
         "open_folder": open_folder,

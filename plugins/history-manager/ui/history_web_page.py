@@ -13,7 +13,7 @@ from typing import Any
 
 from loguru import logger
 from PyQt5.QtCore import QPoint, QTimer, pyqtSignal
-from PyQt5.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
 
@@ -24,7 +24,7 @@ from .webui import WebUIPage
 _FILTER_ALL = "__all__"
 _PLUGIN_NAME = "history-manager"
 _PREF_KEY = "preferences"
-_PREF_KEYS = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order"}
+_PREF_KEYS = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order", "collapsed"}
 # 运行状态聚合优先级：等待回答 > 出错 > 输出中 > 思考中
 _STATE_PRIORITY = {"question": 4, "error": 3, "streaming": 2, "thinking": 1}
 # 相对时间按分钟桶缓存：一次刷新遍历全部行，同一分钟内的重复刷新不再逐行解析时间
@@ -54,7 +54,7 @@ class HistoryPage(WebUIPage):
         self._filter = _FILTER_ALL
         self._preferences: dict[str, Any] = {
             "pinned": [], "folded": [], "hidden": [], "aliases": {}, "sort": "recent", "layout": "group",
-            "order": [],
+            "order": [], "collapsed": [],
         }
         self._preferences.update(self._load_preferences())
         self._prefs_saved = copy.deepcopy(self._preferences)
@@ -654,13 +654,31 @@ class HistoryPage(WebUIPage):
 
     def rpc_project(self, action: str = "", project: str = "") -> dict:
         if action == "alias":
-            value, accepted = QInputDialog.getText(self, "重命名项目", "项目名称", text=project)
-            if accepted and value.strip():
+            from app.plugins.sdk import SingleInputDialog
+
+            value = ""
+
+            def _on_confirmed(text: str):
+                nonlocal value
+                value = text
+
+            dialog = SingleInputDialog(
+                title="重命名项目",
+                hint="输入新的项目名称",
+                placeholder="项目名称",
+                default_text=project,
+                confirm_text="重命名",
+                cancel_text="取消",
+                parent=self.window(),
+            )
+            dialog.confirmed.connect(_on_confirmed)
+            dialog.exec_()
+            new_name = value.strip()
+            if new_name and new_name != project:
                 api = _api("project.write")
                 rename = api.get("rename") if api else None
-                if not callable(rename) or not rename(project, value.strip()):
+                if not callable(rename) or not rename(project, new_name):
                     return self._result(False)
-                new_name = value.strip()
                 for key in ("pinned", "folded", "hidden", "order"):
                     self._preferences[key] = [new_name if item == project else item for item in self._preferences[key]]
                 aliases = dict(self._preferences.get("aliases") or {})
@@ -670,6 +688,8 @@ class HistoryPage(WebUIPage):
                     self._filter = new_name
                 self._save_preferences()
             return self._result(True)
+        if action == "delete_project":
+            return self._delete_project(project)
         if action == "archive_chats":
             return self._archive_project_chats(project)
         api = _api("project.write")
@@ -678,6 +698,51 @@ class HistoryPage(WebUIPage):
             return self._result(False)
         result = fn() if action in {"pick_folder", "import_archive"} else fn(project)
         return self._result(bool(result))
+
+    def _delete_project(self, project: str) -> dict:
+        """删除项目：确认后删除项目及其会话，并清理侧栏偏好。"""
+        if not project:
+            return self._result(False)
+        from app.plugins.sdk import ConfirmDialog
+
+        history = _api("session.history")
+        rows = []
+        if history:
+            try:
+                rows = history["list"](project) or []
+            except Exception:
+                rows = []
+        count = len(rows)
+        content = (
+            f"将永久删除项目「{project}」及其 {count} 条会话，此操作不可恢复。"
+            if count
+            else f"将永久删除项目「{project}」，此操作不可恢复。"
+        )
+        confirmed = []
+        dialog = ConfirmDialog(
+            title="删除项目",
+            content=content,
+            confirm_text="删除",
+            cancel_text="取消",
+            parent=self.window(),
+        )
+        dialog.confirmed.connect(lambda: confirmed.append(True))
+        dialog.exec_()
+        if not confirmed:
+            return self._result(True)
+        api = _api("project.write")
+        delete = api.get("delete") if api else None
+        if not callable(delete) or not delete(project):
+            return self._result(False)
+        for key in ("pinned", "folded", "hidden", "order"):
+            self._preferences[key] = [item for item in self._preferences[key] if item != project]
+        aliases = dict(self._preferences.get("aliases") or {})
+        aliases.pop(project, None)
+        self._preferences["aliases"] = aliases
+        if self._filter == project:
+            self._filter = _FILTER_ALL
+        self._save_preferences()
+        return self._result(True)
 
     def _archive_project_chats(self, project: str) -> dict:
         if not project:

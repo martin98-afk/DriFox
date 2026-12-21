@@ -1632,6 +1632,60 @@ class HistoryManager:
             snapshots, on_done=on_done, project_name=project_name, cleanup_project=cleanup_project
         )
 
+    def delete_project(
+        self,
+        project_name: str,
+        cleanup_project: Optional[Callable[[str], bool]] = None,
+    ) -> bool:
+        """永久删除项目：等待在飞保存后清理库内关联数据与内存记录。
+
+        cleanup_project：项目级清理函数（默认用存储层 force_cleanup_project），
+        清 sessions / project_workdir / key_documents / extras，防项目复活。
+        """
+        if not project_name:
+            return False
+        self._ensure_history_loaded()
+        if not self._wait_inflight_saves():
+            return False
+        with self._history_lock:
+            removed_ids = {
+                s.get("session_id")
+                for s in self._history_sessions
+                if (s.get("project") or "默认项目") == project_name and s.get("session_id")
+            }
+        store = self._session_store if self._use_sqlite else None
+        if store is not None:
+            force = cleanup_project or getattr(store, "force_cleanup_project", None)
+            try:
+                if callable(force):
+                    ok = bool(force(project_name))
+                else:
+                    ok = all(store.delete_session(sid) for sid in removed_ids)
+            except Exception as e:
+                logger.warning(f"[HistoryManager] 删除项目清理失败 {project_name}: {e}")
+                ok = False
+            if not ok:
+                return False
+        with self._history_lock:
+            removed = [
+                s for s in self._history_sessions
+                if (s.get("project") or "默认项目") == project_name
+            ]
+            removed_ids = {s.get("session_id") for s in removed if s.get("session_id")}
+            if removed:
+                self._history_sessions = [
+                    s for s in self._history_sessions
+                    if (s.get("project") or "默认项目") != project_name
+                ]
+            for sid in removed_ids:
+                self._forget_writes(sid)
+            if self._pending_save_session_id in removed_ids:
+                self._pending_save_session_id = None
+                self._cancel_save_timer()
+            self._mark_cache_dirty()
+        self._refresh_db_signature()
+        return True
+
     @staticmethod
     def _archive_snapshots(records: List[Dict]) -> List[Dict]:
         """主线程：给待归档记录做快照（内存里的消息深拷贝，防后台序列化与主线程并发改）。"""
@@ -3305,7 +3359,9 @@ class HistoryManager:
     # 项目归档导出/导入（ZIP 压缩包）
     # ============================================================
 
-    def export_project_archive(self, project_name: str, root_dir: str = "") -> Optional[str]:
+    def export_project_archive(
+        self, project_name: str, root_dir: str = "", output_path: str = ""
+    ) -> Optional[str]:
         """将项目完整导出为 ZIP 压缩包
 
         包含：
@@ -3316,6 +3372,7 @@ class HistoryManager:
         Args:
             project_name: 项目名
             root_dir: 项目根目录（用于获取 git 仓库信息）
+            output_path: 导出目标路径（空则写到默认 share/projects 目录）
 
         Returns:
             ZIP 文件路径，失败返回 None
@@ -3335,13 +3392,17 @@ class HistoryManager:
         # 完整消息 —— 导出 1283 条会话的项目实测 1035 MB。改为在写 ZIP 的循环里
         # 逐条直查 SQLite、写完即弃（见下方流式写入），峰值降到单条会话。
 
-        # 构建 ZIP 文件名
-        safe_name = sanitize_filename(project_name[:50])
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        zip_filename = f"{safe_name}_{timestamp}.drifox_project"
-        zip_dir = get_app_data_dir() / "share" / "projects"
-        zip_dir.mkdir(parents=True, exist_ok=True)
-        zip_path = zip_dir / zip_filename
+        # 目标路径：调用方指定（保存对话框）优先，否则落到默认 share/projects
+        if output_path:
+            zip_path = Path(output_path)
+            zip_path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            safe_name = sanitize_filename(project_name[:50])
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            zip_filename = f"{safe_name}_{timestamp}.drifox_project"
+            zip_dir = get_app_data_dir() / "share" / "projects"
+            zip_dir.mkdir(parents=True, exist_ok=True)
+            zip_path = zip_dir / zip_filename
 
         try:
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:

@@ -184,3 +184,129 @@ def test_closing_last_tab_resets_single_view(tm, monkeypatch):
     assert tm.get_current_window() is view
     assert len(view.create_session_calls) == 1
     assert view.create_session_calls[-1] == {"close_history": True, "force_in_place": True}
+
+
+def _inverse_host(session_messages):
+    """草稿页 Ctrl+Enter 入口的轻量宿主（只覆盖入口读取的属性）。"""
+    from types import SimpleNamespace
+
+    session = SimpleNamespace(session_id="s1", messages=list(session_messages))
+    card = MagicMock()
+    host = MagicMock()
+    host._is_destroyed = False
+    host._is_streaming = False
+    host._deferred_send_pending = 0
+    host.session_manager.get_current_session.return_value = session
+    host._current_assistant_card = None
+    host._pending_fresh_draft_card = None
+    return host, card
+
+
+def test_inverse_send_on_blank_draft_defers_new_chat(monkeypatch):
+    """草稿页 Ctrl+Enter：发送启动前不新建会话（否则 deferred 发送被作废），只登记待新建标记。"""
+    import app.main_widget as mw_mod
+    from app.main_widget import OpenAIChatToolWindow
+
+    host, card = _inverse_host([])
+    tm = MagicMock()
+    tm.enter_new_chat.return_value = host
+    fake_tm_cls = MagicMock()
+    fake_tm_cls.get_instance.return_value = tm
+    monkeypatch.setattr(mw_mod, "TabManagerWindow", fake_tm_cls)
+
+    def fake_send(inverse=False):
+        host._is_streaming = True
+        host._current_assistant_card = card
+
+    host._on_send_clicked.side_effect = fake_send
+
+    OpenAIChatToolWindow._on_send_clicked_inverse(host)
+
+    tm.enter_new_chat.assert_not_called()
+    assert host._pending_fresh_draft_card is card
+
+
+def test_inverse_send_on_non_empty_session_does_not_open_draft(monkeypatch):
+    """非空会话 Ctrl+Enter 不新建草稿页（只在空会话首条消息时续开）。"""
+    import app.main_widget as mw_mod
+    from app.main_widget import OpenAIChatToolWindow
+
+    host, card = _inverse_host([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}])
+    tm = MagicMock()
+    fake_tm_cls = MagicMock()
+    fake_tm_cls.get_instance.return_value = tm
+    monkeypatch.setattr(mw_mod, "TabManagerWindow", fake_tm_cls)
+
+    def fake_send(inverse=False):
+        host._is_streaming = True
+        host._current_assistant_card = card
+
+    host._on_send_clicked.side_effect = fake_send
+
+    OpenAIChatToolWindow._on_send_clicked_inverse(host)
+
+    tm.enter_new_chat.assert_not_called()
+    assert getattr(host, "_pending_fresh_draft_card", None) is None
+
+
+def test_finish_deferred_send_opens_fresh_draft_after_success():
+    """发送真正启动后（_finish_deferred_send 成功路径）才新建草稿页承接下一个任务。"""
+    from types import SimpleNamespace
+
+    from app.main_widget import OpenAIChatToolWindow
+
+    session = SimpleNamespace(session_id="s1", messages=[])
+    assistant_card = MagicMock()
+    user_card = MagicMock()
+    host = MagicMock()
+    host._is_destroyed = False
+    host._is_streaming = True
+    host._deferred_send_pending = 1
+    host._reply_token = object()
+    host._current_assistant_card = assistant_card
+    host._pending_fresh_draft_card = assistant_card
+    host._send_epoch = 0
+    host._owns_deferred_send = lambda a, u: True
+    host._get_session_model_config.return_value = None
+    host.backend.tool_executor = None
+    host.backend.chat_engine.is_streaming = False
+    host.backend.send_message_to_engine.return_value = True
+    host.backend.session_snapshot.return_value = {}
+    host.session_manager.get_current_session.return_value = session
+
+    OpenAIChatToolWindow._finish_deferred_send(
+        host,
+        user_text="hi",
+        hook_event=None,
+        image_paths=None,
+        input_attachments=None,
+        raw_input_text=None,
+        session=session,
+        assistant_card=assistant_card,
+        user_content=None,
+        user_card=user_card,
+        expect_session_id="s1",
+        ephemeral=False,
+    )
+
+    host._open_fresh_draft_after_send.assert_called_once()
+    assert host._pending_fresh_draft_card is None
+
+
+def test_open_fresh_draft_after_send_enters_new_chat(monkeypatch):
+    """发送启动后的续开动作：进入唯一新建页草稿并保留临时态。"""
+    import app.main_widget as mw_mod
+    from app.main_widget import OpenAIChatToolWindow
+
+    host = MagicMock()
+    host._is_temp_scope = True
+    new = MagicMock()
+    tm = MagicMock()
+    tm.enter_new_chat.return_value = new
+    fake_tm_cls = MagicMock()
+    fake_tm_cls.get_instance.return_value = tm
+    monkeypatch.setattr(mw_mod, "TabManagerWindow", fake_tm_cls)
+
+    OpenAIChatToolWindow._open_fresh_draft_after_send(host)
+
+    tm.enter_new_chat.assert_called_once_with(temp_scope=True)

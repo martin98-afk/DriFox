@@ -429,15 +429,18 @@ class _ProjectExportThread(QThread):
 
     exportDone = pyqtSignal(str, str)
 
-    def __init__(self, history_manager, project_name: str, root_dir: str):
+    def __init__(self, history_manager, project_name: str, root_dir: str, output_path: str = ""):
         super().__init__()
         self._hm = history_manager
         self._project_name = project_name
         self._root_dir = root_dir
+        self._output_path = output_path
 
     def run(self):
         try:
-            zip_path = self._hm.export_project_archive(self._project_name, self._root_dir)
+            zip_path = self._hm.export_project_archive(
+                self._project_name, self._root_dir, self._output_path
+            )
             if zip_path:
                 self.exportDone.emit(zip_path, "")
             else:
@@ -15187,6 +15190,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._reply_token = object()
         self._current_assistant_card = None
         self._deferred_send_pending = 0
+        self._pending_fresh_draft_card = None
         self._displayed_session_id = None
         # [A3-2] 工具卡映射清理：键=tool_call_id 无界增长、值持 MessageCard
         # 引用（卡销毁后成 sip 死 wrapper 常驻）。切会话后 tool_call_id 全新，
@@ -21837,20 +21841,46 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.input_area.insert_file_mention(path)
         self.input_area.setFocus()
 
+    def _input_draft_key(self, session_id: str = "", session=None) -> str:
+        """输入草稿归属 key：空白新建页按项目隔离（每项目独立草稿），普通会话按 session_id。
+
+        新建页每次切项目/新建都会换 session_id，按 session_id 存草稿会在切项目时
+        丢失；空白会话改按项目 key 存，切回项目时恢复各自草稿。
+        """
+        sid = str(session_id or "")
+        if session is None:
+            try:
+                mgr = self.__dict__.get("session_manager")
+                cur = mgr.get_current_session() if mgr is not None else None
+                if cur is not None and (not sid or str(getattr(cur, "session_id", "") or "") == sid):
+                    session = cur
+            except Exception:
+                session = None
+        if not sid and session is not None:
+            sid = str(getattr(session, "session_id", "") or "")
+        if not sid:
+            sid = str(self.__dict__.get("_current_session_id", "") or "")
+        if session is not None:
+            try:
+                if is_session_empty(session):
+                    project = str(self.__dict__.get("_current_project", "") or "")
+                    return f"__draft__:{project}"
+            except Exception:
+                pass
+        return sid
+
     def _on_input_draft_text_changed(self, *_):
-        """输入框文本变化 → 记入当前会话的草稿缓存（供会话切换时恢复）"""
+        """输入框文本变化 → 记入当前会话/项目草稿页的草稿缓存（供切换时恢复）"""
         if self.__dict__.get("_restoring_input_draft", False):
             return
-        sid = ""
+        sess = None
         try:
             mgr = self.__dict__.get("session_manager")
             sess = mgr.get_current_session() if mgr is not None else None
-            sid = str(getattr(sess, "session_id", "") or "") if sess is not None else ""
         except Exception:
-            sid = ""
-        if not sid:
-            sid = str(self.__dict__.get("_current_session_id", "") or "")
-        if not sid:
+            sess = None
+        key = self._input_draft_key(session=sess)
+        if not key:
             return
         try:
             text = self.input_area.toPlainText()
@@ -21858,9 +21888,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         drafts = self.__dict__.setdefault("_input_draft_texts", {})
         if text:
-            drafts[sid] = text
+            drafts[key] = text
         else:
-            drafts.pop(sid, None)
+            drafts.pop(key, None)
 
     def _restore_input_draft_for_session(self, session_id: str) -> None:
         """切会话后恢复该会话缓存的输入框文本（无草稿则清空为空白）
@@ -21873,7 +21903,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not sid or input_area is None:
             return
         drafts = self.__dict__.get("_input_draft_texts") or {}
-        target = drafts.get(sid, "")
+        target = drafts.get(self._input_draft_key(sid), "")
         try:
             if input_area.toPlainText() == target:
                 return
@@ -21970,6 +22000,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._on_send_clicked(inverse=True)
         if not (start_fresh and self._is_streaming):
             return
+        # 发送推迟到下一 tick 才真正启动（_do_deferred_send → _finish_deferred_send），
+        # 此刻同步 enter_new_chat 会就地新建会话，把刚发起的发送作废（_owns_deferred_send
+        # 的流式标志 / 会话校验失败）。登记本轮助手卡片，等发送真正启动后再新建草稿页。
+        card = self.__dict__.get("_current_assistant_card")
+        if card is None:
+            return
+        self._pending_fresh_draft_card = card
+
+    def _open_fresh_draft_after_send(self):
+        """空会话 Ctrl+Enter 发送已启动：进入新建页草稿承接下一个任务"""
         tm = TabManagerWindow.get_instance()
         if tm is None:
             return
@@ -22385,6 +22425,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _discard_deferred_cards(self, assistant_card, user_card):
         if self._current_assistant_card is assistant_card:
             self._current_assistant_card = None
+        if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
+            self._pending_fresh_draft_card = None
         for card in (assistant_card, user_card):
             if card is not None:
                 with contextlib.suppress(RuntimeError):
@@ -22526,10 +22568,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         sent = self.backend.send_message_to_engine(user_text, _target_session_id=_session_sid, **engine_kwargs)
         # 预处理期间被取消的请求可能尚未写入会话。只摘这种占位，保留已经落定的提问。
         if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
+            if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
+                self._pending_fresh_draft_card = None
             if not sent and not (session and turn_id and any(user_turn_id(msg) == turn_id for msg in session.messages)):
                 self._discard_deferred_cards(assistant_card, user_card)
             return
         if not self._is_streaming:
+            if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
+                self._pending_fresh_draft_card = None
             return
         if not sent:
             self._is_streaming = False
@@ -22540,6 +22586,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # _current_assistant_card 并访问已删除 QLabel → RuntimeError。
             # 与 L13885-13886 规范写法对齐。
             self._current_assistant_card = None
+            if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
+                self._pending_fresh_draft_card = None
             return
 
         # 同步 batch 结构：_message_batch 已包含新 user batch
@@ -22570,6 +22618,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._set_ai_state("queued")
         except Exception:  # noqa: BLE001 - 状态标记失败不影响发送
             pass
+        # 空会话 Ctrl+Enter 发送：本轮已真正启动，新建草稿页承接下一个任务
+        if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
+            self._pending_fresh_draft_card = None
+            self._open_fresh_draft_after_send()
 
     # ── 繁忙时发送：插话 / 排队 ──────────────────────────────────────
 
@@ -26507,6 +26559,87 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.history_manager.archive_project_async(project_name, on_done=_finish, cleanup_project=cleanup_project)
 
 
+    def _on_delete_project(self, project_name: str) -> bool:
+        """永久删除项目（会话/工作目录/关联数据），并刷新界面。"""
+        if not self.history_manager or not project_name:
+            return False
+
+        # 防重复点击：同一项目删除进行中时忽略再次触发
+        deleting = getattr(self, "_deleting_projects", None)
+        if deleting is None:
+            deleting = self._deleting_projects = set()
+        if project_name in deleting:
+            return False
+        deleting.add(project_name)
+        try:
+            cleanup_project = None
+            if self.backend and self.backend.session_store:
+                cleanup_project = self.backend.session_store.force_cleanup_project
+            ok = bool(
+                self.history_manager.delete_project(project_name, cleanup_project=cleanup_project)
+            )
+        finally:
+            deleting.discard(project_name)
+        if not ok:
+            return False
+        if getattr(self, "_is_destroyed", False):
+            return True
+
+        # 清掉缓存的该项目工作目录，避免同名新项目沿用旧路径
+        workdirs = getattr(self, "_current_workdir", None)
+        if isinstance(workdirs, dict):
+            workdirs.pop(project_name, None)
+        try:
+            from app.core.infra import window_registry
+
+            for win in window_registry.alive_window_instances():
+                workdirs = getattr(win, "_current_workdir", None)
+                if isinstance(workdirs, dict):
+                    workdirs.pop(project_name, None)
+        except Exception:
+            pass
+
+        # 如果删除的是当前项目，切换到默认项目（同归档流程）
+        if project_name == self._current_project:
+            default_project = "默认项目"
+            self._current_project = default_project
+            self.backend._current_project = default_project
+            self._project_label.setText(default_project)
+            self._refresh_project_branch_style()
+            self._update_branch()
+            _state_set("current_project", default_project)
+            if self.backend and self.backend.tool_executor:
+                self.backend.tool_executor.set_current_project(default_project)
+            self._create_new_session(close_history=False)
+            self._broadcast_team_project(default_project, project_name)
+            if self.cfg.enable_tab_manager.value:
+                try:
+                    from app.widgets.tab_manager_window import _update_tab_icon
+
+                    tm = TabManagerWindow.get_instance()
+                    if tm and self in tm._windows:
+                        idx = tm._windows.index(self)
+                        _update_tab_icon(idx, default_project)
+                except Exception:
+                    pass
+        else:
+            self._current_history_project = self._current_project
+            self._notify_history_data_changed()
+
+        self._history_page_follow_window_project()
+        if self._history_popup_card is not None:
+            self._history_popup_card.refreshRequested.emit()
+        self._refresh_project_selector()
+        InfoBar.success(
+            "删除成功",
+            f"已删除项目「{project_name}」",
+            parent=TabManagerWindow.get_instance() or self.window(),
+            duration=3000,
+            position=InfoBarPosition.BOTTOM,
+        )
+        return True
+
+
     def _on_export_project(self, project_name: str):
         """导出项目为 .drifox_project 压缩包 — 先选方式再导出（后台线程避免 UI 冻结）"""
         if not self.history_manager:
@@ -26533,10 +26666,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # C++ 对象已被 deleteLater 销毁，清理 Python 引用后继续
                 self._export_thread = None
 
+        # 选择导出位置：默认下载目录 + 项目名，取消则不导出
+        from PyQt5.QtWidgets import QFileDialog
+
+        safe_name = "".join(ch for ch in project_name[:50] if ch not in '\\/:*?"<>|').strip() or "project"
+        downloads = Path.home() / "Downloads"
+        default_dir = downloads if downloads.is_dir() else Path.home()
+        save_path, _ = QFileDialog.getSaveFileName(
+            TabManagerWindow.get_instance() or self.window(),
+            "导出项目包",
+            str(default_dir / f"{safe_name}.drifox_project"),
+            "DriFox 项目包 (*.drifox_project);;所有文件 (*)",
+        )
+        if not save_path:
+            return
+        if not save_path.lower().endswith(".drifox_project"):
+            save_path += ".drifox_project"
+
         root_dir = ""
         if self.backend and self.backend.session_store:
             root_dir = self._build_project_root_dir_map([project_name]).get(project_name, "")
-        self._export_thread = _ProjectExportThread(self.history_manager, project_name, root_dir)
+        self._export_thread = _ProjectExportThread(self.history_manager, project_name, root_dir, save_path)
         self._export_thread.exportDone.connect(lambda zp, err: self._on_project_export_done(zp, err, project_name))
         self._export_thread.finished.connect(self._export_thread.deleteLater)
         self._export_thread.finished.connect(lambda: setattr(self, "_export_thread", None))
@@ -26571,6 +26721,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             try:
                 if os.name == "nt":
                     subprocess.Popen(["explorer", "/select,", os.path.normpath(str(path))])
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", str(path)])
                 else:
                     folder = str(path.parent)
                     subprocess.Popen(["xdg-open", folder])
