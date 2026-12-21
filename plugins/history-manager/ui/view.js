@@ -5,6 +5,7 @@ Object.assign(ICONS, {
     folded: '<path d="M1.6 12V4a1 1 0 0 1 1-1H6l1.6 1.8h5.5a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H2.6a1 1 0 0 1-1-1Z"/>',
     sliders: '<path d="M2 4.5h6m4 0h2M2 11.5h2m4 0h6"/><circle cx="10" cy="4.5" r="2"/><circle cx="6" cy="11.5" r="2"/>',
     pin: '<path d="M9 1.5l5.5 5.6-2.2.5-2.5 2.5-.9 3.2-6.2-6.2 3.2-.9 2.5-2.5zM5.7 10.3l-4 4"/>',
+    hourglass: '<path d="M4 2.5h8M4 13.5h8M5.5 2.5v2.2L8 7.8 5.5 10.9v2.6M10.5 2.5v2.2L8 7.8l2.5 3.1v2.6"/>',
     more: '<path d="M3 8h.1M8 8h.1M13 8h.1" stroke-width="2.4"/>',
     download: '<path d="M8 2v8L5 7m3 3 3-3M2 10v3h12v-3"/>',
     close: '<path d="M3 3l10 10M13 3 3 13"/>',
@@ -72,7 +73,7 @@ function control(label, glyph, action, cls = 'tool') {
     b.type = 'button';
     b.title = label;
     b.setAttribute('aria-label', label);
-    if (glyph) b.append(icon(glyph, cls === 'tool' ? 16 : 18));
+    if (glyph) b.append(icon(glyph, cls === 'tool' || cls === 'tool-text' ? 16 : 18));
     if (cls !== 'tool') b.append(el('span', 'caption', label));
     b.onclick = action;
     return b;
@@ -94,8 +95,11 @@ function fit(text, cls, fade) {
 }
 
 // 会话/项目标题 hover 滑动：溢出时按超出量平移内层文本展示全文。
-// Servo 无合成器，CSS transition 会逐帧整幅重绘；改为 JS 低帧步进（约 14fps），
+// Servo 无合成器，CSS transition 会逐帧整幅重绘；改为 JS 低帧步进（约 12fps），
 // 每步只挪一小段，停下时也不持续耗帧。
+// 节奏参数：约 36 步走完一趟、每步 80ms（原 22 步 × 70ms 速度过快读不全文字）。
+const CAPTION_SLIDE_STEPS = 36;
+const CAPTION_SLIDE_INTERVAL_MS = 80;
 function startCaptionSlide(row) {
     const box = row.querySelector('.caption');
     const text = row.querySelector('.caption-text');
@@ -104,30 +108,30 @@ function startCaptionSlide(row) {
     text.style.transform = '';
     const overflow = text.scrollWidth - box.clientWidth;
     if (overflow <= 2) return;
-    const stepPx = Math.max(8, Math.ceil(overflow / 22));
+    const stepPx = Math.max(3, Math.ceil(overflow / CAPTION_SLIDE_STEPS));
     const slide = {text, overflow, stepPx, pos: 0, dir: 1, timer: null, hold: 0};
     row._slide = slide;
     const tick = () => {
         if (row._slide !== slide) return;
         if (slide.hold > 0) {
             slide.hold -= 1;
-            slide.timer = window.setTimeout(tick, 70);
+            slide.timer = window.setTimeout(tick, CAPTION_SLIDE_INTERVAL_MS);
             return;
         }
         slide.pos += slide.dir * slide.stepPx;
         if (slide.pos >= overflow) {
             slide.pos = overflow;
             slide.dir = -1;
-            slide.hold = 7;
+            slide.hold = 5;
         } else if (slide.pos <= 0) {
             slide.pos = 0;
             slide.dir = 1;
-            slide.hold = 4;
+            slide.hold = 3;
         }
         text.style.transform = slide.pos ? 'translateX(-' + slide.pos + 'px)' : '';
-        slide.timer = window.setTimeout(tick, 70);
+        slide.timer = window.setTimeout(tick, CAPTION_SLIDE_INTERVAL_MS);
     };
-    slide.timer = window.setTimeout(tick, 70);
+    slide.timer = window.setTimeout(tick, CAPTION_SLIDE_INTERVAL_MS);
 }
 
 function stopCaptionSlide(row) {
@@ -677,8 +681,8 @@ function renderRow(node, item) {
         if (item.id === 'recent') {
             const actions = el('div', 'label-actions');
             actions.append(
-                control('新建会话','compose',() => act('new_session')),
-                control('新建临时会话','clock',() => act('new_temp_session')));
+                control('新建会话','compose',() => act('new_session'), 'tool-text'),
+                control('新建临时会话','hourglass',() => act('new_temp_session'), 'tool-text'));
             node.append(actions);
         } else if (item.id === 'projects') {
             if (state.filter !== state.filterAll) {

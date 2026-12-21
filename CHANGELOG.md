@@ -4,7 +4,7 @@
 
 - macOS 版随应用携带 Servo 所需的 GStreamer 动态库与插件，修复缺少 `libgstplay-1.0.0.dylib` 时聊天页面无法渲染的问题。
 - Windows 共享宿主在 ANGLE 模式下复用图形设备，减少反复切换会话、创建和关闭消息卡时的内存与句柄增长。
-- 升级 Servo Host 至 v0.9.11。渲染诊断日志增加累计挂接次数及 Windows 进程句柄数。
+- 升级 Servo Host 至 v0.9.12：开放全部 Servo 偏好配置（`--prefs` / `--prefs-json` / `DRIFOX_SERVO_PREFS` / `get_prefs` / `set_prefs`），同步官方 GStreamer 后端懒初始化等更新；渲染诊断日志增加累计挂接次数及 Windows 进程句柄数。
 
 ## [v0.8.0b2] - 2026-12-20
 

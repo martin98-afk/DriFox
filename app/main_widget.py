@@ -1467,8 +1467,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._current_history_project: Optional[str] = None  # 当前历史面板项目过滤
         self._welcome_card_cache: Dict[str, MessageCard] = {}
         self._displayed_session_id: Optional[str] = None
-        # 输入框文本按会话缓存：切会话各自恢复未发送草稿，不互相串台
+        # 输入框文本/附件按会话缓存：切会话各自恢复未发送草稿，不互相串台
         self._input_draft_texts: Dict[str, str] = {}
+        self._input_draft_attachments: Dict[str, list] = {}
         self._restoring_input_draft = False
         self._initial_visible_batch_count = 12
         self._incremental_visible_batch_count = 8
@@ -21903,7 +21904,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             drafts.pop(key, None)
 
     def _restore_input_draft_for_session(self, session_id: str) -> None:
-        """切会话后恢复该会话缓存的输入框文本（无草稿则清空为空白）
+        """切会话后恢复该会话缓存的输入框文本与附件（无草稿则清空为空白）
 
         程序化回填期间禁用「文本 → 附件」反向同步与斜杠触发，避免恢复动作
         被误判成用户删掉了占位符 / 自动弹出命令卡片。
@@ -21912,10 +21913,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         input_area = self.__dict__.get("input_area")
         if not sid or input_area is None:
             return
+        draft_key = self._input_draft_key(sid)
         drafts = self.__dict__.get("_input_draft_texts") or {}
-        target = drafts.get(self._input_draft_key(sid), "")
+        target = drafts.get(draft_key, "")
+        draft_atts = self.__dict__.get("_input_draft_attachments") or {}
+        target_atts = list(draft_atts.get(draft_key) or [])
+        current_atts = list(self.__dict__.get("_attachments") or [])
         try:
-            if input_area.toPlainText() == target:
+            if input_area.toPlainText() == target and current_atts == target_atts:
                 return
         except Exception:
             return
@@ -21928,9 +21933,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             input_area.set_attachment_sync_enabled(False)
             try:
                 input_area.setPlainText(target)
+                # 附件栏随会话切换（附件按草稿 key 缓存，空则清空）
+                if current_atts != target_atts:
+                    self._attachments = list(target_atts)
+                    self._attachment_page = 0
+                    if hasattr(self, "_rebuild_attachment_chips"):
+                        # 增量重建假设只追加；切会话是新列表，先清空再全量重建
+                        if hasattr(self, "_clear_attachment_chips"):
+                            self._clear_attachment_chips()
+                        self._rebuild_attachment_chips()
                 if target:
-                    # 历史恢复同口径：[[basename]] / @名字 依当前附件与提及提供者还原胶囊外观
-                    input_area.convert_placeholders_to_mentions(list(self.__dict__.get("_attachments") or []))
+                    # 历史恢复同口径：[[basename]] / @名字 依目标附件与提及提供者还原胶囊外观
+                    input_area.convert_placeholders_to_mentions(target_atts)
             finally:
                 input_area.set_attachment_sync_enabled(True)
             cursor = input_area.textCursor()
@@ -28705,6 +28719,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             paths = item.get("_interject_image_paths") or []
             if paths:
                 self._attachments.extend(str(p) for p in paths)
+                self._sync_input_draft_attachments()
                 self._rebuild_attachment_chips()
 
     # ================================================================

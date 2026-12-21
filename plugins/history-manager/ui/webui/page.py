@@ -172,6 +172,10 @@ class WebUIPage(QWidget):
         servo_view = getattr(self._view, "_view", None)
         self._servo_view = servo_view
         if servo_view is not None:
+            # 右键菜单由页面 JS 经 rpc_menu 弹 QMenu；Qt 的 QContextMenuEvent 若不拦，
+            # ServoView 默认 ignore 会沿父链冒泡到宿主的 contextMenuEvent（历史侧栏
+            # 右键时 TabPanel 会再叠一层「新建标签页/新建临时对话页」原生菜单）。
+            servo_view.setContextMenuPolicy(Qt.PreventContextMenu)
             # 窗口最小化或收起时保留最后一帧，恢复期间避免闪白。
             servo_view._preserve_hidden_frame = True
             # 隐藏不立即暂停/释放帧映射（对齐消息卡片 CodeWebViewer）：

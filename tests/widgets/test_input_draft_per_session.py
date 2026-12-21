@@ -15,6 +15,7 @@ from types import MethodType, SimpleNamespace
 
 from app.main_widget import OpenAIChatToolWindow
 from app.widgets.bottom_input_area import SendableTextEdit
+from app.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _SRC_PATH = _REPO_ROOT / "app" / "main_widget.py"
@@ -30,6 +31,8 @@ def _make_host(initial_sid: str = "sid-a"):
 
     host = _Host()
     host._current_session_id = initial_sid
+    host._attachments = []
+    host._input_draft_attachments = {}
     host.input_area = SendableTextEdit()
     host.input_area._initializing = False
     host._input_draft_key = MethodType(
@@ -101,6 +104,51 @@ def test_restore_does_not_trigger_attachment_removal_or_slash_card():
     assert area.toPlainText() == "/run"
     assert area._suppress_slash_trigger is False  # 已被此次 textChanged 消费
     assert area._slash_trigger_pos == -1
+
+
+def _make_attachment_host(initial_sid: str = "sid-a"):
+    host = _make_host(initial_sid)
+    host._attachment_page = 0
+    host._attach_container = SimpleNamespace(hide=lambda: None)
+    host._rebuild_attachment_chips = lambda: None
+    host._clear_attachment_chips = lambda: None
+    host._add_attachment = MethodType(AttachmentInputMixin._add_attachment, host)
+    host._clear_attachments = MethodType(AttachmentInputMixin._clear_attachments, host)
+    host._sync_input_draft_attachments = MethodType(
+        AttachmentInputMixin._sync_input_draft_attachments, host
+    )
+    return host
+
+
+def test_attachments_are_saved_and_restored_per_session():
+    """附件栏随会话草稿隔离：切会话恢复各自附件，无草稿则清空附件栏。"""
+    host = _make_attachment_host("sid-a")
+    area = host.input_area
+
+    assert host._add_attachment("/tmp/a.txt") is True
+    assert host._input_draft_attachments == {"sid-a": ["/tmp/a.txt"]}
+    area.setPlainText("看下这个文件")
+
+    # 切到无草稿会话 B：文本和附件都清空
+    host._current_session_id = "sid-b"
+    host._restore_input_draft_for_session("sid-b")
+    assert area.toPlainText() == ""
+    assert host._attachments == []
+    assert host._input_draft_attachments["sid-a"] == ["/tmp/a.txt"]
+
+    # B 自己加附件；切回 A 恢复 A 的文本 + 附件
+    assert host._add_attachment("/tmp/b.png") is True
+    assert host._input_draft_attachments["sid-b"] == ["/tmp/b.png"]
+    host._current_session_id = "sid-a"
+    host._restore_input_draft_for_session("sid-a")
+    assert area.toPlainText() == "看下这个文件"
+    assert host._attachments == ["/tmp/a.txt"]
+
+    # 发送路径清空附件：当前会话的草稿附件同步移除
+    host._clear_attachments()
+    assert host._attachments == []
+    assert "sid-a" not in host._input_draft_attachments
+    assert host._input_draft_attachments["sid-b"] == ["/tmp/b.png"]
 
 
 def _load_class() -> ast.ClassDef:

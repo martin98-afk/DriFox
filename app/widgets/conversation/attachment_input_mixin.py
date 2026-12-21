@@ -156,6 +156,36 @@ class AttachmentInputMixin:
         """
         self._on_files_dropped([path])
 
+    def _sync_input_draft_attachments(self):
+        """附件列表变化 → 记入当前会话/项目草稿页的附件缓存（供切换时恢复）
+
+        - 草稿恢复期间跳过（正在回填目标会话的附件）
+        - 历史浏览模式跳过（展示的是历史条目的附件，不是当前草稿）
+        """
+        if self.__dict__.get("_restoring_input_draft", False):
+            return
+        input_area = self.__dict__.get("input_area")
+        if input_area is not None and getattr(input_area, "_history_index", -1) >= 0:
+            return
+        sess = None
+        try:
+            mgr = self.__dict__.get("session_manager")
+            sess = mgr.get_current_session() if mgr is not None else None
+        except Exception:
+            sess = None
+        try:
+            key = self._input_draft_key(session=sess)
+        except Exception:
+            return
+        if not key:
+            return
+        drafts = self.__dict__.setdefault("_input_draft_attachments", {})
+        paths = list(self.__dict__.get("_attachments") or [])
+        if paths:
+            drafts[key] = paths
+        else:
+            drafts.pop(key, None)
+
     def _add_attachment(self, path: str) -> bool:
         """登记一个附件（去重）。返回是否实际新增
 
@@ -165,6 +195,7 @@ class AttachmentInputMixin:
         if not path or path in self._attachments:
             return False
         self._attachments.append(path)
+        self._sync_input_draft_attachments()
         return True
 
     def _clear_attachment_chips(self):
@@ -254,6 +285,7 @@ class AttachmentInputMixin:
     def _replace_image_attachment(self, old: str, new: str):
         if old in self._attachments:
             self._attachments[self._attachments.index(old)] = new
+            self._sync_input_draft_attachments()
             self._rebuild_attachment_chips()
 
     def _remove_attachment(self, path: str):
@@ -261,6 +293,7 @@ class AttachmentInputMixin:
         if path not in self._attachments:
             return
         self._attachments.remove(path)
+        self._sync_input_draft_attachments()
         self._rebuild_attachment_chips()
         # 同步清理正文里的引用：inline 胶囊优先，兼容遗留的 [[basename]] 字面文本
         if not self.input_area.remove_mention_objects(path):
@@ -286,6 +319,7 @@ class AttachmentInputMixin:
                     removed_any = True
                     break
         if removed_any:
+            self._sync_input_draft_attachments()
             self._rebuild_attachment_chips()
 
     def _clear_attachments(self):
@@ -294,6 +328,7 @@ class AttachmentInputMixin:
         self._attachment_page = 0
         self._clear_attachment_chips()
         self._attach_container.hide()
+        self._sync_input_draft_attachments()
 
     def _build_user_text_with_attachments(self, user_text: str, attachments=None) -> str:
         """将附件文件路径拼接到用户文本末尾，支持 [[basename]] 内联占位符替换

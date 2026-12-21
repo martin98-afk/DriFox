@@ -106,6 +106,18 @@ html, body { overflow: hidden; }
 #root .tree-body .label:focus-within .label-actions {
     display: flex;
 }
+/* 最近分组动作按钮：图标配文字，单看时钟/铅笔图标认不出含义 */
+#root .tree-body .label .label-actions .tool-text {
+    width: auto;
+    height: 22px;
+    gap: 4px;
+    padding: 0 6px;
+    color: var(--text-secondary);
+}
+#root .tree-body .label .label-actions .tool-text:hover {
+    color: var(--text);
+    background: var(--hover);
+}
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
 .tree-body .project-name { font-weight: 500; }
 .folder-glyph {
