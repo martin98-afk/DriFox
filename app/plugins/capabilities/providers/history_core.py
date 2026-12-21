@@ -241,7 +241,7 @@ def _session_manage(host: Any):
       承担，这里只做纯新建）
     """
 
-    def select(session_id: str) -> bool:
+    def select(session_id: str, message_id: str = "") -> bool:
         if not session_id:
             return False
         # 不允许重复加载同一会话：已有标签页承载该会话（含正在流式输出）时
@@ -256,6 +256,11 @@ def _session_manage(host: Any):
         if callable(activate):
             try:
                 if activate(session_id):
+                    if message_id:
+                        target_host = tm._single_view() if tm is not None else host
+                        target = getattr(target_host, "_jump_to_history_message", None)
+                        if callable(target):
+                            target(message_id)
                     return True
             except Exception as e:
                 logger.warning(f"[Capability] 跳转已打开会话失败 session={session_id}: {e}")
@@ -270,14 +275,22 @@ def _session_manage(host: Any):
                 from app.widgets.tab_manager_window import TabManagerWindow
 
                 tm = TabManagerWindow.get_instance()
-                if tm is not None and tm.spawn_tab(host, session_record=record) is not None:
-                    return True
+                if tm is not None:
+                    target_host = tm.spawn_tab(host, session_record=record)
+                    if target_host is not None:
+                        if message_id:
+                            target = getattr(target_host, "_jump_to_history_message", None)
+                            if callable(target):
+                                target(message_id)
+                        return True
             except Exception as e:
                 logger.warning(f"[Capability] 流式保护开新标签页失败: {e}")
         loader = getattr(host, "_load_session_from_record", None)
         if not callable(loader):
             return False
         try:
+            if message_id:
+                setattr(host, "_pending_history_message_id", message_id)
             loader(record)
         except Exception as e:
             logger.warning(f"[Capability] 加载会话失败 session={session_id}: {e}")
@@ -501,12 +514,12 @@ def _team_session(host: Any):
             return False
         return True
 
-    def enter_member(member_record: dict) -> bool:
+    def enter_member(member_record: dict, message_id: str = "") -> bool:
         fn = getattr(host, "_on_team_member_selected", None)
         if not callable(fn) or not isinstance(member_record, dict):
             return False
         try:
-            fn(member_record)
+            fn(member_record, message_id=message_id)
         except Exception as e:
             logger.warning(f"[Capability] 进入团队成员会话失败: {e}")
             return False

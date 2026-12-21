@@ -181,7 +181,7 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `session.list` | medium | 窗口内存会话列表与元数据（`host.session_manager.sessions`） |
 | `session.history` | medium | **持久化**历史会话只读面（列表 / 归档 / 项目聚合 / 有界消息窗口与稳定消息定位 / 团队会话查询 / 当前窗口临时会话列表） |
 | `session.history.write` | **high** | 改写持久化历史（置顶 / 移动项目 / 归档 / 恢复 / 删除 / 导入） |
-| `session.manage` | **high** | 切换 / 新建当前会话（加载历史会话、清空开新会话） |
+| `session.manage` | **high** | 切换 / 新建当前会话（加载历史会话、清空开新会话），其中 `select(session_id, message_id="")` 可在打开会话后按稳定消息 ID 定位 |
 | `session.interrupt` | medium | 停止当前流式输出（入队，本轮结束后执行） |
 | `session.new` | medium | 新建会话（入队，停流后执行） |
 | `session.send` | medium | 发消息驱动一轮对话，支持 queue 排队、skip 在目标会话忙或已有待处理请求时拒绝、hook 在目标会话流式中注入当前轮，ephemeral 不写会话且不渲染气泡，window_id 可定向到指定窗口 |
@@ -191,6 +191,8 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 > `session.history.temp_sessions()` 返回当前窗口内存里的临时会话（不落盘、不属于任何项目），供历史列表「最近」分组显示；切走时宿主保留会话对象，点击仍走 `session.manage.select(session_id)` 切回。
 
 > `session.history.message_window(session_id, limit=..., before_index=...)` 返回带绝对索引和稳定 `message_id` 的有限窗口。传入 `message_around_id` 会按该 ID 居中读取；ID 内含位置与消息摘要，旧消息改写或删除后会返回 `found=false`，避免跳到相同内容的其他消息。
+
+> `session.manage.select(session_id, message_id=...)` 在历史会话加载完成后定位到消息所属轮次；未提供 ID 时保持普通会话切换行为。
 
 > `session.history.write` 的写动作**内部已含宿主联动通知**（历史页刷新 + 欢迎卡片失效 + 跨窗口广播）。插件调完不必再自己调窗口方法。
 

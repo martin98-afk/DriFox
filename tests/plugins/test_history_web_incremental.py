@@ -272,6 +272,16 @@ def test_rpc_select_clears_unread_immediately(monkeypatch):
     assert "s1" not in page._unread
 
 
+def test_rpc_select_forwards_message_locator(monkeypatch):
+    web = _web()
+    calls = []
+    mapping = {"session.manage": {"select": lambda sid, **kwargs: calls.append((sid, kwargs)) or True}}
+    monkeypatch.setattr(web, "_api", lambda cap: mapping.get(cap))
+    page = SimpleNamespace(_result=web.HistoryPage._result, _unread=set(), _member_lookup={})
+    assert web.HistoryPage.rpc_select(page, "s1", "msg-42") == {"ok": True}
+    assert calls == [("s1", {"message_id": "msg-42"})]
+
+
 def test_data_rev_changes_only_when_visible_rows_change(monkeypatch):
     web = _web()
     records = _records()

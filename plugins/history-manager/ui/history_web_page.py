@@ -837,7 +837,14 @@ class HistoryPage(WebUIPage):
             if member_sid:
                 unread.discard(member_sid)
             api = _api("team.session")
-            selected = bool(api and api["enter_member"](member, message_id=message_id))
+            enter_member = api.get("enter_member") if api else None
+            if callable(enter_member):
+                try:
+                    selected = bool(enter_member(member, message_id=message_id))
+                except TypeError:
+                    selected = bool(enter_member(member))
+            else:
+                selected = False
         else:
             api = _api("session.manage")
             select = api.get("select") if api else None

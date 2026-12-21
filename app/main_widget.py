@@ -1958,6 +1958,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.backend.ui_session_event.connect(self._on_ui_service_event)
         except Exception:  # noqa: BLE001 - 信号已连接/缺失不拦回调注册
             pass
+        # [并发] 后台会话工具结果（无头流式）：转发为卡片事件，供更改栏等按会话收集
+        try:
+            self.backend.background_tool_result.connect(self._on_background_tool_result)
+        except Exception:  # noqa: BLE001 - 测试桩/旧后端无该信号时不拦回调注册
+            pass
 
     def _register_cards_to_manager(self):
         """注册所有卡片到 CardManager 并添加到容器
@@ -18188,6 +18193,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             _wt_svc.on_session_loaded(self, session_record)
 
         self._display_current_session(history_first_paint=True, prepared_history=prepared_history)
+        target_message_id = self.__dict__.pop("_pending_history_message_id", "")
+        if target_message_id:
+            QTimer.singleShot(0, lambda mid=target_message_id: self._jump_to_history_message(mid))
         self._resume_session_stream_ui(session_id)
         self._release_inactive_session_messages()
         from app.plugins.session_events import schedule
@@ -18217,7 +18225,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             pass
 
-    def _on_team_member_selected(self, member_record: dict):
+    def _jump_to_history_message(self, message_id: str) -> bool:
+        """按持久化稳定 ID 定位历史消息所在的显示批次。"""
+        message_id = str(message_id or "")
+        if not message_id:
+            return False
+        for batch_index, batch in enumerate(self.__dict__.get("_message_batch", ())):
+            if any(str(message.get("message_id") or "") == message_id for message in batch if isinstance(message, dict)):
+                if batch_index < int(self.__dict__.get("_visible_batch_start", 0) or 0):
+                    # 较早批次尚未进入滚动布局时复用既有分拍加载与落点收敛链。
+                    self._pending_scroll_to_index = 0
+                    self._pending_scroll_to_batch = batch_index
+                    self.__dict__.pop("_pending_question_key", None)
+                    self._load_history_to_index(batch_index)
+                else:
+                    self._scroll_to_batch_index(batch_index)
+                return True
+        return False
+
+    def _on_team_member_selected(self, member_record: dict, message_id: str = ""):
         """团队合并条目成员行被点击 → 直接进入该成员会话（不依赖面板 index）"""
         if not member_record:
             return
@@ -18227,6 +18253,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 补全完整记录（成员轻量记录可能缺 messages 字段）
         full_record = self.history_manager.get_session_by_session_id(session_id) if self.history_manager else None
         record = full_record or member_record
+        if message_id:
+            self.__dict__["_pending_history_message_id"] = message_id
         self._load_session_from_record(record)
         # ★ 页签保持：成员会话加载后不强制切页签（原跳工作树已移除）
 
@@ -23675,6 +23703,36 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _handle_clear_command(self, args: str):
         """/clear 命令：清空当前会话的所有消息（重新显示欢迎页）"""
         self._on_clear_shortcut()
+
+    def _on_background_tool_result(self, session_id: str, tool_call_id: str, tool_name: str):
+        """后台会话（非当前 UI 绑定）的工具结果：转发给该会话驻留卡片上的订阅者。
+
+        后台会话走无头流式，不经过 UI 回调，``assistant_card.tool_result`` 事件不会
+        发布；这里按 session_id 找到切走时驻留的流式卡片，补发同名事件，让更改栏等
+        卡片订阅者在后台期间也能收集。无驻留卡片时交给切回/历史渲染的 restored 事件。
+        """
+        if getattr(self, "_is_destroyed", False):
+            return
+        sid = str(session_id or "")
+        if not sid:
+            return
+        entry = (self.__dict__.get("_kept_session_tabs") or {}).get(sid)
+        if not isinstance(entry, dict) or not entry.get("running"):
+            return
+        card = entry.get("active_card")
+        if card is None or _is_sip_deleted(card):
+            return
+        try:
+            UIEventBus.get_instance().publish(
+                "assistant_card.tool_result",
+                host=self,
+                card=card,
+                tool_call_id=str(tool_call_id or ""),
+                tool_name=str(tool_name or ""),
+                session_id=sid,
+            )
+        except Exception as exc:  # noqa: BLE001 - 事件发布失败不拦主流程
+            logger.debug(f"[FileChanges] 后台工具结果事件发布失败: {exc}")
 
     def _on_tool_result_received(self, tool_call_id: str, tool_name: str, arguments: dict, result: Any):
         if getattr(self, "_is_destroyed", False):

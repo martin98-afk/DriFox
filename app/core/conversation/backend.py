@@ -297,6 +297,9 @@ class ChatBackend(QObject):
     # ⚠️ 与引擎回调一致：(tool_call_id, name, arguments, result)；
     # 旧签名 (id, name, result, success) 与 emit 源对不上，从来没有数据。
     tool_result_received = pyqtSignal(str, str, dict, object)
+    # 后台会话（非当前 UI 绑定）的工具结果：UI 回调不执行，靠这条通知更新该会话
+    # 驻留卡片上的订阅者（如更改栏）。跨线程 emit 由 Qt 排队投回主线程。
+    background_tool_result = pyqtSignal(str, str, str)  # session_id, tool_call_id, tool_name
 
     # 权限相关
     permission_requested = pyqtSignal(str, str, dict)  # tool_call_id, tool_name, arguments
@@ -1565,6 +1568,17 @@ class ChatBackend(QObject):
                 cb = self._ui_callbacks_wrapped.get(name)
                 if cb is not None:
                     return cb(*args, **kwargs)
+            elif name == "tool_result_received":
+                # 后台会话（无头）工具结果：UI 回调不执行，补发通知让 UI 层更新
+                # 该会话驻留卡片上的订阅者（如更改栏）。通知失败不得影响工具主流程。
+                try:
+                    self.background_tool_result.emit(
+                        str(session_id or ""),
+                        str(args[0] if args else ""),
+                        str(args[1] if len(args) > 1 else ""),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"[ChatBackend] 后台工具结果通知失败 {str(session_id)[:8]}: {exc}")
             return result
 
         return dispatched

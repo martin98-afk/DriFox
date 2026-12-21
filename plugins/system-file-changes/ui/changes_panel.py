@@ -248,12 +248,26 @@ class FileChangesPanel(QFrame):
         self.expanded = not self.expanded
         self._render_rows()
 
+    def _session_workdir(self):
+        """按面板归属会话取工作目录；后台会话不能用窗口当前会话的目录。"""
+        if self.host is None:
+            return ""
+        getter = getattr(getattr(self.host, "backend", None), "get_session_workdir", None)
+        if callable(getter) and self.session_id:
+            try:
+                path = getter(self.session_id)
+            except Exception:
+                path = ""
+            if path:
+                return path
+        return self.host._get_current_workdir()
+
     def _render_rows(self):
         while self.files.count():
             widget = self.files.takeAt(0).widget()
             widget.hide()
             widget.deleteLater()
-        root = self.host._get_current_workdir()
+        root = self._session_workdir()
         visible_rows = self.rows if self.expanded else self.rows[:3]
         for index, change in enumerate(visible_rows):
             path = Path(change["path"])

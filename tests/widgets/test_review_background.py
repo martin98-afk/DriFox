@@ -277,3 +277,73 @@ def test_restore_uses_card_call_ids_when_batch_empty(qtbot, rows, tmp_path, monk
     qtbot.waitUntil(lambda: getattr(fake, "panel", None) is not None)
     assert len(fake.panel.rows) > 0
     ctl.close()
+
+
+def test_background_session_collects_on_kept_card(qtbot, rows, tmp_path):
+    """后台会话（窗口当前是别的会话）的工具结果也要收集并挂到驻留卡片。"""
+    recorder = Mock()
+    recorder.get_operations_for_preview.side_effect = lambda sid, call: rows[int(call)]["operations"] if call.isdigit() else []
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: str(tmp_path / "front-workdir")
+    host._current_session_id_for_extras = lambda: "front"
+    host.session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="front"))
+    host.backend = SimpleNamespace(file_recorder=recorder, get_session_workdir=lambda sid: str(tmp_path))
+
+    class _FakeCard(QWidget):
+        role = "assistant"
+        _tool_call_order = {"0": 0, "1": 1, "2": 2, "3": 3}
+
+        def ensure_inline_panel(self, panel_id, collapsed=False):
+            self.panel = ui.FileChangesPanel(host)
+            return self.panel
+
+        def get_inline_panel(self, panel_id):
+            return getattr(self, "panel", None)
+
+        def remove_inline_panel(self, panel_id):
+            self.panel = None
+
+    card = _FakeCard(host)
+    host._kept_session_tabs = {"bg": {"running": True, "active_card": card}}
+    ctl = ui.ChangesController()
+    try:
+        ctl.on_card({"host": host, "card": card, "tool_call_id": "3", "tool_name": "edit", "session_id": "bg"})
+        qtbot.waitUntil(lambda: getattr(card, "panel", None) is not None)
+        assert len(card.panel.rows) == 4
+        assert card.panel.session_id == "bg"
+        # 后台会话按自己的 workdir 渲染（不是窗口当前会话的目录）
+        assert card.panel._session_workdir() == str(tmp_path)
+    finally:
+        ctl.close()
+
+
+def test_background_tool_result_emits_event_for_kept_card(qapp):
+    """主窗口把后台会话工具结果转发为卡片事件（仅运行中驻留卡片）。"""
+    from app.core.infra.ui_event_bus import UIEventBus
+    from app.main_widget import OpenAIChatToolWindow
+
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    win._is_destroyed = False
+    card = object()
+    win._kept_session_tabs = {"bg": {"running": True, "active_card": card}}
+    bus = UIEventBus.get_instance()
+    got = []
+
+    def _on_event(payload):
+        got.append(payload)
+
+    bus.subscribe("assistant_card.tool_result", _on_event)
+    try:
+        win._on_background_tool_result("bg", "call-1", "edit")
+        assert len(got) == 1
+        assert got[0]["card"] is card and got[0]["host"] is win
+        assert got[0]["session_id"] == "bg"
+        assert got[0]["tool_call_id"] == "call-1" and got[0]["tool_name"] == "edit"
+        # 非运行驻留 / 无驻留卡片不发事件
+        win._kept_session_tabs = {"bg": {"running": False, "active_card": card}, "other": {"running": True}}
+        win._on_background_tool_result("bg", "call-2", "edit")
+        win._on_background_tool_result("other", "call-3", "edit")
+        assert len(got) == 1
+    finally:
+        bus.unsubscribe("assistant_card.tool_result", _on_event)

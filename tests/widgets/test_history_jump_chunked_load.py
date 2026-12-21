@@ -302,6 +302,27 @@ def test_scroll_skips_restore_when_cards_alive():
     assert sb.setValue.called
 
 
+def test_history_search_locator_scrolls_to_matching_message_batch():
+    win = _make_win(batch_count=3, visible_start=0)
+    win._message_batch[1][0]["message_id"] = "msg-target"
+    win._scroll_to_batch_index = MagicMock()
+
+    assert win._jump_to_history_message("msg-target") is True
+    win._scroll_to_batch_index.assert_called_once_with(1)
+    assert win._jump_to_history_message("missing") is False
+
+
+def test_history_search_locator_loads_older_batch_before_scrolling():
+    win = _make_win(batch_count=5, visible_start=4)
+    win._message_batch[1][0]["message_id"] = "msg-older"
+    win._load_history_to_index = MagicMock()
+
+    assert win._jump_to_history_message("msg-older") is True
+    assert win._pending_scroll_to_index == 0
+    assert win._pending_scroll_to_batch == 1
+    win._load_history_to_index.assert_called_once_with(1)
+
+
 def test_jump_repairs_first_batch_without_card_or_placeholder(qapp):
     win, _ = _make_scroll_win()
     target = win._message_batch[0][0]

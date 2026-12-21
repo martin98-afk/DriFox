@@ -2881,7 +2881,6 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             return
         self._apply_card_style()
-        self._set_footer_actions_visible(True)
         if self._error_card is not None:
             self._error_card.hide()
         if self._retry_status_widget is not None:
@@ -2921,7 +2920,6 @@ class MessageCard(SimpleCardWidget):
         self._anim_timer.stop()
         self._retrying = False
         self.error = False
-        self._set_footer_actions_visible(True)
         if self._error_card is not None:
             self._error_card.hide()
         if self._retry_status_widget is not None:
@@ -3176,9 +3174,6 @@ class MessageCard(SimpleCardWidget):
             self._retrying = False
             self._anim_timer.stop()
             self._show_error_card(error_message)
-            # 错误卡片自带复制按钮；页脚的复制/分支按钮在错误态下无意义
-            # （正文已无错误文本，页脚复制会拷到空内容）。
-            self._set_footer_actions_visible(False)
             # 检测深浅色模式，选择合适背景
             try:
                 from app.utils.theme_manager import theme_manager
@@ -3193,18 +3188,8 @@ class MessageCard(SimpleCardWidget):
                 self._error_card.hide()
             if self._retry_status_widget is not None:
                 self._retry_status_widget.hide()
-            self._set_footer_actions_visible(True)
             bd, bg = self._base_border, self._base_bg
         self._apply_card_style(border=bd, bg=bg)
-
-    def _set_footer_actions_visible(self, visible: bool):
-        """控制页脚操作按钮组（分支/复制/插件按钮）显隐。"""
-        btns = getattr(self, "_assistant_action_btns", None)
-        if btns is not None:
-            try:
-                btns.setVisible(visible)
-            except RuntimeError:
-                pass
 
     def _ensure_error_card(self):
         """懒创建独立错误卡片（正文之后、页脚之前，与重试状态栏同位）。"""

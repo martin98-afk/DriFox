@@ -466,3 +466,25 @@ def test_track_ui_session_rebinds_ui_subscription(qapp):
     assert sub is not None and sub.session_id == "sess-b"
     freed = svc.sweep(now=10**12)
     assert "sess-a" in freed and "sess-b" not in freed
+
+
+def test_background_tool_result_notifies_without_ui_callback(qapp):
+    """后台会话工具结果：不调 UI 回调，改发 background_tool_result 供 UI 层收集。"""
+    backend, svc, sa, sb, engines = _make_backend()
+    ui_got: list = []
+    backend.set_all_callbacks({"tool_result_received": lambda *a: ui_got.append(a)})
+    bg_got: list = []
+    backend.background_tool_result.connect(lambda *a: bg_got.append(a))
+    runner_a = backend.bind_ui_session("sess-a", sa)
+    backend.ensure_session_runner("sess-b", sb)
+
+    # 当前 UI 绑定 sess-a：走 UI 回调，不发后台通知
+    runner_a.engine.emit("tool_result_received", "call-a", "edit", {}, {"success": True})
+    assert len(ui_got) == 1
+    assert bg_got == []
+
+    # 切到 sess-b 后 sess-a 转后台（无头）：UI 回调不再执行，发后台通知
+    backend.bind_ui_session("sess-b", sb)
+    runner_a.engine.emit("tool_result_received", "call-bg", "edit", {}, {"success": True})
+    assert len(ui_got) == 1
+    assert bg_got == [("sess-a", "call-bg", "edit")]
