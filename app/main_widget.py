@@ -2863,10 +2863,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._hidden_release_timer.stop()
             super().showEvent(event)
             self._connect_opacity_signal()
-            # 卡片可能在本窗口隐藏期间因可见性门控而停留在懒渲染队列中。
-            # MessageCard 不一定会再次收到 showEvent（例如外层 QStackedWidget
-            # 切页只显示已有页面），因此在窗口恢复时统一唤醒一次队列。
-            self._resume_pending_lazy_cards()
             # Qt 切回时尚未重算滚动条。把重建和校准串在同一拍，A→B→A 只执行最新一次。
             token = self._reshow_token = object()
 
@@ -2874,6 +2870,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if self._reshow_token is not token or not self.isVisible() or not self._is_tab_active():
                     return
                 self._reshow_token = None
+                # showEvent 可能早于标签选中状态更新。只在确认本页激活后唤醒延期的正文。
+                self._resume_pending_lazy_cards()
                 self._recycle_out_of_view_batches()
                 self._calibrate_scroll_on_reshow()
 
@@ -12953,9 +12951,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._update_history_questions_badge(previews=prepared_history.previews)
         else:
             self._prepared_history = None
-            display_messages = self._history_window_for_display(session)
+            # 阅读位置、历史刻度和滚动占位都使用全会话批次序号。先从内存中的
+            # 同一份会话建立索引，再按可见窗口建卡，避免按原始消息数切断工具轮次。
+            self._history_message_count = len(session.messages)
             self._message_batch = group_messages_for_display(
-                display_messages, compaction_cache=getattr(session, "compaction_cache", None)
+                session.messages, compaction_cache=getattr(session, "compaction_cache", None)
             )
         # 新会话的布局已清空。先前的占位可能已析构，或属于保留中的另一会话。
         self._batch_placeholders = {}
@@ -21389,28 +21389,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._release_viewport_hold()
 
     def _prepare_history_drag_range(self):
-        """把尚未分页的前缀纳入滑块行程，跨越的消息共用占位，不逐条建卡。"""
-        # 首屏历史窗口只读取会话尾部。滑块是全会话导航入口，按下时必须先把
-        # 更早窗口补进批次索引，否则滑块中段仍然映射到最近窗口，拖不到很早
-        # 的会话。这里沿用分页读取链并保留当前屏幕锚点，真正的卡片仍由下面
-        # 的 HistorySpan 占位和视口展开逻辑按需创建。
-        if self.__dict__.get("_history_window_active") and self.__dict__.get("_history_has_more_before"):
-            scroll_bar = self.chat_scroll_area.verticalScrollBar()
-            previous_value = scroll_bar.value()
-            previous_height = self.chat_container.sizeHint().height()
-            previous_start = self._visible_batch_start
-            while self.__dict__.get("_history_has_more_before"):
-                before_start = self._history_loaded_start
-                if not self._load_more_history_window() or self._history_loaded_start >= before_start:
-                    break
-            self.chat_layout.activate()
-            self._scroll_max_cache = None
-            maximum = self._sync_scroll_maximum()
-            current_height = self.chat_container.sizeHint().height()
-            delta = max(0, current_height - previous_height)
-            if delta or self._visible_batch_start != previous_start:
-                with self._programmatic_scroll():
-                    scroll_bar.setValue(min(maximum, previous_value + delta))
+        """为未建卡的历史前缀分段占位，每个批次只占一次滚动高度。"""
         end = self._visible_batch_start
         if end <= 0 or self.__dict__.get("_history_drag_full"):
             return

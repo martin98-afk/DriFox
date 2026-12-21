@@ -567,6 +567,44 @@ def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):
     assert mw._jump_reading_card is None
 
 
+def test_history_rail_first_question_then_scroll_to_middle(ui_app, qtbot):
+    """跨过首屏窗口跳到第一问，再滚到半程，视口内必须有中段的真实回复。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+
+    win, mw = ui_app["tm"], ui_app["chat_window"]
+    win.showNormal()
+    win.resize(1120, 760)
+    _reset_to_empty_session(mw)
+    messages = _make_messages(240, False)
+    sid = _seed_history(mw, messages, "rail-first-then-middle")
+    mw._switch_to_session_by_id(sid)
+    edge = mw._question_edge
+    qtbot.waitUntil(lambda: len(edge.rows) == 240 and not mw._loading_session)
+    rail = edge.surface
+    QTest.mouseClick(rail, Qt.LeftButton, pos=QPoint(2, 6))
+    viewport = mw.chat_scroll_area.viewport()
+
+    def reply_visible(first, last):
+        for state in _card_state(mw, viewport):
+            idx = state["idx"]
+            if not (first <= idx <= last and state["role"] == "assistant" and state["in_view"]):
+                continue
+            if not state["rendered"] or not state["js_ready"]:
+                continue
+            card = mw._batch_cards[idx][0]
+            if card.is_layout_height_settled() and card.viewer.isVisible():
+                return card.get_plain_text().strip() == messages[idx]["content"].strip()
+        return False
+
+    qtbot.waitUntil(lambda: reply_visible(1, 1), timeout=10000)
+    assert mw._jump_reading_card.get_plain_text().strip() == messages[0]["content"]
+    bar = mw.chat_scroll_area.verticalScrollBar()
+    mw._mark_user_scroll_input()
+    bar.setValue(bar.maximum() // 2)
+    qtbot.waitUntil(lambda: reply_visible(200, 280), timeout=10000)
+
+
 def test_hidden_timeline_builds_current_session_when_shown(ui_app, qtbot, monkeypatch):
     from app import main_widget
 

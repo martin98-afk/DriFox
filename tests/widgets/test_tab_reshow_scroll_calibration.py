@@ -38,6 +38,8 @@ def _make_win(**overrides):
     # 会抛 RuntimeError（super-class __init__ was never called），带默认值的
     # getattr 兜不住该异常。凡走 _is_destroyed 守卫的方法都要靠它。
     win._is_destroyed = False
+    win._pending_lazy_cards = []
+    win._lazy_batch_timer_active = False
     win._user_intentionally_away_from_bottom = False
     win._programmatic_scroll_depth = 0
     win._bottom_anchor_deadline = 0.0
@@ -180,3 +182,28 @@ def test_only_latest_visible_reshow_rebuilds_and_calibrates(monkeypatch):
     win._is_tab_active = lambda: False
     scheduled[2]()
     assert actions == ["restore", "calibrate"]
+
+
+def test_reshow_resumes_lazy_cards_after_tab_selection_settles(monkeypatch):
+    """showEvent 比选中标签更新早一拍，已延期的正文仍须得到渲染机会。"""
+    scheduled = []
+    win = _make_win(
+        _session_initialized=True,
+        _hidden_release_timer=MagicMock(),
+        _maybe_build_deferred_content=MagicMock(),
+        _connect_opacity_signal=MagicMock(),
+        _safe_timer_call=lambda fn: fn(),
+        _recycle_out_of_view_batches=MagicMock(),
+        _calibrate_scroll_on_reshow=MagicMock(),
+        _pending_lazy_cards=[object()],
+        _process_next_lazy_batch=MagicMock(),
+        isVisible=lambda: True,
+        _is_tab_active=lambda: False,
+    )
+    monkeypatch.setattr(OpenAIChatToolWindow.__mro__[1], "showEvent", lambda self, event: None)
+    monkeypatch.setattr("app.main_widget.QTimer.singleShot", lambda ms, cb: scheduled.append(cb))
+    win.showEvent(None)
+    win._is_tab_active = lambda: True
+    while scheduled:
+        scheduled.pop(0)()
+    win._process_next_lazy_batch.assert_called_once()
