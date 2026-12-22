@@ -36,7 +36,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
 .skill-md li { margin: 2px 0; }
 .skill-md code {
     padding: 1px 4px;
-    border-radius: 3px;
+    border-radius: var(--r-xs);
     background: var(--hover);
     font-family: 'JetBrains Mono', ui-monospace, monospace;
     font-size: .85em;
@@ -46,7 +46,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
     padding: 8px 10px;
     overflow-x: auto;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     background: var(--hover);
 }
 .skill-md pre code { padding: 0; background: none; }
@@ -71,7 +71,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
     overflow: auto;
     padding: 6px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--r-md);
     background: var(--hover);
 }
 .skill-tree-row {
@@ -79,7 +79,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
     align-items: center;
     gap: 5px;
     padding: 4px 6px;
-    border-radius: 5px;
+    border-radius: var(--r-sm);
     color: var(--text-secondary);
     font-size: .82em;
     white-space: nowrap;
@@ -108,7 +108,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
     flex-direction: column;
     overflow: hidden;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--r-md);
 }
 .skill-preview-head {
     flex: 0 0 auto;

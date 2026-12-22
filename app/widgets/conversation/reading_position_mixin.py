@@ -67,12 +67,20 @@ class ReadingPositionMixin:
             return None
         return idx, offset
 
-    def _restore_session_reading_position(self, position):
+    def _restore_session_reading_position(self, position) -> bool:
+        """恢复离底阅读位置；成功恢复返回 True。"""
         if position is None:
-            return
+            return False
         idx, offset = position
         self._restore_batch_ui(idx)
         cards = self._batch_cards[idx]
         if cards and self._is_widget_alive(cards[0]):
+            # 恢复的是离底阅读位置：同步恢复「用户在看历史」的意图。切走时
+            # _reset_bottom_follow 会清掉 away；不恢复的话跳转锁收起或目标卡
+            # 解锁后，后台流式新内容会立刻把视口拽回底部（切回后台运行中
+            # 会话时阅读位置被拉走）。
+            self._user_intentionally_away_from_bottom = True
             self.chat_layout.activate()
             self._start_question_card_jump(cards[0], offset)
+            return True
+        return False

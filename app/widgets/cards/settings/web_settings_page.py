@@ -68,7 +68,7 @@ def _css_surface() -> str:
 
 def _theme_css() -> str:
     """当前主题 -> :root 变量（键名与主题 colors 段一致）"""
-    from app.utils.design_tokens import BorderRadius, current_theme
+    from app.utils.design_tokens import BorderRadius, Colors, current_theme
 
     theme = current_theme()
     pairs = (
@@ -86,6 +86,9 @@ def _theme_css() -> str:
         ("--selected", theme.get("selected_bg", "rgba(255,255,255,.14)")),
         # 细项区底色：深色主题用微亮、浅色主题用微暗，都是「下沉一层」的语义
         ("--sunken", "rgba(255, 255, 255, .035)" if _is_dark() else "rgba(0, 0, 0, .03)"),
+        ("--ok", Colors.SUCCESS),
+        ("--warn", Colors.WARNING),
+        ("--danger", Colors.ERROR),
     )
     body = "; ".join(f"{k}: {v}" for k, v in pairs)
     return f":root {{ {body}; {BorderRadius.CSS_VARS} }}"

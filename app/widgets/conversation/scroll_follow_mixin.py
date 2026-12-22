@@ -508,6 +508,10 @@ class ScrollFollowMixin:
     def _calibrate_scroll_on_reshow(self):
         """切回标签页时的滚动校准（由 ``showEvent`` 延迟一拍调用）。
 
+        驻留会话切回（`_restore_kept_session`）无离底阅读位置时也复用：
+        滚动条 value 还是上一个会话的残留值，后台静默时又没有高度事件
+        兜底贴底。
+
         背景（离屏 Qt 探针实测）：QStackedWidget 隐藏页里 Qt 完全停更滚动条
         —— ``maximum()`` 冻结在切走时的值、``setValue()`` 被静默钳制
         （``setValue(9999)`` 后 ``value`` 仍为 0），而容器 ``sizeHint()``

@@ -36,7 +36,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 .pr-toolbar > .action { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
 .pr-toolbar[hidden] { display: none; }
 .pr-search { position: relative; flex: 0 1 360px; min-width: 190px; }
-.pr-search .input { width: 100%; flex: none; height: 34px; padding-left: 32px; padding-right: 30px; border-radius: 8px; }
+.pr-search .input { width: 100%; flex: none; height: 34px; padding-left: 32px; padding-right: 30px; border-radius: var(--r-sm); }
 .pr-summary { flex: 0 0 auto; font-size: .8em; color: var(--text-muted); white-space: nowrap; }
 .pr-primary {
     border-color: var(--accent) !important;
@@ -74,7 +74,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     min-height: 54px;
     padding: 8px 12px;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
     background: var(--sunken);
     cursor: pointer;
     transition: border-color .15s, background .15s;
@@ -93,7 +93,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     margin-left: -3px;
     padding: 0;
     border: 0;
-    border-radius: 5px;
+    border-radius: var(--r-xs);
     background: transparent;
     color: var(--text-secondary);
     cursor: grab;
@@ -111,7 +111,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     flex: 0 0 auto;
     width: 30px;
     height: 30px;
-    border-radius: 7px;
+    border-radius: var(--r-sm);
 }
 .pr-avatar {
     display: inline-flex;
@@ -145,12 +145,12 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 .provider-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; }
 .provider-actions { flex: 0 0 auto; display: flex; gap: 5px; }
 .provider-actions .action.small { min-height: 26px; padding: 0 9px; font-size: .76em; }
-.provider-actions .action.danger { color: var(--danger, #c0564c); border-color: transparent; background: transparent; }
-.provider-actions .action.danger:hover { border-color: var(--danger, #c0564c); }
+.provider-actions .action.danger { color: var(--danger); border-color: transparent; background: transparent; }
+.provider-actions .action.danger:hover { border-color: var(--danger); }
 .pr-empty {
     padding: 26px 14px;
     border: 1px dashed var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
     background: var(--sunken);
     color: var(--text-muted);
     font-size: .84em;
@@ -171,7 +171,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     min-height: 54px;
     padding: 9px 11px;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
     background: var(--sunken);
     color: var(--text);
     text-align: left;
@@ -182,7 +182,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 .pr-wall-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .pr-wall-tile.is-custom { border-style: dashed; background: transparent; }
 .pr-wall-tile .pr-avatar,
-.pr-wall-tile .pr-avatar-img { width: 28px; height: 28px; border-radius: 6px; }
+.pr-wall-tile .pr-avatar-img { width: 28px; height: 28px; border-radius: var(--r-sm); }
 .pr-wall-copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .pr-wall-name { font-size: .88em; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pr-wall-cap { font-size: .74em; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -199,7 +199,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 .pr-back-btn {
     display: inline-flex; align-items: center; gap: 4px;
     height: 30px; padding: 0 10px 0 7px;
-    border: 1px solid var(--border); border-radius: 7px;
+    border: 1px solid var(--border); border-radius: var(--r-sm);
     background: transparent;
     color: var(--text-secondary);
     font: inherit; font-size: .86em; cursor: pointer;
@@ -222,7 +222,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     display: flex; flex-direction: column;
     padding: 2px 14px;
     border: 1px solid var(--border);
-    border-radius: 11px;
+    border-radius: var(--r-md);
     background: var(--sunken);
 }
 .pr-form-card .pe-field:last-child { border-bottom: 0; }

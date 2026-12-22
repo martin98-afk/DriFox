@@ -3122,7 +3122,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         common_layout = self._page_layouts["common"]
-        common_layout.setContentsMargins(0, 4, 0, 4)
+        common_layout.setContentsMargins(0, 4, 6, 4)
         common_layout.setSpacing(0)
         # 分区标题改由 HTML 渲染，这里保留空列表兼容 refresh_style 的遍历
         self._common_sections = []
@@ -3369,7 +3369,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "renderWebSection", None) is not None:
             return
         render_layout = self._page_layouts["render"]
-        render_layout.setContentsMargins(0, 4, 0, 4)
+        render_layout.setContentsMargins(0, 4, 6, 4)
         render_layout.setSpacing(0)
 
         self._render_items = [self.cfg.render_share_gl_contexts]
@@ -3570,7 +3570,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "securityWebSection", None) is not None:
             return
         security_layout = self._page_layouts["security"]
-        security_layout.setContentsMargins(0, 4, 0, 4)
+        security_layout.setContentsMargins(0, 4, 6, 4)
         security_layout.setSpacing(0)
 
         self.securityWebSection = SettingsWebPage(
@@ -4124,7 +4124,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "appearanceWebSection", None) is not None:
             return
         appearance_layout = self._page_layouts["appearance"]
-        appearance_layout.setContentsMargins(0, 4, 0, 4)
+        appearance_layout.setContentsMargins(0, 4, 6, 4)
         appearance_layout.setSpacing(0)
 
         self.appearanceWebSection = SettingsWebPage(
@@ -4504,7 +4504,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         update_layout = self._page_layouts["update"]
-        update_layout.setSpacing(8)
+        update_layout.setSpacing(0)
 
         # ── Servo 区块：自动检查 / Beta / 手动检查 ──
         self.updateWebSection = SettingsWebPage(
@@ -4825,7 +4825,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         page = ContextPipelinePage(self, self)
         self._context_pipeline_page = page
         layout = self._page_layouts["context"]
-        layout.setContentsMargins(0, 0, 6, 8)
+        layout.setContentsMargins(0, 4, 6, 4)
         layout.setSpacing(0)
         layout.addWidget(page)
         layout.addStretch(1)
@@ -5163,7 +5163,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         inner.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(inner)
         layout.setContentsMargins(0, 4, 6, 4)
-        layout.setSpacing(6)
+        layout.setSpacing(0)
         page.setWidget(inner)
         # 内容层不透明实底（启用 Qt 滚动 blit），必须在 setWidget 之后
         self._apply_page_surface(page)
@@ -5811,7 +5811,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     @staticmethod
     def _page_title_style(fullwindow: bool = False) -> str:
-        size = 22 if fullwindow else 19
+        """页标题字号：比原先收缩一档，仍保持页内最高层级"""
+        size = 17 if fullwindow else 15
         weight = 700 if fullwindow else 600
         return f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(size)} font-weight: {weight};"
 

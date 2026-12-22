@@ -158,7 +158,7 @@ class _PluginListRow(QWidget):
         bg = Colors.HOVER_BG_STRONG if self._selected else "transparent"
         self.setStyleSheet(
             f"#pluginListRow {{ background: {bg}; border: 1px solid transparent;"
-            " border-radius: 6px; }"
+            " border-radius: 10px; }"
             f"#pluginListRow:hover {{ background: {Colors.HOVER_BG}; }}"
             f"#pluginListRow:focus {{ border-color: {Colors.TEXT_ACCENT}; }}"
         )

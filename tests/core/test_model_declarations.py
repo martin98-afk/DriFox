@@ -13,10 +13,12 @@
 
 from app.core.modelmeta.model_declarations import (
     apply_declarations,
+    apply_default_effort,
     apply_protocol_entry,
     describe_source,
     override_key,
     read_declarations,
+    read_default_effort,
     read_protocol_entry,
 )
 
@@ -126,4 +128,34 @@ def test_protocol_entry_cleans_legacy_key():
     overrides = {_MODEL: {"协议入口": "responses", "top_p": 0.8}}
     updated = apply_protocol_entry(overrides, _PROVIDER, _MODEL, "")
     assert updated == {_MODEL: {"top_p": 0.8}}
+
+
+# ---------- 默认思考强度（思考等级，与六键同条目） ----------
+def test_default_effort_roundtrip():
+    overrides = {_KEY: {"声明_支持思考": True}}
+    updated = apply_default_effort(overrides, _PROVIDER, _MODEL, "high")
+    assert updated[_KEY] == {"声明_支持思考": True, "思考等级": "high"}
+    assert read_default_effort(updated, _PROVIDER, _MODEL) == "high"
+
+
+def test_default_effort_auto_removes_key_and_legacy():
+    """空值 / auto = 删键（回到自动默认），旧格式同键一并清理"""
+    overrides = {
+        _KEY: {"思考等级": "high", "温度": 0.3},
+        _MODEL: {"思考等级": "low", "top_p": 0.8},
+    }
+    for empty in (None, "", "auto"):
+        updated = apply_default_effort(overrides, _PROVIDER, _MODEL, empty)
+        assert updated[_KEY] == {"温度": 0.3}, f"{empty!r} 应删键"
+        assert updated[_MODEL] == {"top_p": 0.8}
+        assert read_default_effort(updated, _PROVIDER, _MODEL) == ""
+
+
+def test_default_effort_only_key_drops_entry():
+    overrides = {_KEY: {"思考等级": "high"}}
+    assert apply_default_effort(overrides, _PROVIDER, _MODEL, "") == {}
+
+
+def test_read_default_effort_legacy_key():
+    assert read_default_effort({_MODEL: {"思考等级": "max"}}, _PROVIDER, _MODEL) == "max"
 

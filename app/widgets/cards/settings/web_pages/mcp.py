@@ -15,7 +15,7 @@ STYLE = """/* MCP 列表：两行结构（名称/状态/动作 + 描述），凭
 .mcp-row + .mcp-row { border-top: 1px solid var(--border); }
 .mcp-row:hover { background: var(--hover); }
 .mcp-main { display: flex; align-items: center; gap: 8px; min-height: 30px; }
-.mcp-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: 4px; }
+.mcp-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: var(--r-xs); }
 .mcp-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .mcp-title-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .mcp-name {

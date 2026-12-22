@@ -5,7 +5,7 @@
 - 左栏「该服务的模型」= 服务商返回/已知模型，勾选即绑定；顶部支持全选/获取列表/搜索；
 - 右栏「模型配置」= 已绑定模型（顺序即绑定/保存顺序），启停、移除、按住六点柄拖动排序；
 - 每行可展开「高级」：上下文 / 最大输出 / 支持思考 / 思考参数 / 思考强度 /
-  支持图片 / 接口入口，写回 DriFox 现有模型能力声明（LLM.ModelOverrides）。
+  默认思考强度 / 支持图片 / 接口入口，写回 DriFox 现有模型能力声明（LLM.ModelOverrides）。
 """
 
 NAME = "models"
@@ -30,7 +30,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .pe-field .pe-value { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
 .pe-field .input { flex: 1; height: 32px; font-size: .88em; }
 .pe-field .input.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: .84em; }
-.pe-field .pe-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: 5px; }
+.pe-field .pe-icon { flex: 0 0 auto; width: 22px; height: 22px; border-radius: var(--r-xs); }
 .pe-field .pe-readonly { font-size: .9em; color: var(--text); }
 .pe-field .action.small { min-height: 30px; padding: 0 12px; }
 .pe-field .switch { flex: 0 0 auto; }
@@ -74,7 +74,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     gap: 7px;
     padding: 8px;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
     background: var(--sunken);
 }
 .mw-pane-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 26px; }
@@ -89,7 +89,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     display: inline-block;
     margin-left: 4px;
     padding: 0 6px;
-    border-radius: 9px;
+    border-radius: var(--r-pill);
     background: var(--hover);
     color: var(--text-muted);
     font-size: .72em;
@@ -106,7 +106,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     min-width: 0;
     max-width: 190px;
 }
-.mw-discovery[data-status="error"] { color: var(--danger, #ff7b7b); }
+.mw-discovery[data-status="error"] { color: var(--danger); }
 .mw-discovery[data-status="loading"] { color: var(--accent); }
 .mw-reload.action.small { min-height: 26px; padding: 0 9px; font-size: .78em; flex: 0 0 auto; }
 .mw-search {
@@ -116,7 +116,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     padding: 0 8px;
     height: 30px;
     border: 1px solid transparent;
-    border-radius: 7px;
+    border-radius: var(--r-sm);
     background: var(--hover);
     color: var(--text-muted);
 }
@@ -178,7 +178,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     justify-content: center;
     min-height: 56px;
     padding: 12px 10px;
-    border-radius: 7px;
+    border-radius: var(--r-sm);
     background: var(--hover);
     color: var(--text-muted);
     font-size: .78em;
@@ -186,7 +186,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     text-align: center;
 }
 .mw-empty[hidden] { display: none; }
-.mw-empty.is-error { color: var(--danger, #ff7b7b); }
+.mw-empty.is-error { color: var(--danger); }
 
 /* 勾选框：Servo 原生 checkbox 样式不可控，用 button 角色 checkbox */
 .mw-check {
@@ -196,7 +196,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     height: 15px;
     padding: 0;
     border: 1.5px solid var(--border-strong);
-    border-radius: 4px;
+    border-radius: var(--r-xs);
     background: transparent;
     cursor: pointer;
 }
@@ -234,7 +234,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     gap: 8px;
     min-height: 32px;
     padding: 4px 6px;
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     cursor: pointer;
 }
 .mw-avail-row:hover { background: var(--hover); }
@@ -266,7 +266,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .mw-add-row .action.small { min-height: 30px; padding: 0 11px; font-size: .8em; }
 .mw-pane-head .action.small { min-height: 26px; padding: 0 9px; font-size: .78em; }
 .mw-chosen-row {
-    border-radius: 9px;
+    border-radius: var(--r-md);
     background: var(--sunken);
     border: 1px solid var(--border);
     transition: border-color .15s, background .15s;
@@ -283,7 +283,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     height: 26px;
     padding: 0;
     border: 0;
-    border-radius: 5px;
+    border-radius: var(--r-xs);
     background: transparent;
     color: var(--text-secondary);
     cursor: grab;
@@ -302,7 +302,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .mw-badges[hidden] { display: none; }
 .model-badge {
     padding: 0 5px;
-    border-radius: 4px;
+    border-radius: var(--r-xs);
     background: var(--selected);
     color: var(--text-secondary);
     font-size: .7em;
@@ -317,7 +317,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     min-height: 22px;
     padding: 0 7px;
     border: 1px solid transparent;
-    border-radius: 9px;
+    border-radius: var(--r-pill);
     background: var(--selected);
     color: var(--text-muted);
     font: inherit;
@@ -338,7 +338,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     height: 22px;
     padding: 0;
     border: 0;
-    border-radius: 5px;
+    border-radius: var(--r-xs);
     background: transparent;
     color: var(--text-muted);
     font: inherit;
@@ -347,7 +347,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     cursor: pointer;
 }
 .mw-icon-btn:hover { background: var(--selected); color: var(--text); }
-.mw-remove:hover { color: var(--danger, #ff7b7b); }
+.mw-remove:hover { color: var(--danger); }
 
 /* 行内高级参数：与 codefox 模型高级面板同结构 */
 .mw-adv {
@@ -368,7 +368,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .mw-adv-section:last-child { padding-bottom: 2px; }
 .mw-adv-heading { flex: 0 0 100%; color: var(--text); font-size: .82em; font-weight: 600; }
 .mw-adv-field { flex: 1 1 calc(50% - 5px); min-width: 150px; display: flex; flex-direction: column; gap: 4px; }
-.mw-adv-label { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; color: var(--text-secondary); font-size: .86em; }
+.mw-adv-label { display: flex; align-items: flex-start; gap: 6px; flex-wrap: wrap; min-height: 2.4em; line-height: 1.2; color: var(--text-secondary); font-size: .86em; }
 .mw-auto-hint { color: var(--text-muted); font-size: .82em; }
 .mw-adv-input-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .mw-adv-input {
@@ -381,6 +381,8 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     font-size: .9em;
 }
 .mw-adv-input-row .mw-adv-input { flex: 0 1 130px; width: auto; }
+.mw-adv-input-row .mw-adv-input.mw-effort-input { flex: 1 1 170px; }
+.mw-adv-select-host { min-width: 0; }
 .mw-adv .dropdown { flex: 0 0 auto; width: 190px; max-width: 100%; min-width: 110px; }
 .mw-adv .dropdown .select { width: 100%; min-height: 28px; padding: 0 26px 0 8px; font-size: .86em; }
 .mw-adv .dropdown .menu { max-height: 190px; font-size: .86em; }
@@ -389,7 +391,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     min-height: 22px;
     padding: 0 6px;
     border: 1px solid var(--border);
-    border-radius: 9px;
+    border-radius: var(--r-pill);
     background: transparent;
     color: var(--text-muted);
     font: inherit;
@@ -431,6 +433,33 @@ const MW_MAX_PRESETS = [
     { label: "128k", tokens: 128000 },
     { label: "384Ki", tokens: 393216 },
 ];
+const MW_EFFORT_OFF = new Set(["none", "no_think", "nothink", "off", "disabled"]);
+
+function mwParseEffortLevels(raw) {
+    return String(raw == null ? "" : raw)
+        .replace(/[，、；;]/g, ",")
+        .replace(/\//g, ",")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+}
+
+function mwEffortKey(level) {
+    return String(level == null ? "" : level).trim().toLowerCase();
+}
+
+function mwUniqueEfforts(list) {
+    const seen = new Set();
+    const out = [];
+    for (const item of list || []) {
+        const text = String(item == null ? "" : item).trim();
+        const key = mwEffortKey(text);
+        if (!text || seen.has(key)) continue;
+        seen.add(key);
+        out.push(text);
+    }
+    return out;
+}
 
 
 function mwLocalSelect(options, value, onChange, ariaLabel) {
@@ -616,6 +645,10 @@ function makeModels(row) {
     }
     function buildAdvPayload(item) {
         const adv = item.adv || {};
+        const effortPinned =
+            adv.effort_pinned === undefined
+                ? mwParseEffortLevels(adv.effort).length > 0
+                : adv.effort_pinned === true;
         return {
             name: item.name,
             // 未手动固定的上下文/最大输出跟随目录：回传 null 清除声明，不把默认值误写成固定值
@@ -624,7 +657,8 @@ function makeModels(row) {
             vision: adv.vision === true || adv.vision === false ? adv.vision : null,
             thinking: adv.thinking === true || adv.thinking === false ? adv.thinking : null,
             thinking_param: adv.thinking_param || "",
-            effort: String(adv.effort == null ? "" : adv.effort),
+            effort: effortPinned ? String(adv.effort == null ? "" : adv.effort) : "",
+            default_effort: String(adv.default_effort == null ? "" : adv.default_effort),
             protocol: adv.protocol || "",
         };
     }
@@ -1054,22 +1088,150 @@ function makeModels(row) {
             )
         );
         thinkSection.appendChild(paramField);
-        const effortField = fieldWrap("思考强度", auto.effort || "未知");
-        const effortInput = el("input", "input mw-adv-input");
+        if (adv.effort_pinned === undefined) {
+            adv.effort_pinned = mwParseEffortLevels(adv.effort).length > 0;
+        }
+        if (adv.default_effort == null) adv.default_effort = "";
+        const autoEffortValues = mwUniqueEfforts(
+            auto.effort_values && auto.effort_values.length
+                ? auto.effort_values
+                : auto.effort && auto.effort !== "未知"
+                  ? mwParseEffortLevels(auto.effort)
+                  : []
+        );
+        const autoEffortText = autoEffortValues.join("/");
+
+        const effortField = el("div", "mw-adv-field");
+        const effortLabel = el("div", "mw-adv-label");
+        effortLabel.appendChild(el("span", null, "思考强度"));
+        const effortHint = el("span", "mw-auto-hint", "");
+        effortLabel.appendChild(effortHint);
+        effortField.appendChild(effortLabel);
+        const effortRow = el("div", "mw-adv-input-row");
+        const effortInput = el("input", "input mw-adv-input mw-effort-input");
         effortInput.type = "text";
         effortInput.spellcheck = false;
+        effortInput.placeholder = autoEffortText || "留空跟随目录";
+        effortInput.title = "声明该模型支持的思考强度档位（/ 或逗号分隔）；留空跟随目录";
         effortInput.setAttribute("aria-label", "思考强度");
-        effortInput.value = adv.effort || "";
+        effortInput.value = adv.effort_pinned ? String(adv.effort || "") : autoEffortText;
+        effortRow.appendChild(effortInput);
+        effortField.appendChild(effortRow);
+
+        const defaultEffortField = el("div", "mw-adv-field");
+        const defaultEffortLabel = el("div", "mw-adv-label");
+        defaultEffortLabel.appendChild(el("span", null, "默认思考强度"));
+        const defaultEffortHint = el("span", "mw-auto-hint", "");
+        defaultEffortLabel.appendChild(defaultEffortHint);
+        defaultEffortField.appendChild(defaultEffortLabel);
+        const defaultEffortHost = el("div", "mw-adv-select-host");
+        defaultEffortField.appendChild(defaultEffortHost);
+
+        const declaredEffortLevels = () =>
+            adv.effort_pinned === true ? mwParseEffortLevels(adv.effort) : [];
+        const effectiveEffortLevels = () => {
+            const declared = declaredEffortLevels();
+            return declared.length ? declared : autoEffortValues.slice();
+        };
+        const autoDefaultEffort = () => {
+            if (auto.default_effort_fixed) {
+                return String(auto.default_effort || "");
+            }
+            if (adv.thinking === false) return "";
+            const declared = declaredEffortLevels();
+            if (declared.length) {
+                const nonOff = declared.find((v) => !MW_EFFORT_OFF.has(mwEffortKey(v)));
+                return nonOff || declared[0];
+            }
+            if (adv.thinking === true) return "";
+            if (auto.default_effort) return String(auto.default_effort);
+            const levels = autoEffortValues;
+            if (levels.length) {
+                const nonOff = levels.find((v) => !MW_EFFORT_OFF.has(mwEffortKey(v)));
+                return nonOff || levels[0];
+            }
+            const tp = String(adv.thinking_param || auto.thinking_param || "");
+            return tp === "reasoning_effort" ? "medium" : "";
+        };
+        const updateDefaultEffortHint = () => {
+            if (String(adv.default_effort || "")) {
+                defaultEffortHint.textContent = "自定义";
+            } else {
+                const autoVal = autoDefaultEffort();
+                defaultEffortHint.textContent = "自动" + (autoVal ? "：" + autoVal : "");
+            }
+        };
+        const renderDefaultEffortSelect = () => {
+            const levels = mwUniqueEfforts(effectiveEffortLevels());
+            const current = String(adv.default_effort || "");
+            const options = [{ value: "", label: "自动" }];
+            const seen = new Set([""]);
+            for (const level of levels) {
+                options.push({ value: level, label: level });
+                seen.add(mwEffortKey(level));
+            }
+            if (current && !seen.has(mwEffortKey(current))) {
+                options.push({ value: current, label: current });
+            }
+            const matched = current
+                ? options.find((o) => o.value && mwEffortKey(o.value) === mwEffortKey(current))
+                : null;
+            const selected = matched ? matched.value : current;
+            defaultEffortHost.textContent = "";
+            defaultEffortHost.appendChild(
+                mwLocalSelect(
+                    options,
+                    selected,
+                    (next) => {
+                        adv.default_effort = next;
+                        updateDefaultEffortHint();
+                        queueAdv(item, true);
+                    },
+                    "默认思考强度"
+                )
+            );
+        };
+        const syncEffortUI = (committed) => {
+            if (adv.effort_pinned === true && !mwParseEffortLevels(adv.effort).length) {
+                adv.effort_pinned = false;
+            }
+            if (committed && adv.default_effort) {
+                const levels = effectiveEffortLevels();
+                const key = mwEffortKey(adv.default_effort);
+                if (levels.length && !levels.some((v) => mwEffortKey(v) === key)) {
+                    adv.default_effort = "";
+                }
+            }
+            const pinned = adv.effort_pinned === true;
+            effortHint.textContent = pinned ? "自定义" : "跟随目录";
+            renderDefaultEffortSelect();
+            updateDefaultEffortHint();
+        };
         effortInput.addEventListener("input", () => {
             adv.effort = effortInput.value;
+            adv.effort_pinned = mwParseEffortLevels(effortInput.value).length > 0;
+            syncEffortUI(false);
             queueAdv(item);
         });
         effortInput.addEventListener("change", () => {
-            adv.effort = effortInput.value;
+            const levels = mwUniqueEfforts(mwParseEffortLevels(effortInput.value));
+            const autoKeys = autoEffortValues.map(mwEffortKey).sort().join(",");
+            const nextKeys = levels.map(mwEffortKey).sort().join(",");
+            if (!levels.length || (autoEffortValues.length && nextKeys === autoKeys)) {
+                adv.effort = "";
+                adv.effort_pinned = false;
+                effortInput.value = autoEffortText;
+            } else {
+                adv.effort = levels.join("/");
+                adv.effort_pinned = true;
+                effortInput.value = adv.effort;
+            }
+            syncEffortUI(true);
             queueAdv(item, true);
         });
-        effortField.appendChild(effortInput);
+        syncEffortUI(false);
         thinkSection.appendChild(effortField);
+        thinkSection.appendChild(defaultEffortField);
         body.appendChild(thinkSection);
 
         // 3) 能力与接口入口（支持图片 / 接口入口）

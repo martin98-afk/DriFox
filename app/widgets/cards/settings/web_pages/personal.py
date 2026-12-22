@@ -24,7 +24,7 @@ STYLE = """
 .pi-cover + .pi-card {margin-top:16px}
 .pi-head,.pi-line {display:flex;align-items:center;gap:14px}
 .pi-head {gap:10px}
-.pi-title {font-weight:600;font-size:1.06em;display:flex;align-items:center;gap:9px;flex:1;min-width:0}
+.pi-title {font-weight:600;font-size:1em;display:flex;align-items:center;gap:9px;flex:1;min-width:0}
 .pi-title svg {width:21px;height:21px;flex-shrink:0;color:var(--accent)}
 .pi-text {flex:1;min-width:0}
 .pi-label {display:block;font-weight:600}
@@ -73,15 +73,15 @@ STYLE = """
 .pi-note {margin-top:12px;font-size:.9em;color:var(--text-secondary);line-height:1.6;overflow-wrap:anywhere}
 .pi-message {display:flex;align-items:flex-start;gap:8px;margin-top:12px;font-size:.92em;color:var(--text-secondary);overflow-wrap:anywhere;user-select:text}
 .pi-message svg {width:16px;height:16px;flex-shrink:0;margin-top:3px;color:var(--text-muted)}
-.pi-message[data-tone=error] svg {color:#e5484d}
+.pi-message[data-tone=error] svg {color:var(--danger)}
 .pi-buttons {display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
 .pi-buttons button {display:flex;align-items:center;gap:8px;justify-content:center;min-height:39px}
 .pi-buttons button.pi-provider {flex:1;min-width:142px}
 .pi-buttons svg {height:19px;width:19px;flex-shrink:0}
 
 /* 开关 */
-.pi .pi-toggle {padding:0;width:42px;min-width:42px;height:24px;border-radius:var(--r-pill,999px);background:var(--border);position:relative;flex-shrink:0}
-.pi-toggle:before {content:'';position:absolute;left:4px;top:4px;width:16px;height:16px;background:var(--text-secondary);border-radius:50%;transition:transform .24s cubic-bezier(.34,1.4,.64,1)}
+.pi .pi-toggle {padding:0;width:44px;min-width:44px;height:26px;border-radius:var(--r-pill,999px);background:var(--border);position:relative;flex-shrink:0}
+.pi-toggle:before {content:'';position:absolute;left:3px;top:3px;width:20px;height:20px;background:var(--text-secondary);border-radius:50%;transition:transform .24s cubic-bezier(.34,1.4,.64,1)}
 .pi .pi-toggle[aria-checked=true] {background:var(--accent);border-color:transparent}
 .pi-toggle[aria-checked=true]:before {transform:translateX(18px);background:var(--switch-knob)}
 

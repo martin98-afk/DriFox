@@ -9,7 +9,7 @@ STYLE = """/* Hooks 列表：事件分组 + 行内来源/类型标签、等宽�
 .hook-tag {
     flex: 0 0 auto;
     padding: 1px 6px;
-    border-radius: 4px;
+    border-radius: var(--r-xs);
     font-size: .72em;
     font-weight: 600;
     line-height: 1.5;

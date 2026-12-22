@@ -224,6 +224,49 @@ def test_provider_model_inline_advanced_writes_overrides(qapp, monkeypatch):
     card.dispose()
 
 
+def test_provider_model_inline_advanced_default_effort_roundtrip(qapp, monkeypatch):
+    import app.core.modelmeta.model_capabilities as mc
+
+    caps = {
+        "context_limit": 200000,
+        "supports_thinking": True,
+        "thinking_param": "reasoning_effort",
+        "reasoning_effort_values": ["low", "medium", "high", "xhigh"],
+    }
+    monkeypatch.setattr(mc, "get_model_capabilities", lambda model, provider="": dict(caps))
+    card, fake_settings = _provider_card(monkeypatch)
+    adv = card._model_advanced("deepseek-chat")
+    assert adv["effort"] == ""
+    assert adv["effort_pinned"] is False
+    assert adv["default_effort"] == ""
+    assert adv["auto"]["effort_values"] == ["low", "medium", "high", "xhigh"]
+    assert adv["auto"]["default_effort"] == "low"
+    assert adv["auto"]["default_effort_fixed"] is False
+
+    card._apply_model_advanced({"name": "deepseek-chat", "default_effort": "high"})
+    entry = fake_settings.llm_model_overrides.value["DeepSeek||deepseek-chat"]
+    assert entry["思考等级"] == "high"
+    assert card._model_advanced("deepseek-chat")["default_effort"] == "high"
+
+    # 未传 default_effort 的旧载荷不得误清已保存的思考等级
+    card._apply_model_advanced({"name": "deepseek-chat", "effort": "low/high"})
+    entry2 = fake_settings.llm_model_overrides.value["DeepSeek||deepseek-chat"]
+    assert entry2["思考等级"] == "high"
+    assert entry2["声明_思考强度"] == ["low", "high"]
+
+    # 选回「自动」：删除覆盖，回退模型默认
+    card._apply_model_advanced({"name": "deepseek-chat", "default_effort": ""})
+    entry3 = fake_settings.llm_model_overrides.value.get("DeepSeek||deepseek-chat", {})
+    assert "思考等级" not in entry3
+
+    # provider 默认参数已固定思考等级时，自动提示取固定值
+    card._template = {"思考等级": "high"}
+    adv_fixed = card._model_advanced("deepseek-chat")
+    assert adv_fixed["auto"]["default_effort_fixed"] is True
+    assert adv_fixed["auto"]["default_effort"] == "high"
+    card.dispose()
+
+
 def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     """页内编辑表单复用统一 Web 页，不创建独立 SettingsWebPage / Qt 页。"""
     from app.utils.config import Settings
@@ -602,6 +645,12 @@ def test_provider_page_frontend_contracts():
     start = mstyle.index(".mw-list {")
     block = mstyle[start : mstyle.index("}", start)]
     assert "overflow" not in block and "max-height" not in block
+    # 思考强度：回填有效档位的输入框 + 默认思考强度下拉
+    assert "默认思考强度" in mjs
+    assert "mw-effort-input" in mjs and "mw-effort-input" in mstyle
+    assert "default_effort" in mjs
+    assert "mw-adv-select-host" in mstyle
+    assert "min-height: 2.4em" in mstyle
 
 
 def test_system_web_drag_sort_shared_by_start_page_and_models():

@@ -48,18 +48,18 @@ body {
     margin-bottom: 3px;
 }
 .section-toggle[aria-expanded="false"] .section-chevron { transform: rotate(-45deg); }
-.section-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
+.section-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--r-sm); }
 .section-title {
-    font-size: .9em;
+    font-size: 1em;
     font-weight: 600;
     letter-spacing: .03em;
     color: var(--text);
-    margin: 0 0 10px;
+    margin: 0 0 6px;
     padding: 0 2px;
     text-wrap: balance;
 }
 .section-desc {
-    margin: -4px 0 12px;
+    margin: 0 0 12px;
     padding: 0 2px;
     font-size: .86em;
     line-height: 1.4;
@@ -67,14 +67,14 @@ body {
 }
 /* 整页主区块（工具/智能体/上下文）：标题承担 Qt 卡片头的层级 */
 .section-hero .section-title {
-    font-size: .92em;
+    font-size: 1em;
     font-weight: 600;
     letter-spacing: .02em;
     text-transform: none;
     color: var(--text);
     margin-bottom: 4px;
 }
-.section-hero .section-desc { margin: 0 0 14px; font-size: .9em; }
+.section-hero .section-desc { margin: 0 0 12px; font-size: .86em; }
 
 .row {
     display: flex;
@@ -84,7 +84,7 @@ body {
     padding: 12px 16px;
     background: var(--sunken);
     border: 1px solid transparent;
-    border-radius: 12px;
+    border-radius: var(--r-md);
     transition:
         background .18s cubic-bezier(.33, 1, .68, 1),
         border-color .18s cubic-bezier(.33, 1, .68, 1);
@@ -94,7 +94,7 @@ body {
     min-height: 44px;
     padding-top: 7px;
     padding-bottom: 7px;
-    border-radius: 8px;
+    border-radius: var(--r-md);
 }
 .row:hover {
     background: var(--hover);
@@ -131,7 +131,7 @@ body {
     height: 26px;
     padding: 0;
     border: 0;
-    border-radius: 13px;
+    border-radius: var(--r-pill);
     background: rgba(128, 128, 128, .35);
     cursor: pointer;
     flex: 0 0 auto;
@@ -156,7 +156,7 @@ body {
 .action {
     min-height: 32px;
     padding: 0 16px;
-    border-radius: 8px;
+    border-radius: var(--r-sm);
     border: 1px solid var(--border);
     background: transparent;
     color: var(--text);
@@ -175,8 +175,8 @@ body {
 .action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .action[disabled] { opacity: .45; cursor: default; transform: none; }
 /* 危险动作（清空备份这类不可撤销的操作）单独上色 */
-.action.danger { border-color: rgba(255, 96, 96, .45); color: var(--danger, #ff7b7b); }
-.action.danger:hover { background: rgba(255, 96, 96, .12); border-color: rgba(255, 96, 96, .7); }
+.action.danger { border-color: rgba(239, 68, 68, .45); color: var(--danger); }
+.action.danger:hover { background: rgba(239, 68, 68, .12); border-color: rgba(239, 68, 68, .7); }
 .action.small { min-height: 28px; padding: 0 12px; font-size: .9em; }
 
 /* 下拉：不用原生 select（Servo 里弹的是系统菜单，无法样式化） */
@@ -188,7 +188,7 @@ body {
     min-width: 128px;
     padding: 0 30px 0 12px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--r-sm);
     background-color: transparent;
     color: var(--text);
     font: inherit;
@@ -216,7 +216,7 @@ body {
     padding: 5px;
     list-style: none;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
     background: var(--panel);
     box-shadow: 0 10px 28px rgba(0, 0, 0, .3);
 }
@@ -225,7 +225,7 @@ body {
 .menu[hidden] { display: none; }
 .menu li {
     padding: 7px 10px;
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     font-size: .95em;
     color: var(--text);
     cursor: pointer;
@@ -288,7 +288,7 @@ body {
 .plugin-group {
     overflow: hidden;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
 }
 .plugin-head {
     display: flex;
@@ -333,7 +333,7 @@ body {
 .plugin-row + .plugin-row { border-top: 1px solid var(--border); }
 .plugin-row.has-items { cursor: pointer; }
 .plugin-row:hover { background: var(--hover); }
-.plugin-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
+.plugin-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--r-sm); }
 .plugin-chevron {
     flex: 0 0 auto;
     width: 7px;
@@ -407,7 +407,7 @@ body {
     width: 100%;
     min-height: 34px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--r-sm);
     background: transparent;
     color: var(--text-secondary);
     font: inherit;
@@ -420,7 +420,7 @@ body {
 .plugin-more[hidden] { display: none; }
 .plugins-empty {
     padding: 28px 16px;
-    border-radius: 12px;
+    border-radius: var(--r-md);
     text-align: center;
     font-size: .92em;
     line-height: 1.5;
@@ -436,7 +436,7 @@ body {
     align-items: center;
     gap: 8px;
     padding: 6px 8px 6px 10px;
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     background: var(--hover);
 }
 .entry-text {
@@ -451,7 +451,7 @@ body {
     flex: 0 0 auto;
     padding: 2px 8px;
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--r-xs);
     background: transparent;
     color: var(--text-muted);
     font: inherit;
@@ -459,7 +459,7 @@ body {
     cursor: pointer;
     transition: color .15s, background .15s;
 }
-.entry-del:hover { color: var(--danger, #ff7b7b); background: var(--selected); }
+.entry-del:hover { color: var(--danger); background: var(--selected); }
 .entry-empty { padding: 4px 2px; font-size: .88em; color: var(--text-muted); }
 
 /* 数字输入 */
@@ -469,7 +469,7 @@ body {
     height: 30px;
     padding: 0 8px;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     background: transparent;
     color: var(--text);
     font: inherit;
@@ -488,19 +488,19 @@ body {
     gap: 12px;
     padding: 12px 14px;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
 }
 .badge-label { flex: 1; min-width: 0; font-size: .95em; }
 .badge {
     flex: 0 0 auto;
     padding: 3px 11px;
-    border-radius: 999px;
+    border-radius: var(--r-pill);
     font-size: .82em;
     font-weight: 600;
     letter-spacing: .02em;
 }
-.badge-ok { background: rgba(95, 209, 140, .16); color: #5fd18c; }
-.badge-warn { background: rgba(245, 158, 11, .18); color: #f0a52a; }
+.badge-ok { background: rgba(34, 197, 94, .16); color: var(--ok); }
+.badge-warn { background: rgba(245, 158, 11, .18); color: var(--warn); }
 /* 关闭态必须中性灰：用主题色会在绿/蓝主题下被误读成「正常」 */
 .badge-off { background: rgba(128, 128, 128, .2); color: var(--text-secondary); }
 
@@ -516,14 +516,14 @@ body {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: .82em;
     padding: 8px 10px;
-    border-radius: 8px;
+    border-radius: var(--r-md);
     background: var(--hover);
 }
 
 /* 紧凑列表：播放列表这类「同质多条」不该一首一张卡片 */
 .list {
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
     overflow: hidden;
 }
 .list-item {
@@ -565,12 +565,12 @@ body {
 .list-badge {
     flex: 0 0 auto;
     padding: 2px 9px;
-    border-radius: 999px;
+    border-radius: var(--r-pill);
     font-size: .78em;
     font-weight: 600;
 }
-.list-badge-ok { background: rgba(95, 209, 140, .16); color: #5fd18c; }
-.list-badge-warn { background: rgba(245, 158, 11, .18); color: #f0a52a; }
+.list-badge-ok { background: rgba(34, 197, 94, .16); color: var(--ok); }
+.list-badge-warn { background: rgba(245, 158, 11, .18); color: var(--warn); }
 .list-badge-off { background: rgba(128, 128, 128, .2); color: var(--text-secondary); }
 .list-actions { flex: 0 0 auto; display: flex; gap: 6px; }
 
@@ -613,7 +613,7 @@ body {
     transition: background .16s cubic-bezier(.33, 1, .68, 1), transform .16s cubic-bezier(.33, 1, .68, 1);
 }
 .tick:hover::before { background: var(--text-secondary); transform: scale(1.3); }
-.tick:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; }
+.tick:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--r-sm); }
 .tick[aria-checked="true"]::before {
     background: var(--accent);
     box-shadow: 0 0 0 3px var(--surface, var(--panel)), 0 0 0 5px var(--accent);
@@ -642,7 +642,7 @@ body {
     gap: 12px;
     padding: 10px 14px;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
     cursor: pointer;
     transition:
         background .18s cubic-bezier(.33, 1, .68, 1),
@@ -681,7 +681,7 @@ body {
     height: 32px;
     padding: 0 10px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--r-sm);
     background: transparent;
     color: var(--text);
     font: inherit;
@@ -716,13 +716,13 @@ body {
     display: inline-flex;
     gap: 2px;
     padding: 3px;
-    border-radius: 9px;
+    border-radius: var(--r-md);
     background: var(--hover);
 }
 .segmented button {
     padding: 6px 14px;
     border: 0;
-    border-radius: 7px;
+    border-radius: var(--r-sm);
     background: transparent;
     color: var(--text-secondary);
     font: inherit;
@@ -755,7 +755,7 @@ body {
     padding: 10px 10px 13px;
     overflow: hidden;
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: var(--r-md);
     background: transparent;
     color: var(--text);
     font: inherit;
@@ -776,7 +776,7 @@ body {
     height: 82px;
     padding: 8px;
     overflow: hidden;
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     border: 1px solid rgba(128, 128, 128, .22);
     background-size: cover;
     background-position: center;
@@ -804,7 +804,7 @@ body {
     place-items: center;
     width: 18px;
     height: 18px;
-    border-radius: 5px;
+    border-radius: var(--r-xs);
     background: rgba(0, 0, 0, .55);
     color: #fff;
     box-shadow: 0 1px 2px rgba(0, 0, 0, .35);
@@ -856,7 +856,7 @@ body {
     white-space: nowrap;
     text-overflow: ellipsis;
     padding: 6px 10px;
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     background: var(--hover);
     font-size: .88em;
     color: var(--text-secondary);

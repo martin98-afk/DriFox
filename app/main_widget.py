@@ -11182,6 +11182,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._refresh_context_usage_indicator(force=True)
         except Exception as e:
             logger.debug(f"[ModelOverrides] 圆环刷新失败: {e}")
+        try:
+            self._update_settings_effort_btn()
+        except Exception as e:
+            logger.debug(f"[ModelOverrides] 思考强度显示刷新失败: {e}")
         # 卡片重建延后到下一拍：本信号可能正是在 ModelConfigCard.configApplied
         # 的发射栈里（用户点保存 → _on_config_applied → cfg.set → 此处），
         # 当场 set_config 会在控件发信号的栈内清空并重建同一批控件。
@@ -12916,7 +12920,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # [A3-C] 方案 C：切回保留期未过期的会话 → 零重建恢复
         if self._restore_kept_session(session.session_id):
-            self._restore_session_reading_position(self._saved_session_reading_position(session.session_id))
+            position = self._saved_session_reading_position(session.session_id)
+            if not self._restore_session_reading_position(position):
+                # 没有可恢复的离底阅读位置（切走时贴底跟随）或位置已失效：
+                # 驻留树恢复后滚动条 value 仍是上一个会话的残留值，补一次贴底
+                # 校准，不等下一次高度事件（后台静默时可能永远不来）。
+                self._reset_bottom_follow()
+                self._calibrate_scroll_on_reshow()
             self._update_node_preview()
             self._refresh_context_usage_indicator()
             self._push_workbench_updates()
@@ -19273,12 +19283,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     @staticmethod
     def _reading_message_key(message):
+        # 优先用消息创建时间 timestamp 标识「同一条消息」：流式 partial 的
+        # ts_ms 与 content 每次追加都会变，只有 timestamp 建消息后不变。
+        # 带 ts_ms/content hash 的旧口径会让后台仍在输出的会话切回时位置 key
+        # 失配 → 阅读位置不恢复（切回后台运行中会话时位置漂移）。
+        role = message.get("role")
+        timestamp = message.get("timestamp")
+        if isinstance(timestamp, str) and timestamp:
+            return (role, timestamp)
+        ts_ms = message.get("ts_ms")
+        if isinstance(ts_ms, (int, float)) and not isinstance(ts_ms, bool) and ts_ms > 0:
+            return (role, int(ts_ms))
         content = message.get("content")
         if isinstance(content, list):
             content = tuple(
                 block["text"] for block in content if isinstance(block, dict) and isinstance(block.get("text"), str)
             )
-        return (message.get("role"), message.get("ts_ms"), hash(content) if isinstance(content, (str, tuple)) else None)
+        return (role, hash(content) if isinstance(content, (str, tuple)) else None)
 
     def _start_question_card_jump(self, card, offset=None):
         self._lock_scroll_after_jump()

@@ -556,15 +556,21 @@ class ProviderEditWebCard(QWidget):
         provider = self._provider_def_name()
         declared: dict = {}
         protocol = ""
+        default_effort = ""
         auto: dict = {}
         try:
             from app.core.modelmeta.model_capabilities import resolve_model_capabilities
-            from app.core.modelmeta.model_declarations import read_declarations, read_protocol_entry
+            from app.core.modelmeta.model_declarations import (
+                read_declarations,
+                read_default_effort,
+                read_protocol_entry,
+            )
             from app.utils.config import Settings
 
             overrides = Settings.get_instance().llm_model_overrides.value or {}
             declared = read_declarations(overrides, provider, name)
             protocol = read_protocol_entry(overrides, provider, name)
+            default_effort = read_default_effort(overrides, provider, name)
             if protocol == "responses":
                 try:
                     from app.core.workers.protocol_dispatch import RESPONSES_TRANSPORT_ID
@@ -579,12 +585,15 @@ class ProviderEditWebCard(QWidget):
         except Exception:  # noqa: BLE001 - 声明读失败按自动值展示
             declared = {}
             protocol = ""
+            default_effort = ""
             auto = {}
         effort_auto = ""
+        auto_effort_values: list = []
         try:
             from app.widgets.capability_badges import effort_values_of
 
-            effort_auto = "/".join(effort_values_of(auto))
+            auto_effort_values = effort_values_of(auto)
+            effort_auto = "/".join(auto_effort_values)
         except Exception:  # noqa: BLE001
             pass
         declared_effort = declared.get("声明_思考强度")
@@ -592,6 +601,26 @@ class ProviderEditWebCard(QWidget):
             effort_text = "/".join(str(v) for v in declared_effort)
         else:
             effort_text = str(declared_effort or "")
+        # 自动默认思考等级：与运行时 apply_model_defaults 同口径（含 provider
+        # 默认参数与声明档位），用于「默认思考强度」的自动提示。
+        auto_default_effort = ""
+        default_effort_fixed = False
+        try:
+            from app.core.modelmeta.model_capabilities import apply_model_defaults
+
+            template_cfg = (
+                dict(self._template) if isinstance(getattr(self, "_template", None), dict) else {}
+            )
+            if template_cfg.get("思考等级") not in (None, ""):
+                default_effort_fixed = True
+            template_cfg["模型名称"] = name
+            template_cfg["provider_name"] = provider
+            resolved_defaults = apply_model_defaults(
+                template_cfg, name, declared=declared, provider=provider
+            )
+            auto_default_effort = str(resolved_defaults.get("思考等级") or "")
+        except Exception:  # noqa: BLE001 - 默认值计算失败按未知展示
+            auto_default_effort = ""
 
         def _yes_no(value) -> str:
             if value is True:
@@ -617,6 +646,8 @@ class ProviderEditWebCard(QWidget):
             "thinking": declared.get("声明_支持思考"),
             "thinking_param": str(declared.get("声明_思考参数") or ""),
             "effort": effort_text,
+            "effort_pinned": bool(declared_effort),
+            "default_effort": default_effort,
             "protocol": protocol,
             "auto": {
                 "context": self._short_tokens(auto_context),
@@ -627,6 +658,9 @@ class ProviderEditWebCard(QWidget):
                 "thinking": _yes_no(auto.get("supports_thinking")),
                 "thinking_param": str(auto.get("thinking_param") or "未知"),
                 "effort": effort_auto or "未知",
+                "effort_values": auto_effort_values,
+                "default_effort": auto_default_effort,
+                "default_effort_fixed": default_effort_fixed,
             },
             "protocol_options": self._protocol_options(),
         }
@@ -905,19 +939,35 @@ class ProviderEditWebCard(QWidget):
             declared["声明_思考参数"] = thinking_param
         effort_text = str(payload.get("effort") or "").strip()
         if effort_text:
-            effort_text = effort_text.replace("，", ",").replace("/", ",")
+            effort_text = (
+                effort_text.replace("，", ",")
+                .replace("、", ",")
+                .replace("；", ";")
+                .replace(";", ",")
+                .replace("/", ",")
+            )
             levels = [part.strip() for part in effort_text.split(",") if part.strip()]
             if levels:
                 declared["声明_思考强度"] = levels
+        has_default_effort = "default_effort" in payload
+        default_effort = str(payload.get("default_effort") or "").strip()
         protocol = str(payload.get("protocol") or "").strip()
         try:
-            from app.core.modelmeta.model_declarations import apply_declarations, apply_protocol_entry
+            from app.core.modelmeta.model_declarations import (
+                apply_declarations,
+                apply_default_effort,
+                apply_protocol_entry,
+            )
             from app.utils.config import Settings
 
             settings = Settings.get_instance()
             overrides = dict(settings.llm_model_overrides.value or {})
             updated = apply_declarations(overrides, self._provider_def_name(), name, declared)
             updated = apply_protocol_entry(updated, self._provider_def_name(), name, protocol)
+            if has_default_effort:
+                updated = apply_default_effort(
+                    updated, self._provider_def_name(), name, default_effort
+                )
             settings.set(settings.llm_model_overrides, updated, save=True)
             self._caps_cache.pop(name, None)
             caps = self._caps_for(name)
