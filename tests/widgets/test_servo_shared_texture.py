@@ -78,7 +78,7 @@ def windows_receiver(monkeypatch):
         assert display == 0x100000001
         assert list(attrs)[-1] == 0x3038
         options = dict(zip(attrs[:-1:2], attrs[1::2], strict=True))
-        assert options[0x303A] == 1 and 0x3031 not in options
+        assert 0x3031 not in options and 0x303A not in options
         c.cast(count, c.POINTER(c.c_int))[0] = 2
         if configs is not None:
             assert capacity == 2

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from PyQt5.QtCore import QLibraryInfo, Qt
-from PyQt5.QtGui import QOpenGLContext
+from PyQt5.QtGui import QOffscreenSurface, QOpenGLContext
 from PyQt5.QtWidgets import QOpenGLWidget
 
 if os.sys.platform == "darwin":
@@ -35,7 +35,6 @@ _RECEIVE_NOW = 0x02 | 0x100
 
 _EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE = 0x3200
 _EGL_DXGI_KEYED_MUTEX_ANGLE = 0x33A2
-_EGL_BIND_TO_TEXTURE_RGBA = 0x303A
 _EGL_BACK_BUFFER = 0x3084
 _EGL_NONE = 0x3038
 
@@ -71,6 +70,7 @@ class SurfaceReceiver:
         self._socket_path = None
         self._socket = None
         self._egl = None
+        self._bind_surface = None
         self._windows_surfaces = OrderedDict()
         if os.sys.platform == "win32":
             self._init_windows()
@@ -114,8 +114,23 @@ class SurfaceReceiver:
 
     def _prepare_windows(self):
         # ready 由 QProcess 派发，此时不一定有当前上下文。等控件 makeCurrent 后再查。
+        # 若进入时仍无当前上下文，用离屏表面把共享上下文绑到 GUI 线程并持有它；
+        # SurfaceWidget 首次 paint 后 Qt 接管绑定，同一 EGL display 不受影响。
         egl = self._egl
         display = egl.eglGetCurrentDisplay()
+        if not display:
+            context = QOpenGLContext.currentContext() or QOpenGLContext.globalShareContext()
+            if context is None:
+                raise OSError("Qt 没有可用的 ANGLE EGL 上下文")
+            surface = QOffscreenSurface()
+            surface.setFormat(context.format())
+            surface.create()
+            if not surface.isValid() or not context.makeCurrent(surface):
+                if surface.isValid():
+                    surface.destroy()
+                raise OSError("Qt EGL display 不可用")
+            self._bind_surface = surface
+            display = egl.eglGetCurrentDisplay()
         if not display:
             raise OSError("Qt 控件没有当前 ANGLE EGL display")
         if self._display == display:
@@ -139,13 +154,13 @@ class SurfaceReceiver:
         self._display = display
 
     def _choose_egl_configs(self, display):
-        attrs = (c.c_int * 15)(
+        # ANGLE 的 D3D 后端不支持 EGL_BIND_TO_TEXTURE_* config 属性（请求即 0 匹配），
+        # D3D 共享纹理经 eglCreatePbufferFromClientBuffer 导入，不依赖该属性。
+        attrs = (c.c_int * 13)(
             0x3033,
             0x0001,  # EGL_SURFACE_TYPE / EGL_PBUFFER_BIT
             0x3040,
             0x0004,  # EGL_RENDERABLE_TYPE / EGL_OPENGL_ES2_BIT
-            _EGL_BIND_TO_TEXTURE_RGBA,
-            1,
             0x3024,
             8,
             0x3023,
@@ -281,6 +296,10 @@ class SurfaceReceiver:
             for surface in self._windows_surfaces.values():
                 surface.destroy()
             self._windows_surfaces.clear()
+            bind_surface = getattr(self, "_bind_surface", None)
+            if bind_surface is not None:
+                bind_surface.destroy()
+                self._bind_surface = None
             return
         if self._socket is not None:
             self._socket.close()
