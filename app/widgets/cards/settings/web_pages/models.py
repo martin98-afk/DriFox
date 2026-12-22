@@ -367,7 +367,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .mw-adv-section + .mw-adv-section { border-top: 1px solid var(--border); }
 .mw-adv-section:last-child { padding-bottom: 2px; }
 .mw-adv-heading { flex: 0 0 100%; color: var(--text); font-size: .82em; font-weight: 600; }
-.mw-adv-field { flex: 1 1 calc(50% - 5px); min-width: 150px; display: flex; flex-direction: column; gap: 4px; }
+.mw-adv-field { flex: 1 1 calc(50% - 5px); min-width: 150px; display: flex; flex-direction: column; gap: 4px; position: relative; }
 .mw-adv-label { display: flex; align-items: flex-start; gap: 6px; flex-wrap: wrap; min-height: 2.4em; line-height: 1.2; color: var(--text-secondary); font-size: .86em; }
 .mw-auto-hint { color: var(--text-muted); font-size: .82em; }
 .mw-adv-input-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -381,7 +381,35 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     font-size: .9em;
 }
 .mw-adv-input-row .mw-adv-input { flex: 0 1 130px; width: auto; }
-.mw-adv-input-row .mw-adv-input.mw-effort-input { flex: 1 1 170px; }
+.mw-adv-input-row .mw-adv-input.mw-effort-input {
+    flex: 1 1 170px;
+    height: auto;
+    min-height: 28px;
+    padding: 4px 8px;
+    line-height: 1.35;
+    resize: none;
+    overflow: hidden;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+.mw-effort-mirror {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    visibility: hidden;
+    pointer-events: none;
+    box-sizing: border-box;
+    border: 1px solid transparent;
+    padding: 4px 8px;
+    font: inherit;
+    font-size: .9em;
+    line-height: 1.35;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
 .mw-adv-select-host { min-width: 0; }
 .mw-adv .dropdown { flex: 0 0 auto; width: 190px; max-width: 100%; min-width: 110px; }
 .mw-adv .dropdown .select { width: 100%; min-height: 28px; padding: 0 26px 0 8px; font-size: .86em; }
@@ -437,7 +465,7 @@ const MW_EFFORT_OFF = new Set(["none", "no_think", "nothink", "off", "disabled"]
 
 function mwParseEffortLevels(raw) {
     return String(raw == null ? "" : raw)
-        .replace(/[，、；;]/g, ",")
+        .replace(/[，、；;\r\n]+/g, ",")
         .replace(/\//g, ",")
         .split(",")
         .map((s) => s.trim())
@@ -1108,15 +1136,27 @@ function makeModels(row) {
         effortLabel.appendChild(effortHint);
         effortField.appendChild(effortLabel);
         const effortRow = el("div", "mw-adv-input-row");
-        const effortInput = el("input", "input mw-adv-input mw-effort-input");
-        effortInput.type = "text";
+        const effortInput = el("textarea", "input mw-adv-input mw-effort-input");
+        effortInput.rows = 1;
         effortInput.spellcheck = false;
-        effortInput.placeholder = autoEffortText || "留空跟随目录";
+        effortInput.setAttribute("wrap", "soft");
         effortInput.title = "声明该模型支持的思考强度档位（/ 或逗号分隔）；留空跟随目录";
         effortInput.setAttribute("aria-label", "思考强度");
         effortInput.value = adv.effort_pinned ? String(adv.effort || "") : autoEffortText;
         effortRow.appendChild(effortInput);
         effortField.appendChild(effortRow);
+        const effortMirror = el("div", "mw-effort-mirror");
+        effortMirror.setAttribute("aria-hidden", "true");
+        effortField.appendChild(effortMirror);
+        const autoGrowEffort = () => {
+            let text = effortInput.value;
+            if (!text) text = " ";
+            if (text.endsWith("\n")) text += " ";
+            effortMirror.textContent = text;
+            const h = Math.max(28, Math.ceil(effortMirror.offsetHeight));
+            effortInput.style.height = h + "px";
+        };
+        effortInput.__autoGrow = autoGrowEffort;
 
         const defaultEffortField = el("div", "mw-adv-field");
         const defaultEffortLabel = el("div", "mw-adv-label");
@@ -1206,7 +1246,14 @@ function makeModels(row) {
             effortHint.textContent = pinned ? "自定义" : "跟随目录";
             renderDefaultEffortSelect();
             updateDefaultEffortHint();
+            autoGrowEffort();
         };
+        effortInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                effortInput.blur();
+            }
+        });
         effortInput.addEventListener("input", () => {
             adv.effort = effortInput.value;
             adv.effort_pinned = mwParseEffortLevels(effortInput.value).length > 0;
@@ -1230,6 +1277,7 @@ function makeModels(row) {
             queueAdv(item, true);
         });
         syncEffortUI(false);
+        setTimeout(autoGrowEffort, 0);
         thinkSection.appendChild(effortField);
         thinkSection.appendChild(defaultEffortField);
         body.appendChild(thinkSection);
@@ -1477,6 +1525,11 @@ function makeModels(row) {
     return box;
 }
 
+window.addEventListener("resize", () => {
+    document.querySelectorAll(".mw-effort-input").forEach((node) => {
+        if (node && typeof node.__autoGrow === "function") node.__autoGrow();
+    });
+});
 window.__setModelWorkspace = function (items, available, discovery) {
     const box = document.querySelector(".models");
     if (box && box.__setWorkspace) {

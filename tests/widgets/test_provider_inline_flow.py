@@ -645,9 +645,11 @@ def test_provider_page_frontend_contracts():
     start = mstyle.index(".mw-list {")
     block = mstyle[start : mstyle.index("}", start)]
     assert "overflow" not in block and "max-height" not in block
-    # 思考强度：回填有效档位的输入框 + 默认思考强度下拉
+    # 思考强度：自动增高的多行输入框（避免 Servo 横向滚动看不到光标）+ 默认思考强度下拉
     assert "默认思考强度" in mjs
     assert "mw-effort-input" in mjs and "mw-effort-input" in mstyle
+    assert 'el("textarea"' in mjs
+    assert "mw-effort-mirror" in mjs and "mw-effort-mirror" in mstyle
     assert "default_effort" in mjs
     assert "mw-adv-select-host" in mstyle
     assert "min-height: 2.4em" in mstyle
