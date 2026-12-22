@@ -39,8 +39,8 @@ class _FakeAPI:
         self._snapshot = dict(snapshot)
 
     def __getitem__(self, name):
-        def _fn(*args):
-            self.calls.append((name, args))
+        def _fn(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
             if name == "snapshot":
                 return dict(self._snapshot)
             return True
@@ -129,7 +129,7 @@ def test_action_none_arms_nothing():
     session, api = ctx.open_question()
     ctx.ctrl._on_question_event("w1", "asked", {"tool_call_id": "q1"})
     assert session.deadline is None
-    assert not any(name == "countdown" for name, _ in api.calls)
+    assert not any(name == "countdown" for name, _args, _kw in api.calls)
 
 
 def test_asked_arms_deadline_and_countdown():
@@ -138,7 +138,33 @@ def test_asked_arms_deadline_and_countdown():
     session, api = ctx.open_question()
     ctx.ctrl._on_question_event("w1", "asked", {"tool_call_id": "q1"})
     assert session.deadline is not None
-    assert ("countdown", (45,)) in api.calls
+    assert any(name == "countdown" and args and args[0] == 45 for name, args, _kw in api.calls)
+
+
+def test_asked_uses_asked_at_and_skips_resumed_reset():
+    """后台会话按 asked_at 起算；切回重复 asked 不重置、只按剩余刷新倒计时。"""
+    import time
+
+    mod = _load_timeout_module()
+    ctx = _Controller(mod, action="skip", sec=45)
+    session, api = ctx.open_question()
+    # 提问已过去 20 秒：剩余按 asked_at 计算，不是从切回时刻重算 45 秒
+    ctx.ctrl._on_question_event(
+        "w1", "asked", {"session_id": "w1", "tool_call_id": "q1", "asked_at": time.monotonic() - 20}
+    )
+    first_deadline = session.deadline
+    assert first_deadline is not None
+    remaining = first_deadline - time.monotonic()
+    assert 20 <= remaining <= 28
+
+    # 切回前台重建卡：同一 tool_call_id 再发 asked → deadline 不变、只刷倒计时
+    api.calls.clear()
+    ctx.ctrl._on_question_event(
+        "w1", "asked", {"session_id": "w1", "tool_call_id": "q1", "asked_at": time.monotonic() - 20}
+    )
+    assert session.deadline == first_deadline
+    counted = [args[0] for name, args, _kw in api.calls if name == "countdown"]
+    assert counted and 20 <= counted[0] <= 28
 
 
 def test_page_event_resets_deadline():
@@ -149,7 +175,7 @@ def test_page_event_resets_deadline():
     first = session.deadline
     ctx.ctrl._on_question_event("w1", "page", {"index": 1, "total": 2})
     assert session.deadline is not None and session.deadline >= first
-    assert sum(1 for name, _ in api.calls if name == "countdown") == 2
+    assert sum(1 for name, _args, _kw in api.calls if name == "countdown") == 2
 
 
 def test_closed_stops_countdown_and_clears_deadline():
@@ -160,7 +186,7 @@ def test_closed_stops_countdown_and_clears_deadline():
     ctx.ctrl._on_question_event("w1", "closed", {"reason": "answered"})
     assert session.deadline is None
     assert session.tool_call_id == ""
-    assert any(name == "stop_countdown" for name, _ in api.calls)
+    assert any(name == "stop_countdown" for name, _args, _kw in api.calls)
 
 
 def test_timeout_fires_skip_answer():
@@ -169,10 +195,13 @@ def test_timeout_fires_skip_answer():
     session, api = ctx.open_question(
         snapshot={"tool_call_id": "q1", "questions": [{"question": "选哪个"}], "answers": {}}
     )
+    session.tool_call_id = "q1"
     session.deadline = 0  # 立即到期
     ctx.ctrl._on_tick()
-    answers = [args[0] for name, args in api.calls if name == "answer"]
+    answers = [args[0] for name, args, _kw in api.calls if name == "answer"]
     assert answers and "已跳过" in answers[0]
+    sent = [kw for name, _args, kw in api.calls if name == "answer"][0]
+    assert sent.get("session_id") == "w1"
 
 
 def test_timeout_skips_when_question_already_closed():
@@ -181,7 +210,7 @@ def test_timeout_skips_when_question_already_closed():
     session, api = ctx.open_question(snapshot={"questions": [], "answers": {}})
     session.deadline = 0
     ctx.ctrl._on_tick()
-    assert not any(name == "answer" for name, _ in api.calls)
+    assert not any(name == "answer" for name, _args, _kw in api.calls)
 
 
 def test_ai_failure_submits_skip_text(monkeypatch):
@@ -196,7 +225,7 @@ def test_ai_failure_submits_skip_text(monkeypatch):
     monkeypatch.setattr(mod.QuestionTimeoutController, "_ask_model", staticmethod(lambda *a, **k: ""))
     # 同步跑：直接调用结果落点，绕过线程调度
     ctx.ctrl._on_ai_result("w1", "")
-    answers = [args[0] for name, args in api.calls if name == "answer"]
+    answers = [args[0] for name, args, _kw in api.calls if name == "answer"]
     assert answers and "已跳过" in answers[0]
 
 def test_question_unsubscribe_releases_only_its_window():
@@ -278,15 +307,16 @@ def test_ensure_subscriptions_skips_host_without_question_control(monkeypatch):
 
     ctrl = mod.QuestionTimeoutController.__new__(mod.QuestionTimeoutController)
     ctrl._sessions = {}
+    ctrl._subscribed_windows = {}
     ctrl._ensure_subscriptions()
 
-    # 无能力宿主既不触发订阅尝试，也不产生失败告警，更不登记 session
+    # 无能力宿主既不触发订阅尝试，也不产生失败告警，不登记订阅
     assert "__global__" not in attempted
-    assert "__global__" not in ctrl._sessions
+    assert "__global__" not in ctrl._subscribed_windows
     assert not any("订阅提问事件失败" in w for w in warnings)
     # 真实对话窗口仍正常订阅
     assert attempted == ["w1"]
-    assert "w1" in ctrl._sessions
+    assert "w1" in ctrl._subscribed_windows
 
 
 def test_read_policy_uses_capability_pool():

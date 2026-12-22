@@ -91,6 +91,9 @@ class ConversationService:
         self._deferred_hooks: list[tuple[ReleaseHook, str]] = []
         # 等待用户交互的挂起载荷（permission_requested / question_requested）
         self._pending: dict[str, dict] = {}
+        # 提问生命周期监听者（跨会话：asked / closed）与待锁外投递队列
+        self._question_listeners: list = []
+        self._interaction_notes: list[tuple[str, str, dict]] = []
 
     # ───────────── 活动表（活动会话条 / 历史页角标读这里）─────────────
     def list_active(self) -> list[ActivityRow]:
@@ -105,6 +108,22 @@ class ConversationService:
     def remove_activity_listener(self, listener: ActivityListener) -> None:
         self.activity_table.remove_listener(listener)
 
+    def add_question_listener(self, listener) -> None:
+        """订阅任意会话的提问生命周期（asked / closed）。
+
+        后台会话也会通知（不经 UI 提问卡），用于会话级超时策略。
+        """
+        with self._lock:
+            if listener not in self._question_listeners:
+                self._question_listeners.append(listener)
+
+    def remove_question_listener(self, listener) -> None:
+        with self._lock:
+            try:
+                self._question_listeners.remove(listener)
+            except ValueError:
+                pass
+
     def dismiss_error(self, session_id: str) -> bool:
         """用户已确认该会话的报错 → 移出活动表。"""
         return self.activity_table.dismiss_error(session_id)
@@ -118,7 +137,19 @@ class ConversationService:
             self.activity_table.remove(session_id)
             self._queues.pop(session_id, None)
             self._seq.pop(session_id, None)
-            self._pending.pop(session_id, None)
+            pending = self._pending.pop(session_id, None)
+            if isinstance(pending, dict) and pending.get("type") == ev.QUESTION_REQUESTED:
+                self._interaction_notes.append(
+                    (
+                        session_id,
+                        "closed",
+                        {
+                            "session_id": session_id,
+                            "call_id": str(pending.get("call_id") or ""),
+                            "reason": "forgotten",
+                        },
+                    )
+                )
             rt = self._runtimes.get(session_id)
             runner = rt.runner if rt is not None else None
             if rt is not None:
@@ -443,7 +474,28 @@ class ConversationService:
         self._seq[session_id] = seq
         event = {**payload, "session_id": session_id, "type": event_type, "seq": seq, "ts": self._wall()}
         if event_type in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
-            self._pending[session_id] = {**payload, "type": event_type}
+            previous = self._pending.get(session_id)
+            if (
+                event_type == ev.QUESTION_REQUESTED
+                and isinstance(previous, dict)
+                and previous.get("type") == ev.QUESTION_REQUESTED
+                and str(previous.get("call_id") or "") != str(payload.get("call_id") or "")
+            ):
+                self._interaction_notes.append(
+                    (
+                        session_id,
+                        "closed",
+                        {
+                            "session_id": session_id,
+                            "call_id": str(previous.get("call_id") or ""),
+                            "reason": "replaced",
+                        },
+                    )
+                )
+            # since 用单调时钟：会话级提问超时以「提问发生时刻」为起点（非切回前台时刻）
+            self._pending[session_id] = {**payload, "type": event_type, "since": self._clock()}
+            if event_type == ev.QUESTION_REQUESTED:
+                self._interaction_notes.append((session_id, "asked", dict(self._pending[session_id])))
         elif event_type in (
             ev.PERMISSION_DECIDED,
             ev.QUESTION_ANSWERED,
@@ -452,7 +504,26 @@ class ConversationService:
             ev.RUN_STOPPED,
             ev.ERROR,
         ):
-            self._pending.pop(session_id, None)
+            removed = self._pending.pop(session_id, None)
+            if isinstance(removed, dict) and removed.get("type") == ev.QUESTION_REQUESTED:
+                reason = {
+                    ev.QUESTION_ANSWERED: "answered",
+                    ev.RUN_STARTED: "started",
+                    ev.RUN_FINISHED: "finished",
+                    ev.RUN_STOPPED: "stopped",
+                    ev.ERROR: "error",
+                }.get(event_type, "closed")
+                self._interaction_notes.append(
+                    (
+                        session_id,
+                        "closed",
+                        {
+                            "session_id": session_id,
+                            "call_id": str(removed.get("call_id") or ""),
+                            "reason": reason,
+                        },
+                    )
+                )
         self.activity_table.apply_event(session_id, event_type, payload, seq=seq, ts=event["ts"])
         rt = self._runtimes.get(session_id)
         sinks = [s.sink for s in rt.subscriptions] if rt is not None else []
@@ -500,6 +571,16 @@ class ConversationService:
     def _flush_deferred_hooks(self) -> None:
         with self._lock:
             hooks, self._deferred_hooks = self._deferred_hooks, []
+            notes = self._interaction_notes
+            self._interaction_notes = []
+            listeners = list(self._question_listeners)
+        if notes and listeners:
+            for session_id, event, data in notes:
+                for listener in listeners:
+                    try:
+                        listener(session_id, event, dict(data))
+                    except Exception:  # noqa: BLE001 - 提问监听者异常不得打断服务主流程
+                        logger.exception("[ConversationService] 提问监听者调用失败")
         for hook, session_id in hooks:
             self._call_hook(hook, session_id)
 

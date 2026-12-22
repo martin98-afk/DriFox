@@ -1965,6 +1965,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.backend.ui_session_event.connect(self._on_ui_service_event)
         except Exception:  # noqa: BLE001 - 信号已连接/缺失不拦回调注册
             pass
+        # [并发] 会话级提问生命周期（含后台会话）：转给 question.control 订阅者（超时策略）
+        try:
+            self.backend.service_question_event.connect(self._on_service_question_lifecycle)
+        except Exception:  # noqa: BLE001 - 测试桩/旧后端无此信号时不拦
+            pass
         # [并发] 后台会话工具结果（无头流式）：转发为卡片事件，供更改栏等按会话收集
         try:
             self.backend.background_tool_result.connect(self._on_background_tool_result)
@@ -25631,12 +25636,124 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     # ══════════════════ question.control 能力（插件超时策略用） ══════════════════
 
-    def _publish_request_activity(self, kind, summary="", call_id=""):
+    def _publish_request_activity(self, kind, summary="", call_id="", session=None):
         from app.core.conversation.activity_feed import publish
 
         manager = self.__dict__.get("session_manager")
-        if manager is not None:
-            publish(self._window_id, manager.get_current_session(), kind, summary, call_id)
+        if session is None:
+            if manager is None:
+                return
+            session = manager.get_current_session()
+        if session is not None:
+            publish(self._window_id, session, kind, summary, call_id)
+
+    def _question_session_id(self) -> str:
+        """窗口提问卡所属会话：优先 UI 绑定会话（_current_session_id 可能滞后）。"""
+        try:
+            sid = str(getattr(getattr(self, "backend", None), "_ui_session_id", "") or "")
+        except Exception:
+            sid = ""
+        return sid or str(getattr(self, "_current_session_id", "") or "")
+
+    def _find_session_for_activity(self, session_id: str):
+        """按 session_id 找会话对象（后台会话活动归属用）；找不到返 None。"""
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        try:
+            getter = getattr(getattr(self, "backend", None), "_session_by_id", None)
+            if callable(getter):
+                session = getter(sid)
+                if session is not None:
+                    return session
+        except Exception:  # noqa: BLE001
+            pass
+        manager = self.__dict__.get("session_manager")
+        try:
+            if manager is not None:
+                for s in manager.get_all_sessions() or []:
+                    if str(getattr(s, "session_id", "") or "") == sid:
+                        return s
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _pending_question_since(self, session_id: str):
+        """该会话挂起提问的单调时间戳（服务侧记录，提问发生时起点）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        try:
+            backend = getattr(self, "backend", None)
+            snap = backend.session_snapshot(sid) if backend is not None else {}
+            pending = (snap or {}).get("pending") or {}
+            if str(pending.get("type") or "") == "question_requested":
+                since = pending.get("since")
+                if isinstance(since, (int, float)):
+                    return float(since)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _pending_question_snapshot(self, session_id: str) -> dict:
+        """无前台提问卡会话（后台/未弹卡）的提问快照（取自服务挂起载荷）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return {}
+        try:
+            backend = getattr(self, "backend", None)
+            snap = backend.session_snapshot(sid) if backend is not None else {}
+        except Exception:  # noqa: BLE001
+            return {}
+        pending = (snap or {}).get("pending") or {}
+        if str(pending.get("type") or "") != "question_requested":
+            return {}
+        questions = pending.get("questions") or []
+        if not isinstance(questions, list):
+            questions = []
+        return {
+            "questions": list(questions),
+            "answers": {},
+            "index": 0,
+            "total": len(questions),
+            "tool_call_id": str(pending.get("call_id") or ""),
+        }
+
+    def _on_service_question_lifecycle(self, session_id: str, payload: object) -> None:
+        """会话级提问生命周期（含后台会话）→ 转发给 question.control 订阅者。
+
+        后台会话不弹提问卡（_on_question_asked 不执行），此前只有切回前台才会
+        发出 asked 并起倒计时。这里把服务层挂起/关闭事件统一转给订阅者。
+        """
+        if getattr(self, "_is_destroyed", False):
+            return
+        if not isinstance(payload, dict):
+            return
+        try:
+            sid = str(session_id or payload.get("session_id") or "")
+            event = str(payload.get("event") or "")
+            if event == "asked":
+                questions = payload.get("questions") or []
+                self._notify_question_event(
+                    "asked",
+                    {
+                        "session_id": sid,
+                        "tool_call_id": str(payload.get("call_id") or ""),
+                        "questions": list(questions) if isinstance(questions, list) else [],
+                        "asked_at": payload.get("since"),
+                    },
+                )
+            elif event == "closed":
+                self._notify_question_event(
+                    "closed",
+                    {
+                        "session_id": sid,
+                        "tool_call_id": str(payload.get("call_id") or ""),
+                        "reason": str(payload.get("reason") or ""),
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001 - 转发失败不得影响服务事件循环
+            logger.debug(f"[Question] 会话提问生命周期转发失败: {exc}")
 
     def _notify_question_event(self, event: str, payload: dict) -> None:
         """向已订阅的插件广播提问生命周期事件（监听者异常不得影响主流程）
@@ -25644,16 +25761,44 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         ⚠️ 用 __dict__ 取监听者列表：测试桩以 __new__ 构造（不跑 Qt 基类 __init__），
         PyQt 包装对象上 hasattr/getattr 会抛 RuntimeError 而非 AttributeError。
         """
+        payload = dict(payload or {})
+        payload.setdefault("window_id", str(getattr(self, "_window_id", "") or ""))
+        sid = str(payload.get("session_id") or "")
         if event == "asked":
+            if not sid:
+                sid = self._question_session_id()
+                payload["session_id"] = sid
+            if payload.get("asked_at") is None:
+                since = self._pending_question_since(sid)
+                if since is not None:
+                    payload["asked_at"] = since
             questions = payload.get("questions") or []
             prompt = questions[0].get("question", "") if questions and isinstance(questions[0], dict) else ""
-            self._publish_request_activity("question", prompt or "等待回答", payload.get("tool_call_id", ""))
+            if not sid or sid == self._question_session_id():
+                self._publish_request_activity("question", prompt or "等待回答", payload.get("tool_call_id", ""))
+            else:
+                session = self._find_session_for_activity(sid)
+                if session is not None:
+                    self._publish_request_activity(
+                        "question", prompt or "等待回答", payload.get("tool_call_id", ""), session=session
+                    )
         elif event == "closed":
-            self._publish_request_activity("question_closed", "提问已结束", self._question_tool_call_id or "")
+            if not sid:
+                sid = self._question_session_id()
+                payload["session_id"] = sid
+            call_id = payload.get("tool_call_id", "") or self.__dict__.get("_question_tool_call_id") or ""
+            if not sid or sid == self._question_session_id():
+                self._publish_request_activity("question_closed", "提问已结束", call_id)
+            else:
+                session = self._find_session_for_activity(sid)
+                if session is not None:
+                    self._publish_request_activity("question_closed", "提问已结束", call_id, session=session)
+        elif event == "page" and not sid:
+            payload["session_id"] = self._question_session_id()
         listeners = self.__dict__.get("_question_listeners") or []
         for callback in list(listeners):
             try:
-                callback(event, dict(payload))
+                callback(event, payload)
             except Exception as e:  # noqa: BLE001 - 插件异常不得阻断提问卡
                 logger.warning(f"[Question] 生命周期监听者异常 event={event}: {e}")
 
@@ -25674,10 +25819,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except ValueError:
             return False
 
-    def question_control_snapshot(self) -> dict:
-        """当前提问卡快照（无提问时返回空 dict）"""
+    def question_control_snapshot(self, session_id: str = "") -> dict:
+        """提问快照（无参数=当前窗口卡；session_id 指定时可读后台会话挂起提问）"""
+        sid = str(session_id or "")
+        cur = self._question_session_id()
+        if sid and sid != cur:
+            return self._pending_question_snapshot(sid)
         widget = getattr(self, "_question_floating_widget", None)
         if widget is None or not self._question_tool_call_id:
+            if sid:
+                return self._pending_question_snapshot(sid)
             return {}
         try:
             snap = widget.snapshot()
@@ -25687,12 +25838,32 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         snap["tool_call_id"] = self._question_tool_call_id
         return snap
 
-    def question_control_answer(self, text: str) -> bool:
-        """代用户提交答案（与用户点提交同一条收尾链）"""
-        if not self._question_tool_call_id:
+    def question_control_answer(self, text: str, session_id: str = "") -> bool:
+        """代用户提交答案（与用户点提交同一条收尾链；可按会话定向提交后台提问）"""
+        sid = str(session_id or "")
+        cur = self._question_session_id()
+        if not sid or (sid == cur and self._question_tool_call_id):
+            if not self._question_tool_call_id:
+                return False
+            self._on_question_answered(str(text or ""))
+            return True
+        # 后台会话（或当前会话但卡未就绪）：直接提交给该会话引擎
+        try:
+            backend = getattr(self, "backend", None)
+            snap = backend.session_snapshot(sid) if backend is not None else {}
+            pending = (snap or {}).get("pending") or {}
+        except Exception:  # noqa: BLE001
+            pending = {}
+        if str(pending.get("type") or "") != "question_requested":
             return False
-        self._on_question_answered(str(text or ""))
-        return True
+        try:
+            ok = self.backend.provide_question_answer(str(text or ""), session_id=sid)
+        except TypeError:
+            ok = self.backend.provide_question_answer(str(text or ""))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Question] 后台会话答案提交失败 session={sid[:8]}: {e}")
+            return False
+        return ok is not False
 
     def question_control_countdown(self, seconds: int) -> bool:
         """启动提问卡倒计时徽标（seconds <= 0 = 不显示）"""
@@ -25960,17 +26131,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if getattr(self, "_is_destroyed", False):
             return
         changed = False
-        question_closed = False
         if getattr(self, "_question_floating_widget", None) is not None and (
             self._question_floating_widget.isVisible() or self._question_tool_call_id
         ):
             self._question_floating_widget.clear()
             self._question_tool_call_id = None
             changed = True
-            question_closed = True
-        if question_closed:
-            # 通知 question.control 订阅者：提问被清理（流结束/取消/错误路径）
-            self._notify_question_event("closed", {"reason": "dismissed"})
+            # 不在此发 question closed：切会话只收起卡片，会话级提问仍挂起，
+            # 生命周期由统一服务（回答/停止/结束/遗忘）驱动。
         if getattr(self, "_pending_permission_id", None) or (
             getattr(self, "_permission_floating_widget", None) is not None
             and self._permission_floating_widget.isVisible()

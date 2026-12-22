@@ -82,6 +82,9 @@ class GlobalCardController:
         self._hook_edit_card = None
         self._mcp_edit_card = None
         self._provider_edit_popup = None
+        # 供应商页内编辑态（设置页一页式流程；与全局 provider_picker 卡互不影响）
+        self._inline_provider_mode = ""
+        self._inline_provider_is_new = False
         self._hook_edit_popup = None
         self._mcp_edit_popup = None
         self._diff_viewer_card = None
@@ -252,15 +255,17 @@ class GlobalCardController:
             self._settings_popup.setVisible(False)
             self._settings_popup.configChanged.connect(self.on_settings_config_changed)
             self._settings_popup.closed.connect(lambda: self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID))
+            self._settings_popup.closed.connect(self._close_inline_provider_view)
 
             # ★ 原实现在这里注入 HookManager 并全量重渲染一次（实测 ~0.7s，
             # 其中 _refresh 内的 processEvents 会把构造期积压的事件一并泵走）。
             # Hooks 页并非首屏，改为延迟到该页首次进入时做（LLMSettingsCard
             # ._ensure_page_ready("hooks")），首开设置卡不再为它垫付。
 
-            # 连接服务商添加/编辑信号
-            self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_card)
-            self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_card)
+            # 连接服务商添加/编辑信号：设置页内切换，不弹全局卡（对齐 codefox 一页式）
+            self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_inline)
+            self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_inline)
+            self._settings_popup.providerInlineLeaveRequested.connect(self._close_inline_provider_view)
             # 连接 Hook 添加/编辑信号（#39b）：hooks 页懒构造（主卡构造期
             # hookListCard=None），改连主卡转发信号（永存在）；卡片在
             # _build_hooks_page 构建时把自身信号转发到主卡——懒态不炸 + 进页后链路接通
@@ -563,8 +568,12 @@ class GlobalCardController:
             is_new=False,
         )
 
-    def _on_provider_edit_saved(self, provider_name: str, provider_info: dict, is_new: bool = False):
-        """服务商编辑保存后的回调（全局配置落盘 + 广播所有窗口刷新）"""
+    def _persist_provider_edit(self, provider_name: str, provider_info: dict, is_new: bool) -> tuple[bool, str]:
+        """供应商保存落盘与 config_id 迁移（全局卡与页内编辑共用）。
+
+        返回 (是否保存成功, 新 config_id)。配置冲突时弹窗并返回 False，
+        调用方保持当前编辑态不关闭。
+        """
         saved_providers = copy.deepcopy(self.cfg.llm_saved_providers.value) or {}
         from app.core.modelmeta.provider_profile import ProviderConfigCollision, apply_provider_save
 
@@ -589,7 +598,7 @@ class GlobalCardController:
                 parent=self._tab_manager,
             )
             _dialog.exec_()
-            return
+            return False, ""
 
         self.cfg.set(self.cfg.llm_saved_providers, saved_providers, save=True)
 
@@ -606,11 +615,10 @@ class GlobalCardController:
                         win._current_provider_name = new_config_id
                 except Exception:
                     pass
+        return True, str(new_config_id or "")
 
-        # 隐藏服务商卡（同步移除 replace tab），显示设置卡
-        self._close_edit_card("provider_picker")
-
-        # 模型选择卡片数据将在下次打开时自动刷新
+    def _refresh_after_provider_save(self, provider_name: str) -> None:
+        """模型选择卡片数据将在下次打开时自动刷新，并提示保存成功。"""
         for win in self._all_windows():
             try:
                 win._load_model_configs()
@@ -626,6 +634,129 @@ class GlobalCardController:
             duration=2000,
             position=InfoBarPosition.BOTTOM,
         )
+
+    def _on_provider_edit_saved(self, provider_name: str, provider_info: dict, is_new: bool = False):
+        """服务商编辑保存后的回调（全局卡路径）。"""
+        ok, _new_id = self._persist_provider_edit(provider_name, provider_info, is_new)
+        if not ok:
+            return
+        # 隐藏服务商卡（同步移除 replace tab），显示设置卡
+        self._close_edit_card("provider_picker")
+        self._refresh_after_provider_save(provider_name)
+
+    # ── 设置页内供应商配置（单页切换，对齐 codefox）──────────────
+
+    def _provider_inline_card(self):
+        card = self.__dict__.get("_settings_popup")
+        if card is None or not hasattr(card, "begin_provider_inline"):
+            return None
+        return card
+
+    def _close_inline_provider_view(self, *, refresh: bool = False) -> None:
+        """关闭页内添加/编辑视图，回到供应商列表（丢弃未保存修改）。"""
+        self._inline_provider_mode = ""
+        self._inline_provider_is_new = False
+        card = self._provider_inline_card()
+        if card is not None:
+            card.end_provider_inline(refresh=bool(refresh))
+
+    def _show_provider_add_inline(self):
+        """供应商页内添加：先在页内显示供应商卡片墙，选中后切编辑表单。"""
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        self._inline_provider_mode = "picker"
+        self._inline_provider_is_new = True
+        host = card.begin_provider_inline(
+            "添加供应商", on_back=self._close_inline_provider_view, on_save=None
+        )
+        if host is None:
+            return
+        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+
+        picker = ProviderPickerCard(host.content)
+        picker.providerPicked.connect(self._inline_provider_choose_preset)
+        picker.customPicked.connect(self._inline_provider_choose_custom)
+        card.set_provider_inline_content(picker)
+
+    def _inline_provider_choose_preset(self, provider_name: str):
+        self._enter_inline_provider_edit(
+            title=f"添加: {provider_name}",
+            provider_name="",
+            provider_info={},
+            is_new=True,
+            preset_provider=provider_name,
+        )
+
+    def _inline_provider_choose_custom(self):
+        self._enter_inline_provider_edit(
+            title="添加供应商",
+            provider_name="",
+            provider_info={},
+            is_new=True,
+            preset_provider="",
+        )
+
+    def _show_provider_edit_inline(self, config_id: str, provider_info: dict):
+        """供应商页内编辑：直接进入页内编辑表单（含模型表）。"""
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        info = dict(provider_info or {})
+        display_name = info.get("name", "") or info.get("provider_name", config_id)
+        if "provider_name" not in info:
+            info["provider_name"] = display_name
+        self._enter_inline_provider_edit(
+            title=f"编辑: {display_name}",
+            provider_name=info["provider_name"],
+            provider_info=info,
+            is_new=False,
+        )
+
+    def _enter_inline_provider_edit(
+        self,
+        *,
+        title: str,
+        provider_name: str,
+        provider_info: dict,
+        is_new: bool,
+        preset_provider: str = "",
+    ):
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        host = card.provider_inline_host()
+        if host is None:
+            return
+        from app.widgets.cards.settings.provider_edit_web_card import ProviderEditWebCard
+
+        form = ProviderEditWebCard(
+            provider_name=provider_name,
+            provider_info=provider_info,
+            is_new=is_new,
+            parent=host.content,
+            preset_provider=preset_provider,
+        )
+        form.saved.connect(
+            lambda name, info, _is_new=is_new: self._on_inline_provider_edit_saved(name, info, _is_new)
+        )
+        form.closed.connect(self._close_inline_provider_view)
+        self._inline_provider_mode = "edit"
+        self._inline_provider_is_new = bool(is_new)
+        card.begin_provider_inline(
+            title,
+            on_back=self._close_inline_provider_view,
+            on_save=form._on_save,
+        )
+        card.set_provider_inline_content(form)
+
+    def _on_inline_provider_edit_saved(self, provider_name: str, provider_info: dict, is_new: bool):
+        ok, _new_id = self._persist_provider_edit(provider_name, provider_info, is_new)
+        if not ok:
+            return
+        # 保存后留在设置页供应商列表；列表下次唤醒时自动刷新
+        self._close_inline_provider_view(refresh=True)
+        self._refresh_after_provider_save(provider_name)
 
     def _on_provider_edit_closed(self):
         """服务商表单取消后的回调（表单内「取消」钮 → 关整张卡回设置卡）"""

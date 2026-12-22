@@ -900,6 +900,144 @@ class _McpListBridge(QObject):
                     pass
 
 
+class _ProviderInlineHost(QWidget):
+    """供应商设置页内的二级视图容器（列表 ↔ 供应商卡片墙 ↔ 编辑/模型表）。
+
+    对齐 codefox 的一页式供应商配置：所有添加/编辑操作都在设置卡当前页内
+    切换，不弹全局卡，也不离开设置页。页头含返回/标题/保存，内容区由控制器
+    按视图塞入卡片墙或编辑表单。
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._on_back = None
+        self._on_save = None
+        self.setObjectName("providerInlineHost")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 2, 6, 8)
+        layout.setSpacing(0)
+
+        self._header = QWidget(self)
+        self._header.setStyleSheet("background: transparent;")
+        head = QHBoxLayout(self._header)
+        head.setContentsMargins(0, 2, 0, 10)
+        head.setSpacing(8)
+
+        self.back_btn = QToolButton(self._header)
+        self.back_btn.setObjectName("providerInlineBack")
+        self.back_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.back_btn.setIcon(AppIcon.RETURN.qicon())
+        self.back_btn.setIconSize(QSize(15, 15))
+        self.back_btn.setText("返回供应商")
+        self.back_btn.setCursor(Qt.PointingHandCursor)
+        self.back_btn.setFixedHeight(30)
+        self.back_btn.clicked.connect(self._handle_back)
+        head.addWidget(self.back_btn, 0)
+
+        self.title_label = QLabel(self._header)
+        self.title_label.setObjectName("providerInlineTitle")
+        head.addWidget(self.title_label, 0)
+        head.addStretch(1)
+
+        self.save_btn = QToolButton(self._header)
+        self.save_btn.setObjectName("providerInlineSave")
+        self.save_btn.setText("保存")
+        self.save_btn.setCursor(Qt.PointingHandCursor)
+        self.save_btn.setFixedHeight(30)
+        self.save_btn.setMinimumWidth(68)
+        self.save_btn.clicked.connect(self._handle_save)
+        head.addWidget(self.save_btn, 0)
+        layout.addWidget(self._header)
+
+        self.content = QWidget(self)
+        self.content.setObjectName("providerInlineContent")
+        self._content_layout = QVBoxLayout(self.content)
+        self._content_layout.setContentsMargins(0, 0, 0, 0)
+        self._content_layout.setSpacing(0)
+        layout.addWidget(self.content, 0)
+
+        self.save_btn.hide()
+        self.refresh_style()
+
+    def _handle_back(self) -> None:
+        cb = self._on_back
+        if callable(cb):
+            cb()
+
+    def _handle_save(self) -> None:
+        cb = self._on_save
+        if callable(cb):
+            cb()
+
+    def set_header(self, title: str, *, on_back=None, on_save=None) -> None:
+        self._on_back = on_back
+        self._on_save = on_save
+        self.title_label.setText(str(title or ""))
+        self.back_btn.setVisible(callable(on_back))
+        self.save_btn.setVisible(callable(on_save))
+
+    def set_content(self, widget) -> None:
+        self.clear_content()
+        if widget is None:
+            return
+        widget.setParent(self.content)
+        self._content_layout.addWidget(widget, 0)
+        widget.show()
+
+    def clear_content(self) -> None:
+        while self._content_layout.count():
+            item = self._content_layout.takeAt(0)
+            w = item.widget()
+            if w is None:
+                continue
+            dispose = getattr(w, "dispose", None)
+            if callable(dispose):
+                try:
+                    dispose()
+                except Exception:  # noqa: BLE001 - 析构路径不阻断替换
+                    pass
+            w.hide()
+            w.deleteLater()
+
+    def refresh_style(self) -> None:
+        from app.utils.design_tokens import readable_text_on, set_style_sheet_if_changed
+
+        accent = getattr(Colors, "TEXT_ACCENT", "#f59e0b")
+        save_fg = readable_text_on(accent, getattr(Colors, "BUTTON_TEXT_ON_ACCENT", None))
+        qss = f"""
+        QWidget#providerInlineHost, QWidget#providerInlineContent {{ background: transparent; }}
+        QToolButton#providerInlineBack {{
+            border: none;
+            background: transparent;
+            color: {Colors.TEXT_SECONDARY};
+            padding: 0 4px;
+            {font_size_css(13)}
+            font-weight: 500;
+        }}
+        QToolButton#providerInlineBack:hover {{ color: {Colors.TEXT_PRIMARY}; }}
+        QLabel#providerInlineTitle {{
+            color: {Colors.TEXT_PRIMARY};
+            {font_size_css(15)}
+            font-weight: 600;
+            padding-left: 4px;
+        }}
+        QToolButton#providerInlineSave {{
+            border: 1px solid {accent};
+            border-radius: 7px;
+            background: {accent};
+            color: {save_fg};
+            padding: 0 14px;
+            {font_size_css(13)}
+            font-weight: 600;
+        }}
+        QToolButton#providerInlineSave:hover {{
+            background: transparent;
+            color: {accent};
+        }}
+        """
+        set_style_sheet_if_changed(self, qss)
+
+
 class _ProviderListBridge(QObject):
     """供应商列表迁 Servo 后的逻辑层
 
@@ -2283,6 +2421,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     showEditHookCard = pyqtSignal(str, dict)
     hooksChanged = pyqtSignal()
     hookToggled = pyqtSignal(str, bool)
+    # 离开供应商页/重新显示设置卡时通知控制器清理页内编辑态
+    providerInlineLeaveRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2410,6 +2550,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             parent=self,
         )
         provider_layout.addWidget(self.providerWebSection)
+        # 页内二级视图（添加/编辑/模型表），默认隐藏；进入后与列表互斥显示
+        self._provider_inline_active = False
+        self._provider_inline_host = _ProviderInlineHost(self)
+        self._provider_inline_host.setVisible(False)
+        provider_layout.addWidget(self._provider_inline_host)
         provider_layout.addStretch(1)
 
         # ════ Hooks 页 ════
@@ -2473,6 +2618,58 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _provider_bridge(self):
         bridge = self.__dict__.get("llmProviderCard")
         return bridge if isinstance(bridge, _ProviderListBridge) else None
+
+    # ── 页内供应商视图（列表 ↔ 添加/编辑/模型表，一页完成）──────────
+
+    def begin_provider_inline(self, title: str, *, on_back=None, on_save=None):
+        """切到供应商页内二级视图：隐藏列表，显示页头+内容区。"""
+        host = self.__dict__.get("_provider_inline_host")
+        if host is None:
+            return None
+        web = self.__dict__.get("providerWebSection")
+        if web is not None:
+            web.hide()
+        host.set_header(title, on_back=on_back, on_save=on_save)
+        host.setVisible(True)
+        self._provider_inline_active = True
+        self._scroll_provider_page_to_top()
+        return host
+
+    def provider_inline_host(self):
+        return self.__dict__.get("_provider_inline_host")
+
+    def set_provider_inline_content(self, widget) -> None:
+        host = self.__dict__.get("_provider_inline_host")
+        if host is not None:
+            host.set_content(widget)
+
+    def end_provider_inline(self, *, refresh: bool = False) -> None:
+        """退出页内二级视图，回到供应商列表。"""
+        host = self.__dict__.get("_provider_inline_host")
+        if host is not None:
+            host.clear_content()
+            host.set_header("", on_back=None, on_save=None)
+            host.hide()
+        self._provider_inline_active = False
+        web = self.__dict__.get("providerWebSection")
+        if web is not None:
+            web.show()
+        if refresh:
+            bridge = self.__dict__.get("llmProviderCard")
+            if bridge is not None:
+                bridge._refresh_items()
+        self._scroll_provider_page_to_top()
+
+    def is_provider_inline_active(self) -> bool:
+        return bool(self.__dict__.get("_provider_inline_active"))
+
+    def _scroll_provider_page_to_top(self) -> None:
+        layout_map = self.__dict__.get("_page_widgets")
+        page = layout_map.get("provider") if isinstance(layout_map, dict) else None
+        if isinstance(page, QScrollArea):
+            bar = page.verticalScrollBar()
+            if bar is not None:
+                bar.setValue(0)
 
     def _provider_schema(self) -> dict:
         from app.core.modelmeta.provider_profile import resolve_capability_type
@@ -4737,6 +4934,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return
         if tab_id not in self._nav_buttons or self._current_tab == tab_id:
             return
+        if (
+            self.__dict__.get("_current_tab") == "provider"
+            and tab_id != "provider"
+            and self.__dict__.get("_provider_inline_active")
+        ):
+            self.providerInlineLeaveRequested.emit()
+            if self.__dict__.get("_provider_inline_active"):
+                self.end_provider_inline(refresh=False)
         self._current_tab = tab_id
         self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
         if tab_id == "appearance":
@@ -5513,6 +5718,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 web_page.refresh_style()
             except Exception as e:  # noqa: BLE001 - 视图已销毁/进程重启中
                 logger.warning(f"[LLMSettingsCard] Web 区块刷新失败: {e}")
+        host = self.__dict__.get("_provider_inline_host")
+        if host is not None:
+            try:
+                host.refresh_style()
+            except RuntimeError:
+                pass
 
     def _on_close(self):
         self.setVisible(False)
@@ -5805,6 +6016,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "_theme_needs_refresh", False):
             self._theme_needs_refresh = False
             self._refresh_appearance_from_config()
+        if self.__dict__.get("_provider_inline_active"):
+            self.providerInlineLeaveRequested.emit()
+            if self.__dict__.get("_provider_inline_active"):
+                self.end_provider_inline(refresh=False)
         if hasattr(self, "llmProviderCard"):
             self.llmProviderCard._refresh_items()
         # 订阅热重载广播（放这里而非 __init__：避免过早拉起 PluginHostService，

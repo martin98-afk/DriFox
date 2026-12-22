@@ -496,16 +496,120 @@ def _window_list(host: Any):
 
 
 def _question_control(host: Any, ctx: Any):
-    """提问卡控制面：订阅生命周期 / 读快照 / 代答 / 倒计时。
+    """提问控制面：订阅生命周期 / 读快照 / 代答 / 倒计时。
 
-    只暴露提问交互所需的四件事，插件据此自行实现超时策略（跳过 / AI 代答 /
-    不限时）。订阅随插件卸载自动退订（registry.track_subscription）。
+    会话级寻址：后台会话（未在窗口弹卡的会话）同样可读挂起快照、提交答案；
+    倒计时只作用于当前窗口正在显示的提问卡。订阅随插件卸载自动退订。
 
     value_style=value：provider 直接返回 facade dict（不是需要再调一次的工厂），
     调用侧 ``pool["question.control"]["answer"](...)``。
     """
     real = host if host is not None else _resolve_active_host(None)
     signal = _QuestionSignal(real)
+
+    def _alive_windows():
+        out = []
+        try:
+            tm = _resolve_tab_window()
+            for win in getattr(tm, "_windows", None) or []:
+                if win not in out:
+                    out.append(win)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from app.core.infra.window_registry import alive_window_instances
+
+            for win in alive_window_instances():
+                if win not in out:
+                    out.append(win)
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    def _window_session_id(win) -> str:
+        if win is None:
+            return ""
+        try:
+            sid = str(getattr(getattr(win, "backend", None), "_ui_session_id", "") or "")
+            if sid:
+                return sid
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            sid = str(getattr(win, "_current_session_id", "") or "")
+            if sid:
+                return sid
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            sess = win.session_manager.get_current_session()
+            return str(getattr(sess, "session_id", "") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _window_has_session(win, session_id: str) -> bool:
+        sid = str(session_id or "")
+        if not sid or win is None:
+            return False
+        if _window_session_id(win) == sid:
+            return True
+        try:
+            backend = getattr(win, "backend", None)
+            if backend is not None:
+                getter = getattr(backend, "_session_by_id", None)
+                if callable(getter) and getter(sid) is not None:
+                    return True
+                runner_of = getattr(backend, "session_runner", None)
+                if callable(runner_of) and runner_of(sid) is not None:
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            for s in win.session_manager.get_all_sessions() or []:
+                if str(getattr(s, "session_id", "") or "") == sid:
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _resolve_target(window_id="", session_id=""):
+        wid = str(window_id or "").strip()
+        sid = str(session_id or "").strip()
+        if wid:
+            if not sid:
+                return _resolve_window_by_id(wid)
+            target = _live_session(wid, sid)
+            if target is not None:
+                return target
+            # 兜底：会话不在 SessionManager 当前列表但由该窗口 backend 承载
+            target = _resolve_window_by_id(wid)
+            return target if _window_has_session(target, sid) else None
+        if sid:
+            if _window_session_id(real) == sid or _window_has_session(real, sid):
+                return real
+            for win in _alive_windows():
+                if _window_session_id(win) == sid:
+                    return win
+            for win in _alive_windows():
+                if _window_has_session(win, sid):
+                    return win
+            return None
+        return real
+
+    def _pending_question(target, session_id: str) -> dict:
+        sid = str(session_id or "")
+        backend = getattr(target, "backend", None) if target is not None else None
+        getter = getattr(backend, "session_snapshot", None) if backend is not None else None
+        if not sid or not callable(getter):
+            return {}
+        try:
+            snap = getter(sid) or {}
+        except Exception:  # noqa: BLE001
+            return {}
+        pending = snap.get("pending") or {}
+        if str(pending.get("type") or "") != "question_requested":
+            return {}
+        return pending
 
     def subscribe(callback):
         if real is None or not hasattr(real, "question_control_subscribe"):
@@ -516,22 +620,67 @@ def _question_control(host: Any, ctx: Any):
         return True
 
     def snapshot(window_id="", session_id="") -> dict:
-        target = _live_session(window_id, session_id) if window_id or session_id else real
-        return dict(target.question_control_snapshot() or {}) if target is not None else {}
+        target = _resolve_target(window_id, session_id) if (window_id or session_id) else real
+        if target is None:
+            return {}
+        fn = getattr(target, "question_control_snapshot", None)
+        if not callable(fn):
+            return {}
+        sid = str(session_id or "")
+        try:
+            snap = fn(sid) if sid else fn()
+        except TypeError:
+            snap = fn()
+        except Exception:  # noqa: BLE001
+            return {}
+        return dict(snap or {})
 
     def answer(text: str, *, window_id="", session_id="", call_id="") -> bool:
+        if not (window_id or session_id or call_id):
+            return bool(real.question_control_answer(str(text or ""))) if real is not None else False
+        target = _resolve_target(window_id, session_id)
+        if target is None:
+            return False
+        payload = str(text or "")
+        card_id = str(getattr(target, "_question_tool_call_id", "") or "")
+        if call_id and card_id and card_id == call_id:
+            return bool(target.question_control_answer(payload))
+        # 后台会话（或当前会话未弹卡）：按服务挂起载荷校验身份后按会话提交
+        sid = str(session_id or "")
+        if sid:
+            pending = _pending_question(target, sid)
+            if pending and call_id and str(pending.get("call_id") or "") == call_id:
+                try:
+                    return bool(target.question_control_answer(payload, session_id=sid))
+                except Exception:  # noqa: BLE001
+                    return False
+        return False
+
+    def countdown(seconds: int, *, session_id="", window_id="") -> bool:
         target = real
-        if window_id or session_id or call_id:
-            target = _live_session(window_id, session_id)
-            if not target or not call_id or target._question_tool_call_id != call_id:
+        sid = str(session_id or "")
+        if session_id or window_id:
+            target = _resolve_target(window_id, session_id)
+            if target is None:
                 return False
-        return bool(target.question_control_answer(str(text or ""))) if target is not None else False
+            if sid and _window_session_id(target) not in ("", sid):
+                return False
+            if sid and not str(getattr(target, "_question_tool_call_id", "") or ""):
+                return False
+        return bool(target.question_control_countdown(int(seconds or 0))) if target is not None else False
 
-    def countdown(seconds: int) -> bool:
-        return bool(real.question_control_countdown(int(seconds or 0))) if real is not None else False
-
-    def stop_countdown() -> bool:
-        return bool(real.question_control_stop_countdown()) if real is not None else False
+    def stop_countdown(*, session_id="", window_id="") -> bool:
+        target = real
+        sid = str(session_id or "")
+        if session_id or window_id:
+            target = _resolve_target(window_id, session_id)
+            if target is None:
+                return False
+            if sid and _window_session_id(target) not in ("", sid):
+                return False
+            if sid and not str(getattr(target, "_question_tool_call_id", "") or ""):
+                return False
+        return bool(target.question_control_stop_countdown()) if target is not None else False
 
     def unsubscribe(callback) -> bool:
         try:

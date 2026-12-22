@@ -268,6 +268,9 @@ class ChatBackend(QObject):
     # 会话相关
     # 当前 UI 绑定会话的统一服务事件（跨线程 emit，宿主用 QueuedConnection 在主线程刷新 UI）
     ui_session_event = pyqtSignal(str, object)
+    # 任意会话（含后台）的提问生命周期事件：session_id, {"event": "asked"/"closed", ...}
+    # 跨线程 emit，Qt 自动排队投回主线程（提问超时控制器据此对后台会话计时）
+    service_question_event = pyqtSignal(str, object)
     session_created = pyqtSignal(str)  # session_id
     session_changed = pyqtSignal(str)  # session_id
     session_deleted = pyqtSignal(int)  # index
@@ -1125,10 +1128,35 @@ class ChatBackend(QObject):
                 self._service.remove_release_hook(self._on_service_release_runtime)
             except Exception:
                 pass
+            try:
+                self._service.remove_question_listener(self._on_service_question_event)
+            except Exception:
+                pass
         self._service = svc
         if hasattr(svc, "add_release_hook"):
             svc.add_release_hook(self._on_service_release_runtime)
+        try:
+            add_question_listener = getattr(svc, "add_question_listener", None)
+            if callable(add_question_listener):
+                add_question_listener(self._on_service_question_event)
+        except Exception:
+            pass
         return svc
+
+    def _on_service_question_event(self, session_id: str, event: str, data: dict) -> None:
+        """会话级提问生命周期（含后台会话）→ Qt 信号，由窗口转给 question.control 订阅者。"""
+        try:
+            sid = str(session_id or "")
+            if not sid:
+                return
+            if sid not in self._session_runners and sid != self._ui_session_id:
+                return
+            payload = dict(data or {})
+            payload["event"] = str(event or "")
+            payload.setdefault("session_id", sid)
+            self.service_question_event.emit(sid, payload)
+        except Exception as exc:  # noqa: BLE001 - 监听转发失败不得打断服务分发
+            logger.debug(f"[ChatBackend] 会话提问事件转发失败 {str(session_id)[:8]}: {exc}")
 
     def _service_instance(self):
         if self._service is None:
@@ -2417,6 +2445,10 @@ class ChatBackend(QObject):
                 self._service.remove_release_hook(self._on_service_release_runtime)
             except Exception:
                 pass
+            try:
+                self._service.remove_question_listener(self._on_service_question_event)
+            except Exception:
+                pass
             self._service = None
 
         # 2. 清理 ToolExecutor 窗口独有状态（共享 BuiltinTools 不碰）
@@ -2563,19 +2595,36 @@ class ChatBackend(QObject):
         self._publish_service_decision(tool_call_id, decision == "allow")
         return True
 
-    def provide_question_answer(self, answer: str):
-        """提供问题答案"""
-        engine = self._ui_target_engine()
-        if engine:
-            engine.provide_question_answer(answer)
-            try:
-                sid = self._ui_session_id or self._service_session_id()
-                if sid:
-                    from app.core.conversation.service import ConversationService
+    def _engine_for_session(self, session_id: str):
+        """按会话取引擎：当前 UI 会话走 UI 目标引擎，其余（含后台会话）走 runner 引擎。"""
+        sid = str(session_id or "")
+        if not sid or sid == self._ui_session_id:
+            return self._ui_target_engine()
+        runner = self._session_runners.get(sid)
+        return getattr(runner, "engine", None) if runner is not None else None
 
-                    ConversationService.get_instance().publish(sid, ev.QUESTION_ANSWERED, {"answer": str(answer or "")})
-            except Exception as exc:
-                logger.debug(f"[ChatBackend] 问答事件发布失败: {exc}")
+    def provide_question_answer(self, answer: str, session_id: str = ""):
+        """提供问题答案；session_id 非空时定向到该会话（后台会话超时代答/跳过）。"""
+        sid = str(session_id or "")
+        if sid:
+            engine = self._engine_for_session(sid)
+        else:
+            engine = self._ui_target_engine()
+        if engine is None:
+            logger.debug(f"[Question] 答案未送达：会话引擎未就绪 session={sid[:8] or 'ui'}")
+            return False
+        engine.provide_question_answer(answer)
+        try:
+            publish_sid = sid or self._ui_session_id or self._service_session_id()
+            if publish_sid:
+                from app.core.conversation.service import ConversationService
+
+                ConversationService.get_instance().publish(
+                    publish_sid, ev.QUESTION_ANSWERED, {"answer": str(answer or "")}
+                )
+        except Exception as exc:
+            logger.debug(f"[ChatBackend] 问答事件发布失败: {exc}")
+        return True
 
     def withdraw_interject(self, text: str, *, turn_id: str | None = None) -> int:
         """从 hook 队列摘除尚未被 worker 消费的插话（撤回/删除幽灵插话卡）

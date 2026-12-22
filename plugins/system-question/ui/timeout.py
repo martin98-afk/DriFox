@@ -11,12 +11,13 @@
 --------
 - QTimer 只能在主线程创建/销毁（start/stop 由 register_ui/unload_ui 调用）；
 - AI 代答的模型调用在后台线程执行，结果经 ``_aiResult`` 信号回主线程再提交答案；
-- 订阅按窗口惰性建立（tick 每秒扫一次窗口表），窗口关闭即释放。
+- 订阅按窗口惰性建立（tick 每秒扫一次窗口表），窗口消失只丢订阅，不丢会话计时。
 
 计时口径
 --------
-每题独立计时：``asked`` 与 ``page`` 事件都会重置当前窗口的截止时间，
-与提问卡翻页语义一致。
+按会话维护；起点是提问发生时刻（服务侧 `asked_at`，单调时钟），
+后台会话提问也立即计时；切回前台重建卡只按剩余秒数刷新倒计时。
+`page`（翻页）重置该会话截止时间；同 `tool_call_id` 的重复 `asked` 不重置。
 """
 
 from __future__ import annotations
@@ -33,10 +34,11 @@ _CONFIG_PLUGIN = "system-question"
 
 
 class _WindowSession:
-    """单窗口的订阅与计时状态。"""
+    """单会话的提问挂起与订阅/计时状态（会话级；session_id 为键）。"""
 
-    def __init__(self, window_id: str, pool: Any):
-        self.window_id = window_id
+    def __init__(self, session_id: str, pool: Any, window_id: str = ""):
+        self.session_id = session_id
+        self.window_id = window_id or session_id
         self.pool = pool
         self.callback = None
         self.deadline: Optional[float] = None
@@ -49,13 +51,15 @@ class _WindowSession:
 class QuestionTimeoutController(QObject):
     """提问超时控制器（模块级单例，见 get_controller/create_controller）。"""
 
-    # (window_id, 答案文本)；答案文本为空表示 AI 代答失败（调用方按跳过处理）
+    # (session_id, 答案文本)；答案文本为空表示 AI 代答失败（调用方按跳过处理）
     _aiResult = pyqtSignal(str, str)
 
     def __init__(self) -> None:
         super().__init__()
         self._timer: Optional[QTimer] = None
         self._sessions: Dict[str, _WindowSession] = {}
+        self._subscribed_windows: Dict[str, Dict[str, Any]] = {}
+        self._active_pool: Any = None
         self._ai_pending: set = set()
         self._aiResult.connect(self._on_ai_result)
 
@@ -75,9 +79,16 @@ class QuestionTimeoutController(QObject):
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
-        for session in list(self._sessions.values()):
-            self._release_session(session)
-        self._sessions.clear()
+        for session in list((self.__dict__.get("_sessions") or {}).values()):
+            self._safe_api(session, "stop_countdown", session_id=session.session_id)
+        (self.__dict__.get("_sessions") or {}).clear()
+        for record in list((self.__dict__.get("_subscribed_windows") or {}).values()):
+            try:
+                record["api"]["unsubscribe"](record["callback"])
+            except Exception:  # noqa: BLE001 - 窗口销毁中静默
+                pass
+        (self.__dict__.get("_subscribed_windows") or {}).clear()
+        self._active_pool = None
         self._ai_pending.clear()
 
     # ── 窗口订阅 ──
@@ -95,17 +106,27 @@ class QuestionTimeoutController(QObject):
             return {}
 
     def _ensure_subscriptions(self) -> None:
-        windows = self._windows()
-        for window_id in list(self._sessions):
+        """确保每个对话窗口有一条 question.control 订阅（会话级事件经此下发）。
+
+        窗口消失只丢订阅记录，不丢会话计时状态：切走/窗口关闭时后台会话的
+        提问仍在挂起，超时仍要按提问发生时刻触发。
+        """
+        windows = {str(k): v for k, v in (self._windows() or {}).items()}
+        subs = self.__dict__.setdefault("_subscribed_windows", {})
+        for window_id in list(subs):
             if window_id not in windows:
-                self._release_session(self._sessions.pop(window_id))
+                record = subs.pop(window_id, None)
+                try:
+                    if record is not None:
+                        record["api"]["unsubscribe"](record["callback"])
+                except Exception:  # noqa: BLE001 - 窗口销毁中静默
+                    pass
         for window_id, widget in windows.items():
-            window_id = str(window_id)
-            if window_id in self._sessions:
+            if window_id in subs:
                 continue
             # 全局卡片宿主（__global__ 容器等）不是对话窗口，没有提问控制能力。
-            # 直接订阅会在 provider 抛 RuntimeError，且订阅失败不登记 session，
-            # 于是下一秒重复尝试、WARNING 每秒刷屏。按能力方法预检，跳过这类宿主。
+            # 直接订阅会在 provider 抛 RuntimeError，且订阅失败不登记，于是下一秒
+            # 重复尝试、WARNING 每秒刷屏。按能力方法预检，跳过这类宿主。
             # 析构中的 PyQt 包装对象 hasattr 可能抛 RuntimeError，一并吞掉跳过。
             try:
                 capable = hasattr(widget, "question_control_subscribe")
@@ -116,10 +137,9 @@ class QuestionTimeoutController(QObject):
             pool = self._build_pool(widget)
             if pool is None or "question.control" not in pool:
                 continue
-            session = _WindowSession(window_id, pool)
 
-            def _callback(event: str, payload: dict, _sid: str = window_id) -> None:
-                self._on_question_event(_sid, event, payload)
+            def _callback(event: str, payload: dict, _wid: str = window_id) -> None:
+                self._on_question_event(_wid, event, payload)
 
             try:
                 api = pool["question.control"]
@@ -128,9 +148,19 @@ class QuestionTimeoutController(QObject):
             except Exception as e:  # noqa: BLE001 - 单窗口订阅失败不影响其余
                 logger.warning(f"[system-question] 订阅提问事件失败（{window_id}）: {e}")
                 continue
-            session.callback = _callback
-            self._sessions[window_id] = session
-            logger.debug(f"[system-question] 已订阅窗口 {window_id} 的提问事件")
+            subs[window_id] = {"pool": pool, "api": api, "callback": _callback}
+            self._active_pool = pool
+            logger.debug(f"[system-question] 已订阅窗口 {window_id} 的会话级提问事件")
+
+    def _pool_for(self, window_id: str) -> Any:
+        subs = self.__dict__.get("_subscribed_windows") or {}
+        record = subs.get(str(window_id or ""))
+        if record is not None:
+            return record.get("pool")
+        if subs:
+            first = next(iter(subs.values()), None)
+            return first.get("pool") if first else None
+        return self.__dict__.get("_active_pool")
 
     @staticmethod
     def _build_pool(widget: Any) -> Any:
@@ -141,19 +171,6 @@ class QuestionTimeoutController(QObject):
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[system-question] 能力池构建失败: {e}")
             return None
-
-    def _release_session(self, session: Optional[_WindowSession]) -> None:
-        if session is None:
-            return
-        try:
-            api = session.pool["question.control"]
-            api["stop_countdown"]()
-            if session.callback is not None:
-                api["unsubscribe"](session.callback)
-        except Exception:  # noqa: BLE001 - 窗口销毁中静默
-            pass
-        session.deadline = None
-        session.callback = None
 
     # ── 配置 ──
 
@@ -186,43 +203,70 @@ class QuestionTimeoutController(QObject):
     # ── 事件 ──
 
     def _on_question_event(self, window_id: str, event: str, payload: dict) -> None:
-        session = self._sessions.get(window_id)
-        if session is None:
+        payload = dict(payload or {})
+        sid = str(payload.get("session_id") or window_id or "")
+        if not sid:
             return
+        sessions = self.__dict__.setdefault("_sessions", {})
+        session = sessions.get(sid)
+        if session is None:
+            if event != "asked":
+                return
+            pool = self._pool_for(window_id)
+            if pool is None:
+                return
+            session = _WindowSession(sid, pool, window_id=str(payload.get("window_id") or window_id or ""))
+            sessions[sid] = session
+        else:
+            pool = self._pool_for(window_id)
+            if pool is not None:
+                session.pool = pool
         if event == "asked":
+            call_id = str(payload.get("tool_call_id") or payload.get("call_id") or "")
+            if call_id and session.tool_call_id == call_id and session.deadline is not None:
+                # 同一提问的重复通知（服务事件 + 切回重建卡）：不重置截止时间，
+                # 只刷新前台卡倒计时剩余秒数（切回前台后从提问发生时刻继续算）。
+                remaining = session.deadline - time.monotonic()
+                if remaining > 0:
+                    self._safe_api(session, "countdown", int(remaining + 0.999), session_id=sid)
+                return
             policy = self._read_policy(session.pool)
             session.action = policy["action"]
             session.sec = policy["sec"]
             session.model_query = policy["model"]
-            session.tool_call_id = str(payload.get("tool_call_id") or "")
+            session.tool_call_id = call_id
             if session.action == "none":
                 session.deadline = None
-                self._safe_api(session, "stop_countdown")
+                self._safe_api(session, "stop_countdown", session_id=sid)
                 return
-            self._arm(session)
+            # 计时起点 = 提问发生时刻（服务侧记录）；无该字段（旧路径）才回退当前时刻
+            asked_at = payload.get("asked_at")
+            base = float(asked_at) if isinstance(asked_at, (int, float)) else time.monotonic()
+            session.deadline = base + float(session.sec)
+            remaining = session.deadline - time.monotonic()
+            if remaining > 0:
+                self._safe_api(session, "countdown", int(remaining + 0.999), session_id=sid)
             return
         if event == "page":
             # 每题独立计时：翻页重置
             if session.action != "none":
-                self._arm(session)
+                session.deadline = time.monotonic() + float(session.sec)
+                self._safe_api(session, "countdown", session.sec, session_id=sid)
             return
         if event == "closed":
             session.deadline = None
             session.tool_call_id = ""
             session.action = "none"  # 下一题的计时策略由新的 asked 事件重定
-            self._safe_api(session, "stop_countdown")
-
-    def _arm(self, session: _WindowSession) -> None:
-        session.deadline = time.monotonic() + float(session.sec)
-        self._safe_api(session, "countdown", session.sec)
+            self._safe_api(session, "stop_countdown", session_id=sid)
+            sessions.pop(sid, None)
 
     def _on_tick(self) -> None:
         self._ensure_subscriptions()
         now = time.monotonic()
-        for session in list(self._sessions.values()):
+        for session in list((self.__dict__.get("_sessions") or {}).values()):
             if session.deadline is None or now < session.deadline:
                 continue
-            session.deadline = None  # 先摘掉，防同一窗口重复触发
+            session.deadline = None  # 先摘掉，防同一会话重复触发
             self._fire_timeout(session)
 
     # ── 超时动作 ──
@@ -230,19 +274,22 @@ class QuestionTimeoutController(QObject):
     def _fire_timeout(self, session: _WindowSession) -> None:
         try:
             api = session.pool["question.control"]
-            snap = api["snapshot"]() or {}
+            snap = api["snapshot"](session_id=session.session_id) or {}
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[system-question] 读取提问快照失败（{session.window_id}）: {e}")
+            logger.warning(f"[system-question] 读取提问快照失败（{session.session_id}）: {e}")
             return
-        if not snap.get("tool_call_id"):
+        call_id = str(snap.get("tool_call_id") or "")
+        if not call_id:
             return  # 问题已被用户处理
+        if session.tool_call_id and call_id != session.tool_call_id:
+            return  # 快照属于别的提问（迟到事件）
         if session.action == "ai":
-            if session.window_id in self._ai_pending:
+            if session.session_id in self._ai_pending:
                 return
-            self._ai_pending.add(session.window_id)
+            self._ai_pending.add(session.session_id)
             threading.Thread(
                 target=self._run_ai_answer,
-                args=(session.window_id, snap, session.model_query, session.sec, session.pool),
+                args=(session.session_id, snap, session.model_query, session.sec, session.pool),
                 daemon=True,
             ).start()
             return
@@ -251,10 +298,14 @@ class QuestionTimeoutController(QObject):
 
     def _submit(self, session: _WindowSession, text: str) -> None:
         try:
-            session.pool["question.control"]["answer"](text)
+            ok = session.pool["question.control"]["answer"](
+                text, session_id=session.session_id, call_id=session.tool_call_id
+            )
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[system-question] 提交超时答案失败（{session.window_id}）: {e}")
+            logger.warning(f"[system-question] 提交超时答案失败（{session.session_id}）: {e}")
             return
+        if ok is False:
+            logger.debug(f"[system-question] 超时答案未送达（可能已处理）session={session.session_id[:8]}")
         session.tool_call_id = ""
 
     @staticmethod
@@ -273,25 +324,28 @@ class QuestionTimeoutController(QObject):
 
     # ── AI 代答 ──
 
-    def _run_ai_answer(self, window_id: str, snap: dict, model_query: str, sec: int, pool: Any) -> None:
+    def _run_ai_answer(self, session_id: str, snap: dict, model_query: str, sec: int, pool: Any) -> None:
         text = ""
         try:
-            text = self._ask_model(snap, model_query, pool)
+            text = self._ask_model(snap, model_query, pool, session_id=session_id)
         except Exception as e:  # noqa: BLE001 - 代答失败降级跳过
-            logger.warning(f"[system-question] AI 代答失败（{window_id}）: {e}")
+            logger.warning(f"[system-question] AI 代答失败（{session_id}）: {e}")
             text = ""
-        self._aiResult.emit(window_id, text)
+        self._aiResult.emit(session_id, text)
 
-    def _on_ai_result(self, window_id: str, text: str) -> None:
-        self._ai_pending.discard(window_id)
-        session = self._sessions.get(window_id)
+    def _on_ai_result(self, session_id: str, text: str) -> None:
+        self._ai_pending.discard(session_id)
+        sessions = self.__dict__.get("_sessions") or {}
+        session = sessions.get(session_id)
         if session is None or not session.tool_call_id:
-            return  # 窗口已关 / 用户已答 / 已被其它路径收尾
+            return  # 会话已关 / 用户已答 / 已被其它路径收尾
         try:
-            snap = session.pool["question.control"]["snapshot"]() or {}
+            snap = session.pool["question.control"]["snapshot"](session_id=session.session_id) or {}
         except Exception:  # noqa: BLE001
             return
         if not snap.get("tool_call_id"):
+            return
+        if session.tool_call_id and str(snap.get("tool_call_id")) != session.tool_call_id:
             return
         if not text:
             # 代答失败 → 退回跳过语义，保证主模型不会无限等
@@ -300,7 +354,7 @@ class QuestionTimeoutController(QObject):
         self._submit(session, self._build_ai_text(snap, text, session.sec))
 
     @staticmethod
-    def _build_context_block(pool: Any) -> str:
+    def _build_context_block(pool: Any, session_id: str = "") -> str:
         """会话上下文：最近一条用户消息（用户目标）+ 最近几条消息摘要。
 
         经 session.read 能力取（需 manifest 声明）；任何失败静默返回空串，
@@ -312,7 +366,11 @@ class QuestionTimeoutController(QObject):
             read = pool["session.read"]
             if not callable(read):
                 return ""
-            data = read() or {}
+            try:
+                data = read(session_id=session_id) if session_id else read()
+            except TypeError:
+                data = read()
+            data = data or {}
             msgs = [m for m in (data.get("messages") or []) if isinstance(m, dict)]
 
             def _text(m: dict) -> str:
@@ -348,7 +406,7 @@ class QuestionTimeoutController(QObject):
         except Exception:  # noqa: BLE001 - 上下文失败不阻断代答
             return ""
 
-    def _ask_model(self, snap: dict, model_query: str, pool: Any) -> str:
+    def _ask_model(self, snap: dict, model_query: str, pool: Any, session_id: str = "") -> str:
         """调模型为未答问题作答，返回模型原始输出（JSON 文本）。
 
         走宿主的 model.complete 能力：请求头（OpenCode 的 x-opencode-session、
@@ -380,7 +438,7 @@ class QuestionTimeoutController(QObject):
 
         prompt = (
             "你是桌面 AI 助手的代理。主 AI 向用户提了问题，用户超时未回答，请代用户给出最合理的回答。\n\n"
-            + self._build_context_block(pool)
+            + self._build_context_block(pool, session_id)
             + "待回答问题（index 为题目序号）：\n" + "\n".join(lines) + "\n\n"
             "输出格式（程序解析，必须严格遵守）：\n"
             '你的回复第一个字符必须是 {，最后一个字符必须是 }。\n'
@@ -388,7 +446,10 @@ class QuestionTimeoutController(QObject):
             "有选项时优先输出选项 label；answer 不超过 100 字；任何解释性文字都会导致解析失败。"
         )
 
-        return str(complete(prompt, model_query=model_query or "") or "")
+        try:
+            return str(complete(prompt, model_query=model_query or "", session_id=session_id) or "")
+        except TypeError:
+            return str(complete(prompt, model_query=model_query or "") or "")
 
     @staticmethod
     def _build_ai_text(snap: dict, raw: str, sec: int = 0) -> str:
@@ -426,10 +487,10 @@ class QuestionTimeoutController(QObject):
         return "\n---\n".join(parts)
 
     @staticmethod
-    def _safe_api(session: _WindowSession, name: str, *args) -> None:
+    def _safe_api(session: _WindowSession, name: str, *args, **kwargs) -> None:
         try:
             api = session.pool["question.control"]
-            api[name](*args)
+            api[name](*args, **kwargs)
         except Exception:  # noqa: BLE001
             pass
 

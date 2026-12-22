@@ -39,4 +39,9 @@ def build_document_parts(schema: dict) -> tuple:
         seen.add(module.NAME)
         styles.append(module.STYLE)
         scripts.append(module.SCRIPT)
+    # 供应商页的添加/编辑表单在同一个文档里动态渲染，复用 input/models 渲染器
+    if providers.NAME in seen and models.NAME not in seen:
+        seen.add(models.NAME)
+        styles.append(models.STYLE)
+        scripts.append(models.SCRIPT)
     return "\n".join(styles), "\n".join(scripts)
