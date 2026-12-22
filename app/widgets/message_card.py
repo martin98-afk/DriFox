@@ -47,6 +47,7 @@ from PyQt5.QtCore import (
     QElapsedTimer,
     QEvent,
     QObject,
+    QPointF,
     QSize,
     QThread,
     Qt,
@@ -58,7 +59,9 @@ from PyQt5.QtCore import (
 )
 from PyQt5.QtGui import (
     QColor,
+    QFont,
     QFontMetrics,
+    QPainter,
     QPixmap,
     QTextCharFormat,
     QTextCursor,
@@ -118,6 +121,7 @@ from app.widgets.flow_layout import FlowLayout
 from app.widgets.height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
 from app.widgets.height_commit_batch import write_viewer_height
 from app.widgets.inline_disclosure import InlinePanelSection
+from app.widgets.modules.identity_header import _qcolor
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
 from app.widgets.render_helpers import (
     _format_natural_preview,
@@ -490,6 +494,90 @@ class _SentAttachmentStrip(QWidget):
             self.setFixedHeight(height)
 
 
+class _WaitingIndicator(QWidget):
+    """等待首字指示器：三点呼吸动画 + 「等待响应 · Ns」。
+
+    纯 Qt 自绘，不走 WebEngine：等待期页面骨架尚未就绪，DOM 更新反而慢。
+    高度固定 40px，与 viewer 最小高度对齐，首个 chunk 到达后由卡片撤下。
+    """
+
+    _HEIGHT = 40
+    _DOT_R = 2.5
+    _DOT_GAP = 5.0
+    _DOT_LEAD = 12.0
+    _TEXT_GAP = 8.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._elapsed = 0.0
+        self._phase = 0.0
+        self._text_color = QColor("#888888")
+        self._dot_color = QColor("#888888")
+        self._timer = QTimer(self)
+        self._timer.setInterval(60)
+        self._timer.timeout.connect(self._advance)
+        self.setFixedHeight(self._HEIGHT)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_colors(self, text_color: str, dot_color: str) -> None:
+        self._text_color = _qcolor(text_color, QColor("#888888"))
+        self._dot_color = _qcolor(dot_color, QColor("#888888"))
+        self.update()
+
+    def set_elapsed(self, elapsed: float) -> None:
+        self._elapsed = elapsed
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._timer.start()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _advance(self):
+        # 1.2s 一周期（60ms × 20 拍），三点相位差 0.125
+        self._phase = (self._phase + 0.05) % 1.0
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        cy = self.height() / 2.0
+        x = self._DOT_LEAD
+        r = self._DOT_R
+        gap = self._DOT_GAP
+        painter.setPen(Qt.NoPen)
+        for i in range(3):
+            p = (self._phase - i * 0.125) % 1.0
+            if p < 0.4:
+                k = p / 0.4
+            elif p < 0.8:
+                k = 1.0 - (p - 0.4) / 0.4
+            else:
+                k = 0.0
+            dot = QColor(self._dot_color)
+            dot.setAlphaF(0.25 + 0.75 * k)
+            painter.setBrush(dot)
+            painter.drawEllipse(QPointF(x + i * (2 * r + gap) + r, cy - 2.0 * k), r, r)
+        font = QFont(_get_global_font())
+        font.setPixelSize(scale_font_size(13))
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        baseline = cy + (fm.ascent() - fm.descent()) / 2.0
+        text_x = x + 3 * (2 * r + gap) + self._TEXT_GAP
+        painter.setPen(self._text_color)
+        painter.drawText(QPointF(text_x, baseline), "等待响应")
+        timer_color = QColor(self._text_color)
+        timer_color.setAlphaF(max(0.0, min(1.0, timer_color.alphaF() * 0.75)))
+        painter.setPen(timer_color)
+        painter.drawText(
+            QPointF(text_x + fm.horizontalAdvance("等待响应") + 6, baseline),
+            f"· {_format_elapsed(self._elapsed)}",
+        )
+
+
 class MessageCard(SimpleCardWidget):
     IMAGE_STRIP_MIN_HEIGHT = 86
 
@@ -599,6 +687,9 @@ class MessageCard(SimpleCardWidget):
         self._footer_bar: Optional[QWidget] = None
         self._footer_model_label: Optional[QLabel] = None
         self._footer_elapsed_label: Optional[QLabel] = None
+        # 等待首字指示器（纯 Qt 层）：首个 chunk 前显示，见 _show_waiting_indicator
+        self._waiting_indicator: Optional[_WaitingIndicator] = None
+        self._waiting_active = False
         # 顺序固定为模型、耗时、插件统计。空项只保留位置，首次有文字时创建控件。
         self._footer_left_items: List[Tuple[Optional[QLabel], Optional[QLabel]]] = []
         # 插件注册的页脚信息项（footer_stat 槽位）：{stat_id: QLabel}
@@ -879,6 +970,8 @@ class MessageCard(SimpleCardWidget):
         self._theme = self._build_theme(self.role, self.error)
         self._base_bg = self._theme["bg"]
         self._base_border = self._theme["border"]
+        if self._waiting_indicator is not None:
+            self._waiting_indicator.set_colors(self._theme["muted"], self._theme["accent"])
         for chip in getattr(self, "_file_chips", ()):
             chip.refresh_theme()
         self._apply_card_style()
@@ -1637,9 +1730,11 @@ class MessageCard(SimpleCardWidget):
         self._stream_last_text_t = None
         self._stream_first_text_t = None
         self._footer_elapsed_label.setText(f"{_format_elapsed(0)}")
-        self._footer_elapsed_label.setVisible(True)
+        # 等待期耗时显示在气泡内等待行，footer 计时待首个 chunk 到达后再显示
+        self._footer_elapsed_label.setVisible(False)
         self._refresh_footer_stats(streaming=True)
         self._elapsed_timer.start(1000)  # 每秒更新
+        self._show_waiting_indicator()
 
     def _update_elapsed_display(self):
         """实时更新耗时显示 + 插件页脚信息项（流式跟随刷新）"""
@@ -1651,9 +1746,49 @@ class MessageCard(SimpleCardWidget):
         if not self.isVisible():
             return
         elapsed = time.time() - self._elapsed_start_time
-        self._footer_elapsed_label.setText(f"{_format_elapsed(elapsed)}")
+        if self._waiting_active and self._waiting_indicator is not None:
+            self._waiting_indicator.set_elapsed(elapsed)
+        else:
+            self._footer_elapsed_label.setText(f"{_format_elapsed(elapsed)}")
         # 插件信息项流式跟随（live 估算数据在 context 里，口径由 provider 定）
         self._refresh_footer_stats(streaming=True, elapsed=elapsed)
+
+    def _show_waiting_indicator(self):
+        """首个 chunk 前显示等待指示器（纯 Qt 层），隐藏空正文容器避免空气泡。"""
+        if self.role != "assistant":
+            return
+        if self._waiting_indicator is None:
+            self._waiting_indicator = _WaitingIndicator(self._assistant_bubble)
+            self._assistant_bubble.layout().addWidget(self._waiting_indicator)
+        ind = self._waiting_indicator
+        ind.set_colors(self._theme["muted"], self._theme["accent"])
+        ind.set_elapsed(0.0)
+        ind.show()
+        self._viewer_container.hide()
+        self._waiting_active = True
+
+    def _dismiss_waiting_indicator(self):
+        """首个 chunk 到达 / 流式结束：撤下等待指示器，恢复正文容器与页脚计时。"""
+        if not getattr(self, "_waiting_active", False):
+            return
+        self._waiting_active = False
+        ind = self._waiting_indicator
+        if ind is not None:
+            try:
+                ind.hide()
+            except RuntimeError:
+                pass
+        try:
+            self._viewer_container.show()
+        except RuntimeError:
+            pass
+        label = self._footer_elapsed_label
+        if label is not None:
+            try:
+                label.setVisible(True)
+            except RuntimeError:
+                pass
+        self._refresh_footer_separators()
 
     def _build_avatar_style(self):
         font_css = get_font_family_css()
@@ -3176,6 +3311,7 @@ class MessageCard(SimpleCardWidget):
         """
         self.error = is_error
         if is_error:
+            self._dismiss_waiting_indicator()
             self._retrying = False
             self._anim_timer.stop()
             self._show_error_card(error_message)
@@ -4448,6 +4584,7 @@ class MessageCard(SimpleCardWidget):
         super().wheelEvent(event)
 
     def update_content(self, txt):
+        self._dismiss_waiting_indicator()
         if self.role == "assistant" and not self._streaming:
             self.start_streaming_anim()
         if isinstance(txt, list):
@@ -5028,6 +5165,7 @@ class MessageCard(SimpleCardWidget):
             self._render_tool_progress(immediate=True)
 
     def set_content(self, content: Any):
+        self._dismiss_waiting_indicator()
         # [L3] 内容整体替换：此前的「宽度→高度」预测全部失效
         self._height_cache.clear()
         self._reset_collapse_guard()
@@ -5319,6 +5457,7 @@ class MessageCard(SimpleCardWidget):
                 immediate 渲染请求降级为合并派发，避免 N 卡同帧全量重渲。
                 非 immediate 的一处调用不受影响（本就合并）。
         """
+        self._dismiss_waiting_indicator()
         # [L3] 内容增长：此前的「宽度→高度」预测失效（流式期间本就不写缓存，
         # 这里兜底处理流式中途插入内容等路径）
         self._height_cache.clear()
@@ -5495,6 +5634,7 @@ class MessageCard(SimpleCardWidget):
         diff: str = None,
         echarts: str = None,
     ):
+        self._dismiss_waiting_indicator()
         block = make_tool_result_block(
             tool_name=tool_name,
             arguments=arguments,
@@ -5958,6 +6098,7 @@ class MessageCard(SimpleCardWidget):
 
     def set_reasoning_content(self, content: str):
         """设置思考内容（用于 DeepSeek 思考模式）- 作为 reasoning block 写入 _content_data"""
+        self._dismiss_waiting_indicator()
         self._content_data.insert(0, {"type": "reasoning", "content": content})
         if content and hasattr(self.viewer, "_markdown_text"):
             self.viewer._markdown_text = content_to_markdown(self._content_data)
@@ -5982,6 +6123,7 @@ class MessageCard(SimpleCardWidget):
         关键：立即在 DOM 端标记所有已有的流式思考块为完成态，
         使新块获得独立的 data-streaming 状态。
         """
+        self._dismiss_waiting_indicator()
         self._content_data.append({"type": "reasoning", "content": ""})
         # 🆕 Bug B：新块成为当前活动思考块。append_reasoning 只追加到它，
         # 避免后续 reasoning 内容合并进已完成的旧思考块导致多轮思考堆积顶部。
@@ -6771,6 +6913,7 @@ class MessageCard(SimpleCardWidget):
             tool_name: 工具名
             partial_args: 部分参数
         """
+        self._dismiss_waiting_indicator()
         # 已完成参数接收或已追加工具结果的不再更新，防止完成态被退回 streaming 状态
         if tool_call_id in self._finished_streaming_ids:
             return
@@ -6945,6 +7088,7 @@ class MessageCard(SimpleCardWidget):
                 历史加载的多条 assistant 消息各有独立思考，必须逐条独立成块，
                 否则第二条会被合并进第一条（思考块堆积）。
         """
+        self._dismiss_waiting_indicator()
         # 🆕 Bug B：只追加到当前活动思考块（start_new_thinking_block 创建的新块）。
         # 兜底：无活动块时查找最后一个 reasoning block（兼容未走 start_new_thinking_block
         # 的流路径），仍未找到才新建块。活动块是 dict 对象引用，即使中间被工具结果
@@ -7116,6 +7260,7 @@ class MessageCard(SimpleCardWidget):
                 False，避免 N 卡同帧全量重渲；交互路径保持默认 True。
         """
         try:
+            self._dismiss_waiting_indicator()
             self._streaming_live_timer.stop()
             # [PERF] 先停 20fps 流式脉冲动画：它会周期性 update() 整卡（重绘
             # 渐变边框/流动光点），与紧随其后的最终全量渲染抢主线程。

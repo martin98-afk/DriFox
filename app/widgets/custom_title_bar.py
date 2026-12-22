@@ -210,6 +210,7 @@ class CustomTabButton(QWidget):
     """
 
     clicked = pyqtSignal(str)  # tab_id（整卡点击）
+    double_clicked = pyqtSignal(str)  # tab_id（整卡双击）
     close_clicked = pyqtSignal(str)  # tab_id（× 关闭钮）
 
     HEIGHT = 28  # 标题栏 38，tab 容器上下各留 5
@@ -369,6 +370,13 @@ class CustomTabButton(QWidget):
         if event.button() == Qt.LeftButton:
             self.clicked.emit(self.tab_id)
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit(self.tab_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def enterEvent(self, event) -> None:
         self.set_hover(True)

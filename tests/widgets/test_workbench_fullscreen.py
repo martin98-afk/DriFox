@@ -87,23 +87,28 @@ def test_fullscreen_resets_on_hide(tm_window, add_chat, qtbot):
 
 
 def test_fullscreen_survives_tab_switch(tm_window, add_chat, qtbot):
-    """撑满期间切页签不得把工作台落位回常规宽度，退出后对话区必须回来"""
-    a = add_chat("A")
-    b = add_chat("B")
-    a._workbench_visible_memory = True
-    b._workbench_visible_memory = True
-    tm_window._tab_panel.set_active_index(0)
+    """撑满期间切会话不得把工作台落位回常规宽度，退出后对话区必须回来"""
+    from types import SimpleNamespace
+
+    chat = add_chat("A")
+    current = SimpleNamespace(session_id="A")
+    chat.session_manager = SimpleNamespace(get_current_session=lambda: current)
+    tm_window._wb_visible_by_scope["A"] = True
+    tm_window._wb_visible_by_scope["B"] = True
+    tm_window._apply_active_window_switch(chat, -1)
     qtbot.waitUntil(tm_window.is_workbench_visible)
     tm_window.set_workbench_fullscreen(True)
     assert tm_window._splitter.sizes()[1] <= 1
 
-    tm_window._tab_panel.set_active_index(1)
+    current.session_id = "B"
+    tm_window._apply_active_window_switch(chat, -1)
     qtbot.wait(50)
-    tm_window._tab_panel.set_active_index(0)
+    current.session_id = "A"
+    tm_window._apply_active_window_switch(chat, -1)
     qtbot.wait(50)
     sizes = tm_window._splitter.sizes()
-    assert tm_window.is_workbench_fullscreen(), "切页签不应退出撑满"
-    assert sizes[1] <= 1, f"切页签后应保持撑满，实际 {sizes}"
+    assert tm_window.is_workbench_fullscreen(), "切会话不应退出撑满"
+    assert sizes[1] <= 1, f"切会话后应保持撑满，实际 {sizes}"
 
     tm_window.set_workbench_fullscreen(False)
     sizes = tm_window._splitter.sizes()

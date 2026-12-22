@@ -13,8 +13,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtGui import QColor, QImage
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 
 _QAPP = QApplication.instance() or QApplication(sys.argv)
 
@@ -36,6 +37,7 @@ _load_package()
 import file_tree_extras_ui.highlight as highlight_mod  # noqa: E402
 import file_tree_extras_ui.openwith as openwith_mod  # noqa: E402
 import file_tree_extras_ui.preview as preview_mod  # noqa: E402
+from app.widgets.servo_view import servo_host_path  # noqa: E402
 
 _HAS_PYGMENTS = importlib.util.find_spec("pygments") is not None
 
@@ -166,12 +168,14 @@ class TestPreviewControls:
         )
         return page
 
-    def test_repeated_markdown_load_releases_old_documents(self, tmp_path):
+    def test_repeated_markdown_load_releases_old_documents(self, tmp_path, monkeypatch):
         from PyQt5.QtCore import QCoreApplication, QEvent
         from PyQt5.QtGui import QTextDocument
 
         path = tmp_path / "note.md"
         page = self._page()
+        # 强制 Qt 回退路径：验证 QTextDocument 重复加载不泄漏旧文档
+        monkeypatch.setattr(page, "_ensure_md_web", lambda: None)
         try:
             for i in range(8):
                 path.write_bytes(f"# Revision {i}".encode())
@@ -292,4 +296,149 @@ class TestWebMediaPreview:
         assert preview_mod.detect_kind(str(video)) == "video"
         assert preview_mod.detect_kind(str(model)) == "model"
         assert preview_mod.detect_kind(str(glb)) == "model"
+
+
+# ── markdown / HTML 渲染态（插件 WebView）──
+
+class _FakeWebPage:
+    def __init__(self, view):
+        self._view = view
+        self.channel = None
+
+    def setWebChannel(self, channel):
+        self.channel = channel
+
+
+class _FakeWebView(QWidget):
+    loadFinished = pyqtSignal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.html = None
+        self.base_url = None
+        self._page = _FakeWebPage(self)
+
+    def page(self):
+        return self._page
+
+    def setHtml(self, html, baseUrl=None):
+        self.html = html
+        self.base_url = baseUrl
+
+
+class TestRichPreviewWebView:
+    def _page(self):
+        page = preview_mod.FilePreviewPage()
+        page.set_colors(
+            {
+                "text": QColor(230, 230, 230),
+                "text_secondary": QColor(150, 150, 150),
+                "accent": QColor(80, 150, 220),
+                "border": QColor(255, 255, 255, 40),
+                "is_dark": True,
+                "font_family": "Microsoft YaHei",
+                "font_size": 14,
+            }
+        )
+        return page
+
+    def test_markdown_renders_via_webview(self, tmp_path, monkeypatch):
+        import app.plugins.sdk as sdk
+        from PyQt5.QtCore import QUrl
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        p = tmp_path / "note.md"
+        p.write_text(
+            "# 标题\n\n| 列A | 列B |\n|---|---|\n| 1 | 2 |\n\n```python\nprint(1)\n```\n\n[链接](https://example.com)\n",
+            encoding="utf-8",
+        )
+        page = self._page()
+        try:
+            assert page.load(str(p))
+            QApplication.processEvents()
+            web = page._md_web
+            assert isinstance(web, _FakeWebView)
+            assert "<h1>标题</h1>" in web.html
+            assert "<table>" in web.html
+            assert "codehilite" in web.html
+            assert "openLink" in web.html
+            assert "--drifox-scrollbar-size: 6px" in web.html
+            assert web.base_url == QUrl.fromLocalFile(str(tmp_path) + os.sep)
+            # 主题切换：重新生成 HTML（浅色滚动条 thumb）
+            old = web.html
+            page.set_colors(
+                {
+                    "text": QColor(20, 20, 20),
+                    "text_secondary": QColor(100, 100, 100),
+                    "accent": QColor(30, 100, 200),
+                    "border": QColor(0, 0, 0, 40),
+                    "is_dark": False,
+                    "font_family": "Microsoft YaHei",
+                    "font_size": 14,
+                }
+            )
+            assert web.html != old
+            assert "rgba(0,0,0,0.22)" in web.html
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    def test_html_renders_via_webview_with_utf8_and_scripts(self, tmp_path, monkeypatch):
+        import app.plugins.sdk as sdk
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        p = tmp_path / "page.html"
+        p.write_text(
+            '<html><head><meta charset="gbk"><title>t</title></head><body><h1>你好</h1></body></html>',
+            encoding="utf-8",
+        )
+        page = self._page()
+        try:
+            assert page.load(str(p))
+            QApplication.processEvents()
+            web = page._md_web
+            assert isinstance(web, _FakeWebView)
+            assert "<h1>你好</h1>" in web.html
+            assert '<meta charset="utf-8">' in web.html
+            assert "gbk" not in web.html
+            assert "openLink" in web.html
+            assert "--drifox-scrollbar-size:6px" in web.html
+            # 三态循环：渲染 → 源码高亮 → 纯文本 → 渲染
+            page._on_code_button()
+            assert page._md_mode == "source_hl"
+            page._on_code_button()
+            assert page._md_mode == "source_plain"
+            page._on_code_button()
+            assert page._md_mode == "render"
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    @pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")
+    def test_html_preview_renders_in_servo(self, tmp_path):
+        import time
+
+        p = tmp_path / "page.html"
+        p.write_text("<html><body><h1>Servo HTML 预览</h1></body></html>", encoding="utf-8")
+        page = self._page()
+        page.resize(600, 400)
+        page.show()
+        try:
+            assert page.load(str(p))
+            deadline = time.monotonic() + 15
+            texts = []
+            while time.monotonic() < deadline:
+                QApplication.processEvents()
+                web = page._md_web
+                if web is not None:
+                    web.page().toPlainText(texts.append)
+                for _ in range(5):
+                    QApplication.processEvents()
+                    time.sleep(0.01)
+                if any(t and "Servo HTML 预览" in t for t in texts):
+                    break
+            assert any(t and "Servo HTML 预览" in t for t in texts)
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
 

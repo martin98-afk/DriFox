@@ -3222,6 +3222,15 @@ class ChatBackend(QObject):
                         self._history_manager.remove_session(session_id, release_messages_only=True)
                     except Exception:
                         pass
+                try:
+                    from app.widgets.tab_manager_window import TabManagerWindow
+
+                    tm = TabManagerWindow.get_instance()
+                    drop = getattr(tm, "_drop_session_workspace_state", None)
+                    if callable(drop):
+                        drop(str(session_id))
+                except Exception:
+                    pass
             self.session_deleted.emit(index)
         return result
 

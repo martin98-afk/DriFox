@@ -118,7 +118,11 @@ class UpdateChecker(QWidget):
             return
 
         self.async_checker = AsyncUpdateChecker(self)
-        self.async_checker.allow_beta = self.cfg.allow_beta_update.value
+        # 当前版本本身是预发布版时自动拉 beta 列表：
+        # /releases/latest 恒不返回 prerelease，beta 用户不开开关就永远看不到
+        # 同类更新（如 b3 → b4）。
+        allow_beta = self.cfg.allow_beta_update.value or _is_prerelease(self.current_version)
+        self.async_checker.allow_beta = allow_beta
         self.async_checker.check_finished.connect(self._on_check_finished)
         self.async_checker.error.connect(
             lambda msg: self.create_errorbar("检查更新失败", msg)
@@ -623,3 +627,14 @@ class UpdateChecker(QWidget):
         except Exception:
             # 后备方案：纯字符串比较
             return (v1 > v2) - (v1 < v2)
+
+
+def _is_prerelease(version: str) -> bool:
+    """判断版本号是否为预发布版（如 0.8.0b3、0.3.5-beta、1.0rc1）。
+
+    正则拆出数字段后剩余后缀非空即为预发布版。
+    """
+    import re
+
+    match = re.match(r"^v?[\d.]+(.*)", version.strip().lower())
+    return bool(match and match.group(1).strip())

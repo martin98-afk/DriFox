@@ -3234,6 +3234,16 @@ class TabPanel(QWidget):
         from app.utils.config import Settings
 
         Settings.get_instance().ui_sidebar_collapsed.value = self._collapsed
+        # 会话级记忆：每个会话记住自己的侧栏折叠意图（对齐右侧工作台）
+        try:
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            tm = TabManagerWindow.get_instance()
+            remember = getattr(tm, "_remember_sidebar_collapsed", None)
+            if callable(remember):
+                remember(self._collapsed)
+        except Exception:
+            pass
 
     def set_collapsed(self, collapsed: bool):
         """外部设置侧边栏收起/展开状态（如启动时恢复配置，不发射信号）"""

@@ -17891,6 +17891,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if removed:
                 if self.backend.file_recorder:
                     self.backend.file_recorder.clear_session(session_id)
+                self._drop_session_workspace_states([session_id])
                 self._reset_after_chat_removal()
                 self._notify_history_data_changed()
         else:
@@ -17900,6 +17901,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             InfoBar.error("操作失败", "无法移除当前对话，请重试。", parent=self.window())
         else:
             self._refresh_chat_tree()
+
+    def _drop_session_workspace_states(self, session_ids) -> None:
+        """会话归档/删除后释放其工作台上下文与插件占用（对齐 codefox）。"""
+        manager = TabManagerWindow.get_instance()
+        drop = getattr(manager, "_drop_session_workspace_state", None)
+        if not callable(drop):
+            return
+        for sid in session_ids or ():
+            try:
+                drop(str(sid or ""))
+            except Exception:
+                logger.exception(f"[TabManager] 清理会话工作区状态失败: {sid}")
 
     def _refresh_chat_tree(self):
         manager = TabManagerWindow.get_instance()
@@ -17949,6 +17962,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if self.backend.tool_executor and self.backend.file_recorder:
                 self.backend.file_recorder.clear_session(session_id)
                 logger.info(f"[FileRecorder] 已清理归档会话的文件操作记录: {session_id}")
+            self._drop_session_workspace_states(archived_ids)
             if archived_current and self._current_session_id == session_id:
                 self._reset_after_chat_removal()
             self._notify_history_data_changed()
@@ -18001,6 +18015,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if getattr(self, "_is_destroyed", False):
                 return
             count = len(archived_ids)
+            self._drop_session_workspace_states(archived_ids)
             if archived_current and count > 0:
                 # 复用 create_new_session_state + init_new_session_after_archive
                 new_state = create_new_session_state(old_session_manager, old_chat_engine)

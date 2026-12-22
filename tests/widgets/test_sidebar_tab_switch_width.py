@@ -335,10 +335,10 @@ def test_frame_target_with_workbench_enough(qapp):
 
 
 def test_frame_target_keeps_card_usable_when_tight(qapp):
-    """让位后（wb=0）仍偏窄（总宽 800）：聊天区保 400，卡片区 340 仍可用"""
+    """让位后（wb=0）仍偏窄（总宽 800）：聊天区保 450，卡片区仍可用"""
     win = _StubTargetWindow([60, 740, 0])
     target = TabManagerWindow._left_card_frame_target(win, 360)
-    assert target == 400
+    assert target == 800 - _MIN_CHAT_WIDTH
     assert target - _BASE_FRAME_W >= _LEFT_CARD_MIN_VISIBLE_WIDTH
 
 

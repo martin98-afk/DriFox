@@ -73,6 +73,12 @@ class TestDetectKind:
         path.write_bytes(b"# Title")
         assert detect_kind(str(path)) == "markdown"
 
+    @pytest.mark.parametrize("name", ["page.html", "INDEX.HTM"])
+    def test_html_extensions_open_rendered_view(self, tmp_path, name):
+        path = tmp_path / name
+        path.write_bytes(b"<p>hi</p>")
+        assert detect_kind(str(path)) == "html"
+
     @pytest.mark.parametrize("name", ["Dockerfile", "Makefile", "LICENSE"])
     def test_text_by_bare_name(self, tmp_path, name):
         p = tmp_path / name

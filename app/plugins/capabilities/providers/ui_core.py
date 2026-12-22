@@ -453,6 +453,19 @@ def _window_workbench(host: Any, ctx: Any):
             ctx.plugin, tab_id, title=title, icon=icon
         )
 
+    def collapse_if_auto() -> bool:
+        """内容关闭后请求收起工作台：仅自动展开（非手动点右侧按钮）时生效。"""
+        tm = _resolve_tab_window()
+        if tm is None:
+            return False
+        fn = getattr(tm, "collapse_workbench_if_auto", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
     return {
         "open": open_page,
         "page": page,
@@ -460,6 +473,7 @@ def _window_workbench(host: Any, ctx: Any):
         "open_tab": open_tab,
         "close_tab": close_tab,
         "update_tab": update_tab,
+        "collapse_if_auto": collapse_if_auto,
     }
 
 
