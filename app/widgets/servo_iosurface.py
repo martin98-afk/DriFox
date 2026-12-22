@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from PyQt5.QtCore import QLibraryInfo, Qt
-from PyQt5.QtGui import QOpenGLContext
+from PyQt5.QtGui import QOffscreenSurface, QOpenGLContext
 from PyQt5.QtWidgets import QOpenGLWidget
 
 if os.sys.platform == "darwin":
@@ -39,6 +39,7 @@ class SurfaceReceiver:
         self._socket_path = None
         self._socket = None
         self._egl = None
+        self._bind_surface = None
         self._windows_surfaces = OrderedDict()
         if os.sys.platform == "win32":
             self._init_windows()
@@ -74,12 +75,35 @@ class SurfaceReceiver:
         except OSError as exc:
             raise OSError("Qt ANGLE EGL 库不可用") from exc
         self._egl.eglGetCurrentDisplay.restype = c.c_void_p
+        # 指针参数必须显式 c_void_p：默认按 32 位 int 转换，64 位句柄直接溢出。
+        self._egl.eglChooseConfig.argtypes = [
+            c.c_void_p, c.POINTER(c.c_int), c.POINTER(c.c_void_p), c.c_int, c.POINTER(c.c_int),
+        ]
         self._egl.eglChooseConfig.restype = c.c_uint
+        self._egl.eglCreatePbufferFromClientBuffer.argtypes = [
+            c.c_void_p, c.c_uint, c.c_void_p, c.c_void_p, c.POINTER(c.c_int),
+        ]
         self._egl.eglCreatePbufferFromClientBuffer.restype = c.c_void_p
+        self._egl.eglBindTexImage.argtypes = [c.c_void_p, c.c_void_p, c.c_int]
         self._egl.eglBindTexImage.restype = c.c_uint
+        self._egl.eglReleaseTexImage.argtypes = [c.c_void_p, c.c_void_p, c.c_int]
         self._egl.eglReleaseTexImage.restype = c.c_uint
+        self._egl.eglDestroySurface.argtypes = [c.c_void_p, c.c_void_p]
         self._egl.eglDestroySurface.restype = c.c_uint
         display = self._egl.eglGetCurrentDisplay()
+        if not display:
+            # ready 回调里没有已绑定的 ANGLE 上下文（Qt 只在 paint 期间绑定）。
+            # 用离屏表面把上下文绑上 GUI 线程，并持有表面防止被解绑；
+            # SurfaceWidget 首次 paint 后 Qt 会接管绑定，同一 EGL display 不受影响。
+            surface = QOffscreenSurface()
+            surface.setFormat(context.format())
+            surface.create()
+            if not surface.isValid() or not context.makeCurrent(surface):
+                if surface.isValid():
+                    surface.destroy()
+                raise OSError("Qt EGL display 不可用")
+            self._bind_surface = surface
+            display = self._egl.eglGetCurrentDisplay()
         if not display:
             raise OSError("Qt EGL display 不可用")
         self._display = display
@@ -89,13 +113,13 @@ class SurfaceReceiver:
         self.name = "drifox.surface." + secrets.token_hex(24)
 
     def _choose_egl_config(self, display):
-        attrs = (c.c_int * 15)(
+        # ANGLE 的 D3D 后端不支持 EGL_BIND_TO_TEXTURE_* config 属性（请求即 0 匹配），
+        # D3D 共享纹理经 eglCreatePbufferFromClientBuffer 导入，不依赖该属性。
+        attrs = (c.c_int * 13)(
             0x3033,
             0x0001,  # EGL_SURFACE_TYPE / EGL_PBUFFER_BIT
             0x3040,
             0x0004,  # EGL_RENDERABLE_TYPE / EGL_OPENGL_ES2_BIT
-            0x3031,
-            1,  # EGL_BIND_TO_TEXTURE_RGBA
             0x3024,
             8,
             0x3023,
@@ -205,6 +229,10 @@ class SurfaceReceiver:
             for surface in self._windows_surfaces.values():
                 surface.destroy()
             self._windows_surfaces.clear()
+            bind_surface = getattr(self, "_bind_surface", None)
+            if bind_surface is not None:
+                bind_surface.destroy()
+                self._bind_surface = None
             return
         if self._socket is not None:
             self._socket.close()
