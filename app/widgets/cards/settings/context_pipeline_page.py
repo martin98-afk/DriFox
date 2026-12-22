@@ -53,7 +53,6 @@ _STYLE = r"""
 .cpw-step:hover { border-color:var(--border-strong); }
 .cpw-step.selected { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 12%, transparent); }
 .cpw-grip { width:20px; height:24px; padding:0; border:0; border-radius:5px; background:transparent; color:var(--text-secondary); cursor:grab; display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; touch-action:none; opacity:1; }
-.cpw-grip svg { width:15px; height:15px; display:block; flex:0 0 auto; }
 .cpw-grip:hover { background:var(--hover); color:var(--text); }
 .cpw-grip:active { cursor:grabbing; }
 .cpw-grip:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
@@ -335,7 +334,7 @@ function renderSteps(){
     const dtxt=!metric?'未试跑':metric.preview_skipped?'未预览':metric.failed?'执行失败':
       metric.not_triggered?'未触发':metric.changed?metric.changed+' 条变化 · '+deltaText(d):'无变化';
     return `<article class="cpw-step${m.id===selectedTier?' selected':''}" data-id="${esc(m.id)}">`+
-      `<button type="button" class="cpw-grip" data-grip="1" title="拖动排序" aria-label="拖动排序 ${esc(m.label)}">${(window.WebDragSort && window.WebDragSort.gripSvg) || '⠿'}</button>`+
+      `<button type="button" class="cpw-grip" data-grip="1" title="拖动排序" aria-label="拖动排序 ${esc(m.label)}">${(window.WebDragSort && window.WebDragSort.gripHtml) || '<span class="wds-grip" aria-hidden="true"></span>'}</button>`+
       `<span class="cpw-num">${String(i+1).padStart(2,'0')}</span>`+
       '<button type="button" class="cpw-step-copy cpw-step-select" data-step-select="'+esc(m.id)+'" aria-pressed="'+(m.id===selectedTier)+'" title="'+esc(m.description)+'">'+
         '<span class="cpw-step-name">'+esc(m.label)+'</span><span class="cpw-step-desc cpw-delta '+dcls+'">'+dtxt+'</span></button>'+

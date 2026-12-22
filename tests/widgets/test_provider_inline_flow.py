@@ -303,8 +303,10 @@ def test_fetch_result_populates_available_not_chosen(qapp, monkeypatch):
     card._section.events.clear()
     card._on_fetch_finished(5, True, (["fresh-1", "fresh-2"], ["legacy-x"], "ok", ""))
     assert card._models == before
-    assert card._available_models()[:2] == ["fresh-1", "fresh-2"]
-    assert "legacy-x" in card._available_models()
+    avail = card._available_models()
+    i = avail.index("fresh-1")
+    assert avail[i : i + 2] == ["fresh-1", "fresh-2"]
+    assert "legacy-x" in avail
     assert card._discovery_status == "ready"
     assert any(fn == "__setModelWorkspace" for fn, _a in card._section.events)
     card._section.events.clear()
@@ -578,6 +580,9 @@ def test_provider_page_frontend_contracts():
         "provider:back_list",
         "provider:inline_back",
         "provider:inline_save",
+        "provider-drag-handle",
+        "provider:move:",
+        "WebDragSort.attach",
         "window.__setProviderView",
         "window.__setProviderForm",
         "window.__setProviderCatalog",
@@ -617,6 +622,71 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
     style, script = build_document_parts({"sections": [{"rows": [{"type": "providers"}]}]})
     assert web_drag_sort.STYLE in style and web_drag_sort.SCRIPT in script
     assert "WebDragSort.attach" in models.SCRIPT
+    # 拖拽浮层必须不透明，避免下层文字透出重叠
+    assert "var(--drag-bg" in web_drag_sort.STYLE
+    assert "opacity: 1 !important" in web_drag_sort.STYLE
+
+    from app.widgets.cards.settings import context_pipeline_page as ctx_mod
+
+    assert "WebDragSort.attach" in ctx_mod._SCRIPT
+    assert "handleSelector:'[data-grip]'" in ctx_mod._SCRIPT
+    assert "action('reorder:'" in ctx_mod._SCRIPT
+    assert "let drag=" not in ctx_mod._SCRIPT
+    assert ".cpw-step.dragging" not in ctx_mod._STYLE
+
+
+def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
+    import qfluentwidgets
+    from PyQt5.QtCore import QObject
+
+    from app.utils.config import Settings
+    from app.widgets.cards.settings.llm_settings_card import _ProviderListBridge
+
+    providers = {
+        "a": {"provider_name": "DeepSeek"},
+        "oauth": {"provider_name": "OAuthOne"},
+        "b": {"provider_name": "Moonshot"},
+    }
+
+    class _FakeCfg:
+        llm_saved_providers = SimpleNamespace(value=providers)
+
+    monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeCfg()))
+    monkeypatch.setattr(
+        _ProviderListBridge,
+        "_provider_group_key",
+        staticmethod(lambda cid, info: "OAuth" if info["provider_name"] == "OAuthOne" else "API"),
+    )
+    saved = []
+
+    class _QConfig:
+        @staticmethod
+        def set(item, value, save=False):
+            saved.append((item, list(value.keys()), save))
+
+    monkeypatch.setattr(qfluentwidgets, "qconfig", _QConfig())
+
+    bridge = _ProviderListBridge(QObject())
+    refreshed = []
+    bridge._refresh_items = lambda: refreshed.append(True)
+    emitted = []
+    bridge.providerChanged.connect(emitted.append)
+
+    # 同类组内：b 拖到 a 前面
+    bridge._move_provider_payload({"name": "b", "target": "a", "before": True, "group": "API"})
+    assert saved == [(bridge.cfg.llm_saved_providers, ["b", "a", "oauth"], True)]
+    assert refreshed == [True]
+    assert list(emitted[-1].keys()) == ["b", "a", "oauth"]
+
+    # 跨组拖拽被拒绝
+    count = len(saved)
+    bridge._move_provider_payload({"name": "oauth", "target": "a", "before": True})
+    bridge._move_provider_payload({"name": "a", "target": "oauth", "before": False})
+    assert len(saved) == count, "不同分组之间不允许拖拽排序"
+
+    # 同组拖到后面
+    bridge._move_provider_payload({"name": "b", "target": "a", "before": False})
+    assert saved[-1][1] == ["a", "b", "oauth"]
 
 
 # ── 控制器：列表 ↔ 供应商墙 ↔ 表单 与模型选择卡片跳转 ─────────────

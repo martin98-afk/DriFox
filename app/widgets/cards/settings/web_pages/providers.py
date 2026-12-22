@@ -37,8 +37,6 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 .pr-toolbar[hidden] { display: none; }
 .pr-search { position: relative; flex: 0 1 360px; min-width: 190px; }
 .pr-search .input { width: 100%; flex: none; height: 34px; padding-left: 32px; padding-right: 30px; border-radius: 8px; }
-.pr-search svg { left: 11px; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; }
-.pr-search .plugins-clear { top: 50%; transform: translateY(-50%); }
 .pr-summary { flex: 0 0 auto; font-size: .8em; color: var(--text-muted); white-space: nowrap; }
 .pr-primary {
     border-color: var(--accent) !important;
@@ -105,7 +103,6 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     touch-action: none;
     opacity: 1;
 }
-.provider-drag-handle svg { width: 15px; height: 15px; display: block; flex: 0 0 auto; }
 .provider-drag-handle:hover { background: var(--hover); color: var(--text); }
 .provider-drag-handle:active { cursor: grabbing; }
 .provider-drag-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -250,7 +247,7 @@ SCRIPT = r"""
 // 供应商统一页：模型缓存栏 + 搜索工具栏 + 列表/供应商墙/表单三视图（同一文档内切换）
 const PR_SVG_PLUS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>';
 const PR_SVG_REFRESH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>';
-const PR_GRIP_FALLBACK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.75"/><circle cx="15" cy="6" r="1.75"/><circle cx="9" cy="12" r="1.75"/><circle cx="15" cy="12" r="1.75"/><circle cx="9" cy="18" r="1.75"/><circle cx="15" cy="18" r="1.75"/></svg>';
+const PR_GRIP_HTML = '<span class="wds-grip" aria-hidden="true"></span>';
 const PR_SVG_BACK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"></path></svg>';
 
 const PROVIDER_RENDERERS = {};
@@ -444,7 +441,7 @@ function makeProviders(row) {
                 dragHandle.type = 'button';
                 dragHandle.title = '拖动排序';
                 dragHandle.setAttribute('aria-label', '拖动排序 ' + (item.name || ''));
-                dragHandle.innerHTML = (window.WebDragSort && window.WebDragSort.gripSvg) || PR_GRIP_FALLBACK;
+                dragHandle.innerHTML = (window.WebDragSort && window.WebDragSort.gripHtml) || PR_GRIP_HTML;
                 dragHandle.addEventListener('click', (e) => e.stopPropagation());
                 line.appendChild(dragHandle);
                 line.appendChild(prAvatar(item));

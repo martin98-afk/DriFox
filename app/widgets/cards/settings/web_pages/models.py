@@ -293,7 +293,6 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     touch-action: none;
     opacity: 1;
 }
-.mw-drag-handle svg { width: 15px; height: 15px; display: block; flex: 0 0 auto; }
 .mw-drag-handle:hover { background: var(--selected); color: var(--text); }
 .mw-drag-handle:active { cursor: grabbing; }
 .mw-chosen-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -424,7 +423,7 @@ const MW_CTX_PRESETS = [
     { label: "1Mi", tokens: 1048576 },
     { label: "1.05M", tokens: 1050000 },
 ];
-const MW_GRIP_FALLBACK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.75"/><circle cx="15" cy="6" r="1.75"/><circle cx="9" cy="12" r="1.75"/><circle cx="15" cy="12" r="1.75"/><circle cx="9" cy="18" r="1.75"/><circle cx="15" cy="18" r="1.75"/></svg>';
+const MW_GRIP_HTML = '<span class="wds-grip" aria-hidden="true"></span>';
 const MW_MAX_PRESETS = [
     { label: "8Ki", tokens: 8192 },
     { label: "64k", tokens: 64000 },
@@ -1201,7 +1200,7 @@ function makeModels(row) {
             const dragHandle = el("button", "mw-drag-handle");
             dragHandle.type = "button";
             dragHandle.title = "拖动排序";
-            dragHandle.innerHTML = (window.WebDragSort && window.WebDragSort.gripSvg) || MW_GRIP_FALLBACK;
+            dragHandle.innerHTML = (window.WebDragSort && window.WebDragSort.gripHtml) || MW_GRIP_HTML;
             dragHandle.setAttribute("aria-label", "拖动排序 " + item.name);
             head.appendChild(dragHandle);
 

@@ -16,15 +16,29 @@
     });
 """
 
-GRIP_SVG = (
-    '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'
-    '<circle cx="9" cy="6" r="1.75"/><circle cx="15" cy="6" r="1.75"/>'
-    '<circle cx="9" cy="12" r="1.75"/><circle cx="15" cy="12" r="1.75"/>'
-    '<circle cx="9" cy="18" r="1.75"/><circle cx="15" cy="18" r="1.75"/>'
-    "</svg>"
-)
+# 拖拽柄用纯 CSS 点阵：内联 SVG 在 Servo 重绘时会丢绘制，拖拽期间其他行的柄会消失
+GRIP_HTML = '<span class="wds-grip" aria-hidden="true"></span>'
 
 STYLE = """/* 系统级 Web 拖拽排序：被拖行浮起 + 占位槽 + 相邻行 FLIP 补位 */
+.wds-grip {
+    position: relative;
+    display: inline-block;
+    flex: 0 0 auto;
+    width: 15px;
+    height: 15px;
+}
+.wds-grip::before {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 1px;
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 5px 0 0 currentColor, 0 5px 0 currentColor, 5px 5px 0 currentColor,
+                0 10px 0 currentColor, 5px 10px 0 currentColor;
+}
 .wds-dragging {
     /* 拖拽浮起必须有不透明底色：透明底会把下方行文字透出来造成重叠 */
     background: var(--drag-bg, var(--surface, var(--panel, #ffffff))) !important;
@@ -53,8 +67,8 @@ SCRIPT = (
 (function () {
   'use strict';
 
-  var GRIP_SVG = """
-    + repr(GRIP_SVG)
+  var GRIP_HTML = """
+    + repr(GRIP_HTML)
     + r""";
 
   function reorderWithFlip(list, itemSelector, mutate) {
@@ -244,7 +258,7 @@ SCRIPT = (
   }
 
   window.WebDragSort = {
-    gripSvg: GRIP_SVG,
+    gripHtml: GRIP_HTML,
     attach: attach,
   };
 })();

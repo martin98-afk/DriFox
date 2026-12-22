@@ -284,7 +284,7 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
   border-radius:9px;background:var(--surface);font-size:var(--fs-12-5);cursor:grab;
   user-select:none;-webkit-user-select:none;touch-action:none;
   transition:transform .18s cubic-bezier(.25,.46,.45,.94),border-color .14s}
-.mrow .grip{display:inline-flex;color:var(--text-3);cursor:grab;padding:2px 0}
+.mrow .grip{display:inline-flex;align-items:center;color:var(--text-2);cursor:grab;padding:2px 0;opacity:1}
 .mrow .mpic{width:24px;height:24px;border-radius:7px;background:var(--hover);color:var(--accent);
   display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;overflow:hidden}
 .mrow .mpic img.ic{width:15px;height:15px}
@@ -394,7 +394,7 @@ _START_JS = r"""
     var list = $('mgrList');
     list.innerHTML = entries.map(function (e) {
       return '<li class="mrow' + (e.hidden ? ' off' : '') + '" data-key="' + esc(e.key) + '">' +
-        '<span class="grip">' + ((window.WebDragSort && window.WebDragSort.gripSvg) || '') + '</span>' +
+        '<span class="grip">' + ((window.WebDragSort && window.WebDragSort.gripHtml) || '<span class="wds-grip"></span>') + '</span>' +
         '<span class="mpic">' + iconHtml(e) + '</span>' +
         '<span class="mname">' + esc(e.title) + '</span>' +
         '<button type="button" class="eye" data-eye="' + esc(e.key) + '" title="' +
