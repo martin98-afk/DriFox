@@ -42,7 +42,9 @@ def test_windows_shell_backend(monkeypatch, tmp_path, backend, gl, angle):
     apply_render_env(_write_config(tmp_path, {"RenderBackend": backend}))
     assert os.environ.get("QT_OPENGL") == gl
     assert os.environ.get("QT_ANGLE_PLATFORM") == angle
-    expected_servo = "warp" if backend in ("software", "swiftshader") else None
+    expected_servo = "warp" if backend in ("software", "swiftshader") else (
+        "accelerated" if backend in ("hardware", "vulkan", "d3d9") else None
+    )
     assert os.environ.get("DRIFOX_SERVO_GRAPHICS") == expected_servo
     assert "DRIFOX_SERVO_GRAPHICS" not in render_env.restart_render_env()
     assert "QTWEBENGINE_CHROMIUM_FLAGS" not in os.environ
@@ -134,7 +136,7 @@ def test_external_servo_graphics_survives_settings_restart(tmp_path, monkeypatch
     assert render_env.restart_render_env()["DRIFOX_SERVO_GRAPHICS"] == "warp"
 
 
-@pytest.mark.parametrize(("backend", "expected"), [("software", "warp"), ("hardware", ""), ("auto", "")])
+@pytest.mark.parametrize(("backend", "expected"), [("software", "warp"), ("hardware", "accelerated"), ("auto", "")])
 def test_servo_process_receives_selected_backend(qtbot, tmp_path, monkeypatch, backend, expected):
     from app.widgets.servo_view import ServoView
 

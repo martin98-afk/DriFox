@@ -285,6 +285,47 @@ def test_blit_texture_scales_to_destination():
     servo_iosurface._blit_texture(7, 100, 50, 1, 0x0DE1, FakeGL(), 200, 100)
     assert blits == [(0, 0, 100, 50, 0, 0, 200, 100, 0x4000, 0x2600)]
 
+def test_blit_texture_prefers_angle_blit_extension():
+    """Qt 的 ANGLE 是 ES2 上下文：核心 glBlitFramebuffer 会 GL_INVALID_OPERATION，优先扩展入口。"""
+    from app.widgets import servo_iosurface
+
+    calls = []
+
+    class FakeGL:
+        def glGenFramebuffers(self, count, out):
+            pass
+
+        def glBindFramebuffer(self, target, name):
+            pass
+
+        def glFramebufferTexture2D(self, target, attachment, texture_target, texture, level):
+            pass
+
+        def glCheckFramebufferStatus(self, target):
+            return 0x8CD5
+
+        def glDeleteFramebuffers(self, count, out):
+            pass
+
+        def glDisable(self, cap):
+            pass
+
+        def glBlitFramebuffer(self, *args):
+            calls.append("core")
+
+        def glBlitFramebufferANGLE(self, *args):
+            calls.append("angle")
+
+        def glFinish(self):
+            pass
+
+        def glGetError(self):
+            return 0
+
+    servo_iosurface._blit_texture(7, 100, 50, 1, 0x0DE1, FakeGL(), 200, 100)
+    assert calls == ["angle"]
+
+
 
 def test_surface_widget_present_scales_to_target(qtbot, monkeypatch):
     """旧尺寸帧：控件铺到目标逻辑尺寸，合成按目标物理尺寸缩放。"""

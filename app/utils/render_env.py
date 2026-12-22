@@ -40,8 +40,12 @@ def apply_render_env(config_path) -> dict:
     if sys.platform == "darwin" and render.get("RenderBackend") in ("software", "software_gl", "swiftshader"):
         _set_default_env("DRIFOX_SERVO_SHARED_TEXTURE", "0")
     if sys.platform == "win32":
-        if render.get("RenderBackend") in ("software", "swiftshader"):
+        backend_raw = render.get("RenderBackend")
+        if backend_raw in ("software", "swiftshader"):
             _set_default_env("DRIFOX_SERVO_GRAPHICS", "warp")
+        elif backend_raw in ("hardware", "vulkan", "d3d9"):
+            # 硬件 ANGLE 档让 Servo 本地页面也用硬件 D3D11，与 Qt ANGLE 共享 DXGI 纹理。
+            _set_default_env("DRIFOX_SERVO_GRAPHICS", "accelerated")
         backend = settings["backend"]
         if backend == "software_gl":
             _set_default_env("QT_OPENGL", "software")

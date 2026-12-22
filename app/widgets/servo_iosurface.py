@@ -478,7 +478,9 @@ def _blit_texture(texture, width, height, target, texture_target, gl, dst_width=
             raise OSError("共享纹理帧缓冲不可读")
         bind_framebuffer(0x8CA9, target)
         gl.glDisable(0x0C11)
-        blit = getattr(gl, "glBlitFramebuffer", None) or getattr(gl, "glBlitFramebufferANGLE", None)
+        # Qt 的 ANGLE 上下文是 OpenGL ES 2.0：核心 glBlitFramebuffer 会 GL_INVALID_OPERATION，
+        # 必须走 ES2 扩展入口 glBlitFramebufferANGLE。
+        blit = getattr(gl, "glBlitFramebufferANGLE", None) or getattr(gl, "glBlitFramebuffer", None)
         if blit is None:
             raise OSError("Qt OpenGL 没有 framebuffer blit 扩展")
         blit(0, 0, width, height, 0, 0, dst_width, dst_height, 0x4000, 0x2600)
