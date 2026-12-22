@@ -173,3 +173,36 @@ def test_load_history_items_dedupes_task_ids(monkeypatch):
 
     assert len(_mod.load_history_items(batch, _FakeHost())) == 1
     assert manager.calls == ["t1"]
+
+
+def test_load_history_items_merges_thread_followups_into_one_row(monkeypatch):
+    """同一子线程的追问/重试只占一行（行 key = thread_id），用最新轮次状态覆盖。"""
+    manager = _FakeManager(
+        {
+            "t1": {
+                "found": True,
+                "status": "finished",
+                "agent_name": "coder",
+                "summary": {"task_description": "第一轮"},
+            },
+            "t2": {
+                "found": True,
+                "status": "finished",
+                "agent_name": "coder",
+                "summary": {"task_description": "追问一轮"},
+            },
+        }
+    )
+    manager._task_thread_ids = {"t1": "t1", "t2": "t1"}
+    _patch_manager(monkeypatch, manager)
+
+    batch = [
+        _tool_msg('{"task_ids": ["t1"]}', name="subagent"),
+        _tool_msg('{"task_ids": ["t2"], "thread_id": "t1"}', name="subagent_thread"),
+    ]
+    items = _mod.load_history_items(batch, _FakeHost())
+
+    assert len(items) == 1
+    assert items[0]["task_id"] == "t1"
+    assert items[0]["current_task_id"] == "t2"
+    assert items[0]["description"] == "追问一轮"

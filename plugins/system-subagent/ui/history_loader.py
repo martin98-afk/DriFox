@@ -133,6 +133,31 @@ def _task_item(manager: Any, task_id: str) -> Optional[Dict[str, Any]]:
         "success": not error,
     }
 
+def _thread_id_for(manager: Any, task_id: str) -> str:
+    """task_id → 所属子线程 thread_id（追问/重试/恢复沿用同一 thread）。
+
+    运行管理器内存映射优先，其次 thread_store 持久表；取不到回退 task_id
+    （旧数据 / 无线程存储的窗口）。
+    """
+    mapping = getattr(manager, "_task_thread_ids", None)
+    if mapping is not None:
+        try:
+            tid = str(mapping.get(task_id) or "")
+        except Exception:  # noqa: BLE001 - 映射读取失败按独立线程
+            tid = ""
+        if tid:
+            return tid
+    store = getattr(manager, "thread_store", None)
+    if store is not None:
+        try:
+            tid = str(store.thread_for_turn(task_id) or "")
+        except Exception:  # noqa: BLE001 - 存储查询失败按独立线程
+            tid = ""
+        if tid:
+            return tid
+    return task_id
+
+
 def load_history_items(batch: Any, host: Any) -> List[Dict[str, Any]]:
     """卡片的 ``history_loader``：把该批次里派发的子智能体任务整理成面板行数据。
 
@@ -158,8 +183,19 @@ def load_history_items(batch: Any, host: Any) -> List[Dict[str, Any]]:
     if manager is None:
         return []
     items: List[Dict[str, Any]] = []
+    by_key: Dict[str, int] = {}
     for task_id in dict.fromkeys(task_ids):
         item = _task_item(manager, task_id)
-        if item is not None:
+        if item is None:
+            continue
+        # 同一子线程的追问/重试只占一行（行 key = thread_id），用最新轮次状态覆盖
+        row_key = _thread_id_for(manager, task_id)
+        item["task_id"] = row_key
+        if row_key != task_id:
+            item["current_task_id"] = task_id
+        if row_key in by_key:
+            items[by_key[row_key]] = item
+        else:
+            by_key[row_key] = len(items)
             items.append(item)
     return items

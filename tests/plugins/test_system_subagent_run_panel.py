@@ -663,3 +663,97 @@ def test_register_ui_registers_panel_slot(fresh_registry):
         pkg.unload_ui(fresh_registry)
 
     assert pkg._bridge is None
+
+
+# ──────────────────── 同一子代理续聊复用行 ────────────────────
+
+
+def test_panel_reopen_task_reuses_row_and_resets_state(panel):
+    panel.add_task("th1", "coder", "第一轮", model_name="gpt-4o")
+    row = panel._rows["th1"]
+    row.increment_tool_count()
+    panel.finish_task("th1", success=True)
+    assert row.is_running is False
+    assert panel.is_collapsed() is True
+
+    panel.reopen_task("th1", "coder", "追问一轮", model_name="gpt-4o", current_task_id="turn2")
+
+    assert panel.task_ids() == ["th1"]
+    assert row.is_running is True
+    assert row._tool_count == 0
+    assert row.current_task_id == "turn2"
+    assert row.desc_label.text() == "追问一轮"
+    assert panel.is_collapsed() is False
+    assert "th1" not in panel._finished_order
+    assert row._stop_btn_detail.isHidden() is False
+    assert row._header_widget.layout().indexOf(row._rotating_icon) >= 0
+    assert row._success_label is None
+
+
+def test_panel_row_actions_use_current_turn_task_id(panel):
+    panel.add_task("th1", "coder", "第一轮", current_task_id="turn1")
+    panel.reopen_task("th1", "coder", "追问", current_task_id="turn2")
+    entered = []
+    stopped = []
+    panel.enterSessionRequested.connect(lambda tid, name: entered.append((tid, name)))
+    panel.stopRequested.connect(stopped.append)
+
+    panel._rows["th1"]._on_enter_session_clicked()
+    panel._rows["th1"]._on_stop_clicked()
+
+    assert entered == [("turn2", "coder")]
+    assert stopped == ["turn2"]
+
+
+def test_bridge_reuses_row_for_thread_followup(bridge_env):
+    bridge, _reg, host, manager, card = bridge_env
+    manager._task_thread_ids = {"t1": "t1", "t2": "t1"}
+    manager._running_tasks["t1"] = _FakeExecutor("coder", "写代码")
+    manager.task_started.emit("t1", "coder", "写代码")
+    panel = card.get_inline_panel(PANEL_ID)
+    panel._rows["t1"].increment_tool_count()
+
+    manager._finished_tasks["t1"] = {"error": ""}
+    manager._running_tasks.pop("t1")
+    manager.task_finished.emit("t1", "done")
+    assert panel._rows["t1"].is_running is False
+
+    executor2 = _FakeExecutor("coder", "再改一版")
+    manager._running_tasks["t2"] = executor2
+    manager.task_started.emit("t2", "coder", "再改一版")
+
+    assert panel.task_ids() == ["t1"]
+    row = panel._rows["t1"]
+    assert row.is_running is True
+    assert row.current_task_id == "t2"
+    assert row.desc_label.text() == "再改一版"
+    assert row._tool_count == 0
+
+    executor2.tool_call_started.emit("t2", "edit_file", {})
+    assert row._tool_count == 1
+
+    # 行内动作按当前轮次 task_id 定位到宿主
+    panel._rows["t1"]._on_enter_session_clicked()
+    panel._rows["t1"]._on_stop_clicked()
+    assert host.entered == [("t2", "coder")]
+    assert host.stopped == ["t2"]
+
+
+def test_bridge_followup_reuses_history_row(bridge_env):
+    """会话回看重建的历史行（行 key = thread_id）在追问时同样复用，不新增行。"""
+    bridge, _reg, host, manager, card = bridge_env
+    panel = card.ensure_inline_panel(PANEL_ID, collapsed=True)
+    panel.restore_items(
+        [{"task_id": "th1", "current_task_id": "t1", "agent_name": "coder", "description": "历史任务"}]
+    )
+    assert panel._rows["th1"].current_task_id == "t1"
+
+    manager._task_thread_ids = {"t2": "th1"}
+    manager._running_tasks["t2"] = _FakeExecutor("coder", "追问一轮")
+    manager.task_started.emit("t2", "coder", "追问一轮")
+
+    assert panel.task_ids() == ["th1"]
+    row = panel._rows["th1"]
+    assert row.is_running is True
+    assert row.current_task_id == "t2"
+    assert row.desc_label.text() == "追问一轮"

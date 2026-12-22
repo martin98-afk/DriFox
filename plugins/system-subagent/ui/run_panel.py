@@ -131,11 +131,13 @@ class SubAgentRunPanel(QWidget):
         task_description: str,
         model_name: str = "",
         elapsed_seconds: int = 0,
+        current_task_id: str = "",
     ) -> None:
         """添加运行中任务行；已存在则只补模型名（保留已有统计，重开不重置）。
 
         elapsed_seconds：迁卡补投影时传任务已运行秒数，新行回拨计时起点，
         保证「跟最新卡」后耗时连续不归零（与 show_completed_task 同语义）。
+        current_task_id：当前轮次的 task_id（行 key 是子线程 id，追问换 turn 不换行）。
         """
         existing = self._rows.get(task_id)
         if existing is not None:
@@ -144,7 +146,9 @@ class SubAgentRunPanel(QWidget):
             self._emit_height()
             return
 
-        row = AgentTaskRow(task_id, agent_name, task_description, model_name, self._body_wrap)
+        row = AgentTaskRow(
+            task_id, agent_name, task_description, model_name, self._body_wrap, current_task_id=current_task_id
+        )
         row.toggled.connect(self._on_row_toggled)
         row.enter_session_requested.connect(self._on_row_enter_session)
         row.stop_requested.connect(self._on_row_stop)
@@ -182,6 +186,40 @@ class SubAgentRunPanel(QWidget):
         self._update_stats()
         if all(not r.is_running for r in self._rows.values()):
             self._set_collapsed(True, animate=True)
+        self._emit_height()
+
+    def reopen_task(
+        self,
+        task_id: str,
+        agent_name: str,
+        task_description: str,
+        model_name: str = "",
+        elapsed_seconds: int = 0,
+        current_task_id: str = "",
+    ) -> None:
+        """同一子代理续聊：复用已有行并切回运行中（不新增子代理行）。
+
+        行 key 是子线程 thread_id，追问/重试/恢复换的是 current_task_id。
+        行不存在（新卡/已淘汰）时退化为 add_task。
+        """
+        row = self._rows.get(task_id)
+        if row is None:
+            self.add_task(
+                task_id,
+                agent_name,
+                task_description,
+                model_name,
+                elapsed_seconds,
+                current_task_id=current_task_id,
+            )
+            return
+        row.reopen(task_description, model_name, current_task_id)
+        if task_id in self._finished_order:
+            self._finished_order = [tid for tid in self._finished_order if tid != task_id]
+        self._ensure_expanded()
+        self._sync_visibility()
+        self._update_stats()
+        self._start_ticks()
         self._emit_height()
 
     def add_tool_call(self, task_id: str, tool_name: str = "", args: Optional[dict] = None) -> None:
@@ -283,6 +321,7 @@ class SubAgentRunPanel(QWidget):
                 elapsed_seconds=int(item.get("elapsed_seconds") or 0),
                 context_usage=str(item.get("context_usage") or ""),
                 success=bool(item.get("success", True)),
+                current_task_id=str(item.get("current_task_id") or ""),
             )
             restored = True
         if restored and not self._needs_tick():
@@ -300,17 +339,21 @@ class SubAgentRunPanel(QWidget):
         elapsed_seconds: int = 0,
         context_usage: str = "",
         success: bool = True,
+        current_task_id: str = "",
     ) -> None:
         """补一条已完成任务行（会话重载 / 历史回看）。
 
         Args:
             success: 是否成功完成（失败/中止的行显示 ❌）
+            current_task_id: 该子线程最新轮次的 task_id（进入会话/停止按此定位）
         """
         if task_id in self._rows:
             return
         import time as _time
 
-        row = AgentTaskRow(task_id, agent_name, task_description, model_name, self._body_wrap)
+        row = AgentTaskRow(
+            task_id, agent_name, task_description, model_name, self._body_wrap, current_task_id=current_task_id
+        )
         row.toggled.connect(self._on_row_toggled)
         row.enter_session_requested.connect(self._on_row_enter_session)
         self._rows[task_id] = row
@@ -426,10 +469,14 @@ class SubAgentRunPanel(QWidget):
 
     def _on_row_enter_session(self, task_id: str) -> None:
         row = self._rows.get(task_id)
-        self.enterSessionRequested.emit(task_id, row.agent_name if row else "")
+        # 行 key 是子线程 id；进入会话按当前轮次的 task_id 定位日志
+        turn_id = (getattr(row, "current_task_id", "") or task_id) if row is not None else task_id
+        self.enterSessionRequested.emit(turn_id, row.agent_name if row else "")
 
     def _on_row_stop(self, task_id: str) -> None:
-        self.stopRequested.emit(task_id)
+        row = self._rows.get(task_id)
+        turn_id = (getattr(row, "current_task_id", "") or task_id) if row is not None else task_id
+        self.stopRequested.emit(turn_id)
 
     @staticmethod
     def _resolve_context_info(model_name: str) -> str:

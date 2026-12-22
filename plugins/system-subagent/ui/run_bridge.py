@@ -27,6 +27,8 @@ except ImportError:  # pragma: no cover - 仅单文件加载路径
 PANEL_ID = "subagent_run"
 _SELF_PLUGIN = "system-subagent"
 _HEARTBEAT_MS = 1000
+# task_id → 行 key 映射保留上限（追问沿用的 thread_id 映射，防长期运行无限累积）
+_MAX_TASK_ROWS = 2048
 # 跨会话完成态保留上限：等窗口切回任务所属会话后补投影收尾，防无限累积
 _MAX_RETAINED_FINISHED = 64
 
@@ -74,6 +76,8 @@ class SubAgentRunBridge(QObject):
         self._bindings: Dict[str, _Binding] = {}
         # task_id → 运行中任务记录（完成后即出表，行留在面板上）
         self._tasks: Dict[str, Dict[str, Any]] = {}
+        # task_id → 面板行 key（同子线程的追问/重试/恢复沿用 thread_id，归到同一行）
+        self._task_rows: Dict[str, str] = {}
         # 面板构造钩子（start 注册 / stop 注销；历史回填的面板也经它接线）
         self._panel_hook: Optional[Any] = None
 
@@ -98,6 +102,7 @@ class SubAgentRunBridge(QObject):
             self._unbind(binding)
         self._bindings.clear()
         self._tasks.clear()
+        self._task_rows.clear()
         hook, self._panel_hook = self._panel_hook, None
         if hook is not None and unregister_panel_created_hook is not None:
             unregister_panel_created_hook(hook)
@@ -180,7 +185,7 @@ class SubAgentRunBridge(QObject):
                     continue
                 if rec.get("finished"):
                     try:
-                        panel.finish_task(task_id, bool(rec.get("success", True)))
+                        panel.finish_task(self._row_key(task_id), bool(rec.get("success", True)))
                     except (RuntimeError, AttributeError):
                         pass
                     self._tasks.pop(task_id, None)
@@ -230,6 +235,30 @@ class SubAgentRunBridge(QObject):
 
     # ── manager 事件 ──
 
+    def _row_key(self, task_id: str) -> str:
+        """task_id → 面板行 key（同子线程续聊沿用 thread_id，缺省 task_id 自身）。"""
+        return self._task_rows.get(task_id, task_id)
+
+    def _thread_id_for_task(self, manager: Any, task_id: str) -> str:
+        """任务所属子线程 id；取不到（无 thread_store 的旧路径/替身）回退 task_id。"""
+        mapping = getattr(manager, "_task_thread_ids", None)
+        if mapping is not None:
+            try:
+                tid = str(mapping.get(task_id) or "")
+            except Exception:  # noqa: BLE001 - 映射读取失败按独立线程
+                tid = ""
+            if tid:
+                return tid
+        store = getattr(manager, "thread_store", None)
+        if store is not None:
+            try:
+                tid = str(store.thread_for_turn(task_id) or "")
+            except Exception:  # noqa: BLE001 - 存储查询失败按独立线程
+                tid = ""
+            if tid:
+                return tid
+        return task_id
+
     def _on_task_started(self, window_id: str, task_id: str, agent_name: str, task_description: str) -> None:
         binding = self._bindings.get(window_id)
         if binding is None:
@@ -247,9 +276,18 @@ class SubAgentRunBridge(QObject):
         if not session_id:
             session_id = self._window_session_id(window_id)
 
+        # 行身份 = 子线程 id：追问/重试/恢复换 task_id 但沿用 thread_id，
+        # 归到同一行更新状态，不新增子代理行。
+        row_key = self._thread_id_for_task(manager, task_id)
+        self._task_rows[task_id] = row_key
+        if len(self._task_rows) > _MAX_TASK_ROWS:
+            for stale in list(self._task_rows)[: _MAX_TASK_ROWS // 2]:
+                self._task_rows.pop(stale, None)
+
         self._tasks[task_id] = {
             "window_id": window_id,
             "session_id": session_id,
+            "row_key": row_key,
             "agent_name": getattr(executor, "display_name", "") or agent_name,
             "description": task_description,
             "model_name": model_name,
@@ -303,7 +341,7 @@ class SubAgentRunBridge(QObject):
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
             try:
-                panel.set_task_tool_count(task_id, rec["tool_count"])
+                panel.set_task_tool_count(self._row_key(task_id), rec["tool_count"])
             except (RuntimeError, AttributeError):
                 pass
 
@@ -316,7 +354,7 @@ class SubAgentRunBridge(QObject):
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
             try:
-                panel.set_task_context(task_id, rec["context"])
+                panel.set_task_context(self._row_key(task_id), rec["context"])
             except (RuntimeError, AttributeError):
                 pass
 
@@ -332,7 +370,7 @@ class SubAgentRunBridge(QObject):
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
             try:
-                panel.set_task_status(task_id, message)
+                panel.set_task_status(self._row_key(task_id), message)
             except (RuntimeError, AttributeError):
                 pass
 
@@ -353,7 +391,7 @@ class SubAgentRunBridge(QObject):
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
             try:
-                panel.set_task_status(task_id, text)
+                panel.set_task_status(self._row_key(task_id), text)
             except (RuntimeError, AttributeError):
                 pass
 
@@ -377,7 +415,7 @@ class SubAgentRunBridge(QObject):
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
             try:
-                panel.finish_task(task_id, success)
+                panel.finish_task(self._row_key(task_id), success)
             except (RuntimeError, AttributeError):
                 pass
             # 完成后即出表：面板行保留展示，新批次不再迁移旧行（跟最新卡语义）
@@ -392,7 +430,7 @@ class SubAgentRunBridge(QObject):
         panel = self._panel(window_id)
         if panel is not None:
             try:
-                panel.set_task_delivery_status(task_id, status)
+                panel.set_task_delivery_status(self._row_key(task_id), status)
             except (RuntimeError, AttributeError):
                 pass
 
@@ -501,18 +539,37 @@ class SubAgentRunBridge(QObject):
             panel = self._panel(window_id, str(rec.get("session_id") or ""))
         if panel is None:
             return None
+        row_key = str(rec.get("row_key") or self._row_key(task_id))
         try:
             started_at = rec.get("started_at")
             elapsed_seconds = max(0, int(time.time() - started_at)) if started_at else 0
-            panel.add_task(task_id, rec["agent_name"], rec["description"], rec["model_name"], elapsed_seconds)
+            if panel.has_task(row_key):
+                # 同一子代理续聊：复用原行并切回运行中，不新增子代理行
+                panel.reopen_task(
+                    row_key,
+                    rec["agent_name"],
+                    rec["description"],
+                    rec["model_name"],
+                    elapsed_seconds,
+                    current_task_id=task_id,
+                )
+            else:
+                panel.add_task(
+                    row_key,
+                    rec["agent_name"],
+                    rec["description"],
+                    rec["model_name"],
+                    elapsed_seconds,
+                    current_task_id=task_id,
+                )
             if rec["tool_count"]:
-                panel.set_task_tool_count(task_id, rec["tool_count"])
+                panel.set_task_tool_count(row_key, rec["tool_count"])
             if rec["context"]:
-                panel.set_task_context(task_id, rec["context"])
+                panel.set_task_context(row_key, rec["context"])
             if rec.get("status"):
-                panel.set_task_status(task_id, rec["status"])
+                panel.set_task_status(row_key, rec["status"])
             if rec["finished"]:
-                panel.finish_task(task_id, rec["success"])
+                panel.finish_task(row_key, rec["success"])
         except (RuntimeError, AttributeError) as e:
             logger.debug(f"[system-subagent] 面板投影失败 {task_id}: {e}")
         return panel
@@ -524,8 +581,9 @@ class SubAgentRunBridge(QObject):
         panel = self._panel(window_id, session_id)
         if panel is None:
             return None
+        row_key = str(rec.get("row_key") or self._row_key(task_id)) if rec is not None else self._row_key(task_id)
         try:
-            if not panel.has_task(task_id):
+            if not panel.has_task(row_key):
                 self._project(window_id, task_id, panel)
         except (RuntimeError, AttributeError):
             return None

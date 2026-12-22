@@ -90,9 +90,20 @@ class AgentTaskRow(QFrame):
     enter_session_requested = pyqtSignal(str)  # task_id, 当用户点击"进入会话"时发出
     stop_requested = pyqtSignal(str)  # task_id, 当用户点击停止按钮时发出
 
-    def __init__(self, task_id: str, agent_name: str, task_desc: str, model_name: str = "", parent=None):
+    def __init__(
+        self,
+        task_id: str,
+        agent_name: str,
+        task_desc: str,
+        model_name: str = "",
+        parent=None,
+        current_task_id: str = "",
+    ):
         super().__init__(parent)
         self.task_id = task_id
+        # 行身份是子线程（thread_id）；current_task_id 是本轮 turn 的 task_id，
+        # 追问/重试/恢复换 turn 不换行，「进入会话」「停止」按它定位。
+        self.current_task_id = current_task_id or task_id
         self.agent_name = agent_name
         self.task_desc = task_desc
         self.model_name = model_name
@@ -393,6 +404,68 @@ class AgentTaskRow(QFrame):
         self.stop_requested.emit(self.task_id)
 
     # ── 公共方法 ──────────────────────────────────────
+
+    def set_description(self, task_desc: str):
+        """更新任务描述（续聊复用行时替换为本轮追问内容）。"""
+        desc = (task_desc or "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+        self.task_desc = desc
+        self._full_desc = desc
+        if len(desc) > 55:
+            desc = desc[:55] + "..."
+        self.desc_label.setText(desc)
+
+    def reopen(self, task_description: str = "", model_name: str = "", current_task_id: str = ""):
+        """同一子代理续聊：已完成的点击行切回运行中并重置本轮统计。
+
+        行身份 task_id 是 thread_id，续聊只换 current_task_id；同一 turn
+        重复投影时保持已有统计不重置。
+        """
+        turn_id = current_task_id or self.task_id
+        if task_description:
+            self.set_description(task_description)
+        if model_name:
+            self.set_model_name(model_name)
+        if self.is_running and not self._is_finished and self.current_task_id == turn_id:
+            return
+        self.current_task_id = turn_id
+        self.is_running = True
+        self._is_finished = False
+        self._start_time = time.time()
+        self._tool_count = 0
+        self.tool_count_label.setText("🔧0")
+        if self._tool_label_detail:
+            self._tool_label_detail.setText("0 次调用")
+        self._context_info = ""
+        if self._ctx_label_detail:
+            self._ctx_label_detail.setText("—")
+        self._delivery_status = ""
+        self.status_label.setText("")
+        self.status_label.setVisible(False)
+        self.time_label.setText("⏱00:00")
+        if self._elapsed_label_detail:
+            self._elapsed_label_detail.setText("00:00")
+        self._restore_running_icon()
+        if hasattr(self, "_stop_btn_detail"):
+            self._stop_btn_detail.setVisible(True)
+
+    def _restore_running_icon(self):
+        """把完成/错误图标换回旋转图标（finish 的反向操作）。"""
+        layout = self._header_widget.layout()
+        if layout is None:
+            return
+        anchor = getattr(self, "_error_label", None) or self._success_label
+        pos = layout.indexOf(anchor) if anchor is not None else layout.indexOf(self._rotating_icon)
+        if anchor is not None:
+            layout.removeWidget(anchor)
+            anchor.setParent(None)
+            anchor.deleteLater()
+            self._error_label = None
+            self._success_label = None
+        if layout.indexOf(self._rotating_icon) < 0:
+            if pos < 0:
+                pos = 1
+            layout.insertWidget(pos, self._rotating_icon)
+        self._rotating_icon.setVisible(True)
 
     def sizeHint(self):
         """只返回可见部分的高度：header + 展开后的详情面板"""

@@ -383,6 +383,10 @@ class SubAgentManager(QObject):
         self._finished_tasks = _BoundedTaskDict(
             maxlen=200
         )  # task_id -> {"result": str, "error": str, "session_id": str}
+        # task_id → 所属子线程 thread_id：同一子线程的追问/重试/恢复会带新的
+        # task_id 但沿用原 thread_id（thread_store.start 以 thread_id or task_id
+        # 建轮次）。运行面板按 thread_id 归并行、历史回填按 thread_id 去重。
+        self._task_thread_ids = _BoundedTaskDict(maxlen=200)
         # 结算幂等标记：同一 task_id 只进一次完成链。executor 线程的两种出口
         # 信号（finished_with_result / error_occurred）与 stall 路径可能对同一
         # 任务先后到达，重复结算会让 _batch_completed 超发、下一批提前汇总。
@@ -1265,6 +1269,8 @@ class SubAgentManager(QObject):
 
             # ★ T24：转发子智能体 ask 权限请求到主线程（带 window_id 供多窗口定位弹窗）
             executor.permission_requested.connect(self._forward_permission_request)
+
+            self._task_thread_ids[task_id] = thread_id or task_id
 
             if self.thread_store is not None:
                 cwd = self._session_workdir(task_session_id)

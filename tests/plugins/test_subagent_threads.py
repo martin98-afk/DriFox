@@ -142,6 +142,8 @@ def test_dispatch_followup_and_historical_fork(store, manager, monkeypatch):
     assert manager.latest_task_for_session("session")["summary"]["status"] == "finished"
     follow = control("send", message="second question")
     assert follow["thread_id"] == thread and follow["turn_id"] != thread
+    # 追问换 turn 沿用同一 thread_id：运行面板按 thread_id 归并到同一行
+    assert manager._task_thread_ids[follow["turn_id"]] == thread
     assert [msg["content"] for msg in requests[1][-3:]] == [
         "## 子任务\nfirst question",
         "answer 1",
@@ -149,6 +151,7 @@ def test_dispatch_followup_and_historical_fork(store, manager, monkeypatch):
     ]
     fork = control("fork", turn_id=thread, message="branch question")
     assert fork["thread_id"] != thread
+    assert manager._task_thread_ids[fork["turn_id"]] == fork["thread_id"]
     branch = store.lookup("session", fork["thread_id"])
     assert (branch["parent_id"], branch["source_turn"]) == (thread, thread)
     assert requests[2][:-1] == requests[1][:-1]
