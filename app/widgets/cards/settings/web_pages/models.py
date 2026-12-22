@@ -285,15 +285,16 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     border: 0;
     border-radius: 5px;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     cursor: grab;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     touch-action: none;
+    opacity: 1;
 }
-.mw-drag-handle svg { width: 14px; height: 14px; }
-.mw-drag-handle:hover { background: var(--selected); color: var(--text-secondary); }
+.mw-drag-handle svg { width: 15px; height: 15px; display: block; flex: 0 0 auto; }
+.mw-drag-handle:hover { background: var(--selected); color: var(--text); }
 .mw-drag-handle:active { cursor: grabbing; }
 .mw-chosen-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .mw-chosen-name-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
@@ -423,6 +424,7 @@ const MW_CTX_PRESETS = [
     { label: "1Mi", tokens: 1048576 },
     { label: "1.05M", tokens: 1050000 },
 ];
+const MW_GRIP_FALLBACK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.75"/><circle cx="15" cy="6" r="1.75"/><circle cx="9" cy="12" r="1.75"/><circle cx="15" cy="12" r="1.75"/><circle cx="9" cy="18" r="1.75"/><circle cx="15" cy="18" r="1.75"/></svg>';
 const MW_MAX_PRESETS = [
     { label: "8Ki", tokens: 8192 },
     { label: "64k", tokens: 64000 },
@@ -1125,6 +1127,7 @@ function makeModels(row) {
             const line = el("div", "mw-avail-row");
             line.dataset.model = item.name;
             line.dataset.bound = isBound ? "true" : "false";
+            if (item.custom) line.dataset.custom = "true";
             const check = el("button", "mw-check");
             check.type = "button";
             check.setAttribute("role", "checkbox");
@@ -1186,6 +1189,9 @@ function makeModels(row) {
         rightCount.textContent = String(chosen.length);
         chosenList.textContent = "";
         const availNames = availableNameSet();
+        const customAvail = new Set(
+            available.filter((it) => it && it.custom).map((it) => it.name)
+        );
 
         visible.forEach((item) => {
             const line = el("div", "mw-chosen-row");
@@ -1195,7 +1201,7 @@ function makeModels(row) {
             const dragHandle = el("button", "mw-drag-handle");
             dragHandle.type = "button";
             dragHandle.title = "拖动排序";
-            dragHandle.innerHTML = (window.WebDragSort && window.WebDragSort.gripSvg) || "";
+            dragHandle.innerHTML = (window.WebDragSort && window.WebDragSort.gripSvg) || MW_GRIP_FALLBACK;
             dragHandle.setAttribute("aria-label", "拖动排序 " + item.name);
             head.appendChild(dragHandle);
 
@@ -1208,7 +1214,7 @@ function makeModels(row) {
             name.title = item.name;
             name.textContent = item.name;
             nameLine.appendChild(name);
-            if (!availNames.has(item.name)) {
+            if (customAvail.has(item.name) || !availNames.has(item.name)) {
                 nameLine.appendChild(el("span", "model-badge", "自定义"));
             }
             const meta = el("span", "mw-row-meta", item.meta || "");

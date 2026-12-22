@@ -17,16 +17,18 @@
 """
 
 GRIP_SVG = (
-    '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'
-    '<circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/>'
-    '<circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/>'
-    '<circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/>'
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">'
+    '<circle cx="9" cy="6" r="1.75"/><circle cx="15" cy="6" r="1.75"/>'
+    '<circle cx="9" cy="12" r="1.75"/><circle cx="15" cy="12" r="1.75"/>'
+    '<circle cx="9" cy="18" r="1.75"/><circle cx="15" cy="18" r="1.75"/>'
     "</svg>"
 )
 
 STYLE = """/* 系统级 Web 拖拽排序：被拖行浮起 + 占位槽 + 相邻行 FLIP 补位 */
 .wds-dragging {
-    opacity: .96 !important;
+    /* 拖拽浮起必须有不透明底色：透明底会把下方行文字透出来造成重叠 */
+    background: var(--drag-bg, var(--surface, var(--panel, #ffffff))) !important;
+    opacity: 1 !important;
     border-color: var(--accent, var(--border-strong, #f59e0b)) !important;
     box-shadow: 0 10px 26px rgba(0, 0, 0, .22) !important;
     cursor: grabbing !important;
@@ -137,6 +139,12 @@ SCRIPT = (
         from: fromIndex,
         pointerId: ev.pointerId,
       };
+      document.addEventListener('pointermove', onPointerMove);
+      document.addEventListener('pointerup', onPointerUp);
+      document.addEventListener('pointercancel', onPointerCancel);
+      if (typeof options.onDragStart === 'function') {
+        try { options.onDragStart(row); } catch (e) {}
+      }
     }
 
     function placePlaceholder(clientY) {
@@ -163,6 +171,9 @@ SCRIPT = (
       if (!drag) return;
       var current = drag;
       drag = null;
+      document.removeEventListener('pointermove', onPointerMove);
+      document.removeEventListener('pointerup', onPointerUp);
+      document.removeEventListener('pointercancel', onPointerCancel);
       var row = current.row;
       var ph = current.ph;
       if (ph.parentNode === list) {
@@ -181,22 +192,26 @@ SCRIPT = (
       row.style.boxSizing = '';
       row.style.pointerEvents = '';
       row.classList.remove('wds-dragging');
-      if (cancelled) return;
-      var order = directRows();
-      var to = order.indexOf(row);
-      if (to >= 0 && to !== current.from && typeof options.onReorder === 'function') {
-        try {
-          options.onReorder({
-            row: row,
-            order: order,
-            from: current.from,
-            to: to,
-            list: list,
-            itemSelector: itemSelector,
-          });
-        } catch (e) {
-          // 回调异常不影响页面拖拽机制
+      if (!cancelled) {
+        var order = directRows();
+        var to = order.indexOf(row);
+        if (to >= 0 && to !== current.from && typeof options.onReorder === 'function') {
+          try {
+            options.onReorder({
+              row: row,
+              order: order,
+              from: current.from,
+              to: to,
+              list: list,
+              itemSelector: itemSelector,
+            });
+          } catch (e) {
+            // 回调异常不影响页面拖拽机制
+          }
         }
+      }
+      if (typeof options.onDragEnd === 'function') {
+        try { options.onDragEnd(cancelled); } catch (e) {}
       }
     }
 
@@ -220,9 +235,6 @@ SCRIPT = (
     }
     function onPointerUp() { finishDrag(false); }
     function onPointerCancel() { finishDrag(true); }
-    document.addEventListener('pointermove', onPointerMove);
-    document.addEventListener('pointerup', onPointerUp);
-    document.addEventListener('pointercancel', onPointerCancel);
 
     return {
       isDragging: function () { return !!drag; },

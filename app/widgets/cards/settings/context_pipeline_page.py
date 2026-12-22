@@ -48,13 +48,15 @@ _STYLE = r"""
 .cpw-main { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(210px,1fr); gap:10px; align-items:start; }
 .cpw-list { display:flex; flex-direction:column; margin-top:8px; }
 .cpw-list.dragging-list .cpw-connector { visibility:hidden; }
-.cpw-step { position:relative; display:grid; grid-template-columns:16px 24px minmax(0,1fr) auto auto; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--border); border-radius:10px; background:var(--sunken); cursor:pointer; transition:border-color .15s, background .15s, transform .16s ease, box-shadow .16s ease; }
+.cpw-step { position:relative; display:grid; grid-template-columns:20px 24px minmax(0,1fr) auto auto; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--border); border-radius:10px; background:var(--sunken); cursor:pointer; transition:border-color .15s, background .15s, transform .16s ease, box-shadow .16s ease; }
 .cpw-step.no-grip { grid-template-columns:24px minmax(0,1fr) auto; }
 .cpw-step:hover { border-color:var(--border-strong); }
 .cpw-step.selected { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 12%, transparent); }
-.cpw-step.dragging { z-index:20; border-color:var(--accent); background:var(--panel); box-shadow:0 12px 28px rgba(0,0,0,.28); opacity:.97; transition:none; cursor:grabbing; }
-.cpw-grip { color:var(--text-muted); font-size:.92em; cursor:grab; user-select:none; text-align:center; }
-.cpw-step.dragging .cpw-grip { cursor:grabbing; }
+.cpw-grip { width:20px; height:24px; padding:0; border:0; border-radius:5px; background:transparent; color:var(--text-secondary); cursor:grab; display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; touch-action:none; opacity:1; }
+.cpw-grip svg { width:15px; height:15px; display:block; flex:0 0 auto; }
+.cpw-grip:hover { background:var(--hover); color:var(--text); }
+.cpw-grip:active { cursor:grabbing; }
+.cpw-grip:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 .cpw-num { width:24px; height:24px; display:grid; place-items:center; border-radius:6px; background:var(--sunken); color:var(--text-secondary); font-size:.8em; font-weight:600; font-variant-numeric:tabular-nums; }
 .cpw-step.selected .cpw-num { background:var(--accent); color:var(--switch-knob); }
 .cpw-step-copy { min-width:0; }
@@ -333,7 +335,7 @@ function renderSteps(){
     const dtxt=!metric?'未试跑':metric.preview_skipped?'未预览':metric.failed?'执行失败':
       metric.not_triggered?'未触发':metric.changed?metric.changed+' 条变化 · '+deltaText(d):'无变化';
     return `<article class="cpw-step${m.id===selectedTier?' selected':''}" data-id="${esc(m.id)}">`+
-      `<span class="cpw-grip" data-grip="1" title="拖动排序">⠿</span>`+
+      `<button type="button" class="cpw-grip" data-grip="1" title="拖动排序" aria-label="拖动排序 ${esc(m.label)}">${(window.WebDragSort && window.WebDragSort.gripSvg) || '⠿'}</button>`+
       `<span class="cpw-num">${String(i+1).padStart(2,'0')}</span>`+
       '<button type="button" class="cpw-step-copy cpw-step-select" data-step-select="'+esc(m.id)+'" aria-pressed="'+(m.id===selectedTier)+'" title="'+esc(m.description)+'">'+
         '<span class="cpw-step-name">'+esc(m.label)+'</span><span class="cpw-step-desc cpw-delta '+dcls+'">'+dtxt+'</span></button>'+
@@ -462,47 +464,49 @@ function bind(){
   root.querySelectorAll('[data-step-select]').forEach(button=>button.addEventListener('click',()=>action('select:'+button.dataset.stepSelect)));
   root.querySelectorAll('.cpw-step[data-id]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button,[data-grip]'))return;action('select:'+row.dataset.id)}));
   root.querySelectorAll('.cpw-step[data-group]').forEach(row=>row.addEventListener('click',e=>{if(e.target.closest('button'))return;action('selectgroup:'+row.dataset.group)}));
-}
-let drag=null, dragMark=null;
-root.addEventListener('mousedown',e=>{
-  const grip=e.target.closest('[data-grip]');
-  if(grip){
-    const row=grip.closest('.cpw-step[data-id]');
-    if(!row) return;
-    const rows=Array.from(root.querySelectorAll('#pipelineList .cpw-step[data-id]'));
-    const rects=rows.map(r=>{const b=r.getBoundingClientRect();return {top:b.top,bottom:b.bottom,mid:(b.top+b.bottom)/2}});
-    const from=rows.indexOf(row);
-    const gap=rects.length>1?rects[1].top-rects[0].bottom:0;
-    const step=rects[from].bottom-rects[from].top+gap;
-    drag={row,rows,rects,from,step,startY:e.clientY,newIndex:from};
-    row.classList.add('dragging');
-    const listEl=row.closest('.cpw-list');
-    if(listEl) listEl.classList.add('dragging-list');
-    e.preventDefault();
-    return;
+  if(pipelineSort && pipelineSort.isDragging()) pipelineSort.finish();
+  const sortableList=root.querySelector('#pipelineList');
+  pipelineSort=null;
+  if(sortableList && window.WebDragSort && window.WebDragSort.attach){
+    pipelineSort=window.WebDragSort.attach(sortableList,{
+      itemSelector:'.cpw-step[data-id]',
+      handleSelector:'[data-grip]',
+      onDragStart:function(){ sortableList.classList.add('dragging-list'); },
+      onDragEnd:function(){ sortableList.classList.remove('dragging-list'); },
+      onReorder:function(info){
+        const rows=info.order||[];
+        const ids=rows.map(function(r){return r.dataset.id;});
+        const connectors=Array.from(sortableList.querySelectorAll('.cpw-connector'));
+        const rowsById=new Map(rows.map(function(r){return [r.dataset.id,r];}));
+        ids.forEach(function(id,index){
+          const row=rowsById.get(id);
+          if(!row) return;
+          sortableList.appendChild(row);
+          const num=row.querySelector('.cpw-num');
+          if(num) num.textContent=String(index+1).padStart(2,'0');
+          const connector=connectors[index];
+          if(connector){
+            const span=connector.querySelector('span');
+            if(span) span.textContent='';
+            sortableList.appendChild(connector);
+          }
+        });
+        markDraftDirty();
+        action('reorder:'+ids.join('|'));
+      },
+    });
   }
+}
+let dragMark=null, pipelineSort=null;
+root.addEventListener('mousedown',e=>{
   const mark=e.target.closest('[data-mark]');
   if(mark){
     dragMark={key:mark.dataset.mark,group:mark.dataset.group,ratio:null};
     e.preventDefault();
   }
 });
+
 document.addEventListener('mousemove',e=>{
-  if(drag){
-    const dy=e.clientY-drag.startY;
-    drag.row.style.transform=`translateY(${dy}px) scale(1.015)`;
-    const center=drag.rects[drag.from].mid+dy;
-    let newIndex=0;
-    for(let i=0;i<drag.rows.length;i++){ if(i===drag.from) continue; if(center>drag.rects[i].mid) newIndex++; }
-    drag.newIndex=newIndex;
-    drag.rows.forEach((r,idx)=>{
-      if(idx===drag.from) return;
-      let shift=0;
-      if(drag.from<newIndex && idx>drag.from && idx<=newIndex) shift=-drag.step;
-      else if(drag.from>newIndex && idx>=newIndex && idx<drag.from) shift=drag.step;
-      r.style.transform=shift?`translateY(${shift}px)`:'';
-    });
-  }
   if(dragMark){
     const axis=root.querySelector('#budgetAxis');
     if(!axis) return;
@@ -514,53 +518,6 @@ document.addEventListener('mousemove',e=>{
   }
 });
 document.addEventListener('mouseup',()=>{
-  if(drag){
-    const ids=drag.rows.map(r=>r.dataset.id);
-    const from=drag.from, to=drag.newIndex;
-    const listEl=drag.row.closest('.cpw-list');
-    const oldRects=new Map(drag.rows.map(row=>[row,row.getBoundingClientRect()]));
-    if(listEl) listEl.classList.remove('dragging-list');
-    if(to!==from && to>=0 && to<ids.length){
-      const moved=ids.splice(from,1)[0];
-      ids.splice(to,0,moved);
-      const rowsById=new Map(drag.rows.map(row=>[row.dataset.id,row]));
-      const connectors=Array.from(listEl.querySelectorAll('.cpw-connector'));
-      ids.forEach((id,index)=>{
-        const row=rowsById.get(id);
-        listEl.appendChild(row);
-        row.querySelector('.cpw-num').textContent=String(index+1).padStart(2,'0');
-        const connector=connectors[index];
-        if(connector){
-          connector.querySelector('span').textContent='';
-          listEl.appendChild(connector);
-        }
-      });
-      drag.rows.forEach(row=>{
-        row.classList.remove('dragging');
-        row.style.transition='none';
-        row.style.transform='';
-      });
-      const offsets=drag.rows.map(row=>{
-        const before=oldRects.get(row), after=row.getBoundingClientRect();
-        return {row,x:before.left-after.left,y:before.top-after.top};
-      });
-      offsets.forEach(({row,x,y})=>{row.style.transform=`translate(${x}px,${y}px)`});
-      void listEl.offsetHeight;
-      requestAnimationFrame(()=>offsets.forEach(({row})=>{
-        row.style.transition='';
-        row.style.transform='';
-      }));
-      markDraftDirty();
-      action('reorder:'+ids.join('|'));
-    }else{
-      drag.rows.forEach(row=>{
-        row.classList.remove('dragging');
-        row.style.transition='';
-        row.style.transform='';
-      });
-    }
-    drag=null;
-  }
   if(dragMark){
     const ratio=dragMark.ratio;
     const group=dragMark.group;

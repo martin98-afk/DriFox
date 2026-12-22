@@ -948,6 +948,47 @@ class _ProviderListBridge(QObject):
             return
         section.set_schema(schema)
 
+    @staticmethod
+    def _provider_group_key(config_id: str, info: dict) -> str:
+        """供应商所属分组（与 _provider_schema 分组口径一致，用于限制组内排序）。"""
+        from app.core.modelmeta.provider_profile import resolve_capability_type
+        from app.widgets.cards.settings.provider_setting_card import _group_of
+
+        cap = resolve_capability_type(info)
+        if cap != "chat":
+            return f"cap:{cap}"
+        return _group_of(info.get("provider_name", config_id), info)
+
+    def _move_provider_payload(self, payload) -> None:
+        """供应商列表拖拽排序：只允许同类分组内部移动，顺序写回配置字典。"""
+        if not isinstance(payload, dict):
+            return
+        name = str(payload.get("name") or "")
+        target = str(payload.get("target") or "")
+        if not name or not target or name == target:
+            return
+        providers = self._providers()
+        if name not in providers or target not in providers:
+            return
+        if self._provider_group_key(name, providers[name]) != self._provider_group_key(
+            target, providers[target]
+        ):
+            return
+        before = bool(payload.get("before", True))
+        keys = list(providers.keys())
+        try:
+            keys.remove(name)
+            target_idx = keys.index(target)
+        except ValueError:
+            return
+        keys.insert(target_idx if before else target_idx + 1, name)
+        new_providers = {k: providers[k] for k in keys}
+        from qfluentwidgets import qconfig
+
+        qconfig.set(self.cfg.llm_saved_providers, new_providers, save=True)
+        self.providerChanged.emit(new_providers)
+        self._refresh_items()
+
     def _select_provider(self, config_id: str) -> None:
         """点击行：设为默认服务商（写 llm_selected_model）"""
         providers = self._providers()
@@ -2902,6 +2943,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             bridge._show_add_dialog()
         elif action == "provider:add_custom":
             bridge.presetPicked.emit("__custom__")
+        elif action.startswith("provider:move:"):
+            try:
+                import json as _json
+
+                payload = _json.loads(action[len("provider:move:"):])
+            except Exception:  # noqa: BLE001
+                payload = None
+            move = getattr(bridge, "_move_provider_payload", None)
+            if callable(move):
+                move(payload)
         elif action.startswith("provider:wall_pick:"):
             bridge.presetPicked.emit(action[len("provider:wall_pick:"):])
         elif action.startswith("provider:edit:"):
@@ -5666,11 +5717,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """
         inactive = self._nav_btn_style(False).replace("QToolButton", "QToolButton#settingsNavBtn")
         active = self._nav_btn_style(True).replace("QToolButton", 'QToolButton#settingsNavBtn[active="true"]')
-        fullwindow = bool(self.__dict__.get("_fullwindow_mode", False))
-        nav_bg = Colors.TOOLBAR_BG if fullwindow else "transparent"
         return f"""
             QFrame#settingsSideNav {{
-                background: {nav_bg};
+                background: transparent;
                 border-right: 1px solid {Colors.DIVIDER_COLOR};
             }}
             QLabel#settingsNavTitle {{

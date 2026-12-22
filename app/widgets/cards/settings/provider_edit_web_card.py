@@ -486,12 +486,8 @@ class ProviderEditWebCard(QWidget):
             badges.append({"text": "多模态", "tone": "vision"})
         return badges
 
-    def _available_models(self) -> list:
-        """服务模型候选：实时获取结果 ∪ 内置/目录默认 ∪ 被过滤项 ∪ 配置默认。
-
-        对齐 codefox「服务端返回的模型优先」：获取到的模型先作为左侧可勾选
-        服务模型，不再自动塞进已绑定列表；取消勾选只解除绑定，不丢发现记录。
-        """
+    def _service_available_models(self) -> list:
+        """服务模型候选：实时获取结果 ∪ 内置/目录默认 ∪ 被过滤项 ∪ 配置默认。"""
         merged = get_merged_provider_models().get(self._provider_type, []) or []
         template = provider_default_config(self._provider_type) or {}
         defaults = [template.get("模型名称", ""), self.provider_info.get("模型名称", "")]
@@ -503,11 +499,28 @@ class ProviderEditWebCard(QWidget):
                     names.append(name)
         return names
 
+    def _custom_bound_models(self) -> list:
+        """已绑定但不在当前服务模型目录里的自定义/历史模型。"""
+        known = set(self._service_available_models())
+        return [m for m in self._models if m and m not in known]
+
+    def _available_models(self) -> list:
+        """左侧候选 = 已绑定的自定义模型（置顶） + 服务模型。
+
+        自定义模型若只存在于右栏，左栏会整片未勾选、右栏却有绑定内容，
+        看起来像「没选模型右边却有东西」。把它们补进左栏并保持勾选，两边状态一致。
+        """
+        return self._custom_bound_models() + self._service_available_models()
+
     def _available_items(self) -> list:
+        custom = set(self._custom_bound_models())
         items = []
         for name in self._available_models():
             caps = self._caps_for(name)
-            items.append({"name": name, "meta": self._model_meta(caps)})
+            item = {"name": name, "meta": self._model_meta(caps)}
+            if name in custom:
+                item["custom"] = True
+            items.append(item)
         return items
 
     def _discovery_payload(self) -> dict:

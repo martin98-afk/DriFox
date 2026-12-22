@@ -137,6 +137,39 @@ def test_provider_model_workspace_schema_and_binding(qapp, monkeypatch):
     card.dispose()
 
 
+def test_custom_bound_models_mirrored_in_available_list(qapp, monkeypatch):
+    """已绑定的自定义模型必须出现在左栏并保持勾选，不能左栏全空、右栏却有内容。"""
+    info = {
+        "provider_name": "DeepSeek",
+        "API_URL": "https://api.deepseek.com",
+        "API_KEY": "sk-test",
+        "认证方式": "bearer",
+        "模型列表": ["deepseek-chat", "jev-1.14", "gemini-decision-1"],
+        "模型名称": "deepseek-chat",
+        "name": "DeepSeek 主配置",
+    }
+    card, _fake = _provider_card(monkeypatch, info)
+    row = _models_row(card)
+    avail = row["available"]
+    names = [it["name"] for it in avail]
+    assert names[:2] == ["jev-1.14", "gemini-decision-1"], "自定义已绑定模型应置顶展示"
+    assert next(it for it in avail if it["name"] == "jev-1.14").get("custom") is True
+    assert next(it for it in avail if it["name"] == "deepseek-chat").get("custom") is None
+    assert "jev-1.14" in [it["name"] for it in row["items"]]
+    card.dispose()
+
+
+def test_settings_side_nav_background_transparent():
+    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    card.__dict__["_fullwindow_mode"] = True
+    qss = LLMSettingsCard._nav_frame_style(card)
+    assert "QFrame#settingsSideNav {" in qss
+    assert "background: transparent;" in qss
+    assert "TOOLBAR_BG" not in qss
+
+
 def test_provider_model_advanced_defaults_and_pinned_override(qapp, monkeypatch):
     card, fake_settings = _provider_card(monkeypatch)
     auto_ctx = card._caps_for("deepseek-chat").get("context_limit")

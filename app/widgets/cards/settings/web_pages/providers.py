@@ -68,10 +68,11 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     height: 12px;
     border-radius: 2px;
 }
+.pr-list-rows { display: flex; flex-direction: column; gap: 7px; }
 .provider-row {
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 9px;
     min-height: 54px;
     padding: 8px 12px;
     border: 1px solid var(--border);
@@ -80,7 +81,6 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     cursor: pointer;
     transition: border-color .15s, background .15s;
 }
-.provider-row + .provider-row { margin-top: 7px; }
 .provider-row:hover { background: var(--hover); border-color: var(--border-strong); }
 .provider-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .provider-row[data-default="true"] {
@@ -88,6 +88,27 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     padding-left: 10px;
     background: var(--selected);
 }
+.provider-drag-handle {
+    flex: 0 0 auto;
+    width: 18px;
+    height: 26px;
+    margin-left: -3px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: grab;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
+    opacity: 1;
+}
+.provider-drag-handle svg { width: 15px; height: 15px; display: block; flex: 0 0 auto; }
+.provider-drag-handle:hover { background: var(--hover); color: var(--text); }
+.provider-drag-handle:active { cursor: grabbing; }
+.provider-drag-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .pr-avatar,
 .pr-avatar-img {
     flex: 0 0 auto;
@@ -229,6 +250,7 @@ SCRIPT = r"""
 // 供应商统一页：模型缓存栏 + 搜索工具栏 + 列表/供应商墙/表单三视图（同一文档内切换）
 const PR_SVG_PLUS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>';
 const PR_SVG_REFRESH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>';
+const PR_GRIP_FALLBACK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.75"/><circle cx="15" cy="6" r="1.75"/><circle cx="9" cy="12" r="1.75"/><circle cx="15" cy="12" r="1.75"/><circle cx="9" cy="18" r="1.75"/><circle cx="15" cy="18" r="1.75"/></svg>';
 const PR_SVG_BACK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"></path></svg>';
 
 const PROVIDER_RENDERERS = {};
@@ -339,6 +361,59 @@ function makeProviders(row) {
         if (timer) { clearTimeout(timer); timer = null; }
     }
 
+    function moveProviderLocal(groupKey, name, target, before) {
+        const grp = groups.find((g) => g.key === groupKey);
+        if (!grp) return;
+        const items = grp.items || [];
+        const from = items.findIndex((it) => it.id === name);
+        if (from < 0) return;
+        const moved = items.splice(from, 1)[0];
+        const targetIdx = items.findIndex((it) => it.id === target);
+        if (targetIdx < 0) {
+            items.splice(from, 0, moved);
+            return;
+        }
+        items.splice(before ? targetIdx : targetIdx + 1, 0, moved);
+        renderList();
+    }
+
+    function attachGroupSorter(rowsBox, group) {
+        if (!window.WebDragSort || !window.WebDragSort.attach) return;
+        window.WebDragSort.attach(rowsBox, {
+            itemSelector: '.provider-row',
+            handleSelector: '.provider-drag-handle',
+            onReorder: function (info) {
+                const row = info.row;
+                const name = (row && row.dataset && row.dataset.provider) || '';
+                if (!name) return;
+                const order = info.order || [];
+                const idx = order.indexOf(row);
+                const nextRow = idx >= 0 ? order[idx + 1] : null;
+                const prevRow = idx >= 0 ? order[idx - 1] : null;
+                let target = '';
+                let before = true;
+                if (nextRow && nextRow.dataset && nextRow.dataset.provider) {
+                    target = nextRow.dataset.provider;
+                    before = true;
+                } else if (prevRow && prevRow.dataset && prevRow.dataset.provider) {
+                    target = prevRow.dataset.provider;
+                    before = false;
+                }
+                if (!target) return;
+                if (bridge) {
+                    bridge.invoke('provider:move:' + JSON.stringify({
+                        name: name,
+                        target: target,
+                        before: before,
+                        group: group.key || '',
+                    }));
+                    return;
+                }
+                moveProviderLocal(group.key || '', name, target, before);
+            },
+        });
+    }
+
     function renderList() {
         const q = keyword.trim().toLowerCase();
         listRoot.textContent = '';
@@ -365,6 +440,13 @@ function makeProviders(row) {
                 line.dataset.provider = item.id || '';
                 line.dataset.default = item.default ? 'true' : 'false';
                 line.tabIndex = 0;
+                const dragHandle = el('button', 'provider-drag-handle');
+                dragHandle.type = 'button';
+                dragHandle.title = '拖动排序';
+                dragHandle.setAttribute('aria-label', '拖动排序 ' + (item.name || ''));
+                dragHandle.innerHTML = (window.WebDragSort && window.WebDragSort.gripSvg) || PR_GRIP_FALLBACK;
+                dragHandle.addEventListener('click', (e) => e.stopPropagation());
+                line.appendChild(dragHandle);
                 line.appendChild(prAvatar(item));
                 const text = el('div', 'provider-text');
                 const titleLine = el('div', 'provider-title-line');
@@ -416,6 +498,7 @@ function makeProviders(row) {
             }
             section.appendChild(rowsBox);
             listRoot.appendChild(section);
+            attachGroupSorter(rowsBox, group);
         }
         if (q) {
             summary.textContent = '共 ' + total + ' 个供应商 · 匹配 ' + matched;
