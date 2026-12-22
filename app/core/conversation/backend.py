@@ -6,6 +6,7 @@ ChatBackend - 统一后端接口
 
 from __future__ import annotations
 
+import copy
 import os
 import queue
 import re
@@ -280,6 +281,7 @@ class ChatBackend(QObject):
     # 内部信号：hook 回调添加消息后触发 UI 刷新（跨线程安全）
     _hook_messages_updated = pyqtSignal()
     _deferred_runner_terminal = pyqtSignal(str, str, object, str)
+    _runner_persistence_finished = pyqtSignal(str, str)
     # ⚠️ 与引擎回调 ``messages_updated`` 同名：worker 的 ``finished_with_messages``
     # （工具迭代落盘 / 整轮结束）经 executor 回调链到达后转发到此信号。
     # 无此信号时，**落盘事件对插件不可见** —— 工具迭代写入 session.messages 后
@@ -345,6 +347,10 @@ class ChatBackend(QObject):
         # 不能用「历史里存在」推断会话属于当前窗口。
         self._owned_session_ids: set[str] = set()
         self._runner_partial_persist_at: Dict[str, float] = {}
+        self._runner_persist_condition = threading.Condition(threading.RLock())
+        self._runner_persist_pending: dict[str, tuple[dict, list[str]]] = {}
+        self._runner_persist_worker_running = False
+        self._runner_persist_closing = False
         # 每会话引擎工厂（测试注入；None 时走默认 UIEngine 工厂）
         self._session_engine_factory: Optional[Callable] = None
         # UI 会话绑定（P2b UI 接入）：当前绑定 UI 的会话 id（切走 = 无头继续流）
@@ -384,6 +390,7 @@ class ChatBackend(QObject):
 
         # 线程池
         self._thread_pool = QThreadPool()
+        self._runner_persistence_finished.connect(self._on_runner_persistence_finished)
 
         # 状态
         self._initialized = False
@@ -774,7 +781,7 @@ class ChatBackend(QObject):
                         if session.session_id == self._ui_session_id:
                             self._hook_messages_updated.emit()
                         else:
-                            self._persist_runner_session(session)
+                            self._persist_runner_session(session, asynchronous=True)
                         logger.info(f"[HookManager] Async hook output injected: {event_name}")
                     else:
                         logger.info(
@@ -1720,7 +1727,7 @@ class ChatBackend(QObject):
             now = time.monotonic()
             if now - self._runner_partial_persist_at.get(session_id, 0.0) >= 2.0:
                 self._runner_partial_persist_at[session_id] = now
-                self._persist_runner_session(session)
+                self._persist_runner_session(session, asynchronous=True)
             return
         if name == "messages_updated":
             messages = args[0] if args else None
@@ -1747,38 +1754,33 @@ class ChatBackend(QObject):
                     merged = merge_worker_messages(arg, current)
                     session.set_messages(merged, preserve_compaction=False)
                     break
-        self._persist_runner_session(session)
+        terminal_event = name if name in ("stream_finished", "error") else ""
+        self._persist_runner_session(session, asynchronous=True, terminal_event=terminal_event)
         if name in ("stream_finished", "error"):
             self._runner_partial_persist_at.pop(session_id, None)
-            hook = getattr(self, "_session_terminal_hook", None)
-            if callable(hook):
-                try:
-                    hook(str(session_id or ""), name)
-                except Exception as exc:  # noqa: BLE001 - 宿主收尾失败不得打断主流程
-                    logger.debug(f"[ChatBackend] 会话终态回调失败 {str(session_id)[:8]}: {exc}")
 
     def set_session_terminal_hook(self, hook: Optional[Callable[[str, str], None]]) -> None:
         """登记后台会话终态回调（session_id, event_name）——团队邮件按会话收尾用。"""
         self._session_terminal_hook = hook
 
-    def _persist_runner_session(self, session) -> None:
-        """后台会话落盘：与主窗口保存路径同源（HistoryManager.update/save）。"""
+    def _persist_runner_session(self, session, *, asynchronous: bool = False, terminal_event: str = "") -> None:
+        """保存 runner 会话快照，SQLite 历史由单一后台队列串行落盘。"""
         hm = self._history_manager
-        if hm is None or session is None:
-            return
-        if getattr(session, "is_temp", False):
-            return
-        sid = str(getattr(session, "session_id", "") or "")
+        sid = str(getattr(session, "session_id", "") or "") if session is not None else ""
         if not sid:
             return
+        if hm is None or getattr(session, "is_temp", False):
+            if terminal_event:
+                self._runner_persistence_finished.emit(sid, terminal_event)
+            return
+
         messages = list(getattr(session, "messages", None) or [])
         if not messages:
+            if terminal_event:
+                self._runner_persistence_finished.emit(sid, terminal_event)
             return
-        title = str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "历史对话")
-        compaction_state = getattr(session, "compaction_state", {}) or {}
-        compaction_cache = getattr(session, "compaction_cache", {}) or {}
-        system_prompt = getattr(session, "system_prompt", "") or ""
-        # 会话级元数据（模型选择等）随会话落盘；_ 前缀临时态不持久化
+
+        # 会话级元数据（模型选择等）随会话落盘；_ 前缀临时态不持久化。
         raw_meta = getattr(session, "metadata", None)
         metadata = (
             {k: v for k, v in raw_meta.items() if isinstance(k, str) and not k.startswith("_")}
@@ -1792,59 +1794,161 @@ class ChatBackend(QObject):
             team_meta = session_team_meta(session) or {}
         except Exception:
             team_meta = {}
-        project = self.get_session_project(sid)
-        worktree_path = (
-            str(raw_meta.get("worktree_path") or "")
-            if isinstance(raw_meta, dict) and "worktree_path" in raw_meta
-            else None
-        )
+
+        snapshot = {
+            "session_id": sid,
+            "messages": messages,
+            "title": str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "历史对话"),
+            "compaction_state": getattr(session, "compaction_state", {}) or {},
+            "compaction_cache": getattr(session, "compaction_cache", {}) or {},
+            "system_prompt": getattr(session, "system_prompt", "") or "",
+            "metadata": metadata,
+            "team_meta": team_meta,
+            "project": self.get_session_project(sid),
+            "worktree_path": (
+                str(raw_meta.get("worktree_path") or "")
+                if isinstance(raw_meta, dict) and "worktree_path" in raw_meta
+                else None
+            ),
+        }
+
+        # 多会话的流式和终态回调都落在 Qt 主线程。SQLite 完整保存会遍历并
+        # 摘要整份消息历史，不能在回调中同步执行。后台队列按会话合并待写快照，
+        # 避免慢盘时积累过时的中间版本。非消息日志存储保留原调度语义。
+        if asynchronous and getattr(hm, "writes_message_log", False) is True:
+            snapshot["messages"] = copy.deepcopy(messages)
+            snapshot["compaction_state"] = copy.deepcopy(snapshot["compaction_state"])
+            snapshot["compaction_cache"] = copy.deepcopy(snapshot["compaction_cache"])
+            snapshot["metadata"] = copy.deepcopy(metadata)
+            snapshot["team_meta"] = copy.deepcopy(team_meta)
+            self._queue_runner_session_persist(hm, snapshot, terminal_event)
+            return
+
+        self._write_runner_session_snapshot(hm, snapshot)
+        if terminal_event:
+            self._runner_persistence_finished.emit(sid, terminal_event)
+
+    def _queue_runner_session_persist(self, history_manager, snapshot: dict, terminal_event: str) -> None:
+        sid = snapshot["session_id"]
+        start_worker = False
+        save_inline = False
+        with self._runner_persist_condition:
+            if self._runner_persist_closing:
+                save_inline = True
+            else:
+                pending = self._runner_persist_pending.get(sid)
+                terminal_events = list(pending[1]) if pending else []
+                if terminal_event:
+                    terminal_events.append(terminal_event)
+                self._runner_persist_pending[sid] = (snapshot, terminal_events)
+                if not self._runner_persist_worker_running:
+                    self._runner_persist_worker_running = True
+                    start_worker = True
+
+        if save_inline:
+            self._write_runner_session_snapshot(history_manager, snapshot)
+            if terminal_event:
+                self._runner_persistence_finished.emit(sid, terminal_event)
+            return
+
+        if not start_worker:
+            return
+        try:
+            thread = threading.Thread(
+                target=self._drain_runner_session_persists,
+                args=(history_manager,),
+                name="drifox-session-persist",
+                daemon=True,
+            )
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - thread creation failure falls back to the original path
+            logger.warning(f"[ChatBackend] 后台保存线程启动失败，回退同步保存: {exc}")
+            self._drain_runner_session_persists(history_manager)
+
+    def _drain_runner_session_persists(self, history_manager) -> None:
+        while True:
+            with self._runner_persist_condition:
+                if not self._runner_persist_pending:
+                    self._runner_persist_worker_running = False
+                    self._runner_persist_condition.notify_all()
+                    return
+                sid = next(iter(self._runner_persist_pending))
+                snapshot, terminal_events = self._runner_persist_pending.pop(sid)
+
+            self._write_runner_session_snapshot(history_manager, snapshot)
+            for event_name in terminal_events:
+                try:
+                    self._runner_persistence_finished.emit(sid, event_name)
+                except RuntimeError:
+                    # Backend 已销毁，终态回调不再有 UI 宿主。
+                    pass
+
+    def _write_runner_session_snapshot(self, hm, snapshot: dict) -> None:
+        sid = snapshot["session_id"]
+        project = snapshot["project"]
+        worktree_path = snapshot["worktree_path"]
+        raw_meta = snapshot["metadata"]
+        team_meta = snapshot["team_meta"]
         try:
             updated = hm.update_session_by_id(
                 sid,
-                messages,
-                compaction_state=compaction_state,
-                compaction_cache=compaction_cache,
-                system_prompt=system_prompt,
+                snapshot["messages"],
+                compaction_state=snapshot["compaction_state"],
+                compaction_cache=snapshot["compaction_cache"],
+                system_prompt=snapshot["system_prompt"],
                 project=project,
                 worktree_path=worktree_path,
                 team_run_id=team_meta.get("run_id") or None,
                 team_name=team_meta.get("name") or None,
                 agent_name=team_meta.get("agent") or None,
-                metadata=metadata,
+                metadata=raw_meta,
             )
-            if not updated:
-                existing = None
-                try:
-                    existing = hm.get_session_by_session_id(sid, cache_messages=False)
-                except Exception:
-                    pass
-                if existing and existing.get("project"):
-                    project = str(existing["project"])
-                if worktree_path is None and existing:
-                    worktree_path = str(existing.get("worktree_path") or "")
-                elif worktree_path is None and isinstance(raw_meta, dict):
-                    worktree_path = str(raw_meta.get("worktree_path") or "")
-                save_kwargs = {
-                    "title": title,
-                    "session_id": sid,
-                    "compaction_state": compaction_state,
-                    "compaction_cache": compaction_cache,
-                    "system_prompt": system_prompt,
-                    "project": project,
-                    "metadata": metadata,
-                    "allow_empty": True,
-                }
-                if team_meta:
-                    save_kwargs.update(
-                        team_run_id=team_meta.get("run_id") or "",
-                        team_name=team_meta.get("name") or "",
-                        agent_name=team_meta.get("agent") or "",
-                    )
-                if worktree_path is not None:
-                    save_kwargs["worktree_path"] = worktree_path
-                hm.save_session(messages, **save_kwargs)
-        except Exception as exc:  # noqa: BLE001 - 持久化失败只记日志
+            if updated:
+                return
+
+            existing = None
+            try:
+                existing = hm.get_session_by_session_id(sid, cache_messages=False)
+            except Exception:
+                pass
+            if existing and existing.get("project"):
+                project = str(existing["project"])
+            if worktree_path is None and existing:
+                worktree_path = str(existing.get("worktree_path") or "")
+            elif worktree_path is None and isinstance(raw_meta, dict):
+                worktree_path = str(raw_meta.get("worktree_path") or "")
+            save_kwargs = {
+                "title": snapshot["title"],
+                "session_id": sid,
+                "compaction_state": snapshot["compaction_state"],
+                "compaction_cache": snapshot["compaction_cache"],
+                "system_prompt": snapshot["system_prompt"],
+                "project": project,
+                "metadata": raw_meta,
+                "allow_empty": True,
+            }
+            if team_meta:
+                save_kwargs.update(
+                    team_run_id=team_meta.get("run_id") or "",
+                    team_name=team_meta.get("name") or "",
+                    agent_name=team_meta.get("agent") or "",
+                )
+            if worktree_path is not None:
+                save_kwargs["worktree_path"] = worktree_path
+            hm.save_session(snapshot["messages"], **save_kwargs)
+        except Exception as exc:  # noqa: BLE001 - persist errors never break runner event delivery
             logger.warning(f"[ChatBackend] 后台会话落盘失败 {sid[:8]}: {exc}")
+
+    def _on_runner_persistence_finished(self, session_id: str, event_name: str) -> None:
+        if self._runner_persist_closing:
+            return
+        hook = getattr(self, "_session_terminal_hook", None)
+        if not callable(hook):
+            return
+        try:
+            hook(str(session_id or ""), event_name)
+        except Exception as exc:  # noqa: BLE001 - host cleanup must not block event delivery
+            logger.debug(f"[ChatBackend] 会话终态回调失败 {str(session_id)[:8]}: {exc}")
 
     def send_to_session(
         self,
@@ -2432,6 +2536,15 @@ class ChatBackend(QObject):
                 logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")
         self._session_runners.clear()
         self._owned_session_ids.clear()
+        with self._runner_persist_condition:
+            self._runner_persist_closing = True
+            deadline = time.monotonic() + 10.0
+            while self._runner_persist_worker_running:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.error("[ChatBackend] 等待后台会话落盘超时，仍有保存任务在飞")
+                    break
+                self._runner_persist_condition.wait(remaining)
         sub = self._ui_subscription
         self._ui_subscription = None
         if sub is not None:
@@ -2832,7 +2945,7 @@ class ChatBackend(QObject):
                 },
             )
         session.set_messages(values, preserve_compaction=True)
-        self._persist_runner_session(session)
+        self._persist_runner_session(session, asynchronous=session.session_id != self._ui_session_id)
         if session.session_id == self._ui_session_id:
             self._hook_messages_updated.emit()
         return True

@@ -5,7 +5,11 @@ ConversationService.send(session_id, …) → SessionRuntime.runner.start → �
 引擎事件经服务桥按本会话 session_id 发布（订阅者 + 活动表）；切当前会话不停背景会话流，
 stop/forget/冷却释放都落在对应会话的 runner/引擎上。
 """
+
 from __future__ import annotations
+
+import threading
+import time
 
 import pytest
 
@@ -232,6 +236,19 @@ class _FakeHistory:
         return True
 
 
+def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    from PyQt5.QtWidgets import QApplication
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    QApplication.processEvents()
+    return predicate()
+
+
 def test_runner_messages_updated_merges_and_persists_session(qapp):
     backend, svc, sa, sb, engines = _make_backend()
     hm = _FakeHistory()
@@ -270,6 +287,50 @@ def test_runner_persist_falls_back_to_save_session(qapp):
     engine.emit("messages_updated", [{"role": "assistant", "content": "done"}])
 
     assert hm.saved and hm.saved[-1][1].get("session_id") == "sess-a"
+
+
+def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
+    backend, svc, sa, sb, engines = _make_backend()
+
+    class _BlockingHistory(_FakeHistory):
+        writes_message_log = True
+
+        def __init__(self):
+            super().__init__()
+            self.first_write_started = threading.Event()
+            self.release_first_write = threading.Event()
+            self.write_threads: list[int] = []
+
+        def update_session_by_id(self, sid, messages, **kwargs):
+            self.write_threads.append(threading.get_ident())
+            if not self.first_write_started.is_set():
+                self.first_write_started.set()
+                self.release_first_write.wait(timeout=2)
+            return super().update_session_by_id(sid, messages, **kwargs)
+
+    hm = _BlockingHistory()
+    backend._history_manager = hm
+    backend.send_to_session("sess-a", "hi", session=sa)
+    engine = engines["sess-a"]
+    terminal_events: list[tuple[str, str]] = []
+    backend.set_session_terminal_hook(lambda sid, event: terminal_events.append((sid, event)))
+
+    ui_thread_id = threading.get_ident()
+    started = time.monotonic()
+    engine.emit("messages_updated", [{"role": "assistant", "content": "first"}])
+    assert time.monotonic() - started < 0.2, "runner callback must return without waiting for SQLite"
+    assert hm.first_write_started.wait(timeout=1)
+
+    engine.emit("messages_updated", [{"role": "assistant", "content": "intermediate"}])
+    engine.emit("messages_updated", [{"role": "assistant", "content": "latest"}])
+    engine.emit("stream_finished", "latest")
+    assert terminal_events == [], "terminal callback must wait for the final snapshot to persist"
+
+    hm.release_first_write.set()
+    assert _wait_until(lambda: terminal_events == [("sess-a", "stream_finished")])
+    assert [thread_id for thread_id in hm.write_threads if thread_id == ui_thread_id] == []
+    assert len(hm.updated) == 2, "queued intermediate snapshots should collapse to the newest session state"
+    assert hm.updated[-1][1][-1]["content"] == "latest"
 
 
 def test_send_to_session_reloads_background_session_from_history(qapp):

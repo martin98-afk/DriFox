@@ -8740,9 +8740,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         session_id = session.session_id
         previous = self.__dict__.get("_ctx_usage_session_id")
-        self._ctx_usage_session_id = session_id
         if previous is not None and previous != session_id:
             ring.set_usage(0, 0, 0)
+            force = True
+            self._ctx_usage_empty_retries = 0
             force = True
 
         now = time.monotonic()
@@ -8806,7 +8807,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         elif error or not isinstance(snapshot, dict):
             if error:
                 logger.debug(f"[CtxRing] 快照后台计算失败: {error}")
+        elif not snapshot:
+            # engine 未就绪（切到被回收的会话时 runner 尚未重建）：空快照不是 0 占用，
+            # 不能画成 0%，补一轮等 bind_ui_session 建好引擎；限次防无限补刷。
+            retries = int(self.__dict__.get("_ctx_usage_empty_retries", 0) or 0) + 1
+            self._ctx_usage_empty_retries = retries
+            if retries <= 3:
+                self._ctx_usage_pending = True
         elif gen == getattr(self, "_ctx_usage_gen", 0) and session is not None:
+            self._ctx_usage_empty_retries = 0
             ring = getattr(self, "context_usage_ring", None)
             if ring:
                 ring.set_usage(

@@ -318,3 +318,60 @@ def test_local_usage_waits_for_calibrated_snapshot(monkeypatch):
     window.context_usage_ring.set_usage.assert_not_called()
     window._refresh_context_usage_indicator.assert_called_once()
     assert session.last_api_prompt_from_usage is False
+
+
+def test_empty_snapshot_does_not_paint_zero_and_retries(monkeypatch):
+    """切到被回收的会话：engine 未就绪返回空快照 → 不得画 0%，补刷等引擎就绪。"""
+    from app.core.conversation.chat_session import ChatSession
+    from app.main_widget import OpenAIChatToolWindow, QTimer
+
+    window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    window._is_destroyed = window._is_streaming = False
+    window._worker_actually_busy = lambda: False
+    window._current_assistant_card = None
+    window.context_usage_ring = MagicMock()
+    window.session_manager = MagicMock()
+    session = ChatSession()
+    window.session_manager.get_current_session.return_value = session
+    window._get_current_model_config = lambda: {"模型名称": "m"}
+    window.backend = window._gen_thread_pool = MagicMock()
+    window._ctx_usage_inflight = window._ctx_usage_pending = False
+    window._ctx_usage_gen = window._last_context_refresh_time = 0
+    pending = []
+    monkeypatch.setattr(QTimer, "singleShot", lambda _, callback: pending.append(callback))
+
+    window._refresh_context_usage_indicator()
+    window._on_ctx_usage_ready(1, session.session_id, {}, "")
+    window.context_usage_ring.set_usage.assert_not_called()
+    assert len(pending) == 1, "空快照必须补刷"
+    pending.pop()()
+
+    window._on_ctx_usage_ready(
+        window._ctx_usage_gen, session.session_id, {"used_tokens": 1200, "budget_tokens": 100000}, ""
+    )
+    assert window.context_usage_ring.set_usage.call_args.args[1] == 1200
+
+
+def test_empty_snapshot_retry_is_bounded(monkeypatch):
+    """engine 始终不就绪时空快照补刷必须限次，防无限 singleShot 循环。"""
+    from app.core.conversation.chat_session import ChatSession
+    from app.main_widget import OpenAIChatToolWindow, QTimer
+
+    window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    window._is_destroyed = False
+    window._current_assistant_card = None
+    window.context_usage_ring = MagicMock()
+    window.session_manager = MagicMock()
+    session = ChatSession()
+    window.session_manager.get_current_session.return_value = session
+    window._ctx_usage_inflight = window._ctx_usage_pending = False
+    window._ctx_usage_gen = 1
+    window._ctx_usage_revision = window._context_usage_revision(session)
+    pending = []
+    monkeypatch.setattr(QTimer, "singleShot", lambda _, callback: pending.append(callback))
+
+    for _ in range(5):
+        window._on_ctx_usage_ready(1, session.session_id, {}, "")
+
+    assert len(pending) == 3, "空快照补刷必须限次"
+    window.context_usage_ring.set_usage.assert_not_called()

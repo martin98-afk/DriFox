@@ -160,6 +160,38 @@ def test_dispatch_followup_and_historical_fork(store, manager, monkeypatch):
     assert not result.success
 
 
+def test_dispatch_cwd_uses_session_workdir_not_foreground(store, monkeypatch):
+    """后台会话派发子代理：thread cwd 必须取会话目录，不能取前台共享 executor 的当前目录。"""
+    agent = SimpleNamespace(steps=3, inherit_history=False, is_subagent=lambda: True)
+    agents = SimpleNamespace(
+        get_agent=lambda name: agent,
+        get_agent_system_prompt=lambda *a, **kw: "system",
+        get_agent_tools_schema=lambda *a, **kw: [],
+    )
+    executor = SimpleNamespace(
+        get_workdir=lambda: "D:/foreground",
+        _backend=SimpleNamespace(
+            get_session_workdir=lambda sid: "C:/workspaces/pokemon" if sid == "bg" else "D:/foreground"
+        ),
+        _builtin_tools=None,
+    )
+    manager = runtime.SubAgentManager(agents, executor, lambda: {"model": "offline"})
+    manager.thread_store = store
+    manager.set_task_store(runtime.SubAgentTaskStore(store.db))
+    worker = runtime.SubAgentExecutor
+    monkeypatch.setattr(worker, "_serialize_for_api", lambda self, msgs, **kw: SimpleNamespace(messages=msgs.copy()))
+    monkeypatch.setattr(worker, "_trigger_hook_sync", lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "start", worker.run)
+    monkeypatch.setattr(worker, "_make_api_call", lambda self, messages, *a: ("ok", [], ""))
+    ctx = {"session_id": "bg", "sub_agent_manager": manager}
+    launch = tools.dispatch_task(ctx, "explore", "question")
+    thread = launch.content["thread_ids"][0]
+    assert store.lookup("bg", thread)["cwd"] == "C:/workspaces/pokemon"
+    assert tools._subagent_thread_impl(ctx, thread_id=thread, action="wait").success
+    follow = tools._subagent_thread_impl(ctx, thread_id=thread, action="send", message="next")
+    assert follow.success, follow.error
+
+
 @pytest.mark.parametrize("stop", [False, True])
 def test_input_during_request_pause_and_resume(manager, store, monkeypatch, stop):
     entered, release = Event(), Event()

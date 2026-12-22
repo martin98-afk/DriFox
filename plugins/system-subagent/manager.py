@@ -432,6 +432,20 @@ class SubAgentManager(QObject):
             pass
         return str(self._current_session_id or "")
 
+    def _session_workdir(self, session_id: str) -> str:
+        """按会话解析工作目录：派发在主线程执行，不能读前台共享 executor 的当前目录。"""
+        sid = str(session_id or "")
+        backend = getattr(self._tool_executor, "_backend", None) if self._tool_executor else None
+        getter = getattr(backend, "get_session_workdir", None)
+        if sid and callable(getter):
+            try:
+                return str(getter(sid) or "")
+            except Exception:  # noqa: BLE001 - 解析失败退回 executor 当前目录
+                pass
+        if self._tool_executor is not None and hasattr(self._tool_executor, "get_workdir"):
+            return str(self._tool_executor.get_workdir() or "")
+        return ""
+
     def set_current_session_id(self, session_id: str):
         """设置当前会话 ID，用于会话隔离"""
         self._current_session_id = session_id
@@ -1253,7 +1267,7 @@ class SubAgentManager(QObject):
             executor.permission_requested.connect(self._forward_permission_request)
 
             if self.thread_store is not None:
-                cwd = self._tool_executor.get_workdir() if hasattr(self._tool_executor, "get_workdir") else ""
+                cwd = self._session_workdir(task_session_id)
                 self.thread_store.start(
                     task_id,
                     thread_id or task_id,
@@ -1502,7 +1516,7 @@ class SubAgentManager(QObject):
             raise ValueError("该轮次已经完成，可使用 send 追问")
         if action in {"send", "fork"} and not message.strip():
             raise ValueError("请提供后续任务消息")
-        cwd = self._tool_executor.get_workdir() if hasattr(self._tool_executor, "get_workdir") else ""
+        cwd = self._session_workdir(session_id)
         if row["cwd"] != str(cwd or ""):
             raise ValueError("请切回子线程创建时的工作目录")
         history = store.messages(run_id)
