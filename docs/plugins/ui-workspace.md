@@ -292,7 +292,7 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 #### 宿主与其他平台
 
-Windows 和 Linux 也支持原生共享纹理协商。Windows 使用 Servo surfman 生成的 DXGI shared handle，Qt ANGLE 在当前 EGL context 中导入后合成。Linux 使用 EGLImage 的 Mesa dma-buf 导出，通过每个视图独立的 Unix datagram socket 传递文件描述符，Qt 使用 `EGL_EXT_image_dma_buf_import` 导入。两条路径都沿用一帧在途和 `presented` 回执，只有 Qt 完成 GPU 读取后 Servo 才继续复用交换链 surface。Linux 仅接受单平面 32 位 RGBA/BGRA dma-buf，并校验 stride、fourcc 和 modifier。
+Windows 和 Linux 也支持原生共享纹理协商。Windows 使用 Servo surfman 生成的 DXGI shared handle，Qt ANGLE 在当前 EGL context 中导入后合成。Windows 接收端会按 handle 缓存 EGL surface，避免在每帧创建和销毁导入对象。Linux 使用 EGLImage 的 Mesa dma-buf 导出，通过每个视图独立的 Unix datagram socket 传递文件描述符，Qt 使用 `EGL_EXT_image_dma_buf_import` 导入。两条路径都沿用一帧在途和 `presented` 回执，只有 Qt 完成 GPU 读取后 Servo 才继续复用交换链 surface。Linux 仅接受单平面 32 位 RGBA/BGRA dma-buf，并校验 stride、fourcc 和 modifier。
 
 Windows 的 WARP、`software_gl`、Qt software OpenGL、Linux 的 llvmpipe/softpipe、Wayland/X11 EGL 不可用、驱动不支持导出或 Qt 无法导入时，自动使用现有像素帧路径。`DRIFOX_SERVO_SHARED_TEXTURE=0` 可在启动前关闭全部平台的共享纹理。共享纹理导入失败只影响当前视图，视图会重建映射并请求完整基准帧。
 

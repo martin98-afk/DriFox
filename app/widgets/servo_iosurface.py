@@ -1,5 +1,6 @@
 """跨平台接收 Servo 的原生 GPU surface，并在 Qt 的 GL 上下文内合成。"""
 
+from collections import OrderedDict
 import ctypes as c
 import os
 import secrets
@@ -38,6 +39,7 @@ class SurfaceReceiver:
         self._socket_path = None
         self._socket = None
         self._egl = None
+        self._windows_surfaces = OrderedDict()
         if os.sys.platform == "win32":
             self._init_windows()
             return
@@ -128,6 +130,14 @@ class SurfaceReceiver:
         handle = int(event.get("handle", 0))
         if not handle:
             raise OSError("DXGI shared handle 缺失")
+        cached = self._windows_surfaces.get(handle)
+        if cached is not None:
+            if cached.width != width or cached.height != height or cached.surface is None:
+                cached.destroy()
+                del self._windows_surfaces[handle]
+            else:
+                self._windows_surfaces.move_to_end(handle)
+                return cached
         attrs = (c.c_int * 9)(
             0x3057,
             width,
@@ -148,7 +158,13 @@ class SurfaceReceiver:
         )
         if not surface:
             raise OSError("ANGLE 无法导入 DXGI shared handle")
-        return _WindowsSurface(self, surface, width, height)
+        result = _WindowsSurface(self, surface, width, height)
+        self._windows_surfaces[handle] = result
+        self._windows_surfaces.move_to_end(handle)
+        while len(self._windows_surfaces) > 4:
+            _, stale = self._windows_surfaces.popitem(last=False)
+            stale.destroy()
+        return result
 
     def _receive_linux(self, width, height, event):
         try:
@@ -185,6 +201,11 @@ class SurfaceReceiver:
         )
 
     def close(self):
+        if self._kind == "win32":
+            for surface in self._windows_surfaces.values():
+                surface.destroy()
+            self._windows_surfaces.clear()
+            return
         if self._socket is not None:
             self._socket.close()
             self._socket = None
@@ -239,6 +260,11 @@ class _WindowsSurface:
         self.height = height
 
     def release(self):
+        # EGL surface 由 SurfaceReceiver 按 handle 缓存，不能在每帧回执时销毁。
+        # eglReleaseTexImage 仍会在每次 blit 后释放 ANGLE 对共享纹理的占用。
+        return None
+
+    def destroy(self):
         if self.surface:
             self.receiver._egl.eglDestroySurface(self.receiver._display, self.surface)
             self.surface = None

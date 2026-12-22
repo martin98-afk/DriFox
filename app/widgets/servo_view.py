@@ -124,6 +124,7 @@ def servo_host_path() -> Path | None:
 
 
 def _allow_shared_surfaces() -> bool:
+    setting = os.getenv("DRIFOX_SERVO_SHARED_TEXTURE", "auto").lower()
     return (
         sys.platform in {"darwin", "win32", "linux"}
         and (
@@ -131,7 +132,7 @@ def _allow_shared_surfaces() -> bool:
             or (sys.platform == "win32" and QGuiApplication.platformName() in {"windows", "windowsdesktop"})
             or (sys.platform == "linux" and QGuiApplication.platformName() in {"xcb", "wayland"})
         )
-        and os.getenv("DRIFOX_SERVO_SHARED_TEXTURE", "auto").lower() not in {"0", "off", "false"}
+        and setting not in {"0", "off", "false"}
         and os.getenv("DRIFOX_SERVO_GRAPHICS", "").lower() not in {"software", "warp"}
         and os.getenv("QT_OPENGL", "").lower() != "software"
         and not QCoreApplication.testAttribute(Qt.AA_UseSoftwareOpenGL)

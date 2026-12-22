@@ -52,14 +52,47 @@ def test_software_settings_disable_texture(monkeypatch, key, value):
     assert not servo_view._allow_shared_surfaces()
 
 
-def test_windows_shared_texture_is_opt_in(monkeypatch):
+def test_windows_shared_texture_is_enabled_by_default(monkeypatch):
     monkeypatch.setattr(servo_view, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(servo_view, "QGuiApplication", SimpleNamespace(platformName=lambda: "windows"))
     monkeypatch.delenv("DRIFOX_SERVO_SHARED_TEXTURE", raising=False)
-    assert not servo_view._allow_shared_surfaces()
+    assert servo_view._allow_shared_surfaces()
 
     monkeypatch.setenv("DRIFOX_SERVO_SHARED_TEXTURE", "1")
     assert servo_view._allow_shared_surfaces()
+
+
+def test_windows_surface_receiver_reuses_imported_handles():
+    from app.widgets import servo_iosurface
+
+    class FakeEgl:
+        def __init__(self):
+            self.created = []
+            self.destroyed = []
+
+        def eglCreatePbufferFromClientBuffer(self, display, kind, handle, config, attrs):
+            self.created.append(int(handle.value))
+            return len(self.created)
+
+        def eglDestroySurface(self, display, surface):
+            self.destroyed.append(surface)
+
+    receiver = servo_iosurface.SurfaceReceiver.__new__(servo_iosurface.SurfaceReceiver)
+    receiver._kind = "win32"
+    receiver._egl = FakeEgl()
+    receiver._display = 1
+    receiver._config = 2
+    receiver._windows_surfaces = servo_iosurface.OrderedDict()
+
+    first = receiver._receive_windows(100, 50, {"handle": 17})
+    again = receiver._receive_windows(100, 50, {"handle": 17})
+    assert first is again
+    assert receiver._egl.created == [17]
+
+    receiver.release(first)
+    assert receiver._egl.destroyed == []
+    receiver.close()
+    assert receiver._egl.destroyed == [1]
 
 
 def test_presented_only_after_blit(surface_view):
