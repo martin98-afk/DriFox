@@ -8,8 +8,9 @@
 与旧浮动卡（``app/widgets/cards/floating/sub_agent_compact_widget.py``）的差异：
 
 1. 无卡片外壳/关闭按钮/自动隐藏，跟随宿主卡片存活；无任务整区隐藏。
-2. 行区不做限高内滚（同任务看板取舍）：QScrollArea 的 sizeHint 仅在 resize 时
-   刷新，动态增删行后返回滞后值，宿主高度链会拿到错误面板高度（裁切 + 滚动上界虚抬）。
+2. 行区限高内滚：面板总高不超 _MAX_PANEL_HEIGHT，超出部分在行区
+   滚动区里用滚轮滚（不用 QScrollArea 默认 sizeHint——其缓存滞后会
+   撑坏宿主高度链，目标高由行布局自然高算出后显式推给滚动区）。
 3. 全部完成后自动折叠成一行摘要（可再展开回看），不消失、不打断阅读。
 
 数据入口全部是显式方法（宿主/桥接层直推），高度变化经 ``heightChanged`` 上报
@@ -19,16 +20,21 @@
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
+from app.utils.design_tokens import Colors
 from app.utils.motion import LoopTimer
+from app.utils.scroll_tuning import install_fast_wheel
 from app.plugins.sdk import InlinePanelHeader
 from app.widgets.inline_disclosure import DisclosureMotion
 
 from .agent_row import AgentTaskRow
 
 _ROTATION_TICK_MS = 60
+
+# 子代理栏最大高度（含标题头）：行区超出后面板不再长高，改用内部滚轮滚动
+_MAX_PANEL_HEIGHT = 320
 
 # 完成行 FIFO 上限：单行 ≈139KB（QWidget+标签实测，plan #10），50 行 ≈7MB 封顶；
 # 超限淘汰最老完成行（进行中行永不参与）。历史回填（restore_items 批量补几十行）
@@ -60,6 +66,36 @@ def _notify_panel_created(panel: Any) -> None:
             hook(panel)
         except Exception as e:  # noqa: BLE001 - 接线失败不拖垮面板创建
             logger.debug(f"[system-subagent] 面板构造钩子失败: {e}")
+
+
+class _RunScrollArea(QScrollArea):
+    """行区滚动容器：高度由内容（上限内）决定，超出走内部滚轮。
+
+    QScrollArea 默认 sizeHint 依赖内部 widgetSize 缓存（只在 resize 时刷新），
+    动态增删行后返回滞后值乃至 0，宿主高度链会拿到错误面板高度。这里按显式
+    目标高（面板根据_行布局自然高与上限算出）返回 sizeHint，与缓存无关。
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._target_height = 0
+
+    def set_target_height(self, height: int) -> None:
+        height = max(0, int(height))
+        if self._target_height == height:
+            return
+        self._target_height = height
+        self.updateGeometry()
+
+    def target_height(self) -> int:
+        return self._target_height
+
+    def sizeHint(self):  # noqa: N802 - Qt 命名
+        return QSize(super().sizeHint().width(), self._target_height)
+
+    def minimumSizeHint(self):  # noqa: N802 - Qt 命名
+        # 默认最小值会搒住折叠动画（把滚动区压不刐 0）
+        return QSize(0, 0)
 
 
 class SubAgentRunPanel(QWidget):
@@ -95,20 +131,96 @@ class SubAgentRunPanel(QWidget):
         self._header.set_expanded(True)
         layout.addWidget(self._header)
 
-        # ── 行容器（展开态可见，全量展示不限高）──
+        # ── 行容器（展开态可见；超过面板上限时内部滚动，滚轮滚动）──
         self._body_wrap = QWidget(self)
         self._body_wrap.setObjectName("subAgentRunBody")
         self._body_layout = QVBoxLayout(self._body_wrap)
         self._body_layout.setContentsMargins(0, 0, 0, 0)
         self._body_layout.setSpacing(4)
-        layout.addWidget(self._body_wrap)
 
-        self._motion = DisclosureMotion(self._body_wrap, self._emit_height)
+        self._scroll = _RunScrollArea(self)
+        self._scroll.setObjectName("subAgentRunScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.setStyleSheet(self._build_scroll_qss())
+        install_fast_wheel(self._scroll)
+        self._scroll.setWidget(self._body_wrap)
+        layout.addWidget(self._scroll)
+
+        self._motion = DisclosureMotion(self._scroll, self._emit_height)
         self._motion.progressChanged.connect(self._collapse_btn.set_progress)
         self._collapse_btn.set_progress(1.0)
 
         self.hide()  # 无任务整区隐藏
         _notify_panel_created(self)
+
+    # ── 样式 / 高度 ──
+
+    def _build_scroll_qss(self) -> str:
+        """行区滚动容器样式：透明底 + 细滚动条（主题刷新时随 Colors 重建）。"""
+        Colors.refresh()
+        return f"""
+            QScrollArea#subAgentRunScroll {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollArea#subAgentRunScroll > QWidget,
+            QScrollArea#subAgentRunScroll > QWidget > QWidget {{
+                background: transparent;
+            }}
+            QWidget#subAgentRunBody {{
+                background: transparent;
+            }}
+            QScrollArea#subAgentRunScroll QScrollBar:vertical {{
+                background: transparent;
+                width: 4px;
+                margin: 0;
+            }}
+            QScrollArea#subAgentRunScroll QScrollBar::handle:vertical {{
+                background: {Colors.REALTIME_BORDER};
+                border-radius: 2px;
+                min-height: 20px;
+            }}
+            QScrollArea#subAgentRunScroll QScrollBar::handle:vertical:hover {{
+                background: {Colors.REALTIME_ACCENT};
+            }}
+            QScrollArea#subAgentRunScroll QScrollBar::add-line:vertical,
+            QScrollArea#subAgentRunScroll QScrollBar::sub-line:vertical {{
+                height: 0;
+            }}
+            QScrollArea#subAgentRunScroll QScrollBar::add-page:vertical,
+            QScrollArea#subAgentRunScroll QScrollBar::sub-page:vertical {{
+                background: transparent;
+            }}
+        """
+
+    def _sync_scroll_height(self) -> None:
+        """行区高度 = min(行高之和, 面板上限 - 头部高 - 间距)。
+
+        不读 _body_layout.sizeHint：刚 addWidget 的行在已显示的父上会短暂
+        hidden，layout.sizeHint 把它们按 0 算（事件循环后才恢复），目标高
+        会被误设为 0 压在底部。行自身 sizeHint 与显隐无关。
+        """
+        rows = list(self._rows.values())
+        if not rows:
+            natural = 0
+        else:
+            row_spacing = max(0, int(self._body_layout.spacing()))
+            natural = sum(max(0, int(r.sizeHint().height())) for r in rows) + row_spacing * (len(rows) - 1)
+        header_h = int(self._header.sizeHint().height())
+        lay = self.layout()
+        lay_spacing = max(0, int(lay.spacing())) if lay is not None else 0
+        max_body = max(0, _MAX_PANEL_HEIGHT - header_h - lay_spacing)
+        self._scroll.set_target_height(min(natural, max_body))
+        # QScrollArea(widgetResizable) 按内容控件的最小尺寸定滚动范围（不看
+        # sizeHint）：普通 layout 的最小高放不下整列行，需把内容最小高钉到
+        # 行自然高，超出视口时才能滚
+        if self._body_wrap.minimumHeight() != natural:
+            self._body_wrap.setMinimumHeight(natural)
 
     # ── 公共查询 ──
 
@@ -384,9 +496,10 @@ class SubAgentRunPanel(QWidget):
     # ── 视觉刷新 ──
 
     def refresh_style(self) -> None:
-        """主题切换：头部与所有行重放固定 QSS（宿主在主题切换时调用）。"""
+        """主题切换：头部、行区滚动容器与所有行重放固定 QSS（宿主在主题切换时调用）。"""
         try:
             self._header.refresh_style()
+            self._scroll.setStyleSheet(self._build_scroll_qss())
             for row in self._rows.values():
                 row.refresh_row_style()
         except RuntimeError:
@@ -424,6 +537,9 @@ class SubAgentRunPanel(QWidget):
     def _emit_height(self) -> None:
         """上报高度变化：先清 QBoxLayout 的 sizeHint 缓存，宿主读到的才是新值。"""
         try:
+            self._sync_scroll_height()
+            self._body_layout.invalidate()
+            self._body_wrap.updateGeometry()
             lay = self.layout()
             if lay is not None:
                 lay.invalidate()

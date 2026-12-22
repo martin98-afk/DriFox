@@ -1736,6 +1736,35 @@ class MessageCard(SimpleCardWidget):
         self._elapsed_timer.start(1000)  # 每秒更新
         self._show_waiting_indicator()
 
+    def resume_elapsed_tracking(self, started_at: Optional[float] = None) -> None:
+        """切回运行中会话：恢复页脚耗时计时与插件 stat 刷新节拍。
+
+        与 start_elapsed_tracking 的差别：不重置已有计时（驻留卡 / 已起拍的卡
+        保留原起点），只为缺计时的重建卡补起点并拉起 1s 节拍；不重建等待首字
+        指示器（重建卡已有正文）。``started_at`` 是该轮响应开始时刻（wall
+        clock），缺省以当前时刻起算。
+        """
+        if self.role != "assistant":
+            return
+        try:
+            if self._footer_elapsed_label is None:
+                self._footer_elapsed_label = self._ensure_footer_value(1)
+            if self._elapsed_start_time is None:
+                self._elapsed_start_time = float(started_at) if started_at else time.time()
+            if not self._elapsed_timer.isActive():
+                self._elapsed_timer.start(1000)
+            elapsed = max(0.0, time.time() - self._elapsed_start_time)
+            label = self._footer_elapsed_label
+            if not getattr(self, "_waiting_active", False):
+                label.setText(f"{_format_elapsed(elapsed)}")
+                label.setVisible(True)
+            # 立刻刷一拍：tps 等 footer_stat 切回当拍就恢复，不等 1s 节拍
+            self._refresh_footer_stats(streaming=True, elapsed=elapsed)
+            self._refresh_footer_separators()
+        except RuntimeError:
+            # 延迟回调可能遇到已销毁 label；保持与 set_meta_info 同口径的防御
+            pass
+
     def _update_elapsed_display(self):
         """实时更新耗时显示 + 插件页脚信息项（流式跟随刷新）"""
         if self._elapsed_start_time is None:

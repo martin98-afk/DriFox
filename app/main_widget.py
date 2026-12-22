@@ -22107,8 +22107,30 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._hydrate_streaming_card_from_runner(runner, card, kept=pending_kept)
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
+            self._resume_card_footer_tracking(card, worker)
         self._restore_pending_interaction_ui(session_id)
         return True
+
+    def _resume_card_footer_tracking(self, card, worker=None) -> None:
+        """切回运行中会话：恢复流式卡页脚的耗时计时与 footer_stat 刷新节拍。
+
+        重建路径的 finish_streaming(history=True) 会清掉 _elapsed_start_time
+        并停掉 1s 节拍（页脚耗时 + 插件 stat 刷新都靠它）→ 不补的话切回后
+        页脚计时与 tok/s 一直空白。worker 的 _run_started_at（monotonic）换算
+        成 wall-clock 起点，重建卡也能接着本轮真实耗时数；拿不到（测试桩 /
+        无 worker）时从此刻起算，回合落定时 set_meta_info 会以真实 elapsed 覆盖。
+        """
+        resume = getattr(card, "resume_elapsed_tracking", None)
+        if not callable(resume):
+            return
+        started_at = None
+        started_mono = getattr(worker, "_run_started_at", None) if worker is not None else None
+        if isinstance(started_mono, (int, float)) and started_mono > 0:
+            started_at = time.time() - max(0.0, time.monotonic() - float(started_mono))
+        try:
+            resume(started_at=started_at)
+        except RuntimeError:
+            pass
 
     def _restore_session_error_ui(self, session_id: str, snapshot: dict) -> bool:
         """切回后台已报错的会话：按活动表错误行恢复报错卡片。

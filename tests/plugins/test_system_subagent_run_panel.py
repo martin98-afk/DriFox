@@ -282,15 +282,15 @@ def test_subagent_keyboard_reverses_running_transition(qapp, monkeypatch):
         for i in range(3):
             panel.add_task(str(i), "build", "验证折叠")
         QTest.qWait(25)
-        height = panel._body_wrap.height()
+        height = panel._scroll.height()
         QTest.keyClick(panel._collapse_btn, Qt.Key_Return)
         QTest.qWait(60)
-        cap = panel._body_wrap.maximumHeight()
+        cap = panel._scroll.maximumHeight()
         assert 0 < cap < height
         QTest.keyClick(panel._collapse_btn, Qt.Key_Space)
-        assert panel._body_wrap.maximumHeight() == cap
+        assert panel._scroll.maximumHeight() == cap
         QTest.qWait(Animations.ENTER_MS + 40)
-        assert not panel.is_collapsed() and panel._body_wrap.maximumHeight() == 16777215
+        assert not panel.is_collapsed() and panel._scroll.maximumHeight() == 16777215
     finally:
         host.close()
         host.deleteLater()
@@ -757,3 +757,83 @@ def test_bridge_followup_reuses_history_row(bridge_env):
     assert row.is_running is True
     assert row.current_task_id == "t2"
     assert row.desc_label.text() == "追问一轮"
+
+
+def test_panel_caps_height_and_scrolls_when_overflow(panel, qapp):
+    """子代理栏超过最大高度后不再长高，行区内部滚动（滚轮可滚）。"""
+    max_h = _run_panel_mod._MAX_PANEL_HEIGHT
+    panel.resize(600, 600)
+    panel.show()
+    for i in range(12):
+        panel.add_task(f"t{i}", "coder", f"任务{i}")
+    qapp.processEvents()
+
+    header_h = panel._header.sizeHint().height()
+    spacing = panel.layout().spacing()
+    assert panel._scroll.target_height() == max_h - header_h - spacing
+    assert panel.sizeHint().height() <= max_h
+    bar = panel._scroll.verticalScrollBar()
+    assert bar.maximum() > 0, "超过最大高度后行区必须可滚动"
+    bar.setValue(bar.maximum())
+    assert bar.value() > 0
+
+    # 行数回落后恢复全量展示，不再出现滚动
+    for i in range(9):
+        panel.remove_task(f"t{i}")
+    qapp.processEvents()
+    assert panel._scroll.target_height() < max_h - header_h
+    assert panel._scroll.verticalScrollBar().maximum() == 0
+
+    # 折叠后行区隐藏（不占高）
+    panel._set_collapsed(True)
+    assert panel._scroll.isHidden() is True
+
+
+def test_panel_wheel_scrolls_inside_when_overflow(panel, qapp):
+    """超过最大高度后，滚轮在行区内部滚动（不靠外层卡片）。"""
+    from PyQt5.QtCore import QPoint, QPointF, Qt
+    from PyQt5.QtGui import QWheelEvent
+    from PyQt5.QtWidgets import QApplication
+
+    panel.resize(600, 600)
+    panel.show()
+    for i in range(12):
+        panel.add_task(f"t{i}", "coder", f"任务{i}")
+    qapp.processEvents()
+    bar = panel._scroll.verticalScrollBar()
+    assert bar.maximum() > 0 and bar.value() == 0
+
+    ev = QWheelEvent(
+        QPointF(20, 20),
+        QPointF(20, 20),
+        QPoint(0, 0),
+        QPoint(0, -120),
+        Qt.NoButton,
+        Qt.NoModifier,
+        Qt.ScrollUpdate,
+        False,
+    )
+    QApplication.sendEvent(panel._scroll.viewport(), ev)
+
+    assert bar.value() > 0, "超过最大高度后滚轮应在行区内部滚动"
+
+
+def test_panel_restored_history_overflow_uses_inner_scroll(panel, qapp):
+    """会话回看重建的历史行展开后同样受限高（最终形态与运行态一致）。"""
+    panel.resize(600, 600)
+    panel.show()
+    panel.restore_items(
+        [{"task_id": f"h{i}", "agent_name": "coder", "description": f"历史{i}"} for i in range(12)]
+    )
+    qapp.processEvents()
+    assert panel._scroll.isHidden() is True, "历史默认折叠"
+
+    panel._set_collapsed(False)
+    qapp.processEvents()
+
+    max_h = _run_panel_mod._MAX_PANEL_HEIGHT
+    header_h = panel._header.sizeHint().height()
+    spacing = panel.layout().spacing()
+    assert panel._scroll.target_height() == max_h - header_h - spacing
+    assert panel.sizeHint().height() <= max_h
+    assert panel._scroll.verticalScrollBar().maximum() > 0
