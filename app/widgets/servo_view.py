@@ -6,6 +6,7 @@ from functools import cache, partial
 import math
 import mmap
 import secrets
+import shutil
 import json
 import os
 from pathlib import Path
@@ -341,6 +342,83 @@ class _PersistentProfile:
         return None
 
 
+class _SharedProfile:
+    """共享宿主的视图引用：目录归宿主进程所有，视图销毁不删。
+
+    共享视图不再各自创建 view-XXXXXX 目录，document 文件直接写进宿主
+    profile（chat-XXXXXX 或持久 profile），随视图销毁由 QTemporaryFile 清理；
+    目录本身由 _ChatServoProcess 退出时统一删除。
+    """
+
+    def __init__(self, profile):
+        self._profile = profile
+
+    def path(self):
+        return self._profile.path()
+
+    def isValid(self):
+        return self._profile.isValid()
+
+    def errorString(self):
+        return self._profile.errorString()
+
+    def remove(self):
+        return None
+
+
+_profiles_swept = False
+
+
+def _servo_host_running() -> bool | None:
+    """是否有其它 Servo 宿主进程在运行（排除本进程的子进程）；None 表示无法判定。"""
+    try:
+        import psutil
+
+        own = {child.pid for child in psutil.Process().children(recursive=True)}
+        for proc in psutil.process_iter(["name"]):
+            if proc.pid in own:
+                continue
+            name = (proc.info.get("name") or "").lower()
+            if name.removesuffix(".exe") == "drifox-servo-host":
+                return True
+        return False
+    except Exception:
+        return None
+
+
+def _sweep_stale_profiles_once() -> None:
+    """进程内首次创建临时 profile 前，清理上次崩溃/强杀留下的孤儿目录。
+
+    view-*/chat-* 是临时 profile，正常路径会自行删除；崩溃或 taskkill 会残留。
+    只在没有其它 Servo 宿主进程时清扫（多实例下另一实例可能正用着这些目录），
+    且跳过最近修改的目录，避免与并发创建/使用冲突。
+    """
+    global _profiles_swept
+    if _profiles_swept:
+        return
+    _profiles_swept = True
+    if os.environ.get("DRIFOX_SERVO_SWEEP", "").strip().lower() in {"0", "off", "false", "no"}:
+        return
+    if _servo_host_running() is not False:
+        return
+    try:
+        root = _profile_root()
+        if not root.is_dir():
+            return
+        cutoff = time.time() - 3600
+        for entry in root.iterdir():
+            if not entry.is_dir() or not entry.name.startswith(("view-", "chat-")):
+                continue
+            try:
+                if entry.stat().st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+    except Exception:
+        pass
+
+
 class _ServoProcess(QProcess):
     """持有单个视图的临时文件，允许视图先于子进程销毁。"""
 
@@ -533,15 +611,14 @@ class _ChatServoProcess(_ServoProcess):
         self.next_id += 1
         view_id = self.next_id
         self.views[view_id] = ref(view)
-        view.destroyed.connect(partial(self.detach, view_id, view._profile))
+        view.destroyed.connect(partial(self.detach, view_id))
         if self._diag_timer.interval() and not self._diag_timer.isActive():
             self._diag_timer.start()
         return view_id
 
-    def detach(self, view_id, profile, *_):
+    def detach(self, view_id, *_):
         if self.views.pop(view_id, None) is None:
             return
-        profile.remove()
         if sip.isdeleted(self):
             return
         if not self.views and not self.remote:
@@ -713,16 +790,17 @@ class ServoView(QWidget):
         self.can_go_back = False
         self.can_go_forward = False
         self._document: QTemporaryFile | None = None
-        if storage_dir is None:
-            profile_root = _profile_root()
-            profile_root.mkdir(parents=True, exist_ok=True)
-            self._profile = QTemporaryDir(str(profile_root / "view-XXXXXX"))
-        else:
-            self._profile = _PersistentProfile(storage_dir)
         self._closed = False
         self._page_created = False
         self._view_id = 0
         if chat_owner is None:
+            if storage_dir is None:
+                profile_root = _profile_root()
+                profile_root.mkdir(parents=True, exist_ok=True)
+                _sweep_stale_profiles_once()
+                self._profile = QTemporaryDir(str(profile_root / "view-XXXXXX"))
+            else:
+                self._profile = _PersistentProfile(storage_dir)
             self._process = _ServoProcess(self._profile, remote=remote)
             self.destroyed.connect(self._process.close_view)
             self._process.readyReadStandardOutput.connect(self._read)
@@ -741,12 +819,16 @@ class ServoView(QWidget):
                 else:
                     root = _profile_root()
                     root.mkdir(parents=True, exist_ok=True)
+                    _sweep_stale_profiles_once()
                     profile = QTemporaryDir(str(root / "chat-XXXXXX"))
                 process = chat_owner._chat_servo_process = _ChatServoProcess(profile, remote=remote)
                 chat_owner.destroyed.connect(process.close_view)
             elif process.remote != remote:
                 raise ValueError("共享宿主不接受与已建进程不同类型的页面")
             self._process = process
+            self._profile = (
+                _PersistentProfile(storage_dir) if storage_dir is not None else _SharedProfile(process.profile)
+            )
             self._view_id = process.attach(self)
         if self._process.state() == QProcess.NotRunning:
             environment = QProcessEnvironment.systemEnvironment()
@@ -1550,7 +1632,7 @@ class ServoView(QWidget):
         self._close_surface_stream()
         self._release_frame_mapping()
         if self._view_id:
-            process.detach(self._view_id, self._profile)
+            process.detach(self._view_id)
             return
         if sip.isdeleted(process) or process.retiring:
             return

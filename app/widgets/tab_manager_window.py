@@ -896,10 +896,15 @@ class _WorkbenchFrame(_ThemedPanel):
 
 
 class _SettingsFullWindowHost(QWidget):
-    """系统设置整窗宿主：铺满整个窗口（窗口控制浮层保持在上方）。"""
+    """系统设置整窗宿主：铺满整个窗口（窗口控制浮层保持在上方）。
+
+    右侧工作台展开时宿主让出工作台窗格（几何由 owner._settings_host_rect 计算），
+    设置页与工作台并列可见，不必先关闭设置页再展开工作台。
+    """
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self._owner = parent
         self.setObjectName("settingsFullWindowHost")
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -909,9 +914,21 @@ class _SettingsFullWindowHost(QWidget):
             parent.installEventFilter(self)
 
     def sync_geometry(self) -> None:
-        parent = self.parentWidget()
-        if parent is not None:
-            self.setGeometry(parent.rect())
+        owner = self.__dict__.get("_owner")
+        rect = None
+        getter = getattr(owner, "_settings_host_rect", None)
+        if callable(getter):
+            try:
+                rect = getter()
+            except RuntimeError:
+                rect = None
+        if rect is None:
+            parent = self.parentWidget()
+            if parent is None:
+                return
+            rect = parent.rect()
+        if self.geometry() != rect:
+            self.setGeometry(rect)
 
     def eventFilter(self, obj, event):
         if obj is self.parentWidget() and event.type() in (QEvent.Resize, QEvent.Show):
@@ -2056,6 +2073,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         else:
             wb = min(wb, avail)
         self._set_animated_splitter_sizes([sizes[0], max(0, avail - wb), wb])
+        self._sync_settings_host_geometry()
 
     def _apply_wb_fullscreen_geometry(self) -> None:
         """把工作台窗格推到「总宽 - 左栏宽」，对话区收为 0（左栏尺寸原样保留）"""
@@ -2074,8 +2092,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         wb = total - left
         if sizes[1] == 0 and sizes[2] == wb:
+            self._sync_settings_host_geometry()
             return
         self._splitter.setSizes([left, 0, wb])
+        self._sync_settings_host_geometry()
 
     def _reset_workbench_fullscreen(self) -> None:
         """退出撑满态但不改窗格宽度（收起工作台 / 用户拖把手时用）"""
@@ -2150,11 +2170,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         try:
             sizes = self._splitter.sizes()
             if len(sizes) < 3 or sizes[2] == w:
+                self._sync_settings_host_geometry()
                 return
             wb = max(0, min(int(w), frame.maximumWidth()))
             total = sum(sizes)
             self._splitter.setSizes([sizes[0], max(0, total - sizes[0] - wb), wb])
             logger.debug(f"[TSW] wb瞬切 wb={wb} left={sizes[0]}->{self._splitter.sizes()[0]}")
+            self._sync_settings_host_geometry()
         except Exception:
             pass
 
@@ -2247,6 +2269,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._set_windows_resize_preview_suppressed(False)
         # [T30] 动画结束可见性恢复点：补刷隐藏期置脏的顶层容器
         self._refresh_theme_dirty_frames()
+        # 动画落定后按 frame 实际占位对齐整窗设置宿主（收起动画在此已 hide frame）
+        self._sync_settings_host_geometry()
 
     # ── 右侧工作台 hover 悬浮预览：进入/退出回调 ──
 
@@ -2533,6 +2557,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 动画期间放开最小宽度约束，QSplitter 才允许窗格拉到中间值
             frame.setMinimumWidth(0)
             target_w = self._workbench_target_width()
+            # 整窗设置宿主先一次性让位到目标宽度：动画期间不逐帧改宿主几何，
+            # 避免设置页（含 Servo 页面）逐帧重排。
+            self._sync_settings_host_for_wb_width(target_w)
             if animate:
                 # ★ 动画期冻结工作台内容渲染：新暴露区域显示背景色（空面板展开），
                 # 内部页（历史列表/树等大量子控件）不再逐帧重绘重排 —— 开关卡顿主因。
@@ -2601,6 +2628,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 panel.setMinimumWidth(PANEL_WIDTH_MIN)
                 self._set_chat_frame_wb_hidden(True)
                 self._restore_sidebar_auto_collapsed_by_workbench()
+                self._sync_settings_host_geometry()
 
     def _hide_workbench(self) -> None:
         """工作台关闭按钮：直接隐藏（实例保留，再次开启零重建）"""
@@ -4987,6 +5015,97 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 continue
         return False
 
+    def _settings_host_rect(self) -> QRect:
+        """整窗设置宿主几何：右侧工作台展开时让出工作台窗格，其余铺满窗口。
+
+        动画在途不逐帧跟随：展开按目标宽度一次性让位（避免逐帧重排设置页），
+        收起保持让位不动（否则宿主瞬间铺满会盖住收起动画），静止时取
+        工作台 frame 实际左边界。
+        """
+        rect = self.rect()
+        if not self.__dict__.get("_settings_fullwindow_active", False):
+            return rect
+        frame = getattr(self, "_workbench_frame", None)
+        if frame is None:
+            return rect
+        try:
+            if _sip.isdeleted(frame):
+                return rect
+        except Exception:
+            return rect
+        anim = getattr(self, "_wb_anim", None)
+        animating = anim is not None and anim.state() == QVariantAnimation.Running
+        if animating:
+            try:
+                end_w = max(0, int(round(float(anim.endValue()))))
+            except Exception:
+                end_w = 0
+            if end_w <= 0:
+                # 收起动画在途：保持让位不动，等 _on_wb_anim_finished 收尾后恢复全宽
+                host = getattr(self, "_settings_fullwindow_host", None)
+                return host.geometry() if host is not None else rect
+            try:
+                total = int(getattr(self, "_wb_anim_total", 0) or 0) or sum(self._splitter.sizes())
+                origin = self._splitter.mapTo(self, QPoint(0, 0)).x()
+                left = origin + total - end_w
+            except Exception:
+                return rect
+        else:
+            if not self.is_workbench_visible():
+                return rect
+            try:
+                left = frame.mapTo(self, QPoint(0, 0)).x()
+            except Exception:
+                return rect
+        if left <= 0 or left >= rect.width():
+            return rect
+        return QRect(rect.left(), rect.top(), left, rect.height())
+
+    def _sync_settings_host_geometry(self) -> None:
+        """按当前工作台占位同步整窗设置宿主几何（非整窗态 no-op）。
+
+        工作台撑满时设置页暂时隐藏让位（退出撑满恢复显示）。
+        """
+        if not self.__dict__.get("_settings_fullwindow_active", False):
+            return
+        host = getattr(self, "_settings_fullwindow_host", None)
+        if host is None:
+            return
+        try:
+            if _sip.isdeleted(host):
+                return
+        except Exception:
+            return
+        if self.is_workbench_fullscreen() and self.is_workbench_visible():
+            if not host.isHidden():
+                host.hide()
+            return
+        host.sync_geometry()
+        if host.isHidden():
+            host.show()
+            host.raise_()
+
+    def _sync_settings_host_for_wb_width(self, wb_w: int) -> None:
+        """工作台展开前一次性让位到目标宽度（动画期间不再逐帧重排设置页）。"""
+        if not self.__dict__.get("_settings_fullwindow_active", False):
+            return
+        host = getattr(self, "_settings_fullwindow_host", None)
+        if host is None:
+            return
+        try:
+            if _sip.isdeleted(host):
+                return
+            total = sum(self._splitter.sizes())
+            origin = self._splitter.mapTo(self, QPoint(0, 0)).x()
+        except Exception:
+            return
+        if total <= 0:
+            return
+        width = max(0, origin + total - max(0, int(wb_w)))
+        rect = QRect(0, 0, width if width > 0 else self.width(), self.height())
+        if host.geometry() != rect:
+            host.setGeometry(rect)
+
     def _schedule_settings_fullwindow_sync(self) -> None:
         if self.__dict__.get("_settings_fullwindow_sync_pending", False):
             return
@@ -5031,8 +5150,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[TabManager] 系统设置整窗模式切换失败: {e}")
         host.sync_geometry()
-        host.show()
-        host.raise_()
+        if self.is_workbench_fullscreen() and self.is_workbench_visible():
+            host.hide()
+        else:
+            host.show()
+            host.raise_()
         try:
             card.show()
         except RuntimeError:
@@ -5145,7 +5267,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 except RuntimeError:
                     pass
             if self._content_stack.currentIndex() != 1:
-                self._content_stack.setCurrentIndex(1, direction=self._consume_slide_direction(fallback=1))
+                direction = self._consume_slide_direction(fallback=1)
+                if self.__dict__.get("_settings_fullwindow_active", False):
+                    # 整窗设置宿主铺满对话区，覆盖层滑动动画被完全遮住：
+                    # 直切省掉 300ms 双页逐帧位移的无谓重排。
+                    direction = 0
+                self._content_stack.setCurrentIndex(1, direction=direction)
         else:
             if self._content_stack.currentIndex() != 0:
                 self._content_stack.setCurrentIndex(0, direction=self._consume_slide_direction(fallback=-1))
@@ -5855,6 +5982,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 width = self._splitter.sizes()[index]
                 self._wb_width_memory = width
                 cur._workbench_width_memory = width
+            # 逐帧拖拽：延后一拍合并同 tick 多次信号后同步整窗设置宿主让位
+            QTimer.singleShot(0, self._sync_settings_host_geometry)
             return
         # ★ 门控按「把手位置」判定，不硬编码 index：splitterMoved 上报的 index
         #   是**被移动把手右侧**窗格索引（实测 [tabFrame|chatFrame] 两窗格时
@@ -8413,6 +8542,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             getattr(self, "_chat_frame", None), getattr(self, "_workbench_frame", None)
         ):
             self._sync_window_controls_geometry()
+            if obj is getattr(self, "_workbench_frame", None) and self.__dict__.get(
+                "_settings_fullwindow_active", False
+            ):
+                # 工作台窗格几何变化（splitter 重新分配/拖拽/撑满）：延后一拍合并同步
+                # 整窗设置宿主让位；动画期间按目标宽度算，不会逐帧改宿主宽度。
+                QTimer.singleShot(0, self._sync_settings_host_geometry)
         # ── 右侧工作台浮层 hover 转发 ──
         # 浮层自身 WA_Hover 触发 HoverEnter/Leave，但不开信号；
         # 这里透传给控制器，让它在「光标停在浮层」时取消缓收计时。

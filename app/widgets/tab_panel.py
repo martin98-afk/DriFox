@@ -4793,8 +4793,8 @@ class TabPanel(QWidget):
         history_active = (
             self._history_page is not None and not tree_active and not self._collapsed
         )
-        # 展开态由历史页填满侧栏（新建入口在历史页内），收起态保留新建对话图标行
-        self._top_bar.setVisible(self._collapsed or not history_active)
+        # 历史会话页展开态也保留「新建对话」行（不再随历史页隐藏）；收起态窄条沿用图标行
+        self._top_bar.setVisible(True)
         if self._tree_scroll is not None:
             self._tree_scroll.setVisible(tree_active)
         if self._tree_header is not None:

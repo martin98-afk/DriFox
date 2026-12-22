@@ -678,6 +678,24 @@ class SettingsWebPage(QWidget):
             f"window.__setListPlaying && window.__setListPlaying({json.dumps(list_key)}, {int(index)})"
         )
 
+    def set_swatch_image(self, key: str, value: str, image: str) -> None:
+        """主题预览图异步解码完成后补图：同步 schema 并即时推给页面。
+
+        schema 同步更新保证后续 snapshot/重载也带上图；页面已渲染时经
+        ``__setSwatchImage`` 就地补图（不重建文档）。
+        """
+        for section in self._schema.get("sections", []):
+            for row in section.get("rows", []):
+                if row.get("key") != key:
+                    continue
+                for option in row.get("options", []):
+                    if option.get("value") == value:
+                        option["image"] = image
+        self._run_js(
+            "window.__setSwatchImage && window.__setSwatchImage("
+            f"{json.dumps(key)}, {json.dumps(value)}, {json.dumps(image)})"
+        )
+
     def set_row_desc(self, key: str, desc: str) -> None:
         """更新某一行的说明文字（播放中等瞬时状态，不写配置）"""
         self._run_js(

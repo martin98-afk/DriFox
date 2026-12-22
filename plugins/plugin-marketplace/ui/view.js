@@ -213,7 +213,7 @@ if (app.nav) {
 
 /* ── 浏览页 ─────────────────────────────────────────────── */
 
-const browseView = el('div', 'mk-view');
+const browseView = el('div', 'mk-view mk-browse');
 const toolbar = el('div', 'mk-toolbar');
 const segs = el('div', 'mk-segs');
 const segNodes = {};
@@ -256,14 +256,14 @@ const sortBtn = kit.button('排序：默认排序', {
 tools.append(reshuffleBtn, filterBtn, sortBtn);
 toolbar.appendChild(tools);
 
-const browseContent = el('div', 'mk-view');
+const browseContent = el('div', 'mk-view mk-bscroll');
 browseContent.appendChild(kit.loading('正在加载…'));
 
 browseView.append(toolbar, browseContent);
 
 /* ── 市场源页 ───────────────────────────────────────────── */
 
-const marketsView = el('div', 'mk-view');
+const marketsView = el('div', 'mk-view mk-scroll');
 const addBar = el('div', 'mk-addbar');
 const addField = kit.field({ placeholder: 'owner/repo 或 URL，回车添加…' });
 addField.input.addEventListener('keydown', (e) => {
@@ -278,7 +278,7 @@ marketsView.append(addBar, sourcesHost);
 
 const proxyForm = { enabled: false, mode: 'system', address: '', readonly: false, helpOpen: false };
 
-const proxyView = el('div', 'mk-view mk-proxy-view');
+const proxyView = el('div', 'mk-view mk-proxy-view mk-scroll');
 const proxyCard = el('div', 'mk-pcard');
 
 const prow = el('div', 'mk-prow');
@@ -352,12 +352,12 @@ proxyView.append(proxyCard, recordsCard);
 
 app.body.append(browseView, marketsView, proxyView);
 
-app.body.addEventListener('scroll', () => {
+browseContent.addEventListener('scroll', () => {
     if (!state || activeTab !== 'browse') return;
     if (filterOpen || detailName) return;
     if ((state.filter || 'featured') === 'featured') return;
     if (!state.has_more || loadingMore) return;
-    if (app.body.scrollTop + app.body.clientHeight >= app.body.scrollHeight - 420) loadMore();
+    if (browseContent.scrollTop + browseContent.clientHeight >= browseContent.scrollHeight - 420) loadMore();
 });
 marketsView.hidden = true;
 proxyView.hidden = true;
@@ -1283,7 +1283,7 @@ function applyBrowse() {
 
     /* 筛选/搜索/排序变化时回到顶部；加载更多不重置滚动 */
     const sig = browseViewSig();
-    if (browseSig && sig !== browseSig) app.body.scrollTop = 0;
+    if (browseSig && sig !== browseSig) browseContent.scrollTop = 0;
     if (sig !== browseSig) loadingMore = false;
     browseSig = sig;
 

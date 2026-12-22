@@ -128,29 +128,55 @@ class _ContentHeightLock(QObject):
 _THEME_PREVIEW_CACHE: dict = {}
 
 
-def _theme_preview_uri(entry: dict) -> str:
-    """主题背景图 -> 内联 data URI（Servo 无 qrc scheme，只能用 data URI）
-
-    路径解析复用主题卡的 ``_resolve_theme_image_source``：qrc 路径直接用、
-    相对路径按主题目录拼接，否则 ``./img.png`` 这类引用整片取不到图。
-    """
-    import base64
+def _theme_preview_source(entry: dict) -> tuple:
+    """主题条目 -> (图源路径, mtime 戳)；无图返回 ("", 0)。"""
     import os
-
-    from PyQt5.QtCore import QBuffer, QIODevice, Qt
-    from PyQt5.QtGui import QImage
 
     from app.widgets.cards.settings.theme_style_card import _resolve_theme_image_source
 
     source = _resolve_theme_image_source(entry)
     if not source:
-        return ""
+        return "", 0.0
     try:
         stamp = os.path.getmtime(source)
     except OSError:
-        stamp = 0  # qrc 资源没有 mtime，固定键即可
+        stamp = 0.0  # qrc 资源没有 mtime，固定键即可
+    return source, stamp
+
+
+def _theme_preview_cached(entry: dict):
+    """查缓存：命中返回 data URI（空串 = 无图），未命中返回 None。
+
+    切页首屏只查缓存不现解码：二十来张图同步解码 + 缩放 + 编码实测阻塞
+    主线程 500ms+（2026-12-22 watchdog 栈顶 image.save），改为分帧加载后
+    由 ``_theme_preview_load`` 补齐。
+    """
+    source, stamp = _theme_preview_source(entry)
+    if not source:
+        return ""
     cached = _THEME_PREVIEW_CACHE.get(source)
-    if cached and cached[0] == stamp:
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    return None
+
+
+def _theme_preview_load(entry: dict) -> str:
+    """主题背景图 -> 内联 data URI（解码 + 缩放 + 编码并写缓存）。
+
+    Servo 无 qrc scheme，只能用 data URI。路径解析复用主题卡的
+    ``_resolve_theme_image_source``：qrc 路径直接用、相对路径按主题目录拼接，
+    否则 ``./img.png`` 这类引用整片取不到图。
+    """
+    import base64
+
+    from PyQt5.QtCore import QBuffer, QIODevice, Qt
+    from PyQt5.QtGui import QImage
+
+    source, stamp = _theme_preview_source(entry)
+    if not source:
+        return ""
+    cached = _THEME_PREVIEW_CACHE.get(source)
+    if cached is not None and cached[0] == stamp:
         return cached[1]
     image = QImage(source)
     if image.isNull():
@@ -167,6 +193,14 @@ def _theme_preview_uri(entry: dict) -> str:
     uri = f"data:image/{fmt.lower()};base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
     _THEME_PREVIEW_CACHE[source] = (stamp, uri)
     return uri
+
+
+def _theme_preview_uri(entry: dict) -> str:
+    """同步取主题预览图（缓存优先，未命中现解码；仅兼容旧调用点）。"""
+    cached = _theme_preview_cached(entry)
+    if cached is not None:
+        return cached
+    return _theme_preview_load(entry)
 
 
 class _HookListBridge(QObject):
@@ -4373,11 +4407,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         section.set_list_playing("music_tracks", -1)
 
     def _theme_swatch_options(self) -> list:
-        """当前深浅模式下的主题色块：在主题渐变底上叠加预览图"""
+        """当前深浅模式下的主题色块：在主题渐变底上叠加预览图
+
+        预览图只查缓存，未命中的条目入分帧队列异步解码（同步解码 20+ 张
+        阻塞切页 500ms+）；加载完成后由 ``_theme_preview_tick`` 推给页面。
+        """
         from app.widgets.cards.settings.theme_style_card import collect_theme_entries
 
         is_light = bool(self.cfg.ui_light_mode.value)
         options = []
+        pending = []
         for entry in collect_theme_entries(is_light):
             start = entry.get("grad_start") or entry.get("accent")
             end = entry.get("grad_end") or entry.get("accent")
@@ -4389,6 +4428,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 badges.append("video")
             if entry.get("has_music"):
                 badges.append("music")
+            image = _theme_preview_cached(entry)
+            if image is None:
+                image = ""
+                pending.append((entry["id"], entry))
             options.append(
                 {
                     "value": entry["id"],
@@ -4396,10 +4439,55 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     "bg": bg,
                     "dots": dots,
                     "badges": badges,
-                    "image": _theme_preview_uri(entry),
+                    "image": image,
                 }
             )
+        if pending:
+            self._queue_theme_previews(pending)
         return options
+
+    def _queue_theme_previews(self, entries: list) -> None:
+        """未命中缓存的预览图入队，逐张分帧解码（每帧一张，让出事件循环）"""
+        try:
+            pending = self.__dict__.setdefault("_theme_preview_pending", [])
+            queued = self.__dict__.setdefault("_theme_preview_queued", set())
+            for value, entry in entries:
+                source, stamp = _theme_preview_source(entry)
+                if not source:
+                    continue
+                key = (source, stamp)
+                if key in queued:
+                    continue
+                queued.add(key)
+                pending.append((value, entry, key))
+            if pending and not self.__dict__.get("_theme_preview_ticking", False):
+                self._theme_preview_ticking = True
+                QTimer.singleShot(0, self._theme_preview_tick)
+        except RuntimeError:
+            pass
+
+    def _theme_preview_tick(self) -> None:
+        """逐张解码预览图并推给外观页（页面未建/未就绪时 schema 已同步更新）"""
+        try:
+            pending = self.__dict__.get("_theme_preview_pending") or []
+            if not pending:
+                self._theme_preview_ticking = False
+                return
+            value, entry, key = pending.pop(0)
+            self.__dict__.get("_theme_preview_queued", set()).discard(key)
+            uri = _theme_preview_load(entry)
+            page = self.__dict__.get("appearanceWebSection")
+            if uri and page is not None:
+                try:
+                    page.set_swatch_image("theme_style", value, uri)
+                except RuntimeError:
+                    pass
+            if pending:
+                QTimer.singleShot(0, self._theme_preview_tick)
+            else:
+                self._theme_preview_ticking = False
+        except RuntimeError:
+            self._theme_preview_ticking = False
 
     def _font_options(self) -> list:
         """系统字体列表；空值 = 跟随系统"""
@@ -5211,6 +5299,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if bool(self.__dict__.get("_fullwindow_mode", False)) == enabled:
             return
         self._fullwindow_mode = enabled
+        try:
+            # 整窗模式 paintEvent 自绘整块不透明底色：标 opaque 省掉 Qt 的背景擦除
+            self.setAttribute(Qt.WA_OpaquePaintEvent, enabled)
+        except RuntimeError:
+            pass  # __new__ 桩 / 对象销毁中
         try:
             self._apply_fullwindow_mode(enabled)
         except RuntimeError:

@@ -1723,6 +1723,33 @@ window.__setListPlaying = function (listKey, index) {
         items[i].dataset.playing = i === index ? 'true' : 'false';
     }
 };
+// 主题预览图异步解码完成后补图：同步 state 里的 option.image（后续 render 带上），
+// 已渲染的色块就地补 <img>，不重建整页。
+window.__setSwatchImage = function (key, value, image) {
+    for (const sec of state.sections || []) {
+        for (const row of sec.rows || []) {
+            if (row.key !== key) continue;
+            for (const opt of row.options || []) {
+                if (opt.value === value) opt.image = image;
+            }
+        }
+    }
+    const grid = document.querySelector('.swatch-grid[data-key="' + key + '"]');
+    if (!grid) return;
+    const btn = Array.from(grid.querySelectorAll('.swatch')).find(b => b.dataset.value === value);
+    if (!btn) return;
+    const preview = btn.querySelector('.swatch-preview');
+    if (!preview) return;
+    let img = preview.querySelector('.swatch-image');
+    if (!img) {
+        img = el('img', 'swatch-image');
+        img.alt = '';
+        img.setAttribute('aria-hidden', 'true');
+        preview.insertBefore(img, preview.firstChild);
+    }
+    img.src = image;
+    reportHeight();
+};
 window.__setRowDesc = function (key, desc) {
     const node = document.querySelector('[data-row="' + key + '"] .row-desc');
     if (node) {

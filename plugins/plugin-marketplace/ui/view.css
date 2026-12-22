@@ -5,8 +5,10 @@ html, body { overflow: hidden; }
 #root { height: 100%; min-height: 0; }
 /* 与迁移前 Qt 版一致：内容最大宽度 1080px，在宿主面板内水平居中 */
 .app { width: 100%; max-width: 1080px; margin: 0 auto; }
-.app-body { padding: 10px 12px 16px 0; }
-.app-body.mk-locked { overflow: hidden; }
+/* 本页三视图各自滚动：app-body 只做纵向 flex 容器（工具条固定在滚动区外） */
+.app-body { padding: 10px 12px 16px 0; display: flex; flex-direction: column; overflow: hidden; }
+.app-body.mk-locked .mk-bscroll,
+.app-body.mk-locked .mk-scroll { overflow: hidden; }
 
 /* ── 顶栏：标题 / 页签胶囊 / 搜索 / 动作合并为一行 ─── */
 .app-head.mk-head-merged { padding: 5px 0; gap: 10px; border-bottom: 1px solid var(--border); }
@@ -58,9 +60,15 @@ html, body { overflow: hidden; }
 
 /* ── 视图容器 ─────────────────────────────────────── */
 .mk-view { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+/* 浏览页：工具栏固定，仅内容区滚动（工具栏不随滚轮移动）；市场源/代理页整页滚动 */
+.mk-browse { flex: 1; min-height: 0; }
+.mk-bscroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.mk-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.mk-bscroll > *,
+.mk-scroll > * { flex-shrink: 0; }
 
 /* ── 浏览页工具条 ─────────────────────────────────── */
-.mk-toolbar { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.mk-toolbar { flex: none; display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
 .mk-segs { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: var(--sunken); }
 .mk-seg {
     display: inline-flex;
