@@ -1053,6 +1053,8 @@ class Settings(QConfig):
     llm_primary_agent = ConfigItem("LLM", "PrimaryAgent", "")
     # 智能体完成通知
     llm_notify_enabled = ConfigItem("LLM", "NotifyEnabled", True, BoolValidator())
+    # 窗口在焦点时不触发通知（关闭后窗口在前台也通知）
+    llm_notify_skip_focused = ConfigItem("LLM", "NotifySkipFocused", True, BoolValidator())
     # 桌面自动化总开关 (mouse/keyboard/screenshot 3 工具)
     # 默认禁用, 需用户在设置卡显式开启后才能被 LLM 调用
     llm_desktop_automation_enabled = ConfigItem("LLM", "DesktopAutomationEnabled", True, BoolValidator())

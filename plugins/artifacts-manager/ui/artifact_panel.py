@@ -385,7 +385,7 @@ class _ClampedTextLabel(QWidget):
         self._color = parse_color(Colors.TEXT_SECONDARY)
         self._display_lines: List[str] = []
         self._last_w = -1
-        self.setToolTip(self._text)
+        # 文本自身不挂 tooltip：悬停冒泡到成果行，由行级大 tooltip 统一提示
         font = get_unified_font(font_px)
         font.setPixelSize(scale_font_size(font_px))
         self.setFont(font)
@@ -1165,6 +1165,7 @@ class InlineArtifactPanel(QWidget):
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
         name = ElidedLabel(item["name"], row)
+        name.setToolTip("")
         name.setStyleSheet(
             f"QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;"
             f" {get_font_family_css()} {font_size_css(12)}; font-weight: 600; }}"
@@ -1184,6 +1185,7 @@ class InlineArtifactPanel(QWidget):
         if size_text:
             meta_bits.append(size_text)
         meta = ElidedLabel(" · ".join(b for b in meta_bits if b), row)
+        meta.setToolTip("")
         meta.setStyleSheet(
             f"QLabel {{ color: {Colors.TEXT_MUTED}; background: transparent;"
             f" {get_font_family_css()} {font_size_css(10)}; }}"

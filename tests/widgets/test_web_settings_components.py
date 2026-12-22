@@ -70,6 +70,89 @@ class TestThemeSwitchSync:
         assert loaded
 
 
+class TestThemeSwatchImages:
+    """主题预览图异步加载：切页只查缓存，未命中分帧解码后推给页面。"""
+
+    def _png(self, tmp_path, name):
+        from PyQt5.QtGui import QColor, QImage
+
+        path = tmp_path / name
+        image = QImage(8, 8, QImage.Format_RGB32)
+        image.fill(QColor("#336699"))
+        assert image.save(str(path), "PNG")
+        return str(path)
+
+    def test_swatch_options_only_read_cache_and_load_async(self, tmp_path, monkeypatch, qtbot, qapp):
+        entries = [
+            {"id": "t1", "name": "T1", "image": self._png(tmp_path, "t1.png"), "accent": "#112233"},
+            {"id": "t2", "name": "T2", "image": self._png(tmp_path, "t2.png"), "accent": "#445566"},
+        ]
+        monkeypatch.setattr(
+            "app.widgets.cards.settings.theme_style_card.collect_theme_entries",
+            lambda _is_light: list(entries),
+        )
+        monkeypatch.setattr(
+            "app.widgets.cards.settings.theme_style_card._resolve_theme_image_source",
+            lambda entry: entry.get("image"),
+        )
+        mod._THEME_PREVIEW_CACHE.clear()
+        ticks = []
+        monkeypatch.setattr(mod.QTimer, "singleShot", lambda _ms, fn: ticks.append(fn))
+
+        pushed = []
+
+        class _FakePage:
+            def set_swatch_image(self, key, value, image):
+                pushed.append((key, value, bool(image)))
+
+        card = LLMSettingsCard.__new__(LLMSettingsCard)
+        cfg = MagicMock()
+        cfg.ui_light_mode.value = False
+        card.cfg = cfg
+        card.__dict__["appearanceWebSection"] = _FakePage()
+
+        options = card._theme_swatch_options()
+        assert [o["value"] for o in options] == ["t1", "t2"]
+        assert all(o["image"] == "" for o in options)  # 首屏不现解码
+        assert ticks  # 未命中缓存 → 入队调度分帧
+
+        while ticks:
+            ticks.pop(0)()
+        assert [v for _k, v, _ok in pushed] == ["t1", "t2"]
+        assert all(key == "theme_style" and ok for key, _v, ok in pushed)
+        assert len(mod._THEME_PREVIEW_CACHE) == 2
+
+        # 二次构建直接命中缓存，不再入队
+        again = card._theme_swatch_options()
+        assert all(o["image"].startswith("data:image/") for o in again)
+        assert not ticks
+
+    def test_set_swatch_image_updates_schema_and_pushes(self):
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__["_schema"] = {
+            "sections": [
+                {
+                    "rows": [
+                        {
+                            "key": "theme_style",
+                            "options": [{"value": "t1", "image": ""}, {"value": "t2", "image": ""}],
+                        }
+                    ]
+                }
+            ]
+        }
+        js = []
+        page.__dict__["_run_js"] = lambda script: js.append(script)
+
+        page.set_swatch_image("theme_style", "t2", "data:image/png;base64,AAA")
+        opts = page._schema["sections"][0]["rows"][0]["options"]
+        assert opts[1]["image"] == "data:image/png;base64,AAA"
+        assert opts[0]["image"] == ""
+        assert js and "__setSwatchImage" in js[0] and '"t2"' in js[0]
+
+
 class _Plugin:
     def __init__(self, name, is_system, description, components):
         self.name = name

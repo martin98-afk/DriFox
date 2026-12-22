@@ -1529,7 +1529,10 @@ class CustomTitleBar(TitleBarBase):
         self.sidebar_hover_changed.emit(on)
 
     def set_fullwindow_mode(self, enabled: bool) -> None:
-        """整窗设置页期间：隐藏标题栏功能控件，保留窗口按钮与拖拽热区。"""
+        """整窗设置页期间：隐藏标题栏品牌与侧栏开关，保留窗口按钮、工作台按钮与拖拽热区。
+
+        工作台按钮必须保留：设置页打开时右侧工作台可展开，没有开关按钮就收不回去。
+        """
         enabled = bool(enabled)
         if bool(getattr(self, "_fullwindow_mode", False)) == enabled:
             return
@@ -1538,8 +1541,6 @@ class CustomTitleBar(TitleBarBase):
         for name in (
             "_sidebar_btn",
             "_titlebar_brand",
-            "_workbench_btn",
-            "_wb_full_btn",
             "_plugin_icon",
             "_plugin_title",
         ):
@@ -1572,9 +1573,7 @@ class CustomTitleBar(TitleBarBase):
         # 撑满按钮只在工作台展开时有意义；收起态隐藏（撑满态随收起一起复位）
         full_btn = getattr(self, "_wb_full_btn", None)
         if full_btn is not None:
-            full_btn.setVisible(
-                bool(expanded) and not self._minimal and not getattr(self, "_fullwindow_mode", False)
-            )
+            full_btn.setVisible(bool(expanded) and not self._minimal)
 
     def set_sidebar_toggle_collapsed(self, collapsed: bool) -> None:
         """同步侧栏开关语义，同时保留插件遮挡时的视觉隐藏状态。"""

@@ -339,3 +339,50 @@ def test_read_policy_without_capability_disables_timeout():
     mod = _load_timeout_module()
 
     assert mod.QuestionTimeoutController._read_policy({}) == {"action": "none", "sec": 120, "model": ""}
+
+
+def test_rebuild_card_first_page_keeps_background_deadline():
+    """切回会话重建提问卡：首题渲染（page index=0）与重复 asked 都不得重置后台计时。"""
+    import time
+
+    mod = _load_timeout_module()
+    ctx = _Controller(mod, action="skip", sec=45)
+    api = _FakeAPI({"tool_call_id": "q1", "questions": [{"question": "选哪个"}], "answers": {}})
+    pool = _FakePool(api)
+    ctx.ctrl._active_pool = pool
+    ctx.ctrl._subscribed_windows = {"w1": {"pool": pool, "api": api, "callback": lambda *a: None}}
+
+    # 后台会话提问：起点为服务侧 asked_at
+    asked_at = time.monotonic() - 20
+    ctx.ctrl._on_question_event(
+        "w1",
+        "asked",
+        {"session_id": "sess-bg", "tool_call_id": "q1", "asked_at": asked_at},
+    )
+    session = ctx.ctrl._sessions["sess-bg"]
+    first_deadline = session.deadline
+    assert first_deadline is not None
+    remaining = first_deadline - time.monotonic()
+    assert 20 <= remaining <= 28
+
+    # 切回重建卡：show_question 首题渲染 → page(index=0) 不是翻页，不重置
+    api.calls.clear()
+    ctx.ctrl._on_question_event("w1", "page", {"session_id": "sess-bg", "index": 0, "total": 2})
+    assert session.deadline == first_deadline
+    assert not [c for c in api.calls if c[0] == "countdown"]
+
+    # 重建卡重复 asked：只按剩余秒数刷倒计时（不是从整秒重新开始）
+    ctx.ctrl._on_question_event(
+        "w1",
+        "asked",
+        {"session_id": "sess-bg", "tool_call_id": "q1", "asked_at": asked_at},
+    )
+    assert session.deadline == first_deadline
+    counted = [args[0] for name, args, _kw in api.calls if name == "countdown"]
+    assert counted and 20 <= counted[-1] <= 28
+
+    # 真正翻页（index 变化）才重置该会话计时
+    ctx.ctrl._on_question_event("w1", "page", {"session_id": "sess-bg", "index": 1, "total": 2})
+    assert session.deadline > first_deadline
+    counted = [args[0] for name, args, _kw in api.calls if name == "countdown"]
+    assert counted[-1] == 45

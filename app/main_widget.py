@@ -22291,6 +22291,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:  # noqa: BLE001 - 事件结构异常忽略
             return
         if etype in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
+            # 当前绑定会话的引擎回调分发器（backend._make_session_callback）会同步
+            # 调 UI 回调弹卡+通知；本信号是同一事件的服务侧投影，再 restore 会把
+            # 卡重建一次、_notify_if_inactive 再发一遍（多会话下表现为重复通知）。
+            cb_name = "permission_approval_requested" if etype == ev.PERMISSION_REQUESTED else "question_asked"
+            backend = getattr(self, "backend", None)
+            ui_handled = (
+                backend is not None
+                and str(getattr(backend, "_ui_session_id", "") or "") == str(session_id or "")
+                and cb_name in (getattr(backend, "_ui_callbacks_wrapped", None) or {})
+            )
+            if ui_handled:
+                return
             try:
                 self._restore_pending_interaction_ui(session_id)
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦事件循环
@@ -24300,6 +24312,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _should_show_inactive_notification(self) -> bool:
         """Only notify when the app window is not effectively visible to the user."""
+        skip_focused = getattr(self.cfg, "llm_notify_skip_focused", None)
+        if skip_focused is not None and not bool(skip_focused.value):
+            # 配置关闭「窗口在焦点时不通知」：不再看焦点/前台，直接通知
+            return True
         window = None
         if self.homepage and self.homepage.window():
             window = self.homepage.window()

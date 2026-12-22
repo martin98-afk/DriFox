@@ -4795,6 +4795,9 @@ class TabPanel(QWidget):
         )
         # 历史会话页展开态也保留「新建对话」行（不再随历史页隐藏）；收起态窄条沿用图标行
         self._top_bar.setVisible(True)
+        # 历史列表紧贴「新建对话」行：展开态去掉顶栏底部留白（树模式/原生列表保持原节奏）
+        if not self._collapsed:
+            self._top_bar.layout().setContentsMargins(3, 6, 5, 0 if history_active else 8)
         if self._tree_scroll is not None:
             self._tree_scroll.setVisible(tree_active)
         if self._tree_header is not None:

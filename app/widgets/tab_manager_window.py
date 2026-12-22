@@ -5347,7 +5347,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 方向滑入（助手→左侧的轨迹 tab = 从左滑出），无事件时兜底右滑。
             # 首次从对话进覆盖层由 push 动画负责（在途检测跳过），
             # 事件先于切页到达时 currentIndex 仍为 0，同样自然跳过。
-            if self._content_stack.currentIndex() == 1 and not self._content_stack.slide_in_progress():
+            if (
+                self._content_stack.currentIndex() == 1
+                and not self._content_stack.slide_in_progress()
+                and not self.__dict__.get("_settings_fullwindow_active", False)
+            ):
+                # 整窗设置宿主盖住对话区时跳过整页滑入（被完全遮住的白跑动画）
                 self._content_stack.slide_over(direction=self._consume_slide_direction(fallback=1))
         else:
             if getattr(self, "_suppress_replace_close", False):

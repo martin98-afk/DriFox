@@ -46,6 +46,7 @@ class _WindowSession:
         self.action = "none"
         self.model_query = ""
         self.tool_call_id = ""
+        self.page_index = 0
 
 
 class QuestionTimeoutController(QObject):
@@ -235,6 +236,7 @@ class QuestionTimeoutController(QObject):
             session.sec = policy["sec"]
             session.model_query = policy["model"]
             session.tool_call_id = call_id
+            session.page_index = 0
             if session.action == "none":
                 session.deadline = None
                 self._safe_api(session, "stop_countdown", session_id=sid)
@@ -248,7 +250,18 @@ class QuestionTimeoutController(QObject):
                 self._safe_api(session, "countdown", int(remaining + 0.999), session_id=sid)
             return
         if event == "page":
-            # 每题独立计时：翻页重置
+            # 每题独立计时：真正的翻页（页号变化）才重置。
+            # 首题渲染/切回重建卡也会发 page(index=0)：同页不算翻页，不重置——
+            # 否则后台会话已流逝的计时被抹掉，表现成「点开会话才开始计时」。
+            raw_index = payload.get("index")
+            try:
+                page_index = int(raw_index) if raw_index is not None else None
+            except (TypeError, ValueError):
+                page_index = None
+            if page_index is not None and page_index == session.page_index:
+                return
+            if page_index is not None:
+                session.page_index = page_index
             if session.action != "none":
                 session.deadline = time.monotonic() + float(session.sec)
                 self._safe_api(session, "countdown", session.sec, session_id=sid)

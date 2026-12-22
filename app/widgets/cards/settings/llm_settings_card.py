@@ -144,7 +144,7 @@ def _theme_preview_source(entry: dict) -> tuple:
     return source, stamp
 
 
-def _theme_preview_cached(entry: dict):
+def _theme_preview_cached(entry: dict) -> str | None:
     """查缓存：命中返回 data URI（空串 = 无图），未命中返回 None。
 
     切页首屏只查缓存不现解码：二十来张图同步解码 + 缩放 + 编码实测阻塞
@@ -3239,6 +3239,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "desc": "窗口不在前台时发送通知",
                             },
                             {
+                                "type": "switch",
+                                "key": "notify_skip_focused",
+                                "title": "窗口在焦点时不通知",
+                                "desc": "关闭后窗口在前台时也会发送通知",
+                            },
+                            {
                                 "type": "select",
                                 "key": "notify_sound",
                                 "title": "通知提示音",
@@ -3279,6 +3285,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 "notify_enabled": lambda v: self._write_common_switch(
                     self.cfg.llm_notify_enabled, v
                 ),
+                "notify_skip_focused": lambda v: self._write_common_switch(
+                    self.cfg.llm_notify_skip_focused, v
+                ),
                 "crash_notify": lambda v: self._write_common_switch(
                     self.cfg.crash_notify_on_startup, v
                 ),
@@ -3312,6 +3321,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "qt_renderer": bool(self.cfg.qt_message_renderer.value),
             "busy_enter": str(self.cfg.busy_enter_behavior.value),
             "notify_enabled": bool(self.cfg.llm_notify_enabled.value),
+            "notify_skip_focused": bool(self.cfg.llm_notify_skip_focused.value),
             "notify_sound": str(self.cfg.llm_notify_sound.value),
             "crash_notify": bool(self.cfg.crash_notify_on_startup.value),
         }
@@ -4461,7 +4471,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 queued.add(key)
                 pending.append((value, entry, key))
             if pending and not self.__dict__.get("_theme_preview_ticking", False):
-                self._theme_preview_ticking = True
+                self.__dict__["_theme_preview_ticking"] = True
                 QTimer.singleShot(0, self._theme_preview_tick)
         except RuntimeError:
             pass
@@ -4471,7 +4481,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         try:
             pending = self.__dict__.get("_theme_preview_pending") or []
             if not pending:
-                self._theme_preview_ticking = False
+                self.__dict__["_theme_preview_ticking"] = False
                 return
             value, entry, key = pending.pop(0)
             self.__dict__.get("_theme_preview_queued", set()).discard(key)
@@ -4485,9 +4495,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if pending:
                 QTimer.singleShot(0, self._theme_preview_tick)
             else:
-                self._theme_preview_ticking = False
+                self.__dict__["_theme_preview_ticking"] = False
         except RuntimeError:
-            self._theme_preview_ticking = False
+            self.__dict__["_theme_preview_ticking"] = False
 
     def _font_options(self) -> list:
         """系统字体列表；空值 = 跟随系统"""

@@ -100,3 +100,105 @@ def test_settings_fullwindow_enters_swaps_and_returns(tm_with_settings, qtbot, q
     assert tm._settings_fullwindow_host.isHidden()
     assert tm.titleBar._fullwindow_mode is False
     assert tm._content_stack.currentIndex() == 0
+
+
+def _workbench_left(tm):
+    frame = tm._workbench_frame
+    return frame.mapTo(tm, frame.rect().topLeft()).x()
+
+
+def test_settings_fullwindow_opens_without_overlay_slide(tm_with_settings, qapp):
+    """整窗设置打开时覆盖层直切：宿主铺满对话区，滑动动画白跑。"""
+    tm, mgr, card, other = tm_with_settings
+    mgr.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    assert tm._settings_fullwindow_active is True
+    assert tm._content_stack.currentIndex() == 1
+    assert tm._content_stack.slide_in_progress() is False
+
+
+def test_settings_fullwindow_yields_to_workbench(tm_with_settings, qapp):
+    """设置页不覆盖右侧工作台：展开时宿主让出工作台窗格，收起后恢复全宽。"""
+    tm, mgr, card, other = tm_with_settings
+    mgr.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    host = tm._settings_fullwindow_host
+    assert host.width() == tm.width()
+    # 整窗设置期间标题栏工作台开关必须可见（否则工作台展开后收不回去）
+    assert not tm.titleBar._workbench_btn.isHidden()
+
+    tm.set_workbench_visible(True, animate=False, persist=False, auto=False)
+    qapp.processEvents()
+    left = _workbench_left(tm)
+    assert left > 0
+    assert host.width() == left
+    assert host.geometry().right() < left
+    assert not tm.titleBar._workbench_btn.isHidden()
+    assert not tm.titleBar._wb_full_btn.isHidden()
+
+    tm.set_workbench_visible(False, animate=False, persist=False, auto=False)
+    qapp.processEvents()
+    assert host.width() == tm.width()
+
+
+def test_settings_fullwindow_host_stable_during_workbench_anim(tm_with_settings, qtbot, qapp):
+    """工作台展开/收起动画期间宿主不逐帧改宽度（避免设置页逐帧重排），落定后贴合。"""
+    from PyQt5.QtCore import QEvent, QObject, QVariantAnimation
+
+    class _ResizeCounter(QObject):
+        def __init__(self):
+            super().__init__()
+            self.count = 0
+
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Resize:
+                self.count += 1
+            return False
+
+    tm, mgr, card, other = tm_with_settings
+    mgr.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    host = tm._settings_fullwindow_host
+    counter = _ResizeCounter()
+    host.installEventFilter(counter)
+
+    tm.set_workbench_visible(True, animate=True, persist=False, auto=False)
+    qtbot.waitUntil(
+        lambda: tm._wb_anim is None or tm._wb_anim.state() != QVariantAnimation.Running,
+        timeout=1500,
+    )
+    qapp.processEvents()
+    assert counter.count <= 2
+    assert host.width() == _workbench_left(tm)
+
+    counter.count = 0
+    tm.set_workbench_visible(False, animate=True, persist=False, auto=False)
+    qtbot.waitUntil(
+        lambda: tm._wb_anim is None or tm._wb_anim.state() != QVariantAnimation.Running,
+        timeout=1500,
+    )
+    qapp.processEvents()
+    assert counter.count <= 2
+    assert host.width() == tm.width()
+    host.removeEventFilter(counter)
+
+
+def test_settings_fullwindow_hides_during_workbench_fullscreen(tm_with_settings, qtbot, qapp):
+    """工作台撑满时设置页让位隐藏，退出撑满后恢复让位显示。"""
+    tm, mgr, card, other = tm_with_settings
+    mgr.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    tm.set_workbench_visible(True, animate=False, persist=False, auto=False)
+    qapp.processEvents()
+    host = tm._settings_fullwindow_host
+    left = _workbench_left(tm)
+
+    tm.set_workbench_fullscreen(True)
+    qapp.processEvents()
+    assert host.isHidden()
+
+    tm.set_workbench_fullscreen(False)
+    qtbot.waitUntil(
+        lambda: not host.isHidden() and host.width() == _workbench_left(tm), timeout=1000
+    )
+    assert host.width() == _workbench_left(tm)

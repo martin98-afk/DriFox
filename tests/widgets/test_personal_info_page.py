@@ -43,6 +43,8 @@ def test_personal_page_and_guide(qtbot, monkeypatch):
     assert settings._page_layouts["provider"].indexOf(settings.secretModeCard) == -1
     settings._set_active_page("common")
     assert "workspaces_dir" in settings.commonWebSection.snapshot()["values"]
+    assert "notify_skip_focused" in settings.commonWebSection.snapshot()["values"]
+    assert "notify_skip_focused" in settings.commonWebSection._writers
     settings._set_active_page("personal")
     assert page.isVisible() and settings.personalInfoPage is page
     assert "pi-secret-choices" in page.document() and "secretToggle" in page._writers
