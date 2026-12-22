@@ -3557,8 +3557,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 温度等模型级参数都写在这张表里——不监听会让其他标签页的圆环、参数卡停在
         # 旧值（2026-11-16 用户实测「改完上下文要新建标签页才刷新」）。
         self._reg_sig(self.cfg.llm_model_overrides.valueChanged, self._on_model_overrides_changed)
-        # 监听技能配置变更（启用/禁用），确保多窗口同步
-        self._reg_sig(self.cfg.llm_enabled_skills.valueChanged, self._on_skills_config_changed)
 
         # 云同步完成后刷新服务商配置，尚无选择的窗口可取得同步后的默认模型。
         # 不用 valueChanged 监听（llm_selected_model 全项目无监听器，且直接监听会破坏
@@ -11118,7 +11116,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if changed:
             cfg.set(cfg.llm_enabled_skills, enabled_skills, save=True)
-            # 保存后 cfg.set 会触发 valueChanged → _on_skills_config_changed → 自动同步 UI
             InfoBar.success(
                 title="技能" + ("已启用" if enable else "已禁用"),
                 content=msg,
@@ -11137,20 +11134,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._clear_input_area()
         if not self._is_streaming:
             self.input_area.toggle_send_button(True)
-
-    def _sync_skill_list_cards(self):
-        """同步所有窗口的技能列表卡片状态（无条件同步，widget 隐藏时也更新）"""
-        for win in window_registry.alive_window_instances():
-            if win._is_destroyed:
-                continue
-            try:
-                popup = getattr(win, "_settings_popup", None)
-                if popup and hasattr(popup, "llmSkillsCard"):
-                    card = popup.llmSkillsCard
-                    card._sync_skill_states()
-                    card._update_skill_token_count()
-            except (RuntimeError, AttributeError):
-                pass
 
     def _on_model_overrides_changed(self, overrides=None):
         """模型级参数/能力声明变更（LLM.ModelOverrides）→ 本窗口同步刷新。
@@ -11195,13 +11178,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._load_model_selector_to_card()
         except Exception as e:
             logger.debug(f"[ModelOverrides] 模型选择卡刷新失败: {e}")
-
-    def _on_skills_config_changed(self, enabled_skills):
-        """技能配置变更时的回调（多窗口同步）
-
-        当一个窗口启用/禁用了技能，轻量同步开关状态，不重建列表。
-        """
-        self._sync_skill_list_cards()
 
     def _register_tool_reload_notice(self):
         """注册工具热重载风险通知监听（进程级一次，多窗口只注册首个）
@@ -11435,25 +11411,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:
                 pass
             _mark("工作台调度/全局热键")
-
-        # 技能变更：刷新技能列表（settings popup + 卡片 token 估算）
-        # 注意：settings popup 是全局共享单例（所有窗口通过 property 访问同一实例），
-        # 遍历窗口时每个窗口都会命中同一实例 → 只处理一次即 break，避免重复刷新。
-        if result.get("skills"):
-            for win in list(window_registry.alive_window_instances()):
-                if not OpenAIChatToolWindow._win_alive(win):
-                    continue
-                try:
-                    if not hasattr(win, "_settings_popup") or not win._settings_popup:
-                        continue
-                    if not hasattr(win._settings_popup, "llmSkillsCard"):
-                        continue
-                    win._settings_popup.llmSkillsCard._refresh_skills()
-                    break
-                except (RuntimeError, AttributeError):
-                    # 多窗口竞态：窗口已被销毁
-                    pass
-            logger.debug("[HotReload] skills list re-discovered")
 
         # Hooks 变更：刷新 hook 设置卡片（settings popup 全局单例 → 只刷一次）
         if result.get("hooks"):

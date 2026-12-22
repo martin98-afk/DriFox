@@ -70,13 +70,6 @@ from app.widgets.cards.settings.list_setting_card import (
     discover_skills,
     estimate_enabled_skills_tokens,
 )
-from app.widgets.cards.settings.plugin_components_card import (
-    _SIDE_EFFECT_ONLY_TEXT,
-    _SIDE_EFFECT_ONLY_TIP,
-    _order_key,
-    estimate_component_tokens,
-)
-from app.plugins.component_items import supports_items
 from app.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
 from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 from app.widgets.cards.settings.render_restart_card import RenderRestartCard
@@ -174,27 +167,6 @@ def _theme_preview_uri(entry: dict) -> str:
     uri = f"data:image/{fmt.lower()};base64," + base64.b64encode(bytes(buffer.data())).decode("ascii")
     _THEME_PREVIEW_CACHE[source] = (stamp, uri)
     return uri
-
-
-class _SkillsCardShim:
-    """兼容 main_widget 对旧 Qt 技能卡的调用（同步/刷新委托给网页区块）
-
-    技能页迁 Servo 后不再有 SkillListSettingCard 实例，但主窗口的云同步与
-    技能热重载仍按旧接口调用；垫片保证这些链路继续生效。
-    """
-
-    def __init__(self, card) -> None:
-        self._card = card
-
-    def _sync_skill_states(self) -> None:
-        self._card._sync_skill_states()
-
-    def _update_skill_token_count(self) -> None:
-        self._card._refresh_skills_summary()
-
-    def _refresh_skills(self) -> None:
-        self._card._ensure_skills(force=True)
-        self._card._refresh_skills_page(force=True)
 
 
 class _HookListBridge(QObject):
@@ -1968,10 +1940,6 @@ class CapabilityActions:
         tokens = estimate_enabled_skills_tokens(enabled) if enabled else 0
         return f"{on}/{total} · ~{tokens:,} tokens"
 
-    def _skills_values(self) -> dict:
-        enabled = set(self.cfg.llm_enabled_skills.value or [])
-        return {f"skill:{s['name']}": s["name"] in enabled for s in self._ensure_skills()}
-
     def _skill_detail(self, name: str) -> dict:
         """技能详情：SKILL.md 渲染后的 HTML + 目录内配套文件清单"""
         from pathlib import Path
@@ -2162,29 +2130,6 @@ class CapabilityActions:
             pass
         return files
 
-    def _skills_signature(self) -> tuple:
-        enabled = tuple(sorted(self.cfg.llm_enabled_skills.value or []))
-        names = tuple(sorted(s["name"] for s in self._ensure_skills()))
-        return (enabled, names)
-
-    def _refresh_skills_page(self, force: bool = False) -> None:
-        section = self.__dict__.get("skillsWebSection")
-        if section is None:
-            return
-        sig = self._skills_signature()
-        if not force and sig == self._skills_sig:
-            return
-        self._skills_sig = sig
-        section.set_schema(self._skills_schema())
-
-    def _sync_skill_states(self) -> None:
-        """轻量同步：只推开关状态与摘要，不重建列表（多窗口/云同步用）"""
-        section = self.__dict__.get("skillsWebSection")
-        if section is None:
-            return
-        section.push_values(self._skills_values())
-        self._refresh_skills_summary()
-
     def _refresh_skills_summary(self) -> None:
         section = self.__dict__.get("skillsWebSection")
         if section is None:
@@ -2308,10 +2253,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     # config_schema，清单签名不变，下次打开设置的非 force reload 会判定
     # 「无变化」跳过重建。置脏后由 rebuild_plugin_cards 消费为强制重建。
     _plugin_refresh_pending: bool = False
-    # 隐藏期插件热重载同样会让工具/智能体/上下文页过期（见 showEvent 强制刷新）
-    _components_dirty: bool = False
-    # 技能清单/启用集在隐藏期变化：下次显示强制重建技能页
-    _skills_dirty: bool = False
     # 组件开关自身会广播 plugin_changed；已就地更新细项，不能再排一轮整页重建
     _suppress_plugin_changed: bool = False
     # 懒构造分页 → 构造方法：首开不同步构建（~340ms 主体），见 _setup_content 注释
@@ -2362,15 +2303,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._plugin_tab_pages: dict = {}
         # 已"就绪"的分页（首次进入时付一次性准备成本，见 _ensure_page_ready）
         self._page_ready: set[str] = set()
-        # 工具/智能体/上下文页的插件清单指纹：未变化时跳过网页整页重建
-        self._components_sig: dict = {}
-        # 技能页：发现缓存 + 指纹（启用集 + 技能清单），未变化不重建网页
+        # 技能发现缓存（能力管理页复用 CapabilityActions 技能方法）
         self._skills_cache: list | None = None
-        self._skills_sig: tuple | None = None
-        self._skills_dirty: bool = False
         self._skills_save_timer_obj = None
-        # 旧接口兼容：main_widget 的云同步/技能热重载仍调用 llmSkillsCard
-        self.llmSkillsCard = _SkillsCardShim(self)
 
         self._setup_content()
 
@@ -4437,52 +4372,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._wrap_list_card_accordion(card)
 
 
-    # 工具/智能体/上下文 三页同构：只差 components 维度与文案/图标
-    _PLUGIN_COMPONENT_SPECS = {
-        "tools": (
-            "pluginToolCard",
-            ("tools",),
-            "工具启用",
-            "按插件控制其工具的启停",
-            AppIcon.DEVELOPER_TOOLS,
-        ),
-        "agents": ("pluginAgentCard", ("agents",), "智能体启用", "按插件控制其智能体的启停", None),
-        "context": (
-            "pluginContextCard",
-            ("context_tiers", "budget_resolvers"),
-            "上下文管理",
-            "按插件控制上下文层（截断 / 落盘 / 压缩）的启停",
-            None,
-        ),
-    }
-
-    def _build_plugin_components_page(self, tab_id: str):
-        """工具/智能体/上下文页：插件 → 组件 → 细项（Servo 渲染）"""
-        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
-
-        _attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
-        section_attr = f"{tab_id}WebSection"
-        if self.__dict__.get(section_attr) is not None:
-            return
-        layout = self._page_layouts[tab_id]
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(0)
-
-        section = SettingsWebPage(
-            self._components_schema(tab_id, components, title, content),
-            values_provider=lambda: self._components_values(tab_id, components),
-            writers={"*": lambda key, value: self._write_component_value(tab_id, components, key, value)},
-            actions={"*": lambda action: self._components_action(tab_id, components, action)},
-            index_providers={"plugins": lambda: self._component_search_index(components)},
-            parent=self,
-        )
-        setattr(self, section_attr, section)
-        layout.addWidget(section)
-        layout.addStretch(1)
-        self._components_sig[tab_id] = self._components_signature(tab_id)
-
-
-
     def _build_context_page(self):
         """构建透明的上下文流水线工作台，配置与运行时注册表共用一份状态。"""
         if self.__dict__.get("_context_pipeline_page") is not None:
@@ -4495,198 +4384,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         layout.addWidget(page)
         layout.addStretch(1)
 
-    def _component_plugins(self, components: tuple) -> list:
-        """本页负责的插件清单：[(name, is_system, description, [component...])]"""
-        try:
-            pm = self._plugin_manager()
-            plugins = sorted(
-                pm.get_enabled_plugins(), key=lambda p: (not p.is_system, p.name.lower())
-            )
-        except Exception as e:  # noqa: BLE001 - 插件系统不可用不影响设置页
-            logger.warning(f"[LLMSettingsCard] 读取插件清单失败: {e}")
-            return []
-        entries = []
-        for plugin in plugins:
-            comps = [c for c, on in (plugin.components or {}).items() if on and c in components]
-            if not comps:
-                continue
-            entries.append(
-                (plugin.name, bool(plugin.is_system), plugin.description or "", sorted(comps, key=_order_key))
-            )
-        return entries
-
-    def _components_schema(self, tab_id: str, components: tuple, title: str, content: str) -> dict:
-        """插件组件页结构：插件分组 + 组件行（细项懒加载）"""
-        pm = None
-        try:
-            pm = self._plugin_manager()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 插件管理器不可用: {e}")
-
-        items = []
-        for name, is_system, desc, comps in self._component_plugins(components):
-            rows = []
-            for comp in comps:
-                try:
-                    enabled = bool(pm.is_component_enabled(name, comp)) if pm is not None else True
-                except Exception:  # noqa: BLE001
-                    enabled = True
-                token_count, count, visible_count = self._component_estimate(name, comp)
-                note = ""
-                if comp == "tools" and enabled and count == 0:
-                    note = _SIDE_EFFECT_ONLY_TEXT
-                rows.append(
-                    {
-                        "key": f"comp:{name}:{comp}",
-                        "component": comp,
-                        "label": self._component_label(comp),
-                        "meta": self._component_meta(count, visible_count, token_count),
-                        "tokens": token_count,
-                        "count": count,
-                        "items_supported": supports_items(comp),
-                        "search": f"{comp} {self._component_label(comp)}",
-                        "note": note,
-                        "note_tip": _SIDE_EFFECT_ONLY_TIP if note else "",
-                    }
-                )
-            items.append(
-                {
-                    "key": f"plugin:{name}",
-                    "label": name,
-                    "detail": desc,
-                    "badge": "系统" if is_system else "用户",
-                    "tone": "off" if is_system else "ok",
-                    "components": rows,
-                }
-            )
-
-        if not items:
-            rows = [
-                {
-                    "type": "status",
-                    "key": "empty",
-                    "text": f"暂无{title}。安装带该能力的插件后会自动出现在这里。",
-                }
-            ]
-        else:
-            kinds = "/".join(self._component_label(c) for c in components)
-            rows = [
-                {
-                    "type": "plugins",
-                    "key": "plugins",
-                    "search_placeholder": f"搜索插件名 / {kinds}名",
-                    "page_size": 40,
-                    "search_page_size": 120,
-                    "empty": "没有匹配的插件或组件",
-                    "items": items,
-                }
-            ]
-        # 页面标题已显示「工具/智能体/上下文」，区块标题不再重复
-        return {"sections": [{"title": "", "desc": content, "rows": rows}]}
-
-    def _components_signature(self, tab_id: str) -> tuple:
-        """插件清单 + 组件集合 + 禁用集：未变化时跳过网页整页重建"""
-        _attr, components, _title, _content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
-        try:
-            pm = self._plugin_manager()
-            entries = tuple(
-                (name, tuple(comps))
-                for name, _is, _desc, comps in self._component_plugins(components)
-            )
-            return (entries, tuple(sorted(pm.disabled_keys())))
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 组件页指纹计算失败: {e}")
-            return ()
-
-    @staticmethod
-    def _component_estimate(plugin: str, component: str) -> tuple:
-        try:
-            return estimate_component_tokens(plugin, component)
-        except Exception:  # noqa: BLE001
-            return (0, 0, 0)
-
-    @staticmethod
-    def _component_meta(count: int, visible_count: int, tokens: int) -> str:
-        """与 Qt 组件行同口径：注册数 / 默认主对话数 / token 占用"""
-        if visible_count != count:
-            return f"已注册 {count} 项 · 默认主对话 {visible_count} 项 · ≈{tokens:,} tokens"
-        if tokens <= 0:
-            return ""
-        return f"{count} 项 · ≈{tokens:,} tokens"
-
-    def _component_search_index(self, components: tuple) -> dict:
-        """细项搜索索引：{插件: {组件: [{id,label,desc}]}}（首次搜索时构建）"""
-        from app.plugins.component_items import build_item_index
-
-        try:
-            index = build_item_index()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 构建细项索引失败: {e}")
-            return {}
-        out: dict = {}
-        for name, _is_system, _desc, comps in self._component_plugins(components):
-            for comp in comps:
-                items = index.get(name, {}).get(comp) or []
-                if not items:
-                    continue
-                out.setdefault(name, {})[comp] = [
-                    {"id": it.id, "label": it.display_label, "desc": it.description}
-                    for it in items
-                ]
-        return out
-
-    @staticmethod
-    def _component_label(component: str) -> str:
-        try:
-            from app.widgets.cards.settings.plugin_components_card import _component_display_name
-
-            return _component_display_name(component)
-        except Exception:  # noqa: BLE001
-            return component
-
-    def _components_values(self, tab_id: str, components: tuple) -> dict:
-        values: dict = {}
-        try:
-            pm = self._plugin_manager()
-        except Exception:  # noqa: BLE001
-            return values
-        for name, _is_system, _desc, comps in self._component_plugins(components):
-            for comp in comps:
-                try:
-                    values[f"comp:{name}:{comp}"] = bool(pm.is_component_enabled(name, comp))
-                except Exception:  # noqa: BLE001
-                    values[f"comp:{name}:{comp}"] = True
-        return values
-
-    def _components_action(self, tab_id: str, components: tuple, action: str) -> None:
-        """``tree:comp:插件:组件`` → 懒加载该组件的细项"""
-        if not action.startswith("tree:"):
-            return
-        key = action[5:]
-        if not key.startswith("comp:"):
-            return
-        _, plugin, component = key.split(":", 2)
-        children = self._component_item_children(plugin, component)
-        section = self.__dict__.get(f"{tab_id}WebSection")
-        if section is not None:
-            section.set_children(key, children)
-
-    def _refresh_components_page(self, tab_id: str, force: bool = False) -> None:
-        """插件清单变化时重建网页；未变化直接跳过（避免打开设置就闪一帧）"""
-        if tab_id == "context":
-            page = self.__dict__.get("_context_pipeline_page")
-            if page is not None:
-                page.refresh_runtime()
-            return
-        _attr, components, title, content, _icon = self._PLUGIN_COMPONENT_SPECS[tab_id]
-        section = self.__dict__.get(f"{tab_id}WebSection")
-        if section is None:
-            return
-        sig = self._components_signature(tab_id)
-        if not force and sig == self._components_sig.get(tab_id):
-            return
-        self._components_sig[tab_id] = sig
-        section.set_schema(self._components_schema(tab_id, components, title, content))
+    def _refresh_context_page(self) -> None:
+        """插件清单变化时刷新上下文流水线运行时数据（页未建则跳过）"""
+        page = self.__dict__.get("_context_pipeline_page")
+        if page is not None:
+            page.refresh_runtime()
 
     def _apply_list_accordion(self):
         """为列表形式配置卡片应用手风琴效果
@@ -4761,8 +4463,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return
         if not self.isVisible():
             self._plugin_refresh_pending = True
-            self._components_dirty = True
-            self._skills_dirty = True
             return
         self._hot_reload_timer.start()
 
@@ -4772,18 +4472,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if not self.isVisible():
             # 去抖窗口内面板被关掉：事件同样不能丢，转成下次打开时的强制重建
             self._plugin_refresh_pending = True
-            self._components_dirty = True
-            self._skills_dirty = True
             return
         try:
             # force=True：热重载后插件设置卡必须重建，避免卡片实例仍持有旧类；
             # 且插件可能只改了卡内部实现（清单指纹不变），跳过就刷新不到。
             self.rebuild_plugin_cards(force=True)
-            # force=True：热重载可能只改了组件内部的细项（工具/智能体增删），
-            # 插件清单未变 → 签名相同 → 非 force 的脏检查会跳过，必须强制重建
-            # 只重建已访问过的页（未建页首次进页时自己会付）
+            # 只刷新已访问过的上下文页（未建页首次进页时自己会付）
             if "context" in self._page_ready:
-                self._refresh_components_page("context", force=True)
+                self._refresh_context_page()
             logger.info("[LLMSettingsCard] 插件热重载后已刷新设置面板")
             self._plugin_refresh_pending = False
         except Exception as e:
@@ -5882,10 +5578,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._schedule_idle_prefetch()
         # 打开设置时刷新上下文列表（插件热重载/启停后保持最新）。
         # ★ 仅限「已访问过的页」：未访问页的首次构建由 _ensure_page_ready 付。
-        force = getattr(self, "_components_dirty", False)
-        self._components_dirty = False
         if "context" in self._page_ready:
-            self._refresh_components_page("context", force=force)
+            self._refresh_context_page()
         super().showEvent(event)
 
 

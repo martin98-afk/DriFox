@@ -30,7 +30,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def __init__(self, parent=None):
         self.cfg = Settings.get_instance()
         self._current_tab = "overview"
-        self._skills_cache = self._skills_sig = self._skills_save_timer_obj = None
+        self._skills_cache = self._skills_save_timer_obj = None
         self._suppress_plugin_changed = False
         self.catalog = ToolCatalog(Path(get_app_data_dir()) / "cache" / "capability-manager")
         self.mcpListCard = self.hookListCard = None

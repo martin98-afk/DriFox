@@ -52,6 +52,16 @@ def test_software_settings_disable_texture(monkeypatch, key, value):
     assert not servo_view._allow_shared_surfaces()
 
 
+def test_windows_shared_texture_is_opt_in(monkeypatch):
+    monkeypatch.setattr(servo_view, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(servo_view, "QGuiApplication", SimpleNamespace(platformName=lambda: "windows"))
+    monkeypatch.delenv("DRIFOX_SERVO_SHARED_TEXTURE", raising=False)
+    assert not servo_view._allow_shared_surfaces()
+
+    monkeypatch.setenv("DRIFOX_SERVO_SHARED_TEXTURE", "1")
+    assert servo_view._allow_shared_surfaces()
+
+
 def test_presented_only_after_blit(surface_view):
     view, calls = surface_view
     view._paint_y = 700

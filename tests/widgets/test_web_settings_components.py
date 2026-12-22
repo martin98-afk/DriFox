@@ -80,7 +80,6 @@ class _Plugin:
 
 def _stub_card(plugins, enabled=None, items_enabled=None):
     card = LLMSettingsCard.__new__(LLMSettingsCard)
-    card.__dict__["_components_sig"] = {}
     pm = MagicMock()
     pm.get_enabled_plugins.return_value = plugins
     pm.is_component_enabled.side_effect = lambda p, c: (enabled or {}).get(f"{p}:{c}", True)
@@ -431,71 +430,6 @@ def test_context_reorder_defers_preview_refresh_until_animation_finishes():
     assert updates == []
 
 
-def test_schema_groups_plugins_and_component_meta(fake_pm, monkeypatch):
-    plugins = [
-        _Plugin("sys-tools", True, "系统工具插件", {"tools": True}),
-        _Plugin("user-tools", False, "用户工具插件", {"tools": True}),
-    ]
-    card, pm = _stub_card(plugins)
-    fake_pm(pm)
-    monkeypatch.setattr(
-        mod,
-        "estimate_component_tokens",
-        lambda p, c: (1234, 5, 4) if p == "sys-tools" else (0, 0, 0),
-    )
-    monkeypatch.setattr(mod, "supports_items", lambda c: True)
-
-    schema = card._components_schema("tools", ("tools",), "工具启用", "按插件控制其工具的启停")
-    row = schema["sections"][0]["rows"][0]
-    assert row["type"] == "plugins"
-    assert row["search_placeholder"] == "搜索插件名 / 工具名"
-    groups = {item["label"]: item for item in row["items"]}
-    assert groups["sys-tools"]["badge"] == "系统"
-    assert groups["user-tools"]["badge"] == "用户"
-
-    sys_comp = groups["sys-tools"]["components"][0]
-    assert sys_comp["key"] == "comp:sys-tools:tools"
-    assert sys_comp["meta"] == "已注册 5 项 · 默认主对话 4 项 · ≈1,234 tokens"
-    assert sys_comp["tokens"] == 1234
-    assert sys_comp["items_supported"] is True
-    # 零工具插件（启用中）只标注、不给开关
-    user_comp = groups["user-tools"]["components"][0]
-    assert user_comp["note"]
-    assert user_comp["meta"] == ""
-
-
-def test_zero_tool_component_keeps_switch_when_disabled(fake_pm, monkeypatch):
-    plugins = [_Plugin("zero-tools", True, "", {"tools": True})]
-    card, pm = _stub_card(plugins, enabled={"zero-tools:tools": False})
-    fake_pm(pm)
-    monkeypatch.setattr(mod, "estimate_component_tokens", lambda p, c: (0, 0, 0))
-    monkeypatch.setattr(mod, "supports_items", lambda c: True)
-
-    schema = card._components_schema("tools", ("tools",), "工具启用", "")
-    comp = schema["sections"][0]["rows"][0]["items"][0]["components"][0]
-    assert comp["note"] == ""
-
-
-def test_component_search_index_only_managed_components(fake_pm, monkeypatch):
-    plugins = [_Plugin("p1", True, "", {"tools": True, "hooks": True})]
-    card, pm = _stub_card(plugins)
-    fake_pm(pm)
-
-    from app.plugins.component_items import ComponentItem
-
-    index = {
-        "p1": {
-            "tools": [ComponentItem(id="tool_a", label="工具 A", description="d")],
-            "hooks": [ComponentItem(id="hook_a", label="钩子 A")],
-            "agents": [ComponentItem(id="agent_a", label="智能体 A")],
-        }
-    }
-    monkeypatch.setattr("app.plugins.component_items.build_item_index", lambda: index)
-
-    payload = card._component_search_index(("tools",))
-    assert payload == {"p1": {"tools": [{"id": "tool_a", "label": "工具 A", "desc": "d"}]}}
-
-
 def test_write_failure_rolls_switch_back(fake_pm):
     plugins = [_Plugin("p1", True, "", {"tools": True})]
     card, pm = _stub_card(plugins, enabled={"p1:tools": False})
@@ -506,29 +440,6 @@ def test_write_failure_rolls_switch_back(fake_pm):
 
     card._write_component_value("tools", ("tools",), "comp:p1:tools", "true")
     section.push_value.assert_called_once_with("comp:p1:tools", False)
-
-
-def test_refresh_page_skips_reload_when_signature_unchanged(fake_pm, monkeypatch):
-    plugins = [_Plugin("p1", True, "", {"tools": True})]
-    card, pm = _stub_card(plugins)
-    fake_pm(pm)
-    section = MagicMock()
-    card.__dict__["toolsWebSection"] = section
-    card.__dict__["_components_sig"] = {"tools": ("same",)}
-    monkeypatch.setattr(card, "_components_schema", lambda *a: {"sections": []})
-
-    monkeypatch.setattr(card, "_components_signature", lambda tab: ("same",))
-    card._refresh_components_page("tools")
-    section.set_schema.assert_not_called()
-
-    monkeypatch.setattr(card, "_components_signature", lambda tab: ("changed",))
-    card._refresh_components_page("tools")
-    section.set_schema.assert_called_once()
-
-    section.set_schema.reset_mock()
-    monkeypatch.setattr(card, "_components_signature", lambda tab: ("changed",))
-    card._refresh_components_page("tools", force=True)
-    section.set_schema.assert_called_once()
 
 
 def test_item_toggle_enables_component_first(fake_pm):
@@ -566,7 +477,6 @@ class TestSkillsPage:
         card = LLMSettingsCard.__new__(LLMSettingsCard)
         card.cfg = _SkillCfg()
         card.__dict__["_skills_cache"] = skills
-        card.__dict__["_skills_sig"] = None
         return card
 
     def test_schema_groups_and_checked(self, monkeypatch):
@@ -629,16 +539,6 @@ class TestSkillsPage:
         (tmp_path / "SKILL.md").write_text("# x", encoding="utf-8")
         card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
         assert "error" in card._skill_file("demo", "../outside.txt")
-
-    def test_sync_skill_states_pushes_values(self, monkeypatch):
-        card = self._card([{"name": "a", "description": ""}, {"name": "b", "description": ""}])
-        card.cfg = MagicMock()
-        card.cfg.llm_enabled_skills.value = ["a"]
-        section = MagicMock()
-        card.__dict__["skillsWebSection"] = section
-        monkeypatch.setattr(card, "_refresh_skills_summary", lambda: None)
-        card._sync_skill_states()
-        section.push_values.assert_called_once_with({"skill:a": True, "skill:b": False})
 
 
 class TestWidthChangeHeight:
