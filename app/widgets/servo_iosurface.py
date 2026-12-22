@@ -470,6 +470,12 @@ def _blit_texture(texture, width, height, target, texture_target, gl, dst_width=
     delete_framebuffers = getattr(gl, "glDeleteFramebuffers", None) or getattr(gl, "glDeleteFramebuffersEXT", None)
     if not all((gen_framebuffers, bind_framebuffer, attach_texture, check_framebuffer, delete_framebuffers)):
         raise OSError("Qt OpenGL 没有 framebuffer API")
+    # 调用方/Qt 可能遗留旧的 GL 错误；不清掉的话末尾 glGetError 会把它们误判成合成失败。
+    pre_errors = 0
+    for _ in range(8):
+        if not gl.glGetError():
+            break
+        pre_errors += 1
     gen_framebuffers(1, c.byref(source))
     try:
         bind_framebuffer(0x8CA8, source.value)
@@ -486,7 +492,10 @@ def _blit_texture(texture, width, height, target, texture_target, gl, dst_width=
         blit(0, 0, width, height, 0, 0, dst_width, dst_height, 0x4000, 0x2600)
         gl.glFinish()
         if error := gl.glGetError():
-            raise OSError(f"共享纹理合成失败 GL {error:#x}")
+            raise OSError(
+                f"共享纹理合成失败 GL {error:#x}（{width}×{height}→{dst_width}×{dst_height}，"
+                f"target={target}，texture_target={texture_target:#x}，pre_errors={pre_errors}）"
+            )
     finally:
         bind_framebuffer(0x8CA8, target)
         delete_framebuffers(1, c.byref(source))
@@ -585,15 +594,20 @@ class SurfaceWidget(QOpenGLWidget):
         if not self.isValid():
             raise OSError("Qt 无法初始化 OpenGL 控件")
         self.makeCurrent()
+        target = self.defaultFramebufferObject()
+        dst_w, dst_h = round(logical_w * ratio), round(logical_h * ratio)
         try:
-            blit_surface(
-                ref,
-                width,
-                height,
-                self.defaultFramebufferObject(),
-                round(logical_w * ratio),
-                round(logical_h * ratio),
+            blit_surface(ref, width, height, target, dst_w, dst_h)
+        except OSError as exc:
+            parent = self.parent()
+            detail = (
+                f"view={type(parent).__name__} src={width}x{height} widget={logical_w}x{logical_h} "
+                f"dst={dst_w}x{dst_h} y={y} fbo={target} dpr={ratio:.3f} "
+                f"view_size={getattr(parent, 'width', lambda: 0)()}x{getattr(parent, 'height', lambda: 0)()} "
+                f"paint_y={getattr(parent, '_paint_y', 0)} full={getattr(parent, '_full_card_height', None)} "
+                f"band={getattr(parent, '_band_pending', None) is not None}"
             )
+            raise OSError(f"{exc}（{detail}）") from exc
         finally:
             self.doneCurrent()
         self.update()

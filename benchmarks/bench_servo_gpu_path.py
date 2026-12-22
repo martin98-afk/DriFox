@@ -295,10 +295,9 @@ def child_env(name, data_dir):
     env["QT_OPENGL"] = spec["QT_OPENGL"]
     if spec.get("QT_ANGLE_PLATFORM"):
         env["QT_ANGLE_PLATFORM"] = spec["QT_ANGLE_PLATFORM"]
-    if spec.get("QT_ANGLE_PLATFORM"):
-        env["QT_ANGLE_PLATFORM"] = spec["QT_ANGLE_PLATFORM"]
     if spec["QT_OPENGL"] == "angle":
         env["DRIFOX_SERVO_GRAPHICS"] = "accelerated"
+    if spec["shared"] is not None:
         env["DRIFOX_SERVO_SHARED_TEXTURE"] = spec["shared"]
     env["DRIFOX_SERVO_FRAME_METRICS"] = "1"
     env["DRIFOX_DATA_DIR"] = data_dir

@@ -327,6 +327,45 @@ def test_blit_texture_prefers_angle_blit_extension():
 
 
 
+def test_blit_texture_ignores_stale_gl_errors():
+    """调用方遗留在上下文里的旧 GL 错误不能误判成共享纹理合成失败。"""
+    from app.widgets import servo_iosurface
+
+    calls = []
+    queue = [0x502, 0]
+
+    class FakeGL:
+        def glGenFramebuffers(self, count, out):
+            pass
+
+        def glBindFramebuffer(self, target, name):
+            pass
+
+        def glFramebufferTexture2D(self, target, attachment, texture_target, texture, level):
+            pass
+
+        def glCheckFramebufferStatus(self, target):
+            return 0x8CD5
+
+        def glDeleteFramebuffers(self, count, out):
+            pass
+
+        def glDisable(self, cap):
+            pass
+
+        def glBlitFramebufferANGLE(self, *args):
+            calls.append(args)
+
+        def glFinish(self):
+            pass
+
+        def glGetError(self):
+            return queue.pop(0) if queue else 0
+
+    servo_iosurface._blit_texture(7, 100, 50, 1, 0x0DE1, FakeGL(), 200, 100)
+    assert calls == [(0, 0, 100, 50, 0, 0, 200, 100, 0x4000, 0x2600)]
+
+
 def test_surface_widget_present_scales_to_target(qtbot, monkeypatch):
     """旧尺寸帧：控件铺到目标逻辑尺寸，合成按目标物理尺寸缩放。"""
     from PyQt5.QtWidgets import QWidget
