@@ -501,11 +501,18 @@ class PreviewTabPage(QWidget):
             ctx = _file_tree_context(getattr(self._tree, "_context", {}) or {})
         if isinstance(ctx, dict) and ctx:
             self._colors = _make_colors_from_context(ctx)
+        # 滚动条用主程序统一视觉语言（与树卡片内预览同口径）
+        try:
+            from app.plugins.sdk import get_unified_scrollbar_style
+
+            scrollbar_qss = get_unified_scrollbar_style()
+        except Exception:
+            scrollbar_qss = ""
         self._page.set_colors(
             self._colors,
             font_family=(ctx or {}).get("font_family", ""),
             font_size=(ctx or {}).get("font_size", 0),
-            scrollbar_qss="",
+            scrollbar_qss=scrollbar_qss,
         )
 
     def confirm_close(self) -> bool:

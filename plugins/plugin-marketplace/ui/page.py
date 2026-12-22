@@ -83,6 +83,9 @@ class MarketplacePage(WebUIPage):
     def rpc_install(self, name: str = "") -> dict:
         return self._ctl.install(name)
 
+    def rpc_confirm_install(self, name: str = "") -> dict:
+        return self._ctl.confirm_install(name)
+
     def rpc_update(self, name: str = "") -> dict:
         return self._ctl.update(name)
 

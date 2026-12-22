@@ -89,6 +89,30 @@ def test_double_click_preview_opens_standalone_tab(monkeypatch, tmp_path):
     assert page.path == str(path)
 
 
+def test_preview_tab_passes_unified_scrollbar_qss(monkeypatch, tmp_path):
+    import app.plugins.sdk as sdk
+
+    cards = _load_ui()
+    monkeypatch.setattr(
+        sdk,
+        "get_unified_scrollbar_style",
+        lambda width=6: f"QScrollBar:vertical {{ width: {width}px; }}",
+        raising=False,
+    )
+    card = cards.FileTreeCard()
+    card.set_context(_ctx())
+    path = tmp_path / "demo.py"
+    path.write_text("print(1)\n", encoding="utf-8")
+    try:
+        page = cards.PreviewTabPage(card, str(path), "preview-test")
+        assert "QScrollBar:vertical" in page._page._code_view.styleSheet()
+        page.deleteLater()
+    finally:
+        card._cleanup_worker()
+        card.deleteLater()
+        QApplication.processEvents()
+
+
 def test_double_click_preview_falls_back_to_inline_without_capability(monkeypatch, tmp_path):
     cards = _load_ui()
     card = cards.FileTreeCard()

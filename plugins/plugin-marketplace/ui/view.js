@@ -378,6 +378,21 @@ function closeDetail() {
     if (!filterOpen) app.body.classList.remove('mk-locked');
 }
 
+function openInstallReview(name, review) {
+    const wasOpen = detailName !== null;
+    detailName = name;
+    detailData = null;
+    confirmName = null;
+    installReview = { name: name, review: review || {} };
+    renderDrawer();
+    if (!wasOpen) {
+        void drawer.offsetWidth;
+        backdrop.classList.add('open');
+        drawer.classList.add('open');
+        app.body.classList.add('mk-locked');
+    }
+}
+
 function fetchDetail(name) {
     call('detail', { name: name }).then((res) => {
         if (detailName !== name) return;
@@ -1015,7 +1030,14 @@ function cardNode(p) {
     } else {
         const b = kit.button('安装', {
             size: 'sm',
-            onClick: (e) => { stopProp(e); call('install', { name: p.name }); },
+            onClick: (e) => {
+                stopProp(e);
+                call('install', { name: p.name }).then((res) => {
+                    if (res && res.ok && res.review_required) {
+                        openInstallReview(p.name, res.review || {});
+                    }
+                });
+            },
         });
         b.classList.add('mk-act');
         foot.appendChild(b);
