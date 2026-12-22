@@ -9863,15 +9863,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # ★ 页签保持（仅流式分支）：流式时点会话开新标签页不改变工作台当前页签，
         # 保持批量翻阅体验；非流式路径已在上方加载后收起
 
-    def _on_team_restore_requested(self, run_id: str):
+    def _on_team_restore_requested(self, run_id: str, target_agent: str = "", target_window_id: str = ""):
         """从历史面板恢复团队会话（会话化：按旧成员角色建全新成员会话）。
 
         恢复语义：内容恢复 + 新 session_id + 新 run_id（恢复是一次新的团队运行，
         产生新会话记录，不覆盖原历史记录）。成员会话建在当前唯一窗口的 backend 上，
-        登记 TeamManager（成员 id = 新 session_id），最后切到 leader 会话。
+        登记 TeamManager（成员 id = 新 session_id），最后切到目标成员会话
+        （未指定目标时切 leader）。
 
         Args:
             run_id: 要恢复的团队运行标识（来自 history_card.teamRestoreRequested）
+            target_agent: 恢复后要进入的成员角色名（点无会话成员触发恢复时传入）
+            target_window_id: 目标成员的旧 window_id（同角色多成员时消歧）
         """
         if not run_id or getattr(self, "_is_destroyed", False):
             return
@@ -9932,7 +9935,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             for rec in snapshot_members:
                 agent = rec["agent_name"]
                 if rec.get("window_id"):
-                    plan.append((agent, rec.get("model_profile", "")))
+                    plan.append((agent, rec.get("model_profile", ""), rec["window_id"]))
                     _wid_agents.add(agent)
             _plain_seen: set = set()
             for rec in snapshot_members:
@@ -9940,9 +9943,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if rec.get("window_id") or agent in _wid_agents or agent in _plain_seen:
                     continue
                 _plain_seen.add(agent)
-                plan.append((agent, ""))
+                plan.append((agent, "", ""))
         else:
-            plan = [(agent, "") for agent in by_agent]
+            plan = [(agent, "", "") for agent in by_agent]
 
         team_display_name = next(
             (s.get("team_name") for s in member_sessions if (s.get("team_name") or "").strip()),
@@ -9954,7 +9957,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         restored_infos = []
         agent_index: Dict[str, int] = {}
         leader_assigned = False
-        for agent_name, model_profile in plan:
+        for agent_name, model_profile, window_id in plan:
             idx = agent_index.get(agent_name, 0)
             agent_index[agent_name] = idx + 1
             agent_sessions = sessions_by_agent.get(agent_name, [])
@@ -9982,7 +9985,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if session is None:
                     continue
                 restored_sessions.append(session)
-                restored_infos.append((str(session.session_id or ""), agent_name, model_profile))
+                restored_infos.append((str(session.session_id or ""), agent_name, model_profile, window_id))
             except Exception as e:  # noqa: BLE001
                 logger.error(f"[_on_team_restore_requested] 恢复成员 {agent_name} 失败: {e}")
 
@@ -9991,7 +9994,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             tm_mgr.rebuild_team_members_snapshot(
                 [
                     (sid, agent_name, new_run_id, team_display_name, model_profile)
-                    for sid, agent_name, model_profile in restored_infos
+                    for sid, agent_name, model_profile, _wid in restored_infos
                 ]
             )
         except Exception as e:  # noqa: BLE001
@@ -10022,15 +10025,26 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._sync_active_windows_to_team_manager()
             except Exception:  # noqa: BLE001
                 pass
-            # 切到 leader 会话（无 leader 则首个成员会话）
+            # 切到目标成员会话（点无会话成员触发恢复时进入该成员）；未指定目标则 leader，
+            # 无 leader 则首个成员会话
             try:
+                target_sid = ""
+                if target_agent:
+                    for sid, agent_name, _p, wid in restored_infos:
+                        if agent_name != target_agent:
+                            continue
+                        if target_window_id and wid and wid != target_window_id:
+                            continue
+                        target_sid = sid
+                        break
                 leader_sid = next(
-                    (sid for sid, agent_name, _p in restored_infos if agent_name == "leader"),
+                    (sid for sid, agent_name, _p, _wid in restored_infos if agent_name == "leader"),
                     restored_infos[0][0],
                 )
+                enter_sid = target_sid or leader_sid
                 tmw = TabManagerWindow.get_instance()
-                if tmw is not None and leader_sid:
-                    tmw._bind_session(leader_sid)
+                if tmw is not None and enter_sid:
+                    tmw._bind_session(enter_sid)
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[_on_team_restore_requested] 切换到恢复成员会话失败: {e}")
             try:
@@ -18607,11 +18621,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return False
 
     def _on_team_member_selected(self, member_record: dict, message_id: str = ""):
-        """团队合并条目成员行被点击 → 直接进入该成员会话（不依赖面板 index）"""
+        """团队合并条目成员行被点击 → 进入该成员会话（不依赖面板 index）。
+
+        快照成员（无 session_id，无历史会话记录）点击 = 恢复整个团队并进入该成员的新会话。
+        """
         if not member_record:
             return
         session_id = member_record.get("session_id")
         if not session_id:
+            run_id = str(member_record.get("team_run_id") or "")
+            if run_id:
+                self._on_team_restore_requested(
+                    run_id,
+                    target_agent=str(member_record.get("agent_name") or ""),
+                    target_window_id=str(member_record.get("window_id") or ""),
+                )
             return
         # 补全完整记录（成员轻量记录可能缺 messages 字段）
         full_record = self.history_manager.get_session_by_session_id(session_id) if self.history_manager else None

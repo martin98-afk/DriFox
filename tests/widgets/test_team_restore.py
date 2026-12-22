@@ -1148,6 +1148,70 @@ class TestTeamMergedCard:
         assert _args[0]["session_id"] == "s1", "应加载成员会话记录"
         win._card_manager.hide_card.assert_called_once_with("history", "w1")
 
+    def test_member_without_session_triggers_restore(self):
+        """快照成员（无 session_id）点击 → 触发整队恢复并指定进入该成员。"""
+        _ensure_qapp()
+        from unittest.mock import MagicMock
+
+        from app.main_widget import OpenAIChatToolWindow
+
+        win = MagicMock()
+        win._on_team_restore_requested = MagicMock()
+        win._load_session_from_record = MagicMock()
+
+        OpenAIChatToolWindow._on_team_member_selected(
+            win,
+            {"session_id": "", "team_run_id": "run-1", "agent_name": "plan", "window_id": "win_2"},
+        )
+
+        win._on_team_restore_requested.assert_called_once_with(
+            "run-1", target_agent="plan", target_window_id="win_2"
+        )
+        win._load_session_from_record.assert_not_called()
+
+    def test_restore_enters_target_member_session(self):
+        """指定 target_agent/window_id 时恢复后切到该成员的新会话，而非 leader。"""
+        _ensure_qapp()
+        import json as _json
+        from unittest.mock import MagicMock, patch
+
+        from app.main_widget import OpenAIChatToolWindow
+
+        win = MagicMock()
+        win._is_destroyed = False
+        win.history_manager = MagicMock()
+        snap = _json.dumps(
+            [
+                {"agent_name": "leader", "window_id": "win_1"},
+                {"agent_name": "plan", "window_id": "win_2"},
+            ]
+        )
+        win.history_manager.get_team_sessions_by_run_id.return_value = [
+            {
+                "session_id": "s1",
+                "title": "leader 会话",
+                "last_time": "2026-01-01 10:00:00",
+                "team_run_id": "run-1",
+                "team_name": "dev-team",
+                "agent_name": "leader",
+                "team_members": snap,
+            }
+        ]
+        win.history_manager.get_session_messages.return_value = [{"role": "user", "content": "hi"}]
+        win._get_team_manager = MagicMock()
+        win._get_team_manager.return_value = MagicMock()
+        created = _record_restore_creates(win)
+
+        with patch("app.main_widget.InfoBar"), patch("app.main_widget.TabManagerWindow") as mock_tmw:
+            tmw = MagicMock()
+            mock_tmw.get_instance.return_value = tmw
+            OpenAIChatToolWindow._on_team_restore_requested(
+                win, "run-1", target_agent="plan", target_window_id="win_2"
+            )
+
+        assert [c["agent_name"] for c in created] == ["leader", "plan"]
+        tmw._bind_session.assert_called_once_with("new-sess-2")
+
 
 class TestCommandShortcutDestroyedGuard:
     """子任务 #B：关闭软件 RuntimeError（wrapped C/C++ object has been deleted）防护

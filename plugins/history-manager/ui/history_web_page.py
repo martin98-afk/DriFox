@@ -576,7 +576,9 @@ class HistoryPage(WebUIPage):
                 key = sid or "team-member:" + ":".join(
                     (run_id, str(member.get("window_id") or ""), name)
                 )
-                self._member_lookup[key] = dict(member)
+                entry = dict(member)
+                entry["team_run_id"] = run_id
+                self._member_lookup[key] = entry
                 state = states.get(sid, "") if sid else ""
                 member_states.append(state)
                 sids.append(sid)

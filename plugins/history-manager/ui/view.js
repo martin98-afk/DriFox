@@ -909,7 +909,7 @@ function renderRow(node, item) {
             const hit = contentHits.get(item.id);
             act('select',{session_id:item.id, message_id:hit ? hit.message_id : ''});
         },'member-row');
-        b.title = [item.name,item.desc].filter(Boolean).join(' · ');
+        b.title = [item.name,item.desc,item.session_id ? '' : '无历史会话，点击恢复团队并进入该成员'].filter(Boolean).join(' · ');
         b.lastChild.dataset.fit = '';
         b.lastChild.dataset.query = query;
         const memberState = stateBadge(item.state);

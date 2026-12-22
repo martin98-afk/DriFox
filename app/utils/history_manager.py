@@ -1397,6 +1397,7 @@ class HistoryManager:
                             "title": "",
                             "last_time": "",
                             "saved_at": "",
+                            "team_run_id": run_id,
                         }
                     )
             for name in plain_names:
@@ -1411,6 +1412,7 @@ class HistoryManager:
                             "title": "",
                             "last_time": "",
                             "saved_at": "",
+                            "team_run_id": run_id,
                         }
                     )
             group["member_count"] = len(group["members"])
