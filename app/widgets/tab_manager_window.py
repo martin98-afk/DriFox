@@ -158,7 +158,10 @@ _AUTO_EXPAND_GROWTH = 80  # 自动展开的窗口增长门槛（原 200 过苛�
 # ── 聊天区最小可用宽度（px）──
 # 判定"侧边栏是否真的被挤压"的下限：窗口总宽放得下
 # 「常规展开宽度 + 该值」就不算挤压，侧边栏必须保持展开。
-_MIN_CHAT_WIDTH = 400
+# 对齐 codefox MAIN_PANE_MIN_WIDTH=450：主区硬下限，工作台优先、侧栏让位。
+_MIN_CHAT_WIDTH = 450
+# 侧栏手动重开时主区的保底目标宽（codefox MAIN_PANE_REOPEN_TARGET_WIDTH）。
+_MAIN_PANE_REOPEN_TARGET_WIDTH = _MIN_CHAT_WIDTH + 10
 
 # ── 工作台撑满态宽度上限（px）──
 # 撑满 = 吃掉除左栏外的全部宽度，820px 的拖拽上限（PANEL_WIDTH_MAX）不适用。
@@ -1416,6 +1419,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # full 卡片 tab 状态按对话标签页隔离：{window_id: {card_id: title}}
         self._replace_open: "Dict[str, OrderedDict[str, str]]" = {}
         self._replace_active: "Dict[str, Optional[str]]" = {}
+        # 工作台会话级上下文（scope=session_id，回退 window_id）：显隐与当前页签
+        # 按会话独立（对齐 codefox workPanelContexts）；宽度是窗口布局偏好，全局一份。
+        # 单窗口化后唯一对话视图被所有会话共享，记忆挂 window 属性会退化成全局共享。
+        self._wb_visible_by_scope: Dict[str, bool] = {}
+        self._wb_tab_by_scope: Dict[str, Optional[str]] = {}
+        # 当前展开是否由程序自动触发（diff/撤销/网页等）：内容页签全关时自动收起
+        self._wb_auto_expanded_by_scope: Dict[str, bool] = {}
+        self._wb_width_memory: int = 0
+        # 侧栏重开时工作台临时让出的宽度（对齐 codefox workPanelYieldedWidth）
+        self._wb_yielded_width: Optional[int] = None
+        # 侧栏因工作台展开被自动折叠（对齐 codefox autoCollapsedSidebarRef）
+        self._sidebar_auto_collapsed_by_workbench: bool = False
         self._replace_timers: Dict[str, "QTimer"] = {}
         self._suppress_replace_close: bool = False
         # 插件注册的常驻标题栏 tab id 集合（插件卸载/刷新时移除用）
@@ -1560,6 +1575,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self.workbench_panel.refresh_requested.connect(self.refresh_workbench)
         # 🆕 页签按对话窗口独立记忆：页签变化 → 写入当前活跃窗口；切回窗口时恢复
         self.workbench_panel.current_tab_changed.connect(self._remember_workbench_tab)
+        # 自动展开的工作台：内容页签全部关闭 → 自动收起（手动展开停在开始页）
+        self.workbench_panel.tabs_exhausted.connect(self._on_workbench_tabs_exhausted)
+        self.workbench_panel.user_content_requested.connect(self._on_workbench_user_content_requested)
         # 页面请求切换工作目录 → 转发给当前活跃窗口（实例缓存/分支标签/团队广播）
         self.workbench_panel.workingDirChanged.connect(self._on_workbench_working_dir_changed)
         self.titleBar.workbench_toggle_requested.connect(self.toggle_workbench)
@@ -1887,6 +1905,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         total = sum(sizes) if sizes else self.width()
         if len(sizes) >= 3:
             wb = sizes[2]
+            lent = getattr(self, "_wb_yielded_width", None)
+            if lent is not None and self.is_workbench_visible():
+                wb = min(wb, int(lent))
             return [left_w, max(0, total - left_w - wb), wb]
         return [left_w, max(0, total - left_w)]
 
@@ -1921,8 +1942,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 guard()
 
     def toggle_workbench(self) -> None:
-        """点击右侧按钮，在当前会话展开或收起工作台。"""
-        self.set_workbench_visible(not self.is_workbench_visible(), persist=True)
+        """点击右侧按钮，在当前会话展开或收起工作台（手动展开，不自动收起）。"""
+        self.set_workbench_visible(not self.is_workbench_visible(), persist=True, auto=False)
 
     def is_workbench_visible(self) -> bool:
         """工作台当前是否可见（动画期间返回目标状态，避免半途状态误判）"""
@@ -1939,8 +1960,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def toggle_workbench_fullscreen(self) -> None:
         """扩展按钮：工作台撑满对话区 ↔ 退出撑满（左栏宽度不动）"""
         if not self.is_workbench_visible():
-            # 未展开时点扩展：先展开再直接撑满，不跑宽度动画
-            self.set_workbench_visible(True, animate=False)
+            # 未展开时点扩展：先展开再直接撑满，不跑宽度动画（手动展开）
+            self.set_workbench_visible(True, animate=False, auto=False)
             self.set_workbench_fullscreen(True)
             return
         self.set_workbench_fullscreen(not self.is_workbench_fullscreen())
@@ -2101,7 +2122,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _workbench_preferred_width(self) -> int:
         from app.widgets.workbench_panel import PANEL_WIDTH_DEFAULT
 
-        return getattr(self.get_current_window(), "_workbench_width_memory", PANEL_WIDTH_DEFAULT + 14)
+        width = int(getattr(self, "_wb_width_memory", 0) or 0)
+        return width if width > 0 else PANEL_WIDTH_DEFAULT + 14
 
     def _workbench_target_width(self) -> int:
         """窄窗口临时压缩工作台，同时保留会话记住的拖拽宽度。"""
@@ -2324,12 +2346,56 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         st.unpolish(cf)
         st.polish(cf)
 
-    def set_workbench_visible(self, visible: bool, animate: bool = True, persist: bool = False) -> None:
-        """记录当前会话的选择。手动开关同时决定新会话的初始状态。"""
+    def _wb_scope_key(self) -> str:
+        """工作台记忆作用域键：当前绑定会话 id，无会话回退窗口 id。"""
+        try:
+            return str(self._current_scope_key() or "")
+        except Exception:
+            return ""
+
+    def _wb_visible_for_scope(self, scope: str) -> bool:
+        """某会话的工作台展开记忆；无记录按空上下文处理 = 收起（对齐 codefox）。
+
+        启动后首个会话的初始值由 ``_bind_session`` 从持久化偏好写入；
+        之后新会话/从未打开过的会话默认收起，不继承其他会话状态。
+        """
+        mem = getattr(self, "_wb_visible_by_scope", None)
+        if mem is None:
+            mem = self._wb_visible_by_scope = {}
+        if scope in mem:
+            return bool(mem[scope])
+        if scope:
+            mem[scope] = False
+        return False
+
+    def _wb_tab_for_scope(self, scope: str) -> Optional[str]:
+        mem = getattr(self, "_wb_tab_by_scope", None) or {}
+        saved = mem.get(scope)
+        if isinstance(saved, int):
+            panel = getattr(self, "workbench_panel", None)
+            saved = panel._tab_id_at(saved) if panel is not None else None
+        return saved
+
+    def set_workbench_visible(
+        self, visible: bool, animate: bool = True, persist: bool = False, auto: bool = True
+    ) -> None:
+        """记录当前会话的选择；persist=True 同时更新启动恢复偏好。
+
+        auto=True（默认）表示程序展开（diff/撤销/网页/文件预览/命令/卡片等）：
+        内容关闭后自动收起；只有用户手动点右侧工作台按钮/扩展按钮才传
+        auto=False，关闭所有页签后停在开始页。
+        """
         if getattr(self, "workbench_panel", None) is None:
             return
         if persist:
             Settings.get_instance().ui_workbench_visible.value = visible
+        scope = self._wb_scope_key()
+        if scope:
+            self._wb_visible_by_scope[scope] = visible
+            if visible:
+                self._wb_auto_expanded_by_scope[scope] = bool(auto)
+            else:
+                self._wb_auto_expanded_by_scope.pop(scope, None)
         cur = self.get_current_window()
         if cur is not None:
             cur._workbench_visible_memory = visible
@@ -2337,6 +2403,58 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._trace_mac_titlebar_state(f"workbench.set_visible.before:{visible}")
         self._apply_workbench_visible(visible, animate)
         self._trace_mac_titlebar_state(f"workbench.set_visible.after:{visible}")
+
+    def _workbench_width_for_sidebar_reopen(self, total: int, sidebar_w: int) -> Optional[int]:
+        """侧栏重开时工作台让出的临时宽度（对齐 codefox workPanelWidthForSidebarReopen）
+
+        侧栏重开优先让工作台借宽，保持主区当前宽度；若会跌破主区硬下限，
+        主区退到重开目标宽（_MAIN_PANE_REOPEN_TARGET_WIDTH），工作台让宽到
+        剩余空间。不需要借宽时返回 None。
+        """
+        if not self.is_workbench_visible():
+            return None
+        from app.widgets.workbench_panel import PANEL_WIDTH_MIN
+
+        preferred = self._workbench_preferred_width()
+        remaining = max(0, int(total) - int(sidebar_w))
+        preserved_main = remaining - preferred
+        target_main = preserved_main if preserved_main >= _MIN_CHAT_WIDTH else _MAIN_PANE_REOPEN_TARGET_WIDTH
+        lent = max(PANEL_WIDTH_MIN + 14, min(preferred, remaining - target_main))
+        return lent if lent < preferred else None
+
+    def _maybe_auto_collapse_sidebar_for_workbench(self) -> None:
+        """工作台展开时主区会低于最小宽 → 先自动折侧栏（对齐 codefox，面板优先）。"""
+        panel = getattr(self, "_tab_panel", None)
+        if panel is None or panel._collapsed or panel._animating:
+            return
+        if getattr(panel, "_left_card_present", False):
+            return
+        try:
+            sizes = self._splitter.sizes()
+        except Exception:
+            return
+        if len(sizes) < 3 or not sum(sizes):
+            return
+        total = sum(sizes)
+        left = sizes[0]
+        preferred = self._workbench_preferred_width()
+        if total - left - preferred >= _MIN_CHAT_WIDTH:
+            return
+        self._sidebar_auto_collapsed_by_workbench = True
+        panel._collapsed = True
+        panel._collapsed_by_squeeze = False
+        panel.sync_collapsed_ui()
+        self._on_sidebar_toggled(True, animate=False, auto=True)
+
+    def _restore_sidebar_auto_collapsed_by_workbench(self) -> None:
+        """工作台关闭：恢复因工作台展开被自动折叠的侧栏（对齐 codefox）。"""
+        if not getattr(self, "_sidebar_auto_collapsed_by_workbench", False):
+            return
+        self._sidebar_auto_collapsed_by_workbench = False
+        panel = getattr(self, "_tab_panel", None)
+        if panel is None or not panel._collapsed:
+            return
+        self._on_sidebar_toggled(False, animate=False, auto=True)
 
     def _apply_workbench_visible(self, visible: bool, animate: bool) -> None:
         """将显隐状态应用到共享窗格，布局调整仅调用此方法。"""
@@ -2369,6 +2487,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if visible:
             # 展开流程会重新分配宽度：旧撑满态先复位，避免按钮与几何不一致
             self._reset_workbench_fullscreen()
+            # codefox 语义：面板优先——主区会低于最小宽时先自动折侧栏
+            self._maybe_auto_collapse_sidebar_for_workbench()
+            try:
+                _sizes_after = self._splitter.sizes()
+                start_w = _sizes_after[2] if len(_sizes_after) >= 3 else 0
+            except Exception:
+                pass
             frame.show()
             # ★ 必须显式 show panel：panel 构造后调过 hide()，
             #   Qt 中被显式 hide 的子 widget 不会因 parent.show() 自动恢复。
@@ -2417,6 +2542,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self._set_wb_width_now(target_w)
                 self.refresh_workbench()
         else:
+            self._wb_yielded_width = None
             # 收起即退出撑满态：下次展开回到常规宽度，不残留放开的宽度上限。
             # 撑满态直接瞬切：宽度上限刚收回 820，动画首帧会把大宽度钳到上限
             # 再收，观感是「先跳一下再收」。
@@ -2441,6 +2567,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                         panel.setMinimumWidth(PANEL_WIDTH_MIN),
                         self._set_chat_frame_wb_hidden(True),
                         panel.setUpdatesEnabled(True),
+                        self._restore_sidebar_auto_collapsed_by_workbench(),
                     ),
                 )
             else:
@@ -2451,10 +2578,35 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 frame.setMinimumWidth(PANEL_WIDTH_MIN + 14)
                 panel.setMinimumWidth(PANEL_WIDTH_MIN)
                 self._set_chat_frame_wb_hidden(True)
+                self._restore_sidebar_auto_collapsed_by_workbench()
 
     def _hide_workbench(self) -> None:
         """工作台关闭按钮：直接隐藏（实例保留，再次开启零重建）"""
         self.set_workbench_visible(False, persist=True)
+
+    def _on_workbench_tabs_exhausted(self) -> None:
+        """自动展开的工作台在内容页签全部关闭后自动收起；手动展开停在开始页。"""
+        self.collapse_workbench_if_auto()
+
+    def collapse_workbench_if_auto(self) -> bool:
+        """自动展开的工作台：内容关闭后收起（手动展开不动）。返回是否收起。
+
+        供内容页签全关（tabs_exhausted）与插件页内内容关闭（如文件树预览返回）
+        调用；手动点右侧工作台按钮/扩展按钮展开的不受影响。
+        """
+        scope = self._wb_scope_key()
+        if not self._wb_auto_expanded_by_scope.get(scope, False):
+            return False
+        self._wb_auto_expanded_by_scope.pop(scope, None)
+        if not self.is_workbench_visible():
+            return False
+        self.set_workbench_visible(False, animate=True)
+        return True
+
+    def _on_workbench_user_content_requested(self) -> None:
+        """用户主动点页签/开始页条目 = 手动使用工作台，之后不再自动收起。"""
+        scope = self._wb_scope_key()
+        self._wb_auto_expanded_by_scope.pop(scope, None)
 
     def _remember_workbench_tab(self, index: int) -> None:
         """用户主动切页回调：把页签记到当前活跃对话窗口（按窗口独立记忆）
@@ -2474,7 +2626,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         try:
             panel = getattr(self, "workbench_panel", None)
             ids = panel._tab_ids if panel is not None else ()
-            win._workbench_tab_memory = ids[index] if 0 <= index < len(ids) else None
+            tab_id = ids[index] if 0 <= index < len(ids) else None
+            scope = self._wb_scope_key()
+            if scope:
+                self._wb_tab_by_scope[scope] = tab_id
+            win._workbench_tab_memory = tab_id
         except Exception:
             pass
 
@@ -2512,11 +2668,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         # 每次挂载完成后按当前会话的最新选择定位，含关闭后再打开及悬停预览。
-        win = self.get_current_window()
-        if win is not None:
-            saved = getattr(win, "_workbench_tab_memory", None)
-            if isinstance(saved, int):
-                saved = panel._tab_id_at(saved)
+        scope = self._wb_scope_key()
+        if scope:
+            saved = self._wb_tab_for_scope(scope)
             if saved is None or panel._tab_id_index(saved) is None:
                 panel.apply_default_landing()
             elif saved != panel.current_tab_id():
@@ -4077,13 +4231,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     # ── 侧边栏收起/展开（宽度平滑动画） ──
 
-    def _on_sidebar_toggled(self, collapsed: bool, animate: bool = True):
+    def _on_sidebar_toggled(self, collapsed: bool, animate: bool = True, *, auto: bool = False):
         """侧边栏收起/展开：通过 splitter 平滑动画调整面板宽度
 
         Args:
             collapsed: True=收起 False=展开
             animate: 是否走宽度动画（启动恢复配置时传 False 瞬时切换）
+            auto: 布局自动折叠/恢复（保留自动折叠标记；用户操作清标记）
         """
+        if not auto:
+            self._sidebar_auto_collapsed_by_workbench = False
         # ── 卡片占位期：按钮语义 = 先收卡片，面板落到按钮请求的态 ──
         # 占位期 panel._collapsed 是编排状态（True=面板让位给卡片），与按钮
         # 语义（用户对面板形态的意图）混用同一状态位：点击翻转后发出的请求
@@ -4122,6 +4279,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 pass
             return
+        was_collapsed = bool(getattr(getattr(self, "_tab_panel", None), "_collapsed", False))
         sizes = self._splitter.sizes()
         total_w = sum(sizes) if sizes else self.width()
         cur_w = sizes[0] if sizes else (self._tab_frame.width() if hasattr(self, "_tab_frame") else 250)
@@ -4129,6 +4287,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         anim = getattr(self, "_sidebar_anim", None)
         in_flight = anim is not None and anim.state() == QVariantAnimation.Running
         if collapsed:
+            # 侧栏收起：归还工作台借宽（对齐 codefox，借宽只在侧栏展开期生效）
+            self._wb_yielded_width = None
             # 记录挤压折叠基准窗口总宽：自动展开需窗口比此刻更宽（相对增长），
             # 避免"折叠瞬间绝对空间恰满足→立刻弹回"（见 _maybe_auto_expand_after_squeeze）
             self._squeeze_total_width = total_w
@@ -4170,6 +4330,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 target_w = cur_w
             elif not in_flight and cur_w >= target_w - 4:
                 target_w = cur_w
+            # 侧栏重开优先让工作台借宽保主区（对齐 codefox）：只在折叠→展开的
+            # 转换计算一次，展开态重复回调（resizeEvent 重发信号）不覆盖已有借宽
+            if was_collapsed or self._wb_yielded_width is None:
+                self._wb_yielded_width = self._workbench_width_for_sidebar_reopen(total_w, target_w)
 
         if in_flight:
             # 常规往返沿当前时间线倒放，保留宽度、已走时间和用户原先拖出的展开宽。
@@ -4188,6 +4352,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not animate:
             # 启动恢复等瞬时路径：直接 setSizes
             self._splitter.setSizes(self._splitter_sizes_with_left(target_w))
+            _wb_vis = getattr(self, "is_workbench_visible", None)
+            _wb_full = getattr(self, "is_workbench_fullscreen", None)
+            if collapsed and callable(_wb_vis) and _wb_vis() and not (callable(_wb_full) and _wb_full()):
+                self._set_wb_width_now(self._workbench_target_width())
             return
 
         # 平滑动画过渡
@@ -4297,6 +4465,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 补一次空间恢复检测——覆盖"折叠动画期间窗口已拉宽"的时序缺口
             # （resize 结束检测在动画中会被 _animating 跳过）。
             if self._sidebar_anim_collapsing:
+                _wb_vis = getattr(self, "is_workbench_visible", None)
+                _wb_full = getattr(self, "is_workbench_fullscreen", None)
+                if callable(_wb_vis) and _wb_vis() and not (callable(_wb_full) and _wb_full()):
+                    self._set_wb_width_now(self._workbench_target_width())
                 self._maybe_auto_expand_after_squeeze()
             else:
                 # ★ 展开动画结束：恢复内容区重绘（finally）会触发重排，chat 区
@@ -5651,7 +5823,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # Qt 仅在移动把手时发 splitterMoved，动画及布局 setSizes 不写记忆。
             cur = self.get_current_window()
             if cur is not None and self.is_workbench_visible():
-                cur._workbench_width_memory = self._splitter.sizes()[index]
+                width = self._splitter.sizes()[index]
+                self._wb_width_memory = width
+                cur._workbench_width_memory = width
             return
         # ★ 门控按「把手位置」判定，不硬编码 index：splitterMoved 上报的 index
         #   是**被移动把手右侧**窗格索引（实测 [tabFrame|chatFrame] 两窗格时
@@ -5664,6 +5838,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         panel = self._tab_panel
         # 手动拖拽：清除挤压折叠标记（无论方向，尊重手动意图）
         panel._collapsed_by_squeeze = False
+        self._sidebar_auto_collapsed_by_workbench = False
         # ★ 卡片打开期的拖拽改写（产品语义：拖主把手增量只加卡片宽度，
         #   TabPanel 保持它当时的宽度不动）。此处只登记本次拖拽的起点与目标：
         #   - _left_card_tab_w_keep：拖拽起点 TabPanel 宽（用户此前拖内把手
@@ -6352,6 +6527,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return None
         try:
             self._ensure_view_registered(view)
+            if not getattr(self, "_wb_startup_restored", False):
+                # 启动后首个会话：恢复上次持久化的展开偏好；之后新会话默认收起
+                self._wb_startup_restored = True
+                mem = getattr(self, "_wb_visible_by_scope", None)
+                if mem is None:
+                    mem = self._wb_visible_by_scope = {}
+                if sid not in mem:
+                    mem[sid] = bool(Settings.get_instance().ui_workbench_visible.value)
             prev_sid = self._current_view_session_id()
             if prev_sid != sid:
                 view._switch_to_session_by_id(sid)
@@ -6570,9 +6753,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 激活信号或插件回调可能同步切走，后续布局交给最新会话。
             if seq != self._tab_switch_seq:
                 return
-            # 切 tab 时工作台跟随激活窗：显隐/页签均按窗口独立记忆
+            # 切会话按目标会话上下文恢复工作台显隐（无记录 = 收起，对齐 codefox）
             if getattr(self, "workbench_panel", None) is not None:
-                wanted = win._workbench_visible_memory
+                wanted = self._wb_visible_for_scope(self._wb_scope_key())
                 self._wb_collapsed_by_squeeze = wanted and not self._workbench_fits()
                 if self._wb_collapsed_by_squeeze:
                     self._wb_squeeze_width = sum(self._splitter.sizes())
@@ -6618,6 +6801,39 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         else:
             svc.stop(sid)
             svc.forget_session(sid)
+            self._drop_session_workspace_state(sid)
+
+    def _drop_session_workspace_state(self, scope: str) -> None:
+        """会话关闭/删除/归档：释放该会话的工作台上下文与插件占用（对齐 codefox）。
+
+        - 工作台显隐/页签记忆、replace 卡片分桶；
+        - 工作台页签集合（WorkbenchPanel.drop_scope）；
+        - 浮动卡可见集合、工作台卡片打开集合、动态插件页签 widget、无引用卡片实例
+          （UIPluginRegistry.drop_scope_state）。
+        """
+        scope = str(scope or "")
+        if not scope:
+            return
+        for mem in (getattr(self, "_wb_visible_by_scope", None), getattr(self, "_wb_tab_by_scope", None)):
+            if isinstance(mem, dict):
+                mem.pop(scope, None)
+        try:
+            self._replace_open.pop(scope, None)
+            self._replace_active.pop(scope, None)
+        except Exception:
+            pass
+        panel = getattr(self, "workbench_panel", None)
+        if panel is not None:
+            try:
+                panel.drop_scope(scope)
+            except Exception:
+                pass
+        try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            UIPluginRegistry.get_instance().drop_scope_state(scope)
+        except Exception:
+            logger.exception(f"[TabManager] 清理会话工作区状态失败: {scope}")
 
     def _on_team_close_requested(self, team_id: str):
         """团队关闭按钮回调：解散整个团队（团队全部成员会话解绑成员身份，会话保留）。

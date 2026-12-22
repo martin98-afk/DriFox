@@ -96,6 +96,9 @@ def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, monkeypatch):
     card._refresh_footer_stats()
     assert visible_texts() == ["B"]
     card.start_elapsed_tracking()
+    # 等待首字期间耗时显示在气泡内等待行，footer 计时隐藏
+    assert visible_texts() == ["B"]
+    card._dismiss_waiting_indicator()
     assert visible_texts() == ["0s", "·", "B"]
     card.set_model_name("demo")
     values["first"] = {"text": "A"}

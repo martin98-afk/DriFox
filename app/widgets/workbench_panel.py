@@ -331,6 +331,10 @@ class WorkbenchPanel(QWidget):
     card_tab_close_requested = pyqtSignal(str)  # card_id
     # 当前页签变化（含程序化切换）：宿主用于按对话窗口独立记忆页签
     current_tab_changed = pyqtSignal(int)
+    # 用户关闭最后一个内容页签（只剩开始页）：宿主据此自动收起自动展开的工作台
+    tabs_exhausted = pyqtSignal()
+    # 用户主动点内容页签/开始页条目：宿主据此把自动展开转为手动使用
+    user_content_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -571,6 +575,8 @@ class WorkbenchPanel(QWidget):
         self._slide.finish_now()
         if not self._tab_order:
             self.open_start_tab(activate=True)
+            if user:
+                self.tabs_exhausted.emit()
             return
         old_cur = self._logical_index
         if old_cur < 0:
@@ -586,6 +592,8 @@ class WorkbenchPanel(QWidget):
         self._logical_index = target
         self._rebuild_tab_bar()
         self.set_current_tab(target, user=user and was_current)
+        if user and not any(tid not in self._start_tabs for tid in self._tab_order):
+            self.tabs_exhausted.emit()
 
     def _append_tab(self, tab_id: str, widget: QWidget) -> None:
         """把 widget 追加成页签（stack 尾部）"""
@@ -797,6 +805,7 @@ class WorkbenchPanel(QWidget):
 
     def _on_start_page_plugin_requested(self, kind: str, entry_id: str) -> None:
         """开始页里点了插件卡片 / 搜索结果：加载到当前开始页（或切到已开页签）"""
+        self.user_content_requested.emit()
         if kind == "workbench":
             self.open_plugin_page(entry_id, activate=True)
         elif kind == "card":
@@ -1768,6 +1777,8 @@ class WorkbenchPanel(QWidget):
         """页签点击：按 tab_id 定位 stack 索引（与 _tab_ids 顺序一致）"""
         idx = self._tab_id_index(tab_id)
         if idx is not None:
+            if tab_id not in self._start_tabs:
+                self.user_content_requested.emit()
             # user=True：用户主动切换才发射 current_tab_changed → 宿主写页签记忆
             self.set_current_tab(idx, user=True)
 

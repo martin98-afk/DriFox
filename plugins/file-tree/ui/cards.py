@@ -2679,6 +2679,15 @@ class FileTreeCard(QWidget):
         # 返回树页时补一次外部投递定位：用户可能在根扫描落地前就点了返回，
         # 那次定位因节点尚不存在被跳过，这里立刻接上（无待办时为零操作）
         self._advance_pending_reveal()
+        # 预览关闭：工作台若是自动展开（如点消息卡片路径打开预览）→ 请求收起；
+        # 手动点右侧工作台按钮展开的不受影响
+        try:
+            wb = caps_for("window.workbench", plugin="file-tree", surface="ui")
+            fn = wb.get("collapse_if_auto") if wb is not None else None
+            if callable(fn):
+                fn()
+        except Exception:
+            pass
 
     # ── 全局预览 / 引用到输入框 ──
 

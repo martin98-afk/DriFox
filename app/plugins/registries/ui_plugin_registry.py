@@ -4218,7 +4218,7 @@ class UIPluginRegistry:
             return None
         try:
             if hasattr(tm, "is_workbench_visible") and not tm.is_workbench_visible():
-                tm.set_workbench_visible(True)
+                tm.set_workbench_visible(True, auto=True)
         except Exception:
             pass
         return panel
@@ -5576,6 +5576,47 @@ class UIPluginRegistry:
                 f"{sorted(self._ui_commands)}"
             )
 
+
+    def drop_scope_state(self, scope: str) -> None:
+        """会话关闭/删除/归档：释放该作用域的工作台与浮动卡占用（对齐 codefox）。
+
+        - 清浮动卡可见集合与工作台卡片打开集合；
+        - 销毁该作用域的动态插件页签 widget；
+        - 卡片实例在无任何作用域引用且当前未挂载时销毁（下次打开重建）。
+        """
+        scope = str(scope or "")
+        if not scope:
+            return
+        self._tab_card_visibility.pop(scope, None)
+        removed_cards = self._workbench_card_scopes.pop(scope, None) or set()
+        for card_id in removed_cards:
+            if card_id in self._workbench_card_tabs:
+                continue
+            if any(card_id in cards for cards in self._workbench_card_scopes.values()):
+                continue
+            self._dispose_card_instance(card_id)
+        for key in [k for k, e in list(self._plugin_tabs.items()) if e.get("scope") == scope]:
+            self._close_plugin_tab_now(key, user=False)
+        self._plugin_tab_scopes.pop(scope, None)
+        if self._active_tab_scope == scope:
+            self._active_tab_scope = None
+
+    def _dispose_card_instance(self, card_id: str) -> None:
+        """销毁某张卡片在各宿主窗口的缓存实例（下次打开重建）。"""
+        card_id = str(card_id or "")
+        if not card_id:
+            return
+        for instances in list(self._card_widget_instances.values()):
+            widget = instances.pop(card_id, None)
+            if widget is None:
+                continue
+            try:
+                if self._widget_alive(widget):
+                    widget.hide()
+                    widget.setParent(None)
+                    widget.deleteLater()
+            except Exception:
+                pass
 
     def unregister_window(self, window_id: str, *, scope: str = None) -> None:
         """窗口关闭时注销该作用域的全部 UI 插件状态，释放引用（泄漏修复 P0）。

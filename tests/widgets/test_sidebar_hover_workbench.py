@@ -311,47 +311,72 @@ def add_chat(tm_window, monkeypatch):
     return add
 
 
+def _session_view(tm_window, sid):
+    """单窗口会话模型：唯一视图 + 可切换的当前会话 id。"""
+    from PyQt5.QtCore import pyqtSignal
+    from PyQt5.QtWidgets import QWidget
+
+    class Chat(QWidget):
+        ai_state_changed = pyqtSignal(str)
+
+    chat = Chat()
+    chat._window_id = f"win-{sid}"
+    current = SimpleNamespace(session_id=sid)
+    chat.session_manager = SimpleNamespace(get_current_session=lambda: current)
+    tm_window.add_window(chat)
+    return chat, current
+
+
+def _switch_session(tm_window, chat, current, sid):
+    current.session_id = sid
+    tm_window._apply_active_window_switch(chat, -1)
+
+
 def test_conversation_defaults_and_independent_choices(tm_window, add_chat, qtbot):
-    a = add_chat("A")
-    b = add_chat("B")
-    select = tm_window._tab_panel.set_active_index
-    select(0)
+    """会话间独立（对齐 codefox）：新会话默认收起，各会话记住自己的显隐。"""
+    from app.utils.config import Settings
+
+    chat, current = _session_view(tm_window, "A")
+    _switch_session(tm_window, chat, current, "A")
+    assert tm_window.is_workbench_visible() is False
     tm_window.toggle_workbench()
-    c = add_chat("C")
-    assert c._workbench_visible_memory is True
-    for idx, visible in [(1, False), (2, True), (0, True), (1, False)]:
-        select(idx)
-        assert tm_window.is_workbench_visible() is visible
+    assert Settings.get_instance().ui_workbench_visible.value is True
+    assert tm_window._wb_visible_by_scope["A"] is True
     qtbot.wait(_SLIDE_MS)
-    assert a._workbench_visible_memory and not b._workbench_visible_memory
-    assert tm_window._workbench_frame.isHidden()
-    tm_window._on_tab_close_requested(1)
-    assert tm_window.get_current_window() is c
-    assert tm_window.is_workbench_visible()
+    _switch_session(tm_window, chat, current, "B")
+    assert tm_window.is_workbench_visible() is False
+    assert tm_window._wb_visible_by_scope["B"] is False
+    _switch_session(tm_window, chat, current, "A")
+    assert tm_window.is_workbench_visible() is True
+    _switch_session(tm_window, chat, current, "B")
+    tm_window.set_workbench_visible(True, animate=False)
+    _switch_session(tm_window, chat, current, "A")
+    assert tm_window.is_workbench_visible() is True
+    _switch_session(tm_window, chat, current, "B")
+    assert tm_window.is_workbench_visible() is True
+    tm_window._drop_session_workspace_state("B")
+    _switch_session(tm_window, chat, current, "A")
+    _switch_session(tm_window, chat, current, "B")
+    assert tm_window.is_workbench_visible() is False
 
 
 def test_resize_restores_only_current_conversation(tm_window, add_chat, qtbot):
-    a = add_chat("A")
-    b = add_chat("B")
-    select = tm_window._tab_panel.set_active_index
-    select(0)
+    chat, current = _session_view(tm_window, "A")
+    _switch_session(tm_window, chat, current, "A")
     tm_window.set_workbench_visible(True, animate=False)
     tm_window.resize(680, 800)
     qtbot.waitUntil(lambda: not tm_window.is_workbench_visible())
-    assert a._workbench_visible_memory is True
-    select(1)
-    select(0)
+    assert tm_window._wb_visible_by_scope["A"] is True
+    _switch_session(tm_window, chat, current, "B")
     assert not tm_window.is_workbench_visible()
-    select(1)
-    tm_window.resize(1500, 800)
-    qtbot.wait(_SLIDE_MS)
-    assert not b._workbench_visible_memory and not tm_window.is_workbench_visible()
-    select(0)
-    assert tm_window.is_workbench_visible()
-    tm_window.resize(680, 800)
-    qtbot.waitUntil(lambda: not tm_window.is_workbench_visible())
+    _switch_session(tm_window, chat, current, "A")
+    assert not tm_window.is_workbench_visible()
     tm_window.resize(1500, 800)
     qtbot.waitUntil(tm_window.is_workbench_visible)
+    _switch_session(tm_window, chat, current, "B")
+    assert not tm_window.is_workbench_visible()
+    _switch_session(tm_window, chat, current, "A")
+    assert tm_window.is_workbench_visible()
 
 
 def test_switch_during_preview_leave_keeps_target_docked(tm_window, add_chat, qtbot):
@@ -376,33 +401,32 @@ def test_switch_during_preview_leave_keeps_target_docked(tm_window, add_chat, qt
 def test_reopen_and_rapid_switch_use_latest_page_choice(tm_window, add_chat, qtbot):
     from PyQt5.QtWidgets import QWidget
 
-    add_chat("A")
-    add_chat("B")
-    select = tm_window._tab_panel.set_active_index
+    chat, current = _session_view(tm_window, "A")
+    _switch_session(tm_window, chat, current, "A")
     panel = tm_window.workbench_panel
-    select(0)
     tm_window.set_workbench_visible(True, animate=False)
     panel.open_card_tab("first", "第一页", QWidget())
     panel.open_card_tab("second", "第二页", QWidget())
+    panel.set_current_tab_by_id("second", user=True)
+    assert tm_window._wb_tab_by_scope["A"] == "second"
+    _switch_session(tm_window, chat, current, "B")
+    assert tm_window.is_workbench_visible() is False
+    _switch_session(tm_window, chat, current, "A")
+    qtbot.waitUntil(lambda: tm_window.is_workbench_visible() and panel.current_tab_id() == "second")
     tm_window.set_workbench_visible(False, animate=False)
-    select(1)
     tm_window.set_workbench_visible(True, animate=False)
-    panel.set_current_tab_by_id("first", user=True)
-    select(0)
-    tm_window.toggle_workbench()
     qtbot.waitUntil(lambda: panel.current_tab_id() == "second")
-    select(1)
-    select(0)
     panel.set_current_tab_by_id("first", user=True)
-    qtbot.wait(_SLIDE_MS)
-    assert panel.current_tab_id() == "first"
-    assert tm_window.get_current_window()._workbench_tab_memory == "first"
+    _switch_session(tm_window, chat, current, "B")
+    _switch_session(tm_window, chat, current, "A")
+    qtbot.waitUntil(lambda: panel.current_tab_id() == "first")
+    assert tm_window._wb_tab_by_scope["A"] == "first"
 
 
-def test_workbench_drag_width_follows_conversation(tm_window, add_chat, qtbot):
-    from app.widgets.workbench_panel import PANEL_WIDTH_DEFAULT
-
-    a = add_chat("A")
+def test_workbench_drag_width_is_global_preference(tm_window, add_chat, qtbot):
+    """宽度是全局布局偏好（对齐 codefox）：切会话保持一致，不 per-session。"""
+    chat, current = _session_view(tm_window, "A")
+    _switch_session(tm_window, chat, current, "A")
     tm_window.set_workbench_visible(True, animate=False, persist=True)
     splitter = tm_window._splitter
 
@@ -415,25 +439,24 @@ def test_workbench_drag_width_follows_conversation(tm_window, add_chat, qtbot):
         return splitter.sizes()[index]
 
     wide = drag_to(690)
-    assert a._workbench_width_memory == wide
-    b = add_chat("B")
-    assert abs(splitter.sizes()[2] - (PANEL_WIDTH_DEFAULT + 14)) <= 1
+    assert tm_window._wb_width_memory == wide
+    _switch_session(tm_window, chat, current, "B")
+    _switch_session(tm_window, chat, current, "A")
+    assert abs(splitter.sizes()[2] - wide) <= 1
     narrow = drag_to(365)
     assert wide - narrow > 300
-    select = tm_window._tab_panel.set_active_index
-    for idx, chat, width in [(0, a, wide), (1, b, narrow), (0, a, wide)]:
-        select(idx)
-        assert abs(splitter.sizes()[2] - width) <= 1
-        assert abs(chat._workbench_width_memory - width) <= 1
+    tm_window.set_workbench_visible(False, animate=False)
+    tm_window.set_workbench_visible(True, animate=False)
+    assert abs(splitter.sizes()[2] - narrow) <= 1
 
     tm_window.resize(1000, 800)
     qtbot.waitUntil(lambda: tm_window.is_workbench_visible() and splitter.sizes()[2] < 600)
-    assert abs(a._workbench_width_memory - wide) <= 1
+    assert abs(tm_window._wb_width_memory - narrow) <= 1
     tm_window.resize(1500, 800)
-    qtbot.waitUntil(lambda: abs(splitter.sizes()[2] - wide) <= 1)
+    qtbot.waitUntil(lambda: abs(splitter.sizes()[2] - narrow) <= 1)
 
     tm_window.set_workbench_visible(False, animate=False)
     tm_window._wb_preview_enter()
-    assert tm_window._wb_overlay._target_w == a._workbench_width_memory
+    assert tm_window._wb_overlay._target_w == tm_window._wb_width_memory
     tm_window.set_workbench_visible(True, animate=False)
-    assert abs(splitter.sizes()[2] - wide) <= 1
+    assert abs(splitter.sizes()[2] - narrow) <= 1

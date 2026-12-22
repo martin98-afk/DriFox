@@ -105,7 +105,7 @@ class FileUndoReview(QWidget):
             self.show()
         else:
             if not self.host.is_workbench_visible():
-                self.host.set_workbench_visible(True)
+                self.host.set_workbench_visible(True, auto=True)
             self.panel.open_card_tab(self.tab_id, "撤销更改", self, on_close=self.close_review)
 
     def sync_owner(self):
@@ -125,7 +125,7 @@ class FileUndoReview(QWidget):
         if self.owner.__dict__.get("_pending_file_undo") is self:
             self.owner._pending_file_undo = None
         if self.panel is not None and not sip.isdeleted(self.panel):
-            self.panel.close_card_tab(self.tab_id)
+            self.panel.close_card_tab(self.tab_id, user=True)
         self.deleteLater()
 
     def _state(self, path):

@@ -59,7 +59,7 @@ class DiffReviewTab(DiffReviewView):
             tab.title = title
             tab.load_report(html)
         if not host.is_workbench_visible():
-            host.set_workbench_visible(True)
+            host.set_workbench_visible(True, auto=True)
         tab.mount(activate=True)
         return tab
 
@@ -99,5 +99,5 @@ class DiffReviewTab(DiffReviewView):
             return
         self.closed = True
         if not sip.isdeleted(self.panel):
-            self.panel.close_card_tab(self.tab_id)
+            self.panel.close_card_tab(self.tab_id, user=True)
         self.deleteLater()
