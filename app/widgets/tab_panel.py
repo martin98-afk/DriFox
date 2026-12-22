@@ -4232,7 +4232,9 @@ class TabPanel(QWidget):
         return self._team_collapsed_states.get(team_id, False)
 
     def toggle_team_drawer(self, team_id: str):
-        if team_id in self._team_groups:
+        # 折叠态归输入区抽屉所有，不依赖侧栏团队框：单窗口化后侧栏行由活动条
+        # 投影（add_tab 不带 team_id），_team_groups 里没有对应团队框。
+        if team_id:
             self._schedule_team_collapse_save(team_id, not self.team_collapsed(team_id))
             self.teamMembersChanged.emit()
 

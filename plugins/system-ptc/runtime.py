@@ -280,11 +280,7 @@ function __finish() {
     if (__unhandled.size) {
         throw new Error('未处理的工具失败，请 await 并捕获异常：' + String(__unhandled.values().next().value));
     }
-    if (emitted) {
-        if (emitCount < 2) return serializedOutput;
-        const warning = 'emit/text 被多次调用，只返回最后一次。请先收集结果，再调用 emit(array)。';
-        return JSON.stringify({result:JSON.parse(serializedOutput), _ptc_warning:warning});
-    }
+    if (emitted) return __emittedOutput();
     if (__result === undefined) throw new Error('脚本返回 undefined，请返回 JSON 值或调用 emit(value)');
     return serializeOutput(__result);
 }
@@ -441,12 +437,15 @@ function __progressSnapshot(serialized) {
     }
     return JSON.stringify({truncated:true, original_bytes:originalBytes, limit_bytes:limit});
 }
-let emitted = false, serializedOutput, emitCount = 0;
+let emitted = false, emittedParts = [], emitCount = 0;
+function __emittedOutput() {
+    return emitCount > 1 ? '[' + emittedParts.join(',') + ']' : emittedParts[0];
+}
 function emit(value) {
     if (value === undefined) throw new TypeError('emit(undefined) 不支持，请显式传 null');
     const serialized = serializeOutput(value);
     emitted = true;
-    serializedOutput = serialized;
+    emittedParts.push(serialized);
     emitCount++;
     // 硬超时可能直接结束子进程，提前把有限的进度摘要交给父进程。
     __progress(__progressSnapshot(serialized));

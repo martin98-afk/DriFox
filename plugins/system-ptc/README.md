@@ -92,7 +92,7 @@ emit({head: a.text.slice(0, 80), hits: b.text.length});
 
 `description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息；`artifact(path, description?)` 把已存在文件加入本次调用的成果栏（相对路径按工作目录解析，非普通文件忽略，可多次调用）。`tools.artifact(path, description)` 和 `tools.artifact({path, description})` 等价。批量登记可用已启用的 `tools.show_artifacts({items})`。
 
-`emit` 和 `text` 共用一个输出位置，优先于 `return`。多次调用只返回最后一个值，并将最终结果统一包在 `{result, _ptc_warning}` 中，让覆盖警告进入模型可见正文。需要全部结果时先收集到数组再 `emit(rows)`。Agent Trace 的 PTC 明细显示子调用数、失败数、最大并行度、工具调用预算用量、目录查询数、工具耗时、桥接请求与回传字节数、拒绝回传字节数、最终输出字节数、emit 快照大小和压缩估算。
+`emit` 和 `text` 共用一个输出位置，优先于 `return`。调用一次直接返回该值；多次调用按顺序追加为 JSON 数组，例如 `emit('a'); emit({b:1})` 返回 `["a",{"b":1}]`。Agent Trace 的 PTC 明细显示子调用数、失败数、最大并行度、工具调用预算用量、目录查询数、工具耗时、桥接请求与回传字节数、拒绝回传字节数、最终输出字节数、emit 快照大小和压缩估算。
 
 ```js
 const page = tools.glob({pattern: 'plugins/system-ptc/**/*.py', limit: 20});

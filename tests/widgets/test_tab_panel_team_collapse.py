@@ -76,6 +76,24 @@ def test_drawer_state_per_run_persisted(panel, qtbot):
     qtbot.waitUntil(lambda: state.get("team_groups_collapsed", {}).get("run_1") is False)
 
 
+def test_drawer_toggles_without_sidebar_team_group(panel, qtbot):
+    """单窗口化活动条模式：侧栏行由活动条投影，不建团队框，抽屉折叠仍须生效。"""
+    from app.utils import app_state as state
+
+    panel.add_tab(title="对话")  # 与 ActivityStrip.apply 一致：不传 team_id
+    assert "run_active" not in panel._team_groups
+    emitted = []
+    panel.teamMembersChanged.connect(lambda: emitted.append(1))
+    panel.toggle_team_drawer("run_active")
+    assert panel.team_collapsed("run_active")
+    assert len(emitted) == 1
+    qtbot.waitUntil(lambda: state.get("team_groups_collapsed", {}).get("run_active") is True)
+    panel.toggle_team_drawer("run_active")
+    assert not panel.team_collapsed("run_active")
+    assert len(emitted) == 2
+    qtbot.waitUntil(lambda: state.get("team_groups_collapsed", {}).get("run_active") is False)
+
+
 def test_active_member_leaving_restores_ordinary_tab(panel, qtbot):
     member = _add_member(panel, "build")
     other = _add_member(panel, "review")

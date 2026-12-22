@@ -28,6 +28,12 @@ let prefSeq = 0;
 // 超时（失败或丢通知）自动回滚显示。
 const archiving = new Set();
 let archivingTimer = 0;
+// 折叠/展开动画：收起时保留原行做高度收起（exiting），新出现的行做展开（entering）
+let exitingProject = null;
+let exitingSection = null;
+let exitingRows = [];
+let exitTimer = null;
+let drawContext = '';
 let query = '';
 let contentHits = new Map();
 let contentSearchSeq = 0;
@@ -493,11 +499,14 @@ function mergedRows() {
     if (pinRows.length) {
         result.push(sectionLabel('pins', '置顶', folded('pins')));
         if (!folded('pins')) result.push(...pinRows);
+        else if (exitingSection === 'pins') result.push(...exitingRows);
     }
     result.push(sectionLabel('recent', '最近', folded('recent')));
     if (!folded('recent')) result.push(...recentRows);
+    else if (exitingSection === 'recent') result.push(...exitingRows);
     result.push(sectionLabel('projects', '全部会话', folded('projects'), {filter:state.filter}));
     if (!folded('projects')) result.push(...restRows);
+    else if (exitingSection === 'projects') result.push(...exitingRows);
     if (!pinRows.length && !recentRows.length && !restRows.length) {
         result.push({id:'empty', kind:'empty', title: query ? '没有匹配的会话' : '通过筛选恢复项目，或点击 ＋ 新建会话'});
     }
@@ -555,11 +564,14 @@ function treeRows() {
     if (pinnedRows.length) {
         result.push(sectionLabel('pins', '置顶', folded('pins')));
         if (!folded('pins')) result.push(...pinnedRows);
+        else if (exitingSection === 'pins') result.push(...exitingRows);
     }
     result.push(sectionLabel('recent', '最近', folded('recent')));
     if (!folded('recent')) result.push(...recentRows);
+    else if (exitingSection === 'recent') result.push(...exitingRows);
     result.push(sectionLabel('projects', '项目', folded('projects'), {filter:state.filter}));
     if (!folded('projects')) result.push(...projectRows);
+    else if (exitingSection === 'projects') result.push(...exitingRows);
     if (!pinnedRows.length && !recentRows.length && !projectRows.length) {
         result.push({id:'empty', kind:'empty', title: query ? '没有匹配的会话' : '通过筛选恢复项目，或点击 ＋ 新建项目'});
     }
@@ -572,7 +584,10 @@ function pushProjectRows(result, project, rows, counts) {
     result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project),
         runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
         errCount: counts ? counts.error : 0});
-    if (folded) return;
+    if (folded) {
+        if (exitingProject === project) result.push(...exitingRows);
+        return;
+    }
     if (prefs.sort === 'oldest') rows.reverse();
     if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
     const limit = query ? rows.length : Math.max(4, expanded.get(project) || 4);
@@ -609,7 +624,17 @@ function draw() {
         if (rows.length === 1) rows.push({id:'none', kind:'empty', title: query ? '没有匹配的会话' : '暂无归档会话'});
     }
     const height = rowHeight();
-    list.update(rows, height);
+    // 展开/新增行做展开动画：已有行原地不动；切页签/筛选/搜索或首屏不播，
+    // 避免整表几十行一起做高度动画（Servo 逐帧整幅重绘会卡）。
+    const previousKeys = new Set(list.items.map(rowKey));
+    const context = [state.tab, query, state.filter, prefs.layout].join('\u0001');
+    const animateEnter = previousKeys.size > 0 && context === drawContext;
+    drawContext = context;
+    const shown = animateEnter
+        ? rows.map(item => (item.entering != null || item.exiting || previousKeys.has(rowKey(item))
+            ? item : {...item, entering: true}))
+        : rows;
+    list.update(shown, height);
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
     if (appliedQuery !== query) {
         appliedQuery = query;
@@ -800,7 +825,7 @@ function updateRow(node, item) {
 
 function renderRow(node, item) {
     const prev = node._item;
-    if (prev && node._parts &&
+    if (prev && node._parts && !item.entering && !item.exiting && !prev.entering && !prev.exiting &&
         prev.kind === item.kind && rowShape(prev) === rowShape(item) && updateRow(node, item)) {
         return;
     }
@@ -812,10 +837,11 @@ function renderRow(node, item) {
     node.onmouseleave = null;
     if (node._slide) { window.clearTimeout(node._slide.timer); node._slide = null; }
     delete node.dataset.project;
-    node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind;
+    node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind +
+        (item.entering ? ' entering' : '') + (item.exiting ? ' exiting' : '');
     if (item.kind === 'label') {
         if (item.section) {
-            const b = control(item.title, null, () => toggle('collapsed', item.id), 'section-toggle');
+            const b = control(item.title, null, () => toggleSectionFold(item.id), 'section-toggle');
             b.setAttribute('aria-expanded', String(!item.folded));
             // 折叠箭头用 CSS 边框绘制（不用 SVG）：Servo 下 SVG 旋转/重绘偶发丢帧显示空白
             b.prepend(el('span', 'section-caret'));
@@ -902,8 +928,62 @@ function renderRow(node, item) {
     }
 }
 
+// 折叠/展开动画：收起时先把即将消失的行以 exiting 状态留在列表里播高度收起，
+// 160ms 后再真正移除；展开（或新增）的行在 draw 里标 entering 播高度展开。
+function collectExitingRows(startIndex, stop) {
+    const rows = [];
+    for (let i = startIndex; i < list.items.length; i += 1) {
+        const row = list.items[i];
+        if (stop(row)) break;
+        rows.push({...row, entering: false, exiting: true});
+    }
+    return rows;
+}
+
+function startExitTimer() {
+    if (exitTimer) window.clearTimeout(exitTimer);
+    exitTimer = window.setTimeout(() => {
+        exitingProject = null;
+        exitingSection = null;
+        exitingRows = [];
+        exitTimer = null;
+        draw();
+    }, 160);
+}
+
 function toggleProjectFold(project) {
+    if (exitTimer) { window.clearTimeout(exitTimer); exitTimer = null; }
+    const isFolded = prefs.folded.includes(project) && !query;
+    if (!isFolded && !query) {
+        const idx = list.items.findIndex(row => row.kind === 'project' && row.id === project);
+        exitingSection = null;
+        exitingRows = idx < 0 ? [] : collectExitingRows(idx + 1,
+            row => row.kind === 'project' || row.kind === 'label');
+        exitingProject = exitingRows.length ? project : null;
+    } else {
+        exitingProject = null;
+        exitingSection = null;
+        exitingRows = [];
+    }
     toggle('folded', project);
+    if (exitingProject) startExitTimer();
+}
+
+function toggleSectionFold(section) {
+    if (exitTimer) { window.clearTimeout(exitTimer); exitTimer = null; }
+    const isFolded = prefs.collapsed.includes(section) && !query;
+    if (!isFolded && !query) {
+        const idx = list.items.findIndex(row => row.kind === 'label' && row.id === section);
+        exitingProject = null;
+        exitingRows = idx < 0 ? [] : collectExitingRows(idx + 1, row => row.kind === 'label');
+        exitingSection = exitingRows.length ? section : null;
+    } else {
+        exitingProject = null;
+        exitingSection = null;
+        exitingRows = [];
+    }
+    toggle('collapsed', section);
+    if (exitingSection) startExitTimer();
 }
 
 function chatActions(item) {

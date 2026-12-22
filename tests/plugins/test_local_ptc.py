@@ -196,7 +196,7 @@ def test_hook_block_is_recoverable(worker, monkeypatch):
 
 def test_runtime_memory_and_unicode(worker):
     assert "本地 PTC" in invoke(worker, "emit(new ArrayBuffer(67108864).byteLength)")
-    assert json.loads(invoke(worker, "emit('前一次'); emit({结果:'完成'})")) == {"结果": "完成"}
+    assert json.loads(invoke(worker, "emit('前一次'); emit({结果:'完成'})")) == ["前一次", {"结果": "完成"}]
 
 
 def test_read_context_and_empty_result(worker, monkeypatch):
@@ -706,14 +706,14 @@ def test_defer_todos_and_artifact_alias(worker):
     assert [item["description"] for item in results[-1].artifacts] == ["源码", "示例"]
 
 
-def test_truncated_object_and_emit_warning(worker):
+def test_truncated_object_and_emit_append(worker):
     results = []
     worker.tool_result_received.connect(lambda *args: results.append(args[-1]))
     output = invoke(worker, r"""text('first'); emit({s:'中🙂"\n'.repeat(9000)})""")
     info = json.loads(output)
-    assert info["truncated"] and info["preview"].startswith('{"s":"中🙂')
+    assert info["truncated"] and info["preview"].startswith('["first",{"s":"中🙂')
     assert len(output.encode()) <= info["limit_bytes"] == 32768 < info["original_bytes"]
-    assert results[-1].data["emits"] == 2 and "最后一次" in results[-1].data["warning"]
+    assert results[-1].data["emits"] == 2 and "warning" not in results[-1].data
 
 
 @pytest.mark.parametrize(

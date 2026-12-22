@@ -1290,6 +1290,8 @@ class CustomTitleBar(TitleBarBase):
         self._is_mac: bool = sys.platform == "darwin"
         self.sidebar_pages = sidebar_pages
         self._minimal = bool(minimal)
+        self._fullwindow_mode = False
+        self._fullwindow_visibility_snapshot: list = []
         self._sidebar_toggle_collapsed = False
         self._sidebar_toggle_occluded = False
         super().__init__(parent)
@@ -1518,6 +1520,43 @@ class CustomTitleBar(TitleBarBase):
         self._sidebar_hovered = on
         self.sidebar_hover_changed.emit(on)
 
+    def set_fullwindow_mode(self, enabled: bool) -> None:
+        """整窗设置页期间：隐藏标题栏功能控件，保留窗口按钮与拖拽热区。"""
+        enabled = bool(enabled)
+        if bool(getattr(self, "_fullwindow_mode", False)) == enabled:
+            return
+        self._fullwindow_mode = enabled
+        widgets = []
+        for name in (
+            "_sidebar_btn",
+            "_titlebar_brand",
+            "_workbench_btn",
+            "_wb_full_btn",
+            "_plugin_icon",
+            "_plugin_title",
+        ):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widgets.append(widget)
+        if enabled:
+            snapshot = []
+            for widget in widgets:
+                try:
+                    snapshot.append((widget, widget.isHidden()))
+                    widget.hide()
+                except RuntimeError:
+                    continue
+            self._fullwindow_visibility_snapshot = snapshot
+        else:
+            snapshot = getattr(self, "_fullwindow_visibility_snapshot", [])
+            self._fullwindow_visibility_snapshot = []
+            for widget, was_hidden in snapshot:
+                try:
+                    widget.setVisible(not was_hidden)
+                except RuntimeError:
+                    pass
+        self.update()
+
     def set_workbench_expanded(self, expanded: bool) -> None:
         action = "收起当前会话的工作台" if expanded else "展开当前会话的工作台"
         self._workbench_btn.setAccessibleName(action)
@@ -1525,7 +1564,9 @@ class CustomTitleBar(TitleBarBase):
         # 撑满按钮只在工作台展开时有意义；收起态隐藏（撑满态随收起一起复位）
         full_btn = getattr(self, "_wb_full_btn", None)
         if full_btn is not None:
-            full_btn.setVisible(bool(expanded) and not self._minimal)
+            full_btn.setVisible(
+                bool(expanded) and not self._minimal and not getattr(self, "_fullwindow_mode", False)
+            )
 
     def set_sidebar_toggle_collapsed(self, collapsed: bool) -> None:
         """同步侧栏开关语义，同时保留插件遮挡时的视觉隐藏状态。"""
@@ -2392,6 +2433,8 @@ class CustomTitleBar(TitleBarBase):
         左外侧 (55,68,58)，坐标对照见 tmp 探针）。mac 主窗与旧式布局的标题栏
         里仍有文字，保持绘制。
         """
+        if getattr(self, "_fullwindow_mode", False):
+            return False  # 整窗设置页：标题栏透明，不铺雾化底
         if self._minimal:
             return False  # 插件独立弹窗无壁纸，避免整条发灰
         if self.sidebar_pages and not self._is_mac:

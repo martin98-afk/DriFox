@@ -11,8 +11,6 @@ from itertools import count
 from threading import Lock
 from pathlib import Path
 
-from loguru import logger
-
 from app.tools.result import ToolResult
 
 _LEGACY = dict.fromkeys(("read", "list", "glob", "grep"), "plugin:system-core")
@@ -29,7 +27,7 @@ _SCHEMA = {
         "name": "programmatic",
         "description": (
             "选择规则：单步直调；2+ 只读操作、先搜再读、跨文件汇总或连续翻页时，一次编排。"
-            "emit(value) 只保留最后一次并在返回 JSON 中附覆盖警告；超出默认 32 KiB 返回有效 JSON，preview 仅含头尾各最多 2 KiB。"
+            "emit(value) 可多次调用，按顺序追加为 JSON 数组（单次直接返回该值）；超出默认 32 KiB 返回有效 JSON，preview 仅含头尾各最多 2 KiB。"
             "开头注释可设 // timeout_ms: 90000, max_output_tokens: 12000。"
             "tools.names() 列候选，tools.schema(name) 查参数，tools.search(q) 搜工具；"
             "tools.call(name,args) 返回 {ok,error,data,text,code?}；tools.require/tools.xxx 失败抛错可 try/catch，成功直接返回数据本体。"
@@ -413,8 +411,6 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             progress["last_emit"] = snapshot
             progress["last_emit_original_bytes"] = snapshot.get("original_bytes", 0)
             progress["last_emit_truncated"] = snapshot.get("truncated", False)
-            if progress["emits"] > 1:
-                progress["warning"] = f"emit/text 调用了 {progress['emits']} 次，只返回最后一次"
             continue
         if frame.startswith(b"!"):
             raise ValueError(_with_hint(payload, lookup))
@@ -443,9 +439,6 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
                 "final_output_bytes": len(payload),
                 "estimated_bytes_reduced": max(0, bridge_response_bytes - len(payload)),
             }
-            if progress["emits"] > 1:
-                stats["warning"] = f"emit/text 调用了 {progress['emits']} 次，只返回最后一次"
-                logger.warning("[PTC] {}", stats["warning"])
             return ToolResult(
                 True,
                 content=payload,
@@ -673,7 +666,6 @@ def _trace_summary(dispatch, started, progress=None):
                     "emits",
                     "last_emit_original_bytes",
                     "last_emit_truncated",
-                    "warning",
                 )
                 if key in progress
             }

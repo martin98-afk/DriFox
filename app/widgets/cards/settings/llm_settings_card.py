@@ -2244,6 +2244,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     # 类级默认值必需：门控方用 hasattr 探测协议，实例属性首次赋值前 hasattr 为 False，
     # 会导致隐藏门控失效（2026-10-10 实测 gcc 门控因此未生效，226ms 白付）。
     _theme_needs_refresh: bool = False
+    # 整窗显示模式（系统设置覆盖整个窗口）的类级默认
+    _fullwindow_mode: bool = False
+    _NAV_WIDTH_MIN = 180
+    _NAV_WIDTH_MAX = 208
+    _FULLWINDOW_NAV_WIDTH = 240
     # 插件分区指纹的类级默认：`__new__` 造的桩（测试 fixture）不跑 __init__，
     # QObject 未初始化时读实例属性会抛 RuntimeError 而非 AttributeError → 必须给默认值
     _plugin_cards_sig: tuple | None = None
@@ -2289,6 +2294,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         # 左侧导航 + 右侧分页：分区归属见 _setup_content
         self._current_tab = "personal"
+        self._fullwindow_mode = False
         self._nav_frame = None  # _build_side_nav 中创建
         # 插件设置分区指纹：清单未变时跳过「销毁 + 重建」整片插件卡
         # （历史上每次打开设置面板都无条件重建，见 rebuild_plugin_cards）
@@ -2333,6 +2339,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         body_layout = QHBoxLayout(body)
         body_layout.setContentsMargins(8, 4, 12, 8)
         body_layout.setSpacing(18)
+        self._body_layout = body_layout
         body_layout.addWidget(self._build_side_nav())
 
         self._pages_stack = QStackedWidget(self)
@@ -4525,6 +4532,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         outer = QVBoxLayout(nav)
         outer.setContentsMargins(9, 9, 9, 4)
         outer.setSpacing(5)
+        self._nav_title = QLabel("系统设置", nav)
+        self._nav_title.setObjectName("settingsNavTitle")
+        self._nav_title.setVisible(False)
+        outer.addWidget(self._nav_title)
         self._nav_search = SearchLineEdit(nav)
         self._nav_search.setPlaceholderText("搜索设置")
         self._nav_search.setAccessibleName("查找设置页面")
@@ -4586,9 +4597,24 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._nav_scroll = scroll
         self._apply_page_surface(scroll)
         outer.addWidget(scroll)
+        self._nav_back_btn = QToolButton(nav)
+        self._nav_back_btn.setObjectName("settingsNavBackBtn")
+        self._nav_back_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._nav_back_btn.setIcon(AppIcon.RETURN.qicon())
+        self._nav_back_btn.setIconSize(QSize(16, 16))
+        self._nav_back_btn.setText("返回对话")
+        self._nav_back_btn.setToolTip("返回对话")
+        self._nav_back_btn.setAccessibleName("返回对话")
+        self._nav_back_btn.setFixedHeight(36)
+        self._nav_back_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._nav_back_btn.setCursor(Qt.PointingHandCursor)
+        self._nav_back_btn.setVisible(False)
+        self._nav_back_btn.clicked.connect(self._on_fullwindow_back_clicked)
+        outer.addWidget(self._nav_back_btn)
+        self._nav_outer_layout = outer
         # 宽度按最长项自适应（sizeHint 已含图标/文字/内边距，只补左侧指示条与外边距）
         widest = max((btn.sizeHint().width() for btn in self._nav_buttons.values()), default=150)
-        nav.setFixedWidth(max(180, min(208, widest + 20)))
+        nav.setFixedWidth(self._nav_target_width(widest))
         self._nav_full_width = nav.width()  # 全宽模式收起/展开动画的目标宽度
         self._nav_frame = nav
         # 供动态插件 tab 按钮插入（_sync_plugin_tabs）
@@ -4726,6 +4752,142 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """仅内置插件页独占全宽；插件注册大 tab 保持导航可见（用户反馈 2026-11-08）"""
         return tab_id == "plugins"
 
+    def _nav_target_width(self, widest: int) -> int:
+        """导航栏宽度：整窗模式放宽到 240px 起，其余保持原自适应区间。"""
+        if self.__dict__.get("_fullwindow_mode", False):
+            return max(self._FULLWINDOW_NAV_WIDTH, min(280, widest + 24))
+        return max(self._NAV_WIDTH_MIN, min(self._NAV_WIDTH_MAX, widest + 20))
+
+    def set_fullwindow_mode(self, enabled: bool) -> None:
+        """切换整窗显示模式：隐藏卡片头部，导航常驻，左下角显示返回按钮。"""
+        enabled = bool(enabled)
+        if bool(self.__dict__.get("_fullwindow_mode", False)) == enabled:
+            return
+        self._fullwindow_mode = enabled
+        try:
+            self._apply_fullwindow_mode(enabled)
+        except RuntimeError:
+            pass  # __new__ 桩 / 对象销毁中
+
+    def _apply_fullwindow_mode(self, enabled: bool) -> None:
+        from app.utils.design_tokens import set_style_sheet_if_changed
+
+        layout = self.layout()
+        body_layout = self.__dict__.get("_body_layout")
+        nav_outer = self.__dict__.get("_nav_outer_layout")
+        bar_layout = self.__dict__.get("_bar_layout")
+        scroll_area = self.__dict__.get("scroll_area")
+        nav_frame = self.__dict__.get("_nav_frame")
+        nav_title = self.__dict__.get("_nav_title")
+        nav_back = self.__dict__.get("_nav_back_btn")
+        page_title = self.__dict__.get("_page_title")
+        header_widgets = [
+            w
+            for w in (
+                self.__dict__.get("icon_label"),
+                self.__dict__.get("title_label"),
+                self.__dict__.get("close_btn"),
+            )
+            if w is not None
+        ]
+        if enabled:
+            if "_fullwindow_snapshot" not in self.__dict__:
+                self._fullwindow_snapshot = {
+                    "main_margins": layout.contentsMargins() if layout is not None else None,
+                    "main_spacing": layout.spacing() if layout is not None else None,
+                    "body_margins": body_layout.contentsMargins() if body_layout is not None else None,
+                    "body_spacing": body_layout.spacing() if body_layout is not None else None,
+                    "nav_margins": nav_outer.contentsMargins() if nav_outer is not None else None,
+                    "bar_margins": bar_layout.contentsMargins() if bar_layout is not None else None,
+                    "header_hidden": [(w, w.isHidden()) for w in header_widgets],
+                    "scroll_frame": scroll_area.frameShape() if scroll_area is not None else None,
+                    "scroll_vpolicy": scroll_area.verticalScrollBarPolicy() if scroll_area is not None else None,
+                }
+            for w in header_widgets:
+                w.setVisible(False)
+            if layout is not None:
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.setSpacing(0)
+            if body_layout is not None:
+                body_layout.setContentsMargins(0, 0, 0, 0)
+                body_layout.setSpacing(0)
+            if nav_outer is not None:
+                # 顶部给窗口标题栏/交通灯留位，底部放返回按钮
+                nav_outer.setContentsMargins(10, 46, 10, 12)
+            if bar_layout is not None:
+                bar_layout.setContentsMargins(22, 14, 22, 10)
+            if scroll_area is not None:
+                scroll_area.setFrameShape(QFrame.NoFrame)
+                scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            if nav_title is not None:
+                nav_title.setVisible(True)
+            if nav_back is not None:
+                nav_back.setVisible(True)
+            back = self.__dict__.get("_back_btn")
+            if back is not None:
+                back.setVisible(False)
+        else:
+            snapshot = self.__dict__.pop("_fullwindow_snapshot", None) or {}
+            for w, was_hidden in snapshot.get("header_hidden", []):
+                try:
+                    w.setVisible(not was_hidden)
+                except RuntimeError:
+                    pass
+            if layout is not None and snapshot.get("main_margins") is not None:
+                layout.setContentsMargins(snapshot["main_margins"])
+                if snapshot.get("main_spacing") is not None:
+                    layout.setSpacing(snapshot["main_spacing"])
+            if body_layout is not None and snapshot.get("body_margins") is not None:
+                body_layout.setContentsMargins(snapshot["body_margins"])
+                if snapshot.get("body_spacing") is not None:
+                    body_layout.setSpacing(snapshot["body_spacing"])
+            if nav_outer is not None and snapshot.get("nav_margins") is not None:
+                nav_outer.setContentsMargins(snapshot["nav_margins"])
+            if bar_layout is not None and snapshot.get("bar_margins") is not None:
+                bar_layout.setContentsMargins(snapshot["bar_margins"])
+            if scroll_area is not None:
+                if snapshot.get("scroll_frame") is not None:
+                    scroll_area.setFrameShape(snapshot["scroll_frame"])
+                if snapshot.get("scroll_vpolicy") is not None:
+                    scroll_area.setVerticalScrollBarPolicy(snapshot["scroll_vpolicy"])
+            if nav_title is not None:
+                nav_title.setVisible(False)
+            if nav_back is not None:
+                nav_back.setVisible(False)
+        if nav_frame is not None:
+            set_style_sheet_if_changed(nav_frame, self._nav_frame_style())
+        if page_title is not None:
+            set_style_sheet_if_changed(page_title, self._page_title_style(enabled))
+        if nav_frame is not None:
+            widest = max(
+                (btn.sizeHint().width() for btn in self.__dict__.get("_nav_buttons", {}).values()),
+                default=150,
+            )
+            width = self._nav_target_width(widest)
+            self._nav_full_width = width
+            nav_frame.setFixedWidth(width)
+        self._refresh_nav_back_icon()
+        self._update_content_height_lock()
+        self._apply_fullwidth_mode(self.__dict__.get("_current_tab", "personal"))
+        if enabled:
+            lock = self.__dict__.get("_content_height_lock")
+            if lock is not None:
+                QTimer.singleShot(0, lock._apply)
+
+    def _on_fullwindow_back_clicked(self) -> None:
+        if self.__dict__.get("_fullwindow_mode", False):
+            self._on_close()
+
+    def _update_content_height_lock(self, full_tab_lock: bool = False) -> None:
+        lock = self.__dict__.get("_content_height_lock")
+        if lock is None:
+            return
+        want = bool(self.__dict__.get("_fullwindow_mode", False)) or bool(full_tab_lock)
+        if want:
+            lock.enable()
+        else:
+            lock.disable()
+
     def _apply_fullwidth_mode(self, tab_id: str) -> None:
         """按当前页收起/恢复左导航、顶部条与返回按钮
 
@@ -4733,7 +4895,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         属性访问包 RuntimeError：__new__ 桩（测试 fixture）的 QObject 未初始化，
         读未定义属性抛 RuntimeError 而非 AttributeError，getattr 默认值救不了。
         """
-        full = self._is_fullwidth_tab(tab_id)
+        full = self._is_fullwidth_tab(tab_id) and not self.__dict__.get("_fullwindow_mode", False)
         try:
             page = self.__dict__.get("pluginSettingsPage")
             bar = self.__dict__.get("_page_bar")
@@ -4747,12 +4909,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 page.set_list_visible(True)
             else:
                 self._release_page_bar()
-            lock = self.__dict__.get("_content_height_lock")
-            if lock is not None:
-                if full and page is not None:
-                    lock.enable()
-                else:
-                    lock.disable()
+                # 整窗模式左侧导航常驻，插件页保留自己的列表栏做两栏浏览
+                if self.__dict__.get("_fullwindow_mode", False) and page is not None:
+                    page.set_list_visible(True)
+            self._update_content_height_lock(bool(full and page is not None))
             self._set_nav_collapsed(full, animate=full)
             back = getattr(self, "_back_btn", None)
             if back is not None:
@@ -4786,6 +4946,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _exit_fullwidth_mode(self) -> None:
         """恢复导航并保留当前插件表单。"""
         try:
+            if self.__dict__.get("_fullwindow_mode", False):
+                return
             current = getattr(self, "_current_tab", None)
             self._release_page_bar()
             self._set_nav_collapsed(False, animate=current == "plugins")
@@ -4955,7 +5117,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         nav_frame = getattr(self, "_nav_frame", None)
         if nav_frame is not None and self._nav_buttons:
             widest = max(b.sizeHint().width() for b in self._nav_buttons.values())
-            nav_frame.setFixedWidth(max(180, min(208, widest + 20)))
+            nav_frame.setFixedWidth(self._nav_target_width(widest))
             self._nav_full_width = nav_frame.width()
         if "_nav_search" in self.__dict__:
             self._filter_nav()
@@ -5108,14 +5270,77 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """
         inactive = self._nav_btn_style(False).replace("QToolButton", "QToolButton#settingsNavBtn")
         active = self._nav_btn_style(True).replace("QToolButton", 'QToolButton#settingsNavBtn[active="true"]')
+        fullwindow = bool(self.__dict__.get("_fullwindow_mode", False))
+        nav_bg = Colors.TOOLBAR_BG if fullwindow else "transparent"
         return f"""
             QFrame#settingsSideNav {{
-                background: transparent;
+                background: {nav_bg};
                 border-right: 1px solid {Colors.DIVIDER_COLOR};
             }}
+            QLabel#settingsNavTitle {{
+                color: {Colors.TEXT_PRIMARY};
+                {font_size_css(16)}
+                font-weight: 600;
+                padding: 0 4px;
+                background: transparent;
+                {get_font_family_css()}
+            }}
+            {self._nav_back_btn_style()}
             {inactive}
             {active}
         """
+
+    @staticmethod
+    def _nav_back_btn_style() -> str:
+        return f"""
+            QToolButton#settingsNavBackBtn {{
+                color: {Colors.TEXT_ACCENT};
+                {font_size_css(13)}
+                font-weight: 600;
+                padding: 0 11px;
+                border: 1px solid {Colors.BORDER_ACCENT};
+                border-radius: 9px;
+                text-align: left;
+                background-color: {Colors.CARD_BG_SOLID};
+                {get_font_family_css()}
+            }}
+            QToolButton#settingsNavBackBtn:hover {{
+                background-color: {Colors.HOVER_BG};
+                border-color: {Colors.TEXT_ACCENT};
+            }}
+            QToolButton#settingsNavBackBtn:focus {{
+                outline: none;
+            }}
+        """
+
+    @staticmethod
+    def _accent_tinted_icon(icon) -> QIcon:
+        """返回按钮图标染成主题强调色（QSS color 不影响 FluentIcon 绘制色）。"""
+        from app.utils.design_tokens import qcolor_from_token
+        from PyQt5.QtGui import QImage, QPixmap
+
+        color = qcolor_from_token(Colors.TEXT_ACCENT)
+        out = QIcon()
+        for size in (16, 32, 48):
+            pm = icon.pixmap(size, size)
+            if pm.isNull():
+                continue
+            img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+            painter = QPainter(img)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            painter.fillRect(img.rect(), color)
+            painter.end()
+            out.addPixmap(QPixmap.fromImage(img))
+        return out
+
+    def _refresh_nav_back_icon(self) -> None:
+        btn = self.__dict__.get("_nav_back_btn")
+        if btn is None:
+            return
+        try:
+            btn.setIcon(self._accent_tinted_icon(AppIcon.RETURN.qicon()))
+        except RuntimeError:
+            pass
 
     @staticmethod
     def _back_btn_style() -> str:
@@ -5140,8 +5365,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """
 
     @staticmethod
-    def _page_title_style() -> str:
-        return f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(19)} font-weight: 600;"
+    def _page_title_style(fullwindow: bool = False) -> str:
+        size = 22 if fullwindow else 19
+        weight = 700 if fullwindow else 600
+        return f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(size)} font-weight: {weight};"
 
     @staticmethod
     def _nav_group_style() -> str:
@@ -5235,9 +5462,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             set_style_sheet_if_changed(self._nav_search, self._nav_search_style())
         _back_btn = getattr(self, "_back_btn", None)
         if "_page_title" in self.__dict__:
-            set_style_sheet_if_changed(self._page_title, self._page_title_style())
+            set_style_sheet_if_changed(
+                self._page_title,
+                self._page_title_style(bool(self.__dict__.get("_fullwindow_mode", False))),
+            )
         if _back_btn is not None:
             set_style_sheet_if_changed(_back_btn, self._back_btn_style())
+        self._refresh_nav_back_icon()
         _nav_group_css = self._nav_group_style()
         for label in getattr(self, "_nav_group_labels", []):
             set_style_sheet_if_changed(label, _nav_group_css)
@@ -5558,6 +5789,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 parent=bar_parent,
             ).show()
 
+    def paintEvent(self, event):  # noqa: N802
+        if self.__dict__.get("_fullwindow_mode", False):
+            from app.utils.design_tokens import _rgba_to_qcolor
+
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), _rgba_to_qcolor(Colors.CONTENT_BG))
+            return
+        super().paintEvent(event)
+
     def showEvent(self, event):
         # [T22] 隐藏期主题切换补刷：main_widget 5a 门控把不可见期的主题刷新
         # 置脏跳过（0.7s 级重型卡白刷），显示时在此自愈。scope 含 font 时门控
@@ -5571,7 +5811,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         # 后者会连带全量加载智能体 + 启动文件监听，实测约 330ms）
         self._ensure_hot_reload_connected()
         # 重新打开设置卡时恢复正常导航（全宽模式不跨开关保留，分页不动）
-        self._exit_fullwidth_mode()
+        if self.__dict__.get("_fullwindow_mode", False):
+            self._apply_fullwidth_mode(self.__dict__.get("_current_tab", "personal"))
+        else:
+            self._exit_fullwidth_mode()
         # 预热退场：原实现在 2.05s 内把 10 页全量建完（实测 +1105 控件、267ms
         # 构建），且无取消机制——用户关掉设置后 singleShot 照建不误。改为
         # 「停留够久才预热当前页 + 相邻页」，其余页首次进页才付（_ensure_page_ready）。

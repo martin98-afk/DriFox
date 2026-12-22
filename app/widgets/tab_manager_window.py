@@ -892,6 +892,30 @@ class _WorkbenchFrame(_ThemedPanel):
         return super().minimumSizeHint()
 
 
+class _SettingsFullWindowHost(QWidget):
+    """系统设置整窗宿主：铺满整个窗口（窗口控制浮层保持在上方）。"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("settingsFullWindowHost")
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(0)
+        self.setVisible(False)
+        if parent is not None:
+            parent.installEventFilter(self)
+
+    def sync_geometry(self) -> None:
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+
+    def eventFilter(self, obj, event):
+        if obj is self.parentWidget() and event.type() in (QEvent.Resize, QEvent.Show):
+            self.sync_geometry()
+        return super().eventFilter(obj, event)
+
+
 class _ContentStack(QWidget):
     """对话区覆盖层堆栈（叠放实现 + 方向性滑动切换）：覆盖层页首次 show 后永不 hide。
 
@@ -3657,6 +3681,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         self._workspace_page_host = WorkspacePageHost()
         self._workspace_page_host.attach_to(self)
+
+        # 整窗系统设置宿主：系统设置卡显示时铺满整个窗口
+        self._settings_fullwindow_host = _SettingsFullWindowHost(self)
+        self._settings_fullwindow_host.sync_geometry()
+        self._settings_fullwindow_active = False
+        self._settings_fullwindow_card = None
+        self._settings_fullwindow_sync_pending = False
         self._sync_plugin_titlebar_tabs()
 
     def _setup_signals(self):
@@ -4720,7 +4751,175 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._pending_slide_direction = 0
         return d if d != 0 else fallback
 
+    def _top_card_widget(self, card_id: str):
+        container = getattr(self, "_global_top_container", None)
+        cards = getattr(container, "_cards", None) if container is not None else None
+        if not isinstance(cards, dict):
+            return None
+        widget = cards.get(card_id)
+        if widget is None:
+            return None
+        try:
+            if _sip.isdeleted(widget):
+                return None
+        except Exception:
+            pass
+        return widget
+
+    def _settings_card_is_visible(self) -> bool:
+        widget = self._top_card_widget("settings")
+        if widget is None:
+            return False
+        try:
+            return not widget.isHidden()
+        except RuntimeError:
+            return False
+
+    def _any_top_card_visible(self) -> bool:
+        container = getattr(self, "_global_top_container", None)
+        cards = getattr(container, "_cards", None) if container is not None else None
+        if not isinstance(cards, dict):
+            return False
+        for widget in list(cards.values()):
+            try:
+                if not _sip.isdeleted(widget) and not widget.isHidden():
+                    return True
+            except RuntimeError:
+                continue
+        return False
+
+    def _schedule_settings_fullwindow_sync(self) -> None:
+        if self.__dict__.get("_settings_fullwindow_sync_pending", False):
+            return
+        self._settings_fullwindow_sync_pending = True
+        QTimer.singleShot(0, self._sync_settings_fullwindow_visibility)
+
+    def _sync_settings_fullwindow_visibility(self) -> None:
+        self._settings_fullwindow_sync_pending = False
+        want = self._settings_card_is_visible()
+        if want and not self.__dict__.get("_settings_fullwindow_active", False):
+            self._enter_settings_fullwindow()
+            self._apply_overlay_state(True)
+        elif not want and self.__dict__.get("_settings_fullwindow_active", False):
+            self._exit_settings_fullwindow()
+            self._apply_overlay_state(self._any_top_card_visible())
+
+    def _enter_settings_fullwindow(self) -> None:
+        host = getattr(self, "_settings_fullwindow_host", None)
+        card = self._top_card_widget("settings")
+        if host is None or card is None:
+            return
+        container = getattr(self, "_global_top_container", None)
+        self._settings_fullwindow_active = True
+        self._settings_fullwindow_card = card
+        try:
+            container_layout = getattr(container, "_layout", None)
+            if container_layout is not None and container_layout.indexOf(card) >= 0:
+                container_layout.removeWidget(card)
+        except Exception:
+            pass
+        try:
+            host._layout.addWidget(card)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[TabManager] 系统设置整窗宿主接管失败: {e}")
+            self._settings_fullwindow_active = False
+            self._settings_fullwindow_card = None
+            return
+        setter = getattr(card, "set_fullwindow_mode", None)
+        if callable(setter):
+            try:
+                setter(True)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[TabManager] 系统设置整窗模式切换失败: {e}")
+        host.sync_geometry()
+        host.show()
+        host.raise_()
+        try:
+            card.show()
+        except RuntimeError:
+            pass
+        tb = getattr(self, "titleBar", None)
+        if tb is not None:
+            tb_setter = getattr(tb, "set_fullwindow_mode", None)
+            if callable(tb_setter):
+                try:
+                    tb_setter(True)
+                except Exception:
+                    pass
+        self._clear_focus_outside_settings(card)
+        self._sync_window_controls_geometry()
+        if tb is not None:
+            tb.raise_()
+        QTimer.singleShot(0, self._sync_window_controls_geometry)
+
+    def _clear_focus_outside_settings(self, card) -> None:
+        focus = QApplication.focusWidget()
+        if focus is None:
+            return
+        try:
+            if focus is card or card.isAncestorOf(focus):
+                return
+            if focus.window() is self:
+                focus.clearFocus()
+        except RuntimeError:
+            pass
+
+    def _exit_settings_fullwindow(self) -> None:
+        if not self.__dict__.get("_settings_fullwindow_active", False):
+            return
+        self._settings_fullwindow_active = False
+        host = getattr(self, "_settings_fullwindow_host", None)
+        card = self.__dict__.get("_settings_fullwindow_card")
+        container = getattr(self, "_global_top_container", None)
+        self._settings_fullwindow_card = None
+        if host is not None:
+            host.hide()
+        if card is not None:
+            try:
+                deleted = _sip.isdeleted(card)
+            except Exception:
+                deleted = True
+            was_hidden = True
+            if not deleted:
+                try:
+                    was_hidden = card.isHidden()
+                except RuntimeError:
+                    deleted = True
+            if not deleted:
+                try:
+                    if host is not None and host._layout.indexOf(card) >= 0:
+                        host._layout.removeWidget(card)
+                    registered = (
+                        container is not None
+                        and getattr(container, "_cards", {}).get("settings") is card
+                    )
+                    if registered:
+                        container._layout.addWidget(card)
+                    card.setVisible(not was_hidden)
+                    setter = getattr(card, "set_fullwindow_mode", None)
+                    if callable(setter):
+                        setter(False)
+                except RuntimeError:
+                    pass
+        tb = getattr(self, "titleBar", None)
+        if tb is not None:
+            tb_setter = getattr(tb, "set_fullwindow_mode", None)
+            if callable(tb_setter):
+                try:
+                    tb_setter(False)
+                except Exception:
+                    pass
+        self._sync_window_controls_geometry()
+        if tb is not None:
+            tb.raise_()
+        QTimer.singleShot(0, self._sync_window_controls_geometry)
+
     def _on_overlay_state_changed(self, has_visible: bool):
+        """系统卡片覆盖层显隐切换：同步整窗设置后走覆盖层页面 0←→1。"""
+        self._sync_settings_fullwindow_visibility()
+        self._apply_overlay_state(has_visible)
+
+    def _apply_overlay_state(self, has_visible: bool):
         """系统卡片覆盖层显隐切换：QStackedWidget 页面 0←→1
 
         当 _global_top_container 报告有可见卡片时，切换到覆盖层页面（index 1），
@@ -4746,9 +4945,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     _top_c._apply_background_style()
                 except RuntimeError:
                     pass
-            self._content_stack.setCurrentIndex(1, direction=self._consume_slide_direction(fallback=1))
+            if self._content_stack.currentIndex() != 1:
+                self._content_stack.setCurrentIndex(1, direction=self._consume_slide_direction(fallback=1))
         else:
-            self._content_stack.setCurrentIndex(0, direction=self._consume_slide_direction(fallback=-1))
+            if self._content_stack.currentIndex() != 0:
+                self._content_stack.setCurrentIndex(0, direction=self._consume_slide_direction(fallback=-1))
             # 卡片关闭 → 布局恢复：延迟到下一事件循环（等 relayout 完成）再检测。
             # growth_required=False：overlay 挤压时窗口总宽未变，不适用相对增长
             # 条件（否则窗口没变宽永远不会自动展开），此处仅按绝对空间下限判断。
@@ -4778,6 +4979,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 仅处理全局对话区（GLOBAL_WINDOW_ID）作用域的 replace 卡片
         if payload.get("window_id") and payload.get("window_id") != GLOBAL_WINDOW_ID:
             return
+        # 顶栏全局卡切换时，延后一拍同步系统设置整窗宿主（同一 tick 内可能 hide→show 连发）
+        if card_id in KNOWN_GLOBAL_REPLACE_CARDS:
+            self._schedule_settings_fullwindow_sync()
 
         # 解析 replace 卡片与标题：full 浮动卡优先取注册标题，否则取已知全局卡标题
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
