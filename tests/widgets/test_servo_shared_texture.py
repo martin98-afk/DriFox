@@ -200,8 +200,9 @@ def test_paused_frame_drains_port_and_acks(surface_view):
     assert calls == [("receive", 100, 50), ("presented", {}), ("release", 42)]
 
 
-def test_resized_frame_scales_to_current_view(surface_view):
-    """拖拽 resize 中到达的旧尺寸帧：全页视图按当前控件尺寸缩放呈现，不再丢弃。"""
+def test_resized_frame_scales_to_current_view(surface_view, monkeypatch):
+    """非 Windows：拖拽 resize 中到达的旧尺寸帧按当前控件尺寸缩放呈现，不再丢弃。"""
+    monkeypatch.setattr(servo_view.sys, "platform", "darwin")
     view, calls = surface_view
     view._dispatch({"event": "surface_frame", "width": 99, "height": 50})
     assert calls == [
@@ -211,6 +212,14 @@ def test_resized_frame_scales_to_current_view(surface_view):
         ("display",),
         ("release", 42),
     ]
+
+
+def test_resized_frame_dropped_on_windows_angle(surface_view, monkeypatch):
+    """Windows ANGLE 的 glBlitFramebufferANGLE 不支持缩放 blit，旧尺寸帧丢弃等匹配帧。"""
+    monkeypatch.setattr(servo_view.sys, "platform", "win32")
+    view, calls = surface_view
+    view._dispatch({"event": "surface_frame", "width": 99, "height": 50})
+    assert calls == [("receive", 99, 50), ("presented", {}), ("release", 42)]
 
 
 def test_resized_frame_on_band_view_still_drains_port(surface_view):

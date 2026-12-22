@@ -1438,9 +1438,13 @@ class ServoView(QWidget):
 
         全页视图（``_paint_y == 0``、无分段切带）把旧帧按当前尺寸缩放铺满，
         拖动中内容即时跟随（时间列等右侧列不再等新帧才回位）；长卡片分段视图
-        的帧高随宽度变化，拉伸会错位，仍丢弃等匹配帧。
+        的帧高随宽度变化，拉伸会错位，仍丢弃等匹配帧。Windows 的 Qt ANGLE 是
+        ES2 上下文，glBlitFramebufferANGLE 不接受缩放 blit（GL_INVALID_OPERATION），
+        同样丢弃旧帧等下一张匹配尺寸的帧。
         """
         if self._paint_y or self.__dict__.get("_band_pending") is not None:
+            return False
+        if sys.platform == "win32":
             return False
         return width >= 16 and height >= 16
 
