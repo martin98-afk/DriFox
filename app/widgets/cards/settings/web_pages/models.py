@@ -3,7 +3,7 @@
 
 对齐 codefox 的单页供应商配置：
 - 左栏「该服务的模型」= 服务商返回/已知模型，勾选即绑定；顶部支持全选/获取列表/搜索；
-- 右栏「模型配置」= 已绑定模型（顺序即绑定/保存顺序），启停、移除、上下移动；
+- 右栏「模型配置」= 已绑定模型（顺序即绑定/保存顺序），启停、移除、按住六点柄拖动排序；
 - 每行可展开「高级」：上下文 / 最大输出 / 支持思考 / 思考参数 / 思考强度 /
   支持图片 / 接口入口，写回 DriFox 现有模型能力声明（LLM.ModelOverrides）。
 """
@@ -170,9 +170,6 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     gap: 2px;
     flex: 1 1 auto;
     min-height: 40px;
-    max-height: 300px;
-    overflow-y: auto;
-    overscroll-behavior: contain;
     padding: 1px;
 }
 .mw-empty {
@@ -269,34 +266,35 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .mw-add-row .action.small { min-height: 30px; padding: 0 11px; font-size: .8em; }
 .mw-pane-head .action.small { min-height: 26px; padding: 0 9px; font-size: .78em; }
 .mw-chosen-row {
-    border-radius: 7px;
-    background: var(--hover);
-    border: 1px solid transparent;
+    border-radius: 9px;
+    background: var(--sunken);
+    border: 1px solid var(--border);
+    transition: border-color .15s, background .15s;
 }
-.mw-chosen-row[data-enabled="false"] .mw-model-id { color: var(--text-muted); }
-.mw-chosen-row[data-enabled="false"] .model-badge { opacity: .65; }
 .mw-chosen-head {
     display: flex;
     align-items: center;
     gap: 5px;
     padding: 5px 6px;
 }
-.mw-move { flex: 0 0 auto; display: flex; flex-direction: column; gap: 1px; }
-.mw-move-btn {
+.mw-drag-handle {
+    flex: 0 0 auto;
     width: 18px;
-    height: 15px;
+    height: 26px;
     padding: 0;
     border: 0;
-    border-radius: 4px;
+    border-radius: 5px;
     background: transparent;
     color: var(--text-muted);
-    font: inherit;
-    font-size: .65em;
-    line-height: 1;
-    cursor: pointer;
+    cursor: grab;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
 }
-.mw-move-btn:hover:not([disabled]) { background: var(--selected); color: var(--text); }
-.mw-move-btn[disabled] { opacity: .28; cursor: default; }
+.mw-drag-handle svg { width: 14px; height: 14px; }
+.mw-drag-handle:hover { background: var(--selected); color: var(--text-secondary); }
+.mw-drag-handle:active { cursor: grabbing; }
 .mw-chosen-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .mw-chosen-name-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .mw-chosen-name-line .mw-model-id { font-weight: 600; }
@@ -314,9 +312,6 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .model-badge-think { background: rgba(243, 156, 18, .16); color: #d68910; }
 .model-badge-effort { background: rgba(155, 89, 182, .16); color: #8e44ad; }
 .model-badge-vision { background: rgba(0, 120, 212, .14); color: #0078d4; }
-.mw-switch.switch { width: 36px; height: 22px; border-radius: 11px; }
-.mw-switch.switch::after { width: 16px; height: 16px; top: 3px; left: 3px; }
-.mw-switch.switch[aria-checked="true"]::after { transform: translateX(14px); }
 .mw-adv-toggle {
     flex: 0 0 auto;
     min-height: 22px;
@@ -333,7 +328,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     color: var(--text);
     border-color: var(--border);
 }
-.mw-adv-toggle:focus-visible, .mw-move-btn:focus-visible, .mw-icon-btn:focus-visible, .mw-adv-chip:focus-visible {
+.mw-adv-toggle:focus-visible, .mw-drag-handle:focus-visible, .mw-icon-btn:focus-visible, .mw-adv-chip:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
 }
@@ -362,22 +357,31 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     font-size: .82em;
 }
 .mw-adv[hidden] { display: none; }
-.mw-adv-section { display: flex; flex-direction: column; gap: 7px; padding: 8px 0; min-width: 0; }
+.mw-adv-section {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 8px 0;
+    min-width: 0;
+}
 .mw-adv-section + .mw-adv-section { border-top: 1px solid var(--border); }
 .mw-adv-section:last-child { padding-bottom: 2px; }
-.mw-adv-heading { color: var(--text); font-size: .82em; font-weight: 600; }
-.mw-adv-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mw-adv-heading { flex: 0 0 100%; color: var(--text); font-size: .82em; font-weight: 600; }
+.mw-adv-field { flex: 1 1 calc(50% - 5px); min-width: 150px; display: flex; flex-direction: column; gap: 4px; }
 .mw-adv-label { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; color: var(--text-secondary); font-size: .86em; }
 .mw-auto-hint { color: var(--text-muted); font-size: .82em; }
 .mw-adv-input-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .mw-adv-input {
-    flex: 0 1 130px;
+    flex: 0 0 auto;
+    width: 130px;
+    max-width: 100%;
     min-width: 70px;
     height: 28px;
     padding: 0 8px;
     font-size: .9em;
 }
-.mw-adv .dropdown { flex: 0 1 190px; min-width: 110px; }
+.mw-adv-input-row .mw-adv-input { flex: 0 1 130px; width: auto; }
+.mw-adv .dropdown { flex: 0 0 auto; width: 190px; max-width: 100%; min-width: 110px; }
 .mw-adv .dropdown .select { width: 100%; min-height: 28px; padding: 0 26px 0 8px; font-size: .86em; }
 .mw-adv .dropdown .menu { max-height: 190px; font-size: .86em; }
 .mw-chips { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -401,7 +405,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 @media (max-width: 760px) {
     .mw-panes { flex-direction: column; }
     .mw-discovery { max-width: 130px; }
-    .mw-list { max-height: 240px; }
+
 }
 mark.hl {
     padding: 0 1px;
@@ -426,6 +430,7 @@ const MW_MAX_PRESETS = [
     { label: "128k", tokens: 128000 },
     { label: "384Ki", tokens: 393216 },
 ];
+
 
 function mwLocalSelect(options, value, onChange, ariaLabel) {
     const wrap = el("div", "dropdown");
@@ -612,8 +617,9 @@ function makeModels(row) {
         const adv = item.adv || {};
         return {
             name: item.name,
-            context: parsePositiveInt(adv.context),
-            max_output: parsePositiveInt(adv.max_output),
+            // 未手动固定的上下文/最大输出跟随目录：回传 null 清除声明，不把默认值误写成固定值
+            context: adv.context_pinned === true ? parsePositiveInt(adv.context) : null,
+            max_output: adv.max_output_pinned === true ? parsePositiveInt(adv.max_output) : null,
             vision: adv.vision === true || adv.vision === false ? adv.vision : null,
             thinking: adv.thinking === true || adv.thinking === false ? adv.thinking : null,
             thinking_param: adv.thinking_param || "",
@@ -701,7 +707,7 @@ function makeModels(row) {
                 chosen = chosen.filter((it) => !drop.has(it.name));
             } else {
                 for (const it of visibleAvailable) {
-                    if (!chosen.some((c) => c.name === it.name)) chosen.push(Object.assign({}, it, { enabled: true }));
+                    if (!chosen.some((c) => c.name === it.name)) chosen.push(Object.assign({}, it));
                 }
             }
             render();
@@ -797,7 +803,7 @@ function makeModels(row) {
         } else {
             for (const name of value.split(/[,，]+/).map((s) => s.trim()).filter(Boolean)) {
                 if (!chosen.some((c) => c.name === name)) {
-                    chosen.push({ name, meta: "", badges: [], enabled: true, adv: {} });
+                    chosen.push({ name, meta: "", badges: [], adv: {} });
                 }
             }
             render();
@@ -857,7 +863,7 @@ function makeModels(row) {
             chosen.splice(idx, 1);
         } else {
             const src = available.find((it) => it.name === name) || { name };
-            chosen.push(Object.assign({ enabled: true, meta: "", badges: [], adv: {} }, src));
+            chosen.push(Object.assign({ meta: "", badges: [], adv: {} }, src));
         }
         render();
     }
@@ -869,24 +875,48 @@ function makeModels(row) {
         chosen = chosen.filter((it) => it.name !== name);
         render();
     }
-    function sendMove(name, delta) {
-        if (bridge) {
-            bridge.invoke("pe:model:move:" + JSON.stringify({ name, delta }));
-            return;
-        }
-        const idx = chosen.findIndex((it) => it.name === name);
-        if (idx < 0) return;
-        const target = Math.max(0, Math.min(chosen.length - 1, idx + delta));
-        if (target === idx) return;
-        const [item] = chosen.splice(idx, 1);
-        chosen.splice(target, 0, item);
-        render();
+    // 系统级拖拽排序：与工作台起始页共用浮起/占位槽/FLIP 补位视觉
+    if (window.WebDragSort && window.WebDragSort.attach) {
+        window.WebDragSort.attach(chosenList, {
+            itemSelector: ".mw-chosen-row",
+            handleSelector: ".mw-drag-handle",
+            onReorder: function (info) {
+                const row = info.row;
+                const name = (row && row.dataset && row.dataset.model) || "";
+                if (!name) return;
+                const order = info.order || [];
+                const idx = order.indexOf(row);
+                const nextRow = idx >= 0 ? order[idx + 1] : null;
+                const prevRow = idx >= 0 ? order[idx - 1] : null;
+                let target = "";
+                let before = true;
+                if (nextRow && nextRow.dataset && nextRow.dataset.model) {
+                    target = nextRow.dataset.model;
+                    before = true;
+                } else if (prevRow && prevRow.dataset && prevRow.dataset.model) {
+                    target = prevRow.dataset.model;
+                    before = false;
+                }
+                flushAllAdv();
+                if (bridge) {
+                    bridge.invoke("pe:model:move:" + JSON.stringify({ name: name, target: target, before: before }));
+                    return;
+                }
+                const from = chosen.findIndex((it) => it.name === name);
+                if (from < 0) return;
+                const moved = chosen.splice(from, 1)[0];
+                if (target) {
+                    const targetIdx = chosen.findIndex((it) => it.name === target);
+                    if (targetIdx >= 0) chosen.splice(before ? targetIdx : targetIdx + 1, 0, moved);
+                    else chosen.push(moved);
+                } else {
+                    chosen.push(moved);
+                }
+                render();
+            },
+        });
     }
-    function sendEnabled(item, enabled) {
-        if (bridge) {
-            bridge.invoke("pe:model:enabled:" + JSON.stringify({ name: item.name, enabled }));
-        }
-    }
+
 
     function buildAdvBody(item) {
         const adv = item.adv || (item.adv = {});
@@ -921,7 +951,12 @@ function makeModels(row) {
             return field;
         }
         function limitField(labelText, autoText, key, presets) {
-            const field = fieldWrap(labelText, autoText);
+            const field = el("div", "mw-adv-field");
+            const label = el("div", "mw-adv-label");
+            label.appendChild(el("span", null, labelText));
+            const hint = el("span", "mw-auto-hint", "");
+            label.appendChild(hint);
+            field.appendChild(label);
             const row = el("div", "mw-adv-input-row");
             const input = el("input", "input mw-adv-input");
             input.type = "text";
@@ -929,6 +964,13 @@ function makeModels(row) {
             input.spellcheck = false;
             input.setAttribute("aria-label", labelText);
             input.value = adv[key] != null && adv[key] !== "" ? String(adv[key]) : "";
+            const pinsKey = key === "context" ? "context_pinned" : "max_output_pinned";
+            if (adv[pinsKey] === undefined) adv[pinsKey] = false;
+            const autoRaw = key === "context" ? (auto.context_raw != null ? auto.context_raw : "") : (auto.max_output_raw != null ? auto.max_output_raw : "");
+            const updateHint = () => {
+                const cat = auto[key];
+                hint.textContent = (adv[pinsKey] ? "自定义" : "跟随目录") + (cat ? " · " + cat : "");
+            };
             const chips = el("div", "mw-chips");
             const chipBtns = [];
             const syncChips = () => {
@@ -944,7 +986,9 @@ function makeModels(row) {
                 chip.title = String(preset.tokens) + " tokens";
                 chip.addEventListener("click", () => {
                     adv[key] = preset.tokens;
+                    adv[pinsKey] = true;
                     input.value = String(preset.tokens);
+                    updateHint();
                     syncChips();
                     queueAdv(item, true);
                 });
@@ -953,14 +997,26 @@ function makeModels(row) {
             }
             input.addEventListener("input", () => {
                 adv[key] = input.value;
+                adv[pinsKey] = input.value.trim() !== "";
+                updateHint();
                 syncChips();
                 queueAdv(item);
             });
             input.addEventListener("change", () => {
-                adv[key] = input.value;
+                const text = input.value.trim();
+                if (!text && autoRaw !== "" && autoRaw != null) {
+                    adv[key] = autoRaw;
+                    adv[pinsKey] = false;
+                    input.value = String(autoRaw);
+                } else {
+                    adv[key] = text;
+                    adv[pinsKey] = text !== "";
+                }
+                updateHint();
                 syncChips();
                 queueAdv(item, true);
             });
+            updateHint();
             syncChips();
             row.appendChild(input);
             row.appendChild(chips);
@@ -1132,36 +1188,16 @@ function makeModels(row) {
         const availNames = availableNameSet();
 
         visible.forEach((item) => {
-            const idx = chosen.indexOf(item);
             const line = el("div", "mw-chosen-row");
             line.dataset.model = item.name;
-            line.dataset.enabled = item.enabled ? "true" : "false";
 
             const head = el("div", "mw-chosen-head");
-            const moveWrap = el("div", "mw-move");
-            const up = el("button", "mw-move-btn", "▲");
-            up.type = "button";
-            up.title = "上移";
-            up.setAttribute("aria-label", "上移 " + item.name);
-            up.disabled = idx <= 0;
-            up.addEventListener("click", (e) => {
-                e.stopPropagation();
-                flushAllAdv();
-                sendMove(item.name, -1);
-            });
-            const down = el("button", "mw-move-btn", "▼");
-            down.type = "button";
-            down.title = "下移";
-            down.setAttribute("aria-label", "下移 " + item.name);
-            down.disabled = idx >= chosen.length - 1;
-            down.addEventListener("click", (e) => {
-                e.stopPropagation();
-                flushAllAdv();
-                sendMove(item.name, 1);
-            });
-            moveWrap.appendChild(up);
-            moveWrap.appendChild(down);
-            head.appendChild(moveWrap);
+            const dragHandle = el("button", "mw-drag-handle");
+            dragHandle.type = "button";
+            dragHandle.title = "拖动排序";
+            dragHandle.innerHTML = (window.WebDragSort && window.WebDragSort.gripSvg) || "";
+            dragHandle.setAttribute("aria-label", "拖动排序 " + item.name);
+            head.appendChild(dragHandle);
 
             const copy = el("div", "mw-chosen-copy");
             const nameLine = el("div", "mw-chosen-name-line");
@@ -1184,23 +1220,6 @@ function makeModels(row) {
             copy.appendChild(badges);
             head.appendChild(copy);
             rowRefs[item.name] = { meta, badges };
-
-            const sw = el("button", "switch mw-switch");
-            sw.type = "button";
-            sw.setAttribute("role", "switch");
-            sw.setAttribute("aria-checked", item.enabled ? "true" : "false");
-            sw.setAttribute("aria-label", "启用 " + item.name);
-            sw.title = item.enabled ? "已启用（点击停用）" : "已停用（点击启用）";
-            sw.addEventListener("click", (e) => {
-                e.stopPropagation();
-                const next = sw.getAttribute("aria-checked") !== "true";
-                sw.setAttribute("aria-checked", next ? "true" : "false");
-                sw.title = next ? "已启用（点击停用）" : "已停用（点击启用）";
-                item.enabled = next;
-                line.dataset.enabled = next ? "true" : "false";
-                sendEnabled(item, next);
-            });
-            head.appendChild(sw);
 
             const advBtn = el("button", "mw-adv-toggle", "高级");
             advBtn.type = "button";

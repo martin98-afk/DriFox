@@ -106,6 +106,7 @@ class _EmbeddedProviderSection:
         return {
             "title": title,
             "back_to": back_to,
+            "back_label": "返回供应商墙" if back_to == "wall" else "返回供应商",
             "sections": schema.get("sections", []),
             "values": form._values(),
         }
@@ -236,7 +237,6 @@ class ProviderEditWebCard(QWidget):
         if current_model and current_model not in models:
             models.append(current_model)
         self._models = [str(m) for m in models if m]
-        self._disabled = set(str(m) for m in (self.provider_info.get("模型关闭列表") or []))
 
         self._form = {
             "provider_type": self._provider_type,
@@ -420,7 +420,6 @@ class ProviderEditWebCard(QWidget):
             items.append(
                 {
                     "name": name,
-                    "enabled": name not in self._disabled,
                     "meta": self._model_meta(caps),
                     "prices": {
                         k: fmt(cost.get(k))
@@ -588,17 +587,29 @@ class ProviderEditWebCard(QWidget):
                 return "否"
             return "未知"
 
+        # 上下文窗口与最大输出：输入框始终显示有效值（用户声明优先，否则回填
+        # 模型目录自动值）；只有用户手动修改/点档位才固定成声明。
+        auto_context = self._positive_int(auto.get("context_limit"))
+        auto_max_output = self._positive_int(auto.get("max_output_tokens"))
+        declared_context = self._positive_int(declared.get("声明_上下文长度"))
+        declared_max_output = self._positive_int(declared.get("声明_最大输出"))
+        context_value = declared_context if declared_context is not None else auto_context
+        max_output_value = declared_max_output if declared_max_output is not None else auto_max_output
         return {
-            "context": declared.get("声明_上下文长度"),
-            "max_output": declared.get("声明_最大输出"),
+            "context": context_value if context_value is not None else "",
+            "context_pinned": declared_context is not None,
+            "max_output": max_output_value if max_output_value is not None else "",
+            "max_output_pinned": declared_max_output is not None,
             "vision": declared.get("声明_支持图像"),
             "thinking": declared.get("声明_支持思考"),
             "thinking_param": str(declared.get("声明_思考参数") or ""),
             "effort": effort_text,
             "protocol": protocol,
             "auto": {
-                "context": self._short_tokens(auto.get("context_limit")),
-                "max_output": self._short_tokens(auto.get("max_output_tokens")),
+                "context": self._short_tokens(auto_context),
+                "max_output": self._short_tokens(auto_max_output),
+                "context_raw": auto_context if auto_context is not None else "",
+                "max_output_raw": auto_max_output if auto_max_output is not None else "",
                 "vision": _yes_no(auto.get("supports_vision")),
                 "thinking": _yes_no(auto.get("supports_thinking")),
                 "thinking_param": str(auto.get("thinking_param") or "未知"),
@@ -631,8 +642,6 @@ class ProviderEditWebCard(QWidget):
         }
         for key, value in self._form["extra"].items():
             values[f"pe:extra:{key}"] = value
-        for name in self._models:
-            values[f"pe:model_on:{name}"] = name not in self._disabled
         return values
 
     def _write_value(self, key: str, value: str) -> None:
@@ -665,12 +674,6 @@ class ProviderEditWebCard(QWidget):
         if key.startswith("pe:extra:"):
             self._form["extra"][key.split(":", 2)[2]] = value
             return
-        if key.startswith("pe:model_on:"):
-            name = key.split(":", 2)[2]
-            if str(value).lower() == "true":
-                self._disabled.discard(name)
-            else:
-                self._disabled.add(name)
 
     def _on_provider_type_changed(self, name: str) -> None:
         """新建卡切换服务商：预填 URL / 能力 / 模型，并重建整页"""
@@ -692,7 +695,6 @@ class ProviderEditWebCard(QWidget):
         if default_model and default_model not in models:
             models.append(default_model)
         self._models = [str(m) for m in models if m]
-        self._disabled = set()
         self._caps_cache.clear()
         self._fetched_models = []
         self._filtered_out_models = []
@@ -720,8 +722,6 @@ class ProviderEditWebCard(QWidget):
             self._toggle_model_binding(self._action_json(action, "pe:model:bind:"))
         elif action.startswith("pe:model:batchbind:"):
             self._batch_bind_payload(self._action_json(action, "pe:model:batchbind:"))
-        elif action.startswith("pe:model:enabled:"):
-            self._set_model_enabled_payload(self._action_json(action, "pe:model:enabled:"))
         elif action.startswith("pe:model:move:"):
             self._move_model_payload(self._action_json(action, "pe:model:move:"))
         elif action.startswith("pe:model:adv_flushed:"):
@@ -766,7 +766,6 @@ class ProviderEditWebCard(QWidget):
                 continue
             # 绑定顺序即保存顺序；新添加的自定义模型追加到末尾，不抢默认首项
             self._models.append(name)
-            self._disabled.discard(name)
             added += 1
         if added:
             self._refresh_models_js()
@@ -775,13 +774,11 @@ class ProviderEditWebCard(QWidget):
         if not isinstance(name, str) or name not in self._models:
             return
         self._models.remove(name)
-        self._disabled.discard(name)
         self._refresh_models_js()
 
     def _restore_model(self, name: str) -> None:
         if name and name not in self._models:
             self._models.append(name)
-            self._disabled.discard(name)
             self._refresh_models_js()
 
     def _toggle_model_binding(self, name) -> None:
@@ -791,7 +788,6 @@ class ProviderEditWebCard(QWidget):
             self._remove_model(name)
             return
         self._models.append(name)
-        self._disabled.discard(name)
         self._refresh_models_js()
 
     def _batch_bind_payload(self, payload) -> None:
@@ -807,34 +803,28 @@ class ProviderEditWebCard(QWidget):
                 name = str(raw or "")
                 if name and name not in self._models:
                     self._models.append(name)
-                    self._disabled.discard(name)
                     changed = True
         else:
             drop = {str(raw or "") for raw in names if str(raw or "")}
             before = len(self._models)
             self._models = [m for m in self._models if m not in drop]
-            for name in drop:
-                self._disabled.discard(name)
             changed = len(self._models) != before
         if changed:
             self._refresh_models_js()
-
-    def _set_model_enabled_payload(self, payload) -> None:
-        if not isinstance(payload, dict):
-            return
-        name = str(payload.get("name") or "")
-        if name not in self._models:
-            return
-        if bool(payload.get("enabled")):
-            self._disabled.discard(name)
-        else:
-            self._disabled.add(name)
 
     def _move_model_payload(self, payload) -> None:
         if not isinstance(payload, dict):
             return
         name = str(payload.get("name") or "")
         if name not in self._models:
+            return
+        target = str(payload.get("target") or "")
+        if target and target != name and target in self._models:
+            before = bool(payload.get("before", True))
+            self._models.remove(name)
+            target_idx = self._models.index(target)
+            self._models.insert(target_idx if before else target_idx + 1, name)
+            self._refresh_models_js()
             return
         try:
             delta = int(payload.get("delta") or 0)
@@ -936,18 +926,10 @@ class ProviderEditWebCard(QWidget):
             return
         if not op or not names:
             return
-        if op == "enable":
-            for n in names:
-                self._disabled.discard(n)
-        elif op == "disable":
-            for n in names:
-                if n in self._models:
-                    self._disabled.add(n)
-        elif op == "delete":
+        if op == "delete":
             for n in names:
                 if n in self._models:
                     self._models.remove(n)
-                self._disabled.discard(n)
         self._refresh_models_js()
 
     def _edit_caps(self, name: str) -> None:
@@ -1424,7 +1406,7 @@ class ProviderEditWebCard(QWidget):
             },
             old_info=self.provider_info,
             extra_fields=dict(self._form["extra"]),
-            disabled_models=[m for m in self._models if m in self._disabled],
+            disabled_models=[],
         )
 
         if plan["confirm_clear"]:
@@ -1447,6 +1429,13 @@ class ProviderEditWebCard(QWidget):
 
         self.provider_info = plan["payload"]
         self.saved.emit(self._provider_type, self.provider_info)
+
+    def refresh_after_catalog_update(self) -> None:
+        """模型目录缓存更新：清能力缓存并刷新行内模型能力展示。"""
+        if self._disposed:
+            return
+        self._caps_cache.clear()
+        self._refresh_models_js()
 
     def get_original_data(self) -> dict:
         return dict(self._original_info)

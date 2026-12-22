@@ -8087,36 +8087,60 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._settings_popup.llmProviderCard._refresh_items()
 
     def _on_add_provider_from_card(self):
-        """从模型选择浮层点击「添加」按钮 - 显示添加服务商卡片"""
+        """从模型选择浮层点击「新建供应商」 - 直达设置 › 供应商 › 供应商墙"""
         if self._model_selector_visible():
             self._model_selector_card.close()
+        from app.widgets.cards.global_card_controller import get_global_card_controller
+
+        cc = get_global_card_controller()
+        if cc is not None and hasattr(cc, "open_provider_workspace"):
+            cc.open_provider_workspace("wall")
+            return
         self._show_provider_add_card()
 
     def _on_configure_providers_from_card(self, display_name: str = ""):
-        """从模型选择卡片点供应商编辑入口 - 打开该服务商配置卡片
+        """从模型选择卡片点供应商编辑入口 - 直达该供应商的编辑页。
 
         display_name 是网页分组行的供应商显示名；映射不到时回退到当前选中的
-        服务商（一跳到位），再回退到设置卡片并展开服务商列表。
+        服务商（一跳到位），再回退到设置 › 供应商列表。
         """
-        # 隐藏模型选择浮层
         if self._model_selector_visible():
             self._model_selector_card.close()
 
         config_id = ""
         if display_name:
             config_id = getattr(self, "_display_to_config_id", {}).get(display_name, "")
-        current_provider = config_id or getattr(self, "_current_provider_name", "")
-        if current_provider and current_provider in self._valid_configs:
-            # 直接打开该服务商配置卡片（一跳到位）
-            self._show_provider_edit_card(current_provider, self._valid_configs[current_provider])
+            if not config_id:
+                for cid, info in (getattr(self, "_valid_configs", {}) or {}).items():
+                    if display_name in (
+                        info.get("name"),
+                        info.get("provider_name"),
+                        info.get("display_name"),
+                        info.get("config_id"),
+                    ):
+                        config_id = cid
+                        break
+        if not config_id:
+            current_provider = getattr(self, "_current_provider_name", "")
+            if current_provider in (getattr(self, "_valid_configs", {}) or {}):
+                config_id = current_provider
+        provider_info = (getattr(self, "_valid_configs", {}) or {}).get(config_id) if config_id else None
+
+        from app.widgets.cards.global_card_controller import get_global_card_controller
+
+        cc = get_global_card_controller()
+        if cc is not None and hasattr(cc, "open_provider_workspace"):
+            if config_id and provider_info is not None:
+                cc.open_provider_workspace("edit", config_id, provider_info)
+            else:
+                cc.open_provider_workspace("list")
             return
 
-        # 回退：未选中服务商时显示设置卡片并展开服务商下拉
-        # 显示设置卡片（通过 CardManager 保证生命周期一致性，触发容器展开）
+        if config_id and provider_info is not None:
+            self._show_provider_edit_card(config_id, provider_info)
+            return
         self._card_manager.show_card("settings", self._window_id)
-        # 滚动设置卡片内容到顶部
         QTimer.singleShot(100, self._scroll_settings_to_top)
-        # 展开服务商下拉
         QTimer.singleShot(200, lambda: self._expand_provider_list_card())
 
     def _scroll_settings_to_top(self):
@@ -9046,17 +9070,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             cc._on_provider_edit_closed()
 
     def _show_provider_add_card(self):
-        """（委托全局卡片控制器 GlobalCardController）
-
-        P1-7 起先开预置卡片墙（`_show_provider_picker_card`），由卡片墙决定
-        进「预置表单」还是「自定义表单」。
-        """
+        """打开设置 › 供应商页的供应商墙（统一 Web 页，不再弹独立 Qt 卡片）"""
         from app.widgets.cards.global_card_controller import get_global_card_controller
 
         cc = get_global_card_controller()
         if cc is not None:
-            cc._show_provider_picker_card()
-
+            if hasattr(cc, "open_provider_workspace"):
+                cc.open_provider_workspace("wall")
+            else:
+                cc._show_provider_picker_card()
     def _show_hook_add_card(self):
         """（委托全局卡片控制器 GlobalCardController）"""
         from app.widgets.cards.global_card_controller import get_global_card_controller
@@ -9090,13 +9112,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             cc._on_hook_edit_closed()
 
     def _show_provider_edit_card(self, config_id: str, provider_info: dict):
-        """（委托全局卡片控制器 GlobalCardController）"""
+        """打开设置 › 供应商 › 该供应商编辑页（统一 Web 页）"""
         from app.widgets.cards.global_card_controller import get_global_card_controller
 
         cc = get_global_card_controller()
         if cc is not None:
-            cc._show_provider_edit_card(config_id, provider_info)
-
+            if hasattr(cc, "open_provider_workspace"):
+                cc.open_provider_workspace("edit", config_id, provider_info)
+            else:
+                cc._show_provider_edit_card(config_id, provider_info)
     def _show_mcp_add_card(self):
         """（委托全局卡片控制器 GlobalCardController）"""
         from app.widgets.cards.global_card_controller import get_global_card_controller
@@ -13000,7 +13024,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         controller = get_global_card_controller()
         if controller is not None:
-            controller._show_provider_picker_card(return_to_settings=False)
+            if hasattr(controller, "open_provider_workspace"):
+                controller.open_provider_workspace("wall")
+            else:
+                controller._show_provider_picker_card(return_to_settings=False)
 
     def _update_first_run_progress(self):
         guide = self._first_run_guide

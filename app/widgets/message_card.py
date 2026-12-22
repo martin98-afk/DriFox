@@ -2411,6 +2411,7 @@ class MessageCard(SimpleCardWidget):
         self._attachment_text = None
         self._file_chips = []
         self._pending_previews = []
+        self._preview_image_sources = []
         self._image_strip = None
         self._thumbnail_jobs = set()
 
@@ -2553,7 +2554,9 @@ class MessageCard(SimpleCardWidget):
         """
         if not isinstance(paths, list):
             paths = []
-        if not plan_image_attachment_sources(paths, fallback_content):
+        plan = plan_image_attachment_sources(paths, fallback_content)
+        self._preview_image_sources = list(plan)
+        if not plan:
             return
         from app.widgets.attachment_thumbnails import AttachmentThumbnails
 
@@ -2615,7 +2618,7 @@ class MessageCard(SimpleCardWidget):
             pixmap.loadFromData(QByteArray.fromBase64(data_uri.split("base64,", 1)[-1].encode("ascii")))
         if pixmap.isNull():
             return
-        _show_image_preview(pixmap, parent=self.window())
+        _show_image_preview(pixmap, parent=self.window(), gallery_source=source or data_uri)
 
     def _ensure_user_viewer(self) -> None:
         """懒创建用户气泡 PlainTextViewer（修 #2）。
@@ -2997,7 +3000,7 @@ class MessageCard(SimpleCardWidget):
             return
         pixmap = _decode_image_url_to_pixmap(image_url)
         if pixmap is not None and not pixmap.isNull():
-            _show_image_preview(pixmap, parent=self.window())
+            _show_image_preview(pixmap, parent=self.window(), gallery_source=image_url)
             return
         if image_url.startswith(("http://", "https://")):
             _download_and_preview(image_url, self.window())

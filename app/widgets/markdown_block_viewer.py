@@ -2238,7 +2238,7 @@ class ToolResultWidget(QFrame):
 
         pixmap = QPixmap(path)
         if not pixmap.isNull():
-            _show_image_preview(pixmap, parent=self.window())
+            _show_image_preview(pixmap, parent=self.window(), gallery_source=path)
 
 
 class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):

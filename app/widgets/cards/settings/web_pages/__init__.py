@@ -6,6 +6,7 @@
 """
 
 from app.widgets.cards.settings.web_pages import base, hooks, mcp, models, personal, plugins, providers
+from app.widgets import web_drag_sort
 
 # 行类型 → 模块（同模块的多个类型只加载一次）
 PAGES = {
@@ -29,8 +30,8 @@ def build_document_parts(schema: dict) -> tuple:
     for section in schema.get("sections", []) or []:
         for row in section.get("rows", []) or []:
             types.add(row.get("type"))
-    styles = [base.STYLE]
-    scripts = [base.SCRIPT]
+    styles = [base.STYLE, web_drag_sort.STYLE]
+    scripts = [base.SCRIPT, web_drag_sort.SCRIPT]
     seen = {base.NAME}
     for row_type in sorted(t for t in types if t):
         module = PAGES.get(row_type)

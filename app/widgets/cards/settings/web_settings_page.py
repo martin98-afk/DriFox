@@ -30,7 +30,7 @@ import json
 import time
 from typing import Any, Callable
 
-from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QAbstractScrollArea, QVBoxLayout, QWidget
 from loguru import logger
@@ -303,6 +303,7 @@ class SettingsWebPage(QWidget):
     ``writers`` 把 key 映射到写配置回调，``actions`` 映射动作名到回调。
     """
 
+    documentLoaded = pyqtSignal(bool)
     _CHANNEL_OBJECT = "settings"
     _CONNECT_FUNCTION = "connectSettings"
     _VIEW_RETENTION_MS = 8000
@@ -542,6 +543,8 @@ class SettingsWebPage(QWidget):
         if self._pending_load:
             self._pending_load = False
             self.load()
+            return
+        self.documentLoaded.emit(bool(ok))
 
     def reload(self) -> None:
         """重载页面（结构变化后由宿主调用；主题刷新走 refresh_style）"""

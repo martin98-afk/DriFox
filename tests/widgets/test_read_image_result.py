@@ -99,7 +99,7 @@ def test_qt_preview_original(image_result, qtbot, monkeypatch):
     assert button.iconSize().width() == 176
     assert button.iconSize().height() == 99
     actual = []
-    monkeypatch.setattr(card_viewers, "_show_image_preview", lambda pix, parent: actual.append(pix.size()))
+    monkeypatch.setattr(card_viewers, "_show_image_preview", lambda pix, parent, **kw: actual.append(pix.size()))
     qtbot.mouseClick(button, Qt.LeftButton)
     assert [(s.width(), s.height()) for s in actual] == [(640, 360)]
     snapshot = widget.grab().toImage()

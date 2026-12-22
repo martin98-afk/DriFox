@@ -502,6 +502,21 @@ class ImageAnnotations(QFrame):
         self.place_toolbar()
         self.view.update()
 
+    def reset_for_image(self):
+        """切换预览图片时清空当前图片的草稿笔迹并退出圈画模式。"""
+        if not self.entry.isHidden():
+            self.entry.clear()
+            self.entry.hide()
+        self.marks.clear()
+        self.stroke = None
+        self.start = QPointF()
+        self.output_path = ""
+        if self.toggle.isChecked():
+            self.toggle.setChecked(False)
+        else:
+            self.tool = ""
+            self._refresh()
+
     # ---- 绘制 -------------------------------------------------------
     def _image_point(self, pos: QPointF):
         point = (pos - self.view.origin) / self.view.scale

@@ -85,6 +85,7 @@ class GlobalCardController:
         # 供应商页内编辑态（设置页一页式流程；与全局 provider_picker 卡互不影响）
         self._inline_provider_mode = ""
         self._inline_provider_is_new = False
+        self._inline_provider_origin = ""
         self._hook_edit_popup = None
         self._mcp_edit_popup = None
         self._diff_viewer_card = None
@@ -265,7 +266,9 @@ class GlobalCardController:
             # 连接服务商添加/编辑信号：设置页内切换，不弹全局卡（对齐 codefox 一页式）
             self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_inline)
             self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_inline)
+            self._settings_popup.llmProviderCard.presetPicked.connect(self._inline_provider_wall_pick)
             self._settings_popup.providerInlineLeaveRequested.connect(self._close_inline_provider_view)
+            self._settings_popup.providerInlineBackRequested.connect(self._provider_inline_back)
             # 连接 Hook 添加/编辑信号（#39b）：hooks 页懒构造（主卡构造期
             # hookListCard=None），改连主卡转发信号（永存在）；卡片在
             # _build_hooks_page 构建时把自身信号转发到主卡——懒态不炸 + 进页后链路接通
@@ -648,36 +651,62 @@ class GlobalCardController:
 
     def _provider_inline_card(self):
         card = self.__dict__.get("_settings_popup")
-        if card is None or not hasattr(card, "begin_provider_inline"):
+        if card is None or not hasattr(card, "show_provider_wall"):
             return None
         return card
+
+    def open_provider_workspace(self, view: str = "list", config_id: str = "", provider_info: dict = None):
+        """从模型选择卡片/引导页跳到设置 › 供应商页对应视图（同一个 Web 页）。"""
+        self.open_settings("provider")
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        if view == "wall":
+            self._show_provider_add_inline()
+        elif view == "edit" and config_id and provider_info is not None:
+            self._show_provider_edit_inline(config_id, provider_info)
+        else:
+            self._close_inline_provider_view()
 
     def _close_inline_provider_view(self, *, refresh: bool = False) -> None:
         """关闭页内添加/编辑视图，回到供应商列表（丢弃未保存修改）。"""
         self._inline_provider_mode = ""
         self._inline_provider_is_new = False
+        self._inline_provider_origin = ""
         card = self._provider_inline_card()
         if card is not None:
             card.end_provider_inline(refresh=bool(refresh))
 
+    def _provider_inline_back(self) -> None:
+        """表单/供应商墙内返回：添加表单回供应商墙，编辑表单回列表。"""
+        card = self._provider_inline_card()
+        if card is None:
+            return
+        if self._inline_provider_mode == "edit" and self._inline_provider_origin == "wall":
+            card.close_provider_form()
+            self._inline_provider_mode = "picker"
+            self._inline_provider_is_new = True
+            self._inline_provider_origin = "wall"
+            card.show_provider_wall()
+            return
+        self._close_inline_provider_view()
+
     def _show_provider_add_inline(self):
-        """供应商页内添加：先在页内显示供应商卡片墙，选中后切编辑表单。"""
+        """供应商页内添加：列表直接切供应商墙（搜索框保持不变）。"""
         card = self._provider_inline_card()
         if card is None:
             return
         self._inline_provider_mode = "picker"
         self._inline_provider_is_new = True
-        host = card.begin_provider_inline(
-            "添加供应商", on_back=self._close_inline_provider_view, on_save=None
-        )
-        if host is None:
-            return
-        from app.widgets.cards.settings.provider_picker_card import ProviderPickerCard
+        self._inline_provider_origin = "wall"
+        card.show_provider_wall()
 
-        picker = ProviderPickerCard(host.content)
-        picker.providerPicked.connect(self._inline_provider_choose_preset)
-        picker.customPicked.connect(self._inline_provider_choose_custom)
-        card.set_provider_inline_content(picker)
+    def _inline_provider_wall_pick(self, provider_name: str):
+        name = str(provider_name or "")
+        if name in ("__custom__", "__CUSTOM__") or not name:
+            self._inline_provider_choose_custom()
+            return
+        self._inline_provider_choose_preset(name)
 
     def _inline_provider_choose_preset(self, provider_name: str):
         self._enter_inline_provider_edit(
@@ -686,6 +715,7 @@ class GlobalCardController:
             provider_info={},
             is_new=True,
             preset_provider=provider_name,
+            origin="wall",
         )
 
     def _inline_provider_choose_custom(self):
@@ -695,6 +725,7 @@ class GlobalCardController:
             provider_info={},
             is_new=True,
             preset_provider="",
+            origin="wall",
         )
 
     def _show_provider_edit_inline(self, config_id: str, provider_info: dict):
@@ -706,11 +737,14 @@ class GlobalCardController:
         display_name = info.get("name", "") or info.get("provider_name", config_id)
         if "provider_name" not in info:
             info["provider_name"] = display_name
+        if config_id and "config_id" not in info:
+            info["config_id"] = str(config_id)
         self._enter_inline_provider_edit(
             title=f"编辑: {display_name}",
             provider_name=info["provider_name"],
             provider_info=info,
             is_new=False,
+            origin="list",
         )
 
     def _enter_inline_provider_edit(
@@ -721,40 +755,36 @@ class GlobalCardController:
         provider_info: dict,
         is_new: bool,
         preset_provider: str = "",
+        origin: str = "wall",
     ):
         card = self._provider_inline_card()
         if card is None:
             return
-        host = card.provider_inline_host()
-        if host is None:
-            return
         from app.widgets.cards.settings.provider_edit_web_card import ProviderEditWebCard
 
+        web_page = card.provider_web_page() if hasattr(card, "provider_web_page") else None
         form = ProviderEditWebCard(
             provider_name=provider_name,
             provider_info=provider_info,
             is_new=is_new,
-            parent=host.content,
+            parent=card,
             preset_provider=preset_provider,
+            embedded_page=web_page,
         )
         form.saved.connect(
             lambda name, info, _is_new=is_new: self._on_inline_provider_edit_saved(name, info, _is_new)
         )
-        form.closed.connect(self._close_inline_provider_view)
+        form.closed.connect(self._provider_inline_back)
         self._inline_provider_mode = "edit"
         self._inline_provider_is_new = bool(is_new)
-        card.begin_provider_inline(
-            title,
-            on_back=self._close_inline_provider_view,
-            on_save=form._on_save,
-        )
-        card.set_provider_inline_content(form)
+        self._inline_provider_origin = origin if origin in ("wall", "list") else "list"
+        card.open_provider_form(form)
 
     def _on_inline_provider_edit_saved(self, provider_name: str, provider_info: dict, is_new: bool):
         ok, _new_id = self._persist_provider_edit(provider_name, provider_info, is_new)
         if not ok:
             return
-        # 保存后留在设置页供应商列表；列表下次唤醒时自动刷新
+        # 保存后回到供应商列表并刷新
         self._close_inline_provider_view(refresh=True)
         self._refresh_after_provider_save(provider_name)
 

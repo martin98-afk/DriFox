@@ -14499,7 +14499,7 @@ def _download_and_preview(url_str: str, parent=None) -> None:
         try:
             pix = QPixmap()
             if pix.loadFromData(reply.readAll()):
-                _show_image_preview(pix, parent=parent)
+                _show_image_preview(pix, parent=parent, gallery_source=url_str)
                 return
         except Exception:
             pass
@@ -14614,9 +14614,11 @@ def _inject_image_to_input(path: str, parent=None) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[ImagePreview] 注入输入框失败: {exc}")
 
-def _show_image_preview(pixmap, parent=None, *, annotation_dir=None, inject=True) -> str | None:
+def _show_image_preview(pixmap, parent=None, *, annotation_dir=None, inject=True, gallery_source=None) -> str | None:
     """图片预览。annotation_dir 缺省即启用标注（所有预览都可标注）；
-    inject=True 时工具栏提供「注入输入框」，交给宿主会话。"""
+    inject=True 时工具栏提供「注入输入框」，交给宿主会话。
+    gallery_source：当前图片的来源（路径 / file:// URL / data URI / http URL）。
+    给了就按当前会话收集其他可预览图片，在预览图左右提供切换按钮。"""
     from app.widgets.image_lightbox import ImageLightbox
 
     if pixmap is not None and not pixmap.isNull():
@@ -14624,11 +14626,21 @@ def _show_image_preview(pixmap, parent=None, *, annotation_dir=None, inject=True
             from app.utils.utils import get_app_data_dir
 
             annotation_dir = (get_app_data_dir() / "screenshots" / "annotated").resolve()
+        gallery, index = None, 0
+        if gallery_source:
+            try:
+                from app.widgets.image_gallery import build_session_gallery
+
+                gallery, index = build_session_gallery(parent, pixmap, gallery_source)
+            except Exception:
+                gallery, index = None, 0
         preview = ImageLightbox(
             pixmap,
             parent,
             annotation_dir=annotation_dir,
             on_inject=(lambda p: _inject_image_to_input(p, parent)) if inject else None,
+            gallery=gallery,
+            index=index,
         )
         try:
             if preview.exec_() and preview.annotations is not None:

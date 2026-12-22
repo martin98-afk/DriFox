@@ -900,144 +900,6 @@ class _McpListBridge(QObject):
                     pass
 
 
-class _ProviderInlineHost(QWidget):
-    """供应商设置页内的二级视图容器（列表 ↔ 供应商卡片墙 ↔ 编辑/模型表）。
-
-    对齐 codefox 的一页式供应商配置：所有添加/编辑操作都在设置卡当前页内
-    切换，不弹全局卡，也不离开设置页。页头含返回/标题/保存，内容区由控制器
-    按视图塞入卡片墙或编辑表单。
-    """
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self._on_back = None
-        self._on_save = None
-        self.setObjectName("providerInlineHost")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 2, 6, 8)
-        layout.setSpacing(0)
-
-        self._header = QWidget(self)
-        self._header.setStyleSheet("background: transparent;")
-        head = QHBoxLayout(self._header)
-        head.setContentsMargins(0, 2, 0, 10)
-        head.setSpacing(8)
-
-        self.back_btn = QToolButton(self._header)
-        self.back_btn.setObjectName("providerInlineBack")
-        self.back_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.back_btn.setIcon(AppIcon.RETURN.qicon())
-        self.back_btn.setIconSize(QSize(15, 15))
-        self.back_btn.setText("返回供应商")
-        self.back_btn.setCursor(Qt.PointingHandCursor)
-        self.back_btn.setFixedHeight(30)
-        self.back_btn.clicked.connect(self._handle_back)
-        head.addWidget(self.back_btn, 0)
-
-        self.title_label = QLabel(self._header)
-        self.title_label.setObjectName("providerInlineTitle")
-        head.addWidget(self.title_label, 0)
-        head.addStretch(1)
-
-        self.save_btn = QToolButton(self._header)
-        self.save_btn.setObjectName("providerInlineSave")
-        self.save_btn.setText("保存")
-        self.save_btn.setCursor(Qt.PointingHandCursor)
-        self.save_btn.setFixedHeight(30)
-        self.save_btn.setMinimumWidth(68)
-        self.save_btn.clicked.connect(self._handle_save)
-        head.addWidget(self.save_btn, 0)
-        layout.addWidget(self._header)
-
-        self.content = QWidget(self)
-        self.content.setObjectName("providerInlineContent")
-        self._content_layout = QVBoxLayout(self.content)
-        self._content_layout.setContentsMargins(0, 0, 0, 0)
-        self._content_layout.setSpacing(0)
-        layout.addWidget(self.content, 0)
-
-        self.save_btn.hide()
-        self.refresh_style()
-
-    def _handle_back(self) -> None:
-        cb = self._on_back
-        if callable(cb):
-            cb()
-
-    def _handle_save(self) -> None:
-        cb = self._on_save
-        if callable(cb):
-            cb()
-
-    def set_header(self, title: str, *, on_back=None, on_save=None) -> None:
-        self._on_back = on_back
-        self._on_save = on_save
-        self.title_label.setText(str(title or ""))
-        self.back_btn.setVisible(callable(on_back))
-        self.save_btn.setVisible(callable(on_save))
-
-    def set_content(self, widget) -> None:
-        self.clear_content()
-        if widget is None:
-            return
-        widget.setParent(self.content)
-        self._content_layout.addWidget(widget, 0)
-        widget.show()
-
-    def clear_content(self) -> None:
-        while self._content_layout.count():
-            item = self._content_layout.takeAt(0)
-            w = item.widget()
-            if w is None:
-                continue
-            dispose = getattr(w, "dispose", None)
-            if callable(dispose):
-                try:
-                    dispose()
-                except Exception:  # noqa: BLE001 - 析构路径不阻断替换
-                    pass
-            w.hide()
-            w.deleteLater()
-
-    def refresh_style(self) -> None:
-        from app.utils.design_tokens import readable_text_on, set_style_sheet_if_changed
-
-        accent = getattr(Colors, "TEXT_ACCENT", "#f59e0b")
-        save_fg = readable_text_on(accent, getattr(Colors, "BUTTON_TEXT_ON_ACCENT", None))
-        qss = f"""
-        QWidget#providerInlineHost, QWidget#providerInlineContent {{ background: transparent; }}
-        QToolButton#providerInlineBack {{
-            border: none;
-            background: transparent;
-            color: {Colors.TEXT_SECONDARY};
-            padding: 0 4px;
-            {font_size_css(13)}
-            font-weight: 500;
-        }}
-        QToolButton#providerInlineBack:hover {{ color: {Colors.TEXT_PRIMARY}; }}
-        QLabel#providerInlineTitle {{
-            color: {Colors.TEXT_PRIMARY};
-            {font_size_css(15)}
-            font-weight: 600;
-            padding-left: 4px;
-        }}
-        QToolButton#providerInlineSave {{
-            border: 1px solid {accent};
-            border-radius: 7px;
-            background: {accent};
-            color: {save_fg};
-            padding: 0 14px;
-            {font_size_css(13)}
-            font-weight: 600;
-        }}
-        QToolButton#providerInlineSave:hover {{
-            background: transparent;
-            color: {accent};
-        }}
-        """
-        set_style_sheet_if_changed(self, qss)
-
-
 class _ProviderListBridge(QObject):
     """供应商列表迁 Servo 后的逻辑层
 
@@ -1050,6 +912,7 @@ class _ProviderListBridge(QObject):
     defaultProviderChanged = pyqtSignal(str)
     showAddProviderCard = pyqtSignal()
     showEditProviderCard = pyqtSignal(str, dict)
+    presetPicked = pyqtSignal(str)
 
     def __init__(self, card) -> None:
         super().__init__(card)
@@ -2421,8 +2284,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     showEditHookCard = pyqtSignal(str, dict)
     hooksChanged = pyqtSignal()
     hookToggled = pyqtSignal(str, bool)
-    # 离开供应商页/重新显示设置卡时通知控制器清理页内编辑态
+    # 离开供应商页/重新显示设置卡时通知控制器清理页内视图
     providerInlineLeaveRequested = pyqtSignal()
+    # 表单内点返回：按来源回到供应商墙或列表
+    providerInlineBackRequested = pyqtSignal()
+    # 模型目录后台刷新完成（工作线程信号转回主线程）
+    modelCatalogRefreshDone = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2545,16 +2412,21 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self.providerWebSection = SettingsWebPage(
             self._provider_schema(),
             values_provider=lambda: {},
-            writers={},
+            writers={"*": self._provider_write_value},
             actions={"*": self._provider_action_dispatch},
             parent=self,
         )
         provider_layout.addWidget(self.providerWebSection)
-        # 页内二级视图（添加/编辑/模型表），默认隐藏；进入后与列表互斥显示
+        # 列表 / 供应商墙 / 编辑表单全部在同一个 Web 文档内切换，不再建 Qt 二级视图
         self._provider_inline_active = False
-        self._provider_inline_host = _ProviderInlineHost(self)
-        self._provider_inline_host.setVisible(False)
-        provider_layout.addWidget(self._provider_inline_host)
+        self._active_provider_form = None
+        self._provider_view_request = "list"
+        self._catalog_busy = False
+        self._catalog_refresh_seq = 0
+        loaded = getattr(self.providerWebSection, "documentLoaded", None)
+        if loaded is not None:
+            loaded.connect(self._on_provider_web_loaded)
+        self.modelCatalogRefreshDone.connect(self._on_model_catalog_refreshed)
         provider_layout.addStretch(1)
 
         # ════ Hooks 页 ════
@@ -2615,53 +2487,98 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     _PROVIDER_ICON_CACHE: dict = {}
 
-    def _provider_bridge(self):
-        bridge = self.__dict__.get("llmProviderCard")
-        return bridge if isinstance(bridge, _ProviderListBridge) else None
+    # ── 供应商页内视图（列表 ↔ 供应商墙 ↔ 编辑表单，全在一个 Web 页内）──
 
-    # ── 页内供应商视图（列表 ↔ 添加/编辑/模型表，一页完成）──────────
+    def provider_web_page(self):
+        return self.__dict__.get("providerWebSection")
 
-    def begin_provider_inline(self, title: str, *, on_back=None, on_save=None):
-        """切到供应商页内二级视图：隐藏列表，显示页头+内容区。"""
-        host = self.__dict__.get("_provider_inline_host")
-        if host is None:
-            return None
-        web = self.__dict__.get("providerWebSection")
-        if web is not None:
-            web.hide()
-        host.set_header(title, on_back=on_back, on_save=on_save)
-        host.setVisible(True)
+    def _call_provider_view(self, view: str) -> None:
+        web = self.provider_web_page()
+        if web is None:
+            return
+        try:
+            web.call_js("__setProviderView", view if view in ("list", "wall") else "list")
+        except Exception as e:  # noqa: BLE001 - 页面尚未就绪时由 documentLoaded 恢复
+            logger.debug(f"[ProviderPage] 切换视图失败: {e}")
+
+    def _on_provider_web_loaded(self, ok: bool) -> None:
+        if not ok:
+            return
+        form = self.__dict__.get("_active_provider_form")
+        if form is not None and not getattr(form, "_disposed", False):
+            try:
+                form.activate_embedded()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[ProviderPage] 恢复表单失败: {e}")
+            return
+        req = self.__dict__.get("_provider_view_request") or "list"
+        if req in ("wall", "list"):
+            self._call_provider_view(req)
+
+    def show_provider_wall(self) -> None:
+        """同一 Web 页切到供应商墙视图（搜索框位置不变）。"""
+        self.close_provider_form()
+        self._provider_view_request = "wall"
         self._provider_inline_active = True
+        self._call_provider_view("wall")
         self._scroll_provider_page_to_top()
-        return host
 
-    def provider_inline_host(self):
-        return self.__dict__.get("_provider_inline_host")
+    def show_provider_list(self) -> None:
+        self.close_provider_form()
+        self._provider_view_request = "list"
+        self._provider_inline_active = False
+        self._call_provider_view("list")
+        self._scroll_provider_page_to_top()
 
-    def set_provider_inline_content(self, widget) -> None:
-        host = self.__dict__.get("_provider_inline_host")
-        if host is not None:
-            host.set_content(widget)
+    def open_provider_form(self, form) -> None:
+        """把供应商编辑表单渲染进同一个 Web 页（不创建独立 WebView/Qt 页）。"""
+        self.close_provider_form()
+        self._active_provider_form = form
+        self._provider_view_request = "form"
+        self._provider_inline_active = True
+        try:
+            form.activate_embedded()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[ProviderPage] 打开表单失败: {e}")
+        self._scroll_provider_page_to_top()
+
+    def close_provider_form(self) -> None:
+        form = self.__dict__.get("_active_provider_form")
+        self._active_provider_form = None
+        if form is None:
+            return
+        dispose = getattr(form, "dispose", None)
+        if callable(dispose):
+            try:
+                dispose()
+            except Exception:  # noqa: BLE001 - 析构路径不阻断切换
+                pass
 
     def end_provider_inline(self, *, refresh: bool = False) -> None:
-        """退出页内二级视图，回到供应商列表。"""
-        host = self.__dict__.get("_provider_inline_host")
-        if host is not None:
-            host.clear_content()
-            host.set_header("", on_back=None, on_save=None)
-            host.hide()
-        self._provider_inline_active = False
-        web = self.__dict__.get("providerWebSection")
-        if web is not None:
-            web.show()
+        """退出页内视图，回到供应商列表。"""
+        self.show_provider_list()
         if refresh:
-            bridge = self.__dict__.get("llmProviderCard")
+            bridge = self._provider_bridge()
             if bridge is not None:
                 bridge._refresh_items()
-        self._scroll_provider_page_to_top()
 
     def is_provider_inline_active(self) -> bool:
-        return bool(self.__dict__.get("_provider_inline_active"))
+        if self.__dict__.get("_active_provider_form") is not None:
+            return True
+        return (self.__dict__.get("_provider_view_request") or "list") != "list"
+
+    def _provider_write_value(self, key: str, value) -> None:
+        form = self.__dict__.get("_active_provider_form")
+        if form is None:
+            return
+        try:
+            form._write_value(key, value)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[ProviderPage] 写入 {key} 失败: {e}")
+
+    def _provider_bridge(self):
+        bridge = self.__dict__.get("llmProviderCard")
+        return bridge if isinstance(bridge, _ProviderListBridge) else bridge
 
     def _scroll_provider_page_to_top(self) -> None:
         layout_map = self.__dict__.get("_page_widgets")
@@ -2778,11 +2695,101 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                             "add_label": "添加供应商",
                             "add_action": "provider:add",
                             "total_text": f"共 {len(providers)} 个",
+                            "wall_groups": self._provider_wall_groups(),
+                            "catalog": self._model_catalog_payload(),
                         }
                     ],
                 }
             ]
         }
+
+    def _provider_wall_groups(self) -> list:
+        """供应商墙数据：预置服务商按 OAuth / Coding Plan / 本地 / API / 能力分组。"""
+        try:
+            from app.plugins.registries.provider_registry import ProviderRegistry
+            from app.widgets.cards.settings.provider_picker_card import _provider_caption
+            from app.widgets.cards.settings.provider_setting_card import (
+                _GROUP_COLORS,
+                _GROUP_ORDER,
+                _group_of,
+                capability_sections_for_wall,
+            )
+
+            providers = ProviderRegistry.get_instance().all()
+        except Exception:  # noqa: BLE001 - 注册表未就绪仍保留自定义入口
+            providers = []
+
+        def _item(p, group_label: str) -> dict:
+            name = str(getattr(p, "name", "") or "")
+            api_url = str(getattr(p, "api_url", "") or "")
+            family = str(getattr(p, "family", "") or "")
+            return {
+                "name": name,
+                "raw_name": name,
+                "caption": _provider_caption(api_url, family, group_label),
+                "icon": self._provider_icon_uri(name),
+                "letter": self._provider_letter(name) or name[:1].upper() or "?",
+                "color": self._provider_color(name),
+            }
+
+        grouped: dict = {}
+        capability_groups: dict = {}
+        for p in providers:
+            capability_type = str(getattr(p, "capability_type", "chat") or "chat")
+            if capability_type != "chat":
+                capability_groups.setdefault(capability_type, []).append(p)
+                continue
+            pseudo_info = {
+                "认证方式": getattr(p, "auth_type", "") or "",
+                "API_URL": getattr(p, "api_url", "") or "",
+            }
+            group = _group_of(str(getattr(p, "name", "") or ""), pseudo_info)
+            grouped.setdefault(group, []).append(p)
+
+        groups: list = []
+        for group in _GROUP_ORDER:
+            rows = grouped.get(group)
+            if not rows:
+                continue
+            groups.append(
+                {
+                    "key": group,
+                    "label": group,
+                    "color": _GROUP_COLORS.get(group, ""),
+                    "items": [_item(p, group) for p in rows],
+                }
+            )
+        for cap_type, label in capability_sections_for_wall():
+            rows = capability_groups.get(cap_type)
+            if not rows:
+                continue
+            groups.append(
+                {
+                    "key": cap_type,
+                    "label": label,
+                    "color": "",
+                    "items": [_item(p, label) for p in rows],
+                }
+            )
+        groups.append(
+            {
+                "key": "custom",
+                "label": "其他",
+                "color": "",
+                "items": [
+                    {
+                        "name": "自定义供应商",
+                        "raw_name": "__custom__",
+                        "caption": "手动填写全部参数",
+                        "icon": "",
+                        "letter": "+",
+                        "color": "",
+                        "custom": True,
+                    }
+                ],
+            }
+        )
+        return groups
 
     def _provider_dot(self, info: dict) -> tuple:
         """状态点颜色 + 提示（无刷新状态/无刷新能力时不画）"""
@@ -2861,17 +2868,201 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         return colors[hash_val % len(colors)]
 
     def _provider_action_dispatch(self, action: str) -> None:
+        if not isinstance(action, str):
+            return
+        if action.startswith("pe:"):
+            form = self.__dict__.get("_active_provider_form")
+            if form is not None:
+                try:
+                    form._dispatch(action)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[ProviderPage] 处理动作 {action} 失败: {e}")
+            return
+        if action == "provider:refresh_catalog":
+            self.refresh_model_catalog()
+            return
+        if action == "provider:back_list":
+            self.providerInlineLeaveRequested.emit()
+            return
+        if action == "provider:inline_back":
+            self.providerInlineBackRequested.emit()
+            return
+        if action == "provider:inline_save":
+            form = self.__dict__.get("_active_provider_form")
+            if form is not None:
+                try:
+                    form._on_save()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[ProviderPage] 保存表单失败: {e}")
+            return
         bridge = self._provider_bridge()
         if bridge is None:
             return
         if action == "provider:add":
             bridge._show_add_dialog()
+        elif action == "provider:add_custom":
+            bridge.presetPicked.emit("__custom__")
+        elif action.startswith("provider:wall_pick:"):
+            bridge.presetPicked.emit(action[len("provider:wall_pick:"):])
         elif action.startswith("provider:edit:"):
             bridge._show_edit_dialog(action.split(":", 2)[2])
         elif action.startswith("provider:delete:"):
             bridge._remove_provider(action.split(":", 2)[2])
         elif action.startswith("provider:select:"):
             bridge._select_provider(action.split(":", 2)[2])
+
+    # ── 模型目录缓存（首行状态 + 手动刷新，对齐 codefox）──────────
+
+    @staticmethod
+    def _format_catalog_time(ts) -> str:
+        try:
+            import time as _time
+
+            return _time.strftime("%Y-%m-%d %H:%M", _time.localtime(float(ts))) if ts else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _model_catalog_payload(self) -> dict:
+        count = 0
+        fetched_at = None
+        has_cache = False
+        try:
+            from app.core.modelmeta.models_dev_sync import get_dynamic_models
+
+            result = get_dynamic_models()
+            caps = getattr(result, "model_capabilities", {}) or {}
+            count = len(caps)
+            fetched_at = getattr(result, "fetched_at", None)
+            has_cache = bool(caps or (getattr(result, "provider_models", {}) or {}))
+        except Exception:  # noqa: BLE001 - 目录状态失败不影响供应商页
+            pass
+        busy = bool(self.__dict__.get("_catalog_busy", False))
+        updated = self._format_catalog_time(fetched_at)
+        if has_cache:
+            parts = ["models.dev"]
+            if count:
+                parts.append(f"{count} 个模型")
+            if updated:
+                parts.append(f"更新于 {updated}")
+            meta = " · ".join(parts)
+        else:
+            meta = "models.dev · 尚未同步模型目录"
+        if busy:
+            meta = "正在刷新模型缓存…" if not has_cache else (" ".join(meta.split(" · ")[:2]) + " · 正在刷新…")
+        return {
+            "label": "模型缓存",
+            "meta": meta,
+            "dot": "loading" if busy else ("ok" if has_cache else "off"),
+            "busy": busy,
+            "count": count,
+            "updated_at": updated,
+        }
+
+    def refresh_model_catalog(self) -> None:
+        """手动刷新 models.dev 模型目录缓存（后台线程，不阻塞页面）。"""
+        if self.__dict__.get("_catalog_busy"):
+            return
+        self._catalog_busy = True
+        self._catalog_refresh_seq = int(self.__dict__.get("_catalog_refresh_seq", 0)) + 1
+        web = self.provider_web_page()
+        if web is not None:
+            try:
+                web.call_js("__setProviderCatalog", self._model_catalog_payload())
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            from app.core.modelmeta.models_dev_sync import refresh_dynamic_models_async
+
+            started = refresh_dynamic_models_async(force=True, on_done=self._on_catalog_worker_done)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[ProviderPage] 启动模型缓存刷新失败: {e}")
+            self._catalog_busy = False
+            self._on_model_catalog_refreshed(None)
+            return
+        if not started:
+            # 已有刷新在途：等它结束再收尾，避免再次发网络请求
+            self._wait_catalog_refresh(0)
+
+    def _on_catalog_worker_done(self, result) -> None:
+        """后台线程回调：经信号转回主线程处理。"""
+        try:
+            self.modelCatalogRefreshDone.emit(result)
+        except RuntimeError:
+            pass
+
+    def _wait_catalog_refresh(self, attempt: int) -> None:
+        if not self.__dict__.get("_catalog_busy"):
+            return
+        if attempt >= 40:
+            self._on_model_catalog_refreshed(None)
+            return
+        inflight = None
+        try:
+            from app.core.modelmeta import models_dev_sync as _mds
+
+            inflight = getattr(_mds, "_REFRESH_INFLIGHT", None)
+        except Exception:  # noqa: BLE001
+            inflight = None
+        if inflight is not None:
+            QTimer.singleShot(250, lambda: self._wait_catalog_refresh(attempt + 1))
+            return
+        self._on_model_catalog_refreshed(None)
+
+    def _on_model_catalog_refreshed(self, result) -> None:
+        if not self.__dict__.get("_catalog_busy"):
+            return
+        self._catalog_busy = False
+        fresh = (
+            result is not None
+            and getattr(result, "fetched_at", None) is not None
+            and not getattr(result, "from_cache", False)
+        )
+        ok = fresh or (result is None and bool(self._model_catalog_payload().get("count")))
+        self._refresh_provider_catalog_ui()
+        form = self.__dict__.get("_active_provider_form")
+        if form is not None and hasattr(form, "refresh_after_catalog_update"):
+            try:
+                form.refresh_after_catalog_update()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[ProviderPage] 刷新表单模型能力失败: {e}")
+        try:
+            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.widgets.tab_manager_window import TabManagerWindow
+
+            parent = TabManagerWindow.get_instance() or self.window()
+            if ok:
+                count = self._model_catalog_payload().get("count", 0)
+                InfoBar.success(
+                    "模型缓存已更新",
+                    f"已同步 {count} 个模型" if count else "模型目录已同步",
+                    parent=parent,
+                    duration=2500,
+                    position=InfoBarPosition.BOTTOM,
+                )
+            else:
+                InfoBar.warning(
+                    "模型缓存刷新失败",
+                    "无法连接 models.dev，继续使用本地缓存",
+                    parent=parent,
+                    duration=3500,
+                    position=InfoBarPosition.BOTTOM,
+                )
+        except Exception:  # noqa: BLE001 - 通知失败不影响刷新结果
+            pass
+
+    def _refresh_provider_catalog_ui(self) -> None:
+        web = self.provider_web_page()
+        if web is not None:
+            try:
+                web.call_js("__setProviderCatalog", self._model_catalog_payload())
+            except Exception:  # noqa: BLE001
+                pass
+        bridge = self._provider_bridge()
+        if bridge is not None:
+            try:
+                bridge._refresh_items()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[ProviderPage] 刷新供应商列表失败: {e}")
 
     # ── 懒构造分页（首次进页/空闲帧预热时才构建，见 _ensure_page_ready）───
 
@@ -4937,10 +5128,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if (
             self.__dict__.get("_current_tab") == "provider"
             and tab_id != "provider"
-            and self.__dict__.get("_provider_inline_active")
+            and self.is_provider_inline_active()
         ):
             self.providerInlineLeaveRequested.emit()
-            if self.__dict__.get("_provider_inline_active"):
+            if self.is_provider_inline_active():
                 self.end_provider_inline(refresh=False)
         self._current_tab = tab_id
         self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
@@ -5718,12 +5909,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 web_page.refresh_style()
             except Exception as e:  # noqa: BLE001 - 视图已销毁/进程重启中
                 logger.warning(f"[LLMSettingsCard] Web 区块刷新失败: {e}")
-        host = self.__dict__.get("_provider_inline_host")
-        if host is not None:
-            try:
-                host.refresh_style()
-            except RuntimeError:
-                pass
 
     def _on_close(self):
         self.setVisible(False)
@@ -6016,9 +6201,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "_theme_needs_refresh", False):
             self._theme_needs_refresh = False
             self._refresh_appearance_from_config()
-        if self.__dict__.get("_provider_inline_active"):
+        if self.is_provider_inline_active():
             self.providerInlineLeaveRequested.emit()
-            if self.__dict__.get("_provider_inline_active"):
+            if self.is_provider_inline_active():
                 self.end_provider_inline(refresh=False)
         if hasattr(self, "llmProviderCard"):
             self.llmProviderCard._refresh_items()

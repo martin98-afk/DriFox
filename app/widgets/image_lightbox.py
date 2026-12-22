@@ -3,19 +3,76 @@
 import math
 
 from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QPainter
-from PyQt5.QtWidgets import QApplication, QDialog
+from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt5.QtWidgets import QApplication, QDialog, QToolButton
 
 from app.utils.utils import get_unified_font
 
 
+class _NavButton(QToolButton):
+    """预览图左右的上一张 / 下一张圆形箭头按钮（矢量自绘）。"""
+
+    def __init__(self, parent, direction: int, tooltip: str):
+        super().__init__(parent)
+        self._direction = direction
+        self._hovered = False
+        self.setFixedSize(44, 44)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
+        self.setStyleSheet("QToolButton { background: transparent; border: none; }")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        return super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        return super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 196 if self._hovered else 132))
+        p.drawEllipse(rect)
+        cx, cy = rect.center().x(), rect.center().y()
+        half_w, half_h = 5.5, 9.5
+        if self._direction < 0:
+            points = (
+                QPointF(cx + half_w, cy - half_h),
+                QPointF(cx - half_w, cy),
+                QPointF(cx + half_w, cy + half_h),
+            )
+        else:
+            points = (
+                QPointF(cx - half_w, cy - half_h),
+                QPointF(cx + half_w, cy),
+                QPointF(cx - half_w, cy + half_h),
+            )
+        path = QPainterPath(points[0])
+        path.lineTo(points[1])
+        path.lineTo(points[2])
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 240), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPath(path)
+
+
 class ImageLightbox(QDialog):
-    def __init__(self, pixmap, parent=None, *, annotation_dir=None, on_inject=None):
+    def __init__(self, pixmap, parent=None, *, annotation_dir=None, on_inject=None, gallery=None, index=0):
         owner = parent.window() if parent is not None else QApplication.activeWindow()
         super().__init__(owner, Qt.Dialog | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.annotations = None
         self.owner = owner
         self.image = pixmap
+        items = [item for item in (gallery or []) if item is not None]
+        self.gallery = items if len(items) > 1 else None
+        self.index = max(0, min(int(index or 0), len(items) - 1)) if self.gallery is not None else 0
+        self._nav_prev = self._nav_next = None
         self.setWindowModality(Qt.WindowModal)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAccessibleName('图片预览')
@@ -30,6 +87,12 @@ class ImageLightbox(QDialog):
             owner.installEventFilter(self)
         self._sync_window()
         self.fit()
+        if self.gallery is not None:
+            self._nav_prev = _NavButton(self, -1, "上一张图片（←）")
+            self._nav_next = _NavButton(self, 1, "下一张图片（→）")
+            self._nav_prev.clicked.connect(lambda: self.step(-1))
+            self._nav_next.clicked.connect(lambda: self.step(1))
+            self._place_nav_buttons()
         if annotation_dir is not None:
             from app.widgets.image_annotations import ImageAnnotations
 
@@ -52,7 +115,7 @@ class ImageLightbox(QDialog):
         return False
 
     def fit(self):
-        # 顶部让出状态提示胶囊、底部让出标注工具栏，避免图片与浮层压在一起。
+        # 顶部让出状态提示胶囊、底部让出标注工具栏；左右固定 24 边距，切换按钮悬在窗口两侧。
         left = right = 24
         top, bottom = 60, 96
         avail_w = max(1, self.width() - left - right)
@@ -64,10 +127,47 @@ class ImageLightbox(QDialog):
         )
         self.fitted = True
         self.update()
+        self._place_nav_buttons()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._place_nav_buttons()
+        if self._nav_prev is not None:
+            self._nav_prev.raise_()
+            self._nav_next.raise_()
+
+    def _place_nav_buttons(self):
+        if self._nav_prev is None or self._nav_next is None:
+            return
+        btn_w, btn_h = self._nav_prev.width(), self._nav_prev.height()
+        max_x = max(12, self.width() - btn_w - 12)
+        left_x = max(12, min(20, max_x))
+        right_x = max(12, self.width() - btn_w - left_x)
+        y = round((self.height() - btn_h) / 2)
+        self._nav_prev.move(left_x, y)
+        self._nav_next.move(right_x, y)
+
+    def step(self, delta: int) -> bool:
+        if self.gallery is None:
+            return False
+        total = len(self.gallery)
+        for offset in range(1, total + 1):
+            index = (self.index + delta * offset) % total
+            pixmap = self.gallery[index].load_pixmap()
+            if pixmap is not None and not pixmap.isNull():
+                self.index = index
+                self.image = pixmap
+                if self.annotations is not None:
+                    self.annotations.reset_for_image()
+                self.fit()
+                return True
+        return False
 
     def resizeEvent(self, event):
         if self.fitted:
             self.fit()
+        else:
+            self._place_nav_buttons()
         if self.annotations is not None:
             self.annotations.place_toolbar()
         super().resizeEvent(event)
@@ -79,6 +179,7 @@ class ImageLightbox(QDialog):
         self.scale = scale
         self.fitted = False
         self.update()
+        self._place_nav_buttons()
 
     def image_rect(self):
         return QRectF(self.origin.x(), self.origin.y(), self.image.width() * self.scale, self.image.height() * self.scale)
@@ -101,10 +202,11 @@ class ImageLightbox(QDialog):
                 if self.annotations.entry.isVisible():
                     self.annotations.position_entry()
         p.setFont(self.font())
-        text = f'{self.scale * 100:.0f}%   ·   点「标注」可圈画   ·   滚轮缩放   ·   拖动平移   ·   双击适应 / 原图   ·   Esc 关闭'
+        position = f"{self.index + 1}/{len(self.gallery)}   ·   " if self.gallery is not None else ""
+        text = f'{position}{self.scale * 100:.0f}%   ·   点「标注」可圈画   ·   滚轮缩放   ·   拖动平移   ·   双击适应 / 原图   ·   Esc 关闭'
         if self.annotations is not None and self.annotations.tool:
             gesture = "点击图片输入文字" if self.annotations.tool == "text" else "在图片上拖动标记"
-            text = f"{self.scale * 100:.0f}%   ·   {gesture}   ·   滚轮缩放   ·   Esc 关闭"
+            text = f"{position}{self.scale * 100:.0f}%   ·   {gesture}   ·   滚轮缩放   ·   Esc 关闭"
         metrics = p.fontMetrics()
         pill_w = min(metrics.boundingRect(text).width() + 34, max(1, self.width() - 32))
         pill_h = metrics.height() + 12
@@ -141,6 +243,7 @@ class ImageLightbox(QDialog):
                 self.dragged = True
                 self.fitted = False
                 self.update()
+                self._place_nav_buttons()
         else:
             self.setCursor(Qt.OpenHandCursor if self.image_rect().contains(p) else Qt.ArrowCursor)
 
@@ -166,12 +269,20 @@ class ImageLightbox(QDialog):
     def keyPressEvent(self, event):
         key = event.key()
         center = QPointF(self.rect().center())
+        shift_arrow = key in (Qt.Key_Left, Qt.Key_Right) and bool(event.modifiers() & Qt.ShiftModifier)
         if key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus):
             self.zoom(self.scale * (1 / 1.25 if key == Qt.Key_Minus else 1.25), center)
         elif key == Qt.Key_0:
             self.fit()
         elif key == Qt.Key_1:
             self.zoom(1., center)
+        elif (
+            key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_PageUp, Qt.Key_PageDown)
+            and not shift_arrow
+            and self.gallery is not None
+            and not (self.annotations is not None and self.annotations.tool)
+        ):
+            self.step(-1 if key in (Qt.Key_Left, Qt.Key_PageUp) else 1)
         elif key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
             dx, dy = {Qt.Key_Left: (40, 0), Qt.Key_Right: (-40, 0), Qt.Key_Up: (0, 40), Qt.Key_Down: (0, -40)}[key]
             self.origin += QPointF(dx, dy)

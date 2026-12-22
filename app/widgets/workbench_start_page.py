@@ -20,6 +20,8 @@ from loguru import logger
 from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
+from app.widgets.web_drag_sort import STYLE as DRAG_SORT_STYLE, SCRIPT as DRAG_SORT_SCRIPT
+
 PREFS_STATE_KEY = "workbench_start_page"
 
 _CSP = (
@@ -288,10 +290,6 @@ html[data-theme="dark"] img.ic.d.invert{filter:brightness(0) invert(1);opacity:.
 .mrow .mpic img.ic{width:15px;height:15px}
 .mrow .mname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mrow.off{opacity:.5}
-.mrow.dragging{opacity:.96;border-color:var(--accent);box-shadow:0 10px 26px rgba(0,0,0,.22);
-  cursor:grabbing;transition:none;position:relative}
-.mplaceholder{list-style:none;flex:0 0 auto;border:1px dashed var(--divider);border-radius:9px;
-  background:transparent}
 .eye{appearance:none;border:0;background:transparent;color:var(--text-3);width:26px;height:26px;
   border-radius:6px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 auto}
 .eye:hover{background:var(--hover);color:var(--text)}
@@ -309,9 +307,8 @@ _START_JS = r"""
   var query = '';
   var sel = 0;
   var bridge = null;
-  var drag = null;
+  var mgrSort = null;
 
-  var ICON_GRIP = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/></svg>';
   var ICON_EYE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
   var ICON_EYE_OFF = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.4 10.4 0 0 1 12 5c6.5 0 10 7 10 7a13 13 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13 13 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.39-1.61"/><path d="m2 2 20 20"/></svg>';
   var ICON_GLOBE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>';
@@ -393,11 +390,11 @@ _START_JS = r"""
   }
 
   function renderManager() {
-    if (drag) finishDrag();
+    if (mgrSort && mgrSort.isDragging()) mgrSort.finish();
     var list = $('mgrList');
     list.innerHTML = entries.map(function (e) {
       return '<li class="mrow' + (e.hidden ? ' off' : '') + '" data-key="' + esc(e.key) + '">' +
-        '<span class="grip">' + ICON_GRIP + '</span>' +
+        '<span class="grip">' + ((window.WebDragSort && window.WebDragSort.gripSvg) || '') + '</span>' +
         '<span class="mpic">' + iconHtml(e) + '</span>' +
         '<span class="mname">' + esc(e.title) + '</span>' +
         '<button type="button" class="eye" data-eye="' + esc(e.key) + '" title="' +
@@ -552,25 +549,25 @@ _START_JS = r"""
       savePrefs();
     });
 
-    // 管理列表拖拽排序：pointer 事件（Servo 不支持 HTML5 drag & drop）
-    // 被拖行 fixed 跟随指针 + 占位符换位 + FLIP 补位动画
-    $('mgrList').addEventListener('pointerdown', function (ev) {
-      var row = ev.target.closest ? ev.target.closest('.mrow') : null;
-      if (!row) return;
-      if (ev.target.closest && ev.target.closest('[data-eye]')) return;
-      if (typeof ev.button === 'number' && ev.button !== 0) return;
-      if (drag) return;
-      ev.preventDefault();
-      try { row.setPointerCapture(ev.pointerId); } catch (e) {}
-      beginDrag(ev, row);
+    // 管理列表拖拽排序：复用系统级 WebDragSort（浮起 + 占位槽 + FLIP 补位）
+    mgrSort = window.WebDragSort.attach($('mgrList'), {
+      itemSelector: '.mrow',
+      ignoreSelector: '[data-eye]',
+      onReorder: function (info) {
+        var rows = info.order || [];
+        var byKey = {};
+        entries.forEach(function (e) { byKey[e.key] = e; });
+        var next = [];
+        for (var i = 0; i < rows.length; i++) {
+          var e = byKey[rows[i].getAttribute('data-key')];
+          if (e) next.push(e);
+        }
+        if (next.length === entries.length && !sameOrder(next, entries)) {
+          entries = next;
+          savePrefs();
+        }
+      },
     });
-    document.addEventListener('pointermove', function (ev) {
-      if (!drag) return;
-      drag.row.style.top = (drag.top + ev.clientY - drag.startY) + 'px';
-      placePlaceholder(ev.clientY);
-    });
-    document.addEventListener('pointerup', finishDrag);
-    document.addEventListener('pointercancel', finishDrag);
 
     document.addEventListener('keydown', function (ev) {
       if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k') {
@@ -589,108 +586,6 @@ _START_JS = r"""
     return true;
   }
 
-
-  function reorderWithFlip(mutate) {
-    var list = $('mgrList');
-    var nodes = [];
-    var kids = list.children;
-    for (var i = 0; i < kids.length; i++) {
-      if (kids[i].classList && kids[i].classList.contains('mrow')) nodes.push(kids[i]);
-    }
-    // 先落定上一轮动画（清 transform）再测布局位置，避免叠加错位
-    for (var i = 0; i < nodes.length; i++) {
-      nodes[i].style.transition = 'none';
-      nodes[i].style.transform = '';
-    }
-    var tops = [];
-    for (var i = 0; i < nodes.length; i++) tops.push(nodes[i].getBoundingClientRect().top);
-    mutate();
-    for (var i = 0; i < nodes.length; i++) {
-      var n = nodes[i];
-      var after = n.getBoundingClientRect().top;
-      var d = tops[i] - after;
-      if (Math.abs(d) > 0.5) {
-        n.style.transform = 'translateY(' + d + 'px)';
-        void n.offsetHeight; // 强制回流：让过渡从偏移值起跳
-        n.style.transition = 'transform .18s cubic-bezier(.25,.46,.45,.94)';
-        n.style.transform = '';
-      } else {
-        n.style.transition = '';
-      }
-    }
-  }
-
-  function beginDrag(ev, row) {
-    var list = $('mgrList');
-    var rect = row.getBoundingClientRect();
-    var ph = document.createElement('li');
-    ph.className = 'mplaceholder';
-    ph.style.height = rect.height + 'px';
-    list.insertBefore(ph, row);
-    list.removeChild(row);
-    document.body.appendChild(row);
-    row.style.position = 'fixed';
-    row.style.left = rect.left + 'px';
-    row.style.top = rect.top + 'px';
-    row.style.width = rect.width + 'px';
-    row.style.height = rect.height + 'px';
-    row.style.margin = '0';
-    row.style.zIndex = '40';
-    row.style.pointerEvents = 'none';
-    row.classList.add('dragging');
-    drag = { row: row, ph: ph, startY: ev.clientY, top: rect.top, pointerId: ev.pointerId };
-  }
-
-  function placePlaceholder(clientY) {
-    if (!drag) return;
-    var list = $('mgrList');
-    var rows = list.querySelectorAll('.mrow'); // 被拖行已移到 body，不在其中
-    var after = null;
-    for (var i = 0; i < rows.length; i++) {
-      var b = rows[i].getBoundingClientRect();
-      if (clientY < b.top + b.height / 2) { after = rows[i]; break; }
-    }
-    var curNext = drag.ph.nextElementSibling;
-    if ((after || null) === (curNext || null)) return;
-    reorderWithFlip(function () {
-      if (after) list.insertBefore(drag.ph, after); else list.appendChild(drag.ph);
-    });
-  }
-
-  function finishDrag() {
-    if (!drag) return;
-    var list = $('mgrList');
-    var row = drag.row;
-    var ph = drag.ph;
-    if (ph.parentNode) {
-      list.insertBefore(row, ph);
-      list.removeChild(ph);
-    } else {
-      list.appendChild(row);
-    }
-    row.style.position = '';
-    row.style.left = '';
-    row.style.top = '';
-    row.style.width = '';
-    row.style.height = '';
-    row.style.margin = '';
-    row.style.zIndex = '';
-    row.style.pointerEvents = '';
-    row.classList.remove('dragging');
-    drag = null;
-    var rows = list.querySelectorAll('.mrow');
-    var byKey = {};
-    entries.forEach(function (e) { byKey[e.key] = e; });
-    var next = [];
-    for (var i = 0; i < rows.length; i++) {
-      var e = byKey[rows[i].getAttribute('data-key')];
-      if (e) next.push(e);
-    }
-    if (next.length === entries.length && !sameOrder(next, entries)) {
-      entries = next;
-      savePrefs();
-    }
-  }
 
   bind();
 })();
@@ -711,10 +606,11 @@ def build_document(theme_css: str, dark: bool) -> str:
         '<meta charset="utf-8">\n'
         + _CSP + "\n"
         + '<style id="theme">' + theme_css + "</style>\n"
-        + "<style>body{" + font_css + "}" + _START_CSS + "</style>\n"
+        + "<style>body{" + font_css + "}" + _START_CSS + DRAG_SORT_STYLE + "</style>\n"
         + "</head>\n<body>\n"
         + _START_HTML
         + '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>\n'
+        + "<script>" + DRAG_SORT_SCRIPT + "</script>\n"
         + "<script>" + _START_JS + "</script>\n"
         + "</body>\n</html>\n"
     )
