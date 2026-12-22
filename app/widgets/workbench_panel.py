@@ -1780,7 +1780,10 @@ class WorkbenchPanel(QWidget):
         """页签点击：按 tab_id 定位 stack 索引（与 _tab_ids 顺序一致）"""
         idx = self._tab_id_index(tab_id)
         if idx is not None:
-            if tab_id not in self._start_tabs:
+            # 点当前页签不构成「主动使用」：双击当前页签切换撑满时，第一次按下
+            # 先发 clicked，若在此清掉自动展开标记，关闭最后一个内容页签就不再
+            # 自动收起工作台
+            if idx != self.current_tab() and tab_id not in self._start_tabs:
                 self.user_content_requested.emit()
             # user=True：用户主动切换才发射 current_tab_changed → 宿主写页签记忆
             self.set_current_tab(idx, user=True)

@@ -309,7 +309,7 @@ def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
             return super().update_session_by_id(sid, messages, **kwargs)
 
     hm = _BlockingHistory()
-    backend._history_manager = hm
+    setattr(backend, "_history_manager", hm)
     backend.send_to_session("sess-a", "hi", session=sa)
     engine = engines["sess-a"]
     terminal_events: list[tuple[str, str]] = []
@@ -350,6 +350,7 @@ def test_send_to_session_reloads_background_session_from_history(qapp):
             }
 
     backend._history_manager = _History()
+    backend._owned_session_ids.add("sess-gone")
     assert backend._session_by_id("sess-gone") is None
 
     rid = backend.send_to_session("sess-gone", "定时提醒")

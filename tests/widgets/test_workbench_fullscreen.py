@@ -117,6 +117,20 @@ def test_fullscreen_survives_tab_switch(tm_window, add_chat, qtbot):
     assert tm_window._splitter.sizes()[2] <= 834
 
 
+def test_auto_close_after_double_click_fullscreen(tm_window, add_chat, qtbot):
+    """自动展开的工作台：双击页签进入撑满后关闭最后一个内容页签仍自动收起"""
+    add_chat("A")
+    tm_window.set_workbench_visible(True, animate=False, auto=True)
+    panel = tm_window.workbench_panel
+    panel.open_card_tab("card-1", "测试卡", QWidget(), activate=True)
+    # 双击页签：第一次按下先触发 clicked，再触发 double_clicked 切换撑满
+    panel._on_tab_clicked("card-1")
+    panel._on_tab_double_clicked("card-1")
+    assert tm_window.is_workbench_fullscreen()
+    panel.close_card_tab("card-1", user=True)
+    assert not tm_window.is_workbench_visible(), "关闭最后一个内容页签应自动收起工作台"
+
+
 def test_fullscreen_refills_after_window_state_resize(tm_window, add_chat, qtbot):
     """撑满态下窗口最大化/还原（状态切换 guard 期间 resize）后工作台必须重新填满右侧"""
     add_chat("A")
