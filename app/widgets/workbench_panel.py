@@ -335,6 +335,8 @@ class WorkbenchPanel(QWidget):
     tabs_exhausted = pyqtSignal()
     # 用户主动点内容页签/开始页条目：宿主据此把自动展开转为手动使用
     user_content_requested = pyqtSignal()
+    # 双击页签：宿主据此切换工作台撑满/退出撑满（替代标题栏全屏按钮）
+    tab_double_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1182,6 +1184,7 @@ class WorkbenchPanel(QWidget):
                 max_width=TAB_MAX_WIDTH,
             )
             btn.clicked.connect(self._on_tab_clicked)
+            btn.double_clicked.connect(self._on_tab_double_clicked)
             btn.close_clicked.connect(self._on_tab_close_requested)
             btn.installEventFilter(self)
             self._tab_bar_layout.addWidget(btn)
@@ -1781,6 +1784,10 @@ class WorkbenchPanel(QWidget):
                 self.user_content_requested.emit()
             # user=True：用户主动切换才发射 current_tab_changed → 宿主写页签记忆
             self.set_current_tab(idx, user=True)
+
+    def _on_tab_double_clicked(self, tab_id: str) -> None:
+        """双击页签：切换工作台撑满/退出撑满（单击已先切到该页签）。"""
+        self.tab_double_clicked.emit()
 
     def _tab_id_index(self, tab_id: str) -> Optional[int]:
         # 注意：tab 顺序与 _tab_buttons 一致；与 _stack 顺序也一致（同步添加）

@@ -1426,6 +1426,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._wb_tab_by_scope: Dict[str, Optional[str]] = {}
         # 当前展开是否由程序自动触发（diff/撤销/网页等）：内容页签全关时自动收起
         self._wb_auto_expanded_by_scope: Dict[str, bool] = {}
+        # 左侧边栏折叠意图按会话独立（scope=session_id 回退 window_id）：
+        # 无记录默认展开；启动首会话从 ui_sidebar_collapsed 恢复
+        self._sidebar_collapsed_by_scope: Dict[str, bool] = {}
         self._wb_width_memory: int = 0
         # 侧栏重开时工作台临时让出的宽度（对齐 codefox workPanelYieldedWidth）
         self._wb_yielded_width: Optional[int] = None
@@ -1578,6 +1581,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 自动展开的工作台：内容页签全部关闭 → 自动收起（手动展开停在开始页）
         self.workbench_panel.tabs_exhausted.connect(self._on_workbench_tabs_exhausted)
         self.workbench_panel.user_content_requested.connect(self._on_workbench_user_content_requested)
+        # 双击页签 = 切换工作台撑满/退出撑满（不必再点标题栏全屏按钮）
+        self.workbench_panel.tab_double_clicked.connect(self.toggle_workbench_fullscreen)
         # 页面请求切换工作目录 → 转发给当前活跃窗口（实例缓存/分支标签/团队广播）
         self.workbench_panel.workingDirChanged.connect(self._on_workbench_working_dir_changed)
         self.titleBar.workbench_toggle_requested.connect(self.toggle_workbench)
@@ -2367,6 +2372,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if scope:
             mem[scope] = False
         return False
+
+    def _sidebar_collapsed_for_scope(self, scope: str) -> bool:
+        """某会话的左侧边栏折叠意图；无记录默认展开（启动首会话由 _bind_session 写入）。"""
+        mem = getattr(self, "_sidebar_collapsed_by_scope", None)
+        if mem is None:
+            mem = self._sidebar_collapsed_by_scope = {}
+        if scope in mem:
+            return bool(mem[scope])
+        if scope:
+            mem[scope] = False
+        return False
+
+    def _remember_sidebar_collapsed(self, collapsed: bool) -> None:
+        """记录当前会话的用户侧栏折叠意图（挤压自动折叠/程序让位不写）。"""
+        scope = self._wb_scope_key()
+        if scope:
+            self._sidebar_collapsed_by_scope[scope] = bool(collapsed)
 
     def _wb_tab_for_scope(self, scope: str) -> Optional[str]:
         mem = getattr(self, "_wb_tab_by_scope", None) or {}
@@ -4264,6 +4286,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 from app.utils.config import Settings
 
                 Settings.get_instance().ui_sidebar_collapsed.value = True
+                self._remember_sidebar_collapsed(True)
                 panel._update_toggle_button(switch_ui=False)
             self._left_card_prev_collapsed = True
             try:
@@ -4879,9 +4902,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         #   落位会把卡片编排冲掉（表现为卡片打开后 TabPanel 又弹回展开态）。
         if self._left_card_area_active() or self._tab_panel._animating:
             return
-        # 实时读 cfg：补射跟随用户最新折叠意图（启动后用户已操作的，
-        # 按最新值落位；不用启动快照——它会把 0.7s 内的新操作静默翻回）
-        saved_collapsed = bool(Settings.get_instance().ui_sidebar_collapsed.value)
+        # 实时读当前会话的折叠意图（补射跟随最新操作）；尚无会话 scope 记录时
+        # （启动早期）回退持久化偏好。
+        _sb_mem = getattr(self, "_sidebar_collapsed_by_scope", None) or {}
+        if _sb_mem:
+            saved_collapsed = bool(_sb_mem.get(self._wb_scope_key(), False))
+        else:
+            saved_collapsed = bool(Settings.get_instance().ui_sidebar_collapsed.value)
         # 留档启动恢复目标态：切页保宽的快照可能拍在本方法生效之前（启动期
         # 面板还是默认展开态），迟到执行会把手动折叠态翻回展开。守卫见
         # _restore_tab_frame_after_tab_switch。
@@ -5779,6 +5806,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _cfg = Settings.get_instance()
         if panel is not None and _cfg.ui_sidebar_collapsed.value != panel._collapsed:
             _cfg.ui_sidebar_collapsed.value = panel._collapsed
+        if panel is not None:
+            self._remember_sidebar_collapsed(panel._collapsed)
         # ── #14 收尾：折叠/展开动画仍运行则跳过恢复，交 #4 动画 finally 统一恢复 ──
         # 动画收尾由 _on_sidebar_anim_finished(try/finally) 恢复
         # _content_area(setUpdatesEnabled True) 与 _set_cards_resize_preview_mode(False)。
@@ -6528,13 +6557,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         try:
             self._ensure_view_registered(view)
             if not getattr(self, "_wb_startup_restored", False):
-                # 启动后首个会话：恢复上次持久化的展开偏好；之后新会话默认收起
+                # 启动后首个会话：恢复上次持久化的展开/折叠偏好；之后新会话默认收起/展开
                 self._wb_startup_restored = True
                 mem = getattr(self, "_wb_visible_by_scope", None)
                 if mem is None:
                     mem = self._wb_visible_by_scope = {}
                 if sid not in mem:
                     mem[sid] = bool(Settings.get_instance().ui_workbench_visible.value)
+                sb_mem = getattr(self, "_sidebar_collapsed_by_scope", None)
+                if sb_mem is None:
+                    sb_mem = self._sidebar_collapsed_by_scope = {}
+                if sid not in sb_mem:
+                    sb_mem[sid] = bool(Settings.get_instance().ui_sidebar_collapsed.value)
             prev_sid = self._current_view_session_id()
             if prev_sid != sid:
                 view._switch_to_session_by_id(sid)
@@ -6651,22 +6685,24 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             #   宽度/折叠态并抑制切页期折叠，切页完成后按「切页前后不变」恢复。
             _prev_left_w = 0
             _prev_collapsed = False
+            _target_collapsed = False
             try:
                 _sizes = self._splitter.sizes()
                 _prev_left_w = _sizes[0] if _sizes else 0
-                _prev_collapsed = bool(self._tab_panel._collapsed)
-                # ★ 挤压折叠非用户意图：切页时若左栏是被挤压收起的
-                #   （_collapsed_by_squeeze），切前真实意图是展开态（意图宽即
-                #   saved），切回后应恢复展开，而非停留在挤压折叠的图标条。
-                if _prev_collapsed and getattr(self._tab_panel, "_collapsed_by_squeeze", False):
-                    _prev_collapsed = False
+                # 左侧边栏折叠态按会话独立记忆（对齐右侧工作台）：目标会话意图
+                # 决定切页后的折叠态；无记录默认展开。
+                _target_collapsed = self._sidebar_collapsed_for_scope(self._wb_scope_key())
+                _prev_collapsed = _target_collapsed
                 # ★ 全局统一宽度（2026-11-02 语义定案，替代 per-tab 记忆）：
                 #   所有标签页共享同一宽度真源 _saved_panel_frame_width，
                 #   最后一次拖拽对每页生效，切页宽度恒定。
                 #   展开态以意图宽为恢复基准：即时宽度可能已被工作台挤压
                 #   污染（切回后空间释放，意图宽仍有效且可达）；saved 缺省
-                #   （从未拖拽）时退化为即时宽。
-                _prev_left_w = self._tab_switch_baseline_width(_prev_left_w, _prev_collapsed)
+                #   （从未拖拽）时退化为即时宽。折叠态用折叠宽。
+                if _prev_collapsed:
+                    _prev_left_w = self._tab_panel._collapsed_min_width + _FRAME_PADDING_X
+                else:
+                    _prev_left_w = self._tab_switch_baseline_width(_prev_left_w, False)
                 # 快照切页时刻的意图宽：restore 执行时（含 250ms 动画重试）若
                 # 基准已变（中间发生了新拖拽/挤压恢复/卡片编排），放弃恢复
                 self._tab_switch_saved_snapshot = (
@@ -6694,6 +6730,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._activate_content_page(win)
             self._sync_team_title_to_view(win)
             self.activeTabChanged.emit(index)
+            # 左侧边栏折叠态按目标会话意图瞬切（与右侧工作台同款会话独立）
+            try:
+                if bool(self._tab_panel._collapsed) != _target_collapsed:
+                    self._tab_panel._collapsed_by_squeeze = False
+                    self._tab_panel.set_collapsed(_target_collapsed)
+                    self._on_sidebar_toggled(_target_collapsed, animate=False, auto=True)
+            except Exception:
+                pass
             # UI 插件浮动卡片按标签页投影显隐（per-tab 隔离）：
             # 卡片单实例挂全局容器，这里按目标标签页的可见记录 show/hide
             try:
@@ -6814,7 +6858,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         scope = str(scope or "")
         if not scope:
             return
-        for mem in (getattr(self, "_wb_visible_by_scope", None), getattr(self, "_wb_tab_by_scope", None)):
+        for mem in (
+            getattr(self, "_wb_visible_by_scope", None),
+            getattr(self, "_wb_tab_by_scope", None),
+            getattr(self, "_sidebar_collapsed_by_scope", None),
+        ):
             if isinstance(mem, dict):
                 mem.pop(scope, None)
         try:

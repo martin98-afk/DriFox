@@ -13,14 +13,29 @@
 """
 
 import os
+import re
 import sys
 from typing import Callable, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt5.QtGui import (
     QBrush,
     QColor,
+    QDesktopServices,
     QFont,
     QIcon,
     QImageReader,
@@ -111,9 +126,13 @@ _TEXT_NAMES = {
 }
 
 
-# markdown：渲染态 + 三态循环（渲染 / 源码高亮 / 源码纯文本）
+# markdown / HTML：渲染态 + 三态循环（渲染 / 源码高亮 / 源码纯文本）
 _MD_EXTS = {".md", ".markdown"}
+_HTML_EXTS = {".html", ".htm"}
 _MD_CYCLE = {"render": "source_hl", "source_hl": "source_plain", "source_plain": "render"}
+# 渲染态走插件 WebView 的类型；文本类（可读/可编辑）类型
+_RICH_KINDS = ("markdown", "html")
+_TEXT_KINDS = ("text", "markdown", "html")
 
 # 预览页 _content 页索引
 _PAGE_TEXT = 1
@@ -145,7 +164,7 @@ _IMAGE_EXTS = _image_exts()
 
 
 def detect_kind(path: str) -> str:
-    """判定预览类型：``"image"`` / ``"markdown"`` / ``"text"`` / ``""``（不支持）"""
+    """判定预览类型：``"image"`` / ``"markdown"`` / ``"html"`` / ``"text"`` / ``""``（不支持）"""
     try:
         if not path or not os.path.isfile(path):
             return ""
@@ -157,6 +176,8 @@ def detect_kind(path: str) -> str:
         return "image"
     if ext in _MD_EXTS:
         return "markdown"
+    if ext in _HTML_EXTS:
+        return "html"
     if ext in _TEXT_EXTS or name in _TEXT_NAMES:
         return "text"
     return ""
@@ -1270,6 +1291,184 @@ class _FindBar(QFrame):
         self._close_btn.setIcon(icons.CLOSE.icon(color=secondary))
 
 
+# ── markdown 渲染态（插件 WebView / Servo）────────────────
+
+# 页面内滚动条变量：与主程序统一视觉语言对齐（6px 细圆角半透明条，无轨道）
+_MD_CSS = """
+:root {
+  --drifox-scrollbar-size: 6px;
+  --drifox-scrollbar-thumb-inset: 0px;
+  --drifox-scrollbar-thumb-border-width: 0px;
+  --drifox-scrollbar-radius: 3px;
+  --drifox-scrollbar-opacity: 1;
+  --drifox-scrollbar-track: transparent;
+  --drifox-scrollbar-thumb: @SCROLL_THUMB@;
+  --drifox-scrollbar-thumb-border-color: transparent;
+}
+html, body { margin: 0; padding: 0; background: transparent; }
+body {
+  color: @TEXT@;
+  font-family: @FONT_FAMILY@;
+  font-size: @FONT_SIZE@px;
+  line-height: 1.65;
+  padding: 14px 18px 28px;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+article.md > :first-child { margin-top: 0; }
+article.md > :last-child { margin-bottom: 0; }
+h1, h2, h3, h4, h5, h6 { color: @TEXT@; font-weight: 600; line-height: 1.3; margin: 1.1em 0 0.55em; }
+h1 { font-size: 1.55em; padding-bottom: 0.3em; border-bottom: 1px solid @BORDER@; }
+h2 { font-size: 1.32em; padding-bottom: 0.25em; border-bottom: 1px solid @BORDER@; }
+h3 { font-size: 1.15em; }
+h4 { font-size: 1.02em; }
+h5, h6 { font-size: 0.95em; color: @SECONDARY@; }
+p { margin: 0.65em 0; }
+a { color: @ACCENT@; text-decoration: none; }
+a:hover { text-decoration: underline; }
+ul, ol { margin: 0.65em 0; padding-left: 1.7em; }
+li { margin: 0.22em 0; }
+li > p { margin: 0.25em 0; }
+blockquote { margin: 0.7em 0; padding: 2px 0 2px 12px; border-left: 3px solid @ACCENT@; color: @SECONDARY@; }
+blockquote > :first-child { margin-top: 0; }
+blockquote > :last-child { margin-bottom: 0; }
+hr { border: none; border-top: 1px solid @BORDER@; margin: 1.1em 0; }
+img { max-width: 100%; height: auto; border-radius: 4px; }
+table { border-collapse: collapse; border-spacing: 0; width: 100%; margin: 0.75em 0; }
+th, td { border: 1px solid @BORDER@; padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th { background: @TABLE_HEAD_BG@; font-weight: 600; }
+tr:nth-child(even) td { background: @TABLE_STRIPE@; }
+code { font-family: @MONO_FAMILY@; font-size: 0.92em; background: @CODE_BG@; padding: 1px 5px; border-radius: 4px; }
+pre { margin: 0.75em 0; padding: 10px 12px; background: @CODE_BG@; border-radius: 6px; overflow-x: auto; line-height: 1.5; }
+pre code { background: transparent; padding: 0; border-radius: 0; font-size: 0.92em; }
+.codehilite { background: transparent !important; margin: 0.75em 0; }
+.codehilite pre { margin: 0; }
+.codehilite span { background: transparent !important; }
+"""
+
+# 链接拦截：本地文档不允许直接导航到外部地址，统一交给宿主用默认程序打开
+_MD_JS = """
+(function () {
+  function intercept(channel) {
+    document.addEventListener('click', function (e) {
+      var el = e.target;
+      while (el && el !== document && !(el.tagName === 'A' && el.getAttribute('href'))) el = el.parentElement;
+      if (!el || el === document) return;
+      var href = el.getAttribute('href') || '';
+      if (!href || href.charAt(0) === '#') return;
+      e.preventDefault();
+      try { channel.objects.preview.openLink(href); } catch (err) {}
+    }, true);
+  }
+  if (window.qt && qt.webChannelTransport && window.QWebChannel) {
+    new QWebChannel(qt.webChannelTransport, intercept);
+  }
+})();
+"""
+
+
+def _markdown_html(
+    text: str,
+    *,
+    is_dark: bool,
+    text_color: QColor,
+    secondary: QColor,
+    accent: QColor,
+    border: QColor,
+    font_family: str,
+    font_size: int,
+) -> Optional[str]:
+    """markdown → 完整 HTML 文档（供插件 WebView 渲染）；markdown 库不可用/失败返回 None"""
+    try:
+        import markdown
+    except Exception:
+        return None
+    try:
+        md = markdown.Markdown(
+            extensions=["fenced_code", "codehilite", "tables"],
+            extension_configs={
+                "codehilite": {
+                    "noclasses": True,
+                    "pygments_style": "friendly" if not is_dark else "dracula",
+                    "guess_lang": False,
+                }
+            },
+            output_format="html5",
+        )
+        body = md.convert(text or "")
+    except Exception:
+        return None
+    border_rgba = f"rgba({border.red()},{border.green()},{border.blue()},90)"
+    family = (font_family or "Microsoft YaHei").replace("'", "")
+    css = (
+        _MD_CSS.replace("@TEXT@", text_color.name())
+        .replace("@SECONDARY@", secondary.name())
+        .replace("@ACCENT@", accent.name())
+        .replace("@BORDER@", border_rgba)
+        .replace("@CODE_BG@", "rgba(255,255,255,0.07)" if is_dark else "rgba(0,0,0,0.05)")
+        .replace("@TABLE_HEAD_BG@", "rgba(255,255,255,0.08)" if is_dark else "rgba(0,0,0,0.045)")
+        .replace("@TABLE_STRIPE@", "rgba(255,255,255,0.03)" if is_dark else "rgba(0,0,0,0.02)")
+        .replace("@SCROLL_THUMB@", "rgba(255,255,255,0.20)" if is_dark else "rgba(0,0,0,0.22)")
+        .replace("@FONT_FAMILY@", f"'{family}', -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif")
+        .replace("@MONO_FAMILY@", "'SF Mono', 'Cascadia Mono', Menlo, Consolas, 'Courier New', monospace")
+        .replace("@FONT_SIZE@", str(int(font_size)))
+    )
+    return (
+        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        f"<style>{css}</style></head><body><article class=\"md\">{body}</article>"
+        "<script src=\"qrc:///qtwebchannel/qwebchannel.js\"></script>"
+        f"<script>{_MD_JS}</script></body></html>"
+    )
+
+
+def _html_preview_document(text: str, *, is_dark: bool) -> str:
+    """用户 HTML 文件 → 可预览文档：统一 utf-8 / 滚动条变量，并注入链接拦截脚本"""
+    html = text or "<!doctype html><html><body></body></html>"
+    thumb = "rgba(255,255,255,0.20)" if is_dark else "rgba(0,0,0,0.22)"
+    style = (
+        "<style>:root{--drifox-scrollbar-size:6px;--drifox-scrollbar-thumb-inset:0px;"
+        "--drifox-scrollbar-thumb-border-width:0px;--drifox-scrollbar-radius:3px;"
+        f"--drifox-scrollbar-track:transparent;--drifox-scrollbar-thumb:{thumb};"
+        "--drifox-scrollbar-thumb-border-color:transparent;}</style>"
+    )
+    scripts = (
+        '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>'
+        f"<script>{_MD_JS}</script>"
+    )
+    # read_text_full 已解码为 str，setHtml 写入临时文件是 utf-8；已有 charset 声明改成 utf-8
+    html, replaced = re.subn(
+        r"<meta[^>]+charset\s*=[^>]*>",
+        '<meta charset="utf-8">',
+        html,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    prefix = ("" if replaced else '<meta charset="utf-8">') + style
+    head = re.search(r"<head(?:\s[^>]*)?>", html, flags=re.IGNORECASE)
+    if head:
+        html = html[: head.end()] + prefix + html[head.end() :]
+    else:
+        html = prefix + html
+    body_end = re.search(r"</body\s*>", html, flags=re.IGNORECASE)
+    if body_end:
+        html = html[: body_end.start()] + scripts + html[body_end.start() :]
+    else:
+        html = html + scripts
+    return html
+
+
+class _MdLinkBridge(QObject):
+    """markdown 渲染页的链接桥：JS 拦截 <a> 点击后交给宿主打开"""
+
+    def __init__(self, page, parent=None):
+        super().__init__(parent)
+        self._page = page
+
+    @pyqtSlot(str)
+    def openLink(self, href: str) -> None:
+        self._page._open_md_link(href)
+
+
 class FilePreviewPage(QWidget):
     """卡片内预览页：顶栏（返回 + 文件名 + 视图开关 + 打开方式）+ 内容区"""
 
@@ -1288,10 +1487,18 @@ class FilePreviewPage(QWidget):
         self._md_source_loaded = False
         self._md_render_key: Tuple = ()
         self._md_token = 0
+        # markdown 渲染态：插件 WebView（Servo）优先，加载失败/不可用时回退 QTextBrowser
+        self._md_web = None
+        self._md_web_ok = False
+        self._md_web_disabled = False
+        self._md_channel = None
+        self._md_bridge = None
+        self._font_family = "Microsoft YaHei"
         self._font_size = 14
         self._text_color = QColor(220, 220, 220)
         self._secondary_color = QColor(150, 150, 150)
         self._accent_color = QColor(80, 150, 220)
+        self._border_color = QColor(255, 255, 255, 30)
         self._is_dark = True
         self._has_opener_icon = False
         self._zoom_label_enabled = False  # 卡片内页默认不显示百分比（窄栏让给文件名）
@@ -1324,9 +1531,12 @@ class FilePreviewPage(QWidget):
 
     def focus_content(self) -> None:
         """把键盘焦点交给当前内容视图，让 ⌘F/⌘E/⌘S 立即可用（快捷预览不调用，保住树上的方向键导航）"""
-        if self._kind == "markdown" and self._content.currentIndex() == _PAGE_MD:
-            self._md_view.setFocus()
-        elif self._kind in ("text", "markdown"):
+        if self._kind in _RICH_KINDS and self._content.currentIndex() == _PAGE_MD:
+            if self._md_web_ok and self._md_web is not None:
+                self._md_web.setFocus()
+            else:
+                self._md_view.setFocus()
+        elif self._kind in _TEXT_KINDS:
             self._code_view.setFocus()
 
     # ── 差异 / 跳行（工具卡编辑类工具投递）──
@@ -1339,7 +1549,7 @@ class FilePreviewPage(QWidget):
             prefer_diff_view: True = 直接进差异视图（带 +/- 底色与新旧行号），
                 False = 留源码视图，只给变更行加底色并跳行
         """
-        if self._kind not in ("text", "markdown") or not diff_text:
+        if self._kind not in _TEXT_KINDS or not diff_text:
             return False
         model = diff_for_path(diff_text, self._path)
         if not model:
@@ -1353,9 +1563,9 @@ class FilePreviewPage(QWidget):
 
     def jump_to_line(self, line: int) -> bool:
         """跳到指定行（1 起）；当前不是文本视图时返回 False"""
-        if self._kind not in ("text", "markdown") or line <= 0:
+        if self._kind not in _TEXT_KINDS or line <= 0:
             return False
-        if self._kind == "markdown" and self._md_mode == "render":
+        if self._kind in _RICH_KINDS and self._md_mode == "render":
             self._md_mode = "source_hl"
             self._apply_md_mode()
         elif self._content.currentIndex() != _PAGE_TEXT:
@@ -1371,7 +1581,7 @@ class FilePreviewPage(QWidget):
         btn = getattr(self, "_diff_btn", None)
         if btn is None:
             return
-        available = self._code_view.has_diff() and self._kind in ("text", "markdown")
+        available = self._code_view.has_diff() and self._kind in _TEXT_KINDS
         btn.setVisible(available)
         if not available:
             return
@@ -1394,7 +1604,7 @@ class FilePreviewPage(QWidget):
         # 新文件：旧差异一律作废（差异属于上一个文件），由调用方随后投递
         self._code_view.set_diff(None)
         self._sync_diff_button()
-        text_like = self._kind in ("text", "markdown")
+        text_like = self._kind in _TEXT_KINDS
         name = os.path.basename(path) or path
         self._name_label.setText(name)
         self._name_label.setToolTip(path)
@@ -1420,7 +1630,7 @@ class FilePreviewPage(QWidget):
             self._content.setCurrentIndex(0)
             self._set_hint(hint)
             return True
-        if self._kind in ("text", "markdown"):
+        if self._kind in _TEXT_KINDS:
             try:
                 text, hint, meta = read_text_full(path)
             except Exception as e:  # noqa: BLE001
@@ -1429,7 +1639,7 @@ class FilePreviewPage(QWidget):
             self._base_hint = hint
             self._text_meta = meta
             self._sync_edit_available()
-            if self._kind == "markdown":
+            if self._kind in _RICH_KINDS:
                 # 渲染放下一拍：布局 18k 字符的文档要 ~120ms，先让点击有响应。
                 # 源码态内容懒加载（切到源码才跑语法分析）。
                 self._md_text = text
@@ -1438,6 +1648,13 @@ class FilePreviewPage(QWidget):
                 current = self._md_view.document()
                 if current is not None and not current.isEmpty():
                     self._replace_md_document(QTextDocument(self._md_view))
+                # WebView 也清掉上一份文档，避免下一拍渲染前闪现旧文件内容
+                if self._md_web is not None and self._md_web_ok:
+                    self._md_web_ok = False
+                    try:
+                        self._md_web.setHtml("")
+                    except Exception:
+                        pass
                 self._refresh_control_icons()
                 self._md_token += 1
                 QTimer.singleShot(0, lambda t=self._md_token: self._render_md_async(t))
@@ -1502,8 +1719,10 @@ class FilePreviewPage(QWidget):
         path = self._path
         if not path or not self._kind:
             return "", 0, 0, ""
-        if self._kind in ("text", "markdown"):
+        if self._kind in _TEXT_KINDS:
             source_mode = self._content.currentIndex() == _PAGE_TEXT
+            if not source_mode and self._md_web_ok and self._md_web is not None:
+                return path, 0, 0, ""  # WebView 渲染态无法同步取选区
             view = self._code_view if source_mode else self._md_view
             cursor = view.textCursor()
             if not cursor.hasSelection():
@@ -1546,7 +1765,7 @@ class FilePreviewPage(QWidget):
         btn = getattr(self, "_edit_btn", None)
         if btn is None:
             return
-        text_like = self._kind in ("text", "markdown")
+        text_like = self._kind in _TEXT_KINDS
         btn.setVisible(text_like and self._edit_allowed)
         btn.setEnabled(text_like and self._edit_allowed and not self._text_meta.get("truncated"))
         if self._text_meta.get("truncated"):
@@ -1577,14 +1796,14 @@ class FilePreviewPage(QWidget):
             self._edit_btn.setChecked(False)
 
     def _enter_edit(self) -> bool:
-        if self._kind not in ("text", "markdown") or not self._edit_allowed:
+        if self._kind not in _TEXT_KINDS or not self._edit_allowed:
             return False
         if self._text_meta.get("truncated"):
             self._set_hint("文件过大（仅显示前部分），不可编辑")
             return False
         if self._content.currentIndex() == 2:
             return False
-        if self._kind == "markdown" and self._md_mode == "render":
+        if self._kind in _RICH_KINDS and self._md_mode == "render":
             self._md_mode = "source_hl"
             self._apply_md_mode()
         if self._code_view.has_diff():
@@ -1690,7 +1909,7 @@ class FilePreviewPage(QWidget):
 
     def save_current(self) -> bool:
         """把编辑内容按原编码/原行尾写回磁盘；成功返回 True"""
-        if not self._edit_mode or not self._path or self._kind not in ("text", "markdown"):
+        if not self._edit_mode or not self._path or self._kind not in _TEXT_KINDS:
             return False
         if self._text_meta.get("truncated"):
             self._set_hint("文件过大（仅显示前部分），不可编辑")
@@ -1725,7 +1944,7 @@ class FilePreviewPage(QWidget):
             pass
         self._source_text = text
         self._code_view.document().setModified(False)
-        if self._kind == "markdown":
+        if self._kind in _RICH_KINDS:
             self._md_text = text
             self._md_source_loaded = True
         self._save_btn.setEnabled(False)
@@ -1755,11 +1974,11 @@ class FilePreviewPage(QWidget):
             self.close_find()
 
     def open_find(self) -> None:
-        if self._kind not in ("text", "markdown"):
+        if self._kind not in _TEXT_KINDS:
             return
         if self._content.currentIndex() == 2:
             return  # 错误提示页
-        if self._kind == "markdown" and self._md_mode == "render":
+        if self._kind in _RICH_KINDS and self._md_mode == "render":
             self._md_mode = "source_hl"
             self._apply_md_mode()
         if self._content.currentIndex() != _PAGE_TEXT:
@@ -1901,6 +2120,7 @@ class FilePreviewPage(QWidget):
         """应用卡片主题色（字体 / 边框 / 行号 / 选区 / 提示条）"""
         colors = colors or {}
         family = font_family or colors.get("font_family", "Microsoft YaHei")
+        self._font_family = family
         self._font_size = int(font_size or colors.get("font_size", 14))
         text_color = colors.get("text", QColor(220, 220, 220))
         secondary = colors.get("text_secondary", QColor(150, 150, 150))
@@ -1910,6 +2130,7 @@ class FilePreviewPage(QWidget):
         self._text_color = text_color
         self._secondary_color = secondary
         self._accent_color = accent
+        self._border_color = border
         self._is_dark = bool(is_dark)
 
         selection = QColor(accent)
@@ -1973,8 +2194,8 @@ class FilePreviewPage(QWidget):
         self._md_view.document().setDefaultFont(md_font)
         # 只有主题/字体真的变了才重渲染：打开新预览时 set_colors 也会走这里，
         # 不加这道判据会把上一个文件白渲染一遍（实测 240ms）
-        if self._kind == "markdown" and self._md_text and self._md_render_key != self._theme_key():
-            self._render_markdown(self._path, self._md_text)
+        if self._kind in _RICH_KINDS and self._md_text and self._md_render_key != self._theme_key():
+            self._render_rich(self._kind, self._path, self._md_text)
         self._refresh_control_icons()
 
     def _refresh_control_icons(self) -> None:
@@ -1986,13 +2207,14 @@ class FilePreviewPage(QWidget):
         except Exception:
             pass
         try:
-            if self._kind == "markdown":
+            if self._kind in _RICH_KINDS:
                 mode = self._md_mode
                 icon = icons.VIEW if mode == "render" else icons.CODE
                 self._highlight_btn.setIcon(icon.icon(color=inactive if mode == "source_plain" else accent))
+                label = "HTML" if self._kind == "html" else "Markdown"
                 self._highlight_btn.setToolTip(
                     {
-                        "render": "Markdown 渲染（点击看源码）",
+                        "render": f"{label} 渲染（点击看源码）",
                         "source_hl": "源码 · 高亮开（点击切纯文本）",
                         "source_plain": "源码 · 纯文本（点击回渲染）",
                     }[mode]
@@ -2148,13 +2370,16 @@ class FilePreviewPage(QWidget):
         self._edit_sc.setContext(Qt.WidgetWithChildrenShortcut)
         self._edit_sc.activated.connect(self._on_toggle_edit)
 
-        # markdown 渲染视图：QTextBrowser（只读、无边框、背景交给主题）
+        # markdown 渲染视图：QTextBrowser（回退路径，只读、无边框、背景交给主题）
         self._md_view = QTextBrowser(self)
         self._md_view.setObjectName("file-preview-md")
         self._md_view.setFrameShape(QFrame.NoFrame)
         self._md_view.setOpenExternalLinks(True)
         self._md_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._md_view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        # 渲染态容器：0=QTextBrowser（回退），1=插件 WebView（懒创建）
+        self._md_stack = QStackedWidget(self)
+        self._md_stack.addWidget(self._md_view)
 
         self._msg_label = QLabel("", self)
         self._msg_label.setAlignment(Qt.AlignCenter)
@@ -2168,7 +2393,7 @@ class FilePreviewPage(QWidget):
         self._content.addWidget(self._image_view)  # 0: 图片
         self._content.addWidget(self._code_view)  # 1: 文本
         self._content.addWidget(self._msg_page)  # 2: 提示
-        self._content.addWidget(self._md_view)  # 3: markdown 渲染
+        self._content.addWidget(self._md_stack)  # 3: markdown 渲染
 
         layout.addWidget(self._header)
         layout.addWidget(self._find_bar)
@@ -2252,7 +2477,7 @@ class FilePreviewPage(QWidget):
 
     def _on_code_button(self) -> None:
         """顶栏 CODE 按钮：markdown 循环三态，其余文件仍是高亮开关"""
-        if self._kind == "markdown":
+        if self._kind in _RICH_KINDS:
             self._md_mode = _MD_CYCLE[self._md_mode]
             self._apply_md_mode()
             return
@@ -2260,7 +2485,7 @@ class FilePreviewPage(QWidget):
 
     def _apply_md_mode(self) -> None:
         """按三态切换内容页：渲染 / 源码高亮 / 源码纯文本"""
-        if self._kind != "markdown":
+        if self._kind not in _RICH_KINDS:
             return
         if self._md_mode == "render":
             self._content.setCurrentIndex(_PAGE_MD)
@@ -2283,9 +2508,9 @@ class FilePreviewPage(QWidget):
 
     def _render_md_async(self, token: int) -> None:
         """下一拍执行的实际渲染（token 防快速切文件时旧任务覆盖新内容）"""
-        if token != self._md_token or self._kind != "markdown" or not self._md_text:
+        if token != self._md_token or self._kind not in _RICH_KINDS or not self._md_text:
             return
-        self._render_markdown(self._path, self._md_text)
+        self._render_rich(self._kind, self._path, self._md_text)
         self._apply_md_mode()
 
     def _theme_key(self) -> Tuple:
@@ -2294,11 +2519,106 @@ class FilePreviewPage(QWidget):
             bool(self._is_dark),
             self._text_color.name(),
             self._font_size,
-            self._md_view.font().family(),
+            self._font_family,
         )
 
-    def _render_markdown(self, path: str, text: str) -> None:
-        """setMarkdown 渲染，并补 Qt 不生成的代码块/引用底色
+    def _ensure_md_web(self):
+        """懒创建 markdown/HTML 渲染 WebView（插件 WebView → Servo）；不可用返回 None"""
+        if self._md_web is not None:
+            return self._md_web
+        if self._md_web_disabled:
+            return None
+        try:
+            from PyQt5.QtWebChannel import QWebChannel
+
+            from app.plugins.sdk import WebView
+
+            web = WebView(self._md_stack)
+            web.setAttribute(Qt.WA_TranslucentBackground, True)
+            channel = QWebChannel(web)
+            bridge = _MdLinkBridge(self, web)
+            channel.registerObject("preview", bridge)
+            web.page().setWebChannel(channel)
+            web.loadFinished.connect(self._on_md_web_load_finished)
+            self._md_channel = channel
+            self._md_bridge = bridge
+            self._md_web = web
+            self._md_stack.addWidget(web)
+        except Exception as e:  # noqa: BLE001 — 缺 Servo 宿主/接口变化时回退 Qt
+            logger.warning(f"[FilePreview] markdown WebView 不可用，回退 Qt 渲染: {e}")
+            self._md_web_disabled = True
+            return None
+        return self._md_web
+
+    def _on_md_web_load_finished(self, ok: bool) -> None:
+        """WebView 加载失败（缺 Servo 宿主/进程启动失败）→ 本次会话回退 Qt 渲染"""
+        if ok or not self._md_web_ok or self._kind not in _RICH_KINDS or not self._md_text:
+            return
+        self._md_web_ok = False
+        self._md_web_disabled = True
+        if self._md_web is not None and self._md_stack.currentWidget() is self._md_web:
+            self._render_rich_qt(self._kind, self._path, self._md_text)
+
+    def _open_md_link(self, href: str) -> None:
+        """markdown 渲染页链接点击：外部地址/相对文件交给系统默认程序打开"""
+        href = (href or "").strip()
+        if not href or href.startswith("#"):
+            return
+        url = QUrl(href)
+        if url.scheme() in ("http", "https", "mailto", "file"):
+            QDesktopServices.openUrl(url)
+            return
+        base = os.path.dirname(self._path)
+        target = os.path.normpath(os.path.join(base, href.split("#", 1)[0]))
+        if os.path.exists(target):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+    def _render_rich(self, kind: str, path: str, text: str) -> None:
+        """渲染 markdown / HTML：优先插件 WebView（Servo + HTML），失败回退 QTextBrowser"""
+        self._md_text = text
+        web = self._ensure_md_web()
+        if web is not None:
+            if kind == "html":
+                html = _html_preview_document(text, is_dark=bool(self._is_dark))
+            else:
+                html = _markdown_html(
+                    text,
+                    is_dark=bool(self._is_dark),
+                    text_color=self._text_color,
+                    secondary=self._secondary_color,
+                    accent=self._accent_color,
+                    border=self._border_color,
+                    font_family=self._font_family,
+                    font_size=self._font_size,
+                )
+            if html:
+                self._md_stack.setCurrentWidget(web)
+                self._md_web_ok = True
+                web.setHtml(html, QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
+                self._md_render_key = self._theme_key()
+                return
+        self._render_rich_qt(kind, path, text)
+
+    def _render_rich_qt(self, kind: str, path: str, text: str) -> None:
+        """QTextBrowser 回退分发：HTML 直接 setHtml，markdown 走 setMarkdown 补样式"""
+        if kind == "html":
+            self._render_html_qt(path, text)
+        else:
+            self._render_markdown_qt(path, text)
+
+    def _render_html_qt(self, path: str, text: str) -> None:
+        """QTextBrowser 回退渲染 HTML"""
+        self._md_text = text
+        self._md_stack.setCurrentWidget(self._md_view)
+        doc = QTextDocument(self._md_view)
+        doc.setDefaultFont(self._md_view.font())
+        doc.setBaseUrl(QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
+        doc.setHtml(text)
+        self._replace_md_document(doc)
+        self._md_render_key = self._theme_key()
+
+    def _render_markdown_qt(self, path: str, text: str) -> None:
+        """QTextBrowser 回退渲染：setMarkdown，并补 Qt 不生成的代码块/引用底色
 
         ★ 先在未挂到视图上的 QTextDocument 里渲染完、改完块格式，最后
         setDocument 一次挂载。直接在 QTextBrowser.document() 上逐块
@@ -2306,6 +2626,7 @@ class FilePreviewPage(QWidget):
         文档 3.7ms → 243ms），差了两个量级。
         """
         self._md_text = text
+        self._md_stack.setCurrentWidget(self._md_view)
         doc = QTextDocument(self._md_view)
         doc.setDefaultFont(self._md_view.font())
         # 相对路径图片靠 baseUrl 解析（QTextBrowser 的资源查找起点）
@@ -2367,7 +2688,7 @@ class FilePreviewPage(QWidget):
 
     def _on_highlight_ready(self, language: str, skipped: str) -> None:
         """异步上色完成：补上语言名与降级提示（markdown 渲染态不抢提示位）"""
-        if self._kind == "markdown":
+        if self._kind in _RICH_KINDS:
             self._md_skipped = skipped
             if self._md_mode != "render":
                 self._set_hint(self._compose_hint(getattr(self, "_base_hint", ""), skipped))

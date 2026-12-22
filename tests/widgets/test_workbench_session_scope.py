@@ -178,3 +178,36 @@ def test_drop_session_workspace_state_clears_scope_memory(tm_window, add_chat, q
     assert "A" not in tm_window._wb_visible_by_scope
     assert "A" not in tm_window._wb_tab_by_scope
     assert "A" not in tm_window.workbench_panel._scope_tabs
+
+
+def test_sidebar_collapsed_memory_per_session(tm_window, add_chat, qtbot):
+    """左侧边栏折叠态按会话独立记忆：A 折叠不影响 B，切回 A 恢复折叠。"""
+    chat = add_chat("A")
+    current = SimpleNamespace(session_id="A")
+    chat.session_manager = SimpleNamespace(get_current_session=lambda: current)
+    tm_window._apply_active_window_switch(chat, -1)
+    assert tm_window._tab_panel._collapsed is False
+    tm_window._tab_panel._toggle_sidebar()
+    qtbot.wait(300)
+    assert tm_window._tab_panel._collapsed is True
+    assert tm_window._sidebar_collapsed_by_scope["A"] is True
+    current.session_id = "B"
+    tm_window._apply_active_window_switch(chat, -1)
+    assert tm_window._tab_panel._collapsed is False
+    current.session_id = "A"
+    tm_window._apply_active_window_switch(chat, -1)
+    assert tm_window._tab_panel._collapsed is True
+
+
+def test_double_click_tab_toggles_fullscreen(tm_window, add_chat, qtbot):
+    """双击工作台页签：进入撑满，再双击退出撑满（不必点标题栏全屏按钮）。"""
+    from PyQt5.QtCore import Qt
+
+    add_chat("A")
+    panel = tm_window.workbench_panel
+    tm_window.set_workbench_visible(True, animate=False)
+    btn = panel._tab_buttons[0]
+    qtbot.mouseDClick(btn, Qt.LeftButton)
+    assert tm_window.is_workbench_fullscreen() is True
+    qtbot.mouseDClick(btn, Qt.LeftButton)
+    assert tm_window.is_workbench_fullscreen() is False

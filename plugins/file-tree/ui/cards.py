@@ -1261,8 +1261,13 @@ class FileTreeCard(QWidget):
         hover_bg = "rgba(255,255,255,0.08)" if is_dark else "rgba(0,0,0,0.06)"
 
         tc_hex = self._colors["text"].name()
-        # 滚动条用系统原生样式：不再给树 / 预览文本视图注入统一滚动条 QSS
-        scrollbar_style = ""
+        # 滚动条用主程序统一视觉语言（细圆角半透明条），树 / 预览文本视图共用
+        try:
+            from app.plugins.sdk import get_unified_scrollbar_style
+
+            scrollbar_style = get_unified_scrollbar_style()
+        except Exception:
+            scrollbar_style = ""
         self._scrollbar_qss = scrollbar_style
 
         accent_tint = (
@@ -1280,6 +1285,7 @@ class FileTreeCard(QWidget):
             f"#file-tree-widget::item:hover {{"
             f"  background: {hover_bg};"
             f"}}"
+            f"{scrollbar_style}"
         )
         ph_color = "rgba(255,255,255,0.4)" if is_dark else "rgba(0,0,0,0.4)"
         placeholder_style = (
