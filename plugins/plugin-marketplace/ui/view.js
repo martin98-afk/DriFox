@@ -11,8 +11,8 @@ let activeTab = 'browse';
 let detailName = null;
 let detailData = null;
 let confirmName = null;
-let installReview = null;
-let drawerBusyNode = null;
+let drawerProg = null;
+let installConfirm = null;
 let filterOpen = false;
 let loadingMore = false;
 let browseSig = '';
@@ -76,6 +76,38 @@ function setBtnLabel(btn, text) {
     const span = btn.querySelector('span');
     if (span) span.textContent = text;
     else btn.textContent = text;
+}
+
+/* 进度块：文字 + 整行进度条 + 取消（详情抽屉底部复用） */
+function progressBlock(p) {
+    const wrap = el('div', 'mk-dprog');
+    const top = el('div', 'mk-dprog-top');
+    const text = el('span', 'mk-dprog-text', busyLabel(p));
+    top.appendChild(text);
+    const cancelBtn = kit.button('取消', {
+        size: 'sm', variant: 'ghost',
+        onClick: () => call('cancel', { name: p.name }),
+    });
+    top.appendChild(cancelBtn);
+    wrap.appendChild(top);
+    const track = el('div', 'mk-dprog-track');
+    const bar = el('i');
+    track.appendChild(bar);
+    wrap.appendChild(track);
+    const sync = (np) => {
+        const cur = np || p;
+        text.textContent = busyLabel(cur);
+        cancelBtn.hidden = !cur.cancellable;
+        if (cur.progress != null) {
+            bar.className = '';
+            bar.style.transform = 'scaleX(' + clamp01(cur.progress) + ')';
+        } else {
+            bar.className = 'indet';
+            bar.style.transform = '';
+        }
+    };
+    sync(p);
+    return { node: wrap, sync: sync };
 }
 
 /* 顶栏图标用标准 24 网格路径（kit 的 16 网格旧图标在小尺寸下辨识度差） */
@@ -340,6 +372,10 @@ document.body.append(backdrop, drawer);
 backdrop.addEventListener('click', () => closeDetail());
 document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (installConfirm) {
+        closeInstallConfirm();
+        return;
+    }
     if (detailName) {
         if (confirmName) { confirmName = null; renderDrawer(); return; }
         closeDetail();
@@ -356,7 +392,6 @@ function openDetail(name) {
     detailName = name;
     detailData = null;
     confirmName = null;
-    installReview = null;
     renderDrawer();
     if (!wasOpen) {
         void drawer.offsetWidth;
@@ -371,26 +406,103 @@ function closeDetail() {
     detailName = null;
     detailData = null;
     confirmName = null;
-    installReview = null;
-    drawerBusyNode = null;
+    drawerProg = null;
     backdrop.classList.remove('open');
     drawer.classList.remove('open');
     if (!filterOpen) app.body.classList.remove('mk-locked');
 }
 
-function openInstallReview(name, review) {
-    const wasOpen = detailName !== null;
-    detailName = name;
-    detailData = null;
-    confirmName = null;
-    installReview = { name: name, review: review || {} };
-    renderDrawer();
-    if (!wasOpen) {
-        void drawer.offsetWidth;
-        backdrop.classList.add('open');
-        drawer.classList.add('open');
-        app.body.classList.add('mk-locked');
+/* 安装前权限确认：居中模态，就地确认后直接开始安装，不再跳右侧抽屉 */
+const confirmBackdrop = el('div', 'mk-backdrop mk-cfbackdrop');
+const confirmModal = el('div', 'mk-cfmodal');
+confirmModal.setAttribute('role', 'dialog');
+confirmModal.setAttribute('aria-modal', 'true');
+confirmModal.setAttribute('aria-label', '安装前权限审查');
+document.body.append(confirmBackdrop, confirmModal);
+confirmBackdrop.addEventListener('click', () => closeInstallConfirm());
+
+function startInstall(p) {
+    if (!p || !p.name) return;
+    call('install', { name: p.name }).then((res) => {
+        if (res && res.ok && res.review_required) {
+            openInstallConfirm(p.name, res.review || {});
+        }
+    });
+}
+
+function openInstallConfirm(name, review) {
+    installConfirm = { name: name, review: review || {} };
+    renderInstallConfirm();
+    void confirmModal.offsetWidth;
+    confirmBackdrop.classList.add('open');
+    confirmModal.classList.add('open');
+    app.body.classList.add('mk-locked');
+}
+
+function closeInstallConfirm() {
+    if (!installConfirm) return;
+    installConfirm = null;
+    confirmBackdrop.classList.remove('open');
+    confirmModal.classList.remove('open');
+    if (!detailName && !filterOpen) app.body.classList.remove('mk-locked');
+}
+
+function renderInstallConfirm() {
+    if (!installConfirm) return;
+    const name = installConfirm.name;
+    const p = pluginMap.get(name) || { name: name };
+    const review = installConfirm.review || {};
+    confirmModal.textContent = '';
+
+    const head = el('div', 'mk-cfhead');
+    head.appendChild(iconNode(p, false));
+    const idBox = el('div', 'mk-id');
+    idBox.appendChild(el('div', 'mk-name', p.display || p.name || name));
+    idBox.appendChild(el('div', 'mk-author', '安装前权限审查'));
+    head.appendChild(idBox);
+    head.appendChild(iconBtn('close', '取消安装', () => closeInstallConfirm()));
+    confirmModal.appendChild(head);
+
+    const body = el('div', 'mk-cfbody');
+    for (const line of (review.summary || [])) body.appendChild(el('div', 'mk-cfsum', line));
+    const items = review.required || [];
+    if (items.length) {
+        const list = el('div', 'mk-cflist');
+        for (const item of items) {
+            const row = el('div', 'mk-cfrow');
+            const level = String(item.level || '');
+            row.appendChild(el('span', 'mk-cflvl' + (level === 'high' ? ' high' : ''), item.level_label || '能力'));
+            row.appendChild(el('span', 'mk-cftext', item.summary || item.id || ''));
+            list.appendChild(row);
+        }
+        body.appendChild(list);
     }
+    const unknown = review.unknown || [];
+    if (unknown.length) {
+        body.appendChild(el('div', 'mk-cfsum mk-cfwarn', '未知能力声明：' + unknown.join('、')));
+    }
+    body.appendChild(el('div', 'mk-cfsum', '确认后将开始下载并安装「' + (p.display || p.name || name) + '」。'));
+    confirmModal.appendChild(body);
+
+    const foot = el('div', 'mk-cffoot');
+    foot.appendChild(kit.button('取消', {
+        size: 'sm', variant: 'ghost',
+        onClick: () => closeInstallConfirm(),
+    }));
+    foot.appendChild(el('span', 'mk-grow'));
+    const okBtn = kit.button('确认并安装', {
+        size: 'sm', variant: 'primary',
+        onClick: () => {
+            if (okBtn.disabled) return;
+            okBtn.disabled = true;
+            call('confirm_install', { name: name }).then((res) => {
+                if (res && res.ok) closeInstallConfirm();
+                else okBtn.disabled = false;
+            });
+        },
+    });
+    foot.appendChild(okBtn);
+    confirmModal.appendChild(foot);
 }
 
 function fetchDetail(name) {
@@ -451,7 +563,7 @@ function renderDrawer() {
     if (!detailName) return;
     const p = pluginMap.get(detailName);
     if (!p) { closeDetail(); return; }
-    drawerBusyNode = null;
+    drawerProg = null;
     drawer.textContent = '';
 
     /* 头部 */
@@ -583,14 +695,8 @@ function renderDrawer() {
     }
 
     if (p.busy) {
-        if (p.cancellable) {
-            foot.appendChild(kit.button('取消', {
-                size: 'sm', variant: 'danger',
-                onClick: () => call('cancel', { name: p.name }),
-            }));
-        }
-        drawerBusyNode = el('span', 'mk-sub', busyLabel(p));
-        foot.appendChild(drawerBusyNode);
+        drawerProg = progressBlock(p);
+        foot.insertBefore(drawerProg.node, foot.firstChild);
     } else if (!p.plat_ok) {
         const b = kit.button(p.version_ok ? '当前平台不支持' : '版本过低', { size: 'sm', disabled: true });
         if (p.plat_reason) b.title = p.plat_reason;
@@ -600,39 +706,10 @@ function renderDrawer() {
             size: 'sm', variant: 'primary',
             onClick: () => call('update', { name: p.name }),
         }));
-    } else if (!installed && installReview && installReview.name === p.name) {
-        const review = installReview.review || {};
-        const reviewBox = el('div', 'mk-permission-review');
-        reviewBox.appendChild(el('div', 'mk-dsec', '安装前权限审查'));
-        for (const text of (review.summary || [])) reviewBox.appendChild(el('div', 'mk-sub', text));
-        const items = review.required || [];
-        if (items.length) {
-            for (const item of items.slice(0, 8)) {
-                const line = el('div', 'mk-sub', (item.level_label || '能力') + ' · ' + item.summary);
-                reviewBox.appendChild(line);
-            }
-            if (items.length > 8) reviewBox.appendChild(el('div', 'mk-sub', '其余能力已收起，共 ' + items.length + ' 项'));
-        }
-        body.appendChild(reviewBox);
-        foot.appendChild(kit.button('返回', {
-            size: 'sm', variant: 'ghost', onClick: () => { installReview = null; renderDrawer(); },
-        }));
-        foot.appendChild(el('span', 'mk-grow'));
-        foot.appendChild(kit.button('确认并安装', {
-            size: 'sm', variant: 'primary',
-            onClick: () => call('confirm_install', { name: p.name }).then((res) => {
-                if (res && res.ok) { installReview = null; renderDrawer(); }
-            }),
-        }));
     } else if (!installed) {
         foot.appendChild(kit.button('安装', {
             size: 'sm', variant: 'primary',
-            onClick: () => call('install', { name: p.name }).then((res) => {
-                if (res && res.ok && res.review_required) {
-                    installReview = { name: p.name, review: res.review || {} };
-                    renderDrawer();
-                }
-            }),
+            onClick: () => startInstall(p),
         }));
     }
     drawer.appendChild(foot);
@@ -1032,11 +1109,7 @@ function cardNode(p) {
             size: 'sm',
             onClick: (e) => {
                 stopProp(e);
-                call('install', { name: p.name }).then((res) => {
-                    if (res && res.ok && res.review_required) {
-                        openInstallReview(p.name, res.review || {});
-                    }
-                });
+                startInstall(p);
             },
         });
         b.classList.add('mk-act');
@@ -1516,9 +1589,7 @@ function applyProgress(pl) {
     }
     const card = cardMap.get(pl.name);
     if (card && card._syncProgress) card._syncProgress(p || pl);
-    if (detailName === pl.name && drawerBusyNode && p) {
-        drawerBusyNode.textContent = busyLabel(p);
-    }
+    if (detailName === pl.name && drawerProg) drawerProg.sync(p || pl);
 }
 
 function applyState() {

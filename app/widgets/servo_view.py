@@ -124,12 +124,12 @@ def servo_host_path() -> Path | None:
 
 
 def _allow_shared_surfaces() -> bool:
+    # Windows 暂不使用共享纹理，统一走像素帧。
     setting = os.getenv("DRIFOX_SERVO_SHARED_TEXTURE", "auto").lower()
     return (
-        sys.platform in {"darwin", "win32", "linux"}
+        sys.platform in {"darwin", "linux"}
         and (
             (sys.platform == "darwin" and QGuiApplication.platformName() == "cocoa")
-            or (sys.platform == "win32" and QGuiApplication.platformName() in {"windows", "windowsdesktop"})
             or (sys.platform == "linux" and QGuiApplication.platformName() in {"xcb", "wayland"})
         )
         and setting not in {"0", "off", "false"}

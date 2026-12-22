@@ -383,6 +383,91 @@ html, body { overflow: hidden; }
 }
 .mk-confirm .mk-grow { flex: 1; }
 
+/* 详情抽屉底部进度区（占整行，排在操作按钮上方） */
+.mk-dprog {
+    flex: 1 0 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+.mk-dprog-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mk-dprog-text { flex: 1; min-width: 0; font-size: .84em; color: var(--text-secondary); white-space: nowrap; overflow: hidden; }
+.mk-dprog-track { height: 4px; border-radius: var(--r-pill); background: var(--hover); overflow: hidden; }
+.mk-dprog-track > i {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--accent);
+    transform-origin: left;
+    transform: scaleX(0);
+    transition: transform var(--dur-hover) linear;
+}
+.mk-dprog-track > i.indet { width: 40%; animation: mk-indet 1.1s var(--ease-enter) infinite; }
+
+/* ── 安装前权限确认模态 ─────────────────────────── */
+.mk-cfbackdrop { z-index: 70; }
+.mk-cfmodal {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    z-index: 71;
+    display: flex;
+    flex-direction: column;
+    width: min(440px, 92vw);
+    max-height: min(560px, 84vh);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    box-shadow: var(--shadow-lg);
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(-50%, -46%) scale(.98);
+    transition: opacity var(--dur-enter) var(--ease-enter), transform var(--dur-enter) var(--ease-enter);
+}
+.mk-cfmodal.open { opacity: 1; pointer-events: auto; transform: translate(-50%, -50%) scale(1); }
+.mk-cfhead {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 14px 10px;
+    border-bottom: 1px solid var(--border);
+}
+.mk-cfbody {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+}
+.mk-cfsum { font-size: .86em; color: var(--text-secondary); line-height: 1.5; }
+.mk-cfsum.mk-cfwarn { color: var(--warn); }
+.mk-cflist { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--divider); }
+.mk-cfrow { display: flex; align-items: flex-start; gap: 8px; font-size: .84em; line-height: 1.5; }
+.mk-cflvl {
+    flex: none;
+    padding: 0 5px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-xs);
+    font-size: .86em;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+.mk-cflvl.high { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.mk-cftext { flex: 1; min-width: 0; color: var(--text-secondary); word-break: break-word; }
+.mk-cffoot {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 14px 12px;
+    border-top: 1px solid var(--border);
+}
+
 /* ── 市场源页 ─────────────────────────────────────── */
 .mk-addbar { display: flex; align-items: center; gap: 8px; }
 .mk-addbar .field { flex: 1; }
@@ -522,3 +607,14 @@ html, body { overflow: hidden; }
 .mk-acts .btn { width: 26px; height: 26px; min-height: 26px; padding: 0; }
 .mk-card .btn.mk-act.icon { width: 26px; min-height: 26px; padding: 0; }
 .mk-prow > .btn { margin-left: auto; }
+
+/* ── Toast 位置：顶部居中且点击穿透，不遮挡底部/右侧操作按钮 ── */
+.toasts {
+    top: var(--sp-3);
+    bottom: auto;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    align-items: center;
+}
+.toast { pointer-events: none; }
