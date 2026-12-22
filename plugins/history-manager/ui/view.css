@@ -221,6 +221,8 @@ html, body { overflow: hidden; }
 #root .tree-body .list-item:hover .chat-side .time { display: none; }
 #root .tree-body .chat-side.has-state .time { display: none; }
 #root .tree-body .chat-side.has-state .archive-action { display: none; }
+/* 报错态 run 已结束、可归档：恢复归档按钮（仅运行中/待回答隐藏） */
+#root .tree-body .chat-side.has-state.state-error .archive-action { display: flex; }
 /* 置顶/归档按钮只在 hover 时显示：选中行点击后 button 获焦会命中 :focus-within，
    曾导致选中态常显按钮（去掉 focus-within 规则） */
 #root .tree-body .list-item:hover .chat-actions { display: flex; }

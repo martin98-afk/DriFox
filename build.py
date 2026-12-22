@@ -171,6 +171,9 @@ _hidden_imports = [
     # 插件 SDK（app/plugins/sdk.py）：仅被插件源文件 import，主代码零静态引用，
     # PyInstaller 分析不到，漏打会导致 system-transports/stream-sinks 加载失败
     "app.plugins.sdk",
+    # system-team 插件 UI 抽屉（plugins/system-team/ui/drawer.py）引用，主代码零静态引用，
+    # 漏打会导致抽屉控制器加载失败（No module named）、输入框抽屉不显示团队成员
+    "app.widgets.team_member_tray",
     # 工作台终端插件动态加载 Qt 通道和平台 PTY。
     "PyQt5.QtWebChannel",
     *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),

@@ -751,7 +751,10 @@ function setRowState(node, b, parts, item) {
             parts.stateBadge = badge;
         }
         // 运行中（有状态徽标）不显示右侧时间
-        if (parts.side) parts.side.classList.toggle('has-state', !!badge);
+        if (parts.side) {
+            parts.side.classList.toggle('has-state', !!badge);
+            parts.side.classList.toggle('state-error', item.state === 'error');
+        }
     }
     const selected = !!item.selected;
     if (parts.selected !== selected) {
@@ -969,7 +972,11 @@ function renderChat(node,item) {
     const side = el('div', 'chat-side');
     const runState = stateBadge(item.state);
     const time = el('span', 'time', formatMeta(item.meta));
-    if (runState) { side.append(runState); side.classList.add('has-state'); }
+    if (runState) {
+        side.append(runState);
+        side.classList.add('has-state');
+        if (item.state === 'error') side.classList.add('state-error');
+    }
     side.append(time);
     side.append(chatActions(item));
     node.append(b, side);
