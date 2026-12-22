@@ -172,6 +172,8 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     min-height: 40px;
     padding: 1px;
 }
+/* 搜索过滤时双栏整体锁定高度，列表不再 flex 撑满：空态提示紧跟结果，余量留底部 */
+.mw-panes.is-searching .mw-list { flex: 0 0 auto; }
 .mw-empty {
     display: flex;
     align-items: center;
@@ -643,6 +645,7 @@ function makeModels(row) {
     let discovery = Object.assign({ status: "idle", text: "", error: "" }, row.discovery || {});
     let qAvailable = "";
     let qChosen = "";
+    let searchHeightLock = 0;
     let visibleAvailable = [];
     const expanded = new Set();
     const pendingTimers = {};
@@ -712,6 +715,28 @@ function makeModels(row) {
 
     // ── 顶栏/搜索/添加等稳定 DOM ────────────────────────────────
     const panes = el("div", "mw-panes");
+
+    // 搜索过滤会让列表变短，整页高度缩水后宿主 setFixedHeight 会把外层
+    // QScrollArea 的滚动条值钳到新上限（清空搜索也不回填，滚轮位置被重置）。
+    // 过滤期间给双栏区加 min-height 锁住整页高度；is-searching 让列表不再
+    // flex 撑满，命中行与「没有匹配」提示仍贴在搜索框下方，余量留在栏底。
+    function syncSearchHeightLock() {
+        const searching = !!(qAvailable.trim() || qChosen.trim());
+        if (searching) {
+            if (!searchHeightLock) {
+                const h = Math.ceil(panes.getBoundingClientRect().height);
+                if (h > 0) {
+                    searchHeightLock = h;
+                    panes.style.minHeight = h + "px";
+                }
+            }
+            if (searchHeightLock) panes.classList.add("is-searching");
+        } else if (searchHeightLock) {
+            searchHeightLock = 0;
+            panes.style.minHeight = "";
+            panes.classList.remove("is-searching");
+        }
+    }
 
     // 左：服务模型
     const leftPane = el("section", "mw-pane mw-available");
@@ -1316,6 +1341,7 @@ function makeModels(row) {
     }
 
     function renderAvailable() {
+        syncSearchHeightLock();
         const bound = chosenNameSet();
         const q = qAvailable.trim().toLowerCase();
         visibleAvailable = available.filter((it) => matches(it, q));
@@ -1392,6 +1418,7 @@ function makeModels(row) {
     }
 
     function renderChosen() {
+        syncSearchHeightLock();
         Object.keys(rowRefs).forEach((k) => delete rowRefs[k]);
         const q = qChosen.trim().toLowerCase();
         const visible = chosen.filter((it) => matches(it, q));

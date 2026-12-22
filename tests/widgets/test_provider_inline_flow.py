@@ -655,6 +655,30 @@ def test_provider_page_frontend_contracts():
     assert "min-height: 2.4em" in mstyle
 
 
+def test_model_search_locks_pane_height_to_avoid_scroll_reset():
+    """搜索过滤不得改变整页高度：缩水会把外层滚动条值钳死且回涨不回填。
+
+    JS 侧在过滤前用双栏区当前高度设 min-height，并加 is-searching 让列表
+    不再 flex 撑满（结果/空态提示贴顶）；清空搜索后释放回真实内容高度。
+    """
+    from app.widgets.cards.settings.web_pages import models
+
+    js = models.SCRIPT
+    style = models.STYLE
+    assert ".mw-panes.is-searching .mw-list" in style
+    assert "flex: 0 0 auto" in style
+    assert "function syncSearchHeightLock()" in js
+    assert "panes.style.minHeight =" in js
+    assert "getBoundingClientRect().height" in js
+    assert 'panes.classList.add("is-searching")' in js
+    assert 'panes.classList.remove("is-searching")' in js
+    for fn in ("function renderAvailable()", "function renderChosen()"):
+        start = js.index(fn)
+        lock = js.index("syncSearchHeightLock();", start)
+        wipe = js.index('.textContent = "";', start)
+        assert lock < wipe, f"{fn} 必须在清空重建前先测量并锁定高度"
+
+
 def test_system_web_drag_sort_shared_by_start_page_and_models():
     from app.widgets import web_drag_sort, workbench_start_page
     from app.widgets.cards.settings.web_pages import build_document_parts, models
