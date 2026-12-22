@@ -196,7 +196,7 @@ API Set 虚拟名须当系统库排除。
 
 ## 能力声明（capabilities + api_version）
 
-新插件一律写 `"api_version": 2` 并显式声明清单，运行时经 `ctx["capabilities"]` 取用；无 ctx 的场景（模块级初始化等）统一走 `from app.plugins.sdk import caps_for`，不要直连主程序内部模块。
+新插件一律写 `"api_version": 2` 并显式声明清单，运行时经 `ctx["capabilities"]` 取用；无 ctx 的场景（模块级初始化 / 浮动卡壳 / 桥 / 后台线程等）统一走 `from app.plugins.sdk import caps_for`，并显式传 `plugin=PLUGIN_NAME, surface="ui"`（缺省按调用栈文件名推断，包装函数/线程入口会推断失败），不要直连主程序内部模块。
 
 ```json
 {
@@ -316,12 +316,13 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | 场景 | 入口 |
 |---|---|
 | 有 `ctx`（浮动卡 / 工作台页 / 输入按钮回调） | `ctx["capabilities"][cap_id]`，或 `ctx["services"][legacy_key]` |
-| **无 ctx（独立弹窗 / 后台线程 / 模块级）** | `from app.plugins.sdk import caps_for; caps_for(cap_id)` |
+| **无 ctx（独立弹窗 / 浮动卡壳 / 桥 / 后台线程 / 模块级）** | `from app.plugins.sdk import caps_for; caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` |
 
 ⚠ **独立弹窗（`register_window`）拿不到 `ctx["services"]`**：`PluginWindow` 只
 注入 `context_provider`，不注入 `services` / `capabilities`。弹窗内一律走
-`caps_for(cap_id)`（host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测
-`caps_for("input.write")` 在弹窗内可取到。
+`caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")`（显式传参，别依赖调用栈推断；
+host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测 `caps_for("input.write")` 在弹窗内可取到。
+取回 `None` 先查日志 `[caps_for] plugin=… cap=… 不可用（declared=…, catalog=…）`。
 
 ⚠ `legacy_key` 只覆盖部分能力（见 catalog 的 `LEGACY_MAP`）。`input.write`、
 `theme.read`、`ui.dialog` 等**没有 legacy 键**，`ctx["services"]` 里查不到，

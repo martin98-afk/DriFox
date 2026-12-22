@@ -61,11 +61,45 @@ class TestDetectKind:
         p.write_bytes(b"x")
         assert detect_kind(str(p)) == "image"
 
-    @pytest.mark.parametrize("name", ["a.py", "b.json", "d.log", "e.yaml", "f.csv", "g.sh"])
+    @pytest.mark.parametrize("name", ["a.py", "d.log", "e.yaml", "g.sh"])
     def test_text_extensions(self, tmp_path, name):
         p = tmp_path / name
         p.write_text("x", encoding="utf-8")
         assert detect_kind(str(p)) == "text"
+
+    @pytest.mark.parametrize("name", ["b.json"])
+    def test_json_extension(self, tmp_path, name):
+        p = tmp_path / name
+        p.write_text('{"a": 1}', encoding="utf-8")
+        assert detect_kind(str(p)) == "json"
+
+    @pytest.mark.parametrize("name", ["f.csv", "t.tsv"])
+    def test_csv_extensions(self, tmp_path, name):
+        p = tmp_path / name
+        p.write_text("a,b\n1,2\n", encoding="utf-8")
+        assert detect_kind(str(p)) == "csv"
+
+    @pytest.mark.parametrize(
+        "name,expected",
+        [
+            ("v.mp4", "video"),
+            ("v.webm", "video"),
+            ("a.mp3", "audio"),
+            ("a.wav", "audio"),
+            ("m.obj", "model"),
+            ("m.stl", "model"),
+            ("m.glb", "model"),
+            ("m.gltf", "model"),
+            ("n.mm", "mindmap"),
+            ("n.opml", "mindmap"),
+            ("n.xmind", "mindmap"),
+            ("i.svg", "svg"),
+        ],
+    )
+    def test_rich_and_media_extensions(self, tmp_path, name, expected):
+        p = tmp_path / name
+        p.write_bytes(b"x")
+        assert detect_kind(str(p)) == expected
 
     @pytest.mark.parametrize("name", ["c.md", "notes.MARKDOWN"])
     def test_markdown_extensions_open_rendered_view(self, tmp_path, name):

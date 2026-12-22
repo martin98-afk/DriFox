@@ -219,7 +219,7 @@ class TestPreviewPathKinds:
         card = _make_card(root, monkeypatch)
         try:
             assert card.preview_path(str(target)) is True
-            assert card._preview_page.current_kind() == "text"
+            assert card._preview_page.current_kind() == "json"
         finally:
             _cleanup(card)
 

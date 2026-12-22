@@ -618,11 +618,12 @@ class _ChatServoProcess(_ServoProcess):
             if len(document) > 80:
                 document = document[:40] + "…" + document[-36:]
             logger.info(
-                "[servo-diag] view={} paused={} awaiting={} rb={:.1f}MiB fb={:.1f}MiB "
+                "[servo-diag] view={} paused={} awaiting={} shared_texture={} rb={:.1f}MiB fb={:.1f}MiB "
                 "popups={} zoom={:.2f} doc={}".format(
                     item.get("view_id"),
                     bool(item.get("paused")),
                     bool(item.get("awaiting_frame")),
+                    item.get("shared_texture") or "-",
                     (item.get("readback_bytes") or 0) / 1048576,
                     (item.get("frame_buffer_bytes") or 0) / 1048576,
                     item.get("popups", 0),

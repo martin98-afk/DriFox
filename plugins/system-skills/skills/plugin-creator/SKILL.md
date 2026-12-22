@@ -72,7 +72,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | 路由决策 | 本 SKILL.md（只读这一个） | 任务进入时 |
 | 脚手架与流程 | references/workflow.md | 新建插件、迭代循环、版本策略（SemVer） |
 | 组件实现 | references/components.md | 开发任一组件（模板+约束+真实案例） |
-| 混合 UI | references/hybrid-web-ui.md | Qt 壳 + QWebEngineView + QWebChannel 桥 + 前端 JS |
+| 混合 UI | references/hybrid-web-ui.md | QWidget 壳 + SDK WebView（Servo）+ QWebChannel 桥 + 前端 JS |
 | manifest 与配置 | references/manifest.md | 新建/修改 plugin.json、config_schema/E1 契约 |
 | 设置卡 UI | references/settings-card.md | 自绘设置卡（布局口径/联动/回显/折叠/连通性测试） |
 | 测试验证 | references/testing.md | 脱离宿主测试（`assets/offline_testkit`）、热更新、validate_plugins.py |
@@ -82,7 +82,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 
 ## 3. 插件解剖速览
 
-插件位于 `~/.drifox/plugins/<name>/`，manifest 固定在 `<name>/.drifox-plugin/plugin.json`：
+插件位于 `<app_data_dir>/plugins/<name>/`（打包版 `~/.drifox/plugins/`；开发环境 = 当前目录 `.drifox/plugins/`，见 `app/utils/app_paths.py`），manifest 固定在 `<name>/.drifox-plugin/plugin.json`：
 
 ```
 your-plugin/

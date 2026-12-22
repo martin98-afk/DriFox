@@ -95,12 +95,13 @@ description: 插件开发常见问题与解决方案（症状→原因→修法�
 **症状**：manifest 的 `capabilities` 明明写了 `ui.dialog` / `engine.session`，调用处却拿到 `None`，代码走了兜底分支（回退原生控件、跳过功能），没有任何报错。
 
 **原因**（按概率排序）：
-1. 卡片里用了 `caps_for(...)` 而不是 `ctx["capabilities"]`——`caps_for` 要重新解析插件绑定窗口，卡片/后台线程场景可能解不出 host，**静默返回 None**
+1. 用了 `caps_for(cap_id)` 但没显式传 `plugin=` / `surface=`——它按调用栈文件名推断插件，包一层函数或在线程入口调用会推断失败；或者卡片/后台线程里取了依赖窗口的能力（`window.*` / `session.*`）而解不出 host → 返回 `None`
 2. `api_version >= 2` 但 manifest 漏声明该能力 → 能力池里压根没有这一项（无 warning）
 3. 改了 manifest 没重载插件（`plugin.json` 变更需重启宿主）
 
 **修法**：
-- 卡片内统一从 ctx 池取：`(self._ctx() or {}).get("capabilities", {}).get(cap_id)`；`caps_for` 只用于无 ctx 场景
+- 卡片里有 ctx 就从 ctx 池取；壳/桥/后台线程用 `from app.plugins.sdk import caps_for` 并显式传 `plugin=PLUGIN_NAME, surface="ui"`；跨线程在槽里先解析出 callable 再交给线程池
+- 先看日志 `[caps_for] plugin=<name> cap=<id> 不可用（declared=…, catalog=…）`：`declared` 不含该项 = 没声明；`catalog` 未登记 = 能力 ID 写错/宿主没有
 - 日志核对：`plugins.log` 搜 `[CapabilityAudit] plugin=<name>`，看是「全量注入」还是按清单裁剪
 - 兜底分支必须打日志（`logger.warning`），否则「退化」和「本来就没实现」分不清
 
@@ -141,6 +142,53 @@ description: 插件开发常见问题与解决方案（症状→原因→修法�
 **原因**：`ui/__init__.py` 缺失或无 `register_ui(registry)`；`components.ui` 未开；widget 构造签名不符。
 
 **修法**：先按上述三点自检；仍不行 → **调用 `ui-plugin-creator` 技能**，提供详细症状。
+
+### ❌ 网页视图报「使用了尚未适配 Servo 的接口 QWebEnginePage / QWebEngineSettings」
+
+**症状**：加载插件 UI 时日志 `[UnhandledException] ImportError: 插件 <name> 使用了尚未适配 Servo 的接口 QWebEnginePage。插件网页视图请使用 app.plugins.sdk.WebView。`；卡片停在占位或空白。
+
+**原因**：插件 import 代理把 `PyQt5.QtWebEngineWidgets.QWebEngineView` 重定向到 SDK 的 Servo `WebView`，但 `QWebEnginePage` / `QWebEngineSettings` / `PyQt5.QtWebEngine*`（除 `QWebEngineView` 外）直接拒绝。`from app.plugins.sdk import WebView` 不受影响。
+
+**修法**：卡片壳改用 SDK WebView（`PyQt5.QtWebChannel` 仍可用）：
+
+```python
+from PyQt5.QtWebChannel import QWebChannel
+from app.plugins.sdk import WebView
+
+view = WebView(self)
+channel = QWebChannel(view)
+channel.registerObject("myapp", bridge)
+view.page().setWebChannel(channel)   # 先设 channel
+view.setHtml(html)                    # CSS/JS 内联单文档；loadFinished 后自动接入本地文档通道
+```
+
+把 `<link href="./styles.css">` / `<script src="./app.js">` 内联进 HTML（`app.js` 里的字面量 `</script>` 转义），不要再用 `QWebEnginePage` 子类、`QWebEngineProfile`、`QWebEngineSettings`。完整骨架见 `hybrid-web-ui.md §3.1`。
+
+### ❌ 卡片一直停在「正在加载…」占位
+
+**症状**：卡片能打开但一直显示 placeholder 文案，真实界面不出现；日志有异常或没消息。
+
+**原因**：`_ensure_view()` 抛异常没被兜住，`showEvent` 里 Qt 吞掉异常，`self._booted` 永远为 False。常见：① `from ..core.store import X` 报 `attempted relative import beyond top-level package`（`ui/` 包根是 `ui_plugin_<name>`，`..` 越界）② `QWebEnginePage` 的 ImportError（见上条）。
+
+**修法**：
+- `_ensure_view` 整体包 `try/except`，异常写进 placeholder 并 `logger.exception`（下次一眼看到真因）
+- 同包文件（`ui/store.py`、`ui/bridge.py`）用 `from .store import X`；跨 `ui/` 与 `tools/` 的共享模块放插件根 `<core_pkg>/`，文件头把插件根加入 `sys.path` 再绝对导入（见 `hybrid-web-ui.md §1`）
+
+### ❌ 卡片主题/项目信息取不到（用了 theme_mode / theme_colors）
+
+**症状**：自绘主题不跟随、项目隔离键为空，或上下文对象里留着一堆宿主窗口引用。
+
+**原因**：`set_context_provider` 返回的上下文键是 `project_root`、`project_name`、`session_id`、`window_id`、`theme_id`、`theme_name`、`is_dark`（bool）、`colors`（dict）、`font_family`、`font_size`、`capabilities` 等；不存在 `theme_mode` / `theme_colors`。
+
+**修法**：只白名单提取需要的键并保存（别整包 `dict.update` 把 `main_widget`/`backend`/`services` 留在 `self._context`）；桥的 `getContext` 返回 `isDark` + `colors` 供首屏对齐；主题推送走桥信号 `themeChanged`（`loadFinished` 后重置去重缓存再推一次）。详见 `hybrid-web-ui.md §6`。
+
+### ❌ model.complete 返回空串（插件里 Bot/摘要没有输出）
+
+**症状**：`caps_for("model.complete", ...)` 可调用但返回 `""`；或 `caps_for` 返回 `None`。
+
+**原因**：manifest 没声明 `"model.complete"`（`api_version>=2` 无授权）→ `caps_for` 返回 `None`；或没有可用的服务商/模型配置，能力内部记日志后返回空串（不抛异常）；`model_query` 拼错模型名也会返回空串。
+
+**修法**：manifest `capabilities` 加 `"model.complete"` 并重启宿主；`model_query` 留空用当前模型，或写对 `服务商:模型名`；返回值空串要有兜底提示，别静默吞掉。日志搜 `[Capability] model.complete 取模型配置失败` / `模型配置不完整`。
 
 ### ❌ 改了代码但热重载没生效 / 无法确认是否生效
 

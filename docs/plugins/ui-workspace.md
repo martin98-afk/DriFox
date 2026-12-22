@@ -292,9 +292,13 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 #### 宿主与其他平台
 
-Windows 和 Linux 也支持原生共享纹理协商。Windows 使用 Servo surfman 生成的 DXGI shared handle，Qt ANGLE 在当前 EGL context 中导入后合成。Windows 接收端会按 handle 缓存 EGL surface，避免在每帧创建和销毁导入对象。Linux 使用 EGLImage 的 Mesa dma-buf 导出，通过每个视图独立的 Unix datagram socket 传递文件描述符，Qt 使用 `EGL_EXT_image_dma_buf_import` 导入。两条路径都沿用一帧在途和 `presented` 回执，只有 Qt 完成 GPU 读取后 Servo 才继续复用交换链 surface。Linux 仅接受单平面 32 位 RGBA/BGRA dma-buf，并校验 stride、fourcc 和 modifier。
+Windows 使用 Servo surfman 导出的 DXGI 共享句柄。Qt 控件执行 `makeCurrent()` 后，ANGLE 用 `EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE`（`0x3200`）导入纹理，尝试与实际 RGBA/BGRA 格式匹配的 EGLConfig。每个视图最多缓存 4 个导入的 EGL surface。若 ANGLE 提供 `IDXGIKeyedMutex`，Qt 在读取前以 key 0 获取互斥锁，等待上限 16 ms，完成 GPU 读取后释放。宿主的 `surface_frame.pixel` 默认为空，切带探针开启时仅含左上角一个 RGBA 像素。
 
-Windows 的 WARP、`software_gl`、Qt software OpenGL、Linux 的 llvmpipe/softpipe、Wayland/X11 EGL 不可用、驱动不支持导出或 Qt 无法导入时，自动使用现有像素帧路径。`DRIFOX_SERVO_SHARED_TEXTURE=0` 可在启动前关闭全部平台的共享纹理。共享纹理导入失败只影响当前视图，视图会重建映射并请求完整基准帧。
+在 Windows 上验证 DXGI 时，先将「Windows 图形后端」设为「硬件 (D3D11)」并重启，确保 Qt 与 Servo 使用同一显卡。自动档的 Qt WARP 与 Servo 硬件设备可能无法互开共享纹理。启动前设置 `DRIFOX_SERVO_DIAG_SECONDS=5`，在有持续画面更新的视图上查看 `[servo-diag]` 日志。共享生效时应持续显示 `shared_texture=dxgi`、`rb=0.0MiB`、`fb=0.0MiB`。遇到 `eglCreatePbufferFromClientBuffer` 的 `EGL 0x300c`，需核对适配器、纹理格式、尺寸和资源生命周期。句柄是 DXGI 提供的不透明值，高位和数值变化不能说明句柄无效。
+
+Linux 使用 EGLImage 的 Mesa dma-buf 导出，通过每个视图独立的 Unix datagram socket 传递文件描述符，Qt 使用 `EGL_EXT_image_dma_buf_import` 导入。Linux 仅接受单平面 32 位 RGBA/BGRA dma-buf，并校验 stride、fourcc 和 modifier。
+
+两条路径都沿用一帧在途和 `presented` 回执，只有 Qt 完成 GPU 读取后 Servo 才继续复用交换链 surface。显式选择 Windows 软件档、Qt software OpenGL、Linux 的 llvmpipe/softpipe、Wayland/X11 EGL 不可用、驱动不支持导出或 Qt 无法导入时，自动使用现有像素帧路径。`DRIFOX_SERVO_SHARED_TEXTURE=0` 可在启动前关闭全部平台的共享纹理。共享纹理导入失败只影响当前视图，视图会重建映射并请求完整基准帧。
 
 聊天正文、工具参数与差异预览、图表查看卡片及其弹窗使用 DriFox 的 Rust 宿主嵌入 Servo。宿主由 DriFox-Servo 仓库的 CI 构建，源码开发时在项目根目录运行 `python tools/fetch_servo_host.py` 下载对应平台产物到 `native/bin`。使用自定义 Cargo 输出目录时，`DRIFOX_SERVO_HOST` 可指定可执行文件的绝对路径。PyInstaller 发行配置在打包时构建对应平台的宿主并收集到 `native/bin`。Windows 的「自动」档让 Qt 沿用 WARP，Servo 优先使用驱动提供的 WGL/DX 互操作，缺少扩展，或创建互操作设备、像素格式、OpenGL 上下文或离屏画面失败时，宿主自动改用随应用提供的 ANGLE 库和系统 WARP；同一宿主中新建的卡片沿用备用后端。在设置中选择「软件 (WARP)」并重启，会让 Qt 和 Servo 都使用 WARP。也可在启动 DriFox 前设置 `DRIFOX_SERVO_GRAPHICS=warp` 单独指定网页的软件渲染路径。
 
