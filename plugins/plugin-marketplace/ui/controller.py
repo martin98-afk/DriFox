@@ -351,6 +351,60 @@ def _text_color(secondary: bool = False) -> str:
     return "rgba(255,255,255,0.55)" if secondary else "rgba(255,255,255,0.9)"
 
 
+# ── 安装前权限审查：远端清单（市场索引不带 capabilities 时兜底） ──
+
+_REVIEW_MANIFEST_RELS = (".drifox-plugin/plugin.json", ".claude-plugin/plugin.json")
+
+
+def review_manifest_urls(meta: dict) -> list:
+    """市场条目 → 远端清单候选 URL（GitHub raw；复用图标解析的仓库/子路径推导）"""
+    try:
+        from ._squircle_avatar import (
+            _resolve_plugin_ref,
+            _resolve_plugin_repo,
+            _resolve_plugin_subpath,
+        )
+
+        repo = _resolve_plugin_repo(meta)
+        if not repo:
+            return []
+        ref = _resolve_plugin_ref(meta)
+        sub = _resolve_plugin_subpath(meta)
+    except Exception:  # noqa: BLE001
+        return []
+    base = f"https://raw.githubusercontent.com/{repo}/{ref}"
+    if sub:
+        base += f"/{sub}"
+    return [f"{base}/{rel}" for rel in _REVIEW_MANIFEST_RELS]
+
+
+def _pending_permission_review() -> dict:
+    """清单还在拉取中的占位审查：前端显示「正在读取插件清单…」并禁用确认"""
+    return {
+        "declared": False,
+        "compatibility_mode": False,
+        "required": [],
+        "high_risk": [],
+        "unknown": [],
+        "summary": [],
+        "requires_confirmation": True,
+        "pending": True,
+    }
+
+
+def _unknown_permission_review() -> dict:
+    """远端清单读取失败：不能误报「未声明能力清单」，要说明是没读到"""
+    return {
+        "declared": False,
+        "compatibility_mode": True,
+        "required": [],
+        "high_risk": [],
+        "unknown": [],
+        "summary": ["未能读取插件清单，安装后按兼容模式运行"],
+        "requires_confirmation": True,
+    }
+
+
 # ── 工作线程信号桥 ──────────────────────────────────────────
 
 
@@ -368,6 +422,7 @@ class _Emitter(QObject):
     diagReady = pyqtSignal(str, str)
     depsDone = pyqtSignal(str, object)
     downloadsFetched = pyqtSignal(object)
+    reviewFetched = pyqtSignal(str, str, object, str)  # key, name, manifest, err
 
 
 # ── 控制器 ──────────────────────────────────────────────────
@@ -381,6 +436,7 @@ class MarketplaceController(QObject):
     toast = pyqtSignal(object)  # {"text","tone"}
     proxy_status = pyqtSignal(object)  # {"ok","message"}
     detail_changed = pyqtSignal(object)  # {"name"} 详情内容变化（依赖装完等）
+    install_review = pyqtSignal(object)  # {"name","review"}：远端清单到达后的最终审查
 
     def __init__(self, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -398,6 +454,7 @@ class MarketplaceController(QObject):
         self._emitter.diagReady.connect(self._on_diagnostics_ready)
         self._emitter.depsDone.connect(self._on_deps_done)
         self._emitter.downloadsFetched.connect(self._on_downloads_fetched)
+        self._emitter.reviewFetched.connect(self._on_review_fetched)
 
         # 数据
         self._plugin_data: list = []
@@ -426,6 +483,10 @@ class MarketplaceController(QObject):
         self._query: str = ""
         self._page_limit: int = _PAGE_SIZE
         self._permission_reviews: dict[str, dict] = {}
+        # 权限审查用的远端清单缓存（key = name@version）/ 拉取中 / 拉取失败
+        self._review_manifest_cache: dict[str, dict] = {}
+        self._review_fetching: set = set()
+        self._review_manifest_failed: set = set()
 
         # 加载 / 渲染合并
         self._loading: bool = False
@@ -773,6 +834,8 @@ class MarketplaceController(QObject):
                     meta["categories"] = m.get("categories", []) or []
                     meta["keywords"] = m.get("keywords", []) or []
                     meta["homepage"] = m.get("homepage", "")
+                    if isinstance(m.get("capabilities"), list):
+                        meta["capabilities"] = m["capabilities"]
                     if m.get("icon") is not None:
                         meta["icon"] = m.get("icon")
                     if m.get("platforms") is not None:
@@ -819,6 +882,8 @@ class MarketplaceController(QObject):
                     meta["categories"] = m.get("categories", []) or []
                     meta["keywords"] = m.get("keywords", []) or []
                     meta["homepage"] = m.get("homepage", "")
+                    if isinstance(m.get("capabilities"), list):
+                        meta["capabilities"] = m["capabilities"]
                     break
         except Exception:
             pass
@@ -1261,6 +1326,30 @@ class MarketplaceController(QObject):
                 return p
         return None
 
+    @staticmethod
+    def _review_key(meta: dict) -> str:
+        return f"{meta.get('name', '')}@{meta.get('version', '')}"
+
+    def _review_manifest_for(self, name: str, meta: dict, manifest: dict) -> Optional[dict]:
+        """审查用清单：条目自带 capabilities 键 → 直接用（列表=已声明，null=已知未声明，
+        新市场索引发这两种，不必远端拉取）；否则远端缓存 → 本地已装同版本；都没有返回 None"""
+        if "capabilities" in manifest:
+            return manifest
+        cached = self._review_manifest_cache.get(self._review_key(meta))
+        if cached is not None:
+            return cached
+        try:
+            local = get_installer().get_manifest_map().get(name)
+        except Exception:  # noqa: BLE001
+            local = None
+        if (
+            isinstance(local, dict)
+            and isinstance(local.get("capabilities"), list)
+            and str(local.get("version") or "") == str(meta.get("version") or "")
+        ):
+            return local
+        return None
+
     def install(self, name: str) -> dict:
         meta = self._find_plugin(name)
         if meta is None:
@@ -1270,9 +1359,67 @@ class MarketplaceController(QObject):
         if str(manifest.get("type") or meta.get("type") or "") == "system":
             self._async_install(meta)
             return {"ok": True}
-        review = review_manifest_permissions(manifest)
+        review_manifest = self._review_manifest_for(name, meta, manifest)
+        if review_manifest is not None:
+            review = review_manifest_permissions(review_manifest)
+            self._permission_reviews[name] = review
+            return {"ok": True, "review_required": True, "review": review}
+        # 索引缺 capabilities（旧索引 / 其他市场源）：后台拉远端插件清单，完成后用 install_review 事件回填审查
+        if self._start_review_manifest_fetch(name, meta):
+            return {
+                "ok": True,
+                "review_required": True,
+                "review_pending": True,
+                "review": _pending_permission_review(),
+            }
+        review = _unknown_permission_review()
         self._permission_reviews[name] = review
         return {"ok": True, "review_required": True, "review": review}
+
+    def _start_review_manifest_fetch(self, name: str, meta: dict) -> bool:
+        """后台拉远端清单；True=在拉/将推 install_review 事件，False=拉不到"""
+        key = self._review_key(meta)
+        if key in self._review_fetching:
+            return True
+        if key in self._review_manifest_failed:
+            return False
+        urls = review_manifest_urls(meta)
+        if not urls:
+            self._review_manifest_failed.add(key)
+            return False
+        self._review_fetching.add(key)
+
+        def _work():
+            manifest = None
+            err = ""
+            for url in urls:
+                try:
+                    mgr = get_marketplace_manager()
+                    resp = mgr._http_get(url, timeout=8, follow_redirects=True)
+                    data = resp.json()
+                except Exception as e:  # noqa: BLE001
+                    err = str(e)
+                    continue
+                if isinstance(data, dict):
+                    manifest = data
+                    err = ""
+                    break
+            self._emitter.reviewFetched.emit(key, name, manifest, err)
+
+        threading.Thread(target=_work, daemon=True, name=f"marketplace-review-{name}").start()
+        return True
+
+    def _on_review_fetched(self, key: str, name: str, manifest, err: str) -> None:
+        self._review_fetching.discard(key)
+        if isinstance(manifest, dict):
+            self._review_manifest_cache[key] = manifest
+            review = review_manifest_permissions(manifest)
+        else:
+            self._review_manifest_failed.add(key)
+            review = _unknown_permission_review()
+            logger.warning(f"[Marketplace] 读取插件清单失败（{name}）: {err}")
+        self._permission_reviews[name] = review
+        self.install_review.emit({"name": name, "review": review})
 
     def confirm_install(self, name: str) -> dict:
         """用户确认权限审查后才进入实际安装队列。"""

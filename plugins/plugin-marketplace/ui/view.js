@@ -425,13 +425,13 @@ function startInstall(p) {
     if (!p || !p.name) return;
     call('install', { name: p.name }).then((res) => {
         if (res && res.ok && res.review_required) {
-            openInstallConfirm(p.name, res.review || {});
+            openInstallConfirm(p.name, res.review || {}, !!res.review_pending);
         }
     });
 }
 
-function openInstallConfirm(name, review) {
-    installConfirm = { name: name, review: review || {} };
+function openInstallConfirm(name, review, pending) {
+    installConfirm = { name: name, review: review || {}, pending: !!pending || !!(review && review.pending) };
     renderInstallConfirm();
     void confirmModal.offsetWidth;
     confirmBackdrop.classList.add('open');
@@ -463,7 +463,9 @@ function renderInstallConfirm() {
     head.appendChild(iconBtn('close', '取消安装', () => closeInstallConfirm()));
     confirmModal.appendChild(head);
 
+    const pending = !!installConfirm.pending || !!review.pending;
     const body = el('div', 'mk-cfbody');
+    if (pending) body.appendChild(el('div', 'mk-cfsum', '正在读取插件清单…'));
     for (const line of (review.summary || [])) body.appendChild(el('div', 'mk-cfsum', line));
     const items = review.required || [];
     if (items.length) {
@@ -491,7 +493,7 @@ function renderInstallConfirm() {
     }));
     foot.appendChild(el('span', 'mk-grow'));
     const okBtn = kit.button('确认并安装', {
-        size: 'sm', variant: 'primary',
+        size: 'sm', variant: 'primary', disabled: pending,
         onClick: () => {
             if (okBtn.disabled) return;
             okBtn.disabled = true;
@@ -1638,4 +1640,10 @@ drifox.on('proxy_status', (pl) => {
 });
 drifox.on('detail', (pl) => {
     if (detailName && pl && pl.name === detailName) fetchDetail(detailName);
+});
+drifox.on('install_review', (pl) => {
+    if (!pl || !installConfirm || installConfirm.name !== pl.name) return;
+    installConfirm.review = pl.review || {};
+    installConfirm.pending = false;
+    renderInstallConfirm();
 });
