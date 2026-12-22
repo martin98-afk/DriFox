@@ -2641,7 +2641,7 @@ class TabPanel(QWidget):
         self._system_plugin_section = QWidget(self)
         system_plugin_layout = QVBoxLayout(self._system_plugin_section)
         system_plugin_layout.setContentsMargins(3, 3, 5, 5)
-        system_plugin_layout.setSpacing(1 if _IS_MAC else 2)
+        system_plugin_layout.setSpacing(2)
         self._system_plugin_layout = system_plugin_layout
         self._system_plugin_section.setStyleSheet("background: transparent;")
         self._system_plugin_section.setVisible(False)
@@ -3335,10 +3335,9 @@ class TabPanel(QWidget):
     def _apply_platform_compact_style(self, compact: bool) -> None:
         """应用平台侧栏呈现层。
 
-        macOS 展开态留白 8/12、顶部 38 给标题栏浮层；收起态采用独立的垂直
-        rail 节奏，图标分组之间保留明确呼吸区，让它和交通灯/标题栏形成两层
-        导航结构。Windows/Linux 展开态采用 6/8 的折中留白（比 mac 紧一档、
-        不贴窗缘），收起态保持原布局节奏。
+        展开/收起态的左右下留白与内部节奏全平台统一（与 Windows 一致：
+        展开 6/8/2、收起 0/4/0）；macOS 仅在顶部多留 38px 给标题栏浮层
+        （Windows 标题栏独立占行，侧栏从标题栏下缘起排，视觉起点相同）。
 
         ★ 收起态有三件平台无关的事（不跟 mac 节奏走，所有平台都必须生效）：
         1. 内容整体右缩 4px：#tabFrame QSS 有 margin-left 4px、右侧没有对应
@@ -3355,38 +3354,19 @@ class TabPanel(QWidget):
             Qt.ScrollBarAlwaysOff if compact else Qt.ScrollBarAsNeeded
         )
         # 收起态主布局右缩 4px，抵消 #tabFrame 左侧 4px QSS margin（见上 1）。
-        if _IS_MAC:
-            inset = 6 if compact else 8
-            # 顶部 38px：标题栏浮层高度（品牌与折叠钮都在标题栏首行，侧栏内容
-            # 从它下面起排，页签托盘紧跟标题栏，不再额外占品牌行）。
-            self.layout().setContentsMargins(inset, 38, inset + 4, 5)
-        elif compact:
-            self.layout().setContentsMargins(0, 0, 4, 0)
-        else:
-            # 展开态折中留白：左 6 / 右 8 / 底 2，顶部 0（Windows 标题栏独立占行）
-            self.layout().setContentsMargins(6, 0, 8, 2)
-        self._list_layout.setContentsMargins(
-            0, 1 if (compact and _IS_MAC) else 0, 0 if compact else 6, 0
-        )
+        top = 38 if _IS_MAC else 0
         if compact:
-            # 左右归零：图标与页签托盘的居中由行自身 AlignHCenter 完成，
-            # 残余单边 margin 会让 42px 内容区里的图标再偏 1px。
-            self._top_bar.layout().setContentsMargins(0, 2 if _IS_MAC else 4, 0, 2)
-            # macOS 6 而非 2：页签托盘底缘与插件区之间要有一道比组内 gap
-            # 更宽的呼吸区，否则托盘看起来只是「第一行插件」加了背景。
-            self._system_plugin_layout.setContentsMargins(
-                0, 6 if _IS_MAC else 3, 0, 2 if _IS_MAC else 5
-            )
-        elif _IS_MAC:
-            self._top_bar.layout().setContentsMargins(3, 2, 5, 1)
-            self._system_plugin_layout.setContentsMargins(3, 2, 5, 2)
+            self.layout().setContentsMargins(0, top, 4, 0)
         else:
-            # Windows/Linux 展开态恢复初始节奏（与 _setup_ui 的建值一致，
-            # 否则首次首帧调用改掉 _top_bar 纵距，折叠展开还会再漂一次）
+            # 展开态折中留白：左 6 / 右 8 / 底 2（mac 顶部 38 为标题栏让位）
+            self.layout().setContentsMargins(6, top, 8, 2)
+        self._list_layout.setContentsMargins(0, 0, 0 if compact else 6, 0)
+        if compact:
+            self._top_bar.layout().setContentsMargins(0, 4, 0, 2)
+            self._system_plugin_layout.setContentsMargins(0, 3, 0, 5)
+        else:
             self._top_bar.layout().setContentsMargins(3, 6, 5, 8)
             self._system_plugin_layout.setContentsMargins(3, 3, 5, 5)
-        if _IS_MAC:
-            self._list_layout.setSpacing(1)
 
     def _apply_custom_entry_takeover(self, pm, replacement, sidebar_items) -> None:
         """内置「插件扩展」入口的接管同步（每次 refresh 都跑，不受签名短路影响）

@@ -127,7 +127,10 @@ SCRIPT = (
       if (radius) ph.style.setProperty('--wds-placeholder-radius', radius);
       list.insertBefore(ph, row);
       list.removeChild(row);
-      document.body.appendChild(row);
+      // 被拖行挂到列表的父容器，而不是 document.body：留在原祖先链下，
+      // CSS 变量、继承字号和带祖先前缀的规则（如 .cpw-work .cpw-step）才继续生效；
+      // 挪到 body 会整体回落成无作用域基础样式，行内字号突变、列宽/换行错乱。
+      (list.parentNode || document.body).appendChild(row);
       row.style.position = 'fixed';
       row.style.left = rect.left + 'px';
       row.style.top = rect.top + 'px';

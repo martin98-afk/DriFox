@@ -611,6 +611,18 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
     assert "window.WebDragSort" in web_drag_sort.SCRIPT
     assert "wds-dragging" in web_drag_sort.STYLE
     assert "wds-placeholder" in web_drag_sort.STYLE
+    # 拖拽柄必须是纯 CSS 点阵：Servo 重绘会丢掉内联 SVG，拖拽时其他柄会消失
+    assert "wds-grip" in web_drag_sort.STYLE
+    assert "gripHtml" in web_drag_sort.SCRIPT
+    assert "gripSvg" not in web_drag_sort.SCRIPT
+    assert "gripSvg" not in workbench_start_page._START_JS
+    from app.widgets.cards.settings.web_pages import providers as providers_mod
+
+    for mod in (providers_mod, models):
+        assert "gripHtml" in mod.SCRIPT
+        assert "gripSvg" not in mod.SCRIPT
+    # 搜索图标定位由 base 的 .plugins-search 统一负责（margin-top 居中），页面不得再叠 transform
+    assert ".pr-search svg" not in providers_mod.STYLE
 
     start_doc = workbench_start_page.build_document("", False)
     assert web_drag_sort.SCRIPT in start_doc
@@ -629,6 +641,8 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
     from app.widgets.cards.settings import context_pipeline_page as ctx_mod
 
     assert "WebDragSort.attach" in ctx_mod._SCRIPT
+    assert "gripHtml" in ctx_mod._SCRIPT
+    assert "gripSvg" not in ctx_mod._SCRIPT
     assert "handleSelector:'[data-grip]'" in ctx_mod._SCRIPT
     assert "action('reorder:'" in ctx_mod._SCRIPT
     assert "let drag=" not in ctx_mod._SCRIPT
