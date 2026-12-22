@@ -8530,9 +8530,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if self._resize_blocking:
             # 新的 resize 循环已开始，放弃本次延迟恢复
             return
+        # 窗口/子控件已销毁（关闭窗口或测试 teardown 后 singleShot 才到）：
+        # 直接放弃，避免对已删除 C++ 对象操作抛 RuntimeError
+        from PyQt5 import sip
+
+        if sip.isdeleted(self):
+            return
+        _tab_panel = getattr(self, "_tab_panel", None)
+        if _tab_panel is not None and sip.isdeleted(_tab_panel):
+            return
         # 启用子控件绘制
-        if hasattr(self, "_tab_panel"):
-            self._tab_panel.setUpdatesEnabled(True)
+        if _tab_panel is not None:
+            _tab_panel.setUpdatesEnabled(True)
         # ── P1 防竞态：若 splitter 拖拽防抖 timer 仍活跃，跳过本次 _content_area 释放 ──
         # 避免与 OPT-2 的 _on_splitter_idle 双重释放竞态/闪烁（拖拽松手由 timer 统一恢复）。
         if hasattr(self, "_content_area") and not (
