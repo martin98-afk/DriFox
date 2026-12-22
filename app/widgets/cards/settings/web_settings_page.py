@@ -560,6 +560,32 @@ class SettingsWebPage(QWidget):
             self._saved_inner_scroll = self._inner_scroll_top
         self.load()
 
+    def push_row(self, row: dict, function: str) -> bool:
+        """按 key 就地替换 schema 里的一行并增量推送；页面未就绪时返回 False
+
+        已加载的页面只调页面内更新函数，不重建文档（setHtml 会闪一帧）；
+        schema 同步替换，保证后续 snapshot 与切回重建拿到新数据。
+        """
+        key = row.get("key")
+        if not key:
+            return False
+        replaced = False
+        for section in self._schema.get("sections", []):
+            rows = section.get("rows", [])
+            for index, existing in enumerate(rows):
+                if existing.get("key") == key:
+                    rows[index] = row
+                    replaced = True
+                    break
+            if replaced:
+                break
+        if not replaced:
+            return False
+        if self._view is None or self._loading or self._suspended:
+            return False
+        self.call_js(function, key, row)
+        return True
+
     def set_options(self, key: str, options: list) -> None:
         """替换某个下拉/色块组的选项并重载（主题集随深浅变化时用）
 

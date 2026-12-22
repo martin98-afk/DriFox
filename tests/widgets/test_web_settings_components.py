@@ -728,3 +728,146 @@ class TestWidthChangeHeight:
         page.__dict__.update(_view=object(), _content_width=1100, _run_js=requested.append)
         page._finish_width_sync()
         assert "__reportHeightNow" in requested[0]
+
+
+class TestProviderListIncrementalRefresh:
+    """删除供应商后只增量重渲染列表，不得整页 setHtml 重建（整页闪一下）。"""
+
+    @staticmethod
+    def _schema(count=2):
+        return {
+            "sections": [
+                {
+                    "rows": [
+                        {
+                            "type": "providers",
+                            "key": "provider_list",
+                            "total_text": f"共 {count} 个",
+                            "groups": [{"key": "api", "items": [{"key": "provider:a", "id": "a"}]}],
+                        }
+                    ]
+                }
+            ]
+        }
+
+    def _page(self, ready=True):
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__.update(
+            _schema=self._schema(2),
+            _view=object() if ready else None,
+            _loading=False,
+            _suspended=False,
+        )
+        pushed = []
+        page.__dict__["call_js"] = lambda fn, *args: pushed.append((fn, args))
+        page.__dict__["set_schema"] = MagicMock()
+        return page, pushed
+
+    def _bridge(self, page):
+        from types import SimpleNamespace
+
+        from app.widgets.cards.settings.llm_settings_card import _ProviderListBridge
+
+        card = SimpleNamespace(providerWebSection=page)
+        card._provider_schema = lambda: self._schema(1)
+        bridge = _ProviderListBridge.__new__(_ProviderListBridge)
+        bridge.__dict__.update(_is_deleting=False, _card=card)
+        return bridge
+
+    def test_ready_page_pushes_list_without_reload(self):
+        page, pushed = self._page(ready=True)
+        self._bridge(page)._refresh_items()
+        assert page._schema["sections"][0]["rows"][0]["total_text"] == "共 1 个"
+        assert pushed and pushed[0][0] == "__setProviderList"
+        assert pushed[0][1][0] == "provider_list"
+        assert pushed[0][1][1]["total_text"] == "共 1 个"
+        page.set_schema.assert_not_called()
+
+    def test_unready_page_falls_back_to_set_schema(self):
+        page, pushed = self._page(ready=False)
+        self._bridge(page)._refresh_items()
+        assert pushed == []
+        page.set_schema.assert_called_once()
+
+    def test_push_row_ignores_unknown_key(self):
+        page, pushed = self._page(ready=True)
+        assert page.push_row({"key": "no_such_row"}, "__setProviderList") is False
+        assert pushed == []
+
+    def test_providers_script_registers_incremental_updater(self):
+        from app.widgets.cards.settings.web_pages import providers
+
+        assert "window.__setProviderList" in providers.SCRIPT
+        assert "PROVIDER_RENDERERS[row.key]" in providers.SCRIPT
+
+
+class TestHookMcpListIncrementalRefresh:
+    """Hooks/MCP 增删改后同样只增量重渲染列表，不整页 setHtml 重建。"""
+
+    @staticmethod
+    def _page(row):
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__.update(
+            _schema={"sections": [{"rows": [dict(row)]}]},
+            _view=object(),
+            _loading=False,
+            _suspended=False,
+        )
+        pushed = []
+        page.__dict__["call_js"] = lambda fn, *args: pushed.append((fn, args))
+        page.__dict__["set_schema"] = MagicMock()
+        return page, pushed
+
+    def test_mcp_refresh_pushes_list(self):
+        from types import SimpleNamespace
+
+        from app.widgets.cards.settings.llm_settings_card import _McpListBridge
+
+        new_row = {"type": "mcp", "key": "mcp_list", "groups": [], "summary": "1/1"}
+        page, pushed = self._page({"type": "mcp", "key": "mcp_list", "groups": [], "summary": "2/2"})
+        card = SimpleNamespace(mcpWebSection=page)
+        card._mcp_schema = lambda: {"sections": [{"rows": [new_row]}]}
+        bridge = _McpListBridge.__new__(_McpListBridge)
+        bridge.__dict__.update(_card=card)
+        bridge.__dict__["_refresh_status_dots"] = MagicMock()
+        bridge.__dict__["_update_mcp_token_count"] = MagicMock()
+
+        bridge._refresh()
+
+        assert pushed and pushed[0][0] == "__setMcpList"
+        assert pushed[0][1] == ("mcp_list", new_row)
+        page.set_schema.assert_not_called()
+        bridge._refresh_status_dots.assert_called_once()
+        bridge._update_mcp_token_count.assert_called_once()
+
+    def test_hook_refresh_pushes_list(self):
+        from types import SimpleNamespace
+
+        from app.widgets.cards.settings.llm_settings_card import _HookListBridge
+
+        new_row = {"type": "hooks", "key": "hooks_list", "groups": [], "total_text": "共 0 个 · 停用 0 个"}
+        page, pushed = self._page(
+            {"type": "hooks", "key": "hooks_list", "groups": [], "total_text": "共 1 个 · 停用 0 个"}
+        )
+        card = SimpleNamespace(hooksWebSection=page)
+        card._hooks_schema = lambda: {"sections": [{"rows": [new_row]}]}
+        bridge = _HookListBridge.__new__(_HookListBridge)
+        bridge.__dict__.update(_card=card)
+
+        bridge._refresh()
+
+        assert pushed and pushed[0][0] == "__setHookList"
+        assert pushed[0][1] == ("hooks_list", new_row)
+        page.set_schema.assert_not_called()
+
+    def test_scripts_register_incremental_updaters(self):
+        from app.widgets.cards.settings.web_pages import hooks, mcp
+
+        assert "window.__setHookList" in hooks.SCRIPT
+        assert "HOOK_RENDERERS[row.key]" in hooks.SCRIPT
+        assert "window.__setMcpList" in mcp.SCRIPT
+        assert "MCP_RENDERERS[row.key]" in mcp.SCRIPT

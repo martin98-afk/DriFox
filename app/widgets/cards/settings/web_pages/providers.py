@@ -62,6 +62,8 @@ STYLE = """/* 供应商列表：图标/首字母块 + 名称/模型数 + 状态�
 """
 
 SCRIPT = """
+// 供应商列表更新器注册表：Python 侧推新数据后按 key 重渲染列表
+const PROVIDER_RENDERERS = {};
 function makeProviders(row) {
     const box = el('div', 'plugins');
     box.dataset.key = row.key;
@@ -97,7 +99,9 @@ function makeProviders(row) {
     empty.hidden = true;
     box.appendChild(empty);
 
-    const groups = row.groups || [];
+    let groups = row.groups || [];
+    let emptyText = row.empty || '暂无供应商';
+    let totalText = row.total_text || '';
     let keyword = '';
     let timer = null;
 
@@ -211,9 +215,9 @@ function makeProviders(row) {
         if (!visible.length) {
             empty.textContent = keyword.trim()
                 ? '未找到匹配「' + keyword.trim() + '」的供应商'
-                : row.empty || '暂无供应商';
+                : emptyText;
         }
-        if (row.total_text) summary.textContent = row.total_text;
+        if (totalText) summary.textContent = totalText;
         fitAll(list);
         reportHeight();
     };
@@ -242,9 +246,22 @@ function makeProviders(row) {
         input.focus();
     });
 
+    PROVIDER_RENDERERS[row.key] = function (next) {
+        groups = next.groups || [];
+        if (next.empty) emptyText = next.empty;
+        if (next.total_text != null) totalText = next.total_text;
+        render();
+    };
+
     render();
     return box;
 }
+
+// 供应商列表整体替换：删除/同步后只重渲染列表，不重建文档
+window.__setProviderList = function (key, row) {
+    const update = PROVIDER_RENDERERS[key];
+    if (update) update(row || {});
+};
 
 window.__setProviderDefault = function (configId) {
     for (const row of document.querySelectorAll('.provider-row')) {

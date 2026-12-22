@@ -233,10 +233,19 @@ class _HookListBridge(QObject):
         return Path(get_app_data_dir()) / "plugins" / "user-custom" / "hooks" / "hooks.json"
 
     def _refresh(self, reload: bool = True) -> None:
-        """重建网页列表（reload 参数保留旧签名，schema 始终现读 HookManager）"""
+        """刷新网页列表（reload 参数保留旧签名，schema 始终现读 HookManager）
+
+        已渲染页面增量推列表，不整页 setHtml 重建（整页闪一下）；未就绪才重建。
+        """
         section = self._card.__dict__.get("hooksWebSection")
-        if section is not None:
-            section.set_schema(self._card._hooks_schema())
+        if section is None:
+            return
+        schema = self._card._hooks_schema()
+        rows = (schema.get("sections") or [{}])[0].get("rows") or []
+        row = rows[0] if rows else {}
+        if row.get("key") and section.push_row(row, "__setHookList"):
+            return
+        section.set_schema(schema)
 
     def update_toggle_state(self, hook_id: str, enabled: bool) -> None:
         """跨窗口同步单项开关：只回推值，不重建整页"""
@@ -333,10 +342,14 @@ class _McpListBridge(QObject):
     # ── 刷新 ────────────────────────────────────────
 
     def _refresh(self) -> None:
-        """列表内容变化（增删改/热重载）：重建 schema"""
+        """列表内容变化（增删改/热重载）：已渲染页面增量推列表，未就绪才重建"""
         section = self._section()
         if section is not None:
-            section.set_schema(self._card._mcp_schema())
+            schema = self._card._mcp_schema()
+            rows = (schema.get("sections") or [{}])[0].get("rows") or []
+            row = rows[0] if rows else {}
+            if not (row.get("key") and section.push_row(row, "__setMcpList")):
+                section.set_schema(schema)
         self._refresh_status_dots()
         self._update_mcp_token_count()
 
@@ -945,12 +958,22 @@ class _ProviderListBridge(QObject):
         return str(self.cfg.llm_selected_model.value or "")
 
     def _refresh_items(self) -> None:
-        """列表内容变化：重建 schema（main_widget 云同步/热重载路径调用）"""
+        """列表内容变化：已渲染页面增量推列表，未就绪时重建 schema
+
+        set_schema 会整页 setHtml 重建（删一个供应商整页闪一下），列表数据
+        变化只需页面内重渲染列表；main_widget 云同步/热重载路径同用此入口。
+        """
         if self._is_deleting:
             return
         section = self._section()
-        if section is not None:
-            section.set_schema(self._card._provider_schema())
+        if section is None:
+            return
+        schema = self._card._provider_schema()
+        rows = (schema.get("sections") or [{}])[0].get("rows") or []
+        row = rows[0] if rows else {}
+        if row.get("key") and section.push_row(row, "__setProviderList"):
+            return
+        section.set_schema(schema)
 
     def _select_provider(self, config_id: str) -> None:
         """点击行：设为默认服务商（写 llm_selected_model）"""

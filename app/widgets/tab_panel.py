@@ -2864,8 +2864,7 @@ class TabPanel(QWidget):
         self._update_checker = None
         self._connect_update_ready()
 
-        if _IS_MAC:
-            self._apply_platform_compact_style(False)
+        self._apply_platform_compact_style(False)
 
         # 顶部行样式（标题颜色/字体、图标尺寸）首帧应用
         self._refresh_top_bar_style()
@@ -3336,8 +3335,10 @@ class TabPanel(QWidget):
     def _apply_platform_compact_style(self, compact: bool) -> None:
         """应用平台侧栏呈现层。
 
-        macOS 收起态采用独立的垂直 rail 节奏，图标分组之间保留明确呼吸区，
-        让它和交通灯/标题栏形成两层导航结构。Windows/Linux 保持原布局节奏。
+        macOS 展开态留白 8/12、顶部 38 给标题栏浮层；收起态采用独立的垂直
+        rail 节奏，图标分组之间保留明确呼吸区，让它和交通灯/标题栏形成两层
+        导航结构。Windows/Linux 展开态采用 6/8 的折中留白（比 mac 紧一档、
+        不贴窗缘），收起态保持原布局节奏。
 
         ★ 收起态有三件平台无关的事（不跟 mac 节奏走，所有平台都必须生效）：
         1. 内容整体右缩 4px：#tabFrame QSS 有 margin-left 4px、右侧没有对应
@@ -3359,8 +3360,11 @@ class TabPanel(QWidget):
             # 顶部 38px：标题栏浮层高度（品牌与折叠钮都在标题栏首行，侧栏内容
             # 从它下面起排，页签托盘紧跟标题栏，不再额外占品牌行）。
             self.layout().setContentsMargins(inset, 38, inset + 4, 5)
+        elif compact:
+            self.layout().setContentsMargins(0, 0, 4, 0)
         else:
-            self.layout().setContentsMargins(0, 0, 4 if compact else 0, 0)
+            # 展开态折中留白：左 6 / 右 8 / 底 2，顶部 0（Windows 标题栏独立占行）
+            self.layout().setContentsMargins(6, 0, 8, 2)
         self._list_layout.setContentsMargins(
             0, 1 if (compact and _IS_MAC) else 0, 0 if compact else 6, 0
         )
@@ -3377,8 +3381,9 @@ class TabPanel(QWidget):
             self._top_bar.layout().setContentsMargins(3, 2, 5, 1)
             self._system_plugin_layout.setContentsMargins(3, 2, 5, 2)
         else:
-            # Windows/Linux 展开态恢复初始节奏（_setup_ui 的建值）
-            self._top_bar.layout().setContentsMargins(3, 4, 5, 2)
+            # Windows/Linux 展开态恢复初始节奏（与 _setup_ui 的建值一致，
+            # 否则首次首帧调用改掉 _top_bar 纵距，折叠展开还会再漂一次）
+            self._top_bar.layout().setContentsMargins(3, 6, 5, 8)
             self._system_plugin_layout.setContentsMargins(3, 3, 5, 5)
         if _IS_MAC:
             self._list_layout.setSpacing(1)
@@ -5847,7 +5852,11 @@ class TabPanel(QWidget):
         # 像另开了一张卡片（用户反馈：与上方插件市场/系统清理不是同一套样式）。
         # 折叠态必须四边全 0：QSS 单边 margin 会把 38px 行整体推偏，图标不再
         # 落在 rail 中线上（展开态才跟随系统插件区的 3/2/5/2 缩进）。
-        margin = "0px" if compact else "3px 2px 5px 2px"
+        # QSS margin 顺序是 top right bottom left：左右/下缘对齐
+        # _system_plugin_layout 的 (3,2,5,2)（左 3 右 5 下 2），垂直上缘归零——
+        # 上方间距由系统区 bottom margin 2 给，行高与系统行一致；旧值按
+        # (左,上,右,下) 顺序写进 QSS，错位成上下 3+5，整行看着高出一截。
+        margin = "0px" if compact else "0px 5px 2px 3px"
         self._custom_plugin_card.setStyleSheet(f"""
             #customPluginCard {{
                 background: transparent;

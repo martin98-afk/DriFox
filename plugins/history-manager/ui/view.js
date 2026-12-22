@@ -729,6 +729,7 @@ function setUnread(b, parts, item) {
     const want = !!item.unread;
     if (parts.unread === want) return;
     parts.unread = want;
+    if (parts.side) parts.side.classList.toggle('has-unread', want);
     if (parts.unreadDot) { parts.unreadDot.remove(); parts.unreadDot = null; }
     if (!want) return;
     const dot = el('span', 'unread-dot');
@@ -926,7 +927,7 @@ function chatActions(item) {
         add('彻底删除', 'trash', () => act('delete_archived', {path:item.path}));
     } else if (item.team) {
         add('恢复团队', 'refresh', () => act('team', {action:'restore', run_id:item.team}));
-        add('归档团队', 'archive', () => act('team', {action:'archive', run_id:item.team}, item.id));
+        add('归档团队', 'archive', () => act('team', {action:'archive', run_id:item.team}, item.id), 'archive-action');
     } else {
         add(item.pinned ? '取消置顶' : '置顶', 'pin',
             () => act('pin', {session_id:item.id, pinned:!item.pinned}));
