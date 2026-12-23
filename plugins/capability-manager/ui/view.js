@@ -4,6 +4,7 @@ registerPage('capabilities', function (row) {
     const hints = {tools:'按插件查看工具、参数和使用说明',skills:'浏览技能主文档与参考文件',mcp:'管理服务器、连接与授权',hooks:'查看触发事件与执行内容',lsp:'查看语言服务、安装与诊断',agents:'查看智能体职责和指令'};
     const root = el('div','caps'), top = el('header','ca-top'), nav = el('nav','ca-nav'), main = el('div','ca-main');
     let tab = row.tab, data, request = 0, docRequest = 0, filter = '全部', selected = '', docPath = '', raw = false;
+    let importState = null, importSeq = 0, closeDetail = null;
     const button = (label, action, cls='ca-btn') => {
         const b = el('button',cls,label); b.type='button'; b.onclick=action; return b;
     };
@@ -52,7 +53,8 @@ registerPage('capabilities', function (row) {
         });
         return grip;
     }
-    root.append(top,nav,main);
+    const importHost = el('div','ca-import'); importHost.hidden = true;
+    root.append(top,nav,main,importHost);
     function read(result){try{return JSON.parse(result)}catch(e){return {error:'读取失败，请刷新'}}}
     function load(name, keep=false, keyword='', initialFilter='全部') {
         const id=++request; ++docRequest;
@@ -111,13 +113,21 @@ registerPage('capabilities', function (row) {
             if(tab==='lsp')it.switch=false;
         }
     }
+    function compactTokens(text){
+        return String(text||'').replace(/(~?[\d,]+(?:\.\d+)?)\s*tokens/i,(m,num)=>{
+            const v=Number(String(num).replace(/[~,]/g,''));
+            if(!Number.isFinite(v))return m;
+            return (v>=1000?('~'+(v/1000).toFixed(1).replace(/\.0$/,'')+'k'):num)+' tok';
+        });
+    }
     function updateMeter(){
         const meter=main.querySelector('.ca-meter');
         if(!meter||!data)return;
         let total=0,on=0;
         for(const g of data.groups||[])for(const it of g.items){total++;if(active(it,g))on++}
         const tokens=tokenText(data);
-        meter.textContent=`${tab==='lsp'?'运行中':'已启用'} ${on}/${total}`+(tokens?' · '+tokens:'');
+        const detail=(tokens?' · '+(narrow?compactTokens(tokens):tokens):'');
+        meter.textContent=narrow?(on+'/'+total+detail):(`${{lsp:'运行中'}[tab]||'已启用'} ${on}/${total}`+detail);
         meter.title=({tools:'默认主对话工具定义估算',skills:'已启用技能简介的提示词估算',mcp:'按服务开关筛选，连接状态见各行；用量按已发现的工具定义估算',lsp:'按语言服务器运行状态筛选，未安装的服务归入未运行'})[tab]||'当前分类总数';
     }
     function filters(){
@@ -139,7 +149,13 @@ registerPage('capabilities', function (row) {
             }
             if(row.add_action)bar.append(button(row.add_label||'添加',()=>bridge.invoke(row.add_action)));
         }
-        if(narrow&&tab!=='mcp'&&tab!=='lsp')bar.append(el('span','ca-note ca-tip','双击收放详情'));
+        if(tab==='mcp'||tab==='skills'){
+            const imp=button('',()=>openImport(tab),'ca-btn ca-importbtn');
+            imp.append(el('span','ca-wide-only','从其他 agent 导入…'),el('span','ca-narrow-only','导入'));
+            imp.title='从其他 agent 导入';
+            bar.append(imp);
+        }
+        if(narrow&&tab!=='mcp'&&tab!=='lsp')bar.append(el('span','ca-note ca-tip','点击条目查看详情'));
         bar.append(el('span','ca-meter'));main.append(bar);updateMeter();
     }
     const oldBadge=window.__setBadge,oldMcp=window.__setMcpSummary;
@@ -249,11 +265,11 @@ registerPage('capabilities', function (row) {
     function docs(host,item){
         const id=++docRequest;
         const name=item.label;
-        host.textContent='读取文档…';
+        const loading=el('p','ca-note','读取文档…');host.append(loading);
         bridge.detail('skills',name,result=>{
             if(id!==docRequest)return;
-            const info=read(result);host.textContent='';
-            if(info.error){host.textContent=info.error;return}
+            const info=read(result);loading.remove();
+            if(info.error){host.append(el('p','ca-note',info.error));return}
             const files=el('div','ca-files'), body=el('article','ca-doc'), tools=el('div','ca-line ca-doctools');
             host.classList.add('ca-reader');
             const picker=button('',()=>toggleFiles(files.hidden),'ca-btn ca-picker');
@@ -308,6 +324,14 @@ registerPage('capabilities', function (row) {
         split.classList.toggle('ca-servers',servers);split.classList.toggle('ca-hooks',hooks);
         split.append(list);if(!servers)split.append(splitter(split),detail);main.append(split);
         let first,chosen;
+        closeDetail=()=>{
+            const sel=list.querySelector('.ca-name.selected');
+            opened=false;split.classList.remove('opened','detail-view');
+            const keepScroll=list.scrollTop;
+            ++docRequest;detail.textContent='';detail.scrollTop=0;root.classList.remove('reading');
+            list.scrollTop=keepScroll;
+            if(sel)sel.focus();
+        };
         for(const g of data.groups||[]){
             const off=g.available===false||g.checked===false;
             const items=g.items.filter(it=>(match(it,keyword)||match(g,keyword))&&accepts(it,g));
@@ -325,20 +349,17 @@ registerPage('capabilities', function (row) {
                 if(servers){list.append(serverRow(it));continue}
                 const line=el('div','ca-line ca-entry');
                 function activate(){
-                    const close=narrow&&opened&&selected===it.key;
                     const prev=list.querySelector('.selected');
                     if(prev){prev.classList.remove('selected');prev.setAttribute('aria-expanded','false')}
-                    opened=!close;split.classList.toggle('opened',opened);
-                    if(close){++docRequest;detail.textContent='';root.classList.remove('reading');return}
+                    opened=true;split.classList.toggle('opened',opened);split.classList.toggle('detail-view',narrow);
                     if(selected!==it.key){docPath='';raw=false}
                     selected=it.key;b.classList.add('selected');b.setAttribute('aria-expanded','true');
                     show(it,g);
                     if(narrow)b.scrollIntoView({block:'nearest'});
                 }
-                const b=button('',e=>{if(!narrow||e.detail===0)activate()},'ca-name ca-grow');
+                const b=button('',activate,'ca-name ca-grow');
                 b.setAttribute('aria-expanded','false');
-                b.ondblclick=()=>{if(narrow)activate()};
-                b.append(el('strong','',it.label));
+                b.append(el('span','ca-chev'),el('strong','',it.label));
                 if(it.id&&it.id!==it.label)b.append(el('div','ca-note',it.id));
                 b.title=it.detail||it.label;
                 if(tab==='lsp'){
@@ -357,6 +378,11 @@ registerPage('capabilities', function (row) {
         }
         function show(it,g){
             ++docRequest;detail.textContent='';detail.scrollTop=0;
+            const head=el('div','ca-dhead');
+            const back=button('‹ 返回',()=>{if(closeDetail)closeDetail()},'ca-collapse');
+            back.setAttribute('aria-label','返回列表');
+            head.append(back,el('strong','',it.label));
+            detail.append(head);
             if(tab==='skills'){docs(detail,it);return}
             detail.append(el('div','ca-note',g.label),el('h2','',it.label));
             if(hooks){
@@ -379,7 +405,7 @@ registerPage('capabilities', function (row) {
             if(!list.childElementCount)list.append(el('p','ca-note','没有匹配的条目'));
             detail.textContent='没有匹配的条目';
         }else if(!narrow)(chosen||first).click();
-        else if(opened&&chosen){opened=false;chosen.click()}
+        else if(opened&&chosen){chosen.click()}
         else{opened=false;root.classList.remove('reading')}
     }
     function draw(){
@@ -392,14 +418,142 @@ registerPage('capabilities', function (row) {
         else listing(keyword);
         main.scrollTop=pos;const list=main.querySelector('.ca-list');if(list)list.scrollTop=old;
     }
+    // ── 从其他 agent 导入 ────────────────────────────────
+    function openImport(which){
+        if(importState)return;
+        importState={tab:which,loading:true,error:'',token:'',sources:[],candidates:[],checked:new Set(),mode:'copy',result:null,busy:false};
+        renderImport();
+        const seq=++importSeq;
+        bridge.detail('import',which,result=>{
+            if(seq!==importSeq||!importState)return;
+            importState.loading=false;
+            const payload=read(result);
+            if(payload.error){importState.error=payload.error;renderImport();return}
+            importState.token=payload.token||'';
+            importState.sources=payload.sources||[];
+            importState.candidates=payload.candidates||[];
+            renderImport();
+        });
+    }
+    function closeImport(){
+        if(!importState)return;
+        importState=null;importSeq++;
+        importHost.hidden=true;importHost.textContent='';
+        const btn=main.querySelector('.ca-importbtn');
+        if(btn)btn.focus();
+    }
+    function refreshImportFoot(){
+        if(!importState)return;
+        const foot=importHost.querySelector('.ca-ipfoot');
+        if(!foot)return;
+        const count=foot.querySelector('.ca-ipcount');
+        if(count)count.textContent='已选 '+importState.checked.size+' 项';
+        const applyBtn=foot.querySelector('[data-ip-apply]');
+        if(applyBtn)applyBtn.disabled=importState.busy||importState.checked.size===0;
+    }
+    function applyImport(){
+        if(!importState||importState.busy||!importState.token||!importState.checked.size)return;
+        const tabNow=importState.tab;
+        const mode=tabNow==='skills'?importState.mode:'copy';
+        const ids=Array.from(importState.checked);
+        importState.busy=true;refreshImportFoot();
+        bridge.invoke('import:apply:'+importState.token+':'+mode+':'+ids.join(','));
+        bridge.detail('import','last',res=>{
+            if(!importState)return;
+            const result=read(res);
+            importState.busy=false;
+            importState.checked=new Set();
+            bridge.detail('import',tabNow,rescanRaw=>{
+                if(!importState)return;
+                const fresh=read(rescanRaw);
+                if(!fresh.error){
+                    importState.token=fresh.token||importState.token;
+                    importState.sources=fresh.sources||[];
+                    importState.candidates=fresh.candidates||[];
+                }
+                importState.result=result;
+                renderImport();
+                load(tabNow,true);
+            });
+        });
+    }
+    function renderImport(){
+        if(!importState){importHost.hidden=true;importHost.textContent='';return}
+        importHost.hidden=false;importHost.textContent='';
+        const which=importState.tab;
+        const head=el('div','ca-iphead');
+        head.append(el('h3','',which==='mcp'?'导入 MCP 服务器':'导入技能'),el('span','ca-note','只读本地配置文件；密钥只显示键名，导入只在你勾选后执行'));
+        const x=button('',()=>closeImport(),'ca-close');
+        x.setAttribute('aria-label','关闭导入面板');x.title='关闭导入面板';
+        head.append(x);importHost.append(head);
+        const body=el('div','ca-ipbody');importHost.append(body);
+        if(importState.loading){body.append(el('p','ca-note','正在扫描本机配置…'));return}
+        if(importState.error)body.append(el('p','ca-warning',importState.error));
+        const srcSec=el('section','ca-ipsec');srcSec.append(el('h4','','扫描到的来源'));
+        for(const s of importState.sources||[]){
+            const row=el('div','ca-ipsrc');
+            row.append(el('span','ca-ipdot'+(s.exists&&!s.error?' ok':' miss')),el('strong','',s.label||s.kind),el('code','',s.path||''));
+            const info=s.error?('解析失败：'+s.error):(s.exists?(s.count||0)+' 项':'未找到');
+            row.append(el('span','ca-note',info));
+            srcSec.append(row);
+        }
+        body.append(srcSec);
+        const candSec=el('section','ca-ipsec');candSec.append(el('h4','','可导入的条目'));
+        if(which==='skills'){
+            const modeRow=el('div','ca-ipmode');
+            modeRow.append(el('span','ca-note','导入方式'));
+            for(const [val,label] of [['copy','复制到技能目录'],['link','链接原目录']]){
+                const mb=button(label,()=>{importState.mode=val;renderImport()},'ca-btn'+(importState.mode===val?' selected':''));
+                mb.setAttribute('aria-pressed',String(importState.mode===val));
+                modeRow.append(mb);
+            }
+            candSec.append(modeRow);
+        }
+        for(const c of importState.candidates||[]){
+            const lab=el('label','ca-ipcand'+(c.exists?' is-disabled':''));
+            const box=el('input');box.type='checkbox';box.disabled=!!c.exists;box.checked=importState.checked.has(c.id);
+            box.onchange=()=>{
+                if(box.checked)importState.checked.add(c.id);else importState.checked.delete(c.id);
+                refreshImportFoot();
+            };
+            const grow=el('span','ca-grow');
+            grow.append(el('strong','',c.name),' ',el('span','ca-tag',c.transport||c.shape||''));
+            if(c.exists)grow.append(' ',el('span','ca-tag muted','已存在'));
+            if(c.detail)grow.append(el('div','ca-note',c.detail));
+            if(c.meta)grow.append(el('div','ca-note',c.meta));
+            if(c.warnings&&c.warnings.length)grow.append(el('div','ca-note','⚠ '+c.warnings.join('；')));
+            grow.append(el('div','ca-note','来自 '+(c.source_label||c.source||'')));
+            lab.append(box,grow);
+            candSec.append(lab);
+        }
+        if(!(importState.candidates||[]).length)candSec.append(el('p','ca-note','没有找到可导入的条目'));
+        body.append(candSec);
+        const foot=el('div','ca-ipfoot');
+        foot.append(el('span','ca-ipcount','已选 '+importState.checked.size+' 项'));
+        foot.append(button('取消',()=>closeImport()));
+        const applyBtn=button('导入所选',()=>applyImport(),'ca-btn primary');
+        applyBtn.setAttribute('data-ip-apply','');
+        applyBtn.disabled=importState.busy||importState.checked.size===0;
+        foot.append(applyBtn);
+        importHost.append(foot);
+        if(importState.result){
+            const r=importState.result;
+            const failures=(r.items||[]).filter(it=>it.status==='failed'&&it.error).map(it=>'；'+(it.name||'')+' '+it.error).join('');
+            const text=r.error
+                ?('导入失败：'+r.error)
+                :('已导入 '+(r.imported||0)+' 项 · 跳过 '+(r.skipped||0)+' 项 · 失败 '+(r.failed||0)+' 项'+failures);
+            const res=el('div','ca-ipresult',text);res.setAttribute('role','status');importHost.append(res);
+        }
+    }
     q.oninput=()=>{hint.hidden=!!q.value;opened=false;root.classList.remove('reading');draw()};
     document.addEventListener('keydown',e=>{
         if(e.key==='/'&&!e.target.matches('input,textarea')){e.preventDefault();q.focus()}
         if(e.key==='F5'){e.preventDefault();load(tab,true);return}
         if(e.key==='Escape'){
+            if(importState){e.preventDefault();closeImport();return}
             const picker=root.querySelector('.ca-picker[aria-expanded=true]');
             if(picker){e.preventDefault();picker.click();picker.focus();return}
-            if(root.classList.contains('reading')){root.querySelector('.ca-doctools button:last-child')?.click()}else if(narrow&&opened){main.querySelector('.ca-name.selected')?.click()}else if(q.value){q.value='';q.oninput()}}
+            if(root.classList.contains('reading')){root.querySelector('.ca-doctools button:last-child')?.click()}else if(narrow&&opened){e.preventDefault();if(closeDetail)closeDetail()}else if(q.value){q.value='';q.oninput()}}
     });
     load(tab);return root;
 });

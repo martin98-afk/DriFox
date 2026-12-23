@@ -15,6 +15,7 @@ from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 class PersonalInfoPage(SettingsWebPage):
     _connection_done = pyqtSignal(object, str)
     _progress = pyqtSignal(str)
+    _usage_ready = pyqtSignal(object)
 
     def __init__(self, parent=None):
         self.cfg = Settings.get_instance()
@@ -26,6 +27,8 @@ class PersonalInfoPage(SettingsWebPage):
         self._logins = {name: login_available(name) for name in ("Gitee", "GitHub")}
         self._avatar_key = None
         self._avatar_url = ""
+        self._token_usage = None
+        self._usage_started = False
         super().__init__(
             {"sections": [{"rows": [{"type": "personal", "key": "profile"}]}]},
             values_provider=self._values,
@@ -40,6 +43,7 @@ class PersonalInfoPage(SettingsWebPage):
         )
         self._connection_done.connect(self._finish_connect)
         self._progress.connect(self._notify)
+        self._usage_ready.connect(self._on_usage_ready)
         self.cfg.secret_mode.valueChanged.connect(self._refresh)
         self.cfg.secret_kdf_salt.valueChanged.connect(self._refresh)
         self.service.stateChanged.connect(self._refresh)
@@ -124,6 +128,7 @@ class PersonalInfoPage(SettingsWebPage):
         except SyncError:
             count = "重名，请检查"
 
+        self._kick_token_usage()
         return {"profile": {
             "logins": self._logins,
             "secretMode": self.cfg.secret_mode.value,
@@ -138,10 +143,36 @@ class PersonalInfoPage(SettingsWebPage):
             "authorizing": self._cancel is not None, "cancelling": bool(self._cancel and self._cancel.is_set()),
             "status": self.service._state, "message": self._message,
             "lastSync": self._last_sync,
+            "tokenUsage": self._token_usage,
         }}
 
     def _refresh(self, _value=None):
         self.call_js("updatePersonal", self._values()["profile"])
+
+    def _kick_token_usage(self):
+        """后台聚合近一年 token 用量；只跑一次，结果经信号回主线程。"""
+        if self._usage_started:
+            return
+        self._usage_started = True
+        threading.Thread(target=self._load_token_usage, name="TokenUsageStats", daemon=True).start()
+
+    def _load_token_usage(self):
+        data = None
+        try:
+            from app.utils.token_usage_stats import load_daily_usage
+
+            data = load_daily_usage()
+        except Exception:
+            data = None
+        try:
+            if not sip.isdeleted(self):
+                self._usage_ready.emit(data)
+        except RuntimeError:
+            pass
+
+    def _on_usage_ready(self, data):
+        self._token_usage = data
+        self._refresh()
 
     def _notify(self, message):
         self._message = message

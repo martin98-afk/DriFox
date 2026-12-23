@@ -13,6 +13,12 @@ from app.widgets.cards.global_card_controller import get_global_card_controller
 from app.widgets.cards.settings.llm_settings_card import CapabilityActions, _HookListBridge, _McpListBridge
 from app.widgets.cards.settings.web_settings_page import SettingsWebPage, _document
 from .catalog import ToolCatalog
+from .importers import (
+    import_mcp_candidates,
+    import_skill_candidates,
+    scan_mcp_sources,
+    scan_skill_sources,
+)
 
 ROOT = Path(__file__).parent
 TABS = ("tools", "skills", "mcp", "hooks", "lsp", "agents")
@@ -34,13 +40,17 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._suppress_plugin_changed = False
         self.catalog = ToolCatalog(Path(get_app_data_dir()) / "cache" / "capability-manager")
         self.mcpListCard = self.hookListCard = None
+        # 导入：扫描结果缓存（token → 完整候选）+ 最近一次导入结果
+        self._import_cache = {}
+        self._import_seq = 0
+        self._last_import_result = None
         super().__init__(
             {},
             parent=parent,
             values_provider=lambda: {},
             writers={"*": self.write_value},
             actions={"*": self.dispatch},
-            detail_providers={"page": self.payload, "skills": self._skill_detail},
+            detail_providers={"page": self.payload, "skills": self._skill_detail, "import": self._import_payload},
             file_providers={"skills": self._skill_file},
         )
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -148,6 +158,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def dispatch(self, action):
         if action == "capability:close":
             self.closed.emit()
+        elif action.startswith("import:apply:"):
+            self._import_apply(action)
         elif action.startswith("mcp:"):
             self._mcp_action_dispatch(action)
         elif action.startswith("hook:"):
@@ -156,6 +168,81 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             self._skill_action(action)
         elif action.startswith("lsp_"):
             self._lsp_action_dispatch(action)
+
+    # ── 从其他 agent 导入 ─────────────────────────────────
+
+    def _import_payload(self, name: str):
+        """detail_providers['import']：扫描（mcp / skills）或取上次导入结果（last）。
+
+        扫描结果只返回脱敏展示字段；完整候选留在 self._import_cache，
+        由用户勾选后通过 ``import:apply:<token>:<mode>:<ids>`` 执行导入。
+        """
+        if name == "last":
+            return self._last_import_result or {"error": "无导入结果"}
+        if name not in ("mcp", "skills"):
+            return {"error": "不支持的导入类型"}
+        if name == "mcp":
+            existing = set()
+            try:
+                pm = self._plugin_manager()
+                if pm is not None and pm.is_initialized():
+                    existing = {str(s.get("name", "")) for s in (pm.get_mcp_servers() or []) if s.get("name")}
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[CapabilityPage] 读取现有 MCP 服务器失败: {e}")
+            scanned = scan_mcp_sources(existing_names=existing)
+        else:
+            try:
+                existing = {str(s.get("name", "")) for s in (self._ensure_skills(force=True) or []) if s.get("name")}
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[CapabilityPage] 读取现有技能失败: {e}")
+                existing = set()
+            scanned = scan_skill_sources(existing_names=existing)
+        self._import_seq += 1
+        token = f"{name}-{self._import_seq}"
+        self._import_cache[token] = {"tab": name, "candidates": scanned.pop("_full")}
+        # 只保留最近 8 轮扫描，防长期挂页堆积
+        while len(self._import_cache) > 8:
+            self._import_cache.pop(next(iter(self._import_cache)))
+        return {"token": token, "sources": scanned["sources"], "candidates": scanned["candidates"]}
+
+    def _import_apply(self, action: str):
+        """import:apply:<token>:<mode>:<id1,id2> —— 写入用户勾选的候选并记录结果。"""
+        parts = action.split(":")
+        if len(parts) < 5:
+            return
+        token, mode, id_csv = parts[2], parts[3], ":".join(parts[4:])
+        entry = self._import_cache.get(token)
+        if entry is None:
+            self._last_import_result = {
+                "imported": 0,
+                "skipped": 0,
+                "failed": 1,
+                "items": [{"name": "", "status": "failed", "error": "扫描已过期，请重新扫描"}],
+            }
+            return
+        ids = [x for x in id_csv.split(",") if x]
+        if not ids:
+            self._last_import_result = {"imported": 0, "skipped": 0, "failed": 0, "items": []}
+            return
+        try:
+            if entry["tab"] == "mcp":
+                result = import_mcp_candidates(entry["candidates"], ids, self._plugin_manager())
+            else:
+                result = import_skill_candidates(
+                    entry["candidates"], ids, mode=mode if mode in ("copy", "link") else "copy"
+                )
+                self._skills_cache = None
+        except Exception as e:  # noqa: BLE001 - 导入失败不崩页面，把原因写回结果
+            logger.warning(f"[CapabilityPage] 导入失败: {e}")
+            result = {
+                "imported": 0,
+                "skipped": 0,
+                "failed": len(ids),
+                "items": [{"name": "", "status": "failed", "error": str(e)}],
+            }
+        self._last_import_result = result
+        self._import_cache.pop(token, None)
+        self.changed()
 
     def _components(self, tab, overview=False):
         pm = self._plugin_manager()
