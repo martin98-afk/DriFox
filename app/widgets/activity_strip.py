@@ -57,11 +57,12 @@ class ActivityStrip:
             if row is None:
                 self._remove(session_id)
                 return
+            self._rows[session_id] = row
             idx = self.index_of(session_id)
             if idx < 0:
-                idx = int(self._panel.add_tab(title=row.title or "对话"))
+                # 行 ↔ session_id 随 add_tab 一起登记（add_tab 内会同步重建工作区树）
+                idx = int(self._panel.add_tab(title=row.title or "对话", session_id=session_id))
                 self._ids.append(session_id)
-            self._rows[session_id] = row
             self._render(idx, row)
         finally:
             self._muted = prev_muted

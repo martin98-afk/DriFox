@@ -76,6 +76,13 @@ class _WindowEventBridge(QObject):
         sid = str(session_id or "")
         self.event.emit("session_changed", self._window_id, sid, {"session_id": sid})
 
+    def on_session_event(self, session_id: Any = "", event_name: Any = "", payload: Any = None) -> None:
+        """新后端 session_event(session_id, event_name, payload)：含后台会话与真实会话 id。"""
+        name = str(event_name or "").strip()
+        if not name:
+            return
+        self.event.emit(name, self._window_id, str(session_id or ""), dict(payload or {}))
+
 
 # backend 信号名 → 桥槽方法名
 _SIGNAL_HANDLERS = {
@@ -403,21 +410,34 @@ class TimerScheduler:
             ident = text[len("agent:") :].strip()
             if not ident:
                 return "", "", "", "watch=agent: 需要提供角色名（可写 agent@短ID，成员会话 ID 后 4 位）"
-            window_id = self._resolve_agent_window(ident)
-            if not window_id:
+            try:
+                member_id = self._resolve_agent_window(ident, session_id)
+            except TypeError:  # 兼容旧覆写/测试桩的单词条签名
+                member_id = self._resolve_agent_window(ident)
+            if not member_id:
                 return "", "", "", f"未找到团队成员 {ident}（团队未组建或成员已退出）"
             label = f"成员 {ident.split('@', 1)[0]}"
-            return "window", window_id, label, ""
+            # 会话化后成员身份 = session_id：按会话匹配，后台成员事件也能命中
+            return "session", member_id, label, ""
         return "", "", "", f"无法解析 watch：{text}，支持 session:/window:/agent:/* 或留空"
 
     @staticmethod
-    def _resolve_agent_window(ident: str) -> str:
-        """团队成员标识（角色名或角色名@短ID）→ 窗口 id。"""
+    def _resolve_agent_window(ident: str, session_id: str = "") -> str:
+        """团队成员标识（角色名或角色名@短ID）→ 成员会话 id（按创建者所属 run 限定）。"""
         try:
             from app.core.team.team_manager import TeamManager
 
             tm = TeamManager.get_instance()
-            member = tm.find_member(ident) if tm is not None else None
+            if tm is None:
+                return ""
+            run_id = None
+            if session_id:
+                try:
+                    if tm.is_team_member(session_id):
+                        run_id = tm.get_member_run_id(session_id) or None
+                except Exception:  # noqa: BLE001
+                    run_id = None
+            member = tm.find_member(ident, run_id=run_id)
             return str((member or {}).get("window_id", "") or "")
         except Exception as e:  # noqa: BLE001 - 团队未启用时按解析失败处理
             logger.warning(f"[system-timer] 成员窗口解析失败 {ident}: {e}")
@@ -470,7 +490,21 @@ class TimerScheduler:
                 continue
             bridge = _WindowEventBridge(window_id, widget)
             connected = 0
+            # 新后端：session_event(session_id, event_name, payload) 覆盖后台会话，
+            # 事件按真实 session_id 匹配 watch；老后端无此信号时回退旧窗口信号。
+            wired_session_event = False
+            session_event_sig = getattr(backend, "session_event", None)
+            if session_event_sig is not None and hasattr(session_event_sig, "connect"):
+                try:
+                    session_event_sig.connect(bridge.on_session_event)
+                    self._connections.append((session_event_sig, bridge.on_session_event))
+                    connected += 1
+                    wired_session_event = True
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[system-timer] 订阅 session_event 失败（{window_id}）: {e}")
             for event_name, handler_name in _SIGNAL_HANDLERS.items():
+                if wired_session_event and event_name != "session_changed":
+                    continue  # 已由 session_event 覆盖（避免 UI 绑定会话重复触发）
                 sig = getattr(backend, event_name, None)
                 handler = getattr(bridge, handler_name, None)
                 if sig is None or not hasattr(sig, "connect") or handler is None:

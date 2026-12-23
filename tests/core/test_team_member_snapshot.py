@@ -763,3 +763,19 @@ class TestRestoreWindowNoInflation:
         records = tm.get_team_member_snapshot()
         assert len(records) == 3, f"同角色多成员应各保留一条，实际 {records}"
         assert sorted(r["window_id"] for r in records) == ["win_01", "win_02", "win_03"]
+
+    def test_rebuild_with_run_id_preserves_other_teams(self, tm):
+        """恢复团队按 run_id 局部重建快照，不得清空其它团队的 team_members。"""
+        tm.join_team("s-r1", "leader", run_id="run-1", team_label="T1")
+        tm.join_team("s-r2", "build", run_id="run-2", team_label="T2")
+        assert [m["window_id"] for m in tm.get_team_member_snapshot(run_id="run-2")] == ["s-r2"]
+
+        tm.rebuild_team_members_snapshot(
+            [("s-r1b", "leader", "run-1", "T1", "")],
+            run_id="run-1",
+        )
+
+        assert [m["window_id"] for m in tm.get_team_member_snapshot(run_id="run-1")] == ["s-r1b"]
+        assert [m["window_id"] for m in tm.get_team_member_snapshot(run_id="run-2")] == ["s-r2"], (
+            "其它团队快照不得被本次恢复清空"
+        )

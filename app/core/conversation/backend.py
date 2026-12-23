@@ -274,6 +274,9 @@ class ChatBackend(QObject):
     service_question_event = pyqtSignal(str, object)
     session_created = pyqtSignal(str)  # session_id
     session_changed = pyqtSignal(str)  # session_id
+    # 任意会话（含后台）的引擎生命周期事件：session_id, event_name, payload。
+    # 跨线程 emit 由 Qt 排队；system-timer 事件任务靠它按真实会话判定 watch。
+    session_event = pyqtSignal(str, str, dict)
     session_deleted = pyqtSignal(int)  # index
 
     # 消息相关
@@ -1597,6 +1600,26 @@ class ChatBackend(QObject):
 
         def dispatched(*args, **kwargs):
             result = bridge(*args, **kwargs)
+            # 会话化后后台会话是常态（团队成员等），引擎回调必须带真实
+            # session_id 广播一次，供事件任务按会话/成员匹配；老 trace 信号
+            # 只在 UI 绑定会话发出且不带会话 id。
+            event_name = ""
+            event_payload = None
+            if name == "stream_started":
+                event_name, event_payload = "stream_started", {}
+            elif name == "stream_finished":
+                event_name = "stream_finished"
+                event_payload = {"response": str(args[0]) if args else ""}
+            elif name == "messages_updated":
+                event_name, event_payload = "messages_updated", {}
+            elif name == "error":
+                event_name = "error_occurred"
+                event_payload = {"error": str(args[0]) if args else ""}
+            if event_payload is not None:
+                try:
+                    self.session_event.emit(str(session_id or ""), event_name, event_payload)
+                except Exception as exc:  # noqa: BLE001 - 信号失败不得打断会话回调
+                    logger.debug(f"[ChatBackend] 会话事件广播失败 {str(session_id)[:8]}: {exc}")
             if self._ui_session_id == session_id:
                 cb = self._ui_callbacks_wrapped.get(name)
                 if cb is not None:

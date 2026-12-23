@@ -2414,6 +2414,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         idx = self._splitter.indexOf(self._workbench_frame)
         self._splitter_right_handle = self._splitter.handle(idx)
         self._splitter_right_handle.installEventFilter(self)
+        # 回挂会替换 handle，重新套用中心分隔线与 splitterHot hover 样式。
+        # 构造期尚未创建样式控制器时由 _apply_theme_stylesheet 统一补刷。
+        if getattr(self, "_splitter_corners", None) is not None:
+            self._reapply_splitter_handle_styles()
 
     def _wb_preview_enter(self) -> None:
         """控制器 on_enter：把工作台 frame 摘到浮层做纯几何滑入。

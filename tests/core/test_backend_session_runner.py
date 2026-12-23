@@ -361,3 +361,28 @@ def test_send_to_session_reloads_background_session_from_history(qapp):
     runner = backend.session_runner("sess-gone")
     assert runner is not None and runner.session.name == "后台会话"
     assert runner.session.originating_project == "项目X"
+
+
+def test_background_session_emits_session_scoped_callback_event(qapp):
+    """后台会话（非 UI 绑定）的引擎回调也要发带 session_id 的事件信号。
+
+    system-timer 的事件任务靠该信号判定 watch=agent/会话，原 trace 信号只在
+    UI 绑定会话发出且不带 session_id，后台团队成员的事件任务收不到。
+    """
+    backend, svc, sa, sb, engines = _make_backend()
+    backend.bind_ui_session("sess-a", sa)
+    backend.send_to_session("sess-b", "做题", session=sb)
+    engine_b = engines["sess-b"]
+    assert engine_b is not None
+
+    events = []
+    backend.session_event.connect(lambda sid, name, payload: events.append((sid, name, payload)))
+
+    engine_b.emit("stream_started")
+    engine_b.emit("stream_finished", "完成")
+
+    got = [(sid, name) for sid, name, _payload in events if sid == "sess-b"]
+    assert ("sess-b", "stream_started") in got, events
+    assert ("sess-b", "stream_finished") in got, events
+    fin = next(p for sid, name, p in events if sid == "sess-b" and name == "stream_finished")
+    assert fin.get("response") == "完成"

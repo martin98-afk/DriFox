@@ -7296,7 +7296,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             send = getattr(self.backend, "send_to_session", None) if getattr(self, "backend", None) else None
             if callable(send):
-                delivered = bool(send(mid, user_msg, hook_event="TeamMail"))
+                # send_to_session 的 extra 原样进 engine.send_message，引擎只认
+                # _hook_event；传 hook_event 会被忽略 → 消息无 TeamMail 标记 →
+                # _mail_was_responded 永假 → 邮件回滚 pending 后立即重跑（死循环）
+                delivered = bool(send(mid, user_msg, _hook_event="TeamMail"))
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[TeamMail] 后台成员会话发送失败 {str(mid)[:8]}: {e}")
         if not delivered:
@@ -10231,7 +10234,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._show_initial_welcome()
                 else:
                     self._schedule_initial_welcome()
-        # 3. Tab 模式广播其他窗口
+        # 3. 工作区树刷新（新会话落库 / 标题、时间变化后历史行同步）：走 250ms 防抖，
+        #    一次新建/保存里的多次通知会合并成一次重建
+        try:
+            tm = TabManagerWindow.get_instance()
+            if tm is not None:
+                tm.refresh_workspace_tree()
+        except Exception:
+            pass
+        # 4. Tab 模式广播其他窗口
         if broadcast:
             self._broadcast_history_data_changed()
 
@@ -10346,15 +10357,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 保持批量翻阅体验；非流式路径已在上方加载后收起
 
     def _on_team_restore_requested(self, run_id: str, target_agent: str = "", target_window_id: str = ""):
-        """从历史面板恢复团队会话（会话化：按旧成员角色建全新成员会话）。
+        """从历史面板恢复团队会话（复用原 run_id 与既有成员会话）。
 
-        恢复语义：内容恢复 + 新 session_id + 新 run_id（恢复是一次新的团队运行，
-        产生新会话记录，不覆盖原历史记录）。成员会话建在当前唯一窗口的 backend 上，
-        登记 TeamManager（成员 id = 新 session_id），最后切到目标成员会话
-        （未指定目标时切 leader）。
+        会话化后成员会话本身已持久在历史库中，恢复 = 重新登记 TeamManager
+        成员并打开目标成员会话；不再复制新 run/新 session（否则历史列表
+        会多出一条重复团队会话）。快照只作旧成员/同角色多成员的补充依据，
+        且合并该 run 下全部会话的 team_members（单条快照常只含部分成员）。
 
         Args:
-            run_id: 要恢复的团队运行标识（来自 history_card.teamRestoreRequested）
+            run_id: 要恢复的团队运行标识（来自 history 团队动作）
             target_agent: 恢复后要进入的成员角色名（点无会话成员触发恢复时传入）
             target_window_id: 目标成员的旧 window_id（同角色多成员时消歧）
         """
@@ -10379,171 +10390,220 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             return
 
-        # 2) 恢复 = 创建**独立**新团队：新 run_id（不动现有团队/现有 run 槽位）
-        tm_mgr = self._get_team_manager()
-        new_run_id = uuid.uuid4().hex
-
-        by_agent: Dict[str, Dict] = {}
-        for session in member_sessions:
-            agent_name = (session.get("agent_name") or "").strip()
-            if not agent_name:
-                continue
-            cur = by_agent.get(agent_name)
-            if cur is None or (session.get("last_time") or "") > (cur.get("last_time") or ""):
-                by_agent[agent_name] = session
-
-        # 成员快照：最新会话的 team_members（含同角色多成员）→ 成员计划；
-        # 无快照（老数据）→ 按 agent 每角色 1 个
         from app.utils.history_manager import parse_team_members_snapshot
 
-        _latest_session = max(member_sessions, key=lambda s: s.get("last_time") or "", default=None)
-        snapshot_members: List[Dict] = []
-        if _latest_session:
-            for rec in parse_team_members_snapshot((_latest_session.get("team_members") or "").strip()):
-                if rec not in snapshot_members:
-                    snapshot_members.append(rec)
+        tm_mgr = self._get_team_manager()
+        team_label = next(
+            (
+                str(s.get("team_name") or "").strip()
+                for s in member_sessions
+                if str(s.get("team_name") or "").strip()
+            ),
+            "",
+        )
+        if not team_label:
+            try:
+                team_label = str(tm_mgr.get_team_label_by_run(run_id) or "").strip()
+            except Exception:  # noqa: BLE001
+                team_label = ""
+        team_label = team_label or "团队对话"
 
-        sessions_by_agent: Dict[str, List[Dict]] = {}
+        # 2) 合并全部成员会话的 team_members 快照（同一批成员同秒落库时，
+        #    单条快照常只含创建当时已 join 的部分成员，按单条读取会漏人）
+        snapshot_members: List[Dict[str, Any]] = []
         for session in member_sessions:
-            agent_name = (session.get("agent_name") or "").strip()
-            if agent_name:
+            for rec in parse_team_members_snapshot((session.get("team_members") or "").strip()):
+                key = (rec.get("agent_name") or "", rec.get("window_id") or "")
+                existing = next(
+                    (r for r in snapshot_members if (r.get("agent_name"), r.get("window_id")) == key),
+                    None,
+                )
+                if existing is None:
+                    snapshot_members.append(dict(rec))
+                elif not existing.get("model_profile") and rec.get("model_profile"):
+                    existing["model_profile"] = rec["model_profile"]
+
+        sessions_by_agent: Dict[str, List[Dict[str, Any]]] = {}
+        for session in member_sessions:
+            agent_name = str(session.get("agent_name") or "").strip()
+            sid = str(session.get("session_id") or "").strip()
+            if agent_name and sid:
                 sessions_by_agent.setdefault(agent_name, []).append(session)
         for lst in sessions_by_agent.values():
-            lst.sort(key=lambda s: s.get("last_time") or "", reverse=True)
+            lst.sort(key=lambda s: str(s.get("last_time") or ""), reverse=True)
 
-        plan: List[tuple] = []
-        if snapshot_members:
-            _wid_agents: set = set()
-            for rec in snapshot_members:
-                agent = rec["agent_name"]
-                if rec.get("window_id"):
-                    plan.append((agent, rec.get("model_profile", ""), rec["window_id"]))
-                    _wid_agents.add(agent)
-            _plain_seen: set = set()
-            for rec in snapshot_members:
-                agent = rec["agent_name"]
-                if rec.get("window_id") or agent in _wid_agents or agent in _plain_seen:
-                    continue
-                _plain_seen.add(agent)
-                plan.append((agent, "", ""))
-        else:
-            plan = [(agent, "", "") for agent in by_agent]
-
-        team_display_name = next(
-            (s.get("team_name") for s in member_sessions if (s.get("team_name") or "").strip()),
-            "团队对话",
-        )
-
-        # 3) 每个计划角色新建成员会话（复用旧会话消息内容）
-        restored_sessions = []
-        restored_infos = []
-        agent_index: Dict[str, int] = {}
-        leader_assigned = False
-        for agent_name, model_profile, window_id in plan:
-            idx = agent_index.get(agent_name, 0)
-            agent_index[agent_name] = idx + 1
-            agent_sessions = sessions_by_agent.get(agent_name, [])
-            old = agent_sessions[idx] if idx < len(agent_sessions) else {}
-            old_sid = str(old.get("session_id") or "")
-            try:
-                messages = self.history_manager.get_session_messages(old_sid) if old_sid else []
-            except Exception:
-                messages = []
-            title = (old.get("title") or old.get("name") or "").strip()
-            is_leader = (not leader_assigned) and agent_name == "leader"
-            if is_leader:
-                leader_assigned = True
-            try:
-                old_meta = old.get("metadata") if isinstance(old, dict) else None
-                old_model = old_meta.get("model") if isinstance(old_meta, dict) else None
-                session = self._create_team_member_session(
-                    agent_name,
-                    run_id=new_run_id,
-                    team_label=team_display_name,
-                    model_profile=model_profile,
-                    model_selection=old_model if isinstance(old_model, dict) else None,
-                    is_leader=is_leader,
-                    initial_messages=messages or None,
-                    title=title,
-                    project=str(old.get("project") or ""),
+        # 3) 成员槽：有 window_id 的快照优先；同角色的无 window_id 模板/旧格式槽不再重复
+        wid_agents = {str(r.get("agent_name") or "") for r in snapshot_members if r.get("window_id")}
+        slots: List[Dict[str, Any]] = []
+        seen_slot_keys: set = set()
+        for rec in snapshot_members:
+            agent = str(rec.get("agent_name") or "").strip()
+            old_wid = str(rec.get("window_id") or "").strip()
+            if not agent:
+                continue
+            if not old_wid and agent in wid_agents:
+                continue
+            key = (agent, old_wid)
+            if key in seen_slot_keys:
+                continue
+            seen_slot_keys.add(key)
+            slots.append(
+                {
+                    "agent_name": agent,
+                    "old_window_id": old_wid,
+                    "model_profile": str(rec.get("model_profile") or ""),
+                    "session": None,
+                    "sid": "",
+                }
+            )
+        if not slots:
+            for agent in sessions_by_agent:
+                slots.append(
+                    {
+                        "agent_name": agent,
+                        "old_window_id": "",
+                        "model_profile": "",
+                        "session": None,
+                        "sid": "",
+                    }
                 )
-                if session is None:
-                    continue
-                restored_sessions.append(session)
-                restored_infos.append((str(session.session_id or ""), agent_name, model_profile, window_id))
-            except Exception as e:  # noqa: BLE001
-                logger.error(f"[_on_team_restore_requested] 恢复成员 {agent_name} 失败: {e}")
 
-        # 4) 重建 team_members 快照（清除历史残留 wid，多次恢复成员数恒定）
-        try:
-            tm_mgr.rebuild_team_members_snapshot(
-                [
-                    (sid, agent_name, new_run_id, team_display_name, model_profile)
-                    for sid, agent_name, model_profile, _wid in restored_infos
-                ]
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[_on_team_restore_requested] 重建成员快照失败: {e}")
-
-        # 5) 新会话记录补写 team_members 快照（历史恢复不依赖当前 team.json）
-        try:
-            import json as _json
-
-            snapshot_json = _json.dumps(
-                tm_mgr.get_team_member_snapshot(run_id=new_run_id), ensure_ascii=False
-            )
-            for session in restored_sessions:
-                try:
-                    self.history_manager.update_session_by_id(
-                        str(session.session_id or ""),
-                        list(getattr(session, "messages", None) or []),
-                        team_members=snapshot_json,
+        # 4) 给槽匹配既有会话（不新建）：先精确匹配 old_window_id == session_id
+        #    （会话化快照把成员 session_id 记在 window_id），再按同角色最新未用会话兜底。
+        used_sids: set = set()
+        for slot in slots:
+            agent = slot["agent_name"]
+            agent_sessions = sessions_by_agent.get(agent, [])
+            matched = None
+            old_wid = slot["old_window_id"]
+            if old_wid:
+                matched = next(
+                    (
+                        s
+                        for s in agent_sessions
+                        if str(s.get("session_id") or "") == old_wid
+                        and str(s.get("session_id") or "") not in used_sids
+                    ),
+                    None,
+                )
+                if matched is None:
+                    # 旧数据：快照 window_id 是 win_xx，不映射会话 id → 取同角色最新未用会话
+                    matched = next(
+                        (s for s in agent_sessions if str(s.get("session_id") or "") not in used_sids),
+                        None,
                     )
-                except Exception:
-                    pass
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[_on_team_restore_requested] 写成员快照失败: {e}")
-
-        restored_count = len(restored_sessions)
-        if restored_count > 0:
-            try:
-                self._sync_active_windows_to_team_manager()
-            except Exception:  # noqa: BLE001
-                pass
-            # 切到目标成员会话（点无会话成员触发恢复时进入该成员）；未指定目标则 leader，
-            # 无 leader 则首个成员会话
-            try:
-                target_sid = ""
-                if target_agent:
-                    for sid, agent_name, _p, wid in restored_infos:
-                        if agent_name != target_agent:
-                            continue
-                        if target_window_id and wid and wid != target_window_id:
-                            continue
-                        target_sid = sid
-                        break
-                leader_sid = next(
-                    (sid for sid, agent_name, _p, _wid in restored_infos if agent_name == "leader"),
-                    restored_infos[0][0],
+            else:
+                matched = next(
+                    (s for s in agent_sessions if str(s.get("session_id") or "") not in used_sids),
+                    None,
                 )
-                enter_sid = target_sid or leader_sid
-                tmw = TabManagerWindow.get_instance()
-                if tmw is not None and enter_sid:
-                    tmw._bind_session(enter_sid)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_on_team_restore_requested] 切换到恢复成员会话失败: {e}")
-            try:
-                self._start_team_watcher()
-            except Exception:  # noqa: BLE001
-                pass
-            InfoBar.success(
-                "团队已恢复",
-                f"已恢复 {restored_count} 个成员会话",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=4000,
-                position=InfoBarPosition.BOTTOM,
+            if matched is not None:
+                sid = str(matched.get("session_id") or "")
+                slot["session"] = matched
+                slot["sid"] = sid
+                used_sids.add(sid)
+                if not slot["model_profile"]:
+                    slot["model_profile"] = str(matched.get("model_profile") or "")
+
+        # 旧快照可能整个漏掉某角色（如 leader）：数据库里有会话的角色补槽
+        for agent, agent_sessions in sessions_by_agent.items():
+            if any(slot["agent_name"] == agent for slot in slots):
+                continue
+            cand = next(
+                (s for s in agent_sessions if str(s.get("session_id") or "") not in used_sids),
+                None,
             )
-        else:
+            if cand is None:
+                continue
+            sid = str(cand.get("session_id") or "")
+            used_sids.add(sid)
+            slots.append(
+                {
+                    "agent_name": agent,
+                    "old_window_id": sid,
+                    "model_profile": "",
+                    "session": cand,
+                    "sid": sid,
+                }
+            )
+
+        # 5) 重新登记团队成员：既有会话直接 join（成员 id = session_id）；
+        #    仅快照里有、数据库无会话的成员才在原 run 下补建空成员会话。
+        restored_infos: List[tuple] = []  # (sid, agent, old_wid, model_profile)
+        backend = getattr(self, "backend", None)
+        owned_sids = None
+        if backend is not None:
+            try:
+                owned_sids = getattr(backend, "_owned_session_ids", None)
+                if owned_sids is None:
+                    owned_sids = set()
+                    backend._owned_session_ids = owned_sids
+            except Exception:  # noqa: BLE001
+                owned_sids = None
+
+        for slot in slots:
+            agent_name = slot["agent_name"]
+            model_profile = slot["model_profile"]
+            old_wid = slot["old_window_id"]
+            sid = slot["sid"]
+            if slot["session"] is not None and sid:
+                try:
+                    tm_mgr.join_team(
+                        window_id=sid,
+                        agent_name=agent_name,
+                        run_id=run_id,
+                        team_label=team_label,
+                        model_profile=model_profile,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[_on_team_restore_requested] 登记成员 {agent_name} 失败: {e}")
+                    continue
+                if owned_sids is not None:
+                    try:
+                        owned_sids.add(sid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                restored_infos.append((sid, agent_name, old_wid, model_profile))
+                continue
+            # 快照成员无历史会话：在原 run 下补一个空成员会话（不产生新团队/新 run）
+            try:
+                new_sess = self._create_team_member_session(
+                    agent_name,
+                    run_id=run_id,
+                    team_label=team_label,
+                    model_profile=model_profile,
+                    is_leader=False,
+                )
+                if new_sess is None:
+                    continue
+                new_sid = str(getattr(new_sess, "session_id", "") or "")
+                if not new_sid:
+                    continue
+                try:
+                    already_member = bool(tm_mgr.is_team_member(new_sid))
+                except Exception:  # noqa: BLE001
+                    already_member = False
+                if not already_member:
+                    try:
+                        tm_mgr.join_team(
+                            window_id=new_sid,
+                            agent_name=agent_name,
+                            run_id=run_id,
+                            team_label=team_label,
+                            model_profile=model_profile,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                if owned_sids is not None:
+                    try:
+                        owned_sids.add(new_sid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                restored_infos.append((new_sid, agent_name, old_wid, model_profile))
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[_on_team_restore_requested] 补建成员 {agent_name} 失败: {e}")
+
+        if not restored_infos:
             InfoBar.warning(
                 "团队会话恢复失败",
                 "未创建任何恢复成员会话（可能为空会话）",
@@ -10551,7 +10611,117 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 duration=4000,
                 position=InfoBarPosition.BOTTOM,
             )
-        # 会话数据变更统一通知：恢复团队会话产生新会话记录（新 run_id）
+            return
+
+        # 6) 团队模板槽：老 run 的模板槽可能已被裁剪/无槽；缺失时按本 run 成员重建
+        #    最小模板，避免 get_template_for_run_id 回退顶层残留模板（别的团队/为空）。
+        try:
+            existing_tpl = tm_mgr.get_template_for_run_id(run_id)
+            tpl_name = str(existing_tpl.get("name") or "") if isinstance(existing_tpl, dict) else ""
+            if not tpl_name or tpl_name != team_label:
+                template_agents = []
+                seen_agents: set = set()
+                for _sid, agent_name, _wid, _profile in restored_infos:
+                    if agent_name in seen_agents:
+                        continue
+                    seen_agents.add(agent_name)
+                    template_agents.append({"agent_name": agent_name, "description": ""})
+                if template_agents:
+                    tm_mgr.set_template_for_run_id(
+                        {
+                            "name": team_label,
+                            "description": "",
+                            "agents": template_agents,
+                            "runtime": True,
+                        },
+                        run_id,
+                    )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[_on_team_restore_requested] 补团队模板槽失败: {e}")
+
+        # 7) leader：优先角色名 leader 的成员；否则保留现有合法 leader / 首个成员
+        leader_sid = next((sid for sid, agent, _w, _p in restored_infos if agent == "leader"), "")
+        if not leader_sid:
+            try:
+                cur_leader = str(tm_mgr.get_leader_window_id(run_id=run_id) or "")
+            except Exception:  # noqa: BLE001
+                cur_leader = ""
+            if cur_leader and any(sid == cur_leader for sid, *_rest in restored_infos):
+                leader_sid = cur_leader
+        leader_sid = leader_sid or restored_infos[0][0]
+        try:
+            tm_mgr.set_leader_window_id(leader_sid)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_on_team_restore_requested] 设置 leader 失败: {e}")
+
+        # 8) 只重建本 run 的快照记录（保留其它团队快照，防多团队互相清空）
+        try:
+            tm_mgr.rebuild_team_members_snapshot(
+                [
+                    (sid, agent_name, run_id, team_label, model_profile)
+                    for sid, agent_name, _wid, model_profile in restored_infos
+                ],
+                run_id=run_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_on_team_restore_requested] 更新成员快照失败: {e}")
+
+        try:
+            self._sync_active_windows_to_team_manager()
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 9) 切到目标成员会话（点无会话成员触发恢复时进入该成员）；未指定目标则 leader
+        try:
+            target_sid = ""
+            if target_agent:
+                candidates = [info for info in restored_infos if info[1] == target_agent]
+                if target_window_id:
+                    for sid, _agent, old_wid, _p in candidates:
+                        if old_wid and old_wid == target_window_id:
+                            target_sid = sid
+                            break
+                if not target_sid and candidates:
+                    target_sid = candidates[0][0]
+            enter_sid = target_sid or leader_sid
+            tmw = TabManagerWindow.get_instance()
+            if tmw is not None and enter_sid:
+                tmw._bind_session(enter_sid)
+            # 当前已在该会话时 _bind_session 不会重载：显式补同步团队标记
+            if (
+                enter_sid
+                and str(getattr(self, "_current_session_id", "") or "") == enter_sid
+                and not str(getattr(self, "_team_run_id", "") or "")
+            ):
+                enter_agent = next(
+                    (agent for sid, agent, _w, _p in restored_infos if sid == enter_sid), ""
+                )
+                try:
+                    self._sync_team_markers_from_record(
+                        {
+                            "session_id": enter_sid,
+                            "team_run_id": run_id,
+                            "team_name": team_label,
+                            "agent_name": enter_agent,
+                        }
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_on_team_restore_requested] 切换到恢复成员会话失败: {e}")
+
+        try:
+            self._start_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+        InfoBar.success(
+            "团队已恢复",
+            f"已恢复 {len(restored_infos)} 个成员会话",
+            parent=TabManagerWindow.get_instance() or self.window(),
+            duration=4000,
+            position=InfoBarPosition.BOTTOM,
+        )
+        # 会话数据变更统一通知（补建快照成员时产生新会话记录）
         try:
             self._notify_history_data_changed()
         except Exception:  # noqa: BLE001
@@ -25403,10 +25573,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 sender = getattr(self.backend, "send_to_session", None)
                 if callable(sender):
                     try:
+                        send_kwargs = {"_ephemeral": bool(payload.get("ephemeral", True))}
+                        hook_event = str(payload.get("hook_event") or "").strip()
+                        if hook_event:
+                            # engine.send_message 只认 _hook_event；不转换会丢标记
+                            send_kwargs["_hook_event"] = hook_event
                         sender(
                             expected,
                             str(payload.get("text") or ""),
-                            _ephemeral=bool(payload.get("ephemeral", True)),
+                            **send_kwargs,
                         )
                     except Exception:  # noqa: BLE001 - 定向派发失败不得静默转给当前会话
                         logger.exception(f"[ActionQueue] 后台会话定向发送失败 {expected[:8]}")
@@ -25440,6 +25615,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._stop_stream_for_actions()
         if self._worker_actually_busy():
             raise RuntimeError("worker 未停止，放弃切换会话")
+        # 交接前捕获源会话团队身份：新建会清窗口投影，团队成员交接须在
+        # 新会话上续接同一团队/角色（否则成员被弹出当前团队）
+        _handoff_team_ctx = {}
+        try:
+            _handoff_team_ctx = self._handoff_team_context_for_session(
+                expected or str(getattr(self, "_current_session_id", "") or "")
+            )
+        except Exception as exc:  # noqa: BLE001 - 捕获失败退回普通新建
+            logger.debug(f"[ActionQueue] 交接团队上下文捕获失败: {exc}")
+            _handoff_team_ctx = {}
         # 交接（handoff）：就地新建并继承当前工作树、保留待发消息队列
         # （上下文交接 = 同一任务延续，不能回主树/清用户排队消息）
         self._create_new_session(
@@ -25472,6 +25657,165 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception as exc:  # noqa: BLE001 - 重定基失败不拦交接新建
                 logger.warning(f"[ActionQueue] 新建会话后重定基后续动作失败: {exc}")
         self._apply_new_session_title(str((payload or {}).get("title") or ""))
+        if _handoff_team_ctx and new_sid and new_sid != _handoff_team_ctx.get("source_sid", ""):
+            try:
+                self._reattach_handoff_team_member(_handoff_team_ctx)
+            except Exception as exc:  # noqa: BLE001 - 续接失败记日志，不拦交接
+                logger.warning(f"[ActionQueue] 交接续接团队成员身份失败: {exc}")
+
+    def _handoff_team_context_for_session(self, session_id: str) -> Dict[str, Any]:
+        """捕获源会话的团队身份（交接新建前调用）；非团队成员返回 {}。"""
+        sid = str(session_id or "")
+        if not sid:
+            return {}
+        run_id = team_agent = team_label = model_profile = ""
+        model_selection = None
+        try:
+            from app.core.team.team_manager import session_team_meta
+
+            session = None
+            if self.session_manager is not None:
+                cur = self.session_manager.get_current_session()
+                if cur is not None and str(getattr(cur, "session_id", "") or "") == sid:
+                    session = cur
+            if session is not None:
+                meta = session_team_meta(session)
+                if meta:
+                    run_id = str(meta.get("run_id") or "")
+                    team_agent = str(meta.get("agent") or "")
+                    team_label = str(meta.get("name") or "")
+                md = getattr(session, "metadata", None)
+                if isinstance(md, dict):
+                    model_profile = str(md.get("team_model_profile") or "")
+                    sel = md.get("model")
+                    if isinstance(sel, dict) and sel.get("model_name"):
+                        model_selection = dict(sel)
+        except Exception:  # noqa: BLE001 - 读取失败退回窗口投影
+            pass
+        if not (run_id and team_agent) and str(getattr(self, "_current_session_id", "") or "") == sid:
+            run_id = str(getattr(self, "_team_run_id", "") or "")
+            team_agent = str(getattr(self, "_team_agent_name", "") or "")
+            team_label = str(getattr(self, "_team_name", "") or "")
+        if not (run_id and team_agent):
+            return {}
+        was_leader = False
+        try:
+            tm = self._get_team_manager()
+            if not team_label:
+                team_label = str(tm.get_team_label_by_run(run_id) or "")
+            was_leader = bool(tm.get_leader_window_id(run_id=run_id) == sid)
+            if not model_profile:
+                for m in tm.get_members(run_id=run_id) or []:
+                    if str(m.get("window_id") or "") == sid:
+                        model_profile = str(m.get("model_profile") or "")
+                        break
+        except Exception:  # noqa: BLE001 - 成员表不可用时仍可续接基本身份
+            was_leader = False
+        return {
+            "source_sid": sid,
+            "run_id": run_id,
+            "agent_name": team_agent,
+            "team_label": team_label,
+            "model_profile": model_profile,
+            "model_selection": model_selection,
+            "was_leader": was_leader,
+        }
+
+    def _reattach_handoff_team_member(self, ctx: Dict[str, Any]) -> bool:
+        """把交接新建出的当前会话接入源会话的团队（同 run/同角色，旧会话离队）。"""
+        old_sid = str((ctx or {}).get("source_sid") or "")
+        run_id = str((ctx or {}).get("run_id") or "")
+        agent_name = str((ctx or {}).get("agent_name") or "")
+        team_label = str((ctx or {}).get("team_label") or "")
+        model_profile = str((ctx or {}).get("model_profile") or "")
+        sid = str(getattr(self, "_current_session_id", "") or "")
+        if not (sid and run_id and agent_name) or sid == old_sid:
+            return False
+        from app.core.team.team_manager import set_session_team_meta
+
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        if session is not None:
+            try:
+                set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
+                md = getattr(session, "metadata", None)
+                if not isinstance(md, dict):
+                    md = {}
+                    session.metadata = md
+                sel = (ctx or {}).get("model_selection")
+                if isinstance(sel, dict) and sel.get("model_name"):
+                    md["model"] = dict(sel)
+                if model_profile:
+                    md["team_model_profile"] = model_profile
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[TeamHandoff] 写入新成员会话团队 metadata 失败: {exc}")
+        tm = self._get_team_manager()
+        try:
+            if old_sid and tm.is_team_member(old_sid):
+                # 旧会话只离队（保留 DB/历史里的 team_run_id，仍可在历史团队组回看）
+                tm.leave_team(old_sid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[TeamHandoff] 旧成员会话离队失败: {exc}")
+        try:
+            tm.join_team(
+                window_id=sid,
+                agent_name=agent_name,
+                run_id=run_id,
+                team_label=team_label,
+                model_profile=model_profile,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[TeamHandoff] 新成员会话入队失败: {exc}")
+            return False
+        if (ctx or {}).get("was_leader"):
+            try:
+                tm.set_leader_window_id(sid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[TeamHandoff] 新成员接管 leader 失败: {exc}")
+        try:
+            self._persist_session_team_meta(
+                session, run_id=run_id, team_name=team_label, agent_name=agent_name
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[TeamHandoff] 新成员会话团队字段落库失败: {exc}")
+        self._team_run_id = run_id
+        self._team_name = team_label
+        self._team_agent_name = agent_name
+        try:
+            _ctrl = self.__dict__.get("_tool_permission_controller")
+            if _ctrl is not None and _ctrl.get_active_agent_name() != agent_name:
+                self._apply_agent_command_permissions(agent_name)
+        except Exception:  # noqa: BLE001
+            logger.exception("[TeamHandoff] 应用成员工具权限失败")
+        try:
+            if self.__dict__.get("_current_agent", "") != agent_name:
+                self._on_agent_changed(agent_name, defer=False)
+        except Exception:  # noqa: BLE001
+            logger.exception("[TeamHandoff] 切换成员引擎角色失败")
+        try:
+            self._refresh_team_ui(agent_name)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            host = TabManagerWindow.get_instance()
+            if host is not None and host.get_current_window() is self:
+                host._sync_team_tray()
+                refresh = getattr(host, "refresh_capsule_for_window", None)
+                if callable(refresh):
+                    refresh(self)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._sync_active_windows_to_team_manager()
+            self._rearm_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            # 新会话创建时还不是成员，团队 SessionStart 上下文未注入：补触发
+            if getattr(self, "backend", None) is not None:
+                self.backend.trigger_session_event("startup", only_matchers={"#team_member"})
+        except Exception:  # noqa: BLE001
+            logger.exception("[TeamHandoff] 补触发团队 SessionStart hook 失败")
+        return True
 
     def _apply_new_session_title(self, title: str):
         """保存 session.new 调用者传入的显式标题。"""

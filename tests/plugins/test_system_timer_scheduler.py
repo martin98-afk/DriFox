@@ -1009,7 +1009,7 @@ class TestEventTrigger:
         monkeypatch.setattr(s, "_resolve_agent_window", lambda ident: "w-agent")
         kind, value, label, err = s.resolve_watch("agent:build@w-agent", "s1")
         assert err == ""
-        assert (kind, value) == ("window", "w-agent")
+        assert (kind, value) == ("session", "w-agent"), "成员标识=会话 id，应按会话匹配"
         assert "build" in label
 
     def test_resolve_watch_agent_missing_member(self, fresh_scheduler, monkeypatch):
@@ -1092,3 +1092,36 @@ class TestEventBridgeWiring:
         s._ensure_subscriptions()
         assert s._bridges == {}, "无 backend 的窗口不建桥"
         s.stop()
+
+
+def test_session_event_signal_drives_background_member_task(timer_mod, qapp, monkeypatch):
+    """后台成员会话（非窗口当前会话）的 stream_finished 也应命中 watch=session 任务。"""
+    sched_mod = _scheduler_mod(timer_mod)
+    s = sched_mod.TimerScheduler()
+    rec = _SendRecorder(delivered=True)
+    rec.find_window = lambda session_id, window_id="": "w-se"
+    _arm(s, rec)
+
+    class _BackendSE(QObject):
+        session_event = pyqtSignal(str, str, dict)
+        session_changed = pyqtSignal(str)
+
+    backend = _BackendSE()
+    widget = _FakeWidget("s-current", backend)
+    reg = type("R", (), {"_window_main_widgets": {"w-se": widget}})()
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
+    s.add_event_task(
+        session_id="s-member",
+        prompt="收到：{response}",
+        event="stream_finished",
+        watch_kind="session",
+        watch_value="s-member",
+        watch_label="成员会话",
+    )
+    s._ensure_subscriptions()
+    backend.session_event.emit("s-member", "stream_finished", {"response": "后台完成"})
+    assert len(rec.calls) == 1, "后台成员会话事件应触达调度器事件任务"
+    assert "后台完成" in rec.calls[0][1]
+    s.stop()

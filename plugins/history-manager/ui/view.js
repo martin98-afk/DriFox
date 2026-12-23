@@ -324,9 +324,10 @@ async function copyProjectPath(project) {
 }
 
 function apply(data) {
-    // Python 侧按 rev 标记可见数据变化；rev 相同（重复刷新/回显）整轮跳过，
-    // 避免 200KB 级 rows 重复重建行投影。
-    if (data && data.rev != null && data.rev === state.rev && state.rows && state.rows.length >= 0) return;
+    // Python 侧按 rev 标记可见数据变化；同一文档生命周期内 rev 单调递增。
+    // 同 rev（重复刷新/回显）与更旧 rev（rpc 直接返回与 bridge 事件乱序时迟到）
+    // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
+    if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
     if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
         search.set('');
         query = '';

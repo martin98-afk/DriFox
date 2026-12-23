@@ -748,6 +748,14 @@ class HistoryPage(WebUIPage):
         data = self._data()
         # JS 侧立即 apply 这份快照，同样记作已下发，避免随后的 refresh 重复推送
         self.__dict__["_last_emitted_rev"] = data.get("rev")
+        # 队列里可能还排着更早入队的 data（refresh 的 0ms flush 尚未执行）：
+        # 本次返回值已是最新快照，丢弃旧排队项，避免旧 rev 事件随后到达把列表顺序冲回去。
+        bridge = getattr(self, "_bridge", None)
+        if bridge is not None:
+            try:
+                bridge.discard("data")
+            except Exception:
+                pass
         return data
 
     def rpc_switch_tab(self, tab: str = "history") -> dict:

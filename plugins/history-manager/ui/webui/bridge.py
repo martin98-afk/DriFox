@@ -68,6 +68,10 @@ class WebUIBridge(QObject):
         if self._ready:
             self._flush.start()
 
+    def discard(self, event: str) -> None:
+        """丢弃尚未下发的排队事件（调用方已用更新数据直接同步过 JS）"""
+        self._queue.pop(event, None)
+
     def reset(self) -> None:
         """view 重建后调用：握手状态作废，排队事件等新页面 ready 再发"""
         self._ready = False

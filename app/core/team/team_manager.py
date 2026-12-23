@@ -1038,7 +1038,13 @@ class TeamManager:
                     results.append(dict(member))
         return results
 
-    def rebuild_team_members_snapshot(self, entries: List[Tuple[str, ...]], team_name: str = DEFAULT_TEAM):
+    def rebuild_team_members_snapshot(
+        self,
+        entries: List[Tuple[str, ...]],
+        team_name: str = DEFAULT_TEAM,
+        *,
+        run_id: str = "",
+    ):
         """重建顶层 team_members 快照（T18：恢复路径专用，窗口数防膨胀）。
 
         恢复窗口每次都是全新 window_id，join 只增不删会累积历史 wid →
@@ -1053,13 +1059,25 @@ class TeamManager:
         (wid, agent, run_id, team_label)——后者把多团队归属一并写入快照，
         用于恢复路径直接把窗口绑回原 run。
 
+        run_id 非空时只替换该 run 的快照记录，保留其它团队的条目
+        （旧实现整表覆盖，多团队并存下会把别的团队快照清空 →
+        其它团队成员会话后续保存把 DB team_members 覆盖成空）。
+
         Args:
             entries: [(window_id, agent_name), ...] 或
                 [(window_id, agent_name, run_id, team_label), ...]
+            run_id: 仅替换该 run 的记录（空串=整表重建，兼容旧调用）
         """
         with self._data_lock:
             data = self._get_team_data(team_name)
-            snapshot = {}
+            if run_id:
+                snapshot = {
+                    key: dict(value)
+                    for key, value in (data.get("team_members") or {}).items()
+                    if not (isinstance(value, dict) and str(value.get("run_id") or "") == run_id)
+                }
+            else:
+                snapshot = {}
             for entry in entries:
                 # 🛡️ M1：兼容 2 元组（wid, agent）与 4 元组（wid, agent, run_id, team_label）
                 wid = str(entry[0] or "").strip() if len(entry) >= 1 else ""

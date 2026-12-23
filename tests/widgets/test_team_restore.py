@@ -98,14 +98,54 @@ def _team_entry(run_id="run-9", agents=("build",)):
     }
 
 def _record_restore_creates(win):
-    """把 _on_team_restore_requested 的成员创建替换为记录器（会话化：不建窗口）。"""
+    """记录恢复结果：复用既有会话的 join_team + 快照补建的新成员。
+
+    新恢复语义 = 复用既有成员会话（join_team）而非一律新建；快照里
+    无历史会话的成员才走 _create_team_member_session 补建。
+    """
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     created = []
+    try:
+        tm = win._get_team_manager.return_value
+    except Exception:
+        tm = None
+
+    def _fake_join(window_id="", agent_name="", *args, **kwargs):
+        entry = {
+            "agent_name": agent_name or kwargs.get("agent_name", ""),
+            "run_id": kwargs.get("run_id", ""),
+            "team_label": kwargs.get("team_label", ""),
+            "model_profile": kwargs.get("model_profile", ""),
+            "session_id": str(window_id or ""),
+            "initial_messages": [],
+        }
+        try:
+            sessions = win.history_manager.get_team_sessions_by_run_id.return_value or []
+            match = next(
+                (s for s in sessions if str(s.get("session_id") or "") == entry["session_id"]),
+                None,
+            )
+            if match is not None:
+                entry["title"] = match.get("title") or match.get("name") or ""
+                entry["project"] = match.get("project") or ""
+                entry["initial_messages"] = win.history_manager.get_session_messages(entry["session_id"])
+        except Exception:
+            pass
+        created.append(entry)
+
+    if tm is not None:
+        tm.join_team.side_effect = _fake_join
 
     def _fake_create(agent_name, **kwargs):
-        created.append({"agent_name": agent_name, **kwargs})
+        created.append(
+            {
+                "agent_name": agent_name,
+                "initial_messages": list(kwargs.get("initial_messages") or []),
+                **kwargs,
+            }
+        )
         return SimpleNamespace(
             session_id=f"new-sess-{len(created)}",
             messages=list(kwargs.get("initial_messages") or []),
@@ -222,9 +262,8 @@ class TestHistoryCardTeamGroups:
 
 class TestTeamRestoreLogic:
     def test_restore_collects_by_run_id(self):
-        """恢复逻辑按 run_id 收集成员会话 → 为每角色建全新成员会话（会话化，不建窗口）。"""
+        """恢复按 run_id 收集成员会话 → 重新登记原成员会话（复用原 run，不建新团队）。"""
         _ensure_qapp()
-        import re as _re
         from unittest.mock import MagicMock, patch
 
         from app.main_widget import OpenAIChatToolWindow
@@ -245,27 +284,23 @@ class TestTeamRestoreLogic:
         with patch("app.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
-        # 2 个成员会话（build + plan），各自透传新 uuid run_id
-        assert len(created) == 2, f"应创建 2 个成员会话，实际 {len(created)}"
+        # 2 个成员会话（build s1 + plan s2）原样复用，归属原 run_id
+        assert len(created) == 2, f"应恢复 2 个成员会话，实际 {len(created)}"
         assert sorted(c["agent_name"] for c in created) == ["build", "plan"]
-        run_ids = {c["run_id"] for c in created}
-        assert len(run_ids) == 1, f"恢复成员会话应共享同一新 run_id，实际 {run_ids}"
-        run_id = run_ids.pop()
-        assert _re.fullmatch(r"[0-9a-f]{32}", run_id), f"恢复 run_id 应为 uuid4 hex，实际: {run_id!r}"
-        assert run_id != "run-1", "恢复 run_id 不应复用旧 run_id"
+        assert sorted(c["session_id"] for c in created) == ["s1", "s2"], "必须复用既有 session_id"
+        assert {c["run_id"] for c in created} == {"run-1"}, "必须复用原 run_id"
         for c in created:
-            assert c["initial_messages"], "应透传旧会话消息内容"
+            assert c["initial_messages"], "既有会话消息仍在历史中"
             assert c["project"] is not None
         tm.rebuild_team_members_snapshot.assert_called_once()
         snap_entries = tm.rebuild_team_members_snapshot.call_args.args[0]
-        assert len(snap_entries) == 2, "快照应含 2 个恢复成员（成员 id = 新 session_id）"
+        assert len(snap_entries) == 2, "快照应含 2 个恢复成员（成员 id = 原 session_id）"
         for entry in snap_entries:
-            assert _re.fullmatch(r"[0-9a-f]{32}", entry[2]), f"快照 run_id 应为 uuid4 hex，实际: {entry[2]!r}"
+            assert entry[2] == "run-1", f"快照 run_id 应为原 run_id，实际: {entry[2]!r}"
 
-    def test_restore_uses_independent_run_id_regardless_of_existing(self):
-        """恢复路径始终用全新 UUID run_id，与现有团队是否有 run_id 无关。"""
+    def test_restore_reuses_original_run_id_regardless_of_existing(self):
+        """恢复复用目标团队自己的 run_id，不受其它团队新 run_id 影响。"""
         _ensure_qapp()
-        import re as _re
         from unittest.mock import MagicMock, patch
 
         from app.main_widget import OpenAIChatToolWindow
@@ -286,10 +321,10 @@ class TestTeamRestoreLogic:
         with patch("app.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
-        assert len(created) == 2, "应创建 2 个恢复成员会话"
+        assert len(created) == 2, "应恢复 2 个成员会话"
         for c in created:
-            assert _re.fullmatch(r"[0-9a-f]{32}", c["run_id"]), f"恢复 run_id 应为 uuid4 hex，实际: {c['run_id']!r}"
-            assert c["run_id"] != "fresh-run-1", "恢复 run_id 不应复用现有团队 run_id"
+            assert c["run_id"] == "run-1", f"恢复必须复用目标 run_id，实际 {c['run_id']!r}"
+            assert c["run_id"] != "fresh-run-1", "不得套用其它团队 run_id"
         tm.start_team_run.assert_not_called()
 
     def test_restore_dedups_by_agent_keeps_latest(self):
@@ -776,13 +811,7 @@ class TestTeamRestoreLogic:
             win._get_team_manager = MagicMock()
             tm = MagicMock()
             win._get_team_manager.return_value = tm
-            created = []
-
-            def _fake_create(agent_name, **kwargs):
-                created.append({"agent_name": agent_name, **kwargs})
-                return SimpleNamespace(session_id=f"sess-{len(created)}", messages=[])
-
-            win._create_team_member_session = MagicMock(side_effect=_fake_create)
+            created = _record_restore_creates(win)
             with patch("app.main_widget.InfoBar") as _mock_infobar:
                 OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
             return created
@@ -886,10 +915,9 @@ class TestTeamRestoreIndependence:
         tm.get_team_run_id.assert_not_called()
         tm.start_team_run.assert_not_called()
 
-    def test_restore_generates_new_independent_run_id(self):
-        """恢复路径生成全新独立 run_id（UUID）：经成员会话创建透传，不动 team.json 顶层 run_id。"""
+    def test_restore_reuses_original_run_id(self):
+        """恢复复用团队自身 run_id，不被其它团队顶层 run_id 替换。"""
         _ensure_qapp()
-        import re as _re
         from unittest.mock import MagicMock, patch
 
         from app.main_widget import OpenAIChatToolWindow
@@ -913,18 +941,15 @@ class TestTeamRestoreIndependence:
         with patch("app.main_widget.InfoBar") as _mock_infobar:
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
-        assert created, "恢复路径必须创建成员会话"
+        assert created, "恢复必须登记既有成员会话"
         for c in created:
-            rid = c["run_id"]
-            assert _re.fullmatch(r"[0-9a-f]{32}", rid), f"新 run_id 应为 uuid4 hex，实际: {rid!r}"
-            assert rid != "existing-run", f"恢复 run_id 不应复用现有团队 run_id，实际: {rid!r}"
+            assert c["run_id"] == "run-1", f"恢复必须复用原 run_id，实际: {c['run_id']!r}"
+            assert c["run_id"] != "existing-run", "不得套用其它团队顶层 run_id"
         tm.start_team_run.assert_not_called()
         if tm.rebuild_team_members_snapshot.called:
             entries_arg = tm.rebuild_team_members_snapshot.call_args.args[0]
             for entry in entries_arg:
-                rid_in_snap = entry[2] if len(entry) >= 3 else ""
-                assert _re.fullmatch(r"[0-9a-f]{32}", rid_in_snap)
-                assert rid_in_snap != "existing-run"
+                assert entry[2] == "run-1", f"快照 run_id 应为原 run_id，实际: {entry[2]!r}"
 
 class TestTeamMergedCard:
     """M4 UI 层：团队合并条目卡片 + 混排渲染 + 归档链路 + 成员进入会话"""
@@ -1316,3 +1341,64 @@ class TestCommandShortcutDestroyedGuard:
         assert win.destroyed.calls == [()], "无保存 slot → 全断兜底"
         assert win._cmd_shortcuts_destroy_connected is False
         assert len(clear_calls) == 1, "应主动清理快捷键（RuntimeError 被吞）"
+
+
+class TestTeamRestoreReuseOriginalRun:
+    """恢复团队：复用原 run_id + 既有成员会话，合并所有会话快照；不新建团队/会话。"""
+
+    def test_restore_unions_partial_snapshots_and_reuses_sessions(self):
+        _ensure_qapp()
+        from unittest.mock import MagicMock, patch
+
+        from app.main_widget import OpenAIChatToolWindow
+
+        snap_plan_only = '[{"agent_name": "plan", "window_id": "s-plan", "model_profile": ""}]'
+        win = MagicMock()
+        win._is_destroyed = False
+        win._current_session_id = "normal-sid"
+        win._team_run_id = ""
+        win.history_manager = MagicMock()
+        # 真实库形态：同秒 last_time + 每条快照都只含部分成员（缺 leader）
+        win.history_manager.get_team_sessions_by_run_id.return_value = [
+            {
+                "session_id": "s-leader", "title": "leader", "last_time": "2026-10-16 17:41:29",
+                "project": "proj", "team_run_id": "run-1", "team_name": "dev-team",
+                "agent_name": "leader", "team_members": snap_plan_only,
+            },
+            {
+                "session_id": "s-plan", "title": "plan", "last_time": "2026-10-16 17:41:29",
+                "project": "proj", "team_run_id": "run-1", "team_name": "dev-team",
+                "agent_name": "plan", "team_members": snap_plan_only,
+            },
+        ]
+        win._get_team_manager = MagicMock()
+        tm = MagicMock()
+        tm.get_leader_window_id.return_value = ""
+        tm.get_team_label_by_run.return_value = "dev-team"
+        tm.get_template_for_run_id.return_value = None
+        win._get_team_manager.return_value = tm
+        win._create_team_member_session = MagicMock()
+        win.backend = MagicMock()
+        win.backend._owned_session_ids = set()
+
+        with patch("app.main_widget.InfoBar"):
+            OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
+
+        win._create_team_member_session.assert_not_called()
+        joined = {
+            (kw.get("window_id"), kw.get("agent_name"), kw.get("run_id"))
+            for _a, kw in tm.join_team.call_args_list
+        } if tm.join_team.call_args_list else set()
+        # join_team 可能以位置参数或关键字调用，统一解析
+        if not joined:
+            joined = set()
+            for call in tm.join_team.call_args_list:
+                args, kwargs = call
+                sid = kwargs.get("window_id") or (args[0] if args else "")
+                agent = kwargs.get("agent_name") or (args[1] if len(args) > 1 else "")
+                rid = kwargs.get("run_id") or (args[3] if len(args) > 3 else "")
+                joined.add((sid, agent, rid))
+        assert ("s-leader", "leader", "run-1") in joined, f"快照缺 leader 也必须用既有会话登记: {joined}"
+        assert ("s-plan", "plan", "run-1") in joined, f"plan 应登记原会话: {joined}"
+        assert win.backend._owned_session_ids == {"s-leader", "s-plan"}
+        tm.set_leader_window_id.assert_called_once_with("s-leader")

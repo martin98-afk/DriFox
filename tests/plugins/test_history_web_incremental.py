@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import time
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -303,3 +304,40 @@ def test_data_rev_changes_only_when_visible_rows_change(monkeypatch):
     page.refresh()
     assert len(page.emitted) == 2
     assert page.emitted[-1][1]["rev"] > rev1
+
+
+def test_rpc_data_discards_queued_stale_data():
+    """rpc_data 返回最新快照后，bridge 队列里更早的 data 必须丢弃（新建会话时
+    refresh 入队的旧 rev 若随后到达，会把列表顺序/选中态冲回去）。"""
+    web = _web()
+    discarded = []
+    bridge = SimpleNamespace(discard=lambda event: discarded.append(event))
+    page = SimpleNamespace(_data=lambda: {"rev": 7, "rows": []}, _bridge=bridge)
+    result = web.HistoryPage.rpc_data(page)
+    assert result == {"rev": 7, "rows": []}
+    assert discarded == ["data"], "队列里的旧 data 事件必须被丢弃"
+    assert page.__dict__["_last_emitted_rev"] == 7
+
+
+def test_rpc_data_without_bridge_is_safe():
+    """无 bridge（裸对象/未挂载）时 rpc_data 照常返回。"""
+    web = _web()
+    page = SimpleNamespace(_data=lambda: {"rev": 1, "rows": []})
+    assert web.HistoryPage.rpc_data(page)["rev"] == 1
+    assert page.__dict__["_last_emitted_rev"] == 1
+
+
+def test_bridge_discard_drops_pending_event():
+    mod = import_module("plugins.history-manager.ui.webui.bridge")
+    bridge = SimpleNamespace(_queue={"data": {"rev": 1}, "state": {"rows": {}}})
+    mod.WebUIBridge.discard(bridge, "data")
+    assert bridge._queue == {"state": {"rows": {}}}
+    mod.WebUIBridge.discard(bridge, "data")  # 幂等
+
+
+def test_view_apply_skips_stale_rev():
+    """前端 apply 只接受严格更新的 rev：更旧快照（rpc 返回值与事件乱序迟到）跳过。"""
+    ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    assert "state.rev != null && data.rev <= state.rev && state.rows" in js
+    assert "data.rev === state.rev" not in js
