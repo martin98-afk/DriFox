@@ -383,6 +383,10 @@ class HistoryPage(WebUIPage):
             pass
 
     def open_project_selector(self) -> None:
+        # 隐藏页面（侧栏收起 / 浮动卡未显示）不得弹菜单：DOM 布局是旧的，
+        # host rect 映射出的屏幕坐标已错位，还会和可见页的菜单双弹。
+        if not self.isVisible():
+            return
         self.emit("project-panel", True)
 
     def collapse_project_selector(self) -> None:

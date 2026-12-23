@@ -27332,11 +27332,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         tm = TabManagerWindow.get_instance()
         svc = self._history_service()
-        page = svc.page if svc is not None else None
-        if page is None or not page.isVisible():
-            # 卡片未创建 / 已关闭 → 走浮动卡显示通道（不 toggle，避免二次点击关闭）
-            if tm is not None:
-                tm.open_workbench_history()
+        # 历史页可能同时存在两份（侧栏嵌入页 + 左侧浮动卡页），svc.page 只是
+        # 首个存活页（可能恰是隐藏的嵌入页）。判断是否已显示要按「任一可见页」，
+        # 否则会对已显示的浮动卡再走 open_workbench_history（toggle 语义）把它关掉。
+        visible = None
+        if svc is not None:
+            if hasattr(svc, "visible_page"):
+                visible = svc.visible_page()
+            else:
+                page = getattr(svc, "page", None)
+                visible = page if page is not None and page.isVisible() else None
+        if visible is None and tm is not None:
+            # 没有可见的历史列表 → 走浮动卡显示通道打开（仅此刻才该调）
+            tm.open_workbench_history()
             svc = self._history_service()
         if svc is not None and hasattr(svc, "open_project_selector"):
             svc.open_project_selector()

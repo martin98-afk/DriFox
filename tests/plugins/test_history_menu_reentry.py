@@ -83,3 +83,39 @@ def test_single_menu_reports_choice_and_clears(monkeypatch):
     web.HistoryPage.rpc_menu(page, id=7, x=0, y=0, width=100, items=[{"label": "项", "index": 3}])
     assert emitted == [("menu-choice", {"id": 7, "index": 3})]
     assert page._active_menu is None
+
+
+def test_project_selector_drives_only_visible_page():
+    """侧栏嵌入页 + 浮动卡页并存：标题栏项目入口只驱动可见页（否则双弹 PickerPopup）"""
+    svc_mod = import_module("plugins.history-manager.ui")
+    svc = svc_mod.HistoryService()
+    calls = []
+
+    class _Page:
+        def __init__(self, visible):
+            self._visible = visible
+
+        def isVisible(self):
+            return self._visible
+
+        def open_project_selector(self):
+            calls.append(self)
+
+    shown, hidden = _Page(True), _Page(False)
+    svc.bind_page(shown)
+    svc.bind_page(hidden)
+    svc.open_project_selector()
+    assert svc.visible_page() is shown
+    assert calls == [shown], "隐藏页不应也弹一份（其 host rect 还是旧布局）"
+
+
+def test_hidden_web_page_ignores_selector_request():
+    """隐藏的历史页拒绝 project-panel（错位坐标 + 与可见页双弹）"""
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    emitted = []
+    hidden = SimpleNamespace(isVisible=lambda: False, emit=lambda e, p=None: emitted.append((e, p)))
+    web.HistoryPage.open_project_selector(hidden)
+    assert emitted == []
+    shown = SimpleNamespace(isVisible=lambda: True, emit=lambda e, p=None: emitted.append((e, p)))
+    web.HistoryPage.open_project_selector(shown)
+    assert emitted == [("project-panel", True)]

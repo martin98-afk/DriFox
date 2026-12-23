@@ -84,11 +84,27 @@ class HistoryService:
 
     # ── 项目选择面板代理（宿主标题栏项目 icon / 命令入口驱动） ──
 
-    def open_project_selector(self) -> None:
-        """展开项目选择面板（并刷新面板数据）"""
+    def visible_page(self):
+        """当前可见的历史页面（侧栏嵌入页 / 左侧浮动卡页）；都不可见时返回 None。"""
         for page in self._live_pages():
-            if hasattr(page, "open_project_selector"):
-                page.open_project_selector()
+            try:
+                if page.isVisible():
+                    return page
+            except RuntimeError:
+                continue
+        return None
+
+    def open_project_selector(self) -> None:
+        """展开项目选择面板（并刷新面板数据）
+
+        侧栏嵌入页与左侧浮动卡页可能同时存活：隐藏页的 WebView 仍在跑 JS，
+        广播 project-panel 会各弹一份 PickerPopup（隐藏页 host 坐标还是旧布局，
+        菜单落在错位处）。只驱动一个页面：优先可见页，都不在可见态时退回主页
+        （宿主调用前会先打开历史卡片）。
+        """
+        page = self.visible_page() or self.page
+        if page is not None and hasattr(page, "open_project_selector"):
+            page.open_project_selector()
 
     def collapse_project_selector(self) -> None:
         """收起项目选择面板（切项目 / 归档项目后）"""
