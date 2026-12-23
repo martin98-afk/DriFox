@@ -2240,6 +2240,7 @@ class MarketplaceController(QObject):
     def _fetch_icon_worker(self, name: str, theme: str, candidates: list) -> None:
         """按候选 URL + 代理配置拉取图标并写缓存"""
         from . import _squircle_avatar as avatar_mod
+        from ._squircle_avatar import _ICON_CACHE_EXTS
 
         mgr = get_marketplace_manager()
         for url in candidates:

@@ -6,7 +6,7 @@ html, body { overflow: hidden; }
 /* 与迁移前 Qt 版一致：内容最大宽度 1080px，在宿主面板内水平居中 */
 .app { width: 100%; max-width: 1080px; margin: 0 auto; }
 /* 本页三视图各自滚动：app-body 只做纵向 flex 容器（工具条固定在滚动区外） */
-.app-body { padding: 10px 12px 16px 0; display: flex; flex-direction: column; overflow: hidden; }
+.app-body { padding: 10px 0 16px 0; display: flex; flex-direction: column; overflow: hidden; }
 .app-body.mk-locked .mk-bscroll,
 .app-body.mk-locked .mk-scroll { overflow: hidden; }
 
@@ -62,8 +62,14 @@ html, body { overflow: hidden; }
 .mk-view { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
 /* 浏览页：工具栏固定，仅内容区滚动（工具栏不随滚轮移动）；市场源/代理页整页滚动 */
 .mk-browse { flex: 1; min-height: 0; }
-.mk-bscroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
-.mk-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.mk-bscroll, .mk-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    /* 原生滚动条落在右侧留白里，不压卡片右缘 */
+    padding-right: 20px;
+}
 .mk-bscroll > *,
 .mk-scroll > * { flex-shrink: 0; }
 

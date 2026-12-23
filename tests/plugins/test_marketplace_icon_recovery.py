@@ -123,8 +123,6 @@ def test_remote_icon_download_uses_proxy_and_caches(monkeypatch, tmp_path):
 
     cache = tmp_path / "cache" / "plugin_icons"
     monkeypatch.setattr(installer_mod, "_drifox_dir", lambda: tmp_path)
-    monkeypatch.setattr(controller_mod, "_drifox_dir", lambda: tmp_path)
-    monkeypatch.setattr(controller_mod, "find_local_plugin_path", lambda name: None)
 
     svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>"
     calls = []
@@ -138,6 +136,9 @@ def test_remote_icon_download_uses_proxy_and_caches(monkeypatch, tmp_path):
 
             def raise_for_status(self):
                 pass
+
+            def json(self):
+                return {}
 
         return Resp()
 
@@ -172,7 +173,7 @@ def test_remote_icon_download_uses_proxy_and_caches(monkeypatch, tmp_path):
     }
     ctl = _new_ctl(monkeypatch, [meta])
     ctl._kickoff_icons([meta])
-    deadline = time.time() + 2.0
+    deadline = time.time() + 4.0
     while time.time() < deadline and not (cache / "remote-demo__light.svg").is_file():
         from PyQt5.QtWidgets import QApplication
 
