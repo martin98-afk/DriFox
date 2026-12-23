@@ -22803,14 +22803,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         self._session_switched = False
         self._is_streaming = True
-        if self._response_start_time is None:
-            # 切回运行中会话：本轮真实起点优先取 runner 记下的 run 开始时刻
-            # （切走期间无头继续跑，从此刻起算会把整轮耗时重置成切回后的时长）。
-            started_wall = getattr(runner, "_run_started_at", None)
-            if isinstance(started_wall, (int, float)) and not isinstance(started_wall, bool) and started_wall > 0:
-                self._response_start_time = float(started_wall)
-            else:
-                self._response_start_time = time.time()
+        # 切回运行中会话：本轮真实起点取 runner 记下的 run 开始时刻（与 UI 发起时的
+        # _response_start_time 相差毫秒级）。不能只在 None 时设：中途切去别的会话再
+        # 发过消息会把这个字段覆盖成别的会话的起点，沿用会把本轮耗时算错。
+        started_wall = getattr(runner, "_run_started_at", None)
+        if isinstance(started_wall, (int, float)) and not isinstance(started_wall, bool) and started_wall > 0:
+            self._response_start_time = float(started_wall)
+        elif self._response_start_time is None:
+            self._response_start_time = time.time()
         self._set_ai_state("streaming")
         self._toggle_send_stop(True)
         self._processed_tool_result_ids = set()
