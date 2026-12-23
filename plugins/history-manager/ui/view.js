@@ -447,17 +447,27 @@ function pushChatRows(result, rows) {
     }
 }
 
-const RECENT_LIMIT = 10;
+const RECENT_LIMIT = 10;  // 最近分组默认显示条数
+const RECENT_STEP = 10;  // 每次「展开更多」追加条数
+let recentLimit = RECENT_LIMIT;
 
 function sectionLabel(id, title, folded, extra) {
     return {id, kind:'label', title, section:true, folded, ...extra};
 }
 
 // 最近分组：按最后用户发言时间倒序（state.rows 顺序）取前 N 条，方便追踪刚聊过的会话；
-// 临时会话（不落盘、不属于任何项目）排最前，只进本分组
+// 临时会话（不落盘、不属于任何项目）排最前，只进本分组。默认显示 10 条，
+// 超出部分由「展开更多」逐页追加（搜索时显示全部匹配）。
 function recentChatRows(rows) {
     const out = [];
-    pushChatRows(out, rows.slice(0, RECENT_LIMIT).map(row => ({...row, flat:true, zone:'recent'})));
+    const total = rows.length;
+    const limit = query ? total : Math.max(RECENT_LIMIT, recentLimit);
+    const visible = rows.slice(0, limit);
+    pushChatRows(out, visible.map(row => ({...row, flat:true, zone:'recent'})));
+    if (!query && total > RECENT_LIMIT) {
+        out.push({id:'recent', zone:'recent', kind:'more', full: visible.length >= total,
+                  count: visible.length, step: RECENT_STEP});
+    }
     return out;
 }
 
@@ -868,7 +878,9 @@ function renderRow(node, item) {
         node.append(el('span','empty-message',item.title));
     } else if (item.kind === 'more') {
         node.append(control(item.full ? '收起显示' : '展开更多', null, () => {
-            if (item.full) expanded.delete(item.id);
+            if (item.zone === 'recent') {
+                recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);
+            } else if (item.full) expanded.delete(item.id);
             else expanded.set(item.id, item.count + 4);
             draw();
         },'indent'));

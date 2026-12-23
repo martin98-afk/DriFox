@@ -1286,6 +1286,9 @@ class ServoView(QWidget):
 
         dialog.finished.connect(finished)
         dialog.open()
+        popup_pos = getattr(dialog, "_servo_popup_pos", None)
+        if popup_pos is not None:
+            dialog.move(*popup_pos)
 
     def _hide_control(self, key):
         if self._ime and self._ime["id"] == key:

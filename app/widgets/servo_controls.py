@@ -153,6 +153,9 @@ def page_dialog(parent, event):
                     above = parent.mapToGlobal(QPoint(int(x), int(y))).y() - size.height()
                     py = above if above >= area.top() else max(area.top(), area.bottom() - size.height())
             dialog.move(px, py)
+            # macOS 上 QDialog::open() 会把 Qt.Popup 窗口重新居中到父窗口，
+            # 这里记下目标位置，由 ServoView._show_control 在 open() 后再 move 一次。
+            dialog._servo_popup_pos = (px, py)
             if not event["multiple"]:
                 choices.itemClicked.connect(
                     lambda item: dialog.accept() if item.flags() & Qt.ItemIsEnabled else None
