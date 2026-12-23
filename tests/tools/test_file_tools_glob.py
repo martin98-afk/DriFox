@@ -172,3 +172,20 @@ def test_scan_repo_honors_depth_and_overflow(tree_env):
     assert len(ft._scan_repo_impl(ctx, max_depth=0).content.splitlines()) == 1
     page = ft._scan_repo_impl(ctx, max_entries=2).content.splitlines()
     assert len(page) == 4 and "max_entries" in page[-1]
+
+
+def test_glob_max_entries_soft_truncates_with_notice(glob_impl, tree_env):
+    """目录项超过 max_entries 时返回已扫描部分并标注不完整，不再报 scan_limit。"""
+    ctx = {"workdir": str(tree_env)}
+    whole = glob_impl(ctx, pattern="**/*", max_entries=100)
+    assert whole.success and "结果不完整" not in whole.content
+
+    cut = glob_impl(ctx, pattern="**/*", max_entries=2)
+    assert cut.success and "结果不完整" in cut.content and "max_entries=2" in cut.content
+    assert cut.data["truncated"] is True
+    whole_paths = set(whole.content.splitlines()[1:])
+    cut_paths = set(cut.content.splitlines()[1:-1])
+    assert cut_paths and cut_paths <= whole_paths and len(cut_paths) < len(whole_paths)
+
+    structured = glob_impl({"workdir": str(tree_env), "structured_result": True}, pattern="**/*", max_entries=2)
+    assert structured.data["truncated"] is True and structured.data["items"] == sorted(cut_paths)

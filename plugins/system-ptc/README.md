@@ -104,10 +104,10 @@ const rows = page.items.map(path => {
 emit({rows, next: page.next_offset});
 ```
 
-- `tools.glob({pattern, path?, offset?, limit?, include_hidden?, max_entries?})`、`tools.list({path?, offset?, limit?})` 返回 `{items, next_offset}`。`glob` 给出路径，`list` 给出目录项名称，目录带 `[DIR] ` 前缀。下一页传 `offset: next_offset`，结束为 `null`。`include_hidden` 让通配符匹配点文件与点目录（`.drifox*`、`.worktrees`、`.git` 等仍排除，`.drifox-plugin` 插件清单目录例外可见）。`max_entries` 限制扫描目录项，超出报 `scan_limit`，不返回不完整结果。
+- `tools.glob({pattern, path?, offset?, limit?, include_hidden?, max_entries?})`、`tools.list({path?, offset?, limit?})` 返回 `{items, next_offset}`。`glob` 给出路径，`list` 给出目录项名称，目录带 `[DIR] ` 前缀。下一页传 `offset: next_offset`，结束为 `null`。`include_hidden` 让通配符匹配点文件与点目录（`.drifox*`、`.worktrees`、`.git` 等仍排除，`.drifox-plugin` 插件清单目录例外可见）。`max_entries` 限制扫描目录项；超出时返回已扫描部分，末尾提示不完整并在 `data.truncated` 标记。
 - `tools.read({path, startline?, endline?, show_line_numbers?})` 返回 `{text, next_startline}`。一次至多 500 行，下一页用 `startline: next_startline`，结束为 `null`。只支持文本，正文沿用内置工具的行末处理，不适合按字节统计。
 - `tools.readAll/globAll/listAll` 返回 `{kind, value, count, truncated, next, error}`。`readAll` 的 `value` 是文本，`globAll/listAll` 的 `value` 是数组。旧字段仍可在脚本中读取，但序列化输出只包含统一字段。页间遇到可恢复错误时保留已读内容，`error` 附错误码与消息，`next` 指向失败页的起始位置，可修正参数后续读。
-- `tools.grep({pattern, path?, include?, context?, files_only?, max_matches?, max_files?})` 返回 `{text}`，默认取 100 处、最多 500 处；默认跳过 `.worktrees`、`.drifox*`、`logs`，要搜这些目录需显式传 `path`。`max_files` 限制候选文件数，超出报 `scan_limit`。大仓库务必限定 `path`。
+- `tools.grep({pattern, path?, include?, context?, files_only?, max_matches?, max_files?})` 返回 `{text}`，默认取 100 处、最多 500 处；默认跳过 `.worktrees`、`.drifox*`、`logs`，要搜这些目录需显式传 `path`。`max_files` 限制候选文件数；超出时只扫描前 N 个，末尾提示不完整并在 `data.truncated` 标记。大仓库务必限定 `path`。
 
 ## 执行边界
 

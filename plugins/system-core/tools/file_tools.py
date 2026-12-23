@@ -1047,7 +1047,7 @@ _GREP_SCHEMA = {
                 "include": {"type": "string", "description": "文件过滤模式 (如 '*.py')"},
                 "context": {"type": "integer", "minimum": 0, "maximum": 50, "description": "每处匹配前后各取几行，默认 0"},
                 "files_only": {"type": "boolean", "description": "仅返回命中文件的路径"},
-                "max_files": {"type": "integer", "minimum": 1, "description": "候选文件扫描上限，超出报错，不返回不完整统计"},
+                "max_files": {"type": "integer", "minimum": 1, "description": "候选文件扫描上限；超出时只扫描前 N 个，并在结果末尾标注不完整"},
                 "max_matches": {"type": "integer", "minimum": 1, "description": "最多返回的命中行数，files_only 时按文件计"},
             },
             "required": ["pattern"],
@@ -1196,19 +1196,10 @@ def _grep_impl(tool_ctx, **kwargs):
         pattern = _compile_grep_pattern(pattern_str)
         needle = None if context else _grep_literal(pattern)
         single_file = search_root.is_file()
-        if max_files is not None and not single_file:
-            # 命中数达 max_matches 时主循环提前 break，惰性生成器里的 scan_limit
-            # 异常永不抛出；先独立计数，保证上限在任何命中量下都生效。
-            prescanned = 0
-            for root, dirs, names in os.walk(search_root):
-                dirs[:] = sorted(d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS))
-                for name in names:
-                    if not include or fnmatch.fnmatch(name, include):
-                        prescanned += 1
-                        if prescanned > max_files:
-                            raise ValueError(f"[scan_limit] 候选文件超过 max_files={max_files}，请缩小 path 或 include")
+        files_truncated = False
 
         def candidates():
+            nonlocal files_truncated
             if single_file:
                 yield search_root
                 return
@@ -1216,11 +1207,14 @@ def _grep_impl(tool_ctx, **kwargs):
             for root, dirs, names in os.walk(search_root):
                 dirs[:] = sorted(d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS))
                 for name in sorted(names):
-                    if not include or fnmatch.fnmatch(name, include):
+                    if include and not fnmatch.fnmatch(name, include):
+                        continue
+                    if max_files is not None:
+                        if scanned >= max_files:
+                            files_truncated = True
+                            return
                         scanned += 1
-                        if max_files is not None and scanned > max_files:
-                            raise ValueError(f"[scan_limit] 候选文件超过 max_files={max_files}，请缩小 path 或 include")
-                        yield Path(root) / name
+                    yield Path(root) / name
 
         def search_file(fp, remaining=None):
             display = _display_path(workdir, fp, path if single_file else str(fp))
@@ -1245,6 +1239,11 @@ def _grep_impl(tool_ctx, **kwargs):
         truncated = False
         refs = {}
         marker = "\n…（结果未全部展示，请缩小 path 或 pattern）"
+        cut_marker = (
+            f"\n…（候选文件超过 max_files={max_files}，已扫描前 {max_files} 个，结果不完整，请缩小 path 或 include）"
+            if max_files is not None and not single_file
+            else ""
+        )
         for hits, block, omitted, fp, display in results():
             if hits:
                 count += 1
@@ -1253,7 +1252,7 @@ def _grep_impl(tool_ctx, **kwargs):
                     first_line, separator, remainder = block.partition("\n")
                     block = f"{first_line}#{fingerprint}{separator}{remainder}"
                 # 预留截断提示，绝不为被裁掉的命中签发权限。
-                if not files_only and len(block) + 20 + len(marker) <= room and len(refs) < 128:
+                if not files_only and len(block) + 20 + len(marker) + len(cut_marker) <= room and len(refs) < 128:
                     ref = _grep_ref(tool_ctx, fp, block, pattern)
                     if ref:
                         refs[display] = ref
@@ -1269,17 +1268,24 @@ def _grep_impl(tool_ctx, **kwargs):
             if limit is not None and truncated:
                 break
         if not count:
-            return ToolResult(True, content="无匹配" if single_file else f"无匹配（pattern: {pattern_str}）")
+            if not files_truncated:
+                return ToolResult(True, content="无匹配" if single_file else f"无匹配（pattern: {pattern_str}）")
+            content = f"已扫描前 {max_files} 个候选文件，未找到匹配" + cut_marker
+            return ToolResult(True, content=content, data={"text": content, "truncated": True})
         preview = "".join(chunks)
-        if truncated:
-            available = max(0, _MAX_GREP_CONTENT_LENGTH - len(marker))
+        tail = ((marker if truncated else "") + (cut_marker if files_truncated else ""))[:_MAX_GREP_CONTENT_LENGTH]
+        if tail:
+            available = max(0, _MAX_GREP_CONTENT_LENGTH - len(tail))
             if files_only and len(preview) > available:
                 # 路径要能直接用于下一次 read，保留整条。
                 preview = preview[: available + 1].rpartition("\n")[0]
-            preview = preview[:available] + marker[:_MAX_GREP_CONTENT_LENGTH]
+            preview = preview[:available] + tail
         if not single_file and not (limit is not None and truncated):
             preview = f"搜索到 {count} 个文件:\n" + preview
-        return ToolResult(True, content=preview, data={"text": preview, "refs": refs} if refs else None)
+        data = {"text": preview, "refs": refs} if refs else None
+        if files_truncated:
+            data = {**(data or {"text": preview}), "truncated": True}
+        return ToolResult(True, content=preview, data=data)
     except re.error as e:
         return ToolResult(False, error=f"无效正则: {e}")
     except Exception as e:
@@ -1346,7 +1352,7 @@ _GLOB_SCHEMA = {
             "properties": {
                 "pattern": {"type": "string", "description": "匹配模式，如 *.py、src/**/*.ts"},
                 "include_hidden": {"type":"boolean", "description":"通配符也匹配点文件和点目录；保留默认排除项"},
-                "max_entries": {"type":"integer", "minimum":1, "description":"扫描目录项上限，超出报错，请缩小 path"},
+                "max_entries": {"type":"integer", "minimum":1, "description":"扫描目录项上限；超出时返回已扫描部分并标注不完整"},
                 "path": {"type": "string", "description": "搜索起始路径 (默认当前目录)", "default": "."},
                 "offset": {"type": "integer", "minimum": 0, "description": "跳过条数，续页用 next_offset"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "每页条数，默认 100"},
@@ -1357,7 +1363,7 @@ _GLOB_SCHEMA = {
 }
 
 
-def _glob_paths(root: Path, pattern: str, *, include_hidden=False, max_entries=None):
+def _glob_paths(root: Path, pattern: str, *, include_hidden=False, max_entries=None, state=None):
     """按路径段遍历，排除目录在进入前剪枝；同一路径只返回一次。"""
     pat = Path(pattern.replace("\\", "/"))
     if pat.is_absolute():
@@ -1379,21 +1385,26 @@ def _glob_paths(root: Path, pattern: str, *, include_hidden=False, max_entries=N
     remaining = max_entries
     if remaining is not None and (type(remaining) is not int or remaining < 1):
         raise ValueError("max_entries 必须是正整数")
+    cut = state if state is not None else {}
 
     @lru_cache(maxsize=8)
     def entries_of(folder):
         nonlocal remaining
         # scandir 一次拿目录项，is_dir/is_symlink 走 DirEntry 的 stat 缓存；
         # 返回 DirEntry 而非 Path，命中判定与递归判断都不再重复 stat。
+        # 目录项预算用尽即停止扩展并置截断标记，结果按已扫描部分返回。
+        if cut.get("truncated"):
+            return ()
         try:
             with os.scandir(folder) as it:
                 if remaining is None:
                     items = list(it)
                 else:
                     items = list(islice(it, remaining + 1))
+                    if len(items) > remaining:
+                        cut["truncated"] = True
+                        items = items[:remaining]
                     remaining -= len(items)
-                    if remaining < 0:
-                        raise ValueError("[scan_limit] 超过 max_entries，请缩小 path")
         except OSError:
             return ()
         return sorted(items, key=lambda e: (e.name.casefold(), e.name))
@@ -1438,11 +1449,19 @@ def _glob_impl(tool_ctx, **kwargs):
             return ToolResult(False, error=f"Path not found: {path}")
         if not search_path.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
+        state = {}
         matches = _glob_paths(search_path, pattern, include_hidden=kwargs.get("include_hidden", False),
-                              max_entries=kwargs.get("max_entries"))
+                              max_entries=kwargs.get("max_entries"), state=state)
         paths = (_display_path(workdir, p, str(p)).replace("\\", "/") for p in matches)
         page = _path_page(paths, "匹配路径:", kwargs, structured=tool_ctx.get("structured_result"))
-        if page.success and "\n" not in page.content and not kwargs.get("offset"):
+        if not page.success:
+            return page
+        empty = "\n" not in page.content and not kwargs.get("offset")
+        if state.get("truncated"):
+            note = f"…（扫描目录项超过 max_entries={kwargs.get('max_entries')}，结果不完整，请缩小 path 或 pattern）"
+            head = f"未找到匹配: {pattern}" if empty else page.content
+            return ToolResult(True, content=f"{head}\n{note}", data={**(page.data or {}), "truncated": True})
+        if empty:
             return ToolResult(True, content=f"未找到匹配: {pattern}", data=page.data)
         return page
     except Exception as e:

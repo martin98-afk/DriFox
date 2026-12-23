@@ -137,12 +137,29 @@ def test_regex_is_not_a_literal(pattern):
     assert ft._grep_literal(ft._compile_grep_pattern(pattern)) is None
 
 
-def test_grep_scan_limit_survives_match_limit(tmp_path):
-    """命中数先达 max_matches 时主循环提前结束，候选扫描上限仍须生效。"""
+def test_grep_max_files_soft_truncates_with_notice(tmp_path):
+    """候选文件超过 max_files 时只扫描前 N 个并显式标注不完整。"""
     for index in range(6):
         (tmp_path / f"f{index}.py").write_bytes(b"hit\n")
     ctx = {"workdir": str(tmp_path)}
-    blocked = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=3, max_matches=1)
-    assert not blocked.success and "[scan_limit]" in blocked.error
-    allowed = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=6, max_matches=1)
-    assert allowed.success
+    partial = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=3)
+    assert partial.success and "结果不完整" in partial.content
+    assert partial.content.startswith("搜索到 3 个文件:") and "f3.py" not in partial.content
+    assert "候选文件超过 max_files=3" in partial.content
+    assert partial.data["truncated"] is True
+
+    exact = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=6)
+    assert exact.success and "结果不完整" not in exact.content
+    assert not (exact.data or {}).get("truncated")
+
+    capped = ft._grep_impl(ctx, pattern="hit", include="*.py", max_files=3, max_matches=1)
+    assert capped.success and "结果未全部展示" in capped.content
+
+
+def test_grep_max_files_zero_hits_is_not_no_match(tmp_path):
+    """截断且零命中时不能返回「无匹配」让人当成已搜完。"""
+    for index in range(4):
+        (tmp_path / f"f{index}.py").write_bytes(b"x\n")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hit", include="*.py", max_files=2)
+    assert result.success and not result.content.startswith("无匹配")
+    assert "结果不完整" in result.content and result.data["truncated"] is True
