@@ -22,3 +22,17 @@ def test_personal_page_token_usage_card(qtbot, monkeypatch):
     assert "Token 用量" in doc
     qtbot.waitUntil(lambda: page.snapshot()["values"]["profile"]["tokenUsage"] is not None, timeout=5000)
     assert page.snapshot()["values"]["profile"]["tokenUsage"] == payload
+
+
+def test_personal_token_heat_palette_uses_theme_scheme(monkeypatch):
+    from app.widgets.cards.settings import web_settings_page as wsp
+    from app.widgets.cards.settings.web_pages import base, personal
+
+    schema = {"sections": [{"rows": [{"type": "personal", "key": "profile"}]}]}
+    monkeypatch.setattr(wsp, "_is_dark", lambda: False)
+    assert 'data-scheme="light"' in wsp._document(schema, auto_connect=False)
+    monkeypatch.setattr(wsp, "_is_dark", lambda: True)
+    assert 'data-scheme="dark"' in wsp._document(schema, auto_connect=False)
+    assert "getAttribute('data-scheme') === 'dark'" in personal.SCRIPT
+    assert "heatLum" not in personal.SCRIPT
+    assert "document.documentElement.setAttribute('data-scheme', scheme)" in base.SCRIPT

@@ -318,23 +318,9 @@ registerPage('personal', function(row) {
         : n >= 1e6 ? trimZeros((n / 1e6).toFixed(2)) + 'M'
         : n >= 1e3 ? trimZeros((n / 1e3).toFixed(n >= 1e5 ? 0 : 1)) + 'K' : String(Math.round(n));
     let heatItems = [], heatCur = -1, usageRenderedKey = '';
-    const heatLum = color => {
-        let r = 255, g = 255, b = 255;
-        const m = color.match(/rgba?[(]([^)]+)[)]/);
-        if (m) { const parts = m[1].split(','); r = +parts[0]; g = +parts[1]; b = +parts[2]; }
-        else if (color.charAt(0) === '#') {
-            let h = color.slice(1);
-            if (h.length === 3) h = h.replace(/(.)/g, '$1$1');
-            if (h.length >= 6) { r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16); }
-        }
-        return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-    };
-    const heatPalette = () => {
-        const text = (getComputedStyle(box).getPropertyValue('--text') || '').trim();
-        return heatLum(text) > 0.5
-            ? ['#22252b', '#0e3a6e', '#1a5aa8', '#2f80e0', '#69b3ff']
-            : ['#ebedf0', '#c8e1ff', '#8dbbf8', '#4a90ee', '#1c62d4'];
-    };
+    const heatPalette = () => document.documentElement.getAttribute('data-scheme') === 'dark'
+        ? ['#22252b', '#0e3a6e', '#1a5aa8', '#2f80e0', '#69b3ff']
+        : ['#ebedf0', '#c8e1ff', '#8dbbf8', '#4a90ee', '#1c62d4'];
     const heatRow = (cls, label, value, dotCls) => {
         const row = document.createElement('div');
         row.className = 'pi-tip-row' + (cls ? ' ' + cls : '');
@@ -421,7 +407,7 @@ registerPage('personal', function(row) {
             heatMsg.textContent = '正在统计本机用量…';
             return;
         }
-        const key = JSON.stringify(u);
+        const key = JSON.stringify(u) + '|' + (document.documentElement.getAttribute('data-scheme') || 'light');
         if (key === usageRenderedKey) return;
         usageRenderedKey = key;
         const daysMap = u.days || {};

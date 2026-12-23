@@ -2019,10 +2019,21 @@ class CustomTitleBar(TitleBarBase):
             # 品牌已并入标题栏首行：侧栏顶部只留出标题栏高度（TabPanel 布局
             # top margin 预留），页签托盘直接落在首位。
             panel.layout().insertWidget(0, self._tab_container)
+            divider_idx = 1
         else:
             brand_row = self._ensure_brand_row(panel)
             panel.layout().insertWidget(0, brand_row)
             panel.layout().insertWidget(1, self._tab_container)
+            divider_idx = 2
+        # tab 栏与下方插件栏之间的分隔线：与 TabPanel 内部插件区/新建对话分隔线
+        # 同款（1px DIVIDER_COLOR、左右内缩 14px、实时跟随主题）。仅 mounted 时存在。
+        from app.widgets.tab_panel import _InsetHLine
+
+        tab_divider = getattr(panel, "_tab_divider", None)
+        if tab_divider is None:
+            tab_divider = _InsetHLine(panel, top=0, bottom=2, inset=14)
+            panel._tab_divider = tab_divider
+        panel.layout().insertWidget(divider_idx, tab_divider)
         self._sidebar_btn.show()
         self._tab_container.setVisible(bool(self._tabs))
         if self._is_mac:

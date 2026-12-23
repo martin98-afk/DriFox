@@ -161,7 +161,7 @@ def _document(
             "",
         )
     return (
-        "<!DOCTYPE html><html style=\"color-scheme:" + scheme + "\"><head>"
+        "<!DOCTYPE html><html data-scheme=\"" + scheme + "\" style=\"color-scheme:" + scheme + "\"><head>"
         + _CSP
         + '<meta charset="utf-8">'
         + '<style id="theme">'
@@ -614,7 +614,8 @@ class SettingsWebPage(QWidget):
         runJavaScript，视觉上与 QWidget 卡片的刷新同时完成。
         """
         css = json.dumps(_theme_css() + "\n" + _font_css())
-        self._run_js(f"window.__applyTheme && window.__applyTheme({css})")
+        scheme = "dark" if _is_dark() else "light"
+        self._run_js(f"window.__applyTheme && window.__applyTheme({css}, {json.dumps(scheme)})")
 
     def push_value(self, key: str, value: Any) -> None:
         """把某个键的权威值推回页面（写配置失败或开关被回滚时用）

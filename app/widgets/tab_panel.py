@@ -2615,6 +2615,7 @@ class TabPanel(QWidget):
         self._active_titlebar_list_id: Optional[str] = None
         self._tree_snapshot = None  # 树节点签名，用于跳过无变化的重建
         self._plugin_divider: Optional[QFrame] = None  # 常驻区 pin ↔ 非 pin 的分隔线（重建时重建）
+        self._tab_divider: Optional[_InsetHLine] = None  # 顶部 tab 栏 ↔ 插件栏的分隔线（随 tab 挂载）
         self._setup_ui()
 
     def _refresh_divider_styles(self):
@@ -2623,6 +2624,7 @@ class TabPanel(QWidget):
             getattr(self, "_separator", None),
             getattr(self, "_plugin_separator_2", None),
             getattr(self, "_plugin_divider", None),
+            getattr(self, "_tab_divider", None),
         ):
             if sep is not None:
                 sep.update()

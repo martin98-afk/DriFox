@@ -882,6 +882,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         display: flex;
         align-items: center;
         gap: 8px;
+        flex-shrink: 0;
         padding: 6px 10px;
         margin-bottom: 2px;
         border-radius: 6px;
@@ -926,6 +927,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         min-width: 0;
         line-height: 1.2;
         flex: 1;
+        min-height: 46px;
+        justify-content: center;
     }}
     .nav-role {{
         font-size: {scale_font_size(12)}px;

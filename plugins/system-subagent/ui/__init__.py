@@ -52,7 +52,7 @@ def register_ui(registry) -> None:
             plugin_name=_PLUGIN_NAME,
             card_id=CARD_ID,
             widget_class=SubAgentSessionCard,
-            container="full",
+            container="right",
             title="子代理会话",
             default_visible=False,
             # 不进左侧边栏：仅经消息卡内嵌面板「进入会话」/ /subagents 命令唤出

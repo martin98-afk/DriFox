@@ -1693,8 +1693,10 @@ window.connectSettings = function (transport) {
 };
 if (window.qt && qt.webChannelTransport) window.connectSettings(qt.webChannelTransport);
 // 主题/字号变更：只改写变量，不重建文档（不闪、不重启管道）
-window.__applyTheme = function (css) {
+window.__applyTheme = function (css, scheme) {
     document.getElementById('theme').textContent = css;
+    if (scheme) document.documentElement.setAttribute('data-scheme', scheme);
+    if (window.updatePersonal && state.values.profile) window.updatePersonal(state.values.profile);
     fitAll(document.getElementById('root'));
     reportHeight();
 };

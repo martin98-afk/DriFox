@@ -197,6 +197,26 @@ def test_service_hide_uses_registry():
     assert registry.calls == [("hide", CARD_ID)]
 
 
+def test_session_card_registered_as_workbench_tab():
+    """子代理会话卡走工作台 tab（right 容器），不再以 full 覆盖对话区。"""
+    init_path = os.path.join(os.path.abspath("."), "plugins", "system-subagent", "ui", "__init__.py")
+    src = open(init_path, encoding="utf-8").read()
+    import ast
+
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "register_floating_card":
+            kw = {
+                k.arg: getattr(k.value, "id", None) or getattr(k.value, "value", None)
+                for k in node.keywords
+                if k.arg in ("card_id", "container")
+            }
+            assert kw.get("card_id") in (CARD_ID, "CARD_ID")
+            assert kw.get("container") == "right"
+            return
+    pytest.fail("未找到 register_floating_card 声明")
+
+
 class _FakeFacade:
     """窗口服务门面桩：给出当前会话最近任务。"""
 
@@ -268,9 +288,9 @@ def test_recover_rebuilds_webview_after_hard_release(card, monkeypatch):
 
     # 守卫命中：不重灌数据（仍绑定原任务）
     assert card._task_id == "t1"
-    # 但 WebView 必须重建且渲染链已执行（_load_html 写临时文件为渲染发生物证）
+    # 但 WebView 必须重建且渲染链已执行（_render_logs 灌回原日志）
     assert card._web_view is not None
-    assert card._tmp_files, "守卫命中分支应触发 _render_logs 重灌日志区"
+    assert "开始" in card._build_html(), "守卫命中分支应触发 _render_logs 重灌日志区"
 
     # _web_view 存活时再次恢复：不重复创建（不闪屏不重载）
     kept = card._web_view

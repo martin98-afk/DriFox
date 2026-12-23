@@ -63,6 +63,16 @@ def render_log_block(log_type: str, content: str, log: Dict[str, Any]) -> Tuple[
 # 主程序骨架中与块 HTML 对应的样式子集（代码容器、折叠框、思考卡、工具卡）。
 # 子代理会话卡是独立 WebView，拿不到骨架 CSS，这里只取块渲染实际依赖的部分。
 RENDER_CSS = """
+/* 块渲染产物在会话卡独立 WebView 里没有主程序骨架 CSS，折叠 body 必须默认收起 */
+.cm-collapsible__body { height: 0; opacity: 0; overflow: hidden; transition: height 200ms ease, opacity 180ms ease; }
+.cm-collapsible[data-expanded="true"] > .cm-collapsible__body { height: auto; opacity: 1; }
+.cm-collapsible__chevron {
+    flex: 0 0 auto; width: 6px; height: 6px; border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor; transform: rotate(45deg);
+    transform-origin: center; transition: transform 180ms ease; margin-left: 2px; opacity: .85;
+}
+.cm-collapsible[data-expanded="true"] > .cm-collapsible__summary .cm-collapsible__chevron { transform: rotate(225deg); }
+
 .log-block .code-container {
     display: flex; overflow-x: auto; overflow-y: hidden; background: transparent;
     font-family: var(--mono-font); font-size: var(--code-font-size); line-height: 1.5;
@@ -119,6 +129,13 @@ RENDER_JS = """
 (function() {
     'use strict';
     document.addEventListener('click', function(e) {
+        var copyBtn = e.target.closest && e.target.closest('.code-btn[data-copy]');
+        if (copyBtn && navigator.clipboard) {
+            try {
+                navigator.clipboard.writeText(decodeURIComponent(escape(atob(copyBtn.getAttribute('data-copy')))));
+            } catch (_) {}
+            return;
+        }
         var summary = e.target.closest && e.target.closest('.cm-collapsible__summary');
         if (!summary) return;
         var block = summary.closest('.cm-collapsible');
@@ -127,13 +144,6 @@ RENDER_JS = """
         block.setAttribute('data-expanded', String(expanded));
         summary.setAttribute('aria-expanded', String(expanded));
     });
-    var copyBtn = e.target.closest && e.target.closest('.code-btn[data-copy]');
-    if (copyBtn && navigator.clipboard) {
-        try {
-            var text = decodeURIComponent(escape(atob(copyBtn.getAttribute('data-copy'))));
-            navigator.clipboard.writeText(text);
-        } catch (_) {}
-    }
 });
 """
 
