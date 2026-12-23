@@ -478,3 +478,30 @@ def test_second_backspace_deletes_char_instead_of_unfolding_again(qapp, tmp_path
     assert editor.toPlainText() == "前文 @demo.py"
     _press(editor, Qt.Key_Backspace)
     assert editor.toPlainText() == "前文 @demo.p"
+
+
+# ==================== 默认选中位置 ====================
+
+
+def test_deferred_select_first_skips_section_title(qapp):
+    """扫描完成后延迟一帧的选中不得落回分组标题行，应停在首个可选项"""
+    card = FileMentionCard()
+    card._collect_session_items = lambda: []
+    card._collect_mention_items = lambda: []
+    card._file_cache = [
+        {"name": "a.py", "path": "/tmp/a.py", "relative_path": "a.py", "type": "file"},
+        {"name": "b.py", "path": "/tmp/b.py", "relative_path": "b.py", "type": "file"},
+    ]
+    card.load_items("")
+    card._filter_timer.stop()
+    card._do_filter_and_render()
+    assert card._filtered_items[0]["type"] == "section_title"
+    assert card._selected_index == 1
+
+    # 模拟 _on_scan_finished 收尾：清空上次索引后延迟一帧再次选中
+    card._last_selected_index = -1
+    card._deferred_select_first()
+
+    assert card._selected_index == 1
+    assert not card._item_widgets[0]._selected
+    assert card._item_widgets[1]._selected

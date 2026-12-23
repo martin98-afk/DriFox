@@ -287,6 +287,20 @@ class CardContainer(QWidget):
             if not self._horizontal:
                 self._layout.setAlignment(Qt.AlignHCenter)
 
+    def set_overlay_content_centered(self, centered: bool) -> None:
+        """覆盖层卡片在容器内的水平对齐：True=按自身宽度居中，False=铺满容器宽度。
+
+        布局级 AlignHCenter 会让卡片宽度按自身 sizeHint 收缩：配置类卡片靠它
+        限宽居中；内容型 full 卡片（如整页 WebView，sizeHint 为 0）会被压成 0 宽。
+        """
+        if self._horizontal or not self._overlay_mode:
+            return
+        alignment = Qt.AlignHCenter if centered else Qt.Alignment()
+        if self._layout.alignment() != alignment:
+            self._layout.setAlignment(alignment)
+            self._layout.invalidate()
+            self._layout.activate()
+
     def _dock_min(self) -> int:
         return self._DOCK_MIN_H if self._horizontal else self._DOCK_MIN_V
 

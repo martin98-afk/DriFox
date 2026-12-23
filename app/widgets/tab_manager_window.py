@@ -5270,6 +5270,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 把手，覆盖层卡片无法被左右侧边栏挤压）。卡片自身下限已各自放开。
         self._content_stack.set_min_hint_disabled(has_visible)
         if has_visible:
+            # 切页前按可见卡片同步容器内对齐：配置类居中限宽 / 内容型铺满
+            #（CardContainer overlay 默认 AlignHCenter，会把 sizeHint=0 的 full 卡压成 0 宽）
+            self._sync_overlay_content_alignment()
             # [PERF] 承接覆盖层容器隐藏期主题刷新门控的补刷（见
             # CardContainer.refresh_style）。覆盖层走 QStackedWidget 切页，
             # 不触发 showEvent，故补刷挂在此处；★必须在 setCurrentIndex 之前
@@ -8666,6 +8669,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
           覆盖层宽度限宽居中；内容型卡片（diff_viewer、
           子智能体会话、full 浮动卡）铺满全宽
         """
+        if self._content_stack.currentIndex() == 1:
+            self._sync_overlay_content_alignment()
         wrapper = self._chat_wrapper
         w = wrapper.width()
         if w <= 0:
@@ -8683,6 +8688,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 确保 chat_frame 几何同步到最新 margins（否则停留在旧宽度）
             layout.invalidate()
             layout.activate()
+
+    def _sync_overlay_content_alignment(self) -> None:
+        """覆盖层卡片在容器内的水平对齐：配置类限宽居中，内容型铺满。
+
+        与 `_sync_chat_wrapper_width` 共用 `_overlay_should_limit_width` 判据：
+        容器 overlay 布局默认 AlignHCenter 仅适用于自身限宽的配置类卡片；
+        内容型 full 浮动卡（尤其只有 WebView、sizeHint=0 的页面）需要铺满。
+        """
+        container = getattr(self, "_global_top_container", None)
+        setter = getattr(container, "set_overlay_content_centered", None)
+        if callable(setter):
+            setter(self._overlay_should_limit_width())
 
     def _overlay_should_limit_width(self) -> bool:
         """覆盖层当前可见卡片是否为配置类（需限宽居中）

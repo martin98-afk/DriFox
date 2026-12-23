@@ -2154,26 +2154,33 @@ class FileMentionCard(QWidget):
         """防抖定时器超时后执行增量渲染"""
         self._render_incremental()
         if self._filtered_items:
-            # 强制重置 _last_selected_index 为 -1，确保 _update_selection 总能生效
-            # 因为 _render_incremental 可能创建了新 widget，而 _last_selected_index
-            # 若仍为 0（上次选中值），会导致 old_idx == new_idx 守卫条件跳过，
-            # 新 widget 的 index 0 得不到选中状态。
-            self._last_selected_index = -1
-            self._selected_index = 0
-            self._update_selection()
-            # 首项是分组标题行时跳到第一个可选条目
-            if self._is_section_index(0):
-                self.select_next()
+            self._select_first_selectable()
         # 无匹配项时清除残留 widget
         elif self._item_widgets:
             self._render_incremental()
 
+    def _select_first_selectable(self):
+        """重置并选中第一个可选条目（跳过开头的分组标题/空态提示行）
+
+        强制重置 _last_selected_index 为 -1，确保 _update_selection 总能生效：
+        _render_incremental 可能创建了新 widget，而 _last_selected_index 若仍为 0
+        （上次选中值），old_idx == new_idx 守卫会跳过，新 widget 的 index 0 得不到
+        选中状态。首项为分组标题行时用 select_next 跳到第一个可选条目（顺带
+        复用其懒加载渲染扩展）。
+        """
+        if not self._filtered_items:
+            return
+        self._last_selected_index = -1
+        self._selected_index = 0
+        self._update_selection()
+        if self._is_section_index(0):
+            self.select_next()
+
     def _deferred_select_first(self):
-        """延迟一帧选中第一项（新 widget 创建后 style 可能延迟生效）"""
+        """延迟一帧选中第一个可选项（新 widget 创建后 style 可能延迟生效）"""
         try:
             if self._item_widgets:
-                self._selected_index = 0
-                self._update_selection()
+                self._select_first_selectable()
         except RuntimeError:
             pass
 
