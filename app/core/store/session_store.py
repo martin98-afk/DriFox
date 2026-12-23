@@ -324,6 +324,61 @@ class SessionStore:
         except Exception as e:
             logger.warning(f"[SessionStore] 后台维护异常（不影响数据库使用）: {e}")
 
+    _LOG_COMPACT_VERSION = 1
+
+    def _compact_message_log_once(self, conn: sqlite3.Connection) -> None:
+        """一次性压缩存量消息日志（保留最近 4 个版本）并 VACUUM 回收空间。
+
+        必须在 _init_schema 同步段、只有主连接时执行：WAL 模式下还有其他连接时
+        SQLite 会静默忽略 page_size 变更（实测仍为 4096），需先切回 DELETE 再
+        VACUUM 改页大小。用 PRAGMA user_version 标记完成；失败不标记，下次启动重试。
+        清理后事件重编号为 1..n，旧版本客户端仍可连续重放。
+        """
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+        except Exception:
+            return
+        if version >= self._LOG_COMPACT_VERSION:
+            return
+        try:
+            events = conn.execute("SELECT count(*) FROM session_message_events").fetchone()[0]
+            objects = conn.execute("SELECT count(*) FROM session_message_objects").fetchone()[0]
+            if not events and not objects:
+                # 新库没有存量可压缩，不付 VACUUM 代价
+                conn.execute(f"PRAGMA user_version={self._LOG_COMPACT_VERSION}")
+                return
+            from app.core.store import message_log
+
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                stats = message_log.compact_all(conn, keep=4)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            page_size = conn.execute("PRAGMA page_size").fetchone()[0] or 4096
+            changed_page_size = page_size < 16384
+            if changed_page_size:
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.execute("PRAGMA page_size=16384")
+            try:
+                conn.execute("VACUUM")
+            finally:
+                if changed_page_size:
+                    try:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                    except Exception:
+                        pass
+            conn.execute("ANALYZE")
+            conn.execute(f"PRAGMA user_version={self._LOG_COMPACT_VERSION}")
+            logger.info(
+                f"[SessionStore] 消息日志压缩完成: sessions={stats['sessions']} "
+                f"deleted_objects={stats['deleted_objects']} "
+                f"page_size={conn.execute('PRAGMA page_size').fetchone()[0]}"
+            )
+        except Exception as e:
+            logger.warning(f"[SessionStore] 消息日志压缩跳过（下次启动重试）: {e}")
+
     def compact_database(self, max_pages: int = 1000) -> bool:
         """增量回收空闲页 (PRAGMA incremental_vacuum)
 
@@ -503,7 +558,8 @@ class SessionStore:
 
                 # 创建索引
                 self._db.execute_sql(f"CREATE INDEX IF NOT EXISTS idx_updated ON {self.TABLE_NAME}(updated_at DESC)")
-                self._db.execute_sql(f"CREATE INDEX IF NOT EXISTS idx_project ON {self.TABLE_NAME}(project)")
+                # idx_project 与 idx_project_updated 前缀重复，删除旧库遗留索引
+                self._db.execute_sql("DROP INDEX IF EXISTS idx_project")
                 # 复合索引：get_all_lightweight 带 project 过滤时等值+排序一次命中，
                 # 消除单列索引二选一后再排序（#A2 诊断效率结论 2）
                 self._db.execute_sql(
@@ -521,10 +577,9 @@ class SessionStore:
                 self._db.execute_sql(
                     "CREATE INDEX IF NOT EXISTS idx_file_ops_call ON file_operations(session_id, call_id)"
                 )
-                # session_msg_extras 表索引：剥离读回按 session_id + msg_idx 定位
-                self._db.execute_sql(
-                    "CREATE INDEX IF NOT EXISTS idx_msg_extras_session ON session_msg_extras(session_id, msg_idx)"
-                )
+                # session_msg_extras 的 (session_id, msg_idx) 查询由主键自动索引覆盖，
+                # 旧版额外建的 idx_msg_extras_session 是重复索引，删除以省空间/写入
+                self._db.execute_sql("DROP INDEX IF EXISTS idx_msg_extras_session")
 
                 # 迁移逻辑
                 self._migrate_add_project_column()
@@ -540,6 +595,10 @@ class SessionStore:
                 self._migrate_add_last_user_ts_column()
                 self._migrate_add_pinned_column()
                 self._migrate_add_metadata_column()
+                # 一次性压缩存量消息日志（必须在后台维护线程启动前、只有主连接时执行：
+                # WAL 下多连接会静默忽略 page_size 变更）
+                self._db.flush()
+                self._compact_message_log_once(self._db._conn)
                 # 初始化子模块
                 self._session_repo = SessionRepository(self._db)
                 self._file_op_repo = FileOperationRepository(self._db)

@@ -239,12 +239,20 @@ def _conversation_activity(host: Any, ctx: Any):
     """跨窗口对话活动通知栈，事件由主程序写入 UIEventBus 历史。"""
     from app.core.conversation.activity_feed import EV_CONVERSATION_ACTIVITY, activity_bus as bus, snapshot
 
-    def subscribe(callback) -> bool:
+    def subscribe(callback):
+        """订阅跨窗口对话活动；返回退订句柄（callable，truthy 兼容旧契约）。"""
         if not callable(callback):
             return False
         bus.subscribe(EV_CONVERSATION_ACTIVITY, callback, plugin_name=ctx.plugin or None)
         ctx.registry.track_subscription(ctx.plugin, _BusSignal(bus, EV_CONVERSATION_ACTIVITY), callback)
-        return True
+
+        def unsubscribe() -> None:
+            try:
+                bus.unsubscribe(EV_CONVERSATION_ACTIVITY, callback)
+            except Exception:
+                pass
+
+        return unsubscribe
 
     def sessions():
         from app.core.infra.window_registry import alive_window_instances
@@ -276,8 +284,11 @@ def _conversation_activity(host: Any, ctx: Any):
                 out[row.session_id] = state
         return out
 
-    def subscribe_states(callback) -> bool:
-        """订阅活动表状态变化：后台会话开始/等待交互/报错/结束都会通知。"""
+    def subscribe_states(callback):
+        """订阅活动表状态变化：后台会话开始/等待交互/报错/结束都会通知。
+
+        返回退订句柄（callable，truthy 兼容旧契约）。
+        """
         if not callable(callback):
             return False
         from app.core.conversation.service import ConversationService
@@ -297,7 +308,14 @@ def _conversation_activity(host: Any, ctx: Any):
 
         svc.add_activity_listener(forward)
         ctx.registry.track_subscription(ctx.plugin, _ActivityTableSignal(svc), forward)
-        return True
+
+        def unsubscribe() -> None:
+            try:
+                svc.remove_activity_listener(forward)
+            except Exception:
+                pass
+
+        return unsubscribe
 
     return {
         "subscribe": subscribe,

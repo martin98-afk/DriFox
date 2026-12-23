@@ -152,20 +152,19 @@ def test_recent_section_default_limit_and_expand_more():
     assert "recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);" in js
 
 
-def test_row_height_animation_falls_back_to_web_static_dots():
-    """高度动画保留；过渡期间清覆盖层并回退 Web 静态点，动画结束后重报最终坐标。"""
+def test_row_enter_uses_opacity_only_no_height_animation():
+    """进入/退场只做透明度（不改几何）：高度 0→行高 的过渡在 Servo 逐帧整幅重绘，
+    且 entering 在下一轮 draw 前不摘除，期间状态 patch 重建行会把高度反复打回 0
+    （新会话行「折叠展开才刷出来」）。滚动期回退 Web 静态点的机制保留。"""
     ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
     css = (ui_dir / "view.css").read_text(encoding="utf-8")
-    assert "animation: tree-row-expand" in css
-    assert "animation: tree-row-collapse" in css
     assert "animation: tree-row-reveal" in css
-    assert ".run-state-animating .run-state.running" in css
-    assert ".run-state-animating .run-state.waiting" in css
+    assert "tree-row-expand" not in css
+    assert "tree-row-collapse" not in css
+    assert "run-state-animating" not in css
     js = (ui_dir / "view.js").read_text(encoding="utf-8")
-    assert "const ROW_ANIM_MS = 260;" in js
-    assert "function beginRunStateAnimate()" in js
-    assert "host.classList.add('run-state-animating');" in js
-    assert "host.classList.remove('run-state-animating');" in js
-    assert "if (!list.isVirtual() && shown.some(item => item.entering || item.exiting)) beginRunStateAnimate();" in js
-    assert "|| host.classList.contains('run-state-animating')) return;" in js
-    assert "if (host.classList.contains('run-state-animating')) {" in js
+    assert "ROW_ANIM_MS" not in js
+    assert "beginRunStateAnimate" not in js
+    assert "run-state-animating" not in js
+    assert "run-state-scrolling" in js
+    assert "!!item.entering === !!prev.entering" in js

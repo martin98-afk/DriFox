@@ -93,6 +93,14 @@ def _mark_rows_changed(page) -> None:
     page._rows_version = int(page.__dict__.get("_rows_version", 0)) + 1
 
 
+def _mark_pushed_state(page) -> None:
+    """全量 data 已下发前端：把当前状态/未读记为推送基线（增量 patch 的比较基准）。"""
+    box = page.__dict__
+    box["_pushed_states"] = dict(box.get("_last_states") or {})
+    box["_pushed_unread"] = set(box.get("_unread") or set())
+    box.pop("_state_dirty", None)
+
+
 def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedded: bool) -> int:
     """页面可见数据版本号：元信息或 rows 变化时递增，供前端跳过重复 apply。"""
     box = page.__dict__
@@ -150,11 +158,20 @@ class HistoryPage(WebUIPage):
         self._states_subscribed = False
         self._state_timer = None
         super().__init__(parent)
+        # 页面销毁时解绑活动/活动表订阅（句柄由 conversation.activity 能力返回）
+        try:
+            self.destroyed.connect(self._release_activity_subscriptions)
+        except Exception:
+            pass
         # QTimer 必须在 QObject 基类构造之后创建（PyQt 子对象 parent 校验）
         self._state_timer = QTimer(self)
         self._state_timer.setSingleShot(True)
         self._state_timer.setInterval(120)
         self._state_timer.timeout.connect(self._emit_state_refresh)
+        # 低频对账：状态/未读事件偶发丢失时按推送基线补发（不可见页不取数）
+        self._state_reconcile_timer = QTimer(self)
+        self._state_reconcile_timer.setInterval(30_000)
+        self._state_reconcile_timer.timeout.connect(self._reconcile_state_patch)
         # 运行状态圆点的呼吸/旋转动画：Qt 透明覆盖层播放预渲染帧（见 run_state_overlay.py）
         self._run_state_overlay = RunStateOverlay(self)
         self._sync_run_state_overlay()
@@ -174,29 +191,66 @@ class HistoryPage(WebUIPage):
         self.refresh()
 
     def _subscribe_activity(self) -> None:
-        """订阅跨窗口对话活动与活动表状态：运行状态变化时刷新行上的状态标识（节流）。"""
+        """订阅跨窗口对话活动与活动表状态：运行状态变化时刷新行上的状态标识（节流）。
+
+        能力返回退订句柄（callable，truthy），存下来供页面销毁时解绑。
+        """
         api = _api("conversation.activity")
         if not api:
             return
+        box = self.__dict__
         if not self._activity_subscribed:
             subscribe = api.get("subscribe")
             if callable(subscribe):
                 try:
-                    self._activity_subscribed = bool(subscribe(self._on_activity))
+                    handle = subscribe(self._on_activity)
                 except Exception:
-                    self._activity_subscribed = False
+                    handle = None
+                self._activity_subscribed = bool(handle)
+                if callable(handle):
+                    box["_unsub_activity"] = handle
         if not self._states_subscribed:
             subscribe_states = api.get("subscribe_states")
             if callable(subscribe_states):
                 try:
-                    self._states_subscribed = bool(subscribe_states(self._on_activity))
+                    handle = subscribe_states(self._on_activity)
                 except Exception:
-                    self._states_subscribed = False
+                    handle = None
+                self._states_subscribed = bool(handle)
+                if callable(handle):
+                    box["_unsub_states"] = handle
+
+    def _release_activity_subscriptions(self, *_args) -> None:
+        """页面销毁时解绑活动监听（防已销毁实例继续收事件空跑）。"""
+        box = self.__dict__
+        for key in ("_unsub_activity", "_unsub_states"):
+            handle = box.pop(key, None)
+            if callable(handle):
+                try:
+                    handle()
+                except Exception:
+                    pass
+        self._activity_subscribed = False
+        self._states_subscribed = False
+
+    def _reconcile_state_patch(self) -> None:
+        """低频对账：状态增量事件偶发丢失时按推送基线补发（不可见页不取数）。"""
+        if not getattr(self, "_ready", False):
+            return
+        self._emit_state_refresh()
 
     def _on_activity(self, payload=None) -> None:
         # 活动表状态回调（subscribe_states）带 {session_id, state}；从运行态转为
         # state=""（结束/移出活动表）时登记 pending，等 _emit_state_refresh 统一
         # 校验并标未读（当前会话 / 不存在于历史列表的临时会话不标）。
+        # 回调可能来自 worker 线程（post_to_main 降级路径）：统一回主线程——跨线程
+        # 操作 QTimer 会失败被吞，这次事件就丢了。
+        if threading.current_thread() is not threading.main_thread():
+            from app.utils.info_bar_guard import post_to_main
+
+            if post_to_main(lambda p=payload: self._on_activity(p)):
+                return
+        ended_now = False
         if isinstance(payload, dict) and "state" in payload and "event_type" not in payload:
             sid = str(payload.get("session_id") or "")
             state = str(payload.get("state") or "")
@@ -212,8 +266,22 @@ class HistoryPage(WebUIPage):
                     # 活动表已移出该会话：窗口级 _ai_state 可能还没复位（收尾忙时
                     # 晚于 120ms 刷新），记下已结束让 _runtime_states 忽略残留。
                     box.setdefault("_ended_sids", set()).add(sid)
+                    ended_now = True
                 if prev and not state:
                     box.setdefault("_pending_finished", set()).add(sid)
+        # 不可见（两实例并存时的隐藏页）不跑定时器：记脏，showEvent 的 refresh 补刷
+        visible = getattr(self, "isVisible", None)
+        if callable(visible):
+            try:
+                if not visible():
+                    self.__dict__["_state_dirty"] = True
+                    return
+            except RuntimeError:
+                return
+        if ended_now:
+            # 结束是最敏感时刻：不等 120ms 节流窗口，立即按推送基线补发差异
+            self._emit_state_refresh()
+            return
         # 活动事件高频（每次工具调用一对）：节流合并——首个事件启动定时器，
         # 后续事件不重置。debounce 会被连续事件无限推迟，状态标识迟迟不刷新。
         timer = self._state_timer
@@ -228,19 +296,38 @@ class HistoryPage(WebUIPage):
     def _emit_state_refresh(self) -> None:
         if self._tab != "history":
             return
-        ended = self.__dict__.get("_ended_sids")
+        # 不可见页不跑状态刷新（两实例并存时隐藏页空转）；记脏，showEvent 的 refresh 补刷
+        visible = getattr(self, "isVisible", None)
+        if callable(visible):
+            try:
+                if not visible():
+                    self.__dict__["_state_dirty"] = True
+                    return
+            except RuntimeError:
+                return
+        box = self.__dict__
+        # 推送基线 = 前端手上已有的状态。全量 data 的推送点更新它；缺失时退回
+        # _last_states/_unread（首屏前 / 测试直调），且必须在 _apply_unread_transitions
+        # 之前取，否则会被本轮新状态覆盖导致差异算成 0。
+        pushed_states = box.get("_pushed_states")
+        if pushed_states is None:
+            pushed_states = dict(box.get("_last_states") or {})
+        pushed_unread = box.get("_pushed_unread")
+        if pushed_unread is None:
+            pushed_unread = set(box.get("_unread") or set())
+        ended = box.get("_ended_sids")
         states = self._runtime_states(ended) if ended else self._runtime_states()
-        state_changed = states != self._last_states
-        unread_changed = _apply_unread_transitions(self, states)
-        if not state_changed and not unread_changed:
-            return
+        _apply_unread_transitions(self, states)
+        unread = box.get("_unread") or set()
         cached = self._rows_cache
         if cached is None or self._rows_cache_key is None:
             self.emit("data", self._data())
+            _mark_pushed_state(self)
             return
-        # 增量推送：只发状态/未读变化的行/成员，不再每次状态变化都重传全量 rows（200KB+）
+        # 增量推送：只发相对「已推送基线」变化的行/成员，不再重传全量 rows（200KB+）。
+        # 比较基线而不是 rows 缓存字段：_history_rows 命中缓存时会静默同步 state/unread，
+        # 拿缓存字段当基准会把已推过的变化漏掉。
         rows, row_sids, member_sids, _times = cached
-        unread = self.__dict__.get("_unread") or set()
         row_states: dict[str, str] = {}
         member_states: dict[str, str] = {}
         row_unread: dict[str, bool] = {}
@@ -252,25 +339,35 @@ class HistoryPage(WebUIPage):
             row_state = states.get(sid, "")
             if row["team"]:
                 row_state = self._dominant_state(m_states) or row_state
-            if row["state"] != row_state:
-                row["state"] = row_state
+            row["state"] = row_state
+            pushed_row_state = pushed_states.get(sid, "")
+            if row["team"]:
+                pushed_m_states = [pushed_states.get(msid, "") for msid in sids if msid]
+                pushed_row_state = self._dominant_state(pushed_m_states) or pushed_row_state
+            if pushed_row_state != row_state:
                 row_states[row["id"]] = row_state
             row_unread_flag = bool(sid and sid in unread)
+            pushed_unread_flag = bool(sid and sid in pushed_unread)
             members = row["members"]
             for m_index, member in enumerate(members):
                 msid = sids[m_index] if m_index < len(sids) else ""
                 m_state = states.get(msid, "") if msid else ""
-                if member["state"] != m_state:
-                    member["state"] = m_state
+                member["state"] = m_state
+                if (pushed_states.get(msid, "") if msid else "") != m_state:
                     member_states[member["id"]] = m_state
                 m_unread = bool(msid and msid in unread)
-                if bool(member.get("unread")) != m_unread:
-                    member["unread"] = m_unread
+                member["unread"] = m_unread
+                pushed_m_unread = bool(msid and msid in pushed_unread)
+                if pushed_m_unread != m_unread:
                     member_unread[member["id"]] = m_unread
                 row_unread_flag = row_unread_flag or m_unread
-            if bool(row.get("unread")) != row_unread_flag:
-                row["unread"] = row_unread_flag
+                pushed_unread_flag = pushed_unread_flag or pushed_m_unread
+            row["unread"] = row_unread_flag
+            if pushed_unread_flag != row_unread_flag:
                 row_unread[row["id"]] = row_unread_flag
+        box["_pushed_states"] = dict(states)
+        box["_pushed_unread"] = set(unread)
+        box.pop("_state_dirty", None)
         if row_states or member_states or row_unread or member_unread:
             payload: dict[str, Any] = {"rows": row_states, "members": member_states}
             if row_unread:
@@ -309,11 +406,17 @@ class HistoryPage(WebUIPage):
         self.run_js("window.__drifoxResyncRunState && window.__drifoxResyncRunState()")
         if self._ready:
             self.refresh()
+        timer = getattr(self, "_state_reconcile_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
 
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
         overlay = getattr(self, "_run_state_overlay", None)
         if overlay is not None:
             overlay.pause()
+        timer = getattr(self, "_state_reconcile_timer", None)
+        if timer is not None:
+            timer.stop()
         super().hideEvent(event)
 
     def refresh_style(self) -> None:
@@ -372,10 +475,13 @@ class HistoryPage(WebUIPage):
     def refresh(self) -> None:
         data = self._data()
         rev = data.get("rev")
-        if rev is not None and rev == self.__dict__.get("_last_emitted_rev"):
-            return
-        self.__dict__["_last_emitted_rev"] = rev
-        self.emit("data", data)
+        if rev is None or rev != self.__dict__.get("_last_emitted_rev"):
+            self.__dict__["_last_emitted_rev"] = rev
+            self.emit("data", data)
+            _mark_pushed_state(self)
+        # 数据快照未变（rev 未推进）时状态/未读仍可能变了：走增量补丁，
+        # 不再把状态变化混进 rev 触发全量 data。
+        self._emit_state_refresh()
 
     def refresh_data(self) -> None:
         self.refresh()
@@ -508,8 +614,11 @@ class HistoryPage(WebUIPage):
         cached = self._rows_cache
         if cached is not None and same_records and self._rows_cache_key == cache_key:
             rows, row_sids, member_sids, times = cached
-            changed = _apply_unread_transitions(self, states, _known_session_ids(self), current_id)
+            # 状态/未读变化走 state 增量，不算可见数据变化（不驱动 rev → 不触发
+            # 全量 data 重传）；只有相对时间文案这类随挂钟变化的展示字段才 bump。
+            _apply_unread_transitions(self, states, _known_session_ids(self), current_id)
             unread = self.__dict__.get("_unread") or set()
+            changed = False
             for index, row in enumerate(rows):
                 sid = row_sids[index]
                 sids = member_sids[index]
@@ -519,7 +628,6 @@ class HistoryPage(WebUIPage):
                     row_state = self._dominant_state(m_states) or row_state
                 if row["state"] != row_state:
                     row["state"] = row_state
-                    changed = True
                 row_unread_flag = bool(sid and sid in unread)
                 members = row["members"]
                 for m_index, member in enumerate(members):
@@ -527,15 +635,12 @@ class HistoryPage(WebUIPage):
                     m_state = states.get(msid, "") if msid else ""
                     if member["state"] != m_state:
                         member["state"] = m_state
-                        changed = True
                     m_unread = bool(msid and msid in unread)
                     if bool(member.get("unread")) != m_unread:
                         member["unread"] = m_unread
-                        changed = True
                     row_unread_flag = row_unread_flag or m_unread
                 if bool(row.get("unread")) != row_unread_flag:
                     row["unread"] = row_unread_flag
-                    changed = True
                 meta = self._relative_time(times[index])
                 if row["meta"] != meta:
                     row["meta"] = meta
@@ -757,6 +862,7 @@ class HistoryPage(WebUIPage):
         data = self._data()
         # JS 侧立即 apply 这份快照，同样记作已下发，避免随后的 refresh 重复推送
         self.__dict__["_last_emitted_rev"] = data.get("rev")
+        _mark_pushed_state(self)
         # 队列里可能还排着更早入队的 data（refresh 的 0ms flush 尚未执行）：
         # 本次返回值已是最新快照，丢弃旧排队项，避免旧 rev 事件随后到达把列表顺序冲回去。
         bridge = getattr(self, "_bridge", None)
@@ -771,11 +877,15 @@ class HistoryPage(WebUIPage):
         if tab not in {"history", "archived"}:
             raise ValueError("未知的历史会话页签")
         self._tab = tab
-        return self._data()
+        data = self._data()
+        _mark_pushed_state(self)
+        return data
 
     def rpc_filter_project(self, value: str = _FILTER_ALL) -> dict:
         self._filter = str(value or _FILTER_ALL)
-        return self._data()
+        data = self._data()
+        _mark_pushed_state(self)
+        return data
 
     @staticmethod
     def _load_preferences() -> dict:

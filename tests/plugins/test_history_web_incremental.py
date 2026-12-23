@@ -401,3 +401,135 @@ def test_ended_activity_clears_stale_window_state(monkeypatch):
     page._on_activity({"session_id": "s1", "state": "streaming"})
     assert "s1" not in page.__dict__["_ended_sids"]
     assert page._runtime_states().get("s1") == "streaming"
+
+
+def test_state_changes_do_not_bump_rev(monkeypatch):
+    """状态/未读变化走 state 增量，不驱动 rev（不再触发全量 data 重传）。"""
+    web = _web()
+    records = _records()
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    page = _make_page(web, current_id="s0")
+    page._runtime_states = lambda: {"s1": "streaming"}
+    page._history_rows()
+    version = page._rows_version
+    page._runtime_states = lambda: {}
+    rows = page._history_rows()
+    assert page._rows_version == version, "状态变化不应 bump rows_version"
+    assert rows[1]["state"] == ""
+
+
+def test_state_patch_diff_uses_pushed_baseline(monkeypatch):
+    """_history_rows 静默同步 rows 缓存后，增量仍按推送基线发出（不吞状态）。"""
+    web = _web()
+    records = _records()
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    page = _make_page(web, current_id="s0")
+    page._runtime_states = lambda: {"s1": "streaming"}
+    page._history_rows()
+    web._mark_pushed_state(page)  # 全量 data 已下发：基线 = s1 streaming
+    page.emitted.clear()
+
+    # 结束：refresh 先跑 _history_rows（缓存命中，rows 静默变 ""），再 _emit_state_refresh
+    page._runtime_states = lambda: {}
+    page._history_rows()
+    assert page._rows_cache[0][1]["state"] == ""
+    assert page.emitted == []
+    page._emit_state_refresh()
+    patches = [payload for event, payload in page.emitted if event == "state"]
+    assert patches == [{"rows": {"s1": ""}, "members": {}, "unreadRows": {"s1": True}}]
+    # 再次调用幂等：基线已对齐，不再重复发
+    page.emitted.clear()
+    page._emit_state_refresh()
+    assert page.emitted == []
+
+
+def test_end_activity_refreshes_immediately_without_timer(monkeypatch):
+    """结束回调（state=""）不等 120ms 节流窗口立即补发；普通状态仍走定时器。"""
+    web = _web()
+    records = _records()
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    page = _make_page(web, current_id="s0")
+    starts = []
+    page._state_timer = SimpleNamespace(isActive=lambda: False, start=lambda: starts.append(1))
+    page._runtime_states = lambda ended=None: {}
+    page._on_activity = lambda payload=None: web.HistoryPage._on_activity(page, payload)
+    page._history_rows()
+    page.emitted.clear()
+
+    page._on_activity({"session_id": "s1", "state": "streaming"})
+    assert starts == [1], "普通状态回调走节流定时器"
+    page._on_activity({"session_id": "s1", "state": ""})
+    assert starts == [1], "结束回调不依赖定时器"
+    assert page.emitted and page.emitted[-1][0] == "state"
+
+
+def test_hidden_page_skips_state_refresh(monkeypatch):
+    """隐藏页（双实例之一）不跑状态刷新/定时器，只记脏标记等 showEvent 补刷。"""
+    web = _web()
+    page = _make_page(web)
+    starts = []
+    page._state_timer = SimpleNamespace(isActive=lambda: False, start=lambda: starts.append(1))
+    page.isVisible = lambda: False
+    page._on_activity = lambda payload=None: web.HistoryPage._on_activity(page, payload)
+    page._on_activity({"session_id": "s1", "state": "streaming"})
+    assert starts == []
+    assert page.__dict__.get("_state_dirty") is True
+    page.emitted.clear()
+    page._emit_state_refresh()
+    assert page.emitted == []
+
+
+def test_bridge_emit_merges_state_patches():
+    mod = import_module("plugins.history-manager.ui.webui.bridge")
+    bridge = SimpleNamespace(_queue={}, _ready=False)
+    mod.WebUIBridge.emit(bridge, "state", {"rows": {"a": "streaming", "b": "streaming"}, "members": {}})
+    mod.WebUIBridge.emit(bridge, "state", {"rows": {"b": "", "c": "thinking"}, "members": {"m": ""}})
+    merged = bridge._queue["state"]
+    assert merged["rows"] == {"a": "streaming", "b": "", "c": "thinking"}
+    assert merged["members"] == {"m": ""}
+
+
+def test_release_activity_subscriptions_calls_handles():
+    web = _web()
+    called = []
+    page = SimpleNamespace(
+        _activity_subscribed=True,
+        _states_subscribed=True,
+        _unsub_activity=lambda: called.append("activity"),
+        _unsub_states=lambda: called.append("states"),
+    )
+    web.HistoryPage._release_activity_subscriptions(page)
+    assert sorted(called) == ["activity", "states"]
+    assert page._activity_subscribed is False
+    assert page._states_subscribed is False
+    assert "_unsub_activity" not in page.__dict__
+
+
+def test_subscribe_returns_unsubscribe_handle():
+    from app.core.conversation import activity_feed
+    from app.plugins.capabilities.providers import ui_core
+
+    received = []
+    api = ui_core._conversation_activity(
+        None,
+        SimpleNamespace(plugin="test-sub", registry=SimpleNamespace(track_subscription=lambda *a, **k: None)),
+    )
+    handle = api["subscribe"](received.append)
+    assert callable(handle)
+    try:
+        activity_feed.activity_bus.publish(activity_feed.EV_CONVERSATION_ACTIVITY, x=1)
+        assert len(received) == 1
+        handle()
+        activity_feed.activity_bus.publish(activity_feed.EV_CONVERSATION_ACTIVITY, x=2)
+        assert len(received) == 1, "退订后不再收到活动事件"
+    finally:
+        handle()
+
+
+def test_view_pending_state_and_projection_reuse_contract():
+    ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    assert "flushPendingState();" in js
+    assert "pendingState.unreadRows[id]" in js
+    assert "const prevByKey = new Map();" in js
+    assert "sameTreeItem(prev, item) ? prev : item" in js

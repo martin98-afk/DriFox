@@ -63,7 +63,21 @@ class WebUIBridge(QObject):
     # ── Python → JS ───────────────────────────────────────
 
     def emit(self, event: str, payload: Any = None) -> None:
-        """推一条事件；同轮次内同名事件只保留最后一份"""
+        """推一条事件；同轮次内同名事件只保留最后一份。
+
+        state（增量补丁）例外：按子字典（rows/members/unreadRows/…）合并，
+        同轮多条 patch 不会互相覆盖丢更新。
+        """
+        if event == "state" and isinstance(payload, dict):
+            prev = self._queue.get("state")
+            if isinstance(prev, dict):
+                merged: dict[str, Any] = {**prev}
+                for key, value in payload.items():
+                    if isinstance(value, dict) and isinstance(prev.get(key), dict):
+                        merged[key] = {**prev[key], **value}
+                    else:
+                        merged[key] = value
+                payload = merged
         self._queue[event] = payload
         if self._ready:
             self._flush.start()

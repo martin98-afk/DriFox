@@ -69,11 +69,19 @@ def test_extras_table_created(store):
     assert ok and rows, "session_msg_extras 表应自动创建"
 
 
-def test_extras_index_created(store):
+def test_extras_query_uses_primary_key_index(store):
+    """(session_id, msg_idx) 查询由主键自动索引覆盖，不再建冗余 idx_msg_extras_session。"""
     ok, rows = store._db.execute_sql(
         "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_msg_extras_session'"
     )
-    assert ok and rows, "idx_msg_extras_session 索引应自动创建"
+    assert ok and not rows, "冗余索引 idx_msg_extras_session 不应再创建"
+    plan = store._db._conn.execute(
+        "EXPLAIN QUERY PLAN SELECT msg_idx, field, value FROM session_msg_extras "
+        "WHERE session_id=? AND msg_idx IN (?, ?)",
+        ("s", 1, 2),
+    ).fetchall()
+    detail = " ".join(str(row[-1]) for row in plan)
+    assert "sqlite_autoindex_session_msg_extras_1" in detail, detail
 
 
 def test_extras_table_schema(store):

@@ -26396,8 +26396,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._response_start_time is not None:
             # 🛡️ 用卡片快照（本轮真实配置）而非此刻窗口状态，防流式期间切换模型导致归属错乱
             _round_model, _round_cfg = self._round_model_snapshot()
-            for msg in self._reply_messages(messages):
-                if "elapsed" not in msg:
+            # elapsed 只写本轮最新一条 assistant（_reply_messages 倒序，index 0 最新）：
+            # 展示端按 batch 最后一条带 elapsed 的消息取值；逐条回填会让整轮 assistant
+            # 每次保存都生成新 digest，导致 session_message_objects 重复写入（写入放大）。
+            for index, msg in enumerate(self._reply_messages(messages)):
+                if index == 0 and "elapsed" not in msg:
                     msg["elapsed"] = round(time.time() - self._response_start_time, 1)
                 if not msg.get("config_id") and _round_cfg:
                     msg["config_id"] = _round_cfg
@@ -26456,8 +26459,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if session and session.messages:
                 # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
                 _round_model, _round_cfg = self._round_model_snapshot()
-                for msg in self._reply_messages(session.messages):
-                    if "elapsed" not in msg:
+                for index, msg in enumerate(self._reply_messages(session.messages)):
+                    if index == 0 and "elapsed" not in msg:
                         msg["elapsed"] = round(elapsed, 1)
                     if not msg.get("config_id") and _round_cfg:
                         msg["config_id"] = _round_cfg
@@ -30290,8 +30293,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
         _round_model, _round_cfg = self._round_model_snapshot()
-        for msg in self._reply_messages(session.messages):
-            if "elapsed" not in msg:
+        for index, msg in enumerate(self._reply_messages(session.messages)):
+            if index == 0 and "elapsed" not in msg:
                 msg["elapsed"] = round(self._stop_elapsed, 1)
             if not msg.get("config_id") and _round_cfg:
                 msg["config_id"] = _round_cfg

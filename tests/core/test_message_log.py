@@ -434,3 +434,87 @@ def test_lazy_light_assistant_message_survives_consolidate_and_save(store):
     reopened = repo.get_full_messages("lazy")
     assert len(reopened) == len(msgs) + 1
     assert any(m.get("reasoning_content") == "只有思考" for m in reopened)
+
+
+def test_compact_session_keeps_recent_versions_and_reclaims_orphans(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    record = {"session_id": "compact", "messages": [{"role": "user", "content": "v0"}]}
+    assert repo.save(record)
+    for i in range(1, 8):
+        record["messages"] = [{"role": "user", "content": f"v{i}"}]
+        assert repo.save(record)
+    assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='compact'").fetchone()[0] == 8
+    assert conn.execute("SELECT count(*) FROM session_message_objects WHERE session_id='compact'").fetchone()[0] == 8
+
+    with store._db.atomic_write() as tx:
+        deleted = message_log.compact_session(tx, "compact", 8, keep=4)
+
+    assert deleted == 4
+    assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='compact'").fetchone()[0] == 4
+    assert [
+        r[0]
+        for r in conn.execute("SELECT revision FROM session_message_events WHERE session_id='compact' ORDER BY revision")
+    ] == [1, 2, 3, 4]
+    assert message_log.revision(conn.execute("SELECT messages FROM sessions WHERE session_id='compact'").fetchone()[0]) == 4
+    assert [m["content"] for m in repo.get_full_messages("compact")] == ["v7"]
+
+    # 压缩后继续保存：从新 head 追加，读回一致
+    record["messages"] = [{"role": "user", "content": "v8"}]
+    assert repo.save(record)
+    assert message_log.revision(conn.execute("SELECT messages FROM sessions WHERE session_id='compact'").fetchone()[0]) == 5
+    assert [m["content"] for m in repo.get_full_messages("compact")] == ["v8"]
+
+
+def test_compact_session_renumbers_stream_parts(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    record = {"session_id": "cpart", "messages": [{"role": "user", "content": "q0"}]}
+    assert repo.save(record)
+    for i in range(1, 6):
+        record["messages"] = [{"role": "user", "content": f"q{i}"}]
+        assert repo.save(record)
+    assert store.append_stream_part("cpart", "content", "半截", "", "")
+    with store._db.atomic_write() as tx:
+        message_log.compact_session(tx, "cpart", 6, keep=4)
+
+    head = message_log.revision(conn.execute("SELECT messages FROM sessions WHERE session_id='cpart'").fetchone()[0])
+    assert head == 4
+    assert [r[0] for r in conn.execute("SELECT revision FROM session_stream_parts WHERE session_id='cpart'")] == [4]
+    got = repo.get("cpart")["messages"]
+    assert got[-1]["_partial"] and got[-1]["content"] == "半截"
+
+
+def test_compact_all_is_idempotent(store):
+    repo = store.session_repo
+    for sid in ("a", "b"):
+        for i in range(6):
+            assert repo.save({"session_id": sid, "messages": [{"role": "user", "content": f"{sid}-{i}"}]})
+    with store._db.atomic_write() as tx:
+        first = message_log.compact_all(tx, keep=4)
+        second = message_log.compact_all(tx, keep=4)
+    assert first["sessions"] == 2 and first["deleted_objects"] == 4
+    assert second["deleted_objects"] == 0
+    assert repo.get_full_messages("a")[-1]["content"] == "a-5"
+
+
+def test_compact_message_log_once_marks_version_and_page_size(store):
+    repo = store.session_repo
+    for i in range(8):
+        assert repo.save({"session_id": "once", "messages": [{"role": "user", "content": f"m{i}"}]})
+    db_path = store._db_path
+    # 迁移只在启动同步段（无其他连接）执行：关掉主连接后模拟
+    store.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA user_version=0")
+        conn.commit()
+        store._compact_message_log_once(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='once'").fetchone()[0] == 4
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 16384
+        # 再次调用直接跳过（幂等）
+        store._compact_message_log_once(conn)
+        assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='once'").fetchone()[0] == 4
+    finally:
+        conn.close()

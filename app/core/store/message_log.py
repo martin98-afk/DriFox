@@ -67,7 +67,6 @@ def stable_message_id(index: int, message_digest: bytes) -> str:
     """Return a transcript-occurrence ID that remains distinct for duplicates."""
     return f"{index}:{message_digest.hex()}"
 
-
 def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
     refs: list[bytes] = []
     count = 0
@@ -271,3 +270,91 @@ def read_message_window(
         "next_before_index": start if start > 0 else None,
         "message_count": len(refs),
     }
+
+
+def compact_session(conn: Connection, sid: str, head: int, keep: int = 4) -> int:
+    """把会话日志压缩为最近 keep 个版本，并回收不再被引用的对象。
+
+    - 事件重编号为 1..n（n <= keep，首条为完整快照），sessions.messages 同步到新 head；
+    - 保留最近 keep 个版本引用过的全部对象（覆盖 UI 撤销恢复所需的 _x_ref）；
+    - 流式片段只保留当前版本的未完成回复并重编号。
+
+    返回删除的对象行数。调用方负责事务。
+    """
+    if keep < 1:
+        raise ValueError("keep must be positive")
+    if not head:
+        return 0
+    events = conn.execute(
+        """SELECT revision, position, removed, refs FROM session_message_events
+           WHERE session_id=? AND revision<=? ORDER BY revision""",
+        (sid, head),
+    ).fetchall()
+    if not events:
+        raise ValueError("消息事件缺失")
+    refs: list[bytes] = []
+    tail_states: list[list[bytes]] = []
+    for index, (rev, pos, removed, data) in enumerate(events):
+        if rev != index + 1 or pos < 0 or removed < 0 or pos + removed > len(refs) or len(data) % DIGEST_SIZE:
+            raise ValueError("消息事件序号或区间损坏")
+        refs[pos : pos + removed] = [data[i : i + DIGEST_SIZE] for i in range(0, len(data), DIGEST_SIZE)]
+        tail_states.append(list(refs))
+        if len(tail_states) > keep:
+            tail_states.pop(0)
+    if len(events) != head:
+        raise ValueError("消息事件缺失")
+
+    if len(events) > keep:
+        new_head = len(tail_states)
+        conn.execute("DELETE FROM session_message_events WHERE session_id=?", (sid,))
+        conn.execute(
+            "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,1,0,0,?)",
+            (sid, b"".join(tail_states[0])),
+        )
+        for offset, (_rev, pos, removed, data) in enumerate(events[len(events) - keep + 1 :], start=2):
+            conn.execute(
+                "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
+                (sid, offset, pos, removed, data),
+            )
+        conn.execute(
+            "UPDATE sessions SET messages=? WHERE session_id=?",
+            (f"{PREFIX}{new_head}".encode("ascii"), sid),
+        )
+        conn.execute(
+            "UPDATE session_stream_parts SET revision=? WHERE session_id=? AND revision=?",
+            (new_head, sid, head),
+        )
+        conn.execute(
+            "DELETE FROM session_stream_parts WHERE session_id=? AND revision<>?",
+            (sid, new_head),
+        )
+
+    keep_set: set[bytes] = set()
+    for state in tail_states:
+        keep_set.update(state)
+    existing = [
+        row[0] for row in conn.execute("SELECT digest FROM session_message_objects WHERE session_id=?", (sid,))
+    ]
+    orphans = [digest for digest in existing if digest not in keep_set]
+    for start in range(0, len(orphans), 400):
+        chunk = orphans[start : start + 400]
+        placeholders = ",".join("?" * len(chunk))
+        conn.execute(
+            f"DELETE FROM session_message_objects WHERE session_id=? AND digest IN ({placeholders})",
+            (sid, *chunk),
+        )
+    return len(orphans)
+
+
+def compact_all(conn: Connection, keep: int = 4) -> dict:
+    """压缩库内全部 message_log 会话（调用方负责事务）。"""
+    processed = 0
+    deleted = 0
+    for row in conn.execute("SELECT session_id, messages FROM sessions").fetchall():
+        sid = row[0]
+        head = revision(row[1])
+        if not head:
+            continue
+        deleted += compact_session(conn, sid, head, keep)
+        processed += 1
+    return {"sessions": processed, "deleted_objects": deleted}

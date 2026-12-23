@@ -43,6 +43,9 @@ let visualRevision = 0;
 let scrollTimer = null;
 let stateRowById = new Map();
 let stateMemberById = new Map();
+// 状态补丁先到、对应行还没进 state.rows（新会话 / 切 tab 瞬间）时暂存，
+// 下一次 apply(data) 重建索引后重放，避免 patch 静默丢失。
+const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
 const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onInput: value => {
     query = value.trim().toLowerCase();
     contentHits = new Map();
@@ -371,6 +374,7 @@ function apply(data) {
         renderedFootTab = state.tab;
     }
     draw();
+    flushPendingState();
 }
 
 function switchTab(tab) {
@@ -635,20 +639,24 @@ function draw() {
         if (rows.length === 1) rows.push({id:'none', kind:'empty', title: query ? '没有匹配的会话' : '暂无归档会话'});
     }
     const height = rowHeight();
-    // 展开/新增行做展开动画：已有行原地不动；切页签/筛选/搜索或首屏不播，
-    // 避免整表几十行一起做高度动画（Servo 逐帧整幅重绘会卡）。
-    const previousKeys = new Set(list.items.map(rowKey));
+    // 投影对象复用：与上一轮同 key 且内容深相等的行直接沿用旧对象，让 kit.list 的
+    // equal 走引用快路径（a===b），省掉每轮全量深比较与对象分配。
+    const prevByKey = new Map();
+    for (const it of list.items) prevByKey.set(rowKey(it), it);
+    const reused = rows.map(item => {
+        const prev = prevByKey.get(rowKey(item));
+        return prev && prev.entering == null && prev.exiting == null && sameTreeItem(prev, item) ? prev : item;
+    });
+    // 展开/新增行做透明度入场：已有行原地不动；切页签/筛选/搜索或首屏不播。
+    const previousKeys = new Set(prevByKey.keys());
     const context = [state.tab, query, state.filter, prefs.layout].join('\u0001');
     const animateEnter = previousKeys.size > 0 && context === drawContext;
     drawContext = context;
     const shown = animateEnter
-        ? rows.map(item => (item.entering != null || item.exiting || previousKeys.has(rowKey(item))
+        ? reused.map(item => (item.entering != null || item.exiting || previousKeys.has(rowKey(item))
             ? item : {...item, entering: true}))
-        : rows;
+        : reused;
     list.update(shown, height);
-    // 高度过渡期间（展开/折叠 entering/exiting）getBoundingClientRect 是中间帧，
-    // 覆盖层若此刻取坐标会停在偏上处：先回退 Web 静态点，过渡结束再重报。
-    if (!list.isVirtual() && shown.some(item => item.entering || item.exiting)) beginRunStateAnimate();
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
     if (appliedQuery !== query) {
         appliedQuery = query;
@@ -666,7 +674,6 @@ let runStateOverlaySig = '';
 let runStateOverlayTimer = 0;
 let runStateScrollTimer = 0;
 let runStateScrollEpoch = 0;
-let runStateAnimTimer = 0;
 function runStateOverlayItems() {
     const viewportH = window.innerHeight || 0;
     const out = [];
@@ -683,24 +690,6 @@ function runStateOverlayItems() {
         });
     }
     return out;
-}
-// 行高度过渡期间（非虚拟列表的展开/折叠 entering/exiting）：getBoundingClientRect
-// 量到的是过渡中间帧，上报后覆盖层圆点会停在偏上处（动画结束无人重测）。过渡期间
-// 回退 Web 静态点并清空覆盖层，动画结束后按最终布局重新上报。
-const ROW_ANIM_MS = 260;  // 覆盖 CSS 160/140ms 动画 + 首帧布局延迟余量
-function beginRunStateAnimate() {
-    host.classList.add('run-state-animating');
-    if (runStateOverlaySig !== '[]') {
-        runStateOverlaySig = '[]';
-        drifox.rpc('run_state_rects', {items: []}).catch(() => { runStateOverlaySig = ''; });
-    }
-    window.clearTimeout(runStateAnimTimer);
-    runStateAnimTimer = window.setTimeout(() => {
-        runStateAnimTimer = 0;
-        host.classList.remove('run-state-animating');
-        runStateOverlaySig = '';
-        scheduleRunStateOverlay();
-    }, ROW_ANIM_MS);
 }
 // 滚动期间状态圆点回退到 Web 静态点：Qt 覆盖层靠 JS 上报坐标，RPC 往返追不上
 // Servo 的滚动帧（圆点会滑/掉队）；滚动中先让 CSS 静态点随内容走，停手 160ms
@@ -722,12 +711,6 @@ function beginRunStateScroll() {
 }
 function endRunStateScroll() {
     if (!host.classList.contains('run-state-scrolling')) return;
-    if (host.classList.contains('run-state-animating')) {
-        // 高度过渡中坐标是中间帧：撤掉滚动标记即可（静态点样式仍由 animating 接管），
-        // 由 beginRunStateAnimate 的结束定时器重新上报
-        host.classList.remove('run-state-scrolling');
-        return;
-    }
     const epoch = runStateScrollEpoch;
     const items = runStateOverlayItems();
     runStateOverlaySig = JSON.stringify(items);
@@ -740,14 +723,12 @@ function endRunStateScroll() {
     });
 }
 function scheduleRunStateOverlay() {
-    if (runStateOverlayTimer || host.classList.contains('run-state-scrolling')
-        || host.classList.contains('run-state-animating')) return;
+    if (runStateOverlayTimer || host.classList.contains('run-state-scrolling')) return;
     runStateOverlayTimer = window.setTimeout(syncRunStateOverlay, 0);
 }
 function syncRunStateOverlay() {
     runStateOverlayTimer = 0;
-    if (host.classList.contains('run-state-scrolling')
-        || host.classList.contains('run-state-animating')) return;
+    if (host.classList.contains('run-state-scrolling')) return;
     const items = runStateOverlayItems();
     const sig = JSON.stringify(items);
     if (sig === runStateOverlaySig) return;
@@ -866,7 +847,10 @@ function updateRow(node, item) {
 
 function renderRow(node, item) {
     const prev = node._item;
-    if (prev && node._parts && !item.entering && !item.exiting && !prev.entering && !prev.exiting &&
+    // entering 状态一致（都在进入态或都不是）时走增量更新：状态 patch 不重建正在
+    // 淡入的行（重建会重播动画），只在 entering 翻转时全量重绘换 class。
+    if (prev && node._parts && !item.exiting && !prev.exiting &&
+        !!item.entering === !!prev.entering &&
         prev.kind === item.kind && rowShape(prev) === rowShape(item) && updateRow(node, item)) {
         return;
     }
@@ -1366,6 +1350,17 @@ function chatMenu(anchor,item) {
 }
 
 drifox.on('data',apply);
+function hasPendingState() {
+    return Object.keys(pendingState.rows).length > 0 || Object.keys(pendingState.members).length > 0
+        || Object.keys(pendingState.unreadRows).length > 0 || Object.keys(pendingState.unreadMembers).length > 0;
+}
+function flushPendingState() {
+    if (!hasPendingState()) return;
+    const patch = {rows:{...pendingState.rows}, members:{...pendingState.members},
+        unreadRows:{...pendingState.unreadRows}, unreadMembers:{...pendingState.unreadMembers}};
+    for (const key in pendingState) pendingState[key] = {};
+    applyStatePatch(patch);
+}
 // 运行状态/未读增量：Python 侧只推变化的行/成员。这里只替换受影响投影项，
 // kit.list 增量 updateRow 就地改徽标/圆点，不重算 treeRows、不重建 DOM。
 function applyStatePatch(payload) {
@@ -1376,19 +1371,27 @@ function applyStatePatch(payload) {
     const unreadMembers = payload.unreadMembers || {};
     for (const id in rowStates) {
         const row = stateRowById.get(id);
-        if (row && row.state !== rowStates[id]) row.state = rowStates[id];
+        if (!row) { pendingState.rows[id] = rowStates[id]; continue; }
+        delete pendingState.rows[id];
+        if (row.state !== rowStates[id]) row.state = rowStates[id];
     }
     for (const id in memberStates) {
         const member = stateMemberById.get(id);
-        if (member && member.state !== memberStates[id]) member.state = memberStates[id];
+        if (!member) { pendingState.members[id] = memberStates[id]; continue; }
+        delete pendingState.members[id];
+        if (member.state !== memberStates[id]) member.state = memberStates[id];
     }
     for (const id in unreadRows) {
         const row = stateRowById.get(id);
-        if (row && !!row.unread !== !!unreadRows[id]) row.unread = !!unreadRows[id];
+        if (!row) { pendingState.unreadRows[id] = !!unreadRows[id]; continue; }
+        delete pendingState.unreadRows[id];
+        if (!!row.unread !== !!unreadRows[id]) row.unread = !!unreadRows[id];
     }
     for (const id in unreadMembers) {
         const member = stateMemberById.get(id);
-        if (member && !!member.unread !== !!unreadMembers[id]) member.unread = !!unreadMembers[id];
+        if (!member) { pendingState.unreadMembers[id] = !!unreadMembers[id]; continue; }
+        delete pendingState.unreadMembers[id];
+        if (!!member.unread !== !!unreadMembers[id]) member.unread = !!unreadMembers[id];
     }
     const stateChanged = Object.keys(rowStates).length > 0 || Object.keys(memberStates).length > 0;
     const countsByProject = stateChanged ? projectStateCounts() : null;
