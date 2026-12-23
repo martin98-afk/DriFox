@@ -460,3 +460,60 @@ def test_workbench_drag_width_is_global_preference(tm_window, add_chat, qtbot):
     assert tm_window._wb_overlay._target_w == tm_window._wb_width_memory
     tm_window.set_workbench_visible(True, animate=False)
     assert abs(splitter.sizes()[2] - narrow) <= 1
+
+
+class TestPreviewOpenTabDoesNotExpand:
+    """悬浮预览态下开新页签（浏览器 / 文件树）不得把预览顶成常驻展开。
+
+    预览不是「打开」（is_workbench_visible() 恒 False）；旧逻辑在
+    open_workbench_tab / 插件动态页签 / 右侧卡片页签里只判 is_workbench_visible()
+    → 调 set_workbench_visible(True) 把浮层预览顶成常驻展开。判定改用
+    is_workbench_shown()（常驻展开或预览浮层）。
+    """
+
+    @staticmethod
+    def _enter_preview(tm_window):
+        tm_window.titleBar.workbench_hover_changed.emit(True)
+        tm_window._wb_preview_ctrl._show_timer.timeout.emit()
+        assert tm_window._wb_in_preview is True
+        tm_window._wb_overlay._slide.stop()
+
+    def test_open_workbench_tab_keeps_preview(self, tm_window, monkeypatch):
+        self._enter_preview(tm_window)
+        calls = []
+        monkeypatch.setattr(tm_window, "set_workbench_visible", lambda *a, **k: calls.append((a, k)))
+        monkeypatch.setattr(tm_window, "refresh_workbench", lambda *a, **k: None)
+        opened = []
+        monkeypatch.setattr(
+            tm_window.workbench_panel,
+            "open_plugin_page",
+            lambda page_id, activate=True: opened.append((page_id, activate)) or True,
+        )
+
+        assert tm_window.open_workbench_tab("file-tree") is True
+        assert opened == [("file-tree", True)]
+        assert calls == [], "悬浮预览已算显示，不应再调 set_workbench_visible(True)"
+        assert tm_window._wb_in_preview is True
+        assert tm_window._workbench_frame.parent() is tm_window._wb_overlay
+
+    def test_plugin_tab_open_keeps_preview(self, tm_window, monkeypatch):
+        from PyQt5.QtWidgets import QWidget
+
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        self._enter_preview(tm_window)
+        calls = []
+        monkeypatch.setattr(tm_window, "set_workbench_visible", lambda *a, **k: calls.append((a, k)))
+        reg = UIPluginRegistry.get_instance()
+        widget = QWidget()
+        try:
+            ok = reg.open_workbench_plugin_tab("probe-preview", "p1", "文件预览", widget, activate=True)
+            key = reg._plugin_tab_key("probe-preview", "p1")
+            assert ok is True
+            assert tm_window.workbench_panel.has_card_tab(key)
+            assert calls == [], "悬浮预览已算显示，不应再调 set_workbench_visible(True)"
+            assert tm_window._wb_in_preview is True
+            assert tm_window.is_workbench_visible() is False
+            assert tm_window._workbench_frame.parent() is tm_window._wb_overlay
+        finally:
+            reg.close_workbench_plugin_tab("probe-preview", "p1")

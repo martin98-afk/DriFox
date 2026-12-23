@@ -4090,10 +4090,16 @@ class UIPluginRegistry:
                 except Exception:
                     pass
         # 工作台隐藏时自动展开（否则用户点插件按钮无可见反馈）；
-        # 投影恢复路径（auto_expand=False）不抢焦点也不强开面板
+        # 投影恢复路径（auto_expand=False）不抢焦点也不强开面板。
+        # 悬浮预览浮层算作已显示（is_workbench_shown），不让自动展开顶掉预览
         if auto_expand:
             try:
-                if not host.is_workbench_visible():
+                shown_fn = getattr(host, "is_workbench_shown", None)
+                if callable(shown_fn):
+                    shown = bool(shown_fn())
+                else:
+                    shown = bool(host.is_workbench_visible())
+                if not shown:
                     host.set_workbench_visible(True)
             except Exception:
                 pass
@@ -4204,7 +4210,11 @@ class UIPluginRegistry:
             return True
 
     def _show_workbench_for_plugin_tab(self):
-        """取全局工作台面板并按需展开（无 Tab 宿主返回 None）"""
+        """取全局工作台面板并按需展开（无 Tab 宿主返回 None）
+
+        预览浮层算作已显示（``is_workbench_shown``）：悬浮预览里点浏览器、
+        文件树开新页签时保持预览态，不把浮层顶成常驻展开。
+        """
         try:
             from app.widgets.tab_manager_window import TabManagerWindow
 
@@ -4217,7 +4227,14 @@ class UIPluginRegistry:
         if panel is None:
             return None
         try:
-            if hasattr(tm, "is_workbench_visible") and not tm.is_workbench_visible():
+            shown_fn = getattr(tm, "is_workbench_shown", None)
+            if callable(shown_fn):
+                shown = bool(shown_fn())
+            elif hasattr(tm, "is_workbench_visible"):
+                shown = bool(tm.is_workbench_visible())
+            else:
+                shown = True
+            if not shown:
                 tm.set_workbench_visible(True, auto=True)
         except Exception:
             pass

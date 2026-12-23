@@ -1985,6 +1985,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         frame = getattr(self, "_workbench_frame", None)
         return bool(frame is not None and frame.isVisible())
 
+    def is_workbench_previewing(self) -> bool:
+        """工作台是否处于 hover 悬浮预览（浮层显示中，未常驻展开）。"""
+        return bool(getattr(self, "_wb_in_preview", False))
+
+    def is_workbench_shown(self) -> bool:
+        """工作台当前是否正对用户显示：常驻展开或 hover 悬浮预览浮层。
+
+        「确保工作台可见 / 打开页签」类路径以本方法判断是否还需
+        ``set_workbench_visible(True)``：预览态下 ``is_workbench_visible()``
+        恒为 False（预览不写显隐记忆），再调 True 会把浮层预览顶成常驻展开
+        （悬浮预览里点浏览器 / 文件树开新页签时侧栏自动弹出的根因）。
+        """
+        return self.is_workbench_visible() or self.is_workbench_previewing()
+
     # ── 工作台撑满（标题栏扩展按钮）──
 
     def is_workbench_fullscreen(self) -> bool:
@@ -2773,7 +2787,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         panel = getattr(self, "workbench_panel", None)
         if panel is None:
             return False
-        if not self.is_workbench_visible():
+        if not self.is_workbench_shown():
             self.set_workbench_visible(True)
         # 同步注册表（含首开尚未 reconcile 的情形）并按窗口记忆定页；
         # 随后 open_plugin_page 对未打开的插件页会直接加载到当前开始页。
