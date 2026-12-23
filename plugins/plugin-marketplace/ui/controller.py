@@ -20,6 +20,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -293,6 +294,36 @@ def _is_dark() -> bool:
         return True
 
 
+_ICON_MAX_BYTES = 64 * 1024
+_ICON_SVG_MAX_BYTES = 256 * 1024
+_ICON_MAX_EDGE = 128
+
+
+def _shrink_icon_bitmap(raw: bytes) -> bytes:
+    """把超大位图缩放到卡片所需分辨率以内，避免整图 base64 下发"""
+    try:
+        from PyQt5.QtCore import QBuffer, QByteArray, Qt
+        from PyQt5.QtGui import QImage
+    except ImportError:
+        return b""
+    img = QImage.fromData(raw)
+    if img.isNull():
+        return b""
+    edge = _ICON_MAX_EDGE
+    while edge >= 16:
+        scaled = img.scaled(edge, edge, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QBuffer.WriteOnly)
+        ok = scaled.save(buf, "PNG")
+        buf.close()
+        out = bytes(ba)
+        if ok and out and len(out) <= _ICON_MAX_BYTES:
+            return out
+        edge = int(edge * 0.75)
+    return b""
+
+
 def _icon_data_uri(path: Optional[Path]) -> str:
     if path is None:
         return ""
@@ -300,11 +331,20 @@ def _icon_data_uri(path: Optional[Path]) -> str:
         if not path.is_file():
             return ""
         raw = path.read_bytes()
-        if not raw or len(raw) > 64 * 1024:
+        if not raw:
             return ""
+        is_svg = path.suffix.lower() == ".svg"
         mime = mimetypes.guess_type(path.name)[0] or ""
-        if path.suffix.lower() == ".svg" or not mime:
-            mime = "image/svg+xml" if path.suffix.lower() == ".svg" else "image/png"
+        if is_svg or not mime:
+            mime = "image/svg+xml" if is_svg else "image/png"
+        limit = _ICON_SVG_MAX_BYTES if is_svg else _ICON_MAX_BYTES
+        if len(raw) > limit:
+            if is_svg:
+                return ""
+            raw = _shrink_icon_bitmap(raw)
+            if not raw:
+                return ""
+            mime = "image/png"
         return "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
     except OSError:
         return ""
@@ -315,33 +355,41 @@ def _resolve_local_icon(plugin_dir: Optional[Path], manifest: Optional[dict], da
         return None
     raw = (manifest or {}).get("icon")
     theme = "dark" if dark else "light"
+    fallback_theme = "light" if dark else "dark"
     if not raw:
         themed = ("icon_dark.svg", "icon_dark.png") if dark else ("icon.svg", "icon.png")
-        for rel in themed + _ASSETS_ICON_CANDIDATES + ("icon.svg",):
+        for rel in themed + _ASSETS_ICON_CANDIDATES + ("icon.svg", "icon.png"):
             p = plugin_dir / rel
             if p.is_file():
                 return p
         return None
     if isinstance(raw, str):
-        p = plugin_dir / raw
-        return p if p.is_file() else None
-    if isinstance(raw, dict):
-        rel = raw.get(theme) or raw.get("light", "")
+        rels = [raw]
+    elif isinstance(raw, dict):
+        rels = [raw.get(theme) or "", raw.get(fallback_theme) or ""]
+    else:
+        return None
+    for rel in rels:
         if rel:
             p = plugin_dir / rel
-            return p if p.is_file() else None
+            if p.is_file():
+                return p
     return None
 
 
 def _resolve_cached_remote_icon(name: str, meta: dict, dark: bool) -> Optional[Path]:
-    theme = "dark" if dark else "light"
     try:
         urls = resolve_remote_icon_urls(meta)
         if not urls:
             return None
-        from ._squircle_avatar import _cache_hit
+        from . import _squircle_avatar as avatar_mod
 
-        return _cache_hit(name, theme)
+        themes = ("dark", "light") if dark else ("light", "dark")
+        for theme in themes:
+            hit = avatar_mod._cache_hit(name, theme)
+            if hit is not None:
+                return hit
+        return None
     except Exception:
         return None
 
@@ -423,6 +471,7 @@ class _Emitter(QObject):
     depsDone = pyqtSignal(str, object)
     downloadsFetched = pyqtSignal(object)
     reviewFetched = pyqtSignal(str, str, object, str)  # key, name, manifest, err
+    iconsFetched = pyqtSignal(str, str)  # name, theme
 
 
 # ── 控制器 ──────────────────────────────────────────────────
@@ -455,6 +504,7 @@ class MarketplaceController(QObject):
         self._emitter.depsDone.connect(self._on_deps_done)
         self._emitter.downloadsFetched.connect(self._on_downloads_fetched)
         self._emitter.reviewFetched.connect(self._on_review_fetched)
+        self._emitter.iconsFetched.connect(self._on_icons_fetched)
 
         # 数据
         self._plugin_data: list = []
@@ -517,6 +567,9 @@ class MarketplaceController(QObject):
         self._check_thread = None
         self._diagnostics_busy: bool = False
         self._icon_cache: dict = {}
+        self._icons_fetching: set = set()
+        self._icons_failed: set = set()
+        self._icon_flush_timer: Optional[QTimer] = None
         self._local_path_cache: dict = {}
         self._dl_fetch_thread = None
         self._dl_fetch_pending: list = []
@@ -2145,6 +2198,86 @@ class MarketplaceController(QObject):
             reason = ver_reason
         return plat_ok, reason
 
+    def _kickoff_icons(self, plugins: list) -> None:
+        """为缺少本地/缓存图标的可见插件后台拉取远程图标（按主题）"""
+        from . import _squircle_avatar as avatar_mod
+        from ._squircle_avatar import _ICON_CACHE_EXTS
+
+        dark = _is_dark()
+        theme = "dark" if dark else "light"
+        tasks = []
+        for p in plugins or []:
+            name = p.get("name", "") or ""
+            if not name:
+                continue
+            local_path = self._local_path(name)
+            if local_path is not None and _resolve_local_icon(local_path, p, dark) is not None:
+                continue
+            if any(avatar_mod._cache_hit(name, t) is not None for t in (("dark", "light") if dark else ("light", "dark"))):
+                continue
+            urls = resolve_remote_icon_urls(p)
+            if not urls:
+                continue
+            candidates = urls.get(theme) or urls.get("light", [])
+            if isinstance(candidates, str):
+                candidates = [candidates]
+            candidates = [u for u in candidates if u]
+            if not candidates:
+                continue
+            key = (name, theme)
+            if key in self._icons_fetching or key in self._icons_failed:
+                continue
+            self._icons_fetching.add(key)
+            tasks.append((name, theme, candidates))
+        for name, theme, candidates in tasks:
+            threading.Thread(
+                target=self._fetch_icon_worker,
+                args=(name, theme, candidates),
+                daemon=True,
+                name=f"marketplace-icon-{name}",
+            ).start()
+
+    def _fetch_icon_worker(self, name: str, theme: str, candidates: list) -> None:
+        """按候选 URL + 代理配置拉取图标并写缓存"""
+        from . import _squircle_avatar as avatar_mod
+
+        mgr = get_marketplace_manager()
+        for url in candidates:
+            try:
+                resp = mgr._http_get(url, timeout=8, follow_redirects=True)
+                data = resp.content
+                if not data:
+                    continue
+                ext = Path(urlparse(url).path).suffix.lower()
+                if ext not in _ICON_CACHE_EXTS:
+                    ext = ".svg"
+                cache = avatar_mod._icon_cache_dir() / f"{name}__{theme}{ext}"
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(data)
+                self._emitter.iconsFetched.emit(name, theme)
+                return
+            except Exception:  # noqa: BLE001
+                continue
+        self._icons_failed.add((name, theme))
+
+    def _on_icons_fetched(self, name: str, theme: str) -> None:
+        """合并短时间内到达的图标下载，避免逐张全量重推快照"""
+        self._icons_fetching.discard((name, theme))
+        for key in list(self._icons_fetching):
+            if key[0] == name:
+                self._icons_fetching.discard(key)
+        self._icon_cache.clear()
+        if self._icon_flush_timer is None:
+            self._icon_flush_timer = QTimer(self)
+            self._icon_flush_timer.setSingleShot(True)
+            self._icon_flush_timer.setInterval(150)
+            self._icon_flush_timer.timeout.connect(self._flush_icon_update)
+        if not self._icon_flush_timer.isActive():
+            self._icon_flush_timer.start()
+
+    def _flush_icon_update(self) -> None:
+        self.changed.emit()
+
     def _icon_for(self, p: dict, name: str) -> str:
         dark = _is_dark()
         local_path = self._local_path(name)
@@ -2269,6 +2402,7 @@ class MarketplaceController(QObject):
             page = matched[:max(_PAGE_SIZE, self._page_limit)]
             payloads = [self._plugin_payload(p) for p in page]
             has_more = len(matched) > len(payloads)
+        self._kickoff_icons(view_plugins if featured else page)
         installed_count = sum(1 for p in view_plugins if p.get("name", "") in self._installed_set)
         updates = [
             p.get("name", "")
