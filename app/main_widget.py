@@ -8661,6 +8661,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # （仅改元数据不置脏会被切会话保存链跳过）
                 self._session_dirty = True
                 self._save_current_session_to_history()
+                # 空会话（无消息的团队成员会话等）被 _session_has_history_to_save
+                # 守卫跳过：按 session_id 定向更新已存在记录的 metadata，不新建空记录
+                if self._session_dirty and self.history_manager is not None:
+                    _sid = str(getattr(cur_session, "session_id", "") or "")
+                    if _sid and self.history_manager.update_session_by_id(
+                        _sid,
+                        list(getattr(cur_session, "messages", None) or []),
+                        metadata=self._persistable_session_metadata(cur_session),
+                    ):
+                        self._session_dirty = False
         except Exception:  # noqa: BLE001 - 记录失败不拦模型切换
             pass
         # 保存到全局配置（作为新窗口的默认值，不影响当前窗口实例）
