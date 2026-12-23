@@ -553,8 +553,11 @@ def test_start_entries_include_right_container_cards(panel, monkeypatch):
     class _FakeReg:
         def get_floating_cards(self):
             return {
-                "browser": SimpleNamespace(container="right", title="浏览器", plugin_name="system-browser"),
-                "leftcard": SimpleNamespace(container="left", title="左侧", plugin_name="x"),
+                "browser": SimpleNamespace(container="right", title="浏览器", plugin_name="system-browser", metadata={}),
+                "leftcard": SimpleNamespace(container="left", title="左侧", plugin_name="x", metadata={}),
+                "subagent": SimpleNamespace(
+                    container="right", title="子代理会话", plugin_name="system-subagent", metadata={"hide_sidebar": True}
+                ),
             }
 
         def get_region_entries(self, _region):

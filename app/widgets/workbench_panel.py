@@ -752,6 +752,9 @@ class WorkbenchPanel(QWidget):
         for card_id, info in (cards or {}).items():
             if getattr(info, "container", "") != "right":
                 continue
+            # 声明 hide_sidebar 的卡片不进开始页（仅经消息卡/命令唤出，如子代理会话）
+            if (getattr(info, "metadata", None) or {}).get("hide_sidebar"):
+                continue
             raw.append({
                 "key": "card:" + card_id,
                 "kind": "card",
