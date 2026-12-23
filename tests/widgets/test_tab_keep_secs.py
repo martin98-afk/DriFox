@@ -517,3 +517,67 @@ def test_apply_round_delta_falls_back_when_card_lags_snapshot():
     nxt = [{"role": "assistant", "content": "前半后半尾", "reasoning_content": ""}]
     assert _apply_round_delta_to_card(card, prev, nxt) is False
     card.update_content.assert_not_called()
+
+
+def test_running_placeholder_slot_kept_when_fresh_has_no_reply(win):
+    """发送后立刻切走再切回：fresh 还没有 partial（模型未输出），驻留的尾部空占位槽
+    与助手占位卡必须保留，不得当旧尾段销毁（否则 _current_assistant_card 悬垂）。"""
+    from types import SimpleNamespace
+
+    win._batch_placeholders = {}
+    win._batch_placeholder_overhead = {}
+    win._initial_visible_batch_count = 12
+    win._visible_batch_start = 0
+    win._visible_batch_end = 2
+    user_card = QWidget()
+    active_card = QWidget()
+    active_card.role = "assistant"
+    win.chat_layout.addWidget(user_card)
+    win.chat_layout.addWidget(active_card)
+    win._batch_cards = [[user_card], [active_card]]
+    win._message_batch = [[{"role": "user", "content": "q1", "params": {}}], []]
+    session = SimpleNamespace(session_id="s1", messages=[{"role": "user", "content": "q1"}])
+    win.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    win._build_user_prefix_cache = MagicMock()
+    win._refresh_all_cards_round_index = MagicMock()
+    win._render_message_to_card = MagicMock()
+
+    changed = win._reconcile_restored_kept_batches("s1", {"running": True, "active_card": active_card})
+    assert changed is False
+    assert not _is_deleted(active_card)
+    assert win.chat_layout.indexOf(active_card) >= 0, "助手占位卡被摘出布局"
+    assert win._batch_cards[1] == [active_card]
+    assert len(win._message_batch) == len(win._batch_cards)
+    win._render_message_to_card.assert_not_called()
+
+
+def test_running_placeholder_slots_kept_when_user_not_yet_in_session(win):
+    """发送时 user 消息尚未进 session.messages（尾部两个空占位槽）：
+    切回时 fresh 为空，占位槽与两张新卡都必须保留。"""
+    from types import SimpleNamespace
+
+    win._batch_placeholders = {}
+    win._batch_placeholder_overhead = {}
+    win._initial_visible_batch_count = 12
+    win._visible_batch_start = 0
+    win._visible_batch_end = 2
+    user_card = QWidget()
+    active_card = QWidget()
+    active_card.role = "assistant"
+    win.chat_layout.addWidget(user_card)
+    win.chat_layout.addWidget(active_card)
+    win._batch_cards = [[user_card], [active_card]]
+    win._message_batch = [[], []]
+    session = SimpleNamespace(session_id="s1", messages=[])
+    win.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    win._build_user_prefix_cache = MagicMock()
+    win._refresh_all_cards_round_index = MagicMock()
+    win._render_message_to_card = MagicMock()
+
+    changed = win._reconcile_restored_kept_batches("s1", {"running": True, "active_card": active_card})
+    assert changed is False
+    assert not _is_deleted(active_card)
+    assert win.chat_layout.indexOf(active_card) >= 0
+    assert win._batch_cards[1] == [active_card]
+    assert len(win._message_batch) == len(win._batch_cards)
+    win._render_message_to_card.assert_not_called()

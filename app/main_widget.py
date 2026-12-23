@@ -16516,6 +16516,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._build_user_prefix_cache()
                 self._node_batch_map_cache = None
                 return False
+            # 发送后立刻切走：_fix_new_card_message_index 为新卡追加了尾部空占位槽
+            # （[]），切回时后台还没产出 partial（或 user 消息尚未进 session.messages），
+            # fresh 比 old 短或尾部仍是空槽。占位槽里的助手卡就是当前流式卡，不能当
+            # 旧尾段销毁（否则 _current_assistant_card 悬垂，后续正文/工具回调全丢）。
+            tail_old = old[prefix:]
+            if tail_old and all(not batch for batch in tail_old):
+                active_card = kept.get("active_card")
+                if (
+                    active_card is not None
+                    and self._is_widget_alive(active_card)
+                    and str(getattr(active_card, "role", "") or "") == "assistant"
+                ):
+                    fresh_tail = fresh[prefix:]
+                    if len(fresh_tail) <= len(tail_old):
+                        self._message_batch = list(fresh) + [[] for _ in range(len(tail_old) - len(fresh_tail))]
+                        self._build_user_prefix_cache()
+                        self._node_batch_map_cache = None
+                        return False
         # 需要保留的前缀卡片/占位（其余布局项一律视为与当前消息不一致的旧尾段）
         preserved = set()
         for cards in self._batch_cards[:prefix]:
@@ -22603,7 +22621,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if pending_kept is not None:
                 held_card = pending_kept.get("active_card")
                 if held_card is not None and not _is_sip_deleted(held_card):
-                    card = held_card
+                    # 已被 reconcile 摘出布局的卡（deleteLater 尚未处理）不能当当前卡：
+                    # 否则 _current_assistant_card 悬垂，后续正文/工具回调全抛 RuntimeError。
+                    try:
+                        held_in_layout = self.chat_layout.indexOf(held_card) >= 0
+                    except Exception:  # noqa: BLE001 - 布局查询失败按仍在布局处理
+                        held_in_layout = True
+                    if held_in_layout:
+                        card = held_card
         if card is None or _is_sip_deleted(card):
             try:
                 card = self._append_assistant_message(scroll=True)

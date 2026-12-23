@@ -296,3 +296,19 @@ def test_ui_service_event_restores_when_ui_callback_missing():
     OpenAIChatToolWindow._on_ui_service_event(inst, "sess-1", {"type": "question_requested"})
 
     inst._restore_pending_interaction_ui.assert_called_once_with("sess-1")
+
+
+def test_resume_stream_ignores_held_card_removed_from_layout():
+    """驻留卡已被 reconcile 摘出布局（deleteLater 尚未处理）：不得把它设为当前流式卡。"""
+    inst, _runner = _make_stub([{"role": "user", "content": "hi"}])
+    held = MagicMock()
+    inst._pending_kept_restore = {"sid": "sess-held", "running": True, "active_card": held}
+    inst.chat_layout.indexOf.return_value = -1
+    placeholder = MagicMock()
+    inst._append_assistant_message.return_value = placeholder
+
+    ok = OpenAIChatToolWindow._resume_session_stream_ui(inst, "sess-held")
+
+    assert ok is True
+    assert inst._current_assistant_card is placeholder
+    placeholder.start_streaming_anim.assert_called_once()
