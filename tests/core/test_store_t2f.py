@@ -114,37 +114,26 @@ def test_a_lazy_backfill_full_materialization(repo):
 
 
 def test_c_backfill_heals_light_messages(repo, caplog):
-    """直接写轻量 blob + 手工 extras 行 → save 自愈 → get_full_messages 等价。"""
-    import json as _json
+    """轻量消息只留 _x_idx 哨兵（无 _x_ref）→ save 链按 idx 从对象 extra 回填。"""
     import logging as _logging
 
     sid = "c-heal"
     full_msgs = [
+        {"role": "assistant", "content": "done", "arguments": {"cmd": "dir"}},
         {"role": "user", "content": "q"},
-        {"role": "tool", "tool_call_id": "t9", "content": "res", "arguments": {"cmd": "dir"}},
+        {"role": "assistant", "content": "t1"},
+        {"role": "user", "content": "t2"},
     ]
-    # 手工构造：轻量 blob（带 _x_idx 无字段）+ extras 行
-    light = [
-        {"role": "user", "content": "q"},
-        {"role": "tool", "tool_call_id": "t9", "content": "res", "_x_idx": 1},
-    ]
-    repo.save({"session_id": sid, "messages": light, "message_count": len(light)})
-    for f, v in (("arguments", _json.dumps({"cmd": "dir"})),):
-        repo._execute(
-            "INSERT OR REPLACE INTO session_msg_extras (session_id, msg_idx, field, value) VALUES (?, ?, ?, ?)",
-            (sid, 1, f, v.encode()),
-        )
-
-    # save 触发自愈（caplog 捕 INFO）
+    _save_session(repo, sid, full_msgs)
+    light = repo.get(sid)["messages"]
+    assert light[0].get("_x_idx") == 0 and "arguments" not in light[0]
+    light[0].pop("_x_ref", None)  # 只留 _x_idx，走 backfill 路径
     import loguru  # noqa: F401
 
     with caplog.at_level(_logging.INFO, logger="SessionRepository"):
-        _save_session(repo, sid, repo.get(sid)["messages"])
-
+        _save_session(repo, sid, light)
     full = repo.get_full_messages(sid)
-    assert full[1].get("arguments") == {"cmd": "dir"}, f"自愈失败: {full[1]}"
-
-
+    assert full[0].get("arguments") == {"cmd": "dir"}, f"自愈失败: {full[0]}"
 # ── 修复 c-r：backfill 读失败不得清空已落库 extras ──
 
 
@@ -219,20 +208,17 @@ def test_cr_backfill_preserves_real_field(repo):
     from app.core.store.session_repository import _backfill_offload_light_messages_impl
 
     sid = "cr-preserve"
-    repo.save({"session_id": sid, "messages": [{"role": "user", "content": "q"}], "message_count": 1})
-    repo._execute(
-        "INSERT OR REPLACE INTO session_msg_extras (session_id, msg_idx, field, value) VALUES (?, ?, ?, ?)",
-        (sid, 1, "reasoning_content", b'"from-db"'),
-    )
-    light = [
-        {"role": "user", "content": "q"},
-        {"role": "assistant", "content": "a", "_x_idx": 1, "reasoning_content": "in-memory"},
+    msgs = [
+        {"role": "assistant", "content": "a", "reasoning_content": "from-db"},
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": "t1"},
+        {"role": "user", "content": "t2"},
     ]
+    _save_session(repo, sid, msgs)
+    light = [{"role": "assistant", "content": "a", "_x_idx": 0, "reasoning_content": "in-memory"}]
     out, failed = _backfill_offload_light_messages_impl(light, sid, repo)
     assert failed is False
-    assert out[1]["reasoning_content"] == "in-memory", "已有真值不得被库内值覆盖"
-
-
+    assert out[0]["reasoning_content"] == "in-memory", "已有真值不得被库内值覆盖"
 # ── 方案 1：vision base64 落盘 ──
 
 

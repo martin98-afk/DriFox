@@ -312,7 +312,10 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._web_view.setMinimumHeight(200)
         self._web_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         Colors.refresh()
-        self._web_view.setStyleSheet(f"background-color: {Colors.REALTIME_BG}; border: none;")
+        from app.widgets.modules.message_bubble import ensure_bubble_contrast
+
+        assistant_bg = ensure_bubble_contrast(Colors.ASSISTANT_CARD_BG, Colors.CONTENT_BG, "assistant")
+        self._web_view.setStyleSheet(f"background-color: {assistant_bg}; border: none;")
         self.content_layout.addWidget(self._web_view, 1)
 
     # ───────────────────────────────────────────────────────────
@@ -794,7 +797,9 @@ class SubAgentSessionCard(BaseSettingsCard):
             content_sections_html += self._build_result_section(title, body, color, log_count)
 
         # ── 主题色变量 ──
-        bg_color = Colors.REALTIME_BG
+        from app.widgets.modules.message_bubble import ensure_bubble_contrast
+
+        bg_color = ensure_bubble_contrast(Colors.ASSISTANT_CARD_BG, Colors.CONTENT_BG, "assistant")
         border_color = Colors.REALTIME_BORDER
         text_primary = Colors.TEXT_PRIMARY
         text_secondary = Colors.TEXT_SECONDARY
@@ -837,22 +842,16 @@ class SubAgentSessionCard(BaseSettingsCard):
         overflow: hidden;
     }}
 
-    /* ── 整体双栏布局 ── */
+    /* ── 普通会话式连续消息流 ── */
     .layout {{
-        display: flex;
+        display: block;
         height: 100vh;
-        align-items: stretch;
+        background: var(--bg);
     }}
 
     /* ── 左侧导览栏 ── */
     .sidebar {{
-        width: 248px;
-        flex-shrink: 0;
-        background: rgba(0,0,0,0.12);
-        border-right: 1px solid var(--border);
-        display: flex;
-        flex-direction: column;
-        overflow: hidden;
+        display: none;
     }}
     .sidebar-header {{
         padding: 10px 12px 6px;
@@ -953,30 +952,33 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     /* ── 右侧主内容区 ── */
     .main {{
-        flex: 1;
+        display: block;
+        width: 100%;
+        height: 100%;
         min-width: 0;
         overflow-y: auto;
-        padding: 16px 20px 32px;
+        padding: 8px 14px 20px;
         scrollbar-width: thin;
     }}
     .main::-webkit-scrollbar {{ width: 6px; }}
     .main::-webkit-scrollbar-thumb {{ background: var(--border); border-radius: 3px; }}
 
     .task-description {{
-        margin-bottom: 16px;
-        padding: 8px 14px;
-        background: rgba(255,255,255,0.03);
-        border-radius: 6px;
+        margin: 0 0 8px;
+        padding: 2px 0 8px;
+        background: transparent;
+        border-radius: 0;
         font-size: {scale_font_size(12)}px;
-        color: var(--text-secondary);
-        border: 1px solid var(--border);
+        color: var(--text-muted);
+        border: none;
+        border-bottom: 1px solid var(--border);
     }}
 
     /* ── 内容区 — 全部可见，导航点击滚动定位 ── */
     .content-section {{
         display: block;
-        margin-bottom: 12px;
-        scroll-margin-top: 16px;
+        margin: 0;
+        scroll-margin-top: 8px;
         transition: background 0.3s ease;
     }}
     .content-section.highlight {{
@@ -984,22 +986,17 @@ class SubAgentSessionCard(BaseSettingsCard):
         border-radius: 8px;
     }}
     .log-entry {{
-        padding: 10px 14px;
-        border-radius: 8px;
-        background: rgba(255,255,255,0.02);
-        border-left: 3px solid #888;
-        transition: background 0.15s;
+        padding: 0;
+        border-radius: 0;
+        background: transparent;
+        border: none;
+        transition: none;
     }}
     .log-entry:hover {{
-        background: rgba(255,255,255,0.04);
+        background: transparent;
     }}
     .log-header {{
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        margin-bottom: 6px;
-        font-size: {scale_font_size(12)}px;
-        font-weight: 600;
+        display: none;
     }}
     .log-time {{
         color: var(--text-muted);
@@ -1008,8 +1005,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         margin-left: auto;
     }}
     .log-content {{
-        font-size: {scale_font_size(13)}px;
-        line-height: 1.6;
+        font-size: {scale_font_size(14)}px;
+        line-height: 1.7;
         white-space: pre-wrap;
         word-wrap: break-word;
     }}
@@ -1046,11 +1043,12 @@ class SubAgentSessionCard(BaseSettingsCard):
     }}
     .result-section {{
         display: block;
-        margin-top: 4px;
-        padding: 12px 16px;
-        border-radius: 8px;
-        border: 1px solid currentColor;
-        background: rgba(255,255,255,0.03);
+        margin-top: 8px;
+        padding: 10px 0 0;
+        border-radius: 0;
+        border: none;
+        border-top: 1px solid currentColor;
+        background: transparent;
         scroll-margin-top: 16px;
     }}
     .result-title {{
@@ -1319,10 +1317,12 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _build_result_section(self, title: str, content: str, color: str, index: int) -> str:
         """构建最终结果内容区"""
-        escaped = self._escape_html(content)
+        body_html, _ = render_log_block("ai_response", content, {})
+        if not body_html:
+            body_html = f'<div class="content-text">{self._escape_html(content)}</div>'
         return f"""<div class="result-section" id="section-result">
     <div class="result-title" style="color: {color};">{title}</div>
-    <div class="result-content"><div class="content-text">{escaped}</div></div>
+    <div class="result-content">{body_html}</div>
 </div>"""
 
     def _make_snippet(self, log_type: str, content: str, log: Dict, max_len: int = 40) -> str:

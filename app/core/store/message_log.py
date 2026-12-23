@@ -38,12 +38,13 @@ def initialize_message_log(db) -> None:
             """CREATE INDEX IF NOT EXISTS idx_session_stream
                ON session_stream_parts(session_id, revision, id)"""
         )
+        # 每次重建触发器：旧版定义里还引用已删除的 session_msg_extras 表
+        conn.execute("DROP TRIGGER IF EXISTS clear_session_message_log")
         conn.execute(
-            """CREATE TRIGGER IF NOT EXISTS clear_session_message_log AFTER DELETE ON sessions BEGIN
+            """CREATE TRIGGER clear_session_message_log AFTER DELETE ON sessions BEGIN
                 DELETE FROM session_stream_parts WHERE session_id=OLD.session_id;
                 DELETE FROM session_message_events WHERE session_id=OLD.session_id;
                 DELETE FROM session_message_objects WHERE session_id=OLD.session_id;
-                DELETE FROM session_msg_extras WHERE session_id=OLD.session_id;
             END"""
         )
 

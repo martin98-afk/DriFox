@@ -303,7 +303,7 @@ class SessionStore:
                 # 3. 检测 auto_vacuum 是否对当前数据库生效
                 self._check_auto_vacuum_status(conn)
 
-                # 旧版显式清空会留下空数组。用库内正文确认，并保留压缩上下文及剥离字段。
+                # 旧版显式清空会留下空数组。用库内正文确认，并保留压缩上下文。
                 from app.core.store.serde import serialize
 
                 empty_messages = serialize([])
@@ -313,10 +313,7 @@ class SessionStore:
                         f"""DELETE FROM {self.TABLE_NAME}
                             WHERE length(messages) <= ? AND messages IN ('[]', x'5B5D', ?)
                               AND (compaction_state IS NULL OR compaction_state IN ('{{}}', x'7B7D', ?))
-                              AND (compaction_cache IS NULL OR compaction_cache IN ('{{}}', x'7B7D', ?))
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM session_msg_extras e WHERE e.session_id = {self.TABLE_NAME}.session_id
-                              )""",
+                              AND (compaction_cache IS NULL OR compaction_cache IN ('{{}}', x'7B7D', ?))""",
                         (len(empty_messages), empty_messages, empty_state, empty_state),
                     )
             finally:
@@ -324,15 +321,41 @@ class SessionStore:
         except Exception as e:
             logger.warning(f"[SessionStore] 后台维护异常（不影响数据库使用）: {e}")
 
-    _LOG_COMPACT_VERSION = 1
+    _LOG_COMPACT_VERSION = 2
+
+    def _recompress_legacy_blobs(self, conn: sqlite3.Connection) -> int:
+        """把旧版整表消息 blob 用 zstd 19 重压缩（只保留更小的结果）。"""
+        from app.core.store import message_log
+        from app.core.store.serde import deserialize, serialize
+
+        rows = conn.execute("SELECT session_id, messages FROM sessions").fetchall()
+        count = 0
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for row in rows:
+                sid, raw = row[0], row[1]
+                if message_log.revision(raw) or not isinstance(raw, (bytes, bytearray)):
+                    continue
+                try:
+                    new = serialize(deserialize(raw), level=19)
+                except Exception:
+                    continue
+                if len(new) < len(raw):
+                    conn.execute("UPDATE sessions SET messages=? WHERE session_id=?", (new, sid))
+                    count += 1
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        return count
 
     def _compact_message_log_once(self, conn: sqlite3.Connection) -> None:
-        """一次性压缩存量消息日志（保留最近 4 个版本）并 VACUUM 回收空间。
+        """一次性存储迁移（PRAGMA user_version 标记进度，失败下次启动重试）。
 
+        v1: 压缩存量消息日志（保留最近 4 个版本、回收孤儿对象）。
+        v2: 旧版整表 blob 重压缩（zstd 19）+ 页大小 16384→65536（减少大对象溢出页）。
         必须在 _init_schema 同步段、只有主连接时执行：WAL 模式下还有其他连接时
-        SQLite 会静默忽略 page_size 变更（实测仍为 4096），需先切回 DELETE 再
-        VACUUM 改页大小。用 PRAGMA user_version 标记完成；失败不标记，下次启动重试。
-        清理后事件重编号为 1..n，旧版本客户端仍可连续重放。
+        SQLite 会静默忽略 page_size 变更（实测仍为 4096），需先切回 DELETE 再 VACUUM。
         """
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -341,26 +364,39 @@ class SessionStore:
         if version >= self._LOG_COMPACT_VERSION:
             return
         try:
-            events = conn.execute("SELECT count(*) FROM session_message_events").fetchone()[0]
-            objects = conn.execute("SELECT count(*) FROM session_message_objects").fetchone()[0]
-            if not events and not objects:
-                # 新库没有存量可压缩，不付 VACUUM 代价
-                conn.execute(f"PRAGMA user_version={self._LOG_COMPACT_VERSION}")
-                return
             from app.core.store import message_log
 
+            if version < 1:
+                events = conn.execute("SELECT count(*) FROM session_message_events").fetchone()[0]
+                objects = conn.execute("SELECT count(*) FROM session_message_objects").fetchone()[0]
+                if events or objects:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        stats = message_log.compact_all(conn, keep=4)
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+                    logger.info(
+                        f"[SessionStore] 消息日志压缩完成: sessions={stats['sessions']} "
+                        f"deleted_objects={stats['deleted_objects']}"
+                    )
+            recompressed = self._recompress_legacy_blobs(conn)
+            # 清掉已删会话遗留的 file_operations 孤儿行（旧版 delete 未级联清理）
             conn.execute("BEGIN IMMEDIATE")
             try:
-                stats = message_log.compact_all(conn, keep=4)
+                conn.execute(
+                    "DELETE FROM file_operations WHERE session_id NOT IN (SELECT session_id FROM sessions)"
+                )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
             page_size = conn.execute("PRAGMA page_size").fetchone()[0] or 4096
-            changed_page_size = page_size < 16384
+            changed_page_size = page_size < 65536
             if changed_page_size:
                 conn.execute("PRAGMA journal_mode=DELETE")
-                conn.execute("PRAGMA page_size=16384")
+                conn.execute("PRAGMA page_size=65536")
             try:
                 conn.execute("VACUUM")
             finally:
@@ -372,12 +408,12 @@ class SessionStore:
             conn.execute("ANALYZE")
             conn.execute(f"PRAGMA user_version={self._LOG_COMPACT_VERSION}")
             logger.info(
-                f"[SessionStore] 消息日志压缩完成: sessions={stats['sessions']} "
-                f"deleted_objects={stats['deleted_objects']} "
+                f"[SessionStore] 存储迁移完成: v={self._LOG_COMPACT_VERSION} "
+                f"recompressed={recompressed} "
                 f"page_size={conn.execute('PRAGMA page_size').fetchone()[0]}"
             )
         except Exception as e:
-            logger.warning(f"[SessionStore] 消息日志压缩跳过（下次启动重试）: {e}")
+            logger.warning(f"[SessionStore] 存储迁移跳过（下次启动重试）: {e}")
 
     def compact_database(self, max_pages: int = 1000) -> bool:
         """增量回收空闲页 (PRAGMA incremental_vacuum)
@@ -430,6 +466,15 @@ class SessionStore:
                 self._db = DatabaseManager()
                 self._db.connect(self._db_path)
 
+                # 新库（没有任何表）直接采用 64K 页：WAL 下改页大小需先切回 DELETE + VACUUM
+                try:
+                    if not self._db._conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                        self._db._conn.execute("PRAGMA journal_mode=DELETE")
+                        self._db._conn.execute("PRAGMA page_size=65536")
+                        self._db._conn.execute("VACUUM")
+                        self._db._conn.execute("PRAGMA journal_mode=WAL")
+                except Exception as e:
+                    logger.debug(f"[SessionStore] 新库页大小设置跳过: {e}")
                 # ========== 读取文件头真实的 auto_vacuum 值 ==========
                 # 必须在设置任何 PRAGMA 之前读取，否则读到的是当前连接的值而非文件头
                 _file_auto_vacuum = None
@@ -537,24 +582,12 @@ class SessionStore:
                     ],
                 )
 
-                # UI 态字段剥离表（message_extras 方案）：reasoning_content /
-                # arguments / diff 按行存储，value 为 zstd 压缩字节。复合主键
-                # 需原生 DDL（DatabaseManager.create_table 不支持多列 PRIMARY KEY）。
-                self._db.execute_sql(
-                    """
-                    CREATE TABLE IF NOT EXISTS session_msg_extras (
-                        session_id TEXT NOT NULL,
-                        msg_idx    INTEGER NOT NULL,
-                        field      TEXT NOT NULL,
-                        value      BLOB NOT NULL,
-                        PRIMARY KEY (session_id, msg_idx, field)
-                    )
-                    """
-                )
-
                 from app.core.store.message_log import initialize_message_log
 
                 initialize_message_log(self._db)
+                # 剥离字段已统一存 message_log 对象 extra（与 extras 表内容逐条一致）；
+                # 旧库的 session_msg_extras 表删除以省空间
+                self._db.execute_sql("DROP TABLE IF EXISTS session_msg_extras")
 
                 # 创建索引
                 self._db.execute_sql(f"CREATE INDEX IF NOT EXISTS idx_updated ON {self.TABLE_NAME}(updated_at DESC)")
@@ -572,14 +605,12 @@ class SessionStore:
                 self._db.execute_sql(
                     f"CREATE INDEX IF NOT EXISTS idx_team_run ON {self.TABLE_NAME}(team_run_id, updated_at DESC)"
                 )
-                # file_operations 表索引（几乎所有查询都按 session_id / call_id 过滤）
-                self._db.execute_sql("CREATE INDEX IF NOT EXISTS idx_file_ops_session ON file_operations(session_id)")
+                # file_operations 表索引：(session_id, call_id) 已覆盖按 session_id 过滤，
+                # 旧版单列 idx_file_ops_session 是重复索引，删除以省空间/写入
+                self._db.execute_sql("DROP INDEX IF EXISTS idx_file_ops_session")
                 self._db.execute_sql(
                     "CREATE INDEX IF NOT EXISTS idx_file_ops_call ON file_operations(session_id, call_id)"
                 )
-                # session_msg_extras 的 (session_id, msg_idx) 查询由主键自动索引覆盖，
-                # 旧版额外建的 idx_msg_extras_session 是重复索引，删除以省空间/写入
-                self._db.execute_sql("DROP INDEX IF EXISTS idx_msg_extras_session")
 
                 # 迁移逻辑
                 self._migrate_add_project_column()
@@ -597,8 +628,15 @@ class SessionStore:
                 self._migrate_add_metadata_column()
                 # 一次性压缩存量消息日志（必须在后台维护线程启动前、只有主连接时执行：
                 # WAL 下多连接会静默忽略 page_size 变更）
+                # 一次性存储迁移（必须在后台维护线程启动前、只有主连接时执行：
+                # WAL 下多连接会静默忽略 page_size 变更）
                 self._db.flush()
                 self._compact_message_log_once(self._db._conn)
+                try:
+                    _ps = self._db._conn.execute("PRAGMA page_size").fetchone()[0] or 4096
+                    self._db._conn.execute(f"PRAGMA wal_autocheckpoint={max(64, 16 * 1024 * 1024 // _ps)}")
+                except Exception:
+                    pass
                 # 初始化子模块
                 self._session_repo = SessionRepository(self._db)
                 self._file_op_repo = FileOperationRepository(self._db)
@@ -1126,14 +1164,13 @@ class SessionStore:
         - key_documents：ProjectWorkdirRepository 启动时会把 is_working_dir=1
           的行回灌进 project_workdir（见 _migrate_from_key_documents），
           不清则已归档项目在下次启动以 0 会话空壳复活
-        - session_msg_extras：随会话删除的级联子表
+        - file_operations：会话删除后不留孤儿记录
         """
         if not self._db or not self._db.is_connected:
             logger.error(f"[SessionStore] 数据库未连接，无法清理项目 {project_name}")
             return False
         try:
-            # 先快照待删会话 id（顺序倒置后 extras 删除必须基于此快照，
-            # 否则前置 sessions DELETE 会让基于 sessions 的子查询返空、留下孤儿行）。
+            # 先快照待删会话 id（用于清理 file_operations 等按会话归属的子表）
             ids_ok, id_rows = self._execute("SELECT session_id FROM sessions WHERE project = ?", (project_name,))
             target_ids = [r["session_id"] for r in id_rows] if ids_ok and id_rows else []
             # 删除会话（直接 SQL，不经过 repo 层）
@@ -1148,10 +1185,9 @@ class SessionStore:
             )
             if not ok_kd:
                 logger.debug(f"[SessionStore] key_documents 清理跳过: {kd_err}")
-            # message_extras 级联清理（最后删）：前两步失败则 extras 与会话保持一致保留；
-            # 前两步成功而 extras 失败只剩无害孤儿行（会话已不存在，无人查询）。
+            # file_operations 级联清理（最后删）：会话已不存在，孤儿行无人查询但也占空间
             for sid in target_ids:
-                self._execute("DELETE FROM session_msg_extras WHERE session_id = ?", (sid,))
+                self._execute("DELETE FROM file_operations WHERE session_id = ?", (sid,))
             logger.info(f"[SessionStore] 已强制清理项目 {project_name} 的所有关联数据")
             return True
         except Exception as e:

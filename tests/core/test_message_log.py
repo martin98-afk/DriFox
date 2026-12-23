@@ -510,9 +510,9 @@ def test_compact_message_log_once_marks_version_and_page_size(store):
         conn.execute("PRAGMA user_version=0")
         conn.commit()
         store._compact_message_log_once(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='once'").fetchone()[0] == 4
-        assert conn.execute("PRAGMA page_size").fetchone()[0] == 16384
+        assert conn.execute("PRAGMA page_size").fetchone()[0] == 65536
         # 再次调用直接跳过（幂等）
         store._compact_message_log_once(conn)
         assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='once'").fetchone()[0] == 4

@@ -90,7 +90,9 @@ def test_first_screen_loads_only_screen_idxs(store):
         got, pending = repo.get_messages_with_lazy_extras(sid, sentinels)
     finally:
         conn.set_trace_callback(None)
-    extras_selects = [q for q in stmts if "FROM session_msg_extras" in q and "IN (" in q]
+    extras_selects = [
+        q for q in stmts if "SELECT digest, extra FROM session_message_objects" in q and "IN (" in q
+    ]
     assert extras_selects, "前置：首屏应有 extras 定向查询"
     # 首屏已载 → pending 为空
     assert pending == [], "首屏 idx 全载时 pending 必须为空"
@@ -201,7 +203,7 @@ def test_stream_preserves_lazy_extras(store):
         got, pending = repo.get_messages_with_lazy_extras(sid, [])
     finally:
         conn.set_trace_callback(None)
-    assert pending == _expected_sentinels(msgs)
+    assert not any("SELECT digest, extra FROM session_message_objects" in q for q in stmts)
     assert not any("FROM session_msg_extras" in q for q in stmts)
     assert got[-1]["_partial"] and got[-1]["content"] == "半截…"
     assert repo.get_full_messages(sid)[1]["reasoning_content"] == msgs[1]["reasoning_content"]

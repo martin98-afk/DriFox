@@ -25,11 +25,14 @@ FIRST_USER_MSG_STORE_LIMIT = 500
 # message_extras：UI 态字段剥离（specs/2026-09-07-message-extras-offload-design.md）
 # ============================================================
 # 三字段不进 API 请求（openai serializer 只取 role/content/tool_calls/
-# tool_call_id/name），历史轮次剥离进 session_msg_extras 表，回看时按需读回。
+# tool_call_id/name），历史轮次剥离进 message_log 对象 extra，回看时按需读回。
 OFFLOAD_FIELDS = ("reasoning_content", "arguments", "diff")
 # 保活窗：尾部 N 条消息不剥离（活跃轮次参与 API 请求，DeepSeek thinking
 # 连续推理依赖最近上下文的 reasoning_content）。
 KEEP_RECENT_ROUNDS = 3
+# 事件链自动归并：revision 超过阈值时压回最近 8 个版本，避免长会话 events/旧对象无限增长
+_AUTO_COMPACT_EVENTS = 32
+_AUTO_COMPACT_KEEP = 8
 _EXTRAS_BASELINE_SESSIONS = 32
 # 剥离哨兵：轻量消息携带的绝对索引（int）。渲染/轨迹懒读据此定位 extras 行；
 # 老消息与保活窗内消息无哨兵 → 字段本就在消息里，无需查表。
@@ -563,57 +566,12 @@ def _ref_basename(p: str) -> str:
     return Path(p).name
 
 
-def extract_offload_fields(messages: List[Any]) -> Tuple[Dict[int, Dict[str, bytes]], List[Any]]:
-    """提取保活窗外的 UI 态字段，返回 (extras, 轻量消息副本)。
-
-    - 不修改入参消息：session.messages 是内存唯一事实源（UI/agent_trace
-      正在读全量），剥离只作用于写库的轻量副本，且仅待剥离项为浅拷贝
-    - 待剥离消息打上 _x_idx 绝对索引哨兵；已带哨兵的消息重复保存时索引不变
-      （messages 追加式增长，历史索引稳定）
-    """
-    n = len(messages)
-    keep_from = max(0, n - KEEP_RECENT_ROUNDS)
-    extras: Dict[int, Dict[str, bytes]] = {}
-    light: List[Any] = []
-    for i, msg in enumerate(messages):
-        # 保活窗（i >= keep_from）内字段原样保留；窗外（i < keep_from）剥离
-        if i >= keep_from or not isinstance(msg, dict):
-            light.append(msg)
-            continue
-        patch = {f: msg[f] for f in OFFLOAD_FIELDS if msg.get(f)}
-        if not patch:
-            # 🛡️ 回归探测器：带 _x_idx 的消息说明曾从轻量 blob 读出，若其无任何
-            # 剥离字段却再次进入保存链，意味着调用方拿到了轻量消息列表。
-            # [T2f] save 链已有 _backfill_offload_light_messages 自愈前置：走到
-            # 这里说明 backfill 查无 extras 行（真无历史字段），降 DEBUG 常驻；
-            # 附调用栈（栈底 8 帧）便于定位放行轻量消息的入口。
-            if isinstance(msg.get(OFFLOAD_IDX_FIELD), int):
-                import traceback
-
-                frames = traceback.extract_stack()[-8:-1]
-                stack_str = " <- ".join(
-                    f"{fr.filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{fr.lineno}:{fr.name}" for fr in frames
-                )
-                logger.debug(
-                    f"[SessionRepository] 轻量剥离消息(role={msg.get('role')}, idx={i}) "
-                    f"无剥离字段进入保存链（backfill 未命中，保留原样） | stack: {stack_str}"
-                )
-            light.append(msg)
-            continue
-        m2 = dict(msg)
-        for f in patch:
-            m2.pop(f, None)
-        m2[OFFLOAD_IDX_FIELD] = i
-        extras[i] = {f: serialize(v) for f, v in patch.items()}
-        light.append(m2)
-    return extras, light
-
 
 def _backfill_offload_light_messages_impl(messages: List[Any], session_id: str, repo) -> Tuple[List[Any], bool]:
     """[T2f 修复 c] 轻量剥离消息自愈回填（save 链入口前置调用）。
 
-    带 ``_x_idx`` 哨兵且无剥离字段的消息 → 按哨兵 idx 从 session_msg_extras
-    IN 查询回填副本字段（仅补齐消息上缺失/falsy 的字段，不覆盖已有真值）。
+    带 ``_x_idx`` 哨兵且无剥离字段的消息 → 按哨兵 idx 从 message_log 对象 extra
+    查询回填副本字段（仅补齐消息上缺失/falsy 的字段，不覆盖已有真值）。
 
     - 全部补齐 → INFO（自愈成功）
     - 查无 extras 行 → DEBUG 保留原样（可能真是无剥离字段的轻量消息）
@@ -626,8 +584,8 @@ def _backfill_offload_light_messages_impl(messages: List[Any], session_id: str, 
 
     Returns:
         ``(messages, load_failed)``。load_failed=True 表示 extras 读取失败
-        （异常或 load_extras_for_session 返回 None）——调用方**必须**跳过
-        ``_write_extras``，否则空 extras 会全删该会话已落库的剥离字段。
+        （异常或 load_extras_for_session 返回 None）——调用方**必须**走全量回填，
+        不得把缺字段的快照当成完整版本。
     """
     light_pairs: list[tuple[int, Dict[str, Any]]] = []
     for i, msg in enumerate(messages):
@@ -785,11 +743,6 @@ class SessionRepository:
         # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
         self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
         # [E10] extras 行集基线缓存：session_id -> {(msg_idx, field): 指纹}，最近使用的会话排在末尾
-        # _write_extras 差异 upsert 的比对基线（流式拍 extras 集合不变 → 0 写 SQL）。
-        # 缓存缺失（重启首拍/写入失败）→ 退化为旧全删全插并重建基线；delete 清理。
-        # DB extras 仅本仓储写（唯一 INSERT 点），单实例下行集缓存与 DB 一致。
-        self._extras_written: OrderedDict[str, dict[tuple[int, str], bytes]] = OrderedDict()
-        # 提交后才发布缓存，同一仓储的并发写入须串行。
         # RLock 而非 Lock：get() 可能在持锁状态下再次访问缓存。
         self._cache_lock = RLock()
 
@@ -929,7 +882,6 @@ class SessionRepository:
                 ok = self._save_locked(session, sid)
             except Exception as e:
                 self._content_hash_cache.pop(sid, None)
-                self._extras_written.pop(sid, None)
                 logger.error(f"[SessionRepository] 会话事务回滚 {sid}: {e}")
                 return False
         if ok:
@@ -1000,7 +952,6 @@ class SessionRepository:
             if head and cached and cached[0] == head:
                 previous = cached[1]
             else:
-                self._extras_written.pop(session_id, None)
                 previous = message_log.replay(conn, session_id, head)
             if not head and raw:
                 # 首次修改旧会话时先记录完整旧版本，迁移失败则旧 BLOB 原样保留。
@@ -1017,6 +968,9 @@ class SessionRepository:
             changed = not head or previous != current
             if changed:
                 head = message_log.append_change(conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS)
+                if head > _AUTO_COMPACT_EVENTS:
+                    message_log.compact_session(conn, session_id, head, keep=_AUTO_COMPACT_KEEP)
+                    head = _AUTO_COMPACT_KEEP
             elif head:
                 # 无新版本时不会走 append_change，仍清掉历史上残留的旧版本片段。
                 message_log.prune_stream_parts(conn, session_id, head)
@@ -1069,51 +1023,11 @@ class SessionRepository:
                     f"ON CONFLICT(session_id) DO UPDATE SET {updates}, updated_at=excluded.updated_at",
                     (*session_data.values(), now, now),
                 )
-            if changed or not message_log.revision(raw):
-                self._project_extras(session_id, messages, previous, current)
         self._content_hash_cache[session_id] = (head, current)
         self._content_hash_cache.move_to_end(session_id)
         if len(self._content_hash_cache) > _EXTRAS_BASELINE_SESSIONS:
             self._content_hash_cache.popitem(last=False)
         return True
-
-    def _project_extras(self, sid, messages, previous, current):
-        """只处理离开保活窗或内容发生变化的位置，避免重复压缩历史工具结果。"""
-        cached = self._extras_written.get(sid)
-        if cached is None:
-            extras, _ = extract_offload_fields(messages)
-            if not self._write_extras_locked(sid, extras):
-                raise RuntimeError("扩展字段索引写入失败")
-            return
-
-        old_end = max(0, len(previous) - KEEP_RECENT_ROUNDS)
-        end = max(0, len(current) - KEEP_RECENT_ROUNDS)
-        deletes, inserts = [], []
-        for i in range(max(old_end, end)):
-            if i < min(old_end, end) and previous[i] == current[i]:
-                continue
-            for field in OFFLOAD_FIELDS:
-                key = (i, field)
-                value = messages[i].get(field) if i < end else None
-                if not value:
-                    if key in cached:
-                        deletes.append((sid, i, field))
-                        del cached[key]
-                    continue
-                data = serialize(value)
-                signature = data if len(data) < 32 else hashlib.sha256(data).digest()
-                if signature != cached.get(key):
-                    inserts.append((sid, i, field, data))
-                    cached[key] = signature
-        if deletes and not self._executemany_extras(
-            "DELETE FROM session_msg_extras WHERE session_id = ? AND msg_idx = ? AND field = ?", deletes
-        ):
-            raise RuntimeError("扩展字段索引删除失败")
-        if inserts and not self._executemany_extras(
-            "INSERT OR REPLACE INTO session_msg_extras (session_id, msg_idx, field, value) VALUES (?, ?, ?, ?)", inserts
-        ):
-            raise RuntimeError("扩展字段索引写入失败")
-        self._extras_written.move_to_end(sid)
 
     def _reclaim_freelist_if_needed(self, threshold_pages: int = 5000, reclaim_pages: int = 500):
         """
@@ -1186,114 +1100,13 @@ class SessionRepository:
         except Exception:
             pass
 
-
-    def _write_extras(self, session_id: str, extras: Dict[int, Dict[str, bytes]]) -> None:
-        """把本次 extract 的剥离字段同步进 DB（差异 upsert；失败不阻塞主保存）。
-
-        [E10] 旧实现全删全插（DELETE 全会话行 + executemany 重插），流式拍
-        extras 集合不变也要付 104ms@16K（E3 曲线 59-65%）。现按
-        (session_id, msg_idx, field) 行集与基线缓存 diff：
-        - 新增/变更行 → executemany INSERT OR REPLACE（短值直接比较，其余按全量 SHA-256 比较）
-        - 消失行（截断/清空）→ executemany 精确 DELETE，idx 复用不串字段
-        - 无变化拍 → 0 写 SQL（流式拍主收益）
-        - 基线缓存缺失（重启首拍/历史写入失败）→ 退化为旧全删全插并重建基线，
-          保证与旧行为严格等价；compaction 索引漂移由「同 idx 比值不等 → 覆盖、
-          旧行消失 → 删除」天然覆盖（与全删全插最终状态一致，回归锁定）。
-        语义契约不变：调用后 DB extras ≡ 本次 extract 产物（旧字段整体消失）。
-        [E16 C1] 并发防护：基线「读 cached → diff → SQL → 写回 new_rows」必须
-        原子——A 删行后 B 按旧基线 diff 会产生基线与 DB 失配（后续 diff 永不
-        重插 → 静默丢行）。持 _cache_lock（与 _content_hash_cache 同锁，RLock
-        可重入覆盖 save 主路径）。嵌套顺序核查：本锁内 SQL 经 db._write_lock，
-        方向恒为 cache_lock → db_write_lock（db_manager 不持有 repo 引用，
-        无反向路径），全局单向无死锁；锁内 IO 最坏为全删全插量级（104ms@16K），
-        与写库本就串行于 _write_lock 的现状一致。
-        """
-        with self._cache_lock:
-            try:
-                if self._write_extras_locked(session_id, extras):
-                    return
-                logger.error(f"[SessionRepository] write_extras 失败: {session_id}")
-            except Exception as e:
-                logger.error(f"[SessionRepository] write_extras 异常: {e}")
-            # 部分写入后，下一次相同内容的 save 也要重新同步。
-            self._extras_written.pop(session_id, None)
-            self._content_hash_cache.pop(session_id, None)
-
-    def _write_extras_locked(self, session_id: str, extras: Dict[int, Dict[str, bytes]]) -> bool:
-        """持锁比较行指纹，全部 SQL 成功后才发布新的差异基线。"""
-        signatures = {
-            (i, field): value if len(value) < 32 else hashlib.sha256(value).digest()
-            for i, fields in extras.items()
-            for field, value in fields.items()
-        }
-        cached = self._extras_written.get(session_id)
-        if cached == signatures:
-            self._extras_written.move_to_end(session_id)
-            return True
-
-        deleted = cached.keys() - signatures.keys() if cached is not None else set()
-        if cached is None or len(deleted) > 512:
-            ok, _ = self._execute("DELETE FROM session_msg_extras WHERE session_id = ?", (session_id,))
-            if not ok:
-                return False
-            changed = signatures.keys()
-        else:
-            if deleted:
-                sql = "DELETE FROM session_msg_extras WHERE session_id = ? AND msg_idx = ? AND field = ?"
-                if not self._executemany_extras(sql, [(session_id, i, field) for i, field in deleted]):
-                    return False
-            changed = [key for key, signature in signatures.items() if cached.get(key) != signature]
-
-        if changed:
-            sql = "INSERT OR REPLACE INTO session_msg_extras (session_id, msg_idx, field, value) VALUES (?, ?, ?, ?)"
-            rows = [(session_id, i, field, extras[i][field]) for i, field in changed]
-            if not self._executemany_extras(sql, rows):
-                return False
-
-        self._extras_written[session_id] = signatures
-        self._extras_written.move_to_end(session_id)
-        if len(self._extras_written) > _EXTRAS_BASELINE_SESSIONS:
-            self._extras_written.popitem(last=False)
-        return True
-
-    def _executemany_extras(self, sql: str, rows: list) -> bool:
-        """批量下发 extras SQL（SAVEPOINT 包裹，失败降级逐条）。
-
-        Returns:
-            True=批量或降级全部成功；False=彻底失败（调用方清基线缓存）。
-        """
-        db = self._db
-        conn = getattr(db, "_conn", None)
-        if conn is not None:
-            try:
-                with db._write_lock:
-                    cursor = conn.cursor()
-                    cursor.execute("SAVEPOINT sp_exec")
-                    try:
-                        cursor.executemany(sql, rows)
-                    except Exception:
-                        cursor.execute("ROLLBACK TO sp_exec")
-                        cursor.execute("RELEASE sp_exec")
-                    else:
-                        cursor.execute("RELEASE sp_exec")
-                        db._schedule_commit()
-                        return True
-            except Exception:
-                pass  # 落到降级逐条
-        for row in rows:
-            try:
-                ok, _ = self._execute(sql, row)
-                if not ok:
-                    return False
-            except Exception:  # noqa: BLE001 — 单条失败静默跳过（既有语义）
-                return False
-        db._schedule_commit()
-        return True
-
     def load_extras_for_session(
         self, session_id: str, idxs: Optional[List[int]] = None
     ) -> Optional[Dict[int, Dict[str, Any]]]:
-        """读取剥离的 UI 态字段（message_extras）。
+        """读取剥离的 UI 态字段（保活窗外的 reasoning_content/arguments/diff）。
+
+        数据源是 message_log 对象表的 extra（与消息内容同一份不可变存储）；
+        按当前 head 的引用表把 msg_idx 映射到 digest，只返回保活窗外的消息。
 
         Args:
             session_id: 会话 ID
@@ -1309,32 +1122,55 @@ class SessionRepository:
         """
         if not self.is_initialized or not session_id:
             return None
+        if not self.is_initialized or not session_id:
+            return None
         try:
-            if idxs:
-                placeholders = ",".join("?" * len(idxs))
-                sql = (
-                    "SELECT msg_idx, field, value FROM session_msg_extras "
-                    f"WHERE session_id = ? AND msg_idx IN ({placeholders})"
-                )
-                ok, rows = self._execute(sql, (session_id, *idxs))
-            else:
-                ok, rows = self._execute(
-                    "SELECT msg_idx, field, value FROM session_msg_extras WHERE session_id = ?",
-                    (session_id,),
-                )
-            result: Dict[int, Dict[str, Any]] = {}
+            ok, rows = self._execute("SELECT messages FROM sessions WHERE session_id = ?", (session_id,))
             if not ok:
                 return None
-            for row in rows or []:
-                mi = row["msg_idx"] if hasattr(row, "keys") else row[0]
-                f = row["field"] if hasattr(row, "keys") else row[1]
-                v = row["value"] if hasattr(row, "keys") else row[2]
-                result.setdefault(int(mi), {})[str(f)] = deserialize(v)
+            if not rows:
+                return {}
+            raw = rows[0]["messages"] if hasattr(rows[0], "keys") else rows[0][0]
+            head = message_log.revision(raw)
+            if not head:
+                return {}
+            conn = self._db._conn
+            with self._db._read_lock:
+                refs = message_log.replay(conn, session_id, head)
+            cutoff = max(0, len(refs) - KEEP_RECENT_ROUNDS)
+            if idxs:
+                pairs = [(int(i), refs[int(i)]) for i in idxs if 0 <= int(i) < cutoff]
+            else:
+                pairs = [(i, refs[i]) for i in range(cutoff)]
+            if not pairs:
+                return {}
+            result: Dict[int, Dict[str, Any]] = {}
+            for start in range(0, len(pairs), 400):
+                chunk = pairs[start : start + 400]
+                placeholders = ",".join("?" * len(chunk))
+                ok, rows = self._execute(
+                    "SELECT digest, extra FROM session_message_objects "
+                    f"WHERE session_id=? AND digest IN ({placeholders})",
+                    (session_id, *[digest for _, digest in chunk]),
+                )
+                if not ok:
+                    return None
+                extra_by_digest = {}
+                for row in rows or []:
+                    if hasattr(row, "keys"):
+                        digest, extra = row["digest"], row["extra"]
+                    else:
+                        digest, extra = row[0], row[1]
+                    if extra is not None:
+                        extra_by_digest[digest] = extra
+                for idx, digest in chunk:
+                    raw_extra = extra_by_digest.get(digest)
+                    if raw_extra is not None:
+                        result[idx] = deserialize(raw_extra)
             return result
         except Exception as e:
             logger.error(f"[SessionRepository] load_extras 异常: {e}")
             return None
-
     def get_full_messages(self, session_id: str) -> List[Dict[str, Any]]:
         """主 blob + extras 合并的全量消息（导出 / agent_trace 深读用）。
 
@@ -1559,12 +1395,8 @@ class SessionRepository:
             success, rows = self._execute(f"SELECT * FROM {self.TABLE_NAME} WHERE session_id = ?", (session_id,))
             if success and rows and len(rows) > 0:
                 # 外部加载了最新数据，失效内容缓存，下次 save 会重建
-                # [E10] extras 行集基线同步失效：外部读意味着可能存在绕过 repo 层的
-                # DB 直改（老数据迁移/修复脚本），缓存与库可能失配 → 下拍 save 退化
-                # 全删全插重新校准（一次性成本，与 hash 缓存同触发点同语义）。
                 with self._cache_lock:
                     self._content_hash_cache.pop(session_id, None)
-                    self._extras_written.pop(session_id, None)
                 return self._row_to_session(rows[0], keep_raw_blob=keep_raw_blob, full=full)
             return None
         except Exception as e:
@@ -1617,7 +1449,6 @@ class SessionRepository:
             with self._cache_lock:
                 for sid in out:
                     self._content_hash_cache.pop(sid, None)
-                    self._extras_written.pop(sid, None)  # [E10] 同步失效（同 get 语义）
         return out
 
     def get_all(self, limit: int = 100, offset: int = 0) -> List[Dict]:
@@ -1888,8 +1719,11 @@ class SessionRepository:
         try:
             with self._cache_lock, self._db.atomic_write() as conn:
                 conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
+                try:
+                    conn.execute("DELETE FROM file_operations WHERE session_id=?", (session_id,))
+                except Exception:  # noqa: BLE001 — 极老库可能没有该表
+                    pass
                 self._content_hash_cache.pop(session_id, None)
-                self._extras_written.pop(session_id, None)
             try:
                 from app.utils.token_usage_stats import record_session_deleted
 

@@ -53,17 +53,18 @@ _VERSION_V1 = b"\x01"  # 协议版本号（当前为 1）
 DEFAULT_COMPRESSION_LEVEL = 3
 
 
-def _zstd_compress(raw: bytes) -> bytes:
+def _zstd_compress(raw: bytes, level: int = DEFAULT_COMPRESSION_LEVEL) -> bytes:
     """
     zstd 压缩（PEP 784 streaming API 封装）
 
     Args:
         raw: 原始字节
+        level: 压缩级别（默认 DEFAULT_COMPRESSION_LEVEL；存量重压缩可传 19）
 
     Returns:
         完整 zstd frame 字节流
     """
-    compressor = zstd.ZstdCompressor(level=DEFAULT_COMPRESSION_LEVEL)
+    compressor = zstd.ZstdCompressor(level=level)
     compressor.set_pledged_input_size(len(raw))
     return compressor.compress(raw) + compressor.flush()
 
@@ -82,7 +83,7 @@ def _zstd_decompress(payload: bytes) -> bytes:
     return decompressor.decompress(payload)
 
 
-def serialize(data) -> bytes:
+def serialize(data, level: int = DEFAULT_COMPRESSION_LEVEL) -> bytes:
     """
     序列化数据为带格式魔数的字节流
 
@@ -92,12 +93,13 @@ def serialize(data) -> bytes:
 
     Args:
         data: 任意可 JSON 序列化的对象（dict / list / str / int / None 等）
+        level: zstd 压缩级别（默认 3；存量重压缩可传 19）
 
     Returns:
         bytes: 可直接存进 SQLite 的字节流
     """
     raw = orjson.dumps(data, option=orjson.OPT_SORT_KEYS)
-    compressed = _zstd_compress(raw)
+    compressed = _zstd_compress(raw, level)
     return _MAGIC_ZSTD + _VERSION_V1 + compressed
 
 

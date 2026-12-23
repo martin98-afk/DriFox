@@ -7,7 +7,7 @@
 
 用法：
   python scripts/compact_sessions_db.py --dry-run
-  python scripts/compact_sessions_db.py --keep 4 --page-size 16384
+  python scripts/compact_sessions_db.py --keep 4 --page-size 65536
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="压缩 sessions.db 消息日志并回收空间")
     ap.add_argument("--db", default=str(DEFAULT_DB), help="sessions.db 路径")
     ap.add_argument("--keep", type=int, default=4, help="每会话保留最近版本数（默认 4）")
-    ap.add_argument("--page-size", type=int, default=16384, help="VACUUM 后页大小（默认 16384）")
+    ap.add_argument("--page-size", type=int, default=65536, help="VACUUM 后页大小（默认 65536）")
     ap.add_argument("--dry-run", action="store_true", help="只统计，不写库")
     ap.add_argument("--no-backup", action="store_true", help="跳过执行前备份")
     args = ap.parse_args()

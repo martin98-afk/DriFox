@@ -103,7 +103,11 @@ class DatabaseManager:
             # cache_size=-16000 与 session_store.py 同值项）——双低档避免
             # 「mmap 全量映射 + 页缓存再拷一份」的双重缓存驻留。
             cursor.execute("PRAGMA mmap_size=16777216")
-            # 外键约束
+            cursor.execute("PRAGMA mmap_size=16777216")
+            # WAL 自动 checkpoint 阈值按页大小换算成约 16MB（64K 页 → 256 页），
+            # 防止大页下默认 1000 页把 WAL 撑到 64MB
+            page_size = cursor.execute("PRAGMA page_size").fetchone()[0] or 4096
+            cursor.execute(f"PRAGMA wal_autocheckpoint={max(64, 16 * 1024 * 1024 // page_size)}")
             cursor.execute("PRAGMA foreign_keys=ON")
             self._wal_mode_enabled = True
         except Exception as e:

@@ -64,38 +64,16 @@ def _session(session_id, messages):
     }
 
 
-def test_extras_table_created(store):
-    ok, rows = store._db.execute_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='session_msg_extras'")
-    assert ok and rows, "session_msg_extras 表应自动创建"
-
-
-def test_extras_query_uses_primary_key_index(store):
-    """(session_id, msg_idx) 查询由主键自动索引覆盖，不再建冗余 idx_msg_extras_session。"""
+def test_extras_served_from_message_log_objects(store):
+    """剥离字段统一存 message_log 对象 extra，旧 session_msg_extras 表不再创建。"""
     ok, rows = store._db.execute_sql(
-        "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_msg_extras_session'"
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='session_msg_extras'"
     )
-    assert ok and not rows, "冗余索引 idx_msg_extras_session 不应再创建"
-    plan = store._db._conn.execute(
-        "EXPLAIN QUERY PLAN SELECT msg_idx, field, value FROM session_msg_extras "
-        "WHERE session_id=? AND msg_idx IN (?, ?)",
-        ("s", 1, 2),
-    ).fetchall()
-    detail = " ".join(str(row[-1]) for row in plan)
-    assert "sqlite_autoindex_session_msg_extras_1" in detail, detail
-
-
-def test_extras_table_schema(store):
-    """表 schema：复合主键 (session_id, msg_idx, field) + value BLOB"""
-    cols = store._db.get_table_info("session_msg_extras")
-    col_names = {c["name"] for c in cols}
-    assert col_names == {"session_id", "msg_idx", "field", "value"}, f"列名集合不符：{col_names}"
-    # 主键集合检查
-    pk_cols = [c["name"] for c in cols if c["pk"] > 0]
-    assert pk_cols == ["session_id", "msg_idx", "field"], f"复合主键顺序不符：{pk_cols}"
-    # value 类型应为 BLOB
-    value_col = next(c for c in cols if c["name"] == "value")
-    assert value_col["type"].upper() == "BLOB", f"value 应为 BLOB，实际 {value_col['type']}"
-
+    assert ok and not rows, "旧 session_msg_extras 表不应再创建"
+    messages = [_msg("assistant", f"a{i}", reasoning_content=f"t{i}") for i in range(6)]
+    store.save_session(_session("s-obj", messages))
+    extra = store.load_msg_extras("s-obj")
+    assert extra and extra[0]["reasoning_content"] == "t0"
 
 def test_save_offloads_fields_outside_keep_window(store):
     """保活窗外三字段剥离 + 主 blob 轻量化 + _x_idx 哨兵；内存事实源不被污染。"""
@@ -118,12 +96,9 @@ def test_save_offloads_fields_outside_keep_window(store):
         assert "_x_idx" not in m, "保活窗内消息不应有哨兵"
     # 内存事实源不被污染（save 不就地修改入参）
     assert messages[0].get("reasoning_content") == "think-0"
-    # extras 表落行验证（读回 API 在 Task 4 提供，此处直查表）
-    ok, rows = store._db.execute_sql(
-        "SELECT msg_idx, field FROM session_msg_extras WHERE session_id='s1' AND msg_idx=0"
-    )
-    assert ok and rows, "msg_idx=0 应有 extras 行"
-    assert {r["field"] for r in rows} == {"reasoning_content"}
+    # 剥离字段读回验证（数据源为 message_log 对象 extra）
+    extra = store.load_msg_extras("s1", [0])
+    assert extra.get(0, {}).get("reasoning_content") == "think-0"
 
 
 def test_keep_window_fields_retained(store):
@@ -186,10 +161,9 @@ def test_legacy_blob_fields_tolerated(store):
     # 6 条消息，窗外 3 条 + 保活窗 3 条
     messages = [_msg("assistant", f"a{i}", reasoning_content=f"legacy-{i}") for i in range(6)]
     store.save_session(_session("s4", messages))
-    # 手动还原旧形态：清 extras、主 blob 塞回带字段版本
+    # 手动还原旧形态：主 blob 塞回带字段版本
     from app.core.store.serde import serialize
 
-    store._db.execute_sql("DELETE FROM session_msg_extras WHERE session_id='s4'")
     store._db.execute_sql("UPDATE sessions SET messages=? WHERE session_id='s4'", (serialize(messages),))
     loaded = store.get_session("s4")
     # 窗外条目原样读出（兼容老数据）
@@ -480,10 +454,7 @@ def test_reload_then_append_save_preserves_tool_args(store, source):
         messages.append(_msg("assistant", f"a{i}"))
     store.save_session(_session("sa", messages))
 
-    ok, rows = store._db.execute_sql(
-        "SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id='sa'"
-    )
-    assert rows[0]["n"] > 0, "前置：保存后应有 extras 行"
+    assert store.load_msg_extras("sa"), "前置：保存后应有 extras"
 
     # 模拟加载历史会话：get_session_messages 返回轻量形态（修复前）或全量（修复后）
     hm = HistoryManager()
@@ -509,10 +480,7 @@ def test_reload_then_append_save_preserves_tool_args(store, source):
     merged = merge_session_messages(loaded)
     store.save_session(_session("sa", merged))
 
-    ok, rows = store._db.execute_sql(
-        "SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id='sa'"
-    )
-    assert rows[0]["n"] > 0, "再保存后 extras 行被清空（历史参数数据丢失）"
+    assert store.load_msg_extras("sa"), "再保存后 extras 被清空（历史参数数据丢失）"
 
     full = store.get_full_messages("sa")
     roundtrip = {

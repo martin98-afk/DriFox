@@ -159,19 +159,17 @@ def test_streaming_tick_beyond_window_or_shrink_runs_full_chain(store):
     sid = "s-guard"
     msgs = _mk_msgs(20)
     repo.save(_make_session(sid, msgs))
-    ok, rows = repo._execute("SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id = ?", (sid,))
-    before = rows[0]["n"]
+    before = len(repo.load_extras_for_session(sid) or {})
     # 超窗：追加 5 条 + partial 尾条（len 增 6 > 窗宽 3 → 有消息滑出窗）
     add = _mk_msgs(5) + [{"role": "assistant", "content": "半截…", "_partial": True, "timestamp": "t"}]
     repo.save(_make_session(sid, msgs + add))
-    ok, rows = repo._execute("SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id = ?", (sid,))
-    assert rows[0]["n"] != before, "超窗流式拍必须走全链落 extras"
+    assert len(repo.load_extras_for_session(sid) or {}) != before, "超窗流式拍必须走全链落 extras"
     # 截断：流式尾条 + 消息变短（超窗守卫 → 全链落 extras）
     short = msgs[:10] + [{"role": "assistant", "content": "半截…", "_partial": True, "timestamp": "t"}]
     repo.save(_make_session(sid, short))
-    ok, rows = repo._execute("SELECT COUNT(*) AS n FROM session_msg_extras WHERE session_id = ?", (sid,))
-    # n=11，keep_from=8 → 窗外 idx 0..7，带字段的是 assistant idx 1,3,5,7 → 12 行
-    assert rows[0]["n"] == 12, f"截断流式拍应走全链落 extras（预期 12 行，实得 {rows[0]['n']}）"
+    # n=11，keep_from=8 → 窗外 idx 0..7，带字段的是 assistant idx 1,3,5,7 → 4 组
+    assert len(repo.load_extras_for_session(sid) or {}) == 4, "截断流式拍应走全链落 extras"
+    assert len(repo.load_extras_for_session(sid) or {}) == 4, "截断流式拍应走全链落 extras"
     got = repo.get_full_messages(sid)
     core = short[:10]
     for i, m in enumerate(got[:10]):
