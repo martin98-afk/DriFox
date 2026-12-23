@@ -223,8 +223,8 @@ def test_archive_sessions_by_run_id(hm, store):
     assert "s2" not in ids
     assert "s3" in ids
 
-    # 归档区：逐条显示成员会话（2 个 JSON 文件，不做合并）
-    archived = list(hm.archive_dir.glob("*.json"))
+    # 归档区：逐条显示成员会话（2 个归档文件，不做合并；新格式为 jsonl+zstd）
+    archived = list(hm.archive_dir.glob("*.jsonl.zst"))
     assert len(archived) == 2
 
 

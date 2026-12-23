@@ -3118,6 +3118,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 启动子智能体日志自动清理（每6小时清理一次，保留14天）
         self._start_subagent_log_cleanup()
 
+        # 启动闲置会话自动归档检查（全局单 timer，10 分钟一轮）
+        self._start_auto_archive_timer()
+
         # 团队成员窗口：角色工具权限覆盖补应用（幂等）。
         # 背景：apply_agent 只在 /team --load 的延迟 join 与 /agent 命令路径执行；
         # 重启恢复/重建的成员窗口不会经过这两条路径，controller 停留在用户模式
@@ -3213,6 +3216,108 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     logger.info(f"[Cleanup] 已清理 {deleted} 条子代理日志（保留14天）")
         except Exception as e:
             logger.warning(f"[Cleanup] 子代理日志清理异常: {e}")
+
+    # ── 闲置会话自动归档 ────────────────────────────────────
+
+    @classmethod
+    def _on_class_auto_archive_timer(cls):
+        """类级自动归档 timer 回调：找任意存活窗口执行扫描"""
+        for win in window_registry.alive_window_instances():
+            if not getattr(win, "_is_destroyed", False):
+                try:
+                    win._do_auto_archive_scan()
+                except Exception as e:
+                    logger.warning(f"[AutoArchive] 扫描异常: {e}")
+                return
+
+    @classmethod
+    def _start_auto_archive_timer(cls):
+        """启动闲置会话自动归档定时器（全局仅一个，10 分钟一轮）"""
+        if getattr(window_registry, "auto_archive_timer", None) is not None:
+            return
+        timer = QTimer()
+        timer.setInterval(10 * 60 * 1000)
+        timer.timeout.connect(cls._on_class_auto_archive_timer)
+        timer.start()
+        window_registry.auto_archive_timer = timer
+        # 启动后延迟首扫：错开启动期装配，不拖慢首帧
+        QTimer.singleShot(5000, cls._on_class_auto_archive_timer)
+
+    @classmethod
+    def stop_auto_archive_timer(cls):
+        """退出前停止自动归档 timer，避免悬空回调"""
+        timer = getattr(window_registry, "auto_archive_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except RuntimeError:
+                pass
+            window_registry.auto_archive_timer = None
+
+    @classmethod
+    def trigger_auto_archive_check(cls):
+        """配置变更后立即跑一次自动归档检查（设置页写配置时调用）"""
+        cls._on_class_auto_archive_timer()
+
+    def _do_auto_archive_scan(self):
+        """闲置会话自动归档：读配置 → 排除各窗口当前会话 → 派发后台归档。
+
+        写盘与删库在 HistoryManager 后台线程完成；完成回调里清理状态并通知
+        历史/欢迎卡片刷新。
+        """
+        hm = self.history_manager
+        if hm is None:
+            return
+        try:
+            from app.utils.config import Settings
+            from app.utils.session_auto_archive import resolve_auto_archive_days
+
+            days = resolve_auto_archive_days(Settings.get_instance().session_auto_archive_days.value)
+        except Exception as e:
+            logger.warning(f"[AutoArchive] 读取自动归档配置失败: {e}")
+            return
+        if not days:
+            return
+        exclude: set = set()
+        for win in window_registry.alive_window_instances():
+            if getattr(win, "_is_destroyed", False):
+                continue
+            for attr in ("_current_session_id", "_displayed_session_id"):
+                sid = getattr(win, attr, None)
+                if sid:
+                    exclude.add(sid)
+        owner = self
+
+        def _on_archived(archived_ids: list):
+            if getattr(owner, "_is_destroyed", False):
+                return
+            ids = [sid for sid in (archived_ids or []) if sid]
+            if not ids:
+                return
+            try:
+                if owner.backend.tool_executor and owner.backend.file_recorder:
+                    for sid in ids:
+                        owner.backend.file_recorder.clear_session(sid)
+            except Exception:
+                pass
+            try:
+                owner._drop_session_workspace_states(ids)
+            except Exception as e:
+                logger.warning(f"[AutoArchive] 清理归档会话工作区状态失败: {e}")
+            if owner._current_session_id in set(ids):
+                # 前置排除已挡住当前会话；竞态下真被归档时切新会话
+                owner._reset_after_chat_removal()
+            owner._notify_history_data_changed()
+            logger.info(f"[AutoArchive] 已自动归档 {len(ids)} 个闲置会话")
+
+        try:
+            candidates = hm.auto_archive_scan(days, exclude_ids=exclude, on_done=_on_archived)
+        except Exception as e:
+            logger.warning(f"[AutoArchive] 扫描失败: {e}")
+            return
+        if candidates:
+            logger.info(f"[AutoArchive] 派发自动归档 {len(candidates)} 个闲置会话（>{days} 天）")
 
     def _safe_timer_call(self, func):
         """安全执行 QTimer.singleShot 回调，在 widget 已销毁时自动跳过
@@ -28985,6 +29090,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 停止全局子智能体日志清理定时器，避免退出后悬空回调（修 #3 timer：含 deleteLater 兜底）
         cls.stop_subagent_log_cleanup()
+        # 停止自动归档定时器
+        cls.stop_auto_archive_timer()
         for win in window_registry.alive_window_instances():
             if getattr(win, "_is_destroyed", False):
                 continue

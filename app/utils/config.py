@@ -991,6 +991,15 @@ class Settings(QConfig):
     # 单实例限制：开启后同时只允许运行一个 Drifox 实例（重启生效）
     enable_single_instance = ConfigItem("General", "EnableSingleInstance", False, BoolValidator())
 
+    # 闲置会话自动归档：off 关闭 / 7 / 14 / 30 天无新消息自动归档为 jsonl+zstd
+    # 归档文件并从历史列表移除（内容不删，可在归档页恢复）
+    session_auto_archive_days = ConfigItem(
+        "General",
+        "SessionAutoArchiveDays",
+        "off",
+        OptionsValidator(["off", "7", "14", "30"]),
+    )
+
     # 系统密钥存储（keyring）：开启后服务商 API Key / OAuth token 迁入 OS 凭证库，
     # app.config 落盘不含明文；关闭则回退明文落盘（与旧版一致）。
     # 注意：v0.5.12 起真正判定源是 secret_mode，本项仅用于老配置的一次性迁移。

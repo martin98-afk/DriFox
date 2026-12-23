@@ -3291,6 +3291,23 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                             },
                         ],
                     },
+                    {
+                        "title": "会话与归档",
+                        "rows": [
+                            {
+                                "type": "select",
+                                "key": "session_auto_archive_days",
+                                "title": "闲置会话自动归档",
+                                "desc": "超过所选天数没有新消息的会话会自动归档为压缩文件并从历史列表移除；归档内容不删除，可在归档页恢复",
+                                "options": [
+                                    {"value": "off", "label": "关闭"},
+                                    {"value": "7", "label": "7 天"},
+                                    {"value": "14", "label": "14 天"},
+                                    {"value": "30", "label": "30 天"},
+                                ],
+                            },
+                        ],
+                    },
                 ]
             },
             values_provider=self._common_values,
@@ -3325,6 +3342,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 "notify_sound": lambda v: self._write_common_option(
                     self.cfg.llm_notify_sound, v
                 ),
+                "session_auto_archive_days": self._write_auto_archive_days,
             },
             actions={
                 "pick_workspaces_dir": self._pick_workspaces_dir,
@@ -3352,6 +3370,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "notify_skip_focused": bool(self.cfg.llm_notify_skip_focused.value),
             "notify_sound": str(self.cfg.llm_notify_sound.value),
             "crash_notify": bool(self.cfg.crash_notify_on_startup.value),
+            "session_auto_archive_days": str(self.cfg.session_auto_archive_days.value or "off"),
         }
 
     def _write_common_switch(self, item, raw: str, on_change=None) -> None:
@@ -3367,6 +3386,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if str(item.value) == str(raw):
             return
         self.cfg.set(item, str(raw), save=True)
+
+    def _write_auto_archive_days(self, raw: str) -> None:
+        """闲置会话自动归档天数：落配置后立即跑一次扫描（无存活窗口时忽略）。"""
+        self._write_common_option(self.cfg.session_auto_archive_days, raw)
+        try:
+            from app.main_widget import OpenAIChatToolWindow
+
+            OpenAIChatToolWindow.trigger_auto_archive_check()
+        except Exception as e:  # noqa: BLE001 - 触发受控失败不影响配置保存
+            logger.warning(f"[LLMSettingsCard] 触发自动归档检查失败: {e}")
 
     def _sync_common_value(self, key: str, value) -> None:
         """把权威值推回 Web 页（副作用回滚配置时用）"""

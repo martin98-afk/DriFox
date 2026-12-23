@@ -32,6 +32,14 @@ from app.core.conversation.message_content import (
     normalize_message,
 )
 from app.core.infra.token_estimator import count_messages_tokens
+from app.core.store.archive_codec import (
+    ARCHIVE_SUFFIX,
+    archive_paths,
+    archive_stem,
+    read_archive_header,
+    read_session_archive,
+    write_session_archive,
+)
 from app.core.store.session_repository import extract_last_user_ts
 from app.plugins.contracts.storage import SessionBulkGetCapability, SessionStreamCapability
 from app.utils.utils import deserialize_from_json, get_app_data_dir, serialize_for_json
@@ -284,7 +292,7 @@ class _ArchiveScanTask(QRunnable):
     工作流程（在后台线程）：
     1. listdir + stat 拿到所有归档文件的 mtime（不读内容）
     2. 对比 self._cache，mtime 未变 → 复用缓存
-    3. mtime 变了或无缓存 → 打开 + json.loads + 提取 preview
+    3. mtime 变了或无缓存 → 解 header 行（jsonl.zst）或整读旧 JSON + 提取 preview
     4. 按 mtime 倒序排序后通过 signals.finished 发回主线程
     """
 
@@ -311,7 +319,7 @@ class _ArchiveScanTask(QRunnable):
                 return
 
             try:
-                files = list(self._archive_dir.glob("*.json"))
+                files = archive_paths(self._archive_dir)
             except Exception as e:
                 logger.warning(f"[ArchiveScan] 列出归档目录失败: {e}")
                 self._signals.finished.emit(self._request_id, [])
@@ -352,7 +360,7 @@ class _ArchiveScanTask(QRunnable):
                     continue
                 info = {
                     "session_id": parsed.get("session_id", ""),
-                    "title": parsed.get("title", fp_path.stem[:50]),
+                    "title": parsed.get("title", archive_stem(fp_path)[:50]),
                     "last_time": parsed.get("last_time", ""),
                     "message_count": parsed.get("message_count", 0),
                     "preview": parsed.get("preview", ""),
@@ -381,7 +389,7 @@ class _ArchiveScanTask(QRunnable):
             "path": fp_str,
             "name": fp_path.name,
             "session_id": info.get("session_id", ""),
-            "title": info.get("title", fp_path.stem[:50]),
+            "title": info.get("title", archive_stem(fp_path)[:50]),
             "last_time": info.get("last_time", ""),
             "message_count": info.get("message_count", 0),
             "preview": info.get("preview", ""),
@@ -391,10 +399,9 @@ class _ArchiveScanTask(QRunnable):
 
     @staticmethod
     def _read_and_parse(fp_path: Path) -> Optional[Dict[str, Any]]:
-        """读取单个归档 JSON，提取卡片所需的轻量字段。"""
+        """读取单个归档文件，提取卡片所需的轻量字段（新格式只解 header 行）。"""
         try:
-            with open(fp_path, "r", encoding="utf-8") as f:
-                data = json.loads(f.read())
+            data = read_archive_header(fp_path)
         except Exception as e:
             logger.warning(f"[ArchiveScan] 读取失败: {fp_path}: {e}")
             return None
@@ -408,12 +415,17 @@ class _ArchiveScanTask(QRunnable):
             sum(map(counts_as_session_input, messages)),
         )
         last_time = data.get("last_time") or data.get("saved_at", "")
+        if data.get("archive_schema"):
+            # 新格式 header 不含 messages：预览取写盘时预算好的 preview
+            preview = data.get("preview") or _build_archive_preview(messages, 50)
+        else:
+            preview = _build_archive_preview(messages, 50)
         return {
             "session_id": data.get("session_id", ""),
-            "title": data.get("title", fp_path.stem[:50]),
+            "title": data.get("title", archive_stem(fp_path)[:50]),
             "last_time": last_time,
             "message_count": msg_count,
-            "preview": _build_archive_preview(messages, 50),
+            "preview": preview,
             "project": data.get("project", ""),
         }
 
@@ -1548,21 +1560,23 @@ class HistoryManager:
 
         return count
 
-    def _write_archive_file(self, session: Dict) -> bool:
-        """把会话 JSON 写入归档目录（无共享状态，可在任意线程调用）。"""
+    def _write_archive_file(self, session: Dict, archived_by: str = "manual") -> bool:
+        """把会话写入归档目录（jsonl+zstd；无共享状态，可在任意线程调用）。"""
         title = session.get("title", "未命名")
         last_time = session.get("last_time", datetime.now().strftime("%Y-%m-%d"))
         session_id = session.get("session_id", "unknown")
 
         safe_title = sanitize_filename(title[:50])
         date_str = last_time[:10] if last_time else datetime.now().strftime("%Y-%m-%d")
-        filename = f"{date_str}_{safe_title}_{session_id}.json"
+        filename = f"{date_str}_{safe_title}_{session_id}{ARCHIVE_SUFFIX}"
 
         archive_file = self.archive_dir / filename
 
         try:
-            with open(archive_file, "wb") as f:
-                f.write(json.dumps(serialize_for_json(session), option=json.OPT_INDENT_2))
+            session = dict(session)
+            if not session.get("preview"):
+                session["preview"] = _build_archive_preview(session.get("messages") or [], 50)
+            write_session_archive(archive_file, session, archived_by=archived_by)
         except Exception:
             logger.warning(f"[HistoryManager] 归档失败: {archive_file}")
             return False
@@ -1611,14 +1625,20 @@ class HistoryManager:
     # ── 异步归档（读全量/序列化/写盘/删库转后台线程，主线程零 IO） ──
 
     def archive_session_ids_async(
-        self, session_ids: List[str], on_done: Optional[Callable[[List[str]], None]] = None
+        self,
+        session_ids: List[str],
+        on_done: Optional[Callable[[List[str]], None]] = None,
+        *,
+        archived_by: str = "manual",
     ) -> int:
         """后台归档一组会话（单会话/团队归档共用入口）。
 
-        主线程只做索引查询与内存快照；读全量消息、序列化、写归档 JSON、
+        主线程只做索引查询与内存快照；读全量消息、序列化、写归档文件、
         删除 SQLite 行全部在后台线程完成（原实现在主线程同步执行，大会话/
         多会话项目归档时 UI 冻结）。完成回主线程移除内存记录后调用
         ``on_done(archived_ids)``（已归档并从库中删除的 session_id 列表）。
+
+        archived_by: 归档来源（manual / auto），写入归档 header 供列表区分。
 
         Returns:
             本次受理并派发到后台的会话条数（0 = 未找到可归档记录或都在归档中）
@@ -1631,7 +1651,57 @@ class HistoryManager:
             records = [s for s in self._history_sessions if s.get("session_id") in ids]
         if not records:
             return 0
-        return self._dispatch_archive_task(self._archive_snapshots(records), on_done=on_done)
+        return self._dispatch_archive_task(
+            self._archive_snapshots(records), on_done=on_done, archived_by=archived_by
+        )
+
+    def auto_archive_scan(
+        self,
+        days: int,
+        *,
+        exclude_ids: Optional[Any] = None,
+        on_done: Optional[Callable[[List[str]], None]] = None,
+        now: Optional[float] = None,
+    ) -> List[str]:
+        """闲置会话自动归档：选出超过 days 天无活动的会话并派发后台归档。
+
+        排除：exclude_ids（各窗口当前会话）、运行中会话、置顶、空会话、团队会话；
+        判据见 ``session_auto_archive.select_auto_archive_sessions``。
+
+        Returns:
+            本次派发的 session_id 列表（无候选或全在归档中返回 []）
+        """
+        from app.utils.session_auto_archive import select_auto_archive_sessions
+
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            return []
+        if days <= 0:
+            return []
+        self._ensure_history_loaded()
+        with self._history_lock:
+            records = list(self._history_sessions)
+            streaming = set(self._streaming_ids)
+        candidates = select_auto_archive_sessions(
+            records,
+            now=time.time() if now is None else float(now),
+            days=days,
+            exclude_ids=exclude_ids,
+            streaming_ids=streaming,
+        )
+        if not candidates:
+            return []
+        candidate_set = set(candidates)
+        snapshots = self._archive_snapshots(
+            [r for r in records if r.get("session_id") in candidate_set]
+        )
+        dispatched = self._dispatch_archive_task(
+            snapshots, on_done=on_done, archived_by="auto"
+        )
+        if dispatched <= 0:
+            return []
+        return candidates
 
     def archive_sessions_by_run_id_async(
         self, run_id: str, on_done: Optional[Callable[[List[str]], None]] = None
@@ -1642,7 +1712,7 @@ class HistoryManager:
         records = self.get_team_sessions_by_run_id(run_id)
         if not records:
             return 0
-        return self._dispatch_archive_task(self._archive_snapshots(records), on_done=on_done)
+        return self._dispatch_archive_task(self._archive_snapshots(records), on_done=on_done, archived_by="manual")
 
     def archive_project_async(
         self,
@@ -1743,6 +1813,7 @@ class HistoryManager:
         on_done: Optional[Callable[[List[str]], None]] = None,
         project_name: Optional[str] = None,
         cleanup_project: Optional[Callable[[str], bool]] = None,
+        archived_by: str = "manual",
     ) -> int:
         with self._archive_task_lock:
             fresh = []
@@ -1768,7 +1839,7 @@ class HistoryManager:
 
         def _worker():
             try:
-                self._run_archive_task(task_id, fresh, project_name, cleanup_project)
+                self._run_archive_task(task_id, fresh, project_name, cleanup_project, archived_by)
             except Exception:
                 logger.exception("[HistoryManager] 后台归档任务异常")
                 try:
@@ -1779,14 +1850,14 @@ class HistoryManager:
         threading.Thread(target=_worker, daemon=True, name="history-archive").start()
         return len(fresh)
 
-    def _run_archive_task(self, task_id, snapshots, project_name, cleanup_project):
+    def _run_archive_task(self, task_id, snapshots, project_name, cleanup_project, archived_by="manual"):
         """后台线程：逐条写归档文件；全成功后删库（项目归档走项目级清理）。"""
         archived_ids: List[str] = []
         self._wait_inflight_saves()  # 防在飞旧快照在删除后写回复活
         store = self._session_store if self._use_sqlite else None
         for snap in snapshots:
             sid = snap.get("session_id") or ""
-            if not self._write_archive_snapshot(snap):
+            if not self._write_archive_snapshot(snap, archived_by=archived_by):
                 continue
             if project_name is None and sid and store is not None:
                 try:
@@ -1807,8 +1878,8 @@ class HistoryManager:
         except Exception:
             pass
 
-    def _write_archive_snapshot(self, snap: Dict) -> bool:
-        """后台线程：一条会话快照 → 全量数据 → 归档 JSON。"""
+    def _write_archive_snapshot(self, snap: Dict, archived_by: str = "manual") -> bool:
+        """后台线程：一条会话快照 → 全量数据 → 归档文件（jsonl+zstd）。"""
         sid = snap.get("session_id") or ""
         session = snap if snap.get("messages") else None
         if session is None and sid and self._use_sqlite and self._session_store is not None:
@@ -1819,7 +1890,7 @@ class HistoryManager:
                 logger.warning(f"[HistoryManager] 归档前读取会话全量失败，跳过: {sid}")
                 return False
             session = snap
-        return self._write_archive_file(session)
+        return self._write_archive_file(session, archived_by=archived_by)
 
     def _load_session_from_store(self, session_id: str) -> Optional[Dict]:
         """后台线程：从存储读完整会话（全列 + 全量消息含 extras 合并）。"""
@@ -2030,10 +2101,10 @@ class HistoryManager:
 
     def import_from_json(self, file_path: str) -> Optional[Dict]:
         """
-        从 JSON 文件导入会话
+        从会话文件导入会话（旧 .json 或新 .jsonl.zst 归档）
 
         Args:
-            file_path: JSON 文件路径
+            file_path: 会话文件路径
 
         Returns:
             导入的会话数据，失败返回 None
@@ -2042,9 +2113,13 @@ class HistoryManager:
             # 导入后会立即刷新历史面板，因此必须先完成懒加载，防止刷新时覆盖尚未落盘的导入记录。
             self._ensure_history_loaded()
 
-            with open(file_path, "r", encoding="utf-8") as f:
-                content = f.read()
-                data = deserialize_from_json(json.loads(content))
+            if str(file_path).endswith(ARCHIVE_SUFFIX):
+                # 新格式归档（jsonl+zstd）：读 header + 逐行消息
+                data = read_session_archive(Path(file_path))
+            else:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                    data = deserialize_from_json(json.loads(content))
 
             if not isinstance(data, dict):
                 logger.warning(f"[HistoryManager] 导入失败，非法的会话数据格式: {file_path}")
@@ -2070,9 +2145,14 @@ class HistoryManager:
                 else:
                     # 检查归档目录中是否已有该会话（避免重复导入归档文件）
                     # 🛡️ 排除当前正在导入的文件自身，避免「自己的影子」触发 session_id 重生成
-                    archived_files = [
-                        f for f in self.archive_dir.glob(f"*{existing_session_id}*.json") if str(f) != file_path
-                    ]
+                    archived_files = []
+                    for pattern in (
+                        f"*{existing_session_id}*.json",
+                        f"*{existing_session_id}*{ARCHIVE_SUFFIX}",
+                    ):
+                        archived_files.extend(
+                            f for f in self.archive_dir.glob(pattern) if str(f) != file_path
+                        )
                     if archived_files:
                         logger.warning(
                             f"[HistoryManager] 该会话已在归档目录中: {existing_session_id} ({len(archived_files)} 个其他文件)"
@@ -2142,14 +2222,14 @@ class HistoryManager:
     # ============================================================
 
     def get_archived_session_count(self) -> int:
-        """快速获取归档文件数量（仅 glob，不读内容）。
+        """快速获取归档文件数量（仅 glob，不读内容；含新 .jsonl.zst 与旧 .json）。
 
         用于在异步扫描期间显示骨架屏占位的初始数量。
         """
         if not self.archive_dir.exists():
             return 0
         try:
-            return sum(1 for _ in self.archive_dir.glob("*.json"))
+            return len(archive_paths(self.archive_dir))
         except Exception:
             return 0
 
@@ -2216,7 +2296,7 @@ class HistoryManager:
             # (mtime, item) 局部收集：排序复用循环里已 stat 的 mtime，
             # 免去排序阶段对每条再 getmtime 一次（N 次 stat → 0 次重复 stat）。
             staged: List[Tuple[float, Dict]] = []
-            for json_file in self.archive_dir.glob("*.json"):
+            for json_file in archive_paths(self.archive_dir):
                 fp_str = str(json_file)
                 try:
                     mtime = os.path.getmtime(fp_str)
@@ -2236,11 +2316,10 @@ class HistoryManager:
                     info = cached[1]
                 if info is None:
                     try:
-                        with open(json_file, "r", encoding="utf-8") as f:
-                            data = json.loads(f.read())
+                        data = read_archive_header(json_file)
                         info = {
                             "session_id": data.get("session_id", ""),
-                            "title": data.get("title", json_file.stem[:50]),
+                            "title": data.get("title", archive_stem(json_file)[:50]),
                             "last_time": data.get("last_time", ""),
                             "message_count": data.get("message_count", 0),
                             "preview": data.get("preview", ""),
@@ -2256,7 +2335,7 @@ class HistoryManager:
                         "path": fp_str,
                         "name": json_file.name,
                         "session_id": info.get("session_id", ""),
-                        "title": info.get("title", json_file.stem[:50]),
+                        "title": info.get("title", archive_stem(json_file)[:50]),
                     }
                 )
                 staged.append((mtime, archived_files[-1]))
