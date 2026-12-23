@@ -1439,13 +1439,25 @@ def _session_control(host: Any):
                 # 对话。消息已经由 mailbox 写入，会话引擎只复用 delivery_id 做
                 # 去重，避免再追加一条相同的隐藏消息。
                 if accepted and not busy_before and mode == "queue":
-                    started = target.backend.send_message_to_engine(
-                        str(text),
-                        _target_session_id=str(expected_session_id),
-                        _hook_event=hook_event,
-                        _delivery_id=str(event_id),
-                        _hook_injected=True,
-                    )
+                    target_session = target.backend.get_current_session(str(expected_session_id))
+                    sender = getattr(target.backend, "send_to_session", None)
+                    if callable(sender) and target_session is not None:
+                        started = sender(
+                            str(expected_session_id),
+                            str(text),
+                            session=target_session,
+                            _hook_event=hook_event,
+                            _delivery_id=str(event_id),
+                            _hook_injected=True,
+                        )
+                    else:
+                        started = target.backend.send_message_to_engine(
+                            str(text),
+                            _target_session_id=str(expected_session_id),
+                            _hook_event=hook_event,
+                            _delivery_id=str(event_id),
+                            _hook_injected=True,
+                        )
                     if not started:
                         return False
                 return accepted

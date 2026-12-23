@@ -515,9 +515,9 @@ class ChatBackend(QObject):
         return False
 
     def _persist_internal_delivery_fallback(self, session: ChatSession) -> bool:
-        """宿主回调尚未接线时的最小持久化兜底。"""
+        """宿主回调不可保存目标会话时，按会话 ID 写入历史。"""
         history = self._history_manager
-        if history is None:
+        if history is None or getattr(session, "is_temp", False):
             return False
         sid = str(getattr(session, "session_id", "") or "")
         if not sid:
@@ -538,6 +538,20 @@ class ChatBackend(QObject):
         except Exception as exc:  # noqa: BLE001 - 由调用方回滚并保留收件箱
             logger.warning(f"[ChatBackend] 内部 mailbox 兜底保存失败: {exc}")
             return False
+
+    def _persist_internal_delivery(self, session: ChatSession) -> bool:
+        """优先由 UI 保存当前会话，后台会话则按 ID 走存储兜底。"""
+        persistor = self._internal_delivery_persistor
+        session_id = str(getattr(session, "session_id", "") or "")
+        if callable(persistor):
+            try:
+                if persistor(session):
+                    return True
+            except Exception as exc:  # noqa: BLE001 - 后台会话仍可走独立存储路径
+                logger.warning(f"[ChatBackend] UI mailbox 保存回调失败 {session_id[:8]}: {exc}")
+            if session_id == str(self._ui_session_id or ""):
+                return False
+        return self._persist_internal_delivery_fallback(session)
 
     def deliver_internal_message(
         self,
@@ -578,12 +592,7 @@ class ChatBackend(QObject):
                 # 仍没有内部身份字段。对重复 delivery 做一次同步保存，
                 # 让收件箱下一拍能够确认，而不是永久 hold_live。
                 try:
-                    persistor = self._internal_delivery_persistor
-                    persisted = (
-                        bool(persistor(session))
-                        if callable(persistor)
-                        else self._persist_internal_delivery_fallback(session)
-                    )
+                    persisted = self._persist_internal_delivery(session)
                 except Exception as exc:  # noqa: BLE001 - 保留收件箱重试
                     logger.warning(f"[ChatBackend] 既有 mailbox 消息迁移保存失败: {exc}")
                     return False
@@ -620,12 +629,7 @@ class ChatBackend(QObject):
                     _delivery_id=delivery_id,
                     _hook_injected=True,
                 )
-                persistor = self._internal_delivery_persistor
-                persisted = (
-                    bool(persistor(session))
-                    if callable(persistor)
-                    else self._persist_internal_delivery_fallback(session)
-                )
+                persisted = self._persist_internal_delivery(session)
                 if not persisted:
                     raise OSError("内部 mailbox 消息未确认落库")
             except Exception as exc:  # noqa: BLE001 - 失败必须回滚，收件箱稍后重试
