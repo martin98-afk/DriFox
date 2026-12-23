@@ -1900,10 +1900,11 @@ class FileMentionCard(QWidget):
         return True
 
     def select_group(self, delta: int) -> bool:
-        """Ctrl+↑/↓：跳到上/下一个分组首项
+        """Ctrl+↑/↓ 与 PageUp/PageDown：跳到上/下一个分组首项
 
         组首 = section_title 之后第一个可选项。当前已在该组组首时，
         Ctrl+↑ 继续回上一组（与 IDE「上一个方法」惯例一致）。
+        跳转后滚动到该分类顶部（分组标题行）对齐视口顶部。
         """
         starts: List[int] = []
         n = len(self._filtered_items)
@@ -1919,7 +1920,19 @@ class FileMentionCard(QWidget):
             target = next((s for s in reversed(starts) if s < cur), None)
         if target is None:
             return False
-        return self._commit_selection(target)
+        if not self._commit_selection(target):
+            return False
+        self._scroll_group_to_top(target)
+        return True
+
+    def _scroll_group_to_top(self, target_idx: int):
+        """分组跳转后让该分类顶部（分组标题行）对齐视口顶部"""
+        top_idx = target_idx
+        if target_idx > 0 and self._is_section_index(target_idx - 1):
+            top_idx = target_idx - 1
+        if not (0 <= top_idx < len(self._item_widgets)):
+            return
+        self._scroll_area.verticalScrollBar().setValue(top_idx * ITEM_HEIGHT)
 
     def _collect_session_items(self) -> List[Dict[str, str]]:
         """拉取历史会话列表（@ 卡片「会话」分类）

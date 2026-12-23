@@ -3139,7 +3139,21 @@ class CommandCard(QWidget):
             return False
         self._selected_index = target
         self._update_selection()
+        self._scroll_to_item_top(target)
         return True
+
+    def _scroll_to_item_top(self, item_idx: int):
+        """滚动列表使指定 item 顶部对齐视口（类型分区跳转用）"""
+        if item_idx < 0 or item_idx >= len(self._filtered_items):
+            return
+        target_y = None
+        for kind, idx, y in self._virtual_slots:
+            if kind == "item" and idx == item_idx:
+                target_y = y
+                break
+        if target_y is None:
+            return
+        self._scroll_area.verticalScrollBar().setValue(target_y)
 
     def select_current(self):
         """确认选中当前项"""

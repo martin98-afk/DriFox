@@ -204,6 +204,18 @@ def test_select_group_returns_false_at_boundary(qapp):
     assert card.select_group(1) is False
 
 
+def test_select_group_scrolls_section_title_to_top(qapp):
+    from app.widgets.cards.floating.file_mention_card import ITEM_HEIGHT
+
+    card = _make_card(qapp, index=1)
+    card._item_widgets = [object()] * len(card._filtered_items)
+    sb = card._scroll_area.verticalScrollBar()
+    sb.setRange(0, 1000)
+    assert card.select_group(1) is True
+    # 目标组首 index=3，其前一项 index=2 是分组标题 → 标题行对齐顶部
+    assert sb.value() == 2 * ITEM_HEIGHT
+
+
 def test_select_edge_skips_section_titles(qapp):
     card = _make_card(qapp, index=4)
     assert card.select_edge(first=True) is True

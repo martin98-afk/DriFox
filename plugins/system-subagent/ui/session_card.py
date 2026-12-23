@@ -163,6 +163,9 @@ _FAILED_STATUSES = frozenset({"error", "failed", "cancelled", "stalled", "timeou
 # 历史数据兼容：旧版 worker 把执行异常降级成结果字符串（result="执行出错: xxx"），
 # DB 状态仍是 finished、error 为空，只靠状态判不出来，必须看正文前缀。
 _FAILED_RESULT_PREFIXES = ("执行出错:", "执行失败:", "SubAgent execution error:")
+_LOG_EVENT_TYPES = frozenset(
+    {"progress", "thinking", "ai_response", "tool_call", "tool_result", "tool_error", "finish"}
+)
 
 def _result_is_failure(result: Any, error: Any, status: str = "") -> bool:
     """结果区是否按失败渲染：error 非空 / 终态为失败 / 正文是历史错误字符串。"""
@@ -235,6 +238,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         self.content_layout.addWidget(summary_bar)
 
         self._thread_controls = QWidget(self)
+        self._thread_controls.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._thread_controls.setFixedHeight(44)
         layout = QHBoxLayout(self._thread_controls)
         layout.setContentsMargins(0, 6, 0, 6)
         layout.setSpacing(8)
@@ -259,6 +264,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         layout.addWidget(self._message, 1)
         layout.addWidget(apply_button)
         self._thread_feedback = QLabel()
+        self._thread_feedback.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._thread_feedback.setWordWrap(True)
         self.content_layout.addWidget(self._thread_controls)
         self.content_layout.addWidget(self._thread_feedback)
@@ -356,10 +362,28 @@ class SubAgentSessionCard(BaseSettingsCard):
 
         result = str(self._summary.get("result", "") or "")
         error = str(self._summary.get("error", "") or "")
-        if result or error:
+
+        def is_already_logged(value: str) -> bool:
+            normalized = value.strip()
+            if not normalized:
+                return False
+            candidates = [normalized]
+            if "</think>" in normalized:
+                candidates.append(normalized.rsplit("</think>", 1)[-1].strip())
+            return any(
+                candidate and candidate == str(log.get(field, "") or "").strip()
+                for log in self._logs
+                for candidate in candidates
+                for field in ("content", "result")
+            )
+
+        result_seen = is_already_logged(result)
+        error_seen = is_already_logged(error)
+        fallback = error if error and not error_seen else result if result and not result_seen else ""
+        if fallback:
             failed = _result_is_failure(result, error, self._summary.get("status", ""))
             title = "❌ 执行失败" if failed else "✅ 执行结果"
-            blocks.append({"type": "text", "text": f"{title}\n\n{error or result}"})
+            blocks.append({"type": "text", "text": f"{title}\n\n{fallback}"})
         if not blocks:
             blocks.append({"type": "text", "text": "暂无会话日志"})
         return blocks
@@ -376,6 +400,67 @@ class SubAgentSessionCard(BaseSettingsCard):
         card.set_content(self._logs_to_message_blocks())
         card.show()
         card.ensure_rendered()
+
+    @staticmethod
+    def _log_key(log: Dict[str, Any]) -> tuple:
+        """返回日志去重键，允许任务表日志与 thread_store 事件合并。"""
+        return (
+            str(log.get("type", "") or ""),
+            str(log.get("timestamp", "") or ""),
+            str(log.get("content", "") or ""),
+            str(log.get("tool_call_id", "") or ""),
+            str(log.get("result", "") or ""),
+        )
+
+    def _merge_thread_logs(
+        self,
+        facade: Any,
+        session_id: str,
+        thread_id: str,
+        logs: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """读取同一子线程的全部轮次，避免追问后只显示新轮次。"""
+        store = getattr(facade, "thread_store", None)
+        history = getattr(store, "history", None)
+        if not callable(history) or not thread_id:
+            return list(logs or [])
+        history_logs: List[Dict[str, Any]] = []
+        after = 0
+        # manager 对单页查询有 200 条上限，翻页读取，直到事件耗尽。
+        for _ in range(50):
+            try:
+                events = history(session_id, thread_id, after, 200)
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                break
+            if not events:
+                break
+            page_max = after
+            for event in events:
+                page_max = max(page_max, int(event.get("seq", 0) or 0))
+                if event.get("kind") not in _LOG_EVENT_TYPES:
+                    continue
+                payload = event.get("payload")
+                if isinstance(payload, dict):
+                    history_logs.append(dict(payload))
+            if page_max <= after:
+                break
+            after = page_max
+            if len(events) < 200:
+                break
+
+        if not history_logs:
+            return list(logs or [])
+        merged: List[Dict[str, Any]] = []
+        seen: set[tuple] = set()
+        for log in (*history_logs, *(logs or [])):
+            if not isinstance(log, dict):
+                continue
+            key = self._log_key(log)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(log)
+        return merged
 
     # ───────────────────────────────────────────────────────────
     # 对外接口
@@ -420,10 +505,10 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._ensure_web_view()
         if self._message_card is not None:
             self._message_card.model_name = self._agent_name
-        self._logs = logs
+        self._logs = self._merge_thread_logs(facade, self._bound_session_id, self._thread_id, logs)
         self._summary = summary or {}
         self._logs_provider = logs_provider
-        self._last_log_count = len(logs)
+        self._last_log_count = len(self._logs)
         self._result_appended = bool(self._summary.get("result") or self._summary.get("error"))
 
         self._update_summary_bar()
@@ -558,6 +643,8 @@ class SubAgentSessionCard(BaseSettingsCard):
             logs = data.get("logs", [])
             summary = data.get("summary", {})
             status = data.get("status", summary.get("status", "running"))
+            facade, _ = _current_facade()
+            logs = self._merge_thread_logs(facade, self._bound_session_id, self._thread_id, logs)
 
             if self._empty_page:
                 # 追问新轮次刚派发时日志为空 → 空态页；轮询首次拿到日志/终态必须

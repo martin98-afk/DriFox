@@ -61,6 +61,15 @@ def test_select_group_treats_pinned_as_own_section(qapp):
     assert card._selected_index == 1
 
 
+def test_select_group_scrolls_target_section_to_top(qapp):
+    card = _make_card(0)
+    card._virtual_slots = [("item", i, i * 36) for i in range(len(card._filtered_items))]
+    sb = card._scroll_area.verticalScrollBar()
+    sb.setRange(0, 1000)
+    assert card.select_group(1) is True
+    assert sb.value() == 3 * 36
+
+
 def test_select_group_ignored_in_detail_mode(qapp):
     card = _make_card(0)
     card._detail_mode = True

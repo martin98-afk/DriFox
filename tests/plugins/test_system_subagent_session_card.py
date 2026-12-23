@@ -315,6 +315,56 @@ def test_result_is_failure_distinguishes_states():
     assert f("正常结果", "", "finished") is False
     assert f("", "", "running") is False
 
+
+def test_thread_history_is_merged_with_follow_up_logs(card):
+    """追问生成新 turn 后，卡片仍显示同一 thread 的前序日志。"""
+    from types import SimpleNamespace
+
+    history_pages = [
+        [
+            {
+                "seq": 1,
+                "kind": "ai_response",
+                "payload": {"type": "ai_response", "content": "第一轮", "timestamp": 1},
+            },
+            {
+                "seq": 2,
+                "kind": "status",
+                "payload": "finished",
+            },
+            {
+                "seq": 3,
+                "kind": "ai_response",
+                "payload": {"type": "ai_response", "content": "第二轮", "timestamp": 2},
+            },
+        ],
+        [],
+    ]
+
+    def history(*_args):
+        return history_pages.pop(0)
+
+    facade = SimpleNamespace(thread_store=SimpleNamespace(history=history))
+    merged = card._merge_thread_logs(
+        facade,
+        "session-1",
+        "thread-1",
+        [{"type": "ai_response", "content": "第二轮", "timestamp": 2}],
+    )
+
+    assert [item["content"] for item in merged] == ["第一轮", "第二轮"]
+
+
+def test_message_blocks_do_not_repeat_logged_result(card):
+    """日志已经包含最终回复时，不再把摘要结果追加一遍。"""
+    card._logs = [{"type": "ai_response", "content": "最终回复", "timestamp": 1}]
+    card._summary = {"status": "finished", "result": "最终回复"}
+
+    blocks = card._logs_to_message_blocks()
+
+    assert [block["text"] for block in blocks if block["type"] == "text"] == ["最终回复"]
+    assert all("执行结果" not in block.get("text", "") for block in blocks)
+
 def test_build_html_renders_failure_when_result_is_error_string(card):
     """历史伪成功数据在会话卡不再显示 ✅（截图场景回归）。"""
     card.load(
