@@ -875,6 +875,7 @@ class ServoView(QWidget):
         self._ready = False
         self._dialogs = {}
         self._ime = None
+        self._hold_input_method = False
         self._composing = False
         self._user_content = ([], [])
         self._location_sources = {}
@@ -1290,7 +1291,8 @@ class ServoView(QWidget):
         if self._ime and self._ime["id"] == key:
             self._ime = None
             self._composing = False
-            self.setAttribute(Qt.WA_InputMethodEnabled, False)
+            if not getattr(self, "_hold_input_method", False):
+                self.setAttribute(Qt.WA_InputMethodEnabled, False)
             QGuiApplication.inputMethod().update(Qt.ImQueryAll)
         dialog = self._dialogs.pop(key, None)
         if dialog is not None:
@@ -1353,9 +1355,10 @@ class ServoView(QWidget):
         return super().inputMethodQuery(query)
 
     def inputMethodEvent(self, event):
-        if not self._ime:
-            event.ignore()
-            return
+        # Servo 对部分由脚本聚焦的 input / 弹窗文本框不会发 InputMethod
+        # control，self._ime 为空；但只要 Qt 输入法事件已到达，仍需把组合串
+        # 转发给 host（host 的 composition 直接送入 Servo 当前焦点元素），
+        # 否则这些输入框完全无法用中文输入法打字。
         commit = event.commitString()
         preedit = event.preeditString()
         if commit or (self._composing and not preedit):

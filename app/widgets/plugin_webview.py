@@ -146,6 +146,7 @@ class WebView(QWidget):
         self._user_content = {False: ([], []), True: ([], [])}
         self._inspectors = 0
         self._accessibility_active = False
+        self._input_method_persistent = False
         self._storage_dir = storage_dir
         self._isolated = bool(isolated)
         self._owner_factory = owner_factory
@@ -200,7 +201,28 @@ class WebView(QWidget):
         view.renderProcessTerminated.connect(self.renderProcessTerminated)
         self._layout.addWidget(view)
         self.setFocusProxy(view)
+        if self._input_method_persistent:
+            view._hold_input_method = True
+            view.setAttribute(Qt.WA_InputMethodEnabled, True)
         return view
+
+    def setInputMethodPersistent(self, enabled: bool = True) -> None:
+        """让该页面常开 Qt 输入法通道。
+
+        Servo 对脚本聚焦的 input / 部分弹窗文本框不会发 InputMethod control
+        （ServoView 只在收到该 control 时才打开 WA_InputMethodEnabled），系统
+        输入法不激活导致中文打不了字。开启后 ServoView 始终保持输入法启用，
+        由 inputMethodEvent 把组合串转发给 host；无文本焦点时 Servo 侧忽略。
+        """
+        self._input_method_persistent = bool(enabled)
+        view = self._view
+        if isinstance(view, ServoView):
+            view._hold_input_method = self._input_method_persistent
+            if self._input_method_persistent:
+                view.setAttribute(Qt.WA_InputMethodEnabled, True)
+                from PyQt5.QtGui import QGuiApplication
+
+                QGuiApplication.inputMethod().update(Qt.ImQueryAll)
 
     def _on_zoom_gesture(self, factor, x, y):
         if self.receivers(self.controlWheel):

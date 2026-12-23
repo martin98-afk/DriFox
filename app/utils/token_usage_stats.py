@@ -1,19 +1,71 @@
-"""本机 token 用量统计：从会话存储聚合近一年的每日用量（个人信息页热力图用）。
+"""本机 token 用量统计：增量统计表 + 首次全量回填（个人信息页热力图用）。
 
 数据来源是 assistant 消息的 ``token_usage``（input / output，见 chat_worker.
-``_build_token_usage``）与 ``model_name``，按消息本地时间戳切日。只有真实 API
-返回的用法（非 ``estimated`` 本地估算）才算，避免估算值污染热力格。
+``_build_token_usage``）与 ``model_name``，按消息本地时间戳切日；``estimated``
+的本地估算值不计。
+
+存储（与 sessions.db 同库，经 DatabaseManager 单例）：
+
+- ``token_usage_daily(day, input, output)``：每日合计
+- ``token_usage_daily_models(day, model, total)``：每日每模型合计
+- ``token_usage_sessions(session_id, contrib)``：每个会话已计入的贡献快照（JSON）
+- ``token_usage_meta(key, value)``：``backfilled=1`` 标记首次回填已完成
+
+增量路径：``SessionRepository.save`` 成功后调 ``record_session_usage``，重算该会话
+贡献并与快照做差，只写差值；``delete`` 成功后调 ``record_session_deleted`` 回退。
+首次使用（打开个人信息页）时 ``ensure_backfilled`` 全量回填一次；回填期间发生的
+保存/删除记入待处理集合，回填结束后补差。
 """
 
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import threading
-import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-_CACHE_TTL_S = 300.0
+from loguru import logger
+
 _DEFAULT_DAYS = 368  # 53 周 × 7 天 - 3，与热力图列对齐
+
+_sync_lock = threading.Lock()  # 串行化回填 / 增量写入 / 待处理补差
+_pending_lock = threading.Lock()
+_pending_sids: set = set()
+_backfilled = False
+_backfilling = False
+_tables_ready = False
+
+_TABLE_DDL = (
+    "CREATE TABLE IF NOT EXISTS token_usage_daily ("
+    "day TEXT PRIMARY KEY, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS token_usage_daily_models ("
+    "day TEXT NOT NULL, model TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, model))",
+    "CREATE TABLE IF NOT EXISTS token_usage_sessions ("
+    "session_id TEXT PRIMARY KEY, contrib TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS token_usage_meta (key TEXT PRIMARY KEY, value TEXT)",
+)
+
+
+def _get_db():
+    """与会话存储共用的 DatabaseManager 单例；未连接返回 None。"""
+    try:
+        from app.utils.db_manager import DatabaseManager
+
+        db = DatabaseManager()
+        if db is None or getattr(db, "_conn", None) is None:
+            return None
+        return db
+    except Exception:
+        return None
+
+
+def _get_engine():
+    try:
+        from app.core.conversation.backend import get_session_storage
+
+        return get_session_storage()
+    except Exception:
+        return None
 
 
 def _message_day(msg: Dict[str, Any]) -> Optional[_dt.date]:
@@ -33,12 +85,358 @@ def _message_day(msg: Dict[str, Any]) -> Optional[_dt.date]:
     return None
 
 
-def _iter_sessions(engine, start_iso: str):
-    """按 updated_at 倒序分页遍历窗口可达的会话；比窗口更早就停。
+def _contribution(messages) -> Dict[str, Any]:
+    """单个会话的消息列表 → 贡献快照 ``{"days": {day: [in, out]}, "models": {day: {model: total}}}``。"""
+    days: Dict[str, list] = {}
+    models: Dict[str, Dict[str, int]] = {}
+    for msg in messages or []:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        usage = msg.get("token_usage")
+        if not isinstance(usage, dict) or usage.get("estimated"):
+            continue
+        try:
+            inp = int(usage.get("input") or 0)
+            out = int(usage.get("output") or 0)
+        except (TypeError, ValueError):
+            continue
+        if inp <= 0 and out <= 0:
+            continue
+        day = _message_day(msg)
+        if day is None:
+            continue
+        day_iso = day.isoformat()
+        slot = days.setdefault(day_iso, [0, 0])
+        slot[0] += inp
+        slot[1] += out
+        model = str(msg.get("model_name") or "").strip() or "未知模型"
+        by_model = models.setdefault(day_iso, {})
+        by_model[model] = by_model.get(model, 0) + inp + out
+    return {"days": days, "models": models}
 
-    ``get_sessions_lightweight`` 走 SQL ``ORDER BY updated_at DESC LIMIT/OFFSET``，
-    排序由 SQL 保证，因此遇到早于窗口的行即可整体结束，避免读全库。
-    """
+
+def _dump_contrib(contrib: Dict[str, Any]) -> str:
+    return json.dumps(contrib, ensure_ascii=False, separators=(",", ":"))
+
+
+def _ensure_tables(db) -> bool:
+    global _tables_ready
+    if _tables_ready:
+        return True
+    for sql in _TABLE_DDL:
+        ok, err = db.execute_sql(sql)
+        if not ok:
+            logger.debug(f"[TokenUsage] 建表失败: {err}")
+            return False
+    _tables_ready = True
+    return True
+
+
+def _load_contrib(db, sid: str) -> Optional[Dict[str, Any]]:
+    ok, rows = db.execute_sql("SELECT contrib FROM token_usage_sessions WHERE session_id = ?", (sid,))
+    if not ok or not rows:
+        return None
+    try:
+        data = json.loads(rows[0].get("contrib") or "{}")
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _delta_statements(old: Dict[str, Any], new: Dict[str, Any]) -> List[tuple]:
+    """old → new 的差值写语句（只含非零差值）。"""
+    stmts: List[tuple] = []
+    old_days = old.get("days") or {}
+    new_days = new.get("days") or {}
+    for day in set(old_days) | set(new_days):
+        o = old_days.get(day) or [0, 0]
+        n = new_days.get(day) or [0, 0]
+        di = int(n[0] or 0) - int(o[0] or 0)
+        do = int(n[1] or 0) - int(o[1] or 0)
+        if di or do:
+            stmts.append(
+                (
+                    "INSERT INTO token_usage_daily(day, input, output) VALUES(?, ?, ?) "
+                    "ON CONFLICT(day) DO UPDATE SET input = input + excluded.input, "
+                    "output = output + excluded.output",
+                    (day, di, do),
+                )
+            )
+    old_models = old.get("models") or {}
+    new_models = new.get("models") or {}
+    for day in set(old_models) | set(new_models):
+        od = old_models.get(day) or {}
+        nd = new_models.get(day) or {}
+        for model in set(od) | set(nd):
+            d = int(nd.get(model) or 0) - int(od.get(model) or 0)
+            if d:
+                stmts.append(
+                    (
+                        "INSERT INTO token_usage_daily_models(day, model, total) VALUES(?, ?, ?) "
+                        "ON CONFLICT(day, model) DO UPDATE SET total = total + excluded.total",
+                        (day, model, d),
+                    )
+                )
+    return stmts
+
+
+def _apply_session_locked(db, sid: str, new: Dict[str, Any]) -> None:
+    old = _load_contrib(db, sid) or {}
+    if old == new:
+        return
+    stmts = _delta_statements(old, new)
+    stmts.append(
+        (
+            "INSERT INTO token_usage_sessions(session_id, contrib) VALUES(?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET contrib = excluded.contrib",
+            (sid, _dump_contrib(new)),
+        )
+    )
+    db.execute_sql_batch_immediate(stmts)
+
+
+def _delete_session_locked(db, sid: str) -> None:
+    old = _load_contrib(db, sid)
+    if old is None:
+        return
+    stmts = _delta_statements(old, {})
+    stmts.append(("DELETE FROM token_usage_sessions WHERE session_id = ?", (sid,)))
+    db.execute_sql_batch_immediate(stmts)
+
+
+def _reconcile_locked(db, sid: str) -> None:
+    """按库内最新消息重算该会话贡献（回填期间积压的保存/删除补差）。"""
+    engine = _get_engine()
+    if engine is None:
+        return
+    try:
+        messages = engine.get_full_messages(sid)
+    except Exception:
+        return
+    if not isinstance(messages, list):
+        return
+    if not messages:
+        _delete_session_locked(db, sid)
+    else:
+        _apply_session_locked(db, sid, _contribution(messages))
+
+
+def _drain_pending_locked() -> None:
+    db = _get_db()
+    if db is None:
+        return
+    while True:
+        with _pending_lock:
+            if not _pending_sids:
+                return
+            batch = list(_pending_sids)
+            _pending_sids.clear()
+        for sid in batch:
+            try:
+                _reconcile_locked(db, sid)
+            except Exception as exc:  # noqa: BLE001 - 单会话补差失败不拖垮其余
+                logger.debug(f"[TokenUsage] 补差失败 {sid[:8]}: {exc}")
+
+
+def _iter_all_sessions(engine):
+    """分页遍历全部会话轻量行（回填用）。"""
+    page = 200
+    offset = 0
+    while True:
+        try:
+            rows = engine.get_sessions_lightweight(limit=page, offset=offset)
+        except Exception:
+            return
+        if not rows:
+            return
+        for row in rows:
+            if isinstance(row, dict):
+                yield row
+        if len(rows) < page:
+            return
+        offset += page
+
+
+def _backfill_locked(db) -> None:
+    """首次全量回填：清空统计表，按库内全部会话重建。"""
+    global _backfilling
+    _backfilling = True
+    try:
+        db.execute_sql_batch_immediate(
+            [
+                ("DELETE FROM token_usage_daily", ()),
+                ("DELETE FROM token_usage_daily_models", ()),
+                ("DELETE FROM token_usage_sessions", ()),
+            ]
+        )
+        daily: Dict[str, list] = {}
+        models: Dict[str, Dict[str, int]] = {}
+        session_rows: List[tuple] = []
+        engine = _get_engine()
+        if engine is not None:
+            for light in _iter_all_sessions(engine):
+                sid = str(light.get("session_id") or "")
+                if not sid:
+                    continue
+                try:
+                    messages = engine.get_full_messages(sid)
+                except Exception:
+                    continue
+                if not isinstance(messages, list):
+                    continue
+                contrib = _contribution(messages)
+                if not contrib["days"]:
+                    continue
+                session_rows.append((sid, _dump_contrib(contrib)))
+                for day, pair in contrib["days"].items():
+                    slot = daily.setdefault(day, [0, 0])
+                    slot[0] += pair[0]
+                    slot[1] += pair[1]
+                for day, by_model in contrib["models"].items():
+                    target = models.setdefault(day, {})
+                    for model, total in by_model.items():
+                        target[model] = target.get(model, 0) + total
+        stmts: List[tuple] = []
+        for day, pair in daily.items():
+            stmts.append(
+                ("INSERT INTO token_usage_daily(day, input, output) VALUES(?, ?, ?)", (day, pair[0], pair[1]))
+            )
+        for day, by_model in models.items():
+            for model, total in by_model.items():
+                stmts.append(
+                    (
+                        "INSERT INTO token_usage_daily_models(day, model, total) VALUES(?, ?, ?)",
+                        (day, model, total),
+                    )
+                )
+        for sid, blob in session_rows:
+            stmts.append(("INSERT INTO token_usage_sessions(session_id, contrib) VALUES(?, ?)", (sid, blob)))
+        stmts.append(
+            (
+                "INSERT INTO token_usage_meta(key, value) VALUES('backfilled', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (),
+            )
+        )
+        db.execute_sql_batch_immediate(stmts)
+    finally:
+        _backfilling = False
+
+
+def ensure_backfilled() -> bool:
+    """确保统计表已建立并完成首次回填；返回是否可用。"""
+    global _backfilled
+    if _backfilled:
+        return True
+    db = _get_db()
+    if db is None:
+        return False
+    with _sync_lock:
+        if _backfilled:
+            return True
+        if not _ensure_tables(db):
+            return False
+        ok, rows = db.execute_sql("SELECT value FROM token_usage_meta WHERE key = 'backfilled'")
+        if ok and rows and str(rows[0].get("value") or "") == "1":
+            _backfilled = True
+            return True
+        try:
+            _backfill_locked(db)
+        except Exception as exc:  # noqa: BLE001 - 回填失败下次再试
+            logger.warning(f"[TokenUsage] 回填失败: {exc}")
+            return False
+        _backfilled = True
+        _drain_pending_locked()
+        return True
+
+
+def record_session_usage(session_id: str, messages) -> None:
+    """会话保存成功后的增量入口（SessionRepository.save 调用）。"""
+    sid = str(session_id or "")
+    if not sid:
+        return
+    if not _backfilled:
+        if _backfilling:
+            with _pending_lock:
+                _pending_sids.add(sid)
+        return
+    if not _sync_lock.acquire(blocking=False):
+        with _pending_lock:
+            _pending_sids.add(sid)
+        return
+    try:
+        db = _get_db()
+        if db is not None:
+            _apply_session_locked(db, sid, _contribution(messages))
+        _drain_pending_locked()
+    except Exception as exc:  # noqa: BLE001 - 统计失败不影响会话保存
+        logger.debug(f"[TokenUsage] 增量更新失败 {sid[:8]}: {exc}")
+    finally:
+        _sync_lock.release()
+
+
+def record_session_deleted(session_id: str) -> None:
+    """会话删除成功后的回退入口（SessionRepository.delete 调用）。"""
+    sid = str(session_id or "")
+    if not sid or not _backfilled:
+        return
+    if not _sync_lock.acquire(blocking=False):
+        with _pending_lock:
+            _pending_sids.add(sid)
+        return
+    try:
+        db = _get_db()
+        if db is not None:
+            _delete_session_locked(db, sid)
+        _drain_pending_locked()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[TokenUsage] 删除回退失败 {sid[:8]}: {exc}")
+    finally:
+        _sync_lock.release()
+
+
+def load_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS) -> Dict[str, Any]:
+    """个人信息页入口：确保已回填后从统计表读近 ``days`` 天的每日用量与按模型合计。"""
+    today = today or _dt.date.today()
+    start = today - _dt.timedelta(days=days - 1)
+    result: Dict[str, Any] = {
+        "start": start.isoformat(),
+        "end": today.isoformat(),
+        "days": {},
+        "models": [],
+    }
+    db = _get_db()
+    if db is None or not ensure_backfilled():
+        # 无 SQLite 存储（JSON 回退）时退回全量扫描
+        return collect_daily_usage(today=today, days=days)
+    ok, rows = db.execute_sql(
+        "SELECT day, input, output FROM token_usage_daily WHERE day >= ? AND day <= ?",
+        (result["start"], result["end"]),
+    )
+    if ok and rows:
+        for row in rows:
+            inp = int(row.get("input") or 0)
+            out = int(row.get("output") or 0)
+            if inp > 0 or out > 0:
+                result["days"][str(row.get("day"))] = [inp, out]
+    ok, rows = db.execute_sql(
+        "SELECT model, SUM(total) AS total FROM token_usage_daily_models "
+        "WHERE day >= ? AND day <= ? GROUP BY model HAVING total > 0 "
+        "ORDER BY total DESC, model ASC LIMIT 5",
+        (result["start"], result["end"]),
+    )
+    if ok and rows:
+        result["models"] = [[str(r.get("model") or "未知模型"), int(r.get("total") or 0)] for r in rows]
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 全量扫描（JSON 回退 / 无 SQLite 时使用；也是回填逻辑的参照实现）
+# ---------------------------------------------------------------------------
+
+
+def _iter_sessions(engine, start_iso: str):
+    """按 updated_at 倒序分页遍历窗口可达的会话；比窗口更早就停。"""
     page = 200
     offset = 0
     while True:
@@ -63,18 +461,7 @@ def _iter_sessions(engine, start_iso: str):
 
 
 def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS) -> Dict[str, Any]:
-    """聚合近 ``days`` 天各日 token 用量与按模型合计。
-
-    返回::
-
-        {
-          "start": "YYYY-MM-DD", "end": "YYYY-MM-DD",
-          "days": {"YYYY-MM-DD": [input, output], ...},   # 仅含真实用量日期
-          "models": [[模型名, total_tokens], ...],        # 总量降序，最多 5 项
-        }
-
-    存储未就绪 / 无引擎时返回空结构（days 空、models 空），不抛错。
-    """
+    """全量扫描近 ``days`` 天各日 token 用量与按模型合计（无统计表时的回退路径）。"""
     today = today or _dt.date.today()
     start = today - _dt.timedelta(days=days - 1)
     result: Dict[str, Any] = {
@@ -83,12 +470,7 @@ def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_D
         "days": {},
         "models": [],
     }
-    try:
-        from app.core.conversation.backend import get_session_storage
-
-        engine = get_session_storage()
-    except Exception:
-        return result
+    engine = _get_engine()
     if engine is None or not hasattr(engine, "get_sessions_lightweight") or not hasattr(engine, "get_full_messages"):
         return result
 
@@ -136,28 +518,12 @@ def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_D
     return result
 
 
-_cache_lock = threading.Lock()
-_cache: Dict[str, Any] = {"at": 0.0, "data": None}
-
-
-def load_daily_usage(
-    today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS, ttl_s: float = _CACHE_TTL_S
-) -> Dict[str, Any]:
-    """带短 TTL 缓存的聚合入口（供后台线程调用，主线程不要直接调）。"""
-    now = time.time()
-    with _cache_lock:
-        cached = _cache.get("data")
-        if cached is not None and now - float(_cache.get("at") or 0) < ttl_s:
-            return cached
-    data = collect_daily_usage(today=today, days=days)
-    with _cache_lock:
-        _cache["at"] = now
-        _cache["data"] = data
-    return data
-
-
 def clear_cache() -> None:
-    """清空聚合缓存（测试 / 手动刷新用）。"""
-    with _cache_lock:
-        _cache["at"] = 0.0
-        _cache["data"] = None
+    """重置进程内状态（测试用）：回填标记、待处理集合与建表标记。"""
+    global _backfilled, _backfilling, _tables_ready
+    with _sync_lock:
+        _backfilled = False
+        _backfilling = False
+        _tables_ready = False
+        with _pending_lock:
+            _pending_sids.clear()

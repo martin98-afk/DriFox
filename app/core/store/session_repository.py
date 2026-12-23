@@ -863,12 +863,20 @@ class SessionRepository:
             return False
         with self._cache_lock:
             try:
-                return self._save_locked(session, sid)
+                ok = self._save_locked(session, sid)
             except Exception as e:
                 self._content_hash_cache.pop(sid, None)
                 self._extras_written.pop(sid, None)
                 logger.error(f"[SessionRepository] 会话事务回滚 {sid}: {e}")
                 return False
+        if ok:
+            try:
+                from app.utils.token_usage_stats import record_session_usage
+
+                record_session_usage(sid, session.get("messages") or [])
+            except Exception:
+                pass
+        return ok
 
     def _prepare_messages(self, messages, session_id):
         from app.utils.app_paths import get_app_data_dir
@@ -1819,6 +1827,12 @@ class SessionRepository:
                 conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
                 self._content_hash_cache.pop(session_id, None)
                 self._extras_written.pop(session_id, None)
+            try:
+                from app.utils.token_usage_stats import record_session_deleted
+
+                record_session_deleted(session_id)
+            except Exception:
+                pass
             return True
         except Exception as e:
             logger.error(f"[SessionRepository] delete_session 异常: {e}")
