@@ -2445,7 +2445,7 @@ class FileTreeCard(QWidget):
         def _act(icon: FluentIconBase, text: str):
             return menu.addAction(_menu_icon(icon, icon_color), text)
 
-        if page.current_kind() == "image":
+        if page.current_kind() in ("image", "gif"):
             image_path = page.current_path()
             # triggered(bool) 会把默认参数覆盖掉：一律用 *_ 吃掉 checked
             _act(icons.SHARE, "引用到输入框").triggered.connect(

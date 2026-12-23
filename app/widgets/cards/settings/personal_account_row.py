@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import InfoBar, InfoBarPosition, SwitchButton
+from qfluentwidgets import InfoBar, InfoBarPosition, SwitchButton, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
 from app.core.infra import window_registry
@@ -317,6 +317,50 @@ class _ClickableElidedLabel(_ElidedLabel):
 # ── 仓库可见性选择弹窗（参考 _ProjectExportChoiceDialog） ──
 
 
+class _UpdateDownloadButton(TransparentToolButton):
+    """左下角更新下载按钮：静止态只显示图标，下载中在图标外圈画圆环进度。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._progress = -1  # <0 未下载；0~100 为圆环进度
+
+    def progress(self) -> int:
+        return self._progress
+
+    def set_progress(self, value: int) -> None:
+        value = max(0, min(100, int(value)))
+        if value == self._progress:
+            return
+        self._progress = value
+        self.update()
+
+    def reset_progress(self) -> None:
+        if self._progress < 0:
+            return
+        self._progress = -1
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._progress < 0:
+            return
+        Colors.refresh()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # 按钮 24px：圆环贴外缘 1.5px 内缩，图标 15px 居中不打架
+        rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        track = QColor(Colors.TEXT_MUTED)
+        track.setAlpha(70)
+        painter.setPen(QPen(track, 2.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(rect)
+        if self._progress > 0:
+            pen = QPen(QColor(Colors.TEXT_ACCENT), 2.0, Qt.SolidLine, Qt.RoundCap)
+            painter.setPen(pen)
+            painter.drawArc(rect, 90 * 16, -int(360 * 16 * self._progress / 100))
+        painter.end()
+
+
 class PersonalAccountRow(QFrame):
     """Tab 模式底部的紧凑个人信息快捷栏。"""
 
@@ -328,11 +372,15 @@ class PersonalAccountRow(QFrame):
         self.cfg = Settings.get_instance()
         self._invalid = False  # 绑定是否已失效（token 失效，需重新绑定）
         self._avatar_only = False  # 仅头像形态（侧边栏折叠态）
+        self._update_checker = None
+        self._has_update = False
+        self._update_version = ""
 
         from app.core.sync.config_sync import ConfigSyncService
 
         self._sync_svc = ConfigSyncService.get_instance()
         self._setup_ui()
+        self._connect_update_checker()
         self.cfg.personal_nickname.valueChanged.connect(self._refresh_ui)
         self.cfg.personal_cloud_connected.valueChanged.connect(self._refresh_ui)
         self._sync_svc.stateChanged.connect(self._refresh_ui)
@@ -359,13 +407,12 @@ class PersonalAccountRow(QFrame):
         layout.addWidget(self._name_label, 1)
 
         from app.utils.app_icon import AppIcon as _FIF
-        from qfluentwidgets import TransparentToolButton as _TransparentToolButton
 
         # popup 关闭时刻（monotonic 秒）：防抖用，见 _toggle_popup
         self._popup_closed_at = 0.0
 
-        def _make_icon_btn(icon, tooltip: str) -> "_TransparentToolButton":
-            btn = _TransparentToolButton(self)
+        def _make_icon_btn(icon, tooltip: str) -> "TransparentToolButton":
+            btn = TransparentToolButton(self)
             btn.setIcon(icon)
             btn.setFixedSize(scale_font_size(24), scale_font_size(24))
             btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
@@ -373,6 +420,18 @@ class PersonalAccountRow(QFrame):
             btn.setCursor(Qt.PointingHandCursor)
             btn.setFocusPolicy(Qt.NoFocus)
             return btn
+
+        # 更新下载按钮（仅发现新版本时出现在设置齿轮左侧）
+        self._update_btn = _UpdateDownloadButton(self)
+        self._update_btn.setIcon(_FIF.DOWNLOAD)
+        self._update_btn.setFixedSize(scale_font_size(24), scale_font_size(24))
+        self._update_btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
+        self._update_btn.setToolTip("下载更新")
+        self._update_btn.setCursor(Qt.PointingHandCursor)
+        self._update_btn.setFocusPolicy(Qt.NoFocus)
+        self._update_btn.setVisible(False)
+        self._update_btn.clicked.connect(self._on_update_btn_clicked)
+        layout.addWidget(self._update_btn)
 
         # 设置按钮（齿轮图标，点击打开完整设置卡片）
         self._settings_btn = _make_icon_btn(_FIF.SETTING, "设置")
@@ -420,6 +479,13 @@ class PersonalAccountRow(QFrame):
         from app.utils.app_icon import AppIcon as _FIF
 
         muted = QColor(Colors.TEXT_MUTED)
+        self._update_btn.setIcon(_FIF.DOWNLOAD.colored(muted, muted))
+        self._update_btn.setStyleSheet("""
+            TransparentToolButton {
+                background: transparent;
+                border: none;
+            }
+        """)
         self._settings_btn.setIcon(_FIF.SETTING.colored(muted, muted))
         self._settings_btn.setStyleSheet("""
             TransparentToolButton {
@@ -432,6 +498,7 @@ class PersonalAccountRow(QFrame):
         """收起侧边栏时仅显示头像，隐藏文字和图标按钮"""
         self._avatar_only = avatar_only
         self._settings_btn.setVisible(not avatar_only)
+        self._update_btn.setVisible((not avatar_only) and self._has_update)
         self._name_label.setVisible(not avatar_only)
         if avatar_only:
             self._fit_avatar_only()
@@ -493,9 +560,68 @@ class PersonalAccountRow(QFrame):
         else:
             self._avatar.set_size(self._desired_avatar_size())
         btn_size = scale_font_size(24)
-        self._settings_btn.setFixedSize(btn_size, btn_size)
-        self._settings_btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
+        for btn in (self._update_btn, self._settings_btn):
+            btn.setFixedSize(btn_size, btn_size)
+            btn.setIconSize(QSize(scale_font_size(15), scale_font_size(15)))
         self._refresh_ui()
+
+    # ── 更新入口（系统设置左侧的下载按钮）───────────────
+    def _connect_update_checker(self):
+        try:
+            from app.update_checker import UpdateChecker
+
+            checker = UpdateChecker.get_instance()
+            checker.update_available_changed.connect(self._on_update_available_changed)
+            checker.download_progress.connect(self._on_update_download_progress)
+            checker.download_failed.connect(self._on_update_download_failed)
+            self._update_checker = checker
+            self._on_update_available_changed(checker.get_available_update())
+            self.destroyed.connect(self._disconnect_update_checker)
+        except Exception:
+            logger.exception("[PersonalAccountRow] 订阅更新状态失败")
+
+    def _disconnect_update_checker(self, *_args):
+        checker = self._update_checker
+        self._update_checker = None
+        if checker is None:
+            return
+        for sig, slot in (
+            (checker.update_available_changed, self._on_update_available_changed),
+            (checker.download_progress, self._on_update_download_progress),
+            (checker.download_failed, self._on_update_download_failed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+
+    def _update_version_text(self) -> str:
+        v = self._update_version
+        if not v:
+            return ""
+        return v if v.lower().startswith("v") else f"v{v}"
+
+    def _on_update_available_changed(self, state):
+        self._update_version = str((state or {}).get("version") or "")
+        self._has_update = bool(self._update_version)
+        if self._has_update:
+            text = f"下载更新 {self._update_version_text()}"
+            self._update_btn.setToolTip(text)
+            self._update_btn.setAccessibleName(text)
+        self._update_btn.setVisible(self._has_update and not self._avatar_only)
+
+    def _on_update_download_progress(self, value):
+        self._update_btn.set_progress(value)
+
+    def _on_update_download_failed(self, _msg):
+        self._update_btn.reset_progress()
+
+    def _on_update_btn_clicked(self):
+        checker = self._update_checker
+        if checker is None or self._update_btn.progress() >= 0:
+            return
+        if checker.download_available_update():
+            self._update_btn.set_progress(0)
 
     def _toggle_popup(self):
         """点击整块区域切换浮动卡片显示状态

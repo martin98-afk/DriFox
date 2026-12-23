@@ -387,7 +387,8 @@ class WorkbenchPanel(QWidget):
         self._tab_bar_host.setObjectName("workbenchTabBarHost")
         self._tab_bar_host.setStyleSheet("background: transparent;")
         tab_bar = QHBoxLayout(self._tab_bar_host)
-        tab_bar.setContentsMargins(10, 2, 8, 0)
+        # 顶 5：28px 页签落在 38px 标题行内，与右上悬浮按钮（y=5..33）同排同中线
+        tab_bar.setContentsMargins(10, 5, 8, 0)
         tab_bar.setSpacing(4)
 
         self._tab_scroll = _TabScrollArea(self._tab_bar_host)
@@ -1733,6 +1734,19 @@ class WorkbenchPanel(QWidget):
             for index, tab_id in enumerate(self._tab_ids)
         ]
         self._more_tabs_menu.set_tabs(tabs, self.current_tab(), lambda index: self.set_current_tab(index, user=True))
+
+    def set_header_right_inset(self, px: int) -> None:
+        """tab 栏右侧留白：与右上窗口按钮同排时避开悬浮在其上方的按钮组。"""
+        bar = self._tab_bar_host.layout()
+        if bar is None:
+            return
+        px = max(0, int(px))
+        margins = bar.contentsMargins()
+        if margins.right() == px:
+            return
+        margins.setRight(px)
+        bar.setContentsMargins(margins)
+        self._sync_tab_scroll()
 
     def _sync_tab_scroll(self) -> None:
         """同步页签内容宽度、溢出按钮和当前页签可见性。

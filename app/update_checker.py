@@ -9,14 +9,9 @@ import time
 import weakref
 
 from loguru import logger
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QApplication, QHBoxLayout, QProgressDialog, QWidget
-from qfluentwidgets import (
-    InfoBar,
-    InfoBarIcon,
-    InfoBarPosition,
-    PrimaryPushButton,
-)
+from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QApplication, QWidget
+from qfluentwidgets import InfoBar, InfoBarPosition
 
 from app.utils import update_proxy
 from app.utils.config import Settings
@@ -24,12 +19,16 @@ from app.utils.utils import AsyncUpdateChecker, DownloadThread
 
 
 class UpdateChecker(QWidget):
-    """优化后的更新检查器：保留 InfoBar 交互，适配 Inno Setup EXE"""
+    """更新检查器：发现新版本时广播给左下角下载按钮，点击后下载安装"""
     finished = pyqtSignal(object)  # 供外部监听检查结果
     error = pyqtSignal(str)  # 供外部监听错误
-    # 自动检查路径的「更新已下载就绪」广播：dict(version/installer_path/release)，
-    # 清空时为 None。侧栏底部据此显示/隐藏更新入口（不弹任何 InfoBar）。
-    ready_state_changed = pyqtSignal(object)
+    # 「发现可用更新」广播：dict(version/release)，无更新时为 None。
+    # 左下角（系统设置左侧）据此显示/隐藏下载按钮（不弹 InfoBar、不自动下载）。
+    update_available_changed = pyqtSignal(object)
+    # 下载进度（0~100，DownloadThread 透传）→ 左下角下载按钮画圆环进度
+    download_progress = pyqtSignal(int)
+    # 下载/安装失败：左下角下载按钮复位回可点击态（错误条另行弹出）
+    download_failed = pyqtSignal(str)
     # 安装线程 → 主线程信号（N2 后台安装链）：安装线程禁碰任何 Qt UI API
     _install_finished = pyqtSignal()  # 安装完成，请求主线程退出
     _install_failed = pyqtSignal(str)  # 安装失败，回主线程弹错误条
@@ -60,15 +59,10 @@ class UpdateChecker(QWidget):
         self.current_version = self.cfg.current_version
         # -----------------------------------------------
 
-        self.progress_dialog = None
         self.download_thread = None
         self.installer_path = None
-        # 自动检查（silent）路径：后台静默下载状态，不占用交互路径的
-        # download_thread / progress_dialog，两条链互不干扰
-        self._silent_download_thread = None
-        self._silent_release = None
-        self._silent_target = ""
-        self._ready_state = None  # {"version", "installer_path", "release"}
+        self._available_state = None  # {"version", "release"}：检查到的新版本
+        self._last_download_progress = -1
         # N2 后台安装链状态（macOS 安装线程句柄与「已启动」标志）
         self._install_thread = None
         self._installer_started = False
@@ -137,12 +131,12 @@ class UpdateChecker(QWidget):
         if latest_release:
             latest_version = latest_release.get("tag_name", "").lstrip("v")
             if self._compare_versions(latest_version, self.current_version) > 0:
-                if self._silent_check:
-                    # 自动检查：不打扰用户，后台静默下载；完成后侧栏底部出现
-                    # 「可更新」行（icon + 版本号），点击即安装
-                    self._start_silent_download(latest_release)
-                else:
-                    self._show_update_infobar(latest_release)
+                # 发现新版本：不弹底部 InfoBar，广播给左下角下载按钮（点击才下载安装）
+                self._available_state = {
+                    "version": latest_version,
+                    "release": latest_release,
+                }
+                self.update_available_changed.emit(self.get_available_update())
             elif not self._silent_check:
                 # 手动触发且已是最新 → 弹 InfoBar 告知用户
                 parent = self.parent_widget() or self
@@ -154,156 +148,27 @@ class UpdateChecker(QWidget):
                     parent=parent,
                 ).show()
 
-    def _show_update_infobar(self, latest_release):
-        """保持原有的 InfoBar 交互方式，并增加查看详情按钮"""
-        latest_version = latest_release.get("tag_name", "未知")
-        html_url = latest_release.get("html_url", "").strip()  # 获取发布页面URL
+    # ── 下载入口（左下角系统设置左侧的下载按钮触发）────────────────
+    def get_available_update(self):
+        """当前检查到的新版本（None 表示没有）"""
+        return dict(self._available_state) if self._available_state else None
 
-        info_bar = InfoBar(
-            icon=InfoBarIcon.INFORMATION,
-            title=f"发现新版本 {latest_version}",
-            content="",
-            orient=Qt.Vertical,
-            isClosable=True,
-            position=InfoBarPosition.BOTTOM,
-            duration=-1,
-            parent=self.parent_widget() or self,
-        )
+    def download_available_update(self) -> bool:
+        """下载并安装已发现的更新（左下角下载按钮入口）
 
-        # 创建按钮容器（水平布局）
-        from PyQt5.QtCore import QUrl
-        from PyQt5.QtGui import QDesktopServices
-        from qfluentwidgets import PushButton  # 普通按钮用于次要操作
-
-        button_container = QWidget()
-        button_layout = QHBoxLayout(button_container)
-        button_layout.setContentsMargins(0, 0, 0, 0)
-        button_layout.setSpacing(8)
-        button_layout.addStretch(1)  # 左侧弹性空间，使按钮右对齐
-
-        # 立即更新按钮（主操作）
-        update_button = PrimaryPushButton("立即更新")
-        update_button.setFixedWidth(80)
-        update_button.clicked.connect(
-            lambda: self._on_update_confirmed(latest_release, info_bar)
-        )
-
-        # 查看详情按钮（次要操作）
-        view_button = PushButton("查看详情")
-        view_button.setFixedWidth(80)
-        if html_url:
-            view_button.clicked.connect(
-                lambda: QDesktopServices.openUrl(QUrl(html_url))
-            )
-        else:
-            view_button.setEnabled(False)  # 无有效URL时禁用按钮
-
-        # 添加按钮到容器
-        button_layout.addWidget(update_button)
-        button_layout.addWidget(view_button)
-
-        # 将按钮容器添加到InfoBar布局
-        info_bar.widgetLayout.addWidget(button_container, 0, Qt.AlignRight)
-
-        info_bar.show()
-
-    def _on_update_confirmed(self, latest_release, info_bar):
-        """用户点击 InfoBar 上的按钮后触发"""
-        info_bar.close()
-        self._start_download(latest_release)
-
-    # ── 自动检查路径：静默后台下载 ──────────────────────────────
-    def _start_silent_download(self, latest_release):
-        """自动检查发现新版本：后台静默下载，全程不弹任何提示
-
-        完成后安装包路径与版本号经 ready_state_changed 广播，侧栏底部
-        据此显示「可更新」行，点击即安装。
-        """
-        if self._silent_download_thread is not None and self._silent_download_thread.isRunning():
-            return
-        if self.download_thread is not None and self.download_thread.isRunning():
-            # 用户已手动点了「立即更新」，交互路径优先，静默链让位
-            return
-        asset = self._pick_asset(
-            latest_release.get("assets", []) or [], platform.system().lower()
-        )
-        if not asset:
-            logger.warning("[UpdateChecker] 自动更新：未找到匹配当前平台的安装包，跳过静默下载")
-            return
-        version = str(latest_release.get("tag_name", "")).lstrip("v")
-        target = os.path.join(tempfile.gettempdir(), asset["name"])
-        # 上次运行已下完（.part → 正式名 rename 保证完整）：直接标记就绪，省一次下载
-        if os.path.exists(target) and os.path.getsize(target) > 0:
-            logger.info(f"[UpdateChecker] 自动更新：复用已下载安装包 {target}")
-            self._set_ready_state(version, target, latest_release)
-            return
-        part = target + ".part"
-        try:
-            if os.path.exists(part):
-                os.remove(part)
-        except OSError:
-            pass
-        self._silent_release = latest_release
-        self._silent_target = target
-        self._silent_download_thread = DownloadThread(
-            update_proxy.rewrite_url(asset["browser_download_url"]), part, self.token
-        )
-        self._silent_download_thread.finished_signal.connect(self._on_silent_download_finished)
-        self._silent_download_thread.error_signal.connect(self._on_silent_download_error)
-        logger.info(f"[UpdateChecker] 自动更新：后台下载 {asset['name']}")
-        self._silent_download_thread.start()
-
-    def _on_silent_download_finished(self, part_path):
-        """静默下载完成（主线程）：.part 落成正式名，标记就绪并广播"""
-        target = self._silent_target or part_path
-        try:
-            if part_path != target:
-                os.replace(part_path, target)
-        except OSError as e:
-            logger.warning(f"[UpdateChecker] 自动更新：安装包落盘失败 {e}")
-            self._on_silent_download_error(str(e))
-            return
-        release = self._silent_release or {}
-        self._silent_download_thread = None
-        logger.info(f"[UpdateChecker] 自动更新：下载完成 {target}")
-        self._set_ready_state(str(release.get("tag_name", "")).lstrip("v"), target, release)
-
-    def _on_silent_download_error(self, msg):
-        """静默下载失败：只记日志，不打扰用户（下次启动会重试）"""
-        logger.warning(f"[UpdateChecker] 自动更新：后台下载失败 {msg}")
-        self._silent_download_thread = None
-
-    def _set_ready_state(self, version, installer_path, release):
-        self._ready_state = {
-            "version": version,
-            "installer_path": installer_path,
-            "release": release or {},
-        }
-        self.ready_state_changed.emit(self.get_ready_state())
-
-    def get_ready_state(self):
-        """当前已静默下载待安装的更新（None 表示没有）"""
-        return dict(self._ready_state) if self._ready_state else None
-
-    def install_ready_update(self) -> bool:
-        """安装已静默下载好的更新（侧栏「可更新」行点击入口）
+        下载进度经 download_progress 广播给按钮画圆环，不弹进度对话框。
 
         Returns:
-            True 表示已启动安装流程（进程即将退出，调用方不要再做 UI 操作）
+            True 表示已启动下载
         """
-        state = self._ready_state
-        if not state:
+        state = self._available_state
+        if not state or not state.get("release"):
             return False
-        path = state.get("installer_path") or ""
-        if not path or not os.path.exists(path):
-            logger.warning(f"[UpdateChecker] 自动更新：安装包已不存在，重置状态 {path}")
-            self._ready_state = None
-            self.ready_state_changed.emit(None)
-            self.create_errorbar("更新包已失效", "请重新检查更新下载")
+        if self.download_thread is not None and self.download_thread.isRunning():
             return False
-        self.installer_path = path
-        # 复用交互路径的安装链：progress_dialog 为 None 时内部自动跳过 UI
-        self._handle_download_finished()
+        if self._installer_started:
+            return False
+        self._start_download(state["release"])
         return True
 
     # Release 资产命名约定（见 .github/workflows/release.yml 的 variant matrix）：
@@ -334,6 +199,13 @@ class UpdateChecker(QWidget):
                 return asset
         return fallback
 
+    def _on_download_progress(self, value: int):
+        """过滤重复百分比（DownloadThread 按 chunk 发信号，同一百分比会重复上千次）"""
+        if value == self._last_download_progress:
+            return
+        self._last_download_progress = value
+        self.download_progress.emit(value)
+
     def _start_download(self, latest_release):
         """下载并安装新版本。"""
         assets = latest_release.get("assets", []) or []
@@ -362,18 +234,11 @@ class UpdateChecker(QWidget):
         # 下载到临时目录
         self.installer_path = os.path.join(tempfile.gettempdir(), exe_name)
 
-        # 显示下载进度对话框
-        self.progress_dialog = QProgressDialog(
-            "正在下载新版本...", "取消", 0, 100, self.parent_widget() or self
-        )
-        self.progress_dialog.setWindowTitle("软件更新")
-        self.progress_dialog.setWindowModality(Qt.WindowModal)
-        self.progress_dialog.canceled.connect(self._cancel_download)
-
+        self._last_download_progress = -1
         self.download_thread = DownloadThread(
             download_url, self.installer_path, self.token
         )
-        self.download_thread.progress_signal.connect(self.progress_dialog.setValue)
+        self.download_thread.progress_signal.connect(self._on_download_progress)
         self.download_thread.finished_signal.connect(self._handle_download_finished)
         self.download_thread.error_signal.connect(self._handle_download_error)
         self.download_thread.start()
@@ -384,16 +249,6 @@ class UpdateChecker(QWidget):
 
     def _handle_download_finished(self):
         """下载完成：直接进入安装（不再弹窗确认）"""
-        if self.progress_dialog:
-            # 后续进度由安装器自己的进度条接管，这里只留一句状态提示后随主程序退出
-            self.progress_dialog.setLabelText("正在安装更新，完成后将自动启动…")
-            self.progress_dialog.setValue(100)
-            self.progress_dialog.repaint()
-            # C-fix 建议②取舍：cancel 钮保留（下载阶段仍需可取消），但安装链
-            # （hdiutil/ditto）无法安全中止——中断留半成品 .app 比「静默装完自动
-            # 重启新版」更糟，故不加取消连接，仅用 tooltip 明示「安装中请勿关闭」
-            self.progress_dialog.setToolTip("更新安装中，请勿关闭")
-
         if platform.system().lower() == "darwin":
             # N2 性能优化：macOS 安装链含多个同步 subprocess（hdiutil/ditto 全量拷贝
             # .app 可达数十秒），移入后台线程，主线程零阻塞只管进度条文案。
@@ -434,21 +289,16 @@ class UpdateChecker(QWidget):
             self._install_failed.emit(str(e))
 
     def _on_install_finished(self):
-        """安装完成（主线程槽）：关进度条，请求退出事件循环"""
-        if self.progress_dialog:
-            self.progress_dialog.close()
-            self.progress_dialog = None
+        """安装完成（主线程槽）：请求退出事件循环"""
         QApplication.quit()
 
     def _on_install_failed(self, msg):
-        """安装失败（主线程槽）：关进度条弹错误条，应用继续运行（与改前等价）"""
-        if self.progress_dialog:
-            self.progress_dialog.close()
-            self.progress_dialog = None
-        # C-fix 必修①：重置安装状态，允许失败后重新下载再装（原同步版本失败后可重试；
-        # 不重置会让 _start_macos_install 的防重复守卫吞掉重试，进度条停 100% 无反馈）
+        """安装失败（主线程槽）：弹错误条并复位下载按钮，应用继续运行"""
+        # 重置安装状态，允许失败后重新下载再装（原同步版本失败后可重试；
+        # 不重置会让 _start_macos_install 的防重复守卫吞掉重试）
         self._install_thread = None
         self._installer_started = False
+        self.download_failed.emit(str(msg))
         self.create_errorbar("启动失败", msg)
 
     def _on_about_to_quit_guard(self):
@@ -480,6 +330,7 @@ class UpdateChecker(QWidget):
             QApplication.quit()
             os._exit(0)
         except Exception as e:
+            self.download_failed.emit(str(e))
             self.create_errorbar("启动失败", str(e))
 
     def _run_windows_installer(self):
@@ -570,14 +421,8 @@ class UpdateChecker(QWidget):
         # 给 LaunchServices 一点时间完成应用启动请求
         time.sleep(0.5)
 
-    def _cancel_download(self):
-        if self.download_thread:
-            self.download_thread.is_canceled = True
-            self.download_thread = None
-
     def _handle_download_error(self, error_msg):
-        if self.progress_dialog:
-            self.progress_dialog.close()
+        self.download_failed.emit(str(error_msg))
         self.create_errorbar("下载失败", error_msg)
 
     def create_errorbar(self, title, content):

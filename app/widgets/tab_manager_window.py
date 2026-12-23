@@ -1644,10 +1644,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             _WorkbenchFrame.NORMAL_INSET, _WorkbenchFrame.NORMAL_INSET,
         )
         _wb_frame_layout.setSpacing(0)
-        if _IS_MAC:
-            _workbench_header_spacer = QWidget(self._workbench_frame)
-            _workbench_header_spacer.setFixedHeight(self.titleBar.height())
-            _wb_frame_layout.addWidget(_workbench_header_spacer)
         _wb_frame_layout.addWidget(self.workbench_panel)
         self._workbench_frame.hide()  # 默认隐藏（标题栏「右侧边栏」按钮 toggle）
         # 挂到 splitter：不拉伸（与左侧 tabFrame 同策略），宽度由 handle 拖拽
@@ -2382,10 +2378,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_chat_top_margin()
         # 左右/底部保留 NORMAL_INSET：不透明页（浏览器等）直角铺满会盖住外框
         # 圆角与描边，这里若归零，前面 _wb_frame_layout 设的间隙会被抹掉。
+        # 顶部不留整行空白：工作台 tab 栏与右上窗口按钮同在第一行，
+        # 右侧避让按钮组由 _sync_workbench_tab_inset 负责。
         inset = _WorkbenchFrame.NORMAL_INSET
-        self._workbench_frame.layout().setContentsMargins(
-            inset, 0 if _IS_MAC or hidden else self.titleBar.height(), inset, inset
-        )
+        self._workbench_frame.layout().setContentsMargins(inset, 0, inset, inset)
         st = cf.style()
         st.unpolish(cf)
         st.polish(cf)
@@ -3067,7 +3063,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         return """
             #workbenchFrame {
                 border-radius: 8px;
-                margin: 4px 4px 4px 0;
+                /* 顶 0：面板从窗口顶起，tab 栏与右上窗口按钮同处第一行 */
+                margin: 0 4px 4px 0;
             }
         """
 
@@ -8169,10 +8166,39 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             tb.raise_()
             # 窗口/侧栏尺寸变化会改卡片与按钮的相对位置，重新判定让位
             self._sync_mac_sidebar_toggle_visibility()
+            self._sync_workbench_tab_inset()
             return
         # 窗口按钮只占自身宽度。工作台的动画和中栏标题使用各自窗格的边界。
         width = min(self.width(), tb.window_controls.sizeHint().width()) if hasattr(tb, "window_controls") else tb.width()
         tb.setGeometry(self.width() - width, 0, width, tb.height())
+        self._sync_workbench_tab_inset()
+
+    def _sync_workbench_tab_inset(self) -> None:
+        """工作台 tab 栏与右上窗口按钮同处第一行：右侧留出按钮组宽度，防止被压住。"""
+        panel = getattr(self, "workbench_panel", None)
+        setter = getattr(panel, "set_header_right_inset", None)
+        if not callable(setter):
+            return
+        tb = getattr(self, "titleBar", None)
+        if tb is None:
+            return
+        left = None
+        if _IS_MAC and getattr(tb, "sidebar_pages", False):
+            button = getattr(tb, "_workbench_btn", None)
+            if button is not None and button.parentWidget() is self:
+                left = button.x()
+                full_btn = getattr(tb, "_wb_full_btn", None)
+                if full_btn is not None and full_btn.parentWidget() is self and not full_btn.isHidden():
+                    left = min(left, full_btn.x())
+        else:
+            controls = getattr(tb, "window_controls", None)
+            if controls is not None and controls.isVisible():
+                left = tb.x()
+        if left is None:
+            setter(8)
+            return
+        # 外框左右内缩 NORMAL_INSET；页签与按钮之间再留 8px
+        setter(max(8, self.width() - left + 8 - _WorkbenchFrame.NORMAL_INSET))
 
     def _ensure_native_window_styles(self) -> None:
         """补全无边框窗口丢失的原生能力（边缘 resize + Aero Snap）

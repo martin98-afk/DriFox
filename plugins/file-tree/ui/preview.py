@@ -23,6 +23,7 @@ import sys
 import zipfile
 from html import escape as _html_escape
 from typing import Callable, Optional, Tuple
+from urllib.parse import quote
 from xml.etree import ElementTree as _ET
 
 from loguru import logger
@@ -165,9 +166,9 @@ _MINDMAP_EXTS = {".mm", ".opml", ".xmind"}
 _MD_CYCLE = {"render": "source_hl", "source_hl": "source_plain", "source_plain": "render"}
 # 渲染态走插件 WebView 的类型；媒体只读渲染类型；文本类（可读/可编辑）类型
 _RICH_KINDS = ("markdown", "html", "svg", "csv", "json")
-_MEDIA_KINDS = ("video", "audio", "model", "mindmap")
+_MEDIA_KINDS = ("video", "audio", "model", "mindmap", "gif")
 _PLAYER_KINDS = ("video", "audio")  # QtMultimedia 播放（Servo 无媒体后端）
-_WEB_MEDIA_KINDS = ("model", "mindmap")  # WebView 渲染的媒体类型
+_WEB_MEDIA_KINDS = ("model", "mindmap", "gif")  # WebView 渲染的媒体类型
 _TEXT_KINDS = ("text", "markdown", "html", "svg", "csv", "json")
 
 # 预览页 _content 页索引
@@ -198,6 +199,8 @@ def _image_exts() -> frozenset:
 
 
 _IMAGE_EXTS = _image_exts()
+# GIF 走 WebView 保动画（QImage 只出首帧）
+_GIF_EXTS = {".gif"}
 
 
 def detect_kind(path: str) -> str:
@@ -212,6 +215,9 @@ def detect_kind(path: str) -> str:
     # SVG 优先于图片：Qt 图片渲染不支持完整 SVG（滤镜/文字/脚本），走 WebView
     if ext in _SVG_EXTS:
         return "svg"
+    # GIF 走 WebView：QImage 只能出首帧，WebView 保留多帧动画
+    if ext in _GIF_EXTS:
+        return "gif"
     if ext in _IMAGE_EXTS:
         return "image"
     if ext in _MD_EXTS:
@@ -1548,6 +1554,49 @@ def _media_page(body: str, *, is_dark: bool, text_color=None, secondary=None, ex
     )
 
 
+def _gif_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> str:
+    """GIF 动图 → HTML（WebView 渲染，保留多帧动画，居中自适应）"""
+    _, sec = _default_theme_colors(is_dark, text_color, secondary)
+    err_css = "body{display:flex;align-items:center;justify-content:center;}"
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        return _media_page(
+            f'<div class="gif-error">无法读取图片：{_html_escape(str(e))}</div>',
+            is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=err_css,
+        )
+    if size > IMAGE_MAX_BYTES:
+        msg = f"图片过大（{size / 1024 / 1024:.1f} MB），请用默认程序打开"
+        return _media_page(
+            f'<div class="gif-error">{_html_escape(msg)}</div>',
+            is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=err_css,
+        )
+    # 相对路径经 setHtml 注入的 <base href> 解析到文件所在目录
+    src = _html_escape(quote(os.path.basename(path)), quote=True)
+    body = (
+        '<div class="gif-stage">'
+        f'<img src="{src}" alt="">'
+        '<div class="gif-error" hidden>无法显示该 GIF，请用默认程序打开</div>'
+        "</div>"
+    )
+    css = (
+        "body{display:flex;align-items:center;justify-content:center;}"
+        ".gif-stage{display:flex;align-items:center;justify-content:center;"
+        "max-width:100%;max-height:100%;padding:12px;box-sizing:border-box;}"
+        "img{display:block;max-width:100%;max-height:calc(100vh - 24px);object-fit:contain;}"
+        "img[hidden]{display:none;}"
+        f".gif-error{{color:{sec.name()};font-size:13px;}}"
+        ".gif-error[hidden]{display:none;}"
+    )
+    script = (
+        "(function(){var i=document.querySelector('img'),e=document.querySelector('.gif-error');"
+        "if(!i||!e)return;i.addEventListener('error',function(){i.hidden=true;e.hidden=false;});})();"
+    )
+    return _media_page(
+        body, is_dark=is_dark, text_color=text_color, secondary=secondary, extra_css=css, script=script
+    )
+
+
 def _video_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> str:
     text, sec = _default_theme_colors(is_dark, text_color, secondary)
     url = _html_escape(QUrl.fromLocalFile(path).toString(), quote=True)
@@ -2184,6 +2233,8 @@ def _mindmap_document(path: str, *, is_dark: bool = True, text_color=None, secon
 def build_media_document(path: str, *, is_dark: bool = True, text_color=None, secondary=None) -> Tuple[str, str]:
     """媒体类文件 → (完整 HTML 文档, kind)；不支持的返回 ("", "")"""
     ext = os.path.splitext(path)[1].lower()
+    if ext in _GIF_EXTS:
+        return _gif_document(path, is_dark=is_dark, text_color=text_color, secondary=secondary), "gif"
     if ext in _VIDEO_EXTS:
         return _video_document(path, is_dark=is_dark, text_color=text_color, secondary=secondary), "video"
     if ext in _AUDIO_EXTS:
@@ -3799,6 +3850,9 @@ class FilePreviewPage(QWidget):
             return
         web = self._ensure_md_web()
         if web is None:
+            if self._kind == "gif":
+                self._render_gif_static()
+                return
             self._show_message("⚠️ 该文件需要 Servo 渲染（当前环境不可用），请用默认程序打开")
             return
         self._md_stack.setCurrentWidget(web)
@@ -3806,6 +3860,18 @@ class FilePreviewPage(QWidget):
         self._md_web_released = False
         self._md_render_key = self._theme_key()
         web.setHtml(html, QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
+
+    def _render_gif_static(self) -> None:
+        """GIF 兑底：Servo 不可用/渲染失败时用 QImage 显示静态首帧"""
+        try:
+            pixmap, hint = read_image(self._path)
+        except Exception as e:  # noqa: BLE001
+            self._show_message(f"⚠️ {e}")
+            return
+        self._image_view.set_pixmap(pixmap)
+        self._content.setCurrentIndex(0)
+        self._set_zoom_visible(True)
+        self._set_hint(hint)
 
     def _theme_key(self) -> Tuple:
         """影响渲染产出外观的主题要素（判断是否需要重渲染）"""
@@ -3850,6 +3916,9 @@ class FilePreviewPage(QWidget):
             return
         self._md_web_ok = False
         self._md_web_disabled = True
+        if self._kind == "gif":
+            self._render_gif_static()
+            return
         if self._kind in _WEB_MEDIA_KINDS:
             self._show_message("⚠️ 当前环境无法用 Servo 渲染该文件，请用默认程序打开")
             return

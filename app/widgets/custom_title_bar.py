@@ -1193,6 +1193,22 @@ class _TopRowDragFilter(QObject):
             if isinstance(child, QWidget):
                 self.install_tree(child)
 
+    def _in_workbench_tab_bar(self, obj) -> bool:
+        """obj 是否位于右侧工作台页签条内（页签 / 新建 / 更多 / 空白区）。"""
+        if not isinstance(obj, QWidget):
+            return False
+        win = self.bar.window()
+        panel = getattr(win, "workbench_panel", None)
+        host = getattr(panel, "_tab_bar_host", None)
+        if host is None:
+            return False
+        widget = obj
+        while widget is not None:
+            if widget is host:
+                return True
+            widget = widget.parentWidget()
+        return False
+
     def eventFilter(self, obj, event):
         kind = event.type()
         if kind == QEvent.ChildAdded:
@@ -1216,6 +1232,16 @@ class _TopRowDragFilter(QObject):
                 and event.button() == Qt.LeftButton
                 and 0 <= self.bar.window().mapFromGlobal(pos).y() < self.bar.height()
             ):
+                if self._in_workbench_tab_bar(obj):
+                    # 页签条与右上窗口按钮同在顶行：这里归页签交互，不接窗口拖动 /
+                    # 最大化；双击 tab 区改用「全屏/退出全屏右侧边栏」。
+                    if kind == QEvent.MouseButtonDblClick:
+                        toggle = getattr(self.bar.window(), "toggle_workbench_fullscreen", None)
+                        if callable(toggle):
+                            toggle()
+                        event.accept()
+                        return True
+                    return False
                 if kind == QEvent.MouseButtonDblClick:
                     self.bar._toggle_max_state()
                     event.accept()
@@ -1574,6 +1600,11 @@ class CustomTitleBar(TitleBarBase):
         full_btn = getattr(self, "_wb_full_btn", None)
         if full_btn is not None:
             full_btn.setVisible(bool(expanded) and not self._minimal)
+        # 按钮组左界变了（多/少一个撑满钮）：同步工作台 tab 栏右侧避让
+        try:
+            self.window()._sync_window_controls_geometry()
+        except Exception:
+            pass
 
     def set_sidebar_toggle_collapsed(self, collapsed: bool) -> None:
         """同步侧栏开关语义，同时保留插件遮挡时的视觉隐藏状态。"""
@@ -1635,12 +1666,11 @@ class CustomTitleBar(TitleBarBase):
             btn.setToolTip("撑满对话区")
             btn.setAccessibleName("撑满对话区")
             btn.setFixedSize(30, 28)
-        # mac 上按钮浮在主窗口右上角（不在布局里），宽度变了必须重算位置
-        if self._is_mac:
-            try:
-                self.window()._sync_window_controls_geometry()
-            except Exception:
-                pass
+        # 按钮宽度变了：重算标题栏按钮位置与工作台 tab 栏右侧避让
+        try:
+            self.window()._sync_window_controls_geometry()
+        except Exception:
+            pass
 
     def _emit_workbench_hover(self, on: bool) -> None:
         """工作台开关按钮 hover 状态变化：True=进入 False=离开"""
