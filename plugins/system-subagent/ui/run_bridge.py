@@ -384,9 +384,8 @@ class SubAgentRunBridge(QObject):
         rec["phase"] = phase
         rec["phase_detail"] = detail
         # 重试文案优先保留，下一次阶段事件再恢复正常阶段提示。
-        text = _PHASE_LABELS.get(phase, phase or "运行中")
-        if detail:
-            text = f"{text} · {detail}"
+        # worker 上报的 detail 已含完整状态文案，直接展示，避免与阶段标签重复。
+        text = detail or _PHASE_LABELS.get(phase, phase or "运行中")
         rec["status"] = text
         panel = self._panel_or_project(window_id, task_id)
         if panel is not None:
