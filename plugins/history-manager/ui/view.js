@@ -457,14 +457,14 @@ function sectionLabel(id, title, folded, extra) {
 
 // 最近分组：按最后用户发言时间倒序（state.rows 顺序）取前 N 条，方便追踪刚聊过的会话；
 // 临时会话（不落盘、不属于任何项目）排最前，只进本分组。默认显示 10 条，
-// 超出部分由「展开更多」逐页追加（搜索时显示全部匹配）。
+// 超出部分由「展开更多」逐页追加（搜索态同样默认 10 条可展开）。
 function recentChatRows(rows) {
     const out = [];
     const total = rows.length;
-    const limit = query ? total : Math.max(RECENT_LIMIT, recentLimit);
+    const limit = Math.max(RECENT_LIMIT, recentLimit);
     const visible = rows.slice(0, limit);
     pushChatRows(out, visible.map(row => ({...row, flat:true, zone:'recent'})));
-    if (!query && total > RECENT_LIMIT) {
+    if (total > RECENT_LIMIT) {
         out.push({id:'recent', zone:'recent', kind:'more', full: visible.length >= total,
                   count: visible.length, step: RECENT_STEP});
     }
@@ -645,6 +645,9 @@ function draw() {
             ? item : {...item, entering: true}))
         : rows;
     list.update(shown, height);
+    // 高度过渡期间（展开/折叠 entering/exiting）getBoundingClientRect 是中间帧，
+    // 覆盖层若此刻取坐标会停在偏上处：先回退 Web 静态点，过渡结束再重报。
+    if (!list.isVirtual() && shown.some(item => item.entering || item.exiting)) beginRunStateAnimate();
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
     if (appliedQuery !== query) {
         appliedQuery = query;
@@ -662,6 +665,7 @@ let runStateOverlaySig = '';
 let runStateOverlayTimer = 0;
 let runStateScrollTimer = 0;
 let runStateScrollEpoch = 0;
+let runStateAnimTimer = 0;
 function runStateOverlayItems() {
     const viewportH = window.innerHeight || 0;
     const out = [];
@@ -678,6 +682,24 @@ function runStateOverlayItems() {
         });
     }
     return out;
+}
+// 行高度过渡期间（非虚拟列表的展开/折叠 entering/exiting）：getBoundingClientRect
+// 量到的是过渡中间帧，上报后覆盖层圆点会停在偏上处（动画结束无人重测）。过渡期间
+// 回退 Web 静态点并清空覆盖层，动画结束后按最终布局重新上报。
+const ROW_ANIM_MS = 260;  // 覆盖 CSS 160/140ms 动画 + 首帧布局延迟余量
+function beginRunStateAnimate() {
+    host.classList.add('run-state-animating');
+    if (runStateOverlaySig !== '[]') {
+        runStateOverlaySig = '[]';
+        drifox.rpc('run_state_rects', {items: []}).catch(() => { runStateOverlaySig = ''; });
+    }
+    window.clearTimeout(runStateAnimTimer);
+    runStateAnimTimer = window.setTimeout(() => {
+        runStateAnimTimer = 0;
+        host.classList.remove('run-state-animating');
+        runStateOverlaySig = '';
+        scheduleRunStateOverlay();
+    }, ROW_ANIM_MS);
 }
 // 滚动期间状态圆点回退到 Web 静态点：Qt 覆盖层靠 JS 上报坐标，RPC 往返追不上
 // Servo 的滚动帧（圆点会滑/掉队）；滚动中先让 CSS 静态点随内容走，停手 160ms
@@ -699,6 +721,12 @@ function beginRunStateScroll() {
 }
 function endRunStateScroll() {
     if (!host.classList.contains('run-state-scrolling')) return;
+    if (host.classList.contains('run-state-animating')) {
+        // 高度过渡中坐标是中间帧：撤掉滚动标记即可（静态点样式仍由 animating 接管），
+        // 由 beginRunStateAnimate 的结束定时器重新上报
+        host.classList.remove('run-state-scrolling');
+        return;
+    }
     const epoch = runStateScrollEpoch;
     const items = runStateOverlayItems();
     runStateOverlaySig = JSON.stringify(items);
@@ -711,12 +739,14 @@ function endRunStateScroll() {
     });
 }
 function scheduleRunStateOverlay() {
-    if (runStateOverlayTimer || host.classList.contains('run-state-scrolling')) return;
+    if (runStateOverlayTimer || host.classList.contains('run-state-scrolling')
+        || host.classList.contains('run-state-animating')) return;
     runStateOverlayTimer = window.setTimeout(syncRunStateOverlay, 0);
 }
 function syncRunStateOverlay() {
     runStateOverlayTimer = 0;
-    if (host.classList.contains('run-state-scrolling')) return;
+    if (host.classList.contains('run-state-scrolling')
+        || host.classList.contains('run-state-animating')) return;
     const items = runStateOverlayItems();
     const sig = JSON.stringify(items);
     if (sig === runStateOverlaySig) return;

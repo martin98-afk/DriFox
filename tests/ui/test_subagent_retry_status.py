@@ -82,6 +82,23 @@ class TestRunBridgeProgressProjection:
         bridge._tasks["t1"] = {"window_id": "w1", "session_id": "s1"}
         panel = _Panel()
         bridge._panel_or_project = lambda window_id, task_id: panel
-        bridge._on_activity_updated("w1", "t1", "running_tools", "read_file")
-        assert panel.status["t1"] == "正在执行工具 · read_file"
+        bridge._on_activity_updated("w1", "t1", "running_tools", "正在执行 read_file")
+        assert panel.status["t1"] == "正在执行 read_file"
         assert bridge._tasks["t1"]["phase"] == "running_tools"
+
+    def test_activity_uses_detail_only_without_duplicate_phase_label(self, qapp, bridge_cls):
+        class _Panel:
+            def __init__(self):
+                self.status = {}
+
+            def set_task_status(self, task_id, text):
+                self.status[task_id] = text
+
+        bridge = bridge_cls(registry=object(), host=object())
+        bridge._tasks["t1"] = {"window_id": "w1", "session_id": "s1"}
+        panel = _Panel()
+        bridge._panel_or_project = lambda window_id, task_id: panel
+        bridge._on_activity_updated("w1", "t1", "waiting_model", "等待模型响应")
+        assert panel.status["t1"] == "等待模型响应"
+        bridge._on_activity_updated("w1", "t1", "waiting_model", "")
+        assert panel.status["t1"] == "等待模型响应"

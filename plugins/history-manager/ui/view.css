@@ -151,19 +151,33 @@ html, body { overflow: hidden; }
 #root .tree-body .project > .tool.pin-toggle {
     display: flex;
 }
-/* 行入场只做透明度（不改几何）：高度动画期间 getBoundingClientRect 给出的
-   过渡位置会被运行状态 Qt 覆盖层记成最终坐标，动画结束后圆点停在偏上处。
-   折叠/展开即时完成布局，exiting 行仅延迟关闭点击。 */
+/* 折叠/展开动画：展开/新增行从 0 高展开（entering），折叠行从行高收到 0（exiting）。
+   虚拟列表行绝对定位无法做高度过渡，只保留透明度入场（tree-row-reveal）。
+   高度过渡期间 JS 会把状态点回退到 Web 静态绘制并清空 Qt 覆盖层坐标
+   （run-state-animating），动画结束后重新上报最终坐标。 */
 #root .tree-body .list-item.entering {
     animation: tree-row-reveal 160ms ease-out both;
 }
-#root .tree-body .list-item.exiting {
+#root .tree-body:not(.list-virtual) .list-item.entering {
+    animation: tree-row-expand 160ms ease-out both;
+    overflow: hidden;
+}
+#root .tree-body:not(.list-virtual) .list-item.exiting {
+    animation: tree-row-collapse 140ms ease-in both;
     overflow: hidden;
     pointer-events: none;
 }
 @keyframes tree-row-reveal {
     from { opacity: .35; }
     to { opacity: 1; }
+}
+@keyframes tree-row-expand {
+    from { height: 0; opacity: 0; }
+    to { height: var(--row-height); opacity: 1; }
+}
+@keyframes tree-row-collapse {
+    from { height: var(--row-height); opacity: 1; }
+    to { height: 0; opacity: 0; }
 }
 /* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
    符号为静态小号（不挂 .run-state，避免被 Qt 覆盖层按 14px 帧重画）；
@@ -196,8 +210,7 @@ html, body { overflow: hidden; }
 #root .tree-body .state-count.error .state-dot { background: var(--danger); }
 #root .tree-body .project:hover > .project-state-counts,
 #root .tree-body .project:focus-within > .project-state-counts { display: none; }
-/* 行入场/退场动画去掉：Servo 无合成器，高度/透明度动画逐帧整幅重绘，
-   且折叠时多行同时高0→高行使列表偶发残影/错位。折叠即时生效更稳。 */
+/* 折叠/展开的几何动画只在非虚拟行生效（见上）；虚拟列表只做透明度淡入。 */
 #root .tree-body .indent { padding-left: 24px; }
 .tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }
@@ -297,12 +310,15 @@ html.run-state-overlay .tree-body .run-state.waiting {
     background: transparent;
     border-color: transparent;
 }
-/* 滚动期间：状态点回退成 Web 静态绘制，随内容一起滚（Qt 覆盖层坐标追不上滚动帧） */
-html.run-state-overlay .tree-body.run-state-scrolling .run-state.running {
+/* 滚动 / 行高度动画期间：状态点回退成 Web 静态绘制，随内容一起走（滚动帧
+   追不上；高度过渡中 getBoundingClientRect 是中间帧，Qt 覆盖层会停在偏上处） */
+html.run-state-overlay .tree-body.run-state-scrolling .run-state.running,
+html.run-state-overlay .tree-body.run-state-animating .run-state.running {
     border: 2px solid var(--border);
     border-top-color: var(--accent);
 }
-html.run-state-overlay .tree-body.run-state-scrolling .run-state.waiting { background: #f59e0b; }
+html.run-state-overlay .tree-body.run-state-scrolling .run-state.waiting,
+html.run-state-overlay .tree-body.run-state-animating .run-state.waiting { background: #f59e0b; }
 
 /* 项目拖拽排序：浮动行 + 插入指示线（挂 body，样式自包含） */
 .tree-body .list-item.drag-source { opacity: .35; }

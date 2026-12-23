@@ -37,6 +37,24 @@ def test_short_select_dialog_fits_options_and_returns_selection(qtbot):
     assert read() == ["budget"]
 
 
+def test_anchored_select_popup_records_position_for_open(qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    parent = QWidget()
+    parent.resize(400, 300)
+    qtbot.addWidget(parent)
+    parent.show()
+    qtbot.waitUntil(parent.isVisible)
+
+    event = _select_event([("a", "A"), ("b", "B")])
+    event["anchor"] = [40.0, 60.0, 120.0, 30.0]
+    dialog, _ = page_dialog(parent, event)
+    qtbot.addWidget(dialog)
+    assert dialog.windowFlags() & Qt.Popup
+    pos = getattr(dialog, "_servo_popup_pos", None)
+    assert isinstance(pos, tuple) and len(pos) == 2
+
+
 def test_long_select_dialog_caps_list_and_keeps_scrolling(qtbot):
     options = [(str(index), f"选项 {index:03}") for index in range(100)]
     dialog, _ = page_dialog(None, _select_event(options))

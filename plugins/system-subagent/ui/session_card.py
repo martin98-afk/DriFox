@@ -24,6 +24,78 @@ from app.plugins.sdk import WebView
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
+try:
+    from .session_render import (
+        RENDER_CSS,
+        highlight_css,
+        render_js_literal,
+        render_log_block,
+    )
+except ImportError:  # pragma: no cover - 测试按单文件加载本模块
+    from app.utils.theme_manager import theme_manager
+    from app.widgets.card_render_core import get_pygments_css
+    from app.widgets.render.blocks import RenderCtx
+    from app.widgets.render.message_render import render_message
+
+    def _log_to_block(log_type, content, log):
+        if log_type == "ai_response":
+            return {"type": "text", "text": str(content or "")}
+        if log_type == "thinking":
+            return {"type": "reasoning", "content": str(content or "")}
+        if log_type in ("tool_call", "tool_result", "tool_error"):
+            name = str(content or "工具")
+            if log_type == "tool_call":
+                return {"type": "tool_result", "name": name, "arguments": log.get("args") or {}, "result": "", "success": True}
+            return {
+                "type": "tool_result",
+                "name": name,
+                "arguments": {},
+                "result": str(log.get("result", "") or content or ""),
+                "success": bool(log.get("success", True)) and log_type != "tool_error",
+            }
+        return None
+
+    def render_log_block(log_type, content, log):
+        block = _log_to_block(log_type, content, log)
+        if block is None:
+            return "", False
+        res = render_message([block], RenderCtx(streaming=False, compact=False))
+        return "".join(it.html for it in (*res.content, *res.tool)), True
+
+    def highlight_css():
+        try:
+            return get_pygments_css("friendly" if theme_manager.is_light_theme() else "dracula")
+        except Exception:
+            return ""
+
+    def render_js_literal():
+        import json
+
+        return json.dumps("""
+(function() {
+    'use strict';
+    document.addEventListener('click', function(e) {
+        var summary = e.target.closest && e.target.closest('.cm-collapsible__summary');
+        if (summary) {
+            var block = summary.closest('.cm-collapsible');
+            if (block) {
+                var expanded = block.getAttribute('data-expanded') !== 'true';
+                block.setAttribute('data-expanded', String(expanded));
+                summary.setAttribute('aria-expanded', String(expanded));
+            }
+        }
+        var copyBtn = e.target.closest && e.target.closest('.code-btn[data-copy]');
+        if (copyBtn && navigator.clipboard) {
+            try {
+                navigator.clipboard.writeText(decodeURIComponent(escape(atob(copyBtn.getAttribute('data-copy')))));
+            } catch (_) {}
+        }
+    });
+})();
+""")
+
+    RENDER_CSS = ""
+
 # 日志类型到图标名的映射（统一使用 设置-subagent.svg）
 LOG_ICON_NAMES = {
     "progress": "设置-subagent",
@@ -750,6 +822,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         --font: '{_font_name}', -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
         --mono-font: "Cascadia Code", "Fira Code", "Consolas", "SFMono-Regular", monospace;
         --font-size: {scale_font_size(14)}px;
+        --code-font-size: {scale_font_size(12)}px;
     }}
     * {{ margin: 0; padding: 0; box-sizing: border-box; }}
     html {{ scroll-behavior: smooth; }}
@@ -958,6 +1031,8 @@ class SubAgentSessionCard(BaseSettingsCard):
     .log-content p {{
         margin: 6px 0;
     }}
+    {RENDER_CSS}
+    {highlight_css()}
     .log-content .content-text {{
         white-space: pre-wrap;
         word-wrap: break-word;
@@ -1151,6 +1226,9 @@ class SubAgentSessionCard(BaseSettingsCard):
         }});
     }});
 
+    // 块渲染折叠/复制交互（与正常会话同款）
+    {render_js_literal()}
+
     // 初始激活
     setTimeout(refreshHighlight, 100);
 
@@ -1221,8 +1299,8 @@ class SubAgentSessionCard(BaseSettingsCard):
             local_t = time.localtime(ts)
             time_str = f"{local_t.tm_hour:02d}:{local_t.tm_min:02d}:{local_t.tm_sec:02d}"
 
-        # 格式化内容（完整显示，不截断）
-        content_html = self._format_content_full(log_type, content, log)
+        # 格式化内容（ai_response/thinking/工具走正常会话块渲染，进度类保留纯文本）
+        content_html, is_block = self._format_content_full(log_type, content, log)
 
         target_id = f"section-{index}"
         return f"""<div class="content-section" id="{target_id}">
@@ -1232,7 +1310,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             <span>{label}</span>
             <span class="log-time">{time_str}</span>
         </div>
-        <div class="log-content">{content_html}</div>
+        <div class="log-content{' log-block' if is_block else ''}">{content_html}</div>
     </div>
 </div>"""
 
@@ -1269,26 +1347,35 @@ class SubAgentSessionCard(BaseSettingsCard):
             text = text[:max_len] + "…"
         return text.strip()
 
-    def _format_content_full(self, log_type: str, content: str, log: Dict) -> str:
-        """格式化日志内容（完整显示，供右侧内容区使用）"""
-        # 无内容时显示占位，而非完全空白
+    def _format_content_full(self, log_type: str, content: str, log: Dict) -> tuple[str, bool]:
+        """格式化日志内容（ai_response/thinking/工具走正常会话块渲染）。
+
+        Returns:
+            (html, is_block)：``is_block`` 标记是否用了块渲染器，供内容区加作用域类名。
+        """
+        if log_type in ("ai_response", "thinking", "tool_call", "tool_result", "tool_error"):
+            html, is_block = render_log_block(log_type, content, log)
+            if is_block:
+                return html, True
+
+        # 进度/完成/空内容：保持原有纯文本渲染
         if not content:
             if log_type in ("thinking", "ai_response"):
-                return '<p style="color: var(--text-muted); font-style: italic;">（无文本内容）</p>'
-            return '<p style="color: var(--text-muted); font-style: italic;">（空）</p>'
+                return '<p style="color: var(--text-muted); font-style: italic;">（无文本内容）</p>', False
+            return '<p style="color: var(--text-muted); font-style: italic;">（空）</p>', False
 
         # 限制超长内容的显示，防止 DOM 过大导致卡顿
         if log_type in ("thinking", "ai_response") and len(content) > 10000:
             escaped = self._escape_html(content[:10000])
-            return f'<div class="content-text">{escaped}…</div><p style="color: var(--text-muted); font-size: 11px;">（内容过长，仅显示前 10000 字符）</p>'
+            return f'<div class="content-text">{escaped}…</div><p style="color: var(--text-muted); font-size: 11px;">（内容过长，仅显示前 10000 字符）</p>', False
 
         escaped = self._escape_html(content)
 
         if log_type == "thinking":
-            return f'<div class="content-text">{escaped}</div>'
+            return f'<div class="content-text">{escaped}</div>', False
 
         elif log_type == "ai_response":
-            return f'<div class="content-text">{escaped}</div>'
+            return f'<div class="content-text">{escaped}</div>', False
 
         elif log_type == "tool_call":
             args = log.get("args")
@@ -1303,7 +1390,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                     args_html = f"<pre>{self._escape_html(args_str)}</pre>"
                 except Exception:
                     args_html = f"<pre>{self._escape_html(str(args)[:3000])}</pre>"
-            return f"<p><strong>工具：</strong>{escaped}</p>{args_html}"
+            return f"<p><strong>工具：</strong>{escaped}</p>{args_html}", False
 
         elif log_type == "tool_result":
             success = log.get("success", True)
@@ -1316,15 +1403,15 @@ class SubAgentSessionCard(BaseSettingsCard):
             html = f'<p>{icon} <strong>{escaped}</strong></p><div class="content-text">{self._escape_html(result_text)}</div>'
             if truncated:
                 html += '<p style="color: var(--text-muted); font-size: 11px;">（结果过长，仅显示前 2000 字符）</p>'
-            return html
+            return html, False
 
         elif log_type == "progress":
-            return f"<p>{escaped}</p>"
+            return f"<p>{escaped}</p>", False
 
         elif log_type == "finish":
-            return f"<p>{escaped}</p>"
+            return f"<p>{escaped}</p>", False
 
-        return f"<p>{escaped}</p>"
+        return f"<p>{escaped}</p>", False
 
     @staticmethod
     def _escape_html(text: str) -> str:

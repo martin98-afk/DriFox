@@ -137,3 +137,35 @@ def test_css_js_wire_overlay_and_drop_web_animations():
     assert "run-state-scrolling" in js
     assert "pointerover" in js
     assert "__drifoxResyncRunState" in js
+
+
+def test_recent_section_default_limit_and_expand_more():
+    """「最近」默认显示 10 条，超出部分由「展开更多」逐页追加（可收起）。"""
+    ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    assert "const RECENT_LIMIT = 10;" in js
+    assert "const RECENT_STEP = 10;" in js
+    assert "let recentLimit = RECENT_LIMIT;" in js
+    assert "const limit = Math.max(RECENT_LIMIT, recentLimit);" in js
+    assert "if (total > RECENT_LIMIT) {" in js
+    assert "count: visible.length, step: RECENT_STEP});" in js
+    assert "recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);" in js
+
+
+def test_row_height_animation_falls_back_to_web_static_dots():
+    """高度动画保留；过渡期间清覆盖层并回退 Web 静态点，动画结束后重报最终坐标。"""
+    ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
+    css = (ui_dir / "view.css").read_text(encoding="utf-8")
+    assert "animation: tree-row-expand" in css
+    assert "animation: tree-row-collapse" in css
+    assert "animation: tree-row-reveal" in css
+    assert ".run-state-animating .run-state.running" in css
+    assert ".run-state-animating .run-state.waiting" in css
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    assert "const ROW_ANIM_MS = 260;" in js
+    assert "function beginRunStateAnimate()" in js
+    assert "host.classList.add('run-state-animating');" in js
+    assert "host.classList.remove('run-state-animating');" in js
+    assert "if (!list.isVirtual() && shown.some(item => item.entering || item.exiting)) beginRunStateAnimate();" in js
+    assert "|| host.classList.contains('run-state-animating')) return;" in js
+    assert "if (host.classList.contains('run-state-animating')) {" in js
