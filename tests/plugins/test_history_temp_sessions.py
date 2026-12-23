@@ -378,3 +378,31 @@ def test_session_manage_close_temp_and_rpc(monkeypatch):
     page = SimpleNamespace(_result=lambda ok: {"ok": bool(ok)})
     assert web.HistoryPage.rpc_close_temp(page, "t2")["ok"] is True
     assert seen == ["t1", "t2"]
+
+
+def test_session_manage_new_exits_temp_scope():
+    """session.manage.new 是普通新建：临时态下先退出临时态再新建。
+
+    修复前：临时态下历史面板同项目/无项目新建走 new() → _new_chat_action 继承
+    临时态 → 建出来还是临时会话、项目抽屉仍显示「临时会话」。
+    """
+    from app.plugins.capabilities.providers.history_core import _session_manage
+
+    calls = []
+    host = SimpleNamespace(
+        set_temp_scope=lambda enabled: calls.append(("temp_scope", bool(enabled))),
+        _new_chat_action=lambda: calls.append(("new_chat",)),
+    )
+    api = _session_manage(host)
+    assert api["new"]() is True
+    assert calls == [("temp_scope", False), ("new_chat",)]
+
+    # 对照：new_temp 仍走临时新建（不经过 new() 的退出逻辑，最后切回临时态）
+    calls.clear()
+    host2 = SimpleNamespace(
+        set_temp_scope=lambda enabled: calls.append(("temp_scope", bool(enabled))),
+        _new_chat_action=lambda: calls.append(("new_chat",)),
+    )
+    api2 = _session_manage(host2)
+    assert api2["new_temp"]() is True
+    assert calls == [("new_chat",), ("temp_scope", True)]

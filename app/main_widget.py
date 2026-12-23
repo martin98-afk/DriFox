@@ -27632,6 +27632,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _on_project_selected(self, project: str):
         """切换到选中的项目"""
+        # 切项目 = 普通项目会话：先退出临时态（对齐 _select_welcome_project），
+        # 否则新建会话继承临时态，项目抽屉仍显示「临时会话」。
+        if getattr(self, "_is_temp_scope", False):
+            self.set_temp_scope(False)
         # 🆕 流式保护：当前标签页流式输出时，选择其他项目改开新标签页
         # （新项目·新会话），不污染当前流式对话的项目归属、不强行停流。
         if self._is_streaming:
@@ -27720,6 +27724,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                       （~/.drifox/workspaces/<project>/），AGENTS.md 等文件
                       写入指定路径而非默认路径。
         """
+        # 新建项目 = 普通项目会话：先退出临时态（对齐 _on_project_selected）
+        if getattr(self, "_is_temp_scope", False):
+            self.set_temp_scope(False)
         # 🆕 流式保护：当前标签页流式输出时，新建项目改开新标签页
         # （新项目·新会话），不污染当前流式对话的项目归属、不强行停流。
         # 项目上下文（_current_project / backend / tool_executor / 工作目录）

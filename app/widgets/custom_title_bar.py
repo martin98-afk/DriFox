@@ -1193,18 +1193,18 @@ class _TopRowDragFilter(QObject):
             if isinstance(child, QWidget):
                 self.install_tree(child)
 
-    def _in_workbench_tab_bar(self, obj) -> bool:
-        """obj 是否位于右侧工作台页签条内（页签 / 新建 / 更多 / 空白区）。"""
+    def _in_workbench_tab_button(self, obj) -> bool:
+        """obj 是否位于右侧工作台页签标签内（仅页签按钮，不含 tab 行空白/其它按钮）。"""
         if not isinstance(obj, QWidget):
             return False
         win = self.bar.window()
         panel = getattr(win, "workbench_panel", None)
-        host = getattr(panel, "_tab_bar_host", None)
-        if host is None:
+        buttons = getattr(panel, "_tab_buttons", None)
+        if not buttons:
             return False
         widget = obj
         while widget is not None:
-            if widget is host:
+            if any(widget is b for b in buttons):
                 return True
             widget = widget.parentWidget()
         return False
@@ -1232,15 +1232,10 @@ class _TopRowDragFilter(QObject):
                 and event.button() == Qt.LeftButton
                 and 0 <= self.bar.window().mapFromGlobal(pos).y() < self.bar.height()
             ):
-                if self._in_workbench_tab_bar(obj):
-                    # 页签条与右上窗口按钮同在顶行：这里归页签交互，不接窗口拖动 /
-                    # 最大化；双击 tab 区改用「全屏/退出全屏右侧边栏」。
-                    if kind == QEvent.MouseButtonDblClick:
-                        toggle = getattr(self.bar.window(), "toggle_workbench_fullscreen", None)
-                        if callable(toggle):
-                            toggle()
-                        event.accept()
-                        return True
+                if self._in_workbench_tab_button(obj):
+                    # 工作台页签标签：不接窗口拖动 / 最大化，放给按钮自身的
+                    # double_clicked → 切「全屏/退出全屏右侧边栏」。tab 行空白等
+                    # 其它区域仍按标题栏处理（双击最大化、按住拖动窗口）。
                     return False
                 if kind == QEvent.MouseButtonDblClick:
                     self.bar._toggle_max_state()

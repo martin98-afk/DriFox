@@ -298,6 +298,15 @@ def _session_manage(host: Any):
         return True
 
     def new() -> bool:
+        # 新建会话是普通会话：窗口处于临时态时先退出（项目抽屉回到当前项目），
+        # 否则新建会话继续继承临时态（历史面板同项目/无项目新建即此路径）。
+        # 临时会话新建走 new_temp()（不经过这里）。
+        setter = getattr(host, "set_temp_scope", None)
+        if callable(setter):
+            try:
+                setter(False)
+            except Exception as e:
+                logger.warning(f"[Capability] 退出临时态失败: {e}")
         # 唯一新建页草稿：新建对话进入草稿（发消息前不占标签页）
         fn = getattr(host, "_new_chat_action", None)
         if not callable(fn):

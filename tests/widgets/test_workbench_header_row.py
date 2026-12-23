@@ -3,7 +3,7 @@
 
 - 工作台 tab 栏贴窗口顶行（第一行），不再被标题栏高度推成第二行；
 - tab 栏内容右侧留白避开悬浮的右上按钮组（含撑满后变宽的「退出全屏」）；
-- 双击 tab 区（页签/空白）= 切换全屏右侧边栏，不触发窗口最大化；标题栏其余区域仍双击最大化。
+- 双击 tab 标签 = 切换全屏右侧边栏，不触发窗口最大化；tab 行空白与标题栏其余区域仍双击最大化。
 """
 from __future__ import annotations
 
@@ -87,21 +87,24 @@ def test_tab_bar_content_reserves_room_for_window_buttons(tm_window, qtbot):
 
 def test_double_click_workbench_tab_toggles_fullscreen_not_window_maximize(tm_window, qtbot):
     w = tm_window
-    host = w.workbench_panel._tab_bar_host
     tab = w.workbench_panel._tab_buttons[0]
     assert not w.is_workbench_fullscreen()
 
     QTest.mouseDClick(tab, Qt.LeftButton, Qt.NoModifier, tab.rect().center())
     qtbot.wait(30)
-    assert w.is_workbench_fullscreen(), "双击工作台页签应切到全屏右侧边栏"
+    assert w.is_workbench_fullscreen(), "双击工作台页签标签应切到全屏右侧边栏"
     assert not w.isMaximized(), "双击页签不得触发窗口最大化"
 
-    # tab 栏空白处双击同样切全屏/退出，而不是窗口最大化
+
+def test_double_click_tab_row_blank_is_not_tab_label(tm_window, qtbot):
+    """双击 tab 行空白不切全屏：仍按标题栏双击 → 窗口最大化。"""
+    w = tm_window
+    host = w.workbench_panel._tab_bar_host
     blank = QPoint(host.width() - 16, host.height() // 2)
     QTest.mouseDClick(host, Qt.LeftButton, Qt.NoModifier, blank)
     qtbot.wait(30)
-    assert not w.is_workbench_fullscreen(), "再次双击 tab 区应退出全屏"
-    assert not w.isMaximized()
+    assert not w.is_workbench_fullscreen(), "空白区双击不应切全屏右侧边栏"
+    assert w.isMaximized(), "tab 行空白处双击应按标题栏双击 → 窗口最大化"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 标题栏浮层布局")

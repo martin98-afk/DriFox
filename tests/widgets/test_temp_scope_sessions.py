@@ -815,3 +815,60 @@ class TestTempScopeWorkdirShortCircuit:
         assert temp_dir.endswith(os.path.join(".drifox", "tmp-sessions", "win_abs"))
         assert os.path.isdir(temp_dir)
         tool_executor.set_workdir.assert_called_once_with(temp_dir)
+
+
+# ═══════════════════════════════════════════════════════════════
+# 10. 临时态下切项目 / 新建项目 = 普通项目会话（退出临时态）
+# ═══════════════════════════════════════════════════════════════
+class TestProjectSwitchExitsTempScope:
+    """临时态下从历史面板项目行点「新建会话」（切项目）必须退出临时态。
+
+    修复前：_on_project_selected 不退出临时态 → 新建会话仍 is_temp=True、
+    项目抽屉仍显示「临时会话」。
+    """
+
+    def _make_window(self, calls):
+        win = _make_bare_window(
+            _is_temp_scope=True,
+            _is_streaming=False,
+            _current_project="默认项目",
+            _current_history_project="",
+            _project_label=MagicMock(),
+            backend=MagicMock(),
+            cfg=SimpleNamespace(enable_tab_manager=SimpleNamespace(value=False)),
+        )
+        win.set_temp_scope = lambda enabled: calls.append(("temp_scope", bool(enabled)))
+        win._create_new_session = lambda **kw: calls.append(("create", kw.get("close_history")))
+        for name in (
+            "_refresh_project_branch_style",
+            "_update_branch",
+            "_invalidate_welcome_card",
+            "_sync_working_directory",
+            "_notify_history_data_changed",
+            "_collapse_project_selector_panel",
+            "_broadcast_team_project",
+        ):
+            setattr(win, name, MagicMock())
+        return win
+
+    def test_on_project_selected_exits_temp_scope(self, monkeypatch):
+        import app.main_widget as mw
+
+        monkeypatch.setattr(mw, "_state_set", lambda *a, **k: None)
+        calls = []
+        win = self._make_window(calls)
+        win._on_project_selected("项目 P")
+        assert calls[0] == ("temp_scope", False), "切项目前必须先退出临时态"
+        assert ("create", True) in calls
+        assert win._current_project == "项目 P"
+
+    def test_on_new_project_created_exits_temp_scope(self, monkeypatch):
+        import app.main_widget as mw
+
+        monkeypatch.setattr(mw, "_state_set", lambda *a, **k: None)
+        calls = []
+        win = self._make_window(calls)
+        win._current_workdir = {}
+        win._on_new_project_created("新项目")
+        assert calls[0] == ("temp_scope", False), "新建项目前必须先退出临时态"
+        assert ("create", True) in calls
