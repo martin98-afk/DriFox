@@ -8233,6 +8233,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _get_current_workdir(self) -> str:
         """获取当前工作目录（项目根目录）"""
+        # 临时对话页：工作目录固定为整页临时目录（tmp 目录不入 _current_workdir
+        # 实例缓存，直接读缓存会拿到项目目录 → metadata.workdir / @ 文件列表错位）
+        if self.__dict__.get("_is_temp_scope", False):
+            try:
+                workdir = self.backend.tool_executor.get_workdir()
+                if workdir:
+                    return str(workdir)
+            except Exception:
+                pass
+            return ""
         # 优先从实例缓存获取
         project = getattr(self, "_current_project", "")
         if project and hasattr(self, "_current_workdir") and self._current_workdir:
@@ -10309,7 +10319,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             tm = TabManagerWindow.get_instance()
             if tm is not None:
                 if index == -1:
-                    new = tm.enter_new_chat()
+                    new = tm.enter_new_chat(temp_scope=bool(self.__dict__.get("_is_temp_scope", False)))
                 else:
                     record = self._history_popup_card.get_history_at_index(index)
                     if record is not None and tm.activate_session_window(str(record.get("session_id") or "")):
@@ -10323,7 +10333,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 新建会话：进入唯一新建页草稿（发消息前不占标签页；历史页签保持）
             tm = TabManagerWindow.get_instance()
             if tm is not None and hasattr(tm, "enter_new_chat"):
-                tm.enter_new_chat()
+                tm.enter_new_chat(temp_scope=bool(self.__dict__.get("_is_temp_scope", False)))
             else:
                 self._create_new_session()
         else:
@@ -14003,11 +14013,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.exception("[MainWidget] 草稿转正标签页失败")
 
     def _new_chat_action(self) -> None:
-        """「新建对话」入口：进入唯一新建页草稿（发消息前不占标签页）"""
+        """「新建对话」入口：进入唯一新建页草稿（发消息前不占标签页）
+
+        临时对话页内新建继承临时态（页内新建一律临时）：不传 temp_scope 时
+        enter_new_chat 默认 False，会把临时态静默切回普通态，新会话和
+        工作目录都掉回项目目录。
+        """
         self._close_history_panel()
+        temp_scope = bool(self.__dict__.get("_is_temp_scope", False))
         tm = TabManagerWindow.get_instance()
         if tm is not None and hasattr(tm, "enter_new_chat"):
-            tm.enter_new_chat()
+            tm.enter_new_chat(temp_scope=temp_scope)
             return
         self._create_new_session(close_history=True)
 
@@ -27304,6 +27320,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _get_current_worktree_path(self) -> str:
         """门面：当前 worktree 路径（空串=不在；实现在 WorktreeService）"""
+        # 临时对话页无工作树关联：不短路会按 _current_workdir[project] 探测到
+        # 项目的 worktree，写进会话 metadata 后后台会话 workdir 串回项目工作树
+        if self.__dict__.get("_is_temp_scope", False):
+            return ""
         svc = self._worktree_service()
         result = svc.get_current_worktree_path(self) if svc is not None else ""
         # [PERF-close] 回写窗口级已知值，供关窗保存免探测复用
@@ -28899,7 +28919,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             window_id = str(self._window_id)
             # mkdir 前先登记：后台启动清扫并发枚举时不得清掉本进程刚建的目录
             _live_temp_window_ids.add(window_id)
-            temp_dir = str(get_app_data_dir() / "tmp-sessions" / window_id)
+            # 绝对路径：开发环境 get_app_data_dir() 返回相对 .drifox，workdir 会
+            # 直接作为工具/子进程 cwd，相对路径依赖进程 cwd，换启动目录即失效
+            temp_dir = os.path.abspath(str(get_app_data_dir() / "tmp-sessions" / window_id))
             os.makedirs(temp_dir, exist_ok=True)
             self._write_temp_owner(window_id)
             if self.backend and self.backend.tool_executor:

@@ -713,3 +713,105 @@ class TestNewChatRow:
         panel._update_toggle_button(switch_ui=True)
         assert not panel._new_chat_label.isHidden()
         assert not panel._new_more_btn.isHidden()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 9. 临时态下新建对话 / 工作目录不得掉回项目目录
+# ═══════════════════════════════════════════════════════════════
+class TestNewChatActionTempScopeInheritance:
+    """「新建对话」入口在临时态下必须继承临时态（页内新建一律临时）。
+
+    不传 temp_scope 时 enter_new_chat 默认 False，会把临时态静默切回普通态：
+    新会话落盘、工作目录切回项目目录 → 临时会话的工作目录没应用。
+    """
+
+    @staticmethod
+    def _patch_tm(monkeypatch):
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        fake_tm = MagicMock()
+        monkeypatch.setattr(TabManagerWindow, "get_instance", staticmethod(lambda: fake_tm))
+        return fake_tm
+
+    def test_temp_scope_new_chat_keeps_temp(self, monkeypatch):
+        fake_tm = self._patch_tm(monkeypatch)
+        win = _make_bare_window(_is_temp_scope=True, _close_history_panel=MagicMock())
+        win._new_chat_action()
+        fake_tm.enter_new_chat.assert_called_once_with(temp_scope=True)
+
+    def test_normal_scope_new_chat_unchanged(self, monkeypatch):
+        fake_tm = self._patch_tm(monkeypatch)
+        win = _make_bare_window(_is_temp_scope=False, _close_history_panel=MagicMock())
+        win._new_chat_action()
+        fake_tm.enter_new_chat.assert_called_once_with(temp_scope=False)
+
+    def test_history_new_selection_inherits_temp(self, monkeypatch):
+        fake_tm = self._patch_tm(monkeypatch)
+        win = _make_bare_window(
+            _is_destroyed=False,
+            _is_streaming=False,
+            _is_temp_scope=True,
+            _close_history_panel=MagicMock(),
+        )
+        win._on_history_session_selected(-1)
+        fake_tm.enter_new_chat.assert_called_once_with(temp_scope=True)
+
+
+class TestTempScopeWorkdirShortCircuit:
+    """临时态下工作目录 / 工作树探测都不得回落到项目缓存。"""
+
+    def test_get_current_workdir_uses_executor_workdir(self):
+        tool_executor = MagicMock()
+        tool_executor.get_workdir.return_value = "/data/tmp-sessions/win_77"
+        backend = MagicMock()
+        backend.tool_executor = tool_executor
+        win = _make_bare_window(
+            _is_temp_scope=True,
+            _current_project="源项目",
+            _current_workdir={"源项目": "X:/work/源项目"},
+            backend=backend,
+        )
+        assert win._get_current_workdir() == "/data/tmp-sessions/win_77"
+
+    def test_normal_scope_keeps_cache_priority(self):
+        tool_executor = MagicMock()
+        tool_executor.get_workdir.return_value = "X:/other"
+        backend = MagicMock()
+        backend.tool_executor = tool_executor
+        win = _make_bare_window(
+            _is_temp_scope=False,
+            _current_project="项目A",
+            _current_workdir={"项目A": "X:/work/项目A"},
+            backend=backend,
+        )
+        assert win._get_current_workdir() == "X:/work/项目A"
+
+    def test_temp_worktree_path_empty(self):
+        """临时态不探测项目 worktree（否则 metadata.worktree_path 串台）"""
+        win = _make_bare_window(_is_temp_scope=True)
+        assert win._get_current_worktree_path() == ""
+
+    def test_normal_worktree_path_delegates(self):
+        svc = MagicMock()
+        svc.get_current_worktree_path.return_value = "/work/tree"
+        win = _make_bare_window(_is_temp_scope=False, _worktree_service=lambda: svc)
+        assert win._get_current_worktree_path() == "/work/tree"
+        svc.get_current_worktree_path.assert_called_once_with(win)
+
+    def test_temp_page_workdir_is_absolute(self, tmp_path, monkeypatch):
+        """开发环境 get_app_data_dir() 返回相对 .drifox：workdir 必须是绝对路径"""
+        import app.main_widget as mw
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: Path(".drifox"))
+        monkeypatch.setattr(mw, "_live_temp_window_ids", set())
+        monkeypatch.setattr(mw, "_self_create_time", 123.0)
+        tool_executor = MagicMock()
+        backend = MagicMock()
+        backend.tool_executor = tool_executor
+        win = _make_bare_window(_window_id="win_abs", backend=backend)
+        temp_dir = win._ensure_temp_page_workdir()
+        assert os.path.isabs(temp_dir)
+        assert temp_dir.endswith(os.path.join(".drifox", "tmp-sessions", "win_abs"))
+        assert os.path.isdir(temp_dir)
+        tool_executor.set_workdir.assert_called_once_with(temp_dir)
