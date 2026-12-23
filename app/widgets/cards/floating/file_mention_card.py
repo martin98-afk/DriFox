@@ -1927,9 +1927,7 @@ class FileMentionCard(QWidget):
         走 ChatBackend.get_session_storage() 门面；引擎不可用/加载失败
         返回空列表，不影响文件区展示。
 
-        项目归属：self._session_project 非空时只取该项目（轻量路径走 SQL
-        project 过滤；回落 get_all 后按条目 project 字段内存过滤，幂等）。
-        空串 = 未注入项目，保持旧行为全局展示。
+        全局搜索：忽略当前项目，跨项目拉取全部会话（条目描述带项目名便于区分）。
 
         量级口径：拉取池 _SESSION_SEARCH_LIMIT 条（搜索需覆盖历史全量，
         曾用 limit=30 导致「只能搜到最近 30 条」）；浏览模式展示量由
@@ -1977,7 +1975,8 @@ class FileMentionCard(QWidget):
             light = getattr(storage, "get_sessions_lightweight", None)
             if callable(light):
                 try:
-                    sessions = light(limit=self._SESSION_SEARCH_LIMIT, project=project or None)
+                    # 全局搜索：忽略当前项目，拉取全部项目的会话
+                    sessions = light(limit=self._SESSION_SEARCH_LIMIT, project=None)
                 except Exception as e:  # noqa: BLE001
                     logger.debug(f"[FileMentionCard] 轻量会话列表失败，回落全量: {e}")
                     sessions = None
@@ -1992,9 +1991,7 @@ class FileMentionCard(QWidget):
                     f"[FileMentionCard] 轻量会话列表不可用，回落全量接口（钳幅 {_fallback_limit} 条）"
                 )
                 sessions = storage.get_all(limit=_fallback_limit) or []
-            # 项目过滤（轻量路径已在 SQL 过滤，此处幂等；回落全量路径必需）
-            if project:
-                sessions = [s for s in sessions if isinstance(s, dict) and s.get("project") == project]
+            # 全局搜索：不再按项目过滤（跨项目会话都可 @ 引用）
             if len(sessions) >= self._SESSION_SEARCH_LIMIT:
                 logger.warning(
                     f"[FileMentionCard] 会话拉取达到上限 {self._SESSION_SEARCH_LIMIT}，更早的会话不参与搜索"
@@ -2010,12 +2007,14 @@ class FileMentionCard(QWidget):
                 continue
             title = str(s.get("title", "") or "").strip() or "未命名会话"
             updated = str(s.get("updated_at", "") or s.get("timestamp", "") or "").strip()
+            project_name = str(s.get("project", "") or "").strip()
+            desc = f"{project_name} · {updated}" if project_name and updated else (project_name or updated)
             items.append(
                 {
                     "type": "session",
                     "session_id": sid,
                     "name": title,
-                    "description": updated,
+                    "description": desc,
                     # 兼容字段：widget 复用映射与过滤评分都吃这两个键
                     "path": f"session://{sid}",
                     "relative_path": title,

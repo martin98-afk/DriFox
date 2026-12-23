@@ -510,11 +510,75 @@ def test_compact_message_log_once_marks_version_and_page_size(store):
         conn.execute("PRAGMA user_version=0")
         conn.commit()
         store._compact_message_log_once(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-        assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='once'").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert conn.execute("PRAGMA page_size").fetchone()[0] == 65536
         # 再次调用直接跳过（幂等）
         store._compact_message_log_once(conn)
         assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='once'").fetchone()[0] == 4
     finally:
         conn.close()
+
+
+def test_fts_index_updates_on_save_and_delete(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    assert repo.save({"session_id": "fts", "messages": [{"role": "user", "content": "独特关键词 alpha-otter-123"}]})
+    hits = message_log.fts_match(conn, "alpha-otter-123")
+    assert hits and "fts" in hits
+    # 追加消息后新内容可搜
+    assert repo.save(
+        {
+            "session_id": "fts",
+            "messages": [
+                {"role": "user", "content": "独特关键词 alpha-otter-123"},
+                {"role": "assistant", "content": "回答 beta-heron-456"},
+            ],
+        }
+    )
+    assert "fts" in (message_log.fts_match(conn, "beta-heron-456") or {})
+    # 删除会话 → FTS 行随触发器清理
+    assert repo.delete("fts")
+    assert not message_log.fts_match(conn, "alpha-otter-123")
+
+
+def test_fts_backfill_covers_legacy_blob_sessions(store, monkeypatch, tmp_path):
+    from app.core.store.serde import serialize
+
+    hm = history(store, monkeypatch, tmp_path)
+    conn = store._db._conn
+    legacy = [{"role": "user", "content": "旧会话里的独特词 gamma-owl-789"}]
+    conn.execute("INSERT INTO sessions(session_id, messages) VALUES(?,?)", ("legacy-fts", serialize(legacy)))
+    conn.commit()
+    assert message_log.backfill_fts(conn) >= 1
+    conn.commit()
+    hits = message_log.fts_match(conn, "gamma-owl-789")
+    assert hits and "legacy-fts" in hits
+    res = hm.search_session_content("gamma-owl-789", session_ids=["legacy-fts"])
+    assert res and res[0]["message_index"] == 0
+    assert res[0]["message_id"] == message_log.stable_message_id(0, message_log.digest(legacy[0]))
+
+
+def test_fts_compact_drops_orphan_rows(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    record = {"session_id": "fts-c", "messages": [{"role": "user", "content": "v0 oldword-aaa"}]}
+    assert repo.save(record)
+    for i in range(1, 8):
+        record["messages"] = [{"role": "user", "content": f"v{i} newword-bbb"}]
+        assert repo.save(record)
+    assert message_log.fts_match(conn, "oldword-aaa")
+    with store._db.atomic_write() as tx:
+        message_log.compact_session(tx, "fts-c", 8, keep=4)
+    assert not message_log.fts_match(conn, "oldword-aaa")
+    assert message_log.fts_match(conn, "newword-bbb")
+
+
+def test_digest_snapshot_recomputes_on_inplace_mutation(store):
+    repo = store.session_repo
+    conn = store._db._conn
+    msgs = [{"role": "user", "content": "原内容"}]
+    assert repo.save({"session_id": "snap", "messages": msgs})
+    msgs[0]["content"] = "新内容"  # 原地改（同对象）
+    assert repo.save({"session_id": "snap", "messages": msgs})
+    assert repo.get_full_messages("snap")[0]["content"] == "新内容"
+    assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='snap'").fetchone()[0] == 2

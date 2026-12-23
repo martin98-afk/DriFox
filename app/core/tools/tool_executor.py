@@ -1112,6 +1112,8 @@ class ToolExecutor:
         # 执行期间 UI 可能被关闭，导致 BuiltinTools 访问崩溃
         if not self.is_valid():
             logger.warning("[ToolExecutor] ToolExecutor became invalid during hook phase")
+            if self._is_write_group(tool_name):
+                self._cleanup_backup_on_failure(local_session_id, local_call_id)
             return ToolResult(False, error="UI has been closed, tool execution unavailable")
 
         # registry 注册工具（插件工具：系统插件 + 第三方插件）
@@ -1119,6 +1121,8 @@ class ToolExecutor:
 
         _reg = ToolRegistry.get_instance().get(tool_name)
         if expected is not None and _reg is not expected:
+            if self._is_write_group(tool_name):
+                self._cleanup_backup_on_failure(local_session_id, local_call_id)
             return ToolResult(False, error="审批期间工具已变更，请重新调用")
         executor = None
         if _reg is not None and _reg.impl is not None:
@@ -1127,6 +1131,8 @@ class ToolExecutor:
         if executor:
             try:
                 result = executor()
+                # 工具自身失败与「执行后被 UI 关闭降级为失败」要分开：后者文件可能已写入
+                tool_failed = not (result and result.success)
                 # ========== 工具执行后的有效性检查（防御性）==========
                 # 对于耗时操作（bash、subagent_batch），执行期间 UI 可能被关闭
                 if not self.is_valid():
@@ -1136,10 +1142,15 @@ class ToolExecutor:
                         result.success = False
                         result.content = (result.content or "") + "\n[警告: UI 在执行过程中已关闭]"
                 # 文件操作成功后备份编辑后的文件（用于差异对比）
-                if self._is_write_group(tool_name) and result and result.success:
-                    self._record_file_operation_after(
-                        tool_name, args, file_path_before, local_session_id, local_call_id
-                    )
+                if self._is_write_group(tool_name):
+                    if result and result.success:
+                        self._record_file_operation_after(
+                            tool_name, args, file_path_before, local_session_id, local_call_id
+                        )
+                    elif tool_failed:
+                        # 工具以 ToolResult(False) 正常失败（未走异常分支）：清理执行前备份；
+                        # UI 关闭导致的成功后降级不清，文件可能已写入，备份留给撤销。
+                        self._cleanup_backup_on_failure(local_session_id, local_call_id)
 
                 # 自动 LSP 诊断：文件编辑成功后，若开启则自动诊断
                 if result and result.success and self._is_write_group(tool_name):
@@ -1166,6 +1177,8 @@ class ToolExecutor:
                                             session_id=local_session_id)
                 return err_result
 
+        if self._is_write_group(tool_name):
+            self._cleanup_backup_on_failure(local_session_id, local_call_id)
         return ToolResult(False, error=f"Unknown tool: {tool_name}")
 
     def _get_required_args(self, tool_name: str) -> list:

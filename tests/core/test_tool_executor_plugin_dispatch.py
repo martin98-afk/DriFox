@@ -245,3 +245,149 @@ class TestErrorPaths:
         r = ex.execute("mcp__server__tool", {})
         assert not r.success
         assert "MCP" in r.error
+
+
+class _FakeSessionStore:
+    """FileOperationRecorder 所需的最小内存版 SessionStore。"""
+
+    def __init__(self):
+        self.rows = []
+        self._next_id = 0
+
+    def record_file_operation(self, session_id, call_id, tool_name, file_path, backup_path):
+        self._next_id += 1
+        self.rows.append({
+            "id": self._next_id,
+            "session_id": session_id,
+            "call_id": call_id,
+            "tool_name": tool_name,
+            "file_path": file_path,
+            "backup_path": backup_path,
+        })
+        return True
+
+    def get_file_operations_by_call_id(self, session_id, call_id):
+        return [
+            r for r in self.rows
+            if r["session_id"] == session_id and r["call_id"] == call_id
+        ]
+
+    def remove_file_operation(self, session_id, call_id):
+        before = len(self.rows)
+        self.rows = [
+            r for r in self.rows
+            if not (r["session_id"] == session_id and r["call_id"] == call_id)
+        ]
+        return before - len(self.rows)
+
+
+def _write_executor(tmp_path, name, impl):
+    """构造挂有真实 FileOperationRecorder 的写入组工具执行器。"""
+    from app.utils.file_operation_recorder import FileOperationRecorder
+
+    _register(name, _schema(name), impl, group="文件写入")
+    store = _FakeSessionStore()
+    rec = FileOperationRecorder(session_store=store)
+    rec._backup_base_dir = tmp_path / "backups" / "edits"
+    ex = _new_executor(
+        builtin_tools=_FakeBuiltinTools(workdir=str(tmp_path)),
+        workdir=str(tmp_path),
+        session_id="sess-1",
+    )
+    ex._file_recorder = rec
+    return ex, store, rec
+
+
+class TestWriteGroupBackupCleanup:
+    """写入组工具失败后不留执行前备份与数据库记录。"""
+
+    def test_failed_result_cleans_backup(self, tmp_path):
+        from app.tools.result import ToolResult
+
+        target = tmp_path / "a.txt"
+        target.write_text("old\n", encoding="utf-8")
+        created = []
+        observed = {}
+
+        def fail_impl(tool_ctx, **kwargs):
+            observed["backup_exists"] = bool(created) and Path(created[0]).exists()
+            return ToolResult(False, error="oldString not found")
+
+        ex, store, rec = _write_executor(tmp_path, "t_wfail", fail_impl)
+        original = rec.record_operation
+
+        def spy(*args, **kwargs):
+            path = original(*args, **kwargs)
+            created.append(path)
+            return path
+
+        rec.record_operation = spy
+
+        r = ex.execute("t_wfail", {"path": "a.txt"}, call_id="call-fail")
+
+        assert not r.success
+        assert observed["backup_exists"] is True
+        assert created[0] and not Path(created[0]).exists()
+        assert store.rows == []
+        assert list((tmp_path / "backups").rglob("*.bak")) == []
+        assert target.read_text(encoding="utf-8") == "old\n"
+
+    def test_successful_result_keeps_before_and_after(self, tmp_path):
+        from app.tools.result import ToolResult
+
+        target = tmp_path / "a.txt"
+        target.write_text("old\n", encoding="utf-8")
+
+        def ok_impl(tool_ctx, **kwargs):
+            target.write_text("new\n", encoding="utf-8")
+            return ToolResult(True, content="ok")
+
+        ex, store, _rec = _write_executor(tmp_path, "t_wsucc", ok_impl)
+
+        r = ex.execute("t_wsucc", {"path": "a.txt"}, call_id="call-ok")
+
+        assert r.success
+        assert len(store.rows) == 1
+        backup = Path(store.rows[0]["backup_path"])
+        assert backup.exists()
+        assert backup.read_text(encoding="utf-8") == "old\n"
+        after = backup.with_suffix(".after.bak")
+        assert after.read_text(encoding="utf-8") == "new\n"
+
+    def test_exception_cleans_backup(self, tmp_path):
+        target = tmp_path / "a.txt"
+        target.write_text("old\n", encoding="utf-8")
+
+        def boom_impl(tool_ctx, **kwargs):
+            raise RuntimeError("boom")
+
+        ex, store, _rec = _write_executor(tmp_path, "t_wboom", boom_impl)
+
+        r = ex.execute("t_wboom", {"path": "a.txt"}, call_id="call-boom")
+
+        assert not r.success
+        assert "Execution error" in r.error
+        assert store.rows == []
+        assert list((tmp_path / "backups").rglob("*.bak")) == []
+
+    def test_tool_changed_after_approval_cleans_backup(self, tmp_path):
+        from app.tools.result import ToolResult
+
+        target = tmp_path / "a.txt"
+        target.write_text("old\n", encoding="utf-8")
+        ex, store, _rec = _write_executor(
+            tmp_path, "t_wchanged", lambda tool_ctx, **kw: ToolResult(True, content="ok")
+        )
+
+        class _Expected:
+            name = "t_wchanged"
+
+        r = ex.execute(
+            "t_wchanged", {"path": "a.txt"}, call_id="call-changed",
+            hook_context={"_expected_entry": _Expected()},
+        )
+
+        assert not r.success
+        assert "审批期间工具已变更" in r.error
+        assert store.rows == []
+        assert list((tmp_path / "backups").rglob("*.bak")) == []

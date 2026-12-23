@@ -2639,6 +2639,10 @@ class HistoryManager:
                     if member.get("session_id")
                 )
 
+        fts_results = self._search_session_content_fts(query, session_ids, limit, is_cancelled)
+        if fts_results is not None:
+            return fts_results
+
         def searchable_text(value: Any) -> str:
             if isinstance(value, str):
                 return value
@@ -2688,6 +2692,105 @@ class HistoryManager:
                 if len(results) >= limit or not window.get("has_more_before"):
                     break
                 before_index = window.get("next_before_index")
+        return results
+
+    def _search_session_content_fts(
+        self,
+        query: str,
+        session_ids: List[str],
+        limit: int,
+        is_cancelled: Optional[Callable[[], bool]],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """FTS5 索引搜索（只覆盖 user/assistant 正文）；FTS 不可用返回 None 走旧扫描。"""
+        store = self._session_store
+        db = getattr(store, "_db", None)
+        conn = getattr(db, "_conn", None)
+        if conn is None:
+            return None
+        from app.core.store import message_log
+        from app.core.store.serde import deserialize
+
+        raw_query = str(query or "").strip()
+        needle = raw_query.casefold()
+        hits = message_log.fts_match(conn, raw_query)
+        if hits is None:
+            return None
+        results: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw_sid in session_ids:
+            if is_cancelled and is_cancelled():
+                return results
+            sid = str(raw_sid or "")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            matched = hits.get(sid)
+            if not matched:
+                continue
+            legacy_msgs = None
+            try:
+                with db._read_lock:
+                    row = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()
+                    if row is None:
+                        continue
+                    raw = row[0]
+                    head = message_log.revision(raw)
+                    if head:
+                        digests = [d.hex() for d in message_log.replay(conn, sid, head)]
+                    else:
+                        legacy_msgs = deserialize(raw) or []
+                        digests = [
+                            message_log.digest(m).hex() if isinstance(m, dict) else ""
+                            for m in legacy_msgs
+                        ]
+            except Exception:
+                continue
+            idx = -1
+            for i in range(len(digests) - 1, -1, -1):
+                if digests[i] in matched:
+                    idx = i
+                    break
+            if idx < 0:
+                continue
+            digest_hex = digests[idx]
+            role = ""
+            text = ""
+            try:
+                if head:
+                    with db._read_lock:
+                        body_row = conn.execute(
+                            "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?",
+                            (sid, bytes.fromhex(digest_hex)),
+                        ).fetchone()
+                    if body_row is not None:
+                        msg = deserialize(body_row[0])
+                        role = str(msg.get("role", "") or "")
+                        text = message_log.searchable_text(msg.get("content"))
+                else:
+                    msg = legacy_msgs[idx] if legacy_msgs and idx < len(legacy_msgs) else {}
+                    role = str(msg.get("role", "") or "")
+                    text = message_log.searchable_text(msg.get("content"))
+            except Exception:
+                continue
+            folded = text.casefold()
+            offset = folded.find(needle)
+            if offset < 0:
+                offset = 0
+            start = max(0, offset - 80)
+            end = min(len(text), offset + len(query) + 120)
+            snippet = text[start:end]
+            results.append(
+                {
+                    "session_id": sid,
+                    "message_index": idx,
+                    "message_id": message_log.stable_message_id(idx, bytes.fromhex(digest_hex)),
+                    "role": role,
+                    "snippet": ("…" if start else "") + snippet + ("…" if end < len(text) else ""),
+                    "match_offset": offset,
+                }
+            )
+            if len(results) >= limit:
+                break
         return results
 
     def get_sessions_messages_bulk(self, session_ids: List[str]) -> Dict[str, List[Dict]]:

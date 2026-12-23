@@ -5,6 +5,7 @@
 从 SessionStore 中提取的会话 CRUD 逻辑。
 """
 
+import copy
 import hashlib
 from collections import OrderedDict
 from datetime import datetime
@@ -33,6 +34,8 @@ KEEP_RECENT_ROUNDS = 3
 # 事件链自动归并：revision 超过阈值时压回最近 8 个版本，避免长会话 events/旧对象无限增长
 _AUTO_COMPACT_EVENTS = 32
 _AUTO_COMPACT_KEEP = 8
+# digest 快照缓存保留的会话数（每个会话持有消息深拷贝，控内存）
+_DIGEST_SNAPSHOT_SESSIONS = 2
 _EXTRAS_BASELINE_SESSIONS = 32
 # 剥离哨兵：轻量消息携带的绝对索引（int）。渲染/轨迹懒读据此定位 extras 行；
 # 老消息与保活窗内消息无哨兵 → 字段本就在消息里，无需查表。
@@ -742,10 +745,12 @@ class SessionRepository:
         self._db = db_manager
         # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
         self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
-        # [E10] extras 行集基线缓存：session_id -> {(msg_idx, field): 指纹}，最近使用的会话排在末尾
+        # digest 快照缓存：session_id -> (消息深拷贝列表, digest 列表)。
+        # 保存时先与快照做 C 级 dict 相等比较（1106 条约 0.13ms），未变消息复用
+        # digest；仅变化/新增消息重新 orjson+sha256 并深拷贝。上限 2 个会话控内存。
+        self._digest_snapshot: OrderedDict[str, tuple] = OrderedDict()
         # RLock 而非 Lock：get() 可能在持锁状态下再次访问缓存。
         self._cache_lock = RLock()
-
     @property
     def is_initialized(self) -> bool:
         return self._db is not None and self._db.is_connected
@@ -940,6 +945,29 @@ class SessionRepository:
                 msg.pop(OFFLOAD_IDX_FIELD)
         return _persist_vision_image_blocks_impl(prepared, session_id, get_app_data_dir())
 
+    def _compute_digests(self, session_id: str, messages: list) -> list:
+        """计算消息 digest；与上次快照逐条 dict 相等则复用，只重算变化/新增项。
+
+        快照存深拷贝，故任何原地修改（含同长度正文改写）都会比较不等而重算，
+        不存在指纹碰撞风险；1106 条会话比较约 0.13ms、digest 全算约 2-3ms。
+        """
+        snap = self._digest_snapshot.get(session_id)
+        snap_msgs, snap_digests = snap if snap else ((), ())
+        digests = []
+        new_snap = []
+        for i, msg in enumerate(messages):
+            if i < len(snap_msgs) and msg == snap_msgs[i]:
+                digests.append(snap_digests[i])
+                new_snap.append(snap_msgs[i])
+            else:
+                digests.append(message_log.digest(msg))
+                new_snap.append(copy.deepcopy(msg))
+        self._digest_snapshot[session_id] = (new_snap, digests)
+        self._digest_snapshot.move_to_end(session_id)
+        if len(self._digest_snapshot) > _DIGEST_SNAPSHOT_SESSIONS:
+            self._digest_snapshot.popitem(last=False)
+        return digests
+
     def _save_locked(self, session: Dict, session_id: str) -> bool:
         with self._db.atomic_write() as conn:
             ok, rows = self._execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,))
@@ -964,7 +992,7 @@ class SessionRepository:
                 prior = message_log.replay(conn, session_id, base)
                 head = message_log.append_change(conn, session_id, base, prior, previous, legacy, OFFLOAD_FIELDS)
             messages = self._prepare_messages(session["messages"], session_id)
-            current = [message_log.digest(m) for m in messages]
+            current = self._compute_digests(session_id, messages)
             changed = not head or previous != current
             if changed:
                 head = message_log.append_change(conn, session_id, head, previous, current, messages, OFFLOAD_FIELDS)
@@ -1724,6 +1752,7 @@ class SessionRepository:
                 except Exception:  # noqa: BLE001 — 极老库可能没有该表
                     pass
                 self._content_hash_cache.pop(session_id, None)
+                self._digest_snapshot.pop(session_id, None)
             try:
                 from app.utils.token_usage_stats import record_session_deleted
 

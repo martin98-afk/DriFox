@@ -304,7 +304,7 @@ def test_key_dispatch_page_and_edges(qapp):
     _press(editor, Qt.Key_PageUp)
     _press(editor, Qt.Key_Home)
     _press(editor, Qt.Key_End)
-    assert card.calls == ["page:1", "page:-1", "edge:True", "edge:False"]
+    assert card.calls == ["group:1", "group:-1", "edge:True", "edge:False"]
 
 
 def test_key_dispatch_ctrl_arrows_go_to_groups(qapp):

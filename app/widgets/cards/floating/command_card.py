@@ -2768,6 +2768,23 @@ class CommandCard(QWidget):
 
     # ── 虚拟化渲染辅助 ──
 
+    def _item_section(self, item: Dict[str, str]) -> int:
+        """条目所属分区编号（与列表分隔线一致）
+
+        -1=置顶区, 0=内置命令, 1=UI 插件, 2=技能, 3=智能体/提示词
+        （置顶项跨类型集中成独立分区，与下方区域之间自动出分隔线）
+        """
+        if _pin_key(item) in self._pinned_keys:
+            return -1
+        t = item["type"]
+        if t == "command" and item.get("subtype") == "ui_plugin":
+            return 1
+        if t == "command":
+            return 0
+        if t == "skill":
+            return 2
+        return 3  # agent/prompt
+
     def _build_virtual_layout(self):
         """构建虚拟布局：items + 分隔线 → 槽列表（kind, item_idx, y）
 
@@ -2776,25 +2793,10 @@ class CommandCard(QWidget):
         """
         items = self._filtered_items
 
-        # 计算每个 item 所属的分区编号
-        # -1=置顶区, 0=内置命令, 1=UI 插件, 2=技能, 3=智能体/提示词
-        # （置顶项跨类型集中成独立分区，与下方区域之间自动出分隔线）
-        def _section(item):
-            if _pin_key(item) in self._pinned_keys:
-                return -1
-            t = item["type"]
-            if t == "command" and item.get("subtype") == "ui_plugin":
-                return 1
-            if t == "command":
-                return 0
-            if t == "skill":
-                return 2
-            return 3  # agent/prompt
-
         # 计算需要在索引 i 前插入分隔线的位置列表
         divider_positions = []
         for i in range(1, len(items)):
-            if _section(items[i]) != _section(items[i - 1]):
+            if self._item_section(items[i]) != self._item_section(items[i - 1]):
                 divider_positions.append(i)
 
         slots: List[tuple] = []
@@ -3108,6 +3110,35 @@ class CommandCard(QWidget):
         if self._filtered_items and self._selected_index > 0:
             self._selected_index -= 1
             self._update_selection()
+        return True
+
+    def select_group(self, delta: int) -> bool:
+        """PageUp/PageDown：跳到上/下一个类型分区首项
+
+        分区与列表分隔线一致（置顶/内置命令/UI 插件/技能/智能体）。
+        当前已在该分区首项时继续跳相邻分区；在分区中间时先回本分区首项。
+        """
+        if self._detail_mode:
+            return False
+        items = self._filtered_items
+        if not items:
+            return False
+        starts = [0]
+        prev = self._item_section(items[0])
+        for i in range(1, len(items)):
+            sec = self._item_section(items[i])
+            if sec != prev:
+                starts.append(i)
+                prev = sec
+        cur = self._selected_index
+        if delta > 0:
+            target = next((s for s in starts if s > cur), None)
+        else:
+            target = next((s for s in reversed(starts) if s < cur), None)
+        if target is None:
+            return False
+        self._selected_index = target
+        self._update_selection()
         return True
 
     def select_current(self):

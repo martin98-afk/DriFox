@@ -5,6 +5,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import Qt
 
 from app.utils.diff_html import DiffHtmlGenerator
+from app.utils.input_context import read_context
 from app.widgets.ui_helpers import show_diff_viewer
 
 
@@ -22,14 +23,18 @@ def test_chat_review_tab_lifecycle(ui_app, qtbot):
     assert panel.current_tab_id() == view.tab_id
     assert view.testAttribute(Qt.WA_TranslucentBackground)
     assert show_diff_viewer(owner, html) is view
-    assert view.bridge.appendDraft("审阅 x.py（新版第 2 行）\n> new\n请补充边界检查") == ""
-    assert owner.input_area.toPlainText().startswith("已有草稿\n\n审阅 x.py")
+    before = len(owner._attachments)
+    assert view.bridge.appendDraft("审阅 x.py（新版第 2 行）", "审阅 x.py（新版第 2 行）\n> new\n请补充边界检查") == ""
+    assert owner.input_area.toPlainText() == "已有草稿"
+    assert len(owner._attachments) == before + 1
+    added = owner._attachments[-1]
+    assert read_context(added) == "审阅 x.py（新版第 2 行）\n> new\n请补充边界检查"
     original_session = owner._current_session_id
     owner._current_session_id = "other-session"
     owner._push_workbench_updates()
     assert not panel.has_card_tab(view.tab_id)
-    assert view.bridge.appendDraft("错误会话")
-    assert "错误会话" not in owner.input_area.toPlainText()
+    assert view.bridge.appendDraft("错误会话", "错误会话")
+    assert len(owner._attachments) == before + 1
     owner._current_session_id = original_session
     owner._push_workbench_updates()
     assert panel.has_card_tab(view.tab_id)
@@ -37,4 +42,4 @@ def test_chat_review_tab_lifecycle(ui_app, qtbot):
     button.close_clicked.emit(view.tab_id)
     qtbot.waitUntil(lambda: sip.isdeleted(view))
     assert not panel.has_card_tab(view.tab_id)
-    assert "请补充边界检查" in owner.input_area.toPlainText()
+    assert added in owner._attachments

@@ -321,7 +321,7 @@ class SessionStore:
         except Exception as e:
             logger.warning(f"[SessionStore] 后台维护异常（不影响数据库使用）: {e}")
 
-    _LOG_COMPACT_VERSION = 2
+    _LOG_COMPACT_VERSION = 3
 
     def _recompress_legacy_blobs(self, conn: sqlite3.Connection) -> int:
         """把旧版整表消息 blob 用 zstd 19 重压缩（只保留更小的结果）。"""
@@ -354,6 +354,7 @@ class SessionStore:
 
         v1: 压缩存量消息日志（保留最近 4 个版本、回收孤儿对象）。
         v2: 旧版整表 blob 重压缩（zstd 19）+ 页大小 16384→65536（减少大对象溢出页）。
+        v3: 回填历史内容搜索 FTS 索引（只收 user/assistant 正文）。
         必须在 _init_schema 同步段、只有主连接时执行：WAL 模式下还有其他连接时
         SQLite 会静默忽略 page_size 变更（实测仍为 4096），需先切回 DELETE 再 VACUUM。
         """
@@ -381,35 +382,46 @@ class SessionStore:
                         f"[SessionStore] 消息日志压缩完成: sessions={stats['sessions']} "
                         f"deleted_objects={stats['deleted_objects']}"
                     )
-            recompressed = self._recompress_legacy_blobs(conn)
-            # 清掉已删会话遗留的 file_operations 孤儿行（旧版 delete 未级联清理）
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "DELETE FROM file_operations WHERE session_id NOT IN (SELECT session_id FROM sessions)"
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            page_size = conn.execute("PRAGMA page_size").fetchone()[0] or 4096
-            changed_page_size = page_size < 65536
-            if changed_page_size:
-                conn.execute("PRAGMA journal_mode=DELETE")
-                conn.execute("PRAGMA page_size=65536")
-            try:
-                conn.execute("VACUUM")
-            finally:
+            recompressed = 0
+            if version < 2:
+                recompressed = self._recompress_legacy_blobs(conn)
+                # 清掉已删会话遗留的 file_operations 孤儿行（旧版 delete 未级联清理）
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "DELETE FROM file_operations WHERE session_id NOT IN (SELECT session_id FROM sessions)"
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+                page_size = conn.execute("PRAGMA page_size").fetchone()[0] or 4096
+                changed_page_size = page_size < 65536
                 if changed_page_size:
-                    try:
-                        conn.execute("PRAGMA journal_mode=WAL")
-                    except Exception:
-                        pass
-            conn.execute("ANALYZE")
+                    conn.execute("PRAGMA journal_mode=DELETE")
+                    conn.execute("PRAGMA page_size=65536")
+                try:
+                    conn.execute("VACUUM")
+                finally:
+                    if changed_page_size:
+                        try:
+                            conn.execute("PRAGMA journal_mode=WAL")
+                        except Exception:
+                            pass
+                conn.execute("ANALYZE")
+            fts_rows = 0
+            if version < 3:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    fts_rows = message_log.backfill_fts(conn)
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
             conn.execute(f"PRAGMA user_version={self._LOG_COMPACT_VERSION}")
             logger.info(
                 f"[SessionStore] 存储迁移完成: v={self._LOG_COMPACT_VERSION} "
-                f"recompressed={recompressed} "
+                f"recompressed={recompressed} fts_rows={fts_rows} "
                 f"page_size={conn.execute('PRAGMA page_size').fetchone()[0]}"
             )
         except Exception as e:

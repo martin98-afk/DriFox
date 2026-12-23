@@ -10,6 +10,7 @@ from app.core.store.serde import deserialize, serialize
 
 PREFIX = "df-log-v1:"
 DIGEST_SIZE = 32
+FTS_TABLE = "session_message_fts"
 
 
 def initialize_message_log(db) -> None:
@@ -38,14 +39,28 @@ def initialize_message_log(db) -> None:
             """CREATE INDEX IF NOT EXISTS idx_session_stream
                ON session_stream_parts(session_id, revision, id)"""
         )
+        # 历史内容搜索索引：只收 user/assistant 正文（工具结果占文本量 90%+，全量索引
+        # 会 +150MB；正文索引实测仅 +0.1MB）。无 FTS5 编译时静默退化为旧扫描。
+        fts_ok = False
+        try:
+            conn.execute(
+                f"""CREATE VIRTUAL TABLE IF NOT EXISTS {FTS_TABLE} USING fts5(
+                    session_id UNINDEXED, digest UNINDEXED, role UNINDEXED, content,
+                    tokenize='trigram'
+                )"""
+            )
+            fts_ok = True
+        except Exception:
+            pass
         # 每次重建触发器：旧版定义里还引用已删除的 session_msg_extras 表
         conn.execute("DROP TRIGGER IF EXISTS clear_session_message_log")
+        fts_line = f"                DELETE FROM {FTS_TABLE} WHERE session_id=OLD.session_id;\n" if fts_ok else ""
         conn.execute(
-            """CREATE TRIGGER clear_session_message_log AFTER DELETE ON sessions BEGIN
+            f"""CREATE TRIGGER clear_session_message_log AFTER DELETE ON sessions BEGIN
                 DELETE FROM session_stream_parts WHERE session_id=OLD.session_id;
                 DELETE FROM session_message_events WHERE session_id=OLD.session_id;
                 DELETE FROM session_message_objects WHERE session_id=OLD.session_id;
-            END"""
+{fts_line}            END"""
         )
 
 
@@ -67,6 +82,47 @@ def digest(message: dict) -> bytes:
 def stable_message_id(index: int, message_digest: bytes) -> str:
     """Return a transcript-occurrence ID that remains distinct for duplicates."""
     return f"{index}:{message_digest.hex()}"
+
+
+def searchable_text(value) -> str:
+    """把消息 content（str / 多模态 list / dict）拍平成可搜索文本。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(searchable_text(part) for part in value)
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        return "\n".join(searchable_text(part) for part in value.values())
+    return ""
+
+
+def _fts_text(msg: dict) -> str:
+    """可索引的对话正文；排除 hook 注入（占 user 文本 99%，全是技能/记忆/团队邮件噪声）。"""
+    if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
+        return ""
+    if msg.get("_hook_event") or msg.get("_hook_injected"):
+        return ""
+    text = searchable_text(msg.get("content"))
+    stripped = text.lstrip()
+    if stripped.startswith(("<system-reminder>", "<team-mail-hook>")):
+        return ""
+    return text
+
+
+def _fts_put(conn: Connection, sid: str, digest_hex: str, msg: dict) -> None:
+    """为 user/assistant 正文写一条 FTS 行（FTS 表不可用时静默跳过）。"""
+    text = _fts_text(msg)
+    if not text:
+        return
+    try:
+        conn.execute(
+            f"INSERT INTO {FTS_TABLE}(session_id,digest,role,content) VALUES(?,?,?,?)",
+            (sid, digest_hex, msg.get("role"), text),
+        )
+    except Exception:
+        pass
+
 
 def replay(conn: Connection, sid: str, head: int) -> list[bytes]:
     refs: list[bytes] = []
@@ -127,6 +183,7 @@ def append_change(
                VALUES(?,?,?,?) ON CONFLICT(session_id,digest) DO NOTHING""",
             (sid, key, serialize(body), serialize(extra) if extra else None),
         )
+        _fts_put(conn, sid, key.hex(), msg)
     next_head = head + 1
     conn.execute(
         "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
@@ -343,7 +400,16 @@ def compact_session(conn: Connection, sid: str, head: int, keep: int = 4) -> int
         "AND digest NOT IN (SELECT digest FROM temp._compact_keep)",
         (sid,),
     )
-    return max(0, cursor.rowcount)
+    deleted = max(0, cursor.rowcount)
+    try:
+        conn.execute(
+            f"DELETE FROM {FTS_TABLE} WHERE session_id=? AND digest NOT IN "
+            "(SELECT lower(hex(digest)) FROM temp._compact_keep)",
+            (sid,),
+        )
+    except Exception:
+        pass
+    return deleted
 
 
 def compact_all(conn: Connection, keep: int = 4) -> dict:
@@ -365,3 +431,72 @@ def compact_all(conn: Connection, keep: int = 4) -> dict:
             skipped += 1
             logger.warning(f"[message_log] 跳过压缩会话 {sid[:8]}: {e}")
     return {"sessions": processed, "deleted_objects": deleted, "skipped": skipped}
+
+
+def backfill_fts(conn: Connection) -> int:
+    """重建 FTS 索引（user/assistant 正文，含 legacy blob 会话）。返回索引行数。"""
+    try:
+        conn.execute(
+            f"""CREATE VIRTUAL TABLE IF NOT EXISTS {FTS_TABLE} USING fts5(
+                session_id UNINDEXED, digest UNINDEXED, role UNINDEXED, content,
+                tokenize='trigram'
+            )"""
+        )
+        conn.execute(f"DELETE FROM {FTS_TABLE}")
+    except Exception:
+        return 0
+    rows: list[tuple] = []
+    for sid, raw in conn.execute("SELECT session_id, messages FROM sessions").fetchall():
+        head = revision(raw)
+        try:
+            if head:
+                refs = replay(conn, sid, head)
+                for start in range(0, len(refs), 400):
+                    batch = refs[start : start + 400]
+                    placeholders = ",".join("?" * len(batch))
+                    for digest_value, body in conn.execute(
+                        f"SELECT digest, body FROM session_message_objects "
+                        f"WHERE session_id=? AND digest IN ({placeholders})",
+                        (sid, *batch),
+                    ):
+                        try:
+                            msg = deserialize(body)
+                        except Exception:
+                            continue
+                        if not isinstance(msg, dict):
+                            continue
+                        text = _fts_text(msg)
+                        if text:
+                            rows.append((sid, digest_value.hex(), msg.get("role"), text))
+            elif isinstance(raw, (bytes, str)):
+                msgs = deserialize(raw) or []
+                for msg in msgs:
+                    if not isinstance(msg, dict):
+                        continue
+                    text = _fts_text(msg)
+                    if text:
+                        rows.append((sid, digest(msg).hex(), msg.get("role"), text))
+        except Exception:
+            continue
+    if rows:
+        conn.executemany(
+            f"INSERT INTO {FTS_TABLE}(session_id,digest,role,content) VALUES(?,?,?,?)",
+            rows,
+        )
+    return len(rows)
+
+
+def fts_match(conn: Connection, query: str, limit: int = 20000) -> dict[str, set[str]] | None:
+    """FTS 短语匹配，返回 {session_id: {digest_hex}}；FTS 表不可用返回 None。"""
+    match = '"' + query.replace('"', '""') + '"'
+    try:
+        rows = conn.execute(
+            f"SELECT session_id, digest FROM {FTS_TABLE} WHERE content MATCH ? LIMIT ?",
+            (match, limit),
+        ).fetchall()
+    except Exception:
+        return None
+    out: dict[str, set[str]] = {}
+    for sid, digest_hex in rows:
+        out.setdefault(sid, set()).add(digest_hex)
+    return out

@@ -4,15 +4,21 @@ import json
 from pathlib import Path
 
 import pytest
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import QApplication, QTextEdit, QWidget
 
 from app.utils.diff_html import DiffHtmlGenerator, ToolPayloadHtmlGenerator
 from app.utils.diff_viewer import DiffViewerWindow
+from app.utils.input_context import read_context
 from app.widgets.cards.settings.diff_viewer_card import DiffViewerCard
 from app.widgets.diff_review_bridge import ReviewBridge
 from app.widgets.diff_review_tab import DiffReviewView
 from app.widgets.servo_view import servo_host_path
+
+
+class ContextInput(QTextEdit):
+    files_dropped = pyqtSignal(list)
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
@@ -20,7 +26,9 @@ def test_review_actions_in_servo(qtbot, tmp_path, monkeypatch):
     host = QWidget()
     qtbot.addWidget(host)
     owner = QWidget(host)
-    owner.input_area = QTextEdit(owner)
+    owner.input_area = ContextInput(owner)
+    added = []
+    owner.input_area.files_dropped.connect(added.extend)
     owner._current_session_id = "chat"
     host.get_current_window = lambda: owner
     view = DiffReviewView(owner, tmp_path, lambda parent: ReviewBridge(host, owner, "chat", parent))
@@ -56,9 +64,11 @@ def test_review_actions_in_servo(qtbot, tmp_path, monkeypatch):
         document.getElementById('btn-unified').click();
         const note=document.querySelector('textarea'); note.value='补充边界检查';
         note.dispatchEvent(new Event('input')); document.querySelector('[type=submit]').click()""")
-    qtbot.waitUntil(lambda: "补充边界检查" in owner.input_area.toPlainText())
-    assert "新版第 1 行" in owner.input_area.toPlainText()
-    assert "> new\n补充边界检查" in owner.input_area.toPlainText()
+    qtbot.waitUntil(lambda: len(added) == 1)
+    assert owner.input_area.toPlainText() == ""
+    content = read_context(added[0]) or ""
+    assert "新版第 1 行" in content
+    assert "> new\n补充边界检查" in content
     assert opened and source.samefile(opened[0])
     assert QApplication.clipboard().text() == "a.py"
 

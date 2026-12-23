@@ -219,12 +219,16 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._poll_timer: Optional[QTimer] = None
         # 懒创建：构造不建 WebView（隐藏互斥后硬释放，renderer 是进程级开销）
         self._web_view: Optional[WebView] = None
+        self._message_card = None
 
         self._setup_ui()
 
     def _setup_ui(self):
         """初始化内容区：摘要信息栏 + 日志内容 WebView"""
         Colors.refresh()
+        # 会话正文按普通聊天卡片从顶部开始排列。QFluentWidgets 的 ScrollArea
+        # 默认会居中尺寸不足的内容，短日志因此会被推到视口中部。
+        self.scroll_area.setAlignment(Qt.AlignTop)
 
         # ── 摘要信息栏 ──
         summary_bar = self._build_summary_bar()
@@ -305,18 +309,73 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._thread_feedback.setVisible(bool(feedback))
 
     def _ensure_web_view(self):
-        """懒创建日志 WebView（幂等）：首次 load 才建，隐藏硬释放后重建。"""
-        if self._web_view is not None:
+        """懒创建正常会话消息卡片（幂等）：首次 load 时建，隐藏时释放。"""
+        if self._message_card is not None:
             return
-        self._web_view = WebView(self)
-        self._web_view.setMinimumHeight(200)
-        self._web_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        Colors.refresh()
-        from app.widgets.modules.message_bubble import ensure_bubble_contrast
+        from app.widgets.message_card import MessageCard
 
-        assistant_bg = ensure_bubble_contrast(Colors.ASSISTANT_CARD_BG, Colors.CONTENT_BG, "assistant")
-        self._web_view.setStyleSheet(f"background-color: {assistant_bg}; border: none;")
-        self.content_layout.addWidget(self._web_view, 1)
+        self._message_card = MessageCard(
+            role="assistant",
+            model_name=self._agent_name or "",
+            parent=self.content_widget,
+            animate_entry=False,
+            chat_host=self,
+        )
+        self._message_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._message_card.hide()
+        # 让消息卡片按正文自然高度参与外层滚动。加入 stretch 会把卡片拉满
+        # 整个视口，MessageCard 的正文 viewer 只有自然高度时就会垂直居中，
+        # 产生截图中顶部的大段空白。
+        self.content_layout.addWidget(self._message_card, 0, Qt.AlignTop)
+        # 兼容旧字段。实际正文由 MessageCard 自己管理 viewer 生命周期。
+        self._web_view = self._message_card  # type: ignore[assignment]
+
+    def _logs_to_message_blocks(self) -> List[Dict[str, Any]]:
+        """把子智能体日志转换为正常 MessageCard 的内容块。"""
+        blocks: List[Dict[str, Any]] = []
+        for log in self._logs:
+            log_type = str(log.get("type", "progress") or "progress")
+            content = str(log.get("content", "") or "")
+            if log_type in ("ai_response", "thinking") and not content.strip():
+                continue
+            if log_type == "thinking":
+                blocks.append({"type": "reasoning", "content": content})
+            elif log_type in ("tool_call", "tool_result", "tool_error"):
+                name = str(content or log.get("tool_name") or "工具")
+                blocks.append(
+                    {
+                        "type": "tool_result",
+                        "name": name,
+                        "arguments": log.get("args") or {},
+                        "result": "" if log_type == "tool_call" else str(log.get("result", "") or content),
+                        "success": bool(log.get("success", True)) and log_type != "tool_error",
+                    }
+                )
+            elif content:
+                blocks.append({"type": "text", "text": content})
+
+        result = str(self._summary.get("result", "") or "")
+        error = str(self._summary.get("error", "") or "")
+        if result or error:
+            failed = _result_is_failure(result, error, self._summary.get("status", ""))
+            title = "❌ 执行失败" if failed else "✅ 执行结果"
+            blocks.append({"type": "text", "text": f"{title}\n\n{error or result}"})
+        if not blocks:
+            blocks.append({"type": "text", "text": "暂无会话日志"})
+        return blocks
+
+    def _sync_message_card(self) -> None:
+        """把日志快照灌入 MessageCard，并保持普通会话的历史折叠语义。"""
+        card = self._message_card
+        if card is None:
+            return
+        status = str(self._summary.get("status", "") or "")
+        active = status in _ACTIVE_STATUSES
+        card._streaming = active
+        card._streaming_finished = not active
+        card.set_content(self._logs_to_message_blocks())
+        card.show()
+        card.ensure_rendered()
 
     # ───────────────────────────────────────────────────────────
     # 对外接口
@@ -342,7 +401,6 @@ class SubAgentSessionCard(BaseSettingsCard):
         """
         # 重置状态（卡片复用：可能切换到另一个任务）
         self._stop_polling()
-        self._ensure_web_view()
         self._task_id = task_id
         facade, self._bound_session_id = _current_facade()
         store = getattr(facade, "thread_store", None)
@@ -359,6 +417,9 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._message.clear()
         self._thread_feedback.hide()
         self._agent_name = (summary or {}).get("display_name") or agent_name
+        self._ensure_web_view()
+        if self._message_card is not None:
+            self._message_card.model_name = self._agent_name
         self._logs = logs
         self._summary = summary or {}
         self._logs_provider = logs_provider
@@ -399,9 +460,10 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._last_log_count = 0
         self._result_appended = False
         self._empty_page = False
-        if self._web_view is not None:
+        if self._message_card is not None:
             try:
-                self._web_view.setHtml("")
+                self._message_card.set_content([])
+                self._message_card.hide()
             except RuntimeError:
                 pass
 
@@ -420,9 +482,10 @@ class SubAgentSessionCard(BaseSettingsCard):
         全量重灌不依赖内存态，runJavaScript 三处消费点均有 None 早退守卫。
         """
         self._stop_polling()
-        if self._web_view is not None:
-            self._web_view.deleteLater()
-            self._web_view = None
+        if self._message_card is not None:
+            self._message_card.deleteLater()
+            self._message_card = None
+        self._web_view = None
         super().hideEvent(event)
 
     def showEvent(self, event):
@@ -530,78 +593,36 @@ class SubAgentSessionCard(BaseSettingsCard):
             logging.warning(f"[SubAgentSessionCard] 轮询更新失败: {e}")
 
     def _check_and_update(self, logs, summary, status):
-        """检查用户滚动位置后执行更新"""
-        # 先用 JS 检查用户是否在底部区域
-        if self._web_view is None:
+        """检查用户滚动位置后执行更新。"""
+        if self._message_card is None:
             return
         try:
-            self._web_view.page().runJavaScript(
-                """(function() {
-                    var m = document.getElementById('mainContent');
-                    if (!m) return true;
-                    return (m.scrollHeight - m.scrollTop - m.clientHeight) < 120;
-                })()""",
-                lambda near_bottom: self._apply_update(logs, summary, status, bool(near_bottom)),
-            )
+            scrollbar = self.scroll_area.verticalScrollBar()
+            near_bottom = scrollbar.maximum() - scrollbar.value() < 120
         except RuntimeError:
-            pass  # 页面已销毁
+            near_bottom = True
+        self._apply_update(logs, summary, status, near_bottom)
 
     def _apply_update(self, logs, summary, status, near_bottom: bool):
         """增量更新 — 只追加新增日志，不重建页面，导航和滚动位置不变"""
         new_logs = logs[self._last_log_count :]
         has_new_logs = len(new_logs) > 0
 
-        # 生成新增日志的 HTML
-        nav_items_html = ""
-        content_sections_html = ""
-        if has_new_logs:
-            start_idx = self._last_log_count
-            for i, log in enumerate(new_logs):
-                log_type = log.get("type", "progress")
-                content = log.get("content", "")
-                # 跳过无内容的 ai_response/thinking（纯工具调用轮次无文本或仅有空白）
-                if log_type in ("ai_response", "thinking") and not (content or "").strip():
-                    continue
-                idx = start_idx + i
-                nav_items_html += self._build_nav_item(log_type, content, log, idx)
-                content_sections_html += self._build_content_section(log_type, content, log, idx)
-
         # 检查是否有结果需要追加（任务刚完成）
         result = summary.get("result", "")
         error = summary.get("error", "")
         just_finished = status not in _ACTIVE_STATUSES and not self._result_appended
-        result_nav = ""
-        result_content = ""
         if just_finished and (bool(result) or bool(error)):
             self._result_appended = True
-            failed = _result_is_failure(result, error, status)
-            title = "❌ 执行失败" if failed else "✅ 执行结果"
-            body = (error or result) if failed else result
-            color = "#F44336" if failed else "#4CAF50"
-            result_nav = self._build_result_nav_item(title, len(logs))
-            result_content = self._build_result_section(title, body, color, len(logs))
 
         # 更新内存状态
         self._logs = logs
         self._summary = summary
         self._last_log_count = len(logs)
 
-        # 通过 JS 增量追加
-        total_count = len(logs) + (1 if self._result_appended and just_finished else 0)
-        combined_nav = nav_items_html + result_nav
-        combined_content = content_sections_html + result_content
-        if combined_nav or combined_content:
-            import json as _json
-
-            nav_json = _json.dumps(combined_nav)
-            content_json = _json.dumps(combined_content)
-            js = f"window._appendLogs({nav_json}, {content_json}, {total_count});"
-            if self._web_view is None:
-                return
-            try:
-                self._web_view.page().runJavaScript(js)
-            except RuntimeError:
-                pass  # 页面已销毁
+        # 正文由 MessageCard 统一重渲染。它会沿用普通会话的工具块、思考块、
+        # Markdown 和主题样式，不再向独立日志页注入另一套 HTML。
+        self._sync_message_card()
 
         # 更新摘要栏
         self._update_summary_bar()
@@ -615,16 +636,13 @@ class SubAgentSessionCard(BaseSettingsCard):
             self._stop_polling()
 
     def _auto_scroll_latest(self):
-        """增量更新后自动滚动到最底部（最新日志）"""
-        if self._web_view is None:
+        """增量更新后自动滚动到最底部（最新日志）。"""
+        if self._message_card is None:
             return
         QTimer.singleShot(
             100,
-            lambda: self._web_view and self._web_view.page().runJavaScript(
-                """(function() {
-                var m = document.getElementById('mainContent');
-                if (m) m.scrollTop = m.scrollHeight;
-            })()""",
+            lambda: self.scroll_area.verticalScrollBar().setValue(
+                self.scroll_area.verticalScrollBar().maximum()
             ),
         )
 
@@ -658,6 +676,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         bar = QFrame(self)
         bar.setObjectName("SessionSummary")
         bar.setAutoFillBackground(True)
+        bar.setFixedHeight(44)
+        bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         Colors.refresh()
         bar.setStyleSheet(f"""
             #SessionSummary {{
@@ -722,14 +742,18 @@ class SubAgentSessionCard(BaseSettingsCard):
                 self._load_html(self._build_empty_html(msg="该任务已完成，但日志记录为空（可能是旧数据）。"))
             else:
                 self._load_html(self._build_empty_html())
+            self._sync_message_card()
             return
 
         self._empty_page = False
-        html = self._build_html()
-        self._load_html(html)
+        # 保留 HTML 生成入口供旧调试探针读取，但实际页面只使用 MessageCard。
+        self._load_html(self._build_html())
+        self._sync_message_card()
 
     def _load_html(self, html: str):
-        if self._web_view is not None:
+        # ``_load_html`` 是旧独立 WebView 的兼容入口。MessageCard 不接受外部
+        # HTML，正文统一从 _sync_message_card 进入标准渲染链。
+        if self._web_view is not None and hasattr(self._web_view, "setHtml"):
             self._web_view.setHtml(html)
 
     def _build_empty_html(self, msg: str = "") -> str:

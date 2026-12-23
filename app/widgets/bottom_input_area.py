@@ -2282,6 +2282,12 @@ class SendableTextEdit(TextEdit):
                 if card.select_prev():
                     event.accept()
                     return
+            elif event.key() in (Qt.Key_PageDown, Qt.Key_PageUp):
+                # 按类型分区跳转（置顶/命令/UI 插件/技能/智能体）；detail 模式不抢
+                if not card.is_detail_mode:
+                    card.select_group(1 if event.key() == Qt.Key_PageDown else -1)
+                    event.accept()
+                    return
             elif event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab):
                 if card.is_detail_mode and event.key() == Qt.Key_Tab:
                     # 文件提及卡片可见时，Tab 优先用于文件补全
@@ -2321,10 +2327,14 @@ class SendableTextEdit(TextEdit):
             elif key == Qt.Key_Up:
                 handled = file_card.select_prev()
             elif key == Qt.Key_PageDown and not mods:
-                # 跨页：按卡片可视行数前进（大目录/搜索结果里替掉拖滚动条）
-                handled = file_card.select_page(1)
+                # 按类型分组跳转（智能体/会话/文件）
+                file_card.select_group(1)
+                event.accept()
+                return
             elif key == Qt.Key_PageUp and not mods:
-                handled = file_card.select_page(-1)
+                file_card.select_group(-1)
+                event.accept()
+                return
             elif key == Qt.Key_Home and not mods:
                 # Home/End 在卡片可见期间归卡片（@ 选文件时输入框内容很短，
                 # 行首/行尾编辑需求让位于列表导航）；无修饰才抢，Ctrl+Home 仍归输入框

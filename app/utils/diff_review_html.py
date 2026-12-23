@@ -320,15 +320,15 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
                         submit.disabled = cancel.disabled = input.disabled = true;
                         const path = window._dm[Number(block.id.slice(5))].path;
                         const code = (splitSide || row).querySelector('.du-code, .ds-code').textContent;
-                        const message = '审阅 ' + path + '（' + label + '）\n' + '> ' + code + '\n' + body;
-                        channel.objects.review.appendDraft(message, function(error) {
+                        const title = '审阅 ' + path + '（' + label + '）';
+                        channel.objects.review.appendDraft(title, title + '\n' + '> ' + code + '\n' + body, function(error) {
                             if (error) {
                                 status.textContent = error;
                                 submit.disabled = cancel.disabled = input.disabled = false;
                                 return;
                             }
                             editors.delete(key);
-                            form.querySelector('strong').textContent = label + ' · 已加入对话草稿';
+                            form.querySelector('strong').textContent = label + ' · 已加入引用';
                             const text = document.createElement('p');
                             text.className = 'note-body';
                             text.textContent = body;
