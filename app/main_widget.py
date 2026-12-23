@@ -26459,8 +26459,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if session and session.messages:
                 # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
                 _round_model, _round_cfg = self._round_model_snapshot()
-                for index, msg in enumerate(self._reply_messages(session.messages)):
-                    if index == 0 and "elapsed" not in msg:
+                for msg in self._reply_messages(session.messages):
+                    if "elapsed" not in msg:
                         msg["elapsed"] = round(elapsed, 1)
                     if not msg.get("config_id") and _round_cfg:
                         msg["config_id"] = _round_cfg
@@ -30293,8 +30293,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
         _round_model, _round_cfg = self._round_model_snapshot()
-        for index, msg in enumerate(self._reply_messages(session.messages)):
-            if index == 0 and "elapsed" not in msg:
+        for msg in self._reply_messages(session.messages):
+            if "elapsed" not in msg:
                 msg["elapsed"] = round(self._stop_elapsed, 1)
             if not msg.get("config_id") and _round_cfg:
                 msg["config_id"] = _round_cfg
