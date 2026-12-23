@@ -110,12 +110,32 @@ class WebPage(QObject):
     def setNetworkOnline(self, online):
         self.parent()._servo_request("set_online", online=bool(online))
 
-    def getCookies(self, url, callback):
-        """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。
+    def getCookies(self, url, callback, source="http"):
+        """读取该地址的 cookie。回调收到列表或 None，每项含 name、value、domain、path、
+        secure、http_only、same_site、expires（Unix 秒）、max_age（秒）、partitioned。
+        source="http" 返回含 HttpOnly 的全部 cookie；"non_http" 按 document.cookie 语义过滤 HttpOnly。
 
         仅对 HTTP(S) 页面有意义：本地文档视图使用独立进程，没有 cookie。
         """
-        self.parent()._view.getCookies(QUrl(url), callback)
+        self.parent()._view.getCookies(QUrl(url), callback, source=source)
+
+    def setCookie(self, url, cookie, callback=None):
+        """写入 cookie。cookie 为 Set-Cookie 字符串或属性字典，字段见 ServoView.setCookie。
+        回调收到 True（成功）或 False（参数无效）。
+        """
+        self.parent()._view.setCookie(QUrl(url), cookie, callback)
+
+    def deleteCookie(self, url, name, callback=None, *, domain=None, path=None):
+        """删除该地址下的指定 cookie。回调收到 True（成功）或 False（参数无效）。"""
+        self.parent()._view.deleteCookie(QUrl(url), name, callback, domain=domain, path=path)
+
+    def clearCookies(self, callback=None):
+        """清空当前进程中的全部 cookie。回调收到 True。"""
+        self.parent()._view.clearCookies(callback)
+
+    def clearSessionCookies(self, callback=None):
+        """清空会话 cookie（无 Max-Age/Expires）。回调收到 True。"""
+        self.parent()._view.clearSessionCookies(callback)
 
 
 class WebView(QWidget):

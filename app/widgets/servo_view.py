@@ -124,6 +124,23 @@ def servo_host_path() -> Path | None:
     return next((path.resolve() for path in paths if path.is_file()), None)
 
 
+_COOKIE_FIELD_NAMES = {
+    "name": "name",
+    "value": "value",
+    "domain": "domain",
+    "path": "path",
+    "secure": "secure",
+    "http_only": "http_only",
+    "httpOnly": "http_only",
+    "same_site": "same_site",
+    "sameSite": "same_site",
+    "max_age": "max_age",
+    "maxAge": "max_age",
+    "expires": "expires",
+    "partitioned": "partitioned",
+}
+
+
 def _allow_shared_surfaces() -> bool:
     # 共享纹理路径暂不使用，所有平台统一走像素帧。
     return False
@@ -997,9 +1014,53 @@ class ServoView(QWidget):
     def exportSvg(self, svg: str, background: list[int], callback: Callable):
         self._request("export_svg", callback, svg=svg, background=background)
 
-    def getCookies(self, url: QUrl, callback: Callable):
-        """读取该地址的 cookie（含 HttpOnly）。回调收到 [{name, value, domain, path}] 或 None。"""
-        self._request("get_cookies", callback, url=bytes(url.toEncoded()).decode("ascii"))
+    def getCookies(self, url: QUrl, callback: Callable, source: str = "http"):
+        """读取该地址的 cookie。回调收到列表或 None，每项含 name、value、domain、path、
+        secure、http_only、same_site、expires（Unix 秒）、max_age（秒）、partitioned。
+        source="http" 返回含 HttpOnly 的全部 cookie；"non_http" 按 document.cookie 语义过滤 HttpOnly。
+        """
+        fields = {"url": bytes(url.toEncoded()).decode("ascii")}
+        if source != "http":
+            fields["source"] = source
+        self._request("get_cookies", callback, **fields)
+
+    def setCookie(self, url: QUrl, cookie, callback: Callable | None = None):
+        """写入 cookie。回调收到 True（成功）或 False（参数无效）。
+
+        cookie 可以是 Set-Cookie 格式字符串（如 "MUSIC_U=xxx; Path=/; HttpOnly"），
+        也可以是字典：name、value 及可选 domain、path、secure、http_only、
+        same_site（"strict"/"lax"/"none"）、max_age（秒）、expires（Unix 秒）、partitioned。
+        同时接受 httpOnly、sameSite、maxAge 键名。
+        """
+        fields = {"url": bytes(url.toEncoded()).decode("ascii")}
+        if isinstance(cookie, str):
+            fields["cookie"] = cookie
+        elif isinstance(cookie, dict):
+            for key, value in cookie.items():
+                field = _COOKIE_FIELD_NAMES.get(key)
+                if field is None:
+                    raise ValueError(f"未知的 cookie 属性：{key}")
+                fields[field] = value
+        else:
+            raise TypeError("cookie 必须是字符串或字典")
+        self._request("set_cookie", callback, **fields)
+
+    def deleteCookie(self, url: QUrl, name: str, callback: Callable | None = None, *, domain: str | None = None, path: str | None = None):
+        """删除该地址下的指定 cookie。回调收到 True（成功）或 False（参数无效）。"""
+        fields = {"url": bytes(url.toEncoded()).decode("ascii"), "name": name}
+        if domain is not None:
+            fields["domain"] = domain
+        if path is not None:
+            fields["path"] = path
+        self._request("delete_cookie", callback, **fields)
+
+    def clearCookies(self, callback: Callable | None = None):
+        """清空当前进程中的全部 cookie。回调收到 True。"""
+        self._request("clear_cookies", callback)
+
+    def clearSessionCookies(self, callback: Callable | None = None):
+        """清空会话 cookie（无 Max-Age/Expires）。回调收到 True。"""
+        self._request("clear_session_cookies", callback)
 
     def requestDebugStats(self, callback: Callable):
         """向宿主查询视图与内存诊断（宿主 debug_stats 命令）。"""

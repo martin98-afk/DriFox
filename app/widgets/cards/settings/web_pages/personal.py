@@ -100,14 +100,46 @@ STYLE = """
 .pi-dot {display:inline-block;width:8px;height:8px;border-radius:50%}
 .pi-dot.in {background:#3b82f6}
 .pi-dot.out {background:#8b5cf6}
-.pi-models {margin-top:14px;padding-top:12px;border-top:1px solid var(--border)}
-.pi-models-h {margin-bottom:6px;font-size:.82em;color:var(--text-secondary)}
-.pi-model {display:grid;grid-template-columns:minmax(0,10.5em) 1fr auto;align-items:center;gap:10px;padding:3px 0;font-size:.86em}
+.pi-tail {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px;margin-top:10px}
+.pi-adv-bar {display:flex;justify-content:flex-end;flex:0 0 auto}
+.pi .pi-adv-toggle {display:inline-flex;align-items:center;gap:6px;padding:5px 12px;font-size:.86em;font-weight:500;border:1px solid var(--border);border-radius:var(--r-sm,6px);background:transparent;color:var(--text)}
+.pi .pi-adv-toggle:hover {background:var(--hover);transform:none}
+.pi-adv-chev {width:7px;height:7px;border:solid var(--text-muted);border-width:0 1.6px 1.6px 0;transform:rotate(45deg);transition:transform .18s cubic-bezier(.33,1,.68,1);margin-bottom:2px}
+.pi-adv-toggle[aria-expanded="true"] .pi-adv-chev {transform:rotate(-135deg)}
+.pi-adv {display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);column-gap:20px;align-items:start}
+.pi-sec {min-width:0;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
+.pi-sec-full {grid-column:1/-1}
+.pi-sec-h {margin-bottom:6px;font-size:.82em;color:var(--text-secondary)}
+.pi-sec-sub {margin:9px 0 4px;font-size:.82em;color:var(--text-secondary)}
+.pi-stack {display:flex;height:10px;border-radius:5px;background:var(--sunken);overflow:hidden}
+.pi-stack i {display:block;height:100%}
+.pi-stack i.in {background:linear-gradient(90deg,#8dbbf8,#3b82f6)}
+.pi-stack i.out {background:linear-gradient(90deg,#a78bfa,#8b5cf6)}
+.pi-adv-legend {display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:7px;font-size:.86em;color:var(--text-secondary)}
+.pi-adv-legend b {color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.pi-dot.cw {background:#ef9f27}
+.pi-dot.miss {background:#b4b2a9}
+.pi-model {display:grid;grid-template-columns:minmax(0,10.5em) 1fr auto;align-items:center;gap:10px;padding:2px 0;font-size:.86em}
 .pi-model .nm {overflow-wrap:anywhere}
-.pi-model .pct {color:var(--text-secondary);font-variant-numeric:tabular-nums}
+.pi-model .pct {color:var(--text-secondary);font-variant-numeric:tabular-nums;white-space:nowrap}
 .pi-track {height:6px;border-radius:3px;background:var(--sunken);overflow:hidden}
-.pi-track i {display:block;height:100%;border-radius:3px;background:linear-gradient(90deg,#8dbbf8,#1c62d4)}
-.pi-usage-note {margin-top:10px;font-size:.82em;color:var(--text-muted);line-height:1.55}
+.pi-track > i {display:block;height:100%;border-radius:3px;background:linear-gradient(90deg,#8dbbf8,#1c62d4)}
+.pi-split {display:flex;height:100%}
+.pi-split i {display:block;height:100%}
+.pi-split i.in {background:linear-gradient(90deg,#8dbbf8,#3b82f6)}
+.pi-split i.out {background:linear-gradient(90deg,#a78bfa,#8b5cf6)}
+.pi-trendwrap {position:relative;margin-top:2px}
+.pi-trend {display:flex;align-items:flex-end;gap:3px;height:52px}
+.pi-trend i {display:block;flex:1;min-width:0;border-radius:2px 2px 0 0;background:linear-gradient(180deg,#8dbbf8,#1c62d4)}
+.pi-trend i.z {height:2px;background:var(--sunken);border-radius:1px}
+.pi-trend-axis {display:flex;justify-content:space-between;margin-top:4px;font-size:.78em;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.pi-cache-top {display:flex;align-items:baseline;gap:8px}
+.pi-cache-pct {font-size:1.7em;font-weight:700;line-height:1.15;font-variant-numeric:tabular-nums}
+.pi-cache-top span {font-size:.86em;color:var(--text-secondary)}
+.pi-cache-rows {margin-top:8px;display:flex;flex-direction:column;gap:4px;font-size:.86em;color:var(--text-secondary)}
+.pi-cache-row {display:flex;align-items:center;gap:6px}
+.pi-cache-row b {margin-left:auto;color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.pi-usage-note {flex:1 1 220px;min-width:0;font-size:.82em;color:var(--text-muted);line-height:1.55}
 
 .pi-note {margin-top:12px;font-size:.9em;color:var(--text-secondary);line-height:1.6;overflow-wrap:anywhere}
 .pi-message {display:flex;align-items:flex-start;gap:8px;margin-top:12px;font-size:.92em;color:var(--text-secondary);overflow-wrap:anywhere;user-select:text}
@@ -143,7 +175,7 @@ STYLE = """
 .pi-scope {padding:14px 4px 4px;display:flex;gap:10px;align-items:flex-start}
 .pi-scope svg {width:18px;height:18px;flex-shrink:0;color:var(--text-secondary);margin-top:2px}
 @keyframes piPulse {from{opacity:.32}to{opacity:1}}
-@media(max-width:520px){.pi .pi-choice {flex-basis:100%}.pi-stats {flex-wrap:wrap}.pi-stat {flex:1 1 calc(50% - 5px)}.pi-account {flex-wrap:wrap}.pi-account-actions {width:100%;justify-content:flex-end}.pi-model {grid-template-columns:minmax(0,1fr) minmax(70px,1fr) auto}}
+@media(max-width:520px){.pi .pi-choice {flex-basis:100%}.pi-stats {flex-wrap:wrap}.pi-stat {flex:1 1 calc(50% - 5px)}.pi-account {flex-wrap:wrap}.pi-account-actions {width:100%;justify-content:flex-end}.pi-adv {grid-template-columns:1fr}.pi-model {grid-template-columns:minmax(0,1fr) minmax(70px,1fr) auto}}
 @media(max-width:480px){.pi-cover{padding:20px 16px;gap:14px;min-height:124px}.pi-photo{width:62px;height:62px}.pi-name{font-size:1.35em}.pi-card{padding:14px 16px}.pi-cover:before{background:linear-gradient(90deg,rgba(10,10,24,.72) 0%,rgba(10,10,24,.5) 60%,rgba(10,10,24,.15) 100%)}.pi-id{max-width:69%}.pi button{padding:8px 10px}.pi-line{flex-wrap:wrap}}
 @media(prefers-reduced-motion:reduce){.pi *{animation:none!important;transition:none!important}}
 """
@@ -204,10 +236,41 @@ registerPage('personal', function(row) {
         <div>共 <b class="pi-foot-total">—</b> tokens · 日均 <b class="pi-foot-avg">—</b> · 活跃 <b class="pi-foot-active">—</b> 天</div>
         <div class="pi-legend" aria-label="颜色越深用量越多"><span>少</span><i></i><i></i><i></i><i></i><i></i><span>多</span></div>
       </div>
-      <div class="pi-models" hidden>
-        <div class="pi-models-h">按模型</div>
+      <div class="pi-adv" hidden>
+        <div class="pi-sec pi-sec-full">
+          <div class="pi-sec-h">输入 / 输出构成</div>
+          <div class="pi-stack" aria-hidden="true"><i class="in"></i><i class="out"></i></div>
+          <div class="pi-adv-legend">
+            <span><i class="pi-dot in"></i>输入 <b class="pi-adv-in"></b></span>
+            <span><i class="pi-dot out"></i>输出 <b class="pi-adv-out"></b></span>
+          </div>
+          <div class="pi-sec-sub">按模型</div>
+          <div class="pi-models"></div>
+        </div>
+        <div class="pi-sec">
+          <div class="pi-sec-h">近 30 天趋势</div>
+          <div class="pi-trendwrap">
+            <div class="pi-trend" role="img" aria-label="近 30 天每日 token 用量"></div>
+            <div class="pi-trend-axis"><span></span><span></span><span></span></div>
+            <div class="pi-tip pi-trend-tip" hidden></div>
+          </div>
+        </div>
+        <div class="pi-sec">
+          <div class="pi-sec-h">缓存命中率</div>
+          <div class="pi-cache-top"><b class="pi-cache-pct">—</b><span>过去一年</span></div>
+          <div class="pi-cache-rows">
+            <div class="pi-cache-row"><i class="pi-dot in"></i><span>缓存读取</span><b class="pi-cache-read">—</b></div>
+            <div class="pi-cache-row"><i class="pi-dot cw"></i><span>缓存写入</span><b class="pi-cache-write">—</b></div>
+            <div class="pi-cache-row"><i class="pi-dot miss"></i><span>未命中输入</span><b class="pi-cache-uncached">—</b></div>
+          </div>
+        </div>
       </div>
-      <div class="pi-usage-note">数据来自本机会话历史，只在本机统计，不随云同步上传。</div>
+      <div class="pi-tail">
+        <div class="pi-usage-note">数据来自本机会话历史，只在本机统计，不随云同步上传。</div>
+        <div class="pi-adv-bar" hidden>
+          <button class="pi-adv-toggle" type="button" aria-expanded="false"><span class="pi-adv-label">展开高级视图</span><span class="pi-adv-chev" aria-hidden="true"></span></button>
+        </div>
+      </div>
     </div>
     <div class="pi-card">
       <div class="pi-head">
@@ -308,7 +371,16 @@ registerPage('personal', function(row) {
     secretToggle.addEventListener('click', () => bridge && bridge.setValue('secretToggle', secretToggle.getAttribute('aria-checked') !== 'true' ? 'true' : 'false'));
 
     // Token 用量：GitHub 贡献图式热力格（53 周 × 7 天，按日分 4 档蓝 + 空档）
-    const heatSvg = find('.pi-heat'), heatMsg = find('.pi-heat-msg'), heatTip = find('.pi-tip');
+    const heatSvg = find('.pi-heat'), heatMsg = find('.pi-heat-msg'), heatTip = find('.pi-heatwrap .pi-tip');
+    const advBox = find('.pi-adv'), advBar = find('.pi-adv-bar'), advBtn = find('.pi-adv-toggle');
+    const advLabel = find('.pi-adv-label');
+    const advInBar = find('.pi-stack .in'), advOutBar = find('.pi-stack .out');
+    const advInTxt = find('.pi-adv-in'), advOutTxt = find('.pi-adv-out');
+    const modelsBox = find('.pi-models');
+    const trendEl = find('.pi-trend'), trendAxis = find('.pi-trend-axis'), trendWrap = find('.pi-trendwrap');
+    const trendTip = find('.pi-trend-tip');
+    const cachePctEl = find('.pi-cache-pct'), cacheReadEl = find('.pi-cache-read');
+    const cacheWriteEl = find('.pi-cache-write'), cacheUncachedEl = find('.pi-cache-uncached');
     const HEAT_NS = 'http://www.w3.org/2000/svg';
     const pad2 = n => (n < 10 ? '0' : '') + n;
     const fmtDayKey = d => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
@@ -340,24 +412,35 @@ registerPage('personal', function(row) {
         return row;
     };
     const heatWrap = find('.pi-heatwrap');
+    const advOpen = () => advBtn.getAttribute('aria-expanded') === 'true';
+    advBtn.addEventListener('click', () => {
+        const open = !advOpen();
+        advBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        advLabel.textContent = open ? '收起高级视图' : '展开高级视图';
+        advBox.hidden = !open;
+        reportHeight();
+    });
     const HEAT_COLS = 53, HEAT_STEP = 15, HEAT_CELL = 12, HEAT_TOP = 18;
     let heatViewW = 0, heatViewH = 0;
+    const fillTip = (tip, it) => {
+        tip.textContent = '';
+        const head = document.createElement('div');
+        head.className = 'pi-tip-date';
+        head.textContent = fmtMonthDay(it.d);
+        tip.appendChild(head);
+        if (it.total > 0) {
+            tip.appendChild(heatRow('', '输入', fmtTokens(it.input), 'in'));
+            tip.appendChild(heatRow('', '输出', fmtTokens(it.output), 'out'));
+            tip.appendChild(heatRow('pi-tip-sum', '合计', fmtTokens(it.total)));
+        } else {
+            tip.appendChild(heatRow('', '无用量', null));
+        }
+    };
     const showHeatTip = idx => {
         const it = heatItems[idx];
         if (!it || !heatViewW || !heatViewH) return;
         heatCur = idx;
-        heatTip.textContent = '';
-        const head = document.createElement('div');
-        head.className = 'pi-tip-date';
-        head.textContent = fmtMonthDay(it.d);
-        heatTip.appendChild(head);
-        if (it.total > 0) {
-            heatTip.appendChild(heatRow('', '输入', fmtTokens(it.input), 'in'));
-            heatTip.appendChild(heatRow('', '输出', fmtTokens(it.output), 'out'));
-            heatTip.appendChild(heatRow('pi-tip-sum', '合计', fmtTokens(it.total)));
-        } else {
-            heatTip.appendChild(heatRow('', '无用量', null));
-        }
+        fillTip(heatTip, it);
         heatTip.hidden = false;
         const sr = heatSvg.getBoundingClientRect();
         const wr = heatWrap.getBoundingClientRect();
@@ -401,6 +484,43 @@ registerPage('personal', function(row) {
         showHeatTip(idx);
     };
     heatWrap.onmouseleave = () => { heatTip.hidden = true; heatCur = -1; };
+    // 近 30 天趋势：每日总量柱，悬停复用明细气泡
+    let trendItems = [], trendCur = -1, trendMax = 0;
+    const hideTrendTip = () => { trendTip.hidden = true; trendCur = -1; };
+    const showTrendTip = idx => {
+        const it = trendItems[idx];
+        if (!it) return;
+        trendCur = idx;
+        fillTip(trendTip, it);
+        trendTip.hidden = false;
+        const r = trendEl.getBoundingClientRect(), wr = trendWrap.getBoundingClientRect();
+        if (!r.width || !r.height) return;
+        const cx = r.left - wr.left + (idx + 0.5) * r.width / trendItems.length;
+        const half = trendTip.offsetWidth / 2;
+        trendTip.style.left = Math.min(Math.max(cx, half), Math.max(half, wr.width - half)) + 'px';
+        const frac = trendMax > 0 ? it.total / trendMax : 0;
+        const barTop = r.top - wr.top + (1 - frac) * r.height;
+        if (barTop - trendTip.offsetHeight < 0) {
+            trendTip.style.transform = 'translate(-50%, 0)';
+            trendTip.style.top = (barTop + 6) + 'px';
+        } else {
+            trendTip.style.transform = 'translate(-50%, -100%)';
+            trendTip.style.top = (barTop - 4) + 'px';
+        }
+    };
+    trendWrap.onmousemove = e => {
+        if (!trendItems.length) return;
+        const r = trendEl.getBoundingClientRect();
+        if (!r.width || !r.height) return;
+        if (e.clientY < r.top - 2 || e.clientY > r.bottom + 4 || e.clientX < r.left || e.clientX > r.right) {
+            if (!trendTip.hidden) hideTrendTip();
+            return;
+        }
+        const idx = Math.min(trendItems.length - 1, Math.max(0, Math.floor((e.clientX - r.left) / r.width * trendItems.length)));
+        if (idx === trendCur) return;
+        showTrendTip(idx);
+    };
+    trendWrap.onmouseleave = hideTrendTip;
     const renderUsage = u => {
         if (!u) {
             heatMsg.hidden = false;
@@ -436,7 +556,8 @@ registerPage('personal', function(row) {
             heatViewW = 0;
             heatViewH = 0;
             find('.pi-foot').hidden = true;
-            find('.pi-models').hidden = true;
+            advBar.hidden = true;
+            advBox.hidden = true;
             return;
         }
         heatMsg.hidden = true;
@@ -486,38 +607,88 @@ registerPage('personal', function(row) {
             r.setAttribute('data-i', idx);
             heatSvg.appendChild(r);
         });
-        let sum = 0, active = 0;
-        items.forEach(it => { sum += it.total; if (it.total > 0) active++; });
+        let sum = 0, active = 0, sumIn = 0, sumOut = 0;
+        items.forEach(it => { sum += it.total; if (it.total > 0) active++; sumIn += it.input; sumOut += it.output; });
         find('.pi-foot-total').textContent = fmtTokens(sum);
         find('.pi-foot-avg').textContent = fmtTokens(sum / items.length);
         find('.pi-foot-active').textContent = String(active);
         find('.pi-foot').hidden = false;
         box.querySelectorAll('.pi-legend i').forEach((el, i) => { el.style.background = pal[i]; });
-        const modelsBox = find('.pi-models');
-        modelsBox.querySelectorAll('.pi-model').forEach(el => el.remove());
+
+        // 高级视图：输入/输出构成 + 按模型拆分 + 近 30 天趋势 + 缓存命中率
+        const ioTotal = sumIn + sumOut;
+        const inPct = ioTotal > 0 ? Math.round(sumIn / ioTotal * 100) : 0;
+        advInBar.style.width = inPct + '%';
+        advOutBar.style.width = (ioTotal > 0 ? 100 - inPct : 0) + '%';
+        advInTxt.textContent = fmtTokens(sumIn) + ' · ' + inPct + '%';
+        advOutTxt.textContent = fmtTokens(sumOut) + ' · ' + (ioTotal > 0 ? 100 - inPct : 0) + '%';
+
+        modelsBox.textContent = '';
         const models = (u.models || []).filter(m => Array.isArray(m) && (+m[1] > 0));
-        const modelTotal = models.reduce((s, m) => s + (+m[1] || 0), 0);
+        find('.pi-sec-sub').hidden = !models.length;
         modelsBox.hidden = !models.length;
-        for (const [name, value] of models) {
-            const pct = modelTotal > 0 ? Math.round(value / modelTotal * 100) : 0;
+        const modelTotal = models.reduce((s, m) => s + (+m[1] || 0), 0);
+        for (const m of models) {
+            const total = +m[1] || 0;
+            const mIn = +m[2] || 0;
+            const share = total > 0 ? Math.max(0, Math.min(100, mIn / total * 100)) : 0;
+            const widthPct = modelTotal > 0 ? total / modelTotal * 100 : 0;
             const row = document.createElement('div');
             row.className = 'pi-model';
             const nm = document.createElement('span');
             nm.className = 'nm';
-            nm.textContent = String(name);
+            nm.textContent = String(m[0]);
             const track = document.createElement('div');
             track.className = 'pi-track';
-            const fill = document.createElement('i');
-            fill.style.width = pct + '%';
-            track.appendChild(fill);
+            const split = document.createElement('div');
+            split.className = 'pi-split';
+            split.style.width = widthPct + '%';
+            const inSeg = document.createElement('i');
+            inSeg.className = 'in';
+            inSeg.style.width = share + '%';
+            const outSeg = document.createElement('i');
+            outSeg.className = 'out';
+            outSeg.style.width = (100 - share) + '%';
+            split.appendChild(inSeg);
+            split.appendChild(outSeg);
+            track.appendChild(split);
             const pctEl = document.createElement('span');
             pctEl.className = 'pct';
-            pctEl.textContent = pct + '%';
+            pctEl.textContent = fmtTokens(total) + ' · ' + Math.round(widthPct) + '%';
             row.appendChild(nm);
             row.appendChild(track);
             row.appendChild(pctEl);
             modelsBox.appendChild(row);
         }
+
+        trendItems = items.slice(-30);
+        trendMax = trendItems.reduce((mx, it) => Math.max(mx, it.total), 0);
+        trendCur = -1;
+        trendTip.hidden = true;
+        trendEl.textContent = '';
+        trendItems.forEach(it => {
+            const bar = document.createElement('i');
+            if (it.total > 0 && trendMax > 0) bar.style.height = Math.max(4, Math.round(it.total / trendMax * 100)) + '%';
+            else bar.className = 'z';
+            trendEl.appendChild(bar);
+        });
+        if (trendItems.length) {
+            const axis = trendAxis.children;
+            axis[0].textContent = fmtMonthDay(trendItems[0].d);
+            axis[1].textContent = fmtMonthDay(trendItems[Math.floor(trendItems.length / 2)].d);
+            axis[2].textContent = fmtMonthDay(trendItems[trendItems.length - 1].d);
+        }
+
+        const cache = u.cache || {};
+        const cRead = +cache.read || 0, cWrite = +cache.write || 0, cUnc = +cache.uncached || 0;
+        const cTotal = cRead + cWrite + cUnc;
+        cachePctEl.textContent = cTotal > 0 ? Math.round(cRead / cTotal * 100) + '%' : '—';
+        cacheReadEl.textContent = fmtTokens(cRead);
+        cacheWriteEl.textContent = fmtTokens(cWrite);
+        cacheUncachedEl.textContent = fmtTokens(cUnc);
+
+        advBar.hidden = false;
+        advBox.hidden = !advOpen();
     };
 
     window.updatePersonal = function (p) {

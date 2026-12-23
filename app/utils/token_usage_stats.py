@@ -6,10 +6,11 @@
 
 存储（与 sessions.db 同库，经 DatabaseManager 单例）：
 
-- ``token_usage_daily(day, input, output)``：每日合计
-- ``token_usage_daily_models(day, model, total)``：每日每模型合计
+- ``token_usage_daily(day, input, output, cache_read, cache_write, uncached_input)``：
+  每日合计 + 缓存归一三块（读取 / 写入 / 未命中）
+- ``token_usage_daily_models(day, model, total, input, output)``：每日每模型合计与输入/输出拆分
 - ``token_usage_sessions(session_id, contrib)``：每个会话已计入的贡献快照（JSON）
-- ``token_usage_meta(key, value)``：``backfilled=1`` 标记首次回填已完成
+- ``token_usage_meta(key, value)``：``backfilled`` 存版本号，升版后自动重算一次
 
 增量路径：``SessionRepository.save`` 成功后调 ``record_session_usage``，重算该会话
 贡献并与快照做差，只写差值；``delete`` 成功后调 ``record_session_deleted`` 回退。
@@ -27,6 +28,7 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 _DEFAULT_DAYS = 368  # 53 周 × 7 天 - 3，与热力图列对齐
+_BACKFILL_VERSION = "2"  # 2: 缓存三列 + 模型输入/输出拆分（旧值 "1" 触发重算）
 
 _sync_lock = threading.Lock()  # 串行化回填 / 增量写入 / 待处理补差
 _pending_lock = threading.Lock()
@@ -37,13 +39,28 @@ _tables_ready = False
 
 _TABLE_DDL = (
     "CREATE TABLE IF NOT EXISTS token_usage_daily ("
-    "day TEXT PRIMARY KEY, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0)",
+    "day TEXT PRIMARY KEY, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, "
+    "cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0, "
+    "uncached_input INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS token_usage_daily_models ("
-    "day TEXT NOT NULL, model TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, model))",
+    "day TEXT NOT NULL, model TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, "
+    "input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, model))",
     "CREATE TABLE IF NOT EXISTS token_usage_sessions ("
     "session_id TEXT PRIMARY KEY, contrib TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS token_usage_meta (key TEXT PRIMARY KEY, value TEXT)",
 )
+# 旧库已有表：CREATE TABLE IF NOT EXISTS 不会补列，逐列 ALTER 迁移
+_TABLE_COLUMN_MIGRATIONS = {
+    "token_usage_daily": (
+        ("cache_read", "cache_read INTEGER NOT NULL DEFAULT 0"),
+        ("cache_write", "cache_write INTEGER NOT NULL DEFAULT 0"),
+        ("uncached_input", "uncached_input INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "token_usage_daily_models": (
+        ("input", "input INTEGER NOT NULL DEFAULT 0"),
+        ("output", "output INTEGER NOT NULL DEFAULT 0"),
+    ),
+}
 
 
 def _get_db():
@@ -85,10 +102,37 @@ def _message_day(msg: Dict[str, Any]) -> Optional[_dt.date]:
     return None
 
 
+def _usage_cache_parts(usage: Dict[str, Any], inp: int) -> tuple:
+    """单条 token_usage → (cache_read, cache_write, uncached_plain) 归一三块。
+
+    命中率分母 = cache_read + cache_write + uncached_plain（与 CacheStats.hit_rate
+    同口径：OpenAI 语义下 prompt 已含 read；Anthropic 语义下 input 与缓存并列）。
+    缺缓存字段的旧消息整段 input 计未命中。
+    """
+    try:
+        read = int(usage.get("cache_read") or 0)
+        write = int(usage.get("cache_write_5m") or 0) + int(usage.get("cache_write_1h") or 0)
+    except (TypeError, ValueError):
+        return 0, 0, inp
+    includes = usage.get("input_includes_cache")
+    if includes is True:
+        plain = max(0, inp - read)
+    elif includes is False:
+        plain = inp
+    else:
+        return 0, 0, inp
+    return read, write, plain
+
+
 def _contribution(messages) -> Dict[str, Any]:
-    """单个会话的消息列表 → 贡献快照 ``{"days": {day: [in, out]}, "models": {day: {model: total}}}``。"""
+    """单个会话的消息列表 → 贡献快照。
+
+    ``{"days": {day: [in, out]}, "cache": {day: [read, write, plain]},
+    "models": {day: {model: [in, out]}}}``。
+    """
     days: Dict[str, list] = {}
-    models: Dict[str, Dict[str, int]] = {}
+    cache: Dict[str, list] = {}
+    models: Dict[str, Dict[str, list]] = {}
     for msg in messages or []:
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
@@ -109,10 +153,17 @@ def _contribution(messages) -> Dict[str, Any]:
         slot = days.setdefault(day_iso, [0, 0])
         slot[0] += inp
         slot[1] += out
+        read, write, plain = _usage_cache_parts(usage, inp)
+        cslot = cache.setdefault(day_iso, [0, 0, 0])
+        cslot[0] += read
+        cslot[1] += write
+        cslot[2] += plain
         model = str(msg.get("model_name") or "").strip() or "未知模型"
         by_model = models.setdefault(day_iso, {})
-        by_model[model] = by_model.get(model, 0) + inp + out
-    return {"days": days, "models": models}
+        mslot = by_model.setdefault(model, [0, 0])
+        mslot[0] += inp
+        mslot[1] += out
+    return {"days": days, "cache": cache, "models": models}
 
 
 def _dump_contrib(contrib: Dict[str, Any]) -> str:
@@ -128,6 +179,19 @@ def _ensure_tables(db) -> bool:
         if not ok:
             logger.debug(f"[TokenUsage] 建表失败: {err}")
             return False
+    for table, cols in _TABLE_COLUMN_MIGRATIONS.items():
+        ok, rows = db.execute_sql(f"PRAGMA table_info({table})")
+        if not ok:
+            logger.debug(f"[TokenUsage] 读取表结构失败 {table}: {rows}")
+            return False
+        have = {str(r.get("name")) for r in rows if isinstance(r, dict)}
+        for name, ddl in cols:
+            if name in have:
+                continue
+            ok, err = db.execute_sql(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+            if not ok:
+                logger.debug(f"[TokenUsage] 迁移列失败 {table}.{name}: {err}")
+                return False
     _tables_ready = True
     return True
 
@@ -143,23 +207,46 @@ def _load_contrib(db, sid: str) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def _model_pair(value) -> tuple:
+    """模型快照值归一为 (input, output)：新格式 [in, out]，旧格式 int 视为合计。"""
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        try:
+            return int(value[0] or 0), int(value[1] or 0)
+        except (TypeError, ValueError):
+            return 0, 0
+    try:
+        return 0, int(value or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+
+
 def _delta_statements(old: Dict[str, Any], new: Dict[str, Any]) -> List[tuple]:
     """old → new 的差值写语句（只含非零差值）。"""
     stmts: List[tuple] = []
     old_days = old.get("days") or {}
     new_days = new.get("days") or {}
-    for day in set(old_days) | set(new_days):
+    old_cache = old.get("cache") or {}
+    new_cache = new.get("cache") or {}
+    for day in set(old_days) | set(new_days) | set(old_cache) | set(new_cache):
         o = old_days.get(day) or [0, 0]
         n = new_days.get(day) or [0, 0]
         di = int(n[0] or 0) - int(o[0] or 0)
         do = int(n[1] or 0) - int(o[1] or 0)
-        if di or do:
+        oc = old_cache.get(day) or [0, 0, 0]
+        nc = new_cache.get(day) or [0, 0, 0]
+        dr = int(nc[0] or 0) - int(oc[0] or 0)
+        dw = int(nc[1] or 0) - int(oc[1] or 0)
+        dp = int(nc[2] or 0) - int(oc[2] or 0)
+        if di or do or dr or dw or dp:
             stmts.append(
                 (
-                    "INSERT INTO token_usage_daily(day, input, output) VALUES(?, ?, ?) "
+                    "INSERT INTO token_usage_daily(day, input, output, cache_read, cache_write, uncached_input) "
+                    "VALUES(?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(day) DO UPDATE SET input = input + excluded.input, "
-                    "output = output + excluded.output",
-                    (day, di, do),
+                    "output = output + excluded.output, cache_read = cache_read + excluded.cache_read, "
+                    "cache_write = cache_write + excluded.cache_write, "
+                    "uncached_input = uncached_input + excluded.uncached_input",
+                    (day, di, do, dr, dw, dp),
                 )
             )
     old_models = old.get("models") or {}
@@ -168,13 +255,18 @@ def _delta_statements(old: Dict[str, Any], new: Dict[str, Any]) -> List[tuple]:
         od = old_models.get(day) or {}
         nd = new_models.get(day) or {}
         for model in set(od) | set(nd):
-            d = int(nd.get(model) or 0) - int(od.get(model) or 0)
-            if d:
+            oi, oo = _model_pair(od.get(model))
+            ni, no = _model_pair(nd.get(model))
+            di = ni - oi
+            do = no - oo
+            if di or do:
                 stmts.append(
                     (
-                        "INSERT INTO token_usage_daily_models(day, model, total) VALUES(?, ?, ?) "
-                        "ON CONFLICT(day, model) DO UPDATE SET total = total + excluded.total",
-                        (day, model, d),
+                        "INSERT INTO token_usage_daily_models(day, model, total, input, output) "
+                        "VALUES(?, ?, ?, ?, ?) "
+                        "ON CONFLICT(day, model) DO UPDATE SET total = total + excluded.total, "
+                        "input = input + excluded.input, output = output + excluded.output",
+                        (day, model, di + do, di, do),
                     )
                 )
     return stmts
@@ -258,7 +350,7 @@ def _iter_all_sessions(engine):
 
 
 def _backfill_locked(db) -> None:
-    """首次全量回填：清空统计表，按库内全部会话重建。"""
+    """首次 / 升版全量回填：清空统计表，按库内全部会话重建。"""
     global _backfilling
     _backfilling = True
     try:
@@ -270,7 +362,8 @@ def _backfill_locked(db) -> None:
             ]
         )
         daily: Dict[str, list] = {}
-        models: Dict[str, Dict[str, int]] = {}
+        cache: Dict[str, list] = {}
+        models: Dict[str, Dict[str, list]] = {}
         session_rows: List[tuple] = []
         engine = _get_engine()
         if engine is not None:
@@ -292,30 +385,44 @@ def _backfill_locked(db) -> None:
                     slot = daily.setdefault(day, [0, 0])
                     slot[0] += pair[0]
                     slot[1] += pair[1]
+                for day, triple in contrib["cache"].items():
+                    cslot = cache.setdefault(day, [0, 0, 0])
+                    cslot[0] += triple[0]
+                    cslot[1] += triple[1]
+                    cslot[2] += triple[2]
                 for day, by_model in contrib["models"].items():
                     target = models.setdefault(day, {})
-                    for model, total in by_model.items():
-                        target[model] = target.get(model, 0) + total
+                    for model, pair in by_model.items():
+                        mslot = target.setdefault(model, [0, 0])
+                        mslot[0] += pair[0]
+                        mslot[1] += pair[1]
         stmts: List[tuple] = []
-        for day, pair in daily.items():
+        for day in set(daily) | set(cache):
+            pair = daily.get(day) or [0, 0]
+            triple = cache.get(day) or [0, 0, 0]
             stmts.append(
-                ("INSERT INTO token_usage_daily(day, input, output) VALUES(?, ?, ?)", (day, pair[0], pair[1]))
+                (
+                    "INSERT INTO token_usage_daily(day, input, output, cache_read, cache_write, uncached_input) "
+                    "VALUES(?, ?, ?, ?, ?, ?)",
+                    (day, pair[0], pair[1], triple[0], triple[1], triple[2]),
+                )
             )
         for day, by_model in models.items():
-            for model, total in by_model.items():
+            for model, pair in by_model.items():
                 stmts.append(
                     (
-                        "INSERT INTO token_usage_daily_models(day, model, total) VALUES(?, ?, ?)",
-                        (day, model, total),
+                        "INSERT INTO token_usage_daily_models(day, model, total, input, output) "
+                        "VALUES(?, ?, ?, ?, ?)",
+                        (day, model, pair[0] + pair[1], pair[0], pair[1]),
                     )
                 )
         for sid, blob in session_rows:
             stmts.append(("INSERT INTO token_usage_sessions(session_id, contrib) VALUES(?, ?)", (sid, blob)))
         stmts.append(
             (
-                "INSERT INTO token_usage_meta(key, value) VALUES('backfilled', '1') "
+                "INSERT INTO token_usage_meta(key, value) VALUES('backfilled', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (),
+                (_BACKFILL_VERSION,),
             )
         )
         db.execute_sql_batch_immediate(stmts)
@@ -337,7 +444,7 @@ def ensure_backfilled() -> bool:
         if not _ensure_tables(db):
             return False
         ok, rows = db.execute_sql("SELECT value FROM token_usage_meta WHERE key = 'backfilled'")
-        if ok and rows and str(rows[0].get("value") or "") == "1":
+        if ok and rows and str(rows[0].get("value") or "") == _BACKFILL_VERSION:
             _backfilled = True
             return True
         try:
@@ -404,13 +511,15 @@ def load_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS
         "end": today.isoformat(),
         "days": {},
         "models": [],
+        "cache": {"read": 0, "write": 0, "uncached": 0},
     }
     db = _get_db()
     if db is None or not ensure_backfilled():
         # 无 SQLite 存储（JSON 回退）时退回全量扫描
         return collect_daily_usage(today=today, days=days)
     ok, rows = db.execute_sql(
-        "SELECT day, input, output FROM token_usage_daily WHERE day >= ? AND day <= ?",
+        "SELECT day, input, output, cache_read, cache_write, uncached_input FROM token_usage_daily "
+        "WHERE day >= ? AND day <= ?",
         (result["start"], result["end"]),
     )
     if ok and rows:
@@ -419,14 +528,26 @@ def load_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS
             out = int(row.get("output") or 0)
             if inp > 0 or out > 0:
                 result["days"][str(row.get("day"))] = [inp, out]
+            result["cache"]["read"] += int(row.get("cache_read") or 0)
+            result["cache"]["write"] += int(row.get("cache_write") or 0)
+            result["cache"]["uncached"] += int(row.get("uncached_input") or 0)
     ok, rows = db.execute_sql(
-        "SELECT model, SUM(total) AS total FROM token_usage_daily_models "
+        "SELECT model, SUM(total) AS total, SUM(input) AS input, SUM(output) AS output "
+        "FROM token_usage_daily_models "
         "WHERE day >= ? AND day <= ? GROUP BY model HAVING total > 0 "
         "ORDER BY total DESC, model ASC LIMIT 5",
         (result["start"], result["end"]),
     )
     if ok and rows:
-        result["models"] = [[str(r.get("model") or "未知模型"), int(r.get("total") or 0)] for r in rows]
+        result["models"] = [
+            [
+                str(r.get("model") or "未知模型"),
+                int(r.get("total") or 0),
+                int(r.get("input") or 0),
+                int(r.get("output") or 0),
+            ]
+            for r in rows
+        ]
     return result
 
 
@@ -469,13 +590,15 @@ def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_D
         "end": today.isoformat(),
         "days": {},
         "models": [],
+        "cache": {"read": 0, "write": 0, "uncached": 0},
     }
     engine = _get_engine()
     if engine is None or not hasattr(engine, "get_sessions_lightweight") or not hasattr(engine, "get_full_messages"):
         return result
 
     daily: Dict[str, list] = {}
-    models: Dict[str, int] = {}
+    models: Dict[str, list] = {}
+    cache = [0, 0, 0]
     start_iso = start.isoformat()
     end_iso = today.isoformat()
     for light in _iter_sessions(engine, start_iso):
@@ -510,11 +633,21 @@ def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_D
             slot = daily.setdefault(day_iso, [0, 0])
             slot[0] += inp
             slot[1] += out
+            read, write, plain = _usage_cache_parts(usage, inp)
+            cache[0] += read
+            cache[1] += write
+            cache[2] += plain
             model = str(msg.get("model_name") or "").strip() or "未知模型"
-            models[model] = models.get(model, 0) + inp + out
+            mslot = models.setdefault(model, [0, 0])
+            mslot[0] += inp
+            mslot[1] += out
 
     result["days"] = daily
-    result["models"] = [[name, total] for name, total in sorted(models.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+    result["models"] = [
+        [name, pair[0] + pair[1], pair[0], pair[1]]
+        for name, pair in sorted(models.items(), key=lambda kv: (-(kv[1][0] + kv[1][1]), kv[0]))[:5]
+    ]
+    result["cache"] = {"read": cache[0], "write": cache[1], "uncached": cache[2]}
     return result
 
 

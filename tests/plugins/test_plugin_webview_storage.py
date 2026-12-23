@@ -29,7 +29,10 @@ def _shutdown(view, qtbot):
 
 
 class _CookieHandler(BaseHTTPRequestHandler):
+    received_cookies = []
+
     def do_GET(self):  # noqa: N802
+        type(self).received_cookies.append(self.headers.get("Cookie", ""))
         body = b"<!doctype html><html><body>cookies</body></html>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -84,6 +87,75 @@ def test_cookies_are_scoped_to_queried_url(qtbot, cookie_server):
     view.page().getCookies(QUrl("http://example.invalid/"), received.append)
     qtbot.waitUntil(lambda: bool(received) and received[0] is not None, timeout=15000)
     assert received[0] == []
+    _shutdown(view, qtbot)
+
+
+def test_page_writes_reads_deletes_and_clears_cookies(qtbot, cookie_server):
+    """插件可通过 page().setCookie 注入登录态（含 HttpOnly），并删除或清空。"""
+    view = WebView()
+    qtbot.addWidget(view)
+    view.resize(600, 300)
+    view.show()
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        view.setUrl(QUrl(cookie_server))
+    _CookieHandler.received_cookies.clear()
+
+    def call(method, *args, **kwargs):
+        result = []
+        method(*args, result.append, **kwargs)
+        qtbot.waitUntil(lambda: len(result) == 1, timeout=15000)
+        return result[0]
+
+    def cookies(source="http"):
+        values = []
+        view.page().getCookies(QUrl(cookie_server), values.append, source=source)
+        qtbot.waitUntil(lambda: bool(values) and values[0] is not None, timeout=15000)
+        return values[0]
+
+    assert call(
+        view.page().setCookie,
+        QUrl(cookie_server),
+        {
+            "name": "INJECTED",
+            "value": "token-1",
+            "path": "/",
+            "http_only": True,
+            "same_site": "lax",
+            "max_age": 600,
+        },
+    ) is True
+    item = next(c for c in cookies() if c["name"] == "INJECTED")
+    assert item["value"] == "token-1"
+    assert item["http_only"] is True
+    assert item["same_site"] == "lax"
+    assert item["max_age"] == 600
+    assert item["path"] == "/"
+
+    # source="non_http" 按 document.cookie 语义过滤 HttpOnly。
+    assert all(c["name"] != "INJECTED" for c in cookies("non_http"))
+
+    # 字符串形式（Set-Cookie 格式）写入。
+    assert call(view.page().setCookie, QUrl(cookie_server), "EXTRA=s; Path=/") is True
+    assert any(c["name"] == "EXTRA" and c["value"] == "s" for c in cookies())
+
+    # 重新加载页面，服务端应收到注入的 cookie。
+    with qtbot.waitSignal(view.loadFinished, timeout=30000):
+        view.setUrl(QUrl(cookie_server))
+    qtbot.waitUntil(
+        lambda: any("INJECTED=token-1" in header for header in _CookieHandler.received_cookies),
+        timeout=15000,
+    )
+
+    # 删除单个 cookie。
+    assert call(view.page().deleteCookie, QUrl(cookie_server), "INJECTED", path="/") is True
+    assert all(c["name"] != "INJECTED" for c in cookies())
+
+    # 清空全部 cookie。
+    assert call(view.page().clearCookies) is True
+    assert cookies() == []
+
+    with pytest.raises(ValueError):
+        view.page().setCookie(QUrl(cookie_server), {"nope": "1"})
     _shutdown(view, qtbot)
 
 

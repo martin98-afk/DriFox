@@ -139,15 +139,18 @@ def test_collect_daily_usage_buckets_by_day_and_model(monkeypatch):
         "2026-12-23": [800, 200],
         "2026-12-19": [50, 10],
     }
-    assert out["models"][0] == ["claude-sonnet-4-5", 1500]
-    assert sorted(name for name, _ in out["models"]) == ["claude-sonnet-4-5", "deepseek-v3", "gpt-5"]
-    assert all(total > 0 for _, total in out["models"])
+    assert out["models"][0] == ["claude-sonnet-4-5", 1500, 1200, 300]
+    assert sorted(m[0] for m in out["models"]) == ["claude-sonnet-4-5", "deepseek-v3", "gpt-5"]
+    assert all(m[1] > 0 for m in out["models"])
+    # 全部消息缺缓存字段：整段 input 计未命中
+    assert out["cache"] == {"read": 0, "write": 0, "uncached": 1200 + 800 + 50}
 
 
 def test_collect_daily_usage_without_storage_returns_empty(monkeypatch):
     monkeypatch.setattr(token_usage_stats, "_get_engine", lambda: None)
     out = token_usage_stats.collect_daily_usage(today=date(2026, 12, 23))
     assert out["days"] == {} and out["models"] == []
+    assert out["cache"] == {"read": 0, "write": 0, "uncached": 0}
     assert out["start"] == "2025-12-21" and out["end"] == "2026-12-23"
 
 
@@ -173,7 +176,8 @@ def test_load_daily_usage_backfills_and_reads_tables(monkeypatch):
     }
     # 按模型只取窗口内（2025-12-20 的「未知模型」被排除）
     assert [m[0] for m in out["models"]] == ["claude-sonnet-4-5", "deepseek-v3", "gpt-5"]
-    assert out["models"][0] == ["claude-sonnet-4-5", 1500]
+    assert out["models"][0] == ["claude-sonnet-4-5", 1500, 1200, 300]
+    assert out["cache"] == {"read": 0, "write": 0, "uncached": 1200 + 800 + 50}
 
     # 二次读取只查统计表，不再读会话消息
     calls = {"n": 0}
@@ -204,13 +208,13 @@ def test_record_session_usage_applies_delta_and_undo(monkeypatch):
     token_usage_stats.record_session_usage("s1", added)
     out = token_usage_stats.load_daily_usage(today=date(2026, 12, 23))
     assert out["days"]["2026-12-23"] == [900, 250]
-    assert out["models"][1] == ["deepseek-v3", 1150]
+    assert out["models"][1] == ["deepseek-v3", 1150, 900, 250]
 
     # 撤销：消息列表回到原样 → 差值回退
     token_usage_stats.record_session_usage("s1", s1_msgs)
     out = token_usage_stats.load_daily_usage(today=date(2026, 12, 23))
     assert out["days"]["2026-12-23"] == [800, 200]
-    assert out["models"][1] == ["deepseek-v3", 1000]
+    assert out["models"][1] == ["deepseek-v3", 1000, 800, 200]
 
 
 def test_record_session_deleted_reverts_contribution(monkeypatch):
@@ -220,6 +224,7 @@ def test_record_session_deleted_reverts_contribution(monkeypatch):
     out = token_usage_stats.load_daily_usage(today=date(2026, 12, 23))
     assert out["days"] == {}
     assert out["models"] == []
+    assert out["cache"] == {"read": 0, "write": 0, "uncached": 0}
 
 
 def test_record_before_backfill_is_noop(monkeypatch):
@@ -238,3 +243,102 @@ def test_pending_during_backfill_is_reconciled(monkeypatch):
     out = token_usage_stats.load_daily_usage(today=date(2026, 12, 23))
     assert out["days"]["2026-12-20"] == [1200, 300]
     assert not token_usage_stats._pending_sids
+
+
+def test_usage_cache_parts_split_by_semantics():
+    # OpenAI 语义：prompt 已含 cache_read → 未命中 = input - read
+    assert token_usage_stats._usage_cache_parts({"cache_read": 600, "input_includes_cache": True}, 1000) == (
+        600,
+        0,
+        400,
+    )
+    # Anthropic 语义：input 与缓存并列，写入 5m+1h 合并
+    assert token_usage_stats._usage_cache_parts(
+        {"cache_read": 500, "cache_write_5m": 100, "cache_write_1h": 50, "input_includes_cache": False}, 200
+    ) == (500, 150, 200)
+    # 缺缓存字段的老消息：整段 input 计未命中
+    assert token_usage_stats._usage_cache_parts({}, 800) == (0, 0, 800)
+
+
+def test_collect_daily_usage_cache_and_model_split(monkeypatch):
+    msgs = [
+        {
+            "role": "assistant",
+            "timestamp": "2026-12-20 10:00:00",
+            "model_name": "m1",
+            "token_usage": {
+                "input": 1000,
+                "output": 200,
+                "cache_read": 600,
+                "cache_write_5m": 50,
+                "cache_write_1h": 0,
+                "input_includes_cache": True,
+            },
+        },
+        {
+            "role": "assistant",
+            "timestamp": "2026-12-20 11:00:00",
+            "model_name": "m1",
+            "token_usage": {
+                "input": 300,
+                "output": 100,
+                "cache_read": 500,
+                "cache_write_5m": 100,
+                "cache_write_1h": 50,
+                "input_includes_cache": False,
+            },
+        },
+    ]
+    sessions = [({"session_id": "s1", "updated_at": "2026-12-20 11:00:00", "message_count": 2}, msgs)]
+    _setup(monkeypatch, sessions)
+    out = token_usage_stats.collect_daily_usage(today=date(2026, 12, 23))
+    assert out["cache"] == {"read": 1100, "write": 200, "uncached": 700}
+    assert out["models"] == [["m1", 1600, 1300, 300]]
+
+
+def test_record_session_usage_updates_cache_delta(monkeypatch):
+    sessions = _sample_sessions()
+    _, engine = _setup(monkeypatch, sessions)
+    token_usage_stats.load_daily_usage(today=date(2026, 12, 23))
+    s1_msgs = sessions[0][1] + [
+        {
+            "role": "assistant",
+            "timestamp": "2026-12-23 12:00:00",
+            "model_name": "deepseek-v3",
+            "token_usage": {"input": 100, "output": 50, "cache_read": 70, "input_includes_cache": True},
+        }
+    ]
+    token_usage_stats.record_session_usage("s1", s1_msgs)
+    out = token_usage_stats.load_daily_usage(today=date(2026, 12, 23))
+    assert out["cache"] == {"read": 70, "write": 0, "uncached": 2080}
+    assert out["models"][1] == ["deepseek-v3", 1150, 900, 250]
+
+
+def test_old_schema_migrates_and_rebackfills(monkeypatch):
+    db, _ = _setup(monkeypatch, _sample_sessions())
+    # 模拟 v1 旧表结构 + 旧回填标记 + 旧数据
+    db.execute_sql(
+        "CREATE TABLE token_usage_daily (day TEXT PRIMARY KEY, "
+        "input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0)"
+    )
+    db.execute_sql(
+        "CREATE TABLE token_usage_daily_models (day TEXT NOT NULL, model TEXT NOT NULL, "
+        "total INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, model))"
+    )
+    db.execute_sql("CREATE TABLE token_usage_sessions (session_id TEXT PRIMARY KEY, contrib TEXT NOT NULL)")
+    db.execute_sql("CREATE TABLE token_usage_meta (key TEXT PRIMARY KEY, value TEXT)")
+    db.execute_sql("INSERT INTO token_usage_meta(key, value) VALUES('backfilled', '1')")
+    db.execute_sql("INSERT INTO token_usage_daily(day, input, output) VALUES('2026-12-20', 999, 999)")
+
+    out = token_usage_stats.load_daily_usage(today=date(2026, 12, 23))
+    # 旧值 '1' 不等于当前版本 → 旧数据被清空重建
+    assert out["days"]["2026-12-20"] == [1200, 300]
+    ok, rows = db.execute_sql(
+        "SELECT input, output, total FROM token_usage_daily_models "
+        "WHERE day = '2026-12-20' AND model = 'claude-sonnet-4-5'"
+    )
+    assert ok and rows and rows[0]["input"] == 1200 and rows[0]["output"] == 300 and rows[0]["total"] == 1500
+    ok, rows = db.execute_sql(
+        "SELECT cache_read, cache_write, uncached_input FROM token_usage_daily WHERE day = '2026-12-20'"
+    )
+    assert ok and rows and rows[0]["uncached_input"] == 1200
