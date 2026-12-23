@@ -2448,6 +2448,9 @@ class TabPanel(QWidget):
         super().__init__(parent)
         self._items: list[TabItem | _TeamTabState] = []
         self._active_index: int = -1
+        # 活动会话行身份：与 _items 同长、按 index 对齐（单窗口化后每行=活动会话条上的
+        # 一条会话，不能再用 host._windows 下标推会话）。add_tab 写入、remove_tab 弹出。
+        self._item_sids: List[str] = []
         # ── 团队分组：_items 保持扁平索引；_item_team 映射 _items[i] → team_id（"" 表示独立）
         #    _team_groups 缓存 team_id → QFrame 容器（避免反复创建）
         self._item_team: Dict[int, str] = {}
@@ -3706,6 +3709,7 @@ class TabPanel(QWidget):
         project_text_color: str = "",
         *,
         team_id: str = "",
+        session_id: str = "",
     ) -> int:
         """添加 Tab 项。团队成员从创建时起只保留轻量状态记录。"""
         idx = len(self._items)
@@ -3734,6 +3738,7 @@ class TabPanel(QWidget):
         # 新 tab 不直接插入布局：扁平索引 insertWidget 在存在团队容器时会
         # 越界插到 stretch 之后。所有行统一由 _rebuild_team_layout 摆放。
         self._items.append(item)
+        self._item_sids.append(str(session_id or ""))
         self._item_team[idx] = team_id
         if team_id:
             # 批量建窗期间也要能同步团队标题、项目和上次选中成员。
@@ -4857,37 +4862,59 @@ class TabPanel(QWidget):
         self._apply_mode_visibility(rebuild=False)
 
     # ── 工作区树：数据编排 + 布局重建 ───────────────────────────────
-    def _tab_owners(self, windows) -> List[tuple]:
-        """按 _items 顺序收集每个已打开 Tab 的 (项目, 工作树, team_id)
+    def _tab_owners(self, record_by_sid: dict, current_sid: str, current_project: str) -> List[tuple]:
+        """按 _items 顺序收集每个活动会话行的 (项目, 工作树, team_id)
 
-        数据源是窗口实例（_current_project / _current_workdir），不额外缓存
-        一份状态 —— 用户中途切项目/切工作树后，下次重建自然反映最新归属。
+        单窗口化后 TabPanel 的每一行是活动会话条上的一条会话（行 ↔ session_id
+        见 _item_sids），与 host._windows（至多唯一视图一项）不再一一对应；
+        旧口径按 windows[i] 取项目，第 2 行起会全部落到「默认项目」。项目优先取
+        历史记录，其次活动表 row.project，再次（当前会话）窗口项目。
         """
         owners: List[tuple] = []
         for i in range(len(self._items)):
-            win = windows[i] if i < len(windows) else None
-            project = (getattr(win, "_current_project", "") or "").strip() or "默认项目"
-            try:
-                workdir_map = getattr(win, "_current_workdir", {}) or {}
-                worktree = workdir_map.get(project, "") or ""
-            except Exception:
-                worktree = ""
-            owners.append((project, worktree, self._item_team.get(i, "")))
+            sid = self._item_sids[i] if i < len(self._item_sids) else ""
+            rec = record_by_sid.get(sid) or {}
+            project = str(rec.get("project") or "").strip()
+            if not project and sid:
+                project = self._activity_project(sid)
+            if not project and sid and sid == current_sid:
+                project = current_project
+            owners.append(
+                (project or "默认项目", str(rec.get("worktree_path") or "").strip(), self._item_team.get(i, ""))
+            )
         return owners
 
     @staticmethod
-    def _open_session_ids(windows) -> set:
-        """已打开窗口当前的 session_id 集合（历史列表里剔除，避免与 Tab 行重复）"""
-        ids = set()
+    def _activity_project(sid: str) -> str:
+        """活动会话行的归属项目（未落历史的新会话只能从活动表取）"""
+        try:
+            from app.core.conversation.service import ConversationService
+
+            row = ConversationService.get_instance().activity(sid)
+            return str(getattr(row, "project", "") or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _window_session_id(win) -> str:
+        """窗口当前会话的 session_id（取不到返回空串）"""
+        try:
+            sm = getattr(win, "session_manager", None)
+            sess = sm.get_current_session() if sm is not None else None
+            return str(getattr(sess, "session_id", "") or "") if sess is not None else ""
+        except Exception:
+            return ""
+
+    def _open_session_ids(self, windows) -> set:
+        """已打开会话的 session_id 集合（历史列表里剔除，避免与活动行重复）
+
+        含活动条上的全部会话（运行中/等待回答/报错）与窗口当前会话。
+        """
+        ids = {str(sid) for sid in self._item_sids if sid}
         for win in windows:
-            try:
-                sm = getattr(win, "session_manager", None)
-                sess = sm.get_current_session() if sm is not None else None
-                sid = getattr(sess, "session_id", "") if sess is not None else ""
-                if sid:
-                    ids.add(str(sid))
-            except Exception:
-                continue
+            sid = self._window_session_id(win)
+            if sid:
+                ids.add(sid)
         return ids
 
     def _collect_tree_specs(self) -> List[TreeNodeSpec]:
@@ -4937,18 +4964,6 @@ class TabPanel(QWidget):
             except Exception:
                 memory = None
 
-        open_sids = self._open_session_ids(windows)
-        owners = self._tab_owners(windows)
-        # 先收齐所有已打开的会话 ID，再按 run 去重，避免成员历史重新落到项目下。
-        team_rows: dict[str, list[int]] = {}
-        for idx, (_, _, tid) in enumerate(owners):
-            if tid:
-                team_rows.setdefault(tid, []).append(idx)
-        for tid, indices in team_rows.items():
-            group = self._get_or_create_team_group(tid)
-            group._team_total = len(indices)
-            self._update_team_badge(group)
-
         # 已打开 Tab 的 session_id → 轻量历史记录（供副行预览/时间/置顶态复用）
         try:
             all_sessions = list(history.get_history_list(merge_team=True) if history is not None else [])
@@ -4960,6 +4975,20 @@ class TabPanel(QWidget):
             if sid:
                 record_by_sid[sid] = rec
 
+        # 行 → 会话身份来自活动条登记（_item_sids），不再按 windows 下标猜
+        open_sids = self._open_session_ids(windows)
+        cur_project = (getattr(current, "_current_project", "") or "").strip()
+        owners = self._tab_owners(record_by_sid, self._window_session_id(current), cur_project)
+        # 先收齐所有已打开的会话 ID，再按 run 去重，避免成员历史重新落到项目下。
+        team_rows: dict[str, list[int]] = {}
+        for idx, (_, _, tid) in enumerate(owners):
+            if tid:
+                team_rows.setdefault(tid, []).append(idx)
+        for tid, indices in team_rows.items():
+            group = self._get_or_create_team_group(tid)
+            group._team_total = len(indices)
+            self._update_team_badge(group)
+
         # ── 项目集合：历史项目 + 已打开 Tab 的项目，当前项目置顶 ──
         try:
             projects = [str(p) for p in (history.get_projects() if history is not None else [])]
@@ -4970,7 +4999,6 @@ class TabPanel(QWidget):
                 projects.append(proj)
         if not projects:
             projects = ["默认项目"]
-        cur_project = (getattr(current, "_current_project", "") or "").strip()
         if not cur_project and owners:
             cur_project = owners[0][0]
         if cur_project in projects:
@@ -5036,7 +5064,7 @@ class TabPanel(QWidget):
             pinned_opened: List[tuple] = []
             rest_opened: List[tuple] = []
             for i, wt, tid in opened_pairs:
-                rec = record_by_sid.get(self._opened_session_id(i, windows)) or {}
+                rec = record_by_sid.get(self._opened_session_id(i)) or {}
                 if bool(rec.get("pinned", False)):
                     pinned_opened.append((i, wt, tid, rec))
                 else:
@@ -5060,16 +5088,11 @@ class TabPanel(QWidget):
                 specs.append(self._session_spec(project, wt_by_sid.get(str(rec.get("session_id") or ""), ""), rec))
         return specs
 
-    @staticmethod
-    def _opened_session_id(index: int, windows) -> str:
-        """第 index 个已打开 Tab 的当前 session_id（取不到返回空串）"""
-        try:
-            win = windows[index] if index < len(windows) else None
-            sm = getattr(win, "session_manager", None)
-            sess = sm.get_current_session() if sm is not None else None
-            return str(getattr(sess, "session_id", "") or "")
-        except Exception:
-            return ""
+    def _opened_session_id(self, index: int) -> str:
+        """第 index 个活动会话行的 session_id（取不到返回空串）"""
+        if 0 <= index < len(self._item_sids):
+            return self._item_sids[index]
+        return ""
 
     def _session_spec(self, project: str, wt: str, rec: dict) -> TreeNodeSpec:
         """历史会话的 TreeNodeSpec（两行式副行：预览·工作树名 | 时间右对齐）"""
@@ -5103,8 +5126,9 @@ class TabPanel(QWidget):
         row = self._items[index]
         assert isinstance(row, TabItem)
         sub, when = self._session_subtitle_parts(rec, wt)
+        sid = self._opened_session_id(index)
         return TreeNodeSpec(
-            key=f"tab:{index}",
+            key=f"tab:{sid or index}",
             kind=KIND_WIDGET,
             title="",
             indent=_TREE_INDENT_TAB,
@@ -5191,23 +5215,18 @@ class TabPanel(QWidget):
         self._tree_snapshot = snapshot
         self._tree_widget.rebuild(specs)
         compact = self._collapsed
-        # 已打开行的副行/置顶态：从 spec 回填（KIND_WIDGET 的 subtitle 两段在此同步给 TabItem）
-        meta_by_key = {
-            s.key: (s.subtitle, s.subtitle_time, bool((s.record or {}).get("pinned", False)))
-            for s in specs
-            if s.kind == KIND_WIDGET
-        }
         for i, item in enumerate(self._items):
-            # 已打开对话页树行化：44px 两行式 / 无项目图标 / 淡靛蓝选中 / hover 才显关闭钮
-            if self._item_team.get(i):
-                if isinstance(item, TabItem):
-                    item.hide()
-                continue
-            sub, when, pinned = meta_by_key.get(f"tab:{i}", ("", "", False))
-            if isinstance(item, TabItem):
+            # 团队成员行的轻量状态记录不进树；对应 TabItem 占位一律隐藏
+            if self._item_team.get(i) and isinstance(item, TabItem):
+                item.hide()
+        # 已打开行的副行/置顶态：按 spec widget 引用回填（不按行号拼 key，活动条移行不串行）
+        for spec in specs:
+            item = spec.widget
+            if spec.kind == KIND_WIDGET and isinstance(item, TabItem):
+                # 已打开对话页树行化：44px 两行式 / 无项目图标 / 淡靛蓝选中 / hover 才显关闭钮
                 item.set_tree_row(True)
-                item.set_tree_subtitle(sub, when)
-                item.set_pinned(pinned)
+                item.set_tree_subtitle(spec.subtitle, spec.subtitle_time)
+                item.set_pinned(bool((spec.record or {}).get("pinned", False)))
                 item.set_compact(compact)
 
     def _on_tree_pin_session(self, record, pinned: bool):
@@ -5238,19 +5257,10 @@ class TabPanel(QWidget):
         """已打开 Tab 的图钉点击：按当前态取反后写置顶"""
         if not (0 <= index < len(self._items)):
             return
-        sid = self._opened_session_id_current(index)
+        sid = self._opened_session_id(index)
         if not sid:
             return
         self._on_tree_pin_session({"session_id": sid}, not self._items[index]._pinned)
-
-    def _opened_session_id_current(self, index: int) -> str:
-        """第 index 个已打开 Tab 的 session_id（当前宿主窗口链）"""
-        try:
-            host = self._resolve_tab_host()
-            windows = list(getattr(host, "_windows", []) or [])
-            return self._opened_session_id(index, windows)
-        except Exception:
-            return ""
 
     def remove_tab(self, index: int):
         """移除指定索引的 Tab"""
@@ -5273,6 +5283,8 @@ class TabPanel(QWidget):
 
             # 清理 team 映射：弹出 index，重建后续索引（仅删除非末尾项时需要，
             # 末尾项 pop 后键 0..n-2 已连续，无需 O(n) 全量重建）
+            if index < len(self._item_sids):
+                self._item_sids.pop(index)
             old_team = self._item_team.pop(index, "")
             if index < len(self._item_team):
                 new_mapping: Dict[int, str] = {}

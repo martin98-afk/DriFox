@@ -19,7 +19,7 @@ from PyQt5 import sip as _sip
 from loguru import logger
 from app.core.infra import window_registry
 from PyQt5.QtCore import QEasingCurve, QEvent, QPoint, QRect, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import QCloseEvent, QIcon, QPixmap, QResizeEvent
+from PyQt5.QtGui import QCloseEvent, QIcon, QPainterPath, QPixmap, QResizeEvent
 from PyQt5.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
@@ -781,18 +781,95 @@ class _ThemedPanel(QFrame):
     主题切换只需 `update()`（重绘一个矩形），QSS 只剩 margin/radius 这类静态
     属性，串恒定 → 同串短路天然命中。
 
-    观感等价性：背景色/边框色/圆角值与原 QSS 逐项相同（CARD_BG alpha=150、
-    BORDER 1px、8px 圆角），不引入新的视觉差异。
+    默认面板的背景色/边框色/圆角值与原 QSS 逐项相同（CARD_BG alpha=150、
+    BORDER 1px、8px 圆角）。顶层窗格可以按相邻关系设置方角，避免接缝处
+    重复出现圆角。
     """
 
     # 主题刷新协议：ThemeManager 派发时优先调 refresh_style
     _theme_needs_refresh: bool = False
 
-    def __init__(self, parent=None, *, radius: int = 8, bg_alpha: int = 150, border: bool = True):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        radius: int = 8,
+        bg_alpha: int = 150,
+        border: bool = True,
+    ):
         super().__init__(parent)
         self._panel_radius = radius
         self._panel_bg_alpha = bg_alpha
         self._panel_border = border
+        # 四角顺序为左上、右上、右下、左下。默认保持原来的完整圆角，
+        # 顶层三窗格按相邻关系改成方角后，内部接缝不会出现两组弧线。
+        self._panel_corner_radii = (radius, radius, radius, radius)
+        # 边顺序为上、右、下、左。内部相邻边交给 splitter 中心线绘制，
+        # 外侧边仍由面板自身保留。
+        self._panel_border_sides = (True, True, True, True)
+
+    def set_corner_radii(self, radii: tuple[int, int, int, int]) -> None:
+        """设置四角半径，保持默认圆角面板的绘制路径不变。"""
+        normalized = tuple(max(0, int(value)) for value in radii)
+        if normalized == self._panel_corner_radii:
+            return
+        self._panel_corner_radii = normalized
+        self.update()
+
+    def set_border_sides(self, sides: tuple[bool, bool, bool, bool]) -> None:
+        """设置四条边是否绘制，顺序为上、右、下、左。"""
+        normalized = tuple(bool(value) for value in sides)
+        if normalized == self._panel_border_sides:
+            return
+        self._panel_border_sides = normalized
+        self.update()
+
+    def _corner_path(self, rect, radii: tuple[int, int, int, int]) -> QPainterPath:
+        """构造支持方角与圆角混合的面板路径。"""
+        left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+        max_radius = min(rect.width(), rect.height()) / 2.0
+        top_left, top_right, bottom_right, bottom_left = (min(float(value), max_radius) for value in radii)
+        path = QPainterPath()
+        path.moveTo(left + top_left, top)
+        path.lineTo(right - top_right, top)
+        path.quadTo(right, top, right, top + top_right)
+        path.lineTo(right, bottom - bottom_right)
+        path.quadTo(right, bottom, right - bottom_right, bottom)
+        path.lineTo(left + bottom_left, bottom)
+        path.quadTo(left, bottom, left, bottom - bottom_left)
+        path.lineTo(left, top + top_left)
+        path.quadTo(left, top, left + top_left, top)
+        path.closeSubpath()
+        return path
+
+    def _border_path(self, rect, radii: tuple[int, int, int, int]) -> QPainterPath:
+        """构造按边绘制的描边路径，避免相邻窗格重复画内侧边框。"""
+        left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+        max_radius = min(rect.width(), rect.height()) / 2.0
+        top_left, top_right, bottom_right, bottom_left = (min(float(value), max_radius) for value in radii)
+        top_enabled, right_enabled, bottom_enabled, left_enabled = self._panel_border_sides
+        path = QPainterPath()
+        if top_enabled:
+            path.moveTo(left + top_left, top)
+            path.lineTo(right - top_right, top)
+            if right_enabled and top_right:
+                path.quadTo(right, top, right, top + top_right)
+        if right_enabled:
+            path.moveTo(right, top + (top_right if top_enabled else 0))
+            path.lineTo(right, bottom - bottom_right)
+            if bottom_enabled and bottom_right:
+                path.quadTo(right, bottom, right - bottom_right, bottom)
+        if bottom_enabled:
+            path.moveTo(right - (bottom_right if right_enabled else 0), bottom)
+            path.lineTo(left + bottom_left, bottom)
+            if left_enabled and bottom_left:
+                path.quadTo(left, bottom, left, bottom - bottom_left)
+        if left_enabled:
+            path.moveTo(left, bottom - (bottom_left if bottom_enabled else 0))
+            path.lineTo(left, top + top_left)
+            if top_enabled and top_left:
+                path.quadTo(left, top, left + top_left, top)
+        return path
 
     def refresh_style(self) -> None:
         """主题切换入口：只重绘（不碰 QSS，零 repolish）"""
@@ -807,7 +884,8 @@ class _ThemedPanel(QFrame):
         painter = QPainter(self)
         background = _rgba_to_qcolor(Colors.CARD_BG.format(alpha=self._panel_bg_alpha))
         bounds = self.rect()
-        inset = self._panel_radius + 2
+        max_radius = max(self._panel_corner_radii)
+        inset = max_radius + 2
         if bounds.adjusted(2, inset, -2, -inset).contains(event.rect()):
             # Qt 的系统裁剪已限制到脏区。滚动只露出内区时可跳过圆角和描边。
             painter.fillRect(bounds, background)
@@ -815,12 +893,32 @@ class _ThemedPanel(QFrame):
         painter.setRenderHint(QPainter.Antialiasing, True)
         # 内缩 0.5px：1px 描边落在像素中心，避免抗锯齿把边框糊成 2px 虚边
         rect = QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)
+        if len(set(self._panel_corner_radii)) == 1 and all(self._panel_border_sides):
+            painter.setBrush(background)
+            if self._panel_border:
+                painter.setPen(QPen(_rgba_to_qcolor(Colors.BORDER), 1))
+            else:
+                painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect, self._panel_radius, self._panel_radius)
+            return
         painter.setBrush(background)
         if self._panel_border:
             painter.setPen(QPen(_rgba_to_qcolor(Colors.BORDER), 1))
         else:
             painter.setPen(Qt.NoPen)
-        painter.drawRoundedRect(rect, self._panel_radius, self._panel_radius)
+        if len(set(self._panel_corner_radii)) == 1:
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect, self._panel_radius, self._panel_radius)
+        else:
+            painter.setPen(Qt.NoPen)
+            painter.drawPath(self._corner_path(rect, self._panel_corner_radii))
+        if self._panel_border and any(self._panel_border_sides):
+            painter.setPen(QPen(_rgba_to_qcolor(Colors.BORDER), 1))
+            painter.setBrush(Qt.NoBrush)
+            if len(set(self._panel_corner_radii)) == 1 and all(self._panel_border_sides):
+                painter.drawRoundedRect(rect, self._panel_radius, self._panel_radius)
+            else:
+                painter.drawPath(self._border_path(rect, self._panel_corner_radii))
 
 
 class _WindowBaseLayer(QWidget):
@@ -876,6 +974,13 @@ class _WorkbenchFrame(_ThemedPanel):
     def set_preview_style(self, preview: bool) -> None:
         self._panel_radius = 12 if preview else 8
         self._panel_bg_alpha = 255 if preview else 150
+        if preview:
+            self.set_corner_radii((self._panel_radius,) * 4)
+            self.set_border_sides((True, True, True, True))
+        else:
+            # 回挂主 splitter 后，左侧接缝使用方角，右侧保留外轮廓圆角。
+            self.set_corner_radii((0, self._panel_radius, self._panel_radius, 0))
+            self.set_border_sides((True, True, True, False))
         # 预览浮层借出时留 7px；回挂嵌入态用 NORMAL_INSET，避免内容盖住圆角。
         inset = 7 if preview else self.NORMAL_INSET
         self.layout().setContentsMargins(inset, inset, inset, inset)
@@ -1625,6 +1730,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 故同左侧一样再包一层 QFrame 用 objectName 上样式。
         self._workbench_frame = _WorkbenchFrame()
         self._workbench_frame.setObjectName("workbenchFrame")
+        self._workbench_frame.set_corner_radii(
+            (0, self._workbench_frame._panel_radius, self._workbench_frame._panel_radius, 0)
+        )
+        self._workbench_frame.set_border_sides((True, True, True, False))
         # QSplitter 直接子项是 frame，宽约束必须设在 frame 上：
         #   min = panel min(320) + margins(12) + border(2) = 334
         #   max = panel max(820) + margins(12) + border(2) = 834
@@ -2387,6 +2496,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if cf is None or cf.property("wbHidden") == hidden:
             return
         cf.setProperty("wbHidden", hidden)
+        chat_radius = cf._panel_radius
+        cf.set_corner_radii((0, chat_radius if hidden else 0, chat_radius if hidden else 0, 0))
+        cf.set_border_sides((True, hidden, True, False))
         self._sync_window_controls_geometry()
         # 只给右上窗口按钮下方的窗格留空，悬停预览沿用自己的定位。
         self._sync_chat_top_margin()
@@ -2835,11 +2947,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         specs = (
             (
                 getattr(self, "_splitter", None),
-                # 隐藏的拖拽缝：透明底，与两侧 frame border 形成分隔线
-                """
-                QSplitterHandle {
-                    background: transparent;
-                }
+                # 主窗格接缝：4px 热区由中心 1px 线承担视觉分区。
+                f"""
+                QSplitterHandle {{
+                    background: {Colors.CARD_BG.format(alpha=255)};
+                    border-left: 1px solid {Colors.BORDER};
+                    margin: 0 1px;
+                    border-radius: 0;
+                }}
+                QSplitterHandle[splitterHot="true"] {{
+                    border-left: 1px solid {Colors.BORDER_ACCENT};
+                }}
                 """,
             ),
             (
@@ -2859,22 +2977,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             ),
             (
                 getattr(self, "_sidebar_splitter", None),
-                # 侧边栏内部分隔条（TabPanel ↔ left 卡片区）：4px 热区画 2px
+                # 侧边栏内部分隔条（TabPanel ↔ left 卡片区）：4px 热区画 1px
                 # 竖线，hover 变强调色提示可拖拽（卡片打开后此线可见、可拖动
-                # 在两窗格间互借宽度）。不接线时 QSplitterHandle 默认透明，
-                # 外观上「分割线消失」。
+                # 在两窗格间互借宽度）。
                 # ★ 不留上下 margin（margin: 0）：卡片打开时卡片区与侧栏同高，
                 #   分隔条应贯穿上下，与 #tabFrame 圆角内缘贴合；用 margin 收缩
                 #   会在头尾留出空白段（用户反馈「没有完全连到上下」）。
                 f"""
                 QSplitterHandle {{
-                    background: transparent;
-                    border-left: 2px solid {Colors.BORDER};
-                    margin: 0;
-                    border-radius: 1px;
+                    background: {Colors.CARD_BG.format(alpha=255)};
+                    border-left: 1px solid {Colors.BORDER};
+                    margin: 0 1px;
+                    border-radius: 0;
                 }}
                 QSplitterHandle[splitterHot="true"] {{
-                    border-left: 2px solid {Colors.BORDER_ACCENT};
+                    border-left: 1px solid {Colors.BORDER_ACCENT};
                 }}
                 """,
             ),
@@ -3609,6 +3726,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 绘制顺序吞掉，所以再包一层 QFrame 用 objectName 给样式。
         self._tab_frame = _ThemedPanel(content_widget, radius=14 if _IS_MAC else 8)
         self._tab_frame.setObjectName("tabFrame")
+        self._tab_frame.set_corner_radii(
+            (self._tab_frame._panel_radius, 0, 0, self._tab_frame._panel_radius)
+        )
+        self._tab_frame.set_border_sides((True, False, True, True))
         # QSplitter 控制的 child 是 _tab_frame 而非 _tab_panel，因此
         # _tab_frame 必须显式设最小宽度，否则 splitter 拖拽会绕过 panel 约束：
         #   frame min = 收起宽(46) + _FRAME_PADDING_X(4) = 50
@@ -3668,6 +3789,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 工作台默认隐藏：对话区先按“右侧无边距”以外的隐藏态样式渲染，
         # 首次展开时由 set_workbench_visible 切回三窗格 margin
         self._chat_frame.setProperty("wbHidden", True)
+        # 工作台初始隐藏时，聊天区右侧属于外轮廓，左侧仍与侧栏连续。
+        self._chat_frame.set_corner_radii(
+            (0, self._chat_frame._panel_radius, self._chat_frame._panel_radius, 0)
+        )
+        self._chat_frame.set_border_sides((True, True, True, False))
         chat_frame_layout = QVBoxLayout(self._chat_frame)
         chat_frame_layout.setContentsMargins(6, 6, 42 if _IS_MAC else 6, 6)
         chat_frame_layout.setSpacing(0)
