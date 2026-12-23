@@ -1141,6 +1141,50 @@ class MyPage(WebUIPage):
 
 **修法**：网格虚拟列表按「视觉行」分组一次，每行由两个卡片组成；`.list-virtual` 的 spacer/viewport 保持列表资源约定，仅 `.hub-row` 设两列。非虚拟列表也只在一层做网格。按最窄实际浮动宽度验证，标题 `min-width:0` 并省略，图标缩小，操作按钮放在卡片 hover 菜单里。
 
+
+## 49. WebUIPage 里 https 远程图片全空（CSP 只放行 data:）
+
+**症状**：`<img src="https://...">` 不显示、`naturalWidth` 为 0；同一张图换 `data:` URL 正常。
+
+**原因**：资源包 `webui/page.py` 的 `_CSP` 是 `default-src 'none'; … img-src data:`，Servo 遵守 CSP，https 图片被拦。
+
+**修法**：插件复制来的那份 `ui/webui/page.py` 就是自己的代码，把 CSP 改为 `img-src data: https:`。跨源 `<img>` 不受 CORS 限制，放行后 Servo 能正常加载（实测 1440×900 截图出图）。
+
+## 50. kit.list 放进定高滚动容器后行被压扁、文字重叠
+
+**症状**：60 行作品挤在一屏里互相重叠，行高明显小于设的 `rowHeight`。
+
+**原因**：`.app-body` 默认 `overflow:auto`；把它改造成定高 flex 列（`display:flex; flex-direction:column; overflow:hidden`）、`kit.list` 宿主 `flex:1; min-height:0; overflow:auto` 后，非虚拟模式（条数 ≤ `virtualThreshold`）下 `.list` 是纵向 flex，`.list-item` 默认 `flex-shrink:1` 被压到最小。
+
+**修法**：
+- `.list > .list-item { flex: none; }`（虚拟模式行是绝对定位，不受影响）；
+- 虚拟列表的宿主必须自己就是定高滚动容器，直接放在默认 `overflow:auto` 的 `.app-body` 里 `host.scrollTop` 恒 0、虚拟滚动失效；
+- 验证：`document.querySelectorAll('.q-row').length` 接近可视行数（如 13）而不是全部 329。
+
+## 51. kit.chips 筛选胶囊在窄容器被压缩裁字
+
+**症状**：分类筛选最后一颗 chip 文字被切掉、右边溢出屏幕。
+
+**原因**：`.chip` 是 flex 子项，默认 `flex-shrink:1`，`white-space:nowrap` 不阻止压缩。
+
+**修法**：`.chips .chip { flex: none; }`（换行交给 `.chips { flex-wrap: wrap }`）。
+
+## 52. 用户字号放大后，固定行高的行内文字溢出重叠
+
+**症状**：按 13px 基准定的行高（64px 放三行）在本机挺好，用户把界面字号调到 7（基础字号 19px）后第三行压到下一行、看着像列表重叠。
+
+**原因**：`body` 字号来自 `tokens.font_css()`（跟随用户设置），而 `rowHeight` / `height` 是 px 常量；19px 下三行 `line-height:1.55` 已 80px+，`row.scrollHeight > row.offsetHeight` 就溢出。
+
+**修法**：定高行用 `line-height` 收紧（1.25~1.35）+ `overflow:hidden`，按 em 预算行高（子项字号 × 行数 + padding）；交付前用实际字号量 `row.scrollHeight <= row.offsetHeight`。例：19px 基准三行紧凑行 → `height: 72px` + 子项 `.88em/.82em/.74em` + `line-height: 1.25`，实测 72/72。
+
+## 53. WebUIPage 文档里 fetch / 动态 import 跨源被 CORS 拦
+
+**症状**：页面 JS `fetch('https://api...')` → `Network error: CORS check failed`；`await import('https://.../three.module.js')` → `Module fetching failed`，即使 CSP 放开了 `script-src https:` / `connect-src https:`。
+
+**原因**：`setHtml` 文档是不透明源（opaque origin），跨源请求要服务端 `Access-Control-Allow-Origin: null`，基本不放。
+
+**修法**：远程数据走 Python 侧 `net.http` 再 RPC 下发；`<img>` / `<script src>` 是 no-cors 加载不受限（图片仍要 CSP 放行 `img-src https:`）。实测本机 Servo WebView：`DecompressionStream` 可用、`canvas.getContext('webgl')` 可用（WebGL1，真实出像素），WebGL2 不可用。
+
 ---
 
 > 新坑写回格式：`## N. 标题` + **症状/原因/修法** 三段 + 可运行代码片段。

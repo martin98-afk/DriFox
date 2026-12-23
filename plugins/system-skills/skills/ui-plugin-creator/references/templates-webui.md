@@ -45,6 +45,11 @@ cp -r <skills>/ui-plugin-creator/assets/webui plugins/<你的插件>/ui/webui
 **必须用相对导入**（`from .webui import WebUIPage`）：宿主把 `ui/` 当包加载，相对
 导入正常；`ui/` 内所有模块按前缀一起清理，热重载不会留旧代码。
 
+**复制来的 `webui/page.py` 就是你的代码**：它的 `_CSP` 默认只放 `img-src data:`，
+要显示 `https://` 远程截图改成 `img-src data: https:`。页面里 `fetch`/`import()`
+跨源会被 CORS 拦（`setHtml` 文档是不透明源）——远端数据一律走 Python 侧
+`net.http` 再 RPC 下发，见 pitfalls §49/§53。
+
 ## 2. 最小可运行
 
 `ui/page.py`：
@@ -245,6 +250,9 @@ list.scrollToIndex(50);
    资源包的 `.list-item.virtual` 已经设了 `overflow: hidden` 与文字 `nowrap`。
 2. **不要**给虚拟行加 `margin`、`border`（改用 `box-shadow: inset`）。
 3. 行内元素不要用百分比高度。
+4. **宿主自己要是定高滚动容器**：`flex:1; min-height:0; overflow:auto`（父级 `.app-body` 要改成 `display:flex; flex-direction:column; overflow:hidden`，默认的 `overflow:auto` 会让宿主 `scrollTop` 恒 0、虚拟滚动失效）。
+5. **非虚拟行要 `flex:none`**：定高 flex 容器里的 `.list-item` 默认 `flex-shrink:1` 会被压扁成行重叠 → `.list > .list-item { flex: none; }`；同理筛选胶囊 `.chips .chip { flex: none; }`。
+6. **行高按用户字号算**：body 字号来自主题（可能远大于 13px，例如字号档 7 时是 19px）。固定 px 行高在 19px 下三行会溢出，收紧 `line-height`（1.25~1.35）+ `overflow:hidden`，实测 `row.scrollHeight <= row.offsetHeight` 再交付。
 
 ## 4.1 keyed 列表刷新与图标稳定性
 

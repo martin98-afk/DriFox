@@ -372,3 +372,33 @@ card.show(); app.processEvents()
 assert card.fetchBtn.isVisible()
 ```
 headless 下 registry 需先手动注册 ProviderDef（模拟 loader 的 icon_dir 注入），ast_guard/qfluentwidgets 在系统 python 环境均可用。
+
+### ❌ WebUIPage 页面里 fetch 远端接口报 CORS / 动态 import 失败
+
+**症状**：页面 JS `fetch('https://api.example.com/...')` 抛 `Network error: CORS check failed`；`await import('https://host/three.module.js')` 报 `Module fetching failed`，即使 CSP 已经放开 `script-src https:` / `connect-src https:`。
+
+**原因**：WebUIPage 用 `setHtml` 加载单文档，文档是不透明源（opaque origin）；跨源 fetch / 模块要服务端返回 `Access-Control-Allow-Origin: null`（几乎没人放）。CSP 只是第一道门，CORS 是第二道。
+
+**修法**：远程数据一律走 Python 侧 `net.http` 能力，RPC / 事件把结果交给页面；`<img src="https://...">` 属 no-cors 加载不受此限（还须在插件自己的 `ui/webui/page.py` CSP 里放行 `img-src https:`）。实测 Servo WebView：`DecompressionStream` 可用、`canvas.getContext('webgl')` 可用且真实出像素（WebGL2 不可用）。
+
+### ❌ 大目录接口首次打开要等好几秒（每次重启都重来）
+
+**症状**：接口是一次性全量 JSON（如 7MB / gzip 后 1.5MB），面板首次打开白等 5~20 秒；重启或插件热重载后又从头等。
+
+**原因**：下载占绝对时间（本地 `json.loads` + 建索引只要几十毫秒）；单接口没有按题拆分，前端拿不到增量。
+
+**修法**：
+1. 磁盘缓存：抓完写 `<app_data>/plugin_data/<name>/catalog.json.gz`（`storage.data_dir` 能力拿 app_data 根、gzip 压缩、临时文件 + `os.replace` 原子替换）；
+2. 下次打开先读盘秒开（实测 <0.1s）再后台联网只比对 digest 根字段：变了重建索引并推送，没变不发事件（界面不闪）；
+3. 模块级共享索引跨页面实例复用；`build()` 每次都重发当前状态（view 销毁重建时前端能自恢复）；
+4. 状态里带 `rev`（索引版本）+ `refreshing`：JS 只在 `rev` 变化时重绘，刷新按钮按 `refreshing` 转圈；
+5. 离线 harness 验证：建页写缓存 → 清共享索引 → 再建页，量首次信号时间（实测 0.08s）且 digest 未变时 rev 不变；
+6. 注意竞态：`rpc()` 返回 `pending` 时后台线程的完成事件可能先到——pending 分支别清掉已渲染的数据 / 别覆盖事件写好的状态。
+
+### ❌ 工作台页切走一会儿再切回，界面回到初始状态
+
+**症状**：切到别的 tab 超过 8 秒再切回，页面重新载入，回到了默认 tab / 丢了当前视图。
+
+**原因**：WebUIPage 隐藏超过 8 秒会销毁 view、切回重建文档省内存，JS 状态全部重置，`build()` 被再次调用。
+
+**修法**：把「当前状态」放 Python 页面实例（不要只放 JS 里），`build()` 时 emit 当前快照；前端启动先 `rpc('state')` 拉一次，并保证初始化可重入（重复收到状态事件不重复渲染）。宿主还会在切到本页时调用可选的无参 `refresh_data()`，可做「没数据就补拉」的入口。
