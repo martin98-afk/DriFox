@@ -21,7 +21,7 @@ from typing import Callable, Dict, Optional
 
 from loguru import logger
 
-from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, FluentIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
@@ -65,27 +65,21 @@ class _PageLoadJob(QRunnable):
     def run(self):
         payload = {"ok": False, "reason": "", "git_root": "", "info": None, "main_root": "", "branches": []}
         try:
-            # 三路并行（互不依赖的只读 git 子进程）：Windows 下每条子进程
-            # 300~600ms，串行会把首屏拖到数秒；并行使关键路径 = 最慢一路
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            # 两路并行（互不依赖的只读 git 子进程）：Windows 下每条子进程
+            # 300~600ms，串行会把首屏拖到数秒；并行使关键路径 = 最慢一路。
+            # 行内说明/创建者（read_all_worktree_meta）不属首屏必需，由页面
+            # 渲染后再起后台任务回填（见 _schedule_meta_load），首屏只等两路。
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
                 f_info = ex.submit(GitWorktreeDetector.get_repo_info, self._workdir)
                 f_branches = ex.submit(list_local_branches, self._workdir)
-                f_desc = ex.submit(read_all_worktree_meta, self._workdir)
                 info = f_info.result()
                 branches = f_branches.result()
-                descriptions, creators = f_desc.result()
 
             if info is None:
                 payload["reason"] = "not_git"
             elif not info.worktrees:
                 payload["reason"] = "no_info"
             else:
-                # 说明与创建者标记就地补到 wt 对象（_populate_rows 直接 getattr 读取）
-                for wt in info.worktrees:
-                    if not wt.is_main:
-                        name = os.path.basename(wt.path)
-                        wt.description = descriptions.get(name, "")
-                        wt.creator = creators.get(name, "")
                 # 当前目录落在某个 worktree 里时，info.root/current_branch 是
                 # 子工作树视角；页面（主仓库卡片、分支切换）必须永远渲染主仓库，
                 # 否则主仓库卡片会显示成子工作树、下拉还能选到已被其他 worktree
@@ -99,6 +93,28 @@ class _PageLoadJob(QRunnable):
                 payload["branches"] = branches
         except Exception as e:  # noqa: BLE001 - 后台探测兜底
             payload["reason"] = f"error: {e}"
+        self._signals.finished.emit(payload)
+
+
+class _MetaLoadSignals(QObject):
+    """工作树说明/创建者后台补齐完成信号（后台线程 → 主线程）"""
+
+    finished = pyqtSignal(object)  # (descriptions, creators)
+
+
+class _MetaLoadJob(QRunnable):
+    """后台线程：读 worktree 说明/创建者（页面首屏渲染后延迟执行，不占首屏关键路径）"""
+
+    def __init__(self, repo_root: str, signals: _MetaLoadSignals):
+        super().__init__()
+        self._repo_root = repo_root
+        self._signals = signals
+
+    def run(self):
+        try:
+            payload = read_all_worktree_meta(self._repo_root)
+        except Exception:  # noqa: BLE001 - 辅助标注失败不影响列表
+            payload = ({}, {})
         self._signals.finished.emit(payload)
 
 
@@ -495,6 +511,24 @@ class SystemWorktreePage(QWidget):
         self._repo_info = repo_info
         self._branches = list(branches)
         self._mount_section(repo_info, main_root, workdir, project, branches)
+        # 先渲染行，下一拍再后台读行内说明/创建者（首次打开少一路 git 子进程）
+        QTimer.singleShot(0, lambda r=request_id, root=main_root: self._schedule_meta_load(r, root))
+
+    def _schedule_meta_load(self, request_id: int, main_root: str):
+        if request_id != self._request_id or self._section is None:
+            return
+        signals = _MetaLoadSignals()
+        signals.finished.connect(lambda meta, r=request_id: self._on_meta_loaded(r, meta))
+        job = _MetaLoadJob(main_root, signals)
+        self._meta_signals = signals
+        self._meta_job = job
+        _PAGE_POOL.start(job)
+
+    def _on_meta_loaded(self, request_id: int, meta):
+        if request_id != self._request_id or self._section is None:
+            return
+        descriptions, creators = meta or ({}, {})
+        self._section.apply_worktree_meta(descriptions, creators)
 
     def _mount_section(self, repo_info, main_root: str, workdir: str, project: str, branches: list):
         """挂载工作树 section（旧实例同帧替换：新先插入、旧再 deleteLater，无空白帧）"""

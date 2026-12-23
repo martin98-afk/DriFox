@@ -772,7 +772,15 @@ def _ensure_pressure_timer():
 
 
 def _warmup_qt_renderer_if_enabled() -> None:
-    """仅纯 Qt 渲染器通道预热（WebEngine 通道不建这些控件）。"""
+    """启动空闲预热：头像字体（所有通道）+ 纯 Qt 渲染器控件（仅该通道，WebEngine 不建）。"""
+    # 个人账号行字母头像的字体/度量缓存与渲染通道无关，启动空闲期统一预热一次
+    # （构造期已预热；此处覆盖未构造侧栏或字号变化后的场景，命中缓存几乎零成本）
+    try:
+        from app.widgets.cards.settings.personal_account_row import warmup_avatar_text
+
+        warmup_avatar_text()
+    except Exception:  # noqa: BLE001 - 预热失败不影响功能
+        logger.debug("[MainWidget] 头像字体预热失败", exc_info=True)
     try:
         from app.widgets.card_render_core import _qt_renderer_enabled
 
@@ -783,6 +791,91 @@ def _warmup_qt_renderer_if_enabled() -> None:
         warmup_qt_renderer()
     except Exception:  # noqa: BLE001 - 预热失败不影响功能
         logger.debug("[MainWidget] Qt 渲染器预热失败", exc_info=True)
+
+
+# ── 临时页归属：psutil 首次调用后台预热 ─────────────────────────
+# macOS 首次 psutil.Process(...).create_time() 会冷初始化解进程信息（实测
+# 55~156ms，栈 psutil._psosx._get_kinfo_proc），不得在 UI 线程调用。
+_self_create_time: float | None = None
+_self_create_time_lock = threading.Lock()
+_temp_owner_pending_windows: set[str] = set()
+_temp_owner_write_lock = threading.Lock()
+_temp_owner_warmup_thread: threading.Thread | None = None
+# 本进程正在使用/刚创建临时页目录的窗口 id：启动清扫后台并发时保护
+_live_temp_window_ids: set[str] = set()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """同目录临时文件 + os.replace 原子替换（防并发读方读到半写 json）；失败清理临时文件。"""
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _prepare_temp_owner_create_time(window_id: str) -> float | None:
+    """返回已缓存的进程启动时间；未就绪时登记 window_id 并启动后台预热。"""
+    global _temp_owner_warmup_thread
+    thread = None
+    with _self_create_time_lock:
+        value = _self_create_time
+        if value is None:
+            _temp_owner_pending_windows.add(window_id)
+            if _temp_owner_warmup_thread is None:
+                thread = threading.Thread(
+                    target=_fill_temp_owner_create_time,
+                    name="temp-owner-create-time",
+                    daemon=True,
+                )
+                _temp_owner_warmup_thread = thread
+    if thread is not None:
+        thread.start()
+    return value
+
+
+def _fill_temp_owner_create_time() -> None:
+    """后台线程：取本进程启动时间并回填待补写的归属文件（仅文件系统，不碰 Qt）。"""
+    global _self_create_time, _temp_owner_warmup_thread
+    try:
+        import psutil
+
+        value = float(psutil.Process(os.getpid()).create_time())
+    except Exception:
+        value = 0.0
+    with _self_create_time_lock:
+        _self_create_time = value
+        pending = list(_temp_owner_pending_windows)
+        _temp_owner_pending_windows.clear()
+        _temp_owner_warmup_thread = None
+    if not pending or value <= 0.0:
+        return
+    try:
+        import json
+
+        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        with _temp_owner_write_lock:
+            for window_id in pending:
+                path = owner_dir / f"{window_id}.json"
+                if not path.is_file():
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if int(data.get("pid") or 0) != os.getpid():
+                    continue
+                data["create_time"] = value
+                _atomic_write_text(path, json.dumps(data))
+    except Exception:
+        pass
+
 
 class _CtxUsageSnapshotTask(QRunnable):
     """上下文占用快照后台任务（A 优化）：快照计算移出主线程。
@@ -1837,7 +1930,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except Exception:
                     pass
             # 启动清扫：删除上次崩溃残留的临时页目录（此刻无存活临时页，全删安全）
-            cls._cleanup_orphan_temp_pages()
+            # 清扫要调 psutil 判活，首次调用阻塞 55~156ms，放后台线程避免卡首窗；
+            # skip_ids 保护本窗口随后可能创建的临时页目录不被并发清扫误删。
+            threading.Thread(
+                target=cls._cleanup_orphan_temp_pages,
+                kwargs={"skip_ids": {str(self._window_id)}},
+                name="temp-page-cleanup",
+                daemon=True,
+            ).start()
 
         # 设置文件操作记录的会话上下文
         if self.backend.tool_executor:
@@ -3402,6 +3502,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if hasattr(self, "_project_label"):
             self._project_label.setText(resolved_project)
         self._current_session_id = session.session_id
+        self._store_window_model_for_session(session)
 
         try:
             self.backend.bind_ui_session(session.session_id, session)
@@ -5551,14 +5652,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:  # noqa: BLE001
             session = None
         # 清会话 metadata 团队身份并落库（避免切回/重载又被当团队成员）
-        if session is not None:
-            try:
-                from app.core.team.team_manager import set_session_team_meta
-
-                set_session_team_meta(session, run_id="")
-                self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_handle_team_leave] 清除会话团队身份失败: {e}")
+        self._clear_session_team_identity(member_id, session=session)
 
         # 1) 先停 watcher（避免随后 rmtree 邮箱目录与监听竞态）再离开团队
         self._stop_team_watcher()
@@ -5593,6 +5687,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 6) 恢复模型选择按钮的 tooltip（离开团队后不再显示 agent 信息）
         self._update_model_selector_btn()
+        # 7) 立即刷新共享团队抽屉（批量解散/事件未及主线程时也保证 UI 同步收掉）
+        try:
+            host = TabManagerWindow.get_instance()
+            if host is not None and host.get_current_window() is self:
+                host._sync_team_tray()
+        except Exception:  # noqa: BLE001
+            pass
 
         if not silent:
             InfoBar.info(
@@ -5977,6 +6078,124 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.debug(f"[team] 模型档案解析失败 profile={profile_id}: {exc}")
             return ""
 
+    def _resolve_model_selection_query(self, query: str) -> Optional[tuple]:
+        """把「服务商:模型名」/「服务商」/「模型名」解析成 (config_id, model_name)。
+
+        模型档案（model_profile）与团队构建继承共用；解析不到返回 None。
+        """
+        q = str(query or "").strip()
+        valid = getattr(self, "_valid_configs", None) or {}
+        if not q or not isinstance(valid, dict) or not valid:
+            return None
+        if ":" in q:
+            provider, model_q = q.split(":", 1)
+            provider, model_q = provider.strip(), model_q.strip()
+            cid = self._resolve_service_provider(provider)
+            if cid:
+                if not model_q:
+                    default_model = str((valid.get(cid) or {}).get("模型名称", "") or "")
+                    return (cid, default_model) if default_model else None
+                matched = self._fuzzy_match_model_name(
+                    cid, model_q.lower(), lambda: self._get_model_list_for_provider(cid)
+                )
+                return (cid, matched or model_q)
+        cid = self._resolve_service_provider(q)
+        if cid:
+            default_model = str((valid.get(cid) or {}).get("模型名称", "") or "")
+            if default_model:
+                return (cid, default_model)
+        try:
+            target = self._resolve_history_model_target(q)
+        except Exception:  # noqa: BLE001
+            target = None
+        if target:
+            return target
+        cur = str(getattr(self, "_current_provider_name", "") or "")
+        if cur in valid:
+            try:
+                matched = self._fuzzy_match_model_name(
+                    cur, q.lower(), lambda: self._get_model_list_for_provider(cur)
+                )
+            except Exception:  # noqa: BLE001
+                matched = None
+            if matched:
+                return (cur, matched)
+        return None
+
+    def _team_member_model_selection(self, model_profile: str = "") -> Optional[tuple]:
+        """为团队新成员解析独立模型选择 (config_id, model_name)。
+
+        优先级：model_profile 指定的模型档案 → 继承构建者当前选中的模型。
+        解析不到返回 None（由调用方跳过，不写半截元数据）。
+        """
+        profile = str(model_profile or "").strip().lower()
+        if profile:
+            try:
+                model_str = self._team_model_for_profile(profile)
+            except Exception:  # noqa: BLE001
+                model_str = ""
+            target = self._resolve_model_selection_query(model_str) if model_str else None
+            if target:
+                return target
+        cid = str(getattr(self, "_current_provider_name", "") or "")
+        model = str(getattr(self, "_current_model_name", "") or "")
+        valid = getattr(self, "_valid_configs", None) or {}
+        if cid and not model and isinstance(valid, dict):
+            model = str((valid.get(cid) or {}).get("模型名称", "") or "")
+        if cid and model:
+            return (cid, model)
+        return None
+
+    def _store_team_member_model_selection(self, session, model_profile: str = "") -> None:
+        """把成员会话的独立模型选择写入 session.metadata["model"]。
+
+        成员会话共享窗口级模型选择时，切换成员会互相沿用上一个成员的模型；
+        建成员时落定自己的 metadata["model"] 后，切成员/切回普通会话各自恢复。
+        """
+        target = self._team_member_model_selection(model_profile)
+        if not target or session is None:
+            return
+        cid, model_name = target
+        valid = getattr(self, "_valid_configs", None) or {}
+        info = valid.get(cid) if isinstance(valid, dict) else {}
+        provider_name = str((info or {}).get("provider_name", "") or "")
+        meta = getattr(session, "metadata", None)
+        if not isinstance(meta, dict):
+            meta = {}
+            session.metadata = meta
+        meta["model"] = {
+            "config_id": cid,
+            "model_name": model_name,
+            "provider_name": provider_name,
+        }
+
+    def _store_window_model_for_session(self, session) -> None:
+        """把窗口当前模型选择写入会话 metadata["model"]（已有则保留）。
+
+        普通会话（「当前智能体」）与各团队成员会话都各自持有模型选择，
+        切换时按 metadata["model"] 恢复，不再共享窗口当前模型。
+        """
+        if session is None:
+            return
+        meta = getattr(session, "metadata", None)
+        if isinstance(meta, dict):
+            cur = meta.get("model")
+            if isinstance(cur, dict) and str(cur.get("model_name") or ""):
+                return
+        cid = str(getattr(self, "_current_provider_name", "") or "")
+        model = str(getattr(self, "_current_model_name", "") or "")
+        valid = getattr(self, "_valid_configs", None) or {}
+        if cid and not model and isinstance(valid, dict):
+            model = str((valid.get(cid) or {}).get("模型名称", "") or "")
+        if not cid or not model:
+            return
+        info = valid.get(cid) if isinstance(valid, dict) else {}
+        provider_name = str((info or {}).get("provider_name", "") or "")
+        if not isinstance(meta, dict):
+            meta = {}
+            session.metadata = meta
+        meta["model"] = {"config_id": cid, "model_name": model, "provider_name": provider_name}
+
     def _team_current_session_id(self) -> str:
         """当前 UI 绑定会话 id（空串=无）。"""
         return _mw_team_current_session_id(self)
@@ -6034,6 +6253,102 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[team] 会话团队身份落库失败: {e}")
 
+    def _clear_session_team_identity(self, session_id: str, session=None) -> None:
+        """清除一个会话的团队身份（会话 metadata + 历史库 team 列）。
+
+        会话对象不在内存（后台未加载成员 / 解散批量清理）时也要把 DB 记录里的
+        team_run_id/agent_name/metadata.team 清空——否则历史侧栏仍把它当团队成员，
+        重新打开/发消息时 `_sync_team_markers_from_record` 会把它又拉回团队。
+        """
+        sid = str(session_id or "")
+        if not sid:
+            return
+        from app.core.team.team_manager import set_session_team_meta
+
+        if session is None:
+            try:
+                backend = getattr(self, "backend", None)
+                if backend is not None:
+                    session = backend.get_current_session(sid)
+            except Exception:  # noqa: BLE001
+                session = None
+        if session is None:
+            try:
+                sm = getattr(self, "session_manager", None)
+                cur = sm.get_current_session() if sm is not None else None
+                if cur is not None and str(getattr(cur, "session_id", "") or "") == sid:
+                    session = cur
+            except Exception:  # noqa: BLE001
+                session = None
+        if session is not None:
+            try:
+                set_session_team_meta(session, run_id="")
+            except Exception:  # noqa: BLE001
+                pass
+            self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
+            return
+        try:
+            hm = getattr(self, "history_manager", None)
+            if hm is None:
+                return
+            rec = hm.get_session_by_session_id(sid, cache_messages=False)
+            if not rec:
+                return
+            meta = dict(rec.get("metadata") or {})
+            meta.pop("team", None)
+            meta.pop("agent", None)
+            messages = list(rec.get("messages") or [])
+            updated = hm.update_session_by_id(
+                sid,
+                messages,
+                team_run_id="",
+                team_name="",
+                agent_name="",
+                metadata=meta,
+            )
+            if not updated:
+                hm.save_session(
+                    messages,
+                    title=str(rec.get("title") or rec.get("name") or ""),
+                    session_id=sid,
+                    project=str(rec.get("project") or "默认项目"),
+                    team_run_id="",
+                    team_name="",
+                    agent_name="",
+                    metadata=meta,
+                    allow_empty=True,
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[team] 清除会话团队身份失败 {sid[:8]}: {e}")
+
+    def _forget_archived_team_members(self, session_ids) -> None:
+        """归档成功后把已归档会话从 TeamManager 成员表移除（归档 = 不再算团队成员）。"""
+        try:
+            tm = self._get_team_manager()
+        except Exception:  # noqa: BLE001
+            return
+        removed = False
+        for sid in session_ids or ():
+            sid_s = str(sid or "")
+            if not sid_s:
+                continue
+            try:
+                if tm.is_team_member(sid_s):
+                    tm.leave_team(sid_s)
+                    removed = True
+            except Exception:  # noqa: BLE001
+                pass
+        if not removed:
+            return
+        try:
+            self._sync_active_windows_to_team_manager()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._rearm_team_watcher()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _create_team_member_session(
         self,
         agent_name: str,
@@ -6042,6 +6357,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         team_label: str = "",
         team_name: str = "",
         model_profile: str = "",
+        model_selection: Optional[dict] = None,
         is_leader: bool = False,
         initial_messages=None,
         title: str = "",
@@ -6076,6 +6392,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     session.metadata["team_model_profile"] = str(model_profile)
                 except Exception:
                     pass
+            # 独立模型选择：成员会话各自记住自己的模型（切换成员/切回普通会话
+            # 时按 metadata["model"] 恢复，不再共享窗口当前模型）
+            try:
+                if isinstance(model_selection, dict) and model_selection.get("model_name"):
+                    meta = getattr(session, "metadata", None)
+                    if not isinstance(meta, dict):
+                        meta = {}
+                        session.metadata = meta
+                    meta["model"] = {
+                        "config_id": str(model_selection.get("config_id") or ""),
+                        "model_name": str(model_selection.get("model_name") or ""),
+                        "provider_name": str(model_selection.get("provider_name") or ""),
+                    }
+                else:
+                    self._store_team_member_model_selection(session, model_profile)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[team] 成员模型选择写入失败 {agent_name}: {exc}")
             # 团队级工作目录/项目：写进会话 metadata/归属，切回该会话时按会话解析
             try:
                 team_wd = tm.get_team_workdir(run_id) if run_id else ""
@@ -6350,11 +6683,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         old_ids = [m["window_id"] for m in members if m.get("window_id")]
-        old_roles = [
-            (str(m.get("agent_name") or "").strip(), str(m.get("model_profile") or "").strip())
-            for m in members
-            if m.get("window_id")
-        ]
+        old_roles = []
+        for m in members:
+            mid = m.get("window_id")
+            if not mid:
+                continue
+            model_sel = None
+            try:
+                rec = self.history_manager.get_session_by_session_id(mid) if self.history_manager else None
+                md = (rec or {}).get("metadata") if isinstance(rec, dict) else None
+                if isinstance(md, dict) and isinstance(md.get("model"), dict):
+                    model_sel = md["model"]
+            except Exception:  # noqa: BLE001
+                model_sel = None
+            old_roles.append(
+                (str(m.get("agent_name") or "").strip(), str(m.get("model_profile") or "").strip(), model_sel)
+            )
         team_label = ""
         try:
             team_label = (tm_mgr.get_template_for_run_id(previous_run) or {}).get("name") or ""
@@ -6378,7 +6722,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.warning(f"[_handle_team_new_task] 旧成员会话离队失败 {str(mid)[:8]}: {e}")
         created = []
         leader_assigned = False
-        for role, profile in old_roles:
+        for role, profile, model_sel in old_roles:
             if not role:
                 continue
             is_leader = (not leader_assigned) and role == "leader"
@@ -6389,6 +6733,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 run_id=new_run_id,
                 team_label=team_label,
                 model_profile=profile,
+                model_selection=model_sel,
                 is_leader=is_leader,
             )
             if session is not None:
@@ -8248,13 +8593,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         meta = getattr(session, "metadata", None) or {}
         m = meta.get("model") if isinstance(meta, dict) else None
-        if not isinstance(m, dict):
+        model_name = str(m.get("model_name") or "") if isinstance(m, dict) else ""
+        if not model_name:
+            # 成员会话未写 metadata["model"]（旧数据/外部恢复）：按模型档案兜底
+            profile = str(meta.get("team_model_profile") or "") if isinstance(meta, dict) else ""
+            if profile:
+                try:
+                    model_str = self._team_model_for_profile(profile)
+                except Exception:  # noqa: BLE001
+                    model_str = ""
+                if model_str:
+                    valid = getattr(self, "_valid_configs", None) or {}
+                    if not valid:
+                        provider_hint, model_hint = (
+                            (p.strip(), m.strip()) if ":" in model_str else ("", model_str.strip())
+                        )
+                        self._pending_model_restore = (model_hint, provider_hint, "")
+                        return
+                    try:
+                        target = self._resolve_model_selection_query(model_str)
+                    except Exception:  # noqa: BLE001
+                        target = None
+                    if target and target != (self._current_provider_name, self._current_model_name):
+                        self._current_provider_name, self._current_model_name = target
+                        self._user_manually_selected_model = True
+                        self._update_model_selector_btn()
+                        self._refresh_context_usage_indicator()
             return
-        model_name = str(m.get("model_name") or "")
         config_id = str(m.get("config_id") or "")
         provider_hint = str(m.get("provider_name") or "")
-        if not model_name:
-            return
         if not self._valid_configs:
             # 启动早期配置晚于会话显示就绪：暂存待 _load_model_configs 补恢复
             self._pending_model_restore = (model_name, provider_hint, config_id)
@@ -9972,11 +10339,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if is_leader:
                 leader_assigned = True
             try:
+                old_meta = old.get("metadata") if isinstance(old, dict) else None
+                old_model = old_meta.get("model") if isinstance(old_meta, dict) else None
                 session = self._create_team_member_session(
                     agent_name,
                     run_id=new_run_id,
                     team_label=team_display_name,
                     model_profile=model_profile,
+                    model_selection=old_model if isinstance(old_model, dict) else None,
                     is_leader=is_leader,
                     initial_messages=messages or None,
                     title=title,
@@ -12775,6 +13145,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.warning(f"[UnifiedSession] 新建会话绑定 UI 失败: {exc}")
         # 普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
         self._restore_normal_session_context()
+        self._store_window_model_for_session(session)
         if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
             host._sync_team_tray()
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
@@ -17952,6 +18323,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._batch_cards = []
         new_state = create_new_session_state(self.session_manager, self.backend.chat_engine)
         init_new_session_after_archive(self, new_state, self.backend, self._clear_chat_area, self._show_initial_welcome)
+        # 归档/删除的是团队成员会话时，新会话必须是普通会话：清窗口团队投影、
+        # 恢复用户权限与默认智能体（否则残留标记会在下一条消息保存时把新会话
+        # 写成旧团队成员）。
+        self._restore_normal_session_context()
+        try:
+            self._store_window_model_for_session(self.session_manager.get_current_session())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            host = TabManagerWindow.get_instance()
+            if host is not None and host.get_current_window() is self:
+                host._sync_team_tray()
+        except Exception:  # noqa: BLE001
+            pass
         self._restore_input_draft_for_session(self._current_session_id)
         self._sync_dialog_title()
 
@@ -17986,6 +18371,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self.backend.file_recorder.clear_session(session_id)
                 logger.info(f"[FileRecorder] 已清理归档会话的文件操作记录: {session_id}")
             self._drop_session_workspace_states(archived_ids)
+            self._forget_archived_team_members(archived_ids)
             if archived_current and self._current_session_id == session_id:
                 self._reset_after_chat_removal()
             self._notify_history_data_changed()
@@ -18039,6 +18425,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             count = len(archived_ids)
             self._drop_session_workspace_states(archived_ids)
+            self._forget_archived_team_members(archived_ids)
             if archived_current and count > 0:
                 # 复用 create_new_session_state + init_new_session_after_archive
                 new_state = create_new_session_state(old_session_manager, old_chat_engine)
@@ -18049,6 +18436,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._clear_chat_area,
                     self._show_initial_welcome,
                 )
+                # 归档当前团队后新建的是普通会话：必须清窗口团队投影并恢复
+                # 用户权限/默认智能体（否则残留标记会把新会话的下一条消息
+                # 写成旧团队成员）。
+                self._restore_normal_session_context()
+                try:
+                    self._store_window_model_for_session(self.session_manager.get_current_session())
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    host = TabManagerWindow.get_instance()
+                    if host is not None and host.get_current_window() is self:
+                        host._sync_team_tray()
+                except Exception:  # noqa: BLE001
+                    pass
                 self._restore_input_draft_for_session(self._current_session_id)
 
             # 会话数据变更统一通知：刷新历史面板（团队合并条目消失 / 成员卡片移除）
@@ -18489,13 +18890,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         def read():
             # 历史列表只持元数据；完整记录由此次打开持有，工具参数和思考一并恢复。
             record = history.get_session_by_session_id(session_id, cache_messages=False)
-            if not record or not record.get("messages"):
-                # 只实现基础存储契约的插件通过 get 提供完整记录。
-                record = get_session_storage().get(session_id)
-                if not record or not record.get("messages"):
-                    return None
+            if record is None or (not record.get("messages") and record.get("_messages_released")):
+                # 只实现基础存储契约的插件通过 get 提供完整记录；内存态已释放
+                # 消息体的记录也回存储补读。真正 0 条消息的会话（如团队新成员）
+                # 保留 record 继续加载，否则点成员会静默不切换。
+                fallback = get_session_storage().get(session_id)
+                if fallback is not None:
+                    record = fallback
+            if record is None:
+                return None
             metadata = {**session_record, **record}
-            messages = metadata.pop("messages")
+            messages = metadata.pop("messages", None) or []
             title = metadata.get("title") or metadata.get("name") or "历史对话"
             restored = create_session_from_record(metadata, messages, title)
             from app.widgets.ui_helpers import prepare_history_display
@@ -24714,16 +25119,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             tm.leave_team(sid, save_now=save_now)
         except Exception:  # noqa: BLE001
             pass
-        try:
-            backend = getattr(self, "backend", None)
-            session = backend.get_current_session(sid) if backend is not None else None
-            if session is not None:
-                from app.core.team.team_manager import set_session_team_meta
-
-                set_session_team_meta(session, run_id="")
-                self._persist_session_team_meta(session, run_id="", team_name="", agent_name="")
-        except Exception:  # noqa: BLE001
-            pass
+        # 会话对象可能不在内存（后台未加载成员）——统一走 DB 记录清理
+        self._clear_session_team_identity(sid)
         try:
             self._sync_active_windows_to_team_manager()
         except Exception:  # noqa: BLE001
@@ -28361,9 +28758,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         - 每次同步刷新归属文件（pid + 进程启动时间），供跨进程清扫判活
         """
         try:
-            temp_dir = str(get_app_data_dir() / "tmp-sessions" / str(self._window_id))
+            window_id = str(self._window_id)
+            # mkdir 前先登记：后台启动清扫并发枚举时不得清掉本进程刚建的目录
+            _live_temp_window_ids.add(window_id)
+            temp_dir = str(get_app_data_dir() / "tmp-sessions" / window_id)
             os.makedirs(temp_dir, exist_ok=True)
-            self._write_temp_owner(str(self._window_id))
+            self._write_temp_owner(window_id)
             if self.backend and self.backend.tool_executor:
                 self.backend.tool_executor.set_workdir(temp_dir)
             return temp_dir
@@ -28383,23 +28783,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         单实例开关默认关闭，多开/调试时另一进程的首窗清扫会遍历
         tmp-sessions —— 没有归属信息就只能盲删，正在用的临时页目录
         会被清空。psutil 不可用时 create_time 记 0（仅按 pid 判活）。
+
+        UI 线程只先落 pid（psutil 首次调用阻塞 55~156ms）；create_time 未就绪时
+        由后台线程算好后回填（见 _fill_temp_owner_create_time）。
         """
         try:
             import json
             import time
 
             pid = os.getpid()
-            create_time = 0.0
-            try:
-                import psutil
-
-                create_time = float(psutil.Process(pid).create_time())
-            except Exception:
-                create_time = 0.0
             owner_dir = cls._temp_owner_dir()
             owner_dir.mkdir(parents=True, exist_ok=True)
-            payload = {"pid": pid, "create_time": create_time, "ts": time.time()}
-            (owner_dir / f"{window_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+            with _temp_owner_write_lock:
+                create_time = _prepare_temp_owner_create_time(window_id)
+                payload = {
+                    "pid": pid,
+                    "create_time": float(create_time or 0.0),
+                    "ts": time.time(),
+                }
+                _atomic_write_text(owner_dir / f"{window_id}.json", json.dumps(payload))
         except Exception as e:
             logger.warning(f"[MainWidget] 写临时页归属文件失败: {e}")
 
@@ -28483,14 +28885,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
 
     @staticmethod
-    def _cleanup_orphan_temp_pages():
+    def _cleanup_orphan_temp_pages(skip_ids: set[str] | None = None):
         """启动清扫：删除归属进程已死的临时页残留目录
 
         临时页目录本应随窗口关闭删除；崩溃/强杀会残留。归属文件
         （.owners/<window_id>.json）记录的进程仍存活时跳过：单实例默认
         关闭，另一个实例启动时不得清空本实例正在用的临时工作目录。
+        skip_ids: 调用方进程自己的窗口 id（后台清扫与本进程新建临时页并发时保护）；
+        本进程已登记的临时页窗口（_live_temp_window_ids）自动并入跳过集合。
         """
         try:
+            skip = set(skip_ids or ())
+            skip.update(_live_temp_window_ids)
             base = get_app_data_dir() / "tmp-sessions"
             if not base.is_dir():
                 return
@@ -28500,7 +28906,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             for child in list(base.iterdir()):
                 if not child.is_dir() or child.name == ".owners":
                     continue
-                if OpenAIChatToolWindow._temp_owner_alive(child.name):
+                if child.name in skip or OpenAIChatToolWindow._temp_owner_alive(child.name):
                     kept += 1
                     continue
                 if OpenAIChatToolWindow._rmtree_force(child):

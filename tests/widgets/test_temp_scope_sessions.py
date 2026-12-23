@@ -163,6 +163,165 @@ class TestTempPageCleanup:
         monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
         OpenAIChatToolWindow._cleanup_orphan_temp_pages()
 
+    def test_cleanup_skips_ids_from_current_process(self, tmp_path, monkeypatch):
+        """后台清扫并发时，本进程窗口 id 对应的新目录不得被清掉"""
+        base = tmp_path / "tmp-sessions"
+        active = base / "win_active"
+        active.mkdir(parents=True)
+        (active / "keep.txt").write_text("活跃", encoding="utf-8")
+        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        OpenAIChatToolWindow._cleanup_orphan_temp_pages(skip_ids={"win_active"})
+        assert (active / "keep.txt").is_file()
+
+    def test_cleanup_skips_live_temp_window_ids(self, tmp_path, monkeypatch):
+        """本进程已登记的临时页窗口（_live_temp_window_ids）自动并入跳过"""
+        import app.main_widget as mw
+
+        base = tmp_path / "tmp-sessions"
+        active = base / "win_live"
+        active.mkdir(parents=True)
+        (active / "keep.txt").write_text("刚建", encoding="utf-8")
+        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr(mw, "_live_temp_window_ids", {"win_live"})
+        OpenAIChatToolWindow._cleanup_orphan_temp_pages()
+        assert (active / "keep.txt").is_file()
+
+    def test_startup_cleanup_dispatched_to_background_thread(self):
+        """首窗启动清扫必须经后台线程执行，不得在 UI 线程同步调 psutil"""
+        src = (_REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
+                init = _get_method(node, "__init__")
+                body = ast.unparse(init)
+                assert "threading.Thread" in body
+                assert "temp-page-cleanup" in body
+                assert "cls._cleanup_orphan_temp_pages()" not in body
+                return
+        raise AssertionError("未找到 OpenAIChatToolWindow")
+
+
+class TestTempOwnerPsutilOffUiThread:
+    """psutil 首次调用（macOS 冷初始化 55~156ms）必须离开 UI 线程"""
+
+    @pytest.fixture
+    def owner_state(self, tmp_path, monkeypatch):
+        import app.main_widget as mw
+
+        monkeypatch.setattr(mw, "get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr(mw, "_self_create_time", None)
+        monkeypatch.setattr(mw, "_temp_owner_pending_windows", set())
+        monkeypatch.setattr(mw, "_temp_owner_warmup_thread", None)
+        return mw
+
+    def test_write_temp_owner_does_not_block_on_psutil(self, owner_state, monkeypatch):
+        import threading
+        import time
+
+        mw = owner_state
+        gate = threading.Event()
+        started = threading.Event()
+
+        def slow_fill():
+            started.set()
+            gate.wait(2.0)
+
+        monkeypatch.setattr(mw, "_fill_temp_owner_create_time", slow_fill)
+        t0 = time.perf_counter()
+        OpenAIChatToolWindow._write_temp_owner("win_async")
+        elapsed = time.perf_counter() - t0
+        try:
+            assert elapsed < 0.2, f"UI 线程等待了后台预热: {elapsed:.2f}s"
+            data = json.loads(
+                (OpenAIChatToolWindow._temp_owner_dir() / "win_async.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert int(data["pid"]) == os.getpid()
+            assert float(data["create_time"]) == 0.0
+            assert started.wait(1.0), "未启动后台预热线程"
+        finally:
+            gate.set()
+        for t in threading.enumerate():
+            if t.name == "temp-owner-create-time":
+                t.join(1.0)
+
+    def test_write_temp_owner_uses_cached_create_time(self, owner_state):
+        mw = owner_state
+        mw._self_create_time = 4321.5
+        OpenAIChatToolWindow._write_temp_owner("win_cached")
+        data = json.loads(
+            (OpenAIChatToolWindow._temp_owner_dir() / "win_cached.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert float(data["create_time"]) == 4321.5
+        assert mw._temp_owner_warmup_thread is None, "已有缓存时不应再起预热线程"
+
+    def test_write_temp_owner_atomic_no_tmp_left(self, owner_state):
+        """owner json 原子写：文件完整且不残留同目录 tmp"""
+        mw = owner_state
+        mw._self_create_time = 123.0
+        OpenAIChatToolWindow._write_temp_owner("win_atomic")
+        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        data = json.loads((owner_dir / "win_atomic.json").read_text(encoding="utf-8"))
+        assert int(data["pid"]) == os.getpid()
+        assert float(data["create_time"]) == 123.0
+        assert sorted(p.name for p in owner_dir.iterdir()) == ["win_atomic.json"]
+
+    def test_atomic_write_cleans_tmp_on_replace_failure(self, owner_state, monkeypatch):
+        """os.replace 失败：清理临时文件，旧 owner 文件保持完整不被半写"""
+        mw = owner_state
+        mw._self_create_time = 123.0
+        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        owner_dir.mkdir(parents=True, exist_ok=True)
+        target = owner_dir / "win_fail.json"
+        target.write_text('{"pid": 1}', encoding="utf-8")
+
+        def boom(src, dst):
+            raise OSError("replace failed")
+
+        monkeypatch.setattr(mw.os, "replace", boom)
+        OpenAIChatToolWindow._write_temp_owner("win_fail")
+        assert target.read_text(encoding="utf-8") == '{"pid": 1}'
+        assert sorted(p.name for p in owner_dir.iterdir()) == ["win_fail.json"]
+
+    def test_ensure_temp_page_workdir_registers_live_id(self, tmp_path, monkeypatch):
+        """建临时页目录时登记 live id（供并发清扫跳过）"""
+        import app.main_widget as mw
+
+        monkeypatch.setattr("app.main_widget.get_app_data_dir", lambda: tmp_path)
+        monkeypatch.setattr(mw, "_live_temp_window_ids", set())
+        monkeypatch.setattr(mw, "_self_create_time", 123.0)
+        win = _make_bare_window(_window_id="win_reg", backend=MagicMock())
+        temp_dir = win._ensure_temp_page_workdir()
+        assert temp_dir and "win_reg" in mw._live_temp_window_ids
+        assert (tmp_path / "tmp-sessions" / "win_reg").is_dir()
+
+    def test_background_fill_backfills_owner_file(self, owner_state, monkeypatch):
+        import types
+
+        mw = owner_state
+        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        owner_dir.mkdir(parents=True, exist_ok=True)
+        path = owner_dir / "win_fill.json"
+        path.write_text(
+            json.dumps({"pid": os.getpid(), "create_time": 0.0, "ts": 1.0}),
+            encoding="utf-8",
+        )
+        mw._temp_owner_pending_windows.add("win_fill")
+        fake = types.SimpleNamespace(
+            Process=lambda pid: types.SimpleNamespace(create_time=lambda: 9876.5)
+        )
+        monkeypatch.setitem(sys.modules, "psutil", fake)
+        mw._fill_temp_owner_create_time()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["create_time"] == 9876.5
+        assert int(data["pid"]) == os.getpid()
+        assert mw._self_create_time == 9876.5
+        assert mw._temp_owner_pending_windows == set()
+        assert sorted(p.name for p in owner_dir.iterdir()) == ["win_fill.json"], "回填原子写残留 tmp"
+
 
 # ═══════════════════════════════════════════════════════════════
 # 3 + 4. _sync_working_directory 在 temp 页指向 tmp 目录且跨会话/项目保留

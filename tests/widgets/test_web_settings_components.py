@@ -623,6 +623,60 @@ class TestSkillsPage:
         card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
         assert "error" in card._skill_file("demo", "../outside.txt")
 
+    def test_skill_files_prunes_hidden_and_pycache(self, tmp_path):
+        """隐藏目录/文件与 __pycache__ 不进入清单（os.walk 剪枝）"""
+        (tmp_path / "SKILL.md").write_text("# x", encoding="utf-8")
+        (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+        (tmp_path / ".secret").write_text("x", encoding="utf-8")
+        for hidden in (".git", "__pycache__"):
+            sub = tmp_path / hidden
+            sub.mkdir()
+            (sub / "junk.txt").write_text("junk", encoding="utf-8")
+        sub = tmp_path / "refs"
+        sub.mkdir()
+        (sub / "doc.md").write_text("doc", encoding="utf-8")
+        card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
+        files = card._skill_detail("demo")["files"]
+        paths = {f["path"] for f in files}
+        assert paths == {"SKILL.md", "notes.txt", "refs/doc.md"}
+
+    def test_skill_files_cache_hit_and_root_mtime_invalidation(self, tmp_path):
+        """重复打开同一技能命中缓存（同一对象）；根目录变更后重扫"""
+        (tmp_path / "SKILL.md").write_text("# x", encoding="utf-8")
+        (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+        card = self._card([{"name": "demo", "description": "", "path": str(tmp_path)}])
+        first = card._skill_files(tmp_path)
+        second = card._skill_files(tmp_path)
+        assert second is first, "同目录重复扫描应命中 5s 缓存"
+        (tmp_path / "b.txt").write_text("b", encoding="utf-8")
+        third = card._skill_files(tmp_path)
+        assert third is not first
+        assert {f["path"] for f in third} == {"SKILL.md", "a.txt", "b.txt"}
+
+    def test_skill_detail_1000_files_under_50ms(self, tmp_path):
+        """1000 文件技能目录：冷扫描（同步段即主线程最大阻塞）保持 <50ms"""
+        import time
+
+        (tmp_path / "SKILL.md").write_text("# demo\n\n正文", encoding="utf-8")
+        for d in range(100):
+            sub = tmp_path / f"dir{d:03d}"
+            sub.mkdir()
+            for f in range(10):
+                (sub / f"file{f}.txt").write_text("x" * 50, encoding="utf-8")
+        for hidden in (".git", "__pycache__"):
+            sub = tmp_path / hidden
+            sub.mkdir()
+            for f in range(200):
+                (sub / f"junk{f}.pyc").write_text("x" * 50, encoding="utf-8")
+        card = self._card([{"name": "demo", "description": "D", "path": str(tmp_path)}])
+        card._skill_detail("demo")  # 预热 markdown 渲染与导入，只测文件扫描主线程成本
+        card.__dict__["_skill_files_cache"] = {}
+        t0 = time.perf_counter()
+        detail = card._skill_detail("demo")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert len(detail["files"]) == 1000
+        assert elapsed_ms < 50.0, f"技能详情主线程阻塞超标: {elapsed_ms:.1f}ms"
+
 
 class TestWidthChangeHeight:
     """宽度变化后不得用旧宽度量出的高度撑控件（下方留白 + 桥回执被拖慢）。

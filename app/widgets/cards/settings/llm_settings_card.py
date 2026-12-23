@@ -2184,27 +2184,55 @@ class CapabilityActions:
 
         return pattern.sub(repl, html)
 
-    @staticmethod
-    def _skill_files(root) -> list:
-        """技能目录内文件清单（相对路径 + 字节数，最多 200 个）"""
-        files = []
+    def _skill_files(self, root) -> list:
+        """技能目录内文件清单（相对路径 + 字节数，最多 1000 个）
+
+        os.walk 剪枝隐藏目录/__pycache__（不再 rglob 全树后再过滤丢弃）；
+        按根目录 mtime + 5s TTL 缓存在实例上，重复点开同一技能不再重复扫盘。
+        """
+        import os
+        import time
+        from pathlib import Path
+
         try:
-            for path in sorted(root.rglob("*")):
-                if not path.is_file():
-                    continue
-                rel = path.relative_to(root)
-                if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
-                    continue
-                try:
-                    size = path.stat().st_size
-                except OSError:
-                    size = 0
-                files.append({"path": rel.as_posix(), "size": size})
+            root = Path(root)
+            try:
+                root_mtime = root.stat().st_mtime_ns
+            except OSError:
+                root_mtime = 0
+            now = time.monotonic()
+            cache = self.__dict__.setdefault("_skill_files_cache", {})
+            cached = cache.get(str(root))
+            if cached is not None and cached[0] == root_mtime and (now - cached[1]) < 5.0:
+                return cached[2]
+
+            files = []
+            for current, dirnames, filenames in os.walk(root, topdown=True):
+                # 原地剪枝：隐藏目录与 __pycache__ 不进入遍历（技能目录常带 .git/缓存）
+                dirnames[:] = sorted(
+                    d for d in dirnames if not d.startswith(".") and d != "__pycache__"
+                )
+                current_path = Path(current)
+                for filename in sorted(filenames):
+                    if filename.startswith("."):
+                        continue
+                    path = current_path / filename
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        size = 0
+                    files.append({"path": path.relative_to(root).as_posix(), "size": size})
+                    if len(files) >= 1000:
+                        break
                 if len(files) >= 1000:
                     break
+
+            if len(cache) >= 16:
+                cache.clear()
+            cache[str(root)] = (root_mtime, now, files)
+            return files
         except Exception:  # noqa: BLE001 - 目录不可读时返回空清单
-            pass
-        return files
+            return []
 
     def _refresh_skills_summary(self) -> None:
         section = self.__dict__.get("skillsWebSection")

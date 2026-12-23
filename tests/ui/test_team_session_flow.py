@@ -293,4 +293,88 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
+        ConversationService.get_instance()
+
+
+def test_team_switch_new_chat_click_member_and_archive_reset(ui_app, qtbot, tmp_path, monkeypatch):
+    """团队切换链路：新建会话不再 no-op、点 0 消息成员可切换、解散/归档清团队身份。"""
+    import app.widgets.common_dialogs as dialogs_mod
+    from app.core.team import team_manager as tm_mod
+
+    tm = ui_app["tm"]
+    mw = ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    tmgr = tm_mod.TeamManager.get_instance()
+    monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
+
+    from types import SimpleNamespace
+
+    _agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
+
+    try:
+        mw._create_new_session()
+        qtbot.wait(50)
+        mw._handle_team_load("default-team")
+        qtbot.wait(100)
+        run_id = tmgr.get_team_run_id()
+        by_agent = {m["agent_name"]: m["window_id"] for m in tmgr.get_members(run_id=run_id)}
+
+        # 1) 空成员会话上点「新建会话」不得 no-op（团队会话不是空白新建页）
+        assert tm._new_chat_is_noop(tm._single_view()) is False
+        mw._new_chat_action()
+        qtbot.wait(100)
+        assert mw._current_session_id != by_agent["leader"]
+        assert mw._team_agent_name == "" and mw._team_run_id == ""
+        assert mw._current_agent == "build"
+
+        # 2) 历史侧栏点 0 消息成员：必须切换并带上团队上下文
+        rows = mw.history_manager.get_history_list(merge_team=True)
+        team_row = next(r for r in rows if r.get("team_run_id") == run_id)
+        build_member = next(m for m in team_row["members"] if m["agent_name"] == "build")
+        mw._on_team_member_selected(build_member)
+        qtbot.wait(300)
+        assert mw._current_session_id == by_agent["build"], "点 0 消息成员应切换到该成员会话"
+        assert mw._team_agent_name == "build" and mw._team_run_id == run_id
+
+        # 3) 解散团队：后台未加载成员的 DB 记录也要清掉团队身份（否则「退不了」）
+        tm._on_team_close_requested(run_id)
+        qtbot.wait(300)
+        for ag, sid in by_agent.items():
+            rec = mw.history_manager.get_session_by_session_id(sid)
+            assert (rec or {}).get("team_run_id") == "", f"{ag} 离队后仍带 team_run_id"
+            assert ((rec or {}).get("metadata") or {}).get("team") is None, f"{ag} 离队后 metadata.team 残留"
+            assert not tmgr.is_team_member(sid)
+
+        # 4) 归档当前团队：新会话必须是普通会话，不再被旧团队标记污染
+        mw._handle_team_load("default-team")
+        qtbot.wait(100)
+        run2 = tmgr.get_team_run_id()
+        by2 = {m["agent_name"]: m["window_id"] for m in tmgr.get_members(run_id=run2)}
+        tm._bind_session(by2["review"])
+        qtbot.wait(100)
+        mw._on_team_archive_requested(run2)
+        qtbot.wait(600)
+        assert mw._team_agent_name == "" and mw._team_run_id == ""
+        assert mw._current_agent == "build"
+        cur = mw.session_manager.get_current_session()
+        assert mw._team_kwargs_for_session(cur) == {}
+    finally:
+        try:
+            mw._stop_team_watcher()
+        except Exception:
+            pass
+        try:
+            for m in list(tmgr.get_members() or []):
+                tmgr.leave_team(m.get("window_id", ""))
+        except Exception:
+            pass
+        tm_mod.TeamManager.reset_instance()
+        from app.core.conversation.service import ConversationService
+
         ConversationService.get_instance()

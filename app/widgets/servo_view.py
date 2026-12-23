@@ -125,19 +125,8 @@ def servo_host_path() -> Path | None:
 
 
 def _allow_shared_surfaces() -> bool:
-    # Windows 暂不使用共享纹理，统一走像素帧。
-    setting = os.getenv("DRIFOX_SERVO_SHARED_TEXTURE", "auto").lower()
-    return (
-        sys.platform in {"darwin", "linux"}
-        and (
-            (sys.platform == "darwin" and QGuiApplication.platformName() == "cocoa")
-            or (sys.platform == "linux" and QGuiApplication.platformName() in {"xcb", "wayland"})
-        )
-        and setting not in {"0", "off", "false"}
-        and os.getenv("DRIFOX_SERVO_GRAPHICS", "").lower() not in {"software", "warp"}
-        and os.getenv("QT_OPENGL", "").lower() != "software"
-        and not QCoreApplication.testAttribute(Qt.AA_UseSoftwareOpenGL)
-    )
+    # 共享纹理路径暂不使用，所有平台统一走像素帧。
+    return False
 
 
 def _frame_buffer_capacity(size: int, maximum: int) -> int:

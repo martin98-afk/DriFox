@@ -1037,3 +1037,101 @@ def test_apply_model_selection_matches_provider_field_without_map(qapp):
 
     assert fake_win._current_provider_name == "prov-2"
     assert fake_win._current_model_name == "claude-3.5"
+
+
+# ══════════════════════════════════════════════════════════
+# ⑩ 团队成员独立模型选择 / 离队清理
+# ══════════════════════════════════════════════════════════
+
+
+def test_create_team_member_session_stores_independent_model(qapp):
+    """建成员时把独立模型选择写进 metadata["model"]（继承构建者当前模型）。"""
+    inst, sess, backend, fake_tm = _make_create_host()
+    _make_builder_with_model(inst)
+    inst._create_team_member_session("build", run_id="run-ABC")
+    assert sess.metadata.get("model") == {
+        "config_id": "prov-1",
+        "model_name": "gpt-4o",
+        "provider_name": "Provider A",
+    }
+
+
+def test_create_team_member_session_model_profile_overrides_builder(qapp):
+    """成员带 model_profile → 档案模型覆盖构建者模型并落 metadata["model"]。"""
+    from unittest.mock import MagicMock
+
+    inst, sess, backend, fake_tm = _make_create_host()
+    _make_builder_with_model(inst)
+    inst._team_model_for_profile = MagicMock(return_value="Provider B:claude-3.5")
+    inst._create_team_member_session("review", run_id="run-ABC", model_profile="high")
+    model = sess.metadata.get("model") or {}
+    assert model.get("config_id") == "prov-2"
+    assert model.get("model_name") == "claude-3.5"
+    assert sess.metadata.get("team_model_profile") == "high"
+
+
+def test_follow_session_meta_model_restores_each_member_model(qapp):
+    """切换成员按各自 metadata["model"] 恢复窗口模型（互不覆盖）。"""
+    from unittest.mock import MagicMock
+
+    from app.core.conversation.chat_session import ChatSession
+
+    inst = _make_main_widget_instance()
+    _make_builder_with_model(inst)
+    inst._update_model_selector_btn = MagicMock()
+    inst._refresh_context_usage_indicator = MagicMock()
+
+    a = ChatSession()
+    a.metadata["model"] = {"config_id": "prov-1", "model_name": "gpt-4o", "provider_name": "Provider A"}
+    b = ChatSession()
+    b.metadata["model"] = {"config_id": "prov-2", "model_name": "claude-3.5", "provider_name": "Provider B"}
+
+    inst._follow_session_meta_model(b)
+    assert (inst._current_provider_name, inst._current_model_name) == ("prov-2", "claude-3.5")
+    inst._follow_session_meta_model(a)
+    assert (inst._current_provider_name, inst._current_model_name) == ("prov-1", "gpt-4o")
+
+
+def test_clear_session_team_identity_persists_without_session_object(qapp):
+    """后台未加载成员离队：无会话对象时也要把历史库 team 列/metadata.team 清掉。"""
+    from unittest.mock import MagicMock
+
+    inst = _make_main_widget_instance()
+    inst.backend = MagicMock()
+    inst.backend.get_current_session.return_value = None
+    inst.session_manager = MagicMock()
+    inst.session_manager.get_current_session.return_value = None
+    hm = MagicMock()
+    hm.get_session_by_session_id.return_value = {
+        "session_id": "s1",
+        "messages": [{"role": "user", "content": "x"}],
+        "metadata": {"team": {"run_id": "r", "agent": "build"}, "agent": "build", "project": "p"},
+    }
+    inst.history_manager = hm
+
+    inst._clear_session_team_identity("s1")
+
+    hm.update_session_by_id.assert_called_once()
+    args, kwargs = hm.update_session_by_id.call_args
+    assert args[0] == "s1"
+    assert kwargs.get("team_run_id") == "" and kwargs.get("agent_name") == ""
+    assert "team" not in kwargs.get("metadata", {}) and "agent" not in kwargs.get("metadata", {})
+    assert kwargs["metadata"].get("project") == "p"
+
+
+def test_store_window_model_for_session_keeps_existing(qapp):
+    """普通会话建立时记录窗口当前模型；已有选择不覆盖。"""
+    from app.core.conversation.chat_session import ChatSession
+
+    inst = _make_main_widget_instance()
+    _make_builder_with_model(inst)
+    s = ChatSession()
+    inst._store_window_model_for_session(s)
+    assert s.metadata.get("model") == {
+        "config_id": "prov-1",
+        "model_name": "gpt-4o",
+        "provider_name": "Provider A",
+    }
+    s.metadata["model"] = {"config_id": "prov-2", "model_name": "claude-3.5", "provider_name": "Provider B"}
+    inst._store_window_model_for_session(s)
+    assert s.metadata["model"]["config_id"] == "prov-2"

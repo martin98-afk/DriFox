@@ -124,18 +124,24 @@ def write_worktree_description(wt_path: str, text: str) -> bool:
 
 
 def list_local_branches(repo_root: str) -> list:
-    """列出本地分支（当前分支排最前）"""
+    """列出本地分支（当前分支排最前）。
+
+    用 ``%(HEAD)`` 标记一次拿到当前分支与列表，省掉独立的
+    ``git branch --show-current`` 子进程（Windows 下单次 100~300ms）。
+    """
     try:
-        r = _git(["branch", "--format=%(refname:short)"], repo_root, timeout=8)
+        r = _git(["branch", "--format=%(HEAD) %(refname:short)"], repo_root, timeout=8)
         if r.returncode != 0:
             return []
-        branches = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        branches = []
         current = ""
-        try:
-            cur = _git(["branch", "--show-current"], repo_root, timeout=5)
-            current = (cur.stdout or "").strip()
-        except Exception:
-            pass
+        for raw in (r.stdout or "").splitlines():
+            name = raw[1:].strip()  # 首字符是 HEAD 标记（'*' 或空格），其后是分支名
+            if not name:
+                continue
+            if raw[:1] == "*":
+                current = name
+            branches.append(name)
         if current and current in branches:
             branches.remove(current)
             branches.insert(0, current)
@@ -930,6 +936,24 @@ class WorktreeSectionWidget(QWidget):
             self._pending_switch_path = None
             if os.path.isdir(target):
                 self._on_switch(target)
+
+    def apply_worktree_meta(self, descriptions: dict, creators: dict) -> None:
+        """补填工作树说明/创建者标记（首屏行已渲染后再后台读，一次重建）"""
+        if not self._repo_info:
+            return
+        changed = False
+        for wt in self._repo_info.worktrees:
+            if wt.is_main:
+                continue
+            name = os.path.basename(wt.path)
+            desc = descriptions.get(name, "")
+            creator = creators.get(name, "")
+            if getattr(wt, "description", "") != desc or getattr(wt, "creator", "") != creator:
+                wt.description = desc
+                wt.creator = creator
+                changed = True
+        if changed:
+            self._populate_rows()
 
     def _on_repo_info_load_failed(self, msg: str):
         self._fetch_worker = None

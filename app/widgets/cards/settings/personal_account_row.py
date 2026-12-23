@@ -4,6 +4,7 @@ import hashlib
 import weakref
 import sip
 import time
+from functools import lru_cache
 from loguru import logger
 from PyQt5.QtCore import Qt, QSize, pyqtSignal, QPoint, QPointF, QRectF, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
@@ -54,6 +55,7 @@ def _color_for_name(name: str) -> str:
     return _AVATAR_COLORS[idx]
 
 
+@lru_cache(maxsize=16)
 def _avatar_font(size: int) -> QFont:
     """头像字母字体：系统 UI 无衬线 + 像素档随头像尺寸
 
@@ -61,12 +63,49 @@ def _avatar_font(size: int) -> QFont:
     视觉上偏斜偏心（用户实测 D 不在圆心）。缩写头像（GitHub/Teams 风）惯例
     用无衬线粗体。显式字体族链：QFont() 默认族在某些机器解析到缺拉丁字形的
     字体（实测 M/m 渲染成方块），Segoe UI/YaHei 链保证字形齐全。
+
+    按 size 缓存（返回值只读）：族链与像素大小均不依赖主题；DPI/字号变化会
+    随控件逻辑尺寸改变 size，自然命中新键。
     """
     f = QFont()
     f.setFamilies(["Segoe UI", "Microsoft YaHei UI", "Helvetica", "Arial"])
     f.setPixelSize(max(9, int(size * 0.65)))
     f.setBold(True)
     return f
+
+
+@lru_cache(maxsize=16)
+def _avatar_metrics(size: int) -> tuple[QFont, QFontMetrics]:
+    """头像字母 (font, metrics) 缓存：QFontMetrics 构造是首次 paint 的冷成本之一"""
+    font = _avatar_font(size)
+    return font, QFontMetrics(font)
+
+
+@lru_cache(maxsize=64)
+def _avatar_text_offset(size: int, text: str) -> tuple[float, float]:
+    """字母以字形 ink rect 居中所需的左上偏移（按 (尺寸, 字符) 缓存）"""
+    _font, metrics = _avatar_metrics(size)
+    br = metrics.boundingRect(text)
+    return (size - br.width()) / 2.0 - br.x(), (size - br.height()) / 2.0 - br.y()
+
+
+def warmup_avatar_text() -> None:
+    """预热头像字母绘制缓存（须在 GUI 线程调用）。
+
+    首次 QFontMetrics/字形度量会冷加载字体引擎，实测首帧 paint 阻塞 70ms+；
+    调用后按当前 DPI/字号预先填好缓存，避免首次 paintEvent 承担该成本。
+    """
+    # 36：非 macOS 折叠态默认尺寸（_COLLAPSED_PANEL_WIDTH=46 → rail-4-6）；
+    # 28/32/40/44 按当前字号缩放（默认控件 / 展开态 / 折叠上限 / 弹窗头像）。
+    sizes = {
+        scale_font_size(28),
+        scale_font_size(32),
+        scale_font_size(40),
+        scale_font_size(44),
+        36,
+    }
+    for size in sizes:
+        _avatar_text_offset(size, "?")
 
 
 def _avatar_palette(base: QColor) -> tuple:
@@ -248,14 +287,8 @@ class _AvatarCircleWidget(QWidget):
             # 居中白色文字（96% 不透明度）：按字形 ink rect 居中——AlignCenter 按字体
             # em 框对齐，大写字母会偏高偏心；boundingRect 给实际笔画范围，视觉正中
             painter.setPen(QColor(255, 255, 255, 245))
-            font = _avatar_font(size)
-            painter.setFont(font)
-            br = QFontMetrics(font).boundingRect(self._text)
-            baseline = QPointF(
-                (size - br.width()) / 2.0 - br.x(),
-                (size - br.height()) / 2.0 - br.y(),
-            )
-            painter.drawText(baseline, self._text)
+            painter.setFont(_avatar_font(size))
+            painter.drawText(QPointF(*_avatar_text_offset(size, self._text)), self._text)
 
         # 绑定失效警示：红色圆环边框 + 右上角红点角标
         if self._invalid:
@@ -305,6 +338,8 @@ class PersonalAccountRow(QFrame):
         self._sync_svc.stateChanged.connect(self._refresh_ui)
         self._sync_svc.profileChanged.connect(self._refresh_ui)
         self._refresh_ui()
+        # 把首次字母球绘制的字体冷加载挪到构造期（窗口显示前），不让首帧承担
+        warmup_avatar_text()
 
     def _setup_ui(self):
         layout = QHBoxLayout(self)

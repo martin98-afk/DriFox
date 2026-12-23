@@ -1257,6 +1257,21 @@ class _ContentStack(QWidget):
         return w.minimumSizeHint() if w is not None else QSize(0, 0)
 
 
+def _session_is_team_context(view, session) -> bool:
+    """当前会话是否带团队身份（团队会话即使 0 条消息也不是空白新建页）。"""
+    try:
+        from app.core.team.team_manager import TeamManager, session_team_meta
+
+        if session_team_meta(session):
+            return True
+        sid = str(getattr(session, "session_id", "") or "")
+        if sid and TeamManager.get_instance().is_team_member(sid):
+            return True
+    except Exception:
+        pass
+    return bool(getattr(view, "_team_agent_name", "") or getattr(view, "_team_run_id", ""))
+
+
 class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     """Tab 管理器宿主窗口（单例）"""
 
@@ -7555,6 +7570,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 session = view.session_manager.get_current_session()
                 if session is None:
                     ok, reason = False, "no_current_session"
+                elif _session_is_team_context(view, session):
+                    # 团队成员会话（哪怕 0 条消息）不是「空白新建页」：
+                    # 新建对话必须真的切到新的普通会话，不能 no-op 留在团队里。
+                    ok, reason = False, "team_member"
                 else:
                     from app.widgets.ui_helpers import is_session_empty
 

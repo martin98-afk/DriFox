@@ -282,6 +282,8 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 
 #### macOS 共享纹理
 
+macOS 与 Linux 当前停用共享纹理，ServoView 始终使用像素帧；以下说明与验证步骤仅在重新启用该路径后适用。
+
 使用支持 IOSurface 的本地宿主时，Cocoa 上可见的 ServoView 自动协商共享纹理。Qt 为每个视图注册随机命名的 Mach 接收端口。Servo 完成绘制后将交换链前缓冲的发送权交给 Qt，Qt 把纹理复制到自己的 QOpenGLWidget 帧缓冲，确认 GPU 已完成读取后发回 `presented`。普通帧省去整帧 CPU 读回、逐像素比较和 QImage 更新。长卡片切带期间只读取左上角一个标记像素。显式截图仍会读取像素。此路径仍包含 GPU 同步和一次整幅纹理拷贝。
 
 无需独立显卡。使用旧宿主、Qt offscreen、显式软件档或共享失败时，页面沿用像素帧。运行中导入失败会重建该视图的帧映射并请求完整刷新，同进程的其他视图保持原有传输方式。可在启动前设置 `DRIFOX_SERVO_SHARED_TEXTURE=0`，只关闭共享纹理。此开关不替代 Servo 所需的图形驱动或软件渲染后端。
