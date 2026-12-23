@@ -152,19 +152,24 @@ def test_recent_section_default_limit_and_expand_more():
     assert "recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);" in js
 
 
-def test_row_enter_uses_opacity_only_no_height_animation():
-    """进入/退场只做透明度（不改几何）：高度 0→行高 的过渡在 Servo 逐帧整幅重绘，
-    且 entering 在下一轮 draw 前不摘除，期间状态 patch 重建行会把高度反复打回 0
-    （新会话行「折叠展开才刷出来」）。滚动期回退 Web 静态点的机制保留。"""
+def test_row_motion_only_on_fold_toggle():
+    """高度展开/收起动画只给用户折叠/展开动作：expanding 行从 0 高展开、exiting 行收到 0
+    （限非虚拟列表）；普通新增行（新会话等）仍只做透明度入场，避免高度 0→行高 过渡
+    期间状态 patch 重建行把高度反复打回 0（新会话行「折叠展开才刷出来」）。
+    高度过渡期间回退 Web 静态点，结束后重报坐标。"""
     ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
     css = (ui_dir / "view.css").read_text(encoding="utf-8")
     assert "animation: tree-row-reveal" in css
-    assert "tree-row-expand" not in css
-    assert "tree-row-collapse" not in css
-    assert "run-state-animating" not in css
+    assert "#root .tree-body:not(.list-virtual) .list-item.expanding" in css
+    assert "animation: tree-row-expand" in css
+    assert "animation: tree-row-collapse" in css
+    assert "html.run-state-overlay .tree-body.run-state-animating .run-state.running" in css
     js = (ui_dir / "view.js").read_text(encoding="utf-8")
-    assert "ROW_ANIM_MS" not in js
-    assert "beginRunStateAnimate" not in js
-    assert "run-state-animating" not in js
+    assert "ROW_ANIM_MS" in js
+    assert "beginRunStateAnimate" in js
+    assert "run-state-animating" in js
     assert "run-state-scrolling" in js
     assert "!!item.entering === !!prev.entering" in js
+    assert "shown.some(item => item.expanding || item.exiting)" in js
+    assert "expandMotion = true" in js
+    assert "item.expanding ? ' expanding' : ''" in js

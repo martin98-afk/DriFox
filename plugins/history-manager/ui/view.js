@@ -28,11 +28,15 @@ let prefSeq = 0;
 // 超时（失败或丢通知）自动回滚显示。
 const archiving = new Set();
 let archivingTimer = 0;
-// 折叠/展开动画：收起时保留原行做高度收起（exiting），新出现的行做展开（entering）
+// 折叠/展开动画：收起时保留原行做高度收起（exiting），用户展开动作出现的新行
+// 做高度展开（expanding，见 expandMotion）；普通新增行（新会话等）只做透明度入场
+// （entering），不改几何——高度动画期间状态 patch 重建行会把高度打回 0
+// （新会话行「折叠展开才刷出来」）。
 let exitingProject = null;
 let exitingSection = null;
 let exitingRows = [];
 let exitTimer = null;
+let expandMotion = false;
 let drawContext = '';
 let query = '';
 let contentHits = new Map();
@@ -647,16 +651,22 @@ function draw() {
         const prev = prevByKey.get(rowKey(item));
         return prev && prev.entering == null && prev.exiting == null && sameTreeItem(prev, item) ? prev : item;
     });
-    // 展开/新增行做透明度入场：已有行原地不动；切页签/筛选/搜索或首屏不播。
+    // 展开/新增行做入场：已有行原地不动；切页签/筛选/搜索或首屏不播。
+    // 高度展开只给用户折叠/展开动作（expandMotion），普通新增只做透明度淡入。
     const previousKeys = new Set(prevByKey.keys());
     const context = [state.tab, query, state.filter, prefs.layout].join('\u0001');
     const animateEnter = previousKeys.size > 0 && context === drawContext;
     drawContext = context;
+    const expanding = expandMotion;
+    expandMotion = false;
     const shown = animateEnter
         ? reused.map(item => (item.entering != null || item.exiting || previousKeys.has(rowKey(item))
-            ? item : {...item, entering: true}))
+            ? item : (expanding ? {...item, entering: true, expanding: true} : {...item, entering: true})))
         : reused;
     list.update(shown, height);
+    // 高度过渡期间（展开/折叠 expanding/exiting）getBoundingClientRect 是中间帧，
+    // 覆盖层若此刻取坐标会停在偏上处：先回退 Web 静态点，过渡结束再重报。
+    if (!list.isVirtual() && shown.some(item => item.expanding || item.exiting)) beginRunStateAnimate();
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
     if (appliedQuery !== query) {
         appliedQuery = query;
@@ -674,6 +684,7 @@ let runStateOverlaySig = '';
 let runStateOverlayTimer = 0;
 let runStateScrollTimer = 0;
 let runStateScrollEpoch = 0;
+let runStateAnimTimer = 0;
 function runStateOverlayItems() {
     const viewportH = window.innerHeight || 0;
     const out = [];
@@ -690,6 +701,24 @@ function runStateOverlayItems() {
         });
     }
     return out;
+}
+// 行高度过渡期间（非虚拟列表的展开/折叠 expanding/exiting）：getBoundingClientRect
+// 量到的是过渡中间帧，上报后覆盖层圆点会停在偏上处（动画结束无人重测）。过渡期间
+// 回退 Web 静态点并清空覆盖层，动画结束后按最终布局重新上报。
+const ROW_ANIM_MS = 260;  // 覆盖 CSS 160/140ms 动画 + 首帧布局延迟余量
+function beginRunStateAnimate() {
+    host.classList.add('run-state-animating');
+    if (runStateOverlaySig !== '[]') {
+        runStateOverlaySig = '[]';
+        drifox.rpc('run_state_rects', {items: []}).catch(() => { runStateOverlaySig = ''; });
+    }
+    window.clearTimeout(runStateAnimTimer);
+    runStateAnimTimer = window.setTimeout(() => {
+        runStateAnimTimer = 0;
+        host.classList.remove('run-state-animating');
+        runStateOverlaySig = '';
+        scheduleRunStateOverlay();
+    }, ROW_ANIM_MS);
 }
 // 滚动期间状态圆点回退到 Web 静态点：Qt 覆盖层靠 JS 上报坐标，RPC 往返追不上
 // Servo 的滚动帧（圆点会滑/掉队）；滚动中先让 CSS 静态点随内容走，停手 160ms
@@ -711,6 +740,12 @@ function beginRunStateScroll() {
 }
 function endRunStateScroll() {
     if (!host.classList.contains('run-state-scrolling')) return;
+    if (host.classList.contains('run-state-animating')) {
+        // 高度过渡中坐标是中间帧：撤掉滚动标记即可（静态点样式仍由 animating 接管），
+        // 由 beginRunStateAnimate 的结束定时器重新上报
+        host.classList.remove('run-state-scrolling');
+        return;
+    }
     const epoch = runStateScrollEpoch;
     const items = runStateOverlayItems();
     runStateOverlaySig = JSON.stringify(items);
@@ -723,12 +758,14 @@ function endRunStateScroll() {
     });
 }
 function scheduleRunStateOverlay() {
-    if (runStateOverlayTimer || host.classList.contains('run-state-scrolling')) return;
+    if (runStateOverlayTimer || host.classList.contains('run-state-scrolling')
+        || host.classList.contains('run-state-animating')) return;
     runStateOverlayTimer = window.setTimeout(syncRunStateOverlay, 0);
 }
 function syncRunStateOverlay() {
     runStateOverlayTimer = 0;
-    if (host.classList.contains('run-state-scrolling')) return;
+    if (host.classList.contains('run-state-scrolling')
+        || host.classList.contains('run-state-animating')) return;
     const items = runStateOverlayItems();
     const sig = JSON.stringify(items);
     if (sig === runStateOverlaySig) return;
@@ -863,7 +900,8 @@ function renderRow(node, item) {
     if (node._slide) { window.clearTimeout(node._slide.timer); node._slide = null; }
     delete node.dataset.project;
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind +
-        (item.entering ? ' entering' : '') + (item.exiting ? ' exiting' : '');
+        (item.entering ? ' entering' : '') + (item.expanding ? ' expanding' : '') +
+        (item.exiting ? ' exiting' : '');
     if (item.kind === 'label') {
         if (item.section) {
             const b = control(item.title, null, () => toggleSectionFold(item.id), 'section-toggle');
@@ -897,6 +935,7 @@ function renderRow(node, item) {
                 recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);
             } else if (item.full) expanded.delete(item.id);
             else expanded.set(item.id, item.count + 4);
+            expandMotion = !item.full;
             draw();
         },'indent'));
     } else if (item.kind === 'project') {
@@ -991,6 +1030,7 @@ function toggleProjectFold(project) {
         exitingProject = null;
         exitingSection = null;
         exitingRows = [];
+        expandMotion = true;
     }
     toggle('folded', project);
     if (exitingProject) startExitTimer();
@@ -1008,6 +1048,7 @@ function toggleSectionFold(section) {
         exitingProject = null;
         exitingSection = null;
         exitingRows = [];
+        expandMotion = true;
     }
     toggle('collapsed', section);
     if (exitingSection) startExitTimer();
