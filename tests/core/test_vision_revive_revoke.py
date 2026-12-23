@@ -35,6 +35,14 @@ from app.core.store.session_repository import (
 SESSION_ID = "t_revive_revoke"
 
 
+class _SignalStub:
+    def __init__(self):
+        self.emitted = []
+
+    def emit(self, *args, **kwargs):
+        self.emitted.append(args)
+
+
 def _png_data_uri(w: int = 4, h: int = 4, byte: int = 200) -> str:
     """确定性小 PNG（不依赖 Qt：手写最小 PNG 结构交给 QImage/persist 均可）。
 
@@ -356,3 +364,225 @@ class TestSubagentSymmetry:
         ]
         w = SubAgentExecutor.__new__(SubAgentExecutor)
         assert w._collect_vision_session_ids(msgs) == ["s1", "s2"]
+
+
+def _big_ref_messages(n: int, payload_bytes: int = 4096):
+    """构造 n 条带图消息：每张图 persist 落盘为真文件，内容互不相同。"""
+    msgs = []
+    for i in range(n):
+        raw = (f"img-{i}-".encode() * (payload_bytes // 6))[:payload_bytes]
+        uri = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        msgs.append(
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": uri}}, {"type": "text", "text": f"m{i}"}],
+            }
+        )
+    return msgs
+
+
+class TestReviveTotalBudget:
+    """发送侧跨图总量预算（413 修复）：超预算时仅保留最新图片，旧图降级占位。"""
+
+    def test_budget_omits_older_images_keeps_newest(self, vision_env):
+        from app.core.store.session_repository import SEND_IMAGE_TOTAL_BUDGET_BYTES
+
+        msgs = _big_ref_messages(3, payload_bytes=6000)
+        persisted = _persist_vision_image_blocks_impl(json.loads(json.dumps(msgs)), SESSION_ID, str(vision_env))
+        # 每张 data URI 约 8KB，预算压到 1.5 张图大小 → 只能保留最新一张
+        out = revive_vision_image_refs(persisted, max_total_bytes=12000)
+        kept = _data_uri_blocks(out)
+        assert len(kept) == 1
+        newest_uri = msgs[-1]["content"][0]["image_url"]["url"]
+        assert kept[0]["image_url"]["url"] == newest_uri
+        # 旧图块变为文本占位，且不含 data:image
+        for idx in (0, 1):
+            block = out[idx]["content"][0]
+            assert block["type"] == "text"
+            assert "图片已省略" in block["text"]
+        assert "data:image" not in json.dumps(out[:2])
+        assert SEND_IMAGE_TOTAL_BUDGET_BYTES == 48 * 1024 * 1024
+
+    def test_budget_zero_disables_trimming(self, vision_env):
+        msgs = _big_ref_messages(2, payload_bytes=1000)
+        persisted = _persist_vision_image_blocks_impl(json.loads(json.dumps(msgs)), SESSION_ID, str(vision_env))
+        # 不传预算 = 旧全量恢复语义（读侧/序列化出口）
+        out = revive_vision_image_refs(persisted)
+        assert len(_data_uri_blocks(out)) == 2
+        # 预算极大 = 不省略
+        persisted2 = _persist_vision_image_blocks_impl(json.loads(json.dumps(msgs)), SESSION_ID, str(vision_env))
+        out2 = revive_vision_image_refs(persisted2, max_total_bytes=10 * 1024 * 1024)
+        assert len(_data_uri_blocks(out2)) == 2
+
+    def test_budget_does_not_pollute_source_cache(self, vision_env):
+        from app.core.workers.chat_worker import OpenAIChatWorker
+
+        msgs = _big_ref_messages(3, payload_bytes=6000)
+        persisted = _persist_vision_image_blocks_impl(json.loads(json.dumps(msgs)), SESSION_ID, str(vision_env))
+        cache = json.loads(json.dumps(persisted))
+        w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        w.session_id = SESSION_ID
+        w.messages = []
+        w._api_messages_cache = cache
+        out = w._materialize_for_send(cache)
+        # cache 本体保持 image_ref，不被物化/省略污染
+        assert len(_image_ref_blocks(cache)) == 3
+        assert _data_uri_blocks(cache) == []
+        # 物化副本预算截断后仍可送（不含 image_ref）
+        assert all(
+            not (b.get("type") == "image_ref") for m in out for b in (m.get("content") or []) if isinstance(b, dict)
+        )
+
+
+class TestPayloadTooLargeHandling:
+    @staticmethod
+    def _status_error_413(message: str):
+        import httpx
+
+        from app.core.workers.chat_worker import _get_openai_errors
+
+        _OE = _get_openai_errors()
+        return _OE["api"](
+            message,
+            request=httpx.Request("POST", "https://api.example/v1/chat/completions"),
+            body=None,
+        )
+
+    def test_shrink_payload_images_drops_old_keeps_newest(self):
+        from app.core.workers.chat_worker import _shrink_payload_images
+
+        msgs = _big_ref_messages(3, payload_bytes=6000)
+        dropped = _shrink_payload_images(msgs, 12000)
+        assert dropped == 2
+        assert msgs[-1]["content"][0]["type"] == "image_url"
+        assert msgs[0]["content"][0]["type"] == "text"
+        assert "图片已省略" in msgs[0]["content"][0]["text"]
+
+    def test_shrink_single_image_returns_zero(self):
+        from app.core.workers.chat_worker import _shrink_payload_images
+
+        msgs = _big_ref_messages(1, payload_bytes=6000)
+        assert _shrink_payload_images(msgs, 1) == 0
+        assert msgs[0]["content"][0]["type"] == "image_url"
+
+    def test_payload_too_large_error_detection(self):
+        from app.core.workers.chat_worker import _is_payload_too_large_error
+
+        assert _is_payload_too_large_error("413 - Request bodies must be at most 64 MiB")
+        assert _is_payload_too_large_error("Error code: 413 - payload too large")
+        assert not _is_payload_too_large_error("prompt is too long: 200001 tokens > 200000 maximum")
+
+    def test_413_reports_request_body_too_large(self, monkeypatch):
+        from app.core.workers.chat_worker import OpenAIChatWorker
+
+        class _Signal:
+            def __init__(self):
+                self.emitted = []
+
+            def emit(self, *a, **k):
+                self.emitted.append(a)
+
+        worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        worker.error_occurred = _Signal()
+        worker._emit_with_callback = lambda _n, sig, msg: sig.emit(msg)
+        monkeypatch.setattr(worker, "_classify_error_for_health", lambda e: None, raising=False)
+        monkeypatch.setattr(worker, "_report_health", lambda s: None, raising=False)
+        worker._handle_error(self._status_error_413("Error code: 413 - Request bodies must be at most 64 MiB"))
+        assert worker.error_occurred.emitted
+        msg = worker.error_occurred.emitted[0][0]
+        assert msg.startswith("[请求体过大]"), msg
+
+    def test_413_not_marked_unreachable(self):
+        from app.core.workers.chat_worker import OpenAIChatWorker
+
+        class _E(Exception):
+            status_code = 413
+
+        assert OpenAIChatWorker._classify_error_for_health(_E("too large")) is None
+
+    def _make_worker_for_413(self, monkeypatch, fail_times=1):
+        from types import SimpleNamespace
+
+        import httpx
+
+        from app.core.workers.chat_worker import OpenAIChatWorker, _get_openai_errors
+        from tests.core.protocol_test_helpers import FakeStreamSink
+
+        sent = []
+        _OE = _get_openai_errors()
+
+        class _Transport:
+            id = "openai_chat"
+            supports_streaming = True
+
+            def create_stream(self, llm_config, messages, tools=None, auth_headers=None, api_messages=None):
+                sent.append(api_messages)
+                if len(sent) <= fail_times:
+                    raise _OE["api"](
+                        "413 - Request bodies must be at most 64 MiB",
+                        request=httpx.Request("POST", "https://api.example/v1/chat/completions"),
+                        body=None,
+                    )
+                return iter([])
+
+        transport = _Transport()
+        worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        worker.llm_config = {"API_KEY": "k", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
+        worker._supports_vision = False
+        worker._api_messages_cache = None
+        worker._api_messages_built = False
+        worker._current_response = None
+        worker._partial_content_backup = None
+        worker.session_id = None
+        worker.tools = None
+        worker._is_cancelled = False
+        worker._model_adapter = None
+        worker.retry_resolved = _SignalStub()
+        worker.retry_status = _SignalStub()
+        worker._http_client = None
+        worker._chat_transport = transport
+
+        class _Flags:
+            extra = {"transport": transport}
+            serializer_id = "openai"
+            use_responses_api = False
+
+            def __getattr__(self, name):
+                return None
+
+        monkeypatch.setattr(worker, "_adapter_flags", lambda: _Flags())
+        monkeypatch.setattr(
+            worker,
+            "_serialize_for_api",
+            lambda messages, supports_vision=True, **kw: SimpleNamespace(messages=list(messages)),
+        )
+        monkeypatch.setattr(worker, "_get_stream_sink", lambda transport=None: FakeStreamSink(result=(False, False)))
+        monkeypatch.setattr("app.core.workers.chat_worker.time.sleep", lambda s: None)
+        return worker, sent
+
+    def test_413_retries_without_old_image(self, monkeypatch):
+        monkeypatch.setattr("app.core.workers.chat_worker._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
+        worker, sent = self._make_worker_for_413(monkeypatch, fail_times=1)
+        msgs = _big_ref_messages(2, payload_bytes=6000)
+        worker._has_pending_interject = lambda: False
+        result = worker._make_api_call(msgs, use_cache=False)
+        assert result == (False, False)
+        assert len(sent) == 2, f"413 后应重试一次（实际 {len(sent)} 次）"
+        first_imgs = [
+            b for m in sent[0] for b in (m.get("content") or []) if isinstance(b, dict) and b.get("type") == "image_url"
+        ]
+        second_imgs = [
+            b for m in sent[1] for b in (m.get("content") or []) if isinstance(b, dict) and b.get("type") == "image_url"
+        ]
+        assert len(first_imgs) == 2
+        assert len(second_imgs) == 1, "重试时应只保留最新一张图"
+        assert sent[1][0]["content"][0]["type"] == "text"
+
+    def test_413_only_retries_once(self, monkeypatch):
+        monkeypatch.setattr("app.core.workers.chat_worker._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
+        worker, sent = self._make_worker_for_413(monkeypatch, fail_times=5)
+        msgs = _big_ref_messages(2, payload_bytes=6000)
+        worker._has_pending_interject = lambda: False
+        with pytest.raises(Exception):
+            worker._make_api_call(msgs, use_cache=False)
+        assert len(sent) == 2, f"413 兜底只重试一次（实际 {len(sent)} 次）"

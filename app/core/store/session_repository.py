@@ -400,6 +400,7 @@ def _has_inline_data_image_blocks(messages: List[Any]) -> bool:
                 return True
     return False
 
+
 # 跨调用 revive 缓存：键=(session_id, file, mtime_ns, size)，值=data URI。
 # 每轮工具循环都会重新 materialize 同一批图（chat_worker/subagent 的
 # _materialize_for_send），此前每次都 read_bytes+b64encode（1MB≈6ms、
@@ -421,9 +422,7 @@ def _omitted_image_placeholder(name: str) -> str:
     return f"[图片已省略：{label}（历史图片总量超出请求体大小限制）]"
 
 
-def revive_vision_image_refs(
-    messages: List[Any], root_dir=None, max_total_bytes: Optional[int] = None
-) -> List[Any]:
+def revive_vision_image_refs(messages: List[Any], root_dir=None, max_total_bytes: Optional[int] = None) -> List[Any]:
     """把 image_ref 引用块还原为 data:image 块（发送 / API 读侧）。
 
     session_id 从各块的 image_ref.session_id 取（persist 时写入），

@@ -1451,9 +1451,9 @@ class SubAgentExecutor(QThread):
                 m2["content"] = [dict(b) if isinstance(b, dict) else b for b in content]
             out.append(m2)
         try:
-            from app.core.store.session_repository import revive_vision_image_refs
+            from app.core.store.session_repository import SEND_IMAGE_TOTAL_BUDGET_BYTES, revive_vision_image_refs
 
-            _rv = revive_vision_image_refs(out)
+            _rv = revive_vision_image_refs(out, max_total_bytes=SEND_IMAGE_TOTAL_BUDGET_BYTES)
             if _diag_t0:
                 logger.debug(
                     f"[subagent-materialize] 耗时 {(time.perf_counter() - _diag_t0) * 1000:.2f}ms msgs={len(messages)}"

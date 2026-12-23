@@ -207,6 +207,23 @@ def _is_context_overflow_error(error_text: str) -> bool:
     ) or _CONTEXT_OVERFLOW_RE.search(text) is not None
 
 
+def _is_payload_too_large_error(error_text: str) -> bool:
+    """413 / 请求体过大判定（含未带状态码文本的 413 文案）。"""
+    text = str(error_text or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "error code: 413",
+            "request bodies must be at most",
+            "request entity too large",
+            "payload too large",
+            "413 - request",
+            "status code 413",
+            "http 413",
+        )
+    )
+
+
 def _accepts_per_request_client(fn) -> bool:
     """transport.create_stream 是否接受 client / cap_max_tokens 逐请求入参。
 
@@ -223,6 +240,59 @@ def _accepts_per_request_client(fn) -> bool:
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
         return True
     return "client" in params
+
+
+# 413 兜底重试时的图片总量目标（比发送侧默认预算更保守）
+_RETRY_IMAGE_TOTAL_BUDGET_BYTES = 16 * 1024 * 1024
+
+
+def _shrink_payload_images(messages: List[Dict[str, Any]], max_total_bytes: int) -> int:
+    """413 兜底：从旧到新把内嵌 data:image 块替换为省略占位，直到总量不超预算。
+
+    最新一张图始终保留（可能是当前轮刚发的）；返回被省略的图片数（0=无可收缩）。
+    """
+    from app.core.store.session_repository import _omitted_image_placeholder
+
+    entries = []
+    for mi, msg in enumerate(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for bi, block in enumerate(content):
+            if not isinstance(block, dict) or block.get("type") != "image_url":
+                continue
+            img = block.get("image_url")
+            url = img.get("url") if isinstance(img, dict) else None
+            if isinstance(url, str) and url.startswith("data:image"):
+                entries.append((mi, bi, url))
+    if len(entries) <= 1:
+        return 0
+    total = sum(len(url) for _, _, url in entries)
+    dropped = 0
+    for mi, bi, url in entries[:-1]:
+        if total <= max_total_bytes:
+            break
+        messages[mi]["content"][bi] = {"type": "text", "text": _omitted_image_placeholder("")}
+        total -= len(url)
+        dropped += 1
+    return dropped
+
+
+def _copy_messages_with_content(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """浅拷贝消息骨架（msg dict + content list + 块 dict），供 413 重试局部改写。"""
+    out = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        m2 = dict(msg)
+        content = msg.get("content")
+        if isinstance(content, list):
+            m2["content"] = [dict(b) if isinstance(b, dict) else b for b in content]
+        out.append(m2)
+    return out
 
 
 def _check_team_member(backend, session_id: str = "") -> bool:
@@ -933,7 +1003,8 @@ class OpenAIChatWorker(QThread):
         """[方案 A] 发送前物化：从轻量 cache 构造可发送副本（data URI 只在本作用域存在）。
 
         cache 常驻 image_ref 形态（出口已回收）；发送需要 data:image 形态，
-        因此浅拷贝消息骨架（msg dict + content list 两层）后 revive 幂等读回。
+        因此浅拷贝消息骨架（msg dict + content 列表）后 revive 幂等读回，
+        并传跨图总量预算（超限时较早图片降级为文本占位，防 413）。
         副本随请求结束 GC，cache 本体不被污染。
 
         P4 无图直通：cache 不含 vision 引用块时跳过两层拷贝与 revive 全量扫描
@@ -959,9 +1030,9 @@ class OpenAIChatWorker(QThread):
                 m2["content"] = [dict(b) if isinstance(b, dict) else b for b in content]
             out.append(m2)
         try:
-            from app.core.store.session_repository import revive_vision_image_refs
+            from app.core.store.session_repository import SEND_IMAGE_TOTAL_BUDGET_BYTES, revive_vision_image_refs
 
-            return revive_vision_image_refs(out)
+            return revive_vision_image_refs(out, max_total_bytes=SEND_IMAGE_TOTAL_BUDGET_BYTES)
         except Exception as e:  # noqa: BLE001 — 物化失败按原副本发送（cache 内是 image_ref 时 provider 会拒，走重试/报错链路）
             logger.warning(f"[chat_worker] materialize revive 失败（按 cache 副本发送）: {e}")
             return out
@@ -1998,6 +2069,8 @@ class OpenAIChatWorker(QThread):
                     return STATUS_AUTH_FAILED
                 if code == 429:
                     return None  # 限流 = 端点通，瞬态
+                if code == 413:
+                    return None  # 请求体过大 = 本地负载问题，端点正常
                 return STATUS_UNREACHABLE
             if isinstance(error, (_OE["timeout"], _OE["api_connection"])):
                 return STATUS_UNREACHABLE
@@ -4702,6 +4775,7 @@ class OpenAIChatWorker(QThread):
         # 401 自愈只做一次：刷新后仍 401 说明凭据本身不可用，继续重试无意义
         auth_retried = False
         context_overflow_retried = False
+        payload_too_large_retried = False
 
         for attempt in range(max_retries):
             # 用户取消时立即退出重试循环
@@ -4886,6 +4960,32 @@ class OpenAIChatWorker(QThread):
                         auth_headers = self._build_auth_headers()
                         logger.warning(
                             f"[API] 401 鉴权失败，已刷新凭据并重试 (attempt {attempt + 1}/{max_retries})"
+                        )
+                        continue
+
+                # 413 兜底：发送侧图片总量预算之外仍超限时，自动把较早图片降级为
+                # 文本占位后重试一次（最新一张保留），不直接报错。
+                if (
+                    not payload_too_large_retried
+                    and attempt < max_retries - 1
+                    and (getattr(e, "status_code", None) == 413 or _is_payload_too_large_error(error_str))
+                ):
+                    payload_too_large_retried = True
+                    dropped = 0
+                    if api_messages is not None:
+                        retry_api = _copy_messages_with_content(api_messages)
+                        dropped = _shrink_payload_images(retry_api, _RETRY_IMAGE_TOTAL_BUDGET_BYTES)
+                        if dropped:
+                            api_messages = retry_api
+                    if not dropped:
+                        retry_messages = _copy_messages_with_content(messages)
+                        dropped = _shrink_payload_images(retry_messages, _RETRY_IMAGE_TOTAL_BUDGET_BYTES)
+                        if dropped:
+                            messages = retry_messages
+                    if dropped:
+                        logger.warning(
+                            f"[API] 413 请求体过大，已省略 {dropped} 张较早图片后重试 "
+                            f"(attempt {attempt + 1}/{max_retries})"
                         )
                         continue
 
@@ -6227,7 +6327,17 @@ class OpenAIChatWorker(QThread):
                 f"[超时] 请求超时（300秒），请检查网络或模型负载。详情: {error_msg}",
             )
         elif isinstance(error, _OE["api"]):
-            if "context length" in error_msg and "overflow" in error_msg:
+            _is_413 = getattr(error, "status_code", None) == 413 or _is_payload_too_large_error(error_msg)
+            if _is_413:
+                self._emit_with_callback(
+                    "error_occurred",
+                    self.error_occurred,
+                    "[请求体过大] 本次请求体超过服务商大小上限（HTTP 413），"
+                    "通常是会话内图片过多、base64 后体积膨胀导致。已自动尝试省略较早图片仍失败。\n"
+                    "建议: 开始新对话，或减少当前会话中的图片数量后重试。\n"
+                    f"详情: {error_msg[:300]}",
+                )
+            elif "context length" in error_msg and "overflow" in error_msg:
                 self._emit_with_callback(
                     "error_occurred",
                     self.error_occurred,
