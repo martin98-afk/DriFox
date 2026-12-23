@@ -341,3 +341,63 @@ def test_view_apply_skips_stale_rev():
     js = (ui_dir / "view.js").read_text(encoding="utf-8")
     assert "state.rev != null && data.rev <= state.rev && state.rows" in js
     assert "data.rev === state.rev" not in js
+
+
+def test_runtime_states_ignores_ended_window_state_but_keeps_activity_table(monkeypatch):
+    """活动表已移出的会话：窗口 _ai_state 残留不采信；活动表非空仍覆盖（权威）。"""
+    web = _web()
+    act = {
+        "sessions": lambda: [
+            {"session_id": "ended", "state": "streaming"},
+            {"session_id": "cur", "state": "streaming"},
+        ],
+        "states": lambda: {"cur": "question", "bg": "streaming"},
+    }
+    monkeypatch.setattr(web, "_api", lambda cap: act if cap == "conversation.activity" else None)
+    assert web.HistoryPage._runtime_states({"ended"}) == {"cur": "question", "bg": "streaming"}
+    assert web.HistoryPage._runtime_states() == {
+        "ended": "streaming",
+        "cur": "question",
+        "bg": "streaming",
+    }
+
+
+def test_ended_activity_clears_stale_window_state(monkeypatch):
+    """会话结束（活动表回调 state=""）后窗口 _ai_state 尚未复位时，状态刷新必须
+    当轮把运行标记清掉并标未读，而不是等下一次全量刷新。"""
+    web = _web()
+    records = _records()
+    act = {
+        "sessions": lambda: [{"session_id": "s1", "state": "streaming"}],  # 窗口级残留
+        "states": lambda: {},  # 活动表已移出
+    }
+
+    def api(cap):
+        if cap == "conversation.activity":
+            return act
+        return _api_for(records)(cap)
+
+    monkeypatch.setattr(web, "_api", api)
+    page = _make_page(web, current_id="s0")
+    page._state_timer = SimpleNamespace(isActive=lambda: True, start=lambda: None)
+    page._runtime_states = lambda ended=None: web.HistoryPage._runtime_states(ended)
+    page._on_activity = lambda payload=None: web.HistoryPage._on_activity(page, payload)
+
+    rows = page._history_rows()
+    assert rows[1]["state"] == "streaming"
+    page.emitted.clear()
+
+    page._on_activity({"session_id": "s1", "state": ""})
+    assert "s1" in page.__dict__["_ended_sids"]
+    web.HistoryPage._emit_state_refresh(page)
+
+    assert page._rows_cache[0][1]["state"] == "", "结束态应在本轮清掉（不被窗口残留粘住）"
+    patches = [payload for event, payload in page.emitted if event == "state"]
+    assert patches, "结束态变化应推 state 增量"
+    assert patches[-1]["rows"].get("s1") == ""
+    assert patches[-1]["unreadRows"].get("s1") is True
+
+    # 重新开始：非空状态回调解除 ended，窗口/活动表状态恢复生效
+    page._on_activity({"session_id": "s1", "state": "streaming"})
+    assert "s1" not in page.__dict__["_ended_sids"]
+    assert page._runtime_states().get("s1") == "streaming"

@@ -206,8 +206,12 @@ class HistoryPage(WebUIPage):
                 prev = callback_states.get(sid, "")
                 if state:
                     callback_states[sid] = state
+                    box.setdefault("_ended_sids", set()).discard(sid)
                 else:
                     callback_states.pop(sid, None)
+                    # 活动表已移出该会话：窗口级 _ai_state 可能还没复位（收尾忙时
+                    # 晚于 120ms 刷新），记下已结束让 _runtime_states 忽略残留。
+                    box.setdefault("_ended_sids", set()).add(sid)
                 if prev and not state:
                     box.setdefault("_pending_finished", set()).add(sid)
         # 活动事件高频（每次工具调用一对）：节流合并——首个事件启动定时器，
@@ -224,7 +228,8 @@ class HistoryPage(WebUIPage):
     def _emit_state_refresh(self) -> None:
         if self._tab != "history":
             return
-        states = self._runtime_states()
+        ended = self.__dict__.get("_ended_sids")
+        states = self._runtime_states(ended) if ended else self._runtime_states()
         state_changed = states != self._last_states
         unread_changed = _apply_unread_transitions(self, states)
         if not state_changed and not unread_changed:
@@ -318,17 +323,20 @@ class HistoryPage(WebUIPage):
             overlay.refresh_theme()
 
     @staticmethod
-    def _runtime_states() -> dict[str, str]:
+    def _runtime_states(ended=None) -> dict[str, str]:
         """当前各会话的运行状态：session_id → streaming/thinking/question/error。
 
         数据源 conversation.activity.sessions()（存活窗口当前会话）与
         states()（ConversationService 活动表，含已切走后仍在后台运行的会话）；
-        idle 不收录（无标识）。
+        idle 不收录（无标识）。ended：活动表已移出（刚结束）的会话，
+        sessions() 里窗口 _ai_state 尚未复位的残留不采信；活动表 states()
+        非空时仍照常覆盖（重新开始的权威来源）。
         """
         api = _api("conversation.activity")
         if not api:
             return {}
         out: dict[str, str] = {}
+        ended = ended or ()
         sessions = api.get("sessions")
         if callable(sessions):
             try:
@@ -338,7 +346,7 @@ class HistoryPage(WebUIPage):
             for row in rows:
                 sid = str(row.get("session_id") or "")
                 state = str(row.get("state") or "")
-                if sid and state and state != "idle":
+                if sid and state and state != "idle" and sid not in ended:
                     out[sid] = state
         states = api.get("states")
         if callable(states):
@@ -468,7 +476,8 @@ class HistoryPage(WebUIPage):
             return []
 
         current_id = str(self._snapshot().get("session_id") or "")
-        states = self._runtime_states()
+        ended = self.__dict__.get("_ended_sids")
+        states = self._runtime_states(ended) if ended else self._runtime_states()
         # 当前窗口的临时会话（不落盘、不属于任何项目）：只进「最近」分组
         temp_api = api.get("temp_sessions") if isinstance(api, dict) else None
         try:

@@ -409,9 +409,21 @@ def _has_inline_data_image_blocks(messages: List[Any]) -> bool:
 _REVIVE_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
 _REVIVE_CACHE_MAX = 4
 _REVIVE_CACHE_LOCK = RLock()
+# 发送前图片总量预算（data URI 字符数）：多图长会话 revive 后 base64 膨胀
+# 可把请求体推过服务商字节上限（OpenCode Go 64 MiB → 413）。48 MiB 给文本/
+# 工具参数留出余量；只作用于发送副本，不影响落盘与 API 缓存。
+SEND_IMAGE_TOTAL_BUDGET_BYTES = 48 * 1024 * 1024
 
 
-def revive_vision_image_refs(messages: List[Any], root_dir=None) -> List[Any]:
+def _omitted_image_placeholder(name: str) -> str:
+    """图片因请求体总量预算被省略时的文本占位（仅发送副本，不回写会话）。"""
+    label = _ref_basename(name) if name else "历史图片"
+    return f"[图片已省略：{label}（历史图片总量超出请求体大小限制）]"
+
+
+def revive_vision_image_refs(
+    messages: List[Any], root_dir=None, max_total_bytes: Optional[int] = None
+) -> List[Any]:
     """把 image_ref 引用块还原为 data:image 块（发送 / API 读侧）。
 
     session_id 从各块的 image_ref.session_id 取（persist 时写入），
@@ -420,6 +432,10 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None) -> List[Any]:
     - 读 ``<root_dir>/screenshots/persisted/<session_id>/<file>`` → base64 data URI
     - >5MB 的 data URI 走 ``app.utils.image_utils.compress_data_uri`` 压缩
     - 文件缺失/IO 失败 → 替换为 text 占位块（不抛错）
+    - ``max_total_bytes`` 非空（发送侧预算）：按消息从新到旧累计内嵌 data URI
+      字节数，超出预算的较早图片降级为「图片已省略」文本占位（不读盘/不编码），
+      最新一张始终保留；消息里已有的 data:image 块同样计入预算。不传该参数
+      保持原有全量恢复语义（读侧 / 序列化出口）。
     """
     import base64 as _base64
 
@@ -428,71 +444,119 @@ def revive_vision_image_refs(messages: List[Any], root_dir=None) -> List[Any]:
 
         root_dir = get_app_data_dir()
     base_dir = Path(root_dir) / "screenshots" / "persisted"
-    # 优化点：原行为=每个 image_ref 块都重复 read_bytes+b64encode+压缩（同一
-    # 落盘图被多条消息引用时全量重编）；新行为=同一次 revive 调用内按
-    # (session_id, file, mime) 复用编码结果，失败/空结果分支不缓存保持逐块
-    # 重试语义；根因=同一 ref 的编码结果确定性，重复编码纯浪费。
+    # 同一次 revive 调用内按 (session_id, file, mime) 复用编码结果；失败/空
+    # 结果分支不缓存保持逐块重试语义；同一 ref 的编码结果确定性，重复编码纯浪费。
     encode_cache: Dict[tuple, str] = {}
-    for msg in messages:
+
+    def _revive_ref(block: Dict[str, Any]) -> Tuple[str, str]:
+        """单个 image_ref 块 → (data_uri, 文件名)；失败/缺失返回 ("", 文件名)。"""
+        ref = block.get("image_ref") or {}
+        fname = str(ref.get("file") or "")
+        sid = str(ref.get("session_id") or "")
+        data_uri = ""
+        try:
+            cache_key = (sid, fname, str(ref.get("meta") or "image/png").split(";")[0])
+            if cache_key in encode_cache:
+                data_uri = encode_cache.get(cache_key) or ""
+            else:
+                fpath = base_dir / sid / fname
+                if fname and fpath.exists():
+                    # 跨调用缓存：mtime+size 变了自动 miss（文件被替换即重编）
+                    try:
+                        _st = fpath.stat()
+                        rkey = (sid, fname, _st.st_mtime_ns, _st.st_size)
+                    except OSError:
+                        rkey = None
+                    if rkey is not None:
+                        with _REVIVE_CACHE_LOCK:
+                            cached = _REVIVE_CACHE.get(rkey)
+                            if cached is not None:
+                                _REVIVE_CACHE.move_to_end(rkey)
+                                data_uri = cached
+                    if not data_uri:
+                        raw = fpath.read_bytes()
+                        mime = cache_key[2]
+                        b64 = _base64.b64encode(raw).decode("ascii")
+                        data_uri = f"data:{mime};base64,{b64}"
+                        from app.utils.image_utils import compress_data_uri
+
+                        data_uri = compress_data_uri(data_uri)
+                        if rkey is not None:
+                            with _REVIVE_CACHE_LOCK:
+                                _REVIVE_CACHE[rkey] = data_uri
+                                while len(_REVIVE_CACHE) > _REVIVE_CACHE_MAX:
+                                    _REVIVE_CACHE.popitem(last=False)
+                if data_uri:
+                    encode_cache[cache_key] = data_uri
+        except OSError:
+            data_uri = ""
+        except Exception:  # noqa: BLE001 — 解码失败降级占位
+            data_uri = ""
+        return data_uri, fname
+
+    if max_total_bytes is None:
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for bi, block in enumerate(content):
+                if not isinstance(block, dict) or block.get("type") != "image_ref":
+                    continue
+                data_uri, fname = _revive_ref(block)
+                if data_uri:
+                    content[bi] = {"type": "image_url", "image_url": {"url": data_uri}}
+                else:
+                    content[bi] = {
+                        "type": "text",
+                        "text": f"[图片已失效：{_ref_basename(fname or 'unknown')}]",
+                    }
+        return messages
+
+    # 发送侧预算：从最新消息向旧扫描，累计 data URI 字节数；超预算的较早图片
+    # 降级为文本占位，最新一张无论大小都保留（当前轮刚发的图不能被裁掉）。
+    total = 0
+    kept_any = False
+    for msg in reversed(messages):
         if not isinstance(msg, dict):
             continue
         content = msg.get("content")
         if not isinstance(content, list):
             continue
-        for bi, block in enumerate(content):
-            if not isinstance(block, dict) or block.get("type") != "image_ref":
+        for bi in range(len(content) - 1, -1, -1):
+            block = content[bi]
+            if not isinstance(block, dict):
                 continue
-            ref = block.get("image_ref") or {}
-            fname = str(ref.get("file") or "")
-            sid = str(ref.get("session_id") or "")
-            data_uri = ""
-            try:
-                cache_key = (sid, fname, str(ref.get("meta") or "image/png").split(";")[0])
-                cached_uri = encode_cache.get(cache_key)
-                cached_hit = cache_key in encode_cache
-                if cached_hit:
-                    data_uri = cached_uri or ""
-                else:
-                    fpath = base_dir / sid / fname
-                    if fname and fpath.exists():
-                        # 跨调用缓存：mtime+size 变了自动 miss（文件被替换即重编）
-                        try:
-                            _st = fpath.stat()
-                            rkey = (sid, fname, _st.st_mtime_ns, _st.st_size)
-                        except OSError:
-                            rkey = None
-                        if rkey is not None:
-                            with _REVIVE_CACHE_LOCK:
-                                cached = _REVIVE_CACHE.get(rkey)
-                                if cached is not None:
-                                    _REVIVE_CACHE.move_to_end(rkey)
-                                    data_uri = cached
-                        if not data_uri:
-                            raw = fpath.read_bytes()
-                            mime = cache_key[2]
-                            b64 = _base64.b64encode(raw).decode("ascii")
-                            data_uri = f"data:{mime};base64,{b64}"
-                            from app.utils.image_utils import compress_data_uri
-
-                            data_uri = compress_data_uri(data_uri)
-                            if rkey is not None:
-                                with _REVIVE_CACHE_LOCK:
-                                    _REVIVE_CACHE[rkey] = data_uri
-                                    while len(_REVIVE_CACHE) > _REVIVE_CACHE_MAX:
-                                        _REVIVE_CACHE.popitem(last=False)
-                    if data_uri:
-                        encode_cache[cache_key] = data_uri
-            except OSError:
-                data_uri = ""
-            except Exception:  # noqa: BLE001 — 解码失败降级占位
-                data_uri = ""
-            if data_uri:
+            btype = block.get("type")
+            if btype == "image_ref":
+                fname = str((block.get("image_ref") or {}).get("file") or "")
+                if kept_any and total >= max_total_bytes:
+                    content[bi] = {"type": "text", "text": _omitted_image_placeholder(fname)}
+                    continue
+                data_uri, fname = _revive_ref(block)
+                if not data_uri:
+                    content[bi] = {
+                        "type": "text",
+                        "text": f"[图片已失效：{_ref_basename(fname or 'unknown')}]",
+                    }
+                    continue
+                if kept_any and total + len(data_uri) > max_total_bytes:
+                    content[bi] = {"type": "text", "text": _omitted_image_placeholder(fname)}
+                    continue
+                total += len(data_uri)
+                kept_any = True
                 content[bi] = {"type": "image_url", "image_url": {"url": data_uri}}
-            else:
-                content[bi] = {
-                    "type": "text",
-                    "text": f"[图片已失效：{_ref_basename(fname or 'unknown')}]",
-                }
+            elif btype == "image_url":
+                img = block.get("image_url")
+                url = img.get("url") if isinstance(img, dict) else None
+                if not (isinstance(url, str) and url.startswith("data:image")):
+                    continue
+                if kept_any and total + len(url) > max_total_bytes:
+                    content[bi] = {"type": "text", "text": _omitted_image_placeholder("")}
+                    continue
+                total += len(url)
+                kept_any = True
     return messages
 
 
