@@ -8867,6 +8867,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 replies.append(msg)
         return [] if turn_id else replies
 
+    @staticmethod
+    def _latest_reply_message(messages):
+        """本轮最新一条 assistant（不以卡片 turn_id 定位，插话/换卡后仍成立）。
+
+        _reply_messages 依赖卡片 _turn_id 与消息里的 user 匹配：插话后
+        _on_queued_user_injected 新建的卡片没有 _turn_id，按卡片边界定位会返回空，
+        导致插话/换段后整段不写 elapsed。写整轮耗时改用本方法。
+        """
+        for index in range(len(messages or []) - 1, -1, -1):
+            msg = messages[index]
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                return msg
+            if role == "user" and not _is_hook_message(msg):
+                return None
+        return None
+
+    def _stamp_final_reply_elapsed(self, elapsed: float) -> None:
+        """把轮次落定的整轮耗时写入 session.messages 本轮最后一条 assistant。"""
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        if session is None or not getattr(session, "messages", None):
+            return
+        target = self._latest_reply_message(session.messages)
+        if target is None:
+            return
+        target["elapsed"] = round(float(elapsed), 1)
+        self._session_dirty = True
     def _round_model_snapshot(self) -> tuple:
         """本轮回复真实使用的 (model_name, config_id)。
 
@@ -22775,7 +22804,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._session_switched = False
         self._is_streaming = True
         if self._response_start_time is None:
-            self._response_start_time = time.time()
+            # 切回运行中会话：本轮真实起点优先取 runner 记下的 run 开始时刻
+            # （切走期间无头继续跑，从此刻起算会把整轮耗时重置成切回后的时长）。
+            started_wall = getattr(runner, "_run_started_at", None)
+            if isinstance(started_wall, (int, float)) and not isinstance(started_wall, bool) and started_wall > 0:
+                self._response_start_time = float(started_wall)
+            else:
+                self._response_start_time = time.time()
         self._set_ai_state("streaming")
         self._toggle_send_stop(True)
         self._processed_tool_result_ids = set()
@@ -25202,6 +25237,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 盲滚底已删：终渲染高度变化经 rangeChanged 即时贴底，早于 500ms，
             # 不再与用户滚轮竞争。
 
+        # 轮次落定：把最终整轮耗时写入 session 消息并标记脏，确保随后保存落盘
+        # （_on_messages_updated 写的是最后一次消息更新时刻，早于真正的结束时刻）。
+        if elapsed is not None:
+            self._stamp_final_reply_elapsed(elapsed)
         if self.history_manager and not getattr(self, "_session_switched", False):
             self._save_current_session_to_history()
             _finished_session = self.session_manager.get_current_session()
@@ -26396,12 +26435,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._response_start_time is not None:
             # 🛡️ 用卡片快照（本轮真实配置）而非此刻窗口状态，防流式期间切换模型导致归属错乱
             _round_model, _round_cfg = self._round_model_snapshot()
-            # elapsed 只写本轮最新一条 assistant（_reply_messages 倒序，index 0 最新）：
-            # 展示端按 batch 最后一条带 elapsed 的消息取值；逐条回填会让整轮 assistant
-            # 每次保存都生成新 digest，导致 session_message_objects 重复写入（写入放大）。
-            for index, msg in enumerate(self._reply_messages(messages)):
-                if index == 0 and "elapsed" not in msg:
-                    msg["elapsed"] = round(time.time() - self._response_start_time, 1)
+            # elapsed 只写本轮最新一条 assistant（展示端按 batch 最后一条带 elapsed
+            # 的消息取值；逐条回填会让整轮 assistant 每次保存都生成新 digest，写入放大）。
+            # 定位优先用 _reply_messages；它按卡片 _turn_id 找轮边界，插话后新卡没有
+            # _turn_id 时返回空，回退 _latest_reply_message 兜底，否则插话/换段整段没耗时。
+            # 总是覆盖：merge 会沿用会话侧的旧 elapsed，不能再用 "elapsed" not in msg 判断。
+            replies = self._reply_messages(messages)
+            reply_target = replies[0] if replies else self._latest_reply_message(messages)
+            if reply_target is not None:
+                reply_target["elapsed"] = round(time.time() - self._response_start_time, 1)
+                if not reply_target.get("config_id") and _round_cfg:
+                    reply_target["config_id"] = _round_cfg
+            for msg in replies:
                 if not msg.get("config_id") and _round_cfg:
                     msg["config_id"] = _round_cfg
 
@@ -26459,11 +26504,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if session and session.messages:
                 # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
                 _round_model, _round_cfg = self._round_model_snapshot()
-                for msg in self._reply_messages(session.messages):
+                replies = self._reply_messages(session.messages)
+                target = replies[0] if replies else self._latest_reply_message(session.messages)
+                for msg in replies:
                     if "elapsed" not in msg:
                         msg["elapsed"] = round(elapsed, 1)
                     if not msg.get("config_id") and _round_cfg:
                         msg["config_id"] = _round_cfg
+                if target is not None:
+                    # 最新一条总是覆盖为落定耗时（中间值可能早于错误时刻）
+                    target["elapsed"] = round(elapsed, 1)
+                    if not target.get("config_id") and _round_cfg:
+                        target["config_id"] = _round_cfg
             self._response_start_time = None
 
         # 🔧 异常时保存已生成的部分消息到历史记录
@@ -30293,11 +30345,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         # 🛡️ 卡片快照优先（本轮真实配置），防流式期间切换模型导致归属错乱
         _round_model, _round_cfg = self._round_model_snapshot()
-        for msg in self._reply_messages(session.messages):
+        replies = self._reply_messages(session.messages)
+        target = replies[0] if replies else self._latest_reply_message(session.messages)
+        for msg in replies:
             if "elapsed" not in msg:
                 msg["elapsed"] = round(self._stop_elapsed, 1)
             if not msg.get("config_id") and _round_cfg:
                 msg["config_id"] = _round_cfg
+        if target is not None:
+            # 最新一条总是覆盖为停止时刻的最终耗时（中间值可能早于停止时刻）
+            target["elapsed"] = round(self._stop_elapsed, 1)
+            if not target.get("config_id") and _round_cfg:
+                target["config_id"] = _round_cfg
 
     def _apply_interrupted_messages_to_session(self, interrupted_messages: List[Dict[str, Any]]) -> bool:
         """将 worker 中断时的快照应用到当前 session（同步）。

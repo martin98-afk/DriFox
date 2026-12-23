@@ -504,7 +504,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._agent_name = (summary or {}).get("display_name") or agent_name
         self._ensure_web_view()
         if self._message_card is not None:
-            self._message_card.model_name = self._agent_name
+            self._message_card.set_model_name(self._agent_name)
         self._logs = self._merge_thread_logs(facade, self._bound_session_id, self._thread_id, logs)
         self._summary = summary or {}
         self._logs_provider = logs_provider

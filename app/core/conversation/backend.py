@@ -1706,6 +1706,7 @@ class ChatBackend(QObject):
         - ``stream_finished`` / ``error``：持久化最终会话（后台回复不丢）。
         """
         if name not in (
+            "stream_started",
             "content_received",
             "reasoning_content_received",
             "messages_updated",
@@ -1721,6 +1722,9 @@ class ChatBackend(QObject):
             return
         session = getattr(runner, "session", None)
         if session is None:
+            return
+        if name == "stream_started":
+            self._stamp_runner_run_start(runner)
             return
         if name in ("content_received", "reasoning_content_received"):
             piece = str(args[0] or "") if args else ""
@@ -1760,6 +1764,7 @@ class ChatBackend(QObject):
 
             current = list(getattr(session, "messages", None) or [])
             merged = merge_worker_messages(messages, current)
+            merged = self._stamp_runner_elapsed(runner, merged)
             session.set_messages(merged, preserve_compaction=False)
         else:
             # [并发] stream_finished/error 可能先于最后一批 messages_updated 到达：
@@ -1775,12 +1780,65 @@ class ChatBackend(QObject):
 
                     current = list(getattr(session, "messages", None) or [])
                     merged = merge_worker_messages(arg, current)
+                    merged = self._stamp_runner_elapsed(runner, merged)
                     session.set_messages(merged, preserve_compaction=False)
                     break
+            else:
+                # 终态不带消息快照（如 finished_with_content 只有文本）：也要把最终耗时落盘。
+                current = list(getattr(session, "messages", None) or [])
+                stamped = self._stamp_runner_elapsed(runner, current)
+                if stamped is not current:
+                    session.set_messages(stamped, preserve_compaction=False)
         terminal_event = name if name in ("stream_finished", "error") else ""
-        self._persist_runner_session(session, asynchronous=True, terminal_event=terminal_event)
-        if name in ("stream_finished", "error"):
+        if terminal_event:
             self._runner_partial_persist_at.pop(session_id, None)
+        self._persist_runner_session(session, asynchronous=True, terminal_event=terminal_event)
+        if terminal_event:
+            try:
+                runner._run_started_at = None
+            except Exception:  # noqa: BLE001 - 测试替身可能不可写
+                pass
+
+    @staticmethod
+    def _stamp_runner_run_start(runner) -> None:
+        """无头 run 起点：SessionRunner.start 已记则不覆盖（工具迭代不重置）。"""
+        if getattr(runner, "_run_started_at", None) is not None:
+            return
+        try:
+            runner._run_started_at = time.time()
+        except Exception:  # noqa: BLE001 - 测试替身可能不可写
+            pass
+
+    @staticmethod
+    def _stamp_runner_elapsed(runner, messages: list):
+        """给本轮最新一条 assistant 写整轮 elapsed（口径同 UI：now - run 起点）。
+
+        切走后 UI 回调不再执行，无头收尾必须自己补 elapsed；只改副本，
+        无起点或本轮尚无 assistant 时原样返回（同一列表对象）。
+        """
+        started = getattr(runner, "_run_started_at", None)
+        if not isinstance(started, (int, float)) or isinstance(started, bool) or started <= 0:
+            return messages
+        from app.core.conversation.message_content import _is_hook_message
+
+        target_index = -1
+        for index in range(len(messages) - 1, -1, -1):
+            msg = messages[index]
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                target_index = index
+                break
+            if role == "user" and not _is_hook_message(msg):
+                break  # 本轮尚无 assistant
+        if target_index < 0:
+            return messages
+        stamped = list(messages)
+        patched = dict(stamped[target_index])
+        patched["elapsed"] = round(max(0.0, time.time() - float(started)), 1)
+        stamped[target_index] = patched
+        return stamped
 
     def set_session_terminal_hook(self, hook: Optional[Callable[[str, str], None]]) -> None:
         """登记后台会话终态回调（session_id, event_name）——团队邮件按会话收尾用。"""
