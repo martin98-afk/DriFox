@@ -470,7 +470,7 @@ class WorktreeService:
         if branch:
             display = branch if len(branch) <= 20 else branch[:8] + "…" + branch[-8:]
             bw.setText(display)
-            bw.setToolTip(f"分支: {branch}\n点击打开工作树页")
+            bw.setToolTip(f"分支: {branch}\n点击切换工作树")
             bw.setVisible(True)
         else:
             bw.setVisible(False)

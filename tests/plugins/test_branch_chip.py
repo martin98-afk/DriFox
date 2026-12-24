@@ -42,8 +42,9 @@ def test_git_timeout_marks_not_ok(branch_mod):
     assert captured[0][2] == ""
 
 
-def test_chip_click_triggers_on_release_not_press(branch_mod, qapp, monkeypatch):
-    """按下不触发；原地松开才展开工作树（标题栏拖窗会被误当点击）。"""
+def test_chip_click_opens_menu_not_plugin_page(branch_mod, qapp, monkeypatch):
+    """按下不触发；原地松开只弹工作树菜单，点「管理工作树」才打开工作树插件页。"""
+    from PyQt5 import sip
     from PyQt5.QtCore import QPoint, Qt
     from PyQt5.QtTest import QTest
 
@@ -57,7 +58,57 @@ def test_chip_click_triggers_on_release_not_press(branch_mod, qapp, monkeypatch)
     QTest.mousePress(chip, Qt.LeftButton, pos=center)
     assert calls == []
     QTest.mouseRelease(chip, Qt.LeftButton, pos=center)
-    assert calls == ["worktree-manager"]
+    assert calls == [], "点击分支标签不得直接打开工作树插件页"
+    menu = chip._worktree_menu
+    assert menu is not None and menu.isVisible(), "应弹出工作树切换菜单"
+    menu.manage.click()
+    assert calls == ["worktree-manager"], "只有点「管理工作树」才打开工作树插件页"
+    if not sip.isdeleted(menu):
+        menu.close()
+    chip.close()
+
+
+def test_worktree_menu_lists_worktrees_and_switches(branch_mod, qapp, monkeypatch, tmp_path):
+    """弹窗列出已有工作树（主仓库在前、当前项打勾），点条目切换。"""
+    from types import SimpleNamespace
+
+    from PyQt5 import sip
+    from PyQt5.QtCore import Qt
+
+    menu_mod = importlib.import_module("branch_menu")
+    main_dir = tmp_path / "repo"
+    wt_dir = tmp_path / "wt-feature"
+    main_dir.mkdir()
+    wt_dir.mkdir()
+    info = SimpleNamespace(
+        worktrees=[
+            SimpleNamespace(path=str(wt_dir), branch="feat/x", is_main=False, is_bare=False),
+            SimpleNamespace(path=str(main_dir), branch="main", is_main=True, is_bare=False),
+        ]
+    )
+    monkeypatch.setattr(menu_mod.GitWorktreeDetector, "get_repo_info", staticmethod(lambda *a, **k: info))
+    switched = []
+    host = SimpleNamespace(
+        _current_project="DriFox-Servo",
+        _resolve_project_workdir=lambda: str(main_dir),
+        _switch_to_worktree=lambda path: switched.append(path),
+    )
+    menu = menu_mod.WorktreeMenu(None, host)
+    menu.open()
+    try:
+        assert menu.list.count() == 2
+        first, second = menu.list.item(0), menu.list.item(1)
+        assert first.text() == "main" and first.data(menu_mod._CHECK_ROLE) is True
+        assert second.text() == "feat/x" and second.data(menu_mod._CHECK_ROLE) is False
+        assert second.data(Qt.UserRole) == str(wt_dir)
+        assert menu.search.placeholderText() == "搜索DriFox-Servo分支"
+        menu.search.setText("feat")
+        assert first.isHidden() and not second.isHidden()
+        menu._choose(second)
+        assert switched == [str(wt_dir)]
+    finally:
+        if not sip.isdeleted(menu):
+            menu.close()
 
 
 def test_chip_drag_release_does_not_trigger(branch_mod, qapp, monkeypatch):

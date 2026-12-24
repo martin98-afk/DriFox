@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QWidget
 
 
 @pytest.mark.ui
@@ -25,9 +26,20 @@ def test_branch_opens_left_and_share_history_opens_right(ui_app, qtbot):
         # ui_app 构造时可能尚未注册插件，用标题栏同一工厂装配。
         chip = win._branch_widget or registry.get_titlebar_widget("branch").widget_factory(win)
         qtbot.mouseClick(chip, Qt.LeftButton)
+        menu = next(
+            (m for m in chip.findChildren(QWidget) if m.objectName() == "branchMenuPopup" and m.isVisible()),
+            None,
+        )
+        assert menu is not None, "点击分支标签应弹出工作树切换菜单"
         page = registry.get_floating_card_widget("worktree-manager")
-        assert page is not None
-        qtbot.waitUntil(lambda: page.isVisible() and tm._global_left_wrapper.width() > 60)
+        assert page is None or not page.isVisible(), "点击分支标签不得直接打开工作树插件页"
+        qtbot.mouseClick(menu.manage, Qt.LeftButton)
+        qtbot.waitUntil(
+            lambda: (p := registry.get_floating_card_widget("worktree-manager")) is not None
+            and p.isVisible()
+            and tm._global_left_wrapper.width() > 60
+        )
+        page = registry.get_floating_card_widget("worktree-manager")
         assert tm._global_left_wrapper.isAncestorOf(page)
         assert page._current_project == win._current_project
         assert not tm.is_workbench_visible()

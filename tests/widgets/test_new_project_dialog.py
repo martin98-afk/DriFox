@@ -105,31 +105,45 @@ class TestNewProjectDialog:
         finally:
             dlg.close()
 
-    def test_picker_accepts_multiple_directories(self, tmp_path):
-        from PyQt5.QtCore import QItemSelectionModel
-        from PyQt5.QtTest import QTest
-
-        from app.widgets.new_project_dialog import _WorkspacePicker
-
-        paths = [tmp_path / "one", tmp_path / "two"]
-        for path in paths:
-            path.mkdir()
-        picker = _WorkspacePicker(_host(), str(tmp_path))
+    def test_choose_folder_uses_native_directory_dialog(self, tmp_path):
+        picked = str(tmp_path / "one")
+        (tmp_path / "one").mkdir()
+        dlg = _dialog()
         try:
-            picker.show()
-            view = next(v for v in picker._views if v and v.isVisible())
-            for _ in range(100):
-                if view.model().rowCount(view.rootIndex()) == 2:
-                    break
-                QTest.qWait(10)
-            for i in range(2):
-                index = view.model().index(i, 0, view.rootIndex())
-                assert index.isValid()
-                view.selectionModel().select(index, QItemSelectionModel.Select | QItemSelectionModel.Rows)
-            picker.accept()
-            assert set(picker.paths) == {str(path) for path in paths}
+            with patch(
+                "app.widgets.new_project_dialog.QFileDialog.getExistingDirectory", return_value=picked
+            ) as picker:
+                dlg._choose_folder()
+            picker.assert_called_once()
+            assert dlg.workspaces == [picked.replace("\\", "/")]
         finally:
-            picker.close()
+            dlg.close()
+
+    def test_long_path_stays_inside_scroll_area(self):
+        long_path = "/tmp/" + "/".join(["very-long-directory-name"] * 8)
+        dlg = _dialog(workspaces=[long_path])
+        try:
+            QApplication.instance().processEvents()
+            content = dlg._picked_state.widget()
+            assert content is not None
+            assert content.width() <= dlg._picked_state.viewport().width()
+            from app.widgets.new_project_dialog import _ElidedLabel
+
+            labels = [label for label in content.findChildren(_ElidedLabel) if label.text()]
+            assert labels
+            for label in labels:
+                assert label.width() <= content.width()
+                assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width() + 2
+        finally:
+            dlg.close()
+
+    def test_edit_original_name_not_treated_as_duplicate(self):
+        dlg = _dialog(["demo", "other"], project_name=" DEMO ", workspaces=["/tmp/foo"])
+        try:
+            assert dlg._create_btn.isEnabled()
+            assert "已存在" not in dlg._error_label.text()
+        finally:
+            dlg.close()
 
 
 class TestNewProjectEntry:

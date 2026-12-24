@@ -10,6 +10,7 @@ import copy
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -3080,6 +3081,25 @@ class ChatBackend(QObject):
         return None
 
     # ========== 会话管理 ==========
+
+    def reset_project_context_dedup(self, session_id: str = "") -> None:
+        """清掉项目上下文注入去重指纹（会话消息被本地清空/删除/撤销后调用）。
+
+        project_notes hook 的 PreUserMessage 去重按 (session_id, project_root)
+        记上次注入的内容指纹。消息被截断后历史里那份注入已不在，指纹仍在会
+        让下一次发送判「未变化」永久跳过注入（多工作区的附加工作区列表也一起
+        丢失）。只清该会话的键，不影响其它会话。
+        """
+        state = sys.modules.get("_drifox_project_notes_dedup_state")
+        if state is None:
+            return
+        with state.LOCK:
+            if not session_id:
+                state.FP.clear()
+                return
+            prefix = f"{session_id}\x00"
+            for key in [k for k in state.FP if isinstance(k, str) and k.startswith(prefix)]:
+                state.FP.pop(key, None)
 
     def _build_worktree_context_dict(self, session_id: str = "") -> Dict[str, Any]:
         """构建 worktree + 路径使用建议上下文（PreUserMessage 每次触发时更新）

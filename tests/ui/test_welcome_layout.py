@@ -6,7 +6,7 @@ import pytest
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QLabel, QPushButton
+from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 from app.widgets.project_tray import _ProjectMenu
@@ -202,11 +202,25 @@ def test_welcome_panel_triggers_toggle(ui_app, qtbot):
         window._install_titlebar_widgets()
         branch = window._branch_widget
         branch.show()
-        for expected in (True, False, True, False):
-            QTest.mouseClick(branch, Qt.LeftButton)
-            page = registry.get_floating_card_widget("worktree-manager", main_widget=window)
-            assert page is not None
-            qtbot.waitUntil(lambda: page.isVisible() == expected)
+        # 点分支标签只弹工作树切换菜单，不直接打开工作树插件页
+        QTest.mouseClick(branch, Qt.LeftButton)
+        branch_menu = next(
+            (m for m in branch.findChildren(QWidget) if m.objectName() == "branchMenuPopup" and m.isVisible()),
+            None,
+        )
+        assert branch_menu is not None, "点击分支标签应弹出工作树切换菜单"
+        page = registry.get_floating_card_widget("worktree-manager", main_widget=window)
+        assert page is None or not page.isVisible(), "点击分支标签不得直接打开工作树插件页"
+        # 点「管理工作树」才打开工作树插件页
+        QTest.mouseClick(branch_menu.manage, Qt.LeftButton)
+        qtbot.waitUntil(
+            lambda: (p := registry.get_floating_card_widget("worktree-manager", main_widget=window)) is not None
+            and p.isVisible()
+        )
+        page = registry.get_floating_card_widget("worktree-manager", main_widget=window)
+        # 页面可见时再点分支标签：沿用原事件过滤器关闭页面
+        QTest.mouseClick(branch, Qt.LeftButton)
+        qtbot.waitUntil(lambda: not page.isVisible())
 
         # 历史列表已打开时，第一次点管理应展开项目；再次点击才关闭整张卡。
         window._open_project_selector_panel()

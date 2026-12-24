@@ -18500,6 +18500,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._invalidate_current_session_card_cache()
         self._history_preview_messages = None
         session = self.session_manager.get_current_session()
+        # 清空/截断/删除/撤销消息后，历史里的项目上下文注入随之消失，
+        # 清掉该会话的去重指纹，下一次发送才会重新注入（含多工作区列表）。
+        backend = getattr(self, "backend", None)
+        reset_dedup = getattr(backend, "reset_project_context_dedup", None)
+        if session and getattr(session, "session_id", "") and callable(reset_dedup):
+            reset_dedup(session.session_id)
 
         # [DEBUG-diagnose-welcome] 诊断欢迎卡片显示问题
         _diag_session_empty = is_session_empty(session)

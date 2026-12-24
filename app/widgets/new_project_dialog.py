@@ -3,21 +3,17 @@
 
 import os
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
-    QAbstractItemView,
     QFileDialog,
-    QFileSystemModel,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListView,
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QTreeView,
     QVBoxLayout,
     QWidget,
 )
@@ -28,35 +24,30 @@ from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar
 from app.utils.utils import get_font_family_css, get_icon
 
 
-class _WorkspacePicker(QFileDialog):
-    """Qt 的目录模式默认只返回一个目录，显式收集当前视图中多选的行。"""
+class _ElidedLabel(QLabel):
+    """按实际可用宽度中间省略：长路径不会撑开滚动区。"""
 
-    def __init__(self, parent, start_dir):
-        super().__init__(parent, "选择工作区（按住 Ctrl 或 ⌘ 可多选）", start_dir)
-        self.setOption(QFileDialog.DontUseNativeDialog)
-        self.setOption(QFileDialog.ShowDirsOnly)
-        self.setOption(QFileDialog.DontResolveSymlinks)
-        self.setFileMode(QFileDialog.Directory)
-        self.paths = []
-        self._views = (self.findChild(QListView, "listView"), self.findChild(QTreeView, "treeView"))
-        for view in self._views:
-            if view is not None:
-                view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+    def __init__(self, text, parent=None):
+        super().__init__(parent)
+        self._full_text = text
+        self._shown_text = text
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setText(text)
 
-    def accept(self):
-        for view in self._views:
-            if view is None or not view.isVisible():
-                continue
-            selection = view.selectionModel()
-            model = view.model()
-            if selection is None or not isinstance(model, QFileSystemModel):
-                continue
-            rows = selection.selectedRows()
-            if len(rows) > 1:
-                self.paths = [model.filePath(index) for index in rows]
-                self.done(self.Accepted)
-                return
-        super().accept()
+    def sizeHint(self):
+        return QSize(0, super().sizeHint().height())
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        shown = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideMiddle, max(0, self.width()))
+        if shown != self._shown_text:
+            self._shown_text = shown
+            self.setText(shown)
 
 
 class NewProjectDialog(MaskDialogBase):
@@ -70,7 +61,12 @@ class NewProjectDialog(MaskDialogBase):
     def __init__(self, parent=None, existing_projects=(), *, project_name="", workspaces=()):
         super().__init__(parent)
         self._original_name = project_name
-        self._existing = {str(name).strip().casefold() for name in existing_projects if name != project_name}
+        original_key = str(project_name).strip().casefold()
+        self._existing = {
+            key
+            for key in (str(name).strip().casefold() for name in existing_projects)
+            if key and key != original_key
+        }
         self._paths = normalize_workspace_paths(list(workspaces))
         self._build_ui()
         self._name_edit.setText(project_name)
@@ -204,7 +200,7 @@ class NewProjectDialog(MaskDialogBase):
 
         zone_layout = QVBoxLayout(zone)
         zone_layout.setContentsMargins(6, 6, 6, 6)
-        self._empty_state = QPushButton("选择或拖入多个文件夹\n留空时使用默认项目目录", zone)
+        self._empty_state = QPushButton("点击选择文件夹，或直接拖入（可多个）\n留空时使用默认项目目录", zone)
         self._empty_state.setCursor(Qt.CursorShape.PointingHandCursor)
         self._empty_state.setStyleSheet(f"""
             QPushButton {{
@@ -254,10 +250,8 @@ class NewProjectDialog(MaskDialogBase):
             (os.path.basename(path) or path, 13, Colors.TEXT_PRIMARY),
             (path, 11, Colors.TEXT_MUTED),
         ):
-            label = QLabel()
-            label.setTextFormat(Qt.TextFormat.PlainText)
+            label = _ElidedLabel(text)
             label.setStyleSheet(f"color: {color}; {get_font_family_css()} {font_size_css(size)}")
-            label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideMiddle, self.CARD_WIDTH - 220))
             label.setToolTip(path)
             labels.addWidget(label)
         row.addLayout(labels, 1)
@@ -361,10 +355,14 @@ class NewProjectDialog(MaskDialogBase):
 
     def _choose_folder(self):
         start = os.path.dirname(self._paths[-1]) if self._paths else os.path.expanduser("~")
-        picker = _WorkspacePicker(self, start)
-        if picker.exec_():
-            self.add_workspaces(picker.paths or picker.selectedFiles())
-        picker.deleteLater()
+        path = QFileDialog.getExistingDirectory(
+            self,
+            "选择工作区",
+            start,
+            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
+        )
+        if path:
+            self.add_workspaces([path])
 
     @staticmethod
     def _dropped_folders(event) -> list[str]:

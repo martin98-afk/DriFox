@@ -154,3 +154,36 @@ def test_notes_byte_budget_preserves_utf8(tmp_path):
     result = _notes(tmp_path)
     assert result.count("甲") == m._PROJECT_NOTES_BYTES // 3
     assert "尾部" not in result and "32 KiB" in result and "�" not in result
+
+
+def test_context_dedup_cleared_after_local_message_mutation(monkeypatch, tmp_path):
+    """清空/截断/删除消息后清指纹 → 下一次发送重新注入（含多工作区列表）。"""
+    _patch_mgr(monkeypatch, _Mgr())
+    monkeypatch.setattr(m, "_build_git_status_block", lambda cwd: "")
+    state = m._dedup_state()
+    with state.LOCK:
+        state.FP.clear()
+    try:
+        from app.core.conversation.backend import ChatBackend
+
+        ctx = {
+            "current_role": "primary",
+            "session_id": "sid-dedup",
+            "project_root": str(tmp_path),
+            "additional_workspaces": ["/extra/workspace"],
+        }
+        first = m.hook_context("PreUserMessage", ctx)
+        assert "## 项目上下文" in first and "/extra/workspace" in first
+        assert m.hook_context("PreUserMessage", ctx) == ""  # 内容未变跳过
+
+        other = dict(ctx, session_id="sid-other")
+        assert "## 项目上下文" in m.hook_context("PreUserMessage", other)
+        assert m.hook_context("PreUserMessage", other) == ""
+
+        ChatBackend.reset_project_context_dedup(object(), "sid-dedup")
+        again = m.hook_context("PreUserMessage", ctx)
+        assert "## 项目上下文" in again and "/extra/workspace" in again
+        assert m.hook_context("PreUserMessage", other) == ""  # 其他会话不受影响
+    finally:
+        with state.LOCK:
+            state.FP.clear()
