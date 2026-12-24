@@ -2830,7 +2830,7 @@ class TabPanel(QWidget):
         self._tree_new_project_btn.setIcon(FIF.ADD)
         self._tree_new_project_btn.setFixedSize(20, 20)
         self._tree_new_project_btn.setCursor(Qt.PointingHandCursor)
-        self._tree_new_project_btn.setToolTip("新建项目（选择项目根目录）")
+        self._tree_new_project_btn.setToolTip("新建项目（可选择多个工作区）")
         self._tree_new_project_btn.clicked.connect(lambda *_a: self.newProjectRequested.emit())
         _tree_header_layout.addWidget(self._tree_new_project_btn)
         layout.addWidget(self._tree_header)

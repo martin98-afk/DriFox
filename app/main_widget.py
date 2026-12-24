@@ -8335,7 +8335,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 若顺序反转（先 CardManager 后 show_card），_do_expand 会在卡片
         # fixedHeight 尚未设置时读取 QScrollArea 默认 sizeHint（≈72px=2 item），
         # 导致容器动画到错误高度且因动画钳制 maximumHeight 不触发 Resize 修正。
-        card.show_card(workdir, query, project=getattr(self, "_current_project", ""))
+        project = getattr(self, "_current_project", "")
+        memory = self.backend.memory_manager
+        extras = []
+        if memory and not self._is_temp_scope:
+            extras = memory.additional_workspaces(project, workdir)
+        card.show_card(workdir, query, project=project, additional_roots=extras)
         self._card_manager.show_card("file_mention", self._window_id)
         # 把焦点还给输入框
         self.input_area.setFocus(Qt.OtherFocusReason)
@@ -27922,7 +27927,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _build_project_root_dir_map(self, projects: List[str]) -> Dict[str, str]:
         """构建项目根目录映射 {项目名: 根目录路径}（未设置的项目不会出现）
 
-        根目录来源于 project_workdir 表记录的项目工作目录（每个项目最多 1 个）。
+        根目录取 project_workdir 表记录的主工作区。
         若 DB 中无根目录但实例缓存有临时工作目录，也一并返回。
         """
         root_dir_map: Dict[str, str] = {}
@@ -28291,35 +28296,36 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except Exception:
                 pass
 
-    def _on_project_renamed(self, old_name: str, new_name: str):
+    def _on_project_renamed(self, old_name: str, new_name: str, root: str = ""):
         """同步活跃窗口中的项目上下文，避免后续保存沿用旧项目名。"""
         from app.core.infra import window_registry
 
+        if old_name != new_name and _state_get("current_project", "") == old_name:
+            _state_set("current_project", new_name)
         for win in window_registry.alive_window_instances():
             if getattr(win, "_is_destroyed", False):
                 continue
             workdirs = getattr(win, "_current_workdir", None)
-            if isinstance(workdirs, dict) and old_name in workdirs:
-                workdirs[new_name] = workdirs.pop(old_name)
+            if isinstance(workdirs, dict):
+                previous = workdirs.pop(old_name, "")
+                if root or previous:
+                    workdirs[new_name] = root or previous
 
-            session = None
             backend = getattr(win, "backend", None)
-            manager = getattr(backend, "session_manager", None) if backend else None
+            manager = getattr(backend, "session_manager", None)
             if manager is not None:
-                getter = getattr(manager, "get_current_session", None)
-                if callable(getter):
-                    try:
-                        session = getter()
-                    except Exception:
-                        session = None
-            if session is not None and getattr(session, "originating_project", "") == old_name:
-                session.originating_project = new_name
+                # 后台会话也可能再次保存，避免它们把旧项目名写回数据库。
+                for session in manager.get_all_sessions():
+                    if (session.originating_project or session.metadata.get("project")) != old_name:
+                        continue
+                    session.originating_project = new_name
+                    session.metadata["project"] = new_name
+                    if root and not session.is_temp and not session.metadata.get("worktree_path"):
+                        session.metadata["workdir"] = root
 
             if getattr(win, "_current_project", None) != old_name:
                 continue
             win._current_project = new_name
-            if _state_get("current_project", "") == old_name:
-                _state_set("current_project", new_name)
             if backend:
                 backend._current_project = new_name
                 if backend.tool_executor:
@@ -28340,6 +28346,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
                     team = TeamManager.get_instance()
                     team.set_project_for_run_id(new_name, run_id, team_name=win._team_name or team.DEFAULT_TEAM)
+                    if root:
+                        team.set_team_workdir(root, run_id=run_id)
                 except Exception as e:
                     logger.warning(f"[ProjectRename] 团队项目同步失败: {e}")
 
@@ -28925,134 +28933,85 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
     def _on_project_folder_dropped(self, folder_path: str):
-        """拖拽文件夹到项目选择卡片时的处理
+        """拖入文件夹时也可继续添加其他工作区。"""
+        self._on_project_open_folder_btn(folder_path)
 
-        1. 弹出对话框让用户确认/修改项目名（默认使用文件夹名）
-        2. 创建项目并绑定该目录（复用 _create_project_with_folder）
-
-        弹窗入口（项目浮层「新建项目」/ 工作区树「+」）走
-        ``_on_project_open_folder_btn``，不经过这里。
-        """
-        from app.widgets.common_dialogs import SingleInputDialog
-
-        # ── 提取文件夹名作为默认项目名 ──
-        folder_name = os.path.basename(folder_path.rstrip("/\\"))
-
-        # ── 弹出输入对话框（统一样式） ──
-        _project_name: list[str] = [""]
-
-        def _on_project_created(name: str):
-            _project_name[0] = name
-
-        _dialog = SingleInputDialog(
-            title="📁 新建项目",
-            hint="将自动绑定此文件夹为项目根目录",
-            placeholder="项目名称",
-            default_text=folder_name,
-            confirm_text="创建",
-            cancel_text="取消",
-            # parent 取顶层主窗口（Tab 模式下为 TabManagerWindow），而非 self 这个
-            # 嵌入 QStackedWidget 的子 widget——MaskDialogBase 用 parent 尺寸铺遮罩，
-            # 传子 widget 会导致遮罩只覆盖聊天区、弹窗层级/定位异常。
-            parent=self.window(),
-        )
-        _dialog.confirmed.connect(_on_project_created)
-        _dialog.exec_()
-        project_name = _project_name[0]
-
-        if not project_name:
-            return
-        self._create_project_with_folder(project_name, folder_path)
-
-    def _create_project_with_folder(self, project_name: str, folder_path: str):
-        """创建项目并把 folder_path 绑定为根目录。
-
-        拖拽文件夹与新建项目弹窗（选定源文件夹）共用此流程。
-        """
-        # ── 检查项目名是否已存在 ──
-        projects = self.history_manager.get_projects() if self.history_manager else ["默认项目"]
-        if project_name in projects:
-            InfoBar.warning(
-                title="项目已存在",
-                content=f"项目「{project_name}」已存在，请使用其他名称",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-            return
-
-        # ── 创建项目 ──
-        # 传入 root_dir=folder_path：直接绑定指定文件夹为工作目录，
-        # 不再创建默认项目文件夹（~/.drifox/workspaces/<project>/），
-        # AGENTS.md 等文件写入指定路径而非默认路径。
-        self._on_new_project_created(project_name, root_dir=folder_path)
-
-        # ── 将文件夹设为工作目录（根目录） ──
-        try:
-            if self.backend and self.backend.memory_manager:
-                self.backend.memory_manager.set_working_directory(project_name, folder_path)
-                logger.info(f"[MainWidget] 已绑定项目「{project_name}」根目录: {folder_path}")
-
-            # 同步实例缓存（与手动设置工作目录路径保持一致）
-            # 修复 bug：_on_new_project_created 内部调用的 _sync_working_directory 在
-            # 写库之前执行，导致 _instance_workdir 被错误缓存为空字符串，
-            # 后续 _get_effective_workdir 返回 None，has_active_wd=False，
-            # 工作树页永远不显示。
-            self._current_workdir[project_name] = folder_path
-            # 同步到 tool_executor
-            if self.backend and self.backend.tool_executor:
-                self.backend.tool_executor.set_workdir(folder_path)
-            # 刷新顶部项目 icon 右侧的分支标签
-            # 修复：_on_new_project_created 中的 _update_branch 在写库之前调用，
-            # 此时 DB 没有 workdir，分支标签停留在旧状态（隐藏或显示旧分支）。
-            self._update_branch()
-
-            # ── 刷新插件内的项目选择面板 ──
-            self._refresh_project_selector()
-
-            InfoBar.success(
-                title="项目已创建",
-                content=f"已创建项目「{project_name}」并绑定根目录",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-        except Exception as e:
-            logger.error(f"[MainWidget] 绑定项目根目录失败: {e}")
-            InfoBar.error(
-                title="绑定失败",
-                content=f"项目「{project_name}」创建成功，但绑定根目录时出错: {e}",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                duration=5000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-            )
-
-    def _on_project_open_folder_btn(self):
-        """新建项目入口：弹出新建项目卡片（项目名称 + 源文件夹）。
-
-        弹窗内「添加」才打开文件夹选择器；名称与目录填妥后由
-        ``_on_project_created_from_dialog`` 落库。
-        """
+    def _on_project_open_folder_btn(self, folder_path: str = ""):
+        """新建项目入口，遮罩覆盖顶层窗口。"""
         from app.widgets.new_project_dialog import NewProjectDialog
 
         dialog = NewProjectDialog(
-            # parent 取顶层主窗口（Tab 模式下为 TabManagerWindow），而非 self 这个
-            # 嵌入 QStackedWidget 的子 widget——MaskDialogBase 用 parent 尺寸铺遮罩。
             parent=self.window(),
             existing_projects=self.history_manager.get_projects() if self.history_manager else [],
         )
+        if folder_path:
+            dialog.add_workspaces([folder_path])
         dialog.created.connect(self._on_project_created_from_dialog)
         dialog.exec_()
+        dialog.deleteLater()
 
-    def _on_project_created_from_dialog(self, project_name: str, source_dir: str):
-        """新建项目卡片确认：有源文件夹则绑定该目录，未选则用默认项目目录。"""
-        if source_dir:
-            self._create_project_with_folder(project_name, source_dir)
-        else:
+    def _on_project_created_from_dialog(self, project_name: str, workspaces: list[str]):
+        """先保存完整绑定，再切换项目。流式期间由新标签页接管工作目录。"""
+        if not workspaces:
             self._on_new_project_created(project_name)
+            return
+        memory = self.backend.memory_manager
+        if not memory or not memory.set_project_workspaces(project_name, workspaces):
+            InfoBar.error(title="创建失败", content="无法保存项目工作区", parent=self.window())
+            return
+        self._on_new_project_created(project_name, root_dir=workspaces[0])
+        self._refresh_project_selector()
+        InfoBar.success(
+            title="项目已创建",
+            content=f"项目「{project_name}」已绑定 {len(workspaces)} 个工作区",
+            parent=self.window(),
+        )
+
+    def _on_edit_project(self, project: str) -> str | None:
+        """返回保存后的名称，取消返回原名，失败返回 None。"""
+        from app.widgets.new_project_dialog import NewProjectDialog
+
+        memory = self.backend.memory_manager
+        try:
+            original = memory.get_project_workspaces(project)
+            dialog = NewProjectDialog(
+                parent=self.window(),
+                existing_projects=self.history_manager.get_projects(),
+                project_name=project,
+                workspaces=original,
+            )
+            accepted = dialog.exec_()
+            name, paths = dialog.project_name, dialog.workspaces
+            dialog.deleteLater()
+            if not accepted or (name == project and paths == original):
+                return project
+
+            changed = paths != original
+            if changed and not paths:
+                base = self._default_workspaces_dir()
+                default = base / name
+                if default.parent != base or name in {".", ".."}:
+                    raise ValueError("请使用有效的目录名，或选择工作区")
+                default.mkdir(parents=True, exist_ok=True)
+                paths = [str(default)]
+            if name == project:
+                saved = memory.set_project_workspaces(project, paths)
+            else:
+                saved = self.history_manager.rename_project(project, name, workspaces=paths if changed else None)
+            if not saved:
+                raise RuntimeError("项目名称已被占用或无法写入项目设置")
+        except Exception as e:
+            logger.warning(f"[MainWidget] 编辑项目失败: {e}")
+            InfoBar.error(title="编辑项目失败", content=str(e), parent=self.window())
+            return None
+
+        # 仅改变附加目录时无需重置各窗口的独立工作树。
+        root = paths[0] if paths[:1] != original[:1] else ""
+        if name != project or root:
+            self._on_project_renamed(project, name, root)
+        self._refresh_project_selector()
+        self._notify_history_data_changed()
+        return name
 
     def _on_working_dir_changed(self, file_path: str):
         """工作目录变更 → 更新实例缓存 + 同步到工具执行器 + 刷新分支标签

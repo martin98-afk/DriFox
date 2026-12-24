@@ -50,6 +50,22 @@ def _ui_driver_armed():
     setArmed(False)
 
 
+@pytest.fixture
+def ui_capture(qtbot):
+    """仅后台自测在关键操作后保留离屏截图，普通 UI 测试不额外等待或写盘。"""
+
+    def capture(widget, name, delay=300):
+        if directory := os.environ.get("DRIFOX_SELFTEST_OUTPUT"):
+            from tools.ui_driver import screenshot
+
+            qtbot.wait(delay)
+            data = screenshot(widget)
+            assert data, "没有获得截图"
+            (Path(directory) / f"{name}.png").write_bytes(data)
+
+    return capture
+
+
 @pytest.fixture(scope="session")
 def ui_app(request):
     """session 级：完整主窗口（含插件栈），不 exec_，由 qtbot 泵事件。

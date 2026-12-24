@@ -145,7 +145,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
 
 
 @pytest.mark.ui
-def test_welcome_temporary_scope_round_trip(ui_app, qtbot):
+def test_welcome_temporary_scope_round_trip(ui_app, qtbot, ui_capture):
     window = ui_app["chat_window"]
     manager = ui_app["tm"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -172,6 +172,7 @@ def test_welcome_temporary_scope_round_trip(ui_app, qtbot):
         assert window.session_manager.get_current_session().is_temp
         assert window._project_tray.handle.text() == "临时会话"
         assert window._project_branch_container.isHidden()
+        ui_capture(manager, "temporary")
         menu = open_menu()
         menu.search.setText(original_project)
         QTest.keyClick(menu.search, Qt.Key_Return)
@@ -240,8 +241,7 @@ def test_conversation_status_shares_composer_tray(ui_app, qtbot, monkeypatch):
         assert tray._members is None and tray.queue_button is None
         assert queue._hint_label.isVisible() and queue._count_label.isHidden()
         pending.extend(
-            {"id": str(i), "text": f"排队消息 {i}", "session_id": window._current_session_id}
-            for i in range(2, 9)
+            {"id": str(i), "text": f"排队消息 {i}", "session_id": window._current_session_id} for i in range(2, 9)
         )
         window._refresh_queue_card()
         qtbot.waitUntil(lambda: queue._scroll.verticalScrollBar().maximum() > 0)
@@ -267,7 +267,7 @@ def test_conversation_status_shares_composer_tray(ui_app, qtbot, monkeypatch):
 
 
 @pytest.mark.ui
-def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypatch):
+def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypatch, ui_capture):
     """经过真实的项目菜单和发送按钮，覆盖切换过程中按钮复位的副作用。"""
     window = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -302,6 +302,7 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
         editor.insertPlainText("第二份")
         choose("草稿甲")
         assert editor.toPlainText() == "第一份" and window._attachments == [attachment]
+        ui_capture(ui_app["tm"], "draft")
         choose("草稿乙")
         assert editor.toPlainText() == "第二份" and not window._attachments
         QTest.keyClick(editor, Qt.Key_Return)

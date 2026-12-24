@@ -1198,6 +1198,10 @@ def hook_context(event: str, context: dict) -> str:
     ctx_lines.append(f"- 项目根目录: {project_root}")
     ctx_lines.append("- 根目录内：用相对路径（如 `src/main.py`），节省 token")
     ctx_lines.append("- 根目录外：用绝对路径")
+    extra = ctx.get("additional_workspaces")
+    if extra:
+        ctx_lines.append("- 项目还绑定了以下工作区，访问时使用绝对路径：")
+        ctx_lines.extend(f"  - {path}" for path in extra)
 
     git_block = _build_git_status_block(project_root)
     if git_block:

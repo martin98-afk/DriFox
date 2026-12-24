@@ -5,7 +5,9 @@ description: "DriFox 仓库开发与调试。用于主程序、插件、真实�
 
 # DriFox 开发技能（drifox-dev · 有状态 · 渐进式披露）
 
-要启动独立测试窗口、复现鼠标操作、保存截图、录制或回放，直接从[真实窗口调试手册](references/window-debugging.md)选一个 pytest 节点。每次运行由夹具创建临时数据目录。手测用 `main.py`，回归用例由 pytest 构建真实窗口。
+源码版验证草稿和附件、临时会话、设置搜索或侧栏会话搜索时，优先调用 `ui_selftest` 一次运行全部场景，或指定 `case` 为 `draft`、`temporary`、`settings`、`history`。读取返回的 `status` 和 `cases` 判断结果，失败时查看 `directory` 下的截图和日志。工具不可用时可在待测仓库运行 `python -m tools.ui_selftest`。工具测试的是宿主源码目录，验证其他工作树时在对应目录运行命令行。
+
+其他场景要启动独立测试窗口、复现鼠标操作、保存截图、录制或回放，直接从[真实窗口调试手册](references/window-debugging.md)选一个 pytest 节点。每次运行由夹具创建临时数据目录。手测用 `main.py`，回归用例由 pytest 构建真实窗口。
 
 ## 0. 工作区状态
 

@@ -922,7 +922,12 @@ class SendableTextEdit(TextEdit):
         token = raw.rstrip(" \t\u3000")
         if not token:
             return False
-        path = token if os.path.isabs(token) else os.path.join(root_dir, token)
+        card = self._get_file_mention_card()
+        resolve = getattr(card, "resolve_mention_path", None)
+        if callable(resolve) and card.root_dir:
+            path = resolve(token)
+        else:
+            path = os.path.join(root_dir, token)
         path = os.path.normpath(path)
         if not os.path.exists(path):
             return False

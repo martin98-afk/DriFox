@@ -1,19 +1,9 @@
 # -*- coding: utf-8 -*-
-"""新建项目弹窗（Codex 风格）行为回归。
+"""新建与编辑项目的工作区、校验及主窗口入口。"""
 
-背景：项目浮层「新建项目」原先直接弹文件夹选择器，选完目录再弹一次名称
-输入框，两步割裂。现改为单个卡片：项目名称 + 源文件夹同屏填写，创建按钮
-做空名/重名即时校验。本文件锁定弹窗校验与信号契约，以及主窗口入口不再
-直连 QFileDialog。
-"""
-import sys
 from unittest.mock import MagicMock, patch
 
 from PyQt5.QtWidgets import QApplication, QWidget
-
-
-def _ensure_qapp():
-    return QApplication.instance() or QApplication(sys.argv)
 
 
 def _host():
@@ -27,10 +17,10 @@ def _host():
     return host
 
 
-def _dialog(existing=()):
+def _dialog(existing=(), **kwargs):
     from app.widgets.new_project_dialog import NewProjectDialog
 
-    dlg = NewProjectDialog(parent=_host(), existing_projects=existing)
+    dlg = NewProjectDialog(parent=_host(), existing_projects=existing, **kwargs)
     dlg.show()
     QApplication.instance().processEvents()
     return dlg
@@ -56,7 +46,7 @@ class TestNewProjectDialog:
             assert "已存在" in dlg._error_label.text()
             dlg._name_edit.setText("drifox-plugins")
             assert dlg._create_btn.isEnabled()
-            assert dlg._error_label.text() == ""
+            assert "已存在" not in dlg._error_label.text()
         finally:
             dlg.close()
 
@@ -65,11 +55,11 @@ class TestNewProjectDialog:
         emitted = []
         dlg.created.connect(lambda name, path: emitted.append((name, path)))
         try:
-            dlg.set_source_dir("/tmp/demo-project")
+            dlg.add_workspaces(["/tmp/demo-project"])
             assert dlg._name_edit.text() == "demo-project"
-            assert dlg._source_dir == "/tmp/demo-project"
+            assert dlg.workspaces == ["/tmp/demo-project"]
             dlg._try_create()
-            assert emitted == [("demo-project", "/tmp/demo-project")]
+            assert emitted == [("demo-project", ["/tmp/demo-project"])]
         finally:
             dlg.close()
 
@@ -77,7 +67,7 @@ class TestNewProjectDialog:
         dlg = _dialog()
         try:
             dlg._name_edit.setText("my-project")
-            dlg.set_source_dir("/tmp/another-dir")
+            dlg.add_workspaces(["/tmp/another-dir"])
             assert dlg._name_edit.text() == "my-project"
         finally:
             dlg.close()
@@ -85,13 +75,61 @@ class TestNewProjectDialog:
     def test_clear_source_dir_restores_empty_state(self):
         dlg = _dialog()
         try:
-            dlg.set_source_dir("/tmp/demo")
-            dlg._clear_source_dir()
-            assert dlg._source_dir == ""
+            dlg.add_workspaces(["/tmp/demo"])
+            dlg._remove_workspace(0)
+            assert dlg.workspaces == []
             assert dlg._empty_state.isVisible()
             assert not dlg._picked_state.isVisible()
         finally:
             dlg.close()
+
+    def test_add_promote_remove_and_edit(self):
+        dlg = _dialog(["demo", "other"], project_name="demo", workspaces=["/tmp/foo", "/tmp/bar"])
+        try:
+            assert dlg.project_name == "demo"
+            assert dlg._create_btn.isEnabled()
+            assert dlg._create_btn.text() == "保存"
+            dlg.add_workspaces(["/tmp/foo/", "/tmp/baz"])
+            assert dlg.workspaces == ["/tmp/foo", "/tmp/bar", "/tmp/baz"]
+            dlg._make_primary(2)
+            dlg._remove_workspace(1)
+            assert dlg.workspaces == ["/tmp/baz", "/tmp/bar"]
+            assert dlg.project_name == "demo"
+            dlg._name_edit.setText("OTHER")
+            assert not dlg._create_btn.isEnabled()
+            from PyQt5.QtCore import QTimer
+
+            dlg._name_edit.setText("new")
+            QTimer.singleShot(0, dlg._try_create)
+            assert dlg.exec_() == dlg.Accepted
+        finally:
+            dlg.close()
+
+    def test_picker_accepts_multiple_directories(self, tmp_path):
+        from PyQt5.QtCore import QItemSelectionModel
+        from PyQt5.QtTest import QTest
+
+        from app.widgets.new_project_dialog import _WorkspacePicker
+
+        paths = [tmp_path / "one", tmp_path / "two"]
+        for path in paths:
+            path.mkdir()
+        picker = _WorkspacePicker(_host(), str(tmp_path))
+        try:
+            picker.show()
+            view = next(v for v in picker._views if v and v.isVisible())
+            for _ in range(100):
+                if view.model().rowCount(view.rootIndex()) == 2:
+                    break
+                QTest.qWait(10)
+            for i in range(2):
+                index = view.model().index(i, 0, view.rootIndex())
+                assert index.isValid()
+                view.selectionModel().select(index, QItemSelectionModel.Select | QItemSelectionModel.Rows)
+            picker.accept()
+            assert set(picker.paths) == {str(path) for path in paths}
+        finally:
+            picker.close()
 
 
 class TestNewProjectEntry:
@@ -113,14 +151,73 @@ class TestNewProjectEntry:
         from app.main_widget import OpenAIChatToolWindow
 
         host = MagicMock()
-        OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", "")
+        OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", [])
         host._on_new_project_created.assert_called_once_with("demo")
-        host._create_project_with_folder.assert_not_called()
+        host.backend.memory_manager.set_project_workspaces.assert_not_called()
 
-    def test_created_with_source_dir_binds_folder(self):
+    def test_created_with_workspaces_binds_before_switching(self):
         from app.main_widget import OpenAIChatToolWindow
 
         host = MagicMock()
-        OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", "/tmp/demo")
-        host._create_project_with_folder.assert_called_once_with("demo", "/tmp/demo")
-        host._on_new_project_created.assert_not_called()
+        paths = ["/tmp/demo", "/tmp/api"]
+        with patch("app.main_widget.InfoBar"):
+            OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", paths)
+        host.backend.memory_manager.set_project_workspaces.assert_called_once_with("demo", paths)
+        host._on_new_project_created.assert_called_once_with("demo", root_dir=paths[0])
+        host.backend.tool_executor.set_workdir.assert_not_called()
+
+    def test_edit_workspace_only_and_cancel(self):
+        from app.main_widget import OpenAIChatToolWindow
+
+        host = MagicMock()
+        memory = host.backend.memory_manager
+        memory.get_project_workspaces.return_value = ["/tmp/original"]
+        host.history_manager.get_projects.return_value = ["demo"]
+        with patch("app.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
+            dialog = dialog_cls.return_value
+            dialog.project_name = "demo"
+            dialog.workspaces = ["/tmp/new", "/tmp/api"]
+            dialog.exec_.return_value = 0
+            assert OpenAIChatToolWindow._on_edit_project(host, "demo") == "demo"
+            dialog_cls.assert_called_once_with(
+                parent=host.window(), existing_projects=["demo"], project_name="demo", workspaces=["/tmp/original"]
+            )
+            memory.set_project_workspaces.assert_not_called()
+            dialog.exec_.return_value = 1
+            assert OpenAIChatToolWindow._on_edit_project(host, "demo") == "demo"
+            memory.set_project_workspaces.assert_called_once_with("demo", dialog.workspaces)
+            host.history_manager.rename_project.assert_not_called()
+            host._on_project_renamed.assert_called_once_with("demo", "demo", "/tmp/new")
+            host._on_new_project_created.assert_not_called()
+
+    def test_rename_and_rebind_from_same_dialog(self):
+        from app.main_widget import OpenAIChatToolWindow
+
+        host = MagicMock()
+        memory = host.backend.memory_manager
+        memory.get_project_workspaces.return_value = ["/tmp/old"]
+        with patch("app.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
+            dialog = dialog_cls.return_value
+            dialog.exec_.return_value = 1
+            dialog.project_name = "renamed"
+            dialog.workspaces = ["/tmp/new", "/tmp/docs"]
+            assert OpenAIChatToolWindow._on_edit_project(host, "demo") == "renamed"
+            host.history_manager.rename_project.assert_called_once_with("demo", "renamed", workspaces=dialog.workspaces)
+            memory.set_project_workspaces.assert_not_called()
+            host._on_project_renamed.assert_called_once_with("demo", "renamed", "/tmp/new")
+
+    def test_remove_all_reverts_to_default_directory(self, tmp_path):
+        from app.main_widget import OpenAIChatToolWindow
+
+        host = MagicMock()
+        host._default_workspaces_dir.return_value = tmp_path
+        memory = host.backend.memory_manager
+        memory.get_project_workspaces.return_value = ["/tmp/one", "/tmp/two"]
+        with patch("app.widgets.new_project_dialog.NewProjectDialog") as dialog_cls:
+            dialog = dialog_cls.return_value
+            dialog.exec_.return_value = 1
+            dialog.project_name = "demo"
+            dialog.workspaces = []
+            assert OpenAIChatToolWindow._on_edit_project(host, "demo") == "demo"
+        assert (tmp_path / "demo").is_dir()
+        memory.set_project_workspaces.assert_called_once_with("demo", [str(tmp_path / "demo")])

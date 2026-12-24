@@ -307,6 +307,19 @@ python main.py
 > 通讯平台（企业微信 / 钉钉 / Telegram / Discord / 飞书 / Slack 等）的平台适配器已迁至社区插件仓
 > [`drifox-plugins2`](https://github.com/martin98-afk/drifox-plugins2)，SDK vendor 在插件 `deps/` 内，主程序不携带。
 
+### 后台自测（源码版）
+
+用 `uv sync --group dev` 安装开发依赖，启动源码版后直接在聊天框输入 `/selftest` 并按回车。无需选择模型。自测在独立进程里复用一个离屏窗口，用临时数据和 Qt 控件事件操作界面，不占用桌面鼠标和键盘。
+
+| 命令 | 用途 |
+| --- | --- |
+| `/selftest` | 依次检查项目草稿和附件、无模型发送、临时会话、设置搜索与侧栏搜索 |
+| `/selftest history` | 只检查从「新建对话」右侧的更多菜单搜索并打开会话。也可选 `draft`、`temporary` 或 `settings` |
+| `/selftest status` 和 `/selftest stop` | 查看进度或提前停止。同一进程同时只运行一轮，超过 120 秒自动停止 |
+| `/selftest report` | 在浏览器中打开本次运行的本地报告，可查看截图、分项耗时、JSON 结果和日志 |
+
+Agent 获得工具权限后可调用 `ui_selftest`，默认等待本轮结果，也可用 `action` 指定 `start`、`status`、`stop`。命令行可运行 `uv run python -m tools.ui_selftest`，加 `--case history` 可单独验证侧栏搜索。报告保存在系统临时目录。打包版不包含测试组件。
+
 ### 首次配置
 
 首次启动时，在引导页添加服务商，通过 API Key 或 OAuth 登录，再选择聊天模型。也可跳过引导，稍后在设置中配置。模型元数据启动时从 models.dev 自动同步，24 小时缓存，增量合并。
