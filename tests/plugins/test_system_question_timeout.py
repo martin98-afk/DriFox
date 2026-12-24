@@ -386,3 +386,96 @@ def test_rebuild_card_first_page_keeps_background_deadline():
     assert session.deadline > first_deadline
     counted = [args[0] for name, args, _kw in api.calls if name == "countdown"]
     assert counted[-1] == 45
+
+
+def test_focus_pauses_countdown_and_resumes_with_remaining():
+    """用户焦点进入提问卡 → 冻结剩余秒数、摘掉 deadline、停徽标；失焦按剩余续跑。"""
+    import time
+
+    mod = _load_timeout_module()
+    ctx = _Controller(mod, action="skip", sec=45)
+    session, api = ctx.open_question()
+    ctx.ctrl._on_question_event("w1", "asked", {"tool_call_id": "q1"})
+    assert session.deadline is not None
+    api.calls.clear()
+
+    ctx.ctrl._on_question_event("w1", "focus", {"active": True})
+    assert session.deadline is None
+    assert session.paused_left is not None and 40 <= session.paused_left <= 46
+    assert any(name == "stop_countdown" for name, _a, _k in api.calls)
+
+    # 暂停中 tick 不触发超时
+    ctx.ctrl._on_tick()
+    assert not any(name == "answer" for name, _a, _k in api.calls)
+
+    # 失焦 → 按剩余秒数续跑（不是整秒重算）
+    api.calls.clear()
+    frozen = session.paused_left
+    ctx.ctrl._on_question_event("w1", "focus", {"active": False})
+    assert session.paused_left is None
+    assert session.deadline is not None
+    remaining = session.deadline - time.monotonic()
+    assert frozen - 2 <= remaining <= frozen + 1
+    counted = [args[0] for name, args, _kw in api.calls if name == "countdown"]
+    assert counted and counted[0] == int(frozen + 0.999)
+
+
+def test_focus_on_expired_deadline_does_not_freeze_timeout():
+    """已到期（等下一拍 tick）时收到 focus：不冻结，tick 照常超时。"""
+    mod = _load_timeout_module()
+    ctx = _Controller(mod, action="skip", sec=10)
+    session, api = ctx.open_question()
+    ctx.ctrl._on_question_event("w1", "asked", {"tool_call_id": "q1"})
+    session.deadline = 0
+    ctx.ctrl._on_question_event("w1", "focus", {"active": True})
+    assert session.deadline == 0
+    assert session.paused_left is None
+    ctx.ctrl._on_tick()
+    assert any(name == "answer" for name, _a, _k in api.calls)
+
+
+def test_page_during_pause_restarts_and_clears_frozen_left():
+    import time
+
+    mod = _load_timeout_module()
+    ctx = _Controller(mod, action="skip", sec=45)
+    session, api = ctx.open_question()
+    ctx.ctrl._on_question_event("w1", "asked", {"tool_call_id": "q1"})
+    ctx.ctrl._on_question_event("w1", "focus", {"active": True})
+    assert session.paused_left is not None
+    api.calls.clear()
+
+    ctx.ctrl._on_question_event("w1", "page", {"index": 1, "total": 2})
+    assert session.paused_left is None
+    assert session.deadline is not None
+    remaining = session.deadline - time.monotonic()
+    assert 40 <= remaining <= 46
+    counted = [args[0] for name, args, _kw in api.calls if name == "countdown"]
+    assert counted and counted[-1] == 45
+
+
+def test_closed_during_pause_clears_state():
+    mod = _load_timeout_module()
+    ctx = _Controller(mod, action="skip", sec=45)
+    session, api = ctx.open_question()
+    ctx.ctrl._on_question_event("w1", "asked", {"tool_call_id": "q1"})
+    ctx.ctrl._on_question_event("w1", "focus", {"active": True})
+    ctx.ctrl._on_question_event("w1", "closed", {"reason": "answered"})
+    assert session.paused_left is None
+    assert "w1" not in ctx.ctrl._sessions
+
+
+def test_duplicate_asked_during_pause_keeps_frozen_remaining():
+    mod = _load_timeout_module()
+    ctx = _Controller(mod, action="skip", sec=45)
+    session, api = ctx.open_question()
+    ctx.ctrl._on_question_event("w1", "asked", {"tool_call_id": "q1"})
+    ctx.ctrl._on_question_event("w1", "focus", {"active": True})
+    frozen = session.paused_left
+    assert frozen is not None
+    api.calls.clear()
+
+    ctx.ctrl._on_question_event("w1", "asked", {"tool_call_id": "q1"})
+    assert session.deadline is None
+    assert session.paused_left == frozen
+    assert not any(name == "countdown" for name, _a, _k in api.calls)

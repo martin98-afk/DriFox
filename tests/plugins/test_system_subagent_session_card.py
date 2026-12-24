@@ -365,6 +365,24 @@ def test_message_blocks_do_not_repeat_logged_result(card):
     assert [block["text"] for block in blocks if block["type"] == "text"] == ["最终回复"]
     assert all("执行结果" not in block.get("text", "") for block in blocks)
 
+
+def test_message_blocks_merge_tool_call_with_result(card):
+    """tool_call 与随后的 tool_result 合并成一个工具块，不再多出空框。"""
+    card._logs = [
+        {"type": "tool_call", "content": "read", "args": {"file_path": "/tmp/a.py"}, "timestamp": 1},
+        {"type": "tool_result", "content": "read", "result": "file body", "success": True, "timestamp": 2},
+        {"type": "tool_call", "content": "bash", "args": {"command": "ls"}, "timestamp": 3},
+    ]
+    card._summary = {"status": "running"}
+
+    tools = [block for block in card._logs_to_message_blocks() if block["type"] == "tool_result"]
+
+    assert len(tools) == 2
+    assert tools[0]["arguments"] == {"file_path": "/tmp/a.py"}
+    assert tools[0]["result"] == "file body"
+    assert tools[1]["name"] == "bash"
+    assert tools[1]["result"] == ""
+
 def test_build_html_renders_failure_when_result_is_error_string(card):
     """历史伪成功数据在会话卡不再显示 ✅（截图场景回归）。"""
     card.load(

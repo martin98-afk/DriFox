@@ -798,12 +798,21 @@ class QuestionFloatingWidget(QWidget):
         """应用焦点变化：外部焦点进入卡片才算用户焦点（自动聚焦走抑制）。"""
         if not self.isVisible():
             return
-        inside_new = self._is_focus_inside(new)
-        inside_old = self._is_focus_inside(old)
-        if inside_new == inside_old:
+        if new is None:
+            # 焦点被清空（new=None）不是用户离开：真实鼠标点在卡内不可聚焦控件（选项等）
+            # 时 Qt 会 clearFocus 当前焦点控件。若当失焦清掉，会出现「点选项刚暂停又被
+            # 恢复，只有点输入框才停表」。真正的离开由卡外 MouseButtonPress / 窗口失活 /
+            # 焦点移到卡外控件（new 非 None）分别处理。
             return
+        inside_new = self._is_focus_inside(new)
         if not inside_new:
             self._set_user_focused(False)
+            return
+        if self._is_focus_inside(old):
+            return
+        if old is None:
+            # 窗口初始激活/显示时 Qt 给的首选控件焦点（无旧焦点）：程序行为，不算用户聚焦；
+            # 用户此时若点击卡内控件，MouseButtonPress 分支会补上
             return
         if self._suppress_focus_probe or not self._window_active():
             return
@@ -1047,7 +1056,10 @@ class QuestionFloatingWidget(QWidget):
         elif etype == QEvent.KeyPress:
             if self.isVisible() and not self._user_focused and self._is_focus_inside(obj):
                 self._set_user_focused(True)
-        elif etype in (QEvent.WindowDeactivate, QEvent.ApplicationDeactivate):
+        elif etype == QEvent.WindowDeactivate:
+            if obj is self.window() and self._user_focused:
+                self._set_user_focused(False)
+        elif etype == QEvent.ApplicationDeactivate:
             if self._user_focused:
                 self._set_user_focused(False)
         # 窗口 resize → 动态更新各区域最大高度

@@ -624,11 +624,14 @@ class MessageCard(SimpleCardWidget):
         source_message: Optional[dict] = None,
         animate_entry: bool = True,
         chat_host=None,
+        show_footer: bool = True,
     ):
         super().__init__(parent)
         # Qt 父控件负责布局与销毁；滚轮转发和消息身份需要聊天窗口的上下文。
         self._parent = parent if chat_host is None else chat_host
         self.role = role
+        # 子智能体等复用场景不需要助手页脚（模型标签 / 分支 / 复制 / 插件按钮）
+        self._show_footer = show_footer
         from app.plugins.contracts.message_layout import ORIGINAL, selected_mode
         self._output_mode = selected_mode() if role == 'assistant' else ORIGINAL
         self.model_name = model_name
@@ -1132,6 +1135,8 @@ class MessageCard(SimpleCardWidget):
         self._refresh_footer_separators()
 
     def _set_footer_model(self, text: str) -> None:
+        if self._footer_bar is None:
+            return
         label = self._footer_model_label
         if label is None:
             label = _ElidedLabel(text, self._footer_bar)
@@ -1303,15 +1308,16 @@ class MessageCard(SimpleCardWidget):
         if elapsed is not None:
             self._elapsed_timer.stop()
             self._elapsed_start_time = None
-            try:
-                self._footer_elapsed_label = self._ensure_footer_value(1)
-                self._footer_elapsed_label.setText(_format_elapsed(elapsed))
-                self._footer_elapsed_label.setVisible(True)
-            except RuntimeError:
-                # 🛡️ 防御：footer label 可能已被 C++ 侧销毁（deleteLater 排队中），
-                # 访问已删除 QLabel 会抛 wrapped C/C++ object ... has been deleted。
-                # 静默忽略（项目既有风格参考 _safe_report_height / L2465 先例）。
-                pass
+            if self._footer_bar is not None:
+                try:
+                    self._footer_elapsed_label = self._ensure_footer_value(1)
+                    self._footer_elapsed_label.setText(_format_elapsed(elapsed))
+                    self._footer_elapsed_label.setVisible(True)
+                except RuntimeError:
+                    # 🛡️ 防御：footer label 可能已被 C++ 侧销毁（deleteLater 排队中），
+                    # 访问已删除 QLabel 会抛 wrapped C/C++ object ... has been deleted。
+                    # 静默忽略（项目既有风格参考 _safe_report_height / L2465 先例）。
+                    pass
         # Token 总量与速度展示已移除（footer_stat 槽位由插件注入）
         # ⚠️ elapsed=None 是中间态调用（流式期间 _refresh_context_usage_indicator
         # 每 500ms 只带 token_usage 刷圆环）：不得清 live 累计、不得刷 stat ——
@@ -1589,7 +1595,7 @@ class MessageCard(SimpleCardWidget):
         self, streaming: bool = False, elapsed: float = None, token_usage: dict = None
     ):
         """回调全部 footer_stat provider 并刷新对应 label（主线程节拍调用）"""
-        if self.role != "assistant":
+        if self.role != "assistant" or self._footer_bar is None:
             return
         if not self._footer_stat_labels:
             self._refresh_footer_separators()
@@ -2868,7 +2874,7 @@ class MessageCard(SimpleCardWidget):
             self._build_welcome_mode_tabs(main)
 
         # ===== 助手卡片底部元信息栏（分割线下方） =====
-        if self.role == "assistant":
+        if self.role == "assistant" and self._show_footer:
             self._build_footer_bar(main)
         # 卡片背景/圆角：user 简洁气泡 12px 圆角无边框，其余 10px
         self._apply_card_style()

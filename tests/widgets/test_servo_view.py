@@ -127,6 +127,27 @@ def test_plugin_page_pinch_can_back_out_of_maximum(qtbot, qapp):
     assert page.zoomFactor() == 4.0
 
 
+def test_plugin_page_multi_touch_reaches_servo(qtbot, monkeypatch):
+    from app.widgets.plugin_webview import WebView
+
+    page = WebView()
+    qtbot.addWidget(page)
+    screen = QTouchDevice()
+    screen.setType(QTouchDevice.TouchScreen)
+    commands = []
+    monkeypatch.setattr(page._view, "_send_pointer", lambda cmd, pos, **kw: commands.append((cmd, kw["phase"], kw["id"])))
+
+    class Contacts(QTouchEvent):
+        def touchPoints(self):
+            return [
+                SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
+                for i in (1, 2)
+            ]
+
+    page._view.event(Contacts(QEvent.TouchBegin, screen))
+    assert commands == [("touch", "Down", 1), ("touch", "Down", 2)]
+
+
 def test_local_and_remote_navigation_are_separate(qapp, tmp_path):
     remote = ServoView(remote=True)
     with pytest.raises(ValueError):

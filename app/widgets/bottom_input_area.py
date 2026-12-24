@@ -127,6 +127,10 @@ _PLACEHOLDER_RE = re.compile(r"\[\[([^\]]*)\]\]")
 _TALL_BLOCK_THRESHOLD = 20
 _TALL_CHAR_THRESHOLD = 15000
 
+# 粘贴纯文本超过该字符数 → 自动转为文本附件（input-context 引用）加入附件栏，
+# 避免大段文本撑爆输入框、拖慢编辑与布局。按字符数而非字节数：中英文同尺度。
+_PASTE_TEXT_ATTACH_CHARS = 10000
+
 # ── inline 文件引用胶囊（QTextDocument 自定义对象）──────────────────
 # Qt 用 U+FFFC（object replacement character）在文档里代表一个 inline object。
 _FILE_MENTION_TYPE = QTextFormat.UserObject + 1
@@ -2504,6 +2508,11 @@ class SendableTextEdit(TextEdit):
                 self.setTextCursor(cursor)
                 return
 
+            # 超长纯文本 → 自动转为文本附件（与拖入文件同通道）
+            if source.hasText() and len(source.text()) > _PASTE_TEXT_ATTACH_CHARS:
+                if self._attach_pasted_text(source.text()):
+                    return
+
             # 纯文本 → 默认处理
             # 复制带胶囊的文本再粘贴回来时，剪贴板里会带着 U+FFFC 裸字符。
             # 它已失去 charFormat（不含路径属性），留着只会渲染成一个空白块。
@@ -2520,6 +2529,46 @@ class SendableTextEdit(TextEdit):
                 super().insertFromMimeData(source)
             except Exception:
                 pass
+
+    def _attach_pasted_text(self, text: str) -> bool:
+        """粘贴的超长纯文本 → 落盘为文本附件并插入 inline 胶囊
+
+        优先走 input-context 引用（<app_data>/input-context/<uuid>/<标题>.md）：
+        发送时内容直接内联进 prompt，芯片悬停可预览前 420 字。超过该机制
+        256 KiB 上限时降级写普通 .txt 附件（发送时只发路径）。
+        落盘失败返回 False，调用方退回默认插入，至少不丢内容。
+        """
+        from app.utils.input_context import create_context
+
+        cleaned = text.replace(_OBJECT_REPLACEMENT, "")
+        title = f"粘贴文本_{datetime.now().strftime('%m%d_%H%M%S')}"
+        path = None
+        try:
+            path = create_context(title, cleaned)
+        except ValueError:
+            # 超过 input-context 256 KiB 上限 → 降级普通 .txt 附件
+            try:
+                folder = (get_app_data_dir() / "attachments" / "paste").resolve()
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / f"{title}.txt"
+                seq = 1
+                while target.exists() and seq < 100:
+                    target = folder / f"{title}_{seq}.txt"
+                    seq += 1
+                target.write_text(cleaned, encoding="utf-8")
+                path = str(target)
+            except OSError as e:
+                logger.warning(f"[InputArea] 粘贴长文本落盘失败: {e}")
+        except OSError as e:
+            logger.warning(f"[InputArea] 粘贴长文本落盘失败: {e}")
+        if not path:
+            return False
+        self.files_dropped.emit([path])
+        cursor = self.textCursor()
+        cursor.insertText(_OBJECT_REPLACEMENT, self._make_mention_format(path))
+        cursor.insertText(" ")
+        self.setTextCursor(cursor)
+        return True
 
     def _save_paste_image_async(self, img: QImage, path: str) -> None:
         """粘贴图片后台保存（PNG 编码+写盘移出主线程，避免大图粘贴冻结 UI）

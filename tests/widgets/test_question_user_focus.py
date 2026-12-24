@@ -131,6 +131,57 @@ def test_focus_change_into_and_out_of_card():
     w.hide()
 
 
+def test_focus_from_none_is_ignored():
+    """窗口初始激活给的默认焦点（old=None）是程序行为，不算用户焦点。"""
+    _setup()
+    w = _make()
+    w._window_active = lambda: True
+    events = []
+    w.userFocusChanged.connect(events.append)
+
+    w._on_app_focus_changed(None, w._next_btn)
+    assert events == []
+    w.hide()
+
+
+def test_window_deactivate_clears_user_focus():
+    """窗口失活（用户切去别的窗口/应用）→ 清除用户焦点，恢复倒计时。"""
+    _setup()
+    w = _make()
+    events = []
+    w.userFocusChanged.connect(events.append)
+
+    _click(w._option_widgets[0])
+    assert events == [True]
+    QApplication.sendEvent(w, QEvent(QEvent.WindowDeactivate))
+    assert events == [True, False]
+    w.hide()
+
+
+def test_clear_focus_after_option_click_keeps_user_focus():
+    """真实鼠标点选项（不可聚焦控件）：Qt 会 clearFocus 当前焦点（focusChanged new=None），
+    不得当作离开卡片清掉；只有焦点移到卡外控件才清。"""
+    _setup()
+    w = _make()
+    events = []
+    w.userFocusChanged.connect(events.append)
+
+    _click(w._option_widgets[0])
+    assert events == [True]
+
+    # 模拟真实点击后 Qt 的 clearFocus（焦点从卡内控件清成 None）
+    w._next_btn.clearFocus()
+    _pump(20)
+    w._on_app_focus_changed(w._next_btn, None)
+    assert events == [True], f"clearFocus 不得清掉用户焦点：{events}"
+
+    # 用户真正把焦点移到卡外控件 → 清（恢复倒计时）
+    other = QWidget()
+    w._on_app_focus_changed(None, other)
+    assert events == [True, False]
+    w.hide()
+
+
 def test_page_flip_clears_user_focus():
     """翻页进入新一页：上一页的用户焦点暂停清零，新页重新起算。"""
     _setup()

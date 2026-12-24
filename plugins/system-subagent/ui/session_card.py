@@ -326,6 +326,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             parent=self.content_widget,
             animate_entry=False,
             chat_host=self,
+            show_footer=False,
         )
         self._message_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self._message_card.hide()
@@ -337,28 +338,61 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._web_view = self._message_card  # type: ignore[assignment]
 
     def _logs_to_message_blocks(self) -> List[Dict[str, Any]]:
-        """把子智能体日志转换为正常 MessageCard 的内容块。"""
+        """把子智能体日志转换为正常 MessageCard 的内容块。
+
+        tool_call 与随后的 tool_result 合并成一个工具块：分开渲染会让每次
+        工具调用多出一个无参数的空框（inline 工具预览为空）。
+        """
         blocks: List[Dict[str, Any]] = []
+        pending_tool: Optional[Dict[str, Any]] = None
+
+        def flush_pending() -> None:
+            nonlocal pending_tool
+            if pending_tool is not None:
+                blocks.append(pending_tool)
+                pending_tool = None
+
         for log in self._logs:
             log_type = str(log.get("type", "progress") or "progress")
             content = str(log.get("content", "") or "")
             if log_type in ("ai_response", "thinking") and not content.strip():
                 continue
             if log_type == "thinking":
+                flush_pending()
                 blocks.append({"type": "reasoning", "content": content})
-            elif log_type in ("tool_call", "tool_result", "tool_error"):
+            elif log_type == "tool_call":
+                flush_pending()
+                pending_tool = {
+                    "type": "tool_result",
+                    "name": str(content or log.get("tool_name") or "工具"),
+                    "arguments": log.get("args") or {},
+                    "result": "",
+                    "success": True,
+                }
+            elif log_type in ("tool_result", "tool_error"):
                 name = str(content or log.get("tool_name") or "工具")
-                blocks.append(
-                    {
-                        "type": "tool_result",
-                        "name": name,
-                        "arguments": log.get("args") or {},
-                        "result": "" if log_type == "tool_call" else str(log.get("result", "") or content),
-                        "success": bool(log.get("success", True)) and log_type != "tool_error",
-                    }
-                )
+                success = bool(log.get("success", True)) and log_type != "tool_error"
+                result = str(log.get("result", "") or content)
+                if pending_tool is not None and pending_tool["name"] == name:
+                    pending_tool["result"] = result
+                    pending_tool["success"] = success
+                    blocks.append(pending_tool)
+                    pending_tool = None
+                else:
+                    flush_pending()
+                    blocks.append(
+                        {
+                            "type": "tool_result",
+                            "name": name,
+                            "arguments": {},
+                            "result": result,
+                            "success": success,
+                        }
+                    )
             elif content:
+                flush_pending()
                 blocks.append({"type": "text", "text": content})
+        flush_pending()
 
         result = str(self._summary.get("result", "") or "")
         error = str(self._summary.get("error", "") or "")

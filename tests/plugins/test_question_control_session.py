@@ -162,3 +162,27 @@ def test_timeout_controller_fires_for_background_session(monkeypatch):
     assert submitted, "后台会话提问到期后未提交超时答案"
     assert submitted[0][1] == "sess-bg"
     assert "已跳过" in submitted[0][0]
+
+
+def test_host_forwards_user_focus_event_with_session_id():
+    """提问卡 userFocusChanged → host 发 focus 事件（补 session_id，payload 带 active）。"""
+    from app.main_widget import OpenAIChatToolWindow
+
+    got = []
+    win = SimpleNamespace(
+        _window_id="w1",
+        _current_session_id="sess-a",
+        _question_listeners=[lambda event, payload: got.append((event, dict(payload)))],
+        _is_destroyed=False,
+        backend=None,
+    )
+    win._question_session_id = OpenAIChatToolWindow._question_session_id.__get__(win)
+    win._notify_question_event = OpenAIChatToolWindow._notify_question_event.__get__(win)
+    win._on_question_user_focus_changed = OpenAIChatToolWindow._on_question_user_focus_changed.__get__(win)
+
+    win._on_question_user_focus_changed(True)
+    win._on_question_user_focus_changed(False)
+    assert got == [
+        ("focus", {"session_id": "sess-a", "active": True, "window_id": "w1"}),
+        ("focus", {"session_id": "sess-a", "active": False, "window_id": "w1"}),
+    ]
