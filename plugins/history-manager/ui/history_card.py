@@ -654,7 +654,7 @@ class _TeamGroupCard(QFrame):
 
     方案 A（M4）：取消顶部团队分组区，团队会话在普通列表内按 run_id 合并为
     单一条目（数据层 merge_team=True 提供），此处渲染该条目：
-    - 标题行：展开箭头 + 👥 团队名 + 成员/轮数小标签（一眼识别团队）
+    - 标题行：展开箭头 + 👥 团队任务名 + 成员/轮数小标签（一眼识别团队）
     - 预览行：团队首问（样式与普通会话行一致）
     - 右侧：相对时间，hover 时换「恢复团队 / 归档」图标按钮
     - 展开区：点击行切换成员展开/收起；展开后渲染成员行
@@ -690,7 +690,7 @@ class _TeamGroupCard(QFrame):
         body.setSpacing(1)
         self._body = body
 
-        # 标题行：展开箭头 + 👥 团队名 + 成员/轮数小标签
+        # 标题行：展开箭头 + 👥 团队任务名 + 成员/轮数小标签
         title_row = QHBoxLayout()
         title_row.setSpacing(4)
         self._arrow_label = QLabel("▸", self)
@@ -902,8 +902,8 @@ class _TeamGroupCard(QFrame):
     def update_group(self, group: Dict):
         """增量刷新团队合并条目（团队名/时间/成员·轮数标签/预览/成员列表）"""
         self._run_id = group.get("team_run_id", self._run_id)
-        team_name = group.get("team_name") or "团队对话"
-        self.title_label.setText(f"👥 {team_name}")
+        title = (group.get("title") or group.get("team_name") or "团队对话").strip()
+        self.title_label.setText(f"👥 {title}")
 
         self._last_time = group.get("last_time", "") or ""
         self.time_label.setText(format_relative_time(self._last_time))

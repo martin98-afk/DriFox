@@ -171,6 +171,33 @@ def test_merge_team_single_entry(hm):
     assert normal["team_run_id"] == ""
 
 
+def test_merge_team_title_uses_team_task_title(hm, monkeypatch):
+    """merge_team=True：团队条目 title 用 run 级任务名，无任务名才回退团队名。"""
+    from app.core.team.team_manager import TeamManager
+
+    _seed(
+        hm,
+        [
+            _full_session("s1", "a", "首问", "2026-01-01 00:00:01", "run-1", "dev", "build"),
+            _full_session("s2", "b", "收到", "2026-01-01 00:00:02", "run-2", "qa", "plan"),
+        ],
+        [
+            _light("s1", "a", "2026-01-01 00:00:01", "run-1", "dev", "build"),
+            _light("s2", "b", "2026-01-01 00:00:02", "run-2", "qa", "plan"),
+        ],
+    )
+    monkeypatch.setattr(
+        TeamManager,
+        "get_team_title_for_run_id",
+        lambda self, run_id, team_name="default": "登录改造" if run_id == "run-1" else "",
+    )
+
+    rows = hm.get_history_list(merge_team=True)
+    by_run = {r["team_run_id"]: r for r in rows if r.get("team_merged")}
+    assert by_run["run-1"]["title"] == "登录改造"
+    assert by_run["run-2"]["title"] == "qa"
+
+
 def test_merge_team_keeps_multiple_runs(hm):
     """merge_team=True：多个不同 run_id 各自合并，普通会话保持独立。"""
     _seed(

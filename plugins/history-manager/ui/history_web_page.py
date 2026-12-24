@@ -723,7 +723,7 @@ class HistoryPage(WebUIPage):
             rows.append({
                 "id": f"{run_id}:{project}" if run_id else row_sid,
                 "session_id": row_sid,
-                "title": str(record.get("team_name") or record.get("title") or "未命名会话"),
+                "title": str(record.get("title") or record.get("team_name") or "未命名会话"),
                 "desc": str(record.get("preview") or ""),
                 "project": project,
                 "branch": self._branch(str(record.get("worktree_path") or "")),

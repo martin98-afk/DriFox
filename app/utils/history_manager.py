@@ -1328,7 +1328,8 @@ class HistoryManager:
         - team_run_id 非空的会话按 run_id 聚合为单个合并条目
         - 合并条目字段：team_run_id / team_name / agent_names（成员列表）/
           member_count / team_merged=True / session_id=组内 last_time 最新会话 /
-          last_time=组内最新 / preview=团队首问（get_team_first_question）/
+          last_time=组内最新 / title=团队任务名（run 级共享标题，未生成时回退团队名）/
+          preview=团队首问（get_team_first_question）/
           members=成员轻量记录列表（供 UI 展开成员列表 / 单独进入成员会话）
         - 组内成员会话不再逐条出现；普通会话条目保持不变
         - 整体仍按 last_time 降序排序
@@ -1337,6 +1338,7 @@ class HistoryManager:
         # 聚合 key = (run_id, project)：同 run_id 跨 project 的会话按项目拆分为
         # 独立合并条目（Bug A 兜底），避免不同项目下团队条目成员/会话互相污染。
         team_groups: Dict[Tuple[str, str], Dict] = {}  # (run_id, project) -> 合并条目
+        team_task_titles: Dict[str, str] = {}  # run_id -> 团队任务名（run 级共享标题）
 
         for s in sessions:
             run_id = (s.get("team_run_id") or "").strip()
@@ -1348,6 +1350,15 @@ class HistoryManager:
 
             group = team_groups.get((run_id, project))
             if group is None:
+                if run_id not in team_task_titles:
+                    task_title = ""
+                    try:
+                        from app.core.team.team_manager import TeamManager
+
+                        task_title = (TeamManager.get_instance().get_team_title_for_run_id(run_id) or "").strip()
+                    except Exception:
+                        task_title = ""
+                    team_task_titles[run_id] = task_title
                 group = {
                     "team_run_id": run_id,
                     "team_name": (s.get("team_name") or "").strip(),
@@ -1356,7 +1367,7 @@ class HistoryManager:
                     "team_merged": True,
                     "session_id": s.get("session_id", ""),
                     "saved_at": s.get("saved_at", ""),
-                    "title": (s.get("team_name") or "").strip() or s.get("title", ""),
+                    "title": team_task_titles.get(run_id) or (s.get("team_name") or "").strip() or s.get("title", ""),
                     "project": s.get("project", "默认项目"),
                     "last_user_ts": s.get("last_user_ts", "") or "",
                     "last_time": s.get("last_time", ""),
