@@ -4060,9 +4060,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._tab_panel.newTempTabRequested.connect(lambda: self._on_new_tab_requested(temp_scope=True))
         self._tab_panel.sidebarToggled.connect(self._on_sidebar_toggled)
         self._tab_panel.teamMembersChanged.connect(self._sync_team_tray)
-        from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, UIEventBus
+        from app.core.infra.ui_event_bus import EV_COMPOSER_ENTRIES_CHANGED, EV_SESSION_BOUND, UIEventBus
 
         UIEventBus.get_instance().subscribe(EV_COMPOSER_ENTRIES_CHANGED, self._drawer_entries_changed)
+        UIEventBus.get_instance().subscribe(EV_SESSION_BOUND, self._on_session_bound)
         self._tab_panel.teamCloseRequested.connect(self._on_team_close_requested)
         self._tab_panel.teamAddMemberRequested.connect(self._on_team_add_member_requested)
         self._tab_panel.teamNewTaskRequested.connect(self._on_team_new_task_requested)
@@ -5765,6 +5766,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if member_id and (member_id == cur_sid or member_id == self._current_window_id()):
             self._sync_plugin_titlebar_tabs()
         self._sync_team_tray()
+
+    def _on_session_bound(self, payload: dict) -> None:
+        """会话绑定（含历史侧栏成员直选/恢复）→ 顶栏团队入口跟随当前成员身份刷新。
+
+        延后一拍：_bind_session 先切换会话（发布本事件）再进 _apply_active_window_switch
+        的 remember_team_view；立即同步会在记视图状态前就把看板页移走。
+        """
+        if _sip.isdeleted(self):
+            return
+        QTimer.singleShot(0, self._apply_session_bound_sync)
+
+    def _apply_session_bound_sync(self) -> None:
+        if _sip.isdeleted(self):
+            return
+        self._sync_plugin_titlebar_tabs()
 
     def _on_active_tab_changed(self, index: int) -> None:
         """切换对话标签页 → 同步覆盖层卡片显隐 + 重建标题栏 full 卡片 tab"""

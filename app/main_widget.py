@@ -6587,6 +6587,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     tm.set_leader_window_id(sid)
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[_create_team_member_session] leader 登记失败: {e}")
+            # 先触发 SessionStart hook（团队 #team_member 三条在此注入 session.messages），
+            # 再落库——否则 hook 注入消息只留在稍后被历史加载替换的临时对象里，
+            # 绑定会话从 SQLite 重载时团队上下文全部丢失。
+            if trigger_hook:
+                try:
+                    backend.trigger_session_start_hook(session)
+                except Exception:  # noqa: BLE001
+                    logger.exception(f"[_create_team_member_session] SessionStart hook 失败: {agent_name}")
             # 落库（含 team_members 快照）：切换/恢复路径按 session_id 从历史读取团队字段
             try:
                 if self.history_manager is not None and not getattr(session, "is_temp", False):
@@ -6613,11 +6621,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     )
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[_create_team_member_session] 成员会话落库失败 {agent_name}: {e}")
-            if trigger_hook:
-                try:
-                    backend.trigger_session_start_hook(session)
-                except Exception:  # noqa: BLE001
-                    logger.exception(f"[_create_team_member_session] SessionStart hook 失败: {agent_name}")
             return session
         except Exception as e:  # noqa: BLE001
             logger.error(f"[_create_team_member_session] 创建成员会话失败 {agent_name}: {e}")
@@ -19127,6 +19130,64 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except Exception:  # noqa: BLE001
                     pass
 
+    @staticmethod
+    def _has_team_session_start_hooks(messages) -> bool:
+        """会话消息里是否已有 SessionStart 的团队 hook 注入（#team_member 三条之一）。"""
+        for msg in messages or []:
+            if not isinstance(msg, dict) or msg.get("_hook_event") != "SessionStart":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and "团队协作启动指引" in content:
+                return True
+        return False
+
+    def _ensure_team_session_start_hooks(self, session=None) -> bool:
+        """团队会话缺 SessionStart 团队 hook 注入时补触发并落库（旧创建时序 bug 遗留修复）。
+
+        触发范围只限 ``#team_member`` 规则组（团队协作启动指引/团队上下文/智能体身份），
+        不重放技能等普通 SessionStart hook；已注入过的会话直接跳过（幂等）。
+        """
+        if getattr(self, "_is_destroyed", False):
+            return False
+        backend = getattr(self, "backend", None)
+        if backend is None or not getattr(self, "history_manager", None):
+            return False
+        if session is None:
+            session = self.session_manager.get_current_session() if self.session_manager else None
+        if session is None:
+            return False
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid or not str(getattr(self, "_team_run_id", "") or ""):
+            return False
+        if self._has_team_session_start_hooks(getattr(session, "messages", None)):
+            return False
+        try:
+            from app.core.team.team_manager import TeamManager
+
+            if not TeamManager.get_instance().is_team_member(sid):
+                return False
+        except Exception:
+            return False
+        try:
+            cur = backend.get_current_session() if hasattr(backend, "get_current_session") else None
+            if cur is not None and str(getattr(cur, "session_id", "") or "") != sid:
+                return False
+        except Exception:
+            return False
+        before = len(getattr(session, "messages", None) or [])
+        try:
+            backend.trigger_session_event("startup", only_matchers={"#team_member"})
+        except Exception:
+            logger.exception("[TeamHooks] 补触发团队 SessionStart hook 失败")
+            return False
+        if len(getattr(session, "messages", None) or []) <= before:
+            return False
+        try:
+            self._write_session_history(session)
+        except Exception:
+            logger.debug("[TeamHooks] 补注入团队 hook 后保存会话失败", exc_info=True)
+        return True
+
     def _load_session_from_record(self, session_record: Dict):
         """从 session_record 加载历史会话（公共逻辑，供面板 index 与成员直选复用）
 
@@ -19282,6 +19343,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # - 普通会话 → 清空团队标记，避免团队窗口加载普通会话后 _team_run_id
         #   残留，导致保存时普通会话被写入团队字段、混入团队合并条目
         self._sync_team_markers_from_record(session_record)
+        self._ensure_team_session_start_hooks(restored)
         # Tab 模式：团队标记已变，同步胶囊/分组（对齐 _refresh_team_ui 的
         # refresh_capsule_for_window 调用；无 Tab 管理器时静默跳过）
         try:

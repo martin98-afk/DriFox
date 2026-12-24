@@ -303,3 +303,57 @@ def test_new_task_leaves_other_team_session_untouched(ui_app, qtbot, drawer_plug
         for w in reversed(windows):
             if w in host._windows:
                 host.remove_window(w)
+
+
+def test_history_member_entry_refreshes_team_titlebar_tab(ui_app, qtbot, drawer_plugins, team_manager):
+    """从历史侧栏进入团队成员会话：顶栏「团队」入口必须跟随当前成员身份出现。
+
+    历史侧栏点击成员行走 ``team.session.enter_member`` → ``_on_team_member_selected``
+    → ``_load_session_from_record``（不经过 ``_bind_session``/activeTabChanged）；
+    若顶栏只在 activeTabChanged 同步，就会停在上一普通会话的无团队入口状态。
+    """
+    from tests.ui.test_unified_session_flow import _seed_session
+
+    host, source = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not source._initialization_in_progress, timeout=25000)
+    tab = "wp-tab:team-board"
+    normal_sid = "ui-titlebar-normal"
+    member_sid = "ui-titlebar-member"
+    orig_session = source.session_manager.get_current_session()
+    try:
+        _seed_session(source, normal_sid, "普通会话", [{"role": "user", "content": "hi"}])
+        source._switch_to_session_by_id(normal_sid)
+        qtbot.wait(150)
+        assert source._current_session_id == normal_sid
+        assert tab not in host.titleBar._tabs
+
+        _seed_session(source, member_sid, "成员会话", [{"role": "user", "content": "hi"}])
+        team_manager.join_team(member_sid, "build", run_id="run-titlebar", team_label="标题栏回归队")
+        assert tab not in host.titleBar._tabs
+
+        source._on_team_member_selected(
+            {
+                "session_id": member_sid,
+                "team_run_id": "run-titlebar",
+                "agent_name": "build",
+                "title": "成员会话",
+            }
+        )
+        qtbot.waitUntil(lambda: source._current_session_id == member_sid, timeout=5000)
+        qtbot.waitUntil(lambda: tab in host.titleBar._tabs, timeout=5000)
+    finally:
+        team_manager.leave_team(member_sid)
+        if orig_session is not None and source.session_manager.get_current_session() is not orig_session:
+            source.session_manager.set_current_session(orig_session)
+            source._display_current_session()
+        for sid in (normal_sid, member_sid):
+            try:
+                source.history_manager.delete_history_by_id(sid, missing_ok=True)
+            except Exception:
+                pass
+            try:
+                source.session_manager.sessions = [
+                    s for s in source.session_manager.sessions if getattr(s, "session_id", "") != sid
+                ]
+            except Exception:
+                pass
