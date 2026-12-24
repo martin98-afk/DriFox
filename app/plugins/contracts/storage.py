@@ -41,8 +41,13 @@ class SessionWindowCapability(Protocol):
     """按绝对下标或消息标识读取历史窗口。"""
 
     def get_message_window(
-        self, session_id: str, *, before_index: int | None = None, limit: int = 60,
-        content_limit: int = 0, message_around_id: str = "",
+        self,
+        session_id: str,
+        *,
+        before_index: int | None = None,
+        limit: int = 60,
+        content_limit: int = 0,
+        message_around_id: str = "",
     ) -> dict: ...
 
 
@@ -51,7 +56,11 @@ class SessionSearchCapability(Protocol):
     """返回每个会话最新的正文命中。None 表示索引不可用，调用方降级扫描。"""
 
     def search_session_content(
-        self, query: str, *, session_ids: list[str], limit: int,
+        self,
+        query: str,
+        *,
+        session_ids: list[str],
+        limit: int,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> list[dict] | None: ...
 

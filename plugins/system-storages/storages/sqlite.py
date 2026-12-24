@@ -71,7 +71,7 @@ class SqliteStorageEngine:
         return self._store.load_msg_extras(session_id, idxs)
 
     def get_full_session(self, session_id: str) -> dict | None:
-        return self._repo.get_full_session(session_id)
+        return self._repo.get_full_session(session_id) if self._repo is not None else None
 
     def get_message_window(self, session_id: str, **kwargs) -> dict:
         return self._store.get_message_window(session_id, **kwargs)

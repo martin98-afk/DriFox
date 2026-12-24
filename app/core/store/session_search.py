@@ -60,7 +60,8 @@ def _latest(conn, sid, raw, keys, streaming, needle, cancelled, *, tail=None):
     if streaming:
         pieces = conn.execute(
             """SELECT piece FROM session_stream_parts
-               WHERE session_id=? AND revision=? AND field='content' ORDER BY id""", (sid, head)
+               WHERE session_id=? AND revision=? AND field='content' ORDER BY id""",
+            (sid, head),
         )
         msg = {"role": "assistant", "content": "".join(row[0] for row in pieces)}
         if hit := make_hit(sid, len(packed) // message_log.DIGEST_SIZE, None, msg, needle):
@@ -71,7 +72,9 @@ def _latest(conn, sid, raw, keys, streaming, needle, cancelled, *, tail=None):
         row = conn.execute(
             "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
         ).fetchone()
-        if row and (hit := make_hit(sid, index, message_log.stable_message_id(index, key), deserialize(row[0]), needle)):
+        if row and (
+            hit := make_hit(sid, index, message_log.stable_message_id(index, key), deserialize(row[0]), needle)
+        ):
             return hit
     return None
 
@@ -81,7 +84,9 @@ def _collect(conn, needle, candidates, limit, cancelled, live, hits, *, tail=Non
     for start in range(0, len(candidates), 100):
         batch = candidates[start : start + 100]
         placeholders = ",".join("?" * len(batch))
-        rows = dict(conn.execute(f"SELECT session_id,messages FROM sessions WHERE session_id IN ({placeholders})", batch))
+        rows = dict(
+            conn.execute(f"SELECT session_id,messages FROM sessions WHERE session_id IN ({placeholders})", batch)
+        )
         for sid in batch:
             if cancelled():
                 return results

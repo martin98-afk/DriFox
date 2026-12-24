@@ -35,6 +35,7 @@ Thumbs.db
 !docs/perf/
 docs/perf/*
 !docs/perf/perf-ledger.md
+!docs/perf/session-storage.md
 docs/plugins/*
 !docs/plugins/gateway-platforms.md
 !docs/plugins/runtime-engines.md

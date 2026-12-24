@@ -366,6 +366,39 @@ def test_message_blocks_do_not_repeat_logged_result(card):
     assert all("执行结果" not in block.get("text", "") for block in blocks)
 
 
+def test_polling_starts_even_when_summary_lacks_status(card):
+    """summary 缺 status（运行中分支）也要启动轮询，否则卡片停在「已完成」不刷新。"""
+    card.load(
+        "t1",
+        "coder",
+        [],
+        {"tool_call_count": 0, "elapsed_seconds": 0},
+        lambda: {"found": True, "logs": [], "summary": {}, "status": "running"},
+    )
+
+    assert card._poll_timer is not None
+
+
+def test_recover_merges_top_level_status_into_summary(card, monkeypatch):
+    """恢复时顶层 status 并入 summary，卡片按运行中状态启动轮询。"""
+    facade = _FakeFacade(
+        {
+            "found": True,
+            "task_id": "t9",
+            "agent_name": "explore",
+            "logs": [],
+            "summary": {"tool_call_count": 0},
+            "status": "running",
+        }
+    )
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, "sess-1"))
+
+    card._recover_for_current_session()
+
+    assert card._summary.get("status") == "running"
+    assert card._poll_timer is not None
+
+
 def test_message_blocks_merge_tool_call_with_result(card):
     """tool_call 与随后的 tool_result 合并成一个工具块，不再多出空框。"""
     card._logs = [

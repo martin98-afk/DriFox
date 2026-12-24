@@ -58,7 +58,6 @@ def initialize_message_log(db) -> None:
             )
         fts_line = ""
         if _initialize_search(conn):
-            conn.execute("CREATE TEMP TABLE IF NOT EXISTS search_enabled(flag INTEGER)")
             fts_line = """
                 DELETE FROM session_search_keys WHERE session_id=OLD.session_id;
                 DELETE FROM session_search_pending WHERE session_id=OLD.session_id;
@@ -120,7 +119,7 @@ def _initialize_search(conn: Connection) -> bool:
     except OperationalError as exc:
         logger.warning(f"SQLite 不支持当前全文索引，使用分页搜索: {exc}")
         if exists:
-            # 暂时缺少 FTS 引擎时允许继续保存，恢复支持后按原文重新构建。
+            # 不可用的派生索引可以在下次初始化时从正文重建。
             conn.execute("DROP TRIGGER IF EXISTS remove_search_key")
             conn.execute("DROP TABLE IF EXISTS session_search_keys")
         return False
@@ -149,9 +148,7 @@ def _fts_put(conn: Connection, sid: str, key: bytes, msg: dict) -> int:
     text = searchable_text(msg.get("content")).casefold()
     if len(text) < 3:
         return 0
-    inserted = conn.execute(
-        "INSERT OR IGNORE INTO session_search_keys(session_id,digest) VALUES(?,?)", (sid, key)
-    )
+    inserted = conn.execute("INSERT OR IGNORE INTO session_search_keys(session_id,digest) VALUES(?,?)", (sid, key))
     if inserted.rowcount:
         conn.execute(
             f"INSERT INTO {FTS_TABLE}(rowid,content) VALUES(?,?)",
@@ -217,9 +214,7 @@ def append_change(
     end = len(current) - suffix
     removed = len(previous) - start - suffix
     seen = set(previous) if start < len(previous) else set()
-    indexed = end > start and conn.execute(
-        "SELECT 1 FROM sqlite_temp_master WHERE name='search_enabled'"
-    ).fetchone()
+    indexed = end > start and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone()
     for i in range(start, end):
         key = current[i]
         if key in seen:
@@ -466,7 +461,8 @@ def compact_session(conn: Connection, sid: str, head: int, keep: int = 4) -> int
     if deleted and conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone():
         conn.execute(
             "DELETE FROM session_search_keys WHERE session_id=? "
-            "AND digest NOT IN (SELECT digest FROM temp._compact_keep)", (sid,)
+            "AND digest NOT IN (SELECT digest FROM temp._compact_keep)",
+            (sid,),
         )
     return deleted
 
@@ -496,9 +492,7 @@ def _index_session(conn: Connection, sid: str, raw) -> int:
     """回填所有仍可撤销的对象，逐条解码，避免全库正文驻留内存。"""
     count = 0
     if revision(raw):
-        for key, body in conn.execute(
-            "SELECT digest,body FROM session_message_objects WHERE session_id=?", (sid,)
-        ):
+        for key, body in conn.execute("SELECT digest,body FROM session_message_objects WHERE session_id=?", (sid,)):
             count += _fts_put(conn, sid, key, deserialize(body))
     elif raw:
         for msg in deserialize(raw) or []:

@@ -955,7 +955,7 @@ class SessionRepository:
         不存在指纹碰撞风险；1106 条会话比较约 0.13ms、digest 全算约 2-3ms。
         """
         snap = self._digest_snapshot.get(session_id)
-        snap_msgs, snap_digests = snap if snap else ((), ())
+        snap_msgs, snap_digests = snap if snap else ([], [])
         # CPython 在 C 层比较前缀。仍与深拷贝对照，能发现等长的原地编辑。
         prefix = len(snap_msgs)
         if prefix and len(messages) >= prefix and messages[:prefix] == snap_msgs:
@@ -1213,6 +1213,7 @@ class SessionRepository:
         except Exception as e:
             logger.error(f"[SessionRepository] load_extras 异常: {e}")
             return None
+
     def get_full_session(self, session_id: str) -> Optional[Dict]:
         """一次读取元数据、正文和扩展字段，兼容旧会话的图片迁移。"""
         sess = self.get(session_id, keep_raw_blob=True, full=True)
@@ -1242,16 +1243,28 @@ class SessionRepository:
     ) -> Dict[str, Any]:
         """Read a bounded history window without materializing older message bodies."""
         if not session_id or not self._db:
-            return {"messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
-                    "next_before_index": None, "message_count": 0}
+            return {
+                "messages": [],
+                "start_index": 0,
+                "end_index": 0,
+                "has_more_before": False,
+                "next_before_index": None,
+                "message_count": 0,
+            }
         with self._db._read_lock:
             row = self._db._conn.execute(
                 "SELECT messages, compaction_state, compaction_cache FROM sessions WHERE session_id=?",
                 (session_id,),
             ).fetchone()
             if row is None:
-                return {"messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
-                        "next_before_index": None, "message_count": 0}
+                return {
+                    "messages": [],
+                    "start_index": 0,
+                    "end_index": 0,
+                    "has_more_before": False,
+                    "next_before_index": None,
+                    "message_count": 0,
+                }
             raw, state_raw, cache_raw = row
             head = message_log.revision(raw)
             if head:
@@ -1264,10 +1277,18 @@ class SessionRepository:
                         target = int(target_index)
                     except ValueError:
                         target = -1
-                    if not (0 <= target < count) or packed[target * size : (target + 1) * size].hex() != digest_text.lower():
+                    if (
+                        not (0 <= target < count)
+                        or packed[target * size : (target + 1) * size].hex() != digest_text.lower()
+                    ):
                         return {
-                            "messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
-                            "next_before_index": None, "message_count": count, "found": False,
+                            "messages": [],
+                            "start_index": 0,
+                            "end_index": 0,
+                            "has_more_before": False,
+                            "next_before_index": None,
+                            "message_count": count,
+                            "found": False,
                         }
                     start = max(0, min(target - (limit - 1) // 2, count - limit))
                     before_index = min(count, start + limit)
@@ -1291,8 +1312,13 @@ class SessionRepository:
                     )
                     if not found:
                         return {
-                            "messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
-                            "next_before_index": None, "message_count": len(messages), "found": False,
+                            "messages": [],
+                            "start_index": 0,
+                            "end_index": 0,
+                            "has_more_before": False,
+                            "next_before_index": None,
+                            "message_count": len(messages),
+                            "found": False,
                         }
                     start = max(0, min(target - (limit - 1) // 2, len(messages) - limit))
                     before_index = min(len(messages), start + limit)
@@ -1314,8 +1340,12 @@ class SessionRepository:
                     "message_count": len(messages),
                 }
             result["found"] = True
-            result["compaction_state"] = deserialize(state_raw) if isinstance(state_raw, (bytes, str)) else state_raw or {}
-            result["compaction_cache"] = deserialize(cache_raw) if isinstance(cache_raw, (bytes, str)) else cache_raw or {}
+            result["compaction_state"] = (
+                deserialize(state_raw) if isinstance(state_raw, (bytes, str)) else state_raw or {}
+            )
+            result["compaction_cache"] = (
+                deserialize(cache_raw) if isinstance(cache_raw, (bytes, str)) else cache_raw or {}
+            )
         if content_limit > 0:
             for message in result["messages"]:
                 content = message.get("content")

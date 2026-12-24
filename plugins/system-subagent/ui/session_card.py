@@ -774,12 +774,15 @@ class SubAgentSessionCard(BaseSettingsCard):
         """增量更新后自动滚动到最底部（最新日志）。"""
         if self._message_card is None:
             return
-        QTimer.singleShot(
-            100,
-            lambda: self.scroll_area.verticalScrollBar().setValue(
-                self.scroll_area.verticalScrollBar().maximum()
-            ),
-        )
+
+        def _scroll() -> None:
+            try:
+                bar = self.scroll_area.verticalScrollBar()
+                bar.setValue(bar.maximum())
+            except RuntimeError:
+                pass  # 卡片已销毁，延迟回调直接跳过
+
+        QTimer.singleShot(100, _scroll)
 
     def _update_summary_bar(self):
         """更新摘要栏的状态显示（任务结束时刷新）"""

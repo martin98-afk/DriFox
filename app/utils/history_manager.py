@@ -662,7 +662,7 @@ class HistoryManager:
         compaction_state: Dict = None,
         compaction_cache: Dict = None,
         system_prompt: str = None,
-        project: str = None,
+        project: Optional[str] = None,
         worktree_path: str = None,
         last_api_prompt_tokens: Optional[int] = None,
         last_api_message_count: Optional[int] = None,
@@ -875,7 +875,7 @@ class HistoryManager:
         compaction_state: Dict = None,
         compaction_cache: Dict = None,
         system_prompt: str = None,
-        project: str = None,
+        project: Optional[str] = None,
         worktree_path: str = None,
         last_api_prompt_tokens: Optional[int] = None,
         last_api_message_count: Optional[int] = None,
@@ -1231,7 +1231,7 @@ class HistoryManager:
 
     def get_history_list(
         self,
-        project: str = None,
+        project: Optional[str] = None,
         with_messages: bool = False,
         merge_team: bool = False,
         sync_db: bool = True,
@@ -1264,8 +1264,8 @@ class HistoryManager:
         # 读到的都是新数据。旧实现只跳过命中、由先读到的桶复位全局标志，其余
         # 分桶长期停留在旧快照（历史卡片看不到刚结束的会话，2026-10-15 根因）。
         # 同时兼容「外部直接置 _cache_dirty = True」的调用方。
+        cache_key = ("merge_team", project) if merge_team else project  # None 表示全部项目
         if not with_messages:
-            cache_key = ("merge_team", project) if merge_team else project  # None 表示全部项目
             if self._cache_dirty:
                 self._cached_lightweight.clear()
             elif cache_key in self._cached_lightweight:
@@ -2547,7 +2547,7 @@ class HistoryManager:
         messages = full.get("messages", [])
         load_extras = getattr(store, "load_msg_extras", None)
         extras = load_extras(session_id) if not complete and callable(load_extras) else None
-        if extras:
+        if isinstance(extras, dict) and extras:
             from app.core.store.session_repository import merge_extras_into
 
             merge_extras_into(messages, extras)
@@ -2647,13 +2647,17 @@ class HistoryManager:
                 target = int(target_index)
             except ValueError:
                 target = -1
-            found = (
-                0 <= target < len(messages)
-                and message_log.digest(messages[target]).hex() == digest_text.lower()
-            )
+            found = 0 <= target < len(messages) and message_log.digest(messages[target]).hex() == digest_text.lower()
             if not found:
-                return {"messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
-                        "next_before_index": None, "message_count": len(messages), "found": False}
+                return {
+                    "messages": [],
+                    "start_index": 0,
+                    "end_index": 0,
+                    "has_more_before": False,
+                    "next_before_index": None,
+                    "message_count": len(messages),
+                    "found": False,
+                }
             start = max(0, min(target - (limit - 1) // 2, len(messages) - limit))
             before_index = min(len(messages), start + limit)
         end = len(messages) if before_index is None else min(len(messages), max(0, before_index))
@@ -2745,7 +2749,11 @@ class HistoryManager:
                         break
                 else:
                     next_index = window.get("next_before_index")
-                    if window.get("has_more_before") and next_index and (before_index is None or next_index < before_index):
+                    if (
+                        window.get("has_more_before")
+                        and next_index
+                        and (before_index is None or next_index < before_index)
+                    ):
                         before_index = next_index
                         continue
                 break
