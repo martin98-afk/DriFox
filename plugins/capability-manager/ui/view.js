@@ -1073,6 +1073,17 @@ registerPage('capabilities', function (row) {
                 chipsWrap.appendChild(chip);
             }
         }
+        function setCustomPlaceholder(text){
+            customInput.placeholder = text;
+            // enhanceHint 把原生 placeholder 换成了叠层 .field-hint 并移除了原属性；
+            // 之后再写 placeholder 会保留旧叠层文案，两行字叠在一起。
+            if(customInput.dataset.hintReady === '1'){
+                const hint = customInput.parentNode && customInput.parentNode.querySelector('.field-hint');
+                if(hint) hint.textContent = text;
+                customInput.removeAttribute('placeholder');
+            }
+            if(customInput.__syncHint) customInput.__syncHint();
+        }
         function apply(event, keepCurrent){
             const next = hookMatcherPresets(event, info.tools || []);
             preset.options = next.options; preset.hint = next.hint;
@@ -1080,9 +1091,9 @@ registerPage('capabilities', function (row) {
             const parts = splitMatcher(src, preset.options);
             state.selected = parts.picked; state.rest = parts.rest;
             customInput.value = state.rest;
-            customInput.placeholder = preset.options.length
+            setCustomPlaceholder(preset.options.length
                 ? '自定义（正则），如 ^git，与上面多选叠加'
-                : '正则表达式，如 ^/deploy 或 error|fail';
+                : '正则表达式，如 ^/deploy 或 error|fail');
             hintEl.textContent = preset.hint;
             paintChips();
             sync();
@@ -1159,9 +1170,8 @@ registerPage('capabilities', function (row) {
         const bodyCard = el('div', 'ca-he-card');
         bodyCard.appendChild(el('div', 'ca-he-cardtitle', '执行内容'));
         const bodyArea = el('textarea', 'ca-he-textarea');
-        bodyArea.value = m.body; bodyArea.spellcheck = false; bodyArea.rows = 7;
+        bodyArea.value = m.body; bodyArea.spellcheck = false; bodyArea.rows = 1;
         bodyArea.setAttribute('aria-label', '执行内容');
-        bodyArea.style.height = '168px';
         const bodyHintEl = el('div', 'ca-he-hint');
         function refreshBodyHints(){
             bodyArea.placeholder = ({
@@ -1177,10 +1187,17 @@ registerPage('capabilities', function (row) {
                 http: '接收 HTTP POST 回调的完整 URL',
             })[m.type] || '';
         }
+        function fitBodyArea(){
+            // 先回 auto 再按内容量高：border-box 下 scrollHeight 已含 padding，加回边框高度即可；
+            // 拿当前 height 当基数反复 +N 会在每敲一个字符时累加，框越输越高。
+            bodyArea.style.height = 'auto';
+            const border = bodyArea.offsetHeight - bodyArea.clientHeight;
+            bodyArea.style.height = Math.max(110, Math.min(420, bodyArea.scrollHeight + border)) + 'px';
+        }
         bodyArea.oninput = () => {
             m.body = bodyArea.value;
             validateButtons();
-            try{bodyArea.style.height = Math.max(110, Math.min(420, bodyArea.scrollHeight + 6)) + 'px';}catch(e){}
+            try{fitBodyArea();}catch(e){}
         };
         bodyCard.append(bodyArea, bodyHintEl);
         body.appendChild(bodyCard);
@@ -1218,6 +1235,7 @@ registerPage('capabilities', function (row) {
         body.appendChild(errBox);
 
         st.errBox = errBox;
+        fitBodyArea();
         refreshBodyHints();
         matcherField.init(m.event);
         body.scrollTop = 0;

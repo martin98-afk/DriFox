@@ -87,3 +87,36 @@ def test_hidden_and_resizing_panel_suspends_animation(panel, qtbot):
     panel.update_tab_streaming(0, False)
     panel.show()
     assert not panel._anim_timer.isActive()
+
+
+def test_unread_ring_is_blue_and_blinks_by_phase():
+    from app.widgets.tab_panel import _status_ring_color
+
+    bright = _status_ring_color("unread", 90.0)
+    dim = _status_ring_color("unread", 270.0)
+    assert bright.blue() > bright.red() and bright.blue() > bright.green()
+    assert bright.alpha() > dim.alpha()
+
+
+def test_unread_tab_drives_animation_until_marked_read(panel):
+    panel.add_tab("后台完成")
+    panel.update_tab_unread(0, True)
+    assert panel._unread_count == 1
+    assert panel._items[0]._ring_spec()[0] == "unread"
+    assert panel._anim_timer.isActive()
+
+    panel.update_tab_unread(0, False)
+    assert panel._unread_count == 0
+    assert panel._items[0]._ring_spec()[0] == ""
+    assert not panel._anim_timer.isActive()
+
+
+def test_removing_unread_tab_stops_idle_animation(panel):
+    panel.add_tab("未读")
+    panel.update_tab_unread(0, True)
+    assert panel._anim_timer.isActive()
+
+    panel.remove_tab(0)
+
+    assert panel._unread_count == 0
+    assert not panel._anim_timer.isActive()

@@ -6948,8 +6948,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if strip is None:
             return
         try:
+            cur_sid = self._current_view_session_id()
+            # 当前查看的会话 = 已读基准：后台会话运行结束才转未读滞留，
+            # 正在看的那一行直接消失（见 ActivityStrip._on_removed）
+            strip.set_active_session(cur_sid)
             strip.apply(session_id, row)
-            if row is not None and self._current_view_session_id() == session_id:
+            if row is not None and cur_sid == session_id:
                 strip.set_active_session(session_id)
         except Exception:
             logger.exception("[TabManagerWindow] 活动会话条更新失败")
@@ -7170,11 +7174,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         - 工作台显隐/页签记忆、replace 卡片分桶；
         - 工作台页签集合（WorkbenchPanel.drop_scope）；
         - 浮动卡可见集合、工作台卡片打开集合、动态插件页签 widget、无引用卡片实例
-          （UIPluginRegistry.drop_scope_state）。
+          （UIPluginRegistry.drop_scope_state）；
+        - 活动条未读滞留行（会话已删除/关闭，未读不能复活）。
         """
         scope = str(scope or "")
         if not scope:
             return
+        strip = getattr(self, "_activity_strip", None)
+        if strip is not None:
+            try:
+                strip.discard(scope)
+            except Exception:
+                pass
         for mem in (
             getattr(self, "_wb_visible_by_scope", None),
             getattr(self, "_wb_tab_by_scope", None),

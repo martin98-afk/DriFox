@@ -74,3 +74,38 @@ def test_hover_payload_project_follows_activity_row(qapp, monkeypatch):
         "DriFox",
         "DriFox-Servo",
     ]
+
+
+def test_real_panel_background_finish_keeps_unread_ring_until_read(qapp):
+    """后台流式结束：行不消失、项目 icon 未读蓝环；切到该会话（已读）才移除。"""
+    from app.widgets.tab_panel import TabPanel
+
+    panel = TabPanel()
+    strip = ActivityStrip(panel)
+    strip.set_active_session("current")
+    row = ActivityRow(
+        session_id="s1", state=ActivityState.RUNNING, title="后台对话", project="DriFox"
+    )
+    strip.apply("s1", row)
+    strip.apply("s1", None)
+
+    assert len(panel._items) == 1
+    item = panel._items[0]
+    assert item._unread is True
+    assert item._ring_spec()[0] == "unread"
+    assert item._icon_widget._ring_state == "unread"
+    assert panel._unread_count == 1
+
+    # 真实绘制：项目 icon 外环确有蓝色像素（不是只有状态字段）
+    img = item._icon_widget.grab().toImage()
+    blue_px = 0
+    for y in range(img.height()):
+        for x in range(img.width()):
+            c = img.pixelColor(x, y)
+            if c.alpha() > 0 and c.blue() > c.red() + 20 and c.blue() > c.green() + 20:
+                blue_px += 1
+    assert blue_px > 0, "未读环必须画出蓝色像素"
+
+    strip.set_active_session("s1")
+    assert len(panel._items) == 0
+    assert panel._unread_count == 0

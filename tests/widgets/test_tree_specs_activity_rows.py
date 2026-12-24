@@ -110,6 +110,8 @@ def test_second_activity_row_keeps_its_project_and_record(panel, monkeypatch):
 
 def test_item_sids_shift_on_activity_remove(panel):
     strip = ActivityStrip(panel)
+    # 当前会话完成 → 直接移除（后台完成的未读滞留见 test_activity_strip）
+    strip.set_active_session("s1")
     strip.apply("s1", _row("s1", "项目甲"))
     strip.apply("s2", _row("s2", "项目乙"))
     strip.apply("s1", None)

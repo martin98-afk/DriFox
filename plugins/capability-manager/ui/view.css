@@ -404,7 +404,7 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .caps .ca-he-segbtn:hover{background:var(--hover);color:var(--text)}
 .caps .ca-he-segbtn.selected{background:var(--selected);border-color:var(--accent);color:var(--accent);font-weight:600}
 .ca-he-match{display:flex;flex-direction:column;gap:7px}
-.ca-he-chips{display:flex;flex-wrap:wrap;gap:6px;max-height:112px;overflow-y:auto;overscroll-behavior:contain;padding:1px 2px 1px 0}
+.ca-he-chips{display:flex;flex-wrap:wrap;gap:6px;padding:1px 2px 1px 0}
 .ca-he-chips[hidden]{display:none}
 .caps .ca-he-chip{border:1px solid var(--border);border-radius:999px;padding:2px 10px;font-size:.84em;line-height:1.5;background:var(--surface);color:var(--text-secondary);white-space:nowrap}
 .caps .ca-he-chip:hover{background:var(--hover);color:var(--text)}
@@ -435,5 +435,4 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 @media(max-width:610px){
  .ca-he-body{padding:12px 11px 22px;gap:12px}
  .ca-he-card{padding:11px 12px}
- .ca-he-chips{max-height:96px}
 }

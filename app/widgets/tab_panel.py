@@ -227,6 +227,7 @@ class _TeamTabState:
     _streaming: bool = False
     _stream_error: bool = False
     _question: bool = False
+    _unread: bool = False
     _team_mode: bool = True
     _compact: bool = False
     _tree_row: bool = False
@@ -249,6 +250,7 @@ class _TeamTabState:
             _streaming=item._streaming,
             _stream_error=item._stream_error,
             _question=item._question,
+            _unread=item._unread,
             _team_mode=item._team_mode,
             _compact=item._compact,
             _tree_row=item._tree_row,
@@ -312,12 +314,19 @@ class _TeamTabState:
     def set_question(self, question: bool) -> None:
         self._question = bool(question)
 
+    def set_unread(self, unread: bool) -> None:
+        self._unread = bool(unread)
+
 # 错误态红条颜色
 _CACHED_ERROR_RED = _QColor(220, 50, 50)
 
 # 流式环基色（深色主题直接用，浅色主题 darker 一档）。青蓝与绿/蓝/橙/紫等常见
 # 项目色都能拉开色系，保证 3px 环压在方块外侧仍然清晰。
 _STREAM_RING_COLOR = "#3DDCFF"
+
+# 未读环色（后台流式结束滞留的会话）：亮蓝整环慢闪，与青蓝旋转流式 / 橙黄待答 /
+# 红色报错区分；切到该会话（已读）即消失。
+_UNREAD_RING_COLOR = "#3B82F6"
 
 # 亮块角速度调制幅度（度）：叠加在匀速相位上形成「快—慢—快」节奏。
 # 26° 时快慢比约 1.6:1，肉感明显但不顿挫。
@@ -375,7 +384,7 @@ def _ring_segment_pen(hue_deg: int, alpha: int, width: int, cap_style: int, dark
 
 
 def _status_ring_color(state: str, phase: float) -> QColor:
-    """按状态取环色：streaming 恒主题青蓝 / question 橙黄慢闪 / error 红色快闪
+    """按状态取环色：streaming 恒主题青蓝 / question 橙黄慢闪 / error 红色快闪 / unread 蓝色慢闪
 
     色相全程不循环：色相轮转只在「颜色本身是信息」时才有意义，而这里颜色
     只表示「正在运行」，变色反而让多 tab 并发时各自乱变、认不出是同一状态。
@@ -393,6 +402,8 @@ def _status_ring_color(state: str, phase: float) -> QColor:
         c = _QColor(_CACHED_ERROR_RED)
     elif state == "question":
         c = _QColor(245, 158, 11)
+    elif state == "unread":
+        c = _QColor(_UNREAD_RING_COLOR)
     else:
         dark = isDarkTheme()
         c = _QColor(_STREAM_RING_COLOR)
@@ -428,6 +439,8 @@ def _paint_status_ring_on(painter, rect, state: str, phase: float, radius: float
       浅色主题上对比度变化不明显，环径同相位叠加
     - error：红整环快闪（1.5s 一周期，暗相位接近熄灭）。icon 与环同色系时
       常亮会被吃掉，明暗突变仍可辨认（原常亮方案已废，2026-10-27）
+    - unread：亮蓝整环慢闪（3s 一周期，与 question 同相位）：后台流式结束
+      滞留的未读行，切到该会话即消失
 
     ⚠️ 不用主色派生环色：色块就是项目/角色色，同色系细线会被吃掉。
     ⚠️ 不用 dash 缺口模拟旋转：26px 尺度上静止的缺口读成「断线边框」。
@@ -522,10 +535,10 @@ class _TabProjectIcon(QWidget):
     def set_status_ring(self, state: str, phase: float = 0.0) -> None:
         """设置/清除方块外侧状态环（折叠窄条 20px 方块无法用整行流光表达运行态）
 
-        state："" 清除 / streaming / question / error。相位驱动流式弧旋转与
-        待答呼吸，由 TabPanel 的动画定时器逐帧推进。
+        state："" 清除 / streaming / question / error / unread。相位驱动流式弧旋转与
+        待答呼吸/闪烁，由 TabPanel 的动画定时器逐帧推进。
         """
-        state = state if state in ("streaming", "question", "error") else ""
+        state = state if state in ("streaming", "question", "error", "unread") else ""
         if self._ring_state == state and abs(self._ring_phase - phase) < 1e-6:
             return
         self._ring_state = state
@@ -895,6 +908,7 @@ class TabItem(_SidebarRow):
         self._streaming = False
         self._stream_error = False
         self._question = False  # AI 提问等待用户回答（橙黄脉动）
+        self._unread = False  # 后台运行结束未读滞留（蓝闪，切到该会话即清）
         self._team_mode = False  # 团队模式：隐藏项目 icon（项目 icon 移到团队标题处）
         self._compact = False  # 紧凑模式（侧边栏折叠态）：仅图标 + 状态指示条
         # 树行化（列表模式复位）：28px / 无图标 / 淡靛蓝选中 / 关闭钮 hover 才显。
@@ -1193,6 +1207,16 @@ class TabItem(_SidebarRow):
         self._sync_member_tail()
         self.update()
 
+    def set_unread(self, unread: bool):
+        """设置未读态：项目 icon 外侧蓝色慢闪（折叠窄条只显示 icon + 环）"""
+        unread = bool(unread)
+        if self._unread == unread:
+            return
+        self._unread = unread
+        self._sync_compact_ring()
+        self._sync_icon_tooltip()
+        self.update()
+
     def set_title(self, title: str):
         self._title = title
         self._title_label.setText(title)
@@ -1220,6 +1244,8 @@ class TabItem(_SidebarRow):
             state = "正在生成…"
         elif self._question:
             state = "等待你的回答"
+        elif self._unread:
+            state = "有新内容未读"
         else:
             state = ""
         self._icon_widget.setToolTip(f"{title}\n{state}" if state else title)
@@ -1800,6 +1826,9 @@ class TabItem(_SidebarRow):
             return "streaming", float(getattr(self._panel, "_anim_phase", 0.0) if self._panel else 0.0)
         if self._question:
             return "question", float(getattr(self._panel, "_question_phase", 0.0) if self._panel else 0.0)
+        if self._unread:
+            # 与 question 同相位（3s 慢闪），色相区分：蓝 vs 橙黄
+            return "unread", float(getattr(self._panel, "_question_phase", 0.0) if self._panel else 0.0)
         return "", 0.0
 
     def set_compact(self, compact: bool):
@@ -2539,6 +2568,7 @@ class TabPanel(QWidget):
         self._streaming_count: int = 0  # 当前流式 tab 计数
         self._error_count: int = 0  # 当前报错 tab 计数（报错红流同样需要动画驱动）
         self._question_count: int = 0  # 当前 question 状态 tab 计数
+        self._unread_count: int = 0  # 未读滞留 tab 计数（蓝闪同样要动画驱动）
         self._is_resizing: bool = False  # resize 活跃态，用于节流动画/绘制
         # ★★ 拖拽会话标记：用户正按住 splitter 把手拖动。
         #   置位期间 resizeEvent **不得** emit sidebarToggled —— 否则宽度每跨过一次
@@ -3757,6 +3787,7 @@ class TabPanel(QWidget):
         item.set_pinned(state._pinned)
         item.set_streaming(state._streaming, state._stream_error)
         item.set_question(state._question)
+        item.set_unread(state._unread)
         item.set_compact(self._collapsed)
         item.set_selected(state._selected)
         self._wire_tab_item(item)
@@ -5350,7 +5381,9 @@ class TabPanel(QWidget):
                 self._error_count = max(0, self._error_count - 1)
             if item._question:
                 self._question_count = max(0, self._question_count - 1)
-            if self._streaming_count + self._question_count + self._error_count == 0:
+            if item._unread:
+                self._unread_count = max(0, self._unread_count - 1)
+            if self._streaming_count + self._question_count + self._error_count + self._unread_count == 0:
                 self._stop_anim_timer()
             if isinstance(item, TabItem):
                 self._list_layout.removeWidget(item)
@@ -5503,7 +5536,7 @@ class TabPanel(QWidget):
             self._ensure_anim_timer()
         elif not error and old_error:
             self._error_count = max(0, self._error_count - 1)
-        if self._streaming_count + self._question_count + self._error_count == 0:
+        if self._streaming_count + self._question_count + self._error_count + self._unread_count == 0:
             self._stop_anim_timer()
         # 团队框 badge 增量计数同步（仅状态迁移分支走到这里）
         grp = self._team_groups.get(self._item_team.get(index, ""))
@@ -5527,13 +5560,30 @@ class TabPanel(QWidget):
             self._ensure_anim_timer()
         else:
             self._question_count = max(0, self._question_count - 1)
-            if self._streaming_count + self._question_count + self._error_count == 0:
+            if self._streaming_count + self._question_count + self._error_count + self._unread_count == 0:
                 self._stop_anim_timer()
         # 团队框 badge 增量计数同步（仅状态迁移分支走到这里）
         grp = self._team_groups.get(self._item_team.get(index, ""))
         if grp is not None:
             grp._team_question_count = max(0, grp._team_question_count + (1 if question else -1))
             self._update_team_badge(grp)
+
+    def update_tab_unread(self, index: int, unread: bool):
+        """更新 Tab 的未读态（后台运行结束滞留：项目 icon 蓝闪，已读即消失）"""
+        if not (0 <= index < len(self._items)):
+            return
+        item = self._items[index]
+        unread = bool(unread)
+        if bool(getattr(item, "_unread", False)) == unread:
+            return
+        item.set_unread(unread)
+        if unread:
+            self._unread_count += 1
+            self._ensure_anim_timer()
+        else:
+            self._unread_count = max(0, self._unread_count - 1)
+            if self._streaming_count + self._question_count + self._error_count + self._unread_count == 0:
+                self._stop_anim_timer()
 
     def _ensure_anim_timer(self):
         """确保彩虹动画定时器已启动
@@ -5568,7 +5618,7 @@ class TabPanel(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self._streaming_count + self._question_count + self._error_count:
+        if self._streaming_count + self._question_count + self._error_count + self._unread_count:
             self._ensure_anim_timer()
 
     def set_resizing(self, active: bool):
@@ -5582,7 +5632,7 @@ class TabPanel(QWidget):
             if self._anim_timer and self._anim_timer.isActive():
                 self._anim_timer.stop()
         else:
-            if self._streaming_count + self._question_count + self._error_count > 0:
+            if self._streaming_count + self._question_count + self._error_count + self._unread_count > 0:
                 self._ensure_anim_timer()
 
     def _on_anim_tick(self):
@@ -5601,7 +5651,7 @@ class TabPanel(QWidget):
         for item in self._items:
             # 跳过不可见标签（多标签横向滚动时大部分 item 已滚出视口）：
             # update() 对不可见控件只是排队一次无效重绘。
-            if isinstance(item, TabItem) and item.isVisible() and (item._streaming or item._stream_error or item._question):
+            if isinstance(item, TabItem) and item.isVisible() and (item._streaming or item._stream_error or item._question or item._unread):
                 # 状态环在 icon 内绘制，set_status_ring 内部已 self.update()。
                 # 不要再 item.update()：那是整行重绘，会把绘制面积从 26px 方块
                 # 放大到整行宽度（实测空闲重绘面积 ×30，CPU 2.3% vs 0.5%）。
