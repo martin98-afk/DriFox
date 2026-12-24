@@ -10038,6 +10038,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 🛡️ 团队实时状态同步：流式/思考/提问 → busy；空闲 → idle
             # （覆盖所有流式/思考阶段，供 team_manage(action=list) 查询路径可见）
             self._sync_team_member_runtime_status(state)
+            # 当前会话的 _ai_state 是当前成员卡片状态的来源之一（thinking 等
+            # 活动表不覆盖的状态）：状态变化时刷新共享团队抽屉，不依赖切会话。
+            try:
+                host = TabManagerWindow.get_instance()
+                if host is not None and host.get_current_window() is self:
+                    host._sync_team_tray()
+            except Exception:  # noqa: BLE001 - 抽屉刷新失败不拦状态推进
+                pass
 
     def _sync_team_member_runtime_status(self, state: str) -> None:
         """将 AI 状态同步到团队成员 runtime 状态（按当前会话成员身份；非成员静默跳过）"""

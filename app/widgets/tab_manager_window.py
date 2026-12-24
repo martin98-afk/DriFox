@@ -6936,6 +6936,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             logger.exception("[TabManagerWindow] 活动会话条更新失败")
             return
+        # 活动表是后台成员会话状态的权威来源：状态迁移（running/waiting_answer/
+        # error/移出）不伴随切会话，须主动刷新共享团队抽屉，否则成员卡片停在旧状态。
+        try:
+            self._sync_team_tray()
+        except Exception:  # noqa: BLE001 - 抽屉刷新失败不拦活动条更新
+            logger.exception("[TabManagerWindow] 团队抽屉状态刷新失败")
         if row is None:
             # [并发] 会话 run 结束（活动行移除）：若该会话还有排队的待发消息 → 定向续发
             # （当前会话由 main_widget._on_stream_finished 的 _continue_from_queue 负责，

@@ -388,6 +388,11 @@ class HistoryPage(WebUIPage):
     def _create_view(self) -> None:
         # view 重建会重新 addWidget 到布局尾部，须把覆盖层再抬到最上
         super()._create_view()
+        view = self._view
+        if view is not None:
+            # 关闭缩放：接住 controlWheel 后 WebView 不再自行 setZoomFactor，
+            # Ctrl/Cmd+滚轮与触控板捏合都不再改页面倍率。
+            view.controlWheel.connect(lambda *_: None)
         self._sync_run_state_overlay()
 
     def resizeEvent(self, event):  # noqa: N802 - Qt 回调
