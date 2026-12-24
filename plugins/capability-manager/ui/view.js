@@ -757,34 +757,9 @@ registerPage('capabilities', function (row) {
 
         function buildHookDetail(it,g,restorePos=0){
             dbody.classList.add('ca-hook-page');
-            const ctx=el('section','ca-ctx');
-            const evLine=el('div','ca-ctx-ev');
-            evLine.append(el('strong','ca-ctx-subtitle',g.badge||g.label||'触发事件'));
-            const evKey=String(g.key||'');
-            if(evKey)evLine.append(el('code','ca-ctx-key',evKey));
-            ctx.append(evLine);
 
-            const nonMatcherTags=(it.tags||[]).filter(t=>t.tone!=='matcher');
-            ctx.append(hookMeta(Object.assign({},it,{tags:nonMatcherTags}),true));
-
-            const facts=el('div','ca-ctx-facts');
-            const typeLabel={
-                prompt:'提示词（Prompt）',
-                command:'Shell 命令',
-                python:'Python 脚本',
-                http:'HTTP 请求',
-            }[it.kind]||stringType(it.kind)||'命令';
-            const fType=el('div','ca-ctx-fact');
-            fType.append(el('span','ca-ctx-k','类型'),el('span','ca-ctx-v',typeLabel));
-            facts.append(fType);
-            const fMatch=el('div','ca-ctx-fact ca-ctx-wide');
-            fMatch.append(el('span','ca-ctx-kcan-use','匹配条件'));
-            fMatch.append(el(it.matcher?'code':'span','ca-ctx-v'+(it.matcher?' ca-mono':'')),it.matcher||'不限范围（每次触发）');
-            facts.append(fMatch);
-            ctx.append(facts);
-            dbody.append(ctx);
-
-            const execCard=el('section','ca-exec');
+            // 执行内容置顶：点开详情先看到脚本，元信息（事件/类型/匹配条件）放下面
+            const execCard=el('section','ca-exec ca-exec-top');
             const bar=el('div','ca-exec-bar');
             bar.append(el('h3','ca-exec-heading','执行内容'));
             const actionsBar=el('div','ca-exec-actions');
@@ -830,6 +805,33 @@ registerPage('capabilities', function (row) {
             execCard.append(bar,bodyHost);
             dbody.append(execCard);
             paintBody();paintActions();
+
+            const ctx=el('section','ca-ctx');
+            const evLine=el('div','ca-ctx-ev');
+            evLine.append(el('strong','ca-ctx-subtitle',g.badge||g.label||'触发事件'));
+            const evKey=String(g.key||'');
+            if(evKey)evLine.append(el('code','ca-ctx-key',evKey));
+            ctx.append(evLine);
+
+            const nonMatcherTags=(it.tags||[]).filter(t=>t.tone!=='matcher');
+            ctx.append(hookMeta(Object.assign({},it,{tags:nonMatcherTags}),true));
+
+            const facts=el('div','ca-ctx-facts');
+            const typeLabel={
+                prompt:'提示词（Prompt）',
+                command:'Shell 命令',
+                python:'Python 脚本',
+                http:'HTTP 请求',
+            }[it.kind]||stringType(it.kind)||'命令';
+            const fType=el('div','ca-ctx-fact');
+            fType.append(el('span','ca-ctx-k','类型'),el('span','ca-ctx-v',typeLabel));
+            facts.append(fType);
+            const fMatch=el('div','ca-ctx-fact ca-ctx-wide');
+            fMatch.append(el('span','ca-ctx-kcan-use','匹配条件'));
+            fMatch.append(el(it.matcher?'code':'span','ca-ctx-v'+(it.matcher?' ca-mono':'')),it.matcher||'不限范围（每次触发）');
+            facts.append(fMatch);
+            ctx.append(facts);
+            dbody.append(ctx);
 
             renderDangerSection(dbody,it);
             dbody.scrollTop=restorePos||0;
@@ -982,6 +984,112 @@ registerPage('capabilities', function (row) {
         return sw.getAttribute('aria-checked') === 'true';
     }
 
+    const HOOK_TYPE_OPTIONS = [
+        ['command', 'Shell 命令'],
+        ['prompt', '提示词'],
+        ['python', 'Python 脚本'],
+        ['http', 'HTTP 请求'],
+    ];
+    const HOOK_MATCH_FALLBACK_TOOLS = ['Bash','Edit','Write','MultiEdit','Read','Glob','Grep','WebSearch','WebFetch'];
+
+    // 匹配条件候选按事件语义区分：工具名 / 会话状态 / 停止原因 / 角色 / 插件变更动作
+    function hookMatcherPresets(event, toolNames){
+        const ev = String(event || '');
+        if(ev === 'PreToolUse' || ev === 'PostToolUse'){
+            const names = (toolNames && toolNames.length) ? toolNames : HOOK_MATCH_FALLBACK_TOOLS;
+            return {
+                hint: '匹配工具名，可多选，选中项自动用 | 连接；留空匹配所有工具',
+                options: names.map(v => ({value: v, label: v})),
+            };
+        }
+        const fixed = {
+            SessionStart: ['匹配会话启动来源（state），留空不限制', [
+                ['startup', '新会话'], ['resume', '恢复'], ['clear', '清空'], ['compact', '压缩'], ['#team_member', '团队成员'],
+            ]],
+            Stop: ['匹配停止原因（reason），留空不限制', [
+                ['completed', '正常完成'], ['cancelled', '用户取消'], ['error', '异常'], ['#team_member', '团队成员'],
+            ]],
+            BuildSystemPrompt: ['匹配智能体角色，留空不限制', [
+                ['primary', '主智能体'], ['subagent', '子智能体'],
+            ]],
+            PluginChanged: ['匹配插件 / MCP 变更动作，留空不限制', [
+                ['installed', '安装'], ['updated', '更新'], ['uninstalled', '卸载'], ['enabled', '启用'], ['disabled', '禁用'],
+                ['mcp_added', '新增 MCP'], ['mcp_removed', '移除 MCP'], ['mcp_updated', '更新 MCP'],
+                ['mcp_connected', 'MCP 连接'], ['mcp_disconnected', 'MCP 断开'], ['mcp_failed', 'MCP 失败'],
+                ['tools_added', '工具新增'], ['tools_removed', '工具移除'], ['tools_updated', '工具变更'],
+            ]],
+        };
+        const spec = fixed[ev];
+        if(spec){
+            return {hint: spec[0], options: spec[1].map(([value, label]) => ({value: value, label: label}))};
+        }
+        return {hint: '按用户消息 / 回复内容做正则匹配；留空则每次触发都执行', options: []};
+    }
+
+    function makeHookMatcherField(initialMatcher, info, onChange){
+        const wrap = el('div', 'ca-he-match');
+        const chipsWrap = el('div', 'ca-he-chips');
+        const customInput = el('input', 'input ca-he-input ca-he-mono');
+        customInput.type = 'text'; customInput.spellcheck = false;
+        customInput.setAttribute('aria-label', '自定义匹配条件（正则）');
+        const hintEl = el('div', 'ca-he-hint');
+        const preset = {options: [], hint: ''};
+        const state = {selected: [], rest: '', raw: String(initialMatcher || '')};
+
+        function splitMatcher(raw, options){
+            const lower = new Map(options.map(o => [String(o.value).toLowerCase(), o.value]));
+            const picked = [], rest = [];
+            for(const part of String(raw || '').split('|').map(s => s.trim()).filter(Boolean)){
+                const hit = lower.get(part.toLowerCase());
+                if(hit === undefined){ rest.push(part); }
+                else if(picked.indexOf(hit) < 0){ picked.push(hit); }
+            }
+            return {picked: picked, rest: rest.join('|')};
+        }
+        function combined(){
+            const extra = state.rest.trim().replace(/^\|+|\|+$/g, '');
+            return state.selected.concat(extra ? [extra] : []).join('|');
+        }
+        function sync(){ onChange(combined()); }
+        function paintChips(){
+            chipsWrap.textContent = '';
+            chipsWrap.hidden = !preset.options.length;
+            for(const opt of preset.options){
+                const on = state.selected.indexOf(opt.value) >= 0;
+                const chip = button(opt.label, () => {
+                    state.selected = on ? state.selected.filter(v => v !== opt.value)
+                                       : state.selected.concat([opt.value]);
+                    paintChips(); sync();
+                }, 'ca-he-chip' + (on ? ' selected' : ''));
+                chip.title = opt.value;
+                chip.setAttribute('aria-pressed', String(on));
+                chipsWrap.appendChild(chip);
+            }
+        }
+        function apply(event, keepCurrent){
+            const next = hookMatcherPresets(event, info.tools || []);
+            preset.options = next.options; preset.hint = next.hint;
+            const src = keepCurrent ? combined() : state.raw;
+            const parts = splitMatcher(src, preset.options);
+            state.selected = parts.picked; state.rest = parts.rest;
+            customInput.value = state.rest;
+            customInput.placeholder = preset.options.length
+                ? '自定义（正则），如 ^git，与上面多选叠加'
+                : '正则表达式，如 ^/deploy 或 error|fail';
+            hintEl.textContent = preset.hint;
+            paintChips();
+            sync();
+        }
+        customInput.oninput = () => { state.rest = customInput.value; sync(); };
+        wrap.append(chipsWrap, customInput, hintEl);
+        return {
+            el: wrap,
+            init: event => apply(event, false),
+            setEvent: event => apply(event, true),
+            value: combined,
+        };
+    }
+
     function paintHookEditorForm(info){
         const st = hookEditorOverlay;
         if(!st) return;
@@ -1002,106 +1110,109 @@ registerPage('capabilities', function (row) {
         };
         st.model = m;
 
-        // 1. 基本信息卡：事件 + 类型、名称、匹配器
-        const infoCard = el('div', 'ca-he-card');
-        infoCard.appendChild(el('div', 'ca-he-cardtitle', '基本信息'));
+        // 1. 触发事件（下拉）+ 类型（分段按钮，一次点击切换）
+        const baseCard = el('div', 'ca-he-card');
+        baseCard.appendChild(el('div', 'ca-he-cardtitle', '触发事件与类型'));
 
-        const matchHintEl = el('span', 'ca-he-hint');
-        function refreshMatchHint(){
-            matchHintEl.textContent = ({
-                PreToolUse: '工具匹配条件：如 Bash、Write 或正则 Bash|Edit；留空命中所有工具',
-                PostToolUse: '工具匹配条件：如 Bash、Write 或正则；留空命中所有工具',
-                SessionStart: '启动来源过滤：如 startup|clear|compact；留空不限'
-            })[m.event] || '工具或正则匹配条件（支持正则）；留空则每次触发该事件都执行';
+        const evCol = makeLabelCol('触发事件');
+        evCol.appendChild(makeHookFormSelect(info.events, m.event, v => {
+            m.event = v;
+            matcherField.setEvent(v);
+        }, '触发事件'));
+        baseCard.appendChild(evCol);
+
+        const tyCol = makeLabelCol('类型');
+        const seg = el('div', 'ca-he-seg');
+        seg.setAttribute('role', 'radiogroup');
+        seg.setAttribute('aria-label', 'Hook 类型');
+        tyCol.appendChild(seg);
+        baseCard.appendChild(tyCol);
+        body.appendChild(baseCard);
+
+        const segBtns = {};
+        function setType(v){
+            m.type = v;
+            for(const key of Object.keys(segBtns)){
+                const on = key === v;
+                segBtns[key].classList.toggle('selected', on);
+                segBtns[key].setAttribute('aria-checked', String(on));
+            }
+            refreshBodyHints();
+            if(v === 'prompt'){ m.add_output_to_context = true; setSwitchState(outSwitchBox, true); }
         }
-        refreshMatchHint();
+        for(const [value, label] of HOOK_TYPE_OPTIONS){
+            const btn = button(label, () => setType(value), 'ca-he-segbtn' + (m.type === value ? ' selected' : ''));
+            btn.setAttribute('role', 'radio');
+            btn.setAttribute('aria-checked', String(m.type === value));
+            segBtns[value] = btn;
+            seg.appendChild(btn);
+        }
 
-        const bodyHintEl = el('span', 'ca-he-hint');
-        function refreshBodyHint(){
+        // 2. 执行内容（必填，紧跟类型下方）
+        const bodyCard = el('div', 'ca-he-card');
+        bodyCard.appendChild(el('div', 'ca-he-cardtitle', '执行内容'));
+        const bodyArea = el('textarea', 'ca-he-textarea');
+        bodyArea.value = m.body; bodyArea.spellcheck = false; bodyArea.rows = 7;
+        bodyArea.setAttribute('aria-label', '执行内容');
+        bodyArea.style.height = '168px';
+        const bodyHintEl = el('div', 'ca-he-hint');
+        function refreshBodyHints(){
+            bodyArea.placeholder = ({
+                command: '如：python3 scripts/check.py',
+                prompt: '提示词正文，支持多行与 Markdown',
+                python: '已注册的 Python 函数引用，如 .inject_skills_content:hook',
+                http: '接收 HTTP POST 回调的完整 URL，如 https://example.com/hook',
+            })[m.type] || '';
             bodyHintEl.textContent = ({
-                command: '命令行脚本内容；标准输出返回给 Hook 执行器',
-                prompt: '提示词正文（支持换行与 Markdown），触发时拼入对应阶段提示词上下文',
+                command: 'Shell 命令；标准输出交给 Hook 执行器处理',
+                prompt: '提示词正文（支持换行与 Markdown），触发时拼入对应阶段的提示词上下文',
                 python: '已注册的 Python 回调函数或脚本引用入口',
-                http: '接收 HTTP POST 回调的完整 URL'
+                http: '接收 HTTP POST 回调的完整 URL',
             })[m.type] || '';
         }
-        refreshBodyHint();
+        bodyArea.oninput = () => {
+            m.body = bodyArea.value;
+            validateButtons();
+            try{bodyArea.style.height = Math.max(110, Math.min(420, bodyArea.scrollHeight + 6)) + 'px';}catch(e){}
+        };
+        bodyCard.append(bodyArea, bodyHintEl);
+        body.appendChild(bodyCard);
 
         const outSwitchBox = moveSwitchAttr(body, 'out', () => {m.add_output_to_context = isSwitchOn(outSwitchBox);}, '把输出加入上下文');
         setSwitchState(outSwitchBox, m.add_output_to_context);
 
-        const grid = el('div', 'ca-he-grid');
-        const fEv = fieldAfterEvent(el('div', 'ca-he-field'));
-        function fieldAfterEvent(d){return d}
-        const fEv_col = makeLabelCol('触发事件');
-        fEv_col.appendChild(makeHookFormSelect(info.events, m.event, v => {m.event = v; refreshMatchHint();}, '触发事件'));
+        // 3. 匹配条件（多选 chips + 自定义正则）与名称
+        const matchCard = el('div', 'ca-he-card');
+        matchCard.appendChild(el('div', 'ca-he-cardtitle', '匹配与命名'));
+        const matcherField = makeHookMatcherField(m.matcher, info, v => { m.matcher = v; });
+        matchCard.appendChild(makeFieldBlock('匹配条件（可选）', null, matcherField.el));
+        const nameInput = makeTextInput(m.statusMessage, '如：团队组建', 'Hook 名称', false, v => { m.statusMessage = v; });
+        matchCard.appendChild(makeFieldBlock('名称（可选）', '显示在列表与对话中的名字；留空自动取执行内容首行', nameInput));
+        body.appendChild(matchCard);
 
-        const fTy_col = makeLabelCol('类型');
-        fTy_col.appendChild(makeHookFormSelect([
-            {value:'command', label:'Shell 命令'},
-            {value:'prompt', label:'提示词 Prompt'},
-            {value:'python', label:'Python 脚本'},
-            {value:'http', label:'HTTP 请求'}
-        ], m.type, v => {
-            m.type = v;
-            refreshBodyHint();
-            if(v === 'prompt'){m.add_output_to_context = true; setSwitchState(outSwitchBox, true);}
-        }, 'Hook 类型'));
-        grid.append(fEv_col, fTy_col);
-        infoCard.appendChild(grid);
-
-        // 名称
-        const nameInput = makeTextInput(m.statusMessage, '如：团队组建', 'Hook 名称', false, v => {m.statusMessage = v;});
-        infoCard.appendChild(makeFieldBlock('名称（可选）', '显示在列表与对话中的名字，留空则自动取执行内容首行', nameInput));
-
-        // 匹配条件
-        const matchInput = makeTextInput(m.matcher, '如：Bash 或正则 Bash|Write', '匹配条件', true, v => {m.matcher = v;});
-        infoCard.appendChild(makeFieldBlock('匹配条件 Matcher（可选）', null, matchInput, matchHintEl));
-        body.appendChild(infoCard);
-
-        // 2. 执行内容卡
-        const bodyCard = el('div', 'ca-he-card');
-        bodyCard.appendChild(el('div', 'ca-he-cardtitle', '执行内容'));
-        const bodyArea = el('textarea', 'ca-he-textarea');
-        bodyArea.value = m.body; bodyArea.spellcheck = false; bodyArea.rows = 9;
-        bodyArea.setAttribute('aria-label', '执行内容');
-        bodyArea.style.height = '200px';
-        bodyArea.oninput = () => {
-            m.body = bodyArea.value;
-            validateButtons();
-            try{bodyArea.style.height = Math.max(160, Math.min(420, bodyArea.scrollHeight + 6)) + 'px';}catch(e){}
-        };
-        bodyCard.appendChild(bodyArea);
-        bodyCard.appendChild(bodyHintEl);
-        body.appendChild(bodyCard);
-
-        // 3. 更多参数：默认展开前两组用紧凑横排开关，Windows 命令行折叠
+        // 4. 更多设置
         const advanced = el('details', 'ca-he-card ca-he-adv');
         advanced.appendChild(el('summary', 'ca-he-summary', '更多设置'));
-
         const winInput = makeTextInput(m.commandWindows, '例如 powershell -File ...（留空用上面的命令）', 'Windows 专用命令', true, v => {m.commandWindows = v;});
         advanced.appendChild(makeFieldBlock('Windows 专用命令', null, winInput));
-
         const enSwitch = moveSwitchAttr(body, 'enabled', () => {m.enabled = isSwitchOn(enSwitch);}, '启用 Hook');
         setSwitchState(enSwitch, m.enabled);
-
         const togglesRow = el('div', 'ca-he-toggles');
-        const rowOut = makeToggleInlineRow(outSwitchBox, '将执行输出拼入 Prompt 上下文');
-        const rowEn = makeToggleInlineRow(enSwitch, '启用此 Hook');
-        togglesRow.append(rowOut, rowEn);
+        togglesRow.append(
+            makeToggleInlineRow(outSwitchBox, '将执行输出拼入 Prompt 上下文'),
+            makeToggleInlineRow(enSwitch, '启用此 Hook')
+        );
         advanced.appendChild(togglesRow);
         body.appendChild(advanced);
 
-        // 4. 错误提示 + 底部按钮
+        // 5. 错误提示（保存按钮固定在页头，不再重复底部按钮组）
         const errBox = el('div', 'ca-he-error');
         errBox.setAttribute('role', 'alert'); errBox.hidden = true;
-        const foot = el('div', 'ca-he-foot');
-        const footCancel = button('取消', () => closeHookEditorOverlay(), 'ca-btn');
-        const footSave = button(m.id ? '保存修改' : '创建 Hook', () => saveHookFormData(), 'ca-btn ca-save-primary');
-        foot.append(footCancel, footSave);
-        body.append(errBox, foot);
+        body.appendChild(errBox);
 
-        st.errBox = errBox; st.footSave = footSave;
+        st.errBox = errBox;
+        refreshBodyHints();
+        matcherField.init(m.event);
         body.scrollTop = 0;
         validateButtons();
         if(!m.body){ setTimeout(() => {if(hookEditorOverlay === st) bodyArea.focus();}, 30); }
@@ -1109,7 +1220,6 @@ registerPage('capabilities', function (row) {
         function validateButtons(){
             const ok = !!(m.event && m.body && m.body.trim());
             st.saveTop.disabled = !ok || st.saving;
-            st.footSave.disabled = !ok || st.saving;
         }
         st.validateButtons = validateButtons;
     }
@@ -1160,7 +1270,6 @@ registerPage('capabilities', function (row) {
         if(!m.body || !m.body.trim()){showErr('执行内容不能为空。'); return;}
         st.saving = true; st.validateButtons && st.validateButtons();
         st.saveTop.textContent = '保存中…';
-        if(st.footSave) st.footSave.textContent = '正在写入…';
         if(st.errBox) st.errBox.hidden = true;
 
         const payload = {
@@ -1174,7 +1283,6 @@ registerPage('capabilities', function (row) {
             if(hookEditorOverlay !== st) return;
             st.saving = false;
             st.saveTop.textContent = '保存';
-            if(st.footSave) st.footSave.textContent = m.id ? '保存修改' : '创建 Hook';
             st.validateButtons && st.validateButtons();
 
             const result = read(rawRes);

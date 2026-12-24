@@ -273,6 +273,24 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         if ok and getattr(self, "_pending_edit_id", None) is not None:
             QTimer.singleShot(150, self._send_pending_hook_editor)
 
+    @staticmethod
+    def _hook_matcher_tools() -> list[str]:
+        """匹配条件多选候选：与 hook 上下文 tool_name 一致的 Claude 风格工具名（跳过 MCP 工具）"""
+        try:
+            from app.tools.registry import ToolRegistry
+            from app.tools.tool_name_mapper import ToolNameMapper
+
+            names = set()
+            for reg in ToolRegistry.get_instance().list():
+                name = getattr(reg, "name", "") or ""
+                if not name or name.startswith("mcp__"):
+                    continue
+                names.add(ToolNameMapper.to_claude_style(name))
+            return sorted(names)
+        except Exception as e:  # noqa: BLE001 - 读不到工具注册表时前端回退默认列表
+            logger.debug(f"[CapabilityPage] 读取匹配条件工具名失败: {e}")
+            return []
+
     def _hook_form(self, req_json: str) -> dict:
         """同步 RPC：bridge.detail('hook_form', JSON)。mode: load / save"""
         from app.widgets.cards.settings.hook_setting_card import (
@@ -312,6 +330,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 {"value": "python", "label": "Python 函数（python）"},
                 {"value": "http", "label": "HTTP 请求（http）"},
             ],
+            "tools": self._hook_matcher_tools(),
         }
         initial = {
             "event": "PreToolUse", "type": "command", "body": "", "matcher": "",

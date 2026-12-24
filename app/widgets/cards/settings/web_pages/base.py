@@ -1074,11 +1074,16 @@ function makeSelect(row, value, labelId) {
     }
 
     function open() {
-        // 菜单是绝对定位，超出 ServoView 边界会被裁；空间不足就朝下弹
+        // 菜单是绝对定位，超出 ServoView 边界会被裁；下方空间够就朝下弹。
+        // Servo 刚把 hidden 去掉时 offsetHeight 可能还没刷新（读到 0），用兜底高度估算，
+        // 否则会被误判成顶部空间充足而向上弹、盖住页头。
         menu.hidden = false;
         const rect = btn.getBoundingClientRect();
-        menu.classList.toggle('up', rect.top > menu.offsetHeight + 12);
-        menu.classList.toggle('down', rect.top <= menu.offsetHeight + 12);
+        const below = window.innerHeight - rect.bottom;
+        const need = Math.min(280, menu.offsetHeight || 220);
+        const up = below < need && rect.top > below;
+        menu.classList.toggle('up', up);
+        menu.classList.toggle('down', !up);
         btn.setAttribute('aria-expanded', 'true');
         const sel = items.find(li => li.getAttribute('aria-selected') === 'true') || items[0];
         if (sel) sel.focus();

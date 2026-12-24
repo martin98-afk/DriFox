@@ -268,6 +268,7 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-ctx-fact code{font:.85em/1.55 Consolas,ui-monospace,monospace;color:var(--text);background:var(--surface);border-radius:4px;padding:2px 6px;overflow-wrap:anywhere;word-break:break-all}
 
 .ca-exec{border:1px solid var(--border);border-radius:11px;overflow:hidden;background:var(--surface)}
+.ca-exec-top{margin-bottom:14px}
 .ca-exec-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px;padding:7px 11px;background:var(--sunken);border-bottom:1px solid var(--border)}
 .ca-exec-heading{margin:0;font-size:.92em;font-weight:650;color:var(--text);line-height:1.45}
 .ca-exec-actions{display:flex;align-items:center;gap:7px;flex:none}
