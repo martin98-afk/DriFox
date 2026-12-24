@@ -316,6 +316,9 @@ class SessionStore:
                               AND (compaction_cache IS NULL OR compaction_cache IN ('{{}}', x'7B7D', ?))""",
                         (len(empty_messages), empty_messages, empty_state, empty_state),
                     )
+                from app.core.store.message_log import drain_pending_search
+
+                drain_pending_search(conn)
             finally:
                 conn.close()
         except Exception as e:
@@ -354,7 +357,7 @@ class SessionStore:
 
         v1: 压缩存量消息日志（保留最近 4 个版本、回收孤儿对象）。
         v2: 旧版整表 blob 重压缩（zstd 19）+ 页大小 16384→65536（减少大对象溢出页）。
-        v3: 回填历史内容搜索 FTS 索引（只收 user/assistant 正文）。
+        v3: 历史搜索索引迁移。新版按 session_search_pending 队列后台回填。
         必须在 _init_schema 同步段、只有主连接时执行：WAL 模式下还有其他连接时
         SQLite 会静默忽略 page_size 变更（实测仍为 4096），需先切回 DELETE 再 VACUUM。
         """
@@ -409,19 +412,10 @@ class SessionStore:
                         except Exception:
                             pass
                 conn.execute("ANALYZE")
-            fts_rows = 0
-            if version < 3:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    fts_rows = message_log.backfill_fts(conn)
-                    conn.execute("COMMIT")
-                except Exception:
-                    conn.execute("ROLLBACK")
-                    raise
             conn.execute(f"PRAGMA user_version={self._LOG_COMPACT_VERSION}")
             logger.info(
                 f"[SessionStore] 存储迁移完成: v={self._LOG_COMPACT_VERSION} "
-                f"recompressed={recompressed} fts_rows={fts_rows} "
+                f"recompressed={recompressed} "
                 f"page_size={conn.execute('PRAGMA page_size').fetchone()[0]}"
             )
         except Exception as e:
@@ -1108,6 +1102,22 @@ class SessionStore:
         if self._session_repo:
             return self._session_repo.get_full_messages(session_id)
         return []
+
+    def session_change_token(self) -> tuple | None:
+        """同连接只跟踪 sessions 行变更，其他连接的提交由 SQLite 检测。"""
+        if not self._db:
+            return None
+        with self._db._read_lock:
+            conn = self._db._conn
+            if conn is None:
+                return None
+            row = conn.execute("SELECT data_version,history_epoch() FROM pragma_data_version").fetchone()
+            return (id(conn), *row)
+
+    def search_session_content(self, query: str, **kwargs) -> list[dict] | None:
+        from app.core.store.session_search import search_database
+
+        return search_database(self._db_path, query, **kwargs)
 
     def get_message_window(
         self,

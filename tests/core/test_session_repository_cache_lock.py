@@ -7,6 +7,8 @@
 import threading
 from unittest.mock import MagicMock
 
+import pytest
+
 
 def _make_repo():
     """构造一个最小可用的 SessionRepository，绕过数据库初始化。"""
@@ -27,13 +29,24 @@ def test_content_hash_cache_lock_exists():
     assert hasattr(repo._cache_lock, "acquire"), "_cache_lock 必须是锁"
 
 
-def test_concurrent_save_with_unchanged_content_does_not_corrupt_cache():
-    """并发 save 相同内容 → 缓存状态必须一致（不出现 KeyError 或丢失更新）。"""
-    repo, db = _make_repo()
+@pytest.fixture
+def sqlite_repo(tmp_path, monkeypatch):
+    from app.core.store.session_store import SessionStore
+    from app.utils.db_manager import DatabaseManager
 
-    # 模拟 execute_sql 总是成功
-    db.execute_sql.return_value = (True, [{"rowcount": 1}])
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
+    store = SessionStore(str(tmp_path))
+    try:
+        yield store.session_repo
+    finally:
+        store.close()
 
+
+def test_concurrent_save_with_unchanged_content_does_not_corrupt_cache(sqlite_repo):
+    """并发保存相同内容只产生一条消息事件。"""
+    repo = sqlite_repo
     session = {
         "session_id": "s1",
         "title": "T",
@@ -56,7 +69,7 @@ def test_concurrent_save_with_unchanged_content_does_not_corrupt_cache():
     def worker():
         try:
             for _ in range(50):
-                repo.save(session)
+                assert repo.save(session)
         except Exception as e:  # noqa: BLE001
             errors.append(e)
 
@@ -69,13 +82,12 @@ def test_concurrent_save_with_unchanged_content_does_not_corrupt_cache():
     assert not errors, f"并发 save 出现异常: {errors}"
     # 缓存必须有一致的 key
     assert "s1" in repo._content_hash_cache
+    assert repo._db._conn.execute("SELECT COUNT(*) FROM session_message_events").fetchone()[0] == 1
 
 
-def test_save_returns_true_for_unchanged_content():
-    """未变化内容时直接返回 True（跳过序列化+写盘）。"""
-    repo, db = _make_repo()
-    db.execute_sql.return_value = (True, [{"rowcount": 1}])
-
+def test_save_returns_true_for_unchanged_content(sqlite_repo):
+    """相同快照不重写消息、元数据或索引。"""
+    repo = sqlite_repo
     session = {
         "session_id": "s2",
         "title": "T",
@@ -94,21 +106,11 @@ def test_save_returns_true_for_unchanged_content():
     }
 
     assert repo.save(session) is True
-    # 第一次会写盘，db.execute_sql 至少调用 1 次
-    assert db.execute_sql.called
-
-    # 再次 save 相同内容：命中缓存，不应再调用 db.execute_sql
-    db.execute_sql.reset_mock()
+    conn = repo._db._conn
+    assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+    changes = conn.total_changes
     assert repo.save(session) is True
-    # 注意：第二次的 db 调用次数取决于 _reclaim_freelist_if_needed；
-    # 内容指纹检测应该在 serialize 之前，所以 execute_sql 不会被 serialize 路径触发
-    # （_reclaim_freelist_if_needed 仍可能调用，但 1 次 PRAGMA 查询）
-    # 关键断言：cache 命中路径不应调用 INSERT OR REPLACE
-    insert_calls = [
-        c for c in db.execute_sql.call_args_list
-        if "INSERT OR REPLACE" in (c.args[0] if c.args else "")
-    ]
-    assert not insert_calls, f"未变化内容不应触发 INSERT OR REPLACE，实际调用: {db.execute_sql.call_args_list}"
+    assert conn.total_changes == changes
 
 
 def test_get_invalidates_cache_atomically():

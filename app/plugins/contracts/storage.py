@@ -30,6 +30,13 @@ class SessionStorageEngine(Protocol):
 
 
 @runtime_checkable
+class SessionFullReadCapability(Protocol):
+    """在一次读取中返回包含扩展字段的会话。"""
+
+    def get_full_session(self, session_id: str) -> dict | None: ...
+
+
+@runtime_checkable
 class SessionWindowCapability(Protocol):
     """按绝对下标或消息标识读取历史窗口。"""
 

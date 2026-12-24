@@ -70,6 +70,9 @@ class SqliteStorageEngine:
         """message_extras 懒读（UI 渲染 / agent_trace Thinking 回看）。"""
         return self._store.load_msg_extras(session_id, idxs)
 
+    def get_full_session(self, session_id: str) -> dict | None:
+        return self._repo.get_full_session(session_id)
+
     def get_message_window(self, session_id: str, **kwargs) -> dict:
         return self._store.get_message_window(session_id, **kwargs)
 

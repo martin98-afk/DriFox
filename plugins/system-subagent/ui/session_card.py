@@ -434,6 +434,17 @@ class SubAgentSessionCard(BaseSettingsCard):
         card.set_content(self._logs_to_message_blocks())
         card.show()
         card.ensure_rendered()
+        if getattr(card, "_render_deferred", False):
+            # 卡片刚显示时父链可能还没切到覆盖层页，ensure_rendered 被可见性守卫
+            # 推迟后不会再收到 showEvent（卡片已 show 过）→ 永久空白。下一拍补一次。
+            def _retry() -> None:
+                try:
+                    if card is self._message_card:
+                        card.ensure_rendered()
+                except RuntimeError:
+                    pass
+
+            QTimer.singleShot(0, _retry)
 
     @staticmethod
     def _log_key(log: Dict[str, Any]) -> tuple:
@@ -554,12 +565,13 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._start_polling()
 
     def _start_polling(self):
-        """启动定时轮询（幂等）：任务运行中且已提供 logs_provider 时生效"""
+        """启动定时轮询（幂等）：任务未到终态且已提供 logs_provider 时生效"""
         if self._poll_timer is not None:
             return
         if self._logs_provider is None:
             return
-        if self._summary.get("status") not in _ACTIVE_STATUSES:
+        status = str(self._summary.get("status", "") or "")
+        if status and status not in _ACTIVE_STATUSES:
             return
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(3000)  # 3 秒轮询（减少卡顿）
@@ -642,11 +654,13 @@ class SubAgentSessionCard(BaseSettingsCard):
             return
         task_id = data.get("task_id", "")
         self._bound_session_id = session_id
+        summary = dict(data.get("summary") or {})
+        summary.setdefault("status", data.get("status", ""))
         self.load(
             task_id,
             data.get("agent_name", ""),
             data.get("logs", []),
-            data.get("summary", {}),
+            summary,
             lambda: facade.get_task_logs(task_id),
         )
 

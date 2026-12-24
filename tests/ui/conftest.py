@@ -58,6 +58,8 @@ def ui_app(request):
     OpenAIChatToolWindow → add_window。数据目录已被顶部 DRIFOX_DATA_DIR
     隔离，网关无配置自动跳过（S2 P7 验证）。
     """
+    from unittest.mock import patch
+
     from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 
     # AA 属性必须在 QApplication 创建前设置（main.py 同款双属性）
@@ -125,7 +127,9 @@ def ui_app(request):
     page = _FakePage()
     tm = TabManagerWindow.create_instance()
     tm.complete_construction()
-    chat_window = OpenAIChatToolWindow(page)
+    # 隔离窗口不启动联网更新检查，短测试退出时该 QThread 可能仍在请求中。
+    with patch.object(OpenAIChatToolWindow, "_global_auto_update_checked", True):
+        chat_window = OpenAIChatToolWindow(page)
     tm.add_window(chat_window)
     tm.show()
 

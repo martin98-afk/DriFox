@@ -1854,8 +1854,10 @@ class SubAgentManager(QObject):
         # 检查运行中的任务
         if task_id in self._running_tasks:
             executor = self._running_tasks[task_id]
+            summary = dict(executor.get_summary())
+            summary["status"] = "running"
             return {
-                "summary": executor.get_summary(),
+                "summary": summary,
                 "logs": executor.get_logs(),
                 "found": True,
                 "status": "running",
@@ -1918,12 +1920,14 @@ class SubAgentManager(QObject):
         for task_id, executor in reversed(list(self._running_tasks.items())):
             if session_id and getattr(executor, "_task_session_id", "") not in (session_id, ""):
                 continue
+            summary = dict(executor.get_summary())
+            summary["status"] = "running"
             return {
                 "found": True,
                 "task_id": task_id,
                 "agent_name": getattr(executor, "agent_name", ""),
                 "logs": executor.get_logs(),
-                "summary": executor.get_summary(),
+                "summary": summary,
                 "status": "running",
                 "session_id": getattr(executor, "_task_session_id", ""),
             }

@@ -902,6 +902,9 @@ class SessionRepository:
         from app.utils.app_paths import get_app_data_dir
 
         # 仅复制可能被补齐或替换的可变容器。索引是视图属性，不参与正文身份计算。
+        # 普通纯文本会话无需执行补齐和图片扫描，也无需复制历史消息。
+        if all(OFFLOAD_IDX_FIELD not in msg and not isinstance(msg.get("content"), list) for msg in messages):
+            return list(messages)
         prepared = []
         for msg in messages:
             if OFFLOAD_IDX_FIELD in msg or isinstance(msg.get("content"), list):
@@ -953,9 +956,20 @@ class SessionRepository:
         """
         snap = self._digest_snapshot.get(session_id)
         snap_msgs, snap_digests = snap if snap else ((), ())
-        digests = []
-        new_snap = []
-        for i, msg in enumerate(messages):
+        # CPython 在 C 层比较前缀。仍与深拷贝对照，能发现等长的原地编辑。
+        prefix = len(snap_msgs)
+        if prefix and len(messages) >= prefix and messages[:prefix] == snap_msgs:
+            if len(messages) == prefix:
+                self._digest_snapshot.move_to_end(session_id)
+                return snap_digests
+            digests = snap_digests.copy()
+            new_snap = snap_msgs.copy()
+        else:
+            prefix = 0
+            digests = []
+            new_snap = []
+        for i in range(prefix, len(messages)):
+            msg = messages[i]
             if i < len(snap_msgs) and msg == snap_msgs[i]:
                 digests.append(snap_digests[i])
                 new_snap.append(snap_msgs[i])
@@ -1199,28 +1213,23 @@ class SessionRepository:
         except Exception as e:
             logger.error(f"[SessionRepository] load_extras 异常: {e}")
             return None
-    def get_full_messages(self, session_id: str) -> List[Dict[str, Any]]:
-        """主 blob + extras 合并的全量消息（导出 / agent_trace 深读用）。
-
-        get() 每次返回新反序列化的消息列表，就地合并无副作用。
-        extras 读失败（None）→ WARNING + 返回轻量消息（降级不炸）。
-        """
+    def get_full_session(self, session_id: str) -> Optional[Dict]:
+        """一次读取元数据、正文和扩展字段，兼容旧会话的图片迁移。"""
         sess = self.get(session_id, keep_raw_blob=True, full=True)
         if not sess:
-            return []
-        msgs = sess.get("messages", [])
+            return None
         raw_blob = sess.pop("_raw_messages_blob", None)
-        if message_log.revision(raw_blob):
-            return msgs
-        # [T3] 旧 blob 防御迁移：persist 链引入前的存量 / persist 失败降级残留
-        # 仍内嵌 data:image，后台线程堵洞（快筛不命中零开销）
-        # raw_blob：CAS 条件用库内原始字节（见 _row_to_session 的讨论）
-        self._schedule_legacy_image_blob_migration(session_id, msgs, raw_blob)
-        extras = self.load_extras_for_session(session_id)
-        if extras is None:
-            logger.warning(f"[SessionRepository] get_full_messages: {session_id} extras 读取失败，降级返回轻量消息")
-            return msgs
-        return merge_extras_into(msgs, extras)
+        if not message_log.revision(raw_blob):
+            msgs = sess.get("messages", [])
+            self._schedule_legacy_image_blob_migration(session_id, msgs, raw_blob)
+            extras = self.load_extras_for_session(session_id)
+            if extras is not None:
+                merge_extras_into(msgs, extras)
+        return sess
+
+    def get_full_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        """导出与深读使用完整消息。"""
+        return (self.get_full_session(session_id) or {}).get("messages", [])
 
     def get_message_window(
         self,

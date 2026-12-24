@@ -41,7 +41,14 @@ from app.core.store.archive_codec import (
     write_session_archive,
 )
 from app.core.store.session_repository import extract_last_user_ts
-from app.plugins.contracts.storage import SessionBulkGetCapability, SessionStreamCapability
+from app.plugins.contracts.storage import (
+    SessionBulkGetCapability,
+    SessionChangeCapability,
+    SessionFullReadCapability,
+    SessionSearchCapability,
+    SessionStreamCapability,
+    SessionWindowCapability,
+)
 from app.utils.utils import deserialize_from_json, get_app_data_dir, serialize_for_json
 
 
@@ -468,7 +475,7 @@ class HistoryManager:
         self._history_by_id: Dict[str, Dict] = {}
         self._history_sessions: List[Dict] = []
         self._history_loaded = False  # 懒加载标记：首次访问 _history_sessions 时从 SQLite 加载
-        # 跨进程一致性：底层 SQLite（db + -wal）的变更签名（mtime 元组）。
+        # 变更签名优先使用 SQLite 连接版本和本地会话变更计数。
         # 其他 OS 进程提交后签名变化 → _reload_if_db_changed 触发重载，
         # 避免各窗口历史卡片/欢迎卡片互相陈旧、且重开也无法刷新。
         self._db_signature_stored: Optional[tuple] = None
@@ -610,9 +617,8 @@ class HistoryManager:
                 logger.warning(f"[HistoryManager] 移除了 {removed} 个重复会话")
                 self._history_sessions = unique_sessions
                 self._mark_cache_dirty()
-            else:
-                self._history_sessions = unique_sessions
-            self._sync_session_index()
+            elif len(self._history_by_id) != len(unique_sessions):
+                self._sync_session_index()
 
     def _init_storage(self):
         """初始化存储层（经 backend 门面获取活跃引擎，行为等价 SessionStore）"""
@@ -1048,7 +1054,6 @@ class HistoryManager:
                 elif not self._history_loaded:
                     with self._history_lock:
                         self._history_sessions = sessions
-                        self._sync_session_index()
                     self._deduplicate_history_sessions()
                     self._migrate_if_needed()
                     self._history_loaded = True
@@ -1126,14 +1131,16 @@ class HistoryManager:
         threading.Thread(target=_delayed_start, daemon=True, name="history-prewarm").start()
 
     def _db_signature(self) -> Optional[tuple]:
-        """底层 SQLite 变更签名（db + -wal 文件的 mtime 元组）。
-
-        跨进程一致性用：SQLite 默认 WAL 模式，其他进程的提交写入 -wal 文件
-        （主库文件 mtime 不一定变），故同时取 db 与 -wal 的 mtime 作为签名。
-        任一文件不存在/不可访问时返回 None（调用方跳过重载）。
-        """
+        """优先使用引擎变更标志，旧引擎仍按数据库和 WAL 的修改时间检测。"""
         if not self._use_sqlite or self._session_store is None:
             return None
+        if isinstance(self._session_store, SessionChangeCapability):
+            try:
+                token = self._session_store.session_change_token()
+                if isinstance(token, tuple):
+                    return token
+            except Exception as exc:
+                logger.debug(f"会话变更检测降级: {exc}")
         db_path = getattr(self._session_store, "_db_path", None)
         if not db_path:
             return None
@@ -1191,9 +1198,8 @@ class HistoryManager:
                     # 查询失败保留内存现有数据，不得把 _history_sessions 污染成 None
                     logger.warning("[HistoryManager] 跨进程重载查询失败，保留内存现有数据")
                     return
-                with self._history_lock:
+                with self._get_history_lock():
                     self._history_sessions = sessions
-                    self._sync_session_index()
                 self._deduplicate_history_sessions()
                 self._migrate_if_needed()
                 self._history_loaded = True
@@ -1249,8 +1255,6 @@ class HistoryManager:
         # 跨进程一致性：若其他 OS 进程已提交（WAL 模式写入 -wal），重载本进程内存缓存
         if sync_db:
             self._reload_if_db_changed()
-        # 先去重
-        self._deduplicate_history_sessions()
 
         # 🚀 轻量列表缓存：避免每次调用都排序+过滤+重建 dict
         # merge_team 使用独立缓存键，避免与默认列表互相污染
@@ -1267,6 +1271,7 @@ class HistoryManager:
             elif cache_key in self._cached_lightweight:
                 return list(self._cached_lightweight[cache_key])
 
+        self._deduplicate_history_sessions()
         sessions = self._history_sessions
         if project:
             sessions = [s for s in sessions if s.get("project", "默认项目") == project]
@@ -2522,11 +2527,14 @@ class HistoryManager:
         store = self._session_store
         if not store or not store.is_initialized:
             return record
-        get_record = getattr(store, "get_session", None) or store.get
+        complete = isinstance(store, SessionFullReadCapability)
+        get_record = store.get_full_session if complete else (getattr(store, "get_session", None) or store.get)
         full = get_record(session_id)
         if not full:
             return record
         if record is None:
+            if complete:
+                return full
             deep_read = getattr(store, "get_full_messages", None)
             if not cache_messages and self._use_sqlite and callable(deep_read):
                 # 列表外的老会话沿用深读入口，保留旧版内嵌图片的落盘迁移。
@@ -2538,7 +2546,7 @@ class HistoryManager:
                 return full
         messages = full.get("messages", [])
         load_extras = getattr(store, "load_msg_extras", None)
-        extras = load_extras(session_id) if callable(load_extras) else None
+        extras = load_extras(session_id) if not complete and callable(load_extras) else None
         if extras:
             from app.core.store.session_repository import merge_extras_into
 
@@ -2617,10 +2625,9 @@ class HistoryManager:
                 "compaction_cache": {},
             }
         store = self._session_store
-        reader = getattr(store, "get_message_window", None) if store is not None else None
-        if callable(reader):
+        if isinstance(store, SessionWindowCapability):
             try:
-                result = reader(
+                result = store.get_message_window(
                     session_id,
                     before_index=before_index,
                     limit=limit,
@@ -2707,157 +2714,40 @@ class HistoryManager:
                     if member.get("session_id")
                 )
 
-        fts_results = self._search_session_content_fts(query, session_ids, limit, is_cancelled)
-        if fts_results is not None:
-            return fts_results
+        store = self._session_store
+        if isinstance(store, SessionSearchCapability):
+            try:
+                indexed = store.search_session_content(
+                    query, session_ids=session_ids, limit=limit, is_cancelled=is_cancelled
+                )
+                if isinstance(indexed, list):
+                    return indexed
+            except Exception as exc:
+                logger.warning(f"历史索引搜索失败，降级分页: {exc}")
 
-        def searchable_text(value: Any) -> str:
-            if isinstance(value, str):
-                return value
-            if isinstance(value, list):
-                return "\n".join(searchable_text(part) for part in value)
-            if isinstance(value, dict):
-                if isinstance(value.get("text"), str):
-                    return value["text"]
-                return "\n".join(searchable_text(part) for part in value.values())
-            return ""
+        from app.core.store.session_search import make_hit
 
-        results: List[Dict[str, Any]] = []
-        seen: set[str] = set()
-        for raw_sid in session_ids:
-            if is_cancelled and is_cancelled():
-                return results
-            sid = str(raw_sid or "")
-            if not sid or sid in seen:
+        results = []
+        for sid in dict.fromkeys(session_ids):
+            if not sid:
                 continue
-            seen.add(sid)
             before_index = None
-            while len(results) < limit:
+            while True:
                 if is_cancelled and is_cancelled():
                     return results
                 window = self.get_session_message_window(sid, before_index=before_index, limit=page_size)
-                messages = window.get("messages") or []
-                for message in reversed(messages):
-                    text = searchable_text(message.get("content"))
-                    folded = text.casefold()
-                    offset = folded.find(needle)
-                    if offset < 0:
-                        continue
-                    start = max(0, offset - 80)
-                    end = min(len(text), offset + len(query) + 120)
-                    snippet = text[start:end]
-                    results.append(
-                        {
-                            "session_id": sid,
-                            "message_index": message.get("message_index"),
-                            "message_id": message.get("message_id"),
-                            "role": message.get("role", ""),
-                            "snippet": ("…" if start else "") + snippet + ("…" if end < len(text) else ""),
-                            "match_offset": offset,
-                        }
-                    )
-                    break
-                if len(results) >= limit or not window.get("has_more_before"):
-                    break
-                before_index = window.get("next_before_index")
-        return results
-
-    def _search_session_content_fts(
-        self,
-        query: str,
-        session_ids: List[str],
-        limit: int,
-        is_cancelled: Optional[Callable[[], bool]],
-    ) -> Optional[List[Dict[str, Any]]]:
-        """FTS5 索引搜索（只覆盖 user/assistant 正文）；FTS 不可用返回 None 走旧扫描。"""
-        store = self._session_store
-        db = getattr(store, "_db", None)
-        conn = getattr(db, "_conn", None)
-        if conn is None:
-            return None
-        from app.core.store import message_log
-        from app.core.store.serde import deserialize
-
-        raw_query = str(query or "").strip()
-        needle = raw_query.casefold()
-        hits = message_log.fts_match(conn, raw_query)
-        if hits is None:
-            return None
-        results: List[Dict[str, Any]] = []
-        seen: set[str] = set()
-        for raw_sid in session_ids:
-            if is_cancelled and is_cancelled():
-                return results
-            sid = str(raw_sid or "")
-            if not sid or sid in seen:
-                continue
-            seen.add(sid)
-            matched = hits.get(sid)
-            if not matched:
-                continue
-            legacy_msgs = None
-            try:
-                with db._read_lock:
-                    row = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()
-                    if row is None:
-                        continue
-                    raw = row[0]
-                    head = message_log.revision(raw)
-                    if head:
-                        digests = [d.hex() for d in message_log.replay(conn, sid, head)]
-                    else:
-                        legacy_msgs = deserialize(raw) or []
-                        digests = [
-                            message_log.digest(m).hex() if isinstance(m, dict) else ""
-                            for m in legacy_msgs
-                        ]
-            except Exception:
-                continue
-            idx = -1
-            for i in range(len(digests) - 1, -1, -1):
-                if digests[i] in matched:
-                    idx = i
-                    break
-            if idx < 0:
-                continue
-            digest_hex = digests[idx]
-            role = ""
-            text = ""
-            try:
-                if head:
-                    with db._read_lock:
-                        body_row = conn.execute(
-                            "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?",
-                            (sid, bytes.fromhex(digest_hex)),
-                        ).fetchone()
-                    if body_row is not None:
-                        msg = deserialize(body_row[0])
-                        role = str(msg.get("role", "") or "")
-                        text = message_log.searchable_text(msg.get("content"))
+                for message in reversed(window.get("messages") or []):
+                    hit = make_hit(sid, message.get("message_index"), message.get("message_id"), message, needle)
+                    if hit:
+                        results.append(hit)
+                        if len(results) >= limit:
+                            return results
+                        break
                 else:
-                    msg = legacy_msgs[idx] if legacy_msgs and idx < len(legacy_msgs) else {}
-                    role = str(msg.get("role", "") or "")
-                    text = message_log.searchable_text(msg.get("content"))
-            except Exception:
-                continue
-            folded = text.casefold()
-            offset = folded.find(needle)
-            if offset < 0:
-                offset = 0
-            start = max(0, offset - 80)
-            end = min(len(text), offset + len(query) + 120)
-            snippet = text[start:end]
-            results.append(
-                {
-                    "session_id": sid,
-                    "message_index": idx,
-                    "message_id": message_log.stable_message_id(idx, bytes.fromhex(digest_hex)),
-                    "role": role,
-                    "snippet": ("…" if start else "") + snippet + ("…" if end < len(text) else ""),
-                    "match_offset": offset,
-                }
-            )
-            if len(results) >= limit:
+                    next_index = window.get("next_before_index")
+                    if window.get("has_more_before") and next_index and (before_index is None or next_index < before_index):
+                        before_index = next_index
+                        continue
                 break
         return results
 
