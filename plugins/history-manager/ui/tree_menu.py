@@ -202,7 +202,7 @@ class PickerPopup(QWidget):
         self.empty.hide()
         lay.addWidget(self.empty)
 
-        for entry in entries or []:
+        for entry in _flatten_entries(entries or []):
             item = QListWidgetItem(str(entry.get("label") or ""))
             item.setSizeHint(QSize(0, self._row_height))
             if entry.get("kind") == "label":
@@ -553,7 +553,7 @@ def build_menu(parent: QWidget, items: list):
     """构建菜单：条目少用 QMenu；叶子超阈值改用 PickerPopup（独立 Qt.Tool 浮层）。"""
     Colors.refresh()
     if _leaf_count(items) > _PICKER_THRESHOLD:
-        popup = PickerPopup(_flatten_entries(items), parent)
+        popup = PickerPopup(items, parent)
         popup.pending_entries = None
         return popup
 
