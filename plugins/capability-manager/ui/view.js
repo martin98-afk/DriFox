@@ -5,6 +5,9 @@ registerPage('capabilities', function (row) {
     const root = el('div','caps'), top = el('header','ca-top'), nav = el('nav','ca-nav'), main = el('div','ca-main');
     let tab = row.tab, data, request = 0, docRequest = 0, filter = '全部', selected = '', docPath = '', raw = false;
     let detailPos = 0, skillCleanup = null;
+    // 返回列表 / 切换详情时的位置记忆（列表缓存仅在 DOM 渲染可见时更新，避免隐藏元素被浏览器清零）
+    const listPosBag = {}, detailPosBag = {}, lastSelByTab = {};
+    const isShownEl = n => !!(n && n.offsetWidth > 0 && n.offsetHeight > 0);
     let importState = null, importSeq = 0, closeDetail = null;
     // 同名 key 的开关（列表内 + 详情固定栏内）同步 aria-checked；后端回推 __setValue 也走这里。
     function syncAllSwitches(key, value){
@@ -65,11 +68,13 @@ registerPage('capabilities', function (row) {
     root.append(top,nav,main,importHost);
     function read(result){try{return JSON.parse(result)}catch(e){return {error:'读取失败，请刷新'}}}
     function load(name, keep=false, keyword='', initialFilter='全部') {
+        if (isShownEl(main.querySelector('.ca-list')) && tab !== 'overview') listPosBag[tab] = main.querySelector('.ca-list').scrollTop;
         const id=++request; ++docRequest;
         if (!keep) {
             if(skillCleanup){skillCleanup();skillCleanup=null}
             q.value=keyword; filter=initialFilter; selected=''; docPath=''; raw=false; detailPos=0;
-            main.scrollTop=0; root.classList.remove('reading');
+            // 切回曾浏览过的 tab 时列表滚回该 tab 自己的位置（恢复在 draw 里执行，此处留记忆不动）
+            main.scrollTop=(name==='overview')?0:(listPosBag[name]||0); root.classList.remove('reading');
         }
         if(!keep)opened=false;
         tab=name;hint.textContent=tab==='overview'?'搜索全部能力  /':'搜索'+tabs[tab]+'  /';
@@ -149,7 +154,7 @@ registerPage('capabilities', function (row) {
         const bar=el('div','ca-filter'),choices=el('div','ca-choices');
         for(const label of ['全部','已启用','已关闭']){
             const text=tab==='lsp'?({'已启用':'运行中','已关闭':'未运行'}[label]||label):label;
-            const b=button(text,()=>{filter=label;draw()});
+            const b=button(text,()=>{filter=label;listPosBag[tab]=0;selected='';lastSelByTab[tab]='';draw()});
             b.classList.toggle('selected',label===filter);b.setAttribute('aria-pressed',String(label===filter));
             choices.append(b);
         }
@@ -419,14 +424,94 @@ registerPage('capabilities', function (row) {
             dbody.className='ca-dbody'+(asEmpty&&text?' is-placeholder':'');
         }
 
+        let activeReadKey='', detailBagFreeze=false;
+
+        function paintListOnly(key){
+            const chosenKey=key||lastSelByTab[tab]||'';
+            for(const b of list.querySelectorAll('.ca-name')){
+                const on=b.getAttribute('data-item-k')===chosenKey;
+                b.classList.toggle('selected',on);
+                b.classList.toggle('infocus',on);
+                b.setAttribute('aria-expanded','false');
+            }
+            for(const c of list.querySelectorAll('.ca-hook')){
+                c.classList.toggle('is-sel',!!c.querySelector('.ca-name.selected'));
+            }
+        }
+        function writeDetailPos(keepPos){
+            // 记录真正的 dbody 滚动位置（即便它还没完全伸展，记录我们也要的只是最后读到的那个值）
+            if(activeReadKey) detailPosBag[activeReadKey]=keepPos;
+        }
+        // 只跟踪真实用户滚轮手势引起的列表/详情位置变化：不受写入 DOM 或清空内容引发的滚动回执污染。
+        const LIST_TGT = 'list', DET_TGT = 'detail';
+        function capturePosLater(kind){
+            setTimeout(() => {
+                if(kind === LIST_TGT){
+                    // 列表当前仍在显示态才记入记忆库（若已进入详情变为隐藏，就在切详情前已经快照过一次、或用 closeDetail 缓存）
+                    if(list.isConnected && isShownEl(list) && isRenderedVisibleSafe(list)) listPosBag[tab] = list.scrollTop;
+                }else if(activeReadKey){
+                    if(dbody.isConnected){
+                        detailPosBag[activeReadKey] = dbody.scrollTop;
+                        detailPos = detailPosBag[activeReadKey];
+                    }
+                }
+            }, 0);
+        }
+        const isRenderedVisibleSafe = list => list.offsetParent !== null || list.getClientRects().length > 0;
+        const onWheelCapture = e => {
+            const insideList = list.contains(e.target);
+            const insideDetail = dbody.contains(e.target);
+            if(insideList && !isShownEl(list)) return;
+            if(insideDetail && !isShownEl(dbody)) return;
+            capturePosLater(insideDetail ? DET_TGT : LIST_TGT);
+            // 动画手势连续滚动：60ms 后再补记一次惯性终点
+            setTimeout(() => requestAnimationFrame(() => capturePosLater(insideDetail ? DET_TGT : LIST_TGT)), 120);
+        };
+        list.addEventListener('wheel', onWheelCapture, {passive:true});
+        dbody.addEventListener('wheel', onWheelCapture, {passive:true});
+        // 键盘 PageDown / 方向键引起的滚动也补上 tracking
+        const trackSigCapture = () => {
+            if(list.contains(document.activeElement) || document.activeElement === list) capturePosLater(LIST_TGT);
+            else if(dbodHasActive(dbody)) capturePosLater(DET_TGT);
+        };
+        document.addEventListener('keydown', e => {
+            if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key)) trackSigCapture();
+        });
+        const narrowDetailOpeningInner=false;
+        function dbodHasActive(node){
+            if(!node || !isShownEl(node)) return false;
+            const a = document.activeElement;
+            return a === node || (a && node.contains(a));
+        }
         closeDetail=()=>{
-            opened=false;detailPos=0;
+            detailBagFreeze=true;
+            // 1. 记录当前详情阅读位置；若从列表按钮触发时该列正可见也先同步列表位置
+            if(list.isConnected && isShownEl(list)) listPosBag[tab]=list.scrollTop;
+            if(activeReadKey && !detailBagFreeze) writeDetailPos(dbody.scrollTop);
+            const lastK=activeReadKey||lastSelByTab[tab]||'';
+            if(lastK) lastSelByTab[tab]=lastK;
+            const memoListTop=listPosBag[tab]||0;
+
+            opened=false;
+            detailPos=0;
             split.classList.remove('opened','detail-view');
             root.classList.remove('reading');
-            const keep=list.scrollTop;
-            clearDetail('');
-            list.scrollTop=keep;
-            list.querySelectorAll('.ca-name').forEach(n=>n.setAttribute('aria-expanded','false'));
+            if(skillCleanup){skillCleanup();skillCleanup=null}
+            detail.onfocusout=null;
+            dtitle.textContent='';dtitle.title='';dright.textContent='';
+            dbody.textContent='';dbody.className='ca-dbody is-placeholder';dbody.scrollTop=0;
+            activeReadKey='';
+            paintListOnly(lastK);
+
+            // 列表重新成为渲染态后立刻写回记忆中的位置（也就是滚轮在原页面停下的位置）
+            list.scrollTop=memoListTop;
+            listPosBag[tab]=memoListTop;
+            requestAnimationFrame(() => {
+                if(!list.isConnected)return;
+                list.scrollTop=memoListTop;
+                listPosBag[tab]=list.scrollTop;
+            });
+            detailBagFreeze=false;
         };
 
         for(const g of data.groups||[]){
@@ -454,27 +539,56 @@ registerPage('capabilities', function (row) {
                 const line=el('div','ca-line ca-entry');
                 const card=hooks?el('div','ca-hook'):null;
 
-                function activate(fromRefresh=false){
-                    const sameItem = selected===it.key;
-                    const targetPos = (fromRefresh && sameItem) ? dbody.scrollTop : 0;
-                    if(!sameItem){docPath='';raw=false}
+                function activate(fromRefresh=false, explicitPos){
+                    // 防抖：仅在渲染态更新旧详情 reading position；切换条目前保存旧详情当前位置
+                    if(activeReadKey && isShownEl(dbody)){
+                        detailPosBag[activeReadKey]=dbody.scrollTop;
+                    }
+                    // 列表位置不要在点击详情瞬间被偷改：保存内存快照，绝不调 rowBtn.scrollIntoView
+                    if(isShownEl(list)) listPosBag[tab]=list.scrollTop;
+
+                    const posExplicit=(explicitPos!==undefined && explicitPos!==null);
+                    const targetPos = posExplicit ? explicitPos : (detailPosBag[it.key]||0);
+                    const prevKey=selected;
+                    if(prevKey!==it.key){docPath='';raw=false}
+
                     selected=it.key;
+                    activeReadKey=it.key;
+                    lastSelByTab[tab]=it.key;
                     opened=true;
                     split.classList.add('opened');
                     split.classList.toggle('detail-view',narrow);
                     for(const n of list.querySelectorAll('.ca-name')){
                         const on = n===rowBtn;
                         n.classList.toggle('selected',on);
-                        n.classList.toggle('infocus',!narrow || (on&&opened));
-                        n.setAttribute('aria-expanded',String(on&&narrow));
+                        n.classList.toggle('infocus',on);
+                        n.setAttribute('aria-expanded',String(on));
                     }
                     for(const c of list.querySelectorAll('.ca-hook.is-sel'))c.classList.remove('is-sel');
                     if(card)card.classList.add('is-sel');
+
+                    detailBagFreeze=true;
                     show(it,g,targetPos);
-                    if(!fromRefresh && narrow)rowBtn.scrollIntoView({block:'nearest'});
+                    writeVisualBodyPos(it.key, targetPos);
+                    // 详情渲染完毕后列表仍维持原来位置（窄屏列表隐藏则将位置持久保存在 listPosBag，宽屏同时可见直接写入）
+                    if(isShownEl(list) && !narrow) list.scrollTop=listPosSet(listPosBag[tab]);
+                }
+                function listPosSet(v){return Number(v)||0}
+                function writeVisualBodyPos(keyTop, topVal){
+                    activeReadKey=keyTop;
+                    const apply = () => {
+                        if(isShownEl(dbody)){
+                            dbody.scrollTop=topVal||0;
+                            detailPosBag[keyTop]=topVal||0;
+                        }
+                    };
+                    apply();
+                    detailBagFreeze=false;
+                    requestAnimationFrame(apply);
                 }
                 const rowBtn=button('',()=>activate(false),'ca-name ca-grow');
                 rowBtn._activate=activate;
+                rowBtn.setAttribute('data-item-k',it.key);
                 rowBtn.setAttribute('aria-expanded','false');
                 rowBtn.append(el('span','ca-chev'),el('strong','',it.label));
                 if(it.id&&it.id!==it.label){
@@ -737,20 +851,28 @@ registerPage('capabilities', function (row) {
         if(!first){
             opened=false;root.classList.remove('reading');
             if(!list.childElementCount)list.append(el('p','ca-note ca-empty-text','没有匹配的条目'));
-            selected='';
+            selected='';lastSelByTab[tab]='';
             clearDetail('没有匹配的条目');
             return;
         }
 
-        if(!narrow){
-            (chosen||first)._activate(true);
-        }else if(opened&&(chosen||first)){
-            // 用户在详情里点了开关或因筛选导致当前项离开列表：停留在详情，接着看下一个匹配项；没有则回列表
-            (chosen||first)._activate(true);
+        // 分流了两种重绘去向：
+        // opened=true（详情内部开关、保存后跳转等）→ 显示当前选中详情并恢复位置；
+        // opened=false（点返回后回到列表、首次进列表等）→ 只画列表不高亮滚动跳详情。
+        if(opened){
+            const wantK=(lastSelByTab[tab]||selected||'').replace(/"/g,'');
+            const targetChosen=chosen||(wantK?list.querySelector('.ca-name[data-item-k="'+wantK+'"]'):null);
+            const pick=targetChosen||first;
+            const tKey=pick.getAttribute('data-item-k');
+            pick._activate(true, detailPosBag[tKey]||0);
         }else{
-            opened=false;detailPos=0;
-            for(const b of list.querySelectorAll('.ca-name'))b.setAttribute('aria-expanded','false');
-            clearDetail('');
+            selected=lastSelByTab[tab]||selected||'';
+            lastSelByTab[tab]=selected;
+            if(skillCleanup){skillCleanup();skillCleanup=null}
+            detail.onfocusout=null;
+            dtitle.textContent='';dtitle.title='';dright.textContent='';
+            dbody.textContent='';dbody.className='ca-dbody is-placeholder';dbody.scrollTop=0;
+            paintListOnly(selected);
         }
     }
 
@@ -1086,14 +1208,31 @@ registerPage('capabilities', function (row) {
 
 
     function draw(){
-        const pos=main.scrollTop, old=main.querySelector('.ca-list')?.scrollTop||0;
+        const prevList=main.querySelector('.ca-list');
+        if(isShownEl(prevList) && tab !== 'overview') listPosBag[tab]=prevList.scrollTop;
+        const targetTop=listPosBag[tab]||0;
+        const mainTopPrev=main.scrollTop;
         ++docRequest;main.textContent='';main.classList.toggle('panes',!!data?.groups);if(!data)return;
         if(data.error){main.textContent=data.error;return}
         const keyword=q.value.trim().toLowerCase();
         if(tab!=='overview')filters();
-        if(tab==='overview')overview(keyword);
-        else listing(keyword);
-        main.scrollTop=pos;const list=main.querySelector('.ca-list');if(list)list.scrollTop=old;
+        if(tab==='overview'){
+            overview(keyword);
+            main.scrollTop=mainTopPrev;
+        }else{
+            listing(keyword);
+            const newList=main.querySelector('.ca-list');
+            if(newList){
+                // 立刻写位置；若在可见态一帧后再补写一次确保布局高度稳定
+                newList.scrollTop=targetTop;
+                if(newList.scrollTop !== targetTop) newList.scrollTop=targetTop;
+                const keepT=targetTop;
+                requestAnimationFrame(() => {
+                    const l=main.querySelector('.ca-list');
+                    if(l && isShownEl(l)) l.scrollTop=keepT;
+                });
+            }
+        }
     }
 
     // ── 从其他 agent 导入 ────────────────────────────────
@@ -1223,7 +1362,7 @@ registerPage('capabilities', function (row) {
             const res=el('div','ca-ipresult',text);res.setAttribute('role','status');importHost.append(res);
         }
     }
-    q.oninput=()=>{hint.hidden=!!q.value;opened=false;root.classList.remove('reading');draw()};
+    q.oninput=()=>{hint.hidden=!!q.value;opened=false;listPosBag[tab]=0;selected='';lastSelByTab[tab]='';root.classList.remove('reading');draw()};
     document.addEventListener('keydown',e=>{
         if(e.key==='/'&&!e.target.matches('input,textarea')){e.preventDefault();q.focus()}
         if(e.key==='F5'){e.preventDefault();load(tab,true);return}
