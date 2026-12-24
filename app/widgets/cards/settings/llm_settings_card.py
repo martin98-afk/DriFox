@@ -2331,12 +2331,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     # 搜索常用设置词无需提前构造各页的卡片。
     _NAV_KEYWORDS = {
         "personal": "个人 昵称 账户 云同步 账号 Gitee GitHub 登录 OAuth 头像 手动同步 API Key 密钥 加密",
-        "provider": "模型 API Key 供应商",
+        "provider": "模型 API Key 供应商 刷新模型缓存 模型目录 添加供应商 接口地址",
         "context": "预算 截断 压缩 落盘",
         "plugins": "plugin 配置 权限",
-        "appearance": "主题 深色 浅色 字体 字号 音乐 动效",
+        "appearance": "外观模式 主题风格 深色 浅色 界面字体 对话字体 界面字号 对话区宽度 音乐 始终播放动效",
         "render": "Servo 网页内核 桌面图形 OpenGL",
-        "common": "开机自启 单实例 通知 提示音 锁屏远程 消息身份 Enter 纯 Qt 默认项目目录 工作区",
+        "common": (
+            "开机自启 单实例 通知 提示音 锁屏远程 消息身份 繁忙时 Enter 键行为 回车发送 插话发送 排队发送 "
+            "纯 Qt 默认项目目录 工作区"
+        ),
         "security": "沙箱 黑名单 白名单 删除保护 备份",
         "update": "版本 检查更新 下载代理 Beta",
     }
@@ -5181,7 +5184,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         return nav
 
     def _filter_nav(self) -> None:
-        query = self._nav_search.text().strip().casefold()
+        words = self._nav_search.text().casefold().split()
         any_match = False
         for label, (group, items) in zip(self._nav_group_labels, self.NAV_GROUPS):
             keys = [key for key, _, _ in items]
@@ -5191,7 +5194,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             for key in keys:
                 button = self._nav_buttons[key]
                 terms = f"{group} {button.text()} {key} {self._NAV_KEYWORDS.get(key, '')}"
-                match = query in terms.casefold() and (key != "plugins" or self._has_plugins)
+                index = "".join(terms.casefold().split())
+                match = all(word in index for word in words) and (key != "plugins" or self._has_plugins)
                 button.setVisible(match)
                 group_match |= match
             label.setVisible(group_match)

@@ -70,6 +70,15 @@ class SqliteStorageEngine:
         """message_extras 懒读（UI 渲染 / agent_trace Thinking 回看）。"""
         return self._store.load_msg_extras(session_id, idxs)
 
+    def get_message_window(self, session_id: str, **kwargs) -> dict:
+        return self._store.get_message_window(session_id, **kwargs)
+
+    def search_session_content(self, query: str, **kwargs) -> list[dict] | None:
+        return self._store.search_session_content(query, **kwargs)
+
+    def session_change_token(self) -> tuple | None:
+        return self._store.session_change_token()
+
     def get_full_messages(self, session_id: str) -> List[Dict]:
         """主 blob + extras 合并的全量消息（导出用）。"""
         return self._store.get_full_messages(session_id)

@@ -2605,7 +2605,7 @@ class TabPanel(QWidget):
         layout.addWidget(self._plugin_separator_2)
 
         # ── 顶部：「新建对话」行（复用插件行 uiPluginRow 布局惯例）+ 模式按钮 ──
-        # 行结构：icon 最前 + 文案 + 行尾三点（菜单含「新建临时对话页」）。
+        # 行结构：icon 最前 + 文案 + 行尾三点（临时对话、搜索会话）。
         # 收起态隐藏文案与三点，只留 icon（46px 窄条容不下）。
         # ★ 分支入口已迁移到助手消息卡片页脚（用户可在任意一条消息处分支）。
         self._top_bar = QWidget(self)
@@ -3548,7 +3548,7 @@ class TabPanel(QWidget):
             self.newTabRequested.emit()
 
     def _show_new_chat_menu(self):
-        """行尾三点菜单：新建临时对话页（显示模式切换已移除，侧栏固定历史页）
+        """行尾三点菜单：新建临时对话页、搜索会话。
 
         定位与样式对齐标题栏「切换页面」菜单：右缘对齐锚点、下沉 5px；
         RoundedMenu 保证 macOS 不走原生 NSMenu，QSS 圆角/行高才能生效。
@@ -3563,14 +3563,18 @@ class TabPanel(QWidget):
             + "QMenu::icon { left: 8px; width: 16px; height: 16px; }"
         )
         temp_action = menu.addAction(get_icon("临时会话"), "新建临时对话页")
+        page = self._history_page
+        search_action = None
+        if callable(getattr(page, "open_search", None)) and page.isVisible():
+            search_action = menu.addAction(FIF.SEARCH.icon(), "搜索会话")
         pos = self._new_more_btn.rect().bottomRight() + QPoint(1 - menu.sizeHint().width(), 5)
         pos.setX(max(pos.x(), -self._new_more_btn.x()))
-        try:
-            action = menu.exec_(self._new_more_btn.mapToGlobal(pos))
-        finally:
-            pass
+        action = menu.exec_(self._new_more_btn.mapToGlobal(pos))
+        menu.deleteLater()
         if action == temp_action:
             self.newTempTabRequested.emit()
+        elif search_action is not None and action == search_action and page is self._history_page:
+            page.open_search()
 
     def _refresh_top_bar_style(self):
         """刷新顶部行样式：「新建对话」行（颜色/字体/图标）+ 图标按钮（主题图标/图标尺寸）

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QLabel, QPushButton
@@ -152,36 +152,37 @@ def test_welcome_temporary_scope_round_trip(ui_app, qtbot):
     window._create_new_session()
     window._show_initial_welcome()
     original_project = window._current_project
-    original_tabs = set(manager._windows)
+    original_tabs = list(manager._windows)
+    original_draft = window.input_area.toPlainText()
 
-    def open_menu(tray):
-        qtbot.waitUntil(tray.handle.isVisible)
-        QTest.mouseClick(tray.handle, Qt.LeftButton)
-        return _visible_menu(tray)
+    def open_menu():
+        qtbot.waitUntil(window._project_tray.handle.isVisible)
+        QTest.mouseClick(window._project_tray.handle, Qt.LeftButton)
+        menu = _visible_menu(window._project_tray)
+        assert menu is not None
+        return menu
 
     try:
-        menu = open_menu(window._project_tray)
+        window.input_area.setPlainText("临时态来回切换保留草稿")
+        menu = open_menu()
         assert menu.temporary_action.y() > menu.projects.geometry().bottom()
         QTest.mouseClick(menu.temporary_action, Qt.LeftButton)
-        qtbot.waitUntil(lambda: manager.get_current_window() is not window)
-        temporary = manager.get_current_window()
-        qtbot.waitUntil(lambda: not temporary._initialization_in_progress, timeout=30000)
-        assert temporary._is_temp_scope and temporary.session_manager.get_current_session().is_temp
-        assert temporary._project_tray.handle.text() == "临时会话"
-        assert temporary._project_branch_container.isHidden()
-        menu = open_menu(temporary._project_tray)
-        item = menu.projects.item(0)
-        QTest.mouseClick(menu.projects.viewport(), Qt.LeftButton, pos=menu.projects.visualItemRect(item).center())
-        regular = manager.get_current_window()
-        qtbot.waitUntil(lambda: not regular._initialization_in_progress, timeout=30000)
-        assert regular is not temporary and regular is not window
-        assert regular._current_project == original_project
-        assert not regular.session_manager.get_current_session().is_temp
-        assert temporary.session_manager.get_current_session().is_temp
+        qtbot.waitUntil(lambda: window._is_temp_scope)
+        assert manager.get_current_window() is window
+        assert window.session_manager.get_current_session().is_temp
+        assert window._project_tray.handle.text() == "临时会话"
+        assert window._project_branch_container.isHidden()
+        menu = open_menu()
+        menu.search.setText(original_project)
+        QTest.keyClick(menu.search, Qt.Key_Return)
+        qtbot.waitUntil(lambda: not window._is_temp_scope)
+        assert manager.get_current_window() is window and manager._windows == original_tabs
+        assert window._current_project == original_project
+        assert not window.session_manager.get_current_session().is_temp
+        assert window.input_area.toPlainText() == "临时态来回切换保留草稿"
     finally:
-        for opened in reversed(manager._windows.copy()):
-            if opened not in original_tabs:
-                manager.remove_window(opened)
+        window.set_temp_scope(False)
+        window.input_area.setPlainText(original_draft)
 
 
 @pytest.mark.ui
@@ -263,3 +264,53 @@ def test_conversation_status_shares_composer_tray(ui_app, qtbot, monkeypatch):
         window._refresh_queue_card()
         undo.hide_card()
         window._set_welcome_layout(True)
+
+
+@pytest.mark.ui
+def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypatch):
+    """经过真实的项目菜单和发送按钮，覆盖切换过程中按钮复位的副作用。"""
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    origin = window._current_project
+    projects = ["草稿甲", "草稿乙", origin]
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(window, "_update_branch", lambda: None)
+    monkeypatch.setattr(window.history_manager, "get_projects", lambda: projects)
+    monkeypatch.setattr(window, "_get_session_model_config", lambda *_: None)
+    editor = window.input_area
+    tray = window._project_tray
+    attachment = str(Path(__file__).resolve())
+
+    def choose(project):
+        qtbot.waitUntil(tray.handle.isVisible)
+        QTest.mouseClick(tray.handle, Qt.LeftButton)
+        menu = _visible_menu(tray)
+        assert menu is not None
+        menu.search.setText(project)
+        QTest.keyClick(menu.search, Qt.Key_Return)
+        qtbot.waitUntil(lambda: window._current_project == project and _visible_menu(tray) is None)
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        qtbot.waitUntil(lambda: window._window_id in window._welcome_card_cache)
+
+    window._create_new_session()
+    try:
+        choose("草稿甲")
+        editor.insertPlainText("第一份")
+        window._add_attachment(attachment)
+        choose("草稿乙")
+        assert editor.toPlainText() == "" and not window._attachments
+        editor.insertPlainText("第二份")
+        choose("草稿甲")
+        assert editor.toPlainText() == "第一份" and window._attachments == [attachment]
+        choose("草稿乙")
+        assert editor.toPlainText() == "第二份" and not window._attachments
+        QTest.keyClick(editor, Qt.Key_Return)
+        warning = window._missing_model_warning
+        assert warning.isVisible() and not editor.send_btn.is_stop_mode()
+        QTest.mouseClick(editor.send_btn, Qt.LeftButton)
+        assert window._missing_model_warning is warning
+        assert not editor.send_btn.is_stop_mode() and editor.send_btn._send_enabled
+        assert editor.toPlainText() == "第二份"
+        warning.close()
+    finally:
+        window._on_project_selected(origin)

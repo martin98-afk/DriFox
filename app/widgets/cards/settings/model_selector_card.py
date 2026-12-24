@@ -232,6 +232,7 @@ class ModelSelectorCardContent(QWidget):
         self._sent = -1
         self._web_height = 0
         self._groups = []
+        self._empty_provider = ""
         self._choices = []
         self._icons = []
         self._idle = QTimer(self)
@@ -241,7 +242,10 @@ class ModelSelectorCardContent(QWidget):
     def set_providers_data(self, provider_models, current_provider, current_model, display_to_provider_name=None):
         names = display_to_provider_name or {}
         groups, choices, icons = [], [], []
+        empty_provider = ""
         for display, models, _ in provider_models:
+            if not empty_provider or display == current_provider:
+                empty_provider = display
             provider = names.get(display, display)
             rows, seen = [], set()
             for model in models:
@@ -256,7 +260,10 @@ class ModelSelectorCardContent(QWidget):
                 groups.append({"name": display, "icon": _provider_icon_uri(provider), "models": rows})
                 icons.append(provider)
         self._icons = icons
-        if groups != self._groups:
+        if groups:
+            empty_provider = ""
+        if groups != self._groups or empty_provider != self._empty_provider:
+            self._empty_provider = empty_provider
             self._groups, self._choices = groups, choices
             self._revision += 1
             self._push(reset=False)
@@ -268,7 +275,8 @@ class ModelSelectorCardContent(QWidget):
         if not changed and not reset:
             return
         payload = json.dumps(self._groups, ensure_ascii=False) if changed else "null"
-        self._view.runJavaScript(f"window.renderPicker({self._revision},{payload},{json.dumps(reset)})")
+        provider = json.dumps(self._empty_provider)
+        self._view.runJavaScript(f"window.renderPicker({self._revision},{payload},{json.dumps(reset)},{provider})")
         self._sent = self._revision
 
     def prepare_view(self):

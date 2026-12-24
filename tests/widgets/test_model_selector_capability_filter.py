@@ -83,3 +83,16 @@ def test_selector_data_all_models_disabled_yields_empty_list():
     }
     rows, _, _ = build_selector_provider_data(valid, "chat-1")
     assert rows[0][1] == []
+
+
+def test_empty_picker_distinguishes_missing_provider_from_no_enabled_models(qtbot):
+    from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
+
+    picker = ModelSelectorCardContent()
+    qtbot.addWidget(picker)
+    picker.set_providers_data([("甲", [], False), ("乙", [], True)], "乙", "")
+    assert not picker._groups and picker._empty_provider == "乙"
+    revision = picker._revision
+    picker.set_providers_data([], "", "")
+    assert not picker._groups and not picker._empty_provider
+    assert picker._revision > revision

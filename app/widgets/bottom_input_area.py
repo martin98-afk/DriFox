@@ -2162,7 +2162,8 @@ class SendableTextEdit(TextEdit):
             self._is_stop_mode = False
             self.send_btn.set_send_mode()
             self.send_btn.setToolTip("发送（Enter）")
-            self._on_text_changed()
+            # 切换项目时目标草稿尚未恢复，刷新按钮不能触发 draftTextChanged。
+            self.send_btn.set_send_enabled(bool(self.toPlainText().strip()))
         else:
             self._is_stop_mode = True
             self.send_btn.set_stop_mode()
@@ -2189,7 +2190,7 @@ class SendableTextEdit(TextEdit):
             if not self._wait_pending_image_saves():
                 self._warn_image_save_pending()
                 return
-            self.toggle_send_button(False)
+            # 由主窗口通过发送前检查后统一切换到停止模式。
             self.sendMessageRequested.emit()
 
     def _on_enter_send(self, inverse: bool = False):
@@ -2208,9 +2209,6 @@ class SendableTextEdit(TextEdit):
         if not self._wait_pending_image_saves():
             self._warn_image_save_pending()
             return
-        # 如果当前在发送模式（非流式），切换到停止模式表示正在请求
-        if not self.send_btn.is_stop_mode():
-            self.toggle_send_button(False)
         # 直接发送请求，由 main_widget 内部逻辑处理命令/繁忙路由
         if inverse:
             self.sendMessageInverseRequested.emit()

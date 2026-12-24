@@ -671,37 +671,32 @@ class TestNewChatRow:
         panel._on_new_chat_row_clicked(event)
         assert emitted == ["new"]
 
-    def test_more_menu_emits_temp_request(self, panel, qtbot):
-        """三点菜单选「新建临时对话页」→ 发 newTempTabRequested；含模式切换项"""
-        from unittest.mock import MagicMock as _MM
-
-        emitted: list = []
+    def test_more_menu_emits_temp_request(self, panel):
+        """历史插件未加载时仍能从更多菜单新建临时对话。"""
+        emitted = []
         panel.newTempTabRequested.connect(lambda: emitted.append("temp"))
-
-        fake_temp = _MM()
-        fake_list = _MM()
-        fake_tree = _MM()
-        fake_sep = _MM()
-        with patch("app.widgets.tab_panel.RoundedMenu") as _menu_cls:
-            menu_inst = _menu_cls.return_value
-            menu_inst.sizeHint.return_value.width.return_value = 168
-            menu_inst.addAction.side_effect = [fake_temp, fake_list, fake_tree]
-            menu_inst.addSeparator.return_value = fake_sep
-            menu_inst.exec_.return_value = fake_temp
+        with patch.object(panel, "_history_page", None), patch("app.widgets.tab_panel.RoundedMenu") as menu_cls:
+            menu = menu_cls.return_value
+            menu.sizeHint.return_value.width.return_value = 168
+            menu.exec_.return_value = menu.addAction.return_value
             panel._show_new_chat_menu()
-        calls = menu_inst.addAction.call_args_list
-        labels = [c.args[-1] for c in calls]
-        assert labels == ["新建临时对话页", "列表模式", "工作区树模式"]
-        assert calls[0].args[0] is not None and not calls[0].args[0].isNull()
+        menu.addAction.assert_called_once()
+        icon, label = menu.addAction.call_args.args
+        assert label == "新建临时对话页" and not icon.isNull()
         assert emitted == ["temp"]
-        # 选「列表模式」→ set_mode(list)
-        with patch("app.widgets.tab_panel.RoundedMenu") as _menu_cls, patch.object(panel, "set_mode") as _set_mode:
-            menu_inst = _menu_cls.return_value
-            menu_inst.sizeHint.return_value.width.return_value = 168
-            menu_inst.addAction.side_effect = [fake_temp, fake_list, fake_tree]
-            menu_inst.exec_.return_value = fake_list
+
+    def test_more_menu_opens_history_search(self, panel):
+        page = MagicMock()
+        page.isVisible.return_value = True
+        with patch.object(panel, "_history_page", page), patch("app.widgets.tab_panel.RoundedMenu") as menu_cls:
+            menu = menu_cls.return_value
+            menu.sizeHint.return_value.width.return_value = 168
+            search = object()
+            menu.addAction.side_effect = [object(), search]
+            menu.exec_.return_value = search
             panel._show_new_chat_menu()
-        _set_mode.assert_called_once()
+        assert [call.args[-1] for call in menu.addAction.call_args_list] == ["新建临时对话页", "搜索会话"]
+        page.open_search.assert_called_once_with()
 
     def test_collapse_hides_label_and_more_btn(self, panel):
         """收起态：新建行只剩 icon（文案与三点隐藏）"""

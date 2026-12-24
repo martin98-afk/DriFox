@@ -1246,22 +1246,24 @@ class SessionRepository:
             raw, state_raw, cache_raw = row
             head = message_log.revision(raw)
             if head:
+                packed = message_log.packed_refs(self._db._conn, session_id, head)
                 if message_around_id:
-                    refs = message_log.replay(self._db._conn, session_id, head)
+                    size = message_log.DIGEST_SIZE
+                    count = len(packed) // size
                     target_index, _, digest_text = message_around_id.partition(":")
                     try:
                         target = int(target_index)
                     except ValueError:
                         target = -1
-                    if not (0 <= target < len(refs)) or refs[target].hex() != digest_text.lower():
+                    if not (0 <= target < count) or packed[target * size : (target + 1) * size].hex() != digest_text.lower():
                         return {
                             "messages": [], "start_index": 0, "end_index": 0, "has_more_before": False,
-                            "next_before_index": None, "message_count": len(refs), "found": False,
+                            "next_before_index": None, "message_count": count, "found": False,
                         }
-                    start = max(0, min(target - (limit - 1) // 2, len(refs) - limit))
-                    before_index = min(len(refs), start + limit)
+                    start = max(0, min(target - (limit - 1) // 2, count - limit))
+                    before_index = min(count, start + limit)
                 result = message_log.read_message_window(
-                    self._db._conn, session_id, head, before_index, limit, KEEP_RECENT_ROUNDS
+                    self._db._conn, session_id, head, before_index, limit, KEEP_RECENT_ROUNDS, packed=packed
                 )
             else:
                 # Legacy compressed blobs have no reference index, so preserve their

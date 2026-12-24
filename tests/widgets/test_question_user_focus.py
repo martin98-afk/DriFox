@@ -165,14 +165,14 @@ def test_clear_focus_after_option_click_keeps_user_focus():
     w = _make()
     events = []
     w.userFocusChanged.connect(events.append)
+    assert w._next_btn.hasFocus(), "前置：弹卡后焦点在下一步按钮"
 
     _click(w._option_widgets[0])
     assert events == [True]
 
-    # 模拟真实点击后 Qt 的 clearFocus（焦点从卡内控件清成 None）
+    # 真实点击后 Qt 的 clearFocus（焦点从卡内控件清成 None → focusChanged 信号同步到达）
     w._next_btn.clearFocus()
     _pump(20)
-    w._on_app_focus_changed(w._next_btn, None)
     assert events == [True], f"clearFocus 不得清掉用户焦点：{events}"
 
     # 用户真正把焦点移到卡外控件 → 清（恢复倒计时）
@@ -216,3 +216,32 @@ def test_hide_clears_user_focus():
     w.hide()
     _pump(30)
     assert events == [True, False], "隐藏卡片应清除用户焦点"
+
+
+def test_option_click_with_outside_ancestor_keeps_user_focus():
+    """真实场景复现：卡片挂在卡外父容器（BottomCardContainer 之类）之下，点击选项的
+    press 会沿父链传播到卡外祖先容器；传播跳不得被误判成「点卡外」把刚设上的
+    用户焦点清掉（症状：点选项倒计时不停，只有点输入框才停）。"""
+    _setup()
+    from PyQt5.QtTest import QTest
+
+    from app.widgets.cards.floating.question_floating_widget import QuestionFloatingWidget
+
+    host = QWidget()
+    host.resize(520, 700)
+    w = QuestionFloatingWidget(host)
+    w.show_question(_question())
+    w.resize(420, 600)
+    host.show()
+    _pump(60)
+    w.show()
+    _pump(120)
+
+    events = []
+    w.userFocusChanged.connect(events.append)
+    QTest.mouseClick(w._option_widgets[0], Qt.LeftButton)
+    _pump(60)
+    assert events == [True], f"点击选项应保持用户焦点（不得被传播跳清掉）：{events}"
+    assert w._user_focused is True
+    w.hide()
+    host.hide()

@@ -305,6 +305,17 @@ def test_settings_search_opens_matching_page(env, qapp):
     from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     card = LLMSettingsCard()
+    for query, target in (
+        ("界面字体", "appearance"),
+        ("对话字体", "appearance"),
+        ("回车", "common"),
+        ("发送", "common"),
+        ("ENTER 排队", "common"),
+        ("缓存", "provider"),
+        ("刷新 模型缓存", "provider"),
+    ):
+        card._nav_search.setText(query)
+        assert not card._nav_buttons[target].isHidden(), query
     card._nav_search.setText("提示音")
     assert [key for key, btn in card._nav_buttons.items() if not btn.isHidden()] == ["common"]
     card._nav_search.returnPressed.emit()

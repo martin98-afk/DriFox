@@ -8181,6 +8181,23 @@ class CodeWebViewer(ServoView):
                     if (e.target.classList) e.target.classList.remove('pointer-focus');
                 }}, true);
                 document.addEventListener('keydown', e => {{
+                    if (e.isComposing) return;
+                    if (e.target.matches?.('.welcome-session-search')) {{
+                        const input = e.target;
+                        if (e.key === 'Escape' && input.value) {{
+                            e.preventDefault();
+                            input.value = '';
+                            input.dispatchEvent(new Event('input', {{bubbles:true}}));
+                        }}
+                        // 等待与当前输入对应的结果，避免在防抖期间打开上一次的首条。
+                        if (e.key === 'Enter' && input.value.trim() && input.value.trim() === input.defaultValue) {{
+                            e.preventDefault();
+                            const root = input.closest('#welcome-sessions-root');
+                            const sort = root.querySelector('#welcome-sort-top:checked') ? 'top' : 'recent';
+                            root.querySelector('[data-sort="' + sort + '"] .welcome-session-card')?.click();
+                        }}
+                        return;
+                    }}
                     if (e.key !== 'Enter' && e.key !== ' ') return;
                     const tag = e.target.closest?.('.context-tag');
                     if (!tag || !tag.matches('.welcome-session-card, .welcome-hero')) return;
@@ -8191,6 +8208,10 @@ class CodeWebViewer(ServoView):
                     if (!e.target.matches('.welcome-session-search')) return;
                     clearTimeout(window._welcomeSearchTimer);
                     const query = e.target.value;
+                    // 欢迎内容垂直居中，搜索结果变少时保持输入框的原位置。
+                    const root = e.target.closest('#welcome-sessions-root');
+                    if (!query.trim()) root.style.minHeight = '';
+                    else if (!root.style.minHeight) root.style.minHeight = root.offsetHeight + 'px';
                     window._welcomeSearchTimer = setTimeout(() => {{
                         console.log('pywebview_action:context|||' + encodeURIComponent(query) + '|||welcome_search');
                     }}, 240);

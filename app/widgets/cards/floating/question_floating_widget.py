@@ -6,6 +6,7 @@
 交互方式：点击选项单选/多选，分页导航，可跳过、可自定答案
 """
 
+import time
 from functools import partial
 from typing import Optional
 
@@ -718,6 +719,10 @@ class QuestionFloatingWidget(QWidget):
         self._user_focused = False
         self._suppress_focus_probe = 0
         self._app_event_filter_on = False
+        # 同一次 MouseButtonPress 沿父链传播的识别（sip 指针 + 时间戳）
+        self._last_press_eid = 0
+        self._last_press_ts = 0.0
+        self._last_press_inside = False
         app = QApplication.instance()
         if app is not None:
             app.focusChanged.connect(self._on_app_focus_changed)
@@ -794,6 +799,33 @@ class QuestionFloatingWidget(QWidget):
         except Exception:  # noqa: BLE001
             return False
 
+    def _track_click_press(self, obj, event) -> None:
+        """鼠标按下：按「首次命中的控件」判定点在卡内还是卡外。
+
+        一次 press 若未被接受会沿父链传播到卡外祖先容器（BottomCardContainer 等），
+        同一事件反复进 eventFilter。若每跳都按当前 obj 判，「点选项」会被后续传播
+        的卡外那几跳误判成点卡外，把刚设上的用户焦点立刻清掉（表现为点选项没反应、
+        只有点输入框才停表）。所以同一事件按 sip 指针 + 短时间窗只认第一跳。
+        """
+        inside = self._is_focus_inside(obj)
+        try:
+            from PyQt5 import sip
+
+            eid = int(sip.unwrapinstance(event))
+        except Exception:  # noqa: BLE001 - 拿不到事件指针时退化为逐跳判定
+            eid = 0
+        now = time.monotonic()
+        if eid and eid == self._last_press_eid and now - self._last_press_ts < 0.03:
+            inside = self._last_press_inside
+        else:
+            self._last_press_eid = eid
+            self._last_press_ts = now
+            self._last_press_inside = inside
+        if inside:
+            self._set_user_focused(True)
+        elif self._user_focused:
+            self._set_user_focused(False)
+
     def _on_app_focus_changed(self, old, new) -> None:
         """应用焦点变化：外部焦点进入卡片才算用户焦点（自动聚焦走抑制）。"""
         if not self.isVisible():
@@ -802,17 +834,16 @@ class QuestionFloatingWidget(QWidget):
             # 焦点被清空（new=None）不是用户离开：真实鼠标点在卡内不可聚焦控件（选项等）
             # 时 Qt 会 clearFocus 当前焦点控件。若当失焦清掉，会出现「点选项刚暂停又被
             # 恢复，只有点输入框才停表」。真正的离开由卡外 MouseButtonPress / 窗口失活 /
-            # 焦点移到卡外控件（new 非 None）分别处理。
+            # 焦点移到卡外控件（new 非 None）分别处理；窗口已不活跃时兜底清掉。
+            if not self._window_active():
+                self._set_user_focused(False)
             return
         inside_new = self._is_focus_inside(new)
         if not inside_new:
             self._set_user_focused(False)
             return
-        if self._is_focus_inside(old):
-            return
-        if old is None:
-            # 窗口初始激活/显示时 Qt 给的首选控件焦点（无旧焦点）：程序行为，不算用户聚焦；
-            # 用户此时若点击卡内控件，MouseButtonPress 分支会补上
+        if old is None or self._is_focus_inside(old):
+            # 无旧焦点（窗口初始激活时 Qt 给的首选控件焦点，程序行为）或卡内互转：不算新获焦
             return
         if self._suppress_focus_probe or not self._window_active():
             return
@@ -1049,10 +1080,7 @@ class QuestionFloatingWidget(QWidget):
         # 点击/键盘落在卡片范围内 → 用户开始操作卡片；点在卡外或窗口失活 → 用户离开。
         if etype == QEvent.MouseButtonPress:
             if self.isVisible():
-                if self._is_focus_inside(obj):
-                    self._set_user_focused(True)
-                elif self._user_focused:
-                    self._set_user_focused(False)
+                self._track_click_press(obj, event)
         elif etype == QEvent.KeyPress:
             if self.isVisible() and not self._user_focused and self._is_focus_inside(obj):
                 self._set_user_focused(True)

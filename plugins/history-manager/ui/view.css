@@ -43,6 +43,7 @@ html, body { overflow: hidden; }
 #root button.tool:active { background: var(--selected); }
 #root .search { flex: none; margin: 1px 0 4px; max-width: none; }
 #root .tree-head .search { flex: 1; min-width: 0; margin: 0; }
+#root .tree-head .search input { height: 28px; padding-block: 2px; border-radius: 7px; }
 #root .search .clear { height: 20px; padding: 0; }
 /* 滚动条走宿主默认（与能力管理同款 10px 覆盖式）：负右 margin 吃掉 #root
    的 6px 右内边距，滚动条贴到面板右缘；内容仍留 18px（= 滚动条 10 + 间隙 8）让位 */

@@ -501,6 +501,12 @@ class HistoryPage(WebUIPage):
         except (RuntimeError, TypeError, ValueError):
             pass
 
+    def open_search(self) -> None:
+        """侧栏更多菜单唤起搜索，键盘输入直接交给历史页。"""
+        if self.isVisible() and self.view is not None:
+            self.view.setFocus()
+            self.emit("open-search", True)
+
     def open_project_selector(self) -> None:
         # 隐藏页面（侧栏收起 / 浮动卡未显示）不得弹菜单：DOM 布局是旧的，
         # host rect 映射出的屏幕坐标已错位，还会和可见页的菜单双弹。

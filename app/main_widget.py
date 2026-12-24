@@ -17202,10 +17202,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         #   弱引用 self：避免卡片反向持有窗口形成引用环，窗口无法回收。
         _wid = self._window_id
         _self_ref = weakref.ref(self)
+        _card_ref = weakref.ref(welcome_card)
 
         def _drop_cached_card(_obj=None):
             mw = _self_ref()
-            if mw is not None:
+            # 切项目时旧卡 deleteLater 可能晚于新卡挂载，不能摘掉新卡的搜索入口。
+            if mw is not None and mw._welcome_card_cache.get(_wid) is _card_ref():
                 mw._welcome_card_cache.pop(_wid, None)
 
         welcome_card.destroyed.connect(_drop_cached_card)
@@ -22646,16 +22648,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             card.refresh_welcome_data(recent, top, search_query="")
             return
 
-        terms = query.casefold().split()
-        sessions = []
+        needle = query.casefold()
+        terms = needle.split()
+        matches = []
         for session in self._welcome_history_list():
             if (session.get("team_run_id") or "").strip():
                 continue
-            searchable = " ".join(
-                str(session.get(field) or "") for field in ("title", "preview", "project")
-            ).casefold()
-            if all(term in searchable for term in terms):
-                sessions.append(session)
+            title = str(session.get("title") or "").casefold()
+            preview = str(session.get("preview") or "").casefold()
+            project = str(session.get("project") or "").casefold()
+            if not all(term in title or term in preview or term in project for term in terms):
+                continue
+            # 先按命中位置分级，避免项目名相同时旧会话被截到首屏之外。
+            if title == needle:
+                rank = 0
+            elif title.startswith(needle):
+                rank = 1
+            elif all(term in title for term in terms):
+                rank = 2
+            elif all(term in title or term in preview for term in terms):
+                rank = 3
+            else:
+                rank = 4
+            matches.append((rank, session))
 
         def _welcome_entry(session: dict) -> dict:
             return {
@@ -22667,11 +22682,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 "preview": session.get("preview") or "",
             }
 
-        recent = [_welcome_entry(session) for session in sessions[:7]]
-        top = [
-            _welcome_entry(session)
-            for session in heapq.nlargest(7, sessions, key=lambda item: item.get("message_count", 0))
-        ]
+        recent = [_welcome_entry(s) for _, s in heapq.nsmallest(7, matches, key=lambda item: item[0])]
+        active = heapq.nsmallest(7, matches, key=lambda item: (item[0], -item[1].get("message_count", 0)))
+        top = [_welcome_entry(s) for _, s in active]
         card.refresh_welcome_data(recent, top, search_query=query)
 
     def _switch_to_session_by_id(self, session_id: str):
@@ -23566,7 +23579,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 未真正执行（如插件无 handler 命令 /team --create=），附件
                     # 保留走后续普通发送流程——_build_user_text_with_attachments
                     # 把附件文本拼入 user_text 发给 AI，避免附件静默丢失。
-                    # ⚠️ _on_send_click 已把按钮切为 STOP，只在非流式时恢复为 SEND
+                    # 流式期间执行命令要保留停止按钮。
                     if not self._is_streaming:
                         self.input_area.toggle_send_button(True)
                     if self._execute_command(cmd_result.command_name, cmd_result.remainder) and not preserve_input:
@@ -23582,7 +23595,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         return
                 case CommandType.SUBAGENT:
                     # 子智能体命令：触发子智能体任务，不替换提示词
-                    # ⚠️ _on_send_click 已把按钮切为 STOP，只在非流式时恢复为 SEND
+                    # 流式期间执行命令要保留停止按钮。
                     if not self._is_streaming:
                         self.input_area.toggle_send_button(True)
                     self._execute_subagent_task(
@@ -23669,12 +23682,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # - 云端端点无 key 时请求发出后服务端返回 401，走现有错误处理
         llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or ""))
         if not llm_config:
-            InfoBar.warning(
+            warning = getattr(self, "_missing_model_warning", None)
+            if OpenAIChatToolWindow._qt_widget_alive(warning) and warning.isVisible():
+                return
+            self._missing_model_warning = InfoBar.warning(
                 "请先选择模型",
-                "请在设置中选择一个可用的模型后再发送消息",
+                "点击输入框下方的「选择模型」，选择模型或添加供应商。",
                 parent=TabManagerWindow.get_instance() or self.window(),
-                duration=3000,
-                position=InfoBarPosition.BOTTOM,
+                duration=4000,
+                position=InfoBarPosition.TOP,
             )
             return
 

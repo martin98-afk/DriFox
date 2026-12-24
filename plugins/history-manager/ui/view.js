@@ -51,10 +51,8 @@ let stateMemberById = new Map();
 // 下一次 apply(data) 重建索引后重放，避免 patch 静默丢失。
 const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
 const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onInput: value => {
-    query = value.trim().toLowerCase();
-    contentHits = new Map();
-    const seq = ++contentSearchSeq;
-    window.clearTimeout(contentSearchTimer);
+    resetSearch(value.trim().toLowerCase());
+    const seq = contentSearchSeq;
     if (query.length >= 3 && state.tab !== 'archived') {
         contentSearchTimer = window.setTimeout(() => {
             drifox.rpc('search_content', {query}).then(result => {
@@ -68,13 +66,55 @@ const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onI
     draw();
 }});
 const projectOverview = control('项目纵览', 'folder', e => menu(e.currentTarget, overviewMenu()));
-const closeButton = control('关闭', 'close', () => act('close'));
+const closeButton = control('关闭', 'close', () => state.embedded ? closeSearch() : act('close'));
 let renderedFootTab = null;
 let renderedHintTab = null;
 let lastEmbedded = null;
 root.append(head, host, foot);
-// 搜索行暂时去掉（侧栏里太松散）：search 对象仍保留，游离节点上的 set/focus 调用安全
-head.append(projectOverview, closeButton);
+head.append(search, projectOverview, closeButton);
+head.style.display = 'none';
+
+function openSearch() {
+    head.style.display = '';
+    search.focus();
+    search.input.select();
+}
+
+function closeSearch() {
+    resetSearch();
+    search.input.blur();
+    if (state.embedded) head.style.display = 'none';
+    draw();
+}
+
+drifox.on('open-search', openSearch);
+search.input.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.isComposing || !state.embedded) return;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    closeSearch();
+}, true);
+
+function resetSearch(next = '') {
+    if (!next) search.set('');
+    query = next;
+    contentHits.clear();
+    ++contentSearchSeq;
+    window.clearTimeout(contentSearchTimer);
+}
+
+function selectResult(item) {
+    const hit = contentHits.get(item.session_id);
+    act('select', {session_id:item.id, message_id:hit ? hit.message_id : ''});
+}
+
+search.input.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.isComposing || !query || state.tab === 'archived') return;
+    const first = list.items[0];
+    if (first?.kind !== 'history' || first.team) return;
+    e.preventDefault();
+    selectResult(first);
+});
 const rowKey = item => item.kind + (item.zone ? ':' + item.zone : '') + ':' + item.id;
 
 function applyContentSearch(results) {
@@ -308,6 +348,7 @@ async function act(method, args = {}, hideRowId = null) {
     try {
         const result = await drifox.rpc(method, args);
         if (!result.ok) throw new Error('操作未生效，请刷新后重试');
+        if (method === 'select' && state.embedded && head.style.display !== 'none') closeSearch();
         if (hideRowId) {
             archiving.add(hideRowId);
             window.clearTimeout(archivingTimer);
@@ -336,8 +377,7 @@ function apply(data) {
     // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
     if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
     if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
-        search.set('');
-        query = '';
+        resetSearch();
         host.scrollTop = 0;
         callbacks = [];
     }
@@ -359,9 +399,10 @@ function apply(data) {
     const embedded = !!state.embedded;
     if (lastEmbedded !== embedded) {
         lastEmbedded = embedded;
-        closeButton.style.display = embedded ? 'none' : '';
-        // 侧栏嵌入时整行头部（项目纵览 + 关闭）都不显示，列表直接从「项目」分组开始
         head.style.display = embedded ? 'none' : '';
+        closeButton.title = embedded ? '关闭搜索' : '关闭';
+        closeButton.setAttribute('aria-label', closeButton.title);
+        projectOverview.style.display = embedded ? 'none' : '';
         // 侧栏嵌入：头部不再作为窗口标题栏拖拽区（否则拖列表会变成拖主窗口）
         if (embedded) head.removeAttribute('data-drifox-titlebar');
         else head.setAttribute('data-drifox-titlebar', '');
@@ -506,6 +547,23 @@ function mergedRows() {
         ordered.push(row);
         (row.pinned ? pins : rest).push(row);
     }
+    // 搜索时每个会话只展示一次，不受「最近」上限和项目折叠状态影响。
+    if (query) {
+        const hits = [...tempRows, ...ordered];
+        const rank = row => {
+            const title = row.title.toLowerCase();
+            if (title === query) return 0;
+            if (title.startsWith(query)) return 1;
+            if (title.includes(query)) return 2;
+            if (matches(row.desc, row.branch) || contentHits.has(row.session_id)) return 3;
+            return 4;
+        };
+        hits.sort((a, b) => rank(a) - rank(b));
+        const result = [];
+        pushChatRows(result, hits.map(row => ({...row, flat:true})));
+        if (!result.length) result.push({id:'empty', kind:'empty', title:'没有匹配的会话'});
+        return result;
+    }
     if (prefs.sort === 'oldest') rest.reverse();
     if (prefs.sort === 'title') rest.sort((a,b) => a.title.localeCompare(b.title,'zh'));
     const folded = id => !query && prefs.collapsed.includes(id);
@@ -533,7 +591,7 @@ function mergedRows() {
 }
 
 function treeRows() {
-    if (prefs.layout === 'merged') return mergedRows();
+    if (query || prefs.layout === 'merged') return mergedRows();
     const filtered = state.filter !== state.filterAll;
     const projects = filtered ? [state.filter] : state.projects.filter(p => !prefs.hidden.includes(p));
     const groups = new Map(projects.map(name => [name, []]));
@@ -941,7 +999,7 @@ function renderRow(node, item) {
     } else if (item.kind === 'project') {
         const p = item.id;
         const b = control(item.title,null,() => {
-            if (query) { search.set(''); query = ''; }
+            if (query) resetSearch();
             toggleProjectFold(p);
         },'project-name');
         b.prepend(projectGlyph(item.folded));
@@ -972,8 +1030,7 @@ function renderRow(node, item) {
         node.onpointerdown = e => beginProjectDrag(e, p);
     } else if (item.kind === 'member') {
         const b = control(item.name,null,() => {
-            const hit = contentHits.get(item.id);
-            act('select',{session_id:item.id, message_id:hit ? hit.message_id : ''});
+            selectResult(item);
         },'member-row');
         b.title = [item.name,item.desc,item.session_id ? '' : '无历史会话，点击恢复团队并进入该成员'].filter(Boolean).join(' · ');
         b.lastChild.dataset.fit = '';
@@ -1092,14 +1149,13 @@ function renderChat(node,item) {
         const cur = current();
         if (cur.team) {
             const key = teamKey(cur);
-            if (query) { search.set(''); query = ''; }
+            if (query) resetSearch();
             if (cur.opened) teams.delete(key);
             else teams.add(key);
             draw();
         } else if (cur.path) chatMenu(b, cur);
         else {
-            const hit = contentHits.get(cur.id);
-            act('select',{session_id:cur.id, message_id:hit ? hit.message_id : ''});
+            selectResult(cur);
         }
     }, item.pinned || item.path || item.flat ? 'pick' : 'pick indent');
     b.title = [item.title,item.project,item.branch,item.desc].filter(Boolean).join(' · ');
@@ -1481,6 +1537,10 @@ drifox.on('project-panel',open => {
     menu({x:rect.left + 10, y:rect.top + 6}, projectChoices());
 });
 drifox.on('reveal-project',p => {
+    if (query) {
+        resetSearch();
+        draw();
+    }
     const collapsed = prefs.collapsed || [];
     const openSections = collapsed.filter(v => v !== 'pins' && v !== 'projects');
     if (prefs.folded.includes(p) || prefs.hidden.includes(p) || openSections.length !== collapsed.length) {
@@ -1494,7 +1554,7 @@ drifox.on('reveal-project',p => {
 document.addEventListener('keydown',e => {
     if (e.key === '/' && e.target!==search.input) {
         e.preventDefault();
-        search.focus();
+        openSearch();
     }
 });
 function refreshChromeIcons() {

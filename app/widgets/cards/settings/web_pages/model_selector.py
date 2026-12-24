@@ -110,7 +110,8 @@ header > .caps { text-align:right; padding-right:6px }
 #close,#clear { height:22px }
 #close svg { width:11px; height:11px }
 #clear { width:22px }
-#empty { text-align:center; padding:24px 4px; color:var(--muted) }
+#empty { text-align:center; padding:16px 4px; color:var(--muted) }
+#empty button { display:block; margin:6px auto 0; padding:4px 10px; color:var(--blue) }
 /* margin-top:auto：列表为空或内容比卡片矮时，footer 贴到卡片底部，
    而不是紧跟 header 悬在中间 */
 footer { border-top:1px solid var(--line); background:var(--band); padding:8px var(--pad);
@@ -460,13 +461,24 @@ function build(provider) {
   }
   return g;
 }
-window.renderPicker = function(revision, providers, reset) {
+window.renderPicker = function(revision, providers, reset, emptyProvider) {
   if (reset) input.value = '';
   if (providers) {
     selected = null;
     list.replaceChildren();
     groups = providers.map(build);
-    add(list,'div','', '未找到匹配的模型').id = 'empty';
+    const empty = add(list, 'div', '');
+    empty.id = 'empty';
+    if (groups.length) {
+      empty.textContent = '未找到匹配的模型';
+      add(empty, 'button', '', '清空搜索').onclick = () => byId('clear').click();
+    } else if (emptyProvider) {
+      empty.textContent = '暂无可用的聊天模型';
+      add(empty, 'button', '', '配置供应商').onclick = () => api.edit(emptyProvider);
+    } else {
+      empty.textContent = '添加供应商后即可选择聊天模型';
+      add(empty, 'button', '', '添加供应商').onclick = () => api.create();
+    }
     version = revision;
   }
   // 先恢复搜索和折叠状态，再让 filter 一次性上报本次展开的最终高度。
