@@ -194,3 +194,64 @@ def test_bottom_follow_calibrated_after_kept_restore(flow):
     assert bar.value() == mw._landed_bottom_value(), (
         f"切回后应贴底：value={bar.value()} landed={mw._landed_bottom_value()}"
     )
+
+
+def test_kept_restore_replaces_previous_session_cards(flow):
+    """历史合并条目直连 _load_session_from_record 切回驻留会话：不得残留上一会话卡片。"""
+    from app.widgets.message_search import searchable_message_text
+
+    mw, qtbot = flow["mw"], flow["qtbot"]
+
+    def _layout_texts():
+        texts = []
+        for i in range(mw.chat_layout.count()):
+            item = mw.chat_layout.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is None or getattr(widget, "_is_welcome", False):
+                continue
+            source = getattr(widget, "_source_message", None)
+            texts.append(searchable_message_text(source) if isinstance(source, dict) else "")
+        return texts
+
+    # 会话 B：运行中（切走后驻留）
+    _seed_session(
+        mw,
+        "ui-kept-replace-b",
+        "会话B",
+        [{"role": "user", "content": "问题 BBB"}, {"role": "assistant", "content": "回答 BBB"}],
+    )
+    flow["seeded"].add("ui-kept-replace-b")
+    mw._switch_to_session_by_id("ui-kept-replace-b")
+    qtbot.wait(150)
+    sb = mw.session_manager.get_current_session()
+    engine_b, _worker = _start_running_session(flow, sb, "ui-kept-replace-b")
+    qtbot.wait(150)
+
+    # 会话 A：静态有消息；切到 A 后 B 驻留
+    _seed_session(
+        mw,
+        "ui-kept-replace-a",
+        "会话A",
+        [{"role": "user", "content": "问题 AAA"}, {"role": "assistant", "content": "回答 AAA"}],
+    )
+    flow["seeded"].add("ui-kept-replace-a")
+    mw._switch_to_session_by_id("ui-kept-replace-a")
+    qtbot.wait(250)
+    assert "ui-kept-replace-b" in (mw._kept_session_tabs or {})
+    assert any("AAA" in text for text in _layout_texts())
+
+    # 历史合并条目点成员 B（_on_team_member_selected → _load_session_from_record）
+    mw._on_team_member_selected({"session_id": "ui-kept-replace-b"})
+    qtbot.waitUntil(
+        lambda: mw._current_session_id == "ui-kept-replace-b" and not mw._loading_session_id,
+        timeout=5000,
+    )
+    qtbot.wait(150)
+    texts = _layout_texts()
+    assert any("BBB" in text for text in texts), f"应显示 B 的消息: {texts}"
+    assert not any("AAA" in text for text in texts), f"切到 B 后仍显示 A 的消息: {texts}"
+    try:
+        engine_b.emit("stream_finished", "done")
+    except Exception:
+        pass
+    qtbot.wait(100)

@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from typing import Any, cast
 
-from PyQt5.QtCore import QEvent, pyqtSignal, Qt
+from PyQt5.QtCore import QEvent, QTimer, pyqtSignal, Qt
 from PyQt5.QtGui import QKeyEvent
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy
 
@@ -75,7 +75,13 @@ class MessageSearchBar(QFrame):
         self.input.setPlaceholderText("搜索当前会话消息")
         self.input.setClearButtonEnabled(True)
         self.input.setObjectName("messageSearchInput")
-        self.input.textChanged.connect(self.queryChanged)
+        # 搜索命中要遍历全部消息并对每张卡片执行 runJavaScript，按 200ms 防抖
+        # 合并快速输入；清空、关闭与窗口隐藏时立即取消/执行，避免残留查询。
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(200)
+        self._search_debounce.timeout.connect(self._emit_debounced_query)
+        self.input.textChanged.connect(self._on_input_text_changed)
         self.input.returnPressed.connect(self.nextRequested)
         self.input.installEventFilter(self)
         layout.addWidget(self.input, 1)
@@ -100,17 +106,32 @@ class MessageSearchBar(QFrame):
         self.close_button = QPushButton("×", self)
         self.close_button.setToolTip("关闭搜索（Esc）")
         self.close_button.setFixedSize(28, 28)
-        self.close_button.clicked.connect(self.closed)
+        self.close_button.clicked.connect(self._on_closed)
         layout.addWidget(self.close_button)
 
         self.refresh_theme()
         self.hide()
 
+    def _on_input_text_changed(self, text: str):
+        if not text:
+            # 清空立即同步，避免高亮残留 200ms
+            self._search_debounce.stop()
+            self.queryChanged.emit("")
+        else:
+            self._search_debounce.start()
+
+    def _emit_debounced_query(self):
+        self.queryChanged.emit(self.input.text())
+
+    def hideEvent(self, a0):
+        self._search_debounce.stop()
+        super().hideEvent(a0)
+
     def eventFilter(self, a0, a1):
         if a0 is self.input and a1 is not None and a1.type() == QEvent.Type.KeyPress:
             event = cast(QKeyEvent, a1)
             if event.key() == Qt.Key.Key_Escape:
-                self.closed.emit()
+                self._on_closed()
                 return True
             if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and bool(
                 event.modifiers() & Qt.KeyboardModifier.ShiftModifier
@@ -119,8 +140,13 @@ class MessageSearchBar(QFrame):
                 return True
         return super().eventFilter(a0, a1)
 
+    def _on_closed(self):
+        self._search_debounce.stop()
+        self.closed.emit()
+
     def show_search(self, query: str = "") -> None:
         self.show()
+        self._search_debounce.stop()
         self.input.setText(query)
         self.input.setFocus()
         self.input.selectAll()

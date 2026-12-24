@@ -3958,7 +3958,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         compose(host=self, module_ids=["input_card"], root_layout_factory=lambda h: None)
         # 输入框草稿按会话隔离：每次文本变更同步记入当前会话的草稿缓存
         if getattr(self, "input_area", None) is not None:
-            self.input_area.textChanged.connect(self._on_input_draft_text_changed)
+            self.input_area.draftTextChanged.connect(self._on_input_draft_text_changed)
 
         # ── 底部工具栏（Phase F 模块化：装配代码已迁 app/widgets/modules/bottom_toolbar_module.py）──
         from app.widgets.ui_composition import compose
@@ -13581,6 +13581,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.__dict__["_message_search_active_card"] = None
             search_bar = self.__dict__.get("_message_search_bar")
             if search_bar is not None:
+                search_bar.hide()
                 search_bar.input.clear()
                 search_bar.result_label.clear()
 
@@ -13645,6 +13646,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         # [A3-C] 方案 C：切回保留期未过期的会话 → 零重建恢复
+        # 驻留恢复会把保留卡片前置插回布局；若当前布局还停在上一会话（如
+        # 历史合并条目直连 _load_session_from_record，不经
+        # _switch_to_session_by_id 的停车/销毁步骤），旧会话卡片会留在新会话
+        # 下方一起显示（切到 B 却同时看到 A 的消息）。命中驻留前先按既有链路
+        # 把上一会话停车/清理，保证恢复时布局只属于目标会话。
+        if session.session_id in (self.__dict__.get("_kept_session_tabs") or {}) and self.__dict__.get(
+            "_displayed_session_id"
+        ) not in (None, session.session_id):
+            self._park_or_cache_current_session_cards()
         if self._restore_kept_session(session.session_id):
             position = self._saved_session_reading_position(session.session_id)
             if not self._restore_session_reading_position(position):
@@ -23276,8 +23286,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 pass
         return sid
 
-    def _on_input_draft_text_changed(self, *_):
-        """输入框文本变化 → 记入当前会话/项目草稿页的草稿缓存（供切换时恢复）"""
+    def _on_input_draft_text_changed(self, text: str = ""):
+        """输入框文本变化 → 记入当前会话/项目草稿页的草稿缓存（供切换时恢复）
+
+        text 由 input_area._on_text_changed 复用已取的 toPlainText 快照传入，
+        避免每键再多一次 O(n) 全文拷贝；无参调用时回退自取。
+        """
         if self.__dict__.get("_restoring_input_draft", False):
             return
         sess = None
@@ -23289,10 +23303,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         key = self._input_draft_key(session=sess)
         if not key:
             return
-        try:
-            text = self.input_area.toPlainText()
-        except Exception:
-            return
+        if text is None:
+            try:
+                text = self.input_area.toPlainText()
+            except Exception:
+                return
         drafts = self.__dict__.setdefault("_input_draft_texts", {})
         if text:
             drafts[key] = text

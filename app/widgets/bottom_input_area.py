@@ -215,6 +215,8 @@ class SendableTextEdit(TextEdit):
     historyAttachmentsRestored = pyqtSignal(list)  # 恢复附件路径列表
     historyModeExited = pyqtSignal()  # 退出历史浏览模式（main_widget 从备份恢复附件）
     attachmentsRemoved = pyqtSignal(list)  # list[str] 正文中被用户删除的 [[basename]] 引用名
+    # 复用 _on_text_changed 已取的 toPlainText 快照，供上层草稿缓存等消费
+    draftTextChanged = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -317,6 +319,7 @@ class SendableTextEdit(TextEdit):
         self.send_btn.set_send_enabled(False)
 
         self.textChanged.connect(self._on_text_changed)
+        # 草稿缓存复用 _on_text_changed 已取的 toPlainText 快照，避免每键多次全文拷贝
         self.textChanged.connect(self._on_slash_trigger_check)
         self.textChanged.connect(self._on_at_trigger_check)
 
@@ -1735,6 +1738,7 @@ class SendableTextEdit(TextEdit):
                 self._reset_history_mode(clear_attachments=False)
         # 文本 → 附件 反向同步：正文里的 [[basename]] 被删掉时通知附件栏
         self._sync_placeholder_removals(text)
+        self.draftTextChanged.emit(text)
         # detail 模式参数同步（防抖：合并快速敲键，参考 / 命令触发节流）
         # IME 组合进行中（打拼音）跳过同步，避免每次敲键重建值列表打断输入法；
         # 提交后（preedit 清空）textChanged 再次触发，走防抖后正常同步。

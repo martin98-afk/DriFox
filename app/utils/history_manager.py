@@ -466,6 +466,9 @@ class HistoryManager:
 
         # 内存缓存
         self._history_sessions: List[Dict] = []
+        # session_id → record 字典索引，由 _sync_session_index 在 _history_lock 内同步维护，
+        # 替换按 id 线性扫描（5000 条上限）。
+        self._history_by_id: Dict[str, Dict] = {}
         self._history_loaded = False  # 懒加载标记：首次访问 _history_sessions 时从 SQLite 加载
         # 跨进程一致性：底层 SQLite（db + -wal）的变更签名（mtime 元组）。
         # 其他 OS 进程提交后签名变化 → _reload_if_db_changed 触发重载，
@@ -557,6 +560,19 @@ class HistoryManager:
         self._cache_dirty = True
         self._cached_lightweight.clear()
 
+    def _sync_session_index(self):
+        """按当前 _history_sessions 重建 session_id → record 索引（调用方须持 _history_lock）"""
+        self._history_by_id = {
+            sid: session
+            for session in self._history_sessions
+            if (sid := session.get("session_id"))
+        }
+
+    def _index_remove(self, session_id: Optional[str]):
+        """移除已删除会话的索引项（调用方须持 _history_lock）"""
+        if session_id:
+            self._history_by_id.pop(session_id, None)
+
     def _deduplicate_history_sessions(self):
         """去重历史会话列表，保持最新的一个
 
@@ -580,6 +596,7 @@ class HistoryManager:
                 self._mark_cache_dirty()
             else:
                 self._history_sessions = unique_sessions
+            self._sync_session_index()
 
     def _init_storage(self):
         """初始化存储层（经 backend 门面获取活跃引擎，行为等价 SessionStore）"""
@@ -777,11 +794,7 @@ class HistoryManager:
 
         # 更新内存缓存（结构锁内完成查找+替换，防并发插入导致误删他条记录）
         with self._history_lock:
-            existing_index = None
-            for i, s in enumerate(self._history_sessions):
-                if s.get("session_id") == new_session_id:
-                    existing_index = i
-                    break
+            existing_index = self.find_index_by_session_id(new_session_id)
 
             if existing_index is not None:
                 # 更新现有会话时，移动到列表开头以保持与 SQLite ORDER BY updated_at DESC 一致
@@ -790,7 +803,12 @@ class HistoryManager:
             else:
                 self._history_sessions.insert(0, session_record)
 
-            self._history_sessions = self._history_sessions[: self._history_limit]
+            self._history_by_id[new_session_id] = session_record
+            evicted = self._history_sessions[self._history_limit:]
+            if evicted:
+                for s in evicted:
+                    self._index_remove(s.get("session_id"))
+                self._history_sessions = self._history_sessions[: self._history_limit]
         self._mark_cache_dirty()
 
         # 持久化到 SQLite
@@ -929,11 +947,11 @@ class HistoryManager:
         if not session_id:
             return False
         with self._history_lock:
-            for session in self._history_sessions:
-                if session.get("session_id") == session_id:
-                    session["title"] = new_title
-                    self._mark_cache_dirty()
-                    return True
+            session = self._history_by_id.get(session_id)
+            if session is not None:
+                session["title"] = new_title
+                self._mark_cache_dirty()
+                return True
         return False
 
     def set_user_edited_title_by_id(self, session_id: str, edited: bool = True) -> bool:
@@ -941,11 +959,11 @@ class HistoryManager:
         if not session_id:
             return False
         with self._history_lock:
-            for session in self._history_sessions:
-                if session.get("session_id") == session_id:
-                    session["user_edited_title"] = edited
-                    self._mark_cache_dirty()
-                    return True
+            session = self._history_by_id.get(session_id)
+            if session is not None:
+                session["user_edited_title"] = edited
+                self._mark_cache_dirty()
+                return True
         return False
 
     def update_session_title(self, index: int, new_title: str):
@@ -1014,6 +1032,7 @@ class HistoryManager:
                 elif not self._history_loaded:
                     with self._history_lock:
                         self._history_sessions = sessions
+                        self._sync_session_index()
                     self._deduplicate_history_sessions()
                     self._migrate_if_needed()
                     self._history_loaded = True
@@ -1158,6 +1177,7 @@ class HistoryManager:
                     return
                 with self._history_lock:
                     self._history_sessions = sessions
+                    self._sync_session_index()
                 self._deduplicate_history_sessions()
                 self._migrate_if_needed()
                 self._history_loaded = True
@@ -1453,7 +1473,7 @@ class HistoryManager:
             return False
         self._ensure_history_loaded()
         with self._history_lock:
-            if not any(item.get("session_id") == session_id for item in self._history_sessions):
+            if session_id not in self._history_by_id:
                 return False
 
         if self._use_sqlite and self._session_store:
@@ -1469,10 +1489,7 @@ class HistoryManager:
         with self._history_lock:
             # Re-resolve by stable ID because flush or another history update can
             # reorder the in-memory list while the database write is in progress.
-            target = next(
-                (item for item in self._history_sessions if item.get("session_id") == session_id),
-                None,
-            )
+            target = self._history_by_id.get(session_id)
             if target is not None:
                 target["project"] = project
         self._mark_cache_dirty()
@@ -1519,6 +1536,7 @@ class HistoryManager:
             # 同步内存缓存
             with self._history_lock:
                 self._history_sessions = [s for s in self._history_sessions if s.get("project", "默认项目") != project]
+                self._sync_session_index()
             self._mark_cache_dirty()
             return count
         return 0
@@ -1548,6 +1566,7 @@ class HistoryManager:
             with self._history_lock:
                 self._forget_writes(session_id)
                 self._history_sessions = [s for s in self._history_sessions if s.get("session_id") != session_id]
+                self._index_remove(session_id)
 
             # 从 SQLite 删除
             if self._use_sqlite and self._session_store:
@@ -1606,6 +1625,7 @@ class HistoryManager:
             with self._history_lock:
                 self._forget_writes(session_id)
                 self._history_sessions = [s for s in self._history_sessions if s.get("session_id") != session_id]
+                self._index_remove(session_id)
         self._mark_cache_dirty()
 
         # 从 SQLite 删除
@@ -1785,6 +1805,7 @@ class HistoryManager:
                 ]
             for sid in removed_ids:
                 self._forget_writes(sid)
+                self._index_remove(sid)
             if self._pending_save_session_id in removed_ids:
                 self._pending_save_session_id = None
                 self._cancel_save_timer()
@@ -1961,6 +1982,7 @@ class HistoryManager:
                     ]
                     for sid in ids:
                         self._forget_writes(sid)
+                        self._index_remove(sid)
                 self._mark_cache_dirty()
                 self._refresh_db_signature()
                 if self._pending_save_session_id in id_set:
@@ -1996,6 +2018,7 @@ class HistoryManager:
                 self._cancel_save_timer()
             if index is not None:
                 self._history_sessions.pop(index)
+                self._index_remove(session_id)
             self._mark_cache_dirty()
             return True
 
@@ -2019,19 +2042,21 @@ class HistoryManager:
             return False
         self._ensure_history_loaded()
         with self._history_lock:
-            for i, s in enumerate(self._history_sessions):
-                if s.get("session_id") == session_id:
-                    if release_messages_only:
-                        if s.get("messages"):
-                            s["messages"] = []
-                            # 🛡️ 释放态标记：_do_save / flush_async 的空消息守卫据此
-                            # 区分「内存已释放、无数据可写」与「显式清空、就是要写空」。
-                            # 由 _build_session_record 重建记录时自然清除。
-                            s["_messages_released"] = True
-                    else:
-                        self._history_sessions.pop(i)
-                        self._mark_cache_dirty()
-                    return True
+            index = self.find_index_by_session_id(session_id)
+            if index is not None:
+                s = self._history_sessions[index]
+                if release_messages_only:
+                    if s.get("messages"):
+                        s["messages"] = []
+                        # 🛡️ 释放态标记：_do_save / flush_async 的空消息守卫据此
+                        # 区分「内存已释放、无数据可写」与「显式清空、就是要写空」。
+                        # 由 _build_session_record 重建记录时自然清除。
+                        s["_messages_released"] = True
+                else:
+                    self._history_sessions.pop(index)
+                    self._index_remove(session_id)
+                    self._mark_cache_dirty()
+                return True
         return False
 
     def release_messages_except(self, active_session_ids: set, extra_skip: "set | None" = None) -> int:
@@ -2134,11 +2159,11 @@ class HistoryManager:
                 if self.find_index_by_session_id(existing_session_id) is not None:
                     # 更新已存在的会话，移动到列表开头以保持与 SQLite ORDER BY updated_at DESC 一致
                     with self._history_lock:
-                        for i, s in enumerate(self._history_sessions):
-                            if s.get("session_id") == existing_session_id:
-                                self._history_sessions.pop(i)
-                                break
+                        index = self.find_index_by_session_id(existing_session_id)
+                        if index is not None:
+                            self._history_sessions.pop(index)
                         self._history_sessions.insert(0, session)
+                        self._history_by_id[existing_session_id] = session
                     self._mark_cache_dirty()
                     self._schedule_save(existing_session_id)
                     logger.info(f"[HistoryManager] 更新已存在的会话: {existing_session_id}")
@@ -2164,7 +2189,12 @@ class HistoryManager:
                     # 添加到内存缓存顶部
                     with self._history_lock:
                         self._history_sessions.insert(0, session)
-                        self._history_sessions = self._history_sessions[: self._history_limit]
+                        self._history_by_id[session["session_id"]] = session
+                        evicted = self._history_sessions[self._history_limit:]
+                        if evicted:
+                            for s in evicted:
+                                self._index_remove(s.get("session_id"))
+                            self._history_sessions = self._history_sessions[: self._history_limit]
                     self._mark_cache_dirty()
                     self._schedule_save(session["session_id"])
                     logger.info(f"[HistoryManager] 导入新会话: {session['session_id']}")
@@ -2173,7 +2203,12 @@ class HistoryManager:
                 session["session_id"] = uuid.uuid4().hex[:8]
                 with self._history_lock:
                     self._history_sessions.insert(0, session)
-                    self._history_sessions = self._history_sessions[: self._history_limit]
+                    self._history_by_id[session["session_id"]] = session
+                    evicted = self._history_sessions[self._history_limit:]
+                    if evicted:
+                        for s in evicted:
+                            self._index_remove(s.get("session_id"))
+                        self._history_sessions = self._history_sessions[: self._history_limit]
                 self._mark_cache_dirty()
                 self._schedule_save(session["session_id"])
 
@@ -2370,8 +2405,8 @@ class HistoryManager:
         """只读历史元数据，None 表示当前对话尚未进入历史。"""
         self._ensure_history_loaded()
         with self._history_lock:
-            index = self.find_index_by_session_id(session_id)
-            return None if index is None else bool(self._history_sessions[index].get("pinned"))
+            record = self._history_by_id.get(session_id)
+            return None if record is None else bool(record.get("pinned"))
 
     def set_session_pinned(self, session_id: str, pinned: bool) -> bool:
         """设置会话置顶标记（改内存 + 持久化 pinned 列，不动消息）
@@ -2380,10 +2415,10 @@ class HistoryManager:
             True=成功；False=会话不存在
         """
         self._ensure_history_loaded()
-        idx = self.find_index_by_session_id(session_id)
-        if idx is None:
+        with self._history_lock:
+            record = self._history_by_id.get(session_id)
+        if record is None:
             return False
-        record = self._history_sessions[idx]
         if bool(record.get("pinned", False)) == bool(pinned):
             return True  # 幂等：状态未变不写盘
         record["pinned"] = bool(pinned)
@@ -2421,19 +2456,25 @@ class HistoryManager:
         return sorted(projects)
 
     def find_index_by_session_id(self, session_id: str) -> Optional[int]:
-        """根据 session_id 查找索引（仅供展示/判定，写入请用 update_session_by_id）"""
+        """根据 session_id 查找索引（仅供展示/判定，写入请用 update_session_by_id）
+
+        dict 索引命中后用 is 比对列表元素定位，避免按值相等误命中（O(n) 但只比引用）。
+        """
         if not session_id:
             return None
         with self._history_lock:
+            record = self._history_by_id.get(session_id)
+            if record is None:
+                return None
             for i, session in enumerate(self._history_sessions):
-                if session.get("session_id") == session_id:
+                if session is record:
                     return i
         return None
 
     def peek_session_record(self, session_id: str) -> Optional[Dict]:
         """读取内存索引，可含完整消息；缺失时不补读正文。"""
         with self._history_lock:
-            record = next((s for s in self._history_sessions if s.get("session_id") == session_id), None)
+            record = self._history_by_id.get(session_id)
             if record and session_id in self._streaming_ids:
                 # 流式期间库内片段比内存索引新，禁止快速打开路径返回上一次完整快照。
                 return {**record, "messages": []}
@@ -3069,11 +3110,7 @@ class HistoryManager:
         # 1) 锁内取目标记录引用。只读其元数据（title/project/team_*），
         #    构造期间即使主线程把它替换掉，旧 dict 内容也不会被改写。
         with self._history_lock:
-            existing = None
-            for s in self._history_sessions:
-                if s.get("session_id") == session_id:
-                    existing = s
-                    break
+            existing = self._history_by_id.get(session_id)
         if existing is None:
             return False
 
@@ -3118,21 +3155,19 @@ class HistoryManager:
         # 2) 锁内按 id 重新定位并替换（移动到列表头，保持与 SQLite
         #    ORDER BY updated_at DESC 一致）。期间不会有别的线程插入导致错位。
         with self._history_lock:
-            replaced = False
-            for i, s in enumerate(self._history_sessions):
-                if s.get("session_id") == session_id:
-                    # 构建期间标题可能被并发更新（异步标题提交 / 重命名）：
-                    # 以列表里当前记录的标题为准，别用构建时的旧快照覆盖新标题。
-                    if "title" in s:
-                        updated["title"] = s.get("title")
-                    updated["user_edited_title"] = bool(s.get("user_edited_title"))
-                    self._history_sessions.pop(i)
-                    self._history_sessions.insert(0, updated)
-                    replaced = True
-                    break
-            if not replaced:
-                # 构造期间被移除（归档/删除/历史重载）：写回内存，避免静默丢失
-                self._history_sessions.insert(0, updated)
+            index = self.find_index_by_session_id(session_id)
+            if index is not None:
+                s = self._history_sessions[index]
+                # 构建期间标题可能被并发更新（异步标题提交 / 重命名）：
+                # 以列表里当前记录的标题为准，别用构建时的旧快照覆盖新标题。
+                if "title" in s:
+                    updated["title"] = s.get("title")
+                updated["user_edited_title"] = bool(s.get("user_edited_title"))
+                self._history_sessions.pop(index)
+            # 未命中（构造期间被移除）时写回内存，避免静默丢失；命中时移动到列表头
+            # 以保持与 SQLite ORDER BY updated_at DESC 一致。
+            self._history_sessions.insert(0, updated)
+            self._history_by_id[session_id] = updated
         self._mark_cache_dirty()
         self._schedule_save(session_id)
         return True
