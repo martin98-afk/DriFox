@@ -500,6 +500,12 @@ def test_provider_page_frontend_contracts():
         "sortDesc",
     ):
         assert token in mjs
+    # 整行可点选中，Ctrl/Cmd 加减选、Shift 连选
+    assert "selectModelRow" in mjs
+    assert "e.ctrlKey || e.metaKey" in mjs
+    assert "e.shiftKey" in mjs
+    assert "anchorModel" in mjs
+    assert "cursor: pointer;" in mstyle
     assert "__setModelWorkspace" not in mjs
     assert "max-height: 300px" not in mstyle
     assert "mw-panes" not in mjs and "mw-panes" not in mstyle

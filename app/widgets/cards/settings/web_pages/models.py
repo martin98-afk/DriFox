@@ -153,6 +153,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     gap: 8px;
     min-height: 48px;
     padding: 5px 12px;
+    cursor: pointer;
     transition: background .15s cubic-bezier(.33, 1, .68, 1);
 }
 .model-row + .model-row { border-top: 1px solid var(--border); }
@@ -454,6 +455,8 @@ function makeModels(row) {
     let sortKey = '';
     let sortDesc = false;
     let timer = null;
+    let anchorModel = null;
+    let selectStamp = 0;
 
     const toolbar = el('div', 'models-toolbar');
     const search = el('div', 'plugins-search');
@@ -542,6 +545,7 @@ function makeModels(row) {
     clearSel.type = 'button';
     clearSel.addEventListener('click', () => {
         for (const r of box.querySelectorAll('.model-row')) r.dataset.selected = 'false';
+        anchorModel = null;
         updateBatchBar();
     });
     batchBar.appendChild(clearSel);
@@ -620,6 +624,37 @@ function makeModels(row) {
         return out;
     };
 
+    // 行选择：整行可点；Ctrl/Cmd 加减选，Shift 从上次点击行连选
+    const selectModelRow = (line, e) => {
+        selectStamp = Date.now();
+        const rows = [...list.querySelectorAll('.model-row')];
+        const idx = rows.indexOf(line);
+        if (idx < 0) return;
+        const multi = !!(e && (e.ctrlKey || e.metaKey));
+        const range = !!(e && e.shiftKey);
+        if (range && anchorModel) {
+            const anchorIdx = rows.findIndex(r => r.dataset.model === anchorModel);
+            if (anchorIdx >= 0) {
+                const lo = Math.min(anchorIdx, idx);
+                const hi = Math.max(anchorIdx, idx);
+                if (!multi) for (const r of rows) r.dataset.selected = 'false';
+                for (let i = lo; i <= hi; i++) rows[i].dataset.selected = 'true';
+                updateBatchBar();
+                return;
+            }
+        }
+        if (multi) {
+            line.dataset.selected = line.dataset.selected === 'true' ? 'false' : 'true';
+        } else {
+            const wasSelected = line.dataset.selected === 'true';
+            const selected = rows.filter(r => r.dataset.selected === 'true').length;
+            for (const r of rows) r.dataset.selected = 'false';
+            if (!(wasSelected && selected === 1)) line.dataset.selected = 'true';
+        }
+        anchorModel = line.dataset.model;
+        updateBatchBar();
+    };
+
     const render = () => {
         const rows = visible();
         list.textContent = '';
@@ -630,6 +665,7 @@ function makeModels(row) {
             headCheck.addEventListener('click', () => {
                 // 已全选则全部取消（反选）；半选或未选则全选
                 const next = headCheck.dataset.checked !== 'true';
+                anchorModel = null;
                 for (const r of box.querySelectorAll('.model-row')) {
                     r.dataset.selected = next ? 'true' : 'false';
                 }
@@ -670,14 +706,24 @@ function makeModels(row) {
             line.dataset.enabled = item.enabled ? 'true' : 'false';
             line.dataset.selected = 'false';
 
-            const check = el('span', 'model-check');
-            check.addEventListener('click', (e) => {
-                e.stopPropagation();
-                const next = line.dataset.selected !== 'true';
-                line.dataset.selected = next ? 'true' : 'false';
-                updateBatchBar();
+            line.addEventListener('click', (e) => {
+                // 行内开关/能力按钮各自处理，不触发选中
+                const target = e.target;
+                if (target && target.closest && target.closest('button, input, textarea, select, a')) return;
+                selectModelRow(line, e);
             });
-            line.appendChild(check);
+            line.addEventListener('mousedown', (e) => {
+                // Shift/Ctrl 点击时不让浏览器拉出文本选区
+                if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault();
+            });
+            line.addEventListener('contextmenu', (e) => {
+                // macOS 上 Ctrl+点击走 contextmenu 而非 click：同样按加减选处理
+                if (!e.ctrlKey) return;
+                e.preventDefault();
+                if (Date.now() - selectStamp < 400) return;
+                selectModelRow(line, e);
+            });
+            line.appendChild(el('span', 'model-check'));
 
             const text = el('div', 'model-text');
             const line1 = el('div', 'model-line');
