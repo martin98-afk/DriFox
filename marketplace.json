@@ -421,7 +421,7 @@
         },
         {
             "name": "system-core",
-            "description": "DriFox 内置核心工具：文件读写（read/write/edit/grep/glob）、终端执行（bash）、待办（todowrite/todoread）与任务列表卡片面板、/todos 命令",
+            "description": "DriFox 内置核心工具：文件读写（read/write/edit/grep/glob）、终端执行（bash）、待办（todowrite/todoread）与任务列表卡片面板、/todos 命令与源码版后台自测（/selftest、ui_selftest）",
             "version": "1.0.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
