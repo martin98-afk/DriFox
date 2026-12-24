@@ -500,15 +500,166 @@ def test_provider_page_frontend_contracts():
         "sortDesc",
     ):
         assert token in mjs
-    # 整行可点选中，Ctrl/Cmd 加减选、Shift 连选
+    # 整行可点即切换勾选（非互斥），Shift 范围勾选
     assert "selectModelRow" in mjs
-    assert "e.ctrlKey || e.metaKey" in mjs
+    assert "line.dataset.selected = line.dataset.selected === 'true' ? 'false' : 'true';" in mjs
+    assert "const multi = !!" not in mjs
+    assert "rows) r.dataset.selected = 'false';" not in mjs
     assert "e.shiftKey" in mjs
     assert "anchorModel" in mjs
     assert "cursor: pointer;" in mstyle
     assert "__setModelWorkspace" not in mjs
     assert "max-height: 300px" not in mstyle
     assert "mw-panes" not in mjs and "mw-panes" not in mstyle
+
+
+_MODEL_SELECTION_JS_HARNESS = r"""
+function makeStub(tag) {
+    const node = {
+        tag: tag.toUpperCase(), cls: '', children: [], dataset: {}, style: {}, attrs: {},
+        listeners: {}, _text: '', value: '', title: '', hidden: false, parent: null,
+    };
+    Object.defineProperty(node, 'childNodes', {
+        get() { return node.children; },
+    });
+    Object.defineProperty(node, 'textContent', {
+        get() { return node._text; },
+        set(v) { node._text = String(v); node.children = []; },
+    });
+    Object.defineProperty(node, 'className', {
+        get() { return node.cls; },
+        set(v) { node.cls = v || ''; },
+    });
+    node.classList = {
+        add(c) { if (!node.cls.split(' ').includes(c)) node.cls = (node.cls + ' ' + c).trim(); },
+        contains(c) { return node.cls.split(' ').includes(c); },
+    };
+    Object.defineProperty(node, 'innerHTML', { get: () => '', set: () => {} });
+    node.appendChild = c => { node.children.push(c); c.parent = node; return c; };
+    node.setAttribute = (k, v) => { node.attrs[k] = String(v); };
+    node.getAttribute = k => (k in node.attrs ? node.attrs[k] : null);
+    node.addEventListener = (ev, fn) => { (node.listeners[ev] || (node.listeners[ev] = [])).push(fn); };
+    node.querySelectorAll = sel => {
+        const parts = sel.trim().split(/\s+/);
+        const matches = (c, part) => {
+            const m = part.match(/^([^\[]*)(?:\[([^=\]]+)="([^"]*)"\])?$/);
+            if (!m) return false;
+            const cls = m[1];
+            const clsOk = !cls ? true : cls.startsWith('.')
+                ? c.cls.split(' ').includes(cls.slice(1))
+                : c.tag === cls.toUpperCase();
+            return clsOk && (!m[2] || c.dataset[m[2].slice(5)] === m[3]);
+        };
+        let cur = [node];
+        for (const part of parts) {
+            const next = [];
+            for (const root of cur) {
+                const visit = n => {
+                    for (const c of n.children) {
+                        if (matches(c, part)) next.push(c);
+                        visit(c);
+                    }
+                };
+                visit(root);
+            }
+            cur = next;
+        }
+        return cur;
+    };
+    node.querySelector = sel => node.querySelectorAll(sel)[0] || null;
+    node.closest = sel => {
+        const tags = sel.split(',').map(s => s.trim().toUpperCase());
+        let cur = node;
+        while (cur) {
+            if (tags.includes(cur.tag) || (sel.startsWith('.') && cur.classList.contains(sel.slice(1)))) return cur;
+            cur = cur.parent || null;
+        }
+        return null;
+    };
+    node.fire = (ev, extra = {}) => {
+        const e = { target: node, preventDefault() {}, ...extra };
+        for (const fn of node.listeners[ev] || []) fn(e);
+    };
+    return node;
+}
+
+global.window = global;
+global.document = { createElement: makeStub, querySelector: () => null, addEventListener() {}, removeEventListener() {} };
+global.SEARCH_ICON = '';
+const bridge = { calls: [], invoke(a) { this.calls.push(a); }, setValue() {} };
+function el(tag, cls, text) {
+    const n = makeStub(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+}
+function makeSwitch(row) { const b = el('button', 'switch'); b.dataset.key = row.key; return b; }
+function registerPage() {}
+function fitAll() {}
+function reportHeight() {}
+
+__MODELS_SCRIPT__
+
+const box = makeModels({
+    key: 'pe_models',
+    items: [
+        { name: 'm1', enabled: true, prices: {} },
+        { name: 'm2', enabled: true, prices: {} },
+        { name: 'm3', enabled: true, prices: {} },
+        { name: 'm4', enabled: true, prices: {} },
+    ],
+    batch_actions: [{ label: '启用所选', action: 'pe:model:batch:enable' }],
+});
+const rows = () => box.querySelectorAll('.model-row');
+const selected = () => rows().filter(r => r.dataset.selected === 'true').map(r => r.dataset.model);
+const cell = r => r.children.find(c => c.cls && c.cls.includes('model-text'));
+
+// 普通连续点击多行：全部保持选中，再点一次取消该行
+rows()[0].fire('click', { target: cell(rows()[0]) });
+rows()[1].fire('click');
+rows()[2].fire('click');
+if (JSON.stringify(selected()) !== JSON.stringify(['m1', 'm2', 'm3'])) {
+    throw new Error('plain clicks must accumulate: ' + JSON.stringify(selected()));
+}
+rows()[1].fire('click');
+if (JSON.stringify(selected()) !== JSON.stringify(['m1', 'm3'])) {
+    throw new Error('second click must toggle off only that row: ' + JSON.stringify(selected()));
+}
+// Shift 范围：追加勾上区间且不清已有选择
+rows()[0].fire('click', { shiftKey: true });
+if (JSON.stringify(selected()) !== JSON.stringify(['m1', 'm2', 'm3'])) {
+    throw new Error('shift range must add range without dropping m3: ' + JSON.stringify(selected()));
+}
+// 批量栏按钮带全部选中项
+box.querySelectorAll('.models-batch-bar button')
+    .find(b => b.textContent === '启用所选').fire('click');
+if (bridge.calls.length !== 1 || bridge.calls[0] !== 'pe:model:batch:enable:["m1","m2","m3"]') {
+    throw new Error('batch invoke mismatch: ' + JSON.stringify(bridge.calls));
+}
+console.log(JSON.stringify({ ok: true, selected: selected() }));
+"""
+
+
+def test_provider_model_selection_is_not_mutually_exclusive(tmp_path):
+    import shutil
+    import subprocess
+
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node:
+        pytest.skip("node 不可用")
+    from app.widgets.cards.settings.web_pages import models
+
+    f = tmp_path / "model_selection_harness.js"
+    f.write_text(
+        _MODEL_SELECTION_JS_HARNESS.replace("__MODELS_SCRIPT__", models.SCRIPT),
+        encoding="utf-8",
+    )
+    r = subprocess.run(
+        [node, str(f)], capture_output=True, encoding="utf-8", errors="replace", timeout=30
+    )
+    assert r.returncode == 0, r.stderr[:1200]
+
+
 
 
 def test_system_web_drag_sort_shared_by_start_page_and_models():

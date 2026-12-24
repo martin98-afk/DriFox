@@ -624,33 +624,23 @@ function makeModels(row) {
         return out;
     };
 
-    // 行选择：整行可点；Ctrl/Cmd 加减选，Shift 从上次点击行连选
+    // 行选择：普通点击即切换勾选（非互斥）；Shift 从上次点击行起范围勾选
     const selectModelRow = (line, e) => {
         selectStamp = Date.now();
         const rows = [...list.querySelectorAll('.model-row')];
         const idx = rows.indexOf(line);
         if (idx < 0) return;
-        const multi = !!(e && (e.ctrlKey || e.metaKey));
-        const range = !!(e && e.shiftKey);
-        if (range && anchorModel) {
+        if (e && e.shiftKey && anchorModel) {
             const anchorIdx = rows.findIndex(r => r.dataset.model === anchorModel);
             if (anchorIdx >= 0) {
                 const lo = Math.min(anchorIdx, idx);
                 const hi = Math.max(anchorIdx, idx);
-                if (!multi) for (const r of rows) r.dataset.selected = 'false';
                 for (let i = lo; i <= hi; i++) rows[i].dataset.selected = 'true';
                 updateBatchBar();
                 return;
             }
         }
-        if (multi) {
-            line.dataset.selected = line.dataset.selected === 'true' ? 'false' : 'true';
-        } else {
-            const wasSelected = line.dataset.selected === 'true';
-            const selected = rows.filter(r => r.dataset.selected === 'true').length;
-            for (const r of rows) r.dataset.selected = 'false';
-            if (!(wasSelected && selected === 1)) line.dataset.selected = 'true';
-        }
+        line.dataset.selected = line.dataset.selected === 'true' ? 'false' : 'true';
         anchorModel = line.dataset.model;
         updateBatchBar();
     };
@@ -663,10 +653,10 @@ function makeModels(row) {
             const headCheck = el('span', 'model-head-check');
             headCheck.dataset.checked = 'false';
             headCheck.addEventListener('click', () => {
-                // 已全选则全部取消（反选）；半选或未选则全选
+                // 已全选则全部取消；半选或未选则全选（普通点击已自带非互斥勾选，不再切换）
                 const next = headCheck.dataset.checked !== 'true';
                 anchorModel = null;
-                for (const r of box.querySelectorAll('.model-row')) {
+                for (const r of list.querySelectorAll('.model-row')) {
                     r.dataset.selected = next ? 'true' : 'false';
                 }
                 updateBatchBar();
@@ -717,7 +707,7 @@ function makeModels(row) {
                 if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault();
             });
             line.addEventListener('contextmenu', (e) => {
-                // macOS 上 Ctrl+点击走 contextmenu 而非 click：同样按加减选处理
+                // macOS 上 Ctrl+点击走 contextmenu 而非 click：同样切换勾选
                 if (!e.ctrlKey) return;
                 e.preventDefault();
                 if (Date.now() - selectStamp < 400) return;
