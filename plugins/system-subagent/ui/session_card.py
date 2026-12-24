@@ -216,8 +216,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._bound_session_id = ""
         self._last_log_count = 0
         self._result_appended = False
-        # 当前页面是空态页（无 #mainContent / 无 window._appendLogs）：
-        # 后续日志到齐只能全量重建，增量 JS 在空态页上静默失败。
+        # 当前页面是空态页（无日志内容）：
+        # 后续日志到齐只能全量重建（增量路径在空态页上无目标容器）。
         self._empty_page = False
         self._poll_timer: Optional[QTimer] = None
         # 懒创建：构造不建 WebView（隐藏互斥后硬释放，renderer 是进程级开销）
@@ -648,7 +648,7 @@ class SubAgentSessionCard(BaseSettingsCard):
 
             if self._empty_page:
                 # 追问新轮次刚派发时日志为空 → 空态页；轮询首次拿到日志/终态必须
-                # 全量重建（空态页无 _appendLogs），否则页面永远停在「暂无会话日志」。
+                # 全量重建，否则页面永远停在「暂无会话日志」。
                 self._summary = summary
                 self._update_summary_bar()
                 if logs or status not in _ACTIVE_STATUSES:
@@ -1297,26 +1297,6 @@ class SubAgentSessionCard(BaseSettingsCard):
         }});
     }});
 
-    // ── 增量追加日志（供 Python 端 _apply_update 调用）──
-    window._appendLogs = function(navHtml, contentHtml, totalCount) {{
-        // 追加导览项
-        document.querySelector('.sidebar-nav').insertAdjacentHTML('beforeend', navHtml);
-        // 追加内容区
-        document.getElementById('mainContent').insertAdjacentHTML('beforeend', contentHtml);
-        // 更新计数
-        var countEl = document.querySelector('.sidebar-title .count');
-        if (countEl) countEl.textContent = totalCount;
-        // 新导航项绑定点击事件
-        document.querySelectorAll('.nav-item:not([data-bound])').forEach(function(item) {{
-            item.dataset.bound = '1';
-            item.addEventListener('click', function(e) {{
-                e.preventDefault();
-                var tid = this.getAttribute('data-target');
-                if (tid) window._scrollTo(tid);
-            }});
-        }});
-    }};
-
     function scrollTo(targetId) {{
         var target = document.getElementById(targetId);
         if (target) {{
@@ -1327,7 +1307,6 @@ class SubAgentSessionCard(BaseSettingsCard):
         }}
         setActive(targetId);
     }}
-    window._scrollTo = scrollTo;  // 暴露给 _appendLogs 新追加的导航项
 
     // 点击导览项 → 滚动到对应内容区
     navItems.forEach(function(item) {{

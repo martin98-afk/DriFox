@@ -373,7 +373,6 @@ class ConsoleMonitorPage(QObject):
     contentReady = pyqtSignal()
     skeletonScriptFailed = pyqtSignal(str)
     toolBodyRequested = pyqtSignal(str)  # tool_call_id：懒注入块展开时请求 body 内容
-    subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
     saveFileRequested = pyqtSignal(str, str)  # code, lang
     chartExpandRequested = pyqtSignal(str, str)  # (chart_type, payload_b64) — echarts/mermaid/svg/html 放大查看
     saveChartPngRequested = pyqtSignal(str, str)  # (name_b64, png_b64) — 图表 PNG 导出回传
@@ -631,14 +630,6 @@ class ConsoleMonitorPage(QObject):
                     _defer_emit(self, lambda t=_tool_body_id: self.toolBodyRequested.emit(t))
                 except Exception:
                     pass
-            elif "subagent_log:" in msg:
-                # 处理子智能体日志查看请求
-                try:
-                    task_ids = msg.split("subagent_log:", 1)[1]
-                    # [T43] 延迟派发（族⑤）
-                    _defer_emit(self, lambda t=task_ids: self.subAgentLogRequested.emit(t))
-                except Exception:
-                    pass
             elif "save_file:" in msg:
                 # 处理保存文件请求
                 try:
@@ -834,7 +825,6 @@ class CodeWebViewer(ServoView):
     groupToggleRequested = pyqtSignal()
     codeActionRequested = pyqtSignal(str, str)
     contextActionRequested = pyqtSignal(str, str)
-    subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
     saveFileRequested = pyqtSignal(str, str)  # code, lang
     chartExpandRequested = pyqtSignal(str, str)  # (chart_type, payload_b64) — 图表放大查看
     saveChartPngRequested = pyqtSignal(str, str)  # (name_b64, png_b64) — 图表 PNG 导出回传
@@ -1199,7 +1189,6 @@ class CodeWebViewer(ServoView):
             UIEventBus.get_instance().subscribe(EV_CARD_VISIBILITY_CHANGED, self._on_welcome_panel_visibility)
         self._page.skeletonScriptFailed.connect(self._retry_skeleton_inline)
         self._page.toolBodyRequested.connect(self._serve_tool_body)
-        self._page.subAgentLogRequested.connect(self.subAgentLogRequested)
         self._page.saveFileRequested.connect(self.saveFileRequested)
         self._page.chartExpandRequested.connect(self.chartExpandRequested)
         self._page.saveChartPngRequested.connect(self.saveChartPngRequested)
@@ -8809,11 +8798,6 @@ class CodeWebViewer(ServoView):
                     _reply(null);
                 }});
 
-                // 子代理日志查看请求函数
-                window._requestSubAgentLog = function(taskIds) {{
-                    console.log('pywebview_action:subagent_log:' + taskIds);
-                }};
-
                 // ===== 用户滚动跟踪：判断用户是否主动滚动卡片内部内容 =====
                 // 🐛 修复：当卡片内容超出 MAX_HEIGHT 时，body 出现内部滚动条。
                 // 初始状态 scrollTop=0 导致 wasAtBottom 判断失败，auto-scroll 不触发。
@@ -13546,8 +13530,6 @@ class CodeWebViewer(ServoView):
             if hasattr(self._page, "contentReady"):
                 self._page.contentReady.disconnect()
                 self._page.skeletonScriptFailed.disconnect()
-            if hasattr(self._page, "subAgentLogRequested"):
-                self._page.subAgentLogRequested.disconnect()
             if hasattr(self._page, "saveFileRequested"):
                 self._page.saveFileRequested.disconnect()
         except Exception:

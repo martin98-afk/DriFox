@@ -1224,7 +1224,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     insertResponse = pyqtSignal(str)
     createResponse = pyqtSignal(str)
     contextActionRequested = pyqtSignal(str, str)
-    skillExecutionRequested = pyqtSignal(str, dict)
     # AI 审核结果桥接（后台线程 → 主线程）：tool_call_id, result(dict|None), error
     _approval_review_ready = pyqtSignal(str, object, str)
     # 上下文占用快照后台化桥接（A 优化）：快照线程池 → 主线程画圆环
@@ -1237,8 +1236,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     _interrupt_complete = pyqtSignal(object, object)  # 中断完成后主线程回调
     # [PERF] 图片附件后台编码完成回主线程：上下文打包 dict（含 user_content）
     _deferred_send_ready = pyqtSignal(object)
-    userInterventionRequested = pyqtSignal(dict)
-    executionResultProduced = pyqtSignal(str)
     toolStartUiSyncRequested = pyqtSignal(str, str, object, str)
     ai_state_changed = pyqtSignal(str)
     # models.dev 动态模型数据后台刷新完成（后台线程 → 主线程）

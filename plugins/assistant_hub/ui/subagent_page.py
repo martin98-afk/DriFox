@@ -144,7 +144,6 @@ class _Row(QFrame):
 
     editRequested = pyqtSignal(str)
     deleteRequested = pyqtSignal(str)
-    runRequested = pyqtSignal(str)
 
     def __init__(self, store, core, sa, parent=None):
         super().__init__(parent)

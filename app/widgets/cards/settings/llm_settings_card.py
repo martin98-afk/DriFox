@@ -274,7 +274,6 @@ class _McpListBridge(QObject):
 
     showAddCard = pyqtSignal()
     showEditCard = pyqtSignal(str, dict)
-    serversChanged = pyqtSignal()
 
     # 后台线程 → 主线程桥接
     _hotConnectResult = pyqtSignal(str, bool, str)

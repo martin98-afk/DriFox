@@ -2434,7 +2434,6 @@ class TabPanel(QWidget):
     tabSwitchSessionRequested = pyqtSignal(int)  # 切换会话（跳转 Tab + 打开历史会话）Tab 索引
     newTabRequested = pyqtSignal()  # 新建 Tab
     newTempTabRequested = pyqtSignal()  # 新建临时对话页（页内会话不落盘、不进历史）
-    tabsReordered = pyqtSignal(list)  # 拖拽排序后新顺序（索引列表）
     sidebarToggled = pyqtSignal(bool)  # 侧边栏收起(true)/展开(false)
     teamMembersChanged = pyqtSignal()  # 成员变化或抽屉显隐切换
     teamCloseRequested = pyqtSignal(str)  # 关闭整个团队（传 team_id）

@@ -1572,11 +1572,6 @@ window.__setModelMeta = function (name, meta, badges) {
         box.__setModelMeta(name, meta, badges || []);
     }
 };
-// 兼容旧调用（旧组件/测试若触发 __setModels 只更新已绑定列表，保留服务模型与发现状态）
-window.__setModels = function (items) {
-    const box = document.querySelector(".models");
-    if (box && box.__setItems) box.__setItems(items || []);
-};
 // 保存前把所有防抖中的高级参数立即落盘，再回执 Python 继续保存供应商
 window.__flushModelAdv = function (token) {
     const box = document.querySelector(".models");

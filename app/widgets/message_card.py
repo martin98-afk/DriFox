@@ -590,7 +590,6 @@ class MessageCard(SimpleCardWidget):
     optionSelected = pyqtSignal(dict)
     interventionRequested = pyqtSignal(dict)
     openFileRequested = pyqtSignal(str, str)  # (path, tool_call_id) — 工具卡路径点击 → 宿主打开
-    subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
     branchRequested = pyqtSignal(int, int)  # round_index, message_index — 用户点击页脚「分支」按钮时触发
     retryRequested = pyqtSignal()  # 报错卡片「重试」→ 宿主发送继续任务
     saveFileRequested = pyqtSignal(str, str)  # code, lang
@@ -4709,7 +4708,6 @@ class MessageCard(SimpleCardWidget):
             v.groupHeightChanged.connect(self._apply_group_height)
         v.groupToggleRequested.connect(self.groupToggleRequested)
         v.openFileRequested.connect(self.openFileRequested)
-        v.subAgentLogRequested.connect(self.subAgentLogRequested)
         v.saveFileRequested.connect(self.saveFileRequested)
         v.chartExpandRequested.connect(self._on_chart_expand)
         v.saveChartPngRequested.connect(self._on_save_chart_png)
@@ -4733,7 +4731,6 @@ class MessageCard(SimpleCardWidget):
             (v.groupHeightChanged, self._apply_group_height),
             (v.groupToggleRequested, self.groupToggleRequested),
             (v.openFileRequested, self.openFileRequested),
-            (v.subAgentLogRequested, self.subAgentLogRequested),
             (v.saveFileRequested, self.saveFileRequested),
             (v.chartExpandRequested, self._on_chart_expand),
             (v.saveChartPngRequested, self._on_save_chart_png),
@@ -7263,7 +7260,6 @@ class MessageCard(SimpleCardWidget):
             self.contextActionRequested,
             self.optionSelected,
             self.interventionRequested,
-            self.subAgentLogRequested,
             self.saveFileRequested,
             self.lazyRenderCompleted,
             self.modelLabelClicked,

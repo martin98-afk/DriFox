@@ -1130,7 +1130,6 @@ class MCPServerRow(CardWidget):
 class MCPListSettingCard(ExpandSettingCard):
     """MCP Server 管理设置卡片"""
 
-    serversChanged = pyqtSignal()
     showAddCard = pyqtSignal()
     showEditCard = pyqtSignal(str, dict)
 

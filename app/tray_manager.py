@@ -94,8 +94,6 @@ _TRAY_TOGGLE_DEBOUNCE_MS = 500
 class TrayManager(QObject):
     """全局唯一托盘图标管理器，管理所有聊天窗口的托盘行为"""
 
-    # 信号：当窗口数量变为0时发出
-    allWindowsClosed = pyqtSignal()
     _chat_notification_activated = pyqtSignal(str, str, object)
 
     _instance = None

@@ -279,8 +279,6 @@ class ChatBackend(QObject):
     session_event = pyqtSignal(str, str, dict)
     session_deleted = pyqtSignal(int)  # index
 
-    # 消息相关
-    message_received = pyqtSignal(dict)  # 新消息
     # 内部信号：hook 回调添加消息后触发 UI 刷新（跨线程安全）
     _hook_messages_updated = pyqtSignal()
     _deferred_runner_terminal = pyqtSignal(str, str, object, str)
