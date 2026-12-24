@@ -137,7 +137,7 @@ _CARD_SLOT_CHROME_EXTRA = 4
 #   再加 6px 滞回区 → 展开线 192 > 187，用户从折叠态拉到"正常宽度"187px
 #   仍判定为折叠态（截图 bug：左栏文字齐全但 tab 还是图标胶囊）。
 #   现取 150：content 150 时标题已明显被压缩（约 11 个中文字以内），
-#   低于它折叠合理；而默认 187 距折叠线有 37px 余量，手感自然。
+#   低于它折叠合理；而默认 304 距折叠线有 154px 余量，手感自然。
 _EXPANDED_MIN_CONTENT_WIDTH = 150
 
 # ── frame 域展开最小宽度（px，frame 宽）──
@@ -145,8 +145,8 @@ _EXPANDED_MIN_CONTENT_WIDTH = 150
 _EXPANDED_MIN_FRAME_WIDTH = _EXPANDED_MIN_CONTENT_WIDTH + _FRAME_PADDING_X
 
 # ── 侧边栏固定默认宽度（px，content 宽）──
-# macOS 的宽栏容纳品牌和横排页签。
-_DEFAULT_PANEL_WIDTH = 304 if platform.system() == "Darwin" else 187
+# 全平台统一 304：macOS 的宽栏容纳品牌和横排页签，Windows 保持一致。
+_DEFAULT_PANEL_WIDTH = 304
 
 # ── 挤压折叠后自动展开的窗口增长阈值（px）──
 # 窗口 resize 挤压折叠后，需比折叠时窗口总宽再宽出该值才自动展开，
