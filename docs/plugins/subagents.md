@@ -19,7 +19,7 @@
 
 ## 查找预设和控制线程
 
-知道预设的 ID 或显示名时，用 `subagent_list(query="故障审阅员")` 搜索完整目录。也可以查职责中的关键词。精确名称优先，结果中的 `id` 可直接传给 `subagent`。浏览时每页最多六条，`total` 表示全部匹配数。沿用原查询，把 `next_offset` 传为下一次的 `offset`，直到返回空值。长职责只展示摘要，匹配使用完整职责。
+知道预设的 ID 或显示名时，用 `subagent_list(query="故障审阅员")` 搜索完整目录。也可以查职责中的关键词。精确名称优先，结果中的 `id` 可直接传给 `subagent`。浏览时默认每页六条，上限 20 条（超出自动截断），`total` 表示全部匹配数。沿用原查询，把 `next_offset` 传为下一次的 `offset`，直到返回空值。长职责只展示摘要，匹配使用完整职责。
 
 派发后用 `subagent_thread(action="send", thread_id=…, message=…)` 给运行中的任务补充说明或追问已完成的任务，用 `action="close"` 关闭实例。只读的批量查询仍用 `subagent_status`。
 

@@ -670,8 +670,9 @@ class ShortcutManagerCard(QWidget):
 
         # 搜索框
         try:
+            padding = getattr(self, "_search_padding", "4px 8px")
             self._search.setStyleSheet(
-                f"background: rgba(128,128,128,0.1); border-radius: 8px; padding: 4px 8px; color: {tc};"
+                f"background: rgba(128,128,128,0.1); border-radius: 8px; padding: {padding}; color: {tc};"
             )
         except RuntimeError:
             pass
@@ -739,7 +740,11 @@ class ShortcutManagerCard(QWidget):
         header = QWidget(self)
         header.setStyleSheet("background: transparent;")
         hly = QHBoxLayout(header)
-        hly.setContentsMargins(16, 12, 16, 4)
+        if self._embedded:
+            # 设置页上方已有宿主标题与间距，这里贴紧标题、左右对齐列表
+            hly.setContentsMargins(12, 0, 12, 4)
+        else:
+            hly.setContentsMargins(16, 12, 16, 4)
         hly.setSpacing(8)
 
         if self._embedded:
@@ -760,8 +765,10 @@ class ShortcutManagerCard(QWidget):
         self._search.setPlaceholderText("搜索命令…")
         self._search.setClearButtonEnabled(True)
         self._search.setFixedWidth(160)
+        self._search_padding = "2px 8px" if self._embedded else "4px 8px"
         self._search.setStyleSheet(
-            f"background: rgba(128,128,128,0.1); border-radius: 8px; padding: 4px 8px; color: {_text_color()};"
+            f"background: rgba(128,128,128,0.1); border-radius: 8px;"
+            f" padding: {self._search_padding}; color: {_text_color()};"
         )
         self._search.textChanged.connect(self._on_search)
         hly.addWidget(self._search)

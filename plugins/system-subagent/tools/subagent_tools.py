@@ -229,7 +229,8 @@ _LAUNCH_SCHEMA = {
 }
 
 
-_PAGE_LIMIT = 6
+_DEFAULT_LIMIT = 6
+_PAGE_LIMIT = 20
 _LIST_SCHEMA = {
     "type": "function",
     "function": {
@@ -240,21 +241,23 @@ _LIST_SCHEMA = {
             "properties": {
                 "query": {"type": "string", "description": "关键词，省略则浏览"},
                 "offset": {"type": "integer", "minimum": 0, "description": "上一页 next_offset"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": _PAGE_LIMIT},
+                "limit": {"type": "integer", "minimum": 1, "maximum": _PAGE_LIMIT,
+                          "description": f"单页条数，默认 {_DEFAULT_LIMIT}，超过上限自动截断"},
             },
         },
     },
 }
 
 
-def _list_impl(tool_ctx, query="", offset=0, limit=_PAGE_LIMIT):
+def _list_impl(tool_ctx, query="", offset=0, limit=_DEFAULT_LIMIT):
     manager = tool_ctx.get("sub_agent_manager")
     if manager is None:
         return ToolResult(False, error="子代理服务未就绪")
     if not isinstance(query, str) or type(offset) is not int or offset < 0:
         return ToolResult(False, error="query 须为文本，offset 须为非负整数")
-    if type(limit) is not int or not 1 <= limit <= _PAGE_LIMIT:
-        return ToolResult(False, error=f"limit 须为 1 到 {_PAGE_LIMIT} 的整数")
+    if type(limit) is not int or limit < 1:
+        return ToolResult(False, error="limit 须为正整数")
+    limit = min(limit, _PAGE_LIMIT)
 
     term = query.strip().casefold()
     matches = []

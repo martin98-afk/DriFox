@@ -985,6 +985,11 @@ def test_preset_discovery_searches_full_catalog_before_paging(manager):
         assert result["items"][0]["display_name"] == "故障审阅员"
     assert tools._list_impl(ctx, query="没有此预设").content["total"] == 0
     assert not tools._list_impl(ctx, offset=-1).success
+    assert len(tools._list_impl(ctx, limit=10).content["items"]) == 10
+    capped = tools._list_impl(ctx, limit=999).content
+    assert len(capped["items"]) == 20 and capped["next_offset"] == 20
+    assert not tools._list_impl(ctx, limit=0).success
+    assert not tools._list_impl(ctx, limit="6").success
 
     from importlib import import_module
     from app.core.context.pipeline import ContextPipeline
