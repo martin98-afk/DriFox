@@ -160,11 +160,9 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 /* 供应商卡片墙：搜索框不变，内容换为可过滤的模板网格 */
 .pr-wall-group { display: flex; flex-direction: column; gap: 8px; }
 .pr-wall-group + .pr-wall-group { margin-top: 4px; }
-.pr-wall-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.pr-wall-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .pr-wall-tile {
-    flex: 1 1 205px;
-    max-width: 300px;
-    min-width: 185px;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 9px;
@@ -178,6 +176,8 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     cursor: pointer;
     transition: border-color .15s, background .15s;
 }
+@media (max-width: 600px) { .pr-wall-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 420px) { .pr-wall-grid { grid-template-columns: minmax(0, 1fr); } }
 .pr-wall-tile:hover { border-color: var(--accent); background: var(--hover); }
 .pr-wall-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .pr-wall-tile.is-custom { border-style: dashed; background: transparent; }
