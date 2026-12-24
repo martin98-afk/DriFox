@@ -59,7 +59,11 @@ class ScrollFollowMixin:
                     scroll_bar.setValue(held)
             return
         # 滑块拖动、平滑滚动的后续拍、外部直接定位均应释放前一次重建的阅读位置。
-        if self.__dict__.get("_viewport_reading_anchor") and self._programmatic_scroll_depth <= 0:
+        if (
+            self.__dict__.get("_viewport_reading_anchor")
+            and self._programmatic_scroll_depth <= 0
+            and not self._has_recent_user_scroll_input()
+        ):
             self._forget_reading_offset()
         # 跳转锁**不**在 valueChanged 里解锁。
         #
@@ -138,7 +142,7 @@ class ScrollFollowMixin:
             and not self.__dict__.get("_thumb_dragging")
         ):
             try:
-                self._remember_reading_offset(None)
+                self._capture_scroll_reading_anchor(prefer_bottom=self._is_view_at_bottom())
             except (AttributeError, RuntimeError):
                 # 精简测试桩没有真实消息布局，不参与阅读锚点维护。
                 pass
@@ -709,8 +713,6 @@ class ScrollFollowMixin:
         600ms 覆盖平滑滚动的 400ms 尾段；连续滚轮会逐拍续期。
         """
         self.__dict__.pop("_thumb_release_position", None)
-        if self.__dict__.get("_viewport_reading_anchor"):
-            self._forget_reading_offset()
         if self.__dict__.get("_jump_token") is not None:
             self._unlock_scroll_after_jump()
         self._user_scroll_input_until = time.monotonic() + hold_ms / 1000.0

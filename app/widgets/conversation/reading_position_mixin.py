@@ -5,10 +5,57 @@
 """
 from __future__ import annotations
 
+import time
+
 from app.widgets.message_card import MessageCard
 
 
 class ReadingPositionMixin:
+
+    def _capture_scroll_reading_anchor(self, *, prefer_bottom: bool = False) -> None:
+        """按当前滚动值维护锚点，优先复用视口卡片避免滚轮热路径全表扫描。"""
+        bar = self.chat_scroll_area.verticalScrollBar()
+        top = bar.value()
+        bottom = top + self.chat_scroll_area.viewport().height()
+        reading = self.__dict__.get("_viewport_reading_anchor")
+        if reading is not None:
+            card = reading[0]
+            try:
+                if (
+                    self._is_widget_alive(card)
+                    and card.parentWidget() is self.chat_container
+                    and card.y() + card.height() > top
+                    and card.y() < bottom
+                ):
+                    self._viewport_reading_anchor = (card, card.y() - top)
+                    return
+            except RuntimeError:
+                pass
+            self._forget_reading_offset()
+
+        candidates = self.__dict__.get("_scroll_anchor_candidates", ()) or ()
+        ordered = reversed(candidates) if prefer_bottom else candidates
+        for card in ordered:
+            try:
+                if (
+                    self._is_widget_alive(card)
+                    and card.parentWidget() is self.chat_container
+                    and card.isVisible()
+                    and card.y() + card.height() > top
+                    and card.y() < bottom
+                ):
+                    self._viewport_reading_anchor = (card, card.y() - top)
+                    card.installEventFilter(self)
+                    return
+            except RuntimeError:
+                continue
+
+        # 首次进入视口或快速跨过缓存候选时，偶尔全量找一次。后续输入会复用
+        # 当前锚点，滚动同步拍再刷新候选列表。
+        now = time.monotonic()
+        if now - self.__dict__.get("_scroll_anchor_full_scan_at", 0.0) >= 0.1:
+            self._scroll_anchor_full_scan_at = now
+            self._remember_reading_offset(None, prefer_bottom=prefer_bottom)
 
     def _save_session_reading_position(self):
         sid = self.__dict__.get("_displayed_session_id")

@@ -636,6 +636,8 @@ def test_provider_page_frontend_contracts():
 
     mjs = models.SCRIPT
     mstyle = models.STYLE
+    assert "makeSuggestCombo" in mjs
+    assert ".pe-combo-btn" in mstyle and ".pe-combo-menu" in mstyle
     assert "WebDragSort.attach" in mjs
     assert "mw-drag-handle" in mjs
     assert "mw-move-btn" not in mjs and "▲" not in mjs and "▼" not in mjs
@@ -991,3 +993,74 @@ def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
     win._current_provider_name = ""
     mw_mod.OpenAIChatToolWindow._on_configure_providers_from_card(win, "nope")
     assert calls[-1] == ("list", "", None)
+
+
+def test_provider_url_field_offers_preset_endpoint_combo(qapp, monkeypatch):
+    """添加预置供应商：API URL 不再锁死，多端点走下拉切换，单端点仍是普通输入框。"""
+    from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+    from app.utils.config import Settings
+    from app.widgets.cards.settings import provider_edit_web_card as mod
+
+    reg = ProviderRegistry()
+    reg.register(
+        ProviderDef(
+            name="多端供应商",
+            api_url="https://a.example/v1",
+            preset_urls=[
+                "https://a.example/v1",
+                "https://b.example/v1",
+                "https://c.example/v1",
+            ],
+        ),
+        source="plugin:test",
+    )
+    reg.register(
+        ProviderDef(name="单端供应商", api_url="https://solo.example/v1"),
+        source="plugin:test",
+    )
+    monkeypatch.setattr(ProviderRegistry, "_instance", reg)
+    monkeypatch.setattr(ProviderRegistry, "get_instance", classmethod(lambda cls: reg))
+
+    class _FakeSettings:
+        llm_model_overrides = SimpleNamespace(value={})
+
+        def set(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeSettings()))
+    page = _FakeSettingsWebPage({"sections": []})
+    page._view = object()
+
+    def _url_row(preset):
+        card = mod.ProviderEditWebCard(
+            provider_name="",
+            provider_info={},
+            is_new=True,
+            preset_provider=preset,
+            embedded_page=page,
+        )
+        try:
+            card.activate_embedded()
+            payload = next(
+                args[0] for fn, args in reversed(page.events) if fn == "__setProviderForm"
+            )
+        finally:
+            card.dispose()
+        return next(
+            row
+            for sec in payload["sections"]
+            for row in sec["rows"]
+            if row.get("key") == "pe:field:api_url"
+        )
+
+    multi = _url_row("多端供应商")
+    assert multi["suggestions"] == [
+        "https://a.example/v1",
+        "https://b.example/v1",
+        "https://c.example/v1",
+    ]
+    assert not multi.get("readonly"), "添加预置供应商时 URL 必须可切换，不能再 disabled"
+
+    solo = _url_row("单端供应商")
+    assert not solo.get("suggestions")
+    assert not solo.get("readonly")

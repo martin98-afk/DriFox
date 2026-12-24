@@ -36,6 +36,37 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .pe-field .switch { flex: 0 0 auto; }
 .pe-field .dropdown { flex: 0 1 260px; min-width: 0; }
 .pe-field .dropdown .select { width: 100%; }
+/* 可编辑下拉：输入框 + 预设端点菜单（API URL 这类既允许手填又有多端点的字段） */
+.pe-field .pe-combo { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
+.pe-field .pe-combo .input { width: 100%; padding-right: 30px; }
+.pe-field .pe-combo-btn {
+    position: absolute;
+    right: 1px;
+    top: 1px;
+    height: 30px;
+    width: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    cursor: pointer;
+}
+.pe-field .pe-combo-btn::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 6px;
+    height: 6px;
+    border-right: 1.6px solid var(--text-secondary);
+    border-bottom: 1.6px solid var(--text-secondary);
+    transform: translate(-50%, -70%) rotate(45deg);
+}
+.pe-field .pe-combo-btn:hover { background: var(--hover); }
+.pe-field .pe-combo-btn[aria-expanded="true"]::after { transform: translate(-50%, -30%) rotate(225deg); }
+.pe-field .pe-combo .field-hint { right: 32px; }
+.pe-combo-menu { left: 0; right: auto; max-width: 100%; }
+.pe-combo-menu li { white-space: normal; word-break: break-word; line-height: 1.35; }
 .pe-field-toggle .pe-value { justify-content: flex-end; }
 .pe-field-toolbar .pe-toggle-group:first-child { margin-left: auto; }
 .pe-toggle-group { display: flex; align-items: center; gap: 6px; }
@@ -582,6 +613,104 @@ function mwRenderBadges(container, badges) {
     container.hidden = !container.childNodes.length;
 }
 
+// 输入框 + 预设下拉：可直接手输任意值，也可从菜单里点选预设端点。
+// 菜单沿用 base 的 .menu 样式，mousedown 关闭按 wrap/矩形双判（滚动条不在 DOM 里）。
+function makeSuggestCombo(row, input, commit) {
+    const options = (row.suggestions || [])
+        .map((s) => (typeof s === "string" ? { value: s, label: s } : s))
+        .filter((o) => o && o.value);
+    const wrap = el("div", "pe-combo");
+    const btn = el("button", "pe-combo-btn");
+    btn.type = "button";
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    btn.setAttribute("aria-label", row.title || "预设选项");
+    const menu = el("ul", "menu pe-combo-menu");
+    menu.setAttribute("role", "listbox");
+    menu.hidden = true;
+
+    const items = options.map((opt) => {
+        const li = el("li", null, opt.label || opt.value);
+        li.setAttribute("role", "option");
+        li.dataset.value = opt.value;
+        li.tabIndex = -1;
+        li.addEventListener("click", () => pick(opt));
+        li.addEventListener("keydown", (e) => {
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                const idx = items.indexOf(li);
+                const next = items[(idx + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length];
+                next.focus();
+            } else if (e.key === "Escape") {
+                e.preventDefault();
+                close(true);
+            }
+        });
+        menu.appendChild(li);
+        return li;
+    });
+
+    function syncSelected() {
+        for (const li of items) {
+            li.setAttribute("aria-selected", li.dataset.value === input.value ? "true" : "false");
+        }
+    }
+    function pick(opt) {
+        input.value = opt.value;
+        state.values[row.key] = opt.value;
+        close(true);
+        commit();
+    }
+    function open() {
+        menu.hidden = false;
+        // 菜单是绝对定位，超出 ServoView 边界会被裁；空间不足就朝上弹
+        const rect = btn.getBoundingClientRect();
+        menu.classList.toggle("up", rect.top > menu.offsetHeight + 12);
+        menu.classList.toggle("down", rect.top <= menu.offsetHeight + 12);
+        btn.setAttribute("aria-expanded", "true");
+        syncSelected();
+        const sel = items.find((li) => li.getAttribute("aria-selected") === "true") || items[0];
+        if (sel) sel.focus();
+        document.addEventListener("mousedown", onDocDown, true);
+        bridge && bridge.setMenuOpen(true);
+    }
+    function close(refocus) {
+        if (menu.hidden) return;
+        menu.hidden = true;
+        btn.setAttribute("aria-expanded", "false");
+        document.removeEventListener("mousedown", onDocDown, true);
+        bridge && bridge.setMenuOpen(false);
+        if (refocus) btn.focus();
+    }
+    function onDocDown(e) {
+        if (wrap.contains(e.target)) return;
+        const rect = menu.getBoundingClientRect();
+        const inside =
+            e.clientX >= rect.left && e.clientX <= rect.right &&
+            e.clientY >= rect.top && e.clientY <= rect.bottom;
+        if (!inside) close(false);
+    }
+    btn.addEventListener("click", () => (menu.hidden ? open() : close(true)));
+    btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            open();
+        } else if (e.key === "Escape") {
+            close(true);
+        }
+    });
+    input.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") {
+            e.preventDefault();
+            open();
+        }
+    });
+    wrap.appendChild(input);
+    wrap.appendChild(btn);
+    wrap.appendChild(menu);
+    return wrap;
+}
+
 function makeInput(row) {
     const wrap = el(
         "div",
@@ -623,7 +752,11 @@ function makeInput(row) {
         const commit = () => bridge && bridge.setValue(row.key, input.value);
         input.addEventListener("change", commit);
         input.addEventListener("blur", commit);
-        value.appendChild(input);
+        if (row.suggestions && row.suggestions.length) {
+            value.appendChild(makeSuggestCombo(row, input, commit));
+        } else {
+            value.appendChild(input);
+        }
     }
     for (const btn of row.buttons || []) {
         const b = el("button", btn.danger ? "action small danger" : "action small", btn.label);

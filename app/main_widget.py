@@ -11498,6 +11498,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         # 观测：稳态下的并发渲染页 / 复用池占用（内部自带 2s 节流）
         self._log_render_quota("scroll")
+        # 滚轮热路径用这份邻近卡片快照重选阅读锚点，避免每个输入事件都从
+        # 布局首项遍历整个长会话。仅保留当前视口及 200px 缓冲范围内的卡片。
+        self._scroll_anchor_candidates = scan["near_cards"]
         self._last_layout_scan = scan
         edge = self.__dict__.get("_question_edge")
         anchor = scan.get("question_anchor")
@@ -20219,7 +20222,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._apply_jump_target_now()
         self._schedule_jump_settle()
 
-    def _remember_reading_offset(self, placeholder) -> int | None:
+    def _remember_reading_offset(self, placeholder, *, prefer_bottom: bool = False) -> int | None:
         """保留当前阅读锚点。视口上沿落在待替换的占位内时，将偏移交给新卡。"""
         if (
             self.__dict__.get("_viewport_reading_anchor")
@@ -20239,7 +20242,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if -placeholder.height() < offset <= max(0, self.chat_layout.spacing()):
                 return offset
         bottom = top + self.chat_scroll_area.viewport().height()
-        for i in range(self.chat_layout.count()):
+        indices = range(self.chat_layout.count() - 1, -1, -1) if prefer_bottom else range(self.chat_layout.count())
+        for i in indices:
             card = self.chat_layout.itemAt(i).widget()
             if (
                 isinstance(card, MessageCard)

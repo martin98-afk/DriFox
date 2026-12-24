@@ -144,10 +144,7 @@ def test_range_shrink_preserves_visible_message_anchor(qapp, qtbot):
     qtbot.waitUntil(lambda: container.minimumHeight() > 0)
     assert bar.value() == anchor.y()
     assert anchor.y() - bar.value() == 0
-    assert container.minimumHeight() > 0, (
-        container.height(), container.sizeHint().height(), area.viewport().height(), bar.maximum(),
-        win._viewport_reading_anchor,
-    )
+    assert container.minimumHeight() > 0
     area.close()
 
 

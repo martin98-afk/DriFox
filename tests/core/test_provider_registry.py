@@ -5,7 +5,7 @@
 - 注册 / 同名保护 / source 清理
 - 聚合视图（models / icon / default_config / quota / models_dev / family caps）
 - 余额与套餐用量 fetcher 注册与执行
-- providers 插件加载（system 14 家）
+- providers 插件加载（system 45 家）
 """
 
 from app.plugins.loaders.provider_loader import load_providers
@@ -163,16 +163,16 @@ def test_coding_plan_fetcher_registration_and_resolution():
 
 
 def test_system_providers_loaded_from_plugins():
-    """system-providers 插件 14 家服务商全部加载，关键数据完整
+    """system-providers 插件 45 家服务商全部加载，关键数据完整
 
     注：测试环境 enabled_plugins 白名单只启用 system-providers，
-    Anthropic/OpenAI/Groq/Ollama 由各自 source 插件提供，不在此断言范围。
+    OpenAI 由各自 source 插件提供，不在此断言范围。
     """
     reg = _fresh_registry()
     loaded = load_providers(registry=reg)
     assert "system-providers" in loaded
     names = reg.names()
-    assert len(names) == 14
+    assert len(names) == 45
 
     for expect in [
         "DeepSeek",

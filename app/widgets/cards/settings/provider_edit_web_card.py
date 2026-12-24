@@ -311,14 +311,16 @@ class ProviderEditWebCard(QWidget):
                 "placeholder": "用于区分同服务商的多个配置",
             }
         )
+        preset_urls = get_preset_urls(self._provider_type)
         rows.append(
             {
                 "type": "input",
                 "key": "pe:field:api_url",
                 "title": "API URL",
-                "placeholder": (get_preset_urls(self._provider_type) or [""])[0],
+                "placeholder": (preset_urls or [""])[0],
                 "mono": True,
-                "readonly": bool(self.is_new and self.preset_provider),
+                # 多端点（国内/国际/编码套餐）从下拉直接切换；单端点或无声明仍是普通输入框
+                "suggestions": preset_urls if len(preset_urls) > 1 else [],
             }
         )
         key_buttons = []

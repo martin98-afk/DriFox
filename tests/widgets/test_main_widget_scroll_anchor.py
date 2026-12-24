@@ -251,15 +251,15 @@ def test_away_flag_set_when_scroll_up_then_cleared_at_bottom():
 
 def test_user_scroll_refreshes_reading_anchor():
     """实际滚动值落地后记录当前可见消息，供后续异步布局变化保位。"""
-    remember = MagicMock()
-    win = _make_window(_remember_reading_offset=remember)
+    capture = MagicMock()
+    win = _make_window(_capture_scroll_reading_anchor=capture)
     bar = win.chat_scroll_area.verticalScrollBar()
     bar.value.return_value = 400
 
     win._mark_user_scroll_input()
     win._on_scroll_changed(400)
 
-    remember.assert_called_once_with(None)
+    capture.assert_called_once_with(prefer_bottom=False)
 
 
 # ─── 统一守卫：AT_BOTTOM_TOLERANCE / _should_follow_bottom ───────
