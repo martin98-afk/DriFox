@@ -105,6 +105,23 @@ def _fetch_models(config):
     return out
 
 
+_USAGE_MOD = None
+
+
+def _usage():
+    """按路径显式 compile 加载共用用量解析模块（规避 .pyc mtime 缓存）。"""
+    global _USAGE_MOD
+    if _USAGE_MOD is None:
+        import importlib.util
+
+        path = Path(__file__).with_name("_usage_fetchers.py")
+        spec = importlib.util.spec_from_file_location("_drifox_usage_fetchers", path)
+        mod = importlib.util.module_from_spec(spec)
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), mod.__dict__)
+        _USAGE_MOD = mod
+    return _USAGE_MOD
+
+
 def register(registry):
     """注册 OpenRouter (OAuth) 服务商定义"""
     registry.register(
@@ -140,5 +157,6 @@ def register(registry):
                 "models_hook": _fetch_models,
                 "login_hint": "已打开浏览器完成 OpenRouter 授权：完成后自动回填（可点「中止」退出）",
             },
+            balance_fetcher=lambda config: _usage().fetch_openrouter_credits(config),
         )
     )

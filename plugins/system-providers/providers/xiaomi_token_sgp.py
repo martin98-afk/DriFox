@@ -9,6 +9,24 @@ models.dev 映射 / family 能力。
 
 from app.plugins.registries.provider_registry import ProviderDef
 
+_USAGE = None
+
+
+def _usage():
+    """按路径显式 compile 加载同目录共用用量/余额解析模块（规避 .pyc mtime 缓存）。"""
+    global _USAGE
+    if _USAGE is None:
+        import importlib.util
+        from pathlib import Path
+
+        path = Path(__file__).with_name("_usage_fetchers.py")
+        spec = importlib.util.spec_from_file_location("_drifox_usage_fetchers", path)
+        mod = importlib.util.module_from_spec(spec)
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), mod.__dict__)
+        _USAGE = mod
+    return _USAGE
+
+
 
 def register(registry):
     """注册 Xiaomi Token Plan (Singapore) 服务商定义"""
@@ -31,5 +49,6 @@ def register(registry):
             models_dev_id="xiaomi-token-plan-sgp",
             family="xiaomi_token_sgp",
             capabilities={"list_group": "Coding Plan"},
+            coding_plan_fetcher=lambda config: _usage().fetch_xiaomi_token_plan(config),
         )
     )

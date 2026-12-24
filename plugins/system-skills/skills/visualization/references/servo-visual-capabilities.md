@@ -2,7 +2,7 @@
 
 下表记录 Servo 0.9（宿主 `drifox-servo-host v0.9.0-beta`）的绘制表现。消息卡片还提供 SVG 动画播放器、ECharts 交互及 widget 沙箱；选择写法时要区分浏览器原生支持和宿主补充的能力。
 
-> 本表由多批探针在 `ServoView.setHtml` 通道实测补齐，与旧版描述冲突处以实测为准。0.9.0 复测重点：CSS `@keyframes`、`::backdrop`、SVG 滤镜、Canvas 阴影、彩色 emoji、devicePixelRatio。像素判定按 `devicePixelRatio=2` 换算逻辑坐标，直接拿 grab 图像坐标会偏移。
+> 本表由多批探针在 `ServoView.setHtml` 通道实测补齐，与旧版描述冲突处以实测为准。0.9.0 复测重点：CSS `@keyframes`、`::backdrop`、SVG 滤镜、Canvas 阴影、彩色 emoji、devicePixelRatio。像素判定按 `devicePixelRatio=2` 换算逻辑坐标，直接拿 grab 图像坐标会偏移。2026-12-24 按宿主 v0.9.20 复核：`IntersectionObserver`、`field-sizing: content`、range 滑块交互已可用；容器查询长度单位引擎已支持但卡片本地视图未开 pref。
 
 ## 一、真渲染可用（放心用）
 
@@ -17,16 +17,17 @@
 | SVG 滤镜 | `feGaussianBlur` | `stdDeviation=5` 实测出模糊，SVG 内画发光/景深可用 |
 | 3D | `perspective` + `rotateX/rotateY/rotate3d` + `transform-style: preserve-3d` | **真透视投影**：40px 块 rotateY 70° 实测渲染宽 13px（cos70°≈0.34 吻合） |
 | 动画 | `transition` / CSS `@keyframes` / JS `requestAnimationFrame` | 0.9.0 实测 `@keyframes` 真推进：宽度 60→200px 动画 150ms 采到 81px、750ms 采到 164.6px；`transform`、`infinite`、`animation-delay`、`fill-mode: forwards` 均正常。SMIL `<animate>` 仍不推进 |
-| 布局 | flex `gap` / grid（`grid-template-columns/areas`、`grid-area` 跨列、`auto-flow: dense`） / `position: sticky` / `fixed` / `clamp()` / `dvh` `svh` / `inset` / `object-fit` / `isolation` / **`aspect-ratio`（仅给 height 时生效，只给 width 高度为 0）** | grid 列宽实测 328px 328px 正确；sticky 内滚 60px 仍贴顶 |
+| 布局 | flex `gap` / grid（`grid-template-columns/areas`、`grid-area` 跨列、`auto-flow: dense`） / `position: sticky` / `fixed` / `clamp()` / `dvh` `svh` / `inset` / `object-fit` / `isolation` / **`field-sizing: content`** / **`aspect-ratio`（仅给 height 时生效，只给 width 高度为 0）** | grid 列宽实测 328px 328px 正确；sticky 内滚 60px 仍贴顶；`field-sizing: content` 让 `input` 宽度随内容增长（实测 23.8→167px）、`textarea` 高度随行数增长（22→54px） |
 | 规则 | `@layer` / `@supports` / `CSS.registerProperty` / `@property` / `random()` | 注册属性在动画和过渡中连续插值（实测 `--p` 750ms 到 74.7px）；`width: random(50px,150px)` 实测 79.5px |
 | 排版 | `text-underline-offset` / `dominant-baseline` / `align-content`（block 与 table cell） | 下划线偏移实测下移 12px；SVG 文字基线对齐、块容器内容垂直居中都生效 |
 | 选择器 | `:is()` / `:where()` / `:not()` / `:focus-visible` / `:hover` | querySelector 与样式生效实测；`:focus-visible` 聚焦后 outline 正确应用 |
 | 组件 | `<dialog>` + `showModal()` + `::backdrop` / `<details>` / `popover` | 0.9.0 起 top layer 与 `::backdrop` 真渲染，模态遮罩可用；`showPopover()` 调用成功 |
+| 表单 | 原生 `input[type=range]`（点击轨道、拖动滑块） | 0.9.19 修复 UA shadow 伪元素事件转发；实测点击 75% 位置 value 变 76，参数滑块可直接绑定 `input` 事件 |
 | 嵌入帧 | `<iframe src>` / `srcdoc` / `sandbox="allow-scripts"`（含动态创建、CSP、内联脚本、`postMessage`） | v0.9.5 复测：内容正常绘制、脚本执行、父子 `postMessage` 可达；沙箱/跨源 iframe 的 `contentDocument` 为 null 属正常同源策略 |
-| 观察器 | `ResizeObserver` / `MutationObserver` / `requestAnimationFrame` | 自适应动画、尺寸联动 |
+| 观察器 | `ResizeObserver` / `MutationObserver` / `IntersectionObserver` / `requestAnimationFrame` | 自适应动画、尺寸联动；`IntersectionObserver` 回调实测触发（isIntersecting/intersectionRatio 正常），可做进入视口触发动画，不必 rAF 轮询 |
 | 媒体查询 | `(hover: hover)` | 悬停仅作辅助，重要信息放在静止视图或可聚焦控件中 |
 | Canvas | Canvas 2D（渐变/路径/文字/getImageData/save-restore/clip/setLineDash/measureText/shadowColor） | 0.9.0 修复了 `shadowColor` 卡死：设阴影后仍正常绘制；`getImageData()` 颜色读回不再变暗。发光可用 ctx 阴影或 CSS `filter: drop-shadow` |
-| WebGL | **WebGL 1 真绘制**（着色器/buffer/drawArrays 实测通过）；WebGL 2 仅远程网页视图开启 | 消息卡片的 widget 沙箱只有 WebGL1：宿主 `main.rs` 里 `dom_webgl2_enabled` 只对 remote 视图打开，`getContext("webgl2")` 返回 null |
+| WebGL | **WebGL 1 真绘制**（着色器/buffer/drawArrays 实测通过）；WebGL 2 仅远程网页视图开启 | 消息卡片的 widget 沙箱只有 WebGL1：宿主 `main.rs` 里 `dom_webgl2_enabled` 只对 remote 视图打开，`getContext("webgl2")` 返回 null。0.9.19 起远程视图修复了 mat4 顶点属性与阴影 sampler 校验，0.9.20 起也同步了 `clientWaitSync` 等修复 |
 
 ## 二、不可用（写了也不渲染，必须避开）
 
@@ -36,7 +37,8 @@
 | 原生 SMIL DOM API | `SVGAnimateElement` / `beginElement()` 不可依赖；声明式 `<animate>` 实测也不推进 | 用 JS `requestAnimationFrame` 改属性（实测生效） |
 | `getBBox()` | 方法不存在；SVG 元素的 `getBoundingClientRect()` 也返回全 0 | 用 CJK 字宽公式手算（svg-guide.md），尺寸写显式属性 |
 | `:has()` | querySelector 抛 `invalid selector`，样式不生效 | 显式类名或 JS 加类；`:is()`/`:where()`/`:focus-visible` 是支持的，别误伤 |
-| container queries / `subgrid` | 不支持 | 固定断点 + 显式 grid 列 |
+| `subgrid` | 不支持 | 固定断点 + 显式 grid 列 |
+| container queries（`container-type` / `@container` / `cqw` 等） | 引擎 0.9.20 已支持容器查询长度单位与尺寸解析，但卡片本地视图未开启 `layout_css_container_queries_enabled`（仅远程网页视图开启），写了 `container-type` 会被忽略、`cqw` 退化为 1% 视口宽度 | 卡片仍用固定断点 + 显式 grid 列；需要 `cqw` 等特性的页面放到远程网页视图 |
 | `mask-image` / `backdrop-filter` | 不支持 | 半透明渐变叠加模拟毛玻璃 |
 | `offset-path` / `scroll-snap` / `scroll-behavior: smooth` | 不支持 | rAF + transform 手动动画 |
 | `text-wrap: balance` / `shape-outside` / `writing-mode` | 不支持（`writing-mode` 在实验 pref `layout_css_writing_mode_enabled` 后面） | 手动换行；竖排用逐字换行或旋转文字 |
@@ -49,7 +51,6 @@
 | `prefers-color-scheme` / `prefers-reduced-motion` | 恒为 light / no-preference：Servo 0.9 不暴露 color_scheme 设置入口，reduced-motion 值不跟随系统 | 主题靠宿主 CSS 变量注入，不依赖媒体查询；动效降级需宿主侧控制 |
 | `position-anchor` / `view-transition` | 不支持 | 绝对定位 / dialog |
 | Web Animations API `element.animate()` | API 不存在：`typeof w.animate === "undefined"`，`KeyframeEffect` / `getAnimations` 同样缺失 | CSS `@keyframes`（0.9.0 可用）、`transition` 或 rAF |
-| `IntersectionObserver` | `undefined` | 滚动位置用 rAF 轮询 |
 | `transform-box: fill-box` | 不识别 | SVG 内写显式 `transform-origin` 坐标（svg-guide.md 已有） |
 
 ## 二·五、SVG 三条硬规则（血泪实测，违反就是黑块或空白）
@@ -96,6 +97,7 @@ SVG 内部 `<style>` 支持类选择器和 `:hover`，但不支持 `var()`：写
 - `foreignObject` 内嵌 HTML 完全不渲染。
 - `mask` + `pattern` + `clipPath` + `marker` + `stroke-dasharray` + `filter: feGaussianBlur` 都可用，全部用属性引用。
 - `transform` 用属性形式（`transform="rotate(25 100 55)"`），`transform-box: fill-box` 不识别，需要显式中心点。
+- 内联 SVG 属性值含 `<` 不再导致整图不绘制（0.9.17 修复属性转义）；克隆/图标模板的 `<svg>` 保留 `viewBox` 比例，无 `viewBox` 时回退尺寸按 DPR 折算，不再放大（0.9.20 修复）。
 
 ## 三、3D 场景配方（新增能力，优先用于「炫酷」诉求）
 

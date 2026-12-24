@@ -21,6 +21,7 @@
 - 在正文中用 `context-tag[data-type="ask"]` 标记用户主动点击的追问入口。
 - `context-tag` 不只作用于文字：**SVG 图形节点（`<g>` / `<rect>` / `<circle>`）同样可挂**，见 `svg-guide.md` 的节点示例。
 - 纯 CSS 交互可用：`<input type="checkbox"> + <label>` 可做无 JS 的步进器/折叠。
+- 原生 `input[type=range]` 的轨道点击与滑块拖拽可用（0.9.19 修复），参数滑块直接监听 `input` 事件即可。
 - `<script>` 永不执行（innerHTML 注入后是死代码），任何逻辑走上述通道。
 - 需要脚本时，把片段放入 `widget` 围栏。
 
@@ -55,7 +56,7 @@
 
 ### Servo 布局与本地资源
 
-- 布局实测：flex `gap` ✅、grid（`grid-template-columns/areas`、`auto-flow: dense`）✅、`aspect-ratio` 只在给 height 时生效（只给 width 高度为 0）、`position: sticky` ✅、`clamp()`/`dvh`/`inset` ✅、`align-content` 在 block 与 table cell 可用。`:has()`、container queries、`subgrid` 不支持（`:is()`/`:where()`/`:focus-visible` 实测支持）；`:has()` 要改用显式类名。
+- 布局实测：flex `gap` ✅、grid（`grid-template-columns/areas`、`auto-flow: dense`）✅、`aspect-ratio` 只在给 height 时生效（只给 width 高度为 0）、`position: sticky` ✅、`clamp()`/`dvh`/`inset` ✅、`align-content` 在 block 与 table cell 可用、`field-sizing: content` ✅（`input`/`textarea` 随内容自适应宽高）。`:has()`、`subgrid` 不支持（`:is()`/`:where()`/`:focus-visible` 实测支持）；`:has()` 要改用显式类名。容器查询 `cqw` 等引擎 0.9.20 已支持，但消息卡片本地视图未开 `layout_css_container_queries_enabled`，写了 `container-type` 会被忽略、`cqw` 按视口 1% 计算，卡片仍用固定断点 + 显式 grid 列。
 - 对需要精确尺寸的组件，给出高度或 SVG `viewBox`。`aspect-ratio` 在普通块上可解析，但 flex 子项高度仍建议显式给。
 - 消息里展示本地图片可用 Markdown 图片语法。独立插件页面可用 `WebView.load(QUrl.fromLocalFile(...))` 打开 HTML，或用 `setHtml(html, baseUrl)` 指定素材目录（目录 URL 保留结尾斜杠）。这两种入口都支持相对路径的 CSS、普通脚本和图片，包括带中文和空格的目录。
 - 消息中的 `widget` 围栏仍由宿主生成带 CSP 的沙箱 iframe。将数据和脚本内联，图片可用 data URL。普通消息的 HTML / SVG 继续走正文净化和事件委托。

@@ -7,7 +7,7 @@ models.dev 映射 / family 能力。
 预置端点来自 codefox 命名端点预设（vendorKey=moonshotai-cn）。
 """
 
-from app.plugins.registries.provider_registry import ProviderDef
+from app.plugins.registries.provider_registry import ProviderDef, make_bearer_balance_fetcher
 
 
 def register(registry):
@@ -34,5 +34,10 @@ def register(registry):
             ],
             models_dev_id="moonshotai-cn",
             family="moonshot_cn",
+            balance_fetcher=make_bearer_balance_fetcher(
+                url="https://api.moonshot.cn/v1/users/me/balance",
+                balance_key="available_balance",
+                currency="¥",
+            ),
         )
     )

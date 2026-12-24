@@ -305,6 +305,38 @@ def _fetch_models(config):
     return out
 
 
+def _fetch_usage(config):
+    """套餐用量钩子：GET /backend-api/wham/usage（primary → rolling，secondary → weekly）。"""
+    oa = _usage()
+    api_key = str((config or {}).get("API_KEY", "") or "").strip()
+    try:
+        entry = _get_entry({"API_KEY": api_key})
+    except Exception:
+        return None
+    access = str(entry.get("access_token") or "")
+    account_id = str(entry.get("account_id") or "")
+    if not access:
+        return None
+    return oa.fetch_codex_wham_usage(access, account_id)
+
+
+_USAGE_MOD = None
+
+
+def _usage():
+    """按路径显式 compile 加载共用用量解析模块（规避 .pyc mtime 缓存）。"""
+    global _USAGE_MOD
+    if _USAGE_MOD is None:
+        import importlib.util
+
+        path = Path(__file__).with_name("_usage_fetchers.py")
+        spec = importlib.util.spec_from_file_location("_drifox_usage_fetchers", path)
+        mod = importlib.util.module_from_spec(spec)
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), mod.__dict__)
+        _USAGE_MOD = mod
+    return _USAGE_MOD
+
+
 def register(registry):
     """注册 OpenAI Codex (OAuth) 服务商定义"""
     registry.register(
@@ -343,5 +375,6 @@ def register(registry):
                 "auth_error_hook": _force_refresh,
                 "login_hint": "已打开浏览器并复制 user_code 到剪贴板：粘贴后自动回填（可点「中止」退出）",
             },
+            coding_plan_fetcher=_fetch_usage,
         )
     )

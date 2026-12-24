@@ -349,18 +349,26 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
                 self.hookListCard.hooksChanged.connect(self.hooksChanged)
                 self.hookListCard.hookToggled.connect(self.hookToggled)
+            from app.widgets.cards.settings.hook_setting_card import hook_effective_command
+
             row = self._hooks_schema()["sections"][0]["rows"][0]
             for group in row["groups"]:
                 for item in group["items"]:
                     hook_id = item["key"].split(":", 1)[1]
                     hook = self._hook_data_by_id.get(hook_id, {})
-                    command = item["label"] or hook.get("prompt") or hook.get("command") or ""
+                    command = hook_effective_command(hook) or item["detail"] or ""
                     title = hook.get("statusMessage") or hook.get("name") or hook.get("description") or ""
                     title = str(title).strip().rstrip(":：")
                     if not title:
                         title = next((line.strip() for line in command.splitlines() if line.strip()), hook_id)
+                    kind = str(hook.get("type") or "command")
                     item["label"] = title.splitlines()[0] or hook_id
                     item["detail"] = command
+                    item["kind"] = kind
+                    item["matcher"] = str(hook.get("matcher") or "")
+                    if kind == "prompt" and not overview:
+                        # 列表快照直接带上渲染好的 HTML，点开详情即刻有排版、不再二次跳变
+                        item["detailHtml"] = self._hook_body_html(command)
                     item["search"] += f" {title} {hook_id}"
 
             if overview:
@@ -374,6 +382,34 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 }
             return {"rows": rows, "values": self._lsp_values()}
         raise ValueError(tab)
+
+    @staticmethod
+    def _hook_body_html(text: str) -> str:
+        """把提示词渲染成轻排版 HTML：保留 <tag> 字面标签，独占行的包裹标签前后留空行"""
+        import re
+        from html import escape
+
+        source = (text or "").strip()
+        if not source:
+            return ""
+        # XML 包裹标签行前后补空行，避免紧跟 <li> 最后一行导致闭合标签被 render 进去
+        lines = source.splitlines()
+        out_lines = []
+        for idx, line in enumerate(lines):
+            if re.fullmatch(r"\s*</?[A-Za-z_][A-Za-z0-9_:.-]*>\s*", line):
+                if out_lines and out_lines[-1].strip():
+                    out_lines.append("")
+                out_lines.append(line.strip())
+                if idx + 1 < len(lines) and lines[idx + 1].strip():
+                    out_lines.append("")
+            else:
+                out_lines.append(line)
+        normalized = "\n".join(out_lines)
+        # 行内代码段之外把半角左尖括号转成实体，防止 <a href=...> 或 <tag> 被 HTML 解析吞字
+        parts = re.split(r"(`+[^`\n]*`+)", normalized)
+        cleaned = "".join(part if i % 2 else part.replace("<", "&lt;") for i, part in enumerate(parts))
+        html = CapabilityActions._render_skill_markdown(cleaned)
+        return html or f"<pre>{escape(source)}</pre>"
 
     def payload(self, tab):
         if tab not in (*TABS, "overview"):

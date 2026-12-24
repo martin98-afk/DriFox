@@ -160,6 +160,36 @@ _EXTRA_HEADERS = {
 }
 
 
+def _fetch_usage(config):
+    """套餐用量钩子：GET /api/oauth/usage（five_hour → rolling，seven_day → weekly）。"""
+    oa = _usage()
+    api_key = str((config or {}).get("API_KEY", "") or "").strip()
+    try:
+        access = _get_access({"API_KEY": api_key})
+    except Exception:
+        return None
+    if not access:
+        return None
+    return oa.fetch_anthropic_oauth_usage(access)
+
+
+_USAGE_MOD = None
+
+
+def _usage():
+    """按路径显式 compile 加载共用用量解析模块（规避 .pyc mtime 缓存）。"""
+    global _USAGE_MOD
+    if _USAGE_MOD is None:
+        import importlib.util
+
+        path = Path(__file__).with_name("_usage_fetchers.py")
+        spec = importlib.util.spec_from_file_location("_drifox_usage_fetchers", path)
+        mod = importlib.util.module_from_spec(spec)
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), mod.__dict__)
+        _USAGE_MOD = mod
+    return _USAGE_MOD
+
+
 # ── 登录与模型列表 ─────────────────────────────────────────────
 
 
@@ -315,5 +345,6 @@ def register(registry):
                 "auth_error_hook": _force_refresh,
                 "login_hint": "已打开浏览器完成 Claude 登录：授权后自动回填（可点「中止」退出）",
             },
+            coding_plan_fetcher=_fetch_usage,
         )
     )
