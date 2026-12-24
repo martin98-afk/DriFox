@@ -45,15 +45,17 @@ html, body { overflow: hidden; }
 #root .tree-head .search { flex: 1; min-width: 0; margin: 0; }
 #root .tree-head .search input { height: 28px; padding-block: 2px; border-radius: 7px; }
 #root .search .clear { height: 20px; padding: 0; }
-/* 滚动条走宿主默认（与能力管理同款 10px 覆盖式）：负右 margin 吃掉 #root
-   的 6px 右内边距，滚动条贴到面板右缘；内容仍留 18px（= 滚动条 10 + 间隙 8）让位 */
+/* 滚动条贴面板右缘（10px）：内容留 12px（间隙 2px）让位；淡色滑块、无轨道背景 */
 .tree-body {
     min-height: 0;
     flex: 1;
     overflow: auto;
     overscroll-behavior: contain;
     margin-right: -6px;
-    padding: 0 18px 4px 2px;
+    padding: 0 12px 4px 2px;
+    --drifox-scrollbar-track: transparent;
+    --drifox-scrollbar-thumb: var(--scroll-thumb);
+    --drifox-scrollbar-thumb-border-width: 0px;
 }
 .tree-body .list-item {
     flex: none;
