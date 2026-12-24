@@ -1,6 +1,6 @@
-## [v0.8.0b4] - 2026-12-21 (重新发布 #2)
+## [v0.8.0] - 2026-12-25
 
-自上一版本以来的变更 | 提交数：145 · 文件变更：705 · +59632/-16113 | 贡献者：dingma, drifox-bot, mading, martin98-afk
+自 v0.8.0b3 以来的变更 | 提交数：149 · 文件变更：531 · +59764/-16122 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -15,20 +15,6 @@
 - **Servo 共享纹理** (`app/widgets/servo_iosurface.py` · `app/widgets/servo_view.py`): servo_iosurface 增强 dma-buf 处理与 OpenGL 帧缓冲管理，跨平台 GPU surface 处理与初始化逻辑。
 - **文件工具指纹** (`plugins/system-core/tools/file_tools.py`): grep 指纹逻辑与内容指纹。
 - **其他**: chart viewer 与 diff review 集成 chat servo owner；附件管理与历史管理器右键菜单；ProjectTray 按钮样式与 idle GC delay 转换。
-
-### 🐛 问题修复 (Bug Fixes)
-- **消息搜索** (`app/widgets/message_search.py` · `app/widgets/message_card.py`): 修复搜索栏定位与覆盖问题；修复 PlainTextViewer 滚动条锁定。
-- **消息投递** (`app/core/engines/ui/engine.py` · `app/plugins/capabilities/providers/ui_core.py`): 空闲会话消息投递防重复并启动新轮次；重发当前任务时保留用户输入。
-- **会话处理** (`app/core/workers/chat_worker.py` · `app/main_widget.py`): 会话错误恢复；兼容旧团队 hook 检查器。
-- **历史管理器** (`plugins/history-manager/`): 修复右键菜单重入。
-
-### ♻️ 代码重构 (Refactoring)
-- 移除 TrayManager 未使用的 notify 方法 (`app/tray_manager.py`)。
-
-### ⚡ 性能优化 (Performance)
-- Servo macOS layout workers 调优 (`app/widgets/servo_view.py`)。
-
-### ✨ 新功能 (New Features) · 重新发布 #2 追加
 - **多工作区与 worktree 管理** (`plugins/worktree-manager/ui/` · `app/utils/git_worktree.py` · `app/widgets/workspace_selector.py`): 支持附加工作区切换/创建与 worktree 菜单入口，工作区选择器显示当前分支；项目上下文去重重置；Codex OAuth 与传输行为同步调整。
 - **模型选择** (`app/widgets/cards/settings/web_pages/models.py` · `app/main_widget.py`): 模型行选择逻辑优化并移除已废弃的自测工具；团队成员独立模型选择并持久化到空会话 metadata。
 - **后台自测框架** (`app/core/conversation/backend.py` · `app/main_widget.py`): 新增带 UI 集成的后台自测框架。
@@ -43,7 +29,11 @@
 - **主题与样式**: 主题 scheme 属性与调色板调整；主题预览与色板图处理；统一滚动条样式；拖拽 grip 改 HTML 元素（`app/widgets/web_drag_sort.py`）；effort 输入框自动增高 textarea。
 - **其他**: TodoBridge 会话隔离与面板管理（`app/tools/task_state.py`）；输入草稿 draftTextChanged 信号；任务行合并与子代理行复用；文件工具 max_files/max_entries 截断提示；文件引用卡选择逻辑；子代理搜索分页；错误状态处理与归档按钮恢复；Servo Host 版本更新。
 
-### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+### 🐛 问题修复 (Bug Fixes)
+- **消息搜索** (`app/widgets/message_search.py` · `app/widgets/message_card.py`): 修复搜索栏定位与覆盖问题；修复 PlainTextViewer 滚动条锁定。
+- **消息投递** (`app/core/engines/ui/engine.py` · `app/plugins/capabilities/providers/ui_core.py`): 空闲会话消息投递防重复并启动新轮次；重发当前任务时保留用户输入。
+- **会话处理** (`app/core/workers/chat_worker.py` · `app/main_widget.py`): 会话错误恢复；兼容旧团队 hook 检查器。
+- **历史管理器** (`plugins/history-manager/`): 修复右键菜单重入。
 - **会话切换响应起始时间** (`2c01cef3a`): 会话切换时准确处理响应开始时间。
 - **图片预算超限** (`a6fa9c2bf`): 发送前图片总量预算与 413 兜底重试，防请求体超限。
 - **插件市场权限审查** (`81d72798e`): 安装前权限审查显示真实能力清单。
@@ -51,14 +41,18 @@
 - **模型搜索面板** (`ad19f57fa`): 搜索时锁定面板高度防滚动复位。
 - **标签管理器** (`d29747b5a`): 更新前检查对象是否已删除，避免 RuntimeError。
 
-### ♻️ 代码重构 (Refactoring) · 重新发布 #2 追加
+### ♻️ 代码重构 (Refactoring)
+- 移除 TrayManager 未使用的 notify 方法 (`app/tray_manager.py`)。
 - **能力管理** (`363375983`): HookEditCard 改为内联 hook 编辑器。
 - **技能同步** (`1c12c85d6`): 移除未使用的技能同步方法与相关代码。
 
-### 📚 文档 (Documentation) · 重新发布 #2 追加
+### ⚡ 性能优化 (Performance)
+- Servo macOS layout workers 调优 (`app/widgets/servo_view.py`)。
+
+### 📚 文档 (Documentation)
 - **WebUIPage 约束** (`4589fe64f`): 沉淀 WebUIPage 踩坑与约束（CSP 放行 https 图、kit.list 定高容器 flex、chips 压缩、字号行高、跨源 fetch 限制、大目录缓存）。
 
-### 🔧 其他 (Chores & Build) · 重新发布 #2 追加
+### 🔧 其他 (Chores & Build)
 - 版本号更新（v0.9.15 / v0.9.16 / v0.9.18 / v0.9.20）；插件市场清单自动重新生成；SVG 图标更新与 provider 内联流程测试；图像画廊与 lightbox 测试；会话级提问生命周期测试。
 
 ## [v0.8.0b3] - 2026-12-21
