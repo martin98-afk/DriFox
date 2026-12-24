@@ -398,6 +398,11 @@ class WorktreeService:
         if bw is None:
             return
         workdir = mw._resolve_project_workdir()
+        from app.plugins.sdk import WorkspaceSelector
+
+        roots = WorkspaceSelector.roots(mw._current_project, workdir, getattr(mw, "backend", None), mw)
+        was_multiple = getattr(bw, "_multiple_workspaces", False)
+        bw._multiple_workspaces = len(roots) > 1
 
         # Phase A（同步、即时）：tooltip 先显示项目名 + 工作目录
         tooltip = mw._current_project
@@ -411,6 +416,10 @@ class WorktreeService:
         if not (workdir and getattr(bw, "_rendered_workdir", None) == workdir):
             bw.setVisible(False)
 
+        if bw._multiple_workspaces and not bw.isVisible():
+            self._apply_branch_to_ui(mw, workdir, "")
+        elif was_multiple and not bw._multiple_workspaces:
+            bw.setVisible(False)
         if not workdir or not os.path.isdir(workdir):
             return
 
@@ -471,6 +480,10 @@ class WorktreeService:
             display = branch if len(branch) <= 20 else branch[:8] + "…" + branch[-8:]
             bw.setText(display)
             bw.setToolTip(f"分支: {branch}\n点击切换工作树")
+            bw.setVisible(True)
+        elif getattr(bw, "_multiple_workspaces", False):
+            bw.setText("工作区")
+            bw.setToolTip("选择工作区并管理工作树")
             bw.setVisible(True)
         else:
             bw.setVisible(False)
@@ -644,6 +657,14 @@ class _SwitchReceiver(QObject):
             logger.warning(f"[WorktreeService] 工具请求切换失败: {e}")
             _notify_switch_failed(path, "切换过程异常，详情见日志")
 
+    @pyqtSlot(str, str, str, str, str)
+    def on_workspace_switch_requested(self, project, source, target, window_id, session_id):
+        win = _find_window_by_id(window_id) or _find_window_by_session(session_id)
+        if win is None or not project:
+            _notify_switch_failed(target, "无法定位发起工作区")
+            return
+        win._replace_additional_workspace(project, source, target)
+
     @pyqtSlot(str)
     def on_worktree_changed(self, summary: str) -> None:
         """工具侧写操作完成（create/remove/merge）→ 分支标签失效重检。
@@ -678,5 +699,6 @@ def _install_switch_receiver(service: "WorktreeService") -> None:
     _switch_receiver = _SwitchReceiver(service)
     _switch_receiver.setParent(bridge)  # 挂在 bridge 上保活，随 app 退出销毁
     bridge.switchRequested.connect(_switch_receiver.on_switch_requested)
+    bridge.workspaceSwitchRequested.connect(_switch_receiver.on_workspace_switch_requested)
     bridge.changed.connect(_switch_receiver.on_worktree_changed)
     logger.info("[WorktreeService] 工具侧切换/变更信号通道已接入")

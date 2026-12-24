@@ -961,14 +961,9 @@ class WorktreeSectionWidget(QWidget):
         self._clear_rows()
 
     def _restore_workdir(self, original_path: str):
-        """工作目录回退到主仓库根（被删路径恰是当前 workdir 时）"""
-        try:
-            workdir = _caps("project.workdir")
-            if self._project and workdir and workdir["set_only"](self._project, original_path):
-                self._current_workdir = original_path
-                self.workingDirRestored.emit(original_path)
-        except Exception:
-            pass
+        """由页面按所选工作区回退，避免覆盖项目主目录。"""
+        self._current_workdir = original_path
+        self.workingDirRestored.emit(original_path)
 
     def _clear_rows(self):
         """清空所有子控件（先 hide 再 deleteLater，避免一帧叠影）"""

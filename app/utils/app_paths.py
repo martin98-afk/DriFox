@@ -78,3 +78,17 @@ def normalize_workspace_paths(paths: list[str]) -> list[str]:
             path = path.replace("\\", "/")
             unique.setdefault(os.path.normcase(os.path.normpath(path)), path)
     return list(unique.values())
+
+
+def workspace_labels(roots):
+    """同名目录按绑定顺序编号，浏览和手动输入使用同一套路径。"""
+    used_names = set()
+    for root in roots:
+        base = os.path.basename(os.path.normpath(root)) or os.path.splitdrive(root)[0] or "工作区"
+        name = base
+        number = 2
+        while name.casefold() in used_names:
+            name = f"{base} ({number})"
+            number += 1
+        used_names.add(name.casefold())
+        yield name, root

@@ -29015,9 +29015,45 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         root = paths[0] if paths[:1] != original[:1] else ""
         if name != project or root:
             self._on_project_renamed(project, name, root)
+        elif changed:
+            self._notify_project_workspaces_changed(project)
         self._refresh_project_selector()
         self._notify_history_data_changed()
         return name
+
+    def _notify_project_workspaces_changed(self, project: str) -> None:
+        """仅附加绑定变化时刷新视图，不重置窗口或独立会话的工作目录。"""
+        from app.core.infra import window_registry
+
+        for win in window_registry.alive_window_instances():
+            if getattr(win, "_is_destroyed", False) or getattr(win, "_current_project", None) != project:
+                continue
+            win._last_project_ctx = None
+            win._publish_project_changed(project, win._resolve_project_workdir() or "")
+            win._update_branch()
+
+    def _replace_additional_workspace(self, project: str, source: str, target: str) -> bool:
+        """按原路径更新一项。异步建树期间绑定可能被删除或排序，不按旧索引写回。"""
+        from app.utils.app_paths import normalize_workspace_paths
+
+        try:
+            memory = self.backend.memory_manager
+            roots = memory.get_project_workspaces(project)
+            key = os.path.normcase(os.path.normpath(source))
+            index = next((i for i, p in enumerate(roots) if os.path.normcase(os.path.normpath(p)) == key), None)
+            if not index or not os.path.isdir(target):
+                raise ValueError("原工作区已变更或目标目录不存在")
+            roots[index] = target
+            if len(normalize_workspace_paths(roots)) != len(roots):
+                raise ValueError("目标目录已绑定到其他工作区")
+            if not memory.set_project_workspaces(project, roots):
+                raise RuntimeError("无法保存工作区")
+        except Exception as e:
+            logger.warning(f"[MainWidget] 更换附加工作区失败: {e}")
+            InfoBar.error(title="更换附加工作区失败", content=str(e), parent=self.window())
+            return False
+        self._notify_project_workspaces_changed(project)
+        return True
 
     def _on_working_dir_changed(self, file_path: str):
         """工作目录变更 → 更新实例缓存 + 同步到工具执行器 + 刷新分支标签
@@ -29044,6 +29080,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 团队模式：一人改工作目录全员同步（统一工作树）
         if resolved_path:
             self._broadcast_team_workdir(resolved_path)
+        self._publish_project_changed(self._current_project, resolved_path or "")
 
     def _sync_artifact_panel(self, artifacts) -> None:
         """把成果条目挂到 assistant 卡片的成果栏

@@ -25,7 +25,7 @@ from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, FluentIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
-from app.plugins.sdk import Colors, font_size_css
+from app.plugins.sdk import Colors, WorkspaceSelector, font_size_css
 from app.plugins.sdk import GitWorktreeDetector
 from app.plugins.sdk import get_font_family_css, get_icon
 from .worktree_section import (
@@ -228,6 +228,7 @@ class SystemWorktreePage(QWidget):
         super().__init__(parent)
         self._context_provider: Callable[[], dict] = dict
         self._current_project = "默认项目"
+        self._saving_workspace = False
         # 多窗口隔离：实例级工作目录缓存（{project: workdir_path}）
         self._instance_workdir: Dict[str, str] = {}
         self._section: WorktreeSectionWidget = None
@@ -304,7 +305,19 @@ class SystemWorktreePage(QWidget):
         if self._current_project != (project or "默认项目"):
             self._leave_turns()
         self._current_project = project or "默认项目"
+        self._sync_workspaces()
         self._rebuild()
+
+    def _sync_workspaces(self, preferred: str = ""):
+        ctx = self._context_provider()
+        root = self._get_effective_workdir(self._current_project)
+        paths = WorkspaceSelector.roots(self._current_project, root, ctx.get("backend"), ctx.get("main_widget"))
+        chip = getattr(ctx.get("main_widget"), "_branch_widget", None)
+        pending = getattr(chip, "pending_workspace", None)
+        if isinstance(pending, tuple) and pending[0] == self._current_project:
+            preferred = pending[1]
+            chip.pending_workspace = None
+        self._workspace.set_paths(self._current_project, paths, preferred)
 
     def refresh_data(self) -> None:
         ctx = self._context_provider()
@@ -315,8 +328,15 @@ class SystemWorktreePage(QWidget):
         self.setVisible(True)
 
     def on_project_changed(self, project: str, workdir: str, window_id: str = "") -> None:
+        if self._saving_workspace:
+            return  # 本页写入触发的同步广播，返回后按新路径更新，避免中途跳回主目录。
         if project != self._current_project or workdir != self._instance_workdir.get(project):
             self.set_project(project, workdir)
+        else:
+            previous = self._workspace.currentData()
+            self._sync_workspaces()
+            if self._workspace.currentData() != previous:
+                self._rebuild()
 
     def _on_tab_switched(self, _payload: dict) -> None:
         if self.isVisible():
@@ -371,6 +391,13 @@ class SystemWorktreePage(QWidget):
 
         install_title_drag(self, excluded=(self._back, self._close_btn), region=header)
         root.addLayout(header)
+
+        self._workspace = WorkspaceSelector(self)
+        self._workspace.currentIndexChanged.connect(self._rebuild)
+        workspace_row = QHBoxLayout()
+        workspace_row.setContentsMargins(12, 0, 12, 0)
+        workspace_row.addWidget(self._workspace)
+        root.addLayout(workspace_row)
 
         # 侧栏可用高度有限，工作树较多时允许滚动。
         scroll = QScrollArea(self)
@@ -455,7 +482,7 @@ class SystemWorktreePage(QWidget):
         self._repo_info = None
 
         project = self._current_project
-        workdir = self._get_effective_workdir(project)
+        workdir = self._workspace.currentData()
         if self._turn_page is not None and self._turn_page.workdir != workdir:
             self._leave_turns()
 
@@ -576,20 +603,42 @@ class SystemWorktreePage(QWidget):
         self._empty_hint.setText(text)
         self._empty_hint.setVisible(True)
 
-    def _on_workdir_changed(self, path: str):
-        """用户更换工作目录：持久化 + 上抛宿主 + 重建（可能从非 git 变 git）"""
-        if not path:
-            return
+    def _save_workdir(self, path: str) -> bool:
+        """附加目录只替换本项，主目录沿用原会话和团队同步入口。"""
+        if not path or not os.path.isdir(path):
+            return False
         project = self._current_project
-        memory_mgr = self._get_memory_manager()
-        if memory_mgr is not None:
+        ctx = self._context_provider()
+        host = ctx.get("main_widget")
+        if ctx.get("project_name") and ctx["project_name"] != project:
+            return False
+        if self._workspace.currentIndex() > 0:
+            source = self._workspace.currentData()
+            self._saving_workspace = True
             try:
-                memory_mgr.set_working_directory(project, path)
-            except Exception as e:
-                logger.warning(f"[worktree-manager] 持久化工作目录失败: {e}")
+                if not host or not host._replace_additional_workspace(project, source, path):
+                    return False
+            finally:
+                self._saving_workspace = False
+            self._sync_workspaces(path)
+            return True
+        if self._workspace.index_of(path) > 0:
+            from .worktree_section import _show_infobar
+
+            _show_infobar(self, "目标目录已绑定为附加工作区", success=False)
+            return False
+        memory_mgr = self._get_memory_manager()
+        if memory_mgr is not None and not memory_mgr.set_working_directory(project, path):
+            self._show_empty("保存工作目录失败")
+            return False
         self._instance_workdir[project] = path
+        self._sync_workspaces(path)
         self._emit_working_dir(path)
-        self._rebuild()
+        return True
+
+    def _on_workdir_changed(self, path: str):
+        if self._save_workdir(path):
+            self._rebuild()
 
     # ── 交互 ──
 
@@ -607,20 +656,12 @@ class SystemWorktreePage(QWidget):
 
         否则 _rebuild 会甩出「工作目录不存在」空态（workdir 仍指向已删目录）。
         """
-        current = self._instance_workdir.get(self._current_project)
+        current = self._workspace.currentData()
         if current and self._repo_info is not None:
             cur_n = os.path.normcase(os.path.normpath(current))
             del_n = os.path.normcase(os.path.normpath(worktree_path))
             if cur_n == del_n or cur_n.startswith(del_n + os.sep):
-                root = self._repo_info.root
-                memory_mgr = self._get_memory_manager()
-                if memory_mgr is not None:
-                    try:
-                        memory_mgr.set_working_directory(self._current_project, root)
-                    except Exception as e:
-                        logger.warning(f"[worktree-manager] 回退工作目录持久化失败: {e}")
-                self._instance_workdir[self._current_project] = root
-                self._emit_working_dir(root)
+                self._save_workdir(self._repo_info.root)
         self.refresh_data()
 
     def _on_worktree_switched(self, original_folder: str, worktree_path: str):
@@ -630,17 +671,11 @@ class SystemWorktreePage(QWidget):
         均不变），复用已探测的 repo_info 即时重建：零 git 探测、不清空页面、
         无「正在读取仓库信息…」占位闪烁。
         """
-        if not worktree_path or not os.path.isdir(worktree_path):
+        if self._repo_info is None or self._repo_info.root != original_folder:
+            return
+        if not self._save_workdir(worktree_path):
             return
         project = self._current_project
-        memory_mgr = self._get_memory_manager()
-        if memory_mgr is not None:
-            try:
-                memory_mgr.set_working_directory(project, worktree_path)
-            except Exception as e:
-                logger.warning(f"[worktree-manager] 持久化工作目录失败: {e}")
-        self._instance_workdir[project] = worktree_path
-        self._emit_working_dir(worktree_path)
         if self._repo_info is None or self._workdir_card is None:
             self.refresh_data()
             return
@@ -653,13 +688,14 @@ class SystemWorktreePage(QWidget):
     def _on_workdir_restored(self, path: str):
         """工作目录被外部删除后回退（不重建工作树）"""
         self._leave_turns()
-        self._instance_workdir[self._current_project] = path
-        self._emit_working_dir(path)
+        if self._save_workdir(path) and self._workdir_card is not None:
+            self._workdir_card.set_workdir(path)
 
     def refresh_style(self):
         """主题刷新：重建整页（内联样式在构造时写死）"""
         Colors.refresh()
         self._title.setStyleSheet(self._title_qss())
+        self._sync_workspaces()
         self._apply_plugin_icon()
         self._empty_hint.setStyleSheet(
             f"background: transparent; color: {Colors.TEXT_MUTED};"

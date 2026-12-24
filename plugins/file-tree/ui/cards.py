@@ -66,7 +66,7 @@ from qfluentwidgets import (
     isDarkTheme,
 )
 from qfluentwidgets import FluentIcon, FluentIconBase
-from app.plugins.sdk import caps_for
+from app.plugins.sdk import WorkspaceSelector, caps_for
 
 from .global_preview import GlobalPreviewDialog
 from .openwith import (
@@ -170,8 +170,12 @@ def _text_color(secondary: bool = False) -> str:
 def _file_tree_context(ctx: dict) -> dict:
     # 工作台页可能比会话窗口长寿。仅保留绘制和目录定位用到的值，
     # backend 只作 WorkbenchPanel 的就绪标志，不持有后端实例。
-    fields = ("colors", "is_dark", "card_bg", "font_family", "font_size", "project_root")
-    return {**{k: ctx[k] for k in fields if k in ctx}, "backend": bool(ctx.get("backend"))}
+    fields = ("colors", "is_dark", "card_bg", "font_family", "font_size", "project_root", "project_name")
+    paths = WorkspaceSelector.roots(
+        ctx.get("project_name"), ctx.get("project_root"), ctx.get("backend"), ctx.get("main_widget")
+    )
+    return {**{k: ctx[k] for k in fields if k in ctx}, "backend": bool(ctx.get("backend")), "workspace_paths": paths}
+
 
 def _ctx_text_color(ctx: dict, secondary: bool = False) -> str:
     colors = ctx.get("colors", {})
@@ -744,6 +748,9 @@ class FileTreeCard(QWidget):
         self._folder_btn.default_clicked.connect(self._open_root_folder)
         self._folder_btn.menu_clicked.connect(self._show_root_open_with_menu)
 
+        self._workspace = WorkspaceSelector(self._tree_header)
+        self._workspace.currentIndexChanged.connect(self._select_workspace)
+        head.addWidget(self._workspace, 1)
         head.addWidget(self._root_label, 1)
         head.addWidget(self._search_btn)
         head.addWidget(self._quick_btn)
@@ -1244,6 +1251,26 @@ class FileTreeCard(QWidget):
             self._context = _file_tree_context(ctx)
             self._context_provider = lambda _ctx=self._context: _ctx
 
+    def _select_workspace(self):
+        self._set_tree_root(self._workspace.currentData() or "")
+        self._async_load_tree()
+
+    def _set_tree_root(self, root: str):
+        if self._project_root and not _same_path(root, self._project_root):
+            self._watcher.clear()
+            self._invalidate_name_index()
+            self._search_edit.clear()
+            self._search_bar.hide()
+            self._pending_reveal_path = ""
+            self._pending_reveal_scanned.clear()
+            if self._stack.currentIndex() != _PAGE_PREVIEW:
+                self._placeholder.setText("正在加载文件树...")
+                self._stack.setCurrentIndex(1)
+        self._project_root = root
+        self._root_label.setText(root)
+        self._tree_view.project_root = root
+        self._watcher.set_root(root)
+
     # ── 主题色 ──
 
     def _apply_latest_theme(self):
@@ -1255,10 +1282,11 @@ class FileTreeCard(QWidget):
             return
 
         self._colors = _make_colors_from_context(ctx)
-        self._project_root = ctx.get("project_root", "")
-        self._root_label.setText(self._project_root)
-        self._tree_view.project_root = self._project_root
-        self._watcher.set_root(self._project_root)
+        if "workspace_paths" not in ctx:
+            ctx = _file_tree_context(ctx)
+        paths = ctx["workspace_paths"]
+        self._root_label.setVisible(len(paths) <= 1)
+        self._set_tree_root(self._workspace.set_paths(ctx.get("project_name", ""), paths))
 
         tc = _ctx_text_color(ctx)
         font_family = ctx.get("font_family", "Microsoft YaHei")
@@ -1409,6 +1437,8 @@ class FileTreeCard(QWidget):
     def _async_load_tree(self, target_dir: Optional[str] = None):
         scan_dir = target_dir or self._project_root
         if not scan_dir or not os.path.isdir(scan_dir):
+            if not target_dir:
+                self._reset_scan_queue()
             self._show_error("项目目录不存在，请先设置工作目录")
             return
 
@@ -1416,6 +1446,13 @@ class FileTreeCard(QWidget):
             self._request_scan(scan_dir, self._on_root_scan_done, urgent=True)
         else:
             self._request_scan(scan_dir, lambda entries, _d=scan_dir: self._on_child_scan_done(entries, _d))
+
+    def _reset_scan_queue(self):
+        self._scan_queue = []
+        self._scan_queued.clear()
+        self._source_model.clear_all_loading()
+        self._source_model.clear_failed()  # 重扫重置熔断（点刷新可恢复失败目录）
+        self._scan_gen += 1
 
     def _request_scan(self, scan_dir: str, on_done, *, urgent: bool = False) -> bool:
         """请求扫描（串行队列 + 幂等去重），返回是否新入队
@@ -1435,11 +1472,7 @@ class FileTreeCard(QWidget):
         """
         key = os.path.normcase(os.path.normpath(scan_dir))
         if urgent:
-            self._scan_queue = []
-            self._scan_queued.clear()
-            self._source_model.clear_all_loading()
-            self._source_model.clear_failed()  # 重扫重置熔断（点刷新可恢复失败目录）
-            self._scan_gen += 1
+            self._reset_scan_queue()
         elif key in self._scan_queued:
             return False  # 已排队 / 在途：幂等，不重复排
         self._scan_queued.add(key)
@@ -1592,7 +1625,7 @@ class FileTreeCard(QWidget):
             keep_preview = False
             if self._stack.currentIndex() == _PAGE_PREVIEW:
                 previewed = self._preview_page.current_path() if self._preview_page is not None else ""
-                keep_preview = not (model_root and _path_within(previewed, model_root))
+                keep_preview = _path_within(previewed, scan_dir) or not _path_within(previewed, model_root)
             if keep_preview:
                 self._flush_pending_reveal()
                 return
@@ -2522,6 +2555,10 @@ class FileTreeCard(QWidget):
             return False
         if self._preview_page is not None and not self._preview_page.confirm_switch():
             return True  # 用户取消切换（未保存确认）：不算失败，避免宿主降级开系统程序
+        # 嵌套绑定按最长匹配定位，等对应根目录扫描完成后再展开文件。
+        root = max((p for p in self._workspace.paths if _path_within(path, p)), key=len, default="")
+        if root and not _same_path(root, self._project_root):
+            self._workspace.setCurrentIndex(self._workspace.index_of(root))
         self._pending_reveal_path = os.path.normpath(path)
         self._pending_reveal_scanned.clear()
         self._advance_pending_reveal()
@@ -2558,6 +2595,8 @@ class FileTreeCard(QWidget):
         """
         path = self._pending_reveal_path
         if not path:
+            return
+        if self._project_root and not _same_path(self._project_root, self._source_model.project_root()):
             return
         if self._reveal_in_tree(path):
             self._pending_reveal_path = ""
@@ -2793,7 +2832,7 @@ class FileTreeCard(QWidget):
         """树里右键引用整个文件（图片走胶囊，文本走胶囊或 @路径）"""
         if not path:
             return
-        ok, how = quote_to_input(path, root=self._project_root)
+        ok, how = quote_to_input(path, root=self._workspace.itemData(0) or "")
         if not ok:
             self._notify("引用失败：输入框不可用")
             return
@@ -2811,7 +2850,7 @@ class FileTreeCard(QWidget):
         if not path:
             return
         ok, _how = quote_to_input(
-            path, start=start, end=end, text=text, root=self._project_root
+            path, start=start, end=end, text=text, root=self._workspace.itemData(0) or ""
         )
         if not ok:
             self._notify("引用失败：输入框不可用")

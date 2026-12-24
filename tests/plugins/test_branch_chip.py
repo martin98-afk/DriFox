@@ -102,6 +102,11 @@ def test_worktree_menu_lists_worktrees_and_switches(branch_mod, qapp, monkeypatc
         assert second.text() == "feat/x" and second.data(menu_mod._CHECK_ROLE) is False
         assert second.data(Qt.UserRole) == str(wt_dir)
         assert menu.search.placeholderText() == "搜索DriFox-Servo分支"
+        assert menu.new_worktree.text() == "新建子工作树" and menu.manage.text() == "管理工作树"
+        panel_layout = menu._panel.layout()
+        assert panel_layout.indexOf(menu.new_worktree) < panel_layout.indexOf(
+            menu.manage
+        ), "新建子工作树按钮要在管理工作树之上"
         menu.search.setText("feat")
         assert first.isHidden() and not second.isHidden()
         menu._choose(second)
@@ -109,6 +114,112 @@ def test_worktree_menu_lists_worktrees_and_switches(branch_mod, qapp, monkeypatc
     finally:
         if not sip.isdeleted(menu):
             menu.close()
+
+
+def test_worktree_menu_new_button_opens_prompt(branch_mod, qapp, monkeypatch, tmp_path):
+    """点「新建子工作树」→ 关闭菜单并进入新建流程。"""
+    from types import SimpleNamespace
+
+    from PyQt5 import sip
+
+    menu_mod = importlib.import_module("branch_menu")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    info = SimpleNamespace(
+        worktrees=[SimpleNamespace(path=str(repo), branch="dev", is_main=True, is_bare=False)]
+    )
+    monkeypatch.setattr(menu_mod.GitWorktreeDetector, "get_repo_info", staticmethod(lambda *a, **k: info))
+    prompts = []
+    monkeypatch.setattr(menu_mod, "_prompt_new_worktree", lambda host, root, branch: prompts.append((host, root, branch)))
+    host = SimpleNamespace(
+        _current_project="DriFox-Servo",
+        _resolve_project_workdir=lambda: str(repo),
+        _switch_to_worktree=lambda path: None,
+    )
+    menu = menu_mod.WorktreeMenu(None, host)
+    menu.open()
+    try:
+        menu.new_worktree.click()
+        assert prompts == [(host, str(repo), "dev")]
+        assert not menu.isVisible()
+    finally:
+        if not sip.isdeleted(menu):
+            menu.close()
+
+
+def test_prompt_new_worktree_creates_and_switches(branch_mod, qapp, monkeypatch, tmp_path):
+    """输入分支名 → 后台建树（.worktrees/<名>）→ 写 human 标 → 切到新工作树。"""
+    import os
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import QObject, pyqtSignal
+
+    menu_mod = importlib.import_module("branch_menu")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    calls = []
+
+    class _Sig(QObject):
+        finished = pyqtSignal(object)
+        failed = pyqtSignal(str)
+
+    class _Worker:
+        def __init__(self, fn, *args):
+            self.fn = fn
+            self.args = args
+            self.signals = _Sig()
+
+    class _Pool:
+        def start(self, worker):
+            calls.append(("pool_start", worker))
+
+    def _fake_job(root, branch, wt_dir, base):
+        calls.append(("job", root, branch, wt_dir, base))
+        os.makedirs(wt_dir, exist_ok=True)
+        return wt_dir
+
+    section = SimpleNamespace(
+        _WorktreeTaskWorker=_Worker,
+        _WORKTREE_POOL=_Pool(),
+        _create_worktree_job=_fake_job,
+        write_worktree_creator=lambda wt_dir, who: calls.append(("creator", wt_dir, who)),
+        _invalidate_repo_cache=lambda root: calls.append(("invalidate", root)),
+        _show_infobar=lambda *a, **k: calls.append(("infobar", a, k)),
+        _brief=lambda msg: msg,
+    )
+    monkeypatch.setattr(menu_mod, "_load_worktree_section", lambda: section)
+    monkeypatch.setattr(menu_mod, "_invalidate_branch_cache", lambda: calls.append(("branch_cache",)))
+
+    monkeypatch.setattr(menu_mod, "_notify_worktree_changed", lambda summary: calls.append(("changed", summary)))
+
+    import app.plugins.sdk as sdk
+
+    class _Dialog:
+        def __init__(self, **kwargs):
+            calls.append(("dialog", kwargs))
+            self.input = SimpleNamespace(text=lambda: "DriFox/new")
+
+        def exec_(self):
+            return 1
+
+    monkeypatch.setattr(sdk, "SingleInputDialog", _Dialog)
+    switched = []
+    host = SimpleNamespace(
+        _current_project="DriFox-Servo",
+        _switch_to_worktree=lambda path: switched.append(path),
+    )
+    menu_mod._prompt_new_worktree(host, str(repo), "dev")
+    workers = [c[1] for c in calls if c[0] == "pool_start"]
+    assert len(workers) == 1
+    worker = workers[0]
+    worker.signals.finished.emit(worker.fn())
+    target = os.path.join(str(repo), ".worktrees", "DriFox-new")
+    assert ("job", str(repo), "DriFox/new", target, "HEAD") in calls
+    assert ("creator", target, "human") in calls
+    assert switched == [target]
+
+    assert ("changed", f"created {target}") in calls
+    assert menu_mod._PENDING_CREATES == []
 
 
 def test_chip_drag_release_does_not_trigger(branch_mod, qapp, monkeypatch):

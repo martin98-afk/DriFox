@@ -1437,17 +1437,9 @@ class FileMentionCard(QWidget):
 
     @staticmethod
     def _workspace_labels(roots):
-        """同名目录按绑定顺序编号，浏览和手动输入使用同一套路径。"""
-        used_names = set()
-        for root in roots:
-            base = os.path.basename(root) or os.path.splitdrive(root)[0] or "工作区"
-            name = base
-            number = 2
-            while name.casefold() in used_names:
-                name = f"{base} ({number})"
-                number += 1
-            used_names.add(name.casefold())
-            yield name, root
+        from app.utils.app_paths import workspace_labels
+
+        return workspace_labels(roots)
 
     def resolve_mention_path(self, token: str) -> str:
         if self._additional_roots and not os.path.isabs(token):

@@ -1319,6 +1319,14 @@ class ToolExecutor:
             "denied_tools": self._denied_tools_for_call(hook_context, session_id),
         }
 
+        # 仅按需查询工作区，按发起会话定位项目，不读取前台窗口的当前项目。
+        if getattr(reg, "metadata", {}).get("project_workspaces") and session_id and self._backend:
+            project = self._backend.get_session_project(session_id)
+            ctx["project"] = project
+            memory = self._backend.memory_manager
+            if project and memory and not getattr(self._backend.get_current_session(session_id), "is_temp", False):
+                ctx["additional_workspaces"] = memory.additional_workspaces(project, ctx["workdir"])
+
         if (bridge := (hook_context or {}).get("_nested_dispatch")) and reg.metadata.get("nested_tools"):
             ctx["dispatch_readonly"] = bridge.dispatch
             ctx["is_cancelled"] = bridge.cancelled
