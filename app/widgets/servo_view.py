@@ -787,12 +787,14 @@ class ServoView(QWidget):
     _header = struct.Struct("<III")
     _max_bytes = 128 * 1024 * 1024
 
-    def __init__(self, parent=None, *, executable: Path | None = None, remote: bool = False, transparent: bool = False, chat_owner=None, storage_dir: Path | None = None):
+    def __init__(self, parent=None, *, executable: Path | None = None, remote: bool = False, transparent: bool = False, chat_owner=None, storage_dir: Path | None = None, user_zoom: bool = False):
         super().__init__(parent)
         self._executable = executable
         self._remote = remote
         self._transparent = transparent
         self._page_zoom = 1.0
+        # 系统内页面默认禁止用户缩放（捏合/Command 滚轮/多指触摸）；插件 WebView 传 True。
+        self._user_zoom = bool(user_zoom)
         self.can_go_back = False
         self.can_go_forward = False
         self._document: QTemporaryFile | None = None
@@ -897,6 +899,7 @@ class ServoView(QWidget):
         self._user_content = ([], [])
         self._location_sources = {}
         self._touch_points = {}
+        self._ignore_multi_touch = False
         self._lock_anchor = None
         self._pointer_restore_position = None
         self._last_pointer = QPoint()
@@ -1899,6 +1902,20 @@ class ServoView(QWidget):
                 event.accept()
                 return True
         if event.type() in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
+            if not self.__dict__.get("_user_zoom", False):
+                if event.type() == QEvent.TouchBegin:
+                    self._ignore_multi_touch = False
+                if len(event.touchPoints()) > 1 and not self._ignore_multi_touch:
+                    # 第二指加入时取消已发给 Servo 的按下并忽略整组触点，避免宿主按多点触摸捏合缩放。
+                    for key, pos in self._touch_points.items():
+                        self._send_pointer("touch", pos, phase="Cancel", id=key, pen=False)
+                    self._touch_points.clear()
+                    self._ignore_multi_touch = True
+                if self._ignore_multi_touch:
+                    if event.type() == QEvent.TouchEnd:
+                        self._ignore_multi_touch = False
+                    event.accept()
+                    return True
             phases = {Qt.TouchPointPressed: "Down", Qt.TouchPointMoved: "Move", Qt.TouchPointReleased: "Up"}
             for point in event.touchPoints():
                 phase = phases.get(point.state())
@@ -1911,6 +1928,7 @@ class ServoView(QWidget):
             event.accept()
             return True
         if event.type() == QEvent.TouchCancel:
+            self._ignore_multi_touch = False
             for key, pos in self._touch_points.items():
                 self._send_pointer("touch", pos, phase="Cancel", id=key, pen=False)
             self._touch_points.clear()
@@ -1921,7 +1939,7 @@ class ServoView(QWidget):
             if self.receivers(self.controlWheel):
                 pos = event.localPos()
                 self.controlWheel.emit(factor, pos.x(), pos.y())
-            else:
+            elif self.__dict__.get("_user_zoom", False):
                 self.setPageZoom(min(5.0, max(0.25, self._page_zoom * factor)))
             event.accept()
             return True
@@ -2019,7 +2037,8 @@ class ServoView(QWidget):
     def wheelEvent(self, event):
         # mac 默认把 Command 映射为 ControlModifier；若关闭交换则走 MetaModifier，两者都接。
         zoom_held = event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier)
-        if zoom_held and self.receivers(self.controlWheel):
+        zoom_receiver = bool(self.receivers(self.controlWheel))
+        if zoom_held and (zoom_receiver or self.__dict__.get("_user_zoom", False)):
             # 高精度设备（触控板）给出细粒度 pixelDelta，按 40px 一步；
             # 普通滚轮 pixelDelta 为空或 angleDelta 给出整格，用 angleDelta/120（一格 120）。
             pixel = event.pixelDelta().y()
@@ -2027,8 +2046,12 @@ class ServoView(QWidget):
             if pixel and abs(steps) < 0.1:
                 steps = pixel / 40.0
             if steps:
-                pos = event.posF()
-                self.controlWheel.emit(1.15 ** max(-8, min(8, steps)), pos.x(), pos.y())
+                factor = 1.15 ** max(-8, min(8, steps))
+                if zoom_receiver:
+                    pos = event.posF()
+                    self.controlWheel.emit(factor, pos.x(), pos.y())
+                else:
+                    self.setPageZoom(min(5.0, max(0.25, self._page_zoom * factor)))
                 event.accept()
                 return
         delta = event.pixelDelta()

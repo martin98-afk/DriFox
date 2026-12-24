@@ -996,7 +996,14 @@ registerPage('capabilities', function (row) {
     function hookMatcherPresets(event, toolNames){
         const ev = String(event || '');
         if(ev === 'PreToolUse' || ev === 'PostToolUse'){
-            const names = (toolNames && toolNames.length) ? toolNames : HOOK_MATCH_FALLBACK_TOOLS;
+            const names = ((toolNames && toolNames.length) ? toolNames : HOOK_MATCH_FALLBACK_TOOLS).slice();
+            const common = HOOK_MATCH_FALLBACK_TOOLS;
+            names.sort((a, b) => {
+                const ra = common.indexOf(a) < 0 ? 999 : common.indexOf(a);
+                const rb = common.indexOf(b) < 0 ? 999 : common.indexOf(b);
+                if(ra !== rb) return ra - rb;
+                return a < b ? -1 : (a > b ? 1 : 0);
+            });
             return {
                 hint: '匹配工具名，可多选，选中项自动用 | 连接；留空匹配所有工具',
                 options: names.map(v => ({value: v, label: v})),

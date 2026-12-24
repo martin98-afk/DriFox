@@ -50,6 +50,7 @@ from PyQt5.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QTextCharFormat,
     QTextCursor,
     QTextDocument,
     QTouchDevice,
@@ -13695,6 +13696,10 @@ class PlainTextViewer(QWidget):
         # [PERF P0] 流式增量高度基线：最后一次全量测量 setFixedSize 定型的宽度。
         # None = 宽度尚未定型（懒创建后未全量测量过），增量路径回退全量。
         self._stream_base_w = None
+        # 内联附件胶囊分段（[(文本, 附件路径或 None), ...]）；None = 纯文本。
+        # 由 MessageCard.set_input_attachments 生成，胶囊外观复用输入框的 FileMentionObject。
+        self._segments = None
+        self._mention_object = None
         self._init_ui()
         # 性能优化：添加 resize 防抖定时器
         self._resize_debounce_timer = QTimer(self)
@@ -13730,6 +13735,7 @@ class PlainTextViewer(QWidget):
         # 气泡内禁横向滚动：超宽行强制软换行（达上限自动折行，不出横向滚动条）
         self.text_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
+        self._install_mention_handler(self.text_edit.document())
         self._apply_text_style()
         # [I3] QTextEdit 内部滚轮改走 install_fast_wheel：关 qfw SmoothScrollDelegate
         # 400ms/24 帧平滑动画（T5 实证内滚叠加透明层 667 paint/格），一次到位。
@@ -13744,6 +13750,52 @@ class PlainTextViewer(QWidget):
         self.setMinimumHeight(40)
         # 用户消息卡片最大高度：超出后由 QTextEdit 内部滚动条处理滚动
         self.setMaximumHeight(self.MAX_HEIGHT)
+
+    #: 气泡里胶囊文件名的最大像素宽度（输入框 148px 太短，气泡宽度更宽裕）
+    MENTION_MAX_TEXT_WIDTH = 300
+
+    def _ensure_mention_object(self):
+        """内联附件胶囊的绘制对象（复用输入框 FileMentionObject，延迟导入避免循环依赖）"""
+        if self._mention_object is None:
+            from app.widgets.bottom_input_area import FileMentionObject
+
+            self._mention_object = FileMentionObject(self, max_text_width=self.MENTION_MAX_TEXT_WIDTH)
+        return self._mention_object
+
+    def _install_mention_handler(self, doc):
+        """给文档注册内联附件胶囊处理器
+
+        ⚠️ 文档里存在 objectType 的 U+FFFC 时，未注册 handler 的布局会直接崩溃
+        （offscreen 实测 segfault），测量文档与显示文档都必须注册。
+        """
+        from app.widgets.bottom_input_area import _FILE_MENTION_TYPE
+
+        doc.documentLayout().registerHandler(_FILE_MENTION_TYPE, self._ensure_mention_object())
+
+    def _fill_document(self, doc):
+        """按当前内容重建文档：纯文本，或「文本 + 内联附件胶囊」分段"""
+        from app.widgets.bottom_input_area import (
+            _FILE_MENTION_PATH_PROP,
+            _FILE_MENTION_TYPE,
+            _OBJECT_REPLACEMENT,
+        )
+
+        doc.clear()
+        cursor = QTextCursor(doc)
+        segments = self._segments
+        if not segments:
+            if self._text:
+                cursor.insertText(self._text)
+            return
+        for text, path in segments:
+            if path is None:
+                if text:
+                    cursor.insertText(text)
+            else:
+                fmt = QTextCharFormat()
+                fmt.setObjectType(_FILE_MENTION_TYPE)
+                fmt.setProperty(_FILE_MENTION_PATH_PROP, path)
+                cursor.insertText(_OBJECT_REPLACEMENT, fmt)
 
     def _apply_text_style(self):
         """应用文本样式（从 Colors token 读取颜色）
@@ -13800,6 +13852,8 @@ class PlainTextViewer(QWidget):
             # 复现须整体回退本改动
             self.text_edit.setPlainText(self._text + text)
         self._text += text
+        # 追加纯文本后分段与文档不再对应，测量回退纯文本（用户卡不走流式，仅防御）
+        self._segments = None
         # 🐛 内部滚动条「发送后默认置底」（2026-11-15 真机）：上面用 End 位置的
         # QTextCursor 插入会让 QTextEdit 的可见光标落到文档末尾（共享
         # QTextDocument），随后气泡定型 setFixedSize → QTextEdit 重排
@@ -13878,12 +13932,15 @@ class PlainTextViewer(QWidget):
     def get_plain_text(self) -> str:
         return self._text
 
-    def set_text(self, text: str):
+    def set_text(self, text: str, segments=None):
+        """设置正文。segments 非空时为分段列表 [(文本, 附件路径或 None), ...]，
+        路径项渲染为内联附件胶囊（与输入框同款），text 仍是纯文本口径。"""
         self._text = text
+        self._segments = segments
         # [PERF] 文本被整体替换（可能变短）→ “超高”结论不再必然成立，失效单调缓存
         self._tall_cap = 0
         self._stream_base_w = None  # 宽度自适应语义随文本重置，待全量重定基线
-        self.text_edit.setPlainText(text)
+        self._fill_document(self.text_edit.document())
         # 设置文档宽度以确保正确计算换行
         vp_width = self.text_edit.viewport().width()
         if vp_width > 0:
@@ -13924,6 +13981,7 @@ class PlainTextViewer(QWidget):
         doc = QTextDocument()
         doc.setDefaultFont(src.defaultFont())
         doc.setDocumentMargin(src.documentMargin())
+        self._install_mention_handler(doc)
         return doc
 
     def _try_incremental_height(self) -> bool:
@@ -14033,7 +14091,7 @@ class PlainTextViewer(QWidget):
         # setTextWidth(w) 后立即读 size() 拿到旧宽缓存 → 短消息误判"多行"
         # 走 WIDE 分支钉死 MAX_HEIGHT（气泡下方大片空白的根因）
         doc = self._measure_document()
-        doc.setPlainText(self._text)
+        self._fill_document(doc)
         fm = QFontMetrics(self.text_edit.font())
 
         # ── 宽度自适应（ChatGPT 式）──
@@ -14151,6 +14209,7 @@ class PlainTextViewer(QWidget):
 
         # 清理文本缓存
         self._text = ""
+        self._segments = None
         self._tall_cap = 0
 
         # 清理 QTextEdit（关键修复：先清空内容，再释放文档）
@@ -14229,9 +14288,34 @@ class PlainTextViewer(QWidget):
             cursor = self.text_edit.textCursor()
             selected = cursor.selectedText()
             if selected:
-                clipboard.setText(selected)
+                clipboard.setText(self._expand_selected_mentions(selected, cursor))
                 return
         clipboard.setText(getattr(self, "attachment_copy_text", self._text))
+
+    def _expand_selected_mentions(self, text: str, cursor) -> str:
+        """选中文本里的内联附件胶囊（U+FFFC）展开为文件名，避免复制出替换字符"""
+        if "\ufffc" not in text:
+            return text
+        from app.widgets.bottom_input_area import _FILE_MENTION_PATH_PROP, _FILE_MENTION_TYPE
+
+        doc = cursor.document()
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        names = []
+        block = doc.findBlock(start)
+        while block.isValid() and block.position() < end:
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                if frag.isValid() and frag.charFormat().objectType() == _FILE_MENTION_TYPE:
+                    pos = frag.position()
+                    if start <= pos < end:
+                        path = frag.charFormat().stringProperty(_FILE_MENTION_PATH_PROP) or ""
+                        names.append(os.path.basename(path) or path)
+                it += 1
+            block = block.next()
+        for name in names:
+            text = text.replace("\ufffc", name, 1)
+        return text
 
     def _convert_text_to_html(self, text: str) -> str:
         """将纯文本转换为独立 HTML 页面"""

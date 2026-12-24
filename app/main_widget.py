@@ -2210,6 +2210,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._question_floating_widget.cancelled.connect(self._on_question_cancelled)
         self._question_floating_widget.previewRequested.connect(self._on_question_preview_requested)
         self._question_floating_widget.questionChanged.connect(self._on_question_page_changed)
+        self._question_floating_widget.userFocusChanged.connect(self._on_question_user_focus_changed)
         if not getattr(self, "_question_floating_registered", False):
             self._question_floating_registered = True
             self._card_manager.register_card(
@@ -26773,6 +26774,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """提问卡翻页（每题独立计时的重置信号）"""
         self._notify_question_event("page", {"index": int(index), "total": int(total)})
 
+    def _on_question_user_focus_changed(self, active: bool):
+        """提问卡获得/失去用户焦点 → 超时策略插件据此暂停/恢复倒计时"""
+        if getattr(self, "_is_destroyed", False):
+            return
+        self._notify_question_event("focus", {"active": bool(active)})
+
     # ══════════════════ question.control 能力（插件超时策略用） ══════════════════
 
     def _publish_request_activity(self, kind, summary="", call_id="", session=None):
@@ -26932,7 +26939,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 session = self._find_session_for_activity(sid)
                 if session is not None:
                     self._publish_request_activity("question_closed", "提问已结束", call_id, session=session)
-        elif event == "page" and not sid:
+        elif event in ("page", "focus") and not sid:
             payload["session_id"] = self._question_session_id()
         listeners = self.__dict__.get("_question_listeners") or []
         for callback in list(listeners):

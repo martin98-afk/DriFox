@@ -3,12 +3,18 @@
 from types import SimpleNamespace
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QImage
+from PyQt5.QtGui import QImage, QTextCursor
 from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
 
 from app.core.conversation.chat_session import ChatSession
 from app.core.conversation.message_content import normalize_message
 from app.main_widget import OpenAIChatToolWindow as Window
+from app.widgets.bottom_input_area import (
+    _FILE_MENTION_PATH_PROP,
+    _FILE_MENTION_TYPE,
+    FileMentionObject,
+)
+from app.widgets.card_viewers import PlainTextViewer
 from app.widgets.message_card import MessageCard
 from app.widgets.modules.chat_area_module import ChatMessageLayout
 from app.widgets.ui_helpers import add_message_to_layout
@@ -85,6 +91,36 @@ def test_manual_path_inline_reference_and_same_names(qtbot, tmp_path):
     assert len({c._label.text() for c in card._file_chips}) == 2
     card.refresh_theme()
     assert card.viewer.get_plain_text() == f"{paths[0]} 对比 a.txt"
+
+
+def test_inline_attachment_renders_as_pill(qtbot, tmp_path):
+    """气泡里的 [[basename]] 占位符渲染为附件胶囊，复制口径不变。"""
+    path = str(tmp_path / "截图_1224_204114.png")
+    raw = "看下 [[截图_1224_204114.png]] 这个效果"
+    content = raw.replace("[[截图_1224_204114.png]]", path)
+    card = _card(qtbot, raw, [path], content)
+    assert card.viewer.get_plain_text() == "看下 截图_1224_204114.png 这个效果"
+    assert card.get_plain_text() == content
+    doc = card.viewer.text_edit.document()
+    pills = []
+    block = doc.begin()
+    while block.isValid():
+        it = block.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.isValid() and frag.charFormat().objectType() == _FILE_MENTION_TYPE:
+                pills.append(frag.charFormat().stringProperty(_FILE_MENTION_PATH_PROP))
+            it += 1
+        block = block.next()
+    assert pills == [path]
+    # 气泡里胶囊文件名最大宽度放宽（输入框 148px）
+    assert card.viewer._mention_object._MAX_TEXT_WIDTH > FileMentionObject._MAX_TEXT_WIDTH
+    # 选中复制：胶囊展开为文件名，不留 U+FFFC
+    cursor = card.viewer.text_edit.textCursor()
+    cursor.select(QTextCursor.Document)
+    card.viewer.text_edit.setTextCursor(cursor)
+    card.viewer._copy_to_clipboard()
+    assert QApplication.clipboard().text() == "看下 截图_1224_204114.png 这个效果"
 
 
 def test_mixed_images_decode_failure_and_wrap(qtbot, tmp_path):

@@ -198,6 +198,7 @@ class WebView(QWidget):
             transparent=not remote,
             storage_dir=self._storage_dir,
             chat_owner=owner,
+            user_zoom=True,
         )
         if not remote:
             install_web_title_bar(view)

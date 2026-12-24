@@ -3558,6 +3558,11 @@ class FileMentionObject(QObject, QTextObjectInterface):
     # AppIcon → QIcon 缓存（构造 QIcon 涉及 SVG 解析，绘制期反复调用太贵）
     _icon_cache: dict[str, object] = {}
 
+    def __init__(self, parent=None, *, max_text_width: int | None = None):
+        super().__init__(parent)
+        if max_text_width is not None:
+            self._MAX_TEXT_WIDTH = int(max_text_width)
+
     def intrinsicSize(self, doc, posInDocument, format) -> QSizeF:  # noqa: A002
         """胶囊尺寸（由文档布局在排版时查询）"""
         name, fm = self._name_and_metrics(doc, format)

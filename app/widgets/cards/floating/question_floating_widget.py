@@ -13,6 +13,7 @@ from loguru import logger
 from PyQt5.QtCore import QEvent, QRectF, QVariantAnimation, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QKeySequence, QPalette, QPainter, QPen
 from PyQt5.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -697,6 +698,8 @@ class QuestionFloatingWidget(QWidget):
     heightChanged = pyqtSignal()
     # 翻页信号(index, total)：超时策略按「每题独立计时」消费，翻页即重置倒计时
     questionChanged = pyqtSignal(int, int)
+    # 用户焦点进出：True=用户正在卡片上交互（宿主转给超时策略暂停倒计时），False=离开继续
+    userFocusChanged = pyqtSignal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -711,6 +714,13 @@ class QuestionFloatingWidget(QWidget):
         # 倒计时：剩余秒数（None = 不显示徽标）+ 1Hz 刷新定时器
         self._countdown_left: Optional[int] = None
         self._countdown_timer: Optional[QTimer] = None
+        # 用户焦点追踪：程序自动聚焦（弹卡/翻页后的默认 Focus）不算用户焦点
+        self._user_focused = False
+        self._suppress_focus_probe = 0
+        self._app_event_filter_on = False
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._on_app_focus_changed)
         # 高度通知合并标志（见 _emit_height_changed）
         self._height_emit_pending = False
         # 高度严格跟随内容：即使容器处于 dock 模式（高度由 QSplitter 分配、
@@ -736,13 +746,78 @@ class QuestionFloatingWidget(QWidget):
         主动重算一次，纠正首帧错锁。
         """
         super().showEvent(event)
+        app = QApplication.instance()
+        if app is not None and not self._app_event_filter_on:
+            app.installEventFilter(self)
+            self._app_event_filter_on = True
         if event.isAccepted() and self._questions:
             from PyQt5.QtCore import QTimer
 
-            # 延迟到布局完成后聚焦，确保按钮在正确位置
-            QTimer.singleShot(0, lambda: self._next_btn.setFocus() if self.isVisible() else None)
+            # 延迟到布局完成后聚焦，确保按钮在正确位置（程序聚焦不算用户焦点）
+            QTimer.singleShot(0, self._focus_default_button)
             # 首帧布局完成后强制重算高度，纠正因宽度未定导致的锁高抖动
             QTimer.singleShot(0, self._resync_height_on_show)
+
+    def hideEvent(self, event):
+        """隐藏时拆除应用级过滤并清掉用户焦点（隐藏中不可能有用户焦点）。"""
+        app = QApplication.instance()
+        if app is not None and self._app_event_filter_on:
+            app.removeEventFilter(self)
+            self._app_event_filter_on = False
+        self._set_user_focused(False)
+        super().hideEvent(event)
+
+    # ── 用户焦点追踪（宿主超时策略据此暂停/恢复倒计时）──
+
+    def _set_user_focused(self, active: bool) -> None:
+        active = bool(active)
+        if active == self._user_focused:
+            return
+        self._user_focused = active
+        self.userFocusChanged.emit(active)
+
+    def _is_focus_inside(self, obj) -> bool:
+        """obj 是否为本卡片自身或其子孙控件（焦点在卡片区域内）。"""
+        if not isinstance(obj, QWidget):
+            return False
+        try:
+            return obj is self or self.isAncestorOf(obj)
+        except Exception:  # noqa: BLE001 - 析构中的包装对象
+            return False
+
+    def _window_active(self) -> bool:
+        win = self.window()
+        if win is None or win is self:
+            return True
+        try:
+            return bool(win.isActiveWindow())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _on_app_focus_changed(self, old, new) -> None:
+        """应用焦点变化：外部焦点进入卡片才算用户焦点（自动聚焦走抑制）。"""
+        if not self.isVisible():
+            return
+        inside_new = self._is_focus_inside(new)
+        inside_old = self._is_focus_inside(old)
+        if inside_new == inside_old:
+            return
+        if not inside_new:
+            self._set_user_focused(False)
+            return
+        if self._suppress_focus_probe or not self._window_active():
+            return
+        self._set_user_focused(True)
+
+    def _focus_default_button(self) -> None:
+        """把键盘焦点放到「下一步/提交」按钮；程序自动聚焦不得算作用户焦点。"""
+        if not self.isVisible():
+            return
+        self._suppress_focus_probe += 1
+        try:
+            self._next_btn.setFocus()
+        finally:
+            self._suppress_focus_probe -= 1
 
     def _resync_height_on_show(self):
         """首帧显示后、布局稳定时强制重算高度（消除显示瞬间抖动）
@@ -960,19 +1035,34 @@ class QuestionFloatingWidget(QWidget):
         self._apply_card_style()
 
     def eventFilter(self, obj, event):
+        etype = event.type()
+        # ── 用户焦点追踪（宿主超时策略据此暂停/恢复倒计时）──
+        # 点击/键盘落在卡片范围内 → 用户开始操作卡片；点在卡外或窗口失活 → 用户离开。
+        if etype == QEvent.MouseButtonPress:
+            if self.isVisible():
+                if self._is_focus_inside(obj):
+                    self._set_user_focused(True)
+                elif self._user_focused:
+                    self._set_user_focused(False)
+        elif etype == QEvent.KeyPress:
+            if self.isVisible() and not self._user_focused and self._is_focus_inside(obj):
+                self._set_user_focused(True)
+        elif etype in (QEvent.WindowDeactivate, QEvent.ApplicationDeactivate):
+            if self._user_focused:
+                self._set_user_focused(False)
         # 窗口 resize → 动态更新各区域最大高度
-        if event.type() == QEvent.Resize and obj is self.window() and obj is not None:
+        if etype == QEvent.Resize and obj is self.window() and obj is not None:
             self._update_dynamic_heights()
             return False
         # 问题文本内容 / 宽度变化 → 重算滚动区自适应高度，通知容器重排
         # （getattr 防御：eventFilter 安装早于 _question_label 创建）
-        if getattr(self, "_question_label", None) is obj and event.type() in (
+        if getattr(self, "_question_label", None) is obj and etype in (
             QEvent.Resize,
             QEvent.LayoutRequest,
         ):
             self._sync_question_area()
             return False
-        if obj is self._header_widget and event.type() == QEvent.MouseButtonPress:
+        if obj is self._header_widget and etype == QEvent.MouseButtonPress:
             self._toggle_collapse()
             return True
         return super().eventFilter(obj, event)
@@ -1114,6 +1204,7 @@ class QuestionFloatingWidget(QWidget):
         self._preview_payload = preview_payload
         # 每次新提问重置倒计时：宿主的超时策略重新下发才显示
         self.stop_countdown()
+        self._set_user_focused(False)
         # 新问题进来时自动展开
         if self._collapsed:
             self._toggle_collapse()
@@ -1136,6 +1227,7 @@ class QuestionFloatingWidget(QWidget):
         self._preview_payload = None
         self._preview_btn.setVisible(False)
         self.stop_countdown()
+        self._set_user_focused(False)
         self._full_clear_options()
         self.setVisible(False)
 
@@ -1260,13 +1352,15 @@ class QuestionFloatingWidget(QWidget):
             self._restore_answer(saved)
 
         self._update_footer(total)
+        # 新一页重新起算：清掉上一页遗留的「用户焦点暂停」（翻页即重新计时）
+        self._set_user_focused(False)
         # 翻页/首次渲染完成：通知宿主重置每题计时（超时策略逐题独立）
         self.questionChanged.emit(self._current_index, total)
         # 自动聚焦到下一步按钮，键盘操作立即可用
         # ★ 仅在可见时聚焦——否则 QStackedWidget 隐藏页的 setFocus()
         #   会从当前活动 Tab 的输入框窃取焦点（Tab 模式 bug）。
         if self.isVisible():
-            self._next_btn.setFocus()
+            self._focus_default_button()
 
     def _update_footer(self, total: int):
         is_first = self._current_index == 0

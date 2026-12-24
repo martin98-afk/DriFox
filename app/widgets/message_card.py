@@ -2560,6 +2560,7 @@ class MessageCard(SimpleCardWidget):
         self._lazy_rendered = True
 
         self._attachment_text = None
+        self._attachment_segments = None
         self._file_chips = []
         self._pending_previews = []
         self._preview_image_sources = []
@@ -2661,14 +2662,37 @@ class MessageCard(SimpleCardWidget):
             parent = os.path.basename(os.path.dirname(path))
             self._attachment_names[path] = f"{parent}/{name}" if names[name] > 1 and parent else name
 
-        def inline_name(match):
-            name = match.group(1)
-            if names[name] <= 0:
-                return ""
-            names[name] -= 1
-            return name
-
-        self._attachment_text = re.sub(r"\[\[([^\]]+)\]\]", inline_name, raw_text).strip()
+        # 占位符 [[basename]] → 内联附件胶囊（同名附件按出现顺序逐个匹配）
+        by_name = {}
+        for path in paths:
+            by_name.setdefault(os.path.basename(path), []).append(path)
+        used = Counter()
+        segments = []
+        parts = re.split(r"\[\[([^\]]+)\]\]", raw_text)
+        for index, part in enumerate(parts):
+            if index % 2 == 0:
+                if part:
+                    segments.append([part, None])
+                continue
+            candidates = by_name.get(part) or []
+            if used[part] < len(candidates):
+                segments.append([part, candidates[used[part]]])
+                used[part] += 1
+        # 对齐旧行为：整体 strip（裁掉首尾空白段）
+        while segments and segments[0][1] is None:
+            text = segments[0][0].lstrip()
+            if text:
+                segments[0][0] = text
+                break
+            segments.pop(0)
+        while segments and segments[-1][1] is None:
+            text = segments[-1][0].rstrip()
+            if text:
+                segments[-1][0] = text
+                break
+            segments.pop()
+        self._attachment_segments = [(text, path) for text, path in segments]
+        self._attachment_text = "".join(text for text, _ in self._attachment_segments)
         self._user_bubble.setHidden(not self._attachment_text)
         # 非视觉模型也可预览本地图片，不能因此改变模型收到的图片块。
         previews = image_paths or [p for p in paths if os.path.splitext(p)[1].lower() in IMAGE_EXTENSIONS]
@@ -5249,7 +5273,11 @@ class MessageCard(SimpleCardWidget):
             self.viewer._stable_md_len = 0
             self.viewer._schedule_render(immediate=True)
         elif hasattr(self.viewer, "set_text"):
-            self.viewer.set_text(rendered)
+            segments = getattr(self, "_attachment_segments", None)
+            if self.role == "user" and segments:
+                self.viewer.set_text(rendered, segments=segments)
+            else:
+                self.viewer.set_text(rendered)
         self._content_just_loaded = True
 
     def _reset_to_empty_welcome(self, welcome_md: str) -> None:

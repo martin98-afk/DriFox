@@ -57,16 +57,50 @@ def test_touchpad_contacts_do_not_reach_servo_or_cancel_a_touchscreen(qtbot, mon
     class Contacts(QTouchEvent):
         def touchPoints(self):
             return [
-                SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
-                for i in (1, 2)
+                SimpleNamespace(id=lambda: 1, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
             ]
 
     view.event(Contacts(QEvent.TouchBegin, screen))
     view.event(Contacts(QEvent.TouchBegin, pad))
     view.event(QTouchEvent(QEvent.TouchCancel, pad))
-    assert commands == [("touch", "Down", 1), ("touch", "Down", 2)]
+    assert commands == [("touch", "Down", 1)]
     view.event(QTouchEvent(QEvent.TouchCancel, screen))
-    assert commands[2:] == [("touch", "Cancel", 1), ("touch", "Cancel", 2)]
+    assert commands[1:] == [("touch", "Cancel", 1)]
+
+
+def test_system_servo_view_ignores_user_zoom(qtbot, qapp, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    device = QTouchDevice()
+    device.setType(QTouchDevice.TouchPad)
+    point = QPointF(40, 40)
+    qapp.sendEvent(view, QNativeGestureEvent(Qt.ZoomNativeGesture, device, point, point, point, 0.5, 0, 0))
+    assert view._page_zoom == 1.0
+    sent = []
+    monkeypatch.setattr(view, "_send_pointer", lambda cmd, pos, **kw: sent.append(cmd))
+    wheel = QWheelEvent(point, point, QPoint(0, 120), QPoint(), Qt.NoButton, Qt.ControlModifier, Qt.ScrollUpdate, False)
+    qapp.sendEvent(view, wheel)
+    assert view._page_zoom == 1.0
+    assert sent == ["wheel"]
+
+
+def test_system_servo_view_ignores_multi_touch_pinch(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    screen = QTouchDevice()
+    screen.setType(QTouchDevice.TouchScreen)
+    commands = []
+    monkeypatch.setattr(view, "_send_pointer", lambda cmd, pos, **kw: commands.append((cmd, kw["phase"], kw["id"])))
+
+    class Contacts(QTouchEvent):
+        def touchPoints(self):
+            return [
+                SimpleNamespace(id=lambda i=i: i, pos=lambda: QPointF(40, 40), state=lambda: Qt.TouchPointPressed)
+                for i in (1, 2)
+            ]
+
+    view.event(Contacts(QEvent.TouchBegin, screen))
+    assert commands == []
 
 
 def test_plugin_page_pinch_can_back_out_of_maximum(qtbot, qapp):

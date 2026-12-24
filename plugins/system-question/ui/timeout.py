@@ -42,6 +42,8 @@ class _WindowSession:
         self.pool = pool
         self.callback = None
         self.deadline: Optional[float] = None
+        # 用户焦点暂停时冻结的剩余秒数（非 None 表示计时暂停中）
+        self.paused_left: Optional[float] = None
         self.sec = 0
         self.action = "none"
         self.model_query = ""
@@ -224,9 +226,15 @@ class QuestionTimeoutController(QObject):
                 session.pool = pool
         if event == "asked":
             call_id = str(payload.get("tool_call_id") or payload.get("call_id") or "")
-            if call_id and session.tool_call_id == call_id and session.deadline is not None:
+            if (
+                call_id
+                and session.tool_call_id == call_id
+                and (session.deadline is not None or session.paused_left is not None)
+            ):
                 # 同一提问的重复通知（服务事件 + 切回重建卡）：不重置截止时间，
                 # 只刷新前台卡倒计时剩余秒数（切回前台后从提问发生时刻继续算）。
+                if session.paused_left is not None:
+                    return  # 用户焦点暂停中：冻结的剩余秒数不被重算
                 remaining = session.deadline - time.monotonic()
                 if remaining > 0:
                     self._safe_api(session, "countdown", int(remaining + 0.999), session_id=sid)
@@ -237,6 +245,7 @@ class QuestionTimeoutController(QObject):
             session.model_query = policy["model"]
             session.tool_call_id = call_id
             session.page_index = 0
+            session.paused_left = None
             if session.action == "none":
                 session.deadline = None
                 self._safe_api(session, "stop_countdown", session_id=sid)
@@ -263,15 +272,43 @@ class QuestionTimeoutController(QObject):
             if page_index is not None:
                 session.page_index = page_index
             if session.action != "none":
+                session.paused_left = None  # 新一页重新起算，清掉上一页的焦点暂停
                 session.deadline = time.monotonic() + float(session.sec)
                 self._safe_api(session, "countdown", session.sec, session_id=sid)
             return
+        if event == "focus":
+            self._on_focus_event(session, payload)
+            return
         if event == "closed":
             session.deadline = None
+            session.paused_left = None
             session.tool_call_id = ""
             session.action = "none"  # 下一题的计时策略由新的 asked 事件重定
             self._safe_api(session, "stop_countdown", session_id=sid)
             sessions.pop(sid, None)
+
+    def _on_focus_event(self, session: _WindowSession, payload: dict) -> None:
+        """用户焦点进出提问卡：进入时冻结剩余秒数并停徽标，离开时按剩余续跑。"""
+        if session.action == "none":
+            return
+        if payload.get("active"):
+            if session.deadline is None:
+                return
+            left = session.deadline - time.monotonic()
+            if left <= 0:
+                return  # 已到期：下一拍 tick 照常触发超时，不冻结
+            session.paused_left = left
+            session.deadline = None
+            self._safe_api(session, "stop_countdown", session_id=session.session_id)
+            return
+        if session.paused_left is None:
+            return
+        left = session.paused_left
+        session.paused_left = None
+        if left <= 0:
+            return
+        session.deadline = time.monotonic() + left
+        self._safe_api(session, "countdown", int(left + 0.999), session_id=session.session_id)
 
     def _on_tick(self) -> None:
         self._ensure_subscriptions()

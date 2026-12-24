@@ -184,6 +184,7 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
         raw_before = panel._hook_form(json.dumps({"mode": "load", "id": "hk_unit_1"}))
         assert raw_before["body"] == "echo initial-val"
         assert raw_before["statusMessage"] == "初始名称"
+        assert isinstance(raw_before.get("tools"), list)
 
         saved = panel._hook_form(
             json.dumps(
@@ -223,3 +224,37 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
 
         panel._reload.stop()
         panel.deleteLater()
+
+
+def test_hook_matcher_tools_use_claude_style_and_skip_mcp(monkeypatch):
+    """匹配条件多选候选：Claude 风格工具名（与 hook 上下文 tool_name 一致），MCP 工具不进候选"""
+    from app.tools.registry import ToolRegistry
+    from app.tools.tool_name_mapper import ToolNameMapper
+
+    fake_regs = [SimpleNamespace(name=n) for n in ("bash", "multi_edit", "mcp__fs__read")]
+    fake_registry = SimpleNamespace(list=lambda: fake_regs)
+    monkeypatch.setattr(ToolRegistry, "get_instance", classmethod(lambda cls: fake_registry))
+    claude_names = {"bash": "Bash", "multi_edit": "MultiEdit"}
+    monkeypatch.setattr(
+        ToolNameMapper,
+        "to_claude_style",
+        classmethod(lambda cls, name: claude_names.get(name, name)),
+    )
+
+    assert page.CapabilityPage._hook_matcher_tools() == ["Bash", "MultiEdit"]
+
+
+def test_hook_form_js_uses_matcher_chips_and_puts_exec_first_in_detail():
+    """静态回归：匹配条件为 chips+自定义正则；详情执行内容排在事件元信息之前"""
+    ui_dir = ROOT / "capability-manager" / "ui"
+    js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    css = (ui_dir / "view.css").read_text(encoding="utf-8")
+
+    assert "hookMatcherPresets" in js and "ca-he-chip" in js
+    assert "ca-he-segbtn" in js, "类型切换应为分段按钮，避免 Servo 下拉遮挡"
+    assert "ca-he-foot" not in js, "底部重复按钮组已移除，保存固定在页头"
+
+    build = js[js.index("function buildHookDetail") : js.index("function stringType")]
+    assert build.index("execCard=el(") < build.index("const ctx=el('section','ca-ctx')")
+    assert build.index("dbody.append(execCard)") < build.index("dbody.append(ctx)")
+    assert ".ca-exec-top" in css and ".ca-he-chips" in css
