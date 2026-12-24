@@ -33,11 +33,42 @@ def bridge_cls():
 
 class TestAgentRowStatusHint:
     def test_hint_visible_and_truncated(self, qapp, row_cls):
+        from PyQt5.QtGui import QPalette
+        from PyQt5.QtWidgets import QHBoxLayout, QLabel
+
+        long_text = "模型请求失败（InternalServerError），第 2/5 次重试，10s 后继续，后面还有很长很长很长很长的文案"
+        box = QLabel()
+        box.setFixedWidth(420)
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        right = QLabel("00:48")
+        right.setFixedWidth(88)
+
         row = row_cls("t1", "explore", "任务描述")
-        row.set_status_hint("模型请求失败（InternalServerError），第 2/5 次重试，10s 后继续，后面还有很长很长很长很长的文案")
-        assert row.status_label.isVisible() or not row.isVisible()  # 未 show 时不校验可见性
-        assert row.status_label.text().endswith("...")
-        assert len(row.status_label.text()) <= 45
+        # 用受限宽度模拟卡片内可分配宽度（360 ~ 88 ~ 6）
+        lay.addWidget(row, 1)
+        lay.addWidget(right, 0)
+        row.set_status_hint(long_text)
+        box.show()
+        qapp.processEvents()
+
+        lbl = row.status_label
+        width = lbl.contentsRect().width()
+        assert lbl.text() == long_text  # 原文完整保留，不被硬切 42 字
+        assert "InternalServerError" in lbl.toolTip()
+        warn_rgb = lbl.palette().color(QPalette.WindowText).rgb()
+        desc_rgb = row.desc_label.palette().color(QPalette.WindowText).rgb()
+        assert warn_rgb != desc_rgb  # 告警暖色 QSS 正常生效
+
+        shown = lbl.fontMetrics().elidedText(lbl.text(), lbl._elide_mode, width)
+        # width 足够时 warning 前段可读；绘制文本严格不超过可视宽
+        assert lbl.fontMetrics().horizontalAdvance(shown) <= width
+        tight = lbl.fontMetrics().elidedText(lbl.text(), lbl._elide_mode, 180)
+        assert "…" in tight
+        assert tight != long_text
+        box.close()
+        box.deleteLater()
 
     def test_empty_hint_hides(self, qapp, row_cls):
         row = row_cls("t2", "explore", "任务描述")

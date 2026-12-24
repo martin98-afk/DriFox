@@ -10,7 +10,7 @@ stop_requested）原样保留，供消息卡内嵌运行面板复用。主程序
 import time
 
 from PyQt5.QtCore import QRectF, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPixmap
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (
     QFrame,
@@ -30,6 +30,62 @@ from qfluentwidgets import FluentIcon
 from app.plugins.sdk import caps_for
 
 icons = caps_for("ui.icons", plugin="system-subagent", surface="ui") or FluentIcon
+
+
+def _clean_single_line(text: str) -> str:
+    return (text or "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+class _RowElidedLabel(QLabel):
+    """子代理行单行省略标签：self.text() 恒为原文，绘制时按可用宽度省略。
+
+    1. 普通 QLabel 的 minimumSizeHint 等于全文宽，行区 QScrollArea 禁用横向滚动
+       时会被长状态提示撑到上千像素宽，挤掉工具数和停止按钮；这里最小宽恒为 0。
+    2. 不把省略结果写回 QLabel 文本，展示层才截断，.text() 与测试始终能读到原文。
+    """
+
+    def __init__(self, text: str = "", parent=None, hint_width: int = 0, elide_mode=Qt.ElideRight):
+        super().__init__(_clean_single_line(text), parent)
+        self._hint_width = hint_width
+        self._elide_mode = elide_mode
+        self.setTextFormat(Qt.PlainText)
+        self.setWordWrap(False)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setToolTip(self.text())
+
+    def setText(self, text: str):
+        clean = _clean_single_line(text)
+        super().setText(clean)
+        self.setToolTip(clean)
+        self.updateGeometry()
+        self.update()
+
+    def minimumSizeHint(self):
+        fm = self.fontMetrics()
+        return QSize(0, max(1, fm.height() + 2))
+
+    def sizeHint(self):
+        fm = self.fontMetrics()
+        full_w = fm.horizontalAdvance(self.text()) + 8
+        w = min(full_w, self._hint_width) if self._hint_width > 0 else int(full_w)
+        return QSize(max(w, 4), max(1, fm.height() + 2))
+
+    def paintEvent(self, event):
+        text = self.text()
+        if not text:
+            return
+        rect = self.contentsRect()
+        fm = self.fontMetrics()
+        shown = fm.elidedText(text, self._elide_mode, max(1, rect.width()))
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.TextAntialiasing, True)
+            painter.setFont(self.font())
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            painter.drawText(rect, self.alignment() if self.alignment() else Qt.AlignVCenter | Qt.AlignLeft, shown)
+        finally:
+            painter.end()
 
 class RotatingIcon(QWidget):
     """用 QPainter 原地旋转 SVG，消除 QPixmap.transform 的 bounding-box 抖动"""
@@ -114,6 +170,7 @@ class AgentTaskRow(QFrame):
         self._is_expanded = False
         self._context_info = ""  # 上下文用量信息（如 token 数）
         self._delivery_status = ""
+        self._status_text = ""
 
         # 旋转图标（浅色主题时叠加半透明黑色以适配亮背景）
         self._rotating_icon = RotatingIcon(":/icons/执行中.svg", size=16, parent=self)
@@ -215,10 +272,13 @@ class AgentTaskRow(QFrame):
         self._rotating_icon.setFixedSize(16, 16)
         header_layout.addWidget(self._rotating_icon)
 
-        # Agent 名称标签
-        self.agent_label = QLabel(f" {self.agent_name} ", self._header_widget)
-        self.agent_label.setTextFormat(Qt.PlainText)
-        self.agent_label.setFont(get_unified_font(9))
+        # Agent 名称标签（建议宽随字体走，超长自定义角色名由上限与像素省略兜底）
+        ag_font = get_unified_font(9)
+        ag_fm = QFontMetrics(ag_font)
+        self.agent_label = _RowElidedLabel(f" {self.agent_name} ", self._header_widget)
+        self.agent_label.setMaximumWidth(ag_fm.horizontalAdvance("MMMMMMMMMMMM") + 24)
+        self.agent_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.agent_label.setFont(ag_font)
         Colors.refresh()
         self.agent_label.setStyleSheet(
             f"color: {Colors.REALTIME_ACCENT}; background-color: {Colors.REALTIME_TAG_BG}; "
@@ -226,38 +286,42 @@ class AgentTaskRow(QFrame):
         )
         header_layout.addWidget(self.agent_label)
 
-        # 任务描述
-        # 清洗描述：换行符替换为空格，截断过长文本
-        desc = self.task_desc.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+        # 任务描述与运行期提示：按弹性比例共享剩余宽度，二者最小宽都为 0，
+        # 无论面板多窄或状态多长都不会把整行撑出可视区。
+        cw = max(8, ag_fm.horizontalAdvance("字"))
+        desc = _clean_single_line(self.task_desc)
         self._full_desc = desc
-        if len(desc) > 55:
-            desc = desc[:55] + "..."
-        self.desc_label = QLabel(desc, self._header_widget)
+        self.desc_label = _RowElidedLabel(desc, self._header_widget, hint_width=int(cw * 30))
         self.desc_label.setObjectName("agentDescLabel")
         self.desc_label.setFont(get_unified_font(9))
-        self.desc_label.setWordWrap(False)
-        self.desc_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.desc_label.setMinimumWidth(20)
+        self.desc_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         header_layout.addWidget(self.desc_label, 1)
-        # 运行期提示（API 重试等异常进度；默认隐藏，不让常规任务多占宽度）
-        self.status_label = QLabel("", self._header_widget)
+
+        self.status_label = _RowElidedLabel("", self._header_widget, hint_width=int(cw * 20))
+        self.status_label.setMaximumWidth(int(cw * 34))
         self.status_label.setObjectName("agentStatusHint")
         self.status_label.setFont(get_unified_font(9))
-        self.status_label.setWordWrap(False)
         self.status_label.setVisible(False)
-        header_layout.addWidget(self.status_label)
+        header_layout.addWidget(self.status_label, 1)
 
         # 工具调用次数
         self.tool_count_label = QLabel("🔧0", self._header_widget)
         self.tool_count_label.setObjectName("agentToolCountLabel")
         self.tool_count_label.setFont(get_unified_font(9))
+        self.tool_count_label.setMinimumWidth(0)
+        self.tool_count_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         header_layout.addWidget(self.tool_count_label)
 
         # 耗时
         self.time_label = QLabel("⏱00:00", self._header_widget)
         self.time_label.setObjectName("agentTimeLabel")
         self.time_label.setFont(get_unified_font(9))
+        self.time_label.setMinimumWidth(0)
+        self.time_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         header_layout.addWidget(self.time_label)
+
+        self.setMinimumWidth(0)
+        self._header_widget.setMinimumWidth(0)
 
         self._main_layout.addWidget(self._header_widget)
 
@@ -276,6 +340,10 @@ class AgentTaskRow(QFrame):
         detail_layout = QGridLayout(self._detail_panel)
         detail_layout.setContentsMargins(28, 4, 8, 4)
         detail_layout.setSpacing(6)
+        # 两组内容列平分剩余宽度：进入会话与停止按钮等大，右列不被工具次数字宽顶出可视区
+        for col in range(4):
+            detail_layout.setColumnStretch(col, 1 if col in (1, 3) else 0)
+        self._detail_panel.setMinimumWidth(0)
 
         def _make_item(glyph, text: str, text_color: str = None) -> tuple:
             """返回 (icon_widget, label_widget)"""
@@ -291,8 +359,9 @@ class AgentTaskRow(QFrame):
             # 走 Row 级聚合 QSS 的 QLabel 文字色规则（此处仅当显式传色时才设）
             if text_color:
                 label.setStyleSheet(f"color: {c}; background: transparent;")
+            label.setMinimumWidth(0)
             label.setWordWrap(True)
-            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
             return icon, label
 
         # Row 0: 🧠 模型      | 🔧 工具调用
@@ -319,6 +388,8 @@ class AgentTaskRow(QFrame):
         self._enter_session_btn = QPushButton(icons.LINK.qicon(), "进入会话", self._detail_panel)
         self._enter_session_btn.setFont(get_unified_font(8))
         self._enter_session_btn.setFixedHeight(22)
+        self._enter_session_btn.setMinimumWidth(0)
+        self._enter_session_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         Colors.refresh()
         self._enter_session_btn.setStyleSheet(f"""
             QPushButton {{
@@ -344,6 +415,8 @@ class AgentTaskRow(QFrame):
         self._stop_btn_detail = QPushButton(icons.PAUSE.qicon(), "停止", self._detail_panel)
         self._stop_btn_detail.setFont(get_unified_font(8))
         self._stop_btn_detail.setFixedHeight(22)
+        self._stop_btn_detail.setMinimumWidth(0)
+        self._stop_btn_detail.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         Colors.refresh()
         self._stop_btn_detail.setStyleSheet(f"""
             QPushButton {{
@@ -406,12 +479,10 @@ class AgentTaskRow(QFrame):
     # ── 公共方法 ──────────────────────────────────────
 
     def set_description(self, task_desc: str):
-        """更新任务描述（续聊复用行时替换为本轮追问内容）。"""
-        desc = (task_desc or "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+        """更新任务描述（续聊复用行时替换为本轮追问内容，显示宽度由控件按像素省略）。"""
+        desc = _clean_single_line(task_desc)
         self.task_desc = desc
         self._full_desc = desc
-        if len(desc) > 55:
-            desc = desc[:55] + "..."
         self.desc_label.setText(desc)
 
     def reopen(self, task_description: str = "", model_name: str = "", current_task_id: str = ""):
@@ -439,6 +510,7 @@ class AgentTaskRow(QFrame):
         if self._ctx_label_detail:
             self._ctx_label_detail.setText("—")
         self._delivery_status = ""
+        self._status_text = ""
         self.status_label.setText("")
         self.status_label.setVisible(False)
         self.time_label.setText("⏱00:00")
@@ -494,20 +566,20 @@ class AgentTaskRow(QFrame):
         """设置运行期提示文案（如 API 重试进度）；空串隐藏。"""
         if self._is_finished:
             return
-        text = (text or "").replace("\r", " ").replace("\n", " ").strip()
-        if len(text) > 42:
-            text = text[:42] + "..."
+        text = _clean_single_line(text).strip()
+        self._status_text = text
         self.status_label.setText(text)
         self.status_label.setVisible(bool(text))
 
     def status_hint(self) -> str:
-        """返回当前阶段或重试提示，供桥接迁移和测试读取。"""
-        return self.status_label.text()
+        """返回当前阶段或重试提示原文（不受像素省略影响），供桥接迁移和测试读取。"""
+        return self._status_text
 
     def set_delivery_status(self, text: str):
         """设置完成后的投递状态，完成行也允许更新。"""
-        text = (text or "").replace("\r", " ").replace("\n", " ").strip()
+        text = _clean_single_line(text).strip()
         self._delivery_status = text
+        self._status_text = text
         self.status_label.setText(text)
         self.status_label.setVisible(bool(text))
 
@@ -517,6 +589,7 @@ class AgentTaskRow(QFrame):
             return
         self.is_running = False
         self._is_finished = True
+        self._status_text = self._delivery_status
         self.status_label.setText(self._delivery_status)
         self.status_label.setVisible(bool(self._delivery_status))
         self.update_elapsed()

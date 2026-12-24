@@ -789,6 +789,57 @@ def test_panel_caps_height_and_scrolls_when_overflow(panel, qapp):
     assert panel._scroll.isHidden() is True
 
 
+def test_panel_long_status_hint_stays_within_viewport(panel, qapp):
+    """长运行状态提示不再把描述、耗时与「停止」按钮挤出可视区（回归 2026-12-24）。"""
+    from PyQt5.QtWidgets import QFrame, QVBoxLayout
+
+    host = QFrame()
+    lay = QVBoxLayout(host)
+    lay.setContentsMargins(12, 12, 12, 12)
+    host_panel = SubAgentRunPanel(host)
+    lay.addWidget(host_panel)
+
+    long_status = "模型请求失败（RateLimitError），第 4/5 次重试，10s 后继续"
+    long_desc = "正在并行深读 codefox 四块核心实现，逐条核对 DriFox 源码差异并整理借鉴清单"
+    for i in range(4):
+        tid = f"long_{i}"
+        host_panel.add_task(tid, "explore", long_desc)
+        host_panel.set_task_status(tid, long_status)
+    host_panel._rows["long_0"]._toggle_expand()
+
+    try:
+        for card_w in (1200, 800, 560, 460):
+            host.resize(card_w, 1000)
+            host.show()
+            qapp.processEvents()
+            host_panel._sync_scroll_height()
+            qapp.processEvents()
+
+            vp_w = host_panel._scroll.viewport().width()
+            assert vp_w == card_w - 24, (card_w, vp_w, host_panel.width())
+            assert host_panel._body_wrap.width() <= vp_w + 1
+            row = host_panel._rows["long_0"]
+            assert row.width() <= vp_w + 1
+
+            # 顶栏右侧指标：映射到 host 坐标，右边缘必须在 host 内边距内
+            right_limit = card_w - 12
+            status_right = row.status_label.mapTo(host, row.status_label.rect().topRight()).x()
+            time_right = row.time_label.mapTo(host, row.time_label.rect().topRight()).x()
+            stop_right = row._stop_btn_detail.mapTo(host, row._stop_btn_detail.rect().topRight()).x()
+            assert status_right <= right_limit, (card_w, status_right)
+            assert time_right <= right_limit, (card_w, time_right)
+            assert stop_right <= right_limit, (card_w, stop_right)
+
+            # 原文完整保留给 tooltip / 回读，不因省略丢掉错误类型
+            assert row.status_label.text() == long_status
+            assert "RateLimitError" in row.status_label.toolTip()
+            assert row.status_hint() == long_status
+    finally:
+        host.close()
+        host.deleteLater()
+        qapp.processEvents()
+
+
 def test_panel_wheel_scrolls_inside_when_overflow(panel, qapp):
     """超过最大高度后，滚轮在行区内部滚动（不靠外层卡片）。"""
     from PyQt5.QtCore import QPoint, QPointF, Qt

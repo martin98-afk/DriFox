@@ -34,9 +34,11 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QProxyStyle,
     QScrollArea,
     QPushButton,
     QSizePolicy,
+    QStyle,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -2113,6 +2115,66 @@ def _make_popout_icon() -> QIcon:
     _POPOUT_ICON_CACHE.append(icon)
     return icon
 
+
+class _MenuIconSizeStyle(QProxyStyle):
+    """把菜单图标度量放大到随字号缩放的尺寸（PM_SmallIconSize）。
+
+    QMenu 的图标框由 PM_SmallIconSize 决定，QSS 的 QMenu::icon width/height
+    在 Windows 下不生效（实测只认 left）；字号放大后图标仍是 16px，与文字
+    比例失衡。这里只覆写这一个度量，其余全部走基样式。
+    """
+
+    def __init__(self, px: int):
+        super().__init__()
+        self._px = int(px)
+
+    def pixelMetric(self, metric, option=None, widget=None):
+        if metric == QStyle.PM_SmallIconSize:
+            return self._px
+        return super().pixelMetric(metric, option, widget)
+
+
+_NEW_CHAT_MENU_ICON_CACHE: dict = {}
+
+
+def _make_new_chat_menu_icon(kind: str, px: int) -> QIcon:
+    """「新建对话」更多菜单图标：沙漏（临时对话页）/ 放大镜（搜索会话）。
+
+    两枚图标统一 1.9 线性描边、同一灰阶（浅色 #4b5563 / 深色 #d6d9de），
+    按 px 渲染后由 QIcon 缩放到菜单图标框，HiDPI 下保持清晰。
+    """
+    color = "#d6d9de" if isDarkTheme() else "#4b5563"
+    key = (kind, int(px), color)
+    cached = _NEW_CHAT_MENU_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if kind == "temp":
+        body = (
+            '<path d="M6 3h12M6 21h12"/>'
+            '<path d="M17 3v3.6a2 2 0 0 1-.6 1.4L12 12l-4.4-4a2 2 0 0 1-.6-1.4V3"/>'
+            '<path d="M17 21v-3.6a2 2 0 0 0-.6-1.4L12 12l-4.4 3.6a2 2 0 0 0-.6 1.4V21"/>'
+        )
+    else:
+        body = '<circle cx="10.8" cy="10.8" r="6.6"/><path d="M15.7 15.7L20 20"/>'
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        f'stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        f"{body}</svg>"
+    )
+    # 渲染 3x 物理像素后由 QIcon 缩放（与 _make_position_icon 同法，不设 DPR）
+    render_px = max(48, int(px) * 3)
+    pm = QPixmap(render_px, render_px)
+    pm.fill(Qt.transparent)
+    renderer = QSvgRenderer(svg.encode("utf-8"))
+    painter = QPainter(pm)
+    try:
+        renderer.render(painter)
+    finally:
+        painter.end()
+    icon = QIcon(pm)
+    _NEW_CHAT_MENU_ICON_CACHE[key] = icon
+    return icon
+
 def _build_plugin_context_menu(parent, kind: str, card_id: str, plugin_name: str, dispatch):
     """构建插件条目右键菜单（侧栏行与插件扩展弹窗网格共用）。
 
@@ -3552,21 +3614,33 @@ class TabPanel(QWidget):
 
         定位与样式对齐标题栏「切换页面」菜单：右缘对齐锚点、下沉 5px；
         RoundedMenu 保证 macOS 不走原生 NSMenu，QSS 圆角/行高才能生效。
+        图标与文字用确定几何：图标左缩 6px（距菜单外缘 12px），文字左 padding
+        12px + Qt 固定 4px 图标文字间隔 - 图标左缩 6px = 10px 间距。
         """
         from PyQt5.QtCore import QPoint
 
         menu = RoundedMenu(self._new_more_btn)
-        # 本菜单带图标项：收窄左 padding、图标定位到左侧列，避免图标与文字间距过大
+        # QSS 的 font-size 只影响绘制，QMenu 的 sizeHint 仍按默认字体算宽度，
+        # 图标宽度会被漏算导致菜单过窄；把菜单字体设成同一像素字号让宽度算对。
+        _menu_font = get_unified_font(13)
+        _menu_font.setPixelSize(scale_font_size(13))
+        menu.setFont(_menu_font)
+        icon_px = scale_icon_size(16)
+        if icon_px != 16:
+            # QMenu 图标框由 PM_SmallIconSize 决定，QSS 的 QMenu::icon width/height
+            # 在 Windows 下不生效（只认 left）；字号放大后图标仍 16px 会与文字比例失衡。
+            menu._icon_size_style = _MenuIconSizeStyle(icon_px)
+            menu.setStyle(menu._icon_size_style)
         menu.setStyleSheet(
             self._tab_menu_stylesheet()
-            + "QMenu::item { padding: 7px 14px 7px 4px; }"
-            + "QMenu::icon { left: 8px; width: 16px; height: 16px; }"
+            + f"QMenu::item {{ padding: 7px 12px 7px 12px; border-radius: 7px; {get_font_family_css()} }}"
+            + "QMenu::icon { left: 6px; }"
         )
-        temp_action = menu.addAction(get_icon("临时会话"), "新建临时对话页")
+        temp_action = menu.addAction(_make_new_chat_menu_icon("temp", icon_px), "新建临时对话页")
         page = self._history_page
         search_action = None
         if callable(getattr(page, "open_search", None)) and page.isVisible():
-            search_action = menu.addAction(FIF.SEARCH.icon(), "搜索会话")
+            search_action = menu.addAction(_make_new_chat_menu_icon("search", icon_px), "搜索会话")
         pos = self._new_more_btn.rect().bottomRight() + QPoint(1 - menu.sizeHint().width(), 5)
         pos.setX(max(pos.x(), -self._new_more_btn.x()))
         action = menu.exec_(self._new_more_btn.mapToGlobal(pos))
