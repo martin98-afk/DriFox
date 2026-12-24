@@ -262,6 +262,7 @@ def register(registry):
             default_params={"温度": 0.7, "最大Token": 8192},
             register_url="https://github.com/features/copilot",
             models=_MODELS,
+            models_dev_id="github-copilot",
             family="github_copilot",
             capabilities={
                 "extra_headers": _EXTRA_HEADERS,

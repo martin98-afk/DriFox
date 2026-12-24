@@ -112,22 +112,37 @@ def fetch_provider_models(
     status 供定时刷新服务判定「健康检查」结果（三元组向后兼容：旧调用方按
     二元组解包会忽略第三项）。
     """
-    headers = {"Authorization": f"Bearer {api_key}"} if auth_type == "bearer" else {}
+    base = api_url.rstrip("/")
+    auth = str(auth_type or "").lower()
+    headers: dict = {}
+    params = None
+    if auth == "bearer":
+        headers["Authorization"] = f"Bearer {api_key}"
+    elif auth == "anthropic":
+        # Anthropic 风格模型列表（codefox anthropic_models）：x-api-key + 版本头。
+        # 缺头时官方 /v1/models 必 401；limit 默认只有 20 条，显式放大。
+        headers["x-api-key"] = api_key
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["anthropic-version"] = "2023-06-01"
+        params = {"limit": 1000}
 
     urls_to_try = []
     if provider_name == "DeepSeek":
-        urls_to_try = [f"{api_url.rstrip('/')}/models"]
+        urls_to_try = [f"{base}/models"]
+    elif auth == "anthropic" and not base.endswith("/v1"):
+        # Anthropic 端点惯例 base 不含 /v1，模型列表路径需要补 /v1
+        urls_to_try = [f"{base}/v1/models", f"{base}/models"]
     else:
         urls_to_try = [
-            f"{api_url.rstrip('/')}/models",
-            f"{api_url.rstrip('/')}/v1/models",
+            f"{base}/models",
+            f"{base}/v1/models",
         ]
 
     last_error = ""
     last_status = "unreachable"
     for url in urls_to_try:
         try:
-            response = requests.get(url, headers=headers, timeout=10)
+            response = requests.get(url, headers=headers, timeout=10, params=params)
 
             if response.status_code == 200:
                 data = response.json()

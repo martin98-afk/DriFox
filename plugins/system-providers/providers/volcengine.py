@@ -154,13 +154,14 @@ def register(registry):
             register_url="https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
             models=[
                 "doubao-seed-code",
-                "kimi-k2.6 ",
+                "kimi-k2.6",
                 "kimi-k2.5",
                 "minimax-m2.7",
                 "glm-4.7",
                 "glm5.1",
             ],
-            models_dev_id="",
+            # 默认端点是 coding 端点（api/coding/v3），对应 models.dev 的 coding plan 目录
+            models_dev_id="volcengine-coding-plan",
             family="volcengine",
             capabilities={
                 "token_ratio": 1.00,  # 本地 token 估算校正系数（除数）；cl100k_base 基线经 OpenCode 验证已准确，统一 1.0；见 token_estimator._MODEL_TOKEN_RATIOS
