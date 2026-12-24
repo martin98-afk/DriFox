@@ -128,6 +128,20 @@ class ScrollFollowMixin:
             # 恢复/宽度同步」，非逐帧绘制，滚动本身由 Qt 原生滚动条即时跟手；
             # 100ms 单次单发（singleShot）在停手后仍保证一次收尾同步，不留残态。
             self._scroll_sync_timer.start(100)
+        # 用户刚移动视口后，把当前可见消息的位置记为锚点。后续 WebEngine
+        # 高度回报、懒加载重建或列表回收改变布局时，按这条消息复位视口，避免
+        # 用「距底距离」猜测收缩发生在哪一侧。输入钩子先于 setValue 调用，
+        # 因此此处读取的是本次滚动已经落地的位置。
+        if (
+            self._programmatic_scroll_depth <= 0
+            and self._has_recent_user_scroll_input()
+            and not self.__dict__.get("_thumb_dragging")
+        ):
+            try:
+                self._remember_reading_offset(None)
+            except (AttributeError, RuntimeError):
+                # 精简测试桩没有真实消息布局，不参与阅读锚点维护。
+                pass
         self._scroll_diag("scroll-changed", throttle=0.2)
 
     def _restore_scroll_value(self, value: int):
@@ -760,35 +774,59 @@ class ScrollFollowMixin:
                 return
             over = value - _mx
             wheel_up = self.__dict__.get("_history_wheel_up", False)
-            if over > 0 or (over == 0 and wheel_up):
+            reading = self.__dict__.get("_viewport_reading_anchor")
+            if over > 0 or (over == 0 and wheel_up) or reading is not None:
                 try:
                     viewport = self.chat_scroll_area.viewport()
                     viewport_h = viewport.height() if viewport is not None else 0
                 except (AttributeError, RuntimeError):
                     viewport_h = 0
                 follow = self._should_follow_bottom()
-                # Qt 即将把越界的旧 value 钳到新底。用户刚上滚、又没有卡片锚点时，
-                # 按收缩前的距底距离落位。其余阅读场景沿用小幅收缩垫高。
+                reading_target = None
+                if reading is not None:
+                    try:
+                        card, offset = reading
+                        if self._is_widget_alive(card) and card.parentWidget() is self.chat_container:
+                            if -offset >= card.height():
+                                offset = -max(0, card.height() - viewport_h)
+                                self._viewport_reading_anchor = (card, offset)
+                            reading_target = max(0, int(card.y()) - int(offset))
+                        else:
+                            self._forget_reading_offset()
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        reading_target = None
+
+                # Qt 即将把越界的旧 value 钳到新底。存在消息锚点时，先确保锚点
+                # 仍落在有效滚动范围内，后续统一由 _restore_reading_offset 对齐。
+                # 只有没有可见卡片锚点时，才退回到距底补偿或收缩垫高策略。
                 gap = prev_range[1] - value
-                keep_gap = (
-                    wheel_up
-                    and not self.__dict__.get("_viewport_reading_anchor")
-                    and not self.__dict__.get("_thumb_dragging")
-                    and self.__dict__.get("_jump_token") is None
-                    and 0 < gap <= _mx - _mn
-                )
-                hold = not keep_gap and 0 < over <= max(600, viewport_h) and not follow
-                if keep_gap:
-                    with self._programmatic_scroll():
-                        bar_now.setValue(_mx - gap)
-                elif hold:
-                    self._hold_viewport_on_shrink(over, value)
-                elif (
-                    follow
-                    and not self.__dict__.get("_thumb_dragging")
-                    and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
-                ):
-                    self._release_viewport_hold()
+                keep_gap = False
+                hold = False
+                if reading_target is not None:
+                    anchor_over = max(0, reading_target - _mx)
+                    hold = anchor_over > 0 and not follow
+                    if hold:
+                        self._hold_viewport_on_shrink(anchor_over, reading_target)
+                else:
+                    keep_gap = (
+                        wheel_up
+                        and not self.__dict__.get("_viewport_reading_anchor")
+                        and not self.__dict__.get("_thumb_dragging")
+                        and self.__dict__.get("_jump_token") is None
+                        and 0 < gap <= _mx - _mn
+                    )
+                    hold = not keep_gap and 0 < over <= max(600, viewport_h) and not follow
+                    if keep_gap:
+                        with self._programmatic_scroll():
+                            bar_now.setValue(_mx - gap)
+                    elif hold:
+                        self._hold_viewport_on_shrink(over, value)
+                    elif (
+                        follow
+                        and not self.__dict__.get("_thumb_dragging")
+                        and self.__dict__.get("_programmatic_scroll_depth", 0) <= 0
+                    ):
+                        self._release_viewport_hold()
                 # 惰性格式化：loguru 只在记录真正落盘时才 format，关闭 DEBUG 时
                 # 连 f-string 的拼接与 5 次 dict.get 都不发生。滚动是高频路径，
                 # 每次 range 收缩都走这里。

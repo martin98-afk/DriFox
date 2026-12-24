@@ -129,7 +129,6 @@ class BasePlatformAdapter(ABC):
             success=False,
             error="Platform does not support native voice sending"
         )
-
     def __init__(self) -> None:
         """初始化适配器。
 
@@ -140,6 +139,8 @@ class BasePlatformAdapter(ABC):
         self._connected = False
         self._last_error: Optional[str] = None
         self._message_handler: Optional[MessageHandler] = None
+        # start/stop 串行化锁（懒建：首次在事件循环内使用时创建）
+        self._lifecycle_lock_obj: Optional[asyncio.Lock] = None
         # 会话活跃状态
         self._active_sessions: Dict[str, asyncio.Event] = {}
         self._pending_messages: Dict[str, MessageEvent] = {}
@@ -327,6 +328,12 @@ class BasePlatformAdapter(ABC):
         return SendResult(success=False, error="streaming not supported", retryable=False)
 
 
+    def _lifecycle_lock(self) -> asyncio.Lock:
+        """start/stop 串行化锁（懒建，含 await 的 connect 期间防重入）。"""
+        if self._lifecycle_lock_obj is None:
+            self._lifecycle_lock_obj = asyncio.Lock()
+        return self._lifecycle_lock_obj
+
     async def start(self) -> bool:
         """
         启动适配器
@@ -337,27 +344,33 @@ class BasePlatformAdapter(ABC):
         if self._running:
             return True
 
-        success = await self.connect()
-        if success:
-            self._running = True
-            self._connected = True
-            logger.info(f"[{self.name}] Started")
-        return success
+        async with self._lifecycle_lock():
+            # 锁内二次检查：并发 start 时后到者等前者 connect 完成后直接返回。
+            # 否则 connect 会执行两次（如两个 poll 任务并存 → 同一消息处理/回复两遍）
+            if self._running:
+                return True
+            success = await self.connect()
+            if success:
+                self._running = True
+                self._connected = True
+                logger.info(f"[{self.name}] Started")
+            return success
 
     async def stop(self) -> None:
         """
         停止适配器
         """
-        if not self._running:
-            return
+        async with self._lifecycle_lock():
+            if not self._running:
+                return
 
-        self._running = False
-        await self.disconnect()
-        self._connected = False
-        self._active_sessions.clear()
-        self._pending_messages.clear()
-        self._active_message_ids.clear()
-        logger.info(f"[{self.name}] Stopped")
+            self._running = False
+            await self.disconnect()
+            self._connected = False
+            self._active_sessions.clear()
+            self._pending_messages.clear()
+            self._active_message_ids.clear()
+            logger.info(f"[{self.name}] Stopped")
 
 
 def get_gateway_data_dir() -> Path:

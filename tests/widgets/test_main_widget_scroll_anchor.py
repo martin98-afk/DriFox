@@ -249,6 +249,19 @@ def test_away_flag_set_when_scroll_up_then_cleared_at_bottom():
     assert win._user_intentionally_away_from_bottom is False
 
 
+def test_user_scroll_refreshes_reading_anchor():
+    """实际滚动值落地后记录当前可见消息，供后续异步布局变化保位。"""
+    remember = MagicMock()
+    win = _make_window(_remember_reading_offset=remember)
+    bar = win.chat_scroll_area.verticalScrollBar()
+    bar.value.return_value = 400
+
+    win._mark_user_scroll_input()
+    win._on_scroll_changed(400)
+
+    remember.assert_called_once_with(None)
+
+
 # ─── 统一守卫：AT_BOTTOM_TOLERANCE / _should_follow_bottom ───────
 # 背景：同一语义曾散落 5 套阈值（20/30/50/80），且 4 处滚底入口绕过 away 守卫，
 # 导致「流式输出时无法自由阅读」。以下用例锁定收敛后的单点裁决语义。
