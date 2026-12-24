@@ -1,6 +1,6 @@
-## [v0.8.0b4] - 2026-12-21
+## [v0.8.0b4] - 2026-12-21 (重新发布 #2)
 
-自上一版本以来的变更 | 提交数：31 · 文件变更：265 · +11074/-1124 | 贡献者：dingma, martin98-afk
+自上一版本以来的变更 | 提交数：145 · 文件变更：705 · +59632/-16113 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -27,6 +27,39 @@
 
 ### ⚡ 性能优化 (Performance)
 - Servo macOS layout workers 调优 (`app/widgets/servo_view.py`)。
+
+### ✨ 新功能 (New Features) · 重新发布 #2 追加
+- **多工作区与 worktree 管理** (`plugins/worktree-manager/ui/` · `app/utils/git_worktree.py` · `app/widgets/workspace_selector.py`): 支持附加工作区切换/创建与 worktree 菜单入口，工作区选择器显示当前分支；项目上下文去重重置；Codex OAuth 与传输行为同步调整。
+- **模型选择** (`app/widgets/cards/settings/web_pages/models.py` · `app/main_widget.py`): 模型行选择逻辑优化并移除已废弃的自测工具；团队成员独立模型选择并持久化到空会话 metadata。
+- **后台自测框架** (`app/core/conversation/backend.py` · `app/main_widget.py`): 新增带 UI 集成的后台自测框架。
+- **未读会话与活动提示** (`app/widgets/activity_strip.py` · `app/widgets/tab_panel.py`): 未读会话处理与视觉指示；标签面板补充会话 ID 与活动跟踪。
+- **会话存储与搜索** (`app/core/store/` · `plugins/history-manager/`): 会话存储初始化与启动响应优化；会话搜索索引重构并引入存储能力协议（`app/plugins/contracts/storage.py`）；FTS 索引增强；离线会话数据库压缩脚本（`scripts/compact_sessions_db.py`）；历史管理器增量状态更新与行高动画；空闲会话自动归档（`app/utils/session_auto_archive.py`）；临时会话关闭通知与工作目录管理。
+- **消息卡片与附件** (`app/widgets/message_card.py` · `app/widgets/bottom_input_area.py`): 长粘贴内容自动转文本附件；附件处理与焦点跟踪；会话引用压缩保留工具调用摘要与助手回复；助手消息耗时统计与恢复跟踪；占位卡片处理。
+- **Provider 扩展** (`plugins/system-providers/providers/`): 新增 Meta (OAuth) provider 与 Meta family adapter；新增多个服务提供商插件；MiniMax 能力声明与用量获取；多家 provider 用量/余额获取器；provider 卡片改 CSS grid 布局；provider/hook/MCP 列表增量渲染（`app/widgets/cards/settings/web_pages/`）；provider 拖拽管理。
+- **Servo 共享纹理** (`app/widgets/servo_view.py` · `app/widgets/servo_iosurface.py`): 共享纹理重构与 worktree 加载优化；Windows SurfaceReceiver 缓存；run-state overlay 裁剪支持（`plugins/history-manager/ui/run_state_overlay.py`）；macOS 弹窗位置记忆。
+- **能力管理** (`plugins/capability-manager/`): 滚动位置跟踪与详情视图持久化；配置导入 UI；设置全窗口模式与团队抽屉。
+- **工作台** (`app/widgets/tab_manager_window.py` · `app/widgets/workbench_panel.py`): 标签管理与可见性；起始页排除 hide_sidebar 卡片；hover 预览防自动展开；双击标签自动关闭全屏。
+- **更新与通知** (`app/update_checker.py`): 预发布版本自动 beta 更新；窗口聚焦时抑制通知配置。
+- **主题与样式**: 主题 scheme 属性与调色板调整；主题预览与色板图处理；统一滚动条样式；拖拽 grip 改 HTML 元素（`app/widgets/web_drag_sort.py`）；effort 输入框自动增高 textarea。
+- **其他**: TodoBridge 会话隔离与面板管理（`app/tools/task_state.py`）；输入草稿 draftTextChanged 信号；任务行合并与子代理行复用；文件工具 max_files/max_entries 截断提示；文件引用卡选择逻辑；子代理搜索分页；错误状态处理与归档按钮恢复；Servo Host 版本更新。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+- **会话切换响应起始时间** (`2c01cef3a`): 会话切换时准确处理响应开始时间。
+- **图片预算超限** (`a6fa9c2bf`): 发送前图片总量预算与 413 兜底重试，防请求体超限。
+- **插件市场权限审查** (`81d72798e`): 安装前权限审查显示真实能力清单。
+- **Servo Windows 共享纹理** (`0bba0e126` · `7160a6b97` · `89bdf0be0` · `82a8b3c88`): Windows 禁用共享纹理；ANGLE 不支持缩放 blit 时丢弃旧尺寸帧等匹配帧；处理过期 GL 错误；硬件 ANGLE 路径优先 `glBlitFramebufferANGLE` 并启用 accelerated 图形后端。
+- **模型搜索面板** (`ad19f57fa`): 搜索时锁定面板高度防滚动复位。
+- **标签管理器** (`d29747b5a`): 更新前检查对象是否已删除，避免 RuntimeError。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #2 追加
+- **能力管理** (`363375983`): HookEditCard 改为内联 hook 编辑器。
+- **技能同步** (`1c12c85d6`): 移除未使用的技能同步方法与相关代码。
+
+### 📚 文档 (Documentation) · 重新发布 #2 追加
+- **WebUIPage 约束** (`4589fe64f`): 沉淀 WebUIPage 踩坑与约束（CSP 放行 https 图、kit.list 定高容器 flex、chips 压缩、字号行高、跨源 fetch 限制、大目录缓存）。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #2 追加
+- 版本号更新（v0.9.15 / v0.9.16 / v0.9.18 / v0.9.20）；插件市场清单自动重新生成；SVG 图标更新与 provider 内联流程测试；图像画廊与 lightbox 测试；会话级提问生命周期测试。
 
 ## [v0.8.0b3] - 2026-12-21
 
