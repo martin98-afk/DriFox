@@ -102,7 +102,7 @@ def test_inflight_keeps_timer_alive(monkeypatch):
     svc = _make_svc(monkeypatch, slow_fetcher)
 
     svc.request_coding_plan(PROVIDER, CONFIG_ID, CONFIG)
-    _wait(lambda: (PROVIDER, CONFIG_ID) in svc._in_flight)
+    _wait(lambda: (PROVIDER, CONFIG_ID) in svc._in_flight_plan)
 
     # 第二次请求：命中 in_flight 分支
     svc.request_coding_plan(PROVIDER, CONFIG_ID, CONFIG)
@@ -110,6 +110,54 @@ def test_inflight_keeps_timer_alive(monkeypatch):
     assert svc._poll_timer.isActive(), "in_flight 去重路径也必须保持轮询 timer 存活"
 
     gate.set()
+
+
+def test_plan_not_blocked_by_balance_in_flight(monkeypatch):
+    """回归：balance 抓取中不得挡掉同 config 的 plan 请求。
+
+    _update_balance_display 先 request_balance（未缓存 → 进 in_flight）再
+    request_coding_plan；共用 _in_flight 时 plan 被判 in_flight 直接丢弃，
+    套餐圆环停在旧模型值且 key 不进 active 轮询集合。
+    """
+    plan_gate = threading.Event()
+    balance_gate = threading.Event()
+    plan_calls = []
+
+    def slow_plan(config):
+        plan_calls.append(1)
+        plan_gate.wait(timeout=2.0)
+        return dict(EMPTY_PLAN)
+
+    def slow_balance(self, provider_name, config):
+        balance_gate.wait(timeout=2.0)
+        return {"balance": 1.0, "currency": "$", "provider": PROVIDER}
+
+    class _FakeRegistry:
+        @staticmethod
+        def has_balance_support(name):
+            return True
+
+    from app.plugins.registries.provider_registry import ProviderRegistry
+
+    monkeypatch.setattr(UsageService, "_resolve_fetcher", staticmethod(lambda name: slow_plan))
+    monkeypatch.setattr(UsageService, "_fetch_balance_sync", slow_balance)
+    monkeypatch.setattr(ProviderRegistry, "get_instance", staticmethod(lambda: _FakeRegistry()))
+
+    svc = UsageService.get_instance()
+
+    # 模拟 _update_balance_display 顺序：先 balance 后 plan
+    svc.request_balance(PROVIDER, CONFIG_ID, CONFIG)
+    _wait(lambda: (PROVIDER, CONFIG_ID) in svc._in_flight_balance)
+    svc.request_coding_plan(PROVIDER, CONFIG_ID, CONFIG)
+
+    _wait(lambda: len(plan_calls) == 1)
+    assert (PROVIDER, CONFIG_ID) in svc._in_flight_plan
+
+    plan_gate.set()
+    balance_gate.set()
+    _wait(lambda: (PROVIDER, CONFIG_ID) in svc._plan_cache)
+    _wait(lambda: (PROVIDER, CONFIG_ID) in svc._balance_cache)
+    _wait(lambda: (PROVIDER, CONFIG_ID) in svc._active_plan_keys)
 
 
 def test_poll_tick_tail_backstop(monkeypatch):

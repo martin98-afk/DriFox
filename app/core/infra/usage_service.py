@@ -68,8 +68,11 @@ class UsageService(QObject):
         self._active_plan_keys: set = set()
         # 正在轮询的 balance key（与 plan 同源 timer 统一驱动，60s 抓一次）
         self._active_balance_keys: set = set()
-        # 并发去重：正在抓取的 key
-        self._in_flight: set = set()
+        # 并发去重：正在抓取的 key（plan / balance 分集合：key 同为
+        # (provider_name, config_id)，共用会互相阻塞——_update_balance_display
+        # 先发 balance 再发 plan，plan 被判 in_flight 直接丢弃，圆环停在旧模型值）
+        self._in_flight_plan: set = set()
+        self._in_flight_balance: set = set()
         self._poll_timer: Optional[QTimer] = None
 
     # ========== 套餐用量 ==========
@@ -119,12 +122,14 @@ class UsageService(QObject):
         if hit is not None and key not in self._active_plan_keys:
             self._plan_cache.pop(key, None)
 
-        if key in self._in_flight:
+        if key in self._in_flight_plan:
             # 并发去重：同一 key 已有一路在抓取，保持轮询 timer 存活等下一轮
+            # 补注册 active key 兜底轮询（抓取完成会广播，但轮询集合不能漏）
+            self._active_plan_keys.add(key)
             self._ensure_poll_timer()
             return  # 抓取完成会自行广播
 
-        self._in_flight.add(key)
+        self._in_flight_plan.add(key)
 
         def _run():
             try:
@@ -138,7 +143,7 @@ class UsageService(QObject):
             # 轮询集合让 60s tick 持续重试——否则首次抓取失败后 key 永远不在
             # 集合里，轮询 timer 因集合为空而死亡，圆环停止更新直到新建标签页。
             self._active_plan_keys.add(key)
-            self._in_flight.discard(key)
+            self._in_flight_plan.discard(key)
             # 跨线程信号：接收者（窗口槽）在主线程 → Qt 自动 queued 投递
             self.coding_plan_ready.emit(provider_name, config_id, result)
 
@@ -177,12 +182,14 @@ class UsageService(QObject):
         if hit is not None and key not in self._active_balance_keys:
             self._balance_cache.pop(key, None)
 
-        if key in self._in_flight:
+        if key in self._in_flight_balance:
             # 并发去重：保持 timer 存活等抓取完成
+            # 补注册 active key 兜底轮询（对齐 plan 路径）
+            self._active_balance_keys.add(key)
             self._ensure_poll_timer()
             return
 
-        self._in_flight.add(key)
+        self._in_flight_balance.add(key)
         self._ensure_poll_timer()
 
         def _run():
@@ -198,7 +205,7 @@ class UsageService(QObject):
             # 同 plan：失败也注册 active key，由 60s 轮询持续重试（防首次
             # 失败后 key 脱离轮询集合、timer 死亡、余额显示永久停止更新）
             self._active_balance_keys.add(key)
-            self._in_flight.discard(key)
+            self._in_flight_balance.discard(key)
             # 跨线程信号：接收者（窗口槽）在主线程 → Qt 自动 queued 投递
             self.balance_ready.emit(provider_name, config_id, result)
 

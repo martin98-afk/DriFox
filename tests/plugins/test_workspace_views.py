@@ -140,3 +140,22 @@ def test_menu_switch_in_nested_additional_repo(qtbot, tmp_path, monkeypatch):
     menu._choose(menu.list.item(0))
     assert paths[1] == repo
     host._switch_to_worktree.assert_not_called()
+
+
+def test_workspace_menu_shows_worktree_branch(qtbot, tmp_path, monkeypatch):
+    """工作区菜单条目除名称/路径外还显示该工作树当前检出的分支。"""
+    paths, host, _ = _project(tmp_path)
+    wmod = import_module("app.widgets.workspace_selector")
+    monkeypatch.setattr(wmod, "_workspace_branch", lambda path: "feat/x" if path == paths[1] else "main")
+    picker = WorkspaceSelector()
+    qtbot.addWidget(picker)
+    picker.set_paths("demo", paths)
+    picker.show()
+    picker.showPopup()
+    assert picker.popup_visible()
+    popup = picker._menu
+    texts = [popup.projects.item(i).text() for i in range(popup.projects.count())]
+    assert any(title.startswith(picker.itemText(0) + " · main") and paths[0] in title for title in texts)
+    assert any("· feat/x" in title and paths[1] in title for title in texts)
+    popup.close()
+

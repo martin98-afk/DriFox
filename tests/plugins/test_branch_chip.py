@@ -109,6 +109,7 @@ def test_worktree_menu_lists_worktrees_and_switches(branch_mod, qapp, monkeypatc
         ), "新建子工作树按钮要在管理工作树之上"
         menu.search.setText("feat")
         assert first.isHidden() and not second.isHidden()
+        assert menu.list.currentItem() is second, "过滤后选中应跟随可见匹配项"
         menu._choose(second)
         assert switched == [str(wt_dir)]
     finally:
@@ -297,9 +298,62 @@ def test_worktree_menu_in_sub_worktree_can_switch_back_to_main(branch_mod, qapp,
         wt_item = next(it for it in items if it.text() == "feat/x")
         assert wt_item.data(menu_mod._CHECK_ROLE) is True, "当前在子工作树时勾子工作树"
         assert main_item.data(menu_mod._CHECK_ROLE) is False, "主仓库不应被内嵌路径前缀误判为当前"
+        assert menu.list.currentItem() is wt_item, "打开菜单时默认选中应与勾（当前工作树）一致"
         assert main_item.data(Qt.UserRole) == str(main_dir)
         menu._choose(main_item)
         assert switched == [str(main_dir)], "点主仓库条目应切回主仓库"
     finally:
         if not sip.isdeleted(menu):
             menu.close()
+
+
+def test_worktree_menu_remembers_workspace_choice(branch_mod, qapp, monkeypatch, tmp_path):
+    """切到附加工作区后关闭重开：顶部工作区选择器保持原选择；选工作树替换后记住新路径。"""
+    from types import SimpleNamespace
+
+    from PyQt5.QtWidgets import QWidget
+
+    menu_mod = importlib.import_module("branch_menu")
+    root = tmp_path / "main"
+    extra = tmp_path / "extra"
+    root.mkdir()
+    extra.mkdir()
+    info = SimpleNamespace(
+        worktrees=[
+            SimpleNamespace(path=str(root), branch="dev", is_main=True, is_bare=False),
+            SimpleNamespace(path=str(extra), branch="feat/x", is_main=False, is_bare=False),
+        ]
+    )
+    monkeypatch.setattr(menu_mod.GitWorktreeDetector, "get_repo_info", lambda path, **k: info)
+    replaced = []
+    host = SimpleNamespace(
+        _current_project="Demo",
+        _resolve_project_workdir=lambda: str(root),
+        backend=SimpleNamespace(
+            memory_manager=SimpleNamespace(additional_workspaces=lambda project, workdir: [str(extra)])
+        ),
+        _switch_to_worktree=lambda path: None,
+        _replace_additional_workspace=lambda project, source, target: replaced.append((project, source, target))
+        or True,
+    )
+    anchor = QWidget()
+    menu = menu_mod.WorktreeMenu(anchor, host)
+    menu.open()
+    assert menu._workspace.count() == 2 and menu._workspace.currentIndex() == 0
+    menu._workspace.setCurrentIndex(1)
+    menu.close()
+    menu2 = menu_mod.WorktreeMenu(anchor, host)
+    menu2.open()
+    try:
+        assert menu2._workspace.currentIndex() == 1, "重开菜单应保持上次选中的工作区"
+        assert menu2.list.currentItem().text() == "feat/x", "列表默认选中当前工作树"
+        root_item = next(
+            menu2.list.item(i) for i in range(menu2.list.count()) if menu2.list.item(i).text() == "dev"
+        )
+        menu2._choose(root_item)
+        assert replaced == [("Demo", str(extra), str(root))]
+        assert anchor._branch_menu_workspace == str(root), "替换附加工作区后重开应停在该工作区"
+    finally:
+        menu2.close()
+        anchor.close()
+

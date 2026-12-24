@@ -266,7 +266,7 @@ class WorktreeMenu(QWidget):
         resolver = getattr(host, "_resolve_project_workdir", None)
         root = resolver() if callable(resolver) else ""
         paths = WorkspaceSelector.roots(project, root, getattr(host, "backend", None), host)
-        self._workspace.set_paths(project, paths)
+        self._workspace.set_paths(project, paths, str(getattr(anchor, "_branch_menu_workspace", "") or ""))
         layout.addWidget(self._workspace)
         self._workspace.currentIndexChanged.connect(self._load_workspace)
         search_row = QHBoxLayout()
@@ -352,7 +352,13 @@ class WorktreeMenu(QWidget):
         self.list.itemActivated.connect(self._choose)
 
     def _load_workspace(self):
-        self._entries, self._workdir, self._repo_root = _collect_worktrees(self._workspace.currentData() or "")
+        current = self._workspace.currentData() or ""
+        if self._anchor is not None:
+            try:
+                self._anchor._branch_menu_workspace = current
+            except Exception:  # noqa: BLE001 - 锚点不可写属性时放弃记忆
+                pass
+        self._entries, self._workdir, self._repo_root = _collect_worktrees(current)
         self._main_branch = next((entry["label"] for entry in self._entries if entry["main"]), "")
         self.new_worktree.setEnabled(bool(self._repo_root))
         self.list.clear()
@@ -417,6 +423,7 @@ class WorktreeMenu(QWidget):
         current_item = self.list.currentItem()
         current_ok = False
         first = None
+        preferred = None
         matches = 0
         for i in range(self.list.count()):
             item = self.list.item(i)
@@ -426,10 +433,13 @@ class WorktreeMenu(QWidget):
                 matches += 1
                 if first is None:
                     first = item
+                if item.data(_CHECK_ROLE):
+                    preferred = item
                 if item is current_item:
                     current_ok = True
         if not current_ok:
-            self.list.setCurrentItem(first)
+            # 初始/过滤后优先选中当前工作树（带勾项），否则列表选中的蓝底停在首项、与勾不一致。
+            self.list.setCurrentItem(preferred or first)
         if self.list.count() == 0:
             self._empty.setText("当前目录没有可切换的工作树")
         else:
@@ -466,7 +476,9 @@ class WorktreeMenu(QWidget):
         if callable(switcher):
             try:
                 if self._workspace.currentIndex() > 0:
-                    self._host._replace_additional_workspace(self._workspace.project, self._workdir, path)
+                    if self._host._replace_additional_workspace(self._workspace.project, self._workdir, path):
+                        if self._anchor is not None:
+                            self._anchor._branch_menu_workspace = path
                 elif self._workspace.index_of(path) > 0:
                     _load_worktree_section()._show_infobar(self._host, "目标目录已绑定为附加工作区", success=False)
                 else:

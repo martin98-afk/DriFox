@@ -207,6 +207,9 @@ class OpenAIResponsesTransport:
         extra = getattr(adapter, "extra", None) if adapter is not None else None
         if isinstance(extra, dict) and extra.get("codex_backend"):
             return True
+        # 兼容 adapter 尚未加载（如注册表未初始化的裸调用路径）：与 CodexOAuthFamilyAdapter.matches 同判据
+        if str(llm_config.get("provider_name", "") or "") == "OpenAI Codex (OAuth)":
+            return True
         return "chatgpt.com/backend-api/codex" in str(llm_config.get("API_URL", "") or "").lower()
 
     def build_request_kwargs(

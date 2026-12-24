@@ -45,11 +45,26 @@ class _WorkspaceRow(QStyledItemDelegate):
         painter.restore()
 
 
+def _workspace_branch(path: str) -> str:
+    """工作区当前检出分支（非 git 目录返回空串，不附带）。"""
+    try:
+        from app.utils.git_worktree import GitWorktreeDetector
+
+        if not GitWorktreeDetector.detect_git(path):
+            return ""
+        return str(GitWorktreeDetector.get_current_branch(path) or "")
+    except Exception:  # noqa: BLE001 - 探测失败按无分支处理
+        return ""
+
+
 class _WorkspaceMenu(TrayMenu):
     def _populate(self, panel, layout):
         self.projects.setItemDelegate(_WorkspaceRow(self.projects))
         for index, path in enumerate(self.tray.paths):
-            item = QListWidgetItem(f"{self.tray.itemText(index)}\n{path}", self.projects)
+            name = self.tray.itemText(index)
+            branch = _workspace_branch(path)
+            title = f"{name} · {branch}" if branch else name
+            item = QListWidgetItem(f"{title}\n{path}", self.projects)
             item.setToolTip(path)
             item.setSizeHint(QSize(0, max(48, scale_font_size(13) * 2 + 18)))
             item.setData(Qt.ItemDataRole.UserRole, index == self.tray.currentIndex())

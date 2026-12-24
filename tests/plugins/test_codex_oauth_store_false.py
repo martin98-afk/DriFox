@@ -85,6 +85,17 @@ def test_codex_transport_thinking_on_keeps_summary(transport):
     assert kwargs["reasoning"] == {"effort": "max", "summary": "auto"}
 
 
+def test_codex_by_provider_name_without_api_url_or_registry(transport, monkeypatch):
+    """不传 API_URL 且 adapter 注册表未初始化时，按 provider_name 仍能识别 Codex backend"""
+    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+
+    empty_reg = ModelAdapterRegistry()
+    monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: empty_reg))
+    cfg = {"provider_name": "OpenAI Codex (OAuth)", "模型名称": "gpt-6.1-sol"}
+    kwargs = transport.build_request_kwargs(cfg, [], None, None, None)
+    assert kwargs["store"] is False
+
+
 def test_generic_openai_responses_unaffected(transport):
     cfg = {
         "provider_name": "OpenAI",
