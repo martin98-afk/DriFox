@@ -196,6 +196,19 @@ class OpenAIResponsesTransport:
             pass
         return None
 
+    @staticmethod
+    def _is_codex_backend(llm_config: Dict[str, Any]) -> bool:
+        """是否属于 ChatGPT Codex 订阅后端（chatgpt.com/backend-api/codex）。
+
+        仅该来源要求 store=False 且不支持 reasoning.effort="none"；
+        走通用 openai_responses 的 OpenAI 官方/中转端点不受此约束。
+        """
+        adapter = OpenAIResponsesTransport._protocol_flags(llm_config)
+        extra = getattr(adapter, "extra", None) if adapter is not None else None
+        if isinstance(extra, dict) and extra.get("codex_backend"):
+            return True
+        return "chatgpt.com/backend-api/codex" in str(llm_config.get("API_URL", "") or "").lower()
+
     def build_request_kwargs(
         self,
         llm_config: Dict[str, Any],
@@ -208,11 +221,19 @@ class OpenAIResponsesTransport:
         """llm_config + 序列化产物 → responses.create 参数。"""
         model = str(llm_config.get("模型名称", "") or "")
         kwargs: Dict[str, Any] = {"model": model, "input": input_items, "stream": True}
+        codex_backend = self._is_codex_backend(llm_config)
+        if codex_backend:
+            # ChatGPT Codex 后端硬校验：缺 store=False 返回 400 "Store must be set to false"
+            kwargs["store"] = False
         if instructions:
             kwargs["instructions"] = instructions
         if tools:
             kwargs["tools"] = tools_to_responses(tools)
         reasoning = self._reasoning_kwargs(llm_config)
+        if reasoning and codex_backend and reasoning.get("effort") == "none":
+            # 实测 gpt-6.x / gpt-6.3-astra 均不支持 effort="none"（400 unsupported_value），
+            # 最低支持档为 low；关闭思考时降级为 low 而不是报 400。
+            reasoning["effort"] = "low"
         if reasoning:
             kwargs["reasoning"] = reasoning
         max_output = llm_config.get("最大输出")

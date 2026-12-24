@@ -46,12 +46,14 @@ def test_selector_search_and_isolation(qtbot, tmp_path):
     qtbot.addWidget(picker)
     picker.set_paths("demo", paths)
     picker.show()
-    qtbot.mouseClick(picker, Qt.LeftButton)
+    qtbot.mouseClick(picker, Qt.MouseButton.LeftButton)
     assert picker.popup_visible()
     popup = picker._menu
+    assert popup is not None
     popup.search.setText("src (2)")
-    assert popup.projects.item(0).isHidden()
-    qtbot.keyClick(popup.search, Qt.Key_Return)
+    first = popup.projects.item(0)
+    assert first is not None and first.isHidden()
+    qtbot.keyClick(popup.search, Qt.Key.Key_Return)
     assert picker.currentData() == paths[1] and not picker.popup_visible()
     assert picker.set_paths("demo", paths) == paths[1]
     assert picker.set_paths("other", paths) == paths[0]

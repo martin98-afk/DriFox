@@ -17,16 +17,18 @@ class _WorkspaceRow(QStyledItemDelegate):
     """名称和路径分行，路径中间省略，保留盘符与末级目录。"""
 
     def paint(self, painter, option, index):
+        if painter is None:
+            return
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         rect = option.rect.adjusted(0, 1, 0, -1)
-        if option.state & (QStyle.State_MouseOver | QStyle.State_Selected):
-            painter.setPen(Qt.NoPen)
+        if option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected):
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
             painter.drawRoundedRect(rect, 7, 7)
         mid = rect.center().y()
         get_icon("folder").paint(painter, QRect(10, mid - 8, 16, 16))
-        if index.data(Qt.UserRole):
+        if index.data(Qt.ItemDataRole.UserRole):
             get_icon("check").paint(painter, QRect(rect.right() - 24, mid - 7, 14, 14))
         name, path = index.data().split("\n", 1)
         font = option.font
@@ -38,7 +40,8 @@ class _WorkspaceRow(QStyledItemDelegate):
             painter.setFont(font)
             painter.setPen(qcolor_from_token(color))
             area = QRect(35, top, rect.width() - 65, rect.height() // 2 - 2)
-            painter.drawText(area, Qt.AlignVCenter, QFontMetrics(font).elidedText(text, Qt.ElideMiddle, area.width()))
+            shown = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideMiddle, area.width())
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, shown)
         painter.restore()
 
 
@@ -49,7 +52,7 @@ class _WorkspaceMenu(TrayMenu):
             item = QListWidgetItem(f"{self.tray.itemText(index)}\n{path}", self.projects)
             item.setToolTip(path)
             item.setSizeHint(QSize(0, max(48, scale_font_size(13) * 2 + 18)))
-            item.setData(Qt.UserRole, index == self.tray.currentIndex())
+            item.setData(Qt.ItemDataRole.UserRole, index == self.tray.currentIndex())
 
     def _select(self, item):
         self.tray.setCurrentIndex(self.projects.row(item))
@@ -78,8 +81,8 @@ class WorkspaceSelector(QComboBox):
         self.paths: list[str] = []
         self._menu = None
         self.setAccessibleName("选择工作区")
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.setMinimumWidth(36)
         self.setFixedHeight(max(28, scale_font_size(13) + 14))
@@ -95,20 +98,21 @@ class WorkspaceSelector(QComboBox):
         extra = getattr(memory, "additional_workspaces", None)
         if not project or not callable(extra) or getattr(host, "_is_temp_scope", False):
             return [root]
-        return [root, *extra(project, root)]
+        paths = extra(project, root)
+        return [root, *paths] if isinstance(paths, list) else [root]
 
     def set_paths(self, project: str, paths: list[str], preferred: str = "") -> str:
         """刷新时按路径保留选择。项目变更或目录解绑时回到主工作区。"""
         previous = self.currentData() if project == self.project else ""
-        if self.popup_visible() and paths != self.paths:
-            self._menu.close()
+        if self.popup_visible() and (paths != self.paths or project != self.project):
+            self.hidePopup()
         self.paths = list(paths)
         self.project = project
         with QSignalBlocker(self):
             self.clear()
             for index, (name, path) in enumerate(workspace_labels(paths)):
                 self.addItem(f"{name}（主）" if index == 0 else name, path)
-                self.setItemData(index, path, Qt.ToolTipRole)
+                self.setItemData(index, path, Qt.ItemDataRole.ToolTipRole)
             self.setCurrentIndex(max(0, self.index_of(preferred or previous)))
         self._update_tooltip()
         self.setVisible(len(paths) > 1)
@@ -132,24 +136,25 @@ class WorkspaceSelector(QComboBox):
         self._menu.open_above()
 
     def hidePopup(self):
-        if self.popup_visible():
+        if self._menu is not None and self.popup_visible():
             self._menu.close()
         super().hidePopup()
 
-    def wheelEvent(self, event):
-        event.ignore()
+    def wheelEvent(self, e):
+        if e is not None:
+            e.ignore()
 
-    def paintEvent(self, event):
+    def paintEvent(self, e):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         if self.underMouse() or self.hasFocus() or self.popup_visible():
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
             painter.drawRoundedRect(self.rect(), 7, 7)
         mid = self.height() // 2
         get_icon("folder").paint(painter, QRect(7, mid - 8, 16, 16))
         area = self.rect().adjusted(30, 0, -24, 0)
-        text = self.fontMetrics().elidedText(self.currentText(), Qt.ElideMiddle, area.width())
+        text = self.fontMetrics().elidedText(self.currentText(), Qt.TextElideMode.ElideMiddle, area.width())
         painter.setPen(qcolor_from_token(Colors.TEXT_PRIMARY))
-        painter.drawText(area, Qt.AlignVCenter, text)
+        painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, text)
         get_icon("展开").paint(painter, QRect(self.width() - 19, mid - 6, 12, 12))

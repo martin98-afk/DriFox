@@ -24,7 +24,13 @@ class CodexOAuthFamilyAdapter:
         return 3 if "chatgpt.com/backend-api/codex" in url else 0
 
     def protocol_flags(self, llm_config: Dict[str, Any]) -> ProtocolFlags:
-        return ProtocolFlags(use_responses_api=True, protocol="responses")
+        # codex_backend 标记给 openai_responses transport：ChatGPT Codex 后端强制 store=False，
+        # 且 reasoning.effort 不接受 "none"（关闭思考时降级为 "low"）。2026-12-25 实测。
+        return ProtocolFlags(
+            use_responses_api=True,
+            protocol="responses",
+            extra={"codex_backend": True},
+        )
 
 
 def register(registry):

@@ -733,7 +733,7 @@ class GitWorktreeDetector:
         """纯文件枚举 worktree（zero subprocess）。无法判定时返回 None 回落 git。
 
         数据来源：
-        - 主工作树：`git_root` 自身（`.git` 存在即主仓库/普通仓库）
+        - 主工作树：普通仓库为 `git_root` 自身；linked worktree 视角从 common 反推主仓库根
         - 子工作树：`<common>/worktrees/<name>/gitdir` 文件指向该工作树根
         - 分支：读各 gitdir 的 `HEAD`
         - prunable：`<name>/gitdir` 指向的目录不存在（对应 `--porcelain` 的 prunable）
@@ -746,18 +746,33 @@ class GitWorktreeDetector:
         found = find_repo(git_root)
         if found is None:
             return None
-        toplevel, _gitdir, common = found
+        toplevel, gitdir, common = found
         if not os.path.isdir(common):
             return None
+
+        # 主工作树根：普通仓库就是 toplevel；传入的是 linked worktree
+        # （gitdir != common）时 toplevel 是**子工作树**根（.git 是文件），
+        # 主仓库要从 common（主仓库共享 .git 目录）反推。否则列表缺主仓库
+        # 条目、并把子工作树误当主工作树（菜单里点主仓库项切不回去）。
+        main_root = toplevel
+        common_norm = os.path.normpath(str(common))
+        if gitdir and os.path.normcase(os.path.abspath(str(gitdir))) != os.path.normcase(
+            os.path.abspath(str(common))
+        ):
+            candidate = os.path.dirname(common_norm) if os.path.basename(common_norm) == ".git" else ""
+            if not candidate or not os.path.isdir(candidate):
+                candidate = GitWorktreeDetector.get_main_repo_path(toplevel) or ""
+            if candidate and os.path.isdir(candidate):
+                main_root = candidate
 
         out: List[WorktreeInfo] = []
         # 1) 主工作树（列表第一条 → is_current=True，与 _finish_worktree 同口径）
         main_branch = _read_head_branch(common) or "(detached)"
         out.append(
             WorktreeInfo(
-                path=toplevel,
+                path=main_root,
                 branch=main_branch,
-                is_main=os.path.isdir(os.path.join(toplevel, ".git")),
+                is_main=os.path.isdir(os.path.join(main_root, ".git")),
                 is_current=True,
                 is_bare=False,
             )

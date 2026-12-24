@@ -262,3 +262,44 @@ def test_worktree_scroll_shows_sidebar_background(qapp):
     finally:
         sidebar.close()
         sidebar.deleteLater()
+
+
+def test_worktree_menu_in_sub_worktree_can_switch_back_to_main(branch_mod, qapp, monkeypatch, tmp_path):
+    """当前在子工作树（主仓库下 .worktrees 内嵌）时：只勾子工作树，点主仓库条目切回。"""
+    from types import SimpleNamespace
+
+    from PyQt5 import sip
+    from PyQt5.QtCore import Qt
+
+    menu_mod = importlib.import_module("branch_menu")
+    main_dir = tmp_path / "repo"
+    wt_dir = main_dir / ".worktrees" / "feat-x"
+    wt_dir.mkdir(parents=True)
+    info = SimpleNamespace(
+        worktrees=[
+            SimpleNamespace(path=str(wt_dir), branch="feat/x", is_main=False, is_bare=False),
+            SimpleNamespace(path=str(main_dir), branch="dev", is_main=True, is_bare=False),
+        ]
+    )
+    monkeypatch.setattr(menu_mod.GitWorktreeDetector, "get_repo_info", staticmethod(lambda *a, **k: info))
+    switched = []
+    host = SimpleNamespace(
+        _current_project="DriFox-Servo",
+        _resolve_project_workdir=lambda: str(wt_dir),
+        _switch_to_worktree=lambda path: switched.append(path),
+    )
+    menu = menu_mod.WorktreeMenu(None, host)
+    menu.open()
+    try:
+        assert menu.list.count() == 2
+        items = [menu.list.item(i) for i in range(menu.list.count())]
+        main_item = next(it for it in items if it.text() == "dev")
+        wt_item = next(it for it in items if it.text() == "feat/x")
+        assert wt_item.data(menu_mod._CHECK_ROLE) is True, "当前在子工作树时勾子工作树"
+        assert main_item.data(menu_mod._CHECK_ROLE) is False, "主仓库不应被内嵌路径前缀误判为当前"
+        assert main_item.data(Qt.UserRole) == str(main_dir)
+        menu._choose(main_item)
+        assert switched == [str(main_dir)], "点主仓库条目应切回主仓库"
+    finally:
+        if not sip.isdeleted(menu):
+            menu.close()

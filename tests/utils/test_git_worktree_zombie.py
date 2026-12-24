@@ -10,6 +10,8 @@
 修复口径：.git 是文件时必须校验其 gitdir 指向真实存在（纯文件系统，零子进程）。
 """
 
+import os
+
 import pytest
 
 from app.utils.git_worktree import GitWorktreeDetector
@@ -195,3 +197,42 @@ class TestResolveWorkdirOrMain:
     def test_empty_returns_none(self):
         assert self._f()("") is None
 
+
+def _make_linked_worktree(tmp_path, main_root, name="feat", branch="feat"):
+    """补全 linked worktree 的 git 元数据（commondir / HEAD / gitdir），返回工作树目录。"""
+    wt = _make_worktree(tmp_path, name, main_root)
+    gitdir = main_root / ".git" / "worktrees" / name
+    (gitdir / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
+    (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    (gitdir / "gitdir").write_text((wt / ".git").as_posix(), encoding="utf-8")
+    return wt
+
+
+class TestPureFileWorktreeList:
+    """纯文件快速枚举（with_counts=False）：子工作树视角必须列出主仓库。
+
+    回归：旧实现把 find_repo 的 toplevel（传入子工作树时=子工作树根）当主
+    工作树条目 → 列表缺主仓库、把子树误标成 main 分支，分支菜单在子树里
+    没有可点的主仓库项（切不回去）。
+    """
+
+    def test_linked_worktree_lists_main_repo(self, tmp_path, main_root):
+        wt = _make_linked_worktree(tmp_path, main_root)
+        items = GitWorktreeDetector._list_worktrees_pure_file(str(wt))
+        by_path = {os.path.normcase(os.path.normpath(w.path)): w for w in items}
+        main_key = os.path.normcase(os.path.normpath(str(main_root)))
+        wt_key = os.path.normcase(os.path.normpath(str(wt)))
+        assert len(items) == 2, f"应为主仓库 + 子工作树两条，实际 {[(w.path, w.branch) for w in items]}"
+        assert main_key in by_path, "子工作树视角必须能列出主仓库"
+        assert by_path[main_key].is_main is True and by_path[main_key].branch == "main"
+        assert wt_key in by_path and by_path[wt_key].is_main is False
+        assert by_path[wt_key].branch == "feat"
+
+    def test_main_repo_view_unchanged(self, tmp_path, main_root):
+        _make_linked_worktree(tmp_path, main_root)
+        items = GitWorktreeDetector._list_worktrees_pure_file(str(main_root))
+        assert os.path.normcase(os.path.normpath(items[0].path)) == os.path.normcase(
+            os.path.normpath(str(main_root))
+        )
+        assert items[0].is_main is True and items[0].branch == "main"
+        assert any(w.branch == "feat" and not w.is_main for w in items)
