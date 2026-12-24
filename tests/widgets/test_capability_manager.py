@@ -104,3 +104,122 @@ def test_close_and_reload(qtbot, monkeypatch):
     host.plugin_changed.emit({})
     assert panel._skills_cache is None
     assert not panel._reload.isActive()
+
+
+def test_hook_editor_routes_to_inline_form_without_qt_hook_edit_card(monkeypatch):
+    """回归：HookEditCard 类已被删除，编辑/添加不得再 import 它抛 ImportError"""
+    from app.widgets.cards.global_card_controller import GlobalCardController
+
+    class FakeOwner:
+        def __init__(self):
+            self.calls = []
+
+        def open_hook_editor(self, hook_id="", hook_data=None):
+            self.calls.append((hook_id, hook_data))
+
+    owner = FakeOwner()
+    ctrl = GlobalCardController.__new__(GlobalCardController)
+    ctrl._hook_edit_card = None
+    ctrl._hook_edit_popup = None
+    monkeypatch.setattr(ctrl, "_ability_owner", lambda: owner)
+
+    ctrl._show_hook_edit_card("h_1", {"id": "h_1"})
+    ctrl._show_hook_add_card()
+
+    assert owner.calls == [("h_1", {"id": "h_1"}), ("", {})]
+
+
+def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
+    """保存内嵌表单后能被 HookManager 落盘，并且再次打开读到最新内容"""
+    import json
+
+    hm_file = tmp_path / "hooks.json"
+    hm_file.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {
+                                    "id": "hk_unit_1",
+                                    "type": "command",
+                                    "command": "echo initial-val",
+                                    "enabled": True,
+                                    "statusMessage": "初始名称",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    from app.core.hooks.hook_manager import HookManager
+
+    hm = HookManager()
+    hm.reload_global_hooks(str(hm_file))
+    pm = import_module("plugins.capability-manager.ui.page")
+
+    fake_ctrl = MagicMock()
+    fake_ctrl._all_windows.return_value = []
+    fake_ctrl._tab_manager = None
+
+    with (
+        patch.object(page.CapabilityPage, "_create_view"),
+        patch.object(page.CapabilityPage, "load"),
+        patch("app.core.services.plugin_host_service.PluginHostService.get_instance"),
+        patch.object(page.CapabilityPage, "refresh"),
+        patch.object(pm, "get_global_card_controller", return_value=fake_ctrl),
+    ):
+        panel = page.CapabilityPage()
+        bridge = pm._HookListBridge(panel, hm)
+        bridge._hooks_config_file = hm_file
+        panel.hookListCard = bridge
+
+        raw_before = panel._hook_form(json.dumps({"mode": "load", "id": "hk_unit_1"}))
+        assert raw_before["body"] == "echo initial-val"
+        assert raw_before["statusMessage"] == "初始名称"
+
+        saved = panel._hook_form(
+            json.dumps(
+                {
+                    "mode": "save",
+                    "id": "hk_unit_1",
+                    "event": "PostToolUse",
+                    "type": "command",
+                    "body": "echo updated-val",
+                    "matcher": "Bash|Edit",
+                    "statusMessage": "更新后名称",
+                    "commandWindows": "",
+                    "enabled": True,
+                }
+            )
+        )
+        assert saved.get("ok") is True, saved
+
+        raw_after = panel._hook_form(json.dumps({"mode": "load", "id": "hk_unit_1"}))
+        assert raw_after["body"] == "echo updated-val"
+        assert raw_after["event"] == "PostToolUse"
+        assert raw_after["matcher"] == "Bash|Edit"
+        assert raw_after["statusMessage"] == "更新后名称"
+
+        created = panel._hook_form(
+            json.dumps(
+                {
+                    "mode": "save", "id": "", "event": "BuildSystemPrompt", "type": "prompt",
+                    "body": "提示词正文 <custom_tag>", "matcher": "", "statusMessage": "新建提示",
+                }
+            )
+        )
+        assert created.get("ok") is True and created["id"]
+        loaded_new = panel._hook_form(json.dumps({"mode": "load", "id": created["id"]}))
+        assert loaded_new["type"] == "prompt"
+        assert loaded_new["body"] == "提示词正文 <custom_tag>"
+
+        panel._reload.stop()
+        panel.deleteLater()

@@ -162,7 +162,7 @@ registerPage('capabilities', function (row) {
                 option.append(el('span','ca-note',label),toggle({key,label,checked:state.values[key]}));
                 bar.append(option);
             }
-            if(row.add_action)bar.append(button(row.add_label||'添加',()=>bridge.invoke(row.add_action)));
+            if(row.add_action)bar.append(actionButton({label:row.add_label||'添加',action:row.add_action,hint:row.add_label||'添加'}));
         }
         if(tab==='mcp'||tab==='skills'){
             const imp=button('',()=>openImport(tab),'ca-btn ca-importbtn');
@@ -205,7 +205,12 @@ registerPage('capabilities', function (row) {
         if(it.authNode){it.authNode.title=label;it.authNode.textContent=label;it.authNode.disabled=!action;it.authNode.classList.toggle('danger',!!danger)}
     };
     function actionButton(a, cls='ca-btn'){
-        const btn=button(a.label,()=>{if(a.action)bridge.invoke(a.action)},cls);
+        const btn=button(a.label,()=>{
+            const act=a.action||'';
+            if(act==='hook:add'){openHookEditorOverlay('');return}
+            if(/^hook:edit:/.test(act)){openHookEditorOverlay(act.slice('hook:edit:'.length));return}
+            if(act)bridge.invoke(act);
+        },cls);
         btn.title=a.hint||a.label;btn.disabled=!!a.disabled||!a.action;
         btn.classList.toggle('danger',!!a.danger);return btn;
     }
@@ -520,13 +525,6 @@ registerPage('capabilities', function (row) {
             }
         }
 
-        function actionButtonsInto(target, it){
-            for(const a of (it.actions||[])){
-                const btn=actionButton(a,'ca-btn ca-dbtn');
-                target.append(btn);
-            }
-        }
-
         function renderStandardHead(it,g){
             dtitle.textContent=it.label;
             dtitle.title=it.label;
@@ -756,6 +754,337 @@ registerPage('capabilities', function (row) {
         }
     }
 
+    // ── Hook 编辑/新增覆盖层（替代已在 9c5545ce8 删除的 Qt HookEditCard） ─────────
+    let hookEditorOverlay = null;
+
+    window.openHookForm = id => openHookEditorOverlay(String(id || ''));
+    window.openCapabilityAndEditHooks = function(id){
+        openHookEditorOverlay(String(id || ''));
+    };
+
+    function openHookEditorOverlay(hookId){
+        closeHookEditorOverlay(true);
+        hookId = String(hookId || '');
+
+        // 如果当前不在 hooks 页，先切进 hooks 页，表单覆盖层直接在当前 root 顶层显示（不依赖列表异步回调）
+        if(tab !== 'hooks' && data)
+            switchHookTabSilence();
+
+        const overlay = el('div', 'ca-he-overlay');
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.setAttribute('aria-label', hookId ? '编辑 Hook' : '添加 Hook');
+
+        const head = el('div', 'ca-he-head');
+        const cancelBtn = button('‹ 取消', () => closeHookEditorOverlay(), 'ca-btn ca-he-back');
+        cancelBtn.title = '放弃修改并返回（Esc）';
+        const title = el('strong', 'ca-he-title', hookId ? '编辑 Hook' : '添加 Hook');
+        title.title = title.textContent;
+        const actions = el('div', 'ca-he-actions');
+        const saveTop = button('保存', () => saveHookFormData(), 'ca-btn ca-save-primary ca-he-save');
+        saveTop.setAttribute('data-save-top', '1');
+        saveTop.disabled = true;
+        saveTop.title = '保存并立即生效（Ctrl/⌘ + Enter）';
+        actions.appendChild(saveTop);
+        head.append(cancelBtn, title, actions);
+
+        const body = el('div', 'ca-he-body');
+        overlay.append(head, body);
+        root.appendChild(overlay);
+
+        // 键盘拦截放在捕获阶段：Esc 先尝试关下拉、否则关覆盖层；⌘/Ctrl+Enter 保存
+        const keyGuard = e => {
+            if(!hookEditorOverlay) return;
+            const openMenu = overlay.querySelector('.menu:not([hidden])');
+            if(e.key === 'Escape'){
+                if(openMenu) return;
+                e.preventDefault(); e.stopPropagation();
+                closeHookEditorOverlay();
+            }else if(e.key === 'Enter' && (e.metaKey || e.ctrlKey)){
+                e.preventDefault(); e.stopPropagation();
+                saveHookFormData();
+            }
+        };
+        document.addEventListener('keydown', keyGuard, true);
+
+        const st = {id: hookId, model: null, saving: false, overlay, body, saveTop, keyGuard};
+        hookEditorOverlay = st;
+        body.appendChild(el('p', 'ca-note ca-ov-pad', '正在读取配置…'));
+
+        bridge.detail('hook_form', JSON.stringify({mode: 'load', id: hookId}), res => {
+            if(hookEditorOverlay !== st) return;
+            paintHookEditorForm(read(res));
+        });
+    }
+
+    function switchHookTabSilence(){
+        // 切到钩子 tab 更新背景视觉但不打断刚准备打开的抽屉：直接复用标准 load 后关闭前不弹重复窗
+        load('hooks');
+    }
+
+    function closeHookEditorOverlay(force){
+        const st = hookEditorOverlay;
+        if(!st) return;
+        if(st.saving && !force) return;
+        hookEditorOverlay = null;
+        document.removeEventListener('keydown', st.keyGuard, true);
+        if(st.overlay && st.overlay.parentNode) st.overlay.parentNode.removeChild(st.overlay);
+    }
+
+    function makeHookFormSelect(options, value, onChange, ariaLabel){
+        const w = makeSelect({
+            type: 'select',
+            key: '__hook_form_' + Math.random().toString(36).slice(2, 8),
+            options: options || [], local: true
+        }, String(value || ''), '');
+        w.setAttribute('aria-label', ariaLabel || '');
+        w.addEventListener('pick', e => onChange(e.detail));
+        const menu = w.querySelector('.menu');
+        if(menu){menu.style.maxHeight = '240px'; menu.style.overflowY = 'auto'}
+        return w;
+    }
+
+    function moveSwitchAttr(scope, dataKey, listenFn, labelText){
+        const sw = makeSwitch({key:'', label:labelText||''}, true, '');
+        sw.removeAttribute('data-key');
+        if(dataKey) sw.setAttribute('data-hook-ctl', dataKey);
+        sw.addEventListener('click', listenFn);
+        return sw;
+    }
+
+    function setSwitchState(sw, on){
+        sw.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+
+    function isSwitchOn(sw){
+        return sw.getAttribute('aria-checked') === 'true';
+    }
+
+    function paintHookEditorForm(info){
+        const st = hookEditorOverlay;
+        if(!st) return;
+        const body = st.body, saveTop = st.saveTop;
+        body.textContent = '';
+        if(!info || info.error){
+            body.appendChild(el('div', 'ca-warning', (info && info.error) || '未能读取 Hook 配置'));
+            saveTop.disabled = true;
+            return;
+        }
+        saveTop.disabled = false;
+        const m = {
+            id: st.id, event: info.event || 'PreToolUse', type: info.type || 'command',
+            body: info.body || '', matcher: info.matcher || '', statusMessage: info.statusMessage || '',
+            commandWindows: info.commandWindows || '',
+            enabled: info.enabled !== false,
+            add_output_to_context: info.type === 'prompt' ? true : info.add_output_to_context !== false
+        };
+        st.model = m;
+
+        // 1. 基本信息卡：事件 + 类型、名称、匹配器
+        const infoCard = el('div', 'ca-he-card');
+        infoCard.appendChild(el('div', 'ca-he-cardtitle', '基本信息'));
+
+        const matchHintEl = el('span', 'ca-he-hint');
+        function refreshMatchHint(){
+            matchHintEl.textContent = ({
+                PreToolUse: '工具匹配条件：如 Bash、Write 或正则 Bash|Edit；留空命中所有工具',
+                PostToolUse: '工具匹配条件：如 Bash、Write 或正则；留空命中所有工具',
+                SessionStart: '启动来源过滤：如 startup|clear|compact；留空不限'
+            })[m.event] || '工具或正则匹配条件（支持正则）；留空则每次触发该事件都执行';
+        }
+        refreshMatchHint();
+
+        const bodyHintEl = el('span', 'ca-he-hint');
+        function refreshBodyHint(){
+            bodyHintEl.textContent = ({
+                command: '命令行脚本内容；标准输出返回给 Hook 执行器',
+                prompt: '提示词正文（支持换行与 Markdown），触发时拼入对应阶段提示词上下文',
+                python: '已注册的 Python 回调函数或脚本引用入口',
+                http: '接收 HTTP POST 回调的完整 URL'
+            })[m.type] || '';
+        }
+        refreshBodyHint();
+
+        const outSwitchBox = moveSwitchAttr(body, 'out', () => {m.add_output_to_context = isSwitchOn(outSwitchBox);}, '把输出加入上下文');
+        setSwitchState(outSwitchBox, m.add_output_to_context);
+
+        const grid = el('div', 'ca-he-grid');
+        const fEv = fieldAfterEvent(el('div', 'ca-he-field'));
+        function fieldAfterEvent(d){return d}
+        const fEv_col = makeLabelCol('触发事件');
+        fEv_col.appendChild(makeHookFormSelect(info.events, m.event, v => {m.event = v; refreshMatchHint();}, '触发事件'));
+
+        const fTy_col = makeLabelCol('类型');
+        fTy_col.appendChild(makeHookFormSelect([
+            {value:'command', label:'Shell 命令'},
+            {value:'prompt', label:'提示词 Prompt'},
+            {value:'python', label:'Python 脚本'},
+            {value:'http', label:'HTTP 请求'}
+        ], m.type, v => {
+            m.type = v;
+            refreshBodyHint();
+            if(v === 'prompt'){m.add_output_to_context = true; setSwitchState(outSwitchBox, true);}
+        }, 'Hook 类型'));
+        grid.append(fEv_col, fTy_col);
+        infoCard.appendChild(grid);
+
+        // 名称
+        const nameInput = makeTextInput(m.statusMessage, '如：团队组建', 'Hook 名称', false, v => {m.statusMessage = v;});
+        infoCard.appendChild(makeFieldBlock('名称（可选）', '显示在列表与对话中的名字，留空则自动取执行内容首行', nameInput));
+
+        // 匹配条件
+        const matchInput = makeTextInput(m.matcher, '如：Bash 或正则 Bash|Write', '匹配条件', true, v => {m.matcher = v;});
+        infoCard.appendChild(makeFieldBlock('匹配条件 Matcher（可选）', null, matchInput, matchHintEl));
+        body.appendChild(infoCard);
+
+        // 2. 执行内容卡
+        const bodyCard = el('div', 'ca-he-card');
+        bodyCard.appendChild(el('div', 'ca-he-cardtitle', '执行内容'));
+        const bodyArea = el('textarea', 'ca-he-textarea');
+        bodyArea.value = m.body; bodyArea.spellcheck = false; bodyArea.rows = 9;
+        bodyArea.setAttribute('aria-label', '执行内容');
+        bodyArea.style.height = '200px';
+        bodyArea.oninput = () => {
+            m.body = bodyArea.value;
+            validateButtons();
+            try{bodyArea.style.height = Math.max(160, Math.min(420, bodyArea.scrollHeight + 6)) + 'px';}catch(e){}
+        };
+        bodyCard.appendChild(bodyArea);
+        bodyCard.appendChild(bodyHintEl);
+        body.appendChild(bodyCard);
+
+        // 3. 更多参数：默认展开前两组用紧凑横排开关，Windows 命令行折叠
+        const advanced = el('details', 'ca-he-card ca-he-adv');
+        advanced.appendChild(el('summary', 'ca-he-summary', '更多设置'));
+
+        const winInput = makeTextInput(m.commandWindows, '例如 powershell -File ...（留空用上面的命令）', 'Windows 专用命令', true, v => {m.commandWindows = v;});
+        advanced.appendChild(makeFieldBlock('Windows 专用命令', null, winInput));
+
+        const enSwitch = moveSwitchAttr(body, 'enabled', () => {m.enabled = isSwitchOn(enSwitch);}, '启用 Hook');
+        setSwitchState(enSwitch, m.enabled);
+
+        const togglesRow = el('div', 'ca-he-toggles');
+        const rowOut = makeToggleInlineRow(outSwitchBox, '将执行输出拼入 Prompt 上下文');
+        const rowEn = makeToggleInlineRow(enSwitch, '启用此 Hook');
+        togglesRow.append(rowOut, rowEn);
+        advanced.appendChild(togglesRow);
+        body.appendChild(advanced);
+
+        // 4. 错误提示 + 底部按钮
+        const errBox = el('div', 'ca-he-error');
+        errBox.setAttribute('role', 'alert'); errBox.hidden = true;
+        const foot = el('div', 'ca-he-foot');
+        const footCancel = button('取消', () => closeHookEditorOverlay(), 'ca-btn');
+        const footSave = button(m.id ? '保存修改' : '创建 Hook', () => saveHookFormData(), 'ca-btn ca-save-primary');
+        foot.append(footCancel, footSave);
+        body.append(errBox, foot);
+
+        st.errBox = errBox; st.footSave = footSave;
+        body.scrollTop = 0;
+        validateButtons();
+        if(!m.body){ setTimeout(() => {if(hookEditorOverlay === st) bodyArea.focus();}, 30); }
+
+        function validateButtons(){
+            const ok = !!(m.event && m.body && m.body.trim());
+            st.saveTop.disabled = !ok || st.saving;
+            st.footSave.disabled = !ok || st.saving;
+        }
+        st.validateButtons = validateButtons;
+    }
+
+    function makeLabelCol(labelText){
+        const col = el('div', 'ca-he-lblbox');
+        col.appendChild(el('div', 'ca-he-lbl', labelText));
+        return col;
+    }
+    function makeFieldBlock(labelText, subText, inputEl, extraHint){
+        const wrap = makeLabelCol(labelText);
+        if(subText) wrap.appendChild(el('div', 'ca-he-sub', subText));
+        wrap.appendChild(inputEl);
+        if(extraHint){
+            wrap.classList.add('ca-he-hin-wrap');
+            wrap.appendChild(extraHint);
+            extraHint.classList.add('ca-he-hint-after');
+        }
+        return wrap;
+    }
+    function makeTextInput(val, placeholder, ariaLabel, isMono, onInput){
+        const inp = el('input', 'input ca-he-input' + (isMono ? ' ca-he-mono' : ''));
+        inp.type = 'text'; inp.value = val || ''; inp.placeholder = placeholder || '';
+        inp.setAttribute('aria-label', ariaLabel || '');
+        inp.oninput = () => onInput(inp.value);
+        return inp;
+    }
+    function makeToggleInlineRow(sw, txt){
+        const r = el('div', 'ca-he-trow');
+        r.appendChild(sw);
+        r.appendChild(el('span', 'ca-he-hint', txt));
+        return r;
+    }
+
+    function saveHookFormData(){
+        const st = hookEditorOverlay;
+        if(!st || st.saving || !st.model) return;
+        const m = st.model;
+        const showErr = msg => {
+            if(!st.errBox) return;
+            st.errBox.hidden = false; st.errBox.textContent = msg;
+            try{
+                const r1 = st.errBox.getBoundingClientRect(), r2 = st.body.getBoundingClientRect();
+                st.body.scrollTop = Math.max(0, st.body.scrollTop + (r1.top - r2.top) - 40);
+            }catch(e){st.body.scrollTop = st.body.scrollHeight;}
+        };
+
+        if(!m.body || !m.body.trim()){showErr('执行内容不能为空。'); return;}
+        st.saving = true; st.validateButtons && st.validateButtons();
+        st.saveTop.textContent = '保存中…';
+        if(st.footSave) st.footSave.textContent = '正在写入…';
+        if(st.errBox) st.errBox.hidden = true;
+
+        const payload = {
+            mode: 'save', id: st.id, event: m.event, type: m.type, body: m.body.trim(),
+            matcher: (m.matcher || '').trim(), statusMessage: (m.statusMessage || '').trim(),
+            commandWindows: (m.commandWindows || '').trim(),
+            add_output_to_context: m.type === 'prompt' ? true : !!m.add_output_to_context,
+            enabled: !!m.enabled
+        };
+        bridge.detail('hook_form', JSON.stringify(payload), rawRes => {
+            if(hookEditorOverlay !== st) return;
+            st.saving = false;
+            st.saveTop.textContent = '保存';
+            if(st.footSave) st.footSave.textContent = m.id ? '保存修改' : '创建 Hook';
+            st.validateButtons && st.validateButtons();
+
+            const result = read(rawRes);
+            if(result.error || !result.ok){
+                showErr('保存失败：' + (result.error || '未知写入错误，请查看应用日志'));
+                return;
+            }
+            const savedKey = 'hook:' + (result.id || st.id || '');
+            closeHookEditorOverlay(true);
+            showSavedHookInList(savedKey);
+        });
+    }
+
+    function showSavedHookInList(key){
+        // 清空过滤与搜索，丢弃 loading 时的残留，让 selected 指向保存项时 keep=true 不会清空它
+        selected = key; opened = true; detailPos = 0; docPath = ''; raw = false;
+        filter = '全部'; q.value = ''; hint.hidden = true;
+        root.classList.remove('reading');
+        if(tab !== 'hooks'){
+            // 切到钩子页并保留下一帧选中态
+            bridgHookSwitchPreserve(key);
+        }else{
+            load('hooks', true);
+        }
+    }
+
+    function bridgHookSwitchPreserve(key){
+        selected = key; opened = true;
+        load('hooks', true);
+    }
+
+
     function draw(){
         const pos=main.scrollTop, old=main.querySelector('.ca-list')?.scrollTop||0;
         ++docRequest;main.textContent='';main.classList.toggle('panes',!!data?.groups);if(!data)return;
@@ -899,6 +1228,7 @@ registerPage('capabilities', function (row) {
         if(e.key==='/'&&!e.target.matches('input,textarea')){e.preventDefault();q.focus()}
         if(e.key==='F5'){e.preventDefault();load(tab,true);return}
         if(e.key==='Escape'){
+            if(hookEditorOverlay){e.preventDefault();closeHookEditorOverlay();return}
             if(importState){e.preventDefault();closeImport();return}
             const picker=root.querySelector('.ca-picker[aria-expanded=true]');
             if(picker){e.preventDefault();picker.click();picker.focus();return}

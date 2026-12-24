@@ -1,5 +1,6 @@
 """能力管理：单个 Servo 文档，复用设置桥和原生编辑器。"""
 
+import json
 from collections import defaultdict
 from pathlib import Path
 
@@ -22,7 +23,6 @@ from .importers import (
 
 ROOT = Path(__file__).parent
 TABS = ("tools", "skills", "mcp", "hooks", "lsp", "agents")
-
 
 class CapabilityPage(SettingsWebPage, CapabilityActions):
     closed = pyqtSignal()
@@ -50,7 +50,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             values_provider=lambda: {},
             writers={"*": self.write_value},
             actions={"*": self.dispatch},
-            detail_providers={"page": self.payload, "skills": self._skill_detail, "import": self._import_payload},
+            detail_providers={"page": self.payload, "skills": self._skill_detail, "import": self._import_payload,
+                          "hook_form": self._hook_form},
             file_providers={"skills": self._skill_file},
         )
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -128,6 +129,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._skills_cache = None
         self.call_js("refreshCapabilities")
 
+
     def set_schema(self, schema):
         # 旧桥在编辑或重连后回推单页；只刷新数据，不重载整个文档。
         self._reload.start()
@@ -158,6 +160,10 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def dispatch(self, action):
         if action == "capability:close":
             self.closed.emit()
+        elif action == "hook:add":
+            self.open_hook_editor("", {})
+        elif action.startswith("hook:edit:"):
+            self.open_hook_editor(action.split(":", 2)[2], {})
         elif action.startswith("import:apply:"):
             self._import_apply(action)
         elif action.startswith("mcp:"):
@@ -243,6 +249,206 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._last_import_result = result
         self._import_cache.pop(token, None)
         self.changed()
+
+    # ── Hook 内嵌网页编辑器（Qt HookEditCard 已在 9c5545ce8 被移除） ──
+
+    def open_hook_editor(self, hook_id: str = "", hook_data: dict | None = None) -> None:
+        """拉起能力管理并进入 Hooks 页的内嵌编辑表单（供全局控制器/菜单统一调用）"""
+        self.payload("hooks")
+        self._pending_edit_id = str(hook_id or "")
+        self.reveal()
+        QTimer.singleShot(50, self._send_pending_hook_editor)
+
+    def _send_pending_hook_editor(self):
+        hook_id = getattr(self, "_pending_edit_id", None)
+        if hook_id is None:
+            return
+        if self._view is None or self._loading:
+            return
+        self._pending_edit_id = None
+        self.call_js("openCapabilityAndEditHooks", hook_id)
+
+    def _on_load_finished(self, ok: bool) -> None:
+        super()._on_load_finished(ok)
+        if ok and getattr(self, "_pending_edit_id", None) is not None:
+            QTimer.singleShot(150, self._send_pending_hook_editor)
+
+    def _hook_form(self, req_json: str) -> dict:
+        """同步 RPC：bridge.detail('hook_form', JSON)。mode: load / save"""
+        from app.widgets.cards.settings.hook_setting_card import (
+            HOOK_EVENT_DISPLAY_NAMES,
+            HOOK_EVENT_ORDER,
+        )
+
+        try:
+            req = json.loads(req_json) if isinstance(req_json, str) else (req_json or {})
+            if not isinstance(req, dict):
+                raise ValueError
+        except Exception:
+            return {"error": "请求格式错误"}
+
+        mode = req.get("mode", "load")
+        if mode == "save":
+            ok, err, new_id = self._apply_hook_form_save(req)
+            if not ok:
+                return {"ok": False, "error": err}
+            controller = get_global_card_controller()
+            if controller is not None:
+                controller.bind_ability_owner(self)
+                controller._on_hook_toggled()
+            return {"ok": True, "id": new_id}
+
+        hook_id = str(req.get("id") or "")
+        out = {
+            "ok": True,
+            "is_new": not bool(hook_id),
+            "events": [
+                {"value": e, "label": f"{HOOK_EVENT_DISPLAY_NAMES.get(e, e)}（{e}）"}
+                for e in HOOK_EVENT_ORDER
+            ],
+            "types": [
+                {"value": "command", "label": "命令（command）"},
+                {"value": "prompt", "label": "提示词（prompt）"},
+                {"value": "python", "label": "Python 函数（python）"},
+                {"value": "http", "label": "HTTP 请求（http）"},
+            ],
+        }
+        initial = {
+            "event": "PreToolUse", "type": "command", "body": "", "matcher": "",
+            "statusMessage": "", "commandWindows": "", "enabled": True,
+            "add_output_to_context": False, "id": "",
+        }
+        if hook_id:
+            self.payload("hooks")
+            entry = (self._hook_data_by_id or {}).get(hook_id)
+            if not entry:
+                return {"error": "该 Hook 已不存在（可能已被删除或热重载移除）"}
+            from app.widgets.cards.settings.hook_setting_card import hook_effective_command
+
+            initial = {
+                "event": entry.get("_event") or entry.get("event") or "PreToolUse",
+                "type": entry.get("type") or "command",
+                "body": hook_effective_command(entry) or entry.get("detail") or "",
+                "matcher": entry.get("matcher") or "",
+                "statusMessage": entry.get("statusMessage") or "",
+                "commandWindows": entry.get("commandWindows") or "",
+                "enabled": bool(entry.get("enabled", True)),
+                "add_output_to_context": bool(entry.get("add_output_to_context", True)),
+                "id": hook_id,
+            }
+        out.update(initial)
+        return out
+
+    def _apply_hook_form_save(self, data: dict):
+        from uuid import uuid4
+
+        event = str(data.get("event") or "").strip()
+        hook_type = str(data.get("type") or "command").strip()
+        body = str(data.get("body") or "").strip()
+        matcher = str(data.get("matcher") or "").strip()
+        cmd_win = str(data.get("commandWindows") or "").strip()
+        msg = str(data.get("statusMessage") or "").strip().rstrip(":：")[:60]
+        enabled = bool(data.get("enabled", True))
+        add_out = hook_type == "prompt" or bool(data.get("add_output_to_context", False))
+
+        if not event:
+            return False, "必须选择触发事件", ""
+        if not body:
+            return False, "执行内容不能为空", ""
+        if hook_type not in ("command", "prompt", "python", "http"):
+            return False, f"不支持的 Hook 类型: {hook_type}", ""
+
+        values = {
+            "event": event, "type": hook_type, "command": body,
+            "matcher": matcher, "enabled": enabled, "add_output_to_context": add_out,
+        }
+        if msg:
+            values["statusMessage"] = msg
+        if cmd_win or hook_type == "command":
+            values["commandWindows"] = cmd_win
+        if hook_type == "python":
+            values["function"] = body
+        elif hook_type == "http":
+            values["url"] = body
+        elif hook_type == "prompt":
+            values["prompt"] = body
+
+        hook_id = str(data.get("id") or "").strip()
+        bridge = self._ensure_hook_bridge()
+        hm = self._hook_manager_of()
+        target = Path(bridge._hooks_config_file)
+
+        if hook_id:
+            if hm is None:
+                return False, "Hook 管理器未就绪", ""
+            prev_enabled = enabled
+            found = hm._find_hook_by_id(hook_id)
+            if found is not None:
+                prev_enabled = bool(getattr(found[3], "enabled", True))
+            if not hm.edit_hook_by_id(hook_id, values):
+                return False, "保存失败：未能写入 Hook 所属配置文件，请检查文件权限", ""
+            if prev_enabled != enabled:
+                hm.toggle_hook_by_id(hook_id, enabled)
+        else:
+            hook_id = uuid4().hex
+            entry = {
+                "id": hook_id, "type": hook_type, "command": body,
+                "matcher": matcher, "enabled": enabled, "add_output_to_context": add_out,
+            }
+            if hook_type == "python":
+                entry["function"] = body
+            elif hook_type == "http":
+                entry["url"] = body
+            elif hook_type == "prompt":
+                entry["prompt"] = body
+            if cmd_win:
+                entry["commandWindows"] = cmd_win
+            if msg:
+                entry["statusMessage"] = msg
+            self._append_hook_to_json(target, event, matcher, entry)
+
+        try:
+            if hm is not None and target.exists():
+                hm.reload_global_hooks(str(target))
+        except Exception as e:
+            logger.warning(f"[CapabilityPage] 保存后重载钩子失败: {e}")
+        return True, "", hook_id
+
+    @staticmethod
+    def _append_hook_to_json(config_file: Path, event: str, matcher: str, hook_entry: dict) -> None:
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg = {}
+        if config_file.exists():
+            try:
+                parsed = json.loads(config_file.read_text(encoding="utf-8") or "{}")
+                if isinstance(parsed, dict):
+                    cfg = parsed
+            except Exception:
+                logger.warning(f"[CapabilityPage] 读取用户 Hooks 文件失败，写入前重建结构")
+        raw_map = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else None
+        if raw_map is None:
+            # 兼容顶层直接是事件的写法，统一升级为标准 {"hooks": {...}}
+            raw_map = {k: v for k, v in cfg.items() if isinstance(v, list)}
+        wrapped = {"hooks": raw_map}
+        rules = raw_map.setdefault(event, [])
+        for rule in rules:
+            if (rule.get("matcher") or "") == matcher:
+                rule.setdefault("hooks", []).append(hook_entry)
+                break
+        else:
+            rules.append({"matcher": matcher or "", "hooks": [hook_entry]})
+        config_file.write_text(json.dumps(wrapped, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _ensure_hook_bridge(self):
+        if not self.hookListCard:
+            from app.core.hooks.hook_manager import HookManager
+
+            self.hookListCard = _HookListBridge(self, self._hook_manager_of() or HookManager())
+            self.hookListCard.showAddHookCard.connect(self.showAddHookCard)
+            self.hookListCard.showEditHookCard.connect(self.showEditHookCard)
+            self.hookListCard.hooksChanged.connect(self.hooksChanged)
+            self.hookListCard.hookToggled.connect(self.hookToggled)
+        return self.hookListCard
 
     def _components(self, tab, overview=False):
         pm = self._plugin_manager()

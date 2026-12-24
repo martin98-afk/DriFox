@@ -778,77 +778,57 @@ class GlobalCardController:
     # Hook 编辑卡片
     # ───────────────────────────────────────────────────────────
 
-    def _ensure_hook_edit_card(self):
-        """确保 Hook 编辑卡片已创建并注册到全局作用域"""
-        if self._hook_edit_card is not None:
-            return
-        from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
-        from app.widgets.cards.settings.hook_setting_card import HookEditCard
+    def _open_capability_hook_editor(self, hook_id: str = "", hook_data: dict | None = None) -> bool:
+        """Hook 新增/编辑统一走能力管理页的网页内嵌表单（Qt HookEditCard 已在 9c5545ce8 移除）"""
+        owner = None
+        bound = self._ability_owner()
+        if bound is not None and hasattr(bound, "open_hook_editor"):
+            owner = bound
+        else:
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-        self._hook_edit_card = BaseSettingsCard("Hook 配置", icon_svg="hooks", parent=self._tab_manager)
-        self._hook_edit_card.setMinimumHeight(200)
-        self._hook_edit_card.set_height_mode("proportional")
-        self._hook_edit_popup = HookEditCard(parent=self._hook_edit_card)
-        self._hook_edit_popup.saved.connect(self._on_hook_edit_saved)
-        self._hook_edit_popup.closed.connect(self._on_hook_edit_closed)
-        self._hook_edit_card.content_layout.addWidget(self._hook_edit_popup)
-        self._hook_edit_card.set_save_button_handler(self._hook_edit_popup._on_save)
-        self._hook_edit_card.setVisible(False)
-        self._hook_edit_card.closed.connect(self._on_hook_edit_card_closed)
-        mgr = self._card_manager
-        mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "hook_edit", self._hook_edit_card, system_card=True)
-        self._global_card_container.add_card("hook_edit", self._hook_edit_card)
+                reg = UIPluginRegistry.get_instance()
+                for inst_map in list(getattr(reg, "_card_widget_instances", {}).values()):
+                    w = (inst_map or {}).get("capability-manager")
+                    if w is not None and hasattr(w, "open_hook_editor"):
+                        from PyQt5 import sip
+
+                        if not sip.isdeleted(w):
+                            owner = w
+                            break
+            except Exception:
+                pass
+        if owner is None:
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                reg = UIPluginRegistry.get_instance()
+                reg.reveal_floating_card("capability-manager")
+                for inst_map in list(getattr(reg, "_card_widget_instances", {}).values()):
+                    w = (inst_map or {}).get("capability-manager")
+                    if w is not None and hasattr(w, "open_hook_editor"):
+                        owner = w
+                        break
+            except Exception as e:
+                logger.warning(f"[GlobalCard] 打开能力管理失败: {e}")
+        if owner is not None and hasattr(owner, "open_hook_editor"):
+            owner.open_hook_editor(hook_id, dict(hook_data or {}) if hook_data else {})
+            return True
+        logger.warning("[GlobalCard] 未能找到承载 Hook 编辑表单的能力管理视图")
+        return False
+
+    def _ensure_hook_edit_card(self):
+        """保留签名兼容历史调用；Qt HookEditCard 已移除，不再创建"""
+        return
 
     def _show_hook_add_card(self):
-        """显示添加 Hook 卡片"""
-        self._ensure_hook_edit_card()
-        from app.widgets.cards.settings.hook_setting_card import HookEditCard
-
-        self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
-        self._hook_edit_card.set_title("添加 Hook", icon_svg="hooks")
-        hm = None
-        if self._ability_owner() is not None:
-            # [懒态守卫 #39b] hooks 页未进入时 hookListCard=None，此时编辑卡无
-            # hook_manager 可用（HookEditCard 自带空管理器降级）
-            hook_card = getattr(self._ability_owner(), "hookListCard", None)
-            if hook_card is not None:
-                hm = hook_card._hook_manager
-        self._hook_edit_popup = HookEditCard(parent=self._hook_edit_card, hook_manager=hm)
-        self._hook_edit_popup.saved.connect(self._on_hook_edit_saved)
-        self._hook_edit_popup.closed.connect(self._on_hook_edit_closed)
-        while self._hook_edit_card.content_layout.count():
-            item = self._hook_edit_card.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._hook_edit_card.content_layout.addWidget(self._hook_edit_popup)
-        self._hook_edit_card.set_save_button_handler(lambda: self._hook_edit_popup._on_save())
-        self._hook_edit_card.set_header_sticky("")
-        self._card_manager.show_card("hook_edit", GLOBAL_WINDOW_ID)
+        """显示新增 Hook 编辑器（跳转到能力管理页内嵌表单）"""
+        self._open_capability_hook_editor("", {})
 
     def _show_hook_edit_card(self, hook_id: str, hook_data: dict):
-        """显示编辑 Hook 卡片"""
-        self._ensure_hook_edit_card()
-        from app.widgets.cards.settings.hook_setting_card import HookEditCard
-
-        self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
-        self._hook_edit_card.set_title("编辑 Hook", icon_svg="hooks")
-        hm = None
-        if self._ability_owner() is not None:
-            # [懒态守卫 #39b] 同添加编辑路径
-            hook_card = getattr(self._ability_owner(), "hookListCard", None)
-            if hook_card is not None:
-                hm = hook_card._hook_manager
-        self._hook_edit_popup = HookEditCard(hook_data=hook_data, parent=self._hook_edit_card, hook_manager=hm)
-        self._hook_edit_popup.saved.connect(self._on_hook_edit_saved)
-        self._hook_edit_popup.closed.connect(self._on_hook_edit_closed)
-        while self._hook_edit_card.content_layout.count():
-            item = self._hook_edit_card.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._hook_edit_card.content_layout.addWidget(self._hook_edit_popup)
-        self._hook_edit_card.set_save_button_handler(lambda: self._hook_edit_popup._on_save())
-        self._hook_edit_card.set_header_sticky(self._hook_edit_popup.get_source_display())
-        self._card_manager.show_card("hook_edit", GLOBAL_WINDOW_ID)
+        """显示编辑 Hook 编辑器（跳转到能力管理页内嵌表单）"""
+        self._open_capability_hook_editor(hook_id, hook_data or {})
 
     def _on_hook_edit_saved(self, values: dict):
         """Hook 保存回调（全局生效 + 广播所有窗口后端重载）"""
@@ -860,6 +840,8 @@ class GlobalCardController:
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 编辑卡无从打开 → 残留回调安全早退
             self._close_edit_card("hook_edit")
+            return
+        if self._hook_edit_popup is None or not hasattr(self._hook_edit_popup, "get_original_data"):
             return
         original = self._hook_edit_popup.get_original_data()
         hook_id = original.get("id", "") if original else ""
