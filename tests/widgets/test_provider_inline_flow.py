@@ -102,60 +102,54 @@ def _models_row(card):
     raise AssertionError("schema 缺少 models 行")
 
 
-def test_provider_model_workspace_schema_and_binding(qapp, monkeypatch):
+def test_provider_model_unified_list_schema_and_actions(qapp, monkeypatch):
     card, _fake = _provider_card(monkeypatch)
     row = _models_row(card)
-    assert "available" in row and "discovery" in row
-    assert {it["name"] for it in row["items"]} >= {"deepseek-chat", "deepseek-reasoner"}
-    item = next(it for it in row["items"] if it["name"] == "deepseek-chat")
-    assert "adv" in item and "auto" in item["adv"]
-    assert "enabled" not in item, "模型列表右侧不再有启停开关"
-    assert item["adv"]["context"] == item["adv"]["auto"]["context_raw"]
-    assert item["adv"]["context"] != ""
-    assert item["adv"]["context_pinned"] is False
+    assert "available" not in row and "discovery" not in row
+    assert row["add_action"] == "pe:model:add"
+    assert [b["action"] for b in row["batch_actions"]] == [
+        "pe:model:batch:enable",
+        "pe:model:batch:disable",
+        "pe:model:batch:delete",
+    ]
+    assert "candidates" in row
+    items = {it["name"]: it for it in row["items"]}
+    assert set(items) >= {"deepseek-chat", "deepseek-reasoner"}
+    assert items["deepseek-chat"]["enabled"] is True
+    assert items["deepseek-reasoner"]["enabled"] is False
+    assert "adv" not in items["deepseek-chat"]
+    assert items["deepseek-chat"]["caps_action"] == "pe:model:caps:deepseek-chat"
+    assert "prices" in items["deepseek-chat"]
+
+    # 行内开关写回模型关闭列表
+    card._write_value("pe:model_on:deepseek-reasoner", "true")
+    assert "deepseek-reasoner" not in card._disabled
+    card._write_value("pe:model_on:deepseek-chat", "false")
+    assert "deepseek-chat" in card._disabled
 
     card._section.events.clear()
-    card._dispatch("pe:model:bind:" + json.dumps("new-model", ensure_ascii=False))
-    assert card._models[-1] == "new-model"
-    assert any(fn == "__setModelWorkspace" for fn, _a in card._section.events)
-
-    card._dispatch("pe:model:bind:" + json.dumps("new-model", ensure_ascii=False))
-    assert "new-model" not in card._models
-
     card._dispatch("pe:model:add:custom-a,custom-b")
-    assert card._models[-2:] == ["custom-a", "custom-b"]
+    assert card._models[:2] == ["custom-b", "custom-a"], "新增模型置顶"
+    assert any(fn == "__setModels" for fn, _a in card._section.events)
 
-    card._dispatch(
-        "pe:model:move:" + json.dumps({"name": "custom-b", "target": "custom-a", "before": True})
-    )
-    assert card._models[-2:] == ["custom-b", "custom-a"]
-    card._dispatch("pe:model:move:" + json.dumps({"name": "custom-b", "delta": 1}))
-    assert card._models[-2:] == ["custom-a", "custom-b"]
+    card._dispatch("pe:model:batch:disable:" + json.dumps(["custom-a"]))
+    assert "custom-a" in card._disabled
+    card._dispatch("pe:model:batch:enable:" + json.dumps(["deepseek-chat"]))
+    assert "deepseek-chat" not in card._disabled
+    card._dispatch("pe:model:batch:delete:" + json.dumps(["custom-a"]))
+    assert "custom-a" not in card._models and "custom-a" not in card._disabled
 
-    card._dispatch("pe:model:batchbind:" + json.dumps({"names": ["deepseek-chat"], "bind": False}))
-    assert "deepseek-chat" not in card._models
-    card.dispose()
+    card._dispatch("pe:model:delete:custom-b")
+    assert "custom-b" not in card._models
+    card._dispatch("pe:model:restore:custom-b")
+    assert card._models[0] == "custom-b"
 
-
-def test_custom_bound_models_mirrored_in_available_list(qapp, monkeypatch):
-    """已绑定的自定义模型必须出现在左栏并保持勾选，不能左栏全空、右栏却有内容。"""
-    info = {
-        "provider_name": "DeepSeek",
-        "API_URL": "https://api.deepseek.com",
-        "API_KEY": "sk-test",
-        "认证方式": "bearer",
-        "模型列表": ["deepseek-chat", "jev-1.14", "gemini-decision-1"],
-        "模型名称": "deepseek-chat",
-        "name": "DeepSeek 主配置",
-    }
-    card, _fake = _provider_card(monkeypatch, info)
-    row = _models_row(card)
-    avail = row["available"]
-    names = [it["name"] for it in avail]
-    assert names[:2] == ["jev-1.14", "gemini-decision-1"], "自定义已绑定模型应置顶展示"
-    assert next(it for it in avail if it["name"] == "jev-1.14").get("custom") is True
-    assert next(it for it in avail if it["name"] == "deepseek-chat").get("custom") is None
-    assert "jev-1.14" in [it["name"] for it in row["items"]]
+    # 保存带出模型关闭列表
+    card._disabled.add("deepseek-reasoner")
+    saved = []
+    card.saved.connect(lambda name, info: saved.append((name, info)))
+    card._on_save()
+    assert saved and saved[0][1]["模型关闭列表"] == ["deepseek-reasoner"]
     card.dispose()
 
 
@@ -168,103 +162,6 @@ def test_settings_side_nav_background_transparent():
     assert "QFrame#settingsSideNav {" in qss
     assert "background: transparent;" in qss
     assert "TOOLBAR_BG" not in qss
-
-
-def test_provider_model_advanced_defaults_and_pinned_override(qapp, monkeypatch):
-    card, fake_settings = _provider_card(monkeypatch)
-    auto_ctx = card._caps_for("deepseek-chat").get("context_limit")
-    adv = card._model_advanced("deepseek-chat")
-    assert adv["context"] == auto_ctx
-    assert adv["context_pinned"] is False
-    assert adv["max_output"] == card._caps_for("deepseek-chat").get("max_output_tokens")
-    assert adv["max_output_pinned"] is False
-
-    key = "DeepSeek||deepseek-chat"
-    fake_settings.llm_model_overrides.value = {
-        key: {"声明_上下文长度": 200000, "声明_最大输出": 65536}
-    }
-    adv2 = card._model_advanced("deepseek-chat")
-    assert adv2["context"] == 200000 and adv2["context_pinned"] is True
-    assert adv2["max_output"] == 65536 and adv2["max_output_pinned"] is True
-    card.dispose()
-
-
-def test_provider_model_inline_advanced_writes_overrides(qapp, monkeypatch):
-    card, fake_settings = _provider_card(monkeypatch)
-    card._section.events.clear()
-    payload = {
-        "name": "deepseek-chat",
-        "context": "200000",
-        "max_output": 65536,
-        "vision": True,
-        "thinking": False,
-        "thinking_param": "reasoning_effort",
-        "effort": "low/medium",
-        "protocol": "transport:openai_responses",
-    }
-    card._apply_model_advanced(payload)
-    assert fake_settings.saved == 1
-    entry = fake_settings.llm_model_overrides.value["DeepSeek||deepseek-chat"]
-    assert entry["声明_上下文长度"] == 200000
-    assert entry["声明_最大输出"] == 65536
-    assert entry["声明_支持图像"] is True
-    assert entry["声明_支持思考"] is False
-    assert entry["声明_思考参数"] == "reasoning_effort"
-    assert entry["声明_思考强度"] == ["low", "medium"]
-    assert entry["协议入口"] == "transport:openai_responses"
-    assert any(fn == "__setModelMeta" for fn, _a in card._section.events)
-
-    card._apply_model_advanced(
-        {"name": "deepseek-chat", "context": None, "max_output": "", "vision": None,
-         "thinking": None, "thinking_param": "", "effort": "", "protocol": ""}
-    )
-    entry2 = fake_settings.llm_model_overrides.value.get("DeepSeek||deepseek-chat", {})
-    assert "声明_上下文长度" not in entry2
-    assert "协议入口" not in entry2
-    card.dispose()
-
-
-def test_provider_model_inline_advanced_default_effort_roundtrip(qapp, monkeypatch):
-    import app.core.modelmeta.model_capabilities as mc
-
-    caps = {
-        "context_limit": 200000,
-        "supports_thinking": True,
-        "thinking_param": "reasoning_effort",
-        "reasoning_effort_values": ["low", "medium", "high", "xhigh"],
-    }
-    monkeypatch.setattr(mc, "get_model_capabilities", lambda model, provider="": dict(caps))
-    card, fake_settings = _provider_card(monkeypatch)
-    adv = card._model_advanced("deepseek-chat")
-    assert adv["effort"] == ""
-    assert adv["effort_pinned"] is False
-    assert adv["default_effort"] == ""
-    assert adv["auto"]["effort_values"] == ["low", "medium", "high", "xhigh"]
-    assert adv["auto"]["default_effort"] == "low"
-    assert adv["auto"]["default_effort_fixed"] is False
-
-    card._apply_model_advanced({"name": "deepseek-chat", "default_effort": "high"})
-    entry = fake_settings.llm_model_overrides.value["DeepSeek||deepseek-chat"]
-    assert entry["思考等级"] == "high"
-    assert card._model_advanced("deepseek-chat")["default_effort"] == "high"
-
-    # 未传 default_effort 的旧载荷不得误清已保存的思考等级
-    card._apply_model_advanced({"name": "deepseek-chat", "effort": "low/high"})
-    entry2 = fake_settings.llm_model_overrides.value["DeepSeek||deepseek-chat"]
-    assert entry2["思考等级"] == "high"
-    assert entry2["声明_思考强度"] == ["low", "high"]
-
-    # 选回「自动」：删除覆盖，回退模型默认
-    card._apply_model_advanced({"name": "deepseek-chat", "default_effort": ""})
-    entry3 = fake_settings.llm_model_overrides.value.get("DeepSeek||deepseek-chat", {})
-    assert "思考等级" not in entry3
-
-    # provider 默认参数已固定思考等级时，自动提示取固定值
-    card._template = {"思考等级": "high"}
-    adv_fixed = card._model_advanced("deepseek-chat")
-    assert adv_fixed["auto"]["default_effort_fixed"] is True
-    assert adv_fixed["auto"]["default_effort"] == "high"
-    card.dispose()
 
 
 def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
@@ -314,85 +211,29 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
 
     page.events.clear()
     card.refresh_after_catalog_update()
-    assert any(fn == "__setModelWorkspace" for fn, _a in page.events)
+    assert any(fn == "__setModels" for fn, _a in page.events)
     card.dispose()
 
 
-def test_save_flushes_inline_advanced_edits_before_persisting(qapp, monkeypatch):
-    card, _fake = _provider_card(monkeypatch)
-    card._section._view = object()
-    card._section.events.clear()
-    saved = []
-    card.saved.connect(lambda name, info: saved.append((name, info)))
+def test_fetch_success_merges_to_model_list(qapp, monkeypatch):
+    import qfluentwidgets
 
-    card._on_save()
-    assert saved == [], "存在 DOM 页时必须先等高级参数冲刷回执"
-    flush_calls = [args for fn, args in card._section.events if fn == "__flushModelAdv"]
-    assert len(flush_calls) == 1
-    token = str(flush_calls[0][0])
-    card._on_save()
-    assert len([1 for fn, _a in card._section.events if fn == "__flushModelAdv"]) == 1
+    class _Bar:
+        @staticmethod
+        def success(*a, **k):
+            pass
 
-    card._dispatch("pe:model:adv_flushed:" + token)
-    assert len(saved) == 1 and saved[0][0] == "DeepSeek"
-    assert saved[0][1]["模型关闭列表"] == [], "取消开关后保存应清空旧关闭列表"
-    card.dispose()
+        error = info = warning = success
 
-
-def test_fetch_result_populates_available_not_chosen(qapp, monkeypatch):
+    monkeypatch.setattr(qfluentwidgets, "InfoBar", _Bar)
     card, _fake = _provider_card(monkeypatch)
     before = list(card._models)
-    card._fetch_seq = 5
     card._section.events.clear()
-    card._on_fetch_finished(5, True, (["fresh-1", "fresh-2"], ["legacy-x"], "ok", ""))
-    assert card._models == before
-    avail = card._available_models()
-    i = avail.index("fresh-1")
-    assert avail[i : i + 2] == ["fresh-1", "fresh-2"]
-    assert "legacy-x" in avail
-    assert card._discovery_status == "ready"
-    assert any(fn == "__setModelWorkspace" for fn, _a in card._section.events)
-    card._section.events.clear()
-    card._on_fetch_finished(4, True, (["stale"], [], "ok", ""))
-    assert "stale" not in card._available_models()
-    assert card._section.events == []
-    card.dispose()
-
-
-def test_auto_fetch_on_show_fills_available_without_binding(qapp, monkeypatch, qtbot):
-    fake_calls = []
-
-    def _fake_fetch(api_url, api_key, provider_name, auth_type="bearer", capability_type="chat"):
-        fake_calls.append((api_url, api_key, provider_name, auth_type, capability_type))
-        return ["auto-one", "auto-two"], [], "ok"
-
-    monkeypatch.setattr(
-        "app.widgets.cards.settings.provider_edit_card.fetch_provider_models", _fake_fetch
-    )
-    card, _fake = _provider_card(monkeypatch)
-    before = list(card._models)
-    qtbot.addWidget(card)
-    card.show()
-    qtbot.waitUntil(lambda: card._discovery_status == "ready", timeout=3000)
-    assert fake_calls and fake_calls[0][2] == "DeepSeek"
-    assert "auto-one" in card._available_models()
-    assert "auto-two" in card._available_models()
-    assert card._models == before, "自动探测只更新服务模型，不自动绑定"
-    card._last_auto_fetch_sig = card._auto_fetch_sig()
-    qtbot.wait(250)
-    assert len(fake_calls) == 1
-    card.dispose()
-
-
-def test_fetch_failure_marks_discovery_error_without_clearing_available(qapp, monkeypatch):
-    card, _fake = _provider_card(monkeypatch)
-    card._fetch_seq = 3
-    card._on_fetch_finished(3, True, ([], [], "auth_failed", "鉴权失败（401/403）"))
-    assert card._discovery_status == "error"
-    assert "鉴权失败" in card._discovery_error
-    disc = card._discovery_payload()
-    assert disc["status"] == "error"
-    assert "鉴权失败" in disc["text"]
+    card._on_fetch_success(["fresh-1", "fresh-2", "deepseek-chat"])
+    assert card._models[:2] == ["fresh-2", "fresh-1"], "获取到的模型逐个置顶"
+    assert set(before) <= set(card._models)
+    assert card._fetched_models == ["fresh-1", "fresh-2", "deepseek-chat"]
+    assert any(fn == "__setModels" for fn, _a in card._section.events)
     card.dispose()
 
 
@@ -638,47 +479,30 @@ def test_provider_page_frontend_contracts():
     mstyle = models.STYLE
     assert "makeSuggestCombo" in mjs
     assert ".pe-combo-btn" in mstyle and ".pe-combo-menu" in mstyle
-    assert "WebDragSort.attach" in mjs
-    assert "mw-drag-handle" in mjs
-    assert "mw-move-btn" not in mjs and "▲" not in mjs and "▼" not in mjs
-    assert "pe:model:enabled" not in mjs
-    assert "mw-switch" not in mjs and "mw-switch" not in mstyle
+    # 模型管理区下方是统一模型列表：工具条 + 批量操作 + 表头排序 + 行内开关
+    for token in (
+        ".models-toolbar",
+        ".models-batch-bar",
+        ".models-list",
+        ".model-head",
+        ".model-row",
+        ".model-prices",
+        ".models-candidates",
+    ):
+        assert token in mstyle
+    for token in (
+        "window.__setModels",
+        "pe:model_on:",
+        "pe:model:restore:",
+        "batch_actions",
+        "headCell(",
+        "sortKey",
+        "sortDesc",
+    ):
+        assert token in mjs
+    assert "__setModelWorkspace" not in mjs
     assert "max-height: 300px" not in mstyle
-    start = mstyle.index(".mw-list {")
-    block = mstyle[start : mstyle.index("}", start)]
-    assert "overflow" not in block and "max-height" not in block
-    # 思考强度：自动增高的多行输入框（避免 Servo 横向滚动看不到光标）+ 默认思考强度下拉
-    assert "默认思考强度" in mjs
-    assert "mw-effort-input" in mjs and "mw-effort-input" in mstyle
-    assert 'el("textarea"' in mjs
-    assert "mw-effort-mirror" in mjs and "mw-effort-mirror" in mstyle
-    assert "default_effort" in mjs
-    assert "mw-adv-select-host" in mstyle
-    assert "min-height: 2.4em" in mstyle
-
-
-def test_model_search_locks_pane_height_to_avoid_scroll_reset():
-    """搜索过滤不得改变整页高度：缩水会把外层滚动条值钳死且回涨不回填。
-
-    JS 侧在过滤前用双栏区当前高度设 min-height，并加 is-searching 让列表
-    不再 flex 撑满（结果/空态提示贴顶）；清空搜索后释放回真实内容高度。
-    """
-    from app.widgets.cards.settings.web_pages import models
-
-    js = models.SCRIPT
-    style = models.STYLE
-    assert ".mw-panes.is-searching .mw-list" in style
-    assert "flex: 0 0 auto" in style
-    assert "function syncSearchHeightLock()" in js
-    assert "panes.style.minHeight =" in js
-    assert "getBoundingClientRect().height" in js
-    assert 'panes.classList.add("is-searching")' in js
-    assert 'panes.classList.remove("is-searching")' in js
-    for fn in ("function renderAvailable()", "function renderChosen()"):
-        start = js.index(fn)
-        lock = js.index("syncSearchHeightLock();", start)
-        wipe = js.index('.textContent = "";', start)
-        assert lock < wipe, f"{fn} 必须在清空重建前先测量并锁定高度"
+    assert "mw-panes" not in mjs and "mw-panes" not in mstyle
 
 
 def test_system_web_drag_sort_shared_by_start_page_and_models():
@@ -695,9 +519,8 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
     assert "gripSvg" not in workbench_start_page._START_JS
     from app.widgets.cards.settings.web_pages import providers as providers_mod
 
-    for mod in (providers_mod, models):
-        assert "gripHtml" in mod.SCRIPT
-        assert "gripSvg" not in mod.SCRIPT
+    assert "gripHtml" in providers_mod.SCRIPT
+    assert "gripSvg" not in providers_mod.SCRIPT
     # 搜索图标定位由 base 的 .plugins-search 统一负责（margin-top 居中），页面不得再叠 transform
     assert ".pr-search svg" not in providers_mod.STYLE
 
@@ -710,7 +533,6 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
 
     style, script = build_document_parts({"sections": [{"rows": [{"type": "providers"}]}]})
     assert web_drag_sort.STYLE in style and web_drag_sort.SCRIPT in script
-    assert "WebDragSort.attach" in models.SCRIPT
     # 拖拽浮层必须不透明，避免下层文字透出重叠
     assert "var(--drag-bg" in web_drag_sort.STYLE
     assert "opacity: 1 !important" in web_drag_sort.STYLE

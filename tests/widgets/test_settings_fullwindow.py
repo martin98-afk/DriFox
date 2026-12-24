@@ -202,3 +202,56 @@ def test_settings_fullwindow_hides_during_workbench_fullscreen(tm_with_settings,
         lambda: not host.isHidden() and host.width() == _workbench_left(tm), timeout=1000
     )
     assert host.width() == _workbench_left(tm)
+
+
+def test_provider_inline_survives_workbench_fullscreen_roundtrip(tm_with_settings, qtbot, qapp, monkeypatch):
+    """供应商添加/表单态在工作台撑满→退出撑满后保持，真正关闭重开才重置。
+
+    回归：撑满时只 hide 宿主 _settings_fullwindow_host，card 自身未 hide；
+    退出撑满 host.show() 连带触发 card.showEvent，不应按「重开设置卡」清表单。
+    """
+    from PyQt5.QtCore import Qt
+
+    tm, mgr, card, _other = tm_with_settings
+    monkeypatch.setattr(card, "_ensure_hot_reload_connected", lambda: None)
+    monkeypatch.setattr(card, "_schedule_idle_prefetch", lambda: None)
+    monkeypatch.setattr(card.llmProviderCard, "_refresh_items", lambda: None)
+    monkeypatch.setattr(card.providerWebSection, "call_js", lambda *a, **k: None)
+
+    mgr.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    assert tm._settings_fullwindow_active is True
+
+    card.show_provider_wall()  # 进入「添加供应商」供应商墙
+    assert card.is_provider_inline_active() is True
+    assert card._provider_view_request == "wall"
+
+    tm.set_workbench_visible(True, animate=False, persist=False, auto=False)
+    qapp.processEvents()
+    assert card.is_provider_inline_active() is True, "仅打开右侧工作台不应关闭添加状态"
+
+    tm.set_workbench_fullscreen(True)
+    qapp.processEvents()
+    assert tm._settings_fullwindow_host.isHidden()
+    assert card.testAttribute(Qt.WA_WState_Hidden) is False
+
+    tm.set_workbench_fullscreen(False)
+    qtbot.waitUntil(lambda: not tm._settings_fullwindow_host.isHidden(), timeout=1000)
+    qapp.processEvents()
+    assert card.isHidden() is False
+    assert card.is_provider_inline_active() is True, "退出工作台撑满后供应商添加状态应保持"
+    assert card._provider_view_request == "wall"
+
+    # 真正关闭设置卡后（在撑满态或未撑满态）再重开：原有清理语义保留，回到供应商列表
+    mgr.hide_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    tm.set_workbench_fullscreen(True)
+    qapp.processEvents()
+    mgr.show_card("settings", GLOBAL_WINDOW_ID)  # 撑满未退出时重开设置（宿主仍让位隐藏）
+    qapp.processEvents()
+    assert card._provider_view_request == "list"
+    tm.set_workbench_fullscreen(False)
+    qtbot.waitUntil(lambda: card.isHidden() is False, timeout=1000)
+    qapp.processEvents()
+    assert mgr.is_card_visible("settings", GLOBAL_WINDOW_ID) is True
+    assert card.is_provider_inline_active() is False, "真正关闭设置卡后重新打开应回到供应商列表"

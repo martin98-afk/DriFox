@@ -9,7 +9,7 @@
 import threading
 
 from loguru import logger
-from PyQt5.QtCore import QTimer, pyqtSignal
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from app.constants import get_merged_provider_models, provider_default_config
@@ -119,7 +119,6 @@ class ProviderEditWebCard(QWidget):
     closed = pyqtSignal()
     fetchSuccess = pyqtSignal(list)
     fetchFailed = pyqtSignal(str)
-    fetchFinished = pyqtSignal(int, bool, object)  # seq, auto, (models, removed, status, error)
     loginSuccess = pyqtSignal(str, str)  # api_key, info
     loginFailed = pyqtSignal(str)
 
@@ -147,19 +146,6 @@ class ProviderEditWebCard(QWidget):
         self._login_running = False
         self._login_cancel = None
         self._caps_cache = {}
-        self._fetch_seq = 0
-        self._discovery_status = "idle"
-        self._discovery_error = ""
-        self._last_auto_fetch_sig = ""
-        self._auto_fetch_timer = QTimer(self)
-        self._auto_fetch_timer.setSingleShot(True)
-        self._auto_fetch_timer.timeout.connect(self._run_auto_fetch)
-        self._save_flush_token = ""
-        self._save_flush_seq = 0
-        self._save_flush_timer = QTimer(self)
-        self._save_flush_timer.setSingleShot(True)
-        self._save_flush_timer.timeout.connect(self._finish_save_after_flush)
-
         self._init_state()
 
         if embedded_page is not None:
@@ -179,21 +165,14 @@ class ProviderEditWebCard(QWidget):
 
         self.fetchSuccess.connect(self._on_fetch_success)
         self.fetchFailed.connect(self._on_fetch_failed)
-        self.fetchFinished.connect(self._on_fetch_finished)
         self.loginSuccess.connect(self._on_login_success)
         self.loginFailed.connect(self._on_login_failed)
 
     def activate_embedded(self) -> None:
-        """内嵌到统一供应商页后：推送当前表单并安排自动探测。"""
+        """内嵌到统一供应商页后：推送当前表单。"""
         if self._embedded_page is None or self._disposed:
             return
         self._section.set_schema(self._schema())
-        self._schedule_auto_fetch(150)
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if not self._disposed:
-            self._schedule_auto_fetch(150)
 
     # ── 初始状态 ────────────────────────────────────
 
@@ -237,6 +216,7 @@ class ProviderEditWebCard(QWidget):
         if current_model and current_model not in models:
             models.append(current_model)
         self._models = [str(m) for m in models if m]
+        self._disabled = set(str(m) for m in (self.provider_info.get("模型关闭列表") or []))
 
         self._form = {
             "provider_type": self._provider_type,
@@ -381,7 +361,7 @@ class ProviderEditWebCard(QWidget):
                 "pe": True,
                 "rows": [
                     {
-                        # 模型管理行：自动刷新 / 健康检查开关（获取列表在左栏头部）
+                        # 模型管理行：两个开关 + 获取模型列表（对齐原 Qt 版顶部结构）
                         "type": "input",
                         "key": "pe:field:auto_refresh",
                         "title": "模型管理",
@@ -389,19 +369,22 @@ class ProviderEditWebCard(QWidget):
                             {"key": "pe:field:auto_refresh", "label": "自动刷新模型"},
                             {"key": "pe:field:health_check", "label": "健康检查"},
                         ],
+                        "buttons": [{"label": "获取模型列表", "action": "pe:fetch"}],
                     },
                     {
                         "type": "models",
                         "key": "pe_models",
                         "items": self._model_items(),
-                        "available": self._available_items(),
-                        "discovery": self._discovery_payload(),
-                        "search_placeholder": "搜索已绑定模型",
-                        "available_search_placeholder": "搜索服务模型",
-                        "available_empty": "暂无服务模型，填写地址后自动获取",
+                        "candidates": self._candidates(),
+                        "search_placeholder": "搜索模型",
                         "add_action": "pe:model:add",
-                        "add_placeholder": "输入模型 ID 添加（支持逗号/换行分隔）",
-                        "empty": "尚未绑定模型，从左侧勾选或手动添加",
+                        "add_placeholder": "输入模型名，回车添加（支持逗号/换行分隔）",
+                        "empty": "暂无模型",
+                        "batch_actions": [
+                            {"label": "启用所选", "action": "pe:model:batch:enable"},
+                            {"label": "停用所选", "action": "pe:model:batch:disable"},
+                            {"label": "删除所选", "action": "pe:model:batch:delete", "danger": True},
+                        ],
                     },
                 ],
             }
@@ -422,6 +405,7 @@ class ProviderEditWebCard(QWidget):
             items.append(
                 {
                     "name": name,
+                    "enabled": name not in self._disabled,
                     "meta": self._model_meta(caps),
                     "prices": {
                         k: fmt(cost.get(k))
@@ -430,7 +414,6 @@ class ProviderEditWebCard(QWidget):
                     # 排序用数值（prices 是格式化字符串，拿它比大小永远是 null）
                     "cost": cost,
                     "badges": self._model_badges(caps),
-                    "adv": self._model_advanced(name),
                     "dup": False,
                     "caps_action": f"pe:model:caps:{name}",
                 }
@@ -450,26 +433,11 @@ class ProviderEditWebCard(QWidget):
         return self._caps_cache[name]
 
     @staticmethod
-    def _short_tokens(value) -> str:
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-            return ""
-        if value >= 1_000_000:
-            text = f"{value / 1_000_000:.2f}".rstrip("0").rstrip(".")
-            return f"{text}M"
-        if value >= 1000:
-            return f"{int(value // 1000)}K"
-        return str(int(value))
-
-    @classmethod
-    def _model_meta(cls, caps: dict) -> str:
-        parts = []
+    def _model_meta(caps: dict) -> str:
         ctx = caps.get("context_limit")
         if isinstance(ctx, int) and ctx > 0:
-            parts.append(f"上下文 {cls._short_tokens(ctx)}")
-        max_out = caps.get("max_output_tokens")
-        if isinstance(max_out, int) and max_out > 0:
-            parts.append(f"输出 {cls._short_tokens(max_out)}")
-        return " · ".join(parts)
+            return f"上下文 {ctx // 1000}K" if ctx >= 1000 else f"上下文 {ctx}"
+        return ""
 
     @staticmethod
     def _model_badges(caps: dict) -> list:
@@ -487,185 +455,6 @@ class ProviderEditWebCard(QWidget):
         if caps.get("supports_vision"):
             badges.append({"text": "多模态", "tone": "vision"})
         return badges
-
-    def _service_available_models(self) -> list:
-        """服务模型候选：实时获取结果 ∪ 内置/目录默认 ∪ 被过滤项 ∪ 配置默认。"""
-        merged = get_merged_provider_models().get(self._provider_type, []) or []
-        template = provider_default_config(self._provider_type) or {}
-        defaults = [template.get("模型名称", ""), self.provider_info.get("模型名称", "")]
-        names = []
-        for group in (self._fetched_models, merged, self._filtered_out_models, defaults):
-            for raw in group or []:
-                name = str(raw or "")
-                if name and name not in names:
-                    names.append(name)
-        return names
-
-    def _custom_bound_models(self) -> list:
-        """已绑定但不在当前服务模型目录里的自定义/历史模型。"""
-        known = set(self._service_available_models())
-        return [m for m in self._models if m and m not in known]
-
-    def _available_models(self) -> list:
-        """左侧候选 = 已绑定的自定义模型（置顶） + 服务模型。
-
-        自定义模型若只存在于右栏，左栏会整片未勾选、右栏却有绑定内容，
-        看起来像「没选模型右边却有东西」。把它们补进左栏并保持勾选，两边状态一致。
-        """
-        return self._custom_bound_models() + self._service_available_models()
-
-    def _available_items(self) -> list:
-        custom = set(self._custom_bound_models())
-        items = []
-        for name in self._available_models():
-            caps = self._caps_for(name)
-            item = {"name": name, "meta": self._model_meta(caps)}
-            if name in custom:
-                item["custom"] = True
-            items.append(item)
-        return items
-
-    def _discovery_payload(self) -> dict:
-        status = str(self._discovery_status or "idle")
-        error = str(self._discovery_error or "")
-        if status == "loading":
-            text = "正在获取模型列表…"
-        elif status == "ready":
-            text = "模型列表已更新，可在左侧勾选绑定"
-        elif status == "error":
-            text = error[:160] if error else "获取模型列表失败，可手动添加模型 ID"
-        else:
-            text = "填写 API URL 后自动获取模型，或点击「获取列表」"
-        return {"status": status, "text": text, "error": error[:160]}
-
-    @staticmethod
-    def _protocol_options() -> list:
-        """接口入口选项：自动 / 已注册协议插件（与能力弹窗同源）。"""
-        options = [["", "自动"]]
-        try:
-            from app.plugins.registries.transport_registry import TransportRegistry
-
-            for tid, transport in TransportRegistry.get_instance().transports().items():
-                options.append(
-                    [f"transport:{tid}", getattr(transport, "display_name", None) or tid]
-                )
-        except Exception:  # noqa: BLE001 - 注册表未就绪时仅保留自动
-            pass
-        return options
-
-    def _model_advanced(self, name: str) -> dict:
-        """单模型高级参数的已声明值 + 自动链提示（行内展开使用）。"""
-        provider = self._provider_def_name()
-        declared: dict = {}
-        protocol = ""
-        default_effort = ""
-        auto: dict = {}
-        try:
-            from app.core.modelmeta.model_capabilities import resolve_model_capabilities
-            from app.core.modelmeta.model_declarations import (
-                read_declarations,
-                read_default_effort,
-                read_protocol_entry,
-            )
-            from app.utils.config import Settings
-
-            overrides = Settings.get_instance().llm_model_overrides.value or {}
-            declared = read_declarations(overrides, provider, name)
-            protocol = read_protocol_entry(overrides, provider, name)
-            default_effort = read_default_effort(overrides, provider, name)
-            if protocol == "responses":
-                try:
-                    from app.core.workers.protocol_dispatch import RESPONSES_TRANSPORT_ID
-
-                    protocol = f"transport:{RESPONSES_TRANSPORT_ID}"
-                except Exception:  # noqa: BLE001
-                    pass
-            sources: dict = {}
-            auto = resolve_model_capabilities(
-                {"模型名称": name, "provider_name": provider}, provider, sources
-            ) or {}
-        except Exception:  # noqa: BLE001 - 声明读失败按自动值展示
-            declared = {}
-            protocol = ""
-            default_effort = ""
-            auto = {}
-        effort_auto = ""
-        auto_effort_values: list = []
-        try:
-            from app.widgets.capability_badges import effort_values_of
-
-            auto_effort_values = effort_values_of(auto)
-            effort_auto = "/".join(auto_effort_values)
-        except Exception:  # noqa: BLE001
-            pass
-        declared_effort = declared.get("声明_思考强度")
-        if isinstance(declared_effort, (list, tuple)):
-            effort_text = "/".join(str(v) for v in declared_effort)
-        else:
-            effort_text = str(declared_effort or "")
-        # 自动默认思考等级：与运行时 apply_model_defaults 同口径（含 provider
-        # 默认参数与声明档位），用于「默认思考强度」的自动提示。
-        auto_default_effort = ""
-        default_effort_fixed = False
-        try:
-            from app.core.modelmeta.model_capabilities import apply_model_defaults
-
-            template_cfg = (
-                dict(self._template) if isinstance(getattr(self, "_template", None), dict) else {}
-            )
-            if template_cfg.get("思考等级") not in (None, ""):
-                default_effort_fixed = True
-            template_cfg["模型名称"] = name
-            template_cfg["provider_name"] = provider
-            resolved_defaults = apply_model_defaults(
-                template_cfg, name, declared=declared, provider=provider
-            )
-            auto_default_effort = str(resolved_defaults.get("思考等级") or "")
-        except Exception:  # noqa: BLE001 - 默认值计算失败按未知展示
-            auto_default_effort = ""
-
-        def _yes_no(value) -> str:
-            if value is True:
-                return "是"
-            if value is False:
-                return "否"
-            return "未知"
-
-        # 上下文窗口与最大输出：输入框始终显示有效值（用户声明优先，否则回填
-        # 模型目录自动值）；只有用户手动修改/点档位才固定成声明。
-        auto_context = self._positive_int(auto.get("context_limit"))
-        auto_max_output = self._positive_int(auto.get("max_output_tokens"))
-        declared_context = self._positive_int(declared.get("声明_上下文长度"))
-        declared_max_output = self._positive_int(declared.get("声明_最大输出"))
-        context_value = declared_context if declared_context is not None else auto_context
-        max_output_value = declared_max_output if declared_max_output is not None else auto_max_output
-        return {
-            "context": context_value if context_value is not None else "",
-            "context_pinned": declared_context is not None,
-            "max_output": max_output_value if max_output_value is not None else "",
-            "max_output_pinned": declared_max_output is not None,
-            "vision": declared.get("声明_支持图像"),
-            "thinking": declared.get("声明_支持思考"),
-            "thinking_param": str(declared.get("声明_思考参数") or ""),
-            "effort": effort_text,
-            "effort_pinned": bool(declared_effort),
-            "default_effort": default_effort,
-            "protocol": protocol,
-            "auto": {
-                "context": self._short_tokens(auto_context),
-                "max_output": self._short_tokens(auto_max_output),
-                "context_raw": auto_context if auto_context is not None else "",
-                "max_output_raw": auto_max_output if auto_max_output is not None else "",
-                "vision": _yes_no(auto.get("supports_vision")),
-                "thinking": _yes_no(auto.get("supports_thinking")),
-                "thinking_param": str(auto.get("thinking_param") or "未知"),
-                "effort": effort_auto or "未知",
-                "effort_values": auto_effort_values,
-                "default_effort": auto_default_effort,
-                "default_effort_fixed": default_effort_fixed,
-            },
-            "protocol_options": self._protocol_options(),
-        }
 
     def _candidates(self) -> list:
         """候选模型：词典 ∪ 拉取结果 ∪ 被过滤项，排除已在主列表的"""
@@ -691,6 +480,8 @@ class ProviderEditWebCard(QWidget):
         }
         for key, value in self._form["extra"].items():
             values[f"pe:extra:{key}"] = value
+        for name in self._models:
+            values[f"pe:model_on:{name}"] = name not in self._disabled
         return values
 
     def _write_value(self, key: str, value: str) -> None:
@@ -702,27 +493,17 @@ class ProviderEditWebCard(QWidget):
             if field in ("auto_refresh", "health_check"):
                 self._form[field] = str(value).lower() == "true"
                 return
-            old_value = str(self._form.get(field, "") or "")
             self._form[field] = value
-            if field in ("api_url", "capability") and str(value or "") != old_value:
-                # 端点/能力类型变化：旧发现结果不再属于当前配置（对齐 codefox）
-                self._fetched_models = []
-                self._filtered_out_models = []
-                self._fetch_meta = {}
-                self._discovery_status = "idle"
-                self._discovery_error = ""
-                self._last_auto_fetch_sig = ""
-                if self.__dict__.get("_section") is not None:
-                    try:
-                        self._refresh_models_js()
-                    except Exception:  # noqa: BLE001 - 页面未就绪时忽略，加载后会补推
-                        pass
-            if field in ("api_url", "api_key", "capability"):
-                self._schedule_auto_fetch()
             return
         if key.startswith("pe:extra:"):
             self._form["extra"][key.split(":", 2)[2]] = value
             return
+        if key.startswith("pe:model_on:"):
+            name = key.split(":", 2)[2]
+            if str(value).lower() == "true":
+                self._disabled.discard(name)
+            else:
+                self._disabled.add(name)
 
     def _on_provider_type_changed(self, name: str) -> None:
         """新建卡切换服务商：预填 URL / 能力 / 模型，并重建整页"""
@@ -744,15 +525,11 @@ class ProviderEditWebCard(QWidget):
         if default_model and default_model not in models:
             models.append(default_model)
         self._models = [str(m) for m in models if m]
+        self._disabled = set()
         self._caps_cache.clear()
         self._fetched_models = []
         self._filtered_out_models = []
-        self._fetch_meta = {}
-        self._discovery_status = "idle"
-        self._discovery_error = ""
-        self._last_auto_fetch_sig = ""
         self._section.set_schema(self._schema())
-        self._schedule_auto_fetch()
 
     # ── 动作分发 ────────────────────────────────────
 
@@ -767,18 +544,6 @@ class ProviderEditWebCard(QWidget):
             self._open_register_url()
         elif action.startswith("pe:model:add:"):
             self._add_models(action.split(":", 3)[3])
-        elif action.startswith("pe:model:bind:"):
-            self._toggle_model_binding(self._action_json(action, "pe:model:bind:"))
-        elif action.startswith("pe:model:batchbind:"):
-            self._batch_bind_payload(self._action_json(action, "pe:model:batchbind:"))
-        elif action.startswith("pe:model:move:"):
-            self._move_model_payload(self._action_json(action, "pe:model:move:"))
-        elif action.startswith("pe:model:adv_flushed:"):
-            self._on_model_adv_flushed(action[len("pe:model:adv_flushed:"):])
-        elif action.startswith("pe:model:adv:"):
-            self._apply_model_advanced(self._action_json(action, "pe:model:adv:"))
-        elif action.startswith("pe:model:remove:"):
-            self._remove_model(self._action_json(action, "pe:model:remove:"))
         elif action.startswith("pe:model:delete:"):
             self._remove_model(action.split(":", 3)[3])
         elif action.startswith("pe:model:restore:"):
@@ -788,23 +553,8 @@ class ProviderEditWebCard(QWidget):
         elif action.startswith("pe:model:batch:"):
             self._batch_models(action)
 
-    @staticmethod
-    def _action_json(action: str, prefix: str):
-        import json
-
-        try:
-            return json.loads(action[len(prefix):])
-        except Exception:  # noqa: BLE001 - 坏载荷按无操作处理
-            return None
-
     def _refresh_models_js(self) -> None:
-        """推送服务模型 + 已绑定模型 + 发现状态，保留 JS 侧搜索/展开态。"""
-        self._section.call_js(
-            "__setModelWorkspace",
-            self._model_items(),
-            self._available_items(),
-            self._discovery_payload(),
-        )
+        self._section.call_js("__setModels", self._model_items())
 
     def _add_models(self, raw: str) -> None:
         from app.widgets.model_list_edit_dialog import _split_model_input
@@ -813,171 +563,22 @@ class ProviderEditWebCard(QWidget):
         for name in _split_model_input(raw):
             if name in self._models:
                 continue
-            # 绑定顺序即保存顺序；新添加的自定义模型追加到末尾，不抢默认首项
-            self._models.append(name)
+            self._models.insert(0, name)
+            self._disabled.discard(name)
             added += 1
         if added:
             self._refresh_models_js()
 
-    def _remove_model(self, name) -> None:
-        if not isinstance(name, str) or name not in self._models:
-            return
-        self._models.remove(name)
-        self._refresh_models_js()
+    def _remove_model(self, name: str) -> None:
+        if name in self._models:
+            self._models.remove(name)
+            self._disabled.discard(name)
+            self._refresh_models_js()
 
     def _restore_model(self, name: str) -> None:
         if name and name not in self._models:
-            self._models.append(name)
+            self._models.insert(0, name)
             self._refresh_models_js()
-
-    def _toggle_model_binding(self, name) -> None:
-        if not isinstance(name, str) or not name:
-            return
-        if name in self._models:
-            self._remove_model(name)
-            return
-        self._models.append(name)
-        self._refresh_models_js()
-
-    def _batch_bind_payload(self, payload) -> None:
-        if not isinstance(payload, dict):
-            return
-        names = payload.get("names")
-        if not isinstance(names, list):
-            names = []
-        bind = bool(payload.get("bind"))
-        changed = False
-        if bind:
-            for raw in names:
-                name = str(raw or "")
-                if name and name not in self._models:
-                    self._models.append(name)
-                    changed = True
-        else:
-            drop = {str(raw or "") for raw in names if str(raw or "")}
-            before = len(self._models)
-            self._models = [m for m in self._models if m not in drop]
-            changed = len(self._models) != before
-        if changed:
-            self._refresh_models_js()
-
-    def _move_model_payload(self, payload) -> None:
-        if not isinstance(payload, dict):
-            return
-        name = str(payload.get("name") or "")
-        if name not in self._models:
-            return
-        target = str(payload.get("target") or "")
-        if target and target != name and target in self._models:
-            before = bool(payload.get("before", True))
-            self._models.remove(name)
-            target_idx = self._models.index(target)
-            self._models.insert(target_idx if before else target_idx + 1, name)
-            self._refresh_models_js()
-            return
-        try:
-            delta = int(payload.get("delta") or 0)
-        except (TypeError, ValueError):
-            return
-        if not delta:
-            return
-        idx = self._models.index(name)
-        new_idx = max(0, min(len(self._models) - 1, idx + delta))
-        if new_idx == idx:
-            return
-        self._models.pop(idx)
-        self._models.insert(new_idx, name)
-        self._refresh_models_js()
-
-    @staticmethod
-    def _positive_int(raw):
-        if isinstance(raw, bool):
-            return None
-        if isinstance(raw, (int, float)):
-            value = int(raw)
-            return value if value > 0 else None
-        text = str(raw or "").strip().replace(",", "").replace("_", "")
-        if not text:
-            return None
-        try:
-            value = int(text)
-        except ValueError:
-            return None
-        return value if value > 0 else None
-
-    @staticmethod
-    def _tri_state(raw):
-        if isinstance(raw, bool):
-            return raw
-        text = str(raw if raw is not None else "").strip().lower()
-        if text == "true":
-            return True
-        if text == "false":
-            return False
-        return None
-
-    def _apply_model_advanced(self, payload) -> None:
-        """行内高级参数 → LLM.ModelOverrides（与能力弹窗同一落盘链）。"""
-        if not isinstance(payload, dict):
-            return
-        name = str(payload.get("name") or "")
-        if not name or name not in self._models:
-            return
-        declared: dict = {}
-        context = self._positive_int(payload.get("context"))
-        if context is not None:
-            declared["声明_上下文长度"] = context
-        max_output = self._positive_int(payload.get("max_output"))
-        if max_output is not None:
-            declared["声明_最大输出"] = max_output
-        vision = self._tri_state(payload.get("vision"))
-        if vision is not None:
-            declared["声明_支持图像"] = vision
-        thinking = self._tri_state(payload.get("thinking"))
-        if thinking is not None:
-            declared["声明_支持思考"] = thinking
-        thinking_param = str(payload.get("thinking_param") or "").strip()
-        if thinking_param in ("thinking", "thinking_budget", "reasoning_effort"):
-            declared["声明_思考参数"] = thinking_param
-        effort_text = str(payload.get("effort") or "").strip()
-        if effort_text:
-            effort_text = (
-                effort_text.replace("，", ",")
-                .replace("、", ",")
-                .replace("；", ";")
-                .replace(";", ",")
-                .replace("/", ",")
-            )
-            levels = [part.strip() for part in effort_text.split(",") if part.strip()]
-            if levels:
-                declared["声明_思考强度"] = levels
-        has_default_effort = "default_effort" in payload
-        default_effort = str(payload.get("default_effort") or "").strip()
-        protocol = str(payload.get("protocol") or "").strip()
-        try:
-            from app.core.modelmeta.model_declarations import (
-                apply_declarations,
-                apply_default_effort,
-                apply_protocol_entry,
-            )
-            from app.utils.config import Settings
-
-            settings = Settings.get_instance()
-            overrides = dict(settings.llm_model_overrides.value or {})
-            updated = apply_declarations(overrides, self._provider_def_name(), name, declared)
-            updated = apply_protocol_entry(updated, self._provider_def_name(), name, protocol)
-            if has_default_effort:
-                updated = apply_default_effort(
-                    updated, self._provider_def_name(), name, default_effort
-                )
-            settings.set(settings.llm_model_overrides, updated, save=True)
-            self._caps_cache.pop(name, None)
-            caps = self._caps_for(name)
-            self._section.call_js(
-                "__setModelMeta", name, self._model_meta(caps), self._model_badges(caps)
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.opt(exception=True).warning(f"[ProviderEditWeb] 行内高级参数保存失败: {e}")
 
     def _batch_models(self, action: str) -> None:
         import json
@@ -991,10 +592,18 @@ class ProviderEditWebCard(QWidget):
             return
         if not op or not names:
             return
-        if op == "delete":
+        if op == "enable":
+            for n in names:
+                self._disabled.discard(n)
+        elif op == "disable":
+            for n in names:
+                if n in self._models:
+                    self._disabled.add(n)
+        elif op == "delete":
             for n in names:
                 if n in self._models:
                     self._models.remove(n)
+                self._disabled.discard(n)
         self._refresh_models_js()
 
     def _edit_caps(self, name: str) -> None:
@@ -1020,204 +629,55 @@ class ProviderEditWebCard(QWidget):
 
     # ── 获取模型 ────────────────────────────────────
 
-    def _auth_type_for_fetch(self) -> str:
-        return get_auth_type(
-            self._provider_type, str(self.provider_info.get("认证方式", "") or "")
-        )
-
-    def _auto_fetch_sig(self) -> str:
-        return "|".join(
-            (
-                str(self._provider_type or ""),
-                str(self._form.get("api_url", "") or "").strip(),
-                str(self._form.get("api_key", "") or "").strip(),
-                str(self.provider_info.get("认证方式", "") or ""),
-                str(self._form.get("capability", "") or ""),
-            )
-        )
-
-    def _schedule_auto_fetch(self, delay_ms: int = 600) -> None:
-        if self._disposed:
-            return
-        timer = self.__dict__.get("_auto_fetch_timer")
-        if timer is None:
-            return
-        timer.stop()
-        timer.start(max(0, int(delay_ms)))
-
-    def _run_auto_fetch(self) -> None:
-        """表单地址/密钥变化或打开已有配置时自动探测模型列表（600ms 防抖）。"""
-        if self._disposed or not self.isVisible():
-            return
-        section = self.__dict__.get("_section")
-        if section is not None and getattr(section, "_suspended", False):
-            return
-        if section is not None and getattr(section, "_loading", False):
-            # 页面尚未落地时推送状态会被吞：等加载完成再探测
-            self._schedule_auto_fetch(180)
-            return
-        api_url = str(self._form.get("api_url", "") or "").strip()
-        api_key = str(self._form.get("api_key", "") or "").strip()
-        if not api_url:
-            return
-        auth = self._auth_type_for_fetch()
-        if auth != "none" and not api_key:
-            return
-        sig = self._auto_fetch_sig()
-        if not sig or sig == self._last_auto_fetch_sig:
-            return
-        self._last_auto_fetch_sig = sig
-        self._start_fetch_models(auto=True)
-
     def _on_fetch_models(self) -> None:
-        self._start_fetch_models(auto=False)
-
-    def _start_fetch_models(self, *, auto: bool = False) -> None:
         from qfluentwidgets import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
-        if self._disposed:
-            return
-        timer = self.__dict__.get("_auto_fetch_timer")
-        if timer is not None:
-            timer.stop()
         parent = TabManagerWindow.get_instance() or self.window()
-        api_url = str(self._form.get("api_url", "") or "").strip()
-        api_key = str(self._form.get("api_key", "") or "").strip()
+        api_url = str(self._form["api_url"] or "").strip()
+        api_key = str(self._form["api_key"] or "").strip()
         provider_name = self._provider_type
-        auth = self._auth_type_for_fetch()
-        if not api_url or (auth != "none" and not api_key):
-            if not auto:
-                InfoBar.warning(
-                    "提示", "请先填写 API URL 和 Key", parent=parent, duration=2000,
-                    position=InfoBarPosition.BOTTOM,
-                )
-            return
-        if not auto:
-            self._last_auto_fetch_sig = self._auto_fetch_sig()
 
-        self._fetch_seq += 1
-        seq = self._fetch_seq
-        self._discovery_status = "loading"
-        self._discovery_error = ""
-        self._refresh_models_js()
-        if not auto:
+        p = ProviderRegistry.get_instance().get(provider_name)
+        hook = p.capabilities.get("models_hook") if p else None
+        if hook is not None:
             InfoBar.info(
                 "获取中", "正在获取模型列表...", parent=parent, duration=3000,
                 position=InfoBarPosition.BOTTOM,
             )
-
-        p = ProviderRegistry.get_instance().get(provider_name)
-        hook = p.capabilities.get("models_hook") if p else None
-        fetch_capability = str(self._form.get("capability") or "chat")
-        hook_config = {
-            "API_URL": api_url,
-            "API_KEY": api_key,
-            "模型名称": str(self.provider_info.get("模型名称", "") or ""),
-            "认证方式": auth,
-        }
-
-        def worker():
-            import time
-
-            # 轻微让出线程：避免自动探测紧跟输入事件串行执行
-            time.sleep(0.02 if auto else 0.08)
-            models = []
-            removed = []
-            status = "unreachable"
-            err = ""
-            try:
-                if hook is not None:
-                    result = hook(hook_config)
-                else:
-                    from app.widgets.cards.settings.provider_edit_card import fetch_provider_models
-
-                    result = fetch_provider_models(
-                        api_url, api_key, provider_name, auth, fetch_capability
-                    )
-                if isinstance(result, tuple):
-                    models = list(result[0] or [])
-                    removed = list(result[1] or []) if len(result) > 1 else []
-                    if len(result) > 2 and result[2]:
-                        status = str(result[2])
-                else:
-                    models = list(result or [])
-                models = [str(m) for m in models if m]
-                removed = [str(m) for m in removed if m]
-                if models or removed:
-                    status = "ok"
-                else:
-                    if status not in ("auth_failed", "unreachable", "empty"):
-                        status = "empty"
-                    err = {
-                        "auth_failed": "鉴权失败（401/403）",
-                        "unreachable": "网络不通或请求失败",
-                        "empty": "服务未返回可用模型",
-                    }.get(status, "未获取到模型")
-            except Exception as e:  # noqa: BLE001
-                err = str(e) or "获取模型列表失败"
-                status = "unreachable"
-            if self._disposed:
-                return
-            try:
-                self.fetchFinished.emit(seq, bool(auto), (models, removed, status, err))
-            except RuntimeError:
-                pass
-
-        threading.Thread(
-            target=worker, daemon=True, name="provider-model-fetch"
-        ).start()
-
-    def _on_fetch_finished(self, seq: int, auto: bool, payload) -> None:
-        """主线程接收发现结果：更新左侧服务模型，不自动改写已绑定列表。"""
-        if self._disposed or seq != self._fetch_seq:
+            hook_config = {
+                "API_URL": api_url,
+                "API_KEY": api_key,
+                "模型名称": str(self.provider_info.get("模型名称", "") or ""),
+                "认证方式": get_auth_type(provider_name, self.provider_info.get("认证方式", "")),
+            }
+            threading.Thread(
+                target=self._do_fetch_thread, args=(hook, hook_config), daemon=True
+            ).start()
             return
-        try:
-            models, removed, status, err = payload
-        except Exception:  # noqa: BLE001
+
+        if not api_url or (
+            not api_key and str(self.provider_info.get("认证方式", "") or "").lower() != "none"
+        ):
+            InfoBar.warning(
+                "提示", "请先填写 API URL 和 Key", parent=parent, duration=2000,
+                position=InfoBarPosition.BOTTOM,
+            )
             return
-        models = [str(m) for m in (models or []) if m]
-        removed = [str(m) for m in (removed or []) if m]
-        from app.core.modelmeta.model_refresh_service import (
-            STATUS_OK,
-            STATUS_UNREACHABLE,
-            now_ts_str,
+
+        InfoBar.info(
+            "获取中", "正在获取模型列表...", parent=parent, duration=3000,
+            position=InfoBarPosition.BOTTOM,
         )
+        fetch_auth = get_auth_type(provider_name, self.provider_info.get("认证方式", ""))
+        fetch_capability = str(self._form["capability"] or "chat")
 
-        if models or removed:
-            self._fetched_models = models
-            self._filtered_out_models = removed
-            self._discovery_status = "ready"
-            self._discovery_error = ""
-            self._fetch_meta = {"ts": now_ts_str(), "status": STATUS_OK}
-        else:
-            self._discovery_status = "error"
-            self._discovery_error = str(err or "未获取到模型")
-            fail_status = "auth_failed" if status == "auth_failed" else STATUS_UNREACHABLE
-            self._fetch_meta = {"ts": now_ts_str(), "status": fail_status}
-        self._refresh_models_js()
-        if auto:
-            return
-        from qfluentwidgets import InfoBar, InfoBarPosition
-        from app.widgets.tab_manager_window import TabManagerWindow
+        def do_fetch():
+            from app.widgets.cards.settings.provider_edit_card import fetch_provider_models
 
-        parent = TabManagerWindow.get_instance() or self.window()
-        if self._discovery_status == "ready":
-            InfoBar.success(
-                "已获取",
-                f"获取到 {len(models) + len(removed)} 个模型，可在左侧勾选绑定",
-                parent=parent,
-                duration=3000,
-                position=InfoBarPosition.BOTTOM,
-            )
-        else:
-            InfoBar.error(
-                "失败",
-                self._discovery_error[:150],
-                parent=parent,
-                duration=5000,
-                position=InfoBarPosition.BOTTOM,
-            )
+            return fetch_provider_models(api_url, api_key, provider_name, fetch_auth, fetch_capability)
+
+        threading.Thread(target=self._do_fetch_thread, args=(do_fetch,), daemon=True).start()
 
     def _do_fetch_thread(self, fetch_func, *args) -> None:
         import time
@@ -1416,41 +876,6 @@ class ProviderEditWebCard(QWidget):
     # ── 保存 / 关闭 ─────────────────────────────────
 
     def _on_save(self) -> None:
-        """保存前先冲刷网页侧防抖中的高级参数，回执后再落盘。
-
-        DOM 页没有对应对象则直接同步保存（测试替身/旧文档）。
-        """
-        section = self.__dict__.get("_section")
-        if section is None or getattr(section, "_view", None) is None:
-            self._do_save()
-            return
-        if self._save_flush_token:
-            return
-        self._save_flush_seq += 1
-        token = str(self._save_flush_seq)
-        self._save_flush_token = token
-        self._save_flush_timer.start(300)
-        try:
-            section.call_js("__flushModelAdv", token)
-        except Exception:  # noqa: BLE001 - JS 不可用时超时回退
-            self._finish_save_after_flush()
-
-    def _on_model_adv_flushed(self, token: str) -> None:
-        if not self._save_flush_token or str(token) != self._save_flush_token:
-            return
-        self._finish_save_after_flush()
-
-    def _finish_save_after_flush(self) -> None:
-        if self._disposed:
-            self._save_flush_token = ""
-            return
-        if not self._save_flush_token:
-            return
-        self._save_flush_token = ""
-        self._save_flush_timer.stop()
-        self._do_save()
-
-    def _do_save(self) -> None:
         """保存：取值/判空/组字典交给 provider_save_plan（与原卡同一链路）"""
         from app.core.modelmeta.provider_save_plan import build_provider_save_plan
 
@@ -1471,7 +896,7 @@ class ProviderEditWebCard(QWidget):
             },
             old_info=self.provider_info,
             extra_fields=dict(self._form["extra"]),
-            disabled_models=[],
+            disabled_models=[m for m in self._models if m in self._disabled],
         )
 
         if plan["confirm_clear"]:
@@ -1515,12 +940,6 @@ class ProviderEditWebCard(QWidget):
             return
         self._disposed = True
         self._login_generation += 1
-        self._fetch_seq += 1
-        self._save_flush_token = ""
-        for attr in ("_auto_fetch_timer", "_save_flush_timer"):
-            timer = self.__dict__.get(attr)
-            if timer is not None:
-                timer.stop()
         if self._login_cancel is not None:
             self._login_cancel.set()
         self.deleteLater()

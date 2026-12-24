@@ -6369,6 +6369,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return
         super().paintEvent(event)
 
+    def hideEvent(self, event):  # noqa: N802 - Qt 回调
+        # WA_WState_Hidden=True 仅在自己或祖先被显式 hide 时置位：
+        #   - 关闭设置卡 / 互斥切卡（CardManager 直接 hide 本卡）→ True
+        #   - 工作台撑满只 hide 宿主 _settings_fullwindow_host（本卡被动隐藏）
+        #     → 外层 hideEvent 的 WA_WState_Hidden 为 False
+        super().hideEvent(event)
+        self._hidden_by_self_or_ancestor_explicit_hide = bool(
+            self.testAttribute(Qt.WA_WState_Hidden)
+        )
+
     def showEvent(self, event):
         # [T22] 隐藏期主题切换补刷：main_widget 5a 门控把不可见期的主题刷新
         # 置脏跳过（0.7s 级重型卡白刷），显示时在此自愈。scope 含 font 时门控
@@ -6376,7 +6386,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "_theme_needs_refresh", False):
             self._theme_needs_refresh = False
             self._refresh_appearance_from_config()
-        if self.is_provider_inline_active():
+        # 只有外部显式 hide 过设置卡（关闭卡片/互斥切卡后通过 CardManager 重开）才重置，
+        # 判据来自 hideEvent 记录的 WA_WState_Hidden（父宿主让位触发本类 hideEvent 时
+        # WA_WState_Hidden 恒为 False，不会置位）。窗口最小化等 spontaneous 恢复同理保留。
+        if (
+            self.is_provider_inline_active()
+            and not event.spontaneous()
+            and getattr(self, "_hidden_by_self_or_ancestor_explicit_hide", False)
+        ):
+            self._hidden_by_self_or_ancestor_explicit_hide = False
             self.providerInlineLeaveRequested.emit()
             if self.is_provider_inline_active():
                 self.end_provider_inline(refresh=False)
