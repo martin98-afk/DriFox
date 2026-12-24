@@ -68,3 +68,13 @@ def get_default_workspaces_dir(override: str = "") -> Path:
         except (OSError, ValueError):
             pass
     return Path.home() / ".drifox" / "workspaces"
+
+
+def normalize_workspace_paths(paths: list[str]) -> list[str]:
+    """按平台路径规则去重，保持用户选取顺序。"""
+    unique = {}
+    for path in paths:
+        if isinstance(path, str) and path.strip():
+            path = path.replace("\\", "/")
+            unique.setdefault(os.path.normcase(os.path.normpath(path)), path)
+    return list(unique.values())

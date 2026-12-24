@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""项目工作目录仓储 —— 每个项目一个当前工作目录（project → path）
+"""项目工作目录仓储 —— 主工作区沿用 path，附加工作区按顺序保存
 
 历史：原先工作目录寄生在 key_documents 表的 is_working_dir 标记上（该表还承担
 「项目文件/URL 关联列表」的职责）。关键文档功能下线后，工作目录需要独立的
@@ -11,15 +11,18 @@
 - 不做路径存在性校验（目录可能临时不可用/在另一台机器上），由调用方判活
 """
 
+import json
 import os
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from loguru import logger
 
+from app.utils.app_paths import normalize_workspace_paths
+
 
 class ProjectWorkdirRepository:
-    """项目工作目录仓储（单表、单值语义）"""
+    """项目工作目录仓储。旧接口只读写当前工作目录，保留其余绑定。"""
 
     TABLE_NAME = "project_workdir"
 
@@ -34,7 +37,7 @@ class ProjectWorkdirRepository:
     def is_initialized(self) -> bool:
         return self._db is not None and self._db.is_connected
 
-    def _execute(self, sql: str, params: tuple = ()):
+    def _execute(self, sql: str, params: tuple = ()) -> tuple[bool, Any]:
         if not self._db:
             return False, "数据库未初始化"
         return self._db.execute_sql(sql, params)
@@ -61,12 +64,19 @@ class ProjectWorkdirRepository:
                     CREATE TABLE IF NOT EXISTS {self.TABLE_NAME} (
                         project TEXT PRIMARY KEY,
                         path TEXT NOT NULL,
-                        updated_at TEXT
+                        updated_at TEXT,
+                        extra_paths TEXT NOT NULL DEFAULT '[]'
                     )
                     """
                 )
                 if not success:
                     return False
+                if not self._column_exists(self.TABLE_NAME, "extra_paths"):
+                    success, _ = self._execute(
+                        f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN extra_paths TEXT NOT NULL DEFAULT '[]'"
+                    )
+                    if not success and not self._column_exists(self.TABLE_NAME, "extra_paths"):
+                        return False
                 # 仅建表成功才置门控；失败保留 False，下次 CRUD 自动重试，
                 # 对外返回值与异常表现不变（仍是 bool(success) / False）。
                 self._table_ready = True
@@ -114,9 +124,7 @@ class ProjectWorkdirRepository:
             if not self._column_exists("key_documents", "is_working_dir"):
                 return 0
 
-            ok, rows = self._execute(
-                "SELECT project, file_path FROM key_documents WHERE is_working_dir = 1"
-            )
+            ok, rows = self._execute("SELECT project, file_path FROM key_documents WHERE is_working_dir = 1")
             if not ok or not rows:
                 return 0
 
@@ -167,9 +175,7 @@ class ProjectWorkdirRepository:
     def _table_exists(self, name: str) -> bool:
         """表是否存在（老库可能根本没有 key_documents）"""
         try:
-            ok, rows = self._execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (name,)
-            )
+            ok, rows = self._execute("SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (name,))
             return bool(ok and rows)
         except Exception:
             return False
@@ -181,9 +187,7 @@ class ProjectWorkdirRepository:
         if not self.ensure_table():
             return None
         try:
-            success, rows = self._execute(
-                f"SELECT path FROM {self.TABLE_NAME} WHERE project = ?", (project,)
-            )
+            success, rows = self._execute(f"SELECT path FROM {self.TABLE_NAME} WHERE project = ?", (project,))
             if not success or not rows:
                 return None
             row = rows[0]
@@ -193,6 +197,51 @@ class ProjectWorkdirRepository:
         except Exception as e:
             logger.error(f"[ProjectWorkdir] get 异常: {e}")
             return None
+
+    def get_workspaces(self, project: str) -> list[str]:
+        """主目录排第一。读取失败不能当作空列表回填，否则编辑会覆盖已有绑定。"""
+        if not project or not self.ensure_table():
+            raise RuntimeError("工作区存储不可用")
+        ok, rows = self._execute(f"SELECT path, extra_paths FROM {self.TABLE_NAME} WHERE project = ?", (project,))
+        if not ok:
+            raise RuntimeError("读取项目工作区失败")
+        if not rows:
+            return []
+        row = rows[0]
+        root, raw = row if isinstance(row, tuple) else (row["path"], row["extra_paths"])
+        extra = json.loads(raw)
+        if not isinstance(extra, list) or not all(isinstance(path, str) for path in extra):
+            raise ValueError("项目工作区格式错误")
+        return normalize_workspace_paths([root, *extra])
+
+    @classmethod
+    def workspace_upsert(cls, project: str, paths: list[str]) -> tuple[str, tuple]:
+        """供单独修改及项目改名事务复用，主目录和附加目录始终一起更新。"""
+        roots = normalize_workspace_paths(paths)
+        if not roots:
+            raise ValueError("缺少主工作区")
+        return (
+            f"""INSERT INTO {cls.TABLE_NAME} (project, path, extra_paths, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(project) DO UPDATE SET path = excluded.path,
+                    extra_paths = excluded.extra_paths, updated_at = excluded.updated_at""",
+            (
+                project,
+                roots[0],
+                json.dumps(roots[1:], ensure_ascii=False),
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+
+    def set_workspaces(self, project: str, paths: list[str]) -> bool:
+        if not project or not self.ensure_table():
+            return False
+        try:
+            success, _ = self._execute(*self.workspace_upsert(project, paths))
+            return bool(success)
+        except Exception as e:
+            logger.error(f"[ProjectWorkdir] 写入工作区失败: {e}")
+            return False
 
     def set(self, project: str, path: str) -> bool:
         """写入/覆盖项目工作目录；path 为空或 "clear" 等价于清除"""

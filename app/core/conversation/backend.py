@@ -3109,6 +3109,14 @@ class ChatBackend(QObject):
             "project_name": project_name or (os.path.basename(project_root) if project_root else ""),
         }
 
+        # 临时对话不继承源项目绑定。
+        if project_root and project_name and self._memory_manager:
+            session = self.get_current_session(sid or None)
+            if not getattr(session, "is_temp", False):
+                extra = self._memory_manager.additional_workspaces(project_name, project_root)
+                if extra:
+                    ctx["additional_workspaces"] = extra
+
         # Worktree / git 分支信息
         # [PERF] 用 stale-while-revalidate 版本：本方法在 PreUserMessage 每条消息
         # 前于主线程触发，get_repo_info 在 TTL(30s) 过期后会同步跑 5+N 个 git

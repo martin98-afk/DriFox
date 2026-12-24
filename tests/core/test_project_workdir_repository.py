@@ -241,3 +241,38 @@ def test_set_clear_keyword(store):
     assert repo.get("P") == "D:/a"
     repo.set("P", "clear")
     assert repo.get("P") is None
+
+
+def test_workspaces_upgrade_persist_and_cleanup(store):
+    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+
+    db = store._db
+    db.execute_sql("CREATE TABLE project_workdir (project TEXT PRIMARY KEY, path TEXT NOT NULL, updated_at TEXT)")
+    db.execute_sql("INSERT INTO project_workdir (project, path) VALUES ('demo', 'D:/src')")
+    repo = ProjectWorkdirRepository(db)
+    assert repo.get_workspaces("demo") == ["D:/src"]
+    assert repo.set_workspaces("demo", ["D:/src", r"D:\docs", "D:/docs/", "D:/资源"])
+    assert repo.get("demo") == "D:/src"
+    assert repo.set("demo", "D:/branch")
+    assert ProjectWorkdirRepository(db).get_workspaces("demo") == ["D:/branch", "D:/docs", "D:/资源"]
+    assert store.rename_project("demo", "new")
+    assert repo.get_workspaces("demo") == []
+    assert repo.get_workspaces("new") == ["D:/branch", "D:/docs", "D:/资源"]
+    assert store.force_cleanup_project("new")
+    assert repo.get_workspaces("new") == []
+
+
+def test_rename_and_rebind_are_atomic(store):
+    from app.core.store.project_workdir_repository import ProjectWorkdirRepository
+
+    repo = ProjectWorkdirRepository(store._db)
+    assert repo.set_workspaces("demo", ["/a", "/b"])
+    assert store.save_session({"session_id": "s1", "project": "demo", "messages": []})
+    assert not store.rename_project("demo", "new", workspaces=[])
+    assert repo.get_workspaces("demo") == ["/a", "/b"]
+    assert repo.get_workspaces("new") == []
+    assert store.get_sessions_by_project("demo")[0]["session_id"] == "s1"
+    assert store.rename_project("demo", "new", workspaces=["/c", "/b"])
+    assert repo.get_workspaces("new") == ["/c", "/b"]
+    assert repo.get_workspaces("demo") == []
+    assert store.get_sessions_by_project("new")[0]["session_id"] == "s1"

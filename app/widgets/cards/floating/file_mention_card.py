@@ -798,6 +798,7 @@ class FileMentionCard(QWidget):
         self._visible = False
         self._current_query = ""
         self._root_dir: str = ""
+        self._additional_roots: tuple[str, ...] = ()
         self._file_cache: List[Dict[str, str]] = []
         self._cache_dirty = True
         self._gitignore_patterns: List[str] = []  # .gitignore 模式缓存
@@ -981,11 +982,17 @@ class FileMentionCard(QWidget):
         self._breadcrumb_sig = None
         self._update_breadcrumb()
 
-    def set_root_dir(self, root_dir: str):
+    def set_root_dir(self, root_dir: str, additional_roots=()):
         """设置根目录（自动归一化路径，避免 Windows 上混合斜杠）"""
         root_dir = os.path.normpath(root_dir) if root_dir else root_dir
-        if root_dir != self._root_dir:
+        extras = tuple(os.path.normpath(path) for path in additional_roots)
+        if root_dir != self._root_dir or extras != self._additional_roots:
+            if self._root_dir:
+                self._file_cache.clear()
             self._root_dir = root_dir
+            self._additional_roots = extras
+            self._changed_dirs.clear()
+            self._browse_rel = ""
             self._cache_dirty = True
             self._scan_generation += 1  # 使进行中的后台扫描结果作废
             self._update_fs_watcher()
@@ -999,9 +1006,10 @@ class FileMentionCard(QWidget):
             self._fs_watcher.removePaths(list(self._watched_dirs))
             self._watched_dirs.clear()
         self._dir_snapshots.clear()
-        if self._root_dir and os.path.isdir(self._root_dir):
-            self._watched_dirs.add(self._root_dir)
-            self._fs_watcher.addPath(self._root_dir)
+        for root in (self._root_dir, *self._additional_roots):
+            if root and os.path.isdir(root):
+                self._watched_dirs.add(root)
+                self._fs_watcher.addPath(root)
 
     def _on_directory_changed(self, path: str):
         """目录内容变化 → 收集变化目录，启动防抖定时器，到期后增量更新缓存
@@ -1025,6 +1033,14 @@ class FileMentionCard(QWidget):
         self._changed_dirs.clear()
 
         if not self._root_dir or not os.path.isdir(self._root_dir):
+            return
+
+        if self._additional_roots:
+            # 多根的显示路径带工作区前缀，不能沿用单目录相对路径增量拼接。
+            self.invalidate_cache()
+            if self._visible:
+                self._pending_query = self._current_query
+                self._async_scan_and_refresh()
             return
 
         MAX_DIRS_PER_ROUND = 8
@@ -1419,6 +1435,45 @@ class FileMentionCard(QWidget):
         global _always_ignore_cache
         _always_ignore_cache = None
 
+    @staticmethod
+    def _workspace_labels(roots):
+        """同名目录按绑定顺序编号，浏览和手动输入使用同一套路径。"""
+        used_names = set()
+        for root in roots:
+            base = os.path.basename(root) or os.path.splitdrive(root)[0] or "工作区"
+            name = base
+            number = 2
+            while name.casefold() in used_names:
+                name = f"{base} ({number})"
+                number += 1
+            used_names.add(name.casefold())
+            yield name, root
+
+    def resolve_mention_path(self, token: str) -> str:
+        if self._additional_roots and not os.path.isabs(token):
+            prefix, _, rest = token.replace(os.sep, "/").partition("/")
+            for name, root in self._workspace_labels((self._root_dir, *self._additional_roots)):
+                if os.path.normcase(name) == os.path.normcase(prefix):
+                    return os.path.join(root, rest)
+        return os.path.join(self._root_dir, token)
+
+    @staticmethod
+    def _scan_workspaces(roots, max_items):
+        """多根目录各用自己的忽略规则，虚拟顶层仅用于浏览，选中仍返回真实路径。"""
+        items = []
+        for name, root in FileMentionCard._workspace_labels(roots):
+            if len(items) >= max_items:
+                return items, {}, set(), True
+            items.append({"name": name, "path": root, "relative_path": name, "type": "dir"})
+            rules = IgnoreRules.compile(FileMentionCard._parse_gitignore(Path(root)))
+            children, _, _, truncated = _scan_tree(root, rules, max_items - len(items))
+            for child in children:
+                child["relative_path"] = name + "/" + child["relative_path"]
+            items.extend(children)
+            if truncated:
+                return items, {}, set(), True
+        return items, {}, set(), False
+
     def _scan_files(self):
         """启动后台线程扫描根目录（不阻塞 UI，无 2000 文件硬上限）
 
@@ -1435,12 +1490,13 @@ class FileMentionCard(QWidget):
             # 已有扫描进行中：其完成信号会应用结果；若届时缓存仍脏会重扫
             return
 
-        gitignore_patterns = self._parse_gitignore(Path(self._root_dir))
+        gitignore_patterns = [] if self._additional_roots else self._parse_gitignore(Path(self._root_dir))
         self._gitignore_patterns = gitignore_patterns
         # 预编译 gitignore 规则：不可变纯 Python 对象，可安全跨线程共享
         self._ignore_rules = IgnoreRules.compile(gitignore_patterns)
         self._scanning = True
         root_dir = self._root_dir
+        extras = self._additional_roots
         gen = self._scan_generation
         max_items = MAX_SCAN_ITEMS
         # 局部变量捕获规则对象：不可变、只读，主线程与扫描线程共享安全
@@ -1448,8 +1504,11 @@ class FileMentionCard(QWidget):
 
         def worker():
             try:
-                items, snapshots, watched, truncated = _scan_tree(root_dir, ignore_rules, max_items)
-                self._scanFinished.emit((gen, items, snapshots, watched, truncated))
+                if extras:
+                    result = FileMentionCard._scan_workspaces((root_dir, *extras), max_items)
+                else:
+                    result = _scan_tree(root_dir, ignore_rules, max_items)
+                self._scanFinished.emit((gen, *result))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[FileMention] 后台扫描异常: {e}")
                 self._scanFinished.emit((gen, None, None, None, False))
@@ -1737,7 +1796,7 @@ class FileMentionCard(QWidget):
         [PERF] 段签名未变化时直接跳过：load_items 随每次按键触发，
         全量 deleteLater + 新建 QLabel 是无谓的布局抖动。
         """
-        root_name = os.path.basename(self._root_dir) if self._root_dir else "工作区"
+        root_name = "工作区" if self._additional_roots else os.path.basename(self._root_dir) or "工作区"
         sig = (root_name, self._browse_rel)
         if sig == self._breadcrumb_sig:
             return
@@ -1751,8 +1810,7 @@ class FileMentionCard(QWidget):
                 w.deleteLater()
         self._crumb_labels.clear()
 
-        root_name = os.path.basename(self._root_dir) if self._root_dir else "工作区"
-        segments: List[tuple] = [("", root_name or "工作区")]
+        segments: List[tuple] = [("", root_name)]
         if self._browse_rel:
             acc = ""
             for part in self._browse_rel.split("/"):
@@ -2309,7 +2367,7 @@ class FileMentionCard(QWidget):
                 self.fileSelected.emit(item["path"])
             self.dismiss()
 
-    def show_card(self, root_dir: str = "", query: str = "", project: str = ""):
+    def show_card(self, root_dir: str = "", query: str = "", project: str = "", additional_roots=()):
         """加载并显示卡片（始终不阻塞 UI）
 
         无参调用（被 CardManager 调用）：仅使卡片可见，不做任何 I/O。
@@ -2346,7 +2404,7 @@ class FileMentionCard(QWidget):
         if root_dir:
             # 走 set_root_dir：归一化路径 + 根变化时递增扫描代次（使在途后台扫描作废）
             # + 重置文件系统监视器。此前直接赋值漏掉了这三者。
-            self.set_root_dir(root_dir)
+            self.set_root_dir(root_dir, additional_roots)
             # 项目切换 → 会话缓存立即失效（TTL 内也重拉，避免串项目）
             if project != self._session_project:
                 self._session_project = project

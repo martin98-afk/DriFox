@@ -1536,7 +1536,7 @@ class HistoryManager:
             session_id = self._history_sessions[index].get("session_id")
         return self.move_to_project_by_id(session_id, project)
 
-    def rename_project(self, old_name: str, new_name: str) -> bool:
+    def rename_project(self, old_name: str, new_name: str, *, workspaces: list[str] | None = None) -> bool:
         """重命名项目并同步更新所有会话记录。"""
         old_name = str(old_name or "").strip()
         new_name = str(new_name or "").strip()
@@ -1549,8 +1549,11 @@ class HistoryManager:
             if not self._wait_inflight_saves():
                 return False
             rename = getattr(self._session_store, "rename_project", None)
-            if not callable(rename) or not rename(old_name, new_name):
+            kwargs = {"workspaces": workspaces} if workspaces is not None else {}
+            if not callable(rename) or not rename(old_name, new_name, **kwargs):
                 return False
+        elif workspaces is not None:
+            return False
 
         with self._history_lock:
             for session in self._history_sessions:

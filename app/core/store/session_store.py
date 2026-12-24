@@ -24,6 +24,7 @@ from loguru import logger
 
 from app.core.store.file_operation_repository import FileOperationRepository
 from app.core.store.input_history_repo import InputHistoryRepository
+from app.core.store.project_workdir_repository import ProjectWorkdirRepository
 
 # 导入子模块
 from app.core.store.session_repository import SessionRepository, extract_first_user_question
@@ -1036,7 +1037,7 @@ class SessionStore:
             return self._session_repo.update_project(session_id, project)
         return False
 
-    def rename_project(self, old_name: str, new_name: str) -> bool:
+    def rename_project(self, old_name: str, new_name: str, *, workspaces: list[str] | None = None) -> bool:
         """重命名项目，并同步更新 SQLite 中以项目名为键的关联记录。"""
         old_name = str(old_name or "").strip()
         new_name = str(new_name or "").strip()
@@ -1044,6 +1045,8 @@ class SessionStore:
             return False
 
         db = self._db
+        if workspaces is not None and not ProjectWorkdirRepository(db).ensure_table():
+            return False
         if db is None or not db.flush():
             return False
 
@@ -1071,6 +1074,8 @@ class SessionStore:
                 )
                 if workdir_table:
                     conn.execute("UPDATE project_workdir SET project = ? WHERE project = ?", (new_name, old_name))
+                if workspaces is not None:
+                    conn.execute(*ProjectWorkdirRepository.workspace_upsert(new_name, workspaces))
                 if conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'key_documents'"
                 ).fetchone():

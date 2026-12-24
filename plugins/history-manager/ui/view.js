@@ -1422,7 +1422,7 @@ function projectMenu(anchor,p) {
     const pinned = prefs.pinned.includes(p);
     menu(anchor,[
         {label:pinned?'取消置顶':'置顶',icon:'pin',action:() => toggle('pinned',p)},
-        {label:'重命名项目…',icon:'edit',action:() => projectAction('alias',p)},'-',
+        {label:'编辑项目…',icon:'edit',action:() => projectAction('edit',p)},'-',
         {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},
         {label:'复制项目路径',icon:'copy',action:() => copyProjectPath(p)},
         {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},'-',

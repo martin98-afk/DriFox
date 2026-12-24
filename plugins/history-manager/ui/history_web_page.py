@@ -1106,32 +1106,13 @@ class HistoryPage(WebUIPage):
         return self._result(all(bool(api["import"](path)) for path in paths) if paths else True)
 
     def rpc_project(self, action: str = "", project: str = "") -> dict:
-        if action == "alias":
-            from app.plugins.sdk import SingleInputDialog
-
-            value = ""
-
-            def _on_confirmed(text: str):
-                nonlocal value
-                value = text
-
-            dialog = SingleInputDialog(
-                title="重命名项目",
-                hint="输入新的项目名称",
-                placeholder="项目名称",
-                default_text=project,
-                confirm_text="重命名",
-                cancel_text="取消",
-                parent=self.window(),
-            )
-            dialog.confirmed.connect(_on_confirmed)
-            dialog.exec_()
-            new_name = value.strip()
-            if new_name and new_name != project:
-                api = _api("project.write")
-                rename = api.get("rename") if api else None
-                if not callable(rename) or not rename(project, new_name):
-                    return self._result(False)
+        if action == "edit":
+            api = _api("project.write")
+            edit = api.get("edit") if api else None
+            new_name = edit(project) if callable(edit) else None
+            if not new_name:
+                return self._result(False)
+            if new_name != project:
                 for key in ("pinned", "folded", "hidden", "order"):
                     self._preferences[key] = [new_name if item == project else item for item in self._preferences[key]]
                 aliases = dict(self._preferences.get("aliases") or {})

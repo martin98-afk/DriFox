@@ -7,7 +7,7 @@
    把「当前会话」的待办挂到该会话最新 assistant 卡片上；迁卡只在同会话内进行。
    待办状态由 ``tools/task_tools.py`` 写入窗口级 KV（键 ``todo:<session_id>``），
    本组件只读该容器做投影（待办不落盘，跨重启不恢复）。
-3. **/todos 命令**：命令元数据在 ``commands/todos.md``，handler 在
+3. **/todos 和 /selftest 命令**：命令元数据在 ``commands/``，handler 在
    ``command_handler.py``。
 
 模块级 ``_bridge`` 必须活到插件卸载：它持有订阅回调与迁卡桶。
@@ -24,7 +24,7 @@ _bridge = None
 
 
 def register_ui(registry) -> None:
-    """注册任务列表面板 + 事件投影 + /todos 命令"""
+    """注册任务列表面板 + 事件投影 + 内置命令"""
     global _bridge
     try:
         registry.register_card_inline_panel(
@@ -52,18 +52,18 @@ def register_ui(registry) -> None:
 
         register_commands(_bridge)
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"[system-core] /todos 命令注册失败: {e}")
+        logger.warning(f"[system-core] 内置命令注册失败: {e}")
 
 
 def unload_ui(registry) -> None:
-    """停桥接、注销 /todos 命令（面板实例由 UIPluginRegistry 摘除）"""
+    """停桥接、注销内置命令（面板实例由 UIPluginRegistry 摘除）"""
     global _bridge
     try:
         from .command_handler import unregister_commands
 
         unregister_commands()
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"[system-core] /todos 命令注销失败: {e}")
+        logger.warning(f"[system-core] 内置命令注销失败: {e}")
     if _bridge is not None:
         try:
             _bridge.stop()

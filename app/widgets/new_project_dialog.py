@@ -1,50 +1,89 @@
 # -*- coding: utf-8 -*-
-"""新建项目弹窗（Codex 风格）：项目名称 + 源文件夹，确认后才创建。
-
-入口：项目选择浮层「新建项目」、工作区树标题行「+」（都走
-``OpenAIChatToolWindow._on_project_open_folder_btn``）。改造前该入口直接弹
-文件夹选择器、选完再弹一次名称输入框；现在统一到本卡片：名称与源文件夹
-在同一屏内填写，创建按钮做空名/重名即时校验。
-"""
+"""新建和编辑项目共用的名称及工作区设置卡片。"""
 
 import os
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
+    QAbstractItemView,
     QFileDialog,
+    QFileSystemModel,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QTreeView,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import MaskDialogBase
 
-from app.utils.design_tokens import Colors, font_size_css, scale_font_size
+from app.utils.app_paths import normalize_workspace_paths
+from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style, scale_font_size
 from app.utils.utils import get_font_family_css, get_icon
 
+
+class _WorkspacePicker(QFileDialog):
+    """Qt 的目录模式默认只返回一个目录，显式收集当前视图中多选的行。"""
+
+    def __init__(self, parent, start_dir):
+        super().__init__(parent, "选择工作区（按住 Ctrl 或 ⌘ 可多选）", start_dir)
+        self.setOption(QFileDialog.DontUseNativeDialog)
+        self.setOption(QFileDialog.ShowDirsOnly)
+        self.setOption(QFileDialog.DontResolveSymlinks)
+        self.setFileMode(QFileDialog.Directory)
+        self.paths = []
+        self._views = (self.findChild(QListView, "listView"), self.findChild(QTreeView, "treeView"))
+        for view in self._views:
+            if view is not None:
+                view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+
+    def accept(self):
+        for view in self._views:
+            if view is None or not view.isVisible():
+                continue
+            selection = view.selectionModel()
+            model = view.model()
+            if selection is None or not isinstance(model, QFileSystemModel):
+                continue
+            rows = selection.selectedRows()
+            if len(rows) > 1:
+                self.paths = [model.filePath(index) for index in rows]
+                self.done(self.Accepted)
+                return
+        super().accept()
+
+
 class NewProjectDialog(MaskDialogBase):
-    """创建项目卡片。
+    """首项为主工作区，未选工作区时使用默认项目目录。"""
 
-    Signal:
-        created(str, str): （项目名, 源文件夹绝对路径）；源文件夹可为空字符串，
-            表示不绑定目录（沿用默认项目文件夹）。
-    """
+    created = pyqtSignal(str, list)
 
-    created = pyqtSignal(str, str)
+    CARD_WIDTH = 500
+    ZONE_HEIGHT = 176
 
-    CARD_WIDTH = 480
-    ZONE_HEIGHT = 112
-
-    def __init__(self, parent=None, existing_projects=()):
+    def __init__(self, parent=None, existing_projects=(), *, project_name="", workspaces=()):
         super().__init__(parent)
-        self._existing = {str(name).strip().casefold() for name in existing_projects if str(name).strip()}
-        self._source_dir = ""
+        self._original_name = project_name
+        self._existing = {str(name).strip().casefold() for name in existing_projects if name != project_name}
+        self._paths = normalize_workspace_paths(list(workspaces))
         self._build_ui()
+        self._name_edit.setText(project_name)
+        self._render_workspaces()
+        self.setAcceptDrops(True)
+
+    @property
+    def project_name(self) -> str:
+        return self._name_edit.text().strip()
+
+    @property
+    def workspaces(self) -> list[str]:
+        return list(self._paths)
 
     # ── 构建 ──────────────────────────────────────────────
 
@@ -72,30 +111,37 @@ class NewProjectDialog(MaskDialogBase):
         layout.addSpacing(18)
         layout.addWidget(self._build_name_input())
         self._error_label = QLabel("", self.widget)
-        self._error_label.setStyleSheet(
-            f"color: {Colors.ERROR}; background: transparent; {get_font_family_css()} {font_size_css(11)}"
-        )
+        self._error_label.setTextFormat(Qt.TextFormat.PlainText)
         self._error_label.setFixedHeight(self._error_label.fontMetrics().lineSpacing() + 2)
         layout.addSpacing(4)
         layout.addWidget(self._error_label)
         layout.addSpacing(10)
 
-        layout.addWidget(self._section_label("源文件夹"))
+        header = QHBoxLayout()
+        header.addWidget(self._section_label("工作区"))
+        header.addStretch()
+        self._add_btn = self._flat_button(get_icon("folder-plus"), "添加文件夹", self.widget)
+        self._add_btn.clicked.connect(self._choose_folder)
+        header.addWidget(self._add_btn)
+        layout.addLayout(header)
         layout.addSpacing(8)
         layout.addWidget(self._build_source_zone())
         layout.addSpacing(20)
         layout.addLayout(self._build_button_row())
 
-        self.layout().removeWidget(self.widget)
+        if outer := self.layout():
+            outer.removeWidget(self.widget)
         self.widget.setParent(self)
         self.widget.setFixedSize(self.CARD_WIDTH, self.widget.sizeHint().height())
         self._center_widget()
+        for button in self.widget.findChildren(QPushButton):
+            button.setAutoDefault(False)
         self._refresh_create_state()
 
     def _build_title_row(self):
         row = QHBoxLayout()
         row.setContentsMargins(2, 0, 0, 0)
-        title = QLabel("创建项目", self.widget)
+        title = QLabel("编辑项目" if self._original_name else "创建项目", self.widget)
         title.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; background: transparent; "
             f"{get_font_family_css()} {font_size_css(16)}; font-weight: bold;"
@@ -105,7 +151,7 @@ class NewProjectDialog(MaskDialogBase):
         close_btn = QPushButton(self.widget)
         close_btn.setIcon(get_icon("关闭"))
         close_btn.setFixedSize(24, 24)
-        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setToolTip("关闭")
         close_btn.setStyleSheet(f"""
             QPushButton {{ background: transparent; border: none; border-radius: 6px; }}
@@ -157,80 +203,92 @@ class NewProjectDialog(MaskDialogBase):
         """)
 
         zone_layout = QVBoxLayout(zone)
-        zone_layout.setContentsMargins(14, 10, 14, 10)
-        zone_layout.setSpacing(0)
-
-        # 空态：居中提示 + 添加按钮
-        self._empty_state = QWidget(zone)
-        empty = QVBoxLayout(self._empty_state)
-        empty.setContentsMargins(0, 0, 0, 0)
-        empty.setSpacing(8)
-        empty.addStretch(1)
-        empty_hint = QPushButton("在此电脑上添加文件夹", self._empty_state)
-        empty_hint.setCursor(Qt.PointingHandCursor)
-        empty_hint.setStyleSheet(f"""
+        zone_layout.setContentsMargins(6, 6, 6, 6)
+        self._empty_state = QPushButton("选择或拖入多个文件夹\n留空时使用默认项目目录", zone)
+        self._empty_state.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._empty_state.setStyleSheet(f"""
             QPushButton {{
-                background: transparent;
-                border: none;
-                color: {Colors.TEXT_SECONDARY};
+                background: transparent; border: none; color: {Colors.TEXT_SECONDARY};
                 {get_font_family_css()} {font_size_css(12)}
             }}
             QPushButton:hover {{ color: {Colors.TEXT_PRIMARY}; }}
         """)
-        empty_hint.clicked.connect(self._choose_folder)
-        empty.addWidget(empty_hint)
-        add_row = QHBoxLayout()
-        add_row.addStretch(1)
-        self._add_btn = self._flat_button(get_icon("folder-plus"), "添加", self._empty_state)
-        self._add_btn.clicked.connect(self._choose_folder)
-        add_row.addWidget(self._add_btn)
-        add_row.addStretch(1)
-        empty.addLayout(add_row)
-        empty.addStretch(1)
+        self._empty_state.clicked.connect(self._choose_folder)
         zone_layout.addWidget(self._empty_state)
 
-        # 已选态：文件夹名 + 路径 + 移除
-        self._picked_state = QWidget(zone)
-        picked = QHBoxLayout(self._picked_state)
-        picked.setContentsMargins(0, 0, 0, 0)
-        picked.setSpacing(8)
-        icon = QLabel(self._picked_state)
-        icon.setPixmap(get_icon("folder").pixmap(18, 18))
-        icon.setFixedSize(18, 18)
-        picked.addWidget(icon, 0, Qt.AlignVCenter)
-        text_box = QVBoxLayout()
-        text_box.setContentsMargins(0, 0, 0, 0)
-        text_box.setSpacing(2)
-        self._folder_name = QLabel("", self._picked_state)
-        self._folder_name.setStyleSheet(
-            f"color: {Colors.TEXT_PRIMARY}; background: transparent; "
-            f"{get_font_family_css()} {font_size_css(13)}; font-weight: bold;"
+        self._picked_state = QScrollArea(zone)
+        self._picked_state.setWidgetResizable(True)
+        self._picked_state.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._picked_state.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }" + get_unified_scrollbar_style()
         )
-        self._folder_path = QLabel("", self._picked_state)
-        self._folder_path.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(11)}"
-        )
-        text_box.addWidget(self._folder_name)
-        text_box.addWidget(self._folder_path)
-        picked.addLayout(text_box, 1)
-        remove_btn = QPushButton(self._picked_state)
-        remove_btn.setIcon(get_icon("关闭"))
-        remove_btn.setFixedSize(24, 24)
-        remove_btn.setCursor(Qt.PointingHandCursor)
-        remove_btn.setToolTip("移除源文件夹")
-        remove_btn.setStyleSheet(f"""
-            QPushButton {{ background: transparent; border: none; border-radius: 6px; }}
-            QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
-        """)
-        remove_btn.clicked.connect(self._clear_source_dir)
-        picked.addWidget(remove_btn, 0, Qt.AlignVCenter)
-        self._picked_state.hide()
         zone_layout.addWidget(self._picked_state)
         return zone
 
+    def _render_workspaces(self):
+        self._empty_state.setVisible(not self._paths)
+        self._picked_state.setVisible(bool(self._paths))
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        rows = QVBoxLayout(content)
+        rows.setContentsMargins(4, 0, 4, 0)
+        rows.setSpacing(2)
+        for index, path in enumerate(self._paths):
+            rows.addLayout(self._workspace_row(index, path))
+        rows.addStretch()
+        old = self._picked_state.takeWidget()
+        if old is not None:
+            old.deleteLater()
+        self._picked_state.setWidget(content)
+
+    def _workspace_row(self, index, path):
+        row = QHBoxLayout()
+        row.setContentsMargins(4, 5, 4, 5)
+        row.setSpacing(8)
+        icon = QLabel()
+        icon.setPixmap(get_icon("folder").pixmap(18, 18))
+        row.addWidget(icon)
+        labels = QVBoxLayout()
+        labels.setSpacing(2)
+        for text, size, color in (
+            (os.path.basename(path) or path, 13, Colors.TEXT_PRIMARY),
+            (path, 11, Colors.TEXT_MUTED),
+        ):
+            label = QLabel()
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setStyleSheet(f"color: {color}; {get_font_family_css()} {font_size_css(size)}")
+            label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideMiddle, self.CARD_WIDTH - 220))
+            label.setToolTip(path)
+            labels.addWidget(label)
+        row.addLayout(labels, 1)
+        if index == 0:
+            primary = self._section_label("主工作区")
+            primary.setToolTip("工具默认在此目录执行，其他工作区使用绝对路径")
+            row.addWidget(primary)
+        else:
+            promote = QPushButton("设为主工作区")
+            promote.setAutoDefault(False)
+            promote.setCursor(Qt.CursorShape.PointingHandCursor)
+            promote.setStyleSheet(f"color: {Colors.INFO}; border: none; {get_font_family_css()} {font_size_css(12)}")
+            promote.clicked.connect(lambda: self._make_primary(index))
+            row.addWidget(promote)
+        remove = QPushButton()
+        remove.setAutoDefault(False)
+        remove.setIcon(get_icon("关闭"))
+        remove.setFixedSize(24, 24)
+        remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        remove.setToolTip(f"移除工作区（保留文件）\n{path}")
+        remove.setStyleSheet(f"""
+            QPushButton {{ background: transparent; border: none; border-radius: 6px; }}
+            QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
+        """)
+        remove.clicked.connect(lambda: self._remove_workspace(index))
+        row.addWidget(remove)
+        return row
+
     def _flat_button(self, icon, text, parent):
         btn = QPushButton(icon, text, parent)
-        btn.setCursor(Qt.PointingHandCursor)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setFixedHeight(scale_font_size(12) + 18)
         btn.setStyleSheet(f"""
             QPushButton {{
@@ -251,7 +309,7 @@ class NewProjectDialog(MaskDialogBase):
         row.setSpacing(8)
         row.addStretch(1)
         cancel_btn = QPushButton("取消", self.widget)
-        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.setFixedHeight(scale_font_size(13) + 21)
         cancel_btn.setStyleSheet(f"""
             QPushButton {{
@@ -267,8 +325,8 @@ class NewProjectDialog(MaskDialogBase):
         cancel_btn.clicked.connect(self.reject)
         row.addWidget(cancel_btn)
 
-        self._create_btn = QPushButton("创建项目", self.widget)
-        self._create_btn.setCursor(Qt.PointingHandCursor)
+        self._create_btn = QPushButton("保存" if self._original_name else "创建项目", self.widget)
+        self._create_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._create_btn.setFixedHeight(scale_font_size(13) + 21)
         self._create_btn.setStyleSheet(f"""
             QPushButton {{
@@ -294,53 +352,60 @@ class NewProjectDialog(MaskDialogBase):
             error = f"项目「{name}」已存在"
         else:
             error = ""
-        self._error_label.setText(error)
+        self._error_label.setText(error or "工具默认在主工作区运行，@ 可搜索所有工作区的文件。")
+        self._error_label.setStyleSheet(
+            f"color: {Colors.ERROR if error else Colors.TEXT_MUTED}; background: transparent; "
+            f"{get_font_family_css()} {font_size_css(11)}"
+        )
         self._create_btn.setEnabled(bool(name) and not error)
 
     def _choose_folder(self):
-        start_dir = self._source_dir or os.path.expanduser("~")
-        path = QFileDialog.getExistingDirectory(
-            self,
-            "选择源文件夹",
-            start_dir,
-            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks,
-        )
-        if path:
-            self.set_source_dir(path)
+        start = os.path.dirname(self._paths[-1]) if self._paths else os.path.expanduser("~")
+        picker = _WorkspacePicker(self, start)
+        if picker.exec_():
+            self.add_workspaces(picker.paths or picker.selectedFiles())
+        picker.deleteLater()
 
-    def set_source_dir(self, path: str):
-        """设置源文件夹（同时给测试与拖拽入口复用）。"""
-        path = (path or "").strip()
-        if not path:
-            self._clear_source_dir()
+    @staticmethod
+    def _dropped_folders(event) -> list[str]:
+        mime = event.mimeData()
+        paths = [url.toLocalFile() for url in mime.urls()] if mime else []
+        return [path for path in paths if os.path.isdir(path)]
+
+    def dragEnterEvent(self, a0):
+        if a0 and self._dropped_folders(a0):
+            a0.acceptProposedAction()
+
+    def dropEvent(self, a0):
+        if a0 and (folders := self._dropped_folders(a0)):
+            self.add_workspaces(folders)
+            a0.acceptProposedAction()
+
+    def add_workspaces(self, paths: list[str]):
+        updated = normalize_workspace_paths([*self._paths, *paths])
+        if updated == self._paths:
             return
-        self._source_dir = path
-        folder_name = os.path.basename(path.rstrip("/\\")) or path
-        self._folder_name.setText(folder_name)
-        elided = self._folder_path.fontMetrics().elidedText(path, Qt.ElideMiddle, self.CARD_WIDTH - 140)
-        self._folder_path.setText(elided)
-        self._folder_path.setToolTip(path)
-        self._empty_state.hide()
-        self._picked_state.show()
-        # 名称留空时用文件夹名兜底（与原「选目录后默认填文件夹名」一致）
-        if not self._name_edit.text().strip():
-            self._name_edit.setText(folder_name)
+        first = not self._paths
+        self._paths = updated
+        self._render_workspaces()
+        if first and not self.project_name and not self._original_name:
+            self._name_edit.setText(os.path.basename(updated[0]) or updated[0])
             self._name_edit.setFocus()
             self._name_edit.selectAll()
 
-    def _clear_source_dir(self):
-        self._source_dir = ""
-        self._folder_name.clear()
-        self._folder_path.clear()
-        self._folder_path.setToolTip("")
-        self._picked_state.hide()
-        self._empty_state.show()
+    def _make_primary(self, index):
+        self._paths.insert(0, self._paths.pop(index))
+        self._render_workspaces()
+
+    def _remove_workspace(self, index):
+        self._paths.pop(index)
+        self._render_workspaces()
 
     def _try_create(self):
-        name = self._name_edit.text().strip()
-        if not name or name.casefold() in self._existing:
+        if not self.project_name or self.project_name.casefold() in self._existing:
             return
-        self.created.emit(name, self._source_dir)
+        if not self._original_name:
+            self.created.emit(self.project_name, self.workspaces)
         self.accept()
 
     # ── 几何 ──────────────────────────────────────────────
@@ -350,10 +415,10 @@ class NewProjectDialog(MaskDialogBase):
         y = max(0, (self.height() - self.widget.height()) // 2)
         self.widget.move(x, y)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
         self._center_widget()
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def showEvent(self, e):
+        super().showEvent(e)
         self._name_edit.setFocus()

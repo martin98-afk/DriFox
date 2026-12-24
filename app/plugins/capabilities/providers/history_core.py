@@ -475,6 +475,11 @@ def _project_write(host: Any):
     def pick_folder() -> bool:
         return _call("_on_project_open_folder_btn")
 
+    def edit(project: str) -> str | None:
+        """弹出项目设置，返回最终项目名，供历史页迁移偏好。"""
+        fn = getattr(host, "_on_edit_project", None)
+        return fn(project) if project and callable(fn) else None
+
     def rename(old_name: str, new_name: str) -> bool:
         """更新 SQLite 项目归属和工作目录键，并刷新项目树数据。"""
         history = _history()
@@ -501,6 +506,7 @@ def _project_write(host: Any):
         "drop_file": drop_file,
         "drop_folder": drop_folder,
         "pick_folder": pick_folder,
+        "edit": edit,
         "rename": rename,
     }
 

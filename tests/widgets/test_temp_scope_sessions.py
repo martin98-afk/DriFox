@@ -515,6 +515,9 @@ def _trigger_context_menu(panel, pick: str):
         def close(self):
             return None
 
+        def deleteLater(self):
+            self._menu.deleteLater()
+
     fake = _FakeMenu()
 
     class _Ev:
