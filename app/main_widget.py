@@ -6074,7 +6074,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 团队项目。修复：开新团队时把本次 run_id 的团队工作目录重置为源标签页
         # 当前工作目录，使本次所有新成员窗口在 _apply_team_workdir 时共享同一
         # 工作树。带 run_id 写入后不再污染顶层/其他 run_id 槽位。
-        src_workdir = self._resolve_project_workdir() or ""
+        # 临时对话页的工作目录是 tmp-sessions/{window_id}，不能写进团队级
+        # workdir（会污染整个团队的统一工作树）；与 _do_join_team 同款守卫。
+        src_workdir = (
+            "" if self.__dict__.get("_is_temp_scope", False) else (self._resolve_project_workdir() or "")
+        )
         tm_mgr.set_team_workdir(src_workdir, run_id=new_run_id)
 
         # 为模板的每个角色新建一个全新空白窗口（复用公共创建链路：
@@ -6876,6 +6880,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             if session is not None:
                 created.append(session)
+        if created and not leader_assigned:
+            # 旧团队无 leader 角色成员（如全员 build/plan）：新团队不设 leader 会
+            # 导致外部消息改投/leader 移交等全部退化，兜底首个新成员担任 leader。
+            try:
+                first_sid = str(getattr(created[0], "session_id", "") or "")
+                if first_sid:
+                    tm_mgr.set_leader_window_id(first_sid)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[_handle_team_new_task] 兜底设置 leader 失败: {e}")
         try:
             self._sync_active_windows_to_team_manager()
         except Exception:  # noqa: BLE001
@@ -7688,6 +7701,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self_sid = str(getattr(self, "_current_session_id", "") or "")
         if self_sid:
             active_ids.add(self_sid)
+        # 团队会话成员（DB 里有 team_run_id 的会话）也算活跃：应用重启后未恢复的
+        # 成员不在进程内会话表，若只按进程内活跃集合清理，打开/加入单个成员会
+        # 把其他成员的 members / team_members 快照与邮箱目录误清掉。
+        try:
+            hm = getattr(self, "history_manager", None)
+            if hm is not None:
+                for rid in tm.get_team_run_ids() or []:
+                    for rec in hm.get_team_sessions_by_run_id(rid) or []:
+                        sid = str(rec.get("session_id") or "").strip()
+                        if sid:
+                            active_ids.add(sid)
+        except Exception:  # noqa: BLE001
+            pass
         tm.set_active_window_ids(active_ids)
 
     def _get_team_manager(self):
@@ -7699,10 +7725,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """用智能体名称的 hash 生成稳定的辨识色
 
         保证输出的 HSL 颜色有良好的饱和度和亮度，避免过亮/过暗。
-        同一 agent_name 始终返回同一颜色。
+        同一 agent_name 始终返回同一颜色（跨进程/重启一致）。
         """
-        # 使用 Python 内置 hash（稳定但进程间不一致，够用）
-        h = abs(hash(agent_name)) % 360
+        import hashlib
+
+        h = int(hashlib.md5(str(agent_name).encode("utf-8")).hexdigest()[:8], 16) % 360
         # 固定饱和 65%，亮度 50%（中等亮度）
         return f"hsl({h}, 65%, 50%)"
 
@@ -10584,7 +10611,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 slot["sid"] = sid
                 used_sids.add(sid)
                 if not slot["model_profile"]:
-                    slot["model_profile"] = str(matched.get("model_profile") or "")
+                    # 轻量会话记录无 model_profile 字段：从会话 metadata 的
+                    # team_model_profile 兜底（快照缺失时恢复成员档案）
+                    _md = matched.get("metadata") if isinstance(matched, dict) else None
+                    slot["model_profile"] = str(
+                        matched.get("model_profile")
+                        or (_md.get("team_model_profile") if isinstance(_md, dict) else "")
+                        or ""
+                    )
 
         # 旧快照可能整个漏掉某角色（如 leader）：数据库里有会话的角色补槽
         for agent, agent_sessions in sessions_by_agent.items():
@@ -10769,6 +10803,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if tmw is not None and enter_sid:
                 tmw._bind_session(enter_sid)
             if enter_sid:
+                # 当前已在该会话时 _bind_session 不会重载（不触发 _follow_session_meta_model）：
+                # 显式按会话 metadata 恢复模型，防恢复后模型停在窗口旧值
+                try:
+                    _cur = self.session_manager.get_current_session() if self.session_manager else None
+                    if _cur is not None and str(getattr(_cur, "session_id", "") or "") == enter_sid:
+                        self._follow_session_meta_model(_cur)
+                except Exception:  # noqa: BLE001
+                    pass
                 self._ensure_team_session_start_hooks()
             # 当前已在该会话时 _bind_session 不会重载：显式补同步团队标记
             if (
@@ -19201,6 +19243,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if len(getattr(session, "messages", None) or []) <= before:
             return False
         try:
+            rec = self.history_manager.get_session_by_session_id(sid, cache_messages=False) or {}
+            self._merge_record_metadata_into_session(session, rec)
+        except Exception:
+            pass
+        try:
             self._write_session_history(session)
         except Exception:
             logger.debug("[TeamHooks] 补注入团队 hook 后保存会话失败", exc_info=True)
@@ -19329,6 +19376,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._loading_session_id = ""
         if self.backend:
             restored = self.backend.resolve_session_for_runner(restored)
+        self._merge_record_metadata_into_session(restored, session_record)
         session_id, title = restored.session_id, restored.name
         messages = restored.messages
 
@@ -22697,6 +22745,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             restored = create_session_from_record(session_record, messages, title)
             restored = self.backend.resolve_session_for_runner(restored)
+            self._merge_record_metadata_into_session(restored, session_record)
             session_id, title = restored.session_id, restored.name
             messages = restored.messages
             init_after_loading_session(self, restored, session_id, title, self.backend)
@@ -26049,6 +26098,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not isinstance(meta, dict):
             return {}
         return {k: v for k, v in meta.items() if isinstance(k, str) and not k.startswith("_")}
+
+    @staticmethod
+    def _merge_record_metadata_into_session(session, session_record) -> None:
+        """把历史记录里最新的 metadata 合并进会话对象（模型选择以记录为准）。
+
+        runner 运行中 ``resolve_session_for_runner`` 返回旧会话对象，其 metadata
+        可能落后于 DB（用户后来选的模型）；不合并则恢复/补 hook 落盘会用旧
+        metadata 覆盖记录，表现为团队会话恢复后各成员模型选择丢失。
+        """
+        if session is None or not isinstance(session_record, dict):
+            return
+        db_meta = session_record.get("metadata")
+        if not isinstance(db_meta, dict) or not db_meta:
+            return
+        cur = getattr(session, "metadata", None)
+        if not isinstance(cur, dict):
+            cur = {}
+            session.metadata = cur
+        for key, value in db_meta.items():
+            if key == "model" and isinstance(value, dict) and str(value.get("model_name") or ""):
+                cur["model"] = dict(value)
+            elif key not in cur:
+                cur[key] = value
 
     def _write_session_history(self, session):
         saved_messages = list(session.messages)

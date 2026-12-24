@@ -717,7 +717,16 @@ class TeamManager:
                         if not successor and len(other_runs) == 1:
                             data["leader_window_id"] = self.get_leader_window_id(team_name, run_id=other_runs.pop())
                         if not data["members"]:
-                            data["team_members"] = {}
+                            # 只清该 run 的快照：多团队并存时其他团队（已落盘未恢复）的记录仍需保留
+                            tm_snap = data.get("team_members") or {}
+                            if _leaving_run:
+                                data["team_members"] = {
+                                    k: v
+                                    for k, v in tm_snap.items()
+                                    if not (isinstance(v, dict) and str(v.get("run_id") or "") == _leaving_run)
+                                }
+                            else:
+                                data["team_members"] = {}
                 self._save_team_data(team_name, save_now=save_now)
 
         # 清理邮箱目录（后台线程，主线程不再同步阻塞在磁盘删除上）
@@ -1082,7 +1091,7 @@ class TeamManager:
                 # 🛡️ M1：兼容 2 元组（wid, agent）与 4 元组（wid, agent, run_id, team_label）
                 wid = str(entry[0] or "").strip() if len(entry) >= 1 else ""
                 agent = str(entry[1] or "").strip() if len(entry) >= 2 else ""
-                run_id = str(entry[2]).strip() if len(entry) >= 3 and entry[2] is not None else ""
+                entry_run_id = str(entry[2]).strip() if len(entry) >= 3 and entry[2] is not None else ""
                 team_label = str(entry[3]).strip() if len(entry) >= 4 and entry[3] is not None else ""
                 model_profile = str(entry[4]).strip() if len(entry) >= 5 and entry[4] is not None else ""
                 if wid and agent:
@@ -1091,8 +1100,8 @@ class TeamManager:
                         "source": "restore",
                         "joined_at": time.time(),
                     }
-                    if run_id:
-                        rec["run_id"] = run_id
+                    if entry_run_id:
+                        rec["run_id"] = entry_run_id
                     if team_label:
                         rec["team_label"] = team_label
                     if model_profile:
