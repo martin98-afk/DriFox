@@ -88,7 +88,7 @@ def _edit_view(page, text):
 class TestReadTextMeta:
     def test_utf8_plain(self, tmp_path):
         p = tmp_path / "a.txt"
-        p.write_text("hi\n", encoding="utf-8")
+        p.write_bytes(b"hi\n")
         text, hint, meta = read_text_full(str(p))
         assert text == "hi\n"
         assert hint == ""

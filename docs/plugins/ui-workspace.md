@@ -360,3 +360,13 @@ Windows 上，插件 WebView 页面里 .app-head 自动作为可拖动标题区�
 HTTP(S) 页面可用 `back()`、`forward()` 以及 `history().canGoBack() / canGoForward()` 实现导航工具栏。导航状态来自 Servo，覆盖页面跳转、重定向和页面内的 History API。切换到本地文档时开始独立的浏览上下文。视图和 `page()` 都支持 `setZoomFactor()` 与 `zoomFactor()`，范围 0.25 到 5；切换页面保留插件设置的比例。
 
 插件 UI 入口和包内子模块的普通 `QWebEngineView` 导入直接返回 SDK 的 `WebView`，支持别名、延迟导入和继承。插件可监听 `renderProcessTerminated(status, exitCode)` 处理宿主退出。加载器按实际导入解析接口，未执行的可选功能可以和已适配的界面共存。如果代码导入尚未适配的 Qt WebEngine 类，异常会指明插件和接口。标准依赖和发行包使用 Servo。通过 importlib 独立加载的外部模块请从 SDK 导入视图。
+
+## 文件树与 Git 工作树的多工作区选择
+
+项目绑定多个目录后，文件树、工作树管理页和输入区分支菜单都会显示工作区选择器。主目录标有「主」，同名目录按绑定顺序编号。展开菜单后可搜索目录名或路径。长路径中间省略，悬停可查看完整路径。单目录、临时会话与独立工作树沿用单目录视图。
+
+- **文件树** 切换视图只改变浏览、搜索和文件操作的根目录。外部打开文件时优先定位到包含它的最深工作区。引用其他目录的代码时以会话主目录为基准，主目录之外的文件使用绝对路径。
+- **工作树** 选择工作区后查看该目录的仓库、分支和回合改动。更换附加目录、创建或切换其工作树只替换对应绑定，其他目录顺序和会话工作目录不变。主目录不是 Git 仓库时仍可从「工作区」进入分支菜单。
+- **工具** `manage_worktree` 的 `list` 和 `create` 可传 `path` 指定工作区。`switch` 使用目标工作树路径，项目级切换按仓库匹配绑定，遇到多个候选时请使用管理页明确选择。仍绑定的附加工作树不能通过工具删除。`scope=session` 仍只切换发起会话。
+
+UI 插件可通过 SDK 的 `WorkspaceSelector.roots(project, root, backend, host)` 获取当前会话可见目录，再用 `set_paths(project, paths)` 更新选择器。工具通过注册元数据 `project_workspaces=True` 按需接收发起会话的 `project` 和可选的 `additional_workspaces`。只编辑附加目录也会触发 `on_project_changed`，此时主目录路径可能保持不变。

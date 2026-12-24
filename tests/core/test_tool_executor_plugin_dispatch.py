@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,7 +107,7 @@ class TestPluginDispatch:
         _register("t_ctx", _schema("t_ctx"), impl)
         ex = _new_executor(workdir="/proj", session_id="s9", call_id="c9")
 
-        ex._builtin_tools._team_window_id = "chat-a"
+        ex._backend = SimpleNamespace(_window_id="chat-a", hook_manager=None, session_manager=None)
         r = ex.execute("t_ctx", {})
         assert r.success
         ctx = captured["ctx"]
@@ -121,6 +122,29 @@ class TestPluginDispatch:
         # env 注入
         assert isinstance(ctx["env"], dict)
         assert "app_data_dir" in ctx["env"]
+
+    @pytest.mark.parametrize("temporary", [False, True])
+    def test_workspace_context_uses_originating_session(self, temporary):
+        captured = {}
+
+        def impl(tool_ctx, **kwargs):
+            captured.update(tool_ctx)
+            return "ok"
+
+        _register("workspace", _schema("workspace"), impl, metadata={"project_workspaces": True})
+        ex = _new_executor(workdir="/other", session_id="s9")
+        ex._backend = SimpleNamespace(
+            _window_id="chat-a",
+            hook_manager=None,
+            session_manager=None,
+            get_session_project=lambda sid: "demo" if sid == "s9" else "other",
+            get_session_workdir=lambda sid: "/demo" if sid == "s9" else "/other",
+            get_current_session=lambda sid: SimpleNamespace(is_temp=temporary),
+            memory_manager=SimpleNamespace(additional_workspaces=lambda project, root: [root + "-extra"]),
+        )
+        assert ex.execute("workspace", {}).success
+        assert captured["project"] == "demo"
+        assert captured.get("additional_workspaces", []) == ([] if temporary else ["/demo-extra"])
 
     def test_impl_receives_kwargs(self):
         """impl 收到 args 的 kwargs"""
