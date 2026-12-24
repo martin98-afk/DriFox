@@ -41,6 +41,40 @@ def _attach_panel(card):
     return panel
 
 
+def test_expanded_todo_list_does_not_fill_bottom_aligned_chat(qapp):
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    layout.setAlignment(Qt.AlignBottom)  # 与聊天区内容不足一屏时一致
+    card = MessageCard(role="assistant", model_name="test-model")
+    layout.addWidget(card)
+    host.resize(640, 720)
+    host.show()
+    try:
+        panel = _attach_panel(card)
+        panel.update_todos(_todos(4))
+        QTest.qWait(20)
+        collapsed_height = card.height()
+        panel._set_collapsed(False)
+        QTest.qWait(20)
+        body = panel._list_wrap
+        assert body.height() == body.sizeHint().height()
+        assert card.height() == card.sizeHint().height()
+        assert card.height() > collapsed_height
+
+        # 切走再切回后，列表仍按任务行占高。
+        host.hide()
+        host.show()
+        QTest.qWait(20)
+        assert body.height() == body.sizeHint().height()
+        panel._set_collapsed(True)
+        QTest.qWait(20)
+        assert card.height() == collapsed_height
+    finally:
+        host.close()
+        host.deleteLater()
+        qapp.processEvents()
+
+
 def test_real_card_disclosure_frames_and_reversal(qapp, monkeypatch):
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     host = QWidget()

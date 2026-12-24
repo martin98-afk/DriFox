@@ -107,7 +107,7 @@ class InlineTodoPanel(QWidget):
         self._list_layout = QVBoxLayout(self._list_wrap)
         self._list_layout.setContentsMargins(0, 0, 2, 0)
         self._list_layout.setSpacing(1)  # 行式条目：紧凑行距
-        self._list_layout.addStretch(1)
+        # 不加尾部 stretch：它会让贴底聊天布局把剩余视口高度分给任务列表。
         self._list_wrap.setVisible(False)  # 默认折叠
         layout.addWidget(self._list_wrap)
         self._motion = DisclosureMotion(self._list_wrap, self._notify_height)
@@ -217,14 +217,13 @@ class InlineTodoPanel(QWidget):
             )
         self._running_wrap.setVisible(bool(running))
 
-        # 重建列表：全部任务按原序 → 底部 stretch
+        # 重建列表：全部任务按原序
         for t in todos:
             status, content, priority = self._item_fields(t)
             row = self._make_item(status, content, priority)
             self._list_layout.addWidget(row)
             if self._list_wrap.isVisible():
                 row.show()  # 展开态立即计高；折叠态由容器下次显示时排版
-        self._list_layout.addStretch(1)
         self._motion.refresh_target()
 
         # 强制本面板布局立即重算：子布局（_list_wrap）invalidate 不会即时传播到
