@@ -91,6 +91,32 @@ def test_merge_keeps_session_elapsed_on_identical_assistant():
     assert "elapsed" not in incoming[0]
 
 
+def test_unattended_next_turn_keeps_history_elapsed_with_ui_identity(qapp):
+    session = _assistant_session()
+    session.messages[-1].update(elapsed=12.5, _identity={"name": "前一轮助手"})
+    snapshot = [
+        {k: v for k, v in msg.items() if k not in ("elapsed", "_identity")}
+        for msg in session.messages
+    ]
+    snapshot.extend([
+        {"role": "user", "content": "第二个问题", "_turn_id": "t2"},
+        {"role": "assistant", "content": "第二轮回复"},
+    ])
+    backend, _runner = _runner_backend(session, started_ago=42.0)
+
+    backend._handle_runner_event("sess-bg", "messages_updated", (snapshot,))
+
+    from app.core.conversation.message_content import group_messages_for_display
+
+    replies = [batch[-1] for batch in group_messages_for_display(session.messages) if batch[0]["role"] == "assistant"]
+    assert len(replies) == 2
+    assert replies[0].get("elapsed") == 12.5
+    assert replies[0]["_identity"] == {"name": "前一轮助手"}
+    assert 40 <= replies[1]["elapsed"] <= 44
+    assert "elapsed" not in snapshot[2]
+    assert "_identity" not in snapshot[2]
+
+
 def test_merge_prefers_incoming_elapsed_when_present():
     base = {"role": "assistant", "content": "a"}
     merged = merge_worker_messages([dict(base, elapsed=3.0)], [dict(base, elapsed=12.5)])

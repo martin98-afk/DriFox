@@ -75,9 +75,8 @@ def worker_message_key(message: Dict[str, Any]):
 def worker_message_fingerprint(message: Dict[str, Any]):
     """为没有稳定 ID 的消息生成可比较指纹。
 
-    assistant 的 elapsed 是主线程/无头收尾写入的整轮墙钟耗时，worker 快照
-    不携带；比较时忽略这个差异，否则带 elapsed 的会话消息匹配不上 worker
-    快照会被丢弃，整轮耗时随每次合并被抹掉。
+    assistant 的整轮耗时和身份快照可能由会话侧补写；比较时忽略这两个
+    字段，否则同一条回复在 worker 回传后会被当成不同消息。
     """
     try:
         # ChatSession.normalize_message 会为普通 user 补上 params={}，
@@ -87,6 +86,7 @@ def worker_message_fingerprint(message: Dict[str, Any]):
             comparable.pop("params", None)
         if comparable.get("role") == "assistant":
             comparable.pop("elapsed", None)
+            comparable.pop("_identity", None)
         return orjson.dumps(comparable, option=orjson.OPT_SORT_KEYS)
     except Exception:
         return repr(message)
@@ -101,8 +101,8 @@ def merge_worker_messages(
     可靠内部投递和未消费插话必须保留。带 _partial 的旧流式占位仅在
     worker 没有更新到更晚 assistant 结果时保留。
 
-    worker 快照不携带会话侧写入的整轮 elapsed：匹配上同一条消息时把
-    会话侧的 elapsed 带回到 worker 副本上，避免切走/后台落盘抹掉耗时。
+    匹配到同一条助手消息时，保留会话侧已记录的身份，补回 worker 缺失的
+    整轮耗时，避免续轮或后台落盘覆盖历史页脚。
     """
     incoming = list(worker_messages or [])
     current = list(current_messages or [])
@@ -118,7 +118,6 @@ def merge_worker_messages(
     incoming_max_ts = max_message_ts_ms(incoming)
     worker_has_reply = _worker_has_reply_after_latest_user(incoming)
     merged = list(incoming)
-    elapsed_patches: Dict[int, Any] = {}
     appended_keys = set(incoming_keys)
 
     for message in current:
@@ -136,14 +135,18 @@ def merge_worker_messages(
             # 没有稳定 ID 的历史消息按出现次数匹配。这样两条正文相同
             # 的独立用户消息不会因为同一个 fallback key 被吞掉。
             matched_index = slots.popleft()
-            elapsed = message.get("elapsed")
-            if (
-                elapsed is not None
-                and message.get("role") == "assistant"
-                and isinstance(incoming[matched_index], dict)
-                and incoming[matched_index].get("elapsed") is None
-            ):
-                elapsed_patches[matched_index] = elapsed
+            if message.get("role") == "assistant":
+                matched = incoming[matched_index]
+                meta = {}
+                elapsed = message.get("elapsed")
+                if elapsed is not None and matched.get("elapsed") is None:
+                    meta["elapsed"] = elapsed
+                identity = message.get("_identity")
+                if identity and identity != matched.get("_identity"):
+                    meta["_identity"] = identity
+                if meta:
+                    # 不就地改 worker 线程持有的快照 dict。
+                    merged[matched_index] = {**matched, **meta}
             continue
 
         role = message.get("role")
@@ -167,9 +170,4 @@ def merge_worker_messages(
         if key is not None:
             appended_keys.add(key)
 
-    for index, elapsed in elapsed_patches.items():
-        # 浅拷贝再写 elapsed，不就地改 worker 线程持有的快照 dict。
-        patched = dict(incoming[index])
-        patched["elapsed"] = elapsed
-        merged[index] = patched
     return merged

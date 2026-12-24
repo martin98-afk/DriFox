@@ -297,7 +297,10 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
     flow["history_sids"].add(sid_a)
-    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    sa.messages = [
+        {"role": "user", "content": "问题 A"},
+        {"role": "assistant", "content": "回答 A", "elapsed": 12.5, "_identity": {"name": "前一轮助手"}},
+    ]
     mw.history_manager.save_session(messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目")
     mw.history_manager.flush()
     mw._display_current_session()
@@ -330,8 +333,9 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     assert svc.activity(sid_a) is None
     record = mw.history_manager.get_session_by_session_id(sid_a, cache_messages=False)
     assert record is not None
-    contents = [m.get("content") for m in (record.get("messages") or [])]
-    assert "最终回答" in contents
+    replies = {m.get("content"): m for m in record["messages"] if m.get("role") == "assistant"}
+    assert replies["回答 A"]["elapsed"] == 12.5
+    assert replies["最终回答"]["elapsed"] >= 0
 
     # 切回 A（已完成）：展示来自历史库的最新消息
     mw._switch_to_session_by_id(sid_a)
@@ -340,6 +344,17 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     assert cur is not None and cur.session_id == sid_a
     assert "最终回答" in [m.get("content") for m in cur.messages]
     assert mw._is_streaming is False
+    from app.widgets.message_card import _format_elapsed
+
+    reply_batches = [i for i, batch in enumerate(mw._message_batch) if batch and batch[0]["role"] == "assistant"]
+    assert len(reply_batches) == 2
+    for batch_idx, reply in zip(reply_batches, (replies["回答 A"], replies["最终回答"]), strict=True):
+        if mw._batch_cards[batch_idx] is None:
+            assert mw._restore_batch_ui(batch_idx)
+        card = next(card for card in mw._batch_cards[batch_idx] if card.role == "assistant")
+        label = card._footer_elapsed_label
+        assert label is not None and not label.isHidden()
+        assert label.text() == _format_elapsed(reply["elapsed"])
 
 
 def test_background_and_foreground_streams_run_concurrently(flow):
