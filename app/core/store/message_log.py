@@ -3,6 +3,7 @@
 import hashlib
 from datetime import datetime
 from sqlite3 import Connection, OperationalError, sqlite_version_info
+from threading import Event
 
 from loguru import logger
 
@@ -510,10 +511,43 @@ def backfill_fts(conn: Connection) -> int:
     return sum(_index_session(conn, sid, raw) for sid, raw in conn.execute("SELECT session_id,messages FROM sessions"))
 
 
-def _backfill_batches(conn: Connection, sid: str) -> None:
+def _backfill_legacy(conn: Connection, sid: str, raw, stop: Event) -> None:
+    """旧库每个 BLOB 包含整段对话。先解码，再分批写入，直至最后一批才解除搜索回退。"""
+    messages = deserialize(raw) or []
+    start = 0
+    while not stop.is_set():
+        batch = []
+        size = 0
+        while start < len(messages) and len(batch) < 128 and size < 512 * 1024:
+            msg = messages[start]
+            start += 1
+            if isinstance(msg, dict):
+                batch.append((digest(msg), msg))
+                size += len(searchable_text(msg.get("content")).encode("utf-8"))
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                """SELECT 1 FROM sessions JOIN session_search_pending USING(session_id)
+                   WHERE session_id=? AND messages IS ?""",
+                (sid, raw),
+            ).fetchone():
+                # 并发保存会在同一事务中为新日志建立索引。旧快照作废，保留待办。
+                return
+            for key, msg in batch:
+                _fts_put(conn, sid, key, msg)
+            if start == len(messages):
+                conn.execute("DELETE FROM session_search_pending WHERE session_id=?", (sid,))
+                return
+
+
+def _backfill_batches(conn: Connection, sid: str, stop: Event) -> None:
     """对象按主键有序续读。新写入对象已在保存事务内建索引。"""
+    row = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    if row and not revision(row[0]):
+        _backfill_legacy(conn, sid, row[0], stop)
+        return
     after = b""
-    while True:
+    while not stop.is_set():
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -523,7 +557,6 @@ def _backfill_batches(conn: Connection, sid: str) -> None:
             if not row:
                 return
             if not revision(row[0]):
-                _index_session(conn, sid, row[0])
                 return
             count = 0
             total = 0
@@ -543,14 +576,17 @@ def _backfill_batches(conn: Connection, sid: str) -> None:
                 return
 
 
-def drain_pending_search(conn: Connection) -> None:
+def drain_pending_search(conn: Connection, stop: Event | None = None) -> None:
     """后台分批提交。中断后从待办会话恢复，已索引对象由唯一键去重。"""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'").fetchone():
         return
+    stop = stop or Event()
     ids = conn.execute("SELECT session_id FROM session_search_pending").fetchall()
     for (sid,) in ids:
+        if stop.is_set():
+            return
         try:
-            _backfill_batches(conn, sid)
+            _backfill_batches(conn, sid, stop)
         except Exception as exc:
             logger.warning(f"会话 {sid} 索引回填失败，保留分页查询: {exc}")
 

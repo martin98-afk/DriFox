@@ -1621,11 +1621,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         #    （init_ui_plugins_deferred）内，跑在本闭包之后——调用前后注册表
         #    同为空，空转等价；showEvent 与 _update_shared_launcher 均有补刷。
         def _deferred_api_wiring():
-            # perf(startup): 壳期实例防御——未 complete 时重排队，防 singleShot 回调早于
-            # complete 触发（测试直构壳期实例场景）；裸跳过会永久漏掉 API wiring
-            # （singleShot 一次性），重排队在 complete 后下一拍自然续接
+            # 异步打开可能跨越多帧。暂存一次回调，避免零延时定时器反复空转。
             if not getattr(self, "_construction_completed", False):
-                QTimer.singleShot(0, _deferred_api_wiring)
+                self._pending_api_wiring = _deferred_api_wiring
                 return
             from app.core.local_service.session_handler import APISessionHandler
             from app.core.local_service import LLMAPIService
@@ -1681,6 +1679,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if getattr(self, "_construction_completed", False):
             return
         self._construction_completed = True
+        pending = getattr(self, "_pending_api_wiring", None)
+        if pending is not None:
+            self._pending_api_wiring = None
+            QTimer.singleShot(0, pending)
         _probe("p5.complete_setup.start")
         self._complete_setup_ui()
         # perf(startup): 阶段二接线段（原 __init__ _setup_signals 调用迁入）
@@ -7863,6 +7865,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         lay.addWidget(text)
         ph.setStyleSheet("background: transparent;")
         self._boot_placeholder = ph
+        self._boot_status = text
         # perf(startup): 两阶段构造壳期 _content_area 未建（complete_construction 前），
         # 占位锚定回退到窗口内容区（标题栏以下全幅）；complete 后锚回真实内容区几何
         anchor = getattr(self, "_content_area", None)
@@ -7874,12 +7877,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         ph.raise_()
         ph.show()
 
+    def set_boot_status(self, message: str) -> None:
+        label = getattr(self, "_boot_status", None)
+        if label is not None:
+            label.setText(message)
+
     def remove_boot_placeholder(self):
         """首窗就绪后移除壳期占位"""
         ph = getattr(self, "_boot_placeholder", None)
         if ph is None:
             return
         self._boot_placeholder = None
+        self._boot_status = None
         ph.deleteLater()
 
     # ── Tab 面板 UI 插件列表 ──
@@ -9057,6 +9066,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         resize 停止 100ms 后 blocking 解除，_on_resize_finished 触发
         一次完整 relayout 收拢到正确尺寸。
         """
+        placeholder = getattr(self, "_boot_placeholder", None)
+        if placeholder is not None and not getattr(self, "_construction_completed", False):
+            top = self.titleBar.height()
+            placeholder.setGeometry(0, top, self.width(), max(0, self.height() - top))
         if not hasattr(self, "_resize_blocking"):
             # FramelessWindow.__init__ 内部 resize(500,500) 同步触发的首个 Resize：
             # 本类节流状态尚未初始化，直接走基类布局（含顶栏宽度同步）并返回
@@ -9145,6 +9158,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 pass
             event.accept()
+            if getattr(self, "_opening_database", False):
+                self._opening_database = False
+                QApplication.quit()
             return
         self._trace_mac_titlebar_state("main.close_event")
         event.accept()

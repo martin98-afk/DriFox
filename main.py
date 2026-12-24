@@ -849,6 +849,40 @@ def main():
         # [T29 C1] 关键分界点：壳可见 + 日志/崩溃捕获已就绪（import 盲窗已消除）。
         # info 级别：普通用户日志即可看到「壳可见 → 首窗就绪」的耗时分布。
         _smark("shell_visible_after_logging", level="info")
+        from app.utils.preheat import open_session_store_async
+
+        def _open_database():
+            tm._opening_database = True
+            tm.set_boot_status("正在打开会话数据库…")
+            open_session_store_async(tm, lambda: _finish_startup(tm), _database_error)
+
+        def _database_error():
+            from PyQt5.QtWidgets import QMessageBox
+
+            if not tm._opening_database:
+                return
+            tm.set_boot_status("会话数据库打开失败")
+            choice = QMessageBox.warning(
+                tm,
+                "无法打开会话数据库",
+                "请检查数据目录的读写权限、磁盘空间以及是否有其他程序占用数据库。",
+                QMessageBox.Retry | QMessageBox.Close,
+                QMessageBox.Retry,
+            )
+            if choice == QMessageBox.Retry:
+                _open_database()
+            else:
+                app.quit()
+
+        _open_database()
+
+    def _finish_startup(tm):
+        # 首窗和延迟任务都必须等数据库就绪。升级期间让 Qt 正常派发绘制与输入事件。
+        if not tm._opening_database:
+            return
+        tm._opening_database = False
+        _smark("session_store_ready", level="info")
+        tm.set_boot_status("正在准备会话…")
         from app.core.services.plugin_host_service import PluginHostService
 
         _smark("import_services", level="info")
@@ -977,6 +1011,10 @@ def main():
                 pass
 
         QTimer.singleShot(8000, _check_last_crash)
+        QTimer.singleShot(8000, _freeze_startup_objects)
+        QTimer.singleShot(1500, _preheat_svg_icons)
+        QTimer.singleShot(8000, _auto_start_config_sync)
+        QTimer.singleShot(0, _deferred_startup)
 
     # 应用退出时清理
     app.aboutToQuit.connect(_guard.cleanup)
@@ -1030,7 +1068,6 @@ def main():
 
     # 调度：主窗口先创建 → 再弹窗 → 最后执行延迟启动
     QTimer.singleShot(0, _show_popup)
-    QTimer.singleShot(0, _deferred_startup)
 
     # 启动期常驻对象移入永久代（gc.freeze）：全代 GC 的成本与扫描对象数
     # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上
@@ -1047,7 +1084,6 @@ def main():
         except Exception:
             logger.warning("[GC] freeze_startup_objects 失败", exc_info=True)
 
-    QTimer.singleShot(8000, _freeze_startup_objects)
 
     # SVG 图标预热：首次 AppIcon.paint 实测 50.8ms（QtSvg 首次加载 +
     # QSvgRenderer 首次解析 SVG），发生在用户第一次点发送/停止按钮时，
@@ -1070,7 +1106,6 @@ def main():
         except Exception:
             logger.debug("[Startup] SVG 图标预热失败（非致命）", exc_info=True)
 
-    QTimer.singleShot(1500, _preheat_svg_icons)
     # 首帧后恢复已连接的个人账户，和主窗口恢复路径共用幂等守卫。
     def _auto_start_config_sync():
         try:
@@ -1080,7 +1115,6 @@ def main():
         except Exception as e:
             logger.warning(f"[DeferredStartup] 自动启用配置同步失败（非致命）: {e}")
 
-    QTimer.singleShot(8000, _auto_start_config_sync)
 
     # ── UI 测试服务（默认关）：DRIFOX_UI_TEST_SERVER=host:port 开启（M2）──
     # 开启时 daemon 线程起 JSON-RPC 服务并置 ARM 总闸；打包产物无 tools/，

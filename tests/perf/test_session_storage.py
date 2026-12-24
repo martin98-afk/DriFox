@@ -87,3 +87,62 @@ def test_session_storage_search_and_window(tmp_path, monkeypatch):
         )
     finally:
         engine.store.close()
+
+
+@pytest.mark.perf
+def test_legacy_database_startup(tmp_path, monkeypatch):
+    """单独测量结构就绪及独立维护连接收尾耗时。"""
+    from random import Random
+
+    from app.core.store.serde import serialize
+
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
+    rng = Random(17)
+    data = [
+        (
+            str(i),
+            serialize(
+                [
+                    {"role": "user", "content": rng.randbytes(1500).hex(), "timestamp": "2026-11-21 07:49:10"}
+                    for _ in range(40)
+                ]
+            ),
+            "group",
+        )
+        for i in range(90)
+    ]
+    path = tmp_path / "sessions.db"
+    c = sqlite3.connect(path)
+    try:
+        c.execute(
+            "CREATE TABLE sessions(session_id TEXT PRIMARY KEY, title TEXT, messages TEXT, system_prompt TEXT, compaction_state TEXT,compaction_cache TEXT,message_count INTEGER DEFAULT 0, project TEXT,created_at TEXT,updated_at TEXT,team_run_id TEXT)"
+        )
+        c.executemany("INSERT INTO sessions(session_id,messages,team_run_id) VALUES(?,?,?)", data)
+        c.execute("CREATE VIRTUAL TABLE session_message_fts USING fts5(content)")
+        c.executemany(
+            "INSERT INTO session_message_fts(content) values(?)",
+            [(str(i) + " abcdefghijklmnopq",) for i in range(20000)],
+        )
+        c.commit()
+    finally:
+        c.close()
+    size = path.stat().st_size
+    start = time.perf_counter()
+    store = SessionStore(str(tmp_path))
+    ready = time.perf_counter()
+    try:
+        assert store.is_initialized
+        assert len(store.get_full_messages("1")) == 40
+        begin = time.perf_counter()
+        store._background_maintenance()
+        elapsed = time.perf_counter() - begin
+        print(f"legacy bytes={size} ready_ms={(ready - start) * 1000:.2f} maintenance_ms={elapsed * 1000:.2f}")
+        assert store._execute("SELECT count(*) AS n FROM session_maintenance_pending")[1][0]["n"] == 0
+        assert store._execute("SELECT count(*) AS n FROM sessions WHERE last_user_ts!=''")[1][0]["n"] == 90
+        if store._execute("SELECT 1 FROM sqlite_master WHERE name='session_search_keys'")[1]:
+            assert store._execute("SELECT count(*) AS n FROM session_search_pending")[1][0]["n"] == 0
+    finally:
+        store.close()
