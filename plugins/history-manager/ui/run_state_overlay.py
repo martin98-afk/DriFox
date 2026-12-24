@@ -146,6 +146,7 @@ class RunStateOverlay(QWidget):
         self.setAutoFillBackground(False)
         self.setFocusPolicy(Qt.NoFocus)
         self._items: list[tuple[str, QRectF]] = []
+        self._clip: QRectF | None = None
         self._phase = 0
         self._timer = QTimer(self)
         self._timer.setInterval(_ANIM_INTERVAL_MS)
@@ -162,20 +163,22 @@ class RunStateOverlay(QWidget):
         else:
             self._timer.stop()
 
-    def set_items(self, items) -> None:
-        """接收 JS 上报的可见圆点：[{kind, x, y, w, h}]（视口 CSS px）。
+    def set_items(self, items, clip=None) -> None:
+        """接收 JS 上报的可见圆点：[{kind, x, y, w, h}] 与滚动容器裁剪矩形。
 
         只对变化/新旧矩形区域 update；无变化零开销。
         """
         parsed = self._parse_items(items)
-        if parsed == self._items:
+        next_clip = self._parse_clip(clip)
+        if parsed == self._items and next_clip == self._clip:
             return
-        old = self._items
+        old_items, old_clip = self._items, self._clip
         self._items = parsed
-        for _kind, rect in old:
-            self.update(self._dirty_rect(rect))
+        self._clip = next_clip
+        for _kind, rect in old_items:
+            self._update_dot(rect, old_clip)
         for _kind, rect in parsed:
-            self.update(self._dirty_rect(rect))
+            self._update_dot(rect, next_clip)
         self._sync_timer()
 
     def clear(self) -> None:
@@ -193,7 +196,7 @@ class RunStateOverlay(QWidget):
     def refresh_theme(self) -> None:
         """主题/字号变更后重画当前点（帧缓存按颜色签名自动取新主题的帧）。"""
         for _kind, rect in self._items:
-            self.update(self._dirty_rect(rect))
+            self._update_dot(rect, self._clip)
         self._sync_timer()
 
     @staticmethod
@@ -218,9 +221,29 @@ class RunStateOverlay(QWidget):
         return out
 
     @staticmethod
+    def _parse_clip(clip) -> QRectF | None:
+        if not isinstance(clip, dict):
+            return None
+        try:
+            x, y = float(clip.get("x")), float(clip.get("y"))
+            w, h = float(clip.get("w")), float(clip.get("h"))
+        except (TypeError, ValueError):
+            return None
+        if w <= 0.0 or h <= 0.0:
+            return None
+        return QRectF(x, y, w, h)
+
+    @staticmethod
     def _dirty_rect(rect: QRectF):
         # 抗锯齿边缘可能越出圆点 1px，扩一点再重绘
         return rect.toAlignedRect().adjusted(-2, -2, 2, 2)
+
+    def _update_dot(self, rect: QRectF, clip: QRectF | None = None) -> None:
+        dirty = self._dirty_rect(rect)
+        if clip is not None:
+            dirty = dirty.intersected(clip.toAlignedRect())
+        if not dirty.isEmpty():
+            self.update(dirty)
 
     # ── 播放 ───────────────────────────────────────────
     def _advance(self) -> None:
@@ -232,7 +255,7 @@ class RunStateOverlay(QWidget):
             pass
         self._phase = (self._phase + _ANIM_STEP) % _FRAME_COUNT
         for _kind, rect in self._items:
-            self.update(self._dirty_rect(rect))
+            self._update_dot(rect, self._clip)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         if not self._items:
@@ -240,6 +263,8 @@ class RunStateOverlay(QWidget):
         clip = event.rect()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        if self._clip is not None:
+            painter.setClipRect(self._clip)
         frames_by_kind: dict[str, list] = {}
         dpr = self.devicePixelRatioF()
         phase = self._phase % _FRAME_COUNT

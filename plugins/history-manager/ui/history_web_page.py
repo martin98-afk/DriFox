@@ -862,11 +862,11 @@ class HistoryPage(WebUIPage):
     def _result(ok: bool) -> dict:
         return {"ok": bool(ok)}
 
-    def rpc_run_state_rects(self, items: list | None = None) -> dict:
-        """JS 上报的可见运行状态圆点矩形（视口 CSS px）：交覆盖层播放预渲染帧。"""
+    def rpc_run_state_rects(self, items: list | None = None, clip: dict | None = None) -> dict:
+        """JS 上报的可见运行状态圆点矩形与滚动视口裁剪框（CSS px）：交覆盖层播放预渲染帧。"""
         overlay = getattr(self, "_run_state_overlay", None)
         if overlay is not None:
-            overlay.set_items(items or [])
+            overlay.set_items(items or [], clip)
         return self._result(True)
 
     def rpc_data(self) -> dict:

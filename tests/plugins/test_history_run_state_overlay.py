@@ -109,17 +109,50 @@ def test_overlay_paint_draws_pre_rendered_dot(overlay_mod, qapp, monkeypatch):
         overlay.hide()
         overlay.deleteLater()
 
+def test_overlay_clips_paint_to_scroll_viewport(overlay_mod, qapp, monkeypatch):
+    """圆点部分滚出滚动容器时，覆盖层只画裁剪框内部分，不压到页脚。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage
+
+    monkeypatch.setattr(overlay_mod, "_motion_enabled", lambda: True)
+    overlay = overlay_mod.RunStateOverlay()
+    overlay.resize(80, 80)
+    overlay.show()
+    try:
+        overlay.set_items(
+            [{"kind": "waiting", "x": 20, "y": 50, "w": 14, "h": 14}],
+            {"x": 0, "y": 0, "w": 80, "h": 56},
+        )
+        image = QImage(80, 80, QImage.Format_ARGB32)
+        image.fill(Qt.transparent)
+        overlay.render(image)
+        assert image.pixelColor(27, 53).alpha() > 0
+        assert image.pixelColor(27, 60).alpha() == 0
+        # 放开裁剪后同一点有像素：确认是裁剪生效而非圆点未画
+        overlay.set_items(
+            [{"kind": "waiting", "x": 20, "y": 50, "w": 14, "h": 14}],
+            {"x": 0, "y": 0, "w": 80, "h": 80},
+        )
+        overlay.render(image)
+        assert image.pixelColor(27, 60).alpha() > 0
+    finally:
+        overlay.hide()
+        overlay.deleteLater()
+
 def test_rpc_run_state_rects_forwards_to_overlay(web_mod):
     seen = []
+    clip = {"x": 0, "y": 40, "w": 200, "h": 300}
     page = SimpleNamespace(
-        _run_state_overlay=SimpleNamespace(set_items=seen.append),
+        _run_state_overlay=SimpleNamespace(
+            set_items=lambda items, clip=None: seen.append((items, clip))
+        ),
         _result=lambda ok: {"ok": bool(ok)},
     )
-    result = web_mod.HistoryPage.rpc_run_state_rects(
-        page, [{"kind": "waiting", "x": 1, "y": 2, "w": 14, "h": 14}]
-    )
+    items = [{"kind": "waiting", "x": 1, "y": 2, "w": 14, "h": 14}]
+    result = web_mod.HistoryPage.rpc_run_state_rects(page, items, clip)
     assert result == {"ok": True}
-    assert seen and seen[0][0]["kind"] == "waiting"
+    assert seen and seen[0][0][0]["kind"] == "waiting"
+    assert seen[0][1] == clip
 
 def test_css_js_wire_overlay_and_drop_web_animations():
     """Web 侧不再跑无限动画；等待回答固定橙色；JS 上报 run_state_rects。"""
@@ -137,6 +170,10 @@ def test_css_js_wire_overlay_and_drop_web_animations():
     assert "run-state-scrolling" in js
     assert "pointerover" in js
     assert "__drifoxResyncRunState" in js
+
+    # 上报圆点时带滚动容器裁剪框，覆盖层不越过 host 画到页头/页脚
+    assert "host.getBoundingClientRect()" in js
+    assert "clip:" in js
 
 
 def test_recent_section_default_limit_and_expand_more():

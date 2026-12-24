@@ -743,14 +743,17 @@ let runStateOverlayTimer = 0;
 let runStateScrollTimer = 0;
 let runStateScrollEpoch = 0;
 let runStateAnimTimer = 0;
-function runStateOverlayItems() {
-    const viewportH = window.innerHeight || 0;
-    const out = [];
+function runStateOverlayState() {
+    // 可见范围取滚动容器 host：行被 overflow 裁掉时 getBoundingClientRect 仍会返回
+    // host 外的位置，覆盖层是整页透明窗、不受 Web 裁剪，不裁剪就会画到页头/页脚上。
+    const view = host.getBoundingClientRect();
+    const items = [];
     for (const node of host.querySelectorAll('.run-state.running, .run-state.waiting')) {
         const r = node.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
-        if (r.bottom <= 0 || r.top >= viewportH) continue;
-        out.push({
+        if (r.bottom <= view.top || r.top >= view.bottom
+            || r.right <= view.left || r.left >= view.right) continue;
+        items.push({
             kind: node.classList.contains('waiting') ? 'waiting' : 'running',
             x: Math.round(r.left * 100) / 100,
             y: Math.round(r.top * 100) / 100,
@@ -758,7 +761,18 @@ function runStateOverlayItems() {
             h: Math.round(r.height * 100) / 100,
         });
     }
-    return out;
+    return {
+        items,
+        clip: {
+            x: Math.round(view.left * 100) / 100,
+            y: Math.round(view.top * 100) / 100,
+            w: Math.round(view.width * 100) / 100,
+            h: Math.round(view.height * 100) / 100,
+        },
+    };
+}
+function runStateOverlaySigOf(payload) {
+    return payload.items.length ? JSON.stringify(payload) : '[]';
 }
 // 行高度过渡期间（非虚拟列表的展开/折叠 expanding/exiting）：getBoundingClientRect
 // 量到的是过渡中间帧，上报后覆盖层圆点会停在偏上处（动画结束无人重测）。过渡期间
@@ -805,12 +819,12 @@ function endRunStateScroll() {
         return;
     }
     const epoch = runStateScrollEpoch;
-    const items = runStateOverlayItems();
-    runStateOverlaySig = JSON.stringify(items);
+    const payload = runStateOverlayState();
+    runStateOverlaySig = runStateOverlaySigOf(payload);
     const finish = () => {
         if (epoch === runStateScrollEpoch) host.classList.remove('run-state-scrolling');
     };
-    drifox.rpc('run_state_rects', {items}).then(finish).catch(() => {
+    drifox.rpc('run_state_rects', payload).then(finish).catch(() => {
         runStateOverlaySig = '';
         finish();
     });
@@ -824,11 +838,11 @@ function syncRunStateOverlay() {
     runStateOverlayTimer = 0;
     if (host.classList.contains('run-state-scrolling')
         || host.classList.contains('run-state-animating')) return;
-    const items = runStateOverlayItems();
-    const sig = JSON.stringify(items);
+    const payload = runStateOverlayState();
+    const sig = runStateOverlaySigOf(payload);
     if (sig === runStateOverlaySig) return;
     runStateOverlaySig = sig;
-    drifox.rpc('run_state_rects', {items}).then(() => {
+    drifox.rpc('run_state_rects', payload).then(() => {
         if (runStateOverlayActive) return;
         runStateOverlayActive = true;
         document.documentElement.classList.add('run-state-overlay');
