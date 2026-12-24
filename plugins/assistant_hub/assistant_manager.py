@@ -1201,7 +1201,7 @@ class AssistantManager:
         persona_block = self.identity_and_persona(aid)
         if not persona_block.strip():
             return ""
-        header = f"# 助手：{a.name or a.id}\n\n你是 {a.name or a.id}——一个由用户创建的专属 AI 助手。"
+        header = f"# 助手：{a.name or a.id}"
         return header + "\n\n" + persona_block.strip()
 
     def pinned_block(self, aid: str) -> str:
@@ -1216,7 +1216,7 @@ class AssistantManager:
         pin_lines = [f"- {(c or '').strip()}" for _pid, c in pinned if (c or "").strip()]
         if not pin_lines:
             return ""
-        return "# 人工提示\n\n以下是用户人工添加的明确要求，直接遵守即可。\n\n" + "\n".join(pin_lines)
+        return "# 人工提示\n\n以下为用户人工添加的明确要求，直接遵守。\n\n" + "\n".join(pin_lines)
 
     def memory_system_block(self, aid: str, workdir: str = "") -> str:
         """记忆体系说明书（BuildSystemPrompt hook 注入系统提示词）。
@@ -1274,7 +1274,7 @@ class AssistantManager:
         )
         if packed["text"].strip():
             parts.append(
-                "<global_memory>\n以下是跨项目的全局记忆（知识层让你少犯错，感性层让你更像个人）。\n\n"
+                "<global_memory>\n以下是跨项目的全局记忆。\n\n"
                 + packed["text"]
                 + "\n</global_memory>"
             )
