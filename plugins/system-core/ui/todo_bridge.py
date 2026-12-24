@@ -123,21 +123,26 @@ def project_todos(host: Any, session_id: str, card: Any, todos: list, buckets: O
 
 
 def _find_host(window_id: str) -> Any:
-    """按 window_id 找活跃窗口；找不到时回退 active_main_widget"""
-    wid = str(window_id or "")
-    if wid:
-        try:
-            from app.core.infra.window_registry import alive_window_instances
+    """按 window_id 找活跃窗口；window_id 缺省取当前选中窗口（SDK 解析）
 
+    window_id 明确但窗口已不在（已关闭/销毁）时返回 None，不回退到别的窗口，
+    避免把某会话的事件投影到错误窗口。
+    """
+    wid = str(window_id or "")
+    try:
+        from app.plugins.sdk import TabManagerWindow, alive_window_instances
+
+        if wid:
             for win in alive_window_instances():
                 if str(getattr(win, "_window_id", "") or "") == wid:
                     return win
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        from app.plugins.capabilities.resolve import active_main_widget
-
-        return active_main_widget()
+            return None
+        tm = TabManagerWindow.get_instance()
+        cur = tm.get_current_window() if tm is not None else None
+        if cur is not None:
+            return cur
+        wins = list(alive_window_instances() or [])
+        return wins[0] if wins else None
     except Exception:  # noqa: BLE001
         return None
 

@@ -2208,7 +2208,6 @@ def create_assistant_card_widget(
     config_id: str = None,
     on_action=None,
     on_context_action=None,
-    on_tool_diff=None,
     on_open_file=None,
     on_save_file=None,
     on_branch=None,
@@ -2231,7 +2230,6 @@ def create_assistant_card_widget(
         config_id: 服务商配置 UUID（用于精确导航）
         on_action: 动作回调
         on_context_action: 上下文动作回调
-        on_tool_diff: 工具差异回调
         on_save_file: 保存文件回调
         on_branch: 页脚「分支」按钮回调（以该条助手消息为界开新会话）
         immediate_render: 是否立即创建 QWebEngineView。流式输出需要 True；
@@ -2261,8 +2259,6 @@ def create_assistant_card_widget(
         card.actionRequested.connect(on_action)
     if on_context_action:
         card.contextActionRequested.connect(on_context_action)
-    if on_tool_diff:
-        card.toolDiffRequested.connect(on_tool_diff)
     if on_open_file:
         card.openFileRequested.connect(on_open_file)
     if on_save_file:

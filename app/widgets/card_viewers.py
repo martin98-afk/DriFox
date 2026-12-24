@@ -372,7 +372,6 @@ class ConsoleMonitorPage(QObject):
     bodyInnerScrollableChanged = pyqtSignal(bool)
     contentReady = pyqtSignal()
     skeletonScriptFailed = pyqtSignal(str)
-    toolDiffRequested = pyqtSignal(str)  # tool_call_id
     toolBodyRequested = pyqtSignal(str)  # tool_call_id：懒注入块展开时请求 body 内容
     subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
     saveFileRequested = pyqtSignal(str, str)  # code, lang
@@ -622,14 +621,6 @@ class ConsoleMonitorPage(QObject):
                         )
                 except Exception:
                     pass
-            elif "tool_diff:" in msg:
-                # 处理工具差异对比请求
-                try:
-                    tool_call_id = msg.split("tool_diff:", 1)[1]
-                    # [T43] 延迟派发（族⑤）
-                    _defer_emit(self, lambda tid=tool_call_id: self.toolDiffRequested.emit(tid))
-                except Exception:
-                    pass
             elif "tool_body:" in msg:
                 # 工具块展开：请求该块的 body 内容（惰注入，见 render_tool_block
                 # 的 lazy_body）。Page 拿不到 Viewer 的渲染源，转信号由
@@ -843,7 +834,6 @@ class CodeWebViewer(ServoView):
     groupToggleRequested = pyqtSignal()
     codeActionRequested = pyqtSignal(str, str)
     contextActionRequested = pyqtSignal(str, str)
-    toolDiffRequested = pyqtSignal(str)  # tool_call_id
     subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
     saveFileRequested = pyqtSignal(str, str)  # code, lang
     chartExpandRequested = pyqtSignal(str, str)  # (chart_type, payload_b64) — 图表放大查看
@@ -1208,7 +1198,6 @@ class CodeWebViewer(ServoView):
 
             UIEventBus.get_instance().subscribe(EV_CARD_VISIBILITY_CHANGED, self._on_welcome_panel_visibility)
         self._page.skeletonScriptFailed.connect(self._retry_skeleton_inline)
-        self._page.toolDiffRequested.connect(self.toolDiffRequested)
         self._page.toolBodyRequested.connect(self._serve_tool_body)
         self._page.subAgentLogRequested.connect(self.subAgentLogRequested)
         self._page.saveFileRequested.connect(self.saveFileRequested)
@@ -8520,11 +8509,6 @@ class CodeWebViewer(ServoView):
                     }});
                 }};
 
-                // 工具差异对比请求函数
-                window._requestToolDiff = function(toolCallId) {{
-                    console.log('pywebview_action:tool_diff:' + toolCallId);
-                }};
-
                 // ===== SVG widget 工具栏挂载 =====
                 // 渲染后扫描正文的自由 svg（排除 mermaid/echarts 内部）包 wrapper 挂工具栏。
                 // 目标形态三种：① 顶层裸 svg（```svg 围栏透传）；② svg-only 容器（内联 svg
@@ -13562,8 +13546,6 @@ class CodeWebViewer(ServoView):
             if hasattr(self._page, "contentReady"):
                 self._page.contentReady.disconnect()
                 self._page.skeletonScriptFailed.disconnect()
-            if hasattr(self._page, "toolDiffRequested"):
-                self._page.toolDiffRequested.disconnect()
             if hasattr(self._page, "subAgentLogRequested"):
                 self._page.subAgentLogRequested.disconnect()
             if hasattr(self._page, "saveFileRequested"):

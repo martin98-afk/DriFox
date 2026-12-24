@@ -589,7 +589,6 @@ class MessageCard(SimpleCardWidget):
     contextActionRequested = pyqtSignal(str, str)
     optionSelected = pyqtSignal(dict)
     interventionRequested = pyqtSignal(dict)
-    toolDiffRequested = pyqtSignal(str)  # tool_call_id
     openFileRequested = pyqtSignal(str, str)  # (path, tool_call_id) — 工具卡路径点击 → 宿主打开
     subAgentLogRequested = pyqtSignal(str)  # task_ids (comma-separated)
     branchRequested = pyqtSignal(int, int)  # round_index, message_index — 用户点击页脚「分支」按钮时触发
@@ -4709,7 +4708,6 @@ class MessageCard(SimpleCardWidget):
             v.contentHeightChanged.connect(self._update_height)
             v.groupHeightChanged.connect(self._apply_group_height)
         v.groupToggleRequested.connect(self.groupToggleRequested)
-        v.toolDiffRequested.connect(self.toolDiffRequested)
         v.openFileRequested.connect(self.openFileRequested)
         v.subAgentLogRequested.connect(self.subAgentLogRequested)
         v.saveFileRequested.connect(self.saveFileRequested)
@@ -4734,7 +4732,6 @@ class MessageCard(SimpleCardWidget):
             (v.contentHeightChanged, self._update_height),
             (v.groupHeightChanged, self._apply_group_height),
             (v.groupToggleRequested, self.groupToggleRequested),
-            (v.toolDiffRequested, self.toolDiffRequested),
             (v.openFileRequested, self.openFileRequested),
             (v.subAgentLogRequested, self.subAgentLogRequested),
             (v.saveFileRequested, self.saveFileRequested),
@@ -7266,7 +7263,6 @@ class MessageCard(SimpleCardWidget):
             self.contextActionRequested,
             self.optionSelected,
             self.interventionRequested,
-            self.toolDiffRequested,
             self.subAgentLogRequested,
             self.saveFileRequested,
             self.lazyRenderCompleted,

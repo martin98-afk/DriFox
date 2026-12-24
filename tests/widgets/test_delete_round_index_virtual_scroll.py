@@ -21,6 +21,7 @@
 """
 
 import sys
+import inspect
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -208,7 +209,20 @@ def test_delete_does_not_remove_ui_when_round_unlocatable():
     assert w.chat_layout.count() == before_layout, "定位失败时不应删除 UI 卡片"
     session = w.session_manager.get_current_session()
     assert len(session.messages) == 40
+    assert len(session.messages) == 40
 
+
+def test_delete_keeps_truncation_sentinel_for_late_finalize():
+    """源码契约：非流式删除不得清空截断哨兵。
+
+    停止后 finalize 仍在后台跑（_is_streaming 已 False），旧 worker 的
+    _on_finalize_complete 迟到时若无哨兵，会用旧快照合并回 session →
+    已删消息复活（UI 卡片已删但发送仍带上）。
+    """
+    src = inspect.getsource(mw.OpenAIChatToolWindow._delete_message)
+    assert "self._truncation_sentinel = None" not in src, (
+        "删除后清哨兵会让后台 finalize 的旧快照合并回 session → 已删消息复活"
+    )
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -19640,7 +19640,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             config_id=config_id,
             on_action=self._on_code_action,
             on_context_action=self._on_assistant_context_action,
-            on_tool_diff=self._on_tool_diff_requested,
             on_open_file=self._on_open_file_requested,
             on_save_file=self._on_save_file_requested,
             on_branch=self._on_branch_from_card_requested,
@@ -20743,7 +20742,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 🛡️ 设置截断哨兵，必须领先于 _on_stop_clicked，防止 worker 的 finished_with_messages
         # 信号在 _delete_user_round 截断 session 后到达并覆盖新消息。
-        # 哨兵会在 _on_finalize_complete（流式场景）或下方（非流式场景）清除。
+        # 哨兵由 _on_messages_updated 识别新 worker 时清除（或 _on_finalize_complete 未命中时清除）。
         if was_streaming and session:
             self._truncation_sentinel = {
                 "session_id": session.session_id,
@@ -20769,9 +20768,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 执行删除（卡片自身的可见性全部由 CardManager 驱动，无需再预清理状态）
         self._delete_user_round(card, round_index=round_index)
 
-        # 非流式场景：_on_finalize_complete 不会运行，手动清除哨兵
-        if not was_streaming:
-            self._truncation_sentinel = None
+        # 🛡️ 不清除截断哨兵：停止后 finalize 仍在后台跑（_is_streaming 已 False），
+        # 旧 worker 的 _on_finalize_complete / finished_with_messages 迟到时若无哨兵，
+        # 会用旧快照合并回 session → 已删消息复活（UI 卡片已删但发送仍带上，2026-12-24）。
+        # 哨兵由 _on_messages_updated 识别出新 worker 时清除（_on_send_clicked 设 pending 标志）。
 
         # 删除未生效（round_index 失效 / 卡片不在布局中）时不入栈，避免"幽灵条目"
         if entry is None or not session or len(session.messages) >= before_len:
@@ -21812,10 +21812,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _resolve_tool_diff_text(self, tool_call_id: str) -> str:
         """按 tool_call_id 取该次工具调用的 unified diff 文本（取不到返回空串）
 
-        两级取值与 ``_on_tool_diff_requested`` 同源：优先会话消息里 tool 条目
-        内嵌的 ``diff``（工具结果自带 unified diff，随消息落库），缺失时用
+        两级取值规则与 system-file-changes 插件的工具差异弹窗一致：优先会话消息里
+        tool 条目内嵌的 ``diff``（工具结果自带 unified diff，随消息落库），缺失时用
         file_recorder 的备份重新生成。全部失败返回空串——调用方按「无差异」
-        处理，打开本身不受影响。
+        处理，打开本身不受影响。本方法服务于「工具卡路径点击 → 文件树插件接管
+        打开」的 meta["diff"]，弹窗展示本身已迁入 system-file-changes 插件。
         """
         if not tool_call_id:
             return ""
@@ -21859,114 +21860,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:
             logger.debug(f"[MainWidget] 取工具差异文本失败（按无差异处理）: {e}")
             return ""
-
-    def _on_tool_diff_requested(self, tool_call_id: str):
-        """
-        处理工具差异对比请求
-
-        优先通过 file_recorder 的备份文件生成差异；
-        若备份文件缺失，则从会话消息中提取内嵌 diff 内容作为 fallback。
-
-        Args:
-            tool_call_id: 工具调用 ID
-        """
-        if not tool_call_id:
-            return
-
-        session = self.session_manager.get_current_session()
-        if not session:
-            return
-
-        session_id = session.session_id
-
-        # 检查是否有 file_recorder
-        if not self.backend.tool_executor or not self.backend.file_recorder:
-            logger.warning("[LLMChatter] file_recorder 未初始化，尝试从消息内容回退")
-            self._show_diff_from_message_content(session, tool_call_id)
-            return
-
-        try:
-            # 获取该 tool_call_id 对应的文件操作记录
-            operations = self.backend.file_recorder.get_operations_for_preview(
-                session_id=session_id, call_id=tool_call_id
-            )
-
-            # 使用辅助函数获取第一个文件操作
-            success, backup_path, operation = get_first_file_operation(operations)
-            if not success:
-                # 🛡️ Fallback：备份文件缺失时，从会话消息中提取内嵌 diff
-                logger.info(
-                    f"[LLMChatter] file_recorder 无操作记录 (tool_call_id={tool_call_id[:12]})，回退到消息内嵌 diff"
-                )
-                self._show_diff_from_message_content(session, tool_call_id)
-                return
-
-            # 使用辅助函数读取备份文件和生成 diff
-            old_content, new_content, backup_file = read_backup_files(backup_path)
-            html = generate_diff_html(old_content, new_content, backup_file, file_path=operation.get("file_path"))
-
-            # 显示差异
-            show_diff_viewer(self, html)
-
-        except FileNotFoundError:
-            # 备份文件被清理或不存在，回退到消息内嵌 diff
-            logger.info(f"[LLMChatter] 备份文件不存在 (tool_call_id={tool_call_id[:12]})，回退到消息内嵌 diff")
-            self._show_diff_from_message_content(session, tool_call_id)
-        except Exception as e:
-            logger.error(f"[LLMChatter] 显示工具差异失败: {e}")
-            InfoBar.error(
-                "差异显示失败",
-                str(e),
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-
-    def _show_diff_from_message_content(self, session, tool_call_id: str):
-        """从会话消息内容中提取内嵌 diff 并显示（file_recorder 无数据时的 fallback）
-
-        遍历 session.messages 查找 role==tool 且 tool_call_id 匹配的消息，
-        提取其 diff 字段，生成 HTML 报告并展示。
-        """
-        from app.utils.diff_html import DiffHtmlGenerator
-
-        diff_content = None
-
-        for msg in session.messages:
-            if msg.get("role") != "tool":
-                continue
-            if msg.get("tool_call_id") != tool_call_id:
-                # 兼容 content 字符串格式中的 tool_call_id
-                content = msg.get("content", "")
-                if isinstance(content, str) and f"tool_call_id: {tool_call_id}" in content:
-                    pass  # 字符串格式匹配，继续提取
-                else:
-                    continue
-            diff_content = msg.get("diff")
-            break
-
-        if not diff_content:
-            InfoBar.warning(
-                "无差异信息",
-                "此工具没有修改任何文件，或差异数据已丢失",
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-
-        try:
-            html = DiffHtmlGenerator.generate_html_report(diff_content)
-            show_diff_viewer(self, html)
-        except Exception as e:
-            logger.error(f"[LLMChatter] 消息内嵌 diff 显示失败: {e}")
-            InfoBar.error(
-                "差异显示失败",
-                str(e),
-                duration=3000,
-                parent=TabManagerWindow.get_instance() or self.window(),
-                position=InfoBarPosition.BOTTOM,
-            )
 
     def branch_session_from_message(self, message_index: int, source_window=None):
         """消息级「从这里分支」：以**选中的那一条消息**为界复制成新会话。

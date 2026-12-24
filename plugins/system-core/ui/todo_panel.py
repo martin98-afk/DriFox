@@ -25,13 +25,19 @@ from typing import Any, Dict, List, Optional
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
 
-from app.utils.design_tokens import BorderRadius, Colors, font_size_css
-from app.utils.motion import LoopTimer
-from app.utils.utils import _is_current_theme_light, get_font_family_css
-from app.widgets.cards.floating.sub_agent_compact_widget import _RotatingIcon
-from app.widgets.elided_label import _ElidedLabel
-from app.widgets.inline_disclosure import DisclosureMotion, InlinePanelHeader
-from app.widgets.status_dot import StatusDot
+from app.plugins.sdk import (
+    BorderRadius,
+    Colors,
+    DisclosureMotion,
+    ElidedLabel,
+    InlinePanelHeader,
+    LoopTimer,
+    RotatingIcon,
+    StatusDot,
+    font_size_css,
+    get_font_family_css,
+    is_light_theme,
+)
 
 
 class InlineTodoPanel(QWidget):
@@ -251,9 +257,9 @@ class InlineTodoPanel(QWidget):
         mark, _color = self._STATUS_META.get(status, self._STATUS_META["pending"])
         if status == "in_progress":
             # 进行中：子智能体运行中同款旋转 SVG 图标（QPainter 原地旋转，无抖动）
-            mark_widget: QWidget = _RotatingIcon(":/icons/执行中.svg", size=16, parent=frame)
+            mark_widget: QWidget = RotatingIcon(":/icons/执行中.svg", size=16, parent=frame)
             # 浅色主题叠加半透明黑色，避免亮背景下图标不可见（与子智能体悬浮框一致）
-            mark_widget.set_tint("#88000000" if _is_current_theme_light() else None)
+            mark_widget.set_tint("#88000000" if is_light_theme() else None)
             # _RotatingIcon 无自驱动定时器，条目自带循环驱动。用 LoopTimer 门控：
             # 条目不可见（面板折叠 / 卡片离屏）或系统「减少动态效果」时自动跳过
             # 回调，不再在隐藏状态下空转重绘 SVG。80ms/32° 与子智能体悬浮框
@@ -284,7 +290,7 @@ class InlineTodoPanel(QWidget):
             layout.setAlignment(dot, Qt.AlignVCenter)
 
         # 单行省略（_ElidedLabel 随宽度自动重算）：任务清单的价值是看进度而非读全文
-        content_label = _ElidedLabel(content, frame)
+        content_label = ElidedLabel(content, frame)
         content_label.setObjectName("taskContent")
         # 单一 tooltip：优先级 + 全文合一（优先级设 frame、全文设 label 会先后弹两个气泡）
         content_label.setToolTip(f"优先级：{self._PRI_LABELS.get(priority, '中')}\n{content}")
