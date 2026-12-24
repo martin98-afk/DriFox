@@ -38,7 +38,11 @@ def _num(value: Any) -> Optional[float]:
 
 
 def _clamp_pct(value: float) -> int:
-    return max(0, min(100, int(round(value))))
+    if value <= 0:
+        return 0
+    if value >= 100:
+        return 100
+    return int(value + 0.5)  # 四舍五入（round() 是银行家舍入，12.5 → 12）
 
 
 def _iso_reset_sec(value: Any) -> int:

@@ -52,5 +52,7 @@ def register(registry):
             models_dev_id="minimax",
             family="minimax_intl",
             coding_plan_fetcher=lambda config: _usage().fetch_minimax_coding_plan(config),
+            # 按量 API 型：显式声明分组，避免被「有 coding_plan_fetcher → Coding Plan」判据挪组
+            capabilities={"list_group": "API"},
         )
     )
