@@ -10768,6 +10768,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             tmw = TabManagerWindow.get_instance()
             if tmw is not None and enter_sid:
                 tmw._bind_session(enter_sid)
+            if enter_sid:
+                self._ensure_team_session_start_hooks()
             # 当前已在该会话时 _bind_session 不会重载：显式补同步团队标记
             if (
                 enter_sid
@@ -19176,7 +19178,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         before = len(getattr(session, "messages", None) or [])
         try:
-            backend.trigger_session_event("startup", only_matchers={"#team_member"})
+            hook_mgr = getattr(backend, "hook_manager", None) or getattr(backend, "_hook_manager", None)
+            build_ctx = getattr(backend, "_build_session_context", None)
+            if hook_mgr is None or not callable(build_ctx):
+                return False
+            ctx = build_ctx("startup", sid)
+            results = hook_mgr.trigger_event(
+                "SessionStart",
+                context=ctx,
+                current_message="",
+                trigger_async=False,
+                only_matchers={"#team_member"},
+            )
+            from app.core.conversation.backend import _inject_hook_to_session
+
+            for r in results:
+                if r.success and r.output:
+                    _inject_hook_to_session(session, "SessionStart", r.output, r.status_message)
         except Exception:
             logger.exception("[TeamHooks] 补触发团队 SessionStart hook 失败")
             return False
@@ -22709,6 +22727,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # （仅 _team_run_id 非空才传团队字段）会把团队会话当成普通会话保存，
             # 团队元数据被清空 → 会话从团队分组消失 / 恢复时漏成员。
             self._sync_team_markers_from_record(session_record)
+            self._ensure_team_session_start_hooks(restored)
             # 自动切换到该会话关联的 worktree（规则内聚在 WorktreeService.on_session_loaded）
             _wt_svc = self._worktree_service()
             if _wt_svc is not None:
