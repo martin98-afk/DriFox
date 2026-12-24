@@ -204,11 +204,11 @@ def _theme_preview_uri(entry: dict) -> str:
 
 
 class _HookListBridge(QObject):
-    """兼容 controller / 热重载对旧 HookListSettingCard 的调用
+    """能力管理页的 Hooks 逻辑层（原 HookListSettingCard 接口兼容垫片）
 
-    Hooks 页迁 Servo 后不再有 Qt 列表卡，但全局卡控制器与热重载路径仍按旧
-    接口调用（_hook_manager / _hooks_config_file / _refresh / _add_hook /
-    update_toggle_state）并连接四条信号；本垫片把这些调用转给网页区块。
+    Hooks 列表已迁 Servo 网页，能力管理页把本桥挂在 ``hookListCard`` 属性上；
+    全局卡控制器按原接口调用（_hook_manager / _hooks_config_file / _refresh /
+    _add_hook / update_toggle_state）并连接四条信号，本桥把这些调用转给网页区块。
     """
 
     showAddHookCard = pyqtSignal()
@@ -264,12 +264,12 @@ class _HookListBridge(QObject):
 
 
 class _McpListBridge(QObject):
-    """MCP 列表迁 Servo 后的逻辑层
+    """能力管理页的 MCP 逻辑层（原 MCPListSettingCard 接口兼容垫片）
 
-    保留原 MCPListSettingCard 对外接口（_get_servers/_refresh/
+    保留原列表卡对外接口（_get_servers/_refresh/
     refresh_connections/consume_hot_reload/_get_pm/_refresh_if_visible），
-    全局卡控制器与热重载路径照旧调用；视图操作改为网页增量更新（call_js），
-    编辑仍走 MCPEditCard（showAddCard/showEditCard 信号）。
+    能力管理页把本桥挂在 ``mcpListCard`` 属性上、全局卡控制器照旧调用；视图
+    操作改为网页增量更新（call_js），编辑仍走 MCPEditCard（showAddCard/showEditCard 信号）。
     """
 
     showAddCard = pyqtSignal()
@@ -2374,18 +2374,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     }
     closed = pyqtSignal()
     configChanged = pyqtSignal()
-    # MCP 页懒态信号转发（#35）：主卡构造期 mcpListCard=None（MCP 页懒构造），
-    # controller（ensure_settings_popup）接线时连主卡信号永存在；卡片在
-    # _build_mcp_page 构建时把自身信号转发到主卡信号——懒态不炸 + 进页后信号链通
-    showAddCard = pyqtSignal()
-    showEditCard = pyqtSignal(str, dict)
-    # Hooks 页懒态信号转发（#39b）：hookListCard 同为懒构造，controller 的
-    # 四条接线（添加/编辑/变更/单项开关）全部改连主卡转发信号；卡片在
-    # _build_hooks_page 构建时把自身信号转发到主卡信号
-    showAddHookCard = pyqtSignal()
-    showEditHookCard = pyqtSignal(str, dict)
-    hooksChanged = pyqtSignal()
-    hookToggled = pyqtSignal(str, bool)
     # 离开供应商页/重新显示设置卡时通知控制器清理页内视图
     providerInlineLeaveRequested = pyqtSignal()
     # 表单内点返回：按来源回到供应商墙或列表
@@ -2530,28 +2518,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             loaded.connect(self._on_provider_web_loaded)
         self.modelCatalogRefreshDone.connect(self._on_model_catalog_refreshed)
         provider_layout.addStretch(1)
-
-        # ════ Hooks 页 ════
-        # [PERF L3/#34] Hooks 页整体下沉懒构造（同 MCP 页模式）：hook_setting_card
-        # 模块首次加载 + 列表构造实测 ~400ms，随主卡构造启动纯属浪费（用户可能
-        # 整场会话不进 Hooks 页）。首次进页时才构建；列表本体已迁 Servo，
-        # hookListCard 仅为旧接口兼容层（_HookListBridge）。
-        self.hookListCard = None
-
-        # ════ MCP 页 ════
-        # [PERF L3] MCP 页整体下沉懒构造：mcp_setting_card 顶层 import app.tools.mcp_tools
-        # = mcp SDK 全家桶（plan #29 实测 cum 598.9ms，含 mcp-eventloop 常驻线程），
-        # 随主卡构造启动纯属浪费。改首次进入 MCP 页时才构建（_ensure_page_ready），
-        # ConfigSync/mcp-eventloop 等常驻资源同步推迟到进入页后。
-        self.mcpListCard = None
-
-        # ════ LSP / 工具 / 智能体 / 上下文 四页：卡片下沉懒构造 ════
-        # 四张卡各自 2~6ms + 数十控件，用户可能整场不进这些页 → 首次进页才建
-        # （_ensure_page_ready → _build_*_page）。占位 None 让外部 getattr 探测安全。
-        self.lspListCard = None
-        self.pluginToolCard = None
-        self.pluginAgentCard = None
-        self.pluginContextCard = None
 
         # ════ 通用/渲染/安全中心/外观/更新 五页懒构造 ════
         # 首开设置卡只同步构建 provider + 插件类轻页（首屏必需或骨架轻量）；

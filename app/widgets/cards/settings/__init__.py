@@ -10,7 +10,6 @@ import typing as _typing
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "BaseSettingsCard": ("app.widgets.cards.settings.base_settings_card", "BaseSettingsCard"),
     "HookEditCard": ("app.widgets.cards.settings.hook_setting_card", "HookEditCard"),
-    "HookListSettingCard": ("app.widgets.cards.settings.hook_setting_card", "HookListSettingCard"),
     "SkillListSettingCard": ("app.widgets.cards.settings.list_setting_card", "SkillListSettingCard"),
     "LLMSettingsCard": ("app.widgets.cards.settings.llm_settings_card", "LLMSettingsCard"),
     "MCPEditCard": ("app.widgets.cards.settings.mcp_setting_card", "MCPEditCard"),
@@ -46,7 +45,6 @@ __all__ = [
     "LLMSettingsCard",
     "MCPEditCard",
     "HookEditCard",
-    "HookListSettingCard",
     "SkillListSettingCard",
     "ProviderListSettingCard",
     "ProviderEditCard",

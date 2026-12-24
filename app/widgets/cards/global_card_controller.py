@@ -258,34 +258,12 @@ class GlobalCardController:
             self._settings_popup.closed.connect(lambda: self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID))
             self._settings_popup.closed.connect(self._close_inline_provider_view)
 
-            # ★ 原实现在这里注入 HookManager 并全量重渲染一次（实测 ~0.7s，
-            # 其中 _refresh 内的 processEvents 会把构造期积压的事件一并泵走）。
-            # Hooks 页并非首屏，改为延迟到该页首次进入时做（LLMSettingsCard
-            # ._ensure_page_ready("hooks")），首开设置卡不再为它垫付。
-
             # 连接服务商添加/编辑信号：设置页内切换，不弹全局卡（对齐 codefox 一页式）
             self._settings_popup.llmProviderCard.showAddProviderCard.connect(self._show_provider_add_inline)
             self._settings_popup.llmProviderCard.showEditProviderCard.connect(self._show_provider_edit_inline)
             self._settings_popup.llmProviderCard.presetPicked.connect(self._inline_provider_wall_pick)
             self._settings_popup.providerInlineLeaveRequested.connect(self._close_inline_provider_view)
             self._settings_popup.providerInlineBackRequested.connect(self._provider_inline_back)
-            # 连接 Hook 添加/编辑信号（#39b）：hooks 页懒构造（主卡构造期
-            # hookListCard=None），改连主卡转发信号（永存在）；卡片在
-            # _build_hooks_page 构建时把自身信号转发到主卡——懒态不炸 + 进页后链路接通
-            self._settings_popup.showAddHookCard.connect(self._show_hook_add_card)
-            self._settings_popup.showEditHookCard.connect(self._show_hook_edit_card)
-            self._settings_popup.hooksChanged.connect(self._on_hook_toggled)
-            self._settings_popup.hookToggled.connect(self._on_hook_toggled_light)
-            # 连接 MCP 添加/编辑信号（#35）：MCP 页懒构造（主卡构造期 mcpListCard=None），
-            # 改连主卡转发信号（永存在）；卡片在 _build_mcp_page 构建时把自身信号
-            # 转发到主卡——懒态不炸 + 进 MCP 页后信号链接通（点「添加/编辑」可达）
-            self._settings_popup.showAddCard.connect(self._show_mcp_add_card)
-            self._settings_popup.showEditCard.connect(self._show_mcp_edit_card)
-            # 注意：MCP 服务器开关/增删改均在各操作点（MCPListSettingCard）内自行完成 UI
-            # 更新（开关=行级更新，增删改=局部 _refresh），此处不再把 serversChanged 接到
-            # _on_mcp_servers_toggled 做全量重建，否则开关 MCP 时整卡闪烁/列表重建。
-            # 跨窗口同步由 .mcp.json 热重载广播负责（见 main_widget HotReload 的 mcp 分支）。
-
             # 注册到 CardManager 与全局容器（system_card=True 仅做全局互斥，不隐藏输入区）
             mgr = self._card_manager
             mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "settings", self._settings_popup, system_card=True)
@@ -832,7 +810,7 @@ class GlobalCardController:
         if self._ability_owner() is not None:
             # [懒态守卫 #39b] hooks 页未进入时 hookListCard=None，此时编辑卡无
             # hook_manager 可用（HookEditCard 自带空管理器降级）
-            hook_card = self._ability_owner().hookListCard
+            hook_card = getattr(self._ability_owner(), "hookListCard", None)
             if hook_card is not None:
                 hm = hook_card._hook_manager
         self._hook_edit_popup = HookEditCard(parent=self._hook_edit_card, hook_manager=hm)
@@ -857,7 +835,7 @@ class GlobalCardController:
         hm = None
         if self._ability_owner() is not None:
             # [懒态守卫 #39b] 同添加编辑路径
-            hook_card = self._ability_owner().hookListCard
+            hook_card = getattr(self._ability_owner(), "hookListCard", None)
             if hook_card is not None:
                 hm = hook_card._hook_manager
         self._hook_edit_popup = HookEditCard(hook_data=hook_data, parent=self._hook_edit_card, hook_manager=hm)
@@ -878,7 +856,7 @@ class GlobalCardController:
 
         if self._ability_owner() is None:
             return
-        hook_card = self._ability_owner().hookListCard
+        hook_card = getattr(self._ability_owner(), "hookListCard", None)
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 编辑卡无从打开 → 残留回调安全早退
             self._close_edit_card("hook_edit")
@@ -1036,7 +1014,7 @@ class GlobalCardController:
         self._close_edit_card("mcp_edit")
         if self._ability_owner() is None:
             return
-        mcp_card = self._ability_owner().mcpListCard
+        mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：编辑卡只能从 MCP 页打开，懒态下本回调
             # 无从触发；防御时序（进页前收到残留回调）不炸
@@ -1063,7 +1041,7 @@ class GlobalCardController:
         self._close_edit_card("mcp_edit")
         if self._ability_owner() is None:
             return
-        mcp_card = self._ability_owner().mcpListCard
+        mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：同 _on_mcp_edit_saved
             return
@@ -1174,7 +1152,7 @@ class GlobalCardController:
         """Hook 开关/增删 → 刷新全局列表 + 各窗口后端重载"""
         if self._ability_owner() is None:
             return
-        hook_card = self._ability_owner().hookListCard
+        hook_card = getattr(self._ability_owner(), "hookListCard", None)
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 无列表可刷新，安全早退
             return
@@ -1194,7 +1172,7 @@ class GlobalCardController:
         """Hook 单项开关同步 → 仅更新全局列表 Switch 状态"""
         if self._ability_owner() is None:
             return
-        hook_card = self._ability_owner().hookListCard
+        hook_card = getattr(self._ability_owner(), "hookListCard", None)
         if hook_card is None:
             # [懒态守卫 #39b] hooks 页未进入 → 无 Switch 可同步，安全早退
             return

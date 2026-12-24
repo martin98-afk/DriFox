@@ -10,8 +10,7 @@
 1. MCPServerRow 的名称 QLabel 只设了 ``font-weight: 600``，没设 color，
    而它是纯 QLabel（不是 qfw 的 FluentLabelBase 子类），拿不到
    ``FluentLabelBase { color: ... }`` 的主题 QSS，只能吃 palette 默认黑字。
-   分组标题同理：内联 QSS 由 ``isDarkTheme()`` 分支生成，但
-   ``MCPListSettingCard.refresh_style`` 只刷了行内描述，没重设标题。
+   分组标题旧列表卡（MCPListSettingCard）已随能力管理迁 Servo 移除。
 2. ``FileMentionObject._icon_cache`` 缓存的是 ``FluentIcon.icon()`` 的返回值，
    该调用在当刻就按主题解析成具体 SVG 资源（``X_black.svg`` / ``X_white.svg``），
    缓存后主题切换仍取旧色。改用 ``qicon()``（包 FluentIconEngine，每次绘制
@@ -69,69 +68,6 @@ class TestMcpRowNameColor:
         qss = row._name_label.styleSheet()
         assert Colors.TEXT_PRIMARY in qss
         assert "#123456" not in qss
-
-
-# ═══════════════════════════════════════════════════
-# 2. MCP 分组标题
-# ═══════════════════════════════════════════════════
-
-
-def _make_list_card():
-    """用 __new__ 绕过重量级 __init__，只补 refresh_style 用到的 Python 侧状态"""
-    from unittest.mock import MagicMock
-
-    from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
-
-    card = MCPListSettingCard.__new__(MCPListSettingCard)
-    card._group_headers = []
-    card._server_rows = {}
-    return card
-
-
-class TestMcpGroupHeaderRefresh:
-    def test_refresh_style_rewrites_group_headers(self):
-        """分组标题是内联 QSS（底色由深浅主题分支决定），必须随主题重设"""
-        from unittest.mock import MagicMock
-
-        card = _make_list_card()
-        header = MagicMock()
-        card._group_headers = [header]
-
-        card.refresh_style()
-
-        header.setStyleSheet.assert_called_once()
-        qss = header.setStyleSheet.call_args[0][0]
-        # 必须带底色与文字色（旧实现在构造期求值后永不更新）
-        assert "background-color" in qss
-        assert "color" in qss
-
-    def test_destroyed_header_does_not_break_loop(self):
-        """已销毁的标题只跳过自己，后续行照常刷新"""
-        from unittest.mock import MagicMock
-
-        card = _make_list_card()
-        dead = MagicMock()
-        dead.setStyleSheet.side_effect = RuntimeError("wrapped C/C++ object has been deleted")
-        card._group_headers = [dead]
-        row = MagicMock()
-        card._server_rows = {"srv": row}
-
-        card.refresh_style()
-
-        row.refresh_style.assert_called_once()
-
-    def test_group_headers_cleared_on_rebuild(self):
-        """列表重建时旧标题引用必须清空，否则会向已 deleteLater 的对象写样式"""
-        from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
-
-        src = MCPListSettingCard._refresh.__doc__ or ""
-        assert "刷新服务器列表" in src or src == ""
-        # 行为验证：重建后 _group_headers 只保留新标题（通过源码结构保证）
-        import inspect
-
-        body = inspect.getsource(MCPListSettingCard._refresh)
-        assert "_group_headers.clear()" in body
-        assert "_group_headers.append(header)" in body
 
 
 # ═══════════════════════════════════════════════════

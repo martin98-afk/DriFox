@@ -194,10 +194,13 @@ class UIEngine(BaseEngine):
 
     def cancel_streaming(self):
         self._invalidate_request()
+        # cancel_worker 会摘除 _current_worker，先落一次本轮缓存统计再取消
+        self._save_cache_stats()
         super().cancel_streaming()
 
     def stop(self, timeout_ms: Optional[int] = None) -> List[Dict]:
         self._invalidate_request()
+        self._save_cache_stats()
         return super().stop(timeout_ms)
 
     def cleanup(self):
@@ -1191,7 +1194,7 @@ class UIEngine(BaseEngine):
         self.cleanup()
 
     def _save_cache_stats(self):
-        """保存 Worker 的缓存统计到 Backend（Worker 被清理后仍可访问）"""
+        """保存 Worker 的缓存统计到 Backend（Worker 被清理后仍可访问；按会话归属隔离）"""
         from loguru import logger
 
         worker = getattr(self._conversation_executor, "_current_worker", None)
@@ -1207,16 +1210,36 @@ class UIEngine(BaseEngine):
                         stats_dict = stats
                     else:
                         stats_dict = stats.to_dict()
+                    if not isinstance(stats_dict, dict):
+                        logger.debug("[_save_cache_stats] stats_dict is not dict")
+                        return
                     hit_rate = stats_dict.get("hit_rate", 0.0)
                     cache_read = stats_dict.get("cache_read_tokens", 0)
                     logger.debug(f"[_save_cache_stats] hit_rate={hit_rate}, read={cache_read}")
-                    self._backend.set_last_cache_stats(stats_dict)
+                    session_id = self._cache_stats_session_id(worker)
+                    if session_id:
+                        self._backend.set_last_cache_stats(stats_dict, session_id)
+                    else:
+                        self._backend.set_last_cache_stats(stats_dict)
                 else:
                     logger.debug("[_save_cache_stats] stats is None")
             else:
                 logger.debug("[_save_cache_stats] worker has no get_cache_stats")
         except Exception as e:
             logger.debug(f"[_save_cache_stats] Error: {e}")
+
+    def _cache_stats_session_id(self, worker=None) -> str:
+        """统计归属的会话 id：worker 自身携带优先，回退引擎当前会话。"""
+        sid = getattr(worker, "session_id", "") if worker is not None else ""
+        if isinstance(sid, str) and sid:
+            return sid
+        try:
+            getter = getattr(self, "get_current_session", None)
+            session = getter() if callable(getter) else None
+            sid = getattr(session, "session_id", "") if session is not None else ""
+            return sid if isinstance(sid, str) else ""
+        except Exception:
+            return ""
 
     def _trigger_post_assistant_message(self, error: str):
         """在错误发起的会话中触发 PostAssistantMessage hook。"""
@@ -1264,6 +1287,12 @@ class UIEngine(BaseEngine):
         ).start()
 
     def _on_error(self, error: str):
+        # 错误结束不经过 _on_worker_finished：worker 被清理前先落一次缓存统计，
+        # 否则报错/中止时本轮 usage 丢失。
+        try:
+            self._save_cache_stats()
+        except Exception:
+            logger.debug("[ChatEngine] 错误路径缓存统计保存失败")
         try:
             self._trigger_post_assistant_message(error)
         except Exception:

@@ -356,6 +356,10 @@ class ChatBackend(QObject):
         self._session_engine_factory: Optional[Callable] = None
         # UI 会话绑定（P2b UI 接入）：当前绑定 UI 的会话 id（切走 = 无头继续流）
         self._ui_session_id: str = ""
+        # 每会话最近一次缓存命中统计（Worker 清理后仍可回看；切会话不串台）
+        self._last_cache_stats_by_session: Dict[str, Dict] = {}
+        # 旧窗口级单槽：仅作无会话上下文调用方的兼容兜底
+        self._last_cache_stats: Optional[Dict] = None
         # UI 回调（trace 包装后的原始回调），按 _ui_session_id 动态分发给当前 UI 绑定会话
         self._ui_callbacks_wrapped: Dict[str, Callable] = {}
         # 窗口当前 agent（新绑定的会话引擎建好后同步，避免每会话引擎丢失窗口 agent 选择）
@@ -2637,6 +2641,8 @@ class ChatBackend(QObject):
             except Exception:
                 pass
         self._ui_session_id = ""
+        getattr(self, "_last_cache_stats_by_session", {}).clear()
+        self._last_cache_stats = None
         if self._service is not None:
             try:
                 self._service.remove_release_hook(self._on_service_release_runtime)
@@ -2705,12 +2711,24 @@ class ChatBackend(QObject):
             return self._chat_engine.get_current_worker()
         return None
 
-    def get_last_cache_stats(self) -> Optional[Dict]:
-        """获取最后一次的缓存统计（Worker 被清理后仍可访问）"""
+    def get_last_cache_stats(self, session_id: Optional[str] = None) -> Optional[Dict]:
+        """获取指定会话（缺省为当前 UI 绑定会话）最后一次的缓存统计（Worker 被清理后仍可访问）"""
+        store = getattr(self, "_last_cache_stats_by_session", None)
+        sid = str(session_id or getattr(self, "_ui_session_id", "") or "")
+        if isinstance(store, dict) and sid and sid in store:
+            return store.get(sid)
+        if sid:
+            return None
         return getattr(self, "_last_cache_stats", None)
 
-    def set_last_cache_stats(self, stats: Dict):
-        """保存最后一次的缓存统计"""
+    def set_last_cache_stats(self, stats: Dict, session_id: Optional[str] = None):
+        """保存指定会话（缺省为当前 UI 绑定会话）的缓存统计"""
+        store = getattr(self, "_last_cache_stats_by_session", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._last_cache_stats_by_session = store
+        sid = str(session_id or getattr(self, "_ui_session_id", "") or "")
+        store[sid] = stats
         self._last_cache_stats = stats
 
     def get_context_usage_snapshot(

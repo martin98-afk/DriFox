@@ -42,14 +42,14 @@ def _qapp():
 
 
 def _make_mcp_card():
-    """构造最小可用的 MCPListSettingCard（绕过重量级 __init__）
+    """构造最小可用的 _McpListBridge（MCP 逻辑桥，绕过重量级 QObject 构造）
 
     使用 __new__ + 手动补属性，只保留被测方法用到的 Python 侧状态，
     不触碰 Qt C++ 层（因此不会因未初始化 QObject 而崩溃）。
     """
-    from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
+    from app.widgets.cards.settings.llm_settings_card import _McpListBridge
 
-    card = MCPListSettingCard.__new__(MCPListSettingCard)
+    card = _McpListBridge.__new__(_McpListBridge)
     # 信号用 mock 遮蔽（避免未初始化 QObject 上访问 pyqtSignal）
     card.serversChanged = MagicMock()
     card._server_rows = {}
@@ -153,19 +153,6 @@ class TestHotConnectResult:
         card._refresh_status_dots.assert_called_once()
 
 
-class TestRemoveServer:
-    """删除服务器：自行 _refresh 一次，不再重复 emit"""
-
-    def test_remove_refreshes_once_without_emit(self):
-        card = _make_mcp_card()
-
-        card._do_remove("srv1")
-
-        card._refresh.assert_called_once()
-        card.serversChanged.emit.assert_not_called()
-        card._get_pm().remove_mcp_server.assert_called_once_with("srv1")
-
-
 class TestGlobalCardController:
     """GlobalCardController 侧：_on_mcp_servers_toggled 不再全量刷新"""
 
@@ -190,26 +177,9 @@ class TestGlobalCardController:
         assert "serversChanged.connect" not in src
 
     def test_mcp_card_switch_paths_have_no_emit(self):
-        """开关路径源码中不再出现 serversChanged.emit
-
-        允许保留的 emit 仅存在于增删改路径（此处全部移除）。
-        """
+        """旧 MCP 列表卡已迁能力页（Servo 网页）：源码中不再存在 serversChanged 信号/emit"""
         repo_root = Path(__file__).resolve().parent.parent.parent
-        src = (repo_root / "app" / "widgets" / "cards" / "settings" / "mcp_setting_card.py").read_text(
+        src = (repo_root / "app" / "widgets" / "cards" / "settings" / "llm_settings_card.py").read_text(
             encoding="utf-8"
         )
-        # 防抖开关 / 全局开关 / 连接结果 三个方法体内不允许再 emit
-        import ast
-
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ClassDef) or node.name != "MCPListSettingCard":
-                continue
-            for method in node.body:
-                if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    continue
-                if method.name in ("_do_debounced_switch", "_do_debounced_global_switch", "_on_hot_connect_result"):
-                    method_src = ast.get_source_segment(src, method) or ""
-                    assert "serversChanged.emit" not in method_src, (
-                        f"{method.name} 不应 emit serversChanged（会触发全量重建）"
-                    )
+        assert "serversChanged" not in src

@@ -95,6 +95,9 @@ def test_ensure_settings_popup_no_duplicate_on_reentry(qtbot, monkeypatch):
             self.showEditHookCard = _SignalStub()
             self.hooksChanged = _SignalStub()
             self.hookToggled = _SignalStub()
+            self.providerInlineLeaveRequested = _SignalStub()
+            self.providerInlineBackRequested = _SignalStub()
+            self.modelCatalogRefreshDone = _SignalStub()
 
         def setVisible(self, v):
             pass
@@ -160,6 +163,9 @@ def test_ensure_settings_popup_reentry_after_build_is_noop(qtbot, monkeypatch):
             self.showEditHookCard = _SignalStub()
             self.hooksChanged = _SignalStub()
             self.hookToggled = _SignalStub()
+            self.providerInlineLeaveRequested = _SignalStub()
+            self.providerInlineBackRequested = _SignalStub()
+            self.modelCatalogRefreshDone = _SignalStub()
         def setVisible(self, v):
             pass
 

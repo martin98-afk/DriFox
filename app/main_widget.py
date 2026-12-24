@@ -3636,29 +3636,68 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         （worker 已清理）。⚠️ 不能倒过来：backend 里存的是上一轮对话的旧快照，
         worker 活着时优先读它会工具循环期间永远显示旧值（不及时 Bug）。
         """
-        ring = getattr(self, "context_usage_ring", None)
+        ring = self.__dict__.get("context_usage_ring")
         if not ring:
             return
 
-        stats_dict = None
-        worker = self.backend.get_current_worker()
-        if worker:
+        # 统计按会话隔离：取当前显示会话的 id，切会话后只读该会话的数据
+        sid = ""
+        sm = self.__dict__.get("session_manager")
+        if sm is not None:
             try:
-                raw = worker.get_cache_stats()
-                if hasattr(raw, "to_dict"):
-                    stats_dict = raw.to_dict()
-                elif isinstance(raw, dict):
-                    stats_dict = raw
+                session = sm.get_current_session()
             except Exception:
-                pass
-            # worker 刚建还没收到 usage 时（requests=0），不覆盖上一轮的旧值
-            if not stats_dict or stats_dict.get("requests", 0) == 0:
-                stats_dict = None
+                session = None
+            session_sid = getattr(session, "session_id", "") if session is not None else ""
+            if isinstance(session_sid, str):
+                sid = session_sid
 
-        if not stats_dict:
-            stats_dict = self.backend.get_last_cache_stats()
+        backend = self.__dict__.get("backend")
+        stats_dict = None
+        if sid and backend is not None:
+            worker = None
+            try:
+                worker = backend.get_current_worker()
+            except Exception:
+                worker = None
+            if worker:
+                try:
+                    raw = worker.get_cache_stats()
+                    if isinstance(raw, dict):
+                        stats_dict = raw
+                    elif hasattr(raw, "to_dict"):
+                        converted = raw.to_dict()
+                        if isinstance(converted, dict):
+                            stats_dict = converted
+                except Exception:
+                    stats_dict = None
+                worker_sid = getattr(worker, "session_id", "")
+                if isinstance(worker_sid, str) and worker_sid and worker_sid != sid:
+                    stats_dict = None
+                # worker 刚建还没收到 usage 时（requests=0），不覆盖上一轮的旧值
+                if stats_dict is not None and stats_dict.get("requests", 0) == 0:
+                    stats_dict = None
 
-        if not stats_dict:
+            if stats_dict is None:
+                try:
+                    stats_dict = backend.get_last_cache_stats(sid)
+                except TypeError:
+                    # 兼容未带 session_id 参数的旧 backend 桩
+                    try:
+                        stats_dict = backend.get_last_cache_stats()
+                    except Exception:
+                        stats_dict = None
+                except Exception:
+                    stats_dict = None
+                if isinstance(stats_dict, dict) and stats_dict.get("requests", 0) == 0:
+                    stats_dict = None
+
+        if not isinstance(stats_dict, dict) or not stats_dict:
+            # 无数据时也要归零：切到没有缓存记录的会话时，不能让上一个会话的水填/tooltip 残留
+            try:
+                ring.set_cache_stats()
+            except Exception as e:
+                logger.debug(f"[CacheStats] Failed to reset: {e}")
             return
 
         try:
@@ -9351,6 +9390,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 card = getattr(self, "_current_assistant_card", None)
                 if card and not _is_sip_deleted(card) and used_for_display > 0:
                     card.set_meta_info(token_usage={"total": used_for_display})
+            self._refresh_cache_stats()
         # 合并等待中的刷新，立即补算最新值。
         if getattr(self, "_ctx_usage_pending", False):
             self._ctx_usage_pending = False
@@ -12161,28 +12201,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 pass
             _mark("工作台调度/全局热键")
 
-        # Hooks 变更：刷新 hook 设置卡片（settings popup 全局单例 → 只刷一次）
-        if result.get("hooks"):
-            for win in list(window_registry.alive_window_instances()):
-                if not OpenAIChatToolWindow._win_alive(win):
-                    continue
-                try:
-                    if not hasattr(win, "_settings_popup") or not win._settings_popup:
-                        continue
-                    card = getattr(win._settings_popup, "hookListCard", None)
-                    if card is None:
-                        # 懒态守卫（#40）：hooks 页未进入时卡片未构建，跳过本窗口，
-                        # 不靠 except AttributeError 吞错（异常兜底只留给窗口销毁竞态）
-                        continue
-                    if card._hook_manager:
-                        card._hook_manager.reload_global_hooks(str(card._hooks_config_file))
-                    card._refresh(reload=True)
-                    break
-                except RuntimeError:
-                    # 多窗口竞态：窗口已被销毁
-                    pass
-            logger.debug("[HotReload] hooks card refreshed")
-
         # 主题变更：刷新主题下拉列表（settings popup 全局单例，只刷一次）
         if result.get("themes"):
             for win in list(window_registry.alive_window_instances()):
@@ -12196,91 +12214,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except (RuntimeError, AttributeError):
                     pass
             logger.debug("[HotReload] settings theme dropdown refreshed")
-
-        # MCP 配置变更：刷新全局 MCP 服务器列表
-        # 注意：settings popup 是全局唯一共享卡片（所有窗口通过 property 访问同一实例），
-        # 且 consume_hot_reload() 的抑制标记是单次消费——若遍历窗口时每个窗口都消费/刷新，
-        # 多窗口下第一个窗口消费掉自触发标记后，其余窗口会重复全量重建列表。
-        # 因此整轮广播只处理一次：自触发（开关操作）→ consume 返回 True → 跳过刷新；
-        # 外部修改 .mcp.json 或插件被热重载 → consume 返回 False → 执行一次 _refresh()。
-        #
-        # 关键修复（2026-08）：PluginManager.rescan_plugin 在【每次】插件热重载时都会失效
-        # MCP 服务器缓存（invalidate_mcp_cache），但触发热重载的未必是 .mcp.json（例如插件
-        # Python 代码变更会被归类到其它 component），此时 result['mcp'] 为 False，下方列表行
-        # （仅由 _refresh() 重建）便残留旧数据；而 x/x 计数由 3s 定时器读取新缓存会自动更新，
-        # 于是出现「计数已更新、列表未更新」的现象。故只要发生了插件重载（任一组件标志为真）
-        # 就刷新一次 MCP 列表。
-        _mcp_reload = bool(result.get("mcp")) or any(
-            result.get(k) for k in ("agents", "commands", "themes", "skills", "lsp", "ui")
-        )
-        if _mcp_reload:
-            mcp_card = None
-            for win in list(window_registry.alive_window_instances()):
-                if not OpenAIChatToolWindow._win_alive(win):
-                    continue
-                try:
-                    if not hasattr(win, "_settings_popup") or not win._settings_popup:
-                        continue
-                    mcp_card = getattr(win._settings_popup, "mcpListCard", None)
-                    if mcp_card is None:
-                        # 懒态守卫（#40）：MCP 页未进入时卡片未构建，跳过本窗口
-                        continue
-                    # 自触发（开关操作）→ consume 返回 True → 跳过刷新（避免整卡闪烁）；
-                    # 外部修改 .mcp.json / 插件被热重载 / 插件被删除 → consume 返回 False → 刷新一次。
-                    if mcp_card.consume_hot_reload():
-                        logger.debug("[HotReload] MCP server list: suppress self-triggered refresh")
-                    else:
-                        # 强制失效 MCP 缓存（rescan 已失效，此处兜底），确保 _refresh 读到最新列表
-                        try:
-                            mcp_card._get_pm().invalidate_mcp_cache()
-                        except Exception:
-                            pass
-                        # 置脏入口：面板未打开/卡片折叠时只置脏，showEvent/展开时补刷
-                        # （_refresh 全量重建逐行 500ms+，热重载开发期高频，watchdog 实测 61 次阻塞）
-                        mcp_card._refresh_if_visible()
-                        # 补连新增/未连接的已启用服务器：
-                        # 热重载路径只刷新列表 + 断开孤儿连接（disconnect_missing），
-                        # 从不主动连接新出现的服务器——而唯一连接入口 _init_mcp_connections
-                        # 只在启动时跑一次。导致插件热重载安装（带 .mcp.json）后，
-                        # 配置显示开启但 MCP 实际未启动。refresh_connections 幂等：
-                        # 已连接的跳过、全局开关关闭时跳过。
-                        mcp_card.refresh_connections()
-                        logger.debug("[HotReload] MCP server list refreshed")
-                    break
-                except (RuntimeError, AttributeError):
-                    # 多窗口竞态：窗口已被销毁
-                    pass
-            # 插件删除 / 服务器移除 / 禁用后，断开已不在启用列表中的运行连接（避免子进程残留）。
-            # 后端删除分支已置 result['mcp']=True（若插件含 MCP 组件），可触发到此分支。
-            if mcp_card is not None:
-                try:
-                    pm = mcp_card._get_pm()
-                    # 直接以 PluginManager 取最新启用列表（不依赖卡片存活），断开孤儿连接
-                    pm.invalidate_mcp_cache()
-                    servers = pm.get_mcp_servers()
-                    valid_names = {s.get("name", "") for s in servers if s.get("enabled", True)}
-                    mgr = mcp_card._get_mcp_manager()
-                    mgr.disconnect_missing(valid_names)
-                except Exception as e:
-                    logger.debug(f"[HotReload] MCP 断开失效连接失败: {e}")
-
-        # LSP 配置变更：刷新 LSP 状态列表（settings popup 全局单例 → 只刷一次）
-        if result.get("lsp"):
-            for win in list(window_registry.alive_window_instances()):
-                if not OpenAIChatToolWindow._win_alive(win):
-                    continue
-                try:
-                    if not hasattr(win, "_settings_popup") or not win._settings_popup:
-                        continue
-                    if not hasattr(win._settings_popup, "lspListCard"):
-                        continue
-                    card = win._settings_popup.lspListCard
-                    if hasattr(card, "_rebuild"):
-                        card._rebuild()
-                    break
-                except (RuntimeError, AttributeError):
-                    pass
-            logger.debug("[HotReload] LSP server list refreshed")
 
         _mark("设置卡族")
         # 服务商变更：刷新添加服务商卡片墙（provider 插件热装/卸载后注册表
@@ -13559,6 +13492,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # _push_workbench_updates 自带活跃窗口隔离（非活跃窗口跳过）与
             # 面板不可见零开销（refresh_workbench 首行 return），可安全调用。
             self._push_workbench_updates()
+            self._refresh_cache_stats()
             return
 
         if self.__dict__.get("_displayed_session_id") not in (None, session.session_id):
@@ -13607,6 +13541,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.backend.bind_ui_session(session.session_id, session)
         except Exception as exc:  # noqa: BLE001 - 绑定失败不拦会话显示
             logger.warning(f"[UnifiedSession] 绑定 UI 会话失败: {exc}")
+        # 会话切换后同步刷新缓存命中统计（按会话隔离，无数据归零，防串台/残留）
+        self._refresh_cache_stats()
         # 会话级角色同步（引擎已就绪）：团队会话按会话 metadata.agent；
         # 普通会话消费引擎未就绪期的暂存切换（_pending_agent_switch）。
         try:
@@ -26492,7 +26428,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._save_current_session_to_history()
 
         current_title = self.title_edit.text() if self.title_edit else "对话"
-        self._notify_if_inactive(f"{current_title} - 错误", error[:100])
+        self._refresh_cache_stats()
+        self._update_node_preview()
 
         self._update_node_preview()
 
@@ -26528,6 +26465,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session.last_api_prompt_tokens = token_count
         session.last_api_message_count = len(session.messages)
         session.last_api_prompt_from_usage = from_api
+        # usage 已到达：同步刷新缓存命中，不等到工具结果或整轮结束
+        self._refresh_cache_stats()
         ring = getattr(self, "context_usage_ring", None)
         if not ring or limit <= 0:
             return
@@ -30190,10 +30129,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             duration=2000,
             parent=TabManagerWindow.get_instance() or self.window(),
         )
-        self._focus_input_if_active()
-
         # ⚠️ 立即更新时间线节点（即使后台 finalize 还未完成）
         self._update_node_preview()
+        self._refresh_cache_stats()
 
         # 🆕 手动停止时同步团队邮件状态
         self._sync_team_mail_on_stop()
@@ -30426,6 +30364,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._stop_elapsed = None
 
         self._update_node_preview()
+        self._refresh_cache_stats()
 
         # 繁忙时插话：停止时未消费的插话消息回填输入框，不丢失
         try:

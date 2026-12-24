@@ -27,7 +27,7 @@ from app.core.tools.mcp_lsp_safety import (
     is_pending_confirm_by_key,
 )
 from app.tools.mcp_tools import _resolve_stdio_command
-from app.widgets.cards.settings.mcp_setting_card import MCPListSettingCard
+from app.widgets.cards.settings.llm_settings_card import _McpListBridge
 
 
 @pytest.fixture(autouse=True)
@@ -59,8 +59,8 @@ class _FakeMgr:
 
 
 def _make_card(enabled=True, servers=None):
-    """构造不初始化 Qt 的 MCPListSettingCard（与 test_mcp_hot_reload_connect 同手法）"""
-    card = MCPListSettingCard.__new__(MCPListSettingCard)
+    """构造不初始化 Qt 的 MCP 逻辑桥 _McpListBridge（与 test_mcp_hot_reload_connect 同手法）"""
+    card = _McpListBridge.__new__(_McpListBridge)
     card.cfg = _FakeCfg(enabled)
     card._get_servers = lambda: list(servers or [])
     card._get_mcp_manager = lambda: _FakeMgr([])
