@@ -1,4 +1,13 @@
-"""真实消息卡片内的任务折叠：验证中间帧、反向、动态增行与减少动效。"""
+"""真实消息卡片内的任务折叠：验证中间帧、反向、动态增行与减少动效。
+
+任务列表面板现由 system-core 插件提供（``plugins/system-core/ui/todo_panel.py``），
+经通用内嵌面板槽位挂载；本测试直接按槽位契约把面板挂到卡片上，验证折叠动画
+与卡片高度的联动。
+"""
+
+import importlib.util
+from pathlib import Path
+
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
@@ -11,6 +20,27 @@ def _todos(n):
     return [{"content": f"测试任务 {i}", "status": "pending"} for i in range(n)]
 
 
+def _load_todo_panel_cls():
+    path = Path(__file__).resolve().parents[2] / "plugins" / "system-core" / "ui" / "todo_panel.py"
+    spec = importlib.util.spec_from_file_location("_test_system_core_todo_panel_disclosure", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.InlineTodoPanel
+
+
+def _attach_panel(card):
+    """按通用内嵌面板槽位契约把任务看板挂到卡片（等价插件注册后的 ensure）"""
+    panel = _load_todo_panel_cls()(card._assistant_bubble)
+    panel.heightChanged.connect(lambda _pid="todo": card._on_inline_panel_height_changed(_pid))
+    bubble_lay = card._assistant_bubble.layout()
+    if bubble_lay is not None:
+        bubble_lay.insertWidget(1, panel)
+        card._inline_panel_host = bubble_lay
+    card._inline_panels["todo"] = panel
+    card._inline_panel_height_cache.setdefault("todo", 0)
+    return panel
+
+
 def test_real_card_disclosure_frames_and_reversal(qapp, monkeypatch):
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     host = QWidget()
@@ -21,9 +51,9 @@ def test_real_card_disclosure_frames_and_reversal(qapp, monkeypatch):
     host.resize(640, 720)
     host.show()
     try:
-        card.update_todo_list(_todos(6))
+        panel = _attach_panel(card)
+        panel.update_todos(_todos(6))
         QTest.qWait(20)
-        panel = card._todo_panel
         collapsed = card.height()
         QTest.keyClick(panel._collapse_btn, Qt.Key_Return)
         QTest.qWait(65)
@@ -37,7 +67,7 @@ def test_real_card_disclosure_frames_and_reversal(qapp, monkeypatch):
         assert card.height() == collapsed
         panel._collapse_btn.click()
         QTest.qWait(50)
-        card.update_todo_list(_todos(10))
+        panel.update_todos(_todos(10))
         QTest.qWait(Animations.ENTER_MS + 80)
         assert card.height() > mid
         assert panel._list_wrap.height() >= panel._list_wrap.sizeHint().height()

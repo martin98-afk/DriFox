@@ -1117,8 +1117,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     _tool_call_depth: int = 0
     _pending_tool_calls: int = 0
     _first_tool_result: bool = True
-    _latest_todos: Optional[list] = None  # 最近一次 todowrite 回传的任务列表（卡片内嵌看板数据源）
-    _todo_panel_card = None  # 当前挂载任务看板的卡片（迁移时旧卡卸载用）
     _question_floating_widget = None
     _question_tool_call_id = None
     # 权限审批浮动卡（懒创建；与提问卡解耦，走结构化决策回传）
@@ -1207,8 +1205,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     # 内置 function 命令 → 方法名（类级映射；实例 dict 只承载动态注册如 UI 插件命令）
     # 查找顺序：实例 dict（动态）→ 本类级表（getattr 解析）→ FunctionCommandHandlers 全局 → 硬编码
     _BUILTIN_COMMAND_HANDLER_NAMES: Dict[str, str] = {
-        # subagents 已迁 system-subagent 插件（handler 走 FunctionCommandHandlers 全局表）
-        "todos": "_handle_todos_command",
+        # subagents/todos 已迁插件（handler 走 FunctionCommandHandlers 全局表）
         "team": "_handle_team_command",
         "toggle-window": "_handle_toggle_window_command",
         "clear": "_handle_clear_command",
@@ -3581,9 +3578,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._visible_batch_start = 0
         self._visible_batch_end = 0
         self._virtual_scroll_timer.stop()
-        # 只重置会话状态，保留 tool_executor（分支后还需要执行工具）
-        if self.backend.tool_executor:
-            self.backend.reset_session_state()
         session = self.backend.create_session()
         # 深拷贝隔离：源会话后台流式会继续写入其消息 dict，浅拷贝会串改分支快照
         session.messages = copy.deepcopy(messages)
@@ -13494,10 +13488,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.node_preview.clear_nodes()
         # 新会话无用户消息，徽章应隐藏（clear_nodes 绕过了 _update_node_preview）
         self._update_history_questions_badge()
-        # 新会话重置任务列表快照（工具插件状态由 clear_todo_list 清理）
-        self._latest_todos = None
-        self._todo_panel_card = None
-        self.backend.clear_todo_list()
         self.backend.set_session_context(self._current_session_id)
         if self._question_floating_widget:
             self._question_floating_widget.clear()
@@ -13591,6 +13581,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 关键修复：同步 _current_session_id 与实际显示的会话
         self._current_session_id = session.session_id
+        # 切会话广播（统一显示出口）：插件按 session_id 投影自己的卡片面板（任务列表等）
+        try:
+            from app.core.infra.ui_event_bus import EV_SESSION_BOUND, UIEventBus
+
+            UIEventBus.get_instance().publish(
+                EV_SESSION_BOUND,
+                session_id=session.session_id,
+                prev_session_id=str(self.__dict__.get("_displayed_session_id") or ""),
+                window_id=str(self.__dict__.get("_window_id", "") or ""),
+            )
+        except Exception:  # noqa: BLE001 - 广播失败不拦会话显示
+            pass
         # 输入框草稿按会话隔离：切到本会话时恢复其缓存文本（无草稿清空）
         self._restore_input_draft_for_session(session.session_id)
         # 排队消息按会话归属：切会话后按新会话重建队列卡（条目/显隐都按当前会话过滤）
@@ -13641,8 +13643,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._scroll_to_bottom(sticky_ms=900)
             # 🐛 修复（工作台刷新不及时）：缓存恢复也是一次会话切换，同步刷新工作台
             self._push_workbench_updates()
-            # 任务看板归属最新卡片：缓存卡片重建后面板需重新挂载
-            QTimer.singleShot(0, lambda: self._sync_todo_panel())
             return
 
         # [A3-C] 方案 C：切回保留期未过期的会话 → 零重建恢复
@@ -13730,8 +13730,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 重拉工作台数据（_load_session_from_record / _create_new_session /
         # _switch_to_session_by_id 等所有加载路径都经过本方法，无需逐处补刷）
         self._push_workbench_updates()
-        # 任务看板：重建/懒渲染完成后再挂一次（列表数据是窗口级，不随会话变化）
-        QTimer.singleShot(0, lambda: self._sync_todo_panel())
 
     def enable_first_run_guide(self, fresh_install: bool):
         """仅启动首窗参与，在本机记住未完成或已跳过的指引。"""
@@ -17506,7 +17504,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._batch_placeholder_overhead = overheads
         self._clamp_visible_batch_window()
 
-    def _rebuild_batch_cards_from_layout(self) -> None:
+    def _rebuild_batch_cards_from_layout(self, removed_batches=None) -> None:
         """
         从 chat_layout 中存活卡片按顺序重建 _batch_cards。
 
@@ -17521,11 +17519,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         1. 重置 _batch_cards 为 len(_message_batch) 个 None
         2. 遍历 chat_layout 中所有存活的非 welcome MessageCard（按 layout 顺序）
         3. 按顺序分配到 _batch_cards，同步更新每个 card 的 _message_index
+
+        removed_batches：删除路径传入被删批次的旧下标。长会话只渲染尾部窗口
+        （前面批次既无卡也无占位）时，按布局顺序从 0 编号会把存活卡片整体错位
+        （_round_index 偏小 → 下次删除删错轮，2026-12-24）；提供该参数时改为
+        「旧槽位摘除 + 其余槽位原样前移」，未渲染槽位的 None 保持不变。
         """
         if self.__dict__.get("_history_drag_full"):
             self._reindex_history_layout()
             return
         new_len = len(self._message_batch)
+        if removed_batches:
+            removed = {int(idx) for idx in removed_batches if isinstance(idx, int)}
+            kept: List[Optional[List[MessageCard]]] = []
+            for old_idx, slot in enumerate(self._batch_cards):
+                if old_idx in removed:
+                    continue
+                kept.append(slot)
+            if len(kept) == new_len:
+                self._clear_batch_placeholders(remove_from_layout=True)
+                for new_idx in range(len(kept)):
+                    for card in kept[new_idx] or []:
+                        if not sip.isdeleted(card):
+                            card._message_index = new_idx
+                self._batch_cards = kept
+                self._clamp_visible_batch_window()
+                logger.debug(
+                    f"[Delete] _rebuild_batch_cards_from_layout: 精确移除 {len(removed)} 个批次槽位 → {new_len} slots"
+                )
+                return
         # 🛡️ 布局即将按存活卡片重建，占位必须一并摘掉：否则它们会留在
         # chat_layout 里占位，且与重建后的 _batch_cards 索引错位。
         self._clear_batch_placeholders(remove_from_layout=True)
@@ -18010,7 +18032,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 从 batch 中恢复元信息（耗时和 token）
                     self._restore_meta_from_batch(assistant_card, batch)
                     UIEventBus.get_instance().publish(
-                        "assistant_card.restored", host=self, card=assistant_card, messages=batch
+                        "assistant_card.restored",
+                        host=self,
+                        card=assistant_card,
+                        messages=batch,
+                        session_id=str(self.__dict__.get("_current_session_id", "") or ""),
                     )
                 if insert_index is not None and assistant_card:
                     insert_index += 1
@@ -19231,8 +19257,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 新切入会话只显示属于自己的排队（卡片按当前会话过滤）
         self._refresh_queue_card()
 
-        self.backend.reset_session_state()
-
         clear_session_token_caches(keep_text_estimates=True)
 
         # 通过 session_id 获取会话消息，确保即使列表顺序变化也能加载正确的会话
@@ -19632,8 +19656,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         card.retryRequested.connect(self._on_error_retry_requested)
 
         self._add_chat_widget(card, insert_index=insert_index)
-        # 新卡建好后任务看板随之迁移（挂在最新 assistant 卡片内）：
-        # _latest_todos 缓存由 todowrite 结果联动，此处按缓存重挂一次。
         # 🐛 这是流式输出期间最热的强制滚底点（`_append_assistant_message`）：
         # 每个工具轮次都会新建 assistant 卡片。此前无条件置底，用户上滚读历史时
         # 只要后台有工具回调就会被拽回。纳入统一守卫。
@@ -20733,9 +20755,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # === 抓取回退锚点（必须在删除前，删除后 widget 已从布局摘除）===
         # layout_index 记录被删区域在 chat_layout 中的起始位置，恢复时原位插回；
         # 旧实现恢复一律走全量重建，滚动位置和阅读锚点全部丢失。
+        # 轮次定位 session 优先：card._round_index 在虚拟滚动重排后会错位（2026-12-24）
+        round_index = self._resolve_card_round_index(card, session)
         entry = self._build_undo_entry(
             session=session,
-            round_index=card._round_index,
+            round_index=round_index,
             kind=KIND_DELETE_ROUND,
             layout_index=self._layout_index_of_card(card),
         )
@@ -20743,7 +20767,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         before_len = len(session.messages) if session else 0
 
         # 执行删除（卡片自身的可见性全部由 CardManager 驱动，无需再预清理状态）
-        self._delete_user_round(card)
+        self._delete_user_round(card, round_index=round_index)
 
         # 非流式场景：_on_finalize_complete 不会运行，手动清除哨兵
         if not was_streaming:
@@ -21279,20 +21303,87 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.warning(f"[UNDO] 文件快照失败: {file_path} - {e}")
         return snapshots
 
-    def _delete_user_round(self, card: MessageCard):
+    def _resolve_card_round_index(self, card, session=None, round_ranges=None) -> Optional[int]:
+        """定位 user 卡片对应的 session 轮次索引（删除/撤销共用口径）。
+
+        定位优先级：session 精确匹配（turn_id / 文本+时间戳）> 批次下标反算 >
+        card._round_index。虚拟滚动/窗口加载下 `_message_index` 与 `_round_index`
+        会被重排改错，不能作为首选（2026-11-06 撤销事故、2026-12-24 删除事故）。
+        """
+        session = session or self.session_manager.get_current_session()
+        if session is None:
+            return None
+        canonical = consolidate_messages(session.messages)
+        if round_ranges is None:
+            round_ranges = get_user_round_ranges(canonical)
+        total = len(round_ranges)
+
+        turn_id = getattr(card, "_turn_id", None)
+        session_round = None
+        if isinstance(turn_id, str) and turn_id:
+            session_round = find_turn_index(canonical, turn_id)
+        else:
+            session_round = self._find_user_round_index_from_session(
+                session,
+                card.get_plain_text(),
+                getattr(card, "timestamp", ""),
+                getattr(card, "_source_message", None),
+            )
+        if session_round is not None and not (0 <= session_round < total):
+            session_round = None
+
+        batch_round = self._find_user_round_index_for_card(card)
+        if batch_round is not None and not (0 <= batch_round < total):
+            batch_round = None
+
+        if session_round is not None and batch_round is not None and session_round != batch_round:
+            logger.warning(
+                "[DELETE] 轮次定位分歧，以会话消息为准: "
+                f"session={session_round}, batch={batch_round}, "
+                f"message_index={getattr(card, '_message_index', None)}, "
+                f"round_index={getattr(card, '_round_index', None)}, rounds={total}"
+            )
+
+        resolved = session_round if session_round is not None else batch_round
+        if resolved is None:
+            fallback = getattr(card, "_round_index", None)
+            if isinstance(fallback, int) and 0 <= fallback < total:
+                resolved = fallback
+        return resolved
+
+    def _delete_user_round(self, card: MessageCard, round_index: Optional[int] = None):
         """
         删除单个 round：找到 card 在 chat_layout 中的位置，
         删除该 user card 及其后直到下一个 user card 之间的所有卡片
         """
         from loguru import logger
 
-        logger.info(f"[DELETE] Starting deletion for card at round_index={card._round_index}")
+        session = self.session_manager.get_current_session()
+        if not session:
+            logger.error("[DELETE] No session found")
+            return
+
+        canonical_messages = consolidate_messages(session.messages)
+        round_ranges = get_user_round_ranges(canonical_messages)
+
+        # 🛡️ 先定位并校验，再删 UI：定位失败时不得先删卡片，否则 UI 卡片消失但
+        # session 未变，后续发送仍带上「已删」消息（2026-12-24）。
+        if round_index is None:
+            round_index = self._resolve_card_round_index(card, session, round_ranges=round_ranges)
+        if round_index is None or round_index < 0 or round_index >= len(round_ranges):
+            logger.warning(
+                f"[DELETE] Invalid round_index: {round_index} "
+                f"(card._round_index={getattr(card, '_round_index', None)})"
+            )
+            return
+
+        logger.info(f"[DELETE] Starting deletion for card at round_index={round_index}")
 
         self._prepare_round_removal(card)
 
         # [DEBUG-diagnose-welcome] 记录删除前状态
         logger.info(
-            f"[DEBUG-diagnose-welcome] _delete_user_round BEFORE: session.messages count = {len(self.session_manager.get_current_session().messages) if self.session_manager.get_current_session() else 0}"
+            f"[DEBUG-diagnose-welcome] _delete_user_round BEFORE: session.messages count = {len(session.messages) if session else 0}"
         )
         logger.info(
             f"[DEBUG-diagnose-welcome] _delete_user_round BEFORE: chat_layout.count = {self.chat_layout.count()}"
@@ -21323,6 +21414,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 break
             widgets_to_remove.append(w)
 
+        # 被删卡片的旧批次下标：供重排精确摘槽位（窗口加载下布局只有尾部卡片）
+        removed_batches = [
+            idx
+            for w in widgets_to_remove
+            if isinstance((idx := getattr(w, "_message_index", None)), int)
+        ]
+
         from app.widgets.ui_helpers import delete_widgets_from_layout
 
         delete_widgets_from_layout(widgets_to_remove, self.chat_layout)
@@ -21334,30 +21432,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
         # === 2. 更新 session 数据 ===
-        session = self.session_manager.get_current_session()
-        if not session:
-            logger.error("[DELETE] No session found")
-            return
-
-        # 从 card._round_index 计算 session 截断位置
-        round_index = card._round_index
-        if round_index is None:
-            logger.error("[DELETE] Card has no _round_index")
-            return
-
-        canonical_messages = consolidate_messages(session.messages)
-        round_ranges = get_user_round_ranges(canonical_messages)
-
-        if round_index < 0 or round_index >= len(round_ranges):
-            logger.warning(f"[DELETE] Invalid round_index: {round_index}")
-            # [DEBUG-diagnose-welcome] 记录无效 round_index
-            logger.info(
-                "[DEBUG-diagnose-welcome] _delete_user_round: INVALID round_index, will return without showing welcome"
-            )
-            # 校验失败 = 什么都没删，撤销条目不入栈、卡片不显示
-            # （调用方 _delete_message 会检测会话未变化而跳过 push）
-            return
-
         success, old_count, new_count = truncate_and_remove_round(session, round_index, round_ranges)
         if not success:
             # [DEBUG-diagnose-welcome] 记录 truncate 失败
@@ -21375,11 +21449,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._message_batch = group_messages_for_display(
             session.messages, compaction_cache=getattr(session, "compaction_cache", None)
         )
-        # 重建 _batch_cards：从 layout 中存活卡片按顺序分配到对应 batch 位置
-        # 不能简单裁剪（_batch_cards[:new_len]），因为删除中间 round 后，
-        # 后面 round 的卡片（如 c_u2）仍在 layout 中但会被裁剪掉，
-        # 导致后续这些卡片的 _round_index 永远无法被 _refresh_all_cards_round_index 更新。
-        self._rebuild_batch_cards_from_layout()
+        # 重建 _batch_cards：按被删槽位精确前移（未渲染槽位保持 None）。
+        # 不能按布局顺序从 0 编号：长会话只渲染尾部窗口，前面批次无卡 → 整体错位。
+        self._rebuild_batch_cards_from_layout(removed_batches=removed_batches)
         # 重建 user 前缀和缓存
         self._build_user_prefix_cache()
 
@@ -22703,8 +22775,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 离开旧会话：运行中会话驻留卡片树（切回零重建），否则走原销毁链
         self._park_or_cache_current_session_cards()
-        # 只重置会话状态，保留 tool_executor
-        self.backend.reset_session_state()
 
         # 始终从 history_manager/SQLite 加载最新数据（保证跨窗口一致性）
         # 即便 session_id 在当前 SessionManager 中存在，其他窗口可能已更新该会话
@@ -24918,8 +24988,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         # 专属 UI 工具：不创建通用流式块，UI 联动由工具结果驱动
-        # （如 todowrite：结果携带 todos 字段 → _on_tool_result_received
-        #   推送到当前消息卡片底部的内嵌任务列表）
+        # （如 todowrite：卡片事件携带 result/todos → 插件订阅后投影到任务列表面板）
         if _ui_managed:
             return
 
@@ -24933,32 +25002,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 记录 tool_call_id 归属的卡片，确保工具结果落在与运行折叠框同一张卡片上
             self._tool_card_map[tool_call_id] = card
             card.update_tool_streaming(tool_call_id, tool_name, arguments)
-    def _handle_todos_command(self, args: str):
-        """/todos 命令：在最新消息卡片刷新内嵌任务列表"""
-        # 待办是窗口级状态（ToolExecutor.window_state["todo"]），直接读即可。
-        # 不能绕道 _tool_executor.execute("todoread")：那会连带跑 Pre/PostToolUse
-        # hook、重建插件能力池，全在主线程，纯读一个 dict 不值这个开销。
-        todos = []
-        try:
-            if self.backend:
-                todos = self.backend.get_todos() or []
-        except Exception:
-            todos = []
-        if todos:
-            self._latest_todos = todos
-            # 任务看板内嵌在最新 assistant 卡片内（右侧工作台任务区已移除）
-            self._sync_todo_panel(todos)
-        else:
-            from qfluentwidgets import InfoBar, InfoBarPosition
-
-            InfoBar.info(
-                "暂无待办事项",
-                "",
-                parent=TabManagerWindow.get_instance() or self.window(),
-                duration=1000,
-                position=InfoBarPosition.BOTTOM,
-            )
-
     def _handle_toggle_window_command(self, args: str):
         """/toggle-window 命令：一键隐藏/显示所有窗口"""
         from app.tray_manager import TrayManager
@@ -24981,12 +25024,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """/clear 命令：清空当前会话的所有消息（重新显示欢迎页）"""
         self._on_clear_shortcut()
 
-    def _on_background_tool_result(self, session_id: str, tool_call_id: str, tool_name: str):
+    def _on_background_tool_result(self, session_id: str, tool_call_id: str, tool_name: str, result=None):
         """后台会话（非当前 UI 绑定）的工具结果：转发给该会话驻留卡片上的订阅者。
 
         后台会话走无头流式，不经过 UI 回调，``assistant_card.tool_result`` 事件不会
-        发布；这里按 session_id 找到切走时驻留的流式卡片，补发同名事件，让更改栏等
-        卡片订阅者在后台期间也能收集。无驻留卡片时交给切回/历史渲染的 restored 事件。
+        发布；这里按 session_id 找到切走时驻留的流式卡片，补发同名事件（带 result
+        载荷，供任务列表/更改栏等卡片订阅者按会话收集）。无驻留卡片时交给切回/
+        历史渲染的 restored 事件。
         """
         if getattr(self, "_is_destroyed", False):
             return
@@ -25007,6 +25051,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 tool_call_id=str(tool_call_id or ""),
                 tool_name=str(tool_name or ""),
                 session_id=sid,
+                result=result,
             )
         except Exception as exc:  # noqa: BLE001 - 事件发布失败不拦主流程
             logger.debug(f"[FileChanges] 后台工具结果事件发布失败: {exc}")
@@ -25060,20 +25105,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except (TypeError, ValueError):
                 content = str(raw_content)
 
-        # 字段驱动：任何工具结果携带 todos 字段 → 更新任务看板
-        # （插件声明，主程序不写死工具名）。看板内嵌在最新 assistant 卡片。
-        todos = result.get("todos") if isinstance(result, dict) else getattr(result, "todos", None)
-        if isinstance(todos, list):
-            self._latest_todos = todos
-            self._sync_todo_panel(todos)
-        # 字段驱动：工具结果携带 artifacts 字段 → 挂成果栏（与 todos 同构入口）
+        # 字段驱动：工具结果携带 artifacts 字段 → 挂成果栏（todos 由插件订阅卡片事件处理）
         # 语义差异：成果不迁卡（见 _sync_artifact_panel docstring）
         artifacts = result.get("artifacts") if isinstance(result, dict) else getattr(result, "artifacts", None)
         if artifacts:
             self._sync_artifact_panel(artifacts)
         # 工作台浮层联动：文件写入类工具完成后刷新工作台各页
         try:
-            if not todos and (
+            if (
                 tool_name
                 and self.backend.file_recorder is not None
                 and self.backend.file_recorder.is_tracked_operation(tool_name)
@@ -25081,8 +25120,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._push_workbench_updates()
         except Exception:
             pass
-        # （T11-3c：原 if/elif 空分支已删——todo 更新由上方完成；
-        #   工具结果块由 append_tool_result 原地转换处理，无需额外动作）
+        # 工具结果块由 append_tool_result 原地转换处理，无需额外动作
 
         # 提取 diff 字段（ToolResult 对象或 dict 格式）
         diff_val = None
@@ -25113,7 +25151,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
             UIEventBus.get_instance().publish(
-                "assistant_card.tool_result", host=self, card=target_card, tool_call_id=tool_call_id, tool_name=tool_name
+                "assistant_card.tool_result",
+                host=self,
+                card=target_card,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                session_id=str(self.__dict__.get("_current_session_id", "") or ""),
+                result=result,
             )
 
         # 🐛 工具结果回填是流式期间最高频的强制滚底源（长任务一次跑十几轮工具，
@@ -29027,54 +29071,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if resolved_path:
             self._broadcast_team_workdir(resolved_path)
 
-    # ── 卡片内嵌任务看板 ──
-
-    def _sync_todo_panel(self, todos: Optional[list] = None) -> None:
-        """把任务列表挂到「最新 assistant 卡片」的内嵌看板（旧卡卸载）
-
-        每个工具轮次都会新建 assistant 卡片，看板跟着最新那张走：旧卡
-        ``clear_todo_list()`` 摘除面板，新卡 ``update_todo_list()`` 接管。
-        迁移幂等——同卡重复推送由面板的内容签名比对挡掉，不重建控件。
-
-        Args:
-            todos: None 表示使用 ``_latest_todos`` 缓存（会话恢复 / 重建补推路径）
-        """
-        if getattr(self, "_is_destroyed", False):
-            return
-        if todos is None:
-            todos = getattr(self, "_latest_todos", None)
-        if not todos:
-            prev = getattr(self, "_todo_panel_card", None)
-            if todos == [] and prev is not None:
-                self._todo_panel_card = None
-                if self._is_widget_alive(prev):
-                    prev.clear_todo_list()
-            return
-        card = self._current_assistant_card or self._find_latest_assistant_card()
-        if card is None or not self._is_widget_alive(card):
-            return
-        # 旧卡卸载：遍历已挂过看板的卡片，只保留最新那张
-        try:
-            prev = getattr(self, "_todo_panel_card", None)
-            if prev is not None and prev is not card:
-                if self._is_widget_alive(prev):
-                    prev.clear_todo_list()
-            self._todo_panel_card = card
-        except RuntimeError:
-            self._todo_panel_card = card
-        try:
-            card.update_todo_list(todos)
-        except RuntimeError:
-            pass
-
     def _sync_artifact_panel(self, artifacts) -> None:
         """把成果条目挂到 assistant 卡片的成果栏
 
-        ★ 与 ``_sync_todo_panel`` 的关键语义差异——**不迁卡**：任务列表是
-        "当前状态"，每轮工具都迁到最新卡（旧卡 ``clear_todo_list()``）；成果属于
-        产生它的那一轮，之后的新卡不继承旧卡的成果。所以这里**不卸载旧卡**，
-        只把条目追加到目标卡（面板内同路径去重）。后续维护者不要照抄 todos 的
-        迁移语义——那会让旧图串到新对话轮次里。
+        ★ **不迁卡**：成果属于产生它的那一轮，之后的新卡不继承旧卡的成果。所以这里
+        **不卸载旧卡**，只把条目追加到目标卡（面板内同路径去重）。
+        （任务列表是「当前状态」型，由 system-core 插件的会话投影桥做迁卡；
+        后续维护者不要照抄那套迁移语义——那会让旧图串到新对话轮次里。）
 
         目标卡优先 ``call_id`` 定位（异步任务晚于轮次结束回填原卡），否则最新卡。
         面板实现由 artifacts-manager 插件提供（``panel_id="artifacts"``）；

@@ -307,7 +307,7 @@ class ChatBackend(QObject):
     tool_result_received = pyqtSignal(str, str, dict, object)
     # 后台会话（非当前 UI 绑定）的工具结果：UI 回调不执行，靠这条通知更新该会话
     # 驻留卡片上的订阅者（如更改栏）。跨线程 emit 由 Qt 排队投回主线程。
-    background_tool_result = pyqtSignal(str, str, str)  # session_id, tool_call_id, tool_name
+    background_tool_result = pyqtSignal(str, str, str, object)  # session_id, tool_call_id, tool_name, result
 
     # 权限相关
     permission_requested = pyqtSignal(str, str, dict)  # tool_call_id, tool_name, arguments
@@ -1636,6 +1636,7 @@ class ChatBackend(QObject):
                         str(session_id or ""),
                         str(args[0] if args else ""),
                         str(args[1] if len(args) > 1 else ""),
+                        args[3] if len(args) > 3 else None,
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug(f"[ChatBackend] 后台工具结果通知失败 {str(session_id)[:8]}: {exc}")
@@ -3034,22 +3035,6 @@ class ChatBackend(QObject):
         if session.session_id == self._ui_session_id:
             self._hook_messages_updated.emit()
         return True
-
-    def reset_session_state(self):
-        """重置会话状态"""
-        if self._tool_executor:
-            self._tool_executor.reset_session_state()
-
-    def clear_todo_list(self):
-        """清空待办列表"""
-        if self._tool_executor:
-            self._tool_executor.clear_todo_list()
-
-    def get_todos(self):
-        """获取待办列表（返回副本）"""
-        if self._tool_executor:
-            return self._tool_executor.get_todos()
-        return []
 
     @property
     def file_recorder(self):

@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""卡片内嵌任务看板（InlineTodoPanel）
+"""卡片内嵌任务看板（InlineTodoPanel，system-core 插件）
 
-从右侧工作台任务区（原 ``workbench_panel.TasksPage``）迁移而来，挂载点改为
-消息卡片气泡内（正文下方、页脚上方）。与旧位置的三点差异：
+由主程序内建面板迁入插件（``register_card_inline_panel(panel_id="todo")``），
+挂载点为消息卡片气泡内（正文下方、页脚之前），数据投影由 ``todo_bridge``
+按会话负责。三点差异：
 
 1. **默认折叠**：卡片空间宝贵，常态只占「分隔条 + 进度条 + 进行中常驻条」；
    用户点击分隔条（或右侧折叠按钮）展开完整清单。

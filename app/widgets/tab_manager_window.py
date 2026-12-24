@@ -2835,7 +2835,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         数据源均为既有单一数据源：
         - 项目：win._current_project + _current_workdir → MemoryCardContent
 
-        任务（todowrite）已迁至消息卡片内嵌看板（见 app/widgets/inline_todo_panel.py），
+        任务（todowrite）已迁至消息卡片内嵌看板（见 plugins/system-core/ui/todo_panel.py），
         不再属于工作台数据。
 
         force=True：插件页强制重建（ui 热重载后签名未变但实现已变）。

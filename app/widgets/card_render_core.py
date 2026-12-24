@@ -3826,7 +3826,7 @@ _SKELETON_CACHE_MAX = 48
 # 归位仍两段式 → 必须靠版本号让旧缓存失效。
 # v37（2026-10-08）：任务看板迁出 WebEngine——#todo-panel/#todo-content DOM、
 # .todo-item 全套 CSS、window._updateTodoList / _todoCount / _todoProgressText
-# 全部删除；任务区改由卡片内原生 Qt 面板承担（app/widgets/inline_todo_panel.py）。
+# 全部删除；任务区改由卡片内原生 Qt 面板承担（plugins/system-core/ui/todo_panel.py）。
 # 旧骨架仍带 todo DOM 与 JS（虽无数据源、恒隐藏），必须靠版本号让旧缓存失效。
 # _SKELETON_CACHE_VERSION +1（v39）：[#12] R2 恢复工具区滚动保护链（_scrollToolContentToBottom
 # + tc scroll 监听 + 意图绑定）；R1 display 空窗 scrollTop 快照保护；R3 flush 纯揭示化。

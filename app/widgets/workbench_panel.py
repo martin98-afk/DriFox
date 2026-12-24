@@ -346,7 +346,7 @@ class WorkbenchPanel(QWidget):
         self.setMinimumWidth(PANEL_WIDTH_MIN)
         self.setMaximumWidth(PANEL_WIDTH_MAX)
 
-        # 任务区已迁至消息卡片内嵌看板（见 app/widgets/inline_todo_panel.py），
+        # 任务区已迁至消息卡片内嵌看板（见 plugins/system-core/ui/todo_panel.py），
         # 面板不再有下半区：内容栈直接吃满整个面板。
         # 插件页账本（由插件注册表 reconcile，见 sync_plugin_pages）
         # ★ 面板不认任何 page_id 语义、不保留槽位：注册只进入开始页的插件清单

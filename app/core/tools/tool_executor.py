@@ -233,40 +233,6 @@ class ToolExecutor:
         with self._window_state_lock:
             return self._window_state.pop(key, None)
 
-    # ========== 待办便捷包装（UI/backend 接口，基于通用 window_state） ==========
-
-    def get_todos(self):
-        """获取待办事项列表（窗口级，返回副本）"""
-        return [dict(t) for t in (self.window_state_get("todo", []) or [])]
-
-    def set_todos(self, todos) -> list:
-        """覆盖待办列表（窗口级）；返回归一化副本"""
-        normalized = []
-        for item in todos or []:
-            if not isinstance(item, dict):
-                continue
-            lower_item = {str(k).lower(): v for k, v in item.items()}
-            status = str(lower_item.get("status", "")).lower()
-            priority = str(lower_item.get("priority", "medium")).lower()
-            content = lower_item.get("content") or lower_item.get("description") or ""
-            normalized.append(
-                {
-                    "id": lower_item.get("id"),
-                    "content": content,
-                    "status": status or "pending",
-                    "priority": priority or "medium",
-                }
-            )
-        self.window_state_set("todo", normalized)
-        return [dict(t) for t in normalized]
-
-    def clear_todo_list(self):
-        """清空待办事项列表（窗口级，只影响本窗口）"""
-        self.window_state_delete("todo")
-    def reset_session_state(self):
-        """Reset session-scoped state when switching sessions（旧语义：清空待办）"""
-        self.clear_todo_list()
-
     def cleanup(self):
         """
         清理窗口独有状态。

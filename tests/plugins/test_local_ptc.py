@@ -701,7 +701,8 @@ def test_defer_todos_and_artifact_alias(worker):
         """,
     )
     assert json.loads(output) == [[], [], False], output
-    assert worker.tool_executor.get_todos() == []
+    todo_keys = [k for k in worker.tool_executor._window_state if str(k).startswith("todo")]
+    assert all(not worker.tool_executor.window_state_get(k) for k in todo_keys)
     assert results[-1].to_dict()["todos"] == []
     assert [item["description"] for item in results[-1].artifacts] == ["源码", "示例"]
 

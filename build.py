@@ -165,7 +165,6 @@ _hidden_imports = [
     "app.gateway.adapters.feishu",
     "app.gateway.adapters.extra",
     # system 插件工具（plugins/system/tools/*.py 运行时加载）引用的 app 内模块
-    "app.tools.task_state",
     "app.tools.process_job",
     "app.tools.command_runtime",
     # 插件 SDK（app/plugins/sdk.py）：仅被插件源文件 import，主代码零静态引用，

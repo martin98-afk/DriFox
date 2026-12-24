@@ -465,10 +465,8 @@ class HistoryManager:
         self._use_sqlite = False
 
         # 内存缓存
-        self._history_sessions: List[Dict] = []
-        # session_id → record 字典索引，由 _sync_session_index 在 _history_lock 内同步维护，
-        # 替换按 id 线性扫描（5000 条上限）。
         self._history_by_id: Dict[str, Dict] = {}
+        self._history_sessions: List[Dict] = []
         self._history_loaded = False  # 懒加载标记：首次访问 _history_sessions 时从 SQLite 加载
         # 跨进程一致性：底层 SQLite（db + -wal）的变更签名（mtime 元组）。
         # 其他 OS 进程提交后签名变化 → _reload_if_db_changed 触发重载，
@@ -560,13 +558,31 @@ class HistoryManager:
         self._cache_dirty = True
         self._cached_lightweight.clear()
 
+    @property
+    def _history_sessions(self) -> List[Dict]:
+        return self.__dict__["_history_sessions_list"]
+
+    @_history_sessions.setter
+    def _history_sessions(self, sessions: List[Dict]):
+        # 测试/外部可能整体替换列表；通过 setter 同步维护 session_id → record 索引。
+        self.__dict__["_history_sessions_list"] = sessions
+        self._sync_session_index()
+
     def _sync_session_index(self):
         """按当前 _history_sessions 重建 session_id → record 索引（调用方须持 _history_lock）"""
         self._history_by_id = {
             sid: session
-            for session in self._history_sessions
-            if (sid := session.get("session_id"))
+            for session in (self.__dict__.get("_history_sessions_list") or [])
+            if isinstance(session, dict) and (sid := session.get("session_id"))
         }
+
+    def _get_history_lock(self):
+        """用惰性默认锁兼容绕过 __init__ 构造的测试替身"""
+        lock = self.__dict__.get("_history_lock")
+        if lock is None:
+            lock = threading.RLock()
+            self.__dict__["_history_lock"] = lock
+        return lock
 
     def _index_remove(self, session_id: Optional[str]):
         """移除已删除会话的索引项（调用方须持 _history_lock）"""
@@ -3208,11 +3224,7 @@ class HistoryManager:
         if not session_id:
             return False
         with self._history_lock:
-            existing = None
-            for s in self._history_sessions:
-                if s.get("session_id") == session_id:
-                    existing = s
-                    break
+            existing = self._history_by_id.get(session_id)
         if existing is None:
             logger.warning(f"[HistoryManager] 清空会话不在内存记录中，跳过落库: {session_id[:8]}...")
             return False
@@ -3248,15 +3260,11 @@ class HistoryManager:
             metadata=dict(existing.get("metadata") or {}),
         )
         with self._history_lock:
-            replaced = False
-            for i, s in enumerate(self._history_sessions):
-                if s.get("session_id") == session_id:
-                    self._history_sessions.pop(i)
-                    self._history_sessions.insert(0, cleared)
-                    replaced = True
-                    break
-            if not replaced:
-                self._history_sessions.insert(0, cleared)
+            index = self.find_index_by_session_id(session_id)
+            if index is not None:
+                self._history_sessions.pop(index)
+            self._history_sessions.insert(0, cleared)
+            self._history_by_id[session_id] = cleared
         self._mark_cache_dirty()
 
         # 该会话若已有排队中的延迟保存，先作废：目标记录已被替换为清空版，
@@ -3346,7 +3354,7 @@ class HistoryManager:
 
         if self.writes_message_log:
             with self._history_lock:
-                record = next((s for s in self._history_sessions if s.get("session_id") == session_id), None)
+                record = self._history_by_id.get(session_id)
                 if record is None or record.get("_messages_released"):
                     return
                 # 完整的新版本包含已接收的流式片段。旧版本的重试不得越过它。
@@ -3451,13 +3459,9 @@ class HistoryManager:
             self._pending_save_session_id = None
             return
 
-        # 主线程捕获待保存快照引用（列表遍历不与后台写盘并发）
-        target = None
+        # 主线程捕获待保存快照引用（锁内按 id 索引定位）
         with self._history_lock:
-            for session in self._history_sessions:
-                if session.get("session_id") == pending_id:
-                    target = session
-                    break
+            target = self._history_by_id.get(pending_id)
         self._pending_save_session_id = None
         if target is None:
             logger.debug(f"[HistoryManager] 待保存会话不在列表中: {pending_id[:8]}...")
@@ -3660,11 +3664,8 @@ class HistoryManager:
         self._pending_save_session_id = None
         if not pending_id or not (self._use_sqlite and self._session_store):
             return
-        target = None
-        for session in self._history_sessions:
-            if session.get("session_id") == pending_id:
-                target = session
-                break
+        with self._history_lock:
+            target = self._history_by_id.get(pending_id)
         # 空消息守卫与 _do_save 同口径（收窄版）：只拦「内存释放态」不回写，
         # 显式清空的空列表必须照写（防覆盖 DB 全量消息 vs 明确要写空）
         if not target or (not target.get("messages") and target.get("_messages_released")):
@@ -4087,13 +4088,15 @@ class HistoryManager:
                         # 检查是否已存在
                         existing_id = session.get("session_id", "")
                         if existing_id:
-                            if self.find_index_by_session_id(existing_id) is not None:
-                                # 更新已存在会话（锁内按 id 重新定位，防下标漂移）
-                                with self._history_lock:
-                                    for i, s in enumerate(self._history_sessions):
-                                        if s.get("session_id") == existing_id:
-                                            self._history_sessions[i] = session
-                                            break
+                            with self._history_lock:
+                                if existing_id in self._history_by_id:
+                                    index = self.find_index_by_session_id(existing_id)
+                                    if index is not None:
+                                        self._history_sessions[index] = session
+                                    self._history_by_id[existing_id] = session
+                                else:
+                                    index = None
+                            if index is not None:
                                 self._schedule_save(existing_id)
                                 imported_count += 1
                                 continue
@@ -4103,6 +4106,7 @@ class HistoryManager:
                             session["session_id"] = uuid.uuid4().hex[:8]
                         with self._history_lock:
                             self._history_sessions.insert(0, session)
+                            self._history_by_id[session["session_id"]] = session
                         self._schedule_save(session["session_id"])
                         imported_count += 1
                     except Exception as e:

@@ -665,13 +665,8 @@ class MessageCard(SimpleCardWidget):
         # 缺失此标志时，本轮消息在虚拟滚动回收重建后会被误判为历史而突然折叠。
         self._streaming_finished = False
         self._retrying = False  # 重试模式标志
-        # 卡片底部内嵌任务看板（懒创建：首个非空任务到达时才建，挂气泡内正文下方）
-        self._todo_panel = None
-        self._todo_panel_host = None  # 面板挂载的布局容器（气泡布局）
-        self._todo_panel_todos: list = []  # 任务数据快照（重建补推用）
-        self._todo_panel_height_cache = 0  # 面板占高缓存（高度增量上报用）
         # 插件注册的消息卡内嵌面板（panel_id -> widget；槽位见
-        # UIPluginRegistry.register_card_inline_panel，挂载顺序同任务看板）
+        # UIPluginRegistry.register_card_inline_panel，挂载顺序按注册 order）
         self._inline_panels: Dict[str, QWidget] = {}
         self._inline_panel_host = None
         self._inline_panel_height_cache: Dict[str, int] = {}
@@ -1062,12 +1057,6 @@ class MessageCard(SimpleCardWidget):
                 self._welcome_indicator_ctl.indicator.update()
             except RuntimeError:
                 self._welcome_indicator_ctl = None
-        # 内嵌任务看板：行式条目/进度条/置顶条的 QSS 在构造期固化，需随主题重放
-        if self._todo_panel is not None:
-            try:
-                self._todo_panel.refresh_style()
-            except RuntimeError:
-                self._todo_panel = None
         # 插件内嵌面板：条目 QSS 在构造期固化，需随主题重放
         for _pid, _panel in list(self._inline_panels.items()):
             try:
@@ -3314,10 +3303,6 @@ class MessageCard(SimpleCardWidget):
         if markdown_text:
             self.viewer._markdown_text = markdown_text
             self.viewer._schedule_render(immediate=True)
-
-        # 任务看板是原生 Qt 控件，不随 viewer 重建；仅补推一次数据（幂等，签名未变会跳过）
-        if self._todo_panel is not None:
-            self._todo_panel.update_todos(self._todo_panel_todos or [])
 
         # 恢复正常样式
         self._apply_card_style()
@@ -6662,64 +6647,10 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             pass
 
-    # ── 任务看板（卡片内嵌 · 气泡内正文下方、页脚上方）──
-
-    def update_todo_list(self, todos):
-        """更新卡片内嵌任务看板（原生 Qt 面板，不进 WebEngine）
-
-        面板懒创建：首个非空任务到达时才建，挂进 assistant 气泡布局的末尾
-        （正文 viewer 之后、页脚之前）；空列表不建面板（无任务零高度）。
-
-        Args:
-            todos: [{status: pending|in_progress|completed, content: str, priority: ...}, ...]
-                   空列表 → 隐藏任务区（面板保留实例，只隐藏）。
-        """
-        self._todo_panel_todos = list(todos or [])
-        if self.role != "assistant":
-            return
-        if not self._todo_panel_todos or self._assistant_bubble is None:
-            panel = self._todo_panel
-            if panel is not None:
-                panel.update_todos(self._todo_panel_todos)
-            return
-        panel = self._ensure_todo_panel()
-        if panel is not None:
-            panel.update_todos(self._todo_panel_todos)
-
-    def clear_todo_list(self):
-        """清空并销毁任务看板（任务迁往新卡片时由宿主调用）
-
-        迁卡路径一次性销毁旧面板（顺序契约对齐 remove_inline_panel）：
-        update_todos([]) → removeWidget → hide → setParent(None) → deleteLater。
-        宿主 _todo_panel_host 保留（新卡片重建面板时复用同一布局槽位）。
-        """
-        self._todo_panel_todos = []
-        panel = self._todo_panel
-        if panel is None:
-            return
-        self._todo_panel = None
-        self._todo_panel_height_cache = 0
-        try:
-            panel.update_todos([])
-        except RuntimeError:
-            pass
-        host = self._todo_panel_host
-        if host is not None:
-            try:
-                host.removeWidget(panel)
-            except RuntimeError:
-                pass
-        try:
-            panel.hide()
-            panel.setParent(None)
-            panel.deleteLater()
-        except RuntimeError:
-            pass
-
-    # ── 插件内嵌面板（通用槽位；任务看板/成果栏是内置的同位面板）──
+    # ── 插件内嵌面板（通用槽位；任务列表/成果栏/更改栏/子代理运行区都走此槽位）──
 
     def _insert_inline_panel(self, layout, panel, key):
-        """正文和任务看板之后按 (order, panel_id) 插入，异步到达不改变阅读顺序。"""
+        """正文之后按 (order, panel_id) 插入，异步到达不改变阅读顺序。"""
         panel.setProperty("inlinePanelOrder", key[0])
         panel.setProperty("inlinePanelId", key[1])
         for index in range(layout.count()):
@@ -6804,11 +6735,13 @@ class MessageCard(SimpleCardWidget):
             pass
 
     def _on_inline_panel_height_changed(self, panel_id: str):
-        """内嵌面板高度变化：按实际占高差上报销定补偿（契约同任务看板）
+        """内嵌面板高度变化：按实际占高差上报锚定补偿
 
-        取 ``max(sizeHint, height)`` 而非单取其一：面板刚重建时内部 sizeHint 已刷新、
-        Qt 尚未重排，两者不同源会让 delta 符号与实际变化相反（详见
-        ``_todo_panel_effective_height`` 的事故注释）。
+        取 ``max(sizeHint, height)`` 而非单取其一：面板刚重建/折叠切换时内部
+        sizeHint 已刷新、Qt 尚未重排，两者不同源会让 delta 符号与实际变化相反
+        （面板在涨却算出负 delta → 外层按收缩处理，卡片按增长落高，撑成虚高，
+        下一拍布局收敛再缩回；2026-10-09 真机事故）。布局未跟上的那拍取大者，
+        收敛后两者相等退化为精确值。
         """
         panel = self._inline_panels.get(panel_id)
         if panel is None:
@@ -6832,74 +6765,6 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             pass
 
-    def _ensure_todo_panel(self):
-        """懒创建任务看板并挂进气泡布局末尾（正文 viewer 之后、页脚之前）"""
-        if self._todo_panel is not None:
-            host = self._todo_panel_host
-            if host is not None and host.indexOf(self._todo_panel) < 0:
-                host.insertWidget(1, self._todo_panel)
-            return self._todo_panel
-        try:
-            from app.widgets.inline_todo_panel import InlineTodoPanel
-
-            panel = InlineTodoPanel(self._assistant_bubble)
-        except Exception as e:
-            logger.warning(f"[MessageCard] 任务看板创建失败: {e}")
-            return None
-        # 面板高度变化（折叠切换 / 任务增减）→ 重算卡片高度并上报外层锚定
-        panel.heightChanged.connect(lambda _p=panel: self._on_todo_panel_height_changed())
-        bubble_lay = self._assistant_bubble.layout()
-        if bubble_lay is not None:
-            bubble_lay.insertWidget(1, panel)
-            self._todo_panel_host = bubble_lay
-        self._todo_panel = panel
-        return panel
-
-    def _on_todo_panel_height_changed(self):
-        """任务看板高度变化：重算卡片高度并通知外层做锚定补偿
-
-        ``_last_height_delta`` 是外层滚动锚定补偿的增量令牌（见 main_widget
-        ``_on_message_card_height_changed``）；面板显隐/折叠/任务增减都会改变
-        气泡高度，这里按面板自身占高差给出增量，让视口不因面板展开而漂移。
-        """
-        try:
-            panel = self._todo_panel
-            cur = self._todo_panel_effective_height(panel)
-            prev = getattr(self, "_todo_panel_height_cache", 0)
-            self._todo_panel_height_cache = cur
-            delta = int(cur - prev)
-            if not delta:
-                return
-            bubble = getattr(self, "_assistant_bubble", None)
-            if bubble is not None:
-                bubble.updateGeometry()
-            self.updateGeometry()
-            self._last_height_delta += delta
-            self.heightChanged.emit(self.height())
-        except RuntimeError:
-            pass
-
-    def _todo_panel_effective_height(self, panel) -> int:
-        """任务看板「当前实际占高」，供锚定补偿记账。
-
-        ⚠️ 必须用布局**实际占高**，不能用 ``sizeHint()``：后者是"意愿高度"，
-        在面板重建 / 折叠切换的当拍与布局落定值不同源——面板刚由 update_todos
-        重建时内部 sizeHint 缓存已刷新到新值，而 Qt 尚未重新布局，``height()``
-        仍是旧值（或反之）。两者混用会让 delta 符号与实际卡片变化相反：
-        面板在涨、delta 算出负值 → 外层按收缩处理、卡片按增长落高，中间态
-        把卡片撑成"虚高"，下一拍布局收敛再缩回（2026-10-09 真机现象：
-        卡片高度突然异常增高然后再收缩回正常）。
-
-        取两者较大值：布局未跟上的那拍，谁大取谁，保证单调、不会少记高度；
-        收敛后两者相等，退化为精确值（幂等）。
-        """
-        if panel is None or not panel.isVisible():
-            return 0
-        try:
-            return max(int(panel.sizeHint().height()), int(panel.height()))
-        except RuntimeError:
-            return 0
-
     # ── 插件内嵌面板投递（通用槽位）──
 
     def push_inline_items(self, panel_id: str, items) -> int:
@@ -6908,7 +6773,7 @@ class MessageCard(SimpleCardWidget):
         面板由 ``UIPluginRegistry.register_card_inline_panel`` 注册；插件未加载
         或面板不支持该契约时静默丢弃（返回 0），不阻塞工具结果渲染。
 
-        ★ 不迁卡：成果属于产生它的那一轮，新卡不继承旧卡条目（与任务看板
+        ★ 不迁卡：成果属于产生它的那一轮，新卡不继承旧卡条目（与任务列表
         的迁卡语义相反）。合并去重由面板按 path 自己做。
 
         Returns:

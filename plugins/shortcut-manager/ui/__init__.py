@@ -16,17 +16,14 @@ def register_ui(registry):
     for k in stale:
         del sys.modules[k]
 
-    from .cards import ShortcutManagerCard
+    from .cards import ShortcutManagerPage
 
-    registry.register_floating_card(
+    # 只在系统配置里注册独立主 tab，不再进左侧边栏
+    registry.register_settings_tab(
         plugin_name="shortcut-manager",
-        card_id="shortcut-manager",
-        widget_class=ShortcutManagerCard,
-        container="left",
+        tab_id="shortcut-manager",
         title="快捷键管理",
-        default_visible=False,
-        # 内置工具卡不占侧栏常驻区，收进「插件扩展」弹窗
-        metadata={"sidebar_group": "custom"},
+        widget_class=ShortcutManagerPage,
     )
 
     logger.info("[shortcut-manager] UI components registered")

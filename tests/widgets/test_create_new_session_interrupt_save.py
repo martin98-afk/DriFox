@@ -192,7 +192,6 @@ def _make_stub(streaming: bool, interrupted_messages=None):
     session.session_id = "new-session-001"
     backend.create_session.return_value = session
     backend.set_session_context = MagicMock()
-    backend.clear_todo_list = MagicMock()
     inst.backend = backend
 
     # 关键 spy

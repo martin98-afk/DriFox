@@ -18,8 +18,22 @@ from PyQt5.QtCore import Qt  # noqa: E402
 from PyQt5.QtWidgets import QFrame, QLabel, QScrollArea, QWidget  # noqa: E402
 
 from app.utils.design_tokens import Colors  # noqa: E402
-from app.widgets.inline_todo_panel import InlineTodoPanel  # noqa: E402
 from app.widgets.status_dot import StatusDot  # noqa: E402
+
+
+def _load_todo_panel_cls():
+    """按文件路径加载插件面板类（plugins/system-core/ui/todo_panel.py）"""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "plugins" / "system-core" / "ui" / "todo_panel.py"
+    spec = importlib.util.spec_from_file_location("_test_system_core_todo_panel", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.InlineTodoPanel
+
+
+InlineTodoPanel = _load_todo_panel_cls()
 
 
 @pytest.fixture()

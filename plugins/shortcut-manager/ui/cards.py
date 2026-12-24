@@ -595,14 +595,16 @@ class ShortcutManagerCard(QWidget):
 
     closed = pyqtSignal()
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: Optional[QWidget] = None, embedded: bool = False):
         super().__init__(parent)
+        self._embedded = embedded
         self._context_provider: Optional[Callable[[], dict]] = None
         self._all_commands: list = []
         self._rows: list = []
         self._capture_popup: Optional[_KeyCapturePopup] = None
         self._pending_cmd: str = ""
         self._header_icon: Optional[IconWidget] = None
+        self._scroll = None
         # UI 插件命令账本版本号（变化即重载列表，见 showEvent）
         self._ui_cmds_version: int = -1
         self._setup_ui()
@@ -637,14 +639,21 @@ class ShortcutManagerCard(QWidget):
             pass
 
     def _apply_latest_theme(self):
-        if self._context_provider is None:
-            return
-        try:
-            ctx = self._context_provider()
-        except Exception:
-            return
-
+        ctx: dict = {}
+        if self._context_provider is not None:
+            try:
+                ctx = self._context_provider() or {}
+            except Exception:
+                return
         font_family, font_size = _ctx_font(ctx)
+        if self._context_provider is None:
+            # 设置页内嵌时无宿主上下文：字号跟随全局 UI 字号
+            try:
+                from app.utils.design_tokens import get_ui_font_size, scale_font_size
+
+                font_size = scale_font_size(get_ui_font_size())
+            except Exception:
+                pass
         tc = _ctx_text_color(ctx)
         tcs = _ctx_text_color(ctx, secondary=True)
         border_c = _ctx_border_color(ctx)
@@ -718,7 +727,8 @@ class ShortcutManagerCard(QWidget):
 
     def _setup_ui(self):
         self.setMinimumHeight(0)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        if not self._embedded:
+            self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet("ShortcutManagerCard { background: transparent; }")
 
         root = QVBoxLayout(self)
@@ -732,15 +742,19 @@ class ShortcutManagerCard(QWidget):
         hly.setContentsMargins(16, 12, 16, 4)
         hly.setSpacing(8)
 
-        ic = IconWidget(icons.COMMAND_PROMPT, header)
-        ic.setFixedSize(22, 22)
-        hly.addWidget(ic)
-        self._header_icon = ic
+        if self._embedded:
+            # 设置页顶部已有页面标题，这里只留搜索与刷新，靠右对齐
+            hly.addStretch(1)
+        else:
+            ic = IconWidget(icons.COMMAND_PROMPT, header)
+            ic.setFixedSize(22, 22)
+            hly.addWidget(ic)
+            self._header_icon = ic
 
-        tl = StrongBodyLabel("快捷键管理器", header)
-        tl.setStyleSheet(f"color: {_text_color()}; background: transparent;")
-        hly.addWidget(tl)
-        hly.addStretch(1)
+            tl = StrongBodyLabel("快捷键管理器", header)
+            tl.setStyleSheet(f"color: {_text_color()}; background: transparent;")
+            hly.addWidget(tl)
+            hly.addStretch(1)
 
         self._search = QLineEdit(header)
         self._search.setPlaceholderText("搜索命令…")
@@ -757,15 +771,16 @@ class ShortcutManagerCard(QWidget):
         self._refresh_btn.clicked.connect(self._refresh)
         hly.addWidget(self._refresh_btn)
 
-        close_btn = TransparentToolButton(icons.CLOSE, header)
-        close_btn.setFixedSize(24, 24)
-        close_btn.setToolTip("关闭")
-        close_btn.clicked.connect(self._on_close)
-        hly.addWidget(close_btn)
+        if not self._embedded:
+            close_btn = TransparentToolButton(icons.CLOSE, header)
+            close_btn.setFixedSize(24, 24)
+            close_btn.setToolTip("关闭")
+            close_btn.clicked.connect(self._on_close)
+            hly.addWidget(close_btn)
 
-        from app.widgets.title_drag import install_title_drag
+            from app.widgets.title_drag import install_title_drag
 
-        install_title_drag(header, excluded=(self._search, close_btn))
+            install_title_drag(header, excluded=(self._search, close_btn))
         root.addWidget(header)
 
         # 分隔线
@@ -774,26 +789,33 @@ class ShortcutManagerCard(QWidget):
         sep.setStyleSheet("background: rgba(128,128,128,0.15); max-height: 1px;")
         root.addWidget(sep)
 
-        # 滚动内容
-        self._scroll = ScrollArea(self)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setStyleSheet(
-            "ScrollArea { background: transparent; border: none; }"
-            "ScrollArea > QWidget > QWidget { background: transparent; }"
-        )
-        self._content = QWidget(self._scroll)
+        # 内容：嵌入设置页时由外层滚动区统一滚动，不再套内层 ScrollArea
+        if self._embedded:
+            content_parent = self
+        else:
+            self._scroll = ScrollArea(self)
+            self._scroll.setWidgetResizable(True)
+            self._scroll.setStyleSheet(
+                "ScrollArea { background: transparent; border: none; }"
+                "ScrollArea > QWidget > QWidget { background: transparent; }"
+            )
+            content_parent = self._scroll
+        self._content = QWidget(content_parent)
         self._content.setStyleSheet("background: transparent;")
         self._content_layout = QVBoxLayout(self._content)
         self._content_layout.setContentsMargins(12, 8, 12, 8)
         self._content_layout.setSpacing(6)
         self._content_layout.setAlignment(Qt.AlignTop)
-        self._scroll.setWidget(self._content)
-        # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步
-        # 全视口重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
-        from app.plugins.sdk import make_card_content_opaque
+        if self._embedded:
+            root.addWidget(self._content, 1)
+        else:
+            self._scroll.setWidget(self._content)
+            # 内容层不透明实底：启用 Qt 滚动位块传输（blit），否则每滚动一步
+            # 全视口重绘（实测 200 行列表 30 次 paint/步 → 4 次）。必须在 setWidget 之后。
+            from app.plugins.sdk import make_card_content_opaque
 
-        make_card_content_opaque(self._content, 246)
-        root.addWidget(self._scroll, 1)
+            make_card_content_opaque(self._content, 246)
+            root.addWidget(self._scroll, 1)
 
         # 空状态
         self._empty = StrongBodyLabel("", self)
@@ -808,6 +830,8 @@ class ShortcutManagerCard(QWidget):
         from PyQt5.QtCore import QSize
 
         base = super().sizeHint()
+        if self._embedded:
+            return base
         win = self.window()
         if win and win.height() > 0:
             return QSize(max(base.width(), 200), int(win.height() * 0.85))
@@ -815,10 +839,11 @@ class ShortcutManagerCard(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        win = self.window()
-        if win:
-            win.installEventFilter(self)
-            self.updateGeometry()
+        if not self._embedded:
+            win = self.window()
+            if win:
+                win.installEventFilter(self)
+                self.updateGeometry()
         # ★ 账本版本变化 → 重载列表：卡片实例可能在本会话早期就已构建（缓存了
         #   当时还没有 UI 插件命令的列表），而宿主非激活路径显示卡片时不会调
         #   show_card()，导致列表永久陈旧（症状：UI 插件命令在快捷键管理里不出现）。
@@ -832,7 +857,7 @@ class ShortcutManagerCard(QWidget):
     def eventFilter(self, obj, event):
         from PyQt5.QtCore import QEvent
 
-        if obj is self.window() and event.type() == QEvent.Resize:
+        if not self._embedded and obj is self.window() and event.type() == QEvent.Resize:
             self.updateGeometry()
         return super().eventFilter(obj, event)
 
@@ -1137,3 +1162,18 @@ class ShortcutManagerCard(QWidget):
     def _on_close(self):
         self.setVisible(False)
         self.closed.emit()
+
+
+class ShortcutManagerPage(QWidget):
+    """快捷键管理设置页（系统设置独立主 tab）"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self._card = ShortcutManagerCard(self, embedded=True)
+        layout.addWidget(self._card)
+
+    def refresh_style(self):
+        self._card.refresh_style()

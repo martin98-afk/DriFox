@@ -7,7 +7,7 @@
   "display_name": {
       "zh": "内置核心工具"
   },
-  "description": "DriFox 内置核心工具：文件读写（read/write/edit/grep/glob）、终端执行（bash）、待办（todowrite）",
+  "description": "DriFox 内置核心工具：文件读写（read/write/edit/grep/glob）、终端执行（bash）、待办（todowrite/todoread）与任务列表卡片面板、/todos 命令",
   "version": "1.0.0",
   "author": {
     "name": "DriFoxx Team"
@@ -17,11 +17,15 @@
   "type": "system",
   "api_version": 2,
   "components": {
-    "tools": true
+    "commands": true,
+    "tools": true,
+    "ui": true
   },
   "capabilities": [
     "lsp.query",
     "process.start",
-    "workdir.read"
+    "workdir.read",
+    "ui.events",
+    "ui.notify"
   ]
 }

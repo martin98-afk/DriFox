@@ -487,4 +487,4 @@ def test_background_tool_result_notifies_without_ui_callback(qapp):
     backend.bind_ui_session("sess-b", sb)
     runner_a.engine.emit("tool_result_received", "call-bg", "edit", {}, {"success": True})
     assert len(ui_got) == 1
-    assert bg_got == [("sess-a", "call-bg", "edit")]
+    assert bg_got == [("sess-a", "call-bg", "edit", {"success": True})]

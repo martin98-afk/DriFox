@@ -583,7 +583,7 @@ class FileOpenerInfo:
 class CardInlinePanelInfo:
     """消息卡片内嵌面板注册信息
 
-    内嵌面板挂在 assistant 气泡布局末尾（正文、任务看板、成果栏之后，页脚之前），
+    内嵌面板挂在 assistant 气泡布局末尾（正文与内联槽位面板之后，页脚之前），
     与浮动卡的区别：无独立容器/标题/命令，生命周期跟随卡片，由宿主在「新卡出现」
     时迁卡（旧卡摘除、新卡接管）。
 
@@ -591,7 +591,7 @@ class CardInlinePanelInfo:
         plugin_name: 所属插件名
         panel_id: 面板唯一 ID
         widget_class: QWidget 子类，构造签名为 ``widget_class(parent)``
-        order: 同卡多面板时的排布顺序（升序；缺省 100，排在任务看板/成果栏之后）
+        order: 同卡多面板时的排布顺序（升序；缺省 100）
         metadata: 附加元数据
         history_loader: 会话重载时的历史数据提供者（见 ``register_card_inline_panel``）
     """
@@ -1778,11 +1778,21 @@ class UIPluginRegistry:
         """全部内嵌面板注册（order 升序）。"""
         return sorted(self._card_inline_panels.values(), key=lambda i: i.order)
 
-    def attach_card_inline_panel(self, panel_id: str, main_widget=None) -> Optional[Any]:
-        """把内嵌面板挂到宿主最新 assistant 卡片（跨卡迁移：旧卡摘除、新卡接管）。
+    def attach_card_inline_panel(
+        self, panel_id: str, main_widget=None, *, card=None, session_id: Optional[str] = None
+    ) -> Optional[Any]:
+        """把内嵌面板挂到宿主最新 assistant 卡片（同会话内跨卡迁移：旧卡摘除、新卡接管）。
 
-        迁移语义同任务看板（运行态是「当前状态」，每轮跟随最新卡）。宿主优先序：
+        （运行态是「当前状态」型面板时，每轮跟随最新卡）。宿主优先序：
         调用方传入的 main_widget → Tab 全局宿主 → 注册时的主窗口。
+
+        ⚠️ 迁卡按 ``(window_id, session_id)`` 分桶：多窗口共用一个 panel_id，同窗口
+        多会话也各自一桶——只按窗口分桶时，切会话会把另一会话卡片上的实例摘掉并把
+        面板挂到当前会话卡（待办/运行区这类「当前状态」面板会跨会话串数据）。
+
+        Args:
+            card: 显式目标卡片（事件投影路径传入结果所属卡片）；缺省走宿主当前/最新卡
+            session_id: 目标会话；缺省取 ``mw._current_session_id``
 
         Returns:
             面板实例；注册缺失 / 宿主无卡 / 卡片不支持槽位 / 创建失败返回 None。
@@ -1795,32 +1805,35 @@ class UIPluginRegistry:
             return None
         if not _widget_alive(mw):
             return None
-        card = getattr(mw, "_current_assistant_card", None)
-        if not _widget_alive(card):
-            finder = getattr(mw, "_find_latest_assistant_card", None)
-            card = finder() if callable(finder) else None
-        if not _widget_alive(card):
+        target = card if _widget_alive(card) else None
+        if target is None:
+            target = getattr(mw, "_current_assistant_card", None)
+            if not _widget_alive(target):
+                finder = getattr(mw, "_find_latest_assistant_card", None)
+                target = finder() if callable(finder) else None
+        if not _widget_alive(target):
             return None
-        # 旧卡摘除：只保留最新卡片上的实例（同 _sync_todo_panel 语义）。
-        # 按宿主窗口分桶：多窗口共用一个 panel_id，A 窗口 attach 不能摘掉 B 窗口的卡。
+        # 旧卡摘除：同 (窗口, 会话) 桶内只保留最新卡片上的实例
         host_wid = str(getattr(mw, "_window_id", "") or "")
+        sid = str(session_id if session_id is not None else getattr(mw, "_current_session_id", "") or "")
+        bucket = f"{host_wid}:{sid}"
         win_refs = self._inline_panel_cards.setdefault(panel_id, {})
-        prev = win_refs.get(host_wid)
+        prev = win_refs.get(bucket)
         prev_card = prev() if isinstance(prev, weakref.ref) else prev
-        if _widget_alive(prev_card) and prev_card is not card:
+        if _widget_alive(prev_card) and prev_card is not target:
             try:
                 prev_card.remove_inline_panel(panel_id)
             except (RuntimeError, AttributeError):
                 pass
-        ensure = getattr(card, "ensure_inline_panel", None)
+        ensure = getattr(target, "ensure_inline_panel", None)
         if not callable(ensure):
             return None
         panel = ensure(panel_id)
         if panel is not None:
             try:
-                win_refs[host_wid] = weakref.ref(card)
+                win_refs[bucket] = weakref.ref(target)
             except TypeError:
-                win_refs[host_wid] = card
+                win_refs[bucket] = target
         return panel
 
     def hydrate_inline_panels(self, card, batch: Any, main_widget=None) -> None:

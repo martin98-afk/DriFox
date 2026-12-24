@@ -638,13 +638,13 @@ def test_last_selection_survives_pending_slide(panel, qtbot, monkeypatch, last_i
 # ── 其他契约 ──
 
 def test_no_tasks_page_attribute(panel):
-    """工作台不再持有任务区（任务看板归消息卡片 inline_todo_panel）"""
+    """工作台不再持有任务区（任务列表归 system-core 插件的卡片内嵌面板）"""
     assert not hasattr(panel, "tasks_page")
     assert not hasattr(panel, "_body_splitter")
 
 
 def test_panel_has_no_todo_api(panel):
-    """工作台不再暴露 update_todos（宿主改推 _sync_todo_panel）"""
+    """工作台不再暴露 update_todos（任务列表由 system-core 插件投影到消息卡片）"""
     assert not hasattr(panel, "update_todos")
 
 
