@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 from qfluentwidgets import ScrollArea
 from app.utils.design_tokens import CardStyles, Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.scroll_tuning import install_fast_wheel
-from app.utils.utils import get_font_family_css
+from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.elided_label import _ElidedLabel
 
 ITEM_HEIGHT = 36
@@ -307,7 +307,7 @@ def _file_item_bg_css(state: int, selected_bg: str, hover_bg: str) -> str:
         "FileMentionItemWidget {"
         f" background-color: {bg};"
         " border: none;"
-        " border-radius: 4px;"
+        " border-radius: 9px;"
         " }"
     )
     if len(_FILE_ITEM_BG_CSS_CACHE) >= _FILE_ITEM_BG_CSS_CACHE_MAX:
@@ -323,7 +323,7 @@ _MENTION_ICON_SIZE = 20
 
 
 def _mention_icon_pixmap(icon_path: str) -> Optional[QPixmap]:
-    """读 mention 条目头像为圆形 pixmap；失败返回 None（回退 emoji）
+    """读 mention 条目头像为圆形 pixmap；失败返回 None（回退线性图标）
 
     主线程同步读小头像文件（助手头像通常 <100KB），数量有限，
     命中模块级缓存后零 I/O。
@@ -369,92 +369,7 @@ class FileMentionItemWidget(QWidget):
     clicked = pyqtSignal()
     hovered = pyqtSignal(object)  # 鼠标悬停时发射自身引用
 
-    # 扩展名 → emoji 映射（复用 memory_card 的风格，比 IconWidget 轻量无数倍）
-    _EMOJI_MAP = {
-        # 代码
-        ".py": "🐍",
-        ".pyw": "🐍",
-        ".pyx": "🐍",
-        ".js": "🟨",
-        ".jsx": "⚛️",
-        ".mjs": "🟨",
-        ".cjs": "🟨",
-        ".ts": "🔷",
-        ".tsx": "⚛️",
-        ".html": "🌐",
-        ".htm": "🌐",
-        ".css": "🎨",
-        ".scss": "🎨",
-        ".less": "🎨",
-        ".java": "☕",
-        ".go": "🐹",
-        ".rs": "🦀",
-        ".rb": "💎",
-        ".php": "🐘",
-        ".swift": "🍎",
-        ".kt": "🤖",
-        ".c": "🔶",
-        ".cpp": "🔶",
-        ".h": "🔶",
-        ".hpp": "🔶",
-        ".cs": "🔷",
-        ".sql": "🗃️",
-        ".sh": "💻",
-        ".bash": "💻",
-        ".zsh": "💻",
-        ".ps1": "💻",
-        ".cmd": "💻",
-        # 文档
-        ".md": "📝",
-        ".rst": "📝",
-        ".txt": "📄",
-        ".log": "📄",
-        ".json": "🔧",
-        ".xml": "🔧",
-        ".yaml": "🔧",
-        ".yml": "🔧",
-        ".toml": "🔧",
-        ".ini": "🔧",
-        ".cfg": "🔧",
-        ".conf": "🔧",
-        ".csv": "📊",
-        ".tsv": "📊",
-        ".pdf": "📕",
-        # 图片
-        ".png": "🖼️",
-        ".jpg": "🖼️",
-        ".jpeg": "🖼️",
-        ".gif": "🖼️",
-        ".bmp": "🖼️",
-        ".svg": "🖼️",
-        ".webp": "🖼️",
-        ".ico": "🖼️",
-        # 视频
-        ".mp4": "🎬",
-        ".avi": "🎬",
-        ".mov": "🎬",
-        ".mkv": "🎬",
-        ".webm": "🎬",
-        ".flv": "🎬",
-        ".m4v": "🎬",
-        # 音频
-        ".mp3": "🎵",
-        ".wav": "🎵",
-        ".flac": "🎵",
-        ".aac": "🎵",
-        ".ogg": "🎵",
-        ".wma": "🎵",
-        ".m4a": "🎵",
-        # 压缩包
-        ".zip": "📦",
-        ".rar": "📦",
-        ".7z": "📦",
-        ".tar": "📦",
-        ".gz": "📦",
-        ".bz2": "📦",
-        ".xz": "📦",
-        ".zst": "📦",
-    }
+    directoryRequested = pyqtSignal(object)
 
     def __init__(self, file_data: Dict[str, str], query: str, parent=None):
         super().__init__(parent)
@@ -468,17 +383,6 @@ class FileMentionItemWidget(QWidget):
         self.setCursor(Qt.PointingHandCursor)
         self._setup_ui()
 
-    @staticmethod
-    def _get_file_emoji(filepath: str, item_type: str = "") -> str:
-        """根据文件路径返回对应的 emoji 图标
-
-        优先使用 item_type 判断目录（来自缓存的 type 字段，避免 os.path.isdir I/O）
-        """
-        if item_type == "dir":
-            return "📁"
-        ext = os.path.splitext(filepath)[1].lower()
-        return FileMentionItemWidget._EMOJI_MAP.get(ext, "📄")
-
     def _setup_ui(self):
         self.setAttribute(Qt.WA_StyledBackground, True)
 
@@ -486,8 +390,7 @@ class FileMentionItemWidget(QWidget):
         layout.setContentsMargins(8, 0, 12, 0)
         layout.setSpacing(6)
 
-        emoji = self._get_file_emoji(self._data["path"], self._data.get("type", ""))
-        self._icon_label = QLabel(emoji)
+        self._icon_label = QLabel()
         self._icon_label.setFixedWidth(20)
         self._icon_label.setAlignment(Qt.AlignCenter)
         self._icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -512,10 +415,12 @@ class FileMentionItemWidget(QWidget):
                 background: transparent;
             }}
         """)
-        layout.addWidget(self._path_label, 1)
+        self._path_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        layout.addWidget(self._path_label)
 
-        # mention 条目专属：右侧描述小字（文件项恒隐藏）
-        self._desc_label = QLabel("")
+        # 父路径、助手简介或会话时间，空间不足时优先让位给名称。
+        self._desc_label = _ElidedLabel()
+        self._desc_label.setMinimumWidth(0)
         self._desc_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._desc_label.setStyleSheet(f"""
             QLabel {{
@@ -524,10 +429,9 @@ class FileMentionItemWidget(QWidget):
                 background: transparent;
             }}
         """)
-        self._desc_label.hide()
-        layout.addWidget(self._desc_label, 0, Qt.AlignRight)
+        layout.addWidget(self._desc_label, 1)
 
-        # 目录项专属：右侧「进入目录 Tab ›」提示（进入下级目录时显示）
+        # 右侧始终预留操作提示宽度，选中时不挤动文字。
         self._hint_label = QLabel("")
         self._hint_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._hint_label.setStyleSheet(f"""
@@ -537,16 +441,12 @@ class FileMentionItemWidget(QWidget):
                 background: transparent;
             }}
         """)
-        self._hint_label.hide()
-        layout.addWidget(self._hint_label, 0, Qt.AlignRight)
+        self._hint_label.setFixedWidth(58)
+        self._hint_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        layout.addWidget(self._hint_label)
 
         self._apply_bg()
         self._update_display()
-
-    @staticmethod
-    def _is_special_type(item_type: str) -> bool:
-        """非文件类条目（插件提及 / 历史会话 / 分组标题 / 空态提示）"""
-        return item_type in ("mention", "session", "section_title", "empty_hint")
 
     def _apply_path_style(self, section: bool):
         """路径/标题标签样式：普通条目主色 13px；分组标题次色 12px"""
@@ -559,16 +459,6 @@ class FileMentionItemWidget(QWidget):
                 background: transparent;
             }}
         """)
-
-    def _apply_mention_icon(self) -> None:
-        """mention 条目图标：有头像用 pixmap，否则 🤖 emoji"""
-        pm = _mention_icon_pixmap(self._data.get("icon_path", ""))
-        if pm is not None:
-            self._icon_label.setPixmap(pm)
-            self._icon_label.setText("")
-        else:
-            self._icon_label.setPixmap(QPixmap())
-            self._icon_label.setText("🤖")
 
     def _apply_bg(self):
         """只更新背景色——比完整的 _apply_style（4×setStyleSheet）轻量得多
@@ -585,7 +475,7 @@ class FileMentionItemWidget(QWidget):
         - 变化时才生成样式，且样式字符串按 (状态, 颜色) 缓存（主题切换时
           颜色变化会让缓存键自然失效，无需手动清理）。
         """
-        selected_bg = Colors.REALTIME_TAG_BG
+        selected_bg = "rgba(128, 128, 128, 0.13)"
         hover_bg = Colors.HOVER_BG
         state = (1 if self._selected else 2 if self._hovered else 0, selected_bg, hover_bg)
         if state == self._bg_state:
@@ -651,67 +541,33 @@ class FileMentionItemWidget(QWidget):
         rel = self._data.get("relative_path", "")
         item_type = self._data.get("type", "")
 
-        # 分组标题行（智能体 / 会话 / 文件）：次色小字，无图标无交互
-        if item_type in ("section_title", "empty_hint"):
-            self._icon_label.setText("")
-            self._icon_label.setPixmap(QPixmap())
-            self._apply_path_style(section=True)
-            self._path_label.setText(self._data.get("name", ""))
-            self._desc_label.setVisible(False)
-            self._hint_label.setVisible(False)
-            return
-
-        # 历史会话条目：💬 + 会话标题（带搜索高亮），右侧显示更新时间
-        if item_type == "session":
-            self._icon_label.setPixmap(QPixmap())
-            self._icon_label.setText("💬")
-            self._apply_path_style(section=False)
-            name = self._data.get("name", rel)
-            self._path_label.setText(name)
-            if self._query:
-                hls = self._all_highlight_queries(name, self._query)
-                if hls:
-                    self._path_label.setHighlights(hls, Colors.SEARCH_HIGHLIGHT)
-            desc = self._data.get("description", "").strip()
-            self._desc_label.setText(desc)
-            self._desc_label.setVisible(bool(desc))
-            self._hint_label.setVisible(False)
-            return
-
-        self._apply_path_style(section=False)
-        self._desc_label.setVisible(False)
-
-        # 目录进入提示：仅浏览模式（enterable 由 load_items 对当前层目录标记）
-        if item_type == "dir" and self._data.get("enterable"):
-            self._hint_label.setText("进入目录 Tab ›")
-            self._hint_label.setVisible(True)
+        muted = item_type in ("section_title", "empty_hint")
+        self._apply_path_style(section=muted)
+        name = self._data.get("display_name") or self._data.get("name") or os.path.basename(rel)
+        desc = self._data.get("description", "").strip()
+        if muted:
+            self._icon_label.clear()
+        elif item_type == "mention":
+            avatar = _mention_icon_pixmap(self._data.get("icon_path", ""))
+            self._icon_label.setPixmap(avatar or get_icon("团队").pixmap(16, 16))
+        elif item_type == "session":
+            self._icon_label.setPixmap(get_icon("message-square").pixmap(16, 16))
         else:
-            self._hint_label.setVisible(False)
+            icon = "folder" if item_type == "dir" else "read"
+            self._icon_label.setPixmap(get_icon(icon).pixmap(16, 16))
+            desc = rel.rpartition("/")[0] if self._query else ""
 
-        # 浏览模式下列表只显示本级名称（display_name），搜索模式显示完整相对路径
-        display = self._data.get("display_name") or rel
-        self._path_label.setText(display)
-        if self._data.get("type") == "mention":
-            # mention 条目：名称 + 右侧「描述 · 来源插件」，无路径高亮
-            self._path_label.setText(self._data.get("name", rel))
-            desc = self._data.get("description", "").strip()
-            source = self._data.get("source", "").strip()
-            # QLabel 富文本：描述继承主题灰，来源更淡并加「·」分隔
-            if desc and source:
-                rich = f"{desc}&nbsp;&nbsp;<span style='color:{Colors.REALTIME_TEXT_SECONDARY}'>· {source}</span>"
-            elif source:
-                rich = f"<span style='color:{Colors.REALTIME_TEXT_SECONDARY}'>{source}</span>"
-            else:
-                rich = desc
-            self._desc_label.setText(rich)
-            self._desc_label.setVisible(bool(rich))
-            self._hint_label.setVisible(False)
-            self._apply_mention_icon()
-            return
-        if self._query:
-            hls = self._all_highlight_queries(display, self._query)
-            if hls:
-                self._path_label.setHighlights(hls, Colors.SEARCH_HIGHLIGHT)
+        for label, text in ((self._path_label, name), (self._desc_label, desc)):
+            label.setText(text)
+            if self._query:
+                matches = self._all_highlight_queries(text, self._query)
+                if matches:
+                    label.setHighlights(matches, Colors.SEARCH_HIGHLIGHT)
+        self._update_hint()
+
+    def _update_hint(self):
+        directory = self._data.get("type") == "dir"
+        self._hint_label.setText(("Tab  ›" if directory else "↵") if self._selected else "")
 
     def update_data(self, file_data: Dict[str, str], query: str):
         """更新 widget 数据并刷新显示（用于回收复用）
@@ -720,12 +576,6 @@ class FileMentionItemWidget(QWidget):
         """
         self._data = file_data
         self._query = query
-        # 更新图标（类型可能变化；mention/session/section 由 _update_display 处理）
-        if not self._is_special_type(file_data.get("type", "")):
-            emoji = self._get_file_emoji(file_data["path"], file_data.get("type", ""))
-            self._icon_label.setPixmap(QPixmap())
-            self._icon_label.setText(emoji)
-        # 更新路径显示
         self._update_display()
 
     def reuse(self, file_data: Dict[str, str], query: str):
@@ -746,6 +596,7 @@ class FileMentionItemWidget(QWidget):
         leaveEvent 只清 _hovered，保持 _selected，确保鼠标离开后键盘仍可继续导航。
         """
         self._selected = selected
+        self._update_hint()
         if self._data.get("type") == "empty_hint":
             return  # 空态提示行无选中态
         # 不再在 selected 时清空 _hovered —— hover 即选中，两者共存
@@ -768,6 +619,9 @@ class FileMentionItemWidget(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.LeftButton:
+            if self._data.get("type") == "dir" and self._hint_label.geometry().contains(event.pos()):
+                self.directoryRequested.emit(self._data["relative_path"])
+                return
             self.clicked.emit()
         super().mousePressEvent(event)
 
@@ -794,6 +648,7 @@ class FileMentionCard(QWidget):
         self._filtered_items: List[Dict[str, str]] = []
         self._selected_index = 0
         self._last_selected_index = -1
+        self._completion_budget = None
         self._item_widgets: List[FileMentionItemWidget] = []
         self._visible = False
         self._current_query = ""
@@ -896,7 +751,8 @@ class FileMentionCard(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
 
         Colors.refresh()
-        self.setStyleSheet(CardStyles.floating("FileMentionCard"))
+        style = CardStyles.floating("FileMentionCard", alpha=255, border="rgba(128,128,128,0.32)")
+        self.setStyleSheet(style + "FileMentionCard {border-radius: 16px;}")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -954,7 +810,8 @@ class FileMentionCard(QWidget):
         refresh_theme（懒加载下通常仅几十个，成本可忽略）。
         """
         Colors.refresh()
-        self.setStyleSheet(CardStyles.floating("FileMentionCard"))
+        style = CardStyles.floating("FileMentionCard", alpha=255, border="rgba(128,128,128,0.32)")
+        self.setStyleSheet(style + "FileMentionCard {border-radius: 16px;}")
         if hasattr(self, "_scroll_area") and self._scroll_area is not None:
             self._scroll_area.setStyleSheet(f"""
                 QScrollArea, QScrollArea * {{
@@ -1656,6 +1513,7 @@ class FileMentionCard(QWidget):
             else:
                 w = FileMentionItemWidget(item, self._current_query, self._scroll_content)
                 w.clicked.connect(self._on_item_clicked)
+                w.directoryRequested.connect(self._enter_dir)
                 w.hovered.connect(self._on_item_hovered)
                 new_widgets.append(w)
 
@@ -1695,6 +1553,7 @@ class FileMentionCard(QWidget):
             for item in self._filtered_items[self._rendered_count : end]:
                 w = FileMentionItemWidget(item, self._current_query, self._scroll_content)
                 w.clicked.connect(self._on_item_clicked)
+                w.directoryRequested.connect(self._enter_dir)
                 w.hovered.connect(self._on_item_hovered)
                 self._item_widgets.append(w)
                 self._scroll_layout.addWidget(w)
@@ -1956,7 +1815,7 @@ class FileMentionCard(QWidget):
         Ctrl+↑ 继续回上一组（与 IDE「上一个方法」惯例一致）。
         跳转后滚动到该分类顶部（分组标题行）对齐视口顶部。
         """
-        starts: List[int] = []
+        starts: List[int] = list(getattr(self, "_group_starts", []))
         n = len(self._filtered_items)
         for i, item in enumerate(self._filtered_items):
             if item.get("type") == "section_title" and i + 1 < n and not self._is_section_index(i + 1):
@@ -2112,10 +1971,24 @@ class FileMentionCard(QWidget):
         )
         self._session_refresh_thread.start()
 
+    def set_completion_budget(self, budget):
+        if self._completion_budget == budget:
+            return
+        self._completion_budget = budget
+        inset = 7 if budget is not None else 0
+        self.layout().setContentsMargins(inset, inset, inset, inset)
+        self._breadcrumb_bar.setVisible(budget is None or bool(self._browse_rel))
+        if self._filtered_items:
+            self.setFixedHeight(self._card_height(len(self._filtered_items)))
+
     def _card_height(self, rows: int) -> int:
         """按可见行数计算卡片总高（含面包屑条）"""
         if rows <= 0:
             return 0
+        if self._completion_budget is not None:
+            extra = 14 + (BREADCRUMB_HEIGHT if self._browse_rel else 0)
+            fit = max(1, (self._completion_budget - extra) // ITEM_HEIGHT)
+            return min(self._completion_budget, min(rows, fit, 8) * ITEM_HEIGHT + extra)
         return min(rows, MAX_VISIBLE_ITEMS) * ITEM_HEIGHT + BREADCRUMB_HEIGHT
 
     def load_items(self, query: str = ""):
@@ -2179,8 +2052,16 @@ class FileMentionCard(QWidget):
         else:
             sections = [("助手", mention_items), ("文件", file_items), ("会话", session_items)]
         combined: List[Dict[str, str]] = []
+        self._group_starts = []
+        if self._completion_budget is not None:
+            self._breadcrumb_bar.setVisible(bool(self._browse_rel))
         for title, entries in sections:
             if not entries:
+                continue
+            if self._completion_budget is not None:
+                # 首页省去标题行，但保留按组跳转的键盘语义。
+                self._group_starts.append(len(combined))
+                combined.extend(entries)
                 continue
             combined.append(
                 {
@@ -2427,7 +2308,7 @@ class FileMentionCard(QWidget):
             # 已有可见内容（TTL 重扫的常态）时保持当前高度，否则每次重扫
             # 都会把卡片瞬间压成一行再弹回。
             if not self._visible:
-                self.setFixedHeight(BREADCRUMB_HEIGHT + ITEM_HEIGHT)
+                self.setFixedHeight(self._card_height(1))
             self._visible = True
             self.setVisible(True)
             self.updateGeometry()

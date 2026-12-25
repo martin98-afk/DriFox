@@ -213,6 +213,10 @@ class CommandItemWidget(QWidget):
         layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(8)
 
+        self._icon = QLabel(self)
+        self._icon.setFixedWidth(18)
+        layout.addWidget(self._icon)
+
         # 名称标签（不压缩，显示完整名称）
         self._name_label = QLabel()
         self._name_label.setObjectName("nameLabel")
@@ -249,6 +253,11 @@ class CommandItemWidget(QWidget):
         self._shortcut_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._shortcut_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         layout.addWidget(self._shortcut_label)
+
+        self._enter = QLabel("↵", self)
+        self._enter.setObjectName("shortcutLabel")
+        self._enter.setFixedWidth(18)
+        layout.addWidget(self._enter)
 
         # 类型标签（始终创建，根据 item 类型动态显示/隐藏）
         self._tag_label = QLabel()
@@ -298,14 +307,15 @@ class CommandItemWidget(QWidget):
         # Colors.refresh() 不在此处调用——颜色在 show_card 时刷新一次即可
         # 避免每次导航/悬停都读配置文件
 
+        self._enter.setText("↵" if self._selected else "")
         if self._selected:
-            bg = Colors.REALTIME_TAG_BG
+            bg = "rgba(128, 128, 128, 0.13)"
         elif self._hovered:
             bg = Colors.HOVER_BG
         else:
             bg = "transparent"
 
-        desc_fg = Colors.TEXT_PRIMARY if self._selected else Colors.TEXT_SECONDARY
+        desc_fg = Colors.TEXT_SECONDARY
 
         item_type = self._data["type"]
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
@@ -329,7 +339,7 @@ class CommandItemWidget(QWidget):
             CommandItemWidget {{
                 background-color: {bg};
                 border: none;
-                border-radius: 4px;
+                border-radius: 9px;
             }}
             CommandItemWidget QLabel#nameLabel {{
                 color: {Colors.TEXT_PRIMARY};
@@ -344,10 +354,7 @@ class CommandItemWidget(QWidget):
             CommandItemWidget QLabel#shortcutLabel {{
                 color: {Colors.TEXT_SECONDARY};
                 {ff} {font_size_css(10)};
-                background: rgba(128,128,128,0.1);
-                border-radius: 3px;
-                padding: 1px 5px;
-                font-weight: bold;
+                background: transparent;
             }}
             CommandItemWidget QLabel#tagLabel {{
                 color: {tag_fg};
@@ -383,6 +390,20 @@ class CommandItemWidget(QWidget):
         否则混入 HTML 会破坏渲染导致卡片消失。
         """
         name = self._data["name"]
+        icon = {
+            "branch": "分支",
+            "clear": "brush-cleaning",
+            "compact": "scissors",
+            "diff": "差异对比",
+            "goal": "compass",
+            "history": "历史对话",
+            "model_selector": "大模型",
+            "new": "临时会话",
+            "project_selector": "folder",
+            "settings": "setting",
+            "share": "share-2",
+        }.get(name, "plug" if self._data.get("subtype") == "ui_plugin" else "shell")
+        self._icon.setPixmap(get_icon(icon).pixmap(16, 16))
         display_name = self._data.get("display_name", name)
         item_type = self._data["type"]
         display_text = f"/{display_name}" if item_type == "command" else display_name
@@ -870,6 +891,7 @@ class CommandCard(QWidget):
         # 否则过滤后卡片变矮、容器保持旧高度 → 最后一行下方留白（同 Question 卡片）。
         self.setProperty(CardContainer.FOLLOW_CONTENT_PROP, True)
         # 卡片当前目标高度（heightForWidth 供容器 follow_content 分支锁定高度用）
+        self._completion_budget = None
         self._card_target_height = 0
         self.setVisible(False)
         self._setup_ui()
@@ -964,7 +986,8 @@ class CommandCard(QWidget):
         抽出为独立方法以便主题切换时重新调用。
         """
         Colors.refresh()
-        self.setStyleSheet(CardStyles.floating("CommandCard"))
+        style = CardStyles.floating("CommandCard", alpha=255, border="rgba(128,128,128,0.32)")
+        self.setStyleSheet(style + "CommandCard {border-radius: 16px;}")
 
     def _apply_content_surface(self):
         """主列表内容层不透明实底（滚动 blit 前置条件，视觉等价）
@@ -1295,6 +1318,11 @@ class CommandCard(QWidget):
         Args:
             item: 可选的选中项数据；为 None 时从 _filtered_items 与 _selected_index 推导
         """
+        if self._completion_budget is not None and not self._detail_mode:
+            if self._desc_tooltip_label is not None:
+                self._desc_tooltip_label.hide()
+            self._has_tooltip_text = False
+            return
         # 延迟创建悬浮气泡（需要顶层窗口）
         self._ensure_desc_tooltip()
         lbl = getattr(self, "_desc_tooltip_label", None)
@@ -1400,6 +1428,18 @@ class CommandCard(QWidget):
         self._position_desc_tooltip()
         lbl.setVisible(True)
 
+    def set_completion_budget(self, budget):
+        if self._completion_budget == budget:
+            return
+        self._completion_budget = budget
+        inset = 7 if budget is not None else 0
+        self.layout().setContentsMargins(inset, inset, inset, inset)
+        if self._detail_mode:
+            self._adjust_detail_height()
+        elif self._filtered_items and not self.isHidden():
+            self._apply_list_height()
+            self._update_desc_tooltip()
+
     def _apply_list_height(self):
         """统一刷新卡片总高度：仅命令列表高度（含分区分隔线）
 
@@ -1434,6 +1474,14 @@ class CommandCard(QWidget):
         if self._detail_mode:
             return
 
+        if self._completion_budget is not None:
+            rows = min(item_count, 8)
+            while rows > 1 and self._natural_height_for(rows) + 14 > self._completion_budget:
+                rows -= 1
+            self._card_target_height = min(self._completion_budget, self._natural_height_for(rows) + 14)
+            self.setFixedHeight(self._card_target_height)
+            self._sync_visible_slots()
+            return
         visible = min(item_count, MAX_VISIBLE_ITEMS)
         natural = self._natural_height_for(visible)
 
@@ -1881,6 +1929,12 @@ class CommandCard(QWidget):
             content_height = 0
 
         total_height = v_margin + desc_height + spacing + hint_height + content_height + pos_hint_height
+        if self._completion_budget is not None:
+            total_height += 14
+            if content_height:
+                scroll = self._detail_value_scroll if self._value_selection_mode else self._detail_params_scroll
+                scroll.setFixedHeight(max(0, content_height - max(0, total_height - self._completion_budget)))
+            total_height = min(total_height, self._completion_budget)
         self._card_target_height = total_height
         self.setFixedHeight(total_height)
 

@@ -101,8 +101,8 @@ class _FileChangeRow(QFrame):
         self._added.setObjectName("added")
         self._removed = QLabel(f"−{change['deletions']}", self)
         self._removed.setObjectName("removed")
-        for label, amount in ((self._added, change["additions"]), (self._removed, change["deletions"])):
-            label.setProperty("zero", amount == 0)
+        self._added.setVisible(bool(change["additions"]))
+        self._removed.setVisible(bool(change["deletions"]))
         self._chevron = QLabel("›", self)
         self._chevron.setObjectName("chevron")
         self._chevron.setFixedWidth(14)
@@ -158,7 +158,7 @@ class FileChangesPanel(QFrame):
         self.more.setCursor(Qt.PointingHandCursor)
         self.more.clicked.connect(self.toggle_files)
         self.footer = QGridLayout()
-        self.footer.setContentsMargins(0, 0, 7, 0)
+        self.footer.setContentsMargins(0, 0, 7, 3)
         self.footer.setSpacing(2)
         self.footer.setColumnStretch(0, 1)
         body_layout.addLayout(self.footer)
@@ -204,11 +204,10 @@ class FileChangesPanel(QFrame):
             QLabel {{ {Style.text_css()} border: none; }}
             QLabel#directory, QLabel#chevron {{ {Style.text_css(secondary=True)} }}
             QLabel#chevron {{ {font_size_css(16)}; }}
-            QLabel#added, QLabel#removed {{ {font_size_css(Style.DETAIL)}; }}
+            QLabel#added, QLabel#removed {{ {Style.text_css(secondary=True)} }}
             QLabel#added {{ color: {self._added_color}; }}
             QLabel#removed {{ color: {self._removed_color}; }}
             {Style.action_css("QToolButton")}
-            QLabel#added[zero="true"], QLabel#removed[zero="true"] {{ color: {Colors.TEXT_MUTED}; }}
         """)
         Style.style_more(self.more, self.expanded)
         for button, _, icon, _ in self._actions:

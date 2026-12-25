@@ -28,11 +28,12 @@ file   徽标+名   双击系统程序；左键拖拽导出；右键菜单
 
 缩略图懒解码：折叠态画廊与展开列表分两队列分帧解码（每拍一张），
 4K PNG 全量解码约百毫秒级，一帧一张不会卡死 UI 线程。折叠画廊所有
-缩略图统一 64×64 方格（方向 C，用户拍板），块数按宽度计算，溢出收进
+缩略图统一 84×84 方格（方向 C，用户拍板），块数按宽度计算，溢出收进
 「+N」；cover 裁切由自绘圆角完成，点击缩略图/展开列表仍可看完整图。
 
 每个成果可带 ``description``（说明它是干什么的）：展开行在文件名下固定
 显示说明，最多两行、末行省略；折叠态只显示大图缩略图，说明留在 tooltip。
+共用面板保留画廊，普通文件在下方单行显示，图片不再重复列入文件清单。
 
 数据入口按 ``path`` 合并（同路径原位更新、新路径追加），同轮多次推送不会
 互相覆盖；历史会话加载时由 ``render_batch_to_assistant_card`` 从 tool 消息的
@@ -524,6 +525,7 @@ class InlineArtifactPanel(QWidget):
         self._drag_press_pos = None
         self._drag_started = False
         # 折叠画廊当前可见槽位数：宽度变化只在槽位数变化时重建（防逐像素重排/重解码）
+        self._gallery_expanded = False
         self._strip_slot_count = -1
         self._strip_side = 0
         self._list_cols = 1
@@ -552,10 +554,11 @@ class InlineArtifactPanel(QWidget):
         strip_box.setSpacing(0)
         strip_row = QWidget(self._thumb_strip)
         strip_row.setStyleSheet("background: transparent;")
-        self._strip_layout = QHBoxLayout(strip_row)
+        strip_row.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._strip_layout = QGridLayout(strip_row)
+        self._strip_layout.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._strip_layout.setContentsMargins(0, 0, 0, 0)
         self._strip_layout.setSpacing(_COLLAPSED_GAP)
-        self._strip_layout.addStretch(1)
         strip_box.addWidget(strip_row)
         self._summary_label = ElidedLabel("", self._thumb_strip)
         self._summary_label.setObjectName("artifactSummary")
@@ -583,10 +586,11 @@ class InlineArtifactPanel(QWidget):
     def inline_tab(self):
         if self._items:
             count = len(self._items)
-            return dict(title="成果", icon="upload-file", count=str(count), summary=f"{count} 项成果")
+            has_images = any(item["kind"] == "image" for item in self._items)
+            return dict(title="成果", icon="upload-file", count=str(count), summary=f"{count} 项成果", open=has_images)
 
     def set_tabbed(self, tabbed):
-        """共用标题后直接展示清单，排序入口移到清单末尾。"""
+        """共用标题后直接展示清单，排序入口移到文件右键菜单。"""
         self._tabbed = tabbed
         if self._list_anim is not None:
             self._list_anim.stop()
@@ -595,39 +599,25 @@ class InlineArtifactPanel(QWidget):
         self._collapsed = not tabbed
         self._header.setVisible(not tabbed)
         self._list_wrap.setMaximumHeight(_QWIDGETSIZE_MAX)
-        self._list_wrap.setVisible(tabbed)
-        self._thumb_strip.hide()
-        button = self._header._options_btn
-        if tabbed:
-            self.layout().addWidget(button, 0, Qt.AlignRight)
-            button.setText("排序选项")
-            button.setVisible(len(self._items) > 1)
-        else:
-            self._header.add_accessory(button)
-            button.setText("选项")
-            button.hide()
+        self._gallery_expanded = False
+        self._list_wrap.hide()
+        self._header._options_btn.hide()
         margins = (0, 0, 0, 0) if tabbed else (8, 6, 8, 6)
         self._list_layout.setContentsMargins(*margins)
         self._list_layout.setVerticalSpacing(1 if tabbed else _LIST_GAP)
         self._style_strip()
         if self._items:
             # 成果可能早于其他面板到达，合并时同步更新已有行。
-            self._rebuild_rows()
-            self._schedule_thumb_decode()
+            self._rebuild()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
-        if self._collapsed:
-            # 宽度变化只影响折叠画廊的可见槽位数；槽位数/格宽变化才重建
-            if not self._items:
-                return
-            if self._strip_needs_rebuild():
-                self._rebuild_thumb_strip()
-                self._schedule_strip_decode()
-                self._emit_height_chain()
+        if not self._items:
             return
-        # 展开态：列数跨阈值才重排（不逐像素重建）
-        if self._items and self._needs_list_reflow():
+        if self._strip_needs_rebuild():
+            self._rebuild_thumb_strip()
+            self._emit_height_chain()
+        if not self._collapsed and self._needs_list_reflow():
             self._rebuild_rows()
             self._schedule_thumb_decode()
             self._emit_height_chain()
@@ -708,7 +698,7 @@ class InlineArtifactPanel(QWidget):
         else:
             start = wrap.maximumHeight() if old is not None else max(wrap.height(), 1)
             wrap.setMaximumHeight(start)
-            target = self._thumb_strip.height() if self._strip_layout.count() > 1 else 0
+            target = self._thumb_strip.height() if self._strip_layout.count() > 0 else 0
         self._list_natural_h = max(wrap.sizeHint().height(), 1)
         anim = QPropertyAnimation(wrap, b"maximumHeight", self)
         self._list_anim = anim
@@ -766,7 +756,7 @@ class InlineArtifactPanel(QWidget):
     def _show_strip_after_collapse(self) -> None:
         """折叠动画收尾：画廊回归 + 解码调度（高度已在动画前算好，切换等高无缝）"""
         # 折叠带与清单互斥：折叠看缩略图，展开看完整行
-        self._thumb_strip.setVisible(self._collapsed and self._strip_layout.count() > 1)
+        self._thumb_strip.setVisible(self._collapsed and self._strip_layout.count() > 0)
         if self._collapsed:
             self._schedule_strip_decode()
 
@@ -781,15 +771,14 @@ class InlineArtifactPanel(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         """可见瞬间对账高度（欠账补 emit，契约同 InlineTodoPanel.showEvent）"""
         super().showEvent(event)
-        if self._collapsed and self._items and self._strip_needs_rebuild():
+        if self._strip_needs_rebuild():
             self._rebuild_thumb_strip()
         lay = self.layout()
         if lay is not None:
             lay.invalidate()
         self.updateGeometry()
-        if self._collapsed:
-            self._schedule_strip_decode()
-        else:
+        self._schedule_strip_decode()
+        if not self._collapsed:
             self._schedule_thumb_decode()
         self.heightChanged.emit()
 
@@ -801,13 +790,14 @@ class InlineArtifactPanel(QWidget):
         必须监听子控件自身，否则要等一次折叠/展开才恢复缩略图。
         """
         if obj is self._thumb_strip and event.type() == QEvent.Resize:
-            if self._collapsed and self._items and self._strip_needs_rebuild():
+            if self._strip_needs_rebuild():
                 self._rebuild_thumb_strip()
-                self._schedule_strip_decode()
                 self._emit_height_chain()
         return super().eventFilter(obj, event)
 
     def _strip_needs_rebuild(self) -> bool:
+        if not (self._collapsed or self._tabbed):
+            return False
         images = sum(1 for it in self._items if it["kind"] == "image")
         if not images:
             return False
@@ -874,6 +864,7 @@ class InlineArtifactPanel(QWidget):
             self._items = []
             self._last_sig = None
             self._show_all = False
+            self._gallery_expanded = False
             self._clear_items()
             self._clear_strip()
             self._thumb_strip.setVisible(False)
@@ -894,10 +885,6 @@ class InlineArtifactPanel(QWidget):
         if lay is not None:
             lay.invalidate()
         self.updateGeometry()
-        if self._collapsed:
-            self._schedule_strip_decode()
-        else:
-            self._schedule_thumb_decode()
         self.heightChanged.emit()
 
     def clear_artifacts(self) -> None:
@@ -905,6 +892,7 @@ class InlineArtifactPanel(QWidget):
         self._items = []
         self._last_sig = None
         self._show_all = False
+        self._gallery_expanded = False
         self._pending_thumbs = []
         self._clear_items()
         self._clear_strip()
@@ -943,14 +931,15 @@ class InlineArtifactPanel(QWidget):
         """实际使用列数不超过可见条目数：单个成果铺满整行"""
         if item_count is None:
             item_count = self._visible_item_count()
-        if item_count <= 0:
+        if self._tabbed or item_count <= 0:
             return 1
         return max(1, min(self._list_column_count(), item_count))
 
     def _rebuild(self) -> None:
-        if not self._tabbed:
-            self._rebuild_thumb_strip()
+        self._rebuild_thumb_strip()
         self._rebuild_rows()
+        if not self._collapsed:
+            self._schedule_thumb_decode()
 
     def _needs_list_reflow(self):
         cols = self._effective_list_cols()
@@ -963,12 +952,13 @@ class InlineArtifactPanel(QWidget):
         """按当前宽度重排展开行：窄时单列，宽时多列网格；单条铺满整行"""
         self._clear_items()
         display_items = self._display_items()
+        if self._tabbed:
+            display_items = [item for item in display_items if item["kind"] != "image"]
+            self._list_wrap.setVisible(bool(display_items))
         visible = display_items if self._show_all else display_items[:MAX_VISIBLE_ITEMS]
         cols = self._effective_list_cols(len(visible))
         self._list_cols = cols
         self._compact_actions = self._use_icon_actions(cols)
-        if self._tabbed:
-            self._header._options_btn.setVisible(len(display_items) > 1)
         for c in range(_LIST_MAX_COLS):
             self._list_layout.setColumnStretch(c, 1 if c < cols else 0)
         for idx, item in enumerate(visible):
@@ -998,7 +988,6 @@ class InlineArtifactPanel(QWidget):
         if lay is not None:
             lay.invalidate()
         self.updateGeometry()
-        self._schedule_thumb_decode()
         self.heightChanged.emit()
 
     def _display_items(self) -> List[Dict[str, Any]]:
@@ -1017,16 +1006,17 @@ class InlineArtifactPanel(QWidget):
             f" border-radius: {BorderRadius.SM}; {get_font_family_css()} {font_size_css(12)}; }}"
             f" QMenu::item:selected {{ background: {Colors.HOVER_BG}; }}"
         )
-        added = menu.addAction("按添加顺序")
-        added.setCheckable(True)
-        added.setChecked(self._sort_mode == "added")
-        added.triggered.connect(lambda: self._set_sort_mode("added"))
-        by_name = menu.addAction("按名称排序")
-        by_name.setCheckable(True)
-        by_name.setChecked(self._sort_mode == "name")
-        by_name.triggered.connect(lambda: self._set_sort_mode("name"))
-        menu.exec_(self._header._options_btn.mapToGlobal(self._header._options_btn.rect().bottomLeft()))
+        self._add_sort_actions(menu)
+        button = self._header._options_btn
+        menu.exec_(button.mapToGlobal(button.rect().bottomLeft()))
         menu.deleteLater()
+
+    def _add_sort_actions(self, menu):
+        for mode, label in (("added", "按添加顺序"), ("name", "按名称排序")):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._sort_mode == mode)
+            action.triggered.connect(lambda checked=False, m=mode: self._set_sort_mode(m))
 
     def _set_sort_mode(self, mode: str) -> None:
         if mode not in ("added", "name") or mode == self._sort_mode:
@@ -1034,7 +1024,6 @@ class InlineArtifactPanel(QWidget):
         self._sort_mode = mode
         self._rebuild()
         self.updateGeometry()
-        self._schedule_thumb_decode()
         self.heightChanged.emit()
 
     # ── 折叠态缩略图带 ──
@@ -1090,73 +1079,58 @@ class InlineArtifactPanel(QWidget):
         else:
             thumb.setText("…")
             self._pending_strip_thumbs.append((thumb, path, side, side))
-        thumb.mousePressEvent = lambda ev, p=path: self._on_strip_press(ev, p)
-        thumb.mouseReleaseEvent = lambda ev, p=path: self._on_strip_release(ev, p)
-        thumb.mouseMoveEvent = lambda ev, p=path, w=thumb: self._on_row_move(ev, p, w)
+        thumb.setAccessibleName(item["name"])
+        thumb.mousePressEvent = lambda ev: self._on_row_press(ev, path, "image", thumb)
+        thumb.mouseReleaseEvent = lambda ev: self._on_row_release(ev, path, "image", thumb)
+        thumb.mouseMoveEvent = lambda ev: self._on_row_move(ev, path, thumb)
         return thumb
 
-    def _rebuild_thumb_strip(self) -> None:
-        """折叠态单行画廊（方向 C）：统一 64×64，溢出收进 +N，非图片只入摘要
+    def _toggle_gallery(self, event) -> None:
+        if event.button() != Qt.LeftButton:
+            return
+        if not self._tabbed:
+            self._on_collapse_clicked()
+            return
+        # 共用面板没有独立折叠标题，+N 只切换图片网格，不触碰宿主的标签和文件行。
+        self._gallery_expanded = not self._gallery_expanded
+        self._rebuild_thumb_strip()
+        self._emit_height_chain()
 
-        槽位与块宽同一套常量；放得下时全部展示、绝不出 +N；放不下时最后
-        一个槽位让给 +N（+N 与图片同尺寸）。cover 裁切保证每格视觉满格。
-        """
+    def _rebuild_thumb_strip(self) -> None:
+        """独立面板折叠时保留一排大图，共用面板可原地展开多排。"""
         self._clear_strip()
-        images = [it for it in self._items if it["kind"] == "image"]
+        images = [it for it in self._display_items() if it["kind"] == "image"]
         if not images:
-            self._thumb_strip.setVisible(False)
-            self._summary_label.setVisible(False)
+            self._gallery_expanded = False
+            self._thumb_strip.hide()
             self._strip_slot_count = 0
             return
         slots = self._collapsed_slot_count(len(images))
         self._strip_slot_count = slots
-        overflowing = len(images) > slots
-        # +N 占一格：溢出时缩略图数 = slots-1（slots=1 时 0 图 + 仅计数入口）
-        visible = (slots - 1) if overflowing else len(images)
-        visible = max(0, min(visible, len(images)))
-        block_h = 0
-        for item in images[:visible]:
+        self._strip_side = side = self._strip_block_side()
+        columns = max(1, slots)
+        overflow = len(images) > slots
+        visible = max(0, slots - 1) if overflow and not self._gallery_expanded else len(images)
+        for index, item in enumerate(images[:visible]):
             thumb = self._build_strip_thumb(item)
-            block_h = max(block_h, thumb.height())
-            self._strip_layout.addWidget(thumb, 0, Qt.AlignVCenter)
-        rest = len(images) - visible
-        if rest > 0:
-            side = self._strip_block_side()
-            block_h = max(block_h, side)
-            more = QLabel(f"+{rest}", self._thumb_strip)
+            self._strip_layout.addWidget(thumb, index // columns, index % columns, Qt.AlignVCenter)
+        if overflow:
+            rest = len(images) - visible
+            more = QLabel(f"+{rest}" if rest else "收起", self._thumb_strip)
             more.setObjectName("artifactOverflow")
             more.setFixedSize(side, side)
             more.setAlignment(Qt.AlignCenter)
             more.setCursor(Qt.PointingHandCursor)
-            more.setToolTip(f"还有 {rest} 张图片，点击展开全部")
-            # 点 +N 直接进完整列表（折叠看图，展开找文件）
-            more.mousePressEvent = lambda _ev: self._on_collapse_clicked()
-            self._strip_layout.addWidget(more, 0, Qt.AlignVCenter)
-        self._strip_layout.addStretch(1)
-        self._summary_label.setText("")
-        self._summary_label.setVisible(False)
-        block_h = block_h or _COLLAPSED_THUMB
-        strip_layout = self._thumb_strip.layout()
-        sm = strip_layout.contentsMargins() if strip_layout is not None else QMargins(0, 0, 0, 0)
-        strip_h = sm.top() + sm.bottom() + block_h + 2 * _COLLAPSED_BORDER
-        total_h = strip_h
-        self._strip_side = self._strip_block_side()
-        self._thumb_strip.setFixedHeight(total_h)
+            more.setToolTip(f"还有 {rest} 张图片，点击展开全部" if rest else "收起图片")
+            more.mousePressEvent = self._toggle_gallery
+            self._strip_layout.addWidget(more, visible // columns, visible % columns, Qt.AlignVCenter)
+        rows = (self._strip_layout.count() + columns - 1) // columns
+        margins = self._thumb_strip.layout().contentsMargins()
+        height = rows * side + (rows - 1) * _COLLAPSED_GAP + margins.top() + margins.bottom()
+        self._thumb_strip.setFixedHeight(height + 2 * _COLLAPSED_BORDER)
         self._style_strip()
-        self._thumb_strip.setVisible(self._collapsed)
-
-    def _on_strip_press(self, ev: QMouseEvent, path: str) -> None:
-        """折叠带缩略图：左键按下记拖拽起点（单击预览在抬起时判定）"""
-        if ev.button() == Qt.LeftButton:
-            self._drag_press_pos = ev.pos()
-            self._drag_started = False
-
-    def _on_strip_release(self, ev: QMouseEvent, path: str) -> None:
-        started = self._drag_started
-        self._drag_press_pos = None
-        self._drag_started = False
-        if ev.button() == Qt.LeftButton and not started:
-            self.previewImageRequested.emit(path)
+        self._thumb_strip.setVisible(self._tabbed or self._collapsed)
+        self._schedule_strip_decode()
 
     # ── 条目行 ──
 
@@ -1167,7 +1141,11 @@ class InlineArtifactPanel(QWidget):
         desc_text = str(item.get("description") or "").strip()
         lay = QHBoxLayout(row)
         if self._tabbed:
-            Style.layout_row(lay, Style.LEADING, detail=bool(desc_text))
+            Style.layout_row(lay, Style.LEADING)
+            # 按钮自带点击留白，末尾图标与变更列表箭头对齐。
+            margins = lay.contentsMargins()
+            margins.setRight(0)
+            lay.setContentsMargins(margins)
         else:
             lay.setContentsMargins(8, 6, 8, 6)
             lay.setSpacing(10)
@@ -1209,61 +1187,72 @@ class InlineArtifactPanel(QWidget):
             thumb = _KindBadge(kind, row)
         lay.addWidget(thumb)
 
-        # 文本区：名称 +（可选）说明 + meta
-        text_col = QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(2)
         name = ElidedLabel(item["name"], row)
         name.setToolTip("")
         name.setObjectName("artifactName")
         name.setTextFormat(Qt.PlainText)
-        identity = QHBoxLayout()
-        identity.setSpacing(Style.GAP)
-        identity.addWidget(name)
-        text_col.addLayout(identity)
-        if desc_text:
-            desc = _ClampedTextLabel(desc_text, row, max_lines=2, font_px=Style.DETAIL)
-            desc.setObjectName("artifactDescription")
-            desc.set_text_color(Colors.REALTIME_TEXT_SECONDARY)
-            desc.heightChanged.connect(lambda r=row, d=desc: self._on_row_height_changed(r, d))
-            text_col.addWidget(desc)
-
-        meta_bits = [_KIND_LABEL.get(kind, "文件")]
-        if self._tabbed and duration:
-            meta_bits.append(duration)
-        if item.get("width") and item.get("height"):
-            meta_bits.append(f"{item['width']}×{item['height']}")
         size_text = _human_size(item.get("size"))
-        if size_text:
-            meta_bits.append(size_text)
-        meta = ElidedLabel(" · ".join(b for b in meta_bits if b), row)
-        meta.setToolTip("")
-        meta.setObjectName("artifactMeta")
         if self._tabbed:
+            # 文件名优先，说明使用剩余宽度。扩展名已有文件类型，大小整段显示或让位。
             name.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
             name.setMinimumWidth(60)
-            identity.addWidget(meta, 1)
+            lay.addWidget(name)
+            if desc_text and not compact:
+                note = ElidedLabel(desc_text, row, elide_mode=Qt.ElideRight)
+                note.setTextFormat(Qt.PlainText)
+                note.setObjectName("artifactDescription")
+                note.setToolTip("")
+                lay.addWidget(note, 1)
+            else:
+                lay.addStretch(1)
+            if size_text and not compact:
+                size_label = QLabel(size_text, row)
+                size_label.setObjectName("artifactMeta")
+                size_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+                lay.addWidget(size_label)
         else:
+            text_col = QVBoxLayout()
+            text_col.setSpacing(2)
+            text_col.addWidget(name)
+            if desc_text:
+                desc = _ClampedTextLabel(desc_text, row, max_lines=2, font_px=Style.DETAIL)
+                desc.setObjectName("artifactDescription")
+                desc.set_text_color(Colors.REALTIME_TEXT_SECONDARY)
+                desc.heightChanged.connect(lambda r=row, d=desc: self._on_row_height_changed(r, d))
+                text_col.addWidget(desc)
+            meta_bits = [_KIND_LABEL.get(kind, "文件")]
+            if item.get("width") and item.get("height"):
+                meta_bits.append(f"{item['width']}×{item['height']}")
+            if size_text:
+                meta_bits.append(size_text)
+            meta = ElidedLabel(" · ".join(meta_bits), row)
+            meta.setToolTip("")
+            meta.setObjectName("artifactMeta")
             text_col.addWidget(meta)
-        lay.addLayout(text_col, stretch=1)
+            lay.addLayout(text_col, stretch=1)
 
-        # 展开态操作区：单列用带文字按钮提升可发现性；多列空间紧，换图标按钮
-        # 把宽度让给说明（内容完整优先）。
         for label, icon, tip, action in (
             ("打开", "eye", "打开成果", lambda: self._on_row_activate(path, kind)),
             ("文件夹", "folder", "打开所在文件夹", lambda: self._reveal_in_folder(path)),
         ):
-            button = QPushButton("" if compact else label, row)
+            button = QPushButton("" if compact or self._tabbed else label, row)
             button.setObjectName("artifactActionButton")
             button.setProperty("actionIcon", icon)
             button.setAccessibleName(tip)
             button.setCursor(Qt.PointingHandCursor)
             button.setToolTip(tip)
             button.setIconSize(QSize(14, 14))
+            if self._tabbed:
+                button.setFixedSize(30, 26)
             button.clicked.connect(action)
             lay.addWidget(button)
 
+        details = [size_text, duration]
+        if item.get("width") and item.get("height"):
+            details.append(f"{item['width']}×{item['height']}")
         tip = f"{path}\n（双击打开，左键拖拽可引用到其他应用，右键更多操作）"
+        if self._tabbed and any(details):
+            tip = " · ".join(filter(None, details)) + "\n" + tip
         if desc_text:
             tip = f"{desc_text}\n{tip}"
         row.setToolTip(tip)
@@ -1453,6 +1442,9 @@ class InlineArtifactPanel(QWidget):
         act_folder.triggered.connect(lambda: self._reveal_in_folder(path))
         act_copy = menu.addAction("复制路径")
         act_copy.triggered.connect(lambda: self._copy_path(path))
+        if self._tabbed and len(self._items) > 1:
+            menu.addSeparator()
+            self._add_sort_actions(menu)
         menu.exec_(global_pos)
         menu.deleteLater()
 
@@ -1478,8 +1470,8 @@ class InlineArtifactPanel(QWidget):
     def _style_row(self, row: QFrame) -> None:
         row.setStyleSheet(f"""
             {Style.row_css("artifactItem")}
-            QLabel#artifactName {{ {Style.text_css()} font-weight: 500; border: none; }}
-            QLabel#artifactMeta {{ {Style.text_css(secondary=True)} border: none; }}
+            QLabel#artifactName {{ {Style.text_css()} font-weight: 400; border: none; }}
+            QLabel#artifactMeta, QLabel#artifactDescription {{ {Style.text_css(secondary=True)} border: none; }}
             QLabel#artifactFileIcon, QLabel#artifactRowThumb {{ background: transparent; border: none; }}
             {Style.action_css("QPushButton#artifactActionButton")}
         """)
@@ -1517,7 +1509,7 @@ class InlineArtifactPanel(QWidget):
         QTimer.singleShot(0, self._decode_next_strip_thumb)
 
     def _decode_next_strip_thumb(self) -> None:
-        if not self._collapsed or not self._pending_strip_thumbs:
+        if self._thumb_strip.isHidden() or not self._pending_strip_thumbs:
             return
         label, path, w, h = self._pending_strip_thumbs[0]
         if not label.isVisible():
@@ -1601,7 +1593,6 @@ class InlineArtifactPanel(QWidget):
         self._thumb_strip.setStyleSheet("QFrame#artifactStripCard { background: transparent; border: none; }")
         if self._tabbed:
             card_css = "background: transparent; border: none;"
-            self._header._options_btn.setStyleSheet(Style.action_css("QPushButton") + "QPushButton { padding-right: 12px; }")
         self._list_wrap.setStyleSheet(f"QFrame#artifactListCard {{ {card_css} }}")
         self._summary_label.setStyleSheet(
             f"QLabel#artifactSummary {{ color: {Colors.TEXT_MUTED}; background: transparent;"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from app.core.tools.tool_permission_controller import resolve_tool_off_policy
@@ -30,6 +31,33 @@ def permitted(name: str) -> bool:
         )
         == "ask"
     )
+
+
+def read_scope(name, args, folder, host):
+    """可复用的只读授权范围。工具仍在执行前重新检查注册项和宿主权限。"""
+    if name in host:
+        if name not in {"list", "read", "scan_repo", "glob", "grep"}:
+            return None
+        if (Settings.get_instance().tool_toggles.value or {}).get(name, True) is False:
+            return None  # 关闭但配置为 ask 的工具必须单独询问。
+    elif name not in {"list_files", "read_file"}:
+        return None
+    try:
+        root = Path(folder).expanduser().resolve(strict=True)
+        path = args.get("path") or "."
+        if name in host:
+            path = Path(os.path.expandvars(path)).expanduser()
+        target = (root / path).resolve(strict=True)
+        if not target.is_relative_to(root):
+            return None
+        # 目录内容搜索和多段 glob 可能沿子项中的链接读取其他目录。
+        if name == "grep" and not target.is_file():
+            return None
+        if name == "glob" and any(char in args.get("pattern", "") for char in ("/", "\\")):
+            return None
+        return root
+    except OSError, ValueError, TypeError:
+        return None
 
 
 def available(session: str):
@@ -85,9 +113,11 @@ class Session:
         cwd = Path(folder).expanduser().resolve(strict=True)
         if not cwd.is_dir():
             raise ValueError("工作目录不存在，请检查 Bot 设置")
-        detail = f"{entry.display_cn_name} · {name}\n工作目录  {cwd}\n\n" + json.dumps(
-            args, ensure_ascii=False, indent=2
-        )
+        # 一般读请求直接展示位置；复杂参数原样保留，避免省略命令或写入内容。
+        if name in {"list", "read", "scan_repo"} and args.keys() <= {"path"}:
+            detail = f"工作目录  {cwd}\n目标路径  {args.get('path') or '.'}"
+        else:
+            detail = f"工作目录  {cwd}\n" + json.dumps(args, ensure_ascii=False)
         if not ask(name, detail):
             return ToolFailure("用户已拒绝")
         token.check()

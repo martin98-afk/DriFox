@@ -63,7 +63,7 @@ def register_ui(registry):
 
 ```python
 def register_ui(registry):
-    # 浮动卡片（container: "top"|"bottom"|"left"|"right"|"full"；Tab 窗口级容器对应方位）
+    # 浮动卡片（container 可选 top、bottom、left、right、full 或当前对话的 completion）
     # ★ left 语义（2026-10-12 起）：挂 #tabFrame 内部的 sidebarSplitter，
     #   嵌在侧边栏圆角框内、TabPanel 右侧（视觉上从侧边栏长出）。卡片打开时
     #   TabPanel 自动收起让位（46px）、frame 加宽、对话区让位；关闭时全部恢复。
@@ -353,6 +353,44 @@ settings:update      PANEL          设置面板更新分区插件卡
 | `TOOLBAR_BUTTON` | `InputButtonInfo` | 输入区工具栏按钮 |
 | `MENU` | `ContextMenuActionInfo` | 右键菜单项 |
 | `PANEL` | `SettingsCardInfo` | 设置面板卡片 |
+
+### 输入框上方的补全浮层
+
+浮动卡注册时传入 `container="completion"`，即可和 `@`、`/` 共用输入框上方的位置。首页浮层对齐输入框，向上展开，普通聊天沿用输入区上方的布局。每个对话窗口独立创建控件，同一时间显示一个面板。示例用命令 `/my-plugin:workshop` 或输入区按钮打开编辑器。
+
+```python
+from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QPlainTextEdit
+
+
+class Workshop(QPlainTextEdit):
+    closed = pyqtSignal()
+
+    def set_context_provider(self, provider):
+        self.context = provider
+
+    def show_card(self):
+        area = self.context()["main_widget"].input_area
+        self.setPlainText(area.toPlainText())
+        self.show()
+
+
+def register_ui(registry):
+    key = "my-plugin:workshop"
+    registry.register_floating_card(
+        "my-plugin", key, Workshop, container="completion",
+        title="提示词工坊", metadata={"hide_sidebar": True},
+    )
+    registry.register_input_button(
+        "my-plugin", "my-plugin:open", tooltip="打开工坊",
+        on_click=lambda ctx: registry.toggle_floating_card(key, main_widget=ctx["main_widget"]),
+    )
+```
+
+- 使用带插件名前缀的唯一 ID。`command` 和 `file_mention` 由宿主保留。只需命令入口时可省去按钮注册。
+- `reveal_floating_card(key, window)` 可保持已打开的面板。用 `get_floating_card_widget(key, window)` 取回实例。关闭按钮发出 `closed`，输入框或面板内按 Esc 也可收起。卸载插件时宿主清理实例。
+- 卡片负责绘制表面。用 `sizeHint()` 声明理想高度，长内容放进可滚动控件。可选实现 `set_completion_budget(height)` 响应首页可用高度变化，离开首页时收到 `None`。
+- 后台任务返回时先更新原面板的预览。写回前核对会话和原草稿，避免覆盖用户后续编辑。
 
 ### 输入框共享抽屉
 

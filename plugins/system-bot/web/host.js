@@ -22,7 +22,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     ".pi-bot-app[data-dri] .notice{left:12px;max-width:calc(100% - 24px)}",
     side ? ".conversation{display:none!important}.pi-bot-app[data-dri]>.sidebar{grid-column:1!important;min-width:0!important;width:100%!important;border-right:0;transform:none!important}.bt-account-menu{max-width:calc(100vw - 12px)}" :
       ".sidebar{display:none!important}.pi-bot-app[data-dri]>.conversation{grid-column:1!important;min-width:0!important;width:100%!important}",
-    "#dri-tools{width:auto;padding:0 10px;font-size:13px}#dri-tools[data-review]{background:var(--bt-accent);color:var(--bt-accent-ink)}",
+    "#dri-tools{width:auto;padding:0 10px;font-size:13px}",
     ".dri-dialog{border:none;border-radius:20px;padding:24px;min-width:280px;max-width:min(420px,90vw);background:var(--bt-main);color:var(--bt-ink);box-shadow:0 8px 48px #0002}",
     ".dri-dialog label{display:flex;gap:8px;align-items:center;margin:14px 0}.dri-dialog p{color:var(--bt-ink-2);font-size:13px}",
     ".dri-dialog footer{display:flex;gap:8px;justify-content:flex-end;margin-top:24px}"
@@ -92,15 +92,13 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   const tools = document.createElement("button");
   tools.type = "button";
   tools.id = "dri-tools";
+  tools.textContent = "工具";
   tools.className = "bt-round";
   if (!side) app.querySelector(".pi-header-actions")?.prepend(tools);
   window.driSelected = s => {
     if (!s) return;
-    const review = getState().waiting?.includes(s.id);
-    const buttonText = review ? "审批工具调用" : "工具";
-    if (tools.textContent !== buttonText) tools.textContent = buttonText;
-    tools.hidden = false;
-    tools.toggleAttribute("data-review", !!review);
+    const review = !!getState().waiting?.includes(s.id);
+    if (!side && app.hasAttribute("data-review") !== review) app.toggleAttribute("data-review",review);
     if (selected === s.id) return;
     selected = s.id;
     if (side) revealSelected();
@@ -318,11 +316,11 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     input.setSelectionRange(input.value.length,input.value.length);
   };
   byId("submit").before(aside);
+  installComposerSelection(byId("content"));
   installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, notice});
   window.driAsideMode = asideMode;
   asideMode();
   tools.onclick = async () => {
-    if (tools.hasAttribute("data-review")) return invoke("drifox.action",{button:"review"});
     return window.driTools(getSelection().id);
   };
   window.driTools = async targetId => {
@@ -361,7 +359,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       directory.title = workspace;
       directory.className = "dri-directory";
       const scope = document.createElement("p");
-      scope.textContent = "本机、联网和 MCP 调用逐次确认。宿主文件工具和终端可访问目录外的路径，受系统权限限制。";
+      scope.textContent = "在对话底部确认调用。可为本次任务允许工作目录内的常用只读操作。宿主文件工具和终端可访问目录外的路径，受系统权限限制。";
       dlg.querySelector("header").append(scope);
       const options = dlg.querySelector(".dri-options");
       function category(title) {

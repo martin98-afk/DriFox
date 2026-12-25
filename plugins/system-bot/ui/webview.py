@@ -5,15 +5,12 @@ from functools import lru_cache
 from html import escape
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, QTimer, QUrl, pyqtSlot
+from PyQt5.QtCore import QObject, QUrl, pyqtSlot
 from PyQt5.QtGui import QCursor, QGuiApplication
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import (
-    QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QLabel,
-    QPlainTextEdit,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -26,6 +23,7 @@ from app.utils.theme_manager import theme_manager
 
 from . import controller
 from .api import live_rows, selection
+from .approval import Approval
 from .storage_scan import StorageScan
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -89,7 +87,7 @@ def bot_palette(theme_id, light):
 def document():
     scripts = "\n".join(
         (WEB / file).read_text(encoding="utf-8")
-        for file in ("channel.js", "transcript.js", "tasks.js", "host.js", "panel.js")
+        for file in ("channel.js", "transcript.js", "composer.js", "tasks.js", "host.js", "panel.js")
     )
     return scripts.replace("</script>", r"<\/script>")
 
@@ -174,7 +172,9 @@ class Pane(QWidget):
         self.c = controller()
         self.compact = False
         self.view = None
+        self.approval = None
         self.layout_box = QVBoxLayout(self)
+        self.layout_box.setSpacing(0)
         self.layout_box.setContentsMargins(0, 0, 0, 0)
         if self.c.fault:
             self.layout_box.addWidget(QLabel(self.c.fault))
@@ -209,7 +209,7 @@ class Pane(QWidget):
             return
         view = WebView(self)
         self.view = view
-        self.layout_box.addWidget(view)
+        self.layout_box.addWidget(view, 1)
         view.setInputMethodPersistent(True)
         self.channel = QWebChannel(view)
         self.bridge = Bridge(self)
@@ -227,6 +227,7 @@ class Pane(QWidget):
             "<script>Object.assign(window," + config + ");\n" + document() + "</script></body></html>"
         )
         view.setHtml(html, QUrl.fromLocalFile(str(WEB) + "/"))
+        self.sync_approval()
 
     def hideEvent(self, a0):
         if not self.side:
@@ -256,9 +257,12 @@ class Pane(QWidget):
         if getattr(self, "_appearance", None) != appearance:
             self._appearance = appearance
             self.emit_web("theme", appearance)
+            if self.approval:
+                self.approval.recolor(appearance)
 
     def sync(self):
         if self.isVisible() and not self.c.fault:
+            self.sync_approval()
             self.emit_web("sync", selection(self.c.current))
 
     def error(self, text):
@@ -270,7 +274,7 @@ class Pane(QWidget):
 
     def progress(self, key):
         if self.isVisible() and self.c.current["id"] == key and key in self.c.active:
-            rows = live_rows(self.c.current, self.c.active[key].job)
+            rows = live_rows(self.c.current, self.c.active[key].job, self.c.pending.get(key, ()))
             for row in rows:
                 if row.pop("aside", False):
                     row["who"] = "侧问 · " + row["who"]
@@ -292,36 +296,27 @@ class Pane(QWidget):
             elif tm:
                 tm.titleBar.set_active_tab(CHAT_TAB_ID)
                 tm._on_titlebar_tab_clicked(CHAT_TAB_ID)
-        elif payload.get("button") == "review":
-            QTimer.singleShot(0, self.review)
         else:
             if self.view is not None:
                 self.view.setFocus()
             self.emit_web("action", payload)
 
-    def review(self):
-        key = self.c.current["id"]
-        request = next((r for r in self.c.pending.get(key, []) if "card" not in r), None)
-        if not request:
+    def sync_approval(self):
+        if self.side or self.view is None:
             return
-        d = QDialog(self)
-        d.setWindowTitle(request["bot"] + " · " + request["name"])
-        layout = QVBoxLayout(d)
-        prompt = QPlainTextEdit(request["detail"])
-        prompt.setReadOnly(True)
-        layout.addWidget(prompt)
-        buttons = QDialogButtonBox(d)
-        reject = buttons.addButton("拒绝", QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.addButton("仅允许这一次", QDialogButtonBox.ButtonRole.AcceptRole)
-        if reject is not None:
-            reject.setDefault(True)
-        buttons.accepted.connect(d.accept)
-        buttons.rejected.connect(d.reject)
-        layout.addWidget(buttons)
-        d.resize(530, 330)
-        ok = d.exec_()
-        self.c.answer(key, request, True if ok else None)
-        d.deleteLater()
+        key = self.c.current["id"]
+        pending = [r for r in self.c.pending.get(key, ()) if "card" not in r]
+        if self.approval:
+            if pending and self.approval.request is pending[0]:
+                self.approval.update_count(len(pending))
+                return
+            self.approval.hide()
+            self.layout_box.removeWidget(self.approval)
+            self.approval.deleteLater()
+            self.approval = None
+        if pending:
+            self.approval = Approval(self, key, pending[0], len(pending))
+            self.layout_box.addWidget(self.approval)
 
 
 class Chat(Pane):

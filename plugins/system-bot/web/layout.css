@@ -93,7 +93,7 @@
 .dri-dialog footer button:last-child{background:var(--bt-accent);color:var(--bt-accent-ink)}
 
 [data-dri=chat] .bt-msg-line[hidden]{display:none!important}
-[data-dri=chat] .pi-working-status .dri-review{margin-left:30px;width:fit-content;background:var(--bt-accent);color:var(--bt-accent-ink);padding:7px 14px;border-radius:18px;font-size:13px}
+[data-dri=chat][data-review] .composer-wrap{display:none}
 [data-dri=chat] .pi-tool-record>summary{max-width:100%;overflow-wrap:anywhere}
 [data-dri=chat] .dri-options:focus{outline:none}
 [data-dri=chat] .dri-options:focus-visible{outline:1px solid var(--bt-line-2);outline-offset:-1px}
@@ -315,8 +315,8 @@
 [data-dri=chat][data-art] .pi-header-actions{
   margin-left:auto;border-radius:12px;background:var(--dri-glass);padding:3px;gap:2px;box-shadow:0 1px 5px #0001
 }
-[data-dri=chat][data-art] .pi-header-actions #dri-tools:not([data-review]){border:0;background:transparent}
-[data-dri=chat][data-art] .pi-header-actions #dri-tools:not([data-review]):hover{background:var(--bt-hover)}
+[data-dri=chat][data-art] .pi-header-actions #dri-tools{border:0;background:transparent}
+[data-dri=chat][data-art] .pi-header-actions #dri-tools:hover{background:var(--bt-hover)}
 [data-dri=chat][data-art] .dri-subtitle{color:var(--bt-ink)}
 [data-dri=list][data-art] #list .bt-tile-wrap{position:relative}
 [data-dri=list][data-art] #list .bt-tile-wrap::before{display:none}

@@ -19,6 +19,7 @@ from app.utils.design_tokens import Animations, Colors, font_size_css, qcolor_fr
 from app.utils.theme_style import ensure_theme_fresh
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.inline_disclosure import DisclosureButton
+from app.widgets.inline_panel_style import InlinePanelStyle as Style
 
 
 _STATE_KEY = "reply_panel_view"
@@ -79,6 +80,7 @@ class _Tab(QPushButton):
         self.marker.setFixedSize(5, 5)
         self._icon = ""
         self._failed = False
+        self._flat = False
 
     def sizeHint(self):
         return self.layout().sizeHint()
@@ -93,9 +95,11 @@ class _Tab(QPushButton):
         else:
             super().keyPressEvent(event)
 
-    def sync(self, info, selected):
+    def sync(self, info, selected, flat):
         failed = bool(info.get("failed"))
         restyle = self.isChecked() != selected or self._icon != info["icon"] or self._failed != failed
+        restyle |= self._flat != flat
+        self._flat = flat
         self.setChecked(selected)
         self.title.setText(info["title"])
         self.count.setText(info["count"])
@@ -107,11 +111,11 @@ class _Tab(QPushButton):
             self.restyle()
 
     def restyle(self):
-        selected = self.isChecked()
+        selected = self.isChecked() and not self._flat
         ink = Colors.TEXT_PRIMARY if selected else Colors.TEXT_SECONDARY
         marker = Colors.SYNTAX_ERROR if self._failed else Colors.TEXT_ACCENT
-        self.title.setStyleSheet(f"color: {ink}; {font_size_css(12)}; font-weight: {600 if selected else 400};")
-        self.count.setStyleSheet(f"color: {Colors.TEXT_SECONDARY}; {font_size_css(11)};")
+        self.title.setStyleSheet(f"color: {ink}; {font_size_css(12)}; font-weight: {500 if selected else 400};")
+        self.count.setStyleSheet(Style.text_css(secondary=True))
         self.marker.setStyleSheet(f"background: {marker}; border-radius: 2px;")
         pixmap = get_icon(self._icon).pixmap(15, 15)
         if not pixmap.isNull():
@@ -207,7 +211,7 @@ class ReplyPanels(QFrame):
         page.setObjectName("replyPage")
         page.hide()
         body = _PageLayout(page)
-        body.setContentsMargins(0, 2, 0, 2)
+        body.setContentsMargins(0, 5, 0, 5)
         body.addWidget(panel)
         self.pages[key] = page
         button = _Tab(self.bar)
@@ -389,8 +393,10 @@ class ReplyPanels(QFrame):
                 tab = self.tabs[key]
                 tab.setVisible(key in data)
                 selected = key in data and (self.flat or key == self.active)
-                if key in data and (self._data.get(key) != data[key] or tab.isChecked() != selected):
-                    tab.sync(data[key], selected)
+                if key in data and (
+                    self._data.get(key) != data[key] or tab.isChecked() != selected or tab._flat != self.flat
+                ):
+                    tab.sync(data[key], selected, self.flat)
                 if selected and page.isHidden():
                     ensure_theme_fresh(self.panel(key))
                 separator = self.flat and key != next(iter(data))
@@ -439,9 +445,11 @@ class ReplyPanels(QFrame):
 
     def refresh_style(self):
         self.bar.setFixedHeight(max(32, self.fontMetrics().height() + 12))
+        divider = qcolor_from_token(Colors.TEXT_PRIMARY)
+        divider.setAlpha(25)
         self.setStyleSheet(f"""
             QFrame#replyPanels, QFrame#replyPage, QFrame#replyBar {{ background: transparent; border: none; }}
-            QFrame#replyPage[separator="true"] {{ border-top: 1px solid {Colors.BORDER}; }}
+            QFrame#replyPage[separator="true"] {{ border-top: 1px solid rgba{divider.getRgb()}; }}
         """)
         self.summary.setStyleSheet(
             f"background: transparent; border: none; color: {Colors.TEXT_SECONDARY}; {font_size_css(11)};"

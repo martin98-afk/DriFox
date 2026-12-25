@@ -507,3 +507,86 @@ def test_home_position_before_plugins_load(ui_app, qtbot, monkeypatch):
     qtbot.waitUntil(lambda: bool(positions))
     center, expected, y = positions[0]
     assert abs(center - expected) <= 1 and y > 0
+
+
+@pytest.mark.ui
+def test_home_completions_and_plugin_share_anchor(ui_app, qtbot, monkeypatch, tmp_path):
+    """补全和插件在同一窗口中互斥，输入框不移位，卸载后不残留快捷键。"""
+    from PyQt5.QtCore import pyqtSignal
+    from PyQt5.QtWidgets import QPlainTextEdit
+
+    from app.utils.design_tokens import Animations
+
+    class Panel(QPlainTextEdit):
+        closed = pyqtSignal()
+
+        def set_context_provider(self, provider):
+            self.context = provider
+
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    owner, key = "test-composer", "test-composer:preview"
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    monkeypatch.setattr(window, "_get_current_workdir", lambda: str(tmp_path))
+    for i in range(10):
+        (tmp_path / f"dir{i}").mkdir()
+    registry.register_floating_card(owner, key, Panel, container="completion", metadata={"hide_sidebar": True})
+    area = window.input_area
+    popup = window._completion_container
+    composer = window._bottom_input_container
+    try:
+        window._create_new_session()
+        window._show_initial_welcome()
+        footer = window._welcome_footer
+        qtbot.waitUntil(lambda: footer.showing_home and footer.height() == footer.sizeHint().height())
+        home = composer.geometry()
+        area.setFocus()
+        QTest.keyClicks(area, "/")
+        qtbot.waitUntil(lambda: popup.isVisible() and window._command_card.isVisible())
+        assert popup.width() == window._input_card_wrapper.width()
+        assert popup.x() == window._input_card_wrapper.mapTo(window, QPoint()).x()
+        assert popup.geometry().bottom() < home.top() and popup.y() >= 0
+        assert composer.geometry() == home
+        tip = window._command_card._desc_tooltip_label
+        assert tip is None or not tip.isVisible()
+
+        registry.reveal_floating_card(key, window)
+        panel = registry.get_floating_card_widget(key, window)
+        assert panel.context()["main_widget"] is window
+        assert panel.isVisible() and not window._command_card.isVisible()
+        assert composer.isVisible() and composer.geometry() == home
+        registry.reveal_floating_card(key, window)
+        assert panel.isVisible()
+        panel.setFocus()
+        QTest.keyClick(panel, Qt.Key_Escape)
+        qtbot.waitUntil(popup.isHidden)
+        # 离屏窗口可能不活动，检查窗口内部记录的焦点目标。
+        assert area.window().focusWidget() is area
+
+        area.clear()
+        QTest.keyClicks(area, "@")
+        files = window._file_mention_card
+        qtbot.waitUntil(lambda: any(i.get("name") == "dir0" for i in files._filtered_items))
+        qtbot.waitUntil(lambda: bool(files._item_widgets) and files.isVisible())
+        assert all(i["type"] != "section_title" for i in files._filtered_items)
+        assert files.height() == min(8, (home.y() - 24 - 14) // 36) * 36 + 14
+        assert composer.geometry() == home and popup.geometry().bottom() < home.top()
+        idx = next(i for i, item in enumerate(files._filtered_items) if item.get("name") == "dir0")
+        files._commit_selection(idx)
+        row = files._item_widgets[idx]
+        assert row._path_label.width() > 0 and "Tab" in row._hint_label.text()
+        QTest.mouseClick(row, Qt.LeftButton, pos=row._hint_label.geometry().center())
+        qtbot.waitUntil(lambda: files._browse_rel == "dir0")
+        assert files._breadcrumb_bar.isVisible()
+        registry.toggle_floating_card(key, window)
+        assert panel.isVisible() and not files.isVisible()
+        registry.unload_plugin(owner)
+        qtbot.waitUntil(lambda: popup.isHidden())
+        assert key not in popup._cards and popup._plugin_id is None
+        assert footer._card._viewer_container.graphicsEffect() is None
+        assert composer.geometry() == home
+    finally:
+        registry.unload_plugin(owner)
+        area.clear()

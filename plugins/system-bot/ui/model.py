@@ -192,7 +192,7 @@ def execute(name, args, tools, folder, ask, token):
     if name in ("list_files", "read_file", "create_file"):
         path = workspace_path(folder, args["path"])
         content = args.get("text", "")
-        if not ask(name, f"{path}\n\n{content}"):
+        if not ask(name, f"{path}\n\n{content}" if name == "create_file" else str(path)):
             return ToolFailure("用户已拒绝")
         token.check()
         if workspace_path(folder, args["path"]) != path:

@@ -891,7 +891,7 @@
   var names = { list: "列出文件", scan_repo: "扫描仓库", multi_edit: "批量编辑", webfetch: "读取网页", websearch: "搜索网页", list_files: "列出文件", create_file: "新建文件", ask_user: "提问", ask_form: "表单", bash: "执行命令", shell: "执行命令", powershell: "执行命令", exec_command: "执行命令", read: "读取文件", read_file: "读取文件", write: "写入文件", write_file: "写入文件", edit: "编辑文件", edit_file: "编辑文件", apply_patch: "修改文件", glob: "查找文件", grep: "搜索内容", web_search: "搜索网页", web_fetch: "读取网页" };
   var failed = /* @__PURE__ */ new Set(["error", "failed", "failure", "rejected"]);
   var done = /* @__PURE__ */ new Set(["completed", "success", "done"]);
-  var running = /* @__PURE__ */ new Set(["running", "pending", "launching", "started"]);
+  var running = /* @__PURE__ */ new Set(["running", "pending", "waiting", "launching", "started"]);
   var clip = (value) => String(value ?? "").slice(0, 16e3);
   function decode(value) {
     for (let i = 0; i < 4 && typeof value === "string"; i++) {
@@ -944,7 +944,7 @@
     }
     visit(root);
     const status = hasError || failed.has(event.status) ? "failed" : done.has(event.status) ? "completed" : running.has(event.status) ? "running" : event.status === "aborted" || event.status === "cancelled" ? "cancelled" : "unknown";
-    const label5 = { failed: "失败", completed: "已完成", running: "进行中", cancelled: "已停止", unknown: "状态未确认" }[status];
+    const label5 = event.status === "waiting" ? "待确认" : { failed: "失败", completed: "已完成", running: "进行中", cancelled: "已停止", unknown: "状态未确认" }[status];
     const name = String(event.name || "工具"), title = names[name.toLowerCase()] || name;
     const summary = [...paths].slice(0, 1).concat(exitCode !== void 0 ? ["退出码 " + exitCode] : []).join(" · ") || parts[0]?.text.split(/\r?\n/).find((s) => s.trim()) || "暂无输出";
     return { name, title, status, label: label5, summary: summary.slice(0, 160), parts, raw, paths: [...paths], exitCode };
@@ -959,7 +959,7 @@
     const pending = line.toolEvents.some(e => running.has(e.status));
     const stopped = line.toolEvents.some(e => ["cancelled","aborted"].includes(e.status));
     const complete = line.toolEvents.every(e => done.has(e.status));
-    const status = pending ? "进行中" : stopped ? "已停止" : failures ? failures + " 次失败" : complete ? "已完成" : "工具记录";
+    const status = pending ? (last.status === "waiting" ? "待确认" : "进行中") : stopped ? "已停止" : failures ? failures + " 次失败" : complete ? "已完成" : "工具记录";
     tools2.dataset.outcome = pending ? "running" : failures ? "failed" : complete ? "completed" : "";
     tools2.append(el("summary", (count > 1 ? count + " 次调用 · " : "") + title + " · " + status));
     const list = el("div", "", "pi-tool-list");
@@ -1037,14 +1037,7 @@
     return { update(state, selection, { pending = false, liveProgress = () => "" } = {}) {
       const room = selection?.kind === "room" ? state.rooms.find((r) => r.id === selection.id) : null;
       if (state.waiting?.includes(selection?.id)) {
-        if (key !== "review") {
-          const review = el("button", "查看并确认工具调用", "bt-soft dri-review");
-          review.type = "button";
-          review.onclick = () => window.pluginBridge.invoke("drifox.action", {button:"review"});
-          node.replaceChildren(review);
-          key = "review";
-        }
-        if (transcript.lastChild !== node) transcript.append(node);
+        node.remove();
         return;
       }
       const jobs = workingJobs(state, selection);
@@ -8826,7 +8819,7 @@
         load(item);
       });
       const manage = button4("管理工具", "bt-more", () => window.driTools(item.id));
-      const note = el("div", "本机操作、联网和 MCP 调用需要逐次确认。", "bt-note");
+      const note = el("div", "可在对话底部为当前成员开启本轮只读授权。写入、命令、联网及 MCP 调用仍需逐次确认。", "bt-note");
       body.append(section2("工具与权限", manage, note));
       if (item.instructions) body.append(section2("说明", aboutContent(item.instructions, { open: openAbout.has(item.id), onToggle: (value) => value ? openAbout.add(item.id) : openAbout.delete(item.id) })));
       else body.append(section2("说明", button4("在 Bot 设置里添加说明", "bt-more", () => openSettings(item))));
@@ -11677,7 +11670,7 @@
       const subtitle = row.querySelector(tile ? ".bt-chip" : ".bt-row-preview");
       const pending = state.waiting?.includes(item.id);
       row.toggleAttribute("data-review", !!pending);
-      const text = pending ? "待审批" : tile ? (workingJobs(state, {kind,id:item.id}).length ? "执行中" : "管理员")
+      const text = pending ? "待确认" : tile ? (workingJobs(state, {kind,id:item.id}).length ? "执行中" : "管理员")
         : preview(kind, item).replace(/\s+/g, " ").slice(0,100);
       if (subtitle.textContent !== text) subtitle.textContent = text;
       let dot = row.querySelector(".bt-unread");
@@ -11822,7 +11815,7 @@
       }
       window.driSelected?.(selected2);
       if (window.driSide) return;
-      window.driContext?.(item, state.waiting?.includes(item?.id) ? "等待工具审批" :
+      window.driContext?.(item, state.waiting?.includes(item?.id) ? "等待确认" :
         workingJobs(state, selected2).length ? "正在处理" : "");
       const news = memoryNotice.latest(item ? [item.id] : []);
       memoryTarget = news?.id || null;
@@ -12929,7 +12922,7 @@
       permission.type = "button";
       permission.onclick = () => window.driTools(item.id);
       body.append(permission);
-      body.append(el("p", "输入 @成员名 指定回答者，或用 @all 邀请所有成员。本机操作、联网和 MCP 调用需要逐次确认。", "pi-relay-help"));
+      body.append(el("p", "输入 @成员名 指定回答者，或用 @all 邀请所有成员。可在对话底部为当前成员开启本轮只读授权。写入、命令、联网及 MCP 调用仍需逐次确认。", "pi-relay-help"));
       const workspaceEntry = el("button", "打开工作台", "bt-more");
       workspaceEntry.type = "button";
       workspaceEntry.onclick = () => invoke("drifox.action",{button:"workspace"});

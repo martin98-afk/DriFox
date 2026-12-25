@@ -3,7 +3,7 @@
 from PyQt5.QtCore import QSize
 from PyQt5.QtGui import QIcon, QPainter
 
-from app.utils.design_tokens import BorderRadius, Colors, font_size_css, qcolor_from_token
+from app.utils.design_tokens import BorderRadius, Colors, font_size_css, qcolor_from_token, scale_font_size
 from app.utils.utils import get_font_family_css, get_icon
 
 
@@ -22,10 +22,11 @@ class InlinePanelStyle:
     @classmethod
     def layout_row(cls, layout, icon_width=ICON, *, detail=False):
         offset = (cls.LEADING - icon_width) // 2
-        pad = 5 if detail else 2
+        pad = 5 if detail else 4
         layout.setContentsMargins(cls.INSET + offset, pad, cls.INSET, pad)
         layout.setSpacing(cls.GAP + offset)
-        layout.parentWidget().setMinimumHeight(cls.DETAIL_ROW if detail else cls.ROW)
+        minimum = cls.DETAIL_ROW if detail else max(cls.ROW, scale_font_size(cls.TITLE) + 17)
+        layout.parentWidget().setMinimumHeight(minimum)
 
     @staticmethod
     def row_css(name):
@@ -38,8 +39,12 @@ class InlinePanelStyle:
     @classmethod
     def text_css(cls, *, secondary=False):
         color = Colors.REALTIME_TEXT_SECONDARY if secondary else Colors.TEXT_PRIMARY
-        size = cls.DETAIL if secondary else cls.TITLE
-        return f"background: transparent; color: {color}; {get_font_family_css()} {font_size_css(size)};"
+        # 放大界面时给主文本留出空间，元数据与操作文案按较小的步幅跟随。
+        font = font_size_css(cls.TITLE)
+        if secondary:
+            size = max(9, cls.DETAIL + round((scale_font_size(14) - 14) * 0.6))
+            font = f"font-size: {size}px"
+        return f"background: transparent; color: {color}; {get_font_family_css()} {font};"
 
     @classmethod
     def action_css(cls, selector):

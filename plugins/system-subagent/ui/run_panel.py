@@ -232,6 +232,9 @@ class SubAgentRunPanel(QWidget):
 
     def set_tabbed(self, tabbed):
         self._tabbed = tabbed
+        for row in self._rows.values():
+            row.set_inline(tabbed)
+        self._sync_scroll_height()
         self._header.setVisible(not tabbed)
         self._motion.set_expanded(tabbed or not self._collapsed, animate=False)
 
@@ -269,7 +272,13 @@ class SubAgentRunPanel(QWidget):
             return
 
         row = AgentTaskRow(
-            task_id, agent_name, task_description, model_name, self._body_wrap, current_task_id=current_task_id
+            task_id,
+            agent_name,
+            task_description,
+            model_name,
+            self._body_wrap,
+            current_task_id=current_task_id,
+            inline=self._tabbed,
         )
         row.enter_session_requested.connect(self._on_row_enter_session)
         row.stop_requested.connect(self._on_row_stop)
@@ -465,7 +474,13 @@ class SubAgentRunPanel(QWidget):
         import time as _time
 
         row = AgentTaskRow(
-            task_id, agent_name, task_description, model_name, self._body_wrap, current_task_id=current_task_id
+            task_id,
+            agent_name,
+            task_description,
+            model_name,
+            self._body_wrap,
+            current_task_id=current_task_id,
+            inline=self._tabbed,
         )
         row.enter_session_requested.connect(self._on_row_enter_session)
         row.stop_requested.connect(self._on_row_stop)

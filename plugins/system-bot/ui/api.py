@@ -14,11 +14,19 @@ def selection(target):
     return dict(kind="room" if "members" in target else "bot", id=target["id"])
 
 
-def live_rows(target, job):
+def live_rows(target, job, pending=()):
     result = []
     found = False
     for row in reversed(lines(target)):
-        result.append(dict(row, progress=row["who"] != "User"))
+        live = dict(row, progress=row["who"] != "User")
+        events = row.get("toolEvents")
+        if (
+            events
+            and events[-1]["status"] == "running"
+            and any(req["botId"] == row.get("botId") and req["name"] == events[-1]["name"] for req in pending)
+        ):
+            live["toolEvents"] = [*events[:-1], dict(events[-1], status="waiting")]
+        result.append(live)
         if row["id"] == job["userId"]:
             found = True
             break
@@ -37,7 +45,7 @@ class Api(Services):
         for target in state["bots"] + state["rooms"]:
             turn = self.c.active.get(target["id"])
             if turn:
-                live = live_rows(target, turn.job)
+                live = live_rows(target, turn.job, self.c.pending.get(target["id"], ()))
                 if live:
                     lines(target)[-len(live) :] = live
             for row in lines(target):

@@ -318,7 +318,7 @@ class InlineTodoPanel(QWidget):
             layout.setAlignment(dot, Qt.AlignVCenter)
 
         # 单行省略（_ElidedLabel 随宽度自动重算）：任务清单的价值是看进度而非读全文
-        content_label = ElidedLabel(content, frame)
+        content_label = ElidedLabel(content, frame, elide_mode=Qt.ElideRight)
         content_label.setObjectName("taskContent")
         # 单一 tooltip：优先级 + 全文合一（优先级设 frame、全文设 label 会先后弹两个气泡）
         content_label.setToolTip(f"优先级：{self._PRI_LABELS.get(priority, '中')}\n{content}")

@@ -1225,6 +1225,142 @@ class CompletionCardContainer(CardContainer):
         # 与 BottomCardContainer 一致的左右留白：保证两层卡片的左右边缘对齐
         self._layout.setContentsMargins(8, 6, 8, 6)
         self._layout.setSpacing(6)
+        self._home_view = None
+        self._composer = None
+        self._open = False
+        self._progress = 0.0
+        self._fade = None
+        self._motion = None
+        self._plugin_id = None
+
+    def anchor_home(self, composer, viewer):
+        """首页悬在输入区上方，退出首页后归还布局，让状态卡照常堆叠。"""
+        if viewer is self._home_view:
+            return
+        from PyQt5.QtCore import QVariantAnimation
+
+        layout = self.parentWidget().layout()
+        if self._home_view is not None:
+            self._motion.stop()
+            self._step(0.0)
+            self._open = False
+            self._composer.removeEventFilter(self)
+            self._home_view = None
+            for card in self._cards.values():
+                if hasattr(card, "set_completion_budget"):
+                    card.set_completion_budget(None)
+            self._layout.setContentsMargins(8, 6, 8, 6)
+            layout.insertWidget(self._index, self)
+            self.setMaximumHeight(0)
+            self.show()
+        if viewer is not None:
+            self._index = layout.indexOf(self)
+            layout.removeWidget(self)
+            if self._expand_animation is not None:
+                self._expand_animation.stop()
+            self._layout.setContentsMargins(0, 0, 0, 0)
+            self._composer = composer
+            composer.installEventFilter(self)
+            self._home_view = viewer
+            for card in self._cards.values():
+                if hasattr(card, "set_completion_budget"):
+                    card.set_completion_budget(max(0, composer.y() - 24))
+            if self._motion is None:
+                self._motion = QVariantAnimation(self)
+                self._motion.valueChanged.connect(self._step)
+        self._do_expand()
+
+    def _step(self, progress):
+        from PyQt5 import sip
+        from PyQt5.QtWidgets import QGraphicsOpacityEffect
+
+        self._progress = progress
+        viewer = self._home_view
+        if viewer is not None and not sip.isdeleted(viewer):
+            if progress > 0 and viewer.graphicsEffect() is None:
+                self._fade = QGraphicsOpacityEffect(viewer)
+                viewer.setGraphicsEffect(self._fade)
+            if self._fade is not None and viewer.graphicsEffect() is self._fade:
+                self._fade.setOpacity(max(0.0, 1.0 - 1.5 * progress))
+                if progress == 0:
+                    viewer.setGraphicsEffect(None)
+                    self._fade = None
+        if self._open:
+            self.move(self.x(), self._composer.y() - self.height() - round(8 * progress))
+
+    def _do_expand(self):
+        if self._home_view is None:
+            return super()._do_expand()
+        from app.utils.motion import retarget
+
+        card = next((w for w in self._cards.values() if not w.isHidden()), None)
+        if card is not None:
+            self._position(card)
+        opened = card is not None and self.height() > 0
+        self.setVisible(opened)
+        if opened:
+            self.raise_()
+        if self._open != opened:
+            self._open = opened
+            target = float(opened)
+            if not retarget(self._motion, self._progress, target, epsilon=0.005, duration=155):
+                self._step(target)
+
+    def _position(self, card):
+        composer = self._composer
+        rect = composer.contentsRect().marginsRemoved(composer.layout().contentsMargins())
+        budget = max(0, composer.y() - 24)
+        if hasattr(card, "set_completion_budget"):
+            card.set_completion_budget(budget)
+        height = min(budget, card.maximumHeight(), max(card.minimumHeight(), card.sizeHint().height()))
+        self.setMaximumHeight(budget)
+        self.setGeometry(
+            composer.x() + rect.x(), composer.y() - height - round(8 * self._progress), rect.width(), height
+        )
+
+    def eventFilter(self, obj, event):
+        if (
+            event.type() == QEvent.KeyPress
+            and event.key() == Qt.Key_Escape
+            and self._plugin_id
+            and obj is self.parentWidget().input_area
+        ):
+            self._close_plugin()
+            return True
+        if obj is getattr(self, "_composer", None) and event.type() in (QEvent.Move, QEvent.Resize):
+            if self._open or any(not card.isHidden() for card in self._cards.values()):
+                self._do_expand()
+        return super().eventFilter(obj, event)
+
+    def _on_card_shown(self, card_id):
+        if card_id not in ("command", "file_mention"):
+            self._plugin_id = card_id
+            self.parentWidget().input_area.installEventFilter(self)
+        super()._on_card_shown(card_id)
+
+    def _on_card_hidden(self, card_id):
+        if self._plugin_id == card_id:
+            self._plugin_id = None
+            self.parentWidget().input_area.removeEventFilter(self)
+        super()._on_card_hidden(card_id)
+
+    def keyPressEvent(self, event):
+        # 插件编辑器、下拉框优先处理自己的 Esc，未消费时再收起整张卡片。
+        if self._plugin_id and event.key() == Qt.Key_Escape:
+            self._close_plugin()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _close_plugin(self):
+        if self._plugin_id and self._card_manager:
+            self._card_manager.hide_card(self._plugin_id, self._window_id)
+            self.parentWidget().input_area.setFocus()
+
+    def remove_card(self, card_id):
+        if self._plugin_id == card_id:
+            self._on_card_hidden(card_id)
+        super().remove_card(card_id)
 
     def _apply_background_style(self):
         """透明承托：面板表面由卡片自绘（见类 docstring）
@@ -1237,6 +1373,8 @@ class CompletionCardContainer(CardContainer):
     def add_card(self, card_id: str, card_widget: QWidget):
         """添加入容器（不做 bottomCard 圆角修正：补全卡自带完整圆角）"""
         CardContainer.add_card(self, card_id, card_widget)
+        if self._home_view is not None and hasattr(card_widget, "set_completion_budget"):
+            card_widget.set_completion_budget(max(0, self._composer.y() - 24))
 
 
 class BottomCardContainer(CardContainer):

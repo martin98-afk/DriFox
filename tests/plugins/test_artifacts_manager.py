@@ -1089,14 +1089,81 @@ def test_joined_artifacts_restyle_existing_rows_and_adapt_to_width(panel, qapp):
     assert panel._header._options_btn.isHidden()
     row = panel._list_layout.itemAt(0).widget()
     assert row.findChild(_panel_mod.QLabel, "artifactFileIcon") is not None
-    assert [b.text() for b in row.findChildren(_panel_mod.QPushButton)] == ["打开", "文件夹"]
+    assert [b.accessibleName() for b in row.findChildren(_panel_mod.QPushButton)] == ["打开成果", "打开所在文件夹"]
+    note = row.findChild(_panel_mod.QLabel, "artifactDescription")
+    assert note.isVisible() and "…" in note.text()
     panel.resize(300, 340)
     qapp.processEvents()
     row = panel._list_layout.itemAt(0).widget()
     buttons = row.findChildren(_panel_mod.QPushButton)
     assert len(buttons) == 2 and all(not b.text() and not b.icon().isNull() for b in buttons)
     assert all(b.geometry().right() < row.width() for b in buttons)
-    desc = row.findChild(_panel_mod._ClampedTextLabel, "artifactDescription")
-    assert len(desc._display_lines) == 2 and desc.geometry().bottom() < row.height()
-    panel.update_artifacts(items + [{"path": "/tmp/report.md"}])
-    assert panel._header._options_btn.isVisible()
+    assert row.findChild(_panel_mod.QLabel, "artifactDescription") is None
+    assert "检查资源路径" in row.toolTip()
+    panel.resize(900, 340)
+    panel.update_artifacts(items + [{"path": "/tmp/code.zip", "size": 1536000}])
+    qapp.processEvents()
+    assert panel._list_cols == 1 and panel._header._options_btn.isHidden()
+    menu = _panel_mod.QMenu(panel)
+    panel._add_sort_actions(menu)
+    menu.actions()[1].trigger()
+    assert panel._list_layout.itemAt(0).widget().findChild(_panel_mod.QLabel, "artifactName").text() == "code.zip"
+
+
+@pytest.mark.parametrize("images_first", [False, True])
+def test_joined_gallery_keeps_large_images_and_file_actions(panel, qtbot, tmp_path, images_first):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QImage
+
+    panel.resize(620, 360)
+    path = str(tmp_path / "preview.png")
+    image = QImage(160, 90, QImage.Format_RGB32)
+    image.fill(Qt.blue)
+    assert image.save(path)
+    if images_first:
+        panel.restore_items([{"path": path}])
+    panel.set_tabbed(True)
+    if not images_first:
+        panel.update_items([{"path": path}])
+    assert panel.inline_tab()["open"]
+    assert panel._list_wrap.isHidden()
+    panel.update_items([{"path": "/tmp/index.html"}])
+    qtbot.waitUntil(lambda: bool(_strip_parts(panel)[0]) and _strip_parts(panel)[0][0].pixmap() is not None)
+    thumb = _strip_parts(panel)[0][0]
+    assert thumb.isVisible() and thumb.width() == thumb.height() == 84
+    assert panel._list_layout.count() == 1
+    assert panel._list_wrap.y() >= panel._thumb_strip.geometry().bottom()
+    assert panel._make_drag(path, thumb).mimeData().urls()[0].toLocalFile() == path
+    with qtbot.waitSignal(panel.previewImageRequested) as signal:
+        qtbot.mouseClick(thumb, Qt.LeftButton)
+    assert signal.args == [path]
+    panel.update_artifacts([{"path": "/tmp/index.html"}])
+    assert panel._thumb_strip.isHidden() and not panel.inline_tab()["open"]
+
+
+def test_joined_gallery_overflow_does_not_toggle_file_list(panel, qtbot):
+    from PyQt5.QtCore import Qt
+
+    panel.resize(420, 500)
+    panel.set_tabbed(True)
+    panel.update_items(_img_items(7) + [{"path": "/tmp/index.html"}])
+    qtbot.waitUntil(lambda: len(_strip_parts(panel)[0]) == 3)
+    thumbs, more = _strip_parts(panel)
+    assert more[0].text() == "+4"
+    height = panel._thumb_strip.height()
+    qtbot.mouseClick(more[0], Qt.LeftButton)
+    qtbot.waitUntil(lambda: len(_strip_parts(panel)[0]) == 7)
+    assert panel._list_wrap.isVisible() and panel._list_layout.count() == 1
+    assert not panel._collapsed and panel._header.isHidden()
+    assert panel._thumb_strip.height() > height
+    panel.resize(300, 500)
+    qtbot.waitUntil(lambda: panel._strip_slot_count == 3)
+    thumbs, more = _strip_parts(panel)
+    qtbot.waitUntil(lambda: thumbs[3].y() > thumbs[0].y())
+    assert more[0].text() == "收起"
+    qtbot.mouseClick(more[0], Qt.LeftButton)
+    assert panel._thumb_strip.height() == height
+    assert len(_strip_parts(panel)[0]) == 2
+    panel.resize(800, 500)
+    qtbot.waitUntil(lambda: len(_strip_parts(panel)[0]) == 7)
+    assert not _strip_parts(panel)[1]

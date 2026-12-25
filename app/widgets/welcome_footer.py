@@ -77,6 +77,7 @@ class WelcomeFooter(QWidget):
             self.detach(keep_space=True)
         self._card = card
         self._home = card._welcome_home
+        self._sync_completion()
         tabs = card._welcome_tab_host
         self._box.insertWidget(0, tabs)
         tabs.setVisible(len(card._welcome_tab_ids) > 1)
@@ -99,6 +100,7 @@ class WelcomeFooter(QWidget):
         animate = animate and self.isVisible() and Animations.motion_enabled()
         frame = _OutgoingPage(self._window.chat_scroll_area) if animate else None
         self._card = None
+        self._sync_completion()
         card.removeEventFilter(self)
         card.welcomeLayoutChanged.disconnect(self._switch_page)
         tabs = card._welcome_tab_host
@@ -121,10 +123,16 @@ class WelcomeFooter(QWidget):
         if self._card is not None and self._mode != self._card._welcome_mode:
             self._mode = self._card._welcome_mode
             self._home = self._card._welcome_home
+            self._sync_completion()
             if self.isVisible() and Animations.motion_enabled():
                 self._transition(_OutgoingPage(self._window.chat_scroll_area))
             else:
                 self._settle()
+
+    def _sync_completion(self):
+        container = getattr(self._window, "_completion_container", None)
+        if container is not None:
+            container.anchor_home(self._composer, self._card._viewer_container if self.showing_home else None)
 
     def _transition(self, outgoing):
         # 连点时从当前帧续接，抓图包含尚未完全退场的上一页。

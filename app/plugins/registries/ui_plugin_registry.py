@@ -516,7 +516,8 @@ class FloatingCardInfo:
         plugin_name: 所属插件名
         card_id: 卡片唯一 ID（同时也是自动注册的命令名）
         widget_class: QWidget 子类
-        container: 容器位置 "top" | "bottom" | "left" | "right" | "full"
+        container: 容器位置 "top" | "bottom" | "left" | "right" | "full" | "completion"
+                  "completion" 与当前对话的命令、提及面板共用输入补全层
                   "full" 表示完整覆盖对话区（与系统配置卡片一致，走覆盖层）
         title: 卡片标题（用于命令列表显示）
         default_visible: 默认是否可见
@@ -1907,7 +1908,8 @@ class UIPluginRegistry:
             plugin_name: 所属插件名
             card_id: 卡片唯一 ID
             widget_class: QWidget 子类
-            container: "top" | "bottom" | "left" | "right" | "full"
+            container: "top" | "bottom" | "left" | "right" | "full" | "completion"
+                       completion 挂在当前对话的输入框上方，与 / 和 @ 互斥。
                        （Tab 模式下卡片挂在 Tab 窗口级全局容器的对应方位；
                          "full" 表示完整覆盖对话区，与系统配置卡片一致）
             title: 卡片标题
@@ -1919,8 +1921,10 @@ class UIPluginRegistry:
         Side Effects:
             自动注册对应命令 /{card_id}（用户插件带命名空间前缀）
         """
-        if container not in ("top", "bottom", "left", "right", "full"):
-            raise ValueError(f"container must be one of 'top'/'bottom'/'left'/'right'/'full', got {container!r}")
+        if container == "completion" and card_id in {"command", "file_mention"}:
+            raise ValueError(f"Reserved completion card id: {card_id}")
+        if container not in ("top", "bottom", "left", "right", "full", "completion"):
+            raise ValueError(f"Unsupported floating card container: {container!r}")
         if metadata is None:
             metadata = {}
         info = FloatingCardInfo(
@@ -2119,6 +2123,14 @@ class UIPluginRegistry:
         # 联动命令：注册即获得「等价于点击该 tab」的命令（有回调时）
         self._register_command_for_titlebar_tab(info)
 
+    def _floating_card_hosts(self, card_id, main_widget):
+        """输入补全属于具体草稿，不能投影到全局卡片层或跟随活动标签迁移。"""
+        info = self._floating_cards.get(card_id)
+        if info and info.container == "completion":
+            return None, main_widget or self._active_host_window() or self._main_widget
+        host = self._resolve_global_host()
+        return host, host or main_widget or self._main_widget
+
     def reveal_floating_card(self, card_id: str, main_widget=None) -> None:
         """显示浮动卡片（幂等）：已真可见则拉到前台，否则显示。
 
@@ -2132,8 +2144,7 @@ class UIPluginRegistry:
         2. 记账可见但覆盖层停在对话页 → 把 ``_content_stack`` 切回覆盖层页；
         3. 记账可见但容器已折叠（切页断链）→ 先清假状态再显示。
         """
-        host = self._resolve_global_host()
-        mw = host or main_widget or self._main_widget
+        _, mw = self._floating_card_hosts(card_id, main_widget)
         if mw is None:
             return
         card_manager = getattr(mw, "_card_manager", None)
@@ -2155,6 +2166,9 @@ class UIPluginRegistry:
 
         if not visible:
             self._show_floating_card(card_id, main_widget=mw)
+            return
+
+        if getattr(self._floating_cards.get(card_id), "container", None) == "completion":
             return
 
         # 已可见：卡片记账在前台，但用户可能停在对话页（切页后容器被隐藏而
@@ -3693,7 +3707,7 @@ class UIPluginRegistry:
         if container not in ("top", "bottom", "left", "right", "full"):
             return False
         info = self._floating_cards.get(card_id)
-        if info is None:
+        if info is None or info.container == "completion":
             return False
         if info.container == container:
             return True
@@ -3751,8 +3765,7 @@ class UIPluginRegistry:
             card_id: 卡片唯一 ID
             main_widget: 目标主窗口（None 时与显示路径一致地解析全局宿主）
         """
-        host = self._resolve_global_host()
-        mw = host or main_widget or self._main_widget
+        _, mw = self._floating_card_hosts(card_id, main_widget)
         window_id = getattr(mw, "_window_id", None) if mw is not None else None
         if window_id is None:
             return None
@@ -3779,7 +3792,9 @@ class UIPluginRegistry:
         Returns:
             True 隐藏成功（Tab host 路径）；False 不可用或卡片未注册。
         """
-        host = self._resolve_global_host()
+        host, mw = self._floating_card_hosts(card_id, None)
+        if getattr(self._floating_cards.get(card_id), "container", None) == "completion":
+            host = mw
         if host is None:
             return False
         # right 工作台卡：不在 CardManager 登记，关 tab 即隐藏
@@ -3814,8 +3829,7 @@ class UIPluginRegistry:
             card_id: 卡片唯一 ID
             main_widget: 回退模式的目标主窗口实例（多窗口隔离用）。
         """
-        host = self._resolve_global_host()
-        mw = host or main_widget or self._main_widget
+        host, mw = self._floating_card_hosts(card_id, main_widget)
         if mw is None:
             return
         card_info = self._floating_cards.get(card_id)
@@ -3867,7 +3881,12 @@ class UIPluginRegistry:
                 except ValueError:
                     container_type = ContainerType.TOP
             # 获取对应方位的容器控件（命名约定：_{方位}_card_container）
-            container = getattr(mw, f"_{container_type.value}_card_container", None)
+            if container_type == ContainerType.COMPLETION:
+                container = getattr(mw, "_completion_container", None)
+                if container is None:
+                    return
+            else:
+                container = getattr(mw, f"_{container_type.value}_card_container", None)
             if container is None:
                 # 回退：旧对话窗口没有 left/right 容器时挂到 top
                 container_type = ContainerType.TOP
@@ -3906,7 +3925,10 @@ class UIPluginRegistry:
             win_instances[card_id] = widget
             # 加入容器布局并注册到 CardManager
             container.add_card(card_id, widget)
-            card_manager.register_card(window_id, container_type, card_id, widget, system_card=True)
+            if container_type == ContainerType.COMPLETION:
+                card_manager.register_card(window_id, container_type, card_id, widget, layer="completion")
+            else:
+                card_manager.register_card(window_id, container_type, card_id, widget, system_card=True)
 
             # 连接 closed 信号：手动关闭时同步 CardManager 状态
             # 避免再次 toggle 时 visible_cards 状态过时导致无法显示
@@ -3930,7 +3952,7 @@ class UIPluginRegistry:
             # 注册为系统卡片：显示时自动隐藏输入区域（与系统配置卡片行为一致）。
             # 仅当 main_widget 暴露该 API 时调用（旧版本/测试 stub 可安全降级）。
             # 幂等：register_system_card 内部用 set 去重，重复注册不会重复绑定回调。
-            if hasattr(mw, "register_system_card"):
+            if container_type != ContainerType.COMPLETION and hasattr(mw, "register_system_card"):
                 mw.register_system_card(card_id)
 
         # ── 显式关闭命令卡片和文件卡片 ──

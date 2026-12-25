@@ -904,13 +904,12 @@ def test_web_tools_and_numbers(bot, qtbot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_web_tool_review(bot, qtbot, monkeypatch, tmp_path):
-    from PyQt5.QtWidgets import QDialog, QPlainTextEdit
+    from PyQt5.QtWidgets import QDialog
 
     c = bot.controller()
     b = c.current
     b.update(workDir=str(tmp_path), hostTools=["list"])
     results = []
-    prompts = []
     (tmp_path / "approval-proof.txt").write_bytes(b"ok")
 
     def stream(config, messages, tools, *rest):
@@ -922,8 +921,7 @@ def test_web_tool_review(bot, qtbot, monkeypatch, tmp_path):
             yield StreamEvent("content_delta", text="已查看目录。")
 
     def confirm(dialog):
-        prompts.append(dialog.findChild(QPlainTextEdit).toPlainText())
-        return QDialog.Accepted
+        pytest.fail("工具审批不能弹出对话框")
 
     monkeypatch.setattr(bot.model, "stream", stream)
     monkeypatch.setattr(QDialog, "exec_", confirm)
@@ -937,12 +935,14 @@ def test_web_tool_review(bot, qtbot, monkeypatch, tmp_path):
         return evaluate(qtbot, chat, code)
 
     assert c.start(b, "列出工作目录里的文件")
-    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('#dri-tools[data-review]')")))
-    assert results[0][0] == {"list"} and not prompts
-    assert js("return !!root.querySelector('.pi-tool-record') && !!root.querySelector('.dri-review')")
-    js("root.getElementById('dri-tools').click();return true")
+    qtbot.waitUntil(lambda: chat.approval is not None and chat.approval.isVisible())
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('[data-dri=chat][data-review] .pi-tool-record')")))
+    assert results[0][0] == {"list"}
+    assert str(tmp_path.resolve()) in chat.approval.detail.toPlainText()
+    assert chat.approval.read.isVisible()
+    chat.approval.once.click()
     qtbot.waitUntil(lambda: not c.active)
-    assert len(prompts) == 1 and str(tmp_path.resolve()) in prompts[0]
+    assert chat.approval is None
     assert results[-1][1]["role"] == "tool"
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-tool-record [data-status=completed]')")))
     assert js("return root.getElementById('dri-tools').textContent") == "工具"
@@ -1658,3 +1658,149 @@ def test_web_message_actions(bot, qtbot, monkeypatch):
         return tools.querySelector('.bt-react-strip').hidden && inside(tools.querySelector('.bt-menu'))""")
     js("""tools.querySelector('[aria-label=回复这条消息]').click();return true""")
     assert js("return root.getElementById('content').value") == "> 第二条回复\n\n"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_task_read_grant(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "note.txt").write_bytes(b"check-this-result")
+    (tmp_path / "outside.txt").write_bytes(b"private-data")
+    b.update(workDir=str(work), hostTools=["list", "read", "write"])
+    key = b["id"]
+    calls = [
+        ("list", dict(path=".")),
+        ("read", dict(path="note.txt")),
+        ("read", dict(path="../outside.txt")),
+        ("write", dict(path="blocked.txt", content="no", description="测试写入")),
+    ]
+    outputs = []
+
+    def stream(config, messages, *rest):
+        if messages[-1]["role"] == "tool":
+            outputs.append(messages[-1]["content"])
+        if len(outputs) == len(calls):
+            yield StreamEvent("content_delta", text="完成")
+            return
+        name, args = calls[len(outputs)]
+        yield StreamEvent("tool_call_begin", tool_call_id=str(len(outputs)), index=0, name=name)
+        yield StreamEvent("tool_args_delta", index=0, text=json.dumps(args))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(480, 540)
+    chat.show()
+    wait_web(qtbot, chat)
+    assert c.start(b, "测试授权")
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    assert chat.approval.read.isVisible()
+    other = bot.store.new_bot("B")
+    c.data["bots"].append(other)
+    c.select(other)
+    assert chat.approval is None and c.pending[key]
+    c.select(b)
+    chat.approval.read.click()
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    assert len(outputs) == 2 and "check-this-result" in outputs[-1]
+    assert "outside.txt" in chat.approval.detail.toPlainText()
+    assert chat.approval.read.isHidden()
+    chat.approval.deny.click()
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    assert chat.approval.request["name"] == "write" and chat.approval.read.isHidden()
+    chat.approval.deny.click()
+    qtbot.waitUntil(lambda: not c.active)
+    assert all("拒绝" in output for output in outputs[2:]) and not (work / "blocked.txt").exists()
+    outputs.clear()
+    assert c.start(b, "另一次任务")
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    assert chat.approval.request["name"] == "list"
+    chat.approval.stop()
+    assert not c.active and chat.approval is None
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_composer_drag_selection(bot, qtbot):
+    from PyQt5.QtCore import QEvent, QPointF, Qt
+    from PyQt5.QtGui import QKeyEvent, QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(690, 540)
+    chat.show()
+    wait_web(qtbot, chat)
+    view = chat.view._view
+
+    def js(code):
+        return evaluate(qtbot, chat, "const t=root.getElementById('content');" + code)
+
+    js("""t.focus();t.value='一二三四五六七八九十 ABCDEF\\n第二行文字测试';
+        t.dispatchEvent(new Event('input',{bubbles:true}));return true""")
+    qtbot.waitUntil(lambda: bool(js("return t.clientHeight>=48")))
+    x, y = js("const box=t.getBoundingClientRect();return [box.left+4,box.top+12]")
+
+    def drag(start, end):
+        for kind, point in [
+            (QEvent.MouseButtonPress, start),
+            (QEvent.MouseMove, end),
+            (QEvent.MouseButtonRelease, end),
+        ]:
+            button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
+            held = Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton
+            QApplication.sendEvent(
+                view, QMouseEvent(kind, QPointF(x + point[0], y + point[1]), button, held, Qt.NoModifier)
+            )
+
+    def selected():
+        return js("return t.value.slice(t.selectionStart,t.selectionEnd)")
+
+    drag((15, 0), (105, 0))
+    qtbot.waitUntil(lambda: selected() == "二三四五六七")
+    for kind in (QEvent.KeyPress, QEvent.KeyRelease):
+        QApplication.sendEvent(view, QKeyEvent(kind, Qt.Key_Right, Qt.ShiftModifier))
+    qtbot.waitUntil(lambda: selected() == "二三四五六七八")
+    QApplication.sendEvent(view, QKeyEvent(QEvent.KeyRelease, Qt.Key_Shift, Qt.NoModifier))
+    drag((45, 24), (120, 0))
+    qtbot.waitUntil(lambda: selected() == "九十 ABCDEF\n第二行")
+    assert js("return t.selectionDirection") == "backward"
+
+    for kind in (QEvent.KeyPress, QEvent.KeyRelease):
+        QApplication.sendEvent(view, QKeyEvent(kind, Qt.Key_X, Qt.NoModifier, "x"))
+    qtbot.waitUntil(lambda: js("return t.value") == "一二三四五六七八x文字测试")
+
+
+def test_read_grant_bounds(bot, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    ht = bot.api.hosttools
+    settings = SimpleNamespace(tool_toggles=SimpleNamespace(value={}))
+    monkeypatch.setattr(ht, "Settings", SimpleNamespace(get_instance=lambda: settings))
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "doc").write_bytes(b"test")
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"other")
+    host = {"read", "list", "scan_repo", "glob", "grep", "bash", "websearch", "write", "skill"}
+
+    def scope(name, path=".", **args):
+        return ht.read_scope(name, dict(path=path, **args), work, host)
+
+    for name in ("list", "scan_repo", "list_files", "glob"):
+        assert scope(name) == work.resolve()
+    for name in ("read", "read_file", "grep"):
+        assert scope(name, "doc") == work.resolve()
+        assert scope(name, str(outside)) is None
+    for name in ("bash", "write", "websearch", "skill", "create_file", "mcp_test", "grep"):
+        assert scope(name) is None
+    assert scope("glob", pattern="dir/*") is None
+    settings.tool_toggles.value["read"] = False
+    assert scope("read", "doc") is None
+    settings.tool_toggles.value.clear()
+    try:
+        (work / "link").symlink_to(outside)
+    except OSError:
+        return
+    assert scope("read", "link") is None

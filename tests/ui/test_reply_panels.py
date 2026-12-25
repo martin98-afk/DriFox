@@ -141,7 +141,7 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
         todo._list_wrap.findChild(QLabel, "taskContent"),
         output.findChild(QLabel, "artifactName"),
         files.files.itemAtPosition(0, 0).widget()._name,
-        panel._rows["id"].agent_label,
+        panel._rows["id"].desc_label,
     ]
     starts = [label.mapTo(group, QPoint()).x() for label in labels]
     assert max(starts) - min(starts) <= 1, starts
@@ -217,6 +217,63 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
         group.flatten.click()
         qtbot.waitUntil(lambda: group.flat and not group._heights)
         ui_capture(group, "actual-flat-light")
+        tm.set_workbench_visible(False, animate=False)
+        todo.update_todos([])
+        output.update_artifacts(
+            [
+                dict(path="/tmp/index.html", description="断潮 · 离线游戏", size=232030),
+                dict(path="/tmp/断潮-完整工程.zip", description="断潮 · 源码及成品", size=1524002),
+            ]
+        )
+        files.set_changes(
+            [
+                dict(path=name, additions=n, deletions=0)
+                for name, n in zip(
+                    (
+                        "package.json",
+                        "vite.config.ts",
+                        "index.html",
+                        "src/a.ts",
+                        "src/b.ts",
+                        "src/c.ts",
+                        "src/d.ts",
+                        "src/e.ts",
+                    ),
+                    (19, 3, 1, 200, 30, 20, 50, 29),
+                )
+            ],
+            mw,
+            "test",
+        )
+        panel.clear()
+        for seconds, task in zip(
+            (260, 246, 228),
+            (
+                "独立实现原创现代军事FPS断潮的精美程序化三张地图，仅写入地图文件",
+                "实现断潮FPS精美写实低多边形第一人称双手臂模型及射击动画",
+                "实现断潮FPS精美专业军事HUD和首屏/暂停菜单，原创黑青色主题",
+            ),
+        ):
+            panel.show_completed_task(
+                str(seconds), "build", task, "deepseek/deepseek-v4.1-flash", elapsed_seconds=seconds, success=False
+            )
+        qtbot.waitUntil(lambda: group.width() > 650 and group.flat and not group._heights)
+        # 同一轮同时出现多项成果、变更操作、历史子代理。放大字体时也不能裁掉最后一行。
+        qtbot.waitUntil(
+            lambda: all(page.height() >= page.sizeHint().height() for page in group.pages.values() if page.isVisible())
+        )
+        assert output._list_cols == 1
+        sizes = output.findChildren(QLabel, "artifactMeta")
+        assert len(sizes) == 2 and all(label.width() >= label.sizeHint().width() for label in sizes)
+        page = group.pages["file-changes"]
+        for button in (files.more, files.review, files.undo, files.diff):
+            assert button.mapTo(page, QPoint(0, button.height())).y() < page.height()
+        file_font = files.files.itemAtPosition(0, 0).widget()._name.font().pixelSize()
+        for row in panel._rows.values():
+            assert row.desc_label.isVisible() and row.model_label.isHidden()
+            assert row.desc_label.font().pixelSize() == file_font
+            assert row.desc_label.geometry().right() < row.agent_label.x()
+        ui_capture(group, "actual-history")
     finally:
         tm.workbench_panel.close_card_tab("test-detail")
         tm.set_workbench_visible(False, animate=False)

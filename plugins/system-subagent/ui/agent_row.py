@@ -96,14 +96,16 @@ class _StateNode(QWidget):
     def paintEvent(self, a0):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.scale(self.width() / 32, self.height() / 32)
+        side = Style.ICON if self.state != "running" else Style.ICON + 4
+        p.translate((self.width() - side) / 2, (self.height() - side) / 2)
+        p.scale(side / 32, side / 32)
         ink = running_color()
         if self.state != "running":
             ink = qcolor_from_token(Colors.REALTIME_SUCCESS if self.state == "done" else Colors.REALTIME_ERROR)
         track = qcolor_from_token(ink.name())
-        track.setAlpha(44)
+        track.setAlpha(110 if self.state == "error" else 60)
         ring = QRectF(1, 1, 30, 30)
-        pen = QPen(track, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        pen = QPen(track, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
         p.drawEllipse(ring)
         pen.setColor(ink)
@@ -171,6 +173,8 @@ class AgentTaskRow(QFrame):
         model_name: str = "",
         parent=None,
         current_task_id: str = "",
+        *,
+        inline: bool = False,
     ):
         super().__init__(parent)
         self.task_id = task_id
@@ -180,6 +184,7 @@ class AgentTaskRow(QFrame):
         self.agent_name = agent_name
         self.task_desc = task_desc
         self.model_name = model_name
+        self._inline: bool | None = None
         self.is_running = True
         self._tool_count = 0
         self._start_time = time.time()
@@ -192,13 +197,13 @@ class AgentTaskRow(QFrame):
         self._rotating_icon = _StateNode(self)
         self._success_label = None
         self._error_label = None
-        self._setup_ui()
+        self._setup_ui(inline)
 
     @property
     def failed(self) -> bool:
         return self._error_label is not None
 
-    def _setup_ui(self):
+    def _setup_ui(self, inline):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -210,10 +215,8 @@ class AgentTaskRow(QFrame):
         self._header_widget.setCursor(Qt.PointingHandCursor)
         self._header_widget.clicked.connect(self._on_enter_session_clicked)
         self._header_layout = header = QHBoxLayout(self._header_widget)
-        Style.layout_row(header, Style.LEADING, detail=True)
         header.addWidget(self._rotating_icon)
-        text = QVBoxLayout()
-        text.setSpacing(2)
+        self._text_layout = text = QVBoxLayout()
         identity = QHBoxLayout()
         identity.setSpacing(8)
         text.addLayout(identity)
@@ -227,7 +230,7 @@ class AgentTaskRow(QFrame):
         self.desc_label = _RowElidedLabel(self.task_desc, self._header_widget, hint_width=320)
         self.desc_label.setObjectName("agentDescLabel")
         self.desc_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        text.addWidget(self.desc_label)
+        text.insertWidget(0, self.desc_label, 1)
         header.addLayout(text, 1)
         self.status_label = _RowElidedLabel("", self._header_widget, hint_width=126)
         self.status_label.setObjectName("agentStatusHint")
@@ -246,13 +249,24 @@ class AgentTaskRow(QFrame):
         self._stop_btn.setCursor(Qt.PointingHandCursor)
         self._stop_btn.setAccessibleName(f"停止 {self.agent_name}")
         self._stop_btn.clicked.connect(self._on_stop_clicked)
-        policy = self._stop_btn.sizePolicy()
-        policy.setRetainSizeWhenHidden(True)
-        self._stop_btn.setSizePolicy(policy)
         header.addWidget(self._stop_btn)
-        self.refresh_row_style()
+        self.set_inline(inline)
         self._update_status("")
         self._sync_accessibility()
+
+    def set_inline(self, inline):
+        """共用面板按任务描述浏览，代理名和用时放在末尾。"""
+        if self._inline == inline:
+            return
+        self._inline = inline
+        text = self._text_layout
+        text.setDirection(text.LeftToRight if inline else text.BottomToTop)
+        text.setSpacing(Style.GAP * 2 if inline else 2)
+        Style.layout_row(self._header_layout, Style.LEADING, detail=not inline)
+        policy = self._stop_btn.sizePolicy()
+        policy.setRetainSizeWhenHidden(not inline)
+        self._stop_btn.setSizePolicy(policy)
+        self.refresh_row_style()
 
     def _sync_accessibility(self):
         stats = "  ·  ".join(s for s in (self.model_name, self._context_info, f"{self._tool_count} 次工具调用") if s)
@@ -260,8 +274,11 @@ class AgentTaskRow(QFrame):
 
     def _sync_metrics(self):
         unit = max(10, self.agent_label.fontMetrics().horizontalAdvance("字"))
-        self.model_label.setVisible(bool(self.model_name) and self.width() >= 28 * unit)
-        self.status_label.setVisible(self.width() >= 30 * unit or self._warning)
+        self.desc_label.setVisible(not self._inline or bool(self.task_desc))
+        self.agent_label.setVisible(not self._inline or not self.task_desc or self.width() >= 22 * unit)
+        self.model_label.setVisible(not self._inline and bool(self.model_name) and self.width() >= 28 * unit)
+        show_status = not self._inline or bool(self._status_text)
+        self.status_label.setVisible((show_status and self.width() >= 30 * unit) or self._warning)
         self.status_label.setMaximumWidth(max(50, self.width() // 4))
         self.time_label.setVisible(self.width() >= (25 if self._warning else 18) * unit)
         self.agent_label.setMaximumWidth(max(46, self.width() // 3))
@@ -283,8 +300,11 @@ class AgentTaskRow(QFrame):
     def set_description(self, task_desc: str):
         """更新任务描述（续聊复用行时替换为本轮追问内容，显示宽度由控件按像素省略）。"""
         desc = _clean_single_line(task_desc)
+        changed = bool(desc) != bool(self.task_desc)
         self.task_desc = desc
         self.desc_label.setText(desc)
+        if changed and self._inline:
+            self.refresh_row_style()
 
     def reopen(self, task_description: str = "", model_name: str = "", current_task_id: str = ""):
         """同一子代理续聊：已完成的点击行切回运行中并重置本轮统计。
@@ -427,8 +447,9 @@ class AgentTaskRow(QFrame):
         self.setStyleSheet(f"""
             {Style.row_css("AgentTaskHeader")}
             QLabel {{ {Style.text_css()} border: none; }}
-            QLabel#agentName {{ font-weight: 500; }}
-            QLabel#agentDetailLabel, QLabel#agentStatusHint, QLabel#agentDescLabel {{ {Style.text_css(secondary=True)} }}
+            QLabel#agentName {{ {Style.text_css(secondary=self._inline and bool(self.task_desc))} }}
+            QLabel#agentDescLabel {{ {Style.text_css(secondary=not self._inline)} }}
+            QLabel#agentDetailLabel, QLabel#agentStatusHint {{ {Style.text_css(secondary=True)} }}
             QLabel#agentStatusHint[warning="true"] {{ color: {Colors.SYNTAX_ERROR}; }}
             QLabel#agentDetailLabel[elapsed="true"] {{
                 font-family: "{QFontDatabase.systemFont(QFontDatabase.FixedFont).family()}"; }}

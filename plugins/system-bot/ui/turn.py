@@ -109,7 +109,7 @@ def tool_context(tools, host, workspace):
     notes = [
         f"当前运行于用户的本机 DriFox，操作系统为 {platform.system()}。本轮工具：{', '.join(names)}。",
         "以本轮工具为准，忽略旧对话对权限的推测。需要本机信息时先用已启用的只读操作核实。",
-        "本机、联网和 MCP 操作由应用逐次请求确认。不得绕过拒绝或在结果返回前声称完成。",
+        "应用管理本机、联网和 MCP 操作的授权。本轮只读授权可复用，其余操作逐次确认。不得绕过拒绝或在结果返回前声称完成。",
         "清理空间时先统计占用，列出候选路径、大小和风险。删除或覆盖须另获用户明确确认。",
     ]
     if host.keys() & {"list", "read", "glob", "grep", "scan_repo", "write", "edit", "multi_edit", "bash"}:
@@ -173,9 +173,18 @@ class Turn:
         code = getattr(exc, "status_code", "")
         return f"请求失败（{type(exc).__name__} {code}），请检查模型、网络及工具配置。"
 
-    def ask(self, bot, name, detail):
+    def ask(self, bot, name, detail, scope=None, label=None):
         done = Event()
-        request = dict(id=uid(), name=name, bot=bot["name"], botId=bot["id"], detail=detail, done=done)
+        request = dict(
+            id=uid(),
+            name=name,
+            bot=bot["name"],
+            botId=bot["id"],
+            detail=detail,
+            done=done,
+            readScope=scope,
+            label=label,
+        )
         self.send("ask", request)
         while not done.wait(0.2):
             self.token.check()
@@ -233,6 +242,7 @@ class Turn:
         rid = row["id"]
         self.send("begin", row)
         answer = ""
+        granted_root = None  # 仅当前成员的本次执行，结束或停止即失效。
         for _ in range(10):
             calls = model.Calls()
             raw = ""
@@ -297,7 +307,16 @@ class Turn:
                         raise ValueError("工具参数必须为对象")
 
                     def ask(name, detail):
-                        return self.ask(bot, name, detail)
+                        nonlocal granted_root
+                        scope = hosttools.read_scope(name, args, workspace, host)
+                        if scope is not None and scope == granted_root:
+                            return True
+                        label = host[name][1].display_cn_name if name in host else name
+                        decision = self.ask(bot, name, detail, scope, label)
+                        if scope is not None and decision == "read-task":
+                            granted_root = scope
+                            return True
+                        return decision
 
                     name = func["name"]
                     if name in host:
