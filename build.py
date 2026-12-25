@@ -428,7 +428,7 @@ def inject_macos_info_plist(dist_path):
 
     with open(plist_path, "rb") as fh:
         info = plistlib.load(fh)
-    changed = {k: v for k, v in _MAC_INFO_PLIST.items() if info.get(k) != v}
+    changed: dict[str, object] = {k: v for k, v in _MAC_INFO_PLIST.items() if info.get(k) != v}
     # libmalloc 在 Python 入口之前读取配置。合并已有启动环境，尊重自定义构建的显式选择。
     environment = info.get("LSEnvironment", {})
     if "MallocSpaceEfficient" not in environment:

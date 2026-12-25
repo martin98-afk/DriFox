@@ -14,7 +14,7 @@ def test_fox_animation_lifecycle(qtbot, monkeypatch):
     fox.show()
     assert fox._svg.isValid()
     assert fox._timer.isActive()
-    qtbot.mouseClick(fox, Qt.LeftButton)
+    qtbot.mouseClick(fox, Qt.MouseButton.LeftButton)
     assert fox._spin.isValid()
     fox.hide()
     assert not fox._timer.isActive()
@@ -40,7 +40,7 @@ def test_spin_lands_on_original_frame(qtbot):
 
     def frame(ms):
         image = QImage(200, 200, QImage.Format_ARGB32_Premultiplied)
-        image.fill(Qt.transparent)
+        image.fill(Qt.GlobalColor.transparent)
         painter = QPainter(image)
         fox._draw(painter, 750, ms)
         painter.end()
@@ -68,3 +68,48 @@ def test_turn_limits_angular_step_at_sixty_hz():
     steps = [b - a for a, b in zip(angles, angles[1:])]
     assert max(steps) < 7
     assert max(abs(b - a) for a, b in zip(steps, steps[1:])) < 0.6
+
+
+def test_fox_keeps_its_silhouette_at_both_transitions(qtbot):
+    fox = WelcomeFox(None)
+    qtbot.addWidget(fox)
+    assert fox.width() == fox.height() == 128
+
+    def frame(ms):
+        image = QImage(200, 200, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.Antialiasing)
+        # 固定呼吸相位，只测点击动作前后的轮廓。
+        fox._draw(painter, 750, ms)
+        painter.end()
+        return image
+
+    for boundary in (fox.FADE_OUT_MS, fox.FADE_OUT_MS + fox.TURN_MS):
+        before, after = frame(boundary - 1), frame(boundary + 1)
+        changed = sum(
+            abs(before.pixelColor(x, y).alpha() - after.pixelColor(x, y).alpha()) > 32
+            for y in range(200)
+            for x in range(200)
+        )
+        assert changed < 50
+
+
+def test_tail_tip_moves_while_root_stays_in_place(qtbot):
+    from math import pi
+
+    from app.widgets.fox_run import draw_tail
+
+    def tail(stride, reach):
+        image = QImage(200, 200, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        draw_tail(painter, stride, reach)
+        painter.end()
+        return image
+
+    assert tail(0, 0) == tail(pi, 0)
+    # 在狐狸自身坐标中，尾根始终连着身体，尾尖在同一步内有明显的起伏。
+    low, high = tail(0, 1), tail(pi, 1)
+    assert low.pixelColor(60, 150).alpha() == high.pixelColor(60, 150).alpha() == 255
+    assert low.pixelColor(150, 72).alpha() == 0 < high.pixelColor(150, 72).alpha()

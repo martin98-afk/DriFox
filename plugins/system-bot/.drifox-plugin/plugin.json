@@ -1,0 +1,37 @@
+{
+  "name": "system-bot",
+  "display_name": {
+    "zh": "Bot 智能体",
+    "en": "Bot"
+  },
+  "description": "独立智能体与群聊，支持流式回复、团队协作、记忆、技能和定时任务。",
+  "version": "1.0.0",
+  "author": {
+    "name": "DriFox Contributors"
+  },
+  "license": "GPL-3.0-or-later",
+  "type": "system",
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "api_version": 2,
+  "components": {
+    "ui": true
+  },
+  "capabilities": [
+    "storage.data_dir",
+    "model.config",
+    "model.config_for",
+    "provider.list",
+    "model.enumerate",
+    "secret.read",
+    "secret.write",
+    "theme.read",
+    "workdir.read",
+    "project.read",
+    "plugin.read",
+    "net.http",
+    "file.open"
+  ]
+}

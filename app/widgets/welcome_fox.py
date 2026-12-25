@@ -1,22 +1,21 @@
 """欢迎首页的矢量狐狸。只在控件可见时重绘，动画不参与布局。"""
 
 from math import cos, exp, pi, sin
+from typing import cast
 
-from PyQt5.QtCore import QElapsedTimer, Qt, QTimer
+from PyQt5.QtCore import QElapsedTimer, QPointF, Qt, QTimer, pyqtBoundSignal
 from PyQt5.QtGui import QPainter
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QAbstractButton
 
 from app.utils.design_tokens import Animations
-from app.widgets.fox_run import draw_running_body
+from app.widgets.fox_run import draw_back, draw_tail
 
 # 坐标与原画统一，按各部位的旋转中心独立绘制。
 _ART = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
 <defs>
 <linearGradient id="fxBody" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#ffad38"/><stop offset=".53" stop-color="#ff6716"/><stop offset="1" stop-color="#e84510"/></linearGradient>
 <linearGradient id="fxEar" x1=".2" y1="0" x2=".7" y2="1"><stop stop-color="#ff8224"/><stop offset="1" stop-color="#eb4109"/></linearGradient>
-<linearGradient id="fxTail" x1=".1" y1=".9" x2="1" y2=".25"><stop stop-color="#ff5718"/><stop offset=".55" stop-color="#ff8f24"/><stop offset="1" stop-color="#ffca55"/></linearGradient>
-<linearGradient id="fxTip" x1="0" y1=".6" x2="1" y2=".2"><stop stop-color="#ffdec0"/><stop offset="1" stop-color="#fffdf3"/></linearGradient>
 <linearGradient id="fxBubble" x1=".6" y1="0" x2=".4" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#fff1df"/></linearGradient>
 <radialGradient id="fxAura"><stop stop-color="#ff9d28" stop-opacity=".24"/><stop offset="1" stop-color="#ff9d28" stop-opacity="0"/></radialGradient>
 <radialGradient id="fxShadow"><stop stop-color="#ff7819" stop-opacity=".3"/><stop offset="1" stop-color="#fc812a" stop-opacity="0"/></radialGradient>
@@ -26,11 +25,6 @@ _ART = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
 </g>
 <g id="shadow">
 <ellipse cx="98" cy="183" rx="50" ry="5" fill="url(#fxShadow)"/>
-</g>
-<g id="body">
-<path fill="url(#fxBody)" d="M45 67C25 91 26 132 55 154Q72 167 99 164L95 142C62 128 71 110 86 99L52 74Z"/>
-<path fill="url(#fxTip)" d="M58 148C39 130 40 95 64 84L88 96C78 107 71 116 81 127L92 136L77 153Z"/>
-<path fill="#f37117" d="M62 145Q66 129 88 117Q86 124 106 130L97 146Z"/>
 </g>
 <g id="farEar">
 <path d="M59 60Q64 41 83 36Q79 47 81 65Z" fill="url(#fxEar)"/>
@@ -46,11 +40,6 @@ _ART = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
 </g>
 <g id="eye">
 <ellipse cx="78" cy="78" rx="4.3" ry="5.1" fill="#412619"/><circle cx="79.3" cy="76.3" r="1.45" fill="white"/>
-</g>
-<g id="tail">
-<path fill="url(#fxTail)" d="M55 150C75 125 96 134 122 122C139 114 154 104 162 94C169 132 144 166 106 169Q73 172 55 150Z"/>
-<path fill="url(#fxTip)" d="M115 125Q148 111 162 94C166 114 160 133 146 149Q143 137 130 136L135 130Q127 126 115 125Z"/>
-<path d="M57 149Q73 135 99 133Q72 141 63 152Z" fill="#ffd18c" opacity=".58"/>
 </g>
 <g id="bubble">
 <path fill="url(#fxBubble)" stroke="#ffb458" stroke-opacity=".56" stroke-width="1.25" d="M130 32H155Q169 32 169 46V69Q169 84 154 84H136Q124 90 114 89L119 79Q113 75 113 68V47Q113 32 130 32Z"/>
@@ -73,7 +62,7 @@ class WelcomeFox(QAbstractButton):
         self.setAccessibleName("让小狐狸顺时针跑一圈")
         self.setObjectName("welcomeEmptyIcon")
         self.setFixedSize(128, 128)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._svg = QSvgRenderer(_ART, self)
         self._clock = QElapsedTimer()
         self._clock.start()
@@ -81,13 +70,13 @@ class WelcomeFox(QAbstractButton):
         self._hover = 0.0
         self._last_tick = 0.0
         self._timer = QTimer(self)
-        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
-        self.clicked.connect(self._start_spin)
+        cast(pyqtBoundSignal, self.clicked).connect(self._start_spin)
 
     def _start_spin(self):
-        # 连点不重置角度，确保这一圈完整落回原位。
+        # 连点不打断追尾动作，跑完一圈再回到待机姿势。
         if self._timer.isActive() and (not self._spin.isValid() or self._spin.elapsed() >= self.SPIN_MS):
             self._spin.start()
             # 高刷屏仅在点击反馈期间加密采样，空闲时恢复正常节奏。
@@ -110,7 +99,7 @@ class WelcomeFox(QAbstractButton):
 
     @classmethod
     def _spin_pose(cls, ms: float) -> tuple[float, float]:
-        """返回转身进度与气泡透明度。气泡只在狐狸正立时淡入淡出。"""
+        """返回跑动进度与气泡透明度。气泡只在狐狸正立时淡入淡出。"""
         turn_ms = ms - cls.FADE_OUT_MS
         if turn_ms < 0:
             return 0.0, (1 + cos(pi * ms / cls.FADE_OUT_MS)) / 2
@@ -130,15 +119,15 @@ class WelcomeFox(QAbstractButton):
             self._spin.invalidate()
         self.update()
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def showEvent(self, a0):
+        super().showEvent(a0)
         self.sync_motion()
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._timer.stop()
         self._spin.invalidate()
         self._hover = 0.0
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
     def _tick(self):
         now = self._clock.nsecsElapsed() / 1e6
@@ -150,7 +139,7 @@ class WelcomeFox(QAbstractButton):
             self._timer.setInterval(16)
         self.update()
 
-    def paintEvent(self, event):
+    def paintEvent(self, e):
         active = self._timer.isActive()
         elapsed = self._clock.nsecsElapsed() / 1e6 if active else 0
         spin_ms = self._spin.nsecsElapsed() / 1e6 if active and self._spin.isValid() else self.SPIN_MS
@@ -167,13 +156,13 @@ class WelcomeFox(QAbstractButton):
         progress, opacity = self._spin_pose(spin_ms)
         arc = sin(pi * progress) ** 2
 
-        def pose(x, y, angle=0, sx=1, sy=1):
+        def pose(x, y, angle=0.0, sx=1.0, sy=1.0):
             p.translate(x, y)
             p.rotate(angle)
             p.scale(sx, sy)
             p.translate(-x, -y)
 
-        def layer(name, x=0, y=0, angle=0, sx=1, sy=1):
+        def layer(name, x=0, y=0, angle=0.0, sx=1.0, sy=1.0):
             p.save()
             pose(x, y, angle, sx, sy)
             self._svg.render(p, name, self._svg.boundsOnElement(name))
@@ -182,12 +171,22 @@ class WelcomeFox(QAbstractButton):
         layer("aura")
         layer("shadow", 98, 183, sx=0.85 + wave * 0.14 - arc * 0.24)
 
+        # 同一条缓入缓出曲线沿脊背传递，尾尖比头部晚 90 毫秒收回。
+        def stretch(delay_ms=0):
+            local = (spin_ms - self.FADE_OUT_MS - delay_ms) / self.TURN_MS
+            edge = max(0.0, min(local, 1 - local))
+            return (1 - cos(pi * min(1.0, edge / 0.30))) / 2
+
+        reach = stretch()
+        tail_reach = stretch(90)
+
         # 追尾时光点留在外围，避免遮住耳尖。
         turn = self._spin_angle(progress)
+        spread = 1 + 0.15 * reach
         for i, (x, y) in enumerate(((24, 72), (178, 123), (95, 23))):
-            shimmer = 0.34 + 0.18 * sin(phase * 2 + i * 2.1) + arc * 0.18
+            shimmer = 0.34 + 0.18 * sin(phase * 2 + i * 2.1) - reach * 0.07
             p.save()
-            pose(100, 100, 16 * arc)
+            pose(100, 100, 16 * arc, spread, spread)
             p.translate(x, y)
             p.scale(shimmer, shimmer)
             p.rotate(phase * 180 / pi)
@@ -195,36 +194,34 @@ class WelcomeFox(QAbstractButton):
             layer("star")
             p.restore()
 
-        # 只在头像内部沿圆周前进，四步一圈。头、耳、尾尖与四肢错开节拍。
+        # 气泡淡出时先轻轻蓄力，转完后沿同一条曲线卸力，保留待机的呼吸节奏。
+        tuck = (1 - opacity) * (1 - reach)
+        stride = 3 * turn * pi / 180
+        scale = 1 + self._hover * 0.04 * (1 - reach) - 0.055 * reach
         p.save()
-        opening = (1 - cos(pi * min(1.0, min(progress, 1 - progress) / 0.145))) / 2
-        scale = 1 + self._hover * 0.04 * (1 - opening)
-        p.translate(0, (wave * 5 - 1 + sin(phase * 2)) * (1 - opening))
+        p.translate(0, (wave * 5 - 1 + sin(phase * 2)) * (1 - reach))
         pose(100, 100, turn, scale, scale)
-        tilt = 4 * (wave - 1) - 3 * self._hover + 1.8 * sin(phase * 2)
-        tail = 6 * cos(phase + 0.5) + 2.5 * sin(phase * 3) - 2
-        stride = 4 * turn * pi / 180
-        if opening > 0:
-            draw_running_body(p, layer, stride, opening, tail)
-        else:
-            layer("body")
+        pose(100, 160, 0, 1 + 0.018 * tuck, 1 - 0.04 * tuck)
 
-        # 共用原头像的脸部和耳朵，跑动中向前探头，收步时回到同一套待机姿势。
+        # 头先前探，弓背和耳朵依次跟上。步幅按走过的弧长计算。
+        neck = QPointF(reach * (12 + 6 * cos(stride)) - 2 * tuck, reach * (-5 + 3 * sin(stride)) + 3 * tuck)
+        draw_back(p, neck, reach * (7 + 4 * cos(stride - 1.1)))
         p.save()
-        p.translate(opening * (12 + 6 * cos(stride)), opening * (-27 + 3 * sin(stride - 0.6)))
-        size = 1 - opening * 0.31
-        pose(58, 100, tilt * (1 - opening))
-        pose(66, 78, opening * (-9 + 5 * sin(stride)), size, size)
-        layer("farEar")
+        p.translate(neck)
+        tilt = 4 * (wave - 1) - 3 * self._hover + 1.8 * sin(phase * 2)
+        pose(58, 100, tilt * (1 - reach) + 4 * tuck + reach * (-9 + 5 * sin(stride - 0.4)))
+        ear_height = 1 - 0.14 * reach
+        layer("farEar", 68, 61, -reach * (8 + 4 * sin(stride - 0.6)), sy=ear_height)
         flick = max(0.0, 1 - abs(t - 0.6) * 12)
         ear = -15 * flick * sin(phase * 12 + 0.3)
-        layer("ear", 56, 66, ear * (1 - opening) - opening * (13 + 7 * sin(stride - 0.6)))
+        layer("ear", 56, 66, ear * (1 - reach) - reach * (16 + 7 * sin(stride - 0.8)), sy=ear_height)
         layer("face")
         blink = min(1.0, min(abs(t - 0.14), abs(t - 0.74)) * 48)
-        layer("eye", 78, 78, sy=max(0.1, blink, opening))
+        layer("eye", 78, 78, sy=1 - (1 - reach) * (1 - max(0.1, blink)))
         p.restore()
-        if opening == 0:
-            layer("tail", 77, 150, tail)
+        tail = 6 * cos(phase + 0.5) + 2.5 * sin(phase * 3) - 2
+        pose(77, 150, tail * (1 - tail_reach) + 3 * tuck)
+        draw_tail(p, stride, tail_reach)
         p.restore()
 
         if opacity <= 0:

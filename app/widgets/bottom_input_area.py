@@ -170,11 +170,7 @@ _PLACEHOLDER_ROTATE_INTERVAL_MS = 15000
 _DETAIL_SYNC_DEBOUNCE_MS = 50
 
 # ======== 输入框光晕 QPen 缓存 ========
-# InputGlowUnderlay._paint_inner_halo 每次重绘要画 42 层光晕，每层原本新建
-# 一个 QColor + 一个 QPen；输入时每次重绘就是 84 个临时对象。QPen 本身不可变
-# （alpha 是唯一变量，颜色由 set_color 整批换），故按 (rgb, alpha) 缓存即可：
-# 同一颜色的 42 层在第一帧后全部命中，后续重绘零分配。
-# 失效：InputGlowUnderlay.set_color 换色时必须 clear()，否则旧色 pen 会被复用。
+# 外阴影和焦点环共用描边缓存，避免每帧重建画笔。
 _HALO_PEN_CACHE: dict = {}
 
 
@@ -303,7 +299,7 @@ class SendableTextEdit(TextEdit):
             pass
         install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)
         self._team_recipient = ""
-        self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
+        self.setPlaceholderText("输入消息，按 @ 引用项目文件")
         self.setAcceptRichText(False)
         self.setLineWrapMode(TextEdit.WidgetWidth)
         self.setAcceptDrops(True)
@@ -446,12 +442,12 @@ class SendableTextEdit(TextEdit):
             self.setPlaceholderText(f"发给 {name} 的消息…")
         else:
             self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
-            if self.isVisible():
+            if self.isVisible() and not self.hasFocus():
                 self._placeholder_tip_timer.start()
 
     def _rotate_placeholder_tip(self):
         """定时随机切换 placeholder tips (QTimer 15s 触发 random.choice)"""
-        if not self._team_recipient and not self.toPlainText():
+        if not self.hasFocus() and not self._team_recipient and self.document().isEmpty():
             self.setPlaceholderText(random.choice(PLACEHOLDER_TIPS))
 
     def set_command_card(self, card):
@@ -2229,7 +2225,7 @@ class SendableTextEdit(TextEdit):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if not self._team_recipient:
+        if not self._team_recipient and not self.hasFocus():
             self._placeholder_tip_timer.start()
         # 首次显示时同步定位发送按钮——showEvent 在 paintEvent 之前
         # 同步执行，且此时 width()/height() 已由父布局确定。
@@ -2845,6 +2841,7 @@ class SendableTextEdit(TextEdit):
         try:
             super().focusInEvent(event)
             _ime_trace("FOCUS_IN", _widget_desc(self))
+            self._placeholder_tip_timer.stop()
             self._animate_glow(25, 180, 250)
             self._ime_composing = False  # 重新获得焦点时重置 IME 组合状态
             QTimer.singleShot(0, self._ensure_cursor_visible)
@@ -2855,6 +2852,8 @@ class SendableTextEdit(TextEdit):
         try:
             super().focusOutEvent(event)
             _ime_trace("FOCUS_OUT", f"next={_widget_desc(QApplication.focusWidget())}")
+            if self.isVisible() and not self._team_recipient:
+                self._placeholder_tip_timer.start()
             self._animate_glow(0, 0, 200)
             # 延迟检查失焦后的焦点去向：点击 CommandCard 项时焦点可能短暂转移，
             # 这里用 0ms 延迟等焦点稳定后再判断焦点是否在命令卡片子树中。
@@ -2998,28 +2997,15 @@ class SendableTextEdit(TextEdit):
 
 
 class InputGlowUnderlay(QWidget):
-    """统一胶囊向内发光层。
+    """沿输入框和工具栏的共同外轮廓绘制投影与焦点环，鼠标事件穿透。"""
 
-    输入卡（上圆角 + border-bottom:none）和工具栏条（上方下圆）原本是两个
-    独立 widget，各自挂 QGraphicsDropShadowEffect 时，光晕只跟自己的局部
-    轮廓走，接缝处又互相遮挡 —— 看起来就像"只有上半弧形发光"。
-
-    本控件作为主窗口的子控件，绝对定位覆盖整个胶囊（含 margin），通过
-    paintEvent 一次性绘制连贯的胶囊形 **向内** 发光：边缘最亮、向胶囊中心
-    平滑衰减，类似 lit-up 霓虹边框效果。鼠标事件全部穿透，不影响输入 / 按钮。
-
-    使用方式：
-      ``set_pill_geometry`` 同步胶囊在 underlay 内部坐标中的位置与圆角；
-      ``set_glow`` 切换主光 / 环境光的强度（聚焦 / 失焦）；
-      ``set_color`` 切换发光色（主题切换）。
-    """
-
-    DEFAULT_RADIUS = 16
+    DEFAULT_RADIUS = 18
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._dark = False
         self._color = QColor(201, 168, 92)
         self._primary_alpha = 0
         self._primary_blur = 0
@@ -3035,10 +3021,11 @@ class InputGlowUnderlay(QWidget):
         self._glow_from: tuple = (0, 0, 0, 0)
         self._glow_target: tuple = (0, 0, 0, 0)
 
-    def set_color(self, color: QColor):
+    def set_color(self, color: QColor, *, dark: bool = False):
         c = QColor(color)
-        if c.rgb() == self._color.rgb():
+        if c.rgb() == self._color.rgb() and dark == self._dark:
             return
+        self._dark = dark
         self._color = c
         # 换色后旧色 pen 不能再复用，否则光晕停在上一套主题色
         _HALO_PEN_CACHE.clear()
@@ -3089,6 +3076,9 @@ class InputGlowUnderlay(QWidget):
             self._ambient_alpha,
             self._ambient_blur,
         )
+        # 快速切回原焦点时，旧动画可能还没推进第一帧。
+        if self._glow_anim is not None:
+            self._glow_anim.stop()
         if target == current:
             return
         if not Animations.motion_enabled() or duration <= 0:
@@ -3100,7 +3090,6 @@ class InputGlowUnderlay(QWidget):
             anim.valueChanged.connect(self._on_glow_anim_tick)
             self._glow_anim = anim
         anim = self._glow_anim
-        anim.stop()
         self._glow_from = current
         self._glow_target = target
         anim.setDuration(int(duration))
@@ -3158,61 +3147,40 @@ class InputGlowUnderlay(QWidget):
         )
 
     def paintEvent(self, event):
-        if not self.has_visible_glow():
+        if self._pill_w <= 0 or self._pill_h <= 0:
             return
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setBrush(Qt.NoBrush)
+        rect = QRectF(self._pill_x, self._pill_y, self._pill_w, self._pill_h)
+        # 上层控件只能画轮廓外侧，防止投影压暗文字或在工具栏接缝处叠色。
+        outside = QPainterPath()
+        outside.addRect(QRectF(self.rect()))
+        outside.addRoundedRect(rect, self._radius, self._radius)
+        painter.setClipPath(outside)
 
-        # 正向裁剪：只在胶囊 **内部** 绘制 —— 这样发光从边缘向中心扩散，
-        # 不会溢出胶囊轮廓外（外面的窗口背景保持纯净）。
-        inner = QPainterPath()
-        inner.addRoundedRect(
-            QRectF(self._pill_x, self._pill_y, self._pill_w, self._pill_h),
-            self._radius,
-            self._radius,
-        )
-        painter.setClipPath(inner)
+        shadow = 0x080B12 if self._dark else 0x17233C
+        self._paint_rings(painter, rect.translated(0, 1), shadow, 8, 36 if self._dark else 12)
+        self._paint_rings(painter, rect.translated(0, 1), shadow, 3, 32 if self._dark else 10)
+        if self.has_visible_glow():
+            self._paint_rings(painter, rect, self._color.rgb(), self._ambient_blur, self._ambient_alpha)
+            self._paint_rings(painter, rect, self._color.rgb(), self._primary_blur, self._primary_alpha)
+        painter.end()
 
-        # 先画环境光（弥散底层，更深更柔），再画主光（紧致核心，更亮更窄）
-        # 两层叠加形成"边缘核心亮 → 向心柔光晕开"的层次
-        if self._ambient_blur > 0 and self._ambient_alpha > 0:
-            self._paint_inner_halo(painter, self._ambient_blur, self._ambient_alpha, falloff=2.0)
-        if self._primary_blur > 0 and self._primary_alpha > 0:
-            self._paint_inner_halo(painter, self._primary_blur, self._primary_alpha, falloff=2.4)
-
-    def _paint_inner_halo(self, painter: QPainter, blur: int, alpha: int, falloff: float):
-        """从胶囊边缘向内堆叠 N 道单像素描边圆角矩形，模拟向心高斯衰减。
-
-        第 i 层位于离边缘 i 像素处（向胶囊中心方向），alpha 按
-        ``exp(-(t*falloff)^2)`` 递减 ─→ 边缘最亮、深处趋近透明。
-        因为 paintEvent 之前已 clip 到胶囊内部，stroke 多出来的部分不会
-        画到胶囊外面，每一道描边都是闭合的圆角矩形轮廓。
-        """
-        steps = max(blur, 12)
-        rgb = self._color.rgb()
+    def _paint_rings(self, painter: QPainter, rect: QRectF, rgb: int, blur: int, alpha: int):
+        """按物理像素向外衰减，避免高分屏上相邻的 1px 画笔之间出现空隙。"""
+        if blur <= 0 or alpha <= 0:
+            return
+        ratio = painter.device().devicePixelRatioF()
+        steps = max(1, round(blur * ratio))
         for i in range(steps):
-            t = i / steps  # 0 边缘 → 1 深处
-            falloff_factor = math.exp(-((t * falloff) ** 2))
-            layer_alpha = int(alpha * falloff_factor)
-            if layer_alpha < 1:
-                continue
-            layer_alpha = min(255, layer_alpha)
-            painter.setPen(_halo_pen(rgb, layer_alpha))
-
-            # i + 0.5 偏移：把 1px 描边正好画在像素中心，抗锯齿更平滑
-            offset = i + 0.5
-            w = self._pill_w - 2 * offset
-            h = self._pill_h - 2 * offset
-            if w <= 0 or h <= 0:
+            opacity = round(alpha * math.exp(-((2 * i / steps) ** 2)))
+            if opacity < 1:
                 break
-            r = max(0.0, self._radius - offset)
-            painter.drawRoundedRect(
-                QRectF(self._pill_x + offset, self._pill_y + offset, w, h),
-                r,
-                r,
-            )
+            painter.setPen(_halo_pen(rgb, min(255, opacity)))
+            offset = (i + 0.5) / ratio
+            r = self._radius + offset
+            painter.drawRoundedRect(rect.adjusted(-offset, -offset, offset, offset), r, r)
 
 
 class PlaceholderHighlighter(QSyntaxHighlighter):

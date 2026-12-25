@@ -251,9 +251,7 @@ class TimerScheduler:
         """
         task_id = snapshot["id"]
         delivered = False
-        window_id = self._find_window(
-            snapshot["session_id"], str(snapshot.get("window_id") or "")
-        )
+        window_id = self._find_window(snapshot["session_id"], str(snapshot.get("window_id") or ""))
         if window_id is None:
             logger.warning(
                 f"[system-timer] 任务 {task_id} 未找到目标窗口"
@@ -399,9 +397,7 @@ class TimerScheduler:
         """触发一个命中的事件任务：渲染模板 → session.send 入队 → 计数/出表。"""
         task_id = snapshot["id"]
         delivered = False
-        window_id = self._find_window(
-            snapshot["session_id"], str(snapshot.get("window_id") or "")
-        )
+        window_id = self._find_window(snapshot["session_id"], str(snapshot.get("window_id") or ""))
         if window_id is None:
             logger.warning(
                 f"[system-timer] 事件任务 {task_id} 未找到目标窗口"

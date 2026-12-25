@@ -312,7 +312,8 @@ class ComposerTray(QFrame):
 
     def refresh_style(self):
         self.setStyleSheet(f"""
-            QFrame#composerTray {{ background: {Colors.HOVER_BG}; border: none;
+            QFrame#composerTray {{ background: transparent; border: none; }}
+            QFrame#composerTray[details="true"] {{ background: {Colors.HOVER_BG};
                 border-top-left-radius: 12px; border-top-right-radius: 12px; }}
             QPushButton#trayPluginMore {{background:transparent; border:none; border-radius:7px;
                 color:{Colors.TEXT_SECONDARY}; {font_size_css(12)} }}
@@ -391,7 +392,14 @@ class ComposerTray(QFrame):
         undo = not self._undo.isHidden()
         members = self._members
         plugins = self._plugins is not None and not self._plugins.isHidden()
-        visible = not self._suspended and (project or queue or undo or members is not None or plugins)
+        # 普通项目入口悬浮在卡片上方，仅共用详情区需要整行底色。
+        details = queue or undo or members is not None
+        if self.property("details") != details:
+            self.setProperty("details", details)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+        visible = not self._suspended and (project or details or plugins)
         self._stack.setRowMinimumHeight(1, self.overlap if visible else 0)
         self.setVisible(visible)
         if not visible or members is None:
@@ -486,7 +494,7 @@ class ProjectTray(QFrame):
         self.setStyleSheet(f"""
             QFrame#projectTray {{ background: transparent; border: none; }}
             QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
-                background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 10px; }}
+                background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 6px; }}
             QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{ background: {Colors.HOVER_BG}; }}
             QPushButton#projectTrayHandle:focus {{ border-color: {Colors.INPUT_BORDER}; }}
         """)
@@ -508,7 +516,7 @@ class ProjectTray(QFrame):
         text = self.handle.fontMetrics().elidedText(label, Qt.ElideMiddle, 170)
         self._chevron.setVisible(not self._compact)
         self.handle.setStyleSheet("QPushButton#projectTrayHandle { padding: 5px 7px; }" if self._compact else "")
-        self._row.setContentsMargins(1 if self._compact else 4, 4, 1 if self._compact else 4, 4)
+        self._row.setContentsMargins(0, 4, 1 if self._compact else 4, 4)
         self.handle.setText("" if self._compact else text.replace("&", "&&"))
 
     def _open_menu(self):

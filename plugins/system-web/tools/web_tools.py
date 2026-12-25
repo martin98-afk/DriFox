@@ -13,6 +13,7 @@ import re
 import threading
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Optional
+from urllib.parse import urlsplit
 
 from loguru import logger
 
@@ -299,6 +300,20 @@ def _tinyfish_fetch(tool_ctx, url: str, fmt: str):
         logger.warning(f"[WebTools] TinyFish fetch error: {e}")
         return None
 
+
+def _is_loopback_page(url: str) -> bool:
+    from ipaddress import ip_address
+
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return False
+        host = parts.hostname.rstrip(".")
+        return host == "localhost" or ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _webfetch_impl(tool_ctx, **kwargs):
     url = kwargs.get("url", "")
     fmt = kwargs.get("format", "markdown")
@@ -320,8 +335,9 @@ def _webfetch_impl(tool_ctx, **kwargs):
         if scope[0] and cached is not None:
             return _web_page(cached, offset, max_chars, scope, requested, cached=True)
 
-    # TinyFish 优先；text 无对应输出格式，直接走本地实现
-    if fmt in ("markdown", "html"):
+    # 本机预览页只在本机读取，避免向远端渲染服务或系统代理传递本地链接。
+    local_page = _is_loopback_page(url)
+    if not local_page and fmt in ("markdown", "html"):
         text = _tinyfish_fetch(tool_ctx, url, fmt)
         if text is not None:
             return _web_page(text, offset, max_chars, scope, requested)
@@ -332,7 +348,10 @@ def _webfetch_impl(tool_ctx, **kwargs):
     from bs4 import BeautifulSoup
 
     try:
-        response = _get_client().get(url)
+        if local_page:
+            response = httpx.get(url, trust_env=False, timeout=15, follow_redirects=False)
+        else:
+            response = _get_client().get(url)
         response.raise_for_status()
         html_content = response.text
         if fmt == "html":

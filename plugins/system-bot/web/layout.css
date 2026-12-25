@@ -1,0 +1,123 @@
+/* DriFox owns the splitter. Keep PI colours, avatars and context menus. */
+.pi-bot-app[data-dri=list] .sidebar{padding:0 6px 5px!important;display:flex;flex-direction:column}
+[data-dri=list] .bt-side{display:flex;flex-direction:column;min-height:0;flex:1}
+[data-dri=list] .bt-side-top{height:40px!important;min-height:40px!important;box-sizing:border-box;gap:3px;padding:3px 4px;align-items:center}
+[data-dri=list] #brand{display:flex;flex:1;align-items:center;gap:6px;min-width:0;font-size:13px;font-weight:600;white-space:nowrap}
+[data-dri=list] .bt-side-top :is(#new,#search-toggle,#dri-settings,#account){
+  display:grid;place-items:center;box-sizing:border-box;min-width:28px;width:28px;height:28px;padding:0;
+  background:transparent;box-shadow:none;border:0;border-radius:8px;color:var(--bt-ink-2);cursor:pointer
+}
+[data-dri=list] .bt-side-top :is(#new,#search-toggle,#dri-settings,#account):hover{background:var(--bt-line-2);color:var(--bt-ink)}
+[data-dri=list] .bt-side-top #new{background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line-2);color:var(--bt-ink)}
+[data-dri=list] #dri-settings svg{width:17px;height:17px}
+[data-dri=list] #account>.bt-mark{transform:scale(.7);transform-origin:top left;margin:1px 0 0 1px}
+[data-dri=list] #settings-menu{bottom:auto!important;top:38px!important;left:6px!important}
+[data-dri=list] .bt-side-foot{display:none!important}
+[data-dri=list] #list{padding:0 1px;gap:2px;scroll-padding:4px;overflow-x:hidden;flex:1}
+[data-dri=list] #list .bt-tile-wrap{display:flex;flex-direction:column;align-items:stretch;padding:0;gap:2px}
+[data-dri=list] #list :is(.bt-tile,.bt-row){
+  flex:none;display:flex;align-items:center;justify-content:flex-start;flex-direction:row;
+  width:100%;height:44px;min-height:44px;gap:9px;padding:4px 8px;box-sizing:border-box;border-radius:9px;min-width:0
+}
+[data-dri=list] #list .bt-tile-name{font-size:14px;line-height:20px;max-width:none;flex:1;min-width:0;text-align:left}
+[data-dri=list] #list .bt-tile>.bt-chip{font-size:11px;line-height:16px;margin-right:4px;padding:1px 5px}
+[data-dri=list] #list .bt-badge-admin{width:12px;height:12px;right:-2px;bottom:-1px;border-width:1px}
+[data-dri=list] #list .bt-row-body{text-align:left;overflow:hidden}
+[data-dri=list] #list .bt-row-name{font-size:13px;line-height:18px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[data-dri=list] #list [aria-current=page] .bt-row-name{font-weight:550}
+[data-dri=list] #list .bt-row-preview{display:block;font-size:12px;line-height:16px}
+[data-dri=list] #list .pi-sidebar-row-wrap:hover .bt-row-body{padding-right:22px}
+[data-dri=list] #list .pi-sidebar-section{margin-top:3px}
+[data-dri=list] #list .pi-section-toggle{padding-block:2px;min-height:25px;height:25px}
+[data-dri=list] #list .pi-section-body{gap:2px}
+[data-dri=list] #list .bt-unread{flex-shrink:0}
+[data-dri=list] #search-wrap:not([hidden]){display:flex;align-items:center;padding:0 7px;gap:5px;margin:0 3px 5px;border-radius:8px;background:var(--bt-card);border:1px solid var(--bt-line-2);height:32px}
+[data-dri=list] #search-wrap svg{height:14px;width:14px;flex:none}
+[data-dri=list] #search{flex:1;width:0;min-width:0;background:transparent;border:none;outline:none;color:var(--bt-ink);font-size:13px}
+[data-dri=list] #dri-history{border:0;background:none;color:var(--bt-accent);font-size:12px;cursor:pointer;white-space:nowrap}
+[data-dri=list] #dri-no-match{font-size:12px;text-align:center;color:var(--bt-ink-2);padding:16px 0}
+[data-dri=list] .pi-context-menu{max-width:calc(100vw - 12px);max-height:calc(100vh - 16px);overflow:auto}
+[data-dri=list] #list .bt-row:focus-visible,[data-dri=list] #list .bt-tile:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
+[data-dri=list][data-narrow] #brand span,[data-dri=list][data-narrow] #list .bt-chip{display:none!important}
+.pi-bot-app[data-dri=list][data-rail]>.sidebar{padding:0!important}
+[data-dri=list][data-rail] .bt-side-top{
+  height:36px!important;min-height:36px!important;justify-content:center!important;flex-direction:row!important;padding:0!important
+}
+[data-dri=list][data-rail] .bt-side-top :is(#brand,#search-toggle,#dri-settings),[data-dri=list][data-rail] #search-wrap,
+[data-dri=list][data-rail] #list :is(.bt-row-body,.bt-tile-name,.bt-chip,.pi-row-menu,.pi-section-header){display:none!important}
+[data-dri=list][data-rail] #list{padding:0;scrollbar-width:none}
+[data-dri=list][data-rail] #list :is(.bt-tile,.bt-row){
+  height:38px;min-height:38px;padding:0!important;justify-content:center!important;gap:0;position:relative
+}
+[data-dri=list][data-rail] #list :is(.bt-tile,.bt-row)>.bt-mark{width:30px!important;height:30px!important}
+[data-dri=list][data-rail] #list .bt-unread{position:absolute;top:3px;right:4px;left:auto;bottom:auto;display:block;margin:0;transform:none}
+[data-dri=list][data-rail] #list [aria-current=page]{background:var(--bt-line-2);box-shadow:inset 3px 0 var(--bt-accent,#4d6bfe)}
+[data-dri=list][data-rail] #list .pi-sidebar-section{margin-top:2px}
+[data-dri=chat] .pi-header-actions{display:flex;align-items:center;gap:4px}
+[data-dri=chat] #dri-tools{height:30px;border-radius:16px;font-weight:500;line-height:1}
+[data-dri=chat] .pi-bot-to-bottom{cursor:pointer}
+
+.pi-bot-app[data-dri=list] .pi-sidebar-list-area{margin-inline:0;width:100%;min-width:0}
+.pi-bot-app[data-dri=list] #list{box-sizing:border-box;padding-inline:0;margin-inline:0;width:100%}
+.pi-bot-app[data-dri=list][data-sidebar-collapsed] #list .bt-mark{flex:none}
+
+[data-dri=chat] .composer :is(#dictate,#continuous-voice){display:none!important}
+[data-dri=chat] #dri-aside{
+  border:none;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;
+  padding:0 9px;min-height:28px;white-space:nowrap;cursor:pointer;border-radius:14px;flex-shrink:0
+}
+[data-dri=chat] #dri-aside:hover,[data-dri=chat] #dri-aside[aria-pressed=true]{color:var(--bt-accent);background:var(--bt-line-2)}
+
+[data-dri=list] .pi-sidebar-list-area::after{display:none!important}
+
+.bt-mark > img.bt-raster{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none}
+
+/* Servo 的有序列表原生标号会重复显示 0，数字跟随内容一起更新。 */
+[data-dri=chat] .transcript .bt-bubble ol{padding-left:0;list-style:none}
+[data-dri=chat] .bt-bubble ol>li{position:relative;display:block;padding-left:2em}
+[data-dri=chat] .dri-ordinal{position:absolute;left:0;width:1.55em;text-align:right;font-variant-numeric:tabular-nums}
+[data-dri=chat] .transcript .bt-group-msg:has(>.bt-msg-line>.bt-tools){padding-bottom:30px}
+[data-dri=chat] .transcript .bt-group-msg>.bt-msg-line>.bt-tools{top:100%;left:30px;margin:4px 0 0;transform:none}
+[data-dri=chat] .transcript .bt-bubble{overflow-wrap:anywhere;line-height:1.65}
+[data-dri=chat] .transcript .bt-bubble :is(h1,h2,h3,h4){margin:14px 0 6px}
+[data-dri=chat] .transcript .bt-bubble :is(h1,h2,h3,h4):first-child{margin-top:0}
+[data-dri][data-ds-dark-theme] .dri-glyph{filter:brightness(0) invert(1);opacity:.87}
+[data-dri=chat] .dri-dialog{width:min(462px,92vw);max-width:92vw;max-height:86vh;padding:0;overflow:hidden}
+[data-dri=chat] .dri-dialog[open]{display:flex;flex-direction:column}
+.dri-dialog header{padding:18px 22px 10px;border-bottom:1px solid var(--bt-line)}
+.dri-dialog header p{line-height:1.55;margin:6px 0;overflow-wrap:anywhere}
+.dri-options{padding:0 22px 12px;min-height:0;overflow:auto}
+.dri-options h3{margin:14px 0 6px;color:var(--bt-ink-2);font-size:12px;font-weight:500}
+.dri-options label{margin:0;padding:7px 0;cursor:pointer;font-size:14px;overflow-wrap:anywhere}
+.dri-options label input{accent-color:var(--bt-accent);margin:0}
+.dri-options label small{margin-left:auto;color:var(--bt-ink-2);font:12px monospace}
+.dri-dialog footer{border-top:1px solid var(--bt-line);margin:0;padding:12px 22px}
+.dri-dialog footer button:last-child{background:var(--bt-accent);color:var(--bt-accent-ink)}
+
+[data-dri=chat] .bt-msg-line[hidden]{display:none!important}
+[data-dri=chat] .pi-working-status .dri-review{margin-left:30px;width:fit-content;background:var(--bt-accent);color:var(--bt-accent-ink);padding:7px 14px;border-radius:18px;font-size:13px}
+[data-dri=chat] .pi-tool-record>summary{max-width:100%;overflow-wrap:anywhere}
+[data-dri=chat] .dri-options:focus{outline:none}
+[data-dri=chat] .dri-options:focus-visible{outline:1px solid var(--bt-line-2);outline-offset:-1px}
+.dri-options>button.bt-soft{display:block;width:100%;margin-top:8px;overflow-wrap:anywhere}
+
+#dri-select-menu{position:fixed;z-index:2147483646;inset:0 auto auto 0;box-sizing:border-box;width:max-content;max-height:288px;overflow:auto;overscroll-behavior:contain;padding:4px;
+  background:var(--bt-card);color:var(--bt-ink);border:1px solid var(--bt-line-2);border-radius:12px;box-shadow:0 6px 26px #0002,0 1px 3px #0001}
+#dri-select-menu>button{display:block;position:relative;width:100%;height:auto;min-height:32px;padding:7px 30px 7px 10px;text-align:left;background:none;border:none;border-radius:8px;
+  color:inherit;font:inherit;font-size:13px;line-height:18px;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+#dri-select-menu>button[data-active],#dri-select-menu>button:enabled:hover{background:var(--bt-hover)}
+#dri-select-menu>button[aria-selected=true]::after{content:"✓";position:absolute;right:10px;color:var(--bt-accent)}
+#dri-select-menu>button:disabled{opacity:.5;cursor:default}
+
+/* The host can shrink the chat pane independently of the desktop window. */
+[data-dri=chat] .pi-settings .bt-set-row:has(>.bt-set-copy){flex-wrap:wrap;row-gap:8px}
+[data-dri=chat] .pi-settings .bt-set-row>.bt-set-copy{flex:1 1 152px;max-width:100%}
+[data-dri=chat] .pi-settings .bt-set-control{max-width:100%;flex-wrap:wrap}
+[data-dri=chat] .pi-settings .bt-set-row>.bt-set-control{margin-left:auto}
+[data-dri=chat] .pi-settings .bt-settings-nav{width:clamp(112px,calc(34vw - 64px),198px);flex-basis:auto}
+[data-dri=chat] .pi-settings .bt-settings-main{width:auto;flex:1 1 0}
+[data-dri=chat] .pi-settings .bt-settings-scroll{padding-inline:clamp(10px,calc(4vw - 9px),20px)}
+[data-dri=chat] .pi-settings .bt-settings-item{overflow-wrap:anywhere}
+[data-dri=chat] .pi-settings .bt-set-control select{max-width:100%}
+[data-dri=chat] .pi-settings .bt-set-card{min-width:0}
+[data-dri=chat] .pi-settings .bt-set-bot{flex-wrap:wrap}

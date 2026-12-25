@@ -4,7 +4,7 @@
 import math
 from typing import Optional
 
-from PyQt5.QtCore import QPointF, Qt, pyqtSignal
+from PyQt5.QtCore import QEasingCurve, QPointF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QIcon,
@@ -16,7 +16,7 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import QWidget
 from app.utils.app_icon import AppIcon
-from app.utils.design_tokens import readable_text_on
+from app.utils.design_tokens import Animations, Colors, opaque_surface_color, qcolor_from_token, readable_text_on
 
 from app.utils.motion import LoopTimer
 
@@ -27,8 +27,8 @@ class SendStopButton(QWidget):
     一个控件替代 TransparentToolButton + AnimatedStopButton 两个按钮。
 
     两种模式：
-    - 发送模式 (MODE_SEND)：金色渐变圆底 + AppIcon.SEND 图标
-    - 停止模式 (MODE_STOP)：金色渐变圆底 + 缩放呼吸方块
+    - 发送模式 (MODE_SEND)：主题色圆底 + AppIcon.SEND 图标
+    - 停止模式 (MODE_STOP)：主题色圆底 + 缩放呼吸方块
     """
 
     clicked = pyqtSignal()
@@ -59,6 +59,11 @@ class SendStopButton(QWidget):
         self._mode = self.MODE_SEND
         self._send_enabled = True  # 发送模式下是否可用（有文本）
         self._hovered = False
+        self._activation = 1.0
+        self._fade = QVariantAnimation(self)
+        self._fade.setDuration(Animations.FAST_MS)
+        self._fade.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
+        self._fade.valueChanged.connect(self._set_activation)
 
         # 动画状态 — 两个独立连续累计的相位（弧度），保证 sin() 回绕点连续
         self._phase_scale = 0.0  # 缩放相位，每个 CYCLE_MS 走 2π
@@ -104,6 +109,8 @@ class SendStopButton(QWidget):
     def set_stop_mode(self):
         """切换到停止模式并启动呼吸动画"""
         self._mode = self.MODE_STOP
+        self._fade.stop()
+        self._activation = 1.0
         self._phase_scale = 0.0
         self._phase_shape = 0.0
         self._timer.start()
@@ -111,7 +118,20 @@ class SendStopButton(QWidget):
 
     def set_send_enabled(self, enabled: bool):
         """设置发送模式下按钮是否可用"""
+        target = float(enabled)
+        if self._send_enabled == enabled and (self._activation == target or self._fade.state() == self._fade.Running):
+            return
         self._send_enabled = enabled
+        self._fade.stop()
+        if self.isVisible() and Animations.motion_enabled() and not self.is_stop_mode():
+            self._fade.setStartValue(self._activation)
+            self._fade.setEndValue(target)
+            self._fade.start()
+        else:
+            self._set_activation(target)
+
+    def _set_activation(self, value: float):
+        self._activation = value
         self.update()
 
     def is_stop_mode(self) -> bool:
@@ -151,11 +171,7 @@ class SendStopButton(QWidget):
 
     def _get_bg_colors(self):
         """根据当前状态获取背景色（单色或渐变起止色）"""
-        from app.utils.design_tokens import Colors
-
         Colors.refresh()
-
-        # 禁用态不改变背景色，仅靠图标半透明区分
         if self._hovered:
             return Colors.SEND_BTN_HOVER_START, Colors.SEND_BTN_HOVER_END
         return Colors.SEND_BTN_START, Colors.SEND_BTN_END
@@ -164,24 +180,27 @@ class SendStopButton(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        # 禁用态：整体降透明度，金色渐变自然变淡（主题色淡色系）
-        disabled = self._mode == self.MODE_SEND and not self._send_enabled
-        if disabled:
-            painter.setOpacity(0.4)
-
         w, h = self.width(), self.height()
         center_x, center_y = w / 2, h / 2
-
-        # 1. 绘制按钮背景（圆角矩形，半径取自主题，短边钳制防大尺寸爆形：
-        #    主题值 ≥ 短边一半时即呈现正圆）
-        # _get_bg_colors 中已 Colors.refresh()，这里直接读缓存值
-        from app.utils.design_tokens import Colors as _C
-
         start_color, end_color = self._get_bg_colors()
-        btn_r = min(_C.SEND_BTN_RADIUS, w / 2, h / 2)
-
         bg_path = QPainterPath()
-        bg_path.addRoundedRect(0, 0, w, h, btn_r, btn_r)
+        # 按钮保留完整点击区域，悬停时填满预留的 1px。
+        radius = min(center_x, center_y)
+        active = self.is_stop_mode() or self._send_enabled
+        if not (active and self._hovered and Animations.motion_enabled()):
+            radius -= 0.75
+        bg_path.addEllipse(QPointF(center_x, center_y), radius, radius)
+
+        if not self.is_stop_mode() and self._activation < 1:
+            # 空草稿只留中性灰色，开始输入时平滑过渡到主题色。
+            muted = opaque_surface_color(Colors.TEXT_PRIMARY, 18, Colors.CARD_BG.format(alpha=255))
+            arrow = opaque_surface_color(Colors.TEXT_PRIMARY, 130, muted.name())
+            painter.fillPath(bg_path, muted)
+            self._draw_send_icon(painter, center_x, center_y, arrow.name())
+            if not self._activation:
+                painter.end()
+                return
+            painter.setOpacity(self._activation)
 
         if end_color is None:
             painter.fillPath(bg_path, QColor(start_color))
@@ -191,12 +210,21 @@ class SendStopButton(QWidget):
             grad.setColorAt(1.0, QColor(end_color))
             painter.fillPath(bg_path, grad)
 
+        # 深色按钮与深色卡片相近时，以主题文字色勾出一圈细边，区分空草稿。
+        if abs(QColor(start_color).lightness() - qcolor_from_token(Colors.INPUT_FOCUS_BG_END).lightness()) < 36:
+            rim = qcolor_from_token(Colors.TEXT_PRIMARY)
+            rim.setAlpha(85)
+            painter.setPen(rim)
+            painter.drawPath(bg_path)
+
         # 2. 根据模式绘制内容
         if self._mode == self.MODE_SEND:
             mid = QColor(start_color)
             if end_color:
                 end = QColor(end_color)
-                mid.setRgb((mid.red() + end.red()) // 2, (mid.green() + end.green()) // 2, (mid.blue() + end.blue()) // 2)
+                mid.setRgb(
+                    (mid.red() + end.red()) // 2, (mid.green() + end.green()) // 2, (mid.blue() + end.blue()) // 2
+                )
             self._draw_send_icon(painter, center_x, center_y, readable_text_on(mid.name(), "#ffffff", 4.5))
         else:
             self._draw_stop_square(painter, center_x, center_y)
@@ -209,7 +237,7 @@ class SendStopButton(QWidget):
         if icon is None:
             icon = AppIcon.SEND.icon(color=QColor(foreground))
             self._send_icons[foreground] = icon
-        icon_size = 23
+        icon_size = 22
         x, y = int(cx - icon_size / 2), int(cy - icon_size / 2)
         icon.paint(painter, x, y, icon_size, icon_size, Qt.AlignCenter, QIcon.Normal)
 

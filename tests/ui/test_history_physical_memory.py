@@ -55,7 +55,9 @@ def test_history_switch_physical_memory(ui_app, qtbot):
             message["content"] += f" - {i}"
         sessions.append(_seed_history(chat, messages, f"physical-{i}"))
 
-    for step in range(48):
+    rounds = int(os.environ.get("DRIFOX_MEMORY_SOAK_ROUNDS", "48"))
+    assert rounds >= len(sessions)
+    for step in range(rounds):
         sid = sessions[step % len(sessions)]
         chat._load_session_from_record(chat.history_manager.get_session_by_session_id(sid))
         qtbot.wait(1750)

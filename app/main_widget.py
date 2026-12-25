@@ -127,6 +127,8 @@ from app.utils.design_tokens import (
     Colors,
     apply_font_size_to_widget,
     font_size_css,
+    opaque_surface_color,
+    qcolor_from_token,
     scale_font_size,
     scale_icon_size,
     set_style_sheet_if_changed,
@@ -143,6 +145,7 @@ from app.utils.utils import get_app_data_dir, get_font_family_css, get_icon
 from app.widgets.bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
+    InputGlowUnderlay,
 )
 from app.widgets.conversation.helpers import image_path_to_data_uri as _image_path_to_data_uri
 
@@ -3803,7 +3806,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 几何变化时以主窗口坐标系同步：右距条带右缘 10px、底部距条带底边界 6px
         send_btn = getattr(getattr(self, "input_area", None), "send_btn", None) if hasattr(self, "input_area") else None
         if send_btn is not None and send_btn.parent() is self:
-            send_btn.move(toolbar_x + toolbar_w - 50, toolbar_y + toolbar_h - 6 - send_btn.height())
+            send_btn.move(toolbar_x + toolbar_w - 10 - send_btn.width(), toolbar_y + toolbar_h - 6 - send_btn.height())
         # 工具栏位置 / 大小变了 → 胶囊光晕底层也需要同步
         self._position_input_glow_underlay()
 
@@ -3840,32 +3843,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         # 给光晕留 margin（要 >= 最大 blur，避免被 underlay 自己的矩形边界裁掉）
-        margin = 80
+        margin = 12
         underlay_x = pill_left - margin
         underlay_y = pill_top - margin
         underlay_w = pill_width + 2 * margin
         underlay_h = pill_height + 2 * margin
         self._input_glow_underlay.setGeometry(underlay_x, underlay_y, underlay_w, underlay_h)
         # 胶囊在 underlay 局部坐标中的位置
-        self._input_glow_underlay.set_pill_geometry(margin, margin, pill_width, pill_height, radius=16)
+        self._input_glow_underlay.set_pill_geometry(margin, margin, pill_width, pill_height)
 
     # ========== 内置命令初始化 ==========
 
     def _apply_bottom_input_stack_style(self, focused: bool | None = None):
-        """刷新输入卡 + 工具栏拼接样式（等宽紧贴，上圆角 + 下圆角合成胶囊）
-
-        视觉结构：
-        - _input_card：上方 16px 圆角，下方直角；border 完整除了 border-bottom: none
-        - _bottom_toolbar_strip：上方直角，下方 16px 圆角；border 完整含 border-top
-          作为分隔线；左右下边框 1px 灰色，永远不变（不跟随焦点）
-        - 两张卡严丝合缝拼接，整体看起来是一张胶囊
-        - collapsed 时（系统卡片打开，input_card 高=0）：toolbar 切回四角圆角，
-          独立成一张完整卡片显示
-
-        抖动修复：
-        - spacing 永久 0，toolbar y 位置只随 _input_card 高度单调变化
-        - stylesheet 切换（圆角变化）不影响 layout 几何，无中间帧错位
-        """
+        """输入卡与固定工具栏共用实色表面，折叠时工具栏独立显示。"""
         if focused is not None:
             self._input_card_focused = focused
         if not hasattr(self, "_input_card") or not hasattr(self, "_bottom_toolbar_strip"):
@@ -3875,19 +3865,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         collapsed = bool(getattr(self, "_input_area_collapsed", False))
         focused = bool(getattr(self, "_input_card_focused", False)) and not collapsed
 
-        input_border = Colors.INPUT_FOCUS_BORDER if focused else Colors.INPUT_BORDER
-        # 上下边框宽度保持一致（1px），不要在焦点时加粗成 2px：
-        # 2px 的亮色 border 会形成明显的"边缘高亮"，和工具栏 1px 边框
-        # 视觉上不一致；焦点态的差异改由 underlay 的内发光承担。
-        input_border_width = 1
-        # 一体舱单色底：输入卡与工具条 strip 用同一纯色（取各自焦点态的 END 色）。
-        # 之前输入卡用渐变而 strip 用纯色，即使接缝处数值连续，「上亮下暗」
-        # 的观感仍被读成两层；且这些色都带 alpha，半透明色叠底对基底敏感，
-        # 失焦态（alpha 180）两段合成结果出现偏差 → 色差，聚焦态（alpha 250）
-        # 近不透明则无色差。这里统一把 alpha 钳到 250，合成结果与基底解耦，
-        # 两段像素级同色（渐变 START→END 仅 ~10 灰阶，损失可忽略）。
-        input_bg_raw = Colors.INPUT_FOCUS_BG_END if focused else Colors.INPUT_BG_END
-        input_bg = re.sub(r",\s*\d+\s*\)$", ", 250)", input_bg_raw.strip())
+        # 浅色取输入渐变的亮端，深色取暗色主题的底端。两段均使用实色，避免接缝。
+        light = theme_manager.is_light_theme()
+        if light:
+            surface = Colors.INPUT_FOCUS_BG_START if focused else Colors.INPUT_BG_START
+        else:
+            surface = Colors.INPUT_FOCUS_BG_END if focused else Colors.INPUT_BG_END
+        input_bg = qcolor_from_token(surface).name()
+        border = opaque_surface_color(Colors.INPUT_BORDER, 155 if light else 220, input_bg).name()
+        input_border = opaque_surface_color(Colors.INPUT_FOCUS_BORDER, 160, border).name() if focused else border
+        radius = InputGlowUnderlay.DEFAULT_RADIUS
 
         # 同状态重复调用跳过 QSS 重解析：setStyleSheet 会触发控件树样式重建，
         # 输入舱两张卡单次合计 ~20ms（本机，低配机更高），焦点切换路径会重复
@@ -3897,25 +3884,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if qss_key != self.__dict__.get("_bottom_input_stack_qss_key"):
             self._bottom_input_stack_qss_key = qss_key
 
-            # 输入卡：上圆角 + 下直角 + border-bottom: none（让 toolbar 上 border 兼任分隔线）
             self._input_card.setStyleSheet(f"""
                 QWidget#_input_card {{
                     background: {input_bg};
-                    border: {input_border_width}px solid {input_border};
+                    border: 1px solid {input_border};
                     border-bottom: none;
-                    border-top-left-radius: 16px;
-                    border-top-right-radius: 16px;
-                    border-bottom-left-radius: 0px;
-                    border-bottom-right-radius: 0px;
+                    border-top-left-radius: {radius}px;
+                    border-top-right-radius: {radius}px;
                 }}
             """)
 
-            # toolbar：上方直角（紧贴 input_card 下方）+ 下方 16px 圆角
-            # 一体化输入舱：strip 与输入卡同一纯色底（input_bg）、同一边框色；
-            # 非 collapsed 时 border-top: none（输入卡 border-bottom 亦为 none），
-            # 两段共享一条连续外框，视觉上合成单张圆角卡；
-            # collapsed 时恢复完整边框 + 四角圆角，strip 作为独立卡显示。
-            toolbar_top_radius = 16 if collapsed else 0
+            toolbar_top_radius = radius if collapsed else 0
             strip_border_top = f"1px solid {input_border}" if collapsed else "none"
             self._bottom_toolbar_strip.setStyleSheet(f"""
                 QWidget#bottomToolbarStrip {{
@@ -3924,42 +3903,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     border-top: {strip_border_top};
                     border-top-left-radius: {toolbar_top_radius}px;
                     border-top-right-radius: {toolbar_top_radius}px;
-                    border-bottom-left-radius: 16px;
-                    border-bottom-right-radius: 16px;
+                    border-bottom-left-radius: {radius}px;
+                    border-bottom-right-radius: {radius}px;
                 }}
             """)
 
-        # === 统一胶囊光晕底层 ===
-        # 旧实现里两个 widget 各挂 QGraphicsDropShadowEffect，光晕只走各自局部
-        # 轮廓 + 接缝相互遮挡 → 看起来"上半弧形发光、下半突兀"。现在改由
-        # InputGlowUnderlay 沿整个胶囊轮廓一次性自绘；_input_card / _input_card_wrapper
-        # 与 _bottom_toolbar_strip 均已不挂载 effect，故此处无需再对占位 shadow 归零。
-
         if hasattr(self, "_input_glow_underlay"):
-            self._input_glow_underlay.set_color(QColor(Colors.INPUT_FOCUS_BORDER))
-            if focused:
-                # 只要柔和的内发光（环境光层），不要主光那层紧致高亮 ─→
-                # 避免边缘出现"亮色描边"的 lit-border 观感，让上下视觉一致。
-                # 同时复用下方的 INPUT_GLOW_AMBIENT_* token，主题可微调。
-                self._input_glow_underlay.animate_glow_to(
-                    primary_alpha=0,
-                    primary_blur=0,
-                    ambient_alpha=Colors.INPUT_GLOW_AMBIENT_ALPHA,
-                    ambient_blur=Colors.INPUT_GLOW_AMBIENT_BLUR,
-                    duration=Animations.NORMAL_MS,
-                )
-            else:
-                # 失焦态：默认完全关闭；glow preset（如 breath）会通过
-                # INPUT_GLOW_UNFOCUSED_* token 保留微光，营造"持续呼吸"的奢华感
-                self._input_glow_underlay.animate_glow_to(
-                    primary_alpha=0,
-                    primary_blur=0,
-                    ambient_alpha=Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_ALPHA,
-                    ambient_blur=Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_BLUR,
-                    duration=Animations.NORMAL_MS,
-                )
-            # 焦点 / 折叠状态变化都可能改变胶囊几何（如 toolbar 圆角切换、
-            # input_card 折叠到 0），同步一次确保 underlay 跟上
+            self._input_glow_underlay.set_color(qcolor_from_token(Colors.INPUT_FOCUS_BORDER), dark=not light)
+            # 保留主题预设之间的强弱差异，彩色焦点环最多向外扩展 4px。
+            alpha = Colors.INPUT_GLOW_AMBIENT_ALPHA if focused else Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_ALPHA
+            blur = Colors.INPUT_GLOW_AMBIENT_BLUR if focused else Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_BLUR
+            self._input_glow_underlay.animate_glow_to(
+                primary_alpha=0,
+                primary_blur=0,
+                ambient_alpha=min(42, round(alpha * 0.65)),
+                ambient_blur=min(4, round(blur / 6)),
+                duration=Animations.NORMAL_MS,
+            )
             self._position_input_glow_underlay()
 
         # 工具栏阴影已不再挂载（原因见 bottom_toolbar_module：其 blur 四周对称扩散，
@@ -8827,7 +8787,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _get_model_btn_text_style(self) -> str:
         """动态构建模型按钮文字样式（运行时重新计算 font_size_css）"""
         Colors.refresh()
-        return f"color: {Colors.TEXT_PRIMARY}; {font_size_css(13)} font-weight: bold; background: transparent;"
+        return f"color: {Colors.TEXT_PRIMARY}; {font_size_css(13)} font-weight: 500; background: transparent;"
 
     def _refresh_provider_icon_pixmap(self):
         """按当前主题重设输入框模型按钮的服务商 icon 位图。
@@ -8900,7 +8860,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._model_btn_text.setText(display)
             self.current_model_btn.setToolTip(display)
         else:
-            self._model_btn_text.setText("选择模型...")
+            self._model_btn_text.setText("选择模型")
             self.current_model_btn.setToolTip("")
 
         self._update_balance_display()

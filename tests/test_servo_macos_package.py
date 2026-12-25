@@ -1,6 +1,7 @@
 """macOS 打包必须保留宿主、插件以及间接依赖的相对布局。"""
 
 import io
+import plistlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +9,39 @@ import pytest
 
 import build
 from tools import fetch_servo_host, servo_macos_runtime
+
+
+@pytest.mark.parametrize("override", [None, "0"])
+def test_macos_launch_environment_preserves_custom_settings(tmp_path, monkeypatch, override):
+    monkeypatch.setattr(build.platform, "system", lambda: "Darwin")
+    signed = []
+
+    def sign(cmd, **kwargs):
+        signed.append(cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(build.subprocess, "run", sign)
+    plist = tmp_path / "Drifox.app" / "Contents" / "Info.plist"
+    plist.parent.mkdir(parents=True)
+    env = {"CUSTOM": "keep"}
+    if override is not None:
+        env["MallocSpaceEfficient"] = override
+    plist.write_bytes(plistlib.dumps({"LSEnvironment": env}))
+    for _ in range(2):
+        build.inject_macos_info_plist(str(tmp_path / "Drifox"))
+        info = plistlib.loads(plist.read_bytes())
+        assert info["NSMicrophoneUsageDescription"]
+        expected = (
+            env
+            if override is not None
+            else {
+                **env,
+                "MallocSpaceEfficient": "1",
+                "DRIFOX_BUNDLE_MALLOC_DEFAULT": "1",
+            }
+        )
+        assert info["LSEnvironment"] == expected
+    assert len(signed) == 2
 
 
 def test_macos_fetch_uses_pinned_host_and_installs_runtime(tmp_path, monkeypatch):

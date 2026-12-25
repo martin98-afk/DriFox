@@ -146,8 +146,9 @@ class BottomToolbarModule(UIModule):
         host._model_btn_icon.setObjectName("toolTransparentBg")
         host._model_btn_icon.setFixedSize(18, 18)
         host._model_btn_icon.setScaledContents(True)
+        host._model_btn_icon.setPixmap(get_icon("大模型").pixmap(18, 18))
         btn_layout.addWidget(host._model_btn_icon)
-        host._model_btn_text = QLabel("正在加载...", host.current_model_btn)
+        host._model_btn_text = QLabel("选择模型", host.current_model_btn)
         host._model_btn_text.setStyleSheet(host._get_model_btn_text_style())
         btn_layout.addWidget(host._model_btn_text)
         model_layout.addWidget(host.current_model_btn, 1)
@@ -168,6 +169,7 @@ class BottomToolbarModule(UIModule):
         host._settings_effort_label = QLabel("", host.effort_btn)
         host._settings_effort_label.setAttribute(Qt.WA_TransparentForMouseEvents)  # 点击穿透到外层轮换按钮
         host._settings_effort_label.setStyleSheet(host._get_settings_effort_style())
+        host.effort_btn.hide()  # 模型能力加载后按实际思考等级显示
         effort_btn_layout.addWidget(host._settings_effort_label)
         model_layout.addWidget(host.effort_btn)
         model_layout.addWidget(host._model_sep_usage)
@@ -232,7 +234,7 @@ class BottomToolbarModule(UIModule):
 
         toolbar_layout.addWidget(host._toolbar_capsule)
 
-        # 发送/停止按钮：条带最右端收尾，底部距条带底边界 6px、顶部探入输入区
+        # 发送/停止按钮：条带最右端收尾，底部距条带底边界 6px
         # （一体舱设计：圆钮重心略高于工具行）。
         # ⚠️ parent 必须挂主窗口 host：Qt 会把子控件裁剪在父控件矩形内，
         # 挂 strip 的话探出条带的顶部会被切平；挂主窗口后跨两段完整可见。
@@ -241,7 +243,7 @@ class BottomToolbarModule(UIModule):
         send_btn = getattr(getattr(host, "input_area", None), "send_btn", None)
         if send_btn is not None:
             send_btn.setParent(host)
-            send_btn.setFixedSize(40, 40)
+            send_btn.setFixedSize(36, 36)
             send_btn.raise_()
 
         # 工具栏挂到独立 strip（不在 _input_card 里了）
@@ -284,9 +286,7 @@ class BottomToolbarModule(UIModule):
         # 与输入容器底部对齐（输入卡隐藏时容器仍占 44px，工具栏位置不变）。
         bottom_layout.addSpacing(44)
 
-        # 向内发光：underlay 必须在输入容器 / 工具栏 **之上** 才不会被它们
-        # 的不透明背景盖住；setAttribute(Qt.WA_TranslucentBackground, True)
-        # 已让鼠标事件全部穿透，不影响文本输入 / 按钮点击。
+        # 只绘制卡片外侧。覆盖透明容器背景，同时让鼠标事件穿透到原控件。
         host._input_glow_underlay.raise_()
 
         # 输入卡 wrapper / 容器尺寸变化 → 同步胶囊光晕底层几何

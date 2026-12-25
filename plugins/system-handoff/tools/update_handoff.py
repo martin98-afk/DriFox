@@ -2,9 +2,8 @@
 """系统插件 — 会话交接工具（update_handoff）
 
 写交接文档到 `<project_root>/.drifox/handoff/<session_id>.md`（无工作目录回退
-`<app_data_dir>/handoff/`），`switch=true` 时把「停流 → 新建会话 → 发继续指令」
-作为一个动作登记到主程序的会话队列——工具跑在 worker 线程，同步停流会杀掉自己所在的
-worker，只有入队才是安全时序。
+`<app_data_dir>/handoff/`），switch=true 时按源会话和请求登记单次交接。
+本轮正常完成后，主程序创建目标会话并发送继续指令。
 
 只依赖 tool_ctx（workdir / session_id）与能力池，不 import 主程序内部模块。
 """
@@ -137,13 +136,7 @@ def _dump_front(meta: Dict) -> str:
 
 
 def _cap(tool_ctx: Dict, cap_id: str):
-    """取能力对象：优先本次工具执行的能力池，回退全局解析。
-
-    工具池由 ToolExecutor 构建（host=该窗口的执行器），window_id 天然是本窗口；
-    ``caps_for`` 的 tool surface 走 UIPluginRegistry._main_widget（**最后创建**的
-    主窗口），多标签/多窗口下会指到别的窗口 —— 动作被 enqueue 进别的窗口队列，
-    本窗口 drain 空转，表现就是「交接只结束本轮、不切会话也不发继续指令」。
-    """
+    """优先使用本轮注入的能力池，只有无池调用才交给 SDK 解析。"""
     pool = (tool_ctx or {}).get("capabilities")
     if pool is not None:
         try:

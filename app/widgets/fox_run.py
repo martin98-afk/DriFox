@@ -1,75 +1,82 @@
-"""欢迎头像内的奔跑姿态，所有部位共用 200 × 200 的矢量坐标。"""
+"""欢迎头像的连续轮廓。待机与追尾共用原画的贝塞尔控制点。"""
 
-from math import cos, hypot, sin, sqrt
-from typing import Callable
+from math import cos, sin
 
-from PyQt5.QtCore import QPointF, Qt
-from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PyQt5.QtCore import QPointF
+from PyQt5.QtGui import QColor, QGradient, QLinearGradient, QPainter, QPainterPath
 
 
-def _coat(start: str, end: str) -> QLinearGradient:
-    gradient = QLinearGradient(23, 75, 66, 122)
-    gradient.setColorAt(0, QColor(start))
-    gradient.setColorAt(1, QColor(end))
+def _gradient(x1, y1, x2, y2, *stops):
+    gradient = QLinearGradient(x1, y1, x2, y2)
+    gradient.setCoordinateMode(QGradient.ObjectBoundingMode)
+    for position, color in stops:
+        gradient.setColorAt(position, QColor(color))
     return gradient
 
 
-def _foot(p: QPainter, root: QPointF, stride: float, front: bool, far: bool, opening: float):
-    """以躯干左侧为背，前进方向朝上，前肘、后膝向相反方向弯曲。"""
-    phase = stride + (0.54 if far else -0.54) + (0.25 if front else -0.25)
-    lead = 1 if front else -1
-    reach = lead * (10 * cos(phase) - 4) + 5 * sin(phase)
-    extension = 38 + 14 * cos(phase) + 5 * lead * sin(phase)
-    toe = root + QPointF(extension, -reach) * opening
-    line = toe - root
-    length = max(1.0, hypot(line.x(), line.y()))
-    bend = lead * sqrt(max(0, (25 * opening) ** 2 - (length / 2) ** 2)) * 0.85
-    elbow = root + line * 0.5 + QPointF(-line.y(), line.x()) * (bend / length)
-    ankle = elbow + (toe - elbow) * 0.7
-    # 四肢外轮廓沿关节弯曲，并从肩、髋向腕部收窄。
-    wide = (7 if front else 9) * opening
-    slim = 3.3 * opening
-    outline = QPainterPath(root + QPointF(0, -wide))
-    outline.quadTo(elbow + QPointF(0, -wide), ankle + QPointF(0, -slim))
-    outline.lineTo(ankle + QPointF(0, slim))
-    outline.quadTo(elbow + QPointF(0, wide), root + QPointF(0, wide))
-    outline.quadTo(root + QPointF(-2 * wide, 0), root + QPointF(0, -wide))
-    p.fillPath(outline, QColor("#d95118" if far else "#ff8422"))
-    paw = QPainterPath(ankle)
-    paw.quadTo(toe, toe + QPointF(2, -3) * opening)
-    p.setPen(QPen(QColor("#79301c" if far else "#a43b14"), 6.6 * opening, Qt.SolidLine, Qt.RoundCap))
-    p.drawPath(paw)
-    p.setPen(Qt.NoPen)
+_COAT = _gradient(0, 0, 0.8, 1, (0, "#ffad38"), (0.53, "#ff6716"), (1, "#e84510"))
+_CREAM = _gradient(0, 0.6, 1, 0.2, (0, "#ffdec0"), (1, "#fffdf3"))
+_TIP = _gradient(0.2, 0.8, 1, 0.4, (0, "#fff8e9"), (1, "#ffcd88"))
+_TAIL = _gradient(0.1, 0.9, 1, 0.25, (0, "#ff5718"), (0.55, "#ff8f24"), (1, "#ffca55"))
 
 
-def draw_running_body(p: QPainter, layer: Callable, stride: float, opening: float, tail_tilt: float):
-    """从蜷坐姿势伸出前后腿。头、肩、髋和尾尖依次跟随步伐。"""
-    stretch = cos(stride)
-    shoulder = QPointF(46 - 3 * sin(stride), 84 - 4 * stretch)
-    hip = QPointF(47 + 4 * sin(stride), 116 + 4 * stretch)
-    _foot(p, shoulder, stride, True, True, opening)
-    _foot(p, hip, stride, False, True, opening)
-    spine = QPainterPath(QPointF(45 + 30 * opening, 67 - 16 * opening))
-    spine.cubicTo(25 - 20 * opening + 13 * opening * stretch, 91 - 36 * opening, 26, 132, 55, 154)
-    spine.quadTo(72, 167, 99, 164)
-    spine.lineTo(95, 142)
-    spine.cubicTo(62 + 3 * opening, 128, 71 - 27 * opening, 110 - 12 * opening, 86 - 7 * opening, 99 - 48 * opening)
-    spine.closeSubpath()
-    p.fillPath(spine, _coat("#ff9426", "#f35012"))
-    bib = QPainterPath(QPointF(58 - 13 * opening, 148 - 43 * opening))
-    bib.cubicTo(39, 130 - 46 * opening, 40, 95 - 22 * opening, 64 + 14 * opening, 84 - 32 * opening)
-    bib.lineTo(88 - 5 * opening, 96 - 34 * opening)
-    bib.cubicTo(78 - 10 * opening, 107 - 34 * opening, 71 - 19 * opening, 116 - 35 * opening, 81 - 27 * opening, 127 - 31 * opening)
-    bib.lineTo(92 - 38 * opening, 136 - 39 * opening)
-    bib.lineTo(77 - 30 * opening, 153 - 50 * opening)
-    p.fillPath(bib, QColor("#fff2db"))
+def draw_back(p: QPainter, neck: QPointF, bend: float):
+    """肩随头走，腰背向外弓起，臀部始终贴住尾根。"""
 
-    # 身后的尾巴从髋部扫向前方，脚掌在内圈越过尾根。
-    p.save()
-    p.translate(opening * (hip.x() - 50), opening * (hip.y() - 114))
-    sweep = 8 * sin(stride - 1.15) - 12
-    layer("tail", 77 - 19 * opening, 150 - 3 * opening, tail_tilt * (1 - opening) + sweep * opening,
-          1 + 0.12 * opening, 1 + 0.12 * opening)
-    p.restore()
-    _foot(p, hip, stride, False, False, opening)
-    _foot(p, shoulder, stride, True, False, opening)
+    def point(x, y):
+        weight = min(1.0, max(0.0, (150 - y) / 75))
+        return QPointF(x - bend * 4 * weight * (1 - weight), y) + neck * weight
+
+    back = QPainterPath(point(45, 67))
+    back.cubicTo(point(25, 91), point(26, 132), point(55, 154))
+    back.quadTo(point(72, 167), point(99, 164))
+    back.lineTo(point(95, 142))
+    back.cubicTo(point(62, 128), point(71, 110), point(86, 99))
+    back.lineTo(point(52, 74))
+    p.fillPath(back, _COAT)
+
+    chest = QPainterPath(point(58, 148))
+    chest.cubicTo(point(45, 130), point(46, 95), point(64, 84))
+    chest.lineTo(point(88, 96))
+    chest.cubicTo(point(78, 107), point(71, 116), point(81, 127))
+    chest.lineTo(point(92, 136))
+    chest.lineTo(point(77, 153))
+    p.fillPath(chest, _CREAM)
+
+    haunch = QPainterPath(point(62, 145))
+    haunch.quadTo(point(66, 129), point(88, 117))
+    haunch.quadTo(point(86, 124), point(106, 130))
+    haunch.lineTo(point(97, 146))
+    p.fillPath(haunch, QColor("#f37117"))
+
+
+def draw_tail(p: QPainter, stride: float, reach: float):
+    """卷尾的波峰由尾根传向白色尾尖，内外两条曲线同步弯曲。"""
+    # 尾根只轻轻起伏，白尾尖延迟半步向鼻尖卷起。
+    sway = reach * sin(stride - 1.4)
+    curl = reach * (1 + 0.35 * cos(stride - 2.8))
+    root = QPointF(55, 150)
+    inner = QPointF(115 - 3 * sway, 125 - 8 * reach + 4 * sway)
+    end = QPointF(162 - 12 * curl, 94 - 25 * curl)
+    outer = QPointF(146 + 4 * reach, 149 - 6 * reach + 3 * sway)
+
+    tip = QPainterPath(inner)
+    tip.quadTo(QPointF(148 + 5 * reach, 111 - 12 * curl), end)
+    tip.cubicTo(QPointF(166 + 6 * curl, 114 - 18 * curl), outer + QPointF(14, -16), outer)
+
+    tail = QPainterPath(root)
+    tail.cubicTo(QPointF(75, 125 + 4 * sway), inner + QPointF(-19, 8), inner)
+    tail.connectPath(tip)
+    tail.cubicTo(outer + QPointF(-10, 12), QPointF(127, 167), QPointF(106, 169))
+    tail.quadTo(QPointF(73, 172), root)
+    p.fillPath(tail, _TAIL)
+
+    tip.quadTo(outer + QPointF(-3, -12), inner + QPointF(15, 11))
+    tip.lineTo(inner + QPointF(20, 5))
+    tip.quadTo(inner + QPointF(12, 1), inner)
+    p.fillPath(tip, _TIP)
+
+    glint = QPainterPath(QPointF(57, 149))
+    glint.quadTo(QPointF(73, 135 + 3 * sway), inner + QPointF(-16, 8))
+    glint.quadTo(QPointF(72, 141 + 2 * sway), QPointF(63, 152))
+    p.fillPath(glint, QColor(255, 209, 140, 148))

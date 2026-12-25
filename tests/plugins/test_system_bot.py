@@ -109,6 +109,12 @@ def test_web_tab(bot, qtbot, monkeypatch):
         )
         qtbot.waitUntil(lambda: not panel._collapsed and not panel._animating)
         qtbot.waitUntil(lambda: bool(evaluate(qtbot, sidebar, "return root.getElementById('account').offsetWidth>0")))
+        evaluate(
+            qtbot, chat, "window.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',altKey:true}));return true"
+        )
+        qtbot.waitUntil(lambda: c.current["name"] == "小林")
+        evaluate(qtbot, sidebar, "root.querySelector('.bt-tile').click();return true")
+        qtbot.waitUntil(lambda: c.current["name"] == "Chief")
         assert tm.titleBar._tabs[CHAT_TAB_ID].accessibleName() == "编码"
         assert evaluate(qtbot, sidebar, "return root.querySelectorAll('.bt-row').length") == 4
         evaluate(qtbot, sidebar, "root.getElementById('new').click();return true")
@@ -308,6 +314,9 @@ def test_permissions_and_memory(bot, qtbot, monkeypatch, tmp_path):
     qtbot.waitUntil(lambda: bool(c.pending.get(t["id"])))
     assert not (tmp_path / "test.txt").exists()
     req = c.pending[t["id"]][0]
+    with pytest.raises(ValueError):
+        c.api.invoke("team.question.answer", dict(id=req["id"], text="允许"))
+    assert not req["done"].is_set()
     c.answer(t["id"], req, True)
     qtbot.waitUntil(lambda: not c.active)
     assert (tmp_path / "test.txt").read_bytes() == b"ok"
@@ -336,7 +345,7 @@ def test_schedule_and_template(bot, qtbot, monkeypatch):
     )
 
 
-def test_openai_sse(bot, qtbot, monkeypatch):
+def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
     from app.plugins.registries.serializer_registry import SerializerRegistry
     from app.plugins.registries.transport_registry import TransportRegistry
 
@@ -349,6 +358,17 @@ def test_openai_sse(bot, qtbot, monkeypatch):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            if len(requests) == 1:
+                for call in [
+                    dict(index=0, id="first", type="function", function=dict(name="list", arguments='{"path":')),
+                    dict(index=0, function=dict(arguments='"."}')),
+                ]:
+                    body = json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [call]}}]})
+                    self.wfile.write(f"data: {body}\n\n".encode())
+                self.wfile.write(
+                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'
+                )
+                return
             for word in ("流式", "回复"):
                 body = json.dumps({"choices": [{"index": 0, "delta": {"content": word}}]})
                 self.wfile.write(f"data: {body}\n\n".encode())
@@ -369,10 +389,20 @@ def test_openai_sse(bot, qtbot, monkeypatch):
             cfg = {"模型名称": "local", "API_URL": f"http://127.0.0.1:{server.server_port}/v1"}
             monkeypatch.setattr(bot.model, "resolve", lambda b: cfg)
             c = bot.controller()
+            c.current["workDir"] = str(tmp_path)
+            (tmp_path / "sse-check.txt").write_bytes(b"ok")
             c.start(c.current, "开始")
+            key = c.current["id"]
+            qtbot.waitUntil(lambda: bool(c.pending.get(key)), timeout=8000)
+            req = c.pending[key][0]
+            assert req["name"] == "list" and len(requests) == 1
+            c.answer(key, req, True)
             qtbot.waitUntil(lambda: len(c.current["chat"]) >= 2 and bool(c.current["chat"][-1]["text"]), timeout=8000)
             assert c.current["chat"][-1]["text"] == "流式"
             assert c.active and requests[0]["stream"]
+            result = requests[1]["messages"][-1]
+            assert result["tool_call_id"] == "first" and "sse-check.txt" in result["content"]
+            assert "bash" in {t["function"]["name"] for t in requests[0]["tools"]}
             release.set()
             qtbot.waitUntil(lambda: not c.active)
             assert c.current["chat"][-1]["text"] == "流式回复"
@@ -502,6 +532,7 @@ def test_web_backup_and_restore(bot, tmp_path):
     restored = bot.store.Store(tmp_path / "plugin_data")
     assert restored.get(original)["name"] == "Chief"
     assert not restored.get(original).get("files") and not restored.get(original).get("mcp")
+    assert restored.get(original)["hostTools"] == []
     assert not restored.data["schedules"][0]["enabled"]
     assert len(backup(dict(action="status"))["items"]) == 2
 
@@ -629,7 +660,9 @@ def test_web_side_question_during_stream(bot, qtbot, monkeypatch):
     try:
         assert c.start(c.current, "主问题")
         qtbot.waitUntil(lambda: bool(js("return root.getElementById('submit').type==='button'")))
-        js("""const input=root.getElementById('content');input.value='/side 术语';
+        assert js("""root.getElementById('dri-aside').click();
+            return root.getElementById('content').value==='/btw ' && root.getElementById('submit').disabled""")
+        js("""const input=root.getElementById('content');input.value+='术语';
             input.dispatchEvent(new Event('input'));root.getElementById('submit').click();return true""")
         qtbot.waitUntil(
             lambda: bool(js("return root.querySelector('.pi-btw-answer')?.textContent.includes('侧问第一段')"))
@@ -671,3 +704,370 @@ def test_review_skill_requires_confirmation(bot, qtbot, monkeypatch, approve):
     assert bool(c.data["capabilities"]) == approve
     assert ("整理术语" in b["capabilities"]) == approve
     assert not c.data["proposals"] and len(b["chat"]) == 2
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_start_folded_with_long_list(bot, qtbot):
+    c = bot.controller()
+    c.data["bots"].extend(bot.store.new_bot(f"成员{i}") for i in range(18))
+    side = bot.webview.Sidebar()
+    side.set_compact(True)
+    side.resize(48, 310)
+    qtbot.addWidget(side)
+    side.show()
+    wait_web(qtbot, side)
+
+    def js(code):
+        return evaluate(qtbot, side, "const list=root.getElementById('list');" + code)
+
+    assert js("return list.scrollHeight>list.clientHeight && list.querySelectorAll('[data-id]').length===19")
+    last = c.data["bots"][-1]
+    c.select(last)
+    qtbot.waitUntil(
+        lambda: bool(
+            js("""
+      const row=list.querySelector('[aria-current=page]');
+      const box=row?.getBoundingClientRect();
+      return row?.title==="成员17" && box.top>=list.getBoundingClientRect().top-1 && box.bottom<=innerHeight+1;
+    """)
+        )
+    )
+    side.resize(260, 310)
+    side.set_compact(False)
+    qtbot.waitUntil(lambda: bool(js("return root.getElementById('account').offsetWidth>0")))
+    qtbot.waitUntil(
+        lambda: bool(
+            js("""const r=list.querySelector('[aria-current=page]');
+        return r.title==='成员17' && r.querySelector('.bt-row-name').offsetWidth>0 && r.getBoundingClientRect().bottom<=innerHeight+1""")
+        )
+    )
+
+
+def test_open_browser_via_registered_command(bot, monkeypatch):
+    reg = UIPluginRegistry.get_instance()
+    called = []
+    monkeypatch.setattr(
+        reg,
+        "get_ui_commands",
+        lambda: {"browser-new": ("", lambda url: called.append(url) or True, "system-browser", False)},
+    )
+    c = bot.controller()
+    for url in ("file:///tmp/x", "javascript:alert(1)", "https://user@example.com"):
+        with pytest.raises(ValueError):
+            c.api.invoke("team.browser", dict(action="open", url=url))
+    c.api.invoke("team.browser", dict(action="open", url="https://example.com"))
+    assert called == ["https://example.com"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_settings_preserve_icons_and_avatars(bot, qtbot):
+    c = bot.controller()
+    b = c.current
+    c.data["bots"].append(bot.store.new_bot("B"))
+    b["chat"] = [bot.store.line("User", "问题"), bot.store.line(b["name"], "回复", botId=b["id"], thinking="分析")]
+    side = bot.webview.Sidebar()
+    chat = bot.webview.Chat()
+    for pane, width in [(side, 280), (chat, 850)]:
+        qtbot.addWidget(pane)
+        pane.resize(width, 640)
+        pane.show()
+        wait_web(qtbot, pane)
+
+    def watch(pane, selectors):
+        assert evaluate(
+            qtbot,
+            pane,
+            """
+        window.nodes="""
+            + json.dumps(selectors)
+            + """.map(s=>root.querySelector(s));
+        return nodes.every(Boolean);
+        """,
+        )
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    watch(side, ["#new svg", "#account .bt-mark", ".bt-tile>.bt-mark", ".bt-row>.bt-mark"])
+    js("root.getElementById('bot-settings-item').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-width-control input')")))
+    watch(
+        chat, ["dialog[open] svg", ".pi-profile-picture .bt-mark", "#transcript .bt-mark", "#transcript .bt-tools svg"]
+    )
+    js(
+        "const f=root.querySelector('.pi-width-control input');f.value='65';f.dispatchEvent(new Event('input'));return true"
+    )
+    qtbot.waitUntil(
+        lambda: (
+            js(
+                "return getComputedStyle(root.querySelector('.pi-bot-app')).getPropertyValue('--pi-bubble-width').trim()"
+            )
+            == "65%"
+        )
+    )
+    js(
+        "const f=root.querySelector('select[aria-label=消息布局]');f.value='flat';f.dispatchEvent(new Event('change'));return true"
+    )
+    qtbot.waitUntil(
+        lambda: js("return getComputedStyle(root.querySelector('.bt-bubble')).backgroundColor") == "rgba(0, 0, 0, 0)"
+    )
+    stable = "return nodes.every(n=>n.isConnected)"
+    assert js(stable)
+    js("root.querySelector('dialog[open]').close();root.querySelector('#transcript .bt-lead').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.getElementById('bot-instructions')")))
+    watch(chat, ["#avatar-anchor .bt-mark", "#avatar-anchor svg", "#transcript .bt-mark", "#transcript .bt-tools svg"])
+    js(
+        "const f=root.getElementById('bot-instructions');f.value='更改任务';f.dispatchEvent(new Event('blur'));return true"
+    )
+    qtbot.waitUntil(lambda: b.get("instructions") == "更改任务")
+    assert js(stable) and evaluate(qtbot, side, stable)
+    js("root.getElementById('bot-tools').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-dialog[open] input[name=list]')")))
+    assert js(stable)
+
+
+@pytest.mark.parametrize("name, approve", [("list", True), ("bash", True), ("bash", False)])
+def test_chief_host_tools(bot, qtbot, monkeypatch, tmp_path, name, approve):
+    c = bot.controller()
+    b = c.current
+    b["workDir"] = str(tmp_path)
+    c.data["bots"].append(bot.store.new_bot("B"))
+    (tmp_path / "proof.txt").write_bytes(b"ok")
+    args = {"path": "."} if name == "list" else {"command": "echo bot-probe", "description": "输出测试标志"}
+    requests = []
+
+    def stream(config, messages, tools, *rest):
+        requests.append(({t["function"]["name"] for t in tools}, messages[-1]))
+        if len(requests) == 1:
+            yield StreamEvent("tool_call_begin", tool_call_id="tool1", index=0, name=name)
+            yield StreamEvent("tool_args_delta", index=0, text=json.dumps(args))
+        else:
+            yield StreamEvent("content_delta", text='{"reply":"完成","assignments":[]}')
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "测试")
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])) or not c.active, timeout=10000)
+    assert name in requests[0][0]
+    assert c.api._snapshot_locked()["state"]["waiting"] == [b["id"]]
+    req = c.pending[b["id"]][0]
+    assert req["name"] == name and str(tmp_path.resolve()) in req["detail"]
+    assert len(requests) == 1
+    c.answer(b["id"], req, approve)
+    qtbot.waitUntil(lambda: not c.active, timeout=10000)
+    result = requests[1][1]
+    assert result["role"] == "tool" and result["tool_call_id"] == "tool1"
+    expected = ("proof.txt" if name == "list" else "bot-probe") if approve else "用户已拒绝"
+    assert expected in result["content"]
+    assert b["chat"][-1]["text"] == "完成"
+    assert b["chat"][-1]["toolEvents"][0]["status"] == ("completed" if approve else "failed")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_tools_and_numbers(bot, qtbot):
+    c = bot.controller()
+    b = c.current
+    b["chat"] = [
+        bot.store.line(
+            b["name"], "### macOS\n\n1. 查看磁盘用量\n2. 列出占用空间较大的目录\n3. 确认需要处理的文件", botId=b["id"]
+        )
+    ]
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(720, 580)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    assert js("return Array.from(root.querySelectorAll('.dri-ordinal'),n=>n.textContent)") == ["1.", "2.", "3."]
+    assert js("""const tools=root.querySelector('#transcript .bt-tools').getBoundingClientRect();
+           return tools.top>=root.querySelector('.bt-bubble').getBoundingClientRect().bottom && tools.right<=innerWidth""")
+    js("root.getElementById('dri-tools').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-dialog input[name=bash]')")))
+    assert js("return root.querySelector('.dri-dialog input[name=bash]').checked")
+    js("""root.querySelector('.dri-dialog input[name=bash]').checked=false;
+        root.querySelector('.dri-dialog footer button:last-child').click();return true""")
+    qtbot.waitUntil(lambda: "hostTools" in b)
+    assert "bash" not in b["hostTools"] and "read" in b["hostTools"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_tool_review(bot, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtWidgets import QDialog, QPlainTextEdit
+
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["list"])
+    results = []
+    prompts = []
+
+    def stream(config, messages, tools, *rest):
+        results.append(({t["function"]["name"] for t in tools}, messages[-1]))
+        if len(results) == 1:
+            yield StreamEvent("tool_call_begin", tool_call_id="ls", index=0, name="list")
+            yield StreamEvent("tool_args_delta", index=0, text='{"path":"."}')
+        else:
+            yield StreamEvent("content_delta", text="已查看目录。")
+
+    def confirm(dialog):
+        prompts.append(dialog.findChild(QPlainTextEdit).toPlainText())
+        return QDialog.Accepted
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    monkeypatch.setattr(QDialog, "exec_", confirm)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(690, 540)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    assert c.start(b, "列出工作目录里的文件")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('#dri-tools[data-review]')")))
+    assert results[0][0] == {"list"} and not prompts
+    assert js("return !!root.querySelector('.pi-tool-record') && !!root.querySelector('.dri-review')")
+    js("root.getElementById('dri-tools').click();return true")
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(prompts) == 1 and str(tmp_path.resolve()) in prompts[0]
+    assert results[-1][1]["role"] == "tool"
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-tool-record [data-status=completed]')")))
+    assert js("return root.getElementById('dri-tools').textContent") == "工具"
+
+
+def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch):
+    from types import SimpleNamespace
+
+    c = bot.controller()
+    b = c.current
+    b["hostTools"] = ["list"]
+    settings = SimpleNamespace(
+        tool_toggles=SimpleNamespace(value={}),
+        tool_permission_policy=SimpleNamespace(value={}),
+        tool_off_behavior=SimpleNamespace(value="deny"),
+    )
+    monkeypatch.setattr(bot.api.hosttools, "Settings", SimpleNamespace(get_instance=lambda: settings))
+    history = []
+
+    def stream(config, messages, *rest):
+        history.append(messages[-1])
+        if len(history) == 1:
+            yield StreamEvent("tool_call_begin", tool_call_id="ls", index=0, name="list")
+            yield StreamEvent("tool_args_delta", index=0, text='{"path":"."}')
+        else:
+            yield StreamEvent("content_delta", text="已停止")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "列出目录")
+    key = b["id"]
+    qtbot.waitUntil(lambda: bool(c.pending.get(key)))
+    req = c.pending[key][0]
+    assert str(c.store.workspace) in req["detail"]
+    settings.tool_toggles.value["list"] = False
+    c.answer(key, req, True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "未授权" in history[1]["content"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_settings_dropdown_inside_webview(bot, qtbot):
+    from PyQt5.QtCore import QEvent, QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+
+    c = bot.controller()
+    first = c.current
+    others = [bot.store.new_bot(label) for label in ("test", "leader", "test 副本")]
+    c.data["bots"].extend(others)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(770, 610)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    js("root.getElementById('bot-settings-item').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('dialog[open] [data-page=bots]')")))
+    js("root.querySelector('.bt-settings-item[data-page=bots]').click();return true")
+    qtbot.waitUntil(lambda: bool(js("""return !!root.querySelector('select[aria-label="添加主 Bot"]')""")))
+    js("""window.field=root.querySelector('select[aria-label="添加主 Bot"]');
+        field.closest('.bt-settings-scroll').scrollTop=20;return true""")
+    qtbot.waitUntil(lambda: bool(js("return !root.querySelector('dialog[data-entering]')")))
+    pt = QPointF(*js("const rect=field.getBoundingClientRect();return [rect.left+22,rect.top+rect.height/2]"))
+    servo = chat.view._view
+    for event, buttons in [(QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)]:
+        QApplication.sendEvent(servo, QMouseEvent(event, pt, Qt.LeftButton, buttons, Qt.NoModifier))
+    qtbot.waitUntil(lambda: bool(servo._dialogs) or bool(js("return !!root.getElementById('dri-select-menu')")))
+    assert not servo._dialogs
+    qtbot.waitUntil(
+        lambda: bool(
+            js("""const menu=root.getElementById('dri-select-menu')?.getBoundingClientRect();
+            const r=field.getBoundingClientRect();
+            return !!menu && Math.abs(menu.right-r.right)<1 && menu.top>=r.bottom && menu.top-r.bottom<5 && menu.bottom<=innerHeight""")
+        )
+    )
+    js("root.getElementById('dri-option-2').click();return true")
+    qtbot.waitUntil(lambda: others[1]["role"] == "Administrator")
+    assert first["role"] == "Administrator"
+    assert not js("return !!root.getElementById('dri-select-menu')")
+    js("""root.querySelector('select[aria-label="主 Bot"]').click();return true""")
+    js(
+        """root.querySelector('select[aria-label="主 Bot"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));return true"""
+    )
+    assert not js("return !!root.getElementById('dri-select-menu')")
+    assert js("return !!root.querySelector('dialog[open]')")
+    js("root.querySelector('.bt-settings-item[data-page=about]').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.bt-about-hero')")))
+    about = js("return root.querySelector('dialog[open]').textContent")
+    assert "DriFox Bot" in about and all(s not in about for s in ("PI", "Composio", "Node.js", "GitHub"))
+    chat.resize(510,410)
+    qtbot.waitUntil(lambda:js("return innerWidth")==510)
+    js("root.querySelector('.bt-settings-item[data-page=general]').click();return true")
+    qtbot.waitUntil(lambda:bool(js("return !!root.querySelector('select[aria-label=消息布局]')")))
+    js("""window.layoutField=root.querySelector('select[aria-label=消息布局]');
+        layoutField.scrollIntoView({block:'end',behavior:'instant'});return true""")
+    qtbot.waitUntil(lambda:bool(js("return layoutField.getBoundingClientRect().bottom>innerHeight-65")))
+    js("layoutField.click();return true")
+    qtbot.waitUntil(lambda:bool(js("""const drop=root.getElementById('dri-select-menu')?.getBoundingClientRect();
+         const r=layoutField.getBoundingClientRect();
+         return !!drop && drop.bottom<=r.top && r.top-drop.bottom<5 && drop.left>=0 && drop.right<=innerWidth""")))
+    js("""for(const key of ['End','Enter']) layoutField.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));return true""")
+    qtbot.waitUntil(lambda:c.data["prefs"].get("messageLayout")=="flat")
+    assert js("return !root.getElementById('dri-select-menu') && !!root.querySelector('dialog[open]')")
+
+
+def test_tool_file_snapshot_survives_between_calls(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["read", "edit"])
+    path = tmp_path / "note.txt"
+    path.write_bytes(b"before\n")
+    history = []
+
+    def stream(config, messages, *rest):
+        history.append(messages[-1])
+        turn = len(history)
+        if turn > 2:
+            yield StreamEvent("content_delta", text="已修改")
+            return
+        args = {"path": "note.txt"}
+        if turn == 2:
+            args.update(oldString="before", newString="after", description="替换标志")
+        yield StreamEvent("tool_call_begin", tool_call_id=str(turn), index=0, name="read" if turn == 1 else "edit")
+        yield StreamEvent("tool_args_delta", index=0, text=json.dumps(args))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "按要求替换文本")
+    for name in ("read", "edit"):
+        qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])) or not c.active)
+        req = c.pending[b["id"]][0]
+        assert req["name"] == name and path.read_bytes() == b"before\n"
+        c.answer(b["id"], req, True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "before" in history[1]["content"]
+    assert path.read_bytes() == b"after\n", history[2]["content"]
+    assert "ref=" in history[2]["content"]
