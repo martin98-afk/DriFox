@@ -28,7 +28,8 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-nav[hidden]{display:none}
 .ca-wall{display:flex;flex-direction:column}
 .caps .ca-tile,.ca-loading,.caps .ca-server-head{display:flex;align-items:center;gap:14px;width:100%;text-align:left;padding:13px 10px}
-.caps .ca-tile{border-radius:0;border-bottom:1px solid var(--border)}
+/* Servo：flex 行内 45° 旋转的 .ca-arrow 会被算成超长溢出，滚轮能滚出一大块空白；裁掉溢出 */
+.caps .ca-tile{border-radius:0;border-bottom:1px solid var(--border);overflow:hidden}
 .ca-tile:last-child{border-bottom:0}
 .ca-tile .ca-note,.ca-loading .ca-note{margin-top:2px}
 .ca-number,.ca-mode{flex:none;color:var(--text-secondary);font-size:.9em;font-variant-numeric:tabular-nums}
@@ -446,7 +447,7 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-filter.ca-connections .ca-option{order:0;flex:0 0 auto;margin:0 auto 0 4px;gap:10px}
 .ca-servers .ca-list{padding:0 10px}
 .ca-server+.ca-server{border-top:1px solid var(--border)}
-.caps .ca-server-head{border:0;background:none;cursor:pointer;padding:15px 6px;gap:10px}
+.caps .ca-server-head{border:0;background:none;cursor:pointer;padding:15px 6px;gap:10px;overflow:hidden}
 .ca-server-head:hover{background:var(--hover)}
 .ca-server-head[aria-expanded=true] .ca-arrow{transform:rotate(135deg)}
 .ca-server-head .ca-grow strong{font-weight:550;overflow-wrap:anywhere;min-width:0}
