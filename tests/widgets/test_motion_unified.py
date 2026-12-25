@@ -306,3 +306,20 @@ def test_composer_hover_reverses_without_reset_frame(qtbot, monkeypatch):
     assert hover.progress == mid and all(frame == mid for frame in frames)
     hover.eventFilter(button, QEvent(QEvent.Type.Hide))
     assert hover.progress == 0 and not hover.state()
+
+
+def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QGraphicsOpacityEffect, QWidget
+
+    from app.utils.design_tokens import Animations, fade_in_widget
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    widget = QWidget()
+    qtbot.addWidget(widget)
+    fade_in_widget(widget, 30)
+    qtbot.waitUntil(lambda: widget.graphicsEffect() is None)
+    fade_in_widget(widget, 60)
+    effect = QGraphicsOpacityEffect(widget)
+    widget.setGraphicsEffect(effect)
+    qtbot.wait(100)
+    assert widget.graphicsEffect() is effect

@@ -88,8 +88,21 @@ let groupReportFrame = 0;
 // 让 Qt 能区分「新画布上的旧排版」和已完成的帧，分段长卡仍由绘制带处理。
 let foldStamp = null;
 let stampTimeout = 0;
+let pendingFoldHeight = 0;
+function paintFoldStamp(height) {
+    foldStamp.style.backgroundColor = 'rgb(213,' + (192 + (height >> 6)) + ',' + (192 + (height & 63)) + ')';
+}
+// Servo 扩大画布时可先合成旧视口裁剪过的正文，再局部补齐下沿。
+// 等页面观察到新视口才发出有效标记；此前高度 0 代表此帧尚未画全。
+window.addEventListener('resize', function() {
+    if (pendingFoldHeight && window.innerHeight >= pendingFoldHeight) {
+        paintFoldStamp(pendingFoldHeight);
+        pendingFoldHeight = 0;
+    }
+});
 function clearFoldStamp() {
     clearTimeout(stampTimeout);
+    pendingFoldHeight = 0;
     foldStamp?.remove();
     foldStamp = null;
 }
@@ -101,7 +114,8 @@ function stampFoldHeight(height) {
         foldStamp.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;z-index:2147483647';
         document.documentElement.appendChild(foldStamp);
     }
-    foldStamp.style.backgroundColor = 'rgb(213,' + (192 + (height >> 6)) + ',' + (192 + (height & 63)) + ')';
+    pendingFoldHeight = window.innerHeight < height ? height : 0;
+    paintFoldStamp(pendingFoldHeight ? 0 : height);
     clearTimeout(stampTimeout);
     stampTimeout = setTimeout(clearFoldStamp, 180);
 }

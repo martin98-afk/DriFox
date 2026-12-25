@@ -533,7 +533,7 @@ function change(values) {
     const patch = {...pendingPrefs};
     drifox.rpc('preferences', {values:patch}).then(result => {
         if (!result.ok) throw new Error('侧栏偏好未能保存');
-        Object.assign(state.preferences, patch);
+        if (seq === prefSeq) Object.assign(state.preferences, patch);
     }).catch(e => {
         report(e);
         if (seq === prefSeq) {
@@ -751,6 +751,10 @@ function treeRows() {
         if (id === 'recent') {
             addSection(id, '最近', recentRows);
         } else if (id === 'projects') {
+            if (folded(id) && !folds.has('section:' + id)) {
+                addSection(id, !merged ? '项目' : continuing ? '更早' : '全部会话', rows, {filter:state.filter});
+                continue;
+            }
             if (merged) {
                 const remaining = continuing ? rest.filter(row => !recentIds.has(row.id)) : rest;
                 pushChatRows(rows, remaining.map(row => ({...row, flat:true})));
@@ -1147,10 +1151,13 @@ function updateRow(node, item) {
 function renderRow(node, item) {
     const prev = node._item;
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
-    if (prev && item.section && prev.folded !== item.folded && sameTreeItem({...prev, folded:item.folded}, item)) {
-        const button = node.querySelector('.section-toggle');
+    if (prev && (item.section || item.kind === 'project') && prev.folded !== item.folded &&
+        sameTreeItem({...prev, folded:item.folded}, item)) {
+        const button = node.querySelector(item.section ? '.section-toggle' : '.project-name');
         if (button) {
             button.setAttribute('aria-expanded', String(!item.folded));
+            const glyph = button.querySelector('.folder-glyph');
+            if (glyph) glyph.className = 'folder-glyph ' + (item.folded ? 'folded' : 'open');
             return;
         }
     }
@@ -1632,8 +1639,11 @@ function sectionMenu(anchor, id) {
 
 const marked = new Set();
 let selectionAnchor = '';
+function isFoldingRow(row) {
+    return folds.has('section:' + row.sectionId) || folds.has(row.foldProject);
+}
 function canDragChat(row) {
-    return row.kind === 'history' && !row.team && !row.temp && !row.exiting && row.zone !== 'search';
+    return row.kind === 'history' && !row.team && !row.temp && !isFoldingRow(row) && row.zone !== 'search';
 }
 function paintSelection() {
     for (const node of host.querySelectorAll('.history')) {
@@ -1682,7 +1692,7 @@ function dragItems(item) {
 let drag = null;
 let suppressClick = false;
 function beginDrag(e, item) {
-    if (e.button !== 0 || item.exiting || searchTop !== null || placing ||
+    if (e.button !== 0 || isFoldingRow(item) || searchTop !== null || placing ||
         e.target.closest('.tool, .chat-side, .reset-filter, .label-actions')) return;
     cancelDrag();
     suppressClick = false;
@@ -1740,7 +1750,7 @@ function dropAt(d, row, offset, icon, top, height) {
     const project = source.kind === 'project';
     const label = source.kind === 'label';
     const section = row.kind === 'label' ? row.id : row.sectionId;
-    if (!section || row.exiting) return null;
+    if (!section || isFoldingRow(row)) return null;
     const after = offset >= height / 2;
     const y = top + (after ? height : 0);
     function block(test) {
@@ -2134,6 +2144,7 @@ function applyStatePatch(payload) {
     });
     if (!changed) return;
     list.update(next, rowHeight());
+    if (folds.size || movingRows.length) syncFoldRows();
 }
 drifox.on('state', applyStatePatch);
 drifox.on('load-error',message => {

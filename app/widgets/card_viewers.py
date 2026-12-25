@@ -1603,7 +1603,8 @@ class CodeWebViewer(ServoView):
 
     def _band_release_guard(self) -> None:
         """停掉标记帧超时守卫（幂等，对象已析构时静默）。"""
-        if self.__dict__.get("_surface_receiver") is not None:
+        probe = self.__dict__.get("_fold_probe_timer")
+        if self.__dict__.get("_surface_receiver") is not None and not (probe is not None and probe.isActive()):
             self._send("surface_probe", enabled=False)
         timer = self.__dict__.get("_band_guard_timer")
         if timer is not None:
@@ -1671,10 +1672,13 @@ class CodeWebViewer(ServoView):
             # 角点仅供帧校验，不能将其显示给用户。两条呈现路径都在绘制前去掉角点。
             if stamped and surface is not None and self._surface_widget is not None:
                 widget = self._surface_widget
-                widget.setMask(QRegion(widget.rect()).subtracted(QRegion(0, 0, 1, 1)))
-                self._fold_masked = True
+                if self.__dict__.get("_fold_masked") != widget.size():
+                    widget.setMask(QRegion(widget.rect()).subtracted(QRegion(0, 0, 1, 1)))
+                    self._fold_masked = widget.size()
+            elif surface is not None and self.__dict__.pop("_fold_masked", None):
+                self._surface_widget.clearMask()
             elif stamped and not self._image.isNull():
-                edge = max(1, round(self.devicePixelRatioF()))
+                edge = max(1, round(self.devicePixelRatioF() * (self.__dict__.get("_zoom") or 1.0)))
                 for y in range(min(edge, height)):
                     for x in range(min(edge, width)):
                         self._image.setPixel(x, y, 0)
@@ -1992,6 +1996,10 @@ class CodeWebViewer(ServoView):
         # [perf-fix] 作废在途异步渲染：复用后旧任务结果不得落到新卡片
         if job := self.__dict__.pop("_history_text_job", None):
             job[1].cancel()
+        if timer := self.__dict__.get("_history_text_timer"):
+            timer.stop()
+        self.__dict__.pop("_history_text_scheduled", None)
+        self.__dict__.pop("_history_text_failed", None)
         self._render_seq += 1
         # [render-watchdog] 复用后从零开始计数：池中 viewer 的空文档不是故障
         self._live_watch_timer.stop()
@@ -2131,6 +2139,7 @@ class CodeWebViewer(ServoView):
         timer.start(400)
 
     def _end_fold_probe(self):
+        self.__dict__.pop("_confirmed_toggle_height", None)
         if self._surface_receiver is not None and self._band_pending is None:
             self._send("surface_probe", enabled=False)
         if self.__dict__.pop("_fold_masked", False) and self._surface_widget is not None:
@@ -10581,6 +10590,10 @@ class CodeWebViewer(ServoView):
         """单条长历史的 Markdown 在渲染池转换，线程只读文本快照，不接触 Qt 和卡片缓存。"""
         from app.widgets.render.block_render import block_key
 
+        # 扩展渲染器可能访问 Qt，只派发普通 Markdown。
+        text = block["text"]
+        if ("<" in text and _text_has_protocol_tag(text)) or _contains_render_fence(text):
+            return False
         _, key = block_key(block, ctx, True)
         if self._block_cache.get(key) is not None:
             return False
@@ -10591,6 +10604,19 @@ class CodeWebViewer(ServoView):
             pending[1].cancel()
         if self.__dict__.get("_history_text_failed") == stamp:
             return False
+        # 首屏建卡和后台 Markdown 同时争用 GIL 会连成一次长停顿。
+        # 先让 Qt 完成本轮布局与绘制，再从最新的块源派发，切走后由可见性门控接管。
+        timer = self.__dict__.get("_history_text_timer")
+        if timer is None:
+            timer = self._history_text_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._perform_update)
+        if self.__dict__.get("_history_text_scheduled") != stamp:
+            self._history_text_scheduled = stamp
+            timer.start(12)
+            return True
+        if timer.isActive():
+            return True
         try:
             future = _RENDER_POOL.submit(render_block, {"type": "text", "text": block["text"]}, ctx, True)
         except RuntimeError:
@@ -10632,7 +10658,7 @@ class CodeWebViewer(ServoView):
     def _perform_update_v2(self) -> bool:
         """block 级渲染：``render_message`` → ``diff_message`` → ``patchBlocks``。
 
-        同步渲染（不走线程池）：块级缓存下每批只重渲活动块，p50 0.5ms /
+        流式同步渲染（长历史单独派发）：块级缓存下每批只重渲活动块，p50 0.5ms /
         p99 9.5ms，线程池往返（seq 校验 + 信号投递）反而是主要开销。
 
         活动 text 块流式期间走纯文本尾态（见 ``_v2_live_active``）：每批只
@@ -13378,6 +13404,7 @@ class CodeWebViewer(ServoView):
             "_geom_poll_timer",
             "_band_guard_timer",
             "_fold_probe_timer",
+            "_history_text_timer",
             "_finish_measure_timer",
             "_thaw_measure_timer",
             "_finish_defer_timer",

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from typing import Any, Dict, List, Sequence
 
 from app.widgets.card_render_core import (
@@ -103,6 +104,9 @@ def _convert(md_text: str, ctx: RenderCtx) -> str:
     md = _thread_markdown()
     md.reset()
     html = md.convert(md_text)
+    if len(md_text) >= 12000 and threading.current_thread() is not threading.main_thread():
+        # 长文解析和代码块包装都是 CPU 密集步骤，在两者之间给 Qt 一次获取 GIL 的机会。
+        time.sleep(0.001)
     html = _wrap_code_blocks_with_copy_button_web(
         html,
         icon_prefix=ctx.icon_prefix or None,

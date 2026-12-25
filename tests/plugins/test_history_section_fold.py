@@ -24,7 +24,7 @@ def test_section_fold_reverses_in_place_and_keeps_other_sections(qtbot, monkeypa
     qtbot.waitUntil(lambda: page._ready, timeout=10000)
     js = _reader(page, qtbot)
     qtbot.waitUntil(lambda: js("!!document.querySelector('.project')") is True)
-    js("""
+    assert js("""(() => {
         state.motion = true;
         window.header = id => [...host.querySelectorAll('.label')].find(n => n._item.id === id)
             .querySelector('.section-toggle');
@@ -32,12 +32,8 @@ def test_section_fold_reverses_in_place_and_keeps_other_sections(qtbot, monkeypa
         recentButton.focus();
         recentButton.click();
         header('custom:x').click();
-    """)
-    assert js("recentButton === header('recent')") is True
-    assert js("recentButton.getAttribute('aria-expanded')") == "false"
-    assert js("folds.size") == 2
-    assert js("host.querySelectorAll('[data-folding]').length") > 0
-    assert js("""(() => {
+        if (recentButton !== header('recent') || recentButton.getAttribute('aria-expanded') !== 'false' ||
+            folds.size !== 2 || !host.querySelector('[data-folding]')) return false;
         const before = folds.get('section:recent').value;
         recentButton.click();
         draw();
@@ -48,6 +44,25 @@ def test_section_fold_reverses_in_place_and_keeps_other_sections(qtbot, monkeypa
     assert js("list.items.some(r => r.sectionId === 'custom:x')") is False
     assert js("host.querySelectorAll('[data-folding]').length") == 0
     qtbot.waitUntil(lambda: saved.get("collapsed") == ["custom:x"])
+    # 项目与其所在的分区同时开合时，行高由两层进度共同决定，按钮保持焦点。
+    assert js("""(() => {
+        const project = host.querySelector('.project-name');
+        project.focus();
+        project.click();
+        if (project !== host.querySelector('.project-name') || project.getAttribute('aria-expanded') !== 'false')
+            return false;
+        header('projects').click();
+        const nested = movingRows.find(r => r.project && r.section);
+        if (!nested) return false;
+        nested.project.value = nested.section.value = 0.5;
+        paintFoldRows();
+        const actual = nested.node.getBoundingClientRect().height;
+        header('projects').click();
+        project.click();
+        return Math.abs(actual - rowHeightPx / 4) <= 1;
+    })()""") is True
+    qtbot.waitUntil(lambda: js("folds.size") == 0)
+    assert js("!prefs.folded.length && !prefs.collapsed.includes('projects')") is True
     js("state.motion = false; header('custom:x').click()")
     assert js("!folds.size && list.items.some(r => r.sectionId === 'custom:x')") is True
     js("""

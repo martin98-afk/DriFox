@@ -199,3 +199,38 @@ def test_fold_holds_previous_surface_until_matching_frame(qapp):
     view._paint_y = 500
     view.align_fold_frame_to_bottom()
     assert moves == [(0, 60)]
+
+
+@pytest.mark.parametrize(("canvas", "dom"), [(360, 242), (320, 180), (360, 0)])
+def test_fold_rejects_mismatched_composite_even_at_correct_canvas_size(qapp, canvas, dom):
+    presented = []
+    view = _viewer_stub(
+        _band_pending=None,
+        _full_card_height=True,
+        _surface_widget=object(),
+        _fold_probe_timer=SimpleNamespace(isActive=lambda: True),
+        _confirmed_toggle_height=180,
+        _resize_locked=False,
+        _surface_height=lambda: 180,
+        height=lambda: 180,
+        devicePixelRatioF=lambda: 2,
+        _send=presented.append,
+    )
+    stamp = bytes((213, 192 + dom // 64, 192 + dom % 64, 255))
+    view._present_frame(stamp, 800, canvas, surface=object())
+    assert presented == ["presented"]
+    assert view._image_generation == -1
+
+
+def test_history_worker_does_not_replace_reused_viewer(qapp):
+    from concurrent.futures import Future
+
+    old, new = Future(), Future()
+    job = ((7, None, "old"), old)
+    updates = []
+    view = _viewer_stub(_history_text_job=job, _render_seq=8, _perform_update=lambda: updates.append(True))
+    view._on_history_text_done(new)
+    assert view._history_text_job is job
+    view._on_history_text_done(old)
+    assert "_history_text_job" not in view.__dict__
+    assert not updates

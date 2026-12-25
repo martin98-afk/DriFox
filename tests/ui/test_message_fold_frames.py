@@ -1,5 +1,7 @@
 """逐帧验证贴底开合时，正文末行和页脚不会分离。"""
 
+import os
+
 import pytest
 from PyQt5.QtCore import QEvent, QObject, QPoint
 
@@ -64,7 +66,8 @@ def test_fold_keeps_last_line_at_footer(ui_app, qtbot):
     viewer.installEventFilter(watch)
     try:
         # 反复跨越旧画布和新画布的交接点，单次开合覆盖不到合成时序差异。
-        for expand in (False, True) * 6:
+        cycles = max(1, int(os.environ.get("DRIFOX_FOLD_CYCLES", "6")))
+        for expand in (False, True) * cycles:
             frames.clear()
             js("document.querySelector('.cm-collapsible__summary').click()")
             qtbot.waitUntil(lambda: bool(js("!foldFrames.size && !groupReportFrame")))
@@ -73,5 +76,14 @@ def test_fold_keeps_last_line_at_footer(ui_app, qtbot):
             assert frames
             errors = [(g, bottom) for g, bottom in frames if g is None or abs(g - gap) > 2 or bottom > 2]
             assert not errors, (gap, expand, errors)
+        # 过渡进行到一半就反向，旧方向的高度和画面都不能覆盖新方向。
+        frames.clear()
+        js("document.querySelector('.cm-collapsible__summary').click()")
+        qtbot.waitUntil(lambda: viewer.height() < opened - 30)
+        js("document.querySelector('.cm-collapsible__summary').click()")
+        qtbot.waitUntil(lambda: bool(js("!foldFrames.size && !groupReportFrame")))
+        qtbot.waitUntil(lambda: abs(viewer.height() - opened) <= 2 and viewer._image_y == 0)
+        assert frames
+        assert all(g is not None and abs(g - gap) <= 2 and bottom <= 2 for g, bottom in frames), frames
     finally:
         viewer.removeEventFilter(watch)
