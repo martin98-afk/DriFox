@@ -32,6 +32,7 @@ class Controller(QObject):
         self.sides = {}
         self.reviews = {}
         self.pending = {}
+        self.tool_previews = {}
         self.reading = False
         self.fault = ""
         self.closed = False
@@ -284,6 +285,14 @@ class Controller(QObject):
                     elif event == "thinking":
                         row["thinking"] = row.get("thinking", "") + value
                     elif event == "tool_end":
+                        preview = value.pop("preview", None)
+                        # 只缓存上下文管线处理过的近期输出。大结果不再复制到网页或写进团队快照。
+                        if isinstance(preview, str) and len(preview) <= 64 * 1024:
+                            ref = uid()
+                            value["previewId"] = ref
+                            self.tool_previews[ref] = preview
+                            if len(self.tool_previews) > 24:
+                                self.tool_previews.pop(next(iter(self.tool_previews)))
                         row["toolEvents"][-1].update(value)
                     elif event == "tool":
                         row.setdefault("toolEvents", []).append(dict(name=value, status="running"))
@@ -347,6 +356,7 @@ class Controller(QObject):
             self.stop_aside(turn.job, "cancel")
         for key in list(self.active):
             self.stop(key)
+        self.tool_previews.clear()
         self.closed = True
 
     def due(self):

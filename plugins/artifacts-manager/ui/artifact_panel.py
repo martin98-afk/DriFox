@@ -509,6 +509,7 @@ class InlineArtifactPanel(QWidget):
         self.setObjectName("artifactPanel")
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         self._collapsed = True
+        self._tabbed = False
         self._show_all = False  # 点过「还有 N 项」后不再截断
         self._sort_mode = "added"
         self._items: List[Dict[str, Any]] = []
@@ -577,6 +578,34 @@ class InlineArtifactPanel(QWidget):
         # 面板按内容自然收缩，避免折叠状态在画廊下方留下整块空白。
         self.hide()  # 无成果整区隐藏
         self.refresh_style()
+
+    def inline_tab(self):
+        if self._items:
+            count = len(self._items)
+            return dict(title="成果", icon="upload-file", count=str(count), summary=f"{count} 项成果")
+
+    def set_tabbed(self, tabbed):
+        """共用标题后直接展示清单，排序入口移到清单末尾。"""
+        self._tabbed = tabbed
+        if self._list_anim is not None:
+            self._list_anim.stop()
+            self._list_anim.deleteLater()
+            self._list_anim = None
+        self._collapsed = not tabbed
+        self._header.setVisible(not tabbed)
+        self._list_wrap.setMaximumHeight(_QWIDGETSIZE_MAX)
+        self._list_wrap.setVisible(tabbed)
+        self._thumb_strip.hide()
+        button = self._header._options_btn
+        if tabbed:
+            self.layout().addWidget(button, 0, Qt.AlignRight)
+            button.setText("排序选项")
+            button.show()
+        else:
+            self._header.add_accessory(button)
+            button.setText("选项")
+            button.hide()
+        self._style_strip()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
@@ -911,7 +940,8 @@ class InlineArtifactPanel(QWidget):
         return max(1, min(self._list_column_count(), item_count))
 
     def _rebuild(self) -> None:
-        self._rebuild_thumb_strip()
+        if not self._tabbed:
+            self._rebuild_thumb_strip()
         self._rebuild_rows()
 
     def _rebuild_rows(self) -> None:
@@ -1557,6 +1587,13 @@ class InlineArtifactPanel(QWidget):
             f" border: 1px solid {border}; border-radius: {BorderRadius.MD};"
         )
         self._thumb_strip.setStyleSheet("QFrame#artifactStripCard { background: transparent; border: none; }")
+        if self._tabbed:
+            card_css = "background: transparent; border: none;"
+            self._header._options_btn.setStyleSheet(f"""
+                QPushButton {{ color: {Colors.REALTIME_TEXT_SECONDARY}; padding: 4px 12px;
+                    {font_size_css(12)}; background: transparent; border: none; border-radius: 6px; }}
+                QPushButton:hover, QPushButton:focus {{ background: {Colors.HOVER_BG}; }}
+            """)
         self._list_wrap.setStyleSheet(f"QFrame#artifactListCard {{ {card_css} }}")
         self._summary_label.setStyleSheet(
             f"QLabel#artifactSummary {{ color: {Colors.TEXT_MUTED}; background: transparent;"

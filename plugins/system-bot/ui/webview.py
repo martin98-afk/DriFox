@@ -19,19 +19,77 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import WebView
+from app.plugins.sdk import EV_THEME_CHANGED, UIEventBus, WebView
+from app.utils.color_parse import parse_color
+from app.utils.config import DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME
 from app.utils.theme_manager import theme_manager
 
 from . import controller
 from .api import live_rows, selection
+from .storage_scan import StorageScan
 
 WEB = Path(__file__).resolve().parents[1] / "web"
+
+
+def bot_palette(theme_id, light):
+    """只传递界面需要的色值，Qt 的半透明底色按实际所在区域合成。"""
+    colors = (theme_manager.get_theme(theme_id) or {}).get("colors", {})
+    window = theme_manager.get_theme_window(theme_id)
+    backgrounds = theme_manager.get_theme_backgrounds(theme_id)
+
+    def surface(value, background):
+        color = parse_color(value, background)
+        if color.alpha() == 255:
+            return color.name()
+        base = parse_color(background)
+        alpha = color.alphaF()
+        foreground = (color.red(), color.green(), color.blue())
+        backdrop = (base.red(), base.green(), base.blue())
+        return "#" + "".join(f"{round(a * alpha + b * (1 - alpha)):02x}" for a, b in zip(foreground, backdrop))
+
+    def region(key, background):
+        part = backgrounds.get(key) or {}
+        return surface(part.get("color"), background) if part.get("enabled") else background
+
+    def art_opacity(key):
+        part = backgrounds.get(key) or {}
+        if not part.get("enabled") or not (part.get("image") or part.get("animation") or part.get("video")):
+            return 0
+        try:
+            return max(0, min(1, float(part.get("opacity", 1))))
+        except ValueError, TypeError:
+            return 0
+
+    start = surface(window.get("gradient_start") or colors.get("content_bg"), "#ffffff" if light else "#141414")
+    base = region("window", start)
+    bg = region("chat", region("chat_area", base))
+    card = surface(colors.get("card_bg_solid"), bg)
+    text = surface(colors.get("text_primary"), "#141414" if light else "#f2f2f2")
+    accent = surface(colors.get("accent"), "#2563eb" if light else "#84aaff")
+    return dict(
+        bg=bg,
+        chatArt=max(art_opacity("window"), art_opacity("chat"), art_opacity("overlay")),
+        sideArt=max(art_opacity("window"), art_opacity("sidebar")),
+        sidebar=region("sidebar", surface(window.get("gradient_end"), base)),
+        card=card,
+        text=text,
+        accent=accent,
+        bubble=surface(colors.get("assistant_card_bg"), bg),
+        bubbleText=surface(colors.get("assistant_card_text"), text),
+        user=surface(colors.get("user_card_bg"), bg),
+        userText=surface(colors.get("user_card_text"), text),
+        input=surface(colors.get("input_bg_start"), card),
+        inputText=surface(colors.get("input_text"), text),
+        border=surface(colors.get("border"), card),
+        danger=surface(colors.get("syntax_error"), "#dc5050"),
+    )
 
 
 @lru_cache(maxsize=1)
 def document():
     scripts = "\n".join(
-        (WEB / file).read_text(encoding="utf-8") for file in ("channel.js", "transcript.js", "host.js", "panel.js")
+        (WEB / file).read_text(encoding="utf-8")
+        for file in ("channel.js", "transcript.js", "tasks.js", "host.js", "panel.js")
     )
     return scripts.replace("</script>", r"<\/script>")
 
@@ -40,6 +98,37 @@ class Bridge(QObject):
     def __init__(self, parent: "Pane"):
         super().__init__(parent)
         self.pane = parent
+        self.scan = None
+
+    def cancel_scan(self):
+        if self.scan:
+            self.scan.cancelled.set()
+            self.destroyed.disconnect(self.scan.cancelled.set)
+            self.scan = None
+
+    def storage(self, payload):
+        if self.pane.side or self.pane.c.closed:
+            raise ValueError("请从 Bot 对话中打开空间分析")
+        action = payload["action"]
+        if action == "choose":
+            # 目录只能来自原生选择器，不接受网页或模型传来的路径。
+            folder = QFileDialog.getExistingDirectory(self.pane, "分析文件夹空间 · 仅读取名称和大小")
+            if not folder or self.pane.c.closed:
+                return None
+            self.cancel_scan()
+            scan = StorageScan(folder)
+            self.scan = scan
+            self.destroyed.connect(scan.cancelled.set)
+            scan.start()
+            return scan.snapshot()
+        if not self.scan or self.scan.id != payload.get("id"):
+            return None
+        if action == "stop":
+            self.cancel_scan()
+            return None
+        if action == "status":
+            return self.scan.snapshot()
+        raise ValueError("未知分析操作")
 
     @pyqtSlot(str, result="QString")
     def invoke(self, request):
@@ -60,6 +149,8 @@ class Bridge(QObject):
                     raise ValueError("系统剪贴板不可用")
                 clipboard.setText(payload["text"])
                 result = True
+            elif channel == "drifox.storage":
+                result = self.storage(payload)
             elif channel == "drifox.attach":
                 paths, _ = QFileDialog.getOpenFileNames(self.pane, "选择附件")
                 result = [self.pane.c.store.attach(Path(name)) for name in paths]
@@ -88,6 +179,7 @@ class Pane(QWidget):
         if self.c.fault:
             self.layout_box.addWidget(QLabel(self.c.fault))
             return
+        UIEventBus.get_instance().subscribe(EV_THEME_CHANGED, self.refresh_style, plugin_name="system-bot")
         self.c.changed.connect(self.sync)
         self.c.error.connect(self.error)
         self.c.action.connect(self.request)
@@ -112,6 +204,7 @@ class Pane(QWidget):
             self.c.reading = True
         if self.view is not None:
             self.emit_web("compact", self.compact)
+            self.refresh_style()
             self.sync()
             return
         view = WebView(self)
@@ -122,7 +215,10 @@ class Pane(QWidget):
         self.bridge = Bridge(self)
         self.channel.registerObject("piBot", self.bridge)
         view.page().setWebChannel(self.channel)
-        config = json.dumps(dict(driSide=self.side, driVisible=True, driTheme=self.theme(), driCompact=self.compact))
+        self._appearance = self.theme()
+        config = json.dumps(
+            dict(driSide=self.side, driVisible=True, driTheme=self._appearance, driCompact=self.compact)
+        )
         html = (
             '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -143,10 +239,23 @@ class Pane(QWidget):
             self.view.page().runJavaScript(f"window.__drifoxEmit?.({json.dumps(event)},{json.dumps(value)})")
 
     def theme(self):
-        return "light" if theme_manager.is_light_theme() else "dark"
+        theme_id = theme_manager.get_current_theme_id()
+        light = theme_manager.is_light_theme(theme_id)
+        if not theme_manager.get_theme(theme_id):
+            theme_id = DEFAULT_LIGHT_THEME if light else DEFAULT_DARK_THEME
+        return dict(
+            base="light" if light else "dark",
+            light=bot_palette(theme_id if light else DEFAULT_LIGHT_THEME, True),
+            dark=bot_palette(DEFAULT_DARK_THEME if light else theme_id, False),
+        )
 
     def refresh_style(self, *_):
-        self.emit_web("theme", self.theme())
+        if self.view is None or self.c.closed or not self.isVisible():
+            return
+        appearance = self.theme()
+        if getattr(self, "_appearance", None) != appearance:
+            self._appearance = appearance
+            self.emit_web("theme", appearance)
 
     def sync(self):
         if self.isVisible() and not self.c.fault:

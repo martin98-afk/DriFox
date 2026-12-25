@@ -68,7 +68,8 @@ class _StubPanel:
 
 def _make_card(qapp):
     container = QWidget()
-    card = MessageCard(role="assistant", model_name="test-model")
+    # 只测高度差，避免卡片延迟销毁后仍有入场动画跨用例回调。
+    card = MessageCard(role="assistant", model_name="test-model", animate_entry=False)
     card.setParent(container)
     container.show()
     qapp.processEvents()

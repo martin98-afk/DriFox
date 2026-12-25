@@ -107,7 +107,20 @@ def normalize(data):
         data.setdefault(key, {})
     data.setdefault("proposals", [])
     data.setdefault("reviews", {})
-    data.setdefault("prefs", {"theme": "deepseek", "motion": "normal"})
+    prefs = data.setdefault("prefs", {"motion": "normal"})
+    # 旧客户端也会将默认蓝和独立浅色一并写入。只迁移一次，之后以用户选择为准。
+    if not prefs.get("paletteVersion"):
+        old_default = "appearanceMode" not in prefs and not prefs.get("accent")
+        old_light = (
+            prefs.get("appearanceMode") == "independent"
+            and prefs.get("appearance") == "light"
+            and str(prefs.get("accent")).lower() == "#4d6bfe"
+        )
+        if prefs.get("theme") == "deepseek" and (old_default or old_light):
+            prefs.update(theme="drifox", appearanceMode="host", accent=None)
+        prefs["paletteVersion"] = 1
+    prefs.setdefault("theme", "drifox")
+    prefs.setdefault("appearanceMode", "host")
     data.setdefault("mcpServers", [])
     data.setdefault("avatars", [])
     data.setdefault("sidebarSections", {}).setdefault("departments", [])

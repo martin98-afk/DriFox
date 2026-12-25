@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""system-subagent 会话卡（full 容器浮动卡）与服务门面
+"""system-subagent 会话卡（右侧浮动卡）与服务门面
 
 覆盖：卡片可离线构造并 load（迁移后 import/基类契约完好）；服务 show 的
 toggle 语义（未显示才显式、已显示只刷数据）与失败降级。
@@ -57,6 +57,21 @@ def card(qapp):
     from PyQt5.QtCore import QCoreApplication, QEvent
 
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_long_assignment_only_opens_on_click(card):
+    description = "请核对 <build> 的长任务说明\n" * 100 + "保留这行"
+    card.load("t1", "build", [], {"task_description": description, "model_name": "example/model"})
+    assert not card._brief.toolTip() and not card._model_lbl.toolTip()
+    assert card._full_task.isHidden()
+    card._read_task.click()
+    card._update_summary_bar()
+    assert card._read_task.isChecked() and card._brief.isHidden()
+    assert not card._full_task.isHidden() and card._full_task.text() == description
+    assert not card._full_task.toolTip() and not card._model_lbl.toolTip()
+    card.load("t2", "build", [], {"task_description": "追问" * 100})
+    assert card._full_task.isHidden() and not card._brief.isHidden()
+    assert not card._brief.toolTip()
 
 
 def test_card_loads_logs_and_summary(card):

@@ -56,7 +56,7 @@ class TestAgentRowStatusHint:
         lbl = row.status_label
         width = lbl.contentsRect().width()
         assert lbl.text() == long_text  # 原文完整保留，不被硬切 42 字
-        assert "InternalServerError" in lbl.toolTip()
+        assert not lbl.toolTip()
         warn_rgb = lbl.palette().color(QPalette.WindowText).rgb()
         desc_rgb = row.desc_label.palette().color(QPalette.WindowText).rgb()
         assert warn_rgb != desc_rgb  # 告警暖色 QSS 正常生效
@@ -70,20 +70,20 @@ class TestAgentRowStatusHint:
         box.close()
         box.deleteLater()
 
-    def test_empty_hint_hides(self, qapp, row_cls):
+    def test_empty_hint_returns_to_running(self, qapp, row_cls):
         row = row_cls("t2", "explore", "任务描述")
         row.set_status_hint("第 2/5 次重试")
         row.set_status_hint("")
-        assert row.status_label.text() == ""
+        assert row.status_hint() == "" and row.status_label.text() == "运行中"
 
     def test_hint_cleared_after_finish(self, qapp, row_cls):
         row = row_cls("t3", "explore", "任务描述")
         row.set_status_hint("第 2/5 次重试")
         row.finish(success=False)
-        assert row.status_label.text() == ""
+        assert row.status_hint() == "" and row.status_label.text() == "异常"
         # 完成后迟到的 progress 不得把文案写回来
         row.set_status_hint("第 3/5 次重试")
-        assert row.status_label.text() == ""
+        assert row.status_hint() == "" and row.status_label.text() == "异常"
 
 
 class TestRunBridgeProgressProjection:

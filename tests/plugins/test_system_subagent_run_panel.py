@@ -226,7 +226,7 @@ def test_completed_row_can_show_delivery_status(panel):
 
 
 def test_detail_labels_have_text_color_rule(panel):
-    """详情和耗时四个 label 必须命中 Row 级聚合 QSS 的文字色规则
+    """模型和耗时 label 必须命中 Row 级聚合 QSS 的文字色规则
 
     回归：这些 label 原先没有 objectName，聚合表里的 color 规则一条都命中不了，
     深色主题下落到应用调色板默认黑字（截图里模型名/调用次数/token/耗时全黑）。
@@ -249,9 +249,7 @@ def test_detail_labels_have_text_color_rule(panel):
     expected_rgb = tuple(int(g) for g in m.groups()) if m else None
 
     for label in (
-        row._model_label_detail,
-        row._tool_label_detail,
-        row._ctx_label_detail,
+        row.model_label,
         row.time_label,
     ):
         assert label.objectName() == "agentDetailLabel"
@@ -669,6 +667,8 @@ def test_register_ui_registers_panel_slot(fresh_registry):
 
 
 def test_panel_reopen_task_reuses_row_and_resets_state(panel):
+    from PyQt5.QtWidgets import QWidget
+
     panel.add_task("th1", "coder", "第一轮", model_name="gpt-4o")
     row = panel._rows["th1"]
     row.increment_tool_count()
@@ -683,9 +683,10 @@ def test_panel_reopen_task_reuses_row_and_resets_state(panel):
     assert row._tool_count == 0
     assert row.current_task_id == "turn2"
     assert row.desc_label.text() == "追问一轮"
+    assert not row.toolTip() and not any(w.toolTip() for w in row.findChildren(QWidget))
     assert panel.is_collapsed() is False
     assert "th1" not in panel._finished_order
-    assert row._stop_btn_detail.isHidden() is False
+    assert row._stop_btn.isHidden() is False
     assert row._header_widget.layout().indexOf(row._rotating_icon) >= 0
     assert row._success_label is None
 
@@ -757,6 +758,7 @@ def test_bridge_followup_reuses_history_row(bridge_env):
     assert row.is_running is True
     assert row.current_task_id == "t2"
     assert row.desc_label.text() == "追问一轮"
+    assert not row.desc_label.toolTip() and not row._header_widget.toolTip()
 
 
 def test_panel_caps_height_and_scrolls_when_overflow(panel, qapp):
@@ -805,7 +807,6 @@ def test_panel_long_status_hint_stays_within_viewport(panel, qapp):
         tid = f"long_{i}"
         host_panel.add_task(tid, "explore", long_desc)
         host_panel.set_task_status(tid, long_status)
-    host_panel._rows["long_0"]._toggle_expand()
 
     try:
         for card_w in (1200, 800, 560, 460):
@@ -825,14 +826,14 @@ def test_panel_long_status_hint_stays_within_viewport(panel, qapp):
             right_limit = card_w - 12
             status_right = row.status_label.mapTo(host, row.status_label.rect().topRight()).x()
             time_right = row.time_label.mapTo(host, row.time_label.rect().topRight()).x()
-            stop_right = row._stop_btn_detail.mapTo(host, row._stop_btn_detail.rect().topRight()).x()
+            stop_right = row._stop_btn.mapTo(host, row._stop_btn.rect().topRight()).x()
             assert status_right <= right_limit, (card_w, status_right)
             assert time_right <= right_limit, (card_w, time_right)
             assert stop_right <= right_limit, (card_w, stop_right)
 
-            # 原文完整保留给 tooltip / 回读，不因省略丢掉错误类型
+            # 保留原文供回读，不弹悬浮提示，不因省略丢掉错误类型
             assert row.status_label.text() == long_status
-            assert "RateLimitError" in row.status_label.toolTip()
+            assert not row.status_label.toolTip()
             assert row.status_hint() == long_status
     finally:
         host.close()
@@ -915,46 +916,31 @@ def test_manual_fold_survives_projection_completion_and_history(panel, monkeypat
     assert not panel.is_collapsed()
 
 
-def test_detail_header_only_and_bulk_collapse(panel, qapp, monkeypatch):
+def test_row_enters_session_without_resizing_and_stop_is_independent(panel, qapp):
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QSignalSpy, QTest
 
-    from app.utils.design_tokens import Animations
-
-    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
     panel.resize(650, 400)
     panel.add_task("a", "审查", "检查")
     panel.add_task("b", "测试", "测试")
     qapp.processEvents()
-    a, b = panel._rows.values()
+    row = panel._rows["a"]
     changes = QSignalSpy(panel.heightChanged)
-    QTest.mouseClick(a.desc_label, Qt.LeftButton)
-    assert a.expanded and len(changes) == 1
-    assert a._expand_indicator.accessibleName().startswith("收起")
-    QTest.mouseClick(a._detail_panel, Qt.LeftButton)
-    QTest.mouseClick(a._description, Qt.LeftButton)
-    QTest.mouseClick(a._enter_session_btn, Qt.LeftButton)
-    QTest.mouseClick(a._stop_btn_detail, Qt.LeftButton)
-    assert a.expanded and len(changes) == 1
-    QTest.keyClick(b._expand_indicator, Qt.Key_Return)
-    assert a.expanded and b.expanded
-    panel._collapse_btn.click()
-    assert panel._fold_details.isHidden()
-    panel._collapse_btn.click()
-    assert a.expanded and b.expanded
-    assert a._detail_panel.isVisible() and b._detail_panel.isVisible()
+    enter = QSignalSpy(panel.enterSessionRequested)
+    stops = QSignalSpy(panel.stopRequested)
+    QTest.mouseClick(row.desc_label, Qt.LeftButton)
+    QTest.keyClick(row._header_widget, Qt.Key_Return)
+    QTest.keyClick(row._header_widget, Qt.Key_Space)
+    QTest.mouseClick(row._stop_btn, Qt.LeftButton)
+    assert list(enter) == [["a", "审查"]] * 3 and list(stops) == [["a"]]
+    assert not panel.is_collapsed() and not len(changes)
     panel.finish_task("a")
-    panel.finish_task("b", success=False)
-    assert not panel.is_collapsed() and a.expanded and b.expanded
-    assert panel._fold_details.isVisible()
-    QTest.mouseClick(panel._fold_details, Qt.LeftButton)
-    assert not a.expanded and not b.expanded
-    assert not panel.is_collapsed() and panel._fold_details.isHidden()
-    QTest.keyClick(b._expand_indicator, Qt.Key_Space)
-    assert b.expanded and not a.expanded
+    assert row._stop_btn.isHidden()
+    QTest.mouseClick(row.agent_label, Qt.LeftButton)
+    assert len(enter) == 4
 
 
-def test_history_details_stay_open_and_actions_follow_turn(panel, monkeypatch):
+def test_history_actions_follow_turn(panel, monkeypatch):
     from PyQt5.QtTest import QSignalSpy
 
     from app.utils.design_tokens import Animations
@@ -963,19 +949,19 @@ def test_history_details_stay_open_and_actions_follow_turn(panel, monkeypatch):
     panel.restore_items([{"task_id": "old", "agent_name": "审查", "description": "检查"}])
     panel._collapse_btn.click()
     row = panel._rows["old"]
-    row._expand_indicator.click()
     panel.restore_items([{"task_id": "other"}])
     panel.reopen_task("old", "审查", "复查", current_task_id="followup")
     stops = QSignalSpy(panel.stopRequested)
-    row._stop_btn_detail.click()
+    enters = QSignalSpy(panel.enterSessionRequested)
+    row._stop_btn.click()
+    row._header_widget.clicked.emit()
     assert list(stops) == [["followup"]]
-    assert row.expanded and not panel.is_collapsed()
-    panel.remove_task("old")
-    assert panel._fold_details.isHidden()
+    assert list(enters) == [["followup", "审查"]]
+    assert not panel.is_collapsed()
 
 
 @pytest.mark.parametrize("animated", [False, True])
-def test_expand_last_row_reveals_actions_and_retains_scroll(panel, qapp, monkeypatch, animated):
+def test_last_row_retains_scroll_and_full_description(panel, qapp, monkeypatch, animated):
     from PyQt5.QtTest import QTest
 
     from app.utils.design_tokens import Animations
@@ -989,18 +975,15 @@ def test_expand_last_row_reveals_actions_and_retains_scroll(panel, qapp, monkeyp
     bar = panel._scroll.verticalScrollBar()
     bar.setValue(bar.maximum())
     last = panel._rows["13"]
-    last._expand_indicator.click()
-    QTest.qWait(30)
-    assert last._description.toolTip() == task
-    assert last._description.text().count("\n") == 1
-    assert last._description.text().endswith("…")
+    assert last.desc_label.text() == task and not last.desc_label.toolTip()
+    assert not last._header_widget.toolTip()
     assert last.geometry().bottom() < bar.value() + panel._scroll.viewport().height()
     offset = bar.value()
     panel._collapse_btn.click()
     QTest.qWait(Animations.EXIT_MS + 40 if animated else 1)
     panel._collapse_btn.click()
     QTest.qWait(Animations.ENTER_MS + 40 if animated else 30)
-    assert last.expanded and bar.value() == offset
+    assert bar.value() == offset
 
 
 def test_bridge_migrates_user_disclosures_with_running_tasks(bridge_env):
@@ -1011,7 +994,6 @@ def test_bridge_migrates_user_disclosures_with_running_tasks(bridge_env):
         manager._running_tasks[tid] = _FakeExecutor("coder", tid)
         manager.task_started.emit(tid, "coder", tid)
     panel = card.get_inline_panel(PANEL_ID)
-    panel._rows["b"]._expand_indicator.click()
     panel._collapse_btn.click()
     new_card = MessageCard(role="assistant")
     host._current_assistant_card = new_card
@@ -1021,12 +1003,12 @@ def test_bridge_migrates_user_disclosures_with_running_tasks(bridge_env):
         new_panel = new_card.get_inline_panel(PANEL_ID)
         assert new_panel.is_collapsed()
         new_panel._collapse_btn.click()
-        assert new_panel._rows["b"].expanded and not new_panel._rows["a"].expanded
+        assert set(new_panel.task_ids()) == {"a", "b"} and not new_panel.is_collapsed()
     finally:
         new_card.deleteLater()
 
 
-def test_real_card_returns_to_summary_height_after_nested_disclosures(bridge_env, qapp, monkeypatch):
+def test_real_card_returns_to_summary_height_after_disclosure(bridge_env, qapp, monkeypatch):
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
@@ -1046,18 +1028,11 @@ def test_real_card_returns_to_summary_height_after_nested_disclosures(bridge_env
         panel = card.get_inline_panel(PANEL_ID)
         QTest.qWait(20)
         listing = card.height()
-        panel._rows["a"]._expand_indicator.click()
-        QTest.qWait(20)
-        detail = card.height()
-        assert detail > listing
         panel._collapse_btn.click()
         QTest.qWait(20)
         summary = card.height()
         assert summary < listing
         panel._collapse_btn.click()
-        QTest.qWait(20)
-        assert card.height() == detail
-        panel._fold_details.click()
         QTest.qWait(20)
         assert card.height() == listing
         panel._collapse_btn.click()
@@ -1082,16 +1057,15 @@ def test_task_columns_and_compact_retry(panel, qapp):
     assert a.desc_label.isVisible() and a.desc_label.x() == b.desc_label.x()
     assert panel._total.text() == "2"
     panel.set_task_status("a", "服务不可用，正在重试")
-    assert a.status_label.isVisible() and not a.desc_label.isVisible()
+    assert a.status_label.isVisible() and a.desc_label.isVisible()
+    assert not a.model_label.isVisible()
+    assert "12.5K tokens" in a._header_widget.accessibleDescription()
     panel.set_task_status("a", "读取源码")
-    assert a.desc_label.isVisible()
-    a._expand_indicator.click()
-    qapp.processEvents()
-    assert a._description.isVisible() and a.status_label.isVisible()
-    assert a._model_label_detail.y() < a._ctx_label_detail.y()
-    assert a._tool_label_detail.isVisible() and a._stop_btn_detail.accessibleName()
+    panel.add_tool_call("a")
+    assert "1 次工具调用" in a._header_widget.accessibleDescription()
+    assert a._stop_btn.accessibleName()
     panel.resize(800, 360)
     qapp.processEvents()
-    assert a._model_label_detail.y() == a._ctx_label_detail.y()
+    assert a.model_label.isVisible() and a.status_label.isVisible()
     assert a.time_label.geometry().right() == b.time_label.geometry().right()
-    assert a._expand_indicator.x() == b._expand_indicator.x()
+    assert a._stop_btn.x() == b._stop_btn.x()

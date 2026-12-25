@@ -76,8 +76,6 @@
 [data-dri=chat] .transcript .bt-bubble ol{padding-left:0;list-style:none}
 [data-dri=chat] .bt-bubble ol>li{position:relative;display:block;padding-left:2em}
 [data-dri=chat] .dri-ordinal{position:absolute;left:0;width:1.55em;text-align:right;font-variant-numeric:tabular-nums}
-[data-dri=chat] .transcript .bt-group-msg:has(>.bt-msg-line>.bt-tools){padding-bottom:30px}
-[data-dri=chat] .transcript .bt-group-msg>.bt-msg-line>.bt-tools{top:100%;left:30px;margin:4px 0 0;transform:none}
 [data-dri=chat] .transcript .bt-bubble{overflow-wrap:anywhere;line-height:1.65}
 [data-dri=chat] .transcript .bt-bubble :is(h1,h2,h3,h4){margin:14px 0 6px}
 [data-dri=chat] .transcript .bt-bubble :is(h1,h2,h3,h4):first-child{margin-top:0}
@@ -148,3 +146,219 @@
 .pi-settings .dri-skill-description{cursor:pointer}
 .pi-settings .dri-skill-description.expanded{white-space:normal;overflow-wrap:anywhere}
 .pi-settings .bt-set-card[hidden]{display:none}
+
+/* 分栏共享的留白和选中色。保持用户选择的主题、气泡宽度与平铺模式。 */
+.pi-bot-app[data-dri]{
+  --dri-tint:color-mix(in srgb,var(--bt-accent) 10%,var(--bt-main));
+  --dri-edge:color-mix(in srgb,var(--bt-accent) 23%,var(--bt-main));
+  --dri-sheet:color-mix(in srgb,var(--bt-ink) 3%,var(--bt-main));
+}
+.pi-bot-app[data-dri=list]:not([data-rail]) .sidebar{padding:0 9px 8px!important}
+[data-dri=list]:not([data-rail]) .bt-side-top{height:52px!important;min-height:52px!important;margin-bottom:6px;border-bottom:1px solid var(--bt-line)}
+[data-dri=list]:not([data-rail]) #brand{font-size:14px}
+[data-dri=list]:not([data-rail]) #list :is(.bt-tile,.bt-row){
+  height:52px;min-height:52px;gap:11px;padding:6px 10px;border-radius:11px;color:var(--bt-ink)
+}
+[data-dri=list]:not([data-rail]) #list [aria-current=page]{background:var(--dri-tint);box-shadow:inset 0 0 0 1px var(--dri-edge)}
+[data-dri=list]:not([data-rail]) #list :is(.bt-row-name,.bt-tile-name){font-size:13px;font-weight:550;line-height:20px}
+[data-dri=list]:not([data-rail]) #list [aria-current=page] :is(.bt-row-name,.bt-tile-name){color:var(--dri-text);font-weight:600}
+[data-dri=list]:not([data-rail]) #list .bt-chip{border:none;background:var(--bt-card);border-radius:5px;color:var(--bt-ink-2)}
+[data-dri=list] #list .bt-row-body{min-width:0;flex:1}
+[data-dri=list] #list .bt-row-preview{margin-top:1px;max-width:100%;text-overflow:ellipsis;overflow:hidden}
+[data-dri=list] #list [data-review] :is(.bt-row-preview,.bt-chip){color:var(--dri-text);font-weight:600}
+[data-dri=list] #list .pi-sidebar-section{margin-top:10px}
+[data-dri=list] #list .pi-section-header{margin-bottom:4px}
+
+/* 宿主负责绘制主题背景，只给阅读区域加底色，弹窗和消息保持实底。 */
+.pi-bot-app[data-dri=chat]{background:var(--dri-canvas,var(--bt-main))}
+.pi-bot-app[data-dri=list]{background:transparent}
+.pi-bot-app[data-dri=list]>.sidebar{background:var(--dri-list,var(--bt-sidebar))}
+
+/* 标题与滚动内容分开，避免首行或长消息穿过悬浮按钮。 */
+.pi-bot-app[data-dri=chat] .conversation{--pi-chat-header-height:56px}
+.pi-bot-app[data-dri=chat] .conversation>.conversation-header{
+  height:var(--pi-chat-header-height);position:relative;inset:auto;justify-content:flex-start;gap:8px;
+  padding:0 18px;box-sizing:border-box;background:var(--bt-main);border-bottom:1px solid var(--bt-line)
+}
+.pi-bot-app[data-dri=chat] .conversation>.conversation-header::before{display:none}
+[data-dri=chat] .conversation-header #sidebar-show{position:static;flex:none}
+[data-dri=chat] .conversation-header .bt-head{display:flex;flex:1;min-width:0;justify-content:flex-start;padding:0;gap:6px}
+[data-dri=chat] .conversation-header #title{padding:4px 6px;min-width:0;flex-shrink:1;background:none;box-shadow:none;border:0;border-radius:9px}
+[data-dri=chat] .conversation-header #title:hover{background:var(--bt-hover)}
+[data-dri=chat] #title .bt-pill-name{font-weight:600;font-size:15px}
+[data-dri=chat] #title .bt-pill-go{opacity:.6;width:14px;margin:0}
+.dri-subtitle{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--bt-ink-2)}
+.dri-subtitle[data-busy]{color:var(--dri-text)}
+[data-dri=chat] .pi-header-actions{position:static;transform:none;flex:none;gap:7px}
+[data-dri=chat] .pi-header-actions #dri-tools{border-radius:9px;min-width:54px;font-size:12px;box-shadow:none;border:1px solid var(--bt-line-2)}
+[data-dri=chat] #dri-find span{display:none}
+.pi-bot-app[data-dri=chat] .conversation>.chat{
+  padding:calc(14px + var(--pi-chat-find-height)) clamp(15px,4vw,36px) 12px;
+  scroll-padding-top:calc(14px + var(--pi-chat-find-height))
+}
+[data-dri=chat] #transcript{max-width:840px;margin:0 auto}
+[data-dri=chat] #transcript .bt-time-sep{font-size:11px;margin:0 0 8px;height:20px}
+[data-dri=chat] #transcript>.bt-urow{padding-left:0;position:relative;margin:14px 0 0}
+[data-dri=chat] #transcript .bt-ububble{
+  margin:0;padding:9px 15px;border-radius:16px 16px 4px 16px;
+  background:var(--dri-user);color:var(--dri-user-ink);box-shadow:none
+}
+[data-dri=chat] #transcript .bt-ububble :is(p,div){color:inherit}
+[data-dri=chat] #transcript>.bt-group-msg{gap:5px;margin:15px 0 0}
+[data-dri=chat] #transcript .bt-group-name{
+  display:flex;align-items:center;gap:8px;margin:0;font-size:13px;line-height:22px;font-weight:600;
+  color:var(--bt-ink)!important;overflow-wrap:anywhere
+}
+[data-dri=chat] #transcript .bt-group-name .bt-lead{margin:0}
+[data-dri=chat] #transcript .bt-group-msg>.bt-msg-line{margin-left:30px;max-width:calc(100% - 30px)}
+[data-dri=chat] #transcript:not([data-message-layout=flat]) .bt-bubble{
+  border-radius:4px 15px 15px 15px;background:var(--dri-reply);color:var(--dri-reply-ink);padding:11px 15px;box-shadow:inset 0 0 0 1px var(--bt-line)
+}
+[data-dri=chat] #transcript .bt-bubble{line-height:1.75}
+[data-dri=chat] #transcript .bt-bubble code{font-size:13px}
+[data-dri=chat] #transcript .bt-bubble :is(ul,ol){margin-block:8px}
+[data-dri=chat] #transcript .bt-bubble :is(ul,ol):last-child{margin-bottom:0}
+[data-dri=chat] #transcript>.bt-group-msg{padding-bottom:0}
+[data-dri=chat] #transcript .bt-group-msg>.bt-msg-line{flex-direction:column;align-items:flex-start;gap:3px}
+[data-dri=chat] #transcript .bt-msg-line>.bt-bubble{max-width:100%;flex:auto}
+[data-dri=chat] #transcript .bt-group-msg>.bt-msg-line>.bt-tools{position:relative;inset:auto;margin:0;transform:none}
+[data-dri=chat] #transcript .thinking-block{margin:0 0 0 30px;max-width:calc(100% - 30px)}
+[data-dri=chat] #transcript .pi-tool-record>summary{border:0;background:none;border-radius:7px;padding:2px 6px 2px 0;min-height:22px}
+[data-dri=chat] #transcript .pi-tool-record>summary:hover{background:var(--bt-hover)}
+[data-dri=chat] .pi-tool-record[data-outcome=failed]>summary{color:color-mix(in srgb,var(--bt-danger) 75%,var(--bt-ink))}
+[data-dri=chat] .pi-tool-record[data-outcome=running]>summary{color:var(--dri-text)}
+[data-dri=chat] .pi-tool-raw pre{max-height:250px;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}
+.dri-system{text-align:center;color:var(--bt-ink-2);font-size:12px;line-height:19px;margin:10px auto;max-width:85%;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+
+/* 输入和操作分行，发送／停止始终占同一位置。 */
+[data-dri=chat] .composer-wrap{padding:6px clamp(12px,3vw,30px) 16px}
+[data-dri=chat] .composer-wrap>.composer{max-width:860px}
+[data-dri=chat] #send[data-composer-card]{
+  box-sizing:border-box;display:flex;align-items:center;flex-wrap:wrap;border:1px solid var(--dri-border)!important;
+  background:var(--dri-input)!important;
+  border-radius:18px;padding:10px 12px!important;gap:6px!important;box-shadow:0 3px 14px #00000008
+}
+[data-dri=chat] #send[data-composer-card]:focus-within{border-color:var(--bt-accent)!important;box-shadow:0 0 0 3px var(--dri-tint)}
+[data-dri=chat] #send #content{order:-4;flex:0 0 100%;width:100%;box-sizing:border-box;padding:2px 4px;font-size:15px;color:var(--dri-input-ink)}
+[data-dri=chat] #send #content::placeholder{color:var(--bt-ink-2)}
+[data-dri=chat] #send #plus{background:var(--bt-hover);border:0;box-shadow:none}
+[data-dri=chat] #send #submit{
+  margin-left:auto;display:flex!important;justify-content:center;align-items:center;
+  width:30px;height:30px;background:var(--bt-accent);color:var(--bt-accent-ink,#fff);border:0;border-radius:50%
+}
+[data-dri=chat] #send #submit:disabled{opacity:.5}
+[data-dri=chat] #send #submit .dri-glyph{filter:var(--dri-action-filter);opacity:1}
+[data-dri=chat] #transcript .bt-bubble a{color:var(--dri-text)}
+[data-dri=chat] #transcript .bt-token span{color:color-mix(in srgb,currentColor 54%,var(--bt-ink))}
+[data-dri=chat] #send #dri-aside{border-radius:8px}
+.dri-action{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;flex-shrink:0;
+  background:none;border:0;padding:6px 8px;border-radius:8px;color:var(--bt-ink-2);
+  font:inherit;font-size:12px;line-height:16px;cursor:pointer;white-space:nowrap
+}
+.dri-action svg{width:16px;height:16px;flex:none}
+.dri-action:hover,.dri-action:focus-visible{color:var(--dri-text);background:var(--dri-tint)}
+[data-dri=chat] #transcript .empty-state{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  width:100%;margin:0 auto;min-height:calc(100vh - 222px);gap:6px
+}
+[data-dri=chat] .empty-state h1{font-size:18px;font-weight:550;margin:4px 0;overflow-wrap:anywhere;max-width:100%}
+[data-dri=chat] .empty-state p{color:var(--bt-ink-2);font-size:13px;margin:0}
+.dri-starters{display:flex;align-items:center;gap:2px;flex-shrink:0}
+.dri-starters .dri-action{color:var(--bt-ink);font-weight:450}
+.dri-starters .dri-action svg{color:var(--bt-accent)}
+.dri-starters .dri-action:hover{background:var(--dri-tint);color:var(--dri-text)}
+[data-dri=chat] .dri-dialog{border-radius:16px;border:1px solid var(--bt-line);box-shadow:0 14px 52px #0002}
+[data-dri=chat] .dri-dialog::backdrop{background:color-mix(in srgb,var(--bt-ink) 18%,transparent)}
+[data-dri=chat] .dri-dialog footer{flex-wrap:wrap;gap:6px;margin:0}
+[data-dri=chat] .dri-dialog footer .dri-action{font-size:13px;padding:8px 12px}
+[data-dri=chat] .dri-dialog header strong{font-size:16px;overflow-wrap:anywhere}
+[data-dri=chat] .dri-options label{margin:0;min-height:28px;padding:5px 0;font-size:13px}
+[data-dri=chat] .dri-options h3{margin:15px 0 6px;font-weight:600;color:var(--dri-text)}
+[data-dri=chat] .dri-storage .dri-options p{font-size:12px;line-height:1.6;margin:11px 0 0}
+.dri-file{position:relative;display:flex;align-items:center;gap:10px;padding:6px 0;font-size:13px;font-variant-numeric:tabular-nums}
+.dri-file span{flex:1;min-width:0;overflow-wrap:anywhere;user-select:text}
+.dri-file b{font-weight:500;white-space:nowrap}
+.dri-file i{position:absolute;height:3px;bottom:2px;left:0;background:var(--bt-accent);border-radius:2px}
+
+[data-dri=chat] .dri-dialog .dri-directory{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left}
+.dri-presets{padding:9px 16px 9px 22px;display:flex;align-items:center;gap:2px;flex-wrap:wrap;font-size:12px;border-bottom:1px solid var(--bt-line)}
+.dri-presets span{margin-right:auto;white-space:nowrap}
+.dri-presets button{color:var(--dri-text)}
+.dri-dialog footer[data-hint]::before{content:attr(data-hint);font-size:12px;color:var(--bt-ink-2);margin-right:auto;align-self:center}
+.dri-schedule-editor{padding-bottom:16px;border-bottom:1px solid var(--bt-line)}
+.dri-storage header p{max-height:12vh;overflow:auto;user-select:text}
+.dri-dialog header{max-height:36vh;overflow:auto;flex:none}
+.dri-dialog footer{flex:none}
+.dri-file .dri-action{padding:5px}
+.dri-file .dri-action span{display:none}
+[data-dri=chat] #transcript>.bt-urow+.bt-group-msg{margin-top:12px}
+[data-dri=chat] #transcript>.bt-group-msg+.bt-urow{margin-top:12px}
+[data-dri=chat][data-small] #send .dri-action span,[data-dri=chat][data-small] .dri-subtitle{display:none}
+[data-dri=chat][data-small] #send .dri-action{padding:6px}
+[data-dri=chat][data-small] #transcript .bt-group-msg>.bt-msg-line{margin-left:0;max-width:100%}
+[data-dri=chat][data-small] #transcript .thinking-block{margin-left:0;max-width:100%}
+[data-dri=chat][data-small] #transcript>.bt-group-msg{max-width:100%}
+[data-dri=chat][data-small] #transcript .bt-bubble{font-size:14px}
+[data-dri=chat][data-small] .dri-dialog{min-width:0}
+[data-dri=chat][data-small] .dri-dialog footer[data-hint]::before{display:none}
+
+/* 壁纸由 Qt 绘制，两块 WebView 的边缘直接透出同一画面。 */
+.pi-bot-app[data-dri=chat][data-art] #transcript .empty-state{display:none}
+.pi-bot-app[data-dri=chat][data-art] .conversation>.conversation-header{
+  padding:0 12px;background:transparent;border:none;height:54px
+}
+[data-dri=chat][data-art] .conversation-header .bt-head{
+  width:fit-content;flex:0 1 auto;padding:0 13px 0 2px;background:var(--dri-glass);border-radius:12px;
+  height:36px;box-shadow:0 1px 5px #0001
+}
+[data-dri=chat][data-art] .pi-header-actions{
+  margin-left:auto;border-radius:12px;background:var(--dri-glass);padding:3px;gap:2px;box-shadow:0 1px 5px #0001
+}
+[data-dri=chat][data-art] .pi-header-actions #dri-tools:not([data-review]){border:0;background:transparent}
+[data-dri=chat][data-art] .pi-header-actions #dri-tools:not([data-review]):hover{background:var(--bt-hover)}
+[data-dri=chat][data-art] .dri-subtitle{color:var(--bt-ink)}
+[data-dri=list][data-art] #list .bt-tile-wrap{position:relative}
+[data-dri=list][data-art] #list .bt-tile-wrap::before{display:none}
+[data-dri=list][data-art] #list .bt-row-preview{color:var(--bt-ink);opacity:.84}
+[data-dri=list][data-art] #list [aria-current=page]{background:var(--dri-glass);box-shadow:0 1px 6px #0001}
+[data-dri=list][data-art] #list :is(.bt-row,.bt-tile):not([aria-current]):hover{background:var(--dri-mist)}
+[data-dri=list][data-art] #list .bt-row-name,[data-dri=list][data-art] #list .bt-tile-name{font-weight:500}
+[data-dri=list][data-art] .bt-side-top :is(#new,#search-toggle,#dri-settings){color:var(--bt-ink)}
+[data-dri=list][data-art] .bt-side-top #new{background:var(--dri-glass)}
+[data-dri=chat][data-art] #send[data-composer-card]{
+  background:color-mix(in srgb,var(--dri-input) 91%,transparent)!important;
+  border-color:var(--bt-line-2)!important;box-shadow:0 4px 18px #0001
+}
+[data-dri=chat][data-art] #send[data-composer-card]:focus-within{border-color:var(--bt-accent)!important}
+[data-dri=chat][data-art] .composer-wrap{padding:6px 12px 10px}
+[data-dri=chat][data-art] #transcript .bt-time-sep,[data-dri=chat][data-art] .dri-system{
+  background:var(--dri-glass);width:fit-content;padding:2px 9px;margin-inline:auto;border-radius:8px;color:var(--bt-ink)
+}
+[data-dri=chat][data-art] #transcript>.bt-group-msg{
+  width:fit-content;box-sizing:border-box;padding:10px 15px 6px;margin-top:12px;
+  background:color-mix(in srgb,var(--dri-reply) 94%,transparent);border-radius:16px;box-shadow:0 1px 5px #0001
+}
+[data-dri=chat][data-art] #transcript[data-message-layout=flat]>.bt-group-msg{width:100%}
+[data-dri=chat][data-art] #transcript .bt-group-name{margin-left:-2px;gap:7px}
+[data-dri=chat][data-art] #transcript .bt-group-msg>.bt-msg-line,
+[data-dri=chat][data-art] #transcript .thinking-block{margin-left:0;max-width:100%}
+[data-dri=chat][data-art] #transcript .bt-msg-line>.bt-bubble{background:none;padding:0;box-shadow:none}
+[data-dri=chat][data-art] #transcript .bt-msg-line>.bt-tools{margin-left:-9px;color:var(--dri-reply-ink)}
+
+/* Servo 会缓存处在 visibility:hidden 祖先下的 SVG，常驻操作从首帧即可见。 */
+[data-dri=chat] #transcript :is(.bt-msg-line,.bt-urow)>.bt-tools{
+  visibility:visible;opacity:1;display:flex;align-items:center;gap:1px;height:26px;
+  transition:none;padding:0 4px;border-radius:9px;color:var(--bt-ink-2)
+}
+[data-dri=chat] #transcript .bt-tools::after{display:none}
+[data-dri=chat] #transcript .bt-tools>.bt-tool{width:26px;height:25px;border-radius:7px;color:inherit}
+[data-dri=chat] #transcript .bt-tools>.bt-tool:hover{color:var(--bt-ink);background:var(--bt-hover)}
+[data-dri=chat] #transcript .bt-tools>.bt-tool>svg.pi-message-action-icon{width:15px;height:15px}
+[data-dri=chat] #transcript .bt-tools>.pi-message-meta{font-size:11px;margin:0 4px 0 6px;color:inherit}
+[data-dri=chat] #transcript .bt-tools>.bt-menu{overflow:auto}
+[data-dri=chat] #transcript .bt-tools>.bt-react-strip{transform:none;max-width:calc(100vw - 80px);overflow:auto}
+[data-dri=chat] #transcript .bt-tools>.bt-react-strip button{flex:none}
+[data-dri=chat] #transcript .bt-tools>.bt-react-strip[data-below]{bottom:auto;top:calc(100% + 4px)}
+[data-dri=chat] #transcript .bt-tools>.bt-menu[data-above]{top:auto;bottom:calc(100% + 4px)}
+[data-dri=chat][data-art] #transcript .bt-urow>.bt-tools{color:var(--bt-ink);background:var(--dri-glass)}

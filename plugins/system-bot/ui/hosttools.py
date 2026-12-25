@@ -11,6 +11,7 @@ from app.tools.registry import ToolRegistry
 from app.utils.config import Settings
 
 from . import skills
+from .model import ToolFailure
 
 SOURCES = {
     "plugin:system-interact": {"skill"},
@@ -88,11 +89,11 @@ class Session:
             args, ensure_ascii=False, indent=2
         )
         if not ask(name, detail):
-            return "用户已拒绝"
+            return ToolFailure("用户已拒绝")
         token.check()
         current = available(session).get(name)
         if not current or current[1] is not entry:
-            return "工具未授权或已变更，请重新申请"
+            return ToolFailure("工具未授权或已变更，请重新申请")
         if cwd != Path(folder).expanduser().resolve(strict=True) or self.cwd not in (None, cwd):
             raise ValueError("工作目录已变更，请重新发起任务")
         if name == "skill":
@@ -113,5 +114,5 @@ class Session:
         )
         token.check()
         if not result.success:
-            return f"工具无法执行：{result.error or result.content}"
+            return ToolFailure(f"工具无法执行：{result.error or result.content}")
         return str(result.content or "执行成功")

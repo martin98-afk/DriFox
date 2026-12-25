@@ -298,6 +298,13 @@ class SettingsPageBridge(QObject):
         """
         self._page.menu_open = bool(opened)
 
+    @pyqtSlot(float, result=str)
+    def menuSpace(self, inner_height: float) -> str:
+        """外层滚动区可视顶/底在 getBoundingClientRect 同坐标系下的范围（CSS px）"""
+        return json.dumps(
+            self._page.compute_menu_space(float(inner_height)), ensure_ascii=False
+        )
+
 
 class SettingsWebPage(QWidget):
     """一张设置页的 Servo 渲染区块。
@@ -346,6 +353,11 @@ class SettingsWebPage(QWidget):
         self._applying_height = False
         self._hooked_viewport = None
         self.menu_open = False
+        self._last_inner_h = 0.0
+        self._menu_space_timer = QTimer(self)
+        self._menu_space_timer.setSingleShot(True)
+        self._menu_space_timer.setInterval(40)
+        self._menu_space_timer.timeout.connect(self.push_menu_space)
         self._loading = False
         self._pending_load = False
         # 切走后短暂保留 view：快速返回可复用，超时后销毁以回收资源
@@ -447,10 +459,19 @@ class SettingsWebPage(QWidget):
             return
         previous = self._watched_scroll_area
         if previous is not None:
-            previous.verticalScrollBar().valueChanged.disconnect(self._sync_render_visibility)
+            bar_old = previous.verticalScrollBar()
+            bar_old.valueChanged.disconnect(self._sync_render_visibility)
+            for sig in (bar_old.valueChanged, bar_old.rangeChanged):
+                try:
+                    sig.disconnect(self._schedule_menu_space)
+                except (TypeError, RuntimeError):
+                    pass
         self._watched_scroll_area = area
         if area is not None:
-            area.verticalScrollBar().valueChanged.connect(self._sync_render_visibility)
+            bar = area.verticalScrollBar()
+            bar.valueChanged.connect(self._sync_render_visibility)
+            bar.valueChanged.connect(self._schedule_menu_space)
+            bar.rangeChanged.connect(self._schedule_menu_space)
 
     def _sync_render_visibility(self, *_args) -> None:
         """暂停视口外设置页的帧更新，进入视口后恢复。"""
@@ -805,10 +826,13 @@ class SettingsWebPage(QWidget):
         self._applying_height = True
         try:
             self._committed_height = target
+            if not inner:
+                self._last_inner_h = float(target)
             self.setFixedHeight(target)
         finally:
             self._applying_height = False
         QTimer.singleShot(0, self._sync_render_visibility)
+        self._schedule_menu_space()
         if self._scroll_restore is not None:
             # 高度已恢复：把外层滚动条拉回切走时的位置
             area = self._outer_area()
@@ -833,6 +857,46 @@ class SettingsWebPage(QWidget):
         if self._view is not None:
             self._run_js("window.__reportHeightNow && window.__reportHeightNow()")
 
+    def _schedule_menu_space(self, *_args) -> None:
+        self._menu_space_timer.start()
+
+    def compute_menu_space(self, inner_height: float) -> dict:
+        """QScrollArea 真实可见上下边界在 ``getBoundingClientRect`` 坐标系中的 y。
+
+        SettingsWebPage 把 ServoView 撑成整页内容高度，窗口内 ``window.innerHeight``
+        是整个网页高度而非屏幕一屏高度（比如网页 2600px、窗口视口仅 800px），
+        因此 JS 不能用 innerHeight 判断下拉朝向。这里用 Qt 外层滚动区的视口
+        屏幕 y 坐标，按 ``inner_height / view.height()`` 换算为 CSS px。
+        """
+        view = self._view
+        ih = float(inner_height or 0.0)
+        if ih <= 1:
+            ih = float(self._last_inner_h or 0.0)
+        if view is None or self._suspended or view.height() <= 1 or ih <= 1:
+            return {}
+        area = self._outer_area()
+        if area is None or not area.isVisible() or not self.isVisible():
+            return {"top": 0.0, "bottom": round(ih, 2)}
+        vp = area.viewport()
+        ratio = ih / float(view.height())
+        dy = vp.mapToGlobal(QPoint(0, 0)).y() - view.mapToGlobal(QPoint(0, 0)).y()
+        raw_top = dy * ratio
+        raw_bottom = raw_top + vp.height() * ratio
+        top = max(0.0, raw_top)
+        bottom = min(ih, raw_bottom)
+        return {"top": round(top, 2), "bottom": round(max(top, bottom), 2)}
+
+    def push_menu_space(self) -> None:
+        if self._view is None or self._suspended or not self.isVisible():
+            return
+        payload = self.compute_menu_space(0.0)
+        if payload:
+            self._run_js(
+                "window.__setMenuSpace && window.__setMenuSpace("
+                + json.dumps(payload)
+                + ")"
+            )
+
     def _hook_viewport(self) -> None:
         """盯住外层滚动区视口高度：内滚模式下区块要跟着视口变高"""
         area = self._outer_area()
@@ -850,6 +914,7 @@ class SettingsWebPage(QWidget):
         self._hooked_viewport = viewport
         viewport.installEventFilter(self)
         self._apply_height()
+        self._schedule_menu_space()
 
     def showEvent(self, event):  # noqa: N802 - Qt 回调
         super().showEvent(event)
@@ -871,6 +936,8 @@ class SettingsWebPage(QWidget):
         if obj is self._hooked_viewport and event.type() == QEvent.Resize:
             self._apply_height()
             self._sync_render_visibility()
+            if self.menu_open:
+                self._menu_space_timer.start(0)
         elif obj is self._hooked_viewport and event.type() in (QEvent.Show, QEvent.Hide):
             self._sync_render_visibility()
         return super().eventFilter(obj, event)

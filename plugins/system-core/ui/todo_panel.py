@@ -23,7 +23,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
 from app.plugins.sdk import (
     BorderRadius,
@@ -56,6 +56,8 @@ class InlineTodoPanel(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._collapsed = True  # 默认折叠（卡片内嵌场景）
+        self._tabbed = False
+        self._tab_count = ""
         # 任务列表内容签名（数据未变时跳过全量重建）
         self._last_todos_sig: Optional[str] = None
 
@@ -100,6 +102,12 @@ class InlineTodoPanel(QWidget):
         # 不加尾部 stretch：它会让贴底聊天布局把剩余视口高度分给任务列表。
         self._list_wrap.setVisible(False)  # 默认折叠
         layout.addWidget(self._list_wrap)
+        self._more = QPushButton(self)
+        self._more.setCheckable(True)
+        self._more.setCursor(Qt.PointingHandCursor)
+        self._more.clicked.connect(self._toggle_more)
+        self._more.hide()
+        layout.addWidget(self._more, 0, Qt.AlignLeft)
         self._motion = DisclosureMotion(self._list_wrap, self._notify_height)
         self._motion.progressChanged.connect(self._collapse_btn.set_progress)
 
@@ -108,13 +116,43 @@ class InlineTodoPanel(QWidget):
 
     # ── 折叠 ──
 
+    def inline_tab(self):
+        if self._tab_count:
+            return dict(title="任务", icon="todo", count=self._tab_count, summary=self._tab_count + " 已完成")
+
+    def set_tabbed(self, tabbed):
+        self._tabbed = tabbed
+        self._header.setVisible(not tabbed)
+        self.refresh_style()
+        self._motion.set_expanded(tabbed or not self._collapsed, animate=False)
+        self._fit_items()
+
+    def _toggle_more(self):
+        self._fit_items()
+        self._notify_height()
+
+    def _fit_items(self):
+        if not self._tabbed:
+            return
+        rows = [lay.itemAt(i).widget() for lay in (self._running_layout, self._list_layout) for i in range(lay.count())]
+        for i, row in enumerate(rows):
+            row.setMinimumHeight(32)
+            row.setVisible(i < 3 or self._more.isChecked())
+        self._more.setVisible(len(rows) > 3)
+        if len(rows) > 3:
+            self._more.setText("收起任务" if self._more.isChecked() else f"展开其余 {len(rows) - 3} 项任务")
+        self._list_wrap.setVisible(
+            bool(self._list_layout.count()) and (self._more.isChecked() or self._running_layout.count() < 3)
+        )
+
     def is_collapsed(self) -> bool:
         return self._collapsed
 
     def _set_collapsed(self, collapsed: bool, animate: bool = False) -> None:
         """只收起清单；进行中常驻条始终保留。"""
         self._collapsed = collapsed
-        self._motion.set_expanded(not collapsed, animate=animate)
+        if not self._tabbed:
+            self._motion.set_expanded(not collapsed, animate=animate)
         self._header.set_expanded(not collapsed)
 
     def showEvent(self, event) -> None:
@@ -194,6 +232,7 @@ class InlineTodoPanel(QWidget):
         pct = int(round(done * 100 / total)) if total else 0
 
         # 头部统计 + 进度条 + 折叠按钮
+        self._tab_count = f"{done}/{total}" if todos else ""
         self._header.set_extra(f"{done}/{total} 已完成" if todos else "")
         self._progress.setValue(pct)
         self._progress.setVisible(0 < done < total)
@@ -208,6 +247,7 @@ class InlineTodoPanel(QWidget):
             if parent.isVisible():
                 row.show()
         self._running_wrap.setVisible(bool(self._running_layout.count()))
+        self._fit_items()
         has_details = bool(self._list_layout.count())
         self._collapse_btn.setVisible(has_details)
         self._header.setCursor(Qt.PointingHandCursor if has_details else Qt.ArrowCursor)
@@ -313,7 +353,9 @@ class InlineTodoPanel(QWidget):
         # pending 圆点：主题切换（refresh_style 重入）后颜色随语义色刷新
         dot = frame.findChild(StatusDot, "taskDot")
         if dot is not None:
-            dot.set_color(self._pri_dot_color(frame.property("priority") or "medium"))
+            dot.set_color(
+                Colors.TEXT_MUTED if self._tabbed else self._pri_dot_color(frame.property("priority") or "medium")
+            )
 
         frame.setStyleSheet(
             "QFrame#taskItem { background: transparent; border: none;"
@@ -339,6 +381,11 @@ class InlineTodoPanel(QWidget):
     def refresh_style(self) -> None:
         """主题刷新（宿主在主题切换时调用）"""
         self._header.refresh_style()
+        self._more.setStyleSheet(f"""
+            QPushButton {{ padding: 5px 12px; border: none; border-radius: 6px; background: transparent;
+                           color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
+            QPushButton:hover, QPushButton:focus {{ background: {Colors.HOVER_BG}; }}
+        """)
         self._running_wrap.setStyleSheet("QFrame#taskRunningWrap { background: transparent; border: none; }")
         self._progress.setStyleSheet(
             "QProgressBar#taskProgressBar {"

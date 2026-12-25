@@ -1,33 +1,23 @@
 # -*- coding: utf-8 -*-
 """子智能体运行面板（消息卡内嵌面板形态）
 
-运行区的唯一形态：挂在 assistant 气泡末尾（正文/任务看板/成果栏之后、页脚之前），
-与任务看板同位置、同风格。每个子智能体一行（旋转图标 + agent 名 + 任务描述），
-行内展开看详情，保留「进入会话」「停止」按钮。
-
-与旧浮动卡（``app/widgets/cards/floating/sub_agent_compact_widget.py``）的差异：
-
-1. 无卡片外壳/关闭按钮/自动隐藏，跟随宿主卡片存活；无任务整区隐藏。
-2. 行区限高内滚：面板总高不超 _MAX_PANEL_HEIGHT，超出部分在行区
-   滚动区里用滚轮滚（不用 QScrollArea 默认 sizeHint——其缓存滞后会
-   撑坏宿主高度链，目标高由行布局自然高算出后显式推给滚动区）。
-3. 未操作时跟随运行状态；用户手动收放后，后续事件仅更新内容。
+挂在回复末尾，与任务、更改共用一排标签。整行直达会话，单独停止当前轮次。
+超过高度上限时列表内部滚动。独立显示时手动收放优先于自动收放。
 
 数据入口全部是显式方法（宿主/桥接层直推），高度变化经 ``heightChanged`` 上报
 （契约同 ``InlineTodoPanel``：必须报实际占高，宿主据此做外层滚动锚定补偿）。
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QPointF, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QPainter, QPen
-from PyQt5.QtWidgets import QFrame, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtWidgets import QFrame, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from app.utils.motion import LoopTimer
 from app.utils.scroll_tuning import install_fast_wheel
-from app.plugins.sdk import Colors, InlinePanelHeader, get_unified_scrollbar_style, qcolor_from_token
+from app.plugins.sdk import Colors, InlinePanelHeader, get_unified_scrollbar_style
 from app.widgets.inline_disclosure import DisclosureMotion
 
 from .agent_row import AgentTaskRow, type_size
@@ -69,20 +59,6 @@ def _notify_panel_created(panel: Any) -> None:
             logger.debug(f"[system-subagent] 面板构造钩子失败: {e}")
 
 
-class _FoldDetailsButton(QPushButton):
-    """双箭头只收起详情，右侧原有箭头仍然控制整个面板。"""
-
-    def paintEvent(self, a0):
-        super().paintEvent(a0)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        color = qcolor_from_token(Colors.TEXT_PRIMARY if self.underMouse() else Colors.TEXT_SECONDARY)
-        painter.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        for y in (7, 12):
-            painter.drawLine(QPointF(8, y + 4), QPointF(12, y))
-            painter.drawLine(QPointF(12, y), QPointF(16, y + 4))
-
-
 class _RunScrollArea(QScrollArea):
     """行区滚动容器：高度由内容（上限内）决定，超出走内部滚轮。
 
@@ -118,11 +94,10 @@ class _ViewState:
     """只随运行中的任务迁卡，不持有旧卡控件。"""
 
     manual_collapsed: bool | None = None
-    open_rows: set[str] = field(default_factory=set)
 
 
 class SubAgentRunPanel(QWidget):
-    """子智能体运行态面板：外栏与任务详情独立收放。"""
+    """子智能体运行态面板：列表统一收放。"""
 
     # 面板可见高度变化 → 宿主（MessageCard）重算卡片高度与外层锚定
     heightChanged = pyqtSignal()
@@ -138,10 +113,7 @@ class SubAgentRunPanel(QWidget):
         self._finished_order: List[str] = []
         self._view_state = _ViewState()
         self._collapsed = False
-        self._reveal_timer = QTimer(self)
-        self._reveal_timer.setSingleShot(True)
-        self._reveal_timer.timeout.connect(self._reveal_row)
-        self._reveal_id = ""
+        self._tabbed = False
         self._rotation_angle = 0
 
         # 旋转与耗时都以「有运行中行且面板可见」为门控：不可见时零回调。
@@ -163,15 +135,6 @@ class SubAgentRunPanel(QWidget):
         self._collapse_btn = self._header.disclosure
         self._header.clicked.connect(self._on_collapse_clicked)
         self._header.set_expanded(True)
-        self._fold_details = _FoldDetailsButton(self._header)
-        self._fold_details.setFixedSize(24, 24)
-        self._fold_details.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._fold_details.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._fold_details.setAutoDefault(False)
-        self._fold_details.setToolTip("收起所有任务详情，保留任务列表")
-        self._fold_details.clicked.connect(self._collapse_details)
-        self._fold_details.hide()
-        header_layout.insertWidget(header_layout.indexOf(self._collapse_btn), self._fold_details)
         layout.addWidget(self._header)
 
         # ── 行容器（展开态可见；超过面板上限时内部滚动，滚轮滚动）──
@@ -215,11 +178,6 @@ class SubAgentRunPanel(QWidget):
         if bar is not None:
             bar.setStyleSheet(get_unified_scrollbar_style(5))
 
-    def _name_width(self, width: int) -> int:
-        # 相邻任务从同一列开始，长角色名最多占可用行宽的四分之一。
-        preferred = max((r.agent_label.sizeHint().width() for r in self._rows.values()), default=0)
-        return min(preferred, max(40, width // 4))
-
     def _sync_scroll_height(self) -> None:
         """行区高度 = min(行高之和, 面板上限 - 头部高 - 间距)。
 
@@ -231,14 +189,6 @@ class SubAgentRunPanel(QWidget):
         if not rows:
             natural = 0
         else:
-            # 始终预留滚动条宽度，避免增删一行就触发正文重新断行。
-            bar = self._scroll.verticalScrollBar()
-            width = self.width() - (bar.sizeHint().width() if bar else 0)
-            name_width = self._name_width(width)
-            for row in rows:
-                row.set_column(name_width, row is rows[-1])
-                if row.expanded:
-                    row.measure_description(width)
             row_spacing = max(0, int(self._body_layout.spacing()))
             natural = sum(max(0, int(r.sizeHint().height())) for r in rows) + row_spacing * (len(rows) - 1)
         header_h = int(self._header.sizeHint().height())
@@ -261,16 +211,37 @@ class SubAgentRunPanel(QWidget):
     def task_ids(self) -> List[str]:
         return list(self._rows.keys())
 
+    def inline_tab(self):
+        if not self._rows:
+            return None
+        running = sum(row.is_running for row in self._rows.values())
+        failed = sum(row.failed for row in self._rows.values())
+        marker = ""
+        if failed:
+            marker = f'<span style="color:{Colors.SYNTAX_ERROR}">{failed} 异常</span>'
+        return dict(
+            title="子代理",
+            icon="设置-subagent",
+            count=str(len(self._rows)),
+            extra=marker,
+            live=bool(running or failed),
+            failed=bool(failed),
+            summary=self._total.accessibleDescription(),
+            open=not self._collapsed,
+        )
+
+    def set_tabbed(self, tabbed):
+        self._tabbed = tabbed
+        self._header.setVisible(not tabbed)
+        self._motion.set_expanded(tabbed or not self._collapsed, animate=False)
+
     def is_collapsed(self) -> bool:
         return self._collapsed
 
     def restore_task_view(self, task_id: str, previous: _ViewState | None) -> _ViewState:
-        """只恢复本次迁来的行，已结束且留在旧卡上的行不能带出「收起详情」。"""
-        if previous is not None and previous is not self._view_state:
-            if self._view_state.manual_collapsed is None:
-                self._view_state.manual_collapsed = previous.manual_collapsed
-            if task_id in previous.open_rows:
-                self._view_state.open_rows.add(task_id)
+        """迁卡后沿用手动折叠偏好。"""
+        if previous is not None and self._view_state.manual_collapsed is None:
+            self._view_state.manual_collapsed = previous.manual_collapsed
         return self._view_state
 
     # ── 数据入口 ──
@@ -300,7 +271,6 @@ class SubAgentRunPanel(QWidget):
         row = AgentTaskRow(
             task_id, agent_name, task_description, model_name, self._body_wrap, current_task_id=current_task_id
         )
-        row.toggled.connect(self._on_row_toggled)
         row.enter_session_requested.connect(self._on_row_enter_session)
         row.stop_requested.connect(self._on_row_stop)
         self._rows[task_id] = row
@@ -317,10 +287,9 @@ class SubAgentRunPanel(QWidget):
         if ctx_info:
             row.set_context_info(ctx_info)
 
-        self._sync_running_row(row)
+        self._sync_running_row()
 
-    def _sync_running_row(self, row: AgentTaskRow) -> None:
-        row.set_expanded(row.task_id in self._view_state.open_rows, notify=False)
+    def _sync_running_row(self) -> None:
         self._set_collapsed(bool(self._view_state.manual_collapsed))
         self._sync_visibility()
         self._update_stats()
@@ -328,7 +297,7 @@ class SubAgentRunPanel(QWidget):
         self._emit_height()
 
     def finish_task(self, task_id: str, success: bool = True) -> None:
-        """全部完成时仅自动模式收起，不打断已展开的详情。"""
+        """全部完成时仅自动模式收起。"""
         row = self._rows.get(task_id)
         if row is None:
             return
@@ -371,7 +340,7 @@ class SubAgentRunPanel(QWidget):
         row.reopen(task_description, model_name, current_task_id)
         if task_id in self._finished_order:
             self._finished_order = [tid for tid in self._finished_order if tid != task_id]
-        self._sync_running_row(row)
+        self._sync_running_row()
 
     def add_tool_call(self, task_id: str, tool_name: str = "", args: Optional[dict] = None) -> None:
         """记录一次工具调用（只推进计数，工具名/参数在详情里不展示）。"""
@@ -415,7 +384,6 @@ class SubAgentRunPanel(QWidget):
         if row is None:
             return
         self._finished_order = [tid for tid in self._finished_order if tid != task_id]
-        self._view_state.open_rows.discard(task_id)
         self._body_layout.removeWidget(row)
         row.setParent(None)
         row.deleteLater()
@@ -499,7 +467,6 @@ class SubAgentRunPanel(QWidget):
         row = AgentTaskRow(
             task_id, agent_name, task_description, model_name, self._body_wrap, current_task_id=current_task_id
         )
-        row.toggled.connect(self._on_row_toggled)
         row.enter_session_requested.connect(self._on_row_enter_session)
         row.stop_requested.connect(self._on_row_stop)
         self._rows[task_id] = row
@@ -552,29 +519,16 @@ class SubAgentRunPanel(QWidget):
         self._collapsed = collapsed
         self._header.set_expanded(not collapsed)
         self._update_stats()
-        self._motion.set_expanded(not collapsed, animate=animate)
+        if not self._tabbed:
+            self._motion.set_expanded(not collapsed, animate=animate)
 
     def _settled(self, expanded: bool) -> None:
         if expanded:
             self._tick_elapsed()
-            if self._reveal_id:
-                self._reveal_timer.start(0)
-
-    def _collapse_details(self) -> None:
-        for task_id in self._view_state.open_rows:
-            row = self._rows.get(task_id)
-            if row:
-                row.set_expanded(False, notify=False)
-        self._view_state.open_rows.clear()
-        self._update_stats()
-        self._collapse_btn.setFocus(Qt.FocusReason.OtherFocusReason)
-        self._emit_height()
 
     def _sync_visibility(self) -> None:
         if not self._rows:
             self._view_state = _ViewState()
-            self._reveal_id = ""
-            self._reveal_timer.stop()
             self._stop_ticks()
             self._set_collapsed(False)
         self.setVisible(bool(self._rows))
@@ -599,10 +553,7 @@ class SubAgentRunPanel(QWidget):
         counts = ((running, "执行中"), (done, "已完成"), (failed, "异常"))
         summary = "  ·  ".join(f"{n} {label}" for n, label in counts if n)
         self._total.setText(str(len(self._rows)))
-        self._total.setToolTip(summary)
-        show_action = not self._collapsed and bool(self._view_state.open_rows)
-        self._fold_details.setVisible(show_action)
-        self._fold_details.setAccessibleName(f"收起全部 {len(self._view_state.open_rows)} 条任务详情")
+        self._total.setAccessibleDescription(summary)
         # 统计优先保留异常数。按实际字号预留标题、图标、按钮和间距。
         extra = self._header._extra_label
         room = self.width() - (self._header.sizeHint().width() - extra.sizeHint().width())
@@ -624,6 +575,9 @@ class SubAgentRunPanel(QWidget):
                 f"{failed} 异常", f'<span style="color:{Colors.SYNTAX_ERROR}">{failed} 异常</span>'
             )
         self._header.set_extra(visible, description=summary)
+        extra.setToolTip("")
+        self._header.setToolTip("")
+        self._collapse_btn.setToolTip("")
 
     def resizeEvent(self, a0) -> None:
         super().resizeEvent(a0)
@@ -653,7 +607,7 @@ class SubAgentRunPanel(QWidget):
     # ── 内部：动画节拍 ──
 
     def _needs_tick(self) -> bool:
-        return not self._collapsed and self._has_running()
+        return (self._tabbed or not self._collapsed) and self._has_running()
 
     def _has_running(self) -> bool:
         return any(r.is_running for r in self._rows.values())
@@ -683,32 +637,6 @@ class SubAgentRunPanel(QWidget):
                 row.update_elapsed()
 
     # ── 内部：行信号 ──
-
-    def _on_row_toggled(self, task_id: str = "") -> None:
-        row = self._rows.get(task_id)
-        if row is None:
-            return
-        if row.expanded:
-            self._view_state.open_rows.add(task_id)
-            self._reveal_id = task_id
-            self._reveal_timer.start(0)
-        else:
-            self._view_state.open_rows.discard(task_id)
-        if not self._collapsed:
-            self._view_state.manual_collapsed = False
-            self._update_stats()
-        self._emit_height()
-
-    def _reveal_row(self) -> None:
-        """布局落定后只滚动必要的距离，避免最后一行展开到视口之外。"""
-        row = self._rows.get(self._reveal_id)
-        if self._collapsed or not row or not row.expanded:
-            self._reveal_id = ""
-            return
-        if self._scroll.maximumHeight() < self._scroll.target_height():
-            return
-        self._reveal_id = ""
-        self._scroll.ensureWidgetVisible(row, 0, 0)
 
     def _on_row_enter_session(self, task_id: str) -> None:
         row = self._rows.get(task_id)

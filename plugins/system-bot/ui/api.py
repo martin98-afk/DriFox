@@ -41,6 +41,9 @@ class Api(Services):
                 if live:
                     lines(target)[-len(live) :] = live
             for row in lines(target):
+                for event in row.get("toolEvents") or []:
+                    if event.get("previewId") not in self.c.tool_previews:
+                        event.pop("previewId", None)
                 if row.pop("aside", False):
                     row["who"] = "侧问 · " + row["who"]
         return view
@@ -183,6 +186,8 @@ class Api(Services):
             return self.recovery(p)
         if ch == "team.fileWaits":
             return self.file_wait(p)
+        if ch == "drifox.output":
+            return c.tool_previews.get(p["id"])
         if ch == "drifox.tools":
             bot = self._bot(p["id"])
             known = list(model.mcp_schemas())
@@ -198,9 +203,15 @@ class Api(Services):
                     mcp=[n for n in p["mcp"] if n in known],
                 )
                 c.refresh()
+            try:
+                model_name = model.resolve(bot)["模型名称"]
+            except Exception:
+                model_name = ""
             return dict(
+                modelName=model_name,
                 tools=known,
                 hostTools=local,
+                explicitFolder=bool(room.get("workDir") or bot.get("workDir")),
                 workspace=room.get("workDir")
                 or bot.get("workDir")
                 or self._workspaces_locked().get("current")

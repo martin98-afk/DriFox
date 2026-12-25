@@ -54,7 +54,7 @@ class _DemoPanel(QWidget):
 def card(qapp):
     from app.widgets.message_card import MessageCard
 
-    c = MessageCard(role="assistant")
+    c = MessageCard(role="assistant", animate_entry=False)
     yield c
     c.deleteLater()
 
@@ -284,3 +284,72 @@ def test_registered_title_wraps_plain_qt_content(card, registry):
     assert layout.indexOf(section) >= 0
     card.remove_inline_panel("report")
     assert layout.indexOf(section) == -1 and card.get_inline_panel("report") is None
+
+
+def test_reply_panel_choice_survives_reload_and_late_artifacts(registry, qtbot, tmp_path, monkeypatch):
+    from importlib import import_module
+
+    from app.utils import app_state
+    from app.widgets.message_card import MessageCard
+
+    monkeypatch.setattr(app_state, "_cache", None)
+    monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "view.json")
+    registry.register_card_inline_panel(
+        "core", "todo", import_module("plugins.system-core.ui.todo_panel").InlineTodoPanel, order=10
+    )
+    registry.register_card_inline_panel(
+        "outputs",
+        "artifacts",
+        import_module("plugins.artifacts-manager.ui.artifact_panel").InlineArtifactPanel,
+        order=20,
+    )
+    registry.register_card_inline_panel(
+        "agents", "agents", import_module("plugins.system-subagent.ui.run_panel").SubAgentRunPanel, order=110
+    )
+
+    def fresh_card():
+        # 强制从磁盘读取，按运行时可能出现的逆序挂载。
+        monkeypatch.setattr(app_state, "_cache", None)
+        card = MessageCard(role="assistant", animate_entry=False)
+        qtbot.addWidget(card)
+        card.ensure_inline_panel("agents").add_task("id", "build", "构建")
+        card.ensure_inline_panel("todo").update_todos([dict(status="pending", content="构建")])
+        return card
+
+    def add_output(card):
+        panel = card.ensure_inline_panel("artifacts")
+        panel.update_items([{"path": str(tmp_path / "build.html")}])
+        return panel
+
+    first = fresh_card()
+    group = first._reply_panels
+    assert group.active == "agents"
+    add_output(first)
+    group.tabs["artifacts"].click()
+    assert group.active == "artifacts"
+    second = fresh_card()
+    group = second._reply_panels
+    assert group.active == "agents"
+    output = add_output(second)
+    assert group.active == "artifacts"
+    assert output._header.isHidden() and not output._list_wrap.isHidden()
+    group.flatten.click()
+    third = fresh_card()
+    group = third._reply_panels
+    assert group.flat and all(not page.isHidden() for page in group.pages.values())
+    add_output(third)
+    group.fold.click()
+    fourth = fresh_card()
+    group = fourth._reply_panels
+    assert not group.flat and not group.active
+    group.fold.click()
+    assert group.flat
+    add_output(fourth)
+    group.flatten.click()
+    assert not group.flat and group.active == "artifacts"
+    fourth.remove_inline_panel("artifacts")
+    assert group.active == "agents"
+    add_output(fourth)
+    assert group.active == "artifacts"
+    group.tabs["artifacts"].click()
+    assert fresh_card()._reply_panels.active is None

@@ -136,10 +136,10 @@ class HeightCommitBatch:
         self._pending.pop(id(card), None)
         card._queued_height_batch = None
 
-    def flush(self) -> None:
+    def flush(self, *, panel: QWidget | None = None) -> None:
         """应用缓冲中的所有高度，并在末尾做**一次**锚定修正。"""
         self._scheduled = False
-        if not self._pending:
+        if not self._pending and panel is None:
             return
         keys = list(self._pending)
 
@@ -174,14 +174,12 @@ class HeightCommitBatch:
                         # 气泡 + 页脚（页脚模型胶囊拉伸成竖条的画面畸变）
                         write_viewer_height(card, height)
                         if viewer.__dict__.get("_confirmed_toggle_height") == height:
-                            # 从正文到气泡再到卡片逐层更新尺寸，否则外层仍按上一帧的卡高排版。
-                            parent = viewer.parentWidget()
-                            while parent is not None and parent is not self._container:
-                                if (layout := parent.layout()) is not None:
-                                    layout.activate()
-                                parent = parent.parentWidget()
+                            self._activate_card_layouts(viewer.parentWidget())
                             if follow:
                                 viewer.align_fold_frame_to_bottom()
+                if panel is not None:
+                    # 面板已改变最大高度，绘制前同步传播到气泡、卡片和外层滚动区。
+                    self._activate_card_layouts(panel)
             finally:
                 # T9 away-set 死锁修复：follow 置底与锚定修正都是程序行为，必须包进
                 # 程序滚动豁免上下文，否则这些 setValue 参与 away 判定 → resize 恢复期
@@ -204,6 +202,12 @@ class HeightCommitBatch:
                     self._sa.setUpdatesEnabled(True)
 
     # ── 内部 ────────────────────────────────────────────────────────
+
+    def _activate_card_layouts(self, widget: QWidget | None) -> None:
+        while widget is not None and widget is not self._container:
+            if (layout := widget.layout()) is not None:
+                layout.activate()
+            widget = widget.parentWidget()
 
     def _capture_anchor(self) -> tuple[QWidget, int] | None:
         """记录锚点：视口顶部所在的那张卡 + 它相对视口顶部的偏移。

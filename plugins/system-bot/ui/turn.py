@@ -102,6 +102,29 @@ def memory_for(data, bot, room):
     return "\n".join(entries)
 
 
+def tool_context(tools, host, workspace):
+    if not tools:
+        return "\n本轮没有可调用的工具。仅基于已提供的信息回答，不得声称已执行操作。"
+    names = [tool["function"]["name"] for tool in tools]
+    notes = [
+        f"当前运行于用户的本机 DriFox，操作系统为 {platform.system()}。本轮工具：{', '.join(names)}。",
+        "以本轮工具为准，忽略旧对话对权限的推测。需要本机信息时先用已启用的只读操作核实。",
+        "本机、联网和 MCP 操作由应用逐次请求确认。不得绕过拒绝或在结果返回前声称完成。",
+        "清理空间时先统计占用，列出候选路径、大小和风险。删除或覆盖须另获用户明确确认。",
+    ]
+    if host.keys() & {"list", "read", "glob", "grep", "scan_repo", "write", "edit", "multi_edit", "bash"}:
+        notes.append(
+            f"宿主工具起始目录为 {workspace}。这是相对路径的起点，并非沙箱边界。实际可访问性以系统权限和工具结果为准。"
+        )
+        if host.keys() & {"list", "read", "glob", "grep", "write", "edit", "multi_edit"}:
+            notes.append("宿主文件工具可按参数使用绝对路径。")
+        if "bash" in host:
+            notes.append("终端可访问其他目录。")
+    if "list_files" in names:
+        notes.append(f"额外工具 list_files、read_file、create_file 仅支持 {workspace} 内的相对路径。")
+    return "\n" + "\n".join(notes)
+
+
 class Turn:
     def __init__(self, home, target, history, members, configs, job, aside=False):
         self.home = home
@@ -197,13 +220,7 @@ class Turn:
             if not bot.get("skillFolders"):
                 host.pop("skill", None)
             tools.extend(schema for schema, _ in host.values())
-            if tools:
-                system += (
-                    f"\n当前运行于用户的本机 DriFox，操作系统为 {platform.system()}。"
-                    "按本轮提供的工具实际能力执行任务，不要沿用旧消息里关于没有工具的判断。"
-                    "需要本机信息时先调用工具核实。涉及删除或覆盖时先检查范围并说明后果，尊重用户拒绝。"
-                    "工具返回结果前不得声称已执行。"
-                )
+        system += tool_context(tools, host, workspace)
         if kind == "plan":
             system += (
                 '\n你可先直接调用工具解决任务，确需分工再分派。最终仅输出 JSON，格式为 {"reply":"给用户的答复","assignments":[{"botId":"成员ID","task":"具体任务"}]}。普通闲聊直接答复，不必分派。每位成员最多一次。\n'
@@ -298,15 +315,18 @@ class Turn:
                     else:
                         output = model.execute(name, args, tools, folder, ask, self.token)
                 except (ValueError, KeyError, OSError, TypeError) as exc:
-                    output = f"工具无法执行：{exc}"
-                failed = output.startswith(("工具无法执行", "用户已拒绝", "工具已断开", "工具未授权"))
-                self.send(
-                    "tool_end",
-                    rid,
-                    dict(status="failed" if failed else "completed", detail=output if failed else "已返回结果给智能体"),
+                    output = model.ToolFailure(f"工具无法执行：{exc}")
+                failed = isinstance(output, model.ToolFailure)
+                result = dict(role="tool", tool_call_id=call["id"], content=str(output))
+                ingested = ContextPipeline().ingest_tool_results([result], config, session)
+                history.extend(ingested)
+                record = dict(
+                    status="failed" if failed else "completed",
+                    detail=str(output) if failed else f"返回 {len(output):,} 个字符",
                 )
-                result = dict(role="tool", tool_call_id=call["id"], content=output)
-                history.extend(ContextPipeline().ingest_tool_results([result], config, session))
+                if not failed and ingested and isinstance(preview := ingested[0].get("content"), str):
+                    record["preview"] = preview
+                self.send("tool_end", rid, record)
         raise ValueError("本轮已达到 10 次工具调用上限")
 
     def dispatch(self):

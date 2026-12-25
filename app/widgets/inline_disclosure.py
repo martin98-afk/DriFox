@@ -1,4 +1,5 @@
 """消息底部面板共用的高度过渡与键盘折叠按钮。"""
+
 from PyQt5.QtCore import QAbstractAnimation, QEasingCurve, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout
@@ -138,6 +139,7 @@ class InlinePanelHeader(QFrame):
 class DisclosureMotion(QObject):
     """只在过渡期间限制内容高度；数据重建或反向时从当前帧继续。"""
 
+    toggleRequested = pyqtSignal()
     progressChanged = pyqtSignal(float)
 
     def __init__(self, body, changed, settled=None):
@@ -145,6 +147,7 @@ class DisclosureMotion(QObject):
         self._body = body
         self._changed = changed
         self._settled = settled
+        self.toggling = False
         self._expanded = not body.isHidden()
         self._progress = float(self._expanded)
         self._natural_max = body.maximumHeight()
@@ -164,7 +167,11 @@ class DisclosureMotion(QObject):
         self._anim.stop()
         self._expanded = expanded
         host = body.parentWidget()
-        if not animate or not host or not host.isVisible() or not Animations.motion_enabled():
+        # 手动开合（含减少动效）先记录阅读位置，数据恢复不改变跟底意图。
+        self.toggling = bool(host and host.isVisible())
+        if animate and self.toggling:
+            self.toggleRequested.emit()
+        if not animate or not self.toggling or not Animations.motion_enabled():
             self._finish()
             return
         self._from_h = start
@@ -177,7 +184,9 @@ class DisclosureMotion(QObject):
         body.show()
         self._changed()
         duration = Animations.ENTER_MS if expanded else Animations.EXIT_MS
-        fraction = max(abs(float(expanded) - self._from_p), abs(start - self._to_h) / max(1, self._natural_height(), start))
+        fraction = max(
+            abs(float(expanded) - self._from_p), abs(start - self._to_h) / max(1, self._natural_height(), start)
+        )
         self._anim.setDuration(max(1, round(duration * min(1.0, fraction))))
         self._anim.setEasingCurve(QEasingCurve(Animations.EASE_ENTER if expanded else Animations.EASE_EXIT))
         self._anim.start()
@@ -202,6 +211,7 @@ class DisclosureMotion(QObject):
         if self._settled is not None:
             self._settled(self._expanded)
         self._changed()
+        self.toggling = False
 
 
 class InlinePanelSection(QFrame):
@@ -212,6 +222,8 @@ class InlinePanelSection(QFrame):
     def __init__(self, content, title, icon, *, collapsed, parent):
         super().__init__(parent)
         self.content = content
+        if hasattr(content, "inline_tab"):
+            self.inline_tab = content.inline_tab
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -230,6 +242,10 @@ class InlinePanelSection(QFrame):
         if hasattr(content, "summaryChanged"):
             content.summaryChanged.connect(self._refresh_summary)
         self._refresh_summary()
+
+    def set_tabbed(self, tabbed):
+        self.header.setVisible(not tabbed)
+        self.motion.set_expanded(tabbed or not self.collapsed, animate=False)
 
     def _refresh_summary(self):
         getter = getattr(self.content, "panel_summary", None)

@@ -911,6 +911,7 @@ def test_web_tool_review(bot, qtbot, monkeypatch, tmp_path):
     b.update(workDir=str(tmp_path), hostTools=["list"])
     results = []
     prompts = []
+    (tmp_path / "approval-proof.txt").write_bytes(b"ok")
 
     def stream(config, messages, tools, *rest):
         results.append(({t["function"]["name"] for t in tools}, messages[-1]))
@@ -945,6 +946,10 @@ def test_web_tool_review(bot, qtbot, monkeypatch, tmp_path):
     assert results[-1][1]["role"] == "tool"
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-tool-record [data-status=completed]')")))
     assert js("return root.getElementById('dri-tools').textContent") == "工具"
+    js("for(const d of root.querySelectorAll('.pi-tool-record,.pi-tool-step,.pi-tool-raw'))d.open=true;return true")
+    qtbot.waitUntil(
+        lambda: bool(js("return root.querySelector('.pi-tool-raw').textContent.includes('approval-proof')"))
+    )
 
 
 def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch):
@@ -1364,3 +1369,292 @@ def test_registered_skills_web(bot, qtbot, skill_library):
     js(f"root.querySelector('{visible}').click();return true")
     qtbot.waitUntil(lambda: not other["capabilities"])
     assert b["capabilities"]
+
+
+def test_storage_scan_metadata_only(bot, tmp_path, monkeypatch):
+    folder = tmp_path / "downloads"
+    folder.mkdir()
+    (folder / "sub").mkdir()
+    for i in range(12):
+        (folder / "sub" / f"{i}.zip").write_bytes(b"x" * i)
+    (folder / "empty").touch()
+    (tmp_path / "outside").write_bytes(b"x" * 999)
+    try:
+        (folder / "shortcut").symlink_to(tmp_path / "outside")
+    except OSError:
+        pass
+
+    scan = bot.webview.StorageScan(str(folder))
+    monkeypatch.setattr(Path, "open", lambda *args: pytest.fail("不应打开文件"))
+    scan.run()
+    result = scan.snapshot()
+    assert result["count"] == 13 and result["total"] == 66
+    assert [f["size"] for f in result["files"]] == list(range(11, 1, -1))
+    assert result["files"][0]["path"] == str(Path("sub") / "11.zip")
+    assert result["skipped"] == int((folder / "shortcut").is_symlink())
+    assert not result["partial"]
+
+    limited = bot.webview.StorageScan(str(folder))
+    limited.run(limit=2)
+    assert limited.snapshot()["partial"]
+    stopped = bot.webview.StorageScan(str(folder))
+    stopped.cancelled.set()
+    stopped.run()
+    assert not stopped.count and not stopped.result
+    missing = bot.webview.StorageScan(str(folder / "missing"))
+    missing.run()
+    assert missing.snapshot()["status"] == "error"
+
+
+def test_bot_external_directory_and_transient_output(bot, tmp_path, qtbot, monkeypatch):
+    c = bot.controller()
+    b = c.current
+    work = tmp_path / "work"
+    work.mkdir()
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (other / "evidence.txt").write_bytes(b"ok")
+    b.update(workDir=str(work), hostTools=["list"], files=True)
+    inputs = []
+
+    def stream(config, messages, tools, *rest):
+        inputs.append((messages[0]["content"], messages[-1]))
+        if len(inputs) == 1:
+            yield StreamEvent("tool_call_begin", tool_call_id="ls", index=0, name="list")
+            yield StreamEvent("tool_args_delta", index=0, text=json.dumps({"path": str(other)}))
+        else:
+            yield StreamEvent("content_delta", text="检查完毕")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "检查另一个目录")
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])))
+    system = inputs[0][0]
+    assert "绝对路径" in system and "list_files" in system and str(work) in system
+    req = c.pending[b["id"]][0]
+    assert str(other) in req["detail"]
+    c.answer(b["id"], req, True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "evidence.txt" in inputs[-1][1]["content"]
+    record = b["chat"][-1]["toolEvents"][0]
+    assert "evidence.txt" in c.api.invoke("drifox.output", {"id": record["previewId"]})
+    assert b"evidence.txt" not in (c.store.home / "team.json").read_bytes()
+    c.tool_previews.clear()
+    assert "previewId" not in c.api._snapshot_locked()["state"]["bots"][0]["chat"][-1]["toolEvents"][0]
+    b["hostTools"] = []
+    assert c.start(b, "只使用目录工具")
+    qtbot.waitUntil(lambda: not c.active)
+    assert "list_files" in inputs[-1][0] and "绝对路径" not in inputs[-1][0]
+    assert c.start(b, "侧问", aside=True)
+    qtbot.waitUntil(lambda: not c.sides)
+    assert "没有可调用的工具" in inputs[-1][0]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_storage_and_starters(bot, qtbot, tmp_path, monkeypatch):
+    from PyQt5.QtWidgets import QFileDialog
+
+    c = bot.controller()
+    folder = tmp_path / "downloads"
+    folder.mkdir()
+    note = folder / "meeting.txt"
+    note.write_bytes(b"private-file-body")
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(folder))
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(note)], ""))
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(720, 610)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const input=root.getElementById('content');" + code)
+
+    assert js("return root.querySelectorAll('.dri-starters button').length") == 3
+    js("input.value='已有内容';root.querySelector('.dri-starters button').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-file')")))
+    assert js("return root.querySelector('.dri-file').textContent.includes('meeting.txt')")
+    assert js("return input.value") == "已有内容"
+    assert chat.bridge.scan is not None
+    js("root.querySelector('.dri-storage footer button:last-child').click();return true")
+    qtbot.waitUntil(lambda: chat.bridge.scan is None)
+    draft = js("return input.value")
+    assert draft.startswith("已有内容") and "meeting.txt" in draft and "private-file-body" not in draft
+    assert not c.data["jobs"] and not c.current["chat"]
+    js("input.value='';root.querySelector('.dri-starters button:nth-child(2)').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return input.value.includes('未决问题')")))
+    assert js("return root.getElementById('attachments-draft').textContent.includes('meeting.txt')")
+    assert not c.data["jobs"]
+    chat.resize(335, 520)
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('[data-small]')")))
+    assert js("return root.getElementById('submit').getBoundingClientRect().right<=innerWidth")
+    js("root.getElementById('dri-tools').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-presets')")))
+    js("root.querySelector('.dri-presets button').click();return true")
+    assert js(
+        "return root.querySelector('input[name=list]').checked && !root.querySelector('input[name=bash]').checked"
+    )
+    js("root.querySelector('.dri-dialog footer button:last-child').click();return true")
+    qtbot.waitUntil(lambda: "hostTools" in c.current)
+    assert set(c.current["hostTools"]) == {"read", "list", "grep", "glob", "scan_repo"}
+    assert not c.current["files"] and not c.current["mcp"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_schedule_from_group_draft(bot, qtbot):
+    c = bot.controller()
+    c.api.invoke("team.bot.save", dict(name="编辑"))
+    c.api.invoke("team.room.save", dict(name="评审", members=[b["id"] for b in c.data["bots"]]))
+    room = c.data["rooms"][0]
+    c.select(room)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(730, 640)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const input=root.getElementById('content');" + code)
+
+    js("root.querySelector('.dri-starters button').click();return true")
+    assert js("return input.value.startsWith('@all ')")
+    js("""input.value="整理周报";input.dispatchEvent(new Event('input',{bubbles:true}));
+        root.getElementById('dri-schedule').click();return true""")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-editor form')")))
+    assert js("return root.querySelector('.dri-schedule-editor textarea').value") == "整理周报"
+    assert js("return root.querySelector('[aria-label=定时任务接收者]').value") == "room:" + room["id"]
+    assert js("return input.value") == "整理周报"
+    assert not c.data["schedules"] and not c.data["jobs"]
+    js("""const form=root.querySelector('.dri-schedule-editor form');
+        const kind=form.querySelectorAll('select')[1];kind.value='every';kind.dispatchEvent(new Event('change'));
+        form.querySelector('button[type=submit]').click();return true""")
+    qtbot.waitUntil(lambda: bool(c.data["schedules"]))
+    task = c.data["schedules"][0]
+    assert task["targetId"] == room["id"] and task["prompt"] == "整理周报" and task["when"]["kind"] == "every"
+
+
+def test_bot_theme_migration(bot):
+    def load(prefs):
+        return bot.store.normalize(dict(bots=[], rooms=[], prefs=prefs))["prefs"]
+
+    assert load(dict(theme="deepseek", motion="normal"))["theme"] == "drifox"
+    assert load(dict(theme="paper"))["theme"] == "paper"
+    assert load(dict(theme="deepseek", appearanceMode="independent"))["theme"] == "deepseek"
+    assert load(dict(theme="deepseek", accent="#182234"))["accent"] == "#182234"
+    legacy = dict(theme="deepseek", appearanceMode="independent", appearance="light", accent="#4D6BFE")
+    assert load(dict(legacy, appearance="dark"))["theme"] == "deepseek"
+    assert load(dict(legacy, accent="#113355"))["theme"] == "deepseek"
+    migrated = load(legacy.copy())
+    assert migrated["theme"] == "drifox" and migrated["appearanceMode"] == "host" and migrated["accent"] is None
+    migrated.update(legacy)
+    assert load(migrated)["theme"] == "deepseek"
+    prefs = load({})
+    prefs["theme"] = "deepseek"
+    assert load(prefs)["theme"] == "deepseek"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_host_palette_live(bot, qtbot, monkeypatch):
+    manager = bot.webview.theme_manager
+    current = "lumia"
+    monkeypatch.setattr(manager, "get_current_theme_id", lambda: current)
+    c = bot.controller()
+    b = c.current
+    b["chat"] = [bot.store.line("User", "问题"), bot.store.line(b["name"], "回复", botId=b["id"])]
+    side, chat = bot.webview.Sidebar(), bot.webview.Chat()
+    for pane, width in ((side, 268), (chat, 740)):
+        qtbot.addWidget(pane)
+        pane.resize(width, 630)
+        pane.show()
+        wait_web(qtbot, pane)
+
+    def js(code, pane=chat):
+        return evaluate(qtbot, pane, "const app=root.querySelector('[data-dri]');" + code)
+
+    def accent(pane):
+        return js("return getComputedStyle(app).getPropertyValue('--bt-accent').trim()", pane)
+
+    def switch(theme):
+        nonlocal current
+        current = theme
+        bot.webview.UIEventBus.get_instance().publish(bot.webview.EV_THEME_CHANGED, theme_id=current)
+
+    js("""window.saved=root.querySelector('.bt-bubble');root.getElementById('content').value='测试草稿';
+        root.getElementById('dri-tools').click();return true""")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('dialog[open]')")))
+    for name in ("crema", "graphite", "true-black"):
+        switch(name)
+        expected = manager.get_current_colors()["accent"].lower()
+        qtbot.waitUntil(lambda: accent(chat) == expected and accent(side) == expected)
+        assert js("return saved.isConnected && root.getElementById('content').value==='测试草稿'")
+        assert js("return !!root.querySelector('dialog[open]')")
+    assert js("return getComputedStyle(root.querySelector('#submit svg')).filter") == "brightness(0)"
+    assert js("return getComputedStyle(root.querySelector('.dri-dialog')).backgroundColor") == "rgb(0, 0, 0)"
+    js("root.querySelector('dialog[open]').close();root.getElementById('bot-settings-item').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('select[aria-label=主题]')")))
+    js("""const theme=root.querySelector('select[aria-label=主题]');
+        theme.value='paper';theme.dispatchEvent(new Event('change'));return true""")
+    qtbot.waitUntil(lambda: accent(chat) == "#e08a6d" and accent(side) == "#e08a6d")
+    switch("ocean")
+    assert accent(chat) == "#e08a6d" and accent(side) == "#e08a6d"
+    js("""const theme=root.querySelector('select[aria-label=主题]');
+        theme.value='drifox';theme.dispatchEvent(new Event('change'));return true""")
+    qtbot.waitUntil(lambda: accent(chat) == "#3498db" and accent(side) == "#3498db")
+    side.hide()
+    switch("lumia")
+    side.show()
+    qtbot.waitUntil(lambda: accent(side) == "#2563eb")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_message_actions(bot, qtbot, monkeypatch):
+    manager = bot.webview.theme_manager
+    monkeypatch.setattr(manager, "get_current_theme_id", lambda: "lumia")
+    monkeypatch.setattr(
+        manager, "get_theme_backgrounds", lambda *args: {"window": {"enabled": True, "image": "test.png"}}
+    )
+    c = bot.controller()
+    b = c.current
+    b["chat"] = [
+        bot.store.line("User", "问题"),
+        bot.store.line(b["name"], "第一条回复", botId=b["id"]),
+        bot.store.line(b["name"], "第二条回复", botId=b["id"]),
+    ]
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(335, 520)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(
+            qtbot,
+            chat,
+            """
+            const rows = [...root.querySelectorAll('#transcript .bt-tools')];
+            const tools = rows[2], area = root.getElementById('chat').getBoundingClientRect();
+            const inside = el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.left >= area.left && r.right <= area.right &&
+                    r.top >= area.top && r.bottom <= area.bottom;
+            };
+        """
+            + code,
+        )
+
+    assert js("return !!root.querySelector('[data-dri=chat][data-art]')")
+    assert js("""return rows.length === 3 && rows.every(row => {
+        const icons = [...row.querySelectorAll('.bt-tool > svg')], style = getComputedStyle(row);
+        return style.visibility === 'visible' && style.opacity === '1' && icons.length === 4 &&
+            icons.every(icon => icon.getBoundingClientRect().width > 0 && getComputedStyle(icon).visibility === 'visible');
+    })""")
+    assert js("""return rows[1].getBoundingClientRect().bottom <=
+        root.querySelectorAll('.bt-group-name')[1].getBoundingClientRect().top""")
+    js("""window.driCopy = async text => {window.copied = text};
+        tools.querySelector('[aria-label=复制消息]').click();return true""")
+    assert js("return window.copied") == "第二条回复"
+    assert js("""tools.querySelector('[aria-label=添加反应]').click();
+        return inside(tools.querySelector('.bt-react-strip'))""")
+    assert js("""tools.querySelector('[aria-label=更多消息操作]').click();
+        return tools.querySelector('.bt-react-strip').hidden && inside(tools.querySelector('.bt-menu'))""")
+    js("""tools.querySelector('[aria-label=回复这条消息]').click();return true""")
+    assert js("return root.getElementById('content').value") == "> 第二条回复\n\n"

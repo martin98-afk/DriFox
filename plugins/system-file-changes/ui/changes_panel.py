@@ -4,7 +4,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from PyQt5 import sip
-from PyQt5.QtCore import QSize, Qt, QThreadPool, pyqtSignal
+from PyQt5.QtCore import QPointF, QSize, Qt, QThreadPool, pyqtSignal
+from PyQt5.QtGui import QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 from qfluentwidgets import InfoBar
 
@@ -13,6 +14,7 @@ from app.plugins.sdk import (
     Colors,
     ElidedLabel,
     is_light_theme,
+    qcolor_from_token,
     TabManagerWindow,
     font_size_css,
     get_font_family_css,
@@ -23,6 +25,27 @@ from app.widgets.ui_helpers import generate_multi_file_diff_html, show_diff_view
 
 from .snapshots import compute_review_task
 from .undo import ChangesUndoReview
+
+
+class _FileGlyph(QWidget):
+    """文件轮廓和代码标记，使用行内次要文字色。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(16, 16)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = qcolor_from_token(Colors.TEXT_MUTED if is_light_theme() else "#a19b96")
+        painter.setPen(QPen(color, 1.25, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for points in (
+            [(2.5, 7), (2.5, 2), (3.5, 1), (9, 1), (13.5, 5.5), (13.5, 14), (12.5, 15), (10.5, 15)],
+            [(9, 1), (9, 5.5), (13.5, 5.5)],
+            [(3.5, 9.5), (1.5, 11.5), (3.5, 13.5)],
+            [(6.5, 9.5), (8.5, 11.5), (6.5, 13.5)],
+        ):
+            painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
 
 
 class _FileChangeRow(QFrame):
@@ -42,8 +65,10 @@ class _FileChangeRow(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 5, 6, 5)
-        row.setSpacing(6)
+        row.setContentsMargins(2, 3, 0, 3)
+        row.setSpacing(10)
+        self.setMinimumHeight(33)
+        row.addWidget(_FileGlyph(self))
         directory_text = str(display.parent) if display.parent != Path(".") else ""
         self._directory = ElidedLabel(directory_text, self, elide_mode=Qt.ElideRight)
         self._directory.setObjectName("directory")
@@ -82,7 +107,7 @@ class _FileChangeRow(QFrame):
         self._removed.setObjectName("removed")
         self._chevron = QLabel("›", self)
         self._chevron.setObjectName("chevron")
-        self._chevron.setFixedWidth(12)
+        self._chevron.setFixedWidth(14)
         self._chevron.setAlignment(Qt.AlignCenter)
         row.addWidget(self._added, 0)
         row.addWidget(self._removed, 0)
@@ -123,7 +148,7 @@ class FileChangesPanel(QFrame):
         self.undo_view = None
         self.setObjectName("changesBody")
         body_layout = QVBoxLayout(self)
-        body_layout.setContentsMargins(6, 0, 10, 6)
+        body_layout.setContentsMargins(13, 1, 13, 1)
         body_layout.setSpacing(4)
         self.files = QGridLayout()
         self.files.setColumnStretch(0, 1)
@@ -138,6 +163,10 @@ class FileChangesPanel(QFrame):
         self.footer.setContentsMargins(0, 0, 0, 0)
         self.footer.setSpacing(2)
         self.footer.setColumnStretch(0, 1)
+        line = QFrame(self)
+        line.setObjectName("changesRule")
+        line.setFixedHeight(1)
+        body_layout.addWidget(line)
         body_layout.addLayout(self.footer)
         self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft)
         self._stacked_actions = None
@@ -172,23 +201,28 @@ class FileChangesPanel(QFrame):
         self.refresh_style()
 
     def refresh_style(self):
-        self._added_color, self._removed_color = ("#217348", "#ac4046") if is_light_theme() else ("#83c9a0", "#eb9699")
+        light = is_light_theme()
+        self._added_color, self._removed_color = ("#217348", "#ac4046") if light else ("#84d5a5", "#ee9290")
+        secondary = Colors.TEXT_SECONDARY if light else "#c0b9b1"
+        divider = Colors.BORDER if light else "rgba(255, 242, 221, 26)"
         self.summaryChanged.emit()
         self.setStyleSheet(f"""
             QFrame#changesBody {{ background: transparent; border: none; }}
+            QFrame#changesRule {{ border: none; background: {divider}; }}
             QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;
-                      {get_font_family_css()} {font_size_css(12)}; }}
-            QLabel#directory {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
-            QLabel#added, QLabel#removed {{ {font_size_css(11)}; }}
+                      {get_font_family_css()} {font_size_css(14)}; }}
+            QLabel#directory {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(13)}; }}
+            QLabel#added, QLabel#removed {{ {font_size_css(13)}; }}
             QLabel#added {{ color: {self._added_color}; }}
             QLabel#removed {{ color: {self._removed_color}; }}
-            QLabel#chevron {{ color: {Colors.TEXT_MUTED}; {font_size_css(13)}; }}
+            QLabel#chevron {{ color: {secondary}; {font_size_css(19)}; }}
             QFrame#fileChangeRow {{ background: transparent; border: 1px solid transparent;
                                     border-radius: {BorderRadius.SM}; }}
             QFrame#fileChangeRow:hover {{ background: {Colors.HOVER_BG}; }}
             QFrame#fileChangeRow:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
-            QToolButton, QPushButton#moreFiles {{ color: {Colors.TEXT_SECONDARY}; border: 1px solid transparent;
-                border-radius: {BorderRadius.SM}; padding: 3px 5px; background: transparent; {font_size_css(11)}; }}
+            QToolButton, QPushButton#moreFiles {{ color: {secondary}; border: 1px solid transparent;
+                border-radius: {BorderRadius.SM}; padding: 3px 5px; background: transparent; {font_size_css(13)}; }}
+            QPushButton#moreFiles {{ padding-left: 0; }}
             QToolButton:hover, QPushButton#moreFiles:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
             QToolButton:focus, QPushButton#moreFiles:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
             QToolButton:disabled {{ color: {Colors.TEXT_MUTED}; }}
@@ -231,15 +265,28 @@ class FileChangesPanel(QFrame):
         self.summaryChanged.emit()
         self._render_rows()
 
+    def inline_tab(self):
+        if self.rows:
+            summary = self.panel_summary()
+            return dict(
+                title="更改",
+                icon="差异对比",
+                count=str(len(self.rows)),
+                extra=summary["diff"],
+                summary=summary["description"],
+            )
+
     def panel_summary(self):
         count = len(self.rows)
         additions = sum(row["additions"] for row in self.rows)
         deletions = sum(row["deletions"] for row in self.rows)
+        diff = (
+            f'<span style="color: {self._added_color}">+{additions}</span>'
+            f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
+        )
         return {
-            "html": (
-                f'{count} 个文件&nbsp;&nbsp; <span style="color: {self._added_color}">+{additions}</span>'
-                f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
-            ),
+            "html": f"{count} 个文件&nbsp;&nbsp; {diff}",
+            "diff": diff,
             "description": f"{count} 个文件，新增 {additions} 行，删除 {deletions} 行",
         }
 

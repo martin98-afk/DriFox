@@ -955,8 +955,13 @@
     tools2.open = expanded.has(tools2.dataset.key);
     const last = line.toolEvents.at(-1), title = names[last.name] || last.name || "工具";
     const count = line.toolEvents.length;
-    const label = count > 1 ? count + " 次调用 · " + title : title;
-    tools2.append(el("summary", "工具记录 · " + label));
+    const failures = line.toolEvents.filter(e => failed.has(e.status)).length;
+    const pending = line.toolEvents.some(e => running.has(e.status));
+    const stopped = line.toolEvents.some(e => ["cancelled","aborted"].includes(e.status));
+    const complete = line.toolEvents.every(e => done.has(e.status));
+    const status = pending ? "进行中" : stopped ? "已停止" : failures ? failures + " 次失败" : complete ? "已完成" : "工具记录";
+    tools2.dataset.outcome = pending ? "running" : failures ? "failed" : complete ? "completed" : "";
+    tools2.append(el("summary", (count > 1 ? count + " 次调用 · " : "") + title + " · " + status));
     const list = el("div", "", "pi-tool-list");
     for (const [index, event] of line.toolEvents.entries()) {
       const info = describeTool(event), entry = el("details", "", "pi-tool-step"), summary = el("summary"), body = el("div", "", "pi-tool-body");
@@ -986,7 +991,20 @@
       raw.addEventListener("toggle", loadRaw);
       raw.open = expanded.has(raw.dataset.key);
       loadRaw();
-      body.append(raw);
+      if (event.previewId) {
+        const output = el("details", "", "pi-tool-raw");
+        output.append(el("summary", "查看本次返回内容"));
+        output.addEventListener("toggle", async () => {
+          if (!output.open || output.childElementCount > 1) return;
+          const pre = el("pre", "读取中…");
+          output.append(pre);
+          try {
+            const text = await window.pluginBridge.invoke("drifox.output", {id:event.previewId});
+            pre.textContent = text === null ? "临时记录已释放" : text || "（空结果）";
+          } catch (error) { pre.textContent = error.message; }
+        });
+        body.append(output);
+      } else body.append(raw);
       entry.append(summary, body);
       list.append(entry);
     }
@@ -4784,6 +4802,7 @@
 
   // upstream/themes.mjs
   var THEMES = {
+    drifox: { label: "跟随 DriFox" },
     deepseek: {
       label: "DeepSeek",
       light: { bg: "#fcfcfc", sidebar: "#f7f7f7", bubble: "#eeeeee", card: "#ffffff", text: "#141414", user: "#070707", userText: "#fcfcfc", accent: "#4d6bfe" },
@@ -5100,8 +5119,14 @@
         const current = getState().prefs || {};
         appearance.value = current.appearanceMode === "independent" ? current.appearance || "light" : "host";
       }));
-      const theme = choose("主题", Object.entries(THEMES).map(([id, t]) => [id, t.label]), prefs.theme || "deepseek", safe(async (theme2) => {
-        await savePrefs({ theme: theme2 });
+      const theme = choose("主题", Object.entries(THEMES).map(([id, t]) => [id, t.label]), prefs.theme || "drifox", safe(async (theme2) => {
+        if (theme2 === "drifox") {
+          await savePrefs({theme:theme2, appearanceMode:"host", accent:null});
+          appearance.value = "host";
+          for (const swatch of swatches.querySelectorAll("button"))
+            swatch.setAttribute("aria-pressed", String(swatch.classList.contains("bt-swatch-default")));
+          customLabel.dataset.on = "false";
+        } else await savePrefs({theme:theme2});
       }));
       const swatches = el("div", "", "bt-swatches"), colors = [["主题强调色", null], ...ACCENT_INKS.map((id) => [id === "charcoal" ? "黑色" : id, INKS[id][0]])];
       for (const [name, color2] of colors) {
@@ -5150,7 +5175,7 @@
       thinking.setAttribute("aria-label", "显示思考过程");
       thinking.checked = prefs.showThinking === true;
       thinking.onchange = () => savePrefs({ showThinking: thinking.checked });
-      body.append(section("外观", row("明暗模式", "统一在此设置浅色、深色或跟随客户端。", appearance), row("主题", "整个团队的配色。", theme), row("强调色", "私聊气泡跟随 Bot 颜色；选择黑色可关闭。群聊使用主题气泡。", swatches), row("消息布局", "平铺模式不显示 Bot 回复的气泡底色。", layout), row("气泡宽度", "随聊天窗口宽度变化。", widthControl("气泡宽度", "bubbleWidth", 80)), row("平铺正文宽度", "独立调节平铺模式正文的宽度。", widthControl("平铺正文宽度", "textWidth", 100)), row("显示思考过程", "只改变显示，不关闭模型的思考能力。", thinking)));
+      body.append(section("外观", row("明暗模式", "统一在此设置浅色、深色或跟随客户端。", appearance), row("主题", "跟随 DriFox 时，切换宿主主题会同步更新整个团队的配色。", theme), row("强调色", "默认使用主题强调色。跟随 DriFox 时，消息气泡也使用宿主配色。", swatches), row("消息布局", "平铺模式不显示 Bot 回复的气泡底色。", layout), row("气泡宽度", "随聊天窗口宽度变化。", widthControl("气泡宽度", "bubbleWidth", 80)), row("平铺正文宽度", "独立调节平铺模式正文的宽度。", widthControl("平铺正文宽度", "textWidth", 100)), row("显示思考过程", "只改变显示，不关闭模型的思考能力。", thinking)));
       body.append(section("工作经验", row("复盘经验", "在私聊中发起复盘，确认后保存为技能。复盘会调用当前模型。")));
       const shortcuts = el("details", "", "pi-shortcuts");
       shortcuts.append(el("summary", "键盘快捷键"));
@@ -5344,12 +5369,34 @@
 
   // features.mjs
   function applyPreferences(app, prefs = {}) {
-    const dark = app.hasAttribute("data-ds-dark-theme"), mode = (THEMES[prefs.theme] || THEMES.deepseek)[dark ? "dark" : "light"];
+    const dark = app.hasAttribute("data-ds-dark-theme"), key = dark ? "dark" : "light";
+    const native = !prefs.theme || prefs.theme === "drifox";
+    const mode = (native ? window.driTheme[key] : THEMES[prefs.theme]?.[key]) || THEMES.deepseek[key];
     const alpha = (color, n) => "rgba(" + [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16)).join(",") + "," + n + ")";
     const preset = ACCENT_INKS.map((id) => INKS[id]).find((pair) => pair[0].toLowerCase() === (prefs.accent || "").toLowerCase());
-    const accent = dark && preset ? preset[1] : prefs.accent || mode.accent;
+    const accent = dark && preset ? preset[1] : isHex(prefs.accent) ? prefs.accent : mode.accent;
+    const brightness = luminance(accent);
     const values = { "--bt-main": mode.bg, "--bt-sidebar": mode.sidebar, "--bt-bubble": mode.bubble, "--bt-card": mode.card, "--bt-ink": mode.text, "--bt-ink-2": alpha(mode.text, 0.6), "--bt-ink-3": alpha(mode.text, 0.36), "--bt-line": alpha(mode.text, 0.08), "--bt-line-2": alpha(mode.text, 0.15), "--bt-user": mode.user, "--bt-user-ink": mode.userText, "--bt-accent": accent };
-    Object.assign(values, { "--bt-hover": dark ? "rgba(160,160,160,.12)" : "rgba(119,119,119,.09)", "--bt-active": dark ? "rgba(160,160,160,.2)" : "rgba(119,119,119,.17)", "--bt-accent-ink": luminance(isHex(values["--bt-accent"]) ? values["--bt-accent"] : mode.accent) > 0.45 ? "#141414" : "#ffffff", "--bt-tag-bg": alpha(mode.text, dark ? 0.09 : 0.06), "--bt-tag-ink": alpha(mode.text, 0.58) });
+    Object.assign(values, { "--bt-hover": dark ? "rgba(160,160,160,.12)" : "rgba(119,119,119,.09)", "--bt-active": dark ? "rgba(160,160,160,.2)" : "rgba(119,119,119,.17)", "--bt-accent-ink": brightness > 0.179 ? "#000000" : "#ffffff", "--bt-tag-bg": alpha(mode.text, dark ? 0.09 : 0.06), "--bt-tag-ink": alpha(mode.text, 0.58) });
+    const backdrop = native && prefs.appearanceMode !== "independent" && key === window.driTheme.base;
+    const baseLight = luminance(mode.bg);
+    const contrast = (Math.max(brightness, baseLight) + .05) / (Math.min(brightness, baseLight) + .05);
+    Object.assign(values, {
+      "--dri-action-filter": brightness > .179 ? "brightness(0)" : "brightness(0) invert(1)",
+      "--dri-text": "color-mix(in srgb,var(--bt-accent) " + (contrast < 3 ? 36 : 72) + "%,var(--bt-ink))",
+      "--dri-canvas": backdrop && mode.chatArt ? "transparent" : mode.bg,
+      "--dri-list": backdrop && mode.sideArt ? "transparent" : mode.sidebar,
+      "--dri-glass": alpha(mode.card, dark ? .86 : .82),
+      "--dri-mist": alpha(mode.bg, dark ? .64 : .55),
+      "--dri-user": native ? mode.user : "color-mix(in srgb,var(--pi-user-bg,var(--bt-accent)) 11%,var(--bt-main))",
+      "--dri-user-ink": native ? mode.userText : mode.text,
+      "--dri-reply": native ? mode.bubble : "var(--dri-sheet)",
+      "--dri-reply-ink": mode.bubbleText || mode.text,
+      "--dri-input": mode.input || mode.card,
+      "--dri-input-ink": mode.inputText || mode.text,
+      "--dri-border": mode.border || values["--bt-line-2"],
+      "--bt-danger": mode.danger || (dark ? "#fa827a" : "#b72e32")
+    });
     // A style/attribute mutation on the app invalidates every descendant SVG in Servo.
     // Keep preference variables in a shadow stylesheet, separate from the element.
     if (!app._prefsStyle) {
@@ -5368,6 +5415,8 @@
     for (const [key, value] of Object.entries(values)) {
       if (app._prefsStyle.getPropertyValue(key).trim() !== value) app._prefsStyle.setProperty(key, value);
     }
+    const art = Boolean(backdrop && (window.driSide ? mode.sideArt : mode.chatArt));
+    if (app.hasAttribute("data-art") !== art) app.toggleAttribute("data-art",art);
     if (app.dataset.btMotion !== (prefs.motion || "normal")) app.dataset.btMotion = prefs.motion || "normal";
   }
   var button3 = (text, run2) => {
@@ -5438,7 +5487,7 @@
       };
       appearanceMode.onchange = syncAppearance;
       syncAppearance();
-      const theme = select(Object.entries(THEMES).map(([id, t]) => [id, t.label]), prefs.theme || "deepseek");
+      const theme = select(Object.entries(THEMES).map(([id, t]) => [id, t.label]), prefs.theme || "drifox");
       theme.setAttribute("aria-label", "主题");
       const color = input("", prefs.accent || "#4d6bfe");
       color.type = "color";
@@ -5703,9 +5752,11 @@
       info(view.coverage);
       body.append(button3("导出统计 JSON", () => download("DriFox-Bot-usage.json", JSON.stringify(view, null, 2), "application/json")));
     }
-    async function schedules(editing, botId) {
+    async function schedules(editing, botId, destination) {
       const token = show2("定时任务", { page: "schedules" });
-      info("需要 DriFox 保持运行、插件启用，并选中创建任务时的工作区。关闭期间不会连续补跑重复任务；派发中断时暂停并提示检查。");
+      info("打开 Bot 后，请保持 DriFox 运行。定时任务只发送任务文本，工具调用仍需审批。");
+      const editor = editing ? el("div", "", "dri-schedule-editor") : null;
+      if (editor) body.append(editor);
       const view = await call("team.schedules");
       if (token !== generation) return;
       const state = getState();
@@ -5738,7 +5789,7 @@
         body.append(card2);
       }
       if (!editing) {
-        const create = button3("新建定时任务", () => schedules("new", botId));
+        const create = button3("新建定时任务", () => schedules("new", botId, destination));
         create.className = "bt-soft bt-soft-sm";
         body.append(create);
         if (!view.tasks.length) {
@@ -5748,13 +5799,16 @@
         }
         return;
       }
-      body.append(el("h3", editing?.id ? "编辑任务" : "新建任务"));
+      editor.append(el("h3", editing?.id ? "编辑任务" : "新建任务"));
       const form = el("form", "", "feature-form"), name = input("任务名称", editing?.title), prompt = el("textarea");
       prompt.placeholder = "具体任务、输入、输出和验收要求";
       prompt.value = editing?.prompt || "";
       prompt.rows = 4;
       name.required = prompt.required = true;
-      const choices = [...state.bots.map((b) => ["bot:" + b.id, b.name]), ...state.rooms.map((r) => ["room:" + r.id, "群聊 · " + r.name])], target = select(choices, editing?.id ? editing.targetKind + ":" + editing.targetId : botId ? "bot:" + botId : choices[0]?.[0]);
+      const choices = [...state.bots.map((b) => ["bot:" + b.id, b.name]), ...state.rooms.map((r) => ["room:" + r.id, "群聊 · " + r.name])], target = select(choices,
+        editing?.id ? editing.targetKind + ":" + editing.targetId :
+        destination ? destination.kind + ":" + destination.id : botId ? "bot:" + botId : choices[0]?.[0]);
+      target.setAttribute("aria-label","定时任务接收者");
       const kind = select([["at", "指定时间"], ["every", "固定间隔"], ["daily", "每天"], ["weekly", "每周"]], editing?.when?.kind || "at");
       const when = el("div"), at = input("", editing?.when?.at ? localISO(new Date(editing.when.at)) : ""), time = input("", editing?.when?.time || "09:00"), minutes = input("", String(editing?.when?.minutes || 60)), zone = input("IANA 时区", editing?.when?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone);
       at.type = "datetime-local";
@@ -5785,7 +5839,7 @@
       const save = el("button", editing?.id ? "保存修改" : "创建任务", "soft-button");
       save.type = "submit";
       form.append(label4("名称", name), label4("发送给", target), label4("任务内容", prompt), label4("何时执行", kind), when, save);
-      body.append(form);
+      editor.append(form);
       form.onsubmit = async (event) => {
         event.preventDefault();
         save.disabled = true;
@@ -11099,7 +11153,7 @@
     const rows = new Map([...transcript.querySelectorAll("[data-line-id]")].map((node) => [node.dataset.lineId, node]));
     for (const line of lines) {
       const row3 = rows.get(line.id);
-      if (!row3) continue;
+      if (!row3 || row3.classList.contains("dri-system")) continue;
       const time = line.progress ? null : messageTime(line.at), duration = !line.progress && line.who !== "User" ? replyDuration(line.durationMs) : "";
       let meta = row3.querySelector(".pi-message-meta"), took = row3.querySelector(".pi-message-duration");
       if (time) {
@@ -11621,7 +11675,9 @@
       const label = (!tile && item.pinned ? "📌 " : "") + item.name;
       if (name.textContent !== label) name.textContent = label;
       const subtitle = row.querySelector(tile ? ".bt-chip" : ".bt-row-preview");
-      const text = tile ? (state.jobs.some(j => j.botId === item.id && j.status === "waiting") ? "待审批" : "管理员")
+      const pending = state.waiting?.includes(item.id);
+      row.toggleAttribute("data-review", !!pending);
+      const text = pending ? "待审批" : tile ? (workingJobs(state, {kind,id:item.id}).length ? "执行中" : "管理员")
         : preview(kind, item).replace(/\s+/g, " ").slice(0,100);
       if (subtitle.textContent !== text) subtitle.textContent = text;
       let dot = row.querySelector(".bt-unread");
@@ -11766,6 +11822,8 @@
       }
       window.driSelected?.(selected2);
       if (window.driSide) return;
+      window.driContext?.(item, state.waiting?.includes(item?.id) ? "等待工具审批" :
+        workingJobs(state, selected2).length ? "正在处理" : "");
       const news = memoryNotice.latest(item ? [item.id] : []);
       memoryTarget = news?.id || null;
       const titleLabel = news ? "记忆已更新，打开 " + item.name + " 的记忆" : "查看会话详情";
@@ -11806,6 +11864,8 @@
       outbox.reconcile(state);
       const lines = [...chatLines(selected2?.kind, item), ...outbox.lines(selected2)].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).map((line) => ({ ...line, text: readable(line.text), reaction: reactions.value(selected2, line) }));
       const questions = chatQuestions(), views = chatViews(), asides = chatAsides();
+      const emptyChat = !lines.length && !questions.length && !views.length && !asides.length;
+      window.driStart(emptyChat, item);
       const nextChat = JSON.stringify([selected2, lines, item?.planning, questions, views, asides, state.bots.map((b) => [b.id, b.name, b.avatar, b.color])]);
       const nextShape = JSON.stringify([selected2, lines.map(({ reaction, ...l }) => l.progress ? { ...l, text: null, thinking: Boolean(l.thinking) } : l), item?.planning, questions, views, asides, state.bots.map((b) => [b.id, b.name, b.avatar, b.color])]);
       const restoreSelection = nextChat !== chatKey && transcriptSelection === selected2?.kind + ":" + selected2?.id ? preserveTextSelection($("transcript")) : () => {
@@ -11863,9 +11923,10 @@
           const mentions = line.text?.includes("@") ? mentionSpans(line.text,state.bots).map(span => visuals(span.bot)) : [];
           return [visuals(author),mentions,line.assignedBotIds?.map(id=>visuals(bot(id)))];
         });
-        if (!lines.length && !questions.length && !views.length && !asides.length) {
+        if (emptyChat) {
           const empty = el("div", "", "empty-state");
-          empty.append(avatar(item?.role ? item : state.bots.find((b) => b.role === "Administrator"), 72), el("h1", item?.name || "Bot"), el("p", selected2?.kind === "room" ? "发送任务，让管理员分工给执行成员。也可以 @成员名 或 @all。" : "发送消息，开始与机器人协作。"));
+          empty.append(item?.members ? cluster(item, 40) : avatar(item, 44), el("h1", item?.name || "Bot"));
+          if (item?.roleLabel) empty.append(el("p",item.roleLabel));
           rows.append(empty);
         }
         if (lines.length) rows.time(el("div", new Date(lines[0].at).toLocaleString("zh-CN", {year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}), "bt-time-sep"));
@@ -11913,12 +11974,20 @@
             rows.add(line, wrap2);
             continue;
           }
+          if (line.who === "System" && !line.botId) {
+            const note = el("div", line.text, "dri-system");
+            note.dataset.lineId = line.id;
+            note.setAttribute("role","status");
+            rows.add(line, note);
+            continue;
+          }
           const wrap = el("div", "", "bt-group-msg"), author = bot(line.botId) || state.bots.find((b) => b.name === line.who);
           wrap.dataset.lineId = line.id;
           if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap.dataset.btEnter = "new";
           const nameLine = el("div", "", "bt-group-name");
           nameLine.style.color = inkTextOf(author);
-          nameLine.append(line.who + (line.coordinator ? " · 管理员" : ""));
+          nameLine.append(messageAvatar(author || (selected2?.kind === "bot" ? item : null)),
+            line.who + (line.coordinator ? " · 管理员" : ""));
           wrap.append(nameLine);
           const msg = el("div", "", "bt-msg-line");
           const bubble = el("div", "", "bt-bubble");
@@ -11926,7 +11995,7 @@
           })), true, selected2?.kind === "bot" && line.who === item.name ? 2e4 : 1500));
           const assigned = assignmentMarkup(line);
           if (assigned) bubble.append(assigned);
-          msg.append(messageAvatar(author || (selected2?.kind === "bot" ? item : null)), bubble);
+          msg.append(bubble);
           if (!line.progress) msg.append(messageActions(line.text, line));
           wrap.append(msg);
           if (line.thinking) {
@@ -13098,9 +13167,19 @@
         section2.append(summary, show2, review);
         moreMenu.append(section2);
       }
-      row4.append(react, reply, more, reactionBar, moreMenu);
+      const copyAction = el("button", "", "bt-tool");
+      copyAction.type = "button";
+      copyAction.title = "复制";
+      copyAction.setAttribute("aria-label","复制消息");
+      copyAction.append(actionIcon("CopyIcon"));
+      copyAction.onclick = copy2.onclick;
+      row4.append(copyAction, reply, react, more, reactionBar, moreMenu);
       react.onclick = () => {
         reactionBar.hidden = !reactionBar.hidden;
+        if (!reactionBar.hidden) {
+          const above = row4.getBoundingClientRect().top - $("chat").getBoundingClientRect().top;
+          reactionBar.toggleAttribute("data-below", above < reactionBar.offsetHeight + 10);
+        }
         moreMenu.hidden = true;
         react.setAttribute("aria-expanded", String(!reactionBar.hidden));
         more.setAttribute("aria-expanded", "false");
@@ -13109,6 +13188,14 @@
         moreMenu.hidden = !moreMenu.hidden;
         reactionBar.hidden = true;
         more.setAttribute("aria-expanded", String(!moreMenu.hidden));
+        if (!moreMenu.hidden) {
+          const chat = $("chat").getBoundingClientRect();
+          const box = row4.getBoundingClientRect();
+          const above = box.top - chat.top, below = chat.bottom - box.bottom;
+          const openAbove = below < moreMenu.scrollHeight + 10 && above > below;
+          moreMenu.toggleAttribute("data-above", openAbove);
+          moreMenu.style.maxHeight = Math.max(50, (openAbove ? above : below) - 10) + "px";
+        }
         react.setAttribute("aria-expanded", "false");
       };
       reply.onclick = () => insertQuote($("content"), text);
@@ -13214,7 +13301,7 @@
     filePicker.hidden = true;
     filePicker.setAttribute("data-pi-attachment-picker", "");
     app.append(filePicker);
-    $("attach").onclick = async () => {
+    $("attach").onclick = async (event, prompt) => {
       setPlus(false);
       const target = selected2;
       try {
@@ -13222,7 +13309,12 @@
         if (target !== selected2 || !picked.length) return;
         checkAttachmentBatch(attachmentsDraft, picked);
         attachmentsDraft.push(...picked);
+        if (prompt && !$("content").value.trim()) {
+          $("content").value = prompt;
+          $("content").dispatchEvent(new Event("input",{bubbles:true}));
+        }
         renderDraft();
+        $("content").focus();
       } catch (error) { notice(error.message); }
     };
     $("content").required = false;
@@ -13237,8 +13329,11 @@
     } });
     $("schedule").onclick = () => {
       setPlus(false);
-      features.schedules().catch(() => {
-      });
+      const prompt = $("content").value.trim();
+      const fromDraft = prompt && !/^\/(?:btw|side)(?:\s|$)/i.test(prompt) &&
+        !attachmentsDraft.length && !referencesDraft.length;
+      const task = fromDraft ? {prompt, title:prompt.split(/\r?\n/)[0].slice(0,40)} : null;
+      features.schedules(task, void 0, selected2).catch(error => notice(error.message));
     };
     function renderDraft() {
       const box2 = $("attachments-draft");
@@ -13298,6 +13393,7 @@
       updateChatColors();
       render();
     } });
+    window.driRecolor = () => applyPreferences(app, state.prefs);
     const stopTheme = followHostTheme({ app, invoke, getPreferences: () => state.prefs, savePreferences: (input3) => preferenceSaver.choose(input3), onChange: () => {
       applyPreferences(app, state.prefs);
       updateChatColors();

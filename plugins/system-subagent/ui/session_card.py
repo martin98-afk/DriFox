@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""子智能体会话卡（插件侧实现，full 容器浮动卡）
+"""子智能体会话卡（插件侧实现，右侧工作台）
 
 原 ``app/widgets/cards/settings/sub_agent_session_card.py``：自系统的 TOP 覆盖层
-迁到插件浮动卡槽位（``container="full"``），行为不变，覆盖对话区展示单个子智能体
-的完整运行日志（左导览 + 右消息流，运行中按 logs_provider 轮询刷新）。
+迁到插件浮动卡槽位（右侧工作台），展示单个子智能体
+的完整运行日志（运行中按 logs_provider 轮询刷新）。
 
 宿主差异点：
 - 关闭走 ``closed`` 信号 → 注册表隐藏卡片（不再由 GlobalCardController 接管）；
@@ -16,12 +16,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QSizePolicy, QWidget
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton
 
 from app.utils.design_tokens import Colors, scale_font_size
-from app.plugins.sdk import WebView
-from app.utils.utils import get_font_family_css, get_icon, get_unified_font
+from app.plugins.sdk import ElidedLabel, WebView, is_light_theme, qcolor_from_token
+from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
 
 try:
@@ -149,8 +149,8 @@ LOG_TYPE_LABELS = {
 # 终态里属于「失败」的 DB status
 _ACTIVE_STATUSES = {"running", "paused", "stopping"}
 _STATUS_LABELS = {
-    "running": "⏳ 执行中",
-    "finished": "✅ 已完成",
+    "running": "执行中",
+    "finished": "已完成",
     "paused": "已暂停",
     "stopping": "正在停止",
     "cancelled": "已停止",
@@ -197,7 +197,7 @@ def _current_facade():
 
 
 class SubAgentSessionCard(BaseSettingsCard):
-    """内嵌子智能体会话卡片 - 左侧导览栏 + 右侧详细消息布局"""
+    """内嵌子智能体会话卡片 - 消息滚动区和底部操作框"""
 
     def __init__(self, parent=None):
         super().__init__("子代理会话", "", parent=parent)
@@ -233,15 +233,44 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 默认会居中尺寸不足的内容，短日志因此会被推到视口中部。
         self.scroll_area.setAlignment(Qt.AlignTop)
 
-        # ── 摘要信息栏 ──
-        summary_bar = self._build_summary_bar()
-        self.content_layout.addWidget(summary_bar)
+        self.layout().setContentsMargins(10, 8, 10, 7)
+        self._header_layout.setContentsMargins(5, 0, 0, 0)
+        self._header_layout.setSpacing(8)
+        self.title_label.setMinimumWidth(1)
+        self.content_layout.setAlignment(Qt.AlignTop)
+        self._summary_bar = self._build_summary_bar()
+        self.layout().insertWidget(self.layout().indexOf(self.scroll_area), self._summary_bar)
+        self._assignment = QFrame(self.content_widget)
+        self._assignment.setObjectName("assignment")
+        assignment = QHBoxLayout(self._assignment)
+        assignment.setContentsMargins(10, 7, 8, 7)
+        self._brief = ElidedLabel("", self._assignment, elide_mode=Qt.ElideRight)
+        self._brief.setTextFormat(Qt.PlainText)
+        self._full_task = QLabel(self._assignment)
+        self._full_task.setTextFormat(Qt.PlainText)
+        self._full_task.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._full_task.setWordWrap(True)
+        self._full_task.setMinimumWidth(1)
+        self._full_task.hide()
+        self._read_task = QPushButton("全文", self._assignment)
+        self._read_task.setCheckable(True)
+        self._read_task.setCursor(Qt.PointingHandCursor)
+        self._read_task.toggled.connect(self._show_full_task)
+        assignment.addWidget(self._brief, 1)
+        assignment.addWidget(self._full_task, 1)
+        assignment.addWidget(self._read_task, 0, Qt.AlignTop)
+        self._assignment.hide()
+        self.content_layout.addWidget(self._assignment)
 
-        self._thread_controls = QWidget(self)
+        # 操作区与消息滚动区平级，行数、滚动、切换动作均不会挪动底边。
+        self._thread_controls = QFrame(self)
+        self._thread_controls.setObjectName("threadComposer")
+        self._thread_controls.setMinimumHeight(104)
         self._thread_controls.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._thread_controls.setFixedHeight(44)
-        layout = QHBoxLayout(self._thread_controls)
-        layout.setContentsMargins(0, 6, 0, 6)
+        composer = QVBoxLayout(self._thread_controls)
+        composer.setContentsMargins(10, 7, 10, 9)
+        composer.setSpacing(7)
+        layout = QHBoxLayout()
         layout.setSpacing(8)
         self._action = ComboBox(self._thread_controls)
         for label, action in (
@@ -259,22 +288,47 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._action.currentIndexChanged.connect(self._update_input)
         self._message.returnPressed.connect(self._control_thread)
         apply_button = PrimaryPushButton("执行", self._thread_controls)
+        self._apply_button = apply_button
         apply_button.clicked.connect(self._control_thread)
+        self._message.setAccessibleName("给子代理的消息")
+        self._action.setAccessibleName("子代理操作")
+        self._action.setMinimumWidth(110)
+        self._action.setFixedHeight(30)
+        apply_button.setFixedSize(58, 31)
+        self._message.setMinimumWidth(0)
+        composer.addWidget(self._message)
+        composer.addStretch()
+        composer.addLayout(layout)
         layout.addWidget(self._action)
-        layout.addWidget(self._message, 1)
+        layout.addStretch()
         layout.addWidget(apply_button)
         self._thread_feedback = QLabel()
         self._thread_feedback.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._thread_feedback.setWordWrap(True)
-        self.content_layout.addWidget(self._thread_controls)
-        self.content_layout.addWidget(self._thread_feedback)
+        self._thread_feedback.setTextFormat(Qt.PlainText)
+        self.layout().addWidget(self._thread_feedback)
+        self.layout().addWidget(self._thread_controls)
+        self._style_session()
         self._thread_controls.hide()
         self._thread_feedback.hide()
 
         # ── 日志内容 WebView：懒创建（首次 load 时 _ensure_web_view）──
 
+    def _show_full_task(self, expanded):
+        self._read_task.setText("收起" if expanded else "全文")
+        self._brief.setVisible(not expanded)
+        self._full_task.setVisible(expanded)
+
     def _update_input(self):
-        self._message.setEnabled(self._action.currentData() in {"send", "fork", "answer"})
+        action = self._action.currentData()
+        self._message.setEnabled(action in {"send", "fork", "answer"})
+        self._message.setPlaceholderText(
+            {
+                "send": "给子代理的消息",
+                "fork": "从当前轮次开始新分支",
+                "answer": "输入答复，执行时选择问题",
+            }.get(action, f"对当前子代理执行「{self._action.currentText()}」")
+        )
 
     def _control_thread(self):
         facade, session_id = _current_facade()
@@ -532,6 +586,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 重置状态（卡片复用：可能切换到另一个任务）
         self._stop_polling()
         self._task_id = task_id
+        self._read_task.setChecked(False)
         facade, self._bound_session_id = _current_facade()
         store = getattr(facade, "thread_store", None)
         try:
@@ -587,6 +642,10 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._thread_feedback.hide()
         self._logs = []
         self._summary = {}
+        self._assignment.hide()
+        self._summary_bar.hide()
+        self.set_title_text("子代理会话")
+        self._message.clear()
         self._logs_provider = None
         self._last_log_count = 0
         self._result_appended = False
@@ -689,8 +748,10 @@ class SubAgentSessionCard(BaseSettingsCard):
                 return
 
             logs = data.get("logs", [])
-            summary = data.get("summary", {})
+            summary = dict(data.get("summary") or {})
             status = data.get("status", summary.get("status", "running"))
+            summary["status"] = status
+            summary.setdefault("task_description", self._summary.get("task_description", ""))
             facade, _ = _current_facade()
             logs = self._merge_thread_logs(facade, self._bound_session_id, self._thread_id, logs)
 
@@ -785,86 +846,93 @@ class SubAgentSessionCard(BaseSettingsCard):
         QTimer.singleShot(100, _scroll)
 
     def _update_summary_bar(self):
-        """更新摘要栏的状态显示（任务结束时刷新）"""
-        # 在 Qt Widget 层面更新摘要栏中的状态标签
-        if not hasattr(self, "_status_lbl"):
-            return
-        status = self._summary.get("status", "finished")
-        status_text = _STATUS_LABELS.get(status, status)
-        self._status_lbl.setText(status_text)
+        self._summary_bar.show()
+        status = self._summary.get("status", "running" if self._logs_provider else "finished")
+        self._status_lbl.setText(_STATUS_LABELS.get(status, status))
+        self._status_lbl.setProperty("state", status)
+        model = self._summary.get("model_name", "")
+        self._model_lbl.setText(str(model or ""))
+        self._model_lbl.setToolTip("")
+        self._model_lbl.setVisible(bool(model))
+        self._style_status()
+        count = self._summary.get("tool_call_count", 0)
+        self._tool_count_lbl.setText(f"{count} 次工具调用")
+        mins, secs = divmod(int(self._summary.get("elapsed_seconds") or 0), 60)
+        self._elapsed_lbl.setText(f"{mins:02d}:{secs:02d}")
+        desc = str(self._summary.get("task_description") or "").strip()
+        if desc != self._full_task.text():
+            self._brief.setText(" ".join(desc.splitlines()))
+            self._brief.setToolTip("")
+            self._full_task.setText(desc)
+        self._assignment.setVisible(bool(desc))
 
-        # 更新工具调用次数
-        tool_count = self._summary.get("tool_call_count", 0)
-        if hasattr(self, "_tool_count_lbl"):
-            self._tool_count_lbl.setText(f"🔧 {tool_count} 次工具调用")
-
-        # 更新耗时
-        elapsed = self._summary.get("elapsed_seconds", 0)
-        mins = elapsed // 60
-        secs = elapsed % 60
-        if hasattr(self, "_elapsed_lbl"):
-            self._elapsed_lbl.setText(f"⏱ {mins:02d}:{secs:02d}")
-
-    # ───────────────────────────────────────────────────────────
-    # UI 构建
-    # ───────────────────────────────────────────────────────────
-
-    def _build_summary_bar(self) -> QWidget:
-        """构建摘要信息栏"""
+    def _build_summary_bar(self) -> QFrame:
         bar = QFrame(self)
         bar.setObjectName("SessionSummary")
-        bar.setAutoFillBackground(True)
-        bar.setFixedHeight(44)
         bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        Colors.refresh()
-        bar.setStyleSheet(f"""
-            #SessionSummary {{
-                background-color: {Colors.CONTENT_BG};
-                border-bottom: 1px solid {Colors.REALTIME_BORDER};
-            }}
-        """)
-
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(16, 6, 16, 6)
-        layout.setSpacing(16)
-
-        # 状态（存引用供 _update_summary_bar 实时更新）
-        status = self._summary.get("status", "finished")
-        status_text = _STATUS_LABELS.get(status, status)
-        self._status_lbl = QLabel(status_text, bar)
-        self._status_lbl.setFont(get_unified_font(9))
-        self._status_lbl.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
+        layout.setContentsMargins(6, 2, 6, 9)
+        layout.setSpacing(14)
+        self._status_lbl = QLabel(bar)
+        self._tool_count_lbl = QLabel(bar)
+        self._elapsed_lbl = QLabel(bar)
         layout.addWidget(self._status_lbl)
-
-        # 工具调用次数
-        tool_count = self._summary.get("tool_call_count", 0)
-        self._tool_count_lbl = QLabel(f"🔧 {tool_count} 次工具调用", bar)
-        self._tool_count_lbl.setFont(get_unified_font(9))
-        self._tool_count_lbl.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
         layout.addWidget(self._tool_count_lbl)
-
-        # 耗时
-        elapsed = self._summary.get("elapsed_seconds", 0)
-        mins = elapsed // 60
-        secs = elapsed % 60
-        self._elapsed_lbl = QLabel(f"⏱ {mins:02d}:{secs:02d}", bar)
-        self._elapsed_lbl.setFont(get_unified_font(9))
-        self._elapsed_lbl.setStyleSheet(f"color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;")
+        self._model_lbl = ElidedLabel("", bar, elide_mode=Qt.ElideLeft)
+        layout.addWidget(self._model_lbl, 1)
         layout.addWidget(self._elapsed_lbl)
-
-        # 任务描述
-        desc = self._summary.get("task_description", "")
-        if desc:
-            if len(desc) > 40:
-                desc = desc[:40] + "..."
-            desc_lbl = QLabel(f"📋 {desc}", bar)
-            desc_lbl.setFont(get_unified_font(9))
-            desc_lbl.setStyleSheet(f"color: {Colors.TEXT_MUTED}; background: transparent;")
-            layout.addWidget(desc_lbl, 1)
-
-        layout.addStretch()
-
+        bar.hide()
         return bar
+
+    def _style_status(self):
+        status = self._status_lbl.property("state")
+        color = Colors.TEXT_ACCENT if status in _ACTIVE_STATUSES else Colors.REALTIME_TEXT_SECONDARY
+        if status in _FAILED_STATUSES:
+            color = Colors.SYNTAX_ERROR
+        style = f"color: {color}; font-weight: 500;"
+        if self._status_lbl.styleSheet() != style:
+            self._status_lbl.setStyleSheet(style)
+
+    def _style_session(self):
+        self.title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-weight: 600;")
+        secondary = f"color: {Colors.REALTIME_TEXT_SECONDARY}; font-size: {scale_font_size(11)}px;"
+        self._summary_bar.setStyleSheet(f"""
+            QFrame#SessionSummary {{ border: none; border-bottom: 1px solid {Colors.BORDER}; }}
+            QLabel {{ {secondary} background: transparent; border: none; }}
+        """)
+        self._style_status()
+        self._assignment.setStyleSheet(f"""
+            QFrame#assignment {{ background: {Colors.HOVER_BG}; border-radius: 9px; }}
+            QLabel {{ background: transparent; color: {Colors.TEXT_PRIMARY}; font-size: {scale_font_size(12)}px; }}
+            QPushButton {{ {secondary} background: transparent; padding: 2px 3px; border: none; }}
+            QPushButton:hover, QPushButton:focus {{ color: {Colors.TEXT_ACCENT}; }}
+        """)
+        surface = qcolor_from_token(Colors.INPUT_BG_START if is_light_theme() else Colors.INPUT_BG_END).name()
+        self._thread_controls.setStyleSheet(f"""
+            QFrame#threadComposer {{ background: {surface}; border: 1px solid {Colors.INPUT_BORDER};
+                                    border-radius: 18px; }}
+        """)
+        self._action.setStyleSheet(f"""
+            QPushButton {{ text-align: left; padding: 0 24px 0 10px; color: {Colors.TEXT_PRIMARY};
+                font-size: {scale_font_size(11)}px; border-radius: 9px;
+                background: {Colors.HOVER_BG}; border: 1px solid {Colors.BORDER}; }}
+            QPushButton:hover, QPushButton:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
+        """)
+        self._apply_button.setStyleSheet(f"""
+            QPushButton {{ background: {Colors.TEXT_PRIMARY}; color: {surface}; border: none;
+                font-size: {scale_font_size(12)}px; font-weight: 500; border-radius: 14px; }}
+            QPushButton:hover, QPushButton:focus {{ background: {Colors.TEXT_ACCENT}; }}
+        """)
+        self._message.setStyleSheet(f"""
+            QLineEdit {{ background: transparent; border: none; padding: 2px 4px; color: {Colors.TEXT_PRIMARY};
+                         font-size: {scale_font_size(13)}px; }}
+        """)
+        self._thread_feedback.setStyleSheet(f"{secondary} padding: 4px;")
+
+    def refresh_style(self):
+        super().refresh_style()
+        if hasattr(self, "_thread_feedback"):
+            self._style_session()
 
     # ───────────────────────────────────────────────────────────
     # 日志渲染
@@ -925,7 +993,7 @@ class SubAgentSessionCard(BaseSettingsCard):
 </html>"""
 
     def _build_html(self) -> str:
-        """构建完整的日志 HTML — 左侧导览栏 + 右侧详细消息布局"""
+        """构建完整的日志 HTML — 消息滚动区和底部操作框"""
         Colors.refresh()
 
         task_desc = self._summary.get("task_description", "")

@@ -1,5 +1,5 @@
 // DriFox's two WebViews share one Python controller. Keep PI's renderer and drafts local.
-document.documentElement.dataset.theme = window.driTheme;
+document.documentElement.dataset.theme = window.driTheme.base;
 window.driCopy = text => window.pluginBridge.invoke("drifox.copy", {text});
 if (!window.FontFace) window.FontFace = class { load() { return Promise.resolve(this); } };
 try { localStorage.getItem("test"); } catch {
@@ -22,7 +22,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     ".pi-bot-app[data-dri] .notice{left:12px;max-width:calc(100% - 24px)}",
     side ? ".conversation{display:none!important}.pi-bot-app[data-dri]>.sidebar{grid-column:1!important;min-width:0!important;width:100%!important;border-right:0;transform:none!important}.bt-account-menu{max-width:calc(100vw - 12px)}" :
       ".sidebar{display:none!important}.pi-bot-app[data-dri]>.conversation{grid-column:1!important;min-width:0!important;width:100%!important}",
-    "#dri-tools{width:auto;padding:0 10px;font-size:13px}#dri-tools[data-review]{background:var(--bt-accent,#4d6bfe);color:white}",
+    "#dri-tools{width:auto;padding:0 10px;font-size:13px}#dri-tools[data-review]{background:var(--bt-accent);color:var(--bt-accent-ink)}",
     ".dri-dialog{border:none;border-radius:20px;padding:24px;min-width:280px;max-width:min(420px,90vw);background:var(--bt-main);color:var(--bt-ink);box-shadow:0 8px 48px #0002}",
     ".dri-dialog label{display:flex;gap:8px;align-items:center;margin:14px 0}.dri-dialog p{color:var(--bt-ink-2);font-size:13px}",
     ".dri-dialog footer{display:flex;gap:8px;justify-content:flex-end;margin-top:24px}"
@@ -35,7 +35,10 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   const on = (name, handler) => window.pluginBridge.on(name, handler);
   on("visible", value => window.driVisible = value);
   on("theme", value => {
-    if (document.documentElement.dataset.theme !== value) document.documentElement.dataset.theme = value;
+    window.driTheme = value;
+    if (document.documentElement.dataset.theme !== value.base) document.documentElement.dataset.theme = value.base;
+    // 同为浅色或深色时不会触发 data-theme 的观察器。
+    window.driRecolor?.();
   });
   on("error", notice);
   let revealFrame;
@@ -298,6 +301,12 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   function asideMode() {
     const active = /^\/(?:btw|side)(?:\s|$)/i.test(byId("content").value);
     aside.textContent = active ? "退出侧问" : "侧问";
+    const clock = byId("dri-schedule");
+    if (clock) {
+      const scheduleDraft = !active && byId("content").value.trim() && byId("attachments-draft").hidden;
+      clock.title = scheduleDraft ? "把这段草稿设为定时任务" : "查看和新建定时任务";
+      clock.setAttribute("aria-label", clock.title);
+    }
     aside.setAttribute("aria-pressed", String(active));
   }
   aside.onclick = () => {
@@ -309,6 +318,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     input.setSelectionRange(input.value.length,input.value.length);
   };
   byId("submit").before(aside);
+  installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, notice});
   window.driAsideMode = asideMode;
   asideMode();
   tools.onclick = async () => {
@@ -340,12 +350,19 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   async function configure(bot, roomId) {
     try {
       const id = bot.id;
-      const {tools:names, hostTools, workspace} = await invoke("drifox.tools", {id, roomId});
+      const {tools:names, hostTools, workspace, explicitFolder, modelName} = await invoke("drifox.tools", {id, roomId});
       const dlg = document.createElement("dialog");
       dlg.className = "dri-dialog";
-      dlg.innerHTML = "<header><strong></strong><p>本机操作、联网和 MCP 调用须逐次确认。更改在下一轮生效。</p><p></p></header><div class='dri-options'></div>";
+      dlg.innerHTML = "<header><strong></strong><p></p><p></p></header><div class='dri-options'></div>";
       dlg.querySelector("strong").textContent = bot.name + " · 工具";
-      dlg.querySelector("p:last-child").textContent = "工作目录　" + workspace;
+      dlg.querySelector("p").textContent = modelName ? "当前模型　" + modelName : "请先在智能体设置中选择可用的聊天模型";
+      const directory = dlg.querySelector("p:last-child");
+      directory.textContent = "起始目录　" + workspace;
+      directory.title = workspace;
+      directory.className = "dri-directory";
+      const scope = document.createElement("p");
+      scope.textContent = "本机、联网和 MCP 调用逐次确认。宿主文件工具和终端可访问目录外的路径，受系统权限限制。";
+      dlg.querySelector("header").append(scope);
       const options = dlg.querySelector(".dri-options");
       function category(title) {
         const heading = document.createElement("h3");
@@ -374,11 +391,35 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       if (!local.length) category("没有可用的宿主工具，请检查系统插件与工具权限");
       category("Bot 交互");
       const questions = option("向我提问和收集表单", bot.questions);
-      const files = option("额外启用目录内文件工具（需指定工作目录）", bot.files);
+      const files = option(explicitFolder ? "额外启用仅限指定目录的文件工具" : "目录内文件工具（请先设置工作文件夹）", bot.files);
+      files.disabled = !explicitFolder;
       category(names.length ? "MCP" : "MCP · 暂无已连接的工具");
       const boxes = names.map(name => option(name, bot.mcp?.includes(name)));
+      const all = [...local, questions, files, ...boxes];
+      const saved = all.map(box => box.checked);
+      const shortcuts = document.createElement("div");
+      shortcuts.className = "dri-presets";
+      const counter = document.createElement("span");
+      const count = () => {
+        counter.textContent = "已选 " + all.filter(box => box.checked && !box.disabled).length + " 项";
+      };
+      shortcuts.append(counter);
+      const read = new Set(["read","list","glob","grep","scan_repo"]);
+      for (const [label, match] of [
+        ["仅文件读取", box => read.has(box.name)], ["全不选", () => false], ["还原", (_, i) => saved[i]]
+      ]) {
+        const preset = document.createElement("button");
+        preset.className = "dri-action";
+        preset.textContent = label;
+        preset.onclick = () => { all.forEach((box,i) => { box.checked = match(box,i); }); count(); };
+        shortcuts.append(preset);
+      }
+      options.before(shortcuts);
+      options.onchange = count;
+      count();
       const footer = document.createElement("footer");
       footer.innerHTML = '<button class="bt-soft">取消</button><button class="bt-soft">保存</button>';
+      footer.dataset.hint = "仅此成员 · 下一轮生效";
       footer.firstChild.onclick = () => dlg.close();
       footer.lastChild.onclick = async () => {
         try {

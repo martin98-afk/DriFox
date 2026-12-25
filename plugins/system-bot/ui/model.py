@@ -34,6 +34,10 @@ def resolve(bot):
     return config
 
 
+class ToolFailure(str):
+    """区分实际错误和恰好以错误文案开头的文件内容。"""
+
+
 class Stopped(Exception):
     pass
 
@@ -175,21 +179,21 @@ def workspace_path(folder, name):
 
 def execute(name, args, tools, folder, ask, token):
     if name not in {s["function"]["name"] for s in tools} or not isinstance(args, dict):
-        return "工具未授权或参数错误"
+        return ToolFailure("工具未授权或参数错误")
     if name == "ask_user":
-        return ask(name, str(args["question"])) or "用户未回答"
+        return ask(name, str(args["question"])) or ToolFailure("用户未回答")
     if name == "ask_form":
         labels = list(dict.fromkeys(s.strip() for s in str(args["labels"]).splitlines() if s.strip()))
         if not 1 <= len(labels) <= 6:
             raise ValueError("请输入一到六个字段")
         fields = [dict(id=f"f{i}", label=label) for i, label in enumerate(labels)]
         card = dict(title=str(args["title"]), view=dict(type="form", id="reply", fields=fields))
-        return ask(name, card) or "用户未回答"
+        return ask(name, card) or ToolFailure("用户未回答")
     if name in ("list_files", "read_file", "create_file"):
         path = workspace_path(folder, args["path"])
         content = args.get("text", "")
         if not ask(name, f"{path}\n\n{content}"):
-            return "用户已拒绝"
+            return ToolFailure("用户已拒绝")
         token.check()
         if workspace_path(folder, args["path"]) != path:
             raise ValueError("路径发生变化")
@@ -197,7 +201,7 @@ def execute(name, args, tools, folder, ask, token):
             return "\n".join(sorted(p.name for p in path.iterdir()))
         if name == "read_file":
             if not path.is_file() or path.stat().st_size > 1024**2:
-                return "只能读取不超过 1 MB 的普通文本文件"
+                return ToolFailure("只能读取不超过 1 MB 的普通文本文件")
             return path.read_text(encoding="utf-8")
         with path.open("xb") as file:
             file.write(content.encode())
@@ -207,10 +211,10 @@ def execute(name, args, tools, folder, ask, token):
     manager = MCPClientManager.get_instance()
     bound = manager.nested_target(name)
     if not bound or not ask(name, json.dumps(args, ensure_ascii=False, indent=2)):
-        return "工具已断开或用户拒绝"
+        return ToolFailure("工具已断开或用户拒绝")
     token.check()
     result = manager.call_tool_sync(name, args, expected=bound[1])
-    return str(result.content if result.success else result.error)
+    return str(result.content) if result.success else ToolFailure(result.error or "MCP 调用失败")
 
 
 class Calls:

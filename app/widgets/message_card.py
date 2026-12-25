@@ -120,7 +120,7 @@ from app.widgets.elided_label import _ElidedLabel
 from app.widgets.flow_layout import FlowLayout
 from app.widgets.height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
 from app.widgets.height_commit_batch import write_viewer_height
-from app.widgets.inline_disclosure import InlinePanelSection
+from app.widgets.inline_disclosure import DisclosureMotion, InlinePanelSection
 from app.widgets.message_footer import FooterActions, footer_font_size
 from app.widgets.modules.identity_header import _qcolor
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
@@ -645,6 +645,7 @@ class MessageCard(SimpleCardWidget):
         # UIPluginRegistry.register_card_inline_panel，挂载顺序按注册 order）
         self._inline_panels: Dict[str, QWidget] = {}
         self._inline_panel_host = None
+        self._reply_panels = None
         self._inline_panel_height_cache: Dict[str, int] = {}
         self._retry_error_type = ""  # 重试错误类型
         self._retry_attempt = 0  # 当前重试次数
@@ -1024,6 +1025,8 @@ class MessageCard(SimpleCardWidget):
                 self._welcome_indicator_ctl.indicator.update()
             except RuntimeError:
                 self._welcome_indicator_ctl = None
+        if self._reply_panels is not None:
+            self._reply_panels.refresh_style()
         # 自定义面板可不实现 refresh_style。可见面板按主题版本刷新，隐藏面板显示时补刷。
         for panel_id, panel in list(self._inline_panels.items()):
             try:
@@ -6565,6 +6568,8 @@ class MessageCard(SimpleCardWidget):
         panel = self._inline_panels.get(panel_id)
         if panel is not None:
             host = self._inline_panel_host
+            if self._reply_panels is not None and panel_id in self._reply_panels.pages:
+                return self.get_inline_panel(panel_id)
             if host is not None and host.indexOf(panel) < 0:
                 self._insert_inline_panel(host, panel, (panel.property("inlinePanelOrder"), panel_id))
             return self.get_inline_panel(panel_id)
@@ -6591,7 +6596,12 @@ class MessageCard(SimpleCardWidget):
             return None
         height_signal = getattr(panel, "heightChanged", None)
         if height_signal is not None and hasattr(height_signal, "connect"):
-            height_signal.connect(lambda *_, _pid=panel_id: self._on_inline_panel_height_changed(_pid))
+            motions = panel.findChildren(DisclosureMotion)
+            for motion in motions:
+                motion.toggleRequested.connect(self.groupToggleRequested)
+            height_signal.connect(
+                lambda *_: self._on_inline_panel_height_changed(panel_id, toggling=any(m.toggling for m in motions))
+            )
         # 图片单击 → 内置预览（与正文图片同一通道；面板可选提供该信号）
         preview_signal = getattr(content, "previewImageRequested", None)
         if preview_signal is not None and hasattr(preview_signal, "connect"):
@@ -6601,7 +6611,34 @@ class MessageCard(SimpleCardWidget):
             self._insert_inline_panel(bubble_lay, panel, (info.order, panel_id))
             self._inline_panel_host = bubble_lay
         self._inline_panels[panel_id] = panel
+        if bubble_lay is not None and callable(getattr(panel, "inline_tab", None)):
+            self._group_reply_panels()
         return content
+
+    def _group_reply_panels(self):
+        """第二个兼容面板抵达时才合并，独立面板沿用原有标题和开合行为。"""
+        from app.widgets.reply_panels import ReplyPanels
+
+        members = {
+            k: p
+            for k, p in self._inline_panels.items()
+            if callable(getattr(p, "inline_tab", None)) and callable(getattr(p, "set_tabbed", None))
+        }
+        if len(members) < 2:
+            return
+        group = self._reply_panels
+        if group is None:
+            group = self._reply_panels = ReplyPanels(self._assistant_bubble)
+            group.toggleRequested.connect(self.groupToggleRequested)
+            group.heightChanged.connect(lambda: self._on_inline_panel_height_changed("", toggling=True))
+            self._inline_panel_host.addWidget(group)
+        for key, panel in members.items():
+            if key not in group.pages:
+                self._inline_panel_height_cache[""] = self._inline_panel_height_cache.get(
+                    "", 0
+                ) + self._inline_panel_height_cache.pop(key, 0)
+                group.add(key, panel)
+        self._on_inline_panel_height_changed("", toggling=True)
 
     def get_inline_panel(self, panel_id: str):
         """取本卡已创建的内嵌面板（未创建返回 None，不触发创建）。"""
@@ -6616,7 +6653,9 @@ class MessageCard(SimpleCardWidget):
             return
         host = self._inline_panel_host
         try:
-            if host is not None:
+            if self._reply_panels is not None and panel_id in self._reply_panels.pages:
+                self._reply_panels.remove(panel_id)
+            elif host is not None:
                 host.removeWidget(panel)
         except RuntimeError:
             pass
@@ -6626,7 +6665,7 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             pass
 
-    def _on_inline_panel_height_changed(self, panel_id: str):
+    def _on_inline_panel_height_changed(self, panel_id: str, *, toggling: bool = False):
         """内嵌面板高度变化：按实际占高差上报锚定补偿
 
         取 ``max(sizeHint, height)`` 而非单取其一：面板刚重建/折叠切换时内部
@@ -6635,10 +6674,28 @@ class MessageCard(SimpleCardWidget):
         下一拍布局收敛再缩回；2026-10-09 真机事故）。布局未跟上的那拍取大者，
         收敛后两者相等退化为精确值。
         """
-        panel = self._inline_panels.get(panel_id)
+        group = self._reply_panels
+        if group is not None and (not panel_id or panel_id in group.pages):
+            if group.syncing:
+                return
+            if panel_id:
+                group.sync()
+            panel_id, panel = "", group
+        else:
+            panel = self._inline_panels.get(panel_id)
         if panel is None:
             return
         try:
+            if toggling and panel.isVisible() and (batch := self._resolve_height_batch()) is not None:
+                # 收起首帧的 height 仍是旧值，按增量记账会漏掉该帧。先让布局和
+                # 滚动条一起落定，再记录实高，避免外层重复补偿。
+                previous = self._inline_panel_height_cache.get(panel_id, 0)
+                batch.flush(panel=panel)
+                self._inline_panel_height_cache[panel_id] = panel.height()
+                if panel.height() != previous:
+                    self._last_height_delta = 0
+                    self.heightChanged.emit(self.height())
+                return
             if not panel.isVisible():
                 cur = 0
             else:
@@ -7298,6 +7355,7 @@ class MessageCard(SimpleCardWidget):
         # 故这里只断引用，不调 deleteLater（避免与卡的销毁链双删）。
         self._inline_panels.clear()
         self._inline_panel_host = None
+        self._reply_panels = None
 
     def closeEvent(self, e):
         self.cleanup()

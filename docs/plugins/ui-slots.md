@@ -121,6 +121,10 @@ def register_ui(registry):
        # 宿主侧：MessageCard.ensure_inline_panel / get_inline_panel / remove_inline_panel
        # 取用：registry.attach_card_inline_panel(panel_id, main_widget=mw) → 实例
        #        registry.detach_card_inline_panel(panel_id)（卸载路径，按窗口分桶）
+       # 可选：自绘标题的面板实现 inline_tab() 和 set_tabbed(True) 后可以合并到回复底部。
+       # inline_tab() 无内容时返回 None，否则返回含 title、count、icon、summary 的字典。
+       # 可选 extra 提供额外统计，live 标识运行中，open 建议初始展开。内容变化后发出 heightChanged。
+       # 合并后 set_tabbed(True) 隐藏自身标题并展开内容，宿主按注册顺序负责切页、铺平和收放。
 
     # 服务实现反置（主程序只留门面，业务实现在插件里）
     registry.register_service(
