@@ -37,7 +37,7 @@ class WelcomeFooter(QWidget):
 
     _HOME_WIDTH = 702
     _TAB_SPACE = 52  # 预留一行页签，插件加载不改变首页输入框位置
-    _HOME_HEADER = 226  # 狐狸、问候语及上下间距
+    _HOME_HEADER = 266  # 狐狸、问候语及上下间距（调大则首页输入框下移）
 
     def __init__(self, window, composer):
         super().__init__(window)
