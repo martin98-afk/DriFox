@@ -455,7 +455,8 @@ function installBotSelects(app, shadow) {
       menu.style.maxHeight = Math.min(288, up ? above : below) + "px";
       const rect = menu.getBoundingClientRect();
       const x = Math.max(left, Math.min(box.right-rect.width, right-rect.width));
-      const y = up ? box.top-rect.height-4 : box.bottom+4;
+      const y = Math.max(8, bounds.top+8, Math.min(Math.min(innerHeight,bounds.bottom)-rect.height-8,
+        up ? box.top-rect.height-4 : box.bottom+4));
       if (Math.abs(rect.left-x) > .25) menu.style.left = (parseFloat(menu.style.left)||0) + x-rect.left + "px";
       if (Math.abs(rect.top-y) > .25) menu.style.top = (parseFloat(menu.style.top)||0) + y-rect.top + "px";
     }

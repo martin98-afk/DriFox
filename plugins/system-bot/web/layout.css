@@ -110,8 +110,8 @@
 #dri-select-menu>button:disabled{opacity:.5;cursor:default}
 
 /* The host can shrink the chat pane independently of the desktop window. */
-[data-dri=chat] .pi-settings .bt-set-row:has(>.bt-set-copy){flex-wrap:wrap;row-gap:8px}
-[data-dri=chat] .pi-settings .bt-set-row>.bt-set-copy{flex:1 1 152px;max-width:100%}
+[data-dri=chat] .pi-settings .bt-set-row{flex-wrap:wrap;row-gap:8px}
+[data-dri=chat] .pi-settings .bt-set-row>.bt-set-copy{flex:1 1 152px;min-width:min(100%,140px);max-width:100%}
 [data-dri=chat] .pi-settings .bt-set-control{max-width:100%;flex-wrap:wrap}
 [data-dri=chat] .pi-settings .bt-set-row>.bt-set-control{margin-left:auto}
 [data-dri=chat] .pi-settings .bt-settings-nav{width:clamp(112px,calc(34vw - 64px),198px);flex-basis:auto}
@@ -121,3 +121,10 @@
 [data-dri=chat] .pi-settings .bt-set-control select{max-width:100%}
 [data-dri=chat] .pi-settings .bt-set-card{min-width:0}
 [data-dri=chat] .pi-settings .bt-set-bot{flex-wrap:wrap}
+
+[data-dri=chat] .pi-settings .bt-swatches{flex-wrap:wrap;max-width:100%}
+[data-dri=chat] .pi-settings .bt-settings-nav .bt-settings-item{gap:6px;white-space:nowrap;padding-inline:5px}
+[data-dri=chat] .pi-settings .bt-settings-nav .bt-settings-item[data-page=about]{white-space:normal;text-align:left}
+
+[data-dri=chat] .pi-settings.feature-dialog{transition:none}
+[data-dri=chat] .pi-settings .bt-settings-page>:not(.bt-us){animation:bt-veil-in .12s ease-out}

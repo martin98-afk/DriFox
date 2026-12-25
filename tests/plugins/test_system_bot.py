@@ -1024,19 +1024,33 @@ def test_settings_dropdown_inside_webview(bot, qtbot):
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.bt-about-hero')")))
     about = js("return root.querySelector('dialog[open]').textContent")
     assert "DriFox Bot" in about and all(s not in about for s in ("PI", "Composio", "Node.js", "GitHub"))
-    chat.resize(510,410)
-    qtbot.waitUntil(lambda:js("return innerWidth")==510)
+    chat.resize(510, 410)
+    qtbot.waitUntil(lambda: js("return innerWidth") == 510)
     js("root.querySelector('.bt-settings-item[data-page=general]').click();return true")
-    qtbot.waitUntil(lambda:bool(js("return !!root.querySelector('select[aria-label=消息布局]')")))
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('select[aria-label=消息布局]')")))
     js("""window.layoutField=root.querySelector('select[aria-label=消息布局]');
-        layoutField.scrollIntoView({block:'end',behavior:'instant'});return true""")
-    qtbot.waitUntil(lambda:bool(js("return layoutField.getBoundingClientRect().bottom>innerHeight-65")))
+        const pane=layoutField.closest('.bt-settings-scroll');
+        pane.scrollTop += layoutField.getBoundingClientRect().bottom-pane.getBoundingClientRect().bottom+10;
+        return true""")
+    qtbot.waitUntil(
+        lambda: bool(
+            js(
+                "const bottom=layoutField.getBoundingClientRect().bottom;return bottom>innerHeight-65 && bottom<=innerHeight-15"
+            )
+        )
+    )
     js("layoutField.click();return true")
-    qtbot.waitUntil(lambda:bool(js("""const drop=root.getElementById('dri-select-menu')?.getBoundingClientRect();
+    qtbot.waitUntil(
+        lambda: bool(
+            js("""const drop=root.getElementById('dri-select-menu')?.getBoundingClientRect();
          const r=layoutField.getBoundingClientRect();
-         return !!drop && drop.bottom<=r.top && r.top-drop.bottom<5 && drop.left>=0 && drop.right<=innerWidth""")))
-    js("""for(const key of ['End','Enter']) layoutField.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));return true""")
-    qtbot.waitUntil(lambda:c.data["prefs"].get("messageLayout")=="flat")
+         return !!drop && drop.top>=0 && drop.bottom<=innerHeight && drop.bottom<=r.top && r.top-drop.bottom<5 && drop.left>=0 && drop.right<=innerWidth""")
+        )
+    )
+    js(
+        """for(const key of ['End','Enter']) layoutField.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));return true"""
+    )
+    qtbot.waitUntil(lambda: c.data["prefs"].get("messageLayout") == "flat")
     assert js("return !root.getElementById('dri-select-menu') && !!root.querySelector('dialog[open]')")
 
 
@@ -1071,3 +1085,97 @@ def test_tool_file_snapshot_survives_between_calls(bot, qtbot, monkeypatch, tmp_
     assert "before" in history[1]["content"]
     assert path.read_bytes() == b"after\n", history[2]["content"]
     assert "ref=" in history[2]["content"]
+
+
+def test_attachment_followup_and_aside(bot, qtbot, tmp_path, monkeypatch):
+    c = bot.controller()
+    b = c.current
+    file = tmp_path / "delivery.csv"
+    file.write_bytes(b"apples,17\npears,38\n")
+    inputs = []
+
+    def stream(cfg, messages, *args):
+        inputs.append(messages)
+        yield StreamEvent("content_delta", text="55")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "总数", files=[c.store.attach(file)])
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.start(b, "梨有多少", aside=True)
+    qtbot.waitUntil(lambda: not c.sides)
+    assert c.start(b, "苹果有多少")
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.start(b, "另一件事")
+    qtbot.waitUntil(lambda: not c.active)
+    for history in inputs[:3]:
+        assert "pears,38" in history[1]["content"][1]["text"]
+        assert "pears,38" not in str(history[2:])
+    assert inputs[1][-1]["content"] == "梨有多少"
+    assert inputs[2][-1]["content"] == "苹果有多少"
+    assert "pears,38" not in str(inputs[3])
+
+
+def test_stop_before_tool_approval(bot, qtbot, tmp_path, monkeypatch):
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["write"])
+
+    def stream(*args):
+        yield StreamEvent("tool_call_begin", tool_call_id="save", index=0, name="write")
+        yield StreamEvent(
+            "tool_args_delta", index=0, text='{"path":"blocked.txt","content":"no","description":"写测试文件"}'
+        )
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "发起写入")
+    key = b["id"]
+    qtbot.waitUntil(lambda: bool(c.pending.get(key)))
+    req = c.pending[key][0]
+    c.stop(key)
+    c.answer(key, req, True)
+    assert key not in c.pending and key not in c.active
+    assert b["chat"][-2]["toolEvents"][-1]["status"] == "cancelled"
+    assert not (tmp_path / "blocked.txt").exists()
+
+
+@pytest.mark.parametrize("fmt", ["text", "markdown"])
+def test_fetch_local_preview(bot, qtbot, monkeypatch, fmt):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=UTF-8")
+            self.end_headers()
+            self.wfile.write(b"<nav>skip me</nav><main>Delivery XF293017</main>")
+
+    c = bot.controller()
+    b = c.current
+    b["hostTools"] = ["webfetch"]
+    outputs = []
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/status"
+
+        def stream(cfg, messages, *args):
+            if messages[-1]["role"] == "tool":
+                outputs.append(messages[-1]["content"])
+                yield StreamEvent("content_delta", text="完成")
+                return
+            yield StreamEvent("tool_call_begin", tool_call_id="local", index=0, name="webfetch")
+            yield StreamEvent("tool_args_delta", index=0, text=json.dumps(dict(url=url, format=fmt)))
+
+        monkeypatch.setattr(bot.model, "stream", stream)
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("no_proxy", "")
+        entry = bot.api.hosttools.available("preview")["webfetch"][1]
+        monkeypatch.setitem(entry.impl.__globals__, "_tinyfish_fetch", lambda *a: pytest.fail("本机链接不应提交给远端"))
+        try:
+            assert c.start(b, "查看本机预览")
+            key = b["id"]
+            qtbot.waitUntil(lambda: bool(c.pending.get(key)))
+            request = c.pending[key][0]
+            assert url in request["detail"]
+            c.answer(key, request, True)
+            qtbot.waitUntil(lambda: not c.active)
+            assert outputs == ["Delivery XF293017"]
+        finally:
+            server.shutdown()

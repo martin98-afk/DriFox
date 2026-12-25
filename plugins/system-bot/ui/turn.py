@@ -54,10 +54,10 @@ def messages_for(history, bot, system, blocks):
         for file in row.get("attachments") or []:
             text += "\n[附件：" + file["name"] + "]"
         if text:
-            messages.append(dict(role="assistant" if own else "user", content=text))
-    if blocks:
-        last = next(m for m in reversed(messages) if m["role"] == "user")
-        last["content"] = [dict(type="text", text=last["content"]), *blocks]
+            content = text
+            if row["who"] == "User" and (parts := blocks.get(row.get("id"))):
+                content = [dict(type="text", text=text), *parts]
+            messages.append(dict(role="assistant" if own else "user", content=content))
     return messages
 
 
@@ -114,7 +114,7 @@ class Turn:
         self.room = target if "members" in target else None
         self.events = SimpleQueue()
         self.token = model.Cancellation()
-        self.blocks = []
+        self.blocks = {}
 
     def send(self, *event):
         self.token.check()
@@ -122,7 +122,19 @@ class Turn:
 
     def run(self):
         try:
-            self.blocks = attachment_blocks(self.home, self.history[-1].get("attachments", []))
+            current = self.history[-1]
+            if files := current.get("attachments"):
+                self.blocks[current["id"]] = attachment_blocks(self.home, files)
+            elif not self.job.get("scheduleId") and (self.job.get("userId") or "question" in self.job):
+                # 追问和侧问沿用上一条用户消息的附件。定时执行、技能复盘不重发旧文件。
+                previous = next((row for row in reversed(self.history[:-1]) if row.get("who") == "User"), None)
+                if previous and previous.get("attachments"):
+                    for file in previous["attachments"]:
+                        try:
+                            parts = attachment_blocks(self.home, [file])
+                        except OSError, ValueError, KeyError, TypeError:
+                            continue  # 已清理或迁移缺失的旧附件不应阻止本轮对话。
+                        self.blocks.setdefault(previous["id"], []).extend(parts)
             self.dispatch()
             self.send("finish", "completed", "")
         except model.Stopped:
