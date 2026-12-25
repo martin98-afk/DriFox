@@ -1,0 +1,117 @@
+"""共享画布回收时机、快照预算和复用隔离。"""
+
+from PyQt5.QtGui import QImage
+from PyQt5.QtWidgets import QScrollArea, QWidget
+import pytest
+
+from app.widgets import servo_canvas
+
+
+class Page(QWidget):
+    _is_js_ready = True
+    _shared_canvas = True
+    _preserve_hidden_frame = False
+    _frames_paused = False
+    _band_pending = None
+    _streaming = False
+    _image_generation = _frame_generation = 1
+    settled = False
+
+    def is_layout_height_settled(self):
+        return self.settled
+
+    def setFramesPaused(self, pause):
+        self._frames_paused = pause
+        if pause and not self._preserve_hidden_frame:
+            self._image = QImage()
+
+    def _sync_visible_band(self):
+        assert not self._frames_paused
+
+
+@pytest.fixture
+def page(qtbot):
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(300, 240)
+    body = QWidget()
+    body.resize(260, 1400)
+    area.setWidget(body)
+    view = Page(body)
+    view.setGeometry(0, 1150, 250, 160)
+    view._image = QImage(
+        round(view.width() * view.devicePixelRatioF()),
+        round(view.height() * view.devicePixelRatioF()),
+        QImage.Format_RGBA8888,
+    )
+    view._image.fill(0xFF112233)
+    area.show()
+    control = servo_canvas.CanvasVisibility(view)
+    control.attach()
+    yield view, control, area.verticalScrollBar()
+    control.detach()
+
+
+def test_visibility_waits_for_height_and_keeps_snapshot(page, qtbot):
+    view, control, bar = page
+    control._settled()
+    assert not view._frames_paused
+    view.settled = True
+    view._streaming = True
+    control._settled()
+    assert not view._frames_paused
+    view._streaming = False
+    view._band_pending = b"marker"
+    control._settled()
+    assert not view._frames_paused
+    view._band_pending = None
+    control._settled()
+    assert view._frames_paused and not view._image.isNull()
+    assert control in servo_canvas._SNAPSHOTS
+    bar.setValue(bar.maximum())
+    qtbot.waitUntil(lambda: not view._frames_paused)
+    assert control not in servo_canvas._SNAPSHOTS
+    bar.setValue(0)
+    qtbot.waitUntil(lambda: view._frames_paused)
+    control.detach()
+    assert control not in servo_canvas._SNAPSHOTS and view._image.isNull()
+    bar.setValue(bar.maximum())
+    qtbot.wait(160)
+    assert view._frames_paused
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_no_snapshot_prefetches_before_visible(page, qtbot, monkeypatch, stale):
+    view, control, bar = page
+    view.settled = True
+    if stale:
+        view._frame_generation += 1
+    else:
+        monkeypatch.setattr(servo_canvas, "_CACHE_BYTES", 1)
+    control._settled()
+    assert view._frames_paused and view._image.isNull()
+    bar.setValue(820)
+    qtbot.waitUntil(lambda: not view._frames_paused)
+    assert view.visibleRegion().isEmpty()
+
+
+def test_new_allocation_schedules_trim_but_cached_scroll_does_not(page, monkeypatch):
+    view, control, bar = page
+    view.settled = True
+    watch = control._scroll
+    control._settled()
+    assert view._frames_paused
+    bar.setValue(bar.maximum())
+    assert watch._idle.isActive() and not watch._sweep.isActive()
+    watch._settled()
+    assert not view._frames_paused
+    monkeypatch.setattr(servo_canvas, "_CACHE_BYTES", 1)
+    bar.setValue(0)
+    watch._settled()
+    assert view._frames_paused and view._image.isNull()
+    bar.setValue(bar.maximum())
+    control._sync()
+    assert not view._frames_paused and watch._sweep.isActive()
+    bar.setValue(0)
+    watch._trim()
+    assert view._frames_paused

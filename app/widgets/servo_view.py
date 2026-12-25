@@ -796,6 +796,7 @@ class ServoView(QWidget):
         super().__init__(parent)
         self._executable = executable
         self._remote = remote
+        self._shared_canvas = False
         self._transparent = transparent
         self._page_zoom = 1.0
         # 系统内页面默认禁止用户缩放（捏合/Command 滚轮/多指触摸）；插件 WebView 传 True。
@@ -1089,12 +1090,24 @@ class ServoView(QWidget):
                 fields["view_id"] = self._view_id
             self._process.write(json.dumps({"command": command, **fields}, ensure_ascii=False).encode() + b"\n")
 
+    def _activate_canvas(self):
+        """共享画布由实现绘制带的子类启用。"""
+
     def _open_shared_page(self):
         self._page_created = True
-        self._send("create_view")
+        # 仅本地助手卡片声明分区能力。旧宿主忽略附加字段，仍按独立视图收帧。
+        canvas = (
+            sys.platform == "darwin"
+            and not self._remote
+            and getattr(self, "_canvas_candidate", False)
+            and os.environ.get("DRIFOX_SERVO_SHARED_CANVAS", "1") != "0"
+        )
+        self._canvas_requested = canvas
+        self._send("create_view", **({"canvas": True} if canvas else {}))
         self._started()
 
     def _started(self):
+        self._shared_canvas = False
         self._last_resize = None
         self._last_screen = None
         self._close_surface_stream()
@@ -1178,6 +1191,10 @@ class ServoView(QWidget):
                     self._early_ready = event
                     return
                 self._ready = True
+                self._shared_canvas = bool(event.get("canvas"))
+                self._canvas_requested = False
+                if self._shared_canvas:
+                    self._activate_canvas()
                 self._surface_capable = bool(event.get("shared_texture") or event.get("iosurface")) and _allow_shared_surfaces()
                 self._start_surface_stream()
                 self._send_theme()

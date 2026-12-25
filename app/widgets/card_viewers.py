@@ -853,6 +853,8 @@ class CodeWebViewer(ServoView):
     MAX_SURFACE_MPX = 12.0
 
     def __init__(self, parent=None, light=False, *, _shared_chat_owner=None):
+        self._canvas_candidate = getattr(parent, "role", None) == "assistant"
+        self._canvas_visibility = None
         owner = chat_servo_owner(parent) if _shared_chat_owner is None else _shared_chat_owner
         super().__init__(parent, transparent=True, chat_owner=owner)
         self._ignore_multi_touch = False
@@ -1528,11 +1530,23 @@ class CodeWebViewer(ServoView):
         self._resize_page()
         self.update()
 
+    def _activate_canvas(self):
+        from app.widgets.servo_canvas import CanvasVisibility
+
+        if self._canvas_visibility is None:
+            self._canvas_visibility = CanvasVisibility(self)
+        self._canvas_visibility.attach()
+        self._resize_page()
+
     def _surface_height(self):
+        limit = self._surface_area_height_cap(self.width())
+        if self.__dict__.get("_shared_canvas") or self.__dict__.get("_canvas_requested"):
+            # 与宿主四页纵向分区上限配对，只限制预绘带，不缩放或截短正文。
+            limit = min(limit, max(1, int(4000 / self.devicePixelRatioF())))
         if not self.__dict__.get("_full_card_height"):
-            return min(self.height(), self._surface_area_height_cap(self.width()))
-        # 为外层滚动预绘上下各半屏。宽度和 DPR 决定单张画面的像素预算。
-        return min(self.height(), max(400, self.window().height() * 2), self._surface_area_height_cap(self.width()))
+            return min(self.height(), limit)
+        # 为外层滚动预绘上下各半屏。
+        return min(self.height(), max(400, self.window().height() * 2), limit)
 
     # 标记帧超时：超过 _BAND_MAX_RETRIES 次仍等不到带标记的帧就放弃本次切带，
     # 否则 _band_pending 永久挂着，后续帧全被当中间态丢弃。
@@ -1717,6 +1731,8 @@ class CodeWebViewer(ServoView):
         self.update()
 
     def _send_pointer(self, command, point, **fields):
+        if self.__dict__.get("_canvas_visibility") is not None:
+            self._canvas_visibility.resume()
         if self._full_card_height:
             self._sync_visible_band()
             if self._band_pending is not None:
@@ -1889,6 +1905,8 @@ class CodeWebViewer(ServoView):
         ``MessageCard.detach_viewer()`` 成对维护（连接/断开写在一起，新增信号
         时不易漏）。
         """
+        if self.__dict__.get("_canvas_visibility") is not None:
+            self._canvas_visibility.detach()
         self._band_pending = None
         self._band_target = 0
         self._band_marker_seen = False
@@ -2215,6 +2233,8 @@ class CodeWebViewer(ServoView):
                 return
             self._empty_report_streak = (h, streak)
         self._document_height = h  # 跟踪文档高度用于 wheelEvent 边界判断
+        if self.__dict__.get("_canvas_visibility") is not None:
+            self._canvas_visibility.schedule()
         self._content_sentinel_check()
         # [DOCK-BLANK 诊断] viewer 实际高度显著大于 JS 侧内容高度 = 折叠框下方
         # 露出空白。2026-11-02 已定位：_update_height/_apply_viewer_height 的
@@ -2800,6 +2820,8 @@ class CodeWebViewer(ServoView):
             timer.stop()
         # 恢复帧回读及页面动画，再补交隐藏期间累积的内容。
         self._thaw_page_if_frozen()
+        if self.__dict__.get("_canvas_visibility") is not None:
+            self._canvas_visibility.attach()
         # [T-022] 隐藏期几何轮询已停：恢复可见时若几何仍未有效且未到上限就重新
         # 武装。不重置 _geom_poll_count —— 否则反复显隐会无限轮询。
         # [T-041] 重新可见首轮走 50ms 快速探测（页面可能已 ready，不必等 300ms）；
@@ -2864,6 +2886,8 @@ class CodeWebViewer(ServoView):
         self._band_marker_seen = False
         self._paint_y = 0
         self._is_js_ready = True
+        if self._canvas_visibility is not None:
+            self._canvas_visibility.schedule()
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。
         self._mark_self_heal_success()
         # [render-watchdog] 骨架就绪后必有补渲，从这一刻起盯落地
@@ -9299,6 +9323,8 @@ class CodeWebViewer(ServoView):
     def _schedule_render(self, immediate: bool = False, boundary: "bool | None" = None):
         """boundary：调用方已算好的硬边界判定结果（[P0-④] append_chunk 同拍
         已判一次，传参免重判；None = 自行判定，兼容其他调用点）。"""
+        if self.__dict__.get("_canvas_visibility") is not None:
+            self._canvas_visibility.resume()
         if not self._is_js_ready:
             # 🛡️ F2：JS 未就绪时的渲染请求标记 deferred（不直接丢弃），
             # _on_js_ready 时统一补渲。否则 viewer 创建后未显示 + JS 未加载
@@ -13043,6 +13069,8 @@ class CodeWebViewer(ServoView):
 
         from app.widgets.message_png_export import MessagePngExport
 
+        if self.__dict__.get("_canvas_visibility") is not None:
+            self._canvas_visibility.resume()
         if self.__dict__.get("_image_export"):
             return
         job = MessagePngExport(self, file_path, self._capture_full_content(), _RENDER_POOL)
@@ -13381,6 +13409,8 @@ class CodeWebViewer(ServoView):
         """
         self._stop_selection_scroll()
         self._cancel_pending_export()
+        if self.__dict__.get("_canvas_visibility") is not None:
+            self._canvas_visibility.detach()
         self._page_skeleton = None
 
         # [B3] 视口销毁：递增渲染序号使在途线程池任务过期（weakref 判活兜底下，

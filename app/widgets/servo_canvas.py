@@ -1,0 +1,209 @@
+"""让共享画布只给视口附近的聊天卡片分配像素区域。"""
+
+from weakref import WeakKeyDictionary, WeakSet, ref
+
+from PyQt5 import sip
+from PyQt5.QtCore import QEvent, QObject, QPoint, QTimer
+from PyQt5.QtGui import QImage
+from PyQt5.QtWidgets import QAbstractScrollArea
+
+# 只复用 Qt 已经持有的成品帧，按进程计量。长绘制带和未落定帧不占用缓存。
+_SNAPSHOTS = WeakKeyDictionary()
+_CACHE_BYTES = 64 * 1024 * 1024
+
+
+class _ScrollWatch(QObject):
+    """每个滚动区只观察一次内容移动。已有快照的页面等停滚再计算位置。"""
+
+    def __init__(self, area, body):
+        super().__init__(body)
+        self.members = WeakSet()
+        self._idle = QTimer(self)
+        self._idle.setSingleShot(True)
+        self._idle.timeout.connect(self._settled)
+        self._sweep = QTimer(self)
+        self._sweep.setSingleShot(True)
+        self._sweep.setInterval(240)
+        self._sweep.timeout.connect(self._trim)
+        body.installEventFilter(self)
+        area.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Move, QEvent.Resize, QEvent.Show):
+            self._idle.start(90)
+            for member in self.members:
+                if (
+                    not sip.isdeleted(member)
+                    and member._parked
+                    and (member not in _SNAPSHOTS or event.type() == QEvent.Resize)
+                ):
+                    member.schedule()
+        return False
+
+    def page_resumed(self):
+        # 全程命中快照时，保留起点的一屏预取，反向滚回不必重建。
+        if self._idle.isActive() and not self._sweep.isActive():
+            self._sweep.start()
+
+    def _trim(self):
+        # 持续滚动时也回收已远离视口的画布，避免长会话一路唤醒到末尾。
+        for member in list(self.members):
+            if not sip.isdeleted(member) and not member._parked:
+                member._sync(settled=True)
+
+    def _settled(self):
+        self._sweep.stop()
+        for member in list(self.members):
+            if not sip.isdeleted(member):
+                member._sync(settled=True)
+
+
+class CanvasVisibility(QObject):
+    """区分滚出视口和显式隐藏，避免恢复已归还复用池的页面。"""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self._view = ref(view)
+        self._scroll = None
+        self._watched = []
+        self._card = None
+        self._viewport = None
+        self._parked = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._sync)
+        self._idle = QTimer(self)
+        self._idle.setSingleShot(True)
+        self._idle.timeout.connect(self._settled)
+
+    def _settled(self):
+        self._sync(settled=True)
+
+    def detach(self):
+        self._timer.stop()
+        self._idle.stop()
+        if _SNAPSHOTS.pop(self, 0) and (view := self._view()) is not None and not sip.isdeleted(view):
+            view._image = QImage()
+        for widget in self._watched:
+            if not sip.isdeleted(widget):
+                widget.removeEventFilter(self)
+        if self._scroll is not None:
+            self._scroll.members.discard(self)
+            self._scroll = None
+        self._watched.clear()
+        self._viewport = None
+        self._parked = False
+        self._card = None
+
+    def attach(self):
+        self.detach()
+        node = self._view()
+        while node is not None:
+            if hasattr(node, "is_layout_height_settled"):
+                self._card = ref(node)
+            if isinstance(node, QAbstractScrollArea):
+                self._viewport = node.viewport()
+                # QWidget 的直接父链以滚动内容和 viewport 结束。
+                if len(self._watched) >= 2 and self._watched[-1] is self._viewport:
+                    self._watched.pop()
+                    body = self._watched.pop()
+                    if not hasattr(body, "_servo_scroll_watch"):
+                        body._servo_scroll_watch = _ScrollWatch(node, body)
+                    self._scroll = body._servo_scroll_watch
+                    self._scroll.members.add(self)
+                break
+            self._watched.append(node)
+            node = node.parentWidget()
+        if self._viewport is not None:
+            for widget in self._watched:
+                widget.installEventFilter(self)
+            self.schedule()
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Move, QEvent.Resize, QEvent.Show):
+            self.schedule()
+        return False
+
+    def schedule(self):
+        if not self._timer.isActive():
+            self._timer.start(0)
+
+    def resume(self):
+        view = self._view()
+        if not self._parked or view is None or sip.isdeleted(view) or not view.isVisible():
+            return
+        _SNAPSHOTS.pop(self, None)
+        self._parked = False
+        if self._scroll is not None and not sip.isdeleted(self._scroll):
+            self._scroll.page_resumed()
+        view.setFramesPaused(False)
+        view._sync_visible_band()
+
+    def _cache_frame(self, view):
+        image = view._image
+        ratio = view.devicePixelRatioF()
+        if (
+            image.isNull()
+            or image.width() != round(view.width() * ratio)
+            or image.height() != round(view.height() * ratio)
+            or view._image_generation != view._frame_generation
+            or image.sizeInBytes() > 3 * 1024 * 1024
+        ):
+            return False
+        if sum(_SNAPSHOTS.values()) + image.sizeInBytes() > _CACHE_BYTES:
+            return False
+        _SNAPSHOTS[self] = image.sizeInBytes()
+        return True
+
+    def _sync(self, settled=False):
+        view = self._view()
+        viewport = self._viewport
+        if (
+            view is None
+            or sip.isdeleted(view)
+            or viewport is None
+            or sip.isdeleted(viewport)
+            or not view._shared_canvas
+            or not view.isVisible()
+            or not viewport.isAncestorOf(view)
+            or not view._is_js_ready
+        ):
+            return
+        y = view.mapTo(viewport, QPoint()).y()
+        height = viewport.height()
+        # 提前一屏恢复，离开一屏半再回收，减少边界往返时的分配。
+        margin = height if self._parked else height * 3 // 2
+        far = y >= height + margin or y + view.height() <= -margin
+        park = far and not (
+            view._streaming
+            or view._band_pending is not None
+            or view.__dict__.get("_exporting_image")
+            or view.__dict__.get("_image_export")
+        )
+        if park and not view._frames_paused:
+            # 高度是历史会话滚动锚点。骨架就绪与正文实际落高之间不能冻结。
+            card = self._card() if self._card else None
+            if card is None or sip.isdeleted(card) or not card.is_layout_height_settled():
+                return
+            if not settled:
+                self._idle.start(120)
+                return
+            self._parked = True
+            preserve = view._preserve_hidden_frame
+            view._preserve_hidden_frame = preserve or self._cache_frame(view)
+            try:
+                view.setFramesPaused(True)
+            finally:
+                view._preserve_hidden_frame = preserve
+        elif not park and self._parked:
+            # 快速滑过时直接显示完整原分辨率帧。停下或交互时再唤醒文档。
+            if (
+                self in _SNAPSHOTS
+                and not settled
+                and not view._streaming
+                and view._image.width() == round(view.width() * view.devicePixelRatioF())
+                and view._image.height() == round(view.height() * view.devicePixelRatioF())
+            ):
+                self._idle.start(90)
+                return
+            self.resume()
