@@ -16,6 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
+import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent, Qt
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
@@ -85,7 +86,6 @@ class TestUnpinTriggers:
 
     def test_stable_servo_height_unpins_recycled_card(self, qapp, qtbot):
         from app.widgets.servo_view import servo_host_path
-        import pytest
 
         if servo_host_path() is None:
             pytest.skip("需要构建 drifox-servo-host")
@@ -149,7 +149,10 @@ class TestUnpinTriggers:
         finally:
             _close_container(container)
 
-    def test_batch_flush_unpins(self, qapp):
+    @pytest.mark.parametrize("already_active", [True, False])
+    def test_batch_flush_unpins(self, qapp, already_active, monkeypatch):
+        """屏外历史卡的首次高度可晚于首屏提交器的空闲超时。"""
+        monkeypatch.delenv("DRIFOX_HEIGHT_COMMIT_BATCH", raising=False)
         from PyQt5.QtWidgets import QScrollArea
 
         container, card = _make_card(qapp)
@@ -166,9 +169,12 @@ class TestUnpinTriggers:
             qapp.processEvents()
 
             batch = HeightCommitBatch(scroll, container, lambda: False)
-            batch.begin()
+            if already_active:
+                batch.begin()
+            card._streaming = False
             card._height_batch = batch
             card._commit_viewer_height(600)
+            assert batch.active
             assert card._layout_height_pinned and card.minimumHeight() == 900
             batch.flush()
 

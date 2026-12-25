@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from PyQt5.QtCore import Qt
-from PyQt5.QtTest import QTest
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
@@ -46,11 +45,11 @@ def test_welcome_branch_switch_refreshes_chip(ui_app, qtbot, tmp_path, monkeypat
         monkeypatch.setattr(tm, "_draft_window", window)
         monkeypatch.setattr(tm, "_draft_active", True)
         monkeypatch.setattr(tm, "_windows", [])
-    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(chip, Qt.MouseButton.LeftButton)
     menu = chip._worktree_menu
     menu.search.setText("feature/drawer")
     qtbot.waitUntil(lambda: menu.list.currentItem() is not None and menu.list.currentItem().text() == "feature/drawer")
-    QTest.keyClick(menu.search, Qt.Key.Key_Return)
+    qtbot.keyClick(menu.search, Qt.Key.Key_Return)
     qtbot.waitUntil(lambda: chip.text() == "feature/drawer", timeout=5000)
     assert git("branch", "--show-current") == "feature/drawer"
     assert "feature/drawer" in chip.toolTip()

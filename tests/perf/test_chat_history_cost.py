@@ -31,6 +31,7 @@ def test_save_light_history(tmp_path, monkeypatch):
     monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
     store = SessionStore(str(tmp_path))
     repo = store.session_repo
+    assert repo is not None
     try:
         rng = random.Random(17)
         history = [
@@ -39,7 +40,9 @@ def test_save_light_history(tmp_path, monkeypatch):
         ]
         tail = [{"role": "user", "content": str(i)} for i in range(3)]
         assert repo.save({"session_id": "long", "messages": history + tail})
-        messages = repo.get("long")["messages"]
+        loaded = repo.get("long")
+        assert loaded
+        messages = loaded["messages"]
         assert sum("_x_ref" in m for m in messages) == len(history)
 
         def append():
@@ -78,7 +81,7 @@ def test_tool_render_cache_heap(qapp):
         for i in range(64):
             html = render(_tool(i, 192 * 1024))
             assert f"call_{i}" in html
-        del html
+        html = None
         gc.collect()
         retained, peak = tracemalloc.get_traced_memory()
         print(f"tool HTML retained {retained / MIB:.3f} MiB, peak {peak / MIB:.3f} MiB")
@@ -127,7 +130,7 @@ def test_markdown_cache_heap(qapp):
         for i in range(32):
             html = render(f"第{i}段\n\n```text\n" + "x" * (144 * 1024) + "\n```")
             assert f"第{i}段" in html
-        del html
+        html = None
         gc.collect()
         retained, peak = tracemalloc.get_traced_memory()
         print(f"Markdown HTML retained {retained / MIB:.3f} MiB, peak {peak / MIB:.3f} MiB")
@@ -164,11 +167,13 @@ def test_large_tool_previews(qapp):
         assert peak < 2 * MIB
 
 
-def test_release_idle_session(qapp):
+def test_release_idle_session(qapp, monkeypatch):
     from app.core.conversation.chat_session import ChatSession
     from app.core.conversation.message_content import _get_consolidate_cache
     from app.core.infra.token_estimator import clear_session_token_caches, count_messages_tokens
 
+    # 避免可选编码器下载或初始化字典影响堆采样，只测消息引用的释放。
+    monkeypatch.setattr("app.core.infra.token_estimator._get_encoder", lambda _: None)
     entries = _get_consolidate_cache()["_entries"]
     entries.clear()
     clear_session_token_caches()
@@ -179,7 +184,10 @@ def test_release_idle_session(qapp):
         session._messages_loader = lambda sid: []
         assert count_messages_tokens(session.messages) > 0
         assert count_messages_tokens(session.get_context_messages()) > 0
-        assert session.release_messages() == 128
+        # 追加会替换规范化列表。旧列表也不能被上次 token 估算留住。
+        session.messages.append({"role": "assistant", "content": "ok"})
+        assert count_messages_tokens(session.get_context_messages()) > 0
+        assert session.release_messages() == 129
         gc.collect()
         retained, peak = tracemalloc.get_traced_memory()
         print(f"idle session retained {retained / MIB:.3f} MiB, peak {peak / MIB:.3f} MiB")

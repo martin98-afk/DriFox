@@ -430,6 +430,20 @@ def register(registry) -> None:
 
         return {"interrupt": interrupt, "new": new_session, "send": send}
 
+    def _session_handoff(host: Any):
+        from app.core.conversation.action_queue import get_action_queue
+
+        def submit(*, source_session_id: str, title: str, content: str, text: str) -> bool:
+            sid = _active_tool_session_id(host)
+            if not sid or sid != source_session_id or not content.strip() or not text.strip():
+                return False
+            wid = str(getattr(_backend(host), "_window_id", "") or "")
+            return get_action_queue().enqueue(
+                wid, "handoff", {"expected_session_id": sid, "title": title, "content": content, "text": text}
+            )
+
+        return submit
+
     def _session_interrupt(host: Any):
         return _session_control(host)["interrupt"]
 
@@ -767,6 +781,7 @@ def register(registry) -> None:
     registry.register("session.read", _session_read, surface="tool", owner="core:tool")
     registry.register("session.write", _session_write, surface="tool", owner="core:tool")
     registry.register("session.interrupt", _session_interrupt, surface="tool", owner="core:tool")
+    registry.register("session.handoff", _session_handoff, surface="tool", owner="core:tool")
     registry.register("session.new", _session_new, surface="tool", owner="core:tool")
     registry.register("session.send", _session_send, surface="tool", owner="core:tool")
     registry.register("workdir.read", _workdir_read, surface="tool", owner="core:tool")

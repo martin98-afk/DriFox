@@ -29,12 +29,13 @@ def render_cache(*, maxsize: int, max_bytes: int):
     def decorate[**P](render: Callable[P, str]) -> _CachedRender[P]:
         entries: OrderedDict[tuple, tuple[str, int]] = OrderedDict()
         lock = Lock()
+        kw_marker = object()
         hits = misses = used = generation = 0
 
         @wraps(render)
         def cached(*args: P.args, **kwargs: P.kwargs) -> str:
             nonlocal hits, misses, used
-            key = (args, tuple(kwargs.items())) if kwargs else args
+            key = (*args, kw_marker, *kwargs.items()) if kwargs else args
             with lock:
                 entry = entries.get(key)
                 if entry is not None:

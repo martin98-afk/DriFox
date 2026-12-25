@@ -169,10 +169,15 @@ def _set_consolidate_cache(cache_key: tuple, list_len: int, result: list, tail_f
         owner_ref: 宿主弱引用探针（可 None）
     """
     entries = _get_consolidate_cache()["_entries"]
+    previous = entries.pop(cache_key, None)
+    if len(entries) >= _MAX_CONSOLIDATE_ENTRIES:
+        _, previous = entries.popitem(last=False)
+    if previous is not None:
+        # 追加、重算或淘汰后，旧投影不再能通过会话列表定位，立即移除估算器中的引用。
+        from app.core.infra.token_estimator import discard_message_tokens
+
+        discard_message_tokens({id(previous[2])})
     entries[cache_key] = (list_len, tail_features, result, owner_ref)
-    entries.move_to_end(cache_key)
-    if len(entries) > _MAX_CONSOLIDATE_ENTRIES:
-        entries.popitem(last=False)  # FIFO 逐出最旧条目
 
 
 # ==========
@@ -427,8 +432,9 @@ def _tool_result_preview(text: str, limit: int = 300) -> str:
     while match := _SANITIZE_PATTERN.search(text, offset, offset + limit + lookahead):
         if match.start() >= offset + limit:
             break
-        pieces.append(text[offset : match.start()])
-        limit -= match.start() - offset
+        if match.start() > offset:
+            pieces.append(text[offset : match.start()])
+            limit -= match.start() - offset
         offset = match.end()
     pieces.append(text[offset : offset + limit])
     return "".join(pieces)
@@ -1168,7 +1174,7 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
         # [B1] 宿主探针失效检查：宿主已释放 → 条目即刻剔除（视为未命中）
         cached_owner_ref = cached[3]
         if cached_owner_ref is not None and cached_owner_ref() is None:
-            del entries[cache_key]
+            # 由 _set_consolidate_cache 在重算后统一移除旧投影和相应的估算缓存。
             cached = None
     if cached is not None:
         cached_n, cached_tail, cached_norm = cached[0], cached[1], cached[2]

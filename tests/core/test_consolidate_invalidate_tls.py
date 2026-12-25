@@ -63,11 +63,80 @@ class TestInvalidateReleaseFreesTlsProjection:
         assert all(m.get("role") == "user" for m in out)
 
     def test_pending_registry_capacity_capped(self):
-        """登记表容量封顶，防无限增长（单条 16B，超限挤出极端场景退回旧滞留行为）"""
+        """登记表容量封顶，工作线程错过窗口时会主动清理。"""
         from app.core.conversation.message_content import _PENDING_INVALIDATE_MAX
 
         _pending_invalidate.clear()
-        for i in range(_PENDING_INVALIDATE_MAX + 10):
-            invalidate_consolidate_cache([{"role": "user", "content": str(i)}])
-        assert len(_pending_invalidate) <= _PENDING_INVALIDATE_MAX
+        lists = [[{"role": "user", "content": str(i)}] for i in range(_PENDING_INVALIDATE_MAX + 10)]
+        for messages in lists:
+            invalidate_consolidate_cache(messages)
+        assert len(_pending_invalidate) == _PENDING_INVALIDATE_MAX
         _pending_invalidate.clear()  # 清场，不影响其他用例
+
+
+def test_each_thread_consumes_an_invalidation_once():
+    from concurrent.futures import ThreadPoolExecutor
+
+    messages = _big_messages(40)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(consolidate_messages, messages).result()
+        local = consolidate_messages(messages)
+        messages[19]["content"] = "中部改写"
+        invalidate_consolidate_cache(messages)
+        updated = consolidate_messages(messages)
+        remote = pool.submit(consolidate_messages, messages).result()
+        assert updated is not local and remote is not first
+        assert updated[19]["content"] == remote[19]["content"] == "中部改写"
+        assert consolidate_messages(messages) is updated
+        assert pool.submit(consolidate_messages, messages).result() is remote
+
+
+def test_release_only_drops_matching_message_and_token_caches():
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.infra import token_estimator as te
+
+    kept = ChatSession(messages=_big_messages(4))
+    removed = ChatSession(messages=_big_messages(6))
+    removed._messages_loader = lambda sid: []
+    keep_view = kept.get_context_messages()
+    drop_view = removed.get_context_messages()
+    drop = removed.messages
+    for messages in [kept.messages, keep_view, drop, drop_view]:
+        te.count_messages_tokens(messages)
+    assert removed.release_messages() == 6
+    assert kept.get_context_messages() is keep_view
+    assert te._lookup_token_cache(keep_view, "gpt-4", 0) is not None
+    for messages in [drop, drop_view]:
+        assert te._lookup_token_cache(messages, "gpt-4", 0) is None
+        assert (id(messages), "gpt-4", 0) not in te._get_prefix_cursors()
+
+
+def test_missed_invalidation_window_drops_stale_projection():
+    from app.core.conversation.message_content import _PENDING_INVALIDATE_MAX
+
+    messages = _big_messages(40)
+    first = consolidate_messages(messages)
+    messages[19]["content"] = "覆盖失效记录之前的编辑"
+    invalidate_consolidate_cache(messages)
+    # 持有这些列表，确保各次登记有独立的地址。
+    others = [[] for _ in range(_PENDING_INVALIDATE_MAX)]
+    for other in others:
+        invalidate_consolidate_cache(other)
+    updated = consolidate_messages(messages)
+    assert updated is not first
+    assert updated[19]["content"] == messages[19]["content"]
+    assert consolidate_messages(messages) is updated
+
+
+def test_evicted_projection_does_not_pin_token_cache():
+    from app.core.conversation.message_content import _MAX_CONSOLIDATE_ENTRIES
+    from app.core.infra import token_estimator as te
+
+    lists = [_big_messages(i + 3) for i in range(_MAX_CONSOLIDATE_ENTRIES + 1)]
+    first = consolidate_messages(lists[0])
+    te.count_messages_tokens(first)
+    assert te._lookup_token_cache(first, "gpt-4", 0) is not None
+    for other in lists[1:]:
+        consolidate_messages(other)
+    assert te._lookup_token_cache(first, "gpt-4", 0) is None
+    assert (id(first), "gpt-4", 0) not in te._get_prefix_cursors()

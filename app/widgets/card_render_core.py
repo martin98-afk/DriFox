@@ -4104,7 +4104,8 @@ _SKELETON_CACHE_MAX = 48
 #   分组栏改左侧竖线 + 缩进（参考 codex）。旧骨架缓存须失效。
 # v170：简洁模式整个折叠框左移 10px——分组标题左侧 padding 归零，
 #   分组栏竖线同步从 21px 收到 11px（仍落在标题图标槽中心）。
-_SKELETON_CACHE_VERSION = 170
+# v171：流式正文和思考按到包节奏逐帧显示。
+_SKELETON_CACHE_VERSION = 171
 
 
 def _js_literal(value) -> str:

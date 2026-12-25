@@ -28,7 +28,7 @@ def test_tool_text_cache_retained_heap(tier):
             text = '{"value":"' + str(i) + "x" * (128 * 1024) + '"}   \n'
             result = transform(text)
             assert str(i) in result and result != text
-        del text, result
+        text = result = None
         gc.collect()
         retained = tracemalloc.get_traced_memory()[0]
         print(f"{tier} retained {retained / MIB:.3f} MiB")
@@ -47,7 +47,7 @@ def test_estimator_after_session_cleanup(qapp):
         for i in range(4):
             messages = [{"role": "tool", "content": str(i) + "x" * (2 * MIB)}]
             assert token_estimator.count_messages_tokens(messages) > 0
-        del messages
+        messages = None
         memory_governor._cleanup_global_lru_caches()
         gc.collect()
         retained = tracemalloc.get_traced_memory()[0]
@@ -65,7 +65,8 @@ def test_saved_extras_cache_retained_heap(tmp_path, monkeypatch):
     monkeypatch.setattr(DatabaseManager, "_instance", None)
     monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
     store = SessionStore(str(tmp_path))
-    repo = store._session_repo
+    repo = store.session_repo
+    assert repo is not None
     rng = random.Random(9)
     # 末三条保留完整字段，索引 0 走真实的不可变扩展字段存储。
     tail = [{"role": "user", "content": str(i)} for i in range(3)]
@@ -74,7 +75,7 @@ def test_saved_extras_cache_retained_heap(tmp_path, monkeypatch):
         for i in range(32):
             value = {"role": "assistant", "content": "done", "diff": rng.randbytes(256 * 1024).hex()}
             assert repo.save({"session_id": str(i), "messages": [value, *tail]})
-        del value
+        value = None
         gc.collect()
         retained = tracemalloc.get_traced_memory()[0]
         print(f"saved extras retained {retained / MIB:.3f} MiB")

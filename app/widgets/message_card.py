@@ -856,7 +856,6 @@ class MessageCard(SimpleCardWidget):
         # 首段直接渲染，后续从活动块合并刷新。
         self._streaming_live_timer = QTimer(self)
         self._streaming_live_timer.setSingleShot(True)
-        self._streaming_live_timer.setInterval(250)
         self._streaming_live_timer.timeout.connect(self._flush_streaming_live)
         # 用户气泡只承载正文。助手气泡还会追加内嵌面板，正文需要独立容器。
         self._viewer_container = MessageBubble("right", self) if role == "user" else QWidget(self)
@@ -4211,7 +4210,10 @@ class MessageCard(SimpleCardWidget):
             # 由 flush 合并为「每帧最多一次 setFixedHeight」；150ms 无新上报时
             # 空闲计时器自动 end，回到直写路径（非流式离散事件不受影响）。
             # 开关 DRIFOX_HEIGHT_COMMIT_BATCH=0 恢复旧行为（逐拍直写）。
-            if _height_commit_batch_enabled():
+            # 历史卡从占位高度恢复时，子控件先缩短，滚动区可能下一帧才更新上界。
+            # 复用已有的批量提交器，同一帧更新布局并恢复阅读锚点。普通流式卡仍走原开关。
+            restoring_history = self.__dict__.get("_layout_height_pinned") and not self.__dict__.get("_streaming")
+            if restoring_history or _height_commit_batch_enabled():
                 batch.begin()
         if batch is not None and batch.active:
             batch.submit(self, height)
@@ -5582,7 +5584,8 @@ class MessageCard(SimpleCardWidget):
                     self.viewer._thinking_finalized = False
                     self.viewer._schedule_render(immediate=immediate_render)
                 elif not self._streaming_live_timer.isActive():
-                    self._streaming_live_timer.start()
+                    # 内联标签须重新解析整段，跟随上游批次合并刷新。
+                    self._streaming_live_timer.start(80 if getattr(self.viewer, "_render_v2", False) else 250)
                 self._content_just_loaded = True
                 return
             # 🐛 插件注册 tag（<mood> 等）未闭合：增量注入已跳过（与 think 同策略）。
@@ -5623,18 +5626,20 @@ class MessageCard(SimpleCardWidget):
             # 恢复 _thinking_finalized：避免 _render_markdown_to_html 误剥离
             # 末尾闭合的 </think>（仅 reasoning_content 路径需要此行为）
             self.viewer._thinking_finalized = True
-            # ── 差量渲染（2026-07-22）──
-            # 文字即时性已由 _append_text_incremental 保证。全量 HTML 渲染
-            # 仅在自然边界触发（段落结束 / 块闭合 / 句号软边界），非边界时只启安全定时器。
+            # 首批直接建立 v2 活动块。即使结束信号在同一轮事件循环到达，
+            # 终态也能沿用已显示的进度，不会取消首帧定时器后一次铺开所有正文。
+            first_live = getattr(self.viewer, "_render_v2", False) and getattr(self.viewer, "_v2_last", None) is None
             # [E6] last_text 全文已不存在（text 字段不再逐 chunk 拼），boundary 判定
             # 用「固化段尾部 + pending 拼合」的 128 字符尾窗：空白跳转 + 尾标记判定
             # 只依赖尾部；极端「尾部空白 > 窗口且 </think> 在窗外」差异 = 渲染延迟
             # 一拍，无正确性影响。
             _last_block = self._content_data[-1] if self._content_data else None
-            # [PERF] 软边界（句号）不再 immediate —— 与 append_chunk /
-            # _schedule_render 保持一致，交由内部 90ms 短定时器合并。
-            if self._streaming and self.viewer._has_reached_clean_boundary(
-                _stream_boundary_tail(_last_block) if isinstance(_last_block, dict) else ""
+            # 后续只有硬边界立即渲染，其他批次交给 viewer 合并。
+            if self._streaming and (
+                first_live
+                or self.viewer._has_reached_clean_boundary(
+                    _stream_boundary_tail(_last_block) if isinstance(_last_block, dict) else ""
+                )
             ):
                 self.viewer._schedule_render(immediate=immediate_render)
             else:
@@ -7053,8 +7058,11 @@ class MessageCard(SimpleCardWidget):
             self.viewer._reasoning_streaming_started = bool(text.strip())
             self.viewer._thinking_finalized = False
             self.viewer._schedule_render(immediate=True)
+        elif getattr(self.viewer, "_render_v2", False):
+            # 独立思考块可以和正文一样增量追加，无需额外等待预览定时器。
+            self.viewer._schedule_render(immediate=False)
         elif not self._streaming_live_timer.isActive():
-            self._streaming_live_timer.start()
+            self._streaming_live_timer.start(250)
 
     def _flush_streaming_live(self):
         """从当前块刷新预览，首帧、延迟挂载和定时更新使用同一份文本。"""

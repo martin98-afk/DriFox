@@ -582,3 +582,64 @@ def test_digest_snapshot_recomputes_on_inplace_mutation(store):
     assert repo.save({"session_id": "snap", "messages": msgs})
     assert repo.get_full_messages("snap")[0]["content"] == "新内容"
     assert conn.execute("SELECT count(*) FROM session_message_events WHERE session_id='snap'").fetchone()[0] == 2
+
+
+def test_light_save_checks_body_per_occurrence_and_preserves_input(store):
+    repo = store.session_repo
+    original = {"role": "assistant", "content": "答", "meta": {"n": 1}, "diff": "补丁"}
+    tail = [{"role": "user", "content": str(i)} for i in range(3)]
+    assert repo.save({"session_id": "edit", "messages": [original, original, *tail]})
+    light = repo.get("edit")["messages"]
+    ref = light[0]["_x_ref"]
+    assert repo.save({"session_id": "edit", "messages": light})
+    # 正文嵌套编辑，True 和 1 在 Python 中相等，在 JSON 中必须区分。
+    light[1]["meta"]["n"] = True
+    assert repo.save({"session_id": "edit", "messages": light})
+    assert light[0]["_x_ref"] == light[1]["_x_ref"] == ref
+    assert "diff" not in light[1]
+    result = repo.get_full_messages("edit")
+    assert result[0]["meta"]["n"] is not True
+    assert result[1]["meta"]["n"] is True
+    assert result[0]["diff"] == result[1]["diff"] == "补丁"
+    # 主动移除引用后，同样的正文不得命中上次带扩展字段的摘要。
+    assert repo.save({"session_id": "edit", "messages": [{"role": "assistant", "content": "答", "meta": {"n": 1}}]})
+    assert "diff" not in repo.get_full_messages("edit")[0]
+
+
+def test_missing_light_ref_aborts_after_compaction_even_when_cached(store):
+    repo = store.session_repo
+    original = {"role": "assistant", "content": "原文", "reasoning_content": "原始思考"}
+    tail = [{"role": "user", "content": str(i)} for i in range(3)]
+    assert repo.save({"session_id": "removed", "messages": [original, *tail]})
+    light = repo.get("removed")["messages"]
+    assert repo.save({"session_id": "removed", "messages": light})
+    with store._db.atomic_write() as conn:
+        head = message_log.append_change(
+            conn,
+            "removed",
+            1,
+            [message_log.digest(m) for m in [original, *tail]],
+            [message_log.digest(m) for m in tail],
+            tail,
+            (),
+        )
+        message_log.compact_session(conn, "removed", head, keep=1)
+    assert not repo.save({"session_id": "removed", "messages": light})
+    assert repo.get_full_messages("removed") == tail
+
+
+def test_digest_snapshot_limits_do_not_hide_edits(store, monkeypatch):
+    from app.core.store import session_repository
+
+    monkeypatch.setattr(session_repository, "_DIGEST_SNAPSHOT_BYTES", 160)
+    monkeypatch.setattr(session_repository, "_DIGEST_SNAPSHOT_ITEM_BYTES", 90)
+    repo = store.session_repo
+    messages = [{"role": "assistant", "content": "x" * size, "meta": {"n": i}} for i, size in enumerate([8, 100, 8, 8])]
+    assert repo.save({"session_id": "budget", "messages": messages})
+    snapshot, _, weights = repo._digest_snapshot["budget"]
+    assert sum(weights) <= 160
+    assert snapshot[1] is None and snapshot[-1] is None
+    for message in messages:
+        message["meta"]["n"] += 1
+    assert repo.save({"session_id": "budget", "messages": messages})
+    assert repo.get_full_messages("budget") == messages

@@ -1663,7 +1663,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         # 顶栏内置「聊天」常驻 tab（full 卡片 tab 由显隐事件动态增删，
         # 插件常驻 tab 由 _sync_plugin_titlebar_tabs 挂载）
-        self.titleBar.add_tab(CHAT_TAB_ID, "对话", fallback_icon="message-square")
+        self.titleBar.add_tab(CHAT_TAB_ID, "编码", fallback_icon="message-square")
         self._sync_plugin_titlebar_tabs()
 
     def complete_construction(self) -> None:

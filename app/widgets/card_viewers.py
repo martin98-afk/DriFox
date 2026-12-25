@@ -6877,12 +6877,7 @@ class CodeWebViewer(ServoView):
                 // 正式化（patchBlocks 替换节点，新节点内无 live 尾，下次追加时重建）。
                 // 意义：每批从「整块全量 HTML 重传 + Chromium 重排整块」降到
                 // 「增量文本追加」，30KB 回答实测 7.9~14.6MB → 约 0.1MB 量级。
-                // 帧级揭示队列（与 v1 的 window._tw 同算法）。
-                // Python 侧 live_delta 的下发节奏由批处理决定（软边界 100ms 合并 /
-                // 安全定时器 150~500ms），直接 append 到 DOM 就是"一块一块蹦"。
-                // 这里把「到达节奏」与「显示节奏」解耦：Python 只管 push 增量，
-                // rAF 每帧按剩余字数逐步揭示，掉帧时按实际经过
-                // 时间补足欠账，不会越拖越长。
+                // 小包按最近到达间隔摊到多帧；大包和慢帧按积压量加速追赶。
                 window._v2tw = {{
                     buf: "",          // 待揭示文本
                     raf: 0,           // rAF 句柄（0 = 未运行）
@@ -6894,6 +6889,8 @@ class CodeWebViewer(ServoView):
                     reasoning: false, // 当前尾态是否属于思考块（决定 think-compact 类）
                     credit: 0,        // 不足一个字符的本帧时间预算留给下一帧
                     charsPerMs: 0,
+                    arrival: 0,       // 同一块上次入队时间
+                    period: 90,       // 正文通常每 80~100ms 一批
                     richTargets: [],  // 已格式化尾部待写入的文本节点，按逆序消费
                     REPORT_MS: 40     // 高度上报节流（与 v1 _twStep 同口径）
                 }};
@@ -6971,14 +6968,19 @@ class CodeWebViewer(ServoView):
                     if (reasoning) live.scrollTop = live.scrollHeight;
                     return true;
                 }};
+                function accrueRevealCredit(st, now) {{
+                    // 入队提速前先结算旧速率，避免把上一帧的等待时间算给刚到的大包。
+                    if (now <= st.last) return;
+                    st.credit += Math.min(64, now - st.last) * st.charsPerMs;
+                    st.last = now;
+                }}
                 window._v2LiveStep = function (ts) {{
                     var st = window._v2tw;
                     if (!st) return;
                     st.raf = 0;
                     if (!st.buf) return;
                     var now = (typeof ts === 'number' && ts > 0) ? ts : performance.now();
-                    st.credit += Math.min(64, Math.max(0, now - st.last)) * st.charsPerMs;
-                    st.last = now;
+                    accrueRevealCredit(st, now);
                     var n = Math.min(st.buf.length, Math.floor(st.credit));
                     if (!n) {{
                         st.raf = requestAnimationFrame(window._v2LiveStep);
@@ -7014,6 +7016,7 @@ class CodeWebViewer(ServoView):
                     if (!st) return;
                     if (st.raf) {{ cancelAnimationFrame(st.raf); st.raf = 0; }}
                     st.credit = 0;
+                    st.arrival = 0;
                     if (!st.buf) return;
                     var t = st.buf;
                     st.buf = "";
@@ -7027,6 +7030,7 @@ class CodeWebViewer(ServoView):
                     if (st.raf) {{ cancelAnimationFrame(st.raf); st.raf = 0; }}
                     st.buf = "";
                     st.credit = 0;
+                    st.arrival = 0;
                     st.richTargets = [];
                     st.node = null;
                 }};
@@ -7048,11 +7052,22 @@ class CodeWebViewer(ServoView):
                         reportHeightDebounced();
                         return true;
                     }}
-                    // 零星 token 迅速跟上，大包约 300ms 消化；密集小帧共享小数字符预算。
-                    st.charsPerMs = Math.max(0.10, st.buf.length / 300);
+                    // 同一帧中切片和富文本替换可能多次入队，不把它们当成网络加速。
+                    const now = performance.now();
+                    if (st.raf) accrueRevealCredit(st, now);
+                    const gap = now - st.arrival;
+                    if (!st.arrival || gap > 250) {{
+                        st.period = 90;
+                    }} else if (gap >= 16) {{
+                        st.period += (Math.min(gap, 140) - st.period) * 0.35;
+                    }}
+                    st.arrival = now;
+                    // 略留余量吸收包间抖动。单字无需等凑包，突发长文最多摊到 200ms。
+                    const span = Math.min(200, Math.max(st.period * 1.25, st.buf.length * 3));
+                    st.charsPerMs = Math.max(1 / 32, st.buf.length / span);
                     if (!st.raf) {{
-                        st.credit = 0;
-                        st.last = performance.now();
+                        st.credit = st.buf.length === 1 ? 1 : 0.5;
+                        st.last = now;
                         st.raf = requestAnimationFrame(window._v2LiveStep);
                     }}
                     return true;
@@ -7126,8 +7141,10 @@ class CodeWebViewer(ServoView):
                     const pending = [];
                     function visit(node) {{
                         if (node.nodeType === 3) {{
-                            const keep = Math.min(shown, node.length);
+                            let keep = Math.min(shown, node.length);
                             shown -= keep;
+                            // 格式化会吃掉 Markdown 标记，旧进度可能刚好落在表情符号中间。
+                            if (keep && keep < node.length && /[\\uDC00-\\uDFFF]/.test(node.data[keep])) keep++;
                             if (keep < node.length) {{
                                 const rest = node.substringData(keep, node.length - keep);
                                 node.deleteData(keep, rest.length);
@@ -9013,6 +9030,7 @@ class CodeWebViewer(ServoView):
     # 硬边界合并窗：距上次渲染不足该值时并入窗口末尾一次全量渲染。
     # 意义见 _schedule_render 硬边界分支注释（流式分配风暴削频）。
     _HARD_BOUNDARY_MERGE_MS = 80
+    _V2_PATCH_INTERVAL_MS = 32
     # [P2-8 F1] tail 行内渲染降载：软边界 ~每 30 字触发一次全量 tail convert
     # （主线程同步），无空行长文 tail 线性增长 → 总开销 O(n²)。增量阈值 512
     # 字符（≈中文 2-4 句，触发频率降 ~16 倍）+ 时间旁路 1.5s（保证慢速流式
@@ -9522,7 +9540,15 @@ class CodeWebViewer(ServoView):
             self._perform_update()
             return
 
-        # ── 差量渲染策略 ──
+        # v2 的正文和独立思考共用块补丁。按上次派发时间限频，稀疏包只等
+        # 当前事件循环结束。懒回调尚未执行，不能拿上一批的标点决定本批延迟。
+        if self._streaming and self.__dict__.get("_render_v2", False):
+            if not self._render_timer.isActive():
+                elapsed_ms = int((time.monotonic() - self._last_render_ts) * 1000)
+                self._render_timer.start(max(0, self._V2_PATCH_INTERVAL_MS - elapsed_ms))
+            return
+
+        # ── v1 差量渲染策略 ──
         # 增量纯文本已由 _append_text_incremental 即时显示到 DOM，
         # 全量 HTML 渲染仅在以下时机触发，避免 O(n) 逐帧重排：
         # 1. 自然边界触发（由 append_chunk 检测到并传 immediate=True）
@@ -9567,13 +9593,8 @@ class CodeWebViewer(ServoView):
                 else:
                     self._perform_update()
                 return
-            # v1 有独立的逐字注入；v2 只能等块补丁。沿用 v1 的 300ms
-            # 兜底会把连续输入攒成一团。首帧快出，后续保留合并以免逐 token 重排。
             if not self._render_timer.isActive():
-                interval = self._current_adaptive_interval
-                if self.__dict__.get("_render_v2", False):
-                    interval = min(interval, 40 if self._last_rendered_markdown else 16)
-                self._render_timer.start(interval)
+                self._render_timer.start(self._current_adaptive_interval)
         else:
             # 非流式模式（历史加载）：40ms 防抖后渲染
             if not self._render_timer.isActive():
@@ -10931,11 +10952,14 @@ class CodeWebViewer(ServoView):
             # 未闭合的 widget / 图表 fence 内是实现源码。只把 fence 起点之前的
             # 前缀交给 live DOM，闭合后再由切片或尾部 Markdown 一次性渲染成组件。
             visible_live_text = live_text if live_reasoning else _tail_before_unclosed_block(live_text, self._stream_scan_applicable(live_text))
-            new_prose = (first_render and len(blocks) == 1) or (
+            new_live_block = (first_render and len(blocks) == 1) or (
                 not force_full and self._v2_last is not None and live_index >= self._v2_last.total_blocks
             )
-            first_burst = new_prose and not live_reasoning and len(live_text) > 8
-            visible_initial_text = visible_live_text[:8] if first_burst else visible_live_text
+            # 首屏立即给出一小段，短包也留给后续帧，避免首批整包跳出后长时间停顿。
+            visible_initial_text = visible_live_text
+            if new_live_block:
+                initial_len = min(8, max(1, len(visible_live_text) // 4))
+                visible_initial_text = visible_live_text[:initial_len]
             _t_blocks = time.perf_counter()
             mr = render_message(
                 blocks,
@@ -10953,14 +10977,14 @@ class CodeWebViewer(ServoView):
             self._perf_bump("perf.blocks_n", 1)
             self._perf_bump("perf.blocks_ms", (time.perf_counter() - _t_blocks) * 1000.0)
             self._v2_last = mr
-            if first_burst:
+            if len(visible_initial_text) < len(visible_live_text):
                 self._v2_first_reveal_until = time.monotonic() + 0.6
                 live_delta = visible_live_text[len(visible_initial_text):]
             elif self._v2_live_key == live_key_now:
                 # 同块续写：只下发新增文本（首帧 / force_full 时 html 已含全量）
                 if visible_live_text.startswith(self._v2_live_sent):
                     live_delta = visible_live_text[len(self._v2_live_sent) :]
-            reveal_tail = new_prose or (not force_full and self._v2_live_key == live_key_now)
+            reveal_tail = new_live_block or (not force_full and self._v2_live_key == live_key_now)
             self._v2_live_key = live_key_now
             self._v2_live_sent = visible_live_text
             # [B6] 尾部行内格式化：_extract_closed_segments 对无空行的中文长段落

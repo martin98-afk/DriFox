@@ -5,6 +5,7 @@
 从 SessionStore 中提取的会话 CRUD 逻辑。
 """
 
+import copy
 import hashlib
 from collections import OrderedDict
 from datetime import datetime
@@ -33,10 +34,10 @@ KEEP_RECENT_ROUNDS = 3
 # 事件链自动归并：revision 超过阈值时压回最近 8 个版本，避免长会话 events/旧对象无限增长
 _AUTO_COMPACT_EVENTS = 32
 _AUTO_COMPACT_KEEP = 8
-# 每份摘要快照仅保留小消息的规范化 JSON，不持有会话对象或超大工具结果。
+# 按规范化 JSON 字节限制快照负载，保留活跃会话的追加快路径，跳过超大单条。
 _DIGEST_SNAPSHOT_SESSIONS = 2
-_DIGEST_SNAPSHOT_BYTES = 2 * 1024 * 1024
-_DIGEST_SNAPSHOT_ITEM_BYTES = 128 * 1024
+_DIGEST_SNAPSHOT_BYTES = 8 * 1024 * 1024
+_DIGEST_SNAPSHOT_ITEM_BYTES = 256 * 1024
 _EXTRAS_BASELINE_SESSIONS = 32
 # 剥离哨兵：轻量消息携带的绝对索引（int）。渲染/轨迹懒读据此定位 extras 行；
 # 老消息与保活窗内消息无哨兵 → 字段本就在消息里，无需查表。
@@ -746,8 +747,9 @@ class SessionRepository:
         self._db = db_manager
         # 已提交版本和对象引用。事务内核对版本，重启和淘汰后可由日志重建。
         self._content_hash_cache: OrderedDict[str, tuple] = OrderedDict()
-        # 同位置的规范化 JSON 相等时复用摘要，None 表示不缓存该消息。
-        self._digest_snapshot: OrderedDict[str, tuple[list[bytes | None], list[bytes]]] = OrderedDict()
+        # 完整消息存独立副本，轻量消息只存核对过的正文 bytes，None 为未缓存。
+        # 两种表示不可互相命中，否则去掉引用的普通消息可能重新带上旧扩展字段。
+        self._digest_snapshot: OrderedDict[str, tuple[list, list[bytes], list[int]]] = OrderedDict()
         # RLock 而非 Lock：get() 可能在持锁状态下再次访问缓存。
         self._cache_lock = RLock()
     @property
@@ -901,6 +903,7 @@ class SessionRepository:
         """在保存事务内核对引用和正文。仅编辑过的轻量消息需要读回扩展字段。"""
         conn = self._db._conn
         reused = {}
+        old, digests, _ = self._digest_snapshot.get(session_id, ([], [], []))
         keys = list(pending)
         for start in range(0, len(keys), 400):
             batch = keys[start : start + 400]
@@ -911,9 +914,13 @@ class SessionRepository:
                 (session_id, *batch),
             )
             for key, body in rows:
-                original = message_log.canonical_bytes(deserialize(body))
+                # 查询仍须确认对象存在。相同摘要的正文不可变，复用已校验的字节可省去反复解压。
+                indices = pending.pop(key)
+                first = indices[0]
+                previous = old[first] if first < len(old) and digests[first] == key else None
+                original = previous if isinstance(previous, bytes) else message_log.canonical_bytes(deserialize(body))
                 extra = None
-                for index in pending.pop(key):
+                for index in indices:
                     msg = messages[index]
                     if message_log.canonical_bytes(msg) == original:
                         reused[index] = key
@@ -936,7 +943,7 @@ class SessionRepository:
         # 仅复制可能被补齐或替换的可变容器。索引是视图属性，不参与正文身份计算。
         # 普通纯文本会话无需执行补齐和图片扫描，也无需复制历史消息。
         if all(OFFLOAD_IDX_FIELD not in msg and not isinstance(msg.get("content"), list) for msg in messages):
-            return messages, {}
+            return list(messages), {}
         prepared = []
         for msg in messages:
             if OFFLOAD_IDX_FIELD in msg or isinstance(msg.get("content"), list):
@@ -971,29 +978,44 @@ class SessionRepository:
         return prepared, reused
 
     def _compute_digests(self, session_id: str, messages: list, reused: dict[int, bytes]) -> list[bytes]:
-        """用有界的不可变快照检测嵌套编辑。已核对的轻量消息直接使用完整对象的摘要。"""
-        old, digests = self._digest_snapshot.get(session_id, ([], []))
-        snapshot: list[bytes | None] = []
-        current: list[bytes] = []
-        remaining = _DIGEST_SNAPSHOT_BYTES
-        for i, msg in enumerate(messages):
+        """有界的独立快照用于检测嵌套编辑，不能直接保存调用方的可变对象。"""
+        old, digests, sizes = self._digest_snapshot.get(session_id, ([], [], []))
+        prefix = len(old)
+        if prefix and not reused and len(messages) >= prefix and messages[:prefix] == old:
+            # 纯追加仍由 CPython 比较旧前缀，不序列化历史。未缓存的槽为 None，必定失配。
+            self._digest_snapshot.move_to_end(session_id)
+            if len(messages) == prefix:
+                return digests
+            snapshot, current, weights = old.copy(), digests.copy(), sizes.copy()
+        else:
+            prefix = 0
+            snapshot, current, weights = [], [], []
+        remaining = _DIGEST_SNAPSHOT_BYTES - sum(weights)
+        for i in range(prefix, len(messages)):
+            msg = messages[i]
             if i in reused:
-                current.append(reused[i])
-                snapshot.append(None)
-                continue
-            raw = message_log.canonical_bytes(msg)
-            previous = old[i] if i < len(old) else None
-            if previous is not None and raw == previous:
+                key = reused[i]
+                current.append(key)
+                previous = old[i] if i < len(old) and digests[i] == key else None
+                saved = previous if isinstance(previous, bytes) else message_log.canonical_bytes(msg)
+                size = len(saved)
+            elif i < len(old) and msg == old[i]:
                 current.append(digests[i])
-                raw = previous
+                size = sizes[i]
+                saved = old[i]
             else:
+                raw = message_log.canonical_bytes(msg)
                 current.append(hashlib.sha256(raw).digest())
-            if len(raw) <= _DIGEST_SNAPSHOT_ITEM_BYTES and len(raw) <= remaining:
-                remaining -= len(raw)
-                snapshot.append(raw)
+                size = len(raw)
+                saved = None
+            if size <= _DIGEST_SNAPSHOT_ITEM_BYTES and size <= remaining:
+                remaining -= size
+                snapshot.append(saved if saved is not None else copy.deepcopy(msg))
+                weights.append(size)
             else:
                 snapshot.append(None)
-        self._digest_snapshot[session_id] = (snapshot, current)
+                weights.append(0)
+        self._digest_snapshot[session_id] = (snapshot, current, weights)
         self._digest_snapshot.move_to_end(session_id)
         if len(self._digest_snapshot) > _DIGEST_SNAPSHOT_SESSIONS:
             self._digest_snapshot.popitem(last=False)

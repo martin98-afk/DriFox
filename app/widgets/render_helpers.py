@@ -20,11 +20,11 @@ from app.utils.design_tokens import Colors, _get_global_font, chat_font_family, 
 # invalidate_render_caches 所清的 diff formatter/lexer 缓存现居新模块，一并 re-export。
 from app.utils.diff_highlight import (
     _DIFF_FORMATTER_CACHE,
-    _highlight_code_line_cached,
     _DIFF_LEXER_CACHE,
     _TEXT_LEXER,
     _get_diff_lexer,
     _highlight_code_line,
+    _highlight_code_line_cached,
     _highlighted_word_diff_html,
     _sync_diff_style_to_theme,
     set_diff_highlight_style,
@@ -475,7 +475,9 @@ _DIFF_HEADERS = re.compile(r"\n(?:--- |\+\+\+ )[^\n]*")
 
 def _summarize_diff(diff_text: str) -> dict:
     """按行首计数，仅为文件头分配字符串。兼容 splitlines 支持的其它行分隔符。"""
-    if any(sep in diff_text for sep in "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
+    if "\r" in diff_text:
+        diff_text = diff_text.replace("\r\n", "\n").replace("\r", "\n")
+    if any(sep in diff_text for sep in "\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         diff_text = "\n".join(diff_text.splitlines())
 
     def count_changes(sign: str) -> int:

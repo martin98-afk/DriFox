@@ -3,7 +3,7 @@
 
 不变量：
   - 一个会话同一时刻最多一个活跃 run（``run_active``）。
-  - ``pinned``（有订阅者或 run 活跃）的运行时不可释放；无引用进入冷却
+  - ``pinned``（有订阅者、排队或 run 活跃）的运行时不可释放；无引用进入冷却
     （``idle_since``），由 ConversationService 按 TTL 释放。
   - 重对象（worker / 引擎实例 / 消息体）的创建与释放由 Service 通过
     release 钩子处理，本模块只做状态记账。
@@ -62,6 +62,7 @@ class SessionRuntime:
         "session_id",
         "subscriptions",
         "run_active",
+        "queued",
         "current_request_id",
         "created_at",
         "last_active_at",
@@ -73,6 +74,7 @@ class SessionRuntime:
         self.session_id = session_id
         self.subscriptions: list[SessionSubscription] = []
         self.run_active: bool = False
+        self.queued = False
         self.current_request_id: str = ""
         self.created_at = now
         self.last_active_at = now
@@ -82,8 +84,8 @@ class SessionRuntime:
 
     @property
     def pinned(self) -> bool:
-        """有订阅者或 run 活跃 → 不可释放。"""
-        return bool(self.subscriptions) or self.run_active
+        """有订阅者、排队或 run 活跃 → 不可释放。"""
+        return bool(self.subscriptions) or self.run_active or self.queued
 
     def refresh_idle(self, now: float) -> None:
         """按引用状态刷新冷却起点。"""

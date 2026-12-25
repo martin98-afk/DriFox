@@ -3,9 +3,8 @@
 
 对应 2026-10-31 的流式观感改造（A/B/C 三项）：
 
-A. **帧级揭示**：Python 下发节奏由批处理决定（软边界 100ms 合并 / 安全定时器
-   150~500ms），直接 append 到 DOM 就是「文字一块块蹦」。JS 侧 ``window._v2tw``
-   队列把到达节奏与显示节奏解耦（rAF 指数追赶，同 v1 打字机算法）。
+A. **帧级揭示**：Python 按距上次派发的时间合并块补丁；JS 侧 ``window._v2tw``
+   按到达间隔与积压字数分帧显示。
 B. **前缀切片**：``_extract_closed_segments`` 切出已闭合段立刻走 markdown，
    未闭合尾部保持纯文本 —— 修「格式露源码」。
 B'. **尾部行内格式化**：无空行中文长段落切不出闭合段（实测 stable=0），
@@ -96,6 +95,39 @@ def _long_with_boundary(n: int = 600) -> str:
     return "段落内容测试。" * (n // 7 + 1) + "\n\n" + "第二段内容。" * 40 + "\n\n"
 
 # ── A. 帧级揭示：Python 只用 _v2LiveAppend 入口（JS 内部再按帧揭示）────────
+
+def test_patch_timer_waits_only_for_remaining_interval(monkeypatch):
+    """上一批的标点不影响当前包。密集包共享截止时间，稀疏包在下次事件循环派发。"""
+    viewer = _make_viewer(monkeypatch, [])
+    viewer._markdown_text = "上一次渲染的句子。"
+    viewer._last_render_ts = 10.0
+    monkeypatch.setattr("app.widgets.card_viewers.time.monotonic", lambda: 10.015625)
+    timer = viewer._render_timer
+    viewer._schedule_render()
+    assert timer.isActive() and timer.interval() == viewer._V2_PATCH_INTERVAL_MS - 15
+    monkeypatch.setattr("app.widgets.card_viewers.time.monotonic", lambda: 10.125)
+    viewer._schedule_render()
+    assert timer.interval() == viewer._V2_PATCH_INTERVAL_MS - 15
+    timer.stop()
+    viewer._schedule_render()
+    assert timer.isActive() and timer.interval() == 0
+    timer.stop()
+
+
+@pytest.mark.parametrize(("kind", "field"), [("text", "text"), ("reasoning", "content")])
+def test_short_first_batch_reveals_in_steps_without_replaying_on_rebuild(monkeypatch, kind, field):
+    blocks = [{"type": kind, field: "春夏秋冬"}]
+    viewer = _make_viewer(monkeypatch, blocks)
+    assert viewer._perform_update_v2()
+    script = _all_js(viewer)
+    assert "春夏秋冬" not in script
+    assert "春</div>" in script and '"夏秋冬"' in script
+    viewer._page.js_calls.clear()
+    viewer._needs_full_render = True
+    assert viewer._perform_update_v2()
+    assert "春夏秋冬" in _all_js(viewer)
+    assert "_v2LiveAppend(" not in _all_js(viewer)
+
 
 def test_growth_goes_through_frame_queue_entry(monkeypatch):
     """续写必须走 _v2LiveAppend（进 JS 揭示队列），而不是直接改 DOM。"""

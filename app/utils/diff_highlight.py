@@ -27,7 +27,7 @@ from app.utils.render_cache import render_cache
 # noclasses=False：token 只带 class，颜色由骨架 #hl-css 的 .line-code 规则决定，
 # 同一份 diff HTML 在深浅主题间通用（noclasses=True 会把颜色固化进 style，
 # 切主题必须重渲整段 diff 才能换色）。
-_DIFF_FORMATTER_CACHE: dict = {"style": None, "formatter": None}
+_DIFF_FORMATTER_CACHE: dict[str, HtmlFormatter] = {}
 
 
 # 行内 diff 高亮风格（与 message_card.py 同步，由 set_diff_highlight_style 切换）
@@ -61,16 +61,19 @@ def set_diff_highlight_style(style_name: str):
     global _current_diff_style
     if style_name != _current_diff_style:
         _current_diff_style = style_name
-        _DIFF_FORMATTER_CACHE["style"] = None
+        _DIFF_FORMATTER_CACHE.clear()
 
 
 def _get_diff_formatter(style: str | None = None):
     """获取 diff 高亮 formatter，随风格切换重建（缺省用当前全局风格）"""
     style = style or _current_diff_style
-    if _DIFF_FORMATTER_CACHE["style"] != style:
-        _DIFF_FORMATTER_CACHE["style"] = style
-        _DIFF_FORMATTER_CACHE["formatter"] = HtmlFormatter(nowrap=True, style=style, noclasses=False)
-    return _DIFF_FORMATTER_CACHE["formatter"]
+    # 清理缓存后允许从空字典重建。构造成功后才发布，后台任务只返回自己的局部引用。
+    formatter = _DIFF_FORMATTER_CACHE.get(style)
+    if formatter is None:
+        formatter = HtmlFormatter(nowrap=True, style=style, noclasses=False)
+        _DIFF_FORMATTER_CACHE.clear()
+        _DIFF_FORMATTER_CACHE[style] = formatter
+    return formatter
 
 
 _TEXT_LEXER = TextLexer()
