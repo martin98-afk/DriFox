@@ -1,0 +1,197 @@
+"""能力目录的只读倒排索引。只索引短元数据，查询时不加载工具定义或技能正文。"""
+
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from array import array
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Iterable
+
+_WORD = re.compile(r"[\u3400-\u9fff]+|(?:(?![\u3400-\u9fff])[^\W_])+", re.UNICODE)
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_STEPS = re.compile(r"[，,、。；;！!\n]+|然后|接着|之后再|再(?=[将把查搜写发生成导整汇转通运执读])|并且|同时|并(?=[将把查搜写发生成导整汇转通运执读])|\b(?:then|and then)\b", re.I)
+_FILLER = re.compile(r"请帮我|帮我|我想要?|我需要|能不能|可不可以|请问|一下|请|把|将|的")
+_STOP = frozenset("a an and as at by can could for from help i in into me my of on please the this that it to with you".split())
+# 同义词只扩展查询，不把翻译词写进所有文档。直接命中权重更高。
+_CONCEPTS = (
+    "查询 查找 搜索 检索 查阅 search lookup find query",
+    "读取 打开 read open",
+    "写入 保存 write save",
+    "下载 download fetch",
+    "文件 file files",
+    "网页 网站 web website",
+    "销售 sales",
+    "数据 data",
+    "汇总 统计 summarize aggregate",
+    "分析 analysis analyze",
+    "报告 报表 report reports",
+    "生成 创建 制作 create generate",
+    "表格 电子表格 spreadsheet excel xlsx",
+    "演示 幻灯 讲稿 文稿 ppt pptx slides presentation",
+    "发送 推送 通知 send notify post",
+    "邮件 邮箱 email mail",
+    "消息 message messages",
+    "团队 team",
+    "日历 日程 calendar schedule",
+    "工单 ticket tickets",
+    "审查 评审 审核 review",
+    "代码 code",
+    "测试 test tests testing",
+    "执行 运行 run execute",
+    "定义 definition definitions",
+    "跳转 goto",
+    "符号 symbol symbols",
+    "转换 convert conversion",
+    "发票 invoice invoices",
+    "文档 document documents docx",
+    "翻译 translate translation",
+    "图像 图片 image images",
+    "提醒 reminder remind",
+    "钩子 hook hooks",
+    "技能 skill skills",
+    "代理 智能体 subagent agent",
+)
+_SYNONYMS = {word: group.split() for group in _CONCEPTS for word in group.split()}
+
+
+def _normalize(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold().strip()
+
+
+def _tokens(text: str):
+    for word in _WORD.findall(_normalize(_CAMEL.sub(" ", text))):
+        if "\u3400" <= word[0] <= "\u9fff":
+            if len(word) == 1:
+                yield word
+            else:
+                for i in range(len(word) - 1):
+                    yield word[i : i + 2]
+        elif word not in _STOP:
+            yield word
+
+
+def _terms(query: str) -> dict[str, float]:
+    tokens = list(dict.fromkeys(_tokens(_FILLER.sub(" ", query))))[:32]
+    weighted = dict.fromkeys(tokens, 1.0)
+    for token in tokens:
+        for synonym in _SYNONYMS.get(token, ()):
+            weighted.setdefault(synonym, 0.58)
+    # 连续中文里的长词也能跨语言召回，避免只查相邻双字时漏掉英文名。
+    for phrase, target in (("语言服务器", "lsp"), ("拉取请求", "pull request"), ("子代理", "subagent"), ("子智能体", "subagent")):
+        if phrase in query:
+            for word in target.split():
+                weighted.setdefault(word, 0.8)
+    return weighted
+
+
+class CapabilityIndex:
+    """按名称、别名、分组和说明加权的 BM25。索引段可独立失效，统一计算词频和长度。"""
+
+    def __init__(self, rows: Iterable[tuple[str, str, tuple[str, ...], str, str]]):
+        self.keys: list[tuple[str, str]] = []
+        self.lengths = array("I")
+        self.postings: dict[str, array] = {}
+        self.total = 0
+        for kind, name, aliases, group, description in rows:
+            # 描述重复同一个词不应压过名称和别名。文长仍计入重复词。
+            weights = Counter(_tokens(description[:512]))
+            repeats = sum(max(0, freq - 2) for freq in weights.values())
+            for token in weights:
+                weights[token] = min(weights[token], 2)
+            weights.update(_tokens(group[:128]))
+            for alias in aliases:
+                if alias:
+                    weights.update(dict.fromkeys(_tokens(alias[:160]), 4))
+                    weights["=" + _normalize(alias)] = 1
+            weights.update(dict.fromkeys(_tokens(name), 7))
+            weights["!" + _normalize(name)] = 1
+            number = len(self.keys)
+            self.keys.append((kind, name))
+            self.lengths.append(len(weights) + repeats)
+            self.total += len(weights) + repeats
+            for term, freq in weights.items():
+                if term not in self.postings:
+                    self.postings[term] = array("Q")
+                # 低 8 位存饱和词频，避免每个倒排项持有元组和两个 Python 整数。
+                self.postings[term].append((number << 8) | min(freq, 255))
+
+        self.words = sorted(t for t in self.postings if t.isascii() and t.isalpha())
+
+    @staticmethod
+    def intents(queries: list[str]) -> list[str]:
+        steps = (s.strip() for query in queries[:8] for s in _STEPS.split(query[:512]))
+        return list(dict.fromkeys(step for step in steps if step))[:8]
+
+    def _prefix(self, term: str):
+        if term.isascii() and term.isalpha() and len(term) >= 3:
+            start = bisect_left(self.words, term)
+            for word in self.words[start : start + 24]:
+                if not word.startswith(term):
+                    break
+                yield word
+
+    def rank(self, query: str, other: CapabilityIndex, *, strict=False) -> list[tuple[str, str]]:
+        """合并两个索引段。相同分值保持目录顺序，避免分页时同分项漂移。"""
+        segments = (self, other)
+        total = sum(len(segment.keys) for segment in segments)
+        if not total:
+            return []
+        average = sum(segment.total for segment in segments) / total
+        terms = _terms(query)
+        exact = _normalize(query)
+        groups = {}
+        # search 短关键词保留空格 AND 语义，discover 允许自然语言部分命中。
+        words = query.split()
+        if strict and 1 < len(words) <= 3:
+            for i, word in enumerate(words):
+                for term in _terms(word):
+                    groups[term] = groups.get(term, 0) | (1 << i)
+        roots = {term: _SYNONYMS.get(term, (term,))[0] for term in terms}
+        for term in tuple(terms):
+            if terms[term] != 1.0:
+                continue
+            for segment in segments:
+                for word in segment._prefix(term):
+                    terms.setdefault(word, 0.65)
+                    roots.setdefault(word, roots[term])
+                    if groups:
+                        groups[word] = groups.get(word, 0) | groups.get(term, 0)
+        required = 0
+        for bit in groups.values():
+            required |= bit
+        coverage = {}
+        scores: dict[tuple[str, str], float] = {}
+        # 同一个概念的中英文、别名和前缀只取最高分，避免双语描述重复加分。
+        concepts = {}
+        for term, weight in terms.items():
+            concepts.setdefault(roots[term], []).append((term, weight))
+        for variants in concepts.values():
+            best = {}
+            for term, weight in variants:
+                df = sum(len(segment.postings.get(term, ())) for segment in segments)
+                if not df:
+                    continue
+                idf = math.log1p((total - df + 0.5) / (df + 0.5))
+                for segment in segments:
+                    for packed in segment.postings.get(term, ()):
+                        index, tf = packed >> 8, packed & 255
+                        key = segment.keys[index]
+                        if required:
+                            coverage[key] = coverage.get(key, 0) | groups.get(term, 0)
+                        norm = 1.2 * (0.4 + 0.6 * segment.lengths[index] / average)
+                        score = weight * idf * tf * 2.2 / (tf + norm)
+                        if score > best.get(key, 0):
+                            best[key] = score
+            for key, score in best.items():
+                scores[key] = scores.get(key, 0.0) + score
+        if required:
+            scores = {key: value for key, value in scores.items() if coverage.get(key) == required}
+        for segment in segments:
+            for prefix, boost in (("!", 1_000_000), ("=", 100_000)):
+                for packed in segment.postings.get(prefix + exact, ()):
+                    key = segment.keys[packed >> 8]
+                    scores[key] = scores.get(key, 0.0) + boost
+        return sorted(scores, key=scores.__getitem__, reverse=True)

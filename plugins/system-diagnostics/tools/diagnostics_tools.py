@@ -366,7 +366,7 @@ def register(registry):
     registry.register(
         "lsp", _LSP_SCHEMA, impl=_lsp_impl,
         danger="safe", icon="工具", cn_name="LSP",
-        group=GROUP_DIAG, description="LSP代码智能操作",
+        group=GROUP_DIAG, description="LSP 语言服务器代码诊断、跳转定义、查找引用和符号",
         preview=_preview_lsp,
         summarize=make_summarize_from_preview(_preview_lsp),
         metadata={

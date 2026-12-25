@@ -28,6 +28,7 @@ class RegistryProxy:
 
     _READ_ATTRS = (
         "names",
+        "version",
         "list",
         "schemas",
         "get",

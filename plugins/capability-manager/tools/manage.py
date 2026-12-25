@@ -61,7 +61,7 @@ def register(registry):
         icon="工具",
         cn_name="AI 接管",
         group="能力管理",
-        description="管理常用工具、技能及自动化钩子",
+        description="管理常用工具、技能及自动化钩子，可设置每轮结束时提醒",
         aliases=["ManageCapabilities"],
         metadata={"permission_arg": "action"},
     )

@@ -770,6 +770,7 @@ def register(registry) -> None:
             reg = ToolRegistry.get_instance()
             return {
                 "names": reg.names,
+                "version": reg.version,
                 "list": reg.list,
                 "schemas": reg.schemas,
                 "get": reg.get,

@@ -34,6 +34,8 @@
         "sync.register",
         "tool.inject",
         "tool.read",
+        "agent.read",
+        "plugin.config.read",
         "window.host",
         "window.current"
     ]
