@@ -558,7 +558,7 @@ class TestTempTabVisual:
     def test_temp_tab_context_menu_hides_branch_item(self, panel):
         """temp 页右键菜单无「分支标签页」入口（分支对不落盘页无意义）"""
         panel.add_tab("临时 · 新对话")
-        host = SimpleNamespace(_window_id="win_77", _windows=[SimpleNamespace(_is_temp_scope=True)])
+        host = SimpleNamespace(_window_id="win_77", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: True)
         with patch.object(panel, "_resolve_tab_host", return_value=host):
             fake = _trigger_context_menu(panel, "分支标签页")
         labels = [a.text() for a in fake.actions]
@@ -569,7 +569,7 @@ class TestTempTabVisual:
     def test_normal_tab_context_menu_keeps_branch_item(self, panel):
         """对照：普通页右键菜单保留「分支标签页」"""
         panel.add_tab("普通会话")
-        host = SimpleNamespace(_window_id="win_01", _windows=[SimpleNamespace(_is_temp_scope=False)])
+        host = SimpleNamespace(_window_id="win_01", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: False)
         with patch.object(panel, "_resolve_tab_host", return_value=host):
             fake = _trigger_context_menu(panel, "分支标签页")
         labels = [a.text() for a in fake.actions]
@@ -582,7 +582,7 @@ class TestTempTabVisual:
         旧代码 None == None 为 True → 误发 tabBranchRequested。
         """
         panel.add_tab("临时 · 新对话")
-        host = SimpleNamespace(_window_id="win_77", _windows=[SimpleNamespace(_is_temp_scope=True)])
+        host = SimpleNamespace(_window_id="win_77", _activity_strip=SimpleNamespace(session_at=lambda i: "sid"), _is_temp_session=lambda sid: True)
         emitted: list = []
         panel.tabBranchRequested.connect(lambda i: emitted.append(("branch", i)))
         panel.tabCloseRequested.connect(lambda i: emitted.append(("close", i)))

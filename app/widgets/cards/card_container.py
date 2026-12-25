@@ -752,11 +752,12 @@ class CardContainer(QWidget):
         连续触发 _do_expand（每次都会 activate 布局 → 级联 Resize → 再触发）。
         卡片 show/hide 事件仍立即展开，防止父容器高度为 0 时卡片不可见。
         """
-        # 窗口拖拽过程中跳过容器展开/折叠，防止布局级联干扰
+        # 拖拽期间仍须处理覆盖层显隐，否则首次打开全页卡会只切换左栏。
+        # 覆盖层不调整 splitter，只有 resize 重算需要节流。
         try:
             from app.utils.window_drag_state import any_window_dragging
 
-            if any_window_dragging:
+            if any_window_dragging and (not self._overlay_mode or source == "resize"):
                 return
         except ImportError:
             pass

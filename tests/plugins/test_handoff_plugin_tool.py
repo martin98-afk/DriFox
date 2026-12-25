@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""handoff 插件工具：switch=true 时写 pending 并登记三个动作"""
+"""handoff 插件工具：switch=true 时登记一次定向交接"""
 
 import importlib.util
 import json
@@ -31,12 +31,12 @@ class _Caps:
     def __call__(self, cap_id):
         if cap_id == "state.kv":
             return self.kv_api
-        if cap_id in ("session.interrupt", "session.new", "session.send"):
-            return lambda **kw: self.actions.append(cap_id)
+        if cap_id == "session.handoff":
+            return lambda **kw: self.actions.append(cap_id) is None
         return None
 
 
-def test_switch_true_writes_pending_and_enqueues(tmp_path, monkeypatch):
+def test_switch_true_enqueues_one_handoff_without_pending_file(tmp_path, monkeypatch):
     mod = _load_tool()
     caps = _Caps()
     monkeypatch.setattr(mod, "caps_for", caps)
@@ -49,12 +49,8 @@ def test_switch_true_writes_pending_and_enqueues(tmp_path, monkeypatch):
 
     assert res.success is True
     assert res.end_turn is True  # 插件通用契约：写完即本轮收尾
-    # 待注入内容走文件通道（不依赖窗口级 state.kv，SessionStart 期间 host 常不可用）
-    pending_file = tmp_path / "plugin_data" / "system-handoff" / "pending.json"
-    assert pending_file.is_file()
-    assert json.loads(pending_file.read_text(encoding="utf-8"))["source_session_id"] == "s1"
-    assert "handoff_active" in caps.kv  # 只留防重入标记
-    assert caps.actions == ["session.interrupt", "session.new", "session.send"]
+    assert not (tmp_path / "plugin_data" / "system-handoff" / "pending.json").exists()
+    assert caps.actions == ["session.handoff"]
     assert (tmp_path / ".drifox" / "handoff" / "s1.md").is_file()
 
 
@@ -103,7 +99,7 @@ def test_manifest_declares_used_capabilities():
 
     manifest = _ROOT / "plugins" / "system-handoff" / ".drifox-plugin" / "plugin.json"
     caps = set(json.loads(manifest.read_text(encoding="utf-8"))["capabilities"])
-    assert {"session.interrupt", "session.new", "session.send", "session.read", "storage.data_dir"} <= caps
+    assert {"session.handoff", "session.send", "session.read", "storage.data_dir"} <= caps
 
 
 def test_send_text_carries_source_title(tmp_path, monkeypatch):
@@ -121,7 +117,7 @@ def test_send_text_carries_source_title(tmp_path, monkeypatch):
     orig = caps.__call__
 
     def _call(cap_id):
-        if cap_id == "session.send":
+        if cap_id == "session.handoff":
             return lambda **kw: sent.append(kw.get("text", ""))
         return orig(cap_id)
 
@@ -148,9 +144,7 @@ def test_prefers_tool_pool_over_global_caps(tmp_path, monkeypatch):
     pool = {
         "state.kv": {"get": lambda k, d=None: None, "set": lambda k, v: None, "delete": lambda k: None},
         "session.read": lambda: {"name": "池里的标题"},
-        "session.interrupt": _accept("session.interrupt"),
-        "session.new": _accept("session.new"),
-        "session.send": _accept("session.send"),
+        "session.handoff": _accept("session.handoff"),
     }
 
     def _boom(cap_id):
@@ -170,8 +164,8 @@ def test_prefers_tool_pool_over_global_caps(tmp_path, monkeypatch):
 
     assert res.success is True
     assert res.end_turn is True
-    assert [a[0] for a in actions] == ["session.interrupt", "session.new", "session.send"]
-    assert "池里的标题" in actions[2][1]
+    assert [a[0] for a in actions] == ["session.handoff"]
+    assert "池里的标题" in actions[0][1]
 
 def test_enqueue_rejected_keeps_turn_and_reports(tmp_path, monkeypatch):
     """入队被拒（window_id 缺失 / 去重 / 正在 drain）不能谎报「随后开新会话继续」。
@@ -183,7 +177,7 @@ def test_enqueue_rejected_keeps_turn_and_reports(tmp_path, monkeypatch):
 
     class _RejectingCaps(_Caps):
         def __call__(self, cap_id):
-            if cap_id == "session.interrupt":
+            if cap_id == "session.handoff":
                 return lambda **kw: False  # enqueue 被拒
             return super().__call__(cap_id)
 
@@ -197,6 +191,6 @@ def test_enqueue_rejected_keeps_turn_and_reports(tmp_path, monkeypatch):
 
     assert res.success is True
     assert res.end_turn is False, "入队失败必须继续本轮，否则会话不切却静默收尾"
-    assert "session.interrupt" in str(res.data.get("handoff_switch_error"))
+    assert "session.handoff" in str(res.data.get("handoff_switch_error"))
     assert "切会话失败" in str(res.content)
     assert caps.actions == []

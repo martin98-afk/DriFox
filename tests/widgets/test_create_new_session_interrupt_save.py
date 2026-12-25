@@ -171,6 +171,8 @@ def _make_stub(streaming: bool, interrupted_messages=None):
     inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
 
     # 会话切换哨兵
+    inst._store_window_model_for_session = MagicMock()
+    inst._current_session_id = ""
     inst._session_switched = False
     inst._pending_session_hook = False
     inst._is_streaming = streaming

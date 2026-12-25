@@ -658,7 +658,9 @@ class SessionManager(QObject):
             # 从访问记录中移除
             self._last_access.pop(session.session_id, None)
             self.sessions.pop(index)
-            if self.current_index >= len(self.sessions):
+            if index < self.current_index:
+                self.current_index -= 1
+            elif self.current_index >= len(self.sessions):
                 self.current_index = len(self.sessions) - 1
             return True
         return False

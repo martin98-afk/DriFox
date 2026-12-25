@@ -126,6 +126,7 @@ class ReadingPositionMixin:
             # _reset_bottom_follow 会清掉 away；不恢复的话跳转锁收起或目标卡
             # 解锁后，后台流式新内容会立刻把视口拽回底部（切回后台运行中
             # 会话时阅读位置被拉走）。
+            self._history_wheel_up = True
             self._user_intentionally_away_from_bottom = True
             self.chat_layout.activate()
             self._start_question_card_jump(cards[0], offset)

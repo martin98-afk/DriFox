@@ -194,11 +194,11 @@ def test_draft_wiring_in_session_switch_paths():
             break
     assert connected, "setup_ui 必须把 input_area.draftTextChanged 接到 _on_input_draft_text_changed"
 
+    assert _calls_attr(_get_method(cls, "_on_team_archive_requested"), "_reset_after_chat_removal")
     for name in (
         "_display_current_session",
         "_create_new_session",
         "_reset_after_chat_removal",
-        "_on_team_archive_requested",
     ):
         method = _get_method(cls, name)
         assert _calls_attr(method, "_restore_input_draft_for_session"), (

@@ -1166,7 +1166,7 @@ def create_new_session_state(old_session_manager=None, old_chat_engine=None) -> 
     # 延迟导入避免循环依赖
     from app.core import SessionManager
 
-    session_manager = SessionManager()
+    session_manager = old_session_manager if isinstance(old_session_manager, SessionManager) else SessionManager()
     session_manager.create_new_session()
     new_session = session_manager.get_current_session()
     new_session_id = new_session.session_id

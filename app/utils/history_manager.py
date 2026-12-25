@@ -544,7 +544,9 @@ class HistoryManager:
         self._archive_task_callbacks: Dict[int, Callable[[List[str]], None]] = {}
         self._archive_task_ids: Dict[int, List[str]] = {}
         self._archive_inflight_ids: set = set()
-        self._archive_task_lock = threading.Lock()
+        self._archive_task_lock = threading.RLock()
+        self._session_removal_guard = None
+        self._submitting_sessions: dict[str, int] = {}
 
         # 初始化存储
         self._init_storage()
@@ -699,6 +701,8 @@ class HistoryManager:
                 （无对话内容也要出现在历史/可切换/可恢复）；普通保存保持
                 `not messages` 早退（防内存释放态空消息覆盖 DB）。
         """
+        if session_id and self.is_archiving(session_id):
+            return
         if not messages and not allow_empty:
             return
 
@@ -1585,7 +1589,8 @@ class HistoryManager:
         for session in sessions:
             session_id = session.get("session_id", "")
 
-            # 🛡️ 如果 messages 为空（轻量模式），通过 session_id 懒加载完整数据
+            if session_id and (self.is_archiving(session_id) or self._removal_busy(session_id)):
+                continue
             if session_id and (not session.get("messages") or session_id in self._streaming_ids):
                 full_session = self.get_session_by_session_id(session_id)
                 if full_session and full_session.get("messages"):
@@ -1641,7 +1646,9 @@ class HistoryManager:
 
         由 archive_history 与 archive_sessions_by_run_id 复用，保证归档流程单点定义。
         """
-        # 🛡️ 如果 messages 为空（轻量模式），通过 session_id 懒加载完整数据
+        sid = session.get("session_id")
+        if sid and (self.is_archiving(sid) or self._removal_busy(sid)):
+            return False
         if not session.get("messages") or session.get("session_id") in self._streaming_ids:
             session_id = session.get("session_id", "")
             if session_id:
@@ -1814,6 +1821,17 @@ class HistoryManager:
                 for s in self._history_sessions
                 if (s.get("project") or "默认项目") == project_name and s.get("session_id")
             }
+        with self._archive_task_lock:
+            if any(sid in self._archive_inflight_ids or self._removal_busy(sid) for sid in removed_ids):
+                return False
+            self._archive_inflight_ids.update(removed_ids)
+        try:
+            return self._delete_project_records(project_name, cleanup_project, removed_ids)
+        finally:
+            with self._archive_task_lock:
+                self._archive_inflight_ids.difference_update(removed_ids)
+
+    def _delete_project_records(self, project_name, cleanup_project, removed_ids) -> bool:
         store = self._session_store if self._use_sqlite else None
         if store is not None:
             force = cleanup_project or getattr(store, "force_cleanup_project", None)
@@ -1862,6 +1880,34 @@ class HistoryManager:
             snapshots.append(snap)
         return snapshots
 
+    def set_session_removal_guard(self, guard) -> None:
+        """单视图宿主提供运行态判据，历史管理器不持有宿主强引用。"""
+        from weakref import WeakMethod
+
+        self._session_removal_guard = WeakMethod(guard)
+
+    def is_archiving(self, sid: str) -> bool:
+        with self._archive_task_lock:
+            return sid in self._archive_inflight_ids
+
+    def begin_session_send(self, sid: str) -> bool:
+        """在检查归档与服务登记 running/queued 之间保留发送资格。"""
+        with self._archive_task_lock:
+            if sid in self._archive_inflight_ids:
+                return False
+            self._submitting_sessions[sid] = self._submitting_sessions.get(sid, 0) + 1
+            return True
+
+    def end_session_send(self, sid: str) -> None:
+        with self._archive_task_lock:
+            count = self._submitting_sessions.pop(sid, 0)
+            if count > 1:
+                self._submitting_sessions[sid] = count - 1
+
+    def _removal_busy(self, sid: str) -> bool:
+        guard = self._session_removal_guard() if self._session_removal_guard else None
+        return bool(sid in self._submitting_sessions or (guard and guard(sid)))
+
     def _dispatch_archive_task(
         self,
         snapshots: List[Dict],
@@ -1875,8 +1921,10 @@ class HistoryManager:
             fresh = []
             for snap in snapshots:
                 sid = snap.get("session_id") or ""
-                if sid and sid in self._archive_inflight_ids:
-                    continue  # 已在归档中（重复点击）：不重复派发
+                if sid and (sid in self._archive_inflight_ids or self._removal_busy(sid)):
+                    if archived_by == "auto":
+                        continue
+                    return 0  # 手动整组受理，避免只归档部分成员或误清整个项目
                 fresh.append(snap)
             if snapshots and not fresh:
                 return 0
@@ -1909,7 +1957,9 @@ class HistoryManager:
     def _run_archive_task(self, task_id, snapshots, project_name, cleanup_project, archived_by="manual"):
         """后台线程：逐条写归档文件；全成功后删库（项目归档走项目级清理）。"""
         archived_ids: List[str] = []
-        self._wait_inflight_saves()  # 防在飞旧快照在删除后写回复活
+        if not self._wait_inflight_saves():
+            self._archive_write_signals.finished.emit(task_id, [])
+            return
         store = self._session_store if self._use_sqlite else None
         for snap in snapshots:
             sid = snap.get("session_id") or ""
@@ -2038,6 +2088,17 @@ class HistoryManager:
 
     def delete_history_by_id(self, session_id: str, *, missing_ok: bool = False) -> bool:
         """永久删除历史记录。等待已交给后台的旧快照，避免删除后被写回。"""
+        with self._archive_task_lock:
+            if session_id in self._archive_inflight_ids or self._removal_busy(session_id):
+                return False
+            self._archive_inflight_ids.add(session_id)
+        try:
+            return self._delete_history_record(session_id, missing_ok=missing_ok)
+        finally:
+            with self._archive_task_lock:
+                self._archive_inflight_ids.discard(session_id)
+
+    def _delete_history_record(self, session_id: str, *, missing_ok: bool) -> bool:
         self._ensure_history_loaded()
         if not self._wait_inflight_saves():
             return False
@@ -3032,7 +3093,7 @@ class HistoryManager:
         每轮消息都跑的高频路径，不带这些字段时必须沿用，否则 API 返回的精确
         上下文占用会在第一轮保存后即被清零。
         """
-        if not session_id:
+        if not session_id or self.is_archiving(session_id):
             return False
         self._ensure_history_loaded()
         # 1) 锁内取目标记录引用。只读其元数据（title/project/team_*），

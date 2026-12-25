@@ -6023,11 +6023,10 @@ class TabPanel(QWidget):
         new_temp_action = menu.addAction("新建临时对话页")
         # 临时对话页做分支无意义：菜单不出现「分支标签页」入口
         _host = self._resolve_tab_host()
-        _is_temp_tab = (
-            clicked_index >= 0
-            and 0 <= clicked_index < len(getattr(_host, "_windows", []) or [])
-            and getattr(_host._windows[clicked_index], "_is_temp_scope", False)
-        )
+        strip = getattr(_host, "_activity_strip", None)
+        sid = strip.session_at(clicked_index) if clicked_index >= 0 and strip is not None else ""
+        is_temp = getattr(_host, "_is_temp_session", None)
+        _is_temp_tab = bool(sid and callable(is_temp) and is_temp(sid))
         if clicked_index >= 0 and not _is_temp_tab:
             branch_action = menu.addAction("分支标签页")
         menu.addSeparator()
@@ -6037,6 +6036,7 @@ class TabPanel(QWidget):
         # Phase D：插件右键菜单项（target="tab"）
         context = {
             "tab_index": clicked_index,
+            "session_id": sid,
             "window_id": getattr(self._resolve_tab_host(), "_window_id", None),
         }
         self._current_context_menu = menu  # 供 action_func 返回 False 时关闭菜单

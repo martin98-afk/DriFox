@@ -270,6 +270,7 @@ class ChatBackend(QObject):
     # 会话相关
     # 当前 UI 绑定会话的统一服务事件（跨线程 emit，宿主用 QueuedConnection 在主线程刷新 UI）
     ui_session_event = pyqtSignal(str, object)
+    session_run_finished = pyqtSignal(str, int)
     # 任意会话（含后台）的提问生命周期事件：session_id, {"event": "asked"/"closed", ...}
     # 跨线程 emit，Qt 自动排队投回主线程（提问超时控制器据此对后台会话计时）
     service_question_event = pyqtSignal(str, object)
@@ -349,6 +350,7 @@ class ChatBackend(QObject):
         # 不能用「历史里存在」推断会话属于当前窗口。
         self._owned_session_ids: set[str] = set()
         self._runner_partial_persist_at: Dict[str, float] = {}
+        self._runner_writing_sid = ""
         self._runner_persist_condition = threading.Condition(threading.RLock())
         self._runner_persist_pending: dict[str, tuple[dict, list[str]]] = {}
         self._runner_persist_worker_running = False
@@ -899,6 +901,7 @@ class ChatBackend(QObject):
         from app.utils.history_manager import HistoryManager
 
         self._history_manager = HistoryManager.get_instance()
+        self._history_manager.set_session_removal_guard(self.session_removal_busy)
 
         # [MEM] 注入消息体重载器：此后 SessionManager 才会释放非活跃会话的消息体
         # （只保留当前 + 最近 DEFAULT_KEEP_MESSAGES 个常驻；实测单会话 27MB、
@@ -1295,13 +1298,7 @@ class ChatBackend(QObject):
         current = getattr(runner, "session", None)
         if current is None or current is session:
             return current or session
-        active = bool(getattr(runner, "busy", False))
-        if not active:
-            try:
-                active = bool(self._service_instance().snapshot(sid).get("running"))
-            except Exception:  # noqa: BLE001 - runner state remains the fallback
-                active = False
-        if active:
+        if self._is_session_pinned(sid):
             return current
         replace = getattr(runner, "replace_session", None)
         if callable(replace) and replace(session):
@@ -1388,6 +1385,37 @@ class ChatBackend(QObject):
     def session_runner(self, session_id: str):
         """取会话 runner（无则 None；不创建）。"""
         return self._session_runners.get(str(session_id or ""))
+
+    def forget_session(self, sid: str) -> None:
+        """已确认移除后，撤销订阅、运行时、所有权和仅属该会话的内存数据。"""
+        if not sid:
+            return
+        if self._ui_session_id == sid:
+            self._bind_ui_subscription("")
+            self._ui_session_id = ""
+            self._chat_engine = None
+        if self._service is not None:
+            self._service.forget_session(sid)
+        self._on_service_release_runtime(sid)
+        self._owned_session_ids.discard(sid)
+        self._runner_partial_persist_at.pop(sid, None)
+        self._last_cache_stats_by_session.pop(sid, None)
+        with self._interject_lock:
+            self._recovered_interjects = [
+                item for item in self._recovered_interjects if item.get("_delivery_session_id") != sid
+            ]
+        manager = self._session_manager
+        if manager is not None:
+            for index, session in reversed(list(enumerate(manager.get_all_sessions()))):
+                if session.session_id == sid:
+                    manager.delete_session(index)
+
+    def session_removal_busy(self, session_id: str) -> bool:
+        """生成、等待派发和最后一次快照写入期间禁止删除或归档。"""
+        if self._is_session_pinned(session_id):
+            return True
+        with self._runner_persist_condition:
+            return session_id in self._runner_persist_pending or self._runner_writing_sid == session_id
 
     def _is_session_pinned(self, session_id: str) -> bool:
         """运行中的会话 pin 住：SessionManager 不淘汰、不释放其消息体。
@@ -1597,15 +1625,17 @@ class ChatBackend(QObject):
         names = set(self._SERVICE_BRIDGE_EVENTS) | set(self._ui_callbacks_wrapped)
         for name in names:
             try:
-                set_cb(name, self._make_session_callback(name, session_id))
+                set_cb(name, self._make_session_callback(name, session_id, engine))
             except Exception as exc:  # noqa: BLE001 - 单个事件装不上不拦其余
                 logger.debug(f"[ChatBackend] 会话桥回调安装失败 {name}: {exc}")
 
-    def _make_session_callback(self, name: str, session_id: str) -> Callable:
+    def _make_session_callback(self, name: str, session_id: str, engine=None) -> Callable:
         """会话引擎动态分发器：服务桥总是执行；仅当前 UI 绑定会话执行 UI 回调。"""
         bridge = self._make_service_bridge(name, session_id)
 
         def dispatched(*args, **kwargs):
+            if engine is not None and getattr(self._session_runners.get(session_id), "engine", None) is not engine:
+                return None  # 已释放或被替换的引擎不得再写回历史、重建活动行
             result = bridge(*args, **kwargs)
             # 会话化后后台会话是常态（团队成员等），引擎回调必须带真实
             # session_id 广播一次，供事件任务按会话/成员匹配；老 trace 信号
@@ -1631,6 +1661,8 @@ class ChatBackend(QObject):
                 cb = self._ui_callbacks_wrapped.get(name)
                 if cb is not None:
                     return cb(*args, **kwargs)
+            elif name == "error":
+                self._emit_conversation_error(str(args[0]) if args else "", session_id)
             elif name == "tool_result_received":
                 # 后台会话（无头）工具结果：UI 回调不执行，补发通知让 UI 层更新
                 # 该会话驻留卡片上的订阅者（如更改栏）。通知失败不得影响工具主流程。
@@ -1964,7 +1996,12 @@ class ChatBackend(QObject):
                 sid = next(iter(self._runner_persist_pending))
                 snapshot, terminal_events = self._runner_persist_pending.pop(sid)
 
-            self._write_runner_session_snapshot(history_manager, snapshot)
+                self._runner_writing_sid = sid
+            try:
+                self._write_runner_session_snapshot(history_manager, snapshot)
+            finally:
+                with self._runner_persist_condition:
+                    self._runner_writing_sid = ""
             for event_name in terminal_events:
                 try:
                     self._runner_persistence_finished.emit(sid, event_name)
@@ -2054,24 +2091,32 @@ class ChatBackend(QObject):
         sid = str(session_id or "")
         if not sid:
             return None
-        runner = self.ensure_session_runner(sid, session)
-        if runner is None:
+        history = self._history_manager
+        reserve = getattr(history, "begin_session_send", None)
+        if callable(reserve) and not reserve(sid):
             return None
-        svc = self._service_instance()
-        allow_blank = bool(
-            extra.pop("allow_blank", False)
-            or extra.get("_user_content") is not None
-            or extra.get("_image_attachments")
-        )
-        return svc.send(
-            sid,
-            content,
-            title=title,
-            project=project,
-            request_id=request_id,
-            allow_blank=allow_blank,
-            **extra,
-        )
+        try:
+            runner = self.ensure_session_runner(sid, session)
+            if runner is None:
+                return None
+            svc = self._service_instance()
+            allow_blank = bool(
+                extra.pop("allow_blank", False)
+                or extra.get("_user_content") is not None
+                or extra.get("_image_attachments")
+            )
+            return svc.send(
+                sid,
+                content,
+                title=title,
+                project=project,
+                request_id=request_id,
+                allow_blank=allow_blank,
+                **extra,
+            )
+        finally:
+            if callable(reserve):
+                history.end_session_send(sid)
 
     # 引擎回调 → 本对象同名 Qt 信号的转发表：{回调名: 透传给信号的参数个数}
     #
@@ -2246,7 +2291,9 @@ class ChatBackend(QObject):
             rid = request_id
             if rid is None:
                 rid = str((svc.snapshot(sid) or {}).get("request_id") or "")
-            svc.publish(sid, ev.RUN_FINISHED, {"ok": True, "request_id": rid})
+            event = svc.publish(sid, ev.RUN_FINISHED, {"ok": True, "request_id": rid})
+            if explicit_sid and rid and event and not event.get("stale"):
+                self.session_run_finished.emit(sid, event["seq"])
         elif name == "error":
             message = str(args[0]) if args else ""
             if not explicit_sid:
@@ -2307,25 +2354,19 @@ class ChatBackend(QObject):
                 except Exception as e:  # 转发失败绝不能影响主流程
                     logger.debug(f"[ChatBackend] {name} 事件转发到信号失败: {e}")
                 if name == "error":
-                    # 结构化报错事件：旧 error_occurred(str) 之外补发 conversation_error(dict)，
-                    # 供能力池 stream.errors（窗口内）与 ui.events（全局）订阅；
-                    # 组装/emit 失败吞掉记 debug，绝不影响旧信号。
-                    try:
-                        payload = self._build_conversation_error_payload(str(args[0]) if args else "")
-                        err_sig = getattr(self, "conversation_error", None)
-                        if hasattr(err_sig, "emit"):
-                            err_sig.emit(payload)
-                        # 全局广播：payload 自带 window_id，全局监听插件按窗口定向处理
-                        try:
-                            from app.core.infra.ui_event_bus import EV_CONVERSATION_ERROR, UIEventBus
-
-                            UIEventBus.get_instance().publish(EV_CONVERSATION_ERROR, **payload)
-                        except Exception as bus_err:
-                            logger.debug(f"[ChatBackend] conversation_error 广播失败: {bus_err}")
-                    except Exception as e:
-                        logger.debug(f"[ChatBackend] conversation_error emit 失败: {e}")
+                    self._emit_conversation_error(str(args[0]) if args else "")
 
         return wrapped
+
+    def _emit_conversation_error(self, message: str, session_id: str = "") -> None:
+        try:
+            from app.core.infra.ui_event_bus import EV_CONVERSATION_ERROR, UIEventBus
+
+            payload = self._build_conversation_error_payload(message, session_id)
+            self.conversation_error.emit(payload)
+            UIEventBus.get_instance().publish(EV_CONVERSATION_ERROR, **payload)
+        except Exception as exc:
+            logger.debug(f"[ChatBackend] conversation_error 广播失败: {exc}")
 
     def _publish_conversation_activity(self, name: str, args: tuple, session_id: str = "") -> None:
         """把会话流事件投影到全局总线，供跨会话插件使用（按 session_id 归属，含后台会话）。"""
@@ -2378,16 +2419,15 @@ class ChatBackend(QObject):
         except Exception as exc:
             logger.debug(f"[ChatBackend] 模型输入采集失败: {type(exc).__name__}")
 
-    def _build_conversation_error_payload(self, message: str) -> dict:
+    def _build_conversation_error_payload(self, message: str, session_id: str = "") -> dict:
         """组装结构化报错上下文（纯取值，不发信号）。
 
-        provider/model 取 _get_model_config() 当前值：流式进行中窗口模型
-        不可换，错误即本轮失败，当前值即本轮真实来源。取不到留空串；
+        后台错误按来源会话取模型，未指定时兼容当前会话。
         payload 只含非敏感字段，绝不透传完整配置（含明文 key）。
         """
         payload = {
             "window_id": str(getattr(self, "_window_id", "") or ""),
-            "session_id": "",
+            "session_id": session_id,
             "provider": "",
             "model": "",
             "message": str(message or ""),
@@ -2395,7 +2435,7 @@ class ChatBackend(QObject):
             "timestamp": time.time(),
         }
         try:
-            session = self.get_current_session()
+            session = None if session_id else self.get_current_session()
             if session is not None:
                 payload["session_id"] = str(getattr(session, "session_id", "") or "")
         except Exception:
@@ -2868,11 +2908,13 @@ class ChatBackend(QObject):
                 leftover.append(q.get_nowait())
             except queue.Empty:
                 break
+        sid = str(self.__dict__.get("_ui_session_id") or "")
         removed_index = next(
             (
                 index for index in range(len(leftover) - 1, -1, -1)
                 if isinstance(leftover[index], dict)
                 and leftover[index].get("_interject") is True
+                and (not sid or leftover[index].get("_delivery_session_id") in (None, "", sid))
                 and leftover[index].get("_interject_text") == text
                 and (turn_id is None or leftover[index].get("_turn_id") == turn_id)
             ),
@@ -2921,7 +2963,7 @@ class ChatBackend(QObject):
                 kept.append(item)
                 continue
             if item.get("_interject") is True:
-                recovered.append(item)
+                recovered.append({**item, "_delivery_session_id": target_sid} if target_sid else item)
             elif item.get("_hook_event") == "TeamMail":
                 self.forget_internal_delivery(item.get("_delivery_id", ""))
                 continue
@@ -2941,10 +2983,14 @@ class ChatBackend(QObject):
         with self._interject_lock:
             self._recovered_interjects.extend(items)
 
-    def take_recovered_interjects(self) -> list:
-        """取出全部回收的插话消息（停止回填输入框后清空）"""
+    def take_recovered_interjects(self, session_id: str = "") -> list:
+        """只领取本会话的插话。未指定会话时供单引擎宿主取全部。"""
         with self._interject_lock:
-            items, self._recovered_interjects = self._recovered_interjects, []
+            items, kept = [], []
+            for item in self._recovered_interjects:
+                owner = item.get("_delivery_session_id")
+                (kept if session_id and owner and owner != session_id else items).append(item)
+            self._recovered_interjects = kept
             return items
 
     def send_message_to_engine(self, text: str, _target_session_id: str = "", **kwargs) -> bool:
@@ -2990,33 +3036,41 @@ class ChatBackend(QObject):
 
     def _send_to_bound_session(self, sid: str, runner, text: str, **kwargs) -> bool:
         """当前绑定会话发送：svc.send → 该会话 runner；返回是否已接受（运行或排队）。"""
-        svc = self._service_instance()
-        if svc is None:
-            return bool(runner.engine.send_message(text, **kwargs))
-        if getattr(runner, "busy", False):
-            logger.warning(f"[ChatBackend] 会话 {sid[:8]} 引擎正忙，拒绝发送")
+        history = self._history_manager
+        reserve = getattr(history, "begin_session_send", None)
+        if callable(reserve) and not reserve(sid):
             return False
-        request_id = uuid.uuid4().hex
-        blank = not isinstance(text, str) or not text.strip()
-        session = getattr(runner, "session", None) or self._session_by_id(sid)
-        if session is not None:
-            kwargs.setdefault("title", str(getattr(session, "name", "") or ""))
-            project = str(getattr(session, "originating_project", "") or "")
-        else:
-            project = ""
-        if not project:
-            project = str(getattr(self, "_current_project", "") or "")
-        kwargs.setdefault("project", project)
         try:
-            svc.send(sid, text, request_id=request_id, allow_blank=blank, **kwargs)
-        except Exception:  # noqa: BLE001 - 异常交由 service 收口为 error/run_finished
-            logger.exception(f"[ChatBackend] 当前会话发送失败 {sid[:8]}")
-            return False
-        is_pending = getattr(svc, "is_pending", None)
-        if callable(is_pending):
-            return bool(is_pending(sid, request_id))
-        snap = svc.snapshot(sid)
-        return bool(snap.get("running") and snap.get("request_id") == request_id) or bool(snap.get("queued"))
+            svc = self._service_instance()
+            if svc is None:
+                return bool(runner.engine.send_message(text, **kwargs))
+            if getattr(runner, "busy", False):
+                logger.warning(f"[ChatBackend] 会话 {sid[:8]} 引擎正忙，拒绝发送")
+                return False
+            request_id = uuid.uuid4().hex
+            blank = not isinstance(text, str) or not text.strip()
+            session = getattr(runner, "session", None) or self._session_by_id(sid)
+            if session is not None:
+                kwargs.setdefault("title", str(getattr(session, "name", "") or ""))
+                project = str(getattr(session, "originating_project", "") or "")
+            else:
+                project = ""
+            if not project:
+                project = str(getattr(self, "_current_project", "") or "")
+            kwargs.setdefault("project", project)
+            try:
+                svc.send(sid, text, request_id=request_id, allow_blank=blank, **kwargs)
+            except Exception:  # noqa: BLE001 - 异常交由 service 收口为 error/run_finished
+                logger.exception(f"[ChatBackend] 当前会话发送失败 {sid[:8]}")
+                return False
+            is_pending = getattr(svc, "is_pending", None)
+            if callable(is_pending):
+                return bool(is_pending(sid, request_id))
+            snap = svc.snapshot(sid)
+            return bool(snap.get("running") and snap.get("request_id") == request_id) or bool(snap.get("queued"))
+        finally:
+            if callable(reserve):
+                history.end_session_send(sid)
 
     # ========== ToolExecutor 代理方法 ==========
 
@@ -3254,7 +3308,7 @@ class ChatBackend(QObject):
 
         threading.Thread(target=_warm, daemon=True).start()
 
-    def create_session(self, trigger_hook: bool = True) -> ChatSession:
+    def create_session(self, trigger_hook: bool = True, *, handoff: dict | None = None) -> ChatSession:
         """创建新会话
 
         Args:
@@ -3270,7 +3324,7 @@ class ChatBackend(QObject):
 
         # Trigger SessionStart hook — 同步执行，直接注入 session.messages
         if trigger_hook:
-            self.trigger_session_start_hook(session)
+            self.trigger_session_start_hook(session, handoff=handoff)
 
         return session
 
@@ -3306,7 +3360,7 @@ class ChatBackend(QObject):
                 pass
         self._owned_session_ids.add(sid)
 
-    def trigger_session_start_hook(self, session: ChatSession) -> None:
+    def trigger_session_start_hook(self, session: ChatSession, *, handoff: dict | None = None) -> None:
         """补触发 SessionStart hook 并注入 session.messages（create_session 的 hook 段独立出口）。
 
         供启动路径异步化（R5）：create_session(trigger_hook=False) 先建会话保
@@ -3318,6 +3372,8 @@ class ChatBackend(QObject):
         if not self._hook_manager:
             return
         context = self._build_session_context("startup", session.session_id)
+        if handoff:
+            context["handoff"] = {**handoff, "target_session_id": session.session_id}
         # 🛡️ W1：UI 线程（新建/分支会话等 GUI 场景）→ trigger_async=True，
         # command/http 类型 hook 后台执行 + finished 回调回补注入，主线程不被
         # 外部进程/网络阻塞（PROMPT 类型仍同步顺序注入，语义不变）。
@@ -3435,15 +3491,12 @@ class ChatBackend(QObject):
         except Exception:
             session_id = None
 
+        if session_id and self.session_removal_busy(session_id):
+            return False
         result = self._session_manager.delete_session(index)
         if result:
             if session_id:
-                self._owned_session_ids.discard(str(session_id))
-                if self._service is not None:
-                    try:
-                        self._service.forget_session(session_id)
-                    except Exception:
-                        pass
+                self.forget_session(str(session_id))
                 if self._history_manager:
                     try:
                         self._history_manager.remove_session(session_id, release_messages_only=True)

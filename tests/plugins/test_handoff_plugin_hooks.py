@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""handoff 插件 hooks：注入消费 pending、触发防重入
-
-注入通道是文件（`<app_data>/plugin_data/system-handoff/pending.json`）而不是
-state.kv：SessionStart 常在窗口创建期触发，那时活跃窗口的 backend.tool_executor
-还没建，窗口级 KV 整键缺失 → 注入静默失败（实测全部失败）。
-"""
+"""交接仅由本次创建的目标领取，触发标记按来源会话隔离。"""
 
 import importlib.util
 import json
@@ -47,56 +42,27 @@ class _KV:
         raise KeyError(key)
 
 
-def test_inject_consumes_pending(tmp_path, monkeypatch):
+def _handoff_context():
+    return {
+        "session_id": "target",
+        "handoff": {"target_session_id": "target", "source_session_id": "s1", "content": "## 任务目标\nX"},
+    }
+
+
+def test_inject_only_for_matching_target(tmp_path, monkeypatch):
     mod = _load_hook("inject_handoff.py")
-    p = _write_pending(
-        tmp_path,
-        {"content": "## 任务目标\nX", "ts": time.time(), "source_session_id": "s1"},
-    )
-    kv = _KV({"handoff_active": {"ts": time.time()}})
-
-    import app.plugins.sdk as sdk
-
-    def _caps(cap):
-        if cap == "storage.data_dir":
-            return lambda: str(tmp_path)
-        if cap == "state.kv":
-            return kv
-        return None
-
-    monkeypatch.setattr(sdk, "caps_for", _caps)
-
-    out = mod.hook("SessionStart", {})
-    assert "## 任务目标" in out
-    assert not p.exists(), "读后即清，同一份交接只注入一次"
-    assert "handoff_active" not in kv.data, "防重入标记同步清掉"
+    monkeypatch.setattr(mod, "_data_dir", lambda: tmp_path)
+    ctx = _handoff_context()
+    assert not mod.hook("SessionStart", dict(ctx, session_id="unrelated"))
+    assert not mod.hook("SessionStart", {"session_id": "target"})
+    assert "## 任务目标" in mod.hook("SessionStart", ctx)
 
 
-def test_inject_empty_when_no_pending(tmp_path, monkeypatch):
+def test_legacy_shared_pending_never_injected(tmp_path, monkeypatch):
     mod = _load_hook("inject_handoff.py")
-    import app.plugins.sdk as sdk
-
-    monkeypatch.setattr(sdk, "caps_for", lambda cap: (lambda: str(tmp_path)))
-    assert mod.hook("SessionStart", {}) == ""
-
-
-def test_inject_drops_stale_pending(tmp_path, monkeypatch):
-    mod = _load_hook("inject_handoff.py")
-    p = _write_pending(tmp_path, {"content": "X", "ts": time.time() - 3600, "source_session_id": "s1"})
-    import app.plugins.sdk as sdk
-
-    monkeypatch.setattr(sdk, "caps_for", lambda cap: (lambda: str(tmp_path)))
-    assert mod.hook("SessionStart", {}) == ""
-    assert not p.exists()
-
-
-def test_inject_degrades_without_storage_cap(monkeypatch):
-    """storage.data_dir 取不到（未声明/未注册）时不炸，返回空串"""
-    mod = _load_hook("inject_handoff.py")
-    import app.plugins.sdk as sdk
-
-    monkeypatch.setattr(sdk, "caps_for", lambda cap: None)
-    assert mod.hook("SessionStart", {}) == ""
+    monkeypatch.setattr(mod, "_data_dir", lambda: tmp_path)
+    _write_pending(tmp_path, {"source_session_id": "s1", "content": "private"})
+    assert not mod.hook("SessionStart", {"session_id": "other"})
 
 
 def _caps_with_data_dir(tmp_path, sent, kv=None):
@@ -201,7 +167,6 @@ def test_trigger_under_threshold_noop(monkeypatch, tmp_path):
 def test_inject_clears_active_marker_by_source_session(tmp_path, monkeypatch):
     """注入端按 source_session_id 清掉对应会话的 active 文件（只清自己那一个）"""
     mod = _load_hook("inject_handoff.py")
-    p = _write_pending(tmp_path, {"content": "## 任务目标\nX", "ts": time.time(), "source_session_id": "s1"})
     mine = _active_file(tmp_path, "s1")
     other = _active_file(tmp_path, "s2")
     for f in (mine, other):
@@ -216,8 +181,7 @@ def test_inject_clears_active_marker_by_source_session(tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr(sdk, "caps_for", _caps)
-    assert "## 任务目标" in mod.hook("SessionStart", {})
-    assert not p.exists()
+    assert "## 任务目标" in mod.hook("SessionStart", _handoff_context())
     assert not mine.exists(), "源会话的防重入标记随注入消费清掉"
     assert other.exists(), "别的会话的标记不能被误清"
 

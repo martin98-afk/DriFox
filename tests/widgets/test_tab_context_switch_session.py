@@ -34,6 +34,9 @@ def _menu_labels(menu: QMenu) -> list:
 
 
 class _FakeMenu:
+    def deleteLater(self):
+        pass
+
     """替换 QMenu：记录 addAction 顺序，exec_ 返回指定 action"""
 
     def __init__(self, pick: str):

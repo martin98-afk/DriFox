@@ -24,7 +24,7 @@ except Exception:  # pragma: no cover - loguru 缺失时退回标准 logging
 # 同一队列中最多保留一次的动作（重复登记无意义且会重复停流/重复建会话）
 _DEDUP = frozenset({"interrupt", "new", "handoff"})
 
-# 入队这两个动作时丢弃队列中尚未执行的 send：它们属于旧会话。
+# 清除同源临时提示或未定向的旧式 send，保留明确发给该会话的普通消息。
 # 典型场景：auto_compact 先入队补写提示 send(ephemeral)，模型随后入队
 # interrupt/new/send(继续指令)。两条 send 都执行时，第一条的 worker 先启动，
 # 第二条撞上 "Already streaming" 回滚 UI（_is_streaming=False + 按钮切回发送态），
@@ -123,7 +123,9 @@ class WindowActionQueue:
                 return False
             if action in _DISCARD_SEND:
                 self._queues[wid] = queue = deque(
-                    old for old in queue if old["action"] != "send" or self._owner(old) != sid
+                    old for old in queue
+                    if old["action"] != "send" or self._owner(old) != sid
+                    or (sid and not old["payload"].get("ephemeral"))
                 )
             queue.append(item)
         # 通知观察者：空闲期入队的动作（如定时器 session.send）没有
