@@ -364,19 +364,13 @@ _EMPTY_WELCOME_HTML = f'<div id="welcome-sessions-root"><div class="welcome-empt
 class _EmptyWelcomeViewer(QWidget):
     """原生首页。插件页签仍使用独立的网页渲染通道。"""
 
-    _PROMPTS = (
-        ("folder", "梳理项目", "请帮我梳理当前项目的目录结构、核心模块和主要入口。"),
-        ("code", "审查改动", "请审查当前工作区的改动，指出潜在问题和缺少的测试。"),
-        ("play", "运行测试", "请运行与当前改动相关的测试，并总结结果和失败原因。"),
-    )
-
     def __init__(self, card):
         super().__init__(card)
         self._card = card
         self.setObjectName("welcomeEmptyRoot")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(24, 12, 24, 12)
+        outer.setContentsMargins(24, 12, 24, 24)
         outer.setSpacing(0)
         outer.addStretch(5)
 
@@ -392,27 +386,6 @@ class _EmptyWelcomeViewer(QWidget):
         self._title.setWordWrap(True)
         self._title.setTextFormat(Qt.PlainText)
         outer.addWidget(self._title)
-        outer.addSpacing(10)
-
-        self._desc = QLabel(self)
-        self._desc.setObjectName("welcomeEmptyDesc")
-        self._desc.setAlignment(Qt.AlignCenter)
-        self._desc.setWordWrap(True)
-        self._desc.setTextFormat(Qt.RichText)
-        self._desc.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
-        outer.addWidget(self._desc)
-        self._actions = QWidget(self)
-        self._flow = FlowLayout(self._actions, spacing=8, alignment=Qt.AlignHCenter, margins=(0, 16, 0, 0))
-        for _, label, prompt in self._PROMPTS:
-            button = QToolButton(self._actions)
-            button.setText(label)
-            button.setAccessibleDescription(prompt)
-            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            button.setCursor(Qt.PointingHandCursor)
-            button.clicked.connect(lambda checked=False, text=prompt: card.contextActionRequested.emit(text, "draft"))
-            self._flow.addWidget(button)
-        outer.addWidget(self._actions)
-        outer.addStretch(6)
         self.apply_style(card)
 
     def resizeEvent(self, event):
@@ -420,59 +393,28 @@ class _EmptyWelcomeViewer(QWidget):
         self._fit_content()
 
     def _fit_content(self):
-        height = self._flow.heightForWidth(max(1, self.width() - 48))
-        self._actions.setFixedHeight(height)
-        available = self.height() - height - self._title.sizeHint().height() - self._desc.sizeHint().height() - 48
-        size = min(128, max(0, available))
+        width = max(1, self.width() - 48)
+        title_height = self._title.heightForWidth(width)
+        size = min(128, width, max(0, self.height() - title_height - 44))
         self._icon.setFixedSize(size, size)
         self._icon.setVisible(size >= 48)
 
     def text(self) -> str:
-        """空态纯文本（与旧 QLabel.text() 兼容，供测试/无障碍读取）。"""
-        return f"{self._card._welcome_greeting}\n{self._plain_desc}"
+        """保留纯文本操作提示，视觉提示由输入框提供。"""
+        return f"{self._card._welcome_greeting}\n{_EMPTY_WELCOME_TEXT}"
 
     def apply_style(self, card):
         Colors.refresh()
-        text = Colors.TEXT_PRIMARY
-        muted = Colors.TEXT_MUTED
         self.setStyleSheet(f"""
             QWidget#welcomeEmptyRoot {{ background: transparent; {get_font_family_css()} }}
-            QToolButton {{
-                color: {text};
-                background: transparent;
-                border: 1px solid {Colors.BORDER};
-                border-radius: 9px;
-                padding: 8px 12px;
-                font-size: {scale_font_size(12)}px;
-            }}
-            QToolButton:hover, QToolButton:focus {{ background: {Colors.HOVER_BG}; border-color: {muted}; }}
             QLabel#welcomeEmptyTitle {{
-                color: {text};
+                color: {Colors.TEXT_PRIMARY};
                 font-size: {scale_font_size(24)}px;
                 font-weight: 600;
             }}
-            QLabel#welcomeEmptyDesc {{
-                color: {muted};
-                font-size: {scale_font_size(13)}px;
-            }}
         """)
         self._icon.sync_motion()
-        for i, (icon, _, _) in enumerate(self._PROMPTS):
-            self._flow.itemAt(i).widget().setIcon(get_icon(icon))
-        project = ""
-        try:
-            project = str(card._get_welcome_window_context().get("project_name") or "").strip()
-        except Exception:
-            project = ""
         self._title.setText(card._welcome_greeting)
-        project_html = ""
-        if project:
-            project_html = (
-                f'<span style="color:{text};font-weight:500">{escape(project)}</span>'
-                f'<span style="color:{muted}"> · </span>'
-            )
-        self._desc.setText(f'{project_html}<span style="color:{muted}">{_EMPTY_WELCOME_TEXT}</span>')
-        self._plain_desc = f"{project} · {_EMPTY_WELCOME_TEXT}" if project else _EMPTY_WELCOME_TEXT
         self._fit_content()
 
 
@@ -623,6 +565,7 @@ class MessageCard(SimpleCardWidget):
     saveFileRequested = pyqtSignal(str, str)  # code, lang
     lazyRenderCompleted = pyqtSignal()  # 懒渲染完成信号，用于通知滚动保持
     modelLabelClicked = pyqtSignal(str, str, str)  # model_name, config_id, provider_name — 用户点击页脚模型标签时触发
+    welcomeLayoutChanged = pyqtSignal()  # 包含程序切页，区别于用户点击时的持久化信号
     welcomeModeChanged = pyqtSignal(str)  # 欢迎卡片模式切换（sessions / projects / 插件注册 tab）
     saveChartPngRequested = pyqtSignal(str, str)  # (name_b64, png_b64) — 图表 PNG 导出（内部处理保存，不透传）
 
@@ -835,6 +778,7 @@ class MessageCard(SimpleCardWidget):
         self._content_just_loaded = False
         self._finished_streaming_ids: set = set()  # 防止 streaming 状态回退
         # 欢迎卡片模式数据（set_welcome_content 时填充；切换 mode 不重建 QWebEngineView）
+        self._welcome_home = False
         self._welcome_mode: str = ""
         self._welcome_greeting: str = ""
         # 欢迎 tab 条：宿主容器 + 按钮列表 + 滑动指示器控制器（见 _build_welcome_mode_tabs）
@@ -2172,7 +2116,9 @@ class MessageCard(SimpleCardWidget):
         切换插件后返回首页时沿用原问候语。
         """
         welcome_md = body_html
-        if self._welcome_mode == "sessions" and body_html == _EMPTY_WELCOME_HTML:
+        self._welcome_home = self._welcome_mode == "sessions" and body_html == _EMPTY_WELCOME_HTML
+        self.welcomeLayoutChanged.emit()
+        if self._welcome_home:
             welcome_md = f"### 👋 {self._welcome_greeting}\n\n{body_html}\n"
         if self.viewer is not None and self._lazy_rendered:
             self.set_content(welcome_md)

@@ -156,7 +156,14 @@ class TrayMenu(QWidget):
         bounds = screen.availableGeometry()
         self.setFixedWidth(min(self._menu_width, bounds.width()))
         self.panel_layout.invalidate()
-        self.setFixedHeight(self.panel_layout.totalSizeHint().height())
+        height = self.panel_layout.totalSizeHint().height()
+        # 首页输入框居中，菜单上方空间可能不足。收短可滚动的列表，过滤时保持底边贴住入口。
+        overflow = height - (anchor.y() - bounds.top() - 4)
+        if overflow > 0 and not self.projects.isHidden():
+            self.projects.setFixedHeight(max(self._row_height, self.projects.height() - overflow))
+            self.panel_layout.invalidate()
+            height = self.panel_layout.totalSizeHint().height()
+        self.setFixedHeight(height)
         x = min(max(anchor.x(), bounds.left()), bounds.right() - self.width() + 1)
         y = max(bounds.top(), anchor.y() - self.height() - 4)
         self.move(x, min(y, bounds.bottom() - self.height() + 1))

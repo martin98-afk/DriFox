@@ -10,11 +10,19 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable
 
+from app.tools.capability_embeddings import DenseIndex, neighbors
+from app.tools.capability_semantics import IntentIndex, encode
+
 _WORD = re.compile(r"[\u3400-\u9fff]+|(?:(?![\u3400-\u9fff])[^\W_])+", re.UNICODE)
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-_STEPS = re.compile(r"[，,、。；;！!\n]+|然后|接着|之后再|再(?=[将把查搜写发生成导整汇转通运执读])|并且|同时|并(?=[将把查搜写发生成导整汇转通运执读])|\b(?:then|and then)\b", re.I)
+_STEPS = re.compile(
+    r"[，,、。；;！!\n]+|然后|接着|之后再|再(?=[将把查搜写发生成导整汇转通运执读])|并且|同时|并(?=[将把查搜写发生成导整汇转通运执读])|\b(?:then|and then|and(?= (?:send|create|generate|run|write|read|summarize|post|notify)\b))\b",
+    re.I,
+)
 _FILLER = re.compile(r"请帮我|帮我|我想要?|我需要|能不能|可不可以|请问|一下|请|把|将|的")
-_STOP = frozenset("a an and as at by can could for from help i in into me my of on please the this that it to with you".split())
+_STOP = frozenset(
+    "a an and as at by can could for from help i in into me my of on please the this that it to with you".split()
+)
 # 同义词只扩展查询，不把翻译词写进所有文档。直接命中权重更高。
 _CONCEPTS = (
     "查询 查找 搜索 检索 查阅 search lookup find query",
@@ -52,9 +60,10 @@ _CONCEPTS = (
     "提醒 reminder remind",
     "钩子 hook hooks",
     "技能 skill skills",
-    "代理 智能体 subagent agent",
+    "代理 subagent agent",
 )
 _SYNONYMS = {word: group.split() for group in _CONCEPTS for word in group.split()}
+_ACTIONS = frozenset("查询 读取 写入 下载 汇总 分析 生成 发送 审查 执行 跳转 转换 翻译".split())
 
 
 def _normalize(text: str) -> str:
@@ -75,16 +84,36 @@ def _tokens(text: str):
 
 def _terms(query: str) -> dict[str, float]:
     tokens = list(dict.fromkeys(_tokens(_FILLER.sub(" ", query))))[:32]
+    if "读写" in tokens:
+        tokens.extend(("读取", "写入"))
     weighted = dict.fromkeys(tokens, 1.0)
     for token in tokens:
         for synonym in _SYNONYMS.get(token, ()):
             weighted.setdefault(synonym, 0.58)
     # 连续中文里的长词也能跨语言召回，避免只查相邻双字时漏掉英文名。
-    for phrase, target in (("语言服务器", "lsp"), ("拉取请求", "pull request"), ("子代理", "subagent"), ("子智能体", "subagent")):
+    for phrase, target in (
+        ("语言服务器", "lsp"),
+        ("拉取请求", "pull request"),
+        ("子代理", "subagent"),
+        ("子智能体", "subagent"),
+    ):
         if phrase in query:
             for word in target.split():
                 weighted.setdefault(word, 0.8)
     return weighted
+
+
+def task_features(query: str) -> dict[str, int]:
+    """反馈用稀疏向量。用途权重大于通用动作，未登录词保留，允许学习项目术语。"""
+    tokens = list(dict.fromkeys(_tokens(_FILLER.sub(" ", query))))[:32]
+    features = {"@" + axis: 5 for axis in encode(set(tokens), query)}
+    for term in tokens:
+        root = _SYNONYMS.get(term, (term,))[0]
+        if root in _SYNONYMS:
+            features[root] = 1 if root in _ACTIONS else 3
+        elif len(term) > 1 and not term.isnumeric():
+            features[term] = 1
+    return features
 
 
 class CapabilityIndex:
@@ -94,6 +123,8 @@ class CapabilityIndex:
         self.keys: list[tuple[str, str]] = []
         self.lengths = array("I")
         self.postings: dict[str, array] = {}
+        self.dense = DenseIndex()
+        self.intents_index = IntentIndex()
         self.total = 0
         for kind, name, aliases, group, description in rows:
             # 描述重复同一个词不应压过名称和别名。文长仍计入重复词。
@@ -109,6 +140,10 @@ class CapabilityIndex:
             weights.update(dict.fromkeys(_tokens(name), 7))
             weights["!" + _normalize(name)] = 1
             number = len(self.keys)
+            text = " ".join((name, *filter(None, aliases), group, description))
+            self.intents_index.add(number, weights.keys(), text)
+            if self.dense.texts is not None:
+                self.dense.texts.append((description.strip() or text)[:512])
             self.keys.append((kind, name))
             self.lengths.append(len(weights) + repeats)
             self.total += len(weights) + repeats
@@ -122,8 +157,8 @@ class CapabilityIndex:
 
     @staticmethod
     def intents(queries: list[str]) -> list[str]:
-        steps = (s.strip() for query in queries[:8] for s in _STEPS.split(query[:512]))
-        return list(dict.fromkeys(step for step in steps if step))[:8]
+        steps = (s.strip() for query in queries for s in _STEPS.split(query))
+        return list(dict.fromkeys(step for step in steps if step))
 
     def _prefix(self, term: str):
         if term.isascii() and term.isalpha() and len(term) >= 3:
@@ -133,7 +168,7 @@ class CapabilityIndex:
                     break
                 yield word
 
-    def rank(self, query: str, other: CapabilityIndex, *, strict=False) -> list[tuple[str, str]]:
+    def rank(self, query: str, other: CapabilityIndex, *, strict=False, feedback=None) -> list[tuple[str, str]]:
         """合并两个索引段。相同分值保持目录顺序，避免分页时同分项漂移。"""
         segments = (self, other)
         total = sum(len(segment.keys) for segment in segments)
@@ -168,27 +203,62 @@ class CapabilityIndex:
         concepts = {}
         for term, weight in terms.items():
             concepts.setdefault(roots[term], []).append((term, weight))
-        for variants in concepts.values():
+        # 能识别任务对象时，通用动作只用于加分，避免「查询发票」召回所有查询工具。
+        focused = not strict and any(root in _SYNONYMS and root not in _ACTIONS for root in concepts)
+        for root in sorted(concepts, key=_ACTIONS.__contains__):
+            variants = concepts[root]
+            rerank = focused and root in _ACTIONS
+            if rerank and not scores:
+                break
             best = {}
             for term, weight in variants:
                 df = sum(len(segment.postings.get(term, ())) for segment in segments)
-                if not df:
+                # 目录中几乎所有能力共享的动作没有区分度，跳过超长倒排表。
+                if not df or (rerank and df >= 0.9 * total):
                     continue
                 idf = math.log1p((total - df + 0.5) / (df + 0.5))
                 for segment in segments:
                     for packed in segment.postings.get(term, ()):
                         index, tf = packed >> 8, packed & 255
                         key = segment.keys[index]
+                        if rerank and key not in scores:
+                            continue
                         if required:
                             coverage[key] = coverage.get(key, 0) | groups.get(term, 0)
                         norm = 1.2 * (0.4 + 0.6 * segment.lengths[index] / average)
                         score = weight * idf * tf * 2.2 / (tf + norm)
+                        if term == key[1]:
+                            score *= 1.5
                         if score > best.get(key, 0):
                             best[key] = score
             for key, score in best.items():
                 scores[key] = scores.get(key, 0.0) + score
         if required:
             scores = {key: value for key, value in scores.items() if coverage.get(key) == required}
+        # 精确名称和别名最后处理，经验和语义均不能替换模型显式指定的目标。
+        if not strict:
+            vector = encode(set(_tokens(query)), query)
+            dense = neighbors(query, segments)
+            scale = max(scores.values(), default=1.0) if vector or dense else 1.0
+            strong = max(dense.values(), default=0.0) * 0.78
+            for key, similarity in dense.items():
+                # 明确对象的请求不能仅因通用动作相似就补入弱候选。
+                if similarity < strong or (focused and key not in scores and similarity < 0.64):
+                    continue
+                scores[key] = scores.get(key, 0.0) + scale * 1.6 * similarity**2
+            if vector:
+                for segment in segments:
+                    for index, cosine in segment.intents_index.similar(vector):
+                        if cosine >= 0.35:
+                            key = segment.keys[index]
+                            scores[key] = scores.get(key, 0.0) + scale * 1.15 * cosine
+        if feedback:
+            scale = max(scores.values(), default=1.0)
+            for key, adjustment in feedback.items():
+                if key in scores:
+                    scores[key] *= 1 + adjustment
+                elif not strict and adjustment > 0:
+                    scores[key] = scale * adjustment
         for segment in segments:
             for prefix, boost in (("!", 1_000_000), ("=", 100_000)):
                 for packed in segment.postings.get(prefix + exact, ()):

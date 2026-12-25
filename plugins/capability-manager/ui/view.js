@@ -151,12 +151,12 @@ registerPage('capabilities', function (row) {
         line.append(copy,box);main.append(line);
         if(!info.managerAvailable&&!info.managed)return;
         const ai=el('div','ca-loading ca-ai'),summary=el('div','ca-grow');
-        const detail=el('div','ca-note','新对话可自动管理工具、常用技能和提示钩子。脚本和网络钩子需你确认。');
+        const detail=el('div','ca-note','新对话可管理工具、技能和提示钩子。按项目和角色在本地学习近期检索后的调用结果，优化排序及组合建议。脚本和网络钩子需你确认。');
         summary.append(el('strong','','AI 接管'),detail);
         if(info.managed&&info.last)summary.append(el('div','ca-note','最近 · '+info.last));
         const delegate=makeSwitch({key:'ai_capability_management'},info.managed,'');
         delegate.removeAttribute('aria-labelledby');delegate.setAttribute('aria-label','AI 接管');
-        delegate.title='开启后新对话会主动管理能力。关闭后停止自动调整，保留已有设置。';
+        delegate.title='开启后新对话会主动管理能力。关闭后停止学习和使用检索经验，保留已有设置。';
         ai.append(summary,delegate);main.append(ai);
     }
     function tokenText(info){

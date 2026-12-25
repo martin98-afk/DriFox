@@ -16,6 +16,7 @@ top_k 截断）；其中转执行即 CodeBuddy 的 DeferExecuteTool。
 
 import json
 from functools import lru_cache
+from typing import Any
 
 from loguru import logger
 
@@ -63,45 +64,15 @@ def _as_str_list(v) -> list:
 def _clamp_top_k(v) -> int:
     try:
         k = int(v)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return 5
     return max(1, min(20, k))
 
 
-def _score_fields(fields: list, query: str) -> int:
-    """对单个工具的字段集合按 query 打分（子串匹配，大小写不敏感）。"""
-    ql = query.lower().strip()
-    if not ql:
-        return 0
-    best = 0
-    for kind, text in fields:
-        t = (text or "").lower()
-        if not t:
-            continue
-        if kind == "name":
-            best = max(best, 100 if t == ql else (80 if ql in t else 0))
-        elif kind == "alias":
-            best = max(best, 85 if t == ql else (70 if ql in t else 0))
-        elif kind == "cn":
-            best = max(best, 60 if ql in t else 0)
-        elif kind == "group":
-            best = max(best, 40 if ql in t else 0)
-        elif kind == "desc":
-            best = max(best, 20 if ql in t else 0)
-    return best
-
-
-def _best_score(fields: list, queries: list) -> int:
-    """多 query 取最大；单 query 内空格分词 AND（全部词命中才计分）。"""
-    best = 0
-    for q in queries:
-        tokens = [t for t in q.lower().split() if t]
-        if not tokens:
-            continue
-        scores = [_score_fields(fields, t) for t in tokens]
-        if all(s > 0 for s in scores):
-            best = max(best, min(scores))
-    return best
+def _matches_offline(tool: str, description: str, queries: list[str]) -> bool:
+    """兼容 search 的短关键词提示，discover 由统一索引排序。"""
+    text = f"{tool} {description}".casefold()
+    return any(all(token in text for token in query.casefold().split()) for query in queries if query.strip())
 
 
 def _denied_hit(name: str, denied: frozenset) -> bool:
@@ -132,7 +103,7 @@ def _exact_local(api, names, denied, in_team):
             continue
         try:
             entry = get(name) if get else None
-        except (KeyError, StopIteration):
+        except KeyError, StopIteration:
             entry = None
         if entry is None:
             missing[name.casefold()] = name
@@ -201,14 +172,29 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
     for schema in schemas:
         fn = schema.get("function") or {}
         name = fn.get("name")
-        if not name:
+        if not isinstance(name, str) or not name or ("mcp", name) in items:
             continue
-        rows.append(("mcp", name, (name.split("__", 2)[-1],), f"MCP·{_mcp_server_of(name)}", (fn.get("description") or "")[:512]))
+        rows.append(
+            (
+                "mcp",
+                name,
+                (name.split("__", 2)[-1],),
+                f"MCP·{_mcp_server_of(name)}",
+                (fn.get("description") or "")[:512],
+            )
+        )
         items["mcp", name] = schema
 
     def add(kind, name, aliases, group, desc, route):
-        if not isinstance(name, str) or not name or len(name) > 160 or name.casefold() in denied or (kind, name) in items:
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > 160
+            or name.casefold() in denied
+            or (kind, name) in items
+        ):
             return
+        desc = desc if isinstance(desc, str) else ""
         rows.append((kind, name, tuple(a for a in aliases if isinstance(a, str)), group, desc[:512]))
         items[kind, name] = {"function": {"name": name, "description": desc[:160]}, "_route": route}
 
@@ -219,7 +205,14 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
             for skill in get_local_skills(project_dir=ctx.get("workdir") or None) or ():
                 name = skill.get("qualified_name") or skill.get("name")
                 if skill.get("name") not in denied:
-                    add("skill", name, (skill.get("name"),), "技能 skill", skill.get("description") or "", 'skill(name={})')
+                    add(
+                        "skill",
+                        name,
+                        (skill.get("name"),),
+                        "技能 skill",
+                        skill.get("description") or "",
+                        "skill(name={})",
+                    )
         except Exception as exc:
             logger.debug(f"[tool_search] 技能目录暂不可用: {type(exc).__name__}")
 
@@ -228,7 +221,14 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
         try:
             manager = pool["agent.read"]
             for agent in manager.list_subagents(include_hidden=False) if manager else ():
-                add("agent", agent.name, (getattr(agent, "display_name", ""),), "子代理 agent", agent.description or "", "subagent(agent={}, task=任务)")
+                add(
+                    "agent",
+                    agent.name,
+                    (getattr(agent, "display_name", ""),),
+                    "子代理 agent",
+                    agent.description or "",
+                    "subagent(agent={}, task=任务)",
+                )
         except Exception as exc:
             logger.debug(f"[tool_search] 子代理目录暂不可用: {type(exc).__name__}")
 
@@ -241,13 +241,15 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
                 name = row.get("name")
                 if not name or row.get("connected") or not (row.get("onDemand") or row.get("enabled")):
                     continue
-                route = 'mcp_manage(action="list") 检查连接'
+                route = 'mcp_manage(action="list") 检查 {} 连接'
                 if row.get("can_recover") or (
                     row.get("onDemand") and not row.get("busy") and row.get("state") not in ("failed", "auth_expired")
                 ):
                     route = 'mcp_manage(action="enable", name={}) 后重新搜索，用完 disable'
                 metadata = tuple(
-                    f"{tool} {desc[:120]}" for tool, desc in row.get("search_terms", ()) if not _denied_hit(tool, denied)
+                    f"{tool} {desc[:120]}"
+                    for tool, desc in row.get("search_terms", ())
+                    if not _denied_hit(tool, denied)
                 )
                 add("service", name, metadata, "MCP 服务", "", route)
         except Exception as exc:
@@ -257,10 +259,36 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
 
 def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size):
     local, dynamic, get, items = _search_sources(ctx, schemas, denied, in_team, discover)
-    rankings = [(i, iter(local.rank(step, dynamic, strict=not discover))) for i, step in enumerate(steps, 1)]
+    def resolve(key):
+        kind, name = key
+        if kind == "tool":
+            entry = get(name)
+            if entry is None or not _visible(entry, denied, in_team):
+                return None
+            return getattr(entry, "source", ""), entry.description, entry.schema.get("function")
+        if kind in ("mcp", "agent", "skill") and key in items:
+            return items[key]["function"]
+        return None
+
+    prepare = ctx.get("prepare_discovery")
+    learning = prepare(steps, resolve) if prepare else None
+    rankings = []
+    for i, step in enumerate(steps):
+        weights = learning.advice.weights[i] if learning else None
+        rankings.append((i + 1, iter(local.rank(step, dynamic, strict=not discover, feedback=weights))))
     start = (page - 1) * size
     results = []
     seen = set()
+    def finish(more):
+        if not learning:
+            return results, more, ()
+        try:
+            learning.offer(results)
+            return results, more, learning.advice.recipe
+        except Exception as exc:
+            logger.debug(f"[tool_search] 跳过候选记录 {type(exc).__name__}")
+            return results, more, ()
+
     # 每个任务步骤优先获得一个候选；下一圈补充备选，同一能力只展示一次。
     while rankings:
         pending = []
@@ -279,19 +307,23 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
                 seen.add(key)
                 if len(seen) > start:
                     if len(results) >= size:
-                        return results, True
+                        return finish(True)
                     results.append((step, kind, schema))
                 pending.append((step, ranking))
                 break
         rankings = pending
-    return results, False
+    return finish(False)
 
 
-def _discover_result(matches, more, page, steps):
+def _discover_result(matches, more, page, steps, recipe=()):
     if not matches:
         return ToolResult(True, content="未找到可用能力。请拆分任务、换关键词或用 mode=list 查看目录。")
     lines = ["按步骤列出候选。未列出的工具先用 tool_names 单查，再用 tool_execute。技能先读，按实际结果衔接下一步。"]
     labels = {"tool": "工具", "mcp": "MCP", "skill": "技能", "agent": "子代理", "service": "待连接"}
+    visible = {(step, kind, schema["function"]["name"]) for step, kind, schema in matches}
+    reuse = recipe and all((1 if len(steps) == 1 else i, *key) in visible for i, key in enumerate(recipe, 1))
+    if reuse:
+        lines.append("★ 按序标出过往调用均成功的组合。重新核对参数和本次结果。")
     for i, step in enumerate(steps, 1):
         candidates = [(kind, schema) for n, kind, schema in matches if i == n]
         if len(steps) > 1:
@@ -306,8 +338,11 @@ def _discover_result(matches, more, page, steps):
             if len(target) > 220:
                 lines.append(f"[{labels[kind]}] 名称过长，请用 search 查询")
                 continue
-            desc = _brief_desc(fn.get("description"))[:max(0, 245 - len(target))]
-            lines.append(f"[{labels[kind]}] {target} {desc}".rstrip())
+            desc = _brief_desc(fn.get("description"))[: max(0, 220 - len(target))]
+            mark = ""
+            if reuse and (kind, name) in recipe:
+                mark = f"★{recipe.index((kind,name)) + 1} " if len(steps) == 1 else "★ "
+            lines.append(f"{mark}[{labels[kind]}] {target} {desc}".rstrip())
     if more:
         lines.append(f"下一页 page={page + 1}")
     return ToolResult(True, content="\n".join(lines))
@@ -344,9 +379,11 @@ def _offline_hint(services: dict, terms: list, denied: frozenset) -> str:
             continue
         if not tokens and not row.get("onDemand"):
             continue
-        if tokens and not any(token in name.casefold() or token.startswith(f"mcp__{name}__".casefold()) for token in tokens):
+        if tokens and not any(
+            token in name.casefold() or token.startswith(f"mcp__{name}__".casefold()) for token in tokens
+        ):
             if not any(
-                not _denied_hit(tool, denied) and _best_score([("name", tool), ("desc", desc)], terms)
+                not _denied_hit(tool, denied) and _matches_offline(tool, desc, terms)
                 for tool, desc in row.get("search_terms", ())
             ):
                 continue
@@ -364,11 +401,17 @@ def _offline_hint(services: dict, terms: list, denied: frozenset) -> str:
         more = f"等 {len(lazy)} 个，可用 mcp_manage list 分页" if len(lazy) > 8 else ""
         hints.append(f"按需 MCP 服务：{names}{more}。先用 mcp_manage 的 enable 临时连接，再搜索工具，用完 disable。")
     if recovery:
-        hints.append("可恢复的 MCP：" + "、".join(sorted(recovery)[:8]) + "。需要时用 mcp_manage 的 enable 请求恢复一次，等待授权或结果。")
+        hints.append(
+            "可恢复的 MCP："
+            + "、".join(sorted(recovery)[:8])
+            + "。需要时用 mcp_manage 的 enable 请求恢复一次，等待授权或结果。"
+        )
     if failed:
         hints.append("连接异常：" + "、".join(sorted(failed)[:8]) + "。请用户检查设置并确认后再重试。")
     if offline:
-        hints.append("尚未连接的 MCP 服务：" + "、".join(sorted(offline)[:8]) + "。可查 mcp_manage 的 list 操作了解状态。")
+        hints.append(
+            "尚未连接的 MCP 服务：" + "、".join(sorted(offline)[:8]) + "。可查 mcp_manage 的 list 操作了解状态。"
+        )
     return "\n".join(hints)
 
 
@@ -387,7 +430,7 @@ def _format_entry(schema: dict) -> list:
 
 def _brief_desc(desc: str) -> str:
     """名录用一句话描述：取首行并截断。"""
-    lines = (desc or "").strip().splitlines()
+    lines = (desc or "")[: _LIST_DESC_MAX + 1].strip().splitlines()
     d = lines[0].strip() if lines else ""
     return d if len(d) <= _LIST_DESC_MAX else d[:_LIST_DESC_MAX] + "…"
 
@@ -400,12 +443,12 @@ def _mcp_server_of(name: str) -> str:
 def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     _api = _tool_api("read")
-    entries = [
-        r
-        for r in (_api["list"]() if _api else [])
-        if _visible(r, denied, in_team)
-    ]
-    mcp_schemas = [] if "mcp" in denied else [s for s in _mcp_schemas(services) if _fname(s) and not _denied_hit(_fname(s), denied)]
+    entries = [r for r in (_api["list"]() if _api else []) if _visible(r, denied, in_team)]
+    mcp_schemas = (
+        []
+        if "mcp" in denied
+        else [s for s in _mcp_schemas(services) if _fname(s) and not _denied_hit(_fname(s), denied)]
+    )
     if group:
         entries = [r for r in entries if (r.group or "未分组") == group]
         mcp_schemas = [s for s in mcp_schemas if f"MCP·{_mcp_server_of(_fname(s))}" == group]
@@ -451,7 +494,7 @@ def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1
 def _parameter_page(schema, path, page):
     """根为工具定义。大节点列子路径，叶子返回完整 JSON，超长字符串分段。"""
     fn = schema["function"]
-    node = {key: fn[key] for key in ("description", "parameters") if key in fn}
+    node: Any = {key: fn[key] for key in ("description", "parameters") if key in fn}
     if path and not path.startswith("/"):
         raise ValueError("schema_path 必须是以 / 开头的 JSON Pointer。")
     try:
@@ -463,7 +506,7 @@ def _parameter_page(schema, path, page):
                 node = node[key]
             else:
                 raise KeyError(key)
-    except (IndexError, KeyError, ValueError):
+    except IndexError, KeyError, ValueError:
         raise ValueError("参数路径不存在，请用 tool_names 单查根定义。") from None
 
     text = json.dumps(node, ensure_ascii=False, separators=(",", ":"))
@@ -506,7 +549,7 @@ def _search_impl(tool_ctx=None, **kw):
     mode = str(kw.get("mode") or "search").strip().lower()
     try:
         page = max(1, int(kw.get("page") or 1))
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return ToolResult(False, error="page 必须是正整数")
     discover = mode == "discover"
     if discover and (kw.get("tool_names") or kw.get("schema_path")):
@@ -518,6 +561,8 @@ def _search_impl(tool_ctx=None, **kw):
         hint = "" if group or page > 1 else _offline_hint(services, [], denied)
         return ToolResult(True, content=listing + ("\n\n" + hint if hint else ""))
     queries = _as_str_list(kw.get("queries"))
+    if len(queries) > 8 or any(len(q) > 512 for q in queries):
+        return ToolResult(False, error="每次最多 8 条查询，每条不超过 512 字符，请分批搜索。")
     tool_names = _as_str_list(kw.get("tool_names"))
     top_k = _clamp_top_k(kw.get("top_k"))
     if discover and not queries:
@@ -558,15 +603,24 @@ def _search_impl(tool_ctx=None, **kw):
     detail_count = len(results)
     more = False
     if queries:
-        steps = CapabilityIndex.intents(queries) if discover else [q[:512] for q in queries[:8]]
+        steps = CapabilityIndex.intents(queries) if discover else queries
+        if len(steps) > 8:
+            return ToolResult(False, error="拆分后超过 8 步，请分批搜索。")
         if discover and kw.get("top_k") is None:
             top_k = max(top_k, len(steps))
-        matches, more = _ranked_page(
-            tool_ctx or {}, mcp_schemas, steps, denied, in_team, discover,
-            {_fname(x) for x in results}, page, min(top_k, 8) if discover else top_k,
+        matches, more, recipe = _ranked_page(
+            tool_ctx or {},
+            mcp_schemas,
+            steps,
+            denied,
+            in_team,
+            discover,
+            {_fname(x) for x in results},
+            page,
+            min(top_k, 8) if discover else top_k,
         )
         if discover:
-            return _discover_result(matches, more, page, steps)
+            return _discover_result(matches, more, page, steps, recipe)
         results.extend(schema for _, _, schema in matches)
         if matches:
             detail_count += 1
@@ -632,9 +686,7 @@ _EXECUTE_SCHEMA = {
     "type": "function",
     "function": {
         "name": "tool_execute",
-        "description": (
-            "中转调用 tool_search 找到的未列出工具；已列出的直接调用。"
-        ),
+        "description": ("中转调用 tool_search 找到的未列出工具；已列出的直接调用。"),
         "parameters": {
             "type": "object",
             "properties": {
@@ -669,7 +721,7 @@ _SCHEMA = {
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "任务描述或分步关键词，按顺序列出",
+                    "description": "任务描述或分步关键词，按顺序列出，最多 8 步",
                 },
                 "tool_names": {
                     "type": "array",

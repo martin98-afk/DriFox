@@ -11,10 +11,14 @@ from plugins.assistant_hub.tools import tool_search_tools as search
 
 
 def schema(name, description):
-    return {"type": "function", "function": {
-        "name": name, "description": description,
-        "parameters": {"type": "object", "properties": {"private_schema": {"enum": ["x"] * 4000}}},
-    }}
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": {"private_schema": {"enum": ["x"] * 4000}}},
+        },
+    }
 
 
 @pytest.fixture
@@ -29,8 +33,9 @@ def catalog(monkeypatch):
     search._dynamic_index.cache_clear()
 
     def add(name, desc="", detail="", **options):
-        assert reg.register(name, schema(name, detail or desc), source="plugin:test", danger="safe",
-                            description=desc, **options)
+        assert reg.register(
+            name, schema(name, detail or desc), source="plugin:test", danger="safe", description=desc, **options
+        )
 
     yield SimpleNamespace(add=add, read=read, reg=reg)
     search._local_index.cache_clear()
@@ -48,9 +53,13 @@ def test_combine_across_sources_in_task_order(catalog, monkeypatch):
     catalog.add("websearch", "查询网络")
     catalog.add("team_send", "发送给团队")
     catalog.add("read", "读取报告")
-    monkeypatch.setattr(sdk, "get_local_skills", lambda project_dir: [
-        dict(name="report", qualified_name="office:report", description="生成销售报告", path="secret/path")
-    ])
+    monkeypatch.setattr(
+        sdk,
+        "get_local_skills",
+        lambda project_dir: [
+            dict(name="report", qualified_name="office:report", description="生成销售报告", path="secret/path")
+        ],
+    )
     mcp = Mock()
     mcp.get_tool_schemas.return_value = [schema("mcp__crm__sales", "查询销售数据")]
     mcp.get_discovery_status.return_value = []
@@ -167,3 +176,81 @@ def test_unavailable_catalog_does_not_block_local_tools(catalog, monkeypatch):
     mcp = Mock()
     mcp.get_tool_schemas.side_effect = TimeoutError
     assert "local" in discover("天文观测", {"services": {"mcp": mcp}})
+
+
+def test_discovery_avoids_generic_action_only_hits(catalog):
+    catalog.add("websearch", "查询网络")
+    catalog.add("create_user", "创建用户")
+    catalog.add("write_report", "生成报告")
+    result = discover("查找发票，然后生成报告")
+    assert "本页无独立候选" in result and "write_report" in result
+    assert "websearch" not in result and "create_user" not in result
+    assert "websearch" in discover("查询")
+    catalog.add("billing", "发票归档")
+    assert "billing" in discover("查询发票")
+    assert "websearch" not in discover("查询发票")
+
+
+def test_step_limit_and_english_compound_query(catalog):
+    catalog.add("invoiceLookup", "find invoices")
+    catalog.add("notify", "send email")
+    result = discover("find invoices and send email", top_k=2)
+    assert result.index("invoiceLookup") < result.index("步骤 2") < result.index("notify")
+    for queries in (["x" * 513], ["x"] * 9, ["、".join(map(str, range(9)))]):
+        assert not search._search_impl(mode="discover", queries=queries).success
+
+
+def test_discovery_to_forwarded_execution(monkeypatch, catalog):
+    """用宿主中转解析和执行器串联两步，不连接模型或网络。"""
+    import json
+    import re
+
+    import app.tools
+    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from tests.core.test_tool_executor_plugin_dispatch import _new_executor
+
+    monkeypatch.setattr(ToolRegistry, "_instance", catalog.reg)
+    monkeypatch.setattr(app.tools, "_plugin_tools_loaded", True)
+    search.register(_PluginRegistryProxy(catalog.reg, "assistant_hub"))
+    calls = []
+
+    def fetch(tool_ctx):
+        calls.append("fetch")
+        return sdk.ToolResult(True, content="173")
+
+    def render(tool_ctx, amount):
+        calls.append("render")
+        return sdk.ToolResult(True, content=f"合计 {amount}")
+
+    for name, description, impl, properties in [
+        ("find_sales", "查询销售额", fetch, {}),
+        ("sales_report", "生成销售报告", render, {"amount": {"type": "string"}}),
+    ]:
+        definition = schema(name, description)
+        definition["function"]["parameters"] = {"type": "object", "properties": properties}
+        assert catalog.reg.register(name, definition, impl=impl, danger="safe", source="plugin:test")
+    executor = _new_executor()
+    result = executor.execute(
+        "tool_search", {"mode": "discover", "queries": ["查询销售额，然后生成销售报告"], "top_k": 2}
+    )
+    assert result.success, result.error
+    names = re.findall(r"\[工具\] (\w+)", result.content)
+    assert names == ["find_sales", "sales_report"]
+    assert calls == []
+    arguments = {}
+    for name in names:
+        definition = executor.execute("tool_search", {"tool_names": [name]})
+        assert definition.success and "Parameters" in definition.content
+        target = catalog.reg.resolve_forwarded_call(
+            {
+                "function": {
+                    "name": "tool_execute",
+                    "arguments": {"tool_name": name, "arguments": arguments},
+                }
+            }
+        )["function"]
+        output = executor.execute(target["name"], json.loads(target["arguments"]))
+        assert output.success, output.error
+        arguments = {"amount": output.content}
+    assert calls == ["fetch", "render"]
+    assert arguments["amount"] == "合计 173"

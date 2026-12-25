@@ -818,6 +818,8 @@ class ToolExecutor:
                 "workdir": workdir,
                 "project": project,
                 "agent_name": self._current_agent_name(supplied_context, session_id),
+                "events": events,
+                "cancelled": supplied_context.get("_cancelled"),
             }
         )
         try:
@@ -1100,6 +1102,9 @@ class ToolExecutor:
             executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context, local_call_id)
 
         if executor:
+            from app.core.services import capability_learning
+
+            attempt = capability_learning.begin(tool_name, args)
             try:
                 result = executor()
                 # 工具自身失败与「执行后被 UI 关闭降级为失败」要分开：后者文件可能已写入
@@ -1137,6 +1142,7 @@ class ToolExecutor:
                 # 子调用的结构化副本只对应原文。Hook 替换正文后不得再返回旧数据。
                 if expected is not None and result.content != original_content:
                     result.data = None
+                capability_learning.finish(attempt, result)
                 return result
             except Exception as e:
                 # 文件编辑操作失败时清理备份
@@ -1146,6 +1152,7 @@ class ToolExecutor:
                 self._trigger_post_tool_use(tool_name, args, err_result, enabled=trigger_hooks,
                                             current_message_text=current_message_text, hook_messages=hook_messages,
                                             session_id=local_session_id)
+                capability_learning.finish(attempt, err_result)
                 return err_result
 
         if self._is_write_group(tool_name):
@@ -1328,6 +1335,18 @@ class ToolExecutor:
             "denied_tools": self._denied_tools_for_call(hook_context, session_id),
         }
 
+        if (
+            plugin_name == "assistant_hub"
+            and getattr(reg, "name", "") == "tool_search"
+            and getattr(management, "value", False) is True
+        ):
+            try:
+                from app.core.services import capability_learning
+
+                capability_learning.attach(ctx)
+            except Exception as exc:
+                logger.debug(f"[能力检索] 本轮跳过学习 {type(exc).__name__}")
+
         # 仅按需查询工作区，按发起会话定位项目，不读取前台窗口的当前项目。
         if getattr(reg, "metadata", {}).get("project_workspaces") and session_id and self._backend:
             project = self._backend.get_session_project(session_id)
@@ -1419,12 +1438,16 @@ class ToolExecutor:
         if not mcp_manager.is_connected:
             return ToolResult(False, error="MCP 未连接。请用 mcp_manage 的 list 查看配置，再用 enable 请求启动目标服务器。")
 
+        from app.core.services import capability_learning
+
+        attempt = capability_learning.begin(tool_name, args)
         try:
             options = {"expected": expected} if expected is not None else {}
             result = mcp_manager.call_tool_sync(tool_name, args, **options)
         except TimeoutError as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' timeout: {e}")
             err_result = ToolResult(False, error="MCP 工具调用超时，请稍后重试")
+            capability_learning.finish(attempt, err_result)
             self._trigger_post_tool_use(
                 tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
                 hook_messages=hook_messages,
@@ -1434,6 +1457,7 @@ class ToolExecutor:
         except Exception as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' raised exception: {e}")
             err_result = ToolResult(False, error=f"MCP 工具执行异常: {str(e)}")
+            capability_learning.finish(attempt, err_result)
             self._trigger_post_tool_use(
                 tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
                 hook_messages=hook_messages,
@@ -1457,6 +1481,7 @@ class ToolExecutor:
             session_id=session_id,
         )
 
+        capability_learning.finish(attempt, result)
         return result
 
     def _try_recover_mcp_prefix(self, tool_name: str) -> Optional[str]:

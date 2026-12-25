@@ -1759,7 +1759,7 @@ def register(registry):
     registry.register(
         "grep", _GREP_SCHEMA, impl=_grep_impl,
         danger="safe", icon="Search", cn_name="搜索",
-        group=GROUP_READ, description="正则搜索文件内容",
+        group=GROUP_READ, description="查找项目代码，正则搜索文件内容",
         aliases=["Grep", "Search", "SearchFiles", "Find"],
         render_mode="inline",
         preview=_make_file_preview("grep"),

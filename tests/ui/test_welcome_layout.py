@@ -6,7 +6,7 @@ import pytest
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QWidget
+from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QToolButton, QWidget
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 from app.widgets.project_tray import _ProjectMenu
@@ -94,7 +94,9 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
             assert not session_bar.title_row.isVisible()
             qtbot.waitUntil(lambda: card.viewer.height() >= card.height() - card._welcome_tab_host.height() - 32)
             assert card._welcome_tab_host.isVisible()
-            assert card._welcome_tab_host.y() >= card._viewer_container.geometry().bottom()
+            assert (
+                card._welcome_tab_host.mapTo(window, QPoint()).y() > window._bottom_input_container.geometry().bottom()
+            )
             assert card.height() <= viewport.height()
             assert window.chat_scroll_area.verticalScrollBar().maximum() == 0
 
@@ -122,6 +124,9 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
             # 实心标题条是页面布局成员：占页面顶部一行，title_edit 在它内部。
             qtbot.waitUntil(lambda: header.isVisible() and header.isAncestorOf(window.title_edit))
         assert window._project_branch_container.isVisible() and tray.isHidden()
+        assert window._welcome_footer.isHidden()
+        assert not card._welcome_tab_host.isVisible()
+        qtbot.waitUntil(lambda: window._bottom_input_container.geometry().bottom() == window.height() - 2)
         assert branch.parentWidget() is window._project_branch_container
         # 会话页项目标识 = 文件夹 icon + 项目名（2026-12-12 起项目名常显）
         assert window._project_avatar.isVisible() and window._project_label.isVisible()
@@ -214,8 +219,10 @@ def test_welcome_panel_triggers_toggle(ui_app, qtbot):
         # 点「管理工作树」才打开工作树插件页
         QTest.mouseClick(branch_menu.manage, Qt.LeftButton)
         qtbot.waitUntil(
-            lambda: (p := registry.get_floating_card_widget("worktree-manager", main_widget=window)) is not None
-            and p.isVisible()
+            lambda: (
+                (p := registry.get_floating_card_widget("worktree-manager", main_widget=window)) is not None
+                and p.isVisible()
+            )
         )
         page = registry.get_floating_card_widget("worktree-manager", main_widget=window)
         # 页面可见时再点分支标签：沿用原事件过滤器关闭页面
@@ -354,15 +361,100 @@ def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, u
         assert card._welcome_tab_host.isVisible()
         ui_capture(ui_app["tm"], "home")
         window.input_area.setPlainText("已有草稿")
-        button = card.viewer._flow.itemAt(0).widget()
-        qtbot.mouseClick(button, Qt.LeftButton)
-        text = window.input_area.toPlainText()
-        assert text.startswith("已有草稿\n请帮我梳理")
-        card.set_welcome_mode("home-test")
+        attachment = str(Path(__file__).resolve())
+        window._add_attachment(attachment)
+        window._rebuild_attachment_chips()
+        qtbot.waitUntil(window._attach_container.isVisible)
+        qtbot.waitUntil(lambda: window._welcome_footer.height() == window._welcome_footer.sizeHint().height())
+        composer = window._bottom_input_container
+        tabs = card._welcome_tab_host
+        toolbar = window._bottom_toolbar_strip
+
+        def check_position():
+            assert tabs.mapTo(window, QPoint()).y() > composer.geometry().bottom()
+            assert toolbar.x() == composer.x() + window._input_card_wrapper.x()
+            assert toolbar.width() == window._input_card_wrapper.width()
+            assert toolbar.geometry().bottom() == composer.geometry().bottom() - 4
+            assert toolbar.geometry().contains(window.input_area.send_btn.geometry().center())
+
+        def click_tab(mode):
+            qtbot.mouseClick(card._welcome_tab_buttons[card._welcome_tab_ids.index(mode)], Qt.LeftButton)
+
+        check_position()
+        home = composer.geometry()
+        assert abs(home.center().x() - window.rect().center().x()) <= 1
+        assert home.width() <= 702
+        assert not card.viewer.findChildren(QToolButton)
+        click_tab("home-test")
         qtbot.waitUntil(lambda: getattr(card.viewer, "_is_js_ready", False))
-        card.set_welcome_mode("sessions")
+        qtbot.waitUntil(lambda: window._welcome_footer._outgoing is None)
+        check_position()
+        assert composer.y() > home.y() and composer.width() >= home.width()
+        assert window.input_area.toPlainText() == "已有草稿"
+        ui_capture(ui_app["tm"], "plugin")
+        click_tab("sessions")
         qtbot.waitUntil(lambda: isinstance(card.viewer, _EmptyWelcomeViewer) and card.viewer.isVisible())
-        assert window.input_area.toPlainText() == text
+        qtbot.waitUntil(lambda: composer.geometry() == home)
+        check_position()
+        assert window.input_area.toPlainText() == "已有草稿"
+        assert window._attachments == [attachment]
     finally:
         registry.unload_plugin(owner)
+        window._clear_attachments()
         window.input_area.setPlainText(draft)
+
+
+@pytest.mark.ui
+def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
+    """反向点击、减少动效与首次发送共用真实输入框，截断引擎调度。"""
+    from app.utils.design_tokens import Animations
+
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    owner = "test-welcome-motion"
+    registry.register_welcome_tab(owner, "motion-demo", "示例", lambda ctx: "<p>内容</p>")
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(window, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    monkeypatch.setattr(window, "_schedule_session_send", lambda *args: None)
+    try:
+        window._create_new_session()
+        window._show_initial_welcome()
+        card = window._get_or_create_welcome_card()
+        footer = window._welcome_footer
+        composer = window._bottom_input_container
+        qtbot.waitUntil(lambda: card.viewer is not None and footer.isVisible())
+        qtbot.waitUntil(lambda: footer.height() == footer.sizeHint().height())
+        home = composer.geometry()
+        card.set_welcome_mode("motion-demo")
+        assert footer._outgoing is not None
+        footer._motion.pause()
+        footer._motion.setCurrentTime(footer._motion.duration() // 2)
+        qtbot.waitUntil(lambda: composer.y() > home.y())
+        midway = composer.geometry()
+        assert home.width() <= midway.width() <= window.width()
+        card.set_welcome_mode("sessions")
+        assert composer.geometry() == midway
+        qtbot.waitUntil(lambda: footer._outgoing is None and composer.geometry() == home)
+        assert card.layout().isEnabled() and card._viewer_container.graphicsEffect() is None
+
+        monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+        card.set_welcome_mode("motion-demo")
+        assert footer._outgoing is None
+        qtbot.waitUntil(lambda: composer.y() > midway.y())
+        card.set_welcome_mode("sessions")
+        qtbot.waitUntil(lambda: composer.geometry() == home)
+        assert footer._outgoing is None
+        monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+        window._on_send_clicked("测试首条消息")
+        assert footer._outgoing is not None
+        qtbot.waitUntil(lambda: footer.isHidden() and composer.geometry().bottom() == window.height() - 2)
+        assert window._bottom_toolbar_strip.geometry().bottom() == composer.geometry().bottom() - 4
+        assert footer._outgoing is None
+    finally:
+        registry.unload_plugin(owner)
+        if window._is_streaming:
+            window._is_streaming = False
+            window._toggle_send_stop(False)
+        window._create_new_session()

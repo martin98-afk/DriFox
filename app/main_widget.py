@@ -3141,13 +3141,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._history_thumb_grip = (obj, event.globalPos(), grip[2])
                 elif self.__dict__.get("_thumb_drag_range") is not None:
                     self._align_held_history_thumb(obj, grip)
-        # 输入卡 wrapper / 容器尺寸变化 → 同步胶囊光晕底层几何，
-        # 否则输入框高度自适应（输入多行内容时）会让光晕"卡"在旧位置
-        if event.type() == event.Type.Resize and obj in (
-            getattr(self, "_input_card_wrapper", None),
-            getattr(self, "_bottom_input_container", None),
-        ):
-            self._position_input_glow_underlay()
+        # 欢迎页切换可只移动输入容器而不改变大小，工具栏和发送按钮必须一起跟随。
+        if event.type() in (QEvent.Move, QEvent.Resize):
+            if obj is self.__dict__.get("_bottom_input_container"):
+                self._position_bottom_toolbar()
+            elif obj is self.__dict__.get("_input_card_wrapper"):
+                self._position_input_glow_underlay()
 
         # 拖拽文件到扩展区域（输入卡空白区 / 附件行 / 消息列表）→ 添加 AttachmentChip
         # chat_container = 消息列表区：拖到对话区域任意位置都进入附件；
@@ -3746,8 +3745,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 状态卡（子智能体/排队/撤销）在其上方堆叠。放在此处（而非 chat_area 模块内）
         # 是为了让插件 override chat_area 时该层同样存在。
         layout.addWidget(self._completion_container)
-        layout.addWidget(self._bottom_input_container)
+        # 横向布局平分输入区达到首页宽度上限后剩余的空间，窄窗仍可自由缩小。
+        composer_row = QHBoxLayout()
+        composer_row.addWidget(self._bottom_input_container)
+        layout.addLayout(composer_row)
         from app.widgets.project_tray import ComposerTray, ProjectTray
+        from app.widgets.welcome_footer import WelcomeFooter
+
+        self._welcome_footer = WelcomeFooter(self, self._bottom_input_container)
+        layout.addWidget(self._welcome_footer)
 
         self._project_tray = ProjectTray(
             self._current_project,
@@ -3783,25 +3789,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             cc.ensure_settings_popup()
 
     def _position_bottom_toolbar(self):
-        """将底部工具栏绝对定位到窗口底部 44px 高的条带。
-
-        工具栏是 self 的直接子控件，不在 main layout 里。这样：
-        - 输入卡折叠/展开时，工具栏的窗口绝对 Y 坐标完全不变。
-        - 系统卡片打开时，工具栏也不会被推上去。
-        位置 = 窗口底部抬高 5px（主布局 1px + 输入容器 4px 底边距）、
-        左右缩进 11px（1px 主 margin + 10px 容器边距），与输入卡等宽同底。
-        """
+        """工具栏覆盖输入容器预留的底部条带，在首页和正式会话中共用同一个锚点。"""
         if not hasattr(self, "_bottom_toolbar_strip"):
             return
-        w = self.width()
-        h = self.height()
-        toolbar_h = 44
-        # 与主布局 1px margin + 输入容器 margins(10, 3, 10, 4) 对齐：
-        # strip 左右缩进 11px，底部抬高 5px（1px 主 margin + 4px 容器 margin），
-        # 输入卡与工具栏条保持等宽同底，四周留出呼吸边距
-        toolbar_x = 11
-        toolbar_y = max(0, h - 5 - toolbar_h)
-        toolbar_w = max(0, w - 22)
+        container = self._bottom_input_container
+        slot = container.geometry().marginsRemoved(container.layout().contentsMargins())
+        toolbar_h = self._bottom_toolbar_strip.height()
+        toolbar_x = slot.x()
+        toolbar_y = max(0, slot.bottom() + 1 - toolbar_h)
+        toolbar_w = max(0, slot.width())
         self._bottom_toolbar_strip.setGeometry(toolbar_x, toolbar_y, toolbar_w, toolbar_h)
         # 发送按钮挂主窗口（跨条带与输入区两段、避免被 strip 矩形裁剪），
         # 几何变化时以主窗口坐标系同步：右距条带右缘 10px、底部距条带底边界 6px
@@ -4351,8 +4347,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         - "end"          默认：末尾追加
         - "before:<id>"  锚定到 objectName=<id> 的 widget 左侧
         - "after:<id>"   锚定到 objectName=<id> 的 widget 右侧
-        锚点缺失（典型场景：老插件使用 memory/history 锚点，系统按钮已迁出）→ 降级到
-        新建会话按钮左侧插入；新建会话按钮也不存在时兜底末尾追加。
+        锚点缺失（含已迁出的 memory/history/new_session）时追加到末尾。
         """
         if not hasattr(self, "_toolbar_capsule"):
             return
@@ -4423,13 +4418,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 rel, _, anchor_id = info.position.partition(":")
                 idx = _find_anchor_index(anchor_id)
                 if idx < 0:
-                    # 锚点缺失（老插件用 memory/history 等已迁出按钮的 objectName）：
-                    # 降级到新建会话按钮左侧插入，保留视觉上的"系统按钮区"语义。
-                    ns_idx = _find_anchor_index("new_session")
-                    if ns_idx < 0:
-                        capsule_layout.addWidget(btn)  # 兜底：末尾追加
-                    else:
-                        capsule_layout.insertWidget(ns_idx, btn)
+                    capsule_layout.addWidget(btn)
                 elif rel == "before":
                     capsule_layout.insertWidget(idx, btn)
                 else:  # after
@@ -9529,6 +9518,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if hasattr(self, "input_area"):
             # 标记系统卡片处于打开状态
             self._system_cards_open = True
+            if footer := self.__dict__.get("_welcome_footer"):
+                footer.set_suspended(True)
             if composer := self.__dict__.get("_composer_tray"):
                 composer.set_suspended(True)
 
@@ -9633,6 +9624,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     return
         # 所有系统卡片已关闭，清除打开标记
         self._system_cards_open = False
+        if footer := self.__dict__.get("_welcome_footer"):
+            footer.set_suspended(False)
 
         if hasattr(self, "input_area"):
             self.input_area.setFocusPolicy(Qt.ClickFocus)
@@ -13684,6 +13677,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._welcome_layout_active == active:
             return
         self._welcome_layout_active = active
+        if not active:
+            self._welcome_footer.detach()
         self._place_branch_widget()
         bar = self.chat_scroll_area.verticalScrollBar()
         self._align_chat_messages(bar.minimum(), bar.maximum())
@@ -18089,6 +18084,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if isinstance(widget, MessageCard):
             if widget.role == "welcome":
                 self._set_welcome_layout(True)
+                self._welcome_footer.attach(widget)
             elif self._welcome_layout_active:
                 self._hide_welcome_cards()
         add_message_to_layout(widget, self.chat_layout, is_widget_alive, insert_index=insert_index)
@@ -23208,6 +23204,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not ephemeral and not hook_event:
             self._promote_draft_tab()
 
+        if footer := self.__dict__.get("_welcome_footer"):
+            footer.detach(animate=True)
         self._hide_welcome_cards()
 
         if not preserve_input:
@@ -30083,8 +30081,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.chat_scroll_area.setVisible(False)
         # 隐藏输入容器 + 工具栏
         self._set_bottom_input_visible(False)
-        # 禁用新建按钮
-        self.new_session_btn.setDisabled(True)
         # 窗口自适应缩小（聊天区和输入框隐藏后只保留运行卡片）
         self.adjustSize()
         logger.info(f"[ExclusiveUI] locked by {source_id}")
@@ -30100,8 +30096,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.chat_scroll_area.setVisible(True)
         # 恢复输入容器 + 工具栏
         self._set_bottom_input_visible(True)
-        # 启用新建按钮
-        self.new_session_btn.setDisabled(False)
         # 重新聚焦输入框（仅当此窗口为活动 Tab 时）
         self._focus_input_if_active()
         logger.info("[ExclusiveUI] unlocked")

@@ -45,7 +45,6 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
 
     clicks = []
     host._toggle_model_selector_card = lambda: clicks.append("model")
-    host._new_chat_action = lambda: clicks.append("new_session")
     host._cycle_effort_level = lambda: clicks.append("effort")
     report = compose(host, ["bottom_toolbar"], root_layout_factory=lambda h: None)
 
@@ -82,12 +81,11 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
         assert not hasattr(host, removed)
 
     assert isinstance(host.current_model_btn, QToolButton)
-    assert isinstance(host.new_session_btn, QToolButton)
-    assert host.new_session_btn.objectName() == "new_session"
+    assert host.new_session_btn is None
+    assert host._toolbar_capsule.findChild(QToolButton, "new_session") is None
     host.current_model_btn.click()
-    host.new_session_btn.click()
     host.effort_btn.click()
-    assert clicks == ["model", "new_session", "effort"]
+    assert clicks == ["model", "effort"]
 
 
 def test_composer_hover_reverses_and_respects_reduced_motion(qtbot, monkeypatch):

@@ -42,10 +42,7 @@ class BottomToolbarModule(UIModule):
         from app.utils.design_tokens import Colors
         from app.utils.utils import get_icon
         from app.widgets.bottom_input_area import InputGlowUnderlay
-        from app.widgets.simple_hover_tooltip import (
-            batch_install_hover_tooltips,
-            install_hover_tooltip,
-        )
+        from app.widgets.simple_hover_tooltip import batch_install_hover_tooltips
         from app.widgets.composer_buttons import ComposerButton, EffortButton
         from app.widgets.elided_label import _ElidedLabel
 
@@ -181,28 +178,10 @@ class BottomToolbarModule(UIModule):
         capsule_layout.setContentsMargins(0, 1, 3, 1)
         capsule_layout.setSpacing(2)
 
-        # 长期记忆按钮已移除 —— 记忆功能完全迁移到右侧工作台（WorkbenchPanel 记忆页）。
-        # 历史会话按钮已移除 —— 历史会话完全迁移到右侧工作台（WorkbenchPanel「历史会话」页签）。
-        # 老插件若仍以 memory/history 作为 position 锚点，主程序 _build_plugin_input_buttons
-        # 会降级为「新建会话按钮左侧插入」统一收口，不再保留零尺寸占位。
-        # 兼容：外部可能仍持有 host.memory_btn / host.history_btn 引用，置 None 兜底避免 AttributeError。
+        # 右侧只保留插件入口，新建对话从侧栏进入。旧的宿主属性保留空值。
         host.memory_btn = None
         host.history_btn = None
-
-        # 新建对话按钮（从右上移到右下）
-        host.new_session_btn = ComposerButton(host._toolbar_capsule)
-        host.new_session_btn.setIcon(get_icon("新会话"))
-        host.new_session_btn.setToolTip("新建对话")
-        host.new_session_btn.setAccessibleName("新建对话")
-        host.new_session_btn.setObjectName("new_session")  # Phase E：插件按钮 position 锚点
-        # 唯一新建页草稿：进入新建态（发消息前不占标签页），历史页签让位
-        # （lambda 避开 clicked 信号的 checked 位置参数误传）
-        host.new_session_btn.clicked.connect(lambda: host._new_chat_action())
-        capsule_layout.addWidget(host.new_session_btn)
-
-        # 为工具栏按钮安装自绘 hover tooltip（绕开 QToolTip 样式问题）
-        for _tb in [host.new_session_btn]:
-            install_hover_tooltip(_tb)
+        host.new_session_btn = None
 
         # Phase D：输入区插件按钮（_init_ui_plugins_deferred 加载插件后再构建一次）
         host._plugin_input_buttons = []
